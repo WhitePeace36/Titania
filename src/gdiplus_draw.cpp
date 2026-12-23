@@ -11,6 +11,7 @@
  * from here): hatch/texture/path-gradient brushes, line caps and joins, metafiles, rotated text.
  */
 #include "gdiplus_draw.h"
+#include "util/east_asian_fonts.h"
 #include "util/endian.h"
 #include <new>
 
@@ -2700,6 +2701,7 @@ bool family_exists(const WCHAR *name)
     WCHAR face[32] = {};
     f.GetTextFaceW(dc, 32, face);
     f.SelectObject(dc, old); f.DeleteObject(font); f.DeleteDC(dc);
+    if (const char *en = tt_ea_english((const char16_t *)lf.lfFaceName)) if (wname_ieq(face, en)) return true;   /* GetTextFace answers in English */
     auto lower = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
     for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) return false;
     return true;

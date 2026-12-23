@@ -15,6 +15,7 @@
 #include <initguid.h>
 #include <windows.h>
 #include <dwrite_3.h>
+#include <gdiplus.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -63,14 +64,12 @@ static BYTE *table_entry(BYTE *f, const char *tag)
     return NULL;
 }
 static int cell_height(void) { BYTE *os2 = arial + be32(table_entry(arial, "OS/2") + 8); return be16(os2 + 74) + be16(os2 + 76); }
-/* dir\file: Arial as "english" and/or "own" (its name in the language lang), its ascent 'higher' units more; the size does not depend on that */
-static void font(const char *file, const WCHAR *english, WORD lang, const WCHAR *own, int higher)
+/* dir\file: Arial with these names, its ascent 'higher' units more; the size does not depend on that */
+struct name { WORD lang, id; const WCHAR *s; };
+static void font_named(const char *file, const struct name *rec, int k, int higher)
 {
     BYTE *f = calloc(1, arial_size + 1024), *n = f + arial_size;
     memcpy(f, arial, arial_size);
-    struct { WORD lang, id; const WCHAR *s; } rec[6]; int k = 0;
-    if (english) { rec[k].lang = 0x409; rec[k].id = 1; rec[k++].s = english; rec[k].lang = 0x409; rec[k].id = 2; rec[k++].s = L"Regular"; rec[k].lang = 0x409; rec[k].id = 4; rec[k++].s = english; }
-    if (own) { rec[k].lang = lang; rec[k].id = 1; rec[k++].s = own; rec[k].lang = lang; rec[k].id = 2; rec[k++].s = L"Regular"; rec[k].lang = lang; rec[k].id = 4; rec[k++].s = own; }
     DWORD at = 0;
     put16(n + 2, k); put16(n + 4, 6 + 12 * k);
     for (int i = 0; i < k; i++) {
@@ -96,6 +95,14 @@ static void font(const char *file, const WCHAR *english, WORD lang, const WCHAR 
     h = CreateFileA(path, FILE_WRITE_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     CHECK(h != INVALID_HANDLE_VALUE && SetFileTime(h, NULL, NULL, &ft));
     CloseHandle(h);
+}
+/* as "english" and/or "own" (its name in the language lang) */
+static void font(const char *file, const WCHAR *english, WORD lang, const WCHAR *own, int higher)
+{
+    struct name rec[6]; int k = 0;
+    if (english) { rec[k++] = (struct name){ 0x409, 1, english }; rec[k++] = (struct name){ 0x409, 2, L"Regular" }; rec[k++] = (struct name){ 0x409, 4, english }; }
+    if (own) { rec[k++] = (struct name){ lang, 1, own }; rec[k++] = (struct name){ lang, 2, L"Regular" }; rec[k++] = (struct name){ lang, 4, own }; }
+    font_named(file, rec, k, higher);
 }
 static void fonts_dir(void)
 {
@@ -324,16 +331,62 @@ static const char *shown(const WCHAR *s)   /* a name as \\uXXXX */
 }
 #define NAMES(face, fam, text) do { WCHAR a_[32], b_[32]; font_of(face, a_, b_); if (lstrcmpW(a_, fam) || lstrcmpW(b_, text)) { InterlockedIncrement(&fails); \
     printf("FAIL line %d: %s: font %s, shown as %s, not %s, %s\n", __LINE__, shown(face), shown(a_), shown(b_), shown(fam), shown(text)); } } while (0)
+/* host fonts that no table has: with a name of their own, with two of them, and one of a larger family */
+#define MINCHO L"\uFF2D\uFF33 \u660E\u671D"
+#define NANUM L"\uB098\uB214\uACE0\uB515"
+#define MICRO_TW L"\u6587\u6CC9\u9A5B"
+#define MICRO_CN L"\u6587\u6CC9\u9A7F"
+#define HAN L"\u6E90\u30CE\u89D2"
+#define CAIYUN L"\u534E\u6587\u5F69\u4E91"   /* not installed, in no table */
+static int gp_family(const WCHAR *name)
+{
+    GpFontFamily *f = NULL; int st = GdipCreateFontFamilyFromName(name, NULL, &f);
+    CHECK((st == Ok) == (f != NULL));
+    if (f) GdipDeleteFontFamily(f);
+    return st;
+}
+static BOOL gp_font_is(const WCHAR *asked, const WCHAR *name, const WCHAR *or_name)   /* the family of the GDI+ font for a LOGFONT */
+{
+    LOGFONTW lf = { 0 }; lf.lfHeight = -16; lf.lfWeight = FW_NORMAL; lf.lfCharSet = DEFAULT_CHARSET; lstrcpyW(lf.lfFaceName, asked);
+    HDC dc = CreateCompatibleDC(NULL); GpFont *f = NULL; GpFontFamily *fam = NULL; WCHAR got[LF_FACESIZE] = L"";
+    CHECK(GdipCreateFontFromLogfontW(dc, &lf, &f) == Ok && GdipGetFamily(f, &fam) == Ok && GdipGetFamilyName(fam, got, LANG_NEUTRAL) == Ok);
+    GdipDeleteFontFamily(fam); GdipDeleteFont(f); DeleteDC(dc);
+    if (!lstrcmpW(got, name) || !lstrcmpW(got, or_name)) return TRUE;
+    printf("GDI+ gives %s for %s\n", shown(got), shown(asked));
+    return FALSE;
+}
+static void own_names(void)
+{
+    static const struct { const WCHAR *own, *english; } host[] = { { NANUM, L"TTNanum" }, { MICRO_TW, L"TTMicro" }, { MICRO_CN, L"TTMicro" }, { HAN L" Heavy", L"TTHan Heavy" } };
+    for (int i = 0; i < 4; i++) {
+        CHECK(enumerate(host[i].own) > 0 && height_of(host[i].english) > 0 && height_of(host[i].own) == -1);
+        CHECK(enumerate(host[i].english) > 0 && height_of(host[i].english) > 0);
+    }
+    CHECK(enumerate(L"TTHan") == 0 && enumerate(HAN) == 0);   /* the larger family's name is none for GDI, in no language */
+    CHECK(enumerate(CAIYUN) == 0);
+    /* a Windows font that is not installed is not listed, by neither name */
+    for (int i = 0; i < EA; i++) if (lstrcmpW(ea[i].host, ea[i].english)) CHECK(enumerate(ea[i].own) == 0 && enumerate(ea[i].english) == 0);
+    /* GDI+ */
+    ULONG_PTR token; GdiplusStartupInput in = { 1 };
+    CHECK(GdiplusStartup(&token, &in, NULL) == Ok);
+    EQ(gp_family(MINCHO), Ok); EQ(gp_family(L"MS Mincho"), Ok); EQ(gp_family(NANUM), Ok); EQ(gp_family(L"TTNanum"), Ok);
+    EQ(gp_family(L"\u9ED1\u4F53"), gp_family(L"SimHei"));   /* not installed: the same answer for both names */
+    EQ(gp_family(CAIYUN), FontFamilyNotFound);
+    CHECK(gp_font_is(MINCHO, MINCHO, L"MS Mincho")); CHECK(gp_font_is(NANUM, NANUM, L"TTNanum")); CHECK(gp_font_is(CAIYUN, L"Arial", L"Arial"));
+    GdiplusShutdown(token);
+}
 static DWORD child_names(int argc, char **argv)
 {
     WCHAR w[MAX_PATH];
     for (int i = 0; i < EA; i++) { NAMES(ea[i].own, ea[i].host, ea[i].english); NAMES(ea[i].english, ea[i].host, ea[i].english); }
     NAMES(L"@\uFF2D\uFF33 \u30B4\u30B7\u30C3\u30AF", L"Noto Sans CJK JP", L"@MS Gothic");   /* inferred */
+    NAMES(L"@" MINCHO, L"MS Mincho", L"@MS Mincho"); NAMES(L"@MS Mincho", L"MS Mincho", L"@MS Mincho");
     { WCHAR a[32], b[32]; font_of(L"\u534E\u6587\u5F69\u4E91", a, b); CHECK(!lstrcmpW(b, L"Arial")); }   /* a font that is not installed */
     /* an installed font is listed by its English name, asked for by either */
     CHECK(enumerate(L"\uFF2D\uFF33 \u660E\u671D") > 0 && height_of(L"MS Mincho") > 0 && height_of(L"\uFF2D\uFF33 \u660E\u671D") == -1);
     CHECK(enumerate(L"MS Mincho") > 0 && height_of(L"MS Mincho") > 0);
     CHECK(enumerate(NULL) > 0 && height_of(L"MS Mincho") > 0 && height_of(L"\uFF2D\uFF33 \u660E\u671D") == -1);
+    own_names();
     /* a program's font with nothing but the Chinese name is found by it (inferred) */
     MultiByteToWideChar(CP_ACP, 0, argv[0], -1, w, MAX_PATH);
     CHECK(AddFontResourceExW(w, FR_PRIVATE, NULL) == 1);
@@ -383,6 +436,11 @@ static void part_names(void)
     font("fonts\\tc.ttf", L"Noto Sans CJK TC", 0, NULL, 0); font("fonts\\kr.ttf", L"Noto Sans CJK KR", 0, NULL, 0);
     font("fonts\\mincho.ttf", L"MS Mincho", 0x411, L"\uFF2D\uFF33 \u660E\u671D", 0);
     font("own.ttf", NULL, 0x804, L"\u9ED1\u4F53", 0);
+    font("fonts\\nanum.ttf", L"TTNanum", 0x412, NANUM, 0);
+    static const struct name micro[] = { { 0x409, 1, L"TTMicro" }, { 0x409, 2, L"Regular" }, { 0x409, 4, L"TTMicro" }, { 0x404, 1, MICRO_TW }, { 0x804, 1, MICRO_CN } };
+    static const struct name han[] = { { 0x409, 1, L"TTHan Heavy" }, { 0x409, 2, L"Regular" }, { 0x409, 4, L"TTHan Heavy" }, { 0x409, 16, L"TTHan" }, { 0x409, 17, L"Heavy" },
+                                       { 0x411, 1, HAN L" Heavy" }, { 0x411, 2, L"Regular" }, { 0x411, 4, HAN L" Heavy" }, { 0x411, 16, HAN }, { 0x411, 17, L"Heavy" } };
+    font_named("fonts\\micro.ttf", micro, 5, 0); font_named("fonts\\han.ttf", han, 10, 0);
     snprintf(rem, sizeof rem, "\\\\?\\%s\\fonts\\R.E.M.", dir);
     CHECK(CreateDirectoryA(rem, NULL));
     font("fonts\\R.E.M.\\rem.ttf", L"TTRem", 0, NULL, 0);

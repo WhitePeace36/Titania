@@ -744,7 +744,7 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
         if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
         if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index, allow_unlock)) return true;
     }
-    std::string req_family = family;
+    std::string req_family = family.substr(!family.empty() && family[0] == '@');   /* the vertical face is in the same file */
     if (!need_char && weight == 0 && !italic) {
         std::string l = lower(req_family);
         auto strip_suffix = [&](const char *suf, int w, bool it) -> bool {
@@ -3460,12 +3460,15 @@ struct face_ref { std::string path; int index; };
 void (WINAPI *font_read_hook)(void);   /* tests: before a font file is opened */
 
 struct enum_face {
-    std::string style, full, lfull, lfull31, sec_family, lsec_family, path; int index = 0;
+    std::string style, full, lfull, lfull31, path; int index = 0;
+    std::vector<std::string> lother;   /* the family's other names */
     uint64_t id = 0;   /* in face_records */
     int weight = 400; bool italic = false;
     bool symbol_only = false, is_private = false;
     bool done = false, ok = false;
     ENUMLOGFONTEXW_ elf; NEWTEXTMETRICEXW_ ntm;
+    /* it is found by this name (lower case) besides its family's */
+    bool called(const std::string &l) const { return lfull == l || lfull31 == l || std::find(lother.begin(), lother.end(), l) != lother.end(); }
 };
 struct enum_family { std::string name, lname; std::vector<enum_face> faces; };
 struct enum_list {
@@ -3566,7 +3569,7 @@ int style_order(const enum_face &f) { return (f.weight > 550 ? 2 : 0) + (f.itali
 /* the host's scalable faces, listed from fontconfig once: an AddFontResource changes only the private fonts (an
  * installer adding 100 fonts between enumerations listed every host font 100 times). shortcut: fonts installed on
  * the host while the program runs are not seen, as fontconfig's loaded configuration does not see them either */
-struct host_face { std::string family, style, full, path; int index, weight; bool italic; };
+struct host_face { std::string family, style, full, path; int index, weight; bool italic; std::vector<std::string> own; /* its names in other languages */ };
 std::vector<host_face> list_host_faces()
 {
     std::vector<host_face> list;
@@ -3593,10 +3596,15 @@ std::vector<host_face> list_host_faces()
             fam = fam1;
             if (FcChar8 *st1 = second(FC_STYLE, FC_STYLELANG)) style = st1;
         }
+        std::map<std::string, std::string> own;   /* by language; the last one is the GDI Family, as above */
+        FcChar8 *name = nullptr, *lang = nullptr;
+        for (int k = 0; FcPatternGetString(p, FC_FAMILY, k, &name) == FcResultMatch && FcPatternGetString(p, FC_FAMILYLANG, k, &lang) == FcResultMatch; k++)
+            if (strcmp((const char *)lang, "en")) own[(const char *)lang] = (const char *)name;
         FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
         if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
         std::string st = style ? (const char *)style : "Regular", fn = full ? (const char *)full : st == "Regular" ? (const char *)fam : std::string((const char *)fam) + " " + st;
-        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN });
+        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN, {} });
+        for (const auto &o : own) list.back().own.push_back(o.second);
     }
     if (set) FcFontSetDestroy(set);
     pthread_mutex_unlock(&font_io_mu);
@@ -3637,7 +3645,7 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
     enum_list list;
     std::vector<enum_family> &enum_families = list.families;
     std::unordered_map<std::string, size_t> by_name;
-    auto add = [&](const std::string &family, const std::string &sec_fam, const std::string &style, const std::string &full, const std::string &path, int index, int weight, bool italic, bool is_priv) {
+    auto add = [&](const std::string &family, const std::vector<std::string> &other, const std::string &style, const std::string &full, const std::string &path, int index, int weight, bool italic, bool is_priv) {
         std::string l = lower_u(family);
         auto it = by_name.find(l);
         if (it == by_name.end()) { it = by_name.emplace(l, enum_families.size()).first; enum_families.push_back({ family, l, {} }); }
@@ -3653,7 +3661,7 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
         bool regular = !is_priv && (ls == "regular" || ls == "normal" || ls == "book" || ls == "roman" || ls == "standard" || ls.empty());
         f.style = style; f.full = regular ? family : full; f.lfull = lower_u(f.full);
         f.lfull31 = trunc_utf8_wchars(f.lfull, 31);
-        f.sec_family = sec_fam; f.lsec_family = lower_u(sec_fam);
+        for (const std::string &o : other) if (!o.empty()) f.lother.push_back(lower_u(o));
         f.path = path; f.index = index; f.id = record_id(path, index); f.weight = weight; f.italic = italic; f.is_private = is_priv;
         fam.faces.push_back(f);
     };
@@ -3661,9 +3669,9 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
         if (!p.enumerable) continue;
         std::string st = !p.style.empty() ? p.style : (p.weight > 550 ? (p.italic ? "Bold Italic" : "Bold") : (p.italic ? "Italic" : "Regular"));
         std::string fn = !p.full.empty() ? p.full : (st == "Regular" ? p.family : p.family + " " + st);
-        add(p.family, p.sec_family, st, fn, p.path, p.index, p.weight, p.italic, true);
+        add(p.family, { p.sec_family }, st, fn, p.path, p.index, p.weight, p.italic, true);
     }
-    for (const host_face &h : hf) add(h.family, "", h.style, h.full, h.path, h.index, h.weight, h.italic, false);
+    for (const host_face &h : hf) add(h.family, h.own, h.style, h.full, h.path, h.index, h.weight, h.italic, false);
     /* Marlett is a built-in Windows TrueType symbol font (always present in EnumFontFamilies/SYMBOL_CHARSET) */
     if (by_name.find("marlett") == by_name.end()) {
         std::string bp; int bi = 0;
@@ -3673,7 +3681,7 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
         }
         if (bp.empty()) for (const enum_family &fam : enum_families) if (!fam.faces.empty()) { bp = fam.faces[0].path; bi = fam.faces[0].index; break; }
         if (!bp.empty()) {
-            add("Marlett", "", "Regular", "Marlett", bp, bi, 400, false, false);
+            add("Marlett", {}, "Regular", "Marlett", bp, bi, 400, false, false);
             enum_families[by_name["marlett"]].faces[0].symbol_only = true;
         }
     }
@@ -3688,7 +3696,7 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
         if (src_fam) {
             std::vector<enum_face> copy_faces = src_fam->faces;
             for (const enum_face &ef : copy_faces)
-                add("Segoe UI", "", ef.style, ef.style == "Regular" ? "Segoe UI" : ("Segoe UI " + ef.style), ef.path, ef.index, ef.weight, ef.italic, false);
+                add("Segoe UI", {}, ef.style, ef.style == "Regular" ? "Segoe UI" : ("Segoe UI " + ef.style), ef.path, ef.index, ef.weight, ef.italic, false);
         }
     }
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
@@ -4071,7 +4079,7 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
         gdi_guard g;
         filter = lower_u(english_name(filter));
         auto picked = [&](const enum_family &fam, const enum_face &e) {
-            return filter.empty() || fam.lname == filter || e.lfull == filter || e.lfull31 == filter || (!e.lsec_family.empty() && e.lsec_family == filter);
+            return filter.empty() || fam.lname == filter || e.called(filter);
         };
         read_matching(picked, filter.empty());
         bool matched = false, raster_matched = false;
@@ -4217,7 +4225,7 @@ void tt_gdi_family_names(std::vector<std::u16string> &out)
             found |= fam.lname == l;
             sub_found |= fam.lname == lsub;
             if (l != "arial")   /* EnumFontFamiliesEx adds Arial unless a family has that name, whatever a face is called */
-                for (const enum_face &e : fam.faces) found |= e.lfull == l || e.lfull31 == l || e.lsec_family == l;
+                for (const enum_face &e : fam.faces) found |= e.called(l);
         }
         if (!found && (metric_family(l) || metric_family(lsub) || sub_found)) add(name);
     }

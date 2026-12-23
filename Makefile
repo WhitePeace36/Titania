@@ -578,6 +578,7 @@ $(BUILD)/tests/test_held_files_1440.exe: | $(BUILD)/tests/held_sync.so $(BUILD)/
 $(BUILD)/tests/test_perf_storm_ui_media_ole_1440.exe: TEST_LIBS += -lwindowscodecs -lmfplat -lmfuuid
 $(BUILD)/tests/test_perf_storm_wayland_wsi_1440.exe: TEST_LIBS += -ldwmapi
 $(BUILD)/tests/test_opt_gdiplus_font_text_1440.exe: TEST_LIBS += -lgdiplus -lole32
+$(BUILD)/tests/test_font_lists_1440.exe: TEST_LIBS += -lgdiplus
 $(BUILD)/tests/test_gdi_guest_memory_1440.exe: TEST_LIBS += -lusp10 -lgdi32
 $(BUILD)/tests/test_suspend_after_unwind_1440.exe: TEST_LIBS += -lrpcrt4
 # the loader order of gdiplus (tests/gdiplus_order.c): a fake of Wine's PE gdiplus.dll in its own directory
