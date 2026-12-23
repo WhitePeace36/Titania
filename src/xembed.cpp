@@ -190,10 +190,12 @@ void *reader(void *arg)
             pthread_mutex_lock(&c->lock);
             bool first = !c->has_origin, was = c->lost, lost = m.id && c->bitmap_there;
             c->origin = { (int32_t)m.offset, (int32_t)m.stride }; c->has_origin = true;
-            c->regained = was && !lost && c->drew <= m.stamp;   /* (E can draw before this message is read) */
+            bool regained = was && !lost && c->drew <= m.stamp, ask = regained && !c->regained;   /* (E can draw before this message is read) */
+            c->regained = regained;
             c->lost = lost || c->regained;
             bool same = !first && c->lost == was;
             pthread_mutex_unlock(&c->lock);
+            if (ask) tt_user_xembed_parent_shown(c->e);   /* what E drew is gone: it paints again */
             if (same) break;
         }
         [[fallthrough]];

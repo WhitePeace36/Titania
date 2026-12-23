@@ -2111,6 +2111,12 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
     if (msg == WM_MOUSEMOVE) track_motion();
 }
+/* E's process: the parent is on screen again, so E and what is under it paint, as the children of its own process do */
+void tt_user_xembed_parent_shown(HWND eh)
+{
+    tt_window *e = tt_window_get(eh);
+    if (e && !e->destroyed && e->visible && !tt_window_is_unredirected_layered(e)) redraw_tree(e);
+}
 /* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
 static void xembed_killfocus_run(void *arg)
 {

@@ -39,6 +39,7 @@
 #include <climits>
 
 extern bool tt_window_draws_nowhere(tt_window *w);   /* user32_ext.cpp */
+int tt_xembed_test_place;   /* test hook (TitaniaXembedTest -9): ms the next relayout_one waits before its lock, -1: it did */
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
@@ -967,7 +968,7 @@ struct embed {
     int presenters;              /* swapchains of the child's process on it: GDI frames wait meanwhile */
     bool dead, focus, captured, placed_once;
     remote_buf *last;            /* the shm frame committed last (test hook) */
-    LONG dmg_right, dmg_bottom;  /* how far the damage of the shm frames went since the test hook looked */
+    LONG dmg_right, dmg_bottom;  /* how far the damage of the shm frames went since the test hook looked (nothing before its first look) */
     uint64_t frames_shm, frames_dmabuf;
     bool viewable = false;       /* placed on a shown toplevel with something not clipped away */
     bool shows = false;          /* the same without a compositor (headless: geometry and input only) */
@@ -990,6 +991,7 @@ struct embed {
 /* live ones (dead records leave the list, the structs stay: channels name them) */
 std::vector<embed *> embeds;
 int nembeds;   /* live ones, read without the lock */
+bool dmg_wanted;   /* the test hook looked at the damage once: it is kept from then on */
 embed *hover, *grab, *kbd;   /* the pointer is over it / a button went down over it / it has the keyboard focus */
 embed *cursor_by;            /* its cursor shape is shown (the pointer is over it): P's goes back when it leaves */
 bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapply once the lock is let go */
@@ -1034,7 +1036,7 @@ bool show_embed(channel *c, const frame &f)
     c->committed++;
     if (c->ctl) {
         e->frames_shm++; e->last = b;
-        e->dmg_right = std::max(e->dmg_right, f.dmg.right); e->dmg_bottom = std::max(e->dmg_bottom, f.dmg.bottom);
+        if (__builtin_expect(dmg_wanted, 0)) { e->dmg_right = std::max(e->dmg_right, f.dmg.right); e->dmg_bottom = std::max(e->dmg_bottom, f.dmg.bottom); }
     } else { e->frames_dmabuf++; e->last = NULL; }
     c->in_flight = true; c->flight_since = now_ms();
     tt_milestone(TT_MS_FRAME_REMOTE, "frame (another process)");
@@ -1085,9 +1087,9 @@ void relayout_one(embed *e, int level = 0)
     if (nested) { tt_wl_lock(); ok = nested_geometry(e, &top, &pos, &vis, &origin, &input); parent = root_of(e)->parent; tt_wl_unlock(); }
     else ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
     tt_window *tw = ok ? tt_window_get(top) : NULL, *pw = tt_window_get(parent);
-    bool lost = pw && tt_window_draws_nowhere(pw);
     std::vector<embed *> inner;
     bool need_reapply = false;
+    if (int d = __atomic_load_n(&tt_xembed_test_place, __ATOMIC_RELAXED); __builtin_expect(d > 0, 0) && __atomic_compare_exchange_n(&tt_xembed_test_place, &d, -1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) usleep((useconds_t)d * 1000);
     tt_wl_lock();
     if (!e->dead) {
         if (nested) rel = e->rel;
@@ -1120,6 +1122,7 @@ void relayout_one(embed *e, int level = 0)
                 if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; need_reapply = true; }
             }
         }
+        bool lost = pw && tt_window_draws_nowhere(pw);   /* under the lock (this takes none): what another thread read before must not follow on it */
         if (lost != e->lost) { e->lost = lost; e->lost_since = tt_monotonic_100ns(); e->origin_sent = false; }
         if (ok && (!e->origin_sent || origin.x != e->origin.x || origin.y != e->origin.y)) {
             e->origin = origin; e->origin_sent = true;
@@ -1945,6 +1948,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
     if (x == -7) {   /* right << 16 | bottom of the damage of the GDI frames on an embedded child of top since the last look */
         int64_t n = -1;
         tt_wl_lock();
+        dmg_wanted = true;
         for (embed *e : embeds) if (!e->dead && e->top == top && e->frames_shm) { n = (int64_t)e->dmg_right << 16 | e->dmg_bottom; e->dmg_right = e->dmg_bottom = 0; }
         tt_wl_unlock();
         return n;

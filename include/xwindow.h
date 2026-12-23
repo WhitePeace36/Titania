@@ -230,6 +230,7 @@ void tt_user_xembed_killfocus(HWND e);
  * or gave it up (NULL); P's focus window is told */
 int tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* 1 taken, 0 refused (P hidden or disabled), -1 refused: P's toplevel is not active */
 void tt_user_xembed_focusin(HWND e, HWND focus);   /* E's process: XE_FOCUSIN */
+void tt_user_xembed_parent_shown(HWND e);   /* E's process: XE_PARENT, the parent is on screen again */
 void tt_user_cursor_reapply(void);         /* P's process: the pointer left an embedded child (its cursor was shown) */
 int tt_wl_test_cursor_idc(void);
 void tt_wl_set_cursor_shape(int idc);
