@@ -30,6 +30,8 @@
 #include <time.h>
 #include <new>
 
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
+
 TT_GUID(IID_IMFSinkWriter, 0x3137f1cd, 0xfe5e, 0x4805, 0xa5, 0xd8, 0xfb, 0x47, 0x74, 0x48, 0xcb, 0x3d);
 TT_GUID(IID_IMFSinkWriterEx, 0x588d72ab, 0x5bc1, 0x496a, 0x87, 0x14, 0xb7, 0x06, 0x17, 0x14, 0x1b, 0x25);
 TT_GUID(IID_IMFSinkWriterEncoderConfig, 0x17c3779e, 0x3cde, 0x4ede, 0x8c, 0x60, 0x38, 0x99, 0xf5, 0xf5, 0x3a, 0xd6);
@@ -648,7 +650,7 @@ public:
                 if (!on_worker()) wait_worker = true;
             }
             if (wait_worker) {
-                while (!exited_) pthread_cond_wait(&cond_, &lock_);
+                while (!exited_ && !tt_process_in_exit_process()) pthread_cond_wait(&cond_, &lock_);
             }
             pthread_mutex_unlock(&lock_);
             unref();

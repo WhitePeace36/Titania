@@ -39,6 +39,8 @@
 #include <string>
 #include <vector>
 
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
+
 /* ================================================================== SDK layouts (wmsdkidl.h, wmsbuffer.h) */
 
 enum : HRESULT {
@@ -2850,7 +2852,7 @@ public:
             if (running_) {
                 stop_req_ = true;
                 pthread_cond_broadcast(&cv_);
-                while (running_) pthread_cond_wait(&cv_, &lock_);
+                while (running_ && !tt_process_in_exit_process()) pthread_cond_wait(&cv_, &lock_);
             }
         }
         pthread_cond_destroy(&cv_);
@@ -3559,7 +3561,7 @@ struct AsyncState {
             if (!running) return;
             stop_req = true;
             pthread_cond_broadcast(&cv);
-            while (running) pthread_cond_wait(&cv, &mu);
+            while (running && !tt_process_in_exit_process()) pthread_cond_wait(&cv, &mu);
         }
     };
 
@@ -4190,15 +4192,20 @@ public:
     /* stops the delivery thread: waits for WMT_CLOSED unless called from the thread itself */
     HRESULT close()
     {
-        tt::ScopedLock l(st_->lock);
-        if (!st_->thread) return NS_E_INVALID_REQUEST;
-        bool again = st_->closing;
-        if (!again) {
-            st_->closing = true;
-            st_->ops.push_back({ OP_CLOSE });
-            pthread_cond_broadcast(&st_->cond);
+        AsyncState *st = st_;   /* the program may release this reader in WMT_CLOSED */
+        st->ref();
+        bool again;
+        {
+            tt::ScopedLock l(st->lock);
+            again = st->closing || !st->thread;
+            if (st->thread && !again) {
+                st->closing = true;
+                st->ops.push_back({ OP_CLOSE });
+                pthread_cond_broadcast(&st->cond);
+            }
+            if (AsyncState::tl_state != st) while (st->thread && !tt_process_in_exit_process()) pthread_cond_wait(&st->cond, &st->lock);
         }
-        if (AsyncState::tl_state != st_) while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
+        st->unref();
         return again ? NS_E_INVALID_REQUEST : S_OK;
     }
     ~AsyncReader()

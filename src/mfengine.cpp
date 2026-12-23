@@ -17,7 +17,8 @@
  * Threads: the engine has its own worker (a Windows thread). Every IMFMediaEngineNotify callback
  * comes from it, in order, except MF_MEDIA_ENGINE_EVENT_SEEKING (and, when paused, SEEKED and
  * TIMEUPDATE), which Windows sends from inside SetCurrentTime. API calls change the state at once and
- * queue the work; Shutdown waits for the worker unless called from a callback.
+ * queue the work; Shutdown waits for the worker unless called from a callback, and answers no sent messages
+ * meanwhile. The last Release without a Shutdown ends nothing: the engine holds references to itself until then.
  *
  * Not yet: the windowless swap chain mode, effects (InsertVideoEffect/InsertAudioEffect), media
  * source extensions and media keys, balance (stored, not applied), stereo 3D, D3D12 textures.
@@ -28,7 +29,6 @@
 #include "util/call_refs.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
-#include "util/sent_messages.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -43,6 +43,7 @@
 #include <vector>
 
 using namespace tt_mfattr;
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: the other threads are ended, or about to be */
 
 TT_GUID(CLSID_MFMediaEngineClassFactory, 0xb44392da, 0x499b, 0x446b, 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5);
 TT_GUID(IID_IMFMediaEngine, 0x98a1b0bb, 0x03eb, 0x4935, 0xae, 0x7c, 0x93, 0xc1, 0xfa, 0x0e, 0x1c, 0x93);
@@ -325,7 +326,8 @@ public:
 class Engine final : public IMFMediaEngineEx_ {
 public:
     EngineGetService get_service_{ this };
-    LONG app_refs_ = 1, refs_ = 1;   /* the application's COM references; internal references (+1 while app_refs_) */
+    static constexpr LONG SELF_REFS = 16;   /* the engine's own until Shutdown: Windows 11's last Release returns 0x10 (recorded) */
+    LONG app_refs_ = 1 + SELF_REFS, refs_ = 1;   /* COM references; internal references (+1 while app_refs_) */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     /* configuration */
@@ -525,7 +527,7 @@ public:
             pthread_mutex_lock(&lock_);
             if (c.kind == C_SHUTDOWN) break;
         }
-        if (!__atomic_load_n(&app_refs_, __ATOMIC_ACQUIRE)) {   /* the last Release came in a callback, or waits for worker_done_ */
+        if (__atomic_load_n(&app_refs_, __ATOMIC_ACQUIRE) <= 0) {   /* the last Release came in a callback, or waits for worker_done_ */
             pthread_mutex_unlock(&lock_);
             drop_program_objects();
             pthread_mutex_lock(&lock_);
@@ -539,20 +541,17 @@ public:
         if (last) delete this;
     }
     bool on_worker_locked() { return worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))(); }
-    /* no callback after it: waits for the worker's end and answers sent messages, a callback may be sending one (at
-     * most 10 s, in case a callback blocks on the caller in another way). false: in a callback, or not over */
+    /* no callback after it: waits for the worker's end, at most 10 s, in case a callback blocks on the caller. Answers no
+     * sent messages, as recorded on Windows 11. false: in a callback, or not over, or ended by ExitProcess (bug: 10 s) */
     bool wait_worker()
     {
         tt::ScopedLock l(lock_);
         if (on_worker_locked()) return false;
-        struct timespec end, now;
+        struct timespec end;
         clock_gettime(CLOCK_MONOTONIC, &end);
         end.tv_sec += 10;
-        while (!worker_done_) {
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec)) return false;
-            tt::cond_wait_answering(&cond_, &lock_);
-        }
+        while (!worker_done_)
+            if (tt_process_in_exit_process() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return worker_done_;
         return true;
     }
     double current_time_locked()
@@ -1300,12 +1299,14 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            Shutdown();
-            if (wait_worker()) drop_program_objects();   /* after a Shutdown in a callback too */
-            unref();
-        }
+        if (!r) gone();
         return (ULONG)r;
+    }
+    void gone()   /* the last COM reference */
+    {
+        Shutdown();
+        if (wait_worker()) drop_program_objects();   /* after a Shutdown in a callback too */
+        unref();
     }
 
     /* ---- IMFMediaEngine ---- */
@@ -1685,6 +1686,7 @@ public:
         }
         wait_worker();   /* in a callback: the worker shuts down after it */
         drop_notify(n);   /* the program may free or unload its callback once Shutdown has returned */
+        if (!__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) gone();   /* bug: freed here when a callback released it meanwhile */
         return S_OK;
     }
 
@@ -2537,6 +2539,7 @@ public:
         if (!tt_mf_thread(Engine::worker_main, e)) {
             e->unref();
             e->shutdown_ = e->worker_done_ = true;
+            e->app_refs_ = 1;
             e->Release();
             return E_OUTOFMEMORY;
         }

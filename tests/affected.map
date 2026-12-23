@@ -10182,3 +10182,10 @@ src/shlwapi_int.h              ^test_data_loss_1440 copies\b
 src/dshow_base.cpp             ^(test_media_clock_1440|test_cancel_stop_1440 hooks)\b
 src/msacm.cpp                  ^test_media_clock_1440\b
 tests/test_media_clock_1440.c  ^test_media_clock_1440\b
+src/mfplay.cpp                 ^test_players_1440\b
+src/mfengine.cpp               ^test_players_1440\b
+src/mfsession.cpp              ^test_players_1440\b
+src/mfreader.cpp               ^test_players_1440\b
+src/wmvcore.cpp                ^test_players_1440\b
+src/mfwriter.cpp               ^test_players_1440\b
+tests/test_players_1440.c      ^test_players_1440\b

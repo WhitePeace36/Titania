@@ -39,6 +39,8 @@
 using namespace tt_mfattr;
 
 /* private IIDs: Titania's own objects behind interface pointers */
+TT_GUID(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, 0x5ad914d2, 0x9b45, 0x4a8d, 0xa2, 0xc0, 0x81, 0xd1, 0xe5, 0xb, 0xfb, 0x7);
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
 TT_GUID(IID_TtTopologyNode, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x01);
 TT_GUID(IID_TtTopology, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x02);
 TT_GUID(IID_TtPresentationClock, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x03);
@@ -2423,7 +2425,7 @@ void PresentationClock::stop_poll()
     poll_stop_ = true;
     pthread_cond_broadcast(&poll_cond_);
     if (has_poll_tid_ && pthread_equal(pthread_self(), poll_tid_)) return;
-    while (poll_running_ && poll_stop_) pthread_cond_wait(&poll_cond_, &lock_);
+    while (poll_running_ && poll_stop_ && !tt_process_in_exit_process()) pthread_cond_wait(&poll_cond_, &lock_);
 }
 void PresentationClock::poll_proc(void *arg)
 {
@@ -2771,7 +2773,8 @@ struct Branch {
     IMFMediaSink_ *media_sink = nullptr;
     std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
     int sink_requests = 0, source_pending = 0;
-    bool source_eos = false, marker_sent = false, done = false, failed = false;
+    bool source_eos = false, marker_sent = false, done = false, failed = false, cut = false;
+    LONGLONG stop_pos = 0;   /* the node's MF_TOPONODE_MEDIASTOP; 0: to the end. cut: ended there */
     bool has_markin = false, trim_active = false;
     LONGLONG trim_pos = 0;
     IMFSample_ *trim_held = nullptr;
@@ -2792,7 +2795,7 @@ struct Branch {
         trim_active = false;
         early_eos = false;
         source_pending = 0;
-        source_eos = marker_sent = done = failed = false;
+        source_eos = marker_sent = done = failed = cut = false;
         for (size_t i = 0; i < drained.size(); i++) {
             drained[i] = false;
             if (i < mft_waiting_input.size()) mft_waiting_input[i] = false;
@@ -2832,6 +2835,7 @@ public:
     LONGLONG start_pos_ = 0;
     PROPVARIANT pending_pos_ = {};
     bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false, source_eop_ = false;
+    bool notify_time_ = false;   /* a topology was set: its first start sends MESessionNotifyPresentationTime */
     bool attached_ = false, sinks_clocked_ = false, sinks_listening_ = false;
     bool pending_init_rate_ = false;
     float pending_init_rate_val_ = 1.0f;
@@ -3014,7 +3018,7 @@ public:
         sinks_clocked_ = false;
         sinks_listening_ = false;
         pending_init_rate_ = false;
-        source_eop_ = false;
+        source_eop_ = notify_time_ = false;
         tt_mf_ifaces::session_ext_set_topology(ext_, nullptr);
         std::vector<ComRef<IMFMediaSource_>> old_sources;
         std::vector<ComRef<IMFMediaSink_>> old_sinks;
@@ -3127,6 +3131,8 @@ public:
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
             }
             { tt::AppCall app; sd->GetStreamIdentifier(&b.stream_id); sd->Release(); }
+            UINT64 stop = 0;
+            if (n->GetUINT64(MF_TOPONODE_MEDIASTOP, &stop) >= 0) b.stop_pos = (LONGLONG)stop;
             while (!cur->outputs_.empty() && cur->outputs_[0].node) {
                 DWORD in_idx = cur->outputs_[0].index;
                 cur = cur->outputs_[0].node;
@@ -3406,6 +3412,13 @@ public:
         while (b.sink_requests > 0 && !b.marker_sent) {
             IMFSample_ *s = nullptr;
             Pull p = pull(b, b.transforms.size(), &s);
+            /* shortcut: ends with a whole sample; cut the last sound sample when the 50 ms of a wave file matter */
+            LONGLONG at = 0;
+            if (p == GOT && b.stop_pos > 0 && s->GetSampleTime(&at) >= 0 && at >= b.stop_pos) {
+                { tt::AppCall app; s->Release(); }
+                b.source_eos = b.cut = true;
+                p = END;
+            }
             if (p == GOT) {
                 if (b.trim_active) {
                     LONGLONG st = 0, sd = 0;
@@ -3449,12 +3462,12 @@ public:
     void check_end()
     {
         if (ended_ || exec_state_ != STARTED || pending_ != P_NONE || branches_.empty()) return;
-        bool any_failed = false;
+        bool over = source_eop_;
         for (auto &b : branches_) {
             if (!b.done) return;
-            if (b.failed) any_failed = true;
+            if (b.failed || b.cut) over = true;
         }
-        if (!source_eop_ && !any_failed) return;
+        if (!over) return;
         ended_ = true;
         source_eop_ = false;
         session_event(MEEndOfPresentation, S_OK);
@@ -3881,6 +3894,15 @@ public:
         first_start_ = false;
         IMFMediaEvent_ *e;
         static const GUID null = {};
+        if (notify_time_ && status >= 0) {
+            notify_time_ = false;
+            tt_mf_create_media_event(MESessionNotifyPresentationTime, null, S_OK, nullptr, &e);
+            e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME, (UINT64)start_pos_);
+            e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
+            e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, (UINT64)start_pos_);
+            queue_->QueueEvent(e);
+            e->Release();
+        }
         tt_mf_create_media_event(MESessionStarted, null, status, nullptr, &e);
         e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
         queue_->QueueEvent(e);
@@ -4140,6 +4162,7 @@ public:
                 { tt::ScopedLock lk(lock_); topo_ = t; }
                 tt_mf_ifaces::session_ext_set_topology(ext_, t);
                 hr = build(t);
+                notify_time_ = hr >= 0;
                 if (hr < 0) teardown();
             }
             PROPVARIANT pv; memset(&pv, 0, sizeof pv);
@@ -4501,7 +4524,7 @@ public:
             for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
         } else if (wait_drain) {
             tt::ScopedLock l(lock_);
-            while (!shutdown_done_ && draining_) pthread_cond_wait(&drain_cond_, &lock_);
+            while (!shutdown_done_ && draining_ && !tt_process_in_exit_process()) pthread_cond_wait(&drain_cond_, &lock_);
         }
         if (clk) { clk->shutdown(); clk->Release(); }
         return S_OK;
