@@ -765,6 +765,8 @@ struct FuncDrv {
     DWORD_PTR drv_id = 0;
     HANDLE hinst = nullptr;
     bool wide = false;
+    DWORD support = 0;   /* as acmDriverEnum tells it */
+    unsigned nr = 0;     /* counts the drivers up */
     /* under `lock`: calls in the procedure (not acmDriverRemove's own), open instances, acmDriverRemove calls: running (all on
      * the thread `remover`) and waiting for it */
     unsigned users = 0, opens = 0, removes = 0, waiters = 0;
@@ -1400,6 +1402,19 @@ static WINAPI MMRESULT tt_acmDriverEnum(BOOL (WINAPI *cb)(HANDLE, DWORD_PTR, DWO
 {
     if (!cb) return MMSYSERR_INVALPARAM;
     if (flags & ~(ENUM_NOLOCAL | ENUM_DISABLED)) return MMSYSERR_INVALFLAG;
+    /* the program's own drivers first: they have priority (acmDriverAdd's documentation). The callback may add and remove some */
+    for (unsigned last = 0; !(flags & ENUM_NOLOCAL);) {
+        FuncDrv *next = nullptr;
+        DWORD support = 0;
+        {
+            tt::ScopedLock l(lock);
+            for (FuncDrv *fd : func_drvs) if (fd->nr > last && (!next || fd->nr < next->nr)) next = fd;
+            if (!next) break;
+            last = next->nr;
+            support = next->support;
+        }
+        if (!cb((HANDLE)next, inst, support)) return MMSYSERR_NOERROR;
+    }
     for (auto &d : drvs) {
         if (d.disabled && !(flags & ENUM_DISABLED)) continue;
         if (!cb((HANDLE)&d, inst, d.support | (d.disabled ? SUPPORT_DISABLED : 0))) break;
@@ -1497,6 +1512,23 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     *phadid = (HANDLE)d;
     return MMSYSERR_NOERROR;
 }
+/* what acmDriverAdd asks a driver that is open. Recorded on Windows 11 (run16 p5_sweep169, q1440.acm.steps.add): the details, each
+ * format tag, whether it has a configuration dialog and an about box (-1: only the question) */
+template <class C, class T> static MMRESULT ask_driver(FuncDrv *fd)
+{
+    DRIVERDETAILS_<C> dd = {};
+    dd.cbStruct = sizeof dd;
+    if (MMRESULT r = (MMRESULT)fd->proc(fd->drv_id, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&dd, 0)) return r;
+    fd->support = dd.fdwSupport | SUPPORT_LOCAL;
+    for (DWORD i = 0; i < dd.cFormatTags; i++) {
+        T t = {};
+        t.cbStruct = sizeof t; t.dwFormatTagIndex = i;
+        if (fd->proc(fd->drv_id, (HANDLE)fd, 0x6019 /* ACMDM_FORMATTAG_DETAILS */, (LPARAM)&t, 0 /* ACM_FORMATTAGDETAILSF_INDEX */)) break;
+    }
+    fd->proc(fd->drv_id, (HANDLE)fd, 0x0008 /* DRV_QUERYCONFIGURE */, 0, 0);
+    fd->proc(fd->drv_id, (HANDLE)fd, 0x600B /* ACMDM_DRIVER_ABOUT */, -1, 0);
+    return MMSYSERR_NOERROR;
+}
 /* installable drivers are not loaded (the built-in codecs cover what Windows ships); the
  * notification window of ACM_DRIVERADDF_NOTIFYHWND is accepted */
 static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags, bool wide)
@@ -1532,16 +1564,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
         }
         fd->drv_id = did;
-        MMRESULT dr;
-        if (wide) {
-            DRIVERDETAILS_<WCHAR> tmp = {};
-            tmp.cbStruct = sizeof tmp;
-            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-        } else {
-            DRIVERDETAILS_<char> tmp = {};
-            tmp.cbStruct = sizeof tmp;
-            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
-        }
+        MMRESULT dr = wide ? ask_driver<WCHAR, ACMFORMATTAGDETAILSW_>(fd) : ask_driver<char, ACMFORMATTAGDETAILSA_>(fd);
         if (dr) {
             proc(did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
             proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
@@ -1549,8 +1572,9 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             delete fd;
             return dr;
         }
-        { tt::ScopedLock l(lock); func_drvs.insert(fd); }
+        { tt::ScopedLock l(lock); static unsigned added; fd->nr = ++added; func_drvs.insert(fd); }
         *phadid = (HANDLE)fd;
+        tt_set_last_error(0);   /* (recorded, as above) */
         return MMSYSERR_NOERROR;
     }
     case 1:   /* ACM_DRIVERADDF_NAME */
@@ -1595,7 +1619,8 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             while (!fd->gone && fd->remover && fd->remover != me) pthread_cond_wait(&idle, &lock);
             fd->waiters--;
             if (fd->gone) { forget_removed(fd); return MMSYSERR_INVALHANDLE; }
-            if (fd->opens || fd->closing) return MMSYSERR_ALLOCATED;   /* (inferred for the DRV_CLOSE of acmDriverRemove) */
+            if (fd->opens) { tt_set_last_error(0); return MMSYSERR_ALLOCATED; }   /* (recorded: q1440.acm.acmDriverRemove.driver_is_open) */
+            if (fd->closing) return MMSYSERR_ALLOCATED;   /* (inferred for the DRV_CLOSE of acmDriverRemove) */
             fd->remover = me;
             fd->removes++;
             on_unwind.held(fd);

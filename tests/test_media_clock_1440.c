@@ -86,12 +86,87 @@ static void clock_idle(void)
     CloseHandle(ev);
 }
 
+/* ---- a driver of the program (recorded on Windows 11, run16 p5_sweep169, q1440.acm.steps.*, x64 = x86) */
+static char said[300];
+static UINT stay_at; static HANDLE inside;
+static LRESULT CALLBACK driver(DWORD_PTR id, HDRVR h, UINT m, LPARAM a, LPARAM b)
+{
+    (void)id; (void)h;
+    sprintf(said + strlen(said), " %x", m);
+    if (m == stay_at) { stay_at = 0; SetEvent(inside); Sleep(INFINITE); }
+    if (m == 0x600A) {   /* ACMDM_DRIVER_DETAILS */
+        ACMDRIVERDETAILSW d = { .cbStruct = sizeof d, .fccType = ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC, .wMid = 1, .wPid = 1, .vdwACM = 0x04000000, .fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC, .cFormatTags = 1 };
+        memcpy((void *)a, &d, sizeof d);
+        return 0;
+    }
+    if (m == 0x6019) {   /* ACMDM_FORMATTAG_DETAILS */
+        ACMFORMATTAGDETAILSW *t = (void *)a, d = { .cbStruct = sizeof d, .dwFormatTag = WAVE_FORMAT_PCM, .cbFormatSize = 16, .fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC, .cStandardFormats = 1 };
+        CHECK(t->cbStruct == sizeof d && !t->dwFormatTagIndex && b == ACM_FORMATTAGDETAILSF_INDEX, "ACMDM_FORMATTAG_DETAILS: size %lu, index %lu, flags %ld", t->cbStruct, t->dwFormatTagIndex, (long)b);
+        *t = d;
+        return 0;
+    }
+    if (m == 0x600B) CHECK(a == -1, "ACMDM_DRIVER_ABOUT asks for a window: %ld", (long)a);   /* -1: only the question whether there is one */
+    return m <= 6 ? 1 : MMSYSERR_NOTSUPPORTED;
+}
+static struct { HACMDRIVERID ours; int all, found; DWORD support; } seen;
+static BOOL CALLBACK count_driver(HACMDRIVERID id, DWORD_PTR stop, DWORD support)
+{
+    seen.all++;
+    if (id == seen.ours) { seen.found++; seen.support = support; }
+    return !stop;
+}
+static void enumerate(HACMDRIVERID ours, DWORD_PTR stop, DWORD flags)
+{
+    memset(&seen, 0, sizeof seen);
+    seen.ours = ours;
+    MMRESULT r = acmDriverEnum(count_driver, stop, flags);
+    CHECK(!r, "acmDriverEnum: %u", r);
+}
+static BOOL CALLBACK remove_it(HACMDRIVERID id, DWORD_PTR ours, DWORD support)
+{
+    (void)support;
+    if (id == (HACMDRIVERID)ours) CHECK(!acmDriverRemove(id, 0), "acmDriverRemove inside acmDriverEnum");
+    seen.all++;
+    return TRUE;
+}
+static void acm_driver(void)
+{
+    HACMDRIVERID id = NULL; HACMDRIVER had = NULL;
+    MMRESULT r;
+    enumerate(NULL, 0, 0);
+    int built_in = seen.all;
+    SetLastError(0xDEADBEEF);
+    r = acmDriverAddW(&id, GetModuleHandleW(NULL), (LPARAM)driver, 0, ACM_DRIVERADDF_FUNCTION);
+    CHECK(!r && GetLastError() == 0, "acmDriverAdd: %u, last error %#lx", r, GetLastError());
+    CHECK(!strcmp(said, " 1 2 3 600a 6019 8 600b"), "acmDriverAdd sends%s", said);
+    enumerate(id, 0, 0);
+    CHECK(seen.found == 1 && seen.all == built_in + 1 && seen.support == (ACMDRIVERDETAILS_SUPPORTF_CODEC | ACMDRIVERDETAILS_SUPPORTF_LOCAL),
+          "acmDriverEnum: %d drivers, ours %d times with %#lx", seen.all, seen.found, seen.support);
+    enumerate(id, 0, ACM_DRIVERENUMF_NOLOCAL);
+    CHECK(!seen.found && seen.all == built_in, "acmDriverEnum without local drivers: %d, ours %d times", seen.all, seen.found);
+    enumerate(id, 1, 0);
+    CHECK(seen.all == 1, "acmDriverEnum went on to %d after FALSE", seen.all);
+    said[0] = 0;
+    r = acmDriverOpen(&had, id, 0);
+    CHECK(!r, "acmDriverOpen: %u", r);
+    SetLastError(0xDEADBEEF);
+    r = acmDriverRemove(id, 0);
+    CHECK(r == MMSYSERR_ALLOCATED && GetLastError() == 0, "acmDriverRemove of an open driver: %u, last error %#lx", r, GetLastError());
+    CHECK(!(r = acmDriverClose(had, 0)), "acmDriverClose: %u", r);
+    seen.all = 0;
+    CHECK(!acmDriverEnum(remove_it, (DWORD_PTR)id, 0) && seen.all == built_in + 1, "a driver removed in the enumeration: %d", seen.all);
+    CHECK(!strcmp(said, " 3 4 4 5 6"), "open, close and remove send%s", said);
+    enumerate(id, 0, 0);
+    CHECK(!seen.found && seen.all == built_in, "after acmDriverRemove: %d, ours %d times", seen.all, seen.found);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     amstream_first();
     clock_idle();
+    acm_driver();
     CoUninitialize();
     if (!fails) printf("TEST_MEDIA_CLOCK_1440 OK\n");
     return fails != 0;
