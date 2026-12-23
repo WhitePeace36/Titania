@@ -2389,7 +2389,7 @@ unsigned tt_session_look_ms(void) { return test_hook("test-fast") ? 100 : 1000; 
  * seconds, so services.exe could end before a child that was held up or still started the boot's services */
 static bool hosts_ended(unsigned look)
 {
-    const uint64_t end = now_ms() + (test_hook("test-short-limit") ? 1000 : 10000);
+    const uint64_t end = now_ms() + 10000 / (test_hook("test-short-limit") ? 10 : 1);
     for (int gone = 0;;) {
         bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends; one of another container on the prefix counts too: up to 10 s longer) */
         for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
