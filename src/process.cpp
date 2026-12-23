@@ -3612,6 +3612,7 @@ int main(int argc, char **argv)
     tt_suspend_init();
     peb_init();
     tt_spawn_child_init();
+    { extern void tt_proclist_publish(void); tt_proclist_publish(); }
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     if (steam_launcher) {
         char *sargv[2] = { (char *)"C:\\Program Files (x86)\\Steam\\steam.exe", NULL };

@@ -1434,6 +1434,20 @@ int tt_thread_impersonation_level(void)
     token_unref(t);
     return lv;
 }
+/* Who asks NtQuerySystemInformation for what the kernel knows of others (classes 11, 16, 64, 66, 77, 148; recorded, sweep238):
+ * 1 a thread that impersonates at anonymous or identification level, 2 the anonymous logon, 3 one below medium integrity, else 0 */
+int tt_kernel_info_caller(void)
+{
+    token *t = thread_token(tt_current());
+    if (!t) return tt_process_il() < 8192 ? 3 : 0;
+    int r;
+    {
+        tt::ScopedLock l(t->lock);
+        r = (t->kind & 0xFFu) < 2 ? 1 : t->kind & IMP_ANONYMOUS ? 2 : token_il(t) < 8192 ? 3 : 0;
+    }
+    token_unref(t);
+    return r;
+}
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
 bool tt_privilege_enabled(DWORD luid)
 {

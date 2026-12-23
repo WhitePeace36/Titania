@@ -310,6 +310,11 @@ static void test_pillar1_sysinfo(void)
             struct SHE_EX { void *Obj; ULONG_PTR Pid, HandleVal; ULONG Access; USHORT BackTrace, TypeIdx; ULONG Attrs, Reserved; };
             DWORD self_pid = GetCurrentProcessId();
 
+            /* an Object only with SeDebugPrivilege (recorded: sweep238 handles2.Object.no_debug_privilege never in both classes,
+             * .debug_privilege always; without it: tests/handle_list_1440.c, tests/ntdll.c) */
+            LONG (WINAPI *pRtlAdjustPrivilege)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlAdjustPrivilege");
+            BOOLEAN was = FALSE;
+            CHECK(pRtlAdjustPrivilege(20 /* SeDebugPrivilege */, TRUE, FALSE, &was) == 0, "SeDebugPrivilege");
             for (int ext = 0; ext <= 1; ext++) {
                 int cls = ext ? 64 : 16;
                 ULONG sz = 65536, got = 0;
@@ -355,6 +360,7 @@ static void test_pillar1_sysinfo(void)
                     HeapFree(GetProcessHeap(), 0, buf);
                 }
             }
+            pRtlAdjustPrivilege(20, was, FALSE, &was);
             CloseHandle(ev);
         }
     }

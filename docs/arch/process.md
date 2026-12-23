@@ -45,6 +45,12 @@ never open (`OpenProcess`: 0 `ERROR_INVALID_PARAMETER`, 4 `ERROR_ACCESS_DENIED`)
 `PID_MAX_LIMIT`. Each process writes an entry and a page with its thread ids into
 `$XDG_RUNTIME_DIR/titania-<prefix hash>/procs` (without `XDG_RUNTIME_DIR` under `$TMPDIR` or `/tmp`).
 
+**The handles of other processes** (`NtQuerySystemInformation` classes 64 and 16, `NtQueryInformationProcess` classes 51
+and 58): the page also says how many handles are open and where the handle table lies (`src/handle_table.h`), and the
+asking process reads the rows out of the other's memory (`/proc/<pid>/mem`, `remote_handles` in `src/ntdll.cpp`). Nobody is asked or
+locked, so a stopped or hung process is listed too. Not listed: the handles of System and of host processes, which Titania
+does not have, and those of a process Linux does not let us read (Yama `ptrace_scope` 2 and 3).
+
 Limit: processes of one prefix see each other only with the same `XDG_RUNTIME_DIR` and in the same pid namespace. Two
 programs of a prefix in two containers with a private runtime directory each, or one started without the variable
 (ssh, cron), are strangers: no process to one another (`ERROR_INVALID_PARAMETER`), no COM objects or pipes in common. A

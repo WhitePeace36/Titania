@@ -17,12 +17,14 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/clock_sync.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
 #include "util/ascii.h"
 #include "module_lookup.h"
 #include "proclist.h"
+#include "handle_table.h"
 #include "remote_thread.h"
 #include "proc_page.h"
 #include "nt_io.h"
@@ -76,6 +78,7 @@ int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* proc
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 extern "C" uint32_t tt_process_cookie(void);   /* kernel32.cpp */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret);   /* ntdll_sysinfo.cpp */
+int tt_kernel_info_caller(void);   /* security.cpp */
 extern bool tt_nt_resolve_symlinks(std::u16string &nt_path, bool ci, bool *is_dir_out, bool *trailing_dir_out);
 extern bool tt_mailslot_any(void);
 extern bool tt_mailslot_object_name(tt_object *o, std::u16string &out);
@@ -2953,7 +2956,8 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 /* ================================================================== system, process, thread */
 
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret);
-static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret);
+static NTSTATUS_ process_handle_snapshot(DWORD pid, void *buf, ULONG len, ULONG *ret);
+static std::vector<ULONG> process_handle_values(DWORD pid);
 
 /* SystemLocksInformation (12), SystemPoolTagInformation (22), SystemBigPoolInformation (66): lists of kernel objects
  * Titania has none of: a count of 0 in the structure with its one-entry array (bug: STATUS_INFO_LENGTH_MISMATCH at any
@@ -2962,6 +2966,11 @@ static NTSTATUS_ empty_kernel_list_impl(int cls, void *buf, ULONG len, ULONG *re
 {
     /* RTL_PROCESS_LOCKS, SYSTEM_POOLTAG_INFORMATION, SYSTEM_BIGPOOL_INFORMATION */
     ULONG n = cls == 12 ? (TT_64 ? 56u : 40u) : cls == 22 ? (TT_64 ? 48u : 32u) : (TT_64 ? 32u : 16u);
+    if (cls == 66 && buf && len >= n && tt_kernel_info_caller()) {   /* (recorded, sweep238) */
+        const ULONG none = 0;
+        if (!TT_64) { memcpy(buf, &none, sizeof none); if (ret) memcpy(ret, &none, sizeof none); }   /* WoW64 writes its own header */
+        return ST_ACCESS_DENIED;
+    }
     if (ret) memcpy(ret, &n, sizeof n);
     if (len < n || !buf) return ST_INFO_LENGTH_MISMATCH;
     memset(buf, 0, n);
@@ -3024,6 +3033,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     uint8_t qk = (cls >= 0 && cls < 256) ? qsi_tbl[cls] : (TT_64 ? 0 : 2);
     auto set_rl = [&](ULONG v) { if (ret) memcpy(ret, &v, sizeof v); };
     if (qk == 2) return ST_INVALID_INFO_CLASS;
+    if (cls == 11 || cls == 77 || (TT_64 && cls == 148)) {   /* asked before the length (recorded, sweep238) */
+        const int who = tt_kernel_info_caller();
+        if (who && cls != 148) return ST_ACCESS_DENIED;
+        if (who == 1 || who == 2) { set_rl(0u); return who == 1 ? (NTSTATUS_)0xC00000A5 /* STATUS_BAD_IMPERSONATION_LEVEL */ : ST_ACCESS_DENIED; }
+    }
     if (cls == 0 && len != (TT_64 ? 64u : 44u)) {
         set_rl(TT_64 ? 64u : 44u);
         return ST_INFO_LENGTH_MISMATCH;
@@ -3039,6 +3053,10 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             return ST_INVALID_INFO_CLASS;
         if (cls == 2 && len < 312u) { set_rl(0x178u); return ST_INFO_LENGTH_MISMATCH; }
         if (qk == 4) {
+            if (cls == 22 && len >= 128u) {   /* (bug: no size was enough) */
+                if (NTSTATUS_ s = probe_early(len)) return s;
+                return empty_kernel_list(22);
+            }
             if ((cls == 61 || cls == 80 || cls == 141) && len >= 128u) {
                 if (NTSTATUS_ s = probe_early(len)) return s;
                 memset(buf, 0, 128); set_rl(128u); return ST_SUCCESS;
@@ -3998,7 +4016,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (qk == 15 && len < 8u) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 16 && len < 16u) return ST_INFO_LENGTH_MISMATCH;
         if (qk == 18 && (len & 15u)) return ST_INFO_LENGTH_MISMATCH;
-        if (qk == 20 && cls == 51 && len < 16u) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
+        if (qk == 20 && cls == 51) {   /* before the handle; WoW64 wants room for one entry (recorded, sweep238: 16 bytes are too few) */
+            constexpr ULONG least = TT_64 ? 16u : 36u;
+            if (len < least) { set_rl(least); return ST_INFO_LENGTH_MISMATCH; }
+        }
         if (qk == 20 && cls == 89) {
             if (len != 4u) { set_rl(0xFFFFFFFCu); return ST_INFO_LENGTH_MISMATCH; }
             if (!self_process(h)) { set_rl(0xFFFFFFFCu); return ST_ACCESS_DENIED; }
@@ -4014,7 +4035,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             /* the classes that fail STATUS_UNSUCCESSFUL need PROCESS_QUERY_INFORMATION first (Win11: a limited handle is
              * denied) */
-            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, qk == 9 || qk == 18 || cls == 19 || cls == 32 ? 0x0400 : 0x1400)) return ST_ACCESS_DENIED;
+            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, qk == 9 || qk == 18 || cls == 19 || cls == 32 || cls == 51 ? 0x0400 : 0x1400))
+                return !TT_64 && cls == 51 ? (NTSTATUS_)0xC0000231 : ST_ACCESS_DENIED;
         }
         auto probe_out = [&](ULONG n) -> NTSTATUS_ {
             if (!n) return ST_SUCCESS;
@@ -4057,16 +4079,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 memset(buf, 0, need_sz); return ST_SUCCESS;
             }
             if (cls == 51) {
-                if (!TT_64 && !self_process(h)) return (NTSTATUS_)0xC0000231;
                 if (NTSTATUS_ s = probe_out(len)) return s;
-                if (!self_process(h)) {
-                    constexpr ULONG hdr_sz = 16u; /* x64 PROCESS_HANDLE_SNAPSHOT_INFORMATION header */
-                    set_rl(hdr_sz);
-                    if (!buf || len < hdr_sz) return ST_INFO_LENGTH_MISMATCH;
-                    memset(buf, 0, hdr_sz);
-                    return ST_SUCCESS;
-                }
-                return process_handle_snapshot(buf, len, ret);
+                DWORD pid = (DWORD)tt_self_pid(), ppid, st;
+                if (!self_process(h)) if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
+                return process_handle_snapshot(pid, buf, len, ret);   /* (bug: of another process none) */
             }
             if (cls == 85) {
                 if (!self_process(h)) return ST_NOT_SUPPORTED;
@@ -4117,6 +4133,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         /* ProcessDebugPort/ProcessDebugObjectHandle/ProcessDebugFlags/ProcessExecuteFlags need PROCESS_QUERY_INFORMATION (Win11: a limited handle is denied) */
         if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, (cls == 7 || cls == 30 || cls == 31 || cls == 34) ? 0x0400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+            return ST_ACCESS_DENIED;
+        /* ProcessHandleTable: PROCESS_QUERY_INFORMATION alone is not enough, all rights are (recorded, sweep238). Inferred: with
+         * PROCESS_DUP_HANDLE it is (question 298, push 20) */
+        if (cls == 58 && h != (HANDLE)(LONG_PTR)-1 && !(tt_process_access_ok(h, 0x0400) && tt_process_access_ok(h, 0x0040)))
             return ST_ACCESS_DENIED;
     }
     if (pre_probe_cls && !buf) return ST_ACCESS_VIOLATION;
@@ -4409,20 +4429,21 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
-                           * some of them in its target before it locks down; ours only) */
+                           * some of them in its target before it locks down) */
         if (cls == 20 && ((len != 4 && len != 8) || !b)) {
             if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
             return ST_INFO_LENGTH_MISMATCH;
         }
+        DWORD pid = (DWORD)tt_self_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {
-            DWORD pid, ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
-            if (pid != (DWORD)tt_self_pid()) {
-                if (cls == 58) {
-                    if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
-                    return ST_SUCCESS;
-                }
+            DWORD ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
+            if (cls == 20 && pid != (DWORD)tt_self_pid()) {
                 uint64_t n = 0;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
-                if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) return e;
+                if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) {
+                    uint64_t start; DWORD open;   /* (bug: of a stopped process none; its page has the count) */
+                    if (!tt_proc_stopped((pid_t)pid) || !tt_process_handle_table(pid, &start, NULL, &open)) return e;
+                    n = open;
+                }
                 ULONG out[2] = { (ULONG)n, (ULONG)n };
                 memcpy(b, out, len);
                 if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
@@ -4436,13 +4457,12 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
             return ST_SUCCESS;
         }
-        std::vector<HANDLE> hs(65536);
-        int n = tt_handle_enum(hs.data(), (int)hs.size(), false);
+        const std::vector<ULONG> hs = process_handle_values(pid);   /* (bug: of another process none) */
         if (!b) return ST_ACCESS_VIOLATION;
         /* as many as fit, ReturnLength what was written (Windows 11 26100: success with a 4-byte buffer; Chromium's
          * sandbox sizes its buffer from the handle count for that reason) */
-        ULONG cnt = n > 0 ? std::min((ULONG)n, len / 4) : 0;
-        for (ULONG i = 0; i < cnt; i++) { ULONG v = (ULONG)(uintptr_t)hs[i]; memcpy(b + 4 * i, &v, 4); }
+        ULONG cnt = std::min((ULONG)hs.size(), len / 4);
+        if (cnt) memcpy(b, hs.data(), (size_t)cnt * 4);
         if (ret) { ULONG w = cnt * 4; memcpy(ret, &w, sizeof w); }
         return ST_SUCCESS;
     }
@@ -6121,17 +6141,16 @@ static int find_obj_type_index(const char *name)
         if (!strcmp(nt_object_types[i].name, name)) return (int)i;
     return -1;
 }
-static ULONG handle_granted_access(HANDLE h, const tt_object *o)
+/* raw: as the handle table keeps it; file_flags: the F_GETFL of a file whose handle has none (-1: not known) */
+static ULONG granted_access(const tt_object *o, ULONG raw, int file_flags)
 {
-    ULONG raw = tt_handle_access(h);
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && raw == 0x80000000u) return 0;
     ULONG granted = raw & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
     if (o->type == TT_OBJ_KEY) granted &= ~0x08000000u;   /* KEY_TRACKED (registry.cpp) */
     if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD)
         return (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFFu;
     if (!raw && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
-        int fl = fcntl(o->u.file.fd, F_GETFL);
-        int acc = fl < 0 ? O_RDWR : fl & O_ACCMODE;
+        int acc = file_flags < 0 ? O_RDWR : file_flags & O_ACCMODE;
         granted = acc == O_RDONLY ? 0x120089 /* FILE_GENERIC_READ */ : acc == O_WRONLY ? 0x120116 /* FILE_GENERIC_WRITE */ : 0x12019F;
         if (o->u.file.is_dir) granted = 0x120089;
     } else if (!raw) {
@@ -6139,40 +6158,185 @@ static ULONG handle_granted_access(HANDLE h, const tt_object *o)
     }
     return granted;
 }
-/* this process's handles: value, object, granted access, ObjectTypes index, NT attributes, counts */
-struct hrec { HANDLE h; void *obj; ULONG access; USHORT type_idx; BYTE attrs; ULONG_PTR hcnt, pcnt; };
-static std::vector<hrec> live_handles()
+static ULONG handle_granted_access(HANDLE h, const tt_object *o)
 {
-    std::vector<hrec> live;
-    int nh = tt_handle_enum(NULL, 0, false);
-    if (nh > 0) {
-        std::vector<HANDLE> hs((size_t)nh + 16);
-        int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
-        live.reserve((size_t)got);
-        for (int i = 0; i < got; i++) {
-            tt::Ref r = tt::handle(hs[i], 0);
-            if (!r) continue;
-            int idx = find_obj_type_index(object_type_name(r.get()));
-            uint8_t fl = tt_handle_flags(hs[i]);
-            BYTE nt_attrs = (BYTE)(((fl & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((fl & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u));
-            ULONG_PTR hcnt = (ULONG_PTR)__atomic_load_n(&r->handles, __ATOMIC_ACQUIRE);
-            if (!hcnt) hcnt = 1u;
-            ULONG_PTR pcnt = (ULONG_PTR)__atomic_load_n(&r->refs, __ATOMIC_ACQUIRE);
-            if (pcnt > 1u) pcnt--;   /* exclude our temporary tt::Ref */
-            if (pcnt < hcnt) pcnt = hcnt;
-            live.push_back({ hs[i], r.get(), handle_granted_access(hs[i], r.get()),
-                             (USHORT)(idx >= 0 ? idx + 2 : 0), nt_attrs, hcnt, pcnt });
-        }
-    }
-    return live;
+    ULONG raw = tt_handle_access(h);
+    return granted_access(o, raw, !raw && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 ? fcntl(o->u.file.fd, F_GETFL) : -1);
 }
-/* ProcessHandleInformation (51), this process: PROCESS_HANDLE_SNAPSHOT_INFORMATION (buf probed by the caller) */
-static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret)
+/* one handle of a process: value, object (0: not asked for), granted access, ObjectTypes index, NT attributes, counts */
+struct hrec { DWORD pid, h; uint64_t obj; ULONG access; USHORT type_idx; BYTE attrs; ULONG hcnt, pcnt; };
+/* An address in kernel space for an object, the same for every handle of it: processes and threads by their ids, what is
+ * shared between processes by its page's id, the rest by its place (at) in its process. A file or section duplicated into
+ * another process is an object of its own there. (32-bit: 27 bits, two of 10,000 objects can have the same) */
+static uint64_t kernel_object(const tt_object *o, uint64_t at, DWORD pid)
+{
+    const uint64_t key[2] = { o->sh ? 1ull : o->type == TT_OBJ_PROCESS ? 2ull : o->type == TT_OBJ_THREAD ? 3ull : (uint64_t)pid << 32,
+                              o->sh ? o->sh->id : o->type == TT_OBJ_PROCESS ? (uint64_t)o->u.process.pid :
+                              o->type == TT_OBJ_THREAD ? (uint64_t)(o->u.thread.t ? (DWORD)o->u.thread.t->tid : o->u.thread.tid) : at };
+    const uint64_t k = tt_fnv1a_64(key, sizeof key);
+    return TT_64 ? 0xFFFF800000000000ull | (k & 0x00007FFFFFFFFFF0ull) : 0x80000000u | (k & 0x7FFFFFF0u);
+}
+static hrec make_hrec(DWORD pid, DWORD h, const tt_object *o, uint64_t obj, ULONG access, uint8_t flags)
+{
+    int idx = find_obj_type_index(object_type_name(o));
+    const ULONG hcnt = (ULONG)std::max(__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE), 1);
+    return { pid, h, obj, access, (USHORT)(idx >= 0 ? idx + 2 : 0),
+             (BYTE)(((flags & 1u) ? 2u /* OBJ_INHERIT */ : 0u) | ((flags & 2u) ? 1u /* OBJ_PROTECT_CLOSE */ : 0u)),
+             hcnt, std::max((ULONG)std::max(__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE), 0), hcnt) };
+}
+/* this process's handles; objects: with their addresses */
+static void live_handles(bool objects, std::vector<hrec> &out)
+{
+    std::vector<HANDLE> hs((size_t)tt_handle_enum(NULL, 0, false) + 16);
+    const int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
+    const DWORD pid = tt_self_pid();
+    for (int i = 0; i < got; i++) {
+        tt::Ref r = tt::handle(hs[i], 0);
+        if (!r) continue;
+        out.push_back(make_hrec(pid, (DWORD)(uintptr_t)hs[i], r.get(), objects ? kernel_object(r.get(), (uintptr_t)r.get(), pid) : 0,
+                                handle_granted_access(hs[i], r.get()), tt_handle_flags(hs[i])));
+        if (out.back().pcnt > out.back().hcnt) out.back().pcnt--;   /* (our reference) */
+    }
+}
+/* the F_GETFL of descriptor fd of process pid, -1 */
+static int remote_file_flags(DWORD pid, int fd)
+{
+    char path[64], b[128]; size_t n = 0;
+    snprintf(path, sizeof path, "/proc/%u/fdinfo/%d", (unsigned)pid, fd);
+    const int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return -1;
+    tt_read_all_fd(f, b, sizeof b - 1, &n);
+    close(f);
+    b[n] = 0;
+    const char *p = strstr(b, "flags:");
+    return p ? (int)strtol(p + 6, NULL, 8) : -1;
+}
+/* The handles of another process (started at start), read out of its memory by what it says about its table (handle_table.h).
+ * Nobody is asked and nothing is locked, so a process that is stopped, busy or hung is no different, and two that read each
+ * other do not wait. A row counts when its slot is the same after the object was read as before; the others are read again.
+ * False, and nothing in out: it has ended, or Linux does not let us read it (as ReadProcessMemory). */
+static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, bool objects, std::vector<hrec> &out)
+{
+    extern bool tt_proc_alive(pid_t pid, uint64_t start);
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/mem", (unsigned)pid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct Closer { int fd; ~Closer() { close(fd); } } closer{ fd };
+    if (!tt_proc_alive((pid_t)pid, start)) return false;   /* (alive after the open: it is that process's memory) */
+    auto rd = [&](uint64_t at, void *to, size_t n) { return tt_pread_all(fd, to, n, at); };
+    /* (another process wrote t) */
+    const bool wide = t.ptr == 8;
+    uint8_t stripes[TT_HANDLE_STRIPES * 64];
+    if ((!wide && t.ptr != 4) || t.object > 1024 || t.stripe != 64 || t.high_water > 60) return false;
+    for (uint16_t off : { t.type, t.refs, t.count, t.sh, t.kind, t.data, t.ir_timer, t.fd, t.is_dir, t.pid, t.thread, t.tid }) if (off >= t.object) return false;
+    if (!rd(t.stripes, stripes, sizeof stripes)) return false;
+    uint32_t n = 0;
+    for (uint32_t s = 0; s < TT_HANDLE_STRIPES; s++) n = std::max(n, tt_rd32_le(stripes + s * 64 + t.high_water));
+    n = std::min(n, TT_MAX_HANDLES);
+    auto ptr = [wide](const uint8_t *p) -> uint64_t { return wide ? tt_rd64_le(p) : tt_rd32_le(p); };
+    /* a part of the table at a time: the shorter it takes, the less has changed */
+    enum : uint32_t { PART = 1024 };
+    struct slots { uint8_t tab[PART * 8], flags[PART]; uint32_t access[PART]; };
+    std::vector<slots> two(2);
+    slots *was = &two[0], *now = &two[1];
+    uint32_t base = 0, m = 0;
+    auto read_slots = [&](slots *s) {   /* (a slot's flags and access are written before its object) */
+        return rd(t.handles + (uint64_t)base * t.ptr, s->tab, (size_t)m * t.ptr) && rd(t.flags + base, s->flags, m) && rd(t.access + (uint64_t)base * 4, s->access, (size_t)m * 4);
+    };
+    /* objects made one after the other lie side by side, but in slots 64 apart (sync.cpp's stripes): in the order of their
+     * addresses one read brings many of them */
+    std::vector<std::pair<uint64_t, uint32_t>> order;
+    std::vector<uint8_t> window(8192 + 8);
+    uint64_t win_at = 0; size_t win_n = 0;
+    auto object_at = [&](uint64_t at) -> const uint8_t * {
+        if (at < win_at || at - win_at + t.object > win_n) {
+            const ssize_t got = tt_pread_some(fd, window.data(), 8192, win_at = at & ~4095ull);
+            win_n = got > 0 ? (size_t)got : 0;
+        }
+        return at - win_at + t.object <= win_n ? &window[at - win_at] : nullptr;
+    };
+    const size_t first = out.size();
+    bool ok = true;
+    for (; ok && base < n; base += PART) {
+        m = std::min<uint32_t>(n - base, PART);
+        const size_t part = out.size();
+        bool settled[PART] = {}, again = true;
+        ok = read_slots(was);
+        for (int round = 0; ok && again && round < 4; round++) {
+            const size_t from = out.size();
+            again = false; win_n = 0;
+            order.clear();
+            for (uint32_t i = 0; i < m; i++)
+                if (const uint64_t at = ptr(&was->tab[(size_t)i * t.ptr]); at && !settled[i]) order.push_back({ at, i });
+            std::sort(order.begin(), order.end());
+            for (const auto &[at, i] : order) {
+                const uint8_t *b = object_at(at);
+                if (!b) { again = true; continue; }
+                /* what make_hrec and those it calls look at, in an object of ours */
+                tt_object o = {}; tt_shobj sh = {}; uintptr_t word[2] = {};
+                o.type = (int)tt_rd32_le(b + t.type); o.refs = (int)tt_rd32_le(b + t.refs); o.handles = (int)tt_rd32_le(b + t.count);
+                if (o.type == TT_OBJ_FILE) { o.u.file.fd = (int)tt_rd32_le(b + t.fd); o.u.file.is_dir = b[t.is_dir] != 0; }
+                else if (o.type == TT_OBJ_TIMER) o.u.timer.is_ir_timer = b[t.ir_timer] != 0;
+                else if (o.type == TT_OBJ_PROCESS) o.u.process.pid = (pid_t)tt_rd32_le(b + t.pid);
+                else if (o.type == TT_OBJ_THREAD && objects) {
+                    uint32_t tid = tt_rd32_le(b + t.tid);
+                    if (const uint64_t th = ptr(b + t.thread)) { uint8_t v[4] = {}; rd(th + t.thread_tid, v, 4); tid = tt_rd32_le(v); }
+                    o.u.thread.tid = tid;
+                } else if (o.type == TT_OBJ_CUSTOM) {
+                    o.u.custom.kind = (int)tt_rd32_le(b + t.kind);
+                    /* two kinds are named by the first word of their data: 0 or not (object_type_name, tt_kmt_nt_bundle_is_resource) */
+                    const uint64_t data = o.u.custom.kind == 0x52455356 || o.u.custom.kind == TT_KMT_NT_KIND ? ptr(b + t.data) : 0;
+                    uint8_t v[8] = {};
+                    if (data && rd(data, v, o.u.custom.kind == TT_KMT_NT_KIND ? t.ptr : 4)) { word[0] = tt_rd64_le(v) != 0; o.u.custom.data = word; }
+                }
+                if (const uint64_t s = objects ? ptr(b + t.sh) : 0) {
+                    uint8_t v[8] = {};
+                    if (rd(s + t.shobj_id, v, 8)) { sh.id = tt_rd64_le(v); o.sh = &sh; }
+                }
+                const ULONG raw = was->access[i];
+                const int fl = !raw && o.type == TT_OBJ_FILE && o.u.file.fd >= 0 ? remote_file_flags(pid, o.u.file.fd) : -1;
+                out.push_back(make_hrec(pid, (base + i) * 4, &o, objects ? kernel_object(&o, at, pid) : 0, granted_access(&o, raw, fl), was->flags[i]));
+            }
+            if (!(ok = read_slots(now))) break;
+            out.erase(std::remove_if(out.begin() + (ptrdiff_t)from, out.end(), [&](const hrec &r) {
+                const uint32_t i = r.h / 4 - base;
+                settled[i] = !memcmp(&was->tab[(size_t)i * t.ptr], &now->tab[(size_t)i * t.ptr], t.ptr) && was->flags[i] == now->flags[i] && was->access[i] == now->access[i];
+                again = again || !settled[i];
+                return !settled[i];
+            }), out.end());
+            std::swap(was, now);
+        }
+        std::sort(out.begin() + (ptrdiff_t)part, out.end(), [](const hrec &a, const hrec &b) { return a.h < b.h; });
+    }
+    if (!ok) out.resize(first, hrec{});
+    return ok;
+}
+/* the handles of the process of a handle, for the classes that list one process's; false: it cannot be read. One that is
+ * starting is waited for, as for its handle count */
+static bool process_handles(DWORD pid, std::vector<hrec> &out)
+{
+    uint64_t start; tt_handle_table t; DWORD open;
+    if (pid == (DWORD)tt_self_pid()) { live_handles(false, out); return true; }
+    uint64_t n;
+    if (!tt_process_handle_table(pid, &start, &t, &open) &&
+        (tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL) || !tt_process_handle_table(pid, &start, &t, &open))) return false;
+    return remote_handles(pid, start, t, false, out);
+}
+static std::vector<ULONG> process_handle_values(DWORD pid)
+{
+    std::vector<hrec> l; std::vector<ULONG> r;
+    process_handles(pid, l);
+    for (const hrec &e : l) r.push_back(e.h);
+    return r;
+}
+/* ProcessHandleInformation (51): PROCESS_HANDLE_SNAPSHOT_INFORMATION (buf probed by the caller) */
+static NTSTATUS_ process_handle_snapshot(DWORD pid, void *buf, ULONG len, ULONG *ret)
 {
     struct PHTE { HANDLE HandleValue; ULONG_PTR HandleCount, PointerCount; ULONG GrantedAccess, ObjectTypeIndex, HandleAttributes, Reserved; };
     struct PHSI { ULONG_PTR NumberOfHandles, Reserved; PHTE Handles[1]; };
     static_assert(sizeof(PHTE) == (TT_64 ? 40 : 28) && offsetof(PHSI, Handles) == (TT_64 ? 16 : 8), "PROCESS_HANDLE_SNAPSHOT_INFORMATION");
-    std::vector<hrec> live = live_handles();
+    std::vector<hrec> live;
+    process_handles(pid, live);   /* (one that has ended has none) */
     ULONG total = (ULONG)offsetof(PHSI, Handles) + (ULONG)sizeof(PHTE) * (ULONG)live.size();
     if (ret) memcpy(ret, &total, sizeof total);
     if (!buf || len < total) return ST_INFO_LENGTH_MISMATCH;
@@ -6180,12 +6344,15 @@ static NTSTATUS_ process_handle_snapshot(void *buf, ULONG len, ULONG *ret)
     ULONG_PTR hdr[2] = { (ULONG_PTR)live.size(), 0 };
     memcpy(b, hdr, sizeof hdr);
     for (size_t i = 0; i < live.size(); i++) {
-        PHTE e = { live[i].h, live[i].hcnt, live[i].pcnt, live[i].access, live[i].type_idx, live[i].attrs, 0 };
+        PHTE e = { (HANDLE)(uintptr_t)live[i].h, live[i].hcnt, live[i].pcnt, live[i].access, live[i].type_idx, live[i].attrs, 0 };
         memcpy(b + offsetof(PHSI, Handles) + i * sizeof e, &e, sizeof e);
     }
     return ST_SUCCESS;
 }
-/* SystemHandleInformation (16) and SystemExtendedHandleInformation (64): real live handles in this process. */
+/* SystemHandleInformation (16) and SystemExtendedHandleInformation (64): the handles of every process that class 5 lists, as many
+ * as its HandleCount says (recorded, sweep160; bug: only the caller's own). System's are not there: Titania has no kernel
+ * objects of its own. Object is NULL without SeDebugPrivilege, and the same address in both classes with it. A caller below
+ * medium integrity, or one that only identifies its client, gets nothing, but its length is checked first (sweep238). */
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
 {
     struct SYS_HANDLE_ENTRY_ {
@@ -6226,45 +6393,55 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
 
-    std::vector<hrec> live = live_handles();
-    ULONG hdr = ext ? (ULONG)offsetof(SYS_HANDLE_INFO_EX_, Handles) : (ULONG)offsetof(SYS_HANDLE_INFO_, Handles);
-    ULONG esz = ext ? (ULONG)sizeof(SYS_HANDLE_ENTRY_EX_) : (ULONG)sizeof(SYS_HANDLE_ENTRY_);
-    ULONG total = hdr + esz * (ULONG)live.size();
-    if (ret) memcpy(ret, &total, sizeof total);
-    if (!buf || len < total) {
+    const ULONG hdr = ext ? (ULONG)offsetof(SYS_HANDLE_INFO_EX_, Handles) : (ULONG)offsetof(SYS_HANDLE_INFO_, Handles);
+    const ULONG esz = ext ? (ULONG)sizeof(SYS_HANDLE_ENTRY_EX_) : (ULONG)sizeof(SYS_HANDLE_ENTRY_);
+    if (tt_kernel_info_caller()) {
+        const ULONG one = hdr + esz;   /* (that a length is given is recorded, not which; it says nothing of the others) */
+        if (buf && len >= one) return ST_ACCESS_DENIED;
+        if (ret) memcpy(ret, &one, sizeof one);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    struct source { DWORD pid; uint64_t start; tt_handle_table t; };
+    std::vector<source> others;
+    size_t count = (size_t)tt_handle_enum(NULL, 0, false);
+    for (DWORD pid : tt_visible_pids()) {
+        source s = { pid, 0, {} }; DWORD open;
+        if (pid == (DWORD)tt_self_pid() || !tt_process_handle_table(pid, &s.start, &s.t, &open)) continue;
+        others.push_back(s); count += open;
+    }
+    ULONG total;
+    auto fits = [&](size_t n) {
+        total = hdr + esz * (ULONG)n;
+        if (ret) memcpy(ret, &total, sizeof total);
+        if (buf && len >= total) return true;
         if (buf && len >= (ext ? hdr : 8u)) {
             if (ext) {
-                ULONG_PTR cnt = (ULONG_PTR)live.size(), zero = 0;
+                ULONG_PTR cnt = (ULONG_PTR)n, zero = 0;
                 memcpy(buf, &cnt, sizeof cnt);
                 memcpy((uint8_t *)buf + sizeof cnt, &zero, sizeof zero);
             } else {
-                ULONG cnt = (ULONG)live.size();
+                ULONG cnt = (ULONG)n;
                 memcpy(buf, &cnt, sizeof cnt);
             }
         }
-        return ST_INFO_LENGTH_MISMATCH;
-    }
-
-    /* Mask host tt_object* into canonical kernel-space form so handle entries preserve object identity
-     * without leaking Linux user-mode heap addresses (0x55../0x56..) to anti-cheats. */
-    auto kernel_obj_addr = [](void *obj) -> void * {
-        if (!obj) return nullptr;
-#ifdef __x86_64__
-        return (void *)(0xFFFF800000000000ULL | ((uintptr_t)obj & 0x00007FFFFFFFFFFFULL));
-#else
-        return (void *)(0x80000000u | ((uintptr_t)obj & 0x7FFFFFFFu));
-#endif
+        return false;
     };
+    if (!fits(count)) return ST_INFO_LENGTH_MISMATCH;   /* (the counts are enough to say so) */
+    const bool objects = tt_privilege_enabled(20 /* SeDebugPrivilege */);
+    std::vector<hrec> live;
+    live.reserve(count + 64);
+    live_handles(objects, live);
+    for (const source &s : others) remote_handles(s.pid, s.start, s.t, objects, live);
+    if (!fits(live.size())) return ST_INFO_LENGTH_MISMATCH;   /* (opened meanwhile) */
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, total);
-    DWORD pid = (DWORD)tt_self_pid();
     if (ext) {
         ULONG_PTR cnt = (ULONG_PTR)live.size();
         memcpy(b, &cnt, sizeof cnt);
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_EX_ e = {};
-            e.Object = kernel_obj_addr(live[i].obj);
-            e.UniqueProcessId = (ULONG_PTR)pid;
+            e.Object = (void *)(uintptr_t)live[i].obj;
+            e.UniqueProcessId = (ULONG_PTR)live[i].pid;
             e.HandleValue = (ULONG_PTR)live[i].h;
             e.GrantedAccess = live[i].access;
             e.ObjectTypeIndex = live[i].type_idx;
@@ -6276,11 +6453,11 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
         memcpy(b, &cnt, sizeof cnt);
         for (size_t i = 0; i < live.size(); i++) {
             SYS_HANDLE_ENTRY_ e = {};
-            e.UniqueProcessId = pid;
+            e.UniqueProcessId = live[i].pid;
             e.ObjectTypeIndex = (BYTE)live[i].type_idx;
             e.HandleAttributes = live[i].attrs;
-            e.HandleValue = (USHORT)(uintptr_t)live[i].h;
-            e.Object = kernel_obj_addr(live[i].obj);
+            e.HandleValue = (USHORT)live[i].h;
+            e.Object = (void *)(uintptr_t)live[i].obj;
             e.GrantedAccess = live[i].access;
             memcpy(b + hdr + i * esz, &e, sizeof e);
         }

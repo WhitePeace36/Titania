@@ -9290,3 +9290,13 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/handle_table.h             ^handle_list_1440\b
+src/sync.cpp                   ^handle_list_1440\b
+src/proclist.cpp               ^handle_list_1440\b
+src/proclist.h                 ^handle_list_1440\b
+src/ntdll.cpp                  ^handle_list_1440\b
+src/hbroker.cpp                ^handle_list_1440\b
+src/shobj.cpp                  ^handle_list_1440\b
+tests/handle_list_1440.c       ^handle_list_1440\b
+src/security.cpp               ^handle_list_1440\b
+src/process.cpp                ^handle_list_1440\b

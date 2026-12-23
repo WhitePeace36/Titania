@@ -6,6 +6,7 @@
 #include "titania.h"
 #include <string>
 #include <vector>
+struct tt_handle_table;   /* handle_table.h */
 
 struct tt_procinfo {
     DWORD pid, ppid;
@@ -37,6 +38,9 @@ bool tt_system_process(DWORD pid);                          /* Windows' System (
 std::vector<tt_procinfo> tt_proclist(void);                 /* the registered Titania processes of the prefix only */
 /* the Windows thread ids of a listed process (never empty) and its handle count */
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles);
+/* another process of the prefix (its start time in *start): how many handles it has open now, where its table lies (t may be
+ * NULL). false: it has ended, or is still starting and has none */
+bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open);
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
 
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out);           /* a Titania process of the prefix */
@@ -51,7 +55,6 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
 void tt_proclist_unregister(void);
 void tt_proclist_thread_add(DWORD tid);
 void tt_proclist_thread_remove(DWORD tid);
-void tt_handle_count_at(uint32_t *p);                       /* sync.cpp: counts the open handles in *p from now on */
 
 /* spawn.cpp. access: tt_process_rights'; max: MAXIMUM_ALLOWED (a host process grants what it has) */
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);

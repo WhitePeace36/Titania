@@ -32,6 +32,7 @@
 #include <sys/resource.h>
 #include "nt_hook_call.h"
 #include "proclist.h"
+#include "handle_table.h"
 #include <unistd.h>
 #include <limits.h>
 #include <errno.h>
@@ -42,8 +43,8 @@
 
 /* ------------------------------------------------------------------ handle table */
 
-#define MAX_HANDLES 65536
-static constexpr uint32_t HSTRIPE_CNT = 64;
+#define MAX_HANDLES TT_MAX_HANDLES
+static constexpr uint32_t HSTRIPE_CNT = TT_HANDLE_STRIPES;
 static constexpr uint32_t HSTRIPE_MASK = HSTRIPE_CNT - 1;
 static constexpr uint32_t HSTRIPE_SLOTS = MAX_HANDLES / HSTRIPE_CNT;   /* 1024 slots per stripe */
 static tt_object *handles[MAX_HANDLES];
@@ -66,12 +67,12 @@ struct alignas(64) HandleStripe {
     uint32_t next_fresh = 0;   /* 0 => lazy-init to (s ? s : HSTRIPE_CNT) */
     uint32_t high_water = 1;   /* max(next_fresh, max installed inherited idx + 1) in this stripe */
     uint32_t count = 0;        /* exact open handles in this stripe */
-    int32_t  count_delta = 0;  /* batched delta pending flush to *g_handle_count_ext */
 };
 static HandleStripe g_hstripes[HSTRIPE_CNT];
 static uint32_t g_hstripe_rr = 0;
 static __thread uint32_t tls_hstripe_p1 = 0;
-static uint32_t *g_handle_count_ext = nullptr;   /* proclist.cpp: shared page handle count */
+static tt_open_handles g_open_first[HSTRIPE_CNT];   /* until the process has registered */
+static tt_open_handles *g_open = g_open_first;      /* the counts again, for other processes (proclist.cpp's page; changed under all stripe locks) */
 
 static inline __attribute__((always_inline)) uint32_t my_hstripe(void)
 {
@@ -119,15 +120,13 @@ static inline __attribute__((always_inline)) void hstripe_unlock(uint32_t s)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
 }
+/* (bug: the shared count was one for all stripes, brought up to date by 16s: a process with few handles showed none of those
+ * it opened later) */
 static inline __attribute__((always_inline)) void stripe_count_add(HandleStripe &st, int32_t d)
 {
-    __atomic_store_n(&st.count, st.count + (uint32_t)d, __ATOMIC_RELAXED);
-    st.count_delta += d;
-    if (__builtin_expect(st.count_delta >= 16 || st.count_delta <= -16, 0)) {
-        uint32_t *ext = __atomic_load_n(&g_handle_count_ext, __ATOMIC_RELAXED);
-        if (ext) __atomic_add_fetch(ext, (uint32_t)st.count_delta, __ATOMIC_RELAXED);
-        st.count_delta = 0;
-    }
+    const uint32_t n = st.count + (uint32_t)d;
+    __atomic_store_n(&st.count, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_open[&st - g_hstripes].n, n, __ATOMIC_RELAXED);
 }
 static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
 {
@@ -143,16 +142,18 @@ static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
         return (int)handle_free_ring[s][st.free_head++ & (HSTRIPE_SLOTS - 1)];
     return 0;
 }
-void tt_handle_count_at(uint32_t *p)
+void tt_handles_publish(tt_handle_table *t, tt_open_handles *open)
 {
-    uint32_t total = 0;
-    for (uint32_t s = 0; s < HSTRIPE_CNT; s++) {
-        hstripe_lock(s);
-        total += g_hstripes[s].count;
-        g_hstripes[s].count_delta = 0;
-    }
-    __atomic_store_n(p, total, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_handle_count_ext, p, __ATOMIC_RELEASE);
+    static_assert(sizeof(HandleStripe) == 64 && sizeof(tt_object) <= 1024 && sizeof(tt_thread) < 65536 && TT_OBJ_FILE == 1 && TT_OBJ_CUSTOM == 13,
+                  "what remote_handles (ntdll.cpp) reads; other type numbers need another PAGE_MAGIC (proclist.cpp)");
+    *t = { (uintptr_t)handles, (uintptr_t)handle_flags, (uintptr_t)handle_access, (uintptr_t)g_hstripes,
+           sizeof(void *), sizeof(tt_object), sizeof(HandleStripe), offsetof(HandleStripe, high_water),
+           offsetof(tt_object, type), offsetof(tt_object, refs), offsetof(tt_object, handles), offsetof(tt_object, sh),
+           offsetof(tt_object, u.custom.kind), offsetof(tt_object, u.custom.data), offsetof(tt_object, u.timer.is_ir_timer),
+           offsetof(tt_object, u.file.fd), offsetof(tt_object, u.file.is_dir), offsetof(tt_object, u.process.pid),
+           offsetof(tt_object, u.thread.t), offsetof(tt_object, u.thread.tid), offsetof(tt_shobj, id), offsetof(tt_thread, tid), {} };
+    for (uint32_t s = 0; s < HSTRIPE_CNT; s++) { hstripe_lock(s); open[s].n = g_hstripes[s].count; }
+    g_open = open;
     for (int s = (int)HSTRIPE_CNT - 1; s >= 0; s--) hstripe_unlock((uint32_t)s);
 }
 /* the rights a new handle gets: to a host process (proclist.h TT_SCOPE_HOST) never more than the query ones, however it comes about */
