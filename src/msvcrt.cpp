@@ -1263,7 +1263,7 @@ static inline __attribute__((always_inline)) float sse_sqrt(float x) { float r; 
  * its difference is a denormal, an underflow for a program that has unmasked that */
 template <class T> static inline __attribute__((always_inline)) T sse_half_away(T x)
 {
-    if (x < T(0.5) && x > T(-0.5)) return (T)__builtin_copysign(T(0), x);
+    if (x < T(0.5) && x > T(-0.5)) return x * T(0);
     T t = sse_round<11>(x), d = x - t;
     return d >= T(0.5) ? t + 1 : d <= T(-0.5) ? t - 1 : t;
 }
@@ -1303,7 +1303,7 @@ FAST1(floor, double, M1_AS, crt_sse41 && x == x, sse_round<1>(x)) FAST1(floorf, 
 FAST1(ceil, double, M1_AS, crt_sse41 && x == x, sse_round<2>(x)) FAST1(ceilf, float, M1F_AS, crt_sse41 && x == x, sse_round<2>(x))
 FAST1(trunc, double, M1_AS, crt_sse41 && x == x, sse_round<3>(x)) FAST1(truncf, float, M1F_AS, crt_sse41 && x == x, sse_round<3>(x))
 #ifdef __x86_64__
-FAST1(nearbyint, double, M1_AS, crt_sse41 && x == x, sse_round<12>(x))
+FAST1(nearbyint, double, M1_AS, crt_sse41, sse_round<12>(x))   /* no look at x: comparing a denormal leaves its flag */
 #else   /* the host's follows the x87 control word, roundsd MXCSR: a program may set one alone (__control87_2) */
 M1(nearbyint)
 #endif

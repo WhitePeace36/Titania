@@ -902,30 +902,6 @@ static CDECL int tt__wcslwr_s_l(WCHAR *s, size_t n, void *l) { return wcs_case(s
 
 /* ================================================================== numbers */
 
-/* the text with the locale's decimal point as '.', and a '.' that is not the decimal point as a
- * character strtod stops at; end offsets map back to the original */
-template <class F> static auto with_decimal(const char *s, char **end, void *loc, F conv) -> decltype(conv((const char *)0, (char **)0))
-{
-    const char *dp = crt_decimal_point(loc);
-    if (dp[0] == '.' && !dp[1]) return conv(s, end);
-    size_t dl = strlen(dp);
-    char tbuf[256]; int mbuf[256];
-    std::string tbig; std::vector<int> mbig;
-    size_t len = strnlen(s, 4096);
-    char *t = tbuf; int *map = mbuf;
-    if (len + 1 > sizeof tbuf) { tbig.resize(len + 1); mbig.resize(len + 1); t = tbig.data(); map = mbig.data(); }
-    size_t o = 0;
-    for (size_t i = 0; i < len;) {
-        map[o] = (int)i;
-        if (dl && !strncmp(s + i, dp, dl)) { t[o++] = '.'; i += dl; }
-        else { t[o++] = s[i] == '.' ? '\x01' : s[i]; i++; }
-    }
-    map[o] = (int)len; t[o] = 0;
-    char *te;
-    auto r = conv(t, &te);
-    if (end) *end = (char *)s + map[te - t];
-    return r;
-}
 extern "C" void tt_crt_invalid_parameter(void);
 namespace {
 /* a result's errno as the CRT reports it: ERANGE for an overflow (+-HUGE_VAL) and for a value that
@@ -943,8 +919,7 @@ template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
 {
     const char *dp = crt_decimal_point(loc);
     size_t dl = strlen(dp);
-    WCHAR wdp = (WCHAR)(unsigned char)dp[0];
-    if (sizeof(C) == 2 && (unsigned char)dp[0] >= 0x80) { WCHAR w[2]; if (tt_utf8_to_utf16(dp, (int)dl, w, 2) >= 1) wdp = w[0]; }
+    WCHAR wdp = *crt_decimal_point_w(loc);
     auto point = [&](const C *p) -> size_t {
         if constexpr (sizeof(C) == 1) return dl && !strncmp(p, dp, dl) ? dl : 0;
         else return wdp && *p == wdp ? 1 : 0;
@@ -1003,32 +978,52 @@ template <class T, class C> T ucrt_nan(const C *s)
     T r; memcpy(&r, &bits, sizeof r);
     return r;
 }
-/* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser with the locale's decimal point */
-template <class T> T c99_strto(const char *s, char **end, void *loc)
+/* how much of s a C99 number can take, by its grammar; at: where its decimal point is, if it has one */
+template <class C> size_t c99_span(const C *s, const C *dp, size_t dl, size_t &at)
 {
-    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
-    int saved = errno;
-    errno = 0;
-    T r = with_decimal(s, end, loc, [](const char *x, char **e) -> T { return sizeof(T) == 4 ? strtof(x, e) : strtod(x, e); });
-    range_errno(r, saved);
-    return r != r ? ucrt_nan<T>(s) : r;
+    size_t n = 0;
+    auto sign = [&] { if (s[n] == '+' || s[n] == '-') n++; };
+    auto digits = [&](bool hex) { while ((s[n] >= '0' && s[n] <= '9') || (hex && (s[n] | 0x20) >= 'a' && (s[n] | 0x20) <= 'f')) n++; };
+    while (s[n] == ' ' || (s[n] >= 9 && s[n] <= 13)) n++;
+    sign();
+    if ((s[n] | 0x20) == 'i' || (s[n] | 0x20) == 'n') {   /* inf, infinity, nan, nan(chars) */
+        while (((s[n] | 0x20) >= 'a' && (s[n] | 0x20) <= 'z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_' || s[n] == '(' || s[n] == ')') n++;
+        return n;
+    }
+    bool hex = s[n] == '0' && (s[n + 1] | 0x20) == 'x';
+    if (hex) n += 2;
+    digits(hex);
+    size_t i = 0;
+    while (i < dl && s[n + i] == dp[i]) i++;
+    if (dl && i == dl) { at = n; n += dl; digits(hex); }
+    if ((s[n] | 0x20) == (hex ? 'p' : 'e')) { n++; sign(); digits(false); }
+    return n;
 }
-template <class T> T c99_wcsto(const WCHAR *s, WCHAR **end, void *loc)
+/* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser, which gets the number alone with '.' for the
+ * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
+template <class T, class C> T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
-    /* ASCII (and the decimal point) narrowed for the host parser; a '.' that is not the decimal point
-     * becomes a character the parser stops at */
-    const char *dp = crt_decimal_point(loc); WCHAR wdp = (WCHAR)(unsigned char)dp[0];
-    if ((unsigned char)dp[0] >= 0x80) { WCHAR w[2]; if (tt_utf8_to_utf16(dp, (int)strlen(dp), w, 2) >= 1) wdp = w[0]; }
-    size_t n = 0; while (s[n] && (s[n] < 0x80 || s[n] == wdp) && n < 4096) n++;
-    std::string a(n, 0);
-    for (size_t i = 0; i < n; i++) a[i] = s[i] == wdp ? '.' : s[i] == '.' ? '\x01' : (char)s[i];
-    char *ae;
+    const C *dp;
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    char small[128], *t = small, *te;
+    const char *text = small;
+    std::string big;
+    size_t at = SIZE_MAX, dl = 0;
+    while (dp[dl]) dl++;
+    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.') text = (const char *)s;
+    else {
+        size_t n = c99_span(s, dp, dl, at);
+        if (n >= sizeof small) { big.resize(n); text = t = big.data(); }
+        for (size_t i = 0; i < n; i++) { if (i == at) { *t++ = '.'; i += dl - 1; } else *t++ = (char)s[i]; }
+        *t = 0;
+    }
     int saved = errno;
     errno = 0;
-    T r = sizeof(T) == 4 ? strtof(a.c_str(), &ae) : strtod(a.c_str(), &ae);
+    T r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te);
     range_errno(r, saved);
-    if (end) *end = (WCHAR *)s + (ae - a.c_str());
+    size_t used = (size_t)(te - text);
+    if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);
     return r != r ? ucrt_nan<T>(s) : r;
 }
 /* _atodbl/_atoflt/_atoldbl: msvcrt.dll's syntax, _OVERFLOW (3) or _UNDERFLOW (4, a denormal or a value
@@ -1132,12 +1127,12 @@ static CDECL float ucrt_strtof(const char *s, char **e) { return c99_strto<float
 static CDECL float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float>(s, e, l); }
 static CDECL double ucrt_atof(const char *s) { return c99_strto<double>(s, nullptr, nullptr); }
 static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double>(s, nullptr, l); }
-static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_wcsto<double>(s, e, nullptr); }
-static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<double>(s, e, l); }
-static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_wcsto<float>(s, e, nullptr); }
-static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<float>(s, e, l); }
-static CDECL double ucrt__wtof(const WCHAR *s) { return c99_wcsto<double>(s, nullptr, nullptr); }
-static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_wcsto<double>(s, nullptr, l); }
+static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double>(s, e, nullptr); }
+static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double>(s, e, l); }
+static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_strto<float>(s, e, nullptr); }
+static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<float>(s, e, l); }
+static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double>(s, nullptr, nullptr); }
+static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double>(s, nullptr, l); }
 TT_EXPORTS("ucrtbase", ucrt_locale,
     { "setlocale", (void *)ucrt_setlocale }, { "_wsetlocale", (void *)ucrt__wsetlocale },
     { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })

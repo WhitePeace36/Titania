@@ -368,6 +368,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_wcsrchr",
         "tt__wcsicmp",
         "tt__wcsnicmp",
+        "ucrt_strncmp",
     ),
 }
 
@@ -377,6 +378,8 @@ VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
     "msvcrt.o": ("tt_memcmp", "tt_memchr"),
     "msvcrt_str.o": XMM_ENFORCED["msvcrt_str.o"],
 }
+# check 1 goes through XMM_ENFORCED: a name that is only here would pass unseen
+assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in VECTOR_ENFORCED.items()), "VECTOR_ENFORCED has names XMM_ENFORCED does not"
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
 # canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
@@ -5879,6 +5882,33 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
+            # The same for the vector rule: tt_memcmp looks at 16 bytes at a time, tt_memchr at one.
+            vec_dir = os.path.join(tmp, "obj_vec")
+            os.makedirs(vec_dir, exist_ok=True)
+            src_c = os.path.join(tmp, "syn_vec.cpp")
+            with open(src_c, "w", encoding="utf-8") as f:
+                f.write(
+                    '#include <emmintrin.h>\n'
+                    'extern "C" __attribute__((ms_abi)) int tt_memcmp(const void *a, const void *b, unsigned long long) {\n'
+                    '    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b)));\n'
+                    '}\n'
+                    'extern "C" __attribute__((ms_abi)) const char *tt_memchr(const char *p, int c, unsigned long long n) {\n'
+                    '    for (; n; n--, p++) if (*p == (char)c) return p;\n'
+                    '    return 0;\n'
+                    '}\n'
+                )
+            p = subprocess.run(
+                [gcc, "-O2", "-c", src_c, "-o", os.path.join(vec_dir, "msvcrt.o")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if p.returncode == 0:
+                vec_f, _ = check_xmm_and_canary(vec_dir, explicit_obj=True, allow_missing=True)
+                expect(
+                    [x.key for x in vec_f] == ["msvcrt.o:tt_memchr:vector"],
+                    f"check 1 catches a VECTOR_ENFORCED symbol without pmovmskb (got: {[x.key for x in vec_f]})",
+                )
+            else:
+                print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
         else:
             print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
 

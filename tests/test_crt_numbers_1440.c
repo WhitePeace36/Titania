@@ -5,7 +5,8 @@
  *            and what they cost: the digits worked out (TITANIA_TEST_HOOKS=1), not the time
  *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
  *   math     rounding, square roots, fmin, fabs and others by their bits, with errno, _matherr and the status flags
- *   locale   the decimal point of wide and narrow text where it is not ASCII
+ *   locale   the decimal point of wide and narrow text where it is not ASCII, and what strtod and wcstod read back
+ *   read     long numbers, and how far strtod and wcstod look
  *   control  the rounding modes, signalling NaNs, and denormals while the program has its exceptions unmasked (last: a
  *            runtime that raises one there ends the program)
  */
@@ -492,9 +493,24 @@ static void test_math(void)
 
 static int print_lw(void *l, WCHAR *b, const WCHAR *f, ...) { va_list a; va_start(a, f); int r = vswprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
 static int print_l(void *l, char *b, const char *f, ...) { va_list a; va_start(a, f); int r = vsprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
+/* each DLL's own locale; msvcrt.dll knows only the long names, and no UTF-8 */
+static void *locale_of(int d, const char *name) { void *(__cdecl *create)(int, const char *) = SYM(d, "_create_locale"); return create ? create(0 /* LC_ALL */, name) : NULL; }
+static void locale_free(int d, void *l) { void (__cdecl *release)(void *) = SYM(d, "_free_locale"); if (l) release(l); }
+
+/* what printf wrote is the number again for strtod and wcstod of the same locale */
+static void read_back(int d, void *l, const char *name, const WCHAR *wide, const char *narrow, double want)
+{
+    double (__cdecl *wide_to)(const WCHAR *, WCHAR **, void *) = SYM(d, "_wcstod_l"), (__cdecl *narrow_to)(const char *, char **, void *) = SYM(d, "_strtod_l");
+    WCHAR *end = NULL; char *end8 = NULL;
+    double v = wide_to(wide, &end, l), v8 = narrow_to(narrow, &end8, l);
+    CHECK(v == want && (!want || !*end || *end == '|' || *end == ' '), "%s!_wcstod_l, %s: %g, stopped at %04x", dll_name[d], name, v, *end);
+    CHECK(v8 == want && (!want || !*end8 || *end8 == '|' || *end8 == ' '), "%s!_strtod_l, %s: %s is %g, stopped at %02x", dll_name[d], name, narrow, v8, (BYTE)*end8);
+}
 static void test_locale(void)
 {
-    static const char *const tag[] = { "fa-IR", "ar-EG", "ar-SA", "ps-AF", "ur-IN", "de-DE", "en-US" };
+    static const char *const tag[] = { "fa-IR", "ar-EG", "ar-SA", "ps-AF", "ur-IN", "de-DE", "en-US", "ar-EG", "fa-IR.1256", "ur-IN.1256", "de-DE" };   /* the first 7 with UTF-8 */
+    /* msvcrt.dll's names of the last four */
+    static const char *const old[] = { "Arabic_Egypt.1256", "Persian_Iran.1256", "Urdu_India.1256", "German_Germany.1252" };
     /* before and behind the decimal point of 1.5 */
     static const struct { const WCHAR *format, *before, *behind; } how[] = { { L"%.1f", L"1", L"5" }, { L"%e", L"1", L"500000e+00" }, { L"%G", L"1", L"5" },
         { L"%6.1f|", L"   1", L"5|" }, { L"%-6.1f|", L"1", L"5   |" }, { L"%06.1f", L"0001", L"5" }, { L"%#.0f", L"2", L"" }, { L"%.1a", L"0x1", L"8p+0" } };
@@ -503,9 +519,13 @@ static void test_locale(void)
     int beyond_ascii = 0;
     CHECK(create && release, "_create_locale");
     if (!create || !release || !vswprintf_u || !vsprintf_u) return;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 11; i++) {
         char name[32]; WCHAR wtag[16], point[8] = L"", want[64], got[64]; char narrow[64], want8[128], got8[128];
-        sprintf(name, "%s.UTF-8", tag[i]); MultiByteToWideChar(CP_UTF8, 0, tag[i], -1, wtag, 16);
+        UINT cp = i < 7 ? CP_UTF8 : i < 10 ? 1256 : 1252;
+        sprintf(name, i < 7 ? "%s.UTF-8" : "%s", tag[i]); MultiByteToWideChar(CP_UTF8, 0, tag[i], -1, wtag, 16);
+        if (wcschr(wtag, '.')) *wcschr(wtag, '.') = 0;
+        void *l1 = i < 7 ? NULL : locale_of(1, old[i - 7]);
+        CHECK(i < 7 || l1, "msvcrt: no locale %s", old[i - 7]);
         void *l = create(0 /* LC_ALL */, name);
         CHECK(l && GetLocaleInfoEx(wtag, LOCALE_SDECIMAL | LOCALE_NOUSEROVERRIDE, point, 8), "%s", name);
         if (!l) continue;
@@ -516,13 +536,82 @@ static void test_locale(void)
             CHECK(!wcscmp(got, want), "%s: wide %ls of 1.5: %04x %04x %04x %04x, the point is %04x", tag[i], how[k].format, got[0], got[1], got[2], got[3], point[0]);
             WideCharToMultiByte(CP_UTF8, 0, how[k].format, -1, narrow, 64, NULL, NULL);
             print_l(l, got8, narrow, 1.5);
+            double value = k == 6 ? 2.0 : 1.5;
+            read_back(0, l, name, got, got8, value);
+            if (l1) read_back(1, l1, old[i - 7], got, got8, k == 7 ? 0.0 : value);   /* no hexadecimal numbers in msvcrt.dll */
             if (strchr(narrow, '6')) continue;                          /* a width counts bytes there */
-            WideCharToMultiByte(CP_UTF8, 0, want, -1, want8, 128, NULL, NULL);
+            WideCharToMultiByte(cp, 0, want, -1, want8, 128, NULL, NULL);
             CHECK(!strcmp(got8, want8), "%s: %s of 1.5 is %s, expected %s", tag[i], narrow, got8, want8);
         }
         release(l);
+        locale_free(1, l1);
     }
     CHECK(beyond_ascii, "no decimal point beyond ASCII");
+}
+
+/* ================================================================== read */
+
+static BYTE *beyond; static volatile LONG looked_beyond;      /* an unreadable page, readable from the first look at it */
+static LONG CALLBACK on_look(EXCEPTION_POINTERS *e)
+{
+    DWORD was;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (BYTE *)e->ExceptionRecord->ExceptionInformation[1] - beyond >= 4096u) return EXCEPTION_CONTINUE_SEARCH;
+    looked_beyond++;
+    return VirtualProtect(beyond, 4096, PAGE_READWRITE, &was) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+static void test_read(void)
+{
+    static const char *const odd[] = { "nan(abc)x", "nan(", "nan(a b)", "NAN(snan)", "-nan(ind)", "infinityx", "-inf", "infinit", "0x1.8p+1z", "0x", "0x.p1", "0xg", " \t\v\r\n+1e5e", "1e+", "1e+5+5",
+        ".5.5", "-.e1", ".", "+", "", "1.5;2", "1_000", "+-1", "- 1", "1d5", "1.5\xe9", "(1)", "1 2" };
+    static char text[8000]; static WCHAR wtext[8000];
+    static const char *const german[] = { "de-DE", "German_Germany.1252" };
+    BYTE *page = VirtualAlloc(NULL, 2 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *veh = AddVectoredExceptionHandler(1, on_look);
+    beyond = page + 4096;
+    for (int d = 0; d < 2; d++) {
+        double (__cdecl *wide_to)(const WCHAR *, WCHAR **, void *) = SYM(d, "_wcstod_l"), (__cdecl *narrow_to)(const char *, char **, void *) = SYM(d, "_strtod_l");
+        void *l = locale_of(d, german[d]);
+        CHECK(l && page && veh, "%s: %s", dll_name[d], german[d]);
+        if (!l || !page) continue;
+        for (int g = 0; g < 2; g++) {                                   /* the "C" locale and the German one */
+            void *use = g ? l : NULL; char point = g ? ',' : '.', *end; WCHAR *wend;
+            /* a number of more than 4096 characters: 5000 zeros, 1 and e2 or .000...25e2 */
+            for (int k = 0; k < 2; k++) {
+                memset(text, '0', sizeof text); text[5000] = '1';
+                if (k) text[5001] = point;
+                strcpy(text + (k ? 7000 : 5001), k ? "25e2;" : "e2;");
+                int n = (int)strlen(text) - 1;
+                for (int i = 0; i <= n + 1; i++) wtext[i] = (WCHAR)text[i];
+                double v = narrow_to(text, &end, use), w = wide_to(wtext, &wend, use);
+                CHECK(v == 100 && end - text == n, "%s!_strtod_l of %d characters is %g, %d read", dll_name[d], n, v, (int)(end - text));
+                CHECK(w == 100 && wend - wtext == n, "%s!_wcstod_l of %d characters is %g, %d read", dll_name[d], n, w, (int)(wend - wtext));
+            }
+            /* the narrow function of the "C" locale is the measure of the other three */
+            for (int k = 0; k < 28; k++) {
+                char *c_end;
+                double want = narrow_to(odd[k], &c_end, NULL);
+                strcpy(text, odd[k]); for (char *p = text; *p; p++) if (*p == '.') *p = point;
+                for (int i = 0; !i || text[i - 1]; i++) wtext[i] = (BYTE)text[i];
+                double v = narrow_to(text, &end, use), w = wide_to(wtext, &wend, use);
+                CHECK(bits(v) == bits(want) && end - text == c_end - odd[k], "%s!_strtod_l(\"%s\") is %g, %d read, expected %g, %d", dll_name[d], text, v, (int)(end - text), want, (int)(c_end - odd[k]));
+                CHECK(bits(w) == bits(want) && wend - wtext == c_end - odd[k], "%s!_wcstod_l(\"%s\") is %g, %d read, expected %g, %d", dll_name[d], text, w, (int)(wend - wtext), want, (int)(c_end - odd[k]));
+            }
+            /* no look at what follows the number: it cost 90 times the number itself in a long text */
+            for (int wide = 0; wide < 2; wide++) {
+                DWORD was;
+                double v;
+                sprintf(text, "1%c5 ", point);
+                for (int i = 0; i < 4; i++) wtext[i] = (WCHAR)text[i];
+                memcpy(beyond - (wide ? 8 : 4), wide ? (void *)wtext : (void *)text, wide ? 8 : 4);
+                looked_beyond = 0;
+                VirtualProtect(beyond, 4096, PAGE_NOACCESS, &was);
+                v = wide ? wide_to((WCHAR *)(beyond - 8), NULL, use) : narrow_to((char *)beyond - 4, NULL, use);
+                CHECK(v == 1.5 && !looked_beyond, "%s!%s reads beyond the blank behind the number (locale %d), %g", dll_name[d], wide ? "_wcstod_l" : "_strtod_l", g, v);
+            }
+        }
+        locale_free(d, l);
+    }
+    RemoveVectoredExceptionHandler(veh);
 }
 
 /* ================================================================== control */
@@ -600,6 +689,12 @@ static void test_control(void)
             CHECK(bits(r) == want && (status() & 31) == _SW_INVALID, "%s!%s of a signalling NaN is %016llx, status %x", dll_name[d], names[k], (unsigned long long)bits(r), status());
         }
 #endif
+#ifdef _WIN64
+        /* nearbyint and nearbyintf of a denormal leave no trace, as the C standard has it (not recorded on Windows: question
+         * 274; Titania's nearbyint left "denormal", nearbyintf nothing) */
+        { fn_t f = SYM(d, "nearbyint"); fnf_t ff = SYM(d, "nearbyintf");
+          if (f && ff) { clear(); f(dbl(1)); unsigned s = status(); clear(); ff(flt(1)); CHECK(!s && !status(), "%s!nearbyint of a denormal: status %x, nearbyintf %x", dll_name[d], s, status()); } }
+#endif
         /* lround of a denormal leaves no trace */
         for (int k = 0; k < 4; k++) {
             void *f = SYM(d, longs[k]);
@@ -653,6 +748,7 @@ int main(void)
     test_strings();
     test_math();
     test_locale();
+    test_read();
     test_control();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_NUMBERS_1440 OK\n");
     return fails != 0;

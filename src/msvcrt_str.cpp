@@ -913,8 +913,8 @@ TT_SCAN_INLINE int wcsnicmp_lower(const WCHAR *a, const WCHAR *b, size_t n)
         return _mm_andnot_si128(_mm_cmpeq_epi16(u, _mm_setzero_si128()), _mm_cmpeq_epi16(tt_scan_lower<WCHAR>(u), tt_scan_lower<WCHAR>(v))); });
     return i < n ? (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i)) : 0;
 }
-#ifdef __x86_64__
-/* it needs more vector registers than a function may use here without saving them: equal text and a real difference go without */
+/* it needs more vector registers than an x64 function may use here without saving them: equal text and a real difference go
+ * without (which is the cheaper order for short text on i386 too) */
 static CDECL TT_SCAN_FN __attribute__((noinline)) int wcsnicmp_fold(const WCHAR *a, const WCHAR *b, size_t n) { return wcsnicmp_lower(a, b, n); }
 TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
 {
@@ -923,14 +923,6 @@ TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
     WCHAR x = ascii_lower(rd16(a + i)), y = ascii_lower(rd16(b + i));
     return x == y && x ? wcsnicmp_fold(a + i, b + i, n - i) : (int)x - (int)y;
 }
-#else
-TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
-{
-    if (!n) return 0;
-    WCHAR x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b));   /* mostly the first character decides */
-    return x == y && x ? wcsnicmp_lower(a, b, n) : (int)x - (int)y;
-}
-#endif
 CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return wcsnicmp_any(a, b, SIZE_MAX); }
 CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
