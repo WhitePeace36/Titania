@@ -4599,6 +4599,18 @@ run "test_graphs_1440 seek (Stop during another thread's seek keeps the new posi
 run "test_graphs_1440 run (Run and Pause during another thread's Stop come after it; Run on a thread that Stop waits for ends within two seconds, the graph stopped)" "GRAPHS run OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe run
 run "test_graphs_1440 sound (the audio renderers open the device of their property bag; the sound devices have a name each and come back out of a stream)" "GRAPHS sound OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_graphs_1440.exe sound
 run "test_graphs_1440 overlay (IOverlay of an unconnected video renderer as recorded on Windows)" "GRAPHS overlay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe overlay
+run "test_loader_speed_1440 counts (GetModuleHandleEx, FreeLibrary and LoadLibrary of a loaded DLL, also one that imports another, while another thread holds the loader lock; no change of eight threads is lost; pinned stays pinned)" "LOADER SPEED counts OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe counts
+run "test_loader_speed_1440 refused (a DLL whose load is refused at the last check, 600 times, another thread asks for it all the time: never a handle)" "LOADER SPEED refused OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe refused
+run "test_loader_speed_1440 cycle (two DLLs that import each other, held by five threads that free them at the same moment, 100 rounds: both unloaded, each DllMain once)" "LOADER SPEED cycle OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe cycle
+run "test_loader_speed_1440 last (FreeLibrary that ends a DLL during a thread start, and while another thread asks for it)" "LOADER SPEED last OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe last
+run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: five lines with TITANIA_DEBUG=1, none without)" "LOADER LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    for d in 1 ""; do
+        out=$(env ${d:+TITANIA_DEBUG=1} ../titania test_loader_speed_1440.exe log 2>&1) && printf "%s\n" "$out" | grep -q "LOADER SPEED log OK" || { printf "%s\n" "$out" | tail -20; exit 1; }
+        n=$(printf "%s\n" "$out" | grep -c "cannot load dependency unload_zzz.dll")
+        echo "TITANIA_DEBUG=$d: $n lines"
+        [ "$n" = "$([ -n "$d" ] && echo 5 || echo 0)" ] || exit 1
+    done
+    echo "LOADER LOG CHECKED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

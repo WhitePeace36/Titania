@@ -10329,3 +10329,10 @@ src/dshow_classes.cpp     ^test_graphs_1440 sound\b
 src/dsound.cpp            ^test_graphs_1440 sound\b
 src/util/unwind_lock.h    ^test_graphs_1440 ended\b
 tests/test_graphs_1440.c  ^test_graphs_1440\b
+
+# test_loader_speed_1440: counts of loaded DLLs without the loader lock, the end of a DLL, log lines of a DLL that cannot be loaded
+src/loader.cpp                   ^test_loader_speed_1440\b
+src/loader_api.cpp               ^test_loader_speed_1440\b
+src/loader_internal.h            ^test_loader_speed_1440\b
+src/ntdll_ldr.cpp                ^test_loader_speed_1440 last\b
+tests/test_loader_speed_1440.c   ^test_loader_speed_1440\b

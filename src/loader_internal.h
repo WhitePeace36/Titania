@@ -140,7 +140,7 @@ extern void tt_share_image_add(const void *key, const char *path);
 extern bool tt_share_image_can_map(const char *path);
 extern const void *tt_share_image_by_inode(const char *path);
 extern __thread bool tt_fwd_loop_err;
-extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency = false);
+extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency = false);   /* keep_locked: gets whether the loader lock is still held for a native module */
 
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */
@@ -186,7 +186,7 @@ void module_unlink(tt_module *m);
 void builtin_listed(tt_module *m, bool on);
 void notify_dll(tt_module *m, ULONG reason);
 void protect_sections(tt_module *m);
-void release_module(tt_module *m);
+bool release_module(tt_module *m);   /* false: it was the last reference, m is gone (a builtin: unloaded) */
 void module_free(tt_module *m);   /* free an unlinked module's struct (poisoned and kept under TITANIA_LOADER_POISON) */
 void drop_refs_to(tt_module *m);   /* m unlinked, about to be freed: remove it from every live module's import_deps/fwd_deps */
 void release_and_collect(tt_module *m);   /* release_module, then unload a cycle the reference alone kept */
@@ -199,13 +199,46 @@ struct ldr_dep_edge {
     ldr_dep_sle from_entry;
     LDR_DDAG_NODE *from;
 };
-/* the loader entry's counts after m->refcount or m->pinned changed. A builtin's LoadCount says nothing about its
- * references, as Windows' system DLLs' (module_link): only its LDR_DDAG_NODE's follows them. */
+/* A module's references: from and to 0 only under the loader lock, but a count above 0 also changes without it
+ * (ref_unlocked), so every change is atomic. module_ref returns the count before, module_unref the one after. */
+static inline int module_ref(tt_module *m) { return __atomic_fetch_add(&m->refcount, 1, __ATOMIC_SEQ_CST); }
+static inline int module_unref(tt_module *m) { return __atomic_sub_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST); }
+static inline bool module_ref_above_0(tt_module *m, int d)   /* false, nothing changed: the count is 0 or would be */
+{
+    int n = __atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE);
+    do if (n < 1 || n + d < 1) return false;
+    while (!__atomic_compare_exchange_n(&m->refcount, &n, n + d, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
+    return true;
+}
+/* not 0 (changed under the loader lock): a snapshot holds references for a moment (release_snapshot), or a builtin has its
+ * reference but is not on the lists yet. Counts change under the lock then, as FreeLibrary must have unloaded the module
+ * and LoadLibrary must have it loaded when they return. */
+extern int refs_unsettled;
+extern bool forwarder_unattached;   /* a forwarder ever named a DLL whose DllMain had not run yet: LoadLibrary of a builtin looks for such ones */
+extern bool import_cycles;
+void forwarder_edge(const tt_module *owner, tt_module *t);   /* before t joins owner->fwd_deps: does that close a cycle? */
+bool ref_unlocked(tt_module *m, int d);   /* one reference more (1) or less (-1) without the lock, in a read section; false: not possible */
+void refs_settle(void);                   /* after it, outside the read section */
+/* the loader entry's counts after m->refcount or m->pinned changed (pinned: -1 for good). A builtin's LoadCount says
+ * nothing about its references, as Windows' system DLLs' (module_link): only its LDR_DDAG_NODE's follows them. Written
+ * again until they are the count: another thread may have changed it and written its own first. */
 static inline void ldr_sync_refs(tt_module *m)
 {
-    if (!m->builtin) tt_module_sync_loadcount(m);
-    else if (m->ldr && m->ldr->DdagNode)
-        __atomic_store_n(&m->ldr->DdagNode->LoadCount, m->pinned ? -1 : (LONG)m->refcount, __ATOMIC_RELEASE);
+    if (!m->ldr) return;
+    auto count = [m]() -> LONG {
+        if (__atomic_load_n(&m->pinned, __ATOMIC_RELAXED) || (!m->builtin && m == tt_main_module)) return -1;
+        int n = __atomic_load_n(&m->refcount, __ATOMIC_RELAXED);
+        return n > 0 ? n : 0;
+    };
+    for (LONG n = count(), again;; n = again) {
+        if (!m->builtin) {
+            __atomic_store_n(&m->ldr->LoadCount, (USHORT)(n < 0 || n > 0xFFFF ? 0xFFFF : n), __ATOMIC_RELEASE);
+            __atomic_store_n(&m->ldr->ReferenceCount, n < 0 ? 1u : (ULONG)n, __ATOMIC_RELEASE);
+        }
+        if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->LoadCount, n, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if ((again = count()) == n) return;
+    }
 }
 void ddag_unlink_and_free(LDR_DDAG_NODE *dag);
 void reverse_init_order(std::vector<tt_module *> &v);

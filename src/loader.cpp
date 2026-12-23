@@ -113,6 +113,8 @@ static void modtab_update(tt_module *m, bool add)
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static bool loading_exe_imports;
+/* why a DLL cannot be loaded: always while the program starts, later only with TITANIA_DEBUG (a program may try it again and again) */
+#define LOAD_LOG(...) do { if (__builtin_expect(tt_debug || !__atomic_load_n(&processes_attached, __ATOMIC_RELAXED), 0)) tt_log(__VA_ARGS__); } while (0)
 tt_export_table *tt_loader::export_tables;
 static tt_module **dyn_tls_modules;
 static int dyn_tls_cap;
@@ -6134,7 +6136,7 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -6166,36 +6168,49 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         name = host_dll;
         from_apiset = true;
     }
-    pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
+    bool known = is_known_dll(lname);
+    bool builtin_only_dll = is_builtin_only(lname);
+    /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
+     * environment, which would be scanned on every LoadLibrary */
+    char sxs_path[4096] = "";
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
+    tt_module *m = NULL;
+    if (by_name) {   /* loaded and initialised: no wait for another thread's load */
+        {
+            tt::ModListRead rd;
+            m = find_live_module_by_name_locked(name, from_apiset);
+            if (m && !ref_unlocked(m, 1)) m = NULL;
+        }
+        if (m) { refs_settle(); return m; }
+    }
+    pthread_mutex_lock(&tt_loader_lock);
+    if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
     if (eff_lf & 0x1000) eff_lf |= 0xe00;
-    bool known = is_known_dll(lname);
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
-    bool builtin_only_dll = is_builtin_only(lname);
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
     auto add_ref = [&](tt_module *m) {
-        int prev = m->refcount++;
+        const bool again = m->builtin && m->refcount <= 0;   /* (from 0 only under the lock) */
+        if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        module_ref(m);
         ldr_sync_refs(m);
-        if (!m->builtin || prev != 0) return;
+        if (!again) return;
         /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
         if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
         builtin_listed(m, true);
         notify_dll(m, 1);
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
-    /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
-     * environment, which would be scanned on every LoadLibrary */
-    char sxs_path[4096] = "";
-    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
-    const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
-    tt_module *m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
+    m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
@@ -6268,7 +6283,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
                             o = tt::find_module_by_addr_locked(ib);
                     }
                     free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -6362,7 +6377,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
                     o = tt::find_module_by_addr_locked(ib);
             }
             free(rp);
-            if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -6440,18 +6455,18 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
              * redirected Steam client never register theirs, and Windows does not look at it for them either */
             if (!skip_imports && !tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS))) {
-                tt_log("%s: TLS directory outside the image\n", m->name);
+                LOAD_LOG("%s: TLS directory outside the image\n", m->name);
                 pre = 193;   /* ERROR_BAD_EXE_FORMAT */
             }
             /* FORCE_INTEGRITY or LOAD_LIBRARY_REQUIRE_SIGNED_TARGET on an image without a certificate:
              * ERROR_INVALID_IMAGE_HASH (Windows; a signed one loads, its signature is not verified here) */
             if (((nth->OptionalHeader.DllCharacteristics & 0x80) || require_signed) && !pe_dir(m->base, 4 /* SECURITY */)->Size) {
-                tt_log("%s: an image that must be signed has no certificate\n", m->name);
+                LOAD_LOG("%s: an image that must be signed has no certificate\n", m->name);
                 pre = 577;
             }
             /* a subsystem newer than Windows 10 (not for DONT_RESOLVE_DLL_REFERENCES, as on Windows) */
             if (!no_resolve && nth->OptionalHeader.MajorSubsystemVersion > 10) {
-                tt_log("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
+                LOAD_LOG("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
                 pre = 193;
             }
             if (pre) ierr = pre;
@@ -6512,6 +6527,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
+            __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
                     if (!builtin_by_lname(dep)) {
@@ -6550,6 +6566,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
          * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
     }
+    if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */
     if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
@@ -6565,7 +6582,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
     if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }
     return m;
 }
-tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_library_impl(name, err, false); }
+tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_library_impl(name, err, nullptr); }
 
 /* ------------------------------------------------------------------ exports */
 
@@ -6644,16 +6661,18 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             for (int i = 0; !dup && i < owner->nfwd_deps; i++) dup = owner->fwd_deps[i] == t;
             if (dup) {
                 release_module(t);
-                if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back({ owner, t, false }); }
+                if (t != m && fwd_sink && !t->initialized) { module_ref(t); fwd_sink->push_back({ owner, t, false }); }
             } else {
                 tt_module **n = (tt_module **)realloc(owner->fwd_deps, (size_t)(owner->nfwd_deps + 1) * sizeof *n);
                 if (n) {
+                    if (!t->initialized) __atomic_store_n(&forwarder_unattached, true, __ATOMIC_RELEASE);
+                    forwarder_edge(owner, t);
                     owner->fwd_deps = n; n[owner->nfwd_deps++] = t;
-                    if (fwd_sink) { t->refcount++; fwd_sink->push_back({ owner, t, true }); }
+                    if (fwd_sink) { module_ref(t); fwd_sink->push_back({ owner, t, true }); }
                 } else { release_module(t); t = NULL; }
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
-            t->refcount++;
+            module_ref(t);
             ldr_sync_refs(t);
             fwd_sink->push_back({ owner, t, false });
         }
@@ -8092,6 +8111,7 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
     } else {
         tt_module **deps = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *deps);
         if (!deps) { release_module(ls); return false; }
+        forwarder_edge(m, ls);
         m->fwd_deps = deps;
         m->fwd_deps[m->nfwd_deps++] = ls;
     }
@@ -8668,7 +8688,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (!id->Size) return true;
     if (!import_dir_ok(m, id)) {
-        tt_log("%s: import directory outside the image\n", m->name);
+        LOAD_LOG("%s: import directory outside the image\n", m->name);
         if (err) *err = 193;   /* ERROR_BAD_EXE_FORMAT (STATUS_INVALID_IMAGE_FORMAT) */
         return false;
     }
@@ -8685,7 +8705,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         DWORD err = 0;
         tt_module *prev_importer = sxs_importer;
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
-        tt_module *dep = tt_load_library_impl(dll, &err, false, true);
+        tt_module *dep = tt_load_library_impl(dll, &err, nullptr, true);
         sxs_importer = prev_importer;
         if (dep && dep != m) loaded_deps.push_back(dep);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
@@ -8702,7 +8722,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
-        if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
+        if (!dep && !stub_all) { LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
             if (*ilt >> ord_bit) {
@@ -8736,6 +8756,8 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     /* kept: init order, unload and the cycle collector walk these exact modules, never a by-name lookup (cheap on big
      * graphs; an SxS-redirected import may share its base name with another loaded DLL) */
     if (!loaded_deps.empty()) {
+        /* a cycle closes at the import of its member that is loaded first: the others, loaded for it, hold it already */
+        if (m != tt_main_module && m->refcount > 1) __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
         m->import_deps = (tt_module **)malloc(loaded_deps.size() * sizeof *m->import_deps);
         if (!m->import_deps) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }
         memcpy(m->import_deps, loaded_deps.data(), loaded_deps.size() * sizeof *m->import_deps);
@@ -9213,7 +9235,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (!init_module_rec(m->import_deps[i], visiting, attach_reserved)) { deps_ok = false; dep_status = m->import_deps[i]->init_status; }
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
-        tt_log("%s: a dependency failed to initialise\n", m->name);
+        LOAD_LOG("%s: a dependency failed to initialise\n", m->name);
         m->init_status = dep_status;
         if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
         tl_attaching_top = af.prev;
@@ -9234,7 +9256,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
     if (m != tt_main_module && tt_module_entry(m)) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
         if (!call_dllmain(m, DLL_PROCESS_ATTACH, attach_reserved)) {
-            if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
+            if (!m->init_status) LOAD_LOG("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
             if (m->ldr) {
                 list_unlink(&m->ldr->InInitializationOrderLinks);
                 m->ldr->InInitializationOrderLinks = {};   /* (the next attach appends it) */
@@ -9431,9 +9453,10 @@ void tt_process_attach_all(void)
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
     std::vector<tt_module *> snap;
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     for (tt_module *m = tt_modules; m; m = m->next) {
         if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
-        m->refcount++;
+        module_ref(m);
         snap.push_back(m);
     }
     unsigned rel0 = module_releases;
@@ -9501,6 +9524,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
      * DLL_THREAD_DETACH (matching Windows LdrpInitializeThread / LdrShutdownThread), with fault-safe
      * probing and cycle bounds in case guest code modified the list. */
     std::vector<tt_module *> snap;
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     bool reverse = (reason == DLL_THREAD_DETACH);
     if (ldr_data) {
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
@@ -9518,7 +9542,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
                 bool dup = false;
                 for (tt_module *s : snap) if (s == m) { dup = true; break; }
                 if (!dup) {
-                    m->refcount++;
+                    module_ref(m);
                     snap.push_back(m);
                 }
             }
@@ -9528,7 +9552,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     /* the program's TLS callbacks after every DLL's, for an attach and a detach alike (Windows: an MSVC program's
      * thread_local destructors run after a DLL's DllMain(DLL_THREAD_DETACH); bug: before the DLLs on a detach) */
     if (tt_main_module && tt_main_module->initialized) {
-        tt_main_module->refcount++;
+        module_ref(tt_main_module);
         snap.push_back(tt_main_module);
     }
     unsigned rel0 = module_releases;
