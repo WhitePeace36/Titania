@@ -15,6 +15,9 @@
  *  - files (TIME-7, CLK-9; recorded: 0 of 300 each): no time of a new, written, renamed or opened file or folder is before the
  *    system time read before that, none after the one read afterwards.
  *  - timers (TIME-3; recorded: 0 of 60): after a timer or a wait with an absolute time the program reads that time, no earlier one.
+ *  - exact (CLK-19; recorded, sweep260: 0 of 1800 waits early, 0 of 50 files older): after a wait with an absolute time, with
+ *    timeBeginPeriod(1) and with a high-resolution timer without it, 40 ms ahead, so that the program pauses, the page, the API
+ *    and a file made then are not before the due time. How late it ends is only printed: Windows' medians are 0.3 to 0.6 ms.
  *  - crt (TIME-17): time() of ucrtbase and msvcrt is the clock of GetSystemTimeAsFileTime, not the exact one: Windows 11 26100
  *    is still in the old second after GetSystemTimePreciseAsFileTime has reached the new one, at 3 of 3 changes of the
  *    second, both DLLs, x64 and x86 (RUN17-ANSWERS.md, 9). So it is never behind the system time read before it, and never
@@ -319,18 +322,54 @@ static void test_timers(void)   /* one kind after the other: what one does for t
     for (int k = 0; k < WAITS; k++) {
         waits[k].wait((LONGLONG)c_st());   /* (its thread is there) */
         const char *const comm = waits[k].wait == w_waitable ? "tt-timers" : NULL;
-        const long slept = sleeps(comm);
+        const long slept = sleeps(comm); int over = 0;
         for (int i = 0; i < 50; i++) {   /* from "over already on the exact clock" to 2 ms ahead, at every place of a tick */
-            ULONGLONG due = c_st() + 1000 + i * 1777 % 20000, now = waits[k].wait((LONGLONG)due);
+            ULONGLONG due = c_st() + 1000 + i * 1777 % 20000, now;
+            over += due <= c_st_precise() + 1000;   /* (needs no sleep) */
+            now = waits[k].wait((LONGLONG)due);
             if (now < due) { waits[k].early++; if (due - now > waits[k].worst) waits[k].worst = due - now; }
         }
         /* one sleep and at most three more until the kernel's clock shows the tick; a timer's thread is also woken when it is set.
          * Bug: 11 sleeps for each */
-        const long n = sleeps(comm) - slept, most = 50 * (comm ? 5 : 4);
-        if (comm || waits[k].wait == w_delay || waits[k].wait == w_single) CHECK(slept >= 0 && n >= 50 && n <= most, "%s: 50 waits, %ld sleeps", waits[k].name, n);
+        const long n = sleeps(comm) - slept, least = 50 - over, most = 50 * (comm ? 5 : 4) - over;
+        if (comm || waits[k].wait == w_delay || waits[k].wait == w_single) CHECK(slept >= 0 && n >= least && n <= most, "%s: 50 waits, %d of them over at once, %ld sleeps", waits[k].name, over, n);
         CHECK(!waits[k].early, "%s: the system time was before the absolute time %d times of 50, by at most %.3f ms", waits[k].name, waits[k].early, (double)waits[k].worst / 10000);
     }
     CloseHandle(never); CloseHandle(port);
+}
+
+/* ---- exact */
+static int by_time(const void *a, const void *b) { LONG64 d = *(const LONG64 *)a - *(const LONG64 *)b; return d < 0 ? -1 : d > 0; }
+static void test_exact(void)
+{
+    static const struct { const char *name; ULONGLONG (*wait)(LONGLONG); UINT period; ULONGLONG ahead; } row[] = {
+        { "SetWaitableTimer", w_waitable, 1, 10000 }, { "a high-resolution timer", w_highres, 1, 10000 }, { "NtDelayExecution", w_delay, 1, 10000 },
+        { "a high-resolution timer after a pause", w_highres, 0, 400000 },
+    };
+    HMODULE winmm = LoadLibraryA("winmm.dll");
+    UINT (WINAPI *begin)(UINT) = (void *)GetProcAddress(winmm, "timeBeginPeriod"), (WINAPI *end)(UINT) = (void *)GetProcAddress(winmm, "timeEndPeriod");
+    char dir[MAX_PATH], name[MAX_PATH + 32];
+    GetTempPathA(sizeof dir, dir);
+    snprintf(name, sizeof name, "%sclocks_1440_exact_%lu", dir, GetCurrentProcessId());
+    for (int k = 0; k < (int)(sizeof row / sizeof *row); k++) {
+        LONG64 late[50]; int page = 0, api = 0, file = 0, older = 0;
+        if (row[k].period) begin(row[k].period);
+        for (int i = 0; i < 50; i++) {
+            ULONGLONG due = c_st_precise() + row[k].ahead + i * 1777 % 10000;
+            ULONGLONG st = row[k].wait((LONGLONG)due), p = c_page_st();
+            late[i] = (LONG64)(c_st_precise() - due);
+            FILETIME made = { 0 };
+            HANDLE f = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE && GetFileTime(f, &made, NULL, NULL), "a file: %lu", GetLastError());
+            CloseHandle(f);
+            api += st < due; page += p < due; file += ft64(made) < due; older += ft64(made) < p;
+        }
+        if (row[k].period) end(row[k].period);
+        qsort(late, 50, sizeof *late, by_time);
+        printf("%s: %.3f, %.3f, %.3f ms late (least, median, most)\n", row[k].name, (double)late[0] / 10000, (double)late[25] / 10000, (double)late[49] / 10000);
+        CHECK(!page && !api && late[0] >= 0, "%s: before the due time in 50 waits: the page %d, GetSystemTimeAsFileTime %d, the exact time by %.3f ms", row[k].name, page, api, (double)-late[0] / 10000);
+        CHECK(!file && !older, "%s: of 50 files made after it %d are older than the due time, %d than the page's time read before", row[k].name, file, older);
+    }
 }
 
 /* ---- crt: around the end of a second */
@@ -499,7 +538,7 @@ static void test_memory(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } part[] = {
-        { "order", test_order }, { "files", test_files }, { "timers", test_timers }, { "crt", test_crt }, { "calendar", test_calendar }, { "memory", test_memory },
+        { "order", test_order }, { "files", test_files }, { "timers", test_timers }, { "exact", test_exact }, { "crt", test_crt }, { "calendar", test_calendar }, { "memory", test_memory },
     };
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     NtQpc = (nt_qpc)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryPerformanceCounter");
