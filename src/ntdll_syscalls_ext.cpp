@@ -2104,7 +2104,9 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
                     }
                 }
             } else {
-                sz = (type == 12 || type == 14) ? 0x10000u : 0x4000u;
+                /* the sizes of Windows 10.0.26100: 14, and 12's NFC, NFD, NFKC, NFKD, IDNA. shortcut: the contents are not
+                 * Windows' normalization tables, build them when a program parses them itself */
+                sz = type == 14 ? 0x3000u : id == 1 ? 0xE000u : id == 2 ? 0xD000u : id == 6 ? 0x12000u : 0x14000u;
                 data.assign(sz, 0);
                 uint16_t *hdr = (uint16_t *)data.data();
                 hdr[0] = 13u;
@@ -2135,11 +2137,11 @@ static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown
 {
     (void)unknown;
     NTSTATUS st = 0;
+    if (!ptr) return ST_INVALID_PARAMETER;
     if (!probe_wr(ptr, sizeof *ptr, &st)) return st;
     if (size && !probe_wr(size, sizeof *size, &st)) return st;
-    if (type < 9 || type > 14) return (NTSTATUS)0xC00000EFu; /* STATUS_INVALID_PARAMETER_1 */
-    if ((type == 9 || type == 13) && id != 0) return (NTSTATUS)0xC00000EFu;
-    if (type == 10 && id != 0) return (NTSTATUS)0xC0000001u; /* STATUS_UNSUCCESSFUL */
+    /* 9 (sort keys), 10 (case map) and 13 are gone in Windows 11 */
+    if (type != 11 && type != 12 && type != 14) return (NTSTATUS)0xC00000EFu; /* STATUS_INVALID_PARAMETER_1 */
     if (type == 11) {
         typedef BOOL (WINAPI *ivcp_t)(UINT);
         auto pIVCP = (ivcp_t)tt_builtin_lookup("kernel32", "IsValidCodePage");

@@ -6,7 +6,7 @@
  *      FlushFileBuffers / overlapped ReadFile under FD churn (no hang, no stale FD corruption)
  *   2. Dead-thread ReadFileEx APC completion (no hang/crash when issuer exits before completion)
  *   3. CreateIoCompletionPort create & association lifecycle
- *   4. NtGetNlsSectionPtr repeated calls returning identical cached pointer (no VA/memfd leak)
+ *   4. NtGetNlsSectionPtr: Windows 10.0.26100's sizes and views, a new one per call (no VA leak)
  *   5. VirtualQuery / VirtualQueryEx with NULL / RO / unmapped mbi out-buffer + len<sizeof precedence
  *   6. CreatePipe with NULL / RO / unmapped out-pointers (no FD/handle leak)
  *   7. ReadFileScatter / WriteFileGather with NULL / bad ov / bad seg / 32-bit DWORD wrap n
@@ -250,36 +250,50 @@ static void test_dead_thread_apc_and_iocp(void)
     }
 }
 
-/* ---- 4. NtGetNlsSectionPtr caching (no memfd/VA leak) ---- */
+/* ---- 4. NtGetNlsSectionPtr (recorded on 10.0.26100: sweep111 q1440.nls.*, the same on x64 and x86) ---- */
 
-static void test_nls_section_caching(void)
+static void test_nls_section_views(void)
 {
+    static const struct { ULONG type, id; NTSTATUS st; SIZE_T size; } q[] = {
+        { 11, 1252, 0, 0x11000 }, { 11, 437, 0, 0x11000 }, { 11, 932, 0, 0x28000 },
+        { 12, 1, 0, 0xE000 }, { 12, 2, 0, 0xD000 }, { 12, 5, 0, 0x14000 }, { 12, 6, 0, 0x12000 }, { 12, 13, 0, 0x14000 }, { 14, 0, 0, 0x3000 },
+        { 8, 0, (NTSTATUS)0xC00000EF, 0 }, { 9, 0, (NTSTATUS)0xC00000EF, 0 }, { 10, 0, (NTSTATUS)0xC00000EF, 0 }, { 13, 0, (NTSTATUS)0xC00000EF, 0 },
+        { 11, 0, (NTSTATUS)0xC0000034, 0 }, { 11, 65001, (NTSTATUS)0xC0000034, 0 }, { 12, 0, (NTSTATUS)0xC0000034, 0 },
+    };
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     nt_get_nls_sec_t pNtGetNlsSectionPtr = (nt_get_nls_sec_t)GetProcAddress(ntdll, "NtGetNlsSectionPtr");
     CHECK(pNtGetNlsSectionPtr != NULL, "NtGetNlsSectionPtr missing");
     if (!pNtGetNlsSectionPtr) return;
 
-    PVOID first_11 = NULL, first_12 = NULL, first_9 = NULL;
-    SIZE_T sz_11 = 0, sz_12 = 0, sz_9 = 0;
-
-    NTSTATUS st = pNtGetNlsSectionPtr(11, 1252, NULL, &first_11, &sz_11);
-    CHECK(st == 0 && first_11 != NULL && sz_11 == 0x4000, "NtGetNlsSectionPtr(11,1252) st=0x%lx p=%p sz=0x%Ix", (unsigned long)st, first_11, (size_t)sz_11);
-    st = pNtGetNlsSectionPtr(12, 1, NULL, &first_12, &sz_12);
-    CHECK(st == 0 && first_12 != NULL && sz_12 == 0x10000, "NtGetNlsSectionPtr(12,1) st=0x%lx p=%p sz=0x%Ix", (unsigned long)st, first_12, (size_t)sz_12);
-    st = pNtGetNlsSectionPtr(9, 0, NULL, &first_9, &sz_9);
-    CHECK(st == 0 && first_9 != NULL && sz_9 == 0x4000, "NtGetNlsSectionPtr(9,0) st=0x%lx p=%p sz=0x%Ix", (unsigned long)st, first_9, (size_t)sz_9);
-    CHECK(first_11 != first_12, "distinct sizes should have distinct views (%p vs %p)", first_11, first_12);
-
-    for (int i = 0; i < 200; i++) {
-        PVOID p = NULL; SIZE_T s = 0;
-        st = pNtGetNlsSectionPtr(11, 1252, NULL, &p, &s);
-        CHECK(st == 0 && p == first_11 && s == sz_11, "iter %d type 11 cached mismatch p=%p vs %p", i, p, first_11);
-        if (p != first_11) break;
-        p = NULL; s = 0;
-        st = pNtGetNlsSectionPtr(12, 1, NULL, &p, &s);
-        CHECK(st == 0 && p == first_12 && s == sz_12, "iter %d type 12 cached mismatch p=%p vs %p", i, p, first_12);
-        if (p != first_12) break;
+    for (int i = 0; i < (int)(sizeof q / sizeof *q); i++) {
+        PVOID first = (PVOID)(ULONG_PTR)0x5555, second = NULL; SIZE_T s = 0x5555;
+        NTSTATUS st = pNtGetNlsSectionPtr(q[i].type, q[i].id, NULL, &first, &s);
+        if (q[i].st) {
+            CHECK(st == q[i].st && first == (PVOID)(ULONG_PTR)0x5555 && s == 0x5555, "type %lu id %lu: st=0x%lx p=%p sz=0x%Ix",
+                  q[i].type, q[i].id, (unsigned long)st, first, (size_t)s);
+            continue;
+        }
+        CHECK(st == 0 && s == q[i].size, "type %lu id %lu: st=0x%lx sz=0x%Ix", q[i].type, q[i].id, (unsigned long)st, (size_t)s);
+        if (st) continue;
+        MEMORY_BASIC_INFORMATION m = { 0 };
+        CHECK(VirtualQuery(first, &m, sizeof m) == sizeof m && m.RegionSize == q[i].size && m.Type == MEM_MAPPED && m.Protect == PAGE_READONLY,
+              "type %lu id %lu: region 0x%Ix type 0x%lx protect 0x%lx", q[i].type, q[i].id, (size_t)m.RegionSize, m.Type, m.Protect);
+        for (int k = 0; k < 200; k++) {   /* each call maps a view of its own, and unmapping gives it all back */
+            s = 0;
+            st = pNtGetNlsSectionPtr(q[i].type, q[i].id, NULL, &second, &s);
+            CHECK(st == 0 && second != first && s == q[i].size, "type %lu id %lu, call %d: st=0x%lx p=%p, first %p, sz=0x%Ix",
+                  q[i].type, q[i].id, k, (unsigned long)st, second, first, (size_t)s);
+            if (st || second == first) break;
+            BOOL un = UnmapViewOfFile(second);
+            CHECK(un && VirtualQuery(second, &m, sizeof m) == sizeof m && m.State == MEM_FREE, "type %lu id %lu, call %d: view not freed (state 0x%lx)",
+                  q[i].type, q[i].id, k, m.State);
+            if (!un) break;
+        }
+        CHECK(UnmapViewOfFile(first), "UnmapViewOfFile err=%lu", (unsigned long)GetLastError());
     }
+    SIZE_T s = 0x5555; PVOID p = NULL;
+    CHECK(pNtGetNlsSectionPtr(11, 1252, NULL, NULL, &s) == (NTSTATUS)0xC000000D && s == 0x5555, "no pointer: sz=0x%Ix", (size_t)s);
+    CHECK(pNtGetNlsSectionPtr(11, 1252, NULL, &p, NULL) == 0 && p && UnmapViewOfFile(p), "no size pointer: p=%p", p);
 }
 
 /* ---- 5. VirtualQuery / VirtualQueryEx bad mbi out-buffer ---- */
@@ -468,7 +482,7 @@ int main(void)
 
     test_pipe_disconnect_race();
     test_dead_thread_apc_and_iocp();
-    test_nls_section_caching();
+    test_nls_section_views();
     test_virtual_query_probe(ro_page, noacc_page);
     test_file_probing_and_overflow(ro_page, noacc_page);
 
