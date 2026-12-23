@@ -9402,3 +9402,10 @@ tests/tasksched_peer.py        ^(services|tasksched)\b
 tests/fake_xusb.py             ^xusb\b
 src/sync.cpp               ^ac_nt_parity_526\b
 src/security.cpp           ^realgame_arc_probe_496\b
+# test_vk32_layout_1440: a driver of its own looks at the converted structures
+src/vulkan32.h                 ^test_vk32_layout_1440\b
+gen/gen_vulkan32.py            ^test_vk32_layout_1440\b
+src/vulkan.cpp                 ^test_vk32_layout_1440\b
+tests/test_vk32_layout_1440.c  ^test_vk32_layout_1440\b
+tests/vk32_layout_icd.c        ^test_vk32_layout_1440\b
+tests/vk32_layout.h            ^test_vk32_layout_1440\b

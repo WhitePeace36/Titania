@@ -12,11 +12,11 @@
  */
 #if !defined(VK32_DECLARED) && !defined(__x86_64__)
 #define VK32_DECLARED
-enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_OUTPTR, VK32_PPTR, VK32_PNEXT, VK32_UNION };
+enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_OUTPTR, VK32_PPTR, VK32_PNEXT, VK32_UNION, VK32_BYTES, VK32_ZERO };
 typedef struct { int kind, woff, hoff, n, count_woff, count_hoff, aux; } vk32_member;
 typedef struct { int32_t disc; int kind, n, aux; } vk32_union_arm;
 typedef struct { int first, n; } vk32_union;
-typedef struct { const char *name; unsigned wsize, hsize; VkStructureType stype; int first, nm; } vk32_struct;
+typedef struct { const char *name; unsigned wsize, hsize; int stype, first, nm; } vk32_struct;
 typedef struct vk32_chunk { struct vk32_chunk *next; } vk32_chunk;
 /* oom: a conversion ran out of memory; the thunk fails the call instead of handing the host a NULL it never passed */
 typedef struct { char *cur, *end; vk32_chunk *chunks; bool oom; char buf[1024] __attribute__((aligned(16))); } vk32_arena;
@@ -131,7 +131,7 @@ static int vk32_lookup(VkStructureType t, vk32_arena *a)   /* a: optional, flagg
         vk32_stype_ent *nt = (vk32_stype_ent *)malloc(sizeof *nt * VK32_NSTRUCTS);
         if (!nt) { if (a) a->oom = true; return -1; }
         int n = 0;
-        for (int i = 0; i < VK32_NSTRUCTS; i++) if ((int)vk32_structs[i].stype != -1) nt[n++] = { (int)vk32_structs[i].stype, i };
+        for (int i = 0; i < VK32_NSTRUCTS; i++) if (vk32_structs[i].stype != -1) nt[n++] = { vk32_structs[i].stype, i };
         qsort(nt, (size_t)n, sizeof *nt, vk32_cmp);
         vk32_nstypes = n;
         vk32_stype_ent *expected = NULL;
@@ -148,6 +148,30 @@ static int vk32_lookup(VkStructureType t, vk32_arena *a)   /* a: optional, flagg
 }
 typedef struct { VkStructureType sType; void *pNext; } vk32_base;   /* identical on both sides */
 
+/* In 4-byte steps, n a multiple of 4 (the generator checks it): memcpy and memset of an unknown length are rep movsb and
+ * rep stosl on i386, 30 cycles for 4 bytes, and wider loads would wait for the narrower stores the program just made.
+ * The asm keeps the compiler from turning the loops back into those. */
+static inline __attribute__((always_inline)) void vk32_copy4(char *to, const char *from)
+{
+    uint32_t v;
+    memcpy(&v, from, sizeof v);
+    __asm__("" : "+r"(v));
+    memcpy(to, &v, sizeof v);
+}
+static inline __attribute__((always_inline)) void vk32_copy(char *to, const char *from, int n)
+{
+    if (__builtin_constant_p(n)) {
+#pragma GCC unroll 32
+        for (int i = 0; i < n; i += 4) vk32_copy4(to + i, from + i);
+        return;
+    }
+    for (int i = 0; i < n; i += 4) vk32_copy4(to + i, from + i);
+}
+static inline __attribute__((always_inline)) void vk32_clear(char *to, int n)
+{
+    static const uint32_t zero = 0;
+    for (int i = 0; i < n; i += 4) vk32_copy4(to + i, (const char *)&zero);
+}
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth = 0, bool walk_pnext = true);
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth);
 static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
@@ -201,7 +225,7 @@ static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
 }
 /* Spec-ignored pointer guards for structs whose pointers are only valid under specific enum/stage/state discriminants
  * (calling code is allowed by the Vulkan spec to leave inactive pointers uninitialized). */
-static bool vk32_write_desc_ptr_active(const char *w, int woff)
+static inline bool vk32_write_desc_ptr_active(const char *w, int woff)
 {
     static_assert(offsetof(VkWriteDescriptorSet, descriptorType) == 28, "VkWriteDescriptorSet.descriptorType offset");
     static_assert(offsetof(VkWriteDescriptorSet, pImageInfo) == 32, "VkWriteDescriptorSet.pImageInfo offset");
@@ -508,95 +532,107 @@ static uint32_t vk32_gfx_pipe_active_mask(vk32_arena *a, const char *w)
     return mask;
 }
 
-static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth, bool walk_pnext)
+/* One entry of a member program. h is not cleared beforehand: every entry writes all its host bytes, the pointers and
+ * counts the driver must not see as NULL and 0, and the generator proves that the entries cover the structure. Counts and
+ * discriminators are read from h, where an earlier entry put them: the program may be writing them again meanwhile. */
+static inline __attribute__((always_inline)) void vk32_in_step(vk32_arena *a, int s, const vk32_member *m, const char *w, char *h, int depth, bool walk_pnext, uint32_t gfx_mask)
 {
-    if (depth >= 64) return;
-    const vk32_struct *st = &vk32_structs[s];
-    memset(h, 0, st->hsize);
-    uint32_t gfx_mask = s == VK32_S_VkGraphicsPipelineCreateInfo ? vk32_gfx_pipe_active_mask(a, w) : ~0u;
-    if (a->oom) return;
-    for (int i = 0; i < st->nm; i++) {
-        const vk32_member *m = &vk32_members[st->first + i];
-        switch (m->kind) {
-        case VK32_COPY:
-            if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
-            if (s == VK32_S_VkGraphicsPipelineCreateInfo && m->woff == 12 && !(gfx_mask & (1u << 9))) break;
-            memcpy(h + m->hoff, w + m->woff, (size_t)m->n);
-            break;
-        case VK32_INLINE: {
-            const vk32_struct *e = &vk32_structs[m->aux];
-            for (int k = 0; k < m->n; k++) vk32_conv_in(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);
-            break;
+    char *to = h + m->hoff;
+    const char *from = w + m->woff;
+    void *wptr = NULL, *hptr = NULL;
+    uint32_t cnt = 1;
+    switch (m->kind) {
+    case VK32_COPY:
+        if ((s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(h, m->woff)) ||
+            (s == VK32_S_VkGraphicsPipelineCreateInfo && m->woff == 12 && !(gfx_mask & (1u << 9)))) vk32_clear(to, m->n);
+        else vk32_copy(to, from, m->n);
+        break;
+    case VK32_INLINE: {
+        const vk32_struct *e = &vk32_structs[m->aux];
+        for (int k = 0; k < m->n; k++) vk32_conv_in(a, m->aux, from + k * e->wsize, to + k * e->hsize, depth + 1, true);
+        break;
+    }
+    case VK32_PTR:
+    case VK32_OUTPTR: {
+        bool active = true;
+        if (s == VK32_S_VkWriteDescriptorSet) active = vk32_write_desc_ptr_active(h, m->woff);
+        if (s == VK32_S_VkGraphicsPipelineCreateInfo) {
+            if (m->woff == 16) active = gfx_mask & (1u << 9);
+            else if (m->woff >= 20 && m->woff <= 52) active = gfx_mask & (1u << ((m->woff - 20) / 4));
         }
-        case VK32_PTR:
-        case VK32_OUTPTR: {
-            if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
-            if (s == VK32_S_VkGraphicsPipelineCreateInfo) {
-                if (m->woff == 16 && !(gfx_mask & (1u << 9))) break;
-                if (m->woff >= 20 && m->woff <= 52) {
-                    unsigned bit = (unsigned)((m->woff - 20) / 4);
-                    if (!(gfx_mask & (1u << bit))) break;
-                }
-            }
-            uint32_t cnt = 1;
-            if (m->count_woff >= 0) memcpy(&cnt, w + m->count_woff, sizeof cnt);
-            void *wptr = NULL;
-            memcpy(&wptr, w + m->woff, sizeof wptr);
-            void *hptr = vk32_in_d(a, m->aux, wptr, cnt, depth + 1);
-            memcpy(h + m->hoff, &hptr, sizeof hptr);
-            break;
+        if (active) {
+            if (m->count_hoff >= 0) memcpy(&cnt, h + m->count_hoff, sizeof cnt);
+            memcpy(&wptr, from, sizeof wptr);
+            hptr = vk32_in_d(a, m->aux, wptr, cnt, depth + 1);
         }
-        case VK32_PPTR: {
-            void *const *pp = NULL;
-            memcpy(&pp, w + m->woff, sizeof pp);
-            uint32_t cnt = 1;
-            if (m->count_woff >= 0) memcpy(&cnt, w + m->count_woff, sizeof cnt);
-            void **hp = NULL;
-            if (pp && cnt) {
-                size_t bytes = 0;
-                NTSTATUS pst = 0;
-                if (!__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) &&
-                    tt_probe_read_range(pp, bytes, &pst))
-                    hp = (void **)vk32_alloc(a, bytes);
-                else a->oom = true;
-                if (hp) for (uint32_t k = 0; k < cnt && !a->oom; k++) hp[k] = vk32_in_d(a, m->aux, pp[k], 1, depth + 1);
-            }
-            void *outp = pp ? (void *)hp : NULL;
-            memcpy(h + m->hoff, &outp, sizeof outp);
-            break;
+        memcpy(to, &hptr, sizeof hptr);
+        break;
+    }
+    case VK32_PPTR: {
+        void *const *pp = NULL;
+        memcpy(&pp, from, sizeof pp);
+        if (m->count_hoff >= 0) memcpy(&cnt, h + m->count_hoff, sizeof cnt);
+        void **hp = NULL;
+        if (pp && cnt) {
+            size_t bytes = 0;
+            NTSTATUS pst = 0;
+            if (!__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) &&
+                tt_probe_read_range(pp, bytes, &pst))
+                hp = (void **)vk32_alloc(a, bytes);
+            else a->oom = true;
+            if (hp) for (uint32_t k = 0; k < cnt && !a->oom; k++) hp[k] = vk32_in_d(a, m->aux, pp[k], 1, depth + 1);
         }
-        case VK32_PNEXT: {
-            void *wptr = NULL;
-            if (walk_pnext) memcpy(&wptr, w + m->woff, sizeof wptr);
-            void *hptr = walk_pnext ? vk32_chain_in(a, wptr, depth) : NULL;
-            memcpy(h + m->hoff, &hptr, sizeof hptr);
-            break;
-        }
-        case VK32_UNION: {
-            int32_t disc;
-            memcpy(&disc, w + m->count_woff, sizeof disc);
-            const vk32_union *u = &vk32_unions[m->aux];
-            for (int k = 0; k < u->n; k++) {
-                const vk32_union_arm *arm = &vk32_union_arms[u->first + k];
-                if (arm->disc != disc) continue;
-                switch (arm->kind) {
-                case VK32_COPY: memcpy(h + m->hoff, w + m->woff, (size_t)arm->n); break;
-                case VK32_INLINE: vk32_conv_in(a, arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
-                case VK32_PTR:
-                case VK32_OUTPTR: {
-                    void *wptr = NULL;
-                    memcpy(&wptr, w + m->woff, sizeof wptr);
-                    void *hptr = vk32_in_d(a, arm->aux, wptr, 1, depth + 1);
-                    memcpy(h + m->hoff, &hptr, sizeof hptr);
-                    break;
-                }
-                }
+        memcpy(to, &hp, sizeof hp);
+        break;
+    }
+    case VK32_PNEXT:
+        if (walk_pnext) memcpy(&wptr, from, sizeof wptr);
+        if (wptr) hptr = vk32_chain_in(a, wptr, depth);
+        memcpy(to, &hptr, sizeof hptr);
+        break;
+    case VK32_UNION: {
+        int32_t disc;
+        memcpy(&disc, h + m->count_hoff, sizeof disc);
+        vk32_clear(to, m->n);   /* what the arm leaves, or all of it for an unknown discriminator */
+        const vk32_union *u = &vk32_unions[m->aux];
+        for (int k = 0; k < u->n; k++) {
+            const vk32_union_arm *arm = &vk32_union_arms[u->first + k];
+            if (arm->disc != disc) continue;
+            switch (arm->kind) {
+            case VK32_COPY: vk32_copy(to, from, arm->n); break;
+            case VK32_INLINE: vk32_conv_in(a, arm->aux, from, to, depth + 1, true); break;
+            case VK32_PTR:
+            case VK32_OUTPTR:
+                memcpy(&wptr, from, sizeof wptr);
+                hptr = vk32_in_d(a, arm->aux, wptr, 1, depth + 1);
+                memcpy(to, &hptr, sizeof hptr);
                 break;
             }
             break;
         }
-        }
+        break;
     }
+    case VK32_BYTES: memcpy(to, from, (size_t)m->n); break;
+    case VK32_ZERO: memset(to, 0, (size_t)m->n); break;
+    }
+}
+static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth, bool walk_pnext)
+{
+    const vk32_struct *st = &vk32_structs[s];
+    if (depth >= 64) { memset(h, 0, st->hsize); return; }
+    uint32_t gfx_mask = s == VK32_S_VkGraphicsPipelineCreateInfo ? vk32_gfx_pipe_active_mask(a, w) : ~0u;
+    if (a->oom) return;   /* the call fails without the host seeing h */
+    for (int i = 0; i < st->nm; i++) vk32_in_step(a, s, &vk32_members[st->first + i], w, h, depth, walk_pnext, gfx_mask);
+}
+/* The structures of nearly every call of a frame: the same steps written out by the compiler instead of interpreted. */
+#define VK32_HOT(X) X(VkWriteDescriptorSet) X(VkDescriptorImageInfo) X(VkDependencyInfo) X(VkMemoryBarrier2) X(VkBufferMemoryBarrier2) \
+    X(VkImageMemoryBarrier2) X(VkRenderingInfo) X(VkRenderingAttachmentInfo) X(VkSubmitInfo2) X(VkSemaphoreSubmitInfo) X(VkCommandBufferSubmitInfo) \
+    X(VkCopyBufferInfo2) X(VkBufferCopy2) X(VkCopyBufferToImageInfo2) X(VkBufferImageCopy2) /* DXVK with descriptor heaps or buffers: */ \
+    X(VkPushDataInfoEXT) X(VkResourceDescriptorInfoEXT) X(VkImageDescriptorInfoEXT) X(VkImageViewCreateInfo) X(VkDescriptorGetInfoEXT) X(VkDescriptorAddressInfoEXT)
+template <int S, int... I>
+static inline __attribute__((always_inline)) void vk32_in_hot(vk32_arena *a, const char *w, char *h, int depth, std::integer_sequence<int, I...>)
+{
+    (vk32_in_step(a, S, &vk32_members[vk32_structs[S].first + I], w, h, depth, true, ~0u), ...);
 }
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth)
 {
@@ -613,8 +649,17 @@ static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, in
     }
     char *h = (char *)vk32_alloc(a, bytes);
     if (!h) return NULL;
-    for (uint32_t i = 0; i < count && !a->oom; i++)
-        vk32_conv_in(a, s, (const char *)win + i * st->wsize, h + i * st->hsize, depth, true);
+    const char *w = (const char *)win;
+    switch (s) {
+#define VK32_HOT_CASE(n) case VK32_S_##n: \
+        for (uint32_t i = 0; i < count && !a->oom; i++) \
+            vk32_in_hot<VK32_S_##n>(a, w + i * vk32_structs[VK32_S_##n].wsize, h + i * vk32_structs[VK32_S_##n].hsize, depth, \
+                                    std::make_integer_sequence<int, vk32_structs[VK32_S_##n].nm>()); \
+        break;
+    VK32_HOT(VK32_HOT_CASE)
+    default:
+        for (uint32_t i = 0; i < count && !a->oom; i++) vk32_conv_in(a, s, w + i * st->wsize, h + i * st->hsize, depth, true);
+    }
     return h;
 }
 static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count)
@@ -647,7 +692,8 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
-        case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
+        case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, m->n); break;
+        case VK32_BYTES: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
             for (int k = 0; k < m->n; k++) vk32_conv_out(m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);
@@ -679,7 +725,7 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
                 const vk32_union_arm *arm = &vk32_union_arms[u->first + k];
                 if (arm->disc != disc) continue;
                 switch (arm->kind) {
-                case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)arm->n); break;
+                case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, arm->n); break;
                 case VK32_INLINE: vk32_conv_out(arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
                 case VK32_OUTPTR: {
                     void *wp = NULL;
@@ -737,7 +783,8 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
-        case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
+        case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, m->n); break;
+        case VK32_BYTES: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
             for (int k = 0; k < m->n; k++) vk32_conv_to_win(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);
@@ -785,7 +832,7 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
                 const vk32_union_arm *arm = &vk32_union_arms[u->first + k];
                 if (arm->disc != disc) continue;
                 switch (arm->kind) {
-                case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)arm->n); break;
+                case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, arm->n); break;
                 case VK32_INLINE: vk32_conv_to_win(a, arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
                 case VK32_PTR:
                 case VK32_OUTPTR: {
