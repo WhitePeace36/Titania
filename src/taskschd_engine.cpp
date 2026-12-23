@@ -71,11 +71,6 @@ bool engine_addr(sockaddr_un *a, socklen_t *len)
 }
 /* held (flock) by the prefix's scheduler while it runs: one per prefix, and a cheap "is it there" for process start */
 std::string engine_lock_path(void) { return state_dir(nullptr) + "/engine.lock"; }
-bool test_hook(const char *file)
-{
-    const char *h = getenv("TITANIA_TEST_HOOKS");
-    return h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/" + file).c_str(), F_OK);
-}
 int engine_connect(void)
 {
     sockaddr_un a; socklen_t l;
@@ -138,6 +133,13 @@ constexpr const char *PROTO_TAG = "tts2";
 } // namespace
 
 bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
+/* tests only: TITANIA_TEST_HOOKS=1 and the file tasksched/<file>. test-fast: a second of the looks for the session's end is
+ * a tenth of one; test-short-limit: services.exe waits 1 s for its hosts, not 10 */
+bool tt_sched_test_hook(const char *file)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    return h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/" + file).c_str(), F_OK);
+}
 /* is the scheduler's process there, from before it serves until it has ended? Never waits, whatever it does */
 bool tt_sched_process_there(void)
 {
@@ -1837,6 +1839,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     }
     int idle = 0;
     int64_t last_check = 0;
+    const int look = tt_sched_test_hook("test-fast") ? 100 : 1000;
     while (!stop_requested) {
         int64_t now = time(nullptr), mono = mono_s();
         /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
@@ -1844,7 +1847,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         for (Watch &w : watched) for (int64_t x : w.next) wake = std::min(wake, x);
         for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
         int ms = running.empty() ? (int)std::max<int64_t>(0, wake - now) * 1000 : 100;
-        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2000));
+        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2 * look));
         if (pr > 0) {
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
@@ -1855,8 +1858,8 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         reap();
         fire_due(now);
         last_tick = now;
-        if (mono_s() - last_check >= 1) {
-            last_check = mono_s();
+        if (mono_ms() - last_check >= look) {
+            last_check = mono_ms();
             idle = session_alive() || !running.empty() || !pending.empty() || !queued.empty() ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over */
         }
@@ -1866,7 +1869,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     close(listen_fd);
     listen_fd = -1;
     { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }   /* (still ours: the engine lock is held until exit) */
-    if (test_hook("test-late-end")) sleep(1);
+    for (int i = 0; i < 1000 && tt_sched_test_hook("test-late-end"); i++) usleep(10000);   /* (until the test removes it) */
     sched_rpc_stop();
     TT_TRACE("Schedule: stopped\n");
     set_status(1 /* STOPPED */, 0);
@@ -1911,14 +1914,15 @@ int tt_svchost_main(void)
          * later program, or to none. A host that a service started looks for a program itself */
         bool asked = getenv("TITANIA_BOOT_SERVICES");
         unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
-        if (test_hook("test-late-host")) sleep(1);
+        if (tt_sched_test_hook("test-late-host")) sleep(1);
+        const unsigned look = tt_sched_test_hook("test-fast") ? 100 : 1000;
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
             if (!booted && (asked || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
-            sleep(1);
+            usleep(look * 1000);
         }
         return 0;
     }

@@ -918,22 +918,27 @@ static int poll_and_task(void)
     CHECK(!run_line(cmd), "schtasks /run");
     return fails != 0;
 }
-/* finds the Schedule service's RPC endpoint more often than the socket of a svchost.exe that hangs takes connections */
+/* at every line of its input finds the Schedule service's RPC endpoint (and starts the service) more often than the socket
+ * of a svchost.exe that hangs takes connections */
 static int resolve(void)
 {
     static const RPC_CLIENT_INTERFACE atsvc = {
         sizeof atsvc, { { 0x1ff70682, 0x0a51, 0x30e8, { 0x07, 0x6d, 0x74, 0x0b, 0xe8, 0xce, 0xe9, 0x8b } }, { 1, 0 } },
         { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } } };
-    for (int i = 0; i < 80; i++) {
-        RPC_BINDING_HANDLE h = NULL;
-        RPC_STATUS st = RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:", &h);
-        if (!st) st = RpcEpResolveBinding(h, (RPC_IF_HANDLE)&atsvc);
-        CHECK(!st, "endpoint %d: %ld", i, st);
-        if (h) RpcBindingFree(&h);
-        printf("%d ", i); fflush(stdout);
+    puts("ready"); fflush(stdout);
+    for (char line[8]; fgets(line, sizeof line, stdin);) {
+        RPC_STATUS st = 0;
+        int n = 0;
+        while (n < 80 && !st) {
+            RPC_BINDING_HANDLE h = NULL;
+            st = RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:", &h);
+            if (!st) st = RpcEpResolveBinding(h, (RPC_IF_HANDLE)&atsvc);
+            if (h) RpcBindingFree(&h);
+            n += !st;
+        }
+        printf("%d endpoints, status %ld\n", n, st); fflush(stdout);
     }
-    puts("");
-    return fails != 0;
+    return 0;
 }
 
 int main(int argc, char **argv)

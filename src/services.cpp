@@ -2379,19 +2379,21 @@ struct failure_watch {
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
 extern bool tt_sched_process_there(void) __attribute__((weak));
+extern bool tt_sched_test_hook(const char *file) __attribute__((weak));
+static bool test_hook(const char *file) { return tt_sched_test_hook && tt_sched_test_hook(file); }
 /* Once no installed service runs any more: waits for the svchost.exe children, the Schedule service's too, 10 s at most (one
  * can hang, and a long task does not hold the session open). False: a program of the session came. Bug: each counted its own three
  * seconds, so services.exe could end before a child that was held up or still started the boot's services */
-static bool hosts_ended(void)
+static bool hosts_ended(unsigned look)
 {
-    const uint64_t end = now_ms() + 10000;
+    const uint64_t end = now_ms() + (test_hook("test-short-limit") ? 1000 : 10000);
     for (int gone = 0;;) {
         bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends) */
         for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
         gone = runs && now_ms() < end ? 0 : gone + 1;
         if (tt_services_session_alive()) return false;
         if (gone == 2) return true;   /* (seen twice: never at the same moment as the last one) */
-        usleep(200000);
+        usleep(look * 200);
     }
 }
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
@@ -2414,14 +2416,15 @@ int tt_services_main(void)
     dir_watch w;
     failure_watch services(since);
     bool here = true;
+    const unsigned look = test_hook("test-fast") ? 100 : 1000;
     do {
-        uint64_t next = now_ms() + 1000;
+        uint64_t next = now_ms() + look;
         bool changed = true;
         for (int idle = 0; idle < 3;) {   /* (the session is asked for once a second) */
             if (changed) services.scan();
             uint64_t now = now_ms();
             if (now >= next) {
-                next = now + 1000;
+                next = now + look;
                 here = tt_services_session_alive();
                 idle = here || services.busy ? 0 : idle + 1;
                 changed = services.blind;
@@ -2434,7 +2437,7 @@ int tt_services_main(void)
         }
         /* (the services before the hosts: one that asks for a status starts an ended host again; and after them: a host that
          * was held up can still have started the boot's) */
-    } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended() || !shutdown_installed_services(tt_services_session_alive));
+    } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended(look) || !shutdown_installed_services(tt_services_session_alive));
     return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
