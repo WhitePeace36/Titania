@@ -656,10 +656,11 @@ static ISampleGrabberCB g_gcb = { &g_gcb_vtbl };
 static void make_wave(BYTE *b, DWORD total);
 static HRESULT graph_run_op(void *mc) { HRESULT hr = IMediaControl_Run((IMediaControl *)mc); return hr; }
 static HRESULT graph_stop(void *mc) { return IMediaControl_Stop((IMediaControl *)mc); }
+static LONGLONG g_seek_to = 100000;
 static HRESULT graph_seek(void *mc)
 {
     IMediaSeeking *ms = NULL;
-    LONGLONG pos = 100000;
+    LONGLONG pos = g_seek_to;
     IMediaControl_QueryInterface((IMediaControl *)mc, &IID_IMediaSeeking, (void **)&ms);
     HRESULT hr = IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning);
     IMediaSeeking_Release(ms);
@@ -699,6 +700,13 @@ static void part_stream_thread_window(void)
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);
     g_on_message = run_again;
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);
+    IMediaControl_Stop(g_stream_mc);
+    g_on_message = stop_again;   /* the seek does not start the graph again */
+    g_seek_to = 200000;
+    ANSWERED(graph_run_op, g_stream_mc, graph_seek, g_stream_mc);
+    OAFilterState st = -1;
+    CHECK((hr = IMediaControl_GetState(g_stream_mc, 1000, &st)) == S_OK && st == State_Stopped, "Stop during a seek: GetState %#lx, state %ld", hr, st);
+    ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);   /* and the next Run delivers samples again */
     IMediaControl_Stop(g_stream_mc);
     IMediaControl_Release(g_stream_mc);
     ISampleGrabber_Release(sg);
@@ -752,6 +760,8 @@ typedef struct {
     HWND send_in_run;              /* Run sends a message to this window */
     volatile LONG answered;
     volatile LONG busy, overlaps;  /* Run called while another Run of this filter goes on */
+    HANDLE in_pause, pause_until;  /* Pause sets the first and waits for the second, not longer than pause_ms */
+    DWORD pause_ms;
     IFilterGraph *graph;
     WCHAR name[32];
 } Filter;
@@ -763,7 +773,13 @@ static HRESULT WINAPI fl_qi(IBaseFilter *f, REFIID iid, void **out)
 }
 static HRESULT WINAPI fl_clsid(IBaseFilter *f, CLSID *c) { (void)f; memset(c, 1, sizeof *c); return S_OK; }
 static HRESULT WINAPI fl_stop(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Stopped); return S_OK; }
-static HRESULT WINAPI fl_pause(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Paused); return ((Filter *)f)->cueing ? S_FALSE : S_OK; }
+static HRESULT WINAPI fl_pause(IBaseFilter *f)
+{
+    Filter *m = (Filter *)f;
+    if (m->in_pause) { SetEvent(m->in_pause); WaitForSingleObject(m->pause_until, m->pause_ms); }
+    InterlockedExchange(&m->state, State_Paused);
+    return m->cueing ? S_FALSE : S_OK;
+}
 static HRESULT WINAPI fl_run(IBaseFilter *f, REFERENCE_TIME t)
 {
     Filter *m = (Filter *)f;
@@ -840,6 +856,7 @@ static void both_in(RunTest *t, LONG want, const char *what)
     CHECK(t->f[0].state == want && t->f[1].state == want, "%s: the filters are in state %ld and %ld, not %ld", what, t->f[0].state, t->f[1].state, want);
 }
 static HRESULT run_and_stop(void *p) { (void)p; return IMediaControl_Stop((IMediaControl *)p); }
+static DWORD WINAPI run_op(void *mc) { return (DWORD)IMediaControl_Run((IMediaControl *)mc); }
 
 static void part_run_stop(void)
 {
@@ -861,6 +878,34 @@ static void part_run_stop(void)
     CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "the second Run: %ld and %ld runs", t.f[0].runs, t.f[1].runs);
     run_test_close(&t);
 }
+/* another thread's Stop while Run is still pausing the filters comes after that Run (Windows holds the graph's lock) */
+static void part_run_stop_pausing(void)
+{
+    for (int stuck = 0; stuck < 2; stuck++) {
+        RunTest t;
+        OAFilterState st = -1;
+        HANDLE e[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        run_test_open(&t);
+        t.f[0].in_pause = t.f[1].in_pause = e[0];
+        t.f[0].pause_until = t.f[1].pause_until = e[1];
+        t.f[0].pause_ms = t.f[1].pause_ms = stuck ? 3000 : 50;
+        HANDLE h = CreateThread(NULL, 0, run_op, t.mc, 0, NULL);
+        CHECK(WaitForSingleObject(e[0], 3000) == WAIT_OBJECT_0, "Run did not pause a filter");
+        DWORD t0 = GetTickCount();
+        CHECK(IMediaControl_Stop(t.mc) == S_OK, "Stop");
+        /* Titania's own promise: a filter that waits for this very thread does not hold Stop for ever */
+        CHECK(GetTickCount() - t0 < 2500, "Stop took %lu ms", GetTickCount() - t0);
+        SetEvent(e[1]);
+        CHECK(WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "Run hangs");
+        both_in(&t, State_Stopped, stuck ? "Stop while Run waits in a filter's Pause for the thread that stops" : "Stop while Run pauses the filters");
+        CHECK(IMediaControl_GetState(t.mc, 0, &st) == S_OK && st == State_Stopped, "graph state %ld", st);
+        t.f[0].in_pause = t.f[1].in_pause = NULL;
+        run_test_close(&t);
+        for (int i = 0; i < 2; i++) CloseHandle(e[i]);
+        CloseHandle(h);
+    }
+}
+
 static void part_run_pause(void)
 {
     RunTest t;
@@ -2823,7 +2868,7 @@ static void part_audio_late_marker(void)
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
-    P(graph_names), P(run_stop), P(run_pause), P(run_stop_inside), P(run_stop_window),
+    P(graph_names), P(run_stop), P(run_stop_pausing), P(run_pause), P(run_stop_inside), P(run_stop_window),
     P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(notify_window),
     P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
