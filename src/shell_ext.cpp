@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/sent_text.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -5380,23 +5381,14 @@ public:
             if (!src) return S_FALSE;
             strip_accel = true;
         }
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(src) : 0;
-        if (len <= 0) return S_FALSE;
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
-        if (got <= 0) return S_FALSE;
-        if (got > len) got = len;
+        std::u16string text = tt::window_text(src);
+        if (text.empty()) return S_FALSE;
         if (strip_accel) {
             std::vector<WCHAR> stripped;
-            acc_parse_accel(buf.data(), got, &stripped, nullptr);
+            acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), &stripped, nullptr);
             *pszName = acc_alloc_bstr(stripped.data(), (UINT)stripped.size());
         } else {
-            *pszName = acc_alloc_bstr(buf.data(), (UINT)got);
+            *pszName = acc_alloc_bstr((const WCHAR *)text.data(), (UINT)text.size());
         }
         return *pszName ? S_OK : E_OUTOFMEMORY;
     }
@@ -5411,22 +5403,8 @@ public:
         auto pGwl = (gwl_t)tt_cached_builtin(&s0_, "user32", "GetWindowLongW");
         if (pGwl && (pGwl(hwnd_, -16 /* GWL_STYLE */) & 0x0020 /* ES_PASSWORD */))
             return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(hwnd_) : 0;
-        if (len <= 0) {
-            static const WCHAR empty_w[1] = { 0 };
-            *pszValue = acc_alloc_bstr(empty_w, 0);
-            return *pszValue ? S_OK : E_OUTOFMEMORY;
-        }
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
-        if (got < 0) got = 0;
-        if (got > len) got = len;
-        *pszValue = acc_alloc_bstr(buf.data(), (UINT)got);
+        std::u16string text = tt::window_text(hwnd_);
+        *pszValue = acc_alloc_bstr((const WCHAR *)text.c_str(), (UINT)text.size());
         return *pszValue ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_accDescription(AccVar_ varID, WCHAR **pszDescription) override
@@ -5515,19 +5493,10 @@ public:
         } else if (!acc_is_accel_control(hwnd_)) {
             return S_FALSE;
         }
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(src) : 0;
-        if (len <= 0) return S_FALSE;
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
-        if (got <= 0) return S_FALSE;
-        if (got > len) got = len;
+        std::u16string text = tt::window_text(src);
+        if (text.empty()) return S_FALSE;
         WCHAR accel = 0;
-        acc_parse_accel(buf.data(), got, nullptr, &accel);
+        acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), nullptr, &accel);
         if (!accel) return S_FALSE;
         WCHAR out[6] = { 'A', 'l', 't', '+', accel, 0 };
         *pszKeyboardShortcut = acc_alloc_bstr(out, 5);
