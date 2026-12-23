@@ -349,7 +349,7 @@ static void test_update_region(void)
     pump();
     SetWindowLongW(child, GWL_STYLE, GetWindowLongW(child, GWL_STYLE) | WS_CLIPSIBLINGS);
     fill(child, grey);
-    CHECK(px(top, 80, 60) == RGB(0xFF, 0xFF, 0) && px(top, 50, 50) == grey);
+    CHECK(px(top, 80, 60) == green && px(top, 50, 50) == grey);   /* Windows 11 26100: green, raising a window without WS_CLIPSIBLINGS repaints nothing */
     SetWindowLongW(child, GWL_STYLE, GetWindowLongW(child, GWL_STYLE) & ~WS_CLIPSIBLINGS);
     fill(child, grey);
     CHECK(px(top, 80, 60) == grey);   /* without the style it may */

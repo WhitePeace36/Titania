@@ -191,12 +191,13 @@ static void test_opengl(void)
     CHECK(wglDeleteContext(gl_rc));   /* (bug: ERROR_BUSY, the context leaked) */
     gl_rc = rc2;
 
-    /* a failed wglMakeCurrent leaves no context current (MSDN) */
+    /* wglMakeCurrent with a DC without a pixel format fails and leaves the old context current (Windows 11 26100, run 3
+     * wgl.dc_without_format; MSDN says none is) */
     if (dc2 && rc2) {
         CHECK(wglMakeCurrent(gl_dc, rc2) && wglGetCurrentContext() == rc2);
         SetLastError(0xdeadbeef);
         CHECK(!wglMakeCurrent(dc2, rc2) && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
-        CHECK(wglGetCurrentContext() == NULL);
+        CHECK(wglGetCurrentContext() == rc2);
         CHECK(wglMakeCurrent(gl_dc, rc2));
         CHECK(!wglMakeCurrent(gl_dc, (HGLRC)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
         CHECK(wglMakeCurrent(NULL, NULL));

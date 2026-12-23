@@ -844,7 +844,7 @@ static void test_sinks_and_filters(void)
         DWORD c1 = 0, c2 = 0;
         CHECK(IFileOpenDialog_Advise(fod, &te1.ev, &c1) == S_OK && c1 != 0, "FileDialog Advise 1");
         CHECK(IFileOpenDialog_Advise(fod, &te2.ev, &c2) == S_OK && c2 != 0 && c2 != c1, "FileDialog Advise 2");
-        CHECK(te1.qi_ctrl_seen > 0 && te2.qi_ctrl_seen > 0, "FileDialog Advise QI'd IFileDialogControlEvents");
+        CHECK(te1.qi_ctrl_seen == 0 && te2.qi_ctrl_seen == 0, "FileDialog Advise asks for no IFileDialogControlEvents (26100)");
         IFileDialogCustomize *cust = NULL;
         if (IFileOpenDialog_QueryInterface(fod, &IID_IFileDialogCustomize, (void **)&cust) == S_OK && cust) {
             CHECK(IFileDialogCustomize_AddCheckButton(cust, 100, L"Opt", FALSE) == S_OK, "AddCheckButton");

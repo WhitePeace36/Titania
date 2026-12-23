@@ -276,13 +276,19 @@ static void test_sysinfo_modules_and_debug_align(void)
     CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && h4 == h_none,
           "cls=30(+4) st=%#lx rlen=%lu h=%p", (unsigned long)st, (unsigned long)rlen, (void *)h4);
 
-    /* Misaligned (+1, +2, +3) and unwritable misaligned ((void *)1): STATUS_DATATYPE_MISALIGNMENT (0x80000002) */
+    /* Misaligned (+1, +2, +3) and unwritable misaligned ((void *)1): STATUS_DATATYPE_MISALIGNMENT (0x80000002) on x64; a 32-bit
+     * program gets STATUS_PORT_NOT_SET for all four (WOW64; Windows 11 26100, run 5) */
+#ifdef _WIN64
+    const NTSTATUS misaligned = ST_DATATYPE_MISALIGN;
+#else
+    const NTSTATUS misaligned = ST_PORT_NOT_SET;
+#endif
     for (int off = 1; off <= 3; off++) {
         st = pQip((HANDLE)(LONG_PTR)-1, 30, aligned + off, sizeof(HANDLE), &rlen);
-        CHECK(st == ST_DATATYPE_MISALIGN, "cls=30(+%d) st=%#lx want 0x80000002", off, (unsigned long)st);
+        CHECK(st == misaligned, "cls=30(+%d) st=%#lx want %#lx", off, (unsigned long)st, (unsigned long)misaligned);
     }
     st = pQip((HANDLE)(LONG_PTR)-1, 30, (void *)(ULONG_PTR)1, sizeof(HANDLE), &rlen);
-    CHECK(st == ST_DATATYPE_MISALIGN, "cls=30((void*)1) st=%#lx want 0x80000002", (unsigned long)st);
+    CHECK(st == misaligned, "cls=30((void*)1) st=%#lx want %#lx", (unsigned long)st, (unsigned long)misaligned);
 }
 
 int main(void)
