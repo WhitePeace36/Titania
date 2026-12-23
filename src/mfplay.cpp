@@ -21,6 +21,7 @@
  */
 #include "mf_attr.h"
 #include "com_server.h"
+#include "util/call_refs.h"
 #include "util/endian.h"
 #include "util/sent_messages.h"
 #include <climits>
@@ -957,6 +958,8 @@ public:
     ComRef<IMFPMediaPlayerCallback_> callback_;
     HWND event_wnd_ = nullptr;   /* the creating thread's: callbacks go through its message loop */
     std::deque<QueuedEvent> events_;   /* one posted message each */
+    bool delivering_ = false;   /* a message loop in the callback gets no event of this player: MFPlay never reenters it (documented) */
+    unsigned held_ = 0;   /* messages which came meanwhile: posted again after the callback */
     PlayerPropertyStore prop_store_{ this };
     ComRef<IPropertyStore_mfp> props_;
     bool mf_started_ = false;
@@ -1100,38 +1103,51 @@ public:
         if (!event_wnd_) call_back(q);
         if (item) item->Release();
     }
-    /* Unlocked; pins app_refs_ (C1) and the callback across the call. */
+    /* Unlocked; pins app_refs_ (C1) and the callback across the call, which can raise. */
     void call_back(QueuedEvent &q)
     {
-        ComRef<IMFPMediaPlayerCallback_> cb;
+        typedef ComRef<IMFPMediaPlayerCallback_> CbRef;
+        tt::CallRefs refs;
+        CbRef *cb;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !callback_) return;
             if (!try_add_app_ref()) return;
-            cb = callback_;
+            refs.hold(this);
+            cb = new CbRef(callback_);
+            refs.hold(cb, [](void *p) { delete (CbRef *)p; });
         }
-        cb.get()->OnMediaPlayerEvent(&q.ev.header);
-        cb.reset();
-        Release();   /* matches try_add_app_ref() */
+        cb->get()->OnMediaPlayerEvent(&q.ev.header);
+    }
+    static void delivered(void *self)
+    {
+        auto *p = (MediaPlayer *)self;
+        tt::ScopedLock l(p->lock_);
+        p->delivering_ = false;
+        while (p->held_ && tt_post_native(p->event_wnd_, WM_MFP_EVENT, (WPARAM)p, 0)) p->held_--;   /* (a full queue: after the next event) */
     }
     /* WM_MFP_EVENT on the creating thread */
     static void deliver(MediaPlayer *p)
     {
+        tt::CallRefs refs;
         {
             tt::ScopedLock l(live_players_lock);
             if (!live_players.count(p)) return;
             p->ref();   /* it leaves live_players before its last reference goes */
+            refs.hold(p, [](void *o) { ((MediaPlayer *)o)->unref(); });
         }
-        QueuedEvent q = {};
-        bool have;
+        QueuedEvent q;
         {
             tt::ScopedLock l(p->lock_);
-            have = !p->events_.empty();
-            if (have) { q = p->events_.front(); p->events_.pop_front(); }
+            if (p->delivering_) { p->held_++; return; }
+            if (p->events_.empty()) return;
+            q = p->events_.front();
+            p->events_.pop_front();
+            p->delivering_ = true;
+            refs.hold(p, delivered);
+            if (q.item) refs.hold(q.item);
         }
-        if (have) p->call_back(q);
-        if (q.item) q.item->Release();
-        p->unref();
+        p->call_back(q);
     }
 
     static void worker_main(void *p) { ((MediaPlayer *)p)->worker(); }

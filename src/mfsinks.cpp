@@ -1788,15 +1788,20 @@ public:
         if (!eos_seen_ && clock_rate_ == 1.0f && t > rendered_end_) t = rendered_end_;
         return t;
     }
-    /* there is audio (or a known gap) up to `end`: a clock that stood at the old limit goes on from there */
-    void extend_locked(LONGLONG end)
+    /* a clock that stands at its limit goes on from there when the limit moves or goes */
+    void rebase_at_limit_locked()
     {
-        if (end <= rendered_end_) return;
         LONGLONG mono = mono_100ns();
         if (ts_state_ == MFCLOCK_STATE_RUNNING && clock_rate_ == 1.0f && !eos_seen_ && ts_start_off_ + (mono - ts_start_mono_) > rendered_end_) {
             ts_start_off_ = rendered_end_;
             ts_start_mono_ = mono;
         }
+    }
+    /* there is audio (or a known gap) up to `end` */
+    void extend_locked(LONGLONG end)
+    {
+        if (end <= rendered_end_) return;
+        rebase_at_limit_locked();
         rendered_end_ = end;
     }
     AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
@@ -1996,6 +2001,7 @@ public:
     void on_eos_marker() override
     {
         tt::ScopedLock l(lock_);
+        rebase_at_limit_locked();
         eos_seen_ = true;
     }
     DWORD audio_clock_state() override
@@ -2005,11 +2011,15 @@ public:
     }
     void audio_clock_time(LONGLONG *clock, LONGLONG *sys) override
     {
-        tt_clock_sample s = tt_clock_sample_now();
-        *sys = (LONGLONG)s.qpc;
-        LONGLONG mono = (LONGLONG)(s.qpc - s.bias_100ns);
-        tt::ScopedLock l(lock_);
-        *clock = compute_time_locked(mono);
+        LONGLONG now, qpc;   /* the program's memory is written without the lock */
+        {
+            tt::ScopedLock l(lock_);
+            tt_clock_sample s = tt_clock_sample_now();   /* under the lock: never older than the base */
+            qpc = (LONGLONG)s.qpc;
+            now = compute_time_locked((LONGLONG)(s.qpc - s.bias_100ns));
+        }
+        *sys = qpc;
+        *clock = now;
     }
     void clock_start(LONGLONG, LONGLONG offset) override
     {

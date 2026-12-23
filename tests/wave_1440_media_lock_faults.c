@@ -2245,7 +2245,7 @@ static void part_pin_connect_raises(void)
 typedef HRESULT (WINAPI *mfp_create_t)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
 static mfp_create_t mfp_create(void) { return (mfp_create_t)(void *)GetProcAddress(LoadLibraryA("mfplay.dll"), "MFPCreateMediaPlayer"); }
 /* counts its events by thread; `act` is what it does in the next one */
-typedef struct { IMFPMediaPlayerCallback c; volatile LONG refs, events, elsewhere; DWORD thread; IMFPMediaPlayer *act_on; void (*act)(IMFPMediaPlayer *); DWORD_PTR last; } PlayCb;
+typedef struct { IMFPMediaPlayerCallback c; volatile LONG refs, events, elsewhere; DWORD thread; IMFPMediaPlayer *act_on; void (*act)(IMFPMediaPlayer *); DWORD_PTR last; LONG depth, reentered; } PlayCb;
 static HRESULT WINAPI pc_qi(IMFPMediaPlayerCallback *c, REFIID iid, void **out)
 {
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFPMediaPlayerCallback)) { *out = NULL; return E_NOINTERFACE; }
@@ -2266,8 +2266,10 @@ static void WINAPI pc_event(IMFPMediaPlayerCallback *c, MFP_EVENT_HEADER *e)
     }
     void (*act)(IMFPMediaPlayer *) = p->act;
     p->act = NULL;
+    if (InterlockedIncrement(&p->depth) > 1) p->reentered++;
     if (act) act(p->act_on);
     send_once();
+    InterlockedDecrement(&p->depth);
     InterlockedIncrement(&p->events);
 }
 static IMFPMediaPlayerCallbackVtbl g_pc_vtbl = { pc_qi, pc_addref, pc_release, pc_event };
@@ -2299,6 +2301,61 @@ static BOOL pump(PlayCb *cb, LONG events)
 }
 static void act_shutdown(IMFPMediaPlayer *p) { HRESULT hr = IMFPMediaPlayer_Shutdown(p); CHECK(hr == S_OK, "Shutdown in the callback %#lx", hr); }
 static void act_release(IMFPMediaPlayer *p) { IMFPMediaPlayer_Release(p); }
+/* a message box in the callback */
+static void act_modal(IMFPMediaPlayer *p)
+{
+    MSG m;
+    (void)p;
+    for (int i = 0; i < 30; i++, Sleep(10)) while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+}
+static void act_modal_shutdown(IMFPMediaPlayer *p) { act_modal(p); act_shutdown(p); act_modal(p); }
+static void act_modal_release(IMFPMediaPlayer *p) { act_modal(p); act_release(p); act_modal(p); }
+static void act_modal_raise(IMFPMediaPlayer *p) { act_modal(p); *(volatile BYTE *)g_bad = 1; }
+/* "MFPlay is guaranteed not to reenter the OnMediaPlayerEvent method" (Microsoft's documentation) */
+static HRESULT mfplay_modal(void *arg)
+{
+    static void (*const acts[4])(IMFPMediaPlayer *) = { act_modal, act_modal_shutdown, act_modal_release, act_modal_raise };
+    static PlayCb cbs[4];
+    (void)arg;
+    CoUninitialize();
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (int i = 0; i < 4; i++) {
+        PlayCb *cb = &cbs[i];
+        IMFPMediaPlayer *p = NULL;
+        cb->c.lpVtbl = &g_pc_vtbl;
+        cb->thread = GetCurrentThreadId();
+        HRESULT hr = mfp_create()(NULL, FALSE, MFP_OPTION_NONE, &cb->c, NULL, &p);
+        CHECK(hr == S_OK && p, "MFPCreateMediaPlayer %#lx", hr);
+        if (!p) return E_FAIL;
+        cb->act_on = p;
+        cb->act = acts[i];
+        for (int n = 1; n <= 5; n++) play_item(p, n);
+        if (i == 3) {
+            RAISES(pump(cb, 1));
+            CHECK(!cb->events && cb->last == 1, "%ld events before the exception, item %Iu", cb->events, cb->last);
+            cb->depth = 0;
+            cb->events = 1;
+        }
+        CHECK(pump(cb, i == 1 || i == 2 ? 1 : 5), "case %d: %ld events", i, cb->events);
+        act_modal(p);
+        LONG want = i == 1 || i == 2 ? 1 : 5;
+        CHECK(cb->events == want && cb->last == (DWORD_PTR)want, "case %d: %ld events, the last is item %Iu", i, cb->events, cb->last);
+        CHECK(!cb->reentered, "case %d: the callback was reentered %ld times", i, cb->reentered);
+        CHECK(!cb->elsewhere, "case %d: %ld events on other threads", i, cb->elsewhere);
+        if (i != 2) { ULONG n = IMFPMediaPlayer_Release(p); CHECK(!n, "case %d: %lu references to the player", i, n); }
+        CHECK(!cb->refs, "case %d: %ld references to the callback", i, cb->refs);
+    }
+    CoUninitialize();
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    return S_OK;
+}
+static void part_mfplay_modal(void)
+{
+    static Other o = { mfplay_modal, NULL, E_FAIL };
+    HANDLE h = CreateThread(NULL, 0, other_main, &o, 0, NULL);
+    CHECK(WaitForSingleObject(h, 30000) == WAIT_OBJECT_0 && o.hr == S_OK, "the thread hangs, or %#lx", o.hr);
+    CloseHandle(h);
+}
 static HRESULT mfplay_sta(void *arg)
 {
     static PlayCb cb;
@@ -2613,6 +2670,58 @@ static void part_audio_late(void)
     }
 }
 
+/* sound in small pieces with gaps: the clock stands and goes on, and no reader sees it go back or below 0 */
+typedef struct { LONG reads, back, below; LONGLONG most; } ClockReader;
+static volatile LONG g_reading;
+static DWORD WINAPI clock_reader(void *p)
+{
+    ClockReader *r = p;
+    LONGLONG last = 0, t, sys;
+    while (g_reading) {
+        if (IMFPresentationClock_GetCorrelatedTime(g_audio.clock, 0, &t, &sys) != S_OK) continue;
+        r->reads++;
+        if (t < 0) r->below++;
+        if (t < last) { r->back++; if (last - t > r->most) r->most = last - t; }
+        last = t;
+    }
+    return 0;
+}
+static void part_audio_readers(void)
+{
+    static Silence b[150];
+    static ClockReader r[3];
+    HANDLE h[3];
+    if (audio_open()) {
+        IMFPresentationClock_Start(g_audio.clock, 0);
+        g_reading = 1;
+        for (int i = 0; i < 3; i++) h[i] = CreateThread(NULL, 0, clock_reader, &r[i], 0, NULL);
+        for (int i = 0; i < 150; i++, Sleep(12)) audio_sample(&b[i], i * 5, 5);
+        g_reading = 0;
+        CHECK(WaitForMultipleObjects(3, h, TRUE, 3000) == WAIT_OBJECT_0, "the readers hang");
+        for (int i = 0; i < 3; i++) {
+            CHECK(r[i].reads > 0 && !r[i].back && !r[i].below, "%ld reads: %ld steps back (up to %lld us), %ld below 0", r[i].reads, r[i].back, r[i].most / 10, r[i].below);
+            CloseHandle(h[i]);
+        }
+    }
+    audio_close();
+}
+/* the end marker a while after the last sound: the clock goes on from where it stood */
+static void part_audio_late_marker(void)
+{
+    static Silence a;
+    if (audio_open()) {
+        IMFPresentationClock_Start(g_audio.clock, 0);
+        audio_sample(&a, 0, 100);
+        Sleep(600);
+        ULONGLONG t0 = GetTickCount64();
+        LONGLONG before = audio_time();
+        audio_marker(t0, 0);
+        LONGLONG after = audio_time(), passed = (LONGLONG)(GetTickCount64() - t0);
+        CHECK(before <= 100 && after >= before && after - before <= passed + 20, "the clock goes from %lld to %lld ms in %lld ms", before, after, passed);
+    }
+    audio_close();
+}
+
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
@@ -2623,7 +2732,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
     P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
-    P(mfplay_window), P(mfplay_sta), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late),
+    P(mfplay_window), P(mfplay_sta), P(mfplay_modal), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late), P(audio_readers), P(audio_late_marker),
 };
 
 int main(int argc, char **argv)
