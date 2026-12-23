@@ -117,7 +117,7 @@ static std::string url_origin(const std::string &u)
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
-BSTR bstr(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
+BSTR bstr(const std::string &s) { WCHAR *w = tt_a2w(s.c_str(), (int)s.size(), 65001); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
 HRESULT from_win32(DWORD e) { return (HRESULT)(0x80070000 | (e & 0xffff)); }
 
 /* the hidden message window of a thread that sent an asynchronous request: readyState changes are

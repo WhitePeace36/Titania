@@ -4252,6 +4252,7 @@ run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current,
 run "test_process_start_1440 steps (PERF-8: the first thread's heap does not grow 4 KB at a time: less than 200 mprotect calls in a start)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania steps
 run "test_process_start_1440 late (TIME-1: a program, a DLL, an ini file and a mapping dated after January 2038, i386)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania late
 run "test_process_start_1440 syspid (PID-1: a program that is given process id 4 is not System: another id, its exit code goes through)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania syspid
+run "test_process_start_1440 half (DUP-15: half a surrogate pair in file names, environment names and values comes back from every function)" "PROCESS START 1440 OK" sh ../../tests/process_start_1440.sh ../titania half
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

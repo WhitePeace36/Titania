@@ -322,19 +322,21 @@ char *tt_w2u(const WCHAR *w, int len)
     return s;
 }
 
+/* the way back from tt_w2u, for half a surrogate pair too (bug: a name or environment value with one came back with three U+FFFD).
+ * Text from outside (a server's, a certificate's): tt_a2w(s, len, 65001) */
 WCHAR *tt_u2w(const char *s, int len)
 {
     if (!s) return NULL;
     int sl = len < 0 ? (int)strlen(s) : len;
-    int n = tt_utf8_to_utf16(s, sl, NULL, 0);
+    int n = tt_wtf8_to_utf16(s, sl, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    if (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+    if (__builtin_expect(tt_wtf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
         free(w);
         char *c = (char *)malloc((size_t)sl + 1);
         memcpy(c, s, (size_t)sl);
-        n = tt_utf8_to_utf16(c, sl, NULL, 0);
+        n = tt_wtf8_to_utf16(c, sl, NULL, 0);
         w = (WCHAR *)calloc(n + 1, 2);
-        tt_utf8_to_utf16(c, sl, w, n);
+        tt_wtf8_to_utf16(c, sl, w, n);
         free(c);
     }
     w[n] = 0;

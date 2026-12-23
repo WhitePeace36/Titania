@@ -29,7 +29,7 @@ namespace cr {
 std::string w2u(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u ? u : ""); free(u); return s; }
 std::vector<WCHAR> u2w(const std::string &s)
 {
-    WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
+    WCHAR *w = tt_a2w(s.c_str(), (int)s.size(), 65001);
     size_t n = w ? tt_wcslen(w) : 0;
     std::vector<WCHAR> v(w, w + n); v.push_back(0); free(w);
     return v;

@@ -466,7 +466,7 @@ static std::string wide_to_utf8_safe(const WCHAR *w, bool *ok = nullptr)
 
 static char *utf8_to_acp_raw(const std::string &u)
 {
-    WCHAR *w = tt_u2w(u.c_str(), -1);
+    WCHAR *w = tt_a2w(u.c_str(), -1, 65001);
     if (!w) return strdup(u.c_str());
     char *a = tt_w2acp(w, -1);
     free(w);
@@ -475,7 +475,7 @@ static char *utf8_to_acp_raw(const std::string &u)
 
 static WCHAR *utf8_to_wide_raw(const std::string &u)
 {
-    return tt_u2w(u.c_str(), -1);
+    return tt_a2w(u.c_str(), -1, 65001);
 }
 
 static char *utf8_to_acp_tracked(const std::string &u)

@@ -2018,6 +2018,7 @@ static constexpr unsigned PEB_ENV_RETIRED_N = 16;
 static void *peb_env_retired[PEB_ENV_RETIRED_N];
 static unsigned peb_env_retired_idx;
 
+extern int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* process.cpp: as tt_u2w */
 /* tt_env[] as a double-NUL-terminated UTF-16 block of *chars characters in buf, which is reallocated; NULL: out of memory,
  * buf stays (caller holds tt_env_lock). Converted once: no text has more UTF-16 characters than UTF-8 bytes. */
 static WCHAR *env_block_w_fill_locked(WCHAR *buf, size_t *chars)
@@ -2027,7 +2028,7 @@ static WCHAR *env_block_w_fill_locked(WCHAR *buf, size_t *chars)
     WCHAR *w = (WCHAR *)realloc(buf, cap * sizeof(WCHAR)), *p = w;
     if (!w) return NULL;
     for (int i = 0; i < tt_env_n; i++) {
-        int l = tt_utf8_to_utf16(tt_env[i], (int)strlen(tt_env[i]) + 1, p, (int)(cap - (size_t)(p - w)));
+        int l = tt_wtf8_to_utf16(tt_env[i], (int)strlen(tt_env[i]) + 1, p, (int)(cap - (size_t)(p - w)));
         if (l > 0) p += l;
     }
     *p++ = 0;
