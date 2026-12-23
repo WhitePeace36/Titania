@@ -4255,6 +4255,7 @@ run "test_bits_1440 full (BITS: on a full disk the job says so and leaves nothin
 run "test_bits_1440 ranges (BITS: AddFileWithRanges: only the ranges, one after the other, and what cannot be done)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe ranges
 run "test_bits_1440 cmdline (BITS: the program of SetNotifyCmdLine is started once, and when)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe cmdline
 run "test_bits_1440 limits (BITS: proxy, retry delay and time limits of a job)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_BITS_SECOND_MS=20 ../titania test_bits_1440.exe limits
+run "test_bits_1440 credentials (BITS: SetCredentials: used when the server or proxy asks, never for another server)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe credentials
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -17,6 +17,7 @@
 #include "util/io_threads.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/wipe.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -46,6 +47,10 @@ static constexpr HRESULT BG_E_PROXY_LIST_TOO_LARGE_           = (HRESULT)0x80200
 static constexpr HRESULT BG_E_PROXY_BYPASS_LIST_TOO_LARGE_    = (HRESULT)0x80200019;
 static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
 static constexpr HRESULT BG_E_STRING_TOO_LONG_                = (HRESULT)0x80200021;
+static constexpr HRESULT BG_E_USERNAME_TOO_LARGE_             = (HRESULT)0x80200025;
+static constexpr HRESULT BG_E_PASSWORD_TOO_LARGE_             = (HRESULT)0x80200026;
+static constexpr HRESULT BG_E_INVALID_AUTH_TARGET_            = (HRESULT)0x80200027;
+static constexpr HRESULT BG_E_INVALID_AUTH_SCHEME_            = (HRESULT)0x80200028;
 static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x8020002B;
 static constexpr HRESULT BG_E_OVERLAPPING_RANGES_             = (HRESULT)0x8020002C;
 static constexpr HRESULT BG_E_INVALID_PROXY_INFO_             = (HRESULT)0x8020003F;
@@ -127,6 +132,12 @@ struct alignas(8) BG_JOB_REPLY_PROGRESS_ {
 struct alignas(8) BG_FILE_RANGE_ {
     uint64_t InitialOffset;
     uint64_t Length;
+};
+
+struct BG_AUTH_CREDENTIALS_ {
+    DWORD Target;   /* 1: server, 2: proxy */
+    DWORD Scheme;   /* 1: Basic, 2: Digest, 3: NTLM, 4: Negotiate, 5: Passport */
+    LPCWSTR UserName, Password;
 };
 
 union alignas(8) BITS_JOB_PROPERTY_VALUE_ {
@@ -218,7 +229,7 @@ struct IBackgroundCopyJob2_ : IBackgroundCopyJob_ {
     virtual HRESULT WINAPI GetReplyData(BYTE **pBuffer, uint64_t *pLength) = 0;
     virtual HRESULT WINAPI SetReplyFileName(LPCWSTR filename) = 0;
     virtual HRESULT WINAPI GetReplyFileName(LPWSTR *pFilename) = 0;
-    virtual HRESULT WINAPI SetCredentials(void *cred) = 0;
+    virtual HRESULT WINAPI SetCredentials(BG_AUTH_CREDENTIALS_ *cred) = 0;
     virtual HRESULT WINAPI RemoveCredentials(DWORD target, DWORD scheme) = 0;
 };
 
@@ -360,6 +371,12 @@ struct TransferError {
     bool transient = false;
 };
 
+struct Credentials {
+    DWORD target, scheme;
+    std::u16string user, pass;
+    ~Credentials() { tt_wipe(user); tt_wipe(pass); }
+};
+
 struct JobData {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     GUID id = {};
@@ -391,6 +408,7 @@ struct JobData {
     std::u16string reply_file;
     BG_JOB_TIMES_ times = {};
     std::vector<std::shared_ptr<FileData>> files;
+    std::vector<std::shared_ptr<const Credentials>> credentials;
 
     uint32_t run = 0;           /* changes when the program stops or starts the job; the waiting worker watches it */
     bool worker = false;        /* there is a thread for this job */
@@ -1079,8 +1097,36 @@ public:
         { tt::ScopedLock l(data_->mu); f = data_->reply_file; }
         return f.empty() ? S_OK : dup_cotask_u16(f, pFilename);
     }
-    HRESULT WINAPI SetCredentials(void *) override { return S_OK; }
-    HRESULT WINAPI RemoveCredentials(DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI SetCredentials(BG_AUTH_CREDENTIALS_ *cred) override
+    {
+        if (!cred || !tt_mem_readable(cred, sizeof(*cred))) return E_INVALIDARG;
+        BG_AUTH_CREDENTIALS_ v = *cred;
+        if (v.Target < 1 || v.Target > 2) return BG_E_INVALID_AUTH_TARGET_;
+        if (v.Scheme < 1 || v.Scheme > 5) return BG_E_INVALID_AUTH_SCHEME_;
+        if (v.Scheme <= 2 /* Basic, Digest */ && (!v.UserName || !v.Password)) return E_INVALIDARG;
+        auto c = std::make_shared<Credentials>();
+        c->target = v.Target;
+        c->scheme = v.Scheme;
+        if (v.UserName && !probe_u16(v.UserName, c->user)) return E_INVALIDARG;
+        if (v.Password && !probe_u16(v.Password, c->pass, 65538)) return E_INVALIDARG;
+        if (c->user.size() > 300) return BG_E_USERNAME_TOO_LARGE_;
+        if (c->pass.size() > 65536) return BG_E_PASSWORD_TOO_LARGE_;
+        tt::ScopedLock l(data_->mu);
+        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        drop_credentials(v.Target, v.Scheme);
+        data_->credentials.push_back(std::move(c));
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveCredentials(DWORD target, DWORD scheme) override
+    {
+        tt::ScopedLock l(data_->mu);
+        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        return drop_credentials(target, scheme) ? S_OK : S_FALSE;
+    }
+    bool drop_credentials(DWORD target, DWORD scheme)   /* under mu */
+    {
+        return std::erase_if(data_->credentials, [&](const auto &c) { return c->target == target && c->scheme == scheme; }) != 0;
+    }
 
     /* IBackgroundCopyJob3 */
     HRESULT WINAPI ReplaceRemotePrefix(LPCWSTR OldPrefix, LPCWSTR NewPrefix) override
@@ -1225,9 +1271,11 @@ struct WinHttp {
     WH(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, void *);
     WH(void *, Connect, void *, LPCWSTR, WORD, DWORD);
     WH(void *, OpenRequest, void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+    WH(BOOL, SetCredentials, void *, DWORD, DWORD, LPCWSTR, LPCWSTR, void *);
     WH(BOOL, SendRequest, void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
     WH(BOOL, ReceiveResponse, void *, void *);
     WH(BOOL, QueryHeaders, void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+    WH(BOOL, QueryAuthSchemes, void *, DWORD *, DWORD *, DWORD *);
     WH(BOOL, ReadData, void *, void *, DWORD, DWORD *);
     WH(BOOL, CloseHandle, void *);
 #undef WH
@@ -1311,6 +1359,27 @@ static bool content_range(void *request, uint64_t *first, uint64_t *last, uint64
            (take(s, u"*") || take_number(s, total)) && s.empty() && *first <= *last && *last < *total;
 }
 
+/* the job's credentials for what the server or proxy asks for, once each */
+static bool answer_challenge(JobData &job, void *request, DWORD *answered)
+{
+    DWORD offered = 0, first = 0, target = 0;
+    if (!winhttp().QueryAuthSchemes(request, &offered, &first, &target) || (*answered & (1u << target))) return false;
+    *answered |= 1u << target;
+    /* the strongest first; NTLM stands in for Negotiate, whose ticket would be the Linux user's and not these credentials */
+    static constexpr struct { DWORD bits, winhttp; } order[] = { { 4, 2 }, { 3, 2 }, { 2, 8 }, { 1, 1 } };
+    for (const auto &o : order) {
+        if (!(offered & o.winhttp)) continue;
+        std::shared_ptr<const Credentials> c;
+        {
+            tt::ScopedLock l(job.mu);
+            for (const auto &have : job.credentials)
+                if (have->target == target + 1 && have->scheme == o.bits && !have->user.empty()) c = have;
+        }
+        if (c) return winhttp().SetCredentials(request, target, o.winhttp, (LPCWSTR)c->user.c_str(), (LPCWSTR)c->pass.c_str(), nullptr);
+    }
+    return false;
+}
+
 /* sends a GET with the headers in extra and waits for the answer's */
 static TransferError http_get(Transfer &t, const std::u16string &url, const std::u16string &extra, Request &r, DWORD *status)
 {
@@ -1334,9 +1403,12 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     }
     if (!r.h) { w.CloseHandle(h); return { S_FALSE }; }
     std::u16string headers = u"Accept: */*\r\nAccept-Encoding: identity\r\n" + extra;
-    DWORD n = sizeof *status;
-    if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
-        !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error(t);
+    DWORD answered = 0;
+    do {
+        DWORD n = sizeof *status;
+        if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
+            !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error(t);
+    } while ((*status == 401 || *status == 407) && answer_challenge(t.job, h, &answered));
     return {};
 }
 

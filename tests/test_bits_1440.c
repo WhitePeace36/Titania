@@ -6,6 +6,7 @@
  *   ranges       AddFileWithRanges ignored the ranges and fetched the whole file, with success
  *   cmdline      the program of SetNotifyCmdLine was never started
  *   limits       SetProxySettings, SetMinimumRetryDelay, SetNoProgressTimeout, SetMaximumDownloadTime were only given back
+ *   credentials  SetCredentials took anything and used nothing
  */
 #define COBJMACROS
 #define INITGUID
@@ -554,6 +555,61 @@ static void test_limits(void)
     SetEvent(slow_go);
 }
 
+static HRESULT set_creds(IBackgroundCopyJob3 *j, int target, int scheme, const WCHAR *user, const WCHAR *pass)
+{
+    BG_AUTH_CREDENTIALS c = { target, scheme, { { (WCHAR *)user, (WCHAR *)pass } } };
+    return IBackgroundCopyJob3_SetCredentials(j, &c);
+}
+static void test_credentials(void)
+{
+    WCHAR proxy[64], big[302];
+    IBackgroundCopyJob3 *j = file_job("/auth");
+    for (int i = 0; i < 301; i++) big[i] = 'x';
+    big[301] = 0;
+    CHECK(set_creds(j, 3, 1, L"u", L"p") == BG_E_INVALID_AUTH_TARGET, "target 3");
+    CHECK(set_creds(j, 1, 6, L"u", L"p") == BG_E_INVALID_AUTH_SCHEME, "scheme 6");
+    CHECK(set_creds(j, 1, 1, NULL, NULL) == E_INVALIDARG, "Basic without a name");
+    CHECK(set_creds(j, 1, 1, big, L"p") == BG_E_USERNAME_TOO_LARGE, "a long name");
+    CHECK(IBackgroundCopyJob3_RemoveCredentials(j, 1, 1) == S_FALSE, "nothing to remove");
+    CHECK(set_creds(j, 1, 1, L"u", L"wrong") == S_OK && set_creds(j, 1, 1, L"u", L"p") == S_OK, "SetCredentials");
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    CHECK(!auth_first && asked_auth == 2, "asked %ld times, sent before the server asked: %ld", asked_auth, auth_first);
+    complete(j, 0);
+
+    fails_with(file_job("/auth"), BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
+    j = file_job("/auth");
+    set_creds(j, 1, 1, L"u", L"wrong");
+    fails_with(j, BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
+    j = file_job("/auth");
+    set_creds(j, 1, 1, L"u", L"p");
+    CHECK(IBackgroundCopyJob3_RemoveCredentials(j, 1, 1) == S_OK, "RemoveCredentials");
+    fails_with(j, BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
+    j = file_job("/auth");
+    set_creds(j, 2, 1, L"u", L"p");     /* the proxy's are not for the server */
+    fails_with(j, BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
+
+    j = file_job("/authhop");
+    set_creds(j, 1, 1, L"u", L"p");
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    CHECK(!leaked, "the credentials went to another server");
+    complete(j, 0);
+
+    swprintf(proxy, 64, L"127.0.0.1:%d", port);
+    for (int ok = 0; ok < 2; ok++) {
+        j = new_job();
+        IBackgroundCopyJob3_AddFile(j, L"http://bits.invalid/pauth", dst);
+        IBackgroundCopyJob3_SetProxySettings(j, BG_JOB_PROXY_USAGE_OVERRIDE, proxy, NULL);
+        set_creds(j, 1, 1, L"u", L"p");
+        if (ok) set_creds(j, 2, 1, L"p", L"q");
+        if (!ok) { fails_with(j, BG_E_HTTP_ERROR_407, BG_ERROR_CONTEXT_REMOTE_FILE); continue; }
+        IBackgroundCopyJob3_Resume(j);
+        wait_for(j, BG_JOB_STATE_TRANSFERRED);
+        complete(j, 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -582,6 +638,7 @@ int main(int argc, char **argv)
         else if (!strcmp(what, "ranges")) test_ranges();
         else if (!strcmp(what, "cmdline")) test_cmdline();
         else if (!strcmp(what, "limits")) test_limits();
+        else if (!strcmp(what, "credentials")) test_credentials();
         else CHECK(0, "which test?");
         IBackgroundCopyManager_Release(mgr);
     }
