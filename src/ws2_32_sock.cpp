@@ -1141,6 +1141,10 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
     return k < 0 ? fail() : wsa_ok((int)k);
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
+/* The count of a receive with MSG_WAITALL that ends before the buffer is full. When SO_RCVTIMEO ended it, bytes that were already
+ * there when it began to wait count only if more came afterwards (late); they are gone in any case (Win11 26100 x64: sweep216
+ * waitall.*; x86 not recorded yet). */
+static size_t waitall_count(const sref &r, size_t got, bool late) { return errno == ETIMEDOUT && r.until && !late ? 0 : got; }
 WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -1154,6 +1158,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
     }
     if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
+    bool late = false;   /* (waitall_count) */
     for (;;) {   /* MSG_WAITALL on a blocking stream: until full, closed or failed */
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
@@ -1165,7 +1170,8 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
                 TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(e) : "");
             errno = e;
         }
-        if (k < 0) { if (got) break; return fail(); }
+        if (k < 0) { if (!got) return fail(); got = waitall_count(r, got, late); break; }
+        late = r.until != 0;
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
         if (__builtin_expect(tt_debug >= 3, 0)) trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
@@ -1193,12 +1199,14 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
     sockaddr_storage ss;
     msghdr m = {};
+    bool late = false;
     for (;;) {
         iovec v = { b + got, want - got };
         memset(&m, 0, sizeof m);
         m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags));
-        if (k < 0) { if (got) break; return fail(); }
+        if (k < 0) { if (!got) return fail(); got = waitall_count(r, got, late); break; }
+        late = r.until != 0;
         if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
         got += (size_t)k;
@@ -2627,6 +2635,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     for (DWORD i = 0; i < n; i++) want += v.p[i].iov_len;
     size_t got = 0, idx = 0, off = 0;
     ssize_t k = 0;
+    bool late = false;
     for (;;) {
         iovec head_saved{};
         bool patched = false;
@@ -2641,7 +2650,8 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
         if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         k = do_recvmsg(r, &m, hf, true, ov != nullptr);
         if (patched) v.p[idx] = head_saved;
-        if (k < 0) { if (got) k = (ssize_t)got; break; }
+        if (k < 0) { if (got) k = (ssize_t)waitall_count(r, got, late); break; }
+        late = r.until != 0;
         got += (size_t)k;
         if (!waitall || !k || got >= want) { k = (ssize_t)got; break; }
         size_t adv = (size_t)k;
@@ -2659,7 +2669,10 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
             TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, r.fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
         errno = e;
     }
-    if (k < 0) return fail();
+    if (k < 0) {
+        if (errno == ETIMEDOUT && r.until) *flags = 0;   /* (sweep216 waitall.WSARecv.MSG_WAITALL.nothing) */
+        return fail();
+    }
     if (from && fromlen && m.msg_namelen) addr_out(&ss, m.msg_namelen, from, fromlen);
     if (recvd) *recvd = (DWORD)k;
     if (flags) *flags = 0;

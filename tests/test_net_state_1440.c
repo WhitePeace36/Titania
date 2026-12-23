@@ -14,6 +14,10 @@
  *   badpage    a TCP receive into a page it cannot write ends the connection: 10053 from then on, 10054 for the peer, and a guard
  *              page loses its guard (sweep202 buffer.guard_page.recv; own-tests test_dplayx_ws2_1434.c:252, 257, 259, 274, 276)
  *   partly     a buffer is only looked at as far as data waits for it (F1)
+ *   rules      every kind of bad page, for TCP, AF_UNIX and UDP, with data waiting and without (run 18 sweep216 badpage_*; recorded on
+ *              x64, on x86 not yet)
+ *   waitall    MSG_WAITALL when SO_RCVTIMEO runs out, and ReadFile, which SO_RCVTIMEO does not end (run 18 sweep216 waitall.*,
+ *              filesock.*; x86 not recorded yet)
  *   null       a NULL buffer with a length is such a page (sweep162 arrays.*, arrays_overlapped.* NULL_buffer_length_5)
  *   fresh      memory that the program may write and the host not before a first touch: no receive fails, no datagram is lost, and
  *              sends take their data from it
@@ -66,6 +70,23 @@ static SOCKET udp4(void)
     SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(!bind(s, (struct sockaddr *)&a, sizeof a), "bind");
     return s;
+}
+static void unix_pair(SOCKET *c, SOCKET *s)
+{
+    struct sockaddr_un un = { AF_UNIX }; char dir[MAX_PATH];
+    CHECK(GetTempPathA(sizeof dir, dir) && snprintf(un.sun_path, sizeof un.sun_path, "%snet_state.sock", dir) > 0, "GetTempPath");
+    DeleteFileA(un.sun_path);
+    SOCKET l = socket(AF_UNIX, SOCK_STREAM, 0); *c = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(!bind(l, (struct sockaddr *)&un, sizeof un) && !listen(l, 1) && !connect(*c, (struct sockaddr *)&un, sizeof un), "AF_UNIX");
+    *s = accept(l, NULL, NULL);
+    CHECK(*s != INVALID_SOCKET, "accept");
+    closesocket(l); DeleteFileA(un.sun_path);
+}
+static void udp_pair(SOCKET *c, SOCKET *s)   /* *s sends to *c */
+{
+    *c = udp4(); *s = udp4();
+    struct sockaddr_in a = loop4(port_of(*c));
+    CHECK(!connect(*s, (struct sockaddr *)&a, sizeof a), "connect");
 }
 static SHORT poll_now(SOCKET s, int ms, SHORT events)
 {
@@ -218,14 +239,9 @@ static void part_readfile(void)
         closesocket(c);
     }
     /* an AF_UNIX socket from socket() takes a ReadFile without an OVERLAPPED (sweep162 closesocket_during.ReadFile_unix waits) */
-    struct sockaddr_un un = { AF_UNIX }; char dir[MAX_PATH];
-    CHECK(GetTempPathA(sizeof dir, dir) && snprintf(un.sun_path, sizeof un.sun_path, "%snet_state.sock", dir) > 0, "GetTempPath");
-    DeleteFileA(un.sun_path);
-    SOCKET l = socket(AF_UNIX, SOCK_STREAM, 0); c = socket(AF_UNIX, SOCK_STREAM, 0);
-    CHECK(!bind(l, (struct sockaddr *)&un, sizeof un) && !listen(l, 1) && !connect(c, (struct sockaddr *)&un, sizeof un), "AF_UNIX");
-    s = accept(l, NULL, NULL);
+    unix_pair(&c, &s);
     CHECK(send(s, "unix", 4, 0) == 4 && ReadFile((HANDLE)c, b, 4, &n, NULL) && n == 4 && !memcmp(b, "unix", 4), "ReadFile of an AF_UNIX socket: %lu", n);
-    closesocket(c); closesocket(s); closesocket(l); DeleteFileA(un.sun_path);
+    closesocket(c); closesocket(s);
 }
 
 static void part_fionread(void)
@@ -406,6 +422,19 @@ static void part_watch(void)
         n = 16;
         CHECK(!GetWriteWatch(0, w, 0x8000, pg, &n, &gran) && n == 2 && pg[0] == w + 0x2000 && pg[1] == w + 0x3000, "call %d: %lu pages written", i, (unsigned long)n);
     }
+    for (int i = 0; i < 4; i++) {   /* MSG_PEEK, and data that comes while a receive is pending, mark none (run 18 sweep216 watch.*, x64; x86 not recorded yet) */
+        SOCKET to = i & 1 ? u : c; WSABUF wb = { sizeof src, w + 0x2000 }; WSAOVERLAPPED ov = { 0 }; int r = 0; fl = 0; got = 0;
+        CHECK(!ResetWriteWatch(w, 0x8000), "ResetWriteWatch");
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (i >= 2) CHECK(WSARecv(to, &wb, 1, &got, &fl, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, "WSARecv");
+        CHECK((i & 1 ? sendto(u, src, sizeof src, 0, (struct sockaddr *)&a, sizeof a) : send(s, src, sizeof src, 0)) == sizeof src, "send");
+        if (i >= 2) r = WSAGetOverlappedResult(to, &ov, &got, TRUE, &fl) ? (int)got : -1;
+        else { queued(to, sizeof src); r = recv(to, w + 0x2000, sizeof src, MSG_PEEK); }
+        n = 16;
+        CHECK(r == sizeof src && !GetWriteWatch(0, w, 0x8000, pg, &n, &gran) && !n, "%s %s: %d, %lu pages written", i & 1 ? "UDP" : "TCP", i < 2 ? "MSG_PEEK" : "data later", r, (unsigned long)n);
+        if (i < 2) CHECK(recv(to, src, sizeof src, 0) == sizeof src, "recv");
+        CloseHandle(ov.hEvent);
+    }
     closesocket(c); closesocket(s); closesocket(pc); closesocket(ps); closesocket(u);
     VirtualFree(w, 0, MEM_RELEASE);
 }
@@ -451,6 +480,8 @@ static void part_badpage(void)
     }
     /* below the thread's stack Windows writes the data and moves the guard (sweep202 buffer.stack_guard_page.recv): it is never lost */
     tcp_pair(&c, &s);
+    DWORD ms = 20; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
+    FAILS(recv(c, (char *)((NT_TIB *)NtCurrentTeb())->StackLimit - 0x1000, 8, 0), WSAETIMEDOUT);   /* (nothing waits: not recorded) */
     CHECK(send(s, "keepdata", 8, 0) == 8, "send"); queued(c, 8);
     CHECK(recv(c, (char *)((NT_TIB *)NtCurrentTeb())->StackLimit - 0x1000, 8, 0) == 8 || recv(c, good, 8, 0) == 8, "the data after a receive into the stack's guard page");
     closesocket(c); closesocket(s);
@@ -490,6 +521,119 @@ static void part_null(void)
         if (!(i & 4)) { FAILS(recv(c, good, sizeof good, 0), WSAECONNABORTED); FAILS(send(s, "x", 1, 0), WSAECONNRESET); }
         closesocket(c); closesocket(s);
     }
+}
+
+/* A receive into memory that cannot be written. MSG_PEEK, and a call that would have to wait: the whole buffer counts, 10014, and
+ * everything goes on. Else only the bytes that wait count: 10014 for a datagram, which stays, the end of both sides for a stream.
+ * Nothing is written into the good part, and a guard page always loses its guard; a datagram arrives then. */
+static void part_rules(void)
+{
+    static const char *const kn[] = { "TCP", "AF_UNIX", "UDP" }, *const mn[] = { "NOACCESS", "READONLY", "GUARD", "NULL", "4 bytes before NOACCESS", "enough room before READONLY" };
+    static const char *const cn[] = { "recv", "recv MSG_PEEK", "WSARecv", "WSARecv with OVERLAPPED", "WSARecv of two buffers" };
+    static const DWORD prot[] = { PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE | PAGE_GUARD, PAGE_READWRITE, PAGE_NOACCESS, PAGE_READONLY };
+    for (int k = 0; k < 3; k++) for (int m = 0; m < 6; m++) for (int f = 0; f < 5; f++) for (int waits = 0; waits < 2; waits++) {
+        SOCKET c, s; char first[4], good[16]; DWORD old, got = 0, fl = 0, ms = 20, len = m == 3 ? 5 : 16; u_long nb = 1; WSAOVERLAPPED ov = { 0 }; int r, e, want;
+        if (f == 4 && m == 3) continue;   /* (not recorded) */
+        char *pg = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *b = m == 3 ? NULL : pg + 0x1000 - (m == 4 ? 4 : m == 5 ? 10 : 0);
+        memset(pg, '.', 0x1000);
+        CHECK(VirtualProtect(pg + 0x1000, 0x1000, prot[m], &old), "VirtualProtect");
+        if (k == 0) tcp_pair(&c, &s); else if (k == 1) unix_pair(&c, &s); else udp_pair(&c, &s);
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms), "setsockopt");
+        if (waits) { CHECK(send(s, "0123456789", 10, 0) == 10, "send"); queued(c, 10); }
+        WSABUF wb[2] = { { 4, first }, { len, b } };
+        WSASetLastError(0);
+        if (f < 2) r = recv(c, b, len, f ? MSG_PEEK : 0);
+        else r = WSARecv(c, f == 4 ? wb : wb + 1, f == 4 ? 2 : 1, &got, &fl, f == 3 ? &ov : NULL, NULL) ? -1 : (int)got;
+        e = r < 0 ? WSAGetLastError() : 0;
+        if (e == WSA_IO_PENDING) { CancelIoEx((HANDLE)c, &ov); WSAGetOverlappedResult(c, &ov, &got, TRUE, &fl); }
+        want = !waits || f == 1 ? WSAEFAULT : m == 5 || (k == 2 && m == 2) ? 0 : k == 2 ? WSAEFAULT : WSAECONNABORTED;
+        BOOL clean = TRUE;
+        if (want) for (int i = 0xF00; i < 0x1000; i++) clean &= pg[i] == '.';
+        BOOL ok = e == want && (want || r == 10) && clean && (m != 2 || protection(pg + 0x1000) == PAGE_READWRITE);
+        ioctlsocket(c, FIONBIO, &nb); ioctlsocket(s, FIONBIO, &nb);
+        int next = 0, there = 0, back = 0;
+        if (want == WSAECONNABORTED) {
+            next = recv(c, good, sizeof good, 0) < 0 ? WSAGetLastError() : 0; there = send(s, "again", 5, 0) < 0 ? WSAGetLastError() : 0; back = send(c, "back", 4, 0) < 0 ? WSAGetLastError() : 0;
+            ok &= next == WSAECONNABORTED && there == WSAECONNRESET && back == WSAECONNABORTED && recv(s, good, sizeof good, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET;
+        } else if (want) {   /* everything is still there, or comes */
+            if (!waits) there = send(s, "0123456789", 10, 0), queued(c, 10);
+            next = recv(c, good, sizeof good, 0);
+            ok &= next == 10 && !memcmp(good, "0123456789", 10);
+        }
+        if (!ok) { g_fail++; printf("FAIL %s, %s, %s, %s: %d, error %d, not %d%s, guard %d; next %d, peer %d, own send %d\n", kn[k], mn[m], cn[f], waits ? "data waits" : "nothing waits", r, e, want, clean ? "" : ", good part written", m == 2 && protection(pg + 0x1000) != PAGE_READWRITE, next, there, back); fflush(stdout); }
+        closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* a page that took data a moment ago, and a receive that cannot wait: of 20 buffers, or behind another one (not recorded so) */
+    char *pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), good[4]; DWORD old, fl = 0, got; SOCKET c, s; WSABUF wb[20], one = { 1, good }; WSAOVERLAPPED ov = { 0 }, bad = { 0 };
+    tcp_pair(&c, &s);
+    CHECK(send(s, "a", 1, 0) == 1 && recv(c, pg, 8, 0) == 1, "recv");
+    CHECK(VirtualProtect(pg, 0x1000, PAGE_READONLY, &old), "VirtualProtect");
+    for (int i = 0; i < 20; i++) wb[i] = (WSABUF){ 1, i < 19 ? good : pg };
+    FAILS(WSARecv(c, wb, 20, &got, &fl, &bad, NULL), WSAEFAULT);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    FAILS(WSARecv(c, &one, 1, &got, &fl, &ov, NULL), WSA_IO_PENDING);
+    FAILS(WSARecv(c, &(WSABUF){ 8, pg }, 1, &got, &fl, &bad, NULL), WSAEFAULT);
+    CHECK(send(s, "b", 1, 0) == 1 && WSAGetOverlappedResult(c, &ov, &got, TRUE, &fl) && got == 1, "the first receive");
+    CHECK(send(s, "c", 1, 0) == 1, "send"); queued(c, 1);
+    FAILS(recv(c, pg, 8, 0), WSAECONNABORTED);
+    CloseHandle(ov.hEvent); closesocket(c); closesocket(s); VirtualFree(pg, 0, MEM_RELEASE);
+}
+
+struct limited { SOCKET s; int how; int r; DWORD err; char *b; int n; HANDLE file; };
+enum { L_RECV, L_SEND, L_FILE };
+static DWORD WINAPI limited_thread(void *arg)
+{
+    struct limited *l = arg;
+    WSASetLastError(0);
+    l->r = l->how == L_RECV ? recv(l->s, l->b, l->n, MSG_WAITALL) : l->how == L_SEND ? send(l->s, l->b, l->n, 0) : TransmitFile(l->s, l->file, 0, 0, NULL, NULL, 0);
+    l->err = WSAGetLastError();
+    return 0;
+}
+struct reading { HANDLE h; BOOL r; DWORD n, err; char b[16]; };
+static DWORD WINAPI file_thread(void *arg)
+{
+    struct reading *f = arg;
+    f->r = ReadFile(f->h, f->b, sizeof f->b, &f->n, NULL); f->err = GetLastError();
+    return 0;
+}
+static void part_waitall(void)
+{
+    static const char *const cn[] = { "recv", "recvfrom", "WSARecv" }; SOCKET c, s; DWORD ms, got, fl; int r;
+    for (int f = 0; f < 3; f++) for (int there = 0; there < 6; there += 5) {   /* nothing, or 5 of 10 bytes, and no more */
+        char b[10]; WSABUF wb = { sizeof b, b }; u_long nb = 1;
+        tcp_pair(&c, &s); ms = 40;
+        CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms), "setsockopt");
+        if (there) { CHECK(send(s, "01234", 5, 0) == 5, "send"); queued(c, 5); }
+        memset(b, '.', sizeof b); fl = MSG_WAITALL; got = 77; WSASetLastError(0);
+        r = f == 0 ? recv(c, b, sizeof b, MSG_WAITALL) : f == 1 ? recvfrom(c, b, sizeof b, MSG_WAITALL, NULL, NULL) : WSARecv(c, &wb, 1, &got, &fl, NULL, NULL);
+        int e = WSAGetLastError();
+        CHECK(r == (there ? 0 : -1) && e == (there ? 0 : WSAETIMEDOUT) && !memcmp(b, there ? "01234....." : "..........", 10), "%s with %d bytes: %d, error %d, %.10s", cn[f], there, r, e, b);
+        if (f == 2) CHECK(got == (there ? 0u : 77u) && !fl, "WSARecv with %d bytes: count %lu, flags %lx", there, got, fl);
+        ioctlsocket(c, FIONBIO, &nb);
+        FAILS(recv(c, b, sizeof b, 0), WSAEWOULDBLOCK);   /* the 5 bytes are gone */
+        CHECK(send(s, "again", 5, 0) == 5, "send"); queued(c, 5);
+        CHECK(recv(c, b, sizeof b, 0) == 5 && !memcmp(b, "again", 5), "the connection afterwards");
+        closesocket(c); closesocket(s);
+    }
+    /* 2 bytes wait and more come: all count, and the limit does not start again */
+    static char all[64]; u_long rest;
+    tcp_pair(&c, &s); ms = 400;
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms) && send(s, "01", 2, 0) == 2, "setsockopt"); queued(c, 2);
+    struct limited l = { c, L_RECV, 0, 0, all, sizeof all };
+    HANDLE t = CreateThread(NULL, 0, limited_thread, &l, 0, NULL);
+    for (int i = 0; i < 2; i++) { Sleep(10); CHECK(send(s, "01", 2, 0) == 2, "send"); }
+    CHECK(!WaitForSingleObject(t, 3000), "the recv ends"); CloseHandle(t);
+    rest = avail(c);
+    CHECK(l.r > 2 && l.r + (int)rest == 6 && !l.err, "2 bytes and 4 later: %d, %lu left, error %lu", l.r, rest, l.err);
+    closesocket(c); closesocket(s);
+    /* ReadFile on a synchronous socket does not know the limit */
+    tcp_pair_of(&c, &s, 0); ms = 20;
+    CHECK(!setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms), "setsockopt");
+    struct reading f = { (HANDLE)c };
+    t = CreateThread(NULL, 0, file_thread, &f, 0, NULL);
+    CHECK(WaitForSingleObject(t, 120) == WAIT_TIMEOUT, "ReadFile ended: %d, error %lu", f.r, f.err);
+    CHECK(send(s, "late", 4, 0) == 4 && !WaitForSingleObject(t, 2000) && f.r && f.n == 4, "ReadFile: %d, %lu bytes, error %lu", f.r, f.n, f.err);
+    CloseHandle(t); closesocket(c); closesocket(s);
 }
 
 enum { MADE_READWRITE, WATCHED, OTHER_VIEW, KINDS };
@@ -571,16 +715,6 @@ static void part_fresh(void)
 /* A receive with a limit of 50 ms is woken every 5 ms, 100 times at most: it has to be over long before the wake-ups are. Only they
  * are counted. */
 enum { LIMIT = 50, WAKES = 100 };
-struct limited { SOCKET s; int how; int r; DWORD err; char *b; int n; HANDLE file; };
-enum { L_RECV, L_SEND, L_FILE };
-static DWORD WINAPI limited_thread(void *arg)
-{
-    struct limited *l = arg;
-    WSASetLastError(0);
-    l->r = l->how == L_RECV ? recv(l->s, l->b, l->n, MSG_WAITALL) : l->how == L_SEND ? send(l->s, l->b, l->n, 0) : TransmitFile(l->s, l->file, 0, 0, NULL, NULL, 0);
-    l->err = WSAGetLastError();
-    return 0;
-}
 static void part_limit(void)
 {
     static char big[WAKES + 1]; DWORD ms = LIMIT; SOCKET c, s; int i;
@@ -640,7 +774,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*fn)(void); } parts[] = {
         { "timeout", part_timeout }, { "readfile", part_readfile }, { "fionread", part_fionread }, { "idle", part_idle },
         { "connect", part_connect }, { "waiter", part_waiter }, { "watch", part_watch },
-        { "badpage", part_badpage }, { "partly", part_partly }, { "null", part_null }, { "fresh", part_fresh },
+        { "badpage", part_badpage }, { "partly", part_partly }, { "null", part_null }, { "rules", part_rules }, { "waitall", part_waitall }, { "fresh", part_fresh },
         { "limit", part_limit }, { "send", part_send } };
     WSADATA wd;
     CHECK(!WSAStartup(MAKEWORD(2, 2), &wd), "WSAStartup");

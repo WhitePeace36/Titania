@@ -1641,6 +1641,34 @@ extern "C" int tt_vm_program_prot(const void *addr)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
 }
+/* Whether the program may write all of [addr, addr+len), without a touch or a lock: 0 when a part is not committed, not writable or
+ * a guard page, -1 when a part is not in the tables (the host's own memory). */
+int tt_vm_range_writable(const void *addr, size_t len)
+{
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return 0;
+    static thread_local struct { uint64_t gen; uintptr_t lo, hi; } last = {};   /* the region of the last answer: every receive asks, mostly for the same buffer */
+    uint64_t gen = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(gen == last.gen && a >= last.lo && end <= last.hi, 1)) return 1;
+    int ok = 1;
+    uintptr_t lo = 0, hi = 0;
+    auto look = [&] {
+        ok = 1;
+        for (uintptr_t p = a; p < end; ) {
+            region_node *n = region_find((void *)p);
+            if (!n) { ok = -1; break; }
+            DWORD prot = rget(n->r.prot);
+            if (rget(n->r.state) != MEM_COMMIT || !(prot & 0xCC) || (prot & 0x100)) { ok = 0; break; }
+            lo = (uintptr_t)rget(n->r.base); hi = lo + rget(n->r.size);
+            if (hi <= p) return false;   /* (a torn read) */
+            p = hi;
+        }
+        return true;
+    };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    if (ok == 1 && !(gen & 1) && a >= lo && end <= hi) last = { gen, lo, hi };
+    return ok;
+}
 
 /* Inspect the mapped view or image whose AllocationBase is exactly base (MEM_MAPPED or MEM_IMAGE).
  * Returns true and fills *type_out / *size_out when found; false otherwise. */

@@ -204,8 +204,8 @@ static void test_udp_bound_cache(void)
     CHECK(connect(c4, (struct sockaddr *)&sa, sizeof sa) == 0, "connect(c4)");
     CHECK(connect(c4, (struct sockaddr *)&unspec, sizeof unspec) == 0, "connect(c4, AF_UNSPEC)");
     fromlen = sizeof from;
-    CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
-          "c4 unbound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT,   /* run 18 sweep216 line206.wave_879.line_206.recvfrom, x64 (x86: only that WSAEINVAL is wrong) */
+          "c4 receives after AF_UNSPEC err=%d", WSAGetLastError());
     struct sockaddr_in sa4;
     memset(&sa4, 0, sizeof sa4);
     sa4.sin_family = AF_INET;

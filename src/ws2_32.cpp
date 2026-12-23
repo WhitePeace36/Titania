@@ -102,7 +102,7 @@ static inline ssize_t sendmsg_user(int fd, const msghdr *m, int flags)
 
 /* GetWriteWatch and socket receives (Win11 26100): what the call finds waiting is copied for the calling thread, and the pages
  * count as written, like ReadFile's (sweep202 buffer.write_watch.recv). What arrives while a call waits or is pending does not
- * mark them (Wine's sock.c test_write_watch, recorded). at_once: the first kind. MSG_WAITALL is not recorded and stays with
+ * mark them (Wine's sock.c test_write_watch, recorded; sweep216 watch.*). at_once: the first kind. MSG_WAITALL is not recorded and stays with
  * the second (tests/test_hunt6_ws2_ntio_gdi_1438.c). */
 static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre, bool at_once)
 {
@@ -182,50 +182,94 @@ static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre = fal
         return recvmsg_no_ww_slow(fd, m, flags, pre, at_once);
     return recvmsg_eintr(fd, m, flags, pre);
 }
-/* TCP: the host could not write into the program's buffer. Win11 26100 ends the connection when data waits for it: this call and
- * all later ones say WSAECONNABORTED, the peer gets a reset, and a guard page loses its guard (sweep202 buffer.guard_page.recv;
- * own-tests test_dplayx_ws2_1434.c:252, 257, 259, 274, 276; sweep162 arrays.WSARecv.stream.NULL_buffer_length_5 and its three
- * siblings). Only the pages the waiting bytes need count. *seen: how many those were the last time. -1 and errno (EINTR: they
- * are writable by now), or 0 at the peer's end. */
-static __attribute__((noinline, cold)) ssize_t recv_fault(tt_sock *s, int fd, const msghdr *m, size_t *seen, bool locked)
+extern int tt_vm_range_writable(const void *addr, size_t len);   /* src/kernel32_vm.cpp */
+static inline bool iov_writable(const msghdr *m)
 {
-    size_t total = 0;
-    for (size_t i = 0; i < m->msg_iovlen; i++) total += m->msg_iov[i].iov_len;
-    ssize_t k;
-    do k = recv(fd, nullptr, total, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
-    if (k <= 0) return k;
-    if ((size_t)k <= *seen) { errno = EFAULT; return -1; }   /* they were writable, and still the host cannot: no endless loop */
-    *seen = (size_t)k;
-    uintptr_t bad = 0; bool any = false;
-    size_t rem = (size_t)k;
-    for (size_t i = 0; i < m->msg_iovlen && rem && !any; i++) {
-        size_t n = std::min(rem, m->msg_iov[i].iov_len);
-        uintptr_t a = (uintptr_t)m->msg_iov[i].iov_base, end = a + n;
-        for (; a < end; a = (a | 4095) + 1)
-            if (!tt_touch_write_byte((void *)a)) { bad = a; any = true; break; }   /* takes the guard away */
-        rem -= n;
+    for (size_t i = 0; i < m->msg_iovlen; i++) {
+        void *p = m->msg_iov[i].iov_base; size_t n = m->msg_iov[i].iov_len;
+        if (!n) continue;
+        int w = p ? tt_vm_range_writable(p, n) : 0;
+        if (__builtin_expect(w <= 0, 0) && (!w || !tt_ws2::user_writable(p, n))) return false;
     }
-    if (!any) { errno = EINTR; return -1; }
-    /* below the used part of its own stack Windows writes the data and moves the guard (buffer.stack_guard_page.recv). Until we
-     * do, the call fails and the data is still there for the next one. */
-    if (tt_thread *me = tt_current_or_null(); me && me->teb && bad >= *(uintptr_t *)(me->teb + TEB_DeallocationStack) && bad < *(uintptr_t *)(me->teb + TEB_StackBase)) { errno = EFAULT; return -1; }
-    if (!locked) pthread_mutex_lock(&s->m);
-    tt_ws2::abort_conn_locked(s, fd);
-    if (!locked) pthread_mutex_unlock(&s->m);
-    errno = ECONNABORTED;
-    return -1;
+    return true;
+}
+static constexpr uintptr_t ALL_GOOD = ~(uintptr_t)0;
+/* The first page of the first n bytes that cannot be written. A guard page loses its guard here, as on Windows, and counts as bad,
+ * unless lift. Pages that are fine are not touched (GetWriteWatch would show it). */
+static uintptr_t first_bad(const msghdr *m, size_t n, bool lift)
+{
+    for (size_t i = 0; i < m->msg_iovlen && n; i++) {
+        size_t len = std::min(n, m->msg_iov[i].iov_len);
+        uintptr_t a = (uintptr_t)m->msg_iov[i].iov_base, end = a + len;
+        if (end < a) return a;
+        for (; a < end; a = (a | 4095) + 1)
+            if (tt_vm_range_writable((void *)a, 1) <= 0 && !tt_touch_write_byte((void *)a) && !(lift && tt_touch_write_byte((void *)a))) return a;
+        n -= len;
+    }
+    return ALL_GOOD;
+}
+static size_t iov_total(const msghdr *m)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < m->msg_iovlen; i++) n += m->msg_iov[i].iov_len;
+    return n;
+}
+/* Below the used part of the thread's own stack Windows moves the guard and writes the data (sweep202 buffer.stack_guard_page.recv).
+ * The touch in first_bad does so on x64; elsewhere the receive fails only when data is there, and the data stays. */
+static __attribute__((noinline, cold)) bool on_own_stack(uintptr_t a)
+{
+    tt_thread *me = tt_current_or_null();
+    return me && me->teb && a >= *(uintptr_t *)(me->teb + TEB_DeallocationStack) && a < *(uintptr_t *)(me->teb + TEB_StackBase);
+}
+/* Before a receive waits its whole buffer has to be writable, whatever comes later: else it fails with 10014 at once and the
+ * connection goes on (sweep216 badpage_*.nothing_waiting, partial.*.nothing_waiting_*). */
+static inline bool may_wait(const msghdr *m)
+{
+    if (__builtin_expect(iov_writable(m), 1)) return true;
+    uintptr_t bad = first_bad(m, iov_total(m), false);
+    return bad == ALL_GOOD || on_own_stack(bad);
+}
+/* A receive into a buffer that cannot be written everywhere (Win11 26100 x64: sweep216 badpage_*, partial.*, for TCP, AF_UNIX and UDP;
+ * x86 is recorded for buffer.guard_page.recv in sweep202, NULL_buffer_length_5 in sweep162 and test_dplayx_ws2_1434.c:252, 257, 259,
+ * 274 and 276 in own-tests, the rest not yet). MSG_PEEK wants the whole buffer: 10014. Else only the pages that the waiting bytes
+ * need count, and nothing is written when one is bad: 10014 for a datagram, which stays (a guard page takes it), and the end of a
+ * stream, 10053 here and in every later call, a reset for the peer. EAGAIN: nothing waits (may_wait). */
+static __attribute__((noinline, cold)) ssize_t recv_bad_buffer(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
+{
+    bool stream = s->type == SOCK_STREAM, look = flags & MSG_PEEK;
+    size_t total = iov_total(m);
+    if (look && first_bad(m, total, false) != ALL_GOOD) { errno = EFAULT; return -1; }
+    for (ssize_t seen = -1; ; ) {
+        if (!look && !(flags & MSG_OOB)) {
+            ssize_t k; char c; int n;   /* k: how many bytes wait (a stream: at least 1, a datagram: its length) */
+            bool local = s->family == AF_UNIX;   /* (MSG_TRUNC on a stream leaves the bytes out with TCP only) */
+            do k = recv(fd, local ? &c : nullptr, stream ? local ? 1 : total : 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+            if (k < 0 || (!k && stream)) return k;
+            if (stream && local && !ioctl(fd, FIONREAD, &n) && n > k) k = n;
+            if (k <= seen) { errno = EFAULT; return -1; }   /* they were writable, and still the host cannot: no endless loop */
+            seen = k;
+            if (uintptr_t bad = first_bad(m, std::min((size_t)k, total), !stream); bad != ALL_GOOD) {
+                if (!stream || on_own_stack(bad)) { errno = EFAULT; return -1; }
+                if (!locked) pthread_mutex_lock(&s->m);
+                tt_ws2::abort_conn_locked(s, fd);
+                if (!locked) pthread_mutex_unlock(&s->m);
+                errno = ECONNABORTED;
+                return -1;
+            }
+        }
+        ssize_t r = recvmsg_no_ww(fd, m, flags, !stream && !look, at_once);
+        if (r >= 0 || errno != EFAULT || look || (flags & MSG_OOB)) return r;   /* EFAULT: more came meanwhile, for more pages */
+    }
 }
 /* every receive into the program's buffers. locked: the caller holds s->m */
 static inline ssize_t recv_user(tt_sock *s, int fd, msghdr *m, int flags, bool at_once, bool locked)
 {
-    bool pre = s->type != SOCK_STREAM && !(flags & MSG_PEEK);
-    ssize_t r = recvmsg_no_ww(fd, m, flags, pre, at_once);
-    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && s->type == SOCK_STREAM && s->family != AF_UNIX && !(flags & (MSG_OOB | MSG_PEEK))) {
-        size_t seen = 0;
-        while ((r = recv_fault(s, fd, m, &seen, locked)) < 0 && errno == EINTR)
-            if ((r = recvmsg_no_ww(fd, m, flags, false, at_once)) >= 0 || errno != EFAULT) break;
+    if (flags & MSG_PEEK) at_once = false;   /* marks no page as written (sweep216 watch.*.recv.MSG_PEEK) */
+    if (__builtin_expect(iov_writable(m), 1)) {
+        ssize_t r = recvmsg_no_ww(fd, m, flags, s->type != SOCK_STREAM && !(flags & MSG_PEEK), at_once);
+        if (__builtin_expect(r >= 0 || errno != EFAULT, 1)) return r;
     }
-    return r;
+    return recv_bad_buffer(s, fd, m, flags, at_once, locked);
 }
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
@@ -476,10 +520,19 @@ static bool any_addr(const sockaddr *a, socklen_t n)
     return (a->sa_family == AF_INET && n >= (socklen_t)sizeof(sockaddr_in) && !((const sockaddr_in *)a)->sin_addr.s_addr) ||
         (a->sa_family == AF_INET6 && n >= (socklen_t)sizeof(sockaddr_in6) && IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)a)->sin6_addr));
 }
+static void swap_fd_locked(tt_sock *s, int nfd);
 /* (s->m held) the connection ends here, as Windows does it: a reset for the peer, WSAECONNABORTED for every later call */
 void tt_ws2::abort_conn_locked(tt_sock *s, int fd)
 {
     __atomic_store_n(&s->reset_err, ECONNABORTED, __ATOMIC_RELEASE);
+    int dead[2];
+    if (s->family == AF_UNIX && !socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, dead)) {
+        /* here the host resets the peer only when a socket is closed with unread data: one whose peer is gone takes its place */
+        close(dead[1]);
+        swap_fd_locked(s, dead[0]);
+        update_interest(s);
+        return;
+    }
     sockaddr none = {}; none.sa_family = AF_UNSPEC;
     (void)!connect(fd, &none, sizeof none);   /* sends the reset and drops the data */
     int e; socklen_t el = sizeof e;
@@ -1231,6 +1284,18 @@ void tt_ws2::ttl_default(int fd, int family)
     if (family == AF_INET) setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
     else if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &ttl, sizeof ttl);
 }
+/* s->m held: the socket goes on with nfd; calls in flight keep the old one until they end */
+static void swap_fd_locked(tt_sock *s, int nfd)
+{
+    int old = s->o->u.file.fd;
+    if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
+    ev_et_remove_locked(s, old);
+    __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
+    if (s->notify) notify_refd_locked(s, old, nfd);
+    abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
+    retire_fd_locked(s, old);
+}
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 bool tt_ws2::reuse_locked(tt_sock *s)
 {
@@ -1245,13 +1310,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
     ttl_default(nfd, s->family);
     rebind_connector(s, old, nfd);
-    if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; s->fd_swapped = true; defer_release(s->o); }
-    ev_et_remove_locked(s, old);
-    __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
-    __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
-    if (s->notify) notify_refd_locked(s, old, nfd);
-    abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
-    retire_fd_locked(s, old);
+    swap_fd_locked(s, nfd);
     s->rd_eof = s->eof_empty = s->dead = false; clear_connected_at(s);
     s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0;
     __atomic_store_n(&s->so_broadcast, false, __ATOMIC_RELAXED); __atomic_store_n(&s->connected_bcast, false, __ATOMIC_RELAXED);   /* the new fd has it off */
@@ -1491,6 +1550,7 @@ static int send_epipe_errno(tt_sock *s, int fd, int e)
 {
     if (e != EPIPE) return e;
     if (__atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED)) return ESHUTDOWN;
+    if (s->type == SOCK_STREAM && __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED) return ECONNABORTED;   /* abort_conn_locked (sweep216 badpage_*: own_send) */
     if (s->type == SOCK_STREAM && __atomic_load_n(&s->state, __ATOMIC_RELAXED) != ST_CONNECTED) {
         sockaddr_storage ss; socklen_t sl = sizeof ss;
         if (getpeername(fd, (sockaddr *)&ss, &sl)) return ENOTCONN;
@@ -2407,6 +2467,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (u == 1) errno = ECONNRESET;
             if (u) break;
         }
+        if (r < 0 && errno == EAGAIN && !may_wait(&m)) errno = EFAULT;
         if (r >= 0) {
             if (from && fromlen) addr_out(&ss, m.msg_namelen, from, fromlen);
             bool trunc = (m.msg_flags & MSG_TRUNC) != 0;
@@ -2528,6 +2589,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                         if (got >= total) break;
                         continue;
                     }
+                    if (r < 0 && errno == EAGAIN && !got && !may_wait(&m)) errno = EFAULT;
                     break;
                 }
                 if (got >= total || r == 0 || (r < 0 && errno != EAGAIN && got > 0)) {
@@ -2595,6 +2657,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 if (u == 1) errno = ECONNRESET;
                 if (u) break;
             }
+            if (r < 0 && errno == EAGAIN && !may_wait(&m)) errno = EFAULT;
             if (int pe = stream_eof_err_locked(s, r, errno)) { r = -1; errno = pe; }
             if (r >= 0) {
                 std::vector<afd_poll *> afd_done;
@@ -2629,6 +2692,12 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 return SOCKET_ERROR;
             }
         }
+    } else if (msghdr m = {}; m.msg_iov = iov_stk, m.msg_iovlen = n, !may_wait(&m)) {   /* behind another receive */
+        pthread_mutex_unlock(&s->m);
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000005u, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
     }
     sock_op *op = new_op(owner, ov, cb, cb_ex);
     op->kind = OP_RECV; op->flags = flags;
@@ -2676,6 +2745,10 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         if (was_conn && s->state != ST_CONNECTING) {
             if (s->afd_polls) afd_ready(s, 0, afd_done);
             update_interest(s);
+        }
+        if (!a && op->kind == OP_RECV) {
+            msghdr m = {}; m.msg_iov = op->iov_data(); m.msg_iovlen = op->iov_size();
+            if (!may_wait(&m)) { st = 0xC0000005u; a = 1; }
         }
         if (a == 2) { pthread_mutex_unlock(&s->m); if (!afd_done.empty()) afd_finish(afd_done); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         if (a == 1) {
@@ -3491,7 +3564,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
 static int64_t call_end(sref &r, DWORD ms)
 {
     if (ms && !r.until) r.until = mono_ns() + (int64_t)ms * 1000000LL;
-    return ms ? r.until : 0;
+    return ms && r.until != INT64_MAX ? r.until : 0;
 }
 bool tt_ws2::wait_fd(sref &r, short ev, DWORD ms, bool alertable)
 {
@@ -3563,6 +3636,11 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
             return -1;
         }
         at_once = false;
+        if (!may_wait(m)) {
+            if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
+            errno = EFAULT;
+            return -1;
+        }
         int64_t end = call_end(r, r.s->rcv_ms);
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
@@ -3600,6 +3678,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         if (n >= 0) break;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
+        if (!may_wait(m)) { errno = EFAULT; break; }
         if (!wait_fd(r, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
         at_once = false;
     }
@@ -3861,6 +3940,7 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     iovec v = { buf, n };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     /* a synchronous ReadFile/WriteFile is not alertable on Windows and always blocks even on non-blocking sockets */
+    if (!write) r.until = INT64_MAX;   /* SO_RCVTIMEO is Winsock's own (sweep216 filesock.tcp.ReadFile.plain_socket, x64; WriteFile is not recorded) */
     ssize_t k = write ? do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true) : do_recvmsg(r, &m, 0, false, true);
     if (k < 0) return no(!write ? recv_status(r.s, errno) : errno == EMSGSIZE ? 0xC0000206 : errno_status(errno));
     DWORD st = (m.msg_flags & MSG_TRUNC) && !stream ? S_BUFFER_OVERFLOW : 0;   /* the rest of the datagram is gone */

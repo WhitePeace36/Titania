@@ -513,7 +513,7 @@ struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
     tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */
-    int64_t until = 0;   /* when this call's SO_RCVTIMEO or SO_SNDTIMEO runs out: call_end */
+    int64_t until = 0;   /* when this call's SO_RCVTIMEO or SO_SNDTIMEO runs out: call_end (INT64_MAX: never) */
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
     ~sref() { if (pin) unpin(); }
