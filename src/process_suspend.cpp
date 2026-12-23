@@ -2366,10 +2366,18 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
-    if (!t || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && href->type == TT_OBJ_THREAD && tt_thread_obj_remote(href.get());
+    if ((!t && !remote) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (h != (HANDLE)(LONG_PTR)-2) {
         DWORD a = tt_handle_access(h);
         if (a && !(a & 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    if (remote) {   /* bug: ERROR_INVALID_HANDLE for a thread of another process */
+        extern bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out);
+        DWORD v;
+        if (!tt_rthread_boost(href.get(), 0, &v)) return FALSE;
+        *disabled = (BOOL)v;
+        return TRUE;
     }
     extern bool tt_thread_boost_get(const tt_thread *t);
     *disabled = tt_thread_boost_get(t) ? TRUE : FALSE;

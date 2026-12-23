@@ -14,12 +14,14 @@ struct tt_proc_page {
     uint32_t boost;                  /* bit 0: boost disabled; above: how often it was set (outdates the threads' own) */
     uint32_t page_prio, io_prio;
     uint32_t ws_flags;               /* QUOTA_LIMITS_HARDWS_* */
-    alignas(8) uint64_t ws;          /* working-set limits in 4 KiB pages, as Windows keeps them: minimum | maximum << 32 */
+    alignas(8) uint64_t ws;          /* working-set limits in 4 KiB pages: minimum | maximum << 32 */
     alignas(8) uint64_t throttle;    /* PROCESS_POWER_THROTTLING_STATE: ControlMask | StateMask << 32 */
+    uint32_t ws_low;                 /* and the bytes beyond the pages: minimum | maximum << 12 */
+    uint32_t bits;                   /* the process's: 32 or 64 */
 };
 static_assert(offsetof(struct tt_proc_page, version) == 8 && offsetof(struct tt_proc_page, ws) == 40 &&
-              offsetof(struct tt_proc_page, throttle) == 48 && sizeof(struct tt_proc_page) == 56, "one layout for 32 and 64 bits");
-constexpr uint32_t TT_PROC_PAGE_VERSION = 1;
+              offsetof(struct tt_proc_page, throttle) == 48 && offsetof(struct tt_proc_page, ws_low) == 56 && sizeof(struct tt_proc_page) == 64, "one layout for 32 and 64 bits");
+constexpr uint32_t TT_PROC_PAGE_VERSION = 2;
 extern tt_proc_page *tt_proc_page_ptr;                /* atomic, NULL until first used */
 [[gnu::noinline, gnu::cold]] tt_proc_page *tt_proc_page_make(void);
 static inline tt_proc_page *tt_proc_page_self(void)   /* never NULL */
@@ -31,4 +33,5 @@ static inline tt_proc_page *tt_proc_page_self(void)   /* never NULL */
 struct tt_object;
 tt_proc_page *tt_proc_page_of(struct tt_object *o, int pid);
 /* NtSet/NtQueryInformationProcess 1, 5, 18, 22, 33, 39 and 77 on a page (d: tt_process_info_serve); il: the caller's level */
+enum { TT_MT_BOOST = 103 };   /* tt_thread_op_by_id, beside TT_MT_*: a thread's priority boost; arg 0: *out = disabled, 2 | disabled: set */
 int32_t tt_proc_page_info(tt_proc_page *p, bool set, int cls, uint8_t *d, uint32_t il);

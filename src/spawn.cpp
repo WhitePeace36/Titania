@@ -24,6 +24,7 @@
 #include "console_session.h"
 #include "proclist.h"
 #include "remote_thread.h"
+#include "proc_page.h"
 #include "display.h"
 #include "fingerprint.h"
 #include "util/clock_sync.h"
@@ -76,6 +77,8 @@ tt_spawn_times *spawn_times(tt_spawn_shared *sh)
 
 tt_spawn_shared *tt_spawn_info;
 static size_t spawn_info_mapped;
+/* tt_spawn_shared.flags, 4 bits: which bit the child's priority class (Win32 value) is; 0: a parent that does not say */
+static constexpr int SPAWN_CLASS_SHIFT = 20;
 static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
 static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) start time: its identity with its pid */
 /* PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the process a child is created as if by (pseudo handle -1: us, *pid 0) */
@@ -1068,6 +1071,10 @@ void tt_spawn_child_init(void)
     if (((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) { munmap(m, (size_t)st.st_size); return; }
     tt_spawn_info = (tt_spawn_shared *)m;
     spawn_info_mapped = (size_t)st.st_size;
+    if (const uint32_t c = tt_spawn_info->flags >> SPAWN_CLASS_SHIFT & 15u; c && c != 5 /* NORMAL */) {   /* before anyone can ask for it */
+        uint8_t d[24] = {}; const uint32_t v = 1u << c; memcpy(d, &v, 4);
+        tt_proc_page_info(tt_proc_page_self(), true, 18, d, ~0u);
+    }
     if (tt_peb && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
 #if !TT_64
@@ -2357,6 +2364,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     sh->parent_pid = (uint32_t)getpid();
     if (opt.attr_ppid) { sh->attr_ppid = opt.attr_ppid; sh->flags |= TT_SPAWN_PARENT_ATTR; }
     if ((opt.new_group && !new_con_flag) || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
+    extern DWORD tt_spawn_priority_class(DWORD flags);
+    sh->flags |= (uint32_t)__builtin_ctz(tt_spawn_priority_class(opt.creation_flags)) << SPAWN_CLASS_SHIFT;
     if (child_no_console) sh->flags |= TT_SPAWN_NO_CONSOLE;   /* GUI child or DETACHED_PROCESS: no console */
     memcpy(sh->std_inherit, std_inherit, sizeof std_inherit);
     sh->flags |= TT_SPAWN_HAS_STD | (std_explicit ? TT_SPAWN_STD_EXPLICIT : 0u);
@@ -3118,6 +3127,13 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
     DWORD out, err = tt_hbroker_tthread(t->u.thread.proc->u.process.pid, tt_rthread_tid(t), set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, size, machine, &out, NULL, NULL, NULL);
     if (err) { tt_set_last_error(err == ERROR_NOT_SUPPORTED ? ERROR_INVALID_PARAMETER : rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
     return TRUE;
+}
+/* the priority boost of a thread of another process (TT_MT_BOOST: its process keeps it); false with the last error */
+bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out)
+{
+    const DWORD err = tt_hbroker_tthread(t->u.thread.proc->u.process.pid, tt_rthread_tid(t), TT_MT_BOOST, arg, NULL, 0, 0, out, NULL, NULL, NULL);
+    if (err) tt_set_last_error(err);
+    return !err;
 }
 struct pending_rt_op { pid_t pid; DWORD tid; bool resume; bool byid; };
 static pthread_mutex_t g_pending_rt_lock = PTHREAD_MUTEX_INITIALIZER;

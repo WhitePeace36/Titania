@@ -224,6 +224,14 @@ static DWORD decode_priority_class(DWORD c)
     if (c & 0x100u) return 0x100u;
     return 0;
 }
+/* the priority class of a new process of ours (CreateProcess's flags): without one IDLE and BELOW_NORMAL are inherited, else NORMAL */
+DWORD tt_spawn_priority_class(DWORD flags)
+{
+    extern bool tt_privilege_held(DWORD luid);
+    const DWORD c = decode_priority_class(flags), own = page_class(tt_proc_page_self());
+    if (!c) return own == 0x40 || own == 0x4000 ? own : 0x20;
+    return c == 0x100 && !tt_privilege_held(14) ? 0x80 : c;   /* (as SetPriorityClass) */
+}
 static void set_affinity(DWORD_PTR m)
 {
     extern const cpu_set_t *tt_startup_affinity(void);
@@ -314,8 +322,14 @@ static WINAPI int tt_GetThreadPriority(HANDLE h)
 static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    const bool remote = !t && href && href->type == TT_OBJ_THREAD && tt_thread_obj_remote(href.get());
+    if (!t && !remote) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (remote) {
+        extern bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out);
+        DWORD v;
+        return tt_rthread_boost(href.get(), 2u | (b != 0), &v);
+    }
     thread_boost_set(t, b != 0);
     return TRUE;
 }
@@ -1545,6 +1559,10 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
         err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
         break;
     case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
+    case TT_MT_BOOST:
+        if (arg & 2u) thread_boost_set(t, arg & 1u);
+        *out = tt_thread_boost_get(t);
+        break;
     case TT_MT_INFO:
         if (!info) { err = ERROR_INVALID_PARAMETER; break; }
         {
@@ -1792,7 +1810,9 @@ int32_t tt_proc_page_info(tt_proc_page *p, bool set, int cls, uint8_t *d, uint32
         auto flags_ok = [](uint32_t x) { return !(x & ~0xFu) && (x & 3) != 3 && (x & 0xC) != 0xC; };
         if (set) {
             if (!flags_ok(f) || m[0] > m[1]) return bad;
-            m[0] >>= 12; m[1] >>= 12;
+            if (p->bits == 32 && m[1] >= UINT32_MAX) return bad;
+            __atomic_store_n(&p->ws_low, (uint32_t)(m[0] & 0xFFF) | (uint32_t)(m[1] & 0xFFF) << 12, __ATOMIC_RELAXED);
+            m[0] >>= 12; m[1] >>= 12;   /* shortcut: limits from 16 TiB on become 16 TiB; wider fields when a program needs more */
             __atomic_store_n(&p->ws, (m[0] > UINT32_MAX ? UINT32_MAX : m[0]) | (m[1] > UINT32_MAX ? UINT32_MAX : m[1]) << 32, __ATOMIC_RELEASE);
             uint32_t keep = (f & 3 ? 0 : 3u) | (f & 0xC ? 0 : 0xCu), o = get(p->ws_flags);
             while (!__atomic_compare_exchange_n(&p->ws_flags, &o, (o & keep) | f, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
@@ -1800,7 +1820,8 @@ int32_t tt_proc_page_info(tt_proc_page *p, bool set, int cls, uint8_t *d, uint32
         }
         uint64_t w = __atomic_load_n(&p->ws, __ATOMIC_ACQUIRE); f = get(p->ws_flags);
         if ((uint32_t)w > w >> 32 || !flags_ok(f)) { w = 50 | 345ull << 32; f = 0x2 | 0x8; }   /* (someone else's nonsense) */
-        m[0] = (uint64_t)(uint32_t)w << 12; m[1] = (w >> 32) << 12;
+        const uint32_t low = get(p->ws_low);
+        m[0] = (uint64_t)(uint32_t)w << 12 | (low & 0xFFF); m[1] = (w >> 32) << 12 | (low >> 12 & 0xFFF);
         memcpy(d, m, 16); memcpy(d + 16, &f, 4);
         return 0;
     }

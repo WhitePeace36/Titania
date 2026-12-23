@@ -101,6 +101,11 @@ static int child(const char *what)
         while (!sh->quit) Sleep(1);
         return 7;
     }
+    if (!strcmp(what, "boost")) {   /* as recorded (sweep157 suspended_child): the class, and 1 for the boost of process and thread */
+        BOOL a = 9, b = 9;
+        GetProcessPriorityBoost(GetCurrentProcess(), &a); GetThreadPriorityBoost(GetCurrentThread(), &b);
+        return (int)(GetPriorityClass(GetCurrentProcess()) | (a == 1 && b == 1));
+    }
     if (!strncmp(what, "load:", 5)) {   /* the exports of these DLLs are not looked at here */
         char list[200]; snprintf(list, sizeof list, "%s", what + 5);
         sh->ready = 1;
@@ -394,6 +399,16 @@ static void test_quick(const char *program)
     CHECK(ResumeThread(pi.hThread) == 1);
     CHECK(wait_for(&sh->ready));
     check_settings(pi.hProcess, &by_child);
+    /* bug: the limits lost their low 12 bits; 5 GiB on a 32-bit process is an invalid parameter */
+    SIZE_T mn = 0, mx = 0; DWORD wf = 0;
+    CHECK(SetProcessWorkingSetSize(pi.hProcess, 1234567, 7654321) && GetProcessWorkingSetSizeEx(pi.hProcess, &mn, &mx, &wf) && mn == 1234567 && mx == 7654321);
+#ifdef _WIN64
+    BOOL wow = FALSE; CHECK(IsWow64Process(pi.hProcess, &wow));
+    const SIZE_T big = 5ull << 30;
+    SetLastError(0);
+    if (wow) CHECK(!SetProcessWorkingSetSize(pi.hProcess, 1234567, big + 5) && GetLastError() == ERROR_INVALID_PARAMETER && GetProcessWorkingSetSize(pi.hProcess, &mn, &mx) && mx == 7654321);
+    else CHECK(SetProcessWorkingSetSize(pi.hProcess, 1234567, big + 5) && GetProcessWorkingSetSize(pi.hProcess, &mn, &mx) && mn == 1234567 && mx == big + 5);
+#endif
     /* bug: a failed read of memory that is there but not to be read asked the child each time */
     static const DWORD prot[2] = { PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS };
     BYTE *a = VirtualAllocEx(pi.hProcess, NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), b[0x2000];
@@ -431,6 +446,31 @@ static void test_monitor(void)
     finish(&pi);
 }
 
+/* recorded on Windows 11 10.0.26100 (sweep157 child.suspended_child.*, x64 and x86): the class of the creation flags is there
+ * at once, none: IDLE and BELOW_NORMAL are inherited; bug: always NORMAL, and no thread of another process had a boost */
+static void test_creation_class(const char *program)
+{
+    static const DWORD cls[5] = { 0, IDLE_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS };
+    HANDLE me = GetCurrentProcess(); PROCESS_INFORMATION pi;
+    CHECK(SetPriorityClass(me, REALTIME_PRIORITY_CLASS));
+    const DWORD real = GetPriorityClass(me);   /* (HIGH without the privilege; the recorded one had it) */
+    CHECK(SetPriorityClass(me, HIGH_PRIORITY_CLASS));
+    if (start(program, "exit", CREATE_SUSPENDED, &pi)) { CHECK(GetPriorityClass(pi.hProcess) == NORMAL_PRIORITY_CLASS); ResumeThread(pi.hThread); finish(&pi); }
+    CHECK(SetPriorityClass(me, BELOW_NORMAL_PRIORITY_CLASS));
+    for (int i = 0; i < 5; i++) {
+        BOOL b1 = 9, b2 = 9, b3 = 9; DWORD code = 0;
+        if (!start(program, "boost", CREATE_SUSPENDED | cls[i], &pi)) continue;
+        CHECK(GetPriorityClass(pi.hProcess) == (i == 0 ? BELOW_NORMAL_PRIORITY_CLASS : i == 4 ? real : cls[i]));
+        CHECK(GetProcessPriorityBoost(pi.hProcess, &b1) && b1 == 0);
+        CHECK(SetProcessPriorityBoost(pi.hProcess, TRUE) && GetProcessPriorityBoost(pi.hProcess, &b2) && b2 == 1);
+        CHECK(SetPriorityClass(pi.hProcess, IDLE_PRIORITY_CLASS) && GetPriorityClass(pi.hProcess) == IDLE_PRIORITY_CLASS);
+        CHECK(GetThreadPriorityBoost(pi.hThread, &b3) && b3 == 1);
+        CHECK(ResumeThread(pi.hThread) == 1);
+        CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0x41);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    CHECK(SetPriorityClass(me, NORMAL_PRIORITY_CLASS));
+}
 /* the export directory of the DLL at b in p; 0: no DLL there yet */
 static ULONG_PTR export_dir(HANDLE p, ULONG_PTR b)
 {
@@ -555,6 +595,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "dlls")) test_dlls();
     else if (!strcmp(mode, "gen")) test_gen();
     else {
+        test_creation_class(prog);
         test_created_suspended(prog, !cross);
         test_starting(prog, !cross);
         test_all_suspended(prog, !cross);

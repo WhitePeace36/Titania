@@ -484,6 +484,7 @@ tt_proc_page *tt_proc_page_make(void)
             pg = (tt_proc_page *)p;
         } else { if (fd >= 0) close(fd); pg = &own; }
         pg->vm_gen = 1;   /* (0: a peer does not know it yet, kernel32_ext.cpp) */
+        pg->bits = TT_64 ? 64 : 32;
         pg->prio_class = 0x20; pg->base_prio = 8; pg->prio_gen = 1; pg->page_prio = 5; pg->io_prio = 2;
         pg->ws = 50 | 345ull << 32; pg->ws_flags = 0x2 | 0x8;   /* 200 KiB, 1380 KiB, both limits soft */
         pg->version = TT_PROC_PAGE_VERSION;
