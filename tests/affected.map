@@ -9584,3 +9584,9 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+src/clipboard.cpp              ^test_clipboard_1440\b
+src/oledrag.cpp                ^test_clipboard_1440\b
+src/oleclip.cpp                ^clipboard\b
+src/util/owned_calls.h         ^test_clipboard_1440\b
+src/util/exact_name.h          ^test_clipboard_1440\b
+tests/test_clipboard_1440.c    ^test_clipboard_1440\b
