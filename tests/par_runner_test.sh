@@ -75,14 +75,21 @@ ck "timed-out grandchild killed with process group" '[ -s "$D/gc" ] && [ -z "$(s
 sleep "30.00$$" & p=$!; for i in $(seq 100); do [ -z "$(sleeps)" ] || break; sleep 0.02; done
 ck "a grandchild that is left would be seen" '[ -n "$(sleeps)" ]'; kill $p; wait $p 2>/dev/null
 
-# 3b. A runner error (the template prefix holds a FIFO: copytree fails) and a job without a command are FAILs,
+# 3b. A runner error (the template prefix is not there: it cannot be copied) and a job without a command are FAILs,
 # never dropped from the counts; a .NAME.env beside a job is its environment
 Q3=$D/q3; W3=$D/w3; C3=$D/counts3; T3=$D/tpl
-mkdir -p "$Q3" "$W3" "$T3" && mkfifo "$T3/fifo"
+mkdir -p "$Q3" "$W3"
 printf '%s\0' "" "runner error" "OK" sh -c 'echo OK' >"$Q3/00001"
 printf '%s\0' "" "no command" "OK" >"$Q3/00002"
-out3=$(python3 -I tests/par_run.py --jobs 2 --queue "$Q3" --cwd "$D" --work "$W3" --counts "$C3" --template "$T3")
+out3=$(python3 -I tests/par_run.py --jobs 2 --queue "$Q3" --cwd "$D" --work "$W3" --counts "$C3" --template "$T3" 2>&1)
 ck "runner error and job without command counted 0 2" '[ "$(cat "$C3" 2>/dev/null)" = "0 2 0" ]' || { cat "$C3"; printf '%s\n' "$out3"; }
+mkdir -p "$T3/sub" "$D/q3b" && echo reg >"$T3/system.reg" && ln -s /nonexistent "$T3/sub/z:" && chmod 0750 "$T3/sub" && touch -d 2020-01-02 "$T3/system.reg"
+printf '%s\0' "" "its own copy" "COPY OK" sh -c 'cd "$TITANIA_PREFIX" && [ "$(cat system.reg; readlink sub/z:; stat -c %a sub; date -r system.reg +%F)" = "reg
+/nonexistent
+750
+2020-01-02" ] && echo more >>system.reg && mkdir gone && ln -s "$1" gone/x && chmod 0 gone && echo COPY OK' sh "$D/theirs" >"$D/q3b/00001"; echo theirs >"$D/theirs"; chmod 0400 "$D/theirs"
+out3b=$(python3 -I tests/par_run.py --jobs 2 --queue "$D/q3b" --cwd "$D" --work "$W3" --counts "$C3.b" --template "$T3" 2>&1)
+ck "a test has a copy of the template prefix, and nothing of it stays" '[ "$(cat "$C3.b") $(cat "$T3/system.reg") $(ls -A "$W3")$(stat -c %a "$D/theirs")" = "1 0 0 reg 400" ]' || { printf '%s\n' "$out3b"; ls -A "$W3"; }
 ck "runner error reported as FAIL" 'printf "%s\n" "$out3" | grep -q "FAIL  runner error (rc=par_run.py)"'
 Q4=$D/q4; C4=$D/counts4; mkdir -p "$Q4" "$D/w4"
 printf '%s\0' "" "queued env" "ENV OK" sh -c '[ "$QUEUED_VAR" = 1 ] && [ -z "${LATER_VAR-}" ] && echo ENV OK' >"$Q4/00001"
