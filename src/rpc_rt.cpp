@@ -715,14 +715,13 @@ bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         if (n == 0) continue;
         b[n] = 0;
         /* bug (found by the test): process ids are reused (a dead registrant's id may belong to another process
-         * now, always so in a new pid namespace): the registration counts only while its socket answers */
+         * now, always so in a new pid namespace): the registration counts only while its socket answers (EAGAIN: a
+         * process that hangs, its queue is full; bug: connect() waited for it for good) */
         sockaddr_un sa;
         if (!endpoint_addr(dir, endpoint_file(ps, b), &sa)) continue;
-        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (s < 0) continue;
-        int cr;
-        do { cr = connect(s, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
-        bool live = (cr == 0);
+        bool live = !connect(s, (sockaddr *)&sa, sizeof sa) || errno == EAGAIN;
         int why = errno;
         close(s);
         if (!live) { if (why == ECONNREFUSED || why == ENOENT) unlink(path.c_str()); continue; }

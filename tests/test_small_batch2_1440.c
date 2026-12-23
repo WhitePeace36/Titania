@@ -8,7 +8,7 @@
  *   gl       OpenGL into a D3DKMTCreateDCFromMemory bitmap whose memory another thread takes away
  * tests/small_batch2.sh holds the ones about the boot's services (`short` ends at once, `query` asks for a status,
  * `install` makes the auto-start service whose program is `serve`, `poll` a service that asks for a status all the time and
- * a task) and about a stopped process with the lock of the D3DKMT
+ * a task, `resolve` looks for the endpoint of a service that hangs) and about a stopped process with the lock of the D3DKMT
  * records (`kmt-held`). */
 #define COBJMACROS
 #include <winsock2.h>
@@ -918,6 +918,23 @@ static int poll_and_task(void)
     CHECK(!run_line(cmd), "schtasks /run");
     return fails != 0;
 }
+/* finds the Schedule service's RPC endpoint more often than the socket of a svchost.exe that hangs takes connections */
+static int resolve(void)
+{
+    static const RPC_CLIENT_INTERFACE atsvc = {
+        sizeof atsvc, { { 0x1ff70682, 0x0a51, 0x30e8, { 0x07, 0x6d, 0x74, 0x0b, 0xe8, 0xce, 0xe9, 0x8b } }, { 1, 0 } },
+        { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } } };
+    for (int i = 0; i < 80; i++) {
+        RPC_BINDING_HANDLE h = NULL;
+        RPC_STATUS st = RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:", &h);
+        if (!st) st = RpcEpResolveBinding(h, (RPC_IF_HANDLE)&atsvc);
+        CHECK(!st, "endpoint %d: %ld", i, st);
+        if (h) RpcBindingFree(&h);
+        printf("%d ", i); fflush(stdout);
+    }
+    puts("");
+    return fails != 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -937,6 +954,7 @@ int main(int argc, char **argv)
     }
     GetModuleFileNameW(NULL, self, MAX_PATH);
     if (only && !strcmp(only, "poll")) return poll_and_task();
+    if (only && !strcmp(only, "resolve")) return resolve();
     if (only && !strcmp(only, "install")) {
         WCHAR cmd[2 * MAX_PATH];
         SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);

@@ -5,6 +5,7 @@
 #    (nothing writes to the prefix for it later), else the host does, right before it starts them (bug: when the host died
 #    first, they waited for the next boot); tasksched/test-late-host (TITANIA_TEST_HOOKS) delays its first look by a second.
 # 2. Every svchost.exe ends before services.exe, its parent.
+#    The Schedule service's counts until its process has ended, not its socket, and one that hangs holds nothing up for good.
 #    Hosts started again change nothing in the prefix but the ids in their .pid files.
 # 3. A process stopped while it holds the lock of the D3DKMT records does not hold up the others,
 #    and their records go all the same.
@@ -17,6 +18,17 @@ S=$P/tasksched; M=$S/autostart-booted; D=$P/drive_c/sb2-served
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 hosts_end() { for l in "$P/services/services.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its host does not end"; done; }
+
+# runs the task Sb2 (2.5 s); K: the Schedule service's process
+task_host() {
+    "$T" "$P/drive_c/windows/system32/schtasks.exe" /run /tn Sb2 >"$P/r.txt" 2>&1 || { fail "schtasks /run: exit code $?"; cat "$P/r.txt"; }
+    K=
+    for f in /proc/[0-9]*; do
+        tr '\0' '\n' <"$f/environ" 2>/dev/null >"$P/e.txt"
+        grep -qx TITANIA_SERVICE=Schedule "$P/e.txt" && grep -qxF "TITANIA_PREFIX=$P" "$P/e.txt" && K=${f#/proc/}
+    done
+    [ "$K" ] || { fail "no Schedule host"; done_; }
+}
 
 done_() {
     hosts_end   # (they would write into the removed prefix)
@@ -104,4 +116,29 @@ flock -n "$S/engine.lock" true && fail "the Schedule service does not run"
 flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end"
 flock -n "$P/services/services.lock" true && fail "services.exe ends before the Schedule service, which has a task"
 flock -w 10 "$P/services/services.lock" true || fail "services.exe stays: a service starts the svchost.exe it waits for again"
+
+# the lock that says whether the Schedule service's process is there is looked at right when that process starts
+flock -s "$S/engine.lock" sleep 1 &
+"$T" $E resolve >"$P/v.txt" 2>&1 || { fail "the Schedule service does not start while something looks whether it runs: exit code $?"; cat "$P/v.txt"; }
+wait
+# the Schedule service takes a while to end after its socket is gone (tasksched/test-late-end, TITANIA_TEST_HOOKS: a second; stopped: longer)
+: >"$S/test-late-end"
+task_host
+A=$(grep -o "/[^ ]*/sched-$(stat -c %D "$P")-$(printf %x "$(stat -c %i "$P")")\$" /proc/net/unix | head -1)
+[ -S "$A" ] || fail "the Schedule service's socket is not found"
+while [ -S "$A" ]; do sleep 0.005; done
+kill -STOP "$K" || fail "the Schedule host ended too soon to be looked at"
+flock -w 2 "$P/services/services.lock" true && fail "services.exe ends before the Schedule service, whose socket is gone"
+kill -CONT "$K"
+flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end after its socket is gone"
+flock -w 10 "$P/services/services.lock" true || fail "services.exe stays after the Schedule service"
+rm "$S/test-late-end"
+# the Schedule service's svchost.exe hangs at the session's end: it answers no more, and services.exe asks whether it runs
+task_host
+kill -STOP "$K"
+timeout -k 2 10 "$T" $E resolve >"$P/v.txt" 2>&1 || { fail "the RPC endpoint of a service that hangs: exit code $?"; cat "$P/v.txt"; }
+flock -w 20 "$P/services/services.lock" true || fail "services.exe stays: it waits for the answer of a Schedule host that hangs"
+flock -n "$S/engine.lock" true && fail "the stopped Schedule host has ended"
+kill -CONT "$K"
+flock -w 20 "$S/engine.lock" true || fail "the Schedule host does not end after it went on"
 done_

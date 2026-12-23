@@ -2378,6 +2378,7 @@ struct failure_watch {
 };
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
+extern bool tt_sched_process_there(void) __attribute__((weak));
 /* Once no installed service runs any more: waits for the svchost.exe children, the Schedule service's too, 10 s at most (one
  * can hang, and a long task does not hold the session open). False: a program of the session came. Bug: each counted its own three
  * seconds, so services.exe could end before a child that was held up or still started the boot's services */
@@ -2385,7 +2386,7 @@ static bool hosts_ended(void)
 {
     const uint64_t end = now_ms() + 10000;
     for (int gone = 0;;) {
-        bool runs = sched_running();
+        bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends) */
         for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
         gone = runs && now_ms() < end ? 0 : gone + 1;
         if (tt_services_session_alive()) return false;

@@ -9448,6 +9448,7 @@ src/shlwapi_reg.cpp           ^test_reg_lists_1440\b
 tests/test_reg_lists_1440.c   ^test_reg_lists_1440\b
 # test_small_batch2_1440 (and tests/small_batch2.sh: the boot's auto-start services); --check-exports also checks the table gen/sort_peek_table.py sorts
 src/services.cpp               ^test_small_batch2_1440\b
+src/rpc_rt.cpp                 ^test_small_batch2_1440\b
 src/orpc_types.cpp             ^test_small_batch2_1440\b
 src/taskschd*.cpp              ^test_small_batch2_1440\b
 src/taskschd.h                 ^test_small_batch2_1440\b

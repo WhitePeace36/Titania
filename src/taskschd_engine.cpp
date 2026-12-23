@@ -71,6 +71,11 @@ bool engine_addr(sockaddr_un *a, socklen_t *len)
 }
 /* held (flock) by the prefix's scheduler while it runs: one per prefix, and a cheap "is it there" for process start */
 std::string engine_lock_path(void) { return state_dir(nullptr) + "/engine.lock"; }
+bool test_hook(const char *file)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    return h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/" + file).c_str(), F_OK);
+}
 int engine_connect(void)
 {
     sockaddr_un a; socklen_t l;
@@ -82,7 +87,16 @@ int engine_connect(void)
     if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
     return fd;
 }
-bool engine_running(void) { int fd = engine_connect(); if (fd < 0) return false; close(fd); return true; }
+/* does it serve? Never waits (bug: connect() waits for good once the queue of a scheduler that hangs is full) */
+bool engine_running(void)
+{
+    sockaddr_un a; socklen_t l;
+    int fd = engine_addr(&a, &l) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) : -1;
+    if (fd < 0) return false;
+    bool runs = !connect(fd, (sockaddr *)&a, l) ? tt_hb_peer_ok(fd) : errno == EAGAIN;   /* (EAGAIN: the queue is full) */
+    close(fd);
+    return runs;
+}
 int64_t mono_ms(void)
 {
     struct timespec ts;
@@ -124,6 +138,17 @@ constexpr const char *PROTO_TAG = "tts2";
 } // namespace
 
 bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
+/* is the scheduler's process there, from before it serves until it has ended? Never waits, whatever it does */
+bool tt_sched_process_there(void)
+{
+    char b[4200];
+    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
+    int fd = open(b, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
+    close(fd);
+    return held;
+}
 bool tt_sched_ensure_rpc(void)                             /* rpc_rt.cpp: demand-start Schedule on RPC lookup */
 {
     if (tt_service_name && !strcasecmp(tt_service_name, "Schedule")) return false;
@@ -1841,6 +1866,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     close(listen_fd);
     listen_fd = -1;
     { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }   /* (still ours: the engine lock is held until exit) */
+    if (test_hook("test-late-end")) sleep(1);
     sched_rpc_stop();
     TT_TRACE("Schedule: stopped\n");
     set_status(1 /* STOPPED */, 0);
@@ -1885,7 +1911,7 @@ int tt_svchost_main(void)
          * later program, or to none. A host that a service started looks for a program itself */
         bool asked = getenv("TITANIA_BOOT_SERVICES");
         unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
-        if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/test-late-host").c_str(), F_OK)) sleep(1);
+        if (test_hook("test-late-host")) sleep(1);
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
             if (!booted && (asked || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
@@ -1901,7 +1927,12 @@ int tt_svchost_main(void)
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
     /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
     int lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB)) return 1;
+    if (lk < 0) return 1;
+    /* (again for 2 s: tt_sched_process_there holds it for a moment, an earlier scheduler until it has ended; bug: no start) */
+    for (int64_t end = mono_ms() + 2000; flock(lk, LOCK_EX | LOCK_NB);) {
+        if ((errno != EWOULDBLOCK && errno != EINTR) || mono_ms() >= end) return 1;
+        usleep(2000);
+    }
     sockaddr_un a; socklen_t l;
     if (!engine_addr(&a, &l)) { tt_log("Schedule: no private runtime directory: the Task Scheduler cannot run\n"); return 1; }
     unlink(a.sun_path);
@@ -1934,13 +1965,7 @@ void tt_sched_process_start(void)
     char b[4200];
     snprintf(b, sizeof b, "%s/tasksched/armed", tt_prefix);
     if (access(b, F_OK)) return;
-    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
-    int fd = open(b, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
-        close(fd);
-        if (held) return;
-    }
+    if (tt_sched_process_there()) return;
     tt_service_demand_start("Schedule", { "logon" }, engine_running, false);
 }
 
