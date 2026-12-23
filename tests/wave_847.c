@@ -516,13 +516,15 @@ static LONG CALLBACK guard_veh(PEXCEPTION_POINTERS ep)
 
 typedef struct {
     volatile DWORD *page;
-    volatile LONG *done;
+    volatile LONG *done, *suspended;
 } fault_worker_arg;
 
 static DWORD WINAPI fault_worker_thread(LPVOID p)
 {
     fault_worker_arg *a = (fault_worker_arg *)p;
     for (int i = 0; i < 400; i++) {
+        /* the second half races with a caller that suspends: nothing else keeps this thread from ending before the first one */
+        for (int w = 0; i == 200 && w < 10000 && !InterlockedCompareExchange(a->suspended, 0, 0); w++) Sleep(1);
         DWORD old = 0;
         VirtualProtect((LPVOID)a->page, 4096, PAGE_READWRITE | PAGE_GUARD, &old);
         DWORD v = *a->page;
@@ -544,8 +546,8 @@ static void test_fault_handler_suspend_race(void)
     PVOID veh = AddVectoredExceptionHandler(1, guard_veh);
     CHECK(veh != NULL);
 
-    volatile LONG done = 0;
-    fault_worker_arg arg = { page, &done };
+    volatile LONG done = 0, suspended = 0;
+    fault_worker_arg arg = { page, &done, &suspended };
     HANDLE th = CreateThread(NULL, 0, fault_worker_thread, &arg, 0, NULL);
     CHECK(th != NULL);
 
@@ -559,6 +561,7 @@ static void test_fault_handler_suspend_race(void)
             GetThreadContext(th, &ctx);
             ResumeThread(th);
             susp_ok++;
+            InterlockedExchange(&suspended, 1);
             if ((susp_ok & 7) == 7) Sleep(1);
         }
         SwitchToThread();

@@ -705,8 +705,8 @@ run "audit_vm_seh file size limit (RLIMIT_FSIZE, SIGXFSZ: WriteFile, NtWriteFile
 run "audit_vm_seh without fallocate (a file that other threads and processes grow while a section grows it)" "AUDIT_VM_SEH OK" python3 -I ../../tests/no_fallocate.py env TITANIA_STRICT=1 ../titania audit_vm_seh.exe grow
 _other=$([ "$B" = build32 ] && echo build || echo build32); _lw="Z:$PWD/$_other/tests/lockwait.exe"
 [ -e "$_other/tests/lockwait.exe" ] || { _lw=; skip "lockwait across architectures" "build the other architecture's test-bins"; }
-run "lockwait (LockFileEx while another process holds the range: no polling, woken by its unlock, close, exit and kill, 32- and 64-bit; cancel, close and thread end leave no lock)" "LOCKWAIT OK" env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe ${_lw:+"$_lw"}
-run "lockwait where the kernel does not wait for locks (F_OFD_SETLKW fails with ENOLCK: a look every 5 ms, cancel, close and thread end as ever)" "LOCKWAIT OK" python3 -I ../../tests/no_lock_wait.py env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe poll
+run_serial "lockwait (LockFileEx while another process holds the range: no polling, woken by its unlock, close, exit and kill, 32- and 64-bit; cancel, close and thread end leave no lock)" "LOCKWAIT OK" env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe ${_lw:+"$_lw"}
+run_serial "lockwait where the kernel does not wait for locks (F_OFD_SETLKW fails with ENOLCK: a look every 5 ms, cancel, close and thread end as ever)" "LOCKWAIT OK" python3 -I ../../tests/no_lock_wait.py env TITANIA_STRICT=1 TT_LOCK_UID="$(id -u)" ../titania lockwait.exe poll
 run "hostsignals (xdg-open and curl started by Titania have the default SIGPIPE and SIGXFSZ)" "HOSTSIGNALS OK" sh ../../tests/hostsignals.sh "$PWD/$B"
 run "crypt_bigfile (WinVerifyTrust, IsCatalogFile, CryptSIPRetrieveSubjectGuid, CalcHashFromFileHandle, CryptQueryObject on a 2 GiB sparse PE; SIP Put appends then patches, Remove in place)" "CRYPT_BIGFILE OK" env TITANIA_STRICT=1 ../titania crypt_bigfile.exe
 run "esent (committed rows persist across JetTerm/reload, saves leave no temp files beside the database, SDK JET_err values)" "ESENT OK" env TITANIA_STRICT=1 ../titania esent.exe
@@ -1024,14 +1024,15 @@ run "audio: no PipeWire server -> null endpoint" "null endpoint" \
     env PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe
 # a server that accepts the connection and never answers (bug: 4 s stall in the first MMDevAPI call, then
 # success with no devices and no log line): the null endpoint, at most ~2 s later than without a server
-HUNG=$(mktemp -d)
-python3 -I -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16); time.sleep(600)' "$HUNG/sock" & HUNGP=$!
+# (started and ended by the test itself, once it listens: a signal right after the fork can be lost, and the wait for it took 600 s)
 run "audio: a PipeWire server that never answers -> null endpoint within the 2 s deadline" "HUNG SERVER OK" sh -c '
+    d=$(mktemp -d) || exit 1; python3 -I -c "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16); time.sleep(600)" "$d/sock" & p=$!
+    i=0; until [ -S "$d/sock" ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done
     t0=$(date +%s%N); TITANIA_AUDIO=null ../titania audio.exe >/dev/null 2>&1; t1=$(date +%s%N)
-    out=$(PIPEWIRE_REMOTE="$1" ../titania audio.exe 2>&1); t2=$(date +%s%N)
+    out=$(PIPEWIRE_REMOTE="$d/sock" ../titania audio.exe 2>&1); t2=$(date +%s%N)
+    kill $p; wait $p 2>/dev/null; rm -rf "$d"
     extra=$(( (t2 - t1 - (t1 - t0)) / 1000000 )); printf "%s\n" "$out" | grep "audio:"; echo "the hung server cost $extra ms"
-    case "$out" in *"does not answer; using the null endpoint"*"AUDIO OK"*) [ $extra -lt 3500 ] && echo "HUNG SERVER OK" ;; esac' sh "$HUNG/sock"
-kill $HUNGP 2>/dev/null; wait $HUNGP 2>/dev/null; rm -rf "$HUNG"
+    case "$out" in *"does not answer; using the null endpoint"*"AUDIO OK"*) [ $extra -lt 3500 ] && echo "HUNG SERVER OK" ;; esac'
 run "audio: TITANIA_AUDIO=null -> null endpoint without connecting" "AUDIO OK" env TITANIA_AUDIO=null PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe
 run_serial "audio quantum pacing (q=1024/512/768/2048/256, 48k/44.1k, low-latency, exclusive, immediate drain, zero underruns)" "AUDIO QUANTUM OK" \
     env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=1024 PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe quantum

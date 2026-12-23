@@ -849,7 +849,7 @@ static void test_etw(void)
     CHECK(TraceQueryInformation(1, TraceGuidQueryList, &v, sizeof v, &n) == ERROR_NOT_SUPPORTED);
     /* WPP: no logger handle is ever enabled */
     CHECK(TraceMessage(1, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
-    CHECK(GetTraceLoggerHandle(NULL) == (TRACEHANDLE)INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(GetTraceLoggerHandle(NULL) == (TRACEHANDLE)(LONG_PTR)INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
 /* ---- file and kernel-object security, effective rights, account domains, hardware profile, shutdown */

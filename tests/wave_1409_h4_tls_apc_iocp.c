@@ -185,16 +185,20 @@ struct res_target_ctx { HANDLE ready_ev; HANDLE go_ev; };
 static DWORD WINAPI reserve_target_no_alert(void *p)
 {
     struct res_target_ctx *c = (struct res_target_ctx *)p;
+    HANDLE go = c->go_ev; /* before ready_ev: the caller reuses the structure from then on */
     SetEvent(c->ready_ev);
-    WaitForSingleObject(c->go_ev, 5000); /* non-alertable wait: queued APC stays undelivered on exit */
+    Sleep(1);
+    WaitForSingleObject(go, 5000); /* non-alertable wait: queued APC stays undelivered on exit */
     return 0;
 }
 
 static DWORD WINAPI reserve_target_alert(void *p)
 {
     struct res_target_ctx *c = (struct res_target_ctx *)p;
+    HANDLE go = c->go_ev;
     SetEvent(c->ready_ev);
-    WaitForSingleObject(c->go_ev, 5000);
+    Sleep(1);
+    WaitForSingleObject(go, 5000);
     SleepEx(1000, TRUE); /* alertable wait: delivers queued APC */
     return 0;
 }
