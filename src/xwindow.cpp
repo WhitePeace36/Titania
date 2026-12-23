@@ -1992,6 +1992,14 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
         tt_wl_unlock();
         return n;
     }
+    if (x == -10) {   /* the surface for swapchains on an embedded child of top: 0 none, 1 there, 2 above the one of the GDI frames */
+        tt_window *tw = tt_window_get(top);
+        int n = 0;
+        tt_wl_lock();
+        for (embed *e : embeds) if (e->top == top && e->over) n = tt_wl_embed_stale(e->surf, tw) || tt_wl_embed_stale(e->over, tw, e->surf) ? 1 : 2;
+        tt_wl_unlock();
+        return n;
+    }
     tt_wl_lock();
     for (embed *e : embeds) {
         if (e->dead || e->top != top) continue;

@@ -381,10 +381,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         /* a child asks its parent first, except over a sizing border */
         short hit = (short)LOWORD_(lp);
         if (w && (tt_is_child(w)) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */)
-            && send_message(w->parent, WM_SETCURSOR, wp, lp)) {   /* (no time limit, as Windows; not sent when the parent is gone) */
-            if (!tt_window_get(w->parent)) tt_xembed_cursor(-1);
-            return TRUE;
-        }
+            && send_message(w->parent, WM_SETCURSOR, wp, lp)) return TRUE;   /* (also in another process: no time limit, as Windows) */
         UINT id = 32512;   /* IDC_ARROW */
         switch (hit) {
         case -2: {   /* HTERROR: a press beeps */

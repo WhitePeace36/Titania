@@ -53,7 +53,6 @@ struct client {
     bool sent;                   /* a frame with something in it is on screen */
     bool layers_on; pixman_region32_t layers;   /* E itself does not show, only these parts (ARGB buffers) */
     tt_xp_msg geom; bool geom_sent;
-    int cursor;                  /* the shape sent last (-1: none since the pointer came) */
     int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
     std::deque<tt_xp_msg> backlog;   /* messages that must not be lost and did not go out yet (send_locked) */
     /* windows of ours under E with children of other processes composed by the host (topic 107): their
@@ -220,7 +219,6 @@ void *reader(void *arg)
             break;
         case XE_LEAVE:
             { tt::ScopedLock l(clients_lock); if (pointer_in == c) pointer_in = NULL; }
-            { tt::ScopedLock l(c->lock); c->cursor = -1; }
             tt_user_xembed_input(c->e, &m);
             break;
         case XE_KILLFOCUS:
@@ -280,7 +278,7 @@ client *open_client(HWND e, HWND parent)
     /* shortcut: not asked again when a window above parent gets another parent */
     c->bitmap_there = tt_xwin_owner(bitmap_window(parent, &c->parent_none), NULL) == pid;
     pixman_region32_init(&c->layers);
-    c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1; c->cursor = -1;
+    c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1;
     tt_xwin_info pi;
     c->parent_shown = !tt_xwin_query(parent, &pi) || pi.visible;   /* until the first XE_PARENT */
     pthread_mutex_init(&c->lock, NULL);
@@ -490,9 +488,12 @@ void tt_xembed_cursor(int idc)
     client *c;
     { tt::ScopedLock l(clients_lock); c = pointer_in; }
     if (!c) return;
-    { tt::ScopedLock l(c->lock); if (c->cursor == idc) return; c->cursor = idc; }   /* WM_SETCURSOR sets it on every move */
-    if (idc < 0) return;   /* the parent's process shows one of its own: the next of ours is sent again */
-    say(c, XE_CURSOR, (uint32_t)idc);
+    /* sent every time: the parent's process may show one of its own meanwhile, and it drops equal shapes (bug: ours were
+     * dropped here). While it does not read, only the last one waits: they must not fill the backlog, which ends the channel */
+    tt_xp_msg m = {}; m.op = XE_CURSOR; m.id = (uint32_t)idc;
+    tt::ScopedLock l(c->lock);
+    if (!flush_backlog(c) && !c->backlog.empty() && c->backlog.back().op == XE_CURSOR) c->backlog.back() = m;
+    else send_locked(c, m, true);
 }
 void tt_xembed_focus(HWND e, HWND focus, bool on)
 {

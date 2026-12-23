@@ -221,7 +221,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
 bool tt_xembed_origin(HWND parent, POINT *origin);
 int tt_xembed_parent_shown(HWND e);        /* E's parent is on screen, as its process said last (XE_PARENT): 1, 0; -1: E is not embedded */
 pid_t tt_xembed_host(HWND e);              /* the process of an embedded E's parent, 0: E is not embedded */
-void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours; -1: P's process showed one of its own */
+void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours */
 void tt_xembed_focus(HWND e, HWND focus, bool on);   /* focus: the window under E that has it */
 void tt_xembed_capture(HWND e, bool on);
 bool tt_xembed_pointer_inside(void);
@@ -274,7 +274,7 @@ bool tt_xembed_cursor_taken(void);         /* P's process sets a cursor of its o
 HWND tt_xembed_activate(HWND top, bool active);
 enum { XEMBED_MAX_PEER = 64, XEMBED_MAX = 256 };   /* live embedded children per process / in all */
 /* test hook: the pixel E's process last committed at a point of P's toplevel surface, through the
- * embed (-1: none there); [1] frames committed on embeds of top, [2] shm/dmabuf frames */
+ * embed (-1: none there; x -10: the surface of a swapchain on a child of top: 0 none, 1 there, 2 above its GDI frames); [1] frames committed on embeds of top, [2] shm/dmabuf frames */
 int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4]);
 /* test hook (the child's side): an embed channel for child into parent that sends what a crafted
  * process would (what: 1-4 an XP_BUFFER with a memfd the compositor cannot map writable: write-sealed,

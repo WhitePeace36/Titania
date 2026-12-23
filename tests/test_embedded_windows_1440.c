@@ -78,7 +78,7 @@ static int kid(HWND p, HANDLE ready)
 
 /* ---- the host's side */
 static HWND top, par;
-static BOOL hand;
+static int hand;            /* P's answer to WM_SETCURSOR for its child: 1 its hand and TRUE, 2 its arrow, but DefWindowProc answers (FALSE) */
 static int asked, activated;
 static HWND active_for;
 static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -87,7 +87,8 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_SETCURSOR:
         if ((HWND)wp == h) break;
         asked++;
-        if (hand) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND)); return TRUE; }
+        if (hand == 2) SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+        if (hand == 1) { SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND)); return TRUE; }
         break;
     case WM_MOUSEACTIVATE: activated++; active_for = (HWND)wp; return MA_NOACTIVATE;
     }
@@ -155,7 +156,7 @@ static void test_place(void)
     end(pi, e);
 }
 static long long shape(void) { return xembed(NULL, -1, 0, NULL); }
-static void over_child(int by, BOOL answer, long long want, const char *what)
+static void over_child(int by, int answer, long long want, const char *what)
 {
     POINT p = { 60 + by, 60 };
     hand = answer; asked = 0;
@@ -176,6 +177,13 @@ static void test_ask(void)
     over_child(1, FALSE, 32513, "P leaves it to the child (I-beam)");
     over_child(2, TRUE, 32649, "P sets the hand again");      /* (P's process: its last cursor is not what shows) */
     over_child(3, FALSE, 32513, "the child's I-beam again");  /* (E's process: likewise) */
+    over_child(4, 2, 32513, "P sets the arrow and answers FALSE");
+    over_child(5, 2, 32513, "P sets the arrow and answers FALSE, second move");
+    for (int i = 6; i < 8; i++) {
+        SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+        CHECK(shape() == 32512, "cursor %lld, want the arrow P set on its own", shape());
+        over_child(i, FALSE, 32513, i == 6 ? "P set the arrow on its own" : "P set the arrow on its own, second time");
+    }
     POINT p = { 250, 150 };
     ClientToScreen(par, &p); SetCursorPos(p.x, p.y);
     UNTIL(shape() == 32512);
@@ -231,22 +239,28 @@ static void colour(DWORD want, const char *what)   /* in a frame that was commit
     CHECK(c == want && out[1] > frames, "%s: %06llx, want %06lx, %llu GDI frames, %llu before", what, c, want, out[1], frames);
     frames = out[1];
 }
+static long long second(void) { return xembed(top, -10, 0, (unsigned long long[4]){ 0 }); }   /* a swapchain's surface: 0 none, 1 there, 2 above the GDI frames' */
 static void test_both(void)
 {
     PROCESS_INFORMATION pi = start();
     HWND e = child(NULL);
     SendMessageW(e, M_FILL, RGB(0x11, 0x22, 0x33), 0);
     colour(0x112233, "before the swapchain");
+    CHECK(second() == 0, "a second surface without a swapchain: %lld", second());
     CHECK(SendMessageW(e, M_SWAPCHAIN, 1, 0), "no connection for a swapchain");
+    CHECK(second() == 2, "the swapchain's surface: %lld, want 2", second());
     SendMessageW(e, M_FILL, RGB(0x44, 0x55, 0x66), 0);
     colour(0x445566, "drawn while there is a swapchain");
     SetWindowPos(par, NULL, 40, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);   /* both go along */
     CHECK(xembed(top, -3, 0, NULL) == 0, "a surface of the child is not where it belongs");
     ShowWindow(par, SW_HIDE); ShowWindow(par, SW_SHOW);
     colour(0x445566, "hidden and shown again");
+    CHECK(second() == 2, "the swapchain's surface after both came back: %lld, want 2", second());
     SendMessageW(e, M_SWAPCHAIN, 0, 0);
     SendMessageW(e, M_FILL, RGB(0x77, 0x88, 0x99), 0);
     colour(0x778899, "after the swapchain");
+    UNTIL(second() == 0);
+    CHECK(second() == 0, "the swapchain's surface stays without a swapchain: %lld", second());
     end(pi, e);
 }
 
