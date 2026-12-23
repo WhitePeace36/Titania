@@ -43,7 +43,6 @@ CLI_API(advapi32, RegQueryValueExW, LONG, (HANDLE, const WCHAR *, DWORD *, DWORD
 CLI_API(advapi32, RegSetValueExW, LONG, (HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD))
 CLI_API(advapi32, RegDeleteValueW, LONG, (HANDLE, const WCHAR *))
 CLI_API(advapi32, RegDeleteTreeW, LONG, (HANDLE, const WCHAR *))
-CLI_API(advapi32, RegDeleteKeyExW, LONG, (HANDLE, const WCHAR *, DWORD, DWORD))
 CLI_API(advapi32, RegEnumKeyExW, LONG, (HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *))
 CLI_API(advapi32, RegEnumValueW, LONG, (HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *))
 CLI_API(user32, MessageBoxW, int, (HANDLE, const WCHAR *, const WCHAR *, UINT))

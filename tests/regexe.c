@@ -2,6 +2,7 @@
  * codes (the outputs as Windows' reg.exe prints them; Wine's programs/reg tests, which run on Windows, agree).
  * winetricks runs "reg add ... /f"; before, there was no reg.exe. */
 #include "cli_run.h"
+#include <sddl.h>
 
 #define KEY "Software\\TitaniaRegTest"
 #define REG "C:\\windows\\system32\\reg.exe "
@@ -21,29 +22,59 @@ static DWORD get(const char *sub, const char *name, void *buf, DWORD *size, REGS
     return r ? 0xFFFF : t;
 }
 
+/* deletes path (or imports a file that does) with the view; its exit code */
+static int delete_in_view(int import, const char *full, const char *path, int view, const char *file)
+{
+    char a[512], text[512];
+    if (import) {
+        snprintf(text, sizeof text, "REGEDIT4\r\n\r\n[-%s\\%s]\r\n", full, path);
+        write_file(file, text, strlen(text));
+        snprintf(a, sizeof a, "import \"%s\" /reg:%d", file, view);
+    } else snprintf(a, sizeof a, "delete \"%s\\%s\" /f /reg:%d", full, path, view);
+    printf("%s\n", a);
+    return reg(a);
+}
+/* what cannot be deleted is not emptied: the user's hive refuses, a hive loaded from a file is let go and its file stays whole */
+static void hives(const char *file)
+{
+    char user[200], hive[MAX_PATH], b[16], *sid = NULL; DWORD n = sizeof user, d; HANDLE t; HKEY k; BOOLEAN was;
+    BOOLEAN (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "RtlAdjustPrivilege");
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) && GetTokenInformation(t, TokenUser, user, n, &n) && ConvertSidToStringSidA(((TOKEN_USER *)user)->User.Sid, &sid)); CloseHandle(t);
+    priv(17, TRUE, FALSE, &was); priv(18, TRUE, FALSE, &was);   /* SeBackup, SeRestore */
+    GetTempPathA(sizeof hive - 16, hive); strcat(hive, "regviews.dat"); DeleteFileA(hive);
+    CHECK(reg("add HKCU\\" KEY "\\sub /v V /d whole /f") == 0);
+    CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, KEY, 0, KEY_READ, &k) && !RegSaveKeyA(k, hive, NULL)); RegCloseKey(k);
+#define WHOLE(root, sub) (n = sizeof b, !RegGetValueA(root, sub, "V", RRF_RT_REG_SZ, NULL, b, &n) && !strcmp(b, "whole"))
+    for (int import = 0; import < 2; import++) for (int view = 32; view <= 64; view += 32) {
+        CHECK(delete_in_view(import, "HKEY_USERS", sid, view, file) == !import);
+        CHECK(WHOLE(HKEY_CURRENT_USER, KEY "\\sub"));
+        for (int i = 0; i < 2; i++) {
+            const HKEY root = i ? HKEY_USERS : HKEY_LOCAL_MACHINE;
+            CHECK(!(d = RegLoadKeyA(root, "TitaniaHive", hive))); CHECK(WHOLE(root, "TitaniaHive\\sub"));
+            delete_in_view(import, i ? "HKEY_USERS" : "HKEY_LOCAL_MACHINE", "TitaniaHive", view, file); RegUnLoadKeyA(root, "TitaniaHive");
+            CHECK(!RegLoadKeyA(root, "TitaniaHive", hive)); CHECK(WHOLE(root, "TitaniaHive\\sub")); CHECK(!RegUnLoadKeyA(root, "TitaniaHive"));
+        }
+    }
+    DeleteFileA(hive); LocalFree(sid);
+}
 /* a key directly below a root, in one view: the other view's key of that name stays (its own prefix: HKLM\Software) */
 static int views(void)
 {
-    static const char *const keys[] = { "HKCR\\Media Type", "HKCR\\CLSID", "HKLM\\Software" }, *const full[] = { "HKEY_CLASSES_ROOT\\Media Type", "HKEY_CLASSES_ROOT\\CLSID", "HKEY_LOCAL_MACHINE\\Software" };
+    static const char *const root[] = { "HKEY_CLASSES_ROOT", "HKEY_CLASSES_ROOT", "HKEY_LOCAL_MACHINE" }, *const key[] = { "Media Type", "CLSID", "Software" };
     char a[512], file[MAX_PATH], text[512];
     GetTempPathA(sizeof file - 16, file); strcat(file, "regviews.reg");
+    hives(file);
     for (int import = 0; import < 2; import++) for (int i = 0; i < 3; i++) for (int v = 0; v < 2; v++) {
         const int gone = v ? 64 : 32, kept = v ? 32 : 64;
-        if (i == 2 && v) continue;   /* the 64-bit Software holds the 32-bit one */
         for (int w = 32; w <= 64; w += 32) {
-            snprintf(a, sizeof a, "add \"%s\\TitaniaView\\sub\" /v V /d %d /f /reg:%d", keys[i], w, w);
+            snprintf(a, sizeof a, "add \"%s\\%s\\TitaniaView\\sub\" /v V /d %d /f /reg:%d", root[i], key[i], w, w);
             CHECK(reg(a) == 0);
         }
-        if (import) {
-            snprintf(text, sizeof text, "REGEDIT4\r\n\r\n[-%s]\r\n", full[i]);
-            write_file(file, text, strlen(text));
-            snprintf(a, sizeof a, "import \"%s\" /reg:%d", file, gone);
-        } else snprintf(a, sizeof a, "delete \"%s\" /f /reg:%d", keys[i], gone);
-        printf("%s\n", a);
-        CHECK(reg(a) == 0);
-        snprintf(a, sizeof a, "query \"%s\\TitaniaView\" /reg:%d", keys[i], gone);
+        CHECK(delete_in_view(import, root[i], key[i], gone, file) == 0);
+        snprintf(a, sizeof a, "query \"%s\\%s\\TitaniaView\" /reg:%d", root[i], key[i], gone);
         CHECK(reg(a) == 1);
-        snprintf(a, sizeof a, "query \"%s\\TitaniaView\\sub\" /v V /reg:%d", keys[i], kept);
+        if (i == 2 && v) { CHECK(reg("query HKLM\\System /reg:64") == 0); continue; }   /* the 64-bit Software holds the 32-bit one */
+        snprintf(a, sizeof a, "query \"%s\\%s\\TitaniaView\\sub\" /v V /reg:%d", root[i], key[i], kept);
         snprintf(text, sizeof text, "    V    REG_SZ    %d\r\n", kept);
         CHECK(reg(a) == 0 && strstr(out, text));
     }

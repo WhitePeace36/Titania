@@ -66,11 +66,11 @@ bool is_root(HANDLE h) { return (uintptr_t)h >= 0x80000000 && (uintptr_t)h <= 0x
 LONG delete_tree(HANDLE p, const ws &name, DWORD sam)
 {
     if (!sam || !is_root(p)) return RegDeleteTreeW_()(p, W(name));
-    HANDLE k;
-    if (LONG r = RegOpenKeyExW_()(p, W(name), 0, K_ALL | sam, &k)) return r;
-    LONG r = RegDeleteTreeW_()(k, nullptr);
+    HANDLE k;   /* the root with a view (an open of "" gives the root itself). By name, in one call: what refuses to go is not emptied */
+    if (LONG r = RegCreateKeyExW_()(p, W(ws()), 0, nullptr, 0, K_READ | sam, nullptr, &k, nullptr)) return r;
+    LONG r = RegDeleteTreeW_()(k, W(name));
     RegCloseKey_()(k);
-    return r ? r : RegDeleteKeyExW_()(p, W(name), sam, 0);
+    return r;
 }
 
 HANDLE parse_root(const ws &path, bool short_ok, ws *full, ws *rest)
