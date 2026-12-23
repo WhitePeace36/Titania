@@ -20,7 +20,7 @@ Q=$D/q1; W=$D/w1; L=$D/logs1; C=$D/counts1
 mkdir -p "$Q" "$W" "$L"
 for i in 1 2 3 4; do
     printf '%s\0' "" "par job $i (isolation)" "JOB $i OK" sh -c '
-        sleep 1
+        : >"$1/up$2"; i=0; until [ -e "$1/up1" ] && [ -e "$1/up2" ] && [ -e "$1/up3" ] && [ -e "$1/up4" ]; do [ $i -lt 400 ] || { echo "the others do not run"; exit 1; }; sleep 0.05; i=$((i+1)); done
         [ -d "$TITANIA_PREFIX" ] && [ -d "$TMPDIR" ] && [ -d "$XDG_RUNTIME_DIR" ] || exit 1
         [ "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 ] || exit 1
         printf "%s|%s|%s|%s\n" "$TITANIA_PREFIX" "$TMPDIR" "$XDG_RUNTIME_DIR" "$(readlink /proc/self/ns/pid)" > "$1/env-$2"
@@ -28,15 +28,11 @@ for i in 1 2 3 4; do
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
 
-t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
 out=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
 rc=$?
-t1=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
-dt=$((t1 - t0))
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
-ck "par_run --jobs 4 counts 4 0 4" '[ "$(cat "$C")" = "4 0 4" ]' || cat "$C"
-ck "par_run --jobs 4 ran concurrently (${dt}ms < 3000ms, serially 4000)" '[ "$dt" -lt 3000 ]'
+ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
@@ -119,13 +115,14 @@ nc=$(grep -c '^run ' "$D/cases")
 (   # the runner's functions with this test's settings
     set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
     eval "$(sed -n '/^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh | sed 's/timeout -k 10 /timeout -k 1 /')"
-    PAR_ACTIVE=0 PAR_TAIL= PAR_QSEQ=0 PAR_GROUP= pass=0 fail=0 skip=0 skipped= T=$D RUN_TIMEOUT=1
-    . "$D/cases" >"$D/v-serial"
+    PAR_ACTIVE=1 PAR_DIR=$D PAR_TAIL= PAR_QSEQ=0 PAR_GROUP= pass=0 fail=0 skip=0 skipped= T=$D RUN_TIMEOUT=1
+    . "$D/cases"
+    python3 -I tests/par_run.py --jobs 6 --queue "$D/q" --cwd "$D" --work "$D/w5" --counts "$D/n-pool" --timeout 1 >"$D/v-pool" &
+    python3 -I tests/par_run.py --jobs 1 --queue "$D/q" --cwd "$D" --work "$D/w6" --counts "$D/n-tail" --timeout 1 >"$D/v-tail" &
+    PAR_ACTIVE=0; . "$D/cases" >"$D/v-serial"
     echo "$pass $fail $skip" >"$D/n-serial"; printf '%s' "$skipped" >"$D/s-serial"
-    PAR_ACTIVE=1 PAR_DIR=$D; . "$D/cases"
+    wait
 )
-python3 -I tests/par_run.py --jobs 6 --queue "$D/q" --cwd "$D" --work "$D/w5" --counts "$D/n-pool" --timeout 1 >"$D/v-pool"
-python3 -I tests/par_run.py --jobs 1 --queue "$D/q" --cwd "$D" --work "$D/w5" --counts "$D/n-tail" --timeout 1 >"$D/v-tail"
 for m in serial pool tail; do
     ck "$m: $nc verdicts" '[ "$(grep -cE "^  (PASS|FAIL|SKIP)  " "$D/v-$m")" = "$nc" ]' || cat "$D/v-$m"
     ck "$m: every case has the verdict in its name" '! grep -E "^  (PASS|FAIL|SKIP)  " "$D/v-$m" | grep -qvE "^  (PASS|FAIL|SKIP)  \1 "' ||
