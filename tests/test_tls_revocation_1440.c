@@ -1,9 +1,9 @@
 /*
  * Wave 1440, CLR-16: WinHTTP's WINHTTP_ENABLE_SSL_REVOCATION and WinHttpRequest's EnableCertificateRevocationCheck gave success,
  * and no request ever asked: a server with a revoked certificate got it, headers and password included.
- * usage: test_tls_revocation_1440 CA.der PLAIN GOOD REVOKED NONE OFFLINE   (tests/revocation_server.py)
- * INFERRED (question 286): 12175 from WinHTTP for all three failures, that it takes a certificate that names no list for one that
- * could not be checked and webservices.dll does not, and the codes of WinHttpRequest and of webservices.dll for a revoked one.
+ * usage: test_tls_revocation_1440 CA.der PLAIN GOOD REVOKED NONE OFFLINE CHAIN   (tests/revocation_server.py)
+ * Recorded on Windows 11 26100 (q1440.revoke.*): a certificate that names no list, and a list that cannot be had.
+ * INFERRED (question 286): the codes for a revoked certificate; CHAIN, whose own certificate names no list but whose CA's does.
  */
 #define COBJMACROS
 #include <windows.h>
@@ -15,8 +15,8 @@
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
-enum { GOOD, REVOKED, NONE, OFFLINE, SERVERS };
-static const char *const names[] = { "good", "revoked", "names no list", "offline list" };
+enum { GOOD, REVOKED, NONE, OFFLINE, CHAIN, SERVERS };
+static const char *const names[] = { "good", "revoked", "names no list", "offline list", "offline list of the intermediate CA" };
 static int plain, port[SERVERS];
 
 /* requests that the https servers received so far */
@@ -26,7 +26,7 @@ static void counts(LONG c[SERVERS])
     char text[64] = "";
     DWORD n = 0;
     CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && WinHttpReadData(r, text, sizeof text - 1, &n) &&
-          sscanf(text, "%ld %ld %ld %ld", &c[0], &c[1], &c[2], &c[3]) == 4, "count: %lu '%s'", GetLastError(), text);
+          sscanf(text, "%ld %ld %ld %ld %ld", &c[0], &c[1], &c[2], &c[3], &c[4]) == 5, "count: %lu '%s'", GetLastError(), text);
     WinHttpCloseHandle(r); WinHttpCloseHandle(h); WinHttpCloseHandle(s);
 }
 
@@ -74,12 +74,13 @@ static void winhttp(void)
     DWORD e;
     for (int i = 0; i < SERVERS; i++) CHECK(!(e = get(i, L"/a", FALSE, FALSE, FALSE, &st)), "%s, not checked: %lu", names[i], e);
     for (int i = 0; i < SERVERS; i++) for (int async = 0; async < 2; async++) {
-        static const DWORD flags[] = { 0, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED };
+        static const DWORD flags[] = { 0, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED, 0, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED };
+        const BOOL answered = i == GOOD || i == NONE;
         counts(a);
         e = get(i, L"/b", TRUE, FALSE, async, &st);
         counts(b);
-        CHECK(e == (i == GOOD ? 0 : ERROR_WINHTTP_SECURE_FAILURE) && b[i] - a[i] == (i == GOOD), "%s, checked, async %d: %lu, %ld requests", names[i], async, e, b[i] - a[i]);
-        if (async) CHECK(st.flags == flags[i] && st.api == (i == GOOD ? 0 : API_SEND_REQUEST), "%s: SECURE_FAILURE flags %#lx, api %lu", names[i], st.flags, st.api);
+        CHECK(e == (answered ? 0 : ERROR_WINHTTP_SECURE_FAILURE) && b[i] - a[i] == answered, "%s, checked, async %d: %lu, %ld requests", names[i], async, e, b[i] - a[i]);
+        if (async) CHECK(st.flags == flags[i] && st.api == (answered ? 0 : API_SEND_REQUEST), "%s: SECURE_FAILURE flags %#lx, api %lu", names[i], st.flags, st.api);
     }
     /* the program may let a list pass that cannot be had, never a revoked certificate */
     CHECK(!(e = get(OFFLINE, L"/c", TRUE, TRUE, FALSE, &st)), "offline list, ignored: %lu", e);
@@ -98,12 +99,14 @@ static void winhttprequest(void)
 {
     static const GUID clsid = { 0x2087C2F4, 0x2CEF, 0x4953, { 0xA8, 0xAB, 0x66, 0x77, 0x9B, 0x67, 0x04, 0x95 } };
     static const GUID iid = { 0x016FE2EC, 0xB2C8, 0x45F8, { 0xB2, 0x3B, 0x39, 0xE5, 0x3A, 0x75, 0x39, 0x6B } };
-    for (int k = 0; k < 3; k++) {   /* the revoked server, unchecked and checked; the good one, checked */
+    for (int k = 0; k < 5; k++) {
+        static const struct { int server; BOOL check; HRESULT hr; } t[] = { { REVOKED, FALSE, S_OK }, { REVOKED, TRUE, HRESULT_FROM_WIN32(12170) /* ERROR_WINHTTP_SECURE_CERT_REVOKED */ },
+            { GOOD, TRUE, S_OK }, { NONE, TRUE, S_OK }, { OFFLINE, TRUE, HRESULT_FROM_WIN32(12057) /* ERROR_WINHTTP_SECURE_CERT_REV_FAILED */ } };
         IWinHttpRequest *r = NULL;
-        VARIANT on = { .vt = VT_BOOL, .boolVal = k ? VARIANT_TRUE : VARIANT_FALSE }, async = { .vt = VT_BOOL }, none = { .vt = VT_ERROR, .scode = DISP_E_PARAMNOTFOUND };
+        VARIANT on = { .vt = VT_BOOL, .boolVal = t[k].check ? VARIANT_TRUE : VARIANT_FALSE }, async = { .vt = VT_BOOL }, none = { .vt = VT_ERROR, .scode = DISP_E_PARAMNOTFOUND };
         WCHAR url[64];
         LONG a[SERVERS], b[SERVERS];
-        int server = k == 2 ? GOOD : REVOKED;
+        const int server = t[k].server;
         swprintf(url, 64, L"https://127.0.0.1:%d/e", port[server]);
         BSTR verb = SysAllocString(L"GET"), u = SysAllocString(url);
         HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&r);
@@ -113,7 +116,7 @@ static void winhttprequest(void)
             counts(a);
             hr = IWinHttpRequest_Send(r, none);
             counts(b);
-            CHECK(hr == (k == 1 ? HRESULT_FROM_WIN32(12170) /* ERROR_WINHTTP_SECURE_CERT_REVOKED */ : S_OK) && b[server] - a[server] == (k != 1), "WinHttpRequest, %s, checked %d: %#lx, %ld requests", names[server], k != 0, hr, b[server] - a[server]);
+            CHECK(hr == t[k].hr && b[server] - a[server] == (t[k].hr == S_OK), "WinHttpRequest, %s, checked %d: %#lx, %ld requests", names[server], t[k].check, hr, b[server] - a[server]);
             IWinHttpRequest_Release(r);
         }
         SysFreeString(verb); SysFreeString(u);
@@ -159,7 +162,7 @@ static void channels(void)
 
 int main(int argc, char **argv)
 {
-    if (argc < 7) return 2;
+    if (argc < 3 + SERVERS) return 2;
     static BYTE ca[4096];
     DWORD n = 0;
     HANDLE f = CreateFileA(argv[1], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);

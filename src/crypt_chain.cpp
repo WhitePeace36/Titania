@@ -1799,7 +1799,8 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     return ok;
 }
 /* a TLS server's certificates (as it sent them, its own first), the root not asked: 0, or the CRYPT_E_* of one that is revoked,
- * else of the first whose state is not known. For any thread that holds no lock.
+ * else of the first whose list cannot be had. One that names no list counts as good: WinHTTP and webservices.dll accept it
+ * (q1440.revoke.no_list.*; Schannel does not). For any thread that holds no lock.
  * shortcut: it may wait for the CA's server (15 s) and a cancelled request waits with it; hand the cancel down when that matters */
 DWORD tt_tls_revocation(const std::vector<std::string> &ders)
 {
@@ -1817,7 +1818,8 @@ DWORD tt_tls_revocation(const std::vector<std::string> &ders)
     else {
         const SIMPLE *s = ch->rgpChain[0];
         for (DWORD i = 0; i < s->cElement && res != E_REVOKED; i++)
-            if (const REV_INFO *ri = s->rgpElement[i]->pRevocationInfo; ri && (!res || ri->dwRevocationResult == E_REVOKED)) res = ri->dwRevocationResult;
+            if (const REV_INFO *ri = s->rgpElement[i]->pRevocationInfo; ri && ri->dwRevocationResult != E_NO_REVOCATION_CHECK && (!res || ri->dwRevocationResult == E_REVOKED))
+                res = ri->dwRevocationResult;
         tt_CertFreeCertificateChain(ch);
     }
     cert_free(leaf);

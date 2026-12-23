@@ -50,7 +50,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/pinned-made/"):   # /pinned-made/STATUS/TYPE/BODY[/nosniff], '-' for no type and for the '/' in it
             f = path.split("/")[2:]
             body = {"picture": bytes.fromhex("47494638396103000200800000ff00000000ff2c00000000030002000002050441100451003b"),   # 3x2
-                    "broken": b"GIF89a\x03\x00\x02\x00\x80garbage garbage", "text": b"<html><body>log in</body></html>", "empty": b""}[f[2]]
+                    "broken": b"GIF89a\x03\x00\x02\x00\x80garbage garbage", "text": b"<html><body>log in</body></html>", "empty": b"",
+                    "drawing1": b"<!--> by hand -->\n<!-- twice --><svg xmlns='http://www.w3.org/2000/svg'/>",
+                    "drawing2": b"<!DOCTYPE svg>\n<svg xmlns='http://www.w3.org/2000/svg'/>",
+                    "drawing3": b"<?xml version='1.0'?>\n<!DOCTYPE svg PUBLIC 'a' 'b' [ <!ENTITY c 'd'> ]>\n<svg xmlns='http://www.w3.org/2000/svg'/>",
+                    "page": b"<!-- log in --><html><body><svg/></body></html>"}[f[2]]
             self.reply(int(f[0]), body, ([("Content-Type", f[1].replace("-", "/", 1))] if f[1] != "-" else []) + ([("X-Content-Type-Options", "nosniff")] if len(f) > 3 else []))
         elif path.startswith("/pinned-img"):   # a 1x1 picture
             self.reply(200, bytes.fromhex("47494638396101000100800000000000ffffff2c00000000010001000002024401003b"), [("Content-Type", "image/gif")])

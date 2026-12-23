@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """HTTPS servers whose certificates one fresh test CA issued, for the revocation tests (needs the openssl command 3.0+).
-usage: revocation_server.py PORTFILE CAFILE SECONDS   -- CAFILE: the CA (DER); PORTFILE: "PLAIN GOOD REVOKED NONE OFFLINE", ports of 127.0.0.1:
-PLAIN: http; /ca.crl is the CA's list, /count the requests that GOOD, REVOKED, NONE and OFFLINE received so far
-GOOD, REVOKED: their certificates name /ca.crl; NONE: names no list; OFFLINE: names a list where nothing listens
+usage: revocation_server.py PORTFILE CAFILE SECONDS   -- CAFILE: the CA (DER); PORTFILE: "PLAIN GOOD REVOKED NONE OFFLINE CHAIN", ports of 127.0.0.1:
+PLAIN: http; /ca.crl is the CA's list, /count the requests that the https servers received so far, in this order
+GOOD, REVOKED: their certificates name /ca.crl; NONE: names no list; OFFLINE: names a list where nothing listens;
+CHAIN: names no list, but the intermediate CA that issued it is as OFFLINE
 every https server: /to/PORT/PATH redirects to https://127.0.0.1:PORT/PATH, anything else is a small answer"""
 import http.server
 import os
@@ -15,7 +16,7 @@ import tempfile
 import threading
 import time
 
-NAMES = ("good", "revoked", "none", "offline")
+NAMES = ("good", "revoked", "none", "offline", "chain")
 hits = dict.fromkeys(NAMES, 0)
 crl = b""
 
@@ -77,13 +78,19 @@ def main():
     dead = socket.socket()   # bound, never listens
     dead.bind(("127.0.0.1", 0))
     servers = [plain]
+    openssl("req", "-x509", *ec, "-subj", "/CN=intermediate", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",
+            "-addext", "crlDistributionPoints=URI:http://127.0.0.1:%d/ca.crl" % dead.getsockname()[1], "-set_serial", "4096",
+            "-CA", "ca.pem", "-CAkey", "ca.key", "-keyout", "intermediate.key", "-out", "intermediate.pem")
     for serial, name in enumerate(NAMES, 0x1001):
-        port = {"none": 0, "offline": dead.getsockname()[1]}.get(name, plain.server_port)
+        port = {"none": 0, "chain": 0, "offline": dead.getsockname()[1]}.get(name, plain.server_port)
+        issuer = "intermediate" if name == "chain" else "ca"
         openssl("req", "-x509", *ec, "-subj", "/CN=" + name, "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE",
                 *(["-addext", "crlDistributionPoints=URI:http://127.0.0.1:%d/ca.crl" % port] if port else []),
-                "-set_serial", str(serial), "-CA", "ca.pem", "-CAkey", "ca.key", "-keyout", "key.pem", "-out", "cert.pem")
-        with open(os.path.join(d, "cert.pem"), "a") as out, open(os.path.join(d, "ca.pem")) as ca:   # the chain the server sends
-            out.write(ca.read())
+                "-set_serial", str(serial), "-CA", issuer + ".pem", "-CAkey", issuer + ".key", "-keyout", "key.pem", "-out", "cert.pem")
+        with open(os.path.join(d, "cert.pem"), "a") as out:   # the chain the server sends
+            for ca in (["intermediate.pem"] if name == "chain" else []) + ["ca.pem"]:
+                with open(os.path.join(d, ca)) as f:
+                    out.write(f.read())
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(os.path.join(d, "cert.pem"), os.path.join(d, "key.pem"))
         servers.append(Server(name, ctx))

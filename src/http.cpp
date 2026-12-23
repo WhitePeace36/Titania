@@ -1426,7 +1426,9 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
 long curl_auth(unsigned s)
 {
     s &= 0x1Fu;
-    if (!s) return (long)CURLAUTH_ANY;
+    /* any but Negotiate: libcurl would prefer it and take the host's Kerberos ticket, never this name and password, so that they were
+     * lost where Basic or NTLM is offered beside it. shortcut: Windows does NTLM inside Negotiate; when Titania's secur32 does it here */
+    if (!s) return (long)(CURLAUTH_ANY & ~CURLAUTH_NEGOTIATE);
     return (long)(((s & 1) ? CURLAUTH_BASIC : 0) | ((s & 2) ? CURLAUTH_NTLM : 0) | ((s & 8) ? CURLAUTH_DIGEST : 0) |
                   ((s & 0x10) ? CURLAUTH_NEGOTIATE : 0));   /* Passport alone: CURLAUTH_NONE, nothing is sent */
 }

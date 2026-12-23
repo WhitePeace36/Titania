@@ -2055,9 +2055,14 @@ public:
     /* the body decides, not the status or the type (Windows 11: q1440.doc11.img.*); SVG, for which there is no decoder, is INFERRED */
     static bool is_picture(const std::string &body)
     {
-        const size_t text = body.find_first_not_of("\xEF\xBB\xBF \t\r\n");
-        if (text == std::string::npos) return false;
-        if (!body.compare(text, 4, "<svg") || (!body.compare(text, 5, "<?xml") && body.find("<svg") != std::string::npos)) return true;
+        constexpr size_t none = std::string::npos;
+        size_t text = body.find_first_not_of("\xEF\xBB\xBF \t\r\n");
+        if (text == none) return false;
+        while (text != none && (!body.compare(text, 4, "<!--") || !body.compare(text, 2, "<?"))) {   /* before the first element */
+            text = body[text + 1] == '!' ? body.find("-->", text + 4) : body.find("?>", text + 2);
+            if (text != none) text = body.find_first_not_of(" \t\r\n", body.find('>', text) + 1);
+        }
+        if (text != none && (!body.compare(text, 4, "<svg") || (!body.compare(text, 13, "<!DOCTYPE svg") && body.find("<svg", text) != none))) return true;
         IWICImagingFactory2_ *f = nullptr;
         IWICStream_ *s = nullptr;
         IWICBitmapDecoder_ *dec = nullptr;

@@ -137,7 +137,8 @@ int main(int argc, char **argv)
     static const struct { const WCHAR *path; int event, link; } made[] = {
         { L"200/image-gif/picture", 1 }, { L"404/image-gif/picture", 1 }, { L"200/text-plain/picture", 1 }, { L"200/image-png/picture", 1 }, { L"200/text-html/picture", 1 }, { L"200/-/picture", 1 },
         { L"200/text-plain/picture/nosniff", -1 }, { L"200/text-html/text", -1 }, { L"404/text-html/text", -1 }, { L"200/image-gif/broken", -1 }, { L"200/image-gif/empty", -1 },
-        { L"200/image-gif/picture/nosniff", 1 },   /* (not recorded) */
+        { L"200/image-gif/picture/nosniff", 1 },   /* (not recorded, and the next four neither) */
+        { L"200/image-svg+xml/drawing1", 1 }, { L"200/image-svg+xml/drawing2", 1 }, { L"200/image-svg+xml/drawing3", 1 }, { L"200/text-html/page", -1 },
         { L"200/text-css/empty", 1, 1 }, { L"404/text-css/text", 1, 1 }, { L"200/text-html/text", 1, 1 }, { L"200/text-plain/text/nosniff", 1, 1 } };
     for (unsigned i = 0; i < sizeof made / sizeof *made; i++) {
         WCHAR path[100];

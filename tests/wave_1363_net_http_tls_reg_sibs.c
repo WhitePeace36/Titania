@@ -406,7 +406,7 @@ static void test_http_redirects_and_cookies(void)
     HANDLE ht = CreateThread(NULL, 0, http_server_thread, (void *)(ULONG_PTR)hls, 0, NULL);
     HANDLE tt = CreateThread(NULL, 0, tls_server_thread, (void *)(ULONG_PTR)tls, 0, NULL);
 
-    /* --- W3D-1: WinINet HTTPS->HTTP downgrade blocked by default, allowed with 0x8000 --- */
+    /* --- W3D-1: WinINet follows an HTTPS->HTTP redirect, with and without 0x8000 (WinHTTP does not) --- */
     HINTERNET hi = InternetOpenA("w1363", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     CHECK(hi != NULL, "InternetOpenA");
     if (hi) {
@@ -417,11 +417,11 @@ static void test_http_redirects_and_cookies(void)
         SetLastError(0);
         BOOL ok = HttpSendRequestA(hr, NULL, 0, NULL, 0);
         DWORD err = GetLastError();
-        /* Windows 11 26100: ok=1 err=0 (own-tests/classified.tsv:20849); the status and that nothing goes out are inferred */
+        /* Windows 11 26100: q1440.wininet.HttpSendRequest.https_to_http.flags_0 */
         DWORD status = 0, cb = sizeof status;
         HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &cb, NULL);
-        CHECK(ok && err == 0 && status == 302 && g_downgraded == 0,
-              "WinINet default does not follow the HTTPS->HTTP downgrade (ok=%d err=%lu status=%lu, %ld requests in clear text)", ok, err, status, g_downgraded);
+        CHECK(ok && err == 0 && status == 200 && g_downgraded == 1,
+              "WinINet default follows the HTTPS->HTTP redirect (ok=%d err=%lu status=%lu, %ld requests in clear text)", ok, err, status, g_downgraded);
         InternetCloseHandle(hr);
 
         /* With INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP (0x8000) it succeeds */

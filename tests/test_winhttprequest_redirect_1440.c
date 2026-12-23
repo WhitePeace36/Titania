@@ -66,7 +66,8 @@ static HRESULT get(const WCHAR *url, int redirects, int to_http, LONG *status)
 }
 
 /* CLR-29: SetCredentials sent the password as Basic with the first request, to a server that never asked for it. It goes out after a
- * 401 (407 for a proxy), by the best scheme that the server offers. (What Windows sends is inferred: question 268, addition 4) */
+ * 401 (407 for a proxy), by the best scheme that the server offers (q1440.cred.SetCredentials.*). Negotiate, which Windows prefers, is
+ * passed over: libcurl would not use the given password for it. NTLM where libcurl has it, else Basic. */
 static const char *offer;       /* the server's header, NULL: it never asks */
 static char authorizations[4][400];
 static volatile LONG asked;
@@ -95,7 +96,10 @@ static void credentials(void)
     static const struct { const char *offer; LONG flag; const char *second; LONG status; } t[] = {   /* flag 1: HTTPREQUEST_SETCREDENTIALS_FOR_PROXY */
         { NULL, 0, NULL, 200 }, { NULL, 1, NULL, 200 }, { "WWW-Authenticate: Basic realm=\"r\"", 0, "Basic dXNlcjpodW50ZXIy", 200 }, { "WWW-Authenticate: " DIGEST, 0, "Digest username=\"user\"", 200 },
         { "WWW-Authenticate: Basic realm=\"r\"\r\nWWW-Authenticate: " DIGEST, 0, "Digest username=\"user\"", 200 }, { "WWW-Authenticate: Basic realm=\"r\"", 1, NULL, 401 },
-        { "Proxy-Authenticate: Basic realm=\"r\"", 1, "Basic dXNlcjpodW50ZXIy", 200 }, { "Proxy-Authenticate: Basic realm=\"r\"", 0, NULL, 407 } };
+        { "Proxy-Authenticate: Basic realm=\"r\"", 1, "Basic dXNlcjpodW50ZXIy", 200 }, { "Proxy-Authenticate: Basic realm=\"r\"", 0, NULL, 407 },
+        { "WWW-Authenticate: Negotiate\r\nWWW-Authenticate: Basic realm=\"r\"", 0, "Basic dXNlcjpodW50ZXIy", 200 },
+        { "WWW-Authenticate: Negotiate\r\nWWW-Authenticate: NTLM\r\nWWW-Authenticate: Basic realm=\"r\"", 0, "Basic dXNlcjpodW50ZXIy", 200 },
+        { "Proxy-Authenticate: Negotiate\r\nProxy-Authenticate: Basic realm=\"r\"", 1, "Basic dXNlcjpodW50ZXIy", 200 } };
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int al = sizeof a;
     SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -120,7 +124,7 @@ static void credentials(void)
         hr = IWinHttpRequest_Send(r, none);
         if (hr == S_OK) IWinHttpRequest_get_Status(r, &status);
         IWinHttpRequest_Release(r);
-        CHECK(hr == S_OK && status == t[i].status && asked == (t[i].second ? 2 : 1) && !*authorizations[0] && (!t[i].second || !strncmp(authorizations[1], t[i].second, strlen(t[i].second))),
+        CHECK(hr == S_OK && status == t[i].status && asked == (t[i].second ? 2 : 1) && !*authorizations[0] && (!t[i].second || !strncmp(authorizations[1], t[i].second, strlen(t[i].second)) || (strstr(offer, "NTLM") && !strncmp(authorizations[1], "NTLM TlRMTVNTUAAB", 17))),
               "credentials, row %u: %#lx, status %ld, %ld requests with '%s', then '%s'", i, hr, status, asked, authorizations[0], asked > 1 ? authorizations[1] : "");
         SysFreeString(verb); SysFreeString(u); SysFreeString(user); SysFreeString(password); SysFreeString(via.bstrVal);
     }
@@ -149,13 +153,13 @@ int main(int argc, char **argv)
         CHECK(hr == t[i].hr && status == t[i].status && requests == t[i].requests && secrets == t[i].requests,
               "https to http, options 6 = %d, 12 = %d: %#lx, status %ld, %ld requests in clear text, %ld with the password", t[i].redirects, t[i].to_http, hr, status, requests, secrets);
     }
-    /* InternetOpenUrl, and so urlmon and every download, still fails: nobody takes the empty answer for the document */
+    /* WinINet follows it whatever the flags say (q1440.wininet.InternetOpenUrl.https_to_http.*) */
     {
         HMODULE wi = LoadLibraryA("wininet.dll");
         HANDLE (WINAPI *open_session)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) = (void *)GetProcAddress(wi, "InternetOpenW");
         HANDLE (WINAPI *open_url)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetOpenUrlW");
         BOOL (WINAPI *set)(HANDLE, DWORD, void *, DWORD) = (void *)GetProcAddress(wi, "InternetSetOptionW"), (WINAPI *shut)(HANDLE) = (void *)GetProcAddress(wi, "InternetCloseHandle");
-        static const struct { DWORD flags, error; LONG requests; } o[] = { { 0, 12040 /* ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR */, 0 }, { 0x8000 /* IGNORE_REDIRECT_TO_HTTP */, 0, 1 } };
+        static const struct { DWORD flags, error; LONG requests; } o[] = { { 0, 0, 1 }, { 0x8000 /* IGNORE_REDIRECT_TO_HTTP */, 0, 1 } };
         for (unsigned i = 0; i < sizeof o / sizeof *o; i++) {
             DWORD ignore = 0x3300;
             HANDLE s1 = open_session(L"clr14", 1 /* DIRECT */, NULL, NULL, 0);

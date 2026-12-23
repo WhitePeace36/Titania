@@ -517,7 +517,7 @@ void created(inet *h)
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
 /* the request's transfer from its settings; false with the error set */
-bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total, bool open_url = false)
+bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     std::string up_copy;
@@ -563,8 +563,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
     DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
-    r->https_to_http = ((h->flags | sec_f) & 0x00008000u /* INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP */) != 0;
-    r->refused_is_answer = !open_url;   /* recorded for HttpSendRequest; InternetOpenUrl's callers (urlmon) would take the 302 for the document */
+    r->https_to_http = true;   /* Windows 11 follows it also without INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP (q1440.wininet.*.https_to_http.*) */
     tt_http_apply_sec_flags(r, sec_f | (h->flags & 0x00003000u));
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;
@@ -2851,7 +2850,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     unref(c);   /* h owns the only ref to internal K_CONNECT now (freed on h's close or failure) */
     if (!h) return nullptr;
     if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return nullptr; }
-    if (!start(h.get(), hdrs, nullptr, 0, 0, true)) {
+    if (!start(h.get(), hdrs, nullptr, 0, 0)) {
         DWORD err = tt_get_last_error();
         tt_InternetCloseHandle(h->self);
         tt_set_last_error(err);
