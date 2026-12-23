@@ -356,17 +356,39 @@ static DWORD child_names(int argc, char **argv)
           IDWriteFontSet_GetFontCount(m) == 1);
     if (m) IDWriteFontSet_Release(m);
     IDWriteFontSet_Release(set);
+    /* the font in the host's folder "R.E.M.", a name that Windows has no path for: its key opens it all the same */
+    UINT32 at = 0, n = 1, size = 0; BOOL there = FALSE;
+    IDWriteFontFamily *fam = NULL; IDWriteFont *ft = NULL; IDWriteFontFace *face = NULL; IDWriteFontFile *file = NULL, *again = NULL;
+    IDWriteFontFileLoader *loader = NULL; IDWriteFontFileStream *st = NULL; const void *key = NULL; UINT64 bytes = 0, want;
+    CHECK(IDWriteFontCollection_FindFamilyName(c, L"TTRem", &at, &there) == S_OK && there);
+    if (there) {
+        CHECK(IDWriteFontCollection_GetFontFamily(c, at, &fam) == S_OK && IDWriteFontFamily_GetFont(fam, 0, &ft) == S_OK && IDWriteFont_CreateFontFace(ft, &face) == S_OK);
+        CHECK(IDWriteFontFace_GetFiles(face, &n, &file) == S_OK && file);
+        CHECK(IDWriteFontFile_GetReferenceKey(file, &key, &size) == S_OK && IDWriteFontFile_GetLoader(file, &loader) == S_OK);
+        EQ(IDWriteFontFileLoader_CreateStreamFromKey(loader, key, size, &st), S_OK);
+        want = (UINT64)_strtoui64(argv[1], NULL, 10);
+        if (st) { CHECK(IDWriteFontFileStream_GetFileSize(st, &bytes) == S_OK && bytes == want); IDWriteFontFileStream_Release(st); }
+        EQ(IDWriteFactory_CreateCustomFontFileReference((IDWriteFactory *)dw, key, size, loader, &again), S_OK);
+        if (again) IDWriteFontFile_Release(again);
+        IDWriteFontFileLoader_Release(loader); IDWriteFontFile_Release(file); IDWriteFontFace_Release(face); IDWriteFont_Release(ft); IDWriteFontFamily_Release(fam);
+    }
     IDWriteFontCollection_Release(c); IDWriteFactory_Release((IDWriteFactory *)dw);
     return 0;
 }
 static void part_names(void)
 {
+    char rem[MAX_PATH + 16];
     fonts_dir();
     font("fonts\\jp.ttf", L"Noto Sans CJK JP", 0, NULL, 0); font("fonts\\sc.ttf", L"Noto Sans CJK SC", 0, NULL, 0);
     font("fonts\\tc.ttf", L"Noto Sans CJK TC", 0, NULL, 0); font("fonts\\kr.ttf", L"Noto Sans CJK KR", 0, NULL, 0);
     font("fonts\\mincho.ttf", L"MS Mincho", 0x411, L"\uFF2D\uFF33 \u660E\u671D", 0);
     font("own.ttf", NULL, 0x804, L"\u9ED1\u4F53", 0);
-    finish(start("child-names \"%s\\own.ttf\"", dir));
+    snprintf(rem, sizeof rem, "\\\\?\\%s\\fonts\\R.E.M.", dir);
+    CHECK(CreateDirectoryA(rem, NULL));
+    font("fonts\\R.E.M.\\rem.ttf", L"TTRem", 0, NULL, 0);
+    finish(start("child-names \"%s\\own.ttf\" %lu", dir, arial_size + 1024));
+    snprintf(rem, sizeof rem, "\\\\?\\%s\\fonts\\R.E.M.\\rem.ttf", dir); CHECK(DeleteFileA(rem));
+    snprintf(rem, sizeof rem, "\\\\?\\%s\\fonts\\R.E.M.", dir); CHECK(RemoveDirectoryA(rem));
 }
 
 /* ------------------------------------------------------------------ DrawText between Chinese and Japanese characters */

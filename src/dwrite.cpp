@@ -543,11 +543,22 @@ struct MappedStream final : tt::Com<MappedStream, IDWriteFontFileStream> {
     HRESULT WINAPI GetFileSize(UINT64 *s) override { if (!s) return E_INVALIDARG; *s = size; return S_OK; }
     HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; *t = (UINT64)mtime; return S_OK; }
 };
+/* the host path of a local file by the Windows path in its key: converting that back can fail (a folder "R.E.M." loses its last
+ * dot, a ':' in a name is another path). Under local_stream_cache_lock */
+std::unordered_map<ws, std::string> &local_paths() { static std::unordered_map<ws, std::string> *m = new std::unordered_map<ws, std::string>(); return *m; }
 int64_t file_time(const struct stat &st) { return (int64_t)tt_unix_timespec_to_ft100(st.st_mtim); }
 std::string key_to_unix(const void *key, UINT32 size)
 {
     if (!key || size < 8 + 2) return std::string();
     const WCHAR *p = (const WCHAR *)((const uint8_t *)key + 8);
+    {
+        ws w((size - 8) / 2, 0);
+        memcpy(w.data(), p, w.size() * 2);
+        w.resize(tt_wcslen((const WCHAR *)w.c_str()));
+        tt::ScopedRdLock l(local_stream_cache_lock);
+        auto it = local_paths().find(w);
+        if (it != local_paths().end() && !access(it->second.c_str(), F_OK)) return it->second;
+    }
     char *u = tt_w2u(p, (int)((size - 8) / 2) - 1), *x = tt_win_to_unix(u); free(u);
     std::string r = x ? x : ""; free(x);
     return r;
@@ -856,6 +867,7 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     int64_t t = file_time(st);
     memcpy(f->key.data(), &t, 8);
     memcpy(f->key.data() + 8, wp.c_str(), (wp.size() + 1) * 2);
+    { tt::ScopedWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
     f->publish();
     return f;
 }
