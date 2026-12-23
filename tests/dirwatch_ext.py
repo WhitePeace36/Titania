@@ -92,6 +92,19 @@ try:
             os.rename(W + "/t%d" % i, W + "/u%d" % i)
     created_in("created and renamed", ["u%d/%s" % (i, f) for i in range(20) for f in ("x", "in/y")])
 
+    # The same while a CreateDirectoryW handles the changes, too. Bug: the watcher went on with later ones although that
+    # thread was still looking for the subdirectories, so changes in them were lost.
+    for r in range(6):
+        with Stopped():
+            for i in range(200):
+                os.makedirs(W + "/v/in"); os.rename(W + "/v", W + "/v%d_%d" % (r, i))
+            touch(REQ)
+        sync(); sync()
+        files = ["v%d_%d/in/y" % (r, i) for i in range(200)]
+        for f in files: touch(W + "/" + f)
+        got = [s for s in sync() + sync() if s != "mkdir"]
+        check("another thread scans", got == ["1 " + f.replace("/", "\\") for f in files], len(got))
+
     # The same, renamed when the watcher knows the old name but has moves out of the tree to work off. Bug: the
     # subdirectories were looked for under the old name.
     with Stopped():

@@ -791,8 +791,9 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
             if (add_missed(id, wroot, new_dirs, buf, bufsz)) more = true;
             std::erase_if(new_dirs, [](const dw_dir &d) { return d.created; });   /* directories in them come as changes */
         }
-        pthread_mutex_unlock(drain.get());
+        /* (still with the drain lock: who sees a later change reported may rely on these directories being watched) */
         if (!new_dirs.empty()) add_subdirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
+        pthread_mutex_unlock(drain.get());
         if (more) for (const auto &d : dirs) rename_barrier(d.second);
     }
 }
