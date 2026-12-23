@@ -105,9 +105,10 @@ static IP_ADAPTER_ADDRESSES *adapters(void)
     if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS, NULL, aa, &size)) { free(aa); return NULL; }
     return aa;
 }
-static IP_ADAPTER_ADDRESSES *adapter_named(IP_ADAPTER_ADDRESSES *aa, const WCHAR *name)
+/* by its index: FriendlyName is "Ethernet 3" and the like, not the Linux name */
+static IP_ADAPTER_ADDRESSES *adapter_indexed(IP_ADAPTER_ADDRESSES *aa, DWORD index)
 {
-    for (; aa; aa = aa->Next) if (!wcscmp(aa->FriendlyName, name)) return aa;
+    for (; aa; aa = aa->Next) if (index && aa->IfIndex == index) return aa;
     return NULL;
 }
 /* does SIO_ADDRESS_LIST_QUERY of an IPv4 socket list a.b.c.d? */
@@ -1572,7 +1573,7 @@ static void disarm(struct armed *a)
 static void check_state(INetworkListManager *m, int carrier, int internet)
 {
     IP_ADAPTER_ADDRESSES *aa = adapters();
-    IP_ADAPTER_ADDRESSES *c = adapter_named(aa, L"tvc0"), *d = adapter_named(aa, L"tvd0");
+    IP_ADAPTER_ADDRESSES *c = adapter_indexed(aa, if_nametoindex("tvc0")), *d = adapter_indexed(aa, if_nametoindex("tvd0"));
     CHECK(c && d);
     if (!c || c->OperStatus != (carrier ? IfOperStatusUp : IfOperStatusDown))   /* what the adapters looked like */
         for (IP_ADAPTER_ADDRESSES *a = aa; a; a = a->Next) printf("adapter %ls type %lu oper %d\n", a->FriendlyName, a->IfType, a->OperStatus);
