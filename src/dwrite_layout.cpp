@@ -56,18 +56,24 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     memcpy(buf, s.c_str(), (s.size() + 1) * 2);
     return S_OK;
 }
-/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting),
- * and not any more in a thread that was ended (tt::CallOut) */
-template <class T> struct AppPtr : tt::ComPtr<T> {
-    using P = tt::ComPtr<T>;
-    AppPtr() = default;
-    explicit AppPtr(T *p) : P(p) {}   /* adopts the reference */
-    AppPtr(const AppPtr &o) : P() { *this = o; }
-    AppPtr &operator=(const AppPtr &o) { if (this->get() || o.get()) { tt::CallOut app; P::operator=(o); } return *this; }
-    ~AppPtr() { if (this->get()) { tt::CallOut app; P::operator=(P()); } }
-};
-template <class T> AppPtr<T> ref(T *p) { if (p) { tt::CallOut app; p->AddRef(); } return AppPtr<T>(p); }
+template <class T> T *addref(T *p) { if (p) { tt::CallOut app; p->AddRef(); } return p; }
 template <class T> void release(T *p) { tt::CallOut app; p->Release(); }
+/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting),
+ * and not any more in a thread that was ended (tt::CallOut). A move calls neither, so vectors move their elements. */
+template <class T> class AppPtr {
+    T *p_ = nullptr;
+public:
+    AppPtr() = default;
+    explicit AppPtr(T *p) : p_(p) {}   /* adopts the reference */
+    AppPtr(const AppPtr &o) : p_(addref(o.p_)) {}
+    AppPtr(AppPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    AppPtr &operator=(AppPtr o) noexcept { std::swap(p_, o.p_); return *this; }
+    ~AppPtr() { if (T *p = p_) { p_ = nullptr; release(p); } }
+    T *operator->() const { return p_; }
+    T *get() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+};
+template <class T> AppPtr<T> ref(T *p) { return AppPtr<T>(addref(p)); }
 UINT16 glyph_of(IDWriteFontFace *f, UINT32 cp) { UINT16 g = 0; tt::CallOut app; return f->GetGlyphIndices(&cp, 1, &g) ? 0 : g; }
 
 bool valid_weight(int w) { return w >= 1 && w <= 999; }
@@ -244,8 +250,7 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI GetFontFallback(IDWriteFontFallback **f) override
     { LockGuard g(mu);
         if (!f) return E_INVALIDARG;
-        *f = fd.fallback.get();
-        if (*f) (*f)->AddRef();
+        *f = addref(fd.fallback.get());
         return S_OK;
     }
     /* IDWriteTextFormat3 */
@@ -297,9 +302,21 @@ struct TextFormat final : tt::Com<TextFormat, FormatImpl<IDWriteTextFormat3>> {
     }
 };
 
+const void *format_vtable;   /* a TextFormat's, set before the first one is handed out */
+void publish(TextFormat *f) { __atomic_store_n(&format_vtable, *(const void *const *)static_cast<IDWriteTextFormat *>(f), __ATOMIC_RELAXED); }
 /* the format of any IDWriteTextFormat (ours, or a layout used as a format) */
 bool read_format(IDWriteTextFormat *f, FormatData &d)
 {
+    const void *vt = *(const void *const *)f;
+    if (vt && vt == __atomic_load_n(&format_vtable, __ATOMIC_RELAXED)) {   /* one lock, not one for each of twenty getters */
+        auto *own = static_cast<TextFormat *>(static_cast<IDWriteTextFormat3 *>(f));
+        {
+            LockGuard g(own->mu);
+            d = own->fd;
+        }
+        if (!d.coll) d.coll = ref(dwrite_system_collection());
+        return (bool)d.coll;
+    }
     IDWriteFontCollection *c = NULL;
     if (f->GetFontCollection(&c) || !c) return false;
     d.coll = AppPtr<IDWriteFontCollection>(c);
@@ -668,8 +685,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
         const Props &p = get_range(pos, r);
-        *c = p.coll ? p.coll.get() : dwrite_system_collection();
-        (*c)->AddRef();
+        *c = addref(p.coll ? p.coll.get() : dwrite_system_collection());
         return S_OK;
     }
     HRESULT WINAPI GetFontFamilyNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
@@ -695,22 +711,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!e) return E_INVALIDARG;
-        *e = get_range(pos, r).effect.get();
-        if (*e) (*e)->AddRef();
+        *e = addref(get_range(pos, r).effect.get());
         return S_OK;
     }
     HRESULT WINAPI GetInlineObject(UINT32 pos, IDWriteInlineObject **o, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!o) return E_INVALIDARG;
-        *o = get_range(pos, r).inl.get();
-        if (*o) (*o)->AddRef();
+        *o = addref(get_range(pos, r).inl.get());
         return S_OK;
     }
     HRESULT WINAPI GetTypography(UINT32 pos, IDWriteTypography **t, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!t) return E_INVALIDARG;
-        *t = get_range(pos, r).typo.get();
-        if (*t) (*t)->AddRef();
+        *t = addref(get_range(pos, r).typo.get());
         return S_OK;
     }
     HRESULT WINAPI GetLocaleNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
@@ -1972,6 +1985,7 @@ HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c,
     if (!f) return E_OUTOFMEMORY;
     f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
+    publish(f);
     *out = static_cast<IDWriteTextFormat *>(f);
     return S_OK;
 }
@@ -1996,6 +2010,7 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
     f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     f->fd.axes = std::move(copy);
+    publish(f);
     *out = static_cast<IDWriteTextFormat3 *>(f);
     return S_OK;
 }

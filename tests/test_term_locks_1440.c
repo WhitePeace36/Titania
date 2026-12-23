@@ -16,19 +16,20 @@
  *
  * And a handler that feeds the very MAC hash whose call faulted, then lets the call go on: no overrun of its block buffer.
  *
- * No argument: everything. "term|exit|exitthread NAME", "suspended", "unmap", "handler", "reenter", "waiter|rounds NAME", "deep",
- * "inline", "region": one case. "bench": us
+ * No argument: everything, in processes of its own, four at a time. "term|exit|exitthread|suspended|unmap|handler NAME", "user NAME"
+ * (all of these but exit), "reenter", "waiter|rounds NAME", "deep", "inline", "region": one case. "bench": us
  * from ExitProcess to DLL_PROCESS_DETACH, and of TerminateThread. "x NAME": the child of "exit". */
 #define COBJMACROS
 #include <initguid.h>
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
-#include <dwrite.h>
+#include <dwrite_2.h>
 #include <msxml2.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -343,26 +344,38 @@ static void NTAPI tls_cb(void *m, DWORD reason, void *r)
     TerminateProcess(GetCurrentProcess(), g_child->use(x, sizeof x) ? 42 : 43);
 }
 __attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK term_tls = tls_cb;
-static DWORD child(const char *args)
+static HANDLE start(const char *args)
 {
-    char exe[MAX_PATH], cmd[MAX_PATH + 80]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD c = 0;
+    char exe[MAX_PATH], cmd[MAX_PATH + 80]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
     GetModuleFileNameA(NULL, exe, sizeof exe);
     snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, args);
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 1;
-    if (WaitForSingleObject(pi.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
-    WaitForSingleObject(pi.hProcess, 5000);
-    GetExitCodeProcess(pi.hProcess, &c);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return NULL;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static DWORD finish(HANDLE p, DWORD ms)
+{
+    DWORD c = 0;
+    if (!p) return 1;
+    if (WaitForSingleObject(p, ms) != WAIT_OBJECT_0) TerminateProcess(p, 99);
+    WaitForSingleObject(p, 5000);
+    GetExitCodeProcess(p, &c);
+    CloseHandle(p);
     return c;
+}
+static DWORD child(const char *args) { return finish(start(args), 20000); }
+static void exited(const struct user *u, DWORD c, ULONGLONG ms)
+{
+    CHECK(c == (u->stays ? 7u : 42u), "exit: %s: child %u (7: the process ended in the use)", u->name, (unsigned)c);
+    CHECK(ms < 4500, "exit: %s: took long", u->name);   /* (the runtime ends a hung DLL_PROCESS_DETACH after 5 s) */
 }
 static void t_exit(const struct user *u)
 {
     char a[64];
     snprintf(a, sizeof a, "x %s", u->name);
     ULONGLONG t0 = GetTickCount64();
-    DWORD c = child(a), want = u->stays ? 7 : 42;
-    CHECK(c == want, "exit: %s: child %u (7: the process ended in the use)", u->name, (unsigned)c);
-    CHECK(GetTickCount64() - t0 < 4500, "exit: %s: took long", u->name);   /* (the runtime ends a hung DLL_PROCESS_DETACH after 5 s) */
+    DWORD c = child(a);
+    exited(u, c, GetTickCount64() - t0);
 }
 static DWORD WINAPI idle(void *p) { (void)p; InterlockedIncrement(&g_in); Sleep(INFINITE); return 0; }
 static void bench_child(int n, const struct user *u)
@@ -497,12 +510,13 @@ static HRESULT rg_work(int i)
     return e ? E_FAIL : S_OK;
 }
 static void rg_close(void) { p_clip(g_gfx, 0, 0, 100, 100, 0); }
+static volatile LONG g_quit;   /* the crowd goes home */
 static HRESULT rd_own(int i)   /* what the other threads do: a layout of their own */
 {
     DWRITE_TEXT_METRICS m; DWRITE_TEXT_RANGE all = { 0, g_n }; IDWriteTextLayout *l = NULL;
     HRESULT hr = IDWriteFactory_CreateTextLayout(g_dwf, g_text, g_n, g_fmt, 200, 1000, &l);
     if (hr) return hr;
-    for (int k = 0; k < 4 && !hr; k++) { IDWriteTextLayout_SetFontSize(l, (FLOAT)(9 + (i + k) % 9), all); hr = IDWriteTextLayout_GetMetrics(l, &m); }
+    for (int k = 0; k < 4 && !hr && !g_quit; k++) { IDWriteTextLayout_SetFontSize(l, (FLOAT)(9 + (i + k) % 9), all); hr = IDWriteTextLayout_GetMetrics(l, &m); }
     IDWriteTextLayout_Release(l);
     return hr;
 }
@@ -565,6 +579,47 @@ static void rf_open(void)
     rd_open();
 }
 static HRESULT rf_work(int i) { DWRITE_OVERHANG_METRICS o; HRESULT hr = rd_work(i); return hr ? hr : IDWriteTextLayout_GetOverhangMetrics(g_lay, &o); }
+/* the program's objects that a layout only keeps: nothing but their AddRef and Release is called */
+static ULONG STDMETHODCALLTYPE kp_ref(IDWriteInlineObject *o) { (void)o; InterlockedIncrement(&g_prog); return 1; }
+static IDWriteInlineObjectVtbl kp_vtbl = { io_qi, kp_ref, kp_ref, io_draw, io_metrics, io_over, io_brk };
+static IDWriteInlineObject g_kept = { &kp_vtbl };
+static IDWriteTextLayout2 *g_lay2;
+static void rk_open(void)
+{
+    DWRITE_TEXT_RANGE all = { 0, 9 };
+    rd_open();
+    CHECK(!IDWriteTextLayout_QueryInterface(g_lay, &IID_IDWriteTextLayout2, (void **)&g_lay2) && !IDWriteTextLayout2_SetFontFallback(g_lay2, (IDWriteFontFallback *)&g_kept) &&
+          !IDWriteTextLayout_SetFontCollection(g_lay, (IDWriteFontCollection *)&g_kept, all) && !IDWriteTextLayout_SetDrawingEffect(g_lay, (IUnknown *)&g_kept, all) &&
+          !IDWriteTextLayout_SetInlineObject(g_lay, &g_kept, all) && !IDWriteTextLayout_SetTypography(g_lay, (IDWriteTypography *)&g_kept, all), "rounds: getters");
+}
+static HRESULT rk_work(int i)
+{
+    void *p[5] = { 0 };
+    HRESULT hr = IDWriteTextLayout_GetFontCollection(g_lay, 1, (IDWriteFontCollection **)&p[0], NULL);
+    if (!hr) hr = IDWriteTextLayout_GetDrawingEffect(g_lay, 1, (IUnknown **)&p[1], NULL);
+    if (!hr) hr = IDWriteTextLayout_GetInlineObject(g_lay, 1, (IDWriteInlineObject **)&p[2], NULL);
+    if (!hr) hr = IDWriteTextLayout_GetTypography(g_lay, 1, (IDWriteTypography **)&p[3], NULL);
+    if (!hr) hr = IDWriteTextLayout2_GetFontFallback(g_lay2, (IDWriteFontFallback **)&p[4]);
+    for (int k = 0; k < 5; k++) if (!hr && p[k] != &g_kept) hr = E_FAIL;
+    (void)i;
+    return hr;
+}
+static void rk_close(void) { IDWriteTextLayout2_Release(g_lay2); rd_close(); }
+static IFillLockBytes *g_fill;
+static HRESULT (WINAPI *p_fill)(ILockBytes *, IFillLockBytes **);
+static void rl_open(void)
+{
+    p_fill = (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "StgGetIFillLockBytesOnILockBytes");
+    CHECK(!CreateILockBytesOnHGlobal(NULL, TRUE, &g_lb) && p_fill && !p_fill(&g_mylb, &g_fill), "rounds: IFillLockBytes");
+}
+static HRESULT rl_work(int i)
+{
+    BYTE b[64]; ULONG n = 0;
+    memset(b, i, sizeof b);
+    HRESULT hr = IFillLockBytes_FillAppend(g_fill, b, sizeof b, &n);
+    return hr ? hr : n == sizeof b ? S_OK : E_FAIL;
+}
+static void rl_close(void) { IFillLockBytes_Release(g_fill); ILockBytes_Release(g_lb); }
 static HRESULT rh_work(int i)
 {
     BYTE b[600], d[32];
@@ -586,12 +641,11 @@ static void rc_close(void) { CryptDestroyHash(g_h); CryptDestroyKey(g_k); CryptR
 static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; HRESULT (*crowd)(int); } rounds[] = {
     { "ILockBytes", rs_open_app, rs_work, rs_close, 300, 1 }, { "storage", rs_open_own, rs_work, rs_close, 200 }, { "property set", rp_open, rp_work, rp_close, 200 },
     { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 },
-    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
+    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "getters", rk_open, rk_work, rk_close, 100, 2 }, { "FillAppend", rl_open, rl_work, rl_close, 600, 2 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
     { "busy storage", rs_open_own, rs_work, rs_close, 100, 0, rs_work }, { "busy ILockBytes", rs_open_app, rs_work, rs_close, 100, 1, rs_work }, { "busy property set", rp_open, rp_work, rp_close, 100, 0, rp_work },
     { "busy GDI+", rg_open, rg_work, rg_close, 100, 0, rg_work }, { "busy BCrypt", cng_open, rh_work, rh_close, 150, 0, rh_work }, { "busy CryptoAPI", capi_open, rc_work, rc_close, 150, 0, rc_work } };
 static volatile HRESULT g_hr;
 static DWORD WINAPI rounds_thread(void *p) { const struct rounds *r = p; for (int i = 0;; i++) { r->work(i); InterlockedExchange(&g_in, 1); } }
-static volatile LONG g_quit;
 static DWORD WINAPI crowd_thread(void *p) { const struct rounds *r = p; for (int i = 1; !g_quit; i++) r->crowd(i); return 0; }
 static DWORD WINAPI rounds_probe(void *p) { const struct rounds *r = p; g_hr = r->work(-1); return 0; }
 static void t_rounds(const struct rounds *r)
@@ -773,6 +827,40 @@ static void t_region(void)
     }
 }
 
+/* every case in a process of its own (what an ended thread leaves behind fills 32-bit address space after some 800),
+ * four at a time */
+static struct job { char a[48]; const struct user *exits; ULONGLONG t0; } g_jobs[N(rounds) + 3 * N(users) + 8];
+static int g_njobs;
+static struct job *job(const char *part, const char *name)
+{
+    struct job *j = &g_jobs[g_njobs++];
+    snprintf(j->a, sizeof j->a, name ? "%s \"%s\"" : "%s", part, name);
+    return j;
+}
+static void all(void)
+{
+    HANDLE h[4]; struct job *at[4]; int n = 0, next = 0;
+    for (int i = 0; i < N(rounds); i++) job("rounds", rounds[i].name);
+    for (int i = 0; i < N(users); i++) { job("user", users[i].name); job("x", users[i].name)->exits = &users[i]; if (i < 6) job("waiter", users[i].name); }
+    job("deep", NULL); job("inline", NULL); job("region", NULL); job("reenter", NULL);
+    while (n || next < g_njobs) {
+        while (n < N(h) && next < g_njobs) {
+            struct job *j = &g_jobs[next++];
+            j->t0 = GetTickCount64();
+            if ((h[n] = start(j->a))) at[n++] = j; else CHECK(0, "%s: no process", j->a);
+        }
+        if (!n) break;
+        DWORD k = WaitForMultipleObjects(n, h, FALSE, 1000);
+        if (k >= (DWORD)n) for (k = 0; k < (DWORD)n && GetTickCount64() - at[k]->t0 < 20000; k++) { }
+        if (k == (DWORD)n) continue;
+        struct job *j = at[k];
+        ULONGLONG ms = GetTickCount64() - j->t0;
+        DWORD c = finish(h[k], 0);
+        if (j->exits) exited(j->exits, c, ms); else CHECK(!c, "%s: %u after %u ms", j->a, (unsigned)c, (unsigned)ms);
+        h[k] = h[--n]; at[k] = at[n];
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : NULL, *only = argc > 2 ? argv[2] : NULL;
@@ -793,38 +881,32 @@ int main(int argc, char **argv)
         return 0;
     }
     memset(g_big, 1, BIG);
-    if (!part || !strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
-    if (part && !strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
-    if (!part) for (int i = 0; i < N(rounds); i++) {   /* a process each: what an ended thread leaves behind fills 32-bit address space after some 800 */
-        char a[64];
-        snprintf(a, sizeof a, "rounds \"%s\"", rounds[i].name);
-        DWORD c = child(a);
-        CHECK(!c, "%s: %u", a, (unsigned)c);
-    }
-    if (!part || !strcmp(part, "deep")) t_deep();
-    if (!part || !strcmp(part, "inline")) t_inline();
-    if (!part || !strcmp(part, "region")) t_region();
-    g_gfx = NULL;
-    if (part && strchr("wrdi", part[0]) && strcmp(part, "reenter")) goto done;
+    if (!part) { all(); goto done; }
+    if (!strcmp(part, "waiter")) for (int i = 0; i < 6; i++) if (!only || !strcmp(only, users[i].name)) t_waiter(&users[i]);
+    if (!strcmp(part, "rounds")) for (int i = 0; i < N(rounds); i++) if (!only || !strcmp(only, rounds[i].name)) t_rounds(&rounds[i]);
+    if (!strcmp(part, "deep")) t_deep();
+    if (!strcmp(part, "inline")) t_inline();
+    if (!strcmp(part, "region")) t_region();
+    if (!strcmp(part, "reenter")) { capi_open(); t_reenter(); }
+    if (strchr("wrdi", part[0])) goto done;
+    bool user = !strcmp(part, "user");
     for (int i = 0; i < N(users); i++) {
         const struct user *u = &users[i];
-        if ((only && strcmp(only, u->name)) || (part && !strcmp(part, "reenter"))) continue;
-        if (part && !strcmp(part, "x")) { u->open(); at_work(u, 3); g_child = u; ExitProcess(7); }
-        if (!part || !strcmp(part, "exit")) t_exit(u);
-        if (part && !strcmp(part, "exit")) continue;
+        if (only && strcmp(only, u->name)) continue;
+        if (!strcmp(part, "x")) { u->open(); at_work(u, 3); g_child = u; ExitProcess(7); }
+        if (!strcmp(part, "exit")) { t_exit(u); continue; }
         g_block = 0;
         u->open();
-        if (!part || !strcmp(part, "term")) t_term(u);
-        if ((i < 6 || u->open == ilb_open) && (!part || !strcmp(part, "suspended"))) t_suspended(u);
+        if (user || !strcmp(part, "term")) t_term(u);
+        if ((i < 6 || u->open == ilb_open) && (user || !strcmp(part, "suspended"))) t_suspended(u);
         if (i > 5) continue;
         if (!strcmp(u->name, "CPEncrypt")) continue;   /* (works on a copy) */
-        if (!part || !strcmp(part, "unmap")) t_unmap(u);
-        if (!part || !strcmp(part, "handler")) t_handler(u);
-        if (!part || !strcmp(part, "exitthread")) t_exitthread(u);
+        if (user || !strcmp(part, "unmap")) t_unmap(u);
+        if (user || !strcmp(part, "handler")) t_handler(u);
+        if (user || !strcmp(part, "exitthread")) t_exitthread(u);
     }
-    if (!part || !strcmp(part, "reenter")) { if (part) capi_open(); t_reenter(); }
 done:
-    if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d)\n", g_fail); return 1; }
-    printf("TEST_TERM_LOCKS_1440 OK\n");
+    if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d): %s\n", g_fail, part ? part : "all"); return 1; }
+    if (!part) printf("TEST_TERM_LOCKS_1440 OK\n");   /* (a child's word is not the whole test's) */
     return 0;
 }
