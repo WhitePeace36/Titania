@@ -30,6 +30,7 @@
 #include "rpc_server_flag.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -417,6 +418,7 @@ struct Itf {
     unsigned flags;
     void *callback;               /* RPC_IF_CALLBACK_FN */
     unsigned max_size;            /* MaxRpcSize; 0 is taken as no limit (not recorded) */
+    std::shared_ptr<int> calls;   /* in progress (srv_lock); RpcServerUnregisterIf waits for them after the entry is gone */
 };
 struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
 /* busy: the calls of one thread using it (context handles are serialized, as Windows' default: another call
@@ -471,8 +473,8 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     {
         tt::ScopedLock l(srv_lock);
         if (const Itf *f = find_itf_locked(h.itf, h.vmaj, h.vmin, h.object)) { copy = *f; itf = &copy; }
-        live = itf && (listening || (itf->flags & 1 /* RPC_IF_AUTOLISTEN */));
-        if (live) active_calls++;
+        live = itf && ((listening && !stop_requested) || (itf->flags & 1 /* RPC_IF_AUTOLISTEN */));
+        if (live) { active_calls++; ++*itf->calls; }
     }
     DWORD st = 0;
     RPC_MESSAGE_ msg = {};
@@ -548,7 +550,8 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
      * RPC_S_CALL_FAILED (the i386 client of an x64 server about one run in ten). */
     if (live) {
         tt::ScopedLock l(srv_lock);
-        if (!--active_calls) pthread_cond_broadcast(&srv_cond);
+        --active_calls;
+        if (!--*itf->calls || !active_calls) pthread_cond_broadcast(&srv_cond);
     }
     return ok;
 }
@@ -1456,6 +1459,7 @@ static LONG register_if(const RPC_INTERFACE_ *spec, const GUID *mgr, void *epv, 
     i.flags = flags;
     i.callback = cb;
     i.max_size = max_size;
+    i.calls = std::make_shared<int>(0);
     itfs->push_back(i);
     return 0;
 }
@@ -1473,17 +1477,17 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
     if (mgr && !tt_mem_readable(mgr, sizeof(*mgr))) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(srv_lock);
     if (!itfs) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
-    bool found = false;
+    std::vector<std::shared_ptr<int>> gone;
     for (size_t k = itfs->size(); k-- > 0;) {
         Itf &i = (*itfs)[k];
         if (!spec && (i.flags & 1 /* RPC_IF_AUTOLISTEN */)) continue;
         if (spec && !(i.spec->InterfaceId.guid == spec->InterfaceId.guid && i.spec->InterfaceId.ver.major == spec->InterfaceId.ver.major)) continue;
         if (mgr && !(i.mgr_type == *mgr)) continue;
+        gone.push_back(std::move(i.calls));
         itfs->erase(itfs->begin() + (long)k);
-        found = true;
     }
-    if (!found) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
-    if (wait) while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    if (gone.empty()) return !spec ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
+    if (wait) for (auto &calls : gone) while (*calls) pthread_cond_wait(&srv_cond, &srv_lock);
     return 0;
 }
 static WINAPI LONG tt_RpcServerUnregisterIfEx(const RPC_INTERFACE_ *spec, const GUID *mgr, int rundown)
