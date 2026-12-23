@@ -141,7 +141,8 @@ completion order. `run_dxvk` tests always run inline (GPU, presentation timing).
   too), which hangs `VK_KHR_present_wait` users (VKD3D-Proton). Compare with a native client before
   blaming Titania; restart KWin; Weston (GL) is the reference.
 - Titania hangs can't be debugged with gdb (`ptrace_scope=1`, and the runtime uses SIGTRAP).
-  `kill -ABRT` + `coredumpctl info <pid>` gives host stacks of all threads.
+  `kill -ABRT` + `coredumpctl info <pid>` gives host stacks of all threads (a program that `run_tests.sh` or
+  `sandbox.sh` started makes no core dumps: first `prlimit --pid <pid> --core=unlimited`).
 - CI (`.github/workflows/tests.yml`, pushes to main): `make check`/`check32` in an Arch container (headless
   Weston, lavapipe, private PipeWire); `TITANIA_CI=1` skips what `tests/ci_skip.list` names (one reason
   each); failures are `::error` annotations, the counts a `::notice` (`tests/ci_annotate.py`).

@@ -176,9 +176,12 @@ done
 # 3f. tests/sandbox.sh: nothing of the host is writable, /tmp is empty, the exit code comes back, what is left behind ends
 # (the sleep would hold this pipe for 60 s)
 out=$(timeout -k 2 20 sh tests/sandbox.sh sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A /tmp /dev/shm "/run/user/$(id -u)" | grep -v ":$" | grep .
-    sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none}"; exit 7'); rc=$?
+    sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7'); rc=$?
 ck "sandbox.sh: exit code 7" '[ $rc = 7 ]'
-ck "sandbox.sh: private, empty, read-only host" '[ "$out" = "/tmp/pfx none" ]' || printf '%s\n' "$out"
+ck "sandbox.sh: private, empty, read-only host" '[ "$out" = "/tmp/pfx none core=1" ]' || printf '%s\n' "$out"
+# 3g. A test that ends by a signal leaves no core dump (bug: 5 s for each of them, 25 s in one test)
+ck "run_tests.sh: tests start without core dumps" '[ "$(prlimit --core=unlimited: sh -c "$(grep "^prlimit --pid" tests/run_tests.sh)
+    exec prlimit --core -o SOFT --noheadings" | tr -d " ")" = 1 ]'
 
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"

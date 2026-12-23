@@ -50,6 +50,9 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     exit $rc
 fi
 nlog=0
+# A test may end by a signal on purpose: no core dump of it (5 s each, and one of the user's older dumps goes). 1 byte: with 0
+# the kernel still starts a dump program (core_pattern "|..."). For a dump start the test's program yourself.
+prlimit --pid $$ --core=1: 2>/dev/null
 # SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
 # reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
 case $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) in 0) ;; *) fail=$((fail+1))
