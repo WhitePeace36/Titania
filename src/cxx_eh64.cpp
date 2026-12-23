@@ -83,16 +83,27 @@ bool rva_ok(ULONG64 base, size_t mod_sz, uint64_t off, size_t len)
 }
 
 /* funclets: rdx = establisher frame (as Windows calls them) */
-extern "C" WINAPI void *tt_cxx_call_funclet(void *handler, ULONG64 frame, UINT flags);
+extern "C" WINAPI void *tt_cxx_call_funclet(void *handler, ULONG64 frame, UINT flags, uintptr_t *low);
+/* seh.cpp dstack_low: where this handler's calls into the program start, and who called it */
+extern "C" uintptr_t *tt_eh_low(void);
+extern "C" WINAPI void *tt_eh_call(void *a, void *b, void *c, void *d, void *fn, uintptr_t *low);
+extern "C" void tt_eh_entered(const void *ret, uintptr_t sp);
 __asm__(".globl tt_cxx_call_funclet\n"
         "tt_cxx_call_funclet:\n\t"
+        ".cfi_startproc\n\t"
         "subq $0x28, %rsp\n\t"
+        ".cfi_adjust_cfa_offset 0x28\n\t"
+        "movq %rsp, (%r9)\n\t"
         "movq %rcx, 0x0(%rsp)\n\t"
         "movl %r8d, 0x8(%rsp)\n\t"
         "movq %rdx, 0x10(%rsp)\n\t"
-        "callq *%rcx\n\t"
+        "callq *%rcx\n"
+        ".globl tt_cxx_call_funclet_ret\n.hidden tt_cxx_call_funclet_ret\n"
+        "tt_cxx_call_funclet_ret:\n\t"
         "addq $0x28, %rsp\n\t"
-        "ret\n");
+        ".cfi_adjust_cfa_offset -0x28\n\t"
+        "ret\n\t"
+        ".cfi_endproc\n");
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 /* shortcut: msvcrt.dll's terminate (exit 3) also for ucrtbase's exported copy of this EH runtime (Windows: 0xC0000409);
@@ -358,7 +369,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     int mine = cdepth - 1;
     set_current();
     eh_tls.processing_throw--;
-    void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, 0x100);
+    void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, 0x100, tt_eh_low());
     /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
     while (cdepth > mine) drop_entry(cdepth - 1);
     set_current();
@@ -427,7 +438,7 @@ void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_des
         help[0] = prev;   /* before the destructor, as vcruntime: a collided unwind (it raised) goes on after it */
         if (ui.handler) {
             if (!rva_ok(dc->ImageBase, mod_sz, ui.handler, 1)) terminate_now();
-            tt_cxx_call_funclet(rva<void>(dc->ImageBase, ui.handler), frame, 0x100);
+            tt_cxx_call_funclet(rva<void>(dc->ImageBase, ui.handler), frame, 0x100, tt_eh_low());
         }
         level = prev;
     }
@@ -492,6 +503,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[9] = (ULONG_PTR)(uint32_t)t.end_level | (ULONG_PTR)(uint32_t)t.catch_level << 32;
             cr.ExceptionInformation[10] = CB_FH3;
             CONTEXT scratch;
+            *tt_eh_low() = 1;   /* no more calls into the program from here */
             unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
         }
     }
@@ -729,7 +741,7 @@ void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int l
             if (!tt_peek_ptr(obj, &deref)) terminate_now();
             obj = deref;
         }
-        ((void (WINAPI *)(void *, ULONG64))(dc->ImageBase + u.handler))(obj, frame);
+        tt_eh_call(obj, (void *)frame, nullptr, nullptr, (void *)(dc->ImageBase + u.handler), tt_eh_low());
     }
 }
 void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d,
@@ -780,6 +792,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             cr.ExceptionInformation[9] = (ULONG_PTR)(LONG_PTR)t.end_level;
             cr.ExceptionInformation[10] = CB_FH4;
             CONTEXT scratch;
+            *tt_eh_low() = 1;   /* no more calls into the program from here */
             unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
         }
     }
@@ -900,8 +913,8 @@ extern "C" WINAPI void tt_cxx_throw_impl(void *object, const cxx_exception_type 
     tt_raise_exception_impl(CXX_EXCEPTION, 1 /* EXCEPTION_NONCONTINUABLE */, 4, args, ctx);
     terminate_now();
 }
-static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler3(rec, frame, ctx, dc); }
-static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler4(rec, frame, ctx, dc); }
+static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); return frame_handler3(rec, frame, ctx, dc); }
+static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); return frame_handler4(rec, frame, ctx, dc); }
 /* __C_specific_handler (seh.cpp): an __except frame above a destructor or translator that is running terminates
  * as an FH frame does (vcruntime's guards catch it first; bug: the __except caught it) */
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); check_unwind_mark(rec, frame); }

@@ -2237,7 +2237,7 @@ static void update_now(tt_window *w, UINT f, int depth)
                 }
             }
             uint32_t seq = paint_seq;
-            send_notify(hwnd, WM_PAINT, 0, 0);
+            { tt::KernelCallback kernel; send_notify(hwnd, WM_PAINT, 0, 0); }
             w = tt_window_get(hwnd);
             if (!w || w->destroyed) return;
             if (paint_seq == seq && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) {

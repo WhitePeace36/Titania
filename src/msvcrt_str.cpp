@@ -748,8 +748,16 @@ TT_SEH_PASS_API(void, tt_qsort_s, (void *b, size_t n, size_t sz, cmp_s_fn f, voi
 }
 TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, size_t sz, cmp_fn f))
 {
-    size_t lo = 0, hi = n;
-    while (lo < hi) { size_t mid = (lo + hi) / 2; const void *e = (const char *)b + mid * sz; int c = f(k, e); if (!c) return (void *)e; if (c < 0) hi = mid; else lo = mid + 1; }
+    /* the UCRT's halves: which of several equal elements is found, and the comparisons made, are what programs see */
+    for (const char *lo = (const char *)b; n; ) {
+        size_t half = n / 2;
+        if (!half) return f(k, lo) ? NULL : (void *)lo;
+        size_t before = n & 1 ? half : half - 1;
+        const char *mid = lo + before * sz;
+        int c = f(k, mid);
+        if (!c) return (void *)mid;
+        if (c < 0) n = before; else { lo = mid + sz; n = half; }
+    }
     return NULL;
 }
 

@@ -35,6 +35,7 @@
  * display.
  */
 #include "ui.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "com.h"
 #include "richedit.h"
@@ -1089,12 +1090,16 @@ void paint(re *e, HDC dc)
 
 void notify_selchange(re *e)
 {
+    tt_undo_left();
     if (e->dead || !(e->event_mask & ENM_SELCHANGE) || e->in_notify) return;
     SELCHANGE_ sc = {};
     sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
     sc.seltyp = sc.chrg.cpMin == sc.chrg.cpMax ? 0 : sc.chrg.cpMax - sc.chrg.cpMin > 1 ? (1 | 4) : 1;
-    e->in_notify = true;
-    send_notify(e, &sc.hdr, EN_SELCHANGE);
+    {
+        tt::UnwindUndo on_unwind(e, [](void *p) { ((re *)p)->in_notify = false; });   /* an exception out of the parent's procedure */
+        e->in_notify = true;
+        send_notify(e, &sc.hdr, EN_SELCHANGE);
+    }
     e->in_notify = false;
 }
 void notify_changed(re *e)
@@ -1107,6 +1112,7 @@ void notify_changed(re *e)
         if (e->dead) return;
     }
     if (e->event_mask & ENM_CHANGE) {
+        /* (an exception out of the parent's procedure leaves it masked: recorded on Windows 11) */
         e->event_mask &= ~(DWORD)ENM_CHANGE;
         DWORD during = e->event_mask;
         notify_cmd(e, EN_CHANGE);

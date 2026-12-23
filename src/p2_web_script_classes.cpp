@@ -19,6 +19,7 @@
  * IUnknown identity, and strict guest pointer probing.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/disp_result.h"
@@ -7366,9 +7367,11 @@ static inline bool double_fits_i4(double v)
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
 static thread_local int g_script_call_depth = 0;
+static void script_count_unwound(void *p) { if (p) --*(int *)p; }
 struct ScriptDepthGuard {
     bool ok;
-    ScriptDepthGuard() : ok(g_script_call_depth < 256) { if (ok) g_script_call_depth++; }
+    tt::UnwindUndo on_unwind;   /* an exception out of the program's object */
+    __attribute__((always_inline)) ScriptDepthGuard() : ok(g_script_call_depth < 256), on_unwind(ok ? &g_script_call_depth : nullptr, script_count_unwound) { if (ok) g_script_call_depth++; }
     ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
 };
 static thread_local int g_script_enter_depth = 0;
@@ -7376,15 +7379,17 @@ struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
     bool fired = false;
     bool tracked = false;
-    explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true) : site(s), tracked(track_nesting) {
-        if (site && probe_com_vtable(site, 11)) {
-            if (!tracked || g_script_enter_depth == 0) { fired = true; tt::AppCall app; site->OnEnterScript(); }
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) explicit ScriptEnterGuard(IActiveScriptSite_ *s, bool track_nesting = true)
+        : site(s && probe_com_vtable(s, 11) ? enter(s, !track_nesting || g_script_enter_depth == 0) : nullptr), fired(site && (!track_nesting || g_script_enter_depth == 0)),
+          tracked(track_nesting), on_unwind(site && track_nesting ? &g_script_enter_depth : nullptr, script_count_unwound) {
+        if (site) {
             if (tracked) g_script_enter_depth++;
-        } else {
-            site = nullptr;
         }
     }
+    static IActiveScriptSite_ *enter(IActiveScriptSite_ *s, bool fire) { if (fire) { tt::AppCall app; s->OnEnterScript(); } return s; }
     ~ScriptEnterGuard() {
+        on_unwind.end();   /* (bug: an exception out of OnLeaveScript took the depth down twice) */
         if (site) {
             if (tracked) g_script_enter_depth--;
             if (fired && probe_com_vtable(site, 11)) { tt::AppCall app; site->OnLeaveScript(); }
@@ -7393,7 +7398,8 @@ struct ScriptEnterGuard {
 };
 struct ScriptEnterSuppress {
     bool active;
-    explicit ScriptEnterSuppress(bool on) : active(on) { if (active) g_script_enter_depth++; }
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) explicit ScriptEnterSuppress(bool on) : active(on), on_unwind(on ? &g_script_enter_depth : nullptr, script_count_unwound) { if (active) g_script_enter_depth++; }
     ~ScriptEnterSuppress() { if (active) g_script_enter_depth--; }
 };
 
@@ -8092,6 +8098,17 @@ struct ScriptRuntimeState {
     uint32_t vbs_rnd_seed = 0x50000u; /* 327680: VBScript initial Rnd state */
     DWORD exec_tid = 0;
     int exec_depth = 0;
+    std::vector<DWORD> exec_outer;   /* exec_tid of the calls around the current one */
+    /* a script call starts and ends; mu held */
+    void exec_enter(DWORD tid) { exec_outer.push_back(exec_tid); exec_tid = tid; exec_depth++; }
+    void exec_leave()
+    {
+        DWORD outer = 0;
+        if (!exec_outer.empty()) { outer = exec_outer.back(); exec_outer.pop_back(); }
+        if (--exec_depth > 0) { exec_tid = outer; return; }
+        exec_depth = 0; exec_tid = 0;
+        interrupt_has_custom_ei = false;
+    }
     uint32_t script_interrupted = 0; /* atomic: sticky until SetScriptState/Close */
     bool interrupt_has_custom_ei = false;
     HRESULT interrupt_scode = E_FAIL;
@@ -8144,6 +8161,14 @@ struct ScriptRuntimeState {
         pthread_mutex_destroy(&mu);
     }
 };
+static void script_exec_unwound(void *p)   /* an exception out of a script call: the runtime does not run a script any more */
+{
+    auto *s = (ScriptRuntimeState *)p;
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->exec_leave();
+    pthread_mutex_unlock(&s->mu);
+}
 
 static thread_local bool g_script_has_caller = false;
 static thread_local IServiceProvider_ *g_script_ext_caller = nullptr;
@@ -8152,10 +8177,17 @@ struct ScriptCallerGuard {
     bool prev_has;
     IServiceProvider_ *prev_sp;
     IServiceProvider_ *held_sp = nullptr;
-    ScriptCallerGuard(bool has, IServiceProvider_ *sp)
-        : prev_has(g_script_has_caller), prev_sp(g_script_ext_caller)
+    tt::UnwindUndo on_unwind;   /* both in one entry, has in bit 0 */
+    __attribute__((always_inline)) ScriptCallerGuard(bool has, IServiceProvider_ *sp)
+        : on_unwind([this] {
+              prev_has = g_script_has_caller; prev_sp = g_script_ext_caller;
+              return (void *)((uintptr_t)prev_sp | prev_has);
+          }, [](void *p) {
+              g_script_has_caller = (uintptr_t)p & 1;
+              g_script_ext_caller = (IServiceProvider_ *)((uintptr_t)p & ~(uintptr_t)1);
+          })
     {
-        if (sp && probe_com_ptr(sp)) {
+        if (sp && !((uintptr_t)sp & 1) && probe_com_ptr(sp)) {
             sp->AddRef();
             held_sp = sp;
         }
@@ -9519,7 +9551,6 @@ public:
         }
         ComBox<IActiveScriptSite_> site_ref;
         uint32_t reported_before = 0;
-        DWORD prev_exec_tid = 0;
         if (state_) {
             auto gct = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
             DWORD cur_tid = gct ? gct() : 1;
@@ -9527,12 +9558,11 @@ public:
             site_ref = state_->site;
             if (enter_script) {
                 reported_before = state_->errors_reported;
-                prev_exec_tid = state_->exec_tid;
-                state_->exec_tid = cur_tid;
-                state_->exec_depth++;
+                state_->exec_enter(cur_tid);
             }
             pthread_mutex_unlock(&state_->mu);
         }
+        tt::UnwindUndo exec_unwind(enter_script ? state_.get() : nullptr, script_exec_unwound);
         ScriptEnterGuard eg(enter_script && site_ref ? site_ref->ptr : nullptr, !is_vbs());
         HRESULT hr = S_OK;
         if (is_vbs() && state_ && __atomic_load_n(&state_->script_interrupted, __ATOMIC_ACQUIRE)) {
@@ -9698,16 +9728,12 @@ public:
                 frame->Release();
             }
         }
+        exec_unwind.end();
         if (enter_script && state_) {
             pthread_mutex_lock(&state_->mu);
             bool reported = (state_->errors_reported != reported_before);
             state_->errors_reported = reported_before;
-            state_->exec_depth--;
-            state_->exec_tid = (state_->exec_depth > 0) ? prev_exec_tid : 0;
-            if (state_->exec_depth <= 0) {
-                state_->exec_depth = 0;
-                state_->interrupt_has_custom_ei = false;
-            }
+            state_->exec_leave();
             pthread_mutex_unlock(&state_->mu);
             if (FAILED(hr) && reported) hr = (HRESULT)0x80020101u; /* SCRIPT_E_REPORTED */
         }
@@ -26718,15 +26744,14 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ULONG prev_el = rt_->cur_exec_line;
         LONG prev_ec = rt_->cur_exec_col;
         std::u16string prev_src = std::move(rt_->cur_exec_src);
-        DWORD prev_tid = rt_->exec_tid;
         rt_->cur_src_ctx = src_ctx;
         rt_->cur_start_line = start_line;
         rt_->cur_exec_line = 0;
         rt_->cur_exec_col = 0;
         rt_->cur_exec_src.clear();
-        rt_->exec_tid = cur_tid;
-        rt_->exec_depth++;
+        rt_->exec_enter(cur_tid);
         pthread_mutex_unlock(&rt_->mu);
+        tt::UnwindUndo exec_unwind(rt_.get(), script_exec_unwound);
 
         AddRef();
         ScriptDepthGuard dg;
@@ -26769,18 +26794,14 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         } else if (!dg.ok) {
             hr = E_FAIL;
         }
+        exec_unwind.end();
         pthread_mutex_lock(&rt_->mu);
         rt_->cur_src_ctx = prev_ctx;
         rt_->cur_start_line = prev_sl;
         rt_->cur_exec_line = prev_el;
         rt_->cur_exec_col = prev_ec;
         rt_->cur_exec_src = std::move(prev_src);
-        rt_->exec_depth--;
-        rt_->exec_tid = (rt_->exec_depth > 0) ? prev_tid : 0;
-        if (rt_->exec_depth <= 0) {
-            rt_->exec_depth = 0;
-            rt_->interrupt_has_custom_ei = false;
-        }
+        rt_->exec_leave();
         bool reported = rt_->errors_reported != reported_before;
         rt_->errors_reported = reported_before;   /* this call's reports are its own: a caller's ParseScriptText does not see them */
         rt_->errors_raised = raised_before;

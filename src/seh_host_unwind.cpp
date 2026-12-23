@@ -14,6 +14,9 @@
 #include <unwind.h>
 
 extern "C" bool tt_seh_program_code(DWORD64 ip);   /* seh.cpp */
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
+extern "C" const char tt_eh_call_ret[], tt_cxx_call_funclet_ret[];   /* seh.cpp, cxx_eh64.cpp */
+#include "host_walk.h"
 /* libgcc's unwind-dw2-fde.h has no installed header: its declarations (stable ABI, GCC_3.0) */
 struct dwarf_eh_bases { void *tbase, *dbase, *func; };
 extern "C" const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
@@ -111,11 +114,11 @@ static __attribute__((noinline, no_sanitize_address)) void unwind_copy_raw(void 
 }
 #endif
 
-bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+bool read_rules(uint64_t pc, xmm_rules *out)
 {
     dwarf_eh_bases bases = {};
     const uint8_t *fde = (const uint8_t *)_Unwind_Find_FDE((void *)pc, &bases);
-    if (!fde) return true;
+    if (!fde) { *out = {}; return true; }
     uint32_t len, cie_delta;
     memcpy(&len, fde, 4); memcpy(&cie_delta, fde + 4, 4);
     if (len == 0xffffffffu || len < 4 || !cie_delta) return false;
@@ -143,13 +146,32 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
         }
         if (a.bad) return false;
     } else if (aug[0]) return false;
-    xmm_rules initial = {}, cur;
+    xmm_rules initial = {}, &cur = *out;
     if (r.bad || !run_cfa(r, 0, ~(uint64_t)0, code_align, data_align, &initial, nullptr)) return false;
     cur = initial;
     reader f = { fde + 8, fde + 4 + len, false };
     f.skip_encoded(fde_enc); f.skip_encoded(fde_enc & 0x0f);   /* pc_begin (bases.func has it), pc_range */
     if (z) f.skip(f.uleb());
     if (f.bad || !run_cfa(f, (uint64_t)(uintptr_t)bases.func, pc, code_align, data_align, &cur, &initial)) return false;
+    return true;
+}
+/* The same few call sites are asked for again and again (a fifth of a walk). A slot is filled once and never
+ * changes, so it is read without a lock; Titania's own code only, a library's may be unloaded. */
+struct xmm_slot { uint64_t pc; xmm_rules rules; };   /* pc: 0 free, 1 being filled */
+xmm_slot xmm_slots[256];
+bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+{
+    xmm_rules cur;
+    xmm_slot *s = &xmm_slots[(pc * 0x9E3779B97F4A7C15ull) >> 56];
+    uint64_t have = __atomic_load_n(&s->pc, __ATOMIC_ACQUIRE);
+    if (have == pc) cur = s->rules;
+    else {
+        if (!read_rules(pc, &cur)) return false;
+        if (!have && tt_code_is_titania((const void *)pc) && __atomic_compare_exchange_n(&s->pc, &have, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            s->rules = cur;
+            __atomic_store_n(&s->pc, pc, __ATOMIC_RELEASE);
+        }
+    }
     for (int i = 0; i < XMM_N; i++) {
         const xmm_rule &x = cur.r[i];
         if (x.at == AT_NONE) continue;
@@ -163,14 +185,15 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
     return true;
 }
 
-struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; };
+struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; tt_host_walk_note *note; };
 
 _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
 {
     walk *w = (walk *)arg;
     int exact = 0;
     uint64_t ip = (uint64_t)_Unwind_GetIPInfo(uc, &exact);
-    if (!ip || ++w->frames > 256) return _URC_END_OF_STACK;
+    if (!ip || ++w->frames > 65536) return _URC_END_OF_STACK;
+    if (!exact) ip = tt_real_return(ip, (uintptr_t)_Unwind_GetCFA(uc) - 8);
     if (!w->started) {   /* the handler's own frames, up to the code the signal interrupted (its ip is not a return address) */
         if (!exact) return _URC_NO_REASON;
         w->started = true;
@@ -178,6 +201,10 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
     /* here: ip runs in this frame, the CFA is still the callee's, i.e. this frame's rsp once the callee has returned
      * (for the interrupted frame: its rsp at the fault) and the canonical frame address of the frame before */
     uint64_t cfa = (uint64_t)_Unwind_GetCFA(uc);
+    if (w->note) {
+        if (!w->note->eh_sp && (ip == (uint64_t)tt_eh_call_ret || ip == (uint64_t)tt_cxx_call_funclet_ret)) w->note->eh_sp = cfa;
+        if (w->have && w->note->at >= w->rsp && w->note->at < cfa) w->note->at_ret = ip;
+    }
     if (w->have && !restore_xmm(w->pc, w->rsp, w->rbp, cfa, w->out)) { w->bad = true; return _URC_END_OF_STACK; }
     w->have = false;
     if (tt_seh_program_code(ip)) {
@@ -200,7 +227,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
  * CFI; out is then not to be used. */
 bool tt_host_fault_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, false, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -208,7 +235,7 @@ bool tt_host_fault_caller(CONTEXT *out)
  * (seh.cpp's host_raise_caller): no signal frame, the walk starts with the caller's own frame. */
 bool tt_host_call_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, true, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, true, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -220,10 +247,10 @@ static_assert(offsetof(CONTEXT, Rbx) == 0x90 && offsetof(CONTEXT, Rsp) == 0x98 &
               offsetof(CONTEXT, R13) == 0xe0 && offsetof(CONTEXT, R14) == 0xe8 &&
               offsetof(CONTEXT, R15) == 0xf0 && offsetof(CONTEXT, Rip) == 0xf8,
               "tt_host_ctx_unwind_call CONTEXT offsets");
-extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *));
-static bool host_ctx_walk(CONTEXT *out)
+extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *, tt_host_walk_note *), tt_host_walk_note *note);
+static bool host_ctx_walk(CONTEXT *out, tt_host_walk_note *note)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, false, false, false, false, 0, note };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -245,14 +272,145 @@ __asm__(".pushsection .text\n"
         "    .cfi_escape 0x10,0x0e,0x03,0x73,0xe8,0x01\n"   /* r14 */
         "    .cfi_escape 0x10,0x0f,0x03,0x73,0xf0,0x01\n"   /* r15 */
         "    movq %rsi, %rdi\n"
+        "    movq %rcx, %rsi\n"
         "    call *%rdx\n"
         "    popq %rbx\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_host_ctx_unwind_call, .-tt_host_ctx_unwind_call\n"
         ".popsection\n");
-bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out)
+bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note *note)
 {
-    return tt_host_ctx_unwind_call(captured, out, host_ctx_walk);
+    return tt_host_ctx_unwind_call(captured, out, host_ctx_walk, note);
 }
 #endif
+#include "titania.h"
+#include "util/unwind_undo.h"
+__thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
+__thread tt_pin_list tt_pins;
+static void run_at_end(tt_undo_list &l) { while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj); }   /* the thread ended in a callback */
+/* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself, by TerminateThread or as the main
+ * thread or on a fiber's stack (bug: it stays parked, its thread_locals are never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
+ * of the locks an undo takes, and its lists are whole. The undos drop its pins, not this thread's. */
+void tt_undo_thread_ended(tt_thread *t)
+{
+    const bool self = pthread_equal(t->pthread, pthread_self());
+    if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;   /* (it could not be stopped) */
+    const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();   /* (glibc: pthread_t is the thread pointer) */
+    auto &undos = *(tt_undo_list *)((intptr_t)&tt_undos + there);
+    auto &pins = *(tt_pin_list *)((intptr_t)&tt_pins + there);
+    if (!undos.cap || undos.top == undos.e) return;
+    tt_nosuspend_enter();
+    if (!self) std::swap(tt_pins, pins);
+    run_at_end(undos);
+    if (!self) std::swap(tt_pins, pins);
+    tt_nosuspend_leave();
+}
+static void free_at_thread_end()
+{
+    static thread_local struct at_end { ~at_end() {
+        run_at_end(tt_undos);
+        tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
+    } } at_end;
+    (void)&at_end;
+}
+extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
+{
+    tt_undo_list::entry e = tt_undos.e[i];
+    tt_nosuspend_enter();   /* (ended halfway, the thread would leave an entry twice, or none and what it holds) */
+    memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n() - i - 1) * sizeof e);
+    tt_undos.top--;
+    if (!e.at_end) tt_nosuspend_leave();   /* (it may call the program) */
+#if !TT_64
+    tt_undo_unlink(&e, below);
+#endif
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    e.undo(e.obj);
+    if (e.at_end) tt_nosuspend_leave();
+}
+/* Runs the entries whose frame lies below sp, or below that of a newer entry, on this stack, the newest first (bug: the first
+ * entry of a call further out ended the search), and with self those that this object made at the same frame: it is being made
+ * again, so that call is over. Others of that frame may be of the call that asks. (limit: two objects for the same variable in
+ * one frame go back in the wrong order.) true: one ran */
+static bool undo_left(uintptr_t sp, uintptr_t self)
+{
+    const uint8_t *teb = (const uint8_t *)tt_teb();
+    if (!teb) return false;
+    uintptr_t lo = tt_stack_low(teb), hi = *(const uintptr_t *)(teb + TEB_StackBase);
+    if (sp < lo || sp >= hi) return false;
+    uintptr_t live = sp;
+    bool ran = false;
+    for (unsigned i = tt_undos.n(); i--;) {
+        if (i >= tt_undos.n()) continue;   /* (an undo ended more) */
+        const tt_undo_list::entry &e = tt_undos.e[i];
+        if (e.frame < lo || e.frame >= hi) continue;   /* another stack's */
+        if (e.frame > live) { live = e.frame; continue; }
+        if (e.frame == live && !(self && e.self == self)) continue;
+        tt_undo_take(i, e.frame != live);
+        ran = true;
+    }
+    return ran;
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_left_slow(uintptr_t sp) { undo_left(sp, 0); }
+/* no list yet, but calls in progress whose entries were lost: ~UnwindUndo looks at the last one */
+extern "C" void tt_undo_ready(void)
+{
+    static tt_undo_list::entry stop;
+    if (!tt_undos.e) tt_undos.top = tt_undos.limit = tt_undos.e = &stop + 1;
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_back(uintptr_t self, bool pop)
+{
+    auto place = [self] { unsigned i = tt_undos.n(); while (i && tt_undos.e[i - 1].self != self) i--; return i; };   /* + 1; 0: there was no memory for it */
+    unsigned i = place();
+    if (!i) return;
+    const bool ran = undo_left(tt_undos.e[i - 1].frame, 0);
+    if (!pop || !(i = place())) return;
+    const tt_undo_list::entry e = tt_undos.e[i - 1];
+    tt_nosuspend_enter();
+    memmove(&tt_undos.e[i - 1], &tt_undos.e[i], (tt_undos.n() - i) * sizeof e);
+    tt_undos.top--;
+    tt_nosuspend_leave();
+    if (ran && e.value) e.undo(e.obj);
+}
+extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_grow(uintptr_t frame, uintptr_t self)
+{
+    undo_left(frame, self);
+    const unsigned n = tt_undos.n();
+    if (n < tt_undos.cap) return tt_undos.top;
+    free_at_thread_end();
+    unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
+    tt_nosuspend_enter();
+    auto *e = (tt_undo_list::entry *)realloc(tt_undos.cap ? tt_undos.e - 1 : nullptr, (cap + 1) * sizeof *tt_undos.e);
+    if (!e) {
+        tt_log("no memory: an exception out of this callback leaves the state of its call behind\n");
+        tt_undo_ready();
+        tt_nosuspend_leave();
+        return nullptr;
+    }
+    *e++ = {};
+    e[-1].frame = UINTPTR_MAX;
+    tt_undos = { e + n, e + 24, e, cap };
+    tt_nosuspend_leave();
+    return tt_undos.top;
+}
+extern "C" bool tt_pin_grow(void)
+{
+    free_at_thread_end();
+    unsigned cap = tt_pins.cap ? tt_pins.cap * 2 : 8;
+    tt_nosuspend_enter();
+    void **e = (void **)realloc(tt_pins.e, cap * sizeof *e);
+    if (e) { tt_pins.e = e; tt_pins.cap = cap; }
+    tt_nosuspend_leave();
+    return e;
+}
+extern "C" void tt_pin_drop_older(void *what)
+{
+    for (unsigned i = tt_pins.n; i--;)
+        if (tt_pins.e[i] == what) { tt_pins.e[i] = tt_pins.e[--tt_pins.n]; return; }
+}
+extern "C" unsigned tt_pin_count(const void *what)
+{
+    unsigned c = 0;
+    for (unsigned i = 0; i < tt_pins.n; i++) c += tt_pins.e[i] == what;
+    return c;
+}

@@ -5,6 +5,7 @@
  * ConnectionPoint event sinks, and capture -> target -> bubble dispatch.
  */
 #include "mshtml_internal.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 
@@ -328,6 +329,7 @@ struct EventData {
     bool immediate_stopped = false;
     bool cancel_bubble = false;
     bool dispatching = false;
+    int outer_depth = 0;         /* of the thread that dispatches it, before that */
     USHORT event_phase = 0;
     ULONGLONG time_stamp = 0;
 
@@ -1838,35 +1840,41 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
 {
     static constexpr int kMaxEventDispatchDepth = 64;
     if (!ev || chain.empty()) return true;
-    int depth = get_ev_dispatch_depth();
-    if (depth >= kMaxEventDispatchDepth) return true;
-
-    std::u16string ev_type;
-    bool bubbles = false;
-    pthread_mutex_lock(&ev->mu_);
-    if (ev->dispatching) {
-        pthread_mutex_unlock(&ev->mu_);
-        return true;
-    }
-    ev->dispatching = true;
-    ev_type = normalize_ev_name(ev->type, true);
-    bubbles = ev->bubbles;
-    ev->ie9_mode = ie9;
-    pthread_mutex_unlock(&ev->mu_);
-
     struct DispatchGuard {
         std::shared_ptr<EventData> ev;
-        int prev_depth;
-        DispatchGuard(std::shared_ptr<EventData> e, int d) : ev(std::move(e)), prev_depth(d) {
-            set_ev_dispatch_depth(d + 1);
+        EventData *mine = nullptr;   /* null: it is being dispatched already */
+        tt::UnwindUndo on_unwind;    /* an exception out of a listener */
+        __attribute__((always_inline)) explicit DispatchGuard(std::shared_ptr<EventData> e) : ev(std::move(e)), on_unwind([this] {
+            tt::ScopedLock l(ev->mu_);
+            if (!ev->dispatching) {
+                mine = ev.get();
+                ev->dispatching = true;
+                ev->outer_depth = get_ev_dispatch_depth();
+            }
+            return (void *)mine;
+        }, done) {
+            if (mine) set_ev_dispatch_depth(mine->outer_depth + 1);
         }
-        ~DispatchGuard() {
-            pthread_mutex_lock(&ev->mu_);
-            ev->dispatching = false;
-            pthread_mutex_unlock(&ev->mu_);
-            set_ev_dispatch_depth(prev_depth);
+        static void done(void *p) {
+            EventData *e = (EventData *)p;
+            if (!e) return;
+            int outer = e->outer_depth;
+            pthread_mutex_lock(&e->mu_);
+            e->dispatching = false;
+            pthread_mutex_unlock(&e->mu_);
+            set_ev_dispatch_depth(outer);
         }
-    } dguard(ev, depth);
+        ~DispatchGuard() { done(mine); }
+    };
+    tt_undo_left();
+    DispatchGuard dguard(ev);
+    if (!dguard.mine || ev->outer_depth >= kMaxEventDispatchDepth) return true;
+
+    pthread_mutex_lock(&ev->mu_);
+    std::u16string ev_type = normalize_ev_name(ev->type, true);
+    bool bubbles = ev->bubbles;
+    ev->ie9_mode = ie9;
+    pthread_mutex_unlock(&ev->mu_);
 
     if (ev_type.empty()) return true;
 
@@ -2056,6 +2064,7 @@ HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
         ev = tt_mshtml_make_event_data(ev_name, EventKind::Event, bubbles, true, false);
         if (!ev) return E_OUTOFMEMORY;
     } else {
+        tt_undo_left();
         pthread_mutex_lock(&ev->mu_);
         if (ev->dispatching) {
             pthread_mutex_unlock(&ev->mu_);
@@ -2089,6 +2098,7 @@ HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> 
     if (!evt_unk) return E_INVALIDARG;
     auto ev = tt_mshtml_extract_event_data(static_cast<tt::IUnknown *>(evt_unk));
     if (!ev) return E_INVALIDARG;
+    tt_undo_left();
     pthread_mutex_lock(&ev->mu_);
     if (ev->dispatching) {
         pthread_mutex_unlock(&ev->mu_);

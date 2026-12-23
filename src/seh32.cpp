@@ -21,6 +21,9 @@
 #ifndef __x86_64__
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/kernel_callback.h"
+#include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -461,11 +464,7 @@ static __thread int top_filter_depth;         /* same-filter re-entrancy depth *
 static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatcher */
 /* the lowest address code of this thread may run at: below StackLimit lies the room for the handlers of a stack
  * overflow (64 KiB at most; bug: RtlUnwind in such a handler refused its frames, STATUS_INVALID_DISPOSITION) */
-static uintptr_t stack_low(void)
-{
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), alloc = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack);
-    return alloc && alloc < lo && lo - alloc <= 0x10000 ? alloc : lo;
-}
+static uintptr_t stack_low(void) { return tt_stack_low(tt_teb()); }
 /* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
  * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
  * call deeper on the stack, which includes most real crashes) */
@@ -485,10 +484,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp *
 extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
-    while (tt_unwind_locks.n && sp > tt_unwind_locks.e[tt_unwind_locks.n - 1].frame && on_this_stack(tt_unwind_locks.e[tt_unwind_locks.n - 1].frame)) {
-        const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
-        l.drop(l.obj);
-    }
+    tt_unwind_entries_drop(tt_unwind_locks, sp, [](uintptr_t frame, uintptr_t to) { return to > frame && on_this_stack(frame); });
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 static bool frame_left32(uintptr_t f, uintptr_t sp) { return sp > f && on_this_stack(f); }
@@ -836,21 +832,6 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
 
-/* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
- * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
- * first_frames). (Other faults of a chain: the walk of dispatch_exception.) */
-static bool chain_cleared(void)
-{
-    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
-    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
-        void *next = nullptr, *handler = nullptr;
-        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
-        if (!handler && !next) return true;
-        if ((uintptr_t)next <= (uintptr_t)f) return false;
-        f = (EXCEPTION_REGISTRATION_RECORD *)next;
-    }
-    return false;
-}
 /* ------------------------------------------------------------------ dispatch */
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
@@ -872,14 +853,15 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, bool no_filter)
+enum class TopFilter { Ask, Skip };   /* (a type of its own: neither the exit code nor a bool can land there) */
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code, TopFilter filter)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
-    else if (!no_filter) {
+    else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -948,7 +930,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     tt_seh_log_details(rec);
     if (tt_debug) tt_diag_dump_flight_recorder("unhandled_exception");
     if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
-    tt_exit_process((int)rec->ExceptionCode);
+    tt_exit_process((int)(exit_code ? exit_code : rec->ExceptionCode));
 }
 
 /* Like RtlpExecuteHandlerForException, every handler runs with a registration record of the
@@ -959,6 +941,99 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
  * the top frame, and the next exception loops forever. A nested exception raised inside a
  * handler meets the record and is told which frame was being handled (ExceptionNestedException). */
 #define EXCEPTION_NESTED_CALL 0x10
+/* tt::UnwindUndo and tt::KernelCallback (util/unwind_undo.h, kernel_callback.h). Their records are known by their entries, not
+ * by what the stack holds: after a jump that leaves fs:0 as it was in the callback (__builtin_longjmp), fs:0 names a record of
+ * a call that is gone, and so does the Next of a record that the program makes then (bug: the next exception followed the
+ * remains and the process died of a stack overflow). shortcut: not known any more once the entry is gone: a program that kept
+ * such an fs:0 (setjmp) over a later API call and sets it again. */
+extern "C" __attribute__((cdecl)) int tt_undo_record_handler(void *, void *, void *, void *) { return ExceptionContinueSearch; }
+extern "C" void tt_kernel_callback_undo(void *) {}
+static bool undo_intact(const tt_undo_list::entry &e)
+{
+    void *w[3];
+    for (int i = 0; i < 3; i++) if (!tt_peek_ptr((void **)e.self + i, &w[i])) return false;
+    return (uintptr_t)w[0] == e.next && w[1] == (void *)tt_undo_record_handler && (uintptr_t)w[2] == e.frame;
+}
+/* does a chain of records begin at f? What a gone record's place holds by now, a saved ebp and a return address for the most
+ * part, leads to no end of the chain and to no record of ours */
+static bool undo_program(const void *f)
+{
+    for (size_t steps = walk_limit(); steps; steps--) {
+        void *next, *handler;
+        /* (bug: { -1, an address on the stack }, the end of an MSVC C++ frame, was called as a handler) */
+        if (!frame_ok((EXCEPTION_REGISTRATION_RECORD *)f) || !tt_peek_ptr(f, &next) || !tt_peek_ptr((void **)f + 1, &handler) ||
+            ((uintptr_t)handler >= stack_low() && (uintptr_t)handler < *(uintptr_t *)(tt_teb() + TEB_StackBase)) || !tt_code_executable(handler)) return false;
+        if (next == REG_END) return true;
+        for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return true;
+        if ((uintptr_t)next <= (uintptr_t)f) return false;
+        f = next;
+    }
+    return false;
+}
+/* the entry whose record f is; nullptr: a record of the program, maybe at the place of one that is gone. All below live is gone. */
+static const tt_undo_list::entry *undo_entry(const void *f, uintptr_t live)
+{
+    for (unsigned i = tt_undos.n(); i--;) {
+        const tt_undo_list::entry &e = tt_undos.e[i];
+        if (e.self != (uintptr_t)f || !e.next) continue;
+        return e.self < live || undo_intact(e) || !undo_program(f) ? &e : nullptr;
+    }
+    return nullptr;
+}
+/* is the call of record u's function one that Windows' kernel makes? (its tt::KernelCallback may not be in the chain itself) */
+static bool undo_kernel(const tt_undo_list::entry &u, uintptr_t live)
+{
+    for (unsigned i = tt_undos.n(); i--;) {
+        const tt_undo_list::entry &e = tt_undos.e[i];
+        void *ret;
+        if (e.frame == u.frame && e.undo == tt_kernel_callback_undo && e.self >= live && undo_intact(e) &&
+            tt_peek_ptr((void **)e.frame + 1, &ret) && ret == e.obj) return true;
+    }
+    return false;
+}
+extern "C" void tt_undo_unlink(const tt_undo_list::entry *e, bool below)
+{
+    if (!e->next) return;
+    for (unsigned i = 0; i < tt_undos.n(); i++) {
+        tt_undo_list::entry &o = tt_undos.e[i];
+        if (o.next != e->self) continue;
+        if (undo_intact(o)) *(uintptr_t *)o.self = e->next;
+        o.next = e->next;
+    }
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head(), *const next = (EXCEPTION_REGISTRATION_RECORD *)e->next;
+    if ((uintptr_t)f == e->self || (below && (uintptr_t)f < e->self)) { chain_set(next); return; }
+    /* a record of the program names it only from below what follows the calls that are gone */
+    uintptr_t live = 0, end = e->next;
+    while (const tt_undo_list::entry *o = undo_entry((void *)end, end + 1)) end = o->next;
+    for (size_t steps = walk_limit(); steps && (uintptr_t)f < end; steps--) {
+        void *link;
+        if (const tt_undo_list::entry *o = undo_entry(f, live)) link = (void *)o->next;
+        else if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &link)) return;
+        else if ((uintptr_t)link == e->self) { f->Next = next; return; }
+        else if ((uintptr_t)link <= (uintptr_t)f && !undo_entry(link, (uintptr_t)f + 1)) return;
+        live = std::max(live, (uintptr_t)f + 1);
+        f = (EXCEPTION_REGISTRATION_RECORD *)link;
+    }
+}
+/* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
+ * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
+ * first_frames). (Other faults of a chain: the walk of dispatch_exception.) A call that a jump left with its fs:0 has no record any more,
+ * whatever lies there: its entry says where the chain goes on. live: all below it is gone. */
+static bool chain_cleared(uintptr_t live)
+{
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
+        void *next = nullptr, *handler = nullptr;
+        const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
+        live = std::max(live, (uintptr_t)f + 1);
+        if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
+        if (!handler && !next) return true;
+        if ((uintptr_t)next <= (uintptr_t)f && !undo_entry(next, live)) return false;
+        f = (EXCEPTION_REGISTRATION_RECORD *)next;
+    }
+    return false;
+}
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
@@ -975,37 +1050,28 @@ struct seh32_fiber_state {
     int top_filter_depth;
     bool top_filter_unhandled;
     int dispatch_held;
+    tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
 };
+extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
 extern "C" void *tt_seh_fiber_swap(void *to_raw)
 {
-    seh32_fiber_state cur = {};
-    cur.veh_calls = veh_calls;
-    cur.top_filter_frame = top_filter_frame;
-    cur.top_filter_fn = top_filter_fn;
-    cur.top_filter_depth = top_filter_depth;
-    cur.top_filter_unhandled = top_filter_unhandled;
-    cur.dispatch_held = dispatch_held;
-    if (auto *slot = (seh32_fiber_state *)to_raw) {
-        veh_calls = slot->veh_calls;
-        top_filter_frame = slot->top_filter_frame;
-        top_filter_fn = slot->top_filter_fn;
-        top_filter_depth = slot->top_filter_depth;
-        top_filter_unhandled = slot->top_filter_unhandled;
-        dispatch_held = slot->dispatch_held;
-        *slot = cur;
-        return slot;
-    }
-    auto *slot = (seh32_fiber_state *)calloc(1, sizeof(seh32_fiber_state));
-    if (slot) *slot = cur;
-    veh_calls = {};
-    top_filter_frame = 0;
-    top_filter_fn = nullptr;
-    top_filter_depth = 0;
-    top_filter_unhandled = false;
-    dispatch_held = 0;
+    auto *slot = (seh32_fiber_state *)to_raw;
+    if (!slot) slot = (seh32_fiber_state *)calloc(1, sizeof *slot);
+    auto swap = [](seh32_fiber_state *s) __attribute__((always_inline)) {
+        std::swap(s->veh_calls, veh_calls);
+        std::swap(s->top_filter_frame, top_filter_frame);
+        std::swap(s->top_filter_fn, top_filter_fn);
+        std::swap(s->top_filter_depth, top_filter_depth);
+        std::swap(s->top_filter_unhandled, top_filter_unhandled);
+        std::swap(s->dispatch_held, dispatch_held);
+        tt_undo_swap(s->undos);
+    };
+    if (slot) swap(slot);
+    else { seh32_fiber_state lost = {}; swap(&lost); lost.undos.drop(); }   /* no memory */
+    tt_undo_ready();
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos.drop(); free(raw); }
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present. */
@@ -1081,6 +1147,7 @@ static __thread const EXCEPTION_RECORD *kued_dbg_done_rec;
 static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh);
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
+    uintptr_t live = ctx->Esp;   /* no record in use lies below it */
     bool skip_dbg = (kued_dbg_done_rec == rec);
     if (skip_dbg) kued_dbg_done_rec = nullptr;
     tt_exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0),
@@ -1126,11 +1193,16 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
-    if (chain_cleared()) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, true);
+    if (chain_cleared(live)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, 0, TopFilter::Skip);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    DWORD exit_code = 0;
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {   /* (a NULL link: frame_ok fails it, EXCEPTION_STACK_INVALID) */
         void *next_raw = nullptr, *handler_raw = nullptr;
+        const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
+        if (u && undo_kernel(*u, live)) { exit_code = 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */; break; }
+        live = std::max(live, (uintptr_t)f + 1);
+        if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw) ||
             !safeseh_valid(handler_raw)) {
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
@@ -1146,7 +1218,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
             if ((uintptr_t)dispatcher > (uintptr_t)nested) nested = (EXCEPTION_REGISTRATION_RECORD *)dispatcher;
             if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
-            if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+            if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f && !undo_entry(next_raw, live)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
             f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
             continue;
         }
@@ -1162,10 +1234,10 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
             tt_log("exception handler %p returned invalid disposition %d\n", handler_raw, r);
         if (!tt_peek_ptr(&f->Next, &next_raw)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
-        if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f && !undo_entry(next_raw, live)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, false);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, exit_code, TopFilter::Ask);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)
@@ -1211,11 +1283,13 @@ static void __attribute__((noreturn, noinline)) raise_exception32(DWORD code, DW
     dispatch_exception(&rec, ctx);
 }
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 static void __attribute__((noreturn, noinline)) rtl_raise32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     capture_extra_context32(ctx);
+    ctx->Eip = (DWORD)tt_real_return(ctx->Eip, ctx->Esp - 8);   /* (the return address of "ret 4") */
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     raise_via_kued32(rec, ctx, ymmh);
 }
@@ -1238,21 +1312,38 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
 {
     (void)ip;   /* x86 RtlUnwind returns to its caller; the caller jumps to the target itself */
     EXCEPTION_RECORD local = {};
-    if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
+    if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)tt_real_return(ctx->Eip, ctx->Esp - 20); rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     ctx->Eax = (DWORD)(uintptr_t)retval;   /* visible to unwind handlers, which may mutate it (Win11 RtlUnwind) */
-    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head(), *const first = f;
     size_t steps = walk_limit();
+    uintptr_t live = ctx->Esp;   /* no record in use lies below it */
+    bool undo_only = false;
     /* a NULL link is no chain end: frame_ok fails it (STATUS_BAD_STACK, bug: the unwind returned as if done) */
     for (; f != REG_END && (!end || f != end) && steps; steps--) {
         /* the chain grows down: a frame above the target means the target is not on it (NT's RtlUnwind; bug: every
          * handler of the stack ran, the chain was left empty and RtlUnwind returned as if it had found the target) */
-        if (end && (uintptr_t)f > (uintptr_t)end) unwind_raise(0xC0000029u /* STATUS_INVALID_UNWIND_TARGET */, rec);
+        if (end && (uintptr_t)f > (uintptr_t)end) {
+            if (const tt_undo_list::entry *gone = undo_entry(end, (uintptr_t)f)) { end = (void *)gone->next; continue; }
+            unwind_raise(0xC0000029u /* STATUS_INVALID_UNWIND_TARGET */, rec);
+        }
+        if (const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr) {
+            EXCEPTION_REGISTRATION_RECORD *const after = (EXCEPTION_REGISTRATION_RECORD *)u->next;
+            undo_only = !undo_kernel(*u, live) && (undo_only || f == first);
+            live = std::max(live, (uintptr_t)f + 1);
+            unwind_calls_left(u->frame + 1);
+            if (chain_head() == f) chain_set(after);   /* (else tt_undo_unlink did) */
+            f = chain_head();
+            continue;
+        }
+        live = std::max(live, (uintptr_t)f + 1);
+        undo_only = false;
         void *next_raw = nullptr, *handler_raw = nullptr;
         /* (bug: STATUS_INVALID_DISPOSITION) */
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
         EXCEPTION_REGISTRATION_RECORD *dispatcher = nullptr;
-        unwind_calls_left((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        unwind_calls_left((uintptr_t)f);
         /* Push unwind dispatcher record on FS:[0] (RtlpExecuteHandlerForUnwind) so collided unwinds
          * report ExceptionCollidedUnwind with f instead of re-executing f's handler. */
         unwind_record urec;
@@ -1281,13 +1372,15 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         if (!tt_peek_ptr(&f->Next, &next_raw)) unwind_raise(0xC0000028u, rec);
         EXCEPTION_REGISTRATION_RECORD *next = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
         /* the chain grows down: a link to itself or below (NULL too) goes in circles (bug: the handler ran until the walk limit) */
-        if (next != REG_END && (uintptr_t)next <= (uintptr_t)f) unwind_raise(0xC0000028u, rec);
+        if (next != REG_END && (uintptr_t)next <= (uintptr_t)f && !undo_entry(next, live)) unwind_raise(0xC0000028u, rec);
         chain_set(next);
         f = next;
     }
     if (!steps && f != REG_END && f != end) unwind_raise(0xC0000028u, rec);   /* walk limit: the chain did not end */
     if (end && f != end) unwind_raise(0xC0000029u, rec);   /* the chain ended below a target not on it */
-    if (end) unwind_calls_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
+    /* the caller (__except, catch) continues in the frame of 'end'. Only our own undo records on the way: a longjmp that is reported
+     * because of them, to a frame that can lie far below 'end': the locks (tt::UnwindLock) of calls in between are still held */
+    if (end && !undo_only) unwind_calls_left((uintptr_t)end);
     restore_context(ctx);
 }
 
@@ -2542,6 +2635,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 {
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
+    if (only == 0x7E57000A) return arg ? tt_undos.n() : 0;   /* as seh.cpp */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
@@ -2576,7 +2670,7 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
     if (!ctxp || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
     ULONG_PTR lo = (ULONG_PTR)stack_low(), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     ULONG_PTR *r = (ULONG_PTR *)ctxp;
-    ULONG_PTR ebp = r[0], pc = r[1];
+    ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     ULONG got = 0;
     for (ULONG i = 0; i < count; i++) {
         if (!tt_pc_is_guest_code((uintptr_t)pc)) break;

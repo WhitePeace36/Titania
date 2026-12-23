@@ -139,6 +139,7 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
             if (r.bottom > cr.bottom) r.bottom = cr.bottom;
             if (r.left >= r.right || r.top >= r.bottom) continue;
         }
+        tt::KernelCallback kernel;
         if (!fn(HMONITOR_OF(i), NULL, &r, lp)) return FALSE;
     }
     return TRUE;
@@ -1378,12 +1379,11 @@ void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_
     rc->bottom = mpr.top + MulDiv_(rc->bottom - mpr.top, (int)cdpi, (int)wdpi);
 }
 
-/* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
- * the procedure set meanwhile. The process context is known here: creating the window decided it. */
-LRESULT tt_user32::call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
+WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx)
 {
-    uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-    thread_dpi_ctx = w->dpi_ctx == (pc ? pc : DPI_CTX_UNAWARE) ? 0 : w->dpi_ctx;
+    uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
+    tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx; });
+    thread_dpi_ctx = ctx;
     LRESULT r = p(h, m, wp, lp);
     thread_dpi_ctx = saved;
     return r;
@@ -1395,9 +1395,10 @@ static WINAPI BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system_
 /* the calling thread's awareness, as on Windows, but only where it applies: a process aware by its
  * manifest alone works in logical units and is told so (programs scale their drawing by this) */
 static WINAPI BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx() & 0xf) != 0 && __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE); }
-static WINAPI HANDLE tt_GetThreadDpiAwarenessContext(void) { return (HANDLE)(uintptr_t)current_dpi_ctx(); }
+static WINAPI HANDLE tt_GetThreadDpiAwarenessContext(void) { tt_undo_left(); return (HANDLE)(uintptr_t)current_dpi_ctx(); }
 static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
 {
+    tt_undo_left();   /* the context of a window procedure that a jump left */
     uint32_t c = dpi_ctx_value(h);
     /* a system aware context with 96 stays valid: one a thread took before the process became aware
      * by API can be restored (bug: SetThreadDpiAwarenessContext(saved 0x6011) failed afterwards) */

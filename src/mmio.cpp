@@ -11,6 +11,7 @@
  * Also: PlaySoundA, sndPlaySoundA/W (on top of PlaySoundW) and the GetClassLong(Ptr)A/W family.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
@@ -105,8 +106,8 @@ struct mmio {
     bool own_buf, mem, can_expand, wide;
     IOPROC proc;             /* the program's I/O procedure (wide: it takes WCHAR names) */
     proc_entry *entry;       /* its table entry (in use while open), NULL for MMIOINFO.pIOProc */
-    int users;
-    bool closing;
+    unsigned users;          /* calls that use it, and in one word (an unuse must not look at a freed one): */
+    static constexpr unsigned CLOSED = 1u << 31;   /* off the list: the last user frees it, so no other file gets its handle before */
     mmio *next_open;
 };
 }
@@ -272,7 +273,6 @@ static LONG dev_write(mmio *m, LONG pos, const char *buf, LONG n, bool locked = 
  * bug: it was read through) */
 static mmio *open_files;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t files_idle = PTHREAD_COND_INITIALIZER;
 static HANDLE publish(mmio *m)
 {
     m->info.hmmio = (HANDLE)m;
@@ -281,25 +281,36 @@ static HANDLE publish(mmio *m)
     pthread_mutex_unlock(&files_lock);
     return (HANDLE)m;
 }
-struct MmioUse;
-static thread_local MmioUse *tls_mmio_use = nullptr;
+static void mmio_free(mmio *m)
+{
+    if (m->own_buf) free(m->info.pchBuffer);
+    pthread_mutex_destroy(&m->mu);
+    free(m);
+}
 struct MmioUse {
-    mmio *m = nullptr;
-    MmioUse *prev = nullptr;
-    explicit MmioUse(HANDLE h)
+    mmio *const m;
+    const bool calls;            /* it has a procedure (closed_ioproc keeps that true) */
+    /* an exception out of the program's MMIOPROC, or the thread's end in it. Without a procedure nothing leaves the call */
+    union { tt::UnwindUndo use_unwind; };
+    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), calls(m && m->proc) { if (calls) new (&use_unwind) tt::UnwindUndo(m, unuse, true, false); }   /* (recorded: after a jump out of the procedure fs:0 is the program's record) */
+    static mmio *use(HANDLE h)
     {
-        if (!h) return;
+        if (!h) return nullptr;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
-            if ((HANDLE)x == h && !x->closing) { m = x; m->users++; break; }
-        if (m) { prev = tls_mmio_use; tls_mmio_use = this; }
+            if ((HANDLE)x == h) { __atomic_add_fetch(&x->users, 1, __ATOMIC_RELAXED); return x; }
+        return nullptr;
     }
-    ~MmioUse()
+    static void unuse(void *p)
     {
+        mmio *m = (mmio *)p;
         if (!m) return;
-        tls_mmio_use = prev;
-        tt::ScopedLock l(files_lock);
-        if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
+        if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0)) mmio_free(m);
+    }
+    __attribute__((always_inline)) ~MmioUse()
+    {
+        if (calls) use_unwind.~UnwindUndo();
+        unuse(m);
     }
     MmioUse(const MmioUse &) = delete;
     MmioUse &operator=(const MmioUse &) = delete;
@@ -588,38 +599,40 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
     free(w);
     return h;
 }
+/* the procedure of a closed file: a call that is still running in it must not reach the program's again */
+static WINAPI LRESULT closed_ioproc(char *, UINT, LPARAM, LPARAM) { return -1; }
+/* takes the file off the list; false: another mmioClose did */
+static bool unlink_file(mmio *m)
+{
+    tt::ScopedLock l(files_lock);
+    mmio **pp = &open_files;
+    while (*pp && *pp != m) pp = &(*pp)->next_open;
+    if (!*pp) return false;
+    *pp = m->next_open;
+    __atomic_or_fetch(&m->users, mmio::CLOSED, __ATOMIC_RELAXED);
+    return true;
+}
+/* Recorded on Windows 11: no wait for calls that are still inside the MMIOPROC, on whichever thread or fiber (0; they go on);
+ * the file is open until MMIOM_CLOSE returned, so an exception, a jump or the thread's end in it leaves it open, and a close
+ * during it sends another one (both return 0). */
 static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
 {
-    for (MmioUse *u = tls_mmio_use; u; u = u->prev)
-        if ((HANDLE)u->m == h) return MMIOERR_CANNOTCLOSE;
-    mmio *m = nullptr;
-    {
-        tt::ScopedLock l(files_lock);
-        for (mmio **pp = &open_files; *pp; pp = &(*pp)->next_open)
-            if ((HANDLE)*pp == h && !(*pp)->closing) {
-                m = *pp;
-                m->closing = true;
-                *pp = m->next_open;
-                m->next_open = nullptr;
-                break;
-            }
-        if (!m) return MMSYSERR_INVALHANDLE;
-        while (m->users != 0) pthread_cond_wait(&files_idle, &files_lock);
-    }
+    MmioUse u(h);
+    mmio *m = u.get();
+    if (!m || (!u.calls && !unlink_file(m))) return MMSYSERR_INVALHANDLE;
     UINT r = 0;
-    if (m->fh != INVALID_HANDLE_VALUE) {
-        if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE;
-        if (!(flags & MMIO_FHOPEN) && !((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_CloseHandle, "kernel32", "CloseHandle"))(m->fh)) r = MMIOERR_CANNOTCLOSE;
-    } else if (m->proc) {
-        if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE;
-        LRESULT c = send(m, MMIOM_CLOSE, (LPARAM)flags, 0);
+    tt::ScopedLock ml(m->mu);
+    if (!flush_buf(m, true)) r = MMIOERR_CANNOTWRITE;
+    if (u.calls) {
+        if (m->proc == closed_ioproc) return MMSYSERR_INVALHANDLE;   /* closed since the lookup */
+        LRESULT c = send_locked(m, MMIOM_CLOSE, (LPARAM)flags, 0);
         if (c) r = (UINT)c;
-        proc_release(m->entry);
+        if (unlink_file(m)) { m->proc = closed_ioproc; proc_release(m->entry); }
+    } else if (m->fh != INVALID_HANDLE_VALUE) {
+        HANDLE fh = m->fh;
+        m->fh = INVALID_HANDLE_VALUE;   /* a call that already found the file must not use a handle the program gets next */
+        if (!(flags & MMIO_FHOPEN) && !((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_CloseHandle, "kernel32", "CloseHandle"))(fh)) r = MMIOERR_CANNOTCLOSE;
     }
-    if (m->own_buf) free(m->info.pchBuffer);
-    m->info.hmmio = nullptr;
-    pthread_mutex_destroy(&m->mu);
-    free(m);
     return r;
 }
 static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)

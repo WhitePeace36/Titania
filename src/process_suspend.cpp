@@ -2782,6 +2782,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
     { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
     { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+    { extern void tt_undo_thread_ended(tt_thread *); tt_undo_thread_ended(t); }   /* this pthread parks: no destructor runs its list */
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
     { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED (and its map entry) */

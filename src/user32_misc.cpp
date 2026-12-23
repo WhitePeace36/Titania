@@ -2227,17 +2227,8 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return false;
-    struct src_guard {
-        uint32_t dev, org;
-        src_guard(uint16_t s) : dev(cur_input_src_device), org(cur_input_src_origin)
-        {
-            cur_input_src_device = s & 0xFFu;
-            cur_input_src_origin = (s >> 8) & 0xFFu;
-        }
-        ~src_guard() { cur_input_src_device = dev; cur_input_src_origin = org; }
-    };
     auto mouse_hook_eats_src = [&](MSG *mm, LRESULT htr) -> bool {
-        src_guard sg(input_src);
+        input_src_scope sg(input_src);
         return mouse_hook_eats(mm, htr, remove, extra, orig, queued);
     };
     bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;

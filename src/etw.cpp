@@ -8,6 +8,7 @@
  * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "util/filetime.h"
 #include "com.h"
 #include "etw_int.h"
@@ -405,13 +406,6 @@ pthread_mutex_t etw_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t etw_cb_done = PTHREAD_COND_INITIALIZER;
 pthread_cond_t etw_trace_cv = PTHREAD_COND_INITIALIZER;
 
-struct ActiveCbFrame {
-    uint32_t slot;
-    uint32_t tag;
-    ActiveCbFrame *prev;
-};
-__thread ActiveCbFrame *tls_active_cb_head;
-
 struct ActiveClassicCb {
     bool active;
     ULONG64 session_handle;
@@ -419,14 +413,6 @@ struct ActiveClassicCb {
     UCHAR level;
 };
 __thread ActiveClassicCb tls_classic_cb;
-
-static uint32_t self_cb_count_on_slot(uint32_t idx, uint32_t tag)
-{
-    uint32_t n = 0;
-    for (ActiveCbFrame *f = tls_active_cb_head; f; f = f->prev)
-        if (f->slot == idx && f->tag == tag) n++;
-    return n;
-}
 
 struct ProviderSlot {
     uint32_t tag;             /* atomic: 0 = free */
@@ -623,6 +609,14 @@ static inline bool reg_valid_fast(ULONGLONG h, uint32_t *out_idx = nullptr, uint
     return true;
 }
 
+/* a callback returned, or an exception or the thread's end left it: EventUnregister waits for this; etw_lock held */
+static void callback_done_locked(ProviderSlot *p)
+{
+    tt_pin_drop(p);
+    p->cb_active--;
+    providers_release_hint_locked((uint32_t)(p - providers));
+    pthread_cond_broadcast(&etw_cb_done);
+}
 static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
 {
     for (const PendingCallback &c : cbs) {
@@ -630,25 +624,29 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         void *cb = nullptr;
         void *ctx = nullptr;
         bool classic = false;
+        ProviderSlot &p = providers[c.slot_idx];
+        tt::UnwindUndo slot_unwind(nullptr, [](void *slot) { if (slot) { tt::ScopedLock lock(etw_lock); callback_done_locked((ProviderSlot *)slot); } }, true);
         {
             tt::ScopedLock lock(etw_lock);
-            ProviderSlot &p = providers[c.slot_idx];
             if (p.tag != c.slot_tag || !p.callback) continue;
             cb = p.callback;
             ctx = p.context;
             classic = p.classic;
+            if (!tt_pin_add(&p)) continue;
             p.cb_active++;
+            slot_unwind.held(&p);
         }
-
-        ActiveCbFrame cb_frame{ c.slot_idx, c.slot_tag, tls_active_cb_head };
-        tls_active_cb_head = &cb_frame;
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;
             ((etw_enable_cb_t)cb)(&c.source_id, c.control, c.level, c.match_any, c.match_all,
                                   c.has_filter ? &f : nullptr, ctx);
         } else {
-            ActiveClassicCb prev_classic = tls_classic_cb;
+            ActiveClassicCb prev_classic, *outer;
+            tt::UnwindUndo classic_unwind([&] {
+                prev_classic = tls_classic_cb;
+                return (void *)(outer = new (std::nothrow) ActiveClassicCb(prev_classic));   /* (nothing on the stack for the undo) */
+            }, [](void *p) { auto *o = (ActiveClassicCb *)p; tls_classic_cb = o ? *o : ActiveClassicCb{}; delete o; });
             tls_classic_cb.active = true;
             tls_classic_cb.session_handle = c.session_handle;
             tls_classic_cb.flags = c.classic_flags;
@@ -665,17 +663,15 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
                       : WMI_REQ_ENABLE_EVENTS;
             ((etw_wmi_request_t)cb)(req, ctx, &len, &w);
 
+            classic_unwind.back();
             tls_classic_cb = prev_classic;
+            classic_unwind.end();
+            delete outer;
         }
 
-        tls_active_cb_head = cb_frame.prev;
-
-        {
-            tt::ScopedLock lock(etw_lock);
-            providers[c.slot_idx].cb_active--;
-            providers_release_hint_locked(c.slot_idx);
-            pthread_cond_broadcast(&etw_cb_done);
-        }
+        tt::ScopedLock lock(etw_lock);
+        callback_done_locked(&p);
+        slot_unwind.end();
     }
 }
 
@@ -1024,6 +1020,7 @@ static bool unregister_provider(ULONGLONG h)
 {
     uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
     if (idx >= MAX_PROVIDERS || !tag) return false;
+    tt_undo_left();
     tt::ScopedLock lock(etw_lock);
     if (providers[idx].tag != tag) return false;
     __atomic_store_n(&providers[idx].tag, 0, __ATOMIC_RELEASE);
@@ -1031,7 +1028,7 @@ static bool unregister_provider(ULONGLONG h)
     providers[idx].callback = nullptr;
     providers[idx].context = nullptr;
     providers[idx].name.clear();
-    uint32_t self_depth = self_cb_count_on_slot(idx, tag);
+    uint32_t self_depth = tt_pin_count(&providers[idx]);
     while (providers[idx].cb_active > self_depth)
         pthread_cond_wait(&etw_cb_done, &etw_lock);
     providers_release_hint_locked(idx);

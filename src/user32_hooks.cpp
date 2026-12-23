@@ -166,7 +166,8 @@ static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARA
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
     volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
     frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode, cwp_src, cwp_sz, cwp_copydata };
-    LRESULT r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp);
+    LRESULT r;
+    { tt::KernelCallback kernel; r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp); }
     for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
     return r;
 }

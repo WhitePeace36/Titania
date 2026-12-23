@@ -6,6 +6,7 @@
  * feature is switched off (no visual styles, no accessibility clients).
  */
 #include "user.h"
+#include "util/unwind_undo.h"
 #include "xwindow.h"
 #include "nls.h"
 #include "com.h"
@@ -4347,8 +4348,10 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     if (!dc || !pGetObjectType(dc)) return E_INVALIDARG_;
     HWND parent = pGetAncestor(w, 1 /* GA_PARENT */);
     if (!parent || parent == pGetDesktopWindow()) return 0;
+    tt_undo_left();
     for (int i = 0; i < dtpb_depth; i++) if (dtpb_active[i] == w) return 0;
     if (dtpb_depth == (int)(sizeof dtpb_active / sizeof dtpb_active[0])) return 0;
+    tt::UnwindUndo on_unwind(&dtpb_depth, [](void *p) { --*(int *)p; });   /* an exception out of the parent's procedure */
     dtpb_active[dtpb_depth++] = w;
     RECT rt; UXOBJ clip = nullptr;
     if (r) {

@@ -4,6 +4,7 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -727,11 +728,15 @@ HRESULT type_sig(SigCtx &c, std::string &out)
         !tt_mem_readable((const void *)c.loc->vt->Locate, 1))
         return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
-    PendingDefault pd, *saved = pending;
+    PendingDefault pd, *saved;
     pd.builder = &b;
-    pending = &pd;
     HRESULT hr;
-    { tt::AppCall call; hr = c.loc->vt->Locate(c.loc, raw_el, &b); }
+    {
+        tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (PendingDefault *)p; });
+        pending = &pd;
+        tt::AppCall call;
+        hr = c.loc->vt->Locate(c.loc, raw_el, &b);
+    }
     pending = saved;
     if (FAILED_(hr)) return hr;
     if (!b.set) return E_UNEXPECTED;   /* the locator found nothing for it */

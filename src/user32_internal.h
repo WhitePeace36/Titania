@@ -3,6 +3,8 @@
 #pragma once
 
 #include "user.h"
+#include "util/kernel_callback.h"
+#include "util/unwind_undo.h"
 #include "xwindow.h"
 #include "joystick.h"
 #include "display.h"
@@ -323,8 +325,9 @@ struct ll_event { void (*run)(const ll_event &e); tt_window *w; uint32_t a, b, c
 enum ll_merge { LL_KEEP, LL_REPLACE, LL_ADD, LL_REPEAT };   /* into the last waiting event of the same kind, window, a and epoch: not, its x/y, their sum, dropped */
 bool ll_defer(const ll_event &e, uint32_t mask, ll_merge merge = LL_KEEP);
 static inline bool ll_waits(uint32_t mask) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & mask, 0); }
-LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);
-LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp);
+LRESULT call_wndproc_user(tt_window *w, UINT m, WPARAM wp, LPARAM lp);   /* as SendMessage in user mode: an exception reaches the sender's handler */
+LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp);        /* a message Windows' kernel sends (tt::KernelCallback) */
+LRESULT send_same_thread(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
 __attribute__((noinline)) LRESULT call_wndproc_xlate(tt_window *w, WNDPROC p, UINT m, WPARAM wp, LPARAM lp, bool to, int slot);
 int char_acp(WCHAR c, unsigned char out[2]);
 bool char_atow(UINT m, WPARAM *wp, int slot);
@@ -391,6 +394,16 @@ extern __thread bool in_send_input;
 extern __thread bool in_system_cursor_move;
 extern __thread uint32_t cur_input_src_device;
 extern __thread uint32_t cur_input_src_origin;
+/* GetCurrentInputMessageSource's values while the program handles one message; the outer ones are back afterwards, also when
+ * an exception or a longjmp leaves the handler. Only where one of them is not 0: the common send and dispatch have none. */
+static inline void input_src_restore(void *p) { cur_input_src_device = (uintptr_t)p & 0xFFFFu; cur_input_src_origin = (uint32_t)((uintptr_t)p >> 16); }
+struct input_src_scope {
+    void *prev;
+    tt::UnwindUndo on_unwind;
+    __attribute__((always_inline)) explicit input_src_scope(uint16_t src) : on_unwind([this] { return prev = (void *)(uintptr_t)(cur_input_src_device | cur_input_src_origin << 16); }, input_src_restore)
+    { cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu; }
+    __attribute__((always_inline)) ~input_src_scope() { input_src_restore(prev); }
+};
 void mouse_move_record(LONG x, LONG y, ULONG_PTR extra);
 bool is_descendant(const tt_window *c, HWND root);
 uint64_t key_chars_pack(const WCHAR *c, int n, bool dead, bool sys);
@@ -568,6 +581,19 @@ static inline uint32_t current_dpi_ctx_fast(void)
     if (t) return t;
     uint32_t p = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
     return p ? p : 0x6010u /* DPI_CTX_UNAWARE */;
+}
+/* (WINAPI: the program's procedure gets the first four as they came) */
+WINAPI __attribute__((noinline)) LRESULT call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx);
+/* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
+ * the procedure set meanwhile. The process context is known here: creating the window decided it. */
+static inline __attribute__((always_inline)) LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
+    uint32_t ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
+    if (__builtin_expect(ctx != saved || (saved && tt_undos.top != tt_undos.e), 0)) return call_proc_in_other_ctx(h, m, wp, lp, p, ctx);
+    LRESULT r = p(h, m, wp, lp);
+    thread_dpi_ctx = saved;
+    return r;
 }
 extern __thread int thread_dpi_hosting;
 bool thread_hung(tt_thread *t);

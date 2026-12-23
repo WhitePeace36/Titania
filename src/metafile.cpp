@@ -19,6 +19,7 @@
  *    descriptions and palettes complete the API.
  */
 #include "gdi.h"
+#include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
@@ -1640,6 +1641,7 @@ struct gdi_fns {
     F(StretchBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD));
     F(StretchDIBits, int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD));
     F(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ)); F(DeleteObject, BOOL (WINAPI *)(HGDIOBJ)); F(GetStockObject, HGDIOBJ (WINAPI *)(int));
+    F(GetCurrentObject, HGDIOBJ (WINAPI *)(HDC, UINT));
     F(CreatePen, HGDIOBJ (WINAPI *)(int, int, COLORREF)); F(CreateBrushIndirect, HGDIOBJ (WINAPI *)(const void *));
     F(CreateFontIndirectW, HGDIOBJ (WINAPI *)(const LOGFONTW_ *)); F(CreatePalette, HGDIOBJ (WINAPI *)(const void *));
     F(SelectPalette, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ, BOOL)); F(RealizePalette, UINT (WINAPI *)(HDC));
@@ -1911,19 +1913,21 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     }
     return TRUE;
 }
-/* GdiIsPlayMetafileDC: a DC counts as played into while a metafile's records go to it */
-static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr) dc->playing += d; }
+/* GdiIsPlayMetafileDC, recorded on Windows 11: a DC counts as played into for good after PlayMetaFile and EnumMetaFile, and
+ * while an enhanced metafile's records go to it (then for good if an exception left the program's procedure); a metafile DC never */
+static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr; dc && dc->type != G_METADC) dc->playing += d; }
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
-static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_dc = true)
+/* no SaveDC (recorded on Windows 11): a level that the records save or restore stays so */
+static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool put_back = true)
 {
     bytes d;
     { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) return FALSE; d = m->data; }
     UINT nobjs = get16(&d[10]);
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
-    bool target_is_wmf = false;
-    if (h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); target_is_wmf = (dc && dc->type == G_METADC); }
-    int saved = (h && save_dc && !target_is_wmf) ? g.SaveDC(h) : 0;
+    if (h && put_back) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); put_back = !(dc && dc->type == G_METADC); }
+    HGDIOBJ before[3] = {};   /* pen, brush, font: the records' own are deleted below */
+    if (h && put_back) for (int i = 0; i < 3; i++) before[i] = g.GetCurrentObject(h, i < 2 ? i + 1 : 6 /* OBJ_FONT */);
     dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
@@ -1931,12 +1935,11 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_d
         uint32_t words = get32(r + off);
         if (words < 3 || words > (n - off) / 2) break;
         size_t sz = (size_t)words * 2;
+        if (get16(r + off + 4) == 0) break;   /* the end record is not told (recorded on Windows 11) */
         if (!fn(h, table.data(), r + off, (int)nobjs, lp)) { ok = FALSE; break; }
-        if (get16(r + off + 4) == 0) break;
         off += sz;
     }
-    dc_playing(h, -1);
-    if (h && !target_is_wmf) { g.RestoreDC(h, saved); }
+    for (HGDIOBJ o : before) if (o) g.SelectObject(h, o);
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
 }
@@ -1956,6 +1959,7 @@ static WINAPI BOOL tt_PlayMetaFile(HDC h, HGDIOBJ hmf)
 static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *recp, UINT nobjs)
 {
     if (!recp || !tt_mem_readable(recp, 8)) return FALSE;
+    tt_undo_left();   /* emf_cur of a play that a jump left */
     const gdi_fns &g = fns();
     const uint8_t *rec = (const uint8_t *)recp;
     DWORD type = get32(rec), size = get32(rec + 4);
@@ -2293,18 +2297,20 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         st.init_xf = comb;
         st.dev_px = { s32(d.data() + 72), s32(d.data() + 76) };
         st.dev_mm = { s32(d.data() + 80), s32(d.data() + 84) };
-        st.prev = emf_cur;
-        emf_cur = &st;
         pushed = true;
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
-    for (size_t off = 0; d.size() - off >= 8; ) {
-        DWORD sz = get32(&d[off + 4]);
-        if (sz < 8 || sz > d.size() - off) break;
-        if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
-        if (get32(&d[off]) == 14) break;
-        off += sz;
+    {
+        tt::UnwindUndo cur_unwind([&] { return (void *)(st.prev = emf_cur); }, [](void *p) { emf_cur = (emf_play_state *)p; });
+        if (pushed) emf_cur = &st;
+        for (size_t off = 0; d.size() - off >= 8; ) {
+            DWORD sz = get32(&d[off + 4]);
+            if (sz < 8 || sz > d.size() - off) break;
+            if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
+            if (get32(&d[off]) == 14) break;
+            off += sz;
+        }
     }
     dc_playing(h, -1);
     if (pushed) emf_cur = st.prev;

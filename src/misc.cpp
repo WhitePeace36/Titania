@@ -3,6 +3,7 @@
  * dbghelp, and a few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#include "util/unwind_undo.h"
 #include "xwindow.h"
 #include "proclist.h"
 #include <sys/ioctl.h>
@@ -1464,22 +1465,17 @@ static thread_local bool t_in_malloc_spy = false;
 struct MallocSpyGuard {
     tt::IUnknown *raw = nullptr;
     tt_misc_com::IMallocSpy_ *spy = nullptr;
-    MallocSpyGuard()
+    tt::UnwindUndo on_unwind;   /* an exception out of the program's spy */
+    __attribute__((always_inline)) MallocSpyGuard()
+        : raw((tt_undo_left(), t_in_malloc_spy) ? nullptr : tt_ole32_pin_malloc_spy()), spy(static_cast<tt_misc_com::IMallocSpy_ *>(raw)), on_unwind(raw, unwound)
     {
-        if (!t_in_malloc_spy) {
-            raw = tt_ole32_pin_malloc_spy();
-            if (raw) {
-                spy = static_cast<tt_misc_com::IMallocSpy_ *>(raw);
-                t_in_malloc_spy = true;
-            }
-        }
+        if (raw) t_in_malloc_spy = true;
     }
+    static void unwound(void *p) { if (p) { t_in_malloc_spy = false; tt_ole32_unpin_malloc_spy((tt::IUnknown *)p); } }
     ~MallocSpyGuard()
     {
-        if (raw) {
-            t_in_malloc_spy = false;
-            tt_ole32_unpin_malloc_spy(raw);
-        }
+        on_unwind.end();
+        unwound(raw);
     }
 };
 extern int tt_ole32_malloc_spy_active;

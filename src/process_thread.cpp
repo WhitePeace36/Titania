@@ -1287,8 +1287,10 @@ static void rundown_owned(tt_thread *t)
     tt_timer_rundown(t);
     tt_token_thread_exit(t);
 }
+extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 void tt_process::rundown_terminated(tt_thread *t)
 {
+    ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     thread_teardown_subsys(t);
     ::tt_io_thread_exit(t);
     rundown_owned(t);

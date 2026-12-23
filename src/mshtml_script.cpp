@@ -8,6 +8,7 @@
  */
 
 #include "mshtml_internal.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 
@@ -897,7 +898,8 @@ class ScriptHostImpl final : public IScriptHost {
     struct DepthGuard {
         int *counter_;
         bool ok_ = false;
-        explicit DepthGuard(int *c) : counter_(c)
+        tt::UnwindUndo on_unwind_;
+        __attribute__((always_inline)) explicit DepthGuard(int *c) : counter_(c), on_unwind_(c, [](void *p) { __atomic_sub_fetch((int *)p, 1, __ATOMIC_ACQ_REL); })
         {
             int d = __atomic_add_fetch(counter_, 1, __ATOMIC_ACQ_REL);
             ok_ = (d <= kMaxScriptRecursion);

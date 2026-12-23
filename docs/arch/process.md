@@ -469,9 +469,57 @@ A complete x64 SEH implementation:
 - A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
   a program that rewrote the stub sees it.
 
-Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
-*through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder
-to step host frames with their DWARF CFI (roadmap).
+### Exceptions that leave a callback of the program
+
+A host frame between the program's callback and the program's caller of the API is walked like any other (x64:
+`host_stop` in `src/seh.cpp` asks `tt_host_ctx_caller` for the next program frame, in both phases; i386: the frame
+chain passes it). So the program's handler around the API call is reached, `__finally` blocks and C++ destructors on the
+way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
+cost (a CFI walk) is the exception's. An exception that ends below the next API pays none either: every handler, filter
+and `__finally` call notes where its host stack began (`dstack_low`), and a stop there needs no walk (test:
+`TitaniaSehGuardTest(NULL, NULL, 0x7E57000A)` counts them). A walk may touch a new stack page: the fault handler grows the
+stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
+
+- **The handler is reached**: the default.
+- **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY, WM_PAINT,
+  another thread's SendMessage, everything sent with `from` 0), hooks, WinEvents, EnumDisplayMonitors. The unhandled
+  filter runs, then the process ends, whatever handlers are further up.
+- **Swallowed**: `tt_seh_guard` around the callback: TimerProc, DllMain, TLS callbacks, EnumResourceTypes/Names
+  (EnumResourceLanguages reaches the handler).
+  On x64 it refuses once the walk came through another API (DllMain -> InitOnceExecuteOnce -> raise is unhandled); Windows
+  swallows it (sweep143, CBK-1), and so does i386.
+
+What a builtin holds across a callback must go back when an exception or a longjmp leaves the frame, where no destructor
+runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
+guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
+nobody reports (`__builtin_longjmp`) leaves entries behind. A program that switches stacks by hand (boost.context) has one list for
+all its stacks: a return, an unwind and the next entry run only what lies below them on the stack they are on, by the TEB's bounds
+(`tt_stack_low`); the thread's end runs what is made with `at_end`, whatever the stack. The thread's next unwind past their frames runs the undo
+entries, and so do the return of the call around them (`~UnwindUndo`, `UnwindUndo::back`) and the next entry, inside its constructor: give it a function that reads the value to put back, and make
+the entry before the change. On i386 each entry pushes a registration record too: longjmp unwinds to the fs:0 of its setjmp, so
+only a record tells a jump that stays inside a callback from one that leaves the call, and longjmp of Microsoft's static C runtime
+calls RtlUnwind only when fs:0 changed. A jump that leaves fs:0 as it was in the callback leaves it at a record of a call that is
+gone, so the dispatch and RtlUnwind know these records, and what follows them, by their entries, never by reading the stack
+(`undo_entry`), and an entry that goes corrects whatever still names its record (`tt_undo_unlink`). `tt::KernelCallback` is such an
+entry on i386, a guard on x64; a guard that ends takes only its own stack's with it (`guard_pop`). The entry of an mmio call has no record: recorded, fs:0 is the program's own after a jump out of an
+MMIOPROC and its handler is reached; RtlUnwind leaves such an entry to the next one, the return or `tt_undo_left`. Not Windows'
+answer: after such a jump out of a window procedure, a hook or a message of another thread Windows ends the program at the next exception (20 recorded rows,
+sweep209); here its handler is reached. An unwind that met only such records leaves the locks further up alone. A guard or a dispatcher context counts only while the object on the stack
+still names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
+Look at the recorded rows before you put something back: Windows leaves some state behind (RichEdit's ENM_CHANGE mask, the
+playing mark of a DC after an enhanced metafile, a synchronous WinHTTP request's reference). A close that waits until such calls are over (`acmDriverRemove`,
+`CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand), and a call that refuses while one is in progress,
+first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
+of them frees the object (`acmDriverRemove` refuses inside the driver, except in DRV_DISABLE and DRV_FREE). `mmioClose` waits
+for nobody (recorded): the last call that leaves the file frees it. A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for; a thread that
+TerminateThread stopped does not run again, so who ended it runs them (`tt_undo_thread_ended`), and so do the main thread and a
+thread that ends on a fiber's stack, whose host threads stay: they must not look
+at the TEB, the stack or thread-locals of their thread, except its pins. What is counted for another thread is counted and
+listed (`UnwindUndo::held`), and given back and unlisted (`end`), under one lock, so that a thread ended anywhere has both or neither.
+
+Near the end of the stack the search uses up the last pages itself, and the fault handler makes the overflow pending: the
+return address into the program becomes a page that cannot be executed. Whoever reads return addresses (unwinders, stack
+walks, the crash log, and what the stubs of `seh_asm.S` call with the context they took) asks `tt_real_return` for the real one.
 
 ## The Windows debugger API (`src/debugapi.cpp`)
 

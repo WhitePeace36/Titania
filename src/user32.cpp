@@ -355,6 +355,11 @@ __thread uint32_t tt_user32::thread_dpi_ctx;      /* 0: the process context (see
 uint32_t tt_user32::proc_dpi_ctx;                 /* 0 until set (then never 0 again) */
 LRESULT tt_user32::call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
 {
+    tt::KernelCallback kernel;
+    return call_wndproc_user(w, m, wp, lp);
+}
+LRESULT tt_user32::call_wndproc_user(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
+{
     if (!w || !w->proc) return 0;
     if (sent_hooked()) return call_wndproc_hooked(w, m, wp, lp, 0, MAP_SEND, true);
     return call_proc_in_ctx(w, w->proc, w->hwnd, m, wp, lp);

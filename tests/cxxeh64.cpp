@@ -20,6 +20,7 @@ terminate_fn __cdecl set_terminate(terminate_fn);
 __declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const unsigned long long *);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
 __declspec(dllimport) const char *__stdcall GetCommandLineA(void);
+__declspec(dllimport) int __stdcall EnumSystemLocalesEx(int (__stdcall *)(wchar_t *, unsigned long, decltype(sizeof 0)), unsigned long, decltype(sizeof 0), void *);
 struct EXCEPTION_RECORD_ { unsigned long code, flags; EXCEPTION_RECORD_ *rec; void *addr; unsigned long n; decltype(sizeof 0) info[15]; };
 void **__cdecl __current_exception(void);               /* vcruntime140's; x86 msvcrt.dll has none */
 void **__cdecl __current_exception_context(void);
@@ -305,6 +306,32 @@ static void across_dlls()
     CHECK(dll_call(cb, 0) == -1);
 }
 
+/* ---- through an API's frames: a callback throws, the caller of the API catches (bug, x64: the process ended) ---- */
+static int locale_calls, locale_nested;
+static int __stdcall on_locale(wchar_t *, unsigned long, decltype(sizeof 0) kind)
+{
+    Local l;
+    locale_calls++;
+    if (kind == 1) throw Err(3);
+    if (kind == 2) {                                      /* API in API: caught in the outer callback, then thrown on */
+        try { EnumSystemLocalesEx(on_locale, 0, 1, nullptr); } catch (Err &e) { locale_nested = e.code; throw; }
+    }
+    return 0;
+}
+static void across_api()
+{
+    for (int kind = 1; kind <= 2; kind++) {
+        int v = 0, d0 = thrower_dtors;
+        err_live = 0; locale_calls = 0;
+        try { EnumSystemLocalesEx(on_locale, 0, (unsigned)kind, nullptr); } catch (Err &e) { v = e.code; }
+        CHECK(v == 3 && err_live == 0);
+        CHECK(locale_calls == kind && thrower_dtors == d0 + kind);
+    }
+    CHECK(locale_nested == 3);
+    locale_calls = 0;
+    CHECK(EnumSystemLocalesEx(on_locale, 0, 0, nullptr) && locale_calls == 1);
+}
+
 extern "C" int eha_collided(void);   /* tests/cxxeh64_eha.cpp (/EHa) */
 NOINLINE void thrower(int kind);
 
@@ -361,6 +388,20 @@ NOINLINE void raise_n_mid() { __try { raise_n(); } __except (GetExceptionCode() 
 struct NestedThenThrow { ~NestedThenThrow() noexcept(false) { try { raise_n_mid(); } catch (int) {} throw 6; } };
 NOINLINE void nested_dtor_throw() { NestedThenThrow n; thrower(1); }
 
+/* a throw with no API in between does not search the runtime's own frames (bug, x64: it took 2.4 to 3.3 times as long) */
+extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+static void no_walks()
+{
+    auto walks = (unsigned long (__stdcall *)(void *, void *, unsigned long))GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaSehGuardTest");
+    if (sizeof(void *) != 8 || !walks) return;                /* i386 has no such search */
+    unsigned long before = walks(nullptr, nullptr, 0x7E57000A);
+    int n = 0;
+    for (int i = 0; i < 4; i++) { try { Local l; Err e(i); try { thrower(1); } catch (int) { throw; } } catch (int) { n++; } }
+    CHECK(n == 4 && walks(nullptr, nullptr, 0x7E57000A) == before);
+    try { EnumSystemLocalesEx(on_locale, 0, 1, nullptr); } catch (Err &) { n++; }
+    CHECK(n == 5 && walks(nullptr, nullptr, 0x7E57000A) > before);
+}
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -391,7 +432,9 @@ int main()
     continuations();
     current();
     across_dlls();
+    across_api();
     dtor_catches();
+    no_walks();
     fails += eha_collided();
     ehs_collided();
     int v = 0;                                            /* after the collided unwinds: throws work as before */

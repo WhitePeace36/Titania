@@ -15,6 +15,8 @@
  * winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/mpeg_audio.h"
 #include "util/unwind_lock.h"
 #include <cmath>
@@ -259,7 +261,7 @@ template <class F> F api_fn(const char *dll, const char *n) { return (F)tt_built
 struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; };
 typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOMEM = 7, MMSYSERR_NOTSUPPORTED = 8,
-    MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MMSYSERR_NOTENABLED_ = 3, ACMERR_NOTPOSSIBLE = 512, ACMERR_BUSY = 513, ACMERR_UNPREPARED = 514;
+    MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MMSYSERR_NOTENABLED_ = 3, MMSYSERR_ALLOCATED = 4, ACMERR_NOTPOSSIBLE = 512, ACMERR_BUSY = 513, ACMERR_UNPREPARED = 514;
 constexpr DWORD STATUS_DONE = 0x10000, STATUS_PREPARED = 0x20000, STATUS_INQUEUE = 0x100000;
 constexpr DWORD OPEN_QUERY = 1, OPEN_ASYNC = 2, OPEN_NONREALTIME = 4, CALLBACK_TYPEMASK = 0x70000;
 constexpr DWORD CONVERT_BLOCKALIGN = 4, CONVERT_START = 0x10, CONVERT_END = 0x20;
@@ -728,7 +730,8 @@ Drv drvs[] = {
     { 0x44494D41, "MS-PCM", "Microsoft PCM Converter", 38, SUPPORT_CONVERTER, { TAG_PCM }, 1, false },
 };
 constexpr unsigned NDRV = sizeof drvs / sizeof drvs[0];
-struct OpenDrv { uint32_t magic = 0x4F44524D; Drv *drv; };
+struct FuncDrv;
+struct OpenDrv { uint32_t magic = 0x4F44524D; Drv *drv = nullptr; FuncDrv *fd = nullptr; DWORD_PTR id = 0; unsigned closing = 0; };   /* id: the function driver's instance */
 std::set<OpenDrv *> open_drvs;   /* under `lock` */
 constexpr WORD TAG_MP3 = 0x0055;
 bool parse_mp3(const void *p, Format *f)
@@ -759,25 +762,32 @@ struct FuncDrv {
     DWORD_PTR drv_id = 0;
     HANDLE hinst = nullptr;
     bool wide = false;
-    bool removing = false;
-    unsigned users = 0;
+    /* under `lock`: calls in the procedure (not acmDriverRemove's own), open instances, acmDriverRemove calls: running (all on
+     * the thread `remover`) and waiting for it */
+    unsigned users = 0, opens = 0, removes = 0, waiters = 0;
+    void *remover = nullptr;   /* (nobody again: an acmDriverOpen ended its wait for `users`) */
+    bool closing = false, gone = false;   /* in the CLOSE that acmDriverRemove sends; removed */
 };
 std::set<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under `lock` */
 
 class FuncDrvUse {
     FuncDrv *fd_ = nullptr;
+    tt::UnwindUndo on_unwind_;   /* an exception out of the program's driver, or the thread's end in it: acmDriverRemove waits for users */
+    static void left(FuncDrv *fd)   /* under `lock` */
+    {
+        tt_pin_drop(fd);
+        if (!--fd->users && fd->remover) pthread_cond_broadcast(&idle);
+    }
 public:
-    explicit FuncDrvUse(HANDLE h)
+    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : on_unwind_(nullptr, [](void *p) { if (p) { tt::ScopedLock l(lock); left((FuncDrv *)p); } }, true)
     {
         tt::ScopedLock l(lock);
-        if (func_drvs.count((FuncDrv *)h) && !((FuncDrv *)h)->removing) { fd_ = (FuncDrv *)h; fd_->users++; }
+        if (!func_drvs.count((FuncDrv *)h) || (((FuncDrv *)h)->remover && !tt_pin_count(h)) || !tt_pin_add(h)) return;   /* (in a call it waits for: yes) */
+        fd_ = (FuncDrv *)h;
+        fd_->users++;
+        on_unwind_.held(fd_);
     }
-    ~FuncDrvUse()
-    {
-        if (!fd_) return;
-        tt::ScopedLock l(lock);
-        if (!--fd_->users && fd_->removing) pthread_cond_broadcast(&idle);
-    }
+    ~FuncDrvUse() { if (fd_) { tt::ScopedLock l(lock); left(fd_); on_unwind_.end(); } }
     FuncDrvUse(const FuncDrvUse &) = delete;
     FuncDrvUse &operator=(const FuncDrvUse &) = delete;
     FuncDrv *get() const { return fd_; }
@@ -788,6 +798,13 @@ std::set<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), und
 
 Drv *drv_id(HANDLE h) { for (auto &d : drvs) if ((HANDLE)&d == h) return &d; return nullptr; }
 Drv *drv_open(HANDLE h) { tt::ScopedLock l(lock); return open_drvs.count((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
+FuncDrv *func_drv(HANDLE h, DWORD_PTR *id = nullptr)   /* of an open function driver */
+{
+    tt::ScopedLock l(lock);
+    if (!open_drvs.count((OpenDrv *)h)) return nullptr;
+    if (id) *id = ((OpenDrv *)h)->id;
+    return ((OpenDrv *)h)->fd;
+}
 bool drv_has(const Drv *d, WORD tag) { for (unsigned i = 0; i < d->ntags; i++) if (d->tags[i] == tag) return true; return false; }
 /* the driver that makes a conversion */
 Drv *drv_for(Kind k, WORD stag, WORD dtag)
@@ -1388,11 +1405,43 @@ static WINAPI MMRESULT tt_acmDriverEnum(BOOL (WINAPI *cb)(HANDLE, DWORD_PTR, DWO
 }
 static WINAPI MMRESULT tt_acmDriverDetailsW(HANDLE hadid, DRIVERDETAILS_<WCHAR> *dd, DWORD flags) { return driver_details(hadid, dd, flags, false); }
 static WINAPI MMRESULT tt_acmDriverDetailsA(HANDLE hadid, DRIVERDETAILS_<char> *dd, DWORD flags) { return driver_details(hadid, dd, flags, true); }
+static ACMDRVOPENDESC_ open_desc(void)
+{
+    ACMDRVOPENDESC_ od = {};
+    od.cbStruct = sizeof od;
+    od.fccType = 0x63647561; /* 'audc' */
+    od.dwVersion = 0x05000000;
+    return od;
+}
+/* a driver of acmDriverAdd(ACM_DRIVERADDF_FUNCTION): its procedure gets DRV_OPEN and DRV_CLOSE for each HACMDRIVER */
+static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags);
+static MMRESULT func_open(HANDLE *phad, HANDLE hadid, DWORD flags)
+{
+    FuncDrvUse u(hadid);
+    FuncDrv *fd = u.get();
+    if (!fd) return MMSYSERR_INVALHANDLE;
+    if (flags) return MMSYSERR_INVALFLAG;
+    ACMDRVOPENDESC_ od = open_desc();
+    DWORD_PTR id = (DWORD_PTR)fd->proc(0, hadid, 0x0003 /* DRV_OPEN */, 0, (LPARAM)&od);
+    if (!id) return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
+    OpenDrv *o = new (std::nothrow) OpenDrv;
+    if (!o) { fd->proc(id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0); return MMSYSERR_NOMEM; }
+    o->fd = fd; o->id = id;
+    {
+        tt::ScopedLock l(lock);
+        open_drvs.insert(o); fd->opens++;
+        /* a waiting acmDriverRemove gives up at once, not when the last call is over: the driver is open from here (bug: it answered nobody until then) */
+        if (fd->remover) { fd->remover = nullptr; pthread_cond_broadcast(&idle); }
+    }
+    if (tt_poke_copy(phad, &o, sizeof o)) return MMSYSERR_NOERROR;
+    tt_acmDriverClose((HANDLE)o, 0);
+    return MMSYSERR_INVALPARAM;
+}
 static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
 {
     if (!phad || !tt_mem_writable(phad, sizeof(HANDLE))) return MMSYSERR_INVALPARAM;
     Drv *d = drv_id(hadid);
-    if (!d) return MMSYSERR_INVALHANDLE;
+    if (!d) return func_open(phad, hadid, flags);
     if (flags) return MMSYSERR_INVALFLAG;
     if (d->disabled) return MMSYSERR_NOTENABLED_;
     OpenDrv *o = new (std::nothrow) OpenDrv;
@@ -1404,10 +1453,25 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 {
-    tt::ScopedLock l(lock);
     OpenDrv *o = (OpenDrv *)had;
+    HANDLE hadid = nullptr;
+    {
+        tt::ScopedLock l(lock);
+        if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
+        if (flags) return MMSYSERR_INVALFLAG;
+        if (o->fd) { hadid = (HANDLE)o->fd; o->closing++; }
+    }
+    if (hadid) {   /* the driver counts as open until DRV_CLOSE returned (recorded: acmDriverRemove in it is MMSYSERR_ALLOCATED) */
+        FuncDrvUse u(hadid);
+        if (u.get()) u.get()->proc(o->id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0);
+        tt::ScopedLock l(lock);
+        const bool mine = open_drvs.erase(o);   /* no: a close inside the procedure or on another thread was first */
+        if (mine) o->fd->opens--;
+        if (!--o->closing) delete o;
+        return mine ? MMSYSERR_NOERROR : MMSYSERR_INVALHANDLE;
+    }
+    tt::ScopedLock l(lock);
     if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
-    if (flags) return MMSYSERR_INVALFLAG;
     for (Stream *st : streams) if (st->drvh == had && !st->closing) return ACMERR_BUSY;   /* streams still open on it */
     open_drvs.erase(o);
     tt::kill_magic(o->magic);
@@ -1416,8 +1480,9 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
 {
-    Drv *d = drv_id(hao);
+    void *d = drv_id(hao);
     if (!d) d = drv_open(hao);
+    if (!d) d = func_drv(hao);
     if (!d && stream_valid(hao)) {
         tt::ScopedLock l(lock);
         Stream *st = (Stream *)hao;
@@ -1455,11 +1520,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         fd->wide = wide;
         if (!proc(0, (HANDLE)fd, 0x0001 /* DRV_LOAD */, 0, 0)) { delete fd; return 1 /* MMSYSERR_ERROR */; }
         proc(0, (HANDLE)fd, 0x0002 /* DRV_ENABLE */, 0, 0);
-        ACMDRVOPENDESC_ od = {};
-        od.cbStruct = sizeof od;
-        od.fccType = 0x63647561; /* 'audc' */
-        od.dwVersion = 0x05000000;
-        od.dwFlags = 0;
+        ACMDRVOPENDESC_ od = open_desc();
         DWORD_PTR did = (DWORD_PTR)proc(0, (HANDLE)fd, 0x0003 /* DRV_OPEN */, 0, (LPARAM)&od);
         if (!did) {
             proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
@@ -1497,21 +1558,46 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
 }
 static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, true); }
 static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, false); }
+/* the last acmDriverRemove that knows the driver frees it; under `lock` */
+static void forget_removed(FuncDrv *fd) { if (fd->gone && !fd->removes && !fd->waiters) { tt::kill_magic(fd->magic); delete fd; } }
+/* an acmDriverRemove is over; under `lock` */
+static void remove_done(FuncDrv *fd)
+{
+    if (!--fd->removes) { fd->remover = nullptr; fd->closing = false; pthread_cond_broadcast(&idle); }
+    forget_removed(fd);
+}
+/* Recorded on Windows 11: MMSYSERR_ALLOCATED while the driver is open (also in the DRV_CLOSE of acmDriverClose); a second call waits
+ * for one on another thread and finds the driver gone; one inside its DRV_DISABLE or DRV_FREE removes the driver, and the
+ * outer one returns MMSYSERR_INVALHANDLE. (Not copied: the outer one then sends LOAD ENABLE OPEN after DRV_DISABLE.) */
 static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
     FuncDrv *fd = nullptr;
+    tt_undo_left();
+    /* from the wait on: the thread may be ended in it (bug: nobody could remove the driver any more) */
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(lock); remove_done((FuncDrv *)p); } }, true);
     {
         tt::ScopedLock l(lock);
         if (notifies.count((Notify *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
         }
-        if (func_drvs.count((FuncDrv *)hadid) && !((FuncDrv *)hadid)->removing) {
+        if (func_drvs.count((FuncDrv *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
-            fd->removing = true;
-            while (fd->users) pthread_cond_wait(&idle, &lock);
-            func_drvs.erase(fd);
+            void *me = tt_current();
+            /* in the driver's own procedure (bug: waited for itself for good; inferred for messages other than the recorded ones). Before any
+             * wait: the acmDriverRemove of another thread may be waiting for this very call (bug: both waited for good) */
+            if (tt_pin_count(fd)) return MMSYSERR_ALLOCATED;
+            fd->waiters++;   /* (a thread that is ended in this wait: the driver's few bytes stay) */
+            while (!fd->gone && fd->remover && fd->remover != me) pthread_cond_wait(&idle, &lock);
+            fd->waiters--;
+            if (fd->gone) { forget_removed(fd); return MMSYSERR_INVALHANDLE; }
+            if (fd->opens || fd->closing) return MMSYSERR_ALLOCATED;   /* (inferred for the DRV_CLOSE of acmDriverRemove) */
+            fd->remover = me;
+            fd->removes++;
+            on_unwind.held(fd);
+            while (fd->users && fd->remover == me) pthread_cond_wait(&idle, &lock);
+            if (fd->remover != me) { remove_done(fd); on_unwind.end(); return MMSYSERR_ALLOCATED; }   /* one of them was an acmDriverOpen (bug: its HACMDRIVER kept a driver that was freed) */
         } else if (drv_id(hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
@@ -1519,12 +1605,16 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             return MMSYSERR_INVALHANDLE;
         }
     }
-    fd->proc(fd->drv_id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0);
-    fd->proc(0, hadid, 0x0005 /* DRV_DISABLE */, 0, 0);
-    fd->proc(0, hadid, 0x0006 /* DRV_FREE */, 0, 0);
-    tt::kill_magic(fd->magic);
-    delete fd;
-    return MMSYSERR_NOERROR;
+    for (UINT msg = 0x0004 /* DRV_CLOSE */; msg <= 0x0006 /* DRV_DISABLE, DRV_FREE */; msg++) {
+        { tt::ScopedLock l(lock); if (fd->gone) break; fd->closing = msg == 0x0004; }
+        fd->proc(msg == 0x0004 ? fd->drv_id : 0, hadid, msg, 0, 0);
+    }
+    tt::ScopedLock l(lock);
+    const bool gone = fd->gone;
+    if (!gone) { func_drvs.erase(fd); fd->gone = true; }
+    remove_done(fd);
+    on_unwind.end();
+    return gone ? MMSYSERR_INVALHANDLE : MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flags)
 {
@@ -1546,12 +1636,13 @@ static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flag
 }
 static WINAPI LRESULT tt_acmDriverMessage(HANDLE had, UINT msg, LPARAM a, LPARAM b)
 {
-    (void)b;
     constexpr UINT DRV_CONFIGURE = 7, DRV_QUERYCONFIGURE = 8, DRV_USER = 0x4000, ACMDM_RESERVED_LOW = 0x6000, ACMDM_DRIVER_ABOUT = 0x600B;
     if ((msg < DRV_USER || msg >= ACMDM_RESERVED_LOW) && msg != ACMDM_DRIVER_ABOUT && msg != DRV_QUERYCONFIGURE && msg != DRV_CONFIGURE) return MMSYSERR_INVALPARAM;
+    DWORD_PTR id = 0;
+    FuncDrvUse u(func_drv(had, &id));
+    if (u.get()) return u.get()->proc(id, (HANDLE)u.get(), msg, a, b);
     if (!drv_open(had)) return MMSYSERR_INVALHANDLE;
     if (msg == DRV_QUERYCONFIGURE) return 0;   /* nothing to configure */
-    (void)a;
     return MMSYSERR_NOTSUPPORTED;              /* no about box, no driver-specific messages */
 }
 static WINAPI MMRESULT tt_acmFormatTagEnumW(HANDLE had, ACMFORMATTAGDETAILSW_ *p, TAGCB cb, DWORD_PTR inst, DWORD flags) { return tag_enum(had, p, cb, inst, flags, true); }

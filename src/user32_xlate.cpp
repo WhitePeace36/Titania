@@ -475,7 +475,27 @@ bool tt_user32::sent_abandon(tt_sent *s)
     int z = 0;
     return __atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
-/* SendMessage(Timeout). from: 0 Titania's own callers (no translation), 1 an A function, 2 a W function
+/* a longjmp out of a message this thread handled while it waited for the answer to s */
+static void send_unwound(void *p)
+{
+    tt_sent *s = (tt_sent *)p;
+    if (tt_thread *me = tt_current(); __atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+    int z = 5;
+    if (!sent_abandon(s) && !__atomic_compare_exchange_n(&s->done, &z, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(s);   /* else the receiver frees it */
+}
+/* the window procedure of the calling thread's window; from as below but not 0, 3: a builtin control (user mode, no translation) */
+static inline LRESULT send_call(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+{
+    if (__builtin_expect(from == 3 || sent_hooked(), 0)) return from == 3 ? call_wndproc_user(w, m, wp, lp) : call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
+    return call_wndproc_from_nohook(w, m, wp, lp, from == 2, MAP_SEND);
+}
+LRESULT tt_user32::send_same_thread(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
+{
+    if (!(cur_input_src_device | cur_input_src_origin)) return send_call(w, m, wp, lp, from);
+    input_src_scope scope(0);
+    return send_call(w, m, wp, lp, from);
+}
+/* SendMessage(Timeout). from: 0 Titania's own callers (no translation; Windows' kernel sends these), 1 an A function, 2 a W function
  * (A/W translation for the receiving procedure, on the receiver's thread). Another thread's window: the
  * message is queued to the owner and the sender waits, handling the messages sent to itself meanwhile
  * (Windows: two threads that send to each other do not deadlock; bug: the wait only slept). false:
@@ -496,12 +516,8 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     tt_thread *me = tt_ensure_thread();
     if (!w->thread || w->thread == me) {
-        uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-        cur_input_src_device = 0; cur_input_src_origin = 0;
-        if (from && __builtin_expect(sent_hooked(), 0)) *res = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
-        else if (from && __builtin_expect(xlate_msg(m), 0)) *res = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
-        else *res = call_wndproc(w, m, wp, lp);
-        cur_input_src_device = pd; cur_input_src_origin = po;
+        if (from) *res = send_same_thread(w, m, wp, lp, from);
+        else { input_src_scope scope(0); *res = call_wndproc(w, m, wp, lp); }
         return true;
     }
     if ((flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
@@ -515,6 +531,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     int d;
     bool pump_sent_msg = !(flags & SMTO_BLOCK_);
     if (pump_sent_msg) __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo on_unwind(s, send_unwound);
     static __thread unsigned send_spin_misses, send_spin_skips;
     /* shortcut: a started pointer message is waited for past the timeout, until it is marshaled like xproc_send */
     /* late: past the timeout, where Windows would already have returned, so SMTO_BLOCK pumps too (a handler
@@ -602,18 +619,13 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     return true;
 }
+/* from: 1 or 2 */
 WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w && w->thread == tt_ensure_thread(), 1)) {   /* the fast path: no change since the translation came */
-        uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-        cur_input_src_device = 0; cur_input_src_origin = 0;
-        LRESULT r;
-        if (from && __builtin_expect(sent_hooked(), 0)) r = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
-        else if (from && __builtin_expect(xlate_msg(m), 0)) r = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
-        else r = call_wndproc(w, m, wp, lp);
-        cur_input_src_device = pd; cur_input_src_origin = po;
-        return r;
+        if (__builtin_expect(cur_input_src_device | cur_input_src_origin, 0)) return send_same_thread(w, m, wp, lp, from);
+        return send_call(w, m, wp, lp, from);
     }
     /* cross-thread or another process: queued to the owner, waited for (our own sent messages handled meanwhile).
      * (no pin: the receiver only stores into s and wakes me; a sender that gave up leaves s to it, and a late
@@ -622,7 +634,12 @@ WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp
     send_message_ex(h, m, wp, lp, from, 0, XM_NO_TIMEOUT, &r);
     return r;
 }
-LRESULT tt_user32::send_message(HWND h, UINT m, WPARAM wp, LPARAM lp) { return send_message_from(h, m, wp, lp, 0); }
+LRESULT tt_user32::send_message(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    LRESULT r;
+    send_message_ex(h, m, wp, lp, 0, 0, XM_NO_TIMEOUT, &r);
+    return r;
+}
 
 enum : DWORD {
     ISMEX_NOSEND_   = 0x00000000,
@@ -631,11 +648,12 @@ enum : DWORD {
     ISMEX_CALLBACK_ = 0x00000004,
     ISMEX_REPLIED_  = 0x00000008,
 };
-struct sent_frame {
+struct sent_frame {   /* on the heap: a jump nobody reports (__builtin_longjmp) must not leave the thread with a dead frame's */
     tt_sent *s;
     DWORD flags;
     bool replied;
     sent_frame *prev;
+    tt_sent *xs;   /* another process's: referenced until the handler is done */
 };
 static __thread sent_frame *active_sent_frame;
 
@@ -683,10 +701,37 @@ WINAPI BOOL tt_user_reply_message(LRESULT r)
     return TRUE;
 }
 
+/* s was handled (s->result) */
+static void sent_done(tt_sent *s)
+{
+    if (s->kind == SENT_NOTIFY) { free(s); return; }
+    if (s->kind == SENT_CALLBACK) {
+        if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
+        else free(s);
+        return;
+    }
+    bool is_xproc = !s->sender && s->xsock != 0;
+    sent_finish(s);
+    if (is_xproc) sent_xunref(s);
+}
+/* the procedure returned r */
+static void sent_frame_done(sent_frame *done, LRESULT r)
+{
+    const sent_frame frame = *done, *f = &frame;
+    active_sent_frame = f->prev;
+    free(done);
+    if (!f->replied) { f->s->result = r; sent_done(f->s); return; }
+    /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
+     * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
+    if (f->xs) sent_xunref(f->xs);
+}
 void tt_user32::process_sent(struct tt_msgq *q)
 {
+    /* The kernel's calls on Windows: an exception ends the process (bug: the window thread's own handler took it and the
+     * sender waited for good). A longjmp out of the procedure answers 0. */
     __atomic_store_n(&q->last_pump_100ns, tt_awake_fast_100ns(), __ATOMIC_RELEASE);
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
+    tt::KernelCallback kernel;
     for (;;) {
         msgq_lock(q);
         tt_sent *s = q->sent;
@@ -714,37 +759,30 @@ void tt_user32::process_sent(struct tt_msgq *q)
         tt_window *sw = tt_window_get(s->hwnd);
         __atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
         if (s->run) {
+            tt::UnwindUndo on_unwind(s, [](void *p) { sent_done((tt_sent *)p); });
             s->result = sw || !s->hwnd ? s->run(s) : 0;   /* (no window: a low-level hook's call) */
         } else if (!sw) {
             s->result = 0;   /* destroyed meanwhile */
         } else {
             DWORD ismex = s->kind == SENT_WAIT ? ISMEX_SEND_ :
                           s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
-            sent_frame frame = { s, ismex, false, active_sent_frame };
-            active_sent_frame = &frame;
-            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-            cur_input_src_device = 0; cur_input_src_origin = 0;
-            LRESULT res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
-                        : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
-                        : call_wndproc(sw, s->msg, s->w, s->l);
-            cur_input_src_device = pd; cur_input_src_origin = po;
-            active_sent_frame = frame.prev;
-            if (frame.replied) {
-                /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND
-                 * we kept s alive across call_wndproc via xrefs so marshaled lParam stays valid until return. */
-                if (is_xproc) sent_xunref(s);
-                continue;
+            sent_frame *frame = (sent_frame *)malloc(sizeof *frame);
+            if (!frame) { s->result = 0; sent_done(s); continue; }
+            *frame = { s, ismex, false, nullptr, is_xproc ? s : nullptr };
+            LRESULT res;
+            {
+                tt::UnwindUndo on_unwind(frame, [](void *f) { sent_frame_done((sent_frame *)f, 0); });
+                frame->prev = active_sent_frame;   /* (after the entry: it may end frames that a jump left) */
+                active_sent_frame = frame;
+                input_src_scope scope(0);
+                res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
+                    : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
+                    : call_wndproc(sw, s->msg, s->w, s->l);
             }
-            s->result = res;
-        }
-        if (s->kind == SENT_NOTIFY) { free(s); continue; }
-        if (s->kind == SENT_CALLBACK) {
-            if (s->cb) { s->kind = SENT_REPLY; queue_sent(s->sender, s); }
-            else free(s);
+            sent_frame_done(frame, res);
             continue;
         }
-        sent_finish(s);
-        if (is_xproc) sent_xunref(s);
+        sent_done(s);
     }
 }
 

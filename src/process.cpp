@@ -1177,7 +1177,7 @@ static tt_thread *thread_alloc(void)
     t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE;
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
-    *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+    *(void **)(t->teb + TEB_ExceptionList) = (void *)(intptr_t)(TT_64 ? 0 : -1);   /* x64 has no chain: 0, recorded */
     *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
@@ -1570,6 +1570,9 @@ bool tt_thread_start_frame_gone(void)
     size_t ret;
     return guest_entry_host_rsp && tt_peek_word((const size_t *)(tt_current()->init_sp - 0x50u), &ret) && !ret;
 }
+/* From StackBase down to below the frames of ntdll and kernel32 that call a thread's first function: they leave most of their
+ * room as it is (bug: only 0x100 bytes were cleared, and the entry point found the runtime's pointers) */
+static void clear_first_frames(uintptr_t init_sp, uintptr_t sb) { memset((void *)(init_sp - 0x100u), 0, sb - init_sp + 0x100u); }
 extern "C" DWORD tt_call_guest_thread_x64(void *nt_entry, void *start, void *arg, void *k32_btit, uintptr_t init_sp, uintptr_t *saved_rsp);
 extern "C" void tt_guest_thread_return(void);
 __asm__(".pushsection .text\n"
@@ -2235,7 +2238,7 @@ static void *thread_trampoline(void *p)
 #ifdef __x86_64__
                 if (!is_host_titania_code((const void *)start) && tt_ntdll_rtl_user_thread_start()) {
                     void *ew = tt_ntdll_rtl_user_thread_start();
-                    memset((void *)t->init_sp, 0, 0x100);
+                    clear_first_frames(t->init_sp, prog_sb);
                     start_ymm(t);
                     code = tt_call_guest_thread_x64(ew, (void *)start, arg, nullptr, t->init_sp, &guest_entry_host_rsp);
                 } else {
@@ -2430,6 +2433,7 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     for (;;) pause();
 }
 
+extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
 {
     thread_exit_frame *ef = (thread_exit_frame *)exit_jmp;
@@ -2469,6 +2473,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
         { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+        tt_undo_thread_ended(t);   /* the host thread parks: no destructor runs its list */
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
         { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
@@ -3154,7 +3159,7 @@ static void *win_main_thread(void *p)
 #ifdef __x86_64__
     struct main_entry { DWORD (WINAPI *fn)(void *); void *arg; DWORD code; } me = { (DWORD (WINAPI *)(void *))entry, entry_arg, 0 };
     if (void *ew = tt_ntdll_rtl_user_thread_start()) {
-        memset((void *)init_sp, 0, 0x100);
+        clear_first_frames(init_sp, prog_sb);
         me.code = tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, nullptr, init_sp, &guest_entry_host_rsp);
     } else {
         tt_call_at_sp([](void *p) { auto *e = (main_entry *)p; e->code = tt_call_entry(e->fn, e->arg, TT_ENTRY_THREAD); }, &me, (init_sp - 0x80u) & ~(uintptr_t)15u);

@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/completing.h"
@@ -1192,25 +1193,25 @@ int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
-__thread mib_sub *in_callback;   /* the subscription whose callback this thread runs */
 void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
 /* calls one subscription's callback unless it is cancelled; CancelMibChangeNotify2 waits for it (bug: the callback
  * still ran after CancelMibChangeNotify2 returned, with a context the program had freed) */
 void sub_call(mib_sub *s, void *row, int type)
 {
+    static constexpr auto done = [](mib_sub *p) { tt_pin_drop(p); p->running--; pthread_cond_broadcast(&note_cond); };   /* under note_lock */
+    /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
+    tt::UnwindUndo running_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); done((mib_sub *)p); } }, true);
     {
         tt::ScopedLock l(note_lock);
-        if (s->cancelled) return;
+        if (s->cancelled || !tt_pin_add(s)) return;
         s->running++;
+        running_unwind.held(s);
     }
-    mib_sub *outer = in_callback;
-    in_callback = s;
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
     else ((mib_cb)s->cb)(s->ctx, row, type);
-    in_callback = outer;
     tt::ScopedLock l(note_lock);
-    s->running--;
-    pthread_cond_broadcast(&note_cond);
+    done(s);
+    running_unwind.end();
 }
 /* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
 void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = nullptr)
@@ -1553,8 +1554,12 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (!cb || !out) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
-    if (initial) s->refs++;   /* the initial notification's */
-    { tt::ScopedLock l(note_lock); subs.push_back(s); }
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
+    {
+        tt::ScopedLock l(note_lock);
+        subs.push_back(s);
+        if (initial) { s->refs++; on_unwind.held(s); }   /* the initial notification's */
+    }
     start_monitor();
     *out = (HANDLE)s;
     if (initial) {
@@ -1562,6 +1567,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
         tt::ScopedLock l(note_lock);
         sub_unref_locked(s);
+        on_unwind.end();
     }
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -1577,13 +1583,14 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
     if (!h) return 6 /* ERROR_INVALID_HANDLE */;
     if (iph26_cancel_notify(h)) { tt_set_last_error(0); return NO_ERROR_; }
+    tt_undo_left();
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {
             mib_sub *s = subs[k];
             subs.erase(subs.begin() + (long)k);
             s->cancelled = true;
-            int own = in_callback == s;
+            int own = (int)tt_pin_count(s);   /* (bug: only the innermost callback's: a cancel in one inside another waited for itself) */
             /* at exit the other threads are frozen (tt_process_shutdown), possibly inside a callback: a cancel from
              * a static destructor or DllMain must not wait for them (Windows doesn't hang); the reference keeps s alive */
             static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
