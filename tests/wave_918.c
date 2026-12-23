@@ -360,7 +360,7 @@ static void test_riched20(void)
     CHECK(hw != NULL, "CreateWindow(RichEdit20A) failed");
     if (hw) {
         LRESULT r = SendMessageA(hw, EM_REPLACESEL, 0, (LPARAM)"RichEdit1\r\n");
-        CHECK(r == 10, "EM_REPLACESEL CRLF returned %ld, expected 10", (long)r);
+        CHECK(r == 11, "EM_REPLACESEL CRLF returned %ld, expected 11", (long)r);   /* riched20 counts CR LF as two (riched20:editor on 26100) */
 
         SendMessageA(hw, WM_SETTEXT, 0, (LPARAM)"");
         r = SendMessageA(hw, EM_REPLACESEL, 0, (LPARAM)"{\\rtf1 TestSomeText}");
