@@ -3062,16 +3062,18 @@ static HRESULT WINAPI rsc_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
 static IMFAsyncCallbackVtbl rsc_vtbl = { rsc_qi, rsc_addref, rsc_release, rsc_params, rsc_invoke };
 
 /* an access violation on this thread, caught */
-static jmp_buf av_jmp;
+static __thread volatile LONG av_armed;
+static __thread jmp_buf av_jmp;
 static LONG CALLBACK on_av(PEXCEPTION_POINTERS ep)
 {
-    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) longjmp(av_jmp, 1);
+    if (av_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) { av_armed = 0; longjmp(av_jmp, 1); }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 #define RAISES(call) do { \
     void *veh_ = AddVectoredExceptionHandler(1, on_av); \
     volatile int raised_ = 1; \
-    if (!setjmp(av_jmp)) { (void)(call); raised_ = 0; } \
+    av_armed = 1; \
+    if (!setjmp(av_jmp)) { (void)(call); av_armed = 0; raised_ = 0; } \
     RemoveVectoredExceptionHandler(veh_); \
     if (!raised_) { printf("FAIL line %d: no access violation: %s\n", __LINE__, #call); fails++; } \
 } while (0)
@@ -3111,24 +3113,58 @@ static void test_archive_sinks_basic(void)
 
     /* invalid argument checks */
     CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
-    /* a refused call leaves the output as it was (rows mp4sink.*.NULL_stream, .no_types, 26100) */
+    /* 26100, rows mp4sink.*.NULL_stream, .no_type, .a_wrong_type: a refused MPEG-4 sink leaves the output as it was, an audio sink sets it to NULL */
     CHECK(pMPEG4(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     sink = (IMFMediaSink *)1;
     CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
     if (sink && sink != (IMFMediaSink *)1) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Release(sink); }
     sink = (IMFMediaSink *)1;
-    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && sink == (IMFMediaSink *)1);
     CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
     sink = (IMFMediaSink *)1;
     CHECK(p3GP(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     CHECK(pMP3(bs, NULL) == E_POINTER);
-    RAISES(pMP3(NULL, &sink));   /* row mp4sink.*.line_3099, 26100 */
+    sink = (IMFMediaSink *)1;
+    RAISES(pMP3(NULL, &sink));
+    CHECK(!sink);
     CHECK(pAC3(bs, ac3, NULL) == E_POINTER);
-    CHECK(pAC3(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pAC3(bs, NULL, &sink) == E_POINTER && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pAC3(NULL, NULL, &sink) == E_POINTER && !sink);
+    sink = (IMFMediaSink *)1;
     CHECK(pAC3(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
     CHECK(pADTS(bs, aac, NULL) == E_POINTER);
+    sink = (IMFMediaSink *)1;
     CHECK(pADTS(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pADTS(NULL, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
     CHECK(pADTS(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+
+    /* MFCreateMuxSink without a type (its attributes are optional) makes the MPEG-4 sinks that the exports above refuse; AddStreamSink brings the types */
+    {
+        typedef HRESULT (WINAPI *mux_sink_t)(GUID, IMFAttributes *, IMFByteStream *, IMFMediaSink **);
+        static const GUID container[] = {
+            { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } },   /* MPEG4 */
+            { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } },   /* FMPEG4 */
+            { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } } }; /* 3GP */
+        mux_sink_t pMux = (mux_sink_t)(void *)GetProcAddress(hmf, "MFCreateMuxSink");
+        CHECK(pMux != NULL);
+        for (int i = 0; pMux && i < 3; i++) {
+            IMFStreamSink *ss = NULL;
+            DWORD n = 9;
+            sink = NULL;
+            CHECK(pMux(container[i], NULL, bs, &sink) == S_OK && sink);
+            if (!sink) continue;
+            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 0);
+            if (i == 0) CHECK(IMFMediaSink_AddStreamSink(sink, 1, h264, &ss) == S_OK && ss);
+            if (ss) IMFStreamSink_Release(ss);
+            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+            CHECK(IMFMediaSink_Release(sink) == 0);
+        }
+        sink = NULL;
+    }
 
     /* MPEG4 (video + audio) */
     CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);
