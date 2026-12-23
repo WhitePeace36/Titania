@@ -1260,7 +1260,6 @@ static const KfCsidlEntry kKfCsidlMap[] = {
 
 static std::atomic<int32_t> g_scn_suspend_count{0};
 static thread_local DWORD g_ws_thread_flags = 0;
-static thread_local int32_t g_scn_thread_reg_count = 0;
 
 /* Standard Shell / Storage GUIDs used across windows.storage exports */
 TT_GUID(IID_IShellItem_,                  0x43826d1e, 0xe718, 0x42ee, 0xbc,0x55, 0xa1,0xe2,0x61,0xc3,0x7b,0xfe);
@@ -4028,15 +4027,8 @@ static WINAPI HRESULT tt_ws_AssocGetDetailsOfPropKey(void *psf, const void *pidl
     WS_FN("shell32", AssocGetDetailsOfPropKey, HRESULT (WINAPI *)(void *, const void *, const void *, void *, BOOL *));
     return fn ? fn(psf, pidl, pkey, pv, pfFoundPropKey) : E_FAIL;
 }
-static WINAPI void tt_ws_SHChangeNotifyRegisterThread(DWORD status)
-{
-    if (status == 1 /* SCNRT_ENABLE */) {
-        tt_windows_storage::g_scn_thread_reg_count++;
-    } else if (status == 0 /* SCNRT_DISABLE */) {
-        if (tt_windows_storage::g_scn_thread_reg_count > 0)
-            tt_windows_storage::g_scn_thread_reg_count--;
-    }
-}
+/* SCNRT_ENABLE 0, SCNRT_DISABLE 1: only whether registrations may run on another thread, which never happens here (as in shell32) */
+static WINAPI void tt_ws_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }
 static WINAPI HRESULT tt_ws_SHCreateDefaultExtractIcon(const GUID *riid, void **ppv)
 {
     WS_FN("shell32", SHCreateDefaultExtractIcon, HRESULT (WINAPI *)(const GUID *, void **));
