@@ -1,0 +1,333 @@
+/*
+ * Block and string copies of ucrtbase.dll and msvcrt.dll (MEMCPY-1, CRTN-2), each compared with a plain loop in this file:
+ *   blocks   memcpy, memmove, memcpy_s, memmove_s, wmemcpy, wmemmove, memset of every size to 300, at every pair of alignments,
+ *            against unreadable pages before and behind, and with every overlap in both directions
+ *   compare  memcmp and memchr of every size to 300 with a difference at every place
+ *   strings  strcpy, strncpy, strcat, strncat, strstr and the wide ones, against an unreadable page and overlapping
+ *   faults   the exception of a bad pointer names an address of the bad page; what cannot be read in full changes nothing
+ *   cost     the stack one call of a short block writes to: glibc's function behind it would save xmm6-15 there (not the time,
+ *            which a loaded PC changes), and the registers and the direction flag it must keep
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c) && fails++ < 40) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+static HMODULE dll[2];
+static const char *const dll_name[2] = { "ucrtbase", "msvcrt" };
+#define SYM(d, name) ((void *)GetProcAddress(dll[d], name))
+enum { TOP = 300, PAGE = 4096, AREA = 3 * PAGE, EDGE = 16 };
+typedef void *(__cdecl *move_t)(void *, const void *, size_t);
+typedef void *(__cdecl *set_t)(void *, int, size_t);
+typedef int (__cdecl *move_s_t)(void *, size_t, const void *, size_t);
+typedef int (__cdecl *cmp_t)(const void *, const void *, size_t);
+typedef char *(__cdecl *str_t)(char *, const char *);
+typedef char *(__cdecl *nstr_t)(char *, const char *, size_t);
+
+static BYTE *guarded(void)                      /* three pages that can be used, between unreadable ones */
+{
+    BYTE *p = VirtualAlloc(NULL, 5 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD old;
+    if (!p || !VirtualProtect(p, PAGE, PAGE_NOACCESS, &old) || !VirtualProtect(p + 4 * PAGE, PAGE, PAGE_NOACCESS, &old)) { printf("FAIL: no pages\n"); ExitProcess(1); }
+    return p + PAGE;
+}
+static BYTE *S, *D, noise[AREA + 256], was[2 * TOP + 4096], want[2 * TOP + 4096];
+static void *volatile sink;
+/* the tests' own loops must not become calls of memcpy */
+static __attribute__((optimize("O1", "no-tree-loop-distribute-patterns"))) void plain_copy(BYTE *d, const BYTE *s, size_t n) { while (n--) *d++ = *s++; }
+
+/* ================================================================== blocks */
+
+static const struct { const char *name; int wide, s; } moves[] = { { "memcpy", 0, 0 }, { "memmove", 0, 0 }, { "wmemcpy", 1, 0 }, { "wmemmove", 1, 0 }, { "memcpy_s", 0, 1 }, { "memmove_s", 0, 1 } };
+static void *move_fn[2][6];
+static void move(int d, int k, BYTE *to, const BYTE *from, size_t n)
+{
+    void *f = move_fn[d][k];
+    if (moves[k].s) CHECK(((move_s_t)f)(to, n, from, n) == 0, "%s!%s of %u", dll_name[d], moves[k].name, (unsigned)n);
+    else CHECK(((move_t)f)(to, from, n >> moves[k].wide) == to, "%s!%s of %u: result", dll_name[d], moves[k].name, (unsigned)n);
+}
+/* n bytes at s to d, no overlap: d holds them, and what lies around d (as far as it can be used) is what it was */
+static void check_move(int l, int k, BYTE *d, const BYTE *s, size_t n)
+{
+    size_t before = (size_t)(d - D) < EDGE ? (size_t)(d - D) : EDGE, behind = (size_t)(D + AREA - d) - n < EDGE ? (size_t)(D + AREA - d) - n : EDGE;
+    memset(d - before, 0xEE, before + n + behind);
+    move(l, k, d, s, n);
+    int ok = !memcmp(d, s, n);
+    for (size_t i = 0; i < before; i++) ok &= d[-1 - (int)i] == 0xEE;
+    for (size_t i = 0; i < behind; i++) ok &= d[n + i] == 0xEE;
+    CHECK(ok, "%s!%s of %u from %x to %x", dll_name[l], moves[k].name, (unsigned)n, (unsigned)(ULONG_PTR)s & 4095, (unsigned)(ULONG_PTR)d & 4095);
+}
+static void test_blocks(void)
+{
+    plain_copy(S, noise, AREA);
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 6; k++) { move_fn[l][k] = SYM(l, moves[k].name); CHECK(move_fn[l][k] || k == 2 || k == 3, "%s!%s", dll_name[l], moves[k].name); }
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 6; k++) {
+        if (!move_fn[l][k]) continue;
+        int wide = moves[k].wide;
+        for (int n = 0; n <= TOP; n += 1 + wide) {
+            for (int a = 0; a < 16; a++) for (int b = 0; b < 16; b++)
+                if (k < 2 || (a + b + n / 2) % 8 == 0) check_move(l, k, D + PAGE - 40 + b, S + PAGE - 60 + a, (size_t)n);     /* (over the end of a page) */
+            for (int at = 0; at < 4; at++) check_move(l, k, at & 1 ? D : D + AREA - n, at & 2 ? S : S + AREA - n, (size_t)n);
+            /* overlaps: d from n behind s to n before it */
+            for (int by = -n; by <= n; by++) {
+                if (k != 1 && k != 3 && (by + n) % 7) continue;
+                BYTE *s = S + PAGE + (n + by) % 16, *d = s + by, *low = S + PAGE - TOP - EDGE;
+                size_t all = 3 * TOP + 2 * EDGE + 16;
+                plain_copy(was, low, all); plain_copy(want, was, all); plain_copy(want + (d - low), was + (s - low), (size_t)n);
+                move(l, k, d, s, (size_t)n);
+                CHECK(!memcmp(low, want, all), "%s!%s of %u by %d", dll_name[l], moves[k].name, n, by);
+            }
+        }
+        /* around the end of the short blocks, and long ones */
+        static const int more[] = { 510, 512, 514, 1022, 1024, 2048, 4094, 4096, 8190 };
+        for (int i = 0; i < 9; i++) for (int by = -40; by <= 40; by += 8) {
+            int n = more[i]; BYTE *s = S + 64, *d = s + by;
+            plain_copy(D, S, AREA); plain_copy(D + 64 + by, S + 64, (size_t)n);
+            move(l, k, d, s, (size_t)n);
+            CHECK(!memcmp(S, D, AREA), "%s!%s of %u by %d", dll_name[l], moves[k].name, n, by);
+        }
+    }
+    for (int l = 0; l < 2; l++) {
+        set_t set = SYM(l, "memset");
+        for (int n = 0; n <= TOP; n++) for (int a = 0; a < 18; a++) {
+            BYTE *d = a < 16 ? D + PAGE - 40 + a : a == 16 ? D : D + AREA - n;
+            size_t before = a == 16 ? 0 : EDGE, behind = a == 17 ? 0 : EDGE;
+            int c = 0x5500 | (n * 7 + a), ok;                           /* only the low byte counts */
+            memset(d - before, ~c, before + (size_t)n + behind);
+            ok = set(d, c, (size_t)n) == d;
+            for (int i = 0; i < n; i++) ok &= d[i] == (BYTE)c;
+            for (size_t i = 0; i < before; i++) ok &= d[-1 - (int)i] == (BYTE)~c;
+            for (size_t i = 0; i < behind; i++) ok &= d[n + (int)i] == (BYTE)~c;
+            CHECK(ok, "%s!memset of %d at %d", dll_name[l], n, a);
+        }
+        CHECK(set(D, 0x33, AREA) == D && D[0] == 0x33 && !memcmp(D, D + 1, AREA - 1), "%s!memset of three pages", dll_name[l]);
+    }
+}
+
+static void test_compare(void)
+{
+    for (int l = 0; l < 2; l++) {
+        cmp_t cmp = SYM(l, "memcmp"); void *(__cdecl *chr)(const void *, int, size_t) = SYM(l, "memchr");
+        for (int n = 0; n <= TOP; n++) for (int p = 0; p <= n; p++) {
+            if (n > 80 && (n + p) % 2 != l) continue;
+            BYTE *a = (n + p) % 3 ? S + PAGE - 30 + p % 16 : S + AREA - n, *b = p % 3 ? D + PAGE - 50 + n % 16 : D + AREA - n;
+            plain_copy(a, noise, (size_t)n); plain_copy(b, noise, (size_t)n);
+            for (int i = 0; i < n; i++) if (a[i] == 0xA5) a[i] = b[i] = 0xA4;
+            if (p < n) b[p] = 0xA5;
+            if (p + 1 < n) b[p + 1] ^= 0xFF;                            /* only the first difference counts */
+            int r = cmp(a, b, (size_t)n), w = p < n ? (int)a[p] - 0xA5 : 0;
+            CHECK((r > 0) - (r < 0) == (w > 0) - (w < 0) && (n > 64 || r == w), "%s!memcmp of %d, difference at %d: %d", dll_name[l], n, p, r);
+            r = cmp(b, a, (size_t)n);
+            CHECK((r > 0) - (r < 0) == (w < 0) - (w > 0), "%s!memcmp of %d, difference at %d, turned round: %d", dll_name[l], n, p, r);
+            CHECK(chr(b, 0x55A5, (size_t)n) == (p < n ? b + p : NULL), "%s!memchr of %d at %d", dll_name[l], n, p);
+        }
+    }
+}
+
+/* ================================================================== strings */
+
+/* what the CRT's character loops leave behind, byte for byte; kind: 0 strcpy, 1 strncpy, 2 strcat, 3 strncat */
+#define PLAIN(C, name) \
+static __attribute__((optimize("O1", "no-tree-loop-distribute-patterns"))) void name(C *d, const C *s, size_t n, int kind) \
+{ \
+    size_t i = 0; \
+    if (kind >= 2) while (*d) d++; \
+    for (; (!(kind & 1) || i < n) && s[i]; i++) d[i] = s[i]; \
+    if (kind == 1) for (; i < n; i++) d[i] = 0; else d[i] = 0; \
+}
+PLAIN(char, plain_a)
+PLAIN(WCHAR, plain_w)
+static const char *const copy_name[2][4] = { { "strcpy", "strncpy", "strcat", "strncat" }, { "wcscpy", "wcsncpy", "wcscat", "wcsncat" } };
+static void check_copy(int l, int wide, int kind, int len, size_t n, BYTE *d, BYTE *s, BYTE *low, size_t all)
+{
+    BYTE *copy = want + 64 + ((ULONG_PTR)low & 15);
+    void *f = SYM(l, copy_name[wide][kind]), *r;
+    copy -= (ULONG_PTR)copy & 15; copy += (ULONG_PTR)low & 15;
+    plain_copy(copy, low, all);
+    if (wide) plain_w((WCHAR *)(copy + (d - low)), (WCHAR *)(copy + (s - low)), n, kind); else plain_a((char *)copy + (d - low), (char *)copy + (s - low), n, kind);
+    r = kind & 1 ? ((nstr_t)f)((char *)d, (char *)s, n) : ((str_t)f)((char *)d, (char *)s);
+    CHECK(r == d && !memcmp(low, copy, all), "%s!%s of %d characters, count %d, from %x to %x", dll_name[l], copy_name[wide][kind], len, (int)n, (unsigned)(ULONG_PTR)s & 4095, (unsigned)(ULONG_PTR)d & 4095);
+}
+static void test_strings(void)
+{
+    for (int l = 0; l < 2; l++) for (int wide = 0; wide < 2; wide++) for (int kind = 0; kind < 4; kind++) {
+        for (int len = 0; len <= TOP / 2; len++) for (int v = 0; v < 6; v++) {
+            int size = (len + 1) << wide, had = kind >= 2 ? len % 21 : 0;
+            size_t n = v == 0 ? 0 : v == 1 ? (size_t)len : v == 2 ? (size_t)len / 2 : v == 3 ? (size_t)len + 1 : (size_t)len + 30;
+            /* the string ends at the unreadable page, its copy too, or both stand over the end of a page (every fifth wide one at an odd address) */
+            BYTE *s = v & 1 ? S + AREA - size : S + PAGE - 40 + v * 3 + len % 16, *d;
+            int room = ((kind == 1 ? (int)n : kind == 3 && n < (size_t)len ? (int)n + 1 : len + 1) + had) << wide;
+            if (wide && !(v & 1) && len % 5) s = (BYTE *)((ULONG_PTR)s & ~(ULONG_PTR)1);
+            d = v >= 2 ? D + AREA - room : D + PAGE - 50 + (len * 5 % 16 & ~wide);
+            for (int i = 0; i < len; i++) if (wide) { WCHAR c = (WCHAR)(0x100 * (i % 3) + 'a' + i % 26); memcpy(s + 2 * i, &c, 2); } else s[i] = (BYTE)(0x80 * (i % 2) + 'a' + i % 26);
+            memset(s + (len << wide), 0, (size_t)1 << wide);
+            memset(d, 0x7A, (size_t)room); if (kind >= 2) memset(d + (had << wide), 0, (size_t)1 << wide);
+            /* (source and copy lie in two areas: the plain loop reads the source where it is) */
+            plain_copy(want, d, (size_t)room);
+            if (!((ULONG_PTR)s & 1) || !wide) {
+                if (wide) plain_w((WCHAR *)want, (WCHAR *)s, n, kind); else plain_a((char *)want, (char *)s, n, kind);
+                void *f = SYM(l, copy_name[wide][kind]), *r = kind & 1 ? ((nstr_t)f)((char *)d, (char *)s, n) : ((str_t)f)((char *)d, (char *)s);
+                CHECK(r == d && !memcmp(d, want, (size_t)room), "%s!%s of %d characters, count %d", dll_name[l], copy_name[wide][kind], len, (int)n);
+            } else if (!(kind & 1)) {
+                void *f = SYM(l, copy_name[wide][kind]);
+                ((str_t)f)((char *)d, (char *)s);
+                CHECK(!memcmp(d + (had << wide), s, (size_t)size), "%s!%s of %d characters from an odd address", dll_name[l], copy_name[wide][kind], len);
+            }
+        }
+        /* overlaps the plain loop comes back from: d before s, and with a count d inside s too */
+        for (int len = 0; len <= 70; len++) for (int by = -len - 2; by <= (kind & 1 ? len + 2 : 0); by++) {
+            BYTE *low = S + PAGE + 16, *s = low + 256 + (len + by + 72) % 16 * 2, *d = s + (by << wide);
+            size_t n = (size_t)(kind & 1 ? (len + by + 72) % 3 ? len + 5 : len / 2 : 0);
+            if (kind >= 2 && by >= 0) continue;                         /* (d's end is s's own: below) */
+            plain_copy(low, noise, 1024);
+            for (int i = 0; i < len; i++) if (wide) ((WCHAR *)s)[i] = (WCHAR)('a' + i % 26); else s[i] = (BYTE)('a' + i % 26);
+            memset(s + (len << wide), 0, (size_t)2 << wide);
+            if (kind >= 2) memset(d, 0, (size_t)1 << wide);
+            check_copy(l, wide, kind, len, n, d, s, low, 1024);
+        }
+        if (kind == 3) for (int len = 1; len < 40; len++) {             /* strncat(s, s, n): the end it looks for is written over */
+            BYTE *low = S + PAGE + 16, *s = low + 256;
+            memset(low, 'x', 1024); memset(s + (len << wide), 0, (size_t)1 << wide);
+            check_copy(l, wide, 3, len, (size_t)len + 7, s, s, low, 1024);
+        }
+    }
+    /* searches: first characters that come often, a match at the unreadable page, none at all */
+    static const char *const hay[] = { "", "a", "ab", "aab", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", "abababababababababababababababababababababababababababababababababababababababac",
+        "the quick brown fox jumps over the lazy dog and runs through the whole wide wood to the end", "needl need nee needle", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy" };
+    static const char *const pin[] = { "", "a", "b", "ab", "aab", "ac", "aaac", "the end", "whole", "needle", "xy", "y", "zz", "end.", "abababababababababababababababababababababac" };
+    for (int l = 0; l < 2; l++) for (int h = 0; h < 9; h++) for (int p = 0; p < 15; p++) for (int gap = 0; gap < 17; gap++) {
+        char *(__cdecl *find)(const char *, const char *) = SYM(l, "strstr"); WCHAR *(__cdecl *wfind)(const WCHAR *, const WCHAR *) = SYM(l, "wcsstr");
+        size_t hn = strlen(hay[h]) + 1, pn = strlen(pin[p]) + 1, at;
+        char *s = (char *)S + AREA - gap - hn, *n = (char *)D + AREA - pn;
+        memset(s, '!', hn + (size_t)gap);
+        plain_copy((BYTE *)s, (const BYTE *)hay[h], hn); plain_copy((BYTE *)n, (const BYTE *)pin[p], pn);
+        for (at = 0; at + pn <= hn && memcmp(s + at, n, pn - 1); at++) {}
+        CHECK(find(s, n) == (at + pn <= hn ? s + at : NULL), "%s!strstr(%s, %s)", dll_name[l], hay[h], pin[p]);
+        WCHAR *ws = (WCHAR *)(S + AREA) - gap - hn, *wn = (WCHAR *)(D + AREA) - pn;
+        for (size_t i = 0; i < hn; i++) ws[i] = (BYTE)hay[h][i];
+        for (size_t i = 0; i < pn; i++) wn[i] = (BYTE)pin[p][i];
+        CHECK(wfind(ws, wn) == (at + pn <= hn ? ws + at : NULL), "%s!wcsstr(%s, %s)", dll_name[l], hay[h], pin[p]);
+    }
+}
+
+/* ================================================================== faults */
+
+static BYTE *volatile bad_address; static void *jump[5];
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    bad_address = (BYTE *)e->ExceptionRecord->ExceptionInformation[1];
+    __builtin_longjmp(jump, 1);
+}
+static __attribute__((noinline)) BYTE *fault_of(move_t f, void *d, const void *s, size_t n)
+{
+    bad_address = NULL;
+    if (!__builtin_setjmp(jump)) sink = f(d, s, n);
+    return bad_address;
+}
+static void test_faults(void)
+{
+    static const int size[] = { 1, 2, 3, 5, 8, 9, 16, 17, 24, 32, 33, 48, 64, 65, 95, 96, 100, 128, 129, 200, 255, 256 };
+    void *h = AddVectoredExceptionHandler(1, on_fault);
+    for (int l = 0; l < 2; l++) for (int i = 0; i < 22; i++) for (int part = 0; part < 3; part++) {
+        size_t n = (size_t)size[i], in = part == 0 ? 0 : part == 1 ? n / 2 : n - 1;      /* so many bytes before the bad page */
+        for (int k = 0; k < 2; k++) {
+            move_t f = move_fn[l][k];
+            BYTE *end = S + AREA, *at;
+            memset(D, 0xEE, 1024);
+            at = fault_of(f, D + 64, end - in, n);
+            int whole = 1; for (int j = 0; j < 1024; j++) whole &= D[j] == 0xEE;
+            CHECK(at >= end && at < end - in + n && whole, "%s!%s of %u, %u bytes before the end: address %p, page %p, %s", dll_name[l], moves[k].name, (unsigned)n, (unsigned)in, at, end, whole ? "" : "written before it was read");
+            at = fault_of(f, S - 1 - in, D, n);
+            CHECK(at == S - 1 - in || (n > 64 && at >= S - 1 - in && at < S), "%s!%s of %u to a bad pointer: address %p, expected %p", dll_name[l], moves[k].name, (unsigned)n, at, S - 1 - in);
+            at = fault_of(f, end - in, D, n);
+            CHECK(at >= end && at < end - in + n && (n > 64 || at == end), "%s!%s of %u over the end: address %p, page %p", dll_name[l], moves[k].name, (unsigned)n, at, end);
+        }
+        move_t set = SYM(l, "memset");
+        BYTE *at = fault_of(set, S + AREA - in, NULL, n);
+        CHECK(at >= S + AREA && at < S + AREA - in + n && (n > 64 || at == S + AREA), "%s!memset of %u over the end: address %p", dll_name[l], (unsigned)n, at);
+    }
+    RemoveVectoredExceptionHandler(h);
+}
+
+/* ================================================================== cost */
+
+/* calls f(a, b, c); kept: what the registers were before and after, below: the BELOW words under the stack pointer, 0 before */
+enum { BELOW = 128 };
+extern void called(void *f, void *a, const void *b, size_t c);
+uint64_t kept[2][40] __attribute__((aligned(16))), number, flags_after; uintptr_t below[BELOW];
+#ifdef _WIN64
+__asm__(".text\n.globl called\ncalled:\n push %rbx\n push %rbp\n push %rsi\n push %rdi\n push %r12\n push %r13\n push %r14\n push %r15\n sub $0xC8, %rsp\n"
+    " movups %xmm6, 0x20(%rsp)\n movups %xmm7, 0x30(%rsp)\n movups %xmm8, 0x40(%rsp)\n movups %xmm9, 0x50(%rsp)\n movups %xmm10, 0x60(%rsp)\n"
+    " movups %xmm11, 0x70(%rsp)\n movups %xmm12, 0x80(%rsp)\n movups %xmm13, 0x90(%rsp)\n movups %xmm14, 0xA0(%rsp)\n movups %xmm15, 0xB0(%rsp)\n"
+    " lea kept(%rip), %rax\n movups (%rax), %xmm6\n movups 16(%rax), %xmm7\n movups 32(%rax), %xmm8\n movups 48(%rax), %xmm9\n movups 64(%rax), %xmm10\n"
+    " movups 80(%rax), %xmm11\n movups 96(%rax), %xmm12\n movups 112(%rax), %xmm13\n movups 128(%rax), %xmm14\n movups 144(%rax), %xmm15\n"
+    " movsd number(%rip), %xmm0\n mov $-128, %r11\n1: movq $0, (%rsp,%r11,8)\n inc %r11\n jne 1b\n mov %rcx, %r10\n mov %rdx, %rcx\n mov %r8, %rdx\n mov %r9, %r8\n"
+    " mov 160(%rax), %rbx\n mov 168(%rax), %rbp\n mov 176(%rax), %rsi\n mov 184(%rax), %rdi\n mov 192(%rax), %r12\n mov 200(%rax), %r13\n mov 208(%rax), %r14\n mov 216(%rax), %r15\n"
+    " call *%r10\n lea below+1024(%rip), %rdx\n mov $-128, %r11\n1: mov (%rsp,%r11,8), %rcx\n mov %rcx, (%rdx,%r11,8)\n inc %r11\n jne 1b\n pushfq\n pop %rcx\n mov %rcx, flags_after(%rip)\n"
+    " lea kept+320(%rip), %rax\n movups %xmm6, (%rax)\n movups %xmm7, 16(%rax)\n movups %xmm8, 32(%rax)\n movups %xmm9, 48(%rax)\n movups %xmm10, 64(%rax)\n"
+    " movups %xmm11, 80(%rax)\n movups %xmm12, 96(%rax)\n movups %xmm13, 112(%rax)\n movups %xmm14, 128(%rax)\n movups %xmm15, 144(%rax)\n"
+    " mov %rbx, 160(%rax)\n mov %rbp, 168(%rax)\n mov %rsi, 176(%rax)\n mov %rdi, 184(%rax)\n mov %r12, 192(%rax)\n mov %r13, 200(%rax)\n mov %r14, 208(%rax)\n mov %r15, 216(%rax)\n"
+    " movups 0x20(%rsp), %xmm6\n movups 0x30(%rsp), %xmm7\n movups 0x40(%rsp), %xmm8\n movups 0x50(%rsp), %xmm9\n movups 0x60(%rsp), %xmm10\n"
+    " movups 0x70(%rsp), %xmm11\n movups 0x80(%rsp), %xmm12\n movups 0x90(%rsp), %xmm13\n movups 0xA0(%rsp), %xmm14\n movups 0xB0(%rsp), %xmm15\n"
+    " add $0xC8, %rsp\n pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rdi\n pop %rsi\n pop %rbp\n pop %rbx\n ret\n");
+#else
+__asm__(".text\n.globl _called\n_called:\n push %ebx\n push %ebp\n push %esi\n push %edi\n mov 20(%esp), %eax\n pushl 32(%esp)\n pushl 32(%esp)\n pushl 32(%esp)\n"
+    " mov _kept+160, %ebx\n mov _kept+168, %ebp\n mov _kept+176, %esi\n mov _kept+184, %edi\n"
+    " mov $-128, %ecx\n1: movl $0, (%esp,%ecx,4)\n inc %ecx\n jne 1b\n call *%eax\n"
+    " mov $-128, %ecx\n1: mov (%esp,%ecx,4), %edx\n mov %edx, _below+512(,%ecx,4)\n inc %ecx\n jne 1b\n pushfl\n pop %ecx\n mov %ecx, _flags_after\n"
+    " mov %ebx, _kept+480\n mov %ebp, _kept+488\n mov %esi, _kept+496\n mov %edi, _kept+504\n add $12, %esp\n pop %edi\n pop %esi\n pop %ebp\n pop %ebx\n ret\n");
+#endif
+static int depth(void) { for (int i = 0; i < BELOW; i++) if (below[i]) return BELOW - i; return 0; }
+static void test_cost(void)
+{
+    static const struct { const char *name; int set; } f[] = { { "memcpy", 0 }, { "memmove", 0 }, { "memset", 1 } };
+    for (int i = 0; i < 28; i++) kept[0][i] = 0x1122334455667788ull * (unsigned)(i + 3);
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 3; k++) {
+        void *fn = SYM(l, f[k].name);
+        int most = 0, at = 0;
+        for (int n = 0; n <= 600; n++) for (int up = 0; up < 2; up++) {   /* the copy downwards and upwards */
+            memset(kept[1], 0, sizeof kept[1]);
+            called(fn, D + PAGE + n % 5, f[k].set ? (void *)3 : up ? D + PAGE - 3 : S + PAGE + n % 7, (size_t)n);
+            int same = 1, deep = depth();
+            for (int i = sizeof(void *) == 8 ? 0 : 20; i < (sizeof(void *) == 8 ? 28 : 24); i++) same &= sizeof(void *) == 8 ? kept[1][i] == kept[0][i] : (uint32_t)kept[1][i] == (uint32_t)kept[0][i];
+            CHECK(same && !(flags_after & 0x400), "%s!%s of %d: a register is lost, flags %x", dll_name[l], f[k].name, n, (unsigned)flags_after);
+            if (n <= 256 && deep > most) { most = deep; at = n; }
+        }
+        /* two return addresses (its own and the one inside the export's thunk); 32-bit code keeps its four registers there, and one more word */
+        printf("%s!%s: %d words of stack\n", dll_name[l], f[k].name, most);
+        CHECK(most <= (sizeof(void *) == 8 ? 2 : 8), "%s!%s of %d writes to %d words of stack", dll_name[l], f[k].name, at, most);
+    }
+#ifdef _WIN64
+    /* the same for short strings and for numbers (in xmm0; modf stores to the second argument): no vector register saved */
+    static const char *const leaf[] = { "strlen", "strcmp", "strncmp", "strchr", "strcpy", "strncpy", "strcat", "strncat", "strstr", "wcslen", "wcscmp", "wcscpy", "wcsncpy", "wcscat", "wcsncat", "wcsstr",
+        "modf", "modff", "lrint", "lrintf", "llrint", "llrintf", "_copysign" };
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 23; k++) {
+        void *fn = SYM(l, leaf[k]);
+        if (!fn) continue;
+        memset(D, 0, 256); memset(S, 0, 256); memcpy(D, L"plain text", 20); memcpy(S, L"plain text", 20);
+        float f7 = 7.5f; double d7 = 7.5; number = 0;
+        if (leaf[k][strlen(leaf[k]) - 1] == 'f' && strcmp(leaf[k], "modf")) memcpy(&number, &f7, 4); else memcpy(&number, &d7, 8);
+        called(fn, D, S, 12);
+        CHECK(depth() <= (k < 16 ? 6 : 2), "%s!%s writes to %d words of stack", dll_name[l], leaf[k], depth());   /* (a string function may keep integers there) */
+    }
+#endif
+}
+
+int main(void)
+{
+    dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
+    if (!dll[0] || !dll[1]) { printf("FAIL: no C runtime\n"); return 1; }
+    S = guarded(); D = guarded();
+    unsigned r = 1; for (size_t i = 0; i < sizeof noise; i++) { r = r * 1103515245 + 12345; noise[i] = (BYTE)(r >> 16); }
+    test_blocks();
+    test_compare();
+    test_strings();
+    test_faults();
+    test_cost();
+    if (fails) printf("%d checks failed\n", fails); else printf("TEST_COPY_SPEED_1440 OK\n");
+    return fails != 0;
+}

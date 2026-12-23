@@ -18,6 +18,7 @@
 #include "crt_x87.h"
 #include "util/endian.h"
 #include "util/leaf.h"
+#include "util/mem_block.h"
 #include "util/page_scan.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -809,96 +810,31 @@ static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
 extern int tt_stack_guard_reset(void);
 static CDECL int tt__resetstkoflw(void) { return tt_stack_guard_reset(); }
 
-/* <=64B 0-XMM inline fast paths + ms_abi large fallbacks so hot CRT memory calls never spill XMM6-15 on small ops. */
-static inline void crt_fill_small(uint8_t *p, uint8_t v, size_t n)
-{
-    if (n >= 8) {
-        uint64_t w = (uint64_t)v * 0x0101010101010101ull;
-        if (n <= 16) {
-            memcpy(p, &w, 8); memcpy(p + n - 8, &w, 8);
-        } else if (n <= 32) {
-            memcpy(p, &w, 8); memcpy(p + 8, &w, 8);
-            memcpy(p + n - 16, &w, 8); memcpy(p + n - 8, &w, 8);
-        } else {
-            memcpy(p, &w, 8); memcpy(p + 8, &w, 8);
-            memcpy(p + 16, &w, 8); memcpy(p + 24, &w, 8);
-            memcpy(p + n - 32, &w, 8); memcpy(p + n - 24, &w, 8);
-            memcpy(p + n - 16, &w, 8); memcpy(p + n - 8, &w, 8);
-        }
-    } else if (n >= 4) {
-        uint32_t w = (uint32_t)v * 0x01010101u;
-        memcpy(p, &w, 4); memcpy(p + n - 4, &w, 4);
-    } else if (n >= 2) {
-        uint16_t w = (uint16_t)((uint16_t)v | ((uint16_t)v << 8));
-        memcpy(p, &w, 2); memcpy(p + n - 2, &w, 2);
-    } else {
-        *p = v;
-    }
-}
-static inline void crt_move_small(uint8_t *d, const uint8_t *s, size_t n)
-{
-    if (n >= 8) {
-        if (n <= 16) {
-            uint64_t a, b;
-            memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8);
-            memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
-        } else if (n <= 32) {
-            uint64_t a, b, c, e;
-            memcpy(&a, s, 8); memcpy(&b, s + 8, 8);
-            memcpy(&c, s + n - 16, 8); memcpy(&e, s + n - 8, 8);
-            memcpy(d, &a, 8); memcpy(d + 8, &b, 8);
-            memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
-        } else {
-            uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
-            memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8);
-            memcpy(&a2, s + 16, 8); memcpy(&a3, s + 24, 8);
-            memcpy(&b0, s + n - 32, 8); memcpy(&b1, s + n - 24, 8);
-            memcpy(&b2, s + n - 16, 8); memcpy(&b3, s + n - 8, 8);
-            memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8);
-            memcpy(d + 16, &a2, 8); memcpy(d + 24, &a3, 8);
-            memcpy(d + n - 32, &b0, 8); memcpy(d + n - 24, &b1, 8);
-            memcpy(d + n - 16, &b2, 8); memcpy(d + n - 8, &b3, 8);
-        }
-    } else if (n >= 4) {
-        uint32_t a, b;
-        memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4);
-        memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
-    } else if (n >= 2) {
-        uint16_t a, b;
-        memcpy(&a, s, 2); memcpy(&b, s + n - 2, 2);
-        memcpy(d, &a, 2); memcpy(d + n - 2, &b, 2);
-    } else {
-        *d = *s;
-    }
-}
+/* short blocks without a call, long ones through an ms_abi function of its own: only that one saves xmm6-15 for glibc */
 static CDECL __attribute__((noinline)) void *crt_memmove_large(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 static CDECL __attribute__((noinline)) void *crt_memset_large(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL __attribute__((noinline)) int crt_memcmp_large(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL __attribute__((noinline)) void *crt_memchr_large(const void *s, int c, size_t n) { return (void *)memchr(s, c, n); }
 
-extern "C" CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_crt_memmove_ms(void *d, const void *s, size_t n)
+/* no_icf: the same code twice, or GCC makes one a call of the other, with a stack frame around it */
+#define CRT_BLOCK_FN __attribute__((no_stack_protector, no_icf, optimize("no-tree-loop-distribute-patterns")))
+static CDECL CRT_BLOCK_FN void *tt_memcpy(void *d, const void *s, size_t n)
 {
-    if (__builtin_expect(!n, 0)) return d;
-    if (__builtin_expect(n <= 64, 1)) { crt_move_small((uint8_t *)d, (const uint8_t *)s, n); return d; }
-    return crt_memmove_large(d, s, n);
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) return crt_memmove_large(d, s, n);
+    tt_block_move(d, s, n);
+    return d;
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_memcpy(void *d, const void *s, size_t n)
+static CDECL CRT_BLOCK_FN void *tt_memmove(void *d, const void *s, size_t n)
 {
-    if (__builtin_expect(!n, 0)) return d;
-    if (__builtin_expect(n <= 64, 1)) { crt_move_small((uint8_t *)d, (const uint8_t *)s, n); return d; }
-    return crt_memmove_large(d, s, n);
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) return crt_memmove_large(d, s, n);
+    tt_block_move(d, s, n);
+    return d;
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_memmove(void *d, const void *s, size_t n)
+static CDECL CRT_BLOCK_FN void *tt_memset(void *d, int c, size_t n)
 {
-    if (__builtin_expect(!n, 0)) return d;
-    if (__builtin_expect(n <= 64, 1)) { crt_move_small((uint8_t *)d, (const uint8_t *)s, n); return d; }
-    return crt_memmove_large(d, s, n);
-}
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_memset(void *d, int c, size_t n)
-{
-    if (__builtin_expect(!n, 0)) return d;
-    if (__builtin_expect(n <= 64, 1)) { crt_fill_small((uint8_t *)d, (uint8_t)c, n); return d; }
-    return crt_memset_large(d, c, n);
+    if (__builtin_expect(n > TT_BLOCK_MAX, 0)) return crt_memset_large(d, c, n);
+    tt_block_fill(d, (uint8_t)c, n);
+    return d;
 }
 static CDECL TT_SCAN_FN int tt_memcmp(const void *a, const void *b, size_t n)
 {
