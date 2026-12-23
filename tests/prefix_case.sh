@@ -130,8 +130,8 @@ twin_prefix "$T/twin-norename2"
 log=$(TITANIA_PREFIX=$P TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=norename2 "$R" "$D/dllpath.exe" ttonly.dll 2>&1 >/dev/null)
 K=$P/SysWOW64.titania-twin; twin_checks .wine "" " (no renameat2 flags)"
 twin_prefix "$T/twin-nolink"
-log=$(TITANIA_PREFIX=$P TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=norename2,nolink,exdev "$R" "$D/dllpath.exe" ttonly.dll 2>&1 >/dev/null)
-K=$W/SysWOW64.titania-twin; twin_checks .wine "" " (no renameat2 flags, no hard links, drive_c on another file system)"
+log=$(TITANIA_PREFIX=$P TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=norename2,exdev "$R" "$D/dllpath.exe" ttonly.dll 2>&1 >/dev/null)
+K=$W/SysWOW64.titania-twin; twin_checks .wine "" " (no renameat2 flags, drive_c on another file system)"
 ck "twin (another file system): nothing in the prefix's root" '[ ! -e "$P/SysWOW64.titania-twin" ]'
 twin_prefix "$T/twin-noexchange"
 log=$(TITANIA_PREFIX=$P TITANIA_TEST_HOOKS=1 TITANIA_TEST_RENAME_FAULTS=noexchange "$R" "$D/dllpath.exe" ttonly.dll 2>&1 >/dev/null)

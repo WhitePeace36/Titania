@@ -1339,7 +1339,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
         return FALSE;
     }
     std::string src_unix, src_key, dst_unix, dst_key, dst_name;
-    if (tx_resolve_unix_path(wsrc, src_unix, src_key) && tx_resolve_unix_path(wdst, dst_unix, dst_key, &dst_name)) {   /* a stream as the new name: refused below, by MoveFile */
+    if (tx_resolve_unix_path(wsrc, src_unix, src_key) && !tt_is_stream(src_unix.c_str()) && tx_resolve_unix_path(wdst, dst_unix, dst_key, &dst_name)) {   /* streams: refused below, by MoveFile */
         const bool same = src_key == dst_key;   /* another case of the name */
         for (int attempt = 0; attempt < 4; attempt++) {
             bool src_is_staged = false;

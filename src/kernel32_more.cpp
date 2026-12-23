@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "util/host_move.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
 #include "nt_internal.h"
@@ -32,6 +33,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <algorithm>
 #include <utility>
 #include <vector>
 #include <new>
@@ -1008,6 +1010,7 @@ static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *l
     fbuf[flen] = 0;
     char *u = tt_win_to_unix(tt::U8(fbuf.data()));
     struct stat st;
+    if (u && tt_is_stream(u) && !stat(u, &st)) { char *sl = strrchr(u, '/'); *strchr(sl ? sl : u, ':') = 0; }   /* the names are those of the file, a stream has none (bug: "\\dir\\old:x") */
     if (!u || stat(u, &st)) { DWORD e = u ? tt_path_error(u, errno) : ERROR_NOT_ENOUGH_MEMORY_; free(u); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     std::vector<std::string> paths;
     if (!S_ISDIR(st.st_mode) && st.st_nlink > 1) {   /* (a directory's link count counts its subdirectories) */
@@ -1020,6 +1023,7 @@ static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *l
         std::string start_dir = parent_dir(search_path);
         std::string limit = volume_root(start_dir.c_str(), st.st_dev);
         find_inode(start_dir, limit, st.st_dev, st.st_ino, st.st_nlink, &paths);
+        paths.erase(std::remove_if(paths.begin(), paths.end(), [](const std::string &p) { return tt_is_stream(p.c_str()); }), paths.end());
     }
     if (paths.empty()) paths.push_back(u);
     free(u);

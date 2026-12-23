@@ -9194,6 +9194,8 @@ src/util/host_move.h           ^test_p6b_pfr_rm_fs_1440\b
 src/util/host_move.h           ^test_registry_save_1440\b
 tests/test_rename_handle_1440.c ^test_rename_handle_1440\b
 tests/rename_casefold.sh       ^test_rename_handle_1440\b
+tests/rename_host_files.sh     ^test_rename_handle_1440\b
+src/kernel32_more.cpp          ^test_rename_handle_1440\b
 src/debugapi.cpp               ^test_segment_registers_1440\b
 src/crypto.cpp                 ^test_crypto_threads_1440\b
 src/crypto_cng.inc             ^test_crypto_threads_1440\b

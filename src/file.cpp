@@ -10,6 +10,7 @@
 #include "frame_trace.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/host_move.h"
 #include "util/rwlock.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
@@ -1059,7 +1060,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
             if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
         }
-        if (is_ads) fsetxattr(fd, "user.titania.ads", "1", 1, 0);   /* ours: DeleteFile of the base takes it (tt_ads_sidecar_ours) */
+        if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
+            tt_set_mark(fd, "user.titania.ads");
+            if (base_up) setxattr(base_up, TT_STREAMS_XATTR, "1", 1, 0);
+        }
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);

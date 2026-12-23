@@ -1614,9 +1614,9 @@ static bool fd_wine_marked_at(int dfd, const char *n)
 /* file systems without renameat2's flags (FUSE servers without RENAME2: ntfs-3g, libfuse2 ones: EINVAL for every
  * flag; kernel ntfs3: RENAME_NOREPLACE only) still merge (review 220 R-M1). Test hook (TITANIA_TEST_HOOKS=1):
  * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
- * EINVAL), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin itself: EACCES, a merge that
- * cannot finish). */
-enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_EXDEV = 8, RF_NOOUT = 16 };
+ * EINVAL), noxattr (tt_set_mark: ENOSPC), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin
+ * itself: EACCES, a merge that cannot finish). */
+enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
 static unsigned rename_faults(void)
 {
     static int f = -1;
@@ -1626,6 +1626,7 @@ static unsigned rename_faults(void)
         if (h && !strcmp(h, "1") && e) {
             if (strstr(e, "norename2")) f |= RF_NORENAME2;
             if (strstr(e, "noexchange")) f |= RF_NOEXCHANGE;
+            if (strstr(e, "noxattr")) f |= RF_NOXATTR;
             if (strstr(e, "exdev")) f |= RF_EXDEV;
             if (strstr(e, "noout")) f |= RF_NOOUT;
         }
@@ -1638,6 +1639,11 @@ static int rename2(int fd, const char *n, int fd2, const char *n2, unsigned flag
     int r = renameat2(fd, n, fd2, n2, flags);
     if (r && (errno == ENOSYS || errno == EOPNOTSUPP)) errno = EINVAL;   /* one answer for "does not know the flag" */
     return r;
+}
+int tt_set_mark(int fd, const char *name)
+{
+    if (rename_faults() & RF_NOXATTR) { errno = ENOSPC; return -1; }
+    return fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
 }
 /* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a plain rename
  * after n2 was found absent (as place_new). shortcut: what another makes there between the two calls is replaced. The atomic
@@ -1668,7 +1674,8 @@ int tt_exchange(int fd, const std::string &n, int fd2, const char *n2, std::stri
     if (tt_move_noreplace(fd2, n2, fd, kept.c_str())) return -1;
     if (!tt_move_noreplace(fd, n.c_str(), fd2, n2)) return 0;
     int e = errno;
-    tt_move_noreplace(fd, kept.c_str(), fd2, n2);   /* back where it was (when nothing took the name meanwhile) */
+    if (tt_move_noreplace(fd, kept.c_str(), fd2, n2))   /* back where it was (when nothing took the name meanwhile) */
+        tt_log("rename: %s left as %s (%s)\n", n2, kept.c_str(), strerror(errno));
     errno = e;
     return -1;
 }
@@ -3135,7 +3142,7 @@ static std::vector<WCHAR> pfr_serialize_pairs(const std::vector<std::pair<std::u
     return out;
 }
 
-static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_name = nullptr)   /* new_name: it is a file's new name */
+static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_name = nullptr, const char *from = nullptr)   /* new_name: it is the new name of the file from */
 {
     std::u16string s = s_in;
     if (s.size() >= 2 && s[0] == u'*' && s[1] == u'1') s.erase(0, 2);   /* Win11 prefix */
@@ -3148,7 +3155,7 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
     if (!u8) return nullptr;
     char *u = nullptr;
     if (!new_name) u = tt_win_to_unix(u8);
-    else tt_new_name_resolve_unix(u8, &u, new_name);   /* (bug, DATA LOSS: "there:x" made the file a stream) */
+    else tt_new_name_resolve_unix(u8, &u, new_name, from);   /* (bug, DATA LOSS: "there:x" made the file a stream) */
     free(u8);
     if (!u || !*u || !strcmp(u, "/")) { free(u); return nullptr; }
     if (tt_drive_root_path(u)) { free(u); return nullptr; }
@@ -3266,11 +3273,12 @@ static void pfr_execute_all_locked(void)
         bool replace = (!dst_str.empty() && dst_str[0] == u'!');
         if (replace) dst_str.erase(0, 1);
         std::string name;
-        char *udst = pfr_nt_path_to_unix(dst_str, &name);
+        char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
         if (!udst) { free(usrc); continue; }
         /* (no share checks: at a restart nobody has the files open) */
         bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
         if (moved) {
+            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, udst, true);
             tt_ci_cache_invalidate_dir(usrc);
             tt_ci_cache_invalidate_dir(udst);
             tt_shortcuts_changed_unix(usrc);

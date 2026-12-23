@@ -500,8 +500,7 @@ int remove_name(const char *path, dev_t dev, ino_t ino)
     struct stat st;
     if (lstat(path, &st)) return errno;
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
-    /* shortcut: only a file whose main stream was renamed has the mark, the streams of the others stay (R3 in bugs.tsv: DeleteFile alone looks) */
-    const bool streams = S_ISREG(st.st_mode) && lgetxattr(path, TT_STREAMS_XATTR, nullptr, 0) >= 0;
+    const bool streams = S_ISREG(st.st_mode) && tt_has_streams(path);
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
     if (streams) tt_streams_unlink(path);
@@ -900,7 +899,7 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         if (!(flags & 0x10) && named && readonly_file(st, name.c_str())) return ST_CANNOT_DELETE;
         if (S_ISDIR(st.st_mode) && named && !dir_empty(name.c_str())) return ST_DIRECTORY_NOT_EMPTY;
         /* a running program that renamed its main stream: only POSIX semantics delete the file (sweep215 selfdel.a_running_program.*) */
-        if (!(flags & 2) && named && lgetxattr(name.c_str(), TT_STREAMS_XATTR, nullptr, 0) >= 0 && tt_any_stream(name.c_str(), image_runs)) return ST_CANNOT_DELETE;
+        if (!(flags & 2) && named && tt_has_streams(name.c_str()) && tt_any_stream(name.c_str(), image_runs)) return ST_CANNOT_DELETE;
     }
     tt_share *s = __atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE);
     if (!s) {   /* no shared state: this handle alone decides */
@@ -1037,12 +1036,12 @@ static int host_move(const char *src, const struct stat &ss, const char *dst, co
         }
         if (!replace) { errno = EEXIST; return -1; }
         if (respell(src, dst, true)) return -1;   /* another link of the file: rename(2) does nothing there, the source name goes */
-    } else if (ds && S_ISDIR(ss.st_mode) && !S_ISDIR(ds->st_mode)) {   /* rename(2) puts no folder over a file, Windows does */
-        if (!replace) { errno = EEXIST; return -1; }
+    } else if (replace ? rename(src, dst) : tt_move_noreplace(AT_FDCWD, src, AT_FDCWD, dst)) {
+        /* rename(2) puts no folder over a file, Windows does. Only ENOTDIR says so; EINVAL is a file inside the folder (bug: it was moved out and back) */
         std::string kept;
-        if (tt_exchange(AT_FDCWD, src, AT_FDCWD, dst, kept)) return -1;
+        if (!replace || errno != ENOTDIR || !ds || !S_ISDIR(ss.st_mode) || tt_exchange(AT_FDCWD, src, AT_FDCWD, dst, kept)) return -1;
         unlink(kept.c_str());
-    } else if (replace ? rename(src, dst) : tt_move_noreplace(AT_FDCWD, src, AT_FDCWD, dst)) return -1;
+    }
     if (name) {
         if (ds) name_as_written(dst, name);
         else *name = dst;
@@ -1077,6 +1076,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
     }
     const std::string replaced = target && !one_file ? tt_dirwatch_replacing(dst) : std::string();   /* (takes no lock of ours) */
+    const bool old_streams = target && !one_file && S_ISREG(ds.st_mode) && tt_has_streams(dst);
     /* two entries: always locked & guarded in canonical (dev, ino) order, so concurrent renames cannot deadlock */
     entry *es = NULL, *ed = NULL;
     if (target && !one_file) attach_pair(ss.st_dev, ss.st_ino, ds.st_dev, ds.st_ino, &es, &ed);
@@ -1098,6 +1098,9 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                : errno == EINVAL && target && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode) ? (NTSTATUS)0xC000000D /* INVALID_PARAMETER: over a file inside it */
                : (NTSTATUS)0xC000003A;
         } else {
+            /* sweep237 after.old_to_new.* (bug: they stayed as files "old:s", and dst had those of the replaced file) */
+            if (old_streams) tt_streams_unlink(dst);
+            if (const char *now = name ? name->c_str() : dst; tt_has_streams(now) && !same_entry(src, now)) tt_streams_move(src, now, !one_file);
             tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
             if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */

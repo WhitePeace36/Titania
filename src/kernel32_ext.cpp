@@ -358,6 +358,7 @@ extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir
 extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);   /* process_env.cpp */
+DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
 static bool w_has_trailing_sep(const WCHAR *w) { size_t n = tt_wcslen(w); return n > 0 && (w[n - 1] == '\\' || w[n - 1] == '/'); }
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
@@ -365,13 +366,13 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1);
     char *l = nullptr, *t = nullptr;
-    DWORD le = lu ? tt_new_name_resolve_unix(lu, &l) : ERROR_PATH_NOT_FOUND;
-    DWORD te = !le ? (tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND) : 0;
+    DWORD te = tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    DWORD le = lu ? tt_new_name_resolve_unix(lu, &l, nullptr, t) : ERROR_PATH_NOT_FOUND;
     free(lu); free(tu);
     if (le || te) { free(l); free(t); return set_error_ret(le ? le : te, FALSE); }
     if (w_has_trailing_sep(link)) { free(l); free(t); return set_error_ret(123 /* ERROR_INVALID_NAME */, FALSE); }
     struct stat tst;
-    if (lstat(t, &tst)) { int e = errno; free(l); free(t); return set_error_ret(tt_errno_to_win(e), FALSE); }
+    if (lstat(t, &tst)) { DWORD err = tt_path_error(t, errno); free(l); free(t); return set_error_ret(err, FALSE); }
     bool t_dir = S_ISDIR(tst.st_mode);
     if (S_ISLNK(tst.st_mode)) {
         bool dm = false;
@@ -380,11 +381,10 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     }
     if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
     if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(123 /* ERROR_INVALID_NAME */, FALSE); }
-    int r = ::link(t, l), e = errno;
-    if (!r) tt_ci_cache_invalidate_dir(l);
+    DWORD err = !::link(t, l) ? 0 : errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_path_error(l, errno);
+    if (!err) tt_ci_cache_invalidate_dir(l);
     free(l); free(t);
-    if (r) return set_error_ret(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e), FALSE);
-    return TRUE;
+    return err ? set_error_ret(err, FALSE) : TRUE;
 }
 static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void *sa)
 {
