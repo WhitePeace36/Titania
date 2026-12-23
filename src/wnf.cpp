@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "xwindow.h"
+#include "util/unwind_undo.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -26,6 +27,9 @@
 #include <unordered_map>
 #include <vector>
 #include <new>
+
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);
 
 namespace {
 typedef int32_t NTSTATUS_;
@@ -178,8 +182,33 @@ sub *running;              /* the subscription whose callback runs now */
 __thread bool on_watcher; /* this thread runs them */
 bool watcher_started;
 
+DWORD WINAPI watcher(void *);
+bool start_watcher()
+{
+    DWORD err;
+    HANDLE t = tt_thread_create_internal(64 << 10, watcher, nullptr, 0, nullptr, &err);
+    if (t) tt_handle_close(t);
+    return t != nullptr;
+}
+/* the program ended the watcher, by ExitThread in a callback or TerminateThread: the wait for that callback is over, and
+ * another watcher serves the subscriptions (bug: neither: the unsubscribe waited for ever, no callback came any more) */
+void watcher_ended(void *)
+{
+    bool again;
+    {
+        tt::ScopedLock l(sub_lock);
+        running = nullptr;
+        pthread_cond_broadcast(&sub_cond);
+        again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
+    }
+    if (!again || start_watcher()) return;
+    tt::ScopedLock l(sub_lock);
+    watcher_started = false;
+}
+
 DWORD WINAPI watcher(void *)
 {
+    tt::UnwindUndo replaced(nullptr, watcher_ended, true);
     page *pg = map_page();
     on_watcher = true;
     for (;;) {
@@ -301,11 +330,7 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
     if (start) watcher_started = true;
     pthread_mutex_unlock(&sub_lock);
     if (start) {
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-        HANDLE t = ct ? ct(NULL, 64 << 10, watcher, NULL, 0, NULL) : NULL;
-        if (!t) {
+        if (!start_watcher()) {
             pthread_mutex_lock(&sub_lock);
             watcher_started = false;
             for (auto it = subs->begin(); it != subs->end(); ++it) if (*it == s) { subs->erase(it); break; }
@@ -313,7 +338,6 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
             delete s;
             return ST_NO_MEMORY;
         }
-        ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(t);
     } else if (state == WNF_SHEL_FOREGROUND) {
         page *pg = map_page();
         if (pg) bump(pg);   /* the watcher looks at the new subscription (a state changed before it is delivered now) */
@@ -339,7 +363,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     }
     uint64_t state = s->state;
     s->dead = true;
-    while (running == s && !on_watcher) pthread_cond_wait(&sub_cond, &sub_lock);
+    while (running == s && !on_watcher && !tt_process_is_shutting_down()) pthread_cond_wait(&sub_cond, &sub_lock);
     if (state != WNF_SHEL_FOREGROUND && subs) {   /* never on the watcher's list walk: freed now */
         for (size_t i = 0; i < subs->size(); i++) {
             if ((*subs)[i] == s) {
