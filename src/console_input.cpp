@@ -397,7 +397,7 @@ void parse_pending(bool flush_escape)
             int used = parse_escape(pending, i);
             if (used > 0) { i += (size_t)used; continue; }
             if (used == 0 && !flush_escape) break;                      /* wait for the rest */
-            if (i + 1 < pending.size() && used < 0 && (unsigned char)pending[i + 1] >= 0x20) {   /* Alt+key */
+            if (i + 1 < pending.size() && (unsigned char)pending[i + 1] >= 0x20) {   /* Alt+key */
                 unsigned ch = (unsigned char)pending[i + 1];
                 keydef k = key_of(ch);
                 push_key(k.vk, k.scan, (WCHAR)ch, LEFT_ALT | (k.shift ? SHIFT : 0));
