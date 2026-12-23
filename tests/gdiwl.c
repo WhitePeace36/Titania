@@ -42,6 +42,7 @@ int main(int argc, char **argv)
             RECT r = { 200, 20, 300, 80 }; HBRUSH b = CreateSolidBrush(RGB(0, 0, 255));
             FillRect(dc, &r, b); DeleteObject(b); ReleaseDC(h, dc);
             drawn = 1;
+            printf("GDIWL SHOWN\n"); fflush(stdout);   /* the runner takes its screenshot now */
         }
         Sleep(10);
     }

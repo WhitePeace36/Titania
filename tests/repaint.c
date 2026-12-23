@@ -156,6 +156,7 @@ static int combo_shot(int ms)
     wait_ms(300);
     SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0); wait_ms(300);
     SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+    printf("COMBOSHOT SHOWN\n"); fflush(stdout);   /* the runner takes its screenshot now */
     wait_ms(ms);
     DestroyWindow(top);
     printf("COMBOSHOT OK\n");

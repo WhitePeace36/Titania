@@ -1196,6 +1196,8 @@ dshow_clips() {  # DirectShow test clips in $T (tests/dshow.c); codecs the minim
         && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=853x481:r=5,drawbox=x=0:y=0:w=853:h=240:color=red:t=fill -t 0.6 -c:v libx264 -qp 0 -bf 0 -pix_fmt yuv444p dshow_odd2.avi \
         && echo "not a media file" > notmedia.txt)
 }
+# until the program $gp has written $1 to $sd/out: a fixed sleep took the picture too early on a loaded computer
+shown() { i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q "$1" "$sd/out"; do sleep 0.1; i=$((i+1)); done; }
 wayland_tests() {  # compositor-label
     echo "== Wayland ($1)"
     [ -z "$WL_SHOT" ] || command -v weston-screenshooter >/dev/null || skip "pixels on screen" "weston-screenshooter not installed"
@@ -1240,8 +1242,8 @@ wayland_tests() {  # compositor-label
     # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "GDI pixels on screen (WM_PAINT fill, GetDC drawing)"; then
         sd=$(mktemp -d)
-        (cd $T && exec ../titania gdiwl.exe 3000 >/dev/null 2>&1) & gp=$!
-        sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp || cannot_run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "its program ended with exit code $?"
+        (cd $T && exec ../titania gdiwl.exe 3000 >"$sd/out" 2>&1) & gp=$!
+        shown 'GDIWL SHOWN'; sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp || cannot_run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "its program ended with exit code $?"
         png=$(ls "$sd"/*.png 2>/dev/null | head -1)
         if [ -n "$png" ]; then
             run "GDI pixels on screen (WM_PAINT fill, GetDC drawing)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0080:20000 00c800:5000 0000ff:5000 && echo ok"
@@ -1291,8 +1293,8 @@ wayland_tests() {  # compositor-label
         for xp in 1 0; do
             picked "combo box list closed: what it covered is painted again (TITANIA_XDG_POPUP=$xp)" || continue
             sd=$(mktemp -d)
-            (cd $T && exec env TITANIA_XDG_POPUP=$xp ../titania repaint.exe combo 2500 >/dev/null 2>&1) & gp=$!
-            sleep 2; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp || cannot_run "combo box list closed: what it covered is painted again (TITANIA_XDG_POPUP=$xp)" "its program ended with exit code $?"
+            (cd $T && exec env TITANIA_XDG_POPUP=$xp ../titania repaint.exe combo 2500 >"$sd/out" 2>&1) & gp=$!
+            shown 'COMBOSHOT SHOWN'; sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp || cannot_run "combo box list closed: what it covered is painted again (TITANIA_XDG_POPUP=$xp)" "its program ended with exit code $?"
             png=$(ls "$sd"/*.png 2>/dev/null | head -1)
             if [ -n "$png" ]; then
                 run "combo box list closed: what it covered is painted again (TITANIA_XDG_POPUP=$xp)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' 10b050:42000 && echo ok"
