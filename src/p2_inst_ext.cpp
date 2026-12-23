@@ -4248,18 +4248,25 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
         }
     }
     const bool writes = !test_only && new_w && !new_w->empty();
+    struct stat ps;   /* the patch: win26100 sweep191 q1440.patch.ApplyPatchToFileW.held_share_0.* */
+    if (!test_only && !stat(win_to_unix_u16(patch_w).c_str(), &ps) && tt_share_check(ps.st_dev, ps.st_ino, 1 /* FILE_READ_DATA */, 7)) {
+        tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+        return FALSE;
+    }
     if (DWORD e = writes ? patch_target_error(*new_w, old_w) : 0) {
         tt_set_last_error(e);
         return FALSE;
     }
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
+    DWORD err = writes && patch_data.empty() ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
+                apply_pa19_buffers(patch_data.data(), (ULONG)patch_data.size(),
                                    old_data.empty() ? nullptr : old_data.data(), (ULONG)old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
     if (err != ERROR_SUCCESS) {
-        if (err == ERR_PATCH_WRONG_FILE_ && writes) {   /* the file to write is gone then (the same rows) */
+        /* the file to write is gone then (the same rows, and sweep191 for a damaged patch) */
+        if (writes && (err == ERR_PATCH_WRONG_FILE_ || err == ERR_PATCH_CORRUPT_ || err == 487)) {
             auto del = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
             if (del && !del((const WCHAR *)new_w->c_str()) && tt_get_last_error() != ERROR_FILE_NOT_FOUND) err = tt_get_last_error();
         }

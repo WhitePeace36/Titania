@@ -205,6 +205,46 @@ static void test_mspatcha(void)
     }
     write_bin(f_old, old_data, 8);
     CHECK(pApply(f_patch, f_old, f_out, 0) == TRUE);
+    /* a patch that is none (win26100 sweep191 q1440.patch.ApplyPatchToFileW.*); as above the old file is not emptied (n 4) */
+    static const char *const bad[] = { "garbage", "empty", "only_the_mark", "half", "last_byte_changed", "middle_byte_changed", "byte_12_changed", "missing", "a_folder", "NULL", "held_share_0" };
+    for (int i = 0; i < 11; i++) for (int k = 0; k < 5; k++) {   /* the new file: missing, there, read-only, held, the old one */
+        WCHAR f_p2[MAX_PATH]; uint8_t x[128]; size_t len = n; HANDLE hp = NULL, hn = NULL;
+        const WCHAR *to = k == 4 ? f_old : f_out;
+        wsprintfW(f_p2, L"%sw1341_p2.pat", tmp);
+        memcpy(x, patch, sizeof x);
+        if (i == 0) for (len = 0; len < 64; len++) x[len] = (uint8_t)(len * 37 + 11);
+        if (i == 1) len = 0;
+        if (i == 2) len = 4;
+        if (i == 3) len = n / 2;
+        if (i == 4) x[n - 1] ^= 1;
+        if (i == 5) x[n / 2] ^= 0x10;
+        if (i == 6) x[12] ^= 1;
+        if (i == 8) CHECK(CreateDirectoryW(f_p2, NULL)); else if (i != 7) write_bin(f_p2, x, len);
+        if (i == 10) hp = CreateFileW(f_p2, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        DeleteFileW(f_old); DeleteFileW(f_out);
+        write_bin(f_old, old_data, 8);
+        if (k && k < 4) write_bin(f_out, (const uint8_t *)"before", 6);
+        if (k == 2) SetFileAttributesW(f_out, FILE_ATTRIBUTE_READONLY);
+        if (k == 3) hn = CreateFileW(f_out, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        SetLastError(0);
+        BOOL ok = pApply(i == 9 ? NULL : f_p2, f_old, to, 0);
+        DWORD e = GetLastError(), rd = 0;
+        DWORD want = i == 7 ? 2 : i == 8 ? 5 : i == 9 ? 3 : i == 10 ? 32 : k == 2 ? 5 : k > 2 ? 32 : i == 1 ? 487 : 0xC00E4102;
+        if (hp) CloseHandle(hp);
+        if (hn) CloseHandle(hn);
+        BOOL stays = k > 1 || (k && i > 6);
+        uint8_t got[16] = { 0 };
+        ho = CreateFileW(to, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (ho != INVALID_HANDLE_VALUE) { ReadFile(ho, got, sizeof got, &rd, NULL); CloseHandle(ho); }
+        BOOL rows = !ok && e == want && (stays ? k == 4 ? rd == 8 && !memcmp(got, old_data, 8) : rd == 6 && !memcmp(got, "before", 6) : ho == INVALID_HANDLE_VALUE) &&
+                    GetFileAttributesW(to) == (!stays ? INVALID_FILE_ATTRIBUTES : k == 2 ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_ARCHIVE);
+        if (!rows) printf("patch %s, new file %d: %d, error %lu, not %lu; %lu bytes in it, attributes %lx\n", bad[i], k, ok, (unsigned long)e, (unsigned long)want, (unsigned long)rd, (unsigned long)GetFileAttributesW(to));
+        CHECK(rows);
+        SetFileAttributesW(f_out, FILE_ATTRIBUTE_NORMAL);
+        if (i == 8) RemoveDirectoryW(f_p2); else DeleteFileW(f_p2);
+    }
+    write_bin(f_old, old_data, 8);
+    CHECK(pApply(f_patch, f_old, f_out, 0) == TRUE);
 
     /* Missing output directory -> ERROR_PATH_NOT_FOUND */
     SetLastError(0);

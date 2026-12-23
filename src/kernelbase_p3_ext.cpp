@@ -1658,6 +1658,11 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     if (res_path_invalid(wpath)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     if (!u.c_str() || !*u.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* a folder, a read-only and a hidden file, before the share modes (win26100 sweep191 q1440.begin.BeginUpdateResource*.*) */
+    static void *s_attr;
+    DWORD at = k32_fn<DWORD (WINAPI *)(const WCHAR *)>(&s_attr, "GetFileAttributesW")((const WCHAR *)wpath.c_str());
+    if (at == 0xFFFFFFFFu) return nullptr;
+    if (at & 0x13 /* READONLY | HIDDEN | DIRECTORY */) { tt_set_last_error(19 /* ERROR_WRITE_PROTECT */); return nullptr; }
     char *unix_path = tt_win_to_unix(u.c_str());
     if (!unix_path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     std::string path(unix_path);
@@ -1672,10 +1677,8 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
-    /* not beside someone who writes or shares no reading, and no read-only file (win26100 sweep175
-     * q1440.res.EndUpdateResourceW.*.held_before_Begin; the errors are not recorded) */
+    /* not beside someone who writes or shares no reading (the same rows) */
     DWORD busy = tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 5 /* FILE_SHARE_READ | FILE_SHARE_DELETE */);
-    if (!busy && !(st.st_mode & S_IWUSR)) busy = ERROR_ACCESS_DENIED;
     if (busy) { close(fd); tt_set_last_error(busy); return nullptr; }
     auto *ctx = new (std::nothrow) ResUpdateCtx();
     if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
