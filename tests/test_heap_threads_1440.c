@@ -3,6 +3,8 @@
  * (kernel32!TitaniaHeapTest, TITANIA_TEST_HOOKS=1) and who gets a freed block next, never by a clock.
  * 1. a HeapCreate heap keeps its per-thread cache once it has slabs (SCALE-2): no lock for an allocation and a free, and
  *    HeapDestroy, blocks freed on another thread, more heaps than caches and the end of a thread stay right
+ * 2. threads with hundreds of live small blocks do not meet at one lock per size (SCALE-1); a block nobody has had is
+ *    zero, a write to a freed block breaks nothing, what threads freed goes back to the system
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -152,11 +154,113 @@ static void test_private(void)
     for (int i = 0; i < 7; i++) CHECK(HeapValidate(hs[i], 0, NULL) && HeapDestroy(hs[i]), "heap %d at the end", i);
 }
 
+/* ---- 2. many live blocks */
+#define THREADS 8
+#define ROUNDS 20
+#define LIVE 2000
+static volatile LONG g_bad;
+static DWORD WINAPI churn(void *a)
+{
+    HANDLE h = GetProcessHeap();
+    static BYTE *all[THREADS][LIVE];
+    int me = (int)(INT_PTR)a;
+    BYTE **v = all[me];
+    for (int r = 0; r < ROUNDS; r++) {
+        for (int i = 0; i < LIVE; i++) {
+            if (!(v[i] = HeapAlloc(h, 0, 48))) { InterlockedIncrement(&g_bad); return 0; }
+            memset(v[i], me * 16 + r % 16, 48);
+        }
+        for (int i = 0; i < LIVE; i++) {
+            for (int k = 0; k < 48; k += 47) if (v[i][k] != me * 16 + r % 16) InterlockedIncrement(&g_bad);
+            if (!HeapFree(h, 0, v[i])) InterlockedIncrement(&g_bad);
+        }
+    }
+    return 0;
+}
+static DWORD WINAPI rounds_then_256(void *a)   /* a: 256 blocks, freed at the end and still in this thread's cache */
+{
+    static struct blocks other;
+    struct blocks *b = a;
+    for (int r = 0; r < 10; r++) { alloc_n(b); free_n(b); }
+    LONGLONG before = small_locks(b->heap);
+    for (int r = 0; r < 100; r++) { alloc_n(b); free_n(b); }
+    LONGLONG took = small_locks(b->heap) - before;
+    CHECK(took <= 4 * 100, "100 rounds of 256 allocations and frees took %lld locks", took);
+    other = *b;
+    on_thread(alloc_n, &other);
+    CHECK(!common(b, &other), "%d of 256 freed blocks went to another thread", common(b, &other));
+    on_thread(free_n, &other);
+    return 0;
+}
+static int busy(HANDLE h)
+{
+    PROCESS_HEAP_ENTRY e = { 0 };
+    int n = 0;
+    while (HeapWalk(h, &e)) n += (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) != 0;
+    return n;
+}
+static void test_many_live(void)
+{
+    static struct blocks b, big;
+    HANDLE t[THREADS], ph = GetProcessHeap();
+    b.heap = ph; b.size = 48; b.n = 256;
+    on_thread(rounds_then_256, &b);
+
+    LONGLONG before = small_locks(ph);
+    for (int i = 0; i < THREADS; i++) t[i] = CreateThread(NULL, 0, churn, (void *)(INT_PTR)i, 0, NULL);
+    CHECK(WaitForMultipleObjects(THREADS, t, TRUE, 30000) == WAIT_OBJECT_0, "the threads end");
+    for (int i = 0; i < THREADS; i++) CloseHandle(t[i]);
+    LONGLONG took = small_locks(ph) - before;
+    CHECK(!g_bad, "%ld blocks lost or shared", g_bad);
+    CHECK(took <= THREADS * ROUNDS * 20, "%d x %d x %d blocks took %lld locks", THREADS, ROUNDS, LIVE, took);
+    CHECK(HeapValidate(ph, 0, NULL), "the process heap");
+
+    /* the first blocks of a heap: few locks, and a block nobody has had is zero without HEAP_ZERO_MEMORY */
+    HANDLE h = slab_heap(48);
+    b.heap = h; b.size = 64; b.n = 4096;
+    before = small_locks(h);
+    alloc_n(&b);
+    took = small_locks(h) - before;
+    CHECK(took <= 256, "4096 first allocations took %lld locks", took);
+    for (int i = 0; i < b.n; i++) {
+        CHECK(b.p[i] != NULL, "block %d", i);
+        for (int k = 0; b.p[i] && k < 64; k++) if (b.p[i][k]) { CHECK(0, "new block %d is not zero", i); break; }
+    }
+    /* what a thread kept back and did not use is still zero for the next one */
+    struct blocks few = { h, 100, 3 }, rest = { h, 100, 200 };
+    on_thread(alloc_n, &few);
+    alloc_n(&rest);
+    for (int i = 0; i < rest.n; i++) for (int k = 0; k < 100; k++) if (rest.p[i][k]) { CHECK(0, "a block the ended thread had reserved, %d, is not zero", i); break; }
+    CHECK(busy(h) == b.n + few.n + rest.n, "HeapWalk finds %d blocks, not %d", busy(h), b.n + few.n + rest.n);
+    free_n(&few); free_n(&rest);
+
+    /* a program that writes to blocks it freed breaks neither the heap nor its next blocks */
+    for (int i = 0; i < b.n; i++) { HeapFree(h, 0, b.p[i]); memset(b.p[i], 0x55, 16); }
+    struct blocks c = b;
+    alloc_n(&c);
+    for (int i = 1; i < c.n; i++) if (!c.p[i] || c.p[i] == c.p[i - 1]) { CHECK(0, "block %d after writes to freed ones", i); break; }
+    CHECK(HeapValidate(h, 0, NULL), "the heap after writes to freed blocks");
+    free_n(&c);
+
+    /* freed on another thread, and gone: the slabs go back but what a cache and the magazines hold */
+    big.heap = h; big.size = 4000; big.n = 4096;
+    alloc_n(&big);
+    int many = regions(h);
+    on_thread(free_n, &big);
+    CHECK(many > 250 && regions(h) < 60, "%d regions with 16 MB, %d without", many, regions(h));
+    HeapCompact(h, 0);
+    CHECK(regions(h) <= 1 + 6, "%d regions after HeapCompact", regions(h));
+    CHECK(busy(h) == 0, "%d blocks left", busy(h));
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap at the end");
+}
+
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
     p_test = (LONGLONG (WINAPI *)(HANDLE, int))(void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaHeapTest");
     CHECK(p_test != NULL, "no TitaniaHeapTest (TITANIA_TEST_HOOKS=1 is not set?)");
     test_private();
+    test_many_live();
     if (g_fail) { printf("TEST_HEAP_THREADS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_THREADS_1440 OK\n");
     return 0;
