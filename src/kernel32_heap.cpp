@@ -284,7 +284,7 @@ static inline size_t xchunk_tag(const xchunk *c) { return ((((uintptr_t)c * 0x9E
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (8 mod 16) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[1]; }  /* fast/tcache/given: inside user area */
-static inline size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_csize(const xchunk *c)
 {
     size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
     if (!(m & XH_INUSE)) return m & ~XH_FLAGS;
@@ -382,7 +382,7 @@ static inline size_t xchunk_tag1(const xchunk *c) { return (((uintptr_t)c * 0x85
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (0 mod 8) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[2]; }  /* fast/tcache/given: inside user area */
-static inline size_t xh_csize(const xchunk *c)
+static TT_AI size_t xh_csize(const xchunk *c)
 {
     size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
     if (!(m & XH_INUSE)) return m & ~(size_t)7u;
@@ -541,16 +541,21 @@ static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
         s = next;
     }
 }
+static __attribute__((noinline, cold)) void xh_leave_dead(xheap *h)
+{
+    xseg *dead = h->dead_segs;
+    lfh_slab *dead_lfh = h->dead_lfh_slabs;
+    h->dead_segs = NULL;
+    if (dead_lfh) { h->dead_lfh_slabs = NULL; dead_lfh = lfh_pool_slabs(h->lfh, dead_lfh); }
+    pthread_mutex_unlock(&h->lock);   /* (nothing of the heap is touched after it: tt_HeapUnlock) */
+    xh_free_dead(dead);
+    lfh_unmap_slabs(dead_lfh);
+}
 static inline void xh_leave(xheap *h, xh_held taken)
 {
     if (taken == XH_INNER) { pthread_mutex_unlock(&h->inner); return; }   /* dead segments/slabs stay queued until tt_HeapUnlock */
-    xseg *dead = h->dead_segs;
-    if (dead) h->dead_segs = NULL;
-    lfh_slab *dead_lfh = h->dead_lfh_slabs;
-    if (__builtin_expect(dead_lfh != NULL, 0)) { h->dead_lfh_slabs = NULL; dead_lfh = lfh_pool_slabs(h->lfh, dead_lfh); }
-    pthread_mutex_unlock(&h->lock);   /* (nothing of the heap is touched after it: tt_HeapUnlock) */
-    if (__builtin_expect(dead != NULL, 0)) xh_free_dead(dead);
-    if (__builtin_expect(dead_lfh != NULL, 0)) lfh_unmap_slabs(dead_lfh);
+    if (__builtin_expect(!h->dead_segs && !h->dead_lfh_slabs, 1)) { pthread_mutex_unlock(&h->lock); return; }
+    xh_leave_dead(h);
 }
 static inline unsigned xh_bin(size_t sz)
 {
