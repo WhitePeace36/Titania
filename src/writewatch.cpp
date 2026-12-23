@@ -14,20 +14,16 @@
  */
 #include "titania.h"
 #include "nt_io.h"
-#include <fcntl.h>
+#include "util/page_writes.h"
 #include <stdint.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
-#include <linux/fs.h>
-#include <linux/userfaultfd.h>
 #include <vector>
 
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
-int uffd = -2, pagemap = -1;   /* -2: not tried yet; -1: not supported */
+tt::page_writes kernel;
 struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_bytes; };
 /* pages, not the heap: tt_write_watch_add runs under kernel32_vm.cpp's mem_lock, which no malloc may happen under
  * (its fault handlers take it; a guarded heap page or glibc's arena lock would end the process or deadlock) */
@@ -82,43 +78,6 @@ size_t lower_bound_base_locked(uintptr_t base)
     return lo;
 }
 
-int ioctl_eintr(int fd, unsigned long req, void *arg)
-{
-    int r;
-    do r = ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
-    return r;
-}
-
-bool ww_init_locked()
-{
-    if (uffd != -2) return uffd >= 0;
-    uffd = -1;
-    int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
-    if (fd < 0) return false;
-    struct uffdio_api api = {};
-    api.api = UFFD_API;
-    api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
-    int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (ioctl_eintr(fd, UFFDIO_API, &api) || pm < 0) { close(fd); if (pm >= 0) close(pm); return false; }
-    /* PAGEMAP_SCAN itself (Linux 6.7): a scan of nothing */
-    struct pm_scan_arg a = {};
-    a.size = sizeof a;
-    if (ioctl_eintr(pm, PAGEMAP_SCAN, &a) < 0) { close(fd); close(pm); return false; }
-    uffd = fd; pagemap = pm;
-    return true;
-}
-bool protect(uintptr_t base, size_t size)
-{
-    struct uffdio_writeprotect wp = {};
-    wp.range.start = base; wp.range.len = size; wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
-    return !ioctl_eintr(uffd, UFFDIO_WRITEPROTECT, &wp);
-}
-bool register_range(uintptr_t base, size_t size)
-{
-    struct uffdio_register r = {};
-    r.range.start = base; r.range.len = size; r.mode = UFFDIO_REGISTER_MODE_WP;
-    return !ioctl_eintr(uffd, UFFDIO_REGISTER, &r) && protect(base, size);
-}
 /* the watch holding [a, a+n), or null */
 watch *find_locked(uintptr_t a, size_t n)
 {
@@ -166,7 +125,7 @@ bool latched_test(const watch *w, uintptr_t p)
 bool tt_write_watch_add(void *base, size_t size)
 {
     tt::ScopedLock l(ww_lock);
-    if (!ww_init_locked()) return false;
+    if (!kernel.open_once()) return false;
     if (tt_write_watch_count == capwatches) {
         size_t cap = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
         void *p = mmap(nullptr, cap * sizeof(watch), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -179,7 +138,7 @@ bool tt_write_watch_add(void *base, size_t size)
         }
         watches = (watch *)p; capwatches = cap;
     }
-    if (!register_range((uintptr_t)base, size)) return false;
+    if (!kernel.arm((uintptr_t)base, size)) return false;
     size_t pos = lower_bound_base_locked((uintptr_t)base);
     if (pos < tt_write_watch_count)
         memmove(&watches[pos + 1], &watches[pos], (tt_write_watch_count - pos) * sizeof(watch));
@@ -263,7 +222,7 @@ void tt_write_watch_rearm(void *addr, size_t size)
     uintptr_t a = (uintptr_t)addr, e = a + size;
     if (!size || (e > a && !ww_bounds_may_overlap(a, e))) return;
     tt::ScopedLock l(ww_lock);
-    if (uffd >= 0 && find_locked(a, size)) register_range(a, size);
+    if (kernel.uffd >= 0 && find_locked(a, size)) kernel.arm(a, size);
 }
 /* Win11 latches write-watch dirty pages when VirtualProtect touches a watched range so a later
  * MEM_DECOMMIT preserves those dirty pages until ResetWriteWatch / WRITE_WATCH_FLAG_RESET. */
@@ -284,30 +243,16 @@ void tt_write_watch_on_protect(void *addr, size_t size)
     uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
     uintptr_t e = ((uintptr_t)addr + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (e <= a || !ww_bounds_may_overlap(a, e)) return;
-    struct page_region out[64];
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
-    if (uffd < 0) return;
+    if (kernel.uffd < 0) return;
     watch *w = find_locked(a, e - a);
     if (!w) return;
-    uintptr_t at = a;
-    while (at < e) {
-        struct pm_scan_arg s = {};
-        s.size = sizeof s;
-        s.start = at; s.end = e;
-        s.vec = (uintptr_t)out; s.vec_len = 64;
-        s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
-        long n;
-        do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
-        if (n < 0) break;
-        for (long i = 0; i < n; i++) {
-            if (!ensure_latched_locked(w)) return;
-            for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000)
-                latched_set(w, p);
-        }
-        if (s.walk_end <= at) break;
-        at = s.walk_end;
-    }
+    kernel.each_written(a, e, [w](uintptr_t lo, uintptr_t hi) {
+        if (!ensure_latched_locked(w)) return false;
+        for (; lo < hi; lo += 0x1000) latched_set(w, lo);
+        return true;
+    });
 }
 
 static NTSTATUS ww_check_process(HANDLE process)
@@ -353,7 +298,7 @@ bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
     if (!maybe) return false;
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
-    if (uffd < 0 || !tt_write_watch_count) return false;
+    if (kernel.uffd < 0 || !tt_write_watch_count) return false;
     for (size_t k = 0; k < n; k++) {
         if (!iov[k].iov_len || !iov[k].iov_base) continue;
         uintptr_t lo = (uintptr_t)iov[k].iov_base;
@@ -391,7 +336,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     bool watched = false, scan_ok = true;
-    if (uffd >= 0) {
+    if (kernel.uffd >= 0) {
         for (size_t i = lower_bound_end_locked(a); i < tt_write_watch_count && watches[i].base < e && scan_ok; i++) {
             uintptr_t wb = watches[i].base, we = wb + watches[i].size;
             uintptr_t lo = a > wb ? a : wb, hi = e < we ? e : we;
@@ -405,7 +350,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
                 s.vec = (uintptr_t)out; s.vec_len = 64;
                 s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
                 long n;
-                do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
+                do { n = ioctl(kernel.pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
                 if (n < 0) { scan_ok = false; break; }
                 for (long j = 0; j < n; j++)
                     for (uintptr_t p = out[j].start; p < out[j].end; p += 0x1000) {
@@ -430,7 +375,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
         }
         off += (size_t)w;
     }
-    if (watched && scan_ok && uffd >= 0 && off > 0) {
+    if (watched && scan_ok && kernel.uffd >= 0 && off > 0) {
         uintptr_t wrote_end = ((uintptr_t)dst + off + 0xFFF) & ~(uintptr_t)0xFFF;
         if (wrote_end > e || wrote_end < a) wrote_end = e;
         for (size_t i = lower_bound_end_locked(a); i < tt_write_watch_count && watches[i].base < wrote_end; i++) {
@@ -444,11 +389,11 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
                 if (!was_dirty) {
                     if (!run) run = p;
                 } else if (run) {
-                    protect(run, p - run);
+                    kernel.protect(run, p - run);
                     run = 0;
                 }
             }
-            if (run) protect(run, hi - run);
+            if (run) kernel.protect(run, hi - run);
         }
     }
     if (off < len) { errno = EFAULT; return false; }
@@ -481,7 +426,7 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
     ULONG_PTR got = 0;
     {
         tt::ScopedLock l(ww_lock);
-        watch *w = uffd >= 0 ? find_locked(a, e - a) : nullptr;
+        watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
         if (!w) return ST_BAD_PARAM;
         bool reset = (flags & 1) != 0;
         auto emit_page = [&](uintptr_t p) {
@@ -506,7 +451,7 @@ static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *bas
             s.max_pages = max_out - got;
             s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
             long n;
-            do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
+            do { n = ioctl(kernel.pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
             if (n < 0) return ST_BAD_PARAM;
             for (long i = 0; i < n; i++)
                 for (uintptr_t p = out[i].start; p < out[i].end; p += 0x1000) {
@@ -547,8 +492,8 @@ static WINAPI NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T s
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
-    watch *w = uffd >= 0 ? find_locked(a, e - a) : nullptr;
-    if (!w || !protect(a, e - a)) return ST_BAD_PARAM;
+    watch *w = kernel.uffd >= 0 ? find_locked(a, e - a) : nullptr;
+    if (!w || !kernel.protect(a, e - a)) return ST_BAD_PARAM;
     latched_clear_range(w, a, e);
     return 0;
 }

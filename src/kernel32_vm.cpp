@@ -21,6 +21,7 @@
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <linux/membarrier.h>
+#include "util/page_writes.h"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -35,6 +36,7 @@ typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, allo
 static constexpr uint16_t REG_F_WRITE_WATCH = 0x100u;
 static constexpr uint16_t REG_F_SECURED = 0x200u;   /* a DIB section's bits */
 static constexpr uint16_t REG_F_STACK_ROOM = 0x400u;   /* below a thread's stack (tt_vm_stack_alloc) */
+static constexpr uint16_t REG_F_COW_OPEN = 0x800u;   /* copy-on-write pages that are writable already: the kernel knows which were written (cow_ahead_locked) */
 /* Windows refuses to take read or write access from the bits of a live DIB section, or to free them (sweep137_win26100,
  * q1440.protect.dib.*, q1440.unmap.dib.*) */
 static bool secured_refuses(uint16_t flags, DWORD prot) { return (flags & REG_F_SECURED) && ((prot & 0x100) || !(prot & 0xCC)); }
@@ -787,7 +789,7 @@ static void region_merge_next(region_node *n)
 /* set the protection (and the state, unless 0) of [a, a+len) across however many regions it
  * covers: overlapping regions are split at the edges, each piece keeps its allocation, and
  * identical adjacent pieces are coalesced back together */
-static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t flag_or = 0)
+static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t flag_or = 0, uint16_t flag_clear = 0)
 {
     if (!len) return;
     uint8_t *end = a + len;
@@ -800,7 +802,7 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
         region r = n->r;
         uint8_t *rb = r.base, *re = r.base + r.size;
         DWORD ns = state ? state : r.state;
-        uint16_t nf = (uint16_t)(r.flags | flag_or);
+        uint16_t nf = (uint16_t)((r.flags & ~flag_clear) | flag_or);
         if (r.prot == prot && r.state == ns && r.flags == nf) {
             last_mod = region_merge_prev(n);
             n = nxt;
@@ -1710,13 +1712,14 @@ static bool cow_candidate(const region &r)
     DWORD acc = r.prot & 0xFF;
     return r.state == MEM_COMMIT && !(r.prot & 0x100) && (acc == 0x08 || acc == 0x80) && (r.type == 0x40000 /* MEM_MAPPED */ || r.type == MEM_IMAGE);
 }
-static bool cow_fault_locked(void *addr)
+static DWORD cow_own_prot(DWORD prot) { return (prot & ~0xFFu) | ((prot & 0xFF) == 0x80 ? 0x40u : 0x04u); }
+/* addr's page, or, where the pages are the process's own already, all of the region up to end */
+static bool cow_fault_locked(void *addr, uintptr_t end = 0)
 {
     region_node *n = region_find(addr);
     if (!n || !cow_candidate(n->r)) return false;
-    DWORD acc = n->r.prot & 0xFF;
     uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
-    DWORD np = (n->r.prot & ~0xFFu) | (acc == 0x80 ? 0x40u : 0x04u);
+    DWORD np = cow_own_prot(n->r.prot);
     bool already_private = (n->r.type == MEM_IMAGE) ||
                            ((n->r.alloc_prot & 0xFF) == 0x08 || (n->r.alloc_prot & 0xFF) == 0x80);
     if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_RELAXED) != 0, 0) &&
@@ -1724,8 +1727,13 @@ static bool cow_fault_locked(void *addr)
         ws_evict_remove_locked((uintptr_t)page, (uintptr_t)page + 4096);
         if (!already_private) mprotect(page, 4096, PROT_READ);
     }
+    size_t len = 4096;
     if (already_private) {
-        if (mprotect(page, 4096, win_to_prot(np)) != 0) return false;
+        if (end > (uintptr_t)page + 4096) {
+            len = std::min(end, (uintptr_t)(n->r.base + n->r.size)) - (uintptr_t)page;
+            ws_evict_remove_locked((uintptr_t)page, (uintptr_t)page + len);
+        }
+        if (mprotect(page, len, win_to_prot(np)) != 0) return false;
     } else {
         /* Copy into a private anonymous page first, then swap atomically into place with mremap so
          * concurrent threads never observe a zero-filled gap or lose writes across privatization. */
@@ -1736,8 +1744,100 @@ static bool cow_fault_locked(void *addr)
         if (prot != (PROT_READ | PROT_WRITE) && mprotect(tmp, 4096, prot) != 0) { munmap(tmp, 4096); return false; }
         if (mremap(tmp, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, page) != page) { munmap(tmp, 4096); return false; }
     }
-    region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
+    region_set(page, len, np, 0, 64 /* COW_DIRTY */, REG_F_COW_OPEN);
     return true;
+}
+/* The pages of an image after a run of written ones, writable before anyone writes to them: the kernel notes which are written
+ * (util/page_writes.h), the table shows them as not written (REG_F_COW_OPEN) until somebody asks (cow_close_locked). Bug: each
+ * page's first write was a signal and an mprotect (7 us), 0.5 s for the 77,000 pages an unpacker fills at a game's start. */
+static tt::page_writes page_state;   /* (mem_lock) */
+static bool cow_opened;              /* atomic, stays set */
+static constexpr size_t COW_RUN = 8, COW_MOST = 512;   /* pages: written in a row before the next ones are opened; opened at once */
+static unsigned cow_pause;           /* (mem_lock) so many more first writes one by one: the last pages opened were asked about at once */
+static bool cow_open(const region &r) { return (r.flags & REG_F_COW_OPEN) && cow_candidate(r); }
+/* the written pages of the open region part [lo, hi) are the process's own from now on; own: make them writable again (false: refused) */
+static bool cow_take_written(uintptr_t lo, uintptr_t hi, DWORD prot, bool own)
+{
+    const DWORD np = cow_own_prot(prot);
+    bool ok = true;
+    auto take = [&](uintptr_t a, uintptr_t e) {
+        if (own && mprotect((void *)a, e - a, win_to_prot(np)) != 0) return ok = false;
+        region_set((uint8_t *)a, e - a, np, 0, 64 /* COW_DIRTY */, REG_F_COW_OPEN);
+        return true;
+    };
+    if (!page_state.each_written(lo, hi, take)) take(lo, hi);   /* not known: written */
+    return ok;
+}
+static int vm_away_test(void);
+/* mem_lock held, before anything looks at the protection of [a, e) (inside one allocation): no page there is open any more */
+static __attribute__((noinline, cold)) void cow_close_locked(uintptr_t a, uintptr_t e)
+{
+    region_node *n = region_first_ending_above((uint8_t *)a);
+    const uint8_t *ab = n ? n->r.alloc_base : NULL;
+    for (; n && (uintptr_t)n->r.base < e && n->r.alloc_base == ab; n = region_first_ending_above((uint8_t *)a)) {
+        const region r = n->r;
+        const uintptr_t lo = (uintptr_t)r.base, hi = lo + r.size;
+        a = hi;
+        if (!cow_open(r)) continue;
+        cow_take_written(lo, hi, r.prot, false);   /* (these are never without access in between: a system call may be writing there) */
+        for (uintptr_t p = lo; p < hi; ) {
+            n = region_find((void *)p);
+            if (!n) break;
+            const uintptr_t from = p, to = std::min(hi, (uintptr_t)(n->r.base + n->r.size));
+            p = to;
+            if (!cow_open(n->r)) continue;
+            if (vm_away_test() == 6 || mprotect((void *)from, to - from, win_to_prot_pure(r.prot, true)) != 0 ||
+                !cow_take_written(from, to, r.prot, true) /* written since */) {
+                /* No room for one more mapping (vm.max_map_count): the whole piece counts as written, which needs none. Bug: it
+                 * stayed open, and VirtualQuery asked for ever with mem_lock held */
+                mprotect((void *)from, to - from, win_to_prot(cow_own_prot(r.prot)));
+                region_set((uint8_t *)from, to - from, cow_own_prot(r.prot), 0, 64 /* COW_DIRTY */, REG_F_COW_OPEN);
+                continue;
+            }
+            for (uintptr_t q = from; q < to; ) {
+                n = region_find((void *)q);
+                if (!n) break;
+                const uintptr_t qe = std::min(to, (uintptr_t)(n->r.base + n->r.size));
+                if (cow_open(n->r)) region_set((uint8_t *)q, qe - q, r.prot, 0, 0, REG_F_COW_OPEN);
+                q = qe;
+            }
+        }
+        page_state.disarm(lo, hi - lo);
+        cow_pause = COW_RUN;
+    }
+}
+static inline bool cow_ever_open(void) { return __builtin_expect(__atomic_load_n(&cow_opened, __ATOMIC_RELAXED), 0); }
+/* (mem_lock, the fault handler) page was written just now */
+static void cow_ahead_locked(uint8_t *page)
+{
+    region_node *n = region_find(page), *open = n ? region_prev(n) : NULL;
+    if (!n) return;
+    if (cow_pause) { cow_pause--; return; }
+    /* the pages opened last time, when all of them were written: one run with this one */
+    if (open && n->r.base == page && open->r.base + open->r.size == page && open->r.alloc_base == n->r.alloc_base && cow_open(open->r)) {
+        const uintptr_t lo = (uintptr_t)open->r.base;
+        bool all = false;
+        page_state.each_written(lo, (uintptr_t)page, [&](uintptr_t a, uintptr_t e) { all = a == lo && e == (uintptr_t)page; return false; });
+        if (!all) return;
+        region_set((uint8_t *)lo, (size_t)((uintptr_t)page - lo), cow_own_prot(open->r.prot), 0, 64 /* COW_DIRTY */, REG_F_COW_OPEN);
+        page_state.disarm(lo, (uintptr_t)page - lo);
+        if (!(n = region_find(page))) return;
+    }
+    const size_t run = (size_t)(page + 4096 - n->r.base) >> 12;
+    region_node *next = region_next(n);
+    if (run < COW_RUN || !next || next->r.base != page + 4096 || next->r.alloc_base != n->r.alloc_base ||
+        !cow_candidate(next->r) || cow_open(next->r) || next->r.type != MEM_IMAGE) return;
+    const uintptr_t a = (uintptr_t)next->r.base;
+    const size_t len = std::min(std::min(run, COW_MOST) << 12, next->r.size);
+    const DWORD prot = next->r.prot;
+    if (ws_evict_overlaps_locked(a, a + len) || !page_state.open_once()) return;
+    if (!page_state.arm(a, len) || mprotect((void *)a, len, win_to_prot(prot)) != 0) {
+        mprotect((void *)a, len, win_to_prot_pure(prot, true));
+        page_state.disarm(a, len);
+        return;
+    }
+    __atomic_store_n(&cow_opened, true, __ATOMIC_RELAXED);
+    region_set((uint8_t *)a, len, prot, 0, REG_F_COW_OPEN);
 }
 /* Materialize armed PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY pages in [addr, addr+len) before
  * kernel copy_to_user / process_vm_writev, which returns EFAULT instead of delivering SIGSEGV COW. */
@@ -1770,7 +1870,7 @@ bool tt_vm_cow_materialize(void *addr, size_t len)
         region_node *n = region_find((void *)p);
         if (!n) break;
         if (cow_candidate(n->r)) {
-            if (!cow_fault_locked((void *)p)) break;
+            if (!cow_fault_locked((void *)p, hi)) break;
             any = true;
             p += 4096;
         } else {
@@ -1849,6 +1949,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
             g = guards ? guard_consume_locked((uintptr_t)addr) : false;
             grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
             cow = !g && cow_on ? cow_fault_locked(addr) : false;
+            if (cow) cow_ahead_locked((uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF));
             region_in_fault = false;
             now_ok = !g && !cow && fault_now_ok(addr, write);
             mem_lock_leave();
@@ -3073,10 +3174,10 @@ DWORD tt_test_vm_away(uintptr_t which)
     return which < 3 && h && !strcmp(h, "1") ? __atomic_load_n(&vm_away_count[which], __ATOMIC_RELAXED) : 0xFFFFFFFF;
 }
 /* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7, 4: late: a move is counted late,
- * and an allocation that failed looks at the moves when they are over */
+ * and an allocation that failed looks at the moves when they are over, 6: cowfull: cow_close_locked cannot protect pages again */
 static int vm_away_test(void)
 {
-    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "late") ? 5 : 0; }();
+    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "late") ? 5 : !strcmp(m, "cowfull") ? 6 : 0; }();
     return v;
 }
 static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep(&ts, NULL); }
@@ -5547,6 +5648,7 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return refuse(0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
     if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot)))
         return refuse(0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE, a DIB section's bits */
+    const DWORD rtype = n->r.type;
     /* no WRITECOPY on private memory, no PAGE_NOCACHE on a mapping (bug: the first gave STATUS_INVALID_PAGE_PROTECTION, the
      * second worked). A section made with SEC_NOCACHE is not recorded */
     if (n->r.type == MEM_PRIVATE ? (prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80
@@ -5554,7 +5656,8 @@ template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, D
         return refuse(0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
     if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot))
         return refuse(0xC000004E);   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
-    DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
+    if (rtype == MEM_IMAGE && cow_ever_open()) { cow_close_locked((uintptr_t)a, (uintptr_t)a + len); n = region_find(a); single_reg = n->r.base + n->r.size >= a + len; }
+    DWORD old_prot = n->r.prot;   /* (written to the caller's pointer once mem_lock is dropped) */
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
     uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
@@ -6137,10 +6240,11 @@ static uintptr_t extend_free_end(uintptr_t e, uintptr_t top)
  * or writable MEM_IMAGE pages (PAGE_READWRITE / PAGE_EXECUTE_READWRITE). */
 bool tt_vm_page_is_private(const void *va)
 {
-    bool priv = false;
+    bool priv = false, open = false;
     auto look = [&] {
         region_node *n = region_find(va);
         if (n) {
+            open = cow_open(rload(n->r));
             DWORD type = rget(n->r.type);
             DWORD bp = rget(n->r.prot) & 0xFFu;
             uint8_t fl = rget(n->r.flags);
@@ -6149,9 +6253,9 @@ bool tt_vm_page_is_private(const void *va)
         } else {
             priv = false;
         }
-        return true;
+        return !open;
     };
-    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    if (!vm_read(look)) { mem_lock_enter(); if (cow_ever_open()) cow_close_locked((uintptr_t)va, (uintptr_t)va + 1); look(); mem_lock_leave(); }
     return priv;
 }
 
@@ -6169,6 +6273,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     int kind = 0; uintptr_t next_reg = ~(uintptr_t)0, pool_e = 0; bool hit_reg = false;
     MEMORY_BASIC_INFORMATION q;   /* filled under mem_lock, copied to the caller's buffer after it (a fault there must not hold the lock) */
     auto look = [&](bool locked) -> bool {
+    again:
         q = {};   /* (a retried vm_read may have filled it) */
         region_node *n = region_find(addr);
         if (n && !locked && rget(n->r.type) == 0x40000 /* MEM_MAPPED */ && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
@@ -6178,6 +6283,11 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
              * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run
              * that VirtualProtect or a guard fault had split. */
             region r = rload(n->r);
+            if (__builtin_expect(cow_open(r), 0)) {
+                if (!locked) return false;
+                cow_close_locked((uintptr_t)r.base, (uintptr_t)r.base + r.size);
+                goto again;
+            }
             uint8_t *end = r.base + r.size;
             q.BaseAddress = (void *)page;
             if (r.flags & 16) {   /* freed range whose re-reservation failed (poisoned tombstone): free to the program */
@@ -6193,6 +6303,11 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
             int steps = 0;   /* (bounded for a racing vm_read; a run this long is reported in parts) */
             for (region_node *k = region_next(n); k && ++steps < 4096; k = region_next(k)) {
                 region kr = rload(k->r);
+                if (__builtin_expect(cow_open(kr), 0)) {
+                    if (!locked) return false;
+                    cow_close_locked((uintptr_t)kr.base, (uintptr_t)kr.base + kr.size);
+                    goto again;
+                }
                 if (kr.base != end || kr.alloc_base != r.alloc_base || st_of(kr) != st_of(r) ||
                     kr.type != r.type || (st_of(r) == MEM_COMMIT && pr_of(kr) != pr_of(r))) break;
                 end = kr.base + kr.size;
