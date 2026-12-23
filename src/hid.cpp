@@ -1757,7 +1757,7 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     uint8_t stack_buf[512];
     std::vector<uint8_t> heap_buf;
     uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
-    tt_test_io_pause(2);
+    tt_test_until_closed(o);
     pthread_mutex_lock(&h->m);
     if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
         pthread_mutex_unlock(&h->m);

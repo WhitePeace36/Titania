@@ -368,7 +368,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
             return TRUE;
         }
         listen_once();
-        tt_test_io_pause(2);
+        tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, w, ver, out, out_len, ret);
         bool ok = tt_joy_gamepad(h->joy, &s);
         pthread_mutex_lock(&xs.lock);
@@ -385,7 +385,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         if (!in || in_len < 4 || !out || out_len < 24) return fail(ERROR_INVALID_PARAMETER);
         if (!present || ((const uint8_t *)in)[2]) return fail(ERROR_DEVICE_NOT_CONNECTED_);
         listen_once();
-        tt_test_io_pause(2);
+        tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, W_EVENT, 0x0103, out, out_len, ret);
         pthread_mutex_lock(&xs.lock);
         goto pend;

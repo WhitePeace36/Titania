@@ -10,6 +10,8 @@
 
 constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags */
 static inline bool tt_io_closed(const tt_object *o) { return __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_IO_CLOSED; }
-void tt_test_io_pause(int when);   /* iocp.cpp: test hook; 2: before a request is queued */
+/* iocp.cpp, test hook (TITANIA_TEST_IO_PAUSE=0,0,0,0,<ms>): a request waits here, before it is queued, until the last handle of
+ * its file closes, at most ms */
+void tt_test_until_closed(const tt_object *o);
 
 #endif

@@ -463,7 +463,7 @@ void set_lines(tt_comm *c, int set, int clear)
 BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
 {
     tt_object *o = c->obj;
-    tt_test_io_pause(2);
+    tt_test_until_closed(o);
     pthread_mutex_lock(&c->m);
     if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
         pthread_mutex_unlock(&c->m);

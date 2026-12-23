@@ -11,8 +11,8 @@
  * usage: test_controllers_1440.exe devices ROOT   (TITANIA_INPUT_DIR an empty directory, TITANIA_HID_ROOT=ROOT, empty)
  *                                  pads DIR [late]   (tests/fake_xusb.py DIR)
  *                                  ports [late]      (tests/serial_loop.py with COM7, tests/fake_hid.py)
- *        late (PC-4) needs TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,150: requests wait 150 ms before they are queued (and
- *        each last CloseHandle 150 ms before it is done, so the other parts run without it) */
+ *        late (PC-4) needs TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,0,5000: before it is queued, a request waits until
+ *        its handle closes, 5 seconds at most */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <mmsystem.h>
@@ -208,14 +208,14 @@ static void test_late(const char *what, HANDLE h, DWORD code, void *in, DWORD in
     snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", late.tid);
     HANDLE f = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     BOOL held = FALSE;
-    for (int i = 0; i < 1000 && !held; i++) {   /* until it sleeps in the call */
+    while (!held && late.r == 2) {   /* until it sleeps in the call */
         SwitchToThread();
         SetFilePointer(f, 0, NULL, FILE_BEGIN);
         if (ReadFile(f, st, sizeof st - 1, &n, NULL)) { st[n] = 0; held = (s = strstr(st, "State:\t")) && s[7] == 'S'; }
     }
     CHECK(held && late.r == 2, "%s: the call is not held: is TITANIA_TEST_IO_PAUSE set?", what);
     CloseHandle(h);
-    DWORD r = WaitForSingleObject(t, 1000);
+    DWORD r = WaitForSingleObject(t, 3000);
     CHECK(r == WAIT_OBJECT_0, "%s: a call that was queued after CloseHandle waits for ever", what);
     if (r == WAIT_OBJECT_0) { SetLastError(late.err); CHECK(!late.r && late.err == ERROR_OPERATION_ABORTED, "%s: %d", what, late.r); }
     CloseHandle(t);
@@ -326,8 +326,8 @@ static void test_ports_late(void)
     test_late("a HID device, overlapped", open_interface(&g, 0x054c, FILE_FLAG_OVERLAPPED), 0, NULL, 0, FALSE, TRUE);
     test_late("a HID device, synchronous", open_interface(&g, 0x054c, 0), 0, NULL, 0, FALSE, FALSE);
     test_late("a serial port, overlapped", open_com(FILE_FLAG_OVERLAPPED), 0, NULL, 0, FALSE, TRUE);
-    test_late("a serial port, synchronous", open_com(0), 0, NULL, 0, FALSE, FALSE);
     test_late("WaitCommEvent, overlapped", open_com(FILE_FLAG_OVERLAPPED), 0, NULL, 0, TRUE, TRUE);
+    test_late("a serial port, synchronous", open_com(0), 0, NULL, 0, FALSE, FALSE);
     test_late("WaitCommEvent, synchronous", open_com(0), 0, NULL, 0, TRUE, FALSE);
 }
 static void test_ports(void)   /* the device goes while the port is open */

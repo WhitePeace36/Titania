@@ -9867,3 +9867,4 @@ tests/serial_loop.py                         ^test_controllers_1440\b
 tests/fake_hid.py                            ^test_controllers_1440\b
 tests/fake_xusb.py                           ^test_controllers_1440\b
 tests/thread_wakes.h                         ^test_p6c_dstorage_1440
+src/iocp.cpp                                 ^test_controllers_1440\b
