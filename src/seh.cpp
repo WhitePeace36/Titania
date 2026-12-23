@@ -4398,14 +4398,11 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     extern __thread sigjmp_buf *tt_unwind_guard;
     /* 32-bit code (CS 0x23) gets none, as on Windows */
     if (ac && (ac_reported || tt_unwind_guard || (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) == 0x23u || host_exec_code(pc))) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
-    /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
-     * memory faults only so SIGABRT is never swallowed by siglongjmp */
-    if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) {
-        /* the interrupted code's signals: this handler blocks SIG_SUSPEND, and with it blocked SuspendThread waits for
-         * ever for this thread and for every thread it starts (test_suspend_after_unwind_1440) */
-        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &uc->uc_sigmask, NULL, _NSIG / 8);
-        tt_real_siglongjmp(*tt_unwind_guard, 1);
-    }
+    /* A walk of host frames met a wrong unwind table (process.cpp, seh_host_unwind.cpp); memory faults only so SIGABRT is
+     * never swallowed by siglongjmp. A protection fault may be its own next stack page or a guard page: those are opened
+     * first, below (bug: about half of all new threads lost their first exception across an API). */
+    bool walking = tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS);
+    if (walking && (in_fatal_crash || sig != SIGSEGV || si->si_code != SEGV_ACCERR)) tt_walk_fault_jump(uc);
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
@@ -4508,7 +4505,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * step is the program's, at the address the call returns to, as Windows reports it after "syscall" */
     if (single_step && pe_thread && tt_syscall_step_exit(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
     bool known = chkstk_fault, host_fault = false;
-    if (pe_thread && !known) known = is_known_code_signal(pc, tt_in_fault_handler == 1);
+    if (pe_thread && !known && !walking) known = is_known_code_signal(pc, tt_in_fault_handler == 1);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
      * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
      * program gets the access violation or the guard page violation, as on Windows). An instruction fetch fault
@@ -4519,7 +4516,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * Titania's thunk pools and host JITs are not the program's memory: their faults are host's.
      * Bug: a fetch fault was decided only by [rsp], so the program's jmp into its own PAGE_NOACCESS or
      * PAGE_GUARD memory was a host crash (and the guard was used up, the access silently retried). */
-    if (pe_thread && !known) {
+    if (pe_thread && !known && !walking) {
         size_t ret;
         known = tt_vm_program_prot((const void *)pc) >= 0;
         if (!known && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {   /* PF_INSTR */
@@ -4549,6 +4546,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             if (host) return;
         }
         if (vm == 1) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
         /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
          * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
         if (single_step && pe_thread) {
@@ -4560,7 +4558,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
-        if (tt_signal_host_chain(sig, si, ucv)) return;
+        tt_in_fault_handler--;   /* (it may leave by longjmp) */
+        bool taken = tt_signal_host_chain(sig, si, ucv);
+        tt_in_fault_handler++;
+        if (taken) return;
         exit_fault_park();
         /* A memory fault of the runtime's code on a program thread: mostly a bad pointer the program handed to an
          * API, or a bad callback Titania called. Windows raises the access violation inside the system DLL and the
@@ -5431,12 +5432,21 @@ static void guard_test_call(void *p)
     if (t->held) tt_nosuspend_leave();
 }
 static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return rec->ExceptionCode == *(DWORD *)ctx; }
+/* only == 0x7E570006 (tests/test_suspend_after_unwind_1440.c): raises the code 'arg' below a frame whose unwind table is wrong, so
+ * that the walk to the program's frame reads address 16 */
+extern "C" void tt_test_wrong_table(void (*fn)(DWORD), DWORD code);
+__asm__(".pushsection .text\n.type tt_test_wrong_table,@function\ntt_test_wrong_table:\n\t.cfi_startproc\n"
+        "\tpushq %rbx\n\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbx, -16\n\tmovl $24, %ebx\n\tmovq %rdi, %rax\n\tmovl %esi, %edi\n"
+        "\t.cfi_def_cfa %rbx, 0\n\tcall *%rax\n\t.cfi_def_cfa %rsp, 16\n\tpopq %rbx\n\t.cfi_def_cfa_offset 8\n\tret\n"
+        "\t.cfi_endproc\n.size tt_test_wrong_table, .-tt_test_wrong_table\n.popsection\n");
+static void test_raise(DWORD code) { tt_RaiseException(code, 0, 0, NULL); }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held || (only >= 0x7E570002 && only <= 0x7E570004)) {
+    if (t.held || (only >= 0x7E570002 && only <= 0x7E570004) || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        if (only == 0x7E570006) { tt_test_wrong_table(test_raise, (DWORD)(uintptr_t)arg); return 0; }
         crash_stop_test = only == 0x7E570003;
         if (only == 0x7E570004) tt_test_lose_thread_data();
         if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */

@@ -9163,6 +9163,7 @@ src/seh.cpp                    ^test_segment_registers_1440\b
 src/seh32.cpp                  ^test_segment_registers_1440\b
 src/seh_diag.h                 ^test_segment_registers_1440\b
 src/kernel32_more.cpp          ^test_segment_registers_1440\b
-# test_suspend_after_unwind_1440: the signal mask after a fault inside the walk of host frames
+# test_suspend_after_unwind_1440: a fault inside the walk of host frames, and a thread moved out of one
+src/process_suspend.cpp      ^test_suspend_after_unwind_1440\b
 src/seh_host_unwind.cpp     ^(test_suspend_after_unwind_1440|test_hunt5_boundary)\b
 tests/test_suspend_after_unwind_1440.c ^test_suspend_after_unwind_1440\b

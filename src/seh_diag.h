@@ -13,10 +13,13 @@
 #include <stdint.h>
 #include <dlfcn.h>
 #include <link.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define TT_EXC_DELAYLOAD_MOD_NOT_FOUND  0xC06D007Eu   /* VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND) */
@@ -654,6 +657,18 @@ static inline int tt_host_fault_log_slot(uintptr_t site, uintptr_t region, int s
     static uint64_t seen[TT_HOST_FAULT_SITES];
     static int full;
     return tt_log_once_slot(seen, full, ((uint64_t)site ^ (uint64_t)region << 24) << 8 | (uint8_t)sig);   /* (sig > 0) */
+}
+/* A walk of host frames faulted: out of the fault handler, back to the walk's guard. The interrupted code's signals are open again
+ * first: the handler blocks SIG_SUSPEND (bug: it stayed blocked, and SuspendThread waited for ever for the thread and for every
+ * thread it started). The guard goes before that: a SuspendThread that waited stops the thread right there, and a
+ * SetThreadContext may take it away from the walk (bug: its next fault then jumped into the dead frame). */
+[[noreturn]] static inline void tt_walk_fault_jump(const ucontext_t *uc)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf *guard = tt_unwind_guard;
+    tt_unwind_guard = NULL;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &uc->uc_sigmask, NULL, _NSIG / 8);
+    tt_real_siglongjmp(*guard, 1);
 }
 /* TitaniaSehGuardTest(NULL, bad, 0x7E570002) with TITANIA_TEST_HOOKS=1: a write to 'bad' with the stack pointer on the
  * alternate signal stack, as a fault inside one of the runtime's signal handlers has it */
