@@ -225,19 +225,28 @@ static void test_install(void)
     }
     DeleteFileW(src); DeleteFileW(v2);
 }
+/* the names in full: win26100 sweep212 q1440.lang.VerLanguageNameW.* (the rows cut four at 30 characters, their lengths 33, 35, 47 and 50 fit) */
 static void test_languages(void)
 {
-    static const struct { WORD id; const WCHAR *has; } c[] = {
-        { 0x0407, L"German" }, { 0x0409, L"English" }, { 0x0425, L"Estonian" }, { 0x0421, L"Indonesian" }, { 0x081A, L"Serbian" }, { 0x041A, L"Croatian" }, { 0x0009, L"English" } };
-    WCHAR w[128]; char a[128], wa[128];
+    static const struct { WORD id; const WCHAR *is; } c[] = {
+        { 0x0400, L"Process Default Language" }, { 0x040A, L"Spanish (Spain, Traditional Sort)" }, { 0x0C0A, L"Spanish (Spain, International Sort)" },
+        { 0x0425, L"Estonian (Estonia)" }, { 0x081A, L"Serbian (Latin, Serbia and Montenegro (Former))" }, { 0x0009, L"English" }, { 0x0000, L"Language Neutral" },
+        { 0x0409, L"English (United States)" }, { 0x0800, NULL }, { 0x0C00, NULL } /* the user's language */, { 0x7FFF, L"Language Neutral" }, { 0x0007, L"German" },
+        { 0x0C1A, L"Serbian (Cyrillic, Serbia and Montenegro (Former))" }, { 0x7C1A, L"Serbian" },
+        /* not recorded: as before */
+        { 0x0407, L"German (Germany)" }, { 0x0421, L"Indonesian (Indonesia)" }, { 0x041A, L"Croatian (Croatia)" }, { 0x001A, L"Croatian" }, { 0x0014, L"Norwegian" },
+        { 0x0403, L"Catalan (Catalan)" }, { 0x0405, L"Czech (Czech Republic)" }, { 0x0412, L"Korean (Korea)" }, { 0x0414, L"Norwegian, Bokmal (Norway)" },
+        { 0x041F, L"Turkish (Turkey)" }, { 0x0804, L"Chinese (Simplified, PRC)" }, { 0x0404, L"Chinese (Traditional, Taiwan)" } };
+    WCHAR w[128], user[128]; char a[128], wa[128];
+    CHECK(GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SLANGUAGE, user, 128) > 1, "the user's language");
     for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
-        DWORD n = VerLanguageNameW(c[i].id, w, 128);
-        CHECK(n == wcslen(w) && wcsstr(w, c[i].has), "VerLanguageName(%04X): %ls", c[i].id, w);
+        const WCHAR *is = c[i].is ? c[i].is : user;
+        SetLastError(77);
+        DWORD n = VerLanguageNameW(c[i].id, w, 128), e = GetLastError();
+        CHECK(n == wcslen(is) && !wcscmp(w, is) && e == (c[i].id == 0x0400 ? 0 : 77), "VerLanguageName(%04X): %ls, error %lu", c[i].id, w, (unsigned long)e);
         WideCharToMultiByte(CP_ACP, 0, w, -1, wa, 128, NULL, NULL);
         CHECK(VerLanguageNameA(c[i].id, a, 128) == strlen(a) && !strcmp(a, wa), "VerLanguageNameA(%04X): %s", c[i].id, a);
     }
-    SetLastError(77);
-    CHECK(VerLanguageNameW(0, w, 128) == 16 && !wcscmp(w, L"Language Neutral") && GetLastError() == 77, "VerLanguageName(0): %ls", w);
     CHECK(VerLanguageNameW(0x0409, w, 4) == 3 && !wcscmp(w, L"Eng"), "VerLanguageName cut: %ls", w);
 }
 

@@ -737,11 +737,22 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
 
 static std::u16string ver_lang_lookup(DWORD lang)
 {
+    const WORD id = (WORD)lang;
+    /* names that are not those of the locale data: the first five as recorded (win26100 sweep212 q1440.lang.*), the others not recorded yet */
+    static const struct { WORD id; const char16_t *name; } exact[] = {
+        { 0x0400, u"Process Default Language" }, { 0x040A, u"Spanish (Spain, Traditional Sort)" }, { 0x0C0A, u"Spanish (Spain, International Sort)" },
+        { 0x081A, u"Serbian (Latin, Serbia and Montenegro (Former))" }, { 0x0C1A, u"Serbian (Cyrillic, Serbia and Montenegro (Former))" },
+        { 0x0403, u"Catalan (Catalan)" }, { 0x0405, u"Czech (Czech Republic)" }, { 0x0412, u"Korean (Korea)" }, { 0x0414, u"Norwegian, Bokmal (Norway)" },
+        { 0x041F, u"Turkish (Turkey)" }, { 0x0804, u"Chinese (Simplified, PRC)" },
+    };
+    if (id == 0x0400) tt_set_last_error(0);
+    for (const auto &e : exact) if (e.id == id) return e.name;
+    const DWORD sub = id >> 10, type = sub == 0 || sub == 0x1F ? 0x1001 /* LOCALE_SENGLISHLANGUAGENAME */ : 2 /* LOCALE_SLANGUAGE */;
     typedef int (WINAPI *gli_t)(DWORD, DWORD, LPWSTR, int);
     static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
     const DWORD kept = tt_get_last_error();
     WCHAR b[128];
-    int n = lang & 0x3FF ? gli((WORD)lang, 2 /* LOCALE_SLANGUAGE */, b, 128) : 0;   /* (no primary language: also the user's and the system's default) */
+    int n = id & 0x3FF || id == 0x0800 || id == 0x0C00 /* the user's */ ? gli(id, type, b, 128) : 0;
     tt_set_last_error(kept);
     return n > 1 ? std::u16string((const char16_t *)b, (size_t)n - 1) : u"Language Neutral";
 }
