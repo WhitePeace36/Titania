@@ -23,5 +23,7 @@ LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *so
  * user's and the machine's key, as on Windows; this takes the user's when there is one, else the machine's, and leaves the
  * other whole: who removes one registration calls this, and once */
 LONG tt_reg_delete_tree(HANDLE key, const char16_t *sub, DWORD sam = 0);
+/* a hive's files could not be read: what is not found may be there */
+bool tt_reg_unread(void);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
-inline bool tt_reg_gone(LONG err) { return err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */; }
+inline bool tt_reg_gone(LONG err) { return (err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */) && !tt_reg_unread(); }

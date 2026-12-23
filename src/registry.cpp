@@ -6314,6 +6314,25 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 }
 #include "util/reg_list.h"
 /* (what is allocated under the lock is a copy of what the key holds in memory anyway) */
+/* a list of a hive (or a loaded one) whose files could not be read is an error: the tree in memory is empty or has the defaults only.
+ * (refused() is for writers: it may change `mounts`, and here is only the read lock) */
+static LONG unread(Key *k)
+{
+    const Registry::Hive &h = reg.hv[k->hive];
+    int e = h.lock_err ? h.lock_err : h.load_err;
+    for (Key *a = k; a; a = a->parent) for (const Mount &m : mounts) if (m.root == a && a->parent != &reg.machine) e = h.lock_err ? h.lock_err : m.err;
+    return e ? save_error(e) : ERROR_SUCCESS;
+}
+static LONG unread(Key *k, const Cr &cr)
+{
+    if (LONG e = unread(k)) return e;
+    return cr.on && cr.mach && cr.mach != k ? unread(cr.mach) : ERROR_SUCCESS;
+}
+bool tt_reg_unread(void)
+{
+    for (const Registry::Hive &h : reg.hv) if (__atomic_load_n(&h.lock_err, __ATOMIC_RELAXED) || __atomic_load_n(&h.load_err, __ATOMIC_RELAXED)) return true;
+    return false;
+}
 LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
 {
     names.clear();
@@ -6324,6 +6343,7 @@ LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
     Key *k = key_of_ro(l, h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (is_predefined(h)) if (LONG e = need(h, k, KEY_ENUM)) return e;
+    if (LONG e = unread(k, cr)) return e;
     const TrackedMap<Key *> *mach = cr.on && cr.mach ? &cr.mach->children : nullptr;
     for (size_t i = 0; Key *const *c = merged_at(k->children, mach, i); i++) names.push_back((*c)->name);
     return ERROR_SUCCESS;
@@ -6345,6 +6365,7 @@ LONG tt_reg_list_values(HANDLE h, std::vector<tt_reg_item> &items)
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (LONG e = unread(k, cr)) return e;
     const TrackedMap<Value> *mach = cr.on && cr.mach ? &cr.mach->values : nullptr;
     for (size_t i = 0; const Value *v = merged_at(k->values, mach, i); i++) items.push_back({ v->name, v->type, v->data });
     return ERROR_SUCCESS;

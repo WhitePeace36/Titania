@@ -160,7 +160,7 @@ bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view)
     typedef LONG (WINAPI *info_t)(HKEY_, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *);
     LONG e = api<info_t>("advapi32", "RegQueryInfoKeyW")(h, nullptr, nullptr, nullptr, &keys, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
     close_key(h);
-    return !e && !keys && !values;
+    return !e && !keys && !values && !tt_reg_unread();
 }
 
 /* ------------------------------------------------------------------ GUIDs */

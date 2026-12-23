@@ -9,6 +9,8 @@
  *   (no argument)          everything
  *   PLACE...               only those places
  *   churn | firewall       the second process; a process that loads the firewall rules
+ *   unsaved-make | unsaved | unsaved-check   trees for a prefix that is then read-only; what deletes them there; what is left
+ *   unread                 with a system.reg that cannot be read
  *   envstorm DIR | envcheck   HKCU\Environment, read when a program is started from Linux (run_tests.sh) */
 #define COBJMACROS
 #define INITGUID
@@ -642,6 +644,37 @@ static void link_in_a_part(void)
         }
     }
     LocalFree(sid);
+}
+
+/* A prefix that cannot be written: a delete that is not saved fails and changes nothing, in this process and in the files: a class of the
+ * user and the machine, one of the machine, one with a subkey that refuses */
+static void part_of(const WCHAR *cls, char *is) { WCHAR b[100]; is[0] = 0; swprintf(b, 100, L"Software\\Classes\\%ls", cls); tree(CU, b, is); strcat(is, " | "); tree(LM, b, is); }
+static int unsaved(const char *what)
+{
+    static const WCHAR *const cls[] = { L"w1440both", L"w1440mach", L"w1440deny" };
+    static const char *const want[] = { U0 " | " M0, "GONE | " M0, "2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} | 2v{ both=0v{ mb=1v{}} monly=GONE}" };
+    static const int by[] = { TREE, TREE_HANDLE, SHELL, REG, VALUE_M0 };
+    for (int i = 0; i < 3; i++) {
+        WCHAR b[100]; char is[1200]; swprintf(b, 100, L"Software\\Classes\\%ls", cls[i]);
+        if (!strcmp(what, "unsaved-make")) { if (i != 1) put_class(CU, b); put_class(LM, b); if (i == 2) { wcscat(b, L"\\monly"); CHECK(!set_access(LM, b, DENIED)); } }
+        else if (!strcmp(what, "unsaved")) for (int j = 0; j < 5; j++) {
+            DWORD r = delete_by(by[j], HKEY_CLASSES_ROOT, "HKCR", cls[i]); part_of(cls[i], is);
+            if (!r || strcmp(is, want[i])) { printf("FAIL not saved, %ls, way %d: %lu, %s\n", cls[i], by[j], r, is); fails++; }
+        }
+        part_of(cls[i], is); if (strcmp(is, want[i])) { printf("FAIL %s %ls: %s\n", what, cls[i], is); fails++; }
+    }
+    if (!fails) puts("UNSAVED OK");
+    return fails != 0;
+}
+/* a system.reg that cannot be read is not an empty one: reg.exe says so and makes no file, a class' categories are not told */
+static int unread(void)
+{
+    DeleteFileW(REGFILE_W);
+    CHECK(end(start(L"reg export HKLM\\Software " REGFILE_W L" /y")) == 1); CHECK(GetFileAttributesW(REGFILE_W) == INVALID_FILE_ATTRIBUTES);
+    CHECK(end(start(L"reg export HKLM\\Software\\none " REGFILE_W L" /y")) == 1); CHECK(end(start(L"reg query HKLM\\Software /s")) == 1);
+    CHECK(TreeSetNamedSecurityInfoW((WCHAR *)L"MACHINE\\Software", SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, TREE_SEC_INFO_SET, NULL, ProgressInvokeNever, NULL) != ERROR_SUCCESS);
+    if (!fails) puts("UNREAD OK");
+    return fails != 0;
 }
 
 /* A link in the tree goes and what it leads to stays, on purpose not as on Windows, which destroys it or never ends (q1440.regdel.*.link_*);
@@ -1427,6 +1460,8 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "churn")) { map_order(); return churn(NULL); }
     if (argc > 1 && !strcmp(argv[1], "firewall")) return firewall_process();
+    if (argc > 1 && !strncmp(argv[1], "unsaved", 7)) return unsaved(argv[1]);
+    if (argc > 1 && !strcmp(argv[1], "unread")) return unread();
     if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "envcheck")) return env_check();
     if (argc > 2 && !strcmp(argv[1], "envstorm")) return env_storm(argv[2]);
