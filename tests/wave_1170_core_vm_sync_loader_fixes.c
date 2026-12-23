@@ -557,19 +557,19 @@ static DWORD WINAPI fls_multipass_worker(void *arg)
 
 static void test_fls_validation_reuse_exit(void)
 {
-    /* Unallocated slot must fail with ERROR_INVALID_PARAMETER */
-    SetLastError(0);
+    /* An index in range that was never allocated is accepted, LastError kept (sweep130 fls.never_allocated.1234.2_set) */
+    SetLastError(777);
     BOOL ok = FlsSetValue(1234, (PVOID)(uintptr_t)0x1234);
-    CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(ok && GetLastError() == 777 && FlsGetValue(1234) == (PVOID)(uintptr_t)0x1234 && GetLastError() == 0,
           "FlsSetValue on unallocated slot returned %d err=%lu", (int)ok, (unsigned long)GetLastError());
 
-    /* Freed slot must also fail with ERROR_INVALID_PARAMETER */
+    /* so is a freed one (sweep130 fls.freed.set) */
     DWORD tmp = FlsAlloc(NULL);
     CHECK(tmp != FLS_OUT_OF_INDEXES, "FlsAlloc tmp failed");
     CHECK(FlsFree(tmp), "FlsFree tmp failed");
-    SetLastError(0);
+    SetLastError(777);
     ok = FlsSetValue(tmp, (PVOID)(uintptr_t)0x5678);
-    CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(ok && GetLastError() == 777,
           "FlsSetValue on freed slot returned %d err=%lu", (int)ok, (unsigned long)GetLastError());
 
     /* Reuse: FlsFree + FlsAlloc with new callback must not fire on stale value */

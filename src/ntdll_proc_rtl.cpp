@@ -1243,17 +1243,6 @@ static WINAPI NTSTATUS tt_RtlFlsAllocEx(void *cb, ULONG flags, ULONG *idx)
 }
 
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
-extern "C" WINAPI void *tt_sync_fls_get(DWORD i);
-static WINAPI TT_NOSP void *tt_RtlFlsGetValue2(ULONG idx)
-{
-    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
-        DWORD saved = tt_get_last_error();
-        void *val = tt_sync_fls_get(idx);
-        tt_set_last_error(saved);
-        return val;
-    }
-    return tt_sync_fls_get(idx);
-}
 
 static WINAPI ULONG tt_RtlTlsAlloc(void)
 {
@@ -2112,7 +2101,7 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlTryAcquirePebLock), TT_X(RtlQueryCriticalSectionOwner),
     TT_X(RtlGetCriticalSectionRecursionCount), TT_X(RtlUpdateClonedCriticalSection),
     TT_X(RtlRcuAllocate), TT_X(RtlRcuFree), TT_X(RtlRcuReadLock), TT_X(RtlRcuReadUnlock), TT_X(RtlRcuSynchronize),
-    TT_X(RtlFlsAllocEx), TT_X(RtlFlsGetValue2), TT_X(RtlTlsAlloc), TT_X(RtlTlsFree), TT_X(RtlTlsSetValue),
+    TT_X(RtlFlsAllocEx), TT_X(RtlTlsAlloc), TT_X(RtlTlsFree), TT_X(RtlTlsSetValue),
     /* WNF (11) */
     TT_X(RtlAllocateWnfSerializationGroup), TT_X(RtlEqualWnfChangeStamps),
     TT_X(RtlPublishWnfStateData), TT_X(RtlTestAndPublishWnfStateData),

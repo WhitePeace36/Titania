@@ -13,6 +13,7 @@
 #include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/leaf.h"
 #include "util/rwlock.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -5276,7 +5277,7 @@ TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
     return n > 0 ? (uintptr_t)n : 0;   /* the readers woken */
 }
 
-static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { if (l) l->Ptr = NULL; }
+static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { TT_LEAF(); if (l) l->Ptr = NULL; }
 
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
@@ -5399,12 +5400,14 @@ static WINAPI TT_NOSP void tt_ReleaseSRWLockShared(SRWLOCK *l)
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
+    TT_LEAF();
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {
+    TT_LEAF();
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
     return (!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
@@ -6321,30 +6324,18 @@ static GLOBAL_FLS_DATA_ g_fls_data = {
     { &g_fls_data.fls_list_head, &g_fls_data.fls_list_head },
     0
 };
-static __thread TEB_FLS_DATA_ *fls_fallback;
 static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
 static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
 
 static TT_AI unsigned fls_chunk_size(unsigned c) { return 0x10u << c; }
 static TT_AI unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
 {
-    unsigned c = 0;
-    while (idx >= (0x10u << c)) { idx -= (0x10u << c); c++; }
-    *in_c = idx;
+    unsigned c = (31u ^ (unsigned)__builtin_clz(idx + 0x10u)) - 4u;   /* chunk c starts at index 16 * (2^c - 1) */
+    *in_c = idx + 0x10u - (0x10u << c);
     return c;
 }
-static TT_AI TEB_FLS_DATA_ *fls_cur_get(void)
-{
-    tt_thread *t = tt_current();
-    if (t && t->teb) return *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off);
-    return fls_fallback;
-}
-static inline void fls_cur_set(TEB_FLS_DATA_ *d)
-{
-    tt_thread *t = tt_current();
-    if (t && t->teb) *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
-    fls_fallback = d;
-}
+static TT_AI TEB_FLS_DATA_ *fls_cur_get(void) { return TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off); }
+static inline void fls_cur_set(TEB_FLS_DATA_ *d) { TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off) = d; }
 static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
 {
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)tt_heap_alloc(sizeof *d, true);
@@ -6466,16 +6457,18 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     pthread_mutex_unlock(&tls_lock);
     return TRUE;
 }
+/* Windows looks only at the range of the index, not whether it is allocated: 1 to FLS_MAX - 1 can be read and set, also
+ * never allocated or freed again (26100, sweep130 fls.never_allocated, fls.freed); ERROR_INVALID_PARAMETER for the others
+ * and for a read on a thread or fiber without values yet (fls.fresh_fiber) */
+static TT_AI bool fls_in_range(DWORD i) { return i - 1u < FLS_MAX - 1u; }
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
     TEB_FLS_DATA_ *d = fls_cur_get();
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi || !d, 0)) {
+    if (__builtin_expect(!fls_in_range(i) || !d, 0)) {
         ms_bad_param();
         return NULL;
     }
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
     tt_set_last_error(0);
     void **dc = d->fls_data_chunks[c];
     return dc ? dc[in_c + 1] : NULL;
@@ -6483,37 +6476,39 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 /* Win11 24H2 FlsGetValue2: identical to FlsGetValue without modifying LastError. */
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 {
+    TT_LEAF();
     TEB_FLS_DATA_ *d = fls_cur_get();
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi || !d, 0)) return NULL;
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
+    if (__builtin_expect(!fls_in_range(i) || !d, 0)) return NULL;
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
     return dc ? dc[in_c + 1] : NULL;
 }
+/* a bad index, or the first value of this thread or fiber in the index's chunk */
+static WINAPI __attribute__((noinline, cold)) bool ms_fls_set_slow(DWORD i, void *v)
+{
+    if (!fls_in_range(i)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (!d) d = ms_fls_block_new();
+    void **dc = d ? d->fls_data_chunks[c] : NULL;
+    if (d && !dc) dc = ms_fls_chunk_new(d, c);
+    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+    return true;
+}
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi, 0)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
     TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!d, 0)) {
-        d = ms_fls_block_new();
-        if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(fls_in_range(i) && d, 1)) {
+        unsigned in_c, c = fls_chunk_of(i, &in_c);
+        if (void **dc = d->fls_data_chunks[c]; __builtin_expect(dc != NULL, 1)) {
+            __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+            return TRUE;
+        }
     }
-    void **dc = d->fls_data_chunks[c];
-    if (__builtin_expect(!dc, 0)) {
-        dc = ms_fls_chunk_new(d, c);
-        if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-    __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+    if (!ms_fls_set_slow(i, v)) return FALSE;
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's TEB::FlsSlots pointer */
 void **tt_fls_swap(void **values)
 {
@@ -6610,7 +6605,6 @@ void tt_fls_thread_init(tt_thread *t)
     g_fls_data.fls_list_head.Blink = &d->fls_list_entry;
     pthread_mutex_unlock(&fls_list_lock);
     *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
-    if (tt_current() == t) fls_fallback = d;
 }
 
 void tt_fls_thread_callbacks(tt_thread *t)
@@ -6635,15 +6629,24 @@ typedef struct SLIST_ENTRY { struct SLIST_ENTRY *Next; } SLIST_ENTRY;
  * updated with cmpxchg16b (-mcx16). x86: 8 bytes { Next, Depth(16), Sequence(16) }, cmpxchg8b. */
 #ifdef __x86_64__
 typedef union { struct { ULONGLONG Alignment, Region; } s; unsigned __int128 v; } __attribute__((aligned(16))) SLIST_HEADER;
-typedef unsigned __int128 slist_raw;
-static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)(uint64_t)(v >> 64); }
-static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v & 0xFFFF); }
-static inline uint64_t raw_seq(slist_raw v) { return (uint64_t)v >> 16; }
+/* two halves and a compare-exchange by hand: with unsigned __int128 GCC compares the 16 bytes again instead of looking at
+ * ZF, and saves up to six registers for the shuffling */
+struct slist_raw { uint64_t lo, hi; };
+static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)v.hi; }
+static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v.lo & 0xFFFF); }
+static inline uint64_t raw_seq(slist_raw v) { return v.lo >> 16; }
 static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
-{ return ((slist_raw)(uintptr_t)f << 64) | (uint64_t)((depth & 0xFFFF) | (seq << 16)); }
+{ return { (uint64_t)((depth & 0xFFFF) | (seq << 16)), (uint64_t)(uintptr_t)f }; }
 /* a torn initial read is caught by the CAS */
 static inline slist_raw raw_load(SLIST_HEADER *h)
-{ SLIST_HEADER r; r.s.Alignment = ((volatile SLIST_HEADER *)h)->s.Alignment; r.s.Region = ((volatile SLIST_HEADER *)h)->s.Region; return r.v; }
+{ return { __atomic_load_n(&h->s.Alignment, __ATOMIC_RELAXED), __atomic_load_n(&h->s.Region, __ATOMIC_RELAXED) }; }
+static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desired)
+{
+    bool ok;
+    __asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(h->v), "+a"(expected->lo), "+d"(expected->hi)
+                     : "b"(desired.lo), "c"(desired.hi) : "memory");
+    return ok;
+}
 #else
 typedef union { struct { SLIST_ENTRY *Next; WORD Depth, Sequence; } s; uint64_t v; } __attribute__((aligned(8))) SLIST_HEADER;
 typedef uint64_t slist_raw;
@@ -6653,15 +6656,10 @@ static inline uint64_t raw_seq(slist_raw v) { return v >> 48; }
 static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
 { return (uint64_t)(uintptr_t)f | (uint64_t)(depth & 0xFFFF) << 32 | (seq & 0xFFFF) << 48; }
 static inline slist_raw raw_load(SLIST_HEADER *h) { return __atomic_load_n(&h->v, __ATOMIC_ACQUIRE); }
-#endif
 static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desired)
-{
-    slist_raw old = __sync_val_compare_and_swap(&h->v, *expected, desired);
-    if (old == *expected) return true;
-    *expected = old;
-    return false;
-}
-static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { if (h) h->v = 0; }
+{ return __atomic_compare_exchange_n(&h->v, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+#endif
+static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { TT_LEAF(); if (h) h->v = 0; }
 static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_ENTRY *e)
 {
     if (!h || !e) return NULL;
@@ -6686,7 +6684,7 @@ static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
     while (!raw_cas(h, &o, raw_make(NULL, 0, raw_seq(o) + 1))) {}
     return raw_first(o);
 }
-static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)raw_depth(raw_load(h)); }
+static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { TT_LEAF(); return (USHORT)raw_depth(raw_load(h)); }
 /* a chain first..last of count entries pushed at once; the previous first entry */
 static WINAPI SLIST_ENTRY *tt_InterlockedPushListSListEx(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
 {
@@ -6703,7 +6701,7 @@ static WINAPI SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_EN
 static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
 { return tt_InterlockedPushListSListEx(h, first, last, count); }
 #endif
-static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
+static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { TT_LEAF(); return raw_first(raw_load(h)); }
 
 /* Direct WINAPI internal bridges for src/rtl_sync.cpp (avoids tt_cached_builtin / SysV XMM spills on hot ntdll paths). */
 extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return tt_InitOnceBeginInitialize((INIT_ONCE *)once, flags, pending, ctx); }
@@ -6742,7 +6740,7 @@ TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockS
     TT_X(WaitOnAddress), TT_X(WakeByAddressAll), TT_X(WakeByAddressSingle),
     TT_X(InitOnceBeginInitialize), TT_X(InitOnceComplete), TT_X(InitOnceExecuteOnce), TT_X(InitOnceInitialize),
     TT_X(TlsAlloc), TT_X(TlsFree), TT_X(TlsGetValue), TT_X(TlsSetValue),
-    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsGetValue2), TT_X(FlsSetValue), TT_X(FlsSetValue2),
+    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsGetValue2), TT_X(FlsSetValue), { "FlsSetValue2", (void *)tt_FlsSetValue },
     TT_X(InitializeSListHead), TT_X(InterlockedPushEntrySList), TT_X(InterlockedPopEntrySList),
     TT_X(InterlockedFlushSList), TT_X(QueryDepthSList), TT_X(InterlockedPushListSList), TT_X(InterlockedPushListSListEx))
 
@@ -6775,4 +6773,4 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeConditionVariable", (void *)tt_InitializeConditionVariable },
     { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize },
     TT_X(RtlpWaitForCriticalSection), TT_X(RtlpUnWaitCriticalSection),
-    TT_X(RtlProcessFlsData))
+    TT_X(RtlProcessFlsData), { "RtlFlsGetValue2", (void *)tt_FlsGetValue2 })

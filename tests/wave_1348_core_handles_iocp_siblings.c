@@ -687,7 +687,7 @@ static void test_group3_sync_iocp_mailslot_sg(void)
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {}
     CloseHandle(ev);
 
-    /* 3c. Fresh fiber FlsGetValue on allocated slot -> NULL + LastError == 0 */
+    /* 3c. Fresh fiber FlsGetValue on allocated slot -> NULL + ERROR_INVALID_PARAMETER (sweep130 fls.fresh_fiber.get_of_allocated) */
     g_fls_slot = FlsAlloc(NULL);
     CHECK(g_fls_slot != FLS_OUT_OF_INDEXES, "FlsAlloc");
     g_main_fiber = ConvertThreadToFiber(NULL);
@@ -695,7 +695,7 @@ static void test_group3_sync_iocp_mailslot_sg(void)
         void *f2 = CreateFiber(0, fls_fresh_fiber_proc, NULL);
         if (f2) {
             SwitchToFiber(f2);
-            CHECK(g_fls_val == NULL && g_fls_err == 0, "fresh fiber FlsGetValue val=%p err=%lu", g_fls_val, g_fls_err);
+            CHECK(g_fls_val == NULL && g_fls_err == ERROR_INVALID_PARAMETER, "fresh fiber FlsGetValue val=%p err=%lu", g_fls_val, g_fls_err);
             DeleteFiber(f2);
         }
         ConvertFiberToThread();
