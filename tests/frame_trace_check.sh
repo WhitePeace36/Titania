@@ -73,7 +73,7 @@ case $mode in
         # the wait that is shown is the part inside the frame, which the program has measured (the last two frames; none is shown below 5 ms)
         printf '%s\n' "$out" | awk '/^IDLER / { least[++p] = $2; most[p] = $3 }
             /\]   in that frame: .*woken by [0-9]* "IdleThread"/ { shown[++l] = match($0, /"IdleThread", which waited [0-9.]* ms for an event at /) ? substr($0, RSTART + 27) + 0 : 0 }
-            END { for (i = 1; i <= 2; i++) { s = shown[l - 2 + i]; if (s ? s < least[i] - 0.1 || s > most[i] + 0.1 : least[i] > 5) bad = 1; print "IdleThread waited " least[i] " to " most[i] " ms, shown: " s }
+            END { for (i = 1; i <= 2; i++) { s = shown[l - 2 + i]; if (s ? s < 5 || s < least[i] - 0.1 || s > most[i] + 0.1 : least[i] > 5) bad = 1; print "IdleThread waited " least[i] " to " most[i] " ms, shown: " s }
                   exit bad || p != 2 || l < 3 }' >&2 || { echo "FAIL: a wait before the frame is shown as its reason"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
