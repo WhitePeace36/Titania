@@ -2000,6 +2000,7 @@ par_defer "[ -d '$FAKEXDG' ] && rm -rf '$FAKEXDG'"
 run "setupapi (INF parsing and queries, file queues, INF section installs from files and cabinets, SetupIterateCabinet, SetupCopyOEMInf, OS components, SetupDiSetDeviceRegistryProperty; advpack, sfc, regsvr32, WOW64 redirection)" "SETUPAPI OK" env TITANIA_STRICT=1 ../titania setupapi.exe
 par_group msi
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
+run "msi names (RemoveRegistry and Registry rows whose key formats to nothing, to the key above or to one beside it delete nothing)" "MSI NAMES OK" sh -c 'P=$(mktemp -d) || exit 1; TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania msi.exe names; r=$?; rm -rf "$P"; exit $r'
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
 par_group ""

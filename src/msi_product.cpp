@@ -105,6 +105,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
+    if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
     rb_reg_tree(root, key, view);
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);

@@ -10,6 +10,7 @@
 #pragma once
 #include "titania.h"
 #include "cfb.h"
+#include "util/reg_name.h"
 #include <atomic>
 #include <functional>
 #include <map>

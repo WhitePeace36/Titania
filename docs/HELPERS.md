@@ -72,6 +72,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/task_children.h` | This process's child processes by thread; false when a thread or child ended meanwhile (the kernel then hides living ones) | `tt_task_children` |
 | `src/util/sized_read.h` | "Ask for the size, then for the data" of something another thread or process may enlarge in between: the data call again, with the new size | `tt_sized_read` |
 | `src/util/read_once.h` | One read of a value that another thread of the program may change: the compiler can neither load it again nor drop the store that puts it back over a copy | `tt_read_once` |
+| `src/util/reg_name.h` | A registry key name out of a file, table or script names a key below the handle: no NUL in it, not empty, not only backslashes. Ask before a tree delete by such a name | `tt_reg_names_a_key` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.
