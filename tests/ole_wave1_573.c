@@ -184,9 +184,9 @@ static void test_query_release(void)
     ESP_BEGIN();
     CHECK_HR(pCoQueryReleaseObject(NULL), S_FALSE, "CoQueryReleaseObject(NULL)");   /* Windows 11, ole_wave1:183 */
     ESP_CHECK("CoQueryReleaseObject");
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), E_INVALIDARG, "CoQueryReleaseObject(no-access)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)(g_guard + PAGE)), S_FALSE, "CoQueryReleaseObject(no-access)");   /* Windows 11, ole_wave1:185 */
     void *bad_vtbl = g_guard + PAGE;
-    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), E_INVALIDARG, "CoQueryReleaseObject(unreadable vtable)");
+    CHECK_HR(pCoQueryReleaseObject((IUnknown *)&bad_vtbl), S_FALSE, "CoQueryReleaseObject(unreadable vtable)");   /* Windows 11, ole_wave1:187 */
     CHECK_HR(pCoQueryReleaseObject((IUnknown *)&plain), S_FALSE, "CoQueryReleaseObject(program object)");
     CHECK(plain.refs == 1, "CoQueryReleaseObject does not call the object");
     if (item) CHECK_HR(pCoQueryReleaseObject((IUnknown *)item), S_FALSE, "CoQueryReleaseObject(item moniker)");
@@ -633,6 +633,13 @@ static void test_olestream_ex(void)
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: DIB");
     CHECK(cf == CF_DIB && w == 7 && h == -9 && size == 16 && med.tymed == TYMED_HGLOBAL && med.hGlobal, "OleConvertOLESTREAMToIStorageEx2: the presentation");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
+    /* without a place for the presentation it converts the storage alone (not recorded on Windows: Titania's old answer) */
+    os.pos = 0;
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: NULL medium");
+    CHECK(cf == 0 && w == 0 && h == 0 && size == 0, "OleConvertOLESTREAMToIStorageEx2: NULL medium, the rest cleared");
+    os.pos = 0;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: no outputs");
 
     /* a generic presentation: clipboard format number instead of an extent */
     os.pos = 0;

@@ -133,9 +133,8 @@ static OwnQi make_own_qi()
  * monikers here share one, so the class is told by its vtable. */
 static WINAPI HRESULT tt_CoQueryReleaseObject(tt::IUnknown *u)
 {
-    if (!u) return S_FALSE;
     void *cls = class_of(u);
-    if (!cls) return E_INVALIDARG;
+    if (!cls) return S_FALSE;   /* NULL and unreadable objects too (Windows 11, ole_wave1:183/185/187) */
     static const OwnQi own = make_own_qi();
     return cls == own.file_moniker || cls == own.docfile || cls == own.substorage ? S_OK : S_FALSE;
 }
