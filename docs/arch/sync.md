@@ -121,9 +121,19 @@ for a second (it recalibrates in the first frame after every resume). What follo
 - The CRT's `clock()` is QPC since its first call (the UCRT's is QPC since the CRT started,
   msvcrt.dll's the system time since the process started; both count suspend).
 - The page's SystemTime (`GetSystemTimeAsFileTime`, `GetSystemTime`) is CLOCK_REALTIME_COARSE, the
-  time of the kernel's last tick, which it also stamps files with: a file made after the time was
-  read is never older. Kernels with ticks longer than 1 ms get the exact clock, whose steps stay
-  within Windows' 2 ms; there a new file can still be a tick older.
+  time of the kernel's last tick. No file gets an earlier stamp than that, so one made after the time
+  was read is never older. Kernels with ticks longer than 1 ms get the exact clock, whose steps stay
+  within Windows' 2 ms; there a new file can still be a tick older. Newer kernels stamp a file whose
+  times somebody has asked for with the exact time: where a file's time is handed out
+  (`util/file_stamp.h`) the SystemTime goes up to it, so no file is newer than the time read next.
+  The CRTs' `time()`, and msvcrt.dll's `_ftime`, read the page too; the UCRT's `_ftime` is exact.
+- An absolute due time (waitable and pool timers, the timeouts of waits) is reached when the page's
+  SystemTime is: `tt_kuser_until_100ns` says how long that takes, `tt_kuser_reach` is the end of a
+  wait. The program never reads a time before the one it waited for. Relative ones: CLOCK_MONOTONIC.
+- The time stamp counter as clock: steered every ms by at most 500 ppm. Is it 1 ms ahead all the same,
+  or 1 ms behind twice in a second (once: a short suspend, QPC jumps to the kernel's clock), Linux has
+  given it up as its own clock source or will: QPC runs at half speed until the kernel's clock has
+  caught up, 2 ms, and uses that one from then on, for the rest of the process.
 - Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
   interval reads CLOCK_MONOTONIC and never mixes the two.
 
@@ -132,4 +142,5 @@ suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CL
 time namespace can (the difference keeps its sign in conversions; only the page's unsigned
 InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
 N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread; `TITANIA_TEST_TSC_CLOCK=1`:
-QPC and the tick counts from the time stamp counter also where Linux' own clock source is another one); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
+QPC and the tick counts from the time stamp counter also where Linux' own clock source is another one,
+whose rate `TitaniaTestCounterRate` then falsifies); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).

@@ -5932,8 +5932,6 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
-        else:
-            print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
 
             # Check 43: one clock with libgcc's division and without rdtsc, one as it should be; the updater's lock on the flag's line
             clk_dir = os.path.join(tmp, "clk")
@@ -5948,11 +5946,13 @@ def run_self_test() -> int:
                 _write(clk_dir, name + ".cpp", src)
                 subprocess.run([gcc, "-O2", "-c", os.path.join(clk_dir, name + ".cpp"), "-o", os.path.join(clk_dir, name + ".o")],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            c41 = sorted(f.key for f in check_hot_clock_path(clk_dir, allow_missing=True))
+            c43 = sorted(f.key for f in check_hot_clock_path(clk_dir, allow_missing=True))
             expect(
-                c41 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
-                f"check 43 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c41})",
+                c43 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
+                f"check 43 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c43})",
             )
+        else:
+            print("  [SKIP] checks 1 and 43: synthetic ELF test (gcc/objdump unavailable)")
 
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")

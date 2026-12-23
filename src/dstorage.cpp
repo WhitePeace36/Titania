@@ -13,6 +13,7 @@
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
+#include "util/file_stamp.h"
 #include "util/filetime.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -816,9 +817,9 @@ public:
 
         DS_BY_HANDLE_FILE_INFORMATION bi = {};
         bi.dwFileAttributes = S_ISDIR(st.st_mode) ? 0x10u /* DIRECTORY */ : 0x20u /* ARCHIVE */;
-        bi.ftCreationTime   = tt_ft100_to_filetime<DS_FILETIME>(tt_unix_timespec_to_ft100(st.st_ctim));
-        bi.ftLastAccessTime = tt_ft100_to_filetime<DS_FILETIME>(tt_unix_timespec_to_ft100(st.st_atim));
-        bi.ftLastWriteTime  = tt_ft100_to_filetime<DS_FILETIME>(tt_unix_timespec_to_ft100(st.st_mtim));
+        bi.ftCreationTime   = tt_ft100_to_filetime<DS_FILETIME>(tt_file_stamp_ft100(st.st_ctim));
+        bi.ftLastAccessTime = tt_ft100_to_filetime<DS_FILETIME>(tt_file_stamp_ft100(st.st_atim));
+        bi.ftLastWriteTime  = tt_ft100_to_filetime<DS_FILETIME>(tt_file_stamp_ft100(st.st_mtim));
         bi.dwVolumeSerialNumber = (DWORD)st.st_dev;
         uint64_t fsz = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
         bi.nFileSizeHigh = (DWORD)(fsz >> 32);

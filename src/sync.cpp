@@ -1660,8 +1660,6 @@ static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno;
 static WINAPI __attribute__((noinline, cold)) void ms_bad_param(void) { tt_set_last_error(ERROR_INVALID_PARAMETER); }
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 static WINAPI __attribute__((noinline)) void ms_now(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
-static uint64_t filetime_now(void) { return tt_now_ft100(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_filetime_now(void) { return filetime_now(); }
 
 /* Convert an NT timeout value (negative: relative 100 ns, 0: immediate, positive: absolute FILETIME)
  * into a relative nanosecond timespec (or NULL for far-future / infinite). */
@@ -1670,19 +1668,24 @@ static TT_AI const struct timespec *nt_timeout_val_to_rel(LONGLONG v, struct tim
     uint64_t rel;
     if (v < 0) rel = 0 - (uint64_t)v;   /* unsigned: INT64_MIN has no positive counterpart */
     else if (v == 0) { ts->tv_sec = 0; ts->tv_nsec = 0; return ts; }
-    else {
-        uint64_t now = ms_filetime_now(), abs = (uint64_t)v;
-        rel = abs > now ? abs - now : 0;
-    }
+    else rel = tt_kuser_until_100ns((uint64_t)v);   /* (its end: tt_kuser_reach) */
     /* "forever" (INT64_MIN or far-future): cap before 32-bit time_t or 64-bit ktime_t can wrap. */
     if (rel / 10000000 >= (sizeof(time_t) == 4 ? 0x3FFFFFFFull : 0x100000000ull)) return NULL;
     ts->tv_sec = (time_t)(rel / 10000000);
     ts->tv_nsec = (long)(rel % 10000000) * 100;
     return ts;
 }
-static TT_AI const struct timespec *nt_timeout_to_rel(const LONGLONG *timeout, struct timespec *ts)
+/* *v: the timeout, read once, for nt_timed_out */
+static TT_AI const struct timespec *nt_timeout_to_rel(const LONGLONG *timeout, struct timespec *ts, LONGLONG *v)
 {
-    return timeout ? nt_timeout_val_to_rel(*timeout, ts) : NULL;
+    *v = timeout ? *timeout : 0;
+    return timeout ? nt_timeout_val_to_rel(*v, ts) : NULL;
+}
+/* the end of a wait with that timeout: its status */
+static TT_AI NTSTATUS nt_timed_out(LONGLONG v)
+{
+    if (v > 0) tt_kuser_reach(v);
+    return 0x102;   /* STATUS_TIMEOUT */
 }
 static TT_AI const struct timespec *ms_to_rel(DWORD ms, struct timespec *ts)
 {
@@ -2848,8 +2851,9 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
 {
     struct timespec ts;
     const struct timespec *prel = NULL;
+    int64_t v = 0;
     if (timeout) {
-        int64_t v = 0; NTSTATUS pst = 0;
+        NTSTATUS pst = 0;
         if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
         prel = nt_timeout_val_to_rel(v, &ts);
     }
@@ -2865,8 +2869,9 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
         return st;
     }
     if (!o) {   /* current process pseudo handle (-1): never signaled while we run */
-        DWORD err = 0;
-        return (NTSTATUS)wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
+        DWORD err = 0, r = wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
+        if (r == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
+        return (NTSTATUS)r;
     }
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
@@ -2897,6 +2902,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     DWORD err = 0;
     DWORD r = wait_core(&o, 1, false, prel, alertable, NULL, NULL, &err, tried);
     oref_drop(o);
+    if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
 /* NtWaitForMultipleObjects core: exact 100 ns timeout precision, LastError untouched. */
@@ -2905,8 +2911,9 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     if (count == 0 || count > 64) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
     struct timespec ts;
     const struct timespec *prel = NULL;
+    int64_t v = 0;
     if (timeout) {
-        int64_t v = 0; NTSTATUS pst = 0;
+        NTSTATUS pst = 0;
         if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
         prel = nt_timeout_val_to_rel(v, &ts);
     }
@@ -2936,6 +2943,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     DWORD err = 0;
     DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err);
     drop_all(objs, count);
+    if (__builtin_expect(r == WAIT_TIMEOUT && v > 0, 0)) tt_kuser_reach(v);
     return (NTSTATUS)r;
 }
 
@@ -3185,6 +3193,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS delay_wait(int64_t v, bool aler
     const struct timespec *prel = nt_timeout_val_to_rel(v, &ts);
     DWORD err;
     DWORD wr = wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
+    if (wr == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
     if (!alertable) return 0;
     return wr == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : wr == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
 }
@@ -4002,7 +4011,11 @@ static void *timer_main(void *);
  * paths; no thread without absolute timers.
  * clock_skew: the test hook's simulated clock set (TitaniaTestClockStep), added to the wall clock timers read. */
 static int64_t clock_skew_100ns;
-uint64_t tt_timer_ft_now(void) { return filetime_now() + (uint64_t)__atomic_load_n(&clock_skew_100ns, __ATOMIC_RELAXED); }
+uint64_t tt_timer_left_100ns(int64_t due)
+{
+    if (due <= 0) return 0 - (uint64_t)due;   /* (relative: no wall clock read, the frame limiters' path) */
+    return tt_kuser_until_100ns((uint64_t)due - (uint64_t)__atomic_load_n(&clock_skew_100ns, __ATOMIC_RELAXED));
+}
 static pthread_mutex_t clock_lock = PTHREAD_MUTEX_INITIALIZER;
 static void (*clock_handlers[4])(void);
 static bool clock_started;
@@ -4205,7 +4218,7 @@ static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
     if (!o->u.timer.apc_thread || __atomic_load_n(&o->u.timer.apc_thread->finished, __ATOMIC_ACQUIRE)) return NULL;
     timer_apc *apc = (timer_apc *)malloc(sizeof *apc);
     if (!apc) return NULL;
-    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
+    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = tt_kuser_system_time();   /* (bug: the exact time, which the program reads up to a tick later) */
     *th = o->u.timer.apc_thread;
     return apc;
 }
@@ -4229,7 +4242,7 @@ static void timer_clock_set(void)
         tt_timer_state *s = tt_tms(o);
         bool moved = false;
         if (s->armed && s->due_ft) {
-            int64_t due = tt_due_mono_ns(tt_due_100ns(s->due_ft, tt_timer_ft_now()), mono_ns());
+            int64_t due = tt_due_mono_ns(tt_timer_left_100ns(s->due_ft), mono_ns());
             if (due != s->due) { s->due = due; moved = true; timer_sched_locked(o); }
         }
         tt_shobj_unlock(o);
@@ -4350,11 +4363,11 @@ static void *timer_main(void *)
             tt_obj_lock(o); tt_shobj_lock(o);
             tt_timer_state *s = tt_tms(o);
             if (timer_ran_down_locked(o)) fired = true;   /* (notify) its APC thread ended while it was off the list */
-            else if (s->armed && s->due <= now && s->due_ft && (int64_t)tt_timer_ft_now() < s->due_ft - 10000) {
-                /* absolute, and the wall clock is more than 1 ms short of it: set back while this timer was off the
-                 * list, where timer_clock_set did not see it. Convert again instead of firing early */
-                s->due = tt_due_mono_ns(tt_due_100ns(s->due_ft, tt_timer_ft_now()), mono_ns());
-                fired = true;   /* (notify: other processes' lists follow) */
+            else if (uint64_t left = s->armed && s->due <= now && s->due_ft ? tt_timer_left_100ns(s->due_ft) : 0) {
+                /* absolute, and the program does not read that time yet: the next tick; or the wall clock was set back while
+                 * this timer was off the list, where timer_clock_set did not see it. (Other processes' lists follow when
+                 * they get here: the due time is in the shared state) */
+                s->due = tt_due_mono_ns(left, mono_ns());
             }
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
                 __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
@@ -4469,11 +4482,12 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
      * or a FILETIME past ~2630, so "never" fired at once); INT64_MAX: never due */
     uint32_t seq = tt_clock_set_seq();
     int64_t now = mono_ns();
-    uint64_t ft = *due > 0 ? tt_timer_ft_now() : 0;   /* (relative: no wall clock read, the frame limiters' path) */
-    int64_t when = tt_due_mono_ns(tt_due_100ns(*due, ft), now);
+    const LONGLONG v = *due;
+    const uint64_t left = tt_timer_left_100ns(v);
+    int64_t when = tt_due_mono_ns(left, now);
     /* a future absolute one: remembered as a FILETIME, a wall-clock set moves it. 0 and past ones are due now, as
      * relative ones (bug: 0 counted as absolute, so a "now, then every 16 ms" timer followed clock sets) */
-    int64_t due_ft = *due > (int64_t)ft ? *due : 0;
+    int64_t due_ft = v > 0 && left ? v : 0;
     if (due_ft) timer_clock_watch();
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
@@ -4491,7 +4505,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     timer_set_apc_thread_locked(o.get(), cb ? tt_current() : NULL);
     timer_sched_locked(o.get());
     if (due_ft && tt_clock_set_seq() != seq) {   /* set meanwhile: a handler may have missed it */
-        s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
+        s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
         timer_sched_locked(o.get());
     }
     tt_shobj_unlock(o.get());
@@ -4547,9 +4561,9 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
 {
     uint32_t seq = tt_clock_set_seq();
     int64_t now = mono_ns();
-    uint64_t ft = due > 0 ? tt_timer_ft_now() : 0;
-    int64_t when = tt_due_mono_ns(tt_due_100ns(due, ft), now);
-    int64_t due_ft = due > (int64_t)ft ? due : 0;
+    const uint64_t left = tt_timer_left_100ns(due);
+    int64_t when = tt_due_mono_ns(left, now);
+    int64_t due_ft = due > 0 && left ? due : 0;
     if (due_ft) timer_clock_watch();
     int64_t period_ns = 0;
     int32_t period_ms = 0;
@@ -4573,7 +4587,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     timer_sched_locked(o);
     if (due_ft && tt_clock_set_seq() != seq) {
-        s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
+        s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
         timer_sched_locked(o);
     }
     tt_shobj_unlock(o);
@@ -5865,13 +5879,13 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlSleepConditionVariableSRW(CONDITION_VARIABL
 {
     if (__builtin_expect(flags & ~1u, 0)) return (NTSTATUS)0xC000000D;
     int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
-    struct timespec ts;
-    return cv_sleep_slow(cv, l, kind, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+    struct timespec ts; LONGLONG v;
+    return cv_sleep_slow(cv, l, kind, nt_timeout_to_rel(timeout, &ts, &v)) ? 0 : nt_timed_out(v);
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlSleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, const LONGLONG *timeout)
 {
-    struct timespec ts;
-    return cv_sleep_slow(cv, cs, CV_CS, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+    struct timespec ts; LONGLONG v;
+    return cv_sleep_slow(cv, cs, CV_CS, nt_timeout_to_rel(timeout, &ts, &v)) ? 0 : nt_timed_out(v);
 }
 static WINAPI TT_NOSP void tt_WakeConditionVariable(CONDITION_VARIABLE *cv)
 {
@@ -6005,8 +6019,8 @@ static WINAPI TT_NOSP BOOL tt_WaitOnAddress(volatile void *addr, void *cmp, SIZE
 }
 static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS wait_on_address_nt_slow(volatile void *addr, const void *cmp, SIZE_T size, const LONGLONG *timeout)
 {
-    struct timespec ts;
-    return wait_on_address_slow(addr, cmp, size, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+    struct timespec ts; LONGLONG v;
+    return wait_on_address_slow(addr, cmp, size, nt_timeout_to_rel(timeout, &ts, &v)) ? 0 : nt_timed_out(v);
 }
 /* ntdll's form: an NT timeout (NULL: none, negative: relative 100 ns units, positive: absolute system time)
  * and an NTSTATUS. Bug: the export was an alias of kernel32's WaitOnAddress, so the timeout pointer was

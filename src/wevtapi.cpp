@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/file_stamp.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guid.h"
@@ -704,7 +705,7 @@ std::string u16_to_utf8(const std::u16string &s)
 uint64_t timespec_to_ft(const struct timespec &ts)
 {
     if (ts.tv_sec < 0) return 0;
-    return tt_unix_timespec_to_ft100(ts);
+    return tt_file_stamp_ft100(ts);
 }
 
 bool is_local_server(const std::u16string &srv)

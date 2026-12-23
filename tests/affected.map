@@ -9298,3 +9298,11 @@ src/kernel32_sysinfo.cpp       ^(test_clocks_1440|test_thread_times_1440)\b
 src/perflib.cpp                ^test_clocks_1440\b
 tests/test_clocks_1440.c       ^test_clocks_1440\b
 src/msvcrt_time.cpp            ^test_clocks_1440\b
+src/msvcrt_extra.cpp           ^test_clocks_1440\b
+src/util/file_stamp.h          ^test_clocks_1440\b
+src/nt_due.h                   ^test_clocks_1440\b
+src/threadpool.cpp             ^test_clocks_1440\b
+src/iocp.cpp                   ^test_clocks_1440\b
+src/ntdll_obj.cpp              ^test_clocks_1440\b
+src/file.cpp                   ^test_clocks_1440\b
+src/file_path.cpp              ^test_clocks_1440\b

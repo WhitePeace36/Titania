@@ -7,14 +7,20 @@
  *    two system times read around it.
  *    TITANIA_TEST_TSC_CLOCK=1 runs it on the clock that is read without the kernel's help (the time stamp counter), also
  *    on a PC whose Linux has another clock source. Bug: 32-bit programs never had that clock (HOT-7).
- *  - files (TIME-7): a new file is never older than the system time read before it was made.
+ *  - tsc (TITANIA_TEST_TSC_CLOCK=1, TITANIA_TEST_HOOKS=1): the time stamp counter begins to run 1 % too fast or too slow, as one
+ *    that Linux finds unstable while a program runs. Bug (CLK-10): QueryPerformanceCounter ran away from the time for good.
+ *  - files (TIME-7, CLK-9; recorded: 0 of 300 each): no time of a new, written, renamed or opened file or folder is before the
+ *    system time read before that, none after the one read afterwards.
+ *  - timers (TIME-3; recorded: 0 of 60): after a timer or a wait with an absolute time the program reads that time, no earlier one.
  *  - crt (TIME-17): time() of ucrtbase and msvcrt is the clock of GetSystemTimeAsFileTime, not the exact one: Windows 11 26100
  *    is still in the old second after GetSystemTimePreciseAsFileTime has reached the new one, at 3 of 3 changes of the
- *    second, both DLLs, x64 and x86 (RUN17-ANSWERS.md, 9). So it is never behind the system time read before it.
+ *    second, both DLLs, x64 and x86 (RUN17-ANSWERS.md, 9). So it is never behind the system time read before it, and never
+ *    a second ahead of the one read after it (RUN18-ANSWERS.md, 251). _ftime64: the same in msvcrt, the exact clock in ucrtbase.
  *  - zone (TIME-9): TimeZoneId in the page and from NtQuerySystemInformation is what GetTimeZoneInformation returns, 0 in
  *    a zone without daylight saving time.
  *  - calendar (HOT-17): every day from 1601 to 9999, and the last moment of the FILETIME, against a calendar of its own.
- *  - memory (HOT-12): GetProcessMemoryInfo follows an allocation at once.
+ *  - memory (HOT-12): GetProcessMemoryInfo follows an allocation at once; private memory is what was committed, touched or not,
+ *    sections do not count (RUN18-ANSWERS.md, R), its peak never goes down, and all calls say the same.
  */
 #include <windows.h>
 #include <psapi.h>
@@ -87,17 +93,22 @@ static DWORD WINAPI order_thread(void *arg)
     InterlockedExchangeAdd(&rounds, n);
     return 0;
 }
-static void test_order(void)
+static void order_threads(ULONGLONG length, void (*meanwhile)(void))
 {
     HANDLE t[3];
-    stop_at = c_qpc() + 4000000;   /* 0.4 s */
+    stop_at = c_qpc() + length;
     for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, order_thread, NULL, 0, NULL);
+    if (meanwhile) meanwhile();
     WaitForMultipleObjects(3, t, TRUE, INFINITE);
     for (int i = 0; i < 3; i++) CloseHandle(t[i]);
     for (int i = 0; i < CLOCKS; i++) CHECK(!clocks[i].back, "%s went back %ld times in %ld rounds of 3 threads", clocks[i].name, clocks[i].back, rounds);
     for (int i = 0; i < PAIRS; i++)
         CHECK(!pairs[i].wrong, "%s was ahead of %s read after it %ld times in %ld rounds, by at most %lld", clocks[pairs[i].a].name, clocks[pairs[i].b].name, pairs[i].wrong, rounds, (long long)pairs[i].worst);
     CHECK(rounds > 1000, "%ld rounds", rounds);
+}
+static void test_order(void)
+{
+    order_threads(4000000, NULL);   /* 0.4 s */
 
     /* the time of a message lies between the tick counts read before it was posted and after it was taken */
     MSG m;
@@ -126,6 +137,35 @@ static void test_order(void)
     CHECK(!before && !ahead, "the time of day was %d times before the system time read before it, %d of 20000 times ahead of the one read after it", before, ahead);
 }
 
+/* ---- tsc: how far the counter is ahead of the exact time, and that it comes back */
+static LONG64 ahead_now(void)   /* 100 ns; of ten readings the one with the least time around it */
+{
+    LONG64 best = 0; ULONGLONG gap = ~0ull;
+    for (int i = 0; i < 10; i++) {
+        ULONGLONG a = c_qpc(), t = c_st_precise(), b = c_qpc();
+        if (b - a < gap) { gap = b - a; best = (LONG64)(a + (b - a) / 2 - t); }
+    }
+    return best;
+}
+static LONG rate; static BOOL rate_set;
+static LONG64 off_most, off_end;
+static void watch_counter(void)
+{
+    BOOL (WINAPI *set)(LONG) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestCounterRate");
+    LONG64 start = ahead_now(), d = 0;
+    for (int i = 0; set && !rate_set && i < 200; i++, Sleep(1)) rate_set = set(rate);   /* (calibrated 5 ms after the start) */
+    while (c_qpc() < stop_at) { d = ahead_now() - start; if ((d < 0 ? -d : d) > off_most) off_most = d < 0 ? -d : d; Sleep(1); }
+    off_end = d;
+}
+static void test_tsc(const char *permille)
+{
+    rate = atoi(permille);
+    order_threads(7000000, watch_counter);   /* 0.7 s */
+    CHECK(rate_set, "no hook: TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1");
+    CHECK(off_most > 3000, "the counter was never wrong: at most %.3f ms", (double)off_most / 10000);
+    CHECK(off_most < 30000 && off_end < 500 && off_end > -500, "QueryPerformanceCounter was up to %.3f ms from the time, %.3f ms at the end", (double)off_most / 10000, (double)off_end / 10000);
+}
+
 /* ---- files */
 static void test_files(void)
 {
@@ -144,16 +184,131 @@ static void test_files(void)
         for (int k = 0; k < 3; k++) if (t[k] < now) { older[k]++; if (now - t[k] > worst) worst = now - t[k]; }
     }
     CHECK(!older[0] && !older[1] && !older[2], "of 300 new files %d were made, %d read and %d written before the system time read before that, by at most %.3f ms", older[0], older[1], older[2], (double)worst / 10000);
+    /* the other side: made, written, renamed, closed and opened again, then the clock, then the file's times are asked for;
+     * or the times first, by each way there is, and then the clock */
+    static const char *const kind[] = { "a new file", "a file written again", "a new folder", "a renamed file", "GetFileTime", "GetFileAttributesEx", "FindFirstFile", "NtQueryInformationFile" };
+    enum { KINDS = sizeof kind / sizeof *kind };
+    int before[KINDS] = { 0 }, after[KINDS] = { 0 }; ULONGLONG most[KINDS] = { 0 };
+    LONG (NTAPI *qif)(HANDLE, void *, void *, ULONG, int) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    for (int i = 0; i < 60 * KINDS; i++) {
+        const int k = i % KINDS; char name2[MAX_PATH + 40]; DWORD n; HANDLE f; FILETIME c, a, w; BY_HANDLE_FILE_INFORMATION bi; ULONGLONG t0, t1, t;
+        snprintf(name, sizeof name, "%sclocks%lu_%db.tmp", dir, GetCurrentProcessId(), i); snprintf(name2, sizeof name2, "%s2", name);
+        if (k == 1 || k == 3) { f = CreateFileA(name, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(f, "x", 1, &n, NULL); CloseHandle(f); }
+        t0 = c_st();
+        if (k == 2) CreateDirectoryA(name, NULL);
+        else if (k == 3) MoveFileA(name, name2);
+        else { f = CreateFileA(name, GENERIC_WRITE, 7, NULL, k == 1 ? OPEN_EXISTING : CREATE_ALWAYS, 0, NULL); WriteFile(f, "xy", 2, &n, NULL); CloseHandle(f); }
+        f = k == 5 || k == 6 ? NULL : CreateFileA(k == 3 ? name2 : name, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE, "%s: %lu", name, GetLastError());
+        BOOL ok = TRUE;
+        if (k < 4) { t1 = c_st(); ok = GetFileInformationByHandle(f, &bi); t = ft64(bi.ftLastWriteTime); if (k != 1 && k != 3 && ft64(bi.ftCreationTime) > t) t = ft64(bi.ftCreationTime); }
+        else {
+            if (k == 4) { DWORD w1; HANDLE g = CreateFileA(name, GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL); WriteFile(g, "z", 1, &w1, NULL); CloseHandle(g); ok = GetFileTime(f, &c, &a, &w); t = ft64(w); }
+            else if (k == 5) { WIN32_FILE_ATTRIBUTE_DATA d; ok = GetFileAttributesExA(name, GetFileExInfoStandard, &d); t = ft64(d.ftLastWriteTime); }
+            else if (k == 6) { WIN32_FIND_DATAA d; HANDLE h = FindFirstFileA(name, &d); ok = h != INVALID_HANDLE_VALUE; t = ft64(d.ftLastWriteTime); FindClose(h); }
+            else { ULONGLONG basic[5] = { 0 }; void *iosb[2]; ok = !qif(f, iosb, basic, sizeof basic, 4 /* FileBasicInformation */); t = basic[3] > basic[2] ? basic[3] : basic[2]; }
+            t1 = c_st();
+        }
+        CHECK(ok, "%s: %lu", kind[k], GetLastError());
+        if (k != 3 && t < t0) before[k]++;   /* (a rename leaves these times) */
+        if (t > t1) { after[k]++; if (t - t1 > most[k]) most[k] = t - t1; }
+        if (f) CloseHandle(f);
+        if (k == 2) RemoveDirectoryA(name); else DeleteFileA(k == 3 ? name2 : name);
+    }
+    for (int k = 0; k < KINDS; k++)
+        CHECK(!before[k] && !after[k], "%s: of 60 %d were older than the system time read before, %d newer than the one read after, by at most %.3f ms", kind[k], before[k], after[k], (double)most[k] / 10000);
     /* and the system time is no older than Windows', whose steps are at most 2 ms (10: the PC is busy) */
     int stale = 0;
     for (int i = 0; i < 50; i++) { ULONGLONG p = c_st_precise(), s = c_st(); if (s + 100000 < p) stale++; Sleep(1); }
     CHECK(stale <= 5, "the system time was more than 10 ms old in %d of 50 reads", stale);
 }
 
+/* ---- timers: 50 absolute times each; the system time read afterwards is not before them */
+typedef LONG (NTAPI *nt_wait)(HANDLE, BOOLEAN, const LONGLONG *);
+static HANDLE never, port;   /* never signalled, always empty */
+static SRWLOCK srw = SRWLOCK_INIT; static CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+static void *nt(const char *name) { return (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), name); }
+struct pool_done { ULONGLONG at; HANDLE done; };
+static void CALLBACK pool_timer(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_TIMER t) { struct pool_done *c = ctx; (void)i; (void)t; c->at = c_st(); SetEvent(c->done); }
+static void CALLBACK pool_wait(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { struct pool_done *c = ctx; (void)i; (void)w; (void)r; c->at = c_st(); SetEvent(c->done); }
+static ULONGLONG w_waitable(LONGLONG due) { static HANDLE t; if (!t) t = CreateWaitableTimerA(NULL, FALSE, NULL); SetWaitableTimer(t, (LARGE_INTEGER *)&due, 0, NULL, NULL, FALSE); WaitForSingleObject(t, INFINITE); return c_st(); }
+static VOID CALLBACK timer_apc(void *ctx, DWORD low, DWORD high)
+{
+    ULONGLONG at = low | (ULONGLONG)high << 32, now = c_st();
+    CHECK(at <= now, "the timer's APC was told a time %.3f ms after the system time", (double)(at - now) / 10000);
+    *(ULONGLONG *)ctx = at;
+}
+static ULONGLONG w_apc(LONGLONG due)
+{
+    static HANDLE t; ULONGLONG at = 0;
+    if (!t) t = CreateWaitableTimerA(NULL, FALSE, NULL);
+    SetWaitableTimer(t, (LARGE_INTEGER *)&due, 0, timer_apc, &at, FALSE); while (!at) SleepEx(INFINITE, TRUE); return at;
+}
+static ULONGLONG w_highres(LONGLONG due) { static HANDLE t; if (!t) t = CreateWaitableTimerExW(NULL, NULL, 2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS); SetWaitableTimer(t, (LARGE_INTEGER *)&due, 0, NULL, NULL, FALSE); WaitForSingleObject(t, INFINITE); return c_st(); }
+static ULONGLONG w_nttimer(LONGLONG due)
+{
+    static HANDLE t; LONG (NTAPI *set)(HANDLE, LONGLONG *, void *, void *, BOOLEAN, LONG, BOOLEAN *) = nt("NtSetTimer");
+    if (!t) t = CreateWaitableTimerA(NULL, TRUE, NULL);
+    set(t, &due, NULL, NULL, FALSE, 0, NULL); WaitForSingleObject(t, INFINITE); return c_st();
+}
+static ULONGLONG w_pooltimer(LONGLONG due)
+{
+    static struct pool_done c; static PTP_TIMER t;
+    if (!t) { c.done = CreateEventA(NULL, FALSE, FALSE, NULL); t = CreateThreadpoolTimer(pool_timer, &c, NULL); }
+    FILETIME f = { (DWORD)due, (DWORD)(due >> 32) }; SetThreadpoolTimer(t, &f, 0, 0); WaitForSingleObject(c.done, INFINITE); return c.at;
+}
+static ULONGLONG w_poolwait(LONGLONG due)
+{
+    static struct pool_done c; static PTP_WAIT w;
+    if (!w) { c.done = CreateEventA(NULL, FALSE, FALSE, NULL); w = CreateThreadpoolWait(pool_wait, &c, NULL); }
+    FILETIME f = { (DWORD)due, (DWORD)(due >> 32) }; SetThreadpoolWait(w, never, &f); WaitForSingleObject(c.done, INFINITE); return c.at;
+}
+static ULONGLONG w_single(LONGLONG due) { ((nt_wait)nt("NtWaitForSingleObject"))(never, FALSE, &due); return c_st(); }
+static ULONGLONG w_multiple(LONGLONG due) { HANDLE h[2] = { never, never }; ((LONG (NTAPI *)(ULONG, HANDLE *, ULONG, BOOLEAN, LONGLONG *))nt("NtWaitForMultipleObjects"))(2, h, 1, FALSE, &due); return c_st(); }
+static ULONGLONG w_delay(LONGLONG due) { ((LONG (NTAPI *)(BOOLEAN, LONGLONG *))nt("NtDelayExecution"))(FALSE, &due); return c_st(); }
+static ULONGLONG w_condition(LONGLONG due) { AcquireSRWLockExclusive(&srw); ((LONG (NTAPI *)(void *, void *, LONGLONG *, ULONG))nt("RtlSleepConditionVariableSRW"))(&cv, &srw, &due, 0); ReleaseSRWLockExclusive(&srw); return c_st(); }
+static ULONGLONG w_address(LONGLONG due) { static LONG a; LONG same = 0; ((LONG (NTAPI *)(void *, void *, SIZE_T, LONGLONG *))nt("RtlWaitOnAddress"))(&a, &same, sizeof a, &due); return c_st(); }
+static ULONGLONG w_port(LONGLONG due) { void *key, *ctx, *iosb[2]; ((LONG (NTAPI *)(HANDLE, void **, void **, void *, LONGLONG *))nt("NtRemoveIoCompletion"))(port, &key, &ctx, iosb, &due); return c_st(); }
+static ULONGLONG w_signal(LONGLONG due) { static HANDLE e; if (!e) e = CreateEventA(NULL, TRUE, FALSE, NULL); ((LONG (NTAPI *)(HANDLE, HANDLE, BOOLEAN, LONGLONG *))nt("NtSignalAndWaitForSingleObject"))(e, never, FALSE, &due); return c_st(); }
+static ULONGLONG w_alert(LONGLONG due) { static LONG a; ((LONG (NTAPI *)(void *, LONGLONG *))nt("NtWaitForAlertByThreadId"))(&a, &due); return c_st(); }
+static ULONGLONG w_keyed(LONGLONG due) { static LONG a[2]; ((LONG (NTAPI *)(HANDLE, void *, BOOLEAN, LONGLONG *))nt("NtWaitForKeyedEvent"))(NULL, &a[0], FALSE, &due); return c_st(); }
+static ULONGLONG w_alpc(LONGLONG due)
+{
+    static HANDLE h; static BYTE msg[512]; SIZE_T size = sizeof msg;
+    if (!h) {
+        struct { ULONG size; HANDLE root; void *name; ULONG flags; void *sd, *qos; } oa = { sizeof oa };
+        ((LONG (NTAPI *)(HANDLE *, void *, void *))nt("NtAlpcCreatePort"))(&h, &oa, NULL);
+    }
+    LONG st = ((LONG (NTAPI *)(HANDLE, ULONG, void *, void *, void *, SIZE_T *, void *, LONGLONG *))nt("NtAlpcSendWaitReceivePort"))(h, 0, NULL, NULL, msg, &size, NULL, &due);
+    CHECK(st == 0x102, "NtAlpcSendWaitReceivePort(%p): %08lx", h, st);
+    return c_st();
+}
+static struct { const char *name; ULONGLONG (*wait)(LONGLONG); int early; ULONGLONG worst; } waits[] = {
+    { "SetWaitableTimer", w_waitable }, { "SetWaitableTimer's APC", w_apc }, { "a high-resolution timer", w_highres }, { "NtSetTimer", w_nttimer }, { "SetThreadpoolTimer", w_pooltimer },
+    { "SetThreadpoolWait", w_poolwait }, { "NtWaitForSingleObject", w_single }, { "NtWaitForMultipleObjects", w_multiple }, { "NtDelayExecution", w_delay },
+    { "RtlSleepConditionVariableSRW", w_condition }, { "RtlWaitOnAddress", w_address }, { "NtRemoveIoCompletion", w_port },
+    { "NtSignalAndWaitForSingleObject", w_signal }, { "NtWaitForAlertByThreadId", w_alert }, { "NtWaitForKeyedEvent", w_keyed },
+    { "NtAlpcSendWaitReceivePort", w_alpc },
+};
+enum { WAITS = sizeof waits / sizeof *waits };
+static void test_timers(void)   /* one kind after the other: what one does for the page must not hide another */
+{
+    never = CreateEventA(NULL, TRUE, FALSE, NULL); port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    for (int k = 0; k < WAITS; k++) {
+        for (int i = 0; i < 50; i++) {   /* from "over already on the exact clock" to 2 ms ahead, at every place of a tick */
+            ULONGLONG due = c_st() + 1000 + i * 1777 % 20000, now = waits[k].wait((LONGLONG)due);
+            if (now < due) { waits[k].early++; if (due - now > waits[k].worst) waits[k].worst = due - now; }
+        }
+        CHECK(!waits[k].early, "%s: the system time was before the absolute time %d times of 50, by at most %.3f ms", waits[k].name, waits[k].early, (double)waits[k].worst / 10000);
+    }
+    CloseHandle(never); CloseHandle(port);
+}
+
 /* ---- crt: around the end of a second */
 static __int64 (__cdecl *crt_t64[2])(__int64 *);
 static __int32 (__cdecl *crt_t32[2])(__int32 *);
-static volatile LONG crt_behind[2], crt_wrong[2];
+static void (__cdecl *crt_ftime[2])(void *);
+static volatile LONG crt_behind[2], crt_wrong[2], crt_ahead[2], crt_ftime_wrong[2];
 static ULONGLONG crt_end;
 static DWORD WINAPI crt_thread(void *arg)
 {
@@ -164,6 +319,11 @@ static DWORD WINAPI crt_thread(void *arg)
         __int64 t = n & 2 ? crt_t64[k](NULL) : crt_t32[k](NULL), after = (__int64)(c_st_precise() / 10000000) - 11644473600LL;
         if (t < exact) InterlockedIncrement(&crt_behind[k]);
         if (t < page || t > after) InterlockedIncrement(&crt_wrong[k]);
+        t = n & 2 ? crt_t64[k](NULL) : crt_t32[k](NULL); page = (__int64)(c_st() / 10000000) - 11644473600LL;
+        if (t > page) InterlockedIncrement(&crt_ahead[k]);
+        struct { __int64 sec; WORD ms, zone, dst; } f = { 0 };   /* _ftime64 in ms */
+        __int64 lo = (__int64)((k ? c_st() : c_st_precise()) / 10000) - 11644473600000LL; crt_ftime[k](&f); __int64 hi = (__int64)((k ? c_st() : c_st_precise()) / 10000) - 11644473600000LL;
+        if (f.sec * 1000 + f.ms < lo || f.sec * 1000 + f.ms > hi) InterlockedIncrement(&crt_ftime_wrong[k]);
     }
     return 0;
 }
@@ -174,18 +334,25 @@ static void test_crt(void)
     for (int k = 0; k < 2; k++) {
         HMODULE m = LoadLibraryA(dll[k]);
         crt_t64[k] = (void *)GetProcAddress(m, "_time64"); crt_t32[k] = (void *)GetProcAddress(m, "_time32");
-        CHECK(crt_t64[k] && crt_t32[k], "%s", dll[k]);
-        if (!crt_t64[k] || !crt_t32[k]) return;
+        crt_ftime[k] = (void *)GetProcAddress(m, "_ftime64");
+        CHECK(crt_t64[k] && crt_t32[k] && crt_ftime[k], "%s", dll[k]);
+        if (!crt_t64[k] || !crt_t32[k] || !crt_ftime[k]) return;
     }
-    DWORD ms = (DWORD)(c_st_precise() / 10000 % 1000);
-    if (ms < 985) Sleep(985 - ms);
-    crt_end = (c_st_precise() / 10000000 + 1) * 10000000 + 100000;   /* to 10 ms into the next second */
-    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, crt_thread, NULL, 0, NULL);
-    WaitForMultipleObjects(3, t, TRUE, INFINITE);
-    for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    /* the system time is behind the exact one for less than 2 ms: on a busy PC no thread may run just then (seen: once in 9).
+     * So up to three changes of the second; a time() on the exact clock is behind at none of them */
+    for (int again = 0; again < 3 && !(crt_behind[0] && crt_behind[1]); again++) {
+        DWORD ms = (DWORD)(c_st_precise() / 10000 % 1000);
+        Sleep(ms < 985 ? 985 - ms : 1985 - ms);
+        crt_end = (c_st_precise() / 10000000 + 1) * 10000000 + 100000;   /* to 10 ms into the next second */
+        for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, crt_thread, NULL, 0, NULL);
+        WaitForMultipleObjects(3, t, TRUE, INFINITE);
+        for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    }
     for (int k = 0; k < 2; k++) {
         CHECK(!crt_wrong[k], "%s: time() was %ld times behind the system time read before it or ahead of the exact time read after it", dll[k], crt_wrong[k]);
         CHECK(crt_behind[k], "%s: time() was in the new second as soon as the exact clock", dll[k]);
+        CHECK(!crt_ahead[k], "%s: time() was %ld times a second ahead of the system time read after it", dll[k], crt_ahead[k]);
+        CHECK(!crt_ftime_wrong[k], "%s: _ftime64 was %ld times not between two readings of %s", dll[k], crt_ftime_wrong[k], k ? "the system time" : "the exact clock");
     }
 }
 
@@ -269,13 +436,38 @@ static void test_memory(void)
     CHECK(b.PageFaultCount > a.PageFaultCount, "page faults %lu, %lu", a.PageFaultCount, b.PageFaultCount);
     for (int i = 0; i < 3; i++)
         CHECK(GlobalMemoryStatusEx(&s) && s.ullTotalPhys > s.ullAvailPhys && s.ullAvailPhys && s.ullTotalPageFile >= s.ullAvailPageFile && s.ullTotalPageFile >= s.ullTotalPhys, "GlobalMemoryStatusEx: %llu of %llu, %llu of %llu", s.ullAvailPhys, s.ullTotalPhys, s.ullAvailPageFile, s.ullTotalPageFile);
+    /* committed is enough, reserved is not; a section is no private memory and does not move the peak, whatever is mapped */
+    LONG (NTAPI *qip)(HANDLE, int, void *, ULONG, ULONG *) = nt("NtQueryInformationProcess");
+    struct { SIZE_T peak_vm, vm; ULONG faults; SIZE_T peak_ws, ws, quota[4], pagefile, peak_pagefile, priv; } vm = { 0 };
+    PROCESS_MEMORY_COUNTERS_EX r = { sizeof r }, m = r, x = r, y = r;
+    p = VirtualAlloc(NULL, N, MEM_RESERVE, PAGE_READWRITE); info(GetCurrentProcess(), (void *)&r, sizeof r);
+    VirtualAlloc(p, N, MEM_COMMIT, PAGE_READWRITE); info(GetCurrentProcess(), (void *)&m, sizeof m);
+    LONG st = qip(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof vm, NULL);
+    VirtualFree(p, 0, MEM_RELEASE);
+    CHECK(r.PrivateUsage <= c.PrivateUsage + (4 << 20), "PrivateUsage with 64 MB reserved: %llu, before %llu", (ULONGLONG)r.PrivateUsage, (ULONGLONG)c.PrivateUsage);
+    GREW(r, m, PrivateUsage); GREW(r, m, PagefileUsage);
+    CHECK(!st && vm.priv == vm.pagefile && vm.priv + (4 << 20) >= m.PrivateUsage && vm.priv <= m.PrivateUsage + (4 << 20) && vm.peak_pagefile >= m.PeakPagefileUsage,
+        "NtQueryInformationProcess %08lx: private %llu, page file %llu, peak %llu; GetProcessMemoryInfo: %llu, %llu", st, (ULONGLONG)vm.priv, (ULONGLONG)vm.pagefile, (ULONGLONG)vm.peak_pagefile, (ULONGLONG)m.PrivateUsage, (ULONGLONG)m.PeakPagefileUsage);
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)N, NULL);
+    p = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(p != NULL, "MapViewOfFile: %lu", GetLastError());
+    if (!p) return;
+    for (SIZE_T i = 0; i < N; i += 4096) p[i] = 1;
+    info(GetCurrentProcess(), (void *)&x, sizeof x);
+    CHECK(gpi(GetCurrentProcess(), 2, &app, sizeof app) && app.total >= app.priv + least && app.priv <= c.PrivateUsage + (8 << 20), "ProcessAppMemoryInfo with a section: private %llu, total %llu", app.priv, app.total);
+    UnmapViewOfFile(p); CloseHandle(sec);
+    info(GetCurrentProcess(), (void *)&y, sizeof y);
+    GREW(c, x, WorkingSetSize);
+    CHECK(x.PrivateUsage <= c.PrivateUsage + (8 << 20), "PrivateUsage with a touched section: %llu, before %llu", (ULONGLONG)x.PrivateUsage, (ULONGLONG)c.PrivateUsage);
+    CHECK(c.PeakPagefileUsage >= b.PeakPagefileUsage && x.PeakPagefileUsage >= c.PeakPagefileUsage && y.PeakPagefileUsage >= x.PeakPagefileUsage && y.PeakPagefileUsage <= b.PagefileUsage + (16 << 20),
+        "PeakPagefileUsage: %llu, %llu, with a touched section %llu, without it %llu", (ULONGLONG)b.PeakPagefileUsage, (ULONGLONG)c.PeakPagefileUsage, (ULONGLONG)x.PeakPagefileUsage, (ULONGLONG)y.PeakPagefileUsage);
     CloseHandle(self);
 }
 
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } part[] = {
-        { "order", test_order }, { "files", test_files }, { "crt", test_crt }, { "calendar", test_calendar }, { "memory", test_memory },
+        { "order", test_order }, { "files", test_files }, { "timers", test_timers }, { "crt", test_crt }, { "calendar", test_calendar }, { "memory", test_memory },
     };
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     NtQpc = (nt_qpc)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryPerformanceCounter");
@@ -284,6 +476,7 @@ int main(int argc, char **argv)
     st_precise = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetSystemTimePreciseAsFileTime");
     time_get_time = (void *)GetProcAddress(LoadLibraryA("winmm.dll"), "timeGetTime");
     if (!NtQpc || !it_api || !it_precise || !uit_precise || !st_precise || !time_get_time) { printf("FAIL: a clock is missing\n"); return 1; }
+    if (argc > 2 && !strcmp(argv[1], "tsc")) { test_tsc(argv[2]); if (fails) return 1; printf("CLOCKS 1440 TSC OK\n"); return 0; }
     if (argc > 3 && !strcmp(argv[1], "zone")) { if (zone(argv[2], atoi(argv[3]))) return 1; printf("CLOCKS 1440 ZONE OK\n"); return 0; }
     int ran = 0;
     for (int i = 0; i < (int)(sizeof part / sizeof *part); i++) if (argc < 2 || !strcmp(argv[1], part[i].name)) { part[i].run(); ran++; }

@@ -28,21 +28,23 @@ static inline uint32_t tt_due_ms(uint64_t d, uint32_t cap)
 /* a host wait's absolute CLOCK_MONOTONIC deadline must fit its timespec (32-bit time_t on i386): timer threads
  * sleep at most this long at a time and look again, a far-future deadline costs one wake-up a day */
 static const int64_t TT_DUE_MAX_SLEEP_NS = 86400LL * 1000000000;
-/* sync.cpp: the wall clock timers convert absolute due times with (FILETIME; the test hook can skew it), and the
- * clock-set watcher: fn runs on a native thread after every wall-clock set */
-uint64_t tt_timer_ft_now(void);
+/* sync.cpp: 100 ns until a timer's due time (0: now; an absolute one: until the program reads that SystemTime, which the test
+ * hook can skew), and the clock-set watcher: fn runs on a native thread after every wall-clock set */
+uint64_t tt_timer_left_100ns(int64_t due);
 void tt_clock_watch(void (*fn)(void));
 /* changes with every clock set, before the handlers run: read it before converting an absolute due time and again
  * once the result is where the handler looks (under its lock); changed: convert again */
 uint32_t tt_clock_set_seq(void);
+/* kuser.cpp: absolute due times and the SystemTime the program reads: 100 ns until that time is at ft (0: it is); the end of a
+ * wait with the absolute timeout ft, a few ms at most */
+WINAPI uint64_t tt_kuser_until_100ns(uint64_t ft);
+WINAPI void tt_kuser_reach(int64_t ft);
 /* an ntdll timeout (NULL: INFINITE) in ms for a wait that takes one, at most INFINITE - 1. The wall clock is read for
  * absolute ones only. Limits (audit2 L3): an absolute timeout is converted once, so it neither follows a clock set
  * nor lasts beyond ~49.7 days */
 static inline uint32_t tt_nt_timeout_val_ms(int64_t v)
 {
-    uint64_t ft = 0;
-    if (v > 0) ft = tt_now_ft100();
-    return tt_due_ms(tt_due_100ns(v, ft), 0xFFFFFFFEu);   /* (bug, audit2 9.14: -INT64_MIN overflowed) */
+    return tt_due_ms(v > 0 ? tt_kuser_until_100ns((uint64_t)v) : tt_due_100ns(v, 0), 0xFFFFFFFEu);   /* (bug, audit2 9.14: -INT64_MIN overflowed) */
 }
 static inline uint32_t tt_nt_timeout_ms(const int64_t *t)
 {

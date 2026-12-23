@@ -875,6 +875,11 @@ void *timer_main(void *)
         int64_t now = mono_ns();
         while (timers && !timers->empty() && (*timers)[0]->due_ns <= now) {
             timer_entry *t = (*timers)[0];
+            if (uint64_t left = t->due_ft ? tt_timer_left_100ns(t->due_ft) : 0) {   /* the program does not read that time yet: the next tick */
+                t->due_ns = tt_due_mono_ns(left, mono_ns());
+                theap_sift_down(*timers, 0);
+                continue;
+            }
             /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
             __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
             fire.push_back(t->owner);
@@ -925,7 +930,7 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
     t->due_ns = due_ns; t->period_ms = period; t->armed = true; t->is_set = true; t->due_ft = due_ft;
     /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
      * conversion and here) */
-    if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, tt_timer_ft_now()), mono_ns());
+    if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_timer_left_100ns(t->due_ft), mono_ns());
     if (t->heap_idx >= 0) theap_update(*timers, t);
     else theap_push(*timers, t);
     bool wake = (*timers)[0]->due_ns < old_root;
@@ -950,12 +955,12 @@ void timer_forget(timer_entry *t)
 void timer_clock_set(void)
 {
     pthread_mutex_lock(&t_lock);
-    int64_t now = mono_ns(); uint64_t ft = tt_timer_ft_now();
+    int64_t now = mono_ns();
     bool any = false;
     if (timers && !timers->empty()) {
         for (timer_entry *t : *timers) {
             if (t->due_ft) {
-                t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, ft), now);
+                t->due_ns = tt_due_mono_ns(tt_timer_left_100ns(t->due_ft), now);
                 any = true;
             }
         }
@@ -976,15 +981,15 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
 {
     int64_t v;
     memcpy(&v, ft, sizeof v);   /* a caller's FILETIME: 4-byte aligned only */
-    uint64_t now_ft = v > 0 ? tt_timer_ft_now() : 0;   /* (relative: no wall clock read) */
+    uint64_t left = tt_timer_left_100ns(v);
     if (abs_ft) {
-        *abs_ft = v > (int64_t)now_ft ? v : 0;
+        *abs_ft = v > 0 && left ? v : 0;
         if (*abs_ft && !__atomic_load_n(&timer_watching, __ATOMIC_ACQUIRE)) {
             tt_clock_watch(timer_clock_set);
             __atomic_store_n(&timer_watching, true, __ATOMIC_RELEASE);
         }
     }
-    return tt_due_mono_ns(tt_due_100ns(v, now_ft), mono_ns());
+    return tt_due_mono_ns(left, mono_ns());
 }
 
 /* ---- waits ----
@@ -995,7 +1000,7 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
  * wake it; nothing waits for the waiter. An arm waits on its own duplicate of the handle (Windows references the
  * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
 struct waiter;
-struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX;   /* wq_lock */
+struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX, due_ft = 0;   /* wq_lock; due_ft: an absolute timeout */
                     uint64_t id = 0; waiter *wt = nullptr; int arming = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
                     bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF;   /* registered waits: re-armed by the waiter */
                     bool in_waiter = false; };   /* WT_EXECUTEINWAITTHREAD: the waiter runs it, its waits' callbacks one by one */
@@ -1031,6 +1036,7 @@ void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector
     __atomic_fetch_add(&w->owner.state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     out.push_back({ w, result });
     memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--;
+    w->due_ft = 0;
     if (w->repeat) {
         w->deadline = w->repeat_ms == 0xFFFFFFFF ? INT64_MAX : now + (int64_t)w->repeat_ms * 1000000;
         t->ents[t->n++] = w;
@@ -1155,7 +1161,13 @@ DWORD WINAPI waiter_main(void *arg)
             else { pthread_mutex_unlock(&wq_lock); usleep(1000); pthread_mutex_lock(&wq_lock); }   /* no spin */
         } else no_progress = 0;
         uint64_t due[WAITER_MAX]; int nd = 0;   /* timeouts (by id: a fired registered wait moves to the end) */
-        for (int i = 0; i < t->n; i++) if (t->ents[i]->deadline <= now) due[nd++] = t->ents[i]->id;
+        for (int i = 0; i < t->n; i++) {
+            wait_state *w = t->ents[i];
+            if (w->deadline > now) continue;
+            uint64_t left = w->due_ft ? tt_kuser_until_100ns((uint64_t)w->due_ft) : 0;   /* (as tt_kuser_reach) */
+            if (left && left <= 100000) w->deadline = tt_due_mono_ns(left, now);
+            else due[nd++] = w->id;
+        }
         for (int d = 0; d < nd; d++) for (int i = 0; i < t->n; i++) if (t->ents[i]->id == due[d]) {
             wait_state *w = t->ents[i];
             DWORD res = WAIT_TIMEOUT;
@@ -1187,7 +1199,7 @@ DWORD WINAPI waiter_main(void *arg)
 }
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
-bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE)
+bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0)
 {
     keep_last_error kle;
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
@@ -1259,7 +1271,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             waiter_remove_locked(w);
         }
     }
-    w->handle = h; w->deadline = deadline; w->kind = kind; w->id = ++wait_seq; w->wt = t;
+    w->handle = h; w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;
     t->ents[t->n++] = w;
     se(t->wake);
     pthread_mutex_unlock(&wq_lock);
@@ -1599,7 +1611,9 @@ static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
 {
     keep_last_error kle;
     if (!h) return wait_set(w, false);
-    int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
+    int64_t due = 0;
+    if (timeout) memcpy(&due, timeout, sizeof due);
+    int64_t deadline = timeout ? due_from_filetime(&due) : INT64_MAX;
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
     if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
@@ -1611,7 +1625,7 @@ static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
         case TT_OBJ_TIMER: if (!tt_tms(o.get())->manual) kind = GB_TIMER; break;
         }
     }
-    return wait_set(w, true, dup, deadline, kind);
+    return wait_set(w, true, dup, deadline, kind, due > 0 ? due : 0);
 }
 static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
 {
