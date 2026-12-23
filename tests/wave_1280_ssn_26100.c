@@ -206,7 +206,7 @@ int main(void)
             fn_luid_t  raw_luid  = (fn_luid_t)emit_raw_stub(rwx, 1, s_luid, 1);
             fn_gnp_t   raw_gnp   = (fn_gnp_t)emit_raw_stub(rwx, 2, s_gnp, 5);
             fn_wke_t   raw_wke   = (fn_wke_t)emit_raw_stub(rwx, 3, s_wke, 4);
-            fn_zero_t  raw_oor   = (fn_zero_t)emit_raw_stub(rwx, 4, 0x01e9, 0);
+            fn_zero_t  raw_oor   = (fn_zero_t)emit_raw_stub(rwx, 4, sizeof(void *) == 8 ? 0x01e9 : 0x01fd, 0);
 
             CHECK(raw_close((HANDLE)(ULONG_PTR)0x7FFFFFF0) == ST_INVALID_HANDLE,
                   "raw NtClose(bad) -> STATUS_INVALID_HANDLE");
@@ -225,8 +225,10 @@ int main(void)
             CHECK(raw_wke((HANDLE)(INT_PTR)-1, NULL, FALSE, (LARGE_INTEGER *)(ULONG_PTR)0x100) == ST_ACCESS_VIOLATION,
                   "raw NtWaitForKeyedEvent (0x01e5, bad timeout) -> STATUS_ACCESS_VIOLATION");
 
-            CHECK(raw_oor() == ST_INVALID_SYSTEM_SERVICE,
-                  "raw out-of-range SSN 0x01e9 -> STATUS_INVALID_SYSTEM_SERVICE");
+            /* 32-bit: 0x01e9..0x01fc are the NtWow64 calls; WOW64 answers STATUS_ACCESS_VIOLATION past them
+             * (tests/win_oracle/q1440: "q1440.ssn.gate.1FD OK 0xC0000005") */
+            CHECK(raw_oor() == (sizeof(void *) == 8 ? ST_INVALID_SYSTEM_SERVICE : ST_ACCESS_VIOLATION),
+                  "raw SSN past the last one");
 
             VirtualFree(rwx, 0, MEM_RELEASE);
         }

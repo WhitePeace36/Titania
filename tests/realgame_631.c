@@ -338,11 +338,14 @@ static void test_uxtheme_darkmode(void)
     typedef BOOL (WINAPI *admw_t)(HWND, BOOL);
     typedef int (WINAPI *spam_t)(int);
     void *o133 = (void *)GetProcAddress(ux, (LPCSTR)133);
-    void *n133 = (void *)GetProcAddress(ux, "AllowDarkModeForWindow");
     void *o135 = (void *)GetProcAddress(ux, (LPCSTR)135);
-    void *n135 = (void *)GetProcAddress(ux, "SetPreferredAppMode");
-    CHECK(o133 != NULL && o133 == n133);
-    CHECK(o135 != NULL && o135 == n135);
+    CHECK(o133 != NULL && o135 != NULL && o133 != o135);
+    /* Windows 11 10.0.26100 exports them without a name ("uxtheme.dll 133 - -", "uxtheme.dll 135 - -" in
+     * tests/win_oracle/q1440 q1440_exports_x64.tsv and _x86.tsv) */
+    SetLastError(0);
+    CHECK(GetProcAddress(ux, "AllowDarkModeForWindow") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
+    SetLastError(0);
+    CHECK(GetProcAddress(ux, "SetPreferredAppMode") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
 
     if (o133) {
         admw_t pAdmw = (admw_t)o133;

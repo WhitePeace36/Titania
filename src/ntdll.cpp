@@ -10159,6 +10159,10 @@ static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlAreLongPathsEnab
     return (peb && tt_peek_u8(peb + PEB_BitField, &v)) ? (BOOLEAN)((v >> 7) & 1u) : FALSE;
 }
 
+#if !TT_64
+TT_EXPORTS("ntdll", ntdll_wow64_nt, { "NtWow64CsrGetProcessId", (void *)tt_CsrGetProcessId },
+    { "NtWow64IsProcessorFeaturePresent", (void *)tt_RtlIsProcessorFeaturePresent })
+#endif
 TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(CsrGetProcessId), TT_X(RtlAreLongPathsEnabled),
     TT_X(RtlWow64GetProcessMachines), TT_X(NtRaiseHardError), { "ZwRaiseHardError", (void *)tt_NtRaiseHardError },

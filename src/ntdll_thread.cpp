@@ -1182,6 +1182,10 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
 }
 static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
 
+#if !TT_64
+TT_EXPORTS("ntdll", ntdll_wow64_cpu, { "NtWow64GetCurrentProcessorNumber", (void *)tt_NtGetCurrentProcessorNumber },
+    { "NtWow64GetCurrentProcessorNumberEx", (void *)tt_NtGetCurrentProcessorNumberEx })
+#endif
 TT_EXPORTS("ntdll", ntdll_thread,
     TT_X(NtCreateThreadEx), TT_X(RtlCreateUserThread), TT_X(NtOpenThread), TT_X(NtSuspendThread), TT_X(NtResumeThread), TT_X(NtAlertResumeThread),
     TT_X(NtGetNextThread), TT_X(NtGetNextProcess), TT_X(NtTerminateThread),

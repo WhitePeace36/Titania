@@ -310,7 +310,7 @@ int main(void)
 {
     HMODULE dbg = LoadLibraryA("dbghelp.dll");
     if (dbg) {
-        pMapFileAndCheckSumW = (MapFileAndCheckSumW_t)(void *)GetProcAddress(dbg, "MapFileAndCheckSumW");
+        pMapFileAndCheckSumW = (MapFileAndCheckSumW_t)(void *)GetProcAddress(LoadLibraryA("imagehlp.dll"), "MapFileAndCheckSumW");   /* dbghelp.dll has none */
         pImageNtHeader       = (ImageNtHeader_t)(void *)GetProcAddress(dbg, "ImageNtHeader");
     }
     HMODULE ver = LoadLibraryA("version.dll");

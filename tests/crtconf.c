@@ -34,6 +34,15 @@ static void *crt(const char *n)
     if (!p) { printf("FAIL missing msvcrt!%s\n", n); fails++; }
     return p;
 }
+/* type_info's vtable: Windows 11 10.0.26100's msvcrt.dll does not export it (no such row in tests/win_oracle/q1440
+ * q1440_exports_*.tsv), but the type_info of one of its exceptions points at it */
+static const void *type_info_vt(void)
+{
+    void *exc[3] = { crt("??_7exception@@6B@") };
+    void **(__cdecl *rtti)(void *) = (void **(__cdecl *)(void *))crt("__RTtypeid");
+    void **ti = rtti && exc[0] ? rtti(exc) : NULL;
+    return ti ? *ti : NULL;
+}
 /* msvcrt.dll exports no _set_invalid_parameter_handler (Win11); Titania's msvcrt reports to ucrtbase's handler */
 static void *set_ip_fn(void) { return (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "_set_invalid_parameter_handler"); }
 
@@ -61,7 +70,7 @@ static void test_exports(void)
         const char *(__cdecl *name_fn)(void *, void *) = (const char *(__cdecl *)(void *, void *))GetProcAddress(vc, "__std_type_info_name");
         void (__cdecl *destroy)(void *) = (void (__cdecl *)(void *))GetProcAddress(vc, "__std_type_info_destroy_list");
         void (*dtor)(void *) = (void (*)(void *))crt("??1type_info@@UEAA@XZ");
-        ti.vt = crt("??_7type_info@@6B@");
+        ti.vt = type_info_vt();
         CHECK(name_fn && destroy && dtor && ti.vt);
         if (name_fn && destroy && dtor) {
             const char *n = name_fn(&ti.name, &list);
@@ -1325,7 +1334,7 @@ static void test_crtdll_data(void)
 static void test_type_info_rtti(void)
 {
     void *(__cdecl *rtti)(void *) = (void *)crt("__RTtypeid");
-    void **vt = (void **)crt("??_7type_info@@6B@");
+    void **vt = (void **)type_info_vt();
     struct { void *vt, *name; char mangled[16]; } ti = { vt, NULL, ".?AVx587@@" };
     if (!rtti || !vt) { CHECK(!"__RTtypeid"); return; }
     char *r = rtti(&ti);

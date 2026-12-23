@@ -1,4 +1,6 @@
-/* Builtin export lookup after the process start fix (src/syscall.cpp unnamed_register no longer searches for names it
+/* Builtin export lookup: a program finds what the DLL's export directory has and nothing else, as on Windows. Its
+ * expectations are rows of tests/win_oracle/q1440 (q1440_exports_x64/x86.tsv, sweep111/114 of Windows 11 10.0.26100).
+ * Also the process start fix (src/syscall.cpp unnamed_register no longer searches for names it
  * knows, src/loader_builtin.cpp compares names before groups): which function a name gives must not change.
  * `titania --check-exports` checks the order between export tables; this checks what a program sees. */
 #define WIN32_LEAN_AND_MEAN
@@ -22,6 +24,24 @@ static FARPROC gpa(const char *dll, const char *name)
     return m ? GetProcAddress(m, name) : NULL;
 }
 #define ORD(n) ((const char *)(uintptr_t)(n))
+
+/* is there such a name (or, with name NULL, any name for function number ord) in the export directory? */
+static BOOL in_names(HMODULE m, const char *name, const WORD *ord)
+{
+    BYTE *b = (BYTE *)m;
+    if (!b) return FALSE;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)
+        if (name ? !strcmp((const char *)(b + ((DWORD *)(b + ed->AddressOfNames))[i]), name)
+                 : ((WORD *)(b + ed->AddressOfNameOrdinals))[i] + ed->Base == *ord) return TRUE;
+    return FALSE;
+}
+static void check_unnamed(const char *dll, WORD ord)
+{
+    CHECK(gpa(dll, ORD(ord)) != NULL, "%s #%u", dll, ord);
+    CHECK(!in_names(GetModuleHandleA(dll), NULL, &ord), "%s #%u has a name", dll, ord);
+}
 
 /* every Nt system call has its Zw name at the same address, in the export directory and through GetProcAddress */
 static void test_nt_zw(void)
@@ -70,9 +90,83 @@ static void test_order_and_forwarders(void)
     /* exported by number only */
     CHECK(gpa("uxtheme.dll", ORD(135)) != NULL && gpa("uxtheme.dll", ORD(135)) != gpa("uxtheme.dll", ORD(133)), "uxtheme #135");
     CHECK(gpa("version.dll", ORD(135)) == NULL, "version #135");
-    CHECK(gpa("uxtheme.dll", "SetPreferredAppMode") == NULL, "uxtheme #135 has a name");
-    CHECK(gpa("xinput1_4.dll", ORD(100)) != NULL, "xinput1_4 #100");
-    CHECK(gpa("xinput1_4.dll", "XInputGetStateEx") == NULL, "xinput1_4 #100 has a name");
+    static const WORD ux[] = { 1, 104, 132, 133, 135, 136, 137, 138, 139 }, xi[] = { 100, 101, 102, 103, 104, 108, 109 };
+    for (size_t i = 0; i < sizeof ux / sizeof *ux; i++) check_unnamed("uxtheme.dll", ux[i]);
+    for (size_t i = 0; i < sizeof xi / sizeof *xi; i++) check_unnamed("xinput1_4.dll", xi[i]);
+    CHECK(gpa("uxtheme.dll", ORD(134)) != NULL && gpa("uxtheme.dll", ORD(134)) == gpa("uxtheme.dll", "EndPanningFeedback"), "uxtheme #134");
+}
+
+/* Windows exports these, Titania has them from another builtin DLL: the export directory must name them all the same */
+static void test_in_directory(void)
+{
+    static const struct { const char *dll, *name; } in[] = {
+        { "ucrtbase.dll", "_o_malloc" }, { "ucrtbase.dll", "_o__wcsicmp" }, { "gdi32full.dll", "BitBlt" }, { "ole32.dll", "CoGetModuleType" },
+        { "secur32.dll", "LsaRegisterPolicyChangeNotification" }, { "advapi32.dll", "CredProtectW" }, { "advapi32.dll", "I_ScSetServiceBitsW" },
+        { "wsock32.dll", "recv" }, { "advapi32.dll", "SystemFunction001" }, { "advapi32.dll", "SystemFunction028" },
+        { "advapi32.dll", "SystemFunction036" }, { "advapi32.dll", "SystemFunction040" }, { "advapi32.dll", "SystemFunction041" },
+#ifndef _WIN64
+        { "kernel32.dll", "Wow64Transition" }, { "kernelbase.dll", "Wow64Transition" },
+#endif
+    };
+    for (size_t i = 0; i < sizeof in / sizeof *in; i++) {
+        CHECK(in_names(LoadLibraryA(in[i].dll), in[i].name, NULL), "%s's export directory has no %s", in[i].dll, in[i].name);
+        CHECK(gpa(in[i].dll, in[i].name) != NULL, "%s!%s", in[i].dll, in[i].name);
+    }
+    /* one function for cryptbase and advapi32 */
+    static const char *const sf[] = { "SystemFunction001", "SystemFunction002", "SystemFunction003", "SystemFunction004", "SystemFunction005",
+                                      "SystemFunction036", "SystemFunction040", "SystemFunction041" };
+    for (size_t i = 0; i < sizeof sf / sizeof *sf; i++)
+        CHECK(gpa("advapi32.dll", sf[i]) == gpa("cryptbase.dll", sf[i]), "advapi32 and cryptbase have two %s", sf[i]);
+    BOOLEAN (WINAPI *rnd)(void *, ULONG) = (BOOLEAN (WINAPI *)(void *, ULONG))gpa("cryptbase.dll", "SystemFunction036");
+    BYTE buf[32] = { 0 }, zero[32] = { 0 };
+    CHECK(rnd && rnd(buf, sizeof buf) && memcmp(buf, zero, sizeof buf), "SystemFunction036");
+}
+
+/* system call numbers past ntdll's last one, and the names of WOW64's numbers */
+static void test_numbers(void)
+{
+#ifdef _WIN64
+    static const struct { DWORD n; LONG st; } t[] = {
+        { 0x1E9, (LONG)0xC000001C }, { 0x1FD, (LONG)0xC000001C }, { 0xFFF, (LONG)0xC000001C },
+        { 0x2000, (LONG)0xC0000005 }, { 0x4000, (LONG)0xC0000005 },   /* bits 0-12 count: NtAccessCheck with null pointers */
+    };
+    static const BYTE code[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };   /* mov r10,rcx; mov eax,n; syscall; ret */
+#else
+    static const struct { DWORD n; LONG st; } t[] = { { 0x1FD, (LONG)0xC0000005 }, { 0x200, (LONG)0xC0000005 }, { 0xFFF, (LONG)0xC0000005 } };
+    static const char *const wow[] = {   /* 0x1E9 on; NULL: Titania has no such function yet, so no export either */
+        "CsrClientConnectToServer", "CsrIdentifyAlertableThread", "CsrClientCallServer", "CsrAllocateCaptureBuffer", "CsrFreeCaptureBuffer",
+        "CsrAllocateMessagePointer", "CsrCaptureMessageBuffer", "CsrCaptureMessageString", "CsrGetProcessId", "CsrVerifyRegion", NULL /* DebuggerCall */,
+        "GetCurrentProcessorNumberEx", "GetNativeSystemInformation", "QueryInformationProcess64", NULL /* AllocateVirtualMemory64 */, "ReadVirtualMemory64",
+        "WriteVirtualMemory64", NULL /* CallFunction64 */, "IsProcessorFeaturePresent", "GetCurrentProcessorNumber",
+    };
+    static const BYTE args[] = { 5, 0, 4, 2, 1, 3, 4, 5, 0, 2, 5, 1, 4, 5, 7, 7, 7, 7, 1, 0 };
+    BYTE code[] = { 0xB8, 0, 0, 0, 0, 0xBA, 0, 0, 0, 0, 0xFF, 0xD2, 0xC3 };   /* mov eax,n; mov edx,gate; call edx; ret */
+    FARPROC gate = gpa("ntdll.dll", "Wow64Transition");
+    if (gate) memcpy(code + 6, (void *)gate, 4);
+    for (int i = 0; i < 20; i++) {
+        char n[64];
+        if (!wow[i]) continue;
+        snprintf(n, sizeof n, "NtWow64%s", wow[i]);
+        const BYTE *p = (const BYTE *)gpa("ntdll.dll", n);
+        CHECK(p && p[0] == 0xB8 && *(const DWORD *)(p + 1) == 0x1E9u + i, "%s is not number %#x", n, 0x1E9 + i);
+        for (int k = 5; p && k < 24; k++)   /* mov eax,n; mov edx,..; call edx; ret 4*args */
+            if (p[k] == 0xC3 || p[k] == 0xC2) { CHECK((p[k] == 0xC3 ? 0 : p[k + 1] / 4) == args[i], "%s takes %d arguments", n, args[i]); break; }
+    }
+#endif
+    BYTE *m = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    CHECK(m != NULL, "VirtualAlloc");
+    for (size_t i = 0; m && i < sizeof t / sizeof *t; i++) {
+        memcpy(m, code, sizeof code);
+        memcpy(m + (sizeof(void *) == 8 ? 4 : 1), &t[i].n, 4);
+        FlushInstructionCache(GetCurrentProcess(), m, sizeof code);
+#ifdef _WIN64
+        LONG st = ((LONG (WINAPI *)(void *, void *, ULONG, void *, void *, void *, void *, void *))(void *)m)(NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL);
+#else
+        LONG st = ((LONG (WINAPI *)(void))(void *)m)();
+#endif
+        CHECK(st == t[i].st, "number %#lx: %#lx, not %#lx", (unsigned long)t[i].n, (unsigned long)st, (unsigned long)t[i].st);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
 }
 
 static void test_misses(void)
@@ -81,6 +175,11 @@ static void test_misses(void)
         { "ntdll.dll", "ZwNoSuchCall" }, { "ntdll.dll", "NtNoSuchCall" }, { "ntdll.dll", "ZwCurrentTeb" }, { "ntdll.dll", "CreateFileW" },
         { "kernel32.dll", "ZwClose" }, { "kernel32.dll", "NoSuchExport" }, { "kernel32.dll", "wine_get_version" },
         { "version.dll", "CreateFileW" }, { "gdi32.dll", "CreateWindowExW" }, { "user32.dll", "BitBlt" },
+        /* what the other DLLs of a group or the DLL's own imports export */
+        { "advapi32.dll", "CreateFileW" }, { "advapi32.dll", "NtClose" }, { "cryptbase.dll", "CreateFileW" }, { "cryptbase.dll", "NtClose" },
+        { "cryptsp.dll", "CreateFileW" }, { "cryptsp.dll", "NtClose" }, { "cryptsp.dll", "SystemFunction036" }, { "wsock32.dll", "WSASend" },
+        { "ucrtbase.dll", "_o_memcpy" }, { "msvcrt.dll", "??_7type_info@@6B@" }, { "uxtheme.dll", "SetPreferredAppMode" },
+        { "xinput1_4.dll", "XInputGetStateEx" }, { "advapi32.dll", "LsaRegisterPolicyChangeNotification" },
     };
     for (size_t i = 0; i < sizeof none / sizeof *none; i++)
         for (int again = 0; again < 2; again++) {   /* the second answer is remembered */
@@ -137,6 +236,8 @@ int main(void)
     test_threads();   /* first: nothing else has asked for its names */
     test_nt_zw();
     test_order_and_forwarders();
+    test_in_directory();
+    test_numbers();
     test_misses();
     test_wine_names();
     if (!g_fail) printf("TEST_OPT_STARTUP_EXPORTS_1440 OK\n");

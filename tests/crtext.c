@@ -3519,7 +3519,10 @@ int main(int argc, char **argv)
         void *(__cdecl *dyn_cast)(void *, long, void *, void *, int) = (void *)GetProcAddress(vc, "__RTDynamicCast");
         void (__cdecl *(__cdecl *set_unexp)(void (__cdecl *)(void)))(void) = (void *)GetProcAddress(vc, "set_unexpected");
         HMODULE (__cdecl *vcrt_gmh)(const WCHAR *) = (void *)GetProcAddress(vc, "__vcrt_GetModuleHandleW");
-        CHECK(GetProcAddress(vc, "??_7type_info@@6B@") != NULL && GetProcAddress(vc, "__CxxFrameHandler3") != NULL);
+        CHECK(GetProcAddress(vc, "__CxxFrameHandler3") != NULL);
+        /* Windows 11 10.0.26100's msvcrt.dll has no such export (no row in tests/win_oracle/q1440 q1440_exports_*.tsv) */
+        SetLastError(0);
+        CHECK(GetProcAddress(vc, "??_7type_info@@6B@") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
         CHECK(GetProcAddress(vc, "__no_such_vcruntime_export") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
         if (ti_name && ti_destroy && ti_cmp && ti_hash && undname && exc_copy && exc_destroy && cast_void && dyn_cast && set_unexp && vcrt_gmh) {
             struct ti a = { 0, 0, ".?AVFoo@ns@@" }, b = { 0, 0, ".?AUBar@@" }, t = { 0, 0, ".?AV?$vector@HV?$allocator@H@std@@@std@@" };

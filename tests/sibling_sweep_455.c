@@ -654,15 +654,24 @@ static void test_round2_regressions(void)
     HMODULE shlw = LoadLibraryA("shlwapi.dll");
     CHECK(shlw != NULL);
     if (shlw) {
-        static const char *const wraps[] = {
-            "CreateFontWrapW", "CreateDCWrapW", "GetTextMetricsWrapW", "ExtTextOutWrapW",
-            "GetOpenFileNameWrapW", "GetSaveFileNameWrapW", "PrintDlgWrapW",
-            "GetFileVersionInfoWrapW", "GetFileVersionInfoSizeWrapW", "VerQueryValueWrapW",
-            "PlaySoundWrapW", "WNetGetLastErrorWrapW"
+        /* Windows 11 10.0.26100 exports the wrappers by number only: no *WrapW name among shlwapi.dll's rows of
+         * tests/win_oracle/q1440 q1440_exports_*.tsv, but "shlwapi.dll 300 - GDI32.CreateFontW" and so on */
+        static const struct { WORD ord; const char *dll, *name, *wrap; } wraps[] = {
+            { 300, "gdi32.dll", "CreateFontW", "CreateFontWrapW" }, { 48, "gdi32.dll", "CreateDCW", "CreateDCWrapW" },
+            { 93, "gdi32.dll", "GetTextMetricsW", "GetTextMetricsWrapW" }, { 299, "gdi32.dll", "ExtTextOutW", "ExtTextOutWrapW" },
+            { 403, "comdlg32.dll", "GetOpenFileNameW", "GetOpenFileNameWrapW" }, { 389, "comdlg32.dll", "GetSaveFileNameW", "GetSaveFileNameWrapW" },
+            { 402, "comdlg32.dll", "PrintDlgW", "PrintDlgWrapW" }, { 351, "version.dll", "GetFileVersionInfoW", "GetFileVersionInfoWrapW" },
+            { 350, "version.dll", "GetFileVersionInfoSizeW", "GetFileVersionInfoSizeWrapW" }, { 352, "version.dll", "VerQueryValueW", "VerQueryValueWrapW" },
+            { 289, "winmm.dll", "PlaySoundW", "PlaySoundWrapW" }, { 391, "mpr.dll", "WNetGetLastErrorW", "WNetGetLastErrorWrapW" },
         };
         for (size_t i = 0; i < sizeof wraps / sizeof wraps[0]; i++) {
-            if (!GetProcAddress(shlw, wraps[i])) {
-                printf("FAIL shlwapi!%s == NULL\n", wraps[i]);
+            FARPROC p = GetProcAddress(shlw, (LPCSTR)(ULONG_PTR)wraps[i].ord);
+            if (!p || p != GetProcAddress(LoadLibraryA(wraps[i].dll), wraps[i].name)) {
+                printf("FAIL shlwapi #%u is not %s!%s\n", wraps[i].ord, wraps[i].dll, wraps[i].name);
+                fails++;
+            }
+            if (GetProcAddress(shlw, wraps[i].wrap)) {
+                printf("FAIL shlwapi has the name %s\n", wraps[i].wrap);
                 fails++;
             }
         }

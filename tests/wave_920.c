@@ -195,7 +195,7 @@ static void test_mf_topology_and_types(void)
     create_topo_t pCreateTopo = (create_topo_t)GetProcAddress(h_mf, "MFCreateTopology");
     create_node_t pCreateNode = (create_node_t)GetProcAddress(h_mf, "MFCreateTopologyNode");
     get_topo_cur_t pGetCurType = (get_topo_cur_t)GetProcAddress(h_mf, "MFGetTopoNodeCurrentType");
-    create_sts_t pCreateSTS = (create_sts_t)GetProcAddress(h_mf, "MFCreateSystemTimeSource");
+    create_sts_t pCreateSTS = (create_sts_t)GetProcAddress(LoadLibraryA("mfplat.dll"), "MFCreateSystemTimeSource");   /* mf.dll has none */
     get_svc_t pGetSvc = (get_svc_t)GetProcAddress(h_mf, "MFGetService");
     create_mix_t pCreateMixer = (create_mix_t)GetProcAddress(h_evr, "MFCreateVideoMixer");
     create_pres_t pCreatePres = (create_pres_t)GetProcAddress(h_evr, "MFCreateVideoPresenter");

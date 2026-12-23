@@ -241,8 +241,8 @@ static void test_secur32_marshal(void)
     free_fn pFree = (free_fn)(void *)GetProcAddress(hsec, "SspiFreeAuthIdentity");
     free_fn pLFree = (free_fn)(void *)GetProcAddress(hsec, "SspiLocalFree");
     isenc_fn pIsEnc = (isenc_fn)(void *)GetProcAddress(hsec, "SspiIsAuthIdentityEncrypted");
-    crypt_fn pEncryptEx = (crypt_fn)(void *)GetProcAddress(hsec, "SspiEncryptAuthIdentityEx");
-    crypt_fn pDecryptEx = (crypt_fn)(void *)GetProcAddress(hsec, "SspiDecryptAuthIdentityEx");
+    crypt_fn pEncryptEx = (crypt_fn)(void *)GetProcAddress(LoadLibraryA("sspicli.dll"), "SspiEncryptAuthIdentityEx")   /* secur32.dll has neither */;
+    crypt_fn pDecryptEx = (crypt_fn)(void *)GetProcAddress(LoadLibraryA("sspicli.dll"), "SspiDecryptAuthIdentityEx");
     copy_fn pCopy = (copy_fn)(void *)GetProcAddress(hsec, "SspiCopyAuthIdentity");
     cmp_fn pCmp = (cmp_fn)(void *)GetProcAddress(hsec, "SspiCompareAuthIdentities");
     CHECK(pEnc && pEnc2S && pMar && pUnm && pFree && pLFree, "secur32 exports missing");

@@ -331,8 +331,8 @@ static void check_kernel_stub(const WCHAR *path, const WCHAR *want_desc, int exp
             CHECK_EQ(subsys, 1 /* IMAGE_SUBSYSTEM_NATIVE */);
             CHECK(checksum != 0, "%ls CheckSum is 0", path);
 
-            /* Verify PE CheckSum matches dbghelp!MapFileAndCheckSumW */
-            HMODULE dbg = LoadLibraryA("dbghelp.dll");
+            /* Verify PE CheckSum matches imagehlp!MapFileAndCheckSumW */
+            HMODULE dbg = LoadLibraryA("imagehlp.dll");
             if (dbg) {
                 typedef DWORD (WINAPI *MapFileAndCheckSumW_t)(const WCHAR *, DWORD *, DWORD *);
                 MapFileAndCheckSumW_t pMFCS = (MapFileAndCheckSumW_t)(void *)GetProcAddress(dbg, "MapFileAndCheckSumW");

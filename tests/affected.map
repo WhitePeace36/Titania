@@ -8887,4 +8887,11 @@ src/gdi_internal.h             ^test_opt_gdiplus_font_text_1440\b
 tests/test_opt_gdiplus_font_text_1440.c ^test_opt_gdiplus_font_text_1440\b
 src/loader_builtin.cpp         ^test_opt_startup_exports_1440\b
 src/syscall.cpp                ^test_opt_startup_exports_1440\b
+src/loader.cpp                 ^test_opt_startup_exports_1440\b
+src/eat_forwarders.inc         ^test_opt_startup_exports_1440\b
+src/eat_shared_names.inc       ^test_opt_startup_exports_1440\b
+src/uxtheme_ext.cpp            ^test_opt_startup_exports_1440\b
+src/xinput.cpp                 ^test_opt_startup_exports_1440\b
+src/crypto.cpp                 ^test_opt_startup_exports_1440\b
+src/ntdll_csr.cpp              ^test_opt_startup_exports_1440\b
 tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b

@@ -305,7 +305,7 @@ static void test_pe_helpers(void)
             typedef BOOL (WINAPI *add_cert_t)(HANDLE, void *, DWORD *);
             typedef void *(WINAPI *chk_t)(void *, DWORD, DWORD *, DWORD *);
             add_cert_t pAdd = (add_cert_t)GetProcAddress(himg, "ImageAddCertificate");
-            chk_t pChk = (chk_t)GetProcAddress(hdbg, "CheckSumMappedFile");
+            chk_t pChk = (chk_t)GetProcAddress(himg, "CheckSumMappedFile");   /* dbghelp.dll has none */
             CHECK(pAdd && pChk, "imagehlp/dbghelp exports");
             if (pAdd && pChk) {
                 struct { DWORD len; WORD rev; WORD type; BYTE data[16]; } cert;

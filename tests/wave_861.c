@@ -210,9 +210,10 @@ static void test_data_exports(void)
         }
     }
 
-    /* Host-only non-Win26100 data exports still resolve via GetProcAddress while omitted from PE EAT */
+    /* Windows 11 10.0.26100's msvcrt.dll does not export it (no such row in tests/win_oracle/q1440 q1440_exports_*.tsv) */
     HMODULE crt = LoadLibraryA("msvcrt.dll");
-    CHECK(crt && GetProcAddress(crt, "??_7type_info@@6B@") != NULL, "msvcrt type_info vtable via GPA");
+    SetLastError(0);
+    CHECK(crt && GetProcAddress(crt, "??_7type_info@@6B@") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, "msvcrt type_info vtable via GPA");
     CHECK(crt && !eat_find_name_rva(crt, "??_7type_info@@6B@", NULL, NULL), "msvcrt type_info omitted from EAT");
 }
 

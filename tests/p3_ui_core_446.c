@@ -803,9 +803,12 @@ static void test_gdi32(HWND hwnd)
     CHECK(pMr && pMr(hwnd, rgn), "MirrorRgn");
     DeleteObject(rgn);
 
-    void **ppRP = (void **)GetProcAddress(gdi, "pfnRealizePalette");
-    void **ppSP = (void **)GetProcAddress(gdi, "pfnSelectPalette");
-    CHECK(ppRP && *ppRP != NULL && ppSP && *ppSP != NULL, "pfnRealizePalette/pfnSelectPalette data exports");
+    /* Windows 11 10.0.26100's gdi32.dll has no such exports (its data: pGdiDevCaps, pGdiSharedHandleTable,
+     * pGdiSharedMemory; rows 2002-2004 of tests/win_oracle/q1440 q1440_exports_x64.tsv) */
+    SetLastError(0);
+    CHECK(GetProcAddress(gdi, "pfnRealizePalette") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, "pfnRealizePalette");
+    SetLastError(0);
+    CHECK(GetProcAddress(gdi, "pfnSelectPalette") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, "pfnSelectPalette");
     DeleteDC(dc);
 }
 

@@ -637,7 +637,7 @@ static void test_hwnd_destroy_cleanup(void)
     pfn_WINNLSGetEnableStatus     pNls32Get  = hNls ? (pfn_WINNLSGetEnableStatus)GetProcAddress(hNls, "WINNLS32GetEnableStatus") : NULL;
     pfn_BeginPanningFeedback      pBegPan    = hUx ? (pfn_BeginPanningFeedback)GetProcAddress(hUx, "BeginPanningFeedback") : NULL;
     pfn_EndPanningFeedback        pEndPan    = hUx ? (pfn_EndPanningFeedback)GetProcAddress(hUx, "EndPanningFeedback") : NULL;
-    pfn_AllowDarkModeForWindow    pDark      = hUx ? (pfn_AllowDarkModeForWindow)GetProcAddress(hUx, "AllowDarkModeForWindow") : NULL;
+    pfn_AllowDarkModeForWindow    pDark      = hUx ? (pfn_AllowDarkModeForWindow)GetProcAddress(hUx, (LPCSTR)133) : NULL;
     pfn_SetInputScope             pSetIS     = hCtf ? (pfn_SetInputScope)GetProcAddress(hCtf, "SetInputScope") : NULL;
     pfn_TF_GetInputScope          pGetIS     = hCtf ? (pfn_TF_GetInputScope)GetProcAddress(hCtf, "TF_GetInputScope") : NULL;
     pfn_MakeDragList              pDragList  = hCc ? (pfn_MakeDragList)GetProcAddress(hCc, "MakeDragList") : NULL;

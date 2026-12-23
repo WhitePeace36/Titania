@@ -1947,7 +1947,7 @@ static void test_misc_helpers(void)
 
     /* ...Wrap exports are the plain functions */
     CHECK((void *)pCreateFileWrapW == (void *)GetProcAddress(k32, "CreateFileW") && (void *)pCharUpperWrapW == (void *)GetProcAddress(u32, "CharUpperW"));
-    CHECK(GetProcAddress(shl, "GetModuleHandleWrapW") == GetProcAddress(k32, "GetModuleHandleW") && GetProcAddress(shl, (LPCSTR)125) == GetProcAddress(GetModuleHandleA("advapi32.dll"), "RegOpenKeyExW"));
+    CHECK(GetProcAddress(shl, (LPCSTR)83) == GetProcAddress(k32, "GetModuleHandleW") && !GetProcAddress(shl, "GetModuleHandleWrapW") && GetProcAddress(shl, (LPCSTR)125) == GetProcAddress(GetModuleHandleA("advapi32.dll"), "RegOpenKeyExW"));
     CHECK(GetProcAddress(shl, "NoSuchFunctionWrapW") == NULL && GetProcAddress(shl, "Wrap") == NULL);
     wcscpy(w, L"wrap"); CHECK(pCharUpperWrapW(w) == w && WEQ(w, L"WRAP"));
     {

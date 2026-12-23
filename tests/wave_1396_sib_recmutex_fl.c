@@ -734,7 +734,7 @@ static void test_mf_and_dshow_locks(void)
         pfn_shutdown_t pShut = (pfn_shutdown_t)GetProcAddress(mfp, "MFShutdown");
         pfn_2d_t p2d = (pfn_2d_t)GetProcAddress(mfp, "MFCreate2DMediaBuffer");
         pfn_clk_t pClk = (pfn_clk_t)GetProcAddress(mf, "MFCreatePresentationClock");
-        pfn_sys_t pSys = (pfn_sys_t)GetProcAddress(mf, "MFCreateSystemTimeSource");
+        pfn_sys_t pSys = (pfn_sys_t)GetProcAddress(LoadLibraryA("mfplat.dll"), "MFCreateSystemTimeSource");   /* mf.dll has none */
         if (pStart && SUCCEEDED(pStart(0x20070u, 0))) {
             MfStressCtx ctx = { 0 };
             if (p2d) CHECK(SUCCEEDED(p2d(64, 64, 21 /* D3DFMT_A8R8G8B8 */, FALSE, &ctx.buf2d)), "MFCreate2DMediaBuffer");

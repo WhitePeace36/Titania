@@ -1918,12 +1918,13 @@ static void test_avifil32(void)
     const GUID *pIID_AVIStream = (const GUID *)(void *)GetProcAddress(hav, "IID_IAVIStream");
     const GUID *pIID_GetFrame = (const GUID *)(void *)GetProcAddress(hav, "IID_IGetFrame");
     const GUID *pIID_EditStream = (const GUID *)(void *)GetProcAddress(hav, "IID_IAVIEditStream");
-    const GUID *pCLSID_UnMarshal = (const GUID *)(void *)GetProcAddress(hav, "CLSID_AVISimpleUnMarshal");
     CHECK(pIID_AVIFile && IsEqualGUID(pIID_AVIFile, &IID_IAVIFile));
     CHECK(pIID_AVIStream && IsEqualGUID(pIID_AVIStream, &IID_IAVIStream));
     CHECK(pIID_GetFrame && IsEqualGUID(pIID_GetFrame, &IID_IGetFrame));
     CHECK(pIID_EditStream && IsEqualGUID(pIID_EditStream, &IID_IAVIEditStream));
-    CHECK(pCLSID_UnMarshal && pCLSID_UnMarshal->Data1 == 0x00020009);
+    /* not an export of Windows 11 10.0.26100's avifil32.dll (its GUIDs: rows 73-76 of tests/win_oracle/q1440) */
+    SetLastError(0);
+    CHECK(GetProcAddress(hav, "CLSID_AVISimpleUnMarshal") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
 
     /* Load function pointers */
     typedef void    (WINAPI *pAVIFileInit_t)(void);

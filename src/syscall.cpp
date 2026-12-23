@@ -89,10 +89,26 @@ constexpr sc_entry sc_list[] = {
 #undef TT_SYSCALL
 #undef TT_SYSCALL_NOSTUB
 #if !TT_64
-    { 0x01e9, 4, true, "NtWow64GetNativeSystemInformation" },
-    { 0x01ea, 5, true, "NtWow64QueryInformationProcess64" },
-    { 0x01eb, 7, true, "NtWow64ReadVirtualMemory64" },
-    { 0x01ec, 7, true, "NtWow64WriteVirtualMemory64" },
+    { 0x01e9, 5, true, "NtWow64CsrClientConnectToServer" },
+    { 0x01ea, 0, true, "NtWow64CsrIdentifyAlertableThread" },
+    { 0x01eb, 4, true, "NtWow64CsrClientCallServer" },
+    { 0x01ec, 2, true, "NtWow64CsrAllocateCaptureBuffer" },
+    { 0x01ed, 1, true, "NtWow64CsrFreeCaptureBuffer" },
+    { 0x01ee, 3, true, "NtWow64CsrAllocateMessagePointer" },
+    { 0x01ef, 4, true, "NtWow64CsrCaptureMessageBuffer" },
+    { 0x01f0, 5, true, "NtWow64CsrCaptureMessageString" },
+    { 0x01f1, 0, true, "NtWow64CsrGetProcessId" },
+    { 0x01f2, 2, true, "NtWow64CsrVerifyRegion" },
+    { 0x01f3, 5, true, "NtWow64DebuggerCall" },
+    { 0x01f4, 1, true, "NtWow64GetCurrentProcessorNumberEx" },
+    { 0x01f5, 4, true, "NtWow64GetNativeSystemInformation" },
+    { 0x01f6, 5, true, "NtWow64QueryInformationProcess64" },
+    { 0x01f7, 7, true, "NtWow64AllocateVirtualMemory64" },
+    { 0x01f8, 7, true, "NtWow64ReadVirtualMemory64" },
+    { 0x01f9, 7, true, "NtWow64WriteVirtualMemory64" },
+    { 0x01fa, 7, true, "NtWow64CallFunction64" },
+    { 0x01fb, 1, true, "NtWow64IsProcessorFeaturePresent" },
+    { 0x01fc, 0, true, "NtWow64GetCurrentProcessorNumber" },
 #endif
 };
 constexpr unsigned NSYS = sizeof sc_list / sizeof sc_list[0];
@@ -496,7 +512,7 @@ extern "C" char tt_syscall_fast_dispatch[];
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
-        "    movl %eax, %eax\n"
+        "    andl $0x1FFF, %eax\n"              /* as tt_sud_nt_entry: the kernel looks at bits 0-12 */
         "    cmpl tt_nt_syscall_count(%rip), %eax\n"
         "    jae 1f\n"
         "    jmpq *0x7FFE1000(,%rax,8)\n"
@@ -1867,7 +1883,7 @@ __asm__(".pushsection .text\n"
         "    cmpl $0x1000, %eax\n"
         "    jae 8f\n"
         "    cmpl tt_nt_syscall_count@GOTOFF(%ebx), %eax\n"
-        "    jae 3f\n"
+        "    jae 2f\n"
         "    movl tt_nt_syscall_fn@GOTOFF(%ebx,%eax,4), %edx\n"
         "    testl %edx, %edx\n"
         "    jz 4f\n"
@@ -1902,6 +1918,8 @@ __asm__(".pushsection .text\n"
         "    jz 4f\n"
         "    movzbl tt_w32_syscall_nargs-0x1000@GOTOFF(%ebx,%eax), %ecx\n"
         "    jmp 9b\n"
+        "2:  movl $0xC0000005, %eax\n"          /* WOW64's answer past ntdll's last number (Windows 10.0.26100) */
+        "    jmp 7f\n"
         "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
         "    jmp 7f\n"
         "4:  andl $-16, %esp\n"

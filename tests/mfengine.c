@@ -2130,7 +2130,7 @@ static BOOL write_test_wav_file(const WCHAR *path, DWORD frames)
     if (!hsrcsnk || !hmf) { if (hsrcsnk) FreeLibrary(hsrcsnk); if (hmf) FreeLibrary(hmf); return FALSE; }
     wave_sink_t pWave = (wave_sink_t)(void *)GetProcAddress(hsrcsnk, "MFCreateWAVEMediaSink");
     mk_clock_t pClk = (mk_clock_t)(void *)GetProcAddress(hmf, "MFCreatePresentationClock");
-    mk_ts_t pTs = (mk_ts_t)(void *)GetProcAddress(hmf, "MFCreateSystemTimeSource");
+    mk_ts_t pTs = (mk_ts_t)(void *)GetProcAddress(LoadLibraryA("mfplat.dll"), "MFCreateSystemTimeSource");   /* mf.dll has none */
     if (!pWave || !pClk || !pTs) { FreeLibrary(hsrcsnk); FreeLibrary(hmf); return FALSE; }
 
     IMFByteStream *bs = NULL;

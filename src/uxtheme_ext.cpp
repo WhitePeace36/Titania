@@ -993,7 +993,7 @@ static WINAPI HRESULT tt_CheckThemeSignature(const WCHAR *file)
     unload(h);
     return hr;
 }
-TT_EXPORTS("uxtheme", uxtheme_ext_x86, TT_X(CheckThemeSignature))
+TT_EXPORTS("uxtheme", uxtheme_ext_x86, { "#29", (void *)tt_CheckThemeSignature })
 #endif
 static WINAPI DWORD tt_uxtheme_ord_zero(void) { return 0; }
 static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
@@ -1209,19 +1209,19 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#95", (void *)tt_GetImmersiveColorFromColorSetEx },
     TT_X(GetImmersiveUserColorSetPreference),
     { "#98", (void *)tt_GetImmersiveUserColorSetPreference },
-    TT_X(ShouldAppsUseDarkMode),
-    TT_X(AllowDarkModeForWindow),
+    /* Windows has no names for these numbers */
+    { "#132", (void *)tt_ShouldAppsUseDarkMode },
     { "#133", (void *)tt_AllowDarkModeForWindow },
-    { "#134", (void *)tt_uxtheme_ord_stub },
-    TT_X(SetPreferredAppMode),
     { "#135", (void *)tt_SetPreferredAppMode },
-    TT_X(FlushMenuThemes),
-    TT_X(IsDarkModeAllowedForWindow),
-    TT_X(ShouldSystemUseDarkMode),
-    TT_X(IsDarkModeAllowedForApp),
+    { "#136", (void *)tt_FlushMenuThemes },
+    { "#137", (void *)tt_IsDarkModeAllowedForWindow },
+    { "#138", (void *)tt_ShouldSystemUseDarkMode },
+    { "#139", (void *)tt_IsDarkModeAllowedForApp },
+    { "#1", (void *)tt_QueryThemeServices },
+    { "#104", (void *)tt_RefreshImmersiveColorPolicyState },
     TT_X(BeginPanningFeedback),
     TT_X(UpdatePanningFeedback),
-    TT_X(EndPanningFeedback),
+    TT_X(EndPanningFeedback), { "#134", (void *)tt_EndPanningFeedback },
     TT_X(DrawThemeParentBackgroundEx),
     TT_X(GetThemeAnimationProperty),
     TT_X(GetThemeAnimationTransform),
@@ -1229,7 +1229,6 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(GetUserColorPreference),
     TT_X(GetColorFromPreference),
     TT_X(ThemeInitApiHook),
-    TT_X(QueryThemeServices), TT_X(RefreshImmersiveColorPolicyState),
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
     TT_X(DllGetActivationFactory),

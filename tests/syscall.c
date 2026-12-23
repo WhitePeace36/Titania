@@ -30,7 +30,11 @@ typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SI
 /* Windows 11 24H2 (26100) numbers */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
        N_COMMIT_COMPLETE = 0x9A /* NtCommitComplete (implemented in Wave 8) */, N_YIELD = 0x46,
+#ifdef _WIN64
        N_OUT_OF_RANGE = 0x1E9 /* first slot past Windows 11 24H2 (26100) 0x000..0x1E8 (489 syscalls) */ };
+#else
+       N_OUT_OF_RANGE = 0x1FD /* 32-bit: 0x1E9..0x1FC are the NtWow64 calls (0x1E9 = NtWow64CsrClientConnectToServer) */ };
+#endif
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -145,8 +149,14 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     st = ((f0)make(6, N_YIELD))();
     CHECK(st == ST_SUCCESS || st == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */);
     /* a number past the table (0x1E9 = first past it, 0x0FFF, 0x1FFF): STATUS_INVALID_SYSTEM_SERVICE */
+    /* 32-bit: STATUS_ACCESS_VIOLATION (tests/win_oracle/q1440: "q1440.ssn.gate.1FD OK 0xC0000005", the same for FFF) */
+#ifdef _WIN64
     CHECKX(((f0)make(7, N_OUT_OF_RANGE))(), ST_INVALID_SYSTEM_SERVICE);
     CHECKX(((f0)make(7, 0x0FFF))(), ST_INVALID_SYSTEM_SERVICE);
+#else
+    CHECKX(((f0)make(7, N_OUT_OF_RANGE))(), 0xC0000005);
+    CHECKX(((f0)make(7, 0x0FFF))(), 0xC0000005);
+#endif
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);

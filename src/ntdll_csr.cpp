@@ -724,3 +724,16 @@ TT_EXPORTS("ntdll", ntdll_csr,
     TT_X(SbExecuteProcedure),
     TT_X(SbSelectProcedure),
     { "KiUserInvertedFunctionTable", (void *)&g_KiUserInvertedFunctionTable })
+#if !TT_64
+/* a 32-bit ntdll's Csr functions are these system calls */
+TT_EXPORTS("ntdll", ntdll_wow64_csr,
+    { "NtWow64CsrClientConnectToServer", (void *)tt_CsrClientConnectToServer },
+    { "NtWow64CsrIdentifyAlertableThread", (void *)tt_CsrIdentifyAlertableThread },
+    { "NtWow64CsrClientCallServer", (void *)tt_CsrClientCallServer },
+    { "NtWow64CsrAllocateCaptureBuffer", (void *)tt_CsrAllocateCaptureBuffer },
+    { "NtWow64CsrFreeCaptureBuffer", (void *)tt_CsrFreeCaptureBuffer },
+    { "NtWow64CsrAllocateMessagePointer", (void *)tt_CsrAllocateMessagePointer },
+    { "NtWow64CsrCaptureMessageBuffer", (void *)tt_CsrCaptureMessageBuffer },
+    { "NtWow64CsrCaptureMessageString", (void *)tt_CsrCaptureMessageString },
+    { "NtWow64CsrVerifyRegion", (void *)tt_CsrVerifyRegion })
+#endif

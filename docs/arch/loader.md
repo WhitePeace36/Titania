@@ -81,6 +81,10 @@ resolves imports, applies section protections, and handles:
 - **Test hooks** (the `Titania*` exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with
   `TITANIA_TEST_HOOKS=1`, read once at start-up: otherwise no lookup resolves them and no export directory
   lists them (no runtime-specific export for an anti-cheat scan, DECISIONS 35; tests/anticheat.sh).
+- **GetProcAddress on a builtin finds what the builtin's export directory holds, nothing else** (`find_export`, `program`), as on
+  Windows. Imports and forwarders also find names of the DLL's group. A name Windows exports whose code is in another DLL's table
+  needs a row in `eat_forwarders.inc`, `eat_shared_names.inc` or a `*_name` filter of `visit_nonbase_sources`. Compare with Windows:
+  `tests/win_oracle/q1440/exports_probe.c` and `exports_diff.py`.
 - **Builtin images.** A builtin module is a small fake image (MZ/PE headers). The 32-bit ntdll,
   kernel32 and kernelbase also carry an export directory with the names GetProcAddress resolves
   for them through the export tables (kernel32 without the kernelbase-only names, ntdll with its

@@ -190,7 +190,7 @@ static void test_mfsession(void)
     typedef HRESULT (WINAPI *create_node_t)(DWORD, void **);
     typedef HRESULT (WINAPI *create_seq_t)(void *, void **);
     startup_t pStartup = (startup_t)GetProcAddress(mfplat, "MFStartup");
-    create_sts_t pSTS = (create_sts_t)GetProcAddress(mf, "MFCreateSystemTimeSource");
+    create_sts_t pSTS = (create_sts_t)GetProcAddress(LoadLibraryA("mfplat.dll"), "MFCreateSystemTimeSource");   /* mf.dll has none */
     create_pc_t pPC = (create_pc_t)GetProcAddress(mf, "MFCreatePresentationClock");
     create_topo_t pTopo = (create_topo_t)GetProcAddress(mf, "MFCreateTopology");
     create_node_t pNode = (create_node_t)GetProcAddress(mf, "MFCreateTopologyNode");
