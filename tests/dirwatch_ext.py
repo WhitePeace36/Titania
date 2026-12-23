@@ -2,7 +2,7 @@
 # dirwatch_ext.py TITANIA EXE: ReadDirectoryChangesW on a tree that another, native process changes (EXE: dirwatch.exe,
 # which prints what it is told). The program is stopped (SIGSTOP) while the tree changes, so its watcher finds all
 # events at once, in one order: what depends on how far the watcher had got is the same in every run.
-import os, shutil, signal, subprocess, sys, tempfile, time
+import os, random, shutil, signal, subprocess, sys, tempfile, time
 
 top = tempfile.mkdtemp(prefix="ttdwext")
 W, OUT, REQ = top + "/w", top + "/out", top + "/request"
@@ -76,6 +76,10 @@ try:
         for d in names:
             os.makedirs(W + "/" + d + "/in"); touch(W + "/" + d + "/f"); touch(W + "/" + d + "/in/g")
         return sorted("1 " + d + e for d in names for e in ("", "\\f", "\\in", "\\in\\g"))
+    def rm(d): shutil.rmtree(d)
+    def clear(names):                 # (8192 directories are watched at most)
+        for d in names: rm(W + "/" + d)
+        sync()
     # (a new level is looked into after the changes known by then, so the first marker may come before it: one for each)
     with Stopped(): want = fill(["s%d" % i for i in range(20)])
     got = sync() + sync() + sync()
@@ -99,8 +103,139 @@ try:
         shares.append(answer / (time.monotonic() - t))
         got.remove("mkdir")
         check("many new directories", sorted(got) == want, (len(got), sorted(set(want) ^ set(got))[:5]))
+        clear(["f%d_%d" % (r, i) for i in range(500)])
     print("CreateDirectoryW while new directories are listed (share of it): " + " ".join("%.2f" % s for s in shares))
     check("CreateDirectoryW while new directories are listed", sorted(shares)[1] < 0.6, shares)
+
+    # A later change does not overtake what was in many new directories. Bug: the next request handled it before the watcher
+    # had listed them.
+    for r in range(3):
+        with Stopped(): want = fill(["g%d_%d" % (r, i) for i in range(500)])
+        got = sync() + sync() + sync()
+        check("order after many new directories", sorted(got) == want, (len(got), sorted(set(want) ^ set(got))[:5]))
+        clear(["g%d_%d" % (r, i) for i in range(500)])
+
+    # Every kind of change, by another process, in or of a new directory D (with f and in/g), in every state of its watch.
+    # E: another name next to D, O: a directory outside the tree (with x and y/h). Records: + ADDED, - REMOVED, < and > the
+    # names of a rename. "listed": D is known, then the change; what Windows reports. "watched": D and its files are made at
+    # once, the change begins with the first record: the same as listed after "+D +D/f +D/in +D/in/g", but these may be there
+    # under the new path (moved: old=new), and those that left or ended before they were looked for may be missing (never:
+    # each group as a whole). "unwatched": all is over before D gets a watch: D itself, and what is in it then.
+    def new(d, n): os.makedirs(d); touch(d + "/" + n)
+    mv, base = os.rename, "+D +D/f +D/in +D/in/g "
+    g, inner, moved_in, moved_D = ["+D/in/g -D/in/g"], "+D +D/f +D/in ", "+D/in/g=+D/in2/g", "+D/f=+E/f +D/in=+E/in +D/in/g=+E/in/g"
+    CHANGES = [   # what, how, listed, watched: moved, never; unwatched
+        ("file created", lambda D, E, O: touch(D + "/n"), "+D/n", "", [], base + "+D/n"),
+        ("file deleted", lambda D, E, O: os.unlink(D + "/f"), "-D/f", "", [], "+D +D/in +D/in/g"),
+        ("file renamed", lambda D, E, O: mv(D + "/f", D + "/f2"), "<D/f >D/f2", "", [], "+D +D/f2 +D/in +D/in/g"),
+        ("file renamed onto another", lambda D, E, O: (touch(D + "/t"), mv(D + "/t", D + "/f")), "+D/t <D/t >D/f", "", ["+D/f"], base),
+        ("file into another directory", lambda D, E, O: mv(D + "/f", D + "/in/f"), "-D/f +D/in/f", "", [], "+D +D/in +D/in/f +D/in/g"),
+        ("file moved in", lambda D, E, O: mv(O + "/x", D + "/x"), "+D/x", "", [], base + "+D/x"),
+        ("file moved out", lambda D, E, O: mv(D + "/f", O + "/f"), "-D/f", "", [], "+D +D/in +D/in/g"),
+        ("file deleted and created", lambda D, E, O: (os.unlink(D + "/f"), touch(D + "/f")), "-D/f +D/f", "", [], base),
+        ("directory created", lambda D, E, O: new(D + "/m", "h"), "+D/m +D/m/h", "", [], base + "+D/m +D/m/h"),
+        ("directory created and renamed", lambda D, E, O: (new(D + "/m/n", "h"), mv(D + "/m", D + "/m2")),
+         "+D/m <D/m >D/m2 +D/m2/n +D/m2/n/h", "+D/m2/n=+D/m/n +D/m2/n/h=+D/m/n/h", [], base + "+D/m2 +D/m2/n +D/m2/n/h"),
+        ("directory deleted", lambda D, E, O: rm(D + "/in"), "-D/in/g -D/in", "", g, "+D +D/f"),
+        ("directory renamed", lambda D, E, O: mv(D + "/in", D + "/in2"), "<D/in >D/in2", moved_in, [], "+D +D/f +D/in2 +D/in2/g"),
+        ("directory renamed and created", lambda D, E, O: (mv(D + "/in", D + "/in2"), new(D + "/in", "k")),
+         "<D/in >D/in2 +D/in +D/in/k", moved_in, [], inner + "+D/in/k +D/in2 +D/in2/g"),
+        ("directory into another", lambda D, E, O: mv(D + "/in", E), "-D/in +E", "+D/in/g=+E/g", [], "+D +D/f +E"),
+        ("directory moved in", lambda D, E, O: mv(O + "/y", D + "/y"), "+D/y", "", [], base + "+D/y +D/y/h"),
+        ("directory moved out", lambda D, E, O: mv(D + "/in", O + "/in"), "-D/in", "", ["+D/in/g"], "+D +D/f"),
+        ("directory deleted and created", lambda D, E, O: (rm(D + "/in"), new(D + "/in", "k")), "-D/in/g -D/in +D/in +D/in/k", "", g, inner + "+D/in/k"),
+        ("D renamed", lambda D, E, O: mv(D, E), "<D >E", moved_D, [], "+D <D >E +E/f +E/in +E/in/g"),
+        ("D renamed and created", lambda D, E, O: (mv(D, E), new(D, "k")), "<D >E +D +D/k", moved_D, [],
+         "+D <D >E +E/f +E/in +E/in/g +D +D/k"),
+        ("D deleted", lambda D, E, O: rm(D), "-D/f -D/in/g -D/in -D", "", g, "+D -D"),
+        ("D deleted and created", lambda D, E, O: (rm(D), new(D, "k")), "-D/f -D/in/g -D/in -D +D +D/k", "", g, "+D -D +D +D/k"),
+        ("D moved out", lambda D, E, O: mv(D, O + "/D"), "-D", "", ["+D/f", "+D/in", "+D/in/g"], "+D -D"),
+        ("D moved out and in", lambda D, E, O: (mv(D, O + "/D"), mv(O + "/D", E)), "-D +E", "", ["+D/f", "+D/in", "+D/in/g"], "+D -D +E"),
+    ]
+    def by_path(records):
+        d = {}
+        for r in records: d[r[1:]] = d.get(r[1:], "") + r[0]
+        return d
+    def after(records, there=()):   # the names then; None: one is not there when it is used, or not the directory that it is in
+        there = set(there)
+        below = lambda p: {q for q in there if q == p or q.startswith(p + "/")}
+        for r in records:
+            p = r[1:]
+            if "/" in p and p.rsplit("/", 1)[0] not in there or r[0] in "-<" and p not in there or r[0] == "+" and p in there: return None
+            if r[0] in "-<": left = below(p); there -= left; old = p
+            elif r[0] == "+": there.add(p)
+            else: there |= {p + q[len(old):] for q in left}
+        return there
+    def possible(listed, moved, never):   # each may be so or not
+        some = [(m.split("="), 0) for m in moved.split()] + [(n.split(), 1) for n in never]
+        for bits in range(1 << len(some)):
+            want = (base + listed).split()
+            for b, (what, gone) in enumerate(some):
+                if not bits >> b & 1: continue
+                if gone:
+                    for n in what: want.remove(n)
+                else: want[want.index(what[0])] = what[1]
+            yield by_path(want)
+    def signs(got):          # as records: (the name in W, sign and path)
+        return [(s[2:].replace("\\", "/"), {"1": "+", "2": "-", "4": "<", "5": ">"}.get(s[0], "?")) for s in got]
+    COPIES = 8
+    for state in ("listed", "unwatched", "watched", "watched, all at once", "watched"):
+        syncs += 1
+        cases = [(c, "%s%d_%d" % ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n], syncs, j)) for n, c in enumerate(CHANGES) for j in range(COPIES)]
+        for c, d in cases: new(OUT + "/" + d, "x"); new(OUT + "/" + d + "/y", "h")
+        def change():
+            for c, d in cases: c[1](W + "/" + d, W + "/" + d + "e", OUT + "/" + d)
+        got = []
+        with Stopped():
+            fill([d for c, d in cases])
+            if state == "unwatched": change()
+        if state == "listed":
+            for i in range(4): sync()
+            with Stopped(): change()
+        elif state != "unwatched":
+            got.append(line())             # all D have a watch before the first record comes
+            if state != "watched":
+                os.kill(p.pid, signal.SIGSTOP); os.waitpid(p.pid, os.WUNTRACED)
+            change()
+            os.kill(p.pid, signal.SIGCONT)
+        for i in range(7): got += sync()
+        of = {}
+        for name, sign in signs(got):
+            top_dir, slash, rest = name.partition("/")
+            of.setdefault(top_dir.rstrip("e"), []).append(sign + ("E" if top_dir.endswith("e") else "D") + slash + rest)
+        for (what, how, listed, moved, never, unwatched), d in cases:
+            records = of.pop(d, [])
+            if state == "listed": ok = by_path(records) == by_path(listed.split()) and after(records, by_path(base.split())) is not None
+            elif state == "unwatched": ok = by_path(records) == by_path(unwatched.split()) and after(records) is not None
+            else: ok = by_path(records) in possible(listed, moved, never) and after(records) is not None
+            check("%s, D %s:" % (what, state), ok, " ".join(records))
+        check("records of nothing, D %s:" % state, not of, of)
+        clear([d for d in os.listdir(W) if d.rstrip("e") in {d for c, d in cases}])
+
+    # Such changes at random while the watcher works, names come again: whoever applies the records has the tree in the end.
+    # (No directory changes its parent: from one without a watch it would come as from outside, see "directory into another".)
+    rnd = random.Random(1440)
+    def tree(d): return {os.path.relpath(p + "/" + n, W) for p, ds, fs in os.walk(W + "/" + d) for n in ds + fs} | {d}
+    for r in range(6):
+        syncs += 1
+        z = "z%d" % syncs
+        os.mkdir(W + "/" + z)
+        for i in range(400):
+            dirs = [d for d, _, _ in os.walk(W + "/" + z)]
+            d, e = rnd.choice(dirs), rnd.choice(dirs)
+            a, b = (d + "/" + rnd.choice("abcd") for _ in range(2))
+            if not os.path.exists(a): new(a, "f") if rnd.random() < 0.6 else touch(a)
+            elif os.path.isdir(a) and rnd.random() < 0.4: rm(a)
+            elif os.path.isdir(a):
+                if not os.path.exists(b): mv(a, b)
+            elif rnd.random() < 0.5: os.unlink(a)
+            elif not os.path.exists(e + "/" + a[-1]): mv(a, e + "/" + a[-1])
+        got = []
+        for i in range(12): got += sync()
+        records = [sign + name for name, sign in signs(got)]
+        there = after(records)
+        check("the tree after random changes", there == tree(z), there and sorted(there ^ tree(z)) or records[-20:])
+        clear([z])
 
     # A directory created and renamed at once. Bug: only the old name was tried, so it was never watched.
     with Stopped():

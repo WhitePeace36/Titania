@@ -960,7 +960,7 @@ static bool same_entry(const char *src, const char *dst)
     return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
 extern "C" bool tt_any_open_file_under(const char *dir_unix);
-extern "C" void tt_dirwatch_flush(void);
+extern "C" void tt_dirwatch_flush(bool now);
 std::string tt_dirwatch_replacing(const char *dst);
 void tt_dirwatch_replaced(const std::string &p);
 NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
@@ -1059,7 +1059,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     if (es) release_no_evict(es);
     trim_idle();
     tt_dirwatch_replaced(replaced);
-    if (!st && S_ISDIR(ss.st_mode)) tt_dirwatch_flush();   /* new in a watched tree: watched before the caller goes on */
+    if (!st && S_ISDIR(ss.st_mode)) tt_dirwatch_flush(true);   /* new in a watched tree: watched before the caller goes on */
     return st;
 }
 /* FileLinkInformation(Ex): dst becomes another name of o's file, or of the link o is (opened as itself). flags: 1

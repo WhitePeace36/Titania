@@ -27,6 +27,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -35,6 +36,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -53,6 +55,7 @@ static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_NOTIFY_CLEANUP = 0
                       ST_DELETE_PENDING = (NTSTATUS)0xC0000056;
 static const size_t MAX_SUBDIRS = 8192;
 static const size_t MAX_GONE = 512;            /* watches kept for directories that left the tree */
+static const size_t LATER = 8192;              /* bytes of events that may wait until many new directories are listed */
 static const size_t LIST_AT_ONCE = 64;         /* new directories listed before others may have the drain lock (add_missed) */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 
@@ -87,6 +90,7 @@ struct dw_drain {
     }
     void unlock() { pthread_mutex_unlock(&turn); }
 };
+typedef std::pair<int, std::string> dw_name;   /* watch descriptor of a directory, a name in it */
 struct tt_dirwatch {
     uint64_t id;
     int ino = -1;
@@ -100,7 +104,14 @@ struct tt_dirwatch {
     std::unordered_map<int, std::string> gone;   /* watches of directories that left the tree and may come back: "descriptor of the
                                                   * one that left" + "/path below it", nothing is reported for them */
     std::unordered_set<int> touched;   /* of gone: something changed in it while it was outside */
-    std::map<int, std::unordered_set<std::string>> fresh;   /* of wds, oldest first: new, not listed yet (add_missed); the names reported so far */
+    /* What was in a new directory before its watch is news, too (add_missed). Work put off waits for an event that changes
+     * the path, never for a path: bug: a directory renamed meanwhile was not found, or taken for one known all along. */
+    std::map<dw_name, bool> unwatched;   /* directories that still need a watch; true: what is in it is news */
+    std::vector<dw_name> to_watch;       /* of unwatched (or no longer), oldest first: not tried under their present path */
+    std::unordered_map<int, std::unordered_set<std::string>> fresh;   /* of wds: new, not listed yet; the names reported so far */
+    std::set<int> to_list;               /* of fresh, oldest first: not tried under their present path */
+    bool behind = false;                 /* they were many: the watcher still lists them */
+    size_t found = 0;                    /* so much of held, at its start, comes from there */
     std::unordered_set<int> unlisted;   /* of wds: subdirectories may still be unwatched, a scan that passes goes in */
     std::vector<char> held;        /* events read but not handled: from an IN_MOVED_FROM on that may still get its IN_MOVED_TO */
     uint64_t held_pos = 0;         /* where held starts in the stream of all events read */
@@ -133,15 +144,66 @@ static uint64_t next_id = 1;
 static int ep = -1, wake_fd = -1;   /* wake_fd: a flush left held events to the watcher (epoll data 0) */
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
-struct dw_dir { std::string rel; int depth; int wd; bool created = false; };   /* a directory to watch and scan; created: what is in it is news (fresh) */
+struct dw_dir { std::string rel; int depth; int wd; };   /* a watched directory to scan */
 
 static DWORD rec_size(const std::u16string &n) { return (DWORD)((12 + n.size() * 2 + 3) & ~(size_t)3); }
 
+static std::string join(const std::string &dir, const std::string &name) { return dir.empty() ? name : dir + "/" + name; }
+static void want_watch(tt_dirwatch *w, const dw_name &d, bool news)
+{
+    w->unwatched[d] = news;
+    w->to_watch.push_back(d);
+}
+static void path_changed(tt_dirwatch *w, int wd)   /* try again what waited for it */
+{
+    if (w->fresh.count(wd)) w->to_list.insert(wd);
+    for (auto u = w->unwatched.lower_bound({ wd, "" }); u != w->unwatched.end() && u->first.first == wd; ++u) w->to_watch.push_back(u->first);
+}
+static void forget(tt_dirwatch *w, int wd)   /* no longer in wds */
+{
+    w->unlisted.erase(wd);
+    w->fresh.erase(wd);
+    w->to_list.erase(wd);
+    w->unwatched.erase(w->unwatched.lower_bound({ wd, "" }), w->unwatched.lower_bound({ wd + 1, "" }));
+}
 /* wd is the directory rel now (dw_lock held); new, or known elsewhere: what is below it must be looked for */
 static void set_path(tt_dirwatch *w, int wd, const std::string &rel)
 {
     w->gone.erase(wd);
-    if (std::exchange(w->wds[wd], rel) != rel) w->unlisted.insert(wd);
+    if (std::exchange(w->wds[wd], rel) == rel) return;
+    w->unlisted.insert(wd);
+    path_changed(w, wd);
+}
+/* The directories that events not handled yet move, delete or replace. Whoever finds another directory under such a path finds
+ * the event here, too: the kernel queues it before it unlocks the parent directory. */
+static std::unordered_set<std::string> moving(const tt_dirwatch *w)
+{
+    std::unordered_set<std::string> paths;
+    for (size_t o = 0; o < w->held.size();) {
+        auto *e = (const inotify_event *)(w->held.data() + o);
+        o += sizeof *e + e->len;
+        if (!e->len || !(e->mask & IN_ISDIR) || !(e->mask & (IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))) continue;
+        if (auto d = w->wds.find(e->wd); d != w->wds.end()) paths.insert(join(d->second, e->name));
+    }
+    return paths;
+}
+static bool moves(const std::unordered_set<std::string> &paths, std::string rel)   /* rel, or a directory that it is in */
+{
+    while (!paths.empty() && !rel.empty()) {
+        if (paths.count(rel)) return true;
+        const size_t slash = rel.rfind('/');
+        rel.resize(slash == std::string::npos ? 0 : slash);
+    }
+    return false;
+}
+static void read_events_locked(tt_dirwatch *w, char *buf, size_t bufsz)
+{
+    for (;;) {
+        ssize_t r = read(w->ino, buf, bufsz);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        w->held.insert(w->held.end(), buf, buf + r);
+    }
 }
 static bool under(const std::string &p, const std::string &dir)   /* dir itself or below it */
 {
@@ -196,39 +258,65 @@ static void add_watches(tt_dirwatch *w, const std::string &rel, int depth)
     }
     closedir(d);
 }
-static std::vector<dw_dir> watch_seed_dirs_unlocked(uint64_t id, const std::string &root, DWORD filter, std::vector<dw_dir> seeds)
+/* Watches the directories in to_watch (drain lock held, dw_lock not); the known ones among them are to be scanned. */
+static std::vector<dw_dir> watch_new_dirs_unlocked(uint64_t id, char *buf, size_t bufsz)
 {
-    uint32_t mask = watch_mask(filter);
-    std::vector<dw_dir> next;
-    for (auto &sd : seeds) {
-        std::string cpath = sd.rel.empty() ? root : root + "/" + sd.rel;
+    struct found { dw_name name; std::string rel; int wd; };
+    std::vector<found> got;
+    std::vector<dw_dir> scan;
+    std::vector<dw_name> names;
+    pthread_mutex_lock(&dw_lock);
+    if (auto it = live.find(id); it != live.end()) names.swap(it->second->to_watch);
+    pthread_mutex_unlock(&dw_lock);
+    for (const dw_name &name : names) {
         pthread_mutex_lock(&dw_lock);
         auto it = live.find(id);
-        if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
-            pthread_mutex_unlock(&dw_lock);
-            return next;
-        }
-        tt_dirwatch *w = it->second;
-        sd.wd = inotify_add_watch(w->ino, cpath.c_str(), mask);
-        if (sd.wd >= 0) {
-            if (!sd.created || w->wds.count(sd.wd) || w->gone.count(sd.wd)) sd.created = false;   /* (else: moved here since) */
-            else w->fresh[sd.wd];
-            set_path(w, sd.wd, sd.rel);
-            w->unlisted.insert(sd.wd);
+        tt_dirwatch *w = it == live.end() ? nullptr : it->second;
+        if (!w || w->wds.size() + got.size() >= MAX_SUBDIRS) { pthread_mutex_unlock(&dw_lock); break; }
+        if (auto dir = w->wds.find(name.first); dir != w->wds.end() && w->unwatched.count(name)) {
+            const std::string rel = join(dir->second, name.second);
+            const int wd = inotify_add_watch(w->ino, (w->root + "/" + rel).c_str(), watch_mask(w->filter));
+            if (wd >= 0) got.push_back({ name, rel, wd });   /* (else an event will say where it is) */
         }
         pthread_mutex_unlock(&dw_lock);
-        if (sd.wd >= 0 && sd.depth <= 64 && !sd.created) next.push_back(std::move(sd));
     }
-    return next;
+    if (got.empty()) return scan;
+    pthread_mutex_lock(&dw_lock);
+    if (auto it = live.find(id); it != live.end()) {
+        tt_dirwatch *w = it->second;
+        read_events_locked(w, buf, bufsz);
+        const auto paths = moving(w);
+        for (const auto &g : got) {
+            const bool known = w->wds.count(g.wd) || w->gone.count(g.wd);
+            if (moves(paths, g.rel)) {   /* maybe another one: again when that event is handled */
+                if (!known) inotify_rm_watch(w->ino, g.wd);
+                continue;
+            }
+            auto u = w->unwatched.find(g.name);
+            if (u == w->unwatched.end()) continue;   /* (it was there twice) */
+            const bool news = u->second;
+            w->unwatched.erase(u);
+            set_path(w, g.wd, g.rel);
+            if (news) {
+                w->unlisted.erase(g.wd);
+                w->fresh[g.wd];
+                w->to_list.insert(g.wd);
+            } else if (!w->fresh.count(g.wd)) scan.push_back({ g.rel, 1, g.wd });
+        }
+    }
+    pthread_mutex_unlock(&dw_lock);
+    return scan;
 }
 /* scan subdirectories outside dw_lock; pair each inotify_add_watch + w->wds.emplace briefly under dw_lock
  * (re-verifying watch liveness via id) so watcher never stalls global dw_lock on recursive directory scans. */
 static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD filter,
-                                 std::vector<dw_dir> stack)
+                                 std::vector<dw_dir> stack, char *buf, size_t bufsz)
 {
     uint32_t mask = watch_mask(filter);
+    std::set<dw_name> arrived;   /* directories whose arrival is still to be handled: that will watch them */
+    size_t walked = 0;           /* so far in held, which only grows here (drain lock) */
     while (!stack.empty()) {
-        auto [rel, depth, dir_wd, created] = std::move(stack.back());
+        auto [rel, depth, dir_wd] = std::move(stack.back());
         stack.pop_back();
         if (depth > 64) continue;
         std::string path = rel.empty() ? root : root + "/" + rel;
@@ -243,10 +331,23 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD fil
                 struct stat st;
                 dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
             }
-            if (dir) subdirs.push_back(rel.empty() ? std::string(e->d_name) : rel + "/" + e->d_name);
+            if (dir) subdirs.push_back(e->d_name);
         }
         closedir(d);
-        for (const std::string &crel : subdirs) {
+        pthread_mutex_lock(&dw_lock);
+        if (auto it = live.find(id); it != live.end()) {
+            tt_dirwatch *w = it->second;
+            read_events_locked(w, buf, bufsz);
+            while (walked < w->held.size()) {
+                auto *e = (const inotify_event *)(w->held.data() + walked);
+                walked += sizeof *e + e->len;
+                if (e->len && (e->mask & IN_ISDIR) && (e->mask & (IN_CREATE | IN_MOVED_TO))) arrived.insert({ e->wd, e->name });
+            }
+            std::erase_if(subdirs, [&](const std::string &n) { return arrived.count({ dir_wd, n }) || w->unwatched.count({ dir_wd, n }); });
+        }
+        pthread_mutex_unlock(&dw_lock);
+        for (const std::string &name : subdirs) {
+            const std::string crel = join(rel, name);
             std::string cpath = root + "/" + crel;
             pthread_mutex_lock(&dw_lock);
             auto it = live.find(id);
@@ -259,7 +360,7 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD fil
             /* a known descriptor under another path: the directory was moved here before its parent was watched */
             if (wd >= 0) set_path(w, wd, crel);
             else whole = false;
-            bool enter = wd >= 0 && w->unlisted.count(wd);
+            bool enter = wd >= 0 && w->unlisted.count(wd) && !w->fresh.count(wd);
             pthread_mutex_unlock(&dw_lock);
             if (enter && depth + 1 <= 64) stack.push_back({ crel, depth + 1, wd });
         }
@@ -565,8 +666,7 @@ static void rename_barrier(const std::string &dir)
 /* Handles w->held up to an IN_MOVED_FROM that may still get its IN_MOVED_TO and keeps the rest, so the order stays;
  * *dirs: the directories of all such events, each needs a rename_barrier. True: the kernel's queue overflowed here; the
  * caller scans, says so, and comes back for the rest. */
-static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std::vector<dw_dir> *new_dirs,
-                          std::unordered_map<int, std::string> *dirs)
+static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std::unordered_map<int, std::string> *dirs)
 {
     char *buf = w->held.data();
     const size_t n = w->held.size();
@@ -596,13 +696,12 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
         auto *e = (inotify_event *)(buf + off);
         off += sizeof *e + e->len;
         auto it = w->wds.find(e->wd);
-        if (e->mask & IN_IGNORED) { if (it != w->wds.end()) w->wds.erase(it); w->gone.erase(e->wd); w->unlisted.erase(e->wd); w->fresh.erase(e->wd); continue; }
+        if (e->mask & IN_IGNORED) { if (it != w->wds.end()) w->wds.erase(it); w->gone.erase(e->wd); forget(w, e->wd); continue; }
         if (e->mask & IN_Q_OVERFLOW) {
             if (w->subtree) {   /* directories may have come or moved unseen: scan the whole tree again
                                  * shortcut: one moved out unseen is still reported; drop what the scan did not reach when that matters */
-                w->fresh.clear();
+                w->unwatched.clear(); w->to_watch.clear(); w->fresh.clear(); w->to_list.clear();
                 for (const auto &kv : w->wds) w->unlisted.insert(kv.first);
-                new_dirs->push_back({ "", 0, -1 });
             }
             lost = true;
             break;
@@ -632,13 +731,15 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
         if (auto f = w->fresh.find(e->wd); f != w->fresh.end() && e->mask && f->second.insert(e->name).second &&
                                            !(e->mask & (IN_CREATE | IN_MOVED_TO))) {   /* it is older than the watch */
             push_locked(w, comps, ACT_ADDED, name_bit, rel, e->name);
-            if (dir && w->subtree) new_dirs->push_back({ rel + "/" + e->name, 1, -1, true });
+            if (dir) want_watch(w, { e->wd, e->name }, true);
         }
         if (e->mask & IN_CREATE) {
             push_locked(w, comps, ACT_ADDED, name_bit, rel, e->name);
-            if (dir && w->subtree) new_dirs->push_back({ rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1, -1, true });
-        } else if (e->mask & IN_DELETE) push_locked(w, comps, ACT_REMOVED, name_bit, rel, e->name);
-        else if (e->mask & IN_MOVED_FROM) {
+            if (dir && w->subtree) want_watch(w, { e->wd, e->name }, true);
+        } else if (e->mask & IN_DELETE) {
+            push_locked(w, comps, ACT_REMOVED, name_bit, rel, e->name);
+            if (dir) w->unwatched.erase({ e->wd, e->name });
+        } else if (e->mask & IN_MOVED_FROM) {
             /* paired with its IN_MOVED_TO when the target is in the tree */
             auto to_it = moved_to.find(e->cookie);
             inotify_event *nx = to_it == moved_to.end() ? nullptr : to_it->second;
@@ -652,7 +753,10 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 off = start;
                 break;
             }
-            std::string from = rel.empty() ? std::string(e->name) : rel + "/" + e->name;
+            const std::string from = join(rel, e->name);
+            bool news = false;
+            if (dir)
+                if (auto u = w->unwatched.find({ e->wd, e->name }); u != w->unwatched.end()) { news = u->second; w->unwatched.erase(u); }
             if (nx && w->wds.count(nx->wd) && nx->len) {
                 if (auto f = w->fresh.find(nx->wd); f != w->fresh.end()) f->second.insert(nx->name);
                 const bool here = nx->wd == e->wd;
@@ -661,10 +765,13 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                 arrive(w->wds[nx->wd], nx->name, here ? ACT_RENAMED_NEW : ACT_ADDED, name_bit, recased ? e->name : nullptr,
                        [&] { push_locked(w, comps, here ? ACT_RENAMED_OLD : ACT_REMOVED, name_bit, rel, e->name); });
                 if (dir && w->subtree) {   /* the watches stay, under the new path */
-                    std::string to = w->wds[nx->wd].empty() ? std::string(nx->name) : w->wds[nx->wd] + "/" + nx->name;
-                    for (auto &kv : w->wds)
-                        if (under(kv.second, from)) kv.second = to + kv.second.substr(from.size());
-                    new_dirs->push_back({ to, 1, -1 });   /* not watched yet if it was renamed right after its creation */
+                    const std::string to = join(w->wds[nx->wd], nx->name);
+                    for (auto &kv : w->wds) {
+                        if (!under(kv.second, from)) continue;
+                        kv.second = to + kv.second.substr(from.size());
+                        path_changed(w, kv.first);
+                    }
+                    want_watch(w, { nx->wd, nx->name }, news);   /* it has none if it was renamed right after its creation */
                 }
                 nx->mask = 0;   /* reported */
             } else {
@@ -675,7 +782,7 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
                     for (auto k = w->wds.begin(); k != w->wds.end();) {
                         if (!under(k->second, from)) { ++k; continue; }
                         w->gone[k->first] = top + k->second.substr(from.size());
-                        w->unlisted.erase(k->first);
+                        forget(w, k->first);
                         k = w->wds.erase(k);
                     }
                     if (w->gone.size() > MAX_GONE) drop_gone(w, "");
@@ -684,14 +791,15 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
         } else if (e->mask & IN_MOVED_TO) {
             arrive(rel, e->name, ACT_ADDED, name_bit, nullptr, [] {});
             if (dir && w->subtree) {
-                new_dirs->push_back({ rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1, -1 });
-                come_back(w, new_dirs->back().rel);
+                want_watch(w, { e->wd, e->name }, false);
+                come_back(w, join(rel, e->name));
             }
         } else if (e->mask & IN_MODIFY) push_locked(w, comps, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
         else if (e->mask & IN_ATTRIB) push_locked(w, comps, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
         else if ((e->mask & IN_ACCESS) && !dir) push_locked(w, comps, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
     }
     w->held.erase(w->held.begin(), w->held.begin() + (ptrdiff_t)off);
+    w->found -= std::min(w->found, off);
     if (w->held.empty() && w->held.capacity() > 256 << 10) std::vector<char>().swap(w->held);   /* after a burst */
     w->held_pos += off;
     if (w->held.empty()) {   /* still outside and in use there: no reason to wake up for all that; if it comes back, it is a new directory */
@@ -702,40 +810,35 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
     return lost;
 }
 
-static void read_events_locked(tt_dirwatch *w, char *buf, size_t bufsz)
-{
-    for (;;) {
-        ssize_t r = read(w->ino, buf, bufsz);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        w->held.insert(w->held.end(), buf, buf + r);
-    }
-}
 /* What another process made in new directories before they were watched: listed, some directories at a time, and handled as
- * if the kernel had said so. A name without an event of its own by now is older than the watch. Called with the drain lock.
- * shortcut: what came and went, or was renamed, before the watch stays unknown. */
+ * if the kernel had said so. A name whose first event does not make it is older than the watch. Called with the drain lock.
+ * shortcut: what left a directory, or was deleted in it, before its watch stays unknown, and so does what is in a new
+ * directory that leaves the tree before it is listed; needs a source with paths (fanotify) if a program relies on it. */
 static void add_missed(uint64_t id, char *buf, size_t bufsz)
 {
-    std::vector<std::pair<int, std::string>> dirs;   /* descriptor, path */
+    struct listed { int wd; std::string rel, path; bool ok; std::vector<std::pair<std::string, bool>> names; };   /* name, a directory */
+    std::vector<listed> dirs;
     pthread_mutex_lock(&dw_lock);
     if (auto it = live.find(id); it != live.end()) {
-        const tt_dirwatch *w = it->second;
-        for (auto f = w->fresh.begin(); f != w->fresh.end() && dirs.size() < LIST_AT_ONCE; ++f) {
-            auto d = w->wds.find(f->first);
-            dirs.push_back({ f->first, d == w->wds.end() ? std::string() : w->root + "/" + d->second });   /* (none: it left the tree) */
+        tt_dirwatch *w = it->second;
+        while (!w->to_list.empty() && dirs.size() < LIST_AT_ONCE) {
+            const int wd = *w->to_list.begin();
+            w->to_list.erase(w->to_list.begin());
+            const std::string &rel = w->wds[wd];
+            dirs.push_back({ wd, rel, w->root + "/" + rel, false, {} });
         }
     }
     pthread_mutex_unlock(&dw_lock);
     if (dirs.empty()) return;
-    std::vector<std::vector<std::pair<std::string, bool>>> found(dirs.size());   /* name, a directory */
-    for (size_t i = 0; i < dirs.size(); i++) {
-        const int fd = open(dirs[i].second.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* (a link in its place is not in the tree) */
+    for (auto &l : dirs) {
+        const int fd = open(l.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* (a link in its place is not in the tree) */
         DIR *d = fd < 0 ? nullptr : fdopendir(fd);
         if (!d) { if (fd >= 0) close(fd); continue; }
+        l.ok = true;
         while (dirent *e = readdir(d)) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
             struct stat st;
-            found[i].push_back({ e->d_name, e->d_type == DT_DIR ||
+            l.names.push_back({ e->d_name, e->d_type == DT_DIR ||
                 (e->d_type == DT_UNKNOWN && !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode)) });
         }
         closedir(d);
@@ -744,27 +847,33 @@ static void add_missed(uint64_t id, char *buf, size_t bufsz)
     if (auto it = live.find(id); it != live.end()) {
         tt_dirwatch *w = it->second;
         read_events_locked(w, buf, bufsz);
+        const auto paths = moving(w);
+        std::unordered_map<int, listed *> done;
+        for (auto &l : dirs) if (l.ok && !moves(paths, l.rel)) done[l.wd] = &l;   /* (else maybe another one: stays fresh, path_changed) */
+        std::unordered_map<int, std::vector<std::pair<std::string, bool>>> older;   /* and no longer there, or changed since */
         for (size_t o = 0; o < w->held.size();) {
-            auto *e = (inotify_event *)(w->held.data() + o);
+            auto *e = (const inotify_event *)(w->held.data() + o);
             o += sizeof *e + e->len;
-            if (!e->len || !(e->mask & (IN_CREATE | IN_MOVED_TO))) continue;
-            if (auto f = w->fresh.find(e->wd); f != w->fresh.end()) f->second.insert(e->name);
+            if (e->len && e->mask && done.count(e->wd) && w->fresh[e->wd].insert(e->name).second && !(e->mask & (IN_CREATE | IN_MOVED_TO)))
+                older[e->wd].push_back({ e->name, e->mask & IN_ISDIR });
         }
         std::vector<char> add;
-        for (size_t i = 0; i < dirs.size(); i++) {
-            auto f = w->fresh.find(dirs[i].first);
-            if (f == w->fresh.end()) continue;
-            for (const auto &[name, dir] : found[i]) {
-                if (f->second.count(name)) continue;
+        for (const auto &l : dirs) {
+            if (!done.count(l.wd)) continue;
+            auto put = [&](const std::string &name, bool dir) {
                 const size_t len = (name.size() + 16) & ~(size_t)15;
-                const inotify_event e = { f->first, IN_CREATE | (dir ? (uint32_t)IN_ISDIR : 0u), 0, (uint32_t)len };
+                const inotify_event e = { l.wd, IN_CREATE | (dir ? (uint32_t)IN_ISDIR : 0u), 0, (uint32_t)len };
                 add.insert(add.end(), (const char *)&e, (const char *)(&e + 1));
                 add.insert(add.end(), name.begin(), name.end());
                 add.resize(add.size() + len - name.size());
-            }
-            w->fresh.erase(f);
+            };
+            for (const auto &[name, dir] : older[l.wd]) put(name, dir);
+            for (const auto &[name, dir] : l.names) if (!w->fresh[l.wd].count(name)) put(name, dir);
+            w->fresh.erase(l.wd);
+            w->unlisted.erase(l.wd);   /* the directories in it come as changes */
         }
         w->held.insert(w->held.begin(), add.begin(), add.end());
+        w->found += add.size();
         w->held_pos -= add.size();   /* the others keep their place in the stream (wraps around at its start: only compared after adding) */
     }
     pthread_mutex_unlock(&dw_lock);
@@ -772,49 +881,61 @@ static void add_missed(uint64_t id, char *buf, size_t bufsz)
 
 /* Reads and handles one watch's events. A flush ends once those queued when it started are handled: under a stream of
  * renames there is always a last one that may not have ended, so waiting for all would not end before the stream. It
- * watches new directories, too, but lists them only when they are few: more is the watcher's work, or a stream of those would hold it up. */
-static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
+ * watches new directories, too, but lists them only when they are few: more is the watcher's work, or a stream of those would
+ * hold it up. What changed later then comes after them, from the watcher, unless the caller needs it now or it is so much
+ * that handling all of it at once would overflow the program's buffer.
+ * shortcut: so what comes and goes in a directory that this process makes meanwhile may stay unknown. */
+static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, bool now = false)
 {
     uint64_t end = 0, goal = 0;
     const bool lister = !flush || wake_fd < 0;
     pthread_mutex_lock(&dw_lock);
     auto l = live.find(id);
-    const std::shared_ptr<dw_drain> drain = l == live.end() ? nullptr : l->second->drain;
+    auto wait = [&](const tt_dirwatch *w) {
+        if (lister || now || !w->behind) return false;
+        int unread = 0;
+        ioctl(w->ino, FIONREAD, &unread);
+        return w->held.size() - w->found + (size_t)unread < LATER;
+    };
+    const std::shared_ptr<dw_drain> drain = l == live.end() || wait(l->second) ? nullptr : l->second->drain;
     pthread_mutex_unlock(&dw_lock);
     if (!drain) return;
     for (bool first = true, more = true; more; first = false) {
         std::vector<dw_completion> comps;
-        std::vector<dw_dir> new_dirs;
+        std::vector<dw_dir> scan;
         std::unordered_map<int, std::string> dirs;
         std::string wroot;
         DWORD wfilter = 0;
-        bool lost = false;
+        bool lost = false, idle = true;
         more = false;
         drain->lock();
         pthread_mutex_lock(&dw_lock);
         auto it = live.find(id);
-        if (it != live.end()) {
+        if (it != live.end() && !(first && wait(it->second))) {
             tt_dirwatch *w = it->second;
             w->settled = std::max(w->settled, end);   /* the barriers of the last round came after reading up to there */
             read_events_locked(w, buf, bufsz);
             end = w->held_pos + w->held.size();
             if (first) goal = end;
-            if (!w->held.empty()) lost = handle_events(w, &comps, &new_dirs, &dirs);
+            if (!w->held.empty()) lost = handle_events(w, &comps, &dirs);
             more = !w->held.empty();
             if (!lister && w->held_pos >= goal) more = false;   /* later events: the watcher's */
-            if (!new_dirs.empty()) { wroot = w->root; wfilter = w->filter; }
+            idle = !lost && w->held.empty() && w->to_watch.empty() && w->to_list.empty();
+            if (!idle) { wroot = w->root; wfilter = w->filter; }
+            if (lost && w->subtree) for (const auto &kv : w->wds) if (kv.second.empty()) scan.push_back({ "", 0, kv.first });
         }
         if (!comps.empty()) dw_completing++;
         pthread_mutex_unlock(&dw_lock);
         /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
          * immediately create files inside the new dir without racing inotify_add_watch, then complete
          * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
-        if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
+        if (!idle && !lost) scan = watch_new_dirs_unlocked(id, buf, bufsz);
         complete_all_unlocked(comps);
+        if (idle) { drain->unlock(); return; }
         if (lost) {   /* "enumerate again": what changes after that enumeration must be seen, so scan before saying it.
                        * bug: the request was taken before the scan, and every CancelIo waited for its completion */
-            add_subdirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
-            new_dirs.clear();
+            add_subdirs_unlocked(id, wroot, wfilter, std::move(scan), buf, bufsz);
+            scan.clear();
             comps.clear();
             pthread_mutex_lock(&dw_lock);
             if (auto l2 = live.find(id); l2 != live.end()) {
@@ -828,13 +949,15 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
             end = 0;   /* no barriers yet for the rest */
         }
         /* (still with the drain lock: who sees a later change reported may rely on these directories being watched) */
-        if (!new_dirs.empty()) add_subdirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
+        if (!scan.empty()) add_subdirs_unlocked(id, wroot, wfilter, std::move(scan), buf, bufsz);
         /* The watcher: all that are new now, before any later event, so that no earlier change is reported after many later
-         * ones. A flush for the same reason does it when they are few.
-         * shortcut: with more the order is that of the listing; keep later events back when a program relies on it */
+         * ones. A flush for the same reason does it when they are few. */
         size_t left = 0;
         pthread_mutex_lock(&dw_lock);
-        if (auto l2 = live.find(id); l2 != live.end()) left = l2->second->fresh.size();
+        if (auto l2 = live.find(id); l2 != live.end()) {
+            left = l2->second->to_list.size();
+            l2->second->behind = left > LIST_AT_ONCE;
+        }
         pthread_mutex_unlock(&dw_lock);
         while (left && (lister || left <= LIST_AT_ONCE)) {
             add_missed(id, buf, bufsz);
@@ -844,23 +967,27 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
             drain->lock();
         }
         pthread_mutex_lock(&dw_lock);
-        if (auto l3 = live.find(id); l3 != live.end() && (!l3->second->fresh.empty() || !l3->second->held.empty())) {
-            if (lister) more = true;
-            else if (!more) eventfd_write(wake_fd, 1);
+        if (auto l3 = live.find(id); l3 != live.end()) {
+            tt_dirwatch *w = l3->second;
+            if (lister) w->behind = false;
+            if (!w->to_list.empty() || !w->to_watch.empty() || !w->held.empty()) {
+                if (lister) more = true;
+                else if (!more) eventfd_write(wake_fd, 1);
+            }
         }
         pthread_mutex_unlock(&dw_lock);
         drain->unlock();
         if (more) for (const auto &d : dirs) rename_barrier(d.second);
     }
 }
-static void drain_all(char *buf, size_t bufsz, bool flush)
+static void drain_all(char *buf, size_t bufsz, bool flush, bool now = false)
 {
     std::vector<uint64_t> ids;
     pthread_mutex_lock(&dw_lock);
     ids.reserve(live.size());
     for (const auto &kv : live) ids.push_back(kv.first);
     pthread_mutex_unlock(&dw_lock);
-    for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, flush);
+    for (uint64_t id : ids) drain_watch_by_id(id, buf, bufsz, flush, now);
 }
 
 /* file_path.cpp: RemoveDirectory removed (dev, ino). inotify reports nothing for it while the watching handle keeps the
@@ -882,11 +1009,11 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
     complete_all_unlocked(comps);
 }
 
-extern "C" void tt_dirwatch_flush(void)
+extern "C" void tt_dirwatch_flush(bool now)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
     alignas(inotify_event) char buf[4096];
-    drain_all(buf, sizeof buf, true);
+    drain_all(buf, sizeof buf, true, now);
 }
 
 static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* relative to root; "": not below it */
@@ -907,7 +1034,7 @@ std::string tt_dirwatch_replacing(const char *dst)
     const bool seen = std::any_of(live.begin(), live.end(), [&](const auto &kv) { return !below_root(kv.second, p).empty(); });
     pthread_mutex_unlock(&dw_lock);
     if (!seen) return {};   /* (both flushes read every watch) */
-    tt_dirwatch_flush();
+    tt_dirwatch_flush(true);
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) kv.second->replacing.push_back(rel);
     pthread_mutex_unlock(&dw_lock);
@@ -916,7 +1043,7 @@ std::string tt_dirwatch_replacing(const char *dst)
 void tt_dirwatch_replaced(const std::string &p)
 {
     if (p.empty()) return;
-    tt_dirwatch_flush();
+    tt_dirwatch_flush(true);
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) {
         auto &r = kv.second->replacing;

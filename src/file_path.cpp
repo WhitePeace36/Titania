@@ -406,7 +406,7 @@ static bool path_has_wildcards(const char *p)
         p += 4;
     return strpbrk(p, "*?") != nullptr;
 }
-extern "C" void tt_dirwatch_flush(void);
+extern "C" void tt_dirwatch_flush(bool now);
 void tt_dirwatch_root_removed(dev_t dev, ino_t ino);   /* dirwatch.cpp */
 
 static BOOL u8_RemoveDirectory(LPCSTR p)
@@ -423,7 +423,7 @@ static BOOL u8_RemoveDirectory(LPCSTR p)
     bool dir = u && !lstat(u, &st) && S_ISDIR(st.st_mode);
     BOOL r = delete_path(p, u, true); free(u);
     if (r && dir) tt_dirwatch_root_removed(st.st_dev, st.st_ino);   /* a ReadDirectoryChangesW on it: STATUS_DELETE_PENDING */
-    if (r) tt_dirwatch_flush();
+    if (r) tt_dirwatch_flush(false);
     return r;
 }
 PATH_API_W(RemoveDirectory)
@@ -510,7 +510,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
         tt_ci_cache_invalidate_dir(u);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
-        tt_dirwatch_flush();
+        tt_dirwatch_flush(false);   /* (what is made in it before its watch is found later) */
     }
     free(u);
     return r;
