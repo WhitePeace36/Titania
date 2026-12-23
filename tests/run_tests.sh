@@ -3805,6 +3805,17 @@ run "test_perf_storm_net_fs_ldr_1440 (Wave 1440 Performance Storm Suite 8a: UDP 
 run "test_heap_4k_tcache_1440 (Wave 1440: 4..16 KiB LFH per-thread cache, batch refill/flush, cross-thread free, HeapReAlloc/HeapWalk/HeapValidate/HeapCompact/HeapDestroy)" "TEST_HEAP_4K_TCACHE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_heap_4k_tcache_1440.exe
 run "test_opt_reg_rwlock_1440 (Wave 1440: Registry striped rwlock, single-pass locate symlinks, concurrent RW/delete/notify stress & 8T RO scaling)" "TEST_OPT_REG_RWLOCK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_reg_rwlock_1440.exe
 run "test_opt_sync_dup_ntq_1440 (Wave 1440 opt: 64-stripe handle table, TLS object cache, SRW_WBARRIER, IOCP Dekker/depth & TOD TZ cache)" "TEST_OPT_SYNC_DUP_NTQ_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_sync_dup_ntq_1440.exe
+run "test_clocks_1440 (no clock goes back or past another on any thread, a new file is not older than the system time, the CRTs' time() is the system time's clock and not the exact one, the calendar from 1601 to 9999, memory counters)" "CLOCKS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_clocks_1440.exe
+run "test_clocks_1440 on the time stamp counter (TITANIA_TEST_TSC_CLOCK=1: the clock without the kernel's help, also in 32-bit programs)" "CLOCKS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_TSC_CLOCK=1 ../titania test_clocks_1440.exe order
+run "test_clocks_1440 zones (TimeZoneId: the page, NtQuerySystemInformation and GetTimeZoneInformation agree, 0 without daylight saving time)" "CLOCKS 1440 ZONES OK" sh -c 'while read -r tz want bias; do env TZ="$tz" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_clocks_1440.exe zone $want $bias </dev/null || exit 1; done <<Z
+Asia/Tokyo none -540
+UTC none 0
+Europe/Vienna dst -60
+Europe/Dublin dst 0
+America/New_York dst 300
+Australia/Sydney dst -600
+Z
+echo CLOCKS 1440 ZONES OK'
 run "test_gdi_blt_lock_stress_1440 (Wave 1440: parallel GDI BitBlt/SelectObject/DC churn lifetime, exclusivity & invalidation stress)" "TEST_GDI_BLT_LOCK_STRESS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_gdi_blt_lock_stress_1440.exe
 run "test_fs_ci_cache_1440 (Wave 1440: CI directory cache invalidation, share-mode solo->xproc handoff, stale delete-pending crash recovery, 0444 dir EACCES & concurrent replace)" "TEST_FS_CI_CACHE_1440 OK" sh -c 'd="/tmp/tt_noexec_1440_$$"; mkdir -p "$d" && : >"$d/inside.txt" && chmod 0444 "$d"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TT_TEST_NOEXEC_DIR="Z:$d" ../titania test_fs_ci_cache_1440.exe; rc=$?; chmod 0755 "$d" 2>/dev/null; rm -rf "$d"; exit $rc'
 run "test_opt_vm_alloc_prot_1440 (Wave 1440 opt: multi-page VEH ws_evict, raw longjmp VEH frame_left, VirtualLock release zeroing & lazy export dir under PAGE_GUARD)" "TEST_OPT_VM_ALLOC_PROT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_vm_alloc_prot_1440.exe

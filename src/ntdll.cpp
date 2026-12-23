@@ -18,6 +18,7 @@
 #include "util/filetime.h"
 #include "util/fd_io.h"
 #include "util/clock_sync.h"
+#include "util/proc_numbers.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
 #include "util/ascii.h"
@@ -3220,8 +3221,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             return ST_INFO_LENGTH_MISMATCH;
         }
         int64_t tod[6] = {};
-        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-        int64_t cur = to_ft(now), boot = (int64_t)tt_boot_filetime_100ns_at((uint64_t)cur);
+        /* CurrentTime is the page's SystemTime, as GetSystemTimeAsFileTime's (bug: the exact clock, up to a tick ahead of what a
+         * program read after it) */
+        int64_t cur = (int64_t)tt_kuser_system_time(), boot = (int64_t)tt_boot_filetime_100ns_at((uint64_t)cur);
         if (boot > cur) boot = cur;
         /* Lock-free seqlock TZ bias cache keyed by whole second: avoids hammering glibc's global
          * tzset_lock on every poll while staying exact across DST transitions. */
@@ -3233,7 +3235,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             pthread_mutex_t lock;
         };
         static TzBiasCache tz_cache = { 0, 1u, INT64_MIN, 0, PTHREAD_MUTEX_INITIALIZER };
-        int64_t sec = (int64_t)now.tv_sec;
+        int64_t sec = tt_ft100_to_unix_timespec((uint64_t)cur).tv_sec;
         int64_t tz_bias = 0;
         uint32_t tz_id = 1u;
         bool hit = false;
@@ -3245,9 +3247,10 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (__builtin_expect(__atomic_load_n(&tz_cache.seq, __ATOMIC_RELAXED) == s1, 1)) hit = true;
         }
         if (__builtin_expect(!hit, 0)) {
-            time_t tsec = now.tv_sec; struct tm lt; localtime_r(&tsec, &lt);
+            time_t tsec = (time_t)sec; struct tm lt; localtime_r(&tsec, &lt);
             tz_bias = -(int64_t)lt.tm_gmtoff * 10000000LL;
-            tz_id = lt.tm_isdst > 0 ? 2u : 1u;
+            extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
+            tz_id = tt_tz_id_now();
             if (pthread_mutex_trylock(&tz_cache.lock) == 0) {
                 uint32_t s = tz_cache.seq;
                 __atomic_store_n(&tz_cache.seq, s + 1u, __ATOMIC_RELEASE);
@@ -3262,7 +3265,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         tod[0] = boot;
         tod[1] = cur;
         tod[2] = tz_bias;                               /* TimeZoneBias */
-        tod[3] = (int64_t)tz_id;                        /* TimeZoneId: DAYLIGHT / STANDARD */
+        tod[3] = (int64_t)tz_id;                        /* TimeZoneId: GetTimeZoneInformation's */
         tod[5] = (int64_t)tt_suspend_bias_100ns();      /* SleepTimeBias */
         if (len) memcpy(b, tod, len);
         if (ret) memcpy(ret, &len, sizeof len);
@@ -4263,17 +4266,13 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
-        if (FILE *f = fopen(ppath, "re")) {
-            char line[160];
-            while (fgets(line, sizeof line, f)) {
-                unsigned long long kb = 0;
-                if (sscanf(line, "VmPeak: %llu kB", &kb) == 1) vm_peak = kb * 1024ull;
-                else if (sscanf(line, "VmSize: %llu kB", &kb) == 1) vm_size = kb * 1024ull;
-                else if (sscanf(line, "VmHWM: %llu kB", &kb) == 1) vm_hwm = kb * 1024ull;
-                else if (sscanf(line, "VmRSS: %llu kB", &kb) == 1) vm_rss = kb * 1024ull;
-                else if (sscanf(line, "VmData: %llu kB", &kb) == 1) vm_data = kb * 1024ull;
-            }
-            fclose(f);
+        if (int fd = open(ppath, O_RDONLY | O_CLOEXEC); fd >= 0) {
+            static constexpr std::string_view names[] = { "VmPeak:", "VmSize:", "VmHWM:", "VmRSS:", "VmData:" };
+            long long kb[5];
+            tt_proc_numbers(fd, names, 5, kb);
+            close(fd);
+            auto bytes = [&](int i) { return kb[i] > 0 ? (unsigned long long)kb[i] * 1024 : 0ull; };
+            vm_peak = bytes(0); vm_size = bytes(1); vm_hwm = bytes(2); vm_rss = bytes(3); vm_data = bytes(4);
         }
         if (pid == (DWORD)tt_self_pid()) {
             uint64_t pool_free = __atomic_load_n(&tt_k32::vm_free_bytes, __ATOMIC_RELAXED);

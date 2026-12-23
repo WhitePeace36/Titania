@@ -474,7 +474,9 @@ static void test_ac12_tod_tzid(void)
     CHECK(pNtQuerySystemInformation(3 /* SystemTimeOfDayInformation */, buf, sizeof(buf), &ret) == 0 && ret == 48);
     ULONG tzid = *(ULONG *)(buf + 24);
     ULONG kuser_tzid = *(volatile ULONG *)0x7FFE0240;
-    CHECK(tzid == 1 || tzid == 2);
+    TIME_ZONE_INFORMATION tzi;
+    ULONG want = GetTimeZoneInformation(&tzi);
+    CHECK(want <= 2 && tzid == want);   /* Windows 11 26100 in a zone without daylight saving time: 0 (the check was "1 or 2") */
     CHECK(tzid == kuser_tzid);
 }
 

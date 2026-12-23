@@ -120,6 +120,10 @@ for a second (it recalibrates in the first frame after every resume). What follo
   stopped. A session without audio runs on the system time source and skips the suspended time.
 - The CRT's `clock()` is QPC since its first call (the UCRT's is QPC since the CRT started,
   msvcrt.dll's the system time since the process started; both count suspend).
+- The page's SystemTime (`GetSystemTimeAsFileTime`, `GetSystemTime`) is CLOCK_REALTIME_COARSE, the
+  time of the kernel's last tick, which it also stamps files with: a file made after the time was
+  read is never older. Kernels with ticks longer than 1 ms get the exact clock, whose steps stay
+  within Windows' 2 ms; there a new file can still be a tick older.
 - Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
   interval reads CLOCK_MONOTONIC and never mixes the two.
 
@@ -127,4 +131,5 @@ for a second (it recalibrates in the first frame after every resume). What follo
 suspend of N ms and 51 ns for the tests; `-N` puts CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC, as a
 time namespace can (the difference keeps its sign in conversions; only the page's unsigned
 InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
-N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
+N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread; `TITANIA_TEST_TSC_CLOCK=1`:
+QPC and the tick counts from the time stamp counter also where Linux' own clock source is another one); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).

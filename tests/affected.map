@@ -9290,3 +9290,11 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/util/muldiv64.h            ^test_clocks_1440\b
+src/util/proc_numbers.h        ^test_clocks_1440\b
+src/util/clock_sync.h          ^test_clocks_1440\b
+src/kernel32_ext.cpp           ^test_clocks_1440\b
+src/kernel32_sysinfo.cpp       ^(test_clocks_1440|test_thread_times_1440)\b
+src/perflib.cpp                ^test_clocks_1440\b
+tests/test_clocks_1440.c       ^test_clocks_1440\b
+src/msvcrt_time.cpp            ^test_clocks_1440\b

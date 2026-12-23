@@ -268,6 +268,8 @@ static DWORD WINAPI tod_poll_thread(LPVOID arg)
 {
     pNtQuerySystemInformation_t qsi = (pNtQuerySystemInformation_t)arg;
     int64_t prev_cur = 0;
+    TIME_ZONE_INFORMATION tzi;
+    DWORD want = GetTimeZoneInformation(&tzi);   /* Windows 11 26100 in a zone without daylight saving time: 0 (the check was "1 or 2") */
     for (int i = 0; i < 500; i++) {
         MyTOD tod;
         ULONG rl = 0;
@@ -275,7 +277,7 @@ static DWORD WINAPI tod_poll_thread(LPVOID arg)
         CHECK(st == 0 && rl == sizeof(tod), "QSI TOD st=%#lx rl=%lu", (unsigned long)st, (unsigned long)rl);
         CHECK(tod.BootTime > 0 && tod.CurrentTime >= tod.BootTime && tod.CurrentTime >= prev_cur,
               "QSI TOD monotonic");
-        CHECK(tod.TimeZoneId == 1 || tod.TimeZoneId == 2, "QSI TOD tz_id=%lu", (unsigned long)tod.TimeZoneId);
+        CHECK(want <= 2 && tod.TimeZoneId == want, "QSI TOD tz_id=%lu, GetTimeZoneInformation %lu", (unsigned long)tod.TimeZoneId, (unsigned long)want);
         prev_cur = tod.CurrentTime;
     }
     return 0;

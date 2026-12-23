@@ -9,6 +9,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/muldiv64.h"
 #include "util/wow64_mirror.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -156,16 +157,27 @@ static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { ret
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
- * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. */
-static __thread uint64_t qpc_thread_floor;
+ * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. Read and written in one piece, also on
+ * i386: a signal between two halves would leave a floor 7 minutes ahead. */
+alignas(8) static __thread uint64_t qpc_thread_floor;
 
+/* a field of tt_qpc_tsc_state (the sequence number says whether the halves belong together) */
+static TT_K32_AI uint64_t tsc_field(const uint64_t *p)
+{
+#ifdef __i386__
+    const uint32_t *h = (const uint32_t *)p;
+    return (uint64_t)__atomic_load_n(h + 1, __ATOMIC_RELAXED) << 32 | __atomic_load_n(h, __ATOMIC_RELAXED);
+#else
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
 /* Lock-free ms_abi leaf invariant-TSC QPC (10 MHz, 100 ns ticks), synced every 1 ms by kuser.cpp.
  * Zero XMM6-15 spills, zero SysV calls, zero vDSO calls on the fast path; falls back to CLOCK_BOOTTIME
  * on non-invariant/non-tsc clocksource, before calibration, during suspend tests, or out-of-window dtsc. */
 static TT_K32_AI uint64_t qpc_fast_100ns(void)
 {
     uint64_t v = 0;
-#ifdef __x86_64__
+    uint32_t rem;
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
         /* an update under way (odd seq: ~100 cycles) is waited out for up to 64 pauses: the slow path's CLOCK_BOOTTIME
@@ -179,31 +191,30 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
             uint32_t lo, hi;
             __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
             uint64_t tsc = ((uint64_t)hi << 32) | lo;
-            uint64_t tsc0 = __atomic_load_n(&tt_qpc_tsc_state.tsc0, __ATOMIC_RELAXED);
-            uint64_t boot0_ns = __atomic_load_n(&tt_qpc_tsc_state.boot0_ns, __ATOMIC_RELAXED);
-            uint64_t mul_ns = __atomic_load_n(&tt_qpc_tsc_state.mul_ns, __ATOMIC_RELAXED);
-            uint64_t max_dtsc = __atomic_load_n(&tt_qpc_tsc_state.max_dtsc, __ATOMIC_RELAXED);
+            uint64_t tsc0 = tsc_field(&tt_qpc_tsc_state.tsc0);
+            uint64_t boot0_ns = tsc_field(&tt_qpc_tsc_state.boot0_ns);
+            uint64_t mul_ns = tsc_field(&tt_qpc_tsc_state.mul_ns);
+            uint64_t max_dtsc = tsc_field(&tt_qpc_tsc_state.max_dtsc);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) == s1, 1)) {
                 uint64_t dtsc = tsc - tsc0;
-                if (__builtin_expect(dtsc <= max_dtsc, 1)) {
-                    v = (boot0_ns + (uint64_t)(((__uint128_t)dtsc * mul_ns) >> 32)) / 100;
+                if (__builtin_expect(dtsc <= max_dtsc, 1)) {   /* (max_dtsc: 0.1 s, less than 2^32) */
+                    uint32_t frac = 0;
+                    v = tt_div64_32(boot0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac), 100, &rem);
                     goto clamp;
                 }
                 break;
             }
         }
     }
-#endif
     v = ms_qpc_100ns_slow();
-#ifdef __x86_64__
 clamp:
-#endif
-    uint64_t prev = qpc_thread_floor;
+    uint64_t prev = __atomic_load_n(&qpc_thread_floor, __ATOMIC_RELAXED);
     if (__builtin_expect(v < prev, 0)) v = prev;
-    else qpc_thread_floor = v;
+    else __atomic_store_n(&qpc_thread_floor, v, __ATOMIC_RELAXED);
     return v;
 }
+static TT_K32_AI uint64_t tick_fast_ms(void) { uint32_t rem; return tt_div64_32(qpc_fast_100ns() + tt_tick_offset_100ns, 10000, &rem); }
 /* Direct leaf WINAPI entry point shared with src/rtl_sync.cpp so RtlQueryPerformanceCounter,
  * QueryPerformanceCounter, and NtQueryPerformanceCounter enforce one per-thread monotonic floor. */
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
@@ -214,13 +225,13 @@ static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { if (__b
 static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { if (__builtin_expect(!f, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *f = 10000000; return TRUE; }
 /* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
-static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
-static WINAPI TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return (qpc_fast_100ns() + tt_tick_offset_100ns) / 10000; }
-static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
+static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)tick_fast_ms(); }
+static WINAPI TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return tick_fast_ms(); }
+static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)tick_fast_ms(); }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {
     if (__builtin_expect(!ft, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft)
@@ -242,7 +253,7 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQuerySystemTime(LONGLONG *t)
 {
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (__builtin_expect(!tt_probe_write_range(t, sizeof(LONGLONG), &pst), 0)) return pst;
-    LONGLONG v = (LONGLONG)(__builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow());
+    LONGLONG v = (LONGLONG)(tt_kuser_system_time());
     memcpy(t, &v, sizeof v);
     return 0;
 }
@@ -262,10 +273,10 @@ static WINAPI TT_K32_NOSP NTSTATUS tt_NtQueryPerformanceCounter(LONGLONG *c, LON
 static TT_K32_AI bool ticks_to_systemtime_inline(int64_t t, WORD *f)
 {
     if (t < 0) return false;
-    int64_t ms = t / 10000, days = ms / 86400000, rem = ms % 86400000;
-    int64_t z = days + 584694, era = z / 146097, doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    int64_t mp = (5 * doy + 2) / 153, m = mp < 10 ? mp + 3 : mp - 9;
+    uint32_t sub, rem, days = (uint32_t)tt_div64_32(tt_div64_32((uint64_t)t, 10000, &sub), 86400000, &rem);   /* the rest fits 32 bits */
+    uint32_t z = days + 584694, era = z / 146097, doe = z % 146097;
+    uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint32_t mp = (5 * doy + 2) / 153, m = mp < 10 ? mp + 3 : mp - 9;
     f[0] = (WORD)(yoe + era * 400 + (m <= 2)); f[1] = (WORD)m; f[2] = (WORD)((days + 1) % 7);   /* 1601-01-01: Monday */
     f[3] = (WORD)(doy - (153 * mp + 2) / 5 + 1);
     f[4] = (WORD)(rem / 3600000); f[5] = (WORD)(rem / 60000 % 60); f[6] = (WORD)(rem / 1000 % 60); f[7] = (WORD)(rem % 1000);
@@ -290,7 +301,8 @@ static WINAPI __attribute__((noinline, cold)) int64_t local_gmtoff_100ns_slow(ui
 }
 static TT_K32_AI int64_t local_gmtoff_100ns(uint64_t utc_ticks)
 {
-    uint64_t min64 = utc_ticks / 600000000ULL;
+    uint32_t rem;
+    uint64_t min64 = tt_div64_32(utc_ticks, 600000000, &rem);
     uint32_t min_key = (min64 > 0 && min64 <= 0xFFFFFFFFULL) ? (uint32_t)min64 : 0u;
     uint64_t cached = __atomic_load_n(&g_local_tz_cache, __ATOMIC_ACQUIRE);
     if (__builtin_expect(min_key != 0 && (uint32_t)(cached >> 32) == min_key, 1))
@@ -300,13 +312,13 @@ static TT_K32_AI int64_t local_gmtoff_100ns(uint64_t utc_ticks)
 static WINAPI TT_K32_NOSP void tt_GetSystemTime(SYSTEMTIME *st)
 {
     if (__builtin_expect(!st, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     ticks_to_systemtime_inline((int64_t)t, (WORD *)st);
 }
 static WINAPI TT_K32_NOSP void tt_GetLocalTime(SYSTEMTIME *st)
 {
     if (__builtin_expect(!st, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     int64_t lt = (int64_t)t + local_gmtoff_100ns(t);
     if (__builtin_expect(lt < 0, 0)) lt = 0;
     ticks_to_systemtime_inline(lt, (WORD *)st);
@@ -351,7 +363,7 @@ static WINAPI TT_K32_NOSP BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FIL
 static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
 {
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    uint64_t now = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t now = tt_kuser_system_time();
     uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) + local_gmtoff_100ns(now);
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
     return TRUE;
@@ -397,18 +409,21 @@ static void rule_date(time_t utc, long off_before, SYSTEMTIME *st)
     st->wMilliseconds = ms;
 }
 static void copy_name(WCHAR *dst, const WCHAR *src) { size_t n = tt_wcslen(src); if (n > 31) n = 31; memcpy(dst, src, n * 2); dst[n] = 0; }
-/* fills tz for a year; returns TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) for now, TIME_ZONE_ID_UNKNOWN (0) without DST.
- * The same rules as gen/gen_timezones.py year_tzi (the Time Zones keys): keep both in step. */
-static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
+static uint32_t zone_gen = 1;   /* counts what can have changed the zone of localtime_r */
+/* a year's offsets: segment k from beg[k] with off[k]; change k (k >= 1) at beg[k], from off[k - 1]; Windows' year is
+ * the segments bi to bj */
+struct year_offsets {
+    enum { MAXSEG = 32 };
+    long off[MAXSEG]; time_t beg[MAXSEG + 1];
+    int bi, bj;
+};
+static void scan_year(int year, year_offsets *y)
 {
-    tzset();
-    memset(tz, 0, sizeof *tz);
+    enum { MAXSEG = year_offsets::MAXSEG };
+    long *off = y->off; time_t *beg = y->beg;
     struct tm jan = {}; jan.tm_year = year - 1900; jan.tm_mday = 1;
     struct tm dec = jan; dec.tm_year++;
     time_t start = timegm(&jan), end = timegm(&dec);
-    /* the year's offsets: segment k from beg[k] with off[k]; change k (k >= 1) at beg[k], from off[k - 1] */
-    enum { MAXSEG = 32 };
-    long off[MAXSEG]; time_t beg[MAXSEG + 1];
     int n = 1;
     off[0] = gmtoff_at(start); beg[0] = start;
     for (time_t t = start; t < end && n < MAXSEG; ) {       /* day steps; DST periods are never shorter than a day */
@@ -430,6 +445,26 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
             if (beg[j + 1] - beg[i] > best) { best = beg[j + 1] - beg[i]; bi = i; bj = j; }
         }
     }
+    y->bi = bi; y->bj = bj;
+}
+/* TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) at time now of that year, TIME_ZONE_ID_UNKNOWN (0) without DST */
+static DWORD year_zone_id(const year_offsets &y, time_t now)
+{
+    if (y.bi == y.bj) return 0;
+    long dst = y.off[y.bi];   /* a single change (a new offset): the old one is the daylight time, whatever its sign */
+    if (y.bj - y.bi > 1) for (int k = y.bi + 1; k <= y.bj; k++) if (y.off[k] > dst) dst = y.off[k];
+    return gmtoff_at(now) == dst ? 2 : 1;
+}
+/* fills tz for a year; returns its id for now. The same rules as gen/gen_timezones.py year_tzi (the Time Zones keys): keep
+ * both in step. */
+static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
+{
+    tzset();
+    __atomic_add_fetch(&zone_gen, 1, __ATOMIC_RELEASE);
+    memset(tz, 0, sizeof *tz);
+    year_offsets y; scan_year(year, &y);
+    const long *off = y.off; const time_t *beg = y.beg; const int bi = y.bi, bj = y.bj;
+    const DWORD id = year_zone_id(y, time(NULL));
     long first = off[bi], std_off = first, dst_off = first;
     int std_first = 0, std_last = 0, dst_first = 0, dst_last = 0;   /* the changes to each offset (0: none) */
     for (int k = bi + 1; k <= bj; k++) {
@@ -457,10 +492,10 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
     if (bi == bj) {                                                    /* no DST this year */
         static const WCHAR utc[] = { 'U', 'T', 'C', 0 };
         tz->DaylightBias = wcs_eq(k, utc) ? 0 : -60;                   /* as Windows' Time Zones keys */
-        return 0;
+        return id;
     }
     SYSTEMTIME jan1 = {}; jan1.wMonth = 1; jan1.wDay = 1;                /* one change (a new offset): Windows' 1 January form */
-    struct tm j1; gmtime_r(&start, &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
+    struct tm j1; gmtime_r(&beg[0], &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
     if (bj - bi == 1) {
         /* Single transition in the year (e.g. permanent offset change): new offset is Bias,
          * transition is StandardDate, DaylightDate is Jan 1, DaylightBias = -(old - new). */
@@ -468,14 +503,14 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
         tz->DaylightBias = (LONG)(-(off[bi] - off[bj]) / 60);
         rule_date(beg[bj], off[bi], &tz->StandardDate);
         tz->DaylightDate = jan1;
-        return gmtoff_at(time(NULL)) == off[bi] ? 2 : 1;
+        return id;
     }
     tz->DaylightBias = (LONG)(-(dst_off - std_off) / 60);
     /* more than two changes (Ramadan breaks): the other offset's period from its first start to its last end */
     int to_std = first == std_off ? std_last : std_first, to_dst = first == std_off ? dst_first : dst_last;
     if (to_std) rule_date(beg[to_std], off[to_std - 1], &tz->StandardDate); else tz->StandardDate = jan1;
     if (to_dst) rule_date(beg[to_dst], off[to_dst - 1], &tz->DaylightDate); else tz->DaylightDate = jan1;
-    return gmtoff_at(time(NULL)) == dst_off ? 2 : 1;
+    return id;
 }
 /* the year's rules take a scan of the year (~370 localtime calls + ICU): programs that ask per log line
  * get the answer of the last minute for the same year and TZ; whether DST is on now is worked out each time */
@@ -487,6 +522,37 @@ void tt_tz_invalidate_cache(void)
     __atomic_store_n(&g_local_tz_cache, 0, __ATOMIC_RELEASE);
     tt::ScopedWrLock l(zcache_lock);
     memset(zcache, 0, sizeof(zcache));
+    __atomic_add_fetch(&zone_gen, 1, __ATOMIC_RELEASE);
+}
+/* the id of the host's zone now (year_zone_id): the year is looked at again when it, the offset or the zone changes */
+static DWORD host_zone_id(void)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t gen; static int year; static long off; static DWORD id;
+    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    uint32_t g = __atomic_load_n(&zone_gen, __ATOMIC_ACQUIRE);
+    tt::ScopedLock l(lock);
+    if (gen != g || year != tm.tm_year || off != tm.tm_gmtoff) {
+        year_offsets y; scan_year(tm.tm_year + 1900, &y);
+        id = year_zone_id(y, now);
+        gen = g; year = tm.tm_year; off = tm.tm_gmtoff;
+    }
+    return id;
+}
+/* a zone the program set: without the dates it has no daylight saving time */
+static DWORD set_zone_id(const TIME_ZONE_INFORMATION &tz)
+{
+    if (tz.StandardDate.wMonth == 0 || tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
+    return host_zone_id() == 2 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
+}
+extern bool tt_get_tz_override(void *tzi_out);   /* kernelbase_p3_ext.cpp */
+/* What GetTimeZoneInformation returns, for the page (kuser.cpp) and NtQuerySystemInformation: without the zone's names, for
+ * which ICU would be loaded at every start. Bug: tm_isdst, which does not tell a zone without daylight saving time
+ * (Windows: 0) and is the other way round in Ireland. */
+DWORD tt_tz_id_now(void)
+{
+    TIME_ZONE_INFORMATION tz;
+    return tt_get_tz_override(&tz) ? set_zone_id(tz) : host_zone_id();
 }
 static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
@@ -541,12 +607,7 @@ static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
     if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    extern bool tt_get_tz_override(void *tzi_out);
-    if (tt_get_tz_override(tz)) {
-        if (tz->StandardDate.wMonth == 0 || tz->DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
-        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
-    }
+    if (tt_get_tz_override(tz)) return set_zone_id(*tz);
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, tz, nullptr);
 }
@@ -556,18 +617,8 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     if (!tt_mem_writable(dtz, sizeof *dtz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
     memset(dtz, 0, sizeof *dtz);
     extern bool tt_get_dtz_override(void *dtzi_out);
-    if (tt_get_dtz_override(dtz)) {
-        if (dtz->DynamicDaylightTimeDisabled || dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0)
-            return 0 /* TIME_ZONE_ID_UNKNOWN */;
-        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
-    }
-    extern bool tt_get_tz_override(void *tzi_out);
-    if (tt_get_tz_override(&dtz->tz)) {
-        if (dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
-        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
-    }
+    if (tt_get_dtz_override(dtz)) return dtz->DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(dtz->tz);
+    if (tt_get_tz_override(&dtz->tz)) return set_zone_id(dtz->tz);
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName);
 }
