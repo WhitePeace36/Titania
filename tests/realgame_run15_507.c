@@ -277,8 +277,13 @@ static int run_embed_kid(HWND parent)
     if (!wait_event_pumping(ev_step, 15000)) return 8;
     ResetEvent(ev_step);
 
-    /* Step 3: Remove WS_EX_TRANSPARENT/WS_EX_LAYERED -> now accepts clicks */
-    SetWindowLongW(e, GWL_EXSTYLE, 0);
+    /* Step 3: Remove WS_EX_TRANSPARENT/WS_EX_LAYERED -> now accepts clicks
+     * (0 fails: it would also remove WS_EX_NOREDIRECTIONBITMAP, and takes only WS_EX_LAYERED away. Win11 26100, sweep136
+     * exstyle.aware.child.visible.NRB_LAYERED_TRANSPARENT.set_0, then .NRB_TRANSPARENT.set_NRB; hidden the same) */
+    SetLastError(0xdead);
+    if (SetWindowLongW(e, GWL_EXSTYLE, 0) != 0 || GetLastError() != ERROR_INVALID_PARAMETER ||
+        (GetWindowLongW(e, GWL_EXSTYLE) & 0x00280020) != 0x00200020) return 13;
+    SetWindowLongW(e, GWL_EXSTYLE, 0x00200000);
     SetEvent(ev_ready);
     if (!wait_event_pumping(ev_step, 15000)) return 9;
     ResetEvent(ev_step);

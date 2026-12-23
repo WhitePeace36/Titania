@@ -8941,7 +8941,7 @@ src/msi_db.cpp                 ^test_file_saves_1440\b
 # user32 rows of the win-probe sweeps 69, 91 and 92
 src/user32_window.cpp        ^test_user32_controls_1440\b
 src/user32_events.cpp        ^test_user32_controls_1440\b
-src/user32_geom.cpp          ^test_user32_controls_1440\b
+src/user32_geom.cpp          ^(test_user32_controls_1440|realgame_run15_507)\b
 src/user32_display.cpp       ^test_user32_controls_1440\b
 src/menu.cpp                 ^test_user32_controls_1440\b
 tests/test_user32_controls_1440.c ^test_user32_controls_1440\b
