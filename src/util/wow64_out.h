@@ -12,6 +12,9 @@ template <class S> static inline S tt_wow64_out(S st, HANDLE *out, const void *o
     (void)out; (void)oa;
 #else
     if (__builtin_expect((int32_t)st >= 0, 1)) return st;
+    /* shortcut: a name that is taken (C0000035) or of another type (C0000024) keeps *out as on x64; delete this line if
+     * Windows writes 0 there too (RUN17-QUESTIONS 312, with the lines of tests/ntdll.c test_sections) */
+    if ((uint32_t)st == 0xC0000035u || (uint32_t)st == 0xC0000024u) return st;
     NTSTATUS bad = 0;
     if (oa) {
         tt_oa_raw a;
