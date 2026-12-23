@@ -74,6 +74,7 @@ struct op {
     bool inflight_tracked = false;
     bool cow_retried = false;
     ring *r = nullptr;               /* the ring it was queued on: its cancel goes there too */
+    op *next = nullptr, **link = nullptr;   /* by_obj (pending_lock) */
 };
 /* The kernel runs a submission under the ring's own lock and one thread takes a ring's completions, so one ring did
  * not scale (8 threads read no faster than 1). A thread's file requests always use the same ring; each is set up at
@@ -104,9 +105,31 @@ pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;   /* pending map, next
 std::unordered_map<uint64_t, op *> pending;   /* by op id: each completion finds its op in O(1) (bug: a linear scan under
                                                  `lock` per completion, O(n^2) with thousands of streaming reads in flight) */
 uint64_t next_op_id;
+op *by_obj[256];   /* the same requests in lists by their object's address, newest first: a cancel visits those of its file
+                      (bug: each CancelIoEx went through all requests of the process) */
+op **obj_list(const tt_object *o) { uintptr_t p = (uintptr_t)o; return &by_obj[(p >> 5 ^ p >> 13) & 255]; }
 
-uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
-void erase_pending_locked(op *x) { pending.erase(x->id); }
+void add_pending_locked(op *x)
+{
+    if (!++next_op_id) ++next_op_id;
+    x->id = next_op_id;
+    pending.emplace(x->id, x);
+    x->link = obj_list(x->o);
+    if ((x->next = *x->link)) x->next->link = &x->next;
+    *x->link = x;
+}
+void erase_pending_locked(op *x)
+{
+    pending.erase(x->id);
+    if ((*x->link = x->next)) x->next->link = x->link;
+}
+/* f(request) for those of the object (NULL: of all), until it returns true */
+template <typename F> bool any_pending_locked(const tt_object *o, F f)
+{
+    if (!o) { for (auto &kv : pending) if (f(kv.second)) return true; return false; }
+    for (op *x = *obj_list(o); x; x = x->next) if (x->o == o && f(x)) return true;
+    return false;
+}
 void uring_inflight_begin(op *x)
 {
     x->inflight_tracked = true;
@@ -376,7 +399,7 @@ void *tt_uring_reaper(void *arg)
                         cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
                         cont = (c.res > 0 && x->got + (DWORD)c.res < x->n);
                         if (!cont && !cow_retry) {
-                            pending.erase(it);
+                            erase_pending_locked(x);
                             if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                         }
                     }
@@ -623,8 +646,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             sr = SUBMIT_CANCELLED;
             tt_cancel_finishing(true);
         } else {
-            x->id = alloc_op_id_locked();
-            pending.emplace(x->id, x);
+            add_pending_locked(x);
         }
     }
     if (!closed) {
@@ -697,8 +719,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             sr = SUBMIT_CANCELLED;
             tt_cancel_finishing(true);
         } else {
-            x->id = alloc_op_id_locked();
-            pending.emplace(x->id, x);
+            add_pending_locked(x);
         }
     }
     if (!closed) {
@@ -748,9 +769,8 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
 {
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::ScopedLock l(pending_lock);
-    for (auto &kv : pending)
-        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
-            return true;
+    if (any_pending_locked(o, [&](op *x) { return (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); }))
+        return true;
     for (ring &R : rings)
         if (tt_object *fo = __atomic_load_n(&R.fin_o, __ATOMIC_SEQ_CST); fo && (!o || fo == o) && (!ov || R.fin_ov == ov) && (!only || R.fin_issuer == only->serial) && (!files || R.fin_file))
             return true;
@@ -764,12 +784,14 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     std::vector<std::pair<ring *, uint64_t>> ids;
     {
         tt::ScopedLock l(pending_lock);
-        for (auto &kv : pending)
-            if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+        any_pending_locked(o, [&](op *x) {
+            if ((!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                 __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
                 ids.push_back({ x->r, x->id });
             }
+            return false;
+        });
     }
     for (auto &[R, id] : ids) {
         tt::ScopedLock l(R->sq_lock);
