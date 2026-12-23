@@ -1,6 +1,7 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "process_internal.h"
+#include "util/count_lock.h"
 #include "util/unwind_lock.h"
 #include "thread_times.h"
 #include "util/sig_entry.h"
@@ -1686,6 +1687,12 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         return;
     }
+    /* stopped asleep for a count lock: not counted meanwhile, as TerminateThread may leave it here for good */
+    struct count_lock_out {
+        uint32_t *l;
+        count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) { if (l) __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST); }
+        ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
+    } count_out;
     pe_walk pw;
     bool pe = pe_find(t, ucv, &pw);
     susp_ctx_lock(t);
@@ -1754,6 +1761,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
 }
 __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_in_fault_handler;
+__thread uint32_t *tt_count_lock_wait;
 void tt_nosuspend_leave_slow(void)
 {
     if (__builtin_expect(tt_in_fault_handler != 0, 0)) {

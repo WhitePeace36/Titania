@@ -27,6 +27,7 @@
 #include "frame_trace.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "util/count_lock.h"
 #include "nt_hook_call.h"
 #include "hid.h"
 #include "util/sig_entry.h"
@@ -245,8 +246,6 @@ TT_AI void iocp_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATO
 TT_AI void iocp_thread_unref(tt_thread *t) { if (__builtin_expect(__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_thread_unref_zero(t); }
 WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
 {
-    /* Waiter-count futex lock: bit 0 = locked, bits 1..31 = sleeper count (+2 per sleeper).
-     * Eliminates Drepper's sticky lock==2 permanent FUTEX_WAKE trap under multi-thread contention. */
     for (int i = 0; i < 160; i++) {
         uint32_t v = __atomic_load_n(&p->lock, __ATOMIC_RELAXED);
         if (!(v & 1u)) {
@@ -255,19 +254,7 @@ WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
         }
         __builtin_ia32_pause();
     }
-    uint32_t v = __atomic_add_fetch(&p->lock, 2u, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(&p->lock, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        tt_ns_blocked++;   /* waiting for it, holding nothing */
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_futex_wait(&p->lock, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_ns_blocked--;
-        v = __atomic_load_n(&p->lock, __ATOMIC_RELAXED);
-    }
+    tt_count_lock_sleep(&p->lock, ms_futex_wait);
 }
 /* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
 TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
@@ -941,9 +928,10 @@ void inflight_end(pending *p)
     }
 }
 /* cancelled operations taken off the pending lists (both engines) whose completion is not posted yet; cancel_seq
- * (futex) moves when one is, for the waiters cancel_wait counts */
-uint32_t cancel_left, cancel_seq, cancel_waiters;
+ * (futex) moves when one is, for the waiters in cancel_wait */
+uint32_t cancel_left, cancel_seq, cancel_waiters;   /* cancel_waiters: a flag, each waiter sets it, a waker clears it */
 }
+uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? __atomic_load_n(&p->lock, __ATOMIC_ACQUIRE) >> 1 : 0; }   /* TitaniaTestWaitQueued */
 /* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
  * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
  * for the ring pause before they are waited for, and the last CloseHandle before it releases what the file holds;
@@ -961,7 +949,7 @@ void tt_test_io_pause(int when)
 }
 void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
 {
-    if (!__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST)) return;
+    if (!__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST) || !__atomic_exchange_n(&cancel_waiters, 0u, __ATOMIC_SEQ_CST)) return;
     __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
@@ -1550,16 +1538,15 @@ static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool drain = false)
 {
     uint64_t start = tt_monotonic_100ns();
-    __atomic_add_fetch(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t seq = __atomic_load_n(&cancel_seq, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);   /* (after seq is read: whoever clears it moves seq) */
         if (!cancel_busy(o, ov, only)) break;
         if (uint64_t t = tt_monotonic_100ns() - start; t >= 1000000 &&
             !(drain && t < 5 * 60 * 10000000ull && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && tt_uring_cancel_busy(o, ov, only, true))) break;
         struct timespec ts = { 0, 10000000 };
         syscall(SYS_futex, &cancel_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
     }
-    __atomic_sub_fetch(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);
 }
 static bool sio_cancel_on(tt_object *o);
 static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)

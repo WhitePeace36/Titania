@@ -13,6 +13,7 @@
 #include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/count_lock.h"
 #include "util/leaf.h"
 #include "util/rwlock.h"
 #include <stddef.h>
@@ -93,17 +94,7 @@ static WINAPI __attribute__((noinline, cold)) void handle_lock_slow(uint32_t *l)
         }
         __builtin_ia32_pause();
     }
-    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        ms_futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        v = __atomic_load_n(l, __ATOMIC_RELAXED);
-    }
+    tt_count_lock_sleep(l, ms_futex_wait);
 }
 static inline __attribute__((always_inline)) void hstripe_lock(uint32_t s)
 {
@@ -1748,17 +1739,7 @@ static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
         }
         __builtin_ia32_pause();
     }
-    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        ms_futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        v = __atomic_load_n(l, __ATOMIC_RELAXED);
-    }
+    tt_count_lock_sleep(l, ms_futex_wait);
 }
 static TT_AI void lk(uint32_t *l)
 {
@@ -3013,7 +2994,12 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
-    tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
+    tt::Ref o = tt::handle(thread);
+    if (o && o->type != TT_OBJ_THREAD) {   /* sleepers counted in the locks of an object, its port and its handle */
+        extern uint32_t tt_iocp_lock_sleepers(tt_object *o);   /* iocp.cpp */
+        return (int)((__atomic_load_n(&o->lock, __ATOMIC_ACQUIRE) >> 1) + tt_iocp_lock_sleepers(o.get()) +
+                     (__atomic_load_n(&g_hstripes[((uintptr_t)thread / 4) & HSTRIPE_MASK].lock, __ATOMIC_ACQUIRE) >> 1));
+    }
     if (!o || !o->u.thread.t) return -1;
     void *p = __atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
     if (!p) return 0;
@@ -4681,12 +4667,12 @@ void tt_timer2_cancel(tt_object *o)
 }
 
 /* ---- WaitCompletionPacket (WCP) core (iocp.cpp Nt*WaitCompletionPacket) ---- */
-enum { WCP_IDLE = 0, WCP_WAITING = 1, WCP_FIRING = 2, WCP_QUEUED = 3, WCP_CANCELLING = 4 };
+/* WCP_FIRING_WAITED: firing, and a thread sleeps on the state until it is over (wcp_wait_fired) */
+enum { WCP_IDLE = 0, WCP_WAITING = 1, WCP_FIRING = 2, WCP_QUEUED = 3, WCP_CANCELLING = 4, WCP_FIRING_WAITED = 5 };
 struct tt_wcp {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     int refs = 1;
     uint32_t state = WCP_IDLE;
-    uint32_t firing_waiters = 0;
     tt_object *owner_obj = nullptr;
     bool (*last_close_cb)(tt_object *) = nullptr;
     tt_object *target = nullptr;
@@ -4705,6 +4691,16 @@ static uint64_t g_wcp_tag_seq;
 static void wcp_release(tt_wcp *w)
 {
     if (w && __atomic_sub_fetch(&w->refs, 1, __ATOMIC_ACQ_REL) == 0) delete w;
+}
+/* w->lock held, w firing: the firing ends; whether a thread sleeps for that */
+static bool wcp_fired(tt_wcp *w, uint32_t st) { return __atomic_exchange_n(&w->state, st, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING_WAITED; }
+/* w->lock held, w firing: lets go of the lock and sleeps until this firing is over. The mark is in the state and not in a
+ * count beside it, which a terminated waiter would leave up */
+static void wcp_wait_fired(tt_wcp *w)
+{
+    __atomic_store_n(&w->state, (uint32_t)WCP_FIRING_WAITED, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&w->lock);
+    tt_futex_wait(&w->state, (uint32_t)WCP_FIRING_WAITED, NULL);
 }
 static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e)
 {
@@ -4737,19 +4733,19 @@ static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void)
         uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
         bool in_ring = iocp ? tt_iocp_post_wcp(iocp, key, apc, (DWORD)st, info, tag) : false;
         pthread_mutex_lock(&w->lock);
+        bool waited;
         w->target = nullptr;
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_QUEUED);
             iocp = nullptr;   /* ownership stays in w->iocp */
         } else {
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_IDLE);
         }
         pthread_mutex_unlock(&w->lock);
-        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
-            tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(waited, 0)) tt_futex_wake(&w->state, INT32_MAX);
         if (target) tt_object_release(target);
         if (iocp) tt_object_release(iocp);
         wcp_release(w);   /* drop wait-list / deferred-delivery ref */
@@ -4760,12 +4756,8 @@ static NTSTATUS wcp_cancel_impl(tt_wcp *w, bool remove_signaled, bool closing)
     for (;;) {
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-        if (st == WCP_FIRING) {
-            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&w->lock);
-            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
-                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
-            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
+        if (st == WCP_FIRING || st == WCP_FIRING_WAITED) {
+            wcp_wait_fired(w);
             continue;
         }
         if (st == WCP_IDLE) {
@@ -4883,12 +4875,8 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     for (;;) {
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-        if (st == WCP_FIRING) {
-            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&w->lock);
-            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
-                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
-            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
+        if (st == WCP_FIRING || st == WCP_FIRING_WAITED) {
+            wcp_wait_fired(w);
             continue;
         }
         if (st == WCP_WAITING || st == WCP_CANCELLING) {
@@ -4954,19 +4942,19 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
         bool in_ring = tt_iocp_post_wcp(iocp_obj, key, apc, (DWORD)status, info, tag);
         tt_object *drop_iocp = nullptr;
+        bool waited;
         pthread_mutex_lock(&w->lock);
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_QUEUED);
         } else {
             drop_iocp = w->iocp;
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_IDLE);
         }
         pthread_mutex_unlock(&w->lock);
-        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
-            tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(waited, 0)) tt_futex_wake(&w->state, INT32_MAX);
         if (drop_iocp) tt_object_release(drop_iocp);
         *already_signaled = true;
         return 0;
