@@ -65,16 +65,6 @@ typedef struct {
     const char *pszProvName;
 } VTABLE_A_466;
 
-typedef struct {
-    DWORD Version;
-    void *FuncVerifyImage;
-    void *FuncReturnhWnd;
-    DWORD dwProvType;
-    BYTE *pbContextInfo;
-    DWORD cbContextInfo;
-    const WCHAR *pszProvName;
-} VTABLE_W_466;
-
 static int g_failures = 0;
 
 #define CHECK(cond, fmt, ...) do { \
@@ -715,22 +705,20 @@ static void test_crypt_acquire_context(void)
               nprov, saw_dss, saw_rsasig, (unsigned long)GetLastError());
     }
 
-    /* CR-2: dssenh.dll CPAcquireContext / CPAcquireContextW / PP_CONTAINER parity */
+    /* CR-2: dssenh.dll CPAcquireContext / PP_CONTAINER parity. Recorded (win26100 RUN17 D): no CPAcquireContextW, 0x80 is refused
+     * with NTE_BAD_FLAGS, a refused call leaves the output alone */
     HMODULE hdss = LoadLibraryA("dssenh.dll");
     CHECK(hdss != NULL, "LoadLibraryA(dssenh.dll) failed");
     if (hdss) {
         typedef BOOL (WINAPI *cp_acq_a_t)(HCRYPTPROV *, const char *, DWORD, const VTABLE_A_466 *);
-        typedef BOOL (WINAPI *cp_acq_w_t)(HCRYPTPROV *, const WCHAR *, DWORD, const VTABLE_W_466 *);
         typedef BOOL (WINAPI *cp_rel_t)(HCRYPTPROV, DWORD);
         typedef BOOL (WINAPI *cp_get_t)(HCRYPTPROV, DWORD, BYTE *, DWORD *, DWORD);
         cp_acq_a_t pAcqA = (cp_acq_a_t)GetProcAddress(hdss, "CPAcquireContext");
-        cp_acq_w_t pAcqW = (cp_acq_w_t)GetProcAddress(hdss, "CPAcquireContextW");
         cp_rel_t pRel = (cp_rel_t)GetProcAddress(hdss, "CPReleaseContext");
         cp_get_t pGet = (cp_get_t)GetProcAddress(hdss, "CPGetProvParam");
-        CHECK(pAcqA && pAcqW && pRel && pGet, "CR-2: missing dssenh exports (CPAcquireContextW=%p)", (void *)pAcqW);
-        if (pAcqA && pAcqW && pRel && pGet) {
+        CHECK(pAcqA && pRel && pGet && !GetProcAddress(hdss, "CPAcquireContextW"), "CR-2: dssenh exports (CPAcquireContextW=%p)", (void *)GetProcAddress(hdss, "CPAcquireContextW"));
+        if (pAcqA && pRel && pGet) {
             VTABLE_A_466 vta; memset(&vta, 0, sizeof vta); vta.Version = 3; vta.dwProvType = 13;
-            VTABLE_W_466 vtw; memset(&vtw, 0, sizeof vtw); vtw.Version = 3; vtw.dwProvType = 13;
             HCRYPTPROV dp = 0;
             /* Unknown flags & conflicting flags -> NTE_BAD_FLAGS */
             SetLastError(0);
@@ -742,31 +730,34 @@ static void test_crypt_acquire_context(void)
             SetLastError(0);
             CHECK(!pAcqA(&dp, "nonempty", CRYPT_VERIFYCONTEXT, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
                   "CR-2: dssenh VERIFY+cont err=0x%08lx", (unsigned long)GetLastError());
-            /* Clean default container without optional -> NTE_BAD_KEYSET; with optional -> succeeds + PP_CONTAINER NTE_BAD_KEYSET */
+            /* Clean default container without optional -> NTE_BAD_KEYSET; with optional -> NTE_BAD_FLAGS; without a container PP_CONTAINER gives NTE_BAD_KEYSET */
             pAcqA(NULL, NULL, CRYPT_DELETEKEYSET, &vta);
             SetLastError(0);
             CHECK(!pAcqA(&dp, NULL, 0, &vta) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
                   "CR-2: dssenh missing default err=0x%08lx", (unsigned long)GetLastError());
-            CHECK(pAcqA(&dp, NULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL, &vta) && dp != 0,
-                  "CR-2: dssenh DEFAULT_CONTAINER_OPTIONAL err=0x%08lx", (unsigned long)GetLastError());
+            dp = 0x55; SetLastError(0);
+            CHECK(!pAcqA(&dp, NULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL, &vta) && GetLastError() == (DWORD)NTE_BAD_FLAGS && dp == 0x55,
+                  "CR-2: dssenh DEFAULT_CONTAINER_OPTIONAL err=0x%08lx dp=%#lx", (unsigned long)GetLastError(), (unsigned long)dp);
+            dp = 0;
+            CHECK(pAcqA(&dp, NULL, CRYPT_VERIFYCONTEXT, &vta) && dp != 0, "CR-2: dssenh VERIFYCONTEXT err=0x%08lx", (unsigned long)GetLastError());
             if (dp) {
                 char cb[64]; DWORD cl = sizeof cb;
                 SetLastError(0);
                 CHECK(!pGet(dp, PP_CONTAINER, (BYTE *)cb, &cl, 0) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
-                      "CR-2: dssenh PP_CONTAINER on optional-no-cont err=0x%08lx", (unsigned long)GetLastError());
+                      "CR-2: dssenh PP_CONTAINER without a container err=0x%08lx", (unsigned long)GetLastError());
                 pRel(dp, 0);
             }
-            /* CPAcquireContextW roundtrip */
+            /* a named container, made, asked for its name and deleted */
             dp = 0;
-            CHECK(pAcqW(&dp, L"dss-wide-466", CRYPT_NEWKEYSET, &vtw) && dp != 0,
-                  "CR-2: dssenh CPAcquireContextW NEWKEYSET err=0x%08lx", (unsigned long)GetLastError());
+            CHECK(pAcqA(&dp, "dss-wide-466", CRYPT_NEWKEYSET, &vta) && dp != 0,
+                  "CR-2: dssenh NEWKEYSET err=0x%08lx", (unsigned long)GetLastError());
             if (dp) {
                 char cb[64] = { 0 }; DWORD cl = sizeof cb;
                 CHECK(pGet(dp, PP_CONTAINER, (BYTE *)cb, &cl, 0) && !strcmp(cb, "dss-wide-466"),
-                      "CR-2: dssenh wide PP_CONTAINER=%s", cb);
+                      "CR-2: dssenh PP_CONTAINER=%s", cb);
                 pRel(dp, 0);
             }
-            CHECK(pAcqW(NULL, L"dss-wide-466", CRYPT_DELETEKEYSET, &vtw), "CR-2: dssenh wide DELETEKEYSET");
+            CHECK(pAcqA(NULL, "dss-wide-466", CRYPT_DELETEKEYSET, &vta), "CR-2: dssenh DELETEKEYSET");
         }
         FreeLibrary(hdss);
     }

@@ -60,7 +60,6 @@ constexpr DWORD CRYPT_NEWKEYSET_       = 0x00000008u;
 constexpr DWORD CRYPT_DELETEKEYSET_    = 0x00000010u;
 constexpr DWORD CRYPT_MACHINE_KEYSET_  = 0x00000020u;
 constexpr DWORD CRYPT_SILENT_          = 0x00000040u;
-constexpr DWORD CRYPT_DEFAULT_CONTAINER_OPTIONAL_ = 0x00000080u;
 constexpr DWORD CRYPT_EXPORTABLE_      = 0x00000001u;
 constexpr DWORD CRYPT_FIRST_           = 1u;
 
@@ -141,17 +140,7 @@ struct cp_vtable_a {
     DWORD cbContextInfo;
     const char *pszProvName;
 };
-struct cp_vtable_w {
-    DWORD Version;
-    void *FuncVerifyImage;
-    void *FuncReturnhWnd;
-    DWORD dwProvType;
-    BYTE *pbContextInfo;
-    DWORD cbContextInfo;
-    const WCHAR *pszProvName;
-};
 static_assert(sizeof(cp_vtable_a) == (TT_64 ? 56 : 28), "VTableProvStruc ABI size");
-static_assert(sizeof(cp_vtable_w) == (TT_64 ? 56 : 28), "VTableProvStrucW ABI size");
 
 struct BLOBHEADER_ {
     BYTE  bType;
@@ -840,23 +829,14 @@ static std::string dss_acp_to_u8(const char *s, size_t len)
     return std::string(s, len);
 }
 
-template <class C, class VT>
-static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwFlags, const VT *pVTable)
+/* a call that fails leaves *phProv as it was, and CRYPT_DEFAULT_CONTAINER_OPTIONAL is no flag here (win26100 RUN17 D) */
+static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContainer, DWORD dwFlags, const cp_vtable_a *pVTable)
 {
     bool del = (dwFlags & CRYPT_DELETEKEYSET_) != 0;
-    if (!del) {
-        if (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR)))
-            return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0;
-        memcpy(phProv, &z, sizeof(z));
-    } else if (phProv) {
-        if (!tt_mem_writable(phProv, sizeof(ULONG_PTR)))
-            return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0;
-        memcpy(phProv, &z, sizeof(z));
-    }
+    if ((!del || phProv) && (!phProv || !tt_mem_writable(phProv, sizeof(ULONG_PTR))))
+        return fail(ERROR_INVALID_PARAMETER);
 
-    if (dwFlags & ~(CRYPT_VERIFYCONTEXT_ | CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_ | CRYPT_MACHINE_KEYSET_ | CRYPT_SILENT_ | CRYPT_DEFAULT_CONTAINER_OPTIONAL_))
+    if (dwFlags & ~(CRYPT_VERIFYCONTEXT_ | CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_ | CRYPT_MACHINE_KEYSET_ | CRYPT_SILENT_))
         return fail(NTE_BAD_FLAGS_);
     DWORD vc = dwFlags & CRYPT_VERIFYCONTEXT_;
     if (vc && vc != CRYPT_VERIFYCONTEXT_)
@@ -869,17 +849,9 @@ static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwF
     std::string cname;
     if (pszContainer) {
         size_t len = 0;
-        if constexpr (std::is_same_v<C, WCHAR>) {
-            if (!tt_safe_wcsnlen(pszContainer, 4096, &len) || len >= 4096)
-                return fail(ERROR_INVALID_PARAMETER);
-            std::vector<WCHAR> tmp(len + 1, 0);
-            if (len) memcpy(tmp.data(), pszContainer, len * sizeof(WCHAR));
-            cname = cr::w2u(tmp.data());
-        } else {
-            if (!tt_safe_strnlen(pszContainer, 1, 4096, &len) || len >= 4096)
-                return fail(ERROR_INVALID_PARAMETER);
-            cname = dss_acp_to_u8(pszContainer, len);
-        }
+        if (!tt_safe_strnlen(pszContainer, 1, 4096, &len) || len >= 4096)
+            return fail(ERROR_INVALID_PARAMETER);
+        cname = dss_acp_to_u8(pszContainer, len);
     }
     if (verify_ctx && !cname.empty())
         return fail(NTE_BAD_FLAGS_);
@@ -891,23 +863,15 @@ static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwF
         DWORD ver = 0;
         memcpy(&ver, pVTable, sizeof(DWORD));
         if (ver >= 3) {
-            if (!tt_mem_readable(pVTable, sizeof(VT))) return fail(ERROR_INVALID_PARAMETER);
-            VT vt{};
+            if (!tt_mem_readable(pVTable, sizeof(cp_vtable_a))) return fail(ERROR_INVALID_PARAMETER);
+            cp_vtable_a vt{};
             memcpy(&vt, pVTable, sizeof(vt));
             if (vt.dwProvType) prov_type = vt.dwProvType;
             if (vt.pszProvName) {
                 size_t plen = 0;
-                if constexpr (std::is_same_v<C, WCHAR>) {
-                    if (!tt_safe_wcsnlen(vt.pszProvName, 512, &plen) || plen >= 512)
-                        return fail(ERROR_INVALID_PARAMETER);
-                    std::vector<WCHAR> tmp(plen + 1, 0);
-                    if (plen) memcpy(tmp.data(), vt.pszProvName, plen * sizeof(WCHAR));
-                    pname = cr::w2u(tmp.data());
-                } else {
-                    if (!tt_safe_strnlen(vt.pszProvName, 1, 512, &plen) || plen >= 512)
-                        return fail(ERROR_INVALID_PARAMETER);
-                    pname = dss_acp_to_u8(vt.pszProvName, plen);
-                }
+                if (!tt_safe_strnlen(vt.pszProvName, 1, 512, &plen) || plen >= 512)
+                    return fail(ERROR_INVALID_PARAMETER);
+                pname = dss_acp_to_u8(vt.pszProvName, plen);
             }
         }
     }
@@ -947,9 +911,6 @@ static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwF
             /* Reload persisted keys with their original exportability flags */
             if (!cit->second.sign_blob.empty())
                 prov->sign_key = import_dsa_blob(0, cit->second.sign_blob.data(), (DWORD)cit->second.sign_blob.size(), cit->second.sign_flags);
-        } else if ((dwFlags & CRYPT_DEFAULT_CONTAINER_OPTIONAL_) && cname.empty()) {
-            prov->no_container = true;
-            prov->container_name.clear();
         } else {
             pthread_mutex_unlock(&g_dss_lock);
             return fail(NTE_BAD_KEYSET_);
@@ -963,16 +924,6 @@ static BOOL dss_acquire_impl(ULONG_PTR *phProv, const C *pszContainer, DWORD dwF
 
     memcpy(phProv, &h, sizeof(h));
     return TRUE;
-}
-
-static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContainer, DWORD dwFlags, const cp_vtable_a *pVTable)
-{
-    return dss_acquire_impl(phProv, pszContainer, dwFlags, pVTable);
-}
-
-static WINAPI BOOL tt_CPAcquireContextW(ULONG_PTR *phProv, const WCHAR *pszContainer, DWORD dwFlags, const cp_vtable_w *pVTable)
-{
-    return dss_acquire_impl(phProv, pszContainer, dwFlags, pVTable);
 }
 
 static WINAPI BOOL tt_CPReleaseContext(ULONG_PTR hProv, DWORD dwFlags)
@@ -2206,7 +2157,6 @@ static WINAPI HRESULT tt_dssenh_DllUnregisterServer(void) { return S_OK; }
 
 TT_EXPORTS("dssenh", dssenh_csp,
     TT_X(CPAcquireContext),
-    TT_X(CPAcquireContextW),
     TT_X(CPCreateHash),
     TT_X(CPDecrypt),
     TT_X(CPDeriveKey),
