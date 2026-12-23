@@ -514,12 +514,12 @@ static void test_dshow_renderers(void)
             CHECK(IPin_QueryInterface(pin, &T_IID_IOverlay, (void **)&ov) == S_OK && ov != NULL, "QI IOverlay");
             if (ov) {
                 COLORKEY ck = {0};
-                CHECK(IOverlay_GetDefaultColorKey(ov, &ck) == S_OK && ck.KeyType == CK_RGB, "Overlay GetDefaultColorKey");
-                CHECK(IOverlay_GetColorKey(ov, &ck) == (HRESULT)0x8004023Bu, "Overlay GetColorKey unset");
+                CHECK(IOverlay_GetDefaultColorKey(ov, &ck) == S_OK && ck.KeyType == (CK_INDEX | CK_RGB), "Overlay GetDefaultColorKey");
+                CHECK(IOverlay_GetColorKey(ov, &ck) == VFW_E_NO_COLOR_KEY_SET, "Overlay GetColorKey unset");
                 ck.KeyType = CK_RGB; ck.LowColorValue = 0x00112233; ck.HighColorValue = 0x00112233;
-                CHECK(IOverlay_SetColorKey(ov, &ck) == S_OK, "Overlay SetColorKey");
+                CHECK(IOverlay_SetColorKey(ov, &ck) == VFW_E_NOT_CONNECTED, "Overlay SetColorKey, pin not connected");
                 COLORKEY ck2 = {0};
-                CHECK(IOverlay_GetColorKey(ov, &ck2) == S_OK && ck2.LowColorValue == 0x00112233, "Overlay GetColorKey round-trip");
+                CHECK(IOverlay_GetColorKey(ov, &ck2) == VFW_E_NO_COLOR_KEY_SET && ck2.LowColorValue == 0x00100010, "Overlay GetColorKey: no key was set");
 
                 PALETTEENTRY pal[2] = { { 10, 20, 30, 0 }, { 40, 50, 60, 0 } };
                 CHECK(IOverlay_SetPalette(ov, 2, pal) == S_OK, "Overlay SetPalette");
@@ -534,7 +534,7 @@ static void test_dshow_renderers(void)
 
                 T_DispSink notify = { g_dsink_vtbl, 1 };
                 CHECK(IOverlay_Advise(ov, (IOverlayNotify *)&notify, 1) == S_OK, "Overlay Advise");
-                CHECK(IOverlay_Advise(ov, (IOverlayNotify *)&notify, 1) == (HRESULT)0x80040201u, "Overlay double Advise");
+                CHECK(IOverlay_Advise(ov, (IOverlayNotify *)&notify, 1) == VFW_E_ADVISE_ALREADY_SET, "Overlay double Advise");
                 CHECK(IOverlay_Unadvise(ov) == S_OK, "Overlay Unadvise");
                 CHECK(IOverlay_Unadvise(ov) == VFW_E_NO_ADVISE_SET, "Overlay double Unadvise");
                 IOverlay_Release(ov);

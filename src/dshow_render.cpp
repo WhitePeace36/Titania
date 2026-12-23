@@ -904,6 +904,7 @@ class OverlayImpl final : public IOverlay_ {
 public:
     VideoRenderer *r;
     explicit OverlayImpl(VideoRenderer *v) : r(v) {}
+    bool window_only() const;   /* a VMR-7 answers only GetWindowHandle (Windows 11 26100, sweep265) */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -4022,8 +4023,10 @@ HRESULT OverlayImpl::GetWindowHandle(HWND *pHwnd)
     *pHwnd = r->hwnd_;
     return r->hwnd_ ? S_OK : E_FAIL;
 }
+bool OverlayImpl::window_only() const { return r->kind_ == KIND_VMR7; }
 HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!n || !tt_mem_writable(n, sizeof(*n)) || !pal || !tt_mem_writable(pal, sizeof(*pal))) return E_POINTER;
     *n = 0; *pal = nullptr;
     std::vector<DWORD> copy;
@@ -4038,6 +4041,7 @@ HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
 }
 HRESULT OverlayImpl::SetPalette(DWORD n, void *pal)
 {
+    if (window_only()) return E_NOTIMPL;
     if (n > 256) return E_INVALIDARG;
     if (n > 0 && (!pal || !tt_mem_readable(pal, (size_t)n * sizeof(DWORD)))) return E_POINTER;
     std::vector<DWORD> next;
@@ -4049,30 +4053,36 @@ HRESULT OverlayImpl::SetPalette(DWORD n, void *pal)
     r->overlay_pal_.swap(next);
     return S_OK;
 }
+static const COLORKEY_r_ default_colorkey{ 3u /* CK_INDEX | CK_RGB */, 0, 0x00100010u, 0x00100010u };   /* (26100, sweep265) */
 HRESULT OverlayImpl::GetDefaultColorKey(void *ck)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!ck || !tt_mem_writable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
-    COLORKEY_r_ def{ 2u /* CK_RGB */, 0, 0x00FF00FFu, 0x00FF00FFu };
-    memcpy(ck, &def, sizeof(def));
+    memcpy(ck, &default_colorkey, sizeof default_colorkey);
     return S_OK;
 }
 HRESULT OverlayImpl::GetColorKey(void *ck)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!ck || !tt_mem_writable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
-    COLORKEY_r_ cur;
+    COLORKEY_r_ cur = default_colorkey;
+    cur.KeyType = 0 /* CK_NOCOLORKEY */;
+    bool set;
     {
         tt::ScopedLock l(r->frame_lock_);
-        if (!r->overlay_ck_set_) return (HRESULT)0x8004023Bu /* VFW_E_NO_COLOR_KEY_SET */;
-        cur = r->overlay_ck_;
+        set = r->overlay_ck_set_;
+        if (set) cur = r->overlay_ck_;
     }
     memcpy(ck, &cur, sizeof cur);
-    return S_OK;
+    return set ? S_OK : (HRESULT)0x8004021Au /* VFW_E_NO_COLOR_KEY_SET */;
 }
 HRESULT OverlayImpl::SetColorKey(void *ck)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!ck || !tt_mem_readable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
     COLORKEY_r_ in{};
     memcpy(&in, ck, sizeof(in));
+    if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     if (in.KeyType & ~3u) return E_INVALIDARG;
     tt::ScopedLock l(r->frame_lock_);
     r->overlay_ck_ = in;
@@ -4081,6 +4091,7 @@ HRESULT OverlayImpl::SetColorKey(void *ck)
 }
 HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!src || !tt_mem_writable(src, sizeof(RECT)) ||
         !dst || !tt_mem_writable(dst, sizeof(RECT)) ||
         !rgn || !tt_mem_writable(rgn, sizeof(*rgn)))
@@ -4107,6 +4118,7 @@ HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
 }
 HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!src || !tt_mem_writable(src, sizeof(RECT)) || !dst || !tt_mem_writable(dst, sizeof(RECT))) return E_POINTER;
     RECT s, d;
     { tt::ScopedLock l(r->frame_lock_); s = r->src_; d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_; }
@@ -4116,7 +4128,9 @@ HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
 }
 HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
 {
+    if (window_only()) return E_NOTIMPL;
     if (!notify || !tt_probe_com_iface(notify)) return E_POINTER;
+    if (!interests) return E_INVALIDARG;   /* (26100, sweep269) */
     if (!tt::com_addref_safe(notify)) return E_POINTER;
     VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(notify);
     if (!nb) return E_OUTOFMEMORY;
@@ -4126,11 +4140,12 @@ HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
         if (r->overlay_notify_) already = true;
         else { r->overlay_notify_ = nb; r->overlay_interests_ = interests; }
     }
-    if (already) { nb->unpin(); return (HRESULT)0x80040201u /* VFW_E_ADVISE_ALREADY_SET */; }
+    if (already) { nb->unpin(); return (HRESULT)0x80040236u /* VFW_E_ADVISE_ALREADY_SET */; }
     return S_OK;
 }
 HRESULT OverlayImpl::Unadvise()
 {
+    if (window_only()) return E_NOTIMPL;
     VideoRenderer::ApBox *old = nullptr;
     {
         tt::ScopedLock l(r->lock_);
