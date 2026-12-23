@@ -457,7 +457,10 @@ A host frame between the program's callback and the program's caller of the API 
 `host_stop` in `src/seh.cpp` asks `tt_host_ctx_caller` for the next program frame, in both phases; i386: the frame
 chain passes it). So the program's handler around the API call is reached, `__finally` blocks and C++ destructors on the
 way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
-cost (a CFI walk) is the exception's. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
+cost (a CFI walk) is the exception's. An exception that ends below the next API pays none either: every handler, filter
+and `__finally` call notes where its host stack began (`dstack_low`), and a stop there needs no walk (test:
+`TitaniaSehGuardTest(NULL, NULL, 0x7E570003)` counts them). A walk may touch a new stack page: the fault handler grows the
+stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
 
 - **The handler is reached**: the default.
 - **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY,
@@ -468,7 +471,10 @@ cost (a CFI walk) is the exception's. Three outcomes, as recorded on Windows 11 
   recorded on Windows yet, i386 swallows it.
 
 What a builtin holds across a callback must go back when an exception or a longjmp leaves the frame, where no destructor
-runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`.
+runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
+guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
+nobody reports (`__builtin_longjmp`) leaves entries behind that the next call or unwind drops. When the put-back itself
+calls the program, end the entry first (`UnwindUndo::end`).
 
 ## The Windows debugger API (`src/debugapi.cpp`)
 

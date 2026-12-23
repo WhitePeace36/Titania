@@ -111,11 +111,11 @@ static __attribute__((noinline, no_sanitize_address)) void unwind_copy_raw(void 
 }
 #endif
 
-bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+bool read_rules(uint64_t pc, xmm_rules *out)
 {
     dwarf_eh_bases bases = {};
     const uint8_t *fde = (const uint8_t *)_Unwind_Find_FDE((void *)pc, &bases);
-    if (!fde) return true;
+    if (!fde) { *out = {}; return true; }
     uint32_t len, cie_delta;
     memcpy(&len, fde, 4); memcpy(&cie_delta, fde + 4, 4);
     if (len == 0xffffffffu || len < 4 || !cie_delta) return false;
@@ -143,13 +143,32 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
         }
         if (a.bad) return false;
     } else if (aug[0]) return false;
-    xmm_rules initial = {}, cur;
+    xmm_rules initial = {}, &cur = *out;
     if (r.bad || !run_cfa(r, 0, ~(uint64_t)0, code_align, data_align, &initial, nullptr)) return false;
     cur = initial;
     reader f = { fde + 8, fde + 4 + len, false };
     f.skip_encoded(fde_enc); f.skip_encoded(fde_enc & 0x0f);   /* pc_begin (bases.func has it), pc_range */
     if (z) f.skip(f.uleb());
     if (f.bad || !run_cfa(f, (uint64_t)(uintptr_t)bases.func, pc, code_align, data_align, &cur, &initial)) return false;
+    return true;
+}
+/* The same few call sites are asked for again and again (a fifth of a walk). A slot is filled once and never
+ * changes, so it is read without a lock; Titania's own code only, a library's may be unloaded. */
+struct xmm_slot { uint64_t pc; xmm_rules rules; };   /* pc: 0 free, 1 being filled */
+xmm_slot xmm_slots[256];
+bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+{
+    xmm_rules cur;
+    xmm_slot *s = &xmm_slots[(pc * 0x9E3779B97F4A7C15ull) >> 56];
+    uint64_t have = __atomic_load_n(&s->pc, __ATOMIC_ACQUIRE);
+    if (have == pc) cur = s->rules;
+    else {
+        if (!read_rules(pc, &cur)) return false;
+        if (!have && tt_code_is_titania((const void *)pc) && __atomic_compare_exchange_n(&s->pc, &have, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            s->rules = cur;
+            __atomic_store_n(&s->pc, pc, __ATOMIC_RELEASE);
+        }
+    }
     for (int i = 0; i < XMM_N; i++) {
         const xmm_rule &x = cur.r[i];
         if (x.at == AT_NONE) continue;
@@ -170,7 +189,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
     walk *w = (walk *)arg;
     int exact = 0;
     uint64_t ip = (uint64_t)_Unwind_GetIPInfo(uc, &exact);
-    if (!ip || ++w->frames > 256) return _URC_END_OF_STACK;
+    if (!ip || ++w->frames > 65536) return _URC_END_OF_STACK;
     if (!w->started) {   /* the handler's own frames, up to the code the signal interrupted (its ip is not a return address) */
         if (!exact) return _URC_NO_REASON;
         w->started = true;

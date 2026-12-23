@@ -1224,6 +1224,42 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
  *          tt_host_ctx_caller only if an exception actually walks out of the APC. */
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
+static __thread int ddepth;
+/* The host stack pointer at the entry's latest call into the program with nothing but the dispatcher and Titania's own language
+ * handler between it and the entry (~0: none): a walk that stops there goes on with the entry, no DWARF walk is needed to find
+ * that out (bug: a plain __try / __except cost five times as much). */
+static __thread uintptr_t dstack_low[MAX_NEST], dstack_low_none;
+static inline uintptr_t *dstack_push(CONTEXT *c)   /* for tt_eh_call */
+{
+    if (ddepth >= MAX_NEST) { dstack_low[MAX_NEST - 1] = ~(uintptr_t)0; return &dstack_low_none; }
+    dstack_low[ddepth] = ~(uintptr_t)0;
+    dstack[ddepth++] = c;
+    return &dstack_low[ddepth - 1];
+}
+/* fn(a, b, c, d); *low: the stack pointer of the call */
+extern "C" WINAPI void *tt_eh_call(void *a, void *b, void *c, void *d, void *fn, uintptr_t *low);
+extern "C" const char tt_eh_call_ret[];
+__asm__(".pushsection .text\n"
+        ".globl tt_eh_call, tt_eh_call_ret\n.hidden tt_eh_call, tt_eh_call_ret\n.type tt_eh_call,@function\n"
+        "tt_eh_call:\n"
+        "    .cfi_startproc\n"
+        "    movq 0x28(%rsp), %rax\n"
+        "    movq 0x30(%rsp), %r10\n"
+        "    subq $0x28, %rsp\n"
+        "    .cfi_adjust_cfa_offset 0x28\n"
+        "    movq %rsp, (%r10)\n"
+        "    callq *%rax\n"
+        "tt_eh_call_ret:\n"
+        "    addq $0x28, %rsp\n"
+        "    .cfi_adjust_cfa_offset -0x28\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_eh_call, .-tt_eh_call\n"
+        ".popsection\n");
+/* for a language handler of Titania's (ret: its return address): what its own calls into the program store. Called by another
+ * handler of the program, that one's frame is in between: nothing. */
+extern "C" uintptr_t *tt_eh_low(void) { uintptr_t *l = ddepth > 0 ? &dstack_low[ddepth - 1] : &dstack_low_none; return *l == ~(uintptr_t)0 ? &dstack_low_none : l; }
+extern "C" void tt_eh_entered(const void *ret) { if (ret != tt_eh_call_ret && ddepth > 0) dstack_low[ddepth - 1] = ~(uintptr_t)0; }
 struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; };
 struct dispatch_frame { CONTEXT raise_ctx; CONTEXT *p1_caller; DWORD64 nested_frame; bool nested_in; };
 static_assert(alignof(CONTEXT) >= 4 && offsetof(unwind_frame, ctx) == 0 && offsetof(dispatch_frame, raise_ctx) == 0, "dstack tags bits 0..1");
@@ -1283,7 +1319,6 @@ static bool take_collided(DISPATCHER_CONTEXT *dc, DISPATCHER_CONTEXT *collided)
     dc->LanguageHandler = collided->LanguageHandler; dc->HandlerData = collided->HandlerData;
     return true;
 }
-static __thread int ddepth;
 static __thread CONTEXT *nt_continue_apc_ctx;
 /* A fault in host code the program called (fault_handler): the context of the program frame above it, where the walk
  * goes on when it meets the host frames, as Windows' goes on through the system DLL's. It lies in the fault's frame
@@ -1393,8 +1428,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
         consolidate_t cb = (consolidate_t)rec->ExceptionInformation[0];
         CONTEXT target = safe_ctx;
         int level = ddepth;
-        if (ddepth < MAX_NEST) dstack[ddepth++] = &target;
-        void *resume = cb(rec);
+        void *resume = tt_eh_call(rec, NULL, NULL, NULL, (void *)cb, dstack_push(&target));
         ddepth = level;
         safe_ctx.Rip = (DWORD64)resume;
         TT_TRACE("consolidated unwind: callback %p resumes at %p\n", (void *)cb, resume);
@@ -1771,25 +1805,31 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
 struct seh_guard {
     uintptr_t sp;               /* tt_seh_guard's frame: the guarded call runs below it */
     int ddepth;                 /* dispatcher contexts active when it was set: it catches only at that nesting */
-    bool kernel;                /* a tt::KernelCallback: nothing below */
-    seh_guard *prev;
     uintptr_t call_sp;          /* inner call boundary below tt_seh_guard's saved registers */
     int nosuspend, ns_blocked;  /* restored with the jump */
     tt_seh_filter_fn filter; void *fctx;
     DWORD code;
     jmp_buf jb;
 };
-static __thread seh_guard *guard_top;
-/* tt::KernelCallback (util/kernel_callback.h) */
-static_assert(offsetof(seh_guard, call_sp) <= sizeof(tt::KernelCallback));
-extern "C" void tt_kernel_callback_enter(void *p)
+/* The guards of this stack (outermost first; g NULL: a tt::KernelCallback), each fiber its own (tt_seh_fiber_swap). Thread
+ * memory, not links through the frames: a jump nobody reports (__builtin_longjmp) leaves an entry behind, never a dead frame
+ * that the next exception reads (bug: then a plain unhandled exception ended in host faults). */
+struct guard_rec { uintptr_t sp; seh_guard *g; int ddepth; };
+struct guard_list { unsigned n; guard_rec e[64]; };
+static __thread guard_list guards;
+static unsigned guard_push(uintptr_t sp, seh_guard *g)
 {
-    seh_guard *g = (seh_guard *)p;
-    g->sp = (uintptr_t)p; g->ddepth = ddepth; g->kernel = true; g->prev = guard_top;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    guard_top = g;
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    unsigned n = guards.n;
+    while (n && __builtin_expect(guards.e[n - 1].sp <= sp, 0) && guards.e[n - 1].sp >= lo && sp < hi) n--;   /* left without a jump we saw */
+    if (n < sizeof guards.e / sizeof *guards.e) { guards.e[n] = { sp, g, ddepth }; __atomic_signal_fence(__ATOMIC_SEQ_CST); guards.n = n + 1; }
+    else tt_undo_full();   /* shortcut: as UnwindUndo, 64 of them inside each other */
+    return n;
 }
-extern "C" void tt_kernel_callback_leave(void *p) { guard_top = ((seh_guard *)p)->prev; }
+static __attribute__((noinline)) unsigned guard_enter(seh_guard *g) { return guard_push(g->sp, g); }   /* (out of the function with the setjmp) */
+/* tt::KernelCallback (util/kernel_callback.h) */
+extern "C" void tt_kernel_callback_enter(void *p) { *(unsigned *)p = guard_push((uintptr_t)p, NULL); }
+extern "C" void tt_kernel_callback_leave(void *p) { guards.n = *(unsigned *)p; }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
@@ -1929,7 +1969,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     uintptr_t f = top_filter_frame;
     if (f && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
-    while (guard_top && frame_left(guard_top->sp, sp)) guard_top = guard_top->prev;
+    while (guards.n && frame_left(guards.e[guards.n - 1].sp, sp)) guards.n--;
     veh_calls.unwind(sp);
     if (nt_continue_apc_ctx && frame_left((uintptr_t)nt_continue_apc_ctx, sp)) nt_continue_apc_ctx = NULL;
     tt_syscall_stack_unwind(sp);
@@ -2435,8 +2475,10 @@ static bool after_call(DWORD64 v)
 bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out);   /* seh_host_unwind.cpp */
 /* Titania's host frames above ctx have no .pdata: caller is the context of the program frame that called them, found with
  * their DWARF CFI. false: there is none (a thread's or fiber's start), or no usable CFI. */
+static __thread unsigned host_walks;   /* tests/callback_exceptions_1440.c */
 static __attribute__((noinline, cold)) bool host_ctx_caller(const CONTEXT *ctx, CONTEXT *caller)
 {
+    host_walks++;
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf jb, *outer = tt_unwind_guard;
     volatile bool found = false;
@@ -2460,6 +2502,8 @@ static bool dstack_nearer(int level, const CONTEXT *ctx, const CONTEXT *caller)
     uintptr_t e = (uintptr_t)dstack_ctx(level - 1);
     return (e >= ctx->Rsp && e < caller->Rsp) || frame_left(e, caller->Rsp);
 }
+/* the same without a walk: only the dispatcher and Titania's language handler lie between ctx and the entry */
+static bool dstack_next(int level, const CONTEXT *ctx) { return level > 0 && ctx->Rsp >= dstack_low[level - 1] && ctx->Rsp <= (uintptr_t)dstack_ctx(level - 1); }
 /* the guard that takes an exception whose phase-1 walk reached host code at rsp, at dispatcher nesting level: only the
  * innermost guard of this stack set at that nesting whose call is below it, when its filter accepts, the host frames
  * between the stop and the guard are the guard's own call (no program frame among them: host_caller, the next one, lies
@@ -2467,15 +2511,21 @@ static bool dstack_nearer(int level, const CONTEXT *ctx, const CONTEXT *caller)
  * what the inner declined, past program frames whose filters were not asked and whose __finally did not run.
  * shortcut: passed (the walk came through an API at this nesting already): only a tt::KernelCallback takes it (tests/seh.c
  * guard_order_tests), until a recording shows what Windows' loader does with a DllMain -> InitOnceExecuteOnce -> raise. */
-static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 rsp, int level, int held, const CONTEXT *host_caller, bool passed)
+static const guard_rec *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 rsp, int level, int held, const CONTEXT *host_caller, bool passed)
 {
-    for (seh_guard *g = guard_top; g; g = g->prev) {
-        if (!on_this_stack(g->sp) || g->sp < orig->Rsp) continue;   /* another fiber's, or left without a jump we saw */
+    for (unsigned i = guards.n; i--;) {
+        const guard_rec *r = &guards.e[i];
+        seh_guard *g = r->g;
+        if (!g) {   /* a tt::KernelCallback */
+            if (r->ddepth == level && r->sp >= rsp && on_this_stack(r->sp) && (!host_caller || frame_left(r->sp, host_caller->Rsp))) return r;
+            if (r->ddepth < level) return nullptr;
+            continue;
+        }
+        if (!on_this_stack(r->sp) || r->sp < orig->Rsp || g->sp != r->sp) continue;   /* another fiber's, or left without a jump we saw */
         if (g->ddepth > level) continue;                             /* inside a handler the walk has left */
         if (g->ddepth < level) return nullptr;
         if (g->sp < rsp) { passed = true; continue; }                /* it declined */
         if (host_caller && !frame_left(g->sp, host_caller->Rsp)) return nullptr;
-        if (g->kernel) return g;
         if (passed) return nullptr;
         if (g->filter && !g->filter(rec, g->fctx)) continue;
         DWORD64 scan_end = g->call_sp && g->call_sp <= g->sp ? g->call_sp : g->sp;
@@ -2496,7 +2546,7 @@ static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 
             if (!logged++) tt_log("tt_seh_guard: host frames hold a lock: exception %#x not caught\n", rec->ExceptionCode);
             return nullptr;
         }
-        return g;
+        return r;
     }
     return nullptr;
 }
@@ -2510,7 +2560,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
-            if (host_stop(&ctx, &next) && frame_left(next.Rsp, g->sp) && !(level > g->ddepth && dstack_nearer(level, &ctx, &next))) { ctx = next; continue; }
+            if (!(level > g->ddepth && dstack_next(level, &ctx)) && host_stop(&ctx, &next) && frame_left(next.Rsp, g->sp) && !(level > g->ddepth && dstack_nearer(level, &ctx, &next))) { ctx = next; continue; }
             if (level > g->ddepth) { --level; if (((uintptr_t)dstack[level] & 3) == 3) dstack_resolve_lazy(level, &ctx); else ctx = *dstack_ctx(level); continue; }
             break;
         }
@@ -2520,9 +2570,9 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
             dc.ContextRecord = &ctx;
             unwind_frame frame = { ctx, &dc };   /* resume point for a collided unwind */
             ddepth = level;
-            if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
+            uintptr_t *low = dstack_push((CONTEXT *)((uintptr_t)&frame.ctx | 1));
             unwind_calls_left((uintptr_t)dc.EstablisherFrame);
-            dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, &ctx, &dc);
+            tt_eh_call(rec, (void *)dc.EstablisherFrame, &ctx, &dc, (void *)dc.LanguageHandler, low);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
         }
@@ -2540,9 +2590,6 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, g->sp);   /* Winsock calls below the guard end */
     longjmp(g->jb, 1);
 }
-/* fiber.cpp: each fiber has its own guards (bug: thread-wide, a guard set on one fiber was unlinked by another's
- * return and left dangling) */
-extern "C" void *tt_seh_guard_swap(void *top) { void *old = guard_top; guard_top = (seh_guard *)top; return old; }
 struct seh_fiber_state {
     CONTEXT *dstack[MAX_NEST];
     int ddepth;
@@ -2554,6 +2601,9 @@ struct seh_fiber_state {
     int top_filter_depth;
     bool top_filter_unhandled;
 };
+/* and the lists of what runs on the fiber's own stack: exchanged in place, an empty one costs nothing (bug: thread-wide, one
+ * fiber's return cut another's entries off, and an exception on one stopped at the other's) */
+struct seh_fiber_slot : seh_fiber_state { uintptr_t dstack_low[MAX_NEST]; guard_list guards; tt_undo_list undos; };
 extern "C" void *tt_seh_fiber_swap(void *to_raw)
 {
     seh_fiber_state cur = {};
@@ -2567,7 +2617,11 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     cur.top_filter_fn = top_filter_fn;
     cur.top_filter_depth = top_filter_depth;
     cur.top_filter_unhandled = top_filter_unhandled;
-    if (auto *slot = (seh_fiber_state *)to_raw) {
+    auto *slot = (seh_fiber_slot *)to_raw;
+    if (slot) {
+        for (int i = 0, n = std::max(ddepth, slot->ddepth); i < n; i++) std::swap(dstack_low[i], slot->dstack_low[i]);
+        tt_list_swap(guards, slot->guards);
+        tt_list_swap(tt_undos, slot->undos);
         ddepth = slot->ddepth;
         if (ddepth > 0) memcpy(dstack, slot->dstack, (size_t)ddepth * sizeof(CONTEXT *));
         nt_continue_apc_ctx = slot->nt_continue_apc_ctx;
@@ -2578,11 +2632,17 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         top_filter_fn = slot->top_filter_fn;
         top_filter_depth = slot->top_filter_depth;
         top_filter_unhandled = slot->top_filter_unhandled;
-        *slot = cur;
+        static_cast<seh_fiber_state &>(*slot) = cur;
         return slot;
     }
-    auto *slot = (seh_fiber_state *)calloc(1, sizeof(seh_fiber_state));
-    if (slot) *slot = cur;
+    slot = (seh_fiber_slot *)calloc(1, sizeof *slot);
+    if (slot) {
+        static_cast<seh_fiber_state &>(*slot) = cur;
+        memcpy(slot->dstack_low, dstack_low, (size_t)ddepth * sizeof *dstack_low);
+        tt_list_swap(tt_undos, slot->undos);
+        tt_list_swap(guards, slot->guards);
+    }
+    guards.n = 0;
     ddepth = 0;
     nt_continue_apc_ctx = nullptr;
     host_fault_ctx = host_fault_resume = nullptr;
@@ -2594,10 +2654,6 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     return slot;
 }
 extern "C" void tt_seh_fiber_free(void *raw) { free(raw); }
-static void guard_unlink(seh_guard *g)
-{
-    for (seh_guard **p = &guard_top; *p; p = &(*p)->prev) if (*p == g) { *p = g->prev; return; }
-}
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */
@@ -2611,19 +2667,17 @@ static void __attribute__((noinline)) guard_invoke(void (*fn)(void *), void *arg
 bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_seh_filter_fn filter, void *fctx, DWORD *code)
 {
     seh_guard g;
-    g.kernel = false;
     g.sp = (uintptr_t)__builtin_frame_address(0);
     g.ddepth = ddepth; g.nosuspend = tt_nosuspend; g.ns_blocked = tt_ns_blocked;
     g.filter = filter; g.fctx = fctx; g.code = 0; g.call_sp = 0;
-    g.prev = guard_top;
+    const unsigned at = guard_enter(&g);
     if (setjmp(g.jb)) {
-        guard_unlink(&g);
+        guards.n = at;
         if (code) *code = ((volatile seh_guard *)&g)->code;
         return false;
     }
-    guard_top = &g;
     guard_invoke(fn, arg, &g.call_sp);
-    guard_unlink(&g);
+    guards.n = at;
     return true;
 }
 
@@ -2796,7 +2850,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
                                                      bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard)
 {
     int level = ddepth;
-    if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
+    if (resume) dstack_push(resume);   /* dropped with the frames below it (RtlRestoreContext) */
     int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord;
      * tag 2 tracks Windows x64 NestedFrame + runaway guard for nested Phase-1 exceptions. */
@@ -2806,14 +2860,14 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
     df.p1_caller = NULL;
     df.nested_frame = 0;
     df.nested_in = false;
-    if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&df | 2);
+    uintptr_t *low = dstack_push((CONTEXT *)((uintptr_t)&df | 2));
     CONTEXT ctx = *orig, next;
     bool passed = false;   /* guard_for */
     ctx.ContextFlags &= ~0x40u;
     /* true: a callback the kernel makes on Windows ends here, and the unhandled filter continued the exception */
-    auto guarded = [&](seh_guard *g, int from) {
+    auto guarded = [&](const guard_rec *g, int from) {
         if (!g) return false;
-        if (!g->kernel) guard_catch(g, rec, orig, from);
+        if (g->g) guard_catch(g->g, rec, orig, from);
         ddepth = level;
         unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0xC000041Du /* STATUS_FATAL_USER_CALLBACK_EXCEPTION */);
         return true;
@@ -2835,9 +2889,11 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1 && shown) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
-            bool host = host_stop(&ctx, &next);
-            if (guarded(guard_for(rec, orig, ctx.Rsp, level, region.count, host ? &next : nullptr, passed), start)) return;   /* a builtin's tt_seh_guard */
-            if (host && !dstack_nearer(level, &ctx, &next)) { ctx = next; collided = NULL; passed = true; continue; }
+            if (!dstack_next(level, &ctx)) {
+                bool host = host_stop(&ctx, &next);
+                if (guarded(guard_for(rec, orig, ctx.Rsp, level, region.count, host ? &next : nullptr, passed), start)) return;   /* a builtin's tt_seh_guard */
+                if (host && !dstack_nearer(level, &ctx, &next)) { ctx = next; collided = NULL; passed = true; continue; }
+            }
             if (level > 0) {
                 --level; passed = false;
                 if (dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags, &nested_limit))
@@ -2860,7 +2916,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
             df.p1_caller = &next;
             df.nested_frame = dc.EstablisherFrame;
             df.nested_in = (rec->ExceptionFlags & EXCEPTION_NESTED_CALL) != 0;
-            EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
+            EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)(uintptr_t)tt_eh_call(rec, (void *)dc.EstablisherFrame, orig, &dc, (void *)dc.LanguageHandler, low);
             df.p1_caller = NULL;
             df.nested_frame = 0;
             df.nested_in = false;
@@ -3031,6 +3087,7 @@ static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const 
 {
     extern __thread sigjmp_buf *tt_unwind_guard;
     if (tt_nosuspend || code == 0x40010006 /* DBG_PRINTEXCEPTION_C */ || code == 0x4001000A /* DBG_PRINTEXCEPTION_WIDE_C */) return false;
+    host_walks++;
     sigjmp_buf jb, *outer = tt_unwind_guard;
     volatile bool found = false;
     *out = *ctx;
@@ -3063,7 +3120,7 @@ static __attribute__((noinline, cold)) bool dstack_resolve_lazy(int i, CONTEXT *
 extern "C" WINAPI int tt_seh_host_call_enter(CONTEXT *caller)
 {
     int d = ddepth;
-    if (ddepth < MAX_NEST) dstack[ddepth++] = caller;
+    dstack_push(caller);
     return d;
 }
 extern "C" WINAPI void tt_seh_host_call_leave(int depth) { ddepth = depth; }
@@ -3076,14 +3133,14 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_seh_apc_enter(tt_apc_ds
     if (g->prev_continue_ctx) {
         g->caller = *g->prev_continue_ctx;
         g->caller.ContextFlags &= ~0x40u;
-        if (ddepth < MAX_NEST) dstack[ddepth++] = &g->caller;
+        dstack_push(&g->caller);
         return true;
     }
     return tt_nosuspend != 0;   /* false -> caller captures live host CONTEXT for lazy tag-3 unwind */
 }
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_push_lazy(tt_apc_dstack_guard *g)
 {
-    if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&g->caller | 3);
+    dstack_push((CONTEXT *)((uintptr_t)&g->caller | 3));
 }
 extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_dstack_guard *g)
 {
@@ -3196,7 +3253,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
         if (log_p2) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
-            if (host_stop(context, &next) && !dstack_nearer(level, context, &next)) { *context = next; collided = NULL; continue; }
+            if (!dstack_next(level, context) && host_stop(context, &next) && !dstack_nearer(level, context, &next)) { *context = next; collided = NULL; continue; }
             if (level > 0) { pop(); continue; }
             if (!end_frame) { reached = true; break; }   /* EXCEPTION_EXIT_UNWIND: end of stack reached */
             unwind_longjmp_lost(rec, retval);
@@ -3224,9 +3281,9 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             dc.HistoryTable = history;
             unwind_frame frame = { *context, &dc };   /* resume point for a collided unwind */
             ddepth = level;
-            if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
+            uintptr_t *low = dstack_push((CONTEXT *)((uintptr_t)&frame.ctx | 1));
             unwind_calls_left((uintptr_t)dc.EstablisherFrame);
-            EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
+            EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)(uintptr_t)tt_eh_call(rec, (void *)dc.EstablisherFrame, context, &dc, (void *)dc.LanguageHandler, low);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
             if (r == ExceptionCollidedUnwind && dc.ContextRecord && dc.LanguageHandler) {
@@ -3294,8 +3351,6 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
 /* ------------------------------------------------------------------ __C_specific_handler */
 
 typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAddress, JumpTarget; } ScopeRecord[]; } SCOPE_TABLE;
-typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
-typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
 extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
@@ -3312,8 +3367,9 @@ static bool target_in_scope(SCOPE_TABLE *t, DWORD count, DWORD64 target, DWORD h
     return false;
 }
 /* crt: the C runtime's export, which destroys a C++ exception object before it unwinds to an __except; ntdll's does not */
-static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt)
+static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt, const void *ret)
 {
+    uintptr_t *low = ret == tt_eh_call_ret ? tt_eh_low() : &dstack_low_none;   /* else: the program's own handler called this one (__GSHandlerCheck_SEH) */
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
     DWORD count = 0;
     if (!t || !tt_peek_u32(&t->Count, &count)) return ExceptionContinueSearch;
@@ -3341,7 +3397,7 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
             if ((rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND) && ((jmp && target == jmp) || target_in_scope(t, count, target, hnd, jmp))) break;
             if (jmp) continue;
             dc->ScopeIndex = i + 1;
-            ((termination_fn)(base + hnd))(TRUE, (DWORD64)frame);
+            tt_eh_call((void *)(uintptr_t)TRUE, frame, NULL, NULL, (void *)(base + hnd), low);
         }
         return ExceptionContinueSearch;
     }
@@ -3353,17 +3409,18 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
         if (pc < beg || pc >= end || !jmp) continue;
         LONG f;
         if (hnd == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
-        else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + hnd))(&ep, (DWORD64)frame); }
+        else { EXCEPTION_POINTERS ep = { rec, ctx }; f = (LONG)(intptr_t)tt_eh_call(&ep, frame, NULL, NULL, (void *)(base + hnd), low); }
         if (f < 0) return ExceptionContinueExecution;
         if (f > 0) {
             if (crt) tt_cxx_destroy_thrown(rec);
+            *low = 1;   /* no more calls into the program from here */
             tt_RtlUnwindEx(frame, (void *)(base + jmp), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
         }
     }
     return ExceptionContinueSearch;
 }
-static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, false); }
-static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true); }
+static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, false, __builtin_return_address(0)); }
+static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true, __builtin_return_address(0)); }
 
 /* ------------------------------------------------------------------ hardware faults */
 
@@ -5611,7 +5668,7 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 
 /* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
  * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
- * host frames hold); without the hooks 0xFFFFFFFF */
+ * host frames hold); without the hooks 0xFFFFFFFF. only == 0x7E570003: this thread's DWARF walks so far */
 struct guard_test { void (WINAPI *cb)(void *); void *arg; bool held; };
 static void guard_test_call(void *p)
 {
@@ -5633,6 +5690,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 {
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
+    if (only == 0x7E570003) return host_walks;
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (only == 0x7E570007) {   /* the time a watchpoint at fs:0 stays, arg in ms (tests/test_segment_registers_1440.c) */
         const char *h = getenv("TITANIA_TEST_HOOKS");

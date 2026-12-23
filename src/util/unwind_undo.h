@@ -4,6 +4,7 @@
  * call, where nothing may call the program or wait; these never do, and take none of its few places. */
 #pragma once
 #include "titania.h"
+#include <algorithm>
 
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list) */
 struct tt_undo_list { unsigned n; struct { uintptr_t frame; void *obj; void (*undo)(void *obj); } e[64]; };
@@ -21,6 +22,12 @@ public:
         else tt_undo_full();   /* shortcut: 64 calls into the program inside each other, a longer list when a program nests deeper (logged) */
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
     }
+    /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
+    void end()
+    {
+        if (at < tt_undos.n) tt_undos.e[at].undo = [](void *) {};   /* (entries made after it stay) */
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
     __attribute__((always_inline)) ~UnwindUndo()
     {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -30,6 +37,12 @@ public:
     UnwindUndo &operator=(const UnwindUndo &) = delete;
 };
 
+}
+/* fiber.cpp's switch: each fiber has its own list (a, b: tt_undo_list or one of its shape) */
+template <class L> static inline void tt_list_swap(L &a, L &b)
+{
+    for (unsigned i = 0, n = std::max(a.n, b.n); i < n; i++) std::swap(a.e[i], b.e[i]);
+    std::swap(a.n, b.n);
 }
 /* an unwind or longjmp is at the frame sp: the innermost entry first, whichever list it is in; left(frame, sp): the frame is gone */
 template <class Locks, class Left> static inline void tt_unwind_entries_drop(Locks &locks, uintptr_t sp, Left left)

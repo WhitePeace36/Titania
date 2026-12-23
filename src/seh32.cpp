@@ -961,34 +961,23 @@ struct seh32_fiber_state {
     int top_filter_depth;
     bool top_filter_unhandled;
     int dispatch_held;
+    tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
 };
 extern "C" void *tt_seh_fiber_swap(void *to_raw)
 {
-    seh32_fiber_state cur = {};
-    cur.veh_calls = veh_calls;
-    cur.top_filter_frame = top_filter_frame;
-    cur.top_filter_fn = top_filter_fn;
-    cur.top_filter_depth = top_filter_depth;
-    cur.top_filter_unhandled = top_filter_unhandled;
-    cur.dispatch_held = dispatch_held;
-    if (auto *slot = (seh32_fiber_state *)to_raw) {
-        veh_calls = slot->veh_calls;
-        top_filter_frame = slot->top_filter_frame;
-        top_filter_fn = slot->top_filter_fn;
-        top_filter_depth = slot->top_filter_depth;
-        top_filter_unhandled = slot->top_filter_unhandled;
-        dispatch_held = slot->dispatch_held;
-        *slot = cur;
-        return slot;
-    }
-    auto *slot = (seh32_fiber_state *)calloc(1, sizeof(seh32_fiber_state));
-    if (slot) *slot = cur;
-    veh_calls = {};
-    top_filter_frame = 0;
-    top_filter_fn = nullptr;
-    top_filter_depth = 0;
-    top_filter_unhandled = false;
-    dispatch_held = 0;
+    auto *slot = (seh32_fiber_state *)to_raw;
+    if (!slot) slot = (seh32_fiber_state *)calloc(1, sizeof *slot);
+    auto swap = [](seh32_fiber_state *s) __attribute__((always_inline)) {
+        std::swap(s->veh_calls, veh_calls);
+        std::swap(s->top_filter_frame, top_filter_frame);
+        std::swap(s->top_filter_fn, top_filter_fn);
+        std::swap(s->top_filter_depth, top_filter_depth);
+        std::swap(s->top_filter_unhandled, top_filter_unhandled);
+        std::swap(s->dispatch_held, dispatch_held);
+        tt_list_swap(tt_undos, s->undos);
+    };
+    if (slot) swap(slot);
+    else { seh32_fiber_state lost = {}; swap(&lost); }   /* no memory */
     return slot;
 }
 extern "C" void tt_seh_fiber_free(void *raw) { free(raw); }

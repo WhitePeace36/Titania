@@ -39,7 +39,6 @@ struct tt_fiber {
     void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
     void *rsp;                    /* saved stack pointer while not running */
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
-    void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
     void *seh_state;              /* per-fiber SEH TLS (dstack/veh_calls/top_filter) while not running */
 #ifdef __x86_64__
     void *cxx_eh_state;           /* x64: per-fiber C++ EH TLS while not running (cxx_eh64.cpp) */
@@ -341,7 +340,6 @@ extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
 
 extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp, void *save_fx, const void *load_fx);
 extern "C" void tt_fiber_trampoline(void);
-extern "C" void *tt_seh_guard_swap(void *top);   /* seh.cpp, x64 */
 extern "C" void *tt_seh_fiber_swap(void *to);
 extern "C" void tt_seh_fiber_free(void *state);
 #ifdef __x86_64__
@@ -628,10 +626,8 @@ static WINAPI void tt_SwitchToFiber(void *target)
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
     TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
-#else                /* and its own guards & C++ EH TLS */
+#else                /* and its own C++ EH TLS */
     tt_fiber_reclaim_parked(t);       /* before swapping tt_ntb_host_rec so held/reclaim sees from's live frames */
-    from->guards = tt_seh_guard_swap(to->guards);
-    to->guards = NULL;
     from->cxx_eh_state = tt_cxx_eh_fiber_swap(to->cxx_eh_state);
     to->cxx_eh_state = NULL;
     from->ntb_frame = tt_ntb_frame;   /* its tt_ntb_bridge records are on its own stack */
