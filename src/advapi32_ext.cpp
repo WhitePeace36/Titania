@@ -5,6 +5,7 @@
 #include "security_internal.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -1866,13 +1867,14 @@ static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG co
     size_t sz = (size_t)count * sizeof(AUDIT_POLICY_INFORMATION_);
     auto *out = (AUDIT_POLICY_INFORMATION_ *)tt_heap_alloc(sz, true);
     if (!out) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    for (ULONG i = 0; i < count; i++) memcpy(&out[i].AuditSubCategoryGuid, &guids[i], sizeof(GUID_EXT_));   /* (not under the lock) */
     tt::ScopedLock lk(g_audit_sys_lock);
     for (ULONG i = 0; i < count; i++) {
-        memcpy(&out[i].AuditSubCategoryGuid, &guids[i], sizeof(GUID_EXT_));
         auto it = g_audit_sys_map.find(out[i].AuditSubCategoryGuid);
         out[i].AuditingInformation = (it != g_audit_sys_map.end()) ? it->second : 0u;
         tt_audit_lookup_category_for_sub(&out[i].AuditSubCategoryGuid, &out[i].AuditCategoryGuid);
     }
+    lk.unlock();
     *policy = out;
     return TRUE;
 }
@@ -2885,6 +2887,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
     g_trusted_domains.push_back(std::move(td));
+    lk.unlock();
     *dom_out = h;
     return ST_SUCCESS_;
 }
@@ -2930,6 +2933,7 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
             if (!hobj) return ST_NO_MEMORY_;
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
+            lk.unlock();
             *dom_out = h;
             return ST_SUCCESS_;
         }
@@ -3145,27 +3149,28 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
     }
 }
 
+/* lsa_ext_lock held: another thread may take buf's memory away at any time (bug: that ended the process) */
 static LONG set_td_info(lsa_trusted_domain &td, int info_class, void *buf)
 {
     if (!buf) return ST_INVALID_PARAMETER_;
+    ULONG v;
     switch (info_class) {
     case 3: { /* TrustedPosixOffsetInformation */
-        if (!tt_mem_readable(buf, sizeof(ULONG))) return ST_INVALID_PARAMETER_;
-        memcpy(&td.posix_offset, buf, sizeof(ULONG));
+        if (!tt_peek_copy(&v, buf, sizeof v)) return ST_INVALID_PARAMETER_;
+        td.posix_offset = v;
         return ST_SUCCESS_;
     }
     case 6: { /* TrustedDomainInformationEx */
-        if (!tt_mem_readable(buf, sizeof(TRUSTED_DOMAIN_INFO_EX_))) return ST_INVALID_PARAMETER_;
-        TRUSTED_DOMAIN_INFO_EX_ ex{};
-        memcpy(&ex, buf, sizeof ex);
+        TRUSTED_DOMAIN_INFO_EX_ ex;
+        if (!tt_peek_copy(&ex, buf, sizeof ex)) return ST_INVALID_PARAMETER_;
         td.trust_direction = ex.TrustDirection;
         td.trust_type = ex.TrustType;
         td.trust_attributes = ex.TrustAttributes;
         return ST_SUCCESS_;
     }
     case 13: { /* TrustedDomainSupportedEncryptionTypes */
-        if (!tt_mem_readable(buf, sizeof(ULONG))) return ST_INVALID_PARAMETER_;
-        memcpy(&td.supported_enc_types, buf, sizeof(ULONG));
+        if (!tt_peek_copy(&v, buf, sizeof v)) return ST_INVALID_PARAMETER_;
+        td.supported_enc_types = v;
         return ST_SUCCESS_;
     }
     default:
@@ -3274,6 +3279,7 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
     obj->level = level;
     tt::ScopedLock lk(safer_lock);
     g_safer_levels.push_back(obj);
+    lk.unlock();
     *handle_out = obj;
     return TRUE;
 }
@@ -3955,6 +3961,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
     g_trusted_domains.push_back(std::move(td));
+    lk.unlock();
     *dom_out = h;
     return ST_SUCCESS_;
 }
@@ -3976,6 +3983,7 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
             if (!hobj) return ST_NO_MEMORY_;
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
+            lk.unlock();
             *dom_out = h;
             return ST_SUCCESS_;
         }
@@ -4155,9 +4163,11 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
     }
-    tt::ScopedLock lk(safer_lock);
-    safer_level_obj *obj = nullptr;
-    for (auto *x : g_safer_levels) if (x == handle) { obj = x; break; }
+    safer_level_obj copy, *obj = nullptr;   /* the program's buffer is not written under the lock */
+    {
+        tt::ScopedLock lk(safer_lock);
+        for (auto *x : g_safer_levels) if (x == handle) { copy = *x; obj = &copy; break; }
+    }
     if (!obj) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;

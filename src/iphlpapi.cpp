@@ -12,6 +12,8 @@
  */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/guest_copy.h"
+#include "util/read_once.h"
 #include "nt_io.h"
 #include "util/guid.h"
 #include "util/completing.h"
@@ -4059,12 +4061,9 @@ static DWORD g_pf_log_entries = 0;
 static WINAPI DWORD tt_GetTeredoPort(USHORT *port)
 {
     if (!port || !tt_mem_writable(port, sizeof(USHORT))) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (g_teredo_port != 0) {
-        *port = g_teredo_port;
-        return NO_ERROR_;
-    }
-    *port = 0;   /* MIB_INVALID_TEREDO_PORT_NUMBER */
+    const USHORT p = __atomic_load_n(&g_teredo_port, __ATOMIC_RELAXED);
+    *port = p;   /* 0: MIB_INVALID_TEREDO_PORT_NUMBER */
+    if (p) return NO_ERROR_;
     return 21;   /* ERROR_NOT_READY: Teredo client is not active */
 }
 
@@ -4172,6 +4171,7 @@ DWORD create_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHO
     }
     uint64_t tok = next_port_res_token++;
     tbl.push_back({ tok, (uint16_t)start, count, 0 });
+    l.unlock();
     memcpy(token_out, &tok, sizeof tok);
     return NO_ERROR_;
 }
@@ -4181,16 +4181,14 @@ DWORD lookup_port_res(const std::vector<port_reservation> &tbl, USHORT start_net
     if (!token_out || !tt_mem_writable(token_out, sizeof *token_out)) return ERR_INVALID_PARAMETER;
     uint32_t start = ntohs(start_net);
     if (start == 0 || count == 0 || start + (uint32_t)count > 65536u) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(port_res_lock);
-    for (const port_reservation &r : tbl) {
-        if (r.start_host == (uint16_t)start && r.count == count) {
-            memcpy(token_out, &r.token, sizeof r.token);
-            return NO_ERROR_;
-        }
+    uint64_t tok = 0;
+    {
+        tt::ScopedLock l(port_res_lock);
+        for (const port_reservation &r : tbl)
+            if (r.start_host == (uint16_t)start && r.count == count) { tok = r.token; break; }
     }
-    uint64_t zero = 0;
-    memcpy(token_out, &zero, sizeof zero);
-    return ERR_NOT_FOUND;
+    memcpy(token_out, &tok, sizeof tok);
+    return tok ? NO_ERROR_ : ERR_NOT_FOUND;
 }
 
 DWORD delete_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHORT count)
@@ -5017,10 +5015,10 @@ static WINAPI DWORD tt_PfSetLogBuffer(BYTE *buf, DWORD sz, DWORD thresh, DWORD e
     if (logged && !tt_mem_writable(logged, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
     if (lost && !tt_mem_writable(lost, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
     if (used && !tt_mem_writable(used, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
     if (logged) *logged = 0;
     if (lost) *lost = 0;
     if (used) *used = 0;
+    tt::ScopedLock l(g_iphlp_extra_lock);
     g_pf_log_buf = buf;
     g_pf_log_sz = sz;
     g_pf_log_thresh = thresh;
@@ -5183,14 +5181,15 @@ static WINAPI DWORD tt_ConvertCompartmentGuidToId(const IP_GUID *guid, DWORD *id
 {
     if (!guid || !tt_mem_readable(guid, sizeof *guid) || !id || !tt_mem_writable(id, sizeof *id))
         return ERR_INVALID_PARAMETER;
-    if (memcmp(guid, &k_primary_comp_guid, sizeof(IP_GUID)) == 0) { *id = 1; return NO_ERROR_; }
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (g_compartments) {
-        for (const auto &kv : *g_compartments) {
-            if (memcmp(&kv.second.guid, guid, sizeof(IP_GUID)) == 0) { *id = kv.first; return NO_ERROR_; }
-        }
+    IP_GUID g;
+    tt_read_once(g, guid);
+    DWORD found = 1;   /* (k_primary_comp_guid, and any that is not known) */
+    if (memcmp(&g, &k_primary_comp_guid, sizeof g) != 0) {
+        tt::ScopedLock l(g_iphlp_extra_lock);
+        if (g_compartments)
+            for (const auto &kv : *g_compartments) if (memcmp(&kv.second.guid, &g, sizeof g) == 0) { found = kv.first; break; }
     }
-    *id = 1;
+    *id = found;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertCompartmentIdToGuid(DWORD id, IP_GUID *guid)
@@ -5200,7 +5199,7 @@ static WINAPI DWORD tt_ConvertCompartmentIdToGuid(DWORD id, IP_GUID *guid)
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (g_compartments) {
         auto it = g_compartments->find(id);
-        if (it != g_compartments->end()) { *guid = it->second.guid; return NO_ERROR_; }
+        if (it != g_compartments->end()) { const IP_GUID g = it->second.guid; l.unlock(); *guid = g; return NO_ERROR_; }
     }
     return 1168u /* ERROR_NOT_FOUND */;
 }
@@ -5244,6 +5243,7 @@ static WINAPI DWORD tt_OpenCompartment(const IP_GUID *guid, HANDLE *out)
     if (!g_comp_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_comp_handles->insert(h);
+    l.unlock();
     *out = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5271,6 +5271,7 @@ static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *,
     if (!g_comp_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_comp_notify_handles->insert(h);
+    l.unlock();
     *nh = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5303,6 +5304,7 @@ static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(
     if (!g_ts_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
     g_ts_notify_handles->insert(h);
+    l.unlock();
     *nh = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -5457,11 +5459,11 @@ static WINAPI void tt_InitializeFlVirtualInterfaceEntry(void *row)
 static WINAPI DWORD tt_CreateFlVirtualInterface(const void *row)
 {
     if (!row || !tt_mem_readable(row, 64)) return ERR_INVALID_PARAMETER;
-    uint64_t luid = 0; memcpy(&luid, row, 8);
+    std::vector<BYTE> raw((const BYTE *)row, (const BYTE *)row + 64);
+    uint64_t luid = 0; memcpy(&luid, raw.data(), 8);
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (!g_fl_vifs) g_fl_vifs = new (std::nothrow) std::map<uint64_t, FlVirtIfEntry>;
     if (!g_fl_vifs) return ERROR_NOT_ENOUGH_MEMORY;
-    std::vector<BYTE> raw((const BYTE *)row, (const BYTE *)row + 64);
     (*g_fl_vifs)[luid] = FlVirtIfEntry{ luid, std::move(raw) };
     return NO_ERROR_;
 }
@@ -5481,7 +5483,9 @@ static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
     if (!g_fl_vifs) return 1168u;
     auto it = g_fl_vifs->find(luid);
     if (it == g_fl_vifs->end()) return 1168u;
-    memcpy(row, it->second.raw.data(), std::min<size_t>(64, it->second.raw.size()));
+    const std::vector<BYTE> raw = it->second.raw;
+    l.unlock();
+    memcpy(row, raw.data(), std::min<size_t>(64, raw.size()));
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetFlVirtualInterfaceTable(void **tbl)
@@ -5548,6 +5552,7 @@ static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *
         if (!g_phys_if_handles) return ERROR_NOT_ENOUGH_MEMORY;
         uintptr_t h = g_iph26_next++;
         g_phys_if_handles->insert(h);
+        l.unlock();
         *handle = (void *)h;
     }
     return NO_ERROR_;

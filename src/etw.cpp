@@ -10,6 +10,8 @@
 #include "titania.h"
 #include "util/unwind_undo.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/read_once.h"
 #include "com.h"
 #include "etw_int.h"
 #include "security_internal.h"
@@ -764,9 +766,8 @@ static bool props_range_valid(const void *props, size_t off, size_t bytes)
 
 static ULONG trace_props_check(const void *props, ULONG *out_bufsize = nullptr)
 {
-    if (!props || !tt_mem_readable(props, sizeof(etw_trace_properties))) return ERROR_INVALID_PARAMETER;
     ULONG size = 0;
-    memcpy(&size, props, 4);   /* Wnode.BufferSize */
+    if (!props || !tt_mem_readable(props, sizeof(etw_trace_properties)) || !tt_peek_u32(props, &size /* Wnode.BufferSize */)) return ERROR_INVALID_PARAMETER;
     if (size < ETP_SIZE || (size_t)size > (~(uintptr_t)0) - (uintptr_t)props) return ERROR_BAD_LENGTH;
     if (out_bufsize) *out_bufsize = size;
     return ERROR_SUCCESS;
@@ -860,11 +861,11 @@ static void encode_prop_string(const std::string &u8, bool wide, std::vector<BYT
     }
 }
 
+/* etw_lock held: another thread may take props_ptr's memory away at any time (bug: that ended the process) */
 static ULONG write_session_props(const TraceSessionMeta &s, void *props_ptr, bool wide)
 {
-    if (!props_ptr || !tt_mem_writable(props_ptr, sizeof(etw_trace_properties))) return ERROR_INVALID_PARAMETER;
     etw_trace_properties p;
-    memcpy(&p, props_ptr, sizeof p);
+    if (!props_ptr || !tt_mem_writable(props_ptr, sizeof p) || !tt_peek_copy(&p, props_ptr, sizeof p)) return ERROR_INVALID_PARAMETER;
     ULONG total_sz = p.Wnode.BufferSize;
     if (total_sz < ETP_SIZE || (size_t)total_sz > (~(uintptr_t)0) - (uintptr_t)props_ptr) return ERROR_BAD_LENGTH;
 
@@ -912,10 +913,8 @@ static ULONG write_session_props(const TraceSessionMeta &s, void *props_ptr, boo
     p.LoggerNameOffset = name_off;
     p.LogFileNameOffset = log_off;
 
-    memcpy(base + name_off, name_buf.data(), name_buf.size());
-    if (!log_buf.empty()) memcpy(base + log_off, log_buf.data(), log_buf.size());
-    memcpy(props_ptr, &p, sizeof p);
-    return ERROR_SUCCESS;
+    return tt_poke_copy(base + name_off, name_buf.data(), name_buf.size()) && tt_poke_copy(base + log_off, log_buf.data(), log_buf.size()) &&
+           tt_poke_copy(props_ptr, &p, sizeof p) ? ERROR_SUCCESS : ERROR_NOACCESS;
 }
 
 static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG off, bool wide, bool *ok = nullptr)
@@ -970,10 +969,9 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
             ULONG i = (providers_next_hint + k) % MAX_PROVIDERS;
             if (providers[i].tag == 0 && providers[i].cb_active == 0) { slot = i; break; }
         }
-        if (slot == MAX_PROVIDERS) {
-            *h = 0;
-            return ERROR_NO_SYSTEM_RESOURCES;
-        }
+        const ULONGLONG handle = slot == MAX_PROVIDERS ? 0 : ((ULONGLONG)tag << 32) | (slot + 1);
+        if (!tt_poke_copy(h, &handle, sizeof handle)) return ERROR_INVALID_PARAMETER;
+        if (!handle) return ERROR_NO_SYSTEM_RESOURCES;
         providers_next_hint = (slot + 1) % MAX_PROVIDERS;
         if (slot + 1 > providers_hwm) providers_hwm = slot + 1;
         ProviderSlot &p = providers[slot];
@@ -1010,7 +1008,6 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         }
         provider_publish_enable_locked(p, ecnt, elvl, eany, eall);
         __atomic_store_n(&p.tag, tag, __ATOMIC_RELEASE);
-        *h = ((ULONGLONG)tag << 32) | (slot + 1);
     }
     if (!pending.empty()) invoke_callbacks(pending);
     return ERROR_SUCCESS;
@@ -1520,8 +1517,11 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
 static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
 {
     if (!lf || !tt_mem_readable(lf, sizeof *lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
+    etw_trace_logfile copy, *const program_lf = lf;
+    tt_read_once(copy, lf);   /* the program's struct is not read under the lock */
+    lf = &copy;
     if (lf->ProcessTraceMode & ETW_PROC_REAL_TIME) {
-        if (!tt_mem_writable(lf, sizeof *lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
+        if (!tt_mem_writable(program_lf, sizeof *lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
         std::string lname;
         std::vector<WCHAR> owned_logger_w, owned_logfile_w;
         std::string owned_logger_a, owned_logfile_a;
@@ -1587,6 +1587,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         lf->LogfileHeader.PerfFreq = 10000000LL;
         lf->LogfileHeader.StartTime = (LONGLONG)s->start_time;
         lf->BufferSize = s->buffer_size * 1024u;
+        if (!tt_poke_copy(program_lf, lf, sizeof *lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
 
         TraceConsumer &c = consumers[slot];
         c.active = true;
@@ -1977,18 +1978,18 @@ static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool w
 {
     if (!ret || !tt_mem_writable(ret, sizeof(*ret)) || count > MAX_SESSIONS || (count && !props))
         return ERROR_INVALID_PARAMETER;
-    if (count) {
-        if (!tt_mem_readable(props, (size_t)count * sizeof(*props))) return ERROR_NOACCESS;
-        for (ULONG i = 0; i < count; i++)
-            if (!props[i]) return ERROR_INVALID_PARAMETER;
-    }
+    void *copy[MAX_SESSIONS];
+    if (!tt_peek_copy(copy, props, count * sizeof *props)) return ERROR_NOACCESS;
+    props = copy;
+    for (ULONG i = 0; i < count; i++)
+        if (!props[i]) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
     ensure_system_sessions_locked();
     if (!count) {
         ULONG active = 0;
         for (ULONG i = 0; i < MAX_SESSIONS; i++)
             if (sessions[i].active) active++;
-        *ret = active;
+        if (!tt_poke(ret, active)) return ERROR_INVALID_PARAMETER;
         return active ? ERROR_MORE_DATA : ERROR_SUCCESS;
     }
     ULONG written = 0, total = 0;
@@ -1999,14 +2000,13 @@ static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool w
             ULONG we = write_session_props(sessions[i], props[written], wide);
             if (we == ERROR_BAD_LENGTH) continue;
             if (we != ERROR_SUCCESS) {
-                *ret = written;
-                return we;
+                return tt_poke(ret, written) ? we : ERROR_INVALID_PARAMETER;
             }
             written++;
         }
         total++;
     }
-    *ret = written;
+    if (!tt_poke(ret, written)) return ERROR_INVALID_PARAMETER;
     return total > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
 }
 static WINAPI ULONG tt_QueryAllTracesW(void **props, ULONG count, ULONG *ret) { return query_all_traces_impl(props, count, ret, true); }
@@ -2086,6 +2086,11 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
     if (in && in_size && !tt_mem_readable(in, in_size > 65536 ? 65536 : in_size)) return ERROR_INVALID_PARAMETER;
     if (out && out_size && !tt_mem_writable(out, out_size > 65536 ? 65536 : out_size)) return ERROR_INVALID_PARAMETER;
     *ret = 0;
+    GUID target = {};
+    if (cls == 1 /* TraceGuidQueryInfo */) {
+        if (!in || in_size < sizeof target) return ERROR_INVALID_PARAMETER;
+        tt_read_once(target, in);
+    }
     tt::ScopedLock lock(etw_lock);
     if (cls == 0 /* TraceGuidQueryList */ || cls == 2 /* TraceGuidQueryProcess */) {
         std::vector<GUID> guids;
@@ -2096,15 +2101,11 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
             if (!dup) guids.push_back(providers[i].guid);
         }
         ULONG need = (ULONG)(guids.size() * sizeof(GUID));
-        *ret = need;
+        if (!tt_poke(ret, need)) return ERROR_INVALID_PARAMETER;
         if (need > out_size || (need && !out)) return ERROR_INSUFFICIENT_BUFFER;
-        if (need) memcpy(out, guids.data(), need);
-        return ERROR_SUCCESS;
+        return tt_poke_copy(out, guids.data(), need) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
     }
     if (cls == 1 /* TraceGuidQueryInfo */) {
-        if (!in || in_size < sizeof(GUID)) return ERROR_INVALID_PARAMETER;
-        GUID target;
-        memcpy(&target, in, sizeof target);
         bool reg = false, classic = false;
         for (ULONG i = 0; i < providers_hwm; i++) {
             if (providers[i].tag && providers[i].guid == target) {
@@ -2131,9 +2132,10 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
         bool has_inst = reg || !enables.empty();
         ULONG need = sizeof(etw_trace_guid_info);
         if (has_inst) need += sizeof(etw_trace_provider_instance_info) + (ULONG)(enables.size() * sizeof(etw_trace_enable_info));
-        *ret = need;
+        if (!tt_poke(ret, need)) return ERROR_INVALID_PARAMETER;
         if (!out || out_size < need) return ERROR_INSUFFICIENT_BUFFER;
-        BYTE *p = (BYTE *)out;
+        std::vector<BYTE> all(need);
+        BYTE *p = all.data();
         etw_trace_guid_info gi = { has_inst ? 1u : 0u, 0 };
         memcpy(p, &gi, sizeof gi);
         p += sizeof gi;
@@ -2147,7 +2149,7 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
             p += sizeof pi;
             if (!enables.empty()) memcpy(p, enables.data(), enables.size() * sizeof(etw_trace_enable_info));
         }
-        return ERROR_SUCCESS;
+        return tt_poke_copy(out, all.data(), need) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
     }
     return ERROR_NOT_SUPPORTED;
 }
@@ -2194,9 +2196,8 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
         if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
-        memset(info, 0, need);
-        memcpy(info, &s->enable_flags, sizeof(ULONG));
-        return ERROR_SUCCESS;
+        const ULONG mask[8] = { s->enable_flags };
+        return tt_poke_copy(info, mask, need) ? ERROR_SUCCESS : ERROR_NOACCESS;
     }
     case 5: { /* TraceSampledProfileIntervalInfo: exact TRACE_PROFILE_INTERVAL (8 bytes), SessionHandle == 0 */
         if (h) return ERROR_INVALID_PARAMETER;
@@ -2258,10 +2259,7 @@ static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULO
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : nullptr;
         if (!s) return ERROR_INVALID_PARAMETER;
-        ULONG cnt = 1;
-        memcpy(info, &cnt, sizeof cnt);
-        if (ret) *ret = sizeof cnt;
-        return ERROR_SUCCESS;
+        return tt_poke((ULONG *)info, (ULONG)1) && (!ret || tt_poke(ret, (ULONG)sizeof(ULONG))) ? ERROR_SUCCESS : ERROR_NOACCESS;
     }
     case 25: { /* TracePmcCounterOwners: SessionHandle == 0 */
         if (h || !info || len < 16u) return ERROR_INVALID_PARAMETER;
@@ -2806,14 +2804,14 @@ static bool write_wli_session(const TraceSessionMeta &s, void *out_buf, ULONG ou
             bool overlaps_hdr = !no_wrap || (cb_lo < hdr_hi && cb_lo + enc.size() > hdr_lo);
             NTSTATUS pst = 0;
             if (!overlaps_hdr && tt_probe_write_range((void *)cb_lo, enc.size(), &pst)) {
-                memcpy((void *)cb_lo, enc.data(), enc.size());
+                if (!tt_poke_copy((void *)cb_lo, enc.data(), enc.size())) return false;
                 set_wli_ustr(dst_us, (USHORT)bytes_no_nul, caller_us.us.MaximumLength, (WCHAR *)cb_lo);
                 return true;
             }
         }
         if (cursor <= out_len && enc.size() <= out_len - cursor) {
             BYTE *dst = (BYTE *)out_buf + cursor;
-            memcpy(dst, enc.data(), enc.size());
+            if (!tt_poke_copy(dst, enc.data(), enc.size())) return false;
             set_wli_ustr(dst_us, (USHORT)bytes_no_nul, (USHORT)enc.size(), (WCHAR *)dst);
             cursor += (ULONG)enc.size();
             return true;
@@ -2823,9 +2821,7 @@ static bool write_wli_session(const TraceSessionMeta &s, void *out_buf, ULONG ou
     if (!place_str(s.log_file, caller_log, wli.LogFileName)) return false;
     if (!place_str(s.name, caller_name, wli.LoggerName)) return false;
     wli.Wnode.BufferSize = cursor;
-    memcpy(out_buf, &wli, sizeof wli);
-    if (ret_len) memcpy(ret_len, &cursor, sizeof cursor);
-    return true;
+    return tt_poke_copy(out_buf, &wli, sizeof wli) && (!ret_len || tt_poke(ret_len, cursor));
 }
 
 static TraceSession *find_session_nt_locked(ULONG64 h, const std::string &name, const GUID &guid)
@@ -2905,15 +2901,14 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             return write_wli_session(meta, out_buf, out_len, ret_len) ? 0u : 0xC0000023u;
         }
         etw_trace_properties tmp;
-        memcpy(&tmp, out_buf, sizeof tmp);
+        if (!tt_peek_copy(&tmp, out_buf, sizeof tmp)) return 0xC0000005u;
         if (tmp.Wnode.BufferSize < ETP_SIZE || tmp.Wnode.BufferSize > out_len) {
             tmp.Wnode.BufferSize = out_len;
-            memcpy(out_buf, &tmp, sizeof tmp);
+            if (!tt_poke_copy(out_buf, &tmp, sizeof tmp)) return 0xC0000005u;
         }
         ULONG we = write_session_props(meta, out_buf, true);
         if (we != ERROR_SUCCESS) return etw_win32_to_ntstatus(we);
-        if (ret_len) { ULONG rl = tmp.Wnode.BufferSize; memcpy(ret_len, &rl, sizeof rl); }
-        return 0;
+        return !ret_len || tt_poke(ret_len, tmp.Wnode.BufferSize) ? 0u : 0xC0000005u;
     };
 
     std::vector<PendingCallback> disable_cbs;
