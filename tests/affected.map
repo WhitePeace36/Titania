@@ -10011,4 +10011,6 @@ tests/pe_checksum_unix.cpp     ^pe_checksum\b
 src/misc.cpp                   ^com_wait_1440\b
 src/orpc.cpp                   ^com_wait_1440\b
 include/orpc.h                 ^com_wait_1440\b
+src/kernelbase_appmodel_ext.cpp ^com_wait_1440\b
+src/util/reg_root.h            ^com_wait_1440\b
 tests/com_wait_1440.c          ^com_wait_1440\b

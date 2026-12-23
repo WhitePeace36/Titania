@@ -714,6 +714,7 @@ tt::IUnknown *tt_com_current_message_filter(void) { return com_msg_filter; }
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static int g_com_apt_count;     /* total threads with an active COM apartment (STA + MTA) */
 static bool main_sta_taken;
+static bool com_security_set;   /* CoInitializeSecurity was called; until the process' last apartment ends */
 bool tt_com_has_any_apartment(void)
 {
     return __atomic_load_n(&g_com_apt_count, __ATOMIC_ACQUIRE) > 0 ||
@@ -897,6 +898,7 @@ static void leave_apartment(void)
         reset_sta_context();
     }
     com_apt = -1;
+    if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
 }
 static WINAPI void tt_CoUninitialize(void)
 {
@@ -1601,7 +1603,12 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
     return guid_from_string_inplace(s, g) ? S_OK : (LONG)0x800401F3;
 }
 
-static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
+/* the settings are not used (every client is the same user); once per process: Windows 11, sweep117 install.CoInitializeSecurity.* */
+static WINAPI LONG tt_CoInitializeSecurity(void *, LONG, void *, void *, DWORD, DWORD, void *, DWORD, void *)
+{
+    if (!tt_com_has_any_apartment()) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    return __atomic_exchange_n(&com_security_set, true, __ATOMIC_ACQ_REL) ? (LONG)0x80010119 /* RPC_E_TOO_LATE */ : S_OK;
+}
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return a ? S_OK : E_INVALIDARG; }
 static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown **prev)
 {

@@ -1,5 +1,7 @@
-/* com_wait_1440: what CoWaitForMultipleHandles takes out of an STA's message queue and what it leaves there.
- * Windows 11 10.0.26100: run16/p5_sweep169 com.CoWaitForMultipleHandles.*; INFERRED marks what is not recorded there. */
+/* com_wait_1440: what CoWaitForMultipleHandles takes out of an STA's message queue and what it leaves there, a second
+ * CoInitializeSecurity, package dependencies that are not there.
+ * Windows 11 10.0.26100: run16/p5_sweep169 com.CoWaitForMultipleHandles.*, run4/sweep117 install.CoInitializeSecurity.* and
+ * install.TryCreatePackageDependency.*; INFERRED marks what is not recorded there. */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -166,9 +168,75 @@ static void test_all(void)
     CloseHandle(t); CloseHandle(e[0]); CloseHandle(e[1]);
 }
 
+static HRESULT security(DWORD level) { return CoInitializeSecurity(NULL, -1, NULL, NULL, level, 3, NULL, 0, NULL); }
+static void test_security(void)
+{
+    HRESULT hr = security(0);
+    CHECK(hr == CO_E_NOTINITIALIZED, "CoInitializeSecurity.before_CoInitialize: %#lx", hr);
+    for (int round = 0; round < 2; round++) {   /* INFERRED: a process that left COM starts again */
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        hr = security(0);
+        CHECK(hr == S_OK, "round %d, CoInitializeSecurity.call_1: %#lx", round, hr);
+        hr = security(0);
+        CHECK(hr == RPC_E_TOO_LATE, "round %d, CoInitializeSecurity.call_2: %#lx", round, hr);
+        hr = security(6);
+        CHECK(hr == RPC_E_TOO_LATE, "round %d, CoInitializeSecurity.call_3: %#lx", round, hr);
+        CoUninitialize();
+    }
+}
+
+#define REPO L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages\\"
+#define FULL L"Q1440.There_2.3.0.0_neutral__8wekyb3d8bbwe"
+static void test_packages(void)
+{
+    typedef HRESULT (WINAPI *try_t)(PSID, const WCHAR *, UINT64, int, int, const WCHAR *, int, WCHAR **);
+    typedef HRESULT (WINAPI *add_t)(const WCHAR *, INT32, int, void **, WCHAR **);
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    try_t try = (try_t)(void *)GetProcAddress(kb, "TryCreatePackageDependency");
+    add_t add = (add_t)(void *)GetProcAddress(kb, "AddPackageDependency");
+    WCHAR exe[MAX_PATH], *id;
+    static const WCHAR none[] = L"Q1440.NotThere_8wekyb3d8bbwe", there[] = L"Q1440.There_8wekyb3d8bbwe";
+    const struct { const char *name; const WCHAR *family; UINT64 version; int kind; const WCHAR *artifact; int options; BOOL out; HRESULT hr; } t[] = {
+        { "not_installed", none, 0, 0, NULL, 0, 1, (HRESULT)0x80670016 },
+        { "not_installed.no_check", none, 0, 0, NULL, 1, 1, S_OK },
+        { "bad_family", L"no underscore!", 0, 0, NULL, 0, 1, (HRESULT)0x80670016 },
+        { "null_family", NULL, 0, 0, NULL, 0, 1, E_INVALIDARG },
+        { "empty_family", L"", 0, 0, NULL, 0, 1, (HRESULT)0x80670016 },
+        { "null_out", none, 0, 0, NULL, 0, 0, E_INVALIDARG },
+        { "file_lifetime_missing_file", none, 0, 1, L"C:\\q1440\\none.txt", 0, 1, (HRESULT)0x8007078B },
+        { "registry_lifetime_missing_key", none, 0, 2, L"HKCU\\Software\\q1440none", 0, 1, (HRESULT)0x8007078B },
+        { "null_artifact_for_file", none, 0, 1, NULL, 0, 1, E_INVALIDARG },
+        /* INFERRED: the documented meaning of the arguments */
+        { "file_lifetime.no_check", none, 0, 1, exe, 1, 1, S_OK },
+        { "registry_lifetime.no_check", none, 0, 2, L"HKCU\\Software", 1, 1, S_OK },
+        { "installed", there, 0x0002000300000000, 0, NULL, 0, 1, S_OK },
+        { "installed.too_old", there, 0x0002000300000001, 0, NULL, 0, 1, (HRESULT)0x80670016 },
+    };
+    HKEY k = NULL;
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, REPO FULL, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), "the package's key");
+    RegCloseKey(k);
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        id = (WCHAR *)(ULONG_PTR)0x55;
+        HRESULT hr = try(NULL, t[i].family, t[i].version, 0, t[i].kind, t[i].artifact, t[i].options, t[i].out ? &id : NULL);
+        CHECK(hr == t[i].hr, "TryCreatePackageDependency.%s: %#lx, Windows %#lx", t[i].name, hr, t[i].hr);
+        if (!t[i].out) continue;
+        CHECK(hr ? !id : id && id != (WCHAR *)(ULONG_PTR)0x55, "TryCreatePackageDependency.%s: id %p", t[i].name, (void *)id);
+        if (!hr && !strcmp(t[i].name, "installed")) {
+            void *cx = NULL;
+            WCHAR *full = NULL;
+            hr = add(id, 0, 0, &cx, &full);
+            CHECK(!hr && full && !wcscmp(full, FULL), "AddPackageDependency: %#lx, %ls", hr, full ? full : L"no name");
+        }
+    }
+    RegDeleteKeyW(HKEY_LOCAL_MACHINE, REPO FULL);
+}
+
 int main(void)
 {
     WNDCLASSW wc = { 0 };
+    test_security();
+    test_packages();
     main_tid = GetCurrentThreadId();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     wc.lpfnWndProc = proc; wc.lpszClassName = L"com_wait_1440"; wc.hInstance = GetModuleHandleW(NULL);
