@@ -44,7 +44,9 @@ static LRESULT CALLBACK cwp_hook(int code, WPARAM w, LPARAM l)
     if (code == HC_ACTION && s->hwnd == hook_wnd && s->message == WM_GETTEXTLENGTH) {
         hook_seen++;
         /* the window the hook sees is the one whose procedure is about to run: the same image address */
-        if (!in_image((const void *)(IsWindowUnicode(s->hwnd) ? GetWindowLongPtrW(s->hwnd, GWLP_WNDPROC) : GetWindowLongPtrA(s->hwnd, GWLP_WNDPROC)), NULL) || !IsWindow(s->hwnd)) hook_bad++;
+        char cls[8] = { 0 };   /* (an ANSI EDIT gives GetWindowLongPtrW a handle: test_class) */
+        BOOL ansi_edit = GetClassNameA(s->hwnd, cls, sizeof cls) && !lstrcmpiA(cls, "EDIT") && !IsWindowUnicode(s->hwnd);
+        if (!in_image((const void *)(ansi_edit ? GetWindowLongPtrA(s->hwnd, GWLP_WNDPROC) : GetWindowLongPtrW(s->hwnd, GWLP_WNDPROC)), NULL) || !IsWindow(s->hwnd)) hook_bad++;
     }
     return CallNextHookEx(NULL, code, w, l);
 }
@@ -138,6 +140,16 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
     /* text through the address with either API: each caller gets and gives text of its own kind, also with the
      * address the other getter returned (Titania: one address for both; on Windows the A and W procedures of most
      * system classes are two addresses, each run as is) */
+    if (text) {
+        CHECK(CallWindowProcA(pw, h, WM_SETTEXT, 0, (LPARAM)"drei") == TRUE);
+        /* (EDIT read through its address: the control's own kind, class.c:817-820, 859-862) */
+        memset(w, 0, sizeof w); CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && !wide_made ? !strcmp((char *)w, "drei") : !lstrcmpW(w, L"drei")));
+        memset(w, 0, sizeof w); CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (edit && wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
+        CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
+        a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
+        w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
+        a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
+    }
     if (edit) {   /* the address: the control's own kind, whichever API calls it; the handle: the caller's (class.c:817-828, 857-868) */
         CHECK(SetWindowTextW(h, L"drei"));
         for (int by_w = 0; by_w < 2; by_w++) {
@@ -145,14 +157,6 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
             memset(w, 0, sizeof w); CHECK(call(own, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (wide_made ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
             memset(w, 0, sizeof w); CHECK(call(other, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && (by_w ? !lstrcmpW(w, L"drei") : !strcmp((char *)w, "drei")));
         }
-    } else if (text) {
-        CHECK(CallWindowProcA(pw, h, WM_SETTEXT, 0, (LPARAM)"drei") == TRUE);
-        w[0] = 0; CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !lstrcmpW(w, L"drei"));
-        a[0] = 0; CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)a) == 4 && !strcmp(a, "drei"));
-        CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
-        a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
-        w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
-        a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
     }
     DestroyWindow(parent);
 }
