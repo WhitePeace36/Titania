@@ -209,7 +209,7 @@ struct alignas(64) tt_sock {
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
-    uint32_t rq_waiters = 0, wq_waiters = 0;   /* Dekker-paired waiter counts for rq_len/wq_len futex wakes */
+    uint32_t rq_waiting = 0, wq_waiting = 0;   /* 1: somebody may sleep here until rq_len/wq_len is 0 (Dekker-paired, qlen_wake) */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
@@ -466,6 +466,12 @@ inline bool wsa_handle_known(SOCKET h) { return (::tt_handle_get_internal_flags(
 inline void dup_unbound_mark(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 8u); }
 inline void dup_unbound_clear(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 0u); }
 inline bool dup_unbound_check(SOCKET h) { return (::tt_handle_get_internal_flags((HANDLE)h) & 8u) != 0; }
+/* the queue length was set to 0. A flag that the waker takes, not a count: a thread ended in its sleep leaves one useless
+ * wake behind, not one for every operation to come. */
+inline void qlen_wake(uint32_t *waiting)
+{
+    if (__atomic_load_n(waiting, __ATOMIC_SEQ_CST) && __atomic_exchange_n(waiting, 0u, __ATOMIC_SEQ_CST)) tt_futex_wake(waiting, INT32_MAX);
+}
 inline void note_stream_rst(tt_sock *s, int e)
 {
     if (s->type != SOCK_STREAM) return;

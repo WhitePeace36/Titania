@@ -629,7 +629,10 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
  * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
 alignas(64) static uint32_t finishing;
-alignas(64) static uint32_t finishing_waiters;
+/* bit 31: somebody sleeps. The finisher that finds it takes it away and wakes all, and who still has to wait sets it again
+ * (bug: a count beside the word. A thread ended in its sleep never took itself off, and every finisher in the process made
+ * a system call from then on). */
+static constexpr uint32_t FINISHING_WAIT = 0x80000000u;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
@@ -637,9 +640,10 @@ void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomi
 void tt_ws2::finishing_end()
 {
     finishing_self--;
-    __atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+    if (__builtin_expect(__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) & FINISHING_WAIT, 0)) {
+        __atomic_and_fetch(&finishing, ~FINISHING_WAIT, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    }
     tt_nosuspend_leave();
 }
 static void wait_finishing()
@@ -647,15 +651,14 @@ static void wait_finishing()
     if (on_reactor_thread) return;
     uint32_t self = finishing_self;
     uint32_t v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST);
-    if (v <= self) return;
+    if ((v & ~FINISHING_WAIT) <= self) return;
     tt_nosuspend_enter();
-    __atomic_add_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
-    while ((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) > self) {
+    while (((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) & ~FINISHING_WAIT) > self) {
+        if (!(v & FINISHING_WAIT) && !__atomic_compare_exchange_n(&finishing, &v, v | FINISHING_WAIT, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v | FINISHING_WAIT, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
-    __atomic_sub_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
 void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
@@ -751,12 +754,11 @@ void tt_ws2::signal_event(tt_object *ev)
 bool tt_ws2::selected(const tt_sock *s) { return s->ev || s->hwnd; }
 /* s->m held: arming failed, so what waits for readiness would wait for good: it ends with the error.
  * The caller finishes out (in a finishing span) and pout after unlocking. */
-static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiters, uint32_t v)
+static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiting, uint32_t v)
 {
     if (v == 0u) {
         __atomic_store_n(qlen, 0u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(waiters, __ATOMIC_SEQ_CST))
-            tt_futex_wake(qlen, INT32_MAX);
+        qlen_wake(waiting);
     } else {
         __atomic_store_n(qlen, v, __ATOMIC_RELEASE);
     }
@@ -768,8 +770,8 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
         for (sock_op *op : *q) out.push_back({ op, st });
         q->clear();
     }
-    qlen_store_wake(&s->rq_len, &s->rq_waiters, 0u);
-    qlen_store_wake(&s->wq_len, &s->wq_waiters, 0u);
+    qlen_store_wake(&s->rq_len, &s->rq_waiting, 0u);
+    qlen_store_wake(&s->wq_len, &s->wq_waiting, 0u);
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1797,7 +1799,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
         if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
             as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
-            qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
+            qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
             pthread_mutex_unlock(&as->m);
             *st = errno_status(err);
             return 1;
@@ -1864,11 +1866,11 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if ((e & EPOLLERR) && is_udp(s)) { e &= ~(uint32_t)EPOLLERR; if (udp_poll_err(s, fd)) e |= EPOLLIN; }   /* drained: a reset to report, or no event (and no reason to go quiet) */
     bool was_connecting = s->state == ST_CONNECTING;
     bool had_accept_op = (s->state == ST_LISTENING && !s->rq.empty());
-    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiters, out);
+    if (e & (EPOLLIN | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) run_queue(s, s->rq, &s->rq_len, &s->rq_waiting, out);
     bool snd_drained = true;
     if ((e & EPOLLOUT) && s->snd_buf) snd_drained = drain_snd_buf_locked(s, fd);
     if ((e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) && (snd_drained || (e & (EPOLLERR | EPOLLHUP)))) {
-        run_queue(s, s->wq, &s->wq_len, &s->wq_waiters, out);
+        run_queue(s, s->wq, &s->wq_len, &s->wq_waiting, out);
         if (s->snd_shut_pending && !s->snd_buf && s->wq.empty()) {
             s->snd_shut_pending = false;
             shutdown(fd, SHUT_WR);
@@ -2650,7 +2652,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
                 if (*ait == op) {
                     as->rq.erase(ait);
-                    qlen_store_wake(&as->rq_len, &as->rq_waiters, (uint32_t)as->rq.size());
+                    qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
                     update_interest(as);
                     found = true;
                     if (!fin) { finishing_begin(); fin = true; }
@@ -2673,8 +2675,8 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
-    qlen_store_wake(&s->rq_len, &s->rq_waiters, (uint32_t)s->rq.size());
-    qlen_store_wake(&s->wq_len, &s->wq_waiters, (uint32_t)s->wq.size());
+    qlen_store_wake(&s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
+    qlen_store_wake(&s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
     if (s->wq.empty()) {
         if (s->snd_shut_pending && !s->snd_buf && o->u.file.fd >= 0) {
             s->snd_shut_pending = false;
@@ -3506,10 +3508,8 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
                 }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            __atomic_add_fetch(&r.s->rq_waiters, 1u, __ATOMIC_SEQ_CST);
-            uint32_t cur2 = __atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST);
-            if (cur2) tt_futex_wait(&r.s->rq_len, cur2, &ts);
-            __atomic_sub_fetch(&r.s->rq_waiters, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&r.s->rq_waiting, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->rq_waiting, 1u, &ts);
         }
     }
     bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
@@ -3680,10 +3680,8 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 if (rem <= 0) { errno = ETIMEDOUT; return -1; }
                 if (rem < 5000000LL) ts.tv_nsec = (long)rem;
             }
-            __atomic_add_fetch(&r.s->wq_waiters, 1u, __ATOMIC_SEQ_CST);
-            uint32_t wcur2 = __atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST);
-            if (wcur2) tt_futex_wait(&r.s->wq_len, wcur2, &ts);
-            __atomic_sub_fetch(&r.s->wq_waiters, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&r.s->wq_waiting, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->wq_waiting, 1u, &ts);
         }
     }
     for (;;) {
