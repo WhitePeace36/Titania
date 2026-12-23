@@ -238,6 +238,50 @@ static void test_guard(void)
     CHECK(guard_code == EXCEPTION_ACCESS_VIOLATION, "guard, program frame: %#lx", guard_code);
 }
 
+#ifdef __x86_64__
+/* ---- an exception out of a callback, through the DLL that called it: every non-volatile register comes back (guarded). The way
+ * through the runtime's frames is found without libgcc (bug: two thirds of what such an exception cost) ---- */
+static __attribute__((noinline)) void clobber_raise(void)
+{
+    __asm__ volatile("mov $-1, %%rbx\nmov %%rbx, %%rsi\nmov %%rbx, %%rdi\nmov %%rbx, %%r12\nmov %%rbx, %%r13\nmov %%rbx, %%r14\nmov %%rbx, %%r15\n"
+                     "pxor %%xmm6, %%xmm6\nmovaps %%xmm6, %%xmm7\nmovaps %%xmm6, %%xmm8\nmovaps %%xmm6, %%xmm9\nmovaps %%xmm6, %%xmm10\n"
+                     "movaps %%xmm6, %%xmm11\nmovaps %%xmm6, %%xmm12\nmovaps %%xmm6, %%xmm13\nmovaps %%xmm6, %%xmm14\nmovaps %%xmm6, %%xmm15"
+                     ::: "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    RaiseException(0xE0001234, 0, 0, NULL);
+}
+static HWND via_window;
+static LRESULT CALLBACK via_wnd(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_APP) clobber_raise(); return DefWindowProcW(h, m, w, l); }
+static int __cdecl via_cmp(const void *a, const void *b) { (void)a; (void)b; clobber_raise(); return 0; }
+static BOOL CALLBACK via_enum(HWND h, LPARAM l) { (void)h; (void)l; clobber_raise(); return TRUE; }
+static BOOL CALLBACK via_locale(LPWSTR n, DWORD f, LPARAM l) { (void)n; (void)f; (void)l; clobber_raise(); return TRUE; }
+static BOOL CALLBACK via_once(PINIT_ONCE o, PVOID p, PVOID *c) { (void)o; (void)p; (void)c; clobber_raise(); return TRUE; }
+static void *via(ULONG_PTR how)
+{
+    int v[2] = { 2, 1 };
+    INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    switch (how) {
+    case 0: p_qsort(v, 2, sizeof *v, via_cmp); break;
+    case 1: SendMessageW(via_window, WM_APP, 0, 0); break;
+    case 2: EnumThreadWindows(GetCurrentThreadId(), via_enum, 0); break;
+    case 3: EnumSystemLocalesEx(via_locale, 0, 0, NULL); break;
+    case 4: InitOnceExecuteOnce(&once, via_once, NULL, NULL); break;
+    }
+    return NULL;
+}
+static void test_through_callback(void)
+{
+    static const char *const name[] = { "qsort", "SendMessage", "EnumThreadWindows", "EnumSystemLocalesEx", "InitOnceExecuteOnce" };
+    WNDCLASSW wc = { .lpfnWndProc = via_wnd, .hInstance = self, .lpszClassName = L"hostfault" };
+    int i;
+    RegisterClassW(&wc);
+    via_window = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 20, 20, NULL, NULL, self, NULL);
+    CHECK(via_window != NULL, "CreateWindow %lu", GetLastError());
+    for (i = 0; i < 10; i++) CHECK(guarded(via, (void *)(ULONG_PTR)(i % 5), NULL, NULL, name[i % 5]) == 1, "%s: no exception", name[i % 5]);
+    if (guard_test) CHECK(!guard_test(NULL, (void *)3, 0x7E57000A), "libgcc was asked %lu times", guard_test(NULL, (void *)3, 0x7E57000A));
+    DestroyWindow(via_window);
+}
+#endif
+
 /* ---- calls that answer a bad pointer with an error instead (documented, or what Windows does) ---- */
 static void test_errors(void)
 {
@@ -516,6 +560,9 @@ int main(int argc, char **argv)
 #endif
     test_frame();
     test_callback();
+#ifdef __x86_64__
+    test_through_callback();
+#endif
     test_guard();
     test_errors();
     GetModuleFileNameA(NULL, exe, sizeof exe);
