@@ -3083,8 +3083,9 @@ static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep
 /* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while */
 static uint32_t vm_away_begun, vm_away_done;
 uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
+bool tt_heap_give_room(void);   /* kernel32_heap.cpp */
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
- * running are waited for), and it may try again. Other pages may have been moved meanwhile: the callers go on until this is false,
+ * running are waited for), or the heaps gave back what they had kept, and it may try again. Other pages may have been moved meanwhile: the callers go on until this is false,
  * 8 times at most. Not with mem_lock, or any other lock that a free takes after it. */
 bool tt_vm_away_wait(uint32_t seen)
 {
@@ -3097,8 +3098,9 @@ bool tt_vm_away_wait(uint32_t seen)
     mem_lock_leave();
     uint32_t done;
     while ((int32_t)(begun - (done = now(&vm_away_done))) > 0) syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
+    const bool room = done != seen || tt_heap_give_room();
     errno = e;
-    return done != seen;
+    return room;
 }
 /* are 256 MB free beside [lo, hi)? (false, too, when the kernel cannot tell: before Linux 6.11) */
 static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
@@ -3635,12 +3637,15 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
     if (DWORD e = alloc_physical_large_err(type, size)) { errno = e == 1314 ? EPERM : EINVAL; return NULL; }
     size = (size + 0xFFF) & ~0xFFFul;
     if (!size) { errno = ENOMEM; return NULL; }
-    mem_lock_enter();
-    void *res = alloc_new_locked(NULL, size, type, prot, lo, hi, align < 0x10000 ? 0x10000 : align);
-    int e = errno;
-    mem_lock_leave();
-    errno = e;   /* (the unlock must not change the failure's errno) */
-    return res;
+    for (int round = 1;; round++) {
+        const uint32_t seen = tt_vm_away_seen();
+        mem_lock_enter();
+        void *res = alloc_new_locked(NULL, size, type, prot, lo, hi, align < 0x10000 ? 0x10000 : align);
+        int e = errno;
+        mem_lock_leave();
+        errno = e;   /* (the unlock must not change the failure's errno) */
+        if (res || round == 8 || !tt_vm_away_wait(seen)) return res;
+    }
 }
 /* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
  * PAGE_WRITECOMBINE modifiers (not on PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages */
