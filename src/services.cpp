@@ -1740,7 +1740,7 @@ static int open_lock(const std::string &name)
 /* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
  * session, the prefix's default environment, stdio on /dev/null, fd3 at 3, fd4 (if >= 0: a shared host's svchost.lock)
  * at 4. 0 or the posix_spawn error; *unix_exe: the program's Linux path (malloc'd) */
-static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe)
+static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe, bool boot = false)
 {
     std::vector<std::string> words;
     for (size_t i = 0, e; i < strlen(host_cmd); i = e + 1) {
@@ -1790,6 +1790,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     if (svc && *svc) ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
+    if (boot) ev.push_back("TITANIA_BOOT_SERVICES=1");
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
     for (auto &x : ev) envp.push_back(x.data());
@@ -1971,7 +1972,12 @@ static DWORD start_host(int g, int fd, bool *failed)
     flock(all, LOCK_SH | LOCK_NB);
     if (g < 0) (void)futimens(fd, nullptr);   /* services.lock's time: this session's start, by the state files' clock (failure_watch) */
     pid_t child; char *exe = nullptr;
-    int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe);
+    /* the boot's first program asks the netsvcs host for the auto-start services (taskschd_engine.cpp). Decided here, before
+     * the program's code: the host comes up later, maybe after a short program's end, when nothing writes to the prefix */
+    extern bool tt_boot_services_due(void);
+    bool boot = g >= 0 && !tt_service_name && !tt_session0 && host_name(g) == "netsvcs" && tt_boot_services_due();
+    int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe, boot);
+    if (r && boot) unlink((std::string(tt_prefix) + "/tasksched/autostart-booted").c_str());
     close(all);   /* (the host's descriptor keeps it) */
     if (r) { tt_log("cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
     tt::U16 cmd(hc);

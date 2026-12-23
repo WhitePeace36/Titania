@@ -1845,7 +1845,15 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     TT_TRACE("Schedule: stopped\n");
     set_status(1 /* STOPPED */, 0);
 }
+bool autostart_off(void)
+{
+    const char *e = getenv("TITANIA_NO_AUTOSTART_SERVICES");
+    return !tt_prefix || (e && *e && strcmp(e, "0"));
+}
 } // namespace
+
+/* the auto-start services of this host boot are still to be started; from now on they are not */
+bool tt_boot_services_due(void) { return !autostart_off() && first_since("autostart-booted", boot_id()); }
 
 /* svchost.exe (builtin program): the service host of the standard services Titania runs as processes, started by
  * tt_service_demand_start (services.cpp): a top-level runtime process, its start lock at TITANIA_SERVICE_LOCKFD */
@@ -1867,17 +1875,15 @@ int tt_svchost_main(void)
         /* the boot's auto-start services (services.cpp), once per host boot as Windows' SCM (not at every session: a
          * service the user stopped or that stopped itself, an updater, stays stopped), as soon as a program runs (not
          * for a service's status query alone); DelayedAutoStart ones 120 s into a session, once per boot as well */
-        const char *off_env = getenv("TITANIA_NO_AUTOSTART_SERVICES");
-        bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")) || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
-        /* who started it is there at the first look. Bug: a program that ended before it left the boot's services to a later
-         * one, or to none, and the host ended a second early. Only a starter that still runs in session 0 (a service asking
-         * for a status) is no program */
-        tt_procinfo by;
-        bool program = !tt_procinfo_of((DWORD)getppid(), by) || by.session;
+        bool off = autostart_off() || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
+        /* asked by the program that started it (tt_boot_services_due), which may have ended by now. Bug: it left them to a
+         * later program, or to none. A host that a service started looks for a program itself */
+        bool asked = getenv("TITANIA_BOOT_SERVICES");
+        unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
         if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/test-late-host").c_str(), F_OK)) sleep(1);
-        for (int idle = 0, up = 0;; up++, program = false) {
-            bool alive = program || session_alive();
-            if (!booted && (program || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+        for (int idle = 0, up = 0;; up++) {
+            bool alive = session_alive();
+            if (!booted && (asked || program_runs())) { booted = true; if (asked || first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
