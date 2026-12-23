@@ -447,10 +447,12 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
         q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!q || q == &dead_queue, 0)) return queue_post_slow_ms(t, h, m, wp, lp);
     } else {
+        tt_nosuspend_enter();   /* as queue_ref: ended in here, the thread would leave the counts raised */
         __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
         q = __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);
         if (__builtin_expect(!q || q == &dead_queue, 0)) {
             __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            msgq_region_leave();
             return queue_post_slow_ms(t, h, m, wp, lp);
         }
         __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
@@ -463,7 +465,7 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
     int slot = q->tail, next = (slot + 1) & q->mask, posted = msgq_n(q, QS_POSTMESSAGE_);
     if (__builtin_expect(next == q->head || posted >= QPOST_MAX, 0)) {   /* the ring has to grow, or the limit is reached */
         msgq_unlock(q);
-        if (ref_held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+        if (ref_held) { __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); msgq_region_leave(); }
         return queue_post_slow_ms(t, h, m, wp, lp);
     }
     struct msgq_entry *e = &q->e[slot];
@@ -478,7 +480,7 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
     if (__builtin_expect(__atomic_load_n(&t->msg_waiting, __ATOMIC_SEQ_CST) != 0 ||
                          __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_SEQ_CST) != 0, 0))
         thread_wake_ms(t);
-    if (__builtin_expect(ref_held, 0)) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+    if (__builtin_expect(ref_held, 0)) { __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); msgq_region_leave(); }
     return TRUE;
 }
 /* a number above MSG_LAST; or a pointer, which would outlive what it points at: Windows refuses these even for the own thread */
@@ -554,6 +556,7 @@ static WINAPI TT_NOSP BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, L
 WINAPI void tt_user32::tt_PostQuitMessage(int code)
 {
     struct tt_msgq *q = my_queue();
+    if (q == &dead_queue) return;   /* no memory for a queue */
     msgq_lock(q);
     q->quit_code = code;
     __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);

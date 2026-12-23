@@ -167,6 +167,8 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     tt_thread *me = tt_ensure_thread();
     bool quit = false; int quit_code = 0;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    /* a jump out of a window procedure: the thread counted as waiting for messages for good */
+    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
     auto wl_grab_live = [&]() -> bool {
         tt_window *cur = tt_window_get(h);
         return cur && !cur->destroyed && cur->wl && tt_wl_grab_active(cur->wl);
@@ -228,6 +230,7 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }
     }
+    on_unwind.end();   /* (what follows calls the program) */
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     if (wl_grab) {
         tt_dinput_mouse_buttons_lost();
