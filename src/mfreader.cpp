@@ -17,6 +17,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/file_url.h"
 #include "util/guid.h"
+#include "util/locked_copy.h"
 #include "util/unwind_lock.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -275,7 +276,8 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
             UINT bind = o.bind ? o.bind : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
             {
-                tt::ScopedLock tl(tex_lock_);
+                UnwindLock tl(tex_lock_);
+                tt::AppCall app;   /* the program's device */
                 if (!pool_) pool_ = tt_mf_texture_pool_create();
                 tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
             }
@@ -323,7 +325,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         TexSpec tex = {};
         HRESULT hr;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);   /* writes the program's memory, reads its byte stream */
             hr = read_locked(index, flags, actual, sflags, ts, sample, &tex);
         }
         if (hr >= 0 && tex.want && *sample) to_texture(tex, *sample);
@@ -410,7 +412,7 @@ public:
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
         if (!selected || !tt_mem_writable(selected, sizeof(*selected))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         *selected = s->selected;
@@ -430,23 +432,27 @@ public:
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         if (type_index > 0 && type_index != 0xFFFFFFFFu /* MF_SOURCE_READER_CURRENT_TYPE_INDEX */) return MF_E_NO_MORE_TYPES;
-        tt_mf_create_media_type(type);   /* a copy: the caller may change it */
-        s->native->CopyAllItems(*type);
+        IMFMediaType_ *copy = nullptr;   /* the caller may change it */
+        if (HRESULT hr = tt_mf_create_media_type(&copy); hr < 0) return hr;
+        s->native->CopyAllItems(copy);
+        *type = copy;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD index, IMFMediaType_ **type) override
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        tt_mf_create_media_type(type);
-        s->current->CopyAllItems(*type);
+        IMFMediaType_ *copy = nullptr;
+        if (HRESULT hr = tt_mf_create_media_type(&copy); hr < 0) return hr;
+        s->current->CopyAllItems(copy);
+        *type = copy;
         return S_OK;
     }
     HRESULT WINAPI SetCurrentMediaType(DWORD index, DWORD *reserved, IMFMediaType_ *type) override
@@ -556,7 +562,7 @@ public:
         memcpy(&pos_snap, ppos, sizeof(pos_snap));
         asm volatile("" : "+m"(pos_snap));
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);   /* seeks in the program's byte stream */
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
         if (av.av_seek_frame(fmt_, -1, t, AVSEEK_FLAG_BACKWARD) < 0) return E_FAIL;
@@ -634,7 +640,7 @@ public:
         HRESULT WINAPI GetCharacteristics(DWORD *caps) override
         {
             if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-            tt::ScopedLock l(r_->lock_);
+            UnwindLock l(r_->lock_);
             *caps = 0x4 /* CAN_PAUSE */ | ((r_->fmt_ && r_->fmt_->pb && (r_->fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
             return S_OK;
         }
@@ -691,7 +697,7 @@ public:
         if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_POINTER;
         GUID attr_snap = *pattr;
         memset(value, 0, sizeof *value);
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         if (index == MEDIASOURCE) {
             if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
                 if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
@@ -952,8 +958,7 @@ public:
     {
         if (!sel || !tt_mem_writable(sel, sizeof(*sel))) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        *sel = selected_ ? TRUE : FALSE;
+        *sel = tt::locked_copy(lock_, selected_) ? TRUE : FALSE;
         return S_OK;
     }
     HRESULT WINAPI SetStreamSelection(DWORD idx, BOOL sel) override
@@ -978,9 +983,11 @@ public:
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        HRESULT hr = tt_mf_create_media_type(type);
-        if (hr >= 0) current_->CopyAllItems(*type);
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0) return hr;
+        { tt::ScopedLock l(lock_); current_->CopyAllItems(copy); }
+        *type = copy;
         return hr;
     }
     HRESULT WINAPI SetCurrentMediaType(DWORD idx, DWORD *res, IMFMediaType_ *type) override
@@ -1032,17 +1039,21 @@ public:
         *sflags = 0;
         if (ts) *ts = 0;
         *sample = nullptr;
+        if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
         size_t off = 0, chunk = 0;
+        bool selected;
         {
             tt::ScopedLock l(lock_);
-            if (idx != ALL_STREAMS && !match_stream(idx)) { *sflags = RF_ERROR; return MF_E_INVALIDSTREAMNUMBER; }
-            if (!selected_) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
-            if (actual) *actual = 0;
-            if (pos_ >= data_.size()) { *sflags = RF_ENDOFSTREAM; return S_OK; }
-            off = pos_;
-            chunk = std::min<size_t>(data_.size() - pos_, std::max<size_t>(block_align_, (avg_bps_ / 20 / block_align_) * block_align_));
-            pos_ += chunk;
+            selected = selected_;
+            if (selected && pos_ < data_.size()) {
+                off = pos_;
+                chunk = std::min<size_t>(data_.size() - pos_, std::max<size_t>(block_align_, (avg_bps_ / 20 / block_align_) * block_align_));
+                pos_ += chunk;
+            }
         }
+        if (!selected) { *sflags = RF_ERROR; return MF_E_INVALIDREQUEST; }
+        if (actual) *actual = 0;
+        if (!chunk) { *sflags = RF_ENDOFSTREAM; return S_OK; }
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
         if (tt_mf_create_sample(&smp) < 0 || tt_mf_create_memory_buffer((DWORD)chunk, &mb) < 0) {
@@ -1319,6 +1330,14 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     template <class R> friend void async_kick_locked(R *);
     void flush_locked(DWORD) {}                      /* samples are pulled from the source per read: nothing queued here */
 
+    /* the start is over; also when the program's source raised in it, or the next ReadSample waited for good */
+    static void start_over(void *self)
+    {
+        GenericSourceReader *r = static_cast<GenericSourceReader *>(self);
+        tt::ScopedLock sl(r->start_lock_);
+        r->starting_ = false;
+        pthread_cond_broadcast(&r->start_cv_);
+    }
     HRESULT ensure_started()
     {
         {
@@ -1326,18 +1345,20 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
             while (starting_) pthread_cond_wait(&start_cv_, &start_lock_);
             starting_ = true;
         }
-        auto finish = [&]() {
-            tt::ScopedLock sl(start_lock_);
-            starting_ = false;
-            pthread_cond_broadcast(&start_cv_);
-        };
+        HRESULT hr;
+        { tt_unwind_entry u(this, start_over); hr = start_source(); }
+        start_over(this);
+        return hr;
+    }
+    HRESULT start_source()
+    {
         DWORD want_streams = 0;
         bool has_pos = false;
         LONGLONG pos_val = 0;
         uint64_t gen = 0;
         {
             tt::ScopedLock l(lock_);
-            if (!need_restart_) { l.unlock(); finish(); return S_OK; }
+            if (!need_restart_) return S_OK;
             gen = restart_gen_;
             for (const auto &s : streams_) if (s.selected && !s.stream) want_streams++;
             has_pos = has_pending_pos_;
@@ -1348,7 +1369,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         if (has_pos) { pv.vt = VT_I8; pv.hVal = pos_val; }
         static constexpr GUID kGuidNull = {};
         HRESULT hr = source_->Start(pd_, &kGuidNull, &pv);
-        if (hr < 0) { finish(); return hr; }
+        if (hr < 0) return hr;
         bool got_started = false;
         DWORD got_streams = 0;
         std::vector<StreamBox *> old_boxes;
@@ -1416,12 +1437,11 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
             ev->Release();
         }
         for (StreamBox *b : old_boxes) b->unpin();
-        if (err_hr < 0) { finish(); return err_hr; }
+        if (err_hr < 0) return err_hr;
         {
             tt::ScopedLock l(lock_);
             if (restart_gen_ == gen) need_restart_ = false;
         }
-        finish();
         return S_OK;
     }
 
@@ -1534,10 +1554,14 @@ public:
     HRESULT WINAPI GetStreamSelection(DWORD index, BOOL *selected) override
     {
         if (!selected || !tt_mem_writable(selected, sizeof(*selected))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        StreamInfo *s = stream_of(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        *selected = s->selected;
+        BOOL sel;
+        {
+            tt::ScopedLock l(lock_);
+            StreamInfo *s = stream_of(index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            sel = s->selected;
+        }
+        *selected = sel;
         return S_OK;
     }
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
@@ -1957,63 +1981,52 @@ public:
         }
         return read_one(index, flags, actual, stream_flags, ts, sample);
     }
+    /* the stream a read takes its sample from; false: the read is answered with *fl and *hr */
+    bool pick_stream(DWORD index, DWORD *idx, DWORD *fl, HRESULT *hr)
+    {
+        tt::ScopedLock l(lock_);
+        const StreamInfo *s = nullptr;
+        if (index == ALL_STREAMS /* MF_SOURCE_READER_ANY_STREAM */) {
+            const StreamInfo *any = nullptr;   /* selected, but at its end */
+            for (const StreamInfo &x : streams_) {
+                if (!x.selected) continue;
+                if (!any) any = &x;
+                if (!x.eos && (!s || x.last_ts < s->last_ts)) s = &x;
+            }
+            if (!s) s = any;
+            if (!s) { *fl = RF_ERROR; *hr = MF_E_INVALIDREQUEST; return false; }
+            *idx = (DWORD)(s - streams_.data());
+        } else {
+            s = stream_of(index, idx);
+            if (!s || !s->selected) { *fl = RF_ERROR; *hr = s ? MF_E_INVALIDREQUEST : MF_E_INVALIDSTREAMNUMBER; return false; }
+        }
+        if (s->eos) *fl = RF_ENDOFSTREAM;
+        return !s->eos;
+    }
+    void set_eos(DWORD idx)
+    {
+        tt::ScopedLock l(lock_);
+        if (idx < streams_.size()) streams_[idx].eos = true;
+    }
     HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample)
     {
         if (actual) *actual = 0;
         if (stream_flags) *stream_flags = 0;
         if (ts) *ts = 0;
         if (sample) *sample = nullptr;
-        DWORD idx = 0;
-        {
-            tt::ScopedLock l(lock_);
-            if (index == ALL_STREAMS /* MF_SOURCE_READER_ANY_STREAM */) {
-                bool found = false;
-                LONGLONG best_ts = 0;
-                for (size_t i = 0; i < streams_.size(); i++) {
-                    if (!streams_[i].selected || streams_[i].eos) continue;
-                    if (!found || streams_[i].last_ts < best_ts) {
-                        best_ts = streams_[i].last_ts;
-                        idx = (DWORD)i;
-                        found = true;
-                    }
-                }
-                if (!found) {
-                    bool any_sel = false;
-                    for (size_t i = 0; i < streams_.size(); i++) if (streams_[i].selected) { idx = (DWORD)i; any_sel = true; break; }
-                    if (!any_sel) {
-                        if (actual) *actual = index;
-                        if (stream_flags) *stream_flags = RF_ERROR;
-                        return MF_E_INVALIDREQUEST;
-                    }
-                    if (actual) *actual = idx;
-                    if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
-                    return S_OK;
-                }
-            } else {
-                StreamInfo *s = stream_of(index, &idx);
-                if (!s) {
-                    if (actual) *actual = index;
-                    if (stream_flags) *stream_flags = RF_ERROR;
-                    return MF_E_INVALIDSTREAMNUMBER;
-                }
-                if (!s->selected) {
-                    if (actual) *actual = index;
-                    if (stream_flags) *stream_flags = RF_ERROR;
-                    return MF_E_INVALIDREQUEST;
-                }
-                if (s->eos) {
-                    if (actual) *actual = idx;
-                    if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
-                    return S_OK;
-                }
-            }
+        DWORD idx = 0, fl = 0;
+        HRESULT hr = S_OK;
+        const bool read = pick_stream(index, &idx, &fl, &hr);
+        if (actual) *actual = hr < 0 ? index : idx;
+        if (!read) {
+            if (stream_flags) *stream_flags = fl;
+            return hr;
         }
-        if (actual) *actual = idx;
         if (flags & 1 /* MF_SOURCE_READER_CONTROLF_DRAIN */) {
             if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
             return S_OK;
         }
-        HRESULT hr = ensure_started();
+        hr = ensure_started();
         if (hr < 0) {
             if (stream_flags) *stream_flags = RF_ERROR;
             return hr;
@@ -2034,8 +2047,7 @@ public:
         if (hr < 0) {
             sb->unpin();
             if (hr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
-                tt::ScopedLock l(lock_);
-                if (idx < streams_.size()) streams_[idx].eos = true;
+                set_eos(idx);
                 if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
                 return S_OK;
             }
@@ -2305,8 +2317,7 @@ public:
                         if (rhr < 0) {
                             sb->unpin();
                             if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
-                                tt::ScopedLock l(lock_);
-                                if (idx < streams_.size()) streams_[idx].eos = true;
+                                set_eos(idx);
                                 if (stream_flags) *stream_flags |= RF_ENDOFSTREAM;
                                 return S_OK;
                             }
@@ -2337,10 +2348,7 @@ public:
             }
             if (et == MEEndOfStream) {
                 ev->Release();
-                {
-                    tt::ScopedLock l(lock_);
-                    if (idx < streams_.size()) streams_[idx].eos = true;
-                }
+                set_eos(idx);
                 if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
                 sb->unpin();
                 return S_OK;

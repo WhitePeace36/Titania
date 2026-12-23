@@ -350,7 +350,9 @@ struct Item { IMFSample_ *sample; PROPVARIANT context; DWORD marker_type = 0; };
 
 class Sink final : public tt::Com<Sink, IMFMediaSink_> {
 public:
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    /* recursive like Windows' critical section: a queued event asks the program's callback for its work queue
+     * (GetParameters) under it, and samples and marker contexts are the program's too */
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     Renderer *r_;
     StreamSink stream_{ this };
@@ -380,6 +382,23 @@ public:
     bool preroll_has_dur_ = false;
     pthread_t presenter_tid_ = 0;
     std::vector<pthread_t> render_tids_;   /* threads currently inside r_->render() */
+    void render_over_locked()
+    {
+        for (size_t i = 0; i < render_tids_.size(); i++) {
+            if (pthread_equal(render_tids_[i], pthread_self())) {
+                render_tids_.erase(render_tids_.begin() + (long)i);
+                break;
+            }
+        }
+        if (shutdown_ && render_tids_.empty()) pthread_cond_broadcast(&cond_);
+    }
+    /* an exception left r_->render(): Shutdown waits for it no longer */
+    static void render_unwound(void *p)
+    {
+        Sink *s = static_cast<Sink *>(p);
+        tt::ScopedLock l(s->lock_);
+        s->render_over_locked();
+    }
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
 
@@ -489,7 +508,7 @@ public:
         LONGLONG due_t = 0;
         uint64_t gen = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (shutdown_ || (state_ != RUNNING && state_ != PAUSED) || !r_->use_clock_timer() || !timer_ || timer_active_) return;
             while (!items_.empty() && !items_.front().sample) {
                 Item m = items_.front();
@@ -572,19 +591,12 @@ public:
             }
             s->items_.pop_front();
             if (d == Renderer::RENDER) {
-                pthread_t self_tid = pthread_self();
-                s->render_tids_.push_back(self_tid);
+                s->render_tids_.push_back(pthread_self());
                 pthread_mutex_unlock(&s->lock_);
                 s->r_->render(smp);
                 smp->Release();
                 pthread_mutex_lock(&s->lock_);
-                for (size_t i = 0; i < s->render_tids_.size(); i++) {
-                    if (pthread_equal(s->render_tids_[i], self_tid)) {
-                        s->render_tids_.erase(s->render_tids_.begin() + (long)i);
-                        break;
-                    }
-                }
-                if (s->shutdown_ && s->render_tids_.empty()) pthread_cond_broadcast(&s->cond_);
+                s->render_over_locked();
             } else {
                 pthread_mutex_unlock(&s->lock_);
                 smp->Release();
@@ -1082,7 +1094,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     bool render_sync = false;
     bool drop_stopped = false;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
         else if (!sink->current_ && (sink->state_ == Sink::STOPPED || !sink->r_->has_default_type())) hr = MF_E_INVALIDMEDIATYPE;
         else if (sink->state_ == Sink::STOPPED) {
@@ -1139,17 +1151,10 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     }
     if (hr < 0 || drop_stopped) sample->Release();
     else if (render_sync) {
-        sink->r_->render(sample);
+        { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(sample); }
         sample->Release();
-        tt::ScopedLock l(sink->lock_);
-        pthread_t self_tid = pthread_self();
-        for (size_t i = 0; i < sink->render_tids_.size(); i++) {
-            if (pthread_equal(sink->render_tids_[i], self_tid)) {
-                sink->render_tids_.erase(sink->render_tids_.begin() + (long)i);
-                break;
-            }
-        }
-        if (sink->shutdown_ && sink->render_tids_.empty()) pthread_cond_broadcast(&sink->cond_);
+        tt::UnwindLock l(sink->lock_);
+        sink->render_over_locked();
         if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
             if (sink->r_->is_grabber()) {
                 sink->outstanding_++;
@@ -1168,7 +1173,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
     IMFMediaEvent_ *e = nullptr;
     bool need_sched = false;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
         Item i = { nullptr, {}, type };
         if (context) {   /* a copy for the event */
@@ -1221,7 +1226,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     ComRef<tt::IUnknown> k;
     std::deque<Item> dropped;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && !sink->current_) return MF_E_NOT_INITIALIZED;
         if (sink->state_ == Sink::PREROLLING) return MF_E_STATE_TRANSITION_PENDING;
@@ -1311,7 +1316,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
 HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
 {
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && (!sink->current_ || sink->state_ != Sink::RUNNING))
             return MF_E_INVALID_STATE_TRANSITION;
@@ -1324,7 +1329,7 @@ HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
 HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
 {
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && !sink->current_) return MF_E_NOT_INITIALIZED;
         int scrub_cnt = sink->scrub_samples_;
@@ -1352,7 +1357,7 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
 HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
 {
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         sink->clock_rate_ = rate;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
@@ -1376,7 +1381,7 @@ ULONG WINAPI PrerollSink::AddRef() { return sink->AddRef(); }
 ULONG WINAPI PrerollSink::Release() { return sink->Release(); }
 HRESULT WINAPI PrerollSink::NotifyPreroll(LONGLONG)
 {
-    tt::ScopedLock l(sink->lock_);
+    tt::UnwindLock l(sink->lock_);
     if (sink->shutdown_) return MF_E_SHUTDOWN;
     if (sink->state_ != Sink::STOPPED) return MF_E_INVALIDREQUEST;
     sink->state_ = Sink::PREROLLING;
@@ -1454,7 +1459,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     IMFSample_ *smp = nullptr;
     bool stale = false;
     {
-        tt::ScopedLock l(sink->lock_);
+        tt::UnwindLock l(sink->lock_);
         if (st_obj && st_obj->gen != sink->timer_gen_) {
             stale = true;
         } else {
@@ -1480,18 +1485,11 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     if (stale) return S_OK;
     old_key.reset();
     if (smp) {
-        sink->r_->render(smp);
+        { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(smp); }
         smp->Release();
         {
-            tt::ScopedLock l(sink->lock_);
-            pthread_t self_tid = pthread_self();
-            for (size_t i = 0; i < sink->render_tids_.size(); i++) {
-                if (pthread_equal(sink->render_tids_[i], self_tid)) {
-                    sink->render_tids_.erase(sink->render_tids_.begin() + (long)i);
-                    break;
-                }
-            }
-            if (sink->shutdown_ && sink->render_tids_.empty()) pthread_cond_broadcast(&sink->cond_);
+            tt::UnwindLock l(sink->lock_);
+            sink->render_over_locked();
             if (!sink->shutdown_ && sink->state_ == Sink::RUNNING) {
                 if (sink->r_->is_grabber()) {
                     sink->outstanding_++;
@@ -1918,7 +1916,7 @@ public:
         UINT done = 0, frames = 0, bpf = 0;
         for (;;) {
             {
-                tt::ScopedLock l(lock_);
+                tt::UnwindLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p) break;
                 if (done && !playing_) break;   /* paused or stopped mid-sample: the rest is dropped, never waited for */
                 if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
@@ -1931,6 +1929,7 @@ public:
                 if (n) {
                     float *o = (float *)dst;
                     float g = mute_ ? 0.0f : master_;
+                    tt::AppCall app;   /* reads the program's buffer */
                     for (UINT i = 0; i < n; i++)
                         for (UINT c = 0; c < channels_; c++) {
                             size_t k = (size_t)(done + i) * channels_ + c;
@@ -2254,11 +2253,14 @@ public:
         if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
         BYTE *p = nullptr; DWORD len = 0;
         if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
+        LONGLONG t = -1;
+        s->GetSampleTime(&t);
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (valid_size(w_, h_)) {
                 size_t need = (size_t)w_ * h_ * 4;
-                if (p && len >= need) { frame_.assign(p, p + need); s->GetSampleTime(&frame_time_); }
+                tt::AppCall app;   /* reads the program's buffer */
+                if (p && len >= need) { frame_.assign(p, p + need); frame_time_ = t; }
             }
         }
         b->Unlock();
@@ -3010,6 +3012,17 @@ public:
         return qs;
     }
 
+    /* the program's byte stream raised in the middle of a write: the I/O is over, or the next call waited for good */
+    static void io_unwound(void *p)
+    {
+        ArchiveMediaSink *s = static_cast<ArchiveMediaSink *>(p);
+        {
+            tt::ScopedLock l(s->lock_);
+            if (!s->io_busy_ || !pthread_equal(s->io_tid_, pthread_self())) return;   /* already released */
+        }
+        ComRef<IMFByteStream_> none;
+        s->release_io_and_cleanup(none);
+    }
     void release_io_and_cleanup(ComRef<IMFByteStream_> &pinned_bs)
     {
         ComRef<IMFByteStream_> deferred_bs;
@@ -3186,6 +3199,7 @@ public:
             for (auto *st : streams_) snap_types.push_back(st->current_);
         }
 
+        tt_unwind_entry u(this, io_unwound);
         HRESULT hr = S_OK;
         const BYTE *p = data.bytes.empty() ? nullptr : data.bytes.data();
         DWORD len = (DWORD)data.bytes.size();
@@ -3502,6 +3516,7 @@ public:
             AddRef();
         }
 
+        tt_unwind_entry u(this, io_unwound);
         HRESULT fin_hr = S_OK;
         if (kind_ == ARCHIVE_WAVE) {
             fin_hr = wav_finalize_unlocked(bs.get(), snap_types);

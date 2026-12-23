@@ -491,6 +491,14 @@ DWORD alloc_queue_id_locked(void)
     }
 }
 
+DWORD publish_queue(UserQueue *q)
+{
+    tt::ScopedLock l(queues_lock);
+    q->id = alloc_queue_id_locked();
+    user_queues.push_back(q);
+    return q->id;
+}
+
 void call_item(UserQueue *q, IMFAsyncResult_ *r)
 {
     MmcssInfo info;
@@ -709,7 +717,9 @@ void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0)
 {
     DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
     IMFAsyncCallback_ *cb = result_callback(r);
-    if (!cb || cb->GetParameters(&flags, &queue) < 0) queue = 1;
+    HRESULT hr = E_FAIL;
+    if (cb) { tt::AppCall app; hr = cb->GetParameters(&flags, &queue); }   /* callers can hold their own locks */
+    if (hr < 0) queue = 1;
     if (put_result(queue, r, priority) < 0) put_result(1, r, priority);
 }
 
@@ -1211,10 +1221,7 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
         q->refs++;   /* the window thread's reference */
         if (!q->wake || !tt_mf_thread(window_queue, q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
     }
-    tt::ScopedLock l(queues_lock);
-    q->id = alloc_queue_id_locked();
-    user_queues.push_back(q);
-    *queue = q->id;
+    *queue = publish_queue(q);
     return S_OK;
 }
 
@@ -1227,10 +1234,7 @@ HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
     UserQueue *q = new UserQueue;
     q->type = WQ_SERIAL;
     q->target_id = target_queue;
-    tt::ScopedLock l(queues_lock);
-    q->id = alloc_queue_id_locked();
-    user_queues.push_back(q);
-    *queue = q->id;
+    *queue = publish_queue(q);
     return S_OK;
 }
 
@@ -1269,35 +1273,39 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!usageclass || !queue) return E_POINTER;
-    if (!*usageclass && taskid) return E_INVALIDARG;
-    tt::ScopedLock l(queues_lock);
-    for (UserQueue *q : user_queues) {
-        if (!q->is_shared) continue;
-        const WCHAR *qcls = q->shared_class.empty() ? nullptr : q->shared_class.data();
-        if (q->shared_priority == priority && wcs_ieq(qcls, usageclass)) {
+    const std::vector<WCHAR> cls(usageclass, usageclass + tt_wcslen(usageclass) + 1);
+    const bool mmcss = cls[0] != 0;
+    if (!mmcss && taskid) return E_INVALIDARG;
+    DWORD id = 0, tid = taskid ? *taskid : 0;
+    {
+        tt::ScopedLock l(queues_lock);
+        for (UserQueue *q : user_queues) {
+            if (!q->is_shared || q->shared_priority != priority || !wcs_ieq(q->shared_class.data(), cls.data())) continue;
             q->locks++;
-            if (*usageclass && taskid) *taskid = q->mmcss.task_id;
-            *queue = q->id;
-            return S_OK;
+            id = q->id;
+            tid = q->mmcss.task_id;
+            break;
+        }
+        if (!id) {
+            UserQueue *q = new UserQueue;
+            q->type = WQ_MULTITHREADED;
+            q->is_shared = true;
+            q->shared_class = cls;
+            q->shared_priority = priority;
+            if (mmcss) {
+                if (!tid) tid = alloc_mmcss_task_id();
+                copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, cls.data());
+                q->mmcss.priority = priority;
+                q->mmcss.task_id = tid;
+                q->mmcss.registered = true;
+                __atomic_store_n(&q->mmcss_active, 1, __ATOMIC_RELEASE);
+            }
+            id = q->id = alloc_queue_id_locked();
+            user_queues.push_back(q);
         }
     }
-    UserQueue *q = new UserQueue;
-    q->type = WQ_MULTITHREADED;
-    q->is_shared = true;
-    size_t ulen = tt_wcslen(usageclass);
-    q->shared_class.assign(usageclass, usageclass + ulen + 1);
-    q->shared_priority = priority;
-    if (*usageclass) {
-        copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, usageclass);
-        q->mmcss.priority = priority;
-        q->mmcss.task_id = (taskid && *taskid) ? *taskid : alloc_mmcss_task_id();
-        q->mmcss.registered = true;
-        __atomic_store_n(&q->mmcss_active, 1, __ATOMIC_RELEASE);
-        if (taskid) *taskid = q->mmcss.task_id;
-    }
-    q->id = alloc_queue_id_locked();
-    user_queues.push_back(q);
-    *queue = q->id;
+    if (taskid) *taskid = tid;
+    *queue = id;
     return S_OK;
 }
 
@@ -1315,6 +1323,7 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
     else if (clamped > LLONG_MAX / 10000) clamped = LLONG_MAX / 10000;
     LONGLONG due = clamped * 10000;
 
+    if (key) *key = it->key;   /* before the timer can fire */
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
@@ -1324,7 +1333,6 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
             return RTWQ_E_SHUTDOWN;
         }
         timed_items.push_back(it);
-        if (key) *key = it->key;
         tp().set_timer(it->tp, &due, 0, 0);
     }
     return S_OK;
@@ -1351,6 +1359,7 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
         it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
         if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     }
+    if (key) *key = it->key;
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
@@ -1360,7 +1369,6 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
             return RTWQ_E_SHUTDOWN;
         }
         timed_items.push_back(it);
-        if (key) *key = it->key;
         if (it->tp) tp().set_wait(it->tp, event, nullptr);
     }
     return S_OK;
@@ -1382,6 +1390,7 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     LONGLONG due = -10 * 10000;
+    if (key) *key = seq;
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
@@ -1391,7 +1400,6 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
             return RTWQ_E_SHUTDOWN;
         }
         timed_items.push_back(it);
-        if (key) *key = seq;
         tp().set_timer(it->tp, &due, 10, 0);
     }
     return S_OK;
@@ -1473,10 +1481,14 @@ HRESULT tt_rtwq_get_work_queue_mmcss_priority(DWORD queue, LONG *priority)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!priority) return E_POINTER;
-    tt::ScopedLock l(queues_lock);
-    MmcssInfo *info = queue_mmcss_locked(queue, true);
-    if (!info) return RTWQ_E_INVALID_WORKQUEUE;
-    *priority = info->priority;
+    LONG p;
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, true);
+        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        p = info->priority;
+    }
+    *priority = p;
     return S_OK;
 }
 
@@ -1484,11 +1496,15 @@ HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!taskid) return E_POINTER;
-    tt::ScopedLock l(queues_lock);
-    MmcssInfo *info = queue_mmcss_locked(queue, true);
-    if (!info) return RTWQ_E_INVALID_WORKQUEUE;
-    if (!info->registered || !info->task_id) return E_FAIL;
-    *taskid = info->task_id;
+    DWORD id;
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, true);
+        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        if (!info->registered || !info->task_id) return E_FAIL;
+        id = info->task_id;
+    }
+    *taskid = id;
     return S_OK;
 }
 
@@ -1497,20 +1513,22 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!mmcss_class) return E_INVALIDARG;
-    if (!*mmcss_class) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
+    WCHAR cls[MMCSS_CLASS_MAX];
+    copy_wstr_trunc(cls, MMCSS_CLASS_MAX, mmcss_class);
+    if (!cls[0]) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
     if (!cb) return E_INVALIDARG;
-    DWORD tid = *mmcss_class ? taskid : 0;
+    DWORD tid = taskid;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
-        if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
-        copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, mmcss_class);
+        if (!tid) tid = alloc_mmcss_task_id();
+        copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, cls);
         info->task_id = tid;
-        info->priority = *mmcss_class ? priority : 0;
-        info->registered = *mmcss_class != 0;
-        if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], info->registered ? 1 : 0, __ATOMIC_RELEASE);
-        else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, info->registered ? 1 : 0, __ATOMIC_RELEASE);
+        info->priority = priority;
+        info->registered = true;
+        if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 1, __ATOMIC_RELEASE);
+        else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 1, __ATOMIC_RELEASE);
     }
     MmcssOp *op = new MmcssOp(tid, true);
     AsyncResult *r = new AsyncResult(op, cb, state);
@@ -1581,21 +1599,23 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!mmcss_class || !taskid) return E_INVALIDARG;
-    DWORD tid = *mmcss_class ? *taskid : 0;
-    if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
-    LONG prio = *mmcss_class ? priority : 0;
+    WCHAR cls[MMCSS_CLASS_MAX];
+    copy_wstr_trunc(cls, MMCSS_CLASS_MAX, mmcss_class);
+    DWORD tid = cls[0] ? *taskid : 0;
+    if (cls[0] && !tid) tid = alloc_mmcss_task_id();
+    LONG prio = cls[0] ? priority : 0;
     {
         tt::ScopedLock l(queues_lock);
-        copy_wstr_trunc(platform_mmcss.cls, MMCSS_CLASS_MAX, mmcss_class);
+        copy_wstr_trunc(platform_mmcss.cls, MMCSS_CLASS_MAX, cls);
         platform_mmcss.task_id = tid;
         platform_mmcss.priority = prio;
-        platform_mmcss.registered = *mmcss_class != 0;
+        platform_mmcss.registered = cls[0] != 0;
         platform_mmcss_refs++;
         for (int i = 1; i <= 7; i++) {
-            copy_wstr_trunc(sys_mmcss[i].cls, MMCSS_CLASS_MAX, mmcss_class);
+            copy_wstr_trunc(sys_mmcss[i].cls, MMCSS_CLASS_MAX, cls);
             sys_mmcss[i].task_id = tid;
             sys_mmcss[i].priority = prio;
-            sys_mmcss[i].registered = *mmcss_class != 0;
+            sys_mmcss[i].registered = cls[0] != 0;
             __atomic_store_n(&sys_mmcss_active[i], sys_mmcss[i].registered ? 1 : 0, __ATOMIC_RELEASE);
         }
     }

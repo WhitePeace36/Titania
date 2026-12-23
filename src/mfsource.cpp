@@ -16,6 +16,7 @@
 #include "mf_dxva_ifaces.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
+#include "util/locked_copy.h"
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -152,7 +153,7 @@ public:
         }
         return MF_E_INVALIDMEDIATYPE;
     }
-    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)types_.size(); return S_OK; }
+    HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c; { tt::ScopedLock l(lock_); c = (DWORD)types_.size(); } *n = c; return S_OK; }
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
@@ -386,14 +387,19 @@ public:
 HRESULT seek_pos(pthread_mutex_t &lock, QWORD &cur, int origin, LONGLONG off, DWORD flags, QWORD *pos)
 {
     (void)flags;
-    tt::ScopedLock l(lock);
-    QWORD base = origin == 0 ? 0 : cur;
-    HRESULT hr = (origin != 0 && origin != 1)
-        || (off < 0 && (QWORD)-(off + 1) >= base)   /* before the start */
-        || (off > 0 && (QWORD)off > UINT64_MAX - base)   /* past 2^64 */
-        ? E_INVALIDARG : S_OK;
-    if (hr == S_OK) cur = base + (QWORD)off;
-    if (pos) *pos = cur;
+    QWORD now;
+    HRESULT hr;
+    {
+        tt::ScopedLock l(lock);
+        QWORD base = origin == 0 ? 0 : cur;
+        hr = (origin != 0 && origin != 1)
+            || (off < 0 && (QWORD)-(off + 1) >= base)   /* before the start */
+            || (off > 0 && (QWORD)off > UINT64_MAX - base)   /* past 2^64 */
+            ? E_INVALIDARG : S_OK;
+        if (hr == S_OK) cur = base + (QWORD)off;
+        now = cur;
+    }
+    if (pos) *pos = now;
     return hr;
 }
 
@@ -446,8 +452,8 @@ public:
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *caps = fd_ < 0 ? 0 : 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
+        const int fd = tt::locked_copy(lock_, fd_);
+        *caps = fd < 0 ? 0 : 4 /* SEEKABLE */ | ((access_ & 1) ? 1 /* READABLE */ : 0) | ((access_ & 2) ? 2 /* WRITABLE */ : 0);
         return S_OK;
     }
     HRESULT WINAPI GetLength(QWORD *len) override
@@ -455,8 +461,10 @@ public:
         if (!len) return E_INVALIDARG;
         if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         struct stat st;
-        tt::ScopedLock l(lock_);
-        if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_INVALIDREQUEST;
+        {
+            tt::ScopedLock l(lock_);
+            if (fd_ < 0 || fstat(fd_, &st) < 0) return MF_E_INVALIDREQUEST;
+        }
         *len = (QWORD)st.st_size;
         return S_OK;
     }
@@ -469,7 +477,7 @@ public:
         if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; *pos = tt::locked_copy(lock_, pos_); return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
@@ -478,8 +486,7 @@ public:
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
-        *eos = pos_ >= len;
+        *eos = tt::locked_copy(lock_, pos_) >= len;
         return S_OK;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
@@ -490,12 +497,15 @@ public:
             if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
             *got = 0;
         }
-        tt::ScopedLock l(lock_);
-        if (fd_ < 0) return MF_E_INVALIDREQUEST;
-        if (!(access_ & 1)) return (HRESULT)0x80070005;
-        ssize_t total = tt_pread_some(fd_, buf, n, pos_);
-        if (total < 0) return E_FAIL;
-        pos_ += (QWORD)total;
+        ssize_t total;
+        {
+            tt::ScopedLock l(lock_);
+            if (fd_ < 0) return MF_E_INVALIDREQUEST;
+            if (!(access_ & 1)) return (HRESULT)0x80070005;
+            total = tt_pread_some(fd_, buf, n, pos_);
+            if (total < 0) return E_FAIL;
+            pos_ += (QWORD)total;
+        }
         if (got) *got = (ULONG)total;
         return S_OK;
     }
@@ -515,11 +525,13 @@ public:
             if (!tt_mem_writable(written, sizeof(*written))) return E_POINTER;
             *written = 0;
         }
-        tt::ScopedLock l(lock_);
-        if (fd_ < 0) return MF_E_INVALIDREQUEST;
-        if (!(access_ & 2)) return (HRESULT)0x80070005;
-        if (!tt_pwrite_all(fd_, buf, n, pos_)) return E_FAIL;
-        pos_ += n;
+        {
+            tt::ScopedLock l(lock_);
+            if (fd_ < 0) return MF_E_INVALIDREQUEST;
+            if (!(access_ & 2)) return (HRESULT)0x80070005;
+            if (!tt_pwrite_all(fd_, buf, n, pos_)) return E_FAIL;
+            pos_ += n;
+        }
         if (written) *written = n;
         return S_OK;
     }
@@ -620,6 +632,13 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         r->Release();
         return S_OK;
     }
+    /* the program's IStream raised in Read or Write (bug: io_ stayed locked, so the next Read on another thread hung) */
+    static void io_unwound(void *p)
+    {
+        StreamByteStream *s = (StreamByteStream *)p;
+        tt_mutex_unlock_plain(&s->io_);
+        s->Release();
+    }
     struct AsyncIoJob {
         StreamByteStream *self;
         BYTE *rbuf;
@@ -703,7 +722,7 @@ public:
         Release();
         return hr;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; if (!tt_mem_writable(pos, sizeof(*pos))) return E_POINTER; *pos = tt::locked_copy(lock_, pos_); return S_OK; }
     HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
@@ -712,10 +731,7 @@ public:
         AddRef();
         QWORD len = 0;
         HRESULT hr = GetLength(&len);
-        if (hr >= 0) {
-            tt::ScopedLock l(lock_);
-            *eos = pos_ >= len;
-        }
+        if (hr >= 0) *eos = tt::locked_copy(lock_, pos_) >= len;
         Release();
         return hr;
     }
@@ -730,6 +746,7 @@ public:
         ULONG done = 0;
         HRESULT hr;
         {
+            tt_unwind_entry u(this, io_unwound);
             tt::AppCall app;
             hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
             if (hr >= 0) hr = s_->Read(buf, n, &done);
@@ -775,6 +792,7 @@ public:
         ULONG done = 0;
         HRESULT hr;
         {
+            tt_unwind_entry u(this, io_unwound);
             tt::AppCall app;
             hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
             if (hr >= 0) hr = s_->Write(buf, n, &done);
@@ -1825,7 +1843,7 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         *caps = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
         return S_OK;
@@ -1834,7 +1852,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         return pd_->Clone(out);
     }
@@ -1935,9 +1953,10 @@ public:
         drain_pending_close();
         return start_hr;
     }
+    /* (sample tokens and event callbacks are the program's: they can raise under lock_) */
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         state_ = STOPPED;
         rewind_ = true;
@@ -1947,7 +1966,7 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         if (state_ != STARTED) return MF_E_INVALID_STATE_TRANSITION;
         state_ = PAUSED;
@@ -1961,7 +1980,7 @@ public:
         AVIOContext *drop_io = nullptr;
         ComRef<IMFByteStream_> drop_bs;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             state_ = SHUTDOWN;
             queue_->Shutdown();
@@ -2140,7 +2159,7 @@ public:
         if (!(rate == rate)) return MF_E_UNSUPPORTED_RATE;
         if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
         if (rate > 16.0f) return MF_E_UNSUPPORTED_RATE;
-        tt::ScopedLock l(s->lock_);
+        tt::UnwindLock l(s->lock_);
         if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
         s->thin_ = (thin != 0);
         s->rate_ = rate;
