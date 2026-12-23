@@ -13,6 +13,7 @@
  * Without arguments Windows opens the editor window, which Titania does not have: a message and exit code 1.
  */
 #include "cli_internal.h"
+#include "util/reg_list.h"
 #include <string.h>
 
 namespace cli {
@@ -341,51 +342,44 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
     t += NL;
 }
 
-void export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
+/* 0 or the error of a key that cannot be read */
+LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
 {
-    t += u"[" + path + u"]" + NL;
-    std::vector<WCHAR> name(16384);
-    std::vector<BYTE> data(4096);
-    for (DWORD i = 0;; ) {
-        DWORD nl = (DWORD)name.size(), dl = (DWORD)data.size(), type = 0;
-        LONG r = RegEnumValueW_()(k, i, name.data(), &nl, nullptr, &type, data.data(), &dl);
-        if (r == 234 /* ERROR_MORE_DATA */) { data.resize(dl > data.size() ? dl : data.size() * 2); continue; }
-        if (r) break;
-        export_value(t, ws((const char16_t *)name.data(), nl), type, std::vector<BYTE>(data.begin(), data.begin() + dl), unicode);
-        i++;
-    }
-    t += NL;
+    std::vector<tt_reg_item> values;
     std::vector<ws> subs;
-    for (DWORD i = 0;; i++) {
-        DWORD nl = (DWORD)name.size();
-        if (RegEnumKeyExW_()(k, i, name.data(), &nl, nullptr, nullptr, nullptr, nullptr)) break;
-        subs.emplace_back((const char16_t *)name.data(), nl);
-    }
+    LONG r = tt_reg_list_values(k, values);
+    if (!r) r = tt_reg_list_keys(k, subs);
+    if (r) return r;
+    t += u"[" + path + u"]" + NL;
+    for (const tt_reg_item &v : values) export_value(t, v.name, v.type, v.data, unicode);
+    t += NL;
     for (const ws &s : subs) {
         HANDLE c;
-        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
-        export_key(t, c, path + u"\\" + s, unicode, sam);
-        RegCloseKey_()(c);
+        r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c);
+        if (!r) { r = export_key(t, c, path + u"\\" + s, unicode, sam); RegCloseKey_()(c); }
+        if (r && !tt_reg_gone(r)) return r;
     }
+    return 0;
 }
 } // namespace
 
-bool reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
+LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
 {
     text = unicode ? ws(u"Windows Registry Editor Version 5.00") : ws(u"REGEDIT4");
     text += NL; text += NL;
+    LONG r = 0;
     if (key.empty()) {
-        for (auto &x : roots) export_key(text, (HANDLE)x.h, x.full, unicode, sam);
-        return true;
+        for (auto &x : roots) if ((r = export_key(text, (HANDLE)x.h, x.full, unicode, sam)) && !tt_reg_gone(r)) return r;
+        return 0;
     }
     ws full, rest;
     HANDLE root = parse_root(key, true, &full, &rest);
-    if (!root) return false;
+    if (!root) return 2 /* ERROR_FILE_NOT_FOUND */;
     HANDLE k = root;
-    if (!rest.empty() && RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k)) return false;
-    export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
+    if (!rest.empty() && (r = RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k))) return r;
+    r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
     if (k != root) RegCloseKey_()(k);
-    return true;
+    return r;
 }
 
 namespace {
@@ -419,8 +413,8 @@ int regedit_main()
     if (mode == 'e' || mode == 'a') {
         if (args.empty() || args.size() > 2) { err(u"regedit: /e needs a file name and at most one key\n"); return 1; }
         ws text;
-        if (!reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
-            box(silent, u"Cannot export " + args[0] + u": The specified key does not exist.", 0x10);
+        if (LONG r = reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
+            box(silent, u"Cannot export " + args[0] + (tt_reg_gone(r) ? u": The specified key does not exist." : u": Error accessing the registry."), 0x10);
             return 1;
         }
         if (!write_text_file(args[0], text, mode == 'e')) {
