@@ -78,6 +78,10 @@ static void folder_reads(void)
     CHECK(MoveFileExW(in(d, L"Folder"), in(d, L"Target.dat"), MOVEFILE_REPLACE_EXISTING));
     CHECK(GetFileAttributesW(in(d, L"TARGET.DAT")) == FILE_ATTRIBUTE_DIRECTORY && !there(in(d, L"FOLDER")), "%lX", GetFileAttributesW(in(d, L"TARGET.DAT")));
     CHECK(!CreateDirectoryW(in(d, L"TARGET.dat"), NULL) && GetLastError() == ERROR_ALREADY_EXISTS);
+    /* host folders that differ in letters only (short_names.sh): the first one that is read, every time (bug: another one from the second time on) */
+    const char *const first = strdup(text_of(in(dir, L"first")));
+    CHECK(strlen(first) == 4);
+    for (int i = 0; i < 3; i++) CHECK(!strcmp(text_of(in(dir, L"tt_reads_twins\\save\\who")), first), "time %d: %s, not %s", i, text_of(in(dir, L"tt_reads_twins\\save\\who")), first);
     /* the folder goes, another one of that name comes */
     WCHAR gone[MAX_PATH]; _snwprintf(gone, MAX_PATH, L"%ls.old", d);
     CHECK(MoveFileW(d, gone) && !there(in(d, L"file_00030.txt")) && there(in(gone, L"FILE_00030.txt")));
@@ -246,21 +250,31 @@ static void again(void)
     later(L"C:\\pfr\\one.new", L"C:\\pfr\\one.exe", MOVEFILE_REPLACE_EXISTING);
 }
 static void verify_again(void) { CHECK(!strcmp(text_of(L"C:\\pfr\\one.exe"), "second") && !there(L"C:\\pfr\\one.new") && values() == 0, "%s", text_of(L"C:\\pfr\\one.exe")); }
-/* a list of more than 16 MB: files that do not exist, then one that does */
-static void stage_big(void)
+/* a list of more than 16 MB: files that do not exist, then one that does; it is there already (the next start does it), or MoveFileEx adds it */
+static void big_list(BOOL add)
 {
     enum { PAIRS = 300, LEN = 30000 };
-    WCHAR *b = malloc((PAIRS * (LEN + 2) + 1) * sizeof(WCHAR)); size_t n = 0; HKEY k;
+    static const WCHAR pair[] = L"\\??\\C:\\big.new\0\\??\\C:\\big.txt\0";   /* and the NUL of the list */
+    const size_t room = (PAIRS * (LEN + 2) + 1) * sizeof(WCHAR) + sizeof pair; DWORD type = 0, got = (DWORD)room;
+    WCHAR *b = malloc(room), *r = malloc(room); size_t n = 0; HKEY k;
     for (int i = 0; i < PAIRS; i++) {
         for (int c = 0; c < LEN; c++) b[n + c] = 'x';
         memcpy(b + n, L"\\??\\C:\\none\\", 24); n += LEN; b[n++] = 0; b[n++] = 0;
     }
-    b[n++] = 0;
+    memcpy(b + n, pair, sizeof pair);
+    const DWORD without = (DWORD)(n * 2 + 2), with = (DWORD)(n * 2 + sizeof pair);
     CHECK(put(L"C:\\big.new", "big"));
-    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, K, 0, KEY_WRITE | KEY_WOW64_64KEY, &k) && !RegSetValueExW(k, V, 0, REG_MULTI_SZ, (BYTE *)b, (DWORD)(n * 2)));
-    RegCloseKey(k); free(b);
-    later(L"C:\\big.new", L"C:\\big.txt", 0);
+    if (add) b[n] = 0;
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, K, 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &k) && !RegSetValueExW(k, V, 0, REG_MULTI_SZ, (BYTE *)b, add ? without : with));
+    if (add) {
+        later(L"C:\\big.new", L"C:\\big.txt", 0);
+        memcpy(b + n, pair, sizeof pair);
+        CHECK(!RegQueryValueExW(k, V, NULL, &type, (BYTE *)r, &got) && type == REG_MULTI_SZ && got == with && !memcmp(r, b, with), "%lu bytes, not %lu", got, with);
+    }
+    RegCloseKey(k); free(b); free(r);
 }
+static void stage_big(void) { big_list(FALSE); }
+static void add_big(void) { big_list(TRUE); }
 static void verify_big(void) { CHECK(!strcmp(text_of(L"C:\\big.txt"), "big") && !there(L"C:\\big.new") && values() == 0, "%s", text_of(L"C:\\big.txt")); }
 
 int main(int argc, char **argv)
@@ -269,7 +283,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, dir, MAX_PATH); GetModuleFileNameW(NULL, self, MAX_PATH);
     static const struct { const char *n; void (*f)(void); } t[] = { { "cwd", cwd }, { "reads", folder_reads }, { "overflow", overflow }, { "late", late }, { "short", short_names }, { "errors", errors },
-        { "env", env }, { "stage", stage }, { "verify", verify }, { "again", again }, { "verify_again", verify_again }, { "stage_big", stage_big }, { "verify_big", verify_big } };
+        { "env", env }, { "stage", stage }, { "verify", verify }, { "again", again }, { "verify_again", verify_again }, { "add_big", add_big }, { "stage_big", stage_big }, { "verify_big", verify_big } };
     int ran = 0;
     if (!strcmp(argv[1], "foreign")) { foreign(dir); return fails; }
     if (!strcmp(argv[1], "many")) { many(dir); return fails; }

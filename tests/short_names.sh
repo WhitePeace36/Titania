@@ -21,6 +21,8 @@ cwd)
     done;;
 reads|short|overflow|late)
     : >"$D/count"
+    for n in Save SAVE sAVE; do mkdir -p "$D/tt_reads_twins/$n"; printf %s $n >"$D/tt_reads_twins/$n/who"; done
+    cat "$D/tt_reads_twins/$(ls -U "$D/tt_reads_twins" | head -n 1)/who" >"$D/first"   # the order of readdir
     # (the preloaded file is for the runtime's word size)
     TT_DIR_READS=$D/count LD_PRELOAD=$B/dir_reads.so "$T" "$X" $part "$W" || fail=1;;
 errors)
@@ -38,6 +40,9 @@ killed)
 big)
     export TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx"
     run stage_big "$W"; run verify_big "$W";;
+big_add)
+    export TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx"
+    run add_big "$W";;
 *) fail=1;;
 esac; done
 [ $fail = 0 ] && echo "TEST_SHORT_NAMES_1440 OK"

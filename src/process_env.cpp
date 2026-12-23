@@ -83,7 +83,7 @@ struct CiNameEq {
     using is_transparent = void;
     bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
 };
-typedef std::unordered_multimap<std::string, std::string, CiNameHash, CiNameEq> CiNames;   /* case-folded -> on-disk d_name */
+typedef std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> CiNames;   /* case-folded -> on-disk d_name; the first one that is read stays */
 struct CiShortNames {   /* the 8.3 names of a folder, all worked out at once */
     std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> to_long;   /* "simila~1.txt" -> on-disk d_name */
     std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> to_short;  /* case-folded -> "SIMILA~1.TXT" */
@@ -365,7 +365,6 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         if (names.size() >= CiDirCache::MAX_DIR_ENTRIES) cacheable = false;
         if (cacheable || (try_short && !matched)) names.emplace(std::move(folded), std::move(name));
         else if (matched) break;
-        else names.clear();
     }
     closedir(d);
     if (!matched && try_short) {
