@@ -2665,15 +2665,16 @@ static void test_audit_acl_fixes(void)
         pslen = sizeof ps;
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
-              GetLastError() == ERROR_INVALID_ACL);
-        /* 2b. N2: GetAce, GetAclInformation, AddAccessAllowedAce reject malformed AceSize==0 / OOB ACL safely */
+              GetLastError() == ERROR_INVALID_ACL);   /* recorded: sweep182, q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_64 */
+        /* 2b. N2: GetAce and GetAclInformation take a malformed AceSize==0 / OOB ACL as it is, AddAccessAllowedAce rejects it, all safely */
         void *acep = NULL;
         ACL_SIZE_INFORMATION asi;
         *(WORD *)(bad + 8 + 2) = 0;
         SetLastError(0xdeadbeef);
-        CHECK(!GetAce(a, 0, &acep) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetAce(a, 0, &acep) && acep == bad + 8 && GetLastError() == 0xdeadbeef);   /* recorded: sweep182, q1440.ace.GetAce.AceSize_0 */
         SetLastError(0xdeadbeef);
-        CHECK(!GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == 0xdeadbeef &&
+              asi.AceCount == 1 && asi.AclBytesInUse == 8 && asi.AclBytesFree == sizeof bad - 8);   /* q1440.ace.GetAclInformation.AceSize_0 */
         SetLastError(0xdeadbeef);
         CHECK(!AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd) && GetLastError() == ERROR_INVALID_PARAMETER);
     }

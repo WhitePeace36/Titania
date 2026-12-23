@@ -190,11 +190,13 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     abs->Sacl = need[3] ? sacl : NULL; abs->Dacl = need[4] ? dacl : NULL;
     return TRUE;   /* the sizes stay as given: only a failure reports what is needed (Win11 26100) */
 }
-/* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
+/* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2). The second adds up the sizes of the ACEs as
+ * they are, up to the end of the ACL (sweep182, q1440.ace.GetAclInformation.*) */
 static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)
 {
-    ACL_ h;
-    if (!acl_readable_ok(acl, &h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ACL_ h = {};
+    const bool ok = acl_readable_ok(acl, &h);
+    if (!ok && (cls != 2 || h.AclRevision < 2 || h.AclRevision > 4 || !tt_mem_readable(acl, h.AclSize))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cls == 1) {
         if (len < 4 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(info, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -204,10 +206,15 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
     if (cls == 2) {
         if (len < 12 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(info, 12)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        BYTE *end = acl_end(acl, h);
-        if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        DWORD used = (DWORD)(end - (BYTE *)acl);
-        DWORD o[3] = { h.AceCount, used, h.AclSize > used ? h.AclSize - used : 0 };
+        DWORD used = sizeof h;
+        for (WORD i = 0; i < h.AceCount; i++) {
+            const BYTE *p = (const BYTE *)acl + used;
+            if (used >= h.AclSize || (h.AclSize - used < 4 && !tt_mem_readable(p, 4))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            WORD sz; tt_read_once(sz, p + 2);
+            used += sz;
+        }
+        if (used > h.AclSize) used = h.AclSize;
+        DWORD o[3] = { h.AceCount, used, h.AclSize - used };
         memcpy(info, o, sizeof o);
         return TRUE;
     }

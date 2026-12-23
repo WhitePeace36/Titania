@@ -559,23 +559,25 @@ static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD p
     }
     return add_ace(acl, 0x11, (BYTE)flags, policy, sb.b, rev);
 }
+/* looks at no size: an ACE is there when it starts inside the ACL; the pointer says where the walk ended even when it
+ * does not (sweep182, q1440.ace.GetAce.*) */
 static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
     if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ACL_ hdr; tt_read_once(hdr, acl);
-    if (hdr.AclSize < sizeof(ACL_) || !tt_mem_readable(acl, hdr.AclSize) || i >= hdr.AceCount) {
+    if (!tt_mem_readable(acl, hdr.AclSize) || i >= hdr.AceCount) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + hdr.AclSize;
-    for (DWORD k = 0; k <= i; k++) {
-        if ((size_t)(limit - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (; i && p < limit; i--) {
+        if (limit - p < 4 && !tt_mem_readable(p, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; tt_read_once(sz, p + 2);
-        if (sz < 4 || (size_t)sz > (size_t)(limit - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (k < i) p += sz;
+        p += sz;
     }
     if (!ace || !tt_mem_writable(ace, sizeof *ace)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *ace = p;
-    return TRUE;
+    if (p >= limit) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return p < limit;
 }
 /* DeleteAce (RtlDeleteAce): the ACEs after it move up, the freed bytes are zeroed. clr.dll (the .NET
  * Framework 4) imports it and calls it at every start. */
