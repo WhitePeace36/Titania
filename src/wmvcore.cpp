@@ -4190,15 +4190,20 @@ public:
     /* stops the delivery thread: waits for WMT_CLOSED unless called from the thread itself */
     HRESULT close()
     {
-        tt::ScopedLock l(st_->lock);
-        if (!st_->thread) return NS_E_INVALID_REQUEST;
-        bool again = st_->closing;
-        if (!again) {
-            st_->closing = true;
-            st_->ops.push_back({ OP_CLOSE });
-            pthread_cond_broadcast(&st_->cond);
+        AsyncState *st = st_;   /* the program may release this reader in WMT_CLOSED */
+        st->ref();
+        bool again;
+        {
+            tt::ScopedLock l(st->lock);
+            again = st->closing || !st->thread;
+            if (st->thread && !again) {
+                st->closing = true;
+                st->ops.push_back({ OP_CLOSE });
+                pthread_cond_broadcast(&st->cond);
+            }
+            if (AsyncState::tl_state != st) while (st->thread) pthread_cond_wait(&st->cond, &st->lock);
         }
-        if (AsyncState::tl_state != st_) while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
+        st->unref();
         return again ? NS_E_INVALID_REQUEST : S_OK;
     }
     ~AsyncReader()
