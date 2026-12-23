@@ -788,7 +788,7 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
     if (!dtz && tt_get_dtz_override(&set)) dtz = &set;
     else if (!dtz && tt_get_tz_override(&tz)) { *out = tz; return TRUE; }
     zone_for_year(year, &tz, key);
-    if (dtz && dtz->TimeZoneKeyName[0] && !wcs_eq(dtz->TimeZoneKeyName, key)) {
+    if (dtz && (dtz == &set || dtz->TimeZoneKeyName[0]) && !wcs_eq(dtz->TimeZoneKeyName, key)) {
         uint8_t tzi[44];
         if (tt_tz_registry_year(dtz->TimeZoneKeyName, year, tzi, tz.StandardName, tz.DaylightName)) {
             memcpy(&tz.Bias, tzi, 4); memcpy(&tz.StandardBias, tzi + 4, 4); memcpy(&tz.DaylightBias, tzi + 8, 4);

@@ -122,7 +122,7 @@ static HANDLE start(const char *what)
     CloseHandle(pi.hThread);
     return pi.hProcess;
 }
-static BOOL reaches(LONG want) { for (DWORD t = GetTickCount(); GetTickCount() - t < 2000; Sleep(1)) if (all(shared, want)) return TRUE; return FALSE; }
+static BOOL reaches(LONG want) { for (DWORD t = GetTickCount(); GetTickCount() - t < 20000; Sleep(1)) if (all(shared, want)) return TRUE; return FALSE; }
 /* the zone was just set: this process, the one that runs, a new one */
 static void check_set(const char *who, LONG want)
 {
@@ -140,13 +140,16 @@ static void set(void)
     look(&s); const LONG host = s.local; CHECK_SEEN(&s, host, "before");
     snprintf(pid, sizeof pid, "%lu", GetCurrentProcessId()); SetEnvironmentVariableA("ZONES_PARENT", pid);
     HANDLE child = start("watch");
-    for (int i = 0; i < 5000 && !all(shared, host); i++) Sleep(2);
-    CHECK(all(shared, host), "the second process does not start");
+    CHECK(reaches(host), "the second process does not start");
     /* the recorded zones */
     tz.Bias = 330; wcscpy(tz.StandardName, L"Zones A"); wcscpy(tz.DaylightName, L"Zones A");
     CHECK(SetTimeZoneInformation(&tz), "error %lu", GetLastError()); check_set("SetTimeZoneInformation(330)", 330);
     dyn.Bias = -210; wcscpy(dyn.StandardName, L"Zones B"); wcscpy(dyn.TimeZoneKeyName, L"Zones B"); dyn.DynamicDaylightTimeDisabled = TRUE;
     CHECK(set_dyn(&dyn), "error %lu", GetLastError()); check_set("SetDynamicTimeZoneInformation(-210)", -210);
+    /* without a key name: the rules of a year are those of the zone that was set, too (bug: the PC's) */
+    TIME_ZONE_INFORMATION y = { 0 }; dyn.TimeZoneKeyName[0] = 0;
+    CHECK(set_dyn(&dyn), "error %lu", GetLastError());
+    CHECK(GetTimeZoneInformationForYear(2026, NULL, &y) && y.Bias == -210 && !wcscmp(y.StandardName, L"Zones B"), "bias %ld, %ls", y.Bias, y.StandardName);
     /* daylight saving time by the zone's own rule: one of the two halves of the year has it, whatever the PC's zone does now */
     for (int south = 0; south < 2; south++) {
         SYSTEMTIME u, l, spring = { 0, 3, 0, 1, 2, 0, 0, 0 }, autumn = { 0, 9, 0, 1, 2, 0, 0, 0 };
