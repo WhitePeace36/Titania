@@ -4,6 +4,7 @@
 #include "prefix_tools.h"
 #include "nls.h"
 #include "util/dos_wild.h"
+#include "util/sa_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
@@ -460,9 +461,10 @@ static bool sd_denies_dir_write(const void *sa)
     }
     return true;
 }
-static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
+static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
 {
-    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
+    tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
+    if (DWORD e = own.check(sa)) { tt_set_last_error(e); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;

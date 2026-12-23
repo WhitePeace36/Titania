@@ -674,6 +674,50 @@ static void part_process(void)
     } while (!g_fails && GetTickCount64() < g_end);
     stop();
 }
+/* a new directory: what its DACL says and what it lets the program do are one state; a DACL that cannot be read any more
+ * refuses the call, it is no access violation after the directory was made */
+static void part_directory(void)
+{
+    WCHAR dir[MAX_PATH], in[MAX_PATH + 8];
+    BYTE buf[1024];
+    DWORD l, old;
+    ACL *acl = (ACL *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* its address ends in 0000 */
+    acl->AclRevision = 2; acl->AclSize = 28; acl->AceCount = 1;
+    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_GENERIC_READ | DELETE, everyone, 12);
+    VirtualProtect((BYTE *)acl + 0x1000, 0x1000, PAGE_NOACCESS, &old);
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    GetTempPathW(MAX_PATH - 32, dir);
+    wsprintfW(dir + wcslen(dir), L"sec_read_twice_%lu", GetCurrentProcessId());
+    wsprintfW(in, L"%s\\x", dir);
+    WORD *mask = (WORD *)((BYTE *)(acl + 1) + 4);
+    start(mask, *mask, *mask | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY);
+    for (begin(); more(); ) {
+        if (!CreateDirectoryW(dir, &sa)) continue;
+        g_ok++;
+        BOOL has = FALSE, def;
+        ACL *d = NULL;
+        CHECK(GetFileSecurityW(dir, DACL_SECURITY_INFORMATION, buf, sizeof buf, &l) && GetSecurityDescriptorDacl(buf, &has, &d, &def) && has && d && d->AceCount == 1, "a new directory has %d ACEs", d ? d->AceCount : -1);
+        const BOOL may = d && (*(DWORD *)((BYTE *)(d + 1) + 4) & FILE_ADD_FILE);
+        HANDLE f = CreateFileW(in, GENERIC_WRITE | DELETE, 7, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK((f != INVALID_HANDLE_VALUE) == may, "a new directory whose DACL %s new files %s one", may ? "allows" : "forbids", may ? "refuses" : "takes");
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        CHECK(RemoveDirectoryW(dir), "RemoveDirectoryW %lu", GetLastError());
+        if (g_fails) break;
+    }
+    stop();
+    start(&sd.Dacl, 0, 0x1000);
+    for (begin(); more(); ) {
+        SetLastError(0);
+        const BOOL ok = CreateDirectoryW(dir, &sa);
+        const DWORD e = GetLastError();
+        CHECK(ok || e == ERROR_NOACCESS, "CreateDirectoryW %lu", e);
+        g_ok += ok;
+        CHECK(RemoveDirectoryW(dir) == ok, "CreateDirectoryW gave %d, the directory is another matter", ok);
+        if (g_fails) break;
+    }
+    stop();
+}
 /* a named object's descriptor lies in memory that every process sharing the object can write (Titania): a damaged one
  * must not allow what the good one refused */
 static void part_damaged(void)
@@ -856,7 +900,7 @@ static const struct { const char *name; void (*fn)(void); } parts[] = {
     { "lsa", part_lsa }, { "efskey", part_efskey }, { "addaces", part_addaces },
     { "getentries", part_getentries }, { "toaccess", part_toaccess }, { "inherit", part_inherit },
     { "access", part_access }, { "event", part_event }, { "setsec", part_setsec }, { "private", part_private }, { "sddl", part_sddl }, { "oldacl", part_oldacl },
-    { "leftover", part_leftover }, { "pipe", part_pipe }, { "bigevent", part_bigevent }, { "process", part_process }, { "damaged", part_damaged },
+    { "leftover", part_leftover }, { "pipe", part_pipe }, { "bigevent", part_bigevent }, { "process", part_process }, { "directory", part_directory }, { "damaged", part_damaged },
     { "userobj", part_userobj }, { "sam", part_sam }, { "policyace", part_policyace },
 };
 int main(int argc, char **argv)
