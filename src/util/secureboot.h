@@ -101,7 +101,8 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     return true;
 }
 
-/* the variable itself; *known: it was read, or the firmware has none (not: a read that failed this time) */
+/* the variable itself; *known: it was really read. A missing one says nothing about the machine: a sandbox may hide it (bug:
+ * its 0 was stored for every process until the next boot) */
 inline uint32_t tt_efi_secureboot_read(bool *known)
 {
     static const uint8_t k_efi_global_guid[16] = {
@@ -114,10 +115,8 @@ inline uint32_t tt_efi_secureboot_read(bool *known)
             close(fd);
         }
     std::vector<uint8_t> val;
-    int err = 0;
-    bool ok = tt_efi_read_var("SecureBoot", k_efi_global_guid, val, nullptr, 16, &err);
-    *known = ok || err == ENOENT;
-    return ok && !val.empty() && val[0] != 0 ? 1u : 0u;
+    *known = tt_efi_read_var("SecureBoot", k_efi_global_guid, val, nullptr, 16) && !val.empty();
+    return *known && val[0] != 0 ? 1u : 0u;
 }
 /* Fixed until the next boot, but the kernel limits a user's reads of EFI variables: when many processes start,
  * each read waits, up to a second. So one process of the user reads it once per boot, the others (32- and 64-bit, every prefix) take
@@ -141,13 +140,27 @@ inline uint32_t tt_efi_secureboot_shared(void)
         do n = pread(fd, line, sizeof line, 0); while (n < 0 && errno == EINTR);
         return n == 39 && !memcmp(line, boot, 36) && line[36] == ' ' && (line[37] == '0' || line[37] == '1') && line[38] == '\n' ? line[37] - '0' : -1;
     };
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW), v = -1;
+    /* O_NONBLOCK: a FIFO there must not stop the start */
+    auto open_file = [&](int flags) {
+        int fd = open(path.c_str(), flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        struct stat st;
+        if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+        return fd;
+    };
+    int fd = open_file(O_RDONLY), v = -1;
     if (fd >= 0) { v = stored(fd); close(fd); }
     if (v >= 0) return (uint32_t)v;
-    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    fd = open_file(O_RDWR | O_CREAT);
     if (fd < 0) return tt_efi_secureboot_read(&known);
-    if (tt_flock_lock_ns(fd, LOCK_EX)) { close(fd); return tt_efi_secureboot_read(&known); }
-    v = stored(fd);   /* the first of many that start at once reads, the others wait for it */
+    /* the first of many that start at once reads, the others wait for it, but not for ever: it may be stopped */
+    uint64_t end = tt_monotonic_100ns() + 20000000;   /* 2 s: a read the kernel holds back takes up to one */
+    while (tt_flock_lock_ns(fd, LOCK_EX | LOCK_NB)) {
+        bool busy = errno == EWOULDBLOCK;
+        if ((v = stored(fd)) < 0 && busy && tt_monotonic_100ns() < end) { usleep(2000); continue; }
+        close(fd);
+        return v >= 0 ? (uint32_t)v : tt_efi_secureboot_read(&known);
+    }
+    v = stored(fd);
     if (v < 0) {
         v = (int)tt_efi_secureboot_read(&known);
         snprintf(line, sizeof line, "%s %d\n", boot, v);

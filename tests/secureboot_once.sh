@@ -9,7 +9,7 @@ E="$T/efi"; mkdir -p "$E/efivars" "$T/run" "$T/pfx"; chmod 700 "$T/run"
 var() { printf "\\006\\000\\000\\000\\00$1" >"$E/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"; }
 export TITANIA_TEST_HOOKS=1 TITANIA_TEST_EFI_ROOT="$E" XDG_RUNTIME_DIR="$T/run" TITANIA_PREFIX="$T/pfx"
 sb() {   # sb WHAT EXPECTED READS: one process, and the reads of the variable so far
-    out=$("$R" "$EXE" "$2" 2>/dev/null); rc=$?
+    out=$(timeout 15 "$R" "$EXE" "$2" 2>/dev/null 9>&-); rc=$?   # (without the lock the script holds below)
     [ $rc = 0 ] && printf '%s\n' "$out" | grep -q '^SECUREBOOT OK' || { fail=1; echo "$1 (exit code $rc): $out"; }
     reads "$1" "$3"
 }
@@ -29,6 +29,15 @@ if [ "$(id -u)" != 0 ]; then                      # no file can be written: each
     printf 0123 >"$C"; chmod 400 "$C"; sb "a read-only file" 0 4; rm -f "$C"
 else rm -f "$C"; reads "root" 3; printf r >>"$E/reads"; fi
 mkdir "$C"; sb "a directory in its place" 0 5; rmdir "$C"
+mkfifo "$C"; sb "a FIFO in its place" 0 6; rm -f "$C"        # (bug: every start waited for a writer)
+printf 0123 >"$C"; exec 9<>"$C"; flock -x 9
+sb "the lock held by a stopped process" 0 7                   # (bug: every start waited for it)
+[ "$(cat "$C")" = 0123 ] || { fail=1; echo "written without the lock"; }
+exec 9>&-; rm -f "$C"
+# a sandbox that hides the variable shares the runtime directory: its 0 is not the machine's (bug: stored until the next boot)
+mv "$E/efivars" "$E/hidden"; mkdir "$E/efivars"; sb "the variable hidden" 0 8
+rmdir "$E/efivars"; mv "$E/hidden" "$E/efivars"; var 1; sb "visible to the next process" 1 9
+var 0; rm -f "$C"
 mv "$T/run" "$T/gone"; XDG_RUNTIME_DIR="$T/none"
-sb "no runtime directory" 0 6; sb "/tmp instead" 0 6
+sb "no runtime directory" 0 10; sb "/tmp instead" 0 10
 [ $fail = 0 ] && echo "SECUREBOOT ONCE OK"
