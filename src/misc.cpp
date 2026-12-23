@@ -2196,7 +2196,7 @@ static bool in_prefix_drive(int fd)
     return r;
 }
 /* FILE_ATTRIBUTE_SPARSE_FILE (FSCTL_SET_SPARSE) lives in user.DOSATTRIB with the other stored attributes */
-static DWORD fd_dosattrib(int fd)
+DWORD tt_fd_dosattrib(int fd)
 {
     char v[32];
     ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
@@ -2227,7 +2227,7 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
     };
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    int sfd = (fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    int sfd = (tt_fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
     if (sfd < 0) return add(off, end);   /* not sparse (or no second descriptor): all of it */
     bool ok = true;
     for (int64_t pos = off; ok && pos < end;) {
@@ -2246,7 +2246,7 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
 int64_t tt_sparse_allocated(int fd)
 {
     struct stat st;
-    if (!(fd_dosattrib(fd) & 0x200) || fstat(fd, &st)) return -1;
+    if (!(tt_fd_dosattrib(fd) & 0x200) || fstat(fd, &st)) return -1;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     int sfd = open(path, O_RDONLY | O_CLOEXEC);   /* its own file offset for the seeks */
@@ -2296,7 +2296,7 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
             return ret((NTSTATUS)0xC0000022);
         if (i && in && !tt_mem_readable(i, 1)) return ret((NTSTATUS)0xC0000005);
         bool set = !i || !in || *(const BYTE *)i;
-        DWORD a = fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
+        DWORD a = tt_fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
         char v[16];
         int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
         if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP)
@@ -2327,7 +2327,7 @@ bool tt_file_fsctl(tt_object *f, ULONG c, const void *i, ULONG in, void *o, ULON
         };
         /* NTFS frees only the whole 64 KB allocation units of a sparse file and writes zeros into the rest of the
          * range (allocating it: QUERY_ALLOCATED_RANGES then lists that unit); a file that is not sparse is zeroed */
-        bool sparse = fd_dosattrib(fd) & 0x200;
+        bool sparse = tt_fd_dosattrib(fd) & 0x200;
         int64_t a = (off + 0xFFFF) & ~(int64_t)0xFFFF, b = beyond & ~(int64_t)0xFFFF;
         int e = 0;
         if (off < beyond && (!sparse || a >= b)) e = write_zeros(off, beyond);

@@ -15,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winternl.h>
+#include <winioctl.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -307,6 +308,45 @@ static void create_mapping_grows(void)
     CHECK(DeleteFileW(path), "DeleteFileW");
 }
 
+/* a sparse file takes disk space only where it holds data ("Sparse Files", FSCTL_SET_SPARSE): a section larger than the
+ * free space is made and extended without allocating any (bug: ERROR_DISK_FULL) */
+static void sparse_section(void)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE f = new_file(L"sparse.dat", path, PSZ);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD got;
+    CHECK(DeviceIoControl(f, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL), "FSCTL_SET_SPARSE");
+    LONGLONG over = (beyond_free() + 0xFFFF) & ~0xFFFFll, had = alloc_size(f);
+    if (over && (GetFileAttributesW(path) & FILE_ATTRIBUTE_SPARSE_FILE)) {
+        SetLastError(0);
+        HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, (DWORD)(over >> 32), (DWORD)over, NULL);
+        CHECK(m != NULL, "CreateFileMapping(sparse, free + 1 GiB)");
+        CHECK(file_size(f) == over && alloc_size(f) <= had, "sparse: grown, nothing allocated: %lld %lld, had %lld", file_size(f), alloc_size(f), had);
+        if (m) {
+            LONGLONG at = over - 0x10000;
+            char *v = MapViewOfFile(m, FILE_MAP_WRITE, (DWORD)(at >> 32), (DWORD)at, 0x10000);
+            CHECK(v != NULL, "MapViewOfFile(the sparse file's end)");
+            if (v) {
+                CHECK(v[0] == 0, "a hole reads as zeros");
+                v[0xFFFF] = 'S';
+                CHECK(UnmapViewOfFile(v), "UnmapViewOfFile");
+                CHECK(read_at(f, over - 1) == 'S', "the write reached the file");
+            }
+            CloseHandle(m);
+        }
+        HANDLE s = NULL;   /* (a handle of CreateFileMapping has no SECTION_EXTEND_SIZE) */
+        LARGE_INTEGER ns; ns.QuadPart = over + (1 << 20);
+        NTSTATUS st = NtCS(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READWRITE, SEC_COMMIT, f);
+        CHECK(st == 0 && s, "NtCreateSection(sparse) %#lx", st);
+        had = alloc_size(f);
+        st = NtES(s, &ns);
+        CHECK(st == 0 && file_size(f) == over + (1 << 20) && alloc_size(f) <= had, "NtExtendSection(sparse) %#lx, file %lld", st, file_size(f));
+        if (s) CloseHandle(s);
+    } else printf("sparse file: no verdict (free space unknown or no user attributes on this file system)\n");
+    CloseHandle(f);
+    CHECK(DeleteFileW(path), "DeleteFileW");
+}
 /* a size past the file system's or the process' file size limit (EFBIG; the run sets RLIMIT_FSIZE to 1 GiB) is a full
  * disk to all three calls, as Microsoft's FAT driver answers past 4 GiB (bug: STATUS_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY) */
 static void file_limit(void)
@@ -347,6 +387,7 @@ int main(int argc, char **argv)
         unmap_while_growing();
         extend_section();
         create_mapping_grows();
+        sparse_section();
     }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("AUDIT_VM_SEH OK\n");

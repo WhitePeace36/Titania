@@ -269,19 +269,22 @@ bool tt_fd_fill(int fd, size_t size)
  * would be a SIGBUS at a write through a view when the disk is full. 0 or an errno (ENOSPC/EFBIG: the disk is full).
  * The free space is checked first, as NTFS does: ext4 grows the file chunk by chunk and fills the disk before its
  * ENOSPC. Linux fallocate, not posix_fallocate: glibc emulates the latter with a pread+pwrite per block (FUSE, NFS);
- * such a file system gets a sparse ftruncate instead. */
+ * such a file system gets a sparse ftruncate instead, and so does a file marked sparse (FSCTL_SET_SPARSE): NTFS gives
+ * it space only where data is written (bug: ENOSPC for a section larger than the free space). */
 int tt_file_grow(int fd, uint64_t from, uint64_t to)
 {
     if (to <= from) return 0;
     if (to > (uint64_t)std::numeric_limits<off_t>::max()) return EFBIG;
+    extern DWORD tt_fd_dosattrib(int fd);
+    const bool sparse = tt_fd_dosattrib(fd) & 0x200 /* FILE_ATTRIBUTE_SPARSE_FILE */;
     struct statfs sf;
     uint64_t avail;
     /* (f_blocks 0: no limit known, as a tmpfs without size= or a memfd reports) */
-    if (!fstatfs(fd, &sf) && sf.f_blocks && (sf.f_frsize ? sf.f_frsize : sf.f_bsize) &&
+    if (!sparse && !fstatfs(fd, &sf) && sf.f_blocks && (sf.f_frsize ? sf.f_frsize : sf.f_bsize) &&
         !__builtin_mul_overflow((uint64_t)sf.f_bavail, (uint64_t)sf.f_bsize, &avail) && avail < to - from)
         return ENOSPC;
-    int e;
-    do e = fallocate(fd, 0, (off_t)from, (off_t)(to - from)) ? errno : 0; while (e == EINTR);
+    int e = EOPNOTSUPP;
+    if (!sparse) do e = fallocate(fd, 0, (off_t)from, (off_t)(to - from)) ? errno : 0; while (e == EINTR);
     if (e != EOPNOTSUPP && e != ENOSYS && e != EINVAL) return e;
     /* (never shrink a file another thread or process has grown past to meanwhile) */
     struct stat st;
