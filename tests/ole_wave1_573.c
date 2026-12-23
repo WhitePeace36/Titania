@@ -946,7 +946,7 @@ static HRESULT WINAPI fill_qi(IUnknown *iface, REFIID iid, void **out) { g_fill_
 static const IUnknownVtbl fill_vtbl = { fill_qi, obj_addref, obj_release };
 
 /* Windows 11 has none of the three: 0x800300FE in every case, the output untouched, the array, object or file left alone.
- * So a program never has an IFillLockBytes; which line of the old test each check stands for: see the commit */
+ * So a program never has an IFillLockBytes. */
 static void test_fill_lockbytes(void)
 {
     SIZE_T size = 0;

@@ -79,8 +79,7 @@ static LONG run_state(int n)
     case 18: { char b[256]; return PROC(DWORD (WINAPI *)(DWORD, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathFromList")(1, b, 256); }
     case 19: { char b[5][65];
         memset(b, 0, sizeof b);
-        PROC(LONG (WINAPI *)(const char *, char *, char *, char *, char *, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathElements")("\\Processor(_Total)\\% Processor Time", b[0], b[1], b[2], b[3], b[4], 64);
-        return 0; }
+        return PROC(LONG (WINAPI *)(const char *, char *, char *, char *, char *, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathElements")("\\Processor(_Total)\\% Processor Time", b[0], b[1], b[2], b[3], b[4], 64); }
     case 20: case 21: { HANDLE q = NULL, k; LONG r = PROC(LONG (WINAPI *)(const WCHAR *, DWORD_PTR, HANDLE *), "pdh.dll", "PdhOpenQueryW")(NULL, 0, &q);
         if (n == 21 && !r) r = PROC(LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD_PTR, HANDLE *), "pdh.dll", "PdhAddEnglishCounterW")(q, L"\\Processor(_Total)\\% Processor Time", 0, &k);
         if (n == 21 && !r) r = PROC(LONG (WINAPI *)(HANDLE), "pdh.dll", "PdhCollectQueryData")(q);
@@ -100,7 +99,7 @@ static const struct { const char *row; LONG call, size; } states[] = {
     { "phoneInitializeExW", 0, 1764 }, { "RasEnumDevicesW", 603, 1764 }, { "CoInitialize_MTA", 0, 0 }, { "CoMarshalInterface_MTA", 0, 1764 },
     { "CoMarshalInterThreadInterfaceInStream_STA", 0, 1764 }, { "CoRegisterClassObject_LOCAL_SERVER", 0, 1764 }, { "WSAStartup", 0, 0 }, { "GetAddrInfoW", 0, 1764 },
     { "its_pdh_calls", 0, 1764 }, { "its_esent_calls", 0, 1764 }, { "its_dbghelp_calls", 0, 0 },
-    { "PdhVbGetCounterPathFromList", 0, 0 }, { "PdhVbGetCounterPathElements", 0, 0 }, { "PdhOpenQueryW", 0, 0 }, { "PdhOpenQueryW_AddEnglishCounterW_CollectQueryData", 0, 1764 },
+    { "PdhVbGetCounterPathFromList", 0, 0 }, { "PdhVbGetCounterPathElements.zeroed_buffers", (LONG)0xC0000BBD, 0 }, { "PdhOpenQueryW", 0, 0 }, { "PdhOpenQueryW_AddEnglishCounterW_CollectQueryData", 0, 1764 },
     { "PdhEnumObjectsW", (LONG)0x800007D2, 1764 }, { "PdhBrowseCountersW", (LONG)0x800007D9, 1764 }, { "JetCreateInstanceW", 0, 0 /* 1764 in 1 of 6 rounds there */ },
     { "JetInit.instance_0", 0, 1764 },
 };
@@ -128,6 +127,16 @@ static HRESULT allow(const WCHAR *clsid, DWORD ctx)
     IUnknown_Release(u);
     return hr;
 }
+/* What Windows gives depends on the machine, so either whole answer is right: the recorded refusal without an object, or an
+ * object that is a proxy (to Explorer, or to the elevated server) */
+static void refused_or_proxy(const char *what, HRESULT hr, IUnknown *u, HRESULT refusal)
+{
+    CHECK(hr == refusal ? !u : hr == S_OK && u && u != (IUnknown *)1, "%s: %#lx with %p", what, hr, (void *)u);
+    if (hr != S_OK || !u || u == (IUnknown *)1) return;
+    hr = CoAllowSetForegroundWindow(u, NULL);
+    CHECK(hr == S_OK, "%s: CoAllowSetForegroundWindow gives %#lx", what, hr);
+    IUnknown_Release(u);
+}
 static void test_allow(void)
 {
 #define LNK L"{00021401-0000-0000-C000-000000000046}"
@@ -144,11 +153,22 @@ static void test_allow(void)
     CHECK(allow(L"{4991D34B-80A1-4291-83B6-3328366B9097}", CLSCTX_ALL) == E_INVALIDARG, "BackgroundCopyManager");
     CHECK(allow(L"{B6C292BC-7C88-41EE-8B54-8EC92617E599}", CLSCTX_ALL) == E_INVALIDARG, "WiaDevMgr2");
     CHECK(allow(L"{8856F961-340A-11D0-A96B-00C04FD705A2}", CLSCTX_ALL) == E_NOINTERFACE, "the WebBrowser control is in this process");
+    /* sweep183 q1440.front.ShellBrowserWindow.ALL.STA: 80004005 on the runner */
+    CLSID sbw;
+    HRESULT hr;
+    CLSIDFromString(L"{C08AFD90-F2A1-11D1-8455-00A0C91F3880}", &sbw);
+    u = (IUnknown *)1;
+    hr = CoCreateInstance(&sbw, NULL, CLSCTX_ALL, &IID_IUnknown, (void **)&u);
+    refused_or_proxy("ShellBrowserWindow", hr, u, E_FAIL);
     /* INFERRED: as WiaDevMgr2 */
     CHECK(allow(L"{A1F4E726-8CF1-11D1-BF92-0060081ED811}", CLSCTX_ALL) == E_INVALIDARG, "WiaDevMgr");
     u = NULL;
     CHECK(CoGetObject(L"new:" LNK, NULL, &IID_IUnknown, (void **)&u) == S_OK && u && CoAllowSetForegroundWindow(u, NULL) == E_NOINTERFACE, "new: without elevation");
     if (u) IUnknown_Release(u);
+    /* sweep183 q1440.front.moniker_Elevation_Administrator.ShellLink: 80080017 (CO_E_ELEVATION_DISABLED) on the runner */
+    u = (IUnknown *)1;
+    hr = CoGetObject(L"Elevation:Administrator!new:" LNK, NULL, &IID_IUnknown, (void **)&u);
+    refused_or_proxy("the elevation moniker", hr, u, (HRESULT)0x80080017);
     static const GUID own = { 0x14401440, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 10 } };
 #define OWN L"{14401440-1111-2222-0102-03040506070A}"
     DWORD cookie = 0;
@@ -174,10 +194,11 @@ static void test_cowait(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1) return child(atoi(argv[1]));
+    if (argc > 1 && argv[1][0] != '-') return child(atoi(argv[1]));
+    int n = sizeof states / sizeof *states, half = argc > 1 ? atoi(argv[1]) : 0;   /* -1 and -2: half of the test each, for its run time */
     char exe[MAX_PATH], cmd[MAX_PATH + 16];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
-    for (int i = 0; i < (int)(sizeof states / sizeof *states); i++) {
+    for (int i = half == -2 ? n / 2 : 0; i < (half == -1 ? n / 2 : n); i++) {
         STARTUPINFOA si = { sizeof si };
         PROCESS_INFORMATION pi;
         DWORD rc = 99;
@@ -188,10 +209,12 @@ int main(int argc, char **argv)
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         CHECK(rc == 0, "state %s: exit code %lu", states[i].row, rc);
     }
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    test_allow();
-    test_cowait();
-    CoUninitialize();
+    if (half != -1) {
+        CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        test_allow();
+        test_cowait();
+        CoUninitialize();
+    }
     if (fails) { printf("COM_SERVER_STATE_1440 FAILED (%d)\n", fails); return 1; }
     printf("COM_SERVER_STATE_1440 OK\n");
     return 0;
