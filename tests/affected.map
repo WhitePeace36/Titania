@@ -8960,3 +8960,6 @@ src/crypt_msg.cpp              ^test_perf_storm_net_fs_ldr_1440\b
 src/crypt32.cpp                ^test_perf_storm_net_fs_ldr_1440\b
 src/crypt_cert.cpp             ^test_perf_storm_net_fs_ldr_1440\b
 tests/test_perf_storm_net_fs_ldr_1440.c ^test_perf_storm_net_fs_ldr_1440\b
+# directory renames flush the change notifications (tt_share_rename)
+src/share.cpp                  ^Directory change notifications\b
+tests/dirwatch_ext.py          ^Directory change notifications\b

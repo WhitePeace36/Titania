@@ -7,7 +7,8 @@
 #include <wchar.h>
 
 static int fails;
-#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static volatile int at;   /* line of the last check begun */
+#define CHECK(c) do { at = __LINE__; if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 static WCHAR root[MAX_PATH];
 static void path(WCHAR *out, const WCHAR *rel) { swprintf(out, MAX_PATH, L"%ls\\%ls", root, rel); }
@@ -146,8 +147,104 @@ static void test_renames(const WCHAR *out)   /* out: a directory outside the wat
     CloseHandle(rd.d);
     CloseHandle(rd.ov.hEvent);
 }
-int main(void)
+
+/* files leave two directories in turn; a directory leaves and comes straight back */
+static void test_moves(const WCHAR *out)
 {
+    WCHAR a[MAX_PATH], b[MAX_PATH], rel[32];
+    path(a, L"m0"); CHECK(CreateDirectoryW(a, NULL));
+    path(a, L"m1"); CHECK(CreateDirectoryW(a, NULL));
+    for (int i = 0; i < 600; i++) { swprintf(rel, 32, L"m%d\\%03d", i & 1, i); touch(rel, NULL); }
+    rd.d = open_dir(TRUE);
+    rd.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    arm();
+    for (int i = 0; i < 600; i++) {
+        swprintf(rel, 32, L"m%d\\%03d", i & 1, i); path(a, rel);
+        swprintf(b, MAX_PATH, L"%ls\\%03d", out, i);
+        CHECK(MoveFileW(a, b) && DeleteFileW(b));
+    }
+    int seen = 0;
+    for (; seen < 600; seen++) { swprintf(rel, 32, L"m%d\\%03d", seen & 1, seen); if (!expect(FILE_ACTION_REMOVED, rel)) break; }
+    CHECK(seen == 600);
+
+    /* bug: what the program did in the directory before the watcher had got to its return was not reported */
+    path(a, L"m0"); swprintf(b, MAX_PATH, L"%ls\\m0", out);
+    for (seen = 0; seen < 100; seen++) {
+        WCHAR f[MAX_PATH]; path(f, L"m0\\x");
+        CHECK(MoveFileW(a, b) && MoveFileW(b, a));
+        touch(L"m0\\x", NULL);
+        CHECK(DeleteFileW(f));
+        if (!expect(FILE_ACTION_REMOVED, L"m0") || !expect(FILE_ACTION_ADDED, L"m0") || !expect(FILE_ACTION_ADDED, L"m0\\x") || !expect(FILE_ACTION_REMOVED, L"m0\\x")) break;
+    }
+    CHECK(seen == 100);
+
+    /* a new directory moved into the tree. Bug: it was watched some time after MoveFileW had returned */
+    for (seen = 0; seen < 100; seen++) {
+        WCHAR f[MAX_PATH]; path(f, L"m2\\x"); path(a, L"m2");
+        CHECK(CreateDirectoryW(b, NULL) && MoveFileW(b, a));
+        touch(L"m2\\x", NULL);
+        CHECK(DeleteFileW(f) && RemoveDirectoryW(a));
+        if (!expect(FILE_ACTION_ADDED, L"m2") || !expect(FILE_ACTION_ADDED, L"m2\\x") || !expect(FILE_ACTION_REMOVED, L"m2\\x") || !expect(FILE_ACTION_REMOVED, L"m2")) break;
+    }
+    CHECK(seen == 100);
+    path(a, L"m0");
+    CloseHandle(rd.d);
+    CloseHandle(rd.ov.hEvent);
+    CHECK(RemoveDirectoryW(a));
+    path(a, L"m1"); CHECK(RemoveDirectoryW(a));
+}
+
+/* dirwatch.exe print DIR REQUEST (tests/dirwatch_ext.py): prints each name change in the tree ("action name"; "lost" for a
+ * request that ends with 0 bytes) until a file "quit" appears. Whenever the file REQUEST appears: one directory
+ * elsewhere created and removed, then "mkdir" */
+static DWORD WINAPI mkdir_on_request(void *request)
+{
+    char d[MAX_PATH]; snprintf(d, sizeof d, "%s.d", (const char *)request);
+    for (;; Sleep(1)) {
+        if (!DeleteFileA(request)) continue;
+        printf(CreateDirectoryA(d, NULL) && RemoveDirectoryA(d) ? "mkdir\n" : "mkdir FAILED\n");
+        fflush(stdout);
+    }
+}
+static int print_changes(const char *dir, char *request)
+{
+    rd.d = CreateFileA(dir, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    rd.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CloseHandle(CreateThread(NULL, 0, mkdir_on_request, request, 0, NULL));
+    arm();
+    printf("ready\n");
+    for (;;) {
+        DWORD n = 0;
+        fflush(stdout);
+        arm();
+        if (!GetOverlappedResult(rd.d, &rd.ov, &n, TRUE)) { printf("error %lu\n", GetLastError()); return 1; }
+        rd.armed = FALSE;
+        if (!n) printf("lost\n");
+        for (const BYTE *p = n ? rd.buf : NULL; p;) {
+            const FILE_NOTIFY_INFORMATION *r = (const void *)p;
+            printf("%lu %.*ls\n", r->Action, (int)(r->FileNameLength / 2), r->FileName);
+            if (r->FileNameLength == 8 && !memcmp(r->FileName, L"quit", 8)) return 0;
+            p = r->NextEntryOffset ? p + r->NextEntryOffset : NULL;
+        }
+    }
+}
+
+/* a call that never returns must say where */
+static DWORD WINAPI watchdog(void *unused)
+{
+    (void)unused;
+    Sleep(40000);
+    printf("FAIL hung at or after line %d\n", at);
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 3);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 4 && !strcmp(argv[1], "print")) return print_changes(argv[2], argv[3]);
+    CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     WCHAR tmp[MAX_PATH], p[MAX_PATH], q[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     swprintf(root, MAX_PATH, L"%lsttdw%lu", tmp, GetCurrentProcessId());
@@ -274,6 +371,7 @@ int main(void)
     swprintf(q, MAX_PATH, L"%lsttdwout%lu", tmp, GetCurrentProcessId());
     CHECK(CreateDirectoryW(q, NULL));
     test_renames(q);
+    test_moves(q);
     CHECK(RemoveDirectoryW(q));
     path(p, L"sub"); RemoveDirectoryW(p);
     RemoveDirectoryW(root);
