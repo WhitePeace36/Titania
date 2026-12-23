@@ -6,7 +6,8 @@
  * thread holds a lock of the runtime takes effect as soon as it lets go of it, which is where the count is raised.
  *
  * usage: test_cancel_stop_1440.exe CASE...    comm needs tests/serial_loop.py (COM7), hid tests/fake_hid.py and xusb
- *        tests/fake_xusb.py; `imm` is LOCK-4: the input method's lock and the window list's, taken in both orders */
+ *        tests/fake_xusb.py; `imm` is LOCK-4: the input method's lock and the window list's, taken in both orders;
+ *        after `hooks` the program has detours on ntdll functions (needs TITANIA_TEST_HOOKS=1) */
 #define _WIN32_WINNT 0x0A00
 #define COBJMACROS
 #include <winsock2.h>
@@ -21,7 +22,10 @@
 #include <imm.h>
 #include <iphlpapi.h>
 #include <winternl.h>
+#include <setjmp.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -54,7 +58,7 @@ static DWORD WINAPI watchdog(void *p)
 /* ---- the cases: arm() starts requests, cancel() ends them on the thread that gets stopped, other() is a call of another
  * thread that waits for completions under way */
 #define K 256
-static OVERLAPPED ov[K], none;
+static OVERLAPPED *ov, none;   /* ov: K, in pages of their own */
 static BYTE bufs[K][64];
 static HANDLE h1, h2;
 
@@ -161,7 +165,7 @@ static DWORD (WINAPI *nsi_req)(DWORD, const modid *, DWORD, OVERLAPPED *, HANDLE
 static DWORD (WINAPI *nsi_can)(OVERLAPPED *);
 static int nsi_setup(void)
 {
-    static OVERLAPPED many[3000];
+    OVERLAPPED *many = calloc(3000, sizeof *many);
     HMODULE m = LoadLibraryA("nsi.dll");
     HANDLE h;
     nsi_req = (void *)GetProcAddress(m, "NsiRequestChangeNotification");
@@ -264,6 +268,7 @@ static void esent_arm(void)
 {
     DWORD id = 1;
     jbegin(jses);
+    jprep(jses, jtbl, 3 /* JET_prepCancel: what a thread terminated in here left */);
     LONG e = jprep(jses, jtbl, 0 /* insert */);
     if (!e) e = jset(jses, jtbl, jcol, &id, sizeof id, 0, NULL);
     if (!e) e = jupd(jses, jtbl, NULL, 0, NULL);
@@ -395,6 +400,111 @@ static void proxy_call(void)
 }
 static void sta_other(void) { sta_end(); CHECK(sta_start(), "a new apartment"); }
 
+/* waveIn and midiIn (TITANIA_TEST_AUDIO_MOCK_MIC=1, TITANIA_VIRTUAL_MIDI=1) */
+static HWAVEIN volatile wavein;
+static HMIDIIN volatile midiin;
+static int wavein_open(void)
+{
+    static const WAVEFORMATEX f = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+    HWAVEIN w;
+    if (waveInOpen(&w, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL)) return 0;
+    wavein = w;
+    return 1;
+}
+static void wavein_use(void) { UINT v; for (int i = 0; i < 200; i++) waveInGetID(wavein, &v); }
+static void wavein_other(void) { MMRESULT r = waveInClose(wavein); CHECK(!r, "waveInClose = %u", r); CHECK(wavein_open(), "waveInOpen"); }
+static void wavein_done(void) { waveInClose(wavein); }
+static int midiin_open(void)
+{
+    HMIDIIN m;
+    if (midiInOpen(&m, 0, 0, 0, CALLBACK_NULL)) return 0;
+    midiin = m;
+    return 1;
+}
+static void midiin_use(void) { UINT v; for (int i = 0; i < 200; i++) midiInGetID(midiin, &v); }
+static void midiin_other(void) { MMRESULT r = midiInClose(midiin); CHECK(!r, "midiInClose = %u", r); CHECK(midiin_open(), "midiInOpen"); }
+static void midiin_done(void) { midiInClose(midiin); }
+
+/* ---- `hooks`: detours on the ntdll functions kernel32 calls. They are the program's code: none may run in a part of the
+ * runtime in which the thread cannot be stopped. One on NtCreateThreadEx that raised an exception and caught it left the
+ * thread's count of such parts at -1 for good, and the thread could then be stopped with a lock of the runtime. */
+static LONGLONG (WINAPI *region)(int, DWORD);   /* (0, 0): in how many such parts the calling thread is */
+static volatile LONG hook_calls, inside, leaked;
+static BOOL hooks_on;
+static LONG CALLBACK jump_out(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == 0xE0001440) longjmp(*(jmp_buf *)e->ExceptionRecord->ExceptionInformation[0], 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void __cdecl hook(void)
+{
+    DWORD e = GetLastError();
+    InterlockedIncrement(&hook_calls);
+    if (region(0, 0)) InterlockedIncrement(&inside);
+    SetLastError(e);
+}
+static void __cdecl thread_hook(void)
+{
+    jmp_buf jb;
+    ULONG_PTR to = (ULONG_PTR)&jb;
+    hook();
+    if (!setjmp(jb)) RaiseException(0xE0001440, 0, 1, &to);
+}
+static BYTE *put_jmp(BYTE *at, const void *to)
+{
+#ifdef _WIN64
+    at[0] = 0xFF; at[1] = 0x25; memset(at + 2, 0, 4); memcpy(at + 6, &to, 8);
+    return at + 14;
+#else
+    int32_t rel = (int32_t)((uintptr_t)to - ((uintptr_t)at + 5));
+    at[0] = 0xE9; memcpy(at + 1, &rel, 4);
+    return at + 5;
+#endif
+}
+static void install_hooks(void)
+{
+    static const char *const names[] = { "NtCreateThreadEx", "NtClose", "NtCreateFile", "NtReadFile", "NtWriteFile", "NtReadFileScatter", "NtWriteFileGather",
+        "NtSetInformationFile", "NtQueryInformationFile", "NtQueryVolumeInformationFile", "NtQueryDirectoryFile", "NtFlushBuffersFile", "NtFsControlFile", "NtLockFile", "NtUnlockFile",
+        "NtCancelIoFile", "NtCancelIoFileEx", "NtSetInformationProcess", "NtQueryInformationProcess", "NtSetInformationThread", "NtQueryInformationThread" };
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    BYTE *page = NULL;
+    cur = "hooks";
+    CHECK(region != NULL && region(0, 0) == 0, "TITANIA_TEST_HOOKS=1 is needed");
+    if (!region) return;
+#ifdef _WIN64
+    static const BYTE enter_code[] = { 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8 };   /* push rcx, rdx, r8, r9; sub rsp, 28h; mov rax, */
+    static const BYTE leave_code[] = { 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59 };   /* call rax; add rsp, 28h; pop r9, r8, rdx, rcx */
+    ULONG_PTR at = ((ULONG_PTR)nt + ((IMAGE_NT_HEADERS *)((BYTE *)nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew))->OptionalHeader.SizeOfImage + 0xFFFF) & ~(ULONG_PTR)0xFFFF;
+    for (int i = 0; i < 4096 && !page; i++, at += 0x10000)   /* in reach of a 5-byte jump */
+#else
+    static const BYTE enter_code[] = { 0x60, 0xB8 }, leave_code[] = { 0xFF, 0xD0, 0x61 };   /* pushad; mov eax, | call eax; popad */
+    void *at = NULL;
+#endif
+        page = VirtualAlloc((void *)at, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    AddVectoredExceptionHandler(1, jump_out);
+    for (size_t i = 0; page && i < sizeof names / sizeof *names; i++, page += 128) {
+        BYTE *f = (BYTE *)GetProcAddress(nt, names[i]), *t = page + 64;
+        void *h = i ? (void *)hook : (void *)thread_hook;
+        size_t n = f && f[0] == 0x4C && f[1] == 0x8B && f[2] == 0xD1 && f[3] == 0xB8 ? 8 : f && f[0] == 0xB8 ? 5 : 0;   /* [mov r10, rcx;] mov eax, number */
+        DWORD old;
+        CHECK(n && VirtualProtect(f, n, PAGE_EXECUTE_READWRITE, &old), "%s: %02x %02x %02x %02x", names[i], f ? f[0] : 0, f ? f[1] : 0, f ? f[2] : 0, f ? f[3] : 0);
+        if (!n) continue;
+        memcpy(t, enter_code, sizeof enter_code); t += sizeof enter_code;
+        memcpy(t, &h, sizeof h); t += sizeof h;
+        memcpy(t, leave_code, sizeof leave_code); t += sizeof leave_code;
+        memcpy(t, f, n);
+        put_jmp(t + n, f + n);
+        int32_t rel = (int32_t)(page + 64 - (f + 5));
+        f[0] = 0xE9; memcpy(f + 1, &rel, 4);
+        VirtualProtect(f, n, old, &old);
+    }
+    CHECK(page != NULL, "VirtualAlloc");
+    hooks_on = TRUE;
+    CloseHandle(CreateThread(NULL, 0, watchdog, NULL, CREATE_SUSPENDED, NULL));
+    CHECK(hook_calls >= 2 && !inside && region(0, 0) == 0, "%ld calls of the hooks", hook_calls);
+}
+static VOID CALLBACK io_cb(DWORD e, DWORD n, OVERLAPPED *o) { (void)e; (void)n; (void)o; }
+
 static const struct kase { const char *name; int (*setup)(void); void (*arm)(void), (*cancel)(void), (*other)(void), (*done)(void); int kill_only; } cases[] = {
     { "dir", dir_setup, dir_arm, cancel_h1, dir_other, dir_done },
     { "slot", slot_setup, arm_read, cancel_h1, other_none, close_h1 },
@@ -412,6 +522,8 @@ static const struct kase { const char *name; int (*setup)(void); void (*arm)(voi
     { "proxy", sta_setup, nothing, proxy_call, sta_other, sta_end, 1 },
     { "wave", wave_open, nothing, wave_use, wave_other, wave_done, 1 },
     { "midi", midi_open, nothing, midi_use, midi_other, midi_done, 1 },
+    { "wavein", wavein_open, nothing, wavein_use, wavein_other, wavein_done, 1 },
+    { "midiin", midiin_open, nothing, midiin_use, midiin_other, midiin_done, 1 },
 };
 
 static const struct kase *volatile kase;
@@ -425,6 +537,7 @@ static DWORD WINAPI worker(void *p)
         in_cancel = 1;
         kase->cancel();
         in_cancel = 0;
+        if (hooks_on && region(0, 0)) InterlockedIncrement(&leaked);
         loops++;
     }
     return 0;
@@ -441,11 +554,13 @@ static void in_next_cancel(void)
 static void run(const struct kase *k)
 {
     ULONGLONG t0 = GetTickCount64();
-    int hit = 0, rounds = 0, ended = 0;
+    int hit = 0, rounds = 0, ended = 0, ends_n = 0;
     cur = k->name;
     kase = k;
     enter("setup");
     if (!k->setup()) { CHECK(0, "setup"); return; }
+    /* with hooks the completions go to the thread pool, which starts its threads for them */
+    if (hooks_on && k->cancel == cancel_h1) CHECK(BindIoCompletionCallback(h1, io_cb, 0), "BindIoCompletionCallback");
 
     quit = 0;
     HANDLE w = k->kill_only ? NULL : CreateThread(NULL, 0, worker, NULL, 0, NULL);
@@ -470,10 +585,11 @@ static void run(const struct kase *k)
         quit = 0;
     }
 
-    for (int i = 0; i < 20; i++) {
+    for (; ends_n < 20 || (ended < 10 && ends_n < 400); ends_n++) {
         in_cancel = 0;
         enter("the worker cancels");
         w = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+        CHECK(w != NULL, "CreateThread");
         in_next_cancel();
         enter("TerminateThread of the cancelling thread");
         CHECK(TerminateThread(w, 7), "TerminateThread");
@@ -484,14 +600,25 @@ static void run(const struct kase *k)
         k->other();
         enter("the end of another thread after TerminateThread of the cancelling thread");
         w = CreateThread(NULL, 0, ends, NULL, 0, NULL);
-        CHECK(WaitForSingleObject(w, INFINITE) == WAIT_OBJECT_0, "another thread");
+        CHECK(w != NULL, "CreateThread");
+        DWORD ws = WaitForSingleObject(w, INFINITE);
+        CHECK(ws == WAIT_OBJECT_0, "another thread %p: %lx", w, ws);
         CloseHandle(w);
+    }
+    CHECK(ended >= 10, "only %d of %d threads ended in a cancel", ended, ends_n);
+    if (k->cancel == cancel_h1) {
+        enter("a cancel of requests whose OVERLAPPED is gone");
+        k->arm();
+        VirtualFree(ov, K * sizeof *ov, MEM_DECOMMIT);
+        k->cancel();
+        CHECK(VirtualAlloc(ov, K * sizeof *ov, MEM_COMMIT, PAGE_READWRITE) == ov, "VirtualAlloc");
     }
     enter("the last cancel");
     k->cancel();
+    CHECK(!inside && !leaked, "%ld of %ld calls of the program's hooks in a part that cannot be stopped, %ld wrong counts", inside, hook_calls, leaked);
     if (k->done) k->done();
     enter("done");
-    printf("%s: suspended in a cancel %d of %d times, terminated in one %d of 20 times, %lu ms\n", k->name, hit, rounds, ended, (DWORD)(GetTickCount64() - t0));
+    printf("%s: suspended in a cancel %d of %d times, terminated in one %d of %d times, %lu ms\n", k->name, hit, rounds, ended, ends_n, (DWORD)(GetTickCount64() - t0));
     fflush(stdout);
 }
 
@@ -556,7 +683,8 @@ static void run_accept(void)
         slow_h = server(1 + i);
         enter("a request's thread is stopped");
         HANDLE w = CreateThread(NULL, 0, slow_accept, NULL, 0, NULL);
-        Sleep(30);
+        while (*(volatile ULONG_PTR *)&slow.Internal != STATUS_PENDING) Sleep(1);   /* it is listed right after that, and pauses */
+        Sleep(20);
         if (i) CHECK(TerminateThread(w, 7) && WaitForSingleObject(w, INFINITE) == WAIT_OBJECT_0, "TerminateThread");
         else CHECK(SuspendThread(w) == 0, "SuspendThread");
         if (!i) { Sleep(150); CHECK(CancelIoEx(slow_h, NULL), "CancelIoEx"); }
@@ -568,6 +696,171 @@ static void run_accept(void)
         CloseHandle(slow_h);
     }
     printf("accept: done\n");
+}
+
+/* a pipe end with a read under way goes to a child process, and the program has given back the read's OVERLAPPED: the
+ * request moves over without a store into it (bug: STATUS_PENDING once more, an access violation in CreateProcess) */
+static void run_share(void)
+{
+    char name[80], cmd[MAX_PATH + 16];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    BYTE buf[16];
+    DWORD n, code = 0;
+    cur = "share";
+    enter("setup");
+    snprintf(name, sizeof name, "\\\\.\\pipe\\tt_cancel_stop_share_%lu", GetCurrentProcessId());
+    HANDLE p = CreateNamedPipeA(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 4096, 4096, 0, &sa);
+    HANDLE c = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(p != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE, "a pipe");
+    memset(ov, 0, sizeof *ov);
+    CHECK(!ReadFile(p, buf, sizeof buf, NULL, ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile");
+    VirtualFree(ov, K * sizeof *ov, MEM_DECOMMIT);
+    GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    strcat(cmd, " child");
+    enter("CreateProcess");
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "CreateProcess");
+    if (ok) {
+        CHECK(WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 5, "the child ends with %lu", code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    enter("the read ends");
+    CHECK(WriteFile(c, "x", 1, &n, NULL), "WriteFile");
+    CloseHandle(p); CloseHandle(c);
+    CHECK(VirtualAlloc(ov, K * sizeof *ov, MEM_COMMIT, PAGE_READWRITE) == ov, "VirtualAlloc");
+    printf("share: done\n");
+}
+
+/* NotifyAddrChange starts its monitor with the first call of the process, so each stop needs a process of its own */
+static volatile LONG going;
+static DWORD WINAPI first_notify(void *p) { HANDLE h; (void)p; going = 1; NotifyAddrChange(&h, &ov[1]); return 0; }
+static int run_first(DWORD us, BOOL kill)
+{
+    LARGE_INTEGER a, b, f;
+    HANDLE h, w = CreateThread(NULL, 0, first_notify, NULL, 0, NULL);
+    cur = "start";
+    QueryPerformanceFrequency(&f);
+    while (!going) YieldProcessor();
+    QueryPerformanceCounter(&a);
+    do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < us);
+    if (kill) TerminateThread(w, 7); else SuspendThread(w);
+    enter(kill ? "NotifyAddrChange after TerminateThread of its first caller" : "NotifyAddrChange while its first caller is suspended");
+    DWORD e = NotifyAddrChange(&h, &ov[0]);
+    CHECK(e == ERROR_IO_PENDING, "NotifyAddrChange = %lu", e);
+    if (!kill) ResumeThread(w);
+    WaitForSingleObject(w, INFINITE);
+    return fails != 0;
+}
+static void run_start(void)
+{
+    static const int us[] = { 3, 10, 25, 50, 100, 200 };
+    char cmd[MAX_PATH + 32], *end;
+    cur = "start";
+    GetModuleFileNameA(NULL, cmd, MAX_PATH);
+    end = cmd + strlen(cmd);
+    for (int i = 0; i < 12; i++) {
+        STARTUPINFOA si = { sizeof si };
+        PROCESS_INFORMATION pi;
+        DWORD code = 99;
+        sprintf(end, " first %d %d", us[i / 2], i % 2);
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "CreateProcess");
+        if (!ok) return;
+        do enter("a process that starts the monitor"); while (WaitForSingleObject(pi.hProcess, 1000) == WAIT_TIMEOUT);   /* (it has a watchdog) */
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0, "stopped %d us after the call: the process ends with %lu", us[i / 2], code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        if (code) return;
+    }
+    printf("start: done\n");
+}
+
+/* after `hooks`: calls that start a thread of the runtime with one of its locks held */
+static void CALLBACK time_cb(UINT i, UINT m, DWORD_PTR u, DWORD_PTR a, DWORD_PTR b) { (void)i; (void)m; (void)u; (void)a; (void)b; }
+static BOOL WINAPI ctrl_cb(DWORD t) { (void)t; return FALSE; }
+static void starts(const char *what, BOOL ok)
+{
+    CHECK(ok, "%s", what);
+    CHECK(!inside && region(0, 0) == 0, "%s: %ld calls of the program's hooks in a part that cannot be stopped", what, inside);
+    inside = 0;
+}
+static void run_starts(void)
+{
+    static const BYTE wav[44 + 8000] = "RIFF\x64\x1F\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1F\0\0\x40\x1F\0\0\1\0\x08\0data\x40\x1F\0";
+    char dir[MAX_PATH], file[MAX_PATH], cmd[2 * MAX_PATH];
+    IStream *a = NULL, *b = NULL;
+    DWORD n;
+    cur = "starts";
+    enter("starts");
+    CHECK(hooks_on, "`hooks` comes first");
+    if (!hooks_on) return;
+    UINT id = timeSetEvent(1000, 0, time_cb, 0, TIME_ONESHOT);
+    timeKillEvent(id);
+    starts("timeSetEvent", id != 0);
+    starts("SetConsoleCtrlHandler", SetConsoleCtrlHandler(ctrl_cb, TRUE));
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &b) == S_OK, "CreateStreamOnHGlobal");
+    starts("CoMarshalInterface", CoMarshalInterface(a, &IID_IStream, (IUnknown *)b, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL) == S_OK);
+    LONG (WINAPI *use)(const char *, UINT, const char *, void *) = (void *)GetProcAddress(LoadLibraryA("rpcrt4.dll"), "RpcServerUseProtseqEpA");
+    snprintf(cmd, sizeof cmd, "tt_cancel_stop_%lu", GetCurrentProcessId());
+    starts("RpcServerUseProtseqEp", use && use("ncalrpc", 10, cmd, NULL) == 0);
+    GetTempPathA(MAX_PATH, dir);
+    GetTempFileNameA(dir, "tcs", 0, file);
+    HANDLE f = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(WriteFile(f, wav, sizeof wav, &n, NULL), "WriteFile");
+    CloseHandle(f);
+    snprintf(cmd, sizeof cmd, "open \"%s\" type waveaudio alias tcs", file);
+    CHECK(!mciSendStringA(cmd, NULL, 0, NULL), "mci open");
+    starts("mci play", !mciSendStringA("play tcs", NULL, 0, NULL));
+    mciSendStringA("close tcs", NULL, 0, NULL);
+    DeleteFileA(file);
+    printf("starts: done\n");
+}
+
+/* a thread waits for the waiter thread that another one is starting (600 ms, TITANIA_TEST_HOOKS=1): SuspendThread does not
+ * take long, and after TerminateThread its wait object can be closed */
+static VOID CALLBACK tp_cb(TP_CALLBACK_INSTANCE *i, void *p, TP_WAIT *w, TP_WAIT_RESULT r) { (void)i; (void)p; (void)w; (void)r; }
+static HANDLE go_a, go_b;
+static DWORD WINAPI starts_waiter(void *p) { (void)p; WaitForSingleObject(go_a, INFINITE); region(21, 600); going = 1; waits_start(); return 0; }
+static DWORD WINAPI needs_waiter(void *p) { WaitForSingleObject(go_b, INFINITE); going = 2; SetThreadpoolWait(p, never, NULL); return 0; }
+static void run_waiter(void)
+{
+    cur = "waiter";
+    enter("setup");
+    CHECK(region != NULL, "TITANIA_TEST_HOOKS=1 is needed");
+    if (!region) return;
+    waits_setup();
+    go_a = CreateEventW(NULL, FALSE, FALSE, NULL); go_b = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int kill = 0; kill < 2; kill++) {
+        TP_WAIT *tw = CreateThreadpoolWait(tp_cb, NULL, NULL);
+        HANDLE a = CreateThread(NULL, 0, starts_waiter, NULL, 0, NULL), b = CreateThread(NULL, 0, needs_waiter, tw, 0, NULL);
+        SetEvent(go_a);
+        while (going != 1) Sleep(1);
+        Sleep(100);
+        SetEvent(go_b);
+        while (going != 2) Sleep(1);
+        Sleep(50);
+        if (kill) {
+            enter("TerminateThread of a thread that waits for a waiter thread");
+            CHECK(WaitForSingleObject(b, 0) == WAIT_TIMEOUT, "it does not wait");
+            CHECK(TerminateThread(b, 7) && WaitForSingleObject(b, INFINITE) == WAIT_OBJECT_0, "TerminateThread");
+        } else {
+            enter("SuspendThread of a thread that waits for a waiter thread");
+            CHECK(WaitForSingleObject(b, 0) == WAIT_TIMEOUT, "it does not wait");
+            ULONGLONG t = GetTickCount64();
+            CHECK(SuspendThread(b) == 0, "SuspendThread");
+            t = GetTickCount64() - t;
+            CHECK(t < 200, "SuspendThread takes %lu ms", (DWORD)t);
+            ResumeThread(b);
+            WaitForSingleObject(b, INFINITE);
+        }
+        WaitForSingleObject(a, INFINITE);
+        CloseHandle(a); CloseHandle(b);
+        enter("CloseThreadpoolWait");
+        CloseThreadpoolWait(tw);
+    }
+    printf("waiter: done\n");
 }
 
 /* ---- LOCK-4: this program is the input method, so that the default input method window has a user interface window */
@@ -659,9 +952,18 @@ static void run_imm(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "child")) return 5;
+    ov = VirtualAlloc(NULL, K * sizeof *ov, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
+    if (argc == 4 && !strcmp(argv[1], "first")) return run_first(atoi(argv[2]), atoi(argv[3]));
     for (int i = 1; i < argc; i++) {
         int known = 0;
+        if (!strcmp(argv[i], "hooks")) { install_hooks(); known = 1; }
+        if (!strcmp(argv[i], "share")) { run_share(); known = 1; }
+        if (!strcmp(argv[i], "start")) { run_start(); known = 1; }
+        if (!strcmp(argv[i], "starts")) { run_starts(); known = 1; }
+        if (!strcmp(argv[i], "waiter")) { run_waiter(); known = 1; }
         if (!strcmp(argv[i], "imm")) { run_imm(); known = 1; }
         if (!strcmp(argv[i], "ring")) { run_ring(); known = 1; }
         if (!strcmp(argv[i], "accept")) { run_accept(); known = 1; }

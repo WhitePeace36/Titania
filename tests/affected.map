@@ -8834,6 +8834,10 @@ src/marshal.cpp                ^test_cancel_stop_1440\b
 src/winmm_wave.cpp             ^test_cancel_stop_1440\b
 src/winmm_midi.cpp             ^test_cancel_stop_1440\b
 src/imm.cpp                    ^test_cancel_stop_1440\b
+src/winmm_timer.cpp            ^test_cancel_stop_1440\b
+src/winmm_mci.cpp              ^test_cancel_stop_1440\b
+src/rpc_rt.cpp                 ^test_cancel_stop_1440\b
+src/kernel32_more.cpp          ^test_cancel_stop_1440\b
 src/user32_window.cpp          ^test_cancel_stop_1440\b
 src/process_suspend.cpp        ^test_cancel_stop_1440\b
 src/util/completing.h          ^test_cancel_stop_1440\b
