@@ -2658,14 +2658,14 @@ static void test_audit_acl_fixes(void)
         pslen = sizeof ps; granted = 0xdead; status = TRUE;
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
-              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+              GetLastError() == ERROR_INVALID_ACL);   /* recorded: sweep164, q1440.check.AccessCheck.impersonating.DACL_AceSize_0 */
         /* OOB AceSize */
         *(WORD *)(bad + 8 + 2) = 128;
         CHECK(!IsValidAcl(a));
         pslen = sizeof ps;
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
-              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+              GetLastError() == ERROR_INVALID_ACL);
         /* 2b. N2: GetAce, GetAclInformation, AddAccessAllowedAce reject malformed AceSize==0 / OOB ACL safely */
         void *acep = NULL;
         ACL_SIZE_INFORMATION asi;

@@ -210,8 +210,10 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     r.granted = max ? granted : want;
     if (!r.granted) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
 }
-/* the checks before the evaluation; 0 or the NTSTATUS. *tk gets the token (+ a reference), v the descriptor. */
-static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk, GENERIC_MAPPING_ *map_out, DWORD *plen_out)
+/* the checks before the evaluation; 0 or the NTSTATUS. *tk gets the token (+ a reference), v the descriptor.
+ * sd_last: AccessCheck, which looks at the descriptor after the token and names its damage (sweep164,
+ * q1440.check.AccessCheck.*). Open question: the other access checks, which keep their old order and answer */
+static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk, GENERIC_MAPPING_ *map_out, DWORD *plen_out, bool sd_last = false)
 {
     *tk = nullptr;
     NTSTATUS pst = 0;
@@ -221,7 +223,8 @@ static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, D
     if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
     memcpy(map_out, map, sizeof *map_out);
-    const bool sd_ok = sd && sd_copy(v, sd, &pst);
+    if (sd_last && !TT_64 && sd && !tt_probe_read_range(sd, sizeof(SD_), &pst)) return (NTSTATUS_S)pst;   /* WOW64 reads the header first */
+    bool sd_ok = !sd_last && sd && sd_copy(v, sd, &pst);
     if (pst) return (NTSTATUS_S)pst;
     if (desired & 0xF0000000u) return (NTSTATUS_S)0xC00000E6;     /* STATUS_GENERIC_NOT_MAPPED */
     DWORD err;
@@ -230,6 +233,7 @@ static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, D
     if (!token_type_imp(t)) { token_unref(t); return (NTSTATUS_S)0xC000005C; }   /* STATUS_NO_IMPERSONATION_TOKEN */
     if ((t->kind & 0xFF) < 1) { token_unref(t); return (NTSTATUS_S)0xC00000A5; }   /* STATUS_BAD_IMPERSONATION_LEVEL */
     *tk = t;
+    if (sd_last && sd && !(sd_ok = sd_copy(v, sd, &pst))) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)tt_sa_status(v.err, (NTSTATUS)0xC0000079);
     if (!sd_ok || !v.part[0] || !v.part[1]) return (NTSTATUS_S)0xC0000079;   /* STATUS_INVALID_SECURITY_DESCR */
     if (plen < 20 /* sizeof(PRIVILEGE_SET) */) { DWORD need = 20; memcpy(privlen, &need, sizeof need); return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
     *plen_out = plen;
@@ -257,7 +261,7 @@ static bool self_copy(const void *&self, sid_buf &copy, NTSTATUS *st)
     return true;
 }
 static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out)
+                                  const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status, bool probe_out, bool sd_last = false)
 {
     NTSTATUS pst = 0;
     if (probe_out) {
@@ -284,7 +288,7 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
     GENERIC_MAPPING_ lmap;
     DWORD plen = 0;
     sd_snap v;
-    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen);
+    NTSTATUS_S st = access_check_args(sd, v, token_h, desired, map, privs, privlen, &tk, &lmap, &plen, sd_last);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { tk };
     if (st) return st;
     if (!list_ok) return (NTSTATUS_S)0xC000000D;   /* STATUS_INVALID_PARAMETER */
@@ -355,6 +359,9 @@ static DWORD nt_to_win(NTSTATUS_S st)
     case 0xC000007C: return ERROR_NO_TOKEN;
     case 0xC000005C: return 1309;  /* ERROR_NO_IMPERSONATION_TOKEN */
     case 0xC00000A5: return 1346;  /* ERROR_BAD_IMPERSONATION_LEVEL */
+    case 0xC0000058: return 1305;  /* ERROR_UNKNOWN_REVISION */
+    case 0xC0000077: return 1336;  /* ERROR_INVALID_ACL */
+    case 0xC0000078: return 1337;  /* ERROR_INVALID_SID */
     case 0xC0000079: return 1338;  /* ERROR_INVALID_SECURITY_DESCR */
     case 0xC00000E6: return 1360;  /* ERROR_GENERIC_NOT_MAPPED */
     case 0xC0000023: return ERROR_INSUFFICIENT_BUFFER;
@@ -367,10 +374,10 @@ static DWORD nt_to_win(NTSTATUS_S st)
 /* AccessCheck & co: FALSE for argument errors; TRUE with *status FALSE and the reason in
  * GetLastError when access is denied; the last error is left alone when it is granted */
 static BOOL access_check_win(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, const void *self,
-                             const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
+                             const OBJECT_TYPE_LIST_ *list, DWORD nlist, void *privs, DWORD *privlen, DWORD *granted, BOOL *status, bool sd_last = false)
 {
     DWORD g; NTSTATUS_S s;
-    NTSTATUS_S st = nt_access_check(sd, token_h, desired, map, self, list, nlist, privs, privlen, granted ? &g : nullptr, status ? &s : nullptr, false);
+    NTSTATUS_S st = nt_access_check(sd, token_h, desired, map, self, list, nlist, privs, privlen, granted ? &g : nullptr, status ? &s : nullptr, false, sd_last);
     if (st) { tt_set_last_error(nt_to_win(st)); return FALSE; }
     *granted = s ? 0 : g;
     *status = !s;
@@ -385,7 +392,7 @@ static WINAPI void tt_MapGenericMask(DWORD *mask, const GENERIC_MAPPING_ *m)
 static WINAPI BOOL tt_AccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
                                   DWORD *granted, BOOL *status)
 {
-    return access_check_win(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status);
+    return access_check_win(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status, true);
 }
 static WINAPI BOOL tt_AccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
                                         const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, BOOL *status)
@@ -395,7 +402,7 @@ static WINAPI BOOL tt_AccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD
 static WINAPI NTSTATUS_S tt_NtAccessCheck(SD_ *sd, HANDLE token, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen,
                                           DWORD *granted, NTSTATUS_S *status)
 {
-    return nt_access_check(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status, true);
+    return nt_access_check(sd, token, desired, map, NULL, NULL, 0, privs, privlen, granted, status, true, true);
 }
 static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE token, DWORD desired, OBJECT_TYPE_LIST_ *list, DWORD nlist,
                                                 const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
