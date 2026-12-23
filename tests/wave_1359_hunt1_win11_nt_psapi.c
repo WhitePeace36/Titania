@@ -290,6 +290,35 @@ static void test_thread_last_and_times(void)
         CloseHandle(th);
     }
     CloseHandle(ev);
+
+    /* a thread never ended in the future of GetSystemTimeAsFileTime (bug: a finer clock, up to a tick ahead) */
+    for (int i = 0; i < 5; i++) {
+        th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, (void *)20, 0, NULL);
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "sleeper thread");
+        if (!th) break;
+        FILETIME c, e, k, u, now;
+        CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(sleeper)");
+        GetSystemTimeAsFileTime(&now);
+        CHECK(CompareFileTime(&e, &now) <= 0, "exit time %lu:%lu after the system time %lu:%lu",
+              e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
+        CloseHandle(th);
+    }
+    for (int i = 0; i < 5; i++) {   /* nor did a process */
+        char exe[MAX_PATH], cmd[MAX_PATH + 32];
+        STARTUPINFOA si = { sizeof si };
+        PROCESS_INFORMATION pi;
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        snprintf(cmd, sizeof cmd, "\"%s\" --child none", exe);
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "CreateProcess (%lu)", GetLastError());
+        if (!ok) break;
+        FILETIME c, e, k, u, now;
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetProcessTimes(pi.hProcess, &c, &e, &k, &u), "GetProcessTimes(ended)");
+        GetSystemTimeAsFileTime(&now);
+        CHECK(CompareFileTime(&e, &now) <= 0, "process exit time %lu:%lu after the system time %lu:%lu",
+              e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
 }
 
 /* ---- H1E-15 & H1E-9 & H1C-1: TimeAdjustment, ProcessorFeatures, UEFI ---- */

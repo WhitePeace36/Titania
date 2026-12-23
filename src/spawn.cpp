@@ -1389,7 +1389,7 @@ static void process_finish(tt_object *o, bool from_monitor)
     bool have = wr == 0 && si.si_pid != 0;
     DWORD code = exit_code_of(o, &si, have);
     {
-        uint64_t exit_ft = tt_now_ft100();
+        uint64_t exit_ft = tt_kuser_system_time();   /* GetSystemTimeAsFileTime's clock (bug: a finer one, ended in the future) */
         uint64_t ru_ut = (uint64_t)ru.ru_utime.tv_sec * 10000000ull + (uint64_t)ru.ru_utime.tv_usec * 10ull;
         uint64_t ru_kt = (uint64_t)ru.ru_stime.tv_sec * 10000000ull + (uint64_t)ru.ru_stime.tv_usec * 10ull;
         tt::ScopedLock lk(proc_times_lock);
@@ -1492,7 +1492,7 @@ bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, ui
     auto it = proc_times_map.find(o);
     if (it == proc_times_map.end()) {
         if (!exited) return false;
-        uint64_t now = tt_now_ft100();
+        uint64_t now = tt_kuser_system_time();
         if (create_ft) *create_ft = now;
         if (exit_ft) *exit_ft = now;
         if (kernel_100ns) *kernel_100ns = 0;
@@ -1500,7 +1500,7 @@ bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, ui
         return true;
     }
     if (create_ft) *create_ft = it->second.create_ft;
-    if (exit_ft) *exit_ft = exited ? (it->second.exit_ft ? it->second.exit_ft : tt_now_ft100()) : 0;
+    if (exit_ft) *exit_ft = exited ? (it->second.exit_ft ? it->second.exit_ft : tt_kuser_system_time()) : 0;
     if (kernel_100ns) *kernel_100ns = it->second.kernel_100ns;
     if (user_100ns) *user_100ns = it->second.user_100ns;
     return exited;
