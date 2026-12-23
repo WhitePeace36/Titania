@@ -1165,7 +1165,7 @@ static tt_thread *thread_alloc(void)
     t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE;
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
-    *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+    *(void **)(t->teb + TEB_ExceptionList) = (void *)(intptr_t)(TT_64 ? 0 : -1);   /* x64 has no chain: 0, recorded */
     *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */

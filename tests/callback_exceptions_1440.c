@@ -2409,6 +2409,49 @@ static void x_stacks_kernel(void)
     seh_call(stale_pos_arg, NULL, &n);
     CHECK(0, "the program's handler was reached: %ld", n.asked);
 }
+/* TEB.NtTib.ExceptionList, recorded (sweep223, q1440.chain): x64 0 everywhere; x86 the last record's next is -1, and a callback of
+ * EnumWindows, a vectored handler get no record of the API's */
+static void chain_at(const char *who)
+{
+#ifdef __i386__
+    struct frame *f = (struct frame *)__readfsdword(0);
+    int k;
+    for (k = 0; k < 64 && f != (void *)-1; k++) f = f->prev;
+    CHECK(f == (void *)-1, "%s", who);
+#else
+    CHECK(!((NT_TIB *)NtCurrentTeb())->ExceptionList, "%s: %p", who, ((NT_TIB *)NtCurrentTeb())->ExceptionList);
+#endif
+}
+static void *g_chain;
+static LRESULT CALLBACK chain_wnd(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_APP || m == WM_NCCREATE) chain_at("a window procedure"); return DefWindowProcW(h, m, w, l); }
+static BOOL CALLBACK chain_enum(HWND h, LPARAM l) { (void)h; (void)l; CHECK(((NT_TIB *)NtCurrentTeb())->ExceptionList == g_chain, "EnumThreadWindows"); return FALSE; }
+static LONG CALLBACK chain_veh(EXCEPTION_POINTERS *e) { (void)e; CHECK(((NT_TIB *)NtCurrentTeb())->ExceptionList == g_chain, "a vectored handler"); return EXCEPTION_CONTINUE_EXECUTION; }
+static void CALLBACK chain_timer(HWND h, UINT m, UINT_PTR id, DWORD t) { (void)h; (void)m; (void)id; (void)t; chain_at("a TIMERPROC"); }
+static LRESULT CALLBACK chain_hook(int c, WPARAM w, LPARAM l) { chain_at("a hook"); return CallNextHookEx(NULL, c, w, l); }
+static LONGLONG chain_thread(void) { chain_at("a thread"); return 0; }
+static void CALLBACK chain_fiber(void *back) { chain_at("a fiber"); SwitchToFiber(back); }
+static void CALLBACK chain_apc(ULONG_PTR p) { (void)p; chain_at("an APC"); }
+static void x_exception_list(void)
+{
+    HWND h;
+    HHOOK k;
+    MSG m;
+    void *v;
+    chain_at("the main thread");
+    g_chain = ((NT_TIB *)NtCurrentTeb())->ExceptionList;
+    h = window_of(chain_wnd, L"chain", NULL);
+    SendMessageW(h, WM_APP, 0, 0);
+    EnumThreadWindows(GetCurrentThreadId(), chain_enum, 0);
+    v = AddVectoredExceptionHandler(1, chain_veh); do_raise(NULL); RemoveVectoredExceptionHandler(v);
+    SetTimer(NULL, 0, 10, chain_timer); GetMessageW(&m, NULL, WM_TIMER, WM_TIMER); DispatchMessageW(&m);
+    k = SetWindowsHookExW(WH_CALLWNDPROC, chain_hook, NULL, GetCurrentThreadId()); SendMessageW(h, WM_APP, 0, 0); UnhookWindowsHookEx(k);
+    QueueUserAPC(chain_apc, GetCurrentThread(), 0); SleepEx(0, TRUE);
+    CHECK(soon(chain_thread), "CreateThread");
+    v = ConvertThreadToFiber(NULL);
+    chain_at("the first fiber");
+    SwitchToFiber(CreateFiber(0, chain_fiber, v));
+    chain_at("the first fiber again");
+}
 static void x_close_ip(void)
 {
     g_raise = 2;
@@ -2606,7 +2649,7 @@ static void x_builtin_tables(void)
 /* What Windows 11 26100 answers to these (q1440.*, x64 = x86 but for sweep209, which is x86 alone):
  * recorded and the same: mmio, bare_mmio, bare_place, jump_mmio_rows, mmio_rows, close_mmio_end (sweep165, 209), close_mmio, mmio_during_rows
  *   (169: mmio2), winhttp, winhttp_jump, winhttp_rows (169: jump), acm_remove_rows, acm_remove_twice (169: acm), metafile,
- *   richedit (its EN_CHANGE) (143: cb2_state), iphlpapi (its handler: NotifyIpInterfaceChange).
+ *   richedit (its EN_CHANGE) (143: cb2_state), iphlpapi (its handler: NotifyIpInterfaceChange), exception_list (223: chain).
  * recorded for the calls they are made of, not for the whole: nested, unwind_raise, fiber, dpi, longjmp_lock (138: SendMessageW.same_thread,
  *   DispatchMessageW.posted, EnumThreadWindows, SwitchToFiber, LdrEnumerateLoadedModules), new_thread_depths (EnumSystemLocalesEx,
  *   InitOnceExecuteOnce), kernel_stack_end (EnumDisplayMonitors), stub_stack_end (qsort), stacks_timer (TIMERPROC), stacks_kernel
@@ -2627,7 +2670,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
     { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
-    { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_kernel", x_stacks_kernel }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
+    { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
     { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },

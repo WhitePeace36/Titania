@@ -592,7 +592,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     sp[2] = (uint32_t)(uintptr_t)f;                          /* edi: the fiber */
     sp[3] = 0; sp[4] = 0; sp[5] = 0;                         /* esi ebx ebp */
     sp[6] = (uint32_t)(uintptr_t)tt_fiber_trampoline;        /* return address */
-    f->seh = (void *)(intptr_t)-1;                           /* empty SEH chain */
+    f->seh = (void *)(intptr_t)(TT_64 ? 0 : -1);             /* empty SEH chain */
 #endif
     f->rsp = sp;
     live_fiber_add(f);
