@@ -2349,11 +2349,10 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
      * object of another apartment that Titania hands out as it is, where Windows has a proxy (E_NOINTERFACE). */
     DWORD pid;
     uint64_t oid;
-    if (orpc::is_proxy(unk, &pid, &oid) || tt_ndr_proxy_outer(unk)) return 0;
+    if (orpc::is_proxy(unk, &pid, &oid) || tt_ndr_proxy_outer(unk) || tt_com_was_elevated(unk)) return 0;
     void *vtbl = nullptr, *qi = nullptr;
     tt::IUnknown *proxy = nullptr;
     if (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi)) {   /* of a program only the owner of an aggregate is asked */
-        if (tt_com_was_elevated(unk)) return 0;
         HRESULT ph = unk->QueryInterface(orpc::IID_TitaniaInprocProxy, (void **)&proxy);
         if (ph >= 0 && proxy) { proxy->Release(); return 0; }
         if (ph == E_INVALIDARG_) return ph;   /* the standard marshaler */

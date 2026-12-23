@@ -21,6 +21,15 @@ static ULONG WINAPI u_ref(IUnknown *t) { (void)t; return 2; }
 static IUnknownVtbl u_vtbl = { u_qi, u_ref, u_ref };
 static IUnknown obj = { &u_vtbl };
 
+/* a class of the program */
+static IUnknown mine = { &u_vtbl };
+static HRESULT WINAPI f_qi(IClassFactory *t, REFIID i, void **o) { (void)i; *o = t; return S_OK; }
+static ULONG WINAPI f_ref(IClassFactory *t) { (void)t; return 2; }
+static HRESULT WINAPI f_make(IClassFactory *t, IUnknown *outer, REFIID i, void **o) { (void)t; (void)outer; return u_qi(&mine, i, o); }
+static HRESULT WINAPI f_lock(IClassFactory *t, BOOL l) { (void)t; (void)l; return S_OK; }
+static IClassFactoryVtbl f_vtbl = { f_qi, f_ref, f_ref, f_make, f_lock };
+static IClassFactory factory = { &f_vtbl };
+
 typedef LONG (WINAPI *init_t)(DWORD *, HINSTANCE, void *, const WCHAR *, DWORD *, DWORD *, void *);
 static LONG tapi(const char *fn, int shut)
 {
@@ -113,6 +122,14 @@ static void test_allow(void)
     u = NULL;
     CHECK(CoGetObject(L"Elevation:Administrator!new:" LNK, NULL, &IID_IUnknown, (void **)&u) == S_OK && u && CoAllowSetForegroundWindow(u, NULL) == S_OK, "the elevation moniker");
     if (u) IUnknown_Release(u);
+    static const GUID own = { 0x14401440, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 10 } };
+#define OWN L"{14401440-1111-2222-0102-03040506070A}"
+    DWORD cookie = 0;
+    CHECK(CoRegisterClassObject(&own, (IUnknown *)&factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie) == S_OK, "CoRegisterClassObject");
+    CHECK(CoGetObject(L"new:" OWN, NULL, &IID_IUnknown, (void **)&u) == S_OK && u == &mine && CoAllowSetForegroundWindow(u, NULL) == E_NOINTERFACE, "new: a class of the program");
+    CHECK(CoGetObject(L"Elevation:Administrator!new:" OWN, NULL, &IID_IUnknown, (void **)&u) == S_OK && u == &mine && CoAllowSetForegroundWindow(u, NULL) == S_OK,
+          "the elevation moniker with a class of the program");
+    CoRevokeClassObject(cookie);
 }
 static void test_cowait(void)
 {
