@@ -163,7 +163,7 @@ LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam, c
         if (!recurse) { out(p + u"\n"); continue; }
         HANDLE c;
         if ((r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c))) {
-            if (!tt_reg_gone(r) || s != name || is_link(k, s, sam)) out(p + u"\n");
+            if (!tt_reg_gone(r) || s != name || is_link(k, s, sam)) out(p + (r == 2 ? u"\n" : u"\n\n"));   /* 2: q1440.nul.reg_query_s.NUL_in_the_middle */
             continue;
         }
         const tt_reg_level below(c, &at);

@@ -831,7 +831,7 @@ static void one_line(char *t, int cap) { int m = 0; for (const char *p = out; *p
 #define PK "HKEY_CURRENT_USER\\Software\\W1440\\walk\\P"
 /* Win11 26100, q1440.nul.*: these functions and programs open "a<NUL>b" as "a". "<NUL>x" would be the key itself: there Windows' programs end with
  * a stack overflow; here the walk goes on with the hidden key, and a .reg file, which cannot name it, leaves it out */
-static void counted_rows(void)
+static void counted_rows(int from, int to)
 {
 #define V7 "|    v    REG_DWORD    0x7||"
 #define QP "|" PK V7
@@ -849,7 +849,7 @@ static void counted_rows(void)
         { "NUL_last.beside_the_short_name", "a7,a@7", 0, "a7", QP PK "\\a" V7 PK "\\a" V7, 0, "a7", XP X("a") X("a") },
         { "NUL_first", "@x8(c9)", 0, "@x8(c9)", QP PK "\\|    v    REG_DWORD    0x8||" PK "\\\\c|    v    REG_DWORD    0x9||", 0, "@x8(c9)", XP },
         { "NUL_first.between_others", "@x8,?7,07,z7", 0, "@x8,?7,07,z7", QP PK "\\|    v    REG_DWORD    0x8||" PK "\\\1" V7 PK "\\0" V7 PK "\\z" V7, 0, "@x8,?7,07,z7", XP X("\1") X("0") X("z") } };
-    for (int i = 0; i < 7; i++) {
+    for (int i = from; i < to; i++) {
         char src[200] = "", sh[200] = "", copy[200] = "", query[1000], reg[1000], text[2][1000]; DWORD qc, rc, xc; HKEY p, d; HANDLE c;
         RegDeleteTreeW(CU, WALK); put_dword(CU, WALK L"\\P", L"v", 7); p = make(CU, WALK L"\\P");
         for (int j = 0; j < 10; j++) if (keys[j].in >> i & 1) { CHECK(c = nt_key(p, keys[j].name, keys[j].chars, 1, keys[j].v)); CloseHandle(c); }
@@ -868,6 +868,11 @@ static void counted_rows(void)
         CHECK(end(start(L"reg query HKCU\\" WALK L"\\P /s /v v")) == 0); int found = 0; for (const char *q = out; (q = strstr(q, "REG_DWORD")); q++) found++;
         CHECK(found == (i == 0 ? 4 : i == 6 ? 5 : i > 2 ? 3 : 1));
     }
+}
+static void counted(void) { counted_rows(0, 4); }
+static void counted_rest(void)
+{
+    counted_rows(4, 7);
     /* SHDeleteKey ends too, and nothing of the key stays */
     HANDLE c; HKEY p = make(CU, WALK L"\\Q"); CHECK(c = nt_key(p, L"\0x", 2, 1, 1)); CloseHandle(c); RegCloseKey(p); CHECK(!SHDeleteKeyW(CU, WALK L"\\Q")); CHECK(!there(WALK L"\\Q"));
     RegDeleteTreeW(CU, WALK);
@@ -902,24 +907,37 @@ static void cycle_rows(void)
         RegDeleteTreeW(LM, DEL);
     }
 }
-/* one value that grows and shrinks all the time: its size and its data are of the same moment */
-static DWORD WINAPI resizer(void *stop)
+/* a value that grows between the question for the sizes and its reading: the thread that calls the function is stopped there */
+static struct { volatile LONG calls, bad, stop; LONG last; int copy; HKEY from, to; } sized;
+static DWORD WINAPI sized_calls(void *arg)
 {
-    static BYTE b[5000]; HKEY k = make(CU, WALK L"\\P");
-    for (int i = 0; !*(volatile LONG *)stop; i++) RegSetValueExW(k, L"grows", 0, REG_BINARY, b, i & 1 ? sizeof b : 10);
-    RegCloseKey(k);
+    (void)arg;
+    while (!sized.stop) {
+        char name[100]; DWORD n = 100, d; LONG r = sized.copy ? SHCopyKeyW(sized.from, NULL, sized.to, 0) : SHEnumValueA(sized.from, 100, name, &n, NULL, NULL, &d);
+        if (r) { sized.last = r; sized.bad++; }
+        InterlockedIncrement(&sized.calls);
+    }
     return 0;
 }
+static BOOL called_again(void) { LONG c = sized.calls; for (ULONGLONG end = GetTickCount64() + 2000; sized.calls == c; ) if (GetTickCount64() > end) return FALSE; return TRUE; }
+static BOOL v9_back(void) { for (ULONGLONG end = GetTickCount64() + 2000; RegQueryValueExW(sized.to, L"v9", NULL, NULL, NULL, NULL); ) if (GetTickCount64() > end) return FALSE; return TRUE; }
 static void resize_rows(void)
 {
-    static volatile LONG stop; LONG bad[2] = { 0 }; DWORD n, d; char name[100]; WCHAR w[20];
-    for (int i = 0; i < 100; i++) { swprintf(w, 20, L"v%d", i); put_dword(CU, WALK L"\\P", w, 7); }   /* (time between the question for the sizes and the last value) */
-    put_dword(CU, WALK L"\\P", L"grows", 7);
-    HKEY k = make(CU, WALK L"\\P"), to = make(CU, WALK L"\\C"); HANDLE t = CreateThread(NULL, 0, resizer, (void *)&stop, 0, NULL);
-    for (ULONGLONG until = GetTickCount64() + 300; GetTickCount64() < until; ) { LONG r = SHCopyKeyW(k, NULL, to, 0); if (r) bad[0] = r; }
-    for (ULONGLONG until = GetTickCount64() + 200; GetTickCount64() < until; ) { n = 100; LONG r = SHEnumValueA(k, 100, name, &n, NULL, NULL, &d); if (r) bad[1] = r; }
-    stop = 1; CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t); RegCloseKey(k); RegCloseKey(to); RegDeleteTreeW(CU, WALK);
-    if (bad[0] || bad[1]) { printf("FAIL a value that grows: SHCopyKeyW %ld, SHEnumValueA %ld\n", bad[0], bad[1]); fails++; }
+    static BYTE b[1000]; DWORD size = 10; WCHAR w[20]; CONTEXT c;
+    for (int i = 0; i < 100; i++) { swprintf(w, 20, L"v%d", i); put_dword(CU, WALK L"\\P", w, 7); }   /* (v9 is copied long before the last one, grows) */
+    sized.from = make(CU, WALK L"\\P"); sized.to = make(CU, WALK L"\\C"); CHECK(!RegSetValueExW(sized.from, L"grows", 0, REG_BINARY, b, size));
+    for (sized.copy = 1; sized.copy >= 0; sized.copy--) {
+        sized.stop = sized.bad = 0; HANDLE t = CreateThread(NULL, 0, sized_calls, NULL, 0, NULL); BOOL in_time = called_again();
+        for (int i = 0; in_time && i < (sized.copy ? 5 : 100); i++) {
+            if (sized.copy) { CHECK(!RegDeleteValueW(sized.to, L"v9")); in_time = v9_back(); }
+            else in_time = called_again();
+            CHECK(SuspendThread(t) == 0); c.ContextFlags = CONTEXT_CONTROL; CHECK(GetThreadContext(t, &c));   /* (it stands still when that is back) */
+            CHECK(!RegSetValueExW(sized.from, L"grows", 0, REG_BINARY, b, size += sized.copy ? 100 : 1)); CHECK(ResumeThread(t) == 1);
+        }
+        sized.stop = 1; CHECK(in_time); CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0); CloseHandle(t);
+        if (sized.bad) { printf("FAIL a value that grows: %s failed %ld times, %ld\n", sized.copy ? "SHCopyKeyW" : "SHEnumValueA", sized.bad, sized.last); fails++; }
+    }
+    RegCloseKey(sized.from); RegCloseKey(sized.to); RegDeleteTreeW(CU, WALK);
 }
 
 static void delete_va(void) { CHECK(!RegDeleteKeyW(CU, BASE L"\\va")); }
@@ -1725,7 +1743,7 @@ static int env_check(void)
 int main(int argc, char **argv)
 {
     need_own_prefix();
-    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "counted", counted_rows }, { "cycles", cycle_rows }, { "resize", resize_rows }, { "msi", msi }, { "crypt", crypt },
+    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "counted", counted }, { "counted_rest", counted_rest }, { "cycles", cycle_rows }, { "resize", resize_rows }, { "msi", msi }, { "crypt", crypt },
         { "media", media }, { "com", com }, { "wmi", wmi }, { "eventlog", eventlog }, { "rights", rights }, { "firewall", firewall }, { "packages", packages } };
     WCHAR self[MAX_PATH], line[MAX_PATH + 20]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
     setvbuf(stdout, NULL, _IONBF, 0);
