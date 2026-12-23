@@ -56,6 +56,10 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
     exit $rc
 fi
+# Scratch folders of scripts and runs that a time limit killed: prefixes of thousands of files (they filled a disk's metadata). An hour
+# old: a script started by hand may be at work beside this run
+left=$(grep -ohE '/[a-z0-9-]+\.XXXXXX' tests/*.sh | sort -u | sed 's|/||; s/X/?/g; s/^/-o -name /')
+set -f; find "$B" -maxdepth 1 -type d -mmin +60 \( -false $left \) -exec rm -rf {} +; set +f
 nlog=0
 # A test may end by a signal on purpose: no core dump of it (5 s each, and one of the user's older dumps goes). 1 byte: with 0
 # the kernel still starts a dump program (core_pattern "|..."). For a dump start the test's program yourself.
