@@ -488,7 +488,8 @@ void orpc::release(const Type *t, void *mem)
         if (!p) break;
         const Type *e = t->sub;
         if (!(e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8) || e->kind == K_PTRINT || e->kind == K_SKIP)) {
-            size_t bytes = tt_heap_size(p);
+            SIZE_T bytes = tt_CoTaskMemGetSize(p);   /* bug: tt_heap_size's -1 for a block an IMallocSpy moved was a length: far past its end */
+            if (bytes == (SIZE_T)-1) bytes = 0;
             for (size_t o = 0; e->mem && o + e->mem <= bytes; o += e->mem) release(e, p + o);
         }
         tt_CoTaskMemFree(p);
