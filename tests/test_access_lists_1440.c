@@ -4,6 +4,7 @@
  * SEC-22: no success when nothing was kept (a read-only mount, somebody else's file, a directory without the w bits).
  * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; when the
  *         stored list is lost, nobody gets in until the owner gives a new one (bug: ERROR_DISK_FULL).
+ * SEC-26: ReplaceFile on a fiber with 60 KB of stack left (bug: a buffer of 64 KB there).
  * TITANIA_TEST_RUNDIR: the host's directory with the shared files of named objects. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -206,6 +207,28 @@ static void any_length(void)
     DeleteFileW(L"b.txt"); DeleteFileW(L"bak.txt");
 }
 
+static struct { void *back; char *volatile used; BOOL ok; } fiber;
+static void WINAPI replaces(void *p)
+{
+    (void)p;
+    ULONG_PTR low = (ULONG_PTR)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    fiber.used = __builtin_alloca((ULONG_PTR)&low - low - 60 * 1024);
+    fiber.ok = ReplaceFileW(L"doc.txt", L"new.txt", NULL, 0, NULL, NULL);
+    SwitchToFiber(fiber.back);
+}
+static void small_stack(void)
+{
+    CHECK(make(L"doc.txt") && make(L"new.txt") && give(L"doc.txt", 50, FILE_ALL_ACCESS), "two files");
+    fiber.back = ConvertThreadToFiber(NULL);
+    void *f = CreateFiberEx(0x40000, 0x40000, 0, replaces, NULL);
+    CHECK(fiber.back && f, "a fiber");
+    SwitchToFiber(f);
+    CHECK(fiber.ok && entries(L"doc.txt") == 51, "ReplaceFile: %d, %d entries, not 51", fiber.ok, entries(L"doc.txt"));
+    DeleteFiber(f);
+    ConvertFiberToThread();
+    DeleteFileW(L"doc.txt");
+}
+
 int main(void)
 {
     WCHAR dir[MAX_PATH];
@@ -216,6 +239,7 @@ int main(void)
     beside_the_old_one();
     nothing_kept();
     any_length();
+    small_stack();   /* the last: the bug ends the program */
     SetCurrentDirectoryW(L"\\");
     CHECK(RemoveDirectoryW(dir), "nothing is left");
     printf(fails ? "TEST_ACCESS_LISTS_1440 FAILED: %d\n" : "TEST_ACCESS_LISTS_1440 OK\n", fails);

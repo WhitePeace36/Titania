@@ -1120,11 +1120,9 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 }
 int tt_sd_file_copy(int from, int to)
 {
-    BYTE b[65536];
-    ssize_t n = fgetxattr(from, SD_XATTR, b, sizeof b);
-    if (n >= 0) return fsetxattr(to, SD_XATTR, b, (size_t)n, 0) && errno != ENOTSUP ? errno : 0;
-    if (errno != ENODATA) return errno == ENOTSUP ? 0 : errno;
-    return fremovexattr(to, SD_XATTR) && errno != ENODATA && errno != ENOTSUP ? errno : 0;
+    std::vector<BYTE> b = sd_attr(from, nullptr);
+    int e = !b.empty() ? put_sd_attr(to, nullptr, b) : errno != ENODATA ? errno : fremovexattr(to, SD_XATTR) && errno != ENODATA ? errno : 0;
+    return e == ENOTSUP ? 0 : e;
 }
 /* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
  * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a
