@@ -1288,7 +1288,9 @@ static WINAPI HRESULT tt_SafeArrayGetUBound(SAFEARRAY *psa, UINT dim, LONG *out)
     if (!sa_fast_probe_desc(psa, &dims) || !out || !sa_fast_write_ok(out, sizeof(*out))) return E_INVALIDARG;
     if (!dim || dim > dims) return DISP_E_BADINDEX;
     const SAFEARRAYBOUND &b = psa->rgsabound[dims - dim];
-    *out = (LONG)((ULONG)b.lLbound + b.cElements - 1);   /* wraps as Windows' LONG + ULONG (was signed overflow) */
+    int64_t ub = (int64_t)b.lLbound + b.cElements - 1;
+    if (__builtin_expect(ub != (LONG)ub, 0)) return DISP_E_OVERFLOW;
+    *out = (LONG)ub;
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetLBound(SAFEARRAY *psa, UINT dim, LONG *out)
@@ -1598,6 +1600,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     ULONG64 per = 1;
     for (USHORT i = 1; i < psa->cDims; i++) per *= psa->rgsabound[i].cElements;
     ULONG old = psa->rgsabound[0].cElements;
+    if (!psa->pvData && old) return E_INVALIDARG;   /* a descriptor whose data was never allocated */
     size_t bytes;
     if (!sa_bytes(psa, nb->cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
     if (psa->pvData && nb->cElements < old) {   /* clear the cells that go away */

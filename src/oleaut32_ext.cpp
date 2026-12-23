@@ -5651,6 +5651,7 @@ static WINAPI HRESULT tt_OleLoadPictureFileEx(VARIANT varFileName, DWORD xSizeDe
                                               IDispatch **lplpdispPicture)
 {
     (void)xSizeDesired; (void)ySizeDesired; (void)dwFlags;
+    if (!lplpdispPicture) return E_POINTER;
     return tt_OleLoadPictureFile(varFileName, lplpdispPicture);
 }
 

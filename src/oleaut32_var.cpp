@@ -905,12 +905,11 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
     bool neg = (pnumprs->dwOutFlags & NUMPRS_NEG) != 0;
     int ndig = pnumprs->cDig;
 
-    /* Validate nBaseShift and digit bounds (H6) */
+    /* a shift that is none overflows; decimal digits are taken as they are, above 9 too (Windows 11) */
     int shift = pnumprs->nBaseShift;
-    if (shift != 0 && (shift < 1 || shift > 4)) return E_INVALIDARG;
-    BYTE max_digit = shift ? (BYTE)((1u << shift) - 1u) : 9u;
-    for (int i = 0; i < ndig; i++) {
-        if (rgbDig[i] > max_digit) return E_INVALIDARG;
+    if (shift < 0 || shift > 4) return DISP_E_OVERFLOW;
+    for (int i = 0; shift && i < ndig; i++) {
+        if (rgbDig[i] >= 1u << shift) return E_INVALIDARG;
     }
 
     /* Hex / octal / binary path: assemble unsigned 64-bit integer directly */
@@ -1000,8 +999,11 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
         std::string s;
         if (neg) s += '-';
         int take = ndig < 24 ? ndig : 24;
-        for (int i = 0; i < take; i++) s += (char)('0' + rgbDig[i]);
         int adj_pwr = pwr + (ndig - take);
+        double plain = 0;
+        bool over9 = false;
+        for (int i = 0; i < take; i++) { s += (char)('0' + rgbDig[i]); plain = plain * 10 + rgbDig[i]; over9 |= rgbDig[i] > 9; }
+        if (over9) return (neg ? -plain : plain) * pow(10, adj_pwr);
         if (adj_pwr != 0) {
             char eb[32];
             snprintf(eb, sizeof eb, "e%d", adj_pwr);
@@ -3033,11 +3035,13 @@ static WINAPI HRESULT tt_VarRound(VARIANT *pvarIn, int cDecimals, VARIANT *pvarR
 static WINAPI HRESULT tt_VarNot(VARIANT *pvarIn, VARIANT *pvarResult)
 {
     if (!pvarIn || !pvarResult) return E_INVALIDARG;
-    /* VarNot's own codes for a flagged operand (vartest.c:3064-3090, review 586 M2) */
-    if (pvarIn->vt & ~VT_TYPEMASK)
+    /* a by-reference operand is read; VarNot's own codes for another flagged one, a NULL reference included
+     * (vartest.c:3064-3090, review 586 M2) */
+    bool by_ref = (pvarIn->vt & ~VT_TYPEMASK) == VT_BYREF && pvarIn->byref && tt_oa_vt_valid(pvarIn->vt);
+    if ((pvarIn->vt & ~VT_TYPEMASK) && !by_ref)
         return ((pvarIn->vt & VT_TYPEMASK) == VT_CLSID || !tt_oa_vt_valid(pvarIn->vt)) ? DISP_E_BADVARTYPE : DISP_E_TYPEMISMATCH;
     ResolvedVar rs;
-    HRESULT hr = variant_resolve(pvarIn, rs);
+    HRESULT hr = variant_resolve(pvarIn, rs, true);
     if (hr < 0) return hr;
     const VARIANT &s = rs.v;
 
@@ -3091,7 +3095,7 @@ static WINAPI HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT 
     const VARIANT &l = rl.v, &r = rr.v;
 
     if ((l.vt == VT_I8 && r.vt == VT_INT) || (op != BIT_IMP && l.vt == VT_INT && r.vt == VT_I8))
-        return DISP_E_BADVARTYPE;   /* as Windows */
+        return DISP_E_TYPEMISMATCH;   /* as Windows */
 
     VARIANT res; tt_VariantInit(&res);
     bool lnull = (l.vt == VT_NULL), rnull = (r.vt == VT_NULL);
@@ -3199,7 +3203,7 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
     uint32_t xmask = 1u << lvt | 1u << rvt;
     if (xmask & badvt) return DISP_E_BADVARTYPE;
     if (rvt == VT_INT || (xmask & refused)) return DISP_E_TYPEMISMATCH;
-    if (xmask == 1u << VT_ERROR) return VARCMP_EQ;
+    if (xmask == 1u << VT_ERROR) return pvarLeft->lVal == pvarRight->lVal ? VARCMP_EQ : pvarLeft->lVal < pvarRight->lVal ? VARCMP_LT : VARCMP_GT;
     if (xmask & 1u << VT_ERROR) return DISP_E_TYPEMISMATCH;
     if (xmask & 1u << VT_NULL) return VARCMP_NULL;
 

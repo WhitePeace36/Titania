@@ -178,7 +178,7 @@ static void test_numeric_text(void)
     CHECK(OleTranslateColor(0x00123456, NULL, &c) == S_OK && c == 0x00123456);
     CHECK(OleTranslateColor(0x00123456, NULL, NULL) == S_OK);
     CHECK(OleTranslateColor(0x80000100, NULL, &c) == E_INVALIDARG);
-    CHECK(OleTranslateColor(0x01000000, NULL, &c) == E_INVALIDARG);
+    CHECK(OleTranslateColor(0x01000000, NULL, &c) == S_OK && c == 0x01000000);   /* no palette, no check (Windows 11, oleaut32:181) */
     CHECK(OleTranslateColor(0x03000000, NULL, &c) == E_INVALIDARG);
 }
 /* stdole2.tlb, the OLE Automation type library, registered as Windows has it (bug: no file and no TypeLib key: type libraries

@@ -493,7 +493,7 @@ static void test_load(void)
     CHECK_HR(LoadTypeLibEx(L"C:\\no\\such\\file.tlb", REGKIND_NONE, &bad), TYPE_E_CANTLOADLIBRARY);
     CHECK_HR(LoadTypeLibEx(dir, REGKIND_NONE, &bad), TYPE_E_CANTLOADLIBRARY);   /* a directory (review 110-2 F10: fstat) */
     CHECK_HR(LoadTypeLib(L"no_such_library.tlb", &bad), TYPE_E_CANTLOADLIBRARY);
-    CHECK_HR(LoadTypeLib(L"", &bad), TYPE_E_CANTLOADLIBRARY);
+    CHECK_HR(LoadTypeLib(L"", &bad), STG_E_FILENOTFOUND);   /* Windows 11, typelib:496 */
     CHECK_HR(LoadTypeLib(NULL, &bad), E_INVALIDARG);
     CHECK_HR(LoadTypeLib(tlb, NULL), E_INVALIDARG);
     CHECK_HR(LoadTypeLibEx(tlb, (REGKIND)3, &bad), E_INVALIDARG);
@@ -1024,7 +1024,13 @@ static void test_dispcallfunc(void)
     V_I4(&a[0]) = 3; V_I8(&a[1]) = 5000000000LL;
     CHECK_HR(DispCallFunc(NULL, (ULONG_PTR)f_i8, CC_STDCALL, VT_I8, 2, vi, p, &r), S_OK);
     CHECK(V_VT(&r) == VT_I8 && V_I8(&r) == 15000000000LL);
+#ifdef _WIN64   /* one calling convention there (Windows 11, typelib:1027) */
+    VariantInit(&r);
+    CHECK_HR(DispCallFunc(NULL, (ULONG_PTR)f_i8, CC_PASCAL, VT_I8, 2, vi, p, &r), S_OK);
+    CHECK(V_VT(&r) == VT_I8 && V_I8(&r) == 15000000000LL);
+#else
     CHECK_HR(DispCallFunc(NULL, (ULONG_PTR)f_i8, CC_PASCAL, VT_I8, 2, vi, p, &r), E_INVALIDARG);
+#endif
     CHECK_HR(DispCallFunc(NULL, (ULONG_PTR)f_i8, CC_STDCALL, VT_I8, 2, NULL, p, &r), E_INVALIDARG);
     /* a method by its vtable offset: Add on the object */
     Thing t = { { &d_vtbl }, { &o_vtbl }, 1, NULL, 0 };

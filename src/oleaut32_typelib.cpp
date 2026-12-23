@@ -41,7 +41,7 @@ enum { SYS_WIN16, SYS_WIN32, SYS_MAC, SYS_WIN64 };
 enum { DESCKIND_NONE, DESCKIND_FUNCDESC, DESCKIND_VARDESC, DESCKIND_TYPECOMP };
 enum { PARAMFLAG_FIN = 1, PARAMFLAG_FOUT = 2, PARAMFLAG_FLCID = 4, PARAMFLAG_FRETVAL = 8, PARAMFLAG_FOPT = 0x10, PARAMFLAG_FHASDEFAULT = 0x20 };
 enum { TYPEFLAG_FDUAL = 0x40, TYPEFLAG_FOLEAUTOMATION = 0x100, TYPEFLAG_FDISPATCHABLE = 0x1000, TYPEFLAG_FRESTRICTED = 0x200 };
-enum { CC_CDECL = 1, CC_STDCALL = 4 };
+enum { CC_CDECL = 1, CC_PASCAL = 2, CC_STDCALL = 4 };
 constexpr MEMBERID MEMBERID_NIL = -1, DISPID_PROPERTYPUT = -3;
 constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYACCESS = (HRESULT)0x8002801C,
     TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
@@ -1488,7 +1488,11 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
 
 extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
 {
-    if (n > 1024 || (n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
+    bool cc_ok = cc == CC_STDCALL || cc == CC_CDECL;
+#ifdef __x86_64__
+    cc_ok |= cc == CC_PASCAL;   /* one calling convention: the name does not matter */
+#endif
+    if (n > 1024 || (n && (!vts || !args)) || !cc_ok || rvt == VT_HRESULT) return E_INVALIDARG;
     if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_INVALIDARG;
     if (n) {
         size_t vts_bytes = 0, args_bytes = 0;
@@ -2164,7 +2168,8 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     if (!file || !out || regkind > REGKIND_NONE) return E_INVALIDARG;
     *out = nullptr;
     size_t n = tt_wcslen(file);
-    if (!n || n >= 1024) return TYPE_E_CANTLOADLIBRARY;
+    if (!n) return (HRESULT)0x80030002;   /* STG_E_FILENOTFOUND */
+    if (n >= 1024) return TYPE_E_CANTLOADLIBRARY;
     {
         std::basic_string<WCHAR> ckey = ctl_norm_path_key(file);
         ITypeLib *live_ctl = nullptr;

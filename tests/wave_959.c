@@ -53,8 +53,7 @@ static HRESULT WINAPI holb_qi(ILockBytes *iface, REFIID riid, void **out)
 {
     HandOffLockBytes *self = (HandOffLockBytes *)iface;
     if (IsEqualIID(riid, &IID_ILockBytes) && self->inner) {
-        /* Hand off the sole reference to inner without extra AddRef so if GetHGlobalFromILockBytes
-         * calls q->Release() before reading h->hg, inner is destroyed immediately (UAF). */
+        /* hands off the sole reference to inner: a caller of this would destroy it */
         *out = self->inner;
         self->inner = NULL;
         return S_OK;
@@ -87,12 +86,13 @@ static void test_ole32_lockbytes(void)
     CHECKHR(GetHGlobalFromILockBytes(lb, &got), S_OK);
     CHECK(got == orig);
 
-    /* Sole-reference handoff: q->Release() must happen AFTER reading h->hg and releasing h->lock */
+    /* a program's wrapper is refused without a QueryInterface (Windows 11, wave_959:93-95) */
     HandOffLockBytes wrap = { { &holb_vtbl }, lb, 1 };
-    got = NULL;
-    CHECKHR(GetHGlobalFromILockBytes(&wrap.iface, &got), S_OK);
-    CHECK(got == orig);
-    CHECK(wrap.inner == NULL);
+    got = (HGLOBAL)1;
+    CHECKHR(GetHGlobalFromILockBytes(&wrap.iface, &got), E_INVALIDARG);
+    CHECK(got == NULL);
+    CHECK(wrap.inner == lb && wrap.refs == 1);
+    CHECK(ILockBytes_Release(lb) == 0);
     GlobalFree(orig);
 }
 
@@ -358,9 +358,9 @@ static void test_safearray_redim(void)
     psa->pvData = NULL;
 
     SAFEARRAYBOUND nb = { 2, 0 };
-    CHECKHR(SafeArrayRedim(psa, &nb), S_OK);
-    CHECK(psa->rgsabound[0].cElements == 2);
-    CHECK(psa->pvData != NULL);
+    CHECKHR(SafeArrayRedim(psa, &nb), E_INVALIDARG);   /* no data to resize (Windows 11, wave_959:361-363) */
+    CHECK(psa->rgsabound[0].cElements == 5);
+    CHECK(psa->pvData == NULL);
     CHECKHR(SafeArrayDestroy(psa), S_OK);
 }
 
