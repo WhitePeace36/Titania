@@ -915,12 +915,13 @@ void invalidate_action_cache(const GUID_ &g)
 static WINAPI void *wt_alloc(DWORD cb) { return tt_heap_alloc(cb ? cb : 1, true); }
 static WINAPI void wt_free(void *p) { if (p) tt_heap_free(p); }
 /* One more element for an array of the provider data: the program owns *pd and can change it meanwhile, so the count is read
- * once, and the element goes into the block that was made for this count. */
-template <class T> static bool wt_append(T *&array, DWORD &count, const T &item)
+ * once, and the element goes into the block that was made for this count. The array can be one that the program made with
+ * pfnAlloc or will free with pfnFree. */
+template <class T> static bool wt_append(T *&array, DWORD &count, T item)
 {
     const DWORD c = *(volatile DWORD *)&count;
     if (c >= 0x100000) return false;
-    T *n = (T *)realloc(array, (size_t)(c + 1) * sizeof(T));
+    T *old = *(T *volatile *)&array, *n = (T *)tt_heap_realloc(old, (size_t)(c + 1) * sizeof(T), false);
     if (!n) return false;
     n[c] = item;
     array = n;
