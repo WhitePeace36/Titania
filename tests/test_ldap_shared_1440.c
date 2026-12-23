@@ -264,7 +264,7 @@ static void refused_starttls(peer *p, LDAP *ld)
     start_other(&t, ld, 1, tls_starter);
     int id = next_request(p, 1500);
     CHECK(id && p->op == 0x77, "%02x instead of StartTLS", p->op);
-    CHECK(next_request(p, 100) == 0, "%02x beside StartTLS", p->op);
+    CHECK(next_request(p, 200) == 0, "%02x beside StartTLS", p->op);
     unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
     send(p->s, (char *)r, sizeof r, 0);
     ended(t.th, 1500, "a refused ldap_start_tls_s");
@@ -314,7 +314,8 @@ static void starttls_test(void)
 }
 
 /* ldap_abandon beside a request that is being sent comes back at once and does not hurt it, StartTLS is refused at once: nothing
- * plain goes out beside either (RECORDED: q1440.unbind.ldap_abandon.server_does_not_read.20_MB_being_sent) */
+ * plain goes out beside either (RECORDED: q1440.unbind.ldap_abandon.server_does_not_read.20_MB_being_sent, q1440.ldap.
+ * beside_a_half_sent_request.StartTLS.*) */
 static DWORD WINAPI abandoner(void *ld) { return ldap_abandon(ld, 99); }
 static void abandon_test(void)
 {
