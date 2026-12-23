@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/oleaut_decl.h"
@@ -509,8 +510,6 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             while (pos < src.size() && (unsigned char)src[pos] <= ' ') pos++;
         }
         bool eof() { skip_ws(); return pos >= src.size(); }
-        /* a { begins a block only before white space or the end; else a name does: {GUID} without quotes, as the ATL wizards write it */
-        bool at_block() const { return pos < src.size() && src[pos] == '{' && (pos + 1 == src.size() || (unsigned char)src[pos + 1] <= ' '); }
 
         /* false: there is none (the script ends, or a quote stays open) */
         bool read_token(std::string &tok)
@@ -518,10 +517,6 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             skip_ws();
             tok.clear();
             if (pos >= src.size()) return false;
-            if (at_block() || src[pos] == '}' || src[pos] == '=') {
-                tok.push_back(src[pos++]);
-                return true;
-            }
             if (src[pos] == '\'') {
                 pos++;
                 bool closed = false;
@@ -540,14 +535,14 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 tok = reg->expand_tokens(tok);
                 return true;
             }
-            bool braces = false;   /* inside {GUID}: its } ends no block */
-            while (pos < src.size() && (unsigned char)src[pos] > ' ' &&
-                   (braces || (!at_block() && src[pos] != '}' && src[pos] != '='))) {
-                if (src[pos] == '{') braces = true;
-                else if (src[pos] == '}') braces = false;
-                tok.push_back(src[pos++]);
-            }
-            tok = reg->expand_tokens(tok);
+            /* only white space ends a word without quotes: a {, } or = in it is part of the name (Win11 26100, sweep219 script.*.brace.*) */
+            const size_t from = pos;
+            while (pos < src.size() && (unsigned char)src[pos] > ' ') pos++;
+            tok = reg->expand_tokens(src.substr(from, pos - from));
+            /* ours, not recorded: a {GUID} also ends behind its }, so a class written as {GUID}{ is registered */
+            GUID g;
+            const size_t rest = tok.size() > 38 && tt_guid_parse_a(tok.c_str(), 38, &g, TT_GUID_BRACED_ONLY) ? tok.size() - 38 : 0;
+            if (rest && rest < pos - from && !src.compare(pos - rest, rest, tok, 38, rest)) { pos -= rest; tok.resize(38); }
             return !tok.empty();
         }
 
@@ -600,13 +595,13 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         /* the names of one block, up to its }. key is null when nothing is to be done with them: below a key that is not there
          * (unregistering), below Delete (registering). What Windows 11 26100 does was recorded (270 answers, sweep219) and is kept,
          * the odd parts too: NoRemove holds for the rest of the block; unregistering deletes a key without subkeys and values
-         * at once and then takes its block for names of this block */
+         * at once and then takes its block for names of this block; a word that begins with } ends the block */
         HRESULT block(HANDLE key, const std::string &path, int depth)
         {
             bool remove = true, missing = !key;
             std::string t;
             if (depth > 64 || !read_token(t)) return DISP_E_EXCEPTION_;
-            while (t != "}") {
+            while (t[0] != '}') {
                 std::string u = upper_ascii(t);
                 const bool del = u == "DELETE";
                 if (del || u == "FORCEREMOVE") {
@@ -691,7 +686,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             while (!eof()) {
                 std::string t, b;
                 HANDLE root = read_token(t) ? reg_root_from_name(t) : nullptr;
-                if (!root || !read_token(b) || b != "{") return DISP_E_EXCEPTION_;
+                if (!root || !read_token(b) || b[0] != '{') return DISP_E_EXCEPTION_;   /* the rest of this word is ignored (Win11 26100) */
                 HRESULT hr = block(root, "", 0);
                 if (hr < 0) {   /* what was made goes again (Win11 26100); here only that, not what was there before or was put into it since */
                     for (; !made.empty(); made.pop_back()) if (wide w{ tt_a2w(made.back().c_str(), -1, 65001), free }) atl_reg_del_key(root, w.get());

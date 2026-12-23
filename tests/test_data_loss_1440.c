@@ -459,9 +459,9 @@ static void wizard(void **vt, void *r)
     /* (the block of a key without subkeys: recorded, sweep219, script.StringUnregister.missing_then_there.no_child and both_there) */
     CHECK(h == (HRESULT)EXC && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS, 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"q1440.Class.1", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Unregister of a wizard's script = %08lx, or the class is still there", (unsigned long)h);
     CHECK(!strcmp(keys_look(L"Software\\Classes\\", names, 1), "1"), "the other class is gone");
-    /* the same {GUID} behind a path, and replaced; a block may still follow a name without a space */
-    HR(((run_t)vt[9])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); { WCHAR v[8] = L""; DWORD cb = sizeof v; CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Software\\q1440w\\{guid}", NULL, RRF_RT_REG_SZ, NULL, v, &cb) && !wcscmp(v, L"{a}"), "{%%Q%%} = s {a}: no key, or \"%ls\"", v); }
-    HR(((run_t)vt[10])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\q1440w", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "q1440w is still there");
+    /* the same {GUID} behind a path, and replaced */
+    HR(((run_t)vt[9])(r, L"HKCU { NoRemove Software { q1440w { {%Q%} = s {a} val x = d 1 } } }"), S_OK); { WCHAR v[8] = L""; DWORD cb = sizeof v; CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Software\\q1440w\\{guid}", NULL, RRF_RT_REG_SZ, NULL, v, &cb) && !wcscmp(v, L"{a}"), "{%%Q%%} = s {a}: no key, or \"%ls\"", v); }
+    HR(((run_t)vt[10])(r, L"HKCU { NoRemove Software { q1440w { {%Q%} = s {a} val x = d 1 } } }"), S_OK); CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\q1440w", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "q1440w is still there");
 }
 /* HKCU and HKCR lead to an empty key of our own: with some of these scripts Windows deletes all of HKCU\\Software */
 static HKEY own;
@@ -508,16 +508,47 @@ static void recorded(void **vt, void *r)
         { "Delete.with_a_block.no_subkey", L"q1440x", L"HKCU { Delete q1440x { } }", 0, "{}", EXC, "{}" },
         { "wizard.HKCR.unquoted_GUID.there", L"CLSID\\other;CLSID\\" GUW L"\\foreign;CLSID\\" GUW L"=old", L"HKCR { NoRemove CLSID { ForceRemove " GUW L" = s 'x' { InprocServer32 = s 'a.dll' { val ThreadingModel = s 'Both' } ProgID = s 'q.1' } } }", 0, "{CLSID{other{} " GU "{(default)=x InprocServer32{(default)=a.dll ThreadingModel=Both} ProgID{(default)=q.1}}}}", 0, "{CLSID{other{} " GU "{(default)=old foreign{}}}}" },
         { "wizard.HKCR.unquoted_GUID.no_word", L"CLSID\\other;CLSID\\" GUW L"=old", L"HKCR { NoRemove CLSID { " GUW L" = s 'x' { InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{(default)=x InprocServer32{(default)=a.dll}}}}", EXC, "{CLSID{other{}}}" },
+        { "wizard.HKCR.unquoted_GUID.brace_at_once", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove " GUW L" { InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
+        /* where a { begins a block. BRACE: Software is there for Register, also q1440a and {q1440a} for Unregister */
+#define BRACE NULL
+        { "brace.root_brace_name", BRACE, L"HKCU {q1440a { } }", EXC, "{Software{} {{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.name_brace_name", BRACE, L"HKCU { q1440a{ q1440b } }", EXC, "{q1440a{{} q1440b{} Software{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.root_without_blank", BRACE, L"HKCU{ q1440a }", EXC, "{Software{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.braces_name_and_value", BRACE, L"HKCU { {q1440a} = s {b} }", 0, "{Software{} {q1440a}{(default)={b}}}", 0, "{q1440a{} Software{}}" },
+        { "brace.no_blanks_around_the_equals_sign", BRACE, L"HKCU { q1440a=s 'x' }", 0, "{q1440a=s{} Software{} x{}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.no_blank_behind_the_type", BRACE, L"HKCU { q1440a = s'x' }", EXC, "{Software{}}", EXC, "{Software{} {q1440a}{}}" },
+        { "brace.braces_together", BRACE, L"HKCU { q1440a {} }", 0, "{q1440a{} Software{} {}{}}", 0, "{Software{} {q1440a}{}}" },
+        { "brace.closing_braces_together", BRACE, L"HKCU { q1440a { q1440b }}", EXC, "{Software{}}", 0, "{Software{} {q1440a}{}}" },
+        { "brace.everything_together", BRACE, L"HKCU{q1440a{q1440b}}", EXC, "{Software{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.root_brace_name_together", BRACE, L"HKCU{q1440a { } }", EXC, "{Software{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.name_and_closing_brace", BRACE, L"HKCU { q1440a { q1440b} }", EXC, "{Software{}}", 0, "{Software{} {q1440a}{}}" },
+        { "brace.name_brace_blank", BRACE, L"HKCU { q1440a{ } }", EXC, "{q1440a{{} Software{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.brace_name_brace", BRACE, L"HKCU { {q1440a} { } }", 0, "{Software{} {q1440a}{}}", EXC, "{q1440a{} Software{}}" },
+        { "brace.brace_name_brace_together", BRACE, L"HKCU { {q1440a}{ } }", EXC, "{Software{} {q1440a}{{}}", EXC, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.brace_name_no_closing_one", BRACE, L"HKCU { {q1440a { } }", 0, "{Software{} {q1440a{}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.brace_name_with_a_blank_inside", BRACE, L"HKCU { {q1440a b} { } }", 0, "{b}{} Software{} {q1440a{}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.quoted_then_brace", BRACE, L"HKCU { 'q1440a'{ } }", 0, "{q1440a{} Software{}}", EXC, "{Software{} {q1440a}{}}" },
+        { "brace.quoted_then_brace_name", BRACE, L"HKCU { 'q1440a' {q1440b} }", 0, "{q1440a{} Software{} {q1440b}{}}", 0, "{Software{} {q1440a}{}}" },
+        { "brace.two_opening_braces", BRACE, L"HKCU { q1440a { { } } }", EXC, "{q1440a{{{}} Software{}}", EXC, "{Software{} {q1440a}{}}" },
+        { "brace.val_then_brace_together", BRACE, L"HKCU { q1440a { val x = s 'y'} }", 0, "{q1440a{x=y} Software{}}", EXC, "{Software{} {q1440a}{}}" },
+        { "brace.line_ends", BRACE, L"HKCU\r\n{\r\n\tq1440a\r\n\t{\r\n\t}\r\n}\r\n", 0, "{q1440a{} Software{}}", EXC, "{Software{} {q1440a}{}}" },
+        { "brace.tab_behind_a_guid", BRACE, L"HKCU { " GUW L"\t{ q1440b } }", 0, "{Software{} " GU "{q1440b{}}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.line_end_behind_a_guid", BRACE, L"HKCU { " GUW L"\r\n{ q1440b } }", 0, "{Software{} " GU "{q1440b{}}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
+        { "brace.ForceRemove_brace_name", BRACE, L"HKCU { ForceRemove {q1440a} { } }", 0, "{Software{} {q1440a}{}}", EXC, "{q1440a{} Software{}}" },
+        { "brace.Delete_brace_name", BRACE, L"HKCU { Delete {q1440a} }", 0, "{Software{}}", 0, "{q1440a{} Software{}}" },
         { "no_closing_brace", L"Software", L"HKCU { NoRemove Software { q1440x { }", EXC, "{Software{}}", EXC, "{Software{}}" },
         /* not recorded, ours: a refused script takes away what it has made, not what was there */
         { "no_closing_brace.there", L"Software\\q1440x\\c", L"HKCU { NoRemove Software { q1440x { new { a } }", EXC, "{Software{q1440x{c{}}}}", EXC, "{Software{q1440x{c{}}}}" },
+        /* not recorded, ours: a {GUID} also ends behind its } */
+        { "GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove " GUW L"{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
+        { "replaced_GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove %G%{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
         /* Windows deletes Software here (empty_name.inside_Software) */
         { "empty_name.inside_Software", L"Software\\q1440x", L"HKCU { NoRemove Software { '' { } } }", 0, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
     };
     static const WCHAR *const names[] = { L"Software", L"SYSTEM", L"SECURITY", L"SAM", L"Hardware", L"AppID", L"CLSID", L"TypeLib", L"Interface", L"FileType", L"Mime", L"Component Categories", L"q1440other" };
     char have[1200], want[200]; WCHAR p[300], *q, *n; HRESULT h, hw; int i, u; HKEY k;
     for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
-        own_roots(1); wcscpy(p, c[i].prep);
+        own_roots(1); wcscpy(p, c[i].prep ? c[i].prep : u ? L"Software;q1440a;{q1440a}" : L"Software");
         for (q = p; q; q = n) {
             WCHAR *v = wcspbrk(q, L"=!;"), kind = v ? *v : 0; if (v) *v++ = 0; n = kind == L';' ? v : NULL; if (kind && !n) { n = wcschr(v, L';'); if (n) *n++ = 0; }
             HR(RegCreateKeyExW(own, q, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); if (kind && kind != L';') RegSetValueExW(k, kind == L'!' ? L"V" : NULL, 0, REG_SZ, (const BYTE *)v, (DWORD)(wcslen(v) + 1) * 2); RegCloseKey(k);
@@ -569,6 +600,7 @@ static void atl(void)
     void **vt = *(void ***)r;
     HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"P", L""), S_OK);   /* AddReplacement */
     HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"Q", L"guid"), S_OK);
+    HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"G", GUW), S_OK);
     for (root = 0; root < 2; root++) for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
         const WCHAR *base = root ? L"Software\\Classes\\" : L""; WCHAR s[300]; const char *want = u ? c[i].after_unreg : c[i].after_reg; HRESULT hw = u ? c[i].unreg : c[i].reg;
         if (!root) own_roots(1);
