@@ -986,7 +986,7 @@ static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn,
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if (flags & ~0x00010001u) return ST_INVALID_PARAMETER;
+    if (flags & ~0x00010001u) return !TT_64 && (flags & 1) ? (NTSTATUS)0xC00000BB : ST_INVALID_PARAMETER;   /* WoW64 refuses a special APC first */
     return queue_apc_with_reserve(h, reserve, flags, fn, a1, a2, a3);
 }
 bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,

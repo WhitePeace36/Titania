@@ -905,6 +905,20 @@ static void test_nt_threads(void)
     CHECK(!pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && GetLastError() == ERROR_NOT_SUPPORTED);
     CHECK(pNtTestAlert() == 0 && apc_ran == 3);                                           /* nothing queued: nothing runs */
 #endif
+    {   /* flags 0 to 3, recorded on 10.0.26100: sweep114 q1440.apcex.{NtQueueApcThreadEx2,QueueUserAPC2}.flags_* */
+        NTSTATUS_ (WINAPI *pEx2)(HANDLE, HANDLE, ULONG, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR) = ntp("NtQueueApcThreadEx2");
+        const int w64 = sizeof(void *) == 8;
+        const NTSTATUS_ st2[4] = { 0, w64 ? 0 : (NTSTATUS_)0xC00000BB, (NTSTATUS_)0xC000000D, w64 ? (NTSTATUS_)0xC000000D : (NTSTATUS_)0xC00000BB };
+        const DWORD er2[4] = { 0, w64 ? 0 : ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER };
+        for (int i = 0; i < 4; i++) for (int k = 0; k < 2; k++) {
+            const int ok = k ? !er2[i] : !st2[i], now = ok && i == 1;   /* (a special APC runs at once) */
+            apc_ran = 0; SetLastError(0);
+            if (k) CHECK(!!pQueueUserAPC2(apc1, GetCurrentThread(), 9, i) == ok && GetLastError() == er2[i]);
+            else CHECK(pEx2(GetCurrentThread(), NULL, i, apc3, 10, 11, 12) == st2[i]);
+            CHECK(apc_ran == now);
+            CHECK(SleepEx(0, TRUE) == (ok && !now ? WAIT_IO_COMPLETION : 0) && apc_ran == ok);
+        }
+    }
 
     /* identity helpers */
     CHECK(pRtlIsCurrentProcess(self) && !pRtlIsCurrentProcess((HANDLE)0xdead0));
