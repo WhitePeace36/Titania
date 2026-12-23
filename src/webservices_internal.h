@@ -1604,11 +1604,18 @@ struct WS_POLICY_PROPERTY {
     ULONG valueSize;
 };
 
+struct WS_SECURITY_CONSTRAINTS {
+    void *securityPropertyConstraints;
+    ULONG securityPropertyConstraintCount;
+    void **securityBindingConstraints;
+    ULONG securityBindingConstraintCount;
+};
+
 struct WS_POLICY_CONSTRAINTS {
     WS_CHANNEL_BINDING channelBinding;
     void *channelPropertyConstraints;
     ULONG channelPropertyConstraintCount;
-    void *securityConstraints;
+    const WS_SECURITY_CONSTRAINTS *securityConstraints;
     void *policyExtensions;
     ULONG policyExtensionCount;
 };

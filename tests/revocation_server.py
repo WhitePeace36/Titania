@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""HTTPS servers whose certificates one fresh test CA issued, for the revocation tests (needs the openssl command 3.0+).
+usage: revocation_server.py PORTFILE CAFILE SECONDS   -- CAFILE: the CA (DER); PORTFILE: "PLAIN GOOD REVOKED NONE OFFLINE", ports of 127.0.0.1:
+PLAIN: http; /ca.crl is the CA's list, /count the requests that GOOD, REVOKED, NONE and OFFLINE received so far
+GOOD, REVOKED: their certificates name /ca.crl; NONE: names no list; OFFLINE: names a list where nothing listens
+every https server: /to/PORT/PATH redirects to https://127.0.0.1:PORT/PATH, anything else is a small answer"""
+import http.server
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+NAMES = ("good", "revoked", "none", "offline")
+hits = dict.fromkeys(NAMES, 0)
+crl = b""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self):
+        if self.command == "POST":
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        status, extra, body = 200, [], b"<Rep/>"
+        if self.server.name:
+            hits[self.server.name] += 1
+            if self.path.startswith("/to/"):
+                status, extra = 302, [("Location", "https://127.0.0.1:" + self.path[4:])]
+        elif self.path == "/ca.crl":
+            body = crl
+        elif self.path == "/count":
+            body = " ".join(str(hits[n]) for n in NAMES).encode()
+        self.send_response(status)
+        for k, v in extra + [("Content-Type", "application/soap+xml; charset=utf-8"), ("Content-Length", str(len(body)))]:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = answer
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, name, ctx):
+        self.name, self.ctx = name, ctx
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    def finish_request(self, request, client):   # on the connection's own thread: the handshake holds up nobody
+        if self.ctx:
+            request = self.ctx.wrap_socket(request, server_side=True)
+        super().finish_request(request, client)
+
+    def handle_error(self, request, client):   # a client that turns the certificate away
+        pass
+
+
+def main():
+    global crl
+    portfile, cafile, life = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    d = tempfile.mkdtemp()
+
+    def openssl(*a):
+        subprocess.run(["openssl", *a], check=True, capture_output=True, cwd=d)
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+    openssl("req", "-x509", *ec, "-subj", "/CN=Titania Revocation CA", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", "ca.key", "-out", "ca.pem")
+    openssl("x509", "-in", "ca.pem", "-outform", "DER", "-out", os.path.abspath(cafile))
+    plain = Server("", None)
+    dead = socket.socket()   # bound, never listens
+    dead.bind(("127.0.0.1", 0))
+    servers = [plain]
+    for serial, name in enumerate(NAMES, 0x1001):
+        port = {"none": 0, "offline": dead.getsockname()[1]}.get(name, plain.server_port)
+        openssl("req", "-x509", *ec, "-subj", "/CN=" + name, "-addext", "subjectAltName=IP:127.0.0.1", "-addext", "basicConstraints=critical,CA:FALSE",
+                *(["-addext", "crlDistributionPoints=URI:http://127.0.0.1:%d/ca.crl" % port] if port else []),
+                "-set_serial", str(serial), "-CA", "ca.pem", "-CAkey", "ca.key", "-keyout", "key.pem", "-out", "cert.pem")
+        with open(os.path.join(d, "cert.pem"), "a") as out, open(os.path.join(d, "ca.pem")) as ca:   # the chain the server sends
+            out.write(ca.read())
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(os.path.join(d, "cert.pem"), os.path.join(d, "key.pem"))
+        servers.append(Server(name, ctx))
+    stamp = [time.strftime("%y%m%d%H%M%SZ", time.gmtime(time.time() + s)) for s in (86400, -3600)]
+    with open(os.path.join(d, "index.txt"), "w") as f:
+        f.write("R\t%s\t%s\t1002\tunknown\t/CN=revoked\n" % tuple(stamp))
+    with open(os.path.join(d, "ca.cnf"), "w") as f:
+        f.write("[ca]\ndefault_ca=x\n[x]\ndatabase=index.txt\ndefault_md=sha256\ndefault_crl_days=1\n")
+    openssl("ca", "-config", "ca.cnf", "-gencrl", "-cert", "ca.pem", "-keyfile", "ca.key", "-out", "crl.pem")
+    openssl("crl", "-in", "crl.pem", "-outform", "DER", "-out", "crl.der")
+    with open(os.path.join(d, "crl.der"), "rb") as f:
+        crl = f.read()
+    shutil.rmtree(d, ignore_errors=True)
+    for s in servers:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    with open(portfile + ".new", "w") as f:
+        f.write(" ".join(str(s.server_port) for s in servers))
+    os.rename(portfile + ".new", portfile)
+    time.sleep(life)
+
+
+if __name__ == "__main__":
+    main()

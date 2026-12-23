@@ -999,6 +999,13 @@ if command -v openssl >/dev/null && python3 -I -c 'import ctypes.util,sys; sys.e
     run "test_ldap_shared_1440 tls (Wave 1440: threads that share an LDAP session, also over TLS 1.3)" "test_ldap_shared_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ldap_shared_1440.exe $(cut -d' ' -f1 "$DUPPORT")
     par_defer "kill $DUPPID 2>/dev/null; rm -f '$DUPPORT' '$DUPCERT'"
 else skip "test_ws_tls_duplex_1440, test_ws_security_1440 tls, test_winhttprequest_protocols_1440, test_ldap_shared_1440 tls" "no openssl command or libssl for the test server"; fi
+# https servers with certificates of one test CA: good, revoked, without a list, with a list that nobody serves
+if command -v openssl >/dev/null; then
+    REVPORT=$(mktemp); REVCA=$(mktemp); python3 -I tests/revocation_server.py "$REVPORT" "$REVCA" ${SRV_LIFE:-60} & REVPID=$!
+    for i in $(seq 1 25); do [ -s "$REVPORT" ] && break; sleep 0.2; done
+    run "test_tls_revocation_1440 (Wave 1440: the certificate revocation check of WinHTTP and WinHttpRequest: a server with a revoked certificate gets no request)" "TEST_TLS_REVOCATION_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tls_revocation_1440.exe "$REVCA" $(cat "$REVPORT")
+    par_defer "kill $REVPID 2>/dev/null; rm -f '$REVPORT' '$REVCA'"
+else skip "test_tls_revocation_1440" "no openssl command for the test certificates"; fi
 fi
 #@ tls
 # Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte

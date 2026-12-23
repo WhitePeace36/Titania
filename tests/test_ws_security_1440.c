@@ -478,6 +478,13 @@ static HRESULT tell_tls(int port, const char *host, WS_SECURITY_BINDING_PROPERTY
     if (hr == S_OK) hr = WsCreateMessageForChannel(ch, NULL, 0, &m, NULL);
     if (hr == S_OK) hr = WsReceiveMessage(ch, m, d, 1, WS_RECEIVE_REQUIRED_MESSAGE, WS_READ_REQUIRED_VALUE, NULL, &v, sizeof v, NULL, NULL, NULL);
     CHECK(hr != S_OK || v == 1, "%d messages arrived whole", v);
+    if (hr == S_OK) {   /* the answer came encrypted; the emptied message says nothing about it any more */
+        ULONG of_message[2] = { 0 };
+        WsGetMessageProperty(m, WS_MESSAGE_PROPERTY_PROTECTION_LEVEL, &of_message[0], sizeof(ULONG), NULL);
+        WsResetMessage(m, NULL);
+        WsGetMessageProperty(m, WS_MESSAGE_PROPERTY_PROTECTION_LEVEL, &of_message[1], sizeof(ULONG), NULL);
+        CHECK(of_message[0] == LEVEL_ENCRYPT && of_message[1] == LEVEL_NONE, "protection levels of the answer: %lu, then %lu", of_message[0], of_message[1]);
+    }
     if (m) WsFreeMessage(m);
     WsCloseChannel(ch, NULL, NULL);
     WsFreeChannel(ch);
@@ -713,6 +720,133 @@ static void endpoints(void)
     WsFreeHeap(heap);
 }
 
+/* CLR-9: a listener on a named pipe opened TCP port 65535 for the network in its place */
+static void pipes(void)
+{
+    static const struct { const char *url; HRESULT hr; } t[] = { { "net.pipe://+/clr9", NOT_SUPPORTED }, { "net.pipe://127.0.0.1/clr9", NOT_SUPPORTED }, { "http://+:65535/", NOT_SUPPORTED } };
+    for (int i = 0; i < 3; i++) {
+        WS_LISTENER *l = NULL;
+        WCHAR text[64];
+        WS_STRING u = { (ULONG)swprintf(text, 64, L"%hs", t[i].url), text };
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(65535) };
+        SOCKET c = socket(AF_INET, SOCK_STREAM, 0);
+        HRESULT hr = WsCreateListener(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_NAMEDPIPE_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL);
+        CHECK(hr == S_OK, "WsCreateListener %#lx", (unsigned long)hr);
+        if (!l) continue;
+        hr = WsOpenListener(l, &u, NULL, NULL);
+        BOOL open = !connect(c, (struct sockaddr *)&a, sizeof a);
+        CHECK(hr == t[i].hr && !open, "%s: %#lx, TCP port 65535 is %s", t[i].url, (unsigned long)hr, open ? "open" : "closed");
+        closesocket(c);
+        WsCloseListener(l, NULL, NULL);
+        WsFreeListener(l);
+    }
+}
+
+/* a program that asks for a policy with security never gets the plain one of the WSDL */
+static void policy(void)
+{
+    static const char wsdl[] = "<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:soap=\"http://schemas.xmlsoap.org/wsdl/soap/\"><service name=\"S\">"
+                               "<port name=\"P\" binding=\"B\"><soap:address location=\"http://127.0.0.1/s\"/></port></service></definitions>";
+    HMODULE m = GetModuleHandleA("webservices");
+    HRESULT (WINAPI *create)(const void *, ULONG, void **, WS_ERROR *) = (void *)GetProcAddress(m, "WsCreateMetadata");
+    HRESULT (WINAPI *read)(void *, WS_XML_READER *, const WS_STRING *, WS_ERROR *) = (void *)GetProcAddress(m, "WsReadMetadata");
+    HRESULT (WINAPI *endpoints)(void *, void *, WS_ERROR *) = (void *)GetProcAddress(m, "WsGetMetadataEndpoints");
+    HRESULT (WINAPI *match)(void *, ULONG, void *, BOOL, WS_HEAP *, WS_ERROR *) = (void *)GetProcAddress(m, "WsMatchPolicyAlternative");
+    void (WINAPI *release)(void *) = (void *)GetProcAddress(m, "WsFreeMetadata");
+    struct { ULONG type; void *properties; ULONG count; } ssl = { SSL_BINDING, NULL, 0 };
+    void *bindings[1] = { &ssl };
+    struct { void *properties; ULONG count; void **bindings; ULONG binding_count; } security = { NULL, 0, bindings, 1 };
+    struct { WS_CHANNEL_BINDING binding; void *p; ULONG np; void *security; void *x; ULONG nx; } want = { WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, NULL, 0 };
+    struct { struct { WS_ENDPOINT_ADDRESS address; void *policy; } *e; ULONG n; } ep = { NULL, 0 };
+    WS_XML_READER_TEXT_ENCODING enc = { { WS_XML_READER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+    WS_XML_READER_BUFFER_INPUT in = { { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)wsdl, sizeof wsdl - 1 };
+    WS_XML_READER *r = NULL;
+    WS_HEAP *heap = NULL;
+    void *meta = NULL;
+    HRESULT hr;
+    WsCreateHeap(65536, 0, NULL, 0, &heap, NULL);
+    CHECK(WsCreateReader(NULL, 0, &r, NULL) == S_OK && WsSetInput(r, &enc.encoding, &in.input, NULL, 0, NULL) == S_OK && create(NULL, 0, &meta, NULL) == S_OK &&
+          read(meta, r, NULL, NULL) == S_OK && endpoints(meta, &ep, NULL) == S_OK && ep.n == 1, "read the WSDL");
+    if (ep.n != 1) return;
+    CHECK((hr = match(ep.e[0].policy, 0, &want, FALSE, heap, NULL)) == S_OK, "no security wanted: %#lx", (unsigned long)hr);
+    want.security = &security;
+    CHECK((hr = match(ep.e[0].policy, 0, &want, FALSE, heap, NULL)) == S_FALSE, "SSL wanted, the WSDL has none: %#lx", (unsigned long)hr);
+    CHECK(FAILED(hr = match(ep.e[0].policy, 0, &want, TRUE, heap, NULL)), "SSL required, the WSDL has none: %#lx", (unsigned long)hr);
+    security.binding_count = 0;
+    CHECK((hr = match(ep.e[0].policy, 0, &want, FALSE, heap, NULL)) == S_OK, "constraints without a binding: %#lx", (unsigned long)hr);
+    release(meta);
+    WsFreeReader(r);
+    WsFreeHeap(heap);
+}
+
+/* CLR-21: a security token that no service has issued is no token */
+static void token(void)
+{
+    HRESULT (WINAPI *ask)(WS_CHANNEL *, const void *, ULONG, void **, const WS_ASYNC_CONTEXT *, WS_ERROR *) = (void *)GetProcAddress(GetModuleHandleA("webservices"), "WsRequestSecurityToken");
+    WS_CHANNEL *ch = NULL;
+    void *t = &ch;
+    HRESULT hr;
+    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL) == S_OK, "WsCreateChannel");
+    if (!ch) return;
+    wired = 0;
+    CHECK((hr = open_url(ch, "http", "127.0.0.1", plain_port, "/")) == S_OK, "WsOpenChannel %#lx", (unsigned long)hr);
+    hr = ask(ch, NULL, 0, &t, NULL, NULL);
+    CHECK(hr == NOT_SUPPORTED && !t && !wired, "WsRequestSecurityToken %#lx, token %p, %ld bytes sent", (unsigned long)hr, t, wired);
+    WsCloseChannel(ch, NULL, NULL);
+    WsFreeChannel(ch);
+}
+/* CLR-8: a service host never asked its authorizationCallback. Windows asks for every message, before the method, and only S_OK with TRUE
+ * lets it through; the others get a fault (q1440.accept.*) */
+static volatile LONG served, asked;
+static HRESULT answer_hr;
+static BOOL answer;
+static HRESULT CALLBACK serve(const WS_OPERATION_CONTEXT *context, const WS_ASYNC_CONTEXT *async, WS_ERROR *error)
+{
+    HRESULT (WINAPI *of)(const WS_OPERATION_CONTEXT *, ULONG, void *, ULONG, WS_ERROR *) = (void *)GetProcAddress(GetModuleHandleA("webservices"), "WsGetOperationContextProperty");
+    enum { CHANNEL = 0, INPUT_MESSAGE = 4, OUTPUT_MESSAGE = 5 };   /* (not in the MinGW header) */
+    WS_CHANNEL *ch = NULL;
+    WS_MESSAGE *in = NULL, *out = NULL;
+    INT32 v = 7;
+    InterlockedIncrement(&served);
+    of(context, CHANNEL, &ch, sizeof ch, NULL);
+    of(context, INPUT_MESSAGE, &in, sizeof in, NULL);
+    of(context, OUTPUT_MESSAGE, &out, sizeof out, NULL);
+    return WsSendReplyMessage(ch, out, &d_rep, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, in, NULL, NULL);
+}
+static HRESULT CALLBACK authorize(const WS_OPERATION_CONTEXT *context, BOOL *ok, WS_ERROR *error)
+{
+    if (answer != 7) *ok = answer;
+    if (!served) InterlockedIncrement(&asked);
+    return answer_hr;
+}
+static void authorization(void)
+{
+    static const struct { const void *description; void *handler; const void *methods; } contract = { NULL, serve, NULL };
+    static const struct { HRESULT hr; BOOL ok; } t[] = { { S_OK, TRUE }, { S_OK, FALSE }, { S_OK, 7 /* untouched */ }, { S_FALSE, FALSE }, { E_FAIL, FALSE }, { E_FAIL, TRUE } };
+    WCHAR text[64];
+    for (int i = 0; i < 7; i++) {   /* 6: no callback */
+        const BOOL lets = i == 0 || i == 6;
+        SERVICE_ENDPOINT e = { .address.url = url_of(text, "http", free_port()), .channelBinding = WS_HTTP_CHANNEL_BINDING, .channelType = WS_CHANNEL_TYPE_REPLY,
+                               .contract = &contract, .authorizationCallback = i < 6 ? authorize : NULL };
+        void *list[1] = { &e }, *h = NULL;
+        WS_SERVICE_PROXY *px = NULL;
+        HRESULT hr;
+        INT32 got = 0;
+        served = asked = 0;
+        if (i < 6) { answer_hr = t[i].hr; answer = t[i].ok; }
+        CHECK((hr = host.create(list, 1, NULL, 0, &h, NULL)) == S_OK && (hr = host.open(h, NULL, NULL)) == S_OK, "service host %#lx", (unsigned long)hr);
+        if (!h) continue;
+        CHECK(WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, NULL, 0, &px, NULL) == S_OK && WsOpenServiceProxy(px, &e.address, NULL, NULL) == S_OK, "proxy");
+        hr = call_secret(px, &got);
+        CHECK(hr == (lets ? S_OK : (HRESULT)0x803D0013 /* WS_E_ENDPOINT_FAULT_RECEIVED */) && served == lets && asked == (i < 6) && got == (lets ? 7 : 0),
+              "authorization, row %d: WsCall %#lx, answer %d, asked %ld times before the method, served %ld", i, (unsigned long)hr, got, asked, served);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+        host.close(h, NULL, NULL);
+        host.release(h);
+    }
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wd;
@@ -738,6 +872,10 @@ int main(int argc, char **argv)
         endpoints();
         listeners();
         accepted();
+        authorization();
+        token();
+        pipes();
+        policy();
     }
     if (!fails) printf("TEST_WS_SECURITY_1440 OK\n");
     fflush(stdout);
