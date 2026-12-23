@@ -1869,9 +1869,15 @@ int tt_svchost_main(void)
          * for a service's status query alone); DelayedAutoStart ones 120 s into a session, once per boot as well */
         const char *off_env = getenv("TITANIA_NO_AUTOSTART_SERVICES");
         bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")) || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
-        for (int idle = 0, up = 0;; up++) {
-            bool alive = session_alive();
-            if (!booted && program_runs()) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+        /* who started it is there at the first look. Bug: a program that ended before it left the boot's services to a later
+         * one, or to none, and the host ended a second early. Only a starter that still runs in session 0 (a service asking
+         * for a status) is no program */
+        tt_procinfo by;
+        bool program = !tt_procinfo_of((DWORD)getppid(), by) || by.session;
+        if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/test-late-host").c_str(), F_OK)) sleep(1);
+        for (int idle = 0, up = 0;; up++, program = false) {
+            bool alive = program || session_alive();
+            if (!booted && (program || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
