@@ -4087,6 +4087,18 @@ run "callback_exceptions_1440 rows_thread2 (the second half of them)" "CALLBACK_
 run "callback_exceptions_1440 more1 (the first third of: nested callbacks, longjmp, exceptions during an unwind, stack overflow, fibers, state kept across a callback, jumps nobody reports and closing handles after them, exceptions near the end of the stack and out of an API)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more1
 run "callback_exceptions_1440 more2 (the second third of them)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more2
 run "callback_exceptions_1440 more3 (the last third of them)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more3
+run "test_start_steam_1440 (the import scan resolves a manifest once and again after a change; Steam's launcher and RmShutdown sleep while they wait)" "TEST_START_STEAM_1440 OK" sh -c '
+    export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX=$(mktemp -d) || exit 1
+    P=$TITANIA_PREFIX ok=1
+    timeout 15 ../titania --builtin steam -- "$PWD/test_start_steam_1440.exe" boot; r=$?
+    cat "$P/drive_c/ss1440.txt"
+    [ $r = 7 ] && grep -q "^game: OK" "$P/drive_c/ss1440.txt" || { echo "FAIL steam: exit code $r"; ok=0; }
+    TITANIA_VCREDIST=1 ../titania test_start_steam_1440.exe scan || ok=0   # 1: the scan runs; this prefix has no runtime to install
+    ../titania test_start_steam_1440.exe rm || ok=0
+    flock -w 20 "$P/services/svchost.lock" true 2>/dev/null
+    rm -rf "$P"
+    [ $ok = 1 ] && echo "TEST_START_STEAM_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -9762,3 +9762,9 @@ src/shobj.cpp                  ^handle_list_1440\b
 tests/handle_list_1440.c       ^handle_list_1440\b
 src/security.cpp               ^handle_list_1440\b
 src/process.cpp                ^handle_list_1440\b
+tests/test_start_steam_1440.c  ^test_start_steam_1440\b
+src/actctx.cpp                 ^(test_start_steam_1440|sxs)\b
+src/util/file_sources.h        ^test_start_steam_1440\b
+src/steam.cpp                  ^(test_start_steam_1440|wave_1264_steam_svc_exit)\b
+src/rstrtmgr.cpp               ^(test_start_steam_1440|test_p6b_pfr_rm_fs_1440)\b
+src/unixlib.cpp                ^unixcall\b

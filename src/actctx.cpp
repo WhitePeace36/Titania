@@ -33,12 +33,14 @@
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "util/fd_io.h"
+#include "util/file_sources.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <libxml/parser.h>
@@ -520,21 +522,23 @@ static const char *const SXS_ARCH = TT_64 ? "amd64" : "x86";
 static pthread_rwlock_t sxs_lock = PTHREAD_RWLOCK_INITIALIZER;   /* resolving (wr), the caches below (rd/wr) */
 
 static std::string lower(std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32); return s; }
+static __thread tt::FileSources *sxs_note;   /* set while an answer is made that is kept (tt_sxs_find_dll_xml) */
+static void reads_from(const std::string &path) { if (sxs_note) sxs_note->add(path); }
+
+bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);   /* process_env.cpp */
 /* the entry of dir called name in any case: its real path, "" when there is none */
 static std::string child_ci(const std::string &dir, const std::string &name)
 {
+    reads_from(dir);
     std::string exact = dir + "/" + name;
     struct stat st;
     if (!stat(exact.c_str(), &st)) return exact;
-    DIR *d = opendir(dir.c_str());
-    if (!d) return "";
-    std::string r;
-    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, name.c_str())) { r = dir + "/" + de->d_name; break; }
-    closedir(d);
-    return r;
+    char real[NAME_MAX + 1];
+    return tt_resolve_comp_in_dir(dir.c_str(), name.c_str(), name.size(), real) ? dir + "/" + real : "";
 }
 static bool read_file(const std::string &path, std::string &out)
 {
+    reads_from(path);
     struct stat st = {};
     int fd = open_reg_ro_nb(path.c_str(), &st);
     if (fd < 0) return false;
@@ -747,6 +751,7 @@ static bool manifest_files(const std::string &path, const sxs_identity &want, bo
 /* Lock-free PE .rsrc reader for private assembly DLLs (avoids LoadLibraryExW/tt_loader_lock under sxs_lock). */
 static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &xml_out)
 {
+    reads_from(unix_path);
     struct stat st = {};
     int fd = open_reg_ro_nb(unix_path.c_str(), &st);
     if (fd < 0) return false;
@@ -984,6 +989,7 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
     bool arch_match = id.arch.empty() || id.arch == "*" || id.arch == arch;
     std::string sxs = winsxs_dir(), mdir = sxs.empty() ? "" : child_ci(sxs, "Manifests");
     if (arch_match && !mdir.empty() && !id.token.empty()) {
+        reads_from(mdir);
         id.version = apply_policy(mdir, id, arch);
         std::string pre = lower(std::string(arch) + "_" + id.name + "_" + id.token + "_" + id.version + "_");
         std::string found;
@@ -2025,15 +2031,26 @@ extern "C" void tt_sxs_module_unloaded(const void *base)
 }
 /* the loader's import scan (src/loader.cpp, redist_scan) for a DLL file not mapped yet: `xml` is its manifest (resource 2),
  * `unix_path` the file; what tt_sxs_find_dll would find through that DLL's own manifest once it is loaded.
- * Stack-local sxs_set touches no shared caches or retired_sxs_records, so no sxs_lock is needed. */
+ * The scan asks for every import of a DLL in turn, so the last DLL's set is kept (bug: resolved again for every import). It
+ * ends with another DLL or manifest text, and when a file or folder it was read from changed, whoever changed it.
+ * A set of its own touches no shared caches or retired_sxs_records, so no sxs_lock is needed. */
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz)
 {
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
-    sxs_set set;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    struct scan_set { std::string path, xml; tt::FileSources from; sxs_set set; };
+    static scan_set *kept;
     std::string path;
-    resolve_set(set, xml, len, dir_of(unix_path));
-    bool found = set_find(set, lname, &path);
+    tt::ScopedLock l(lock);
+    if (!kept || kept->path != unix_path || kept->xml.compare(0, std::string::npos, xml, len) || !kept->from.current()) {
+        delete kept;
+        kept = new scan_set{ unix_path, std::string(xml, len), {}, {} };
+        sxs_note = &kept->from;
+        resolve_set(kept->set, xml, len, dir_of(unix_path));
+        sxs_note = nullptr;
+    }
+    bool found = set_find(kept->set, lname, &path);
     if (found) snprintf(out, outsz, "%s", path.c_str());
     return found;
 }
