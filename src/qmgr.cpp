@@ -9,6 +9,7 @@
 #include "com.h"
 #include "http.h"
 #include "orpc.h"
+#include "util/ascii.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
@@ -1278,6 +1279,7 @@ struct WinHttp {
     WH(BOOL, SendRequest, void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
     WH(BOOL, ReceiveResponse, void *, void *);
     WH(BOOL, QueryHeaders, void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+    WH(BOOL, QueryOption, void *, DWORD, void *, DWORD *);
     WH(BOOL, QueryAuthSchemes, void *, DWORD *, DWORD *, DWORD *);
     WH(BOOL, ReadData, void *, void *, DWORD, DWORD *);
     WH(BOOL, CloseHandle, void *);
@@ -1364,11 +1366,25 @@ static bool content_range(void *request, uint64_t *first, uint64_t *last, uint64
            (take(s, u"*") || take_number(s, total)) && s.empty() && *first <= *last && *last < *total;
 }
 
+/* scheme, port and host of the server the request is at; empty when unknown */
+static std::u16string origin_of(void *request)
+{
+    DWORD n = 0;
+    winhttp().QueryOption(request, 34 /* WINHTTP_OPTION_URL */, nullptr, &n);
+    std::vector<WCHAR> url(n / sizeof(WCHAR) + 1);
+    tt_url_components<WCHAR> u;
+    if (!n || !winhttp().QueryOption(request, 34, url.data(), &n) || !crack_url(url.data(), &u)) return {};
+    std::u16string o = { (char16_t)u.nScheme, (char16_t)u.nPort };
+    return o + tt_u16_ascii_lower({ (const char16_t *)u.lpszHostName, u.dwHostNameLength });
+}
+
 /* the job's credentials for what the server or proxy asks for, once each */
-static bool answer_challenge(JobData &job, void *request, DWORD *answered)
+static bool answer_challenge(JobData &job, void *request, const std::u16string &origin, DWORD *answered)
 {
     DWORD offered = 0, first = 0, target = 0;
     if (!winhttp().QueryAuthSchemes(request, &offered, &first, &target) || (*answered & (1u << target))) return false;
+    /* the request starts again at the first server: that one did not ask when it led to another */
+    if (target == 0 && (origin.empty() || origin_of(request) != origin)) return false;
     *answered |= 1u << target;
     /* the strongest first; NTLM stands in for Negotiate, whose ticket would be the Linux user's and not these credentials */
     static constexpr struct { DWORD bits, winhttp; } order[] = { { 4, 2 }, { 3, 2 }, { 2, 8 }, { 1, 1 } };
@@ -1406,12 +1422,13 @@ static TransferError http_get(Transfer &t, const std::u16string &url, const std:
     }
     if (!r.h) { w.CloseHandle(h); return { S_FALSE }; }
     std::u16string headers = u"Accept: */*\r\nAccept-Encoding: identity\r\n" + extra;
+    const std::u16string origin = origin_of(h);
     DWORD answered = 0;
     do {
         DWORD n = sizeof *status;
         if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
             !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error(t);
-    } while ((*status == 401 || *status == 407) && answer_challenge(t.job, h, &answered));
+    } while ((*status == 401 || *status == 407) && answer_challenge(t.job, h, origin, &answered));
     return {};
 }
 

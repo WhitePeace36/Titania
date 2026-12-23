@@ -8,7 +8,8 @@
  *   limits       SetProxySettings, SetMinimumRetryDelay, SetNoProgressTimeout, SetMaximumDownloadTime were only given back
  *   credentials  SetCredentials took anything and used nothing
  * and in the first version of the repair: a callback that ended its thread stopped the job for ever; a job in BG_JOB_STATE_ERROR
- * was BG_JOB_STATE_TRANSFERRED after a Complete that failed (download)
+ * was BG_JOB_STATE_TRANSFERRED after a Complete that failed (download); a server that never asked got the password, when it led
+ * to another one that did (credentials)
  */
 #define COBJMACROS
 #define INITGUID
@@ -34,7 +35,7 @@ static volatile LONG fails;
 #define SIZE 300000
 static char data[2][SIZE];                  /* the file /f, and its second version */
 static USHORT port, port2;                  /* the same server under two ports: two origins */
-static volatile LONG asked_cut, asked_flaky, asked_auth, leaked, auth_first, proxied, ranged_from = -1;
+static volatile LONG asked_cut, asked_flaky, asked_auth, leaked, hop_auth, auth_first, proxied, ranged_from = -1;
 static HANDLE slow_waits, slow_go;
 
 static void put(SOCKET s, const char *p, int n) { for (int k; n > 0 && (k = send(s, p, n, 0)) > 0; n -= k) p += k; }
@@ -99,6 +100,10 @@ static void answer(SOCKET s, const char *req)
     } else if (!strncmp(path, "/authhop ", 9)) {
         if (!auth) { reply(s, "401 Unauthorized", "WWW-Authenticate: Basic realm=\"x\"\r\n", "", 0, 0); return; }
         sprintf(h, "Location: http://localhost:%d/leak\r\n", port2);
+        reply(s, "302 Found", h, "", 0, 0);
+    } else if (!strncmp(path, "/askhop ", 8)) {   /* leads, without asking, to a server that asks */
+        if (auth) hop_auth = 1;
+        sprintf(h, "Location: http://127.0.0.1:%d/auth\r\n", port2);
         reply(s, "302 Found", h, "", 0, 0);
     } else if (!strncmp(path, "/leak ", 6)) { if (auth) leaked = 1; serve_file(s, req, 0); }
     else reply(s, "400 Bad Request", "", "", 0, 0);
@@ -648,6 +653,11 @@ static void test_credentials(void)
     wait_for(j, BG_JOB_STATE_TRANSFERRED);
     CHECK(!leaked, "the credentials went to another server");
     complete(j, 0);
+
+    j = file_job("/askhop");
+    set_creds(j, 1, 1, L"u", L"p");
+    fails_with(j, BG_E_HTTP_ERROR_401, BG_ERROR_CONTEXT_REMOTE_FILE);
+    CHECK(!hop_auth, "the credentials went to a server that did not ask");
 
     swprintf(proxy, 64, L"127.0.0.1:%d", port);
     for (int ok = 0; ok < 2; ok++) {
