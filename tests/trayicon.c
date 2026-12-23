@@ -3,7 +3,8 @@
  * printed (properties, signals).
  *   trayicon.exe          with the fake watcher
  *   trayicon.exe nobus    no session bus: no notification area, NIM_ADD fails as without Explorer
- *   trayicon.exe late     the watcher appears after the program: TaskbarCreated, then NIM_ADD works */
+ *   trayicon.exe late [f] the watcher appears after the program (fake_sni.py waits for the file f): TaskbarCreated,
+ *                         then NIM_ADD works */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -203,12 +204,17 @@ static void test_nobus(void)
     DestroyWindow(h);
 }
 
-static void test_late(void)
+static void test_late(const WCHAR *go)
 {
     HWND h = make_window();
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     NOTIFYICONDATAW d = nid(h, 1, NIF_MESSAGE | NIF_TIP); lstrcpyW(d.szTip, L"late");
     CHECK(!Shell_NotifyIconW(NIM_ADD, &d));                                   /* no watcher yet */
+    if (go) {
+        HANDLE f = CreateFileW(go, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);  /* the watcher may come now */
+        CHECK(f != INVALID_HANDLE_VALUE);
+        CloseHandle(f);
+    }
     DWORD end = GetTickCount() + 8000;
     while (!taskbar_seen && (LONG)(end - GetTickCount()) > 0) pump(20);
     CHECK(taskbar_seen == 1);
@@ -220,7 +226,13 @@ static void test_late(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "nobus")) { test_nobus(); printf(fails ? "TRAYICON NOBUS FAILED (%d)\n" : "TRAYICON NOBUS OK\n", fails); return fails != 0; }
-    if (argc > 1 && !strcmp(argv[1], "late")) { test_late(); printf(fails ? "TRAYICON LATE FAILED (%d)\n" : "TRAYICON LATE OK\n", fails); return fails != 0; }
+    if (argc > 1 && !strcmp(argv[1], "late")) {
+        WCHAR go[MAX_PATH];
+        if (argc > 2) MultiByteToWideChar(CP_ACP, 0, argv[2], -1, go, MAX_PATH);
+        test_late(argc > 2 ? go : NULL);
+        printf(fails ? "TRAYICON LATE FAILED (%d)\n" : "TRAYICON LATE OK\n", fails);
+        return fails != 0;
+    }
     test_tray();
     printf(fails ? "TRAYICON FAILED (%d)\n" : "TRAYICON OK\n", fails);
     return fails != 0;
