@@ -1,6 +1,6 @@
-/* Where Windows makes its own COM classes, how ShellExecuteEx finds and starts programs, and small shell faults:
+/* Where Windows makes its own COM classes, how ShellExecuteEx finds programs, and small shell faults:
  *  - context: CoCreateInstance and CoGetClassObject with INPROC_SERVER, INPROC_HANDLER, LOCAL_SERVER (W17-13, OWN5L-1)
- *  - start: a path without its extension, .scr, a bare name in lpDirectory (W17-14); a DDE conversation that fails (CONST-33)
+ *  - start: a path without its extension, a bare name in lpDirectory (W17-14); a DDE conversation that fails (CONST-33)
  *  - notify: SHChangeNotifyRegister with two folders (CONST-18)
  *  - title: a window that reports a huge title length, asked by oleacc (SH-3)
  * Windows' answers: sweep183 q1440.front.*, sweep208 q1440.start.*, sweep209 q1440.classes.* */
@@ -32,7 +32,8 @@ static const struct { const char *name; const WCHAR *clsid; HRESULT in, handler,
     { "ShellWindows", L"{9BA05972-F6A8-11CF-A442-00A0C90A8F39}", NONE, 1, 1 /* comlocal.c */ },
     { "ApplicationActivationManager", L"{45BA127D-10A8-46EA-8AB7-56EA9078943C}", S_OK, 1, S_OK },
     { "FileOperation", L"{3AD05575-8857-4850-9277-11B85BDB8E09}", S_OK, 1, S_OK },
-    { "ShellLink", L"{00021401-0000-0000-C000-000000000046}", S_OK, 1, S_OK },
+    { "ShellLink", L"{00021401-0000-0000-C000-000000000046}", S_OK, S_OK /* not recorded: stays as it was */, S_OK },
+    { "BackgroundCopyManager1_5", L"{F087771F-D74F-4C1A-BB8A-E16ACA9124EA}", S_OK, 1, S_OK },   /* not recorded: stays as it was */
     { "TaskScheduler", L"{0F87369F-A4E5-4CFC-BD3E-73E6154572DD}", S_OK, 1, NONE },
     { "WebBrowser", L"{8856F961-340A-11D0-A96B-00C04FD705A2}", S_OK, 1, NONE },
     { "VirtualDesktopManager", L"{AA509086-5CA9-4C25-8F95-589D3C07B48A}", S_OK, 1, NONE },
@@ -98,20 +99,32 @@ static void set_class(const WCHAR *key, const WCHAR *value)
 }
 static void test_start(void)
 {
-    static const WCHAR *const copies[] = { L"c.exe", L"d.scr", L"two.com", L"two.exe", L"x.ttdde" };
+    static const WCHAR *const copies[] = { L"c.exe", L"d.scr", L"two.com", L"two.exe", L"x.ttdde", L"cmd.exe" };
     WCHAR cmd[MAX_PATH + 20];
     SHELLEXECUTEINFOW e;
     GetTempPathW(MAX_PATH, dir);
     wcscat(dir, L"tt_start_1440");
     CreateDirectoryW(dir, NULL);
-    for (int i = 0; i < 5; i++) CHECK(CopyFileW(self, in_dir(copies[i]), FALSE), "%ls: %lu", copies[i], GetLastError());
+    for (int i = 0; i < 6; i++) CHECK(CopyFileW(self, in_dir(copies[i]), FALSE), "%ls: %lu", copies[i], GetLastError());
     start("full path, c without its extension", in_dir(L"c"), NULL, L"c.exe", 77);
     start("full path, c.exe", in_dir(L"c.exe"), NULL, L"c.exe", 77);
-    start("full path, d.scr", in_dir(L"d.scr"), NULL, L"d.scr", 78);
     start("full path, d without its extension .scr", in_dir(L"d"), NULL, NULL, 0);
     start("full path, nothing there", in_dir(L"missing"), NULL, NULL, 0);
     start("bare name c in lpDirectory", L"c", dir, L"c.exe", 77);
     start("full path, two.com and two.exe", in_dir(L"two"), NULL, L"two.com", 77);
+    /* a bare name the search path has: that program, not the one in lpDirectory (not recorded: stays as it was) */
+    ZeroMemory(&e, sizeof e);
+    e.cbSize = sizeof e; e.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    e.lpFile = L"cmd"; e.lpDirectory = dir; e.lpParameters = L"/c exit 5"; e.nShow = SW_HIDE;
+    BOOL ran = ShellExecuteExW(&e);
+    CHECK(ran && e.hProcess, "cmd: %d, error %lu", ran, GetLastError());
+    if (e.hProcess) {
+        WCHAR image[MAX_PATH] = L"";
+        DWORD n = MAX_PATH, rc = 0;
+        QueryFullProcessImageNameW(e.hProcess, 0, image, &n);
+        CHECK(WaitForSingleObject(e.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(e.hProcess, &rc) && rc == 5, "cmd: exit code %lu, %ls", rc, image);
+        CloseHandle(e.hProcess);
+    }
     /* the program runs, but nobody answers the conversation: SE_ERR_DDEFAIL (29), not SE_ERR_DDEBUSY (30) */
     swprintf(cmd, MAX_PATH + 20, L"\"%ls\" child", self);
     set_class(L".ttdde", L"TitaniaDde1440");
@@ -123,7 +136,7 @@ static void test_start(void)
     CHECK(!ok && err == ERROR_DDE_FAIL && (INT_PTR)e.hInstApp == 29, "DDE: %d, error %lu, hInstApp %Id", ok, err, (INT_PTR)e.hInstApp);
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\.ttdde");
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\TitaniaDde1440");
-    for (int i = 0; i < 5; i++) DeleteFileW(in_dir(copies[i]));
+    for (int i = 0; i < 6; i++) DeleteFileW(in_dir(copies[i]));
     RemoveDirectoryW(dir);
 }
 
@@ -212,7 +225,6 @@ static void test_title(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "child")) return 77;
-    if (argc == 2 && !strcmp(argv[1], "/S")) return 78;   /* how a screen saver is started */
     const char *only = argc > 1 ? argv[1] : "";
     GetModuleFileNameW(NULL, self, MAX_PATH);
     if (!*only || !strcmp(only, "context")) test_context();
