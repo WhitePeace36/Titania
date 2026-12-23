@@ -127,7 +127,10 @@ static void file_cleanup(tt_object *o)
         tt::Malloc<char> dp(tt_file_path_dup(o));
         if (dp) del_path = dp.get();
         extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
-        if (dp) tt_tx_stage_gone(nullptr, dp, 2, true);   /* however this handle was opened; from here on it is a disposition of the file */
+        if (dp) {   /* however this handle was opened; from here on it is a disposition of the file, which another handle can take back */
+            tt_tx_stage_gone(nullptr, dp, 2, true);
+            tt_tx_stage_gone(nullptr, dp, 1, false);
+        }
     }
     tt_share_close(o);
     o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the name may be a new file's from now on */

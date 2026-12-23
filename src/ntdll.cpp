@@ -1550,7 +1550,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
     }
     extern DWORD tt_share_delete_path(const char *path, bool dir);
     DWORD err = tt_share_delete_path(del_path, is_dir);
-    if (!err && oac.name.empty()) tt_tx_stage_gone(nullptr, del_path, 1, true);   /* the file of the handle in RootDirectory */
+    if (!err && oac.name.empty()) tt_tx_stage_gone(nullptr, del_path, 4, true);   /* the file of the handle in RootDirectory */
     free(up);
     if (!err) return ST_SUCCESS;
     if (is_dir && err == 145 /* ERROR_DIR_NOT_EMPTY */) return ST_SUCCESS;   /* Win11 NtDeleteFile opens DELETE_ON_CLOSE and closes */
@@ -2284,7 +2284,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
         NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
         if (s) { free(ux); return io->Status = s; }
-        tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
+        tt_tx_stage_gone(nullptr, src.c_str(), 4, true);
         tt_file_path_set(o.get(), ux);
         break;
     }
