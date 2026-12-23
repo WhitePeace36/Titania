@@ -1786,8 +1786,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     t->susp_ymm = 0;
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
-        /* (moved out of a wait: the clock runs for it, kuser.cpp) */
-        if (UC_PC(ucv) != old_pc && __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST)) tt_kuser_woke();
+        /* (moved out of a wait: the clock runs for it, kuser.cpp. Bug: not when its mark was cleared already and the clock did not run yet) */
+        if (UC_PC(ucv) != old_pc) { __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST); tt_kuser_woke(); }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
@@ -2327,6 +2327,21 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 52) return masked_calls_test(arg);
     if (op == 56) { struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 }; while (nanosleep(&ts, &ts) && errno == EINTR) { } return 0; }   /* a wait that nobody knows (kuser.cpp) */
     if (op == 55) return host_deep(arg);
+    if (op == 57 || op == 58) {   /* 57, the start of a thread: a wait until the clock is slow, then for up to 5 s the gap between "no wait any more" and tt_kuser_woke. 58: a wait until it is there */
+        static uint32_t gap;
+        if (op == 58 && arg) return tt_kuser_mapped;
+        uint32_t *mark = tt_wait_mark(tt_current());
+        struct timespec nap = { 0, 10000000 }, most = { 3, 0 };   /* (rare looks: the clock slows down for a program that pauses) */
+        __atomic_store_n(mark, 1, __ATOMIC_SEQ_CST);
+        if (op == 57) for (int i = 0; i < 300 && tt_kuser_mapped; i++) nanosleep(&nap, NULL);
+        else futex_op(&gap, FUTEX_WAIT_PRIVATE, 0, &most);
+        __atomic_store_n(mark, 0, __ATOMIC_SEQ_CST);
+        if (op == 58) return __atomic_exchange_n(&gap, 0, __ATOMIC_ACQUIRE) && !tt_kuser_mapped;
+        __atomic_store_n(&gap, 1, __ATOMIC_RELEASE);
+        futex_op(&gap, FUTEX_WAKE_PRIVATE, 1, NULL);
+        for (uint64_t end = tt_monotonic_100ns() + 50000000; tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+        return 0;
+    }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
