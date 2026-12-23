@@ -2720,6 +2720,13 @@ static NTSTATUS_ nt_ioctl_complete_sync(tt_object *o, tt_object *ev, void *apc, 
     else if (port) tt_iocp_post(port, key, ctx, (DWORD)st, info);
     return st;
 }
+/* what the call says of a file system request that completed at once: an overlapped handle's STATUS_BUFFER_OVERFLOW is in
+ * the IOSB, the call returns STATUS_PENDING, with a completion port only (reparse points: sweep111 x64 726, x86 762;
+ * FSCTL_QUERY_ALLOCATED_RANGES: sweep130 fsctl.wave_1274.port.*; sweep126 13-19 for DeviceIoControl) */
+static NTSTATUS_ nt_fsctl_status(tt_object *o, NTSTATUS_ st)
+{
+    return ((ULONG)st >> 30) == 2 && o->u.file.overlapped && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) ? (NTSTATUS_)0x103 : st;
+}
 /* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously. XUSB handles (xusb.cpp) too, but a
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
@@ -2833,10 +2840,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (!acc) acc = o->u.file.access;
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n, acc)) {
-            nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
-            /* an overlapped handle's STATUS_BUFFER_OVERFLOW is in the IOSB, the call says STATUS_PENDING
-             * with a completion port only (sweep111 x64 726, x86 762; sweep126 13-19 for DeviceIoControl) */
-            return ((ULONG)st >> 30) == 2 && o->u.file.overlapped && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) ? (NTSTATUS_)0x103 : (NTSTATUS_)st;
+            return nt_fsctl_status(o.get(), nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n));
         }
     }
     return ST_INVALID_DEVICE_REQUEST;
@@ -2885,7 +2889,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         NTSTATUS fst = 0; ULONG fn = 0;
         DWORD h_acc = tt_handle_access(h);
         if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn, h_acc ? h_acc : o->u.file.access))
-            return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)fst, fn);
+            return nt_fsctl_status(o.get(), nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)fst, fn));
     }
     return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }

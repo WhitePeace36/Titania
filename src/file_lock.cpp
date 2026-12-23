@@ -716,7 +716,7 @@ void tt_flocks_release(tt_object *o)
     fl_wake_now(wake);
     fl_unref(drop);
 }
-/* CancelIo(Ex), the last CloseHandle (iocp.cpp): end matching waiting lock requests (STATUS_CANCELLED); ov is the
+/* CancelIo(Ex), the last CloseHandle (iocp.cpp): end matching waiting lock requests; ov is the
  * OVERLAPPED or NtLockFile's IO_STATUS_BLOCK */
 bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
 {
@@ -828,7 +828,12 @@ static void *lock_waiter(void *arg)
     fl_kwait kw;
     fl_lock();
     for (;;) {
-        if (w->cancelled || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) { fl_wait_end(w->l, kw, w->off, w->len, 1); st = 0xC0000120; /* STATUS_CANCELLED */ break; }
+        if (w->cancelled || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) {
+            fl_wait_end(w->l, kw, w->off, w->len, 1);
+            /* the last CloseHandle: STATUS_RANGE_NOT_LOCKED (sweep120 lastclose.LockFileEx.*; bug: STATUS_CANCELLED) */
+            st = __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0 ? 0xC000007E : 0xC0000120 /* STATUS_CANCELLED */;
+            break;
+        }
         uint32_t sg = 0;
         struct flock busy = {};
         int r = try_lock(w->l, w->o, w->off, w->len, w->excl, w->key, &hint_retries, &sg, &busy);

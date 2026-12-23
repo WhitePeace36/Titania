@@ -479,7 +479,8 @@ static void test_fsctl_overlapped_overflow(void)
                 NTSTATUS st = pNtFsControlFile(hf, ev, NULL, (void *)(ULONG_PTR)0x6101, &io,
                                                FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof query,
                                                out1, sizeof out1);
-                CHECK(st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 &&
+                /* sweep130_win26100_{x64,x86}.tsv fsctl.wave_1274.port.* and the run of this test (line 481: st=0x00000103) */
+                CHECK(st == (NTSTATUS)0x103 && io.Status == (NTSTATUS)0x80000005 &&
                       io.Information == sizeof out1 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
                       "NtFsControlFile(QUERY_ALLOCATED_RANGES) st=0x%08lx info=%lu",
                       (unsigned long)st, (unsigned long)io.Information);
@@ -488,6 +489,16 @@ static void test_fsctl_overlapped_overflow(void)
                 CHECK(!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0xA110 &&
                       pov == (OVERLAPPED *)(ULONG_PTR)0x6101 && bytes == sizeof out1,
                       "NtFsControlFile(QUERY_ALLOCATED_RANGES) GQCS ok=%d err=%lu", gq, GetLastError());
+                /* without a context: the same, and no packet (sweep130 fsctl.wave_1274.port.*) */
+                ResetEvent(ev);
+                memset(&io, 0, sizeof io);
+                st = pNtFsControlFile(hf, ev, NULL, NULL, &io, FSCTL_QUERY_ALLOCATED_RANGES, &query, sizeof query, out1, sizeof out1);
+                CHECK(st == (NTSTATUS)0x103 && io.Status == (NTSTATUS)0x80000005 && io.Information == sizeof out1 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
+                      "NtFsControlFile(QUERY_ALLOCATED_RANGES, no context) st=0x%08lx info=%lu", (unsigned long)st, (unsigned long)io.Information);
+                pov = NULL;
+                SetLastError(0);
+                gq = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0);
+                CHECK(!gq && !pov && GetLastError() == WAIT_TIMEOUT, "a packet without a context ok=%d err=%lu", gq, GetLastError());
             }
             CloseHandle(iocp);
         }

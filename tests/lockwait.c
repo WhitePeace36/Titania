@@ -211,7 +211,7 @@ static void test_abandon(const char *exe)
         if (what == CANCELSYNC) CHECK(CancelSynchronousIo(w.thread), "CancelSynchronousIo");
         if (what == CLOSEHANDLE) { w.h = NULL; if (async) CHECK(CloseHandle(h), "CloseHandle"); else closer = CreateThread(NULL, 0, close_thread, h, 0, NULL); }
         if (what == TERMINATE) CHECK(TerminateThread(w.thread, 5), "TerminateThread");
-        if (what == CLOSEHANDLE && async) CHECK(WaitForSingleObject(w.thread, SOON) == WAIT_OBJECT_0 && w.ov.Internal == 0xC0000120, "CloseHandle: STATUS_CANCELLED %#Ix", w.ov.Internal);
+        if (what == CLOSEHANDLE && async) CHECK(WaitForSingleObject(w.thread, SOON) == WAIT_OBJECT_0 && w.ov.Internal == 0xC000007E, "CloseHandle: STATUS_RANGE_NOT_LOCKED (sweep120_win26100_{x64,x86}.tsv 26-29) %#Ix", w.ov.Internal);
         else if (closer) Sleep(20);
         else if (what == TERMINATE) CHECK(WaitForSingleObject(w.thread, SOON) == WAIT_OBJECT_0, "TerminateThread");
         else CHECK(!ended(&w) && w.err == ERROR_OPERATION_ABORTED, "%s (async %d, local %d): ERROR_OPERATION_ABORTED %lu", names[what], async, local, w.err);

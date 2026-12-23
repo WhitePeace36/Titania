@@ -1250,6 +1250,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             o->u.file.access = rights;
             o->u.file.link = TT_FILE_LINK;
             o->u.file.is_dir = as_dir;
+            o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: no completion port took it) */
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
             HANDLE h = tt_handle_alloc_access(o, granted);
@@ -1271,6 +1272,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         tt_object *o = file_obj(fd, up);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         o->u.file.is_dir = true;
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.access = rights;
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
             tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE;

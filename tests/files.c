@@ -438,13 +438,13 @@ static int test_lock_ranges(void)
     RCHECK(UnlockFile(a, 900, 0, 10, 0));
     RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 3000) && key == 55 && qo == &po);
     RCHECK(UnlockFile(ovh, 900, 0, 10, 0));
-    /* closing the handle ends a waiting lock with STATUS_CANCELLED */
+    /* closing the handle ends a waiting lock with STATUS_RANGE_NOT_LOCKED (sweep120_win26100_{x64,x86}.tsv 26-29, lastclose.LockFileEx.*) */
     RCHECK(LockFile(a, 900, 0, 10, 0));
     ResetEvent(po.hEvent);
     RCHECK(!LockFileEx(ovh, LOCKFILE_EXCLUSIVE_LOCK, 0, 10, 0, &po) && GetLastError() == ERROR_IO_PENDING);
     CloseHandle(ovh);
-    RCHECK(WaitForSingleObject(po.hEvent, 3000) == WAIT_OBJECT_0 && po.Internal == 0xC0000120);
-    RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 3000) == FALSE && qo == &po && GetLastError() == ERROR_OPERATION_ABORTED);
+    RCHECK(WaitForSingleObject(po.hEvent, 3000) == WAIT_OBJECT_0 && po.Internal == 0xC000007E);
+    RCHECK(GetQueuedCompletionStatus(port, &qn, &key, &qo, 3000) == FALSE && qo == &po && GetLastError() == ERROR_NOT_LOCKED);
     RCHECK(UnlockFile(a, 900, 0, 10, 0));
     CloseHandle(port); CloseHandle(po.hEvent);
     /* invalid handles */
@@ -1049,6 +1049,23 @@ static int test_file_ids(void)
     f = open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
     RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && (bi2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
     CloseHandle(f);
+    /* FILE_FLAG_OVERLAPPED counts for a folder and a link too: a completion port takes the handle (bug: ERROR_INVALID_PARAMETER) */
+    LONGLONG lid = 0;
+    RCHECK(CreateSymbolicLinkW(L"fid_lnk", L"fid_a.bin", 2 /* ALLOW_UNPRIVILEGED_CREATE */));
+    HANDLE l = CreateFileW(L"fid_lnk", 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RCHECK(l != INVALID_HANDLE_VALUE && GetFileInformationByHandle(l, &bi2) && (bi2.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT));
+    lid = (LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow;
+    CloseHandle(l);
+    for (int i = 0; i < 4; i++) {
+        f = open_by_id(dir, FileIdType, i & 1 ? &lid : &did, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | (i & 2 ? FILE_FLAG_OVERLAPPED : 0));
+        RCHECK(f != INVALID_HANDLE_VALUE);
+        SetLastError(0);
+        HANDLE cp = CreateIoCompletionPort(f, NULL, 1, 0);
+        RCHECK(i & 2 ? cp != NULL : !cp && GetLastError() == ERROR_INVALID_PARAMETER);
+        if (cp) CloseHandle(cp);
+        CloseHandle(f);
+    }
+    RCHECK(DeleteFileW(L"fid_lnk"));
     /* the share modes of the other opens apply */
     HANDLE x = CreateFileW(L"fid_d\\fid_b.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     SetLastError(0);
