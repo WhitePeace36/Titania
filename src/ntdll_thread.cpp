@@ -713,14 +713,14 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     }
     return ST_NO_MORE_ENTRIES;
 }
+BOOL tt_thread_terminate(HANDLE h, DWORD code);   /* process_thread.cpp: TerminateThread without its check for threads of a pool */
 static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 {
     if (!h || h == (HANDLE)(LONG_PTR)-2) { API(et, "kernel32", ExitThread, void (WINAPI *ExitThread_t)(DWORD)); et((DWORD)code); }
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
-    API(tt_, "kernel32", TerminateThread, BOOL (WINAPI *TerminateThread_t)(HANDLE, DWORD));
     KeepLastError keep;
-    return tt_(h, (DWORD)code) ? ST_SUCCESS : last_status();
+    return tt_thread_terminate(h, (DWORD)code) ? ST_SUCCESS : last_status();
 }
 /* TITANIA_DEBUG=2: which parts of the context a program asks for or sets (ctx: probed) */
 static TT_TRACE_NI void trace_context_flags(const char *fn, HANDLE h, const void *ctx)

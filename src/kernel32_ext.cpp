@@ -3979,7 +3979,7 @@ enum : DWORD { MUI_RESET_FILTERS = 0x1, MUI_LANGUAGE_ID = 0x4, MUI_LANGUAGE_NAME
                MUI_COMPLEX_SCRIPT_FILTER = 0x200, MUI_MACHINE_LANGUAGE_SETTINGS = 0x400 };
 /* a thread's preferred UI languages (SetThreadPreferredUILanguages): up to five LANGIDs */
 static thread_local WORD thread_langs[5];
-static thread_local int thread_nlangs;
+__thread int tt_thread_nlangs;   /* also threadpool.cpp */
 /* the list as MULTI_SZ of names or 4-digit LANGIDs. NTSTATUS-style: 0, STATUS_INVALID_PARAMETER or
  * STATUS_BUFFER_TOO_SMALL (*size set to what is needed) */
 static NTSTATUS ui_languages(DWORD flags, DWORD valid, ULONG *num, WCHAR *buf, ULONG *size, const WORD *langs, int n)
@@ -4010,8 +4010,8 @@ static const DWORD THREAD_FLAGS = MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MERG
 static NTSTATUS thread_languages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
 {
     WORD ui = ui_langid();
-    if (f & MUI_THREAD_LANGUAGES) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, thread_nlangs);
-    if (thread_nlangs) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, thread_nlangs);
+    if (f & MUI_THREAD_LANGUAGES) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, tt_thread_nlangs);
+    if (tt_thread_nlangs) return ui_languages(f, THREAD_FLAGS, num, buf, size, thread_langs, tt_thread_nlangs);
     WORD l = tt_GetThreadUILanguage();
     return ui_languages(f, THREAD_FLAGS, num, buf, size, l ? &l : &ui, 1);
 }
@@ -4058,7 +4058,7 @@ static DWORD set_thread_langs(DWORD f, const WCHAR *list, ULONG *num)   /* 0 or 
         copy.push_back(ch);
         if (!ch && (pos == 0 || !copy[pos - 1])) break;
     }
-    if (!list || !copy[0]) { thread_nlangs = 0; thread_ui_lang = 0; return 0; }
+    if (!list || !copy[0]) { tt_thread_nlangs = 0; thread_ui_lang = 0; return 0; }
     WORD langs[5]; int n = 0;
     for (const WCHAR *p = copy.data(); *p && n < 5; ) {
         size_t len = 0; while (p[len]) len++;
@@ -4077,7 +4077,7 @@ static DWORD set_thread_langs(DWORD f, const WCHAR *list, ULONG *num)   /* 0 or 
         p += len + 1;
     }
     if (!n) return 31 /* ERROR_GEN_FAILURE */;
-    memcpy(thread_langs, langs, sizeof langs); thread_nlangs = n;
+    memcpy(thread_langs, langs, sizeof langs); tt_thread_nlangs = n;
     thread_ui_lang = langs[0];
     if (num) *num = (ULONG)n;
     return 0;
@@ -4101,7 +4101,7 @@ static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **sn
     if (snap && !tt_mem_writable(snap, sizeof *snap)) return ERROR_INVALID_PARAMETER;
     if (num && !tt_mem_writable(num, sizeof *num)) return ERROR_INVALID_PARAMETER;
     if (snap) *snap = nullptr;
-    ui_lang_snapshot s{ thread_ui_lang, thread_nlangs, {} };
+    ui_lang_snapshot s{ thread_ui_lang, tt_thread_nlangs, {} };
     memcpy(s.langs, thread_langs, sizeof s.langs);
     if (DWORD e = set_thread_langs(f, list, num)) return e;
     if (!snap) return 0;
@@ -4113,7 +4113,7 @@ static DWORD set_thread_langs2(DWORD f, const WCHAR *list, ULONG *num, void **sn
     }
     pthread_mutex_unlock(&ui_snap_lock);
     if (!key) {   /* no room: undo the change, as if it never happened */
-        thread_ui_lang = s.ui; thread_nlangs = s.n; memcpy(thread_langs, s.langs, sizeof thread_langs);
+        thread_ui_lang = s.ui; tt_thread_nlangs = s.n; memcpy(thread_langs, s.langs, sizeof thread_langs);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     *snap = (void *)key;
@@ -4129,7 +4129,7 @@ static void restore_thread_langs(void *snap)
     pthread_mutex_unlock(&ui_snap_lock);
     if (!found) return;
     thread_ui_lang = s.ui;
-    thread_nlangs = s.n;
+    tt_thread_nlangs = s.n;
     memcpy(thread_langs, s.langs, sizeof thread_langs);
 }
 static WINAPI BOOL tt_SetThreadPreferredUILanguages2(DWORD f, const WCHAR *list, ULONG *num, void **snap)

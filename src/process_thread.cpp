@@ -1408,7 +1408,7 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
  * mutexes are abandoned, no DLL detach runs and its stack is not freed (as on Windows). The process
  * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
 static void terminate_thread(tt_thread *t, DWORD code);
-static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
+BOOL tt_thread_terminate(HANDLE h, DWORD code)   /* NtTerminateThread (ntdll_thread.cpp) */
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
@@ -1423,6 +1423,24 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     terminate_thread(t, code);
     drop_live(t, code);
     return TRUE;
+}
+extern bool tt_tp_owns_thread(const tt_thread *t);   /* threadpool.cpp */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+/* ntdll!TpCheckTerminateWorker: Windows raises STATUS_INVALID_THREAD in the caller that ends a thread of a pool (NULL: its own),
+ * the handle as parameter (sweep197, 198, 201; bug: the thread ended, waits for its callbacks hung, a pool of one was dead) */
+void tt_tp_check_terminate(HANDLE h)
+{
+    {
+        tt::Ref ref; tt_thread *t = h ? thread_from_handle(h, ref) : tt_current();
+        if (!t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !tt_tp_owns_thread(t)) return;
+    }
+    ULONG_PTR arg = (ULONG_PTR)h;
+    tt_RaiseException(0xC000071C, 0, 1, &arg);
+}
+static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
+{
+    if (h) tt_tp_check_terminate(h);   /* (NULL is no thread: FALSE, error 6) */
+    return tt_thread_terminate(h, code);
 }
 extern void tt_xusb_thread_gone(uint64_t);
 void tt_process::thread_teardown_subsys(tt_thread *t)

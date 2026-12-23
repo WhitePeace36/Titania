@@ -10117,3 +10117,6 @@ src/msxml_http.cpp                           ^test_name_server_1440\b
 src/cryptnet.cpp                             ^test_name_server_1440\b
 tests/name_server.sh                         ^test_name_server_1440\b
 tests/test_name_server_1440.c                ^test_name_server_1440\b
+src/threadpool.cpp             ^test_pool_1440\b
+tests/test_pool_1440.c         ^test_pool_1440\b
+src/process_thread.cpp         ^test_pool_1440\b
