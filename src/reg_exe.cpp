@@ -346,22 +346,6 @@ int reg_add(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- delete */
 
-/* p\name with everything in it, but what cannot be listed stays, and with it the keys above it and their values (Win11 26100).
- * false: something is left; any: something was deleted */
-bool delete_tree(HANDLE p, const ws &name, DWORD sam, bool &any)
-{
-    HANDLE k;
-    if (LONG r = RegOpenKeyExW_()(p, W(name), 0, K_READ | sam, &k)) return tt_reg_gone(r);
-    std::vector<ws> subs;
-    bool ok = !tt_reg_list_keys(k, subs);
-    for (const ws &s : subs) ok &= delete_tree(k, s, sam, any);
-    RegCloseKey_()(k);
-    if (!ok) return false;
-    LONG r = RegDeleteTreeW_()(p, W(name));
-    any |= !r;
-    return !r || tt_reg_gone(r);
-}
-
 int reg_delete(const std::vector<ws> &a)
 {
     if (a.size() < 3) return syntax();
@@ -389,10 +373,11 @@ int reg_delete(const std::vector<ws> &a)
         size_t bs = key.rest.find_last_of(u'\\');
         HANDLE p = key.root;
         if (bs != ws::npos && RegOpenKeyExW_()(key.root, W(key.rest.substr(0, bs)), 0, K_ALL | sam, &p)) return not_found();
-        bool any = false, ok = delete_tree(p, bs == ws::npos ? key.rest : key.rest.substr(bs + 1), sam, any);
+        bool some;
+        LONG r = tt_reg_delete_listable(p, bs == ws::npos ? key.rest.c_str() : key.rest.c_str() + bs + 1, &some);
         if (p != key.root) RegCloseKey_()(p);
-        if (!ok && any) { err(u"ERROR: Delete request is partially completed.\n"); return 1; }
-        return ok ? done() : denied();
+        if (r && some) { err(u"ERROR: Delete request is partially completed.\n"); return 1; }
+        return !r || tt_reg_gone(r) ? done() : denied();
     }
     if (va) {
         if (!force && !ask(u"Delete all values under the registry key " + key.display() + u" (Yes/No)?")) rc = -1;
@@ -413,7 +398,8 @@ int reg_delete(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- copy, import, export */
 
-bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any)
+/* false: why says which error */
+bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why)
 {
     std::vector<tt_reg_item> vs;
     std::vector<ws> subs;
@@ -428,11 +414,13 @@ bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool 
     for (const ws &s : subs) {
         HANDLE c, dst;
         if (LONG r = RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) {
-            if (tt_reg_gone(r)) continue;
-            return false;   /* the copy ends here (Win11 26100) */
+            /* deleted just now; or a link that leads to no key */
+            if (tt_reg_gone(r)) { if (RegOpenKeyExW_()(from, W(s), 8 /* REG_OPTION_OPEN_LINK */, K_READ | sam, &c)) continue; RegCloseKey_()(c); }
+            why = r;
+            return false;   /* the copy ends here (Win11 26100, q1440.regdel.reg_copy.*) */
         }
         if (RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) { ok = false; RegCloseKey_()(c); continue; }
-        bool all = copy_key(c, dst, true, force, sam, canceled_any);
+        bool all = copy_key(c, dst, true, force, sam, canceled_any, why);
         RegCloseKey_()(dst); RegCloseKey_()(c);
         if (!all) return false;
     }
@@ -462,10 +450,10 @@ int reg_copy(const std::vector<ws> &a)
     if (LONG r = RegOpenKeyExW_()(src.root, W(src.rest), 0, K_READ | sam, &from)) return not_opened(r);
     if (RegCreateKeyExW_()(dst.root, W(dst.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &to, nullptr)) { RegCloseKey_()(from); err(u"ERROR: Access is denied.\n"); return 1; }
     bool cancel = false;
-    bool ok = copy_key(from, to, recurse, force, sam, cancel);
+    LONG why = 5;
+    bool ok = copy_key(from, to, recurse, force, sam, cancel, why);
     RegCloseKey_()(to); RegCloseKey_()(from);
-    if (!ok) { err(u"ERROR: Access is denied.\n"); return 1; }
-    return done();
+    return ok ? done() : not_opened(why);
 }
 
 int reg_import_cmd(const std::vector<ws> &a)

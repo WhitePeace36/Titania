@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <set>
 #include <map>
 #include <memory>
 #include <optional>
@@ -3390,7 +3391,7 @@ const int NATIVE_VIEW = 64;
  *   (by any process) is found on the next call, as on Windows: key_births says when to look.
  * - A new key goes to the hive where the deepest existing part of its path is, HKLM on a tie
  *   (kernelbase's best ancestor); an unelevated process is denied HKLM there, as on Windows (access checks).
- * - Delete removes the user's key first, then (a second delete) the machine's.
+ * - Delete removes the user's key or value first, then (a second delete) the machine's; RegDeleteTree both of every subkey.
  * - With HKCR overridden (RegOverridePredefKey) the override is a plain key. */
 struct Cr { bool on = false; Key *user = nullptr, *mach = nullptr; };
 
@@ -4067,7 +4068,9 @@ bool sam_root(Key *p, const char16_t *sub)
 {
     while (sub && *sub == u'\\') sub++;
     if (!sub || !*sub) return p && p->parent == &reg.machine && comp_is({ p->name.data(), p->name.size() }, "SAM");
-    return p == &reg.machine && comp_is({ sub, std::char_traits<char16_t>::length(sub) }, "SAM");
+    size_t n = std::char_traits<char16_t>::length(sub);
+    while (sub[n - 1] == u'\\') n--;
+    return p == &reg.machine && comp_is({ sub, n }, "SAM");
 }
 /* the HKLM root's closed subkeys (SECURITY, SAM) in a tree going into or out of HKLM as a whole: left out */
 bool closed_child(const Key *root, const Key *c) { return root == &reg.machine && !test_hooks() && in_security(const_cast<Key *>(c), nullptr); }
@@ -5197,9 +5200,58 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     return copy_out(d, v.type, type, data, dlen, ansi);
 }
 
+LONG refused(Key *k);
+void undo_from_files(Key *k);
 LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill = nullptr);
-/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide */
-LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
+/* the walk of RegDeleteTree, reg delete and SHDeleteKey opens each key below for this. A link is not entered, on purpose: Windows
+ * goes through it and destroys what it leads to, also outside the tree (and with a loop never ends: Win11 26100,
+ * q1440.regdel.*.link_*); here the link goes and its target stays, as no program can depend on the loss */
+const DWORD WALK_ = DELETE_ | KEY_ENUM | KEY_QUERY;
+bool stays(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || need_key(k, k->link ? DELETE_ : WALK_); }
+/* nothing below k (neither HKLM nor HKEY_USERS) refuses */
+bool free_below(Key *k)
+{
+    if (k->link || !app_checks()) return true;
+    bool plain = false;   /* subkeys without a descriptor of their own all have the same rights (but AppDataLow): checked once */
+    for (auto &c : k->children) {
+        const bool own = !c.second->sd.empty() || c.second->link || c.first == u"appdatalow";
+        if ((own || !plain) && stays(c.second)) return false;
+        plain |= !own;
+        if (!c.second->children.empty() && !free_below(c.second)) return false;
+    }
+    return true;
+}
+/* deletes the subkeys of k and, for a key of HKEY_CLASSES_ROOT in both parts (k is the user's), of mach, in the order of the
+ * merged view. A key that refuses stays, with the keys above it and their values. again (RegDeleteTree): lists anew after every
+ * delete, so a subkey in both parts goes in both, and ends at the first that refuses; else every name is deleted once: the
+ * user's key, and the machine's under it is only emptied. some: a key was deleted (Win11 26100, q1440.hkcr.*, *.refused_subkey) */
+LONG delete_below(Key *k, Key *mach, bool again, bool *some)
+{
+    std::set<u16> names;
+    for (Key *p : { k, mach }) if (p) for (auto &c : p->children) names.insert(c.first);
+    auto get = [](Key *p, const u16 &n) -> Key * { if (!p) return nullptr; auto it = p->children.find(n); return it == p->children.end() ? nullptr : it->second; };
+    LONG err = 0;
+    bool gone[2] = {};
+    for (const u16 &n : names) {
+        for (;;) {
+            Key *u = get(k, n), *m = get(mach, n), *c = u ? u : m;
+            if (stays(c)) err = ERROR_ACCESS_DENIED;
+            else if (!c->link && ((u && m) || !free_below(c)) && delete_below(c, u && m && !m->link ? m : nullptr, again, some)) err = ERROR_ACCESS_DENIED;
+            else {
+                Key *from = u ? k : mach;
+                record(OP_DELKEY, c); from->children.erase(n); free_tree(c);
+                gone[!u] = *some = true;
+                if (again && u && m) continue;
+            }
+            break;
+        }
+        if (err && again) break;
+    }
+    for (int i = 0; i < 2; i++) if (gone[i]) { touch(i ? mach : k); notify(i ? mach : k, NOTIFY_NAME); }
+    return err;
+}
+/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some: tt_reg_delete_listable */
+LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr)
 {
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     RegLock l;
@@ -5210,7 +5262,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     if (!p) return no_key();
     if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     /* HKCR: the user's key if there is one, else the machine's */
-    std::optional<Txn> t;
+    std::optional<Txn> tm, t;
+    if (tree && cr.on) { tm.emplace(0); cr_recheck(cr, 0); }   /* both parts change */
     Key *k;
     if (LONG r = locked_sub(p, cr, open_view(sam, view), sub, t, &k)) return r;
     /* the key deleted needs DELETE (RegDeleteTree: and enumerating it); RegDeleteTree(h, NULL) empties h */
@@ -5218,14 +5271,34 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
     if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
-    if (tree && !(sub && *sub)) return clear_key(k, *t);   /* RegDeleteTree(h, NULL): delete contents, keep key */
+    const bool named = sub && *sub;
+    if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
+    if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
+    Txn &w = t ? *t : *tm;
+    if (tree && (k->parent || some)) {
+        Key *m = cr.on && k->hive == 1 && k != classes_of(1) ? counterpart(k, 0) : nullptr;
+        bool any = false;
+        if (m || (some && !named) || !free_below(k)) {
+            /* the walk is saved before anything else changes: what is undone after it knows only its own keys */
+            if (LONG e = refused(k)) return e;
+            if (m) if (LONG e = refused(m)) return e;
+            LONG r = delete_below(k, m, !some, some ? some : &any), e = w.commit();
+            if (e) undo_from_files(k);
+            if (m) if (LONG f = tm->commit()) { undo_from_files(m); if (!e) e = f; }
+            if (e) { if (some) *some = false; return e; }   /* (k and m may be other keys now) */
+            if (r) return r;
+        }
+        if (some && !named) return ERROR_SUCCESS;
+        if (m && !named && !m->values.empty()) { if (LONG r = need_key(m, KEY_SET)) return r; if (LONG r = clear_key(m, *tm)) return r; }
+    }
+    if (tree && !named) return clear_key(k, w);   /* RegDeleteTree(h, NULL): delete contents, keep key */
     if (!k->parent || is_builtin_user_hive(k)) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     uint64_t was = parent->write_time;
     record(OP_DELKEY, k);
     u16 name = lower(k->name);
     auto node = parent->children.take(name);
-    if (LONG e = t->commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
+    if (LONG e = w.commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
     free_tree(k);
     touch(parent);
     notify(parent, NOTIFY_NAME);
@@ -5234,16 +5307,22 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
+LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, bool *some) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, 0, some); }
 namespace {
 
 /* ------------------------------------------------------------------ whole trees */
 
-/* a private copy of a subtree */
-Key *clone(const Key *src)
+/* a private copy of a subtree. stop (RegCopyTree): it ends at the first link or subkey that refuses, and that is the answer of
+ * the call, with what came before it copied (Win11 26100, q1440.regdel.RegCopyTreeW.*) */
+Key *clone(const Key *src, LONG *stop = nullptr)
 {
     Key *k = new Key;
     k->name = src->name; k->cls = src->cls; k->link = src->link; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
-    for (auto &c : src->children) { Key *d = clone(c.second); d->parent = k; k->children.set(c.first, d); }
+    for (auto &c : src->children) {
+        if (stop && !*stop) *stop = c.second->link ? ERROR_INVALID_PARAMETER : need_key(c.second, KEY_QUERY | KEY_ENUM);
+        if (stop && *stop) break;
+        Key *d = clone(c.second, stop); d->parent = k; k->children.set(c.first, d);
+    }
     return k;
 }
 void destroy(Key *k) { destroy_children(k); delete k; }
@@ -5594,7 +5673,8 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     for (Key *a = d->parent; a; a = a->parent)
         if (a == s) return ERROR_INVALID_PARAMETER;   /* strict descendant cycle (Win26100: self returns ERROR_SUCCESS) */
     if (!s->cls.empty()) return ERROR_INVALID_PARAMETER;   /* Win11 26100 refuses a source key with a class, copying nothing */
-    Key *copy = clone(s);
+    LONG stop = 0;
+    Key *copy = clone(s, s == &reg.machine ? nullptr : &stop);   /* (HKLM: without its closed subkeys) */
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     bool ok = true;
     LONG e = ERROR_SUCCESS;
@@ -5607,7 +5687,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     }
     destroy(copy);
     if (e) return e;
-    return d->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
+    return d->deleted ? ERROR_KEY_DELETED : !ok ? ERROR_FILENAME_EXCED_RANGE : stop;
 }
 
 LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
@@ -6912,18 +6992,23 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     Str sn(n); TT_REG_CALL_ARGS(sn.ok);
     RegLock l;
-    Key *key = key_of(k, nullptr, nullptr, false, KEY_SET); if (!key) return no_key();
+    Cr cr;
+    Key *key = key_of(k, nullptr, &cr, false, KEY_SET); if (!key) return no_key();
     if (LONG e = need(k, key, KEY_SET)) return e;
+    std::optional<Txn> tm;
+    if (cr.on && key->hive == 1) { tm.emplace(0); cr_recheck(cr, 0); }
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
     Value gone; gone.name = sn.s ? name_of(sn.s) : u16();
-    u16 ln = lower(gone.name);
+    const u16 ln = lower(gone.name);
+    /* HKEY_CLASSES_ROOT: the machine's value when the user has none of that name (Win11 26100, q1440.hkcr.*_m0.both) */
+    if (tm && cr.mach && !key->values.count(ln) && cr.mach->values.count(ln)) { key = cr.mach; if (LONG e = need_key(key, KEY_SET)) return e; }
     std::optional<Value> old = key->values.take(ln);
     if (!old) return ERROR_FILE_NOT_FOUND;
     uint64_t was = key->write_time;
     record(OP_DELVAL, key, &gone);
     touch(key);
-    if (LONG e = t.commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
+    if (LONG e = (key->hive == 0 && tm ? *tm : t).commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
     notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return tt_RegDeleteValueW(k, (LPCWSTR)sn.s); }

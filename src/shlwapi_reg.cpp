@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/reg_list.h"
 #include <vector>
 
 using namespace shl;
@@ -132,29 +133,17 @@ LONG get_value(HANDLE k, const WCHAR *sub, const WCHAR *name, DWORD *type, void 
     if (r) return r;
     return ansi ? query_value_a(key.h, name, type, data, len) : query_value(key.h, name, type, data, len);
 }
-LONG delete_subkeys(HANDLE k)
-{
-    WCHAR name[256];
-    for (;;) {
-        DWORD n = 256;
-        LONG r = reg_enum_key(k, 0, name, &n);
-        if (r == 259 /* ERROR_NO_MORE_ITEMS */) return ERROR_SUCCESS;
-        if (r) return r;
-        Key sub;
-        if ((r = reg_open(k, name, KEY_ALL_, &sub.h))) return r;
-        if ((r = delete_subkeys(sub.h))) return r;
-        if ((r = ADV(RegDeleteKeyW, LONG, HANDLE, const WCHAR *)(k, name))) return r;
-    }
-}
 /* SHDeleteKey: the subkey with everything below it (no subkey: everything below k) */
 LONG delete_key(HANDLE k, const WCHAR *sub)
 {
     Key key;
     LONG r = reg_open(k, sub, KEY_ALL_, &key.h);
     if (r) return r;
-    if ((r = delete_subkeys(key.h))) return r;
+    bool some;
+    r = tt_reg_delete_listable(key.h, nullptr, &some);
     reg_close(key.h); key.h = nullptr;
-    return sub && *sub ? ADV(RegDeleteKeyW, LONG, HANDLE, const WCHAR *)(k, sub) : ERROR_SUCCESS;
+    /* tried also when a subkey stayed: its answer is the result (Win11 26100, q1440.hkcr.SHDeleteKeyW.*) */
+    return sub && *sub ? ADV(RegDeleteKeyW, LONG, HANDLE, const WCHAR *)(k, sub) : r;
 }
 LONG delete_empty_key(HANDLE k, const WCHAR *sub, bool orphan)
 {

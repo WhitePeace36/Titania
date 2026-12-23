@@ -11,5 +11,11 @@
 struct tt_reg_item { std::u16string name; DWORD type; std::vector<uint8_t> data; };
 LONG tt_reg_list_keys(HANDLE key, std::vector<std::u16string> &names);
 LONG tt_reg_list_values(HANDLE key, std::vector<tt_reg_item> &items);
+/* one value, type and data of the same moment (two calls, for the size and for the data, fail when it grows in between) */
+LONG tt_reg_nt_query_value(HANDLE key, const std::u16string &name, DWORD *type, std::vector<uint8_t> *data, std::u16string *stored_name);
+/* as reg.exe and SHDeleteKey delete (Win11 26100): a subkey that refuses stays, and with it the keys above it and their values:
+ * ERROR_ACCESS_DENIED, some: other keys were deleted. Of HKEY_CLASSES_ROOT the user's key goes when there is one, else the
+ * machine's, at every level. A link is deleted, never followed. No sub: the subkeys of key, not its values */
+LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, bool *some);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
 inline bool tt_reg_gone(LONG err) { return err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */; }
