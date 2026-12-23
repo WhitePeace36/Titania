@@ -2256,7 +2256,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
             case 'T': {
                 tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
                 timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry);
-                if (cancel) { owner_drop(o); cancel_queued(o); }
+                owner_drop(o); cancel_queued(o);   /* also without cancel (sweep212 tpgroup.timer.queued_behind_another) */
                 break;
             }
             case 'I':
@@ -2274,7 +2274,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         /* Pass 2: wait for running callbacks, close/reap each member, invoke cancel callbacks */
         for (const batch_item &bi : batch) {
             bool closed_by_group = close_claimed(bi.o, bi.claim);
-            if (cancel && bi.cancel_cb && closed_by_group)
+            if (bi.cancel_cb && closed_by_group)   /* also without cancel (sweep212 tpgroup.*; bug: the contexts leaked) */
                 ((void (WINAPI *)(void *, void *))bi.cancel_cb)(bi.obj_ctx, ctx);
         }
         if (retry) tp_spin_backoff(retry_spins);
