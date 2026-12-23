@@ -614,6 +614,92 @@ static void test_fsctl_overlapped_overflow(void)
     CloseHandle(ev);
 }
 
+/* DeviceIoControl that fails: the OVERLAPPED says pending for good, its count and the byte count stay, its event is reset.
+ * Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv, q1440.fsctl.* rows as given (GENERIC_READ handles) */
+static void test_ioctl_errors(void)
+{
+    static LONGLONG range[2] = { 0, 0x400000 };
+    static const struct { const char *name; DWORD code; BOOL in; DWORD out, err; } c[] = {
+        { "GET_REPARSE_POINT.no_link 341-346", FSCTL_GET_REPARSE_POINT, FALSE, 4096, ERROR_NOT_A_REPARSE_POINT },
+        { "QUERY_ALLOCATED_RANGES.room_for_0 359-364", FSCTL_QUERY_ALLOCATED_RANGES, TRUE, 8, ERROR_INSUFFICIENT_BUFFER },
+        { "QUERY_ALLOCATED_RANGES.no_buffer 365-370", FSCTL_QUERY_ALLOCATED_RANGES, TRUE, 0, ERROR_INSUFFICIENT_BUFFER },
+        { "QUERY_ALLOCATED_RANGES.no_input 371-376", FSCTL_QUERY_ALLOCATED_RANGES, FALSE, 4096, ERROR_INVALID_PARAMETER },
+        { "GET_DRIVE_LAYOUT_EX.on_a_file 449-454", 0x00070050, FALSE, 4096, ERROR_INVALID_PARAMETER },
+        { "unknown_code.on_a_file 455-460", 0x0009FFFC, FALSE, 64, ERROR_ACCESS_DENIED },   /* asks for write access: its event stays set */
+    };
+    static BYTE out[4096];
+    WCHAR path[MAX_PATH];
+    wsprintfW(path, L"w1274_err_%lu.bin", GetCurrentProcessId());
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n = 0;
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, out, sizeof out, &n, NULL), "create err=%lu", GetLastError());
+    CloseHandle(h);
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) for (int m = 0; m < 4; m++) {   /* event reset, set, none; a synchronous handle */
+        h = CreateFileW(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, m < 3 ? FILE_FLAG_OVERLAPPED : 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "open err=%lu", GetLastError());
+        OVERLAPPED ov = { .Internal = 0x7777, .InternalHigh = 0x7777, .hEvent = m == 2 ? NULL : CreateEventW(NULL, TRUE, m == 1, NULL) };
+        n = 0x5555;
+        SetLastError(0xDEAD);
+        BOOL ok = DeviceIoControl(h, c[i].code, c[i].in ? range : NULL, c[i].in ? sizeof range : 0, c[i].out ? out : NULL, c[i].out, &n, &ov);
+        DWORD err = GetLastError(), signaled = ov.hEvent && WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0, n2 = 0x5555;
+        CHECK(!ok && err == c[i].err && n == 0x5555 && (DWORD)ov.Internal == 0x103 && ov.InternalHigh == 0x7777 && signaled == (m == 1 && c[i].code == 0x9FFFC),
+              "%s, mode %d: ok=%d err=%lu got=%lx Internal=%lx High=%lx event=%lu", c[i].name, m, ok, err, n, (unsigned long)ov.Internal, (unsigned long)ov.InternalHigh, signaled);
+        if ((DWORD)ov.Internal == 0x103) {
+            SetLastError(0);
+            CHECK(!GetOverlappedResult(h, &ov, &n2, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE && n2 == 0x5555, "%s, mode %d: GetOverlappedResult err=%lu got=%lx", c[i].name, m, GetLastError(), n2);
+        }
+        if (ov.hEvent) CloseHandle(ov.hEvent);
+        CloseHandle(h);
+    }
+    DeleteFileW(path);
+}
+
+/* DeviceIoControl through an NtFsControlFile that a program has replaced: a warning that comes back as pending has its count
+ * (sweep111_win26100_x64.tsv 725, 726, _x86.tsv 761, 762: DeviceIoControl gives 28 bytes with 997, NtFsControlFile 103) */
+static NTSTATUS WINAPI warning_fsctl(HANDLE h, HANDLE ev, PIO_APC_ROUTINE_ apc, void *ctx, IO_STATUS_BLOCK_ *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
+{
+    (void)h; (void)ev; (void)apc; (void)ctx; (void)code; (void)in; (void)inl; (void)out;
+    io->Status = (NTSTATUS)0x80000005;
+    io->Information = outl;
+    return 0x103;
+}
+static void test_ioctl_hooked(void)
+{
+    BYTE *f = (BYTE *)(void *)pNtFsControlFile, saved[12], jmp[12];
+    ULONG_PTR to = (ULONG_PTR)(void *)warning_fsctl;
+#ifdef _WIN64
+    static const BYTE mov[2] = { 0x48, 0xB8 };   /* mov rax, to; jmp rax */
+#else
+    static const BYTE mov[1] = { 0xB8 };         /* mov eax, to; jmp eax */
+#endif
+    memcpy(jmp, mov, sizeof mov);
+    memcpy(jmp + sizeof mov, &to, sizeof to);
+    memcpy(jmp + sizeof mov + sizeof to, "\xFF\xE0", 2);
+    const SIZE_T len = sizeof mov + sizeof to + 2;
+    HANDLE h = CreateFileW(L".", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "open . err=%lu", GetLastError());
+    DWORD prot = 0;
+    BOOL w = VirtualProtect(f, len, PAGE_EXECUTE_READWRITE, &prot);
+    CHECK(w, "VirtualProtect err=%lu", GetLastError());
+    if (w) {
+        BYTE out[28];
+        OVERLAPPED ov = { 0 };
+        DWORD n = 0x5555;
+        memcpy(saved, f, len);
+        memcpy(f, jmp, len);
+        FlushInstructionCache(GetCurrentProcess(), f, len);
+        SetLastError(0);
+        BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, sizeof out, &n, &ov);
+        DWORD err = GetLastError();
+        memcpy(f, saved, len);
+        FlushInstructionCache(GetCurrentProcess(), f, len);
+        VirtualProtect(f, len, prot, &prot);
+        CHECK(!ok && err == ERROR_IO_PENDING && (DWORD)ov.Internal == 0x80000005u && n == sizeof out,
+              "hooked: ok=%d err=%lu Internal=%lx got=%lx", ok, err, (unsigned long)ov.Internal, n);
+    }
+    CloseHandle(h);
+}
+
 static int reg_get_sz(HKEY root, const WCHAR *sub, const WCHAR *val, WCHAR *out, DWORD bytes)
 {
     HKEY k = NULL;
@@ -713,6 +799,8 @@ int main(int argc, char **argv)
         test_sync_pipe_fsctl();
         test_diskdev_and_nsi_nt_iocp();
         test_fsctl_overlapped_overflow();
+        test_ioctl_errors();
+        test_ioctl_hooked();
     }
 
     if (fails) {

@@ -2424,7 +2424,11 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
     if (ovp) ovp->Internal = 0x103 /* STATUS_PENDING */;
     NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
     if (st == (NTSTATUS)0x103) {
-        if (ovp) { tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
+        if (ovp) {   /* (a warning that completed at once has its count already: sweep111 x64 725) */
+            if (r) *r = (DWORD)ovp->InternalHigh;
+            tt_set_last_error(ERROR_IO_PENDING);
+            return FALSE;
+        }
         static void *s_wfso;
         if (void *wfso = tt_ntdll_export_in_image(&s_wfso, "NtWaitForSingleObject")) tt_hooked_nt(wfso, h, FALSE, NULL);
         st = sc->Status;
@@ -2450,11 +2454,13 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_mem_writable(ov, sizeof(ULONG_PTR) * 2 + 8 + sizeof(HANDLE))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov) *(ULONG_PTR *)ov = 0x103 /* STATUS_PENDING */;   /* stays when the call fails (10.0.26100: sweep118 323-460) */
     if ((i && in && !tt_mem_readable(i, in)) || (o && on && !tt_mem_writable(o, on))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (ov) tt_overlapped_start(ov);
-    if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     DWORD h_acc = tt_handle_access(h);
     DWORD eff_acc = h_acc ? h_acc : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
+    const bool denied = eff_acc && (((c >> 14) & 3u) & ~eff_acc);   /* the access the code asks for: refused before the event is reset (sweep118 456) */
+    if (ov && !denied) tt_overlapped_start(ov);
+    if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) {
         extern BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
         return tt_disk_ioctl_access(f.get(), eff_acc, c, i, in, o, on, r, ov);
@@ -2502,6 +2508,8 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
+    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
+    if (plain && denied) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     {
         NTSTATUS fst = 0; ULONG fn = 0;
         if (tt_file_fsctl(f.get(), c, i, in, o, on, &fst, &fn, eff_acc)) {
@@ -2514,7 +2522,6 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             return FALSE;
         }
     }
-    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && !f->u.file.sock && !f->u.file.comm && f->u.file.fd >= 0;
     if (f->type == TT_OBJ_FILE && !f->u.file.pipe) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         if (plain && c == 0x900A8 /* FSCTL_GET_REPARSE_POINT */ && in != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret, DWORD handle_access);
@@ -2524,6 +2531,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             if (((ULONG)st >> 30) != 3) {   /* a warning reports its count and completes OVERLAPPED, an error leaves *r */
                 if (r) *r = n;
                 if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)st, n, false);
+                if (ov && f->u.file.overlapped) st = 0x103;   /* as NtFsControlFile (ntdll.cpp): sweep111 x64 725, x86 761 */
             }
             tt_set_last_nt_error(st);
             return FALSE;
@@ -2534,11 +2542,6 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         return FALSE;
     }
     if (plain && (c >> 16) != 9 /* FILE_DEVICE_FILE_SYSTEM */) {
-        DWORD req_acc = (c >> 14) & 3u;
-        if (eff_acc && (((req_acc & 1u) && !(eff_acc & 1u)) || ((req_acc & 2u) && !(eff_acc & 2u)))) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
