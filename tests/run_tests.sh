@@ -921,6 +921,7 @@ run "wave_1353_heap_web_mailslot_siblings (Wave 1353: Pass-5C GlobalReAlloc/Loca
 par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
 run "test_http_curl_share_mt_1440 (8 threads of WinHTTP and WinINet requests on one session: libcurl shares neither connections nor cookies between threads, keep-alive, cookies per host, path and redirect, a failure after the send, idle connections closed with the session)" "TEST_HTTP_CURL_SHARE_MT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_http_curl_share_mt_1440.exe
+run "test_http_curl_share_mt_1440 nopsl (cookies for a public suffix without the list libcurl uses: the built-in rule)" "TEST_HTTP_CURL_SHARE_MT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_PSL=1 ../titania test_http_curl_share_mt_1440.exe nopsl
 MSXTLS=; MSXTLSPID=
 if command -v openssl >/dev/null; then
     MSXTLS=$(mktemp); python3 -I tests/tls_echo.py "$MSXTLS" ${SRV_LIFE:-60} & MSXTLSPID=$!

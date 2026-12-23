@@ -472,6 +472,60 @@ static void cookie_domains(BOOL inet, server_t *sv)
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
 }
 
+/* Bug: a server could set a cookie for a public suffix, that is for the sites of others. With the list libcurl uses, and
+ * with TITANIA_TEST_NO_PSL (no such list) by the short built-in rule. As libcurl did it; Windows is not recorded. */
+static void suffixes(BOOL inet, server_t *sv, BOOL psl)
+{
+    static const struct { const char *host, *domain, *other; int sent[2][2]; } row[] = {   /* [psl]: to host, to other */
+        { "user.github.io", ";domain=github.io", "other.github.io", { { 1, 1 }, { 0, 0 } } },
+        { "www.example.co.uk", ";domain=co.uk", "www.other.co.uk", { { 0, 0 }, { 0, 0 } } },
+        { "www.example.co.uk", ";domain=example.co.uk", "b.example.co.uk", { { 1, 1 }, { 1, 1 } } },
+        { "github.io", ";domain=github.io", "user.github.io", { { 1, 1 }, { 1, 0 } } },
+        { "github.io", "", "user.github.io", { { 1, 1 }, { 1, 0 } } },
+        { "co.uk", ";domain=co.uk", "example.co.uk", { { 1, 0 }, { 1, 0 } } },
+        { "10.0.0.1", ";domain=0.0.1", "9.0.0.1", { { 0, 0 }, { 0, 0 } } },
+    };
+    char out[4096], pa[32], path[96], ck[16];
+    WCHAR pw[32];
+    client_t c = { 0 };
+    const USHORT http = htons(80);
+    c.inet = inet;
+    sprintf(pa, "127.0.0.1:%u", ntohs(sv->port)); swprintf(pw, 32, L"%hs", pa);
+    c.ses = inet ? i_open("curl-share", 3, pa, NULL, 0) : WinHttpOpen(L"curl-share", WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw, NULL, 0);
+    CHECK(c.ses, "proxy session gle=%lu", GetLastError());
+    if (!c.ses) return;
+    for (int own = 0; own < 2; own++)
+        for (int i = 0; i < (int)(sizeof row / sizeof *row); i++) {
+            sprintf(ck, "s%d%d=", own, i);
+            for (int v = 1; v < 3; v++) {   /* set, then changed */
+                sprintf(path, "/ck?%s%d%s", ck, v, row[i].domain);
+                c.own = own;
+                fetch(&c, row[i].host, http, path, out, sizeof out);
+                c.own = FALSE;
+                for (int k = 0; k < 2; k++) {
+                    char want[20];
+                    sprintf(want, "%s%d", ck, v);
+                    fetch(&c, k ? row[i].other : row[i].host, http, "/echo", out, sizeof out);
+                    CHECK(count_ck(out, ck) == row[i].sent[psl][k] && has_ck(out, want) == row[i].sent[psl][k],
+                          "list=%d own=%d %s '%s' sent to %s: '%s'", psl, own, row[i].host, row[i].domain, k ? row[i].other : row[i].host, out);
+                }
+            }
+        }
+    if (inet) {   /* the program's own cookies go by the built-in rule only, as before */
+        CHECK(!i_set_cookie("http://www.example.co.uk/", NULL, "i1=1;domain=co.uk") && GetLastError() == ERROR_INVALID_PARAMETER, "InternetSetCookie co.uk gle=%lu", GetLastError());
+        CHECK(i_set_cookie("http://www.example.co.uk/", NULL, "i2=1;domain=example.co.uk"), "InternetSetCookie example.co.uk gle=%lu", GetLastError());
+        /* one cookie, whether the program or the server set it */
+        CHECK(i_set_cookie("http://github.io/", NULL, "tw=1"), "InternetSetCookie github.io gle=%lu", GetLastError());
+        fetch(&c, "github.io", http, "/ck?tw=2", out, sizeof out);
+        fetch(&c, "github.io", http, "/echo", out, sizeof out);
+        CHECK(has_ck(out, "tw=2") && count_ck(out, "tw=") == 1, "set by the server after the program: '%s'", out);
+        CHECK(i_set_cookie("http://github.io/", NULL, "tw=3"), "InternetSetCookie github.io gle=%lu", GetLastError());
+        fetch(&c, "github.io", http, "/echo", out, sizeof out);
+        CHECK(has_ck(out, "tw=3") && count_ck(out, "tw=") == 1, "set by the program after the server: '%s'", out);
+    }
+    if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
+}
+
 static void cookies(BOOL inet, server_t *sv, server_t *sv2)
 {
     char out[4096], ck[32];
@@ -620,11 +674,12 @@ static void send_then_fail(server_t *sv)
     WinHttpCloseHandle(r); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
 }
 
-int main(void)
+int main(int argc, char **argv)   /* "nopsl": only suffixes(), under TITANIA_TEST_NO_PSL */
 {
     WSADATA w;
     server_t sv[2];
     HANDLE t[2];
+    BOOL nopsl = argc > 1 && !strcmp(argv[1], "nopsl");
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(!WSAStartup(MAKEWORD(2, 2), &w), "WSAStartup");
     for (int i = 0; i < 2; i++) {
@@ -648,11 +703,17 @@ int main(void)
     i_get_cookie = (void *)GetProcAddress(m, "InternetGetCookieA");
     held_in = CreateEventW(NULL, FALSE, FALSE, NULL); held_go = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-    run(FALSE, &sv[0], &sv[1]);
-    cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
-    send_then_fail(&sv[0]);
+    if (!nopsl) {
+        run(FALSE, &sv[0], &sv[1]);
+        cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
+        send_then_fail(&sv[0]);
+    }
+    suffixes(FALSE, &sv[0], !nopsl);
     CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie, "wininet exports");
-    if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
+    if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) {
+        if (!nopsl) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
+        suffixes(TRUE, &sv[0], !nopsl);
+    }
 
     for (int i = 0; i < 2; i++) {
         sv[i].stop = 1;

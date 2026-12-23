@@ -316,7 +316,7 @@ struct tt_http_share {
     CURL *jar = nullptr;   /* (jar_mu) never transfers: its cookie engine holds the cookies, copied per hop (jar_load) */
     curl_slist *jar_cache = nullptr;   /* (jar_mu) its cookies as Netscape lines, if jar_cached: listing many costs more than a request */
     bool jar_cached = false;
-    bool has_secure = false, has_host_only = false;   /* (jar_mu) it may hold a Secure cookie, an imported one for its host alone */
+    bool has_secure = false, has_host_only = false;   /* (jar_mu) it may hold a Secure cookie, one for its host alone */
     pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_share_box *box = nullptr;
     std::unordered_map<std::string, std::string> exact_paths;   /* preserves trailing '/' stripped by libcurl */
@@ -524,6 +524,51 @@ bool tt_http_public_suffix(const std::string &dom)
     }
     return false;
 }
+/* the public suffix list libcurl itself uses: of the libpsl it is linked to, if any (dlsym looks through its dependencies) */
+static struct {
+    const void *list;
+    int (*is_suffix)(const void *, const char *);               /* psl_is_public_suffix */
+    int (*domain_ok)(const void *, const char *, const char *);   /* psl_is_cookie_domain_acceptable: host, cookie domain */
+} psl;
+static void psl_load(void)
+{
+    const char *hooks = getenv("TITANIA_TEST_HOOKS");
+    if (hooks && !strcmp(hooks, "1") && getenv("TITANIA_TEST_NO_PSL")) return;
+    const void *(*latest)(const char *), *(*builtin)(void);
+    *(void **)&latest = dlsym(cu.lib, "psl_latest");
+    *(void **)&builtin = dlsym(cu.lib, "psl_builtin");
+    *(void **)&psl.is_suffix = dlsym(cu.lib, "psl_is_public_suffix");
+    *(void **)&psl.domain_ok = dlsym(cu.lib, "psl_is_cookie_domain_acceptable");
+    if (!psl.is_suffix || !psl.domain_ok) return;
+    psl.list = latest ? latest(nullptr) : nullptr;
+    if (!psl.list && builtin) psl.list = builtin();
+}
+/* may a server on `host` set a cookie for `domain`, which covers it? *alone: host is a public suffix, whose cookies stay
+ * with it. As libcurl decided (what Windows does is not recorded yet); without a list by our own rule. */
+static bool server_domain_ok(const std::string &host, const std::string &domain, bool *alone)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, psl_load);
+    in_addr v4;
+    *alone = host.find('.') != std::string::npos && (psl.list ? psl.is_suffix(psl.list, host.c_str()) != 0 : tt_http_public_suffix(host));
+    if (domain == host) return true;
+    if (host.find(':') != std::string::npos || inet_pton(AF_INET, host.c_str(), &v4) == 1) return false;   /* part of an address */
+    return psl.list ? psl.domain_ok(psl.list, host.c_str(), domain.c_str()) != 0 : !tt_http_public_suffix(domain);
+}
+/* (jar_mu) the jar's line of this cookie, whatever its value, expiry and flags */
+static curl_slist *jar_find(tt_http_share *s, const jar_cookie &c)
+{
+    std::string dom = (c.subdomains ? "." : "") + c.domain, path = std::string(c.subdomains ? "\tTRUE\t" : "\tFALSE\t") + c.path + '\t', name = '\t' + c.name + '\t';
+    jar_lines(s);
+    for (curl_slist *l = s->jar_cache; l; l = l->next) {
+        const char *d = l->data + (strncmp(l->data, "#HttpOnly_", 10) ? 0 : 10);
+        if (strncasecmp(d, dom.c_str(), dom.size()) || strncmp(d + dom.size(), path.c_str(), path.size())) continue;
+        d = strchr(d + dom.size() + path.size(), '\t');   /* after Secure */
+        if (d) d = strchr(d + 1, '\t');                   /* after the expiry */
+        if (d && !strncmp(d, name.c_str(), name.size())) return l;
+    }
+    return nullptr;
+}
 static std::string cookie_path_key(const std::string &dom, const std::string &name, std::string p)
 {
     while (p.size() > 1 && p.back() == '/') p.pop_back();
@@ -583,8 +628,10 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     }
     if (httponly && !httponly_ok) return 4317 /* ERROR_INVALID_OPERATION */;
     if (no_dom && wininet) return ERROR_INVALID_PARAMETER;
-    if (!domain.empty() && (!domain_covers(domain, host) || (tt_http_public_suffix(domain) && !(from_server && domain == host)))) return ERROR_INVALID_PARAMETER;
     std::string eff_dom = domain.empty() ? host : domain;
+    bool alone = false;
+    if (!domain.empty() && !domain_covers(domain, host)) return ERROR_INVALID_PARAMETER;
+    if (from_server ? !server_domain_ok(host, eff_dom, &alone) : !domain.empty() && tt_http_public_suffix(domain)) return ERROR_INVALID_PARAMETER;
     std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
     auto ctl = [](const std::string &t) { return std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; }); };
     if (host.empty() || ctl(name) || ctl(val) || ctl(eff_dom) || ctl(eff_path)) return 0;   /* dropped, as by libcurl */
@@ -594,7 +641,7 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     time_t now = time(nullptr);
     long long expires = has_age ? (age <= 0 ? 1 : age > LLONG_MAX - now ? LLONG_MAX : now + age) : has_date ? cookie_date(date) : 0;
     /* a __Host- cookie is for its host alone (libcurl keeps no other) */
-    jar_cookie jc{ eff_dom, eff_path, name, val, has_dom || strncasecmp(name.c_str(), "__Host-", 7), secure, httponly, expires };
+    jar_cookie jc{ eff_dom, eff_path, name, val, !alone && (has_dom || strncasecmp(name.c_str(), "__Host-", 7)), secure, httponly, expires };
     if (!httponly_ok) {
         pthread_mutex_lock(&s->jar_mu);
         if (s->httponly_dirty.load(std::memory_order_acquire)) {
@@ -647,10 +694,11 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     auto old = std::find_if(s->long_cookies.begin(), s->long_cookies.end(),
                             [&](const jar_cookie &ex) { return ex.domain == eff_dom && ex.path == eff_path && ex.name == name; });
     s->has_secure |= secure;
-    if (s->has_host_only && jc.subdomains) {   /* Windows knows one cookie of a name, domain and path */
+    s->has_host_only |= !jc.subdomains;
+    if (s->has_host_only) {   /* Windows knows one cookie of a name, domain and path */
         jar_cookie h = jc;
-        h.subdomains = false; h.expires = 1;
-        jar_put(s, jar_line(h).c_str());
+        h.subdomains = !jc.subdomains; h.expires = 1;
+        if (jar_find(s, h)) jar_put(s, jar_line(h).c_str());
     }
     if (jar_line(jc).size() > 3800) {
         if (old != s->long_cookies.end()) *old = jc;
@@ -658,9 +706,14 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
         jc.value.clear(); jc.expires = 1;   /* a short copy in libcurl's jar would be sent instead: an expired line deletes it */
     } else if (old != s->long_cookies.end()) s->long_cookies.erase(old);
     std::string line = jar_line(jc);
-    bool same = name.empty();   /* libcurl keeps no nameless cookies */
-    for (const curl_slist *l = s->jar_cache; l && !same; l = l->next) same = line == l->data;   /* keeps the listing */
-    if (!same) jar_put(s, line.c_str());
+    jar_cookie o;
+    curl_slist *l = s->jar_cached ? jar_find(s, jc) : nullptr, *n = nullptr;
+    if (name.empty() || (l && line == l->data)) {   /* libcurl keeps no nameless cookies */
+    } else if (l && !jc.expires && parse_jar_line(l->data, o) && o.secure == secure && (n = cu.slist_append(nullptr, line.c_str()))) {
+        cu.easy_setopt(s->jar, CURLOPT_COOKIELIST, line.c_str());   /* only a new value: the listing takes it without a new dump */
+        std::swap(n->data, l->data);
+        cu.slist_free_all(n);
+    } else jar_put(s, line.c_str());
     pthread_mutex_unlock(&s->jar_mu);
     return 0;
 }
