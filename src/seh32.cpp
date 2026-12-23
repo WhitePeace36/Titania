@@ -1944,7 +1944,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime or ntdll's image (pc points at ret) */
     bool single_step = sig == SIGTRAP && tt_trap_single_step(si->si_code, (long)g[REG_TRAPNO]);   /* (seh_diag.h) */
     bool dbg_bp_trap = sig == SIGTRAP && pe_thread && !single_step && tt_is_dbg_bp_addr(pc - 1);
-    if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && in_host_code(pc))) {
+    /* A builtin DLL's image (export thunks, ntdll's stubs) is code the program sees, patches and steps through: its int3
+     * or ud2 on an export and its trap flag there are its exceptions, as in seh.cpp. (Bug: the int3 of a program's
+     * breakpoint or hook on an export ended the process as a crash in host code.) */
+    bool image_trap = pe_thread && (sig == SIGTRAP || sig == SIGILL) &&
+                      tt::with_module_by_addr_signal((void *)(pc - (sig == SIGTRAP && !single_step)), [](tt_module *m) { return m != nullptr; });
+    if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && !image_trap && in_host_code(pc))) {
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
