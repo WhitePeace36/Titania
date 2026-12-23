@@ -2918,7 +2918,7 @@ static int proclist_entry(DWORD pid, WCHAR *out)
     WCHAR roots[2][MAX_PATH]; int nr = 0;
     char v[MAX_PATH];
     if (GetEnvironmentVariableA("XDG_RUNTIME_DIR", v, MAX_PATH) - 1u < MAX_PATH - 1u) swprintf(roots[nr++], MAX_PATH, L"Z:%hs", v);
-    else {   /* one level more: titania-<uid>\<hash> */
+    {   /* one level more: titania-<uid>\<hash>; also with XDG_RUNTIME_DIR, when that is on a read-only file system (a sandbox) */
         if (GetEnvironmentVariableA("TMPDIR", v, MAX_PATH) - 1u >= MAX_PATH - 1u || v[0] != '/') strcpy(v, "/tmp");
         swprintf(roots[nr++], MAX_PATH, L"Z:%hs\\titania-*", v);
     }
