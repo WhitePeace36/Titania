@@ -410,7 +410,7 @@ struct Registry {
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
      * every write bumps (checking for other processes' changes costs no system call), and at [2]
      * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
-     * hive's files (settle) */
+     * hive's files (settle); [7 + hive]: whose turn it is to get the hive's lock (flock_until) */
     uint64_t *gen = nullptr;
     bool gen_shut = false;               /* registry.gen could not be opened for now (map_gen): other processes may have it */
     struct Hive {
@@ -426,6 +426,7 @@ struct Registry {
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
         int lock_err = 0;                /* errno: hive_lock went on without the lock, so nothing may be written */
         uint64_t stuck_gen = 0;          /* gen[] when the wait that timed out began */
+        uint64_t stuck_at = 0;           /* when the last wait of lock_limit() timed out */
         bool flock_works = false;        /* the file system has flock: it has been taken, or found held */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
@@ -1304,22 +1305,35 @@ static int try_flock(Registry::Hive &h, int fd, int op)
     if (h.flock_works) return errno;   /* (bug: ENOLCK while waiting for a held lock was "no flock here") */
     return errno == ENOLCK || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL ? 0 : errno;
 }
+/* Who waits for a hive's lock takes the turn: until this time (CLOCK_MONOTONIC, 100 ns; the value also tells whose it is) the
+ * others do not try to get the lock, or a program that writes one value after the other had it again before a poll came by (bug:
+ * a wait of seconds). It is renewed by polling, so one that is killed holds nobody up */
+static const uint64_t TURN = 50000 /* 5 ms */;
+static bool others_turn(uint64_t t, uint64_t mine, uint64_t now) { return t != mine && t > now && t - now <= TURN; }
 /* flock with a time limit (100 ns), which the call itself has not: polled. 0 or errno */
-static int flock_until(Registry::Hive &h, int fd, int op, uint64_t limit)
+static int flock_until(int hive, int fd, int op, uint64_t limit)
 {
+    Registry::Hive &h = reg.hv[hive];
+    uint64_t *turn = reg.gen ? &reg.gen[7 + hive] : nullptr, mine = 0;
     /* Called with reg.lock dropped; keep nested nosuspend_enter around tt_ns_blocked++ so any
      * outer lock held by a caller still defers stop in suspend_handler instead of freezing under it. */
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
     int err;
-    uint64_t end = tt_monotonic_100ns() + limit;
-    for (unsigned us = 20;; us = std::min(us * 2, 1000u)) {
-        err = try_flock(h, fd, op);
+    const uint64_t start = tt_monotonic_100ns();
+    for (unsigned us = 20;; us = std::min(us * 2, mine ? 100u : 1000u)) {
+        uint64_t now = tt_monotonic_100ns(), t = turn ? __atomic_load_n(turn, __ATOMIC_ACQUIRE) : 0;
+        /* (after 100 ms the holder is stuck: nobody waits for a turn then) */
+        const bool early = limit && now - start < 1000000, wait = early && others_turn(t, mine, now);
+        err = wait ? EWOULDBLOCK : try_flock(h, fd, op);
         if (err == EINTR) continue;
         if (err != EWOULDBLOCK) break;
-        if (tt_monotonic_100ns() >= end) { err = ETIMEDOUT; break; }
+        if (now - start >= limit) { err = ETIMEDOUT; break; }
+        if (!early) mine = 0;
+        else if (turn && !wait && __atomic_compare_exchange_n(turn, &t, now + TURN, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) mine = now + TURN;
         usleep(us);
     }
+    if (mine) __atomic_compare_exchange_n(turn, &mine, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     tt_nosuspend_leave();
     return err;
@@ -1356,7 +1370,8 @@ void hive_lock(int hive, bool exclusive)
         if (none && !exclusive) err = 0;
         if (fd >= 0) {
             int op = exclusive ? LOCK_EX : LOCK_SH;
-            err = try_flock(h, fd, op);
+            const uint64_t t = reg.gen ? __atomic_load_n(&reg.gen[7 + hive], __ATOMIC_ACQUIRE) : 0;
+            err = t && others_turn(t, 0, tt_monotonic_100ns()) ? EWOULDBLOCK : try_flock(h, fd, op);
             if (err == EBADF) {   /* NFS: no exclusive lock through a read-only descriptor; the file may be writable by now */
                 close(fd); h.lock_fd = -1;
                 fd = lock_fd(hive, &none);
@@ -1372,11 +1387,14 @@ void hive_lock(int hive, bool exclusive)
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
                 /* once timed out, the next calls do not wait as long again, until somebody has written: then the lock is not stuck any
-                 * more (bug: a read at the moment of another program's write missed the newest changes) */
-                const uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
-                const bool stuck = h.lock_err == ETIMEDOUT && g == h.stuck_gen;
+                 * more (bug: a read at the moment of another program's write missed the newest changes). Nor for ever: the holder may
+                 * be gone without a write, and who has the lock now is healthy (a read waits 100 ms then, not to stand still again
+                 * and again for one that is still stuck) */
+                const uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0, limit = lock_limit();
+                const bool stuck = h.lock_err == ETIMEDOUT && g == h.stuck_gen, old = stuck && tt_monotonic_100ns() - h.stuck_at >= limit;
                 h.stuck_gen = g;
-                err = flock_until(h, fd, op, !stuck ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
+                err = flock_until(hive, fd, op, !stuck || (old && exclusive) ? limit : old || exclusive ? 1000000 /* 100 ms */ : 0);
+                if (err == ETIMEDOUT && (!stuck || old)) h.stuck_at = tt_monotonic_100ns();
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;
@@ -1423,7 +1441,7 @@ void hive_unlock(int hive, bool exclusive)
                 h.flock_busy = true;
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
-                err = flock_until(h, fd, LOCK_SH, lock_limit());
+                err = flock_until(hive, fd, LOCK_SH, lock_limit());
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;
@@ -3402,19 +3420,20 @@ const int NATIVE_VIEW = 64;
  * - With HKCR overridden (RegOverridePredefKey) the override is a plain key. */
 struct Cr { bool on = false; Key *user = nullptr, *mach = nullptr; };
 
-/* HKLM\Software\Classes (made when missing), HKCU\Software\Classes (nullptr when missing) */
+/* HKLM\Software\Classes (made when missing, but not for counterpart), HKCU\Software\Classes (nullptr when missing) */
 Key *classes_cache[2];
-Key *classes_of(int hive)
+Key *classes_of(int hive, bool create = true)
 {
     Key *&c = classes_cache[hive];
     if (c && !c->deleted) return c;
-    c = walk(hive ? reg.current_user : &reg.machine, u"Software\\Classes", hive == 0);
+    c = walk(hive ? reg.current_user : &reg.machine, u"Software\\Classes", hive == 0 && create);
     return c;
 }
 /* the key at k's path below the other hive's Classes key (nullptr: none) */
 Key *counterpart(Key *k, int hive)
 {
-    Key *from = classes_of(k->hive), *to = classes_of(hive);
+    /* (bug: a key made here notifies, and notify() is what asks, with watches_lock held: the registry hung) */
+    Key *from = classes_of(k->hive, false), *to = classes_of(hive, false);
     if (!from || !to) return nullptr;
     std::vector<Key *> chain;
     for (Key *a = k; a != from; a = a->parent) { if (!a) return nullptr; chain.push_back(a); }
