@@ -3323,9 +3323,8 @@ static WINAPI ULONG64 tt_OpenTraceFromBufferStream(const void *opts, void *free_
     return etw_alloc_consumer_slot(true, empty, false);
 }
 
-static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const void *buf, ULONG len, ULONG_PTR ctx)
+static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const void *buf, ULONG len)
 {
-    (void)ctx;
     if (!buf || !len || !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lock(etw_lock);
     ULONG slot = (ULONG)((handle & 0xFFFFu) - 1u);
