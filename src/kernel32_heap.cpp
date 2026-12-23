@@ -644,7 +644,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
     for (xseg *s = &h->seg0; s; s = s->next) {
-        if (s->size >= s->reserved) continue;
+        if (s->size >= s->reserved || xh_seg_is_vblk(s, h)) continue;   /* (bug: blocks came to lie behind a big one, and lost their memory when that was made smaller) */
         xchunk *old_fence = xh_fence(s, h);
         xchunk *tail = NULL;
         size_t tail_sz = 0;
