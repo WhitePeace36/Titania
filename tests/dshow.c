@@ -3273,7 +3273,7 @@ int main(int argc, char **argv)
         test_no_decoder();
         if (!fails) printf("DSHOW NODECODER OK\n");
     } else if (!strcmp(mode, "media")) {
-        if (parts(argc, argv, media_cases, 8, &fails)) printf("DSHOW MEDIA OK\n");
+        if (parts(media_cases, 8, &fails) && !fails) printf("DSHOW MEDIA OK\n");
     } else if (!strcmp(mode, "vmr9")) {
         test_video_window();
         test_vmr9_windowless();

@@ -4,6 +4,7 @@
 #include <wchar.h>
 #include <windows.h>
 #include <malloc.h>
+#include "parts.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -5294,6 +5295,7 @@ static void test_bad_reserved2(void)
     }
 }
 
+static void test_exits(void) { test_exit_locks(); test_exit_flush_suspended_holder(); }
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"ctime")) return ctime_child(wcstoul(argv[2], NULL, 10));
@@ -5374,6 +5376,9 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS DUPNULL FAIL\n" : "PROCESS DUPNULL OK\n");
         return fails;
     }
+    static void (*const side[])(void) = { test_child_thread, test_thread_memory, test_thread_lifetime, test_suspend_in_locks, test_suspend_edges,
+                                          test_pe_frame_context, test_exits, test_robust_shared };
+    if (!parts(side, 8, &fails)) return fails;
     test_ntqip_other();
     test_dup_null_target();
     test_dup_access();
@@ -5491,8 +5496,6 @@ int wmain(int argc, wchar_t **argv)
         CHECK(DeleteFileW(L"spawn_touched"));
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
-
-    test_child_thread();
 
     /* TerminateProcess sets the exit code; OpenProcess on the child waits too */
     {
@@ -5774,21 +5777,13 @@ int wmain(int argc, wchar_t **argv)
     test_nt_threads();
     test_terminate_starting_thread();
     test_terminate_thread_creator();
-    test_thread_memory();
-    test_thread_lifetime();
-    test_suspend_in_locks();
-    test_suspend_edges();
     test_regions();
-    test_pe_frame_context();
     test_suspend_in_libc();
     test_suspend_return_rules();
     test_initial_context();
     test_deferred_termination();
     test_suspend_in_dlopen();
     test_open_ended_thread();
-    test_exit_locks();
-    test_exit_flush_suspended_holder();
-    test_robust_shared();
     test_jobs();
     test_time_timer_probes();
     test_query_full_image_name();

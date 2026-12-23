@@ -706,7 +706,7 @@ $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
 	$(DLLTOOL) -d $(BUILD)/tests/stubpage_apiset.def -l $(BUILD)/tests/libstubpage_apiset.a
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_msi -lstubpage_apiset
 $(BUILD)/tests/stackalign.exe: tests/stackalign.h
-$(BUILD)/tests/dshow.exe: tests/parts.h
+$(BUILD)/tests/dshow.exe $(BUILD)/tests/process.exe $(BUILD)/tests/files.exe $(BUILD)/tests/debugapi.exe $(BUILD)/tests/sync.exe: tests/parts.h
 $(BUILD)/tests/wave_1012_audit15_18.exe: tests/wave_1012_fx_blobs.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
