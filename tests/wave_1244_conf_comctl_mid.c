@@ -798,6 +798,8 @@ static void test_listview(void)
         SendMessageA(lv, LVM_DELETEITEM, 1, 0);
         CHECK(SendMessageA(lv, LVM_GETITEMSTATE, 1, LVIS_FOCUSED) == LVIS_FOCUSED, "DeleteItem focus transfer");
         CHECK(SendMessageA(lv, LVM_MAPINDEXTOID, 1, 0) == 0, "v5 MapIndexToID after delete");
+        CHECK(SendMessageA(lv, LVM_MAPIDTOINDEX, 2, 0) == 1 && SendMessageA(lv, LVM_MAPIDTOINDEX, 1, 0) == (LRESULT)-1,
+              "MapIDToIndex after delete");   /* not recorded in version 5.82 */
 
         /* LVM_GETNEXTITEMINDEX */
         LVITEMINDEX idx = { -1, 0 };

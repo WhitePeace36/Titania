@@ -434,6 +434,37 @@ static int group_at(HWND lv, int index) { LVGROUP g; memset(&g, 0, sizeof g); g.
 static int item_group(HWND lv, int i) { LVITEMW it = { LVIF_GROUPID }; it.iItem = i; it.iGroupId = -77; return ListView_GetItem(lv, &it) ? it.iGroupId : -77; }
 static void click_at(HWND lv, int x, int y) { SendMessageW(lv, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y)); SendMessageW(lv, WM_LBUTTONUP, 0, MAKELPARAM(x, y)); }
 /* list view groups: LVM_*GROUP*, LVIF_GROUPID, the grouped report layout, painting and hit-testing */
+/* Version 5.82, messages without a Windows recording (LISTS-11): the answers of version 6, but no item moves (recorded) */
+static void test_listview_groups_v5(void)
+{
+    HWND lv = make_lv(LVS_REPORT | LVS_SHOWSELALWAYS), od = make_lv(LVS_REPORT | LVS_OWNERDATA);
+    LVCOLUMNW col = { LVCF_WIDTH }; col.cx = 150;
+    ListView_InsertColumn(lv, 0, &col);
+    for (int i = 0; i < 50; i++) insert(lv, i, L"item", i);
+    ListView_EnsureVisible(lv, 40, FALSE);
+    RECT was = { LVIR_BOUNDS }, now = { LVIR_BOUNDS };
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&was) && ListView_GetTopIndex(lv) > 0);
+    CHECK(!ListView_IsGroupViewEnabled(lv));
+    CHECK(ListView_EnableGroupView(lv, TRUE) == 1 && ListView_EnableGroupView(lv, TRUE) == 0 && ListView_IsGroupViewEnabled(lv));
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&now) && EqualRect(&was, &now));
+    WCHAR hb[16]; LVGROUP q; memset(&q, 0, sizeof q);
+    q.cbSize = sizeof q; q.mask = LVGF_HEADER | LVGF_GROUPID; q.pszHeader = hb; q.cchHeader = 16;
+    CHECK(ListView_GetGroupInfo(lv, 99, &q) == -1);
+    LVINSERTGROUPSORTED is; memset(&is, 0, sizeof is);
+    is.pfnGroupCompare = group_asc; is.lvGroup.cbSize = sizeof(LVGROUP); is.lvGroup.mask = LVGF_GROUPID | LVGF_HEADER; is.lvGroup.pszHeader = L"Twenty"; is.lvGroup.iGroupId = 20;
+    CHECK(ListView_InsertGroupSorted(lv, &is) == 0);
+    is.lvGroup.iGroupId = 10;
+    CHECK(ListView_InsertGroupSorted(lv, &is) == 0 && ListView_InsertGroupSorted(lv, NULL) == -1);
+    CHECK(ListView_GetGroupInfo(lv, 20, &q) == 20 && !wcscmp(hb, L"Twenty") && ListView_GetGroupInfo(lv, 20, NULL) == -1);
+    LVGROUPMETRICS gm; memset(&gm, 0, sizeof gm);
+    gm.cbSize = sizeof gm; gm.mask = LVGMF_BORDERSIZE; gm.Top = 30;
+    CHECK(SendMessageW(lv, LVM_SETGROUPMETRICS, 0, (LPARAM)&gm) == 0);
+    memset(&now, 0, sizeof now); now.left = LVIR_BOUNDS;
+    CHECK(SendMessageW(lv, LVM_GETITEMRECT, 40, (LPARAM)&now) && EqualRect(&was, &now));
+    CHECK(ListView_EnableGroupView(lv, FALSE) == 1 && ListView_EnableGroupView(lv, FALSE) == 0 && !ListView_IsGroupViewEnabled(lv));
+    CHECK(ListView_EnableGroupView(od, TRUE) == -1 && !ListView_IsGroupViewEnabled(od));
+    DestroyWindow(od); DestroyWindow(lv);
+}
 static void test_listview_groups(void)   /* groups came with version 6: test_listview_v5 in wave_1044_sweep83_84.c */
 {
     HWND lv = make_lv_v6(LVS_REPORT | LVS_SHOWSELALWAYS);
@@ -3211,6 +3242,7 @@ int main(void)
     test_listview_report();
     test_listview_more();
     test_listview_groups();
+    test_listview_groups_v5();
     test_listview_groups_more();
     /* Audit 1.13 (Vista+ LVN_GETDISPINFOW stack safety) + Audit 2.3 (WM_SETREDRAW(FALSE) bulk insert in LVS_SMALLICON) */
     {

@@ -156,10 +156,9 @@ static void part_text_lengths(void)
     static const int len[] = { 12345 /* the true one */, 0, 2, 4, 100 }, wr[] = { 0, 3, 30 };
     static const struct { int ret[3][5], bytes[3][5]; } want[2] = {
         { { { 4, 4, 4, 4, 4 }, { 3, 3, 3, 3, 3 }, { 9, 8, 8, 9, 30 } }, { { 5, 5, 5, 5, 5 }, { 4, 4, 4, 4, 4 }, { 9, 8, 8, 9, 31 } } },          /* SendMessageA_to_a_unicode_window */
-        { { { 4, 4, 4, 4, 4 }, { 3, 3, 3, 3, 3 }, { 5 /* the combo box 9: its own answer is another length */, 4, 4, 5, 30 } }, { { 10, 8, 8, 10, 10 }, { 8, 8, 8, 8, 8 }, { 10, 8, 8, 10, 62 } } } };   /* SendMessageW_to_an_ansi_window */
+        { { { 4, 4, 4, 4, 4 }, { 3, 3, 3, 3, 3 }, { 5 /* the combo box 9, see own */, 4, 4, 5, 30 } }, { { 10, 8, 8, 10, 10 }, { 8, 8, 8, 8, 8 }, { 10, 8, 8, 10, 62 } } } };   /* SendMessageW_to_an_ansi_window */
     BYTE *buf = malloc(4096);
     for (int c = 0; c < 2; c++) for (int a = 0; a < 2; a++) for (int w = 0; w < 3; w++) for (int i = 0; i < 6; i++) {
-        if (c && a && w == 2 && !i) continue;   /* Titania answers 5 here: not repaired yet, see scans/bugs.tsv */
         HWND h = make(c ? L"ComboBox" : L"ListBox", c ? CBS_DROPDOWNLIST | CBS_HASSTRINGS : 0, 100, 100);
         UINT m = c ? CB_GETLBTEXT : LB_GETTEXT;
         int top = 4096, ret, bytes;
@@ -169,8 +168,9 @@ static void part_text_lengths(void)
         memset(buf, 0xCC, 4096);
         ret = (int)(a ? SendMessageW(h, m, 0, (LPARAM)buf) : SendMessageA(h, m, 0, (LPARAM)buf));
         while (top && buf[top - 1] == 0xCC) top--;
-        bytes = i < 5 ? want[a].bytes[w][i] : 0;
-        CHECK(ret == (i < 5 ? want[a].ret[w][i] : -1) && top == bytes && (!top || buf[0] == (w ? 'z' : 'a')), "%s to %s window, length %d, writes %d: %d, %d bytes",
+        const int own = c && a && w == 2 && !i;   /* an ANSI combo box tells 8 for its 4 characters */
+        bytes = own ? 18 : i < 5 ? want[a].bytes[w][i] : 0;
+        CHECK(ret == (own ? 9 : i < 5 ? want[a].ret[w][i] : -1) && top == bytes && (!top || buf[0] == (w ? 'z' : 'a')), "%s to %s window, length %d, writes %d: %d, %d bytes",
               c ? "CB_GETLBTEXT" : "LB_GETTEXT", a ? "an ANSI" : "a Unicode", g_text_len, g_text_long, ret, top);
         DestroyWindow(h);
     }

@@ -740,7 +740,7 @@ SIZE icon_spacing(listview *v)
 int rows_per_column(listview *v) { RECT c; client_rect(v->hwnd, &c); int n = (c.bottom - c.top) / row_height(v); return n > 0 ? n : 1; }
 int cells_per_row(listview *v, int cw) { RECT c; client_rect(v->hwnd, &c); int n = (c.right - c.left) / (cw > 0 ? cw : 1); return n > 0 ? n : 1; }
 /* ---- group view: groups in their order, each a header band and its items; list views show no groups */
-bool grouped(listview *v) { return v->group_view && !owner_data(v) && view(v) != LV_LIST; }
+bool grouped(listview *v) { return v->v6 && v->group_view && !owner_data(v) && view(v) != LV_LIST; }
 void rebuild_group_idx(listview *v)
 {
     v->group_idx.clear();
@@ -1625,7 +1625,12 @@ void ensure_header(listview *v)
 
 /* Version 5.82, a program without a manifest: these messages do not exist, and the group of an item and the three widths
  * after iOrder are ignored (Windows 11 26100, this suite's tests on it and sweep173 list.v5.*) */
-bool only_v6(UINT m) { return m == 0x105C || m == 0x105D || m == 0x1062 || (m >= 0x1091 && m <= 0x10A1) /* groups */ || m == 0x10AF || (m >= 0x10B4 && m <= 0x10B6) || m == 0x10D3; }
+bool only_v6(UINT m)
+{
+    /* not recorded, they answer as in version 6: LVM_GETGROUPINFO, _SETGROUPMETRICS, _ENABLEGROUPVIEW, _INSERTGROUPSORTED, _ISGROUPVIEWENABLED, _MAPIDTOINDEX */
+    if (m == 0x1095 || m == 0x109B || m == 0x109D || m == 0x109F) return false;
+    return m == 0x105C || m == 0x105D || m == 0x1062 || (m >= 0x1091 && m <= 0x10A1) /* groups */ || m == 0x10B4 || m == 0x10B6 || m == 0x10D3;
+}
 
 int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
 {
@@ -3089,7 +3094,9 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x109D: {                                                                             /* LVM_ENABLEGROUPVIEW: 1 changed, 0 unchanged, -1 failed */
         if (owner_data(v)) return -1;   /* virtual lists have no groups */
         if (v->group_view == (wp != 0)) return 0;
-        v->group_view = wp != 0; v->top = 0; v->yoff = 0;
+        v->group_view = wp != 0;
+        if (!v->v6) return 1;   /* the items stay where they are */
+        v->top = 0; v->yoff = 0;
         groups_changed(v);
         return 1;
     }

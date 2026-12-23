@@ -945,6 +945,9 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x000E: case 0x0149: case 0x018A: {   /* the lengths: an ANSI sender gets the length in bytes */
         LRESULT r = call(m, wp, lp);
         if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m)) || (tt_user_in_send_message_ex(NULL) & 0x8u /* ISMEX_REPLIED */)) return r;
+        /* an ANSI procedure of the program in front of a combo box is told the bytes of the Unicode text (Windows 11, sweep173
+         * text.CB_GETLBTEXT.SendMessageW_to_an_ansi_window.length_says_true.writes_30_characters: 4 characters are 8) */
+        if (m == 0x0149 && w && !w->proc_unicode && !runtime_proc((const void *)w->proc)) return r * 2;
         UINT gm = m == 0x000E ? 0x000D : m == 0x0149 ? 0x0148 : 0x0189;
         tt::ItemText b(r);
         WCHAR *t = (WCHAR *)b.data;
