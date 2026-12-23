@@ -8802,6 +8802,14 @@ src/ws2_32.cpp                 ^test_opt_ws2_select_1440\b
 src/ws2_32_sock.cpp            ^test_opt_ws2_select_1440\b
 src/ws2_32_internal.h          ^test_opt_ws2_select_1440\b
 tests/test_opt_ws2_select_1440.c ^test_opt_ws2_select_1440\b
+# test_net_state_1440 (tests/net_state_wakes.sh): what a socket still knows after a call that ended early
+src/ws2_32.cpp                 ^(test_net_state_1440|net_state_wakes)\b
+src/ws2_32_sock.cpp            ^(test_net_state_1440|net_state_wakes)\b
+src/ws2_32_ext.cpp             ^test_net_state_1440\b
+src/ws2_32_internal.h          ^(test_net_state_1440|net_state_wakes)\b
+src/writewatch.cpp             ^test_net_state_1440\b
+tests/net_state_wakes.sh       ^net_state_wakes\b
+tests/test_net_state_1440.c    ^(test_net_state_1440|net_state_wakes)\b
 src/pipe.cpp                                  ^test_perf_storm_pipe_async_1440\b
 src/iocp.cpp                                  ^test_perf_storm_pipe_async_1440\b
 src/uring.cpp                                 ^test_perf_storm_pipe_async_1440\b
