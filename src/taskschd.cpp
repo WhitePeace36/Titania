@@ -1726,11 +1726,12 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).result; return S_OK; }
     HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
-    /* its time triggers, disabled ones too: for the run times Windows reports they count (sweep169 runs.*.disabled_daily) */
+    /* its time triggers, each with its next run (INT64_MIN: not looked for yet); disabled ones too: for the run times Windows
+     * reports they count (sweep169 runs.*.disabled_daily) */
     static std::vector<std::pair<Node *, int64_t>> timed(Node *t)
     {
         std::vector<std::pair<Node *, int64_t>> r;
-        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) r.push_back({ k, TS_NEVER });
+        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) r.push_back({ k, INT64_MIN });
         return r;
     }
     HRESULT WINAPI get_NextRunTime(DATE *v) override
@@ -1800,7 +1801,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
          * the runs from the first on; such an end is before them all. count 0: 4062 at most (65,000 bytes). S_FALSE: there are
          * more up to the end. bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
         const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1;
-        int64_t a = first, b = TS_NEVER;
+        int64_t a = first, b = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years end with 30827) */
         auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
         if (bad(start, &a) || bad(end, &b)) { *count = 0; return E_INVALIDARG; }
         Node *t;
@@ -1811,10 +1812,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         while (got.size() <= want) {   /* (one more than wanted: are there more?) */
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
-                if (at <= a || at == TS_NEVER) at = next_fire(k, a, false, true);
+                if (at <= a) at = next_fire(k, a, false, true);
                 x = std::min(x, at);
             }
-            if (x == TS_NEVER || x > b) break;
+            if (x > b) break;
             for (auto &[k, at] : each) if (at == x) got.push_back(x);   /* (a moment of two triggers: twice) */
             a = x;
         }

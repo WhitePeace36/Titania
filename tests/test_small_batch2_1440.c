@@ -240,6 +240,23 @@ static void part_sched(void)
     CHECK(n == 1, "%d runs", n);
     n = sched_runs(DAILY(L"1969-12-01T10:00:00", L"<EndBoundary>1970-01-01T00:00:00Z</EndBoundary>"), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 0, "an EndBoundary of 1970: %d runs", n);
+    /* a SYSTEMTIME's last year is 30827: no run after it (inferred: Windows' answer for these is not recorded) */
+    static const struct { const WCHAR *trigger; SYSTEMTIME from; DWORD ask, n; SYSTEMTIME last; } far_[] = {
+        { DAILY(L"2027-01-01T10:00:00", L""), { 30827, 12, 0, 30 }, 5, 2, { 30827, 12, 0, 31, 10 } },
+        { L"<CalendarTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>29</Day></DaysOfMonth>"
+          L"<Months><February /></Months></ScheduleByMonth></CalendarTrigger>", { 2027, 1, 0, 1 }, 100000, 6984, { 30824, 2, 0, 29, 10 } },
+    };
+    for (int i = 0; i < 2; i++) {
+        IRegisteredTask *t = sched_reg(L"\\SB2F", far_[i].trigger);
+        SYSTEMTIME *times = NULL, from = far_[i].from, l = { 0 };
+        DWORD c = far_[i].ask;
+        HRESULT h = t ? IRegisteredTask_GetRunTimes(t, &from, NULL, &c, &times) : E_FAIL;
+        if (h >= 0 && c) l = times[c - 1];
+        CHECK(h == S_OK && c == far_[i].n && l.wYear == far_[i].last.wYear && l.wMonth == far_[i].last.wMonth && l.wDay == far_[i].last.wDay && l.wHour == 10,
+              "to the last year %d: %#lx, %lu runs, the last %d-%d-%d %d:00", i, (unsigned long)h, c, l.wYear, l.wMonth, l.wDay, l.wHour);
+        if (h >= 0) CoTaskMemFree(times);
+        sched_del(t, L"\\SB2F");
+    }
     /* blanks around a value, which the schema allows */
     n = sched_runs(DAILY(L" 2027-01-01T10:00:00 ", L""), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 2, "a StartBoundary with blanks: %d runs", n);
