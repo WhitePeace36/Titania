@@ -23,7 +23,7 @@ static volatile LONG fails;
 
 /* ---- server: a thread per connection, keep-alive unless the path is /close; /stall never sends its whole body.
  * /echo answers with the request's cookies, /ck?<cookie> too and sets that cookie; /rel?<cookie> sets it and redirects
- * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1 ---- */
+ * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1; /loop redirects to itself ---- */
 typedef struct { SOCKET lst; USHORT port, peer; volatile LONG stop, open, accepted, cookies; } server_t;
 typedef struct { server_t *sv; SOCKET s; } conn_t;
 
@@ -54,6 +54,12 @@ static DWORD WINAPI conn_proc(LPVOID p)
             have = 0;
             int n = sprintf(resp, "HTTP/1.1 %s\r\n%s%sContent-Length: %d\r\n\r\n%.*s", *to ? "302 Found" : "200 OK", set, to, k, k, ck ? ck : "");
             if (send(c.s, resp, n, 0) != n) break;
+            continue;
+        }
+        if (!strncmp(req, "GET /loop ", 10)) {
+            static const char again[] = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n";
+            have = 0;
+            if (send(c.s, again, sizeof again - 1, 0) != sizeof again - 1) break;
             continue;
         }
         BOOL cl = !strncmp(req, "GET /close ", 11);
@@ -347,6 +353,25 @@ static void run(BOOL inet, server_t *sv, server_t *sv2)
     CHECK(!sv->open && !sv2->open, "%ld + %ld connections open after the session closed", sv->open, sv2->open);
 }
 
+/* Bug: a request that went out and then failed (here: too many redirects) while WinHttpSendRequest was still busy
+ * failed the send; the failure belongs to WinHttpReceiveResponse. The callback keeps it busy long enough. */
+static void CALLBACK slow_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    if (status == WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER) Sleep(300);
+}
+static void send_then_fail(server_t *sv)
+{
+    HINTERNET ses = WinHttpOpen(L"curl-share", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, L"127.0.0.1", ntohs(sv->port), 0) : NULL;
+    HINTERNET r = con ? WinHttpOpenRequest(con, L"GET", L"/loop", NULL, NULL, NULL, 0) : NULL;
+    DWORD max = 1;
+    CHECK(r && WinHttpSetOption(r, WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS, &max, sizeof max), "max redirects gle=%lu", GetLastError());
+    CHECK(WinHttpSetStatusCallback(r, slow_cb, WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER, 0) != WINHTTP_INVALID_STATUS_CALLBACK, "callback gle=%lu", GetLastError());
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0), "send of a redirect loop gle=%lu", GetLastError());
+    CHECK(!WinHttpReceiveResponse(r, NULL) && GetLastError() == ERROR_WINHTTP_REDIRECT_FAILED, "redirect loop: response gle=%lu", GetLastError());
+    WinHttpCloseHandle(r); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+}
+
 int main(void)
 {
     WSADATA w;
@@ -375,6 +400,7 @@ int main(void)
 
     run(FALSE, &sv[0], &sv[1]);
     cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
+    send_then_fail(&sv[0]);
     CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie, "wininet exports");
     if (i_open && i_open_url && i_read && i_close && i_set_cookie) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
 

@@ -1846,7 +1846,9 @@ bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
     pthread_mutex_lock(&r->mu);
     while (!r->done && !r->headers_done && !(bytes ? r->up_sent >= bytes : r->sent))
         pthread_cond_wait(&r->cv, &r->mu);
-    bool ok = r->err == TT_HTTP_OK || !r->done;
+    /* a transfer that went out (on_prereq noted the peer, or a response came) and failed since: the response fails, not the send */
+    bool out = !r->cancel && (r->status || !r->conn_info.remote_ip.empty()) && r->up_sent >= bytes;
+    bool ok = r->err == TT_HTTP_OK || !r->done || out;
     pthread_mutex_unlock(&r->mu);
     return ok;
 }
