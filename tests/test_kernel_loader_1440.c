@@ -662,6 +662,36 @@ static void link_to_file(const WCHAR *cwd)
     }
     RemoveDirectoryW(L"bs_dfile"); RemoveDirectoryW(L"bs_jfile"); DeleteFileW(L"bs_save");
 }
+/* a file that appears at the target of a directory's dangling link while the link is opened to be cut keeps its bytes */
+static volatile LONG g_appears;
+static DWORD WINAPI appear(void *arg)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    LONG *emptied = arg;
+    for (int i = 0; i < 3000 && !*emptied; i++) {
+        if (!MoveFileW(L"bs_save", L"no_such_dir") || !MoveFileW(L"no_such_dir", L"bs_save") || !GetFileAttributesExW(L"bs_save", GetFileExInfoStandard, &fa)) { *emptied = -1; break; }
+        if (fa.nFileSizeLow != 8) *emptied = i + 1;
+    }
+    g_appears = 0;
+    return 0;
+}
+static void link_to_nothing(void)
+{
+    LONG emptied = 0, opened = 0;
+    DWORD n;
+    HANDLE h = CreateFileW(L"bs_save", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(WriteFile(h, "savegame", 8, &n, NULL) && n == 8 && CloseHandle(h), "write");
+    CHECK(CreateSymbolicLinkW(L"bs_ddir", L"no_such_dir", 3), "link");
+    g_appears = 1;
+    HANDLE t = CreateThread(NULL, 0, appear, &emptied, 0, NULL);
+    for (int i = 0; g_appears; i++) {
+        h = CreateFileW(L"bs_ddir", GENERIC_WRITE, 7, NULL, TRUNCATE_EXISTING, i & 1 ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+        if (h != INVALID_HANDLE_VALUE) { opened++; CloseHandle(h); }
+    }
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(!emptied && !opened, "a file appears behind a directory's link: emptied in round %ld, opened %ld times", emptied, opened);
+    RemoveDirectoryW(L"bs_ddir"); DeleteFileW(L"bs_save");
+}
 static __attribute__((noinline)) void test_backslash(void)
 {
     static const WCHAR *const n[] = { L"bs_dangling", L"bs_flink", L"bs_dlink", L"bs_junc", L"bs_file", L"bs_missing" };
@@ -760,6 +790,7 @@ static __attribute__((noinline)) void test_backslash(void)
     RemoveDirectoryW(L"bs_ddir");
     RemoveDirectoryW(L"bs_loop");
     link_to_file(cwd);
+    link_to_nothing();
     /* DeleteVolumeMountPoint of what is no mounted volume; the last one is a junction to a folder that is not there */
     CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
     for (int i = 0; i < 7; i++) {

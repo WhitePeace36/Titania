@@ -882,6 +882,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
                 return INVALID_HANDLE_VALUE;
             }
+            /* no open: a file that appears at the target meanwhile would be emptied */
+            if (as_dir && !existed && disp == TRUNCATE_EXISTING) { free(up); set_file_win_err(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
             if (as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
                 if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                     free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
