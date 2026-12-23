@@ -1,5 +1,6 @@
 #!/bin/sh
 # folders.sh FOLDER_OF_THE_TESTS PART...: test_folders_1440.exe with an empty folder on each of two file systems and a readdir as strict as POSIX allows.
+. "$(dirname "$0")/in_sandbox.sh"
 B=$1; shift
 T=$B/../titania X=$B/test_folders_1440.exe
 D=$(mktemp -d /tmp/ttfo-XXXXXX) O=$(mktemp -d /dev/shm/ttfo-XXXXXX) || exit 1

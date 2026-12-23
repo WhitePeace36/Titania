@@ -1,5 +1,6 @@
 #!/bin/sh
 # short_names.sh FOLDER_OF_THE_TESTS PART...: test_short_names_1440.exe with the host folders, limits and starts it needs.
+. "$(dirname "$0")/in_sandbox.sh"
 B=$1; shift
 T=${TT_RUNTIME:-$B/../titania} X=$B/test_short_names_1440.exe
 D=$(mktemp -d /tmp/ttsn-XXXXXX) O=$(mktemp -d /dev/shm/ttsn-XXXXXX) || exit 1

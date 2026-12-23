@@ -1,5 +1,6 @@
 # . registry_steps.sh after in_sandbox.sh: what tests/registry_save.sh and tests/registry_speed.sh share. $R: the runtime, $EXE: the test
 # program, $T: a folder of the test, $what: the case, $fail: 1 once something was wrong.
+. "$(dirname "$0")/in_sandbox.sh"
 # step NAME [ARG...]: one process, which must say "NAME OK" and end with 0
 step() {
     out=$(timeout 60 "$R" "$EXE" "$@" 2>"$T/err"); rc=$?
