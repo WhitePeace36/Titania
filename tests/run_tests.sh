@@ -1016,8 +1016,10 @@ run_serial "threads: another process's settings while its handle broker is busy 
 run_serial "threads: a child stopped from Linux (SIGSTOP) costs no wait and is not changed late" "LINUX STOPPED OK" sh -c '../titania threads.exe linux-stopped | while IFS= read -r l; do
         printf "%s\n" "$l"; set -- $l; case "$1" in STOPME) kill -STOP $2 ;; CONTME) kill -CONT $2 ;; esac; done'
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe part=rest
+par_group files_suspended   # the same files: side by side the second one found the first one's lock and ended
 run "files suspended 1 (SuspendThread of a thread inside the lock check hangs no other transfer; the first 2.5 s of 5)" "FILES OK" ../titania files.exe part=suspended_io_1
 run "files suspended 2 (the same, the other 2.5 s)" "FILES OK" ../titania files.exe part=suspended_io_2
+par_group ""
 run "files lock spinners (an unlock or a lock conversion lets no other process in between)" "FILES OK" ../titania files.exe part=test_lock_review_fixes
 run "files across processes (LockFile ranges, transfers on locked ranges and file ids seen by another process)" "FILES OK" ../titania files.exe part=lock_cross,lock_io,file_ids
 run "files ntpaths (NT paths and QueryDosDevice without a listing of all drives and disks; links and drives that come and go)" "FILES NTPATHS OK" env TITANIA_TEST_HOOKS=1 ../titania files.exe ntpaths

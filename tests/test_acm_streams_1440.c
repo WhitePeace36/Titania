@@ -10,7 +10,7 @@ static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
 enum { OPEN_ = 0x604C, CLOSE_ = 0x604D, CONVERT_ = 0x604F, SUGGEST_ = 0x601B, DRV_OPEN_ = 3 };
 
-#pragma pack(push, 1)
+#pragma pack(push, 1)   /* msacmdrv.h: all of them (bug: instance and suggest had natural alignment, as the runtime then) */
 typedef struct {
     DWORD cbStruct, fdwStatus; DWORD_PTR dwUser;
     BYTE *pbSrc; DWORD cbSrcLength, cbSrcLengthUsed; DWORD_PTR dwSrcUser;
@@ -18,11 +18,11 @@ typedef struct {
     DWORD fdwConvert; void *padshNext; DWORD fdwDriver; DWORD_PTR dwDriver; DWORD fdwPrepared; DWORD_PTR dwPrepared;
     BYTE *pbPreparedSrc; DWORD cbPreparedSrcLength; BYTE *pbPreparedDst; DWORD cbPreparedDstLength;
 } header;
-#pragma pack(pop)
 typedef struct {
     DWORD cbStruct; void *src, *dst, *filter; DWORD_PTR callback, instance; DWORD open, driver; DWORD_PTR id; HANDLE has;
 } instance;
 typedef struct { DWORD cbStruct, fdwSuggest; void *src; DWORD cbSrc; void *dst; DWORD cbDst; } suggest;
+#pragma pack(pop)
 typedef LRESULT (WINAPI *driver_proc)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
 typedef struct { driver_proc dp; DWORD_PTR did; instance enc, dec; WAVEFORMATEX pcm; BYTE coded[64]; } codec;
 typedef struct { codec *c; instance *si; BYTE *src, *dst; DWORD ns, nd; volatile LONG state; LRESULT st; DWORD used; } job;
