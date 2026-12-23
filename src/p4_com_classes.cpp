@@ -15743,7 +15743,14 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->CopyTo(dst, cb, r, w); }
+        if (bs && bs->ptr) {
+            /* the stream inside does not know the wrappers around itself: it gets the stream inside the target */
+            ComBox<IStream_> to;
+            if (dst && tt_probe_com_iface(dst, 5, true) && *(void **)dst == *(void **)static_cast<IStream_ *>(this) &&
+                static_cast<SpStreamObj *>(dst)->snap_open_stream(&to) >= 0 && to && to->ptr) dst = to->ptr;
+            tt::AppCall app;
+            return bs->ptr->CopyTo(dst, cb, r, w);
+        }
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         std::vector<uint8_t> chunk;
         pthread_mutex_lock(&mu_);

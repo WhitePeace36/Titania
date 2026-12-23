@@ -279,6 +279,9 @@ public:
         if (kind == INNER) {
             if (!tt_probe_com_iface(inner, 8, true)) return E_NOTIMPL;
             if (dst && !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+            /* the stream inside does not know the wrappers around itself: it gets the stream inside the target */
+            while (dst && *(void **)dst == *(void **)static_cast<IStream_ *>(this) && static_cast<WicStream *>(dst)->kind == INNER)
+                dst = static_cast<WicStream *>(dst)->inner;
             tt::AppCall app;
             return inner->CopyTo(dst, n, rd, wr);
         }

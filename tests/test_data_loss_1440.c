@@ -667,10 +667,36 @@ static void targets(void)
     DeleteFileW(file);
 }
 
+/* wrappers that hand CopyTo on to the IStream inside: the target can be the wrapper itself */
+static void wrappers(void)
+{
+    static const GUID wic = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } }, iid_wic = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } },
+        sp = { 0x715d9c59, 0x4442, 0x11d2, { 0x96, 0x05, 0x00, 0xc0, 0x4f, 0x8e, 0xe6, 0x28 } }, iid_sp = { 0x12e3cca9, 0x7518, 0x44c5, { 0xa5, 0xe7, 0xba, 0x5a, 0x79, 0xcb, 0x92, 0x9e } },
+        wave = { 0xc31adbae, 0x527f, 0x4ff5, { 0xa2, 0x30, 0xf6, 0x2b, 0xb6, 0x1f, 0xf7, 0x0c } };
+    static const WAVEFORMATEX fmt = { 1, 1, 22050, 44100, 2, 16, 0 };
+    IUnknown *f = NULL; IStream *hg = NULL, *s[2] = { NULL, NULL }, *c = NULL; int k;
+    HR(CoCreateInstance(&wic, NULL, CLSCTX_INPROC_SERVER, &iid_wic, (void **)&f), S_OK); HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK);
+    for (k = 0; k < 2 && f; k++) { HR(((HRESULT (WINAPI *)(void *, IStream **))(*(void ***)f)[14])(f, &s[k]), S_OK); HR(((HRESULT (WINAPI *)(void *, IStream *))(*(void ***)s[k])[14])(s[k], hg), S_OK); }   /* CreateStream, InitializeFromIStream */
+    if (s[1]) { HR(IStream_Clone(s[0], &c), S_OK); same_stream(s[0], c, "WIC stream"); IStream_Release(c); one_position(s[0], s[1], "WIC stream to a second one"); IStream_Release(s[0]); IStream_Release(s[1]); IUnknown_Release(f); }
+    s[0] = s[1] = NULL;
+    for (k = 0; k < 2; k++) { HR(CoCreateInstance(&sp, NULL, CLSCTX_INPROC_SERVER, &iid_sp, (void **)&s[k]), S_OK); if (s[k]) HR(((HRESULT (WINAPI *)(void *, IStream *, REFIID, const WAVEFORMATEX *))(*(void ***)s[k])[15])(s[k], hg, &wave, &fmt), S_OK); }   /* SetBaseStream */
+    if (s[1]) { same_stream(s[0], NULL, "speech stream"); one_position(s[0], s[1], "speech stream to a second one"); IStream_Release(s[0]); IStream_Release(s[1]); }
+    IStream_Release(hg);
+    /* a stream of urlmon takes no Write: the copy fails and changes nothing */
+    WCHAR dir[MAX_PATH], file[MAX_PATH], url[MAX_PATH + 8]; ULARGE_INTEGER n, r, w; LARGE_INTEGER z = { { 0 } }; ULONG got = 0; HRESULT h; FILE *o;
+    FN(HRESULT, URLOpenBlockingStreamW, "urlmon.dll", (IUnknown *, const WCHAR *, IStream **, DWORD, void *));
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file); _snwprintf(url, MAX_PATH + 8, L"file:///%ls", file);
+    o = _wfopen(file, L"wb"); CHECK(o && fwrite(pat, 1, BIG, o) == BIG, "cannot write %ls", file); if (o) fclose(o);
+    HR(URLOpenBlockingStreamW(NULL, url, &c, 0, NULL), S_OK); n.QuadPart = BIG; h = IStream_CopyTo(c, c, n, &r, &w);
+    IStream_Seek(c, z, STREAM_SEEK_SET, NULL); IStream_Read(c, got_, sizeof got_, &got);
+    CHECK(FAILED(h) && got == BIG && !memcmp(got_, pat, BIG), "urlmon stream onto itself = %08lx, size %lu, or other bytes", (unsigned long)h, got);
+    IStream_Release(c); DeleteFileW(file);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert }, { "siblings", siblings },
-        { "copies-media", media }, { "copies-random", random_access }, { "copies-targets", targets } };
+        { "copies-media", media }, { "copies-random", random_access }, { "copies-targets", targets }, { "copies-wrappers", wrappers } };
     unsigned i;
     need_own_prefix();
     CoInitialize(NULL);
