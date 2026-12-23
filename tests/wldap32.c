@@ -109,22 +109,19 @@ static DWORD WINAPI mock_ldap_server(void *arg)
     return 0;
 }
 
-/* the server answers a search with the first bytes of a reply and nothing more, waits until the client drops that
- * connection, then answers a compare on a new one */
+/* the server answers a search with the first bytes of a reply, sends the rest of it once the client has given the search up,
+ * then answers a compare; no other connection may come */
+static int g_partial_abandon, g_partial_second;
 static DWORD WINAPI mock_ldap_partial(void *arg)
 {
     struct mock_srv *ms = (struct mock_srv *)arg;
     unsigned char buf[1024];
     SOCKET c = accept(ms->listen_sock, NULL, NULL);
     if (c == INVALID_SOCKET) return 1;
-    if (recv_ber_msg(c, buf, sizeof(buf)) > 0) {
-        static const unsigned char part[] = { 0x30, 0x3b, 0x02, 0x01, 0x01, 0x64 };   /* a SearchResultEntry's start */
-        send(c, (const char *)part, sizeof(part), 0);
-    }
-    while (recv(c, (char *)buf, sizeof buf, 0) > 0) {}   /* (a request on this connection now is never answered) */
-    closesocket(c);
-    c = accept(ms->listen_sock, NULL, NULL);
-    if (c == INVALID_SOCKET) return 1;
+    static const unsigned char entry[] = { 0x30, 0x0f, 0x02, 0x01, 0x01, 0x64, 0x0a, 0x04, 0x06, 'c', 'n', '=', 'a', 'b', 'c', 0x30, 0x00 };
+    if (recv_ber_msg(c, buf, sizeof(buf)) > 0) send(c, (const char *)entry, 6, 0);
+    if (recv_ber_msg(c, buf, sizeof(buf)) > 5) g_partial_abandon = buf[5] == 0x50 && buf[6] == 1 && buf[7] == 1;   /* (of message 1) */
+    send(c, (const char *)entry + 6, sizeof(entry) - 6, 0);
     int n = recv_ber_msg(c, buf, sizeof(buf));
     if (n > 5 && buf[2] == 0x02 && buf[3] == 0x01 && buf[5] == 0x6E) {   /* CompareRequest: compareTrue */
         unsigned char resp[] = { 0x30, 0x0c, 0x02, 0x01, buf[4], 0x6f, 0x07, 0x0a, 0x01, 0x06, 0x04, 0x00, 0x04, 0x00 };
@@ -132,12 +129,20 @@ static DWORD WINAPI mock_ldap_partial(void *arg)
     }
     recv_ber_msg(c, buf, sizeof(buf));
     closesocket(c);
+    fd_set f;
+    struct timeval none = { 0, 0 };
+    FD_ZERO(&f);
+    FD_SET(ms->listen_sock, &f);
+    g_partial_second = select(0, &f, NULL, NULL, &none);
     return 0;
 }
 
-/* a reply that times out half read leaves the connection out of step: it is dropped and the next call reconnects
+/* A reply that times out half read: the connection and its bind stay, the server gets an abandon, the rest of the old reply is
+ * read and thrown away by the next call. RECORDED (Windows 11 10.0.26100, tools/win_probe/sweep150_oracle.c: q1440.timeout.
+ * ldap_search_stW.1_s.6_bytes_rest_after_1.8_s.*: 85, connections=1, c1:search c1:abandon c1:compare). The test expected a new
+ * connection here before, which would come without the bind.
  * (bug: the rest of the old reply, or the next one's bytes, were read as headers for good) */
-static void test_partial_reply_reconnects(void)
+static void test_partial_reply_keeps_connection(void)
 {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -163,6 +168,8 @@ static void test_partial_reply_reconnects(void)
         CHECK(ldap_unbind_s(ld) == LDAP_SUCCESS);
     }
     if (th) { CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0); CloseHandle(th); }
+    CHECK(g_partial_abandon == 1);
+    CHECK(g_partial_second == 0);
     closesocket(ms.listen_sock);
     WSACleanup();
 }
@@ -557,7 +564,7 @@ int main(void)
     test_utf8_and_dn_helpers();
     test_controls_and_options();
     test_network_and_wire();
-    test_partial_reply_reconnects();
+    test_partial_reply_keeps_connection();
     if (!fails) printf("WLDAP32 OK\n");
     return fails != 0;
 }

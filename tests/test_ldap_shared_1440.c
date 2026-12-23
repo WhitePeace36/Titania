@@ -63,6 +63,9 @@ static BOOL ended(HANDLE th, DWORD ms, const char *what)
     return ok;
 }
 static DWORD WINAPI unbinder(void *ld) { return ldap_unbind_s(ld); }
+/* RECORDED (Windows 11 10.0.26100, tools/win_probe/sweep150_oracle.c): what a waiting call gets when another thread unbinds
+ * (q1440.unbind.ldap_unbind.while_ldap_search_s_waits, .server_does_not_read.*: 88) */
+#define ENDED_BY_UNBIND LDAP_USER_CANCELLED
 
 static BOOLEAN __cdecl accept_cert(PLDAP ld, PCCERT_CONTEXT *cert)
 {
@@ -105,6 +108,7 @@ static DWORD WINAPI tls_starter(void *p)
     call *c = p;
     ULONG server = 0;
     c->rc = ldap_start_tls_sA(c->ld, &server, NULL, NULL, NULL);
+    c->good = (LONG)server;
     return 0;
 }
 static void start_other(call *c, LDAP *ld, int n, LPTHREAD_START_ROUTINE f)
@@ -170,6 +174,8 @@ static void timeout_test(void)
     send(p.s, (char *)r, 6, 0);
     ended(a.th, 1500, "the search with a timeout");
     CHECK(a.rc == LDAP_TIMEOUT, "the search with a timeout: %lu", a.rc);
+    /* (RECORDED: q1440.timeout.ldap_search_stW.1_s.no_answer.*, .6_bytes_rest_after_1.8_s.*: the server gets an abandon) */
+    CHECK(next_request(&p, 1500) && p.op == 0x50, "after the search with a timeout came %02x, not the abandon", p.op);
     Sleep(100);
     send(p.s, (char *)r + 6, sizeof r - 6, 0);
     ended(b.th, 1500, "the request whose reply came in two pieces");
@@ -246,11 +252,31 @@ static void large_test(void)
     HANDLE th = CreateThread(NULL, 0, unbinder, ld, 0, NULL);
     ended(th, 1500, "ldap_unbind_s while a request is sent");
     ended(b.th, 1500, "a request being sent during ldap_unbind_s");
-    CHECK(b.rc == LDAP_SERVER_DOWN, "a request being sent during ldap_unbind_s: %lu", b.rc);
+    CHECK(b.rc == ENDED_BY_UNBIND, "a request being sent during ldap_unbind_s: %lu", b.rc);
     closesocket(p.s);
 }
 
-/* StartTLS waits for the requests on their way, not for those that keep coming after it */
+/* the server says no: ldap_start_tls_s gives LDAP_OTHER and the server's code, and the connection goes on (RECORDED:
+ * q1440.tls.ldap_start_tls_sW.refused_by_the_server) */
+static void refused_starttls(peer *p, LDAP *ld)
+{
+    call a, t;
+    start_other(&t, ld, 1, tls_starter);
+    int id = next_request(p, 1500);
+    CHECK(id && p->op == 0x77, "%02x instead of StartTLS", p->op);
+    CHECK(next_request(p, 100) == 0, "%02x beside StartTLS", p->op);
+    unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
+    send(p->s, (char *)r, sizeof r, 0);
+    ended(t.th, 1500, "a refused ldap_start_tls_s");
+    CHECK(t.rc == LDAP_OTHER && t.good == 2, "a refused ldap_start_tls_s: %lu, the server's code %ld", t.rc, t.good);
+    start(&a, ld, 1);
+    answer(p, next_request(p, 1500), 6);
+    ended(a.th, 1500, "a request after a refused StartTLS");
+    CHECK(a.rc == LDAP_COMPARE_TRUE, "a request after a refused StartTLS: %lu", a.rc);
+}
+
+/* StartTLS beside requests on their way is refused at once and nothing is sent (RECORDED: q1440.tls.ldap_start_tls_sW.
+ * a_search_outstanding, .server_agrees); the others go on, and when they are over it is sent */
 static void starttls_test(void)
 {
     peer p;
@@ -262,35 +288,33 @@ static void starttls_test(void)
     for (int i = 0; i < 3; i++) start(&c[i], ld, 25);
     while (answered < 75) {
         int id = n < 3 ? next_request(&p, n < 2 ? 1000 : 50) : 0;
-        if (id && p.op == 0x77) {   /* StartTLS; refused, so the connection goes on */
-            CHECK(answered < 60, "StartTLS was sent after %d requests", answered);
-            CHECK(n == 0, "StartTLS was sent with %d requests on their way", n);
-            unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
-            send(p.s, (char *)r, sizeof r, 0);
-            ended(t.th, 1500, "ldap_start_tls_s");
-            CHECK(t.rc == LDAP_PROTOCOL_ERROR, "a refused ldap_start_tls_s: %lu", t.rc);
-            t.th = NULL;
-            continue;
-        }
+        CHECK(!id || p.op != 0x77, "StartTLS was sent with %d requests on their way", n);
         if (id) ids[n++] = id;
         if (!n) break;
         if (n < 2 && id) continue;   /* (always one on its way, as long as others come) */
         answer(&p, ids[0], 6);
         memmove(ids, ids + 1, --n * sizeof *ids);
-        if (++answered == 10) start_other(&t, ld, 1, tls_starter);
+        if (++answered == 10) {
+            start_other(&t, ld, 1, tls_starter);
+            ended(t.th, 1000, "StartTLS beside other requests");
+            CHECK(t.rc == LDAP_UNWILLING_TO_PERFORM && t.good == 0, "StartTLS beside %d requests: %lu, the server's code %ld", n, t.rc, t.good);
+        }
         Sleep(2);
     }
-    CHECK(answered == 75 && !t.th, "%d requests, StartTLS %s", answered, t.th ? "never came" : "came");
+    CHECK(answered == 75, "%d requests", answered);
     for (int i = 0; i < 3; i++) {
         ended(c[i].th, 1500, "a thread beside StartTLS");
         CHECK(c[i].good == 25, "a thread beside StartTLS: %ld of 25 answers", c[i].good);
     }
     if (g_fail) return;
+    refused_starttls(&p, ld);
+    if (g_fail) return;
     ldap_unbind_s(ld);
     closesocket(p.s);
 }
 
-/* ldap_abandon waits for a request that is being sent, StartTLS comes meanwhile: nothing plain may go out beside it */
+/* ldap_abandon beside a request that is being sent comes back at once and does not hurt it, StartTLS is refused at once: nothing
+ * plain goes out beside either (RECORDED: q1440.unbind.ldap_abandon.server_does_not_read.20_MB_being_sent) */
 static DWORD WINAPI abandoner(void *ld) { return ldap_abandon(ld, 99); }
 static void abandon_test(void)
 {
@@ -304,27 +328,36 @@ static void abandon_test(void)
     start_other(&b, ld, 1, big_comparer);
     being_sent(&p);
     HANDLE th = CreateThread(NULL, 0, abandoner, ld, 0, NULL);
-    Sleep(50);
+    ended(th, 1000, "ldap_abandon beside a request that is being sent");
     start_other(&t, ld, 1, tls_starter);
-    Sleep(50);
+    ended(t.th, 1000, "StartTLS beside a request that is being sent");
+    CHECK(t.rc == LDAP_UNWILLING_TO_PERFORM, "StartTLS beside a request that is being sent: %lu", t.rc);
     int id = big_request(&p);
-    Sleep(100);
+    CHECK(id, "the large request did not arrive whole");
     answer(&p, id, 6);
     ended(b.th, 1500, "the large request");
-    id = next_request(&p, 1500);
-    CHECK(id && p.op == 0x77, "after the large request came %02x, not StartTLS", p.op);
-    CHECK(next_request(&p, 200) == 0, "%02x beside StartTLS", p.op);
-    unsigned char r[] = { 0x30, 12, 2, 1, (unsigned char)id, 0x78, 7, 10, 1, 2, 4, 0, 4, 0 };
-    send(p.s, (char *)r, sizeof r, 0);
-    ended(t.th, 1500, "a refused ldap_start_tls_s");
-    CHECK(next_request(&p, 1500) && p.op == 0x50, "ldap_abandon after StartTLS: %02x", p.op);
-    ended(th, 1500, "ldap_abandon");
+    CHECK(b.rc == LDAP_COMPARE_TRUE, "the large request: %lu", b.rc);
+    CHECK(next_request(&p, 1500) && p.op == 0x50, "after the large request came %02x, not the abandon", p.op);
+    if (g_fail) return;
+    refused_starttls(&p, ld);
     if (g_fail) return;
     ldap_unbind_s(ld);
     closesocket(p.s);
 }
 
-/* StartTLS that fails after the server's yes: the connection cannot go on, the next request gets a new one */
+/* a request, and no connection for it */
+static BOOL new_connection(int ms)
+{
+    fd_set f;
+    struct timeval tv = { ms / 1000, ms % 1000 * 1000 };
+    FD_ZERO(&f);
+    FD_SET(g_listen, &f);
+    return select(0, &f, NULL, NULL, &tv) == 1;
+}
+
+/* StartTLS that fails after the server's yes: the session is over. No later call goes out, on no connection, least of all in clear
+ * text on a new one (RECORDED: q1440.tls.ldap_start_tls_sW.garbage_for_the_hello, .closed_after_the_hello,
+ * .bytes_behind_the_answer: 82, then 81 and one connection) */
 static void broken_starttls_test(void)
 {
     static const char behind[3][4] = { "", "abc", { 0x30, 5, 2 } };   /* no TLS behind the answer; plain bytes in one piece with it */
@@ -351,17 +384,17 @@ static void broken_starttls_test(void)
             CHECK(n == 0 || WSAGetLastError() != WSAETIMEDOUT, "the connection stays open after a failed handshake");
         }
         ended(t.th, 1500, "a broken StartTLS");
-        CHECK(t.rc == LDAP_LOCAL_ERROR, "a broken StartTLS (%d): %lu", extra, t.rc);
+        CHECK(t.rc == LDAP_LOCAL_ERROR && t.good == 0, "a broken StartTLS (%d): %lu, the server's code %ld", extra, t.rc, t.good);
         if (g_fail) return;
         closesocket(p.s);
-        start(&a, ld, 1);
-        p.s = accept(g_listen, NULL, NULL);
-        p.have = 0;
-        answer(&p, next_request(&p, 1500), 6);
-        ended(a.th, 1500, "a request after a broken StartTLS");
-        CHECK(a.rc == LDAP_COMPARE_TRUE, "a request after a broken StartTLS: %lu", a.rc);
+        for (int i = 0; i < 2; i++) {
+            start(&a, ld, 1);
+            CHECK(!new_connection(i ? 0 : 150), "a new connection after a broken StartTLS (%d)", extra);
+            ended(a.th, 1500, "a request after a broken StartTLS");
+            CHECK(a.rc == LDAP_SERVER_DOWN, "a request after a broken StartTLS (%d): %lu", extra, a.rc);
+        }
+        if (g_fail) return;
         ldap_unbind_s(ld);
-        closesocket(p.s);
     }
 }
 
@@ -404,7 +437,7 @@ static void flood_test(void)
     t = GetTickCount64() - t;
     CHECK(t < 100, "ldap_unbind_s behind a server that sends without a pause: %lu ms", (ULONG)t);
     ended(a.th, 1500, "a search during ldap_unbind_s");
-    CHECK(a.rc == LDAP_SERVER_DOWN, "a search during ldap_unbind_s: %lu", a.rc);
+    CHECK(a.rc == ENDED_BY_UNBIND, "a search during ldap_unbind_s: %lu", a.rc);
     closesocket(p.s);
 }
 
@@ -438,7 +471,7 @@ static void keys_test(int port)
     t = GetTickCount64() - t;
     CHECK(t < 1000, "ldap_unbind_s behind KeyUpdates: %lu ms", (ULONG)t);
     ended(a.th, 1500, "a search during ldap_unbind_s");
-    CHECK(a.rc == LDAP_SERVER_DOWN, "a search during ldap_unbind_s: %lu", a.rc);
+    CHECK(a.rc == ENDED_BY_UNBIND, "a search during ldap_unbind_s: %lu", a.rc);
 
     ld = tls_session(port);
     g_base = "cn=never";
@@ -584,7 +617,7 @@ int main(int argc, char **argv)
     HANDLE th = CreateThread(NULL, 0, unbinder, ld, 0, NULL);
     ended(th, 1500, "ldap_unbind_s during a request");
     ended(b.th, 1500, "a request during ldap_unbind_s");
-    CHECK(b.rc == LDAP_SERVER_DOWN, "a request during ldap_unbind_s: %lu", b.rc);
+    CHECK(b.rc == ENDED_BY_UNBIND, "a request during ldap_unbind_s: %lu", b.rc);
     closesocket(p.s);
 
     static void (*const part[])(void) = { timeout_test, large_test, starttls_test, abandon_test, broken_starttls_test, flood_test };

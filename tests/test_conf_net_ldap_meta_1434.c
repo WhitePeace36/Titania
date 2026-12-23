@@ -564,8 +564,22 @@ static DWORD WINAPI mock_ldap_server(void *arg)
     if (cs == INVALID_SOCKET) return 0;
     BYTE buf[512];
     for (;;) {
-        int n = recv(cs, (char *)buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        /* one message, not what one recv gives: ldap_addA does not wait for its reply, so two may come together */
+        int n = 0, len = 2;
+        while (n < len) {
+            int r = recv(cs, (char *)buf + n, len - n, 0);
+            if (r <= 0) goto out;
+            n += r;
+            if (n != len) continue;
+            if (n == 2 && (buf[1] & 0x80)) len = 2 + (buf[1] & 0x7f);
+            else if (n <= 6 && n == ((buf[1] & 0x80) ? 2 + (buf[1] & 0x7f) : 2)) {
+                int body = 0;
+                if (buf[1] & 0x80) for (int i = 2; i < n; i++) body = body << 8 | buf[i];
+                else body = buf[1];
+                if (body < 5 || body > (int)sizeof(buf) - n) goto out;
+                len = n + body;
+            }
+        }
         /* Parse BER SEQUENCE { INTEGER msgid, [APP tag] ... } */
         if (n < 7 || buf[0] != 0x30) break;
         int pos = (buf[1] & 0x80) ? (2 + (buf[1] & 0x7f)) : 2;
@@ -593,6 +607,7 @@ static DWORD WINAPI mock_ldap_server(void *arg)
         resp[p++] = 0x04; resp[p++] = 0;
         send(cs, (const char *)resp, p, 0);
     }
+out:
     closesocket(cs);
     return 0;
 }

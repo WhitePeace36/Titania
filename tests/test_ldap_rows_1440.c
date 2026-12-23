@@ -1,0 +1,529 @@
+/* Wave 1440: what Windows 11 10.0.26100 does with an LDAP session whose server stops, refuses StartTLS or goes away. Every row is
+ * RECORDED (tools/win_probe/sweep150_oracle.c, rows q1440.timeout.*, q1440.tls.*, q1440.udp.*, q1440.unbind.*, x64 = x86; its times
+ * are shorter here) unless a check says otherwise. The server counts its connections and writes down what reaches it in clear text:
+ * no automatic new connection may have less protection, or another identity, than the one before it.
+ * usage: test_ldap_rows_1440.exe [TLSPORT]   (the TLS 1.3 port of tests/tls_duplex.py: only what needs a TLS server) */
+#include <winsock2.h>
+#include <windows.h>
+#include <winldap.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+
+static int g_fail;
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
+
+/* ==== the server. What it does with a search or StartTLS depends on g_mode ==== */
+enum { NORMAL, NOTHING, REST_LATER, DRIP, STOPS, REFUSE, GARBAGE, CLOSE, EXTRA, NOREAD, HANG_UP, ENTRIES, RELAY };
+static volatile LONG g_mode, g_conns, g_live, g_cut;
+static int g_tls_port;
+static USHORT g_port;
+static char g_log[1024];
+static CRITICAL_SECTION g_lk;
+static void saw(const char *f, ...)
+{
+    va_list a;
+    EnterCriticalSection(&g_lk);
+    va_start(a, f);
+    size_t n = strlen(g_log);
+    if (n < sizeof g_log - 40) vsnprintf(g_log + n, sizeof g_log - n, f, a);
+    va_end(a);
+    LeaveCriticalSection(&g_lk);
+}
+static BOOL full(SOCKET s, unsigned char *b, int n)
+{
+    for (int r; n; b += r, n -= r) if ((r = recv(s, (char *)b, n, 0)) <= 0) return FALSE;
+    return TRUE;
+}
+static void answer(SOCKET s, const unsigned char *id, int op, int code, int how)
+{
+    unsigned char m[] = { 0x30, 12, 2, 1, id[2], (unsigned char)op, 7, 10, 1, (unsigned char)code, 4, 0, 4, 0, 'a', 'b', 'c' };   /* (ids below 128) */
+    int n = how == EXTRA ? sizeof m : sizeof m - 3;
+    if (how == DRIP) for (int i = 0; i < n; i += 2) { send(s, (char *)m + i, 2, 0); Sleep(100); }
+    else send(s, (char *)m, how == REST_LATER || how == STOPS ? 6 : n, 0);
+    if (how == REST_LATER) { Sleep(350); send(s, (char *)m + 6, n - 6, 0); }
+}
+/* passes everything on to the TLS server and writes down of what kind the client's bytes are: "tls" or "plain" */
+static void relay(SOCKET s, LONG c)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((USHORT)g_tls_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    SOCKET t = socket(AF_INET, SOCK_STREAM, 0);
+    char b[16384];
+    int kind = -1;
+    connect(t, (void *)&a, sizeof a);
+    while (!g_cut) {
+        fd_set f;
+        struct timeval tv = { 0, 20000 };
+        FD_ZERO(&f); FD_SET(s, &f); FD_SET(t, &f);
+        if (select(0, &f, NULL, NULL, &tv) <= 0) continue;
+        if (FD_ISSET(s, &f)) {
+            int n = recv(s, b, sizeof b, 0);
+            if (n <= 0) break;
+            if (kind != (b[0] == 0x30)) saw(" c%ld:%s", c, (kind = b[0] == 0x30) ? "plain" : "tls");
+            send(t, b, n, 0);
+        }
+        if (FD_ISSET(t, &f)) {
+            int n = recv(t, b, sizeof b, 0);
+            if (n <= 0) break;
+            send(s, b, n, 0);
+        }
+    }
+    closesocket(t);
+}
+static DWORD WINAPI serve(void *p)
+{
+    SOCKET s = (SOCKET)p;
+    LONG c = g_conns;
+    unsigned char h[2], x[4];
+    if (g_mode == RELAY) relay(s, c);
+    else for (;;) {
+        while (g_mode == NOREAD) Sleep(20);
+        if (!full(s, h, 2)) break;
+        while (g_mode == NOREAD) Sleep(20);
+        if (h[0] != 0x30) { saw(" c%ld:not_ldap_%02X", c, h[0]); break; }
+        int len = h[1];
+        if (len & 0x80) { int k = len & 0x7F; if (k > 4 || !full(s, x, k)) break; len = 0; for (int i = 0; i < k; i++) len = len << 8 | x[i]; }
+        unsigned char *m = malloc(len + 1);
+        if (!full(s, m, len)) { free(m); break; }
+        int op = m[3], mode = g_mode;
+        switch (op) {
+        case 0x60: saw(" c%ld:bind", c); answer(s, m, 0x61, 0, 0); break;
+        case 0x42: saw(" c%ld:unbind", c); break;
+        case 0x63: saw(" c%ld:search", c);
+            if (mode == ENTRIES) for (int i = 0; i < 2; i++) { unsigned char e[] = { 0x30, 11, 2, 1, m[2], 0x64, 6, 4, 2, 'o', '=', 0x30, 0 }; send(s, (char *)e, sizeof e, 0); }
+            if (mode != NOTHING && mode != HANG_UP) answer(s, m, 0x65, 0, mode);
+            break;
+        case 0x6E: saw(" c%ld:compare", c); answer(s, m, 0x6F, 6, 0); break;
+        case 0x50: saw(" c%ld:abandon", c); break;
+        case 0x77: saw(" c%ld:extended", c);
+            if (mode == NOTHING) break;
+            answer(s, m, 0x78, mode == REFUSE ? 2 : 0, mode == EXTRA ? EXTRA : 0);
+            if (mode == GARBAGE || mode == CLOSE || mode == EXTRA) {
+                char b[4000];
+                int r = recv(s, b, sizeof b, 0);
+                if (r > 0) saw(" c%ld:%s", c, b[0] == 0x16 ? "hello" : "no_hello");
+                if (mode != CLOSE) send(s, "this is not a tls answer at all", 31, 0);
+                g_mode = NORMAL;
+            }
+            break;
+        default: saw(" c%ld:op%02X", c, op);
+        }
+        free(m);
+        if (mode == CLOSE || (mode == HANG_UP && op == 0x63)) { g_mode = NORMAL; break; }
+    }
+    closesocket(s);
+    InterlockedDecrement(&g_live);
+    return 0;
+}
+static HANDLE g_probed;
+static DWORD WINAPI acceptor(void *p)
+{
+    for (;;) {
+        struct sockaddr_in a;
+        int al = sizeof a;
+        SOCKET s = accept((SOCKET)p, (void *)&a, &al);
+        if (a.sin_addr.s_addr == inet_addr("127.0.0.9")) { closesocket(s); SetEvent(g_probed); continue; }   /* (connections()) */
+        HANDLE th;
+        InterlockedIncrement(&g_conns);
+        InterlockedIncrement(&g_live);
+        CloseHandle(th = CreateThread(NULL, 0, serve, (void *)s, 0, NULL));
+        Sleep(1);   /* (serve() reads its number) */
+    }
+}
+static void start_server(void)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a, rbuf = 8192;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    InitializeCriticalSection(&g_lk);
+    g_probed = CreateEventW(NULL, FALSE, FALSE, NULL);
+    setsockopt(l, SOL_SOCKET, SO_RCVBUF, (char *)&rbuf, sizeof rbuf);
+    CHECK(!bind(l, (void *)&a, sizeof a) && !listen(l, 10) && !getsockname(l, (void *)&a, &al), "listen");
+    g_port = ntohs(a.sin_port);
+    CloseHandle(CreateThread(NULL, 0, acceptor, (void *)l, 0, NULL));
+}
+/* how many connections there were; every one that began before this call is counted (they are accepted in their order) */
+static LONG connections(void)
+{
+    struct sockaddr_in from = { .sin_family = AF_INET, .sin_addr.s_addr = inet_addr("127.0.0.9") }, to = { .sin_family = AF_INET, .sin_port = htons(g_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(s, (void *)&from, sizeof from) && !connect(s, (void *)&to, sizeof to) && WaitForSingleObject(g_probed, 3000) == 0, "the server does not accept");
+    closesocket(s);
+    return g_conns;
+}
+/* the server's log is this now, or soon */
+static void check_log(const char *what, const char *want)
+{
+    for (int i = 0; i < 150 && strcmp(g_log, want); i++) Sleep(10);
+    CHECK(!strcmp(g_log, want), "%s: the server saw:%s, not:%s", what, g_log, want);
+}
+
+/* ==== the client ==== */
+static LDAP *g_ld;
+static BOOLEAN __cdecl accept_cert(PLDAP ld, PCCERT_CONTEXT *cert) { (void)ld; (void)cert; return TRUE; }
+static LDAP *new_session(int ssl)
+{
+    ULONG v = LDAP_VERSION3;
+    g_mode = NORMAL; g_conns = 0; g_cut = 0; g_log[0] = 0;
+    g_ld = ssl ? ldap_sslinitA("127.0.0.1", g_port, 1) : ldap_initA("127.0.0.1", g_port);
+    ldap_set_optionW(g_ld, LDAP_OPT_PROTOCOL_VERSION, &v);
+    ldap_set_optionW(g_ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert);
+    return g_ld;
+}
+/* and the server has seen its end */
+static void end_session(void)
+{
+    ldap_unbind(g_ld);
+    g_mode = NORMAL;
+    connections();
+    for (int i = 0; i < 300 && g_live; i++) Sleep(10);
+    CHECK(!g_live, "a connection is still open after ldap_unbind");
+}
+static void bound_session(const char *what)
+{
+    new_session(0);
+    ULONG rc = ldap_simple_bind_sA(g_ld, "cn=q", "p");
+    CHECK(rc == LDAP_SUCCESS, "%s: ldap_simple_bind_s %lu", what, rc);
+}
+static ULONG compare(void) { return ldap_compare_sA(g_ld, "cn=x", "cn", "x"); }
+static ULONG search(struct l_timeval *t)
+{
+    LDAPMessage *res = NULL;
+    ULONG rc = ldap_search_stA(g_ld, "o=q", LDAP_SCOPE_BASE, "(objectClass=*)", NULL, 0, t, &res);
+    ldap_msgfree(res);
+    return rc;
+}
+static ULONG start_search(void) { return ldap_searchA(g_ld, "o=q", LDAP_SCOPE_BASE, "(objectClass=*)", NULL, 0); }
+
+/* ---- a time limit ends at once, inside a reply or before it: LDAP_TIMEOUT, an abandon, and the same connection and bind go on ---- */
+static void timeout_rows(void)
+{
+    static const struct { const char *name; int mode; ULONG rc; const char *log; } row[] = {
+        { "answer_comes", NORMAL, LDAP_SUCCESS, " c1:bind c1:search c1:compare c1:compare" },
+        { "no_answer", NOTHING, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" },
+        { "6_bytes_rest_after_1.8_s", REST_LATER, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" },
+        { "2_bytes_every_0.5_s", DRIP, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" } };
+    for (int i = 0; i < 4; i++) for (int wait = 0; wait < 2; wait++) {
+        struct l_timeval t = { row[i].rc ? 0 : 3, 200000 };
+        bound_session(row[i].name);
+        g_mode = row[i].mode;
+        ULONGLONG t0 = GetTickCount64();
+        ULONG rc = search(&t);
+        t0 = GetTickCount64() - t0;
+        if (wait) Sleep(200);
+        g_mode = NORMAL;
+        ULONG c1 = compare(), c2 = compare();
+        CHECK(rc == row[i].rc && (rc ? t0 >= 190 && t0 < 1500 : 1), "%s: ldap_search_st %lu after %lu ms", row[i].name, rc, (ULONG)t0);
+        CHECK(c1 == LDAP_COMPARE_TRUE && c2 == LDAP_COMPARE_TRUE, "%s: then ldap_compare_s %lu %lu", row[i].name, c1, c2);
+        CHECK(connections() == 1, "%s: %ld connections", row[i].name, g_conns);
+        check_log(row[i].name, row[i].log);
+        end_session();
+    }
+    /* the rest never comes (on Windows the row "6_bytes_then_nothing" did not come back): a call with a time limit still ends */
+    struct l_timeval t = { 0, 200000 };
+    bound_session("6_bytes_then_nothing");
+    g_mode = STOPS;
+    ULONG rc = search(&t), rc2 = search(&t);
+    CHECK(rc == LDAP_TIMEOUT && rc2 == LDAP_TIMEOUT, "6_bytes_then_nothing: %lu, then %lu", rc, rc2);
+    CHECK(connections() == 1, "6_bytes_then_nothing: %ld connections", g_conns);
+    end_session();
+}
+
+/* ---- StartTLS ---- */
+static void starttls_rows(void)
+{
+    static const struct { const char *name; int mode, out; ULONG rc, code, then; const char *log; } row[] = {
+        { "refused_by_the_server", REFUSE, 0, LDAP_OTHER, 2, LDAP_COMPARE_TRUE, " c1:bind c1:extended c1:compare c1:compare" },
+        { "garbage_for_the_hello", GARBAGE, 0, LDAP_LOCAL_ERROR, 0, LDAP_SERVER_DOWN, " c1:bind c1:extended c1:hello" },
+        { "closed_after_the_hello", CLOSE, 0, LDAP_LOCAL_ERROR, 0, LDAP_SERVER_DOWN, " c1:bind c1:extended c1:hello" },
+        /* (Windows still sends its hello here; Titania sends nothing behind bytes that somebody put in clear text before the TLS) */
+        { "bytes_behind_the_answer", EXTRA, 0, LDAP_LOCAL_ERROR, 0, LDAP_SERVER_DOWN, " c1:bind c1:extended" },
+        { "a_search_outstanding", REFUSE, 1, LDAP_UNWILLING_TO_PERFORM, 0, LDAP_COMPARE_TRUE, " c1:bind c1:search c1:compare c1:compare" },
+        { "a_search_outstanding.server_agrees", GARBAGE, 1, LDAP_UNWILLING_TO_PERFORM, 0, LDAP_COMPARE_TRUE, " c1:bind c1:search c1:compare c1:compare" },
+        { "a_finished_search_not_fetched", REFUSE, 2, LDAP_UNWILLING_TO_PERFORM, 0, LDAP_COMPARE_TRUE, " c1:bind c1:search c1:compare c1:compare" } };
+    for (int i = 0; i < 7; i++) {
+        ULONG code = 0xDEAD;
+        LDAPMessage *res = NULL;
+        bound_session(row[i].name);
+        if (row[i].out) {
+            g_mode = row[i].out == 1 ? NOTHING : NORMAL;
+            CHECK(start_search() != ~0u, "%s: ldap_search", row[i].name);
+            check_log(row[i].name, " c1:bind c1:search");
+            Sleep(50);
+        }
+        g_mode = row[i].mode;
+        ULONG rc = ldap_start_tls_sA(g_ld, &code, &res, NULL, NULL);
+        CHECK(rc == row[i].rc && code == row[i].code && !res, "%s: ldap_start_tls_s %lu, the server's code %lu, result %p", row[i].name, rc, code, res);
+        g_mode = NORMAL;
+        ULONG c1 = compare(), c2 = compare();
+        CHECK(c1 == row[i].then && c2 == row[i].then, "%s: then ldap_compare_s %lu %lu", row[i].name, c1, c2);
+        CHECK(connections() == 1, "%s: %ld connections", row[i].name, g_conns);
+        check_log(row[i].name, row[i].log);
+        end_session();
+    }
+}
+
+/* ---- ldap_unbind and ldap_abandon come back at once, whatever another thread's call waits for ---- */
+enum { BIG = 14 << 20 };
+static char g_big[BIG];
+static struct { int how; HANDLE in; volatile ULONG rc; } g_wait;
+static DWORD WINAPI waiter(void *p)
+{
+    LDAPMessage *res = NULL;
+    (void)p;
+    SetEvent(g_wait.in);
+    if (g_wait.how == 0) g_wait.rc = ldap_search_sA(g_ld, "o=q", LDAP_SCOPE_BASE, "(objectClass=*)", NULL, 0, &res);
+    if (g_wait.how == 1) {
+        ULONG rc = ldap_result(g_ld, start_search(), LDAP_MSG_ALL, NULL, &res);
+        g_wait.rc = rc == ~0u ? 1000 + LdapGetLastError() : rc;
+    }
+    if (g_wait.how == 2) g_wait.rc = compare();
+    if (g_wait.how == 3) { struct berval v = { BIG, g_big }; g_wait.rc = ldap_compare_ext_sA(g_ld, "cn=x", "cn", NULL, &v, NULL, NULL); }
+    return 0;
+}
+static ULONG g_old;
+static DWORD WINAPI unbinder(void *abandon) { return abandon ? ldap_abandon(g_ld, g_old) : ldap_unbind(g_ld); }
+static void unbind_rows(void)
+{
+    static const struct { const char *name; int how, abandon, mode; ULONG rc; } row[] = {   /* rc 0: still waiting */
+        { "ldap_unbind.while_ldap_search_s_waits", 0, 0, NOTHING, LDAP_USER_CANCELLED },
+        { "ldap_unbind.while_ldap_result_waits", 1, 0, NOTHING, 1000 + LDAP_USER_CANCELLED },
+        { "ldap_unbind.server_does_not_read.small_request", 2, 0, NOREAD, LDAP_USER_CANCELLED },
+        { "ldap_unbind.server_does_not_read.20_MB_being_sent", 3, 0, NOREAD, LDAP_USER_CANCELLED },
+        { "ldap_abandon.server_does_not_read.20_MB_being_sent", 3, 1, NOREAD, 0 },
+        { "ldap_abandon.while_ldap_search_s_waits", 0, 1, NOTHING, 0 } };
+    for (int i = 0; i < 6; i++) {
+        DWORD rc = 0xDEAD;
+        g_wait.in = CreateEventW(NULL, FALSE, FALSE, NULL);
+        bound_session(row[i].name);
+        g_mode = NOTHING;
+        g_old = start_search();
+        check_log(row[i].name, " c1:bind c1:search");
+        g_mode = row[i].mode;
+        g_wait.how = row[i].how;
+        g_wait.rc = 0;
+        HANDLE t = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
+        WaitForSingleObject(g_wait.in, 2000);
+        Sleep(150);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT, "%s: the call does not wait: %lu", row[i].name, g_wait.rc);
+        HANDLE u = CreateThread(NULL, 0, unbinder, (void *)(ULONG_PTR)row[i].abandon, 0, NULL);
+        CHECK(WaitForSingleObject(u, 500) == WAIT_OBJECT_0 && GetExitCodeThread(u, &rc) && rc == LDAP_SUCCESS, "%s: not back at once, %lu", row[i].name, rc);
+        DWORD over = WaitForSingleObject(t, row[i].rc ? 1000 : 100);
+        CHECK(over == (row[i].rc ? WAIT_OBJECT_0 : WAIT_TIMEOUT) && g_wait.rc == row[i].rc, "%s: the waiting call: %s, %lu", row[i].name, over ? "still waiting" : "over", g_wait.rc);
+        if (g_fail) return;
+        CHECK(connections() == 1, "%s: %ld connections", row[i].name, g_conns);
+        if (row[i].abandon) { end_session(); WaitForSingleObject(t, 1000); }
+        g_mode = NORMAL;   /* (NOREAD: the old connection's thread goes on) */
+        for (int k = 0; k < 300 && g_live; k++) Sleep(10);
+    }
+}
+
+/* ---- CLDAP: the time limit is for each of five sendings; an empty datagram is the end, other bytes are ignored ---- */
+static SOCKET g_udp;
+static volatile LONG g_udp_seen, g_udp_mode;
+static DWORD WINAPI udp_server(void *p)
+{
+    unsigned char b[2000];
+    struct sockaddr_in a;
+    (void)p;
+    for (;;) {
+        int al = sizeof a, r = recvfrom(g_udp, (char *)b, sizeof b, 0, (void *)&a, &al);
+        if (r <= 0) continue;
+        InterlockedIncrement(&g_udp_seen);
+        if (g_udp_mode == 0 || g_udp_mode == 2) sendto(g_udp, "", 0, 0, (void *)&a, al);
+        if (g_udp_mode == 3) sendto(g_udp, "xyz", 3, 0, (void *)&a, al);
+        if (g_udp_mode == 1 || g_udp_mode == 2) {
+            unsigned char m[] = { 0x30, 12, 2, 1, b[1] & 0x80 ? b[4 + (b[1] & 0x7F)] : b[4], 0x65, 7, 10, 1, 0, 4, 0, 4, 0 };
+            Sleep(50);
+            sendto(g_udp, (char *)m, sizeof m, 0, (void *)&a, al);
+        }
+    }
+}
+static void udp_rows(void)
+{
+    static const struct { const char *name; ULONG rc; LONG sent, from, to; } row[] = {
+        { "empty_datagram", LDAP_SERVER_DOWN, 1, 0, 500 }, { "right_answer", LDAP_SUCCESS, 1, 40, 500 },
+        { "empty_datagram_then_right_answer", LDAP_SERVER_DOWN, 1, 0, 500 }, { "three_wrong_bytes", LDAP_TIMEOUT, 5, 990, 2000 } };
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    g_udp = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(!bind(g_udp, (void *)&a, sizeof a) && !getsockname(g_udp, (void *)&a, &al), "bind");
+    CloseHandle(CreateThread(NULL, 0, udp_server, NULL, 0, NULL));
+    for (int i = 0; i < 4; i++) {
+        struct l_timeval t = { row[i].sent == 1 ? 3 : 0, 200000 };
+        g_udp_seen = 0;
+        g_udp_mode = i;
+        g_ld = cldap_openA("127.0.0.1", ntohs(a.sin_port));
+        CHECK(g_ld != NULL, "cldap_open");
+        ULONGLONG t0 = GetTickCount64();
+        ULONG rc = search(&t);
+        LONG ms = (LONG)(GetTickCount64() - t0);
+        CHECK(rc == row[i].rc && ms >= row[i].from && ms < row[i].to, "cldap.search.%s: %lu after %ld ms", row[i].name, rc, ms);
+        CHECK(g_udp_seen == row[i].sent, "cldap.search.%s: sent %ld times", row[i].name, g_udp_seen);
+        ldap_unbind(g_ld);
+        Sleep(60);
+    }
+}
+
+/* ---- not recorded: the rule for new connections ---- */
+static void lost_rows(void)
+{
+    ULONG off = 0, on = 1, rc, c1, c2;
+
+    /* a connection with a bind is lost: nothing goes out without the bind; the next bind makes a new connection */
+    bound_session("lost with a bind");
+    g_mode = HANG_UP;
+    rc = search(NULL); c1 = compare(); c2 = compare();
+    CHECK(rc == LDAP_SERVER_DOWN && c1 == LDAP_SERVER_DOWN && c2 == LDAP_SERVER_DOWN, "lost with a bind: %lu, then %lu %lu", rc, c1, c2);
+    CHECK(connections() == 1, "lost with a bind: %ld connections", g_conns);
+    check_log("lost with a bind", " c1:bind c1:search");
+    rc = ldap_simple_bind_sA(g_ld, "cn=q", "p"); c1 = compare();
+    CHECK(rc == LDAP_SUCCESS && c1 == LDAP_COMPARE_TRUE, "a new bind: %lu, then %lu", rc, c1);
+    check_log("a new bind", " c1:bind c1:search c2:bind c2:compare");
+    end_session();
+
+    /* without a bind there is nothing to lose: the next request makes a new connection, unless the program forbids it */
+    for (int reconnects = 1; reconnects >= 0; reconnects--) {
+        new_session(0);
+        if (!reconnects) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_AUTO_RECONNECT, &off) == LDAP_SUCCESS, "LDAP_OPT_AUTO_RECONNECT");
+        g_mode = HANG_UP;
+        rc = search(NULL); c1 = compare();
+        CHECK(rc == LDAP_SERVER_DOWN && c1 == (reconnects ? LDAP_COMPARE_TRUE : LDAP_SERVER_DOWN), "lost without a bind (auto reconnect %d): %lu, then %lu", reconnects, rc, c1);
+        CHECK(connections() == 1 + reconnects, "lost without a bind (auto reconnect %d): %ld connections", reconnects, g_conns);
+        end_session();
+    }
+
+    /* LDAP_OPT_SSL set on a connection in clear text: no further request goes out in clear text, on this one or another */
+    new_session(0);
+    c1 = compare();
+    CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SSL, &on) == LDAP_SUCCESS, "LDAP_OPT_SSL");
+    c2 = compare();
+    CHECK(c1 == LDAP_COMPARE_TRUE && c2 == LDAP_SERVER_DOWN, "LDAP_OPT_SSL later: %lu, then %lu", c1, c2);
+    check_log("LDAP_OPT_SSL later", " c1:compare c2:not_ldap_16");
+    end_session();
+
+    /* an asynchronous search: its messages one by one, then all at once */
+    static const struct { ULONG all; int n; ULONG type[3]; } get[] = { { LDAP_MSG_ONE, 3, { LDAP_RES_SEARCH_ENTRY, LDAP_RES_SEARCH_ENTRY, LDAP_RES_SEARCH_RESULT } }, { LDAP_MSG_ALL, 1, { LDAP_RES_SEARCH_RESULT } } };
+    bound_session("ldap_result");
+    g_mode = ENTRIES;
+    for (int i = 0; i < 2; i++) {
+        ULONG id = start_search();
+        for (int k = 0; k < get[i].n; k++) {
+            LDAPMessage *res = NULL;
+            struct l_timeval t = { 1, 0 };
+            rc = ldap_result(g_ld, id, get[i].all, &t, &res);
+            CHECK(rc == get[i].type[k] && res, "ldap_result %d, message %d: %lx", i, k, rc);
+            if (i) CHECK(ldap_count_entries(g_ld, res) == 2, "ldap_result: %lu entries", ldap_count_entries(g_ld, res));
+            ldap_msgfree(res);
+        }
+    }
+    end_session();
+}
+
+/* StartTLS is given up before the server's answer. When its yes comes after all, the server speaks TLS and we do not: nothing may
+ * go out in clear text any more. Takes the time limit of ldap_start_tls_s: runs beside the others, with its own server. */
+static DWORD WINAPI late_yes(void *p)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    ULONG code = 0;
+    unsigned char b[64], yes[] = { 0x30, 12, 2, 1, 0, 0x78, 7, 10, 1, 0, 4, 0, 4, 0 };
+    (void)p;
+    CHECK(!bind(l, (void *)&a, sizeof a) && !listen(l, 4) && !getsockname(l, (void *)&a, &al), "listen");
+    LDAP *ld = ldap_initA("127.0.0.1", ntohs(a.sin_port));
+    ULONG v = LDAP_VERSION3;
+    ldap_set_optionW(ld, LDAP_OPT_PROTOCOL_VERSION, &v);
+    CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "ldap_connect");
+    SOCKET s = accept(l, NULL, NULL);
+    ULONG rc = ldap_start_tls_sA(ld, &code, NULL, NULL, NULL);
+    CHECK(rc != LDAP_SUCCESS && recv(s, (char *)b, sizeof b, 0) > 6 && b[5] == 0x77, "StartTLS without an answer: %lu", rc);
+    yes[4] = b[4];
+    send(s, (char *)yes, sizeof yes, 0);
+    Sleep(20);
+    for (int i = 0; i < 2; i++) CHECK((rc = ldap_compare_sA(ld, "cn=x", "cn", "x")) == LDAP_SERVER_DOWN, "a request after the late yes: %lu", rc);
+    fd_set f;
+    struct timeval none = { 0, 0 };
+    FD_ZERO(&f);
+    FD_SET(l, &f);
+    CHECK(select(0, &f, NULL, NULL, &none) == 0, "a new connection after the late yes");
+    ldap_unbind(ld);
+    return 0;
+}
+
+/* ==== with a TLS server behind the relay ==== */
+static DWORD WINAPI comparer(void *p) { *(ULONG *)p = compare(); return 0; }
+static void two_compares(const char *what, ULONG want)   /* (over TLS that server answers two by two) */
+{
+    ULONG rc[2] = { 0, 0 };
+    HANDLE t[2] = { CreateThread(NULL, 0, comparer, &rc[0], 0, NULL), CreateThread(NULL, 0, comparer, &rc[1], 0, NULL) };
+    CHECK(WaitForMultipleObjects(2, t, TRUE, 3000) == WAIT_OBJECT_0 && rc[0] == want && rc[1] == want, "%s: %lu %lu", what, rc[0], rc[1]);
+}
+static void tls_rows(void)
+{
+    ULONG off = 0, code, rc;
+
+    /* a TLS connection is lost, and the program has switched LDAP_OPT_SSL off meanwhile: the new one is TLS as well */
+    for (int i = 0; i < 2; i++) {
+        new_session(1);
+        g_mode = RELAY;
+        CHECK((rc = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "TLS connection: %lu", rc);
+        if (i) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SSL, &off) == LDAP_SUCCESS, "LDAP_OPT_SSL");
+        two_compares("over TLS", LDAP_COMPARE_TRUE);
+        g_cut = 1;
+        Sleep(100);
+        g_cut = 0;
+        compare();   /* (this one finds the end) */
+        two_compares("after a lost TLS connection", LDAP_COMPARE_TRUE);
+        check_log("a lost TLS connection", " c1:tls c2:tls");
+        end_session();
+    }
+
+    /* a connection made safe by StartTLS is lost: a new one would begin in clear text, so there is none */
+    new_session(0);
+    g_mode = RELAY;
+    CHECK((rc = ldap_start_tls_sA(g_ld, &code, NULL, NULL, NULL)) == LDAP_SUCCESS, "StartTLS: %lu", rc);
+    two_compares("after StartTLS", LDAP_COMPARE_TRUE);
+    g_cut = 1;
+    Sleep(100);
+    g_cut = 0;
+    for (int i = 0; i < 3; i++) CHECK((rc = compare()) == LDAP_SERVER_DOWN, "request %d after a lost StartTLS connection: %lu", i, rc);
+    CHECK(connections() == 1, "a lost StartTLS connection: %ld connections", g_conns);
+    check_log("a lost StartTLS connection", " c1:plain c1:tls");
+    end_session();
+
+    /* ldap_stop_tls_s: the server still sends something over TLS, then its close_notify; behind that plain LDAP goes on */
+    new_session(0);
+    g_mode = RELAY;
+    CHECK((rc = ldap_start_tls_sA(g_ld, &code, NULL, NULL, NULL)) == LDAP_SUCCESS, "StartTLS: %lu", rc);
+    two_compares("after StartTLS", LDAP_COMPARE_TRUE);
+    CHECK(ldap_stop_tls_s(g_ld), "ldap_stop_tls_s");
+    for (int i = 0; i < 2; i++) CHECK((rc = compare()) == LDAP_COMPARE_TRUE, "request %d after ldap_stop_tls_s: %lu", i, rc);
+    CHECK(connections() == 1, "ldap_stop_tls_s: %ld connections", g_conns);
+    check_log("ldap_stop_tls_s", " c1:plain c1:tls c1:plain");
+    end_session();
+}
+
+int main(int argc, char **argv)
+{
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    start_server();
+    if (argc > 1) {
+        g_tls_port = atoi(argv[1]);
+        tls_rows();
+    } else {
+        HANDLE late = CreateThread(NULL, 0, late_yes, NULL, 0, NULL);
+        timeout_rows();
+        starttls_rows();
+        unbind_rows();
+        udp_rows();
+        lost_rows();
+        CHECK(WaitForSingleObject(late, 9000) == WAIT_OBJECT_0, "StartTLS without an answer does not come back");
+    }
+    if (!g_fail) printf("test_ldap_rows_1440: all OK\n");
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), g_fail != 0);
+    return 1;
+}

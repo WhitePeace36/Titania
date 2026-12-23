@@ -14,7 +14,8 @@ The path of a connection's first request says what the server does with it:
 A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first;
 if it begins with a search, it gets 24 entries of 1 MB, each behind a KeyUpdate, before anything else is read.
 A search below "keys" or "never" is answered like /keys/1 or /keys/0, after one below "stop" nothing is read or sent any more.
-A connection that begins with plain LDAP gets a yes to its first request, which has to be StartTLS.
+A connection that begins with plain LDAP gets a yes to its first request, which has to be StartTLS. When its client ends the TLS
+(close_notify), it gets one more answer that nobody waits for and the server's close_notify; then plain LDAP goes on, one by one.
 usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
 import ctypes
 import ctypes.util
@@ -37,10 +38,11 @@ for lib, name, res, args in ((S, "TLS_server_method", P, []), (S, "SSL_CTX_new",
                              (S, "SSL_CTX_use_PrivateKey_file", I, [P, ctypes.c_char_p, I]), (S, "SSL_set_fd", I, [P, I]),
                              (S, "SSL_accept", I, [P]), (S, "SSL_do_handshake", I, [P]), (S, "SSL_read", I, [P, P, I]),
                              (S, "SSL_write", I, [P, ctypes.c_char_p, I]), (S, "SSL_get_error", I, [P, I]), (S, "SSL_key_update", I, [P, I]),
-                             (S, "SSL_renegotiate", I, [P]), (S, "SSL_renegotiate_pending", I, [P]), (C, "ERR_clear_error", None, [])):
+                             (S, "SSL_renegotiate", I, [P]), (S, "SSL_renegotiate_pending", I, [P]),
+                             (S, "SSL_shutdown", I, [P]), (C, "ERR_clear_error", None, [])):
     f = getattr(lib, name)
     f.restype, f.argtypes = res, args
-WANT_READ, WANT_WRITE = 2, 3
+WANT_READ, WANT_WRITE, ZERO_RETURN = 2, 3, 6
 
 BODY = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing">'
         '<s:Header><a:Action s:mustUnderstand="1">urn:titania:Rep</a:Action></s:Header><s:Body>'
@@ -58,6 +60,7 @@ class Conn:
         sock.setblocking(False)
         S.SSL_set_fd(self.ssl, sock.fileno())
         self.buf, self.inp, self.good, self.requests, self.path = ctypes.create_string_buffer(65536), bytearray(), 0, 0, None
+        self.was_plain = self.plain = False
 
     def call(self, f, *a):
         """(result, SSL_get_error)"""
@@ -71,11 +74,26 @@ class Conn:
 
     def read(self):
         """False: nothing there; raises EOFError at the end"""
+        if self.plain:
+            try:
+                b = self.sock.recv(65536)
+            except BlockingIOError:
+                return False
+            if not b:
+                raise EOFError
+            self.inp += b
+            self.parse()
+            return True
         n, e = self.call(S.SSL_read, self.buf, 65536)
         if n > 0:
             self.inp += self.buf.raw[:n]
             self.parse()
             return True
+        if e == ZERO_RETURN and self.was_plain:
+            self.write(b"\x30\x0c\x02\x01\x7e\x6f\x07\x0a\x01\x05\x04\x00\x04\x00")
+            self.call(S.SSL_shutdown)
+            self.plain = True
+            return False
         if e not in (WANT_READ, WANT_WRITE):
             raise EOFError
         return False
@@ -139,6 +157,7 @@ class Conn:
         if self.sock.recv(1, socket.MSG_PEEK) == b"\x30":
             ident = self.sock.recv(4096)[2:5]
             self.sock.sendall(b"\x30\x0c" + ident + b"\x78\x07\x0a\x01\x00\x04\x00\x04\x00")
+            self.was_plain = True
         self.sock.setblocking(False)
 
     def ldap_late(self):
@@ -186,8 +205,11 @@ class Conn:
             ids = []
             while True:
                 while len(self.inp) >= 2 and len(self.inp) >= 2 + self.inp[1]:   # (short messages, ids below 128)
-                    ids.append(self.inp[4])
+                    if self.inp[5] not in (0x50, 0x42):   # (an abandon and an unbind have no answer)
+                        ids.append(self.inp[4])
                     del self.inp[:2 + self.inp[1]]
+                while self.plain and ids:
+                    self.sock.sendall(bytes([0x30, 12, 2, 1, ids.pop(0), 0x6f, 7, 10, 1, 6, 4, 0, 4, 0]))
                 while len(ids) >= 2:
                     for i in (ids[1], ids[0]):   # compareTrue
                         out = bytes([0x30, 12, 2, 1, i, 0x6f, 7, 10, 1, 6, 4, 0, 4, 0])
