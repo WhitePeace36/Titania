@@ -946,7 +946,7 @@ uint32_t cancel_left, cancel_seq, cancel_waiters;
 }
 /* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
  * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
- * for the ring pause before they are waited for, and the last CloseHandle before it releases what the file holds;
+ * for the ring or a thread of its own pause before they are waited for, and the last CloseHandle before it releases what the file holds;
  * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp) */
 void tt_test_io_pause(int when)
 {
@@ -965,11 +965,14 @@ void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
     __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
+/* both on one thread, which cannot be stopped in between (util/completing.h; bug: a terminated one left cancel_left raised,
+ * and every later CancelIoEx took its 100 ms) */
 void tt_cancel_finishing(bool begin)
 {
-    if (begin) { __atomic_add_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST); return; }
+    if (begin) { tt_nosuspend_enter(); __atomic_add_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST); return; }
     __atomic_sub_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST);
     tt_cancel_wake();
+    tt_nosuspend_leave();
 }
 namespace {
 
@@ -1381,8 +1384,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
+     * left CancelIoEx without effect, a terminated one left the request pending for good) */
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     if (evless) {
         __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
@@ -1403,13 +1409,15 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         transfer_done(o, skip_pipe_done);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
         close(p->cancel); close(p->fd);
-        tt_cancel_finishing(false);
         inflight_end(p);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete p;
+        tt_nosuspend_leave();
         if (done) *done = 0;
         set_err(997 /* ERROR_IO_PENDING */);
         return -1;
     }
+    tt_test_io_pause(2);
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     int pt_rc = pthread_create(&th, &a, worker, p);
@@ -1418,14 +1426,16 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
         clear_busy(p);
         close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
+        tt_nosuspend_leave();
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     pthread_attr_destroy(&a);
+    tt_nosuspend_leave();
     if (done) *done = 0;
     set_err(997 /* ERROR_IO_PENDING */);
     return -1;
@@ -1465,8 +1475,11 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     p->issuer = tt_issuer();
     p->issuer_th = tt_thread_has_teb() ? tt_current() : nullptr;
     p->skip_pipe_done = skip_pipe_done;
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
+     * left CancelIoEx without effect, a terminated one left the request pending for good) */
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     bool closed;
     {
         tt::ScopedLock l(pend_lock);
@@ -1481,11 +1494,13 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         transfer_done(o, skip_pipe_done);
         tt_pipe_accept_done(o, -1);
         close(p->cancel);
-        tt_cancel_finishing(false);
         inflight_end(p);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete p;
+        tt_nosuspend_leave();
         return true;
     }
+    tt_test_io_pause(2);
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     int pt_rc = pthread_create(&th, &a, worker, p);
@@ -1496,10 +1511,11 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
             TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
         close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     }
+    tt_nosuspend_leave();
     return ok;
 }
 /* DisconnectNamedPipe: end the operations still waiting on a handle (with status: STATUS_PIPE_DISCONNECTED) */

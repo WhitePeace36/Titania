@@ -626,8 +626,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     tt_nosuspend_leave();
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
-        tt_cancel_finishing(false);
         uring_inflight_end(x);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
@@ -699,8 +699,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
-        tt_cancel_finishing(false);
         uring_inflight_end(x);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
         return true;
     }
