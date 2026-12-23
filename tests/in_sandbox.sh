@@ -4,7 +4,7 @@
 # be a test's own), and the user's session out of reach. tests/sandbox.sh sees to all three. TITANIA_TEST_NO_SANDBOX=1 is for a
 # computer made for the tests (the GitHub workflows).
 if [ "$TITANIA_TEST_NO_SANDBOX" != 1 ]; then
-    eval "_h=~$(id -un)"; _w= _b=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
+    _h=$(getent passwd "$(id -u)" | cut -d: -f6); _w= _b=${DBUS_SESSION_BUS_ADDRESS:-unix:path=/nonexistent}
     case $_b in *[\;%]*) _b= ;; unix:path=/*) _b=${_b#unix:path=} _b=${_b%%,*} ;; *) _b= ;; esac   # (any other form counts as a live bus)
     awk '$5 == "/" { ro = $6 ~ /^ro(,|$)/ } END { exit !ro }' /proc/self/mountinfo || _w="/ is not mounted read-only"
     [ ! -w "$_h" ] || _w="$_h is writable"
