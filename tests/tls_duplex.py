@@ -15,8 +15,10 @@ A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its a
 if it begins with a search, it gets 24 entries of 1 MB, each behind a KeyUpdate, before anything else is read.
 A connection that begins with a bind gets a yes to it and to every later one, and its other answers one by one.
 A search below "keys" or "never" is answered like /keys/1 or /keys/0, after one below "stop" nothing is read or sent any more.
-A connection that begins with plain LDAP gets a yes to its first request, which has to be StartTLS. When its client ends the TLS
-(close_notify), it gets one more answer that nobody waits for and the server's close_notify; then plain LDAP goes on, one by one.
+A connection that begins with plain LDAP goes on like that, one by one, until a StartTLS, which gets a yes and TLS.
+What happens when the client ends the TLS (close_notify) says the name in its bind: "bye0" the server closes without an answer, "bye1" it
+answers, and plain LDAP goes on, "bye2" it answers and closes, "bye3" nothing. Without such a name: behind a StartTLS it sends one more
+answer that nobody waits for and then does like bye1, on a connection that was TLS from its start like bye0.
 usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
 import ctypes
 import ctypes.util
@@ -57,11 +59,12 @@ def response(value, pad):
 
 class Conn:
     def __init__(self, sock, ctx):
-        self.sock, self.ssl = sock, S.SSL_new(ctx)
+        self.sock, self.ctx, self.ssl = sock, ctx, S.SSL_new(ctx)
         sock.setblocking(False)
         S.SSL_set_fd(self.ssl, sock.fileno())
         self.buf, self.inp, self.good, self.requests, self.path = ctypes.create_string_buffer(65536), bytearray(), 0, 0, None
         self.was_plain = self.plain = False
+        self.bye = None
 
     def call(self, f, *a):
         """(result, SSL_get_error)"""
@@ -90,9 +93,15 @@ class Conn:
             self.inp += self.buf.raw[:n]
             self.parse()
             return True
-        if e == ZERO_RETURN and self.was_plain:
-            self.write(b"\x30\x0c\x02\x01\x7e\x6f\x07\x0a\x01\x05\x04\x00\x04\x00")
+        if e == ZERO_RETURN and self.bye == 3:
+            self.sock.setblocking(True)
+            self.sock.recv(1)
+        if e == ZERO_RETURN and (self.was_plain if self.bye is None else self.bye in (1, 2)):
+            if self.bye is None:
+                self.write(b"\x30\x0c\x02\x01\x7e\x6f\x07\x0a\x01\x05\x04\x00\x04\x00")
             self.call(S.SSL_shutdown)
+            if self.bye == 2:
+                raise EOFError
             self.plain = True
             return False
         if e not in (WANT_READ, WANT_WRITE):
@@ -152,13 +161,27 @@ class Conn:
                 if time.time() > end:
                     return
 
-    def starttls(self):
-        self.sock.setblocking(True)
-        if self.sock.recv(1, socket.MSG_PEEK) == b"\x30":
-            ident = self.sock.recv(4096)[2:5]
-            self.sock.sendall(b"\x30\x0c" + ident + b"\x78\x07\x0a\x01\x00\x04\x00\x04\x00")
-            self.was_plain = True
-        self.sock.setblocking(False)
+    def accept(self):
+        while True:
+            n, e = self.call(S.SSL_accept)
+            if n == 1:
+                return
+            if e not in (WANT_READ, WANT_WRITE):
+                raise EOFError
+            self.wait(e)
+
+    def starttls(self, ident):
+        """behind the request"""
+        self.sock.sendall(b"\x30\x0c" + ident + b"\x78\x07\x0a\x01\x00\x04\x00\x04\x00")
+        S.SSL_free(self.ssl)
+        self.ssl = S.SSL_new(self.ctx)
+        S.SSL_set_fd(self.ssl, self.sock.fileno())
+        self.plain, self.was_plain, self.path = False, True, None
+        self.accept()
+
+    def ldap_answer(self, ident, op, code):
+        out = bytes([0x30, 12, 2, 1, ident, op, 7, 10, 1, code, 4, 0, 4, 0])
+        self.sock.sendall(out) if self.plain else self.write(out)
 
     def ldap_late(self):
         def tlv(tag, body):
@@ -180,20 +203,21 @@ class Conn:
         self.write(b"\x30\x0c" + ident + b"\x6f\x07\x0a\x01\x06\x04\x00\x04\x00")
 
     def serve(self):
-        self.starttls()
-        while True:
-            n, e = self.call(S.SSL_accept)
-            if n == 1:
-                break
-            if e not in (WANT_READ, WANT_WRITE):
-                return
-            self.wait(e)
+        self.sock.setblocking(True)
+        self.plain = self.sock.recv(1, socket.MSG_PEEK) == b"\x30"
+        self.sock.setblocking(False)
+        if not self.plain:
+            self.accept()
         while not self.path:
             if not self.read():
                 self.wait(WANT_READ)
+            if self.plain and self.path and self.inp[5] == 0x77:   # (a StartTLS as the first request: what follows it counts as the first)
+                ident = bytes(self.inp[2:5])
+                self.inp.clear()
+                self.starttls(ident)
         what, *a = self.path.strip("/").split("/")
         a = [int(x) for x in a]
-        if what == "ldap" and len(self.inp) > 5 and self.inp[5] == 0x63:
+        if what == "ldap" and not self.plain and len(self.inp) > 5 and self.inp[5] == 0x63:
             if b"stop" in self.inp:
                 time.sleep(6)
                 return
@@ -204,13 +228,21 @@ class Conn:
             ids, bound = [], len(self.inp) > 5 and self.inp[5] == 0x60
             while True:
                 while len(self.inp) >= 2 and len(self.inp) >= 2 + self.inp[1]:   # (short messages, ids below 128)
-                    if self.inp[5] == 0x60:
-                        self.write(bytes([0x30, 12, 2, 1, self.inp[4], 0x61, 7, 10, 1, 0, 4, 0, 4, 0]))
-                    elif self.inp[5] not in (0x50, 0x42):   # (an abandon and an unbind have no answer)
-                        ids.append(self.inp[4])
-                    del self.inp[:2 + self.inp[1]]
+                    op, ident = self.inp[5], self.inp[4]
+                    message = bytes(self.inp[:2 + self.inp[1]])
+                    del self.inp[:len(message)]
+                    if op == 0x60:
+                        bye = re.search(rb"bye(\d)", message)
+                        self.bye = int(bye.group(1)) if bye else self.bye
+                        self.ldap_answer(ident, 0x61, 0)
+                    elif op == 0x77 and self.plain:
+                        self.starttls(message[2:5])
+                    elif op == 0x63 and (bound or self.plain):
+                        self.ldap_answer(ident, 0x65, 0)
+                    elif op not in (0x50, 0x42):   # (an abandon and an unbind have no answer)
+                        ids.append(ident)
                 while self.plain and ids:
-                    self.sock.sendall(bytes([0x30, 12, 2, 1, ids.pop(0), 0x6f, 7, 10, 1, 6, 4, 0, 4, 0]))
+                    self.ldap_answer(ids.pop(0), 0x6f, 6)
                 while len(ids) >= (1 if bound else 2):
                     for i in ids[1::-1]:   # compareTrue
                         out = bytes([0x30, 12, 2, 1, i, 0x6f, 7, 10, 1, 6, 4, 0, 4, 0])

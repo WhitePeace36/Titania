@@ -54,6 +54,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                      /* src/cryp
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -864,10 +865,12 @@ struct LdapSession {
     bool need_tls = false;     /* the last connection was encrypted from its start */
     /* Asked: from the first byte of the request until the server refuses it or its TLS is there. In that time, and for good if it
      * ends in any other way, nothing goes out in clear text: this one state decides it, not the ways a StartTLS can fail.
-     * Wanted: the program has called ldap_start_tls_s and no server has got the request yet. Nothing goes out before it has
-     * (inferred, question 266: Windows may send the next bind in clear text once the server can be reached). */
-    enum class StartTls : uint8_t { None, Wanted, Asked, On } start_tls = StartTls::None;
+     * A StartTLS that found no server changes nothing: the next bind goes out in clear text, as on Windows 11 (RECORDED:
+     * q1440.ldap_b.nobody_listens.*; decision of the project owner, 2026-12-23). */
+    enum class StartTls : uint8_t { None, Asked, On } start_tls = StartTls::None;
     bool dead = false;         /* lost while start_tls was Asked or On: there is no new connection, LDAP_SERVER_DOWN */
+    bool tls_ended = false;    /* ldap_stop_tls_s has ended the TLS of the last connection */
+    bool lost = false;         /* a connection has ended since the last call, which did not hear of it */
     bool bound = false;        /* a bind with a name succeeded */
     bool lost_bind = false;    /* a bound connection was lost: the next one begins with the same bind */
     StoredBind stored_bind;    /* that bind, a simple one; none for this host: every request is refused until the program binds */
@@ -906,18 +909,21 @@ const std::vector<uint8_t> *StoredBind::bytes_for(const LdapSession *s) const { 
 static pthread_mutex_t g_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<LdapSession *> g_sessions;
 
+static void session_free_tls_locked(LdapSession *s)
+{
+    SSL_free(s->ssl);
+    SSL_CTX_free(s->ssl_ctx);
+    s->ssl = nullptr;
+    s->ssl_ctx = nullptr;
+}
+
 static void session_close_transport_locked(LdapSession *s)
 {
     if (s->ssl) {
         SSL_shutdown(s->ssl);
         tt_tls_flush(s->ssl);
-        SSL_free(s->ssl);
-        s->ssl = nullptr;
     }
-    if (s->ssl_ctx) {
-        SSL_CTX_free(s->ssl_ctx);
-        s->ssl_ctx = nullptr;
-    }
+    session_free_tls_locked(s);
     if (s->sock >= 0) {
         shutdown(s->sock, SHUT_RDWR);   /* wakes the reader and the writer, which poll duplicates */
         close(s->sock);
@@ -1306,6 +1312,11 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         return rc;
     }
     if (s->connected && s->sock >= 0) return LDAP_SUCCESS;
+    if (s->tls_ended && s->need_tls) {   /* RECORDED: LDAPS has no new connection behind ldap_stop_tls_s (q1440.ldap_a.stop.LDAPS.*) */
+        ULONG rc = s->lost_bind ? LDAP_SERVER_DOWN : LDAP_UNAVAILABLE;
+        set_ldap_err(&s->pub, rc);
+        return rc;
+    }
     if (waited || (s->connecting && s->connecting != self)) { set_ldap_err(&s->pub, LDAP_SERVER_DOWN); return LDAP_SERVER_DOWN; }
     struct Connecting {   /* (the certificate callback may use the session: then the outer one goes on afterwards) */
         LdapSession *s;
@@ -1322,6 +1333,8 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     bool use_ssl = s->use_ssl || s->need_tls;
     bool use_udp = s->use_udp;
     void *server_cert_cb = s->server_cert_cb;
+    /* behind ldap_stop_tls_s a bind that was made inside TLS goes out in clear text: to the same server, no other of the list */
+    const std::string only_host = s->tls_ended && s->lost_bind ? s->connected_host : std::string();
 
     std::vector<std::string> tokens;
     size_t i = 0;
@@ -1345,7 +1358,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         if (now_ms() >= overall_deadline) break;
         std::string h;
         ULONG p = port;
-        if (!parse_host_port(tok, port, h, p)) continue;
+        if (!parse_host_port(tok, port, h, p) || (!only_host.empty() && h != only_host)) continue;
         char port_str[16];
         snprintf(port_str, sizeof(port_str), "%u", (unsigned)p);
         struct addrinfo hints = {}, *res = nullptr;
@@ -1423,6 +1436,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         s->ssl = conn_ssl;
         if (conn_ssl) s->use_ssl = s->need_tls = true;
         s->connected = s->had_connection = true;
+        s->tls_ended = s->lost = false;
         set_ldap_err(&s->pub, LDAP_SUCCESS);
         return LDAP_SUCCESS;
     }
@@ -1517,7 +1531,7 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
     ssize_t n;
     for (;;) {
         *events = POLLIN;
-        bool again;
+        bool again, tls_over = false;
         if (s->ssl) {
             ERR_clear_error();
             n = SSL_read(s->ssl, s->in.data() + old, (int)want);
@@ -1526,6 +1540,7 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
             int out = tt_tls_flush(s->ssl);   /* the answer to a KeyUpdate, or what a writer has left there */
             again = se == SSL_ERROR_WANT_READ && out >= 0;
             if (!out) *events |= POLLOUT;
+            tls_over = se == SSL_ERROR_ZERO_RETURN && (SSL_get_shutdown(s->ssl) & SSL_SENT_SHUTDOWN);
         } else {
             n = recv(s->sock, s->in.data() + old, want, 0);
             if (n < 0 && errno == EINTR) continue;
@@ -1534,6 +1549,12 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
         if (n > 0) break;
         s->in.resize(old);
         if (again) return LDAP_TIMEOUT;
+        if (tls_over) {   /* ldap_stop_tls_s and the server's answer to it: from here on the connection is in clear text */
+            session_free_tls_locked(s);
+            s->in.clear();
+            pthread_cond_broadcast(&s->cond);
+            return LDAP_SUCCESS;
+        }
         session_close_transport_locked(s);
         return LDAP_SERVER_DOWN;
     }
@@ -2141,14 +2162,25 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
     const uint64_t gen = s->sock_gen;
     ULONG rc;
     for (bool looked = false;;) {
+        /* RECORDED: the first call behind a lost connection fails and sends nothing if it is a bind, and the session goes on without a
+         * bind (q1440.ldap.lost.bound.bind.*, q1440.ldap_b.lost_then.*.bind.*); if it is a StartTLS behind ldap_stop_tls_s, the
+         * session is over (q1440.ldap_a.stop.*.StartTLS.*) */
+        if (std::exchange(s->lost, false) && s->auto_reconnect && !s->dead && !s->unbound && (is_bind || (op == Op::StartTls && s->tls_ended))) {
+            s->dead = !is_bind;
+            s->lost_bind = false;
+            s->stored_bind.forget();
+            rc = is_bind ? LDAP_UNAVAILABLE : LDAP_OTHER;
+            set_ldap_err(&s->pub, rc);
+            return rc;
+        }
         rc = session_connect_locked(s, nullptr, op);
         if (rc != LDAP_SUCCESS) return rc;
         /* (whoever loses the connection while it waits for its turn has sent nothing yet, and gets a new one) */
         if (s->handshake && s->exclusive == self) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
         if (s->exclusive && s->exclusive != self) session_drop_ended_locked(s);
         /* No request passes here while a StartTLS is open (RECORDED: q1440.ldap.bind_from_another_thread_while_StartTLS_waits, at once and
-         * nothing is sent; while the handshake runs it waits below), nor after one that found no server */
-        if (!s->handshake && (s->start_tls == StartTls::Asked || (s->start_tls == StartTls::Wanted && op != Op::StartTls && !s->ssl))) {
+         * nothing is sent; while the handshake runs it waits below) */
+        if (!s->handshake && s->start_tls == StartTls::Asked) {
             rc = s->exclusive && !s->dead ? LDAP_NO_MEMORY : session_down(s);
             set_ldap_err(&s->pub, rc);
             return rc;
@@ -2156,15 +2188,7 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
         if (!s->writer && (!s->exclusive || s->exclusive == self)) {
             if (!looked) session_catch_up_locked(s);
             looked = true;   /* (once: a server may end every connection at once) */
-            if (s->sock < 0) {
-                if (!is_bind || !s->lost_bind || !s->stored_bind.is_for(s->host) || s->host != s->conn_hosts || !s->auto_reconnect || s->dead || s->unbound) continue;
-                /* RECORDED: a bind as the first call behind a lost connection with a simple bind fails, and the session goes on without
-                 * a bind (q1440.ldap.lost.bound.bind.AUTO_RECONNECT_default, _on) */
-                s->lost_bind = false;
-                s->stored_bind.forget();
-                set_ldap_err(&s->pub, LDAP_UNAVAILABLE);
-                return LDAP_UNAVAILABLE;
-            }
+            if (s->sock < 0) { s->lost = true; continue; }
             /* the password is for the host the session had when the program made the call, not for one set while it waited here */
             if (is_bind && s->sock_gen != gen && s->conn_hosts != hosts) { set_ldap_err(&s->pub, LDAP_SERVER_DOWN); return LDAP_SERVER_DOWN; }
             if (!s->lost_bind || (op != Op::Search && op != Op::Other)) break;
@@ -3931,6 +3955,7 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
         if (!s->exclusive) session_catch_up_locked(s.get());   /* (nor are the bytes of a handshake for us) */
         if (s->connected) { set_ldap_err(&s->pub, LDAP_UNWILLING_TO_PERFORM); return LDAP_UNWILLING_TO_PERFORM; }
         s->host = std::move(str);
+        s->tls_ended = s->lost = false;
         s->stored_bind.forget();   /* (the password was not meant for that server) */
         session_update_host_pub_locked(s.get());
         return LDAP_SUCCESS;
@@ -4439,7 +4464,6 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         else if (!exclusive.try_claim_locked(s.get())) rc = LDAP_UNWILLING_TO_PERFORM;
         else if (s->dead) rc = LDAP_SERVER_DOWN;
         if (rc != LDAP_SUCCESS) { set_ldap_err(&s->pub, rc); return rc; }
-        s->start_tls = StartTls::Wanted;
     }
     LDAPMessage_ *msg = nullptr;
     ULONG rc = do_extended_op(ld, OID_START_TLS, nullptr, ctrls, true, nullptr, nullptr, nullptr, &msg, Op::StartTls);
@@ -4480,6 +4504,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
             s->ssl = new_ssl;
             s->use_ssl = true;
             s->start_tls = StartTls::On;
+            s->tls_ended = false;
         } else {
             if (new_ssl) SSL_free(new_ssl);
             if (new_ctx) SSL_CTX_free(new_ctx);
@@ -4524,10 +4549,23 @@ static CDECL BOOLEAN tt_ldap_stop_tls_s(LDAP_ *ld)
         it = s->waiting.erase(it);
     }
     session_flush_out_locked(s.get());
-    /* Inferred (question 265; Windows ends the TLS and then waited more than 20 s for the server): nothing goes out in clear text behind
-     * it. The connection is closed; LDAPS gets a new TLS connection with the next request, after StartTLS every request gets 81. */
-    session_close_transport_locked(s.get());
-    return TRUE;
+    /* As on Windows 11 (RECORDED: q1440.ldap_a.stop.*; decision of the project owner, 2026-12-23): TRUE when the server ends the TLS as
+     * well, and the connection goes on in clear text; FALSE when it closes without an answer. When the connection ends here or later,
+     * a new one begins in clear text, with the bind that was made inside TLS (LDAPS has none). */
+    const uint64_t gen = s->sock_gen;
+    s->start_tls = LdapSession::StartTls::None;
+    s->use_ssl = false;
+    s->tls_ended = true;
+    SSL_shutdown(s->ssl);
+    ULONG rc = session_wait_reply_locked(s.get(), 0, gen, now_ms() + start_tls_wait_ms(), [&] { return !s->ssl && !session_gone_locked(s.get(), gen); });
+    if (rc == LDAP_SUCCESS) return TRUE;
+    if (rc == LDAP_TIMEOUT) {   /* INFERRED: Windows waits on (recorded for 20 s, q1440.ldap.ldap_stop_tls_s.*); here nothing goes out any more */
+        s->dead = true;
+        session_close_transport_locked(s.get());
+        s->stored_bind.forget();
+    }
+    s->lost = true;
+    return FALSE;
 }
 
 /* ---- Result retrieval & message traversal ---- */
