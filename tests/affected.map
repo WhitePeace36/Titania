@@ -10041,3 +10041,6 @@ src/file.cpp                                 ^test_ww_answers_1440 log\b
 src/kernel32_heap.cpp          ^test_heap_search_1440\b
 tests/test_heap_search_1440.c  ^test_heap_search_1440\b
 tests/step_count.py            ^test_heap_search_1440\b
+src/quartz.cpp            ^test_graphs_1440 (ended|wait|seek|run)\b
+src/util/unwind_lock.h    ^test_graphs_1440 ended\b
+tests/test_graphs_1440.c  ^test_graphs_1440\b
