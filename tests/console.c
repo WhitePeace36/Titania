@@ -139,9 +139,13 @@ static void test_screen_buffer(void)
     CHECK(ReadConsoleOutputW(b, out, at(3, 2), at(0, 0), &r) && out[4].Char.UnicodeChar == 't' && out[4].Attributes == 0x14);
     SMALL_RECT edge = { (short)(W - 2), 14, (short)(W + 2), 14 };
     CHECK(WriteConsoleOutputW(b, rect, at(3, 2), at(0, 0), &edge) && edge.Right == W - 1 && cells_are(b, W - 2, 14, L"pq"));
-    /* no cells: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 284, 285, 288, 289, 292, 293
+    SetLastError(0);
+    void *veh = AddVectoredExceptionHandler(1, on_av);   /* (an exception is a failure here, not the end of the program) */
+    if (!setjmp(av_jmp)) CHECK(!WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r) && GetLastError() == ERROR_INVALID_ACCESS);
+    else CHECK(!"WriteConsoleOutputW(NULL, 3x2) raised an access violation");
+    RemoveVectoredExceptionHandler(veh);
+    /* no cells, 1x1 and 0x0: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 284, 285, 288, 289, 292, 293
      * (console.{WriteConsoleOutputW,WriteConsoleOutputA,ReadConsoleOutputW}.null: C0000005, .null.count_0) */
-    CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r));
     SMALL_RECT cell = { 0, 0, 0, 0 };
     CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(1, 1), at(0, 0), &cell));
     CHECK_RAISES(WriteConsoleOutputA(b, NULL, at(1, 1), at(0, 0), &cell));

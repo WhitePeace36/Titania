@@ -2830,8 +2830,9 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n, acc)) {
             nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
-            /* an overlapped handle's STATUS_BUFFER_OVERFLOW is in the IOSB, the call says STATUS_PENDING (10.0.26100) */
-            return ((ULONG)st >> 30) == 2 && o->u.file.overlapped ? (NTSTATUS_)0x103 : (NTSTATUS_)st;
+            /* an overlapped handle's STATUS_BUFFER_OVERFLOW is in the IOSB, the call says STATUS_PENDING: recorded with a
+             * completion port only (sweep111 x64 726, x86 762) */
+            return ((ULONG)st >> 30) == 2 && o->u.file.overlapped && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE) ? (NTSTATUS_)0x103 : (NTSTATUS_)st;
         }
     }
     return ST_INVALID_DEVICE_REQUEST;

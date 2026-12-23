@@ -529,6 +529,24 @@ static void test_fsctl_overlapped_overflow(void)
         BOOL srok = DeviceIoControl(hj, FSCTL_SET_REPARSE_POINT, setbuf, 8 + datalen, NULL, 0, &got, NULL);
         CHECK(srok, "FSCTL_SET_REPARSE_POINT err=%lu", GetLastError());
 
+        /* without a completion port: inferred, not measured for this code. Other overlapped warnings without one give 234
+         * (sweep118_win26100_{x64,x86}.tsv 353-355, 383-385); 997 and 103 are recorded with a port only (below) */
+        if (srok) {
+            BYTE cut[28];
+            OVERLAPPED ov = { .hEvent = ev };
+            IO_STATUS_BLOCK_ io = { 0 };
+            ResetEvent(ev);
+            SetLastError(0);
+            BOOL ok = DeviceIoControl(hj, FSCTL_GET_REPARSE_POINT, NULL, 0, cut, sizeof cut, &got, &ov);
+            CHECK(!ok && GetLastError() == ERROR_MORE_DATA && got == 28 && (DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 28 &&
+                  WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "GET_REPARSE_POINT overflow, no port: ok=%d err=%lu got=%lu Internal=0x%lx",
+                  ok, GetLastError(), got, (unsigned long)ov.Internal);
+            ResetEvent(ev);
+            NTSTATUS st = pNtFsControlFile(hj, ev, NULL, NULL, &io, FSCTL_GET_REPARSE_POINT, NULL, 0, cut, sizeof cut);
+            CHECK(st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 && io.Information == 28 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
+                  "NtFsControlFile(GET_REPARSE_POINT), no port: st=0x%08lx info=%lu", (unsigned long)st, (unsigned long)io.Information);
+        }
+
         HANDLE iocp = CreateIoCompletionPort(hj, NULL, (ULONG_PTR)0x7E9A, 1);
         CHECK(iocp != NULL, "CreateIoCompletionPort(junc) err=%lu", GetLastError());
         if (srok && iocp) {
@@ -656,11 +674,13 @@ static void test_ioctl_errors(void)
 
 /* DeviceIoControl through an NtFsControlFile that a program has replaced: a warning that comes back as pending has its count
  * (sweep111_win26100_x64.tsv 725, 726, _x86.tsv 761, 762: DeviceIoControl gives 28 bytes with 997, NtFsControlFile 103) */
+static BOOL free_ov;   /* the program's completion has freed the OVERLAPPED by the time the call returns */
 static NTSTATUS WINAPI warning_fsctl(HANDLE h, HANDLE ev, PIO_APC_ROUTINE_ apc, void *ctx, IO_STATUS_BLOCK_ *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
     (void)h; (void)ev; (void)apc; (void)ctx; (void)code; (void)in; (void)inl; (void)out;
     io->Status = (NTSTATUS)0x80000005;
     io->Information = outl;
+    if (free_ov) VirtualFree(io, 0, MEM_RELEASE);
     return 0x103;
 }
 static void test_ioctl_hooked(void)
@@ -690,12 +710,19 @@ static void test_ioctl_hooked(void)
         FlushInstructionCache(GetCurrentProcess(), f, len);
         SetLastError(0);
         BOOL ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, sizeof out, &n, &ov);
-        DWORD err = GetLastError();
+        DWORD err = GetLastError(), n2 = 0x5555;
+        OVERLAPPED *gone = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        free_ov = TRUE;
+        SetLastError(0);
+        BOOL ok2 = gone && DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, sizeof out, &n2, gone);   /* (bug: it read the freed OVERLAPPED) */
+        DWORD err2 = GetLastError();
+        free_ov = FALSE;
         memcpy(f, saved, len);
         FlushInstructionCache(GetCurrentProcess(), f, len);
         VirtualProtect(f, len, prot, &prot);
         CHECK(!ok && err == ERROR_IO_PENDING && (DWORD)ov.Internal == 0x80000005u && n == sizeof out,
               "hooked: ok=%d err=%lu Internal=%lx got=%lx", ok, err, (unsigned long)ov.Internal, n);
+        CHECK(gone && !ok2 && err2 == ERROR_IO_PENDING && n2 == 0x5555, "hooked, OVERLAPPED freed: ok=%d err=%lu got=%lx", ok2, err2, n2);
     }
     CloseHandle(h);
 }

@@ -2425,7 +2425,8 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
     NTSTATUS st = tt_hooked_nt(fn, h, ev, NULL, apc_ctx, iop, c, i, in, o, on);
     if (st == (NTSTATUS)0x103) {
         if (ovp) {   /* (a warning that completed at once has its count already: sweep111 x64 725) */
-            if (r) *r = (DWORD)ovp->InternalHigh;
+            uint32_t high;   /* (pending: the program may have freed its OVERLAPPED already) */
+            if (tt_peek_u32(&ovp->InternalHigh, &high) && r) *r = high;
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
@@ -2531,7 +2532,8 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             if (((ULONG)st >> 30) != 3) {   /* a warning reports its count and completes OVERLAPPED, an error leaves *r */
                 if (r) *r = n;
                 if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)st, n, false);
-                if (ov && f->u.file.overlapped) st = 0x103;   /* as NtFsControlFile (ntdll.cpp): sweep111 x64 725, x86 761 */
+                /* as NtFsControlFile (ntdll.cpp): sweep111 x64 725, x86 761, recorded with a completion port only */
+                if (ov && f->u.file.overlapped && __atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) st = 0x103;
             }
             tt_set_last_nt_error(st);
             return FALSE;

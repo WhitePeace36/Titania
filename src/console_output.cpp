@@ -1520,7 +1520,9 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         return TRUE;   /* nothing to transfer */
     }
     size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
-    if (!ci) { tt_raise_av(!write); return FALSE; }   /* kernelbase copies the cells itself (10.0.26100: sweep118 284-294) */
+    /* no cells: an access violation, recorded with 1x1 cells only (sweep118 284, 288, 292). Unreadable cells raise there
+     * too (286, 290, 294); the 998 below for them stays until larger sizes are measured. */
+    if (!ci) { tt_raise_av(!write); return FALSE; }
     if (rw == (size_t)size.X) {
         CHAR_INFO_ *base = ci + (size_t)at.Y * size.X + at.X;
         bool ok = write ? tt_mem_readable(base, rw * rh * sizeof(CHAR_INFO_)) : tt_mem_writable(base, rw * rh * sizeof(CHAR_INFO_));
