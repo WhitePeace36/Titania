@@ -183,6 +183,7 @@ WINAPI void *module_base_by_addr_unchanged(const void *addr);
 void *module_base_by_name(const char *name, bool *redirected, bool sys_only = false);   /* *redirected: a match was skipped as LDRP_REDIRECTED */
 tt_module *module_by_file(const char *real);
 void module_unlink(tt_module *m);
+void builtin_listed(tt_module *m, bool on);
 void notify_dll(tt_module *m, ULONG reason);
 void protect_sections(tt_module *m);
 void release_module(tt_module *m);

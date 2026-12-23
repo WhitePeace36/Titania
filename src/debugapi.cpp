@@ -466,7 +466,7 @@ std::vector<mod_info> modules_now(bool skip_main, bool locked = false)
     std::vector<mod_info> v;
     if (!locked) pthread_mutex_lock(&tt_loader_lock);
     for (tt_module *m = tt_modules; m; m = m->next) {
-        if (skip_main && m == tt_main_module) continue;
+        if ((skip_main && m == tt_main_module) || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
         mod_info i; module_info(m, &i); v.push_back(i);
     }
     if (!locked) pthread_mutex_unlock(&tt_loader_lock);

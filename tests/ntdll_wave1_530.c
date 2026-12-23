@@ -521,7 +521,7 @@ static void test_win10_peb_ldr(void)
         }
         if (e->DllBase == exe) {
             seen_exe = 1;
-            CHECK(e->LoadReason == 0 /* LoadReasonStaticDependency */, "exe LoadReason=%lu", (unsigned long)e->LoadReason);
+            CHECK(e->LoadReason == 4 /* LoadReasonDynamicLoad: sweep110 fuzz.s110_peb_teb_ldr.002, .009 */, "exe LoadReason=%lu", (unsigned long)e->LoadReason);
         }
         if (ver && e->DllBase == ver) seen_ver = 1;
     }

@@ -9817,7 +9817,7 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
         {
             tt::ScopedLock l(tt_loader_lock);
             for (tt_module *m = tt_modules; m; m = m->next) {
-                if (!m->base) continue;
+                if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
                 mod_snap s = {};
                 s.base = m->base;
                 s.size = (ULONG)m->size;
