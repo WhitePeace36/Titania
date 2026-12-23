@@ -157,7 +157,11 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     CHECKX(((f0)make(7, N_OUT_OF_RANGE))(), 0xC0000005);
     CHECKX(((f0)make(7, 0x0FFF))(), 0xC0000005);
 #endif
+#ifdef _WIN64
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
+#else
+    CHECKX(((f0)make(7, 0x1FFF))(), 0xC000000D);   /* "q1440.ssn.gate.1FFF OK 0xC000000D" */
+#endif
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
     /* NtCommitComplete (0x9a) is now implemented (474/474 ntdll syscalls wired): invalid handle -> ST_INVALID_HANDLE */

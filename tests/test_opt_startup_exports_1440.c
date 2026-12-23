@@ -30,6 +30,7 @@ static BOOL in_names(HMODULE m, const char *name, const WORD *ord)
 {
     BYTE *b = (BYTE *)m;
     if (!b) return FALSE;
+    if (!((IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew))->OptionalHeader.DataDirectory[0].Size) return FALSE;
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
     IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
     for (DWORD i = 0; i < ed->NumberOfNames; i++)
@@ -122,6 +123,44 @@ static void test_in_directory(void)
     CHECK(rnd && rnd(buf, sizeof buf) && memcmp(buf, zero, sizeof buf), "SystemFunction036");
 }
 
+/* DLLs that have only what their group's other tables hold (bug: their export directory was empty, so GetProcAddress and
+ * every delay import through their API sets failed). winmmbase: recorded names (exports_win26100_2026-12-10 in
+ * tests/win_oracle/q1440/raw.tar.zst); kernel.appcore and clipc: inferred from mingw's import library of the API sets */
+extern LONG WINAPI GetCurrentPackageFullName(UINT32 *, WCHAR *);
+static void test_group_only_dlls(void)
+{
+    static const struct { const char *dll, *apiset, *name, *twin; } t[] = {
+        { "kernel.appcore.dll", "api-ms-win-appmodel-runtime-l1-1-1.dll", "GetCurrentPackageFullName", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-runtime-l1-1-0.dll", "GetCurrentApplicationUserModelId", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-runtime-l1-1-2.dll", "AppPolicyGetProcessTerminationMethod", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-runtime-l1-1-3.dll", "GetPackageInfo2", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-state-l1-1-2.dll", "OpenState", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-state-l1-2-0.dll", "GetStateFolder", "kernelbase.dll" },
+        { "kernel.appcore.dll", "ext-ms-win-kernel32-package-l1-1-2.dll", "GetPackageFullName", "kernelbase.dll" },
+        { "kernel.appcore.dll", "ext-ms-win-kernel32-package-current-l1-1-0.dll", "GetCurrentPackageId", "kernelbase.dll" },
+        { "kernel.appcore.dll", "api-ms-win-appmodel-unlock-l1-1-0.dll", "IsDeveloperModeEnabled", "kernelbase.dll" },
+        { "icmp.dll", "icmp.dll", "register_icmp", "iphlpapi.dll" },
+        { "dxva2.dll", "dxva2.dll", "UABGetCertificate", "dxva2.dll" },
+        { "winmmbase.dll", "api-ms-win-mm-mme-l1-1-0.dll", "waveOutOpen", "winmm.dll" },
+        { "winmmbase.dll", "api-ms-win-mm-mme-l1-1-0.dll", "mixerOpen", "winmm.dll" },
+        { "winmmbase.dll", "api-ms-win-mm-misc-l1-1-1.dll", "mmioOpenW", "winmm.dll" },
+        { "clipc.dll", "api-ms-win-core-slapi-l1-1-0.dll", "SLGetWindowsInformation", "slc.dll" },
+        { "clipc.dll", "api-ms-win-core-slapi-l1-1-0.dll", "SLGetWindowsInformationDWORD", "slc.dll" },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        CHECK(in_names(LoadLibraryA(t[i].dll), t[i].name, NULL), "%s's export directory has no %s", t[i].dll, t[i].name);
+        CHECK(gpa(t[i].dll, t[i].name) != NULL, "%s!%s", t[i].dll, t[i].name);
+        CHECK(gpa(t[i].apiset, t[i].name) != NULL, "%s!%s", t[i].apiset, t[i].name);
+        CHECK(gpa(t[i].twin, t[i].name) != NULL, "%s!%s", t[i].twin, t[i].name);
+        SetLastError(0);
+        CHECK(!gpa(t[i].dll, "CreateFileW") && GetLastError() == ERROR_PROC_NOT_FOUND, "%s!CreateFileW", t[i].dll);
+    }
+    CHECK(gpa("winmmbase.dll", "PlaySoundW") == NULL, "winmmbase!PlaySoundW (winmm's only)");
+    UINT32 len = 0;
+    LONG r = GetCurrentPackageFullName(&len, NULL);   /* a delay import: C06D007F when the look-up fails */
+    CHECK(r == 15700 /* APPMODEL_ERROR_NO_PACKAGE */, "delay import GetCurrentPackageFullName: %ld", (long)r);
+}
+
 /* system call numbers past ntdll's last one, and the names of WOW64's numbers */
 static void test_numbers(void)
 {
@@ -132,7 +171,7 @@ static void test_numbers(void)
     };
     static const BYTE code[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };   /* mov r10,rcx; mov eax,n; syscall; ret */
 #else
-    static const struct { DWORD n; LONG st; } t[] = { { 0x1FD, (LONG)0xC0000005 }, { 0x200, (LONG)0xC0000005 }, { 0xFFF, (LONG)0xC0000005 } };
+    static const struct { DWORD n; LONG st; } t[] = { { 0x1FD, (LONG)0xC0000005 }, { 0x200, (LONG)0xC0000005 }, { 0xFFF, (LONG)0xC0000005 }, { 0x1FFF, (LONG)0xC000000D } };
     static const char *const wow[] = {   /* 0x1E9 on; NULL: Titania has no such function yet, so no export either */
         "CsrClientConnectToServer", "CsrIdentifyAlertableThread", "CsrClientCallServer", "CsrAllocateCaptureBuffer", "CsrFreeCaptureBuffer",
         "CsrAllocateMessagePointer", "CsrCaptureMessageBuffer", "CsrCaptureMessageString", "CsrGetProcessId", "CsrVerifyRegion", NULL /* DebuggerCall */,
@@ -143,6 +182,16 @@ static void test_numbers(void)
     BYTE code[] = { 0xB8, 0, 0, 0, 0, 0xBA, 0, 0, 0, 0, 0xFF, 0xD2, 0xC3 };   /* mov eax,n; mov edx,gate; call edx; ret */
     FARPROC gate = gpa("ntdll.dll", "Wow64Transition");
     if (gate) memcpy(code + 6, (void *)gate, 4);
+    /* "kernel32.dll 3 Wow64Transition -", "kernelbase.dll 9 Wow64Transition -", "user32.dll 1504 Wow64Transition -": a variable of their own, not a forwarder */
+    static const char *const own[] = { "kernel32.dll", "kernelbase.dll", "win32u.dll", "user32.dll" };
+    for (int i = 0; gate && i < 4; i++) {
+        FARPROC g = gpa(own[i], "Wow64Transition");
+        MEMORY_BASIC_INFORMATION mi = { 0 };
+        if (g) VirtualQuery((void *)g, &mi, sizeof mi);
+        CHECK(g && g != gate && mi.AllocationBase == (void *)GetModuleHandleA(own[i]), "%s!Wow64Transition %p is not in the DLL", own[i], (void *)g);
+        CHECK(g && *(void **)g == *(void **)gate, "%s!Wow64Transition holds another gate", own[i]);
+    }
+    CHECK(gpa("user32.dll", ORD(1504)) == gpa("user32.dll", "Wow64Transition"), "user32 #1504");
     for (int i = 0; i < 20; i++) {
         char n[64];
         if (!wow[i]) continue;
@@ -238,6 +287,7 @@ int main(void)
     test_order_and_forwarders();
     test_in_directory();
     test_numbers();
+    test_group_only_dlls();
     test_misses();
     test_wine_names();
     if (!g_fail) printf("TEST_OPT_STARTUP_EXPORTS_1440 OK\n");

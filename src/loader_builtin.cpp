@@ -1252,7 +1252,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
 /* `titania --check-exports` (make check): a name two builtin tables export for the same DLL with
  * different functions resolves by constructor order, i.e. by link order (bug: msvcrt _difftime64 and
  * _localtime{32,64}_s in msvcrt.cpp and msvcrt_extra.cpp). A DLL's own tables are searched before
- * its group host's, so the same name in a member DLL and its host is an override, not a duplicate. */
+ * its group host's, so the same name in a member DLL and its host is an override, not a duplicate.
+ * Also a builtin with an empty export directory: GetProcAddress and delay imports find nothing in it. */
+bool tt_builtin_exports_nothing(const char *lname);   /* loader.cpp */
 int tt_check_exports(void)
 {
     std::unordered_map<std::string, std::vector<std::pair<const char *, void *>>> by_name;
@@ -1304,8 +1306,15 @@ int tt_check_exports(void)
             }
         }
     }
+    int empty = 0;
+    for (const auto &b : builtins)
+        /* Titania has no function of these two: ism (window hosting, private), firewallapi (NetworkIsolation*) */
+        if (strcmp(b.name, "ism") && strcmp(b.name, "firewallapi") && tt_builtin_exports_nothing(b.name)) {
+            printf("empty export directory: %s\n", b.name);
+            empty++;
+        }
     if (!dups) printf("no duplicate exports\n");
-    return dups ? 1 : 0;
+    return dups || empty ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ unimplemented-import stubs */

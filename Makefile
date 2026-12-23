@@ -766,6 +766,10 @@ $(BUILD)/tests/hid.exe: tests/hid.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32 -lhid
 $(BUILD)/tests/test_p4_peripherals_1440.exe: tests/test_p4_peripherals_1440.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lhid -lwinmm -ldinput8 -ldxguid -luuid
+$(BUILD)/tests/test_opt_startup_exports_1440.exe: tests/test_opt_startup_exports_1440.c | $(BUILD)/tests
+	printf 'LIBRARY api-ms-win-appmodel-runtime-l1-1-1.dll\nEXPORTS\nGetCurrentPackageFullName$(if $(filter i386,$(ARCH)),@8,)\n' > $(BUILD)/tests/delay_appmodel.def
+	$(DLLTOOL) -k -d $(BUILD)/tests/delay_appmodel.def -y $(BUILD)/tests/libdelay_appmodel.a
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/libdelay_appmodel.a
 $(BUILD)/tests/ansicompat.exe: tests/ansicompat.c tests/stubpop.def | $(BUILD)/tests
 	$(DLLTOOL) -k -d tests/stubpop.def -l $(BUILD)/tests/libstubpop.a
 	$(MINGW) -O2 -static -o $@ $< $(if $(filter i386,$(ARCH)),-DSTUBPOP $(BUILD)/tests/libstubpop.a) $(TEST_LIBS)

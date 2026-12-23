@@ -2713,6 +2713,9 @@
 { "user32", 2686, "InternalStartMoveSize" },
 { "user32", 2687, "RaiseLowerShellWindow" },
 { "user32", 1503, "GetPointerFrameArrivalTimes" },
+#ifndef __x86_64__
+{ "user32", 1504, "Wow64Transition" },
+#endif
 { "user32", 2688, "RegisterPrecisionTouchpadThread" },
 { "user32", 2689, "RegisterPrecisionTouchpadWindow" },
 { "user32", 2691, "GetPointerTouchpadInfo" },

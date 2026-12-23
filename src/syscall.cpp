@@ -1920,7 +1920,10 @@ __asm__(".pushsection .text\n"
         "    jmp 9b\n"
         "2:  movl $0xC0000005, %eax\n"          /* WOW64's answer past ntdll's last number (Windows 10.0.26100) */
         "    jmp 7f\n"
-        "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
+        "3:  cmpl $0x1FFF, -8(%ebp)\n"
+        "    movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
+        "    jne 7f\n"
+        "    movl $0xC000000D, %eax\n"          /* recorded for this number only (Windows 10.0.26100) */
         "    jmp 7f\n"
         "4:  andl $-16, %esp\n"
         "    subl $12, %esp\n"

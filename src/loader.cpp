@@ -989,6 +989,9 @@ static bool k32_advapi32_name(const char *n)
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
+#ifndef __x86_64__
+static bool wow64_gate_name(const char *n) { return !strcmp(n, "Wow64Transition"); }
+#endif
 static bool k32_ntdll_name(const char *n)
 {
     if (!TT_64 && !strcmp(n, "Wow64Transition")) return true;
@@ -1033,6 +1036,9 @@ static void visit_base_sources(const char *lname, F &&fn)
 {
     if (!strcmp(lname, "user32")) {
         fn("user32", (bool (*)(const char *))nullptr);
+#ifndef __x86_64__
+        fn("ntdll", wow64_gate_name);
+#endif
     } else if (!strcmp(lname, "win32u")) {
         fn("win32u", (bool (*)(const char *))nullptr);
     } else if (!strcmp(lname, "ntdll")) {
@@ -1106,7 +1112,11 @@ static bool sspi_name(const char *n)
 }
 static bool wts_name(const char *n) { return !strncmp(n, "WTS", 3); }
 static bool dsrole_name(const char *n) { return !strncmp(n, "DsRole", 6); }
-static bool icmp_name(const char *n) { return !strncmp(n, "Icmp", 4); }
+/* the last three inferred: in mingw's libicmp.a, recorded for iphlpapi */
+static bool icmp_name(const char *n)
+{
+    return !strncmp(n, "Icmp", 4) || !strcmp(n, "do_echo_rep") || !strcmp(n, "do_echo_req") || !strcmp(n, "register_icmp");
+}
 static bool normaliz_name(const char *n)
 {
     return !strcmp(n, "NormalizeString") || !strcmp(n, "IsNormalizedString") ||
@@ -1126,7 +1136,8 @@ static bool dxva2_name(const char *n)
            !strcmp(n, "CapabilitiesRequestAndCapabilitiesReply") || !strncmp(n, "GetMonitor", 10) ||
            !strncmp(n, "SetMonitor", 10) || !strcmp(n, "GetTimingReport") ||
            !strcmp(n, "GetVCPFeatureAndVCPFeatureReply") || !strcmp(n, "SetVCPFeature") ||
-           !strncmp(n, "RestoreMonitorFactory", 21) || !strncmp(n, "SaveCurrent", 11);
+           !strncmp(n, "RestoreMonitorFactory", 21) || !strncmp(n, "SaveCurrent", 11) ||
+           !strcmp(n, "UABGetCertificate");   /* inferred: in mingw's libdxva2.a */
 }
 static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool shcore_dpi_name(const char *n)
@@ -1210,6 +1221,38 @@ static bool ucrt_o_name(const char *n)
 #undef TT_EAT_UCRT_O
     };
     return sorted_has(names, n);
+}
+static bool winmmbase_name(const char *n)
+{
+    static const char *const names[] = {
+#define TT_EAT_WINMMBASE
+#include "eat_shared_names.inc"
+#undef TT_EAT_WINMMBASE
+    };
+    return sorted_has(names, n);
+}
+/* kernel.appcore hosts the API sets api-ms-win-appmodel-*, ext-ms-win-kernel32-package-*, ext-ms-win-com-psmregister-*.
+ * shortcut: inferred from the names of those sets in mingw's libonecoreuap_apiset.a and from the families they belong to;
+ * replace by the recorded export list once it is there. The code is in kernel32's and kernelbase's tables. */
+static bool kernel_appcore_name(const char *n)
+{
+    static const char *const starts[] = { "AppPolicyGet", "AppContainer", "AppX", "Psm" };
+    for (const char *s : starts) if (!strncmp(n, s, strlen(s))) return true;
+    static const char *const parts[] = { "ApplicationUserModelId", "StateAtom", "StateContainer", "StateFolder", "StateRootFolder",
+        "StateSettingsFolder", "StateVersion", "StateChangeNotification", "StateLock", "StateSubcontainer", "RoamingLastObserved",
+        "TargetPlatformContext", "AppModelVersion", "AppDataFolder", "SystemMetadataPath", "IsDeveloperMode", "IsSideloading" };
+    for (const char *p : parts) if (strstr(n, p)) return true;
+    static const char *const exact[] = { "OpenState", "CloseState", "ResetState", "OpenStateExplicit", "OpenStateExplicitForUserSid",
+        "OpenStateExplicitForUserSidString", "OverrideRoamingDataModificationTimesInRange", "GetSharedLocalFolder", "GetSystemAppDataKey",
+        "GetPublisherCacheFolder", "GetPublisherRootFolder", "CreateAppContainerToken", "GetAppContainerAce", "GetAppContainerNamedObjectPath" };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return strstr(n, "Package") && !strstr(n, "Packaged");
+}
+/* clipc hosts api-ms-win-core-slapi. shortcut: inferred, as kernel_appcore_name */
+static bool clipc_name(const char *n)
+{
+    return !strcmp(n, "SLGetWindowsInformation") || !strcmp(n, "SLGetWindowsInformationDWORD") ||
+           !strncmp(n, "SLQueryLicenseValueFromApp", 26);
 }
 static bool ncrypt_bcrypt_name(const char *n) { return !strncmp(n, "BCrypt", 6); }
 static bool comctl32_shlwapi_name(const char *n)
@@ -1393,6 +1436,9 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }
     else if (!strcmp(lname, "sechost")) fn("advapi32", sechost_advapi_name);
     else if (!strcmp(lname, "urlmon")) fn("propsys", urlmon_propsys_name);
+    else if (!strcmp(lname, "winmmbase")) fn("winmm", winmmbase_name);
+    else if (!strcmp(lname, "kernel.appcore")) { fn("kernel32", kernel_appcore_name); fn("kernelbase", kernel_appcore_name); }
+    else if (!strcmp(lname, "clipc")) fn("slc", clipc_name);
 }
 /* Satellite exports registered under TT_EXPORTS("kernel32", ...) for non-kernel32 DLLs: keep out of kernel32/kernelbase EATs. */
 static bool is_k32_satellite_only(const char *n)
@@ -1722,11 +1768,20 @@ enum : uint32_t {
     KB_DATA_PTRS_OFF    = 0x200,  /* kernelbase kb_ntcall tail pointer (tt_kb_ntcall_ret) off .data + 0 */
     U32_DATA_SHAREDINFO_OFF = 0x000, /* user32!gSharedInfo (SHAREDINFO, <= 0x240 bytes) */
     U32_DATA_SC_SENDMSG_OFF = 0x300, /* user32!gapfnScSendMessage (32 dispatch slots, <= 0x100 bytes) */
+    U32_DATA_WOW64_OFF      = 0x400, /* i386 user32!Wow64Transition */
     U32_DATA_SERVERINFO_OFF = 0x500, /* user32 in-image SERVERINFO target for gSharedInfo.psi */
     U32_DATA_HANDLELIST_OFF = 0x700, /* user32 in-image HANDLEENTRY table for gSharedInfo.aheList */
     U32_DATA_DISPINFO_OFF   = 0x900, /* user32 in-image DISPLAYINFO target for gSharedInfo.pDispInfo */
     U32_DATA_KCB_OFF        = 0xB00, /* user32 in-image PEB->KernelCallbackTable (0x500 bytes) */
 };
+#ifndef __x86_64__
+/* where in its .data page a DLL has its own Wow64Transition, as on Windows; -1: it has none */
+static int wow64_gate_off(const char *lname)
+{
+    return !strcmp(lname, "ntdll") ? (int)NT_DATA_WOW64_OFF : !strcmp(lname, "user32") ? (int)U32_DATA_WOW64_OFF
+         : !strcmp(lname, "win32u") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ? 0 : -1;
+}
+#endif
 static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
 void **tt_u32_kcb_table = nullptr;
 /* WINAPI uintptr_t kb_ntcall(void *fn, const uintptr_t args[11], void *rec, uintptr_t *save_rsp): calls fn(args[0..10])
@@ -2226,13 +2281,13 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
 #endif
         };
         for (const auto &e : k32_fwds) if (!strcmp(name, e.sym)) return e.fwd;
-        if (k32_ntdll_name(name)) return join_str(buf, bufsz, "NTDLL.", name);
+        if (k32_ntdll_name(name) && strcmp(name, "Wow64Transition")) return join_str(buf, bufsz, "NTDLL.", name);
     } else if (!strcmp(lname, "kernelbase")) {
         for (const auto &e : tp_fwds) if (!strcmp(name, e.sym)) return e.fwd;
         if (!strcmp(name, "CopyMemoryNonTemporal")) return "NTDLL.RtlCopyMemoryNonTemporal";
         if (!strcmp(name, "WakeByAddressSingle")) return "NTDLL.RtlWakeAddressSingle";
         if (!strcmp(name, "WakeByAddressAll")) return "NTDLL.RtlWakeAddressAll";
-        if (k32_ntdll_name(name)) return join_str(buf, bufsz, "NTDLL.", name);
+        if (k32_ntdll_name(name) && strcmp(name, "Wow64Transition")) return join_str(buf, bufsz, "NTDLL.", name);
 #if TT_64
     } else if (!strcmp(lname, "user32")) {
         /* Real Windows x64 user32 -> NTDLL default window/dialog proc forwarders: keeps
@@ -2516,6 +2571,14 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     plan.by_fn_size = by_fn_size;
     return true;
 }
+/* `titania --check-exports`: GetProcAddress finds nothing at all in this builtin */
+bool tt_builtin_exports_nothing(const char *lname)
+{
+    builtin_eat_plan plan;
+    if (!collect_builtin_exports(lname, plan)) return true;
+    munmap(plan.mem, plan.scratch);
+    return false;
+}
 /* TT_IMAGE_PROCS of builtin lname: f(k, fn) for each, k counting up (the order is fixed once the constructors ran).
  * Their thunks are the last image_proc_count slots of the thunk span, behind every export's, with no directory
  * entry. Async-signal-safe. */
@@ -2660,7 +2723,6 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #ifdef __x86_64__
     const uint32_t body_rva = L.body ? L.body_rva : 0;
 #else
-    const bool is_w32 = !strcmp(lname, "win32u");
     (void)use_stubs; (void)pdata;
 #endif
     const uint32_t ntb_rva = L.nt_body ? L.nt_body_rva : 0;
@@ -2978,9 +3040,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (!nt_ssn_layout) emit_pad(i);
                 f = L.data_rva + U32_DATA_SC_SENDMSG_OFF;
 #ifndef __x86_64__
-            } else if ((is_ntdll || is_w32) && !strcmp(en, "Wow64Transition")) {
+            } else if (wow64_gate_off(lname) >= 0 && wow64_gate_name(en)) {
                 if (!nt_ssn_layout) emit_pad(i);
-                f = is_ntdll ? (L.data_rva + NT_DATA_WOW64_OFF) : L.data_rva;
+                f = L.data_rva + (uint32_t)wow64_gate_off(lname);
 #endif
             } else if (!is_code(fn)) {
                 /* shortcut: host-backed DATA exports store the host pointer at L.table_rva + slot * PTR
@@ -3623,7 +3685,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.size += L.stubs_span;
     }
 #else
-    L.w32_data = !strcmp(lname, "win32u");
+    L.w32_data = wow64_gate_off(lname) == 0;
 #endif
     L.thunk_rva = (uint32_t)L.size;
     L.thunk_end = L.thunk_rva + thunk_span;
@@ -4538,7 +4600,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         if (!name || ord >= ed->NumberOfFunctions) { if (manual) continue; ret = -1; break; }
         memcpy(&f, base + ed->AddressOfFunctions + 4 * (size_t)ord, 4);
 #ifndef __x86_64__
-        if ((!strcmp(lname, "ntdll") || !strcmp(lname, "win32u")) && !strcmp(name, "Wow64Transition")) {
+        if (wow64_gate_off(lname) >= 0 && wow64_gate_name(name)) {
             if (f < table_rva || table_size < 4 || f - table_rva > table_size - 4) { ret = -1; break; }
             extern void *tt_syscall_wow64_transition(void);
             void *wt = tt_syscall_wow64_transition();
@@ -5068,12 +5130,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 *(void **)(tt_peb + PEB_KernelCallbackTable) = kcb;
         }
 #ifndef __x86_64__
-        if (L.w32_data) {
+        if (L.w32_data || L.u32_data) {
             extern void *tt_syscall_wow64_transition(void);
             uint8_t *ptrs = m->base + L.data_rva;
             void *fn_w64 = tt_syscall_wow64_transition();
             mprotect(ptrs, 0x1000, PROT_READ | PROT_WRITE);
-            memcpy(ptrs, &fn_w64, sizeof fn_w64);
+            memcpy(ptrs + (L.u32_data ? (uint32_t)U32_DATA_WOW64_OFF : 0u), &fn_w64, sizeof fn_w64);
         }
 #endif
 #ifdef __x86_64__
