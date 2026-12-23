@@ -295,7 +295,7 @@ static void test_mmio(void)
         CHECK(closed_ok == 1);
     }
 
-    /* 3c. Re-entrant mmioClose from inside custom MMIOPROC must not self-deadlock */
+    /* 3c. Re-entrant mmioClose from inside custom MMIOPROC closes the file (recorded on Windows 11: 0, then 5) */
     {
         MMIOINFO mi;
         memset(&mi, 0, sizeof(mi));
@@ -304,10 +304,10 @@ static void test_mmio(void)
         CHECK(hm != NULL);
         if (hm) {
             char buf[8];
-            g_reentrant_close_rc = 0;
+            g_reentrant_close_rc = 99;
             CHECK(mmioRead(hm, buf, sizeof(buf)) == 0);
-            CHECK(g_reentrant_close_rc == MMIOERR_CANNOTCLOSE);
-            CHECK(mmioClose(hm, 0) == 0);
+            CHECK(g_reentrant_close_rc == 0);
+            CHECK(mmioClose(hm, 0) == MMSYSERR_INVALHANDLE);
         }
     }
 }
