@@ -920,7 +920,7 @@ public:
         if (flags > 1) return cfb::STG_E_INVALIDFLAG;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
         ustr nm = wstr(name), nn = wstr(newname);
-        if (!cfb::name_valid(nn)) return cfb::STG_E_INVALIDNAME;
+        if (!elem_name_ok(nn)) return cfb::STG_E_INVALIDNAME;   /* L"" is one (Windows 11, sweep166 MoveElementTo_with_it.empty) */
         tt::ComPtr<Storage> d = as_ours(dst);
         if (!d) {
             void *dvt = nullptr;
@@ -1451,7 +1451,8 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
     HANDLE h;
     if ((mode & (3 | 0x70 | STGM_PRIORITY)) == STGM_SHARE_EXCLUSIVE) {
         /* an exclusive reader needs the file to itself, also beside readers that hold no byte-range locks. Opened twice
-         * because plain readers may come later (CreateFile, StgIsStorageFile: ole32:storage32), which share 0 would stop */
+         * because plain readers may come later (CreateFile, StgIsStorageFile: ole32:storage32), which share 0 would stop.
+         * The gap: a deny-write reader that opens between the two is not noticed, both then read */
         if (!(h = open_file(name, false, 0, 3 /* OPEN_EXISTING */, &hr))) return hr;
         FileBacking unopened(h);
     }

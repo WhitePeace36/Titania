@@ -348,18 +348,25 @@ static void test_streams(void)
 static void test_written_is_readable(void)
 {
     static const BYTE d1[] = "the unnamed stream", d2[] = "the other stream";
-    HRESULT direct_rename = S_OK;
     for (int tx = 0; tx < 2; tx++) {
         IStorage *stg = NULL;
         WCHAR *f = path(tx ? L"unnamed_t.stg" : L"unnamed.stg");
         CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX | (tx ? STGM_TRANSACTED : 0), 0, &stg), S_OK);
         if (!stg) return;
         CHECK_HR(put_stream(stg, L"s", d2, sizeof d2), S_OK);
-        /* a stream renamed to L"": the answer is not recorded, but it is the same in both modes and nothing is lost */
-        HRESULT hr = IStorage_RenameElement(stg, L"s", L"");
-        if (!tx) direct_rename = hr; else CHECK_HR(hr, direct_rename);
-        if (hr == S_OK) CHECK_HR(IStorage_RenameElement(stg, L"", L"s"), S_OK);
+        /* L"" is a name like another one (Windows 11, sweep166 storage.*.empty; there in direct mode only) */
+        CHECK_HR(IStorage_RenameElement(stg, L"s", L""), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"", L"s"), S_OK);
         CHECK_HR(put_stream(stg, L"", d1, sizeof d1), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"", L"old"), S_OK);
+        CHECK_HR(IStorage_RenameElement(stg, L"old", L""), S_OK);
+        IStorage *to = NULL;
+        CHECK_HR(IStorage_CreateStorage(stg, L"to", RW_EX, 0, 0, &to), S_OK);
+        if (to) {
+            CHECK_HR(IStorage_MoveElementTo(stg, L"s", to, L"", STGMOVE_COPY), S_OK);
+            CHECK(stream_is(to, L"", d2, sizeof d2));
+            IStorage_Release(to);
+        }
         CHECK_HR(IStorage_Commit(stg, STGC_DEFAULT), S_OK);
         CHECK(IStorage_Release(stg) == 0);
         stg = NULL;
@@ -367,6 +374,8 @@ static void test_written_is_readable(void)
         if (!stg) continue;
         CHECK(stream_is(stg, L"", d1, sizeof d1));
         CHECK(stream_is(stg, L"s", d2, sizeof d2));
+        CHECK_HR(IStorage_OpenStorage(stg, L"to", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &to), S_OK);
+        if (to) { CHECK(stream_is(to, L"", d2, sizeof d2)); IStorage_Release(to); }
         IStorage_Release(stg);
     }
     /* storages nested 250 deep, committed by a transacted root */

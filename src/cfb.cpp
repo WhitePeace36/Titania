@@ -774,7 +774,7 @@ HRESULT File::rename(uint32_t n, const ustr &name)
 {
     if (!writable) return STG_E_ACCESSDENIED;
     if (n == 0 || n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
-    if ((name.empty() && dir[n].type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
+    if (name.size() > 31) return STG_E_INVALIDNAME;   /* L"" is a name (Windows 11, sweep166 RenameElement_to_it.empty) */
     uint32_t x;
     if (find(parent[n], name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     dir[n].name = name;
@@ -1065,7 +1065,6 @@ HRESULT Overlay::destroy(uint32_t n)
 HRESULT Overlay::rename(uint32_t n, const ustr &name)
 {
     if (n == 0 || n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
-    if (name.empty() && nodes[n].inf.type != T_STORAGE) return STG_E_INVALIDNAME;   /* as File::rename: the commit would fail */
     uint32_t x;
     if (find(nodes[n].up, name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     nodes[n].inf.name = name;

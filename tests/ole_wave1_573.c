@@ -633,13 +633,13 @@ static void test_olestream_ex(void)
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: DIB");
     CHECK(cf == CF_DIB && w == 7 && h == -9 && size == 16 && med.tymed == TYMED_HGLOBAL && med.hGlobal, "OleConvertOLESTREAMToIStorageEx2: the presentation");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
-    /* without a place for the presentation it converts the storage alone (not recorded on Windows: Titania's old answer) */
+    /* every output is needed; nothing is read or changed (Windows 11, sweep166 OleConvertOLESTREAMToIStorageEx2.*.no_medium, all_outputs_NULL) */
     os.pos = 0;
     cf = 99; w = h = 99; size = 99;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: NULL medium");
-    CHECK(cf == 0 && w == 0 && h == 0 && size == 0, "OleConvertOLESTREAMToIStorageEx2: NULL medium, the rest cleared");
-    os.pos = 0;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: no outputs");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: NULL medium");
+    CHECK(cf == 99 && w == 99 && h == 99 && size == 99 && os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: NULL medium, the rest untouched");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx2: no outputs");
+    CHECK(os.pos == 0, "OleConvertOLESTREAMToIStorageEx2: no outputs, nothing read");
 
     /* a generic presentation: clipboard format number instead of an extent */
     os.pos = 0;
