@@ -373,11 +373,13 @@ static void look_up(const char *w)
     void *data = NULL; LONG k = asked++;
     CHECK(SafeArrayAccessData(arr, &data) == S_OK && data);
     if (!data) return;
-    for (LONG i = 0; i < 4; i++) if (i != k) CHECK(cell_object(data, i) == (i > k ? (IUnknown *)&ob[i] : NULL));   /* (its own cell: win-probe question 204) */
+    /* Win11 26100 (sweep191 cell.*): no VT_UNKNOWN cell is emptied meanwhile, a VARIANT is before its Release */
+    for (LONG i = 0; i < 4; i++) CHECK(cell_object(data, i) == (in_variants && i <= k ? NULL : (IUnknown *)&ob[i]));
     CHECK(SafeArrayUnaccessData(arr) == S_OK && arr->rgsabound[0].cElements == 4);
-    for (LONG i = k + 1; i < 4; i++) {
+    for (LONG i = 0; i < 4; i++) {
         VARIANT v; VariantInit(&v);
         CHECK(SafeArrayGetElement(arr, &i, in_variants ? (void *)&v : (void *)&V_UNKNOWN(&v)) == S_OK);
+        if (in_variants && i <= k) { CHECK(V_VT(&v) == VT_EMPTY); continue; }
         CHECK((!in_variants || V_VT(&v) == VT_UNKNOWN) && V_UNKNOWN(&v) == (IUnknown *)&ob[i]);
         ob[i].refs--;
     }
@@ -456,7 +458,6 @@ static DWORD WINAPI second_thread(void *u)
     CHECK((second_op ? SafeArrayRedim(arr, &b) : SafeArrayDestroyData(arr)) == S_OK);
     return 0;
 }
-static __attribute__((noinline)) void deep_stack(void) { volatile char room[2000]; memset((void *)room, 0, sizeof room); }
 static void *silent_buf[5];
 static void silent_leave(const char *w) { if (!strcmp(w, "Release") && !asked++) __builtin_longjmp(silent_buf, 1); }
 static __attribute__((noinline)) void silent(int all) { if (!__builtin_setjmp(silent_buf)) { destroys((void *)(INT_PTR)all); CHECK(!"came back"); } }
@@ -485,6 +486,14 @@ static void redim_put(const char *w)
     SAFEARRAYBOUND b = { 4, 0 }; LONG ix = 3;
     if (!strcmp(w, "Release") && !asked++) CHECK(SafeArrayRedim(arr, &b) == S_OK && SafeArrayPutElement(arr, &ix, &extra) == S_OK && extra.refs == 2);
 }
+static void *old_block;
+static void new_array(const char *w)
+{
+    if (strcmp(w, "Release")) return;
+    LONG three = 3; void *p; IUnknown **c = arr->pvData; asked++;
+    CHECK(arr->pvData != old_block && arr->rgsabound[0].cElements == 2 && c[0] == (IUnknown *)&ob[0] && c[1] == (IUnknown *)&ob[1]);
+    CHECK(SafeArrayGetElement(arr, &three, &p) == DISP_E_BADINDEX && ((IUnknown **)old_block)[3] == (IUnknown *)&ob[3]);
+}
 static void owner(void)
 {
     void *h = AddVectoredExceptionHandler(1, veh), *pv, *desc;
@@ -507,7 +516,7 @@ static void owner(void)
     }
     /* a jump nobody reports: the array is an ordinary one afterwards */
     for (int all = 0; all < 2; all++) {
-        op(9, 1); pv = arr->pvData; desc = (BYTE *)arr - 16; asked = 0; on_call = silent_leave; silent(all); on_call = NULL; deep_stack();
+        op(9, 1); pv = arr->pvData; desc = (BYTE *)arr - 16; asked = 0; on_call = silent_leave; silent(all); on_call = NULL;
         CHECK(SafeArrayRedim(arr, &five) == S_OK && ((IUnknown **)arr->pvData)[3] == (IUnknown *)&ob[3]);
         if (all) CHECK(SafeArrayRedim(arr, &one) == S_OK);
         CHECK(SafeArrayDestroy(arr) == S_OK && freed(desc)); all_released(__LINE__);
@@ -552,11 +561,15 @@ static void owner(void)
         CHECK(extra.refs == 1); if (!all) CHECK(!arr->pvData && SafeArrayDestroy(arr) == S_OK);
         all_released(__LINE__);
     }
-    /* Redim's Release does not come back: the array still has every object that is not released */
-    for (leave_how = 0; leave_how < 2; leave_how++) {
-        op(9, 1); pv = arr->pvData; asked = 0; leave_at = "Release"; on_call = leave;
-        CHECK(LEFT(SafeArrayRedim(arr, &one)) && asked == 1); on_call = NULL;
-        CHECK(SafeArrayDestroy(arr) == S_OK && freed(pv)); all_released(__LINE__);
+    /* Win11 26100 (sweep183, sweep191): the array has its new block and bounds when Redim releases the cells that go; when the
+     * Release does not come back, those behind it are nobody's */
+    SAFEARRAYBOUND half = { 2, 0 };
+    for (leave_how = 0; leave_how < 3; leave_how++) {
+        op(9, 1); old_block = arr->pvData; asked = 0; leave_at = "Release"; on_call = leave_how < 2 ? leave : new_array;
+        if (leave_how < 2) CHECK(LEFT(SafeArrayRedim(arr, &half)) && asked == 1); else CHECK(SafeArrayRedim(arr, &half) == S_OK && asked == 2);
+        on_call = NULL;
+        CHECK(arr->rgsabound[0].cElements == 2 && ob[2].refs == 1 && ob[3].refs == (leave_how < 2 ? 2 : 1));
+        CHECK(SafeArrayDestroy(arr) == S_OK && ob[0].refs == 1 && ob[1].refs == 1);
     }
     RemoveVectoredExceptionHandler(h);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
