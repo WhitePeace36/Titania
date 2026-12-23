@@ -769,7 +769,7 @@ class FuncDrvUse {
     FuncDrv *fd_ = nullptr;
 public:
     tt::UnwindUndo on_unwind;   /* an exception out of the program's driver: acmDriverRemove waits for users */
-    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : fd_(use(h)), on_unwind(fd_, unuse) {}
+    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : fd_(use(h)), on_unwind(fd_, unuse, true) {}
     ~FuncDrvUse() { unuse(fd_); }
     static FuncDrv *use(HANDLE h)
     {
@@ -1518,7 +1518,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
         if (func_drvs.count((FuncDrv *)hadid) && !((FuncDrv *)hadid)->removing) {
             if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
-            if (tt_pin_count(fd)) return ACMERR_BUSY;   /* called from the driver's own procedure (bug: waited for itself for good) */
+            if (tt_pin_count(fd)) return ACMERR_BUSY;   /* called from the driver's own procedure (bug: waited for itself for good; the code is inferred, not recorded) */
             fd->removing = true;
             while (fd->users) pthread_cond_wait(&idle, &lock);
             func_drvs.erase(fd);

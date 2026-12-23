@@ -389,7 +389,7 @@ static inline void input_src_restore(void *p) { cur_input_src_device = (uintptr_
 struct input_src_scope {
     void *prev;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) explicit input_src_scope(uint16_t src) : prev((void *)(uintptr_t)(cur_input_src_device | cur_input_src_origin << 16)), on_unwind(prev, input_src_restore)
+    __attribute__((always_inline)) explicit input_src_scope(uint16_t src) : on_unwind([this] { return prev = (void *)(uintptr_t)(cur_input_src_device | cur_input_src_origin << 16); }, input_src_restore)
     { cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu; }
     __attribute__((always_inline)) ~input_src_scope() { input_src_restore(prev); }
 };

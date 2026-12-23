@@ -290,23 +290,26 @@ __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread tt_pin_list tt_pins;
 static void free_at_thread_end()
 {
-    static thread_local struct at_end { ~at_end() { free(tt_undos.e); tt_undos = {}; free(tt_pins.e); tt_pins = {}; } } at_end;
+    static thread_local struct at_end { ~at_end() {
+        while (tt_undos.n) if (auto e = tt_undos.e[--tt_undos.n]; e.at_end) e.undo(e.obj);   /* the thread ended in a callback */
+        free(tt_undos.e); tt_undos = {}; free(tt_pins.e); tt_pins = {};
+    } } at_end;
     (void)&at_end;
 }
-/* Runs the entries whose frame lies below sp on this stack, the newest first. same (else 0): a frame that is being entered,
- * whose own entries are among the newest 8 with that frame; the older ones are of calls that were there before. Without it
- * the first live entry ends the search: one older than a live call would undo that call's state. */
-static void undo_left(uintptr_t sp, uintptr_t same)
+/* Runs the entries whose frame lies below sp on this stack, the newest first, and with self those that this object made at the
+ * same frame: it is being made again, so that call is over. Others of that frame may be of the call that asks. An entry of a
+ * call further out ends the search. (limit: two objects for the same variable in one frame go back in the wrong order.) */
+static void undo_left(uintptr_t sp, uintptr_t self)
 {
     const uint8_t *teb = (const uint8_t *)tt_teb();
     if (!teb) return;
     uintptr_t lo = *(const uintptr_t *)(teb + TEB_DeallocationStack), hi = *(const uintptr_t *)(teb + TEB_StackBase);
     if (sp < lo || sp >= hi) return;
-    unsigned kept = 0;
     for (unsigned i = tt_undos.n; i--;) {
         if (i >= tt_undos.n) continue;   /* (an undo ended more) */
         tt_undo_list::entry e = tt_undos.e[i];
-        if (!(e.frame >= lo && e.frame < sp) && !(same && e.frame == same && ++kept > 8)) { if (!same) return; continue; }
+        if (e.frame < lo || e.frame >= sp + (self != 0)) return;
+        if (e.frame == sp && e.self != self) continue;
         memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n - i - 1) * sizeof e);
         tt_undos.n--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -314,9 +317,9 @@ static void undo_left(uintptr_t sp, uintptr_t same)
     }
 }
 extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_left_slow(uintptr_t sp) { undo_left(sp, 0); }
-extern "C" WINAPI __attribute__((noinline, cold)) bool tt_undo_grow(uintptr_t frame)
+extern "C" WINAPI __attribute__((noinline, cold)) bool tt_undo_grow(uintptr_t frame, uintptr_t self)
 {
-    undo_left(frame, frame);
+    undo_left(frame, self);
     if (tt_undos.n < tt_undos.cap) return true;
     free_at_thread_end();
     unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
@@ -325,6 +328,7 @@ extern "C" WINAPI __attribute__((noinline, cold)) bool tt_undo_grow(uintptr_t fr
     tt_undos.e = (tt_undo_list::entry *)e;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_undos.cap = cap;
+    tt_undos.room = 24;
     return true;
 }
 extern "C" bool tt_pin_grow(void)

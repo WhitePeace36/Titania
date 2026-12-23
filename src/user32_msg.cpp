@@ -1562,9 +1562,12 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     tt_thread *me = tt_ensure_thread();
     struct tt_msgq *q = queue_of(me);
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
-    uint32_t saved_mask = mw_mask; bool saved_avail = mw_available;   /* an APC may wait too */
+    uint32_t saved_mask; bool saved_avail;   /* an APC may wait too */
     /* an exception out of an APC: the thread counted as waiting for messages for good */
-    tt::UnwindUndo on_unwind((void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0)), [](void *p) {
+    tt::UnwindUndo on_unwind([&] {
+        saved_mask = mw_mask; saved_avail = mw_available;
+        return (void *)(uintptr_t)(saved_mask | (saved_avail ? 0x10000u : 0));
+    }, [](void *p) {
         if (mw_mask) msg_wait_left(&tt_current()->msg_waiting);
         mw_mask = (uint32_t)(uintptr_t)p & 0xFFFFu; mw_available = ((uintptr_t)p >> 16) != 0;
     });

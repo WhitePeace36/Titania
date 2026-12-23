@@ -474,11 +474,14 @@ What a builtin holds across a callback must go back when an exception or a longj
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
 guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
 nobody reports (`__builtin_longjmp`) leaves entries behind. The thread's next unwind past their frames runs the undo
-entries, and a full list runs those below the frame it is entered from before it grows; a guard or a dispatcher context
-counts only while the object on the stack still names itself (`dstack_dead`). When the put-back itself calls the program,
-end the entry first (`UnwindUndo::end`). A close that waits until such calls are over (`mmioClose`, `acmDriverRemove`,
-`CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand) first ends what jumps left (`tt_undo_left`) and
-never waits for the calls of its own thread (`tt_pin_count`).
+entries, and so does a list that gets long, inside the constructor of a new entry: give it a function that reads the value
+to put back, and make the entry before the change. A guard or a dispatcher context counts only while the object on the stack
+still names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
+Look at the recorded rows before you put something back: Windows leaves some state behind (RichEdit's ENM_CHANGE mask, the
+playing mark of a DC). A close that waits until such calls are over (`mmioClose`, `acmDriverRemove`,
+`CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand), and a call that refuses while one is in progress,
+first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
+of them frees the object (`acmDriverRemove` refuses inside the driver). A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for.
 
 Near the end of the stack the search uses up the last pages itself, and the fault handler makes the overflow pending: the
 return address into the program becomes a page that cannot be executed. Whoever reads return addresses (unwinders, stack

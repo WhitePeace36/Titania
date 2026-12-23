@@ -1033,7 +1033,7 @@ static HRESULT read_std_or_handler_objref(const OBJREF_ *objref, OBJREF_HDR_ *hd
 struct CallCatGuard {
     DWORD prev;
     tt::UnwindUndo on_unwind;
-    __attribute__((always_inline)) explicit CallCatGuard(DWORD next) : prev(t_active_callcat), on_unwind((void *)(uintptr_t)prev, [](void *callcat_id) { t_active_callcat = (DWORD)(uintptr_t)callcat_id; }) { t_active_callcat = next; }
+    __attribute__((always_inline)) explicit CallCatGuard(DWORD next) : on_unwind([this] { return (void *)(uintptr_t)(prev = t_active_callcat); }, [](void *callcat_id) { t_active_callcat = (DWORD)(uintptr_t)callcat_id; }) { t_active_callcat = next; }
     ~CallCatGuard() { t_active_callcat = prev; }
 };
 

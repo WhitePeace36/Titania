@@ -637,16 +637,18 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             p.cb_active++;
         }
 
-        tt::UnwindUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done);
+        tt::UnwindUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done, true);
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;
             ((etw_enable_cb_t)cb)(&c.source_id, c.control, c.level, c.match_any, c.match_all,
                                   c.has_filter ? &f : nullptr, ctx);
         } else {
-            ActiveClassicCb prev_classic = tls_classic_cb;
-            auto *outer = new (std::nothrow) ActiveClassicCb(prev_classic);   /* (nothing on the stack for the undo) */
-            tt::UnwindUndo classic_unwind(outer, [](void *p) { auto *o = (ActiveClassicCb *)p; tls_classic_cb = o ? *o : ActiveClassicCb{}; delete o; });
+            ActiveClassicCb prev_classic, *outer;
+            tt::UnwindUndo classic_unwind([&] {
+                prev_classic = tls_classic_cb;
+                return (void *)(outer = new (std::nothrow) ActiveClassicCb(prev_classic));   /* (nothing on the stack for the undo) */
+            }, [](void *p) { auto *o = (ActiveClassicCb *)p; tls_classic_cb = o ? *o : ActiveClassicCb{}; delete o; });
             tls_classic_cb.active = true;
             tls_classic_cb.session_handle = c.session_handle;
             tls_classic_cb.flags = c.classic_flags;

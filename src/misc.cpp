@@ -1444,7 +1444,7 @@ struct MallocSpyGuard {
     tt_misc_com::IMallocSpy_ *spy = nullptr;
     tt::UnwindUndo on_unwind;   /* an exception out of the program's spy */
     __attribute__((always_inline)) explicit MallocSpyGuard(bool is_alloc = false)
-        : raw(t_in_malloc_spy ? nullptr : tt_ole32_pin_malloc_spy(is_alloc)), spy(static_cast<tt_misc_com::IMallocSpy_ *>(raw)), on_unwind(raw, unwound)
+        : raw((tt_undo_left(), t_in_malloc_spy) ? nullptr : tt_ole32_pin_malloc_spy(is_alloc)), spy(static_cast<tt_misc_com::IMallocSpy_ *>(raw)), on_unwind(raw, unwound)
     {
         if (raw) t_in_malloc_spy = true;
     }

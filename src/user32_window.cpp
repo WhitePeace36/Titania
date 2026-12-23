@@ -274,6 +274,7 @@ static pthread_mutex_t wehook_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread int wev_depth;
 static void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
 {
+    tt_undo_left();
     if (wev_depth >= 32) return;   /* a callback that makes the event again, without end */
     tt::UnwindUndo on_unwind(&wev_depth, [](void *p) { --*(int *)p; });   /* a longjmp */
     tt::KernelCallback kernel;

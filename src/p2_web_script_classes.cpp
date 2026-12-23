@@ -8142,12 +8142,17 @@ struct ScriptCallerGuard {
     bool prev_has;
     IServiceProvider_ *prev_sp;
     IServiceProvider_ *held_sp = nullptr;
-    tt::UnwindUndo has_unwind, sp_unwind;
+    tt::UnwindUndo on_unwind;   /* both in one entry, has in bit 0 */
     __attribute__((always_inline)) ScriptCallerGuard(bool has, IServiceProvider_ *sp)
-        : prev_has(g_script_has_caller), prev_sp(g_script_ext_caller),
-          has_unwind((void *)(uintptr_t)prev_has, [](void *p) { g_script_has_caller = p != nullptr; }), sp_unwind(prev_sp, [](void *p) { g_script_ext_caller = (IServiceProvider_ *)p; })
+        : on_unwind([this] {
+              prev_has = g_script_has_caller; prev_sp = g_script_ext_caller;
+              return (void *)((uintptr_t)prev_sp | prev_has);
+          }, [](void *p) {
+              g_script_has_caller = (uintptr_t)p & 1;
+              g_script_ext_caller = (IServiceProvider_ *)((uintptr_t)p & ~(uintptr_t)1);
+          })
     {
-        if (sp && probe_com_ptr(sp)) {
+        if (sp && !((uintptr_t)sp & 1) && probe_com_ptr(sp)) {
             sp->AddRef();
             held_sp = sp;
         }

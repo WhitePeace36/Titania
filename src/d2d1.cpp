@@ -655,11 +655,11 @@ bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, L
     if (t_flock_factory) return false;
     /* Standard COM delegating-wrapper fallback via public IID + intrusive TLS provenance stack. */
     if (!u || !tt_probe_com_iface(u, 3, true)) return false;
-    QiScope scope{ t_qi_top, nullptr, nullptr, 0 };
+    QiScope scope{ nullptr, nullptr, nullptr, 0 };
     void *raw = nullptr;
     HRESULT qhr;
     {
-        tt::UnwindUndo on_unwind(scope.prev, [](void *p) { t_qi_top = (QiScope *)p; });
+        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
         t_qi_top = &scope;
         tt::AppCall ac;
         qhr = u->QueryInterface(public_iid, &raw);

@@ -1,21 +1,27 @@
 /* What a builtin changed for the time of a call into the program (a count, a thread-local mark, a pin) is put back when an
  * exception or a longjmp leaves the call: no destructor runs then. After a normal return the builtin does it itself.
- * A list of its own beside tt_unwind_locks (locks: tt::UnwindLock): those entries also run when the thread ends in the
- * call, where nothing may call the program or wait; these never do, and take none of its few places. */
+ * A list of its own beside tt_unwind_locks (locks: tt::UnwindLock), which has few places. When the thread ends in the call
+ * only the entries made for that run (at_end): nothing may call the program or wait there. */
 #pragma once
 #include "titania.h"
 #include <algorithm>
+#include <type_traits>
 
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). A jump nobody reports
- * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, or a full
- * list before it grows (bug: 64 of them filled the list, the next call's state was left behind for good). seq: older
- * entries can go first, so a call knows its own by a number, not by the place. */
-struct tt_undo_list { unsigned n, cap; struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); unsigned seq; } *e; };
+ * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, or a list
+ * that gets long (bug: 64 of them filled it, the next call's state was left behind for good): those of a frame below the
+ * new one, and the one an earlier call made with the same object (self) of the same frame. seq: entries can go from the
+ * middle, so a call knows its own by a number, not by the place. */
+struct tt_undo_list {
+    unsigned n, room, cap;   /* room: without a look for what jumps left */
+    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; unsigned seq; bool at_end; } *e;
+};
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp; outermost first */
-extern "C" WINAPI __attribute__((visibility("hidden"))) bool tt_undo_grow(uintptr_t frame);
+extern "C" WINAPI __attribute__((visibility("hidden"))) bool tt_undo_grow(uintptr_t frame, uintptr_t self);
 extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_left_slow(uintptr_t sp);
 /* Ends what jumps out of callbacks left on this stack, below the function that asks: for one that waits until calls into
- * the program are over (bug: it waited for its own thread's). Not under a lock that an undo takes. */
+ * the program are over (bug: it waited for its own thread's), or that refuses while one is in progress (bug: it refused
+ * from then on). Not under a lock that an undo takes. */
 static inline __attribute__((always_inline)) void tt_undo_left(void)
 {
     if (__builtin_expect(tt_undos.n != 0, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
@@ -44,14 +50,19 @@ namespace tt {
 class UnwindUndo {
     unsigned at;
 public:
-    /* (declare it before the change it undoes: a full list may run older entries here) */
-    __attribute__((always_inline)) UnwindUndo(void *obj, void (*undo)(void *))
+    /* Declare it before the change it undoes: a long list runs older entries here, which put back what they know. So a value
+     * that is to be put back comes from a function: it reads (and keeps) the value once they ran (bug: read before, the
+     * value a jump had left behind came back for good). at_end: the thread may end in the call, somebody waits for this. */
+    template <class Obj> __attribute__((always_inline)) UnwindUndo(Obj get, void (*undo)(void *), bool at_end = false)
     {
         unsigned n = tt_undos.n;
         at = n ? tt_undos.e[n - 1].seq + 1 : 0;
-        if (__builtin_expect(n < tt_undos.cap, 1) || tt_undo_grow((uintptr_t)__builtin_frame_address(0))) {
+        bool room = __builtin_expect(n < tt_undos.room, 1) || tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
+        void *obj;
+        if constexpr (std::is_invocable_v<Obj &>) obj = get(); else obj = get;
+        if (room) {
             n = tt_undos.n;
-            tt_undos.e[n] = { (uintptr_t)__builtin_frame_address(0), obj, undo, at };
+            tt_undos.e[n] = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at, at_end };
             tt_undos.n = n + 1;
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */

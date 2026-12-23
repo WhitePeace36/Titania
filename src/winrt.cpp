@@ -728,11 +728,11 @@ HRESULT type_sig(SigCtx &c, std::string &out)
         !tt_mem_readable((const void *)c.loc->vt->Locate, 1))
         return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
-    PendingDefault pd, *saved = pending;
+    PendingDefault pd, *saved;
     pd.builder = &b;
     HRESULT hr;
     {
-        tt::UnwindUndo on_unwind(saved, [](void *p) { pending = (PendingDefault *)p; });
+        tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (PendingDefault *)p; });
         pending = &pd;
         tt::AppCall call;
         hr = c.loc->vt->Locate(c.loc, raw_el, &b);
