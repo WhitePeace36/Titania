@@ -434,6 +434,14 @@ static void test_quartz_graph_config(void)
                     CHECK(rhr == S_OK, "PushThroughData ReceiveConnection hr=0x%lx", (unsigned long)rhr);
                     if (rhr == S_OK) {
                         mout.peer = vr_in;
+                        IOverlay *cov = NULL;
+                        CHECK(IPin_QueryInterface(vr_in, &T_IID_IOverlay, (void **)&cov) == S_OK && cov != NULL, "QI IOverlay, pin connected");
+                        if (cov) {
+                            COLORKEY ck = { CK_RGB, 0, 0x00112233, 0x00112233 }, ck2 = {0};
+                            CHECK(IOverlay_SetColorKey(cov, &ck) == S_OK, "Overlay SetColorKey, pin connected");
+                            CHECK(IOverlay_GetColorKey(cov, &ck2) == S_OK && ck2.KeyType == CK_RGB && ck2.LowColorValue == 0x00112233 && ck2.HighColorValue == 0x00112233, "Overlay GetColorKey round-trip");
+                            IOverlay_Release(cov);
+                        }
                         HANDLE ab_sig = CreateEventW(NULL, TRUE, TRUE, NULL);
                         CHECK(gc->lpVtbl->PushThroughData(gc, (IPin *)&mout, NULL, ab_sig) == E_ABORT, "PushThroughData signaled hAbort -> E_ABORT");
                         CloseHandle(ab_sig);
