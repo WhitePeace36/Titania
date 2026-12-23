@@ -1907,31 +1907,34 @@ static const host_groups &shared_hosts()
 }
 static const char SERVICES_EXE[] = "C:\\windows\\system32\\services.exe";
 static const char EXPLORER_EXE[] = "C:\\windows\\explorer.exe";
-DWORD tt_services_explorer_pid(void)
+/* the host <name>.pid names, if that process lives (0: none, gone, or a line that is not whole) */
+static DWORD listed(const std::string &name)
 {
-    if (!tt_prefix || !*tt_prefix) return 0;
-    std::string t = read_text(dir() + "/explorer.pid");
+    char b[64];
     unsigned long pid = 0; unsigned long long start = 0;
-    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
-    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+    FILE *f = fopen((dir() + "/" + name + ".pid").c_str(), "re");
+    if (!f) return 0;
+    const bool whole = fgets(b, sizeof b, f) && strchr(b, '\n') && sscanf(b, "%lu %llu", &pid, &start) == 2;
+    fclose(f);
+    return whole && pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
-/* "pid start" of the host that holds <name>.lock (fd), in one write into that file; <name>.pid is a link to it. Bug: the
- * .pid was a new file at every start of a host, so a prefix changed whenever a program came after the last hosts' end */
-static void list_host(int fd, const std::string &name, pid_t child)
+DWORD tt_services_explorer_pid(void) { return tt_prefix && *tt_prefix ? listed("explorer") : 0; }
+/* "pid start" of a host into <name>.pid: in place, one write of a fixed width, the file's time stays. Bug: each start of a
+ * host made a new file, so a prefix changed whenever a program came after the last hosts' end. A regular file: older
+ * versions replace it with a new one, never a link */
+static void list_host(const std::string &name, pid_t child)
 {
-    const std::string pid = dir() + "/" + name + ".pid", lock = name + ".lock";
+    const int fd = open((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
     char e[64];
     const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
     struct stat st;
     const bool timed = !fstat(fd, &st);
-    if (!tt_pwrite_all(fd, e, (size_t)n, 0)) return;
-    const timespec ts[2] = { { 0, UTIME_OMIT }, st.st_mtim };
-    if (timed) (void)futimens(fd, ts);   /* the lock's time stays its own */
-    char to[64];
-    const ssize_t l = readlink(pid.c_str(), to, sizeof to);
-    if (l == (ssize_t)lock.size() && !memcmp(to, lock.data(), lock.size())) return;
-    unlink(pid.c_str());
-    if (symlink(lock.c_str(), pid.c_str())) write_atomic(pid, e);   /* (a file system without links) */
+    if (tt_pwrite_all(fd, e, (size_t)n, 0) && timed) {
+        const timespec ts[2] = { { 0, UTIME_OMIT }, st.st_mtim };
+        (void)futimens(fd, ts);
+    }
+    close(fd);
 }
 static void start_explorer_host(void)
 {
@@ -1946,7 +1949,7 @@ static void start_explorer_host(void)
             int r = spawn_service_host(EXPLORER_EXE, nullptr, fd, all, &child, &exe);
             close(all);
             if (!r) {
-                list_host(fd, "explorer", child);
+                list_host("explorer", child);
                 tt::U16 cmd(EXPLORER_EXE);
                 tt_proclist_register_child(child, 0, exe, cmd.c_str(), false, 0);
                 free(exe);
@@ -1969,14 +1972,7 @@ static std::string host_name(int g)
     k += 4;
     return std::string(k, strcspn(k, " "));
 }
-/* the host the pid file names, if that process lives (0: none, gone, or not yet written) */
-static DWORD host_listed(int g)
-{
-    std::string t = read_text(dir() + "/" + host_file(g, ".pid"));
-    unsigned long pid = 0; unsigned long long start = 0;
-    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
-    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
-}
+static DWORD host_listed(int g) { return listed(host_file(g, "")); }
 static bool autostart_installed(void);
 /* starts host g with its lock fd (held); 0: not started (*failed: no program to run) */
 static DWORD start_host(int g, int fd, bool *failed)
@@ -1999,7 +1995,7 @@ static DWORD start_host(int g, int fd, bool *failed)
     tt::U16 cmd(hc);
     tt_proclist_register_child(child, 0, exe, cmd.c_str(), true, parent);   /* listed before anybody knows its id */
     free(exe);
-    list_host(fd, host_file(g, ""), child);
+    list_host(host_file(g, ""), child);
     reap_later(child);
     return (DWORD)child;
 }
