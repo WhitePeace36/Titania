@@ -89,6 +89,55 @@ env -0 QUEUED_VAR=1 >"$Q4/.00001.env"
 out4=$(LATER_VAR=1 python3 -I tests/par_run.py --jobs 1 --queue "$Q4" --cwd "$D" --work "$D/w4" --counts "$C4")
 ck "a queued test runs with the environment of its queueing" '[ "$(cat "$C4")" = "1 0 0" ]' || printf '%s\n' "$out4"
 
+# 3c. The verdict: exit code, FAIL lines, crash, timeout, SKIP. Every case runs through run_tests.sh's own run() (serial)
+# and par_run.py (parallel pool and serial tail), each must give the verdict in its name (old bug: only the marker counted)
+mkdir -p "$D/q"
+cat >"$D/cases" <<'EOF'
+run "PASS plain" "T OK" sh -c 'echo T OK'
+run "PASS expected code" "T OK" rc=7 sh -c 'echo T OK; exit 7'
+run "PASS expected crash" "T OK" rc=139 sh -c 'echo T OK; ulimit -c 0; kill -SEGV $$'
+run "PASS a line FAILED is no failed check" "FAILED 126" sh -c 'echo FAILED 126'
+run "PASS skip marker allowed, not used" "T OK" skip="T SKIP" sh -c 'echo T OK'
+run "FAIL no marker" "T OK" sh -c 'echo nothing'
+run "FAIL code after OK" "T OK" sh -c 'echo T OK; exit 5'
+run "FAIL crash after OK" "T OK" sh -c 'echo T OK; ulimit -c 0; kill -SEGV $$'
+run "FAIL failed check and OK" "T OK" sh -c 'echo "FAIL line 12: x == y"; echo T OK'
+run "FAIL hang after OK" "T OK" sh -c 'echo T OK; exec sleep 4'
+run "FAIL hang after OK, SIGTERM ignored" "T OK" sh -c 'trap "" TERM; echo T OK; exec sleep 4'
+run "FAIL hang where 124 is expected" "T OK" rc=124 sh -c 'echo T OK; exec sleep 4'
+run "FAIL success where a code is expected" "T OK" rc=7 sh -c 'echo T OK'
+run "FAIL another code than the expected" "T OK" rc=7 sh -c 'echo T OK; exit 1'
+run "FAIL skip not allowed" "T OK" sh -c 'echo "T SKIP (no device)"'
+run "FAIL skip and code" "T OK" skip="T SKIP" sh -c 'echo "T SKIP (no device)"; exit 1'
+run "FAIL skip and failed check" "T OK" skip="T SKIP" sh -c 'echo FAIL: x; echo "T SKIP (no device)"'
+run "SKIP allowed" "T OK" skip="T SKIP" sh -c 'echo "T SKIP (no device)"'
+EOF
+nc=$(grep -c '^run ' "$D/cases")
+(   # the runner's functions with this test's settings
+    set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
+    eval "$(sed -n '/^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh | sed 's/timeout -k 10 /timeout -k 1 /')"
+    PAR_ACTIVE=0 PAR_TAIL= PAR_QSEQ=0 PAR_GROUP= pass=0 fail=0 skip=0 skipped= T=$D RUN_TIMEOUT=1
+    . "$D/cases" >"$D/v-serial"
+    echo "$pass $fail $skip" >"$D/n-serial"; printf '%s' "$skipped" >"$D/s-serial"
+    PAR_ACTIVE=1 PAR_DIR=$D; . "$D/cases"
+)
+python3 -I tests/par_run.py --jobs 6 --queue "$D/q" --cwd "$D" --work "$D/w5" --counts "$D/n-pool" --timeout 1 >"$D/v-pool"
+python3 -I tests/par_run.py --jobs 1 --queue "$D/q" --cwd "$D" --work "$D/w5" --counts "$D/n-tail" --timeout 1 >"$D/v-tail"
+for m in serial pool tail; do
+    ck "$m: $nc verdicts" '[ "$(grep -cE "^  (PASS|FAIL|SKIP)  " "$D/v-$m")" = "$nc" ]' || cat "$D/v-$m"
+    ck "$m: every case has the verdict in its name" '! grep -E "^  (PASS|FAIL|SKIP)  " "$D/v-$m" | grep -qvE "^  (PASS|FAIL|SKIP)  \1 "' ||
+        grep -E '^  (PASS|FAIL|SKIP)  ' "$D/v-$m" | grep -vE '^  (PASS|FAIL|SKIP)  \1 '
+    ck "$m: a crash names its signal" 'grep -q "FAIL  FAIL crash after OK (rc=139): killed by SIGSEGV" "$D/v-$m"'
+    ck "$m: a hang is called a timeout" 'grep -q "FAIL  FAIL hang after OK (rc=124): timeout" "$D/v-$m"'
+    ck "$m: a skip has its reason" 'grep -q "SKIP  SKIP allowed (T SKIP (no device))" "$D/v-$m"'
+done
+ck "serial: 5 passed, 12 failed, 1 skipped" '[ "$(cat "$D/n-serial")" = "5 12 1" ]' || cat "$D/n-serial"
+ck "serial: the skipped test is listed" 'grep -q "^ *SKIP allowed: T SKIP" "$D/s-serial"'
+for m in pool tail; do
+    ck "$m: 5 passed, 12 failed, then the skipped test" '[ "$(cat "$D/n-$m")" = "5 12 0
+SKIP allowed: T SKIP (no device)" ]' || cat "$D/n-$m"
+done
+
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"
 mj() { env -u TITANIA_TEST_JOBS -u TEST_JOBS -u MAKEFLAGS -u MAKELEVEL -u MFLAGS "$@" --no-print-directory -f "$D/mk" _print; }
@@ -115,6 +164,21 @@ assert any(n.startswith('mfsession resume') for n in names), 'mfsession resume (
 # bug: "clipboard across processes on a seat" ran without its server: its setup's picked had only the name's start
 short = [n for n in re.findall(r'picked "([^"$]+)"', txt) if n not in names]
 assert not short, f'picked with a name no run line has: {short}'
+# a marker that accepts SKIP makes a skip a pass
+assert not (bad := re.findall(r'\n *run\w* "(?:[^"\\]|\\.)*" "[^"]*SKIP[^"]*"', txt)), f'marker accepts SKIP: {bad}'
+# `! command` as a statement never fails under set -e
+assert not (bad := re.findall(r'\n *! (?!.*(?:&&|\|\|)).*', txt)), f'"! command" never fails under set -e: {bad}'
+# every test program is started by the runner or a script it runs (bug: ntdll_file_hooks was built and never run)
+NOT_RUN = {'bench': 'benchmark: numbers, no verdict', 'mtbench': 'benchmark', 'iobench': 'benchmark'}
+code = '\n'.join(l for l in txt.split('\n') if not l.lstrip().startswith('#'))
+used = {a.norm_ref(r) for r in a.REFS.findall(code)}
+used |= {x for r in list(used) if r.startswith('tests/') for x in a.script_refs(r, set())}
+used = {r.rsplit('/', 1)[-1] for r in used}
+tests = a.parse_make(a.read('Makefile'))[0]
+bad = [t for t in tests if t + '.exe' not in used and t not in NOT_RUN]
+assert not bad, f'built but never run: {bad}'
+bad = [t for t in NOT_RUN if t not in tests or t + '.exe' in used]
+assert not bad, f'on the not-run list without need: {bad}'
 print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )

@@ -48,7 +48,7 @@ for r in ${TITANIA_WESTON_RENDERER:-gl pixman}; do
     if kill -0 $WPID 2>/dev/null; then break; fi
     WPID=
 done
-[ -n "$WPID" ] || { echo "WPF NATIVE SKIP: weston failed to start"; exit 0; }
+[ -n "$WPID" ] || { echo "FAIL: weston failed to start"; exit 1; }
 HW=0
 for d in $(printf '%s' "$TITANIA_DLL_PATH" | tr : ' '); do [ -f "$d/d3d9.dll" ] && HW=1; done
 probe() {   # mode: the probe's checks, its exit status and whether it ended by itself

@@ -48,6 +48,19 @@ checks (`make check32`, `check32-affected`) run it as `check-cc` after their tes
 system Wine's i386-windows); skipped without Wine i386 DLLs or when they are stripped (distribution packages): point
 `WINE_I386` at a Wine or Proton build's `lib/wine/i386-windows`.
 
+## When a test passes
+`run NAME MARKER [rc=N] [skip=MARKER2] COMMAND...` in `tests/run_tests.sh`, the same serial and with `-jN`:
+- Passed: exit code 0, `MARKER` in the output, no output line that starts with `FAIL`. A crash, a hang until the
+  120 s timeout and any other exit code fail, also after the OK line; the FAIL line says which.
+- `rc=N`: the test is about that exit code (a crash on purpose: 128 + signal, or the low byte of the NTSTATUS); exactly
+  N passes. Never use it to hide a code: a test program returns 0 when it succeeds.
+- `skip=MARKER2`: ends as SKIP, counted and listed apart from the passes. Only where this computer lacks what the test
+  needs: `${NO_VK:+skip="X SKIP"}` (no Vulkan driver). No marker may accept a SKIP. A tool that is installed and fails
+  is `cannot_run NAME WHY`: a failure.
+- `sh -c` lines: end with the program's exit code (`out=$(...); rc=$?; ...; exit $rc`); `! command` never fails under
+  `set -e`, write `if command; then exit 1; fi`.
+- Every program in `TESTS` needs a run line (`tests/par_runner_test.sh` checks this and the rules above).
+
 ## Parallel test runner
 `make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
 win, `TEST_JOBS=1` builds in parallel and tests serially) runs N tests at a time; a plain `make check` stays serial.

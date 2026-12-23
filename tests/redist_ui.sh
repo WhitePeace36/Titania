@@ -10,8 +10,8 @@
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
-command -v openssl >/dev/null || { echo "REDIST UI OK (SKIP: no openssl command)"; exit 0; }
-[ -f "$B/tests/redist_vc140/redist_vc140.exe" ] || { echo "REDIST UI OK (SKIP: no redist_vc140.exe)"; exit 0; }
+command -v openssl >/dev/null || { echo "REDIST UI SKIP: no openssl command"; exit 0; }
+[ -f "$B/tests/redist_vc140/redist_vc140.exe" ] || { echo "FAIL: no redist_vc140.exe (make test-bins)"; exit 1; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-ui-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
 trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
 fails=0

@@ -4,7 +4,7 @@
 # GetAdaptersAddresses, SIO_ADDRESS_LIST_QUERY, NLA and the Network List Manager, then this script changes an
 # alias and an address lifetime (no event), switches the carrier on, adds the default route (as DHCP does,
 # after the address) and switches the carrier off (peer up/down), and the program waits for NotifyAddrChange,
-# SIO_ADDRESS_LIST_CHANGE, NotifyIpInterfaceChange and the NLM events (an STA's on its thread). The host's network is not touched. Skipped (still OK) where an
+# SIO_ADDRESS_LIST_CHANGE, NotifyIpInterfaceChange and the NLM events (an STA's on its thread). The host's network is not touched. A SKIP line where an
 # unprivileged network namespace or veth is not available.
 # tests/netcarrier.sh build-dir. Prints NETCARRIER OK.
 cd "$(dirname "$0")/.." || exit 1
@@ -16,7 +16,7 @@ trap 'rm -rf "$T"' EXIT
 export TITANIA_VCREDIST=0
 if ! command -v unshare >/dev/null || ! command -v ip >/dev/null ||
    ! unshare -rn sh -c 'ip link add tvx0 type veth peer name tvx1' 2>/dev/null; then
-    echo "netcarrier.sh: no unprivileged network namespace with veth, skipped"; echo "NETCARRIER OK"; exit 0
+    echo "NETCARRIER SKIP: no unprivileged network namespace with veth"; exit 0
 fi
 W="Z:$(printf '%s' "$T" | tr / '\\')"
 # in the namespace: the program creates a file when it is ready for a step, the script then changes the link

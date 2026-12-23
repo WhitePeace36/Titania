@@ -1453,6 +1453,7 @@ src/http.cpp              ^(wininet|winhttp|winhttpws|urlmon|wave_907)\b
 tests/wave_906.c          ^wave_906\b
 src/sync.cpp              ^(sync|fiber|threads|wave_906|wave_913)\b
 src/formatmsg.cpp         ^(formatmsg|wave_906)\b
+src/file.cpp              ^ntdll_file_hooks\b
 src/file.cpp              ^(files|process|wave_906)\b
 src/file_map.cpp          ^(files|vm|wave_906)\b
 src/file_path.cpp         ^(files|wave_906)\b

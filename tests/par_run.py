@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parallel test executor for tests/run_tests.sh (TITANIA_TEST_JOBS > 1).
 
-Reads NUL-delimited job files from --queue (each: group, name, marker, argv...; .NAME.env beside it: the
+Reads NUL-delimited job files from --queue (each: group, name, marker, [rc=N] [skip=marker] argv...; .NAME.env beside it: the
 runner's environment when the test was queued, `env -0`).
 Jobs with an empty group run concurrently in up to --jobs workers. Jobs sharing a
 non-empty group run sequentially on one worker (groups prefixed with "pfx:" also
@@ -125,6 +125,41 @@ def match_marker(out_bytes, marker_str):
     return r.returncode == 0
 
 
+FAIL_LINE = re.compile(rb'^[ \t]*FAIL(?![A-Za-z0-9_-]).*', re.M)
+
+
+def judge(rc, want, marker, skip_marker, out, limit, timed_out):
+    """run_tests.sh's judge(): (why, skip_why), both empty for a pass."""
+    fl = FAIL_LINE.search(out)
+    if timed_out or rc == 124:
+        return f'timeout: not ended after {limit} s', ''
+    if rc == 137:
+        return 'killed by SIGKILL (a timeout that SIGTERM did not end, or from outside)', ''
+    if str(rc) != want:
+        try:
+            sig = f'killed by {signal.Signals(rc - 128).name}, ' if 128 < rc < 160 else ''
+        except ValueError:
+            sig = ''
+        return f'{sig}exit code {rc}, expected {want}', ''
+    if fl:
+        return 'a check failed: ' + fl[0].decode(errors='replace'), ''
+    if skip_marker:
+        for ln in out.split(b'\n'):
+            if match_marker(ln, skip_marker):
+                return '', ln.decode(errors='replace').rstrip('\r')
+    return ('' if match_marker(out, marker) else f'no "{marker}" in the output'), ''
+
+
+def options(argv):
+    """The rc=N and skip=marker words run() takes before the command: (command, expected code, skip marker)."""
+    want, skip_marker, i = '0', '', 0
+    while i < len(argv) and argv[i].startswith(('rc=', 'skip=')):
+        k, v = argv[i].split('=', 1)
+        want, skip_marker = (v, skip_marker) if k == 'rc' else (want, v)
+        i += 1
+    return argv[i:], want, skip_marker
+
+
 def nul_fields(path):
     with open(path, 'rb') as f:
         parts = f.read().split(b'\0')
@@ -147,7 +182,7 @@ def load_jobs(queue_dir):
     jobs, bad = [], []
     for seq, fn in enumerate(files):
         parts = nul_fields(os.path.join(queue_dir, fn))
-        if len(parts) < 4:
+        if not options(parts[3:])[0]:
             bad.append(parts[1] if len(parts) > 1 else fn)
             continue
         group, name, marker = parts[:3]
@@ -223,6 +258,7 @@ def main():
     stop_event = threading.Event()
     ctx_counter = [0]
     stats = {'pass': 0, 'fail': 0, 'nlog': args.nlog}
+    skipped = []
 
     def next_ctx_id():
         with proc_lock:
@@ -254,6 +290,8 @@ def main():
         if stop_event.is_set():
             return
         _seq, _group, name, marker, argv, job_env = job
+        argv, want, skip_marker = options(argv)
+        timed_out = False
         env = dict(job_env if job_env is not None else base_env)
         env.update(ctx['env'])
         proc = None
@@ -279,7 +317,7 @@ def main():
                         pass
             try:
                 out_bytes, _ = proc.communicate(timeout=args.timeout)
-                rc = proc.returncode
+                rc = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode   # a signal, as sh reports it
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -290,6 +328,7 @@ def main():
                 except subprocess.TimeoutExpired:
                     out_bytes = b''
                 rc = 124
+                timed_out = True
             if not wrap:   # no namespace to end with it: its leftovers would outlive the prefix destroy_ctx removes
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -308,9 +347,10 @@ def main():
 
         # Match POSIX sh $(...) behaviour: strip NUL bytes and trailing newlines for formatting.
         out_clean = out_bytes.replace(b'\x00', b'')
-        report(name, match_marker(out_clean, marker), rc, out_clean)
+        why, skip_why = judge(rc, want, marker, skip_marker, out_clean, args.timeout, timed_out)
+        report(name, why, rc, out_clean, skip_why)
 
-    def report(name, ok, rc, out_clean):
+    def report(name, why, rc, out_clean, skip_why=''):
         text = out_clean.decode('utf-8', errors='replace')
         # Match run_tests.sh: printf '%s\n' "$out" drops trailing empty lines from $() then adds one \n.
         trimmed = text.rstrip('\n')
@@ -328,7 +368,10 @@ def main():
                 except OSError as e:
                     lines.append(f'par_run.py: log {log_path}: {e}')
                     log_path = ''
-            if ok:
+            if skip_why:
+                skipped.append(f'{name}: {skip_why}')
+                sys.stdout.write(f'  SKIP  {name} ({skip_why})\n')
+            elif not why:
                 stats['pass'] += 1
                 buf = [f'  PASS  {name}\n']
                 for ln in lines:
@@ -337,7 +380,7 @@ def main():
                 sys.stdout.write(''.join(buf))
             else:
                 stats['fail'] += 1
-                buf = [f'  FAIL  {name} (rc={rc})\n']
+                buf = [f'  FAIL  {name} (rc={rc}): {why}\n']
                 tail_n = 40 if args.logs else 15
                 for ln in lines[-tail_n:]:
                     buf.append(f'        {ln}\n')
@@ -375,11 +418,11 @@ def main():
                 return
             tb = traceback.format_exc().encode()
             for job in ujobs[done:]:
-                report(job[2], False, 'par_run.py', tb)
+                report(job[2], 'the runner failed', 'par_run.py', tb)
 
     try:
         for name in bad_jobs:
-            report(name, False, 'par_run.py', b'par_run.py: job file without a command\n')
+            report(name, 'no command', 'par_run.py', b'par_run.py: job file without a command\n')
         workers = max(1, args.jobs)
         if workers == 1:
             for u in units:
@@ -396,7 +439,7 @@ def main():
         if rt_temp:
             rmtree_force(rt_temp)
         with open(args.counts, 'w') as f:   # also after an exception: the shell adds what was counted
-            f.write(f"{stats['pass']} {stats['fail']} {stats['nlog']}\n")
+            f.write(''.join([f"{stats['pass']} {stats['fail']} {stats['nlog']}\n"] + [s + '\n' for s in skipped]))
     return 130 if stop_event.is_set() else 0
 
 
