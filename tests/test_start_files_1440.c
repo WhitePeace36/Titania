@@ -1,6 +1,7 @@
 /* What a start of a program costs and sees of its system32 files (PERF-6), for tests/start_files_1440.sh. Prints one line:
  * START ntdll=1 kernelbase=1 ... read=N: 1: /proc/self/maps names the DLL's system32 file at its image, 0: anonymous memory;
- * read: the bytes this process has read (rchar of /proc/self/io) when main begins. */
+ * read: the bytes this process has read (rchar of /proc/self/io) when main begins.
+ * images N: builds the system32 file of a small DLL N times, as the first start in a prefix does for each of them (PERF-22). */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,8 +19,18 @@ static int slurp(const char *path)
     return n != 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "images")) {
+        typedef DWORD (WINAPI *write_t)(const char *, const char *);
+        write_t image = (write_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaImageWriteTest");
+        for (int i = 0; i < atoi(argv[2]); i++) if (!image || !image("C:\\small.dll", "utildll")) { printf("FAIL: image %d\n", i); return 1; }
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[3], "hold")) {   /* remote_state_1440 early: lives until the event argv[2] */
+        HANDLE e = OpenEventA(SYNCHRONIZE, FALSE, argv[2]);
+        return e && WaitForSingleObject(e, 10000) == WAIT_OBJECT_0 ? 0 : 1;
+    }
     static const char *const dll[] = { "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32" };
     char *r;
     if (!slurp("Z:\\proc\\self\\io") || !(r = strstr(text, "rchar: "))) { printf("FAIL: /proc/self/io\n"); return 1; }

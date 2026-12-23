@@ -2,7 +2,10 @@
 # A program's start and the system32 files Titania wrote (src/loader.cpp tt_builtin_file_back_base_dlls: six DLLs are mapped
 # from them on x86-64, when they are the same as the modules in memory). PERF-6: each start read and compared all of them,
 # 6.9 MB. Now only until they were found the same once; every change of a file afterwards must still be noticed: then the
-# module stays in anonymous memory and the program runs. Run in build*/tests: start_files_1440.sh RUNTIME [second]
+# module stays in anonymous memory and the program runs. Run in build*/tests: start_files_1440.sh RUNTIME [images|second|warm]
+# warm: a start with everything in place (STF-4: the names of each base DLL were collected twice, 326 and 383 million instructions).
+# images: what the image file of a small DLL costs (PERF-22: 285 of them in a new prefix; each was built from two walks through
+# the names of all export tables and ordinals of every DLL, 931,168 instructions for this one).
 . "$(dirname "$0")/in_sandbox.sh"
 R=${1:-../titania}
 T=$(mktemp -d "$PWD/start-files.XXXXXX") || exit 1
@@ -32,6 +35,26 @@ settle() {
 # patch FILE: one byte of its code page changed in place, the size and the time of the last write as before
 patch() { touch -r "$1" "$T/ref"; printf '\220' | dd of="$1" bs=1 seek=4100 conv=notrunc 2>/dev/null; touch -r "$T/ref" "$1"; }
 
+if [ "$2" = images ]; then
+    count() { TITANIA_TEST_HOOKS=1 python3 -I ../../tests/count_instructions.py "$R" test_start_files_1440.exe images $1 2>&1 | tr -d '\r'; }
+    count 0 >/dev/null; a=$(count 0) b=$(count 1000)   # (the first start makes the prefix; two starts differ by up to 1.4 million, so many images)
+    case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; esac
+    each=$(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / 1000 )) || exit 1
+    echo "an image of a small DLL: $each instructions"
+    [ -f "$T/p/drive_c/small.dll" ] && [ $each -gt 1000 ] && [ $each -lt 300000 ] && echo "START FILES 1440 OK" && exit 0
+    echo "FAIL: not less than 300000: $a / $b"; exit 1
+fi
+if [ "$2" = warm ]; then
+    # with the names collected once: 147 and 195 million; collected twice, i386: 235 million
+    max=215000000; [ "$all" = 1 ] && max=155000000
+    start "a new prefix"; settle; start "the second start"
+    a=$(python3 -I ../../tests/count_instructions.py "$R" test_start_files_1440.exe 2>&1 | tr -d '\r')
+    case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; esac
+    n=${a##*INSTRUCTIONS }; echo "a warm start: $n instructions"
+    case $a in *"START ntdll="*) ;; *) n= ;; esac
+    [ "${n:-0}" -gt 1000000 ] && [ "$n" -lt $max ] && echo "START FILES 1440 OK" && exit 0
+    echo "FAIL: not less than $max: $a"; exit 1
+fi
 if [ "$2" = second ]; then
     # STF-1: ntdll.dll changed when the kernel's clock (5: CLOCK_REALTIME_COARSE) reaches a full second, 1 file in 1000 by
     # chance (each one on a file system without fractions): it was never remembered, every start read it again

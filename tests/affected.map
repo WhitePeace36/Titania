@@ -10001,3 +10001,10 @@ src/prefix_tools.cpp           ^(test_small_objects_1440|test_p7p_packaging_pref
 tests/syncfail.c               ^test_small_objects_1440\b
 tests/fake_portal.py           ^test_small_objects_1440\b
 tests/test_small_objects_1440.c ^test_small_objects_1440\b
+tests/count_instructions.py    ^test_start_files_1440 (images|warm)\b
+src/loader_builtin.cpp         ^test_start_files_1440 (images|warm)\b
+src/anticheat.cpp              ^test_start_files_1440 warm\b
+src/syscall.cpp                ^test_start_files_1440 warm\b
+src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
+src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
+tests/pe_checksum_unix.cpp     ^pe_checksum\b

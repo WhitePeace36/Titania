@@ -3,6 +3,7 @@
 #include "util/wow64_mirror.h"
 #include "nls.h"
 #include "util/fnv1a.h"
+#include "util/str_is.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -41,8 +42,8 @@ bool tt_loader::is_per_dll_export(const char *n)
         "DllGetVersion", "DllInstall", "DllInitialize", "DriverProc", "ServiceMain", "CPlApplet",
     };
     if (!n) return false;
-    if (!strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7)) return true;
-    for (const char *x : names) if (!strcmp(n, x)) return true;
+    if (tt_str_starts(n, "wine_") || tt_str_starts(n, "__wine_") || tt_str_starts(n, "wglWine")) return true;
+    for (const char *x : names) if (tt_str_is(n, x)) return true;
     return false;
 }
 /* _Crt*, *_dbg and the _crt* data: Windows' msvcrt.dll exports the debug CRT's names (Wine msvcrt.spec), crtdll,
@@ -860,7 +861,7 @@ bool kernelbase_ntdsapi_name(const char *n)
         "DsFreePasswordCredentials", "DsGetDomainControllerInfoW",
         "DsMakePasswordCredentialsW", "DsUnBindW",
     };
-    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    for (const char *e : exact) if (tt_str_is(n, e)) return true;
     return false;
 }
 bool kernelbase_wininet_name(const char *n)
@@ -869,7 +870,7 @@ bool kernelbase_wininet_name(const char *n)
         "InternetTimeFromSystemTimeA", "InternetTimeFromSystemTimeW",
         "InternetTimeToSystemTimeA", "InternetTimeToSystemTimeW",
     };
-    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    for (const char *e : exact) if (tt_str_is(n, e)) return true;
     return false;
 }
 bool kernelbase_shell32_name(const char *n)
@@ -932,7 +933,7 @@ bool kernelbase_msvcrt_name(const char *n)
         "_initterm", "_initterm_e", "_invalid_parameter", "_onexit",
         "_purecall", "_time64", "atexit", "exit", "time", "wprintf",
     };
-    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    for (const char *e : exact) if (tt_str_is(n, e)) return true;
     return false;
 }
 }
@@ -1211,9 +1212,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * strtod's hex floats, _stat on "dir\"), a table named "ucrtbase" holds its version. */
     const char *own = !strncmp(lname, "api-ms-win-crt-", 15) ? "ucrtbase" : lname;
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, own)) continue;
+        if (!tt_str_is(t->dll, own)) continue;
         for (size_t i = 0; i < t->count; i++)
-            if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
+            if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
     }
     bool per_dll = is_per_dll_export(func);
     bool ntdll_block_k32 = !strcmp(lname, "ntdll") &&
@@ -1228,9 +1229,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     bool crt_debug_only = group && !strcmp(group, "msvcrt") && strcmp(lname, "msvcrtd") && tt_loader::msvcrt_debug_name(func);
     if (group && !ord && !per_dll && !ntdll_block_k32 && !crt_debug_only && strcmp(group, lname))
         for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (strcmp(t->dll, group)) continue;
+            if (!tt_str_is(t->dll, group)) continue;
             for (size_t i = 0; i < t->count; i++)
-                if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
+                if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
         }
     /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.). Without looking
      * whether a conditional builtin is installed: it is its own group, and `group` was asked with the check (bug: a
@@ -1241,7 +1242,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
         for (tt_export_table *t = export_tables; t; t = t->next)
             for (size_t i = 0; i < t->count; i++) {
-                if (strcmp(t->exports[i].name, func)) continue;
+                if (!tt_str_is(t->exports[i].name, func)) continue;
                 const char *tg = builtin_group(t->dll, false);   /* only for a match: costs more than most tables' names */
                 if (tg && !strcmp(tg, group)) return t->exports[i].fn;
                 break;
