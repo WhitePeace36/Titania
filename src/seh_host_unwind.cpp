@@ -289,8 +289,8 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread tt_pin_list tt_pins;
 static void run_at_end(tt_undo_list &l) { while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj); }   /* the thread ended in a callback */
-/* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself (bug: it stays parked, its thread_locals are
- * never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
+/* TerminateThread (ExitProcess does not come here): t stopped for good, or it is this thread and ends itself, by TerminateThread or as the main
+ * thread or on a fiber's stack (bug: it stays parked, its thread_locals are never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
  * of the locks an undo takes, and its lists are whole. The undos drop its pins, not this thread's. */
 void tt_undo_thread_ended(tt_thread *t)
 {

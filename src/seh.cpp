@@ -1852,27 +1852,45 @@ struct seh_guard {
  * memory, not links through the frames: a jump nobody reports (__builtin_longjmp) leaves an entry behind, never a dead frame
  * that the next exception reads (bug: then a plain unhandled exception ended in host faults). */
 struct guard_rec { uintptr_t sp, ret; seh_guard *g; int ddepth; };   /* ret: the return address of the function whose frame holds sp */
-struct guard_list { unsigned n; guard_rec e[64]; };
-static WINAPI __attribute__((noinline, cold)) void guards_full(void)
-{
-    static int said;
-    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) tt_log("more than 64 guarded calls into the program inside each other: an exception out of a deeper one passes its guard\n");
-}
+struct guard_list { unsigned n, cap; guard_rec *e; };
 static __thread guard_list guards;
+/* The list is full: calls that are over for good go (a coroutine given up inside a callback leaves its entry; the object on the stack
+ * no longer names itself, or its stack is gone), else it grows. (Bug: 64 places, and the 65th call had no guard.) */
+static WINAPI __attribute__((noinline, cold)) bool guard_room(void)
+{
+    static thread_local struct at_end { ~at_end() { free(guards.e); guards = {}; } } at_end;
+    (void)&at_end;
+    unsigned k = 0;
+    for (unsigned i = 0; i < guards.n; i++) {
+        DWORD64 v;
+        guard_rec r = guards.e[i];
+        if (peek_u64(r.g ? (void *)r.g : (void *)r.sp, &v) && v == r.sp) guards.e[k++] = r;
+    }
+    guards.n = k;
+    if (guards.cap && k <= guards.cap / 2) return true;
+    unsigned cap = guards.cap ? guards.cap * 2 : 32;
+    tt_nosuspend_enter();   /* (ended inside malloc, the thread would keep its lock) */
+    guard_rec *e = (guard_rec *)realloc(guards.e, cap * sizeof *e);
+    if (e) { guards.e = e; guards.cap = cap; }
+    tt_nosuspend_leave();
+    if (!e) tt_log("no memory: an exception out of this guarded call passes its guard\n");
+    return e;
+}
 static void guard_push(uintptr_t sp, seh_guard *g, void *ret)
 {
     uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
-    unsigned n = guards.n;
     if (__builtin_expect(ddepth > 0, 0)) ddepth = dstack_live(ddepth, sp, true);   /* (the guard is found at its nesting) */
-    while (n && __builtin_expect(guards.e[n - 1].sp <= sp, 0) && guards.e[n - 1].sp >= lo && sp < hi) n--;   /* left without a jump we saw */
-    if (n < sizeof guards.e / sizeof *guards.e) { guards.e[n] = { sp, (uintptr_t)ret, g, ddepth }; __atomic_signal_fence(__ATOMIC_SEQ_CST); guards.n = n + 1; }
-    else guards_full();   /* shortcut: 64 of them inside each other, a longer list when a program nests deeper (logged) */
+    while (guards.n && __builtin_expect(guards.e[guards.n - 1].sp <= sp, 0) && guards.e[guards.n - 1].sp >= lo && sp < hi) guards.n--;   /* left without a jump we saw */
+    if (__builtin_expect(guards.n == guards.cap, 0) && !guard_room()) return;
+    guards.e[guards.n] = { sp, (uintptr_t)ret, g, ddepth };
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    guards.n++;
 }
 static __attribute__((noinline, cold)) void guard_pop_slow(uintptr_t sp)
 {
     unsigned i = guards.n, n = i;
     while (i && guards.e[i - 1].sp != sp) i--;
-    if (!i) return;   /* the list was full */
+    if (!i) return;   /* there was no memory for it */
     bool here = on_this_stack(sp);
     unsigned k = i - 1;
     for (; i < n; i++) if (!here || !on_this_stack(guards.e[i].sp)) guards.e[k++] = guards.e[i];
@@ -1888,7 +1906,7 @@ static inline void guard_pop(uintptr_t sp)
 }
 static __attribute__((noinline)) void guard_enter(seh_guard *g, void *ret) { guard_push(g->sp, g, ret); g->ddepth = ddepth; }   /* (out of the function with the setjmp) */
 /* tt::KernelCallback (util/kernel_callback.h) */
-extern "C" void tt_kernel_callback_enter(void *p, void *ret) { guard_push((uintptr_t)p, NULL, ret); }
+extern "C" void tt_kernel_callback_enter(void *p, void *ret) { *(uintptr_t *)p = (uintptr_t)p; guard_push((uintptr_t)p, NULL, ret); }   /* (it names itself: guard_room) */
 extern "C" void tt_kernel_callback_leave(void *p) { guard_pop((uintptr_t)p); }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
@@ -2689,13 +2707,8 @@ struct seh_fiber_state {
     int top_filter_depth;
     bool top_filter_unhandled;
 };
-/* and the lists of what runs on the fiber's own stack: exchanged in place, an empty one costs nothing (bug: thread-wide, one
- * fiber's return cut another's entries off, and an exception on one stopped at the other's) */
-template <class L> static inline void tt_list_swap(L &a, L &b)
-{
-    for (unsigned i = 0, n = std::max(a.n, b.n); i < n; i++) std::swap(a.e[i], b.e[i]);
-    std::swap(a.n, b.n);
-}
+/* and the lists of what runs on the fiber's own stack (bug: thread-wide, one fiber's return cut another's entries off, and an
+ * exception on one stopped at the other's) */
 struct seh_fiber_slot : seh_fiber_state { uintptr_t dstack_low[MAX_NEST]; guard_list guards; tt_undo_list undos; };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
@@ -2715,7 +2728,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     auto *slot = (seh_fiber_slot *)to_raw;
     if (slot) {
         for (int i = 0, n = std::max(ddepth, slot->ddepth); i < n; i++) std::swap(dstack_low[i], slot->dstack_low[i]);
-        tt_list_swap(guards, slot->guards);
+        std::swap(guards, slot->guards);
         tt_undo_swap(slot->undos);
         ddepth = slot->ddepth;
         if (ddepth > 0) memcpy(dstack, slot->dstack, (size_t)ddepth * sizeof(CONTEXT *));
@@ -2736,7 +2749,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         static_cast<seh_fiber_state &>(*slot) = cur;
         memcpy(slot->dstack_low, dstack_low, (size_t)ddepth * sizeof *dstack_low);
         tt_undo_swap(slot->undos);
-        tt_list_swap(guards, slot->guards);
+        std::swap(guards, slot->guards);
     }
     guards.n = 0;
     tt_undos.top = tt_undos.e;
@@ -2751,7 +2764,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     top_filter_unhandled = false;
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { ((seh_fiber_slot *)raw)->undos.drop(); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { ((seh_fiber_slot *)raw)->undos.drop(); free(((seh_fiber_slot *)raw)->guards.e); free(raw); }
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */

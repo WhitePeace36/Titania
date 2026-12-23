@@ -112,7 +112,8 @@ static jmp_buf g_ms_jb;
 static __attribute__((noinline, noreturn)) void ms_jump(void) { longjmp(g_ms_jb, 1); }
 #endif
 static HANDLE g_in_cb, g_go_cb;
-static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody reports instead (jump_out), 3: the thread ends, 4: ms_jump (ms_out), 5: it stays in the callback */
+static void (*g_boom_in)(void);
+static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody reports instead (jump_out), 3: the thread ends, 4: ms_jump (ms_out), 5: it stays in the callback, 6: a callback of g_boom_in inside this one */
 {
     LONG how;
     count();
@@ -120,6 +121,7 @@ static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody r
     if (how == 2) __builtin_longjmp(g_jb, 1);
     if (how == 3) ExitThread(3);
     if (how == 4) ms_jump();
+    if (how == 6) { g_boom_in(); return; }
     if (how == 5) { SetEvent(g_in_cb); WaitForSingleObject(g_go_cb, INFINITE); return; }
     if (g_kind) *g_bad = 1;
     else RaiseException(CODE, 0, 0, NULL);
@@ -2388,6 +2390,33 @@ static void x_stacks_timer(void)
         VirtualFree(stack, 0, MEM_RELEASE);
     }
 }
+/* ... also when coroutines were given up inside a callback, some with their stacks (bug, x64: the 65th call had no guard, its exception
+ * ended the program); a call that waits on its own stack all the while is found as well */
+static void x_stacks_given_up(void)
+{
+    struct co waits;
+    void *stack, *gone[160];
+    int i;
+    for (i = 0; i < 2; i++) { UINT_PTR t = SetTimer(NULL, 0, 10, co_timer); do GetMessageW(&g_co_msg[i], NULL, WM_TIMER, WM_TIMER); while (g_co_msg[i].wParam != t); }
+    g_co_late = 1; g_tib = 0; g_co_caught = 0;
+    stack = co_make(co_dispatch, 0);
+    co_go(1);
+    waits = g_co[1];
+    for (i = 0; i < 160; i++) {
+        gone[i] = co_make(co_dispatch, 0);
+        co_go(1);
+        if (i > 60 && i & 1) { VirtualFree(gone[i - 60], 0, MEM_RELEASE); VirtualFree(gone[i - 61], 0, MEM_RELEASE); }
+    }
+    g_co_late = 0;
+    co_make(co_dispatch, 0);
+    DispatchMessageW(&g_co_msg[0]);
+    CHECK(R->veh.n == 1 && g_co_caught, "%ld exceptions, %d", R->veh.n, g_co_caught);
+    g_co_caught = 0; g_co[1] = waits;
+    co_go(1);
+    CHECK(R->veh.n == 2 && g_co_caught, "the one that waited: %ld exceptions, %d", R->veh.n, g_co_caught);
+    for (i = 100; i < 160; i++) VirtualFree(gone[i], 0, MEM_RELEASE);
+    VirtualFree(stack, 0, MEM_RELEASE);
+}
 static HWND g_co_moved;
 static LRESULT CALLBACK co_pos_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -2464,23 +2493,56 @@ static void x_close_ip_inside(void)
 }
 /* a thread ends inside the callback: who waits for the callback goes on (inferred from the recorded row of mmioClose; it hung) */
 static DWORD WINAPI ends_in(void *f) { g_raise = 3; ((void (*)(void))f)(); return 0; }
+static void CALLBACK ends_fiber(void *f) { ends_in(f); }
+static DWORD WINAPI ends_in_fiber(void *f) { ConvertThreadToFiber(NULL); SwitchToFiber(CreateFiber(0, ends_fiber, f)); return 0; }
+static LONGLONG (*const g_ends_wait[])(void) = { acm_remove, ip_cancel, etw_unregister };
+static struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } g_ends_s;
+static void ends_begin(void)
+{
+    memset(&g_ends_s, 0, sizeof g_ends_s);
+    g_ends_s.p.Wnode.BufferSize = sizeof g_ends_s; g_ends_s.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID; g_ends_s.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    CHECK(!StartTraceW(&g_sess, L"q98ends", &g_ends_s.p) && !EventRegister(&g_prov[0], on_enable, NULL, &g_reg), "StartTrace, EventRegister");
+    CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+}
+static void ends_thread(HANDLE t, int i)
+{
+    DWORD c = 0;
+    CHECK(!WaitForSingleObject(t, 3000) && GetExitCodeThread(t, &c) && c == 3, "%d: %lu", i, c);
+}
+static void ends_wait(int i) { CHECK(soon(g_ends_wait[i % 3]) && !R->other_ret, "%d: back %ld, %ld", i, R->other_back, (long)R->other_ret); }
 static void x_thread_ends(void)
 {
-    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } s;
     void (*const go[])(void) = { jump_acm, jump_ip, jump_etw };
-    LONGLONG (*const end[])(void) = { acm_remove, ip_cancel, etw_unregister };
     int i;
-    memset(&s, 0, sizeof s);
-    s.p.Wnode.BufferSize = sizeof s; s.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID; s.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    CHECK(!StartTraceW(&g_sess, L"q98ends", &s.p) && !EventRegister(&g_prov[0], on_enable, NULL, &g_reg), "StartTrace, EventRegister");
-    CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
-    for (i = 0; i < 3; i++) {
-        HANDLE t = CreateThread(NULL, 0, ends_in, (void *)go[i], 0, NULL);
-        DWORD c = 0;
-        CHECK(!WaitForSingleObject(t, 3000) && GetExitCodeThread(t, &c) && c == 3, "%d: %lu", i, c);
-        CHECK(soon(end[i]) && !R->other_ret, "%d: back %ld, %ld", i, R->other_back, (long)R->other_ret);
+    for (i = 0; i < 6; i++) {   /* on the thread's own stack, on a fiber's (bug: that one's host thread stays, and with it what its end puts back) */
+        if (i % 3 == 0) ends_begin();
+        ends_thread(CreateThread(NULL, 0, i < 3 ? ends_in : ends_in_fiber, (void *)go[i % 3], 0, NULL), i);
+        ends_wait(i);
+        if (i % 3 == 2) ControlTraceW(g_sess, NULL, &g_ends_s.p, EVENT_TRACE_CONTROL_STOP);
     }
-    ControlTraceW(g_sess, NULL, &s.p, EVENT_TRACE_CONTROL_STOP);
+}
+/* ... and the main thread, inside all three callbacks (bug, as on a fiber) */
+static void ends_etw(void) { g_raise = 3; jump_etw(); }
+static void ends_ip(void) { g_boom_in = ends_etw; g_raise = 6; jump_ip(); }
+static DWORD WINAPI ends_look(void *main_thread)
+{
+    int i;
+    ends_thread(main_thread, 9);
+    for (i = 0; i < 3; i++) ends_wait(i);
+    ControlTraceW(g_sess, NULL, &g_ends_s.p, EVENT_TRACE_CONTROL_STOP);
+    R->stage = 4;
+    fflush(stdout);
+    ExitProcess(0);
+}
+static void x_main_ends(void)
+{
+    HANDLE me;
+    ends_begin();
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CreateThread(NULL, 0, ends_look, me, 0, NULL);
+    g_boom_in = ends_ip; g_raise = 6;
+    jump_acm();
+    CHECK(0, "the main thread goes on");
 }
 static void x_close_etw(void)
 {
@@ -2670,8 +2732,8 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
     { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
-    { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
-    { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
+    { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_given_up", x_stacks_given_up }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
+    { "thread_ends", x_thread_ends }, { "main_ends", x_main_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },

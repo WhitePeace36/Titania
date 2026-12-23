@@ -466,7 +466,8 @@ stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as record
 - **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY, WM_PAINT,
   another thread's SendMessage, everything sent with `from` 0), hooks, WinEvents, EnumDisplayMonitors. The unhandled
   filter runs, then the process ends, whatever handlers are further up.
-- **Swallowed**: `tt_seh_guard` around the callback: TimerProc, DllMain, TLS callbacks, EnumResourceTypes/Names/Languages.
+- **Swallowed**: `tt_seh_guard` around the callback: TimerProc, DllMain, TLS callbacks, EnumResourceTypes/Names
+  (EnumResourceLanguages reaches the handler).
   On x64 it refuses once the walk came through another API (DllMain -> InitOnceExecuteOnce -> raise is unhandled); Windows
   swallows it (sweep143, CBK-1), and so does i386.
 
@@ -493,7 +494,8 @@ playing mark of a DC after an enhanced metafile, a synchronous WinHTTP request's
 first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
 of them frees the object (`acmDriverRemove` refuses inside the driver, except in DRV_DISABLE and DRV_FREE). `mmioClose` waits
 for nobody (recorded): the last call that leaves the file frees it. A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for; a thread that
-TerminateThread stopped does not run again, so who ended it runs them (`tt_undo_thread_ended`): they must not look
+TerminateThread stopped does not run again, so who ended it runs them (`tt_undo_thread_ended`), and so do the main thread and a
+thread that ends on a fiber's stack, whose host threads stay: they must not look
 at the TEB, the stack or thread-locals of their thread, except its pins. What is counted for another thread is counted and
 listed (`UnwindUndo::held`), and given back and unlisted (`end`), under one lock, so that a thread ended anywhere has both or neither.
 

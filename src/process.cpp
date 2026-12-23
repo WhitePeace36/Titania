@@ -2276,6 +2276,7 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
     for (;;) pause();
 }
 
+extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp)
 {
     thread_exit_frame *ef = (thread_exit_frame *)exit_jmp;
@@ -2315,6 +2316,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
         { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+        tt_undo_thread_ended(t);   /* the host thread parks: no destructor runs its list */
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
         { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
