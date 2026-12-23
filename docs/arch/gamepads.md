@@ -61,8 +61,7 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   battery report; NiMH with a level from the charge, wired without one or while charging on USB): the
   input thread finds the supply once, a low-priority battery thread reads it when a caller finds the
   reading a second old; the caller never touches sysfs.
-- **Roadmap:** DirectInput custom forces (`FF_CUSTOM`) and action mapping; raw input HID reports
-  (`WM_INPUT` of type `RIM_TYPEHID`).
+- Not yet: DirectInput custom forces (`FF_CUSTOM`) and action mapping.
 
 **Raw HID** (`src/hid.cpp`, `src/devenum.cpp`): hidapi (SDL's HIDAPI drivers, launchers, controller
 tools) talks to `/dev/hidraw*`.
@@ -82,12 +81,9 @@ tools) talks to `/dev/hidraw*`.
 - **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
   `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
-- **winusb.dll** (`src/winusb.cpp`): no device is listed as bound to WinUSB, so `WinUsb_Initialize` fails
-  (`ERROR_INVALID_FUNCTION`) and the interface-handle calls fail with `ERROR_INVALID_HANDLE`; the descriptor
-  parsers are real. A usbfs backend needs WinUSB device interfaces first (which devices Windows binds is unknown here).
-- **Roadmap:** the HID node of an XInput pad should itself be `...&IG_00` (xinputhid's single node with the
-  HID and XUSB interfaces) so hidapi users skip it; today only the separate XUSB node and the DirectInput/raw
-  input paths carry `IG_`.
+- **winusb.dll** (`src/winusb.cpp`): USB devices of the host are listed with a WinUSB interface (`src/devenum.cpp`) and used through
+  usbfs, opened only when a program opens one. An interface that a Linux driver holds is taken only with `TITANIA_WINUSB_DETACH=1`.
+- The HID node of a pad that XInput serves carries `&IG_00`, as xinputhid's does, so programs that use both skip the HID view of it.
 
 ## GameInput (`src/gameinput.cpp`, `src/wnf.cpp`; redist entry `gameinput`)
 
@@ -107,6 +103,5 @@ Microsoft's own GameInput runs: the redistributable (`titania --install-redist g
   Pads it knows (its mappings: Xbox, DualSense, many others) are `Gamepad` devices; others are controllers.
   Its XInput provider talks to the XUSB devices (below): every pad XInput maps is a `Gamepad` with XInput's layout,
   including generic HID pads its mappings do not know; it skips the HID interface of a pad that has an XUSB side.
-- GameInput looks for `ntdll!wine_get_version`; Titania exports it only to EOS anti-cheat processes, so it takes the
-  Windows paths (its HID support "on Wine 11 and later" is not used).
+- GameInput looks for `ntdll!wine_get_version`, which Titania exports ("10.0"); its HID support "on Wine 11 and later" is not used.
 

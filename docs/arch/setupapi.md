@@ -44,5 +44,5 @@
 - advpack: `IsNTAdmin` (membership in Administrators through `CheckTokenMembership`, so a UAC-filtered
   token is not), `NeedRebootInit`/`NeedReboot` (never), `GetVersionFromFile(Ex)`. sfc:
   `SfcIsFileProtected`/`SfcIsKeyProtected` say "not protected" (Titania has no Resource Protection).
-- Not yet: device installs (`SetupDiInstallDevice`, class installers), `SetupScanFileQueue`, disk-space
-  lists, `InstallHinfSection`, INF signature checks against catalogs.
+- Not checked: device installs (`SetupDiInstallDevice` and the class installers answer, but no driver is loaded:
+  [KERNEL_BOUNDARY.md](../KERNEL_BOUNDARY.md)) with a real installer, and INF signatures against catalogs.

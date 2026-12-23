@@ -25,12 +25,10 @@
   present to the compositor (a hardware driver on a compositor without `linux-dmabuf`); a
   Windows driver's answer is truthful, and apps pick their GPU with it.
 - Function pointers come from the host loader's instance-level trampolines, which are valid
-  for every device. **Planned optimization:** per-device dispatch tables keyed by the
-  dispatchable handle, to drop the loader trampoline hop for `vkCmd*`.
+  for every device. With one driver installed, a device's functions (`vkCmd*` too) are the driver's own, without the
+  loader's hop (`real_gdpa`, `special_direct_ok` in `src/vulkan.cpp`).
 - **DXVK requirements** (from its import table: 237 imports across kernel32, msvcrt, user32,
-  gdi32, advapi32, setupapi and version) are all provided. D3DKMT entry points (shared
-  resources via KMT handles, keyed mutexes) return `STATUS_NOT_SUPPORTED`, which DXVK treats
-  as "feature unavailable". `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
+  gdi32, advapi32, setupapi and version) are all provided. The D3DKMT entry points (shared resources, synchronisation objects) are in `src/d3dkmt.cpp`. `D3DKMTGetScanLine` and `D3DKMTWaitForVerticalBlankEvent(2)` follow
   the monitor's vblank grid from `wp_presentation` feedback (`src/vblank.cpp`; scan lines from the
   EDID timing, else a CVT reduced-blanking estimate). DXGI's `WaitForVBlank` is DXVK's own.
 
@@ -156,15 +154,14 @@ PE-side GL would only add work.
   calling convention on its API and the program's callbacks. Its GL calls go straight to the driver through
   opengl32's host pointers (`tt_gl_host_slot`); the host libGLU is never loaded. `tests/glu.c`.
 - Not implemented: `PFD_DRAW_TO_BITMAP`, `WGL_ARB_pbuffer`, layer planes,
-  `wglUseFontOutlines`. Child windows render into their top-level window's surface without an
-  offset.
+  `wglUseFontOutlines`. Child windows have a positioned subsurface of their own.
 
 ## Direct3D 10 (`src/d3d10.cpp`)
 
 DXVK 2+ ships only `d3d10core.dll`. `d3d10.dll`/`d3d10_1.dll` are builtins that find the DXGI
 factory and adapter, create the device through `D3D10CoreCreateDevice` (DllMain of the native
 DLLs runs first), query `ID3D10Device1` for the `*1` variants and create the swap chain through
-the factory. The effects framework and the shader compiler entry points return `E_NOTIMPL`.
+the factory. The effects framework (fx_4_0, fx_4_1) and the shader compiler entry points are there too.
 
 ## AMD driver libraries (`src/amd_ags.cpp`, `src/amd_adl.cpp`, `src/amd_gpu.cpp`)
 
@@ -270,7 +267,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
 - **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; only the colour management effect converts with them.
-- **Effects** (`d2d1_effect.cpp`: one table with the 28 built-in effects, their properties, defaults and ranges; `d2d1_effect_render.cpp`):
+- **Effects** (`d2d1_effect.cpp`: one table with the 30 built-in effects, their properties, defaults and ranges; `d2d1_effect_render.cpp`):
   a graph is evaluated in pixels of the target without the context's transform. Bounds go from the inputs to the output, the needed part
   from the output back, then each effect is drawn once into a texture of that part, even when several others use it. All but the blurs are cases of one pixel
   shader (`ps_fx`); blurs and morphology are passes of `ps_kernel`. A large deviation is blurred on a smaller copy. Textures are BGRA8, or RGBA16F for
@@ -280,8 +277,9 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   shows it up to the horizon, or the whole of an infinite input a border repeats, is drawn into a texture of at most 2^24 texels for
   +-2^31 pixels: very coarse (shortcut). GPU work is counted per pass in texel reads (`Device::fx_charge`): 2^28 per submission, then
   submit and flush (amdgpu resets the GPU for the whole desktop after 2 s), bands of 2^27, 2^34 and 8192 passes per top-level draw
-  (more: `E_OUTOFMEMORY`); shader loops have fixed bounds. Bitmaps below a colour management effect keep their encoding (lists do not). Unknown and missing effects (turbulence, lighting,
-  convolve, histogram, the photo effects, custom ones) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
+  (more: `E_OUTOFMEMORY`); shader loops have fixed bounds. Bitmaps below a colour management effect keep their encoding (lists do not). Unknown and missing effects (turbulence, most of the lighting effects,
+  convolve, histogram, the photo effects) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; effects of the application work through
+  `RegisterEffectFromString` (`RegisterEffectFromStream` is `E_NOTIMPL`); ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
 - **Interface versions**: up to `ID2D1Factory7`, `ID2D1Device6`, `ID2D1DeviceContext6` and `ID2D1ColorContext1` (one object each answers
   every version; every `CreateDevice`/`CreateDeviceContext` makes the same object). Geometry realisations hold the geometry and stroke and are
   drawn through the mask cache. `ID2D1Device2::GetDxgiDevice` refuses (`D2DERR_INVALID_CALL`) on the device HWND, DC and WIC targets share,
@@ -289,8 +287,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
   (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
   profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`):
-  gradient meshes, 3D lookup tables, SVG glyph styles, colour bitmap
-  and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
+  3D lookup tables, colour bitmap and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
 - **SVG documents** (`d2d1_svg.cpp`): `ID2D1DeviceContext5::CreateSvgDocument` reads the stream with libxml2 (no network, no
   external entities or DTDs, depth 256, 2^18 elements, 64 MiB; malformed XML or a root other than `<svg>`: `E_INVALIDARG`).
   `ID2D1SvgDocument`/`ID2D1SvgElement` and the attribute objects (`ID2D1SvgPaint`, `StrokeDashArray`, `PointCollection`,
@@ -304,7 +301,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   ellipse/line/polyline/polygon/path, `<use>` (cycles and 32 levels refused), linear and radial gradients (stops of the gradient
   itself; `href` chains between gradients not followed), `display`/`visibility`. A document of another factory is
   `D2DERR_WRONG_FACTORY` at `EndDraw`. Not drawn: clip paths, images, CSS `style`. Tested in `tests/d2d1_svg.c`.
-- Not implemented (FIXME, E_NOTIMPL): printing. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
@@ -334,7 +331,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
   Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.
 
-### Printing (`src/winspool.cpp`, printer DCs in `src/gdi.cpp`, dialogs in `src/comdlg_print.cpp`, topic 160)
+### Printing (`src/winspool.cpp`, printer DCs in `src/gdi.cpp`, dialogs in `src/comdlg_print.cpp`)
 
 - Printers: "Microsoft Print to PDF" always (port `PORTPROMPT:`: the save dialog unless DOCINFO names a file,
   600 dpi), plus the host's CUPS queues through `libcups.so.2` loaded with dlopen (optional;
@@ -352,7 +349,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   bitmap. ResetDC during a page fails, as on Windows; "NUL"/"NUL:" output discards.
 - Raw jobs (StartDocPrinter/WritePrinter, AddJob/ScheduleJob) write the program's bytes as they are
   (CUPS: the `raw` option). PrintDlg/PrintDlgEx/PageSetupDlg are Titania's own Win32 dialogs with Windows'
-  control IDs; hooks and custom templates are ignored (FIXME).
+  control IDs; hooks are called, custom templates are ignored (FIXME).
 
 ## DirectDraw (`src/ddraw.cpp`)
 
@@ -394,7 +391,7 @@ cnc-ddraw, a game's own).
   attaches to a same-size render target (several, too), and only the interface version that attached it
   detaches it, as on Windows. Reference counts are per object, not per interface (Windows counts per
   interface).
-- Not yet: overlays, cube maps (refused with DDERR_INVALIDCAPS, no cube cap), WM_ACTIVATEAPP surface loss. A captioned window that DirectDraw
+- Overlays are refused (`DDERR_NOOVERLAYHW`), as are cube maps outside managed textures of version 7. A captioned window that DirectDraw
   makes fullscreen after it was mapped lands off-centre on Weston (a screen-sized popup, the usual
   game window, is fine): a window-system issue (`src/wayland.cpp`).
 
@@ -468,7 +465,7 @@ creation usually hides it. Fixed upstream in DXVK master 736e80b ("Defer queue t
 initialization": the threads start at the end of the constructor), which `make deps` and the
 PKGBUILD pin; Titania no longer carries a patch.
 
-## DirectComposition (`src/dcomp.cpp`, topic 107)
+## DirectComposition (`src/dcomp.cpp`)
 
 Devices (`IDCompositionDevice`, `IDCompositionDesktopDevice`/`Device2`, `Device3` as tear-offs of one
 object), targets on windows of ours, visual trees (`IDCompositionVisual` through `Visual3`), rectangle
@@ -549,8 +546,7 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
 - Surface factories make surfaces of another D3D11 device for the same composition device. A target composes the
   contents of one D3D11 device (its first content's): those of a second one in the same tree are left out (traced).
-- Not composed: filter effects, HDR metadata, YUV swapchains, `SetTransformParent`, surfaces from handles (taken, show
-  nothing); filter effect objects and `CreateSurfaceFromHwnd` are E_NOTIMPL; `IDCompositionDevice4`+ is not offered.
+- Not composed: filter effects, HDR metadata, YUV swapchains, `SetTransformParent`, surfaces from handles (taken, show nothing); filter effect objects can be made and set but are not drawn; `CreateSurfaceFromHwnd` is E_NOTIMPL; `IDCompositionDevice4`+ is not offered.
 - WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's
   `ForceSWDCompWhenDCompFallbackRequired` path: a WARP device, a composition swapchain, `Present1`)
   the page is on screen, every pixel of the host's client area (`tests/webview2.c show`).

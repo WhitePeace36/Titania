@@ -37,7 +37,7 @@ resolves imports, applies section protections, and handles:
   builtin (`b`) over any native copy or allows only the native one (`n`); system DLLs stay builtin.
   Microsoft's redistributables' DLLs have no builtin: a missing one is installed before the program
   starts ([crt.md](crt.md)).
-- **AMD driver libraries** (`src/amd_*.cpp`, decided for G8). A game's `amd_ags_x64.dll` /
+- **AMD driver libraries** (`src/amd_*.cpp`). A game's `amd_ags_x64.dll` /
   `amd_ags_x86.dll` never loads: AMD's AGS needs AMD's Windows driver and fails or crashes without
   it. The builtin stands in (as in Proton), keeps the game file's path as its module name
   (`GetModuleFileName`) and reads the file's version resource (else its exports) to pick the AGS
@@ -188,7 +188,7 @@ resolves imports, applies section protections, and handles:
   `tt_load_library` asks `tt_sxs_find_dll` before its ordinary search, with the importing
   module's own manifest first, then the thread's active context, then the program's; only the
   `<file>` names of a resolved assembly's manifest are redirected, and without a manifest the
-  name is searched as always (`msvcr90` then is the builtin). `FindActCtxSectionString` answers
+  name is searched as always. `FindActCtxSectionString` answers
   for the DLL redirection section, which Microsoft's msvcr80/msvcr90 check when they initialise
   (R6034 otherwise). A process has one module per name: two versions of an assembly side by side
   are not supported. The assemblies come from `msi.dll`'s `MsiPublishAssemblies` ([registry.md](registry.md)) or from

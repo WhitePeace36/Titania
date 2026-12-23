@@ -62,7 +62,7 @@ fails with `ERROR_ELEVATION_REQUIRED`.
 
 **MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`), so everything above it
 (winmm, DirectSound, XAudio2) is backend-neutral. Titania is PipeWire only: no PulseAudio, JACK or
-ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
+ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
 - **PipeWire** (`src/audio_pw.cpp`): libpipewire-0.3 is loaded with `dlopen`, so Titania starts
   without it. Devices are the registry's Audio/Sink and Audio/Source nodes, the defaults come from
   the `default` metadata, volume and mute are the nodes' Props, the mix rate is the node's
@@ -121,9 +121,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 
 ## MIDI and MCI
 
-- **MIDI output** (`src/winmm_midi.cpp`, `src/midi_synth.cpp`): one device, "Microsoft GS Wavetable
-  Synth" (`MOD_SWSYNTH`), plus the MIDI mapper, as on Windows since Vista; no MIDI input devices.
-  Synthesis choice: a General MIDI SoundFont sounds best, but none ships with Titania and most
+- **MIDI** (`src/winmm_midi.cpp`, `src/midi_synth.cpp`): output device 0 is the "Microsoft GS Wavetable
+  Synth" (`MOD_SWSYNTH`), plus the MIDI mapper, as on Windows since Vista. The ports of the host's MIDI sequencer (keyboards,
+  synthesisers) follow as input and output devices; `TITANIA_VIRTUAL_MIDI=1` adds a loopback pair for tests. Synthesis choice: a General MIDI SoundFont sounds best, but none ships with Titania and most
   systems lack one, while games must never get silence or `MMSYSERR_NODRIVER`. So FluidSynth
   (libfluidsynth loaded with dlopen, only once a SoundFont is found: `TITANIA_SOUNDFONT`, else the
   distributions' default paths such as `/usr/share/soundfonts/default.sf2`) is used when available,
@@ -132,22 +132,22 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   master volume. `TITANIA_MIDI_SYNTH=builtin|fluidsynth` forces one. The synthesiser is shared by all
   handles of a process (each handle ends only its own notes on close/reset/pause); applications
   append time-stamped events to a lock-free ring (producers serialise among themselves) and the
-  render thread plays each a fixed latency (50 ms, more if the server's quantum needs it) after its
+  render thread plays each a fixed latency (50 ms, more if an event arrives late; `TITANIA_MIDI_LATENCY_MS` sets it) after its
   stamp at the exact frame, so onsets keep their spacing whatever the server's quantum (within
   1 ms on PipeWire at 1024 frames). It queues only what the server takes, stops the stream after
   2 s of silence, never locks or allocates in the callback; builtin synthesis costs ~7 us per
   period on average (`TITANIA_MIDI_STATS=1` prints callback times,
   `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
   each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
-  DirectMusic is not implemented.
+  DirectMusic (`src/dmusic.cpp`) plays through the same synthesiser.
 - **MCI** (`src/winmm_mci.cpp`): `mciSendString`/`mciSendCommand` A/W on builtin drivers:
   waveaudio (WAV files through waveOut and the ACM mapper), sequencer (standard MIDI files on the
   MIDI mapper, tempo map, controller chase on seek), mpegvideo/avivideo (the audio of anything
-  FFmpeg reads, decoded while it plays; setaudio volume; no video window), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
+  FFmpeg reads, decoded while it plays; setaudio volume; the picture in a window of its own or the one given with "window handle"), cdaudio answers `MCIERR_CANNOT_LOAD_DRIVER` (no
   drive). One lock serialises commands (released while `play ... wait` waits); plays run on a player thread and post
   `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
   follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
-  Not yet: recording to a file, video windows, installable MCI drivers.
+  Not yet: recording into a file, installable MCI drivers.
 - **ACM choosers** (`src/msacm_choose.cpp`): `acmFormatChooseA/W` is a Titania dialog with msacm32's control
   IDs (101 tag, 102 format, 9 help) listing what `acmFormatEnum` returns for `fdwEnum`/`pwfxEnum`; app templates,
   hooks (WM_INITDIALOG gets `lCustData`) and `INITTOWFXSTRUCT` work. Nothing to list is `MMSYSERR_NODRIVER`
@@ -160,16 +160,14 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 
 ## XAudio2
 
-- **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
-  for games without the redistributable (a native redistributable DLL still wins). One engine
+- **XAudio2** (`src/xaudio2.cpp`): builtin 2.8 and 2.9 with X3DAudio (a `xaudio2_9redist.dll` beside the game wins). 2.0-2.7,
+  X3DAudio 1.x and XAPOFX 1.x come from Microsoft's DirectX runtime, which Titania installs ([crt.md](crt.md)). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
   voice) into a WASAPI stream; XAPO effect chains, including builtin volume meter and reverb.
   xWMA (WMA v2/Pro) and XMA2 source voices decode with FFmpeg (`src/xaudio2_codec.cpp`, libavcodec
   loaded with dlopen) packet by packet into a small cache; the `XAUDIO2_BUFFER_WMA` packet tables
   locate play and loop regions. A plain xWMA `WAVEFORMATEX` gets the decoder setup Microsoft's
-  encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. With xWMA builtin, Proton's
-  Wine xaudio2 (FAudio) is not used as a fallback: the builtin engine covers what it did, without a
-  second engine and its own WASAPI streams.
+  encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. 
 - Lifetime: `DestroyVoice` is synchronous and drops the voice's pending operation-set changes (as a
   source and as a send destination). From a callback (Windows forbids it; games do it) the voice leaves
   the engine at once, gets no more callbacks and is freed at the end of the pass. Voices (also submix and
@@ -208,7 +206,7 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
   `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
 
-## WASAPI: meters, not yet
+## WASAPI: meters, effects, spatial audio
 
 - `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
   the last period of this process's streams, after session/stream volume; 0 while nothing runs.
@@ -219,10 +217,10 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 - hrtfapo (`src/xaudio2_hrtf.cpp`, `CreateHrtfApo`): the HRTF XAPO (mono in, stereo out) with a generic
   spherical-head HRTF (per-ear interaural delay and head-shadow filter), the documented distance decay,
   cardioid/cone directivity, source gain and a small room per environment; parameters reach the engine
-  thread through a trylock (no waiting, no allocation per quantum). The undocumented exports
-  (`IsHrtfApoAvailable`, `CreateHrtfApoWithDatasetType`, `CreateHrtfEngineFactory`, `GetHrtfEngineMinFrameCount`) are not exported.
-- Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
-  their node volume).
+  thread through a trylock (no waiting, no allocation per quantum). 
+- `ISpatialAudioClient`(2): static and up to 128 dynamic objects, mixed into an ordinary stream.
+- Not yet: PipeWire device Routes (hardware sinks get their node volume). No ducking: the desktop's sound server does not
+  lower other streams during a call, so `SetDuckingPreference` succeeds and changes nothing.
 
 ## Media Foundation
 
@@ -255,10 +253,8 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   sample requests under the writer's clock; markers and `DoFinalize` complete through
   `MF_SINK_WRITER_ASYNC_CALLBACK`. `src/mfbuffer.cpp`: system-memory 2D buffers (64/128-byte pitch,
   contiguous copies), `MFCreateMediaBufferFromMediaType`, the video sample allocator over tracked
-  samples (textures of the DXGI manager's device, or 2D buffers). Not yet: the sink writer's encoders
-  as MFT objects (`GetTransformForStream`, `ICodecAPI`), hardware encoders, D3D-aware MFTs and DXVA, the
-  presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
-  custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).
+  samples (textures of the DXGI manager's device, or 2D buffers). Decoding uses the GPU where it can (`TITANIA_HWVIDEO`: VA-API by default, `vulkan`, or `0` for the CPU). Not yet: `ICodecAPI`,
+  time-stretched audio at rates other than 1 (muted), tee nodes, custom EVR presenters and mixers in the media session.
 
 ## Media Foundation video for games
 
@@ -266,17 +262,14 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   DXGI device manager (`MFCreateDXGIDeviceManager`, `MFLockDXGIDeviceManager`) holds the application's
   D3D11 device (DXVK) with Windows' handle, lock and reset rules; `MFCreateDXGISurfaceBuffer` wraps a
   texture (`IMF2DBuffer2`, `IMFDXGIBuffer`; the linear lock goes through a staging copy). With
-  `MF_SOURCE_READER_D3D_MANAGER` the source reader still decodes on the CPU and uploads each frame
-  (NV12, RGB32, ARGB32) into pooled textures on that device. The media engine
+  `MF_SOURCE_READER_D3D_MANAGER` the source reader hands out each frame (NV12, RGB32, ARGB32) in pooled textures on that device. The media engine
   (`CLSID_MFMediaEngineClassFactory`, `IMFMediaEngine`/`Ex`, Unity's and Unreal's video players) runs a
   media session: audio to the audio renderer, video to a sample grabber (frame-server mode) or the EVR
   (`MF_MEDIA_ENGINE_PLAYBACK_HWND`). A source reader probes metadata and the first frame before the
   session starts. The engine's own thread sends every `IMFMediaEngineNotify` event (SEEKING from inside
   `SetCurrentTime`, as Windows); a paused seek briefly runs the session muted to present the new frame.
   `TransferVideoFrame` letterboxes the newest frame with libswscale into BGRA/RGBA/NV12 textures
-  (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the
-  windowless swap chain mode, effects, media source extensions and media keys, D3D12 textures, GPU
-  decoding (DXVA/D3D11 video decoder), balance and stereo 3D.
+  (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the windowless swap chain mode, D3D12 textures, balance (stored, not applied) and stereo 3D.
 
 ## DirectShow
 
@@ -300,11 +293,8 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   its MediaStreamFilter, whose stream pins fill the application's samples on `IStreamSample::Update`
   (video frames copied upright into the sample's DirectDraw surface at their time on the graph clock,
   audio bytes queued and copied into `IAudioData`); the end-of-stream handle is the graph's event in
-  `AM_MEDIAEVENT_NONOTIFY` mode (signalled at `EC_COMPLETE`). Not yet: `CLSID_AMMediaTypeStream`, APC
-  completion of `Update`. Not yet elsewhere: VMR-7 renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
-  WM ASF Reader, frame stepping, decoders as separate filters. 32-bit programs play through the same code
-  on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh, with the sink writer's
-  encoders and muxers: libx264, AAC, AC-3, FLAC, MP2, MPEG-1/2/4, MJPEG, WMA 1/2, PCM).
+  `AM_MEDIAEVENT_NONOTIFY` mode (signalled at `EC_COMPLETE`). Not yet: `CLSID_AMMediaTypeStream`. 32-bit programs play through the same code on
+  the 32-bit FFmpeg that `packaging/ffmpeg.sh` builds (its decoders, encoders and muxers are listed there).
 
 ## Windows Media Format SDK
 
@@ -319,5 +309,4 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   `WMT_CLOSED` unless it is called from that thread (an `Open` from another thread then waits for it
   to end). No reader lock is held while the application's allocator or callbacks run, and a sample
   read before `SetOutputProps` is dropped; `Start(WM_START_CURRENTPOSITION)` resumes from where
-  playback stopped, keeping the sample already read. Not yet: the writer, network sources, DRM,
-  `IWMReaderAdvanced3+`, dedicated delivery threads per output.
+  playback stopped, keeping the sample already read. The writer (`WMCreateWriter`) and its file and network sinks are there too. Not yet: network sources, DRM.

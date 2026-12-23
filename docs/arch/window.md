@@ -264,7 +264,7 @@
 
 ### Messages and hierarchy across processes
 
-  **Messages and hierarchy across processes** (topic 104): a thread that talks to another
+  **Messages and hierarchy across processes**: a thread that talks to another
   process's windows keeps one connection per process (broker op `HB_WINMSG`, cached per thread; a
   second one while a request waits on the first, for procedures that send back); the owner serves
   each connection on a native thread (`tt-xmsg`). `SendMessage(Timeout)` queues the message to
@@ -313,7 +313,7 @@
 
 ### Embedded children
 
-  **Embedded children** (topic 104b, `src/xembed.cpp` child side, `src/xwindow.cpp` parent side):
+  **Embedded children** (`src/xembed.cpp` child side, `src/xwindow.cpp` parent side):
   a child window E whose parent P is in another process (cross-process `SetParent` or
   `CreateWindow`) has no surface; its process opens an embed channel to P's process per E (broker
   op `HB_WINEMBED`; refused unless the peer owns E and P is the receiver's window), same framing as
@@ -363,7 +363,7 @@
   72.8 ms avg with 5 queued images, both; same 61 fps). A top-level window re-parented into another
   process's window (`SetParent`, `SetWindowLong` `WS_CHILD`: Chromium's browser window) drops its
   own xdg_toplevel (its EGL surface first; one with a Wayland Vulkan surface keeps it, unmapped) and is
-  embedded like E; back on the desktop it gets one again. **Nested children** (topic 107): a window W
+  embedded like E; back on the desktop it gets one again. **Nested children**: a window W
   of a third process C under a window H of E's process (E or a descendant of E) is composed by P's
   process too. C's `HB_WINEMBED` reaches E's process, which asks P's broker for a channel on C's
   behalf on a worker thread (`HB_WINEMBED` flags 2, vouched by E). P's process checks, on a broker
