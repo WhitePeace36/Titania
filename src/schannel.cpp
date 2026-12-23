@@ -1046,6 +1046,69 @@ static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred,
     return SEC_E_OK;
 }
 
+/* The ciphers a program forbids: the strengths of SCHANNEL_CRED, the names of TLS_PARAMETERS::pDisabledCrypto. What the documentation
+ * leaves open changes nothing: palgSupportedAlgs, entries with bit lengths, key exchanges, signatures, hashes (SNU-6) */
+struct cipher_limits {
+    DWORD min_bits = 0, max_bits = 0;   /* 0: the system's own */
+    bool no_gcm = false, no_chacha = false;
+    bool any() const { return min_bits || max_bits || no_gcm || no_chacha; }
+    bool allows(const SSL_CIPHER *ci) const
+    {
+        const DWORD bits = (DWORD)SSL_CIPHER_get_bits(ci, nullptr);
+        const int nid = SSL_CIPHER_get_cipher_nid(ci);
+        /* (-1: also those without encryption; ours all have it) */
+        return !(min_bits && min_bits != ~0u && bits < min_bits) && !(max_bits && bits > max_bits) &&
+               !(no_gcm && (nid == NID_aes_128_gcm || nid == NID_aes_256_gcm)) && !(no_chacha && nid == NID_chacha20_poly1305);
+    }
+};
+void read_disabled(const void *list, DWORD n, cipher_limits &out)
+{
+    struct Name { USHORT len, cap; const WCHAR *str; };
+    struct Crypto { int usage; Name alg; DWORD nmodes; const Name *modes; DWORD min_bits, max_bits; };
+    static_assert(sizeof(Crypto) == (TT_64 ? 48 : 28), "CRYPTO_SETTINGS ABI");
+    auto is = [](const Name &m, const char16_t *want) {
+        WCHAR w[32];
+        const size_t len = std::char_traits<char16_t>::length(want);
+        return m.len == len * 2 && len <= 32 && tt_peek_copy(w, m.str, m.len) && !memcmp(w, want, m.len);
+    };
+    for (DWORD i = 0; i < n && i < 16 /* SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS */; i++) {
+        Crypto cs;
+        if (!tt_peek_copy(&cs, (const uint8_t *)list + i * sizeof cs, sizeof cs)) return;
+        if (cs.usage != 2 /* TlsParametersCngAlgUsageCipher */ || cs.min_bits || cs.max_bits) continue;
+        if (is(cs.alg, u"CHACHA20_POLY1305")) out.no_chacha = true;
+        if (!is(cs.alg, u"AES")) continue;
+        if (!cs.nmodes) out.no_gcm = true;
+        for (DWORD k = 0; k < cs.nmodes && k < 16 /* SCH_CRED_MAX_SUPPORTED_CHAINING_MODES */; k++) {
+            Name m;
+            if (tt_peek_copy(&m, cs.modes + k, sizeof m) && is(m, u"ChainingModeGCM")) out.no_gcm = true;
+        }
+    }
+}
+/* nothing left: Windows' answer is not recorded, the list stays whole */
+void allowed_ciphers(sch_cred *c, const cipher_limits &limits)
+{
+    std::string ciphers, suites;   /* up to TLS 1.2; TLS 1.3 */
+    STACK_OF(SSL_CIPHER) *all = SSL_CTX_get_ciphers(c->ssl_ctx);
+    bool fewer = false;
+    for (int i = 0; i < sk_SSL_CIPHER_num(all); i++) {
+        const SSL_CIPHER *ci = sk_SSL_CIPHER_value(all, i);
+        if (!limits.allows(ci)) { fewer = true; continue; }
+        std::string &to = SSL_CIPHER_get_protocol_id(ci) >> 8 == 0x13 ? suites : ciphers;
+        if (!to.empty()) to += ':';
+        to += SSL_CIPHER_get_name(ci);
+    }
+    if (!fewer || ciphers.empty() || (c->min_ver == TLS1_3_VERSION && suites.empty())) return;
+    c->ciphers = std::move(ciphers); c->suites = std::move(suites);
+    c->no_reconnect = true;   /* a session kept from a connection with other ciphers does not fit */
+}
+void use_ciphers(SSL *ssl, const sch_cred *cr)
+{
+    if (cr->ciphers.empty()) return;
+    SSL_set_cipher_list(ssl, cr->ciphers.c_str());
+    if (!cr->suites.empty()) SSL_set_ciphersuites(ssl, cr->suites.c_str());
+    else if (cr->max_ver == TLS1_3_VERSION) SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+}
+
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
     if (is_kerberos(package) || is_ntlm(package) || is_negotiate(package)) {
@@ -1077,6 +1140,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     DWORD flags = 0, protocols = 0, cCreds = 0;
     const void *paCred = nullptr;
     bool is_v5 = false;
+    cipher_limits limits;
     if (auth) {
         if (!tt_mem_readable(auth, sizeof(DWORD))) return SEC_E_UNKNOWN_CREDENTIALS;
         DWORD ver = 0;
@@ -1092,6 +1156,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             memcpy(&cCreds, p + 4, sizeof cCreds);
             memcpy(&paCred, p + 8, sizeof paCred);
             memcpy(&protocols, p + off_prot, sizeof protocols);
+            memcpy(&limits.min_bits, p + off_prot + 4, sizeof limits.min_bits);
+            memcpy(&limits.max_bits, p + off_prot + 8, sizeof limits.max_bits);
             memcpy(&flags, p + off_prot + 16, sizeof flags);
         } else if (ver == 5 /* SCH_CREDENTIALS_VERSION */) {
             struct TlsParams {
@@ -1137,6 +1203,9 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                         : (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT));
                 protocols = tls_mask & ~disabled;
                 if (!protocols) return SEC_E_ALGORITHM_MISMATCH;
+                /* shortcut: several sets are one per application protocol, which is not known yet; read them when a program uses that */
+                TlsParams tp{};
+                if (sc5.cTlsParameters == 1 && tt_peek_copy(&tp, sc5.pTlsParameters, sizeof tp)) read_disabled(tp.pDisabledCrypto, tp.cDisabledCrypto, limits);
             }
         } else {
             return SEC_E_UNKNOWN_CREDENTIALS;
@@ -1241,6 +1310,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->raw_gen, &c->eff_gen);
     }
     if (!c->ssl_ctx) { cred_destroy(c); return SEC_E_INTERNAL_ERROR; }
+    if (limits.any()) allowed_ciphers(c, limits);
     SecHandle nh{};
     if (!cred_table.insert(c, &nh)) { cred_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
     *out = nh;
@@ -1750,6 +1820,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_accept_state(nc->ssl);
+        use_ciphers(nc->ssl, cr);
         if (nc->is_dtls) SSL_set_mtu(nc->ssl, 1200);
         if (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */)
             SSL_set_verify(nc->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
@@ -2242,6 +2313,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_connect_state(nc->ssl);
+        use_ciphers(nc->ssl, cr.get());
         if (cr->cert && cr->pkey &&
             (SSL_use_certificate(nc->ssl, cr->cert) != 1 || SSL_use_PrivateKey(nc->ssl, cr->pkey) != 1)) {
             SSL_free(nc->ssl);
