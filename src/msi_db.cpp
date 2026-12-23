@@ -693,20 +693,30 @@ void db_lock_release(const std::string &key, bool write)
     else { if (it->second.readers > 0) it->second.readers--; }
     if (it->second.readers == 0 && it->second.writers == 0) g_db_locks.erase(it);
 }
+void unhold_file(HANDLE &h);
 /* 0 or the Win32 error; the last error stays. made: a missing file is created, and was it? */
 DWORD hold_file(const ustr &win, bool write, HANDLE &h, bool *made = nullptr)
 {
     static void *s_open;
     auto open = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
-    DWORD kept = tt_get_last_error();
-    HANDLE f = open(wc(win), write ? 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */ : 0x80000000u, 1 /* FILE_SHARE_READ */, nullptr,
-                    made ? 4 /* OPEN_ALWAYS */ : 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    DWORD e = tt_get_last_error();
-    tt_set_last_error(kept);
-    if (f == INVALID_HANDLE_VALUE) return e ? e : E_OPEN_FAILED;
-    if (made) *made = e != ERROR_ALREADY_EXISTS;
-    h = f;
-    return 0;
+    std::unique_ptr<char, decltype(&free)> name(tt_win_to_unix(u8(win).c_str()), free);
+    for (int round = 0;; round++) {
+        DWORD kept = tt_get_last_error();
+        HANDLE f = open(wc(win), write ? 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */ : 0x80000000u, 1 /* FILE_SHARE_READ */, nullptr,
+                        made ? 4 /* OPEN_ALWAYS */ : 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        DWORD e = tt_get_last_error();
+        tt_set_last_error(kept);
+        if (f == INVALID_HANDLE_VALUE) return e ? e : E_OPEN_FAILED;
+        if (made) *made = e != ERROR_ALREADY_EXISTS;
+        h = f;
+        /* another process may have put a new file there (replace_file) after the name was looked up and before the share mode
+         * was set: the lock is on the old file then, and what is written to it is lost. 100: a name that never leads to its file */
+        tt::Ref o = tt::handle(f, TT_OBJ_FILE);
+        struct stat a, b;
+        if (!o || !name || round == 100 || fstat(o->u.file.fd, &a) ||
+            (!stat(name.get(), &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino)) return 0;
+        unhold_file(h);
+    }
 }
 void unhold_file(HANDLE &h)
 {
@@ -736,11 +746,14 @@ int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
     if (!win || hold_file(u16(win.get()), true, n, &made)) return 0;
     tt::Ref to = tt::handle(n, TT_OBJ_FILE), from = tt::handle(h, TT_OBJ_FILE);
     int fd = to ? to->u.file.fd : -1, e = 0;
-    bool ok = made && tt_write_all_fd(fd, img.v.data(), img.v.size());
-    if (ok && old && from) {
-        tt_copy_xattrs(from->u.file.fd, fd);
-        ok = !fchmod(fd, st.st_mode & 07777);
+    fremovexattr(fd, "user.DOSATTRIB");   /* of a file whose name begins with a dot (CreateFileW) */
+    /* the group, the attributes and the descriptor are there before the bytes. Not possible: in place */
+    if (made && old && (!from || !tt_copy_xattrs(from->u.file.fd, fd) || fchown(fd, (uid_t)-1, st.st_gid) || fchmod(fd, st.st_mode & 07777))) {
+        unlink(tmp.c_str());
+        unhold_file(n);
+        return 0;
     }
+    bool ok = made && tt_write_all_fd(fd, img.v.data(), img.v.size());
     while (ok && fsync(fd) && (e = errno) != EINVAL) ok = e == EINTR;   /* (EINVAL: a file system without it) */
     ok = ok && !rename(tmp.c_str(), dest.c_str());
     if (!ok) {
