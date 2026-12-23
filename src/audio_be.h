@@ -51,6 +51,7 @@ struct Stream {
     virtual int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono)
     { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
     virtual void wake() {}                                      /* unblock a waiter in wait_event() */
+    virtual void now(struct timespec *t) const { clock_gettime(CLOCK_MONOTONIC, t); }   /* wait_event()'s clock (the test's mock has its own) */
     virtual uint64_t rt_frames() const { return 0; }            /* cumulative frames processed by server RT callback */
 };
 

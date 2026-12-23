@@ -56,6 +56,52 @@
 #include <time.h>
 #include <unistd.h>
 
+/* devicetopology.h, as far as an endpoint's topology needs it (EndpointTopology): enumerations are int, interfaces that are never
+ * handed out (ISubunit, IControlInterface, IPartsList) or never called (IControlChangeNotify) IUnknown. Not in the anonymous
+ * namespace: ConnectTo and GetSignalPath call the program's objects. */
+namespace tt_wasapi {
+TT_GUID(IID_IDeviceTopology, 0x2A07407E, 0x6497, 0x4A18, 0x97, 0x87, 0x32, 0xF7, 0x9B, 0xD0, 0xD9, 0x8F);
+TT_GUID(IID_IConnector, 0x9C2C4058, 0x23F5, 0x41DE, 0x87, 0x7A, 0xDF, 0x3A, 0xF2, 0x36, 0xA0, 0x9E);
+TT_GUID(IID_IPart, 0xAE2DE0E4, 0x5BCA, 0x4F2D, 0xAA, 0x46, 0x5D, 0x13, 0xF8, 0xFD, 0xB3, 0xA9);
+TT_GUID(KSNODETYPE_SPEAKER_, 0xDFF21CE1, 0xF70F, 0x11D0, 0xB9, 0x17, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96);
+TT_GUID(KSNODETYPE_MICROPHONE_, 0xDFF21BE1, 0xF70F, 0x11D0, 0xB9, 0x17, 0x00, 0xA0, 0xC9, 0x22, 0x31, 0x96);
+struct IDeviceTopology;
+struct IConnector : tt::IUnknown {
+    virtual HRESULT WINAPI GetType(int *type) = 0;
+    virtual HRESULT WINAPI GetDataFlow(int *flow) = 0;
+    virtual HRESULT WINAPI ConnectTo(IConnector *to) = 0;
+    virtual HRESULT WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI IsConnected(BOOL *on) = 0;
+    virtual HRESULT WINAPI GetConnectedTo(IConnector **to) = 0;
+    virtual HRESULT WINAPI GetConnectorIdConnectedTo(LPWSTR *id) = 0;
+    virtual HRESULT WINAPI GetDeviceIdConnectedTo(LPWSTR *id) = 0;
+};
+struct IPart : tt::IUnknown {
+    virtual HRESULT WINAPI GetName(LPWSTR *name) = 0;
+    virtual HRESULT WINAPI GetLocalId(UINT *id) = 0;
+    virtual HRESULT WINAPI GetGlobalId(LPWSTR *id) = 0;
+    virtual HRESULT WINAPI GetPartType(int *type) = 0;
+    virtual HRESULT WINAPI GetSubType(GUID *type) = 0;
+    virtual HRESULT WINAPI GetControlInterfaceCount(UINT *n) = 0;
+    virtual HRESULT WINAPI GetControlInterface(UINT i, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI EnumPartsIncoming(tt::IUnknown **parts) = 0;
+    virtual HRESULT WINAPI EnumPartsOutgoing(tt::IUnknown **parts) = 0;
+    virtual HRESULT WINAPI GetTopologyObject(IDeviceTopology **out) = 0;
+    virtual HRESULT WINAPI Activate(DWORD ctx, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI RegisterControlChangeCallback(const GUID &iid, tt::IUnknown *cb) = 0;
+    virtual HRESULT WINAPI UnregisterControlChangeCallback(tt::IUnknown *cb) = 0;
+};
+struct IDeviceTopology : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectorCount(UINT *n) = 0;
+    virtual HRESULT WINAPI GetConnector(UINT i, IConnector **out) = 0;
+    virtual HRESULT WINAPI GetSubunitCount(UINT *n) = 0;
+    virtual HRESULT WINAPI GetSubunit(UINT i, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI GetPartById(UINT id, IPart **out) = 0;
+    virtual HRESULT WINAPI GetDeviceId(LPWSTR *id) = 0;
+    virtual HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL reject_mixed, tt::IUnknown **parts) = 0;
+};
+} // namespace tt_wasapi
+
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 bool tt_audio_ensure_mmdevices_registry();   /* the endpoint store, once per process (below; registry.cpp) */
 
@@ -619,8 +665,14 @@ namespace {
 /* Deterministic mock quantum backend for TITANIA_TEST_HOOKS=1 + TITANIA_TEST_AUDIO_MOCK=<q>
  * (tests/audio.c "quantum"): emulates PwStream's lock-free ring, RT quantum consumer, and futex
  * wait_event()/wake() so AudioClient::run() and release_buffer() can be tested across arbitrary
- * PipeWire quanta (256/512/768/1024/2048) without depending on host PipeWire settings. */
+ * PipeWire quanta (256/512/768/1024/2048) without depending on host PipeWire settings.
+ * With the virtual clock (hook 0x30001) there is no consumer thread: quanta and wait_event()'s deadlines come at their time on
+ * a clock that only the test moves, and only while the stream's thread sleeps (virtual_step): the result does not depend on
+ * how late the host wakes a thread. */
+class MockAudioStream;
 struct MockAudioStats {
+    bool virt = false;
+    MockAudioStream *virt_stream = nullptr;
     uint32_t quantum = 1024;
     uint32_t early_first_ms = 0;
     uint64_t total_underrun = 0;
@@ -648,6 +700,12 @@ public:
     pthread_t th_;
     bool th_ok_ = false, quit_ = false, active_ = false;
     uint64_t start_gen_ = 0;
+    const bool virt_ = mock_audio.virt;
+    /* mu_, times in ns: the clock (starts an hour ahead: what the stopped stream waits for on the real clock never comes),
+     * the first quantum since the start, what the sleeping stream thread waits for */
+    int64_t vnow_ = 0, first_q_ = 0, wait_dl_ = 0;
+    uint64_t quanta_ = 0;
+    bool asleep_ = false;
 
     MockAudioStream(bool capture, const tt_audio_be::StreamFormat &f, uint32_t period, uint32_t q)
         : capture_(capture), block_(f.block), rate_(f.rate), period_(period), quantum_(q ? q : 1024),
@@ -664,6 +722,11 @@ public:
         __atomic_store_n(&mock_audio.last_writable, buffered_frames(period_), __ATOMIC_RELEASE);
         pthread_mutex_init(&mu_, nullptr);
         pthread_cond_init(&cv_, nullptr);
+        if (virt_) {
+            vnow_ = ((int64_t)tt_monotonic_100ns() + 3600 * 10000000LL) * 100;
+            mock_audio.virt_stream = this;
+            return;
+        }
         th_ok_ = !pthread_create(&th_, nullptr, [](void *p) -> void * { ((MockAudioStream *)p)->rt_loop(); return nullptr; }, this);
     }
     ~MockAudioStream()
@@ -675,6 +738,7 @@ public:
             pthread_mutex_unlock(&mu_);
             pthread_join(th_, nullptr);
         }
+        if (virt_) mock_audio.virt_stream = nullptr;
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }
@@ -690,10 +754,50 @@ public:
     }
     void notify_waiter(bool from_rt)
     {
+        if (virt_ && !from_rt) pthread_mutex_lock(&mu_);   /* (a quantum comes from virtual_step) */
         if (from_rt) __atomic_add_fetch(&rt_seq_, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
+        if (virt_) {
+            asleep_ = false;
+            pthread_cond_broadcast(&cv_);
+            if (!from_rt) pthread_mutex_unlock(&mu_);
+            return;
+        }
         if (__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0)
             tt_futex_wake(&wake_seq_, INT_MAX);
+    }
+    bool settled()   /* mu_ held: the stream's thread sleeps in wait_event and has seen everything */
+    {
+        struct timespec end;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        end.tv_sec += 5;
+        while (!asleep_) if (pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return false;
+        return true;
+    }
+    /* moves the virtual clock to the next quantum or deadline, by max_ns at most, and returns when the stream's thread sleeps again */
+    bool virtual_step(int64_t max_ns)
+    {
+        pthread_mutex_lock(&mu_);
+        bool ok = settled();
+        if (ok && max_ns) {
+            int64_t t = std::min(vnow_ + max_ns, wait_dl_), q = first_q_ + (int64_t)(quanta_ * quantum_ * 1000000000ULL / rate_);
+            if (active_ && q < t) t = q;
+            __atomic_store_n(&vnow_, t, __ATOMIC_RELAXED);
+            if (active_ && q == t) process_quantum(quanta_++);
+            asleep_ = false;
+            pthread_cond_broadcast(&cv_);
+            ok = settled();
+        }
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
+    int64_t virtual_ns() const { return __atomic_load_n(&vnow_, __ATOMIC_RELAXED); }
+    void now(struct timespec *t) const override
+    {
+        if (!virt_) { Stream::now(t); return; }
+        int64_t v = virtual_ns();
+        t->tv_sec = (time_t)(v / 1000000000LL);
+        t->tv_nsec = (long)(v % 1000000000LL);
     }
     void rt_loop()
     {
@@ -764,7 +868,12 @@ public:
     void set_active(bool on) override
     {
         pthread_mutex_lock(&mu_);
-        if (on && !active_) start_gen_++;
+        if (on && !active_) {
+            start_gen_++;
+            uint32_t early = __atomic_load_n(&mock_audio.early_first_ms, __ATOMIC_ACQUIRE);
+            first_q_ = vnow_ + (early ? early * 1000000LL : quantum_ * 1000000000LL / rate_);
+            quanta_ = 0;
+        }
         active_ = on;
         pthread_cond_signal(&cv_);
         pthread_mutex_unlock(&mu_);
@@ -830,6 +939,17 @@ public:
     uint64_t rt_frames() const override { return __atomic_load_n(&rt_frames_, __ATOMIC_ACQUIRE); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
+        if (virt_) {
+            tt::ScopedLock l(mu_);
+            for (wait_dl_ = abs_mono->tv_sec * 1000000000LL + abs_mono->tv_nsec;; pthread_cond_wait(&cv_, &mu_)) {
+                asleep_ = false;
+                if (rt_seq_ != last_rt_seq) { last_rt_seq = rt_seq_; return 1; }
+                if (wake_seq_ != expected_wseq) return -1;
+                if (vnow_ >= wait_dl_) return 0;
+                asleep_ = true;
+                pthread_cond_broadcast(&cv_);
+            }
+        }
         uint32_t rt = __atomic_load_n(&rt_seq_, __ATOMIC_ACQUIRE);
         if (rt != last_rt_seq) { last_rt_seq = rt; return 1; }
         if (__atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE) != expected_wseq) return -1;
@@ -933,6 +1053,8 @@ void backend_init()
  * 2 brings that endpoint back,
  * 4 injects a fatal PipeWire core_error(-EPIPE) to exercise daemon-restart fault recovery,
  * 10..15 / 0x10000+q / 0x20000+ms: query/configure mock quantum backend stats;
+ * 0x30000+on: the mock's streams opened from now on have the virtual clock; 17 its time in ns; 0x40000+us: the stream's
+ *   thread finishes what it has to do, then the clock goes on to the next thing due, by us at most (0: stands), and that is done too;
  * 0 done, -1 nothing to do, -3 without test hooks */
 WINAPI int64_t tt_TitaniaAudioTest(int what)
 {
@@ -955,6 +1077,9 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         __atomic_store_n(&mock_audio.early_first_ms, (uint32_t)(what & 0xFFFF), __ATOMIC_RELEASE);
         return 0;
     }
+    if (what == 17) return mock_audio.virt_stream ? mock_audio.virt_stream->virtual_ns() : -1;
+    if (what >= 0x30000 && what < 0x40000) { mock_audio.virt = what & 1; return 0; }
+    if (what >= 0x40000 && what < 0x50000) return mock_audio.virt_stream && mock_audio.virt_stream->virtual_step((what & 0xFFFF) * 1000LL) ? 0 : -1;
     if (what == 4) {
         backend_init();
         return (be.impl && be.impl->simulate_disconnect()) ? 0 : -1;
@@ -2190,8 +2315,9 @@ private:
             ts = ts_add_ns(ts, step);
         };
 
+        auto clock_now = [&](struct timespec *t) { if (stream_) stream_->now(t); else clock_gettime(CLOCK_MONOTONIC, t); };
         struct timespec next;
-        clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
+        clock_now(&next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         uint32_t rt_seq = 0;
         uint32_t last_underrun = 0;
         uint32_t prime_goal = 0;
@@ -2222,7 +2348,7 @@ private:
         auto mark_drained = [&]() {
             render_in_flight = false;
             struct timespec t;
-            clock_gettime(CLOCK_MONOTONIC, &t);
+            clock_now(&t);
             prime_ready_at = ts_add_ns(t, period_ns / 8);
             prime_grace = true;
         };
@@ -2245,7 +2371,7 @@ private:
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_)) {
                     pthread_cond_wait(&cond_, &lock_);
-                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    clock_now(&next);
                     rem_acc = 0;
                     continue;
                 }
@@ -2254,11 +2380,11 @@ private:
                     signal_event();
                     advance_next(next);
                     struct timespec now;
-                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    clock_now(&now);
                     if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
                 }
                 if (started_) {
-                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    clock_now(&next);
                     rem_acc = 0;
                 }
                 continue;
@@ -2268,7 +2394,7 @@ private:
                 tick(true);
                 advance_next(next);
                 struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
+                clock_now(&now);
                 if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
                 pthread_mutex_unlock(&lock_);
                 while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
@@ -2290,7 +2416,7 @@ private:
              * cushion instead of locking into permanent per-quantum underruns. */
             if (seen_start_gen != start_gen_) {
                 seen_start_gen = start_gen_;
-                clock_gettime(CLOCK_MONOTONIC, &next);
+                clock_now(&next);
                 rem_acc = 0;
                 ev_pending = false;
                 prime_goal = 0;
@@ -2308,7 +2434,7 @@ private:
             }
 
             struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            clock_now(&now);
             bool overdue = false;
             if (ts_diff_ns(now, next) >= 0) {
                 if (capture_) {
@@ -2373,7 +2499,7 @@ private:
                 break;
             }
             if (!started_) {
-                clock_gettime(CLOCK_MONOTONIC, &next);
+                clock_now(&next);
                 rem_acc = 0;
                 ev_pending = false;
                 continue;
@@ -4260,6 +4386,133 @@ public:
     }
 };
 
+/* IDeviceTopology of an endpoint: a placeholder of one connector and no subunit, as Windows makes it for every endpoint
+ * ("Device Topologies" in the Core Audio documentation). On Windows a sound card's topology may follow behind the connector;
+ * here the sound server does, which has none: the connector is connected, for good, to something that is no device topology.
+ * One object: the connector and its part live and count with the topology. */
+class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology> {
+    static constexpr UINT PART_ID = 0x00010000;   /* the only local ID */
+    Device *d_;
+    int flow() const { return d_->flow == eRender ? 0 /* In */ : 1 /* Out */; }
+    class Connector final : public IConnector {
+        EndpointTopology *t_;
+    public:
+        explicit Connector(EndpointTopology *t) : t_(t) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->part_qi(iid, out); }
+        ULONG WINAPI AddRef() override { return t_->AddRef(); }
+        ULONG WINAPI Release() override { return t_->Release(); }
+        HRESULT WINAPI GetType(int *type) override { if (!type) return E_POINTER; *type = 0 /* Unknown_Connector */; return S_OK; }
+        HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = t_->flow(); return S_OK; }
+        HRESULT WINAPI ConnectTo(IConnector *to) override
+        {
+            if (!to) return E_POINTER;
+            IConnector *c = nullptr;
+            int flow = -1;
+            tt::AppCall app;
+            if (to->QueryInterface(IID_IConnector, (void **)&c) != S_OK || !c) return E_NOINTERFACE;
+            c->GetDataFlow(&flow);
+            c->Release();
+            return flow == t_->flow() ? E_INVALIDARG : (HRESULT)0x80070224 /* ERROR_DEVICE_ALREADY_ATTACHED */;
+        }
+        HRESULT WINAPI Disconnect() override { return (HRESULT)0x80071779; /* ERROR_FILE_READ_ONLY: a permanent connection */ }
+        HRESULT WINAPI IsConnected(BOOL *on) override { if (!on) return E_POINTER; *on = TRUE; return S_OK; }
+        HRESULT WINAPI GetConnectedTo(IConnector **to) override { return none(to); }
+        HRESULT WINAPI GetConnectorIdConnectedTo(LPWSTR *id) override { return none(id); }
+        HRESULT WINAPI GetDeviceIdConnectedTo(LPWSTR *id) override { return none(id); }
+    } con_{ this };
+    class Part final : public IPart {
+        EndpointTopology *t_;
+    public:
+        explicit Part(EndpointTopology *t) : t_(t) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->part_qi(iid, out); }
+        ULONG WINAPI AddRef() override { return t_->AddRef(); }
+        ULONG WINAPI Release() override { return t_->Release(); }
+        HRESULT WINAPI GetName(LPWSTR *name) override
+        {
+            if (!name) return E_POINTER;
+            std::string desc, dev, iface, friendly;
+            { tt::ScopedLock l(be.lock); desc = t_->d_->desc; }
+            endpoint_names(desc, &dev, &iface, &friendly);
+            return dup(dev, name);
+        }
+        HRESULT WINAPI GetLocalId(UINT *id) override { if (!id) return E_POINTER; *id = PART_ID; return S_OK; }
+        HRESULT WINAPI GetGlobalId(LPWSTR *id) override { return id ? dup(t_->d_->id + "/00010000", id) : E_POINTER; }
+        HRESULT WINAPI GetPartType(int *type) override { if (!type) return E_POINTER; *type = 0 /* Connector */; return S_OK; }
+        HRESULT WINAPI GetSubType(GUID *g) override
+        {
+            if (!g) return E_POINTER;
+            *g = t_->d_->flow == eRender ? KSNODETYPE_SPEAKER_ : KSNODETYPE_MICROPHONE_;   /* (PKEY_AudioEndpoint_JackSubType) */
+            return S_OK;
+        }
+        HRESULT WINAPI GetControlInterfaceCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+        HRESULT WINAPI GetControlInterface(UINT, tt::IUnknown **out) override { return none(out); }
+        HRESULT WINAPI EnumPartsIncoming(tt::IUnknown **out) override { return none(out); }
+        HRESULT WINAPI EnumPartsOutgoing(tt::IUnknown **out) override { return none(out); }
+        HRESULT WINAPI GetTopologyObject(IDeviceTopology **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = t_;
+            t_->AddRef();
+            return S_OK;
+        }
+        HRESULT WINAPI Activate(DWORD ctx, const GUID &, void **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            return ctx & 1 /* CLSCTX_INPROC_SERVER */ ? E_NOINTERFACE : E_INVALIDARG;
+        }
+        /* no control whose changes could be told */
+        HRESULT WINAPI RegisterControlChangeCallback(const GUID &, tt::IUnknown *cb) override { return cb ? E_INVALIDARG : E_POINTER; }
+        HRESULT WINAPI UnregisterControlChangeCallback(tt::IUnknown *cb) override { return cb ? E_NOTFOUND : E_INVALIDARG; }
+    } part_{ this };
+    template <class T> static HRESULT none(T **out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTFOUND; }
+    static HRESULT dup(const std::string &s, LPWSTR *out) { *out = co_u8dup(s.c_str()); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT part_qi(const GUID &iid, void **out)   /* the connector's identity: IConnector and IPart */
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IPart) *out = static_cast<IPart *>(&part_);
+        else if (*piid == IID_IConnector || *piid == IID_IUnknown) *out = static_cast<IConnector *>(&con_);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+public:
+    explicit EndpointTopology(Device *d) : d_(d) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDeviceTopology }); }
+    HRESULT WINAPI GetConnectorCount(UINT *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetConnector(UINT i, IConnector **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return i ? E_INVALIDARG : part_qi(IID_IConnector, (void **)out);
+    }
+    HRESULT WINAPI GetSubunitCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetSubunit(UINT, tt::IUnknown **out) override { if (!out) return E_POINTER; *out = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetPartById(UINT id, IPart **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return id == PART_ID ? part_qi(IID_IPart, (void **)out) : E_INVALIDARG;
+    }
+    HRESULT WINAPI GetDeviceId(LPWSTR *id) override { return id ? dup(d_->id, id) : E_POINTER; }
+    HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!from || !to) return E_POINTER;
+        tt::AppCall app;
+        for (IPart *p : { from, to }) {
+            IPart *q = nullptr;
+            if (p->QueryInterface(IID_IPart, (void **)&q) != S_OK || !q) return E_NOINTERFACE;
+            q->Release();
+        }
+        return E_NOTFOUND;   /* one part: nothing links it to another */
+    }
+};
+
 class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
     Device *d_;
     bool follow_default_;
@@ -4316,6 +4569,7 @@ public:
         else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new (std::nothrow) EndpointVolume(d_);
         else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new (std::nothrow) SessionManager(d_);
         else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(d_, nullptr);
+        else if (riid == IID_IDeviceTopology) o = new (std::nothrow) EndpointTopology(d_);
         else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
             if (d_->flow != eRender) return E_NOINTERFACE;
             if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");

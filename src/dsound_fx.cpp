@@ -394,7 +394,7 @@ struct I3DL2Core final : FxCore {
  * interface they answer IMediaObject and IMediaObjectInPlace, which process PCM 8/16-bit or 32-bit
  * float, mono or stereo, in place, in the format set as the input type (the output type must be the
  * same), and IMediaParams/IMediaParamInfo. These are sub-objects of the effect (their IUnknown is the
- * effect's). Lock order: the DMO state lock, then the device lock (never the other way round). */
+ * effect's). Lock order: the DMO state lock, then the effects' lock of the device, dsp_lock (never the other way round). */
 TT_GUID(IID_IMediaObject_, 0xD8AD0F58, 0x5494, 0x4102, 0x97, 0xC5, 0xEC, 0x79, 0x8E, 0x59, 0xBC, 0xF4);
 TT_GUID(IID_IMediaObjectInPlace_, 0x651B9AD0, 0x0FC7, 0x4AA9, 0x95, 0x38, 0xD8, 0x99, 0x31, 0x01, 0x07, 0x41);
 TT_GUID(MEDIATYPE_Audio_, 0x73647561, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);

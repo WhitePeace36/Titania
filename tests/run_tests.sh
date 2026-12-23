@@ -2006,6 +2006,7 @@ par_serial_end
 run "xaudio2 (builtin XAudio2 2.9: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio; hrtfapo; no 2.7 builtin)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "xaudio2 lifetime (operation sets of destroyed voices, DestroyVoice from callbacks, threads, Release from a callback, device loss -> OnCriticalError)" "XAUDIO2 LIFETIME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_AUDIO=null ../titania xaudio2.exe lifetime
 run_serial "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
+run_serial "dsound calls while it mixes (Lock, SetVolume, GetCurrentPosition, Play, Stop, Release return before the mixing pass ends and count; a thread ended or suspended while SetFX waits for an effect)" "DSOUND BUSY OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe busy
 #@ dsoundsrv
 if want dsoundsrv; then
 par_serial_begin

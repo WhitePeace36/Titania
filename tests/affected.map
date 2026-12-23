@@ -1237,6 +1237,7 @@ src/wayland.cpp           ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
 src/wayland_surface.cpp   ^(gdiwl|wlhints|vkwsi|wave_883)\b
 src/wayland_popup.cpp     ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
 src/audio.cpp             ^(audio|midi|xaudio2|mmdevapi)\b
+src/audio_be.h              ^(audio|midi|xaudio2|mmdevapi)\b
 
 tests/wave_882.c          ^wave_882\b
 src/seh32.cpp             ^(seh_parity_577|seh_noaccess_unwind_509|wave_882)\b

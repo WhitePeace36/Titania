@@ -2728,9 +2728,238 @@ static void test_buffer_config(void)
 
 /* ------------------------------------------------------------------ main */
 
-int main(void)
+/* ------------------------------------------------------------------ the program's calls while the mixer mixes: dsound.exe busy */
+static IDirectSoundBuffer *busy_make(IDirectSound8 *ds, DWORD flags, DWORD bytes)
+{
+    WAVEFORMATEX w;
+    IDirectSoundBuffer *b = NULL;
+    make_wfx(&w, WAVE_FORMAT_PCM, 48000, 16, 2);
+    CHECK_HR(create_buf(ds, flags | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2, &w, bytes, &b), DS_OK);
+    return b;
+}
+
+/* An application's effect (tests/wave_833.c has the full check of its interface) whose Process waits for the test: SetFX of
+ * another buffer waits meanwhile, and a thread that is ended or suspended in that wait leaves nothing behind for the next. */
+DEFINE_GUID(CLSID_WaitFx, 0xd500001, 0x1234, 0x5678, 1, 2, 3, 4, 5, 6, 7, 8);
+static HANDLE wfx_in, wfx_go;
+static volatile LONG wfx_free;         /* Process does not wait any more */
+static volatile DWORD mixer_id;        /* the thread that calls Process: the mixer's */
+static HRESULT WINAPI wfx_ok(void) { return S_OK; }
+static ULONG WINAPI wfx_ref(void *p) { (void)p; return 2; }
+static HRESULT WINAPI wfx_process(void *p, ULONG n, BYTE *d, LONGLONG t, DWORD f)
+{
+    (void)p; (void)n; (void)d; (void)t; (void)f;
+    mixer_id = GetCurrentThreadId();
+    SetEvent(wfx_in);
+    if (!wfx_free) WaitForSingleObject(wfx_go, 5000);
+    return S_FALSE;
+}
+static HRESULT WINAPI wfx_qi(void *p, REFIID iid, void **out);
+static HRESULT WINAPI wfx_create(void *p, IUnknown *o, REFIID iid, void **out) { (void)o; return wfx_qi(p, iid, out); }
+/* IMediaObject (the types: any), IMediaObjectInPlace, IClassFactory: one object, never freed */
+static void *const wfx_mo[24] = { [0] = (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, [8] = (void *)wfx_ok, (void *)wfx_ok, [17] = (void *)wfx_ok };
+static void *const wfx_ip[6] = { (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, (void *)wfx_process };
+static void *const wfx_cf[5] = { (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, (void *)wfx_create, (void *)wfx_ok };
+static struct { void *const *mo, *const *ip, *const *cf; } wfx = { wfx_mo, wfx_ip, wfx_cf };
+static HRESULT WINAPI wfx_qi(void *p, REFIID iid, void **out)
+{
+    (void)p;
+    *out = IsEqualGUID(iid, &IID_IMediaObjectInPlace) ? (void *)&wfx.ip : IsEqualGUID(iid, &IID_IClassFactory) ? (void *)&wfx.cf : (void *)&wfx.mo;
+    return S_OK;
+}
+static volatile LONG setfx_done;
+static DWORD WINAPI setfx_thread(void *b8)
+{
+    HRESULT hr = IDirectSoundBuffer8_SetFX((IDirectSoundBuffer8 *)b8, 0, NULL, NULL);
+    InterlockedIncrement(&setfx_done);
+    return hr;
+}
+static void test_setfx_wait(IDirectSound8 *ds)
+{
+    DSEFFECTDESC e = { sizeof e, 0, CLSID_WaitFx, 0, 0 };
+    IDirectSoundBuffer *b[2];
+    IDirectSoundBuffer8 *b8[2] = { NULL, NULL };
+    HANDLE t[3];
+    DWORD cookie, id, r = 0, code;
+    wfx_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    wfx_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK_HR(CoRegisterClassObject(&CLSID_WaitFx, (IUnknown *)&wfx.cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
+    for (int i = 0; i < 2; i++) {
+        if (!(b[i] = busy_make(ds, DSBCAPS_CTRLFX, 48000 * 4))) return;
+        IDirectSoundBuffer_QueryInterface(b[i], &IID_IDirectSoundBuffer8, (void **)&b8[i]);
+    }
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8[0], 1, &e, &r), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b[0], 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK(WaitForSingleObject(wfx_in, 2000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, setfx_thread, b8[1], 0, &id);
+    Sleep(50);
+    CHECK(setfx_done == 0);                       /* all three wait for the effect */
+    CHECK(TerminateThread(t[0], 77) && WaitForSingleObject(t[0], 2000) == WAIT_OBJECT_0);
+    CHECK(SuspendThread(t[1]) == 0);
+    SetEvent(wfx_go);
+    CHECK(WaitForSingleObject(t[2], 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t[2], &code) && code == DS_OK);
+    CHECK(setfx_done == 1);
+    for (int i = 0; i < 10; i++) CHECK(WaitForSingleObject(wfx_in, 2000) == WAIT_OBJECT_0);   /* ten passes later the suspended one goes on */
+    CHECK(ResumeThread(t[1]) == 1);
+    CHECK_HR(IDirectSoundBuffer_Stop(b[0]), DS_OK);
+    CHECK(WaitForSingleObject(t[1], 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t[1], &code) && code == DS_OK);
+    for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    for (int i = 0; i < 2; i++) { IDirectSoundBuffer8_Release(b8[i]); CHECK(IDirectSoundBuffer_Release(b[i]) == 0); }
+    CHECK_HR(CoRevokeClassObject(cookie), S_OK);
+    CloseHandle(wfx_in);
+    CloseHandle(wfx_go);
+}
+
+/* Suspends the mixer's thread in the middle of a pass. busy_buf has the effect above, which runs right before each pass, and
+ * so many standard effects that the pass takes some 20 ms. Whether the thread stands in a pass is read from the cursors, not
+ * from the time, and if not it is tried again: the device has nothing left to play, so the play cursor is where the last
+ * finished pass ended, and the write cursor is behind what this pass reads. (Bugs: the mixer held the device lock for the whole
+ * pass; the program's calls waited for its end, and so does SuspendThread: never in a pass. Then the lock was dropped, but the
+ * write cursor still pointed at the sound being mixed.) start: a buffer to play from this pass on -> the bytes of the pass */
+static IDirectSoundBuffer *busy_buf;
+static HANDLE mixer;
+static DWORD stop_in_pass(IDirectSoundBuffer *start)
+{
+    DWORD from = 0, play = 0, write = 0;
+    for (int i = 0;; i++) {
+        CHECK(WaitForSingleObject(wfx_in, 5000) == WAIT_OBJECT_0);
+        if (start) CHECK_HR(IDirectSoundBuffer_Play(start, 0, 0, 0), DS_OK);
+        CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, NULL, &from), DS_OK);   /* no pass: where the next one begins */
+        SetEvent(wfx_go);
+        Sleep(5);
+        CHECK(SuspendThread(mixer) == 0);
+        CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, NULL, &write), DS_OK);
+        if (write != from) {
+            Sleep(50);   /* had the pass ended, its sound (20 ms) would be played now */
+            CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, &play, &write), DS_OK);
+            if (play == from) break;
+        }
+        if (i == 20) { printf("FAIL: the mixer cannot be stopped in the middle of a pass with the write cursor behind it (from %lu, play %lu, write %lu)\n", from, play, write); fails++; return 0; }
+        CHECK(ResumeThread(mixer) == 1);
+    }
+    write = (write + 48000 * 4 - from) % (48000 * 4);
+    CHECK(write >= 480 * 4);
+    return write;
+}
+static void end_pass(void)   /* the pass goes on and ends: the mixer's thread is in the effect before the next one */
+{
+    CHECK(ResumeThread(mixer) == 1);
+    CHECK(WaitForSingleObject(wfx_in, 5000) == WAIT_OBJECT_0);
+    SetEvent(wfx_in);   /* (stop_in_pass waits for it too) */
+}
+
+static void next_pass(void)   /* from that state one whole pass on */
+{
+    ResetEvent(wfx_in);
+    SetEvent(wfx_go);
+    CHECK(WaitForSingleObject(wfx_in, 5000) == WAIT_OBJECT_0);
+    SetEvent(wfx_in);
+}
+
+static int test_busy(void)
+{
+    enum { NFX = 2000 };
+    IDirectSound8 *ds = NULL;
+    IDirectSoundBuffer8 *b8 = NULL;
+    IDirectSoundNotify *nt = NULL;
+    DSBPOSITIONNOTIFY pos[201];
+    DWORD st = 0, play = 0, write = 0, n1 = 0, cookie, n, busy;
+    void *p0 = NULL, *p1 = NULL;
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a call that never comes back: what was found until then */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK_HR(DirectSoundCreate8(NULL, &ds, NULL), DS_OK);
+    if (!ds) return 1;
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, GetDesktopWindow(), DSSCL_PRIORITY), DS_OK);
+    test_setfx_wait(ds);
+    CHECK((mixer = OpenThread(THREAD_SUSPEND_RESUME, FALSE, mixer_id)) != NULL);
+    wfx_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    wfx_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK_HR(CoRegisterClassObject(&CLSID_WaitFx, (IUnknown *)&wfx.cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
+    DSEFFECTDESC *e = calloc(NFX, sizeof *e);
+    for (DWORD i = 0; i < NFX; i++) { e[i].dwSize = sizeof *e; e[i].guidDSFXClass = i ? GUID_DSFX_STANDARD_COMPRESSOR : CLSID_WaitFx; }
+    busy_buf = busy_make(ds, DSBCAPS_CTRLFX, 48000 * 4);
+    IDirectSoundBuffer *b = busy_make(ds, 0, 48000 * 4), *once = busy_make(ds, 0, 100 * 4);
+    IDirectSoundBuffer *gone = busy_make(ds, DSBCAPS_CTRLPOSITIONNOTIFY, 48000 * 4);
+    if (!busy_buf || !b || !once || !gone) return 1;
+    IDirectSoundBuffer_QueryInterface(busy_buf, &IID_IDirectSoundBuffer8, (void **)&b8);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, NFX, e, NULL), DS_OK);
+    HANDLE gone_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    IDirectSoundBuffer_QueryInterface(gone, &IID_IDirectSoundNotify, (void **)&nt);
+    for (DWORD i = 0; i < 201; i++) { pos[i].dwOffset = i < 200 ? i * 240 * 4 : DSBPN_OFFSETSTOP; pos[i].hEventNotify = gone_ev; }   /* one in every pass */
+    CHECK_HR(IDirectSoundNotify_SetNotificationPositions(nt, 201, pos), DS_OK);
+    IDirectSoundNotify_Release(nt);
+    CHECK_HR(IDirectSoundBuffer_Play(busy_buf, 0, 0, DSBPLAY_LOOPING), DS_OK);
+
+    stop_in_pass(NULL);   /* none of these calls waits for the mixer */
+    CHECK_HR(IDirectSoundBuffer_SetVolume(busy_buf, -100), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, &play, &write), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(busy_buf, 0, 4, &p0, &n1, NULL, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Unlock(busy_buf, p0, n1, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Lock(busy_buf, 0, 4000, &p1, &n1, NULL, NULL, DSBLOCK_FROMWRITECURSOR), DS_OK);
+    CHECK((BYTE *)p1 - (BYTE *)p0 == (ptrdiff_t)write);
+    CHECK_HR(IDirectSoundBuffer_Unlock(busy_buf, p1, n1, NULL, 0), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(gone, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    end_pass();
+    next_pass();
+    /* the next pass mixes these two and one that ends in it (100 frames). In its middle one is moved, one released for good, and
+     * the third told to loop: the end of the pass must not take that back, nor set an event of the released one */
+    n = stop_in_pass(once);
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 24000 * 4), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK(play == 24000 * 4 && write == 24000 * 4);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(once, &play, &write), DS_OK);
+    CHECK(play == 0 && write == 0);
+    CHECK(WaitForSingleObject(gone_ev, 0) == WAIT_OBJECT_0);   /* it was mixed before */
+    CHECK(IDirectSoundBuffer_Release(gone) == 0);
+    ResetEvent(gone_ev);
+    CHECK_HR(IDirectSoundBuffer_Play(once, 0, 0, DSBPLAY_LOOPING), DS_OK);
+    end_pass();
+    CHECK(WaitForSingleObject(gone_ev, 0) == WAIT_TIMEOUT);
+    CHECK_HR(IDirectSoundBuffer_GetStatus(once, &st), DS_OK);
+    CHECK(st == (DSBSTATUS_PLAYING | DSBSTATUS_LOOPING));
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, &write), DS_OK);
+    CHECK(play == 24000 * 4 && write == 24000 * 4);
+    /* a pass of the same length ends exactly at the end of b: its write cursor is at the start then, not behind the last byte */
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, NULL, &busy), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_SetCurrentPosition(b, 48000 * 4 - n), DS_OK);
+    busy = (48000 * 4 - n + 48000 * 4 - busy) % (48000 * 4);   /* b is so far ahead of busy_buf, whatever passes come */
+    stop_in_pass(NULL);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(busy_buf, NULL, &play), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, NULL, &write), DS_OK);
+    CHECK(write == (play + busy) % (48000 * 4));
+    CHECK_HR(IDirectSoundBuffer_Stop(b), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &play, NULL), DS_OK);
+    end_pass();
+    CHECK_HR(IDirectSoundBuffer_GetStatus(b, &st), DS_OK);
+    CHECK(st == 0);
+    CHECK_HR(IDirectSoundBuffer_GetCurrentPosition(b, &write, NULL), DS_OK);
+    CHECK(write == play);   /* stopped: still where Stop left it */
+    CHECK_HR(IDirectSoundBuffer_Stop(busy_buf), DS_OK);
+    wfx_free = 1;
+    SetEvent(wfx_go);
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 0, NULL, NULL), DS_OK);   /* the pass still uses the effects: waits for it */
+
+    IDirectSoundBuffer8_Release(b8);
+    CHECK(IDirectSoundBuffer_Release(busy_buf) == 0);
+    CHECK(IDirectSoundBuffer_Release(b) == 0);
+    CHECK(IDirectSoundBuffer_Release(once) == 0);
+    CHECK(IDirectSound8_Release(ds) == 0);
+    CHECK_HR(CoRevokeClassObject(cookie), S_OK);
+    CloseHandle(mixer);
+    CloseHandle(wfx_in);
+    CloseHandle(wfx_go);
+    CloseHandle(gone_ev);
+    free(e);
+    CoUninitialize();
+    if (!fails) printf("DSOUND BUSY OK\n");
+    return fails;
+}
+
+int main(int argc, char **argv)
 {
     char envbuf[8];
+    if (argc > 1 && !strcmp(argv[1], "busy")) return test_busy();
     devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
     test_implicit_mta();   /* before this thread joins the MTA */
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
