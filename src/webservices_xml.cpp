@@ -1418,10 +1418,13 @@ static bool resolve_dict_id(uint32_t rawId, const WS_XML_DICTIONARY *staticDict,
         : dynDict;
     if (!d) return false;
     bool isBuiltin = (d == get_static_dictionary());
-    if (!isBuiltin && !probe_read_t(d)) return false;
-    if (idx >= d->stringCount || !d->strings) return false;
-    const WS_XML_STRING *sp = &d->strings[idx];
-    if (!isBuiltin && (!probe_read_t(sp) || !probe_xml_string(sp))) return false;
+    WS_XML_DICTIONARY table;
+    WS_XML_STRING entry;
+    if (isBuiltin) table = *d;
+    else if (!ws_take(d, &table)) return false;
+    if (idx >= table.stringCount || !table.strings) return false;
+    const WS_XML_STRING *sp = &table.strings[idx];
+    if (!isBuiltin && !take_xml_string(sp, entry)) return false;
     if (sp->bytes && sp->length > 0)
         out.assign((const char *)sp->bytes, sp->length);
     else
@@ -1966,7 +1969,7 @@ static HRESULT reader_canon_current(WS_XML_READER *r, WS_ERROR *error) {
 static HRESULT apply_reader_properties(WS_XML_READER *r, const WS_XML_READER_PROPERTY *props, ULONG count) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &p = props[i];
+        const auto p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_XML_READER_PROPERTY_MAX_DEPTH:
@@ -2730,8 +2733,9 @@ HRESULT WINAPI WsReadEndElement(WS_XML_READER *reader, WS_ERROR *error) {
 HRESULT WINAPI WsReadToStartElement(WS_XML_READER *reader, const WS_XML_STRING *localName,
                                     const WS_XML_STRING *ns, BOOL *found, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
-    if (localName && !probe_xml_string(localName)) return E_INVALIDARG;
-    if (ns && !probe_xml_string(ns)) return E_INVALIDARG;
+    WS_XML_STRING nameCopy, nsCopy;
+    if (localName && !take_xml_string(localName, nameCopy)) return E_INVALIDARG;
+    if (ns && !take_xml_string(ns, nsCopy)) return E_INVALIDARG;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
@@ -2756,7 +2760,8 @@ HRESULT WINAPI WsReadToStartElement(WS_XML_READER *reader, const WS_XML_STRING *
 HRESULT WINAPI WsFindAttribute(WS_XML_READER *reader, const WS_XML_STRING *localName,
                                const WS_XML_STRING *ns, BOOL required, ULONG *attributeIndex,
                                WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_xml_string(localName) || !probe_xml_string(ns) ||
+    WS_XML_STRING nameCopy, nsCopy;
+    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
         !probe_write_t(attributeIndex))
         return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute || !reader->curNode || reader->atEndElement ||
@@ -2779,7 +2784,8 @@ HRESULT WINAPI WsFindAttribute(WS_XML_READER *reader, const WS_XML_STRING *local
 HRESULT WINAPI WsGetXmlAttribute(WS_XML_READER *reader, const WS_XML_STRING *localName,
                                  WS_HEAP *heap, WCHAR **valueChars, ULONG *valueCharCount,
                                  WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_xml_string(localName) || !ws_obj_valid(heap, MAGIC_HEAP) ||
+    WS_XML_STRING nameCopy;
+    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !probe_write_t(valueChars) || !probe_write_t(valueCharCount))
         return E_INVALIDARG;
     *valueChars = nullptr;
@@ -3328,7 +3334,8 @@ HRESULT WINAPI WsReadArray(WS_XML_READER *reader, const WS_XML_STRING *localName
                            const WS_XML_STRING *ns, WS_VALUE_TYPE valueType, void *array,
                            ULONG arraySize, ULONG itemOffset, ULONG itemCount,
                            ULONG *actualItemCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_xml_string(localName) || !probe_xml_string(ns) ||
+    WS_XML_STRING nameCopy, nsCopy;
+    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
         !probe_write_t(actualItemCount))
         return E_INVALIDARG;
     ULONG elemSz = value_type_size(valueType);
@@ -3367,11 +3374,12 @@ HRESULT WINAPI WsStartReaderCanonicalization(WS_XML_READER *reader, WS_WRITE_CAL
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
     reader->canonAlgo = WS_EXCLUSIVE_XML_CANONICALIZATION_ALGORITHM;
     for (ULONG i = 0; i < propertyCount; ++i) {
-        if (properties[i].id == WS_XML_CANONICALIZATION_PROPERTY_ALGORITHM) {
-            if (properties[i].valueSize != sizeof(WS_XML_CANONICALIZATION_ALGORITHM) ||
-                !probe_read(properties[i].value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM)))
+        const auto p = properties[i];
+        if (p.id == WS_XML_CANONICALIZATION_PROPERTY_ALGORITHM) {
+            if (p.valueSize != sizeof(WS_XML_CANONICALIZATION_ALGORITHM) ||
+                !probe_read(p.value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM)))
                 return E_INVALIDARG;
-            memcpy(&reader->canonAlgo, properties[i].value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM));
+            memcpy(&reader->canonAlgo, p.value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM));
         }
     }
     reader->canonCb = writeCallback;
@@ -3467,7 +3475,7 @@ bool valid_writer(const WS_XML_WRITER *w) {
 static HRESULT apply_writer_properties(WS_XML_WRITER *w, const WS_XML_WRITER_PROPERTY *props, ULONG count) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &p = props[i];
+        const auto p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_XML_WRITER_PROPERTY_MAX_DEPTH:
@@ -3680,9 +3688,13 @@ static void resolve_writer_xml_str_dict(const WS_XML_WRITER *w, const WS_XML_STR
     if (w->staticDict && xs->dictionary == w->staticDict && xs->id < 0x40000000u) {
         const WS_XML_DICTIONARY *d = w->staticDict;
         bool isBuiltin = (d == get_static_dictionary());
-        if ((isBuiltin || probe_read_t(d)) && d->strings && xs->id < d->stringCount) {
-            const WS_XML_STRING *ds = &d->strings[xs->id];
-            if ((isBuiltin || (probe_read_t(ds) && probe_xml_string(ds))) &&
+        WS_XML_DICTIONARY table = {};
+        WS_XML_STRING entry;
+        if (isBuiltin) table = *d;
+        else ws_take(d, &table);
+        if (table.strings && xs->id < table.stringCount) {
+            const WS_XML_STRING *ds = &table.strings[xs->id];
+            if ((isBuiltin || take_xml_string(ds, entry)) &&
                 ds->length == xs->length && ds->bytes && xs->bytes &&
                 memcmp(ds->bytes, xs->bytes, ds->length) == 0) {
                 *hasRaw = true;
@@ -4900,7 +4912,8 @@ HRESULT WINAPI WsWriteArray(WS_XML_WRITER *writer, const WS_XML_STRING *localNam
     if (!valid_writer(writer)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
-    if (!probe_xml_string(localName) || !probe_xml_string(ns))
+    WS_XML_STRING nameCopy, nsCopy;
+    if (!take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy))
         return E_INVALIDARG;
     ULONG elemSz = value_type_size(valueType);
     if (elemSz == 0) return E_INVALIDARG;
@@ -5100,11 +5113,12 @@ HRESULT WINAPI WsStartWriterCanonicalization(WS_XML_WRITER *writer, WS_WRITE_CAL
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
     writer->canonAlgo = WS_EXCLUSIVE_XML_CANONICALIZATION_ALGORITHM;
     for (ULONG i = 0; i < propertyCount; ++i) {
-        if (properties[i].id == WS_XML_CANONICALIZATION_PROPERTY_ALGORITHM) {
-            if (properties[i].valueSize != sizeof(WS_XML_CANONICALIZATION_ALGORITHM) ||
-                !probe_read(properties[i].value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM)))
+        const auto p = properties[i];
+        if (p.id == WS_XML_CANONICALIZATION_PROPERTY_ALGORITHM) {
+            if (p.valueSize != sizeof(WS_XML_CANONICALIZATION_ALGORITHM) ||
+                !probe_read(p.value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM)))
                 return E_INVALIDARG;
-            memcpy(&writer->canonAlgo, properties[i].value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM));
+            memcpy(&writer->canonAlgo, p.value, sizeof(WS_XML_CANONICALIZATION_ALGORITHM));
         }
     }
     writer->canonCb = writeCallback;
@@ -5399,7 +5413,9 @@ HRESULT xml_read_endpoint_address_internal(WS_XML_READER *reader, WS_ADDRESSING_
 
 HRESULT xml_write_endpoint_address_internal(WS_XML_WRITER *writer, WS_ADDRESSING_VERSION addrVer,
                                             const WS_ENDPOINT_ADDRESS *ep, WS_ERROR *error) {
-    if (!probe_read_t(ep) || !probe_ws_string(&ep->url)) return E_INVALIDARG;
+    WS_ENDPOINT_ADDRESS own;
+    if (!ws_take(ep, &own) || !probe_ws_string(&own.url)) return E_INVALIDARG;
+    ep = &own;
     const char *wsaNs = (addrVer == WS_ADDRESSING_VERSION_0_9)
         ? "http://schemas.xmlsoap.org/ws/2004/08/addressing"
         : "http://www.w3.org/2005/08/addressing";
@@ -5594,9 +5610,18 @@ HRESULT xml_read_fault_internal(WS_XML_READER *reader, WS_ENVELOPE_VERSION envVe
 
 HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envVer,
                                  const WS_FAULT *fault, WS_ERROR *error) {
-    if (!probe_read_t(fault)) return E_INVALIDARG;
-    if (fault->code && !probe_read_t(fault->code)) return E_INVALIDARG;
-    if (fault->code && fault->code->subCode && !probe_read_t(fault->code->subCode)) return E_INVALIDARG;
+    WS_FAULT own;
+    WS_FAULT_CODE code, subCode;
+    if (!ws_take(fault, &own)) return E_INVALIDARG;
+    fault = &own;
+    if (own.code) {
+        if (!ws_take(own.code, &code)) return E_INVALIDARG;
+        own.code = &code;
+        if (code.subCode) {
+            if (!ws_take(code.subCode, &subCode)) return E_INVALIDARG;
+            code.subCode = &subCode;
+        }
+    }
     if (fault->reasonCount > 0) {
         if (!fault->reasons || !probe_read_t(fault->reasons, fault->reasonCount)) return E_INVALIDARG;
     }
@@ -5622,8 +5647,8 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
         if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
         if (SUCCEEDED(hr)) hr = WsWriteStartElement(writer, nullptr, &fsWs, &emptyNs, error);
         if (SUCCEEDED(hr) && fault->reasonCount > 0 && fault->reasons) {
-            if (!probe_ws_string(&fault->reasons[0].text)) return E_INVALIDARG;
-            hr = WsWriteChars(writer, fault->reasons[0].text.chars, fault->reasons[0].text.length, error);
+            const WS_FAULT_REASON r = fault->reasons[0];
+            hr = WsWriteChars(writer, r.text.chars, r.text.length, error);
         }
         if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
         if (SUCCEEDED(hr) && fault->actor.length > 0) {
@@ -5668,15 +5693,15 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
     if (SUCCEEDED(hr)) {
         hr = WsWriteStartElement(writer, &pfxS, &rsnWs, &sNs, error);
         for (ULONG i = 0; SUCCEEDED(hr) && i < fault->reasonCount && fault->reasons; ++i) {
-            if (!probe_ws_string(&fault->reasons[i].lang) || !probe_ws_string(&fault->reasons[i].text))
-                return E_INVALIDARG;
+            const WS_FAULT_REASON r = fault->reasons[i];
+            if (!probe_ws_string(&r.lang) || !probe_ws_string(&r.text)) return E_INVALIDARG;
             hr = WsWriteStartElement(writer, &pfxS, &txtWs, &sNs, error);
-            if (SUCCEEDED(hr) && fault->reasons[i].lang.length > 0) {
+            if (SUCCEEDED(hr) && r.lang.length > 0) {
                 hr = WsWriteStartAttribute(writer, &xmlPfxWs, &langWs, &xmlNsWs, FALSE, error);
-                if (SUCCEEDED(hr)) hr = WsWriteChars(writer, fault->reasons[i].lang.chars, fault->reasons[i].lang.length, error);
+                if (SUCCEEDED(hr)) hr = WsWriteChars(writer, r.lang.chars, r.lang.length, error);
                 if (SUCCEEDED(hr)) hr = WsWriteEndAttribute(writer, error);
             }
-            if (SUCCEEDED(hr)) hr = WsWriteChars(writer, fault->reasons[i].text.chars, fault->reasons[i].text.length, error);
+            if (SUCCEEDED(hr)) hr = WsWriteChars(writer, r.text.chars, r.text.length, error);
             if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
         }
         if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
@@ -6186,9 +6211,11 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
             std::string s = trim_ascii(raw);
             WS_XML_STRING sv = make_xml_string_view(s);
             for (ULONG i = 0; i < ed->valueCount; ++i) {
-                if (ed->values[i].name && probe_xml_string(ed->values[i].name) &&
-                    xml_str_eq(ed->values[i].name, &sv)) {
-                    memcpy(dst, &ed->values[i].value, sizeof(int));
+                const WS_ENUM_VALUE ev = ed->values[i];
+                const WS_XML_STRING *name = ev.name;
+                WS_XML_STRING nameCopy;
+                if (name && take_xml_string(name, nameCopy) && xml_str_eq(name, &sv)) {
+                    memcpy(dst, &ev.value, sizeof(int));
                     return S_OK;
                 }
             }
@@ -6559,9 +6586,9 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
                 return E_INVALIDARG;
             int v = 0; memcpy(&v, src, sizeof(int));
             for (ULONG i = 0; i < ed->valueCount; ++i) {
-                if (ed->values[i].value == v && ed->values[i].name && probe_xml_string(ed->values[i].name)) {
-                    return WsWriteCharsUtf8(writer, ed->values[i].name->bytes, ed->values[i].name->length, error);
-                }
+                const WS_ENUM_VALUE ev = ed->values[i];
+                WS_XML_STRING name;
+                if (ev.value == v && ws_take(ev.name, &name)) return WsWriteCharsUtf8(writer, name.bytes, name.length, error);
             }
             return E_INVALIDARG;
         }

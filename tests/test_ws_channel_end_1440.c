@@ -87,7 +87,7 @@ static HRESULT receive(WS_CHANNEL *ch)
 }
 
 typedef struct { int op; WS_LISTENER *l; WS_CHANNEL *ch; volatile HRESULT hr; HANDLE th; } job;
-enum { ACCEPT, RECEIVE, RECEIVE_ALL, SEND, ABORT, CLOSE, FREE, CLOSE_LISTENER, FREE_LISTENER };
+enum { ACCEPT, RECEIVE, RECEIVE_ALL, SEND, ABORT, CLOSE, FREE, CLOSE_LISTENER, FREE_LISTENER, CALL, FREE_PROXY };   /* (the last two: ch is a proxy) */
 static DWORD WINAPI worker(void *p)
 {
     job *j = p;
@@ -101,6 +101,14 @@ static DWORD WINAPI worker(void *p)
     case FREE: WsFreeChannel(j->ch); j->hr = S_OK; break;
     case CLOSE_LISTENER: j->hr = WsCloseListener(j->l, NULL, NULL); break;
     case FREE_LISTENER: WsFreeListener(j->l); j->hr = S_OK; break;
+    case CALL: {
+        int v = 1;
+        const void *arg = &v;
+        WS_OPERATION_DESCRIPTION o = { 1, &g_desc, NULL, 0, 0, 1, NULL, NULL, WS_NON_RPC_LITERAL_OPERATION };
+        j->hr = WsCall((WS_SERVICE_PROXY *)j->ch, &o, &arg, NULL, NULL, 0, NULL, NULL);
+        break;
+    }
+    case FREE_PROXY: WsFreeServiceProxy((WS_SERVICE_PROXY *)j->ch); j->hr = S_OK; break;
     }
     return 0;
 }
@@ -494,8 +502,8 @@ static void pairs_test(void)
 }
 
 /* A receive that gives up inside a frame: the next bytes are the rest of it, not a record (07 is the end record). RECORDED:
- * timeout_1000.receive.stops_in_the_message: 803D0006 and a faulted channel; WsReadMessageStart.second_message.nothing_there: a
- * second receive meanwhile is refused at once */
+ * timeout_1000.receive.stops_in_the_message: 803D0006 and a faulted channel; q1440.ws.ws2.WsReceiveMessage.two_wait: a second
+ * receive meanwhile is refused at once */
 static void frame_test(void)
 {
     SOCKET s;
@@ -525,11 +533,12 @@ static void frame_test(void)
     WsFreeListener(l);
 }
 
-/* A second request while the first one still connects is refused at once (RECORDED: WsSendMessage.two_threads) and does not touch
- * the connection, which is not its own */
-static void connect_test(void)
+/* A second request, or a receive, while the first request still connects is refused at once (RECORDED: q1440.ws.ws2.http.
+ * https_connect_waits.second_WsSendMessage, sweep177_oracle.c). A second WsCall waits (not recorded: Windows has a connection for each).
+ * Neither touches the connection, which is not its own, also when its thread is ended while it waits */
+static void connecting(BOOL calls)
 {
-    static job j[3];
+    static job j[4];
     SOCKET srv = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     int len = sizeof sa;
@@ -538,14 +547,20 @@ static void connect_test(void)
     WCHAR url[64];
     swprintf(url, 64, L"https://127.0.0.1:%u/", ntohs(sa.sin_port));   /* a server that answers no handshake */
     WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
-    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
+    HRESULT hr, hr2;
+    if (calls) hr = WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, NULL, 0, (WS_SERVICE_PROXY **)&ch, NULL), hr2 = WsOpenServiceProxy((WS_SERVICE_PROXY *)ch, &ep, NULL, NULL);
+    else hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK, "WsOpenChannel %08lx %08lx", hr, hr2);
-    start(&j[0], SEND, NULL, ch);
+    start(&j[0], calls ? CALL : SEND, NULL, ch);
     SOCKET s = accept(srv, NULL, NULL);
     char buf[4096];
     CHECK(recv(s, buf, sizeof buf, 0) > 0, "no handshake");
-    for (int i = 1; i < 3; i++) {
-        start(&j[i], SEND, NULL, ch);
+    if (calls) {
+        start(&j[1], CALL, NULL, ch);
+        end_inside(&j[1]);
+        start(&j[2], CALL, NULL, ch);   /* (whoever comes next clears up behind the ended thread) */
+    } else for (int i = 1; i < 4; i++) {
+        start(&j[i], i == 3 ? RECEIVE : SEND, NULL, ch);
         CHECK(WaitForSingleObject(j[i].th, 1000) == WAIT_OBJECT_0 && j[i].hr == E_INVALID_OPERATION_, "a second request during the handshake: %08lx", j[i].hr);
     }
     fd_set f;
@@ -554,10 +569,11 @@ static void connect_test(void)
     FD_SET(s, &f);
     CHECK(select(0, &f, NULL, NULL, &tv) == 0, "the connection of the first thread was closed");
     CHECK(WaitForSingleObject(j[0].th, 0) == WAIT_TIMEOUT, "the first thread gave up: %08lx", j[0].hr);
-    finishes(FREE, NULL, ch, NULL, "WsFreeChannel during a handshake");
+    finishes(calls ? FREE_PROXY : FREE, NULL, ch, NULL, "WsFreeChannel during a handshake");
     closesocket(s);
     closesocket(srv);
 }
+static void connect_test(void) { connecting(FALSE); connecting(TRUE); }
 
 /* a request that stops half way: the server cannot find the next one, but it can answer */
 static void http_test(void)

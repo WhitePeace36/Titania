@@ -639,7 +639,7 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
 
     WORD langId = 0x0409;
     for (ULONG i = 0; i < propertyCount; ++i) {
-        const auto &p = properties[i];
+        const auto p = properties[i];
         switch (p.id) {
             case WS_ERROR_PROPERTY_LANGID:
                 if (p.valueSize != sizeof(WORD) || !probe_read(p.value, sizeof(WORD)))

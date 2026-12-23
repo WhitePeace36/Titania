@@ -1,7 +1,8 @@
 /* Wave 1440: one message at a time in each direction of a webservices channel, time limits of a whole message, and descriptions
  * that change while they are used. The rows are RECORDED (Windows 11 10.0.26100, tools/win_probe/sweep150_oracle.c, rows
  * q1440.ws.ws.*, x64 = x86; its times are shorter here); what is not recorded says so.
- * usage: test_ws_rows_1440.exe [rows | limits | threads | calls | descriptions] */
+ * usage: test_ws_rows_1440.exe [rows | limits | threads | calls | http | changes | descriptions] (without: all of them, side by side),
+ * with GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0, so that freed host memory does not look as it was before */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -9,10 +10,20 @@
 #include <webservices.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 HRESULT WINAPI WsAbortChannel(WS_CHANNEL *, WS_ERROR *);   /* (not in the MinGW header) */
 HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *, WS_MESSAGE *, WS_ERROR *);
+HRESULT WINAPI WsReadArray(WS_XML_READER *, const WS_XML_STRING *, const WS_XML_STRING *, WS_VALUE_TYPE, void *, ULONG, ULONG, ULONG, ULONG *, WS_ERROR *);
+typedef struct { ULONG id; const void *value; ULONG valueSize; } canonicalization_property;   /* (0: the algorithm, 0: exclusive) */
+HRESULT WINAPI WsStartReaderCanonicalization(WS_XML_READER *, WS_WRITE_CALLBACK, void *, const canonicalization_property *, ULONG, WS_ERROR *);
+HRESULT WINAPI WsEndReaderCanonicalization(WS_XML_READER *, WS_ERROR *);
+HRESULT WINAPI WsStartWriterCanonicalization(WS_XML_WRITER *, WS_WRITE_CALLBACK, void *, const canonicalization_property *, ULONG, WS_ERROR *);
+HRESULT WINAPI WsEndWriterCanonicalization(WS_XML_WRITER *, WS_ERROR *);
+typedef struct { WS_ENDPOINT_ADDRESS address; WS_CHANNEL_BINDING binding; WS_CHANNEL_TYPE type; const void *security, *contract, *authorize, *properties; ULONG count; void *more[8]; } service_endpoint;
+HRESULT WINAPI WsCreateServiceHost(const service_endpoint **, USHORT, const void *, ULONG, void **, WS_ERROR *);
+void WINAPI WsFreeServiceHost(void *);
 #define INVALID_FORMAT ((HRESULT)0x803D0000)
 #define FAULTED ((HRESULT)0x803D0001)
 #define INVALID_OPERATION ((HRESULT)0x803D0003)
@@ -196,6 +207,57 @@ static void rows(void)
     IS(op(WRITE_START, g_c[0], a), S_OK);
     IS(op(WRITE_END, g_c[0], a), S_OK);
     IS(state(g_c[0]), 3);
+    close_row();
+
+    /* RECORDED: q1440.ws.ws2.*: the message that was refused is as it was, and the first one is not disturbed */
+    for (int abandoned = 0; abandoned < 2; abandoned++) {
+        open_row(abandoned ? "ws2.WsWriteMessageStart.refused_then_again_after_Abandon_of_the_first" : "ws2.WsWriteMessageStart.refused_then_again_after_End_of_the_first", 0);
+        a = blank(g_c[0]); b = blank(g_c[0]);
+        IS(op(WRITE_START, g_c[0], a), S_OK);
+        IS(op(WRITE_START, g_c[0], b), INVALID_OPERATION);
+        IS(op(abandoned ? ABANDON : WRITE_END, g_c[0], a), S_OK);
+        IS(op(WRITE_START, g_c[0], b), S_OK);
+        IS(op(WRITE_END, g_c[0], b), S_OK);
+        g_row = abandoned ? "ws2.WsReadMessageStart.refused_then_again_after_Abandon_of_the_first" : "ws2.WsReadMessageStart.refused_then_again_after_End_of_the_first";
+        a = msg(g_c[0]); b = msg(g_c[0]);
+        for (int i = 0; i < 2; i++) IS(op(SEND, g_srv[0], msg(g_srv[0])), S_OK);
+        IS(op(READ_START, g_c[0], a), S_OK);
+        IS(op(READ_START, g_c[0], b), INVALID_OPERATION);
+        IS(op(abandoned ? ABANDON : READ_END, g_c[0], a), abandoned ? S_OK : INVALID_FORMAT);
+        IS(op(READ_START, g_c[0], b), abandoned ? S_OK : INVALID_OPERATION);
+        IS(op(READ_END, g_c[0], b), abandoned ? INVALID_FORMAT : E_INVALIDARG);
+        IS(state(g_c[0]), 3);
+        close_row();
+    }
+
+    open_row("ws2.WsWriteMessageStart.message_refused_is_used_on_another_channel", 0);
+    a = blank(g_c[0]); b = blank(g_c[0]);
+    IS(op(WRITE_START, g_c[0], a), S_OK);
+    IS(op(WRITE_START, g_c[0], b), INVALID_OPERATION);
+    IS(op(WRITE_START, g_c[1], b), S_OK);
+    IS(op(WRITE_END, g_c[1], b), S_OK);
+    IS(state(g_c[0]), 3);
+    g_row = "ws2.WsWriteMessageStart.refused_then_another_message_after_End";
+    IS(op(WRITE_END, g_c[0], a), S_OK);
+    a = blank(g_c[0]);
+    IS(op(WRITE_START, g_c[0], a), S_OK);
+    IS(op(WRITE_END, g_c[0], a), S_OK);
+    IS(op(RECEIVE, g_srv[0], msg(g_srv[0])), INVALID_FORMAT);
+    g_row = "ws2.WsSendMessage.two_with_the_same_message";
+    a = msg(g_c[0]);
+    IS(op(SEND, g_c[0], a), S_OK);
+    IS(op(SEND, g_c[0], a), INVALID_OPERATION);
+    IS(state(g_c[0]), 3);
+    for (int i = 0; i < 3; i++) {
+        static const char *const n[] = { "ws2.WsReceiveMessage.two_wait", "ws2.WsReceiveMessage.second_with_the_same_message", "ws2.WsReceiveMessage.during_a_bare_read" };
+        g_row = n[i];
+        a = msg(g_c[1]); b = i == 1 ? a : msg(g_c[1]);
+        IS(op_waits(i == 2 ? READ_START : RECEIVE, g_c[1], a), WAITS);
+        IS(op(RECEIVE, g_c[1], b), INVALID_OPERATION);
+        IS(op(SEND, g_srv[1], msg(g_srv[1])), S_OK);
+        IS(later(), S_OK);
+        IS(state(g_c[1]), 3);
+    }
     close_row();
 }
 
@@ -435,10 +497,336 @@ static void calls(void)
     WsFreeListener(g_l);
 }
 
+/* ==== WsCall at a bare HTTP server that answers with the value + 100. RECORDED: q1440.ws.ws2.WsCall.*_at_once_on_one_proxy: two and
+ * three calls at once all succeed, each with its own answer. The rest is not recorded ==== */
+typedef HRESULT (CALLBACK *read_type)(WS_XML_READER *, WS_TYPE_MAPPING, const void *, WS_HEAP *, void *, ULONG, WS_ERROR *);
+static volatile LONG g_hold, g_asked, g_open;   /* the server answers nothing; how many requests, connections it has */
+static BOOL g_closes;                           /* it ends the connection behind each answer */
+static WCHAR g_http[60];
+static DWORD WINAPI http_connection(void *p)
+{
+    SOCKET s = (SOCKET)p;
+    char b[4096];
+    for (int n = 0, r; (r = recv(s, b + n, (int)sizeof b - 1 - n, 0)) > 0;) {
+        b[n += r] = 0;
+        char *body = strstr(b, "\r\n\r\n"), *in = body ? strstr(body, "<in") : NULL, *len = strstr(b, "Content-Length: ");
+        if (!in || !len || b + n < body + 4 + atoi(len + 16)) continue;
+        int v = atoi(strchr(in, '>') + 1);
+        InterlockedIncrement(&g_asked);
+        while (g_hold) Sleep(5);
+        char x[300], a[500];
+        sprintf(x, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><R xmlns=\"urn:q\"><out>%d</out></R></s:Body></s:Envelope>", v + 100);
+        sprintf(a, "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: %d\r\n%s\r\n%s", (int)strlen(x), g_closes ? "Connection: close\r\n" : "", x);
+        send(s, a, (int)strlen(a), 0);
+        n = 0;
+        if (g_closes) break;
+    }
+    closesocket(s);
+    InterlockedDecrement(&g_open);
+    return 0;
+}
+static DWORD WINAPI http_server(void *l)
+{
+    for (;;) {
+        SOCKET s = accept((SOCKET)l, NULL, NULL);
+        InterlockedIncrement(&g_open);
+        CloseHandle(CreateThread(NULL, 0, http_connection, (void *)s, 0, NULL));
+    }
+    return 0;
+}
+static WS_ENVELOPE_VERSION g_soap = WS_ENVELOPE_VERSION_SOAP_1_1;
+static WS_ADDRESSING_VERSION g_none = WS_ADDRESSING_VERSION_TRANSPORT;
+static WS_CHANNEL_PROPERTY g_http_pr[2] = { { WS_CHANNEL_PROPERTY_ENVELOPE_VERSION, &g_soap, sizeof g_soap }, { WS_CHANNEL_PROPERTY_ADDRESSING_VERSION, &g_none, sizeof g_none } };
+static void http_proxy(const char *row)
+{
+    ULONG ms = 3000;
+    WS_PROXY_PROPERTY pp = { WS_PROXY_PROPERTY_CALL_TIMEOUT, &ms, sizeof ms };
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(g_http), g_http }, NULL, NULL, NULL };
+    g_row = row;
+    g_asked = 0;
+    IS(WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, &pp, 1, g_http_pr, 2, &g_proxy, NULL), S_OK);
+    IS(WsOpenServiceProxy(g_proxy, &ep, NULL, NULL), S_OK);
+}
+static void end_proxy(void)
+{
+    IS(WsCloseServiceProxy(g_proxy, NULL, NULL), S_OK);
+    WsFreeServiceProxy(g_proxy);
+}
+/* one WsCall; its answer is read by the callback read, if there is one, send is called with the message before it goes out, and write
+ * writes the value into it */
+typedef HRESULT (CALLBACK *write_type)(WS_XML_WRITER *, WS_TYPE_MAPPING, const void *, const void *, ULONG, WS_ERROR *);
+typedef struct { int v, r; HRESULT hr; read_type read; WS_PROXY_MESSAGE_CALLBACK send; write_type write; HANDLE th; DWORD id; } one_call;
+static DWORD WINAPI call_once(void *p)
+{
+    one_call *c = p;
+    struct { ULONG size, alignment; read_type read; void *write, *data, *is_default; } custom = { 4, 4, c->read };
+    WS_FIELD_DESCRIPTION f = g_out_field, *fs[] = { &f };
+    WS_STRUCT_DESCRIPTION s = { sizeof(int), sizeof(int), fs, 1 };
+    WS_ELEMENT_DESCRIPTION e = { &g_loc, &g_ns, WS_STRUCT_TYPE, &s };
+    WS_MESSAGE_DESCRIPTION rep = { &g_act, &e };
+    struct { ULONG size, alignment; void *read; write_type write; void *data, *is_default; } custom_in = { 4, 4, NULL, c->write };
+    WS_FIELD_DESCRIPTION f_in = g_in_field, *fs_in[] = { &f_in };
+    WS_STRUCT_DESCRIPTION s_in = { sizeof(int), sizeof(int), fs_in, 1 };
+    WS_ELEMENT_DESCRIPTION e_in = { &g_loc, &g_ns, WS_STRUCT_TYPE, &s_in };
+    WS_MESSAGE_DESCRIPTION req = { &g_act, &e_in };
+    WS_OPERATION_DESCRIPTION o = { 1, c->write ? &req : &g_req, &rep, 0, 0, 2, g_params, NULL, WS_NON_RPC_LITERAL_OPERATION };
+    WS_PROXY_MESSAGE_CALLBACK_CONTEXT cb = { c->send, NULL };
+    WS_CALL_PROPERTY pr = { WS_CALL_PROPERTY_SEND_MESSAGE_CONTEXT, &cb, sizeof cb };
+    int *to = &c->r;
+    const void *args[2] = { &c->v, &to };
+    WS_HEAP *h = NULL;
+    if (c->read) { f.type = WS_CUSTOM_TYPE; f.typeDescription = &custom; }
+    if (c->write) { f_in.type = WS_CUSTOM_TYPE; f_in.typeDescription = &custom_in; }
+    WsCreateHeap(65536, 0, NULL, 0, &h, NULL);
+    c->hr = WsCall(g_proxy, &o, args, h, &pr, c->send ? 1 : 0, NULL, NULL);
+    WsFreeHeap(h);
+    return 0;
+}
+static void start_call(one_call *c, int v, read_type read)
+{
+    *c = (one_call){ v, 0, WAITS, read };
+    c->th = CreateThread(NULL, 0, call_once, c, 0, &c->id);
+}
+static BOOL is_over(HANDLE th, DWORD ms) { return WaitForSingleObject(th, ms) == WAIT_OBJECT_0; }
+static void answered(one_call *c, DWORD ms) { CHECK(is_over(c->th, ms) && c->hr == S_OK && c->r == c->v + 100, "%s: a call: %08lx, %d for %d", g_row, c->hr, c->r, c->v); }
+static HRESULT CALLBACK read_out(WS_XML_READER *r, WS_TYPE_MAPPING m, const void *d, WS_HEAP *h, void *value, ULONG size, WS_ERROR *e)
+{
+    (void)m; (void)d; (void)h;
+    return WsReadValue(r, WS_INT32_VALUE_TYPE, value, size, e);
+}
+static one_call g_inner;
+static HRESULT CALLBACK read_and_call(WS_XML_READER *r, WS_TYPE_MAPPING m, const void *d, WS_HEAP *h, void *value, ULONG size, WS_ERROR *e)
+{
+    g_inner = (one_call){ 30, 0, WAITS };
+    call_once(&g_inner);
+    return read_out(r, m, d, h, value, size, e);
+}
+static HRESULT CALLBACK call_and_write(WS_XML_WRITER *w, WS_TYPE_MAPPING m, const void *d, const void *value, ULONG size, WS_ERROR *e)
+{
+    (void)m; (void)d;
+    g_inner = (one_call){ 30, 0, WAITS };
+    call_once(&g_inner);
+    return WsWriteValue(w, WS_INT32_VALUE_TYPE, value, size, e);
+}
+static HRESULT CALLBACK read_and_free(WS_XML_READER *r, WS_TYPE_MAPPING m, const void *d, WS_HEAP *h, void *value, ULONG size, WS_ERROR *e)
+{
+    WsFreeServiceProxy(g_proxy);
+    return read_out(r, m, d, h, value, size, e);
+}
+static HRESULT CALLBACK free_before_sending(WS_MESSAGE *m, WS_HEAP *h, void *state, WS_ERROR *e)
+{
+    (void)m; (void)h; (void)state; (void)e;
+    WsFreeServiceProxy(g_proxy);
+    return S_OK;
+}
+static WS_CHANNEL *g_own;
+static HRESULT CALLBACK read_and_free_channel(WS_XML_READER *r, WS_TYPE_MAPPING m, const void *d, WS_HEAP *h, void *value, ULONG size, WS_ERROR *e)
+{
+    WsFreeChannel(g_own);
+    return read_out(r, m, d, h, value, size, e);
+}
+static DWORD WINAPI end_it(void *closes)
+{
+    if (closes) IS(WsCloseServiceProxy(g_proxy, NULL, NULL), S_OK); else WsFreeServiceProxy(g_proxy);
+    return 0;
+}
+static DWORD WINAPI receive_and_free(void *hr)
+{
+    struct { ULONG size, alignment; read_type read; void *write, *data, *is_default; } custom = { 4, 4, read_and_free_channel };
+    WS_FIELD_DESCRIPTION f = g_out_field, *fs[] = { &f };
+    WS_STRUCT_DESCRIPTION s = { sizeof(int), sizeof(int), fs, 1 };
+    WS_ELEMENT_DESCRIPTION e = { &g_loc, &g_ns, WS_STRUCT_TYPE, &s };
+    WS_MESSAGE_DESCRIPTION rep = { &g_act, &e };
+    const WS_MESSAGE_DESCRIPTION *d = &rep;
+    int v = 5, r = 0;
+    WS_MESSAGE *q = msg(g_own), *a = msg(g_own);
+    f.type = WS_CUSTOM_TYPE;
+    f.typeDescription = &custom;
+    IS(WsSendMessage(g_own, q, &g_req, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, NULL, NULL), S_OK);
+    *(HRESULT *)hr = WsReceiveMessage(g_own, a, &d, 1, WS_RECEIVE_REQUIRED_MESSAGE, WS_READ_REQUIRED_VALUE, NULL, &r, sizeof r, NULL, NULL, NULL);
+    CHECK(r == 105, "%s: %d", g_row, r);
+    WsFreeMessage(a);
+    WsFreeMessage(q);
+    return 0;
+}
+static void http(void)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(l, (void *)&a, sizeof a) && !listen(l, 9) && !getsockname(l, (void *)&a, &al), "listen");
+    swprintf(g_http, 60, L"http://127.0.0.1:%d/q", ntohs(a.sin_port));
+    CloseHandle(CreateThread(NULL, 0, http_server, (void *)l, 0, NULL));
+    one_call c[3];
+
+    for (g_closes = FALSE; g_closes < 2; g_closes++) {
+        http_proxy(g_closes ? "WsCall.3_at_once_on_one_proxy, the server closes" : "WsCall.3_at_once_on_one_proxy");
+        g_hold = 1;
+        for (int i = 0; i < 3; i++) start_call(&c[i], i, NULL);
+        for (int i = 0; i < 400 && !g_asked; i++) Sleep(5);
+        Sleep(50);
+        g_hold = 0;
+        for (int i = 0; i < 3; i++) answered(&c[i], 5000);
+        end_proxy();
+    }
+    g_closes = FALSE;
+
+    /* the callback that reads one answer, or writes one request, makes a call, while others wait for their turn. (Bug: they waited for
+     * each other, or it was refused) */
+    for (int i = 0; i < 2; i++) {
+        http_proxy(i ? "WsCall from a write callback" : "WsCall from a read callback");
+        g_hold = 1;
+        start_call(&c[0], 10, i ? NULL : read_and_call);
+        for (int n = 0; n < 400 && !g_asked; n++) Sleep(5);
+        start_call(&c[1], 20, NULL);
+        c[2] = (one_call){ 40, 0, WAITS, NULL, NULL, call_and_write };
+        if (i) c[2].th = CreateThread(NULL, 0, call_once, &c[2], 0, NULL);
+        Sleep(100);
+        ULONGLONG t = GetTickCount64();
+        g_hold = 0;
+        for (int k = 0; k < 2 + i; k++) answered(&c[k], 9000);
+        CHECK(g_inner.hr == S_OK && g_inner.r == 130, "%s: %08lx, %d", g_row, g_inner.hr, g_inner.r);
+        CHECK(GetTickCount64() - t < 2000, "%s: %lu ms", g_row, (ULONG)(GetTickCount64() - t));
+        end_proxy();
+    }
+
+    /* the end of the proxy waits for every call that is inside, also for one that waits for its turn; not for one that was ended */
+    static const char *const ends[] = { "WsFreeServiceProxy during three calls", "WsCloseServiceProxy during three calls", "the same, one was ended", "the same, one was ended" };
+    for (int i = 0; i < 4 && !g_fail; i++) {
+        http_proxy(ends[i]);
+        g_hold = 1;
+        for (int k = 0; k < 3; k++) {
+            start_call(&c[k], k, NULL);
+            for (int n = 0; n < 400 && !g_asked; n++) Sleep(5);
+            Sleep(50);
+        }
+        if (i < 2) SuspendThread(c[2].th); else { TerminateThread(c[2].th, 0); is_over(c[2].th, 2000); }
+        HANDLE e = CreateThread(NULL, 0, end_it, (void *)(INT_PTR)(i & 1), 0, NULL);
+        if (i < 2) {
+            CHECK(!is_over(e, 200), "%s: it does not wait for the third", g_row);
+            ResumeThread(c[2].th);
+        }
+        CHECK(is_over(e, 2000), "%s hangs", g_row);
+        for (int k = 0; k < (i < 2 ? 3 : 2); k++) CHECK(is_over(c[k].th, 2000) && FAILED(c[k].hr), "%s: call %d gives %08lx", g_row, k, c[k].hr);
+        if (i & 1) WsFreeServiceProxy(g_proxy);
+        g_hold = 0;
+    }
+    if (g_fail) return;
+
+    /* a callback frees the proxy, the channel, whose call it is in: that lasts until the call is over */
+    http_proxy("WsFreeServiceProxy in a read callback");
+    start_call(&c[0], 10, read_and_free);
+    answered(&c[0], 3000);
+    http_proxy("WsFreeServiceProxy in a message callback");
+    c[0] = (one_call){ 10, 0, WAITS, NULL, free_before_sending };
+    c[0].th = CreateThread(NULL, 0, call_once, &c[0], 0, NULL);
+    CHECK(is_over(c[0].th, 3000) && FAILED(c[0].hr), "%s: %08lx", g_row, c[0].hr);
+    g_row = "WsFreeChannel in a read callback";
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(g_http), g_http }, NULL, NULL, NULL };
+    IS(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, g_http_pr, 2, NULL, &g_own, NULL), S_OK);
+    IS(WsOpenChannel(g_own, &ep, NULL, NULL), S_OK);
+    HRESULT hr = WAITS;
+    CHECK(is_over(CreateThread(NULL, 0, receive_and_free, &hr, 0, NULL), 3000) && hr == S_OK, "%s: %08lx", g_row, hr);
+    for (int i = 0; i < 400 && g_open; i++) Sleep(5);
+    CHECK(!g_open, "%ld connections are still open", g_open);
+}
+
+/* ==== another thread changes a pointer in what the program has passed: the one that was checked is the one that is used, and nothing
+ * is read behind it (not recorded) ==== */
+static void *volatile *g_target;
+static void *g_good;
+static DWORD WINAPI flipper(void *p)
+{
+    (void)p;
+    while (!g_stop) { *g_target = (void *)16; *g_target = g_good; }
+    return 0;
+}
+static int g_only = -1;
+static void changes(void)
+{
+    enum { TO_START, ATTRIBUTE, XML_ATTRIBUTE, READ_ARRAY, CANONICAL_READER, CANONICAL_WRITER, FAULT, REASONS, WRITE_ENUM, READ_ENUM, GET_HEADER, REMOVE_HEADER, ADDRESS, HOST, ALL };
+    static const char *const name[ALL] = { "WsReadToStartElement", "WsFindAttribute", "WsGetXmlAttribute", "WsReadArray", "WsStartReaderCanonicalization", "WsStartWriterCanonicalization",
+        "WsWriteType, a fault", "WsWriteType, the reasons of a fault", "WsWriteType, an enum", "WsReadType, an enum", "WsGetCustomHeader", "WsRemoveCustomHeader", "WsAddressMessage", "WsCreateServiceHost" };
+    static char xml[] = "<r b='1' xml:lang='x'><a>11</a></r>", bytes[] = "rabc";
+    static WS_XML_STRING none = WS_XML_STRING_VALUE("");
+    for (int k = 0; k < ALL; k++) {
+        if (g_only >= 0 && k != g_only) continue;
+        WS_XML_STRING s = { 1, (BYTE *)bytes }, fixed = s;
+        WCHAR w[] = L"abcd";
+        WS_FAULT_CODE code = { { fixed, none } };
+        WS_FAULT_REASON reason = { { 4, w }, { 1, w } };
+        WS_FAULT fault = { &code, &reason, 1 };
+        WS_ENUM_VALUE ev = { 3, &fixed };
+        WS_ENUM_DESCRIPTION ed = { &ev, 1, 0 };
+        WS_FAULT_DESCRIPTION fd = { WS_ENVELOPE_VERSION_SOAP_1_2 };
+        WS_ENDPOINT_ADDRESS ep = { { 4, w } };
+        service_endpoint se = { { { 4, w } }, WS_HTTP_CHANNEL_BINDING, WS_CHANNEL_TYPE_REPLY }, *ses[] = { &se };
+        int algorithm = 0, three = 3, array[2] = { 1, 2 };
+        canonicalization_property cp = { 0, &algorithm, sizeof algorithm };
+        WS_ELEMENT_DESCRIPTION hd = { &s, &none, WS_INT32_TYPE }, hd_fixed = { &fixed, &none, WS_INT32_TYPE };
+        WS_XML_READER *r = NULL;
+        WS_XML_WRITER *out = NULL;
+        WS_MESSAGE *m = NULL;
+        WS_HEAP *h = NULL, *stays = NULL;
+        WS_XML_READER_TEXT_ENCODING te = { { WS_XML_READER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+        WS_XML_READER_BUFFER_INPUT in = { { WS_XML_READER_INPUT_TYPE_BUFFER }, xml, sizeof xml - 1 };
+        WS_XML_WRITER_TEXT_ENCODING we = { { WS_XML_WRITER_ENCODING_TYPE_TEXT }, WS_CHARSET_UTF8 };
+        WS_XML_WRITER_BUFFER_OUTPUT to = { { WS_XML_WRITER_OUTPUT_TYPE_BUFFER } };
+        LONG good = 0, refused = 0, others = 0;
+        g_row = name[k];
+        IS(WsCreateHeap(1 << 20, 0, NULL, 0, &h, NULL), S_OK);
+        IS(WsCreateHeap(1 << 20, 0, NULL, 0, &stays, NULL), S_OK);
+        IS(WsCreateXmlBuffer(stays, NULL, 0, &ep.headers, NULL), S_OK);
+        IS(WsCreateReader(NULL, 0, &r, NULL), S_OK);
+        IS(WsCreateWriter(NULL, 0, &out, NULL), S_OK);
+        IS(WsCreateMessage(WS_ENVELOPE_VERSION_SOAP_1_2, WS_ADDRESSING_VERSION_1_0, NULL, 0, &m, NULL), S_OK);
+        IS(WsInitializeMessage(m, WS_BLANK_MESSAGE, NULL, NULL), S_OK);
+        if (k == GET_HEADER) IS(WsAddCustomHeader(m, &hd, WS_WRITE_REQUIRED_VALUE, &three, sizeof three, 0, NULL), S_OK);
+        void *target = k == CANONICAL_READER || k == CANONICAL_WRITER ? (void *)&cp.value : k == FAULT ? (void *)&fault.code : k == REASONS ? (void *)&fault.reasons
+            : k == WRITE_ENUM || k == READ_ENUM ? (void *)&ev.name : k == ADDRESS ? (void *)&ep.headers : k == HOST ? (void *)&ses[0] : (void *)&s.bytes;
+        g_target = target;
+        g_good = *g_target;
+        g_stop = 0;
+        HANDLE t = CreateThread(NULL, 0, flipper, NULL, 0, NULL);
+        for (ULONGLONG end = GetTickCount64() + 40; GetTickCount64() < end;) {
+            HRESULT hr = E_FAIL;
+            BOOL found;
+            ULONG n;
+            WCHAR *chars;
+            void *host = NULL;
+            WsResetHeap(h, NULL);
+            if (k < CANONICAL_WRITER || k == READ_ENUM) { WsSetInput(r, &te.encoding, &in.input, NULL, 0, NULL); WsReadToStartElement(r, &fixed, &none, &found, NULL); }
+            else if (k <= WRITE_ENUM) { WsSetOutput(out, &we.encoding, &to.output, NULL, 0, NULL); WsWriteStartElement(out, NULL, &fixed, &none, NULL); }
+            switch (k) {
+            case TO_START: hr = WsReadToStartElement(r, &s, &none, &found, NULL); break;
+            case ATTRIBUTE: hr = WsFindAttribute(r, &s, &none, FALSE, &n, NULL); break;
+            case XML_ATTRIBUTE: hr = WsGetXmlAttribute(r, &s, h, &chars, &n, NULL); break;
+            case READ_ARRAY: hr = WsReadArray(r, &s, &none, WS_INT32_VALUE_TYPE, array, sizeof array, 0, 1, &n, NULL); break;
+            case CANONICAL_READER: hr = WsStartReaderCanonicalization(r, (WS_WRITE_CALLBACK)(void *)read_out, NULL, &cp, 1, NULL); WsEndReaderCanonicalization(r, NULL); break;
+            case CANONICAL_WRITER: hr = WsStartWriterCanonicalization(out, (WS_WRITE_CALLBACK)(void *)read_out, NULL, &cp, 1, NULL); WsEndWriterCanonicalization(out, NULL); break;
+            case FAULT: case REASONS: hr = WsWriteType(out, WS_ELEMENT_CONTENT_TYPE_MAPPING, WS_FAULT_TYPE, &fd, WS_WRITE_REQUIRED_VALUE, &fault, sizeof fault, NULL); break;
+            case WRITE_ENUM: hr = WsWriteType(out, WS_ELEMENT_CONTENT_TYPE_MAPPING, WS_ENUM_TYPE, &ed, WS_WRITE_REQUIRED_VALUE, &three, sizeof three, NULL); break;
+            case READ_ENUM: WsReadStartElement(r, NULL); hr = WsReadType(r, WS_ELEMENT_TYPE_MAPPING, WS_ENUM_TYPE, &ed, WS_READ_REQUIRED_VALUE, h, &n, sizeof n, NULL); break;
+            case GET_HEADER: hr = WsGetCustomHeader(m, &hd, WS_SINGLETON_HEADER, 0, WS_READ_REQUIRED_VALUE, h, &n, sizeof n, NULL, NULL); break;
+            case REMOVE_HEADER: WsAddCustomHeader(m, &hd_fixed, WS_WRITE_REQUIRED_VALUE, &three, sizeof three, 0, NULL); hr = WsRemoveCustomHeader(m, &s, &none, NULL); break;
+            case ADDRESS: hr = WsAddressMessage(m, &ep, NULL); break;
+            case HOST: hr = WsCreateServiceHost((const service_endpoint **)ses, 1, NULL, 0, &host, NULL); if (host) WsFreeServiceHost(host); break;
+            }
+            if (hr == E_INVALIDARG) refused++; else if (SUCCEEDED(hr) || hr == INVALID_FORMAT) good++; else others++;
+        }
+        g_stop = 1;
+        CHECK(is_over(t, 3000) && good && !others, "%s: %ld times good, %ld refused, %ld other results", g_row, good, refused, others);
+        WsFreeMessage(m);
+        WsFreeReader(r);
+        WsFreeWriter(out);
+        WsFreeHeap(h);
+        WsFreeHeap(stays);
+    }
+}
+
 /* ==== a read callback changes the description of the union it is read for (not recorded) ==== */
 typedef struct { int which, value; } item;
 typedef struct { ULONG count; item *items; } list;
-typedef HRESULT (CALLBACK *read_type)(WS_XML_READER *, WS_TYPE_MAPPING, const void *, WS_HEAP *, void *, ULONG, WS_ERROR *);
 static WS_UNION_DESCRIPTION *g_union;
 static int g_change;
 static HRESULT CALLBACK read_int(WS_XML_READER *r, WS_TYPE_MAPPING mapping, const void *data, WS_HEAP *h, void *value, ULONG size, WS_ERROR *e)
@@ -486,11 +874,25 @@ static void descriptions(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } t[] = { { "rows", rows }, { "limits", limits }, { "threads", threads }, { "calls", calls }, { "descriptions", descriptions } };
+    static const struct { const char *name; void (*run)(void); } t[] = { { "rows", rows }, { "limits", limits }, { "threads", threads }, { "calls", calls }, { "http", http }, { "changes", changes }, { "descriptions", descriptions } };
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    for (int i = 0; i < 5; i++) if (argc < 2 || !strcmp(argv[1], t[i].name)) t[i].run();
-    if (!g_fail) printf("test_ws_rows_1440: all OK\n");
+    if (argc > 2) g_only = atoi(argv[2]);
+    for (int i = 0; i < 7; i++) if (argc > 1 && !strcmp(argv[1], t[i].name)) t[i].run();
+    PROCESS_INFORMATION pi[7];
+    for (int i = 0; i < 7 && argc < 2; i++) {
+        STARTUPINFOA si = { .cb = sizeof si };
+        char cmd[MAX_PATH + 20];
+        snprintf(cmd, sizeof cmd, "\"%s\" %s", argv[0], t[i].name);
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi[i]), "%s: CreateProcess %lu", t[i].name, GetLastError());
+    }
+    for (int i = 0; i < 7 && argc < 2; i++) {
+        DWORD rc = 0xDEAD, w = WaitForSingleObject(pi[i].hProcess, 30000);
+        GetExitCodeProcess(pi[i].hProcess, &rc);
+        CHECK(w == WAIT_OBJECT_0 && rc == 0, "%s: %lx, exit code %lx", t[i].name, w, rc);
+        if (w == WAIT_TIMEOUT) TerminateProcess(pi[i].hProcess, 1);
+    }
+    if (!g_fail && argc < 2) printf("test_ws_rows_1440: all OK\n");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (a hanging thread must not hold up the end) */
     return 1;
