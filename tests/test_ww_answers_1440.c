@@ -79,6 +79,19 @@ static void test_dr(void)
     page[0] = 1;
     CHECKX(seen.Dr0, a); CHECKX(seen.Dr1, b); CHECKX(seen.Dr6, 0xFFFF0FF0); CHECKX(seen.Dr7, armed | ran);
     CHECKX(seen.ContextFlags & 0x3F, X64 ? 0x1F : 0x3F);
+#ifdef _WIN64
+    cur = "CopyContext";   /* DebugControl (4A8h) stays, the four fields behind it come along (p28_sweep278 q1440.copy.*) */
+    static const char *const cc_dll[] = { "kernel32.dll", "kernelbase.dll", "ntdll.dll" }, *const cc_fn[] = { "CopyContext", "CopyContext", "RtlCopyContext" };
+    for (int i = 0; i < 3; i++) {
+        LONG (WINAPI *copy)(CONTEXT *, DWORD, const CONTEXT *) = (void *)GetProcAddress(GetModuleHandleA(cc_dll[i]), cc_fn[i]);
+        CONTEXT from, to;
+        memset(&from, 0x11, sizeof from); memset(&to, 0x22, sizeof to);
+        from.ContextFlags = to.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        CHECKX(copy(&to, CONTEXT_DEBUG_REGISTERS, &from), i < 2);
+        CHECKX(to.Dr0, from.Dr0); CHECKX(to.Dr7, from.Dr7); CHECKX(to.DebugControl, 0x2222222222222222ull);
+        CHECKX(to.LastBranchToRip, from.LastBranchToRip); CHECKX(to.LastExceptionFromRip, from.LastExceptionFromRip);
+    }
+#endif
     cur = "RaiseException, armed";   /* x64: 10004F, no debug registers; x86: 1007F with them (40h: XSTATE) */
     memset(&seen, 0xCC, sizeof seen);
     RaiseException(0xE0001440, 0, 0, NULL);
