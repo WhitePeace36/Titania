@@ -18,12 +18,12 @@
 alignas(64) static uint32_t g_gdi_mu = 0;   /* 0=unlocked, 1=locked uncontended, 2=locked contended */
 alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers, 2: and readers sleep on it */
 static uint32_t g_gdi_late = 0;   /* threads that slept for the lock and found it taken again: new gdi_lock() calls let them go first */
+static uint32_t g_gdi_stripe_next = 0;   /* in the cache line every gdi_lock() has anyway */
 struct alignas(64) gdi_reader_stripe {
     uint32_t in_use;   /* readers inside, and stripe_waited */
     int32_t  live_delta;
 };
 static gdi_reader_stripe g_gdi_stripes[64];
-static uint32_t g_gdi_stripe_next = 0;
 static thread_local int g_gdi_my_stripe = -1;
 static thread_local int gdi_lock_depth = 0;
 
@@ -135,9 +135,10 @@ void gdi_lock(void)
     uint32_t z = 0;
     if (__builtin_expect(!__atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
         gdi_lock_slow();
-    /* Dekker: publish g_gdi_excl=1 with SEQ_CST, then drain all 64 reader stripes. */
+    /* Dekker: publish g_gdi_excl=1 with SEQ_CST, then drain the reader stripes that were ever handed out. A thread that takes its
+     * stripe number after this load of the count sees g_gdi_excl and leaves. */
     __atomic_exchange_n(&g_gdi_excl, 1u, __ATOMIC_SEQ_CST);
-    for (uint32_t k = 0; k < 64u; k++) {
+    for (uint32_t k = 0, used = std::min(__atomic_load_n(&g_gdi_stripe_next, __ATOMIC_SEQ_CST), 64u); k < used; k++) {
         if (__builtin_expect(__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u, 0))
             gdi_wait_stripe_idle(k);
     }
@@ -190,7 +191,9 @@ int tt_gdi::gdi_shared_try_enter(void)
     if (__builtin_expect(gdi_lock_depth > 0, 0)) return -1;
     int s = g_gdi_my_stripe;
     if (__builtin_expect(s < 0, 0)) {
-        s = (int)(__atomic_fetch_add(&g_gdi_stripe_next, 1u, __ATOMIC_RELAXED) & 63u);
+        /* never back to 0 after 2^32 threads: gdi_lock() takes it for the number of stripes in use */
+        s = (int)(__atomic_fetch_add(&g_gdi_stripe_next, 1u, __ATOMIC_SEQ_CST) & 63u);
+        if (__atomic_load_n(&g_gdi_stripe_next, __ATOMIC_RELAXED) >= 1u << 31) __atomic_store_n(&g_gdi_stripe_next, 64u, __ATOMIC_SEQ_CST);
         g_gdi_my_stripe = s;
     }
     uint32_t spins = 0;
