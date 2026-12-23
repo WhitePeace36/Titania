@@ -55,7 +55,7 @@ Generated on Titania 07ed9e485 against Windows' export lists (Wine's spec files,
 
 ## Updating
 
-`gen/missing/update.sh` fetches the references once (a sparse Wine checkout at the pinned commit and the file list of MicrosoftDocs/sdk-api) into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; items now found implemented move to DONE.md with ✅. `--prune` drops them.
+`gen/missing/update.sh` fetches the references once (a sparse Wine checkout at the pinned commit and the file list of MicrosoftDocs/sdk-api) into ~/.cache/titania-missing, measures the tree and rewrites these files. Ticks are kept; call it with `--prune`: items now found implemented are removed (git has them).
 
 ## Limits
 

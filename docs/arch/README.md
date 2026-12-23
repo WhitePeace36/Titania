@@ -27,7 +27,7 @@ The other files in `docs/`:
 [BENCHMARKS.md](../BENCHMARKS.md) (measurements and what was learned), [CONFORMANCE.md](../CONFORMANCE.md) (Wine's tests, comparison with
 Windows 11; `conformance/` has the untested exports of each DLL), [missing/](../missing/README.md) (every missing export and class,
 generated), [IMPORT_GAPS.md](../IMPORT_GAPS.md) (what real programs import), [COMPAT.md](../COMPAT.md) (runs of real programs, WebView2),
-[STEAM.md](../STEAM.md) (Titania as a Steam compatibility tool, Lutris), [ANTICHEAT.md](../ANTICHEAT.md) (the vendors' own Proton
+[OPTIONS.md](../OPTIONS.md) (command line and environment variables), [STEAM.md](../STEAM.md) (Titania as a Steam compatibility tool, Lutris), [ANTICHEAT.md](../ANTICHEAT.md) (the vendors' own Proton
 modules), [KERNEL_BOUNDARY.md](../KERNEL_BOUNDARY.md) (why drivers cannot run, and what replaces them).
 
 ## Goals and non-goals
