@@ -253,8 +253,8 @@ static void test_registered_class_objects(void)
     CHECK_HR(CoRegisterClassObject(&CLSID_Mine, NULL, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), E_INVALIDARG);
     CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
     CHECK(cookie != 0 && my_refs == base + 1);              /* the table holds a reference */
-    CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &c2), CO_E_OBJISREG);
-    CHECK(c2 == 0);
+    CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &c2), S_OK);
+    CHECK(c2 != 0 && c2 != cookie && my_refs == base + 2);   /* the same class twice: two registrations (Windows 11, comrt:256/257) */
     CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), S_OK);
     CHECK(cf == &my_factory);
     if (cf) IClassFactory_Release(cf);
@@ -272,16 +272,27 @@ static void test_registered_class_objects(void)
     CHECK(other_revoke == S_OK);
 
     CHECK_HR(CoRevokeClassObject(cookie), S_OK);
-    CHECK(my_refs == base);
-    CHECK_HR(CoRevokeClassObject(cookie), S_OK); /* Win10 26100: revoking unknown/already-revoked cookie returns S_OK */
-    CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), REGDB_E_CLASSNOTREG);
+    CHECK(my_refs == base + 1);                             /* the second one is still there (Windows 11, comrt:275) */
+    CHECK_HR(CoRevokeClassObject(cookie), S_OK); /* Win10 26100: revoking an already-revoked cookie returns S_OK */
+    CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), S_OK);   /* comrt:277 */
+    CHECK(cf == &my_factory);
+    if (cf) IClassFactory_Release(cf);
 
     /* suspended until CoResumeClassObjects */
     CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED, &cookie), S_OK);
     CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), REGDB_E_CLASSNOTREG);
+    /* it resumes classes registered for other processes only (Windows 11, comrt:282/283) */
+    CHECK_HR(CoResumeClassObjects(), 0x800706c6);
+    CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), REGDB_E_CLASSNOTREG);
+    CHECK(cf == NULL);
+    DWORD c3 = 0;
+    CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE | REGCLS_SUSPENDED, &c3), S_OK);
+    CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), REGDB_E_CLASSNOTREG);
     CHECK_HR(CoResumeClassObjects(), S_OK);
     CHECK_HR(CoGetClassObject(&CLSID_Mine, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf), S_OK);
+    CHECK(cf == &my_factory);
     if (cf) IClassFactory_Release(cf);
+    CHECK_HR(CoRevokeClassObject(c3), S_OK);
 
     /* a registration dies with its apartment */
     CoUninitialize();
@@ -369,7 +380,9 @@ static void test_bind_ctx(void)
 static void test_rot(void)
 {
     IRunningObjectTable *rot = (IRunningObjectTable *)1;
-    CHECK_HR(GetRunningObjectTable(1, &rot), E_UNEXPECTED);
+    CHECK_HR(GetRunningObjectTable(1, &rot), S_OK);         /* Windows 11, comrt:372 */
+    CHECK(rot != NULL && rot != (IRunningObjectTable *)1);
+    if (rot && rot != (IRunningObjectTable *)1) IRunningObjectTable_Release(rot);
     CHECK_HR(GetRunningObjectTable(0, &rot), S_OK);
     if (!rot || rot == (IRunningObjectTable *)1) return;
     name_moniker m1, m1b, m2;
@@ -859,7 +872,7 @@ static void test_lockbytes(void)
     STATSTG st;
     CHECK_HR(ILockBytes_Stat(lb, &st, STATFLAG_NONAME), S_OK);
     CHECK(st.type == STGTY_LOCKBYTES && st.cbSize.QuadPart == 0 && st.pwcsName == NULL);
-    CHECK_HR(ILockBytes_Stat(lb, NULL, 0), STG_E_INVALIDPOINTER);
+    CHECK_HR(ILockBytes_Stat(lb, NULL, 0), E_INVALIDARG);                           /* Windows 11, comrt:862 */
     CHECK_HR(GetHGlobalFromILockBytes(lb, &hg), S_OK);
     CHECK(hg != NULL && GlobalSize(hg) == 0);
     CHECK_HR(GetHGlobalFromILockBytes(lb, NULL), E_INVALIDARG);
@@ -885,7 +898,7 @@ static void test_lockbytes(void)
     CHECK_HR(ILockBytes_ReadAt(lb, off, buf, 4, &n), S_OK);
     CHECK(n == 0);
     off.QuadPart = 0;
-    CHECK_HR(ILockBytes_ReadAt(lb, off, NULL, 4, &n), STG_E_INVALIDPOINTER);
+    CHECK_HR(ILockBytes_ReadAt(lb, off, NULL, 4, &n), E_INVALIDARG);                /* Windows 11, comrt:888 */
     /* SetSize */
     ULARGE_INTEGER sz; sz.QuadPart = 4;
     CHECK_HR(ILockBytes_SetSize(lb, sz), S_OK);
@@ -1602,7 +1615,7 @@ static void test_msg_filter_and_foreground(void)
     CHECK_HR(CoAllowSetForegroundWindow(NULL, NULL), E_INVALIDARG);
     CHECK_HR(CoAllowSetForegroundWindow(&mf1.iface, (void *)(ULONG_PTR)1), E_INVALIDARG);
     CHECK(mf1.refs == 1);
-    CHECK_HR(CoAllowSetForegroundWindow(&mf1.iface, NULL), S_OK);
+    CHECK_HR(CoAllowSetForegroundWindow(&mf1.iface, NULL), E_NOINTERFACE);   /* no IForegroundTransfer (Windows 11, comrt:1605) */
     CHECK(mf1.refs == 1);
 
     test_fg_transfer ft = { &ft_vt, 1, 0, (void *)(ULONG_PTR)0x1234, S_OK };

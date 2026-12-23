@@ -154,8 +154,8 @@ static void test_com(void)
 {
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
 
-    /* 1. CoRevokeClassObject with bogus cookie -> S_OK */
-    CHECK(CoRevokeClassObject(0x7FFFFFFFu) == S_OK);
+    /* 1. CoRevokeClassObject with a cookie never given out (Windows 11, wave_853:158) */
+    CHECK(CoRevokeClassObject(0x7FFFFFFFu) == CO_E_OBJNOTREG);
 
     /* 2. REGCLS_SINGLEUSE auto-revokes after 1st activation */
     static DummyObj d = { g_dummy_vtbl, 1 };

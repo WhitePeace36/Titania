@@ -837,7 +837,7 @@ void tt_com_imm_enter(void)
     imm_apt |= IMM_ENTERED;
     if (tt_CoInitializeEx(nullptr, 2) >= 0) imm_apt |= IMM_CREATED;
 }
-static WINAPI LONG tt_CoInitialize(void *) { return tt_CoInitializeEx(nullptr, 2); }   /* reserved: an IMalloc once, ignored like OleInitialize */
+static WINAPI LONG tt_CoInitialize(void *reserved) { return tt_CoInitializeEx(reserved, 2); }   /* non-NULL: E_INVALIDARG */
 void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
 /* the calling thread's apartment for class registrations: its STA (the thread id), the MTA (0, also
  * implicitly while any thread keeps the MTA alive) or none (-1) */
@@ -1109,7 +1109,7 @@ static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
     if (!index) return E_INVALIDARG;
-    /* argument errors clear *index; a timeout leaves it as it was (Win8+, Wine's compobj.c expects XP's 0) */
+    /* argument errors clear *index; a timeout gives WAIT_TIMEOUT in the MTA and leaves it as it was in an STA */
     if (!hs) { *index = 0; return E_INVALIDARG; }
     if (!n) { *index = 0; return (LONG)0x80010120; }   /* RPC_E_NO_SYNC */
     auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
@@ -1120,7 +1120,7 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     auto gqs = TT_BUILTIN_FN("user32", GetQueueStatus, DWORD, UINT);
     bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
-    bool pump = (apt == APT_STA || apt == APT_MAINSTA) && mwfmo && peek && n < 64;
+    bool sta = apt == APT_STA || apt == APT_MAINSTA, pump = sta && mwfmo && peek && n < 64;
     DWORD r;
     if (!pump) r = wfmo(n, hs, all, ms, alertable);
     else {
@@ -1207,7 +1207,7 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
             }
         }
     }
-    if (r == WAIT_TIMEOUT) return (LONG)0x80010115;          /* RPC_S_CALLPENDING */
+    if (r == WAIT_TIMEOUT) { if (!sta) *index = WAIT_TIMEOUT; return (LONG)0x80010115; }   /* RPC_S_CALLPENDING */
     if (r == WAIT_IO_COMPLETION) { *index = WAIT_IO_COMPLETION; return S_OK; }
     if (r == WAIT_FAILED) { DWORD e = tt_get_last_error(); return e ? (LONG)(0x80070000u | (e & 0xFFFF)) : E_FAIL; }   /* HRESULT_FROM_WIN32 */
     if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n) { *index = r; return S_OK; }   /* the wait value tells the caller it was abandoned */

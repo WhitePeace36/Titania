@@ -151,9 +151,9 @@ static void test_ole32(void *unmapped)
         MQI_T mqi = { &iid_unk, NULL, 0 };
         CHK(pCCFA(&clsid_dummy, NULL, 0x80000000u /* CLSCTX_PS_DLL */, NULL, 1, &mqi) == (HRESULT)0x800401F0,
             "CoCreateInstanceFromApp CLSCTX_PS_DLL");
-        CHK(pCCFA(&clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == (HRESULT)0x80070057,
+        CHK(pCCFA(&clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == (HRESULT)0x800401F0,   /* Windows 11, wave_875:154/156 */
             "CoCreateInstanceFromApp bad ctx");
-        CHK(pCCFA(&clsid_dummy, NULL, 1, NULL, 0x40000001u, &mqi) == (HRESULT)0x80070057,
+        CHK(pCCFA(&clsid_dummy, NULL, 1, NULL, 0x40000001u, &mqi) == (HRESULT)0x800401F0,
             "CoCreateInstanceFromApp count overflow");
     }
 

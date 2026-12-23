@@ -2341,12 +2341,11 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
         ft->Release();
         return hr;
     }
-    tt::IUnknown *u = nullptr;
-    hr = unk->QueryInterface(IID_IUnknown_s, (void **)&u);
-    if (hr >= 0 && u) {
-        u->Release();
-        return 0;
-    }
+    /* a proxy has IForegroundTransfer on Windows; Titania's (the only objects with IClientSecurity) have not, and
+     * their server needs no permission */
+    static const GUID IID_IClientSecurity_ = { 0x0000013D, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    tt::IUnknown *proxy = nullptr;
+    if (unk->QueryInterface(IID_IClientSecurity_, (void **)&proxy) >= 0 && proxy) { proxy->Release(); return 0; }
     return hr < 0 ? hr : E_INVALIDARG_;
 }
 /* RoGetAgileReference: wraps an interface pointer for cross-apartment resolution via real COM marshaling. */
