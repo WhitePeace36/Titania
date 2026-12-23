@@ -9584,3 +9584,13 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+src/comdlg.cpp                 ^(test_small_objects_1440|filedlg)\b
+src/util/host_name.h           ^test_small_objects_1440\b
+src/propsys.cpp                ^test_small_objects_1440\b
+src/p2_web_mshtml_classes.cpp  ^test_small_objects_1440\b
+src/httpapi.cpp                ^(test_small_objects_1440|httpapi)\b
+src/oleaut32_hash.cpp          ^(test_small_objects_1440|typelib)\b
+src/prefix_tools.cpp           ^(test_small_objects_1440|test_p7p_packaging_prefix_1440)\b
+tests/syncfail.c               ^test_small_objects_1440\b
+tests/fake_portal.py           ^test_small_objects_1440\b
+tests/test_small_objects_1440.c ^test_small_objects_1440\b
