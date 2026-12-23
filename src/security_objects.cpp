@@ -3,6 +3,7 @@
 #include "console_session.h"
 #include "util/base64.h"
 #include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include <fcntl.h>
 #include <limits.h>
 
@@ -223,7 +224,12 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
 static pthread_mutex_t objsd_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BYTE> self_proc_sd;
 struct thr_sd_entry { uint64_t serial; std::vector<BYTE> sd; };
-static std::vector<thr_sd_entry> self_thr_sds;
+static std::vector<thr_sd_entry> self_thr_sds;   /* until the thread and its handles are gone (bug: the 1025th pushed out a living thread's) */
+void tt_thread_sd_erase(uint64_t serial)
+{
+    tt::ScopedLock l(objsd_lock);
+    for (auto &e : self_thr_sds) if (e.serial == serial) { std::swap(e, self_thr_sds.back()); self_thr_sds.pop_back(); return; }
+}
 
 static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
 {
@@ -276,14 +282,10 @@ static const GENERIC_MAPPING_ *pseudo_mapping(HANDLE h, const tt_object *o)
     if (h == (HANDLE)(LONG_PTR)-2) return &thread;
     return kobj_mapping(o);
 }
-/* Shared-page SD slot: bytes [2048..4096) of shobj's 4096-byte page hold [uint32_t len, uint8_t sd[<=2044]]
- * (tt_shared_page uses bytes [0..64), identical layout on x86-64 and i386). */
-static constexpr size_t SHOBJ_SD_OFF_ = 2048, SHOBJ_SD_MAX_ = 2044, XATTR_SD_MAX_ = 16384;
-static constexpr const char *MAP_SD_XATTR_ = "user.titania.sd";
+/* a pagefile section's file, whose extended attribute keeps the descriptor; -1: no pagefile section, or one with a record */
 static int mapping_sd_xattr_fd(const tt_object *o)
 {
-    if (!o || o->type != TT_OBJ_MAPPING) return -1;
-    if (o->u.mapping.held) return o->u.mapping.hold;
+    if (o->type != TT_OBJ_MAPPING || o->u.mapping.held) return -1;
     /* Named/anonymous pagefile sections (shobj s.<name> or memfd) never alias a user file;
      * user-file-backed (SEC_FILE) and SEC_IMAGE sections never touch xattrs on the backing file. */
     return !(o->u.mapping.prot & (0x800000u /* SEC_FILE */ | 0x1000000u /* SEC_IMAGE */)) ? o->u.mapping.fd : -1;
@@ -322,26 +324,18 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
         } else if (o->u.custom.kind == 0x504E53 /* PNS_KIND */) {
             extern bool tt_pns_get_sd(const tt_object *o, std::vector<BYTE> *out);
             if (tt_pns_get_sd(o, &st)) return st;
+        } else if (o->u.custom.kind == 'J') {
+            extern bool tt_job_get_sd(const tt_object *o, std::vector<BYTE> *out);
+            if (tt_job_get_sd(o, &st)) return st;
         }
     }
-    if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0) {
-        std::vector<BYTE> buf(XATTR_SD_MAX_);
-        ssize_t r = fgetxattr(sfd, MAP_SD_XATTR_, buf.data(), buf.size());
-        if (r >= 20 && (size_t)r <= XATTR_SD_MAX_) {
-            buf.resize((size_t)r);
-            return buf;
-        }
-    }
+    if (o->type == TT_OBJ_MAPPING && o->u.mapping.held && tt_sd_tail_get(o->u.mapping.hold, TT_SD_TAIL_OFF, &st)) return st;
+    if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0 && tt_sd_xattr_get(sfd, &st)) return st;
     tt_obj_lock(o);
-    if (o->sh && o->sh->p) {
-        BYTE *slot = (BYTE *)o->sh->p + SHOBJ_SD_OFF_;
-        uint32_t n = __atomic_load_n((uint32_t *)slot, __ATOMIC_ACQUIRE);
-        if (n >= 20 && n <= SHOBJ_SD_MAX_) {
-            tt_shobj_lock(o);
-            n = __atomic_load_n((uint32_t *)slot, __ATOMIC_ACQUIRE);
-            if (n >= 20 && n <= SHOBJ_SD_MAX_) st.assign(slot + 4, slot + 4 + n);
-            tt_shobj_unlock(o);
-        }
+    if (o->sh && o->sh->p && __atomic_load_n((uint32_t *)((BYTE *)o->sh->p + TT_SHOBJ_SD_OFF), __ATOMIC_ACQUIRE)) {
+        tt_shobj_lock(o);
+        tt_shobj_sd_get(o->sh->fd, o->sh->p, &st);
+        tt_shobj_unlock(o);
     }
     tt_obj_unlock(o);
     if (!st.empty()) return st;
@@ -366,88 +360,93 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
     }
     return finish_sd(v, what, label, sacl_autoinh);
 }
-/* replaces o->sd with b (self-relative), and mirrors into shobj's shared page when shared */
-static void kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullptr)
+void tt_object_sd_free(void *sd) { if (sd != &TT_SD_NOBODY) free(sd); }
+static void local_sd(tt_object *o, const void *n)   /* n: malloc'd, or NULL: there was no memory for it */
+{
+    if (!n) n = &TT_SD_NOBODY;
+    void *old;
+    { tt::ScopedLock l(objsd_lock); old = o->sd; o->sd = const_cast<void *>(n); }
+    tt_object_sd_free(old);
+}
+static void *length_and_sd(const BYTE *sd, size_t len)   /* NULL: no memory. Test hook (TITANIA_TEST_HOOKS=1): TT_TEST_SD_NO_MEMORY=1 */
+{
+    static const bool none = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_SD_NO_MEMORY"); return h && h[0] == '1' && n && n[0] == '1'; }();
+    BYTE *n = none ? nullptr : (BYTE *)malloc(4 + len);
+    DWORD sz = (DWORD)len;
+    if (n) { memcpy(n, &sz, 4); memcpy(n + 4, sd, len); }
+    return n;
+}
+/* replaces the object's descriptor with b (self-relative), first where other processes read it. 0, or the error:
+ * then it is what it was (bug: one that did not fit was left out, the object without one, open to everybody) */
+static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullptr)
 {
     if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) {
         tt::ScopedLock l(objsd_lock);
         self_proc_sd = std::move(b);
-        return;
+        return 0;
     }
     if (uint64_t ts = self_thread_serial(o, pseudo_h)) {
         tt::ScopedLock l(objsd_lock);
-        for (auto &e : self_thr_sds) if (e.serial == ts) { e.sd = std::move(b); return; }
-        if (self_thr_sds.size() >= 1024) self_thr_sds.erase(self_thr_sds.begin());
+        for (auto &e : self_thr_sds) if (e.serial == ts) { e.sd = std::move(b); return 0; }
         self_thr_sds.push_back({ ts, std::move(b) });
-        return;
+        return 0;
     }
-    if (!o) return;
+    if (!o) return 0;
+    void *n = length_and_sd(b.data(), b.size());
+    if (!n) return ERROR_NOT_ENOUGH_MEMORY;
+    bool kept = true;
     if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
-        extern void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
-        tt_pipe_set_sd(o, b);
+        extern bool tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+        kept = tt_pipe_set_sd(o, b);
     }
     if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
             extern void tt_ntobj_set_sd(tt_object *o, const std::vector<BYTE> &sd);
             tt_ntobj_set_sd(o, b);
         } else if (o->u.custom.kind == 0x504E53 /* PNS_KIND */) {
-            extern void tt_pns_set_sd(tt_object *o, const std::vector<BYTE> &sd);
-            tt_pns_set_sd(o, b);
+            extern bool tt_pns_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+            kept = tt_pns_set_sd(o, b);
+        } else if (o->u.custom.kind == 'J') {
+            extern bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+            kept = tt_job_set_sd(o, b);
         }
     }
-    if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0) {
-        if (b.size() < 20 || b.size() > XATTR_SD_MAX_ || fsetxattr(sfd, MAP_SD_XATTR_, b.data(), b.size(), 0) != 0)
-            fremovexattr(sfd, MAP_SD_XATTR_);
+    if (o->type == TT_OBJ_MAPPING && o->u.mapping.held) kept = tt_sd_tail_put(o->u.mapping.hold, TT_SD_TAIL_OFF, b);
+    else if (int sfd = mapping_sd_xattr_fd(o); sfd >= 0 && !tt_sd_xattr_put(sfd, b)) {
+        if (o->name) kept = false;
+        else fremovexattr(sfd, TT_SD_XATTR);   /* nobody opens it by name: tt_object::sd, which goes along with each duplicate */
     }
-    BYTE *n = (BYTE *)malloc(4 + b.size());   /* the length, then the descriptor */
-    if (!n) return;
-    DWORD sz = (DWORD)b.size(); memcpy(n, &sz, 4); memcpy(n + 4, b.data(), b.size());
-    void *old_sd = nullptr;
     tt_obj_lock(o);
-    if (o->sh && o->sh->p) {
-        BYTE *slot = (BYTE *)o->sh->p + SHOBJ_SD_OFF_;
+    if (kept && o->sh && o->sh->p) {
         tt_shobj_lock(o);
-        if (b.size() <= SHOBJ_SD_MAX_) {
-            memcpy(slot + 4, b.data(), b.size());
-            __atomic_store_n((uint32_t *)slot, (uint32_t)b.size(), __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n((uint32_t *)slot, 0u, __ATOMIC_RELEASE);
-        }
+        kept = tt_shobj_sd_put(o->sh->fd, o->sh->p, b);
         tt_shobj_unlock(o);
     }
-    {
-        tt::ScopedLock l(objsd_lock);
-        old_sd = o->sd;
-        o->sd = n;
-    }
+    if (kept) local_sd(o, n);
     tt_obj_unlock(o);
-    free(old_sd);
+    if (!kept) free(n);
+    return kept ? 0 : 1450 /* ERROR_NO_SYSTEM_RESOURCES */;
 }
 /* Mirror o->sd into a newly promoted shared page (called under tt_obj_lock(o) before o->sh is published). */
-void tt_object_sd_mirror_to_page(tt_object *o, void *page)
+bool tt_object_sd_mirror_to_page(tt_object *o, int fd, void *page)
 {
-    if (!o || !page) return;
     tt::ScopedLock l(objsd_lock);
-    if (!o->sd) return;
-    DWORD n = 0;
+    if (!o->sd) return true;
+    DWORD n;
     memcpy(&n, o->sd, 4);
-    if (n >= 20 && n <= SHOBJ_SD_MAX_) {
-        BYTE *slot = (BYTE *)page + SHOBJ_SD_OFF_;
-        memcpy(slot + 4, (BYTE *)o->sd + 4, n);
-        __atomic_store_n((uint32_t *)slot, (uint32_t)n, __ATOMIC_RELEASE);
-    }
+    return tt_shobj_sd_put(fd, page, std::vector<BYTE>((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n));
 }
 bool tt_object_sd_get_raw(tt_object *o, std::vector<BYTE> *out)
 {
     if (!o || !out) return false;
     *out = kobj_read_sd(o);
-    return out->size() >= 20 && out->size() <= XATTR_SD_MAX_;
+    return out->size() >= 20;
 }
 void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len)
 {
-    if (!o || !data || len < 20 || len > XATTR_SD_MAX_) return;
+    if (!o || !data) return;
     sd_view v;
-    if (!view_sd((const SD_ *)data, len, v)) return;
+    if (len < 20 || len > TT_SD_MAX || !view_sd((const SD_ *)data, len, v)) { data = TT_SD_NOBODY.sd; len = TT_SD_NOBODY.n; }
     if (o->type == TT_OBJ_PROCESS && tt_process_is_self(o)) {
         tt::ScopedLock l(objsd_lock);
         self_proc_sd.assign(data, data + len);
@@ -456,26 +455,15 @@ void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len)
     if (uint64_t ts = self_thread_serial(o, nullptr)) {
         tt::ScopedLock l(objsd_lock);
         for (auto &e : self_thr_sds) if (e.serial == ts) { e.sd.assign(data, data + len); return; }
-        if (self_thr_sds.size() >= 1024) self_thr_sds.erase(self_thr_sds.begin());
         self_thr_sds.push_back({ ts, std::vector<BYTE>(data, data + len) });
         return;
     }
-    BYTE *n = (BYTE *)malloc(4 + len);
-    if (!n) return;
-    DWORD sz = (DWORD)len;
-    memcpy(n, &sz, 4);
-    memcpy(n + 4, data, len);
-    void *old_sd = nullptr;
-    {
-        tt::ScopedLock l(objsd_lock);
-        old_sd = o->sd;
-        o->sd = n;
-    }
-    free(old_sd);
+    local_sd(o, length_and_sd(data, len));
 }
 /* Serialize/restore a kernel object's self-relative SD across CreateProcess inheritance and hbroker
- * DuplicateHandle. <= 750 B encodes inline as base64 (fits hb_msg::path[1024]); > 750 B (up to 16 KiB)
- * spills to a mode-0600 file in tt_rt_dir() referenced on the wire as "@sd:<basename>" and unlinked on import. */
+ * DuplicateHandle. Inline as base64 when that fits `room` (hb_msg::path[1024]); a longer one spills to a mode-0600
+ * file in tt_rt_dir() referenced on the wire as "@sd:<basename>" and unlinked on import. One that cannot be sent or
+ * read back ("@sd:" alone) is one that refuses everybody at the receiver, never none. */
 static bool sd_spill_path(const char *tag, char out[PATH_MAX])
 {
     if (!tag || strncmp(tag, "@sd:", 4) != 0) return false;
@@ -493,38 +481,40 @@ static bool sd_spill_path(const char *tag, char out[PATH_MAX])
     int n = snprintf(out, PATH_MAX, "%s/%s", dir, bn);
     return n > 0 && (size_t)n < PATH_MAX;
 }
-bool tt_object_sd_export(tt_object *o, std::string *out)
+bool tt_object_sd_export(tt_object *o, std::string *out, size_t room)
 {
     if (!o || !out) return false;
     std::vector<BYTE> st = kobj_read_sd(o);
-    if (st.size() < 20 || st.size() > XATTR_SD_MAX_) return false;
-    if (st.size() <= 750) {
+    if (st.size() < 20) return false;
+    if ((st.size() + 2) / 3 * 4 <= room) {
         *out = tt_base64_encode(st.data(), st.size());
         return !out->empty();
     }
+    *out = "@sd:";
     extern const char *tt_rt_dir(void);
     const char *dir = tt_rt_dir();
-    if (!dir || !*dir) return false;
+    if (!dir || !*dir) return true;
     static uint32_t sd_seq;
     char bn[64], p[PATH_MAX];
     snprintf(bn, sizeof bn, "sd-%u-%u", (unsigned)getpid(), __atomic_add_fetch(&sd_seq, 1u, __ATOMIC_RELAXED));
     int n = snprintf(p, sizeof p, "%s/%s", dir, bn);
-    if (n <= 0 || (size_t)n >= sizeof p) return false;
+    if (n <= 0 || (size_t)n >= sizeof p) return true;
     int fd = open(p, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) return true;
     size_t off = 0;
     while (off < st.size()) {
         ssize_t w = write(fd, st.data() + off, st.size() - off);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
-            close(fd); unlink(p); return false;
+            close(fd); unlink(p); return true;
         }
         off += (size_t)w;
     }
     close(fd);
-    *out = std::string("@sd:") + bn;
+    *out += bn;
     return true;
 }
+bool tt_object_sd_export(tt_object *o, std::string *out) { return tt_object_sd_export(o, out, 1000); }
 void tt_object_sd_discard(const char *s)
 {
     if (!s || !*s) return;
@@ -543,13 +533,11 @@ void tt_object_sd_import(tt_object *o, const char *b64)
     std::vector<uint8_t> raw;
     if (!strncmp(b64, "@sd:", 4)) {
         char p[PATH_MAX];
-        if (!sd_spill_path(b64, p)) return;
-        int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return;
+        int fd = sd_spill_path(b64, p) ? open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
         struct stat st;
-        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
+        if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid()) {
             unlink(p);
-            if (st.st_size >= 20 && (size_t)st.st_size <= XATTR_SD_MAX_) {
+            if (st.st_size >= 20 && (size_t)st.st_size <= TT_SD_MAX) {
                 raw.resize((size_t)st.st_size);
                 size_t off = 0;
                 while (off < raw.size()) {
@@ -560,11 +548,9 @@ void tt_object_sd_import(tt_object *o, const char *b64)
                 }
             }
         }
-        close(fd);
-        if (raw.size() < 20) return;
-    } else {
-        if (!tt_base64_decode(b64, strlen(b64), raw, TT_B64_STRICT) || raw.size() < 20) return;
-    }
+        if (fd >= 0) close(fd);
+    } else if (!tt_base64_decode(b64, strlen(b64), raw, TT_B64_STRICT)) raw.clear();
+    raw.reserve(1);   /* (a pointer also when it is empty: it then refuses everybody) */
     tt_object_sd_set_raw(o, raw.data(), raw.size());
 }
 static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h = nullptr, bool check_priv = false)
@@ -587,8 +573,7 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
         if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
         v.part[2] = lab.data(); v.ctrl |= 0x10;
     }
-    kobj_put(o, build_sd(v, 0xF), pseudo_h);
-    return 0;
+    return kobj_put(o, build_sd(v, 0xF), pseudo_h);
 }
 /* ---- creation: the SECURITY_ATTRIBUTES of CreateFile, CreateDirectory, CreateEvent & co */
 struct SA_ { DWORD nLength; SD_ *sd; BOOL inherit; };
@@ -714,12 +699,12 @@ void tt_object_created(tt_object *o, const void *sa)
 {
     if (!o || !sa_sd(sa)) return;
     std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping(o));
-    if (!b.empty()) kobj_put(o, std::move(b));
+    if (!b.empty() && kobj_put(o, std::move(b))) local_sd(o, NULL);
 }
 /* Adopt initial CreateProcess lpProcessAttributes / lpThreadAttributes SDs on child startup. */
 void tt_self_proc_sd_adopt(const BYTE *data, size_t len)
 {
-    if (!data || len < 20 || len > XATTR_SD_MAX_) return;
+    if (!data || len < 20 || len > TT_SD_MAX) return;
     sd_view v;
     if (!view_sd((const SD_ *)data, len, v)) return;
     tt::ScopedLock l(objsd_lock);
@@ -727,12 +712,11 @@ void tt_self_proc_sd_adopt(const BYTE *data, size_t len)
 }
 void tt_self_thr_sd_adopt(uint64_t serial, const BYTE *data, size_t len)
 {
-    if (!serial || !data || len < 20 || len > XATTR_SD_MAX_) return;
+    if (!serial || !data || len < 20 || len > TT_SD_MAX) return;
     sd_view v;
     if (!view_sd((const SD_ *)data, len, v)) return;
     tt::ScopedLock l(objsd_lock);
     for (auto &e : self_thr_sds) if (e.serial == serial) { e.sd.assign(data, data + len); return; }
-    if (self_thr_sds.size() >= 1024) self_thr_sds.erase(self_thr_sds.begin());
     self_thr_sds.push_back({ serial, std::vector<BYTE>(data, data + len) });
 }
 /* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */

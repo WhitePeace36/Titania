@@ -31,6 +31,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "util/sd_tail.h"
 #include "thread_times.h"
 #include "util/sa_copy.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
@@ -320,6 +321,9 @@ void tt_sock_mark_shared(tt_object *o);      /* ws2_32_sock.cpp */
 static void job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd_out);
 static tt_object *job_import_state(uint64_t a, uint64_t b, int fd);
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
+extern bool tt_object_sd_export(tt_object *o, std::string *out, size_t room);
+extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
 extern void tt_object_sd_import(tt_object *o, const char *b64);
 extern void tt_object_sd_discard(const char *s);
 extern void tt_file_map_track(tt_object *o, int fd, DWORD prot);
@@ -507,14 +511,11 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
             if (*fd_out < 0) { *fd_out = -2; return false; }
         }
         std::string sd_b64;
-        if (tt_object_sd_export(o, &sd_b64)) {
-            if (path->size() + 4 + sd_b64.size() < 1020) {
-                *path += "\nSD:";
-                *path += sd_b64;
-                extra_flags |= 64u;
-            } else {
-                tt_object_sd_discard(sd_b64.c_str());
-            }
+        if (tt_object_sd_export(o, &sd_b64, path->size() < 900 ? 1000 - path->size() : 0)) {
+            if (path->size() + 4 + sd_b64.size() >= 1020) path->clear();   /* the image's name goes, not the protection */
+            *path += "\nSD:";
+            *path += sd_b64;
+            extra_flags |= 64u;
         }
         e->a = (uint64_t)(uint32_t)pid;
         e->b = ((uint64_t)(uint32_t)status << 32) | (uint64_t)(uint32_t)ppid;
@@ -2306,15 +2307,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (tok_size) size = tok_off + tok_size;
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
-    extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
-    extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
     std::vector<BYTE> proc_sd_blob, thr_sd_blob;
     if (opt.proc_sa) tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob);
     if (opt.thread_sa) tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob);
-    uint32_t proc_sd_size = (proc_sd_blob.size() >= 20 && proc_sd_blob.size() <= 16384) ? (uint32_t)proc_sd_blob.size() : 0u;
+    uint32_t proc_sd_size = (uint32_t)proc_sd_blob.size();
     uint32_t proc_sd_off = (size + 7) & ~7u;
     if (proc_sd_size) size = proc_sd_off + proc_sd_size;
-    uint32_t thr_sd_size = (thr_sd_blob.size() >= 20 && thr_sd_blob.size() <= 16384) ? (uint32_t)thr_sd_blob.size() : 0u;
+    uint32_t thr_sd_size = (uint32_t)thr_sd_blob.size();
     uint32_t thr_sd_off = (size + 7) & ~7u;
     if (thr_sd_size) size = thr_sd_off + thr_sd_size;
     if (size > 0x70000000u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -2553,9 +2552,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
     proc_shared_fd_put(o, mfd);
     if (proc_sd_size) tt_object_sd_set_raw(o, proc_sd_blob.data(), proc_sd_size);
-    else if (opt.proc_sa && proc_sd_blob.size() > 16384) tt_object_created(o, opt.proc_sa);
     if (thr_sd_size) tt_object_sd_set_raw(t, thr_sd_blob.data(), thr_sd_size);
-    else if (opt.thread_sa && thr_sd_blob.size() > 16384) tt_object_created(t, opt.thread_sa);
     o->u.process.image = tt_unix_to_win(opt.exe.c_str());
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
@@ -4115,7 +4112,8 @@ bool job_ofd_held(int fd, off_t off)
     do { r = fcntl(fd, F_OFD_GETLK, &fl); } while (r < 0 && errno == EINTR);
     return r == 0 && fl.l_type != F_UNLCK;
 }
-NTSTATUS job_shm_open(const char *name, bool create, bool openif, int *fd_out, job_shm **shm_out, bool *existed_out)
+/* sd: what the new job's file keeps of its creator's descriptor (create only) */
+NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vector<BYTE> &sd, int *fd_out, job_shm **shm_out, bool *existed_out)
 {
     *fd_out = -1; *shm_out = nullptr; *existed_out = false;
     std::string path = job_shm_path(name);
@@ -4166,6 +4164,12 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, int *fd_out, j
     }
     job_shm *shm = (job_shm *)m;
     if (!alive) {
+        if (!tt_sd_tail_put(fd, TT_SD_TAIL_OFF, sd)) {
+            munmap(m, sizeof(job_shm));
+            ofd_guard.unlock();
+            close(fd);
+            return (NTSTATUS)0xC000009Au;   /* STATUS_INSUFFICIENT_RESOURCES */
+        }
         memset(shm, 0, sizeof *shm);
         __atomic_store_n(&shm->magic, JOB_SHM_MAGIC, __ATOMIC_RELEASE);
     }
@@ -4222,12 +4226,14 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
         return J_OBJECT_NAME_EXISTS;
     };
     int sfd = -1; job_shm *shm = nullptr; bool cross_existed = false;
+    std::vector<BYTE> init_sd;
+    if (sa) tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, 'J', sa, &init_sd);
     if (name) {
         if (tt_object *ex = tt_named_lookup(name)) {
             free(cn);
             return open_existing(ex);
         }
-        NTSTATUS sst = job_shm_open(name, true, openif, &sfd, &shm, &cross_existed);
+        NTSTATUS sst = job_shm_open(name, true, openif, init_sd, &sfd, &shm, &cross_existed);
         if (sst) { free(cn); return sst; }
         if (cross_existed) {
             DWORD req = map_job_access(access) & ~JOB_ACCESS_TRACKED;
@@ -4256,7 +4262,16 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
         if (cross_existed) job_sync_from_shm_locked(j);
         all_jobs.push_back(j);
     }
-    tt_object_created(o, sa);
+    DWORD tracked = 0;
+    if (cross_existed) {   /* another process's job: its descriptor counts, not ours (bug: everybody got it) */
+        DWORD granted_sd = 0;
+        if (DWORD se = tt_object_access_check(o, access, false, &granted_sd)) {
+            tt_object_release(o);
+            free(cn);
+            return job_sec_err_nt(se);
+        }
+        if ((access & 0x02000000u) && granted_sd) tracked = granted_sd | (access & 0x01000000u) | JOB_ACCESS_TRACKED;
+    } else if (!init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     if (name) {
         o->name = cn ? cn : strdup(name);
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
@@ -4264,7 +4279,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
             return open_existing(ex);
         }
     }
-    HANDLE h = job_handle(o, inherit, access);
+    HANDLE h = job_handle(o, inherit, access, tracked);
     if (!h) { tt_object_release(o); return J_NO_MEMORY; }
     *out = h;
     return cross_existed ? J_OBJECT_NAME_EXISTS : J_SUCCESS;
@@ -4278,7 +4293,7 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     tt_object *o = key && *key ? tt_named_lookup(key) : NULL;
     if (!o && key && *key) {
         int sfd = -1; job_shm *shm = nullptr; bool existed = false;
-        NTSTATUS sst = job_shm_open(key, false, true, &sfd, &shm, &existed);
+        NTSTATUS sst = job_shm_open(key, false, true, {}, &sfd, &shm, &existed);
         if (sst) { free(cn); return sst; }
         tt_object *no = tt_object_new(TT_OBJ_CUSTOM);
         job *nj = no ? new (std::nothrow) job() : nullptr;
@@ -4297,7 +4312,6 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
             job_sync_from_shm_locked(nj);
             all_jobs.push_back(nj);
         }
-        tt_object_created(no, NULL);
         no->name = cn ? cn : strdup(key);
         cn = NULL;
         if (tt_object *ex = tt_named_insert(no)) {
@@ -4892,6 +4906,7 @@ DWORD job_error(NTSTATUS st)
     case J_OBJECT_PATH_NOT_FOUND: return ERROR_PATH_NOT_FOUND;
     case J_OBJECT_NAME_INVALID: return ERROR_INVALID_NAME;
     case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
+    case (NTSTATUS)0xC000009Au /* STATUS_INSUFFICIENT_RESOURCES */: return 1450;   /* ERROR_NO_SYSTEM_RESOURCES */
     case (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */: return 1816;   /* ERROR_NOT_ENOUGH_QUOTA */
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
     case (NTSTATUS)0xC00000BBu /* STATUS_NOT_SUPPORTED */: return 50;   /* ERROR_NOT_SUPPORTED */
@@ -4918,6 +4933,18 @@ BOOL job_bool(NTSTATUS st)
 }
 /* exported for sync.cpp dup_access() ('J' custom handles) */
 DWORD tt_job_rights(DWORD access) { return map_job_access(access); }
+/* security_objects.cpp: a named job's descriptor is in the file its processes share. false: no such file */
+bool tt_job_get_sd(const tt_object *o, std::vector<BYTE> *out)
+{
+    int fd = ((const job *)o->u.custom.data)->shm_fd;
+    if (fd >= 0) tt_sd_tail_get(fd, TT_SD_TAIL_OFF, out);
+    return fd >= 0;
+}
+bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd)
+{
+    int fd = ((const job *)o->u.custom.data)->shm_fd;
+    return fd < 0 || tt_sd_tail_put(fd, TT_SD_TAIL_OFF, sd);
+}
 
 /* ------------------------------------------------------------------ kernel32 */
 

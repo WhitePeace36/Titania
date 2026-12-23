@@ -366,6 +366,7 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
         case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
+        case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS)0xC000009A;
         default: return tt_sa_status(tt_get_last_error(), ST_NO_MEMORY);
         }
     }

@@ -1029,6 +1029,7 @@ void tt_thread_unref(tt_thread *t)
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
     extern void tt_thread_boost_erase(uint64_t serial);
     tt_thread_boost_erase(t->serial);
+    { extern void tt_thread_sd_erase(uint64_t serial); tt_thread_sd_erase(t->serial); }
     pe_thread_gone(t);
     tt_apc_drain_free(t);
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */

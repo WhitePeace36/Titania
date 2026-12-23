@@ -28,6 +28,7 @@
 #include "util/ascii.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/sd_tail.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
 #include "nt_io.h"
@@ -45,7 +46,6 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
-#include <sys/xattr.h>
 #include <linux/futex.h>
 #include <time.h>
 #include <dirent.h>
@@ -352,7 +352,7 @@ struct xpw_op {
     PipeIssuerTrack issuer_track;
 };
 /* a pipe name's namespace, mapped once per process */
-struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; std::vector<BYTE> sd; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
+struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
 static std::string pw_sidecar_path(const ns *n, int slot, uint64_t gen)
 {
     return n->base + ".pw." + std::to_string(slot) + "." + std::to_string((unsigned long long)gen);
@@ -512,7 +512,7 @@ ns *ns_open(const std::string &base, bool create)
                 if (!ns_current(n)) { nss[i] = nss.back(); nss.pop_back(); break; }
             }
             if (!existing) {
-                ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {}, {} };
+                ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {} };
                 if (!n) {
                     munmap(m, sizeof(ns_page));
                     close(fd);
@@ -3570,36 +3570,9 @@ static inline bool pipe_dbg_budget(DWORD err = 0)
     errno = se;
     return ok;
 }
-static constexpr const char *PIPE_SD_XATTR_ = "user.titania.sd";
-static constexpr size_t PIPE_SD_MAX_ = 16384;
+static constexpr off_t PIPE_SD_OFF_ = (sizeof(ns_page) + 4095) & ~(size_t)4095;   /* behind the namespace's page */
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
-static void ns_read_sd_locked(ns *n, std::vector<BYTE> *out)
-{
-    out->clear();
-    if (!n) return;
-    if (n->fd >= 0) {
-        std::vector<BYTE> buf(PIPE_SD_MAX_);
-        ssize_t r = fgetxattr(n->fd, PIPE_SD_XATTR_, buf.data(), buf.size());
-        if (r >= 20 && (size_t)r <= PIPE_SD_MAX_) {
-            buf.resize((size_t)r);
-            *out = std::move(buf);
-            return;
-        }
-    }
-    *out = n->sd;
-}
-static void ns_write_sd_locked(ns *n, const std::vector<BYTE> &sd)
-{
-    if (!n) return;
-    n->sd = sd;
-    if (n->fd >= 0) {
-        if (sd.size() >= 20 && sd.size() <= PIPE_SD_MAX_)
-            fsetxattr(n->fd, PIPE_SD_XATTR_, sd.data(), sd.size(), 0);
-        else
-            fremovexattr(n->fd, PIPE_SD_XATTR_);
-    }
-}
 static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa, bool must_exist, DWORD nt_access = 0)
 {
     DWORD access = open_mode & 3;
@@ -3648,6 +3621,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
             pg->timeout = timeout ? timeout : 50;
             snprintf(pg->name, sizeof pg->name, "%s", name);
             if (sa) tt_sa_build_sd_for_type(TT_OBJ_FILE, 0, sa, &init_sd);
+            if (!tt_sd_tail_put(n->fd, PIPE_SD_OFF_, init_sd)) err = 1450;   /* (under the guard: no client sees the pipe without it) */
         }
     } else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
     else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
@@ -3655,8 +3629,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i) && pg->slots[i].open_mode != access) { err = ERROR_ACCESS_DENIED; break; }
         if (!err) {
             std::vector<BYTE> cur_sd;
-            ns_read_sd_locked(n, &cur_sd);
-            if (!cur_sd.empty()) {
+            if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd)) {
                 DWORD req = 0x00000004u /* FILE_CREATE_PIPE_INSTANCE */;
                 if (nt_access) {
                     req |= (tt_file_access(nt_access & ~0x02000000u) & ~0x00100000u)
@@ -3729,8 +3702,6 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     __atomic_store_n(&s->s_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
-    /* Persist first instance's SD before releasing the guard so racing clients never see a default SD. */
-    if (!live) ns_write_sd_locked(n, init_sd);
     bump(n);
     unguard(n);
     o->u.file.fd = -1;
@@ -4079,8 +4050,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         }
         {
             std::vector<BYTE> cur_sd;
-            ns_read_sd_locked(n, &cur_sd);
-            if (!cur_sd.empty() || (access & 0x01000000u)) {
+            if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd) || (access & 0x01000000u)) {
                 DWORD granted_sd = 0;
                 DWORD check_acc = access ? access : 0x00000080u;
                 if (DWORD se = tt_sd_buf_access_check(cur_sd, TT_OBJ_FILE, 0, check_acc, &granted_sd)) {
@@ -5162,16 +5132,13 @@ bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out)
 {
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p || p->dir || !p->n || !out) return false;
-    tt::ScopedLock l(p->n->lock);
-    ns_read_sd_locked(p->n, out);
+    tt_sd_tail_get(p->n->fd, PIPE_SD_OFF_, out);
     return true;
 }
-void tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd)
+bool tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd)
 {
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
-    if (!p || p->dir || !p->n) return;
-    tt::ScopedLock l(p->n->lock);
-    ns_write_sd_locked(p->n, sd);
+    return !p || p->dir || !p->n || tt_sd_tail_put(p->n->fd, PIPE_SD_OFF_, sd);
 }
 void tt_pipe_mark_dir_dev(tt_object *o)
 {

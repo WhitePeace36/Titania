@@ -1,0 +1,116 @@
+/*
+ * The security descriptor of an object that other processes can open by its name, kept in the shared file the object
+ * lives in: behind the object's own pages, so any length fits, no object without one grows, and it comes and goes with
+ * the file. A put that fails (disk full) leaves what was there: the caller fails too, never an object without its
+ * descriptor. (Bug: longer ones than the store had room for were left out, and everybody could open the object.)
+ */
+#ifndef TT_SD_TAIL_H
+#define TT_SD_TAIL_H
+
+#include "titania.h"
+#include "fd_io.h"
+#include <sys/xattr.h>
+#include <vector>
+
+constexpr size_t TT_SD_MAX = 0x20100;   /* the longest one: a SACL and a DACL of 64 KiB each, two SIDs, the header */
+/* refuses everybody (an empty DACL): in place of a descriptor that is there and cannot be read or kept. Its length and
+ * its bytes, as tt_object::sd has them */
+inline constexpr struct { DWORD n; BYTE sd[28]; } TT_SD_NOBODY = { 28, { 1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0 } };
+
+inline pthread_mutex_t tt_sd_tail_mu = PTHREAD_MUTEX_INITIALIZER;   /* threads share fd, and with it the file lock */
+struct tt_sd_tail_lock {
+    int fd; off_t at; bool ok;
+    bool set(int cmd, short type)
+    {
+        struct flock fl = {};
+        fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = at; fl.l_len = 1;
+        int r;
+        do r = fcntl(fd, cmd, &fl); while (r < 0 && errno == EINTR);
+        return r == 0;
+    }
+    tt_sd_tail_lock(int f, off_t a, short type) : fd(f), at(a)
+    {
+        pthread_mutex_lock(&tt_sd_tail_mu);
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        ok = set(F_OFD_SETLKW, type);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+    ~tt_sd_tail_lock() { if (ok) set(F_OFD_SETLK, F_UNLCK); tt_nosuspend_leave(); pthread_mutex_unlock(&tt_sd_tail_mu); }
+    tt_sd_tail_lock(const tt_sd_tail_lock &) = delete;
+    tt_sd_tail_lock &operator=(const tt_sd_tail_lock &) = delete;
+};
+/* at: the same page-aligned offset behind the object's pages for every user of the file. sd empty: none from now on */
+static inline bool tt_sd_tail_put(int fd, off_t at, const std::vector<BYTE> &sd)
+{
+    struct stat st;
+    uint32_t n = (uint32_t)sd.size();
+    if (!n && !fstat(fd, &st) && st.st_size <= at) return true;
+    tt_sd_tail_lock l(fd, at, F_WRLCK);
+    if (!l.ok) return false;
+    int e;
+    do e = posix_fallocate(fd, at, (off_t)(sizeof n + sd.size())); while (e == EINTR);   /* the room first: the writes cannot fail half way */
+    if (e) { errno = e; return false; }
+    return tt_pwrite_all(fd, sd.data(), sd.size(), (uint64_t)at + sizeof n) && tt_pwrite_all(fd, &n, sizeof n, (uint64_t)at);
+}
+/* false: there is none */
+static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
+{
+    uint32_t n = 0;
+    ssize_t r = tt_pread_some(fd, &n, sizeof n, (uint64_t)at);
+    if (!r || (r == (ssize_t)sizeof n && !n)) return false;
+    tt_sd_tail_lock l(fd, at, F_RDLCK);
+    if (l.ok && tt_pread_all(fd, &n, sizeof n, (uint64_t)at)) {
+        if (!n) return false;
+        if (n >= 20 && n <= TT_SD_MAX) {
+            out->resize(n);
+            if (tt_pread_all(fd, out->data(), n, (uint64_t)at + sizeof n)) return true;
+        }
+    }
+    out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
+    return true;
+}
+
+/* A shared event, mutex, semaphore or timer (tt_shared_page, one layout for 32- and 64-bit processes): the second half
+ * of its page is a length and up to 2044 bytes; a longer descriptor goes into the tail. Under tt_shobj_lock, or before
+ * another process has the page. */
+constexpr size_t TT_SHOBJ_SD_OFF = 2048, TT_SHOBJ_SD_MAX = 2044;
+constexpr uint32_t TT_SHOBJ_SD_IN_TAIL = 0xFFFFFFFFu;
+constexpr off_t TT_SD_TAIL_OFF = 4096;   /* behind the one page of a shared object, a section's record, a job, a private namespace */
+static inline bool tt_shobj_sd_put(int fd, void *page, const std::vector<BYTE> &sd)
+{
+    BYTE *slot = (BYTE *)page + TT_SHOBJ_SD_OFF;
+    uint32_t n = (uint32_t)sd.size();
+    if (n <= TT_SHOBJ_SD_MAX) memcpy(slot + 4, sd.data(), n);
+    else if (tt_sd_tail_put(fd, TT_SD_TAIL_OFF, sd)) n = TT_SHOBJ_SD_IN_TAIL;
+    else return false;
+    __atomic_store_n((uint32_t *)slot, n, __ATOMIC_RELEASE);
+    return true;
+}
+static inline bool tt_shobj_sd_get(int fd, const void *page, std::vector<BYTE> *out)
+{
+    const BYTE *slot = (const BYTE *)page + TT_SHOBJ_SD_OFF;
+    uint32_t n = __atomic_load_n((const uint32_t *)slot, __ATOMIC_ACQUIRE);
+    if (n == TT_SHOBJ_SD_IN_TAIL) return tt_sd_tail_get(fd, TT_SD_TAIL_OFF, out);
+    if (n < 20 || n > TT_SHOBJ_SD_MAX) return false;
+    out->assign(slot + 4, slot + 4 + n);
+    return true;
+}
+
+/* A pagefile section's file is its data, with no page of ours: an extended attribute, up to 64 KiB where the file system
+ * has them (tmpfs: Linux 6.6). Where this fails a named section becomes a record with a tail (tt_named_section_open). */
+constexpr const char *TT_SD_XATTR = "user.titania.sd";
+static inline bool tt_sd_xattr_put(int fd, const std::vector<BYTE> &sd) { return !fsetxattr(fd, TT_SD_XATTR, sd.data(), sd.size(), 0); }
+static inline bool tt_sd_xattr_get(int fd, std::vector<BYTE> *out)
+{
+    BYTE small[1024];
+    ssize_t r = fgetxattr(fd, TT_SD_XATTR, small, sizeof small);
+    if (r >= 20) { out->assign(small, small + r); return true; }
+    if (r >= 0 || errno != ERANGE) return false;
+    out->resize(65536 /* XATTR_SIZE_MAX */);
+    r = fgetxattr(fd, TT_SD_XATTR, out->data(), out->size());
+    out->resize(r >= 20 ? (size_t)r : 0);
+    return !out->empty();
+}
+
+#endif

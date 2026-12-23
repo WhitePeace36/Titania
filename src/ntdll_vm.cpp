@@ -295,6 +295,7 @@ NTSTATUS from_error(DWORD e)
     case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
     case ERROR_INVALID_ADDRESS: case ERROR_ALREADY_EXISTS: case 17 /* EEXIST through errno */: return ST_CONFLICTING_ADDRESSES;
     case ERROR_FILE_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
+    case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS)0xC000007F;   /* a section growing its file (bug: STATUS_NO_MEMORY) */
     default: return tt_sa_status(e, ST_NO_MEMORY);
     }

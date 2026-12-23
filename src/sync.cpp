@@ -305,7 +305,8 @@ static void object_destroy(tt_object *o)
     if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
     else if (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & TT_PORT_RETIRED /* FileReplaceCompletionInformation took ports off it (iocp.cpp) */) tt_iocp_file_gone(o);
     if (o->sh) tt_shobj_destroy(o);
-    free(o->sd);
+    extern void tt_object_sd_free(void *sd);
+    if (o->sd) tt_object_sd_free(o->sd);
     free(o->name);
     object_recycle(o);
 }
@@ -3428,6 +3429,7 @@ static NTSTATUS sync_named_nt(DWORD err)
 {
     switch (err) {
     case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;      /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case 1450: return (NTSTATUS)0xC000009A;                      /* ERROR_NO_SYSTEM_RESOURCES -> STATUS_INSUFFICIENT_RESOURCES */
     case ERROR_PATH_NOT_FOUND: return (NTSTATUS)0xC000003A;      /* STATUS_OBJECT_PATH_NOT_FOUND */
     case ERROR_INVALID_NAME: return (NTSTATUS)0xC0000033;        /* STATUS_OBJECT_NAME_INVALID */
     case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000024;      /* STATUS_OBJECT_TYPE_MISMATCH */

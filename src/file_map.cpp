@@ -414,7 +414,6 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
     if (track_file || s.hold >= 0 || (prot & 0x1000000u)) file_map_track(o, s.fd, prot);
-    if (!s.existed && sa) tt_object_created(o, sa);
     o->name = name; tt_named_register(o);
     return o;
 }
