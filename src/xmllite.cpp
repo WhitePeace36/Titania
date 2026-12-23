@@ -3272,11 +3272,11 @@ static WINAPI HRESULT tt_CreateXmlReader(const GUID *riid, void **ppvObject, IMa
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
     if (!guid_eq_xl(iid, IID_IXmlReader_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
+    if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
     XmlReaderObj *r = new (std::nothrow) XmlReaderObj(pMalloc);
     if (!r) return E_OUTOFMEMORY_;
     HRESULT hr = r->QueryInterface(iid, ppvObject);
@@ -3325,11 +3325,11 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
     if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IXmlWriterLite_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
+    if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
     XmlWriterObj *w = new (std::nothrow) XmlWriterObj(pMalloc);
     if (!w) return E_OUTOFMEMORY_;
     HRESULT hr = w->QueryInterface(iid, ppvObject);

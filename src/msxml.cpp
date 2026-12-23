@@ -2719,9 +2719,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 sel_lang = val;
                 return S_OK;
             }
-            /* MSXML3 (ver < 6) stores the raw SelectionNamespaces string even when validation fails (domdoc.c:5813);
-             * MSXML6 (ver >= 6) rejects malformed values and preserves the previous SelectionNamespaces value. */
-            if (ver < 6) { LOCK; sel_ns = val; }
+            /* a malformed value is an error, but stored all the same (domdoc.c:5813; 6.0 loses the old value too) */
+            { LOCK; sel_ns = val; }
             for (size_t i = 0; i < val.size();) {
                 while (i < val.size() && strchr(" \t\r\n", val[i])) i++;
                 if (i >= val.size()) break;
@@ -2733,7 +2732,6 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (eq > i + 5 && (val[i + 5] != ':' || eq == i + 6)) return E_FAIL;
                 i = end + 1;
             }
-            if (ver >= 6) { LOCK; sel_ns = val; }
             return S_OK;
         }
         if (n == "MaxElementDepth" || !strcasecmp(n.c_str(), "MaxXMLSize")) {

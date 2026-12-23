@@ -118,7 +118,7 @@ static void test_properties(void)
     CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.lVal == 32);   /* unchanged */
     CHECK(set_prop(d6, L"AllowDocumentFunction", vi4(1)) == S_OK);
     CHECK(get_prop(d6, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
-    /* SelectionNamespaces: malformed values are rejected and leave the old value */
+    /* SelectionNamespaces: malformed values are an error, but stored (Windows 11, msxml:129) */
     VARIANT ns; VariantInit(&ns); ns.vt = VT_BSTR;
     ns.bstrVal = SysAllocString(L"xmlns:a='urn:a'  xmlns:b=\"urn:b\"");
     CHECK(set_prop(d6, L"SelectionNamespaces", ns) == S_OK); VariantClear(&ns);
@@ -126,7 +126,7 @@ static void test_properties(void)
     CHECK(set_prop(d6, L"SelectionNamespaces", ns) == E_FAIL); VariantClear(&ns);
     ns.vt = VT_BSTR; ns.bstrVal = SysAllocString(L"foo:c='urn:c'");
     CHECK(set_prop(d6, L"SelectionNamespaces", ns) == E_FAIL); VariantClear(&ns);
-    CHECK(get_prop(d6, L"SelectionNamespaces", &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"xmlns:a='urn:a'  xmlns:b=\"urn:b\"")); VariantClear(&v);
+    CHECK(get_prop(d6, L"SelectionNamespaces", &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"foo:c='urn:c'")); VariantClear(&v);
     CHECK(set_prop(d6, L"SelectionLanguage", vi4(1)) == E_FAIL);   /* "1" is no language */
 
     /* ProhibitDTD: 6.0 refuses a DOCTYPE (also an entity bomb), 3.0 takes it */

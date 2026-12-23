@@ -349,7 +349,7 @@ static void test_msxml6_http_and_sax(void)
         CHECK(IMXWriter_get_output(w6, &out) == S_OK && V_VT(&out) == VT_BSTR && !wcscmp(V_BSTR(&out), L"<>"));
         VariantClear(&out);
         CHECK(ISAXContentHandler_endElement(ch, NULL, 0, NULL, 0, NULL, 0) == S_OK);
-        CHECK(IMXWriter_get_output(w6, &out) == S_OK && V_VT(&out) == VT_BSTR && !wcscmp(V_BSTR(&out), L"</>"));
+        CHECK(IMXWriter_get_output(w6, &out) == S_OK && V_VT(&out) == VT_BSTR && !wcscmp(V_BSTR(&out), L"<></>"));   /* get_output does not empty the buffer (Windows 11, wave_917:352) */
         VariantClear(&out);
         ISAXContentHandler_Release(ch);
         IMXWriter_Release(w6);
