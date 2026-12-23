@@ -2732,10 +2732,11 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     bool use_clock = false;
     bool run_clock = false;
     REFERENCE_TIME start_t = 0, pause_st = 0;
+    LONGLONG held = -1;   /* where it stopped; the clock's release and the program's memory wait for the unlock */
     ComBoxQ *clk = nullptr;
     {
-        tt::UnwindLock l(g->lock_);
-        if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ == State_Stopped) held = g->resume_pos_;
         pos = g->seg_start_;
         rate = g->rate_;
         pause_st = g->pause_stream_;
@@ -2753,14 +2754,16 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
             REFERENCE_TIME now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
             st = now - start_t;
-            tt::ScopedLock l(g->lock_);
-            if (g->start_ == start_t && g->seg_start_ == pos) {
-                if (g->state_ == State_Running && !g->settled_) g->told_ = std::max(g->told_, st);
+            {
+                tt::ScopedLock l(g->lock_);
+                if (g->start_ != start_t || g->seg_start_ != pos) {}   /* (another run) */
+                else if (g->state_ == State_Running && !g->settled_) g->told_ = std::max(g->told_, st);
                 else if (g->state_ != State_Stopped) st = g->pause_stream_;   /* (it settled meanwhile) */
-                else if (g->resume_pos_ >= 0) { clk->unpin(); *cur = g->resume_pos_; return S_OK; }
+                else held = g->resume_pos_;
             }
+            clk->unpin();
         }
-        if (clk) clk->unpin();
+        if (held >= 0) { *cur = held; return S_OK; }
         if (st > 0) pos += (LONGLONG)(st * rate);
     } else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
         std::vector<IMediaSeeking_ *> s = g->seekers();
