@@ -520,7 +520,7 @@ bool fd0_watch = false;                        /* it is watch_main, which gives 
 struct Read {
     bool line = false;                         /* a line, which the terminal edits */
     bool text = false;                         /* ReadFile, ReadConsole */
-    bool ended = false;                        /* the terminal hung up, Ctrl+D */
+    bool ended = false;                        /* the terminal hung up */
     bool done = false;
     int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
     tt_thread *const thread = tt_current();
@@ -556,7 +556,8 @@ bool pump_locked(Read *r)
 {
     const int wake = get_wake_fd();
     ensure_winch();
-    const bool line = r && r->line;
+    /* the rest of a line whose beginning is here already: the terminal cannot edit that any more (bug: Backspace was lost) */
+    const bool line = r && r->line && line_cur.empty();
     window_event_if_resized();
     take_pending(line, true);
     if (r && !queue.empty()) return true;
@@ -564,7 +565,7 @@ bool pump_locked(Read *r)
     const int rfd = pcon ? tt_pcon_in_fd() : 0;
     if (!r && !pcon && !headless() && !(drive && tt_tty_look())) return true;   /* (most looks find nothing) */
     /* a background process leaves the keys to the shell; a read of text stops it (SIGTTIN), as any program's */
-    const bool fg = pcon || headless() || !r || tt_tty_fg();
+    const bool fg = pcon || headless() || !r || tt_tty_fg() || (polled(0) & GONE);
     const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || r->text)));
     if (!term && !r) return true;
     if (r && fd0_busy && fd0_watch) watch_kick();   /* (it passes the terminal on) */
@@ -596,7 +597,11 @@ bool pump_locked(Read *r)
                 if ((!pcon && (!is_tty || line)) || !input_there(rfd)) break;
             }
         }
-        shown = is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
+        /* Ctrl+D typed before the read, which made the end of the input of it. A console has no such key: it is character 4
+         * (sweep165 console.line_read.*). shortcut: without it after other characters of the line, or before a Peek; the terminal does not tell */
+        const bool ctrl_d = n == 0 && is_tty && line && !(polled(rfd) & GONE);
+        if (ctrl_d) chunk = "\x04";
+        shown = ctrl_d ? 0 : is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
         ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
     }
 
@@ -659,8 +664,7 @@ bool look_for_wait()
     bool there = false;
     const bool pcon = is_pcon();
     if (queue.empty() && (!fd0_busy || fd0_watch) && !headless()) {
-        const short rev = polled(pcon ? tt_pcon_in_fd() : 0);
-        there = pcon ? rev & POLLIN : (rev & GONE) || tt_tty_look();   /* (a terminal that is gone has no foreground) */
+        there = pcon ? input_there(tt_pcon_in_fd()) : tt_tty_look();
     }
     __atomic_store_n(&ready, (uint32_t)there, __ATOMIC_SEQ_CST);
     return there || !queue.empty();
@@ -685,6 +689,7 @@ void *watch_main(void *)
                     if (is_pcon()) pf[1].fd = tt_pcon_in_fd();
                     fd0_busy = fd0_watch = true;
                     tt_tty_claim(TT_TTY_WATCH);
+                    if (!is_pcon() && tt_tty_shared()) ms = 50;
                 }
             }
         }
@@ -697,7 +702,7 @@ void *watch_main(void *)
                 __atomic_store_n(&ready, 1u, __ATOMIC_SEQ_CST);
                 wake_due = true;
             }
-            tt_tty_claim(TT_TTY_LOOK);
+            tt_tty_claim(TT_TTY_NONE);
             fd0_busy = fd0_watch = false;
             if (!readers.empty()) pass_on();
         }
@@ -771,7 +776,7 @@ struct EventRead : Read {                      /* ReadConsoleInput */
     EventRead(Records &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
     bool attempt() override
     {
-        if (queue.empty() && (!ansi || ansi_rem.empty())) return false;
+        if (queue.empty() && (!ansi || ansi_rem.empty())) return ended;   /* (the terminal is closed) */
         take_events(out, n, true, ansi);
         return true;
     }
@@ -795,7 +800,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
             if (remove) {
                 EventRead r(out, n, ansi);
                 r.obj = obj;
-                read_wait(r, &err);
+                if (read_wait(r, &err) && !out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
             } else {
                 pump_locked(nullptr);
                 take_events(out, n, false, ansi);
@@ -1045,7 +1050,7 @@ struct ByteRead : TextRead {
 };
 struct WideRead : TextRead {
     std::vector<WCHAR> &out;
-    WideRead(std::vector<WCHAR> &o, DWORD count, DWORD wakeup_mask) : TextRead(count), out(o) { wake.mask = wakeup_mask; }
+    WideRead(std::vector<WCHAR> &o, DWORD count, DWORD wakeup_mask) : TextRead(count), out(o) { wake.mask = wakeup_mask; if (wakeup_mask) line = false; /* (the terminal gives an edited line only at Enter) */ }
     bool attempt() override
     {
         if (!ready()) return false;

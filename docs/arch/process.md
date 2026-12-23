@@ -304,11 +304,20 @@ because the input may be for another process of the console. What a read leaves 
 line, and the rest of the bytes of a character that did not fit (`mb_rem`).
 
 **The terminal's mode** (`src/console_tty.cpp`) belongs to all processes of the console. Each one notes in the console's shared
-memory what it does with the terminal (line read, key read, wait, or that it looked at the input), and the mode follows from these notes and `SetConsoleMode`;
-no process restores what it found. What is typed in raw mode is shown by the read that takes it, as conhost does; counters
+memory what it does with the terminal (line read, key read, wait), and the mode follows from these notes and `SetConsoleMode`;
+no process restores what it found. A look at the input (`PeekConsoleInput`, a wait with timeout 0) leaves the mode as it was:
+the terminal goes to non-canonical mode only for the moment in which its bytes are counted. Other programs use the terminal
+as well, so where one runs beside the console (`PROGRAM | less`; a script that goes on when the first process of the console
+has ended while its child lives) only a read changes the mode. A wait there looks every 50 ms, or, after the first process
+ended, sees whole lines only while `ENABLE_LINE_INPUT` is on. What is typed in raw mode is shown by the read that takes it, as conhost does; counters
 in the shared memory say which bytes the terminal showed already, and `TITANIA_TEST_TTY_WAIT` (with `TITANIA_TEST_HOOKS=1`)
-makes the moment between a change and the count longer. The last process puts the user's mode back, and so does every end by a signal or a crash,
-`SIGTSTP` before it stops, and the process a job control shell waits for. `SIGCONT` sets the console's mode again. Which
+makes the moment between a change and the count longer. The last process puts the user's mode back, and so does the process a
+job control shell waits for, and `SIGTSTP` before it stops. `tt_console_exit()` does it; every way out calls it that this
+process takes itself: the normal exit, `__fastfail`, a crash, `abort`, the debugger's end, and the signals of
+`tt_tty_signals`. A new `_exit` or `SIGKILL` on itself needs that call too, in `seh.cpp` as well as in `seh32.cpp`. `SIGKILL`
+from outside (also `TerminateProcess` from another process) runs nothing: after a read or a wait that it ends, the next
+change by a process of the console puts the mode back, and without one the terminal keeps the raw mode. `SIGCONT` sets the console's mode again. Ctrl+D is
+character 4 of the line, as on Windows; only a closed terminal ends the input. Which
 descriptor a console handle has (0 input, 1 and 2 output) is its role; a child's inherited handle keeps it.
 
 ## Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
