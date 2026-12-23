@@ -17,7 +17,7 @@ in `wmi.cpp`, `kernel32_sysinfo.cpp`, `kernel32_more.cpp`, `file.cpp`, `file_pat
 | CPUID (vendor, brand, signature, features, hypervisor bit) | the real CPU; Titania never intercepts CPUID | hardware |
 | WMI `Win32_Processor` ProcessorId, SMBIOS type 4 | CPUID 1 EDX:EAX | hardware |
 | CPU identifier (registry `CentralProcessor\N` Identifier = WMI Caption, "AMD64 Family 23 Model 113 Stepping 0") | CPUID 1 family/model/stepping | hardware |
-| CPU clock (registry `~MHz`, WMI Max/CurrentClockSpeed, SMBIOS type 4 speeds) | the nominal clock: cpufreq `base_frequency`, ACPI CPPC `nominal_freq`, CPUID 0x16, the brand string's "@ x.xxGHz", `cpuinfo_max_freq`; no cpufreq (VM): `/proc/cpuinfo` to 10 MHz. Never the current clock. Measured at the prefix's first start on this CPU and persisted with CPUID's brand string in `HKLM\Software\Titania\Cpu` (Brand, MHz): a cTDP/Intel SST level, a cpufreq driver switch or a BIOS CPPC toggle never moves it; a new brand string (another CPU) measures again (review 136 X5; chosen over preferring CPUID 0x16, which covers only Intel and not VMs) | hardware, persisted per CPU |
+| CPU clock (registry `~MHz`, WMI Max/CurrentClockSpeed, SMBIOS type 4 speeds) | the nominal clock: cpufreq `base_frequency`, ACPI CPPC `nominal_freq`, CPUID 0x16, the brand string's "@ x.xxGHz", `cpuinfo_max_freq`; no cpufreq (VM): `/proc/cpuinfo` to 10 MHz. Never the current clock. Measured at the prefix's first start on this CPU and persisted with CPUID's brand string in `HKLM\Software\Titania\Cpu` (Brand, MHz): a cTDP/Intel SST level, a cpufreq driver switch or a BIOS CPPC toggle never moves it; a new brand string (another CPU) measures again (chosen over preferring CPUID 0x16, which covers only Intel and not VMs) | hardware, persisted per CPU |
 | `HKLM\HARDWARE\DESCRIPTION\System\BIOS` (System*, BaseBoard*, BIOS*), `SystemBiosVersion` (= WMI `Win32_BIOS` Version), `SystemBiosDate` | the same world-readable DMI fields as WMI | hardware |
 | `SYSTEM\HardwareConfig` (LastConfig = `{system uuid}`, a subkey per UUID with the firmware strings) | system UUID and DMI; a new UUID (moved prefix) adds its subkey, as Windows does | hardware + prefix history |
 | SMBIOS / `Win32_BIOS`, `Win32_BaseBoard`, `Win32_ComputerSystemProduct` vendor/name/version | `/sys/class/dmi/id`, a field only if it is world-readable (mode `o+r`) | hardware |
@@ -104,7 +104,7 @@ user (root now gets the same), NVMe serials, the build number.
   Windows for software-derived ids.
 - Hosts that randomise MAC addresses change the current MACs (`PhysicalAddress`), as on Windows with random
   hardware addresses; the burned-in ones stay. So WMI `MACAddress` (burned-in) differs from GetAdaptersAddresses
-  `PhysicalAddress` (current) on such a host, where Windows reports the current one in both: accepted (review 136 F6),
+  `PhysicalAddress` (current) on such a host, where Windows reports the current one in both: accepted,
   WMI's stays stable.
 - A volume whose serial comes from neither `f_fsid` nor an ioctl (exfat) and whose first use was in a sandbox
   hiding udev keeps the random serial that run gave it.

@@ -185,7 +185,7 @@ custom actions fail (`CO_E_OBJNOTCONNECTED`, the framework runs without native i
 jitted), `lodctr.exe` and `mofcomp.exe` are missing (performance counters, WMI: not needed to run). Hello
 world starts in about 110 ms (both architectures); console, globalization, `System.Security.Cryptography`
 (SHA-2, AES, CNG, RSA), sockets, file IO and WinForms run on x64 and x86. Open: the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works);
-`HttpListener` was not tried since `httpapi` has its server functions (`src/httpapi.cpp`); .NET 3.5 SP1 is no entry (on Windows 8 and
+`HttpListener` was not tried since `httpapi` has its server functions (`src/httpapi.cpp`; `https` URLs are refused); .NET 3.5 SP1 is no entry (on Windows 8 and
 later it is a Windows feature from Windows Update; `dotnetfx35.exe` was not tried since `msiexec` applies `.msp` patches).
 
 ## .NET (Core)

@@ -6,7 +6,7 @@
 
 ## Contents
 
-- [Sockets (ws2_32, wsock32, mswsock)](#sockets-ws232-wsock32-mswsock): 0 missing, 0 stubs
+- [Sockets (ws2_32, wsock32, mswsock)](#sockets-ws2_32-wsock32-mswsock): 0 missing, 0 stubs
 - [IP helper, DNS and ping (iphlpapi, dnsapi, icmp, nsi)](#ip-helper-dns-and-ping-iphlpapi-dnsapi-icmp-nsi): 0 missing, 0 stubs
 - [HTTP, WebSocket (winhttp, wininet, websocket, httpapi)](#http-websocket-winhttp-wininet-websocket-httpapi): 0 missing, 0 stubs
 - [DirectPlay (dplayx, dpnet and helpers)](#directplay-dplayx-dpnet-and-helpers): 0 missing, 0 stubs

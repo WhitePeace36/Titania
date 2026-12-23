@@ -20,8 +20,8 @@
 
 **Functional work (not single functions)**
 
-- [ ] .NET Framework 3.5 from Microsoft's offline installer (review N7).
-- [ ] XNA Framework 3.1 from Microsoft's redistributable (review N7).
+- [ ] .NET Framework 3.5 from Microsoft's offline installer.
+- [ ] XNA Framework 3.1 from Microsoft's redistributable.
 - [x] The 112 missing mscoree hosting exports: forward to mscoreei.dll of the installed Framework.
 
 Nothing missing by this count.

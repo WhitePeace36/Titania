@@ -6,7 +6,7 @@
 
 ## Contents
 
-- [Sign-in, credentials and TLS (credui, cryptui, sspicli, secur32, schannel, ncrypt, kerberos, msv1_0, webauthn)](#sign-in-credentials-and-tls-credui-cryptui-sspicli-secur32-schannel-ncrypt-kerberos-msv10-webauthn): 0 missing, 0 stubs
+- [Sign-in, credentials and TLS (credui, cryptui, sspicli, secur32, schannel, ncrypt, kerberos, msv1_0, webauthn)](#sign-in-credentials-and-tls-credui-cryptui-sspicli-secur32-schannel-ncrypt-kerberos-msv1_0-webauthn): 0 missing, 0 stubs
 - [Domain, user and network-share functions (netapi32, mpr, wldap32, activeds, wtsapi32, userenv)](#domain-user-and-network-share-functions-netapi32-mpr-wldap32-activeds-wtsapi32-userenv): 0 missing, 0 stubs
 
 ## Sign-in, credentials and TLS (credui, cryptui, sspicli, secur32, schannel, ncrypt, kerberos, msv1_0, webauthn)

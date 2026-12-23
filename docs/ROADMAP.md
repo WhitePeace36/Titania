@@ -11,7 +11,7 @@ The goal: programs behave as on Windows 11 (`10.0.26100`), at the best possible 
    loader, messages, heap, files, registry, sockets, COM, GDI, DirectWrite), with one and with many threads, normally and with
    `TITANIA_DEBUG=1`. Every slow or badly scaling path is profiled and repaired, and the benchmark stays in the tree. Then whole
    games: the slowest frames, stutter, start-up time, memory. Method and numbers: [BENCHMARKS.md](BENCHMARKS.md).
-2. **A systematic audit of the whole code ("Hunt-7")**, one topic at a time: hot paths, general speed, deadlocks and lock order, lock
+2. **A systematic audit of the whole code**, one topic at a time: hot paths, general speed, deadlocks and lock order, lock
    contention, clocks and timers, duplicated code, wrong logic and unchecked pointers.
 3. **A sibling scan** for every kind of bug the audit finds: the same mistake in the rest of the code.
 
@@ -38,19 +38,29 @@ Every finding is fixed, gets a test in both architectures and is reviewed.
 - OpenGL: `PFD_DRAW_TO_BITMAP` beyond 16-bit formats, `WGL_ARB_pbuffer`, layer planes, `wglUseFontOutlines`.
 - DirectComposition: drawing of the filter effects, visuals that share one 3D space, `CreateSurfaceFromHwnd`, `IDCompositionDevice4` and later.
 - Direct2D: ClearType, ICC profiles (they count as sRGB), 3D lookup tables, colour bitmap and SVG glyph images, and the built-in
-  effects that are not registered yet ([arch/graphics.md](arch/graphics.md)).
+  effects that are not registered yet, the constants, further inputs and other shaders of a program's own effects, `ID2D1PrintControl`
+  (takes the pages, prints nothing) ([arch/graphics.md](arch/graphics.md)).
 - Printing as text and vectors instead of images.
 - `SetDeviceGammaRamp` accepts a ramp but does not apply it: Wayland has no such interface; it would have to be done in the swapchain.
 - To be tested on real hardware: NVIDIA (DLSS, Reflex, frames of other processes), HDR, variable refresh rate, more than 144 Hz.
 
 **Audio, video and input**
 - WASAPI process loopback, lowering of other streams during a call ("ducking"), PipeWire device routes, MCI recording into a file.
-- Media engine: windowless swap chain mode; the balance is stored but not applied.
+- DirectMusic: the objects take everything and nothing is heard.
+- Windows Media Format SDK: the writer, its sinks and the indexer accept every call and write nothing.
+- Media engine: windowless swap chain mode, media source extensions and media keys (accepted, nothing is played or decrypted); the balance
+  is stored but not applied.
+- DirectShow: frame stepping and the mixer settings of the video renderers are accepted and have no effect; `IAMStreamSelect` on more
+  splitters.
 - DirectInput: action mapping and custom forces; raw input from devices other than game pads.
 
 **System**
 - Line numbers from PDB files in `dbghelp`.
-- Task Scheduler: COM handler actions, event and idle triggers.
+- Task Scheduler: COM handler actions, event and idle triggers; tasks of the 1.0 interfaces (`mstask`) are stored and never run.
+- HTTP server API: `https` URLs.
+- The system call `NtSubmitIoRing` moves no data (the functions of kernelbase do).
+- OLE: `OleCreateLinkFromData` does not read "Link Source", so the link has no source.
+- Compound files: two programs that commit the same file (`STGM_SHARE_DENY_NONE`) at the same moment are not locked against each other.
 - Windows Installer and .NET: `lodctr.exe` and `mofcomp.exe` (performance counters and WMI of the .NET Framework's setup), .NET Framework 3.5.
 
 ## Finished phases

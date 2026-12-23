@@ -44,8 +44,8 @@ titania [OPTIONS] [--] program.exe [args...]
 |---|---|---|
 | `TITANIA_PREFIX` | `~/.local/share/titania/default` | The prefix: the directory with drive `C:` and the registry. |
 | `TITANIA_USERNAME` | Host username (`steamuser` in Steam tool) | Windows username reported to applications. |
-| `TITANIA_LOCALE` | From `LC_ALL` / `LC_CTYPE` / `LANG` | Windows locale (e.g. `en-US`, `de-DE`, `ja-JP`); also sets default ANSI/OEM code pages. |
-| `TITANIA_UI_LANGUAGE` | From `LC_ALL` / `LC_MESSAGES` / `LANG` | Windows display (MUI) language. |
+| `TITANIA_LOCALE` | From `LC_ALL` / `LC_TIME` / `LANG` (code pages: `LC_ALL` / `LC_CTYPE` / `LANG`) | Windows locale (e.g. `en-US`, `de-DE`, `ja-JP`); also sets default ANSI/OEM code pages. |
+| `TITANIA_UI_LANGUAGE` | From `TITANIA_LOCALE`, then `LC_ALL` / `LC_MESSAGES` / `LANG` | Windows display (MUI) language. |
 | `TITANIA_ACP`, `TITANIA_CODEPAGE` | Derived from `TITANIA_LOCALE` | Override the ANSI/OEM code page (a number like `932`/`1252`, or `utf8`); `TITANIA_CODEPAGE` wins. |
 | `TITANIA_WINENV_<NAME>` | *(unset)* | Pass `<NAME>=<value>` directly into the Windows process environment, bypassing host-env filtering. |
 | `TITANIA_SHORTCUTS` | `1` (enabled) | `0` disables automatic `.desktop` menu entry sync when installers exit. |
@@ -62,6 +62,7 @@ titania [OPTIONS] [--] program.exe [args...]
 | `TITANIA_DLLOVERRIDES` | *(unset)* | Semicolon-separated `name[,name...]=b\|n` rules (`b` = builtin, `n` = native only; a trailing `*` matches a prefix). `WINEDLLOVERRIDES` is read too; this one wins. |
 | `TITANIA_BUNDLED` | `1` (enabled) | `0` disables Titania's bundled DXVK, VKD3D-Proton, dxvk-nvapi, d7vk, and `lsteamclient`. |
 | `TITANIA_PROTON` | Auto-discovered in Steam | Path to a Proton directory for shared files/fonts; `0` disables Proton integration. |
+| `TITANIA32`, `TITANIA64` | Found beside this runtime | The runtime of the other architecture: the 64-bit one starts 32-bit programs with `TITANIA32`, the 32-bit one 64-bit programs with `TITANIA64`. |
 | `TITANIA_WINE_DLLS` | Auto (bundled / Proton / system Wine) | Colon-separated directories searched for pure-Windows PE DLLs (e.g. `lsteamclient`). |
 | `TITANIA_GDIPLUS` | `builtin` | `builtin` uses Titania's native `gdiplus.dll`; `proton` loads Proton/Wine's PE `gdiplus.dll`. |
 | `TITANIA_VKD3D_PATH` | Bundled `deps/vkd3d` or system | Directory containing `libvkd3d-utils.so.1` for `d3dcompiler`; `0` disables it. |
@@ -122,7 +123,7 @@ titania [OPTIONS] [--] program.exe [args...]
 | `TITANIA_CREDENTIALS` | Auto (`secret-service` if D-Bus available, else `file`) | Credential Manager backend: `secret-service` or `file`. |
 | `TITANIA_WEBAUTHN_PLATFORM` | `0` (off) | `1` offers a software platform authenticator for passkeys. |
 | `TITANIA_PRINT_CUPS` | `1` (on) | `0` disables CUPS printer enumeration (only the built-in PDF printer remains). |
-| `TITANIA_WPAD_URL` | *(unset, falls back to `WPAD_URL`)* | Explicit WPAD PAC URL for WinINet/WinHTTP proxy auto-discovery. |
+| `TITANIA_WPAD_URL` | *(unset, falls back to `WPAD_URL`, then `AUTO_PROXY_URL`)* | Explicit WPAD PAC URL for WinINet/WinHTTP proxy auto-discovery. |
 | `TITANIA_IO_URING` | `1` (on when kernel supports it) | `0` disables `io_uring` async file I/O (uses synchronous path); `always` forces `io_uring`. |
 | `TITANIA_TICK_MS` | `1` (ms) | `KUSER_SHARED_DATA` clock update interval (`1` to `15.625` ms). |
 | `TITANIA_WAIT_SPIN_US` | `20` (µs) | How long a waiting thread spins before it sleeps (`0`: not at all). |
@@ -150,7 +151,9 @@ titania [OPTIONS] [--] program.exe [args...]
 | `TITANIA_MILESTONES` | `0` (off) | `1` logs one-time startup/runtime lifecycle milestones. |
 | `TITANIA_XP_STATS` | `0` (off) | `1` logs cross-process swapchain present/commit/display timings. |
 | `TITANIA_ABORT_AFTER` | `0` (off) | Dump all thread stacks (and relay ring if enabled) and abort after `N` seconds. |
-| `TITANIA_PAUSE_ON_FAULT` | `0` (off) | Set to sleep 30 s on the first unhandled fault (for attaching a debugger). |
+| `TITANIA_PAUSE_ON_FAULT` | `0` (off) | 32-bit programs only: sleeps 30 s at an exception that is logged (once, for attaching a debugger). |
+| `WINEDEBUG` | *(unset)* | Debug channels of Wine's and Proton's own modules (e.g. `warn+steam,-fixme`). |
+| `TITANIA_REDIST_CMDLINE_LOG` | `0` (off) | `1` logs the command line and the temp directories of each started program (Titania sets it for the installers it runs). |
 | `TITANIA_LOADER_POISON` | `0` (off) | `1` poisons unloaded module structures to catch loader use-after-free bugs. |
 | `TITANIA_SCHED_STDERR` | `0` (off) | Set to keep Task Scheduler / service child stderr attached instead of redirecting to `/dev/null`. |
 | `DXVK_*`, `VKD3D_*` | | DXVK's and VKD3D-Proton's own variables reach them unchanged (`DXVK_LOG_LEVEL`, `DXVK_HUD`, `VKD3D_DEBUG`, ...). |
@@ -163,12 +166,14 @@ These mean the same as in Proton (details: the head of `src/proton.cpp`):
 |---|---|
 | `PROTON_NO_D3D11`, `PROTON_NO_D3D10` | Do not provide these Direct3D versions |
 | `PROTON_NO_D7VK` | No d7vk: `ddraw.dll` is Titania's own DirectDraw (2D) |
-| `PROTON_DISABLE_NVAPI`, `PROTON_FORCE_NVAPI` | NVAPI off, or on for any GPU (default: on for NVIDIA GPUs) |
+| `PROTON_DISABLE_NVAPI`, `PROTON_ENABLE_NVAPI=0`, `PROTON_FORCE_NVAPI` | NVAPI off (the first two), or on for any GPU (default: on for NVIDIA GPUs) |
+| `PROTON_FSR4_UPGRADE`, `FSR4_UPGRADE` | `1`: games with FSR 3.1 use AMD's FSR 4 library, if the GPU and driver can and an `amdxcffx64.dll` is found |
 | `PROTON_HIDE_NVIDIA_GPU`, `PROTON_HIDE_AMD_GPU`, `PROTON_HIDE_INTEL_GPU` | Report another GPU vendor |
 | `PROTON_FORCE_LARGE_ADDRESS_AWARE` | 4 GiB address space for every 32-bit program |
 | `PROTON_HEAP_ZERO_MEMORY` | `HeapAlloc` always returns zeroed memory |
 | `PROTON_CPU_TOPOLOGY=N[:c0,c1,...]` | The program sees N CPUs |
 | `PROTON_DISABLE_LSTEAMCLIENT` | No Steam client bridge |
 
-`PROTON_LOG`, `PROTON_LOG_DIR` and the Steam tool's own variables: [STEAM.md](STEAM.md). `PROTON_USE_WINED3D` and `PROTON_NO_D8VK` are ignored:
+`PROTON_LOG`, `PROTON_LOG_DIR` and the Steam tool's own variables: [STEAM.md](STEAM.md). `PROTON_USE_WINED3D`,
+`PROTON_USE_WINED3D11` and `PROTON_NO_D8VK` are ignored:
 Titania never uses wined3d.

@@ -12,13 +12,14 @@ exports that Windows has and Titania does not: [missing/](../missing/README.md).
 - 64-bit and 32-bit PE programs, .NET Framework and .NET through Microsoft's own runtimes, C++ exceptions and SEH with hardware faults.
 - Microsoft's redistributables (VC++, DirectX June 2010, MSXML 4, .NET, ...) are installed before a program that needs them
   starts: checked download, silent installation, progress window. There are no builtins of them.
-- Child processes with exact command line, environment, inherited handles of every type, jobs, suspended start.
+- Child processes with exact command line, environment, inherited handles of every type, jobs (time and CPU rate limits are stored, not enforced), suspended start.
 - The debugger API: child or attached process, all debug events, thread contexts, single steps, hardware breakpoints, minidumps.
 - System calls that a program makes itself (Windows 11's numbers), ntdll's stubs readable as on Windows, WOW64's
   `call fs:[0xC0]`, the process instrumentation callback of 64-bit programs.
 - Windows services (`CreateService`, MSI's service tables, `sc.exe`): real processes, dependencies, automatic start once per host boot.
-- Task Scheduler: the 2.0 COM interfaces, the 1.0 interfaces (`mstask`), `schtasks.exe`; triggers by time, day, week, month, registration,
-  logon and boot. Not run: COM handler actions, event and idle triggers.
+- Task Scheduler: the 2.0 COM interfaces and `schtasks.exe`; triggers by time, day, week, month, registration,
+  logon and boot. Not run: COM handler actions, event and idle triggers, and tasks made
+  through the 1.0 interfaces (`mstask`), which only store them.
 
 ## Kernel objects, files, IPC ([sync.md](sync.md), [registry.md](registry.md), [identity.md](identity.md))
 
@@ -46,14 +47,14 @@ exports that Windows has and Titania does not: [missing/](../missing/README.md).
 
 ## Audio, video, input ([com-audio.md](com-audio.md), [gamepads.md](gamepads.md))
 
-- WASAPI, spatial audio, waveOut/waveIn, MIDI, MCI, DirectSound, DirectMusic, XAudio2 2.8/2.9 and X3DAudio on PipeWire.
-- Media Foundation, DirectShow and the Windows Media Format SDK on FFmpeg, with hardware decoding.
+- WASAPI, spatial audio, waveOut/waveIn, MIDI, MCI, DirectSound, XAudio2 2.8/2.9 and X3DAudio on PipeWire.
+- Media Foundation, DirectShow and the Windows Media Format SDK's readers on FFmpeg, with hardware decoding.
 - XInput, DirectInput, Windows.Gaming.Input, raw input and HID with hotplug and rumble; WinUSB and serial devices.
 
 ## COM, network, security ([com-audio.md](com-audio.md), [net.md](net.md))
 
 - COM in the process and in other processes, OLE Automation, OLE documents, MSXML, the scripting engines.
-- Winsock with overlapped sockets, WinHTTP, WinINet, the HTTP server API, IP Helper, WebSocket.
+- Winsock with overlapped sockets, WinHTTP, WinINet, the HTTP server API (no `https` URLs), IP Helper, WebSocket.
 - CNG, CryptoAPI, certificates, Schannel, DPAPI, the Credential Manager on the Secret Service.
 - TPM: `Tbsi_GetDeviceInfo` and WMI report the TPM of the host, but Titania sends no command to it: creating a context returns
   `TBS_E_TPM_NOT_FOUND`. The "Microsoft Platform Crypto Provider" can be opened and queried and has no keys; making or importing

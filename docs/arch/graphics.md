@@ -279,7 +279,8 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   submit and flush (amdgpu resets the GPU for the whole desktop after 2 s), bands of 2^27, 2^34 and 8192 passes per top-level draw
   (more: `E_OUTOFMEMORY`); shader loops have fixed bounds. Bitmaps below a colour management effect keep their encoding (lists do not). Unknown and missing effects (turbulence, most of the lighting effects,
   convolve, histogram, the photo effects) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; effects of the application work through
-  `RegisterEffectFromString` (`RegisterEffectFromStream` is `E_NOTIMPL`); ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
+  `RegisterEffectFromString` (`RegisterEffectFromStream` is `E_NOTIMPL`) for source transforms and one pixel shader over the first input
+  bitmap; its constants and resource textures, further inputs, vertex and compute shaders are stored and not used; ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
 - **Interface versions**: up to `ID2D1Factory7`, `ID2D1Device6`, `ID2D1DeviceContext6` and `ID2D1ColorContext1` (one object each answers
   every version; every `CreateDevice`/`CreateDeviceContext` makes the same object). Geometry realisations hold the geometry and stroke and are
   drawn through the mask cache. `ID2D1Device2::GetDxgiDevice` refuses (`D2DERR_INVALID_CALL`) on the device HWND, DC and WIC targets share,
@@ -287,7 +288,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   texture of its pixel box, copies the target's box into another and writes the Blend effect of the two back over the box
   (`BOUNDED_SOURCE_COPY`); into a command list it is `E_NOTIMPL`. Colour contexts from a DXGI colour space (RGB ones only) or a simple
   profile have no ICC profile. Not made yet (`E_NOTIMPL`, out pointer cleared; drawing a foreign one is `E_INVALIDARG` at `EndDraw`):
-  3D lookup tables, colour bitmap and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing). Tested in `tests/d2d1_factory7.c`.
+  3D lookup tables, colour bitmap and SVG glyph images (DirectWrite has no glyph images, so those runs draw nothing; an SVG glyph style can be made and is never used). Tested in `tests/d2d1_factory7.c`.
 - **SVG documents** (`d2d1_svg.cpp`): `ID2D1DeviceContext5::CreateSvgDocument` reads the stream with libxml2 (no network, no
   external entities or DTDs, depth 256, 2^18 elements, 64 MiB; malformed XML or a root other than `<svg>`: `E_INVALIDARG`).
   `ID2D1SvgDocument`/`ID2D1SvgElement` and the attribute objects (`ID2D1SvgPaint`, `StrokeDashArray`, `PointCollection`,
@@ -301,7 +302,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   ellipse/line/polyline/polygon/path, `<use>` (cycles and 32 levels refused), linear and radial gradients (stops of the gradient
   itself; `href` chains between gradients not followed), `display`/`visibility`. A document of another factory is
   `D2DERR_WRONG_FACTORY` at `EndDraw`. Not drawn: clip paths, images, CSS `style`. Tested in `tests/d2d1_svg.c`.
-- Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- Not yet: printing (`ID2D1PrintControl` takes the pages and prints nothing). Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
@@ -498,7 +499,7 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   window keeps its `wl_surface` and so its picture: `tt_vk_keep_child` hands it from the old Vulkan surface to the new one
   (also when the animator makes its own swapchain). The alpha mode UNSPECIFIED means IGNORE. (Bug: the round
   corners of a launcher's web view were black. `tests/test_dcomp_alpha_1440.cpp`)
-- One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting
+- One compose + present per target at a time: a second thread composing, presenting
   or resizing the same target waits for the first present (0.5 s at most, then the presenting thread
   composes for it); `DXGI_PRESENT_DO_NOT_WAIT` gets `DXGI_ERROR_WAS_STILL_DRAWING` instead. Composing
   uses the content device's immediate context: Commit on the rendering thread or with multithread

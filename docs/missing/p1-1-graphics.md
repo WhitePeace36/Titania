@@ -6,8 +6,8 @@
 
 ## Contents
 
-- [Direct3D 10 helper DLLs (d3d10, d3d10_1)](#direct3d-10-helper-dlls-d3d10-d3d101): 0 missing, 0 stubs
-- [Shader compiler (d3dcompiler_46/47)](#shader-compiler-d3dcompiler4647): 0 missing, 0 stubs
+- [Direct3D 10 helper DLLs (d3d10, d3d10_1)](#direct3d-10-helper-dlls-d3d10-d3d10_1): 0 missing, 0 stubs
+- [Shader compiler (d3dcompiler_46/47)](#shader-compiler-d3dcompiler_4647): 0 missing, 0 stubs
 - [DirectDraw and Direct3D 3 to 7 (ddraw, d3dim, d3drm)](#directdraw-and-direct3d-3-to-7-ddraw-d3dim-d3drm): 0 missing, 0 stubs
 - [Display kernel thunks (gdi32 D3DKMT*, dxcore)](#display-kernel-thunks-gdi32-d3dkmt-dxcore): 0 missing, 0 stubs
 - [OpenGL helpers (opengl32 stubs, glu32, OpenCL)](#opengl-helpers-opengl32-stubs-glu32-opencl): 0 missing, 0 stubs
@@ -36,7 +36,7 @@ Nothing missing by this count.
 
 **Functional work (not single functions)**
 
-- [ ] Decide whether Microsoft's d3dcompiler_47.dll can be installed instead of the builtin (license; review N5).
+- [ ] Decide whether Microsoft's d3dcompiler_47.dll can be installed instead of the builtin (license).
 
 Nothing missing by this count.
 
@@ -52,7 +52,7 @@ Nothing missing by this count.
 
 **Functional work (not single functions)**
 
-- [ ] A second source for the D3DX DLLs when Microsoft's DirectX June 2010 download is unreachable (review N2).
+- [ ] A second source for the D3DX DLLs when Microsoft's DirectX June 2010 download is unreachable.
 
 Nothing missing by this count.
 

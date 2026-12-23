@@ -23,8 +23,7 @@ recorded; run it again with other programs before you plan work from it.
 ## Known differences
 
 - **32-bit programs: `NtSetInformationProcess(ProcessInstrumentationCallback)`** returns `STATUS_NOT_SUPPORTED` (for another
-  process without `SeDebugPrivilege`: `STATUS_PRIVILEGE_NOT_HELD`). WOW64 has no 32-bit callback: Windows calls a 64-bit one
-  from its 64-bit side. 64-bit programs have the real callback (`src/instrcb.cpp`); it is not called for
+  process without `SeDebugPrivilege`: `STATUS_PRIVILEGE_NOT_HELD`). 64-bit programs have the real callback (`src/instrcb.cpp`); it is not called for
   `KiUserCallbackDispatcher`, because user32 makes no win32k system calls here, nor for Win32 functions, whose ntdll calls
   are direct calls inside the runtime.
 - **VMR-9 renderless on a Direct3D 9 device without `D3DCREATE_MULTITHREADED`**: Windows requires the flag. DXVK does not lock

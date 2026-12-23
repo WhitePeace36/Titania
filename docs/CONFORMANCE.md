@@ -135,7 +135,7 @@ gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv     # reg
 ## Results
 
 `make conformance-doc` remakes this table from the expected results. The units that count as missing are tests of DLLs that
-Titania does not ship: Microsoft's redistributables (VC++, ATL, MFC, D3DX, XAudio2, XACT).
+Titania does not ship: Microsoft's redistributables (VC++ with `msvcp60`, ATL, MFC, D3DX, `d3dxof`, `d3dcompiler_42`/`43`, XAudio2, XACT, MSXML 4).
 
 <!-- table: make conformance-doc -->
 | test | units | x64: ok / failures / crash or time-out / missing | i386 |

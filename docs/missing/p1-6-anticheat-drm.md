@@ -28,7 +28,7 @@
 
 - [x] BattlEye on by default like Easy Anti-Cheat (src/anticheat.cpp ac_switches: be = all < 0 ? 1 : all; docs/ANTICHEAT.md, README.md, docs/arch/README.md).
 - [ ] One online session each in an Easy Anti-Cheat and a BattlEye title (needs the maintainer's account).
-- [x] Steam: ship lsteamclient so Steam games run without an installed Proton (review G1, docs/STEAM.md 80).
+- [x] Steam: ship lsteamclient so Steam games run without an installed Proton (docs/STEAM.md).
 
 Nothing missing by this count.
 

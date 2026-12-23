@@ -7,7 +7,7 @@
 ## Contents
 
 - [Core Audio and real-time audio (mmdevapi, avrt, ksuser, Windows.Media.Devices)](#core-audio-and-real-time-audio-mmdevapi-avrt-ksuser-windowsmediadevices): 0 missing, 0 stubs
-- [XAudio2 2.8/2.9 and audio effects (xaudio2_8, xaudio2_9, hrtfapo, x3daudio)](#xaudio2-2829-and-audio-effects-xaudio28-xaudio29-hrtfapo-x3daudio): 0 missing, 0 stubs
+- [XAudio2 2.8/2.9 and audio effects (xaudio2_8, xaudio2_9, hrtfapo, x3daudio)](#xaudio2-2829-and-audio-effects-xaudio2_8-xaudio2_9-hrtfapo-x3daudio): 0 missing, 0 stubs
 - [DirectSound (dsound, dsdmo)](#directsound-dsound-dsdmo): 0 missing, 0 stubs
 - [DirectMusic (dmusic, dmime, dmloader, dmsynth, dmstyle, dmband, dmcompos, dswave, dmscript)](#directmusic-dmusic-dmime-dmloader-dmsynth-dmstyle-dmband-dmcompos-dswave-dmscript): 0 missing, 0 stubs
 - [Windows Multimedia (winmm, msacm32, midimap, MCI)](#windows-multimedia-winmm-msacm32-midimap-mci): 0 missing, 0 stubs

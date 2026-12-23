@@ -139,7 +139,7 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   period on average (`TITANIA_MIDI_STATS=1` prints callback times,
   `TITANIA_MIDI_DUMP=file.wav` records the output). `midiStream*` handles have a player thread
   each (tempo, PPQN/SMPTE time division, `MEVT_F_CALLBACK`, pause/restart/stop, positions).
-  DirectMusic (`src/dmusic.cpp`) plays through the same synthesiser.
+  DirectMusic (`src/dmusic.cpp`): the objects answer, but nothing is heard yet; only `IDirectMusicSynth::Render` gives samples.
 - **MCI** (`src/winmm_mci.cpp`): `mciSendString`/`mciSendCommand` A/W on builtin drivers:
   waveaudio (WAV files through waveOut and the ACM mapper), sequencer (standard MIDI files on the
   MIDI mapper, tempo map, controller chase on seek), mpegvideo/avivideo (the audio of anything
@@ -254,7 +254,8 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   `MF_SINK_WRITER_ASYNC_CALLBACK`. `src/mfbuffer.cpp`: system-memory 2D buffers (64/128-byte pitch,
   contiguous copies), `MFCreateMediaBufferFromMediaType`, the video sample allocator over tracked
   samples (textures of the DXGI manager's device, or 2D buffers). Decoding uses the GPU where it can (`TITANIA_HWVIDEO`: VA-API by default, `vulkan`, or `0` for the CPU). Not yet: `ICodecAPI`,
-  time-stretched audio at rates other than 1 (muted), tee nodes, custom EVR presenters and mixers in the media session.
+  time-stretched audio at rates other than 1 (muted), tee nodes, custom EVR presenters and mixers in the media session. The sink
+  writer's `GetTransformForStream` returns a transform beside the encoder that runs: settings on it change nothing.
 
 ## Media Foundation video for games
 
@@ -269,7 +270,8 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   session starts. The engine's own thread sends every `IMFMediaEngineNotify` event (SEEKING from inside
   `SetCurrentTime`, as Windows); a paused seek briefly runs the session muted to present the new frame.
   `TransferVideoFrame` letterboxes the newest frame with libswscale into BGRA/RGBA/NV12 textures
-  (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the windowless swap chain mode, D3D12 textures, balance (stored, not applied) and stereo 3D.
+  (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the windowless swap chain mode, D3D12 textures,
+  balance (stored, not applied), stereo 3D, media source extensions (appended data is not played) and media keys (no decryption).
 
 ## DirectShow
 
@@ -293,7 +295,9 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   its MediaStreamFilter, whose stream pins fill the application's samples on `IStreamSample::Update`
   (video frames copied upright into the sample's DirectDraw surface at their time on the graph clock,
   audio bytes queued and copied into `IAudioData`); the end-of-stream handle is the graph's event in
-  `AM_MEDIAEVENT_NONOTIFY` mode (signalled at `EC_COMPLETE`). Not yet: `CLSID_AMMediaTypeStream`. 32-bit programs play through the same code on
+  `AM_MEDIAEVENT_NONOTIFY` mode (signalled at `EC_COMPLETE`). Not yet: `CLSID_AMMediaTypeStream`; frame stepping
+  (accepted, no effect); `IAMStreamSelect` except on the MPEG-1 splitter; the mixer settings of VMR-7, VMR-9 and EVR (alpha, order, output
+  rectangle, background colour, bitmap, picture controls: stored, not drawn). 32-bit programs play through the same code on
   the 32-bit FFmpeg that `packaging/ffmpeg.sh` builds (its decoders, encoders and muxers are listed there).
 
 ## Windows Media Format SDK
@@ -309,4 +313,5 @@ ALSA audio path ([UNSUPPORTED.md](../UNSUPPORTED.md)).
   `WMT_CLOSED` unless it is called from that thread (an `Open` from another thread then waits for it
   to end). No reader lock is held while the application's allocator or callbacks run, and a sample
   read before `SetOutputProps` is dropped; `Start(WM_START_CURRENTPOSITION)` resumes from where
-  playback stopped, keeping the sample already read. The writer (`WMCreateWriter`) and its file and network sinks are there too. Not yet: network sources, DRM.
+  playback stopped, keeping the sample already read. Not yet: the writer, its sinks and the
+  indexer (they accept every call and write nothing), network sources, DRM.

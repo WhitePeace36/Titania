@@ -83,6 +83,7 @@ tools) talks to `/dev/hidraw*`.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
 - **winusb.dll** (`src/winusb.cpp`): USB devices of the host are listed with a WinUSB interface (`src/devenum.cpp`) and used through
   usbfs, opened only when a program opens one. An interface that a Linux driver holds is taken only with `TITANIA_WINUSB_DETACH=1`.
+  Pipe policies are stored, not used: every bulk transfer ends after 5 s.
 - The HID node of a pad that XInput serves carries `&IG_00`, as xinputhid's does, so programs that use both skip the HID view of it.
 
 ## GameInput (`src/gameinput.cpp`, `src/wnf.cpp`; redist entry `gameinput`)

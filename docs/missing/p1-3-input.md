@@ -6,10 +6,10 @@
 
 ## Contents
 
-- [XInput (xinput1_1 to 1_4, xinput9_1_0, xinputuap)](#xinput-xinput11-to-14-xinput910-xinputuap): 1 missing, 0 stubs
+- [XInput (xinput1_1 to 1_4, xinput9_1_0, xinputuap)](#xinput-xinput1_1-to-1_4-xinput9_1_0-xinputuap): 1 missing, 0 stubs
 - [DirectInput (dinput, dinput8)](#directinput-dinput-dinput8): 0 missing, 0 stubs
 - [HID and USB (hid, winusb)](#hid-and-usb-hid-winusb): 0 missing, 0 stubs
-- [Device enumeration (setupapi SetupDi*, cfgmgr32 CM_*)](#device-enumeration-setupapi-setupdi-cfgmgr32-cm): 0 missing, 0 stubs
+- [Device enumeration (setupapi SetupDi*, cfgmgr32 CM_*)](#device-enumeration-setupapi-setupdi-cfgmgr32-cm_): 0 missing, 0 stubs
 - [Pointer, touch and pen input (user32)](#pointer-touch-and-pen-input-user32): 0 missing, 0 stubs
 - [Windows.Gaming.Input and Game Bar (WinRT)](#windowsgaminginput-and-game-bar-winrt): 0 missing, 0 stubs
 
