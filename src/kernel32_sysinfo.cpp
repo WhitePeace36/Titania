@@ -827,7 +827,7 @@ static std::unordered_map<uint64_t, uint64_t> thread_exit_ft_map;
 
 static uint64_t finished_thread_exit_ft(const tt_thread *thr, uint64_t cft)
 {
-    uint64_t key = ((uint64_t)(uintptr_t)thr) ^ (cft * 0x9E3779B97F4A7C15ull);
+    uint64_t key = thr->serial;   /* (not its address and creation time: the next thread can have both, and got the exit time of this one) */
     tt::ScopedLock lk(thread_exit_ft_lock);
     auto it = thread_exit_ft_map.find(key);
     if (it != thread_exit_ft_map.end()) return it->second;

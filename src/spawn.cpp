@@ -218,7 +218,7 @@ tt_object *process_object(pid_t pid)
         o->u.process.pid = pid;
         o->u.process.pidfd = -1;
         uint64_t cft = 0, ut = 0, kt = 0;
-        if (!read_pid_stat_times(pid, &ut, &kt, &cft)) cft = tt_now_ft100();
+        if (!read_pid_stat_times(pid, &ut, &kt, &cft)) cft = tt_kuser_system_time();   /* the exit time's clock */
         tt::ScopedLock lk(proc_times_lock);
         proc_times_map[o] = { cft, 0, kt, ut };
     }

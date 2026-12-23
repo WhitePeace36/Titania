@@ -1170,7 +1170,7 @@ static tt_thread *thread_alloc(void)
 #endif
     t->exit_code = STILL_ACTIVE;
     t->refs = 1;   /* the host thread's */
-    t->create_time = tt_now_ft100();
+    t->create_time = tt_kuser_system_time();   /* the exit times' clock (bug: a finer one, a thread that ended at once ended in the future) */
     return t;
 }
 /* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap

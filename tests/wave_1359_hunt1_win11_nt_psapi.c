@@ -303,6 +303,24 @@ static void test_thread_last_and_times(void)
               e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
         CloseHandle(th);
     }
+    /* nor when it ended at once (bug: its creation time came from the finer clock, and the exit time is never below it);
+     * the next thread, often in the same memory and the same tick, has times of its own */
+    for (int i = 0; i < 40; i++) {
+        BOOL sleeps = i & 1;
+        th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)(sleeps ? (void *)Sleep : (void *)GetCurrentThreadId), (void *)(ULONG_PTR)(sleeps ? 20 : 0), 0, NULL);
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "short thread");
+        if (!th) break;
+        FILETIME c, e, k, u, now;
+        CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(short)");
+        GetSystemTimeAsFileTime(&now);
+        CHECK(CompareFileTime(&c, &now) <= 0 && CompareFileTime(&e, &now) <= 0 && CompareFileTime(&e, &c) >= 0,
+              "round %d: created %lu, ended %lu, the system time is %lu", i, c.dwLowDateTime, e.dwLowDateTime, now.dwLowDateTime);
+        if (sleeps) {
+            ULARGE_INTEGER c64 = { .LowPart = c.dwLowDateTime, .HighPart = c.dwHighDateTime }, e64 = { .LowPart = e.dwLowDateTime, .HighPart = e.dwHighDateTime };
+            CHECK(e64.QuadPart - c64.QuadPart >= 150000, "round %d: a thread that slept 20 ms ended %llu00 ns after its creation", i, e64.QuadPart - c64.QuadPart);
+        }
+        CloseHandle(th);
+    }
     for (int i = 0; i < 5; i++) {   /* nor did a process */
         char exe[MAX_PATH], cmd[MAX_PATH + 32];
         STARTUPINFOA si = { sizeof si };

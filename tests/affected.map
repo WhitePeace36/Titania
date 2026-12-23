@@ -5895,6 +5895,7 @@ src/kernel32_more.cpp          ^wave_1359_hunt1_win11_nt_psapi\b
 src/kernel32_win10_txf.cpp     ^wave_1359_hunt1_win11_nt_psapi\b
 src/kernel32_nls_cal_ext.cpp   ^wave_1359_hunt1_win11_nt_psapi\b
 src/ntdll.cpp                  ^wave_1359_hunt1_win11_nt_psapi\b
+src/process.cpp                ^wave_1359_hunt1_win11_nt_psapi\b
 src/ntdll_sysinfo.cpp          ^wave_1359_hunt1_win11_nt_psapi\b
 src/ntdll_syscalls_ext.cpp     ^wave_1359_hunt1_win11_nt_psapi\b
 src/ntdll_sysadmin_syscalls.cpp ^wave_1359_hunt1_win11_nt_psapi\b
