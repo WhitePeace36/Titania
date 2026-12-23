@@ -3681,7 +3681,7 @@ static void test_child_thread(void)
         for (int i = 0; i < 20; i++) {
             if (!spawn(L"tid", 0, NULL, NULL, NULL, &pi)) { bad++; continue; }
             WaitForSingleObject(pi.hProcess, 20000);
-            if (!GetExitCodeThread(pi.hThread, &code) || code == STILL_ACTIVE || WaitForSingleObject(pi.hThread, 0) != WAIT_OBJECT_0) bad++;
+            if (!GetExitCodeThread(pi.hThread, &code) || code != pi.dwThreadId || WaitForSingleObject(pi.hThread, 0) != WAIT_OBJECT_0) bad++;   /* (the child returns its id: 259 is one too) */
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         }
         if (bad) printf("%d of 20 primary threads still active after their process ended\n", bad);
