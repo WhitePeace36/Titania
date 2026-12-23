@@ -88,6 +88,7 @@ __attribute__((constructor)) static void gl_noop_slots()
 
 enum : DWORD {
     ERROR_INVALID_PIXEL_FORMAT = 2000, ERROR_BUSY_ = 170, ERROR_INVALID_OPERATION_ = 4317,
+    ERROR_TRANSFORM_NOT_SUPPORTED_ = 2004,   /* (what wglMakeCurrent answers for the DC of a destroyed window) */
     ERROR_INVALID_VERSION_ARB = 0x2095, ERROR_INVALID_PROFILE_ARB = 0x2096,
 };
 
@@ -2344,6 +2345,20 @@ static bool fmts_compatible(int fa, int fb)
     return a.dbl == b.dbl && a.color_bits == b.color_bits && a.alpha == b.alpha &&
            a.depth == b.depth && a.stencil == b.stencil && a.samples == b.samples;
 }
+static void drop_current(void)
+{
+    if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
+    if (cur_ctx) h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    pthread_mutex_lock(&gl_lock);
+    if (cur_ctx) cur_ctx->owner = 0;
+    glsurf *od = cur_draw, *or_ = cur_read;
+    cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+    glsurf_unref_locked(od);
+    glsurf_unref_locked(or_);
+    pthread_mutex_unlock(&gl_lock);
+}
+/* What fails after the DCs were found good (a bad context, a pixel format that is not the context's) leaves no
+ * context current; a bad DC, one without a format or of a destroyed window keeps the old one (recorded, sweep112 wgl.*) */
 [[gnu::noinline]] static WINAPI bool make_current(HDC draw_dc, HDC read_dc, void *h)
 {
     if (!h) {   /* release */
@@ -2351,21 +2366,17 @@ static bool fmts_compatible(int fa, int fb)
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return false;
         }
-        if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
-        if (cur_ctx) h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        pthread_mutex_lock(&gl_lock);
-        if (cur_ctx) cur_ctx->owner = 0;
-        glsurf *od = cur_draw, *or_ = cur_read;
-        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
-        glsurf_unref_locked(od);
-        glsurf_unref_locked(or_);
-        pthread_mutex_unlock(&gl_lock);
+        drop_current();
         return true;
     }
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     /* Resolve DC validity, HWNDs, and memDC pixel formats before acquiring gl_lock (lock order). */
     bool d_valid = valid_dc(draw_dc), r_valid = (read_dc == draw_dc) ? d_valid : valid_dc(read_dc);
-    if (!d_valid || !r_valid) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    if (!d_valid || !r_valid) {
+        bool gone = !d_valid && draw_dc && draw_dc == cur_dc && cur_draw && __atomic_load_n(&cur_draw->dead, __ATOMIC_ACQUIRE);
+        tt_set_last_error(gone ? (DWORD)ERROR_TRANSFORM_NOT_SUPPORTED_ : ERROR_INVALID_HANDLE);
+        return false;
+    }
     HWND dw = tt_gdi_dc_window(draw_dc), rw = (read_dc == draw_dc) ? dw : tt_gdi_dc_window(read_dc);
     int d_dc_fmt = 0, r_dc_fmt = 0;
     if (!dw || !rw) {
@@ -2384,7 +2395,12 @@ static bool fmts_compatible(int fa, int fb)
     else if (rw) { auto it = win_format.find(rw); rfmt = it != win_format.end() ? it->second : 0; }
     else         { rfmt = r_dc_fmt; }
     auto cit = contexts.find(h);
-    if (cit == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    if (cit == contexts.end()) {
+        pthread_mutex_unlock(&gl_lock);
+        if (dfmt && rfmt) drop_current();
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
     glctx *c = cit->second;
     if (c->owner && c->owner != me) {
         pthread_mutex_unlock(&gl_lock);
@@ -2396,8 +2412,10 @@ static bool fmts_compatible(int fa, int fb)
         tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return false;
     }
-    if (!fmts_compatible(dfmt, rfmt) || (c->fmt && !fmts_compatible(c->fmt, dfmt)) || (c->is_bitmap != (dw == nullptr))) {
+    bool other = c->fmt && !fmts_compatible(c->fmt, dfmt);
+    if (other || !fmts_compatible(dfmt, rfmt) || (c->is_bitmap != (dw == nullptr))) {
         pthread_mutex_unlock(&gl_lock);
+        if (other) drop_current();
         tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return false;
     }

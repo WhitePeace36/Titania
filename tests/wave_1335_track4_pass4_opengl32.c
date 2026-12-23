@@ -357,7 +357,7 @@ static void test_opengl_core_and_wgl(void)
     DestroyWindow(hwnd);
     CHECK(wglGetCurrentContext() == ctx, "DestroyWindow cleared cur_ctx");
     SetLastError(0xdeadbeef);
-    CHECK(!wglMakeCurrent(hdc, ctx) && GetLastError() == ERROR_INVALID_HANDLE, "rebind destroyed dc should fail");
+    CHECK(!wglMakeCurrent(hdc, ctx) && GetLastError() == ERROR_TRANSFORM_NOT_SUPPORTED, "rebind destroyed dc err=%lu", (unsigned long)GetLastError());   /* (recorded: sweep112 wgl.current_window_destroyed) */
     CHECK(wglGetCurrentContext() == ctx, "failed wglMakeCurrent cleared cur_ctx");
     glClear(GL_COLOR_BUFFER_BIT);
     glFinish();

@@ -7,8 +7,8 @@
  *   2. HeapFree/LocalFree of a pointer whose preceding word looks like a glibc chunk larger than glibc's largest
  *      non-mmapped chunk fails with ERROR_INVALID_PARAMETER (bug: it reached glibc's free() and aborted).
  *   3. A SYNCHRONIZATION_BARRIER at 4 mod 8 straddling a cache line (i386 Windows alignment) works.
- *   4. OpenGL: a thread that exits with a context current releases it (bug: ERROR_BUSY for good); a failed
- *      wglMakeCurrent leaves no context current.
+ *   4. OpenGL: a thread that exits with a context current releases it (bug: ERROR_BUSY for good); a bad context
+ *      makes wglMakeCurrent leave no context current.
  *   5. A synchronous ReadDirectoryChangesW / NtNotifyChangeDirectoryFile ends with ERROR_OPERATION_ABORTED through
  *      CancelIoEx(h, NULL), CancelSynchronousIo and CloseHandle (bug: none reached it).
  *   6. WSARecvMsg / WSASendMsg read the WSAMSG's buffer count once (a racing thread changing it).
@@ -191,15 +191,18 @@ static void test_opengl(void)
     CHECK(wglDeleteContext(gl_rc));   /* (bug: ERROR_BUSY, the context leaked) */
     gl_rc = rc2;
 
-    /* a failed wglMakeCurrent leaves no context current (MSDN) */
+    /* a DC without a pixel format keeps the current context, a bad context leaves none (recorded on Windows 11, sweep112
+     * wgl.dc_without_format and wgl.rc_bad) */
     if (dc2 && rc2) {
         CHECK(wglMakeCurrent(gl_dc, rc2) && wglGetCurrentContext() == rc2);
         SetLastError(0xdeadbeef);
         CHECK(!wglMakeCurrent(dc2, rc2) && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
-        CHECK(wglGetCurrentContext() == NULL);
+        CHECK(wglGetCurrentContext() == rc2);
         CHECK(wglMakeCurrent(gl_dc, rc2));
         CHECK(!wglMakeCurrent(gl_dc, (HGLRC)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
-        CHECK(wglMakeCurrent(NULL, NULL));
+        CHECK(wglGetCurrentContext() == NULL);
+        SetLastError(0xdeadbeef);
+        CHECK(!wglMakeCurrent(NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
         CHECK(wglDeleteContext(rc2));
     }
     if (dc2) ReleaseDC(w2, dc2);
