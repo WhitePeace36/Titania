@@ -1315,7 +1315,6 @@ struct WS_USERNAME_MESSAGE_SECURITY_BINDING {
 
 enum : ULONG {   /* WS_SECURITY_PROPERTY_ID and WS_SECURITY_BINDING_PROPERTY_ID, those that are read */
     WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL            = 1,
-    WS_SECURITY_PROPERTY_SECURITY_HEADER_VERSION               = 9,    /* (a client's last) */
     WS_SECURITY_PROPERTY_EXTENDED_PROTECTION_POLICY            = 10,
     WS_SECURITY_PROPERTY_SERVICE_IDENTITIES                    = 12,   /* (the last) */
     WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME       = 6,    /* 1 none, 2 basic, 4 digest, 8 NTLM, 16 negotiate, 32 passport */

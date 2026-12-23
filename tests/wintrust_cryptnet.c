@@ -5078,8 +5078,8 @@ static void test_fwpuclnt_428(void)
     memset(&stats, 0xCC, sizeof stats);
     CHECK(p_IPsecGetStatistics0(eng, NULL) == 0x8032001Cu, "IPsecGetStatistics0 NULL -> NULL_POINTER");
     CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 0, "IPsecGetStatistics0 activeTunnels == 0");
-    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320006u, "FwpmIPsecTunnelDeleteByKey0 finds no tunnel");
-    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320006u, "TunnelDelete double -> PROVIDER_CONTEXT_NOT_FOUND");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320008u /* recorded: sweep246 */, "FwpmIPsecTunnelDeleteByKey0 finds no tunnel");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320008u, "TunnelDelete double -> NOT_FOUND");
     CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 0, "IPsecGetStatistics0 activeTunnels == 0 after delete");
 
     /* ---- 7. FwpsOpenToken0 ---- */

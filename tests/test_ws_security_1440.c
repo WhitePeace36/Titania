@@ -309,7 +309,9 @@ static void descriptions(void)
         /* SSL has one level */
         { { s }, 1, LEVEL_NONE, E_INVALIDARG }, { { s }, 1, LEVEL_SIGN, E_INVALIDARG }, { { s }, 1, LEVEL_ENCRYPT, S_OK, LEVEL_ENCRYPT },
         { { s }, 1, 0, E_INVALIDARG }, { { s }, 1, 4, E_INVALIDARG }, { { s, a }, 1, LEVEL_NONE, E_INVALIDARG }, { { s, a }, 1, LEVEL_ENCRYPT, S_OK, LEVEL_ENCRYPT },
-        { { s }, 7 /* TIMESTAMP_USAGE */, 1, S_OK, LEVEL_ENCRYPT }, { { s }, 9 /* SECURITY_HEADER_VERSION */, 1, S_OK, LEVEL_ENCRYPT },
+        /* the level is a client's only security property (sweep242, q1440.prop.SSL.security_property_*) */
+        { { s }, 2, 1, E_INVALIDARG }, { { s }, 3, 1, E_INVALIDARG }, { { s }, 4, 1, E_INVALIDARG }, { { s }, 5, 1, E_INVALIDARG }, { { s }, 6, 1, E_INVALIDARG },
+        { { s }, 7 /* TIMESTAMP_USAGE */, 1, E_INVALIDARG }, { { s }, 8, 1, E_INVALIDARG }, { { s }, 9 /* SECURITY_HEADER_VERSION */, 1, E_INVALIDARG },
         /* extended protection is a server's */
         { { s, a }, 10, 1, E_INVALIDARG }, { { s, a }, 11, 1, E_INVALIDARG }, { { s, a }, 12, 1, E_INVALIDARG }, { { s }, 13, 1, E_INVALIDARG } };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {

@@ -3788,13 +3788,18 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
             if (!lifetime_ok(pc->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
         if (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) {
-            for (const auto &c : db.callouts)
-                if (c.key == rec.action_guid && !lifetime_ok(c.owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+            const CalloutRec *co = nullptr;
+            for (const auto &c : db.callouts) if (c.key == rec.action_guid) { co = &c; break; }
+            if (!co) return FWP_E_CALLOUT_NOT_FOUND_;   /* (q1440.action.*) */
+            if (!lifetime_ok(co->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-        /* never a promise that is not kept (see the top); what a filter's callout would answer cannot be told */
-        if (rec.action_type == FWP_ACTION_BLOCK_) return ERROR_NOT_SUPPORTED;
+        /* never a promise that is not kept (see the top). A callout that no driver has registered with the filter engine blocks too
+         * (documented), and here none ever is; not one that only inspects, or when the filter has PERMIT_IF_CALLOUT_UNREGISTERED */
+        if (rec.action_type == FWP_ACTION_BLOCK_ ||
+            ((rec.action_type == FWP_ACTION_CALLOUT_TERMINATING_ || rec.action_type == FWP_ACTION_CALLOUT_UNKNOWN_) && !(rec.flags & 0x10u)))
+            return ERROR_NOT_SUPPORTED;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;
         PendingChange ch = make_filter_change(FWPM_CHANGE_ADD_, rec);
@@ -4944,7 +4949,7 @@ static WINAPI DWORD tt_FwpmIPsecTunnelDeleteByKey0(HANDLE engineHandle, const GU
     tt::ScopedLock g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    return FWP_E_NOT_FOUND_;   /* (q1440.ipsec.FwpmIPsecTunnelDeleteByKey0.unknown) */
 }
 
 /* ---- FwpsOpenToken0 ---- */

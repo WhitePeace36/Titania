@@ -1603,7 +1603,7 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
     const bool transport = seen & kTransport;
     if (transport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
     bool unprotected = false;   /* the program says so itself */
-    const ULONG last = server ? WS_SECURITY_PROPERTY_SERVICE_IDENTITIES : WS_SECURITY_PROPERTY_SECURITY_HEADER_VERSION;
+    const ULONG last = server ? WS_SECURITY_PROPERTY_SERVICE_IDENTITIES : WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL;   /* a client has no other */
     for (ULONG i = 0; i < d.propertyCount; ++i) {
         WS_SECURITY_PROPERTY p;
         if (!read_once(d.properties + i, &p) || !p.id || (ULONG)p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES) return E_INVALIDARG;

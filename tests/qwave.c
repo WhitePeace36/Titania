@@ -1775,6 +1775,8 @@ static void test_fwpuclnt_block_1440(void)
     LOAD_FWP(FwpmFilterCreateEnumHandle0);
     LOAD_FWP(FwpmFilterEnum0);
     LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+    LOAD_FWP(FwpmCalloutAdd0);
+    LOAD_FWP(FwpmCalloutDeleteByKey0);
 #undef LOAD_FWP
     static const GUID kLayer = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } };
     static const GUID kBlock = { 0x14400001, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 1 } }, kPermit = { 0x14400002, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 2 } };
@@ -1836,6 +1838,26 @@ static void test_fwpuclnt_block_1440(void)
         CHECK(n == before + commit);
     }
     CHECK(p_FwpmFilterDeleteByKey0(e, &kPermit) == ERROR_SUCCESS);
+
+    /* a callout that no driver registered blocks on Windows, unless it only inspects; one that was never added is no callout
+     * (recorded: q1440.action.*), and that is said first */
+    FWPM_CALLOUT0 co = { .calloutKey = kNone, .displayData.name = (wchar_t *)L"Callout1440", .applicableLayer = kLayer };
+    static const UINT32 callout_actions[] = { 0x5003 /* CALLOUT_TERMINATING */, 0x4005 /* CALLOUT_UNKNOWN */, 0x6004 /* CALLOUT_INSPECTION */ };
+    f.action.calloutKey = kNone;
+    for (int added = 0; added < 2; added++) {
+        if (added) CHECK(p_FwpmCalloutAdd0(e, &co, NULL, NULL) == ERROR_SUCCESS);
+        for (int i = 0; i < 3; i++) {
+            f.action.type = callout_actions[i];
+            id = 0x1234;
+            if (added && i < 2) REFUSED();
+            else if (added) CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_SUCCESS && id != 0x1234);
+            else CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_CALLOUT_NOT_FOUND && id == 0x1234);
+            FILTERS(n);
+            CHECK(n == before + (added && i == 2));
+        }
+    }
+    CHECK(p_FwpmFilterDeleteByKey0(e, &kBlock) == ERROR_SUCCESS);
+    CHECK(p_FwpmCalloutDeleteByKey0(e, &kNone) == ERROR_SUCCESS);
     CHECK(p_FwpmEngineClose0(e) == ERROR_SUCCESS);
 #undef FILTERS
 #undef REFUSED
