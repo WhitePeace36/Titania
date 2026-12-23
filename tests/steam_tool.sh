@@ -299,11 +299,20 @@ ck "uninstall removes only the tool" 'it uninstall "$TD" >/dev/null && [ ! -e "$
 ck "uninstall of a missing tool fails" '! it uninstall "$TD" 2>/dev/null'
 
 # make steam-tool-install from a tree where make steam-tool was not run (it said "not built" before);
-# only with an up-to-date build/ (no compiling here), DEPS and the tools dir in scratch
-if [ "$B" = "$PWD/build" ] && make -q build/titania build/ntdll.so build/wine64-preloader 2>/dev/null; then
+# only with an up-to-date build/ (no compiling here), the tools dir in scratch. The stand-in deps/ go to build.sh alone: as DEPS of make
+# they are another way to compile (STOOL-1: the whole runtime again, into build/). -o: a stamp that make writes each time is no change
+KEEP="-o build/.deps-mode"
+if [ "$B" = "$PWD/build" ] && make -q $KEEP runtime 2>/dev/null; then
     MV=9.9-make MT=$T/make-tools
     rm -rf "build/steam/Titania-$MV"
-    make steam-tool-install VERSION=$MV DEPS="$T/deps" STEAM_TOOLS_DIR="$MT" >"$T/make.log" 2>&1; rc=$?
+    mk() { make $KEEP "$@" steam-tool-install VERSION=$MV STEAM_ENV="BUILD=build BUILD32=build32 DEPS=$T/deps" STEAM_TOOLS_DIR="$MT"; }
+    _t=$(stat -c %Y build/titania build/.deps-mode)
+    # asked first: a call that would compile is not made
+    mk -n >"$T/make.n"; _c=$(grep -c -e " -c " -e " -o build" "$T/make.n"); : >"$T/make.log"; rc=1
+    ck "make steam-tool-install compiles nothing with an up-to-date build/" 'grep -q "build.sh build" "$T/make.n" && [ "$_c" = 0 ]'
+    [ "$_c" = 0 ] && { mk >"$T/make.log" 2>&1; rc=$?; }
+    ck "...and leaves the runtime and its stamp alone" '[ "$(stat -c %Y build/titania build/.deps-mode)" = "$_t" ]'
+    ck "make steam-tool-install passes DEPS on to build.sh" 'make -n $KEEP steam-tool-install DEPS=/some/deps | grep "build.sh build" | grep -q "DEPS=\"/some/deps\""'
     ck "make steam-tool-install builds the package first" '[ $rc -eq 0 ] && [ -x "$MT/Titania-$MV/proton" ] && [ -x "$MT/Titania-$MV/titania/x86_64/titania" ] &&
         [ -f "$MT/Titania-$MV/titania/dxvk/x64/d3d11.dll" ] || { cat "$T/make.log"; false; }'
     if [ -x build32/titania ]; then ck "make steam-tool-install: 32-bit runtime packaged" '[ -x "$MT/Titania-$MV/titania/i386/titania" ]'

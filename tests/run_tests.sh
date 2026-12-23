@@ -63,6 +63,9 @@ set -f; find "$B" -maxdepth 1 -type d -mmin +60 \( -false $left \) ! -exec test 
     find "$d" -path "*/services/svchost.lock" 2>/dev/null | while IFS= read -r f; do flock -n "$f" true || echo in use; done | grep -q . ||
         rm -rf "$d" 2>/dev/null || { chmod -R u+rwX "$d"; rm -rf "$d"; }; done' sh {} +; set +f
 nlog=0
+# No test may write what the build made: make inside a test can compile into the folder that is tested (STOOL-1)
+built() { find "$B" -maxdepth 1 \( -name '*.o' -o -name '*.so' -o -name titania -o -name .deps-mode \) -printf '%f (%TF %.8TT, %s bytes)\n' | sort; }
+BUILT=$(built)
 # SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
 # reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
 case $(( 0x$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/$$/status) & 2 )) in 0) ;; *) fail=$((fail+1))
@@ -4169,6 +4172,8 @@ par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 [ -n "$skipped" ] && printf '== skipped, not passed:\n%s' "$skipped"
+now=$(built); [ "$now" = "$BUILT" ] || cannot_run "$B is as it was before the tests" "a test wrote into it, build again: $(
+    printf '%s\n' "$BUILT" "$BUILT" "$now" | sort | uniq -u | sed -n '1,3p' | tr '\n' ' ')"
 echo "== $pass passed, $fail failed, $skip skipped"
 # a filter that matches nothing is a mistake, not a pass
 if [ -n "$TITANIA_TEST_ONLY" ] && [ -z "$TITANIA_TEST_MAYBE_NONE" ] && [ $((pass + fail + skip)) -eq 0 ]; then echo "TITANIA_TEST_ONLY selected no test"; exit 2; fi
