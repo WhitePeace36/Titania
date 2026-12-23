@@ -682,6 +682,7 @@ run "test_console_input_1440 tty (the same on a pseudo terminal, typed keys: non
 for part in 1/4 2/4 3/4 4/4; do
     run "test_console_input_1440 jobs $part (the terminal's mode after signals, stopped jobs, a parent and its child on one terminal, CancelIoEx, typed ahead without echo)" "CONSOLE JOBS OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py --jobs $part ../titania test_console_input_1440.exe
 done
+run "test_console_input_1440 events (closing the terminal and SIGTERM are CTRL_CLOSE_EVENT with its time limit)" "CONSOLE JOBS OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py --jobs events ../titania test_console_input_1440.exe
 if have_dbus; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi

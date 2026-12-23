@@ -38,6 +38,7 @@ extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' ou
 extern DWORD tt_console_input_mode(void);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);   /* kernel32.cpp */
 extern bool tt_console_attached(void);
+extern void tt_ctrl_terminal_closed(void);     /* kernel32_more.cpp */
 extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
 
 /* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
@@ -397,7 +398,7 @@ void parse_pending(bool flush_escape)
             int used = parse_escape(pending, i);
             if (used > 0) { i += (size_t)used; continue; }
             if (used == 0 && !flush_escape) break;                      /* wait for the rest */
-            if (i + 1 < pending.size() && used < 0 && (unsigned char)pending[i + 1] >= 0x20) {   /* Alt+key */
+            if (i + 1 < pending.size() && (unsigned char)pending[i + 1] >= 0x20) {   /* Alt+key */
                 unsigned ch = (unsigned char)pending[i + 1];
                 keydef k = key_of(ch);
                 push_key(k.vk, k.scan, (WCHAR)ch, LEFT_ALT | (k.shift ? SHIFT : 0));
@@ -628,6 +629,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
         if (ctrl_d) chunk = "\x04";
         shown = ctrl_d ? 0 : is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
         ended = chunk.empty() && (failed || (n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
+        if (ended && r && !pcon && (pf[0].revents & GONE)) tt_ctrl_terminal_closed();
     }
 
     pthread_mutex_lock(&qlock);
