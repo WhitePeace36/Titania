@@ -2,7 +2,8 @@
 # tests/sandbox.sh [-w DIR]... COMMAND...: a test in the sandbox AGENTS.md asks for (Z: maps the host's root). Read-only but for
 # each DIR (absolute, no spaces, not in a private directory); /tmp, /dev/shm and /run/user/<uid> are private and empty; no
 # network, compositor, sound server, session or system bus, no core dumps; what COMMAND leaves behind ends with it.
-# TITANIA_PREFIX is /tmp/pfx. Put `timeout -k 2 SECONDS` in front. Of a worktree only the build directory is writable, so that no test can delete sources:
+# TITANIA_PREFIX is /tmp/pfx. Put `timeout -k 2 SECONDS` in front. Of a worktree only the build directory is writable, so
+# that no test can delete sources:
 #   timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh
 # The private directories are mounted with huge=never where the kernel lets a user do that: with huge=always (the default of a
 # new tmpfs on some kernels, also for bwrap --tmpfs) a file takes at least 2 MB: a prefix 1 GB of memory instead of 16 MB.
