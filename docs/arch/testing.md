@@ -96,7 +96,7 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
   and write without the records in memory that the test is about (`src/http.cpp`).
 
 ## Short runs
-- `timeout -k 2 60 sh tests/sandbox.sh -w "$PWD" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh`: the sandbox of
+- `timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh`: the sandbox of
   AGENTS.md. Its private `/tmp` has no huge pages: with bwrap's own `--tmpfs` a prefix takes 1 GB of memory on kernels whose
   tmpfs default is `huge=always` (each small file 2 MB) and a third more CPU time.
 - A run with `TITANIA_TEST_ONLY` spends 0.4 s on itself. A setup (server, clips, compositor) belongs between two `#@ TAG` lines

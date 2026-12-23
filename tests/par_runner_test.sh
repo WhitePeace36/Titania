@@ -28,11 +28,15 @@ for i in 1 2 3 4; do
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
 
+t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
 out=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
 rc=$?
+t1=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
+dt=$((t1 - t0))
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
 ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
+ck "par_run --jobs 4 took ${dt} ms, under 2000" '[ "$dt" -lt 2000 ]'
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
@@ -165,7 +169,7 @@ xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format chec
 cxxeh64 fh3 noexcept (a throw leaving a noexcept function terminates before unwinding)
 no such test
 EOF
-for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' '^cxx.*\bthrow\b|(no) such' "$(printf 'hello\nsuch')" 'nothing'; do
+for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' 'fh3|loop{' '^cxx.*\bthrow\b|(no) such' "$(printf 'hello\nsuch')" 'nothing'; do
     TITANIA_TEST_ONLY=$f sh -c 'eval "$(sed -n "/^# selected NAME/,/^# run name expected/p; /^picked() {/,/^have_dbus() {/{/^have_dbus/d;p}" tests/run_tests.sh)"
         while IFS= read -r n; do selected "$n" && printf "%s\n" "$n"; done <"$1/names" >"$1/sel"
         want xwma && echo xwma >>"$1/sel"; want tls && echo tls >>"$1/sel"; :' sh "$D"
@@ -173,12 +177,29 @@ for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' '^cxx.*\bthrow\b|(no
     ck "TITANIA_TEST_ONLY='$f' selects what grep -E does" 'cmp -s "$D/sel" "$D/sel-want"' || diff "$D/sel" "$D/sel-want"
 done
 
-# 3f. tests/sandbox.sh: nothing of the host is writable, /tmp is empty, the exit code comes back, what is left behind ends
-# (the sleep would hold this pipe for 60 s)
-out=$(timeout -k 2 20 sh tests/sandbox.sh sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A /tmp /dev/shm "/run/user/$(id -u)" | grep -v ":$" | grep .
-    sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7'); rc=$?
-ck "sandbox.sh: exit code 7" '[ $rc = 7 ]'
-ck "sandbox.sh: private, empty, read-only host" '[ "$out" = "/tmp/pfx none core=1" ]' || printf '%s\n' "$out"
+# 3f. tests/sandbox.sh: only the -w directory of the host is writable, the private ones are empty, no network, no buses, no
+# compositor, no core dumps, the exit code comes back, what is left behind ends (the sleep would hold this pipe for 60 s). The same where a
+# user may not mount (bwrap's own tmpfs) and without /run/user/<uid> (a container)
+b=$PWD/${TITANIA_TEST_BUILD:-build}
+mkdir -p "$D/nomount"; printf '#!/bin/sh\nexit 1\n' >"$D/nomount/unshare"; chmod +x "$D/nomount/unshare"
+sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
+    n=$1; shift
+    out=$(WAYLAND_DISPLAY=w WAYLAND_SOCKET=9 timeout -k 2 20 "$@" tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
+        awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev
+        sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7'); rc=$?
+    ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'
+    ck "sandbox.sh$n: private, empty, read-only but for -w, no network" '[ "$out" = "rw $b
+lo
+/tmp/pfx none none unix:path=/nonexistent unix:path=/nonexistent core=1" ]' || printf '%s\n' "$out"
+}
+sandboxed "" sh
+sandboxed " (no mount)" env "PATH=$D/nomount:$PATH" sh
+sandboxed " (no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user sh
+sandboxed " (no mount, no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user --setenv PATH "$D/nomount:$PATH" sh
+for w in "" relative "/a b" /tmp/x; do
+    timeout -k 2 5 sh tests/sandbox.sh -w ${w:+"$w"} 2>"$D/w-err"; rc=$?
+    ck "sandbox.sh -w '$w': refused with its message" '[ $rc = 125 ] && grep -qF "sandbox.sh: -w '"'$w'"':" "$D/w-err"' || cat "$D/w-err"
+done
 # 3g. A test that ends by a signal leaves no core dump (bug: 5 s for each of them, 25 s in one test)
 ck "run_tests.sh: tests start without core dumps" '[ "$(prlimit --core=unlimited: sh -c "$(grep "^prlimit --pid" tests/run_tests.sh)
     exec prlimit --core -o SOFT --noheadings" | tr -d " ")" = 1 ]'
