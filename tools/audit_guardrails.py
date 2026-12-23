@@ -330,6 +330,24 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetRawInputBuffer",
         "tt_GetRawInputData",
     ),
+    "msvcrt.o": (
+        "tt_memcmp",
+        "tt_memchr",
+    ),
+    "msvcrt_str.o": (
+        "tt_strlen",
+        "tt_strnlen",
+        "tt_strchr",
+        "tt_strrchr",
+        "tt_strcmp",
+        "tt_strncmp",
+        "tt_crt_wcslen",
+        "tt_wcsnlen",
+        "tt_wcscmp",
+        "tt_wcsncmp",
+        "tt_wcschr",
+        "tt_wcsrchr",
+    ),
 }
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack

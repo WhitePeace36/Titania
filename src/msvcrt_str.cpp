@@ -1,6 +1,7 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
 #include "util/endian.h"
+#include "util/page_scan.h"
 #include "util/rwlock.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
@@ -9,46 +10,35 @@
 
 /* ------------------------------------------------------------------ narrow strings */
 
-/* no_sanitize_address/thread: the aligned 8-byte SWAR loads read past the terminator on purpose (make asan/tsan) */
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"), no_sanitize_address, no_sanitize_thread)) size_t tt_strlen(const char *s)
+/* callers pass WCHAR strings from packed structs (PIDLs, dialog templates) at odd addresses */
+template <class C> static inline C rd_ch(const C *p) { C v; memcpy(&v, p, sizeof v); return v; }
+/* what tt_scan stops at: the end, or c or the end; what tt_mismatch goes on for: the same character, not the end,
+ * and the same without the case of A-Z */
+template <class C> TT_SCAN_INLINE size_t scan_len(const C *s, size_t n)
 {
-    const char *p = s;
-#ifdef __x86_64__
-    while ((uintptr_t)p & 7u) { if (!*p) return (size_t)(p - s); p++; }
-    for (;;) {
-        uint64_t w;
-        memcpy(&w, p, 8);
-        if ((w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull) {
-            for (int i = 0; i < 8; i++) if (!p[i]) return (size_t)(p - s) + (size_t)i;
-        }
-        p += 8;
-    }
-#else
-    while (*p) p++;
-    return (size_t)(p - s);
-#endif
+    return tt_scan(s, n, [](__m128i v) TT_SCAN_FN { return tt_scan_eq<C>(v, _mm_setzero_si128()); });
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"), no_sanitize_address, no_sanitize_thread)) size_t tt_strnlen(const char *s, size_t n)
+template <class C> TT_SCAN_INLINE const C *scan_chr(const C *s, C c)
 {
-    const char *p = s;
-    size_t rem = n;
-#ifdef __x86_64__
-    while (rem && ((uintptr_t)p & 7u)) {
-        if (!*p) return (size_t)(p - s);
-        p++; rem--;
-    }
-    while (rem >= 8) {
-        uint64_t w;
-        memcpy(&w, p, 8);
-        if ((w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull) {
-            for (int i = 0; i < 8; i++) if (!p[i]) return (size_t)(p - s) + (size_t)i;
-        }
-        p += 8; rem -= 8;
-    }
-#endif
-    while (rem && *p) { p++; rem--; }
-    return (size_t)(p - s);
+    __m128i k = tt_scan_all(c);
+    s += tt_scan(s, SIZE_MAX, [k](__m128i v) TT_SCAN_FN { return _mm_or_si128(tt_scan_eq<C>(v, k), tt_scan_eq<C>(v, _mm_setzero_si128())); });
+    return rd_ch(s) == c ? s : nullptr;
 }
+/* compares mostly end at the first character: looked at alone, before the vector work */
+template <class C> TT_SCAN_INLINE size_t scan_cmp(const C *a, const C *b, size_t n)
+{
+    if (n && (rd_ch(a) != rd_ch(b) || !rd_ch(a))) return 0;
+    return tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_andnot_si128(tt_scan_eq<C>(u, _mm_setzero_si128()), tt_scan_eq<C>(u, v)); });
+}
+static inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
+TT_SCAN_INLINE size_t scan_icmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    if (n && (ascii_lower(rd_ch(a)) != ascii_lower(rd_ch(b)) || !rd_ch(a))) return 0;
+    return tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN {
+        return _mm_andnot_si128(_mm_cmpeq_epi16(u, _mm_setzero_si128()), _mm_cmpeq_epi16(tt_scan_lower<WCHAR>(u), tt_scan_lower<WCHAR>(v))); });
+}
+static CDECL TT_SCAN_FN size_t tt_strlen(const char *s) { return scan_len((const uint8_t *)s, SIZE_MAX); }
+static CDECL TT_SCAN_FN size_t tt_strnlen(const char *s, size_t n) { return scan_len((const uint8_t *)s, n); }
 /* _stricmp/_strnicmp: every byte through the locale's tolower, as the CRT's _stricmp_l. In the "C" and UTF-8 locales
  * that is A-Z only, which is glibc's strcasecmp in the host's "C" locale.
  * NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
@@ -106,25 +96,8 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
     e[i] = '\0';
     return d;
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strchr(const char *s, int c)
-{
-    unsigned char ch = (unsigned char)c;
-    for (;; s++) {
-        unsigned char b = (unsigned char)*s;
-        if (b == ch) return (char *)s;
-        if (!b) return nullptr;
-    }
-}
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strrchr(const char *s, int c)
-{
-    unsigned char ch = (unsigned char)c;
-    const char *last = nullptr;
-    for (;; s++) {
-        unsigned char b = (unsigned char)*s;
-        if (b == ch) last = s;
-        if (!b) return (char *)last;
-    }
-}
+static CDECL TT_SCAN_FN char *tt_strchr(const char *s, int c) { return (char *)scan_chr((const uint8_t *)s, (uint8_t)c); }
+static CDECL TT_SCAN_FN char *tt_strrchr(const char *s, int c) { return (char *)tt_scan_last((const uint8_t *)s, (uint8_t)c); }
 static CDECL __attribute__((noinline)) char *strstr_slow_ms(const char *s, const char *n)
 {
     return (char *)strstr(s, n);
@@ -402,8 +375,6 @@ static CDECL int tt_rand_s(unsigned *v)
 }
 
 void tt_trace_env(const char *api, const char *name, const void *caller, bool found);   /* process_env.cpp (TITANIA_DEBUG=1) */
-/* callers pass WCHAR strings from packed structs (PIDLs, dialog templates) at odd addresses */
-template <class C> static inline C rd_ch(const C *p) { C v; memcpy(&v, p, sizeof v); return v; }
 template <class C> static inline void wr_ch(C *p, C v) { memcpy(p, &v, sizeof v); }
 static inline WCHAR rd16(const WCHAR *p) { return tt_rd16_le(p); }
 static inline void wr16(WCHAR *p, WCHAR v) { tt_wr16_le(p, v); }
@@ -790,9 +761,9 @@ TT_SEH_PASS_API(void *, tt_bsearch, (const void *k, const void *b, size_t n, siz
 
 /* ------------------------------------------------------------------ wide strings (UTF-16) */
 
-size_t tt_crt::tt_wcslen_impl(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; return n; }
-static CDECL size_t tt_crt_wcslen(const WCHAR *s) { return tt_wcslen_impl(s); }
-static CDECL size_t tt_wcsnlen(const WCHAR *s, size_t m) { size_t n = 0; while (n < m && rd16(s + n)) n++; return n; }
+TT_SCAN_FN size_t tt_crt::tt_wcslen_impl(const WCHAR *s) { return scan_len(s, SIZE_MAX); }
+static CDECL TT_SCAN_FN size_t tt_crt_wcslen(const WCHAR *s) { return scan_len(s, SIZE_MAX); }
+static CDECL TT_SCAN_FN size_t tt_wcsnlen(const WCHAR *s, size_t m) { return scan_len(s, m); }
 /* the bounds-checked copies, as msvcrt.dll checks them: no destination or no room is an invalid
  * parameter (EINVAL, nothing written), no source empties the destination (EINVAL), too long empties it
  * (ERANGE), _TRUNCATE cuts and says STRUNCATE (bug: NULL pointers were dereferenced and a size of 0
@@ -908,47 +879,58 @@ extern "C" CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, siz
     else crt_memmove_large_ms(d, s, n);
     return 0;
 }
-/* strcmp says -1/0/1; strncmp too on x64, the byte difference in 32-bit msvcrt.dll */
-static CDECL int tt_strcmp(const char *a, const char *b)
+/* strcmp says -1/0/1; strncmp too on x64 and in ucrtbase.dll, the byte difference in 32-bit msvcrt.dll */
+static CDECL TT_SCAN_FN int tt_strcmp(const char *a, const char *b)
 {
-    while (*a && *a == *b) { a++; b++; }
-    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    size_t i = scan_cmp(x, y, SIZE_MAX);
+    return (x[i] > y[i]) - (x[i] < y[i]);
 }
-static CDECL int tt_strncmp(const char *a, const char *b, size_t n)
+static CDECL TT_SCAN_FN int tt_strncmp(const char *a, const char *b, size_t n)
 {
-    if (!n) return 0;
-    while (--n && *a && *a == *b) { a++; b++; }
-    if (!TT_64) return (unsigned char)*a - (unsigned char)*b;
-    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    size_t i = scan_cmp(x, y, n);
+    if (i == n) return 0;
+    return TT_64 ? (x[i] > y[i]) - (x[i] < y[i]) : x[i] - y[i];
 }
-static CDECL int tt_wcscmp(const WCHAR *a, const WCHAR *b)
+CDECL TT_SCAN_FN int tt_crt::ucrt_strncmp(const char *a, const char *b, size_t n)
 {
-    for (;; a++, b++) { WCHAR x = rd16(a), y = rd16(b); if (x != y || !x) return (x > y) - (x < y); }
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    size_t i = scan_cmp(x, y, n);
+    return i == n ? 0 : (x[i] > y[i]) - (x[i] < y[i]);
 }
-static CDECL int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
+static CDECL TT_SCAN_FN int tt_wcscmp(const WCHAR *a, const WCHAR *b)
 {
-    for (size_t i = 0; i < n; i++) { WCHAR x = rd16(a + i), y = rd16(b + i); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
-    return 0;
+    size_t i = scan_cmp(a, b, SIZE_MAX);
+    WCHAR x = rd16(a + i), y = rd16(b + i);
+    return (x > y) - (x < y);
 }
-/* the "C" locale's case rule of _wcsicmp/_wcsnicmp (the host towlower's, inline: no SysV call, no XMM6-15 spills) */
-static inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
-CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+static CDECL TT_SCAN_FN int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    for (;; a++, b++) { WCHAR x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return (int)x - (int)y; }
+    size_t i = scan_cmp(a, b, n);
+    if (i == n) return 0;
+    WCHAR x = rd16(a + i), y = rd16(b + i);
+    return (x > y) - (x < y);
 }
-CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
+/* _wcsicmp/_wcsnicmp: the "C" locale's case rule, A-Z */
+CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+{
+    size_t i = scan_icmp(a, b, SIZE_MAX);
+    return (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i));
+}
+CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     if (!n) return 0;
     if (__builtin_expect(!a || !b, 0)) return stricmp_null();
-    for (size_t i = 0; i < n; i++) { WCHAR x = ascii_lower(rd16(a + i)), y = ascii_lower(rd16(b + i)); if (x != y || !x) return (int)x - (int)y; }
-    return 0;
+    size_t i = scan_icmp(a, b, n);
+    return i < n ? (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i)) : 0;
 }
 static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; for (;; d++, s++) { WCHAR c = rd16(s); wr16(d, c); if (!c) break; } return r; }
 static CDECL WCHAR *tt_wcsncpy(WCHAR *d, const WCHAR *s, size_t n) { size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(d + i, c); } for (; i < n; i++) wr16(d + i, 0); return d; }
-static CDECL WCHAR *tt_wcscat(WCHAR *d, const WCHAR *s) { tt_wcscpy(d + tt_wcslen_impl(d), s); return d; }
-static CDECL WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + tt_wcslen_impl(d); size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(e + i, c); } wr16(e + i, 0); return d; }
-static CDECL WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { for (;; s++) { WCHAR x = rd16(s); if (x == c) return (WCHAR *)s; if (!x) return NULL; } }
-static CDECL WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { const WCHAR *r = NULL; for (;; s++) { WCHAR x = rd16(s); if (x == c) r = s; if (!x) return (WCHAR *)r; } }
+static CDECL TT_SCAN_FN WCHAR *tt_wcscat(WCHAR *d, const WCHAR *s) { tt_wcscpy(d + scan_len(d, SIZE_MAX), s); return d; }
+static CDECL TT_SCAN_FN WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + scan_len(d, SIZE_MAX); size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(e + i, c); } wr16(e + i, 0); return d; }
+static CDECL TT_SCAN_FN WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { return (WCHAR *)scan_chr(s, c); }
+static CDECL TT_SCAN_FN WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { return (WCHAR *)tt_scan_last(s, c); }
 /* compares character by character: memcmp of the needle's length read past the end of a shorter rest of s
  * (bug: a heap read past a BSTR, make asan) */
 static CDECL WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n)
@@ -986,8 +968,17 @@ extern "C" CDECL void *tt_crt_memmove_ms(void *d, const void *s, size_t n);
 static CDECL __attribute__((no_stack_protector)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { return (WCHAR *)tt_crt_memmove_ms(d, s, n * 2); }
 static CDECL __attribute__((no_stack_protector)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { return (WCHAR *)tt_crt_memmove_ms(d, s, n * 2); }
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }
-static CDECL int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) { WCHAR x = rd16(a + i), y = rd16(b + i); if (x != y) return x < y ? -1 : 1; } return 0; }
-static CDECL WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) if (rd16(s + i) == c) return (WCHAR *)s + i; return NULL; }
+static CDECL TT_SCAN_FN int tt_wmemcmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    size_t i = tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi16(u, v); });
+    return i == n ? 0 : rd16(a + i) < rd16(b + i) ? -1 : 1;
+}
+static CDECL TT_SCAN_FN WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n)
+{
+    __m128i k = tt_scan_all(c);
+    size_t i = tt_scan(s, n, [k](__m128i v) TT_SCAN_FN { return _mm_cmpeq_epi16(v, k); });
+    return i < n ? (WCHAR *)s + i : NULL;
+}
 /* Wide classification is Unicode on Windows regardless of the CRT locale. The result is a Windows ctype
  * mask: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20 _BLANK 0x40 _HEX 0x80 _ALPHA 0x100. */
 /* the C1_* bits of GetStringTypeW (src/nls.cpp, Windows-verified), as the Windows CRT takes them; a

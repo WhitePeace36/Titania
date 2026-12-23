@@ -17,6 +17,7 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include "util/endian.h"
+#include "util/page_scan.h"
 #include <limits.h>
 #include <sys/syscall.h>
 #include <unordered_map>
@@ -906,36 +907,27 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
     if (__builtin_expect(n <= 64, 1)) { crt_fill_small((uint8_t *)d, (uint8_t)c, n); return d; }
     return crt_memset_large(d, c, n);
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) int tt_memcmp(const void *a, const void *b, size_t n)
+static CDECL TT_SCAN_FN int tt_memcmp(const void *a, const void *b, size_t n)
 {
+    if (__builtin_expect(n > 64, 0)) return crt_memcmp_large(a, b, n);
     if (__builtin_expect(!n, 0)) return 0;
-    if (__builtin_expect(n <= 64, 1)) {
-        const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
-        for (size_t i = 0; i < n; i++) {
-            if (x[i] != y[i]) return (int)x[i] - (int)y[i];
-        }
-        return 0;
-    }
-    return crt_memcmp_large(a, b, n);
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    size_t i = x[0] != y[0] ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(u, v); });
+    return i < n ? (int)x[i] - (int)y[i] : 0;
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void *tt_memchr(const void *s, int c, size_t n)
+static CDECL TT_SCAN_FN void *tt_memchr(const void *s, int c, size_t n)
 {
-    if (__builtin_expect(!n, 0)) return nullptr;
-    if (__builtin_expect(n <= 64, 1)) {
-        const uint8_t *p = (const uint8_t *)s;
-        uint8_t ch = (uint8_t)c;
-        for (size_t i = 0; i < n; i++) {
-            if (p[i] == ch) return (void *)(p + i);
-        }
-        return nullptr;
-    }
-    return crt_memchr_large(s, c, n);
+    if (__builtin_expect(n > 64, 0)) return crt_memchr_large(s, c, n);
+    __m128i k = tt_scan_all((uint8_t)c);
+    size_t i = tt_scan((const uint8_t *)s, n, [k](__m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(v, k); });
+    return i < n ? (uint8_t *)s + i : nullptr;
 }
-static CDECL int tt__memicmp_l(const void *a, const void *b, size_t n, void *l)
+static CDECL TT_SCAN_FN int tt__memicmp_l(const void *a, const void *b, size_t n, void *l)
 {
     if (__builtin_expect((!a || !b) && n, 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; }
     const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b, *m = l ? crt_case_of(l, false) : crt_lower_cur();
-    for (size_t i = 0; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
+    size_t i = m != crt_lower_ascii ? 0 : tt_mismatch(x, y, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_cmpeq_epi8(tt_scan_lower<uint8_t>(u), tt_scan_lower<uint8_t>(v)); });
+    for (; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
     return 0;
 }
 static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { return tt__memicmp_l(a, b, n, NULL); }

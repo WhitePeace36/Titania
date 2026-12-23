@@ -3,6 +3,7 @@
  * calculation in this file:
  *   print    %f %e %g of exact, tied, huge, tiny and random doubles with both roundings and msvcrt.dll's 17 digits,
  *            and what they cost: the digits worked out (TITANIA_TEST_HOOKS=1), not the time
+ *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -196,11 +197,174 @@ static void test_print(void)
     CHECK(printed > 40000, "%d conversions", printed);
 }
 
+/* ================================================================== strings */
+
+static unsigned unit(const volatile void *p, size_t i, int wide)
+{
+    const volatile unsigned char *c = p;
+    return wide ? c[2 * i] | (unsigned)c[2 * i + 1] << 8 : c[i];
+}
+static unsigned low(unsigned c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+/* the plain loop: the difference of the first two characters that differ */
+static int plain_cmp(const void *a, const void *b, size_t n, int wide, int string, int fold)
+{
+    for (size_t i = 0; i < n; i++) {
+        unsigned x = unit(a, i, wide), y = unit(b, i, wide);
+        if (fold) { x = low(x); y = low(y); }
+        if (x != y) return (int)x - (int)y;
+        if (string && !x) return 0;
+    }
+    return 0;
+}
+static const void *plain_find(const void *s, unsigned c, size_t n, int wide, int string, int last)
+{
+    const char *found = NULL;
+    for (size_t i = 0; i < n; i++) {
+        unsigned x = unit(s, i, wide);
+        if (x == c) { found = (const char *)s + (i << wide); if (!last) return found; }
+        if (string && !x) break;
+    }
+    return found;
+}
+static int sign(int r) { return (r > 0) - (r < 0); }
+static BYTE *guarded(void)                      /* three pages that can be used, between unreadable ones */
+{
+    BYTE *p = VirtualAlloc(NULL, 5 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD old;
+    if (!p || !VirtualProtect(p, 4096, PAGE_NOACCESS, &old) || !VirtualProtect(p + 4 * 4096, 4096, PAGE_NOACCESS, &old)) { printf("FAIL: no pages\n"); ExitProcess(1); }
+    return p + 4096;
+}
+enum { AREA = 3 * 4096 };
+
+typedef int (__cdecl *cmp_t)(const void *, const void *);
+typedef int (__cdecl *ncmp_t)(const void *, const void *, size_t);
+typedef void *(__cdecl *chr_t)(const void *, int);
+typedef void *(__cdecl *mchr_t)(const void *, int, size_t);
+typedef size_t (__cdecl *len_t)(const void *);
+typedef size_t (__cdecl *nlen_t)(const void *, size_t);
+/* result: 1: -1, 0 or 1; 0: the difference; 2: the difference in 32-bit msvcrt.dll only (recorded: strncmp);
+ * 3: the difference in 64-bit programs, of which 32-bit ones check the sign only (not recorded) */
+static const struct { const char *name; int wide, counted, string, fold, result; } cmps[] = {
+    { "memcmp", 0, 1, 0, 0, 0 }, { "_memicmp", 0, 1, 0, 1, 0 }, { "strcmp", 0, 0, 1, 0, 1 }, { "strncmp", 0, 1, 1, 0, 2 },
+    { "_stricmp", 0, 0, 1, 1, 3 }, { "_strnicmp", 0, 1, 1, 1, 3 }, { "wcscmp", 1, 0, 1, 0, 1 }, { "wcsncmp", 1, 1, 1, 0, 1 },
+    { "_wcsicmp", 1, 0, 1, 1, 0 }, { "_wcsnicmp", 1, 1, 1, 1, 0 } };
+static const struct { const char *name; int wide, counted, string, last; } finds[] = {
+    { "memchr", 0, 1, 0, 0 }, { "strchr", 0, 0, 1, 0 }, { "strrchr", 0, 0, 1, 1 }, { "wcschr", 1, 0, 1, 0 }, { "wcsrchr", 1, 0, 1, 1 } };
+static void *cmp_fn[2][10], *find_fn[2][5], *len_fn[2][4];
+
+/* two blocks of n characters, the last one 0 for strings, that differ at place p (p == n: nowhere) */
+static void check_pair(int d, const BYTE *a, const BYTE *b, size_t n, int wide, int string)
+{
+    for (int k = 0; k < 10; k++) {
+        void *f = cmp_fn[d][k];
+        if (!f || cmps[k].wide != wide || (cmps[k].string && !string)) continue;
+        for (int more = 0; more <= (cmps[k].string && cmps[k].counted); more++) {      /* a count beyond the end of the string */
+            size_t count = more ? 0x7fffffff : n;
+            int want = plain_cmp(a, b, cmps[k].string && !cmps[k].counted ? (size_t)-1 : count, wide, cmps[k].string, cmps[k].fold);
+            int r = cmps[k].counted ? ((ncmp_t)f)(a, b, count) : ((cmp_t)f)(a, b);
+            int differs = cmps[k].result == 0 || (cmps[k].result == 2 && sizeof(void *) == 4 && d == 1) || (cmps[k].result == 3 && sizeof(void *) == 8);
+            if (!differs) want = sign(want);
+            if (cmps[k].result == 3 && sizeof(void *) == 4) r = sign(r);
+            if (cmps[k].string || n <= 64) CHECK(r == want, "%s!%s of %u at %x and %x: %d, expected %d", dll_name[d], cmps[k].name, (unsigned)n, (unsigned)(ULONG_PTR)a & 4095, (unsigned)(ULONG_PTR)b & 4095, r, want);
+            else CHECK(sign(r) == sign(want), "%s!%s of %u: %d, expected sign %d", dll_name[d], cmps[k].name, (unsigned)n, r, sign(want));
+        }
+    }
+}
+static void check_finds(int d, const BYTE *s, size_t n, unsigned c, int wide, int string)
+{
+    for (int k = 0; k < 5; k++) {
+        void *f = find_fn[d][k];
+        if (!f || finds[k].wide != wide || (finds[k].string && !string)) continue;
+        const void *want = plain_find(s, c, finds[k].string ? (size_t)-1 : n, wide, finds[k].string, finds[k].last);
+        int arg = wide ? (int)c : (int)(c | 0x5500);                                   /* only the low byte counts */
+        void *r = finds[k].counted ? ((mchr_t)f)(s, arg, n) : ((chr_t)f)(s, arg);
+        CHECK(r == want, "%s!%s(%x) of %u at %x: %p, expected %p", dll_name[d], finds[k].name, c, (unsigned)n, (unsigned)(ULONG_PTR)s & 4095, r, want);
+        /* a count far beyond the readable memory, when the character is there */
+        if (finds[k].counted && want) CHECK(((mchr_t)f)(s, arg, 100000) == want, "%s!memchr of a count too large", dll_name[d]);
+    }
+    len_t len = len_fn[d][2 * wide];
+    nlen_t nlen = len_fn[d][2 * wide + 1];
+    if (!string) return;
+    size_t want = (size_t)((const BYTE *)plain_find(s, 0, (size_t)-1, wide, 1, 0) - s) >> wide;
+    CHECK(len(s) == want, "%s length %u, expected %u", dll_name[d], (unsigned)len(s), (unsigned)want);
+    if (nlen) CHECK(nlen(s, n) == want && nlen(s, want / 2) == want / 2 && nlen(s, 0x7fffffff) == want, "%s counted length", dll_name[d]);
+}
+
+static void *bad_address, *jump[5];
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    bad_address = (void *)e->ExceptionRecord->ExceptionInformation[1];
+    __builtin_longjmp(jump, 1);
+}
+static __attribute__((noinline)) void *fault_of(len_t f, const void *s)
+{
+    void *h = AddVectoredExceptionHandler(1, on_fault);
+    bad_address = NULL;
+    if (!__builtin_setjmp(jump)) f(s);
+    RemoveVectoredExceptionHandler(h);
+    return bad_address;
+}
+static void test_strings(void)
+{
+    static const char *const len_name[] = { "strlen", "strnlen", "wcslen", "wcsnlen" };
+    BYTE *A = guarded(), *B = guarded();
+    for (int d = 0; d < 2; d++) {
+        for (int k = 0; k < 10; k++) { cmp_fn[d][k] = SYM(d, cmps[k].name); CHECK(cmp_fn[d][k], "%s!%s", dll_name[d], cmps[k].name); }
+        for (int k = 0; k < 5; k++) { find_fn[d][k] = SYM(d, finds[k].name); CHECK(find_fn[d][k], "%s!%s", dll_name[d], finds[k].name); }
+        for (int k = 0; k < 4; k++) { len_fn[d][k] = SYM(d, len_name[k]); CHECK(len_fn[d][k] || k == 1 || k == 3, "%s!%s", dll_name[d], len_name[k]); }
+        if (!len_fn[d][0] || !len_fn[d][2]) return;
+    }
+    static const unsigned change[] = { 0x01, 0x20, 0x80, 0xff };      /* the next letter, the other case, above 0x7f, all bits */
+    for (int wide = 0; wide < 2; wide++) for (int n = 0; n <= 80; n++) for (int p = 0; p <= n; p++) {
+        size_t bytes = (size_t)n << wide;
+        /* both at the end of the last page; at two places in a page; over the end of a page; at the start of the first */
+        for (int where = 0; where < 4; where++) {
+            BYTE *a = where == 0 ? A + AREA - bytes : where == 1 ? A + 100 + p % 17 : where == 2 ? A + 4096 - (p + n) % 40 : A;
+            BYTE *b = where == 0 ? B + AREA - bytes : where == 1 ? B + 300 + n % 19 : where == 2 ? B + 8192 - n % 50 : B + AREA - bytes;
+            if (where != (n + p) % 4 && n > 20) continue;              /* one place each for the long ones */
+            for (int string = 0; string < 2; string++) {
+                if (string && !n) continue;
+                for (int i = 0; i < n; i++) {
+                    unsigned c = string && i == n - 1 ? 0 : i % 5 == 4 ? 0x0100 | '[' : (unsigned)("aZmBz"[i % 5]);
+                    if (!wide) c &= 0xff;
+                    unsigned c2 = i == p && !(string && i == n - 1) ? c ^ change[(n + p) % 4] : c;
+                    if (wide) { memcpy(a + 2 * i, &c, 2); memcpy(b + 2 * i, &c2, 2); } else { a[i] = (BYTE)c; b[i] = (BYTE)c2; }
+                }
+                int d = (n + p + where) % 2;
+                check_pair(d, a, b, (size_t)n, wide, string);
+                check_pair(d, b, a, (size_t)n, wide, string);
+                check_finds(d, a, (size_t)n, p < n ? unit(a, (size_t)p, wide) : 0x7e, wide, string);
+                check_finds(d, b, (size_t)n, p < n ? unit(b, (size_t)p, wide) : 0, wide, string);
+            }
+        }
+    }
+    /* what stands behind the count or the terminator does not matter */
+    memset(A, 'x', 256); memset(B, 'x', 256);
+    A[40] = 'y'; A[90] = 0; B[90] = 0;
+    for (int d = 0; d < 2; d++) {
+        for (int n = 0; n <= 40; n++) CHECK(!((ncmp_t)cmp_fn[d][0])(A, B, (size_t)n) && !((ncmp_t)cmp_fn[d][3])(A, B, (size_t)n) && !((mchr_t)find_fn[d][0])(A, 'y', (size_t)n), "beyond %d", n);
+        A[60] = B[60] = 0; A[61] = 'q';
+        CHECK(((cmp_t)cmp_fn[d][2])(A + 41, B + 41) == 0 && !((chr_t)find_fn[d][2])(A, 'q'), "behind the terminator");
+        A[60] = B[60] = 'x'; A[61] = 'x';
+        /* a long block: the first 64 bytes and the rest */
+        A[90] = 'x'; memset(A, 'x', 4000); A[3999] = 'z';
+        CHECK(((mchr_t)find_fn[d][0])(A, 'z', 4000) == A + 3999 && !((mchr_t)find_fn[d][0])(A, 'z', 3999), "memchr of 4000");
+        A[40] = 'y'; A[90] = 0;
+    }
+    /* a bad pointer: the exception names its own address */
+    for (int d = 0; d < 2; d++) for (int k = 0; k < 2; k++) {
+        void *at = fault_of((len_t)len_fn[d][k * 2], A + AREA + 6);
+        CHECK(at == A + AREA + 6, "%s!%s of a bad pointer: address %p, expected %p", dll_name[d], len_name[k * 2], at, A + AREA + 6);
+    }
+}
+
 int main(void)
 {
     dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
     if (!dll[0] || !dll[1]) { printf("FAIL: no C runtime\n"); return 1; }
     test_print();
+    test_strings();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_NUMBERS_1440 OK\n");
     return fails != 0;
 }
