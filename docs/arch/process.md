@@ -185,8 +185,12 @@ process and its children always see each other.
   has stored at address 0 and caught that (`fs:[0]` is the same address), and it goes away after 3 s without another such store
   (`tt_fs_watch_ms`). The instruction it finds is remembered, three at most: a breakpoint there (`tt_fs_site_add`) is hit before the
   store, so nothing has to be taken back, and costs only the 0.5 us at a thread switch. Threads that start later have those breakpoints
-  for good, and the watchpoint too only while no such instruction is known or when there are more than three.
-  Only repaired: a first store without either, and in a later thread a store by an instruction that is not known yet.
+  for good, and the watchpoint too: while no such instruction is known, for the 3 s after the last new one, and always when there are
+  more than three or a store was missed (`tt_fs_site_missed`). The resume flag, which would switch the breakpoint off when the program
+  goes on at such a store, is taken away there (`tt_fs_resume`). The program's debug registers come first: the breakpoints give way one
+  by one, and the watchpoint takes the last place when they no longer all fit.
+  Only repaired, the exception is lost: a first store without either, and, more than 3 s after the last new instruction, the first store
+  by another one in a later thread.
   When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
   nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
   where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the

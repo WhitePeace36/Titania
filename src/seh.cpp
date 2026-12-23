@@ -1414,6 +1414,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    if (__builtin_expect(tt_fs_stored, 0) && (safe_ctx.EFlags & 0x10000) && tt_fs_resume(nullptr, (uintptr_t)safe_ctx.Rip)) safe_ctx.EFlags &= ~0x10000u;
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
     /* last before the asm, no host code after it: its fxrstor sets the lower halves and keeps these */
     if (ymmh) tt_ymmh_load(ymmh);
@@ -5249,7 +5250,8 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     tt_sig_dtv(top);   /* (a store of 16 bytes) */
     __atomic_store_n(&tt_fs_stored, true, __ATOMIC_RELAXED);
     if (top->watch <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, top->watch);   /* (else fs_stored does) */
-    tt_fs_watch_open(top);
+    if (was != top->base) tt_fs_site_missed(top);
+    else tt_fs_watch_open(top);
 }
 /* The watchpoint at fs:0 reports behind the store. The length of the instruction that ends at pc: the shortest code before it that
  * is one whole store with the prefix fs: to an address that reaches fs:[0..8), the registers being what they are, and that leaves
@@ -5360,13 +5362,14 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
     tt_sig_top *const top = tt_sig_top_of(ucv);
     const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
     bool lost = tt_sig_segments(ucv);
-    if (__builtin_expect(sig == SIGTRAP && si->si_code == SI_TIMER, 0)) { if (top) tt_fs_watch_tick(top); return; }
+    if (__builtin_expect(sig == SIGTRAP && si->si_code == SI_TIMER, 0)) { if (top) tt_fs_watch_tick(top); tt_sig_fs_site(ucv); return; }
     if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
         uintptr_t which;   /* si_perf_data: right after si_addr */
         memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
-        if (which == TT_FS_SITE) {   /* (other code may be there by now) */
-            if (insn_has_prefix(pc, 0x64)) { note_fs_store(pc, 0, 15, FS_AT_SITE); tt_fs_base_set(0); }
-            return;
+        if (which == TT_FS_SITE) {
+            if (const uintptr_t own = (uintptr_t)tt_dr_exec(pc)) memcpy((char *)&si->si_addr + sizeof(void *), &own, sizeof own);   /* the program's own there comes first */
+            else if (insn_has_prefix(pc, 0x64)) { note_fs_store(pc, 0, 15, FS_AT_SITE); tt_fs_base_set(0); return; }
+            else return tt_fs_site_gone(top, pc);
         }
         if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top)) tt_fs_base_set(0); return; }
     }
