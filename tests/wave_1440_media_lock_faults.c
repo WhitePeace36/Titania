@@ -11,6 +11,7 @@
 #define INITGUID
 #include <windows.h>
 #include <dshow.h>
+#include <mediaobj.h>
 #include <d3d9.h>
 #include <vmr9.h>
 #include <evr.h>
@@ -1899,6 +1900,290 @@ static void part_audio_pause_inside(void)
     audio_close();
 }
 
+/* ---- the DMO wrapper filter between the program's DMO and pins ---- */
+DEFINE_GUID(T_CLSID_DMOWrapperFilter, 0x94297043, 0xbd82, 0x4dfd, 0xb0, 0xde, 0x81, 0x77, 0x73, 0x9c, 0x6d, 0x20);
+DEFINE_GUID(T_IID_IDMOWrapperFilter, 0x52d6f586, 0x9f0f, 0x4824, 0x8f, 0xc8, 0xe3, 0x2c, 0xa0, 0x49, 0x30, 0xc2);
+DEFINE_GUID(T_IID_IMediaObject, 0xd8ad0f58, 0x5494, 0x4102, 0x97, 0xc5, 0xec, 0x79, 0x8e, 0x59, 0xbc, 0xf4);
+DEFINE_GUID(T_CLSID_Dmo, 0x14401440, 0x1440, 0x4440, 0x81, 0x11, 1, 2, 3, 4, 5, 6);
+typedef struct { struct { HRESULT (WINAPI *qi)(void *, REFIID, void **); ULONG (WINAPI *addref)(void *), (WINAPI *release)(void *);
+                          HRESULT (WINAPI *Init)(void *, REFCLSID, REFCLSID); } *v; } DmoWrapper;
+
+/* which method of the program raises, once */
+enum { AT_NOTHING, AT_INPUT, AT_OUTPUT, AT_FLUSH, AT_RECEIVE, AT_EOS, AT_CONNECT, AT_NOTIFY, AT_DIRECTION };
+static volatile LONG g_raise_at;
+static void raise_at(int where) { if (InterlockedCompareExchange(&g_raise_at, AT_NOTHING, where) == where) *(volatile BYTE *)g_bad = 1; }
+
+#define RAISES_AT(where, call) do { g_raise_at = (where); RAISES(call); CHECK(g_raise_at == AT_NOTHING, "%s raised elsewhere", #call); } while (0)
+
+static volatile LONG g_dmo_refs;
+static BOOL g_dmo_data;
+static HRESULT WINAPI dm_qi(IMediaObject *m, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &T_IID_IMediaObject)) { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&g_dmo_refs);
+    *out = m;
+    return S_OK;
+}
+static ULONG WINAPI dm_addref(IMediaObject *m) { (void)m; return InterlockedIncrement(&g_dmo_refs); }
+static ULONG WINAPI dm_release(IMediaObject *m) { (void)m; return InterlockedDecrement(&g_dmo_refs); }
+static HRESULT WINAPI dm_count(IMediaObject *m, DWORD *in, DWORD *out) { (void)m; *in = *out = 1; return S_OK; }
+static HRESULT WINAPI dm_info(IMediaObject *m, DWORD i, DWORD *f) { (void)m; (void)i; *f = 0; return S_OK; }
+static void audio_type(DMO_MEDIA_TYPE *t)
+{
+    memset(t, 0, sizeof *t);
+    t->majortype = MEDIATYPE_Audio; t->subtype = MEDIASUBTYPE_PCM; t->bFixedSizeSamples = TRUE; t->lSampleSize = 64;
+}
+static HRESULT WINAPI dm_type(IMediaObject *m, DWORD i, DWORD n, DMO_MEDIA_TYPE *t) { (void)m; (void)i; if (n) return 0x80040206 /* DMO_E_NO_MORE_ITEMS */; audio_type(t); return S_OK; }
+static HRESULT WINAPI dm_settype(IMediaObject *m, DWORD i, const DMO_MEDIA_TYPE *t, DWORD f) { (void)m; (void)i; (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI dm_curtype(IMediaObject *m, DWORD i, DMO_MEDIA_TYPE *t) { return dm_type(m, i, 0, t); }
+static HRESULT WINAPI dm_insize(IMediaObject *m, DWORD i, DWORD *s, DWORD *la, DWORD *al) { (void)m; (void)i; *s = 64; *la = 0; *al = 1; return S_OK; }
+static HRESULT WINAPI dm_outsize(IMediaObject *m, DWORD i, DWORD *s, DWORD *al) { (void)m; (void)i; *s = 64; *al = 1; return S_OK; }
+static HRESULT WINAPI dm_ok(IMediaObject *m) { (void)m; return S_OK; }
+static HRESULT WINAPI dm_ok1(IMediaObject *m, DWORD i) { (void)m; (void)i; return S_OK; }
+static HRESULT WINAPI dm_flush(IMediaObject *m) { (void)m; g_dmo_data = FALSE; raise_at(AT_FLUSH); return S_OK; }
+static HRESULT WINAPI dm_input(IMediaObject *m, DWORD i, IMediaBuffer *b, DWORD f, REFERENCE_TIME t, REFERENCE_TIME d)
+{
+    (void)m; (void)i; (void)b; (void)f; (void)t; (void)d;
+    raise_at(AT_INPUT);
+    g_dmo_data = TRUE;
+    return S_OK;
+}
+static HRESULT WINAPI dm_output(IMediaObject *m, DWORD f, DWORD n, DMO_OUTPUT_DATA_BUFFER *b, DWORD *st)
+{
+    (void)m; (void)f; (void)n;
+    *st = 0;
+    raise_at(AT_OUTPUT);
+    if (!g_dmo_data || !b->pBuffer) return S_FALSE;
+    g_dmo_data = FALSE;
+    return IMediaBuffer_SetLength(b->pBuffer, 16);
+}
+static IMediaObjectVtbl g_dm_vtbl = {
+    .QueryInterface = dm_qi, .AddRef = dm_addref, .Release = dm_release, .GetStreamCount = dm_count,
+    .GetInputStreamInfo = dm_info, .GetOutputStreamInfo = dm_info, .GetInputType = dm_type, .GetOutputType = dm_type,
+    .SetInputType = dm_settype, .SetOutputType = dm_settype, .GetInputCurrentType = dm_curtype, .GetOutputCurrentType = dm_curtype,
+    .GetInputSizeInfo = dm_insize, .GetOutputSizeInfo = dm_outsize, .Flush = dm_flush, .Discontinuity = dm_ok1,
+    .AllocateStreamingResources = dm_ok, .FreeStreamingResources = dm_ok, .GetInputStatus = dm_info,
+    .ProcessInput = dm_input, .ProcessOutput = dm_output };
+static IMediaObject g_dmo = { &g_dm_vtbl };
+static HRESULT WINAPI dcf_qi(IClassFactory *f, REFIID iid, void **out) { (void)iid; *out = f; return S_OK; }
+static HRESULT WINAPI dcf_create(IClassFactory *f, IUnknown *outer, REFIID iid, void **out) { (void)f; return outer ? CLASS_E_NOAGGREGATION : dm_qi(&g_dmo, iid, out); }
+static HRESULT WINAPI dcf_lock(IClassFactory *f, BOOL l) { (void)f; (void)l; return S_OK; }
+static IClassFactoryVtbl g_dcf_vtbl = { dcf_qi, (void *)one_ref, (void *)one_ref, dcf_create, dcf_lock };
+static IClassFactory g_dcf = { &g_dcf_vtbl };
+
+/* the program's pin on either side; the references of both interfaces are counted together */
+typedef struct { IPin p; IMemInputPin m; PIN_DIRECTION dir; volatile LONG refs, received; HANDLE entered, go_on; } DPin;
+#define DPIN_M(i) CONTAINING_RECORD(i, DPin, m)
+static HRESULT WINAPI dp_qi(IPin *p, REFIID iid, void **out)
+{
+    DPin *d = (DPin *)p;
+    *out = IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IPin) ? (void *)&d->p :
+           IsEqualGUID(iid, &IID_IMemInputPin) && d->dir == PINDIR_INPUT ? (void *)&d->m : NULL;
+    if (!*out) return E_NOINTERFACE;
+    InterlockedIncrement(&d->refs);
+    return S_OK;
+}
+static ULONG WINAPI dp_addref(IPin *p) { return InterlockedIncrement(&((DPin *)p)->refs); }
+static ULONG WINAPI dp_release(IPin *p) { return InterlockedDecrement(&((DPin *)p)->refs); }
+static HRESULT WINAPI dp_receive_connection(IPin *p, IPin *c, const AM_MEDIA_TYPE *t) { (void)p; (void)c; (void)t; raise_at(AT_CONNECT); return S_OK; }
+static HRESULT WINAPI dp_direction(IPin *p, PIN_DIRECTION *d) { *d = ((DPin *)p)->dir; if (*d == PINDIR_OUTPUT) raise_at(AT_DIRECTION); return S_OK; }
+static HRESULT WINAPI dp_info(IPin *p, PIN_INFO *i) { memset(i, 0, sizeof *i); i->dir = ((DPin *)p)->dir; return S_OK; }
+static HRESULT WINAPI dp_eos(IPin *p) { (void)p; raise_at(AT_EOS); return S_OK; }
+static HRESULT WINAPI dp_types(IPin *p, IEnumMediaTypes **e) { (void)p; *e = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI dp_segment(IPin *p, REFERENCE_TIME a, REFERENCE_TIME b, double r) { (void)p; (void)a; (void)b; (void)r; return S_OK; }
+static IPinVtbl g_dp_vtbl = {
+    .QueryInterface = dp_qi, .AddRef = dp_addref, .Release = dp_release, .ReceiveConnection = dp_receive_connection, .Disconnect = pin_ok,
+    .QueryPinInfo = dp_info, .QueryDirection = dp_direction, .EnumMediaTypes = dp_types, .EndOfStream = dp_eos, .BeginFlush = pin_ok, .EndFlush = pin_ok, .NewSegment = dp_segment };
+static HRESULT WINAPI dpm_qi(IMemInputPin *m, REFIID iid, void **out) { return dp_qi(&DPIN_M(m)->p, iid, out); }
+static ULONG WINAPI dpm_addref(IMemInputPin *m) { return dp_addref(&DPIN_M(m)->p); }
+static ULONG WINAPI dpm_release(IMemInputPin *m) { return dp_release(&DPIN_M(m)->p); }
+static HRESULT WINAPI dpm_get(IMemInputPin *m, IMemAllocator **a) { (void)m; *a = NULL; return VFW_E_NO_ALLOCATOR; }
+static HRESULT WINAPI dpm_notify(IMemInputPin *m, IMemAllocator *a, BOOL ro) { (void)m; (void)a; (void)ro; raise_at(AT_NOTIFY); return S_OK; }
+static HRESULT WINAPI dpm_need(IMemInputPin *m, ALLOCATOR_PROPERTIES *p) { (void)m; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI dpm_receive(IMemInputPin *m, IMediaSample *s)
+{
+    DPin *d = DPIN_M(m);
+    (void)s;
+    raise_at(AT_RECEIVE);
+    InterlockedIncrement(&d->received);
+    if (d->entered) { SetEvent(d->entered); WaitForSingleObject(d->go_on, 10000); }
+    return S_OK;
+}
+static HRESULT WINAPI dpm_block(IMemInputPin *m) { (void)m; return S_OK; }
+static IMemInputPinVtbl g_dpm_vtbl = { dpm_qi, dpm_addref, dpm_release, dpm_get, dpm_notify, dpm_need, dpm_receive, NULL, dpm_block };
+
+typedef struct { DWORD cookie; IBaseFilter *f; IPin *in, *out; IMemInputPin *mi; DPin up, down; BYTE data[64]; Sample s; void *recv[2]; } DmoTest;
+static BOOL dmo_open(DmoTest *t)
+{
+    static const GUID no_category;
+    DmoWrapper *w = NULL;
+    IEnumPins *e = NULL;
+    memset(t, 0, sizeof *t);
+    g_dmo_refs = 0;
+    g_dmo_data = FALSE;
+    t->up = (DPin){ { &g_dp_vtbl }, { &g_dpm_vtbl }, PINDIR_OUTPUT };
+    t->down = (DPin){ { &g_dp_vtbl }, { &g_dpm_vtbl }, PINDIR_INPUT };
+    t->s = (Sample){ { &g_smp_vtbl }, t->data, sizeof t->data };
+    HRESULT hr = CoRegisterClassObject(&T_CLSID_Dmo, (IUnknown *)&g_dcf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &t->cookie);
+    CHECK(hr == S_OK, "CoRegisterClassObject %#lx", hr);
+    t->f = make_filter(&T_CLSID_DMOWrapperFilter);
+    if (!t->f) return FALSE;
+    hr = IBaseFilter_QueryInterface(t->f, &T_IID_IDMOWrapperFilter, (void **)&w);
+    if (hr == S_OK) { hr = w->v->Init(w, &T_CLSID_Dmo, &no_category); w->v->release(w); }
+    CHECK(hr == S_OK, "IDMOWrapperFilter %#lx", hr);
+    IBaseFilter_EnumPins(t->f, &e);
+    for (IPin *p; e && IEnumPins_Next(e, 1, &p, NULL) == S_OK;) {
+        PIN_DIRECTION d;
+        IPin_QueryDirection(p, &d);
+        *(d == PINDIR_INPUT ? &t->in : &t->out) = p;
+    }
+    if (e) IEnumPins_Release(e);
+    CHECK(t->in && t->out, "pins of the DMO wrapper");
+    if (!t->in || !t->out) return FALSE;
+    IPin_QueryInterface(t->in, &IID_IMemInputPin, (void **)&t->mi);
+    t->recv[0] = t->mi; t->recv[1] = &t->s;
+    return TRUE;
+}
+static BOOL dmo_connect(DmoTest *t)
+{
+    AM_MEDIA_TYPE mt;
+    audio_type((DMO_MEDIA_TYPE *)&mt);
+    HRESULT a = IPin_ReceiveConnection(t->in, &t->up.p, &mt), b = IPin_Connect(t->out, &t->down.p, &mt);
+    CHECK(a == S_OK && b == S_OK, "connect: %#lx %#lx", a, b);
+    return a == S_OK && b == S_OK;
+}
+/* everything the filter held is given back */
+static void dmo_close(DmoTest *t)
+{
+    if (t->f) IBaseFilter_Stop(t->f);
+    if (t->mi) IMemInputPin_Release(t->mi);
+    if (t->in) { IPin_Disconnect(t->in); IPin_Release(t->in); }
+    if (t->out) { IPin_Disconnect(t->out); IPin_Release(t->out); }
+    ULONG n = t->f ? IBaseFilter_Release(t->f) : 0;
+    CoRevokeClassObject(t->cookie);
+    CHECK(!n && !t->up.refs && !t->down.refs && !g_dmo_refs, "references left: filter %lu, upstream pin %ld, downstream pin %ld, DMO %ld",
+          n, t->up.refs, t->down.refs, g_dmo_refs);
+}
+static HRESULT end_of_stream(void *p) { return IPin_EndOfStream((IPin *)p); }
+static HRESULT end_flush(void *p) { return IPin_EndFlush((IPin *)p); }
+
+/* an exception in Receive: the next samples still get through, and Stop on another thread does not wait for this call */
+static void part_dmo_receive_raises(void)
+{
+    static const int at[] = { AT_INPUT, AT_OUTPUT, AT_RECEIVE };
+    for (int i = 0; i < 3; i++) {
+        static DmoTest t;
+        BOOL stopped = FALSE;
+        if (dmo_open(&t) && dmo_connect(&t)) {
+            HRESULT hr = IBaseFilter_Run(t.f, 0);
+            CHECK(hr == S_OK, "Run %#lx", hr);
+            RAISES_AT(at[i], receive(t.recv));
+            LONG before = t.down.received;
+            hr = receive(t.recv);
+            CHECK(hr == S_OK && t.down.received == before + 1, "case %d: next Receive %#lx, %ld samples", i, hr, t.down.received - before);
+            stopped = other_thread(stop_filter, t.f, &hr);
+            CHECK(stopped && hr == S_OK, "case %d: Stop on another thread %s %#lx", i, stopped ? "gives" : "hangs", hr);
+            if (!stopped) return;
+        }
+        dmo_close(&t);
+    }
+}
+/* an exception in Stop: the filter is stopped and can be started again */
+static void part_dmo_stop_raises(void)
+{
+    static DmoTest t;
+    if (dmo_open(&t) && dmo_connect(&t)) {
+        FILTER_STATE st = State_Running;
+        IBaseFilter_Run(t.f, 0);
+        RAISES_AT(AT_FLUSH, IBaseFilter_Stop(t.f));
+        IBaseFilter_GetState(t.f, 0, &st);
+        CHECK(st == State_Stopped, "state %d after a raising Stop", st);
+        HRESULT hr = receive(t.recv);
+        CHECK(hr == VFW_E_WRONG_STATE, "Receive after Stop %#lx", hr);
+        hr = IBaseFilter_Run(t.f, 0);
+        CHECK(hr == S_OK, "Run %#lx", hr);
+        hr = receive(t.recv);
+        CHECK(hr == S_OK && t.down.received == 1, "Receive after the next Run %#lx, %ld samples", hr, t.down.received);
+        STRICTER(stop_filter, t.f);
+    }
+    dmo_close(&t);
+}
+/* an exception in EndFlush or EndOfStream: the stream goes on */
+static void part_dmo_flush_raises(void)
+{
+    static DmoTest t;
+    if (dmo_open(&t) && dmo_connect(&t)) {
+        IBaseFilter_Run(t.f, 0);
+        HRESULT hr = IPin_BeginFlush(t.in);
+        CHECK(hr == S_OK, "BeginFlush %#lx", hr);
+        hr = receive(t.recv);
+        CHECK(hr == S_FALSE, "Receive while flushing %#lx", hr);
+        RAISES_AT(AT_FLUSH, end_flush(t.in));
+        hr = receive(t.recv);
+        CHECK(hr == S_OK && t.down.received == 1, "Receive after a raising EndFlush %#lx, %ld samples", hr, t.down.received);
+        RAISES_AT(AT_EOS, end_of_stream(t.in));
+        hr = receive(t.recv);
+        CHECK(hr == S_OK && t.down.received == 2, "Receive after a raising EndOfStream %#lx, %ld samples", hr, t.down.received);
+        hr = end_of_stream(t.in);
+        CHECK(hr == S_OK, "EndOfStream %#lx", hr);
+        hr = receive(t.recv);
+        CHECK(hr == VFW_E_SAMPLE_REJECTED_EOS, "Receive after EndOfStream %#lx", hr);
+    }
+    dmo_close(&t);
+}
+/* Stop does not wait for a Receive downstream that waits for this Stop; the old Receive does not go on after a new Run */
+static void part_dmo_stop_receive(void)
+{
+    static DmoTest t;
+    static Other o;
+    if (dmo_open(&t) && dmo_connect(&t)) {
+        t.down.entered = CreateEventW(NULL, FALSE, FALSE, NULL);
+        t.down.go_on = CreateEventW(NULL, TRUE, FALSE, NULL);
+        IBaseFilter_Run(t.f, 0);
+        o = (Other){ receive, t.recv, E_FAIL };
+        HANDLE h = CreateThread(NULL, 0, other_main, &o, 0, NULL);
+        CHECK(WaitForSingleObject(t.down.entered, 3000) == WAIT_OBJECT_0, "the sample did not arrive");
+        HRESULT hr;
+        BOOL stopped = other_thread(stop_filter, t.f, &hr);
+        CHECK(stopped && hr == S_OK && WaitForSingleObject(h, 0) == WAIT_TIMEOUT, "Stop %#lx waits for the Receive downstream", hr);
+        if (!stopped) return;
+        hr = IBaseFilter_Run(t.f, 0);
+        CHECK(hr == S_OK, "Run %#lx", hr);
+        SetEvent(t.down.go_on);
+        CHECK(WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "Receive hangs");
+        CloseHandle(h);
+        hr = receive(t.recv);
+        CHECK(hr == S_OK && t.down.received == 2, "Receive after the next Run %#lx, %ld samples", hr, t.down.received);
+        CloseHandle(t.down.entered);
+        CloseHandle(t.down.go_on);
+    }
+    dmo_close(&t);
+}
+/* an exception of the other pin while connecting: the pin is not connected, keeps no reference and connects later */
+static void part_pin_connect_raises(void)
+{
+    static DmoTest t;
+    AM_MEDIA_TYPE mt;
+    IPin *peer = NULL;
+    audio_type((DMO_MEDIA_TYPE *)&mt);
+    if (dmo_open(&t)) {
+        for (int at = AT_CONNECT; at <= AT_NOTIFY; at++) {
+            RAISES_AT(at, IPin_Connect(t.out, &t.down.p, &mt));
+            HRESULT hr = IPin_ConnectedTo(t.out, &peer);
+            CHECK(hr == VFW_E_NOT_CONNECTED, "case %d: ConnectedTo %#lx", at, hr);
+            CHECK(!t.down.refs, "case %d: %ld references to the downstream pin", at, t.down.refs);
+        }
+        RAISES_AT(AT_DIRECTION, IPin_ReceiveConnection(t.in, &t.up.p, &mt));
+        CHECK(!t.up.refs, "%ld references to the upstream pin", t.up.refs);
+        if (dmo_connect(&t)) {
+            IBaseFilter_Run(t.f, 0);
+            HRESULT hr = receive(t.recv);
+            CHECK(hr == S_OK && t.down.received == 1, "Receive %#lx, %ld samples", hr, t.down.received);
+        }
+    }
+    dmo_close(&t);
+}
+
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
@@ -1908,7 +2193,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
-    P(audio_start_order), P(audio_gap), P(audio_pause_inside),
+    P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises),
 };
 
 int main(int argc, char **argv)

@@ -8,6 +8,7 @@
  */
 #include "dshow.h"
 #include "oaidl.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
@@ -889,6 +890,21 @@ HRESULT BasePin::EnumMediaTypes(IEnumMediaTypes_ **out)
 }
 HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; return E_NOTIMPL; }
 
+/* the peer raised in the middle of the connection: the pin is not connected */
+static void connect_unwound(void *self)
+{
+    BasePin *p = (BasePin *)self;
+    DShowRef drop;
+    IMemInputPin_ *input = nullptr;
+    {
+        tt::UnwindLock l(p->filter_->lock_);
+        p->peer_ = nullptr;
+        drop = slot_take(&p->peer_);
+        mt_free(&p->mt_); memset(&p->mt_, 0, sizeof p->mt_);
+        if (p->dir_ == PINDIR_OUTPUT) { input = ((OutputPin *)p)->input_; ((OutputPin *)p)->input_ = nullptr; }
+    }
+    if (input) input->Release();
+}
 HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (check_type(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
@@ -909,10 +925,14 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     }
     if (pre_hr < 0) return pre_hr;
     prev.reset();
-    HRESULT hr = receiver->ReceiveConnection(this, mt);
-    if (hr >= 0) {
-        hr = on_connect(receiver);
-        if (hr < 0) receiver->Disconnect();
+    HRESULT hr;
+    {
+        tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound);
+        hr = receiver->ReceiveConnection(this, mt);
+        if (hr >= 0) {
+            hr = on_connect(receiver);
+            if (hr < 0) receiver->Disconnect();
+        }
     }
     if (hr < 0) {
         DShowRef drop;
@@ -977,13 +997,16 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
     }
     if (req.cbAlign <= 0) req.cbAlign = 1;
     IMemAllocator_ *a = nullptr;
+    tt::CallRefs refs;
     if (input_->GetAllocator(&a) >= 0 && a) {
-        if (a->SetProperties(&req, &act) >= 0 && act.cbBuffer >= req.cbBuffer && input_->NotifyAllocator(a, FALSE) >= 0) { alloc_ = a; return S_OK; }
-        a->Release();
+        refs.hold(a);
+        if (a->SetProperties(&req, &act) >= 0 && act.cbBuffer >= req.cbBuffer && input_->NotifyAllocator(a, FALSE) >= 0) { refs.give(a); alloc_ = a; return S_OK; }
+        refs.undo(a);
     }
     if (create_mem_allocator(&a) >= 0) {
-        if (a->SetProperties(&req, &act) >= 0 && input_->NotifyAllocator(a, FALSE) >= 0) { alloc_ = a; return S_OK; }
-        a->Release();
+        refs.hold(a);
+        if (a->SetProperties(&req, &act) >= 0 && input_->NotifyAllocator(a, FALSE) >= 0) { refs.give(a); alloc_ = a; return S_OK; }
+        refs.undo(a);
     }
     input_->Release(); input_ = nullptr;
     return VFW_E_NO_ALLOCATOR;
@@ -1100,26 +1123,28 @@ HRESULT InputPin::query_extra(const GUID &iid, void **out)
 HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 {
     if (!connector || !mt) return E_POINTER;
+    tt::CallRefs refs;
     connector->AddRef();
-    auto pbox = slot_make(connector);
-    if (!pbox) { connector->Release(); return E_OUTOFMEMORY; }
+    refs.hold(connector);
     DShowRef drop, failed;
     HRESULT hr = S_OK;
     {
         tt::UnwindLock l(filter_->lock_);
-        if (peer_) { hr = VFW_E_ALREADY_CONNECTED; drop = std::move(pbox); }
-        else if (filter_->state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; drop = std::move(pbox); }
+        if (peer_) hr = VFW_E_ALREADY_CONNECTED;
+        else if (filter_->state_ != State_Stopped) hr = VFW_E_NOT_STOPPED;
         else {
             PIN_DIRECTION d;
-            if (connector->QueryDirection(&d) >= 0 && d != PINDIR_OUTPUT) { hr = VFW_E_INVALID_DIRECTION; drop = std::move(pbox); }
+            if (connector->QueryDirection(&d) >= 0 && d != PINDIR_OUTPUT) hr = VFW_E_INVALID_DIRECTION;
             else {
                 HRESULT chk = check_type(mt);
-                if (chk != S_OK) { hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED; drop = std::move(pbox); }
-                else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; drop = std::move(pbox); }
+                if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
+                else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; }
+                else if (auto pbox = slot_make(connector); !pbox) { mt_free(&mt_); memset(&mt_, 0, sizeof mt_); hr = E_OUTOFMEMORY; }
                 else {
+                    refs.give(connector);
                     peer_ = connector;
                     drop = slot_swap(&peer_, std::move(pbox));
-                    hr = on_connect(connector);
+                    { tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound); hr = on_connect(connector); }
                     if (hr < 0) {
                         peer_ = nullptr;
                         failed = slot_take(&peer_);

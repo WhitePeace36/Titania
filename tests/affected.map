@@ -8901,6 +8901,8 @@ src/dshow_render.cpp           ^wave_1440_media_lock_faults\b
 src/dshow_source.cpp           ^wave_1440_media_lock_faults\b
 src/dshow_base.cpp             ^wave_1440_media_lock_faults\b
 src/dshow.h                    ^wave_1440_media_lock_faults\b
+src/dshow_classes.cpp          ^wave_1440_media_lock_faults\b
+src/util/call_refs.h           ^wave_1440_media_lock_faults\b
 src/quartz.cpp                 ^wave_1440_media_lock_faults\b
 src/qedit.cpp                  ^wave_1440_media_lock_faults\b
 src/mfreader.cpp               ^wave_1440_media_lock_faults\b

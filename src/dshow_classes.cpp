@@ -14,6 +14,7 @@
 #include "mf_ffmpeg.h"
 #include "util/ascii.h"
 #include "util/asf_bitrate.h"
+#include "util/call_refs.h"
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -13719,9 +13720,8 @@ public:
     GUID dmo_cat_ = GUID_NULL_;
     bool flushing_ = false;
     bool eos_ = false;
-    bool stopping_ = false;
+    unsigned stop_gen_ = 0;   /* Stop calls: a Receive or EndOfStream that began before the last one ends */
     uint32_t snap_inflight_ = 0;
-    std::vector<pthread_t> receive_tids_;
     pthread_mutex_t state_lock_;
 
     DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter)
@@ -13740,12 +13740,26 @@ public:
         IMemInputPin_ *input;
         IMemAllocator_ *alloc;
     };
+    /* may a call that began at stop generation `gen` go on (lock_ held)? */
+    HRESULT gate_locked(unsigned gen, bool input) const
+    {
+        if (state_ == State_Stopped || gen != stop_gen_) return VFW_E_WRONG_STATE;
+        if (flushing_) return S_FALSE;
+        return input && eos_ ? VFW_E_SAMPLE_REJECTED_EOS : S_OK;
+    }
+    HRESULT gate(unsigned gen, bool input) { tt::ScopedLock l(lock_); return gate_locked(gen, input); }
+    static void snap_over(void *self)
+    {
+        DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
+        tt::ScopedLock l(f->lock_);
+        if (--f->snap_inflight_ == 0) f->cond_broadcast();
+    }
     /* Lock order: state_lock_ -> stream_lock_ -> lock_.
      * Copies raw output pin pointers under lock_ while bumping snap_inflight_,
      * acquires COM refs outside lock_ (avoiding re-entrancy deadlocks), then
      * decrements snap_inflight_ and wakes any DmoOutPin::Disconnect() draining
-     * before it releases detached pin/allocator refs. */
-    std::vector<OutPinSnap> snap_outputs(DWORD *out_count)
+     * before it releases detached pin/allocator refs. `refs` holds the references. */
+    std::vector<OutPinSnap> snap_outputs(tt::CallRefs &refs, DWORD *out_count)
     {
         std::vector<OutPinSnap> res;
         DWORD nout = 0;
@@ -13759,26 +13773,17 @@ public:
                 }
             }
         }
-        for (auto &s : res) {
-            if (s.peer) s.peer->AddRef();
-            if (s.input) s.input->AddRef();
-            if (s.alloc) s.alloc->AddRef();
-        }
         {
-            tt::ScopedLock l(lock_);
-            if (--snap_inflight_ == 0) cond_broadcast();
+            tt_unwind_entry u(this, snap_over);
+            for (auto &s : res) {
+                if (s.peer) { s.peer->AddRef(); refs.hold(s.peer); }
+                if (s.input) { s.input->AddRef(); refs.hold(s.input); }
+                if (s.alloc) { s.alloc->AddRef(); refs.hold(s.alloc); }
+            }
         }
+        snap_over(this);
         if (out_count) *out_count = nout;
         return res;
-    }
-    static void release_snaps(std::vector<OutPinSnap> &snaps)
-    {
-        for (auto &s : snaps) {
-            if (s.alloc) s.alloc->Release();
-            if (s.input) s.input->Release();
-            if (s.peer) s.peer->Release();
-        }
-        snaps.clear();
     }
 
     /* Helper called with state_lock_ held by Pause() and Run(). */
@@ -13798,7 +13803,8 @@ public:
         if (hr < 0) return hr;
         /* Commit output allocators before exposing State_Paused so an immediate
          * Receive() sees committed output allocators; roll back on failure. */
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
         size_t committed = 0;
         HRESULT commit_hr = S_OK;
         for (; committed < outs.size(); ++committed) {
@@ -13810,19 +13816,16 @@ public:
         if (commit_hr < 0) {
             for (size_t j = 0; j < committed; ++j)
                 if (outs[j].alloc) outs[j].alloc->Decommit();
-            release_snaps(outs);
             with_dmo([](IMediaObject_ *mo) { mo->FreeStreamingResources(); return S_OK; });
             return commit_hr;
         }
         {
             tt::ScopedLock l(lock_);
             state_ = State_Paused;
-            stopping_ = false;
             flushing_ = false;
             eos_ = false;
             cond_broadcast();
         }
-        release_snaps(outs);
         return S_OK;
     }
 
@@ -13830,7 +13833,7 @@ public:
      * do NOT commit/decommit input pin allocator (upstream owns it), propagate
      * AllocateStreamingResources()/Commit() failures without changing state, and
      * call Flush() + FreeStreamingResources() on Stop() after synchronizing with
-     * any in-flight Receive() via stream_lock_. */
+     * a Receive() that is in the DMO via stream_lock_. */
     HRESULT WINAPI Stop() override
     {
         tt::UnwindLock sl(state_lock_);
@@ -13838,28 +13841,18 @@ public:
             tt::ScopedLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
             if (state_ == State_Stopped) return S_OK;
-            stopping_ = true;
+            state_ = State_Stopped;   /* now: an exception below must not leave the filter half stopped */
+            stop_gen_++;
             flushing_ = false;
             eos_ = false;
+            cond_broadcast();
         }
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
         for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
-        release_snaps(outs);
 
-        /* Wait for any in-flight Receive() (including downstream Receive()) on other threads to finish. */
-        pthread_t cur_tid = pthread_self();
-        {
-            tt::ScopedLock l(lock_);
-            for (;;) {
-                bool other = false;
-                for (pthread_t t : receive_tids_) {
-                    if (!pthread_equal(t, cur_tid)) { other = true; break; }
-                }
-                if (!other) break;
-                cond_wait();
-            }
-        }
-
+        /* A Receive in progress ends at its next gate(). Only the DMO's calls are waited for (stream_lock_), not a
+         * downstream Receive: that one can be waiting for this Stop. */
         {
             tt::UnwindLock stl(stream_lock_);
             with_dmo([](IMediaObject_ *mo) {
@@ -13867,13 +13860,6 @@ public:
                 mo->FreeStreamingResources();
                 return S_OK;
             });
-        }
-
-        {
-            tt::ScopedLock l(lock_);
-            state_ = State_Stopped;
-            stopping_ = false;
-            cond_broadcast();
         }
         return S_OK;
     }
@@ -13906,7 +13892,7 @@ public:
     }
     /* Called without stream_lock_; acquires stream_lock_ strictly around DMO calls so downstream
      * GetBuffer() / Receive() never run under stream_lock_ (avoiding AB-BA deadlock with Stop()). */
-    HRESULT drain_outputs(const std::vector<OutPinSnap> &outs, DWORD nout)
+    HRESULT drain_outputs(const std::vector<OutPinSnap> &outs, DWORD nout, unsigned gen)
     {
         if (nout == 0) return S_OK;
         constexpr DWORD DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_ = 0x00000001u;
@@ -13915,11 +13901,8 @@ public:
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_ = 0x00000004u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_ = 0x01000000u;
         for (int iter = 0; iter < 64; ++iter) {
-            {
-                tt::ScopedLock l(lock_);
-                if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
-                if (flushing_) return S_FALSE;
-            }
+            if (HRESULT ghr = gate(gen, false); ghr != S_OK) return ghr;
+            tt::CallRefs refs;   /* the samples and their wrappers */
             std::vector<IMediaSample_ *> samples(nout, nullptr);
             std::vector<DmoSampleBuffer *> wrappers(nout, nullptr);
             std::vector<DMO_OUTPUT_DATA_BUFFER_> bufs(nout);
@@ -13933,20 +13916,16 @@ public:
                         if (alloc_hr >= 0) alloc_hr = E_FAIL;
                         break;
                     }
+                    refs.hold(samples[i]);
                     AM_MEDIA_TYPE *dyn_mt = nullptr;
                     if (samples[i]->GetMediaType(&dyn_mt) == S_OK && dyn_mt) {
-                        HRESULT st_hr = S_OK;
+                        HRESULT st_hr;
+                        refs.hold(dyn_mt, [](void *m) { ds::mt_delete(static_cast<AM_MEDIA_TYPE *>(m)); });
                         {
                             tt::UnwindLock stl(stream_lock_);
-                            {
-                                tt::ScopedLock l(lock_);
-                                if (state_ == State_Stopped || stopping_) st_hr = VFW_E_WRONG_STATE;
-                                else if (flushing_) st_hr = S_FALSE;
-                            }
-                            if (st_hr == S_OK)
+                            if ((st_hr = gate(gen, false)) == S_OK)
                                 st_hr = with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(i, dyn_mt, 0); });
                         }
-                        ds::mt_delete(dyn_mt);
                         if (st_hr != S_OK) {
                             alloc_hr = (st_hr < 0 || st_hr == S_FALSE) ? st_hr : VFW_E_TYPE_NOT_ACCEPTED;
                             break;
@@ -13954,35 +13933,20 @@ public:
                     }
                     wrappers[i] = new (std::nothrow) DmoSampleBuffer(samples[i], 0);
                     if (!wrappers[i]) { alloc_hr = E_OUTOFMEMORY; break; }
+                    refs.hold(wrappers[i]);
                     bufs[i].pBuffer = wrappers[i];
                 }
             }
-            if (alloc_hr != S_OK) {
-                for (auto *w : wrappers) if (w) w->Release();
-                for (auto *s : samples) if (s) s->Release();
-                return alloc_hr;
-            }
+            if (alloc_hr != S_OK) return alloc_hr;
 
             DWORD status = 0;
-            HRESULT po_hr = S_OK;
-            bool aborted = false;
+            HRESULT po_hr;
             {
                 tt::UnwindLock stl(stream_lock_);
-                {
-                    tt::ScopedLock l(lock_);
-                    if (state_ == State_Stopped || stopping_) { po_hr = VFW_E_WRONG_STATE; aborted = true; }
-                    else if (flushing_) { po_hr = S_FALSE; aborted = true; }
-                }
-                if (!aborted) {
-                    po_hr = with_dmo([&](IMediaObject_ *mo) {
-                        return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
-                    });
-                }
-            }
-            if (aborted) {
-                for (auto *w : wrappers) if (w) w->Release();
-                for (auto *s : samples) if (s) s->Release();
-                return po_hr;
+                if ((po_hr = gate(gen, false)) != S_OK) return po_hr;
+                po_hr = with_dmo([&](IMediaObject_ *mo) {
+                    return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
+                });
             }
 
             bool more = false;
@@ -14003,13 +13967,11 @@ public:
                     } else {
                         samples[i]->SetTime(nullptr, nullptr);
                     }
-                    HRESULT rhr = outs[i].input->Receive(samples[i]);
+                    HRESULT rhr = gate(gen, false);
+                    if (rhr == S_OK) rhr = outs[i].input->Receive(samples[i]);
                     if (rhr != S_OK && deliver_hr == S_OK) deliver_hr = rhr;
                 }
             }
-            for (auto *w : wrappers) if (w) w->Release();
-            for (auto *s : samples) if (s) s->Release();
-
             if (deliver_hr != S_OK) return deliver_hr;
             if (po_hr < 0 || !more) break;
         }
@@ -14020,65 +13982,36 @@ public:
         if (!pin || !sample) return E_POINTER;
         DWORD in_idx = 0;
         DWORD nout = 0;
-        struct RecvGuard {
-            DmoWrapperFilter *f;
-            pthread_t tid;
-            ~RecvGuard()
-            {
-                tt::ScopedLock l(f->lock_);
-                for (auto it = f->receive_tids_.begin(); it != f->receive_tids_.end(); ++it) {
-                    if (pthread_equal(*it, tid)) {
-                        f->receive_tids_.erase(it);
-                        break;
-                    }
-                }
-                f->cond_broadcast();
-            }
-        };
-        pthread_t self_tid = pthread_self();
+        unsigned gen;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
-            if (flushing_) return S_FALSE;
-            if (eos_) return VFW_E_SAMPLE_REJECTED_EOS;
+            gen = stop_gen_;
+            if (HRESULT ghr = gate_locked(gen, true); ghr != S_OK) return ghr;
             for (ds::BasePin *p : pins_) {
                 if (p == pin) break;
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
             }
-            receive_tids_.push_back(self_tid);
         }
-        RecvGuard rguard{ this, self_tid };
-        std::vector<OutPinSnap> outs = snap_outputs(&nout);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, &nout);
 
         HRESULT hr = S_OK;
         DmoSampleBuffer *in_buf = nullptr;
         if (sample->IsDiscontinuity() == S_OK) {
-            bool aborted = false;
             {
                 tt::UnwindLock stl(stream_lock_);
-                {
-                    tt::ScopedLock l(lock_);
-                    if (state_ == State_Stopped || stopping_) { hr = VFW_E_WRONG_STATE; aborted = true; }
-                    else if (flushing_) { hr = S_FALSE; aborted = true; }
-                    else if (eos_) { hr = VFW_E_SAMPLE_REJECTED_EOS; aborted = true; }
-                }
-                if (!aborted) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
+                if ((hr = gate(gen, true)) != S_OK) return hr;
+                with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
             }
-            if (aborted) { release_snaps(outs); return hr; }
-            hr = drain_outputs(outs, nout);
-            if (hr != S_OK) {
-                release_snaps(outs);
-                return hr;
-            }
+            hr = drain_outputs(outs, nout, gen);
+            if (hr != S_OK) return hr;
         }
 
         LONG actual = sample->GetActualDataLength();
         if (actual < 0) actual = 0;
         in_buf = new (std::nothrow) DmoSampleBuffer(sample, (DWORD)actual);
-        if (!in_buf) {
-            release_snaps(outs);
-            return E_OUTOFMEMORY;
-        }
+        if (!in_buf) return E_OUTOFMEMORY;
+        refs.hold(in_buf);
         constexpr DWORD DMO_INPUT_DATA_BUFFERF_SYNCPOINT_  = 0x00000001u;
         constexpr DWORD DMO_INPUT_DATA_BUFFERF_TIME_       = 0x00000002u;
         constexpr DWORD DMO_INPUT_DATA_BUFFERF_TIMELENGTH_ = 0x00000004u;
@@ -14091,26 +14024,15 @@ public:
             tlen = t1 - t0;
         }
 
-        bool ran_input = false;
         {
             tt::UnwindLock stl(stream_lock_);
-            {
-                tt::ScopedLock l(lock_);
-                if (state_ == State_Stopped || stopping_) hr = VFW_E_WRONG_STATE;
-                else if (flushing_) hr = S_FALSE;
-                else if (eos_) hr = VFW_E_SAMPLE_REJECTED_EOS;
-                else ran_input = true;
-            }
-            if (ran_input) {
-                hr = with_dmo([&](IMediaObject_ *mo) {
-                    return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
-                });
-            }
+            if ((hr = gate(gen, true)) != S_OK) return hr;
+            hr = with_dmo([&](IMediaObject_ *mo) {
+                return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
+            });
         }
-        in_buf->Release();
-        if (ran_input && hr >= 0) hr = drain_outputs(outs, nout);
-        release_snaps(outs);
-        return hr;
+        refs.undo(in_buf);
+        return hr >= 0 ? drain_outputs(outs, nout, gen) : hr;
     }
     HRESULT begin_flush(ds::InputPin *) override
     {
@@ -14118,41 +14040,42 @@ public:
             tt::ScopedLock l(lock_);
             flushing_ = true;
         }
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
         for (auto &s : outs) if (s.peer) s.peer->BeginFlush();
-        release_snaps(outs);
         return S_OK;
     }
     HRESULT end_flush(ds::InputPin *) override
     {
         {
             tt::UnwindLock stl(stream_lock_);
-            with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
             {
-                tt::ScopedLock l(lock_);
+                tt::ScopedLock l(lock_);   /* before the DMO's Flush, which can raise; a Receive waits for stream_lock_ */
                 flushing_ = false;
                 eos_ = false;
             }
+            with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
         }
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
         for (auto &s : outs) if (s.peer) s.peer->EndFlush();
-        release_snaps(outs);
         return S_OK;
     }
     HRESULT new_segment(ds::InputPin *, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override
     {
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, nullptr);
         for (auto &s : outs) if (s.peer) s.peer->NewSegment(start, stop, rate);
-        release_snaps(outs);
         return S_OK;
     }
     HRESULT end_of_stream(ds::InputPin *pin) override
     {
         DWORD in_idx = 0, nout = 0;
+        unsigned gen;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
-            if (flushing_) return S_FALSE;
+            gen = stop_gen_;
+            if (HRESULT ghr = gate_locked(gen, false); ghr != S_OK) return ghr;
             if (eos_) return S_OK;
             eos_ = true;
             for (ds::BasePin *p : pins_) {
@@ -14160,27 +14083,27 @@ public:
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
             }
         }
-        std::vector<OutPinSnap> outs = snap_outputs(&nout);
+        /* raised on the way: this end of stream has not happened */
+        tt_unwind_entry not_ended(this, [](void *self) {
+            DmoWrapperFilter *f = static_cast<DmoWrapperFilter *>(self);
+            tt::ScopedLock l(f->lock_);
+            f->eos_ = false;
+        });
+        tt::CallRefs refs;
+        std::vector<OutPinSnap> outs = snap_outputs(refs, &nout);
         bool active = false;
         {
             tt::UnwindLock stl(stream_lock_);
-            {
-                tt::ScopedLock l(lock_);
-                active = (state_ != State_Stopped && !stopping_ && !flushing_);
-            }
+            active = gate(gen, false) == S_OK;
             if (active) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
         }
-        if (active) drain_outputs(outs, nout);
+        if (active) drain_outputs(outs, nout, gen);
         {
             tt::UnwindLock stl(stream_lock_);
-            {
-                tt::ScopedLock l(lock_);
-                active = (state_ != State_Stopped && !stopping_ && !flushing_);
-            }
+            active = gate(gen, false) == S_OK;
             if (active) with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
         }
         if (active) for (auto &s : outs) if (s.peer) s.peer->EndOfStream();
-        release_snaps(outs);
         return S_OK;
     }
     /* Calls fn(mo) with a live IMediaObject_ whether aggregated or non-aggregated. */
@@ -14194,12 +14117,20 @@ public:
             iu = inner_unk_;
             cur = dmo_;
         }
-        if (cur) return fn(cur.get());
+        if (cur) {
+            /* on the heap, or the DMO lives on when it raises */
+            typedef std::shared_ptr<IMediaObject_> Ref;
+            Ref *keep = new Ref(std::move(cur));
+            HRESULT hr;
+            { tt_unwind_entry u(keep, [](void *k) { delete static_cast<Ref *>(k); }); hr = fn(keep->get()); }
+            delete keep;
+            return hr;
+        }
         if (iu) {
             IMediaObject_ *mo = nullptr;
             HRESULT hr = iu->QueryInterface(IID_IMediaObject_, (void **)&mo);
             if (hr < 0 || !mo) return hr < 0 ? hr : E_UNEXPECTED;
-            hr = fn(mo);
+            { tt_unwind_entry u(mo, [](void *m) { static_cast<IMediaObject_ *>(m)->Release(); }); hr = fn(mo); }
             mo->Release();
             return hr;
         }
