@@ -327,6 +327,8 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   on the reader side of the GDI lock (`text_shared` in `gdi_text.cpp`); everything else fills the caches under the writer side.
   A thread that waited 100 us for the lock and finds it taken again counts as late (`g_gdi_late`): new writers let the late ones
   go first, then the lock is open to all for eight times as long as that took.
+- Text on a DIB section whose pages the program protected is drawn in a copy that `/proc/self/mem` writes past the protection
+  (`dib_copy` in `gdi_text.cpp`; Windows draws through a mapping of its own). Private sections only, and only text so far.
 - GDI+'s installed font list is made once from fontconfig's names, without opening the font files, and never changes.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a

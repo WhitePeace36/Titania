@@ -3154,8 +3154,40 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     }
     return text_draw(dc, font, f, x, y, opts, rc, s, n, rcp, adv, advy, {});
 }
+/* The rows of a DIB section whose pages the program protected. Windows draws through a mapping of its own and never notices
+ * (sweep112, gdi.* and text.page.*); here the text goes into a copy, and /proc/self/mem writes that past the protection.
+ * The kernel does so for private memory only: a section in a file mapping (b->view) still fails. */
+struct dib_copy {
+    gdi_bitmap b;
+    dib_rows at;
+    std::unique_ptr<uint8_t[]> buf;
+    size_t step;
+    int fd = -1;
+    dib_copy(const gdi_bitmap *src, const RECT &r) : b(*src), at(src, r), step((at.len + 63) & ~(size_t)63)
+    {
+        buf.reset(new (std::nothrow) uint8_t[at.rows * step + 64]);
+        ptrdiff_t first = b.pitch >= 0 ? -(ptrdiff_t)at.y0 : (ptrdiff_t)at.y1 - 1;   /* the top row, counted from the lowest one here */
+        b.top = (uint8_t *)((uintptr_t)buf.get() + (uintptr_t)(first * (ptrdiff_t)step) - (uintptr_t)(at.x0 * b.bpp / 8));
+        b.pitch = b.pitch >= 0 ? (int)step : -(int)step;
+    }
+    bool load()
+    {
+        if (!b.map || !buf) return false;
+        fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+        for (size_t k = 0; k < at.rows; k++)
+            if (pread64(fd, buf.get() + k * step, at.len, (off64_t)(uintptr_t)(at.lo + k * at.step)) != (ssize_t)at.len) return false;
+        return true;
+    }
+    bool store()
+    {
+        for (size_t k = 0; k < at.rows; k++)
+            if (pwrite64(fd, buf.get() + k * step, at.len, (off64_t)(uintptr_t)(at.lo + k * at.step)) != (ssize_t)at.len) return false;
+        return true;
+    }
+    ~dib_copy() { if (fd >= 0) close(fd); }
+};
 /* draws a run whose advances are known: into the open path, else on the surface. FALSE: nothing was drawn, the
- * program protected its DIB's pixels */
+ * program protected its DIB's pixels in a file mapping; -1: they are protected, and the exclusive lock is needed */
 static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode)
 {
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */;
@@ -3285,8 +3317,14 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     need.left = std::max<LONG>(need.left, ce->x1); need.top = std::max<LONG>(need.top, ce->y1);
     need.right = std::min<LONG>(need.right, ce->x2); need.bottom = std::min<LONG>(need.bottom, ce->y2);
     gdi_view v;
-    bool writable = dib_writable(dc->surface, need);
-    if (!writable || !gdi_begin(dc, &v, &need)) { pixman_region32_fini(&clip); return writable; }
+    std::unique_ptr<dib_copy> copy;
+    gdi_bitmap *surface = dc->surface;
+    if (__builtin_expect(!dib_writable(surface, need), 0)) {
+        if (!mode.shared) copy.reset(new (std::nothrow) dib_copy(surface, need));
+        if (!copy || !copy->load()) { pixman_region32_fini(&clip); return mode.shared ? -1 : FALSE; }
+        dc->surface = &copy->b;
+    }
+    if (!gdi_begin(dc, &v, &need)) { dc->surface = surface; pixman_region32_fini(&clip); return TRUE; }
     RECT touched = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
     gdi_paint bg; bg.color = gdi_dc_pixel(dc, dc->s.bk, false); bg.rop2 = 13;
     if (rc && (opts & 2 /* ETO_OPAQUE */)) {
@@ -3319,6 +3357,7 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
         if (touched.right > touched.left) reach(cell, touched.left, touched.top, touched.right, touched.bottom);
         if (cell.right > cell.left) gdi_touched(dc, &cell);
     }
+    if (__builtin_expect(!!copy, 0)) { dc->surface = surface; return copy->store(); }
     return TRUE;
 }
 /* drawn text sets the last error to 0 */

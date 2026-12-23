@@ -343,30 +343,59 @@ static void test_pixels(void)
     }
 }
 
-/* Pixels the program protected (bug: a fault under the GDI lock ended the process): nothing is drawn, GDI goes on */
+/* Pixels the program protected (bug: a fault under the GDI lock ended the process). Windows 10.0.26100 draws the text all the
+ * same, for 1, last error 0: sweep112_win26100_x64.tsv and _x86.tsv, q1440.gdi.{8,16,24,32}.{noaccess,readonly}*.*TextOutW*
+ * and q1440.text.page.{16,32}.touching.{noaccess,readonly}.*TextOutW*. The answers match the rows for readable pages. */
 static void test_protected(void)
 {
     static const DWORD prots[] = { PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE | PAGE_GUARD };
     static DWORD want[W * H];
-    for (int form = 0; form < 3; form++) {   /* 32 bpp shared and exclusive, 24 bpp */
-        Dib d = dib_new(form == 2 ? 24 : 32, form == 0);
-        size_t bytes = (size_t)W * H * (form == 2 ? 3 : 4);
+    for (int form = 0; form < 5; form++) {   /* 32 bpp shared, exclusive and bottom-up, 24 bpp, 16 bpp */
+        Dib d = dib_new(form == 3 ? 24 : form == 4 ? 16 : 32, form == 0 || form == 3);
+        size_t bytes = (size_t)W * H * (form == 3 ? 3 : form == 4 ? 2 : 4);
         HFONT f = new_font(-18, L"Arial"), old = SelectObject(d.dc, f);
-        draw_case(d.dc, &cases[1], FALSE);
-        memcpy(want, d.px, bytes);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {   /* the first round is the answer for readable pages; guard pages: not recorded, GDI goes on */
             DWORD o;
             SetTextAlign(d.dc, form == 1 ? TA_UPDATECP : 0);
-            CHECK(VirtualProtect(d.px, bytes, prots[i], &o));
-            ExtTextOutW(d.dc, 40, 30, 0, NULL, texts[0], 19, NULL);
-            CHECK(VirtualProtect(d.px, bytes, PAGE_READWRITE, &o));
-            if (!(prots[i] & PAGE_GUARD)) CHECK(!memcmp(want, d.px, bytes));
-            draw_case(d.dc, &cases[1], FALSE);
-            CHECK(!memcmp(want, d.px, bytes));
+            if (form == 1) MoveToEx(d.dc, 40, 30, NULL);
+            memset(d.px, 0x20, bytes);
+            if (i) CHECK(VirtualProtect(d.px, bytes, prots[i - 1], &o));
+            SetLastError(1234);
+            BOOL ok = ExtTextOutW(d.dc, 40, 30, 0, NULL, texts[0], 19, NULL);
+            if (i < 3) CHECK(ok == 1 && GetLastError() == 0);
+            if (i) CHECK(VirtualProtect(d.px, bytes, PAGE_READWRITE, &o));
+            if (i && i < 3) CHECK(o == prots[i - 1]);
+            if (!i) memcpy(want, d.px, bytes);
+            if (i < 3) CHECK(!memcmp(want, d.px, bytes));
+            memset(d.px, 0x20, bytes);
+            if (form == 1) MoveToEx(d.dc, 40, 30, NULL);
+            CHECK(ExtTextOutW(d.dc, 40, 30, 0, NULL, texts[0], 19, NULL) && !memcmp(want, d.px, bytes));
         }
+        int lit = 0;
+        for (size_t i = 0; i < bytes; i++) lit += ((BYTE *)want)[i] != 0x20;
+        CHECK(lit > 0);
         SelectObject(d.dc, old); CHECK(DeleteObject(f));
         dib_free(&d);
     }
+    /* a DIB section in a file mapping: what Windows answers is not recorded; GDI must go on and nothing may be half drawn */
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB } };
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof want, NULL);
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *px = NULL, o;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, map, 0);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    CHECK(map && bmp && px && TextOutW(dc, 40, 30, texts[0], 19));
+    memcpy(want, px, sizeof want);
+    memset(px, 0, sizeof want);
+    CHECK(VirtualProtect(px, sizeof want, PAGE_READONLY, &o));
+    BOOL ok = TextOutW(dc, 40, 30, texts[0], 19);
+    CHECK(VirtualProtect(px, sizeof want, PAGE_READWRITE, &o));
+    int lit = 0;
+    for (int i = 0; i < W * H; i++) lit += px[i] != 0;
+    CHECK(ok ? !memcmp(px, want, sizeof want) : !lit);
+    CHECK(TextOutW(dc, 40, 30, texts[0], 19) && !memcmp(px, want, sizeof want));
+    SelectObject(dc, old);
+    CHECK(DeleteObject(bmp) && DeleteDC(dc) && CloseHandle(map));
 }
 
 /* Pointers the program may not touch (bug: a fault under the GDI lock ended the process), answered as Windows 10.0.26100 does:
@@ -457,8 +486,8 @@ static void test_bad_pointers(void)
     CHECK(VirtualFree(pages, 0, MEM_RELEASE) && VirtualFree(ro, 0, MEM_RELEASE));
 }
 
-/* A DIB protected in part (bug: a whole em around the text had to be writable): text that stays off those pages is drawn,
- * text that reaches them is not. The first 16 rows in memory are the top ones, or a bottom-up DIB's bottom ones. */
+/* A DIB protected in part: text is drawn beside those pages and on them, as Windows 10.0.26100 does (the rows of
+ * test_protected, and q1440.text.page.*.beside.*, q1440.gdi.*_lower_half.*). The first 16 rows in memory are the top ones, or a bottom-up DIB's bottom ones. */
 #define PW 1024
 #define PH 64
 static BOOL draw_part(HDC dc, int k)
@@ -488,7 +517,7 @@ static void test_partly_protected(void)
         size_t bytes = (size_t)pitch * PH;
         BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), PW, form % 3 == 1 ? PH : -PH, 1, (WORD)bpp, BI_RGB } };
         HDC dc = CreateCompatibleDC(NULL);
-        BYTE *px = NULL, *want = malloc(bytes);
+        BYTE *px = NULL, *want = malloc(bytes), *on = malloc(bytes);   /* the answers with nothing protected */
         DWORD o;
         HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
         HGDIOBJ oldb = SelectObject(dc, bmp);
@@ -502,6 +531,9 @@ static void test_partly_protected(void)
             int lit = 0;
             for (size_t i = 0; i < bytes; i++) lit += want[i] != 0;
             CHECK(lit > 0);
+            memset(px, 0, bytes);
+            CHECK(ExtTextOutW(dc, 4, form % 3 == 1 ? 38 : 6, 0, NULL, texts[1], 19, NULL));
+            memcpy(on, px, bytes);
             for (int p = 0; p < 2; p++) {
                 memset(px, 0, bytes);
                 CHECK(VirtualProtect(px, (size_t)pitch * 16, prots[p], &o));
@@ -514,13 +546,13 @@ static void test_partly_protected(void)
                 ok = ExtTextOutW(dc, 4, form % 3 == 1 ? 38 : 6, 0, NULL, texts[1], 19, NULL);
                 CHECK(VirtualProtect(px, (size_t)pitch * 16, PAGE_READWRITE, &o));
                 lit = 0;
-                for (size_t i = 0; i < bytes; i++) lit += px[i] != 0;
-                CHECK(!ok && !lit);
+                for (int i = 0; i < pitch * 16; i++) lit += px[i] != 0;
+                CHECK(ok && lit > 0 && !memcmp(px, on, bytes));
             }
         }
         SelectObject(dc, oldf); SelectObject(dc, oldb);
         CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
-        free(want);
+        free(want); free(on);
     }
     /* rows of two pages with the right one protected: text on the left one */
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 2 * PW, -PH, 1, 32, BI_RGB } };
@@ -534,10 +566,15 @@ static void test_partly_protected(void)
     int lit = 0;
     CHECK(TextOutW(dc, 4, 20, texts[1], 19));
     for (int i = 0; i < 2 * PW * PH; i++) lit += (px[i] & 0xFFFFFF) != 0;
-    CHECK(lit > 0 && !TextOutW(dc, PW - 20, 20, texts[1], 19));
-    for (int i = 0; i < 2 * PW * PH; i++) lit -= (px[i] & 0xFFFFFF) != 0;
-    CHECK(!lit);
-    for (int y = 0; y < PH; y++) CHECK(VirtualProtect(px + (2 * y + 1) * PW, 4096, PAGE_READWRITE, &o));
+    CHECK(lit > 0 && TextOutW(dc, PW - 20, 20, texts[1], 19));   /* and text on both */
+    static DWORD both[2 * PW * PH];
+    memcpy(both, px, sizeof both);
+    int right = 0;
+    for (int y = 0; y < PH; y++) for (int x = PW; x < 2 * PW; x++) right += (px[2 * y * PW + x] & 0xFFFFFF) != 0;
+    CHECK(right > 0);
+    for (int y = 0; y < PH; y++) CHECK(VirtualProtect(px + (2 * y + 1) * PW, 4096, PAGE_READWRITE, &o) && o == PAGE_READONLY);
+    memset(px, 0, sizeof both);
+    CHECK(TextOutW(dc, 4, 20, texts[1], 19) && TextOutW(dc, PW - 20, 20, texts[1], 19) && !memcmp(px, both, sizeof both));
     SelectObject(dc, oldf); SelectObject(dc, oldb);
     CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
 }
