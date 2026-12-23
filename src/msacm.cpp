@@ -261,7 +261,7 @@ template <class F> F api_fn(const char *dll, const char *n) { return (F)tt_built
 struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; };
 typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6, MMSYSERR_NOMEM = 7, MMSYSERR_NOTSUPPORTED = 8,
-    MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MMSYSERR_NOTENABLED_ = 3, ACMERR_NOTPOSSIBLE = 512, ACMERR_BUSY = 513, ACMERR_UNPREPARED = 514;
+    MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MMSYSERR_NOTENABLED_ = 3, MMSYSERR_ALLOCATED = 4, ACMERR_NOTPOSSIBLE = 512, ACMERR_BUSY = 513, ACMERR_UNPREPARED = 514;
 constexpr DWORD STATUS_DONE = 0x10000, STATUS_PREPARED = 0x20000, STATUS_INQUEUE = 0x100000;
 constexpr DWORD OPEN_QUERY = 1, OPEN_ASYNC = 2, OPEN_NONREALTIME = 4, CALLBACK_TYPEMASK = 0x70000;
 constexpr DWORD CONVERT_BLOCKALIGN = 4, CONVERT_START = 0x10, CONVERT_END = 0x20;
@@ -1459,7 +1459,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
         if (flags) return MMSYSERR_INVALFLAG;
         if (o->fd) { hadid = (HANDLE)o->fd; o->closing++; }
     }
-    if (hadid) {   /* the driver counts as open until DRV_CLOSE returned (recorded: acmDriverRemove in it is ACMERR_BUSY) */
+    if (hadid) {   /* the driver counts as open until DRV_CLOSE returned (recorded: acmDriverRemove in it is MMSYSERR_ALLOCATED) */
         FuncDrvUse u(hadid);
         if (u.get()) u.get()->proc(o->id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0);
         tt::ScopedLock l(lock);
@@ -1564,7 +1564,7 @@ static void remove_done(void *p)
     if (!--fd->removes) { fd->remover = nullptr; fd->closing = false; pthread_cond_broadcast(&idle); }
     if (fd->gone && !fd->removes && !fd->waiters) { tt::kill_magic(fd->magic); delete fd; }
 }
-/* Recorded on Windows 11: ACMERR_BUSY while the driver is open (also in the DRV_CLOSE of acmDriverClose); a second call waits
+/* Recorded on Windows 11: MMSYSERR_ALLOCATED while the driver is open (also in the DRV_CLOSE of acmDriverClose); a second call waits
  * for one on another thread and finds the driver gone; one inside its DRV_DISABLE or DRV_FREE removes the driver, and the
  * outer one returns MMSYSERR_INVALHANDLE. (Not copied: the outer one then sends LOAD ENABLE OPEN after DRV_DISABLE.) */
 static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
@@ -1589,7 +1589,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
                 return MMSYSERR_INVALHANDLE;
             }
             /* in the driver's own procedure too (bug: waited for itself for good; inferred for DRV_CLOSE of acmDriverRemove and for messages other than these) */
-            if (fd->opens || fd->closing || tt_pin_count(fd)) return ACMERR_BUSY;
+            if (fd->opens || fd->closing || tt_pin_count(fd)) return MMSYSERR_ALLOCATED;
             fd->remover = me;
             fd->removes++;
             while (fd->users) pthread_cond_wait(&idle, &lock);
