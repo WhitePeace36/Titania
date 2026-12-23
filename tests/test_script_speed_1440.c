@@ -84,7 +84,7 @@ static void dates(const char *zone)
         { "Vienna", 2, 29, 1, 29, 0 }, { "Vienna", 2, 29, 3, 29, 1 }, { "Vienna", 2, 29, 4, 29, 2 }, { "Vienna", 2, 28, 23, 28, 22 },
         { "Vienna", 9, 25, 0, 24, 22 }, { "Vienna", 9, 25, 1, 24, 23 }, { "Vienna", 9, 25, 3, 25, 2 }, { "Vienna", 9, 25, 4, 25, 3 },
         { "New_York", 2, 8, 1, 8, 6 }, { "New_York", 2, 8, 3, 8, 7 }, { "New_York", 2, 8, 6, 8, 10 }, { "New_York", 2, 8, 7, 8, 11 },
-        { "New_York", 10, 1, 0, 1, 4 }, { "New_York", 10, 1, 2, 1, 7 }, { "New_York", 10, 1, 5, 1, 10 }, { "New_York", 10, 1, 6, 1, 11 },
+        { "New_York", 10, 1, 0, 1, 4 }, { "New_York", 10, 1, 1, 1, 6 }, { "New_York", 10, 1, 2, 1, 7 }, { "New_York", 10, 1, 5, 1, 10 }, { "New_York", 10, 1, 6, 1, 11 },
         { "Sydney", 3, 5, 1, 4, 14 }, { "Sydney", 3, 5, 4, 4, 18 }, { "Sydney", 3, 5, 12, 5, 2 },      /* April 5: summer time ends */
         { "Sydney", 9, 4, 1, 3, 15 }, { "Sydney", 9, 4, 4, 3, 17 }, { "Sydney", 9, 4, 12, 4, 1 } };    /* October 4: begins */
     char code[512], want[64]; int n = 0;
@@ -98,6 +98,8 @@ static void dates(const char *zone)
         snprintf(code, sizeof code, "d = new Date(2026,%d,%d,12,30); d.setHours(%d); r = d.getUTCDate() + ' ' + d.getUTCHours() + ':' + d.getUTCMinutes() + ', ' + d.getHours() + ':' + d.getMinutes();", t[i].m, t[i].d, t[i].h);
         IS(code, "r", want);
     }
+    /* the hour that does not exist; the one that comes twice (row 1:30 above) is the second: both recorded for JScript on Windows 11 */
+    if (!strcmp(zone, "New_York")) IS("d = new Date(2026,2,8,2,30); r = d.getUTCHours() + ':' + d.getHours();", "r", "6:1");
     CHECK(n, "no rows for %s", zone);
     stop();
 }
@@ -136,6 +138,7 @@ static void text(void)
        "6 3,4,9,,,8 n truefalsetruefalse");
     IS("var q = [], o = 0, h = 0; for (var i = 0; i < 200; i++) { q.push(i); if (i % 3 == 2) { h++; o += q.shift() * h; } } o += '/' + q.length + '/' + q[0] + '/' + q[133];", "o", "95810/134/66/199");
     IS("var a = { length: 3, 0: 'a', 1: 'b', 2: 'c', x: 1 }; var o = Array.prototype.shift.call(a) + a.length + a[0] + a[1] + a[2] + a.x;", "o", "a2bcundefined1");
+    IS("var s = 'x,'; while (s.length < 140000) s += s; var b = s.substr(0, 140000).split(','), n = b.length; b[69999] = 'z'; b.shift(); var o = (n - b.length) + b[69998] + (b[69999] === 'z');", "o", "1zfalse");   /* 70,001 elements */
 
     /* the splits kept have a limit: 4,000 texts of 904 characters, each kept three times, would be 21 MB */
     IS("var p = 'x'; while (p.length < 900) p += 'xxxx'.substr(0, 900 - p.length); var w = 0;", "w", "0");
