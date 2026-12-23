@@ -12,6 +12,13 @@
 #include <sys/xattr.h>
 #include <vector>
 
+/* security_objects.cpp: the descriptor (NULL: none) that a program gives a new object, checked and copied before anything
+ * is made: the status that creation then fails with, or 0 and `out` for tt_object_sd_set_raw (empty: the defaults) */
+NTSTATUS tt_sd_for_new(const void *sd, int obj_type, int custom_kind, std::vector<BYTE> *out);
+void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
+
 constexpr size_t TT_SD_MAX = 0x20100;   /* the longest one: a SACL and a DACL of 64 KiB each, two SIDs, the header */
 /* refuses everybody (an empty DACL): in place of a descriptor that is there and cannot be read or kept. Its length and
  * its bytes, as tt_object::sd has them */

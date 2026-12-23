@@ -225,6 +225,7 @@ struct PortChannel {
     std::unordered_set<ULONG> aborted_replies;
     std::unordered_set<ULONG> waiting_replies;   /* message ids a thread waits on here for the reply */
     std::vector<BYTE> connect_reply_data;
+    std::vector<BYTE> sd;   /* of a connection port: who may connect; empty: the default descriptor */
 
     /* Extended ALPC state (guarded by mu) */
     uintptr_t next_res_id = 1;
@@ -273,7 +274,7 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
 NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout);
 NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T max_msg,
                             bool is_alpc, bool is_waitable, ULONG port_flags);
-std::shared_ptr<PortChannel> lookup_named_port(const std::u16string &name);
+NTSTATUS lookup_named_port(const std::u16string &name, std::shared_ptr<PortChannel> &out);
 NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ *client_oa,
                              const ALPC_PORT_ATTRIBUTES_ *port_attr, DWORD flags,
                              PORT_MESSAGE_ *conn_msg, SIZE_T *conn_msg_sz,

@@ -17,6 +17,7 @@
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -2082,6 +2083,15 @@ void part_destroy(void *p)
 {
     delete (mem_partition_obj *)p;
 }
+/* an open of an existing partition: its descriptor must give the rights asked for (MAXIMUM_ALLOWED: *rights are what it gives) */
+bool part_sd_allows(tt_object *o, DWORD access, DWORD *rights)
+{
+    DWORD granted = 0;
+    if (!o->sd) return true;
+    if (tt_object_access_check(o, access, false, &granted)) return false;
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) *rights = granted ? granted : 0x00800000u;
+    return true;
+}
 tt_object *get_system_partition()
 {
     static tt_object *sys_part = []() -> tt_object * {
@@ -2589,6 +2599,8 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     }
 
     DWORD granted = map_part_access(desired_access);
+    std::vector<BYTE> sd;
+    if (poa.present) if (NTSTATUS st = tt_sd_for_new(poa.oa.SecurityDescriptor, TT_OBJ_CUSTOM, PART_OBJ_KIND, &sd)) return st;
     if (has_name) {
         bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = part_norm_name(obj_name, ci);
@@ -2605,6 +2617,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
             }
             if (part_norm_name(it->name, ci) == key) {
                 if (!(poa.oa.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
+                if (!part_sd_allows(it->obj, desired_access, &granted)) return ST_ACCESS_DENIED;
                 __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
                 HANDLE h = tt_handle_alloc_access(it->obj, granted);
                 if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
@@ -2627,6 +2640,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
             o->u.custom.data = mp;
             o->u.custom.destroy = part_destroy;
             o->u.custom.last_close = part_last_close;
+            if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
             HANDLE h = tt_handle_alloc_access(o, granted);
             if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
@@ -2650,6 +2664,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     o->u.custom.kind = PART_OBJ_KIND;
     o->u.custom.data = mp;
     o->u.custom.destroy = part_destroy;
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (poa.present && (poa.oa.Attributes & OBJ_INHERIT)) tt_handle_set_flags(h, 1, 1);
@@ -2706,6 +2721,7 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
                 continue;
             }
             if (part_norm_name(it->name, ci) == key) {
+                if (!part_sd_allows(it->obj, desired_access, &granted)) return ST_ACCESS_DENIED;
                 __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
                 HANDLE h = tt_handle_alloc_access(it->obj, granted);
                 if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }

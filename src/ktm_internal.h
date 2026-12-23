@@ -20,6 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+/* ntdll_ktm_syscalls.cpp */
+bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out);
+DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights);
+
 namespace tt_ktm {
 
 /* TT_OBJ_CUSTOM kinds (preserved ABI with ktm.cpp / ntdll.cpp / ntdll_syscalls_ext.cpp) */

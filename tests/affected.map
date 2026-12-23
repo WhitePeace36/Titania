@@ -9358,3 +9358,17 @@ src/file.cpp                   ^test_dir_creator_1440\b
 src/file_path.cpp              ^test_dir_creator_1440\b
 src/ntdll.cpp                  ^test_dir_creator_1440\b
 tests/test_dir_creator_1440.c  ^test_dir_creator_1440\b
+src/util/sd_tail.h             ^test_sd_ports_1440\b
+src/util/sa_copy.h             ^test_sd_ports_1440\b
+src/security_objects.cpp       ^test_sd_ports_1440\b
+src/kernel32_p3_ext.cpp        ^test_sd_ports_1440\b
+src/ktm.cpp                    ^test_sd_ports_1440\b
+src/ktm_internal.h             ^test_sd_ports_1440\b
+src/ntdll_alpc_internal.h      ^test_sd_ports_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_sd_ports_1440\b
+src/ntdll_syscalls_ext.cpp     ^test_sd_ports_1440\b
+src/ntdll_vm.cpp               ^test_sd_ports_1440\b
+src/ntdll_workerfactory.cpp    ^test_sd_ports_1440\b
+src/ntdll_sysadmin_syscalls.cpp ^test_sd_ports_1440\b
+src/dcomp.cpp                  ^test_sd_ports_1440\b
+tests/test_sd_ports_1440.c     ^test_sd_ports_1440\b

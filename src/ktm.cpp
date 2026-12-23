@@ -118,6 +118,16 @@ static bool valid_ktm_sa(const void *sa)
     return tt_sa_check(&a) == 0;
 }
 
+/* Open...: a handle to `o` (a reference, taken over), as its descriptor allows. Without one it has every right, whatever was asked for. */
+static HANDLE open_existing(tt_object *o, DWORD access)
+{
+    DWORD rights = 0;
+    if (o->sd) if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    HANDLE h = rights ? tt_handle_alloc_access(o, rights) : tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    return h;
+}
+
 static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 1024)
 {
     out.clear();
@@ -218,6 +228,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     o->u.custom.kind = 'T';
     o->u.custom.data = t;
     o->u.custom.destroy = tx_destroy;
+    if (sa) tt_object_created(o, sa);   /* its descriptor, before it can be found */
 
     /* Register BEFORE publishing handle to guest (H1) */
     {
@@ -249,7 +260,6 @@ static WINAPI HANDLE tt_PrivCreateTransaction(void *sa, void *uow, DWORD opts, D
 
 static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
 {
-    (void)desired_access;
     if (!tx_id || !tt_mem_readable(tx_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
@@ -272,13 +282,7 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
         tt_set_last_error(KTM_ERR_TRANSACTION_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE h = tt_handle_alloc(found);
-    if (!h) {
-        tt_object_release(found);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    return open_existing(found, desired_access);
 }
 
 static WINAPI BOOL tt_CommitTransaction(HANDLE h)
@@ -467,6 +471,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     o->u.custom.kind = 'M';
     o->u.custom.data = m;
     o->u.custom.destroy = tm_destroy;
+    if (sa) tt_object_created(o, sa);   /* its descriptor, before it can be found */
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -483,7 +488,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
 
 static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desired_access, ULONG open_opts)
 {
-    (void)desired_access; (void)open_opts;
+    (void)open_opts;
     if (!log_file_name) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
@@ -512,18 +517,12 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
         tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE h = tt_handle_alloc(found);
-    if (!h) {
-        tt_object_release(found);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    return open_existing(found, desired_access);
 }
 
 static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_access, ULONG open_opts)
 {
-    (void)desired_access; (void)open_opts;
+    (void)open_opts;
     if (!tm_id || !tt_mem_readable(tm_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
@@ -546,13 +545,7 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
         tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE h = tt_handle_alloc(found);
-    if (!h) {
-        tt_object_release(found);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    return open_existing(found, desired_access);
 }
 
 static WINAPI BOOL tt_GetTransactionManagerId(HANDLE h, void *out_id)
@@ -696,6 +689,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     o->u.custom.kind = 'R';
     o->u.custom.data = r;
     o->u.custom.destroy = rm_destroy;
+    if (sa) tt_object_created(o, sa);   /* its descriptor, before it can be found */
     o->u.custom.last_close = tt_ktm::rm_last_close;
     {
         auto &reg = ktm_reg();
@@ -720,7 +714,6 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
 
 static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_handle, void *rm_guid)
 {
-    (void)desired_access;
     auto m = tm_get(tm_handle);
     if (!m) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -748,13 +741,7 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
         tt_set_last_error(KTM_ERR_RESOURCEMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE h = tt_handle_alloc(found);
-    if (!h) {
-        tt_object_release(found);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    return open_existing(found, desired_access);
 }
 
 static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
@@ -974,6 +961,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     o->u.custom.kind = 'E';
     o->u.custom.data = e;
     o->u.custom.destroy = enlist_destroy;
+    if (sa) tt_object_created(o, sa);   /* its descriptor, before it can be found */
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -990,7 +978,6 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
 
 static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, void *enlist_id)
 {
-    (void)desired_access;
     auto r = rm_get(rm_handle);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     if (!enlist_id || !tt_mem_readable(enlist_id, sizeof(KtmGuid))) {
@@ -1015,13 +1002,7 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
         tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    HANDLE h = tt_handle_alloc(found);
-    if (!h) {
-        tt_object_release(found);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    return open_existing(found, desired_access);
 }
 
 static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)

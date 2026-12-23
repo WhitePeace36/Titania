@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "console_session.h"
 #include "util/base64.h"
+#include "ktm_internal.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include <fcntl.h>
@@ -242,7 +243,10 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         prof = { 0x20001, 0x20001, 0x20001, 0xF0001 },
         sess = { 0x20001, 0x20002, 0x20000, 0xF0003 },
         lpc  = { 0x20001, 0x20001, 0x20001, 0x1F0001 },
-        ktm  = { 0x20001, 0x20002, 0x20000, 0x1F007F };
+        tx   = { tt_ktm::TX_GENERIC_READ, tt_ktm::TX_GENERIC_WRITE, tt_ktm::TX_GENERIC_EXECUTE, tt_ktm::TX_ALL_ACCESS },
+        tm   = { tt_ktm::TM_GENERIC_READ, tt_ktm::TM_GENERIC_WRITE, tt_ktm::TM_GENERIC_EXECUTE, tt_ktm::TM_ALL_ACCESS },
+        rm   = { tt_ktm::RM_GENERIC_READ, tt_ktm::RM_GENERIC_WRITE, tt_ktm::RM_GENERIC_EXECUTE, tt_ktm::RM_ALL_ACCESS },
+        en   = { tt_ktm::EN_GENERIC_READ, tt_ktm::EN_GENERIC_WRITE, tt_ktm::EN_GENERIC_EXECUTE, tt_ktm::EN_ALL_ACCESS };
     if (type == TT_OBJ_CUSTOM) {
         switch (custom_kind) {
         case 0x4E544442 /* DBG_OBJ_KIND */: return &dbg;
@@ -259,7 +263,10 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         case 0x50524F46 /* PROFILE_KIND */: return &prof;
         case 0x53455353 /* SESSION_KIND */: return &sess;
         case 0x4C504343: case 0x4C50434D: case 0x4C504357: return &lpc;
-        case 0x4B544D54: case 0x4B544D58: case 0x4B544D52: case 0x4B544D45: return &ktm;
+        case tt_ktm::KIND_TX: case tt_ktm::KIND_REGTX: return &tx;   /* (bug: these were kinds that no object has) */
+        case tt_ktm::KIND_TM: return &tm;
+        case tt_ktm::KIND_RM: return &rm;
+        case tt_ktm::KIND_EN: return &en;
         case TT_CSB_KIND: case TT_CIB_KIND: case TT_CONDRV_IN_KIND: case TT_CONDRV_OUT_KIND: case TT_CONDRV_SRV_KIND:
             return &file_mapping;
         default: break;
@@ -316,6 +323,9 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
     if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern bool tt_pipe_get_sd(const tt_object *o, std::vector<BYTE> *out);
         if (tt_pipe_get_sd(o, &st)) return st;
+    } else if (o->type == TT_OBJ_FILE && o->u.file.fd < 0) {
+        extern bool tt_mailslot_get_sd(tt_object *o, std::vector<BYTE> *out);
+        if (tt_mailslot_get_sd(o, &st)) return st;
     }
     if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
@@ -327,6 +337,10 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
         } else if (o->u.custom.kind == 'J') {
             extern bool tt_job_get_sd(const tt_object *o, std::vector<BYTE> *out);
             if (tt_job_get_sd(o, &st)) return st;
+        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C504357 /* KIND_PORT_CONN, KIND_PORT_WAITABLE */) {
+            extern void tt_port_get_sd(const tt_object *o, std::vector<BYTE> *out);
+            tt_port_get_sd(o, &st);
+            return st;
         }
     }
     if (o->type == TT_OBJ_MAPPING && o->u.mapping.held && tt_sd_tail_get(o->u.mapping.hold, TT_SD_TAIL_OFF, &st)) return st;
@@ -398,6 +412,9 @@ static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullp
     if (o->type == TT_OBJ_FILE && o->u.file.pipe) {
         extern bool tt_pipe_set_sd(tt_object *o, const std::vector<BYTE> &sd);
         kept = tt_pipe_set_sd(o, b);
+    } else if (o->type == TT_OBJ_FILE && o->u.file.fd < 0) {
+        extern void tt_mailslot_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+        tt_mailslot_set_sd(o, b);
     }
     if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
@@ -409,6 +426,9 @@ static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullp
         } else if (o->u.custom.kind == 'J') {
             extern bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd);
             kept = tt_job_set_sd(o, b);
+        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C504357) {
+            extern void tt_port_set_sd(tt_object *o, const std::vector<BYTE> &sd);
+            tt_port_set_sd(o, b);
         }
     }
     if (o->type == TT_OBJ_MAPPING && o->u.mapping.held) kept = tt_sd_tail_put(o->u.mapping.hold, TT_SD_TAIL_OFF, b);
@@ -695,6 +715,21 @@ bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std:
     *out = std::move(b);
     return true;
 }
+/* a descriptor out of OBJECT_ATTRIBUTES: the program's memory is read once */
+NTSTATUS tt_sd_for_new(const void *sd, int obj_type, int custom_kind, std::vector<BYTE> *out)
+{
+    out->clear();
+    if (!sd) return 0;
+    NTSTATUS st = 0;
+    if (!probe_sd_read((const SD_ *)sd, &st)) return st;
+    const SA_ box = { sizeof box, (SD_ *)const_cast<void *>(sd), FALSE };
+    const void *sa = &box;
+    tt_sa_copy own;
+    if (DWORD e = own.check(sa)) return tt_sa_status(e, (NTSTATUS)0xC000000D);
+    tt_sa_build_sd_for_type(obj_type, custom_kind, sa, out);
+    return 0;
+}
+/* a new kernel object: the creator's descriptor over the token's defaults */
 void tt_object_created(tt_object *o, const void *sa)
 {
     if (!o || !sa_sd(sa)) return;

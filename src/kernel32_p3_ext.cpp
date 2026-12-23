@@ -25,6 +25,7 @@ extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, v
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/sd_tail.h"
 #include "util/str_conv.h"
 #include "util/win_path.h"
 #include "codepage.h"
@@ -1869,6 +1870,7 @@ struct mailslot_core {
     std::deque<std::vector<BYTE>> msgs;
     std::deque<mailslot_pending> pending_reads;
     std::vector<mailslot_sync_wait *> sync_waits;
+    std::vector<BYTE> sd;      /* who may open it; empty: the default descriptor */
 
     mailslot_core()
     {
@@ -1891,6 +1893,7 @@ struct mailslot_handle {
     mailslot_core *core;
     bool is_server;
     bool can_read = false;   /* client opened with read access (GENERIC_READ/ALL, FILE_READ_DATA, MAXIMUM_ALLOWED) */
+    bool can_write = true;   /* ... with FILE_WRITE_DATA or FILE_APPEND_DATA */
 };
 
 static pthread_mutex_t g_mailslot_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2164,9 +2167,15 @@ void tt_mailslot_destroy_obj(tt_object *o)
 namespace {
 
 static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size, DWORD quota, int64_t read_timeout,
-                                     bool async_server, bool from_nt_write, void *sa, DWORD access, ULONG oa_attrs,
+                                     bool async_server, bool from_nt_write, const void *sd, DWORD access, ULONG oa_attrs,
                                      NTSTATUS *nt_err)
 {
+    std::vector<BYTE> own_sd;
+    if (NTSTATUS st = tt_sd_for_new(sd, TT_OBJ_FILE, 0, &own_sd)) {
+        if (nt_err) *nt_err = st;
+        else tt_set_last_nt_error(st);
+        return INVALID_HANDLE_VALUE;
+    }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) {
         if (nt_err) *nt_err = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
@@ -2192,6 +2201,7 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     c->read_timeout = read_timeout;
     c->async_server = async_server;
     c->from_nt_write = from_nt_write;
+    c->sd = std::move(own_sd);
 
     bool dup = false;
     {
@@ -2222,13 +2232,13 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
         else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    if ((oa_attrs & 2u) || (sa && tt_sa_inherit(sa))) tt_handle_set_flags(h, 1, 1);
+    if (oa_attrs & 2u /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 
 } // namespace
 
-NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
+NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs, const void *sd,
                                void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout)
 {
     std::string key;
@@ -2237,7 +2247,7 @@ NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &
     bool async_server = (options & 0x30u /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */) == 0;
     bool from_nt_write = (access & (0x40000000u /* GENERIC_WRITE */ | 0x10000000u /* GENERIC_ALL */ | 0x2u /* FILE_WRITE_DATA */)) != 0;
     NTSTATUS nterr = 0;
-    HANDLE h = create_mailslot_common(key, max_msg_size, quota, timeout, async_server, from_nt_write, nullptr,
+    HANDLE h = create_mailslot_common(key, max_msg_size, quota, timeout, async_server, from_nt_write, sd,
                                       access ? access : 0x00120089u, oa_attrs, &nterr);
     if (h == INVALID_HANDLE_VALUE) return nterr ? nterr : (NTSTATUS)0xC0000017;
     mailslot_iosb io = {};
@@ -2246,6 +2256,27 @@ NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &
     memcpy(iosb_ptr, &io, sizeof io);
     memcpy(out, &h, sizeof h);
     return 0;
+}
+
+/* security_objects.cpp: every handle of a mailslot has the mailslot's descriptor. false: no mailslot */
+bool tt_mailslot_get_sd(tt_object *o, std::vector<BYTE> *out)
+{
+    mailslot_core *c = nullptr;
+    if (!mailslot_lookup(o, &c)) return false;
+    pthread_mutex_lock(&c->mu);
+    *out = c->sd;
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
+    return true;
+}
+void tt_mailslot_set_sd(tt_object *o, const std::vector<BYTE> &sd)
+{
+    mailslot_core *c = nullptr;
+    if (!mailslot_lookup(o, &c)) return;
+    pthread_mutex_lock(&c->mu);
+    c->sd = sd;
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
 }
 
 bool tt_mailslot_object_name(tt_object *o, std::u16string &out)
@@ -2316,8 +2347,20 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         return INVALID_HANDLE_VALUE;
     }
     DWORD mapped = acc ? tt_file_access(acc) : 0x00120116u;
+    pthread_mutex_lock(&c->mu);
+    std::vector<BYTE> sd = c->sd;
+    pthread_mutex_unlock(&c->mu);
+    if (!sd.empty()) {
+        DWORD granted = 0;
+        if (DWORD e = tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, acc ? acc : mapped, &granted)) {
+            mailslot_core_release(c);
+            tt_set_last_error(e);
+            return INVALID_HANDLE_VALUE;
+        }
+        if (acc & 0x02000000u /* MAXIMUM_ALLOWED */) mapped = granted & 0x001F01FFu;
+    }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (mapped & 1u /* FILE_READ_DATA */) != 0 };
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false, (mapped & 1u /* FILE_READ_DATA */) != 0, (mapped & 6u) != 0 };
     if (!o || !mh) {
         delete mh;
         if (o) tt_object_release(o);
@@ -2446,6 +2489,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
     if (mh->is_server)
         return c->from_nt_write ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */
                                 : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
+    if (!mh->can_write) return (NTSTATUS)0xC0000022;   /* (bug: a handle for reading wrote too) */
     pthread_mutex_lock(&c->mu);
     if (!c->server_alive) {   /* the reader closed its end: the slot is at its end (Windows: ERROR_HANDLE_EOF) */
         pthread_mutex_unlock(&c->mu);
@@ -2653,12 +2697,14 @@ namespace {
 static HANDLE create_mailslot_impl(const std::u16string &nw, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
     if (nw.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* "" is no path at all */
+    struct sa_t { DWORD len; void *sd; BOOL inherit; } a = {};
+    if (sa && !tt_probe_read_val((const sa_t *)sa, &a)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     std::string key;
     if (!mailslot_extract_key(tt_u16_to_utf8(nw), false, key)) {
         tt_set_last_error(ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     }
-    return create_mailslot_common(key, max_msg_size, 0, ms_to_nt_timeout(read_timeout), false, false, sa, 0, 0, nullptr);
+    return create_mailslot_common(key, max_msg_size, 0, ms_to_nt_timeout(read_timeout), false, false, a.sd, 0, a.inherit ? 2 : 0, nullptr);
 }
 
 static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
