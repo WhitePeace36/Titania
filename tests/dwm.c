@@ -562,6 +562,20 @@ static void test_injected(int mon, UINT mode_hz)
     in[0] = t0 + 33 * P; in[1] = 5000000000LL;
     CHECK(p_hook(mon, in, out));
     CHECK(out[0] == P && out[2] - (out[1] - in[0]) / P == c0 + 33);
+    /* refresh 0 (no constant rate: VRR) shows a frame when it is ready: a present, no vblank. Bug: the grid
+     * moved to it (here by 2 ms), and the next DwmFlush came late or early */
+    LONGLONG vrr0[6];
+    CHECK(p_hook(mon, NULL, vrr0));
+    for (int i = 0; i < 4; i++) {   /* with and without the vsync flag and the compositor's counter */
+        in[0] = t0 + (34 + i) * P + 2000000; in[1] = 0; in[2] = i & 2 ? 2000 + i : 0; in[3] = i & 1;
+        CHECK(p_hook(mon, in, out));
+        CHECK((out[1] - t0) % P == 0 && out[0] == P && out[4] == 1 && out[3] == vrr0[3] + 1 + i);
+        CHECK(out[2] - vrr0[2] == (out[1] - vrr0[1]) / P);
+    }
+    /* back to a constant rate: the first such frame anchors again, the counter goes on */
+    in[0] = t0 + 38 * P + 2000000; in[1] = P; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, out));
+    CHECK((out[1] - in[0]) % P == 0 && out[2] >= vrr0[2] && out[2] - vrr0[2] <= (out[1] - vrr0[1]) / P + 1);
     /* a longer period (59.94 Hz after 144 Hz, anchored at a recent past vblank): the counter at now never goes back */
     LONGLONG before[6];
     CHECK(p_hook(mon, NULL, before));
@@ -716,6 +730,41 @@ static void test_mode_change(int mon, UINT mode_hz)
     CHECK(close_to(b[0], 1000000000LL / mode_hz, 1) || b[0] == 16666667 /* a compositor's output without a refresh */);
     in[0] = qpc() * 100 - 1000; in[1] = b[0]; in[2] = 0; in[3] = 1;
     CHECK(p_hook(mon, in, c) && c[0] == b[0] && c[2] >= b[2]);
+}
+
+/* An output without a constant refresh rate (VRR: refresh 0) that was never seen with one: no frame says where
+ * a vblank is, so the grid stays the mode's, also over mode changes and with VRR switched on and off. */
+static void test_vrr(int mon)
+{
+    LONGLONG a[6], b[6], in[4];
+    const LONGLONG P = 6060606, P2 = 8333333;   /* 165 Hz, 120 Hz */
+    if (!p_hook || !p_hook(mon, NULL, a)) return;
+    CHECK(set_mode(mon, 165000, 0, a) && a[0] == P);
+    CHECK(p_hook(HOOK_FORGET | mon, NULL, a) && a[4] == 0 && a[3] == 0);
+    LONGLONG g0 = a[1], c0 = a[2];
+    for (int i = 0; i < 3; i++) {   /* frames 1.1, 2.2 and 3.3 ms off the grid, the vsync flag as KWin sets it */
+        CHECK(p_hook(mon, NULL, b));
+        in[0] = b[1] - P + (i + 1) * 1100000; in[1] = 0; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(mon, in, b));
+        CHECK((b[1] - g0) % P == 0 && b[2] - c0 == (b[1] - g0) / P && b[0] == P && b[3] == i + 1 && b[4] == 0);
+    }
+    /* the monitor's mode changes: the new highest rate, from the last vblank on */
+    CHECK(set_mode(mon, 120000, 0, b) && b[0] == P2 && b[2] >= c0);
+    LONGLONG g1 = b[1], c1 = b[2];
+    in[0] = b[1] - 2300000;
+    CHECK(p_hook(mon, in, b) && (b[1] - g1) % P2 == 0 && b[0] == P2 && b[2] - c1 == (b[1] - g1) / P2);
+    /* VRR off, on, off: a constant rate anchors every time, frames in between do not */
+    for (int i = 0; i < 2; i++) {
+        LONGLONG at = qpc() * 100 - 1000;
+        in[0] = at; in[1] = P2; in[2] = 0; in[3] = 1;
+        CHECK(p_hook(mon, in, a) && (a[1] - at) % P2 == 0 && a[4] == 1 && a[2] >= b[2]);
+        Sleep(20);
+        in[0] = at + P2 + 3000000; in[1] = 0;
+        CHECK(p_hook(mon, in, b) && (b[1] - at) % P2 == 0 && b[2] - a[2] == (b[1] - a[1]) / P2);
+    }
+    CHECK(set_mode(mon, -1, 0, a) && a[2] >= b[2]);
+    in[0] = qpc() * 100 - 1000; in[1] = a[0]; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(mon, in, b) && b[0] == a[0] && b[2] >= a[2]);
 }
 
 /* what a compositor may send that is no usable vblank */
@@ -1197,6 +1246,7 @@ int main(int argc, char **argv)
                 CHECK(p_scanline(&s1) == 0 && p_scanline(&s0) == 0);
             }
             test_mode_change(1, hz1);
+            test_vrr(1);
             test_feedback_sanity(1);
             grid_tol = 4;
             test_dwm_monitor_multi();
@@ -1217,6 +1267,7 @@ int main(int argc, char **argv)
     test_flush(60);
     test_reanchor_wait();
     test_mode_change(0, 60);
+    test_vrr(0);
     test_feedback_sanity(0);
     test_flush(60);
     test_timing_info(60);
