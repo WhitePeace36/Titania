@@ -1184,6 +1184,7 @@ enum : DWORD {
     WH_AUTH_TARGET_PROXY    = 1,
     WH_AUTH_SCHEME_BASIC    = 1,
     WH_OPT_SECURITY_FLAGS   = 31,
+    WH_OPT_SECURE_PROTOCOLS = 84,
     WH_OPT_REDIRECT_POLICY  = 88,
     WH_OPT_REDIRECT_NEVER   = 0,
     WH_OPT_REDIRECT_NOT_TO_HTTP = 1,
@@ -1272,6 +1273,7 @@ class WinHttpRequestObj final : public IWinHttpRequest_ {
     bool escape_disable_ = false;
     bool escape_disable_query_ = false;
     LONG secure_protocols_ = 0x0A80; /* TLS 1.0/1.1/1.2 */
+    bool protocols_set_ = false;     /* by the program: only then WinHTTP's own default (TLS 1.2, 1.3) gives way */
     bool enable_tracing_ = false;
     bool revert_impersonation_ = false;
     bool https_to_http_redirects_ = false;
@@ -1796,7 +1798,7 @@ public:
         /* Snapshot request parameters under lock and transition ST_OPENED/ST_DONE -> ST_SENT */
         std::u16string method, url, ua, proxy_srv, bypass, c_user, c_pass;
         std::vector<std::pair<std::u16string, std::u16string>> hdrs;
-        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0;
+        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0, protocols = 0;
         bool has_c = false, redir = true, redir_to_http = false;
         uint32_t my_gen = 0;
         State prev_state = ST_OPENED;
@@ -1817,6 +1819,7 @@ public:
             r_to = resolve_to_; c_to = connect_to_; s_to = send_to_; rv_to = recv_to_;
             c_user = cred_user_; c_pass = cred_pass_; c_flags = cred_flags_; has_c = has_creds_;
             ssl_ign = ssl_ignore_flags_;
+            if (protocols_set_) protocols = secure_protocols_;
             redir = enable_redirects_;
             redir_to_http = https_to_http_redirects_;
         }
@@ -1898,6 +1901,11 @@ public:
             return (HRESULT)(0x80070000u | (e & 0xFFFFu));
         }
         if (wh_to) wh_to(hs, (INT)r_to, (INT)c_to, (INT)s_to, (INT)rv_to);
+        if (DWORD sp = (DWORD)protocols; sp && wh_setopt && !wh_setopt(hs, WH_OPT_SECURE_PROTOCOLS, &sp, sizeof sp)) {
+            DWORD e = get_le ? get_le() : 87;   /* (bits that WinHTTP refuses; the code is INFERRED) */
+            close_handles(hs, nullptr, nullptr);
+            return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+        }
 
         HANDLE hc = wh_conn(hs, host_buf.data(), uc.nPort, 0);
         if (!hc) {
@@ -2228,7 +2236,7 @@ public:
         case WH_REQOPT_SelectCertificate: client_cert_ = std::move(s); break;
         case WH_REQOPT_URLCodePage: url_codepage_ = lv; break;
         case WH_REQOPT_SslErrorIgnoreFlags: ssl_ignore_flags_ = lv; break;
-        case WH_REQOPT_SecureProtocols: secure_protocols_ = lv; break;
+        case WH_REQOPT_SecureProtocols: secure_protocols_ = lv; protocols_set_ = true; break;
         case WH_REQOPT_MaxAutomaticRedirects: max_redirects_ = lv; break;
         case WH_REQOPT_MaxResponseHeaderSize: max_resp_header_sz_ = lv; break;
         case WH_REQOPT_MaxResponseDrainSize: max_resp_drain_sz_ = lv; break;
