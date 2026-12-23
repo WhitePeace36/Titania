@@ -164,34 +164,66 @@ static void test_hidden_names(void)
 }
 
 /* ---- version.dll ---- */
+/* a copy of this program whose version resource says major.0.0.0 */
+static BOOL versioned(const WCHAR *p, WORD major)
+{
+    WCHAR self[MAX_PATH]; WORD v[46] = { sizeof v, 52, 0 };
+    DWORD *f = (DWORD *)(v + 20);
+    memcpy(v + 3, L"VS_VERSION_INFO", 32);
+    f[0] = 0xFEEF04BD; f[1] = 0x10000; f[2] = (DWORD)major << 16;
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    HANDLE u = CopyFileW(self, p, FALSE) ? BeginUpdateResourceW(p, FALSE) : NULL;
+    return u && UpdateResourceW(u, (LPCWSTR)RT_VERSION, MAKEINTRESOURCEW(1), 0, v, sizeof v) && EndUpdateResourceW(u, FALSE);
+}
+/* win26100 sweep208 q1440.verinst.VerInstallFileW.*: the flags, the last error kept, the new file under a temporary name beside the old one
+ * where VIF_TEMPFILE says so; free.flags_0 with an older source (what the recorded files had is not in the rows) */
 static void test_install(void)
 {
-    static const struct { const char *what; DWORD attr, share; BOOL load; DWORD want; } c[] = {
-        { "a free file", 0, ~0u, FALSE, 0 }, { "a read-only file", FILE_ATTRIBUTE_READONLY, ~0u, FALSE, VIF_WRITEPROT },
-        { "a file held without sharing", 0, 0, FALSE, VIF_FILEINUSE }, { "a file held for reading", 0, FILE_SHARE_READ, FALSE, VIF_FILEINUSE },
-        { "a file whose holder lets others write but not delete", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FALSE, VIF_FILEINUSE },
-        { "a loaded library", 0, ~0u, TRUE, VIF_FILEINUSE } };
-    WCHAR src[MAX_PATH], dst[MAX_PATH], name[MAX_PATH], self[MAX_PATH];
-    static char old[1 << 20], now[1 << 20];
-    GetModuleFileNameW(NULL, self, MAX_PATH);
-    CHECK(put(in_dir(src, L"src.txt"), "new", 3), "source");
+    static const struct { const char *what; DWORD flags, attr, share; BOOL load; WORD src, dst; DWORD want; } c[] = {
+        { "missing.FORCEINSTALL", VIFF_FORCEINSTALL, 0, ~0u, FALSE, 1, 0, 0 },
+        { "free.FORCEINSTALL", VIFF_FORCEINSTALL, 0, ~0u, FALSE, 1, 2, 0 },
+        { "free.flags_0", 0, 0, ~0u, FALSE, 1, 2, VIF_TEMPFILE | VIF_MISMATCH | VIF_SRCOLD },
+        { "held_share_none.flags_0", 0, 0, 0, FALSE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },
+        { "held_share_none.FORCEINSTALL", VIFF_FORCEINSTALL, 0, 0, FALSE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },
+        { "held_share_read.flags_0", 0, 0, FILE_SHARE_READ, FALSE, 1, 2, VIF_TEMPFILE | VIF_MISMATCH | VIF_SRCOLD | VIF_FILEINUSE },
+        { "held_share_all.flags_0", 0, 0, 7, FALSE, 1, 2, VIF_TEMPFILE | VIF_MISMATCH | VIF_SRCOLD | VIF_FILEINUSE },
+        { "a_loaded_DLL.flags_0", 0, 0, ~0u, TRUE, 1, 2, VIF_TEMPFILE | VIF_MISMATCH | VIF_SRCOLD | VIF_FILEINUSE },
+        { "held_share_read.FORCEINSTALL", VIFF_FORCEINSTALL, 0, FILE_SHARE_READ, FALSE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },
+        { "held_share_read_write.FORCEINSTALL", VIFF_FORCEINSTALL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, FALSE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },   /* (between two recorded ones) */
+        { "held_share_all.FORCEINSTALL", VIFF_FORCEINSTALL, 0, 7, FALSE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },
+        { "a_loaded_DLL.FORCEINSTALL", VIFF_FORCEINSTALL, 0, ~0u, TRUE, 1, 2, VIF_TEMPFILE | VIF_FILEINUSE },
+        { "read_only.flags_0", 0, FILE_ATTRIBUTE_READONLY, ~0u, FALSE, 1, 2, VIF_WRITEPROT },
+        { "read_only.FORCEINSTALL", VIFF_FORCEINSTALL, FILE_ATTRIBUTE_READONLY, ~0u, FALSE, 1, 2, VIF_WRITEPROT },
+    };
+    WCHAR src[MAX_PATH], v2[MAX_PATH], dst[MAX_PATH], tmp[MAX_PATH], name[MAX_PATH];
+    static char fresh[4 << 20], old[4 << 20], now[4 << 20];
+    CHECK(versioned(in_dir(src, L"src.dll"), 1) && versioned(in_dir(v2, L"v2.dll"), 2), "two versions");
+    DWORD nf = slurp(src, fresh, sizeof fresh), n = slurp(v2, old, sizeof old);
+    in_dir(dst, L"dst.dll");
     for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
-        CHECK(CopyFileW(self, in_dir(dst, L"dst.dll"), FALSE) && SetFileAttributesW(dst, c[i].attr | FILE_ATTRIBUTE_ARCHIVE), "%s", c[i].what);
-        DWORD n = slurp(dst, old, sizeof old);
+        CHECK(!c[i].dst || (CopyFileW(v2, dst, FALSE) && SetFileAttributesW(dst, c[i].attr | FILE_ATTRIBUTE_ARCHIVE)), "%s", c[i].what);
         HANDLE h = c[i].share == ~0u ? NULL : CreateFileW(dst, GENERIC_READ, c[i].share, NULL, OPEN_EXISTING, 0, NULL);
         HMODULE m = c[i].load ? LoadLibraryExW(dst, NULL, DONT_RESOLVE_DLL_REFERENCES) : NULL;
         CHECK(h != INVALID_HANDLE_VALUE && !m == !c[i].load, "%s", c[i].what);
         UINT len = MAX_PATH;
         wcscpy(name, L"?");
-        DWORD r = VerInstallFileW(VIFF_FORCEINSTALL, L"src.txt", L"dst.dll", g_dir, g_dir, g_dir, name, &len);
+        SetLastError(77);
+        DWORD r = VerInstallFileW(c[i].flags, L"src.dll", L"dst.dll", g_dir, g_dir, g_dir, name, &len), e = GetLastError();
         if (h) CloseHandle(h);
         if (m) FreeLibrary(m);
-        CHECK(r == c[i].want, "VerInstallFile over %s: %#lx, not %#lx", c[i].what, (unsigned long)r, (unsigned long)c[i].want);
-        if (!c[i].want) { CHECK(holds(dst, "new", 3) && !*name, "%s: the new file is not there", c[i].what); continue; }
-        CHECK(slurp(dst, now, sizeof now) == n && !memcmp(old, now, n), "VerInstallFile over %s: it changed", c[i].what);
-        SetFileAttributesW(dst, FILE_ATTRIBUTE_NORMAL);
+        CHECK(r == c[i].want && e == 77, "%s: %#lx, not %#lx, error %lu", c[i].what, (unsigned long)r, (unsigned long)c[i].want, (unsigned long)e);
+        DWORD k = slurp(dst, now, sizeof now);
+        if (!c[i].want) CHECK(k == nf && !memcmp(now, fresh, nf), "%s: the new file is not there", c[i].what);
+        else CHECK(k == n && !memcmp(now, old, n), "%s: the old file changed", c[i].what);
+        CHECK(len == wcslen(name) + 1, "%s: length %u", c[i].what, len);
+        if (c[i].want & VIF_TEMPFILE) {
+            in_dir(tmp, name);
+            CHECK(slurp(tmp, now, sizeof now) == nf && !memcmp(now, fresh, nf), "%s: the new file is not at '%ls'", c[i].what, name);
+            CHECK(MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING), "%s: the temporary file into its place", c[i].what);
+        } else CHECK(!*name, "%s: a temporary name '%ls'", c[i].what, name);
+        SetFileAttributesW(dst, FILE_ATTRIBUTE_NORMAL); DeleteFileW(dst);
     }
-    DeleteFileW(src); DeleteFileW(dst);
+    DeleteFileW(src); DeleteFileW(v2);
 }
 static void test_languages(void)
 {

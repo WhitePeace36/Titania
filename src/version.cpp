@@ -928,6 +928,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
 {
     (void)szCurDir;
     constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
+    constexpr DWORD VIF_MISMATCH_      = 0x00000002u;
     constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
     constexpr DWORD VIF_WRITEPROT_     = 0x00000040u;
     constexpr DWORD VIF_FILEINUSE_     = 0x00000080u;
@@ -968,6 +969,21 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     int sfd = tt_open_regular_ro(src_u);
     if (sfd < 0) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
 
+    const DWORD kept = tt_get_last_error();   /* from here on it stays as it was (win26100 sweep208 q1440.verinst.*, as all below) */
+    /* no temporary file is left: an empty name */
+    auto no_temp = [&](DWORD r) {
+        if (szTmpFile && puTmpFileLen && *puTmpFileLen > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
+            szTmpFile[0] = 0;
+            *puTmpFileLen = 1;
+        }
+        return r;
+    };
+    typedef DWORD (WINAPI *attr_t)(LPCWSTR);
+    const tt::U16 dst_w(dst_win.c_str());
+    DWORD attr = ((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(dst_w.c_str());
+    tt_set_last_error(kept);
+    if (attr != ~0u && (attr & 0x11 /* a file, FILE_ATTRIBUTE_READONLY */) == 1) { close(sfd); free(src_u); free(dst_u); return no_temp(VIF_WRITEPROT_); }
+
     static uint32_t ver_tmp_seq = 0;
     std::string tmp_name;
     char *tmp_u = nullptr;
@@ -1007,63 +1023,55 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     DWORD ret = 0;
     struct stat st;
     if (!(uFlags & VIFF_FORCEINSTALL_) && stat(dst_u, &st) == 0) {
+        typedef HANDLE (WINAPI *create_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *close_t)(HANDLE);
+        auto opens = [&](DWORD access, DWORD share) {
+            HANDLE h = ((create_t)tt_builtin_lookup("kernel32", "CreateFileW"))(dst_w.c_str(), access, share, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+            return h != INVALID_HANDLE_VALUE && ((close_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+        };
         uint32_t sms = 0, sls = 0, dms = 0, dls = 0;
-        if (tt_pe_file_version(tmp_u, &sms, &sls) && tt_pe_file_version(dst_u, &dms, &dls)) {
+        /* (the version of a file held without sharing cannot be read) */
+        if (tt_pe_file_version(tmp_u, &sms, &sls) && opens(0x80000000u /* GENERIC_READ */, 7) && tt_pe_file_version(dst_u, &dms, &dls)) {
             uint64_t sv = ((uint64_t)sms << 32) | sls;
             uint64_t dv = ((uint64_t)dms << 32) | dls;
-            if (sv < dv) ret |= VIF_SRCOLD_;
-        }
-    }
-
-    if (ret != 0) {
-        ret |= VIF_TEMPFILE_;
-        if (puTmpFileLen) {
-            UINT in_len = *puTmpFileLen;
-            WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
-            UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
-            if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
-                ret |= VIF_BUFFTOOSMALL_;
-            } else if (wt) {
-                memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+            if (sv < dv) {
+                ret |= VIF_SRCOLD_ | VIF_MISMATCH_;
+                if (!opens(0xC0000000u /* GENERIC_READ|GENERIC_WRITE */, 0) && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) ret |= VIF_FILEINUSE_;
             }
-            *puTmpFileLen = need;
-            free(wt);
         }
-        free(src_u); free(dst_u); free(tmp_u);
-        return ret;
+        tt_set_last_error(kept);
     }
 
-    struct stat dst_lst;
-    if (lstat(dst_u, &dst_lst) == 0 && !S_ISREG(dst_lst.st_mode)) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return VIF_CANNOTRENAME_;
-    }
-    /* by kernel32's own rules, in one step: the old file is there until the new one is */
-    typedef DWORD (WINAPI *attr_t)(LPCWSTR);
-    typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
-    const tt::U16 dst_w(dst_win.c_str()), tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
-    DWORD attr = ((attr_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(dst_w.c_str());
-    if (attr != ~0u && (attr & 1 /* FILE_ATTRIBUTE_READONLY */)) ret = VIF_WRITEPROT_;
-    else if (!((move_t)tt_builtin_lookup("kernel32", "MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
-        DWORD e = tt_get_last_error();
-        /* (5: a loaded program file; the folder itself can be written) */
-        ret = e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */ ? VIF_FILEINUSE_ : VIF_CANNOTRENAME_;
-    }
-    if (ret) {
-        unlink(tmp_u);
-        free(src_u); free(dst_u); free(tmp_u);
-        return ret;
-    }
-    if (szTmpFile && puTmpFileLen) {
-        UINT in_len = *puTmpFileLen;
-        if (in_len > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
-            szTmpFile[0] = 0;
-            *puTmpFileLen = 1;
+    if (!ret) {
+        bool other = lstat(dst_u, &st) == 0 && !S_ISREG(st.st_mode);
+        /* by kernel32's own rules, in one step: the old file is there until the new one is */
+        typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
+        const tt::U16 tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
+        if (other || !((move_t)tt_builtin_lookup("kernel32", "MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+            DWORD e = other ? 0 : tt_get_last_error();
+            /* (5: a loaded program file; the folder itself can be written) */
+            if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
+            else { unlink(tmp_u); ret = VIF_CANNOTRENAME_; }
         }
+        tt_set_last_error(kept);
+        if (!ret || ret == VIF_CANNOTRENAME_) { free(src_u); free(dst_u); free(tmp_u); return no_temp(ret); }
+    }
+    /* the new file stays under a temporary name, so that an installer can put it in place at the next start of Windows */
+    ret |= VIF_TEMPFILE_;
+    if (puTmpFileLen) {
+        UINT in_len = *puTmpFileLen;
+        WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
+        UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
+        if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
+            ret |= VIF_BUFFTOOSMALL_;
+        } else if (wt) {
+            memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+        }
+        *puTmpFileLen = need;
+        free(wt);
     }
     free(src_u); free(dst_u); free(tmp_u);
-    return 0;
+    return ret;
 }
 
 static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCSTR szDestFileName,

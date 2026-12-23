@@ -1109,9 +1109,11 @@ static BOOL save_pcap(const WCHAR *f)
 }
 static BOOL save_version(const WCHAR *f)
 {
-    WCHAR src[MAX_PATH]; UINT n = 0;
+    WCHAR src[MAX_PATH], tmp[MAX_PATH] = L""; UINT n = MAX_PATH;
     put(in_dir(src, L"src.txt"), "new", 3);
-    DWORD r = VerInstallFileW(VIFF_FORCEINSTALL, L"src.txt", wcsrchr(f, L'\\') + 1, g_dir, g_dir, g_dir, src, &n);
+    DWORD r = VerInstallFileW(VIFF_FORCEINSTALL, L"src.txt", wcsrchr(f, L'\\') + 1, g_dir, g_dir, g_dir, tmp, &n);
+    /* a held file: the new one waits under a temporary name (win26100 sweep208 q1440.verinst.VerInstallFileW.held_share_none.FORCEINSTALL) */
+    CHECK(!r || (r == (VIF_TEMPFILE | VIF_FILEINUSE) && holds(in_dir(src, tmp), "new", 3) && DeleteFileW(src)), "VerInstallFile: %#lx, '%ls'", (unsigned long)r, tmp);
     DeleteFileW(in_dir(src, L"src.txt"));
     return !r;
 }
