@@ -123,6 +123,7 @@ uint32_t tt_host_parent_pid(uint64_t *start)
     return initial_ppid;
 }
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
+extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
 int tt_anticheat_launcher(const char *unix_exe);   /* src/anticheat.cpp: 2 = Easy Anti-Cheat's EOS bootstrapper */
 static bool need_crt_fds;   /* the C runtime descriptor table is restored after the inherited handles */
 constexpr uint32_t SPAWN_MAGIC = 0x54545350;   /* "PSTT" */
@@ -430,6 +431,8 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         if (o->u.file.unbuffered) e->flags |= (1u << 19);
         if (o->u.file.delete_on_close) e->flags |= (1u << 20);
         if (o->u.file.posix_delete) e->flags |= (1u << 21);
+        extern DWORD tt_file_mode_extra(tt_object *o);   /* file.cpp: FILE_WRITE_THROUGH 2 .. FILE_SYNCHRONOUS_IO_ALERT 0x10 in bits 27-30 */
+        e->flags |= (tt_file_mode_extra(o) & 0x1Eu) << 26;
         { tt::Malloc<char> fp(tt_file_path_dup(o)); if (fp) *path = fp.get(); }
         if (path->empty() && src >= 0) {
             struct stat fst;
@@ -705,6 +708,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
         o->u.file.delete_on_close = (e->flags & (1u << 20)) != 0;
         o->u.file.posix_delete = (e->flags & (1u << 21)) != 0;
+        tt_file_set_mode_extra(o, (e->flags >> 26) & 0x1Eu);
         if ((e->flags & (1u << 24)) && path && *path) tt_object_sd_import(o, path);
         else if (path) o->u.file.path = strdup(path);
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }

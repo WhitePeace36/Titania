@@ -56,22 +56,29 @@ extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
 {
     file_set_mode_extra(o, extra);
 }
+/* what FileModeInformation shows of the FILE_FLAG_* an object was opened with, whatever it is (a directory, a link, a
+ * device, by name or by file id), besides u.file.overlapped */
+void tt_file_note_open_flags(tt_object *o, DWORD flags)
+{
+    if (__builtin_expect(!(flags & 0xA8000000u), 1)) return;
+    file_set_mode_extra(o, ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u : 0u) | ((flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) ? 0x08u : 0u) |
+                           ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u));
+}
+DWORD tt_file_mode_extra(tt_object *o)   /* for another process that gets the handle (spawn.cpp) */
+{
+    if (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) return 0;
+    tt::ScopedLock l(mode_extra_lock);
+    auto it = mode_extra_map ? mode_extra_map->find(o) : decltype(mode_extra_map->end()){};
+    return mode_extra_map && it != mode_extra_map->end() ? it->second : 0;
+}
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o)
 {
     if (!o) return 0x20u;
     DWORD m = (o->u.file.overlapped ? 0u : 0x20u /* FILE_SYNCHRONOUS_IO_NONALERT */) |
               (o->u.file.unbuffered ? 0x08u /* FILE_NO_INTERMEDIATE_BUFFERING */ : 0u);
-    if (__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(mode_extra_lock);
-        if (mode_extra_map) {
-            auto it = mode_extra_map->find(o);
-            if (it != mode_extra_map->end()) {
-                if (it->second & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
-                m |= it->second;
-            }
-        }
-    }
-    return m;
+    DWORD x = tt_file_mode_extra(o);
+    if (x & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
+    return m | x;
 }
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
 extern bool tt_mailslot_any(void);
@@ -1093,9 +1100,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* the sector rules apply to regular files (unbuffered_misaligned) */
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && have_fst && S_ISREG(fst.st_mode);
     o->u.file.append = append;
-    DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
-                       ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
-    if (extra_mode) file_set_mode_extra(o, extra_mode);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -1197,6 +1201,8 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     }
     HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
+    if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
+        if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
@@ -1260,7 +1266,8 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             o->u.file.access = rights;
             o->u.file.link = TT_FILE_LINK;
             o->u.file.is_dir = as_dir;
-            o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: no completion port took it) */
+            o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+            tt_file_note_open_flags(o, flags);
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
             HANDLE h = tt_handle_alloc_access(o, granted);
@@ -1284,6 +1291,8 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         o->u.file.is_dir = true;
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.access = rights;
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: a directory opened by its id could not be watched asynchronously) */
+        tt_file_note_open_flags(o, flags);
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
             tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
         }
@@ -1326,6 +1335,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && S_ISREG(ns.st_mode);
+    tt_file_note_open_flags(o, flags);
     o->u.file.append = append;
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc_access(o, granted);

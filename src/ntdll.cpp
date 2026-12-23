@@ -877,6 +877,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (!(opts & 0x30u)) flags |= 0x40000000u;
         if (opts & 0x1000u) flags |= 0x04000000u;
         if (opts & 0x200000u) flags |= 0x00200000u;
+        if (opts & 0x2u) flags |= 0x80000000u;   /* write through, sequential, no buffering: as below */
+        if (opts & 0x4u) flags |= 0x08000000u;
+        if (opts & 0x8u) flags |= 0x20000000u;
         struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2) != 0 };
         DWORD saved_err = tt_get_last_error();
         HANDLE h = ofbi(oac.RootDirectory, &desc, access, share, (sa.sd || sa.inherit) ? &sa : NULL, flags);
