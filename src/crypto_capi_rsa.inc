@@ -612,6 +612,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         if (name.empty()) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
     }
     if (out) { ULONG_PTR z = 0; memcpy(out, &z, sizeof z); }   /* the provider and its type resolved: cleared from here on */
+    /* for smart card providers only: refused by these, after the name and the type (Win11 26100) */
+    if (flags & CRYPT_DEFAULT_CONTAINER_OPTIONAL_) return fail(NTE_BAD_FLAGS);
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & CRYPT_DELETEKEYSET_) return fail(NTE_BAD_FLAGS);
@@ -626,8 +628,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         tt_set_last_error(0);
         return TRUE;
     }
-    bool want_default = !cont || cont->empty();
-    std::string container = want_default ? user_container() : *cont;
+    std::string container = !cont || cont->empty() ? user_container() : *cont;
     std::string dir = container_dir(container, machine);
     if (del) {
         if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
@@ -635,7 +636,6 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         tt_set_last_error(0);
         return TRUE;
     }
-    bool opt_no_container = false;
     if (flags & CRYPT_NEWKEYSET_) {
         if (mkdir(dir.c_str(), 0700)) return fail(errno == EEXIST ? NTE_EXISTS__ : NTE_PERM__);
         if (is_long_container(container)) {
@@ -657,16 +657,13 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
                 if (!wok || rename(tmp.c_str(), (dir + "/name").c_str()) != 0) unlink(tmp.c_str());
             }
         }
-    } else if (!dir_exists(dir)) {
-        if ((flags & CRYPT_DEFAULT_CONTAINER_OPTIONAL_) && want_default) opt_no_container = true;
-        else return fail(NTE_BAD_KEYSET__);
-    }
+    } else if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
     capi_prov *p = new capi_prov();
-    p->verify = opt_no_container; p->machine = machine; p->container = opt_no_container ? "" : container; p->name = name; p->type = type;
+    p->verify = false; p->machine = machine; p->container = container; p->name = name; p->type = type;
     p->base = name == "Microsoft Base Cryptographic Provider v1.0";
     p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
     p->is_dss = (type == 3 || type == 13 || type == 18);
-    if (!opt_no_container) load_keys(p);
+    load_keys(p);
     ULONG_PTR h = (ULONG_PTR)capi_reg(p);
     memcpy(out, &h, sizeof h);
     tt_set_last_error(0);
