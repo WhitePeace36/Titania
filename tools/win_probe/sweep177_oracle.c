@@ -303,5 +303,7 @@ static void grp_ws2(int arg)
         memset(&k[0], 0, sizeof *k); t[0] = CreateThread(NULL, 0, q_call, &k[0], 0, NULL); WaitForSingleObject(t[0], 3000); g_ret = 0; g_exc = 0; g_err = SEED; ROWST("calls:%s; one more afterwards=%08lX; requests at the same time at most=%ld, connections=%ld", s, k[0].hr, h_most, h_conns); NEXT_PROCESS();
     }
 }
+#ifndef Q177_PART
 static const Group groups[] = { { "ldap", grp_ldap, 0, 0, 46000 }, { "ws", grp_ws2, 0, 0, 46000 } };
 int main(int argc, char **argv) { (void)main_150; if (argc == 3 && !strcmp(argv[1], "ldapcase")) return one_case(atoi(argv[2])); return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440dirs"); }
+#endif

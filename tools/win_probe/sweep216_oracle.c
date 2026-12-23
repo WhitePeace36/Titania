@@ -92,7 +92,7 @@ static void grp_sendlimit(int arg)
     big = VirtualAlloc(NULL, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); for (i = 0; i < BIG; i++) big[i] = (char)pat(i);
     path_in(fn, L"big"); f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); WriteFile(f, big, BIG, &n, NULL);
     for (l_ = 0; l_ < 3; l_++) for (o_ = 0; o_ < 4; o_++) for (r_ = 0; r_ < 5; r_++) {
-        SOCKET s, p; Reader rd; HANDLE t; DWORD t0, el, sent = 0x1440; char o[900] = ""; LONGLONG ret; int e, x, small, se, bufsize = 65536; if (l_ == 1 && r_ != 1 && r_ != 3) continue; if (l_ == 2 && (o_ > 2 || o_ == 1 || r_ < 2)) continue;
+        SOCKET s, p; Reader rd; HANDLE t; DWORD t0, el, sent = 0x1440; char o[900] = ""; LONGLONG ret; int e, x, one_byte, se, bufsize = 65536; if (l_ == 1 && r_ != 1 && r_ != 3) continue; if (l_ == 2 && (o_ > 2 || o_ == 1 || r_ < 2)) continue;
         if (!CASE("%s.%s.SO_SNDTIMEO_%lu", on[o_], rn[r_], lim[l_])) continue;
         if (!pair(TCP, o_ == 3 ? 0 : WSA_FLAG_OVERLAPPED, &s, &p)) { SKIPROW("no_pair"); continue; }
         setsockopt(p, SOL_SOCKET, SO_RCVBUF, (char *)&bufsize, 4); if (lim[l_]) limit(s, SO_SNDTIMEO, lim[l_]); memset(&rd, 0, sizeof rd); rd.s = p; rd.kind = r_; rd.wrong_at = -1; t = CreateThread(NULL, 0, reader, &rd, 0, NULL);
@@ -101,7 +101,7 @@ static void grp_sendlimit(int arg)
         else if (o_ == 2) { SetFilePointer(f, 0, NULL, FILE_BEGIN); CALL(TransmitFile(s, f, 0, 0, NULL, NULL, 0)); } else CALL(WriteFile((HANDLE)s, big, BIG, &sent, NULL));
         el = GetTickCount() - t0; ret = g_ret; e = g_err; x = g_exc;
         if (o_ == 1 || o_ == 3) SAY("count=%s ", sent == BIG ? "all" : sent == 0x1440 ? "untouched" : sent ? "a_part" : "0"); if (o_ == 0) SAY("value=%s ", ret == BIG ? "all" : ret > 0 ? "a_part" : "-1");
-        SAY("elapsed=%s", span(el)); limit(s, SO_SNDTIMEO, 100); { int l = 4; se = 77; getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&se, &l); } small = send(s, "x", 1, 0); SAY(" SO_ERROR=%d another_send=%s", se, res(small));
+        SAY("elapsed=%s", span(el)); limit(s, SO_SNDTIMEO, 100); { int l = 4; se = 77; getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&se, &l); } one_byte = send(s, "x", 1, 0); SAY(" SO_ERROR=%d another_send=%s", se, res(one_byte));
         InterlockedExchange(&rd.stop, 1); shutdown(s, SD_SEND); if (WaitForSingleObject(t, 4000)) SAY(" reader_hangs"); SAY(" arrived=%s end=%d content=%s", rd.got == BIG ? "all" : rd.got == BIG + 1 ? "all_and_the_other_byte" : rd.got > BIG ? "more" : rd.got ? "a_part" : "nothing", rd.end, rd.wrong_at < 0 ? "right" : rd.wrong_at == rd.got - 1 ? "right_and_then_the_other_byte" : "WRONG");
         g_ret = ret > 0 && o_ == 0 ? 1 : ret; g_err = (DWORD)e; g_exc = (DWORD)x; ROW("%s", o); closesocket(s); closesocket(p); CloseHandle(t);
         { char k[260]; char d[160]; snprintf(k, sizeof k, "%s.numbers", g_key); snprintf(d, sizeof d, "returned=%lld count=%lu elapsed_ms=%lu arrived=%lld", ret, sent, el, rd.got); line(k, "INFO", "-", "-", d); }
@@ -113,11 +113,11 @@ typedef struct { SOCKET s; int step[8], gap[8]; } Feeder;
 static DWORD WINAPI feeder(void *v) { Feeder *f = v; int i; for (i = 0; i < 8 && (f->step[i] || f->gap[i]); i++) { Sleep((DWORD)f->gap[i]); if (f->step[i] > 0) send(f->s, "0123456789", f->step[i], 0); else if (f->step[i] == -1) shutdown(f->s, SD_SEND); } return 0; }
 static void grp_waitall(int arg)
 {
-    static const char *const sn[] = { "nothing", "5_waiting_no_more", "5_waiting_rest_after_100_ms", "5_waiting_rest_after_350_ms", "2_bytes_every_120_ms", "5_waiting_then_end", "nothing_then_10_after_100_ms", "10_waiting" };
-    static const Feeder plan[] = { { 0, { 0 }, { 0 } }, { 0, { 5 }, { 0 } }, { 0, { 5, 5 }, { 0, 150 } }, { 0, { 5, 5 }, { 0, 400 } }, { 0, { 2, 2, 2, 2, 2 }, { 0, 120, 120, 120, 120 } }, { 0, { 5, -1 }, { 0, 150 } }, { 0, { 10 }, { 150 } }, { 0, { 10 }, { 0 } } };
+    static const char *const sn[] = { "nothing", "5_waiting_no_more", "5_waiting_rest_after_100_ms", "5_waiting_rest_after_350_ms", "2_bytes_every_120_ms", "5_waiting_then_end", "nothing_then_10_after_100_ms", "10_waiting", "5_waiting_then_2_after_150_ms", "2_waiting_no_more", "9_waiting_no_more", "nothing_then_2_after_150_ms" };
+    static const Feeder plan[] = { { 0, { 0 }, { 0 } }, { 0, { 5 }, { 0 } }, { 0, { 5, 5 }, { 0, 150 } }, { 0, { 5, 5 }, { 0, 400 } }, { 0, { 2, 2, 2, 2, 2 }, { 0, 120, 120, 120, 120 } }, { 0, { 5, -1 }, { 0, 150 } }, { 0, { 10 }, { 150 } }, { 0, { 10 }, { 0 } }, { 0, { 5, 2 }, { 0, 150 } }, { 0, { 2 }, { 0 } }, { 0, { 9 }, { 0 } }, { 0, { 2 }, { 150 } } };
     static const char *const an[] = { "recv.MSG_WAITALL", "WSARecv.MSG_WAITALL", "recvfrom.MSG_WAITALL", "recv.no_flag", "WSARecv.MSG_WAITALL.overlapped_event", "recv.MSG_WAITALL.no_limit" }; int a, s_; WSADATA wd; (void)arg; WSAStartup(MAKEWORD(2, 2), &wd);
-    for (a = 0; a < 6; a++) for (s_ = 0; s_ < 8; s_++) {
-        SOCKET r, p; char b[32]; Feeder f; HANDLE t; char o[700] = ""; DWORD t0, el, n = 0x1440, fl = MSG_WAITALL; WSABUF w; LONGLONG ret; DWORD e, x; if (a == 5 && s_ < 2) continue; if (!CASE("%s.%s", an[a], sn[s_])) continue;
+    for (a = 0; a < 6; a++) for (s_ = 0; s_ < 12; s_++) {
+        SOCKET r, p; char b[32]; Feeder f; HANDLE t; char o[700] = ""; DWORD t0, el, n = 0x1440, fl = MSG_WAITALL; WSABUF w; LONGLONG ret; DWORD e, x; if (a == 5 && (s_ < 2 || s_ > 7)) continue; if (!CASE("%s.%s", an[a], sn[s_])) continue;
         if (!pair(TCP, WSA_FLAG_OVERLAPPED, &r, &p)) { SKIPROW("no_pair"); continue; } if (a != 5) limit(r, SO_RCVTIMEO, 200); f = plan[s_]; f.s = p; t = CreateThread(NULL, 0, feeder, &f, 0, NULL); Sleep(40); memset(b, '.', sizeof b); w.buf = b; w.len = 10; t0 = GetTickCount();
         if (a == 0 || a == 5) CALL(recv(r, b, 10, MSG_WAITALL)); else if (a == 1) CALL(WSARecv(r, &w, 1, &n, &fl, NULL, NULL)); else if (a == 2) CALL(recvfrom(r, b, 10, MSG_WAITALL, NULL, NULL)); else if (a == 3) CALL(recv(r, b, 10, 0));
         else { OVERLAPPED ov; memset(&ov, 0, sizeof ov); ov.hEvent = WSACreateEvent(); CALL(WSARecv(r, &w, 1, &n, &fl, &ov, NULL)); SAY("wait=%lu ", g_err == 997 ? WaitForSingleObject(ov.hEvent, 900) : 9999); fl = 0; n = 0; SAY("result=%d ", WSAGetOverlappedResult(r, &ov, &n, FALSE, &fl)); if (g_err == 997 && ov.Internal == 0x103) { CancelIo((HANDLE)r); WaitForSingleObject(ov.hEvent, 500); SAY("cancelled "); } }
@@ -162,15 +162,16 @@ static void grp_watch(int arg)
 }
 
 /* ==== 281 ==== */
+static DWORD WINAPI late7(void *v) { Sleep(700); send((SOCKET)(ULONG_PTR)v, "late!", 5, 0); return 0; }     /* a ReadFile that ignores SO_RCVTIMEO comes back with these */
 static void grp_filesock(int arg)
 {
     static const char *const st[] = { "connected", "after_SD_SEND", "after_SD_RECEIVE", "after_SD_BOTH", "peer_closed", "peer_reset", "not_connected", "closed" }, *const on[] = { "WriteFile", "ReadFile", "send", "WSASend" }, *const fn[] = { "plain_socket", "overlapped_socket", "overlapped_socket.with_OVERLAPPED", "plain_socket.with_OVERLAPPED" }; int s_, o_, f_, k; WSADATA wd; (void)arg; WSAStartup(MAKEWORD(2, 2), &wd);
     for (k = 0; k < 3; k += 2) for (f_ = 0; f_ < 4; f_++) for (s_ = 0; s_ < 8; s_++) for (o_ = 0; o_ < 4; o_++) {
-        SOCKET s, p; DWORD n = 0x1440, t0; char b[64]; OVERLAPPED ov, *ovp = f_ >= 2 ? &ov : NULL; char o[300] = ""; if (f_ >= 2 && o_ == 2) continue; if (k && (f_ == 3 || o_ > 1)) continue; if (!CASE("%s.%s.%s.%s", tn[k], on[o_], fn[f_], st[s_])) continue;
+        SOCKET s, p; HANDLE t = NULL; DWORD n = 0x1440, t0; char b[64]; OVERLAPPED ov, *ovp = f_ >= 2 ? &ov : NULL; char o[300] = ""; if (f_ >= 2 && o_ == 2) continue; if (k && (f_ == 3 || o_ > 1)) continue; if (!CASE("%s.%s.%s.%s", tn[k], on[o_], fn[f_], st[s_])) continue;
         if (s_ == 6) { s = WSASocketW(k ? 1 : AF_INET, SOCK_STREAM, 0, NULL, 0, f_ == 0 || f_ == 3 ? 0 : WSA_FLAG_OVERLAPPED); p = INVALID_SOCKET; } else if (!pair(k, f_ == 0 || f_ == 3 ? 0 : WSA_FLAG_OVERLAPPED, &s, &p)) { SKIPROW("no_pair"); continue; }
         limit(s, SO_RCVTIMEO, 150); if (s_ == 1) shutdown(s, SD_SEND); if (s_ == 2) shutdown(s, SD_RECEIVE); if (s_ == 3) shutdown(s, SD_BOTH); if (s_ == 5) { struct linger li = { 1, 0 }; setsockopt(p, SOL_SOCKET, SO_LINGER, (char *)&li, sizeof li); } if (s_ == 4 || s_ == 5) { closesocket(p); p = INVALID_SOCKET; Sleep(20); } if (s_ == 7) closesocket(s);
-        memset(&ov, 0, sizeof ov); if (s_ != 7) ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); t0 = GetTickCount(); if (o_ == 0) CALL(WriteFile((HANDLE)s, "hello", 5, &n, ovp)); else if (o_ == 1) CALL(ReadFile((HANDLE)s, b, 5, &n, ovp)); else if (o_ == 2) CALL(send(s, "hello", 5, 0)); else { WSABUF w; w.buf = (char *)"hello"; w.len = 5; CALL(WSASend(s, &w, 1, &n, 0, ovp, NULL)); }
-        SAY("elapsed=%s count=%lu", span(GetTickCount() - t0), n); if (ovp && s_ != 7 && (g_err == 997 || (o_ < 2 ? g_ret : !g_ret))) { DWORD w = WaitForSingleObject(ov.hEvent, 300), m = 0; BOOL q; LONGLONG r0 = g_ret; DWORD e0 = g_err; SAY(" wait=%lu", w); if (w) { CancelIoEx((HANDLE)s, &ov); } CALL(q = GetOverlappedResult((HANDLE)s, &ov, &m, TRUE)); (void)q; SAY(" result=%d(%ld) bytes=%lu", (int)g_ret, g_ret ? 0L : (long)g_err, m); g_ret = r0; g_err = e0; }
+        memset(&ov, 0, sizeof ov); if (s_ != 7) ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); if (o_ == 1 && (f_ == 0 || f_ == 3) && p != INVALID_SOCKET) t = CreateThread(NULL, 0, late7, (void *)(ULONG_PTR)p, 0, NULL); t0 = GetTickCount(); if (o_ == 0) CALL(WriteFile((HANDLE)s, "hello", 5, &n, ovp)); else if (o_ == 1) CALL(ReadFile((HANDLE)s, b, 5, &n, ovp)); else if (o_ == 2) CALL(send(s, "hello", 5, 0)); else { WSABUF w; w.buf = (char *)"hello"; w.len = 5; CALL(WSASend(s, &w, 1, &n, 0, ovp, NULL)); }
+        SAY("elapsed=%s count=%lu", span(GetTickCount() - t0), n); if (t) { WaitForSingleObject(t, 1500); CloseHandle(t); SAY(" (the peer sends 5 after 700 ms)"); } if (ovp && s_ != 7 && (g_err == 997 || (o_ < 2 ? g_ret : !g_ret))) { DWORD w = WaitForSingleObject(ov.hEvent, 300), m = 0; BOOL q; LONGLONG r0 = g_ret; DWORD e0 = g_err; SAY(" wait=%lu", w); if (w) { CancelIoEx((HANDLE)s, &ov); } CALL(q = GetOverlappedResult((HANDLE)s, &ov, &m, TRUE)); (void)q; SAY(" result=%d(%ld) bytes=%lu", (int)g_ret, g_ret ? 0L : (long)g_err, m); g_ret = r0; g_err = e0; }
         if (p != INVALID_SOCKET) { DWORD e = g_err; int r; block(p, 1); r = recv(p, b, 60, 0); SAY(" peer_recv=%s", res(r)); g_err = e; } ROW("%s", o); if (s_ != 7) closesocket(s); if (p != INVALID_SOCKET) closesocket(p); if (ov.hEvent) CloseHandle(ov.hEvent);
     }
 }

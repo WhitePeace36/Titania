@@ -146,6 +146,7 @@ static void grp_half(int arg)
 #define N 200000
 static BYTE pat(ULONG i) { return (BYTE)(i * 31 + (i >> 8) * 7); }
 static BYTE model[500000], real_[500000];
+#define VT_(o, i, ...) ((HRESULT (STDMETHODCALLTYPE *)(void *, __VA_ARGS__))(*(void ***)(o))[i])
 typedef struct { void *keep, *base; IStream *s; } Src;       /* base: what a second stream over the same data is made of */
 static PF(HRESULT, (WINAPI *over_ras))(IUnknown *, const GUID *, void **); static PF(HRESULT, (WINAPI *over_mf))(void *, IStream **);
 static int mk_stream(int kind, Src *r, char *why)
@@ -159,6 +160,9 @@ static int mk_stream(int kind, Src *r, char *why)
     case 4: { PF(HRESULT, (WINAPI *ro))(int); PF(HRESULT, (WINAPI *cs))(const WCHAR *, UINT, void **); PF(HRESULT, (WINAPI *ai))(void *, void **); void *str = NULL; IUnknown *u = NULL; HMODULE c = LoadLibraryW(L"combase.dll"); static const WCHAR cn[] = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
         m = LoadLibraryW(L"shcore.dll"); over_ras = m ? GET(m, "CreateStreamOverRandomAccessStream") : NULL; ro = GET(c, "RoInitialize"); cs = GET(c, "WindowsCreateString"); ai = GET(c, "RoActivateInstance"); if (!over_ras || !ro || !cs || !ai) break; ro(1); h = cs(cn, (UINT)wcslen(cn), &str); if (!h) h = ai(str, (void **)&u); if (!h) h = over_ras(u, &IID_IStream, (void **)&s); r->base = u; break; }
     case 5: { PF(HRESULT, (WINAPI *mk))(void *, void *, ULONG, char *, char *, IStream **); char a[MAX_PATH]; m = LoadLibraryW(L"mapi32.dll"); mk = m ? GET(m, "OpenStreamOnFile") : NULL; if (!mk && m) mk = GET(m, "OpenStreamOnFile@24"); if (!mk) { strcpy(why, "no_OpenStreamOnFile_in_mapi32"); return 0; } WideCharToMultiByte(CP_ACP, 0, f, -1, a, MAX_PATH, NULL, NULL); h = mk(GET(m, "MAPIAllocateBuffer"), GET(m, "MAPIFreeBuffer"), STGM_CREATE | STGM_READWRITE, a, NULL, &s); break; }
+    case 7: { static const GUID cls = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } }, iid = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } }; void *fac = NULL; IStream *in = NULL; h = CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid, &fac); if (!h) h = VT_(fac, 14, IStream **)(fac, &s); if (!h) h = CreateStreamOnHGlobal(NULL, TRUE, &in); if (!h) h = VT_(s, 14, IStream *)(s, in); break; }
+    case 8: { static const GUID cls = { 0x715d9c59, 0x4442, 0x11d2, { 0x96, 0x05, 0x00, 0xc0, 0x4f, 0x8e, 0xe6, 0x28 } }, iid = { 0x12e3cca9, 0x7518, 0x44c5, { 0xa5, 0xe7, 0xba, 0x5a, 0x79, 0xcb, 0x92, 0x9e } }, text = { 0x7ceef9f9, 0x3d13, 0x11d2, { 0x9e, 0xe7, 0x00, 0xc0, 0x4f, 0x79, 0x73, 0x96 } }; IStream *in = NULL; h = CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&s); if (!h) h = CreateStreamOnHGlobal(NULL, TRUE, &in); if (!h) h = VT_(s, 15, IStream *, const GUID *, const void *)(s, in, &text, NULL); break; }
+    case 9: { PF(HRESULT, (WINAPI *mk))(IStream **); m = LoadLibraryW(L"inetcomm.dll"); mk = m ? GET(m, "MimeOleCreateVirtualStream") : NULL; if (!mk) { strcpy(why, "no_MimeOleCreateVirtualStream"); return 0; } h = mk(&s); break; }
     default: { PF(HRESULT, (WINAPI *st))(ULONG, DWORD); PF(HRESULT, (WINAPI *tf))(int, int, int, const WCHAR *, void **); void *bs = NULL; m = LoadLibraryW(L"mfplat.dll"); if (!m) break; st = GET(m, "MFStartup"); tf = GET(m, "MFCreateFile"); over_mf = GET(m, "MFCreateStreamOnMFByteStream"); if (!st || !tf || !over_mf) break; st(MF_VERSION, 0); h = tf(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, 0, f, &bs); if (!h) h = over_mf(bs, &s); r->base = bs; break; }
     }
     r->s = s; if (h || !s) { sprintf(why, "create_%08lX", (unsigned long)h); return 0; }
@@ -166,13 +170,13 @@ static int mk_stream(int kind, Src *r, char *why)
 }
 static ULONG at(IStream *s) { LARGE_INTEGER z; ULARGE_INTEGER p; z.QuadPart = 0; p.QuadPart = 0x1440; IStream_Seek(s, z, STREAM_SEEK_CUR, &p); return (ULONG)p.QuadPart; }
 static void go(IStream *s, ULONG n) { LARGE_INTEGER z; z.QuadPart = n; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); }
-static void grp_stream(int arg)
+static void grp_stream(int arg)     /* arg 1: the streams of other DLLs; OpenStreamOnFile last, onto itself it never ends on Windows */
 {
-    static const char *const kn[] = { "docfile", "HGLOBAL", "SHCreateMemStream", "SHCreateStreamOnFileEx", "CreateStreamOverRandomAccessStream", "OpenStreamOnFile", "MFCreateStreamOnMFByteStream" };
+    static const char *const kn[] = { "docfile", "HGLOBAL", "SHCreateMemStream", "SHCreateStreamOnFileEx", "CreateStreamOverRandomAccessStream", "OpenStreamOnFile", "MFCreateStreamOnMFByteStream", "IWICStream", "ISpStream", "MimeOleCreateVirtualStream" };
     static const struct { const char *n; int to_what; ULONG from, to, cb; } c[] = { { "itself.at_0.200000", 0, 0, 0, N }, { "itself.at_1000.30000", 0, 1000, 1000, 30000 }, { "itself.at_1000.200000", 0, 1000, 1000, N }, { "itself.at_the_end_minus_10.100", 0, N - 10, N - 10, 100 }, { "clone.1000_ahead.200000", 1, 0, 1000, N }, { "clone.1000_behind.200000", 1, 1000, 0, N }, { "clone.1000_ahead.30000", 1, 1000, 2000, 30000 }, { "clone.the_same_place.200000", 1, 0, 0, N },
         { "second_stream_over_the_data.the_same_place.200000", 3, 0, 0, N }, { "second_stream_over_the_data.1000_ahead.200000", 3, 0, 1000, N }, { "second_stream_over_the_data.1000_behind.200000", 3, 1000, 0, N }, { "another_stream.200000", 2, 0, 0, N } };     /* to_what: 0 itself, 1 a clone, 2 another stream, 3 a second one over the same data */
-    int k, i; (void)arg; CoInitialize(NULL);
-    for (k = 0; k < 7; k++) for (i = 0; i < 12; i++) if (CASE("%s.%s_bytes", kn[k], c[i].n)) {
+    static const int other[] = { 6, 7, 8, 9, 5 }; int z, k, i; CoInitialize(NULL);
+    for (z = 0; z < 5; z++) for (k = arg ? other[z] : z, i = 0; i < 12; i++) if (!(k == 5 && !c[i].to_what) && CASE("%s.%s_bytes", kn[k], c[i].n)) {
         Src a, b; char why[60] = ""; IStream *s, *t; ULONG j, n = 0, first, len, right = 0, have, m, to, total; ULARGE_INTEGER cb, r, w; HRESULT h; STATSTG st; LONGLONG ret; DWORD ex; char o[600] = ""; static BYTE part[N];
         if (!mk_stream(k, &a, why)) { SKIPROW(why); continue; }
         t = s = a.s; for (j = 0; j < N; j++) model[j] = pat(j);
@@ -237,5 +241,5 @@ static void grp_full(int arg)
         IStorage_Release(s); IStorage_Release(root); SAY(" after_Release: "); bytes_tree(&m, o, sizeof o); g_ret = ret; g_exc = x; ROWST("%s", o); free(m.b);
     }
 }
-static const Group groups[] = { { "copies_env", grp_env, 0, 0, 5000 }, { "storage", grp_storage, 0, 0, 30000 }, { "half", grp_half, 0, 0, 5000 }, { "stream", grp_stream, 0, 0, 25000 }, { "full", grp_full, 0, 0, 20000 } };
+static const Group groups[] = { { "copies_env", grp_env, 0, 0, 5000 }, { "storage", grp_storage, 0, 0, 30000 }, { "half", grp_half, 0, 0, 5000 }, { "stream", grp_stream, 0, 0, 15000 }, { "stream2", grp_stream, 1, 0, 15000 }, { "full", grp_full, 0, 0, 20000 } };
 int main(int argc, char **argv) { (void)guarded; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440copies"); }

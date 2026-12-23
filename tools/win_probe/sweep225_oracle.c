@@ -93,7 +93,7 @@ static NOINL void finish(int end)
     if (end == 'x') { P("=ExitProcess"); flush_line(); ExitProcess(42); } if (end == 'r') { P("=return"); flush_line(); return; } if (end == 'f') SetUnhandledExceptionFilter(s_top); if (end == 'c') { P("=caught_only %d", caught(0)); flush_line(); ExitProcess(42); }
     P("=uncaught"); flush_line(); RaiseException(0xE0001443, 0, 0, NULL); P("=went on behind the uncaught exception"); flush_line(); ExitProcess(43);
 }
-static NOINL void job(BYTE *sp) { if (s_arg[1] != '0') wipe(s_arg[1] == '2' ? sp : sp + W); if (s_arg[2] != 'c') go_on(); finish(s_arg[2]); }
+static NOINL void job(BYTE *sp) { if (s_arg[1] != '0') wipe(s_arg[1] == '2' ? sp : sp + W); if (s_arg[2] == 'R') return; if (s_arg[2] != 'c') go_on(); finish(s_arg[2]); }
 static NOINL DWORD WINAPI s_threadw(void *p) { s_sp = ENTRY_SP(); (void)p; job(s_sp); return 43; }
 static NOINL DWORD WINAPI s_threadm(void *p) { s_sp = ENTRY_SP(); measure((const char *)p, s_sp); return 0; }
 static DWORD my_entry(void)

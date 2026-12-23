@@ -618,6 +618,7 @@ static void grp_audio(int arg)
     }
 }
 
+#ifndef Q121_PART
 static const Group groups[] = {
     { "gui_env", grp_env, 0, 0, 5000 },
     { "manifest", grp_manifest, 0, 0, 5000 },
@@ -633,3 +634,4 @@ int main(int argc, char **argv)
     if (argc == 4 && !strcmp(argv[1], "helper")) return helper_main(argv);
     return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), "q1440gui2");
 }
+#endif

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep216", "sweep217", "sweep218", "sweep219", "sweep220", "sweep221", "sweep222", "sweep223", "sweep224", "sweep225"]
+        suite: ["sweep216", "sweep217", "sweep218", "sweep219", "sweep220", "sweep226", "sweep227", "sweep228", "sweep229", "sweep230", "sweep231", "sweep232", "sweep233", "sweep234", "sweep235", "sweep236", "sweep237", "sweep238"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4

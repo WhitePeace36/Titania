@@ -41,7 +41,7 @@ static void m_life(IMFMediaSink *s, char *o_, size_t size)
     h = IMFMediaSink_GetCharacteristics(s, &c); R("GetCharacteristics=%lX:%lX", (unsigned long)h, c); h = IMFMediaSink_GetStreamSinkCount(s, &n); R("GetStreamSinkCount=%lX:%lu ids:", (unsigned long)h, n);
     for (i = 0; i < n && i < 4; i++) { ss = NULL; id = 99; if (!IMFMediaSink_GetStreamSinkByIndex(s, i, &ss) && ss) { IMFStreamSink_GetIdentifier(ss, &id); IMFStreamSink_Release(ss); } R("%lu", id); }
     ss = ONE; h = IMFMediaSink_GetStreamSinkByIndex(s, n, &ss); R("GetStreamSinkByIndex(count)=%lX:%s", (unsigned long)h, was(ss)); ss = ONE; h = IMFMediaSink_GetStreamSinkById(s, 99, &ss); R("GetStreamSinkById(99)=%lX:%s", (unsigned long)h, was(ss));
-    ss = ONE; h = IMFMediaSink_AddStreamSink(s, 9, NULL, &ss); R("AddStreamSink(9,NULL)=%lX:%s", (unsigned long)h, was(ss)); if (ss && ss != ONE) IMFStreamSink_Release(ss);
+    ss = ONE; g_ret = 0; CALL(IMFMediaSink_AddStreamSink(s, 9, NULL, &ss)); h = g_exc ? (HRESULT)g_exc : (HRESULT)g_ret; R("AddStreamSink(9,NULL)=%s%lX:%s", g_exc ? "raised_" : "", (unsigned long)h, was(ss)); if (ss && ss != ONE) IMFStreamSink_Release(ss);
     ss = ONE; h = IMFMediaSink_AddStreamSink(s, 9, v, &ss); R("AddStreamSink(9,H264)=%lX:%s", (unsigned long)h, was(ss)); if (ss && ss != ONE) IMFStreamSink_Release(ss);
     n = 99; IMFMediaSink_GetStreamSinkCount(s, &n); R("count_now=%lu", n); h = IMFMediaSink_RemoveStreamSink(s, 0); R("RemoveStreamSink(0)=%lX", (unsigned long)h); h = IMFMediaSink_RemoveStreamSink(s, 1); R("RemoveStreamSink(1)=%lX", (unsigned long)h); n = 99; IMFMediaSink_GetStreamSinkCount(s, &n); R("count_now=%lu", n);
     { static const struct { const GUID *g; const char *n; } q[] = { { &IID_IMFFinalizableMediaSink, "Finalizable" }, { &IID_IMFClockStateSink, "ClockStateSink" }, { &IID_IMFMediaEventGenerator, "EventGenerator" }, { &IID_IMFGetService, "GetService" } }; int k; void *p; for (k = 0; k < 4; k++) { p = NULL; h = IMFMediaSink_QueryInterface(s, q[k].g, &p); R("%s=%lX", q[k].n, (unsigned long)h); if (p) IUnknown_Release((IUnknown *)p); } }
@@ -97,5 +97,7 @@ static void grp_vih(int arg)
         if (big) CALL(MFInitMediaTypeFromVideoInfoHeader2(t, &v2, sizeof v2, g)); else CALL(MFInitMediaTypeFromVideoInfoHeader(t, &v, sizeof v, g)); ret = g_ret; x = g_exc; look(t, o, sizeof o); g_ret = ret; g_exc = x; ROWST("%s", o); IMFMediaType_Release(t);
     }
 }
+#ifndef Q220_PART
 static const Group groups[] = { { "sinks_env", grp_env, 0, 0, 5000 }, { "lines", grp_lines, 0, 0, 8000 }, { "vih", grp_vih, 0, 0, 6000 }, { "mux", grp_mux, 0, 0, 28000 }, { "sinks", grp_sinks, 0, 0, 45000 } };
 int main(int argc, char **argv) { (void)guarded; (void)main206; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440sinks"); }
+#endif

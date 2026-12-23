@@ -319,6 +319,7 @@ static void grp_handles(int arg)
         CloseHandle(mark);
     }
 }
+#ifndef Q160_PART
 static const Group groups[] = {
     { "cpu", grp_cpu, 0, 0, 3000 },
     { "fs", grp_seg, FS, 0, 60000 },
@@ -335,3 +336,4 @@ int main(int argc, char **argv)
     if (argc == 6 && !strcmp(argv[1], "seg")) { g_nt = GetModuleHandleW(L"ntdll.dll"); return seg_main(argv, forms); }
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440seg");
 }
+#endif

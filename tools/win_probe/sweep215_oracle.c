@@ -157,6 +157,7 @@ static void grp_decode(int arg)
     { typedef struct { ULONG n; void *p; } Arr; PF(DWORD, (WINAPI *rq))(DWORD, void *, WCHAR *, void *, Arr, Arr, BYTE *, DWORD *, WCHAR *) = dh ? GET(dh, "DhcpRequestParams") : NULL; PF(ULONG, (WINAPI *ga))(ULONG, ULONG, void *, IP_ADAPTER_ADDRESSES *, ULONG *) = ip ? GET(ip, "GetAdaptersAddresses") : NULL; IP_ADAPTER_ADDRESSES *aa = malloc(60000), *x; ULONG l = 60000, rc = ga ? ga(AF_INET, 0, NULL, aa, &l) : 1; int k = 0;
       if (!rq || rc) INFO("adapters", "error=%lu", rc); else for (x = aa; x && k < 4; x = x->Next, k++) { int j; Arr no = { 0, NULL }; BYTE out[64]; DWORD z; char t[60]; char a[10] = ""; narrow(x->FriendlyName, t, 60); strncpy(a, t, 8); a[8] = 0; for (j = 0; j < 3; j++) if (CASE("DhcpRequestParams.adapter_%d.%s", k, j == 0 ? "FriendlyName" : j == 1 ? "AdapterName" : "a_name_that_does_not_exist")) { WCHAR nmw[200]; if (j == 0) wcsncpy(nmw, x->FriendlyName, 199); else if (j == 1) MultiByteToWideChar(CP_ACP, 0, x->AdapterName, -1, nmw, 199); else wcscpy(nmw, L"q1440 none"); nmw[199] = 0; z = sizeof out; CALL(rq(2, NULL, nmw, NULL, no, no, out, &z, NULL)); ROW("if_type=%lu up=%d name_begins_with_Ethernet=%d", x->IfType, x->OperStatus == 1, !strcmp(a, "Ethernet")); } } free(aa); }
 }
+#ifndef Q215_PART
 static const Group groups[] = { { "cb32", grp_cb32, 0, 0, 10000 }, { "selfdel", grp_selfdel, 0, 0, 10000 }, { "letters", grp_letters, 0, 0, 10000 }, { "devname", grp_devname, 0, 0, 10000 }, { "lzopen", grp_lzopen, 0, 0, 8000 }, { "overlap", grp_overlap, 0, 0, 10000 }, { "decode", grp_decode, 0, 0, 12000 }, { "names", grp_names, 0, 0, 20000 }, { "stream", grp_setname, 1, 0, 20000 }, { "setname", grp_setname, 0, 0, 30000 } };
 int main(int argc, char **argv)
 {
@@ -166,3 +167,4 @@ int main(int argc, char **argv)
 #endif
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440streams");
 }
+#endif
