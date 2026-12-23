@@ -508,6 +508,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
         const VERIFY_EX_PARA_ *v = (const VERIFY_EX_PARA_ *)para;
         if (!v || v->cbSize != sizeof *v) return fail(ERROR_INVALID_PARAMETER);
+        VERIFY_EX_PARA_ own; tt_read_once(own, v); v = &own;   /* the index that was checked is the one used */
         if (!m->done) return fail(E_INVALID_MSG_TYPE);
         if (v->dwSignerIndex >= m->signers.size()) return fail(E_SIGNER_NOT_FOUND);
         DWORD e;
@@ -547,21 +548,22 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     }
     case 16: {  /* CMSG_CTRL_KEY_TRANS_DECRYPT */
         const KEY_TRANS_DECRYPT_PARA_ *d = (const KEY_TRANS_DECRYPT_PARA_ *)para;
-        if (!d || !tt_mem_readable(d, sizeof *d) || d->cbSize != sizeof *d ||
-            !d->pKeyTrans || !tt_mem_readable(d->pKeyTrans, sizeof *d->pKeyTrans))
-            return fail(E_INVALIDARG_);
+        if (!d || !tt_mem_readable(d, sizeof *d)) return fail(E_INVALIDARG_);
+        KEY_TRANS_DECRYPT_PARA_ own; tt_read_once(own, d); d = &own;
+        if (d->cbSize != sizeof *d || !d->pKeyTrans || !tt_mem_readable(d->pKeyTrans, sizeof *d->pKeyTrans)) return fail(E_INVALIDARG_);
+        KEY_TRANS_RECIPIENT_INFO_ kt; tt_read_once(kt, d->pKeyTrans);   /* the sizes that were checked are the ones used */
         if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
         if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
         if (d->dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
-        algid_t ka; ka.oid = d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId ? d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId : "";
-        const BLOB &kp = d->pKeyTrans->KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
+        algid_t ka; ka.oid = kt.KeyEncryptionAlgorithm.pszObjId ? kt.KeyEncryptionAlgorithm.pszObjId : "";
+        const BLOB &kp = kt.KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
         if (kp.cbData) {
             if (!kp.pbData || !tt_mem_readable(kp.pbData, kp.cbData)) return fail(E_INVALIDARG_);
             ka.par.assign(kp.pbData, kp.pbData + kp.cbData);
         }
-        const BLOB &ekb = d->pKeyTrans->EncryptedKey;
+        const BLOB &ekb = kt.EncryptedKey;
         if (ekb.cbData && (!ekb.pbData || !tt_mem_readable(ekb.pbData, ekb.cbData))) return fail(E_INVALIDARG_);
         bytes ek;
         if (ekb.cbData) ek.assign(ekb.pbData, ekb.pbData + ekb.cbData);

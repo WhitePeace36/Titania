@@ -1172,10 +1172,11 @@ static WINAPI BOOL tt_SymFromInlineContextW(HANDLE process, DWORD64 addr, ULONG 
 static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DWORD64 *addr, DWORD64 *modbase,
                          ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr, DWORD *sym_flags = nullptr, DWORD *sym_tag = nullptr)
 {
+    const std::string s(spec ? spec : "");   /* a bad pointer faults here, not under the lock */
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
-    std::string s(spec ? spec : ""), mod, fn = s;
+    std::string mod, fn = s;
     size_t bang = s.find('!');
     if (bang != std::string::npos) { mod = s.substr(0, bang); fn = s.substr(bang + 1); }
     for (auto &m : p->mods) {

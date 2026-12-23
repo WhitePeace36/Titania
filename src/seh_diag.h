@@ -514,12 +514,8 @@ static inline bool tt_trap_single_step(int si_code, long trapno)
 }
 /* A data breakpoint of the program that the runtime's own code touches: nobody is told (the code runs on). With TITANIA_TEST_HOOKS=1
  * the program is, as for a system DLL on Windows, so that a test can change a value between two reads (test_locked_reads_1440) */
-static inline bool tt_dr_hit_told(int si_code)
-{
-    if (si_code != 6 /* TRAP_PERF */ || tt_nosuspend) return false;
-    const char *h = getenv("TITANIA_TEST_HOOKS");
-    return h && h[0] == '1';
-}
+extern bool tt_test_hooks;   /* loader_builtin.cpp: read once at the start */
+static inline bool tt_dr_hit_told(int si_code) { return tt_test_hooks && si_code == 6 /* TRAP_PERF */ && !tt_nosuspend; }
 /* "int n" in the program's code that Windows gives a meaning (the #GP's error code names the gate: n << 3 | 2; values
  * as Wine's ntdll exception tests record them from Windows):
  *  - int 2c, an assertion: STATUS_ASSERTION_FAILURE at the instruction, no parameters;

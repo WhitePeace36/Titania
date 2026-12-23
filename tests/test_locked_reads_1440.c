@@ -300,6 +300,7 @@ static DWORD unauth(HCRYPTMSG m)   /* the attributes of the signer in the messag
     CryptMsgClose(m);
     return n;
 }
+static PCCERT_CONTEXT leaf;   /* its signer */
 static HCRYPTMSG signed_message(void)
 {
     if (!cms_len) {
@@ -311,6 +312,7 @@ static HCRYPTMSG signed_message(void)
         sp.pSigningCert = CertFindCertificateInStore(s, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, NULL, NULL);
         sp.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
         sp.cMsgCert = 1; sp.rgpMsgCert = &sp.pSigningCert;
+        leaf = sp.pSigningCert;
         const BYTE *data = (const BYTE *)"locked"; DWORD n = 6;
         cms_len = sizeof cms;
         CHECK(CryptSignMessage(&sp, FALSE, 1, &data, &n, cms, &cms_len), "CryptSignMessage");
@@ -342,6 +344,34 @@ static void part_cmsg(void)
         HCRYPTMSG m = signed_message(); BOOL ok = FALSE; DWORD have = 9, l = 4;
         DURING(n, &i, 0x100000, ok = CryptMsgControl(m, 0, ctrl[k], &i));
         CHECK(CryptMsgGetParam(m, left[k], 0, &have, &l) && have == !ok, "control %d, access %d: %d, %lu left", ctrl[k], n, ok, have);
+        CryptMsgClose(m);
+    }
+    /* the size of the encrypted key that the program hands over */
+    static BYTE env[4096]; DWORD env_len = sizeof env;
+    CRYPT_ENCRYPT_MESSAGE_PARA ep = { sizeof ep, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING };
+    ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES256_CBC;
+    CHECK(CryptEncryptMessage(&ep, 1, &leaf, (const BYTE *)"locked", 6, env, &env_len), "CryptEncryptMessage");
+    CMSG_KEY_TRANS_RECIPIENT_INFO kt; memset(&kt, 0, sizeof kt);
+    kt.KeyEncryptionAlgorithm.pszObjId = (LPSTR)szOID_RSA_RSA; kt.EncryptedKey.pbData = tail(256);
+    CMSG_CTRL_KEY_TRANS_DECRYPT_PARA dec; memset(&dec, 0, sizeof dec);
+    dec.cbSize = sizeof dec; dec.dwKeySpec = AT_KEYEXCHANGE; dec.pKeyTrans = &kt;
+    HCRYPTPROV prov = 0;
+    CHECK(CryptAcquireContextW(&prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT), "CryptAcquireContext");
+    dec.hCryptProv = prov;
+    EACH(n, &kt.EncryptedKey.cbData, 256) {
+        HCRYPTMSG m = decoded(env, env_len); BOOL ok = TRUE; int left = 0;
+        DURING(n, &kt.EncryptedKey.cbData, 0x100000, left = LEFT(ok = CryptMsgControl(m, 0, CMSG_CTRL_KEY_TRANS_DECRYPT, &dec)));
+        CHECK(!left && !ok, "decrypt, access %d: %s", n, left ? "read behind the end" : "a key of zeros was taken");
+        CryptMsgClose(m);
+    }
+    CryptReleaseContext(prov, 0);
+    /* the signer to verify (last: a wrong one ended the process) */
+    CMSG_CTRL_VERIFY_SIGNATURE_EX_PARA ver; memset(&ver, 0, sizeof ver);
+    ver.cbSize = sizeof ver; ver.dwSignerType = CMSG_VERIFY_SIGNER_CERT; ver.pvSigner = (void *)leaf;
+    EACH(n, &ver.dwSignerIndex, 0) {
+        HCRYPTMSG m = signed_message(); BOOL ok = FALSE;
+        DURING(n, &ver.dwSignerIndex, 0x100000, ok = CryptMsgControl(m, 0, CMSG_CTRL_VERIFY_SIGNATURE_EX, &ver));
+        CHECK(ok || GetLastError() == (DWORD)CRYPT_E_SIGNER_NOT_FOUND, "verify, access %d: %d", n, ok);
         CryptMsgClose(m);
     }
 }
@@ -446,6 +476,14 @@ static void part_symbols(void)
     CHECK(LEFT(addrw(p, at, (DWORD64 *)none, &s.w)), "SymFromAddrW, a bad displacement");
     CHECK(LEFT(index(p, base, i, (SYMBOL_INFO *)none)), "SymFromIndex, a bad buffer");
     CHECK(LEFT(indexw(p, base, i, (SYMBOL_INFOW *)none)), "SymFromIndexW, a bad buffer");
+    BOOL (WINAPI *from)(HANDLE, PCSTR, SYMBOL_INFO *) = fn("dbghelp", "SymFromName");
+    BOOL (WINAPI *get64)(HANDLE, PCSTR, IMAGEHLP_SYMBOL64 *) = fn("dbghelp", "SymGetSymFromName64");
+    BOOL (WINAPI *get)(HANDLE, PCSTR, void *) = fn("dbghelp", "SymGetSymFromName");
+    CHECK(LEFT(from(p, (PCSTR)none, &s.a)), "SymFromName, a bad name");
+    union { IMAGEHLP_SYMBOL64 s; char room[256]; } g; memset(&g, 0, sizeof g);   /* larger than an IMAGEHLP_SYMBOL */
+    g.s.SizeOfStruct = sizeof g.s;
+    CHECK(LEFT(get64(p, (PCSTR)none, &g.s)), "SymGetSymFromName64, a bad name");
+    CHECK(LEFT(get(p, (PCSTR)none, &g)), "SymGetSymFromName, a bad name");
     /* a name that is longer than the buffer it says it has */
     SYMBOL_INFO *cut = (SYMBOL_INFO *)tail((offsetof(SYMBOL_INFO, Name) + 8 + 7) & ~7u);
     memset(cut, 0, offsetof(SYMBOL_INFO, Name)); cut->SizeOfStruct = sizeof *cut; cut->MaxNameLen = 100;

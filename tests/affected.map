@@ -9398,6 +9398,9 @@ src/winspool_ext.cpp           ^test_locked_reads_1440\b
 src/nsi.cpp                    ^test_locked_reads_1440\b
 src/fwpuclnt.cpp               ^test_locked_reads_1440\b
 src/seh_diag.h                 ^test_locked_reads_1440\b
+src/seh.cpp                    ^test_locked_reads_1440\b
+src/seh32.cpp                  ^test_locked_reads_1440\b
+src/loader_builtin.cpp         ^test_locked_reads_1440\b
 tests/test_locked_reads_1440.c ^test_locked_reads_1440\b
 
 # SID, ACL and descriptor lengths in the program's memory are read once
