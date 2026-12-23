@@ -669,6 +669,7 @@ static void grp_commit(int arg)
 #endif
 }
 
+#ifndef Q113_PART
 static const Group groups[] = {
     { "vol_env", grp_env, 0, 0, 10000 },
     { "rename", grp_rename, 0, 0, 10000 },
@@ -680,3 +681,4 @@ static const Group groups[] = {
 };
 
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), "q1440vol"); }
+#endif

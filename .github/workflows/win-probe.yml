@@ -14,11 +14,11 @@ permissions:
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 28
+    timeout-minutes: 13
     strategy:
       fail-fast: false
       matrix:
-        suite: [sweep282, sweep283, sweep284]
+        suite: [sweep285, sweep286, sweep287, sweep288, sweep289, sweep290, sweep291, sweep292, sweep293, sweep294]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +27,7 @@ jobs:
 
       - name: Build and run ${{ matrix.suite }} (${{ matrix.arch }})
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 9
         continue-on-error: true
         run: |
           $ErrorActionPreference = 'Continue'
