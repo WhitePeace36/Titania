@@ -10041,6 +10041,7 @@ src/file.cpp                                 ^test_ww_answers_1440 log\b
 src/security_access.cpp        ^test_tokens_1440\b
 src/security.cpp               ^test_tokens_1440\b
 src/security_objects.cpp       ^test_tokens_1440\b
+src/security_sd.cpp            ^test_tokens_1440\b
 src/security_internal.h        ^test_tokens_1440\b
 src/ntdll_sec_ext.cpp          ^test_tokens_1440\b
 src/ntdll_sec_syscalls.cpp     ^test_tokens_1440\b

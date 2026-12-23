@@ -255,7 +255,7 @@ bool acl_ok(const ACL_ *acl, ACL_ h);
 static inline bool acl_ok(const ACL_ *acl) { ACL_ h; tt_read_once(h, acl); return acl_ok(acl, h); }
 extern __thread bool acl_overflow;
 BYTE acl_rev(const ACL_ *a);
-BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
+BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0, bool whole = false);   /* whole: 1336 for a cut access allowed ACE before it */
 DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override = -1);
 int base_groups(group_def *out, bool elevated = tt_elevated);
 int token_base_groups(const token *t, group_def *out);

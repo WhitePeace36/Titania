@@ -509,7 +509,20 @@ BYTE *tt_sec::acl_end(ACL_ *acl, ACL_ *hdr)
     if (hdr->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, hdr->AclSize)) return nullptr;
     return acl_end(acl, *hdr);
 }
-BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
+/* an access allowed ACE that Windows' AddAccessAllowedAce refuses the list for: its size runs past the ACL, is no multiple of 4
+ * or has no room for a SID with a sub-authority (sweep182, q1440.ace.AddAccessAllowedAce.*; other ACE types are not recorded) */
+static bool has_cut_ace(const ACL_ *acl, const ACL_ &h)
+{
+    const BYTE *p = (const BYTE *)(acl + 1), *limit = (const BYTE *)acl + h.AclSize;
+    for (WORD i = 0, sz; i < h.AceCount; i++, p += sz) {
+        if (limit - p < 4) return true;
+        tt_read_once(sz, p + 2);
+        if (p[0] == 0 && (sz > limit - p || (sz & 3) || sz < 16 || (sz == 16 && p[9]))) return true;
+        if (sz < 4 || sz > limit - p) return false;
+    }
+    return false;
+}
+BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev, bool whole)
 {
     sid_buf sb;
     if (!sid_copy(sb, sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
@@ -520,6 +533,7 @@ BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *s
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize)) {
         tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE;
     }
+    if (whole && has_cut_ace(acl, hdr)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
     BYTE *e = acl_end(acl, hdr);
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (hdr.AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
@@ -531,7 +545,7 @@ BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *s
     acl->AceCount = (WORD)(hdr.AceCount + 1u);
     return TRUE;
 }
-static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev, true); }
 /* the Ex forms take the inheritance flags only (VALID_INHERIT_FLAGS 0x1F): others ERROR_INVALID_FLAGS, after the SID
  * and revision checks, before the ACL is touched (Win11; bug: 0xC0 was stored) */
 static BOOL add_ace_ex(ACL_ *acl, BYTE type, DWORD flags, DWORD mask, void *sid, DWORD rev)
