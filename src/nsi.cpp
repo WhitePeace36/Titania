@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
+#include "util/read_once.h"
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <linux/rtnetlink.h>
@@ -2226,6 +2227,7 @@ static WINAPI DWORD tt_NsiObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
 static WINAPI DWORD tt_NsiSetObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
 {
     if (!params || !tt_mem_readable(params, sizeof *params)) return NSI_ERR_INVALID_PARAM;
+    NSI_OBJECT_SECURITY_PARAMS own; tt_read_once(own, params); params = &own;   /* the length that was checked is the one used */
     if (!params->module || !tt_mem_readable(params->module, sizeof *params->module))
         return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(params->module);

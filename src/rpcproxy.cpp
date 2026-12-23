@@ -814,35 +814,37 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
     void *ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
     void *rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
 
+    /* the program's tables are walked and touched without the lock: a bad pointer in them is its access violation */
+    struct Entry { void **stub, **proxy; ULONG count; bool has_info, deleg; };
+    constexpr size_t nslots = sizeof(IRpcStubBufferVtbl_) / sizeof(void *);
+    auto touch = [](void **p, size_t n) { for (size_t k = 0; k < n; k++) (void)*(void *volatile *)&p[k]; };
+    std::vector<Entry> entries;
+    for (const ProxyFileInfo_ **cur = list; const ProxyFileInfo_ *info = *cur; cur++) {
+        for (int i = 0; i < info->TableSize; i++) {
+            if (!info->pStubVtblList || !info->pStubVtblList[i]) continue;
+            Entry e = { (void **)&info->pStubVtblList[i]->Vtbl, info->pProxyVtblList ? (void **)info->pProxyVtblList[i] : nullptr,
+                        info->pStubVtblList[i]->header.DispatchTableCount, info->TableVersion > 1, info->pDelegatedIIDs && info->pDelegatedIIDs[i] };
+            touch(e.stub, nslots);
+            if (e.proxy) touch(e.proxy, (size_t)e.has_info + 1 + e.count);
+            entries.push_back(e);
+        }
+    }
+    f->pProxyFileList = list;
+
     tt::ScopedLock lk(vtbl_patch_lock);
     if (__atomic_load_n(&f->lpVtbl, __ATOMIC_ACQUIRE)) return;
-    f->pProxyFileList = list;
-    for (const ProxyFileInfo_ **cur = list; *cur; cur++) {
-        for (int i = 0; i < (*cur)->TableSize; i++) {
-            bool deleg = (*cur)->pDelegatedIIDs && (*cur)->pDelegatedIIDs[i];
-            if ((*cur)->pStubVtblList && (*cur)->pStubVtblList[i]) {
-                void **dst = (void **)&(*cur)->pStubVtblList[i]->Vtbl;
-                void *const *src = deleg ? deleg_exp : std_exp;
-                constexpr size_t nslots = sizeof(IRpcStubBufferVtbl_) / sizeof(void *);
-                bool needs = false;
-                for (size_t k = 0; k < nslots; k++)
-                    if (!__atomic_load_n(&dst[k], __ATOMIC_ACQUIRE) && src[k]) { needs = true; break; }
-                if (needs) {
-                    VtblWriteGuard guard(dst, sizeof(IRpcStubBufferVtbl_));
-                    for (size_t k = 0; k < nslots; k++)
-                        if (!__atomic_load_n(&dst[k], __ATOMIC_ACQUIRE) && src[k])
-                            __atomic_store_n(&dst[k], src[k], __ATOMIC_RELEASE);
-                }
-            }
-            if ((*cur)->pProxyVtblList && (*cur)->pProxyVtblList[i] &&
-                (*cur)->pStubVtblList && (*cur)->pStubVtblList[i]) {
-                void **vt = (void **)(*cur)->pProxyVtblList[i];
-                bool has_info = (*cur)->TableVersion > 1;
-                if (has_info) vt++;
-                ULONG count = (*cur)->pStubVtblList[i]->header.DispatchTableCount;
-                patch_proxy_vtbl_locked(vt, count, has_info, deleg, qi_exp, ar_exp, rel_exp);
-            }
+    for (const Entry &e : entries) {
+        void *const *src = e.deleg ? deleg_exp : std_exp;
+        bool needs = false;
+        for (size_t k = 0; k < nslots; k++)
+            if (!__atomic_load_n(&e.stub[k], __ATOMIC_ACQUIRE) && src[k]) { needs = true; break; }
+        if (needs) {
+            VtblWriteGuard guard(e.stub, sizeof(IRpcStubBufferVtbl_));
+            for (size_t k = 0; k < nslots; k++)
+                if (!__atomic_load_n(&e.stub[k], __ATOMIC_ACQUIRE) && src[k])
+                    __atomic_store_n(&e.stub[k], src[k], __ATOMIC_RELEASE);
         }
+        if (e.proxy) patch_proxy_vtbl_locked(e.proxy + e.has_info, e.count, e.has_info, e.deleg, qi_exp, ar_exp, rel_exp);
     }
     __atomic_store_n(&f->lpVtbl, &psf_vtbl, __ATOMIC_RELEASE);
 }

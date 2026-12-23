@@ -325,18 +325,18 @@ static bool probe_oem_str(const SAM_OEM_STRING_ *os, std::string &out, bool allo
 
 static bool probe_wstr_bounded(const WCHAR *ws, std::u16string &out, size_t max_chars = 512) { return tt_read_guest_wstr(ws, out, max_chars, true); }
 
-static bool sid_bytes_from_guest(const void *sid, std::vector<BYTE> &out)
-{
-    if (!tt_sec::sid_readable_valid(sid)) return false;
-    DWORD len = tt_sec::sid_len(sid);
-    out.assign((const BYTE *)sid, (const BYTE *)sid + len);
-    return true;
-}
-
 static std::vector<BYTE> sid_from_buf(const tt_sec::sid_buf &sb)
 {
     DWORD len = tt_sec::sid_len(sb.b);
     return std::vector<BYTE>(sb.b, sb.b + len);
+}
+
+static bool sid_bytes_from_guest(const void *sid, std::vector<BYTE> &out)
+{
+    tt_sec::sid_buf sb;
+    if (!sid || !tt_sec::sid_copy(sb, sid)) return false;
+    out = sid_from_buf(sb);
+    return true;
 }
 
 static std::vector<BYTE> sid_append_rid(const std::vector<BYTE> &dom_sid, ULONG rid)

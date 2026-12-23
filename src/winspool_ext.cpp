@@ -2195,11 +2195,11 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
     *count = 0; *needed = 0;
     std::vector<std::pair<tt_wstr, reg_value>> items;
     bool key_found = false;
+    const tt_wstr sub = normalize_reg_subkey(root, key);   /* reads the program's key: not under the lock */
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
-        tt_wstr sub = normalize_reg_subkey(root, key);
         auto rit = s.reg.find(root);
         if (rit != s.reg.end()) {
             auto kit = rit->second.find(sub);

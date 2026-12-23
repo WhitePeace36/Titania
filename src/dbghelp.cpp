@@ -1127,12 +1127,17 @@ template <class C> static BOOL sym_from_addr(HANDLE process, DWORD64 addr, DWORD
 {
     /* a wrong SizeOfStruct is refused before the address is looked up (Windows) */
     if (!si || si->SizeOfStruct != sizeof(SYMBOL_INFO_T<C>)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    std::string name; DWORD64 start, base; ULONG idx = 0; const sym *hit = nullptr;
-    if (!lookup(p, addr, &name, &start, &base, &idx, &hit)) return FALSE;
-    if (!(hit ? fill_symbol(si, name, start, base, idx, hit->size, hit->flags, hit->tag) : fill_symbol(si, name, start, base, idx))) return FALSE;
+    std::string name; DWORD64 start, base; ULONG idx = 0;
+    DWORD size = 0, flags = 0x200, tag = 10;   /* fill_symbol's own */
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        const sym *hit = nullptr;
+        if (!lookup(p, addr, &name, &start, &base, &idx, &hit)) return FALSE;
+        if (hit) { size = hit->size; flags = hit->flags; tag = hit->tag; }
+    }
+    if (!fill_symbol(si, name, start, base, idx, size, flags, tag)) return FALSE;   /* the program's memory: without the lock */
     if (disp) *disp = addr - start;
     return TRUE;
 }
@@ -1140,16 +1145,20 @@ static WINAPI BOOL tt_SymFromAddr(HANDLE process, DWORD64 addr, DWORD64 *disp, S
 static WINAPI BOOL tt_SymFromAddrW(HANDLE process, DWORD64 addr, DWORD64 *disp, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_addr(process, addr, disp, si); }
 template <class C> static BOOL sym_from_index(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<C> *si)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    module_info *m = module_at(p, base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(p, *m);
-    if (!index || index > m->syms.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    const sym &s = m->syms[index - 1];
-    return fill_symbol(si, sym_display_name(s, *m, p->options), s.addr, m->base, index, s.size, s.flags, s.tag) ? TRUE : FALSE;
+    std::string name; DWORD64 addr; DWORD size, flags, tag;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(p, *m);
+        if (!index || index > m->syms.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        const sym &s = m->syms[index - 1];
+        name = sym_display_name(s, *m, p->options); addr = s.addr; base = m->base; size = s.size; flags = s.flags; tag = s.tag;
+    }
+    return fill_symbol(si, name, addr, base, index, size, flags, tag) ? TRUE : FALSE;   /* the program's memory: without the lock */
 }
 static WINAPI BOOL tt_SymFromIndex(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<char> *si) { return sym_from_index(process, base, index, si); }
 static WINAPI BOOL tt_SymFromIndexW(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_index(process, base, index, si); }
@@ -1163,10 +1172,11 @@ static WINAPI BOOL tt_SymFromInlineContextW(HANDLE process, DWORD64 addr, ULONG 
 static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DWORD64 *addr, DWORD64 *modbase,
                          ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr, DWORD *sym_flags = nullptr, DWORD *sym_tag = nullptr)
 {
+    const std::string s(spec ? spec : "");   /* a bad pointer faults here, not under the lock */
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
-    std::string s(spec ? spec : ""), mod, fn = s;
+    std::string mod, fn = s;
     size_t bang = s.find('!');
     if (bang != std::string::npos) { mod = s.substr(0, bang); fn = s.substr(bang + 1); }
     for (auto &m : p->mods) {

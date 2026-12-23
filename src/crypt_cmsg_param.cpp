@@ -1,5 +1,6 @@
 /* crypt_cmsg_param.cpp: CryptMsgGetParam, CryptMsgControl, signers, lengths, CTLs and the exports (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
+#include "util/read_once.h"
 
 /* ================================================================== CryptMsgGetParam */
 namespace tt_cmsg {
@@ -507,6 +508,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED) return fail(E_INVALID_MSG_TYPE);
         const VERIFY_EX_PARA_ *v = (const VERIFY_EX_PARA_ *)para;
         if (!v || v->cbSize != sizeof *v) return fail(ERROR_INVALID_PARAMETER);
+        VERIFY_EX_PARA_ own; tt_read_once(own, v); v = &own;   /* the index that was checked is the one used */
         if (!m->done) return fail(E_INVALID_MSG_TYPE);
         if (v->dwSignerIndex >= m->signers.size()) return fail(E_SIGNER_NOT_FOUND);
         DWORD e;
@@ -546,21 +548,22 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     }
     case 16: {  /* CMSG_CTRL_KEY_TRANS_DECRYPT */
         const KEY_TRANS_DECRYPT_PARA_ *d = (const KEY_TRANS_DECRYPT_PARA_ *)para;
-        if (!d || !tt_mem_readable(d, sizeof *d) || d->cbSize != sizeof *d ||
-            !d->pKeyTrans || !tt_mem_readable(d->pKeyTrans, sizeof *d->pKeyTrans))
-            return fail(E_INVALIDARG_);
+        if (!d || !tt_mem_readable(d, sizeof *d)) return fail(E_INVALIDARG_);
+        KEY_TRANS_DECRYPT_PARA_ own; tt_read_once(own, d); d = &own;
+        if (d->cbSize != sizeof *d || !d->pKeyTrans || !tt_mem_readable(d->pKeyTrans, sizeof *d->pKeyTrans)) return fail(E_INVALIDARG_);
+        KEY_TRANS_RECIPIENT_INFO_ kt; tt_read_once(kt, d->pKeyTrans);   /* the sizes that were checked are the ones used */
         if (m->type != M_ENVELOPED || !m->started) return fail(E_INVALID_MSG_TYPE);
         if (!m->done && !m->have_recipients) return fail(E_STREAM_NOT_READY);
         if (d->dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!d->hCryptProv) return fail(ERROR_INVALID_PARAMETER);
-        algid_t ka; ka.oid = d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId ? d->pKeyTrans->KeyEncryptionAlgorithm.pszObjId : "";
-        const BLOB &kp = d->pKeyTrans->KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
+        algid_t ka; ka.oid = kt.KeyEncryptionAlgorithm.pszObjId ? kt.KeyEncryptionAlgorithm.pszObjId : "";
+        const BLOB &kp = kt.KeyEncryptionAlgorithm.Parameters;   /* the OAEP parameters */
         if (kp.cbData) {
             if (!kp.pbData || !tt_mem_readable(kp.pbData, kp.cbData)) return fail(E_INVALIDARG_);
             ka.par.assign(kp.pbData, kp.pbData + kp.cbData);
         }
-        const BLOB &ekb = d->pKeyTrans->EncryptedKey;
+        const BLOB &ekb = kt.EncryptedKey;
         if (ekb.cbData && (!ekb.pbData || !tt_mem_readable(ekb.pbData, ekb.cbData))) return fail(E_INVALIDARG_);
         bytes ek;
         if (ekb.cbData) ek.assign(ekb.pbData, ekb.pbData + ekb.cbData);
@@ -580,7 +583,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     case 11: case 13: {   /* CMSG_CTRL_DEL_CERT / DEL_CRL: its index */
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (!para) return fail(E_INVALIDARG_);
-        DWORD i = *(const DWORD *)para;
+        DWORD i; tt_read_once(i, para);
         auto &v = ctrl == 11 ? m->certs : m->crls;
         if (ctrl == 11) {   /* counted among the certificates proper */
             DWORD k = 0;
@@ -594,7 +597,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
     case 7: {   /* CMSG_CTRL_DEL_SIGNER: its index */
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (!para) return fail(E_INVALIDARG_);
-        DWORD i = *(const DWORD *)para;
+        DWORD i; tt_read_once(i, para);
         if (i >= m->signers.size()) return fail(E_INVALID_INDEX);
         m->signers.erase(m->signers.begin() + i); m->modified = true;
         return TRUE;
@@ -603,6 +606,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         const ADD_UNAUTH_PARA_ *a = (const ADD_UNAUTH_PARA_ *)para;
         if (!a || a->cbSize != sizeof *a) return fail(E_INVALIDARG_);
+        ADD_UNAUTH_PARA_ own; tt_read_once(own, a); a = &own;   /* the index that was checked is the one used */
         if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
         tlv t; DWORD err;
         if (!a->blob.pbData || !der_read(a->blob.pbData, a->blob.cbData, t, &err)) return fail(err ? err : E_ASN1_EOD);
@@ -619,6 +623,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         const DEL_UNAUTH_PARA_ *a = (const DEL_UNAUTH_PARA_ *)para;
         if (!a || a->cbSize != sizeof *a) return fail(E_INVALIDARG_);
+        DEL_UNAUTH_PARA_ own; tt_read_once(own, a); a = &own;   /* the index that was checked is the one used */
         if (a->dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
         auto &u = m->signers[a->dwSignerIndex].unauth;
         if (a->dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);

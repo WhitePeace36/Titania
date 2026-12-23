@@ -15,6 +15,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
+#include "util/locked_copy.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -630,8 +631,7 @@ A_SET(SetArguments)
 HRESULT WINAPI LinkA::GetArguments(char *s, int cch)
 {
     if (!s) return E_INVALIDARG;
-    tt::ScopedLock g(o->lock);
-    to_a(s, cch, o->l.args);
+    to_a(s, cch, tt::locked_copy(o->lock, o->l.args));
     return S_OK;
 }
 HRESULT WINAPI LinkA::GetHotkey(WORD *k) { return o->GetHotkey(k); }
@@ -690,12 +690,9 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
 }
 HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
 {
-    tt_wstr target;
-    {
-        tt::ScopedLock g(o->lock);
-        target = name ? full_path(name) : o->cur_full;
-        if (name && target.empty()) target = name;
-    }
+    const tt_wstr given = name ? tt_wstr(name) : tt_wstr();   /* a bad pointer faults here, not under the lock */
+    tt_wstr target = name ? full_path(given) : tt::locked_copy(o->lock, o->cur_full);
+    if (name && target.empty()) target = given;
     if (target.empty()) return name ? E_INVALIDARG : S_OK;   /* a link without a file has nowhere to go: S_OK (Windows 7+) */
     std::vector<uint8_t> img = o->image();
     auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
@@ -710,7 +707,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     if (!ok) return HR_WIN32(err ? err : 112 /* ERROR_DISK_FULL */);
     {
         tt::ScopedLock g(o->lock);
-        if (remember || !name) { if (name) { o->cur_file = name; o->cur_full = target; } o->dirty = false; }
+        if (remember || !name) { if (name) { o->cur_file = given; o->cur_full = target; } o->dirty = false; }
     }
     tt_shortcuts_changed(target.c_str());
     set_error(0);

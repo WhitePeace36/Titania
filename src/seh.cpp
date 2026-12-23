@@ -4774,6 +4774,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
         if (!known && sig == SIGTRAP && !single_step && tt_is_dbg_bp_addr((uintptr_t)pc - 1))
             known = true;
+        if (!known && single_step) known = tt_dr_hit_told(si->si_code);
     }
     if (!pe_thread || !known) {
         if (ac) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }   /* not the program's code: above */

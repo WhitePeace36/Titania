@@ -17,10 +17,10 @@ void tt_register_image_procs(tt_image_proc_table *t) { t->next = image_proc_tabl
 /* The test hooks (the Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with
  * TITANIA_TEST_HOOKS=1: otherwise GetProcAddress and imports do not resolve them and no export directory or
  * symbol lookup lists them; a normal process shows no runtime-specific exports to an anti-cheat scan (DECISIONS 35).
- * Read once before the other constructors: the export directory may be built in a SIGSEGV handler (no getenv). */
-static bool test_hooks;
-__attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
-bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
+ * Read once before the other constructors: the export directory may be built in a SIGSEGV handler (no getenv); tt_dr_hit_told (seh_diag.h) asks in one too. */
+bool tt_test_hooks;
+__attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); tt_test_hooks = e && e[0] == '1'; }
+bool tt_loader::hidden_export(const char *n) { return !tt_test_hooks && !strncmp(n, "Titania", 7); }
 /* msvcrt.dll exports these on i386 only (mingw's x64 import library defines them itself); the UCRT and msvcr7x share its tables */
 bool tt_loader::i386_only_export(const char *lname, const char *n)
 {

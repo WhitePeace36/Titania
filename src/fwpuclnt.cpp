@@ -12,6 +12,7 @@
 #include "util/ascii.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/read_once.h"
 #include "com.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -3281,6 +3282,7 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
 static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER0_W *provider, void *sd)
 {
     if (!provider) return FWP_E_NULL_POINTER_;
+    FWPM_PROVIDER0_W own; tt_read_once(own, provider); provider = &own;   /* the size that was checked is the one used */
     if (!provider->displayData.name || !provider->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (provider->providerData.size > 0 && !provider->providerData.data) return FWP_E_NULL_POINTER_;
     if (provider->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
@@ -3399,6 +3401,7 @@ static WINAPI DWORD tt_FwpmProviderDestroyEnumHandle0(HANDLE engineHandle, HANDL
 static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER0_W *subLayer, void *sd)
 {
     if (!subLayer) return FWP_E_NULL_POINTER_;
+    FWPM_SUBLAYER0_W own; tt_read_once(own, subLayer); subLayer = &own;   /* the size that was checked is the one used */
     if (!subLayer->displayData.name || !subLayer->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (subLayer->providerData.size > 0 && !subLayer->providerData.data) return FWP_E_NULL_POINTER_;
     if (subLayer->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
@@ -3524,6 +3527,7 @@ static WINAPI DWORD tt_FwpmSubLayerDestroyEnumHandle0(HANDLE engineHandle, HANDL
 static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_W *callout, void *sd, UINT32 *id)
 {
     if (!callout) return FWP_E_NULL_POINTER_;
+    FWPM_CALLOUT0_W own; tt_read_once(own, callout); callout = &own;   /* the size that was checked is the one used */
     if (!callout->displayData.name || !callout->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(callout->applicableLayer)) return FWP_E_LAYER_NOT_FOUND_;
     if (callout->providerData.size > 0 && !callout->providerData.data) return FWP_E_NULL_POINTER_;
@@ -3694,6 +3698,7 @@ static WINAPI DWORD tt_FwpmCalloutDestroyEnumHandle0(HANDLE engineHandle, HANDLE
 static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W *filter, void *sd, UINT64 *id)
 {
     if (!filter) return FWP_E_NULL_POINTER_;
+    FWPM_FILTER0_W own; tt_read_once(own, filter); filter = &own;   /* the size that was checked is the one used */
     if (!filter->displayData.name || !filter->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(filter->layerKey)) return FWP_E_LAYER_NOT_FOUND_;
     if (!valid_action_type(filter->action.type)) return FWP_E_INVALID_ACTION_TYPE_;

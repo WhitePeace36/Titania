@@ -1,6 +1,7 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "util/guid.h"
+#include "util/read_once.h"
 #include "netlist.h"
 #include <deque>
 
@@ -1014,21 +1015,33 @@ static size_t rnr_layout(const rnr_result &r, DWORD flags, char *buf, bool wide)
 }
 static int rnr_next(HANDLE h, DWORD flags, DWORD *len, void *res, bool wide)
 {
-    tt::ScopedLock lk(rnr_lock);
-    rnr_lookup *l = rnr_get(h);
-    if (!l) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
-    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (l->next >= l->results.size()) { set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }
-    DWORD f = flags ? flags : l->flags;
-    const rnr_result &r = l->results[l->next];
-    size_t need = rnr_layout(r, f, nullptr, wide);
-    if (!res || *len < need) {
-        if (flags & LUP_FLUSHPREVIOUS) { l->next++; set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }   /* the one that did not fit is skipped */
-        *len = (DWORD)need; set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    DWORD have = 0;
+    const bool len_ok = len && user_readable(len, sizeof *len);   /* the program's memory: only without the lock */
+    if (len_ok) tt_read_once(have, len);
+    rnr_result r;
+    DWORD f;
+    size_t need;
+    {
+        tt::ScopedLock lk(rnr_lock);
+        rnr_lookup *l = rnr_get(h);
+        if (!l) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
+        if (!len_ok) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (l->next >= l->results.size()) { set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }
+        f = flags ? flags : l->flags;
+        need = rnr_layout(l->results[l->next], f, nullptr, wide);
+        if (res && have >= need) {
+            if (!user_writable(res, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+            r = l->results[l->next++];
+        } else if (flags & LUP_FLUSHPREVIOUS) { l->next++; set_wsa(WSA_E_NO_MORE); return SOCKET_ERROR; }   /* the one that did not fit is skipped */
+        else res = nullptr;
+    }
+    if (!res) {
+        if (user_writable(len, sizeof *len)) *len = (DWORD)need;
+        set_wsa(WSAEFAULT);
+        return SOCKET_ERROR;
     }
     memset(res, 0, need);
     rnr_layout(r, f, (char *)res, wide);
-    l->next++;
     return 0;
 }
 static WINAPI int tt_WSALookupServiceBeginW(WS_QUERYSET *q, DWORD flags, HANDLE *h)

@@ -9461,6 +9461,27 @@ src/misc.cpp                   ^test_context_flags_1440\b
 src/ntdll_thread.cpp           ^test_context_flags_1440\b
 tests/test_context_flags_1440.c ^test_context_flags_1440\b
 
+# program memory is read once, and not under a lock (its breakpoint hook: tt_dr_hit_told)
+src/p2_security_ext.cpp        ^test_locked_reads_1440\b
+src/etw.cpp                    ^test_locked_reads_1440\b
+src/samlib.cpp                 ^test_locked_reads_1440\b
+src/shobj.cpp                  ^test_locked_reads_1440\b
+src/ntdll_sec_syscalls.cpp     ^test_locked_reads_1440\b
+src/crypt_cmsg_param.cpp       ^test_locked_reads_1440\b
+src/ws2_32_ws1.cpp             ^test_locked_reads_1440\b
+src/dbghelp.cpp                ^test_locked_reads_1440\b
+src/rpc_rt.cpp                 ^test_locked_reads_1440\b
+src/rpcproxy.cpp               ^test_locked_reads_1440\b
+src/shelllink.cpp              ^test_locked_reads_1440\b
+src/winspool_ext.cpp           ^test_locked_reads_1440\b
+src/nsi.cpp                    ^test_locked_reads_1440\b
+src/fwpuclnt.cpp               ^test_locked_reads_1440\b
+src/seh_diag.h                 ^test_locked_reads_1440\b
+src/seh.cpp                    ^test_locked_reads_1440\b
+src/seh32.cpp                  ^test_locked_reads_1440\b
+src/loader_builtin.cpp         ^test_locked_reads_1440\b
+tests/test_locked_reads_1440.c ^test_locked_reads_1440\b
+
 # SID, ACL and descriptor lengths in the program's memory are read once
 src/security_internal.h        ^test_sec_read_twice_1440\b
 src/security.cpp               ^test_sec_read_twice_1440\b

@@ -1449,6 +1449,9 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
         }
     }
 
+    GUID guid;
+    tt_read_once(guid, provider);   /* a bad pointer faults here, not under the lock */
+    provider = &guid;
     std::vector<PendingCallback> cbs;
     {
         tt::ScopedLock lock(etw_lock);
@@ -2510,18 +2513,17 @@ static WINAPI ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in
 static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG rights, BOOLEAN allow)
 {
     if (!guid || !sid || op >= 4) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(guid, sizeof(GUID)) || !tt_mem_readable(sid, 8)) return ERROR_NOACCESS;
-    if (!tt_sec::sid_valid(sid)) return ERROR_INVALID_PARAMETER;
-    DWORD slen = tt_sec::sid_len(sid);
-    if (!tt_mem_readable(sid, slen)) return ERROR_NOACCESS;
-    if (slen > 0xFFFFu - 16u) return ERROR_INVALID_ACL;
+    if (!tt_mem_readable(guid, sizeof(GUID))) return ERROR_NOACCESS;
+    tt_sec::sid_buf sb;
+    NTSTATUS st = 0;
+    if (!tt_sec::sid_copy(sb, sid, &st)) return st ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
     GUID g = {};
     memcpy(&g, guid, sizeof g);
     EtwAce ace;
     ace.type = (op == 1 || op == 3) ? 2 /* SYSTEM_AUDIT_ACE_TYPE */ : (allow ? 0 /* ALLOWED */ : 1 /* DENIED */);
     ace.flags = (op == 1 || op == 3) ? (allow ? 0x40 /* SUCCESSFUL_ACCESS_ACE_FLAG */ : 0x80 /* FAILED_ACCESS_ACE_FLAG */) : 0;
     ace.rights = rights;
-    ace.sid.assign((const BYTE *)sid, (const BYTE *)sid + slen);
+    ace.sid.assign(sb.b, sb.b + tt_sec::sid_len(sb.b));
     size_t add_bytes = 8 + ace.sid.size();
 
     tt::ScopedLock lock(etw_lock);
