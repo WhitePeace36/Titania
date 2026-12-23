@@ -556,6 +556,7 @@ public:
     }
     ~Graph()
     {
+        inner_addref();   /* a filter's AddRef and Release on the graph from here on do not reach 0 again (bug: it was deleted twice) */
         HANDLE t;
         cancel_run(State_Stopped);
         wait_starts();

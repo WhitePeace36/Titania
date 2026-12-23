@@ -10971,6 +10971,7 @@ public:
 
     ~MediaStreamFilterImpl()
     {
+        inner_addref();   /* an AddRef and Release of the program's streams below do not reach 0 again (bug: deleted twice) */
         cancel_waiters_unlocked(waiters_);
         waiters_.clear();
         for (auto &s : streams_) if (s) s->JoinFilter(nullptr);
@@ -11466,6 +11467,7 @@ public:
 
     ~AMMultiMediaStreamImpl()
     {
+        inner_addref();   /* as in ~MediaStreamFilterImpl */
         if (filter_) {
             std::vector<std::shared_ptr<IAMMediaStream_>> snap;
             pthread_mutex_lock(&filter_->lock_);

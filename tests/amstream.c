@@ -550,6 +550,50 @@ out:
     if (ev) CloseHandle(ev);
 }
 
+/* A stream of the program that takes an interface of the object it leaves and gives it back, while the last Release of
+ * that object is what makes it leave (bug: the multimedia stream and its filter were deleted twice). */
+typedef struct { IAMMediaStream s; IUnknown *mm, *filter; int left_mm, left_filter; } OwnStream;
+static void own_join(IUnknown **at, void *obj, int *left)
+{
+    IUnknown *was = *at, *u = NULL;
+    *at = obj;
+    if (obj) return;
+    ++*left;
+    if (was && IUnknown_QueryInterface(was, &IID_IUnknown, (void **)&u) == S_OK) IUnknown_Release(u);
+}
+static HRESULT WINAPI own_qi(IAMMediaStream *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMediaStream) || IsEqualIID(iid, &IID_IAMMediaStream)) { *out = t; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI own_ref(IAMMediaStream *t) { (void)t; return 1; }
+static HRESULT WINAPI own_mm(IAMMediaStream *t, IMultiMediaStream **mm) { (void)t; *mm = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_information(IAMMediaStream *t, MSPID *id, STREAM_TYPE *type) { (void)t; if (id) *id = T_CLSID_Bogus; if (type) *type = STREAMTYPE_READ; return S_OK; }
+static HRESULT WINAPI own_same(IAMMediaStream *t, IMediaStream *s, DWORD f) { (void)t; (void)s; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI own_sample(IAMMediaStream *t, DWORD f, IStreamSample **s) { (void)t; (void)f; *s = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_shared(IAMMediaStream *t, IStreamSample *e, DWORD f, IStreamSample **s) { (void)t; (void)e; (void)f; *s = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_end(IAMMediaStream *t, DWORD f) { (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI own_init(IAMMediaStream *t, IUnknown *o, DWORD f, REFMSPID id, const STREAM_TYPE type) { (void)t; (void)o; (void)f; (void)id; (void)type; return S_OK; }
+static HRESULT WINAPI own_state(IAMMediaStream *t, FILTER_STATE s) { (void)t; (void)s; return S_OK; }
+static HRESULT WINAPI own_join_mm(IAMMediaStream *t, IAMMultiMediaStream *mm) { OwnStream *s = (OwnStream *)t; own_join(&s->mm, mm, &s->left_mm); return S_OK; }
+static HRESULT WINAPI own_join_filter(IAMMediaStream *t, IMediaStreamFilter *f) { OwnStream *s = (OwnStream *)t; own_join(&s->filter, f, &s->left_filter); return S_OK; }
+static HRESULT WINAPI own_join_graph(IAMMediaStream *t, IFilterGraph *g) { (void)t; (void)g; return S_OK; }
+static IAMMediaStreamVtbl own_vtbl = { own_qi, own_ref, own_ref, own_mm, own_information, own_same, own_sample, own_shared, own_end, own_init,
+                                       own_state, own_join_mm, own_join_filter, own_join_graph };
+static void test_last_release(void)
+{
+    IAMMultiMediaStream *mm = NULL;
+    OwnStream s = { .s = { &own_vtbl } };
+    CHECK_HR(CoCreateInstance(&CLSID_AMMultiMediaStream, NULL, CLSCTX_INPROC_SERVER, &IID_IAMMultiMediaStream, (void **)&mm), S_OK);
+    if (!mm) return;
+    CHECK_HR(IAMMultiMediaStream_Initialize(mm, STREAMTYPE_READ, 0, NULL), S_OK);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, (IUnknown *)&s.s, &T_CLSID_Bogus, 0, NULL), S_OK);
+    CHECK(s.mm && s.filter, "the stream did not join");
+    CHECK(IAMMultiMediaStream_Release(mm) == 0, "the last Release");
+    CHECK(s.left_mm == 1 && s.left_filter == 1, "the stream was told to leave %d and %d times", s.left_mm, s.left_filter);
+}
+
 int main(void)
 {
     WCHAR dir[MAX_PATH], wav[MAX_PATH], avi[MAX_PATH];
@@ -566,6 +610,7 @@ int main(void)
     test_wav(wav);
     test_avi(avi);
     test_async();
+    test_last_release();
 
     DeleteFileW(wav);
     DeleteFileW(avi);

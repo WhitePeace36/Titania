@@ -862,8 +862,15 @@ typedef struct {
     HANDLE in_pause, pause_until;  /* Pause sets the first and waits for the second, not longer than pause_ms */
     DWORD pause_ms;
     IFilterGraph *graph;
+    BOOL asks;                     /* Stop and JoinFilterGraph(NULL) take an interface of the graph and give it back */
+    int left;                      /* calls of JoinFilterGraph(NULL) */
     WCHAR name[32];
 } Filter;
+static void ask_graph(const Filter *m, IFilterGraph *g)
+{
+    IMediaControl *mc = NULL;
+    if (m->asks && g && IFilterGraph_QueryInterface(g, &IID_IMediaControl, (void **)&mc) == S_OK) IMediaControl_Release(mc);
+}
 static HRESULT WINAPI fl_qi(IBaseFilter *f, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IPersist) || IsEqualGUID(iid, &IID_IMediaFilter) || IsEqualGUID(iid, &IID_IBaseFilter)) { *out = f; return S_OK; }
@@ -871,7 +878,7 @@ static HRESULT WINAPI fl_qi(IBaseFilter *f, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 static HRESULT WINAPI fl_clsid(IBaseFilter *f, CLSID *c) { (void)f; memset(c, 1, sizeof *c); return S_OK; }
-static HRESULT WINAPI fl_stop(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Stopped); return S_OK; }
+static HRESULT WINAPI fl_stop(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Stopped); ask_graph((Filter *)f, ((Filter *)f)->graph); return S_OK; }
 static HRESULT WINAPI fl_pause(IBaseFilter *f)
 {
     Filter *m = (Filter *)f;
@@ -914,7 +921,15 @@ static HRESULT WINAPI fl_info(IBaseFilter *f, FILTER_INFO *i)
     if (i->pGraph) IFilterGraph_AddRef(i->pGraph);
     return S_OK;
 }
-static HRESULT WINAPI fl_join(IBaseFilter *f, IFilterGraph *g, LPCWSTR n) { ((Filter *)f)->graph = g; lstrcpynW(((Filter *)f)->name, n ? n : L"", 32); return S_OK; }
+static HRESULT WINAPI fl_join(IBaseFilter *f, IFilterGraph *g, LPCWSTR n)
+{
+    Filter *m = (Filter *)f;
+    IFilterGraph *was = m->graph;
+    m->graph = g;
+    lstrcpynW(m->name, n ? n : L"", 32);
+    if (!g) { m->left++; ask_graph(m, was); }
+    return S_OK;
+}
 static HRESULT WINAPI fl_vendor(IBaseFilter *f, LPWSTR *v) { (void)f; (void)v; return E_NOTIMPL; }
 static IBaseFilterVtbl g_fl_vtbl = { fl_qi, (void *)one_ref, (void *)one_ref, fl_clsid, fl_stop, fl_pause, fl_run, fl_state,
                                      fl_setclock, fl_getclock, fl_pins, fl_find, fl_info, fl_join, fl_vendor };
@@ -1033,6 +1048,20 @@ static void part_pause_run_pausing(void)
         CloseHandle(h);
     }
 }
+/* the filters ask the graph for an interface while its last Release stops and leaves them (bug: it was deleted twice) */
+static void part_graph_last_release(void)
+{
+    RunTest t;
+    run_test_open(&t);
+    t.f[0].asks = t.f[1].asks = TRUE;
+    CHECK(IMediaControl_Run(t.mc) == S_OK, "Run");
+    IMediaControl_Release(t.mc);
+    CHECK(IGraphBuilder_Release(t.g) == 0, "the last Release");
+    CHECK(t.f[0].left == 1 && t.f[1].left == 1, "JoinFilterGraph(NULL) was called %d and %d times", t.f[0].left, t.f[1].left);
+    CHECK(t.f[0].state == State_Stopped && t.f[1].state == State_Stopped, "the filters are in state %ld and %ld", t.f[0].state, t.f[1].state);
+    for (int i = 0; i < 2; i++) CloseHandle(t.f[i].in_run);
+}
+
 static void part_run_pause(void)
 {
     RunTest t;
@@ -2995,7 +3024,7 @@ static void part_audio_late_marker(void)
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
-    P(graph_names), P(run_stop), P(run_stop_pausing), P(pause_run_pausing), P(run_pause), P(run_stop_inside), P(run_stop_window),
+    P(graph_names), P(run_stop), P(run_stop_pausing), P(pause_run_pausing), P(graph_last_release), P(run_pause), P(run_stop_inside), P(run_stop_window),
     P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(seek_last_release), P(notify_window),
     P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
