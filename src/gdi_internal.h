@@ -4,6 +4,15 @@
 #include "gdi.h"
 #include "print.h"
 #include "xwindow.h"
+#include "util/guest_array.h"
+#include "util/guest_probe.h"
+/* a rectangle user32 reads without a check: the program's access violation, and the load again when a handler goes on */
+static inline RECT rect_arg(const RECT *r)
+{
+    RECT rc;
+    while (!tt_copy_short(&rc, r, sizeof rc)) tt_raise_av(false, r);
+    return rc;
+}
 #include <math.h>
 #include <limits.h>
 #include <sys/mman.h>
@@ -43,7 +52,7 @@ typedef struct { float eM11, eM12, eM21, eM22, eDx, eDy; } XFORM_;
 /* mono_ddb: a 1 bpp DDB source (no colour table) into a colour destination: 0 is the destination's
  * text colour, 1 its background. to_mono: a source of another format into a 1 bpp DDB: what has the
  * source DC's background colour (src_bk, as the source can hold it) becomes 1, the rest 0. */
-struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; bool probed = false; };
+struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; };
 static const uint8_t hatches[6][8] = {
     { 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00 },   /* HS_HORIZONTAL */
     { 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08 },   /* HS_VERTICAL */
@@ -71,9 +80,11 @@ static inline bool brush_px(const gdi_paint *p, int x, int y, uint32_t *out)
 }
 
 /* defined in one file of the gdi.cpp group and used by the others */
-void bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch, bool preserve = false);
+/* false: a row of the program's own memory (b->kmt) could not be written */
+bool bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch, bool preserve = false);
 uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px);
-void bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch);
+/* false: a row of the program's own memory (b->kmt) could not be read; 'out' has the rows that could, and must be memory already written once */
+bool bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch);
 extern gdi_bitmap *default_bitmap;
 void deselect(gdi_obj *o);
 void destroy(gdi_obj *o);
@@ -89,6 +100,9 @@ gdi_region *region_copy(const gdi_region *r);
 long rnd(double v);
 HDC screen_dc(int kind, int monitor = 0);
 gdi_region *get_region(HGDIOBJ h);
+/* a program's BITMAPINFO (header, masks and colour table), copied before the GDI lock is taken; false: it cannot be read */
+struct dib_header { alignas(8) uint8_t b[124 + 256 * 4]; const BIH *bih() const { return (const BIH *)b; } };
+bool dib_fetch(const BIH *bi, UINT usage, dib_header *out);
 bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d, bool *bad_param = nullptr);
 void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out);
 uint32_t gdi_new_pal_id();
@@ -152,7 +166,6 @@ struct alignas(64) dc_blt_slot {
     int32_t  pitch;
     int32_t  w, h;
     uint32_t bmp_handle;
-    uint8_t  is_dib;
 };
 extern dc_blt_slot g_dc_blt[DC_FAST_SLOTS];
 struct gdi_shared_guard {
@@ -175,11 +188,11 @@ static inline bool mem_bitmap_pinnable(const gdi_bitmap *b)
 {
     return b && b->handle && !b->window_surface && !b->kmt;
 }
-/* Whether r (surface pixels) of a DIB can be written: the program can protect or free memory of its own that it draws in
- * (D3DKMTCreateDCFromMemory; not a DIB section's bits), and a fault under the GDI lock ends the process. Row by row where a row spans pages: the pages beside r do not count. */
+/* Whether r (surface pixels) of a bitmap can be written: the program can protect or free memory of its own that it draws in
+ * (D3DKMTCreateDCFromMemory; not a DIB section's bits). Row by row where a row spans pages: the pages beside r do not count. */
 static inline bool dib_writable(const gdi_bitmap *b, const RECT &r)
 {
-    if (!b || !b->dib || !b->top || b->map || b->view) return true;
+    if (!b || !b->kmt || !b->top) return true;
     int64_t x0 = std::max<LONG>(r.left, 0), y0 = std::max<LONG>(r.top, 0), x1 = std::min<LONG>(r.right, b->w), y1 = std::min<LONG>(r.bottom, b->h);
     if (x0 >= x1 || y0 >= y1) return true;
     size_t lead = (size_t)(x0 * b->bpp / 8), len = (size_t)((x1 * b->bpp + 7) / 8) - lead, step = (size_t)std::abs(b->pitch);
@@ -219,6 +232,7 @@ static inline void snapshot_bitmap(const gdi_bitmap *b, gdi_bitmap *out)
 {
     out->w = b->w; out->h = b->h; out->bpp = b->bpp; out->stride = b->stride;
     out->top = b->top; out->pitch = b->pitch; out->dib = b->dib;
+    out->kmt = b->kmt;
     out->ncolors = b->ncolors;
     if (b->bpp <= 8) memcpy(out->pal, b->pal, sizeof out->pal);
     out->bitfields = b->bitfields;

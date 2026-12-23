@@ -44,14 +44,16 @@ struct gdi_bitmap : gdi_obj {
     int pitch = 0;             /* signed byte step from one row to the next one down */
     uint8_t *mem = nullptr;    /* what to free */
     bool owned = false, dib = false;
-    bool kmt = false;          /* D3DKMTCreateDCFromMemory: the caller's top-down memory (pitch may exceed stride), never freed */
+    bool kmt = false;          /* the program's own memory (D3DKMTCreateDCFromMemory, never freed, its pitch may exceed the stride; the bits of a DIB
+                                * passed to a call): it can go away at any time, so only bitmap_to32/bitmap_from32 and guarded copies touch it */
     void *map = nullptr;   /* a DIB section's own VirtualAlloc memory */
     void *view = nullptr;   /* a DIB section in a file mapping: GDI's MapViewOfFile view (UnmapViewOfFile on delete) */
     uint32_t pal[256] = {}; int ncolors = 0;   /* 0x00RRGGBB, for bpp <= 8 */
     uint32_t masks[4] = {}; bool bitfields = false;
     /* the pixels are what a gdi_view has (0xAARRGGBB, whole uint32_t rows); other masks or a D3DKMT pitch that is not a
-     * multiple of 4 are converted like the other depths */
-    bool argb() const { return bpp == 32 && (!bitfields || std_bgra_masks(masks)) && !(pitch & 3); }
+     * multiple of 4 are converted like the other depths, and so is the program's own memory */
+    bool bgra32() const { return bpp == 32 && (!bitfields || std_bgra_masks(masks)); }
+    bool argb() const { return bgra32() && !(pitch & 3) && !kmt; }
     SIZE dim = {};             /* SetBitmapDimensionEx */
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;

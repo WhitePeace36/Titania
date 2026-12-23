@@ -243,14 +243,14 @@ static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
     gdi_guard g; gdi_region *r = get_region(h);
     if (!r) return 0;
     pixman_box32_t *e = pixman_region32_extents(&r->r);
-    if (!pixman_region32_not_empty(&r->r)) *out = { 0, 0, 0, 0 };
-    else *out = { e->x1, e->y1, e->x2, e->y2 };
-    return region_type(&r->r);
+    bool some = pixman_region32_not_empty(&r->r);
+    return tt_poke_struct(out, some ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}) ? region_type(&r->r) : 0;
 }
 static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
-static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
+static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *prc)
 {
-    if (!rc || !tt_mem_readable(rc, sizeof *rc)) return FALSE;
+    RECT box, *rc = &box;   /* the program's, read once */
+    if (!prc || !tt_peek_copy(rc, prc, sizeof box)) return FALSE;
     gdi_guard g; gdi_region *r = get_region(h);
     if (!r) return FALSE;
     pixman_box32_t b = { std::min(rc->left, rc->right), std::min(rc->top, rc->bottom), std::max(rc->left, rc->right), std::max(rc->top, rc->bottom) };
@@ -276,13 +276,10 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + n * sizeof(RECT));
     if (!out) return need;
     if (size < need) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* (WOW64 leaves LastError alone) */
-    if (!tt_mem_writable(out, need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    RGNDATAHEADER_ *hd = (RGNDATAHEADER_ *)out;
-    hd->dwSize = sizeof *hd; hd->iType = 1; hd->nCount = (DWORD)n; hd->nRgnSize = (DWORD)(n * sizeof(RECT));
     pixman_box32_t *e = pixman_region32_extents(&r->r);
-    hd->rcBound = n ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{ 0, 0, 0, 0 };
-    RECT *rc = (RECT *)(hd + 1);
-    for (int i = 0; i < n; i++) rc[i] = { b[i].x1, b[i].y1, b[i].x2, b[i].y2 };
+    const RGNDATAHEADER_ hd = { sizeof hd, 1, (DWORD)n, (DWORD)(n * sizeof(RECT)), n ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{} };
+    static_assert(sizeof(pixman_box32_t) == sizeof(RECT) && offsetof(pixman_box32_t, y1) == offsetof(RECT, top) && offsetof(pixman_box32_t, x2) == offsetof(RECT, right));
+    if (!tt_mem_writable(out, need) || !tt_poke_copy(out, &hd, sizeof hd) || !tt_poke_copy((RGNDATAHEADER_ *)out + 1, b, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return need;
 }
 /* a transformed coordinate in Windows' 27-bit space (NaN from a hostile XFORM becomes 0) */
@@ -495,12 +492,13 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     int t = region_type(&c);
     pixman_box32_t *e = pixman_region32_extents(&c);
-    if (t == 1) *out = { 0, 0, 0, 0 };
+    RECT box = {};
+    if (t == 1) ;   /* an empty box */
     else if (gdi_axis_aligned(dc)) {   /* the two corners mapped back as they are: a mirroring scale leaves it inverted (Win11) */
         int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
         POINT p0 = gdi_dp_to_lp_api(dc, e->x1 - dc->origin.x - rtl, e->y1 - dc->origin.y);
         POINT p1 = gdi_dp_to_lp_api(dc, e->x2 - dc->origin.x - rtl, e->y2 - dc->origin.y);
-        *out = rtl ? RECT{ p1.x, p0.y, p0.x, p1.y } : RECT{ p0.x, p0.y, p1.x, p1.y };   /* the mirroring itself is undone */
+        box = rtl ? RECT{ p1.x, p0.y, p0.x, p1.y } : RECT{ p0.x, p0.y, p1.x, p1.y };   /* the mirroring itself is undone */
     } else {   /* back to logical coordinates: the bounds of all four corners (a rotation turns the box) */
         int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
         RECT b = {};
@@ -509,11 +507,11 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
             if (!i) b = { p.x, p.y, p.x, p.y };
             b = { std::min(b.left, p.x), std::min(b.top, p.y), std::max(b.right, p.x), std::max(b.bottom, p.y) };
         }
-        *out = b;
+        box = b;
         if (t == 2 && !gdi_axis_aligned(dc)) t = 3;   /* Win11 reports a turned box as complex */
     }
     pixman_region32_fini(&c);
-    return t;
+    return tt_poke_struct(out, box) ? t : 0;
 }
 static tt_window *toplevel_of(tt_window *w);
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
@@ -601,10 +599,11 @@ static WINAPI BOOL tt_PtVisible(HDC h, int x, int y)
 }
 static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
 {
-    if (!lr || !tt_mem_readable(lr, sizeof *lr)) return FALSE;
+    RECT box;
+    if (!lr || !tt_peek_copy(&box, lr, sizeof box)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
-    RECT d = gdi_rect_to_dev(dc, lr);
+    RECT d = gdi_rect_to_dev(dc, &box);
     pixman_box32_t b = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
     pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     BOOL in = b.x2 > b.x1 && b.y2 > b.y1 && pixman_region32_contains_rectangle(&c, &b) != PIXMAN_REGION_OUT;
@@ -1044,9 +1043,15 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
     (void)hwnd;
     std::vector<pending_present> jobs;
     int ret = 0;
+    bool recorder = false;
     {
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(h);
+        gdi_obj *o = dc ? nullptr : gdi_get(h);
+        if (dc ? dc->type == G_METADC || dc->type == G_ENHMETADC : o && (o->type == G_METAFILE || o->type == G_ENHMETAFILE)) {
+            tt_set_last_error(1425 /* ERROR_DC_NOT_FOUND */);
+            recorder = dc && dc->type == G_ENHMETADC;
+        }
         if (!dc) return 0;
         collect_present_locked(dc, jobs);
         if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
@@ -1063,6 +1068,7 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
             ret = 1;
         }
     }
+    if (recorder) tt_DeleteObject(h);   /* gone all the same (sweep118, metafile.enh_metafile_dc.ReleaseDC) */
     dispatch_presents(jobs);
     return ret;
 }
@@ -1173,15 +1179,17 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!ps) return FALSE;
+    PAINTSTRUCT_ p;
+    if (!tt_peek_copy(&p, ps, sizeof p)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    const HDC hdc = p.hdc;
     {
         gdi_guard g;
-        if (gdi_dc *d = gdi_get_dc(ps->hdc)) {
+        if (gdi_dc *d = gdi_get_dc(hdc)) {
             d->in_paint = false;
             if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
         }
     }
-    tt_ReleaseDC(h, ps->hdc);
+    tt_ReleaseDC(h, hdc);
     return TRUE;
 }
 static WINAPI BOOL tt_GdiFlush(void)

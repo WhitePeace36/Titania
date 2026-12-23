@@ -1313,13 +1313,12 @@ static WINAPI HGDIOBJ tt_GdiEntry9(HDC hdc, const void *pbmi, UINT iUsage,
         tt_set_last_error(err);
         return nullptr;
     }
-    if (hdc) {
-        gdi_guard g;
-        if (!gdi_get_dc(hdc)) {
-            if (ppvBits) *ppvBits = nullptr;
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return nullptr;
-        }
+    bool bad_dc = false;
+    if (hdc) { gdi_guard g; bad_dc = !gdi_get_dc(hdc); }
+    if (bad_dc) {
+        if (ppvBits) *ppvBits = nullptr;
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
     }
     typedef HGDIOBJ (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     static void *s_cdib;

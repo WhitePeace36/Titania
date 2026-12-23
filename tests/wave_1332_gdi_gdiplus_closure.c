@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
 
@@ -98,6 +99,13 @@ typedef GpStatus (WINAPI *pGdipGetHemfFromMetafile_t)(GpMetafile *, HENHMETAFILE
 typedef GpStatus (WINAPI *pGdipConvertToEmfPlus_t)(const GpGraphics *, GpMetafile *, INT *, INT, const WCHAR *, GpMetafile **);
 
 /* ---- 1. gdi32:metafile regression checks ---- */
+static jmp_buf bad_ptr_jb;
+static volatile LONG bad_ptr_armed;
+static LONG CALLBACK bad_ptr_veh(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !InterlockedExchange(&bad_ptr_armed, 0)) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(bad_ptr_jb, 1);
+}
 static void test_gdi32_metafile(void)
 {
     /* WMF write-only DC semantics */
@@ -639,15 +647,21 @@ static void test_gdi32_font(void)
         EnumFontFamiliesA(hdc, "Arial Bold", enum_arial_cb, (LPARAM)&afound);
         CHECK((afound & 2) != 0, "EnumFontFamiliesA(Arial Bold) missing FW_BOLD");
 
-        /* Pass-4 safety: unmapped guest pointers fail cleanly with ERROR_NOACCESS */
-        SetLastError(0);
-        CHECK(GetTextMetricsW(hdc, (TEXTMETRICW *)(uintptr_t)0x10) == FALSE && GetLastError() == ERROR_NOACCESS,
-              "GetTextMetricsW bad ptr gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetTextMetricsA(hdc, (TEXTMETRICA *)(uintptr_t)0x10) == FALSE && GetLastError() == ERROR_NOACCESS,
-              "GetTextMetricsA bad ptr gle=%lu", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetTextFaceW(hdc, 16, (LPWSTR)(uintptr_t)0x10) == 0 && GetLastError() == ERROR_NOACCESS,
+        /* Pass-4 safety: unmapped guest pointers do not end the process under a GDI lock. Windows 10.0.26100
+         * (sweep112_win26100_x64.tsv and _x86.tsv, q1440.gdiptr.truetype.*): GetTextMetricsW/A.out.noaccess EXC:C0000005,
+         * GetTextFaceW.out.noaccess 0 with the last error kept */
+        void *veh = AddVectoredExceptionHandler(1, bad_ptr_veh);
+        volatile int av = 0;
+        if (!setjmp(bad_ptr_jb)) { bad_ptr_armed = 1; GetTextMetricsW(hdc, (TEXTMETRICW *)(uintptr_t)0x10); } else av++;
+        CHECK(av == 1 && !bad_ptr_armed, "GetTextMetricsW bad ptr raises, av=%d", av);
+        if (!setjmp(bad_ptr_jb)) { bad_ptr_armed = 1; GetTextMetricsA(hdc, (TEXTMETRICA *)(uintptr_t)0x10); } else av++;
+        CHECK(av == 2 && !bad_ptr_armed, "GetTextMetricsA bad ptr raises, av=%d", av);
+        bad_ptr_armed = 0;
+        RemoveVectoredExceptionHandler(veh);
+        TEXTMETRICW after;
+        CHECK(GetTextMetricsW(hdc, &after) && after.tmHeight > 0, "GetTextMetricsW after the faults");
+        SetLastError(0xdead);
+        CHECK(GetTextFaceW(hdc, 16, (LPWSTR)(uintptr_t)0x10) == 0 && GetLastError() == 0xdead,
               "GetTextFaceW bad ptr gle=%lu", (unsigned long)GetLastError());
         SetLastError(0);
         CHECK(GetOutlineTextMetricsA(hdc, sizeof(OUTLINETEXTMETRICA), (LPOUTLINETEXTMETRICA)(uintptr_t)0x10) == 0 && GetLastError() == ERROR_NOACCESS,

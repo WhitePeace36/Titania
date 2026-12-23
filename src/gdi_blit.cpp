@@ -54,61 +54,79 @@ static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
     dc->s.brush = old; dc->s.rop2 = rop;
     return ok;
 }
+/* into a metafile: a PatBlt per rectangle (left, top, width, height), each after selecting the brush, and the old brush back */
+static void mf_fill_rects(gdi_dc *dc, HGDIOBJ hb, const RECT *r, int n)
+{
+    HGDIOBJ prev = dc->s.brush, temp = nullptr;
+    if (hb && (uintptr_t)hb <= 32) {   /* system color index + 1 */
+        typedef DWORD (WINAPI *gsc_t)(int);
+        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+        hb = temp = tt_CreateSolidBrush(gsc ? gsc((int)((uintptr_t)hb - 1)) : 0xFFFFFF);
+    }
+    if (gdi_obj *bo = gdi_get(hb, G_BRUSH)) {
+        for (int i = 0; i < n; i++) {
+            tt_mf_select(dc, bo->handle, bo);
+            tt_mf_patblt(dc, r[i].left, r[i].top, r[i].right, r[i].bottom, 0x00F00021 /* PATCOPY */);
+        }
+        if (gdi_obj *po = gdi_get(prev, G_BRUSH)) tt_mf_select(dc, po->handle, po);
+    }
+    if (temp) tt_DeleteObject(temp);
+}
+static inline LONG wrap_sub(LONG a, LONG b) { return (LONG)((ULONG)a - (ULONG)b); }
+/* user32's rectangle calls read the rectangle themselves: NULL or unreadable, it is the program's access violation (sweep112,
+ * gdiptr.FillRect.rect), here before the lock. FillRect and InvertRect take the corners in any order, metafiles get the signed
+ * size; FrameRect wants them ordered in logical units, old-style metafiles take none (sweep121, meta.*Rect) */
 WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
 {
+    const RECT rc = rect_arg(r);
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r) return 0;
+    if (!dc) return 0;
     if (dc->mf) {
-        if (r->right <= r->left || r->bottom <= r->top) return 1;
-        HGDIOBJ prev = dc->s.brush;
-        bool need_temp = false;
-        HGDIOBJ use = hb;
-        if ((uintptr_t)hb > 0 && (uintptr_t)hb <= 32) {
-            /* system color index + 1 */
-            typedef DWORD (WINAPI *gsc_t)(int);
-            static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-            use = tt_CreateSolidBrush(gsc ? gsc((int)((uintptr_t)hb - 1)) : 0xFFFFFF);
-            need_temp = true;
-        }
-        gdi_obj *bo = gdi_get(use, G_BRUSH);
-        if (bo) {
-            tt_mf_select(dc, bo->handle, bo);
-            tt_mf_patblt(dc, r->left, r->top, r->right - r->left, r->bottom - r->top, 0x00F00021 /* PATCOPY */);
-            if (gdi_obj *po = gdi_get(prev, G_BRUSH)) tt_mf_select(dc, po->handle, po);
-        }
-        if (need_temp && use) tt_DeleteObject(use);
+        const RECT box = { rc.left, rc.top, wrap_sub(rc.right, rc.left), wrap_sub(rc.bottom, rc.top) };
+        mf_fill_rects(dc, hb, &box, 1);
         return 1;
     }
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return 1;
-    fill_rect_with(dc, r, &p);
+    fill_rect_with(dc, &rc, &p);
     return 1;
 }
 WINAPI int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
 {
+    const RECT rc = rect_arg(r);
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r) return 0;
-    if (r->right <= r->left || r->bottom <= r->top) return 1;
+    if (!dc || dc->type == G_METADC || rc.right < rc.left || rc.bottom < rc.top) return 0;
+    double x, top, bottom;
+    gdi_lp_to_dp(dc, rc.left, rc.top, &x, &top);
+    gdi_lp_to_dp(dc, rc.left, rc.bottom, &x, &bottom);
+    if (bottom < top) return 0;   /* upside down with the y axis up (sweep121, meta.lometric.*.FrameRect) */
+    /* the sides between the top and bottom rows; an empty rectangle has the left and the right one beside each other */
+    const LONG w = wrap_sub(rc.right, rc.left), side = wrap_sub(wrap_sub(rc.bottom, rc.top), 2);
+    const RECT boxes[4] = { { rc.left, rc.top, w, 1 }, { rc.left, wrap_sub(rc.bottom, 1), w, 1 }, { rc.left, wrap_sub(rc.top, -1), 1, side }, { wrap_sub(rc.right, 1), wrap_sub(rc.top, -1), 1, side } };
+    if (dc->mf) { mf_fill_rects(dc, hb, boxes, 4); return 1; }
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return 1;
-    RECT sides[4] = { { r->left, r->top, r->right, r->top + 1 }, { r->left, r->bottom - 1, r->right, r->bottom },
-                      { r->left, r->top, r->left + 1, r->bottom }, { r->right - 1, r->top, r->right, r->bottom } };
-    for (RECT &s : sides) fill_rect_with(dc, &s, &p);
+    for (const RECT &b : boxes) {
+        const RECT s = { b.left, b.top, wrap_sub(b.left, -b.right), wrap_sub(b.top, -b.bottom) };
+        fill_rect_with(dc, &s, &p);
+    }
     return 1;
 }
 static WINAPI BOOL tt_InvertRect(HDC h, const RECT *r)
 {
+    const RECT rc = rect_arg(r);
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!r) return FALSE;
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->mf) { tt_mf_patblt(dc, rc.left, rc.top, wrap_sub(rc.right, rc.left), wrap_sub(rc.bottom, rc.top), 0x00550009 /* DSTINVERT */); return TRUE; }
     gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
-    return fill_rect_with(dc, r, &p);
+    return fill_rect_with(dc, &rc, &p);
 }
 static WINAPI BOOL tt_DrawFocusRect(HDC h, const RECT *r)
 {
+    const RECT rc = rect_arg(r);
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r) return FALSE;
-    RECT d = gdi_rect_to_dev(dc, r);
+    if (!dc) return FALSE;
+    RECT d = gdi_rect_to_dev(dc, &rc);
     int ox = dc->origin.x, oy = dc->origin.y;
     RECT ch = { d.left + ox, d.top + oy, d.right + ox, d.bottom + oy };
     gdi_view v;
@@ -226,8 +244,9 @@ static inline void tls_trim(std::vector<T> &v, size_t max_bytes = 4u << 20)
 }
 static thread_local std::vector<int> fetch_cols;
 static thread_local std::vector<uint32_t> fetch_row, filt_part;
+/* all of the source or nothing: the fetches below return false when a row of the program's own memory cannot be read */
 /* nearest sampling of the destination pixels [ax0, ax1) x [ay0, ay1) (relative to a dw x dh rectangle) */
-static void fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, long long dw, long long dh,
+static bool fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, long long dw, long long dh,
                          long long ax0, long long ay0, long long ax1, long long ay1, std::vector<uint32_t> &out, bool keep_alpha)
 {
     int aw = (int)(ax1 - ax0), ah = (int)(ay1 - ay0);
@@ -242,15 +261,16 @@ static void fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
         cols[x] = xx;
         if (xx >= 0 && xx < b->w) { cx0 = std::min(cx0, xx); cx1 = std::max(cx1, xx); }
     }
-    if (cx1 < cx0) { tls_trim(fetch_cols); return; }
+    if (cx1 < cx0) { tls_trim(fetch_cols); return true; }
     size_t rlen = (size_t)(cx1 - cx0 + 1);
     if (fetch_row.size() < rlen) fetch_row.resize(rlen);
     uint32_t *row = fetch_row.data();
     int last_y = -1;
-    for (int y = 0; y < ah; y++) {
+    bool ok = true;
+    for (int y = 0; y < ah && ok; y++) {
         int yy = (int)floor(sy + ((double)ay0 + y + 0.5) * sh / (double)dh);
         if (yy < 0 || yy >= b->h) continue;
-        if (yy != last_y) { bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0); last_y = yy; }
+        if (yy != last_y) { ok = bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0); last_y = yy; }
         uint32_t *o = out.data() + (size_t)y * aw;
         for (int x = 0; x < aw; x++) {
             int xx = cols[x];
@@ -262,9 +282,10 @@ static void fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
     }
     tls_trim(fetch_cols);
     tls_trim(fetch_row);
+    return ok;
 }
 /* BLACKONWHITE (mode 1: AND) / WHITEONBLACK (mode 2: OR) downscale merge for [ax0, ax1) x [ay0, ay1). */
-static void fetch_merge(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+static bool fetch_merge(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
                         int ax0, int ay0, int ax1, int ay1, int mode, bool exc_x, bool exc_y, std::vector<uint32_t> &out)
 {
     int aw = ax1 - ax0, ah = ay1 - ay0;
@@ -284,7 +305,7 @@ static void fetch_merge(const src_info &s, double sx, double sy, double sw, doub
         int c0, c1; x_span(x, &c0, &c1);
         if (c0 < c1) { cx0 = std::min(cx0, c0); cx1 = std::max(cx1, c1 - 1); }
     }
-    if (cx1 < cx0) return;
+    if (cx1 < cx0) return true;
     size_t rlen = (size_t)(cx1 - cx0 + 1);
     if (fetch_row.size() < rlen) fetch_row.resize(rlen);
     uint32_t *row = fetch_row.data();
@@ -299,7 +320,7 @@ static void fetch_merge(const src_info &s, double sx, double sy, double sw, doub
         uint32_t *o = out.data() + (size_t)y * (size_t)aw;
         for (int x = 0; x < aw; x++) o[x] = is_or ? 0u : 0xFFFFFFFFu;
         for (int yy = r0; yy < r1; yy++) {
-            bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0);
+            if (!bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0)) return false;
             for (int x = 0; x < aw; x++) {
                 int c0, c1; x_span(x, &c0, &c1);
                 if (c0 >= c1) { o[x] = 0; continue; }
@@ -314,6 +335,7 @@ static void fetch_merge(const src_info &s, double sx, double sy, double sw, doub
         }
     }
     tls_trim(fetch_row);
+    return true;
 }
 /* HALFTONE: a filtered scale (pixman bilinear) of the destination pixels [ax0, ax1) x [ay0, ay1).
  * pixman works in 16.16 fixed point, so every composite covers one destination tile from (0, 0) with
@@ -322,13 +344,13 @@ static void fetch_merge(const src_info &s, double sx, double sy, double sw, doub
  * a zoomed image shown more than 32767 pixels in came out black.) False when the scale itself does
  * not fit (the caller samples the nearest pixels instead). */
 static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
-                           int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out)
+                           int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out, bool *read)
 {
     const gdi_bitmap *b = s.b;
     double kx = sw / dw, ky = sh / dh;
     if (!(kx > 0 && ky > 0 && kx <= 1024 && ky <= 1024)) return false;
     int aw = ax1 - ax0, ah = ay1 - ay0;
-    out.assign((size_t)aw * ah, 0);
+    out.resize((size_t)aw * ah);
     /* tiles of at most 4096 destination pixels that read at most ~8192 source pixels per side */
     int tw = (int)std::max(1.0, std::min(4096.0, 8192.0 / kx)), th = (int)std::max(1.0, std::min(4096.0, 8192.0 / ky));
     std::vector<uint32_t> &part = filt_part;
@@ -344,7 +366,7 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
             int c0 = (int)std::max(0.0, std::min((double)b->w - 1, floor(u0) - 1)), c1 = (int)std::max((double)c0 + 1, std::min((double)b->w, ceil(u1) + 1));
             const uint32_t *bits; long stride;
             if (b->argb() && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch) + c0; stride = b->pitch; }
-            else { part.resize((size_t)(c1 - c0) * (r1 - r0)); bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0); bits = part.data(); stride = (long)(c1 - c0) * 4; }
+            else { part.resize((size_t)(c1 - c0) * (r1 - r0)); *read &= bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0); bits = part.data(); stride = (long)(c1 - c0) * 4; }
             pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, c1 - c0, r1 - r0, (uint32_t *)bits, (int)stride);
             pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, ww, hh, out.data() + (size_t)y * aw + x, aw * 4);
             pixman_transform_t t;
@@ -447,7 +469,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     bool same = src && src->b == db;
     gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
     bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 && mem_bitmap_pinnable(db) &&
-                      (!src || mem_bitmap_pinnable(src->b) || (!src->b->handle && src->probed)) &&
+                      (!src || mem_bitmap_pinnable(src->b) || (!src->b->handle && src->b->kmt)) &&   /* kmt without a handle: the caller's view of a DIB */
                       (!has_pat || pat.solid || (pat.brush && pat.brush->style != 5));
     int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
     /* BLACKNESS / WHITENESS write raw all-0s / all-1s bits (including unused X/A bits in 16/32bpp and raw indices in <=8bpp) */
@@ -464,7 +486,9 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                     uint8_t *drow = db->top + (long)yy * db->pitch;
                     if (db->bpp >= 8) {
                         size_t bpp_bytes = (size_t)(db->bpp / 8);
-                        memset(drow + (size_t)x0 * bpp_bytes, byte_val, (size_t)(x1 - x0) * bpp_bytes);
+                        size_t len = (size_t)(x1 - x0) * bpp_bytes;
+                        if (!db->kmt) memset(drow + (size_t)x0 * bpp_bytes, byte_val, len);
+                        else { blit_row.assign((len + 3) / 4, byte_val * 0x01010101u); tt_poke_copy(drow + (size_t)x0 * bpp_bytes, blit_row.data(), len); }
                     } else if (db->bpp == 4) {
                         for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (byte_val ? m : 0)); }
                     } else {
@@ -494,15 +518,28 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         if (can_unlock) pin.pin(db, sb, nullptr);
         {
             gdi_unlock_scope unlock(can_unlock);
+            bool guest = sb->kmt || db->kmt;   /* rows of the program's own memory: through copies */
             for (int i = 0; i < n; i++) {
                 int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+                if (x0 >= x1) continue;
+                size_t cnt = (size_t)(x1 - x0);
+                int s0 = sxi + x0 - ox;
+                size_t s_from = (size_t)s0 * (size_t)sb_bpp / 8, s_len = ((size_t)(s0 % (8 / sb_bpp)) * (size_t)sb_bpp + cnt * (size_t)sb_bpp + 7) / 8;
+                if (guest && blit_row.size() < (cnt + 3) / 4 * 2) blit_row.resize((cnt + 3) / 4 * 2);
+                uint8_t *copy = (uint8_t *)blit_row.data(), *dcopy = copy + (cnt + 3) / 4 * 4;
                 for (int yy = y0; yy < y1; yy++) {
                     uint8_t *drow = db->top + (long)yy * db->pitch;
                     const uint8_t *srow = sb_top + (long)(syi + yy - oy) * sb_pitch;
-                    int s0 = sxi + x0 - ox;
+                    if (guest) {
+                        if (!tt_copy_short(copy, srow + s_from, s_len)) continue;
+                        srow = copy - s_from;
+                    }
+                    uint8_t *to = drow;
+                    if (db->kmt) drow = dcopy - x0;
                     if (sb_bpp == 8) for (int xx = x0; xx < x1; xx++) drow[xx] = local_map[srow[s0 + xx - x0]];
                     else for (int xx = x0, sx2 = s0; xx < x1; xx++, sx2++)
                         drow[xx] = local_map[sb_bpp == 4 ? (srow[sx2 / 2] >> (sx2 & 1 ? 0 : 4)) & 15 : (srow[sx2 / 8] >> (7 - (sx2 & 7))) & 1];
+                    if (db->kmt) tt_copy_short(to + x0, dcopy, cnt);
                 }
             }
         }
@@ -511,9 +548,10 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         else gdi_touched(dc, &area);
         return TRUE;
     }
-    /* 1:1 copies between 32 bpp bitmaps of the same unusual masks: as they are, the view has only 8 bits per channel */
-    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && db->bpp == 32 && !db->argb() && src->b->bpp == 32 && !src->b->argb()
-        && !memcmp(db->masks, src->b->masks, sizeof db->masks)) {
+    /* 1:1 copies between 32 bpp bitmaps of the same format: as they are (with unusual masks the view has only 8 bits per channel) */
+    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && db->bpp == 32 && src->b->bpp == 32
+        && ((db->bgra32() && src->b->bgra32()) || !memcmp(db->masks, src->b->masks, sizeof db->masks))) {
+        bool guest = db->kmt || src->b->kmt;
         const uint8_t *sb_top = src->b->top; int sb_pitch = src->b->pitch;
         blit_pin pin;
         if (can_unlock) pin.pin(db, src->b, nullptr);
@@ -521,8 +559,12 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             gdi_unlock_scope unlock(can_unlock);
             for (int i = 0; i < n; i++) {
                 int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
-                if (x0 < x1) for (int yy = y0; yy < y1; yy++)
-                    memmove(db->top + (long)yy * db->pitch + (long)x0 * 4, sb_top + (long)(syi + yy - oy) * sb_pitch + (long)(sxi + x0 - ox) * 4, (size_t)(x1 - x0) * 4);
+                if (x0 < x1) for (int yy = y0; yy < y1; yy++) {
+                    uint8_t *to = db->top + (long)yy * db->pitch + (long)x0 * 4;
+                    const uint8_t *from = sb_top + (long)(syi + yy - oy) * sb_pitch + (long)(sxi + x0 - ox) * 4;
+                    if (guest) tt_copy_short(to, from, (size_t)(x1 - x0) * 4);
+                    else memcpy(to, from, (size_t)(x1 - x0) * 4);
+                }
             }
         }
         pixman_region32_fini(&clip);
@@ -568,20 +610,22 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             if (gx1 >= gx0 && !use_src->b->argb() && srow.size() < (size_t)(gx1 - gx0 + 1)) srow.resize((size_t)(gx1 - gx0 + 1));
         }
         int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
+        bool have = true;   /* the source row (all of the source, when it is fetched at once) could be read */
         if (use_src && !direct && !gather) {
             int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
             if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
             if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
             if (merged)
                 /* Win11 StretchBlt dw==1 / dh==1 merges n-1 pixels only for positive signed sw/sh (not negative sw/sh; bitmap.c:3222-3243). */
-                fetch_merge(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, mode,
+                have = fetch_merge(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, mode,
                             stretch_blt_exc && dw == 1 && sw > 1.0, stretch_blt_exc && dh == 1 && sh > 1.0, s);
-            else if (!filtered || !fetch_filtered(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s))
-                fetch_scaled(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, true);
+            else if (!filtered || !fetch_filtered(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, &have))
+                have = fetch_scaled(*use_src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, true);
             sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
         }
         bool convert = use_src && (use_src->mono_ddb || use_src->to_mono);
         bool raw32 = direct && use_src->b->argb() && !convert;
+        bool into_row = direct && r3 == 0xCC && !convert && !use_src->to_mono;   /* converted in place */
         if (blit_row.size() < (size_t)(area.right - area.left)) blit_row.resize((size_t)(area.right - area.left));
         for (int i = 0; i < n; i++) {
             int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
@@ -594,19 +638,20 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                     int sy2 = syi + yy - oy, sx2 = sxi + x0 - ox;
                     if (raw32) S = (const uint32_t *)(use_src->b->top + (long)sy2 * use_src->b->pitch) + sx2;
                     else {
-                        bitmap_to32(use_src->b, sx2, sy2, cnt, 1, blit_row.data(), 0);
-                        S = blit_row.data();
+                        uint32_t *t = into_row ? row : blit_row.data();
+                        have = bitmap_to32(use_src->b, sx2, sy2, cnt, 1, t, 0);
+                        S = t;
                     }
                 } else if (gather) {
                     int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
                     int sy2 = (int)floor(ay + (ry + 0.5) * ah / dh);
                     uint32_t *t = blit_row.data();
-                    if (sy2 < 0 || sy2 >= use_src->b->h || gx1 < gx0) memset(t, 0, (size_t)cnt * 4);
+                    if (sy2 < 0 || sy2 >= use_src->b->h || gx1 < gx0) { memset(t, 0, (size_t)cnt * 4); have = true; }
                     else {
                         if (sy2 != last_sy) {
                             last_sy = sy2;
                             if (use_src->b->argb()) srcrow = (const uint32_t *)(use_src->b->top + (long)sy2 * use_src->b->pitch) + gx0;
-                            else { bitmap_to32(use_src->b, gx0, sy2, gx1 - gx0 + 1, 1, srow.data(), 0); srcrow = srow.data(); }
+                            else { have = bitmap_to32(use_src->b, gx0, sy2, gx1 - gx0 + 1, 1, srow.data(), 0); srcrow = srow.data(); }
                         }
                         const int *cc = cols.data() + (x0 - area.left);
                         if (use_src->mono_ddb) for (int k = 0; k < cnt; k++) t[k] = cc[k] < 0 ? 0 : (srcrow[cc[k] - gx0] & 0xFFFFFF) ? use_src->bk : use_src->text;
@@ -619,6 +664,10 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                     if (!flip_x) S = sr + (x0 - ox - sax0);
                     else { for (int k = 0; k < cnt; k++) blit_row[k] = sr[dw - 1 - (x0 + k - ox) - sax0]; S = blit_row.data(); }
                 }
+                if (!have) {   /* nothing drawn */
+                    if (overwrite && !dst_argb) bitmap_to32(db, x0, yy, cnt, 1, row, 0);
+                    continue;
+                }
                 if (convert && direct) {   /* the fetches above did the mono DDB mapping already */
                     uint32_t *t = blit_row.data();
                     if (S != t) { memcpy(t, S, (size_t)cnt * 4); S = t; }
@@ -629,7 +678,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                     for (int k = 0; k < cnt; k++) t[k] = S[k] == use_src->src_bk ? 0xFFFFFF : 0;
                     S = t;
                 }
-                if (r3 == 0xCC) { memcpy(row, S, (size_t)cnt * 4); continue; }
+                if (r3 == 0xCC) { if (S != row) memcpy(row, S, (size_t)cnt * 4); continue; }
                 if (!has_pat && !use_src) {   /* BLACKNESS, WHITENESS, DSTINVERT, ... */
                     for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, reads_dst ? row[k] : 0);
                     continue;
@@ -733,9 +782,7 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
-static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, bool *guard_fault, bool *guard_write, uintptr_t *guard_addr)
+static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
 {
     if (w <= 0 || h <= 0) return false;
     if ((int64_t)x + w > INT_MAX || (int64_t)y + h > INT_MAX ||
@@ -754,7 +801,6 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int32_t dw = __atomic_load_n(&ds.w, __ATOMIC_RELAXED);
     int32_t dh = __atomic_load_n(&ds.h, __ATOMIC_RELAXED);
     uint32_t dbmp = __atomic_load_n(&ds.bmp_handle, __ATOMIC_RELAXED);
-    uint8_t d_dib = __atomic_load_n(&ds.is_dib, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__builtin_expect(__atomic_load_n(&ds.seq, __ATOMIC_RELAXED) != dseq, 0)) return false;
 
@@ -766,7 +812,6 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int32_t sw = __atomic_load_n(&ss.w, __ATOMIC_RELAXED);
     int32_t sh = __atomic_load_n(&ss.h, __ATOMIC_RELAXED);
     uint32_t sbmp = __atomic_load_n(&ss.bmp_handle, __ATOMIC_RELAXED);
-    uint8_t s_dib = __atomic_load_n(&ss.is_dib, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__builtin_expect(__atomic_load_n(&ss.seq, __ATOMIC_RELAXED) != sseq, 0)) return false;
 
@@ -788,31 +833,6 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int64_t cnt = a1 - a0, rows = b1 - b0;
     int64_t src_x0 = sxi + (a0 - oxl), src_y0 = syi + (b0 - oyl);
     size_t row_bytes = (size_t)cnt * 4u;
-
-    /* Probe guest-exposed DIB pixel spans under tt_peek_table before memcpy so a PAGE_NOACCESS/PAGE_GUARD
-     * DIB never hits tt_host_fault_fatal under tt_nosuspend == 1. */
-    if (d_dib) {
-        int64_t abs_dp = dpitch >= 0 ? (int64_t)dpitch : -(int64_t)dpitch;
-        uint8_t *d_lo = dtop + (dpitch >= 0 ? b0 : (b0 + rows - 1)) * (int64_t)dpitch + a0 * 4;
-        size_t d_span = (size_t)(rows - 1) * (size_t)abs_dp + row_bytes;
-        NTSTATUS st = 0;
-        tt_peek_fault_vm = 0;
-        if (__builtin_expect(!tt_probe_write_range(d_lo, d_span, &st), 0)) {
-            if (st == (NTSTATUS)0x80000001u) { *guard_fault = true; *guard_write = true; *guard_addr = tt_peek_fault_addr; }
-            return false;
-        }
-    }
-    if (s_dib) {
-        int64_t abs_sp = spitch >= 0 ? (int64_t)spitch : -(int64_t)spitch;
-        const uint8_t *s_lo = stop + (spitch >= 0 ? src_y0 : (src_y0 + rows - 1)) * (int64_t)spitch + src_x0 * 4;
-        size_t s_span = (size_t)(rows - 1) * (size_t)abs_sp + row_bytes;
-        NTSTATUS st = 0;
-        tt_peek_fault_vm = 0;
-        if (__builtin_expect(!tt_probe_read_range(s_lo, s_span, &st), 0)) {
-            if (st == (NTSTATUS)0x80000001u) { *guard_fault = true; *guard_write = false; *guard_addr = tt_peek_fault_addr; }
-            return false;
-        }
-    }
 
     if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch > 0 && (size_t)dpitch == row_bytes) {
         memcpy(dtop + b0 * (int64_t)dpitch, stop + src_y0 * (int64_t)spitch, row_bytes * (size_t)rows);
@@ -851,13 +871,7 @@ static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx,
     if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
     if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
     if (__builtin_expect(((uint8_t)(rop >> 16)) == 0xCCu, 1)) {
-        bool guard_fault = false, guard_write = false;
-        uintptr_t guard_addr = 0;
-        if (bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy, &guard_fault, &guard_write, &guard_addr)) return TRUE;
-        if (__builtin_expect(guard_fault, 0)) {
-            ULONG_PTR info[2] = { guard_write ? 1u : 0u, (ULONG_PTR)guard_addr };
-            tt_RaiseException(0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */, 0, 2, info);
-        }
+        if (bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy)) return TRUE;
     }
     return bitblt_slow(hd, x, y, w, h, hs, sx, sy, rop);
 }
@@ -930,7 +944,9 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
 static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
 {
     (void)mask; (void)mx; (void)my;
-    if (!pts || !tt_mem_readable(pts, 3 * sizeof(POINT))) return FALSE;
+    POINT p[3];   /* the program's points, read once */
+    if (!pts || !tt_peek_copy(p, pts, sizeof p)) return FALSE;
+    pts = p;
     {
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(hd);
@@ -1012,8 +1028,8 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     if (can_unlock) pin.pin(db, si.b, nullptr);
     {
         gdi_unlock_scope unlock(can_unlock);
-        if (!direct) fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, blit_surf, true);
-        for (int i = 0; i < n; i++) {
+        bool have = direct || fetch_scaled(si_local, fsx, fsy, fsw, fsh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, blit_surf, true);
+        for (int i = 0; have && i < n; i++) {
             int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
             if (x0 >= x1) continue;
             int cnt = x1 - x0;
@@ -1088,8 +1104,8 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     {
         gdi_unlock_scope unlock(can_unlock);
         std::vector<uint32_t> &s = blit_surf;
-        fetch_scaled(si_local, ax + si_local.ox, ay + si_local.oy, sw, sh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, s, false);
-        for (int i = 0; i < n; i++) {
+        bool have = fetch_scaled(si_local, ax + si_local.ox, ay + si_local.oy, sw, sh, dwl, dhl, area.left - oxl, area.top - oyl, area.right - oxl, area.bottom - oyl, s, false);
+        for (int i = 0; have && i < n; i++) {
             int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
             for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
                 uint32_t S = s[(size_t)(yy - area.top) * aw + (xx - area.left)];
@@ -1138,18 +1154,17 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
     if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!vert || !nvert || !grad || !ngrad || mode > 2 || ngrad > 0x10000000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG per = mode == 2 ? 3 : 2, nidx = ngrad * per;   /* ngrad <= 2^28: no overflow */
-    if (!tt_mem_readable(grad, (size_t)nidx * sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* read once: a racing program thread must not turn a checked index into one past the vertices */
-    std::unique_ptr<ULONG[]> idx_copy(new (std::nothrow) ULONG[nidx]);
-    if (!idx_copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(idx_copy.get(), grad, (size_t)nidx * sizeof(ULONG));
-    const ULONG *idx = idx_copy.get();
+    /* both arrays are read once: a racing program thread must not turn a checked index into one past the vertices */
+    tt::guest_array<ULONG, 64> idx_copy(nidx);
+    if (!idx_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!idx_copy.read(grad, nidx)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const ULONG *idx = idx_copy.p;
     for (ULONG i = 0; i < nidx; i++) if (idx[i] >= nvert) return FALSE;
-    /* a fault in the vertices would unwind past idx_copy's free */
-    if ((size_t)nvert > SIZE_MAX / sizeof(TRIVERTEX_) || !tt_mem_readable(vert, (size_t)nvert * sizeof(TRIVERTEX_))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if ((size_t)nvert > SIZE_MAX / sizeof(TRIVERTEX_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::guest_array<TRIVERTEX_, 64> vert_copy(nvert);
+    if (!vert_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!vert_copy.read(vert, nvert)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    vert = vert_copy.p;
     if (dc->mf) {
         if (!tt_mf_gradient(dc, vert, nvert, idx, ngrad, mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;

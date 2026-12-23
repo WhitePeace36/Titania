@@ -1648,8 +1648,10 @@ static WINAPI HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph,
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
-    tt::ScopedLock l(c->lock);
-    return glyph_abcs(hdc, c, &glyph, 1, abc);
+    ABC_ got;   /* the program's memory only without the lock */
+    { tt::ScopedLock l(c->lock); hr = glyph_abcs(hdc, c, &glyph, 1, &got); }
+    if (hr == S_OK) *abc = got;
+    return hr;
 }
 /* the font's own mapping, no shaping and no special cases for control characters */
 static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, int n, DWORD flags, WORD *out)

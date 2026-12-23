@@ -13,8 +13,9 @@ static WINAPI BOOL tt_AnimatePalette(HGDIOBJ hp, UINT start, UINT n, const PALET
     if (!p || hp == stock[15]) return FALSE;
     if (start >= p->entries.size()) return FALSE;
     n = (UINT)std::min<size_t>(n, p->entries.size() - start);
-    size_t bytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof *e, &bytes) || !tt_mem_readable(e, bytes))) return FALSE;
+    tt::guest_array<PALETTEENTRY_> got(n);
+    if (!got.p || !got.read(e, n)) return FALSE;
+    e = got.p;
     for (UINT i = 0; i < n; i++) {
         uint32_t &cur = p->entries[start + i];
         if (!((cur >> 24) & 1 /* PC_RESERVED */)) continue;
@@ -68,6 +69,11 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
+    /* sweep112, gdiptr.StretchDIBits: an unreadable header is the program's access violation; bits that cannot be read are not
+     * drawn, and the result is as if they were */
+    dib_header info;
+    if (bi && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
+    if (bi) bi = info.bih();
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     if (dc && dc->mf && bi) {
@@ -86,13 +92,6 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     }
     gdi_bitmap view; dib_to_view(d, bits, &view);
     src_info si = dib_source(dc, &view);
-    if (rle_buf) si.probed = true;
-    else {
-        size_t bytes = 0;
-        uint64_t ah = d.h < 0 ? (uint64_t)-(int64_t)d.h : (uint64_t)d.h;
-        if (ah <= SIZE_MAX && tt::checked_mul((size_t)ah, (size_t)d.stride, &bytes) && tt_mem_readable(bits, bytes))
-            si.probed = true;
-    }
     /* Top-down DIBs use sy from top on 1:1 unflipped copies (SetDIBitsToDevice fast path), and
      * view.h - sy - sh when stretching or flipping (Win11 StretchDIBits parity). */
     bool same_size = (w == sw && h == sh && w > 0 && h > 0);
@@ -114,11 +113,16 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
 }
 static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const BIH *bi, UINT usage)
 {
+    /* sweep112, gdiptr.SetDIBitsToDevice: as StretchDIBits; NULL bits, a NULL header or one Windows does not take keep the last error */
+    dib_header info;
+    if (bi && !dib_fetch(bi, usage, &info)) { tt_raise_av(false, bi); return 0; }
+    if (bi) bi = info.bih();
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     dib_info d;
+    bool bad_param = false;
     if (!dc) return 0;
-    if (!bits || !dib_parse(bi, usage, dc, true, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!bits || !dib_parse(bi, usage, dc, true, &d, &bad_param)) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!lines) return 0;
     if (dc->mf) {
         if (!tt_mf_setdibits_checked(dc, x, y, w, h, sx, sy, start, lines, bits, bi, usage)) return 0;
@@ -183,7 +187,8 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
         if (end_line <= (long long)start) return 0;
         lines = (UINT)(end_line - start);
     }
-    if (lines > 0x7FFFFFFF) return 0;
+    if (lines > 0x7FFFFFFF) { tt_set_last_error(534 /* ERROR_ARITHMETIC_OVERFLOW */); return 0; }   /* sweep131, setdibits.*.top_down.* */
+    if ((uint64_t)lines * (unsigned)d.stride > UINT32_MAX) return 0;
     double top_y = (double)start + (double)lines - (double)sy - (double)h;
     if (!bottom_up && top_y >= lines) return (int)lines;   /* the source rectangle is above the lines passed */
     dib_info part = d;
@@ -191,12 +196,6 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     gdi_bitmap view; dib_to_view(part, bits, &view);
     src_info si = dib_source(dc, &view);
     if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
-    {
-        size_t bytes = 0;
-        uint64_t ah = part.h < 0 ? (uint64_t)-(int64_t)part.h : (uint64_t)part.h;
-        if (ah <= SIZE_MAX && tt::checked_mul((size_t)ah, (size_t)part.stride, &bytes) && tt_mem_readable(bits, bytes))
-            si.probed = true;
-    }
     /* SetDIBitsToDevice transforms only destination (x,y); (w,h) are device pixels without mirroring. */
     double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
     int ox = (int)rnd(dx0), oy = (int)rnd(dy0);
@@ -219,8 +218,8 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
     if ((dc->visrgn && !pixman_region32_contains_point(dc->visrgn, px, py, nullptr)) ||
         (dc->s.clip && !pixman_region32_contains_point(&dc->s.clip->r, cx, cy, nullptr)) ||
         (dc->s.meta && !pixman_region32_contains_point(&dc->s.meta->r, cx, cy, nullptr))) return 0xFFFFFFFF;
-    uint32_t v; bitmap_to32(dc->surface, px, py, 1, 1, &v, 1);
-    return gdi_colorref(v);
+    uint32_t v = 0;
+    return bitmap_to32(dc->surface, px, py, 1, 1, &v, 1) ? gdi_colorref(v) : 0xFFFFFFFF;
 }
 /* Round-trip a 32-bit pixel through a surface's pixel format (masks/bit-depth/palette) */
 static uint32_t surface_quantize_color(const gdi_bitmap *b, uint32_t px)
@@ -252,7 +251,7 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
     RECT ch = { px, py, px + 1, py + 1 };
     gdi_view v;
-    if (!gdi_begin(dc, &v, &ch, true)) return 0xFFFFFFFF;
+    if (!gdi_begin(dc, &v, &ch, dc->s.rop2 == 13)) return 0xFFFFFFFF;   /* the other modes use what is there */
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = dc->s.rop2;   /* Windows: SetPixel goes through the ROP2 */
     bool in = pixman_region32_contains_point(&clip, px, py, nullptr);
@@ -263,7 +262,7 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     /* the colour the pixel got: the nearest one the bitmap can hold (the colour itself, not the ROP2's result) */
     if (dc->surface->argb()) return gdi_colorref(p.color);
     if (p.rop2 != 13) return gdi_colorref(surface_quantize_color(dc->surface, p.color));
-    uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
+    uint32_t got = 0; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
     return gdi_colorref(got);
 }
 static WINAPI BOOL tt_SetPixelV(HDC h, int x, int y, COLORREF c) { return tt_SetPixel(h, x, y, c) != 0xFFFFFFFF; }
@@ -346,24 +345,21 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
     /* a mono DDB (the default 1x1 one too) has the black and white table (Win11) */
     if (dc->kind != 0 || !dc->surface || (!dc->surface->dib && dc->surface->bpp != 1) || dc->surface->bpp > 8) return 0;
     UINT c = start < (UINT)dc->surface->ncolors ? std::min<UINT>(n, (UINT)dc->surface->ncolors - start) : 0;
-    size_t bytes = 0;
-    if (c && (!tt::checked_mul((size_t)c, 4u, &bytes) || !tt_mem_writable(out, bytes))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    for (UINT i = 0; i < c; i++) {
-        uint32_t p = dc->surface->pal[start + i];
-        out[i * 4] = (uint8_t)p; out[i * 4 + 1] = (uint8_t)(p >> 8); out[i * 4 + 2] = (uint8_t)(p >> 16); out[i * 4 + 3] = 0;
-    }
+    uint32_t table[256];   /* 0x00RRGGBB is an RGBQUAD */
+    for (UINT i = 0; i < c; i++) table[i] = dc->surface->pal[start + i] & 0xFFFFFF;
+    if (!tt_poke_copy(out, table, (size_t)c * 4)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
 WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)
 {
-    size_t bytes = 0;
-    if (!n || !in || n > 256 || !tt::checked_mul((size_t)n, 4u, &bytes) || !tt_mem_readable(in, bytes)) return 0;
+    uint32_t table[256];   /* RGBQUADs, read once */
+    if (!n || !in || n > 256 || !tt_peek_copy(table, in, (size_t)n * 4)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
     UINT c = 0, max = 1u << dc->surface->bpp;
     dc->surface->inv_key.clear(); dc->surface->inv_idx.clear(); dc->surface->pal_id = gdi_new_pal_id();
-    for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = in[c * 4] | (uint32_t)in[c * 4 + 1] << 8 | (uint32_t)in[c * 4 + 2] << 16;
+    for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = table[c] & 0xFFFFFF;
     if ((int)(start + c) > dc->surface->ncolors) dc->surface->ncolors = (int)(start + c);
     return c;
 }
@@ -373,7 +369,8 @@ WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t
 static inline bool bounds_set(const RECT &r) { return r.left < r.right && r.top < r.bottom; }
 static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 {
-    if ((flags & 2u /* DCB_ACCUMULATE */) && r && !tt_mem_readable(r, sizeof *r)) return 0;
+    RECT add;
+    if ((flags & 2u /* DCB_ACCUMULATE */) && r && !tt_peek_copy(&add, r, sizeof add)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
     UINT old = (dc->track_bounds ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */) |
@@ -381,8 +378,8 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     if ((flags & 2u /* DCB_ACCUMULATE */) && r) {
         double x0, y0, x1, y1;
-        gdi_lp_to_dp(dc, r->left, r->top, &x0, &y0);
-        gdi_lp_to_dp(dc, r->right, r->bottom, &x1, &y1);
+        gdi_lp_to_dp(dc, add.left, add.top, &x0, &y0);
+        gdi_lp_to_dp(dc, add.right, add.bottom, &x1, &y1);
         RECT d = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
         if (bounds_set(d)) {
             if (!bounds_set(dc->bounds)) dc->bounds = d;
@@ -409,7 +406,7 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     }
     UINT ret;
     if (!bounds_set(dc->bounds)) {
-        *r = { 0, 0, 0, 0 };
+        tt_poke_struct(r, RECT{});
         ret = 1u /* DCB_RESET */;
     } else {
         RECT d = dc->bounds;
@@ -424,7 +421,7 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
         double x0, y0, x1, y1;
         gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
         gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
-        *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+        tt_poke_struct(r, RECT{ (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) });
         ret = 3u /* DCB_SET */;
     }
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
@@ -436,8 +433,11 @@ static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !dc->mf || dc->kind != 4) return TRUE;
-    if (n && (!data || !tt_mem_readable(data, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mf_comment(dc, n, data)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (n && (!data || !tt_mem_readable(data, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* before a buffer of any size */
+    tt::guest_array<BYTE, 1024> copy(n);
+    if (!copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!copy.read(data, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mf_comment(dc, n, copy.p)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
 /* ---- printing on a printer DC (the jobs: winspool.cpp) */
@@ -638,12 +638,13 @@ static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
 static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, void *out)
 {
     (void)on; (void)out;
-    if (esc == 8 && in && n >= 4 && !tt_mem_readable(in, sizeof(int))) return 0;
+    int asked = 0;
+    if (esc == 8 && in && n >= 4 && !tt_peek_copy(&asked, in, sizeof asked)) return 0;
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { if (n < 0x10000000) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->kind != 6 || !dc->print) return 0;
-    if (esc == 8 && in && n >= 4) return print_escape_supported(*(const int *)in) ? 1 : 0;   /* QUERYESCSUPPORT */
+    if (esc == 8 && in && n >= 4) return print_escape_supported(asked) ? 1 : 0;   /* QUERYESCSUPPORT */
     return 0;
 }
 static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
@@ -760,8 +761,7 @@ static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ca) return FALSE;
-    memcpy(ca, dc->color_adj, sizeof dc->color_adj);
-    return TRUE;
+    return tt_poke_copy(ca, dc->color_adj, sizeof dc->color_adj);
 }
 static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 {
@@ -782,7 +782,7 @@ static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
 /* user32 drawing that needs DC internals */
 static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
 {
-    if (!r) return FALSE;
+    RECT rc = rect_arg(r);   /* NULL is the program's access violation (sweep112) */
     typedef DWORD (WINAPI *gsc_t)(int);
     static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
     /* COLOR_3DHILIGHT 20, COLOR_3DLIGHT 22, COLOR_3DSHADOW 16, COLOR_3DDKSHADOW 21 */
@@ -790,7 +790,6 @@ static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
     bool raised_out = edge & 1, sunken_out = edge & 2, raised_in = edge & 4, sunken_in = edge & 8;
     outer_tl = raised_out ? gsc(22) : gsc(16); outer_br = raised_out ? gsc(21) : gsc(20);
     inner_tl = raised_in ? gsc(20) : gsc(21); inner_br = raised_in ? gsc(16) : gsc(22);
-    RECT rc = *r;
     auto line = [&](COLORREF c, int l, int t, int rr, int b) { HGDIOBJ br = tt_CreateSolidBrush(c); RECT x = { l, t, rr, b }; tt_FillRect(h, &x, br); tt_DeleteObject(br); };
     auto ring = [&](bool on, COLORREF tl, COLORREF bri) {
         if (!on) return;
@@ -883,13 +882,13 @@ static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT 
  * them as masks); other types as plain buttons. */
 static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
 {
-    if (!r) return FALSE;
+    RECT rc = rect_arg(r);   /* NULL is the program's access violation; an empty rectangle fails (sweep112) */
     { gdi_guard g; if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } }
     if (type < 1 || type > 5) return FALSE;
     typedef DWORD (WINAPI *gsc_t)(int);
     static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
-    RECT rc = *r;
     int w = rc.right - rc.left, hh = rc.bottom - rc.top, s = w < hh ? w : hh;
+    if (s <= 0) return FALSE;
     UINT kind = state & 0xFF;
     if (type == 2 /* DFC_MENU */) {
         HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF);
@@ -996,17 +995,17 @@ static WINAPI HGDIOBJ tt_GetSysColorBrush(int i)
 static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
 {
     if (n == 0) return TRUE;
-    NTSTATUS pst = 0;
-    if (n < 0 || n > 0x10000 || !idx || !c ||
-        !tt_probe_read_range(idx, (size_t)n * sizeof(INT), &pst) ||
-        !tt_probe_read_range(c, (size_t)n * sizeof(COLORREF), &pst)) {
+    bool ok = n > 0 && n <= 0x10000 && idx && c;
+    tt::guest_array<INT, 32> which(ok ? (size_t)n : 0);
+    tt::guest_array<COLORREF, 32> colors(ok ? (size_t)n : 0);
+    if (!ok || !which.p || !colors.p || !which.read(idx, (size_t)n) || !colors.read(c, (size_t)n)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     gdi_guard g;
-    for (int k = 0; k < n; k++) if (idx[k] >= 0 && idx[k] < 31) {
-        sys_colors[idx[k]] = c[k] & 0xFFFFFF;
-        if (gdi_brush *b = static_cast<gdi_brush *>(gdi_get(sys_brushes[idx[k]], G_BRUSH))) b->color = sys_colors[idx[k]];
+    for (int k = 0; k < n; k++) if (int i = which.p[k]; i >= 0 && i < 31) {
+        sys_colors[i] = colors.p[k] & 0xFFFFFF;
+        if (gdi_brush *b = static_cast<gdi_brush *>(gdi_get(sys_brushes[i], G_BRUSH))) b->color = sys_colors[i];
     }
     return TRUE;
 }

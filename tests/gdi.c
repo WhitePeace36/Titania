@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <setjmp.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -28,6 +29,13 @@ static int fonts_seen;
 static int CALLBACK font_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l) { (void)lf; (void)tm; (void)type; (void)l; fonts_seen++; return 1; }
 static LRESULT CALLBACK wproc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
+static jmp_buf null_rect_jb;
+static volatile LONG null_rect_armed;
+static LONG CALLBACK null_rect_veh(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !InterlockedExchange(&null_rect_armed, 0)) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(null_rect_jb, 1);
+}
 /* DrawFrameControl(DFC_BUTTON): check boxes and radio buttons in every state, as Windows 10's themed
  * glyphs. Inno Setup's task list (TNewCheckListBox, unthemed) draws its boxes this way and showed no
  * check boxes at all: DFC_BUTTON drew a plain raised button face for every kind. */
@@ -100,8 +108,14 @@ static void test_frame_control(void)
     }
     SetLastError(0xdeadbeef);
     CHECK(!LoadBitmapW(NULL, MAKEINTRESOURCEW(12345)) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
-    /* failure: no rectangle, an unknown type */
-    CHECK(!DrawFrameControl(dc, NULL, DFC_BUTTON, DFCS_BUTTONCHECK));
+    /* no rectangle: an access violation on Windows 10.0.26100 (sweep112_win26100_x64.tsv and _x86.tsv,
+     * q1440.gdiptr.DrawFrameControl.rect.null: EXC:C0000005); an unknown type fails */
+    void *veh = AddVectoredExceptionHandler(1, null_rect_veh);
+    volatile int raised = 0;
+    if (!setjmp(null_rect_jb)) { null_rect_armed = 1; DrawFrameControl(dc, NULL, DFC_BUTTON, DFCS_BUTTONCHECK); null_rect_armed = 0; }
+    else raised = 1;
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(raised);
     CHECK(!DrawFrameControl(dc, &r, 0, DFCS_BUTTONCHECK));
     DeleteDC(dc); DeleteObject(bm);
 }
@@ -261,10 +275,15 @@ static void test_metafiles(void)
     CHECK(SetMapperFlags(dc, 1) == 0 && SetMapperFlags(dc, 0) == 1);
     CHECK(SetMapperFlags((HDC)0x1234, 1) == GDI_ERROR);
     DeleteDC(dc);
-    /* DeleteDC throws a recording away */
+    /* DeleteDC does not end a recording on Windows 10.0.26100 (sweep118_win26100_x64.tsv and _x86.tsv,
+     * q1440.metafile.metafile_dc.DeleteDC: 0, last error 6): it goes on, up to CloseMetaFile */
     rec = CreateMetaFileW(NULL);
     Rectangle(rec, 0, 0, 5, 5);
-    CHECK(DeleteDC(rec));
+    SetLastError(0xdeadbeef);
+    CHECK(!DeleteDC(rec) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(Rectangle(rec, 0, 0, 5, 5));
+    HMETAFILE mf = CloseMetaFile(rec);
+    CHECK(mf && DeleteMetaFile(mf));
 }
 
 /* ---- metafiles: unusual and malformed input ---- */

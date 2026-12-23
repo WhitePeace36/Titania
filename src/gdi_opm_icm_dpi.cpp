@@ -1311,7 +1311,9 @@ static WINAPI BOOL tt_BeginGdiRendering(HGDIOBJ hbm, BOOL bDiscard, ULONG_PTR re
         gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hbm, G_BITMAP));
         if (b && b == bm_obj && b->top && b->w > 0 && b->h > 0 && b->stride > 0) {
             for (int y = 0; y < b->h; y++) {
-                memset(b->top + (long)y * b->pitch, 0, (size_t)b->stride);
+                static const uint8_t zero[4096] = {};   /* poked: a D3DKMT bitmap's memory is the program's */
+                for (size_t at = 0; at < (size_t)b->stride; at += sizeof zero)
+                    if (!tt_poke_copy(b->top + (long)y * b->pitch + at, zero, std::min(sizeof zero, (size_t)b->stride - at))) break;
             }
         }
     }

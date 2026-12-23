@@ -36,8 +36,12 @@ static void test_metafile_dc_delete(void)
         HBRUSH b = CreateSolidBrush(RGB(4, 5, 6));
         CHECK(m && p && b);
         SelectObject(m, p); SelectObject(m, b);
-        CHECK(DeleteObject(m));
-        CHECK(GetObjectType(m) == 0);
+        /* Windows 10.0.26100 (sweep118_win26100_x64.tsv and _x86.tsv, q1440.metafile.*.DeleteObject): an enhanced metafile's DC
+         * goes, a Windows metafile's DC does not and keeps its type; CloseMetaFile ends it */
+        SetLastError(0xdead);
+        CHECK(DeleteObject(m) == !kind && GetLastError() == 0xdead);
+        CHECK(GetObjectType(m) == (kind ? OBJ_METADC : 0));
+        if (kind) CHECK(DeleteMetaFile(CloseMetaFile(m)));
         CHECK(DeleteObject(p) && GetObjectType(p) == 0);   /* freed now, not doomed forever */
         CHECK(DeleteObject(b) && GetObjectType(b) == 0);
     }

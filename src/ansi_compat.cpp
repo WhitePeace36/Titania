@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/guest_probe.h"
 #include "user.h"
 #include "lnk.h"
 #include <dirent.h>
@@ -235,19 +236,23 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
     (void)br;
     if (!dc || !api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType")((HANDLE)dc)) return FALSE;
     if (fn) return fn(dc, data, n);
-    if (!data) return FALSE;
+    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* a string it cannot read is the program's access violation (sweep112, GrayStringW) */
+    auto unreadable = [data] { tt_raise_av(false, (const void *)data); return FALSE; };
     std::u16string w;
     if (wide) {
         const WCHAR *s = (const WCHAR *)data;
         size_t len = 0;
-        if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return FALSE; len = (size_t)n; }
-        else if (!tt_safe_cwcsnlen(s, 0x100000u, &len)) return FALSE;
+        if (n > 0) { if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return unreadable(); len = (size_t)n; }
+        else if (!tt_safe_wcsnlen(s, 0x100000u, &len)) return unreadable();
+        else if (len >= 0x100000u) return FALSE;
         w.assign((const char16_t *)s, len);
     } else {
         const char *s = (const char *)data;
         size_t len = 0;
-        if (n > 0) { NTSTATUS pst = 0; if (!tt_probe_read_range(s, (size_t)n, &pst)) return FALSE; len = (size_t)n; }
-        else if (!tt_safe_cstrnlen(s, 0x100000u, &len)) return FALSE;
+        if (n > 0) { if (!tt_mem_readable(s, (size_t)n)) return unreadable(); len = (size_t)n; }
+        else if (!tt_safe_strnlen(s, 1, 0x100000u, &len)) return unreadable();
+        else if (len >= 0x100000u) return FALSE;
         tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
     }
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);

@@ -201,8 +201,17 @@ static void test_dib_flood_maskblt(void)
         uint32_t *src = (uint32_t *)(mem + 4096 - 16 * 8 * 4);
         for (int i = 0; i < 16 * 8; i++) src[i] = 0x00336699u;
         int ret = SetDIBitsToDevice(dc, 0, 0, 16, 8, 0, 0, 0, 100000, src, &bi, DIB_RGB_COLORS);
-        CHECK(ret == 8, "SetDIBitsToDevice top-down should clamp to 8, got %d", ret);
-        CHECK(((uint32_t *)dst_bits)[0] == 0x00336699u, "SetDIBitsToDevice pixel mismatch");
+        /* Windows 10.0.26100: the lines asked for and nothing drawn (sweep131_win26100_x64.tsv and _x86.tsv,
+         * q1440.setdibits.SetDIBitsToDevice.wave_980.unreadable_page_behind: OK 100000 kept, no source line in rows 0 to 7) */
+        CHECK(ret == 100000, "SetDIBitsToDevice top-down should return 100000, got %d", ret);
+        int drawn = 0;
+        for (int i = 0; i < 16 * 8; i++) drawn += ((uint32_t *)dst_bits)[i] != 0;
+        CHECK(drawn == 0, "SetDIBitsToDevice with 100000 lines drew %d pixels", drawn);
+        /* with the lines the bitmap has, up to the last byte before the unreadable page */
+        ret = SetDIBitsToDevice(dc, 0, 0, 16, 8, 0, 0, 0, 8, src, &bi, DIB_RGB_COLORS);
+        CHECK(ret == 8, "SetDIBitsToDevice top-down with 8 lines, got %d", ret);
+        for (int i = 0; i < 16 * 8; i++) drawn += ((uint32_t *)dst_bits)[i] == 0x00336699u;
+        CHECK(drawn == 16 * 8, "SetDIBitsToDevice pixel mismatch, %d right", drawn);
         VirtualFree(mem, 0, MEM_RELEASE);
     }
 

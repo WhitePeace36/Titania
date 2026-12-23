@@ -60,7 +60,12 @@ static void test_gdi_win_dcs_and_getters(void)
     HDC wdc = GetDC(hw);
     CHECK(wdc != NULL, "GetDC");
     CHECK(GetObjectType(wdc) == OBJ_DC, "GetObjectType(wdc)");
-    CHECK(GetCurrentObject(wdc, OBJ_BITMAP) == NULL, "GetCurrentObject(wdc, OBJ_BITMAP) == NULL");
+    /* Windows 10.0.26100 (sweep131_win26100_x64.tsv and _x86.tsv, q1440.curobj.wave_1404.window_dc: a handle of type 7,
+     * last error kept; line 63 of this test fails there with NULL) */
+    SetLastError(0xdead);
+    HGDIOBJ wbm = GetCurrentObject(wdc, OBJ_BITMAP);
+    CHECK(wbm != NULL && GetLastError() == 0xdead, "GetCurrentObject(wdc, OBJ_BITMAP) != NULL");
+    CHECK(GetObjectType(wbm) == OBJ_BITMAP, "GetCurrentObject(wdc, OBJ_BITMAP) is a bitmap");
 
     SetWindowPos(hw, NULL, 0, 0, 320, 240, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     PatBlt(wdc, 0, 0, 10, 10, WHITENESS);

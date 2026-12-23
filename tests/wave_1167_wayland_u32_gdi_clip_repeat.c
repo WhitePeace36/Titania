@@ -384,7 +384,9 @@ static void test_gdi_bad_ptrs_no_deadlock(void)
     GLYPHMETRICS gm = { 0 };
     CHECK(GetGlyphOutlineW(hdc, 'A', GGO_METRICS, (LPGLYPHMETRICS)bad, 0, NULL, &mat) == GDI_ERROR);
     CHECK(GetGlyphOutlineW(hdc, 'A', GGO_METRICS, &gm, 0, NULL, (const MAT2 *)bad) == GDI_ERROR);
-    CHECK(!ExtTextOutW(hdc, 0, 0, 0, (const RECT *)bad, L"hi", 2, NULL));
+    /* Windows 10.0.26100: without ETO_OPAQUE or ETO_CLIPPED the rectangle is not looked at (tests-on-windows.tsv,
+     * wave_1167 line 379: this very call succeeds on x64 and x86; sweep144 misc.ExtTextOutW.rect.none.noaccess) */
+    CHECK(ExtTextOutW(hdc, 0, 0, 0, (const RECT *)bad, L"hi", 2, NULL) == TRUE);
     /* Windows 10.0.26100: an access violation in the caller (sweep112_win26100_x64.tsv and _x86.tsv,
      * q1440.gdiptr.ExtTextOutW.string.noaccess: EXC:C0000005) */
     void *veh = AddVectoredExceptionHandler(1, av_veh);
@@ -412,7 +414,10 @@ static void test_gdi_bad_ptrs_no_deadlock(void)
     }
 
     CHECK(GetBitmapBits(hbmp, 16, bad) == 0);
-    CHECK(SetBitmapBits(hbmp, 16, bad) == 0);
+    /* Windows 10.0.26100: the bytes count as set, the last error stays (sweep112_win26100_x64.tsv and _x86.tsv,
+     * q1440.gdiptr.SetBitmapBits.bits.noaccess: 512 of 512) */
+    SetLastError(0xdead);
+    CHECK(SetBitmapBits(hbmp, 16, bad) == 16 && GetLastError() == 0xdead);
 
     struct { BITMAPINFOHEADER h; RGBQUAD colors[4]; } bmi;
     memset(&bmi, 0, sizeof bmi);
@@ -424,7 +429,10 @@ static void test_gdi_bad_ptrs_no_deadlock(void)
     bmi.h.biCompression = BI_RGB;
     bmi.h.biClrUsed = 4;
     CHECK(CreateDIBSection(hdc, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)bad, NULL, 0) == NULL);
-    CHECK(SetDIBits(hdc, hbmp, 0, 4, bad, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS) == 0);
+    /* Windows 10.0.26100: the lines count as set, the last error stays (sweep112_win26100_x64.tsv and _x86.tsv,
+     * q1440.gdiptr.SetDIBits.bits.noaccess: 64 of 64 lines, last error kept) */
+    SetLastError(0xdead);
+    CHECK(SetDIBits(hdc, hbmp, 0, 4, bad, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS) == 4 && GetLastError() == 0xdead);
 
     /* SetDIBColorTable n*4 probe: only 4 bytes readable before PAGE_NOACCESS, n=4 must fail cleanly */
     void *dib_bits = NULL;
