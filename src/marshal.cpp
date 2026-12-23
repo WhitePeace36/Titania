@@ -465,6 +465,7 @@ void invoke_extconn(tt::IUnknown *identity, void *orig_vtbl, bool add, bool last
 /* ---- unified COM stub manager + in-process marshal table ---- */
 struct StubIface { GUID iid; tt::IUnknown *ptr; };
 struct InprocProxyManager;
+struct Entry;
 struct StubMgr {
     uint64_t oid = 0;
     tt::IUnknown *identity = nullptr; /* owns 1 ref until disconnected */
@@ -478,24 +479,37 @@ struct StubMgr {
     tt_io_threads pinners;            /* threads in a call of the identity: it is not released meanwhile */
     std::vector<StubIface> ifaces;    /* cached QI'd pointers owned by the stub until disconnected */
     std::vector<GUID> ps_created_iids; /* IIDs for which custom IPSFactoryBuffer::CreateStub was already called */
+    std::vector<Entry *> entries[2];  /* its entries in `table`: MSHLFLAGS_NORMAL ones (one per interface), all others */
+    std::vector<InprocProxyManager *> proxies;
     void addref_cpp() { __atomic_add_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL); }
     void release_cpp() { if (!__atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL)) delete this; }
 };
 struct Entry {
     uint64_t cookie;
-    uint64_t oid;
+    StubMgr *stub;   /* not disconnected: the entry goes first */
     GUID iid;
     DWORD flags;
     int64_t apt;
     int marshals = 1;
+    size_t at = 0;   /* place in stub->entries */
+    std::vector<Entry *> &list() const { return stub->entries[flags != MSHLFLAGS_NORMAL]; }
 };
+/* Lists whose elements know their place (*at): any one is taken out without a search. */
+template <class T> void list_add(std::vector<T *> &v, T *e, size_t T::*at) { e->*at = v.size(); v.push_back(e); }
+template <class T> void list_del(std::vector<T *> &v, T *e, size_t T::*at)
+{
+    v.back()->*at = e->*at;
+    v[e->*at] = v.back();
+    v.pop_back();
+}
 
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
-std::vector<StubMgr *> active_stubs;
+/* the stubs that are not disconnected */
+std::unordered_map<uint64_t, StubMgr *> stubs_by_oid;
+std::unordered_map<tt::IUnknown *, StubMgr *> stubs_by_id;
 std::vector<InprocProxyManager *> active_proxies;
-std::vector<Entry> table;
-std::unordered_map<uint64_t, size_t> cookie_idx;
+std::unordered_map<uint64_t, Entry> table;   /* by cookie */
 std::deque<uint64_t> disc_oids_q;
 std::unordered_set<uint64_t> disc_oids;
 uint64_t next_oid = 1;
@@ -503,52 +517,28 @@ uint64_t next_cookie = 1;
 
 static void table_push(const Entry &e)
 {
-    cookie_idx[e.cookie] = table.size();
-    table.push_back(e);
+    Entry *in = &table.emplace(e.cookie, e).first->second;
+    list_add(in->list(), in, &Entry::at);
 }
-static void table_erase_at(size_t i)
+static void table_erase(Entry *e)
 {
-    cookie_idx.erase(table[i].cookie);
-    size_t last = table.size() - 1;
-    if (i != last) {
-        table[i] = table[last];
-        cookie_idx[table[i].cookie] = i;
-    }
-    table.pop_back();
+    list_del(e->list(), e, &Entry::at);
+    table.erase(table.find(e->cookie));
 }
-static Entry *table_find(uint64_t cookie, size_t *out_idx = nullptr)
+static Entry *table_find(uint64_t cookie)
 {
-    auto it = cookie_idx.find(cookie);
-    if (it == cookie_idx.end()) return nullptr;
-    if (out_idx) *out_idx = it->second;
-    return &table[it->second];
+    auto it = table.find(cookie);
+    return it == table.end() ? nullptr : &it->second;
 }
 static StubMgr *stub_find_by_oid_locked(uint64_t oid)
 {
-    for (StubMgr *s : active_stubs) if (!s->disconnected && s->oid == oid) return s;
-    return nullptr;
+    auto it = stubs_by_oid.find(oid);
+    return it == stubs_by_oid.end() ? nullptr : it->second;
 }
 static StubMgr *stub_find_by_id_locked(tt::IUnknown *id)
 {
-    for (StubMgr *s : active_stubs) if (!s->disconnected && s->identity == id) return s;
-    return nullptr;
-}
-static void stub_remove_locked(StubMgr *sm)
-{
-    for (size_t i = 0; i < active_stubs.size(); i++) {
-        if (active_stubs[i] == sm) {
-            active_stubs[i] = active_stubs.back();
-            active_stubs.pop_back();
-            return;
-        }
-    }
-}
-static void table_erase_by_oid_locked(uint64_t oid)
-{
-    for (size_t i = 0; i < table.size();) {
-        if (table[i].oid == oid) table_erase_at(i);
-        else i++;
-    }
+    auto it = stubs_by_id.find(id);
+    return it == stubs_by_id.end() ? nullptr : it->second;
 }
 
 static GUID make_ipid(uint64_t cookie, DWORD flags, DWORD pid)
@@ -596,8 +586,9 @@ static StubTeardown stub_detach_locked(StubMgr *sm)
     sm->disconnected = true;
     sm->ext_strong_refs = 0;
     sm->weak_refs = 0;
-    stub_remove_locked(sm);
-    table_erase_by_oid_locked(sm->oid);
+    stubs_by_oid.erase(sm->oid);
+    stubs_by_id.erase(sm->identity);
+    for (auto &v : sm->entries) while (!v.empty()) table_erase(v.back());
     proxy_detach_for_stub_locked(sm);
     td.sm = sm; /* takes table's cpp_ref */
     td.identity = sm->identity;
@@ -644,7 +635,7 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
     fresh->orig_vtbl = vtbl;
     fresh->apt = apt;
     fresh->has_ec = has_ec;
-    fresh->cpp_refs = 2; /* 1 for active_stubs, 1 returned to caller */
+    fresh->cpp_refs = 2; /* 1 for stubs_by_oid, 1 returned to caller */
     StubMgr *winner = nullptr;
     {
         tt::ScopedLock l(table_lock);
@@ -653,7 +644,7 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
             winner = ex;
         } else {
             fresh->oid = next_oid++;
-            active_stubs.push_back(fresh);
+            stubs_by_oid[fresh->oid] = stubs_by_id[id] = fresh;
             winner = fresh;
         }
     }
@@ -1092,10 +1083,10 @@ public:
             } else {
                 if (add_weak) sm->weak_refs++;
                 if (flags == MSHLFLAGS_NORMAL) {
-                    for (auto &e : table) {
-                        if (e.oid == sm->oid && e.iid == iid && e.flags == MSHLFLAGS_NORMAL && e.apt == apt) {
-                            cookie = e.cookie;
-                            e.marshals++;
+                    for (Entry *e : sm->entries[0]) {
+                        if (e->iid == iid && e->apt == apt) {
+                            cookie = e->cookie;
+                            e->marshals++;
                             reused = true;
                             break;
                         }
@@ -1103,7 +1094,7 @@ public:
                 }
                 if (!reused) {
                     cookie = next_cookie++;
-                    table_push({ cookie, sm->oid, iid, flags, apt, 1 });
+                    table_push({ cookie, sm, iid, flags, apt, 1 });
                     if (strong) {
                         sm->ext_strong_refs++;
                         call_ec = sm->has_ec;
@@ -1141,10 +1132,9 @@ public:
             bool drop_strong = false;
             {
                 tt::ScopedLock l(table_lock);
-                size_t idx = 0;
-                if (Entry *e = table_find(cookie, &idx)) {
+                if (Entry *e = table_find(cookie)) {
                     if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
-                    else { table_erase_at(idx); drop_strong = strong; }
+                    else { table_erase(e); drop_strong = strong; }
                 }
             }
             if (drop_strong) stub_release_strong(sm, true);
@@ -1203,21 +1193,15 @@ public:
                     pinned = true;
                 }
             } else {
-                size_t idx = 0;
-                Entry *e = table_find(cookie, &idx);
-                if (e) {
-                    sm = stub_find_by_oid_locked(e->oid);
-                    if (sm) {
-                        sm->addref_cpp();
-                        if (normal) {
-                            if (e->marshals > 1) e->marshals--;
-                            else {
-                                table_erase_at(idx);
-                                adopted_strong = true;
-                            }
+                if (Entry *e = table_find(cookie)) {
+                    sm = e->stub;
+                    sm->addref_cpp();
+                    if (normal) {
+                        if (e->marshals > 1) e->marshals--;
+                        else {
+                            table_erase(e);
+                            adopted_strong = true;
                         }
-                    } else if (normal) {
-                        table_erase_at(idx);
                     }
                 }
             }
@@ -1297,25 +1281,22 @@ public:
         bool drop_ref = false;
         {
             tt::ScopedLock l(table_lock);
-            size_t idx = 0;
-            Entry *e = table_find(cookie, &idx);
+            Entry *e = table_find(cookie);
             if (!e) return S_OK; /* Windows: already-released or disconnected marshal data succeeds */
             entry_flags = e->flags;
-            sm = stub_find_by_oid_locked(e->oid);
-            if (sm) sm->addref_cpp();
+            sm = e->stub;
+            sm->addref_cpp();
             if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
             else {
-                table_erase_at(idx);
+                table_erase(e);
                 drop_ref = true;
             }
         }
-        if (sm) {
-            if (drop_ref) {
-                if (entry_flags & MSHLFLAGS_TABLEWEAK) stub_release_weak(sm);
-                else stub_release_strong(sm, true);
-            }
-            sm->release_cpp();
+        if (drop_ref) {
+            if (entry_flags & MSHLFLAGS_TABLEWEAK) stub_release_weak(sm);
+            else stub_release_strong(sm, true);
         }
+        sm->release_cpp();
         return S_OK;
     }
     HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
@@ -1640,6 +1621,7 @@ struct InprocProxyManager {
     DWORD authn_svc = 10 /* RPC_C_AUTHN_WINNT */, authz_svc = 0, authn_level = 2 /* CONNECT */, imp_level = 3 /* IMPERSONATE */, caps = 0;
     std::u16string princ;
     std::vector<PsBinding> ps_bindings;
+    size_t at_active = 0, at_stub = 0;   /* places in active_proxies and stub->proxies */
 
     InprocProxyManager(StubMgr *sm, long src, long dst, bool holds_strong, bool rpc_disc)
         : stub(sm), src_apt(src), dst_apt(dst), rpc_disconnected(rpc_disc), stub_strong_held(holds_strong)
@@ -1653,20 +1635,16 @@ struct InprocProxyManager {
             __atomic_store_n(&disconnected, true, __ATOMIC_RELEASE);
             stub_strong_held = false;
         }
-        active_proxies.push_back(this);
+        list_add(active_proxies, this, &InprocProxyManager::at_active);
+        if (stub) list_add(stub->proxies, this, &InprocProxyManager::at_stub);
     }
     ~InprocProxyManager()
     {
         bool drop_strong = false;
         {
             tt::ScopedLock l(table_lock);
-            for (size_t i = 0; i < active_proxies.size(); i++) {
-                if (active_proxies[i] == this) {
-                    active_proxies[i] = active_proxies.back();
-                    active_proxies.pop_back();
-                    break;
-                }
-            }
+            list_del(active_proxies, this, &InprocProxyManager::at_active);
+            if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
             drop_strong = stub_strong_held;
             stub_strong_held = false;
         }
@@ -1816,11 +1794,9 @@ struct InprocProxyManager {
 
 static void proxy_detach_for_stub_locked(StubMgr *sm)
 {
-    for (InprocProxyManager *pm : active_proxies) {
-        if (pm->stub == sm) {
-            __atomic_store_n(&pm->disconnected, true, __ATOMIC_RELEASE);
-            pm->stub_strong_held = false;
-        }
+    for (InprocProxyManager *pm : sm->proxies) {
+        __atomic_store_n(&pm->disconnected, true, __ATOMIC_RELEASE);
+        pm->stub_strong_held = false;
     }
 }
 
@@ -1911,16 +1887,19 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool adopt_strong, long src_apt, 
     return S_OK;
 }
 
-/* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601) */
+/* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601).
+ * Another apartment than the object's changes nothing (Windows 11, sweep269 discon.*) */
 void disconnect(tt::IUnknown *identity)
 {
     if (!identity) return;
+    long apt = tt_com_apartment();
     StubTeardown td;
     {
         tt::ScopedLock l(table_lock);
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
-            if (!sm) break;
+            /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
+            if (!sm || (sm->apt != apt && sm->apt != kSyntheticHostStaApt)) break;
             if (stub_has_other_pinner_locked(sm)) {
                 tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
@@ -1969,21 +1948,22 @@ void tt_marshal_revoke_apartment(long apt)
     {
         tt::ScopedLock l(table_lock);
         for (;;) {
-            StubMgr *target = nullptr;
-            for (StubMgr *sm : active_stubs) {
-                if (sm->apt == apt) { target = sm; break; }
+            std::vector<StubMgr *> targets;
+            for (auto &it : stubs_by_oid) if (it.second->apt == apt) targets.push_back(it.second);
+            if (targets.empty()) break;
+            std::sort(targets.begin(), targets.end(), [](const StubMgr *a, const StubMgr *b) { return a->oid < b->oid; });
+            for (StubMgr *target : targets) {
+                if (stub_has_other_pinner_locked(target)) {
+                    target->addref_cpp();
+                    waited_refs.push_back(target);
+                    tt_cond_wait_look(&table_cv, &table_lock);
+                    break;   /* the lock was free: the other targets may be gone */
+                }
+                int rem = target->ext_strong_refs;
+                bool hec = target->has_ec;
+                StubTeardown td = stub_detach_locked(target); /* removes target from stubs_by_oid */
+                server_tds.push_back({ std::move(td), rem, hec });
             }
-            if (!target) break;
-            if (stub_has_other_pinner_locked(target)) {
-                target->addref_cpp();
-                waited_refs.push_back(target);
-                tt_cond_wait_look(&table_cv, &table_lock);
-                continue;
-            }
-            int rem = target->ext_strong_refs;
-            bool hec = target->has_ec;
-            StubTeardown td = stub_detach_locked(target); /* removes target from active_stubs */
-            server_tds.push_back({ std::move(td), rem, hec });
         }
     }
     for (StubMgr *r : waited_refs) r->release_cpp();

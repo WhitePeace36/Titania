@@ -923,7 +923,9 @@ static DWORD WINAPI host_sta_thread(LPVOID p)
     HRESULT hr = CoMarshalInterface(a->stm, &IID_IClassFactory, (IUnknown *)&g_tcf, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
     CHECK(hr == S_OK, "CoMarshalInterface hr=0x%08lx", (unsigned long)hr);
     SetEvent(a->ready);
-    WaitForSingleObject(a->done, 15000);
+    DWORD idx;   /* an STA whose object is called has to pump: on Windows the calls below hang otherwise */
+    hr = CoWaitForMultipleHandles(0, 15000, 1, &a->done, &idx);
+    CHECK(hr == S_OK, "CoWaitForMultipleHandles hr=0x%08lx", (unsigned long)hr);
     CoUninitialize();
     return 0;
 }
@@ -983,14 +985,20 @@ static void test_ole32_proxy(void)
             /* H3: unprobed pMQIs array rejected safely */
             CHECK(IMultiQI_QueryMultipleInterfaces(mqi, 1, (MULTI_QI *)(ULONG_PTR)0x1000) == E_INVALIDARG, "IMultiQI bad pMQIs ptr");
         }
-        /* H3: re-marshaling proxy forwards real target (CoDisconnectObject disconnects it) */
+        /* H3: re-marshaling proxy forwards real target; CoDisconnectObject in another apartment than the object's changes
+         * nothing (Windows 11 10.0.26100: sweep269 discon.object_in_STA.client_in_STA.the_client_disconnects.*) */
         IStream *stm2 = NULL;
         if (CreateStreamOnHGlobal(NULL, TRUE, &stm2) == S_OK && stm2) {
             CHECK(CoMarshalInterface(stm2, &IID_IClassFactory, (IUnknown *)proxy, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK, "re-marshal proxy");
             CHECK(CoDisconnectObject((IUnknown *)&g_tcf, 0) == S_OK, "CoDisconnectObject(real target)");
             IStream_Seek(stm2, zero, STREAM_SEEK_SET, NULL);
             IClassFactory *p2 = NULL;
-            CHECK(CoUnmarshalInterface(stm2, &IID_IClassFactory, (void **)&p2) == CO_E_OBJNOTCONNECTED && !p2, "re-marshaled proxy should be disconnected");
+            hr = CoUnmarshalInterface(stm2, &IID_IClassFactory, (void **)&p2);
+            CHECK(hr == S_OK && p2 && p2 != (IClassFactory *)&g_tcf, "re-marshaled proxy: hr=0x%08lx p2=%p", (unsigned long)hr, (void *)p2);
+            if (p2) {
+                CHECK(IClassFactory_LockServer(p2, FALSE) == S_OK, "LockServer through the re-marshaled proxy");
+                IClassFactory_Release(p2);
+            }
             IStream_Release(stm2);
         }
         /* H1: lazy IUnknown -> IClassFactory QI keeps target immutable and refcounts balanced */

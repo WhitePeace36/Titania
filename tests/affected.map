@@ -10137,3 +10137,5 @@ src/user32_misc.cpp                          ^test_embedded_windows_1440\b
 src/user32_geom.cpp                          ^test_embedded_windows_1440\b
 include/xwindow.h                            ^test_embedded_windows_1440\b
 tests/test_embedded_windows_1440.c           ^test_embedded_windows_1440\b
+src/marshal.cpp                  ^test_com_proxies_1440\b
+src/avifil32.cpp                 ^test_com_proxies_1440\b
