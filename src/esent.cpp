@@ -525,7 +525,7 @@ static LONG jet_err_from_errno(int e)
 
 /* Crash-safe replace: write a unique temp file next to the database, flush it, then rename() over the old
  * file, so a crash, kill or full disk leaves either the old or the new database, never a truncated one.
- * excl=true uses RENAME_NOREPLACE (with link+unlink fallback) so !overwrite never clobbers an existing file. */
+ * excl=true uses RENAME_NOREPLACE (without it a hard link) so !overwrite never clobbers an existing file. */
 static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &data, bool excl = false)
 {
     static std::atomic<unsigned> seq{ 0 };
@@ -553,11 +553,12 @@ static LONG write_file_atomic(const std::string &path, const std::vector<BYTE> &
     if (!err) {
         if (excl) {
             if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0) {
-                if (errno == ENOSYS || errno == EOPNOTSUPP) {
-                    if (link(tmp.c_str(), path.c_str()) != 0) err = errno;
-                    else unlink(tmp.c_str());
-                } else {
-                    err = errno;
+                err = errno;
+                if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {   /* 9p, NFS, FUSE */
+                    err = 0;
+                    if (link(tmp.c_str(), path.c_str()) == 0) unlink(tmp.c_str());
+                    else if (errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP) err = errno;
+                    else if (rename(tmp.c_str(), path.c_str()) != 0) err = errno;   /* no links either; the name was free above */
                 }
             }
         } else if (rename(tmp.c_str(), path.c_str()) != 0) {
