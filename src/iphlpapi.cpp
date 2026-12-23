@@ -19,13 +19,16 @@
 #include "display.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
+#include "util/proc_table.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
 #include <linux/neighbour.h>
 #include <linux/errqueue.h>
 #include <poll.h>
@@ -87,7 +90,7 @@ int prefix_len(const sockaddr *mask)
 }
 void gateways(std::vector<ifc> &list)
 {
-    if (FILE *f = fopen("/proc/net/route", "re")) {   /* Iface Destination Gateway Flags ... (hex, network order) */
+    if (FILE *f = tt_proc_table_open("/proc/net/route", 0xC7)) {   /* Iface Destination Gateway Flags ... (hex, network order) */
         char line[512];
         if (fgets(line, sizeof line, f))
             while (fgets(line, sizeof line, f)) {
@@ -97,7 +100,7 @@ void gateways(std::vector<ifc> &list)
             }
         fclose(f);
     }
-    if (FILE *f = fopen("/proc/net/ipv6_route", "re")) {   /* dest plen src plen nexthop metric refcnt use flags iface */
+    if (FILE *f = tt_proc_table_open("/proc/net/ipv6_route", 0x23F)) {   /* dest plen src plen nexthop metric refcnt use flags iface */
         char d[33], dp[3], s[33], sp[3], nh[33], name[64]; unsigned metric, ref, use, flags;
         while (fscanf(f, "%32s %2s %32s %2s %32s %x %x %x %x %63s", d, dp, s, sp, nh, &metric, &ref, &use, &flags, name) == 10) {
             if (strcmp(dp, "00") || strspn(d, "0") != 32 || strspn(nh, "0") == 32) continue;
@@ -1598,7 +1601,7 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
     if (!mac || !len) return ERROR_INVALID_PARAMETER;
     tt_set_last_error(0);
     if ((dest & 0xFFu) == 0 && dest != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
-    FILE *f = fopen("/proc/net/arp", "re");
+    FILE *f = tt_proc_table_open("/proc/net/arp", 0x21 /* address, device */);
     if (!f) return 31;   /* ERROR_GEN_FAILURE */
     char line[256]; DWORD r = ERR_NOT_FOUND;
     unsigned char ip[4]; memcpy(ip, &dest, 4);
@@ -1617,7 +1620,7 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
     return r;
 }
 
-/* ---- connection tables: /proc/net/{tcp,tcp6,udp,udp6}, owners from /proc/<pid>/fd ---- */
+/* ---- connection tables: sock_diag, else /proc/net/{tcp,tcp6,udp,udp6}; owners from /proc/<pid>/fd ---- */
 /* GetExtendedTcpTable / GetExtendedUdpTable / GetTcpTable / GetUdpTable. Programs find their own
  * helper processes' ports this way (Battle.net's setup looks for its Update Agent's listener).
  * Addresses and ports in network byte order, states as MIB_TCP_STATE; process IDs are host PIDs,
@@ -1638,15 +1641,85 @@ void hex_addr(const char *h, bool v6, uint8_t *out)
         memcpy(out + w * 4, &v, 4);
     }
 }
-void read_proc_net(const char *file, bool v6, bool tcp, std::vector<conn> &out)
+const uint32_t TCP_ALL = ~(1u << 13);   /* TCPF_*: every state but TCP_BOUND_INACTIVE, a socket /proc/net/tcp does not list either */
+const uint32_t TCP_LISTENERS = 1u << 10;
+struct diag_row { conn c; uint64_t cookie; };   /* cookie: the kernel's number of the socket, never used again */
+enum { DIAG_NONE, DIAG_WHOLE, DIAG_PARTS };
+/* One dump of the kernel's sockets, appended to out. The kernel fills one message at a time; inside a message it cannot
+ * miss a socket, at the start of the next one it finds its place in a hash bucket by counting: a socket that shares the
+ * bucket (one port used by several) is then missing or double when another one went or came. big: the messages have 32 KB
+ * from the first one on (about 330 sockets), else it has 8 KB: a second dump has its cuts elsewhere.
+ * DIAG_WHOLE: one message, nothing can be missing; DIAG_PARTS: several; DIAG_NONE: failed (*never: it always will) */
+int diag_dump(bool tcp, bool v6, uint32_t states, bool big, std::vector<diag_row> &out, bool *never)
 {
-    FILE *f = fopen(file, "re");
-    if (!f) return;
-    char line[512];
-    if (!fgets(line, sizeof line, f)) { fclose(f); return; }
-    while (fgets(line, sizeof line, f)) {
+    const size_t BUF = 32768;
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+    if (fd < 0) return DIAG_NONE;
+    char *buf = (char *)malloc(BUF);   /* (aligned for nlmsghdr) */
+    struct { nlmsghdr h; inet_diag_req_v2 r; } req = {};
+    bool ok = buf;
+    if (ok && big) {   /* the kernel sizes its messages after the largest receive buffer it has seen: receive an acknowledgement first */
+        req.h.nlmsg_len = sizeof req.h; req.h.nlmsg_type = NLMSG_NOOP; req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+        ok = send(fd, &req, sizeof req.h, 0) == (ssize_t)sizeof req.h && recv(fd, buf, BUF, MSG_DONTWAIT) > 0;
+    }
+    req.h.nlmsg_len = sizeof req; req.h.nlmsg_type = SOCK_DIAG_BY_FAMILY; req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP; req.h.nlmsg_seq = 1;
+    req.r.sdiag_family = v6 ? AF_INET6 : AF_INET; req.r.sdiag_protocol = tcp ? IPPROTO_TCP : IPPROTO_UDP; req.r.idiag_states = states;
+    ok = ok && send(fd, &req, sizeof req, 0) == (ssize_t)sizeof req;
+    int msgs = 0; bool done = false, full = false;
+    while (ok && !done) {
+        ssize_t n = recv(fd, buf, BUF, MSG_DONTWAIT);   /* (the answer is made in send and recv themselves: nothing to wait for) */
+        if (n <= 0) { ok = false; break; }
+        size_t before = out.size();
+        full = full || (size_t)n > BUF - 1024;   /* (so full that a row may not have fitted: a cut, also when nothing follows) */
+        for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE) { done = true; break; }
+            if (h->nlmsg_type == NLMSG_ERROR) { ok = false; *never = true; break; }   /* (ENOENT: no module for this protocol; each try would run modprobe) */
+            if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY || h->nlmsg_len < NLMSG_LENGTH(sizeof(inet_diag_msg))) continue;
+            const inet_diag_msg *m = (const inet_diag_msg *)NLMSG_DATA(h);
+            diag_row r = {};
+            r.c.v6 = v6;
+            memcpy(r.c.laddr, m->id.idiag_src, v6 ? 16 : 4); memcpy(r.c.raddr, m->id.idiag_dst, v6 ? 16 : 4);
+            r.c.lport = m->id.idiag_sport; r.c.rport = m->id.idiag_dport;
+            r.c.state = tcp ? mib_state(m->idiag_state) : 0;
+            r.c.inode = m->idiag_inode;
+            memcpy(&r.cookie, m->id.idiag_cookie, 8);
+            out.push_back(r);
+        }
+        if (out.size() != before) msgs++;
+    }
+    free(buf);
+    close(fd);
+    return !ok ? DIAG_NONE : msgs > 1 || full ? DIAG_PARTS : DIAG_WHOLE;
+}
+bool read_sock_diag(bool tcp, bool v6, uint32_t states, std::vector<conn> &out)
+{
+    static bool never[2];   /* (atomic) */
+    if (__atomic_load_n(&never[tcp], __ATOMIC_RELAXED)) return false;
+    std::vector<diag_row> rows; bool no = false;
+    int r = diag_dump(tcp, v6, states, true, rows, &no);
+    if (r == DIAG_PARTS) {   /* what this dump missed at one of its cuts the other one has (a row closed meanwhile was open during the call) */
+        r = diag_dump(tcp, v6, states, false, rows, &no);
+    }
+    if (no) __atomic_store_n(&never[tcp], true, __ATOMIC_RELAXED);
+    if (r == DIAG_NONE) return false;
+    out.reserve(rows.size());
+    std::set<uint64_t> seen;
+    for (const diag_row &x : rows) if (r == DIAG_WHOLE || seen.insert(x.cookie).second) out.push_back(x.c);
+    return true;
+}
+/* Without sock_diag. (Under changes one reading in several parts misses about every tenth row.) */
+void read_proc_net(const char *file, bool v6, bool tcp, uint32_t states, std::vector<conn> &out)
+{
+    std::string text;
+    if (!tt_proc_table_text(file, 0x206 /* both addresses, inode */, text)) return;
+    size_t at = text.find('\n');   /* (the heading) */
+    while (at != std::string::npos && ++at < text.size()) {
+        const char *line = text.c_str() + at;
+        at = text.find('\n', at);
+        if (at != std::string::npos) text[at] = 0;
         char la[64], ra[64]; unsigned st; unsigned long inode;
         if (sscanf(line, "%*d: %63s %63s %x %*s %*s %*s %*d %*d %lu", la, ra, &st, &inode) != 4) continue;
+        if (tcp && !(states >> (st & 31) & 1)) continue;
         conn c = {};
         c.v6 = v6;
         char *lp = strchr(la, ':'), *rp = strchr(ra, ':');
@@ -1658,32 +1731,35 @@ void read_proc_net(const char *file, bool v6, bool tcp, std::vector<conn> &out)
         c.inode = inode;
         out.push_back(c);
     }
-    fclose(f);
 }
-/* the socket inodes pid holds, appended to out as (inode, pid) */
-void socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &out)
+/* the socket inodes pid holds, appended to out as (inode, pid); returns how many descriptors were read. (The kernel lists
+ * them by number: one that stays open is never missed, whatever the others do.) */
+size_t socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &out)
 {
     char path[64]; snprintf(path, sizeof path, "/proc/%u/fd", (unsigned)pid);
     DIR *fd = opendir(path);
-    if (!fd) return;
+    if (!fd) return 0;
+    size_t count = 0;
     while (dirent *x = readdir(fd)) {
-        char l[96], t[64];
-        snprintf(l, sizeof l, "%s/%s", path, x->d_name);
-        ssize_t n = readlink(l, t, sizeof t - 1);
+        char t[64];
+        ssize_t n = readlinkat(dirfd(fd), x->d_name, t, sizeof t - 1);
+        count++;
         if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
         t[n] = 0;
         out.push_back({ strtoul(t + 8, nullptr, 10), pid });
     }
     closedir(fd);
+    return count;
 }
 /* socket inode -> owning pid. Owners are Titania processes only (tt_proclist, as EnumProcesses/toolhelp know them;
  * this one included), their /proc/<pid>/fd read at most once a second. Bug (audit2 3.6): every /proc/<pid>/fd on the
  * host was read per call (launchers and anti-cheat poll GetExtendedTcpTable every second) and host PIDs that
  * OpenProcess does not know were reported. A socket of no Titania process makes an early refresh (review 237 L3: a
- * helper's listener opened just after a refresh had owner 0 for up to a second): only this process's fds when the
- * cache is younger than 100 ms, and never again for a socket that was ownerless at a full refresh (a host
- * program's: browsers, the native Steam client) or for TIME_WAIT rows (inode 0: no process holds them, Windows
- * reports PID 0 too). Bug: this process's fds were read on every call (6.5 ms at 1,500 fds). */
+ * helper's listener opened just after a refresh had owner 0 for up to a second), but never again for a socket that was
+ * ownerless at a full refresh (a host program's: browsers, the native Steam client) or for TIME_WAIT rows (inode 0: no
+ * process holds them, Windows reports PID 0 too). Bug: this process's fds were read on every call (6.5 ms at 1,500 fds).
+ * shortcut: with more than MANY descriptors in all processes together only this process's are read when the cache is
+ * younger than 100 ms (bug: always, a helper's new listener had owner 0), count sockets in tt_proc_page if that shows */
 void find_owners(std::vector<conn> &v)
 {
     if (v.empty()) return;
@@ -1691,6 +1767,8 @@ void find_owners(std::vector<conn> &v)
     static std::vector<std::pair<unsigned long, DWORD>> *owned;   /* lk: (inode, pid), sorted */
     static std::vector<unsigned long> *unowned;                   /* lk: ownerless at a full refresh, sorted */
     static int64_t owned_at; static bool have;                    /* lk: the last full refresh */
+    static size_t held;                                           /* lk: the descriptors it read */
+    const size_t MANY = 4096;
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
     DWORD self = (DWORD)getpid();
@@ -1699,8 +1777,8 @@ void find_owners(std::vector<conn> &v)
     auto refresh = [&](bool full) {
         if (full) {
             owned->clear(); unowned->clear();
-            socket_inodes(self, *owned);
-            for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) socket_inodes(p.pid, *owned);
+            held = socket_inodes(self, *owned);
+            for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) held += socket_inodes(p.pid, *owned);
             owned_at = now; have = true;
         } else socket_inodes(self, *owned);   /* (duplicates are harmless: lookup takes the first) */
         std::sort(owned->begin(), owned->end());
@@ -1720,7 +1798,7 @@ void find_owners(std::vector<conn> &v)
     };
     if (!have || now - owned_at >= 1000000000 || now < owned_at) { refresh(true); lookup(true); return; }
     if (!lookup(false)) return;
-    bool full = now - owned_at >= 100000000;
+    bool full = held <= MANY || now - owned_at >= 100000000;
     refresh(full);
     lookup(full);
 }
@@ -1733,13 +1811,15 @@ bool by_local(const conn &a, const conn &b)
     return r ? r < 0 : ntohs((uint16_t)a.rport) < ntohs((uint16_t)b.rport);
 }
 }
-std::vector<conn> tt_net::connections(bool tcp, bool v6, bool owners)
+static std::vector<conn> connections_in(bool tcp, bool v6, bool owners, uint32_t states)
 {
     std::vector<conn> v;
-    read_proc_net(tcp ? (v6 ? "/proc/net/tcp6" : "/proc/net/tcp") : (v6 ? "/proc/net/udp6" : "/proc/net/udp"), v6, tcp, v);
+    if (!read_sock_diag(tcp, v6, states, v))
+        read_proc_net(tcp ? (v6 ? "/proc/net/tcp6" : "/proc/net/tcp") : (v6 ? "/proc/net/udp6" : "/proc/net/udp"), v6, tcp, states, v);
     if (owners) find_owners(v);
     return v;
 }
+std::vector<conn> tt_net::connections(bool tcp, bool v6, bool owners) { return connections_in(tcp, v6, owners, TCP_ALL); }
 namespace {
 DWORD put_table(void *buf, DWORD *size, const std::vector<conn> &rows, size_t rowsz, size_t align, void (*row)(const conn &, BYTE *))
 {
@@ -1775,8 +1855,7 @@ static WINAPI DWORD tt_GetExtendedTcpTable(void *buf, DWORD *size, BOOL order, U
     bool v6 = af != AF_INET;
     if (cls < 0 || cls > 8 || (v6 && cls < 3)) return ERROR_INVALID_PARAMETER;   /* IPv6 has only the owner classes */
     int kind = cls % 3;   /* 0 listeners, 1 connections, 2 all */
-    std::vector<conn> all = connections(true, v6, cls >= 3), rows;
-    for (const conn &c : all) if (kind == 2 || (kind == 0) == (c.state == 2 /* LISTEN */)) rows.push_back(c);
+    std::vector<conn> rows = connections_in(true, v6, cls >= 3, kind == 2 ? TCP_ALL : kind ? TCP_ALL & ~TCP_LISTENERS : TCP_LISTENERS);
     if (order) std::sort(rows.begin(), rows.end(), by_local);
     bool module = cls >= 6;   /* OWNER_MODULE rows: + creation time and 16 module words */
     if (!v6) return put_table(buf, size, rows, cls < 3 ? 20 : module ? 160 : 24, module ? 8 : 4, cls < 3 ? tcp4_basic : tcp4_row);
@@ -1921,8 +2000,9 @@ static WINAPI DWORD tt_GetBestRoute(DWORD dst, DWORD src, FWDROW *row)
     return NO_ERROR_;
 }
 
-/* a netlink dump (RTM_GETROUTE / RTM_GETNEIGH), every message to fn */
-template <class F> static bool nl_dump(int type, int family, F fn)
+/* one netlink dump (RTM_GETROUTE / RTM_GETNEIGH), every message to fn; *msgs: in how many parts it came, *changed: the
+ * kernel says that the list changed meanwhile */
+template <class F> static bool nl_dump_once(int type, int family, F fn, int *msgs, bool *changed)
 {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0) return false;
@@ -1936,8 +2016,11 @@ template <class F> static bool nl_dump(int type, int family, F fn)
     std::vector<uint64_t> mem(32768 / 8); char *buf = (char *)mem.data();   /* aligned for nlmsghdr */
     while (ok && !done) {
         ssize_t n = recv(fd, buf, 32768, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = false; break; }
+        ++*msgs;
         for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_flags & NLM_F_DUMP_INTR) *changed = true;
             if (h->nlmsg_type == NLMSG_DONE) { done = true; break; }
             if (h->nlmsg_type == NLMSG_ERROR) { ok = false; break; }
             fn(h);
@@ -1945,6 +2028,29 @@ template <class F> static bool nl_dump(int type, int family, F fn)
     }
     close(fd);
     return ok;
+}
+/* The whole list, rows put into its vector by fn: again when the kernel says that it changed while it was read, and
+ * (neighbours: no such sign) when it came in more than two parts, the last of them the end, until two readings have the
+ * same rows. The rows of all readings are united: a list that never holds still misses nothing that was there all the time */
+template <class T, class K, class F> static void nl_dump(int type, int family, std::vector<T> &out, K key, F fn)
+{
+    std::set<std::string> seen, last, now;
+    std::vector<T> rows;
+    for (int i = 0; i < 6; i++) {
+        int msgs = 0; bool changed = false;
+        rows.clear();
+        bool ok = nl_dump_once(type, family, [&](nlmsghdr *h) { fn(h, rows); }, &msgs, &changed);
+        bool by_key = type == RTM_GETROUTE && family == AF_INET;   /* (the kernel finds its place by the address: nothing is missed) */
+        if (!i && (!ok || by_key || (!changed && msgs <= 2))) { out.swap(rows); return; }
+        now.clear();
+        for (const T &r : rows) {
+            std::string k = key(r);
+            if (seen.insert(k).second) out.push_back(r);
+            now.insert(std::move(k));
+        }
+        if (!ok || (!changed && (msgs <= 2 || now == last))) return;
+        last.swap(now);
+    }
 }
 template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out)
 {
@@ -1962,7 +2068,7 @@ std::vector<route_row> tt_net::list_routes(int fam)
 {
     std::vector<route_row> out;
     int alen = fam == AF_INET ? 4 : 16;
-    nl_dump(RTM_GETROUTE, fam, [&](nlmsghdr *h) {
+    nl_dump(RTM_GETROUTE, fam, out, [](const route_row &r) { return std::string((const char *)&r, sizeof r); }, [&](nlmsghdr *h, std::vector<route_row> &rows) {
         if (h->nlmsg_type != RTM_NEWROUTE) return;
         rtmsg *r = (rtmsg *)NLMSG_DATA(h);
         if (r->rtm_table != RT_TABLE_MAIN && r->rtm_table != RT_TABLE_LOCAL) return;
@@ -1980,7 +2086,7 @@ std::vector<route_row> tt_net::list_routes(int fam)
             else if (a->rta_type == RTA_OIF && dl == 4) memcpy(&rr.oif, RTA_DATA(a), 4);
             else if (a->rta_type == RTA_PRIORITY && dl == 4) memcpy(&rr.prio, RTA_DATA(a), 4);
         }
-        out.push_back(rr);
+        rows.push_back(rr);
     });
     return out;
 }
@@ -2020,12 +2126,13 @@ static WINAPI DWORD tt_GetIpForwardTable2(ULONG family, void **table)
 /* ARP / neighbour tables */
 struct NETROW { DWORD index, physlen; BYTE phys[8]; DWORD addr, type; };
 static_assert(sizeof(NETROW) == 24, "MIB_IPNETROW layout");
+static std::vector<neigh_row> kernel_neighbors(int fam, bool noarp);
 static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
 {
     if (!size) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<NETROW> rows;
-    if (FILE *f = fopen("/proc/net/arp", "re")) {
+    if (FILE *f = tt_proc_table_open("/proc/net/arp", 0x21 /* address, device */)) {
         char line[256];
         if (fgets(line, sizeof line, f))
             while (fgets(line, sizeof line, f)) {
@@ -2040,6 +2147,20 @@ static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
                 rows.push_back(r);
             }
         fclose(f);
+    }
+    /* More than a page of text: /proc counts its place from the start of the table, a neighbour that is taken out and put
+     * back in every reading can hide the same other one each time. Netlink counts inside one hash bucket only. */
+    if (rows.size() >= 50) {
+        std::set<std::pair<DWORD, DWORD>> have;
+        for (const NETROW &r : rows) have.insert({ r.index, r.addr });
+        for (const neigh_row &n : kernel_neighbors(AF_INET, false)) {
+            NETROW r = {};
+            memcpy(&r.addr, n.addr, 4); r.index = n.ifindex;
+            if (!have.insert({ r.index, r.addr }).second) continue;
+            if (n.phys_len == 6 || !n.phys_len) { r.physlen = 6; memcpy(r.phys, n.phys, 6); }
+            r.type = n.state == 6 ? 4 : n.state >= 2 ? 3 : 2;
+            rows.push_back(r);
+        }
     }
     /* Windows includes permanent IGMPv3 all-routers (224.0.0.22) multicast neighbor per IPv4 interface */
     const DWORD igmp3 = htonl(0xE0000016u);
@@ -2067,11 +2188,12 @@ static WINAPI DWORD tt_GetIpNetTable(void *buf, ULONG *size, BOOL order)
 }
 struct NETROW2 { SOCKADDR_INET_ Address; DWORD InterfaceIndex; ULONG64 InterfaceLuid; BYTE PhysicalAddress[32]; ULONG PhysicalAddressLength; int State; BYTE Flags; ULONG ReachabilityTime; };
 static_assert(sizeof(NETROW2) == 88 && alignof(NETROW2) == 8 && offsetof(NETROW2, InterfaceLuid) == 32 && offsetof(NETROW2, State) == 76 && offsetof(NETROW2, ReachabilityTime) == 84, "MIB_IPNET_ROW2 layout");
-std::vector<neigh_row> tt_net::list_neighbors(int fam)
+/* noarp: also those without address resolution (multicast) or state, which /proc/net/arp leaves out */
+static std::vector<neigh_row> kernel_neighbors(int fam, bool noarp)
 {
     std::vector<neigh_row> out;
     int alen = fam == AF_INET ? 4 : 16;
-    nl_dump(RTM_GETNEIGH, fam, [&](nlmsghdr *h) {
+    nl_dump(RTM_GETNEIGH, fam, out, [](const neigh_row &r) { return std::string((const char *)&r.ifindex, sizeof r.ifindex).append((const char *)r.addr, 16); }, [&](nlmsghdr *h, std::vector<neigh_row> &rows) {
         if (h->nlmsg_type != RTM_NEWNEIGH || h->nlmsg_len < NLMSG_LENGTH(sizeof(ndmsg))) return;
         ndmsg *nd = (ndmsg *)NLMSG_DATA(h);
         if (nd->ndm_ifindex <= 0) return;
@@ -2089,8 +2211,13 @@ std::vector<neigh_row> tt_net::list_neighbors(int fam)
         unsigned st = nd->ndm_state;   /* NlnsUnreachable 0, Incomplete 1, Probe 2, Delay 3, Stale 4, Reachable 5, Permanent 6 */
         nr.state = (st & NUD_PERMANENT) || (st & NUD_NOARP) ? 6 : (st & NUD_REACHABLE) ? 5 : (st & NUD_STALE) ? 4 : (st & NUD_DELAY) ? 3 : (st & NUD_PROBE) ? 2 : (st & NUD_INCOMPLETE) ? 1 : 0;
         nr.is_router = (nd->ndm_flags & NTF_ROUTER) != 0;
-        out.push_back(nr);
+        if (noarp || (st & ~(unsigned)NUD_NOARP)) rows.push_back(nr);
     });
+    return out;
+}
+std::vector<neigh_row> tt_net::list_neighbors(int fam)
+{
+    std::vector<neigh_row> out = kernel_neighbors(fam, true);
     if (fam == AF_INET) {
         static const uint8_t igmp3_ip[4] = { 224, 0, 0, 22 };
         static const uint8_t igmp3_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0x16 };
@@ -2196,7 +2323,7 @@ static WINAPI DWORD tt_GetAnycastIpAddressTable(ULONG family, void **table)
     if (!table || !family_arg(family)) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
     std::vector<ANYROW> rows;
-    FILE *f = family_ok(family, AF_INET6) ? fopen("/proc/net/anycast6", "re") : nullptr;   /* ifindex name address refcount */
+    FILE *f = family_ok(family, AF_INET6) ? tt_proc_table_open("/proc/net/anycast6", 7) : nullptr;   /* ifindex name address refcount */
     char line[256];
     while (f && fgets(line, sizeof line, f)) {
         unsigned idx; char name[64], hex[40];
@@ -3494,7 +3621,7 @@ static WINAPI DWORD tt_GetAnycastIpAddressEntry(ANYROW *row)
     std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
     if (!find_if(list, in.InterfaceLuid, in.InterfaceIndex, &want)) return ERR_FILE_NOT_FOUND;
     if (fam == AF_INET6) {
-        if (FILE *f = fopen("/proc/net/anycast6", "re")) {
+        if (FILE *f = tt_proc_table_open("/proc/net/anycast6", 7)) {
             char line[256];
             while (fgets(line, sizeof line, f)) {
                 unsigned idx; char name[64], hex[40];
@@ -3716,7 +3843,7 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
 {
     std::vector<MCASTROW> rows;
     if (family_ok(family, AF_INET)) {
-        if (FILE *f = fopen("/proc/net/igmp", "re")) {
+        if (FILE *f = tt_proc_table_open("/proc/net/igmp", 0)) {
             char line[256];
             unsigned cur_idx = 0;
             if (fgets(line, sizeof line, f)) {
@@ -3748,7 +3875,7 @@ static std::vector<MCASTROW> list_multicast(ULONG family, const std::vector<ifc>
         }
     }
     if (family_ok(family, AF_INET6)) {
-        if (FILE *f = fopen("/proc/net/igmp6", "re")) {
+        if (FILE *f = tt_proc_table_open("/proc/net/igmp6", 7)) {
             char line[256];
             while (fgets(line, sizeof line, f)) {
                 unsigned idx; char name[64], hex[40];

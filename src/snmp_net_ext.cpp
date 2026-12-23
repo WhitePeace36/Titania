@@ -21,6 +21,8 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/proc_table.h"
+#include "iphlpapi_shared.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -4667,7 +4669,7 @@ static std::vector<MibEntry> inetmib1_build_entries()
         freeifaddrs(ifa);
     }
 
-    if (FILE *fp = fopen("/proc/net/route", "r")) {
+    if (FILE *fp = tt_proc_table_open("/proc/net/route", 0xC7)) {
         char line[512];
         bool first = true;
         while (fgets(line, sizeof line, fp)) {
@@ -4723,24 +4725,14 @@ static std::vector<MibEntry> inetmib1_build_entries()
         out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 21, 1, 11, r.dest[0], r.dest[1], r.dest[2], r.dest[3] }, ASN_IPADDRESS_, 0, mb });
     }
     /* 1.3.6.1.2.1.7.5.1.{1,2}.<a>.<b>.<c>.<d>.<port>: udpTable */
-    if (FILE *fp = fopen("/proc/net/udp", "r")) {
-        char line[512];
-        bool first = true;
-        std::set<std::pair<uint32_t, UINT>> seen;
-        while (fgets(line, sizeof line, fp)) {
-            if (first) { first = false; continue; }
-            unsigned int sl = 0, laddr = 0, lport = 0;
-            if (sscanf(line, "%u: %x:%x", &sl, &laddr, &lport) == 3) {
-                uint32_t ip_be = (uint32_t)laddr;
-                uint8_t ab[4]; memcpy(ab, &ip_be, 4);
-                uint32_t k = ((uint32_t)ab[0] << 24) | ((uint32_t)ab[1] << 16) | ((uint32_t)ab[2] << 8) | ab[3];
-                if (!seen.insert({ k, (UINT)lport }).second) continue;
-                std::vector<BYTE> ib(ab, ab + 4);
-                out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 1, ab[0], ab[1], ab[2], ab[3], (UINT)lport }, ASN_IPADDRESS_, 0, ib });
-                out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 2, ab[0], ab[1], ab[2], ab[3], (UINT)lport }, ASN_INTEGER_, (int32_t)lport, {} });
-            }
-        }
-        fclose(fp);
+    std::set<std::pair<uint32_t, UINT>> seen;
+    for (const tt_net::conn &c : tt_net::connections(false, false, false)) {
+        const uint8_t *ab = c.laddr;
+        UINT lport = ntohs((uint16_t)c.lport);
+        uint32_t k = ((uint32_t)ab[0] << 24) | ((uint32_t)ab[1] << 16) | ((uint32_t)ab[2] << 8) | ab[3];
+        if (!seen.insert({ k, lport }).second) continue;
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 1, ab[0], ab[1], ab[2], ab[3], lport }, ASN_IPADDRESS_, 0, std::vector<BYTE>(ab, ab + 4) });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 2, ab[0], ab[1], ab[2], ab[3], lport }, ASN_INTEGER_, (int32_t)lport, {} });
     }
 
     std::sort(out.begin(), out.end(), [](const MibEntry &a, const MibEntry &b) { return a.oid < b.oid; });

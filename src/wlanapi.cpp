@@ -759,7 +759,7 @@ uint64_t mono_ms()
 }
 
 bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
-                  void (*cb)(const nlmsghdr *, const genlmsghdr *, const BYTE *, size_t, void *), void *ctx)
+                  void (*cb)(const nlmsghdr *, const genlmsghdr *, const BYTE *, size_t, void *), void *ctx, bool *changed = nullptr)
 {
     sockaddr_nl sa = {};
     sa.nl_family = AF_NETLINK;
@@ -805,6 +805,7 @@ bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
             memcpy(&hdr, buf + off, sizeof hdr);
             if (hdr.nlmsg_len < sizeof(nlmsghdr) || hdr.nlmsg_len > un - off) break;
             if (hdr.nlmsg_seq == seq) {
+                if (changed && (hdr.nlmsg_flags & NLM_F_DUMP_INTR)) *changed = true;
                 if (hdr.nlmsg_type == NLMSG_DONE) { ok = true; finished = true; break; }
                 if (hdr.nlmsg_type == NLMSG_ERROR) {
                     if (hdr.nlmsg_len >= sizeof(nlmsghdr) + sizeof(nlmsgerr)) {
@@ -1012,7 +1013,11 @@ void nl80211_query_scan(int fd, uint16_t fam, uint32_t ifindex, std::vector<nl_b
             p += step;
         }
     };
-    nl_send_recv(fd, req, off, 3, on_bss, &out);
+    for (int tries = 0; tries < 4; tries++) {   /* again when the kernel says that its list changed meanwhile (networks missing or double) */
+        bool changed = false;
+        out.clear();
+        if (!nl_send_recv(fd, req, off, 3, on_bss, &out, &changed) || !changed) break;
+    }
 }
 
 struct wlan_if_snap {
