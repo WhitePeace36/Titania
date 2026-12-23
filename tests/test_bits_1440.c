@@ -7,6 +7,8 @@
  *   cmdline      the program of SetNotifyCmdLine was never started
  *   limits       SetProxySettings, SetMinimumRetryDelay, SetNoProgressTimeout, SetMaximumDownloadTime were only given back
  *   credentials  SetCredentials took anything and used nothing
+ * and in the first version of the repair: a callback that ended its thread stopped the job for ever; a job in BG_JOB_STATE_ERROR
+ * was BG_JOB_STATE_TRANSFERRED after a Complete that failed (download)
  */
 #define COBJMACROS
 #define INITGUID
@@ -234,7 +236,7 @@ static void fails_with_(int line, IBackgroundCopyJob3 *j, HRESULT code, BG_ERROR
 }
 
 /* ---- the program's callback ---- */
-typedef struct { IBackgroundCopyCallback iface; LONG ref; HRESULT ret; int transferred, error; DWORD tid; HRESULT code; HANDLE called; BOOL complete; } Callback;
+typedef struct { IBackgroundCopyCallback iface; LONG ref; HRESULT ret; int transferred, error; DWORD tid; HRESULT code; HANDLE called; BOOL complete, end_thread; } Callback;
 static HRESULT WINAPI cb_qi(IBackgroundCopyCallback *i, REFIID iid, void **out)
 {
     if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IBackgroundCopyCallback)) { *out = NULL; return E_NOINTERFACE; }
@@ -253,6 +255,7 @@ static HRESULT WINAPI cb_transferred(IBackgroundCopyCallback *i, IBackgroundCopy
     CHECK(IBackgroundCopyJob_GetState(job, &st) == S_OK && st == BG_JOB_STATE_TRANSFERRED, "state in JobTransferred %d", st);
     if (c->complete) CHECK(IBackgroundCopyJob_Complete(job) == S_OK, "Complete in JobTransferred");
     SetEvent(c->called);
+    if (c->end_thread) ExitThread(0);
     return c->ret;
 }
 static HRESULT WINAPI cb_error(IBackgroundCopyCallback *i, IBackgroundCopyJob *job, IBackgroundCopyError *err)
@@ -275,6 +278,35 @@ static BOOL pump_until(HANDLE h, DWORD ms)
 {
     DWORD i = 0;
     return CoWaitForMultipleHandles(0, ms, 1, &h, &i) == S_OK;
+}
+
+/* a callback that ends the thread it comes on: the job still takes files and goes on */
+static DWORD WINAPI ended_callback(void *p)
+{
+    static Callback c;      /* (the ended thread keeps its reference) */
+    WCHAR second[MAX_PATH];
+    HRESULT hr;
+    (void)p;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    c = callback();
+    c.end_thread = TRUE;
+    swprintf(second, MAX_PATH, L"%ls\\second", dir);
+    IBackgroundCopyJob3 *j = file_job("/f");
+    IBackgroundCopyJob3_SetNotifyInterface(j, (IUnknown *)&c.iface);
+    IBackgroundCopyJob3_Resume(j);
+    CHECK(WaitForSingleObject(c.called, 3000) == WAIT_OBJECT_0, "JobTransferred");
+    hr = IBackgroundCopyJob3_AddFile(j, url("/f"), second);
+    CHECK(hr == S_OK, "AddFile to a finished job %#lx", hr);
+    hr = IBackgroundCopyJob3_Resume(j);
+    CHECK(hr == S_OK, "Resume of it %#lx", hr);
+    CHECK(WaitForSingleObject(c.called, 3000) == WAIT_OBJECT_0 && c.transferred == 2, "JobTransferred the second time, state %d", state_of(j));
+    hr = IBackgroundCopyJob3_Complete(j);
+    CHECK(hr == S_OK && holds(dst, data[0], SIZE) && holds(second, data[0], SIZE), "Complete %#lx", hr);
+    DeleteFileW(dst);
+    DeleteFileW(second);
+    IBackgroundCopyJob3_Release(j);
+    CoUninitialize();
+    return 0;
 }
 
 static void test_download(void)
@@ -319,6 +351,23 @@ static void test_download(void)
     CHECK(hr == BG_S_PARTIAL_COMPLETE && holds(dst, data[0], SIZE) && files_in_dir() == 1, "partial Complete %#lx, %d files", hr, files_in_dir());
     DeleteFileW(dst);
     IBackgroundCopyJob3_Release(j);
+
+    /* the target is open: Complete fails, the job stays as it was, and a later Complete works */
+    for (int bad = 0; bad < 2; bad++) {
+        BG_JOB_STATE st = bad ? BG_JOB_STATE_ERROR : BG_JOB_STATE_TRANSFERRED;
+        j = file_job("/f");
+        if (bad) IBackgroundCopyJob3_AddFile(j, url("/missing"), second);
+        IBackgroundCopyJob3_Resume(j);
+        wait_for(j, st);
+        HANDLE open = CreateFileW(dst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        hr = IBackgroundCopyJob3_Complete(j);
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) && state_of(j) == st, "Complete with an open target %#lx, state %d, not %d", hr, state_of(j), st);
+        CloseHandle(open);
+        hr = IBackgroundCopyJob3_Complete(j);
+        CHECK(hr == (bad ? BG_S_PARTIAL_COMPLETE : S_OK) && holds(dst, data[0], SIZE) && files_in_dir() == 1, "Complete again %#lx", hr);
+        DeleteFileW(dst);
+        IBackgroundCopyJob3_Release(j);
+    }
 
     /* a server error and a lost connection pass: BG_JOB_STATE_TRANSIENT_ERROR; Resume tries again at once */
     j = file_job("/broken");
@@ -404,6 +453,10 @@ static void test_download(void)
     }
     DeleteFileW(src);
     CHECK(c.ref == 1, "%ld references left", c.ref);
+
+    HANDLE mta = CreateThread(NULL, 0, ended_callback, NULL, 0, NULL);
+    CHECK(pump_until(mta, 8000), "the thread of ended_callback");
+    CloseHandle(mta);
 
     /* the program may end in the middle of a download */
     j = file_job("/slow");

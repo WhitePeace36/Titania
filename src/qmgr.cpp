@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "http.h"
 #include "orpc.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
@@ -747,9 +748,11 @@ public:
         std::shared_ptr<NotifyRef> old_notify;
         std::vector<std::shared_ptr<FileData>> files;
         void *request;
+        DWORD before;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            before = data_->state;
             data_->state = state;
             id = data_->id;
             files = data_->files;
@@ -780,7 +783,7 @@ public:
         {
             tt::ScopedLock l(data_->mu);
             if (failed != S_OK) {   /* the program may repair the cause and call Complete again */
-                data_->state = BG_JOB_STATE_TRANSFERRED_;
+                data_->state = before == BG_JOB_STATE_TRANSFERRED_ || before == BG_JOB_STATE_ERROR_ ? before : (DWORD)BG_JOB_STATE_SUSPENDED_;
                 return failed;
             }
             old_notify = std::move(data_->notify_iface);
@@ -1268,7 +1271,7 @@ struct WinHttp {
 #define WH(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__) = api<ret (WINAPI *)(__VA_ARGS__)>("winhttp", "WinHttp" #name)
     WH(void *, Open, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
     WH(BOOL, SetTimeouts, void *, int, int, int, int);
-    WH(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, void *);
+    WH(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, tt_url_components<WCHAR> *);
     WH(void *, Connect, void *, LPCWSTR, WORD, DWORD);
     WH(void *, OpenRequest, void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
     WH(BOOL, SetCredentials, void *, DWORD, DWORD, LPCWSTR, LPCWSTR, void *);
@@ -1281,11 +1284,13 @@ struct WinHttp {
 #undef WH
 };
 static const WinHttp &winhttp() { static const WinHttp w; return w; }
-struct UrlParts {   /* URL_COMPONENTS */
-    DWORD dwStructSize; LPWSTR lpszScheme; DWORD dwSchemeLength; int nScheme; LPWSTR lpszHostName; DWORD dwHostNameLength; WORD nPort;
-    LPWSTR lpszUserName; DWORD dwUserNameLength; LPWSTR lpszPassword; DWORD dwPasswordLength; LPWSTR lpszUrlPath; DWORD dwUrlPathLength;
-    LPWSTR lpszExtraInfo; DWORD dwExtraInfoLength;
-};
+static bool crack_url(const WCHAR *url, tt_url_components<WCHAR> *u)
+{
+    *u = {};
+    u->dwStructSize = sizeof *u;
+    u->dwSchemeLength = u->dwHostNameLength = u->dwUserNameLength = u->dwPasswordLength = u->dwUrlPathLength = u->dwExtraInfoLength = (DWORD)-1;
+    return winhttp().CrackUrl(url, 0, 0, u);
+}
 
 /* one turn of a job, from CONNECTING to a pause or the end */
 struct Transfer {
@@ -1384,10 +1389,8 @@ static bool answer_challenge(JobData &job, void *request, DWORD *answered)
 static TransferError http_get(Transfer &t, const std::u16string &url, const std::u16string &extra, Request &r, DWORD *status)
 {
     const WinHttp &w = winhttp();
-    UrlParts u = {};
-    u.dwStructSize = sizeof u;
-    u.dwSchemeLength = u.dwHostNameLength = u.dwUserNameLength = u.dwPasswordLength = u.dwUrlPathLength = u.dwExtraInfoLength = (DWORD)-1;
-    if (!w.CrackUrl((LPCWSTR)url.c_str(), 0, 0, &u)) return http_error(t);
+    tt_url_components<WCHAR> u;
+    if (!crack_url((LPCWSTR)url.c_str(), &u)) return http_error(t);
     std::u16string host((const char16_t *)u.lpszHostName, u.dwHostNameLength);
     std::u16string path((const char16_t *)u.lpszUrlPath, u.dwUrlPathLength);
     path.append((const char16_t *)u.lpszExtraInfo, u.dwExtraInfoLength);
@@ -1739,8 +1742,9 @@ static void run_job(const std::shared_ptr<JobData> &job)
                 job->times.ModificationTime = bits_now_ft();
                 wait_ms = std::min<uint64_t>((uint64_t)job->min_retry_delay * second_ms(), 0xFFFFFFFEu);
             }
+            if (!e.transient) job->worker = false;   /* before the callback, which may end this thread */
         }
-        if (!e.transient) { notify_end(job, run); continue; }
+        if (!e.transient) { notify_end(job, run); return; }
         api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress")(&job->run, &run, sizeof run, (DWORD)wait_ms);
         tt::ScopedLock l(job->mu);
         if (job->run == run && job->state == BG_JOB_STATE_TRANSIENT_ERROR_) job->state = BG_JOB_STATE_QUEUED_;
