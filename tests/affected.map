@@ -9762,3 +9762,8 @@ src/shobj.cpp                  ^handle_list_1440\b
 tests/handle_list_1440.c       ^handle_list_1440\b
 src/security.cpp               ^handle_list_1440\b
 src/process.cpp                ^handle_list_1440\b
+src/process_env.cpp            ^test_short_names_1440\b
+src/rtl_env.cpp                ^test_short_names_1440\b
+tests/test_short_names_1440.c  ^test_short_names_1440\b
+tests/short_names.sh           ^test_short_names_1440\b
+tests/dir_reads.c              ^test_short_names_1440\b
