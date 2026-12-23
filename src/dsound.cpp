@@ -10,7 +10,8 @@
  * resampled with 4-point Catmull-Rom interpolation from the buffer's frequency (times the 3D
  * Doppler factor) to the device rate (an exact copy when the rates match), effects applied, and
  * added into a preallocated mix buffer with per-channel gains computed from volume, pan and the
- * 3D model. The mix path takes no locks besides the device lock and never allocates.
+ * 3D model. The mix path never allocates and mixes with the device lock dropped (Device::mix_pass):
+ * a call of the program never waits for a mixing pass.
  *
  * Cursors follow Windows: the write cursor is the mix position (everything before it has been
  * handed to the device and must not be rewritten); the play cursor trails it by what the device
@@ -395,13 +396,13 @@ HRESULT Device::open(IMMDevice_ *dev)
                 d->run_app_fx(n);
                 BYTE *out = nullptr;
                 if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
-                    d->mix_locked((float *)out, n);
+                    d->mix_pass((float *)out, n);
                     d->render->ReleaseBuffer(n, 0);
                 }
             }
             if (d->npend) d->flush_events();
             pthread_mutex_unlock(&d->lock);
-            d->drop_fx_jobs();
+            d->drop_jobs();
         }
         t_mixer_dev = nullptr;
         HANDLE self_th = nullptr;
@@ -575,6 +576,7 @@ void Buffer::stop_locked(bool to_play_cursor)
     if (!playing) return;
     if (to_play_cursor) pos = (uint64_t)play_cursor_locked() << 32;
     playing = false;
+    cur_gen++;
     fire_stop(dev, notifies);
 }
 
@@ -651,30 +653,46 @@ void Device::run_app_fx(UINT32 frames)
 }
 
 /* after the lock is dropped: the last reference deletes a buffer, which takes the lock */
-void Device::drop_fx_jobs()
+void Device::drop_jobs()
 {
-    if (fx_jobs.empty()) return;
+    if (!__atomic_load_n(&fx_inflight, __ATOMIC_RELAXED)) return;   /* (only the mixer sets it) */
     for (FxJob &j : fx_jobs) j.b->iface_down();
     fx_jobs.clear();
+    for (Buffer *b = mix_jobs, *next; b; b = next) { next = b->mix_next; b->iface_down(); }
+    mix_jobs = nullptr;
     if (__builtin_expect(__atomic_exchange_n(&fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u, 0))
         tt_futex_wake(&fx_inflight, INT32_MAX);
 }
 
-/* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc */
-void Buffer::mix(float *acc, UINT32 frames)
+/* lock held: takes down in mx what mix_run needs -> is there something to mix? */
+bool Buffer::mix_begin(UINT32 frames)
 {
-    const uint64_t n = nframes();
-    if (!n) { playing = false; return; }
+    if (!nframes()) { playing = false; return false; }
+    mx.mem = data->mem;
+    if (!fxdata.empty()) {
+        if (fx_count < app_fx_want(fx_need(frames))) return false;   /* not processed yet (started or moved while the effects ran) */
+        mx.mem = fxdata.data();
+    }
+    mx.start = pos;
+    mx.step = step;
+    mx.looping = looping;
+    mx.gen = cur_gen;
+    memcpy(mx.mat, mat, sizeof mat);
+    return true;
+}
+
+/* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc. Without the lock: of what
+ * the program can change it uses only mx (the buffer is pinned, fx_inflight keeps SetFX off fx and fxdata) */
+void Buffer::mix_run(float *acc, UINT32 frames)
+{
+    const uint64_t n = nframes(), step = mx.step;
     const unsigned ch = fmt.ch, block = fmt.block, bytes = fmt.bytes;
     const SampleKind kind = fmt.kind;
-    const BYTE *mem = data->mem;
-    if (!fxdata.empty()) {
-        if (fx_count < app_fx_want(fx_need(frames))) return;   /* not processed yet (started or moved while the effects ran) */
-        mem = fxdata.data();
-    }
+    const BYTE *mem = mx.mem;
+    const bool looping = mx.looping;
     float *t = dev->tmp.data();
-    const uint64_t start = pos, endfp = n << 32;
-    uint64_t p = pos, unwrapped = pos;
+    const uint64_t endfp = n << 32;
+    uint64_t p = mx.start, unwrapped = p;
     UINT32 produced = 0;
     bool ended = false;
     auto frame_ptr = [&](int64_t j) -> const BYTE * {   /* nullptr: silence (outside a one-shot buffer) */
@@ -722,9 +740,12 @@ void Buffer::mix(float *acc, UINT32 frames)
         }
     }
     if (produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
-    for (FxSlot &s : fx) if (s.core()) s.core()->process(t, frames);
+    if (!fx.empty()) {
+        tt::ScopedLock l(dev->dsp_lock);
+        for (FxSlot &s : fx) if (s.core()) s.core()->process(t, frames);
+    }
     for (unsigned o = 0; o < dev->ch; o++) {
-        const float *row = mat[o];
+        const float *row = mx.mat[o];
         bool any = false;
         for (unsigned s = 0; s < ch; s++) any = any || row[s] != 0.0f;
         if (!any) continue;
@@ -734,54 +755,83 @@ void Buffer::mix(float *acc, UINT32 frames)
         else if (ch == 2) { float g0 = row[0], g1 = row[1]; for (UINT32 i = 0; i < frames; i++) a[(size_t)i * dch] += g0 * t[2 * i] + g1 * t[2 * i + 1]; }
         else for (UINT32 i = 0; i < frames; i++) { float v = 0; for (unsigned s = 0; s < ch; s++) v += row[s] * t[(size_t)i * ch + s]; a[(size_t)i * dch] += v; }
     }
-    /* cursor bookkeeping and notifications */
-    uint64_t adv = (unwrapped >> 32) - (start >> 32);
-    DWORD len = data->len;
-    if (ended) {
-        fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
+    mx.end = p;
+    mx.adv = (unwrapped >> 32) - (mx.start >> 32);
+    mx.ended = ended;
+}
+
+/* lock held: cursor bookkeeping and notifications of what mix_run mixed; none if the program stopped or moved the buffer
+ * meanwhile: its call counts as made after the pass */
+void Buffer::mix_end(UINT32 frames)
+{
+    if (!playing || cur_gen != mx.gen) return;
+    const uint64_t n = nframes(), start = mx.start, step = mx.step, endfp = n << 32;
+    const unsigned block = fmt.block;
+    const DWORD len = data->len;
+    uint64_t p = mx.end;
+    auto over = [&] {
         pos = 0;
-        playing = false;
+        if (looping && !mx.looping) { dev_mixed = 0; fx_count = 0; fx_gen++; }   /* Play(DSBPLAY_LOOPING) came during the pass: started again */
+        else playing = false;
         fire_stop(dev, notifies);
+    };
+    if (mx.ended) {
+        fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
+        over();
         return;
     }
     /* a one-shot buffer whose last frame is all that is left (the fixed-point step falls short of the
      * end by a fraction: 44.1 kHz into 48 kHz ends exactly on a period) ends now, so its last position
      * notifications and the end come together, as on Windows (bug: GetStatus still said playing
      * when the notification at the last frames arrived, Wine's dsound.c notify test) */
-    if (!looping && p < endfp && endfp - p < step) {
+    if (!mx.looping && p < endfp && endfp - p < step) {
         fire_range(dev, notifies, (DWORD)((start >> 32) * block), (n - (start >> 32)) * block, len);
-        pos = 0;
-        playing = false;
-        fire_stop(dev, notifies);
+        over();
         return;
     }
-    fire_range(dev, notifies, (DWORD)((start >> 32) * block), adv * block, len);
-    if (p >= endfp && looping) {
+    fire_range(dev, notifies, (DWORD)((start >> 32) * block), mx.adv * block, len);
+    if (p >= endfp && mx.looping) {
         uint32_t hi = (uint32_t)(p >> 32), nf = (uint32_t)n;
         hi = (hi - nf < nf) ? hi - nf : hi % nf;
         p = ((uint64_t)hi << 32) | (uint32_t)p;
     }
     pos = p;
-    if (!looping && pos >= endfp) {   /* consumed exactly to the end */
-        pos = 0;
-        playing = false;
-        fire_stop(dev, notifies);
+    if (!mx.looping && pos >= endfp) {   /* consumed exactly to the end */
+        over();
         return;
     }
     dev_mixed = dev_mixed + frames < dev_mixed ? 0xFFFFFFFFu : dev_mixed + frames;
 }
 
-void Device::mix_locked(float *out, UINT32 frames)
+/* One pass: under the lock each playing buffer is pinned and its state taken down (mix_begin), then they are mixed
+ * unlocked, and relocked their cursors move (bug: the lock was held throughout, 0.4 ms of each 10 ms with 32 buffers and
+ * more with effects, and every Lock, SetVolume or GetCurrentPosition of the program waited). Lock held on entry and
+ * return, and from the cursors' move until the caller has given the frames to the device. */
+void Device::mix_pass(float *out, UINT32 frames)
 {
-    float *m = mix.data();
+    float *m = mix.data(), vol[MAX_CH];
     memset(m, 0, (size_t)frames * ch * sizeof(float));
-    if (level == DSSCL_WRITEPRIMARY) { if (primary && primary->playing) primary->mix(m, frames); }
-    else for (Buffer *b : buffers) if (b->playing) b->mix(m, frames);
+    memcpy(vol, master, sizeof vol);
+    Buffer **tail = &mix_jobs;
+    if (level == DSSCL_WRITEPRIMARY) {   /* a single buffer whose format may change: under the lock */
+        if (primary && primary->playing && primary->mix_begin(frames)) { primary->mix_run(m, frames); primary->mix_end(frames); }
+    } else for (Buffer *b : buffers) {
+        if (!b->playing || !b->mix_begin(frames) || !b->iface_try_up()) continue;
+        b->mix_next = nullptr;
+        *tail = b;
+        tail = &b->mix_next;
+    }
+    uint32_t idle = 0;   /* (1 or 2 already when run_app_fx had something to do: SetFX's mark must stay) */
+    if (mix_jobs) __atomic_compare_exchange_n(&fx_inflight, &idle, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&lock);
+    for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_run(m, frames);
     for (UINT32 i = 0; i < frames; i++)
         for (unsigned c = 0; c < ch; c++) {
-            float s = m[(size_t)i * ch + c] * master[c];
+            float s = m[(size_t)i * ch + c] * vol[c];
             out[(size_t)i * ch + c] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
         }
+    pthread_mutex_lock(&lock);
+    for (Buffer *b = mix_jobs; b; b = b->mix_next) b->mix_end(frames);
     mixed += frames;
 }
 
@@ -1034,6 +1084,7 @@ HRESULT WINAPI Buffer::SetCurrentPosition(DWORD p)
     tt::ScopedLock l(dev->lock);
     if (p >= data->len) return DSERR_INVALIDPARAM;
     pos = (uint64_t)(p / fmt.block) << 32;
+    cur_gen++;
     dev_mixed = 0;
     return DS_OK_;
 }
@@ -1180,13 +1231,16 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         for (FxSlot &s : slots) {
             if (!s.core()) continue;
             if (!s.core()->pin) { dev->addref(); s.core()->pin = dev; }   /* the device outlives every lock read of the core */
-            s.core()->set_lock(&dev->lock);
+            s.core()->set_lock(&dev->dsp_lock);
         }
         old.swap(fx);
         fx.swap(slots);
         fxdata.swap(copy);
         fx_count = 0;
-        for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
+        {   /* a parameter change in progress on another thread ends first */
+            tt::ScopedLock dl(dev->dsp_lock);
+            for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
+        }
         size_t k = 0;   /* a job per buffer with application effects */
         for (Buffer *b : dev->buffers) k += !b->fxdata.empty();
         if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);

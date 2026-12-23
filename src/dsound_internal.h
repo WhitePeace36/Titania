@@ -327,7 +327,7 @@ struct DmoState;
 struct Device;
 void fx_unpin(Device *d);
 struct FxCore {
-    /* the device lock while attached to a buffer (parameter changes take it). Read with dev_lock(): another thread
+    /* the device's dsp_lock while attached to a buffer (parameter changes take it). Read with dev_lock(): another thread
      * clears it when the buffer goes, and the device stays as long as this core (pin), so a lock read just before
      * that is still a live mutex (bug: the device could be freed between the read and the lock) */
     pthread_mutex_t *lock = nullptr;
@@ -436,16 +436,18 @@ struct Device {
     unsigned npend = 0;
     UINT64 mixed = 0;                /* device frames mixed */
     std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
-    uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs and their buffers' fx/fxdata unlocked; 2: and SetFX waits for it */
+    uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs, mix_jobs and their buffers' fx/fxdata unlocked; 2: and SetFX waits for it */
+    Buffer *mix_jobs = nullptr;      /* the buffers of the pass (Buffer::mix_next), pinned until drop_jobs: the mixer's */
+    pthread_mutex_t dsp_lock = PTHREAD_MUTEX_INITIALIZER;   /* the state and parameters of the standard effects (FxCore::lock); after lock */
 
     Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
     HRESULT open(IMMDevice_ *dev);
     void shutdown();
-    void mix_locked(float *out, UINT32 frames);
+    void mix_pass(float *out, UINT32 frames);   /* lock held; dropped while it mixes */
     void run_app_fx(UINT32 frames);   /* lock held; dropped while the DMOs run */
-    void drop_fx_jobs();              /* unlocked */
+    void drop_jobs();                 /* unlocked: the pass is over */
     void queue_event(HANDLE h)
     {
         if (!h) return;
@@ -600,6 +602,9 @@ public:
     uint64_t pos = 0, step = ONE;   /* mix position and per-device-frame advance, 32.32 source frames */
     UINT32 dev_mixed = 0;           /* device frames mixed since Play/SetCurrentPosition (caps the play cursor's lag) */
     float mat[MAX_CH][MAX_CH];      /* [device channel][source channel] */
+    uint32_t cur_gen = 0;           /* bumped when the program stops or moves the buffer: a pass under way leaves its cursor alone */
+    Buffer *mix_next = nullptr;     /* Device::mix_jobs */
+    struct { const BYTE *mem; uint64_t start, step, end, adv; float mat[MAX_CH][MAX_CH]; uint32_t gen; bool looping, ended; } mx;   /* the pass: mix_begin to mix_end */
     float doppler = 1.0f;
     DS3DBUFFER cur3d = default_3d, pend3d = default_3d;
     bool dirty3d = false;
@@ -619,8 +624,8 @@ public:
     Buffer(Device *d, bool prim) : dev(d), primary(prim) { d->addref(); memset(mat, 0, sizeof mat); }
     ~Buffer()
     {
-        if (!fx.empty()) {   /* under the device lock: a parameter change in progress on another thread ends first */
-            tt::ScopedLock l(dev->lock);
+        if (!fx.empty()) {   /* under the effects' lock: a parameter change in progress on another thread ends first */
+            tt::ScopedLock l(dev->dsp_lock);
             for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
         }
         fx.clear();
@@ -649,7 +654,9 @@ public:
     void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
     DWORD play_cursor_locked();
     void stop_locked(bool to_play_cursor);
-    void mix(float *acc, UINT32 frames);
+    bool mix_begin(UINT32 frames);                /* device lock held */
+    void mix_run(float *acc, UINT32 frames);
+    void mix_end(UINT32 frames);                  /* device lock held */
     HRESULT alloc_primary(const Fmt &nf)   /* the primary buffer's memory: 100 ms of its format, silent */
     {
         /* its size stays what it was first, whatever SetFormat sets later (Windows; Wine's ds3d.c) */
