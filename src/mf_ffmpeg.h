@@ -11,6 +11,7 @@
 #ifdef TT_HAVE_FFMPEG
 #include "ffmpeg_libs.h"
 #include "util/overread.h"
+#include "util/av_palette.h"
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -29,7 +30,7 @@ extern "C" {
     X(avf, av_seek_frame) X(avf, avformat_alloc_context) X(avf, avio_alloc_context) X(avf, avio_context_free) \
     X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_parameters_to_context) X(avc, avcodec_open2) \
     X(avc, avcodec_send_packet) X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) \
-    X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) \
+    X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) X(avc, av_packet_new_side_data) \
     X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_frame_ref) X(avu, av_malloc) X(avu, av_free) \
     X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \

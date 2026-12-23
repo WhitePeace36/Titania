@@ -1007,6 +1007,15 @@ static LRESULT av_vfw_driver_proc(AvVfwKind kind, DWORD_PTR id, HANDLE, UINT msg
         refs.hold(pkt, [](void *p) { AVPacket *k = (AVPacket *)p; av.av_packet_free(&k); });
         if (av.av_new_packet(pkt, (int)in.biSizeImage) < 0) return ICERR_MEMORY_;
         memcpy(pkt->data, icd.lpInput, in.biSizeImage);
+        if (in.biBitCount && in.biBitCount <= 8) {
+            DWORD colors[256];
+            const DWORD all = 1u << in.biBitCount, n = in.biClrUsed && in.biClrUsed < all ? in.biClrUsed : all;
+            const uint8_t *table = (const uint8_t *)icd.lpbiInput + in.biSize;
+            if (tt_mem_readable(table, n * 4u)) {
+                memcpy(colors, table, n * 4u);
+                if (!tt_av_packet_palette(av, pkt, colors, n)) return ICERR_MEMORY_;
+            }
+        }
         uint8_t *pic = (uint8_t *)calloc(1, dst_bytes + TT_OVERREAD);   /* (the scaler can write whole vectors) */
         if (!pic) return ICERR_MEMORY_;
         refs.hold(pic, free);

@@ -19,6 +19,7 @@
 #include "com.h"
 #include "ffmpeg_libs.h"
 #ifdef TT_HAVE_FFMPEG
+#include "util/av_palette.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -4258,6 +4259,7 @@ struct AviAvFns {
     decltype(&::av_packet_alloc) av_packet_alloc;
     decltype(&::av_packet_free) av_packet_free;
     decltype(&::av_packet_unref) av_packet_unref;
+    decltype(&::av_packet_new_side_data) av_packet_new_side_data;
     decltype(&::av_frame_alloc) av_frame_alloc;
     decltype(&::av_frame_free) av_frame_free;
     decltype(&::av_frame_unref) av_frame_unref;
@@ -4288,6 +4290,7 @@ static void init_avi_av()
     LSYM(TT_AVC, av_packet_alloc);
     LSYM(TT_AVC, av_packet_free);
     LSYM(TT_AVC, av_packet_unref);
+    LSYM(TT_AVC, av_packet_new_side_data);
     LSYM(TT_AVU, av_frame_alloc);
     LSYM(TT_AVU, av_frame_free);
     LSYM(TT_AVU, av_frame_unref);
@@ -4301,7 +4304,7 @@ static void init_avi_av()
     g_avi_av.loaded = g_avi_av.avcodec_find_decoder && g_avi_av.avcodec_alloc_context3 &&
         g_avi_av.avcodec_open2 && g_avi_av.avcodec_send_packet && g_avi_av.avcodec_receive_frame &&
         g_avi_av.avcodec_flush_buffers && g_avi_av.avcodec_free_context &&
-        g_avi_av.av_packet_alloc && g_avi_av.av_packet_free && g_avi_av.av_packet_unref &&
+        g_avi_av.av_packet_alloc && g_avi_av.av_packet_free && g_avi_av.av_packet_unref && g_avi_av.av_packet_new_side_data &&
         g_avi_av.av_frame_alloc && g_avi_av.av_frame_free && g_avi_av.av_frame_unref &&
         g_avi_av.av_frame_move_ref &&
         g_avi_av.sws_getContext && g_avi_av.sws_scale && g_avi_av.sws_freeContext;
@@ -4518,6 +4521,7 @@ bool AviGetFrameImpl::decode_ffmpeg_packets_locked(LONG feed_from, LONG target_p
         av_pkt_->size = (int)payload_sz;
         av_pkt_->pts = cur;
         av_pkt_->dts = cur;
+        if (!palette_.empty()) tt_av_packet_palette(g_avi_av, av_pkt_, palette_.data(), palette_.size());
 
         int sr = g_avi_av.avcodec_send_packet(av_ctx_, av_pkt_);
         av_pkt_->data = nullptr;
