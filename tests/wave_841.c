@@ -382,6 +382,8 @@ static void test_iphlpapi(void)
     MIB_TCPROW_OWNER_MODULE tr = {0}; DWORD msz = 512; BYTE mbuf[512];
     tr.dwOwningPid = 0;
     CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_NOT_FOUND);
+    tr.dwOwningPid = 0xffff;   /* recorded on Win11 26100: Wine iphlpapi.c:2342-2344 */
+    CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_INVALID_PARAMETER);
     tr.dwOwningPid = 99999999;
     CHECK(GetOwnerModuleFromTcpEntry(&tr, TCPIP_OWNER_MODULE_INFO_BASIC, mbuf, &msz) == ERROR_NOT_FOUND);
     tr.dwOwningPid = GetCurrentProcessId(); msz = sizeof mbuf;
