@@ -424,6 +424,7 @@ struct Registry {
         uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
         int lock_err = 0;                /* errno: hive_lock went on without the lock, so nothing may be written */
+        uint64_t stuck_gen = 0;          /* gen[] when the wait that timed out began */
         bool flock_works = false;        /* the file system has flock: it has been taken, or found held */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
@@ -1369,8 +1370,12 @@ void hive_lock(int hive, bool exclusive)
                 h.flock_busy = true;
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
-                /* once timed out, the next calls do not wait as long again */
-                err = flock_until(h, fd, op, h.lock_err != ETIMEDOUT ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
+                /* once timed out, the next calls do not wait as long again, until somebody has written: then the lock is not stuck any
+                 * more (bug: a read at the moment of another program's write missed the newest changes) */
+                const uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
+                const bool stuck = h.lock_err == ETIMEDOUT && g == h.stuck_gen;
+                h.stuck_gen = g;
+                err = flock_until(h, fd, op, !stuck ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;

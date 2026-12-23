@@ -11,7 +11,8 @@
  *   churn | firewall       the second process; a process that loads the firewall rules
  *   unsaved-make | unsaved | unsaved-check   trees for a prefix that is then read-only; what deletes them there; what is left
  *   unread                 with a system.reg that cannot be read
- *   heldlock DIR           another program keeps the lock of HKLM for a while (files in DIR say when)
+ *   heldlock DIR [new]     another program keeps the lock of HKLM for a while (files in DIR say when); new: then a third one makes a
+ *                          change (newvalue), and a fourth has the lock for a moment when it is read
  *   unread-user            with a user.reg that cannot be read
  *   oddlink                user.reg has a link, HKCU\Software\W1440\msi\odd, that cannot be made again
  *   envstorm DIR | envcheck   HKCU\Environment, read when a program is started from Linux (run_tests.sh) */
@@ -255,6 +256,9 @@ static DWORD lend_token(DWORD to, DWORD id, DWORD modified)
     return fails ? 0 : (DWORD)(ULONG_PTR)h;
 }
 
+static void put_link(HKEY root, const WCHAR *path, const WCHAR *to);
+static BOOL drop_link(HKEY root, const WCHAR *path);
+static WCHAR *user_sid(void);
 static void zonemap(void)
 {
 #define IE L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
@@ -329,7 +333,14 @@ static void zonemap(void)
     CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK); RELOAD();
     CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2 && ZONE(url[0]) == 2);
     become(IDENTIFICATION); CHECK(ZONE(url[0]) == ~0u && ZONE(url[0]) == ~0u);
-    RevertToSelf(); CHECK(ImpersonateSelf(SecurityAnonymous)); CHECK(ZONE(url[0]) == ~0u); RevertToSelf();   /* (a refusal of its own: 1347) */
+    RevertToSelf(); CHECK(ImpersonateSelf(SecurityAnonymous)); CHECK(ZONE(url[0]) == ~0u); RevertToSelf();   /* (1347; no row, inferred from identification_level: question 273) */
+    /* ... and a key that cannot be opened for another reason is not one that may be read: Zones leads in a circle (error 87;
+     * no row, inferred: a security check fails closed; question 294) */
+    HKEY ie = make(CU, IE); WCHAR *sid = user_sid(); LONG (WINAPI *rename)(HKEY, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(GetModuleHandleW(L"advapi32"), "RegRenameKey");
+    CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(!rename(ie, L"Zones", L"Zones1440")); swprintf(b, 300, L"\\Registry\\User\\%ls\\" IE L"\\Zones", sid); put_link(CU, IE L"\\Zones", b); LocalFree(sid);
+    HKEY loop; LONG why = RegOpenKeyExW(ie, L"Zones", 0, KEY_READ, &loop); CHECK(why && why != ERROR_FILE_NOT_FOUND && why != ERROR_ACCESS_DENIED);
+    CHECK(ZONE(url[0]) == ~0u && ZONE(url[1]) == 3);
+    CHECK(drop_link(CU, IE L"\\Zones")); CHECK(!rename(ie, L"Zones1440", L"Zones")); RegCloseKey(ie); CHECK(ZONE(url[0]) == 2);
     CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2);
     deny(&d, IE L"\\ZoneMap"); CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3); allow(&d); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
     /* ... and the same token made Low (q1440.zone.MapUrlToZone.low_integrity), which is another ModifiedId */
@@ -1168,18 +1179,22 @@ static void read_machine(void)
     HKEY k; CHECK(RegOpenKeyExW(LM, L"Software\\Microsoft\\EnterpriseCertificates", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
     CHECK(CertEnumSystemStore(CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE, NULL, NULL, store_cb));
 }
-static int held_lock(const char *dir)
-{
-    char f[4][300]; HKEY k;
-    for (int i = 0; i < 4; i++) snprintf(f[i], 300, "%s\\%s", dir, (const char *const[]){ "ask", "held", "free", "freed" }[i]);
 #define TELL(i) CloseHandle(CreateFileA(f[i], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL))
+static char f[5][300];
+static DWORD WINAPI let_go(void *arg) { (void)arg; Sleep(100); TELL(4); return 0; }
+static int held_lock(const char *dir, BOOL new)
+{
+    HKEY k;
+    for (int i = 0; i < 5; i++) snprintf(f[i], 300, "%s\\%s", dir, (const char *const[]){ "ask", "held", "free", "freed", "go" }[i]);
 #define HEARD(i) ({ int t = 0; while (GetFileAttributesA(f[i]) == INVALID_FILE_ATTRIBUTES && t++ < 1000) Sleep(10); t < 1000; })
     CoInitialize(NULL);
     read_machine(); CHECK(!fails);
     TELL(0); CHECK(HEARD(1));
     CHECK(RegCreateKeyExW(LM, L"Software\\W1440held", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS);
     TELL(2); CHECK(HEARD(3));
-    read_machine();
+    HANDLE t = CreateThread(NULL, 0, let_go, NULL, 0, NULL);
+    if (new) CHECK(is_value(LM, L"Software\\W1440held", L"v", L"new", 4));   /* (bug: after the time-out no read waited for the lock any more) */
+    read_machine(); WaitForSingleObject(t, INFINITE); CloseHandle(t);
     if (!fails) puts("HELD LOCK OK");
     return fails != 0;
 }
@@ -1592,7 +1607,8 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "firewall")) return firewall_process();
     if (argc > 1 && !strncmp(argv[1], "unsaved", 7)) return unsaved(argv[1]);
     if (argc > 1 && !strcmp(argv[1], "unread")) return unread();
-    if (argc > 2 && !strcmp(argv[1], "heldlock")) return held_lock(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "heldlock")) return held_lock(argv[2], argc > 3);
+    if (argc > 1 && !strcmp(argv[1], "newvalue")) return RegSetKeyValueW(LM, L"Software\\W1440held", L"v", REG_SZ, L"new", 8);
     if (argc > 1 && !strcmp(argv[1], "unread-user")) return unread_user();
     if (argc > 1 && !strcmp(argv[1], "oddlink")) return odd_link();
     if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
