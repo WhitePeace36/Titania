@@ -31,12 +31,6 @@ template <class C> TT_SCAN_INLINE size_t scan_cmp(const C *a, const C *b, size_t
     return tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_andnot_si128(tt_scan_eq<C>(u, _mm_setzero_si128()), tt_scan_eq<C>(u, v)); });
 }
 static inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
-TT_SCAN_INLINE size_t scan_icmp(const WCHAR *a, const WCHAR *b, size_t n)
-{
-    if (n && (ascii_lower(rd_ch(a)) != ascii_lower(rd_ch(b)) || !rd_ch(a))) return 0;
-    return tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN {
-        return _mm_andnot_si128(_mm_cmpeq_epi16(u, _mm_setzero_si128()), _mm_cmpeq_epi16(tt_scan_lower<WCHAR>(u), tt_scan_lower<WCHAR>(v))); });
-}
 static CDECL TT_SCAN_FN size_t tt_strlen(const char *s) { return scan_len((const uint8_t *)s, SIZE_MAX); }
 static CDECL TT_SCAN_FN size_t tt_strnlen(const char *s, size_t n) { return scan_len((const uint8_t *)s, n); }
 /* _stricmp/_strnicmp: every byte through the locale's tolower, as the CRT's _stricmp_l. In the "C" and UTF-8 locales
@@ -913,17 +907,36 @@ static CDECL TT_SCAN_FN int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
     return (x > y) - (x < y);
 }
 /* _wcsicmp/_wcsnicmp: the "C" locale's case rule, A-Z */
-CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+TT_SCAN_INLINE int wcsnicmp_lower(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    size_t i = scan_icmp(a, b, SIZE_MAX);
-    return (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i));
+    size_t i = tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN {
+        return _mm_andnot_si128(_mm_cmpeq_epi16(u, _mm_setzero_si128()), _mm_cmpeq_epi16(tt_scan_lower<WCHAR>(u), tt_scan_lower<WCHAR>(v))); });
+    return i < n ? (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i)) : 0;
 }
+#ifdef __x86_64__
+/* it needs more vector registers than a function may use here without saving them: equal text and a real difference go without */
+static CDECL TT_SCAN_FN __attribute__((noinline)) int wcsnicmp_fold(const WCHAR *a, const WCHAR *b, size_t n) { return wcsnicmp_lower(a, b, n); }
+TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    size_t i = scan_cmp(a, b, n);
+    if (i == n) return 0;
+    WCHAR x = ascii_lower(rd16(a + i)), y = ascii_lower(rd16(b + i));
+    return x == y && x ? wcsnicmp_fold(a + i, b + i, n - i) : (int)x - (int)y;
+}
+#else
+TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    if (!n) return 0;
+    WCHAR x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b));   /* mostly the first character decides */
+    return x == y && x ? wcsnicmp_lower(a, b, n) : (int)x - (int)y;
+}
+#endif
+CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return wcsnicmp_any(a, b, SIZE_MAX); }
 CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     if (!n) return 0;
     if (__builtin_expect(!a || !b, 0)) return stricmp_null();
-    size_t i = scan_icmp(a, b, n);
-    return i < n ? (int)ascii_lower(rd16(a + i)) - (int)ascii_lower(rd16(b + i)) : 0;
+    return wcsnicmp_any(a, b, n);
 }
 static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; for (;; d++, s++) { WCHAR c = rd16(s); wr16(d, c); if (!c) break; } return r; }
 static CDECL WCHAR *tt_wcsncpy(WCHAR *d, const WCHAR *s, size_t n) { size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(d + i, c); } for (; i < n; i++) wr16(d + i, 0); return d; }

@@ -1244,9 +1244,10 @@ static double math_check2(const char *name, double x, double y, double r, int sa
 #define M2F(n) M2F_AS(tt_m_##n, n)
 /* Functions that cannot fail for the arguments `ok` lets through: the CPU's instruction, no call of the host's libm (that
  * costs the saved XMM6-15), no errno. NaN, a negative square root and CPUs without SSE4.1 take the way above, so the
- * results, errno, _matherr and the status flags are the same on both. */
+ * results, errno, _matherr and the status flags are the same on both. Not gnu::cold: optimized for size, floor, ceil and
+ * trunc there become calls of the libm's, which lose "inexact" and make a signalling NaN quiet. */
 static const bool crt_sse41 = __builtin_cpu_supports("sse4.1");
-#define SLOW [[gnu::noinline, gnu::cold]]
+#define SLOW [[gnu::noinline]]
 #define TT_LEAF __attribute__((no_stack_protector))
 #define FAST1(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
     static CDECL TT_LEAF T tt_m_##n(T x) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x); }
@@ -1258,9 +1259,11 @@ template <int mode> static inline __attribute__((always_inline)) float sse_round
 static inline __attribute__((always_inline)) double sse_sqrt(double x) { double r; __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x)); return r; }
 static inline __attribute__((always_inline)) float sse_sqrt(float x) { float r; __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x)); return r; }
 /* floor, ceil and trunc set "inexact" when they change the value, round and nearbyint do not: as before, not recorded on
- * Windows. Halves away from zero; x - trunc(x) is exact, and so is the step by one below 2^52 (2^23) */
+ * Windows. Halves away from zero; x - trunc(x) is exact, and so is the step by one below 2^52 (2^23). Not for a denormal:
+ * its difference is a denormal, an underflow for a program that has unmasked that */
 template <class T> static inline __attribute__((always_inline)) T sse_half_away(T x)
 {
+    if (x < T(0.5) && x > T(-0.5)) return (T)__builtin_copysign(T(0), x);
     T t = sse_round<11>(x), d = x - t;
     return d >= T(0.5) ? t + 1 : d <= T(-0.5) ? t - 1 : t;
 }
@@ -1299,7 +1302,11 @@ M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf)
 FAST1(floor, double, M1_AS, crt_sse41 && x == x, sse_round<1>(x)) FAST1(floorf, float, M1F_AS, crt_sse41 && x == x, sse_round<1>(x))
 FAST1(ceil, double, M1_AS, crt_sse41 && x == x, sse_round<2>(x)) FAST1(ceilf, float, M1F_AS, crt_sse41 && x == x, sse_round<2>(x))
 FAST1(trunc, double, M1_AS, crt_sse41 && x == x, sse_round<3>(x)) FAST1(truncf, float, M1F_AS, crt_sse41 && x == x, sse_round<3>(x))
+#ifdef __x86_64__
 FAST1(nearbyint, double, M1_AS, crt_sse41 && x == x, sse_round<12>(x))
+#else   /* the host's follows the x87 control word, roundsd MXCSR: a program may set one alone (__control87_2) */
+M1(nearbyint)
+#endif
 FAST1(round, double, M1_AS, crt_sse41 && __builtin_isless(__builtin_fabs(x), 0x1p52), sse_half_away(x))
 FAST1(roundf, float, M1F_AS, crt_sse41 && __builtin_isless(__builtin_fabsf(x), 0x1p23f), sse_half_away(x))
 FAST1(sqrt, double, M1_AS, __builtin_isgreaterequal(x, 0.0), sse_sqrt(x)) FAST1(sqrtf, float, M1F_AS, __builtin_isgreaterequal(x, 0.0f), sse_sqrt(x))
@@ -1384,13 +1391,13 @@ static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; retu
  * lrint(DBL_MAX), lrint(-Inf), lrint(NaN) 0; the host's give the type's minimum, or its low bits for a long on x64) */
 static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 2147483647.0 ? (LONG)r : 0; }
 static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
-static CDECL LONG tt_lround(double x) { return crt_long_or_0(tt_m_round(x)); }
+static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
 static CDECL LONG tt_lrint(double x) { return crt_long_or_0(rint(x)); }
-static CDECL long long tt_llround(double x) { return crt_llong_or_0(tt_m_round(x)); }
+static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
 static CDECL long long tt_llrint(double x) { return crt_llong_or_0(rint(x)); }
-static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(tt_m_roundf(x)); }
+static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
 static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(rintf(x)); }
-static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(tt_m_roundf(x)); }
+static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
 static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(rintf(x)); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }

@@ -6,6 +6,8 @@
  *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
  *   math     rounding, square roots, fmin, fabs and others by their bits, with errno, _matherr and the status flags
  *   locale   the decimal point of wide and narrow text where it is not ASCII
+ *   control  the rounding modes, signalling NaNs, and denormals while the program has its exceptions unmasked (last: a
+ *            runtime that raises one there ends the program)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -523,6 +525,126 @@ static void test_locale(void)
     CHECK(beyond_ascii, "no decimal point beyond ASCII");
 }
 
+/* ================================================================== control */
+
+typedef double (__cdecl *fn_t)(double);
+typedef float (__cdecl *fnf_t)(float);
+/* a call with the argument given by its bits: 32-bit code would pass a denormal through the x87, whose store of it is an
+ * underflow of the program's own, reported at the next x87 instruction (inside the function) */
+#ifdef _WIN64
+#define CALL(ret, f, x) ((ret (__cdecl *)(double))(f))(dbl(x))
+#define CALLF(ret, f, x) ((ret (__cdecl *)(float))(f))(flt(x))
+#else
+#define CALL(ret, f, x) ((ret (__cdecl *)(uint64_t))(void *)(f))(x)
+#define CALLF(ret, f, x) ((ret (__cdecl *)(uint32_t))(void *)(f))(x)
+#endif
+static void __cdecl on_invalid(const WCHAR *e, const WCHAR *f, const WCHAR *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; }
+static void test_control(void)
+{
+    static const char *const names[] = { "floor", "ceil", "trunc", "round", "nearbyint" };
+    static const unsigned mode[] = { _RC_NEAR, _RC_DOWN, _RC_UP, _RC_CHOP };
+    static const int rounds_as[] = { 4, 0, 1, 2 };                      /* nearbyint follows the mode, the others do not */
+    static const float x[] = { 0.0f, -0.0f, 0.25f, -0.25f, 0.5f, -0.5f, 0.75f, -0.75f, 1.5f, -1.5f, 2.5f, -2.5f, 2.75f, -2.75f, 3.0f, 8388607.5f, -8388607.5f, 1e30f };
+    static const char *const longs[] = { "lround", "lroundf", "llround", "llroundf" };
+    char name[16];
+    /* _wcsicmp folds 16 bytes at once: letters that differ behind the terminator, and a real difference before it */
+    for (int d = 0; d < 2; d++) {
+        int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = SYM(d, "_wcsicmp"), (__cdecl *nicmp)(const WCHAR *, const WCHAR *, size_t) = SYM(d, "_wcsnicmp");
+        static const WCHAR a[] = L"Path\0abcdefghij", b[] = L"pATH\0Zyxwvutsrq", c[] = L"pATH1\0bcdefghi", e[] = L"@[`{", g[] = L"`{@[";
+        CHECK(icmp && nicmp && icmp(a, b) == 0 && nicmp(a, b, 16) == 0 && icmp(a, c) == -'1' && nicmp(c, a, 16) == '1' && icmp(e, g) == '@' - '`', "%s!_wcsicmp", dll_name[d]);
+        /* NULL is an invalid parameter, unless the count is 0 */
+        void *(__cdecl *set_invalid)(void *) = SYM(d, "_set_invalid_parameter_handler");
+        if (!nicmp || !set_invalid) continue;
+        void *was = set_invalid((void *)on_invalid);
+        CHECK(nicmp(NULL, a, 0) == 0 && nicmp(NULL, a, 1) == 0x7fffffff && nicmp(a, NULL, 1) == 0x7fffffff, "%s!_wcsnicmp(NULL)", dll_name[d]);
+        set_invalid(was);
+    }
+    for (int d = 0; d < 2; d++) {
+        unsigned (__cdecl *control)(unsigned, unsigned) = SYM(d, "_controlfp"), (__cdecl *status)(void) = SYM(d, "_statusfp"), (__cdecl *clear)(void) = SYM(d, "_clearfp");
+        CHECK(control && status && clear, "%s: exports", dll_name[d]);
+        if (!control || !status || !clear) return;
+        for (int k = 0; k < 5; k++) {
+            fn_t f = SYM(d, names[k]); sprintf(name, "%sf", names[k]); fnf_t ff = SYM(d, name);
+            for (int m = 0; m < 4; m++) for (int i = 0; i < 18; i++) {
+                volatile double r = 0; volatile float rf = 0;
+                double want = plain(k == 4 ? rounds_as[m] : k, x[i]);
+                control(mode[m], _MCW_RC);
+                if (f) r = f(x[i]);
+                if (ff) rf = ff(x[i]);
+                control(_RC_NEAR, _MCW_RC);
+                if (f) CHECK(bits(r) == bits(want), "%s!%s(%g) with rounding mode %d is %g", dll_name[d], names[k], x[i], m, r);
+                if (ff) CHECK(bitsf(rf) == bitsf((float)want), "%s!%s(%g) with rounding mode %d is %g", dll_name[d], name, x[i], m, rf);
+            }
+#ifndef _WIN64
+            /* a program that sets the x87 word alone: nearbyint follows that one (as Titania always had it) */
+            int (__cdecl *control2)(unsigned, unsigned, unsigned *, unsigned *) = SYM(d, "__control87_2");
+            for (int m = 0; f && control2 && m < 4; m++) for (int i = 0; i < 18; i++) {
+                unsigned word; volatile double r;
+                double want = plain(k == 4 ? rounds_as[m] : k, x[i]);
+                control2(mode[m], _MCW_RC, &word, NULL);
+                r = f(x[i]);
+                control(_RC_NEAR, _MCW_RC);
+                CHECK(bits(r) == bits(want), "%s!%s(%g) with x87 rounding mode %d is %g", dll_name[d], names[k], x[i], m, r);
+            }
+#endif
+        }
+#ifdef _WIN64
+        /* a signalling NaN is an invalid operation; floor, ceil and trunc hand it back as it is, round and nearbyint a quiet
+         * one (as Titania always had it, not recorded on Windows; a 32-bit program gets it through the x87, always quiet) */
+        for (int k = 0; k < 5; k++) for (int neg = 0; neg < 2; neg++) {
+            fn_t f = SYM(d, names[k]);
+            uint64_t nan = 0x7FF0000000000123ull | (uint64_t)neg << 63, want = k < 3 ? nan : nan | 1ull << 51;
+            if (!f) continue;
+            clear();
+            double r = f(dbl(nan));
+            CHECK(bits(r) == want && (status() & 31) == _SW_INVALID, "%s!%s of a signalling NaN is %016llx, status %x", dll_name[d], names[k], (unsigned long long)bits(r), status());
+        }
+#endif
+        /* lround of a denormal leaves no trace */
+        for (int k = 0; k < 4; k++) {
+            void *f = SYM(d, longs[k]);
+            if (!f) continue;
+            clear();
+            if (k & 1) CALLF(long, f, 1); else CALL(long, f, 1);
+            CHECK(!status(), "%s!%s of a denormal: status %x", dll_name[d], longs[k], status());
+        }
+    }
+    /* denormals, all but "inexact" unmasked: none of these is an underflow */
+    printf("denormals with unmasked exceptions\n"); fflush(stdout);
+    for (int d = 0; d < 2; d++) for (int neg = 0; neg < 2; neg++) {
+        unsigned (__cdecl *control)(unsigned, unsigned) = SYM(d, "_controlfp"), (__cdecl *clear)(void) = SYM(d, "_clearfp");
+        const uint64_t tiny = neg ? 1ull << 63 | 1 : 1; const uint32_t tinyf = neg ? 0x80000001u : 1;
+        for (int k = 0; k < 5; k++) {
+            fn_t f = SYM(d, names[k]); sprintf(name, "%sf", names[k]); fnf_t ff = SYM(d, name);
+            volatile double r = 0; volatile float rf = 0;
+            double want = plain(k, dbl(tiny));
+            clear(); control(_EM_INEXACT, _MCW_EM);
+            if (f) r = CALL(double, f, tiny);
+            if (ff) rf = CALLF(float, ff, tinyf);
+            clear(); control(_MCW_EM, _MCW_EM);
+            if (f) CHECK(bits(r) == bits(want), "%s!%s of a denormal (%d) is %g", dll_name[d], names[k], neg, r);
+            if (ff) CHECK(bitsf(rf) == bitsf((float)want), "%s!%s of a denormal (%d) is %g", dll_name[d], name, neg, rf);
+        }
+        for (int k = 0; k < 4; k++) {
+            void *f = SYM(d, longs[k]);
+            volatile long long r = 0;
+            if (!f) continue;
+            clear(); control(_EM_INEXACT, _MCW_EM);
+            if (k == 0) r = CALL(long, f, tiny); else if (k == 1) r = CALLF(long, f, tinyf);
+            else if (k == 2) r = CALL(long long, f, tiny); else r = CALLF(long long, f, tinyf);
+            clear(); control(_MCW_EM, _MCW_EM);
+            CHECK(!r, "%s!%s of a denormal is %lld", dll_name[d], longs[k], r);
+        }
+        fn_t root = SYM(d, "sqrt"); fnf_t rootf = SYM(d, "sqrtf");
+        volatile double r = 0; volatile float rf = 0;
+        if (neg || !root || !rootf) continue;
+        clear(); control(_EM_INEXACT, _MCW_EM);
+        r = CALL(double, root, tiny); rf = CALLF(float, rootf, tinyf);
+        clear(); control(_MCW_EM, _MCW_EM);
+        CHECK(bits(r) == 0x1E60000000000000ull && bitsf(rf) == 0x1A3504F3u, "%s!sqrt of a denormal is %g, sqrtf %g", dll_name[d], r, rf);
+    }
+}
+
 int main(void)
 {
     dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
@@ -531,6 +653,7 @@ int main(void)
     test_strings();
     test_math();
     test_locale();
+    test_control();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_NUMBERS_1440 OK\n");
     return fails != 0;
 }

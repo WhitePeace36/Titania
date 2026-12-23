@@ -366,7 +366,16 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_wcsncmp",
         "tt_wcschr",
         "tt_wcsrchr",
+        "tt__wcsicmp",
+        "tt__wcsnicmp",
     ),
+}
+
+# Of these, the ones that must look at 16 bytes at a time (util/page_scan.h): their code has a pmovmskb. One character
+# per step cost 4 to 5 times the instructions (HOT-5).
+VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
+    "msvcrt.o": ("tt_memcmp", "tt_memchr"),
+    "msvcrt_str.o": XMM_ENFORCED["msvcrt_str.o"],
 }
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
@@ -672,14 +681,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             continue
         disassembled_objs += 1
 
-        # Parse .text functions -> (xmm_spill_count, has_stack_chk)
+        # Parse .text functions -> (xmm_spill_count, has_stack_chk, has_pmovmskb)
         # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
-        sym_stats: Dict[str, Tuple[int, bool]] = {}
-        cold_sym_stats: Dict[str, Tuple[int, bool]] = {}
+        sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
+        cold_sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
         cur_sym: Optional[str] = None
         cur_sec = ""
         spills = 0
         has_chk = False
+        has_vec = False
 
         def _flush():
             if cur_sym is None or cur_sym.startswith(".L"):
@@ -690,13 +700,13 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = sym_stats.get(canon)
-                sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
             elif cur_sec == ".text.unlikely" or cur_sec.startswith(".text.unlikely."):
                 if ".cold" in cur_sym or ".part" in cur_sym:
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = cold_sym_stats.get(canon)
-                cold_sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                cold_sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
 
         for line in proc.stdout.splitlines():
             if line.startswith("Disassembly of section "):
@@ -710,6 +720,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 cur_sym = m.group(1)
                 spills = 0
                 has_chk = False
+                has_vec = False
                 continue
             if cur_sym is None:
                 continue
@@ -717,9 +728,11 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 spills += 1
             if "__stack_chk_fail" in line:
                 has_chk = True
+            if "pmovmskb" in line:
+                has_vec = True
         _flush()
 
-        def _lookup(target: str) -> Optional[Tuple[int, bool]]:
+        def _lookup(target: str) -> Optional[Tuple[int, bool, bool]]:
             for tbl in (sym_stats, cold_sym_stats):
                 if target in tbl:
                     return tbl[target]
@@ -744,7 +757,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                         message=f"enforced hot symbol `{sym}` not found in `{rel_obj}` (renamed, moved, or cloned?)",
                     ))
                 continue
-            n_spills, chk = st
+            n_spills, chk, vec = st
+            if not vec and sym in VECTOR_ENFORCED.get(obj_name, ()):
+                findings.append(Finding(
+                    check="xmm-spills-and-canary",
+                    path=rel_obj,
+                    line=0,
+                    key=f"{obj_name}:{sym}:vector",
+                    message=f"hot WINAPI symbol `{sym}` goes one character at a time (no pmovmskb)",
+                ))
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -768,7 +789,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 if not allow_missing:
                     notes.append(f"xmm-spills-and-canary: pending baseline symbol `{obj_name}:{sym}` not found in `{rel_obj}` (moved or renamed?)")
                 continue
-            n_spills, chk = st
+            n_spills, chk, _ = st
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
