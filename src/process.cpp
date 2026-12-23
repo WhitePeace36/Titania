@@ -1982,14 +1982,16 @@ static __attribute__((noinline)) void touch_stack(int pages)
     X(int, system, (const char *command), (command), ) \
     X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), ) \
     X(__attribute__((visibility("hidden"))) int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
-    TT_FORK_CALL(X) \
+    TT_ARCH_CALLS(X) \
     X(int, isatty, (int fd), (fd), noexcept) \
     X(int, tcgetattr, (int fd, struct termios *t), (fd, t), noexcept) \
     X(int, tcsetattr, (int fd, int when, const struct termios *t), (fd, when, t), noexcept)
 #ifdef __x86_64__
-#define TT_FORK_CALL(X) X(pid_t, fork, (void), (), noexcept)
-#else
-#define TT_FORK_CALL(X)   /* (above, with the alignment) */
+#define TT_ARCH_CALLS(X) X(pid_t, fork, (void), (), noexcept)   /* (sigaction: syscall.cpp, whose first call touches the stack) */
+#else   /* (fork: above, with the alignment). For SIGABRT they block every signal */
+#define TT_ARCH_CALLS(X) \
+    X(int, sigaction, (int sig, const struct sigaction *act, struct sigaction *old), (sig, act, old), noexcept) \
+    X(sighandler_t, signal, (int sig, sighandler_t h), (sig, h), noexcept)
 #endif
 /* and nobody blocks SIGSEGV: under a driver's full mask any depth of its code would do (d3dkmt.cpp and shobj.cpp
  * start threads like that, and Mesa). The touch is for the sigaction that often follows: a small frame, too */
@@ -2025,6 +2027,16 @@ TT_BLOCKED_CALLS(X)
     }
 TT_MASK_CALLS(X)
 #undef X
+/* for tests/test_process_start_1440.c, from every position of a program's stack: 0 for done, or the number of processors */
+static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
+{
+    static const bool on = [] { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && *e == '1'; }();
+    struct sigaction a;
+    if (!on) return -1;
+    if (which == 0) return sigaction(SIGABRT, nullptr, &a);
+    if (which == 1) return signal(SIGABRT, SIG_DFL) == SIG_ERR;
+    return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
+}
 struct tt_fiber_park;
 extern "C" void tt_fiber_park_wait_and_release(struct tt_fiber_park *p);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
@@ -3856,7 +3868,7 @@ int main(int argc, char **argv)
     tt_exit_process(exit_status);
 }
 
-TT_EXPORTS("kernel32", process, TT_X(CreateThread))
+TT_EXPORTS("kernel32", process, TT_X(CreateThread), TT_X(TitaniaStackCallTest))
 
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */
