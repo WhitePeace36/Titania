@@ -2483,8 +2483,8 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     ULONG need = sizeof(ULONG);
     if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
     NTSTATUS pst = 0;
-    if (ret_len && !tt_probe_write_aligned(ret_len, sizeof *ret_len, 4, &pst)) return (LONG)pst;
     if (!tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;   /* at any address, as on Windows */
     tt::Ref o;
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     port *p = port_of(o.get());
