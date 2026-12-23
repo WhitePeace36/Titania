@@ -388,6 +388,20 @@ NOINLINE void raise_n_mid() { __try { raise_n(); } __except (GetExceptionCode() 
 struct NestedThenThrow { ~NestedThenThrow() noexcept(false) { try { raise_n_mid(); } catch (int) {} throw 6; } };
 NOINLINE void nested_dtor_throw() { NestedThenThrow n; thrower(1); }
 
+/* a throw with no API in between does not search the runtime's own frames (bug, x64: it took 2.4 to 3.3 times as long) */
+extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+static void no_walks()
+{
+    auto walks = (unsigned long (__stdcall *)(void *, void *, unsigned long))GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaSehGuardTest");
+    if (sizeof(void *) != 8 || !walks) return;                /* i386 has no such search */
+    unsigned long before = walks(nullptr, nullptr, 0x7E570003);
+    int n = 0;
+    for (int i = 0; i < 4; i++) { try { Local l; Err e(i); try { thrower(1); } catch (int) { throw; } } catch (int) { n++; } }
+    CHECK(n == 4 && walks(nullptr, nullptr, 0x7E570003) == before);
+    try { EnumSystemLocalesEx(on_locale, 0, 1, nullptr); } catch (Err &) { n++; }
+    CHECK(n == 5 && walks(nullptr, nullptr, 0x7E570003) > before);
+}
 int main()
 {
     const char *cmd = GetCommandLineA();
@@ -420,6 +434,7 @@ int main()
     across_dlls();
     across_api();
     dtor_catches();
+    no_walks();
     fails += eha_collided();
     ehs_collided();
     int v = 0;                                            /* after the collided unwinds: throws work as before */

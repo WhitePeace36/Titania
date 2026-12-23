@@ -9306,7 +9306,7 @@ src/msvcrt_str.cpp             ^(callback_exceptions_1440)\b
 src/ntdll_ldr.cpp              ^(callback_exceptions_1440)\b
 src/p2_web_script_classes.cpp  ^(callback_exceptions_1440)\b
 src/richedit.cpp               ^(callback_exceptions_1440)\b
-src/seh.cpp                    ^(callback_exceptions_1440)\b
+src/seh.cpp                    ^(callback_exceptions_1440|cxx)\b
 src/seh32.cpp                  ^(callback_exceptions_1440)\b
 src/shell_ext.cpp              ^(callback_exceptions_1440)\b
 src/user32.cpp                 ^(callback_exceptions_1440)\b
@@ -9319,8 +9319,10 @@ src/user32_window.cpp          ^(callback_exceptions_1440)\b
 src/user32_xlate.cpp           ^(callback_exceptions_1440)\b
 src/winhttp.cpp                ^(callback_exceptions_1440)\b
 src/winrt.cpp                  ^(callback_exceptions_1440)\b
+src/fiber.cpp                  ^(callback_exceptions_1440)\b
+src/cxx_eh64.cpp               ^(callback_exceptions_1440|cxx)\b
 src/util/kernel_callback.h     ^(callback_exceptions_1440|seh|seh32|user32|menu|cxxeh64)\b
 src/util/unwind_undo.h         ^(callback_exceptions_1440|seh|seh32|user32|cxxeh64|winhttp|etw|iphlpapi)\b
-src/seh_host_unwind.cpp        ^(callback_exceptions_1440)\b
+src/seh_host_unwind.cpp        ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
 src/seh_asm.S                  ^(callback_exceptions_1440)\b
 tests/callback_exceptions_1440.c ^(callback_exceptions_1440)\b
