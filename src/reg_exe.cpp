@@ -411,13 +411,18 @@ int reg_delete(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- copy, import, export */
 
-/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written. */
-bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why)
+const LONG TOO_DEEP = 206;   /* ERROR_FILENAME_EXCED_RANGE: the registry's 512 levels are full */
+/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written. A link that leads back to a key
+ * that this is in is followed until the levels are full, and then the rest is copied (q1440.regdel.reg_copy.link_to_the_tree_itself).
+ * round: 1 that has happened: no link leads back any more, so that this ends when there are two of them (Windows does not), 2 one was left out */
+bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why, const tt_reg_level &at, int &round)
 {
     std::vector<tt_reg_item> vs;
     std::vector<ws> subs;
-    tt_reg_list_values(from, vs);
-    if (recurse) tt_reg_list_keys(from, subs);
+    why = tt_reg_list_values(from, vs);
+    if (!why && recurse) why = tt_reg_list_keys(from, subs);
+    if (tt_reg_gone(why)) { why = 0; return true; }   /* deleted just now */
+    if (why) return false;
     bool ok = true;
     for (const tt_reg_item &v : vs) {
         DWORD t; std::vector<BYTE> d;
@@ -432,8 +437,17 @@ bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool 
             why = ok ? r : 0;
             return false;   /* the copy ends here (Win11 26100, q1440.regdel.reg_copy.*) */
         }
-        if (RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) { ok = false; RegCloseKey_()(c); continue; }
-        bool all = copy_key(c, dst, true, force, sam, canceled_any, why);
+        const tt_reg_level below(c, &at);
+        if (round && below.again()) { round = 2; RegCloseKey_()(c); continue; }
+        if (LONG r = RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) {
+            RegCloseKey_()(c);
+            if (r == TOO_DEEP) round = std::max(round, 1);
+            /* (a copy that grows in what it copies: no going on) */
+            why = r == TOO_DEEP && (ok || why) && !at.holds(tt_reg_level(to)) ? r : 0;
+            ok = false;
+            continue;
+        }
+        bool all = copy_key(c, dst, true, force, sam, canceled_any, why, below, round);
         RegCloseKey_()(dst); RegCloseKey_()(c);
         /* ... but behind a link only what is there (refused_key_outside_behind_the_link) */
         if (!all && !(why && is_link(from, s, sam))) return false;
@@ -466,9 +480,10 @@ int reg_copy(const std::vector<ws> &a)
     if (RegCreateKeyExW_()(dst.root, W(dst.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &to, nullptr)) { RegCloseKey_()(from); err(u"ERROR: Access is denied.\n"); return 1; }
     bool cancel = false;
     LONG why = 0;
-    bool ok = copy_key(from, to, recurse, force, sam, cancel, why);
+    int round = 0;
+    bool ok = copy_key(from, to, recurse, force, sam, cancel, why, tt_reg_level(from), round) && round < 2;
     RegCloseKey_()(to); RegCloseKey_()(from);
-    return ok ? done() : not_opened(why ? why : 5);
+    return ok ? done() : not_opened(why && why != TOO_DEEP ? why : 5);
 }
 
 int reg_import_cmd(const std::vector<ws> &a)

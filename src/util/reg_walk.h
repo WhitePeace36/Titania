@@ -29,4 +29,11 @@ struct tt_reg_level {
         for (const tt_reg_level *l = before; l && !path.empty(); l = l->before) if (l->path == path) return true;
         return false;
     }
+    /* key is one that the walk is in, or below one */
+    bool holds(const tt_reg_level &key) const
+    {
+        for (const tt_reg_level *l = this; l; l = l->before)
+            if (!l->path.empty() && !key.path.compare(0, l->path.size(), l->path) && (key.path.size() == l->path.size() || key.path[l->path.size()] == u'\\' || l->path == u"\\")) return true;
+        return false;
+    }
 };

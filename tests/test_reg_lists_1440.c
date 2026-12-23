@@ -872,22 +872,33 @@ static void counted_rows(void)
     HANDLE c; HKEY p = make(CU, WALK L"\\Q"); CHECK(c = nt_key(p, L"\0x", 2, 1, 1)); CloseHandle(c); RegCloseKey(p); CHECK(!SHDeleteKeyW(CU, WALK L"\\Q")); CHECK(!there(WALK L"\\Q"));
     RegDeleteTreeW(CU, WALK);
 }
-/* a link that leads back into the tree: Windows never ends (reg_query_s.link_to_the_tree_itself: stopped after 4 s), this does */
+/* a link that leads back into the tree. reg copy goes on until the registry's depth limit ends it, and then with the rest (reg_copy.link_to_the_tree_itself);
+ * where Windows never ends (two such links, a destination below what the link leads to; reg_query_s.link_to_the_tree_itself: stopped after 4 s) this does */
 static void cycle_rows(void)
 {
 #define ROUND L"HKLM\\" DEL L"\\t"
 #define RO "HKEY_LOCAL_MACHINE\\SYSTEM\\W1440del\\t"
 #define VX "|    v    REG_SZ    x||"
     for (int two = 0; two < 2; two++) {
-        char is[600], t[1000]; DWORD code;
+        char is[600], t[1000]; WCHAR deep[400] = DEL L"\\c"; DWORD code; HKEY k;
         put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
         put_link(LM, DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\t"); if (two) put_link(LM, DEL L"\\t\\n", L"\\Registry\\Machine\\" DEL L"\\t");
+        code = end(start(L"reg copy " ROUND L" HKLM\\" DEL L"\\c /s /f"));
+        if (code != (DWORD)two || !strstr(out, two ? "ERROR: " : "The operation completed successfully.")) { printf("FAIL round.reg_copy %d: %lu, %s\n", two, code, out); fails++; }
+        for (int i = 0; i < 20; i++, wcscat(deep, L"\\m")) {   /* every level is whole */
+            WCHAR b[500]; swprintf(b, 500, L"%ls\\a", deep); is[0] = 0; tree(LM, b, is); swprintf(b, 500, L"%ls\\z", deep); tree(LM, b, is);
+            if (strcmp(is, "0v{ x=1v{}}1v{}")) { printf("FAIL round.reg_copy %d, level %d: %s\n", two, i, is); fails++; break; }
+        }
         code = end(start(L"reg query " ROUND L" /s")); one_line(t, 1000);
         if (code || strcmp(t, two ? "|" RO VX RO "\\a||" RO "\\a\\x" VX RO "\\m|" RO "\\n|" RO "\\z" VX : "|" RO VX RO "\\a||" RO "\\a\\x" VX RO "\\m|" RO "\\z" VX)) { printf("FAIL round.reg_query_s %d: %lu, %.900s\n", two, code, t); fails++; }
         CHECK(!end(start(L"reg query " ROUND L" /s /v v"))); one_line(t, 1000); CHECK(!strcmp(t, "|" RO VX RO "\\a\\x" VX RO "\\z" VX "End of search: 3 match(es) found.|"));
         CHECK(!end(start(L"reg export " ROUND L" C:\\windows\\temp\\w1440n.reg /y"))); CHECK(load(L"C:\\windows\\temp\\w1440n.reg")); one_line(t, 1000);
         const char *body = strchr(t, '['); if (!body || strcmp(body, "[" RO "]|\"v\"=\"x\"||[" RO "\\a]||[" RO "\\a\\x]|\"v\"=\"x\"||[" RO "\\z]|\"v\"=\"x\"||")) { printf("FAIL round.reg_export: %s\n", t); fails++; }
         is[0] = 0; tree(LM, DEL L"\\t", is); CHECK(!strcmp(is, two ? "1v{ a=0v{ x=1v{}} m=LINK n=LINK z=1v{}}" : "1v{ a=0v{ x=1v{}} m=LINK z=1v{}}"));
+        /* the copy is in what the link leads to */
+        put_link(LM, DEL L"\\t\\b", L"\\Registry\\Machine\\" DEL); CHECK(!RegDeleteTreeW(LM, DEL L"\\c"));
+        CHECK(end(start(L"reg copy " ROUND L" HKLM\\" DEL L"\\zc /s /f")) == 1);
+        CHECK(!RegOpenKeyExW(LM, DEL, 0, KEY_ALL_ACCESS, &k)); CHECK(!RegDeleteTreeW(k, NULL)); RegCloseKey(k);
         RegDeleteTreeW(LM, DEL);
     }
 }
