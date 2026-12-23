@@ -139,6 +139,25 @@ struct EnumSvcProcW {
     DWORD dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint, dwProcessId, dwServiceFlags;
 };
 
+/* what a call with a size answer gives: call(buffer, size, &need), again with more room as long as it says that it does not fit
+ * (bug: one call for the size, one for the data: nothing at all when the data grew in between) */
+template <class F> static BOOL read_all(std::vector<BYTE> &buf, F call)
+{
+    for (buf.resize(4096);;) {
+        DWORD need = 0;
+        if (call(buf.data(), (DWORD)buf.size(), &need)) return TRUE;
+        DWORD e = GetLastError_()();
+        if ((e != 122 /* ERROR_INSUFFICIENT_BUFFER */ && e != 234 /* ERROR_MORE_DATA */) || buf.size() > (64u << 20)) return FALSE;
+        buf.resize(buf.size() * 2 + need);   /* (need: of all, or of the services that were left out) */
+    }
+}
+/* the services of a type and state; the strings are in buf */
+static const EnumSvcProcW *list_services(HANDLE scm, DWORD type, DWORD state, std::vector<BYTE> &buf, DWORD *count)
+{
+    if (!read_all(buf, [&](BYTE *b, DWORD size, DWORD *need) { return EnumServicesStatusExW_()(scm, 0, type, state, b, size, need, count, nullptr, nullptr); })) *count = 0;
+    return (const EnumSvcProcW *)buf.data();
+}
+
 static HANDLE net_open_service(HANDLE scm, const ws &name, DWORD access)
 {
     HANDLE s = OpenServiceW_()(scm, W(name), access);
@@ -164,18 +183,12 @@ static int net_main()
         if (cmd == u"START" && a.size() == 1) {
             HANDLE scm = OpenSCManagerW_()(nullptr, nullptr, 0x0004 /* SC_MANAGER_ENUMERATE_SERVICE */);
             if (!scm) { err(u"System error " + num(GetLastError_()()) + u" has occurred.\n"); return 2; }
-            DWORD need = 0, cnt = 0, resume = 0;
-            EnumServicesStatusExW_()(scm, 0, 0x30 /* SERVICE_WIN32 */, 1 /* SERVICE_ACTIVE */, nullptr, 0, &need, &cnt, &resume, nullptr);
+            std::vector<BYTE> buf; DWORD cnt = 0;
+            auto *e = list_services(scm, 0x30 /* SERVICE_WIN32 */, 1 /* SERVICE_ACTIVE */, buf, &cnt);
             out(u"These Windows services are started:\n\n");
-            if (need) {
-                std::vector<BYTE> buf(need + 64);
-                if (EnumServicesStatusExW_()(scm, 0, 0x30, 1, buf.data(), (DWORD)buf.size(), &need, &cnt, &resume, nullptr)) {
-                    auto *e = (const EnumSvcProcW *)buf.data();
-                    for (DWORD i = 0; i < cnt; i++) {
-                        const WCHAR *dn = e[i].lpDisplayName ? e[i].lpDisplayName : e[i].lpServiceName;
-                        if (dn) out(u"   " + ws((const char16_t *)dn) + u"\n");
-                    }
-                }
+            for (DWORD i = 0; i < cnt; i++) {
+                const WCHAR *dn = e[i].lpDisplayName ? e[i].lpDisplayName : e[i].lpServiceName;
+                if (dn) out(u"   " + ws((const char16_t *)dn) + u"\n");
             }
             CloseServiceHandle_()(scm);
             out(u"\nThe command completed successfully.\n");
@@ -565,21 +578,15 @@ static int sc_main()
                 else qstate = 1;
             }
         }
-        DWORD need = 0, cnt = 0, resume = 0;
-        EnumServicesStatusExW_()(scm, 0, qtype, qstate, nullptr, 0, &need, &cnt, &resume, nullptr);
-        if (need) {
-            std::vector<BYTE> buf(need + 64);
-            if (EnumServicesStatusExW_()(scm, 0, qtype, qstate, buf.data(), (DWORD)buf.size(), &need, &cnt, &resume, nullptr)) {
-                auto *e = (const EnumSvcProcW *)buf.data();
-                for (DWORD i = 0; i < cnt; i++) {
-                    DWORD st[9] = { e[i].dwServiceType, e[i].dwCurrentState, e[i].dwControlsAccepted,
-                                    e[i].dwWin32ExitCode, e[i].dwServiceSpecificExitCode, e[i].dwCheckPoint,
-                                    e[i].dwWaitHint, e[i].dwProcessId, e[i].dwServiceFlags };
-                    ws sn = e[i].lpServiceName ? ws((const char16_t *)e[i].lpServiceName) : ws();
-                    ws dn = e[i].lpDisplayName ? ws((const char16_t *)e[i].lpDisplayName) : ws();
-                    sc_print_status(sn, dn, st, ext);
-                }
-            }
+        std::vector<BYTE> buf; DWORD cnt = 0;
+        auto *e = list_services(scm, qtype, qstate, buf, &cnt);
+        for (DWORD i = 0; i < cnt; i++) {
+            DWORD st[9] = { e[i].dwServiceType, e[i].dwCurrentState, e[i].dwControlsAccepted,
+                            e[i].dwWin32ExitCode, e[i].dwServiceSpecificExitCode, e[i].dwCheckPoint,
+                            e[i].dwWaitHint, e[i].dwProcessId, e[i].dwServiceFlags };
+            ws sn = e[i].lpServiceName ? ws((const char16_t *)e[i].lpServiceName) : ws();
+            ws dn = e[i].lpDisplayName ? ws((const char16_t *)e[i].lpDisplayName) : ws();
+            sc_print_status(sn, dn, st, ext);
         }
         CloseServiceHandle_()(scm);
         return 0;
@@ -592,10 +599,8 @@ static int sc_main()
         if (!scm) return (int)GetLastError_()();
         HANDLE svc = OpenServiceW_()(scm, W(name), 0x0001 /* SERVICE_QUERY_CONFIG */);
         if (!svc) { DWORD e = GetLastError_()(); CloseServiceHandle_()(scm); return (int)e; }
-        DWORD need = 0;
-        QueryServiceConfigW_()(svc, nullptr, 0, &need);
-        std::vector<BYTE> buf(need ? need + 64 : 4096);
-        BOOL ok = QueryServiceConfigW_()(svc, buf.data(), (DWORD)buf.size(), &need);
+        std::vector<BYTE> buf;
+        BOOL ok = read_all(buf, [&](BYTE *b, DWORD size, DWORD *need) { return QueryServiceConfigW_()(svc, b, size, need); });
         DWORD e = ok ? 0 : GetLastError_()();
         CloseServiceHandle_()(svc);
         CloseServiceHandle_()(scm);
@@ -703,10 +708,8 @@ static int sc_main()
         if (cmd == u"QDESCRIPTION") {
             HANDLE svc = OpenServiceW_()(scm, W(name), 0x0001);
             if (!svc) { DWORD e = GetLastError_()(); CloseServiceHandle_()(scm); return (int)e; }
-            DWORD need = 0;
-            QueryServiceConfig2W_()(svc, 1 /* SERVICE_CONFIG_DESCRIPTION */, nullptr, 0, &need);
-            std::vector<BYTE> buf(need ? need + 32 : 256);
-            BOOL ok = QueryServiceConfig2W_()(svc, 1, buf.data(), (DWORD)buf.size(), &need);
+            std::vector<BYTE> buf;
+            BOOL ok = read_all(buf, [&](BYTE *b, DWORD size, DWORD *need) { return QueryServiceConfig2W_()(svc, 1 /* SERVICE_CONFIG_DESCRIPTION */, b, size, need); });
             DWORD e = ok ? 0 : GetLastError_()();
             CloseServiceHandle_()(svc);
             CloseServiceHandle_()(scm);
@@ -781,10 +784,8 @@ static int sc_main()
         if (!scm) return (int)GetLastError_()();
         HANDLE svc = OpenServiceW_()(scm, W(name), 0x00020000u /* READ_CONTROL */);
         if (!svc) { DWORD e = GetLastError_()(); CloseServiceHandle_()(scm); return (int)e; }
-        DWORD need = 0;
-        QueryServiceObjectSecurity_()(svc, 4 /* DACL_SECURITY_INFORMATION */, nullptr, 0, &need);
-        std::vector<BYTE> sd(need ? need + 32 : 512);
-        BOOL ok = QueryServiceObjectSecurity_()(svc, 4, sd.data(), (DWORD)sd.size(), &need);
+        std::vector<BYTE> sd;
+        BOOL ok = read_all(sd, [&](BYTE *b, DWORD size, DWORD *need) { return QueryServiceObjectSecurity_()(svc, 4 /* DACL_SECURITY_INFORMATION */, b, size, need); });
         DWORD e = ok ? 0 : GetLastError_()();
         CloseServiceHandle_()(svc);
         CloseServiceHandle_()(scm);
@@ -958,19 +959,13 @@ static int tasklist_main()
     if (need_svc) {
         HANDLE scm = OpenSCManagerW_()(nullptr, nullptr, 0x0004 /* SC_MANAGER_ENUMERATE_SERVICE */);
         if (scm) {
-            DWORD need = 0, cnt = 0, resume = 0;
-            EnumServicesStatusExW_()(scm, 0, 0x30, 1 /* SERVICE_ACTIVE */, nullptr, 0, &need, &cnt, &resume, nullptr);
-            if (need) {
-                std::vector<BYTE> sbuf(need + 64);
-                if (EnumServicesStatusExW_()(scm, 0, 0x30, 1, sbuf.data(), (DWORD)sbuf.size(), &need, &cnt, &resume, nullptr)) {
-                    auto *e = (const EnumSvcProcW *)sbuf.data();
-                    for (DWORD i = 0; i < cnt; i++) {
-                        if (e[i].dwProcessId && e[i].lpServiceName) {
-                            std::string &slot = pid_services[e[i].dwProcessId];
-                            if (!slot.empty()) slot += ", ";
-                            slot += to_u8(ws((const char16_t *)e[i].lpServiceName));
-                        }
-                    }
+            std::vector<BYTE> sbuf; DWORD cnt = 0;
+            auto *e = list_services(scm, 0x30, 1 /* SERVICE_ACTIVE */, sbuf, &cnt);
+            for (DWORD i = 0; i < cnt; i++) {
+                if (e[i].dwProcessId && e[i].lpServiceName) {
+                    std::string &slot = pid_services[e[i].dwProcessId];
+                    if (!slot.empty()) slot += ", ";
+                    slot += to_u8(ws((const char16_t *)e[i].lpServiceName));
                 }
             }
             CloseServiceHandle_()(scm);

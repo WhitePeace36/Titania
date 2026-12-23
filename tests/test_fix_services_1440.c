@@ -12,14 +12,18 @@
  *   old, early, last: failures of the last session, of a session's first moments, and actions at a session's end
  *   look    a service that stops and ends between two steps of who looks at it has not crashed
  *   undo    a change that cannot be completed is taken back, the registry's part too
+ *   list    a list of services read in pieces, and by net, sc and tasklist, while services come and go
+ *   parent  PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: the child has the token of the process it names, not its session, nor our jobs
+ *   tasks   a task's program: its session, by its principal, and its job; stays: the session lasts as long as such a program runs
  * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
  * is 1073; full volume: writes and RegSetValueEx fail with 112. run9 sweep130 q1440.service.*: display names, exit codes
- * and checkpoints (at the checks). Everything else here is from Microsoft's documentation
- * (named at the check) and not recorded on Windows. */
+ * and checkpoints (at the checks). run14 sweep141 (question 133): sessions and jobs of tasks and of a
+ * service's children. Everything else here is from Microsoft's documentation (named at the check) and not recorded on Windows. */
 #include <windows.h>
 #include <winsvc.h>
 #include <sddl.h>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +80,85 @@ static void failsleep(void)   /* a program that stays */
     swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls sleep-%ls", self, dir, what);
     CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "failsleep");
 }
+static DWORD process(const WCHAR *exe, DWORD *parent);
+static DWORD token_dword(TOKEN_INFORMATION_CLASS c)
+{
+    HANDLE t; DWORD v = 99, n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return 98;
+    GetTokenInformation(t, c, &v, sizeof v, &n);
+    CloseHandle(t);
+    return v;
+}
+static DWORD integrity(void)
+{
+    HANDLE t; BYTE b[128]; DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) || !GetTokenInformation(t, TokenIntegrityLevel, b, sizeof b, &n)) return 0;
+    CloseHandle(t);
+    return *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL *)b)->Label.Sid, 0);
+}
+static DWORD privileges(void)
+{
+    HANDLE t; BYTE b[1024] = { 0 }; DWORD n;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) return 0;
+    GetTokenInformation(t, TokenPrivileges, b, sizeof b, &n);
+    CloseHandle(t);
+    return ((TOKEN_PRIVILEGES *)b)->PrivilegeCount;
+}
+/* a program that writes down where it runs; "TfsSessMutex" is the session 1 test program's */
+static int where(const WCHAR *log)
+{
+    char t[256]; DWORD id = 99, n; WCHAR *w = NULL; USEROBJECTFLAGS f = { 0 }; BOOL job = 9;
+    IsProcessInJob(GetCurrentProcess(), NULL, &job);
+    ProcessIdToSessionId(GetCurrentProcessId(), &id);
+    BOOL q = WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionId, &w, &n);
+    GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &f, sizeof f, &n);
+    HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"TfsSessMutex"), g = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\TfsSessMutexG");
+    HWND h = CreateWindowExW(0, L"STATIC", L"where", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    sprintf(t, "session=%lu wts=%lu token=%lu visible=%d local=%d global=%d window=%d elevated=%lu il=%lu privs=%lu job=%d", id, q ? *(DWORD *)w : 99, token_dword(TokenSessionId),
+            (f.dwFlags & WSF_VISIBLE) != 0, m != NULL, g != NULL, h && IsWindowVisible(h), token_dword(TokenElevation), integrity(), privileges(), job);
+    log_line(log, t);
+    return 0;
+}
+/* the program "where", with a parent (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS) and a token, both optional */
+static BOOL start_where(const WCHAR *log, HANDLE parent, HANDLE tok)
+{
+    WCHAR cmd[3 * MAX_PATH]; BYTE al[256]; SIZE_T cb = sizeof al;
+    STARTUPINFOEXW si = { { sizeof si } }; PROCESS_INFORMATION pi;
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" where %ls %ls", self, dir, log);
+    si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)al;
+    if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &cb)) return FALSE;
+    if (parent && !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &parent, sizeof parent, NULL, NULL)) return FALSE;
+    BOOL ok = tok ? CreateProcessAsUserW(tok, NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi)
+                  : CreateProcessW(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo, &pi);
+    if (!ok) return FALSE;
+    WaitForSingleObject(pi.hProcess, 30000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return TRUE;
+}
+/* "kid": "where", then its child, "where" too, that outlives it. "family", a task's program: "where", then a kid, a child that
+ * asks to break away and one in a job of this program's */
+static BOOL relative(const WCHAR *mode, const WCHAR *log, const WCHAR *suffix, DWORD flags, HANDLE job)
+{
+    WCHAR cmd[3 * MAX_PATH]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi; BOOL in = FALSE;
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" %ls %ls %ls-%ls", self, mode, dir, log, suffix);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, flags | (job ? CREATE_SUSPENDED : 0), NULL, NULL, &si, &pi)) return FALSE;
+    BOOL ok = !job || (AssignProcessToJobObject(job, pi.hProcess) && IsProcessInJob(pi.hProcess, job, &in) && in);
+    if (job) ResumeThread(pi.hThread);
+    if (wcscmp(suffix, L"grandchild")) WaitForSingleObject(pi.hProcess, 30000);
+    return ok;
+}
+static int family(const WCHAR *log)
+{
+    char t[64];
+    where(log);
+    BOOL kid = relative(L"kid", log, L"child", 0, NULL), away = relative(L"where", log, L"away", CREATE_BREAKAWAY_FROM_JOB, NULL),
+         own = relative(L"where", log, L"own", 0, CreateJobObjectW(NULL, NULL));
+    WCHAR l[64];
+    swprintf(l, 64, L"%ls-done", log);
+    sprintf(t, "kid=%d away=%d own=%d", kid, away, own);
+    log_line(l, t);
+    return 0;
+}
 static void WINAPI service_main(DWORD argc, WCHAR **argv)
 {
     char t[128];
@@ -90,6 +173,14 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     if (!wcscmp(what, L"paused")) { SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, SERVICE_PAUSED, SERVICE_ACCEPT_STOP, 5, 6, 1421, 778 }; SetServiceStatus(sh, &s); }
     if (!wcscmp(what, L"error") && run < 2) { report(SERVICE_STOPPED, ERROR_ACCESS_DENIED); return; }
     if (!wcsncmp(what, L"helper", 6)) failsleep();
+    if (!wcscmp(what, L"parent")) {
+        HANDLE ex = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, process(L"explorer.exe", NULL)), user = NULL, own = NULL, dup = NULL;
+        BOOL ok = ex && start_where(L"svc-explorer", ex, NULL) && start_where(L"svc-plain", NULL, NULL) && WTSQueryUserToken(1, &user) &&
+                  start_where(L"svc-user", NULL, user) && OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own) &&
+                  DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &dup) && start_where(L"svc-both", ex, dup);
+        sprintf(t, "%d %lu", ok, ok ? 0 : GetLastError());
+        log_line(L"svc-done", t);
+    }
     if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
     if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
     if (!wcscmp(what, L"look")) Sleep(run < 2 ? 100 : 1000);   /* the second time it stops on its own */
@@ -848,6 +939,217 @@ static void part_last(void)
     CHECK(starts(L"TfsLast", 4), "restarts while the session lasts");
 }
 
+/* ---- lists ---- */
+/* the names EnumServicesStatusEx(W) gives with a buffer for a few services at a time; between() after every call */
+static int in_pieces(WCHAR (*names)[256], int max, BOOL ex, void (*between)(const WCHAR *))
+{
+    static BYTE b[800]; DWORD need, count, resume = 0; int n = 0; BOOL ok;
+    do {
+        ok = ex ? EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, b, sizeof b, &need, &count, &resume, NULL)
+                : EnumServicesStatusW(scm, SERVICE_WIN32, SERVICE_STATE_ALL, (ENUM_SERVICE_STATUSW *)b, sizeof b, &need, &count, &resume);
+        CHECK(ok || GetLastError() == ERROR_MORE_DATA, "a piece");
+        CHECK(count, "an empty piece");
+        for (DWORD i = 0; i < count && n < max; i++) wcscpy(names[n++], ex ? ((ENUM_SERVICE_STATUS_PROCESSW *)b)[i].lpServiceName : ((ENUM_SERVICE_STATUSW *)b)[i].lpServiceName);
+        if (!ok && between) between(names[n - 1]);
+    } while (!ok && count && n < max);
+    CHECK(!resume, "the handle at the end: %lu", resume);
+    return n;
+}
+static int piece;
+static int ngone;
+/* the last service the list gave is deleted, and a new one created that comes before it */
+static void come_and_go(const WCHAR *last)
+{
+    WCHAR n[64];
+    if (_wcsnicmp(last, L"TfsList", 7)) return;
+    SC_HANDLE h = OpenServiceW(scm, last, SERVICE_ALL_ACCESS);
+    CHECK(h && DeleteService(h), "delete %ls", last);
+    CloseServiceHandle(h);
+    ngone++;
+    swprintf(n, 64, L"TfsLiss%d", ++piece);   /* before every TfsList */
+    CloseServiceHandle(make(n, L"run"));
+    if (piece % 2) { h = OpenServiceW(scm, n, SERVICE_ALL_ACCESS); CHECK(h && DeleteService(h), "delete %ls", n); CloseServiceHandle(h); }   /* once the numbers stay, once not */
+}
+/* the program's output while this program lengthens the display name of a running service between its size call and its
+ * data call (TITANIA_TEST_SCM_LOOK=TfsLook: a list waits 500 ms at that service, after it read its name) */
+static void grown(const WCHAR *cmdline, const WCHAR *find)
+{
+    static char got[65536]; WCHAR cl[512], p[MAX_PATH], longer[251]; char l[128];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; HANDLE r, w; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi; DWORD n, len = 0;
+    SC_HANDLE h = OpenServiceW(scm, L"TfsLook", SERVICE_CHANGE_CONFIG);
+    CHECK(h && ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"TfsLook"), "short");
+    CreatePipe(&r, &w, &sa, 1 << 20);
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = w;
+    wcscpy(cl, cmdline);
+    CHECK(CreateProcessW(NULL, cl, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "%ls", cmdline);
+    CloseHandle(w);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%lu\\wchan", pi.dwProcessId, pi.dwThreadId);
+    int waits = 0;
+    for (; !waits && WaitForSingleObject(pi.hProcess, 2); ) {
+        FILE *f = _wfopen(p, L"r");
+        if (f) { if (fgets(l, sizeof l, f)) waits = strstr(l, "nanosleep") != NULL; fclose(f); }
+    }
+    CHECK(waits, "%ls does not look at TfsLook", cmdline);
+    for (int i = 0; i < 250; i++) longer[i] = 'x';
+    longer[250] = 0;
+    memcpy(longer, L"TfsLook", 7 * sizeof(WCHAR));
+    CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, longer), "long");
+    while (len < sizeof got - 1 && ReadFile(r, got + len, sizeof got - 1 - len, &n, NULL) && n) len += n;
+    got[len] = 0;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    WCHAR *wide = calloc(len + 1, 2);
+    MultiByteToWideChar(CP_ACP, 0, got, -1, wide, len + 1);
+    CHECK(wcsstr(wide, find), "%ls: no %ls in %lu bytes: %.300s", cmdline, find, len, got);
+    free(wide); CloseHandle(r); CloseServiceHandle(h);
+}
+static void part_list(void)
+{
+    static WCHAR all[256][256], n[256][256], name[64];
+    if (GetEnvironmentVariableW(L"TITANIA_TEST_SCM_LOOK", name, 64)) {
+        SC_HANDLE h = make(L"TfsLook", L"run");
+        CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+        grown(L"net.exe start", L"TfsLook");
+        grown(L"sc.exe query", L"SERVICE_NAME: TfsLook");
+        grown(L"tasklist.exe /svc", L"TfsLook");
+        return;
+    }
+    for (int i = 0; i < 24; i++) { swprintf(name, 64, L"TfsList%02d", i); CloseServiceHandle(make(name, L"run")); }
+    for (int ex = 0; ex < 2; ex++) {
+        int na = in_pieces(all, 256, ex, NULL);
+        ngone = 0;
+        int nn = in_pieces(n, 256, ex, come_and_go);
+        CHECK(ngone >= 2, "%d deleted in between", ngone);
+        for (int i = 0; i < na; i++) {
+            int seen = 0;
+            for (int k = 0; k < nn; k++) seen += !wcscmp(all[i], n[k]);
+            CHECK(seen == 1, "Ex %d: %ls is listed %d times", ex, all[i], seen);
+        }
+        for (int i = 1; i < nn; i++) CHECK(_wcsicmp(n[i - 1], n[i]) < 0, "Ex %d: %ls after %ls", ex, n[i], n[i - 1]);
+    }
+}
+
+/* ---- sessions ---- */
+static HANDLE sess_mutex, sess_mutex_g;
+/* what the program "where" wrote down; it wrote it once */
+static void was(const WCHAR *log, const char *want)
+{
+    char l[8192] = "";
+    BOOL ran = starts(log, 1);
+    Sleep(50);   /* (the line's end) */
+    log_lines(log, NULL, 0, l);
+    l[strcspn(l, "\r\n")] = 0;
+    printf("%ls: %s\n", log, l);
+    CHECK(ran && strstr(l, want), "%ls: %s, not %s", log, l, want);
+}
+#define IN_USER "session=1 wts=1 token=1 visible=1 local=1 global=1 window=1"
+#define IN_ZERO "session=0 wts=0 token=0 visible=0 local=0 global=1 window="
+static DWORD run(const WCHAR *fmt, ...)
+{
+    WCHAR cl[4 * MAX_PATH]; va_list a; DWORD code = 99; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    va_start(a, fmt); _vsnwprintf(cl, 4 * MAX_PATH, fmt, a); va_end(a);
+    CHECK(CreateProcessW(NULL, cl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "%ls", cl);
+    WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code;
+}
+static void part_parent(void)
+{
+    HANDLE own, user = NULL, low = NULL, p;
+    SC_HANDLE h = make(L"TfsParent", L"parent");
+    CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    CHECK(starts(L"svc-done", 1), "the service's programs");
+    was(L"svc-done", "1 0");
+    was(L"svc-explorer", IN_ZERO);   /* (Win11 26100, question 133: a service's child stays in session 0 whatever parent it names) */
+    was(L"svc-plain", IN_ZERO);
+    was(L"svc-user", IN_USER);       /* (bug: its token said session 0) */
+    was(L"svc-both", IN_ZERO);
+    stop(h);
+    /* the token of the parent: not elevated; one privilege; Low integrity */
+    static const char *const want[] = { "elevated=0 il=8192", " privs=1", "elevated=1 il=4096" };   /* (bug: this program's, elevated and High) */
+    BYTE sid[] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 16, 0, 0 };
+    TOKEN_MANDATORY_LABEL lab = { { sid, SE_GROUP_INTEGRITY } };
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own) && CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &user), "a token with one privilege");
+    CHECK(DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &low) && SetTokenInformation(low, TokenIntegrityLevel, &lab, sizeof lab), "a Low token");
+    CHECK(!run(L"schtasks.exe /create /f /tn TfsParent /sc once /st 23:59 /tr \"\\\"%ls\\\" failsleep %ls parent0\"", self, dir) && !run(L"schtasks.exe /run /tn TfsParent"), "the user's own token: a task's");
+    for (int i = 0; i < 3; i++) {
+        WCHAR cmd[3 * MAX_PATH], log[32]; char pid[32] = ""; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+        swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failsleep %ls parent%d", self, dir, i);
+        CHECK(!i || CreateProcessAsUserW(i == 1 ? user : low, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "a parent");
+        swprintf(log, 32, L"parent%d", i);
+        CHECK(starts(log, 1), "%ls", log);
+        Sleep(50);
+        log_lines(log, NULL, 0, pid);
+        p = OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_TERMINATE, FALSE, atoi(pid));
+        swprintf(log, 32, L"by-parent%d", i);
+        CHECK(p && start_where(log, p, NULL), "%ls", log);
+        was(log, want[i]);
+        TerminateProcess(p, 0);
+    }
+    /* a job of this program: its child is in it, one with explorer.exe as the parent is not (Win11 26100, question 133) */
+    HANDLE job = CreateJobObjectW(NULL, NULL), ex = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, process(L"explorer.exe", NULL));
+    CHECK(AssignProcessToJobObject(job, GetCurrentProcess()), "in a job");
+    CHECK(start_where(L"in-job", NULL, NULL) && ex && start_where(L"in-explorers", ex, NULL), "children");
+    was(L"in-job", " job=1");
+    was(L"in-explorers", " job=0");   /* (bug: in this program's job) */
+    CHECK(start_where(L"by-self", GetCurrentProcess(), NULL), "by-self");
+    was(L"by-self", "elevated=1 il=12288");
+}
+/* Windows 11 26100, question 133: a task with InteractiveToken runs in the user's session, with S4U and as SYSTEM in session 0;
+ * each in a job, and its children only in the user's session. TASK_LOGON_TYPE page: INTERACTIVE_TOKEN_OR_PASSWORD is "identical to
+ * TASK_LOGON_PASSWORD" */
+static void part_tasks(void)
+{
+    static const struct { const WCHAR *name, *opt, *principal; const char *want; } t[] = {
+        { L"plain", L"", NULL, IN_USER " elevated=0" }, { L"highest", L"/rl HIGHEST", NULL, IN_USER " elevated=1" },
+        { L"it", L"/ru me /rp x /it", NULL, IN_USER },
+        { L"system", L"/ru SYSTEM", NULL, IN_ZERO }, { L"np", L"/np", NULL, IN_ZERO }, { L"rp", L"/ru me /rp x", NULL, IN_ZERO },
+        { L"x-token", NULL, L"<LogonType>InteractiveToken</LogonType>", IN_USER },
+        { L"x-token-system", NULL, L"<UserId>S-1-5-18</UserId><LogonType>InteractiveToken</LogonType>", IN_ZERO },
+        { L"x-local", NULL, L"<UserId>S-1-5-19</UserId>", IN_ZERO }, { L"x-s4u", NULL, L"<LogonType>S4U</LogonType>", IN_ZERO },
+        { L"x-password", NULL, L"<LogonType>Password</LogonType>", IN_ZERO }, { L"x-either", NULL, L"<LogonType>InteractiveTokenOrPassword</LogonType>", IN_ZERO },
+        /* not documented, and as before wave 1440 */
+        { L"x-none", NULL, L"", IN_ZERO }, { L"x-group", NULL, L"<GroupId>S-1-5-32-545</GroupId>", IN_ZERO },
+    };
+    WCHAR me[256], opt[512], path[MAX_PATH]; DWORD n = 256;
+    GetUserNameW(me, &n);
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        if (t[i].opt) {
+            wcscpy(opt, t[i].opt);
+            if (!wcsncmp(opt, L"/ru me", 6)) swprintf(opt, 512, L"/ru \"%ls\"%ls", me, t[i].opt + 6);
+            CHECK(!run(L"schtasks.exe /create /f /tn Tfs-%ls /sc once /st 23:59 %ls /tr \"\\\"%ls\\\" family %ls task-%ls\"", t[i].name, opt, self, dir, t[i].name), "create %ls", t[i].name);
+        } else {
+            swprintf(path, MAX_PATH, L"%ls\\task.xml", dir);
+            FILE *f = _wfopen(path, L"w");
+            fprintf(f, "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Triggers/><Principals><Principal id=\"Author\">%ls</Principal></Principals>"
+                       "<Settings/><Actions Context=\"Author\"><Exec><Command>%ls</Command><Arguments>family %ls task-%ls</Arguments></Exec></Actions></Task>", t[i].principal, self, dir, t[i].name);
+            fclose(f);
+            CHECK(!run(L"schtasks.exe /create /f /tn Tfs-%ls /xml \"%ls\"", t[i].name, path), "create %ls", t[i].name);
+        }
+        CHECK(!run(L"schtasks.exe /run /tn Tfs-%ls", t[i].name), "run %ls", t[i].name);
+    }
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        static const WCHAR *const who[] = { L"", L"-child", L"-child-grandchild", L"-away", L"-own" };
+        WCHAR l[64]; BOOL user = !strncmp(t[i].want, "session=1", 9);
+        swprintf(l, 64, L"task-%ls-done", t[i].name);
+        was(l, "kid=1 away=1 own=1");
+        for (int k = 0; k < 5; k++) {
+            swprintf(l, 64, L"task-%ls%ls", t[i].name, who[k]);
+            was(l, t[i].want);
+            was(l, k == 0 || k == 4 || (user && k < 3) ? " job=1" : " job=0");   /* (bug: in no job) */
+        }
+    }
+}
+/* "start the game elevated without a prompt": a service runs, this program starts a task and ends; the task's program starts
+ * another one and ends. The script looks at what is left */
+static void part_stays(void)
+{
+    SC_HANDLE h = make(L"TfsStays", L"run");
+    CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    CHECK(!run(L"schtasks.exe /create /f /tn TfsGame /sc once /st 23:59 /rl HIGHEST /tr \"\\\"%ls\\\" launch %ls\"", self, dir), "create");
+    CHECK(!run(L"schtasks.exe /run /tn TfsGame"), "run");
+    CHECK(starts(L"sleep-launch", 1), "the game");
+}
+
 /* ---- a change that cannot be completed ---- */
 /* the script made TfsUndo's file a mount point and TfsUndoNew's a directory: storing fails at its last step, the rename */
 static void part_undo(int step)
@@ -903,8 +1205,12 @@ int main(void)
         return 0;
     }
     if (!wcscmp(argv[1], L"launch")) { what = L"launch"; failsleep(); return fails; }   /* a task that starts a program and ends */
+    if (!wcscmp(argv[1], L"where")) return where(argv[3]);
+    if (!wcscmp(argv[1], L"family")) return family(argv[3]);
+    if (!wcscmp(argv[1], L"kid")) { where(argv[3]); return !relative(L"where", argv[3], L"grandchild", 0, NULL); }
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     CHECK(scm != NULL, "SCM");
+    sess_mutex = CreateMutexW(NULL, FALSE, L"TfsSessMutex"); sess_mutex_g = CreateMutexW(NULL, FALSE, L"Global\\TfsSessMutexG");
     if (!wcscmp(argv[1], L"racechild")) {
         go = CreateEventW(NULL, FALSE, FALSE, L"TfsGo"); done = CreateEventW(NULL, FALSE, FALSE, L"TfsDone");
         SetEvent(done);
@@ -921,6 +1227,10 @@ int main(void)
     else if (!wcscmp(argv[1], L"early")) part_early();
     else if (!wcscmp(argv[1], L"last")) part_last();
     else if (!wcscmp(argv[1], L"look")) part_look();
+    else if (!wcscmp(argv[1], L"list")) part_list();
+    else if (!wcscmp(argv[1], L"parent")) part_parent();
+    else if (!wcscmp(argv[1], L"tasks")) part_tasks();
+    else if (!wcscmp(argv[1], L"stays")) part_stays();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
@@ -928,6 +1238,9 @@ int main(void)
         SC_HANDLE h = OpenServiceW(scm, L"TfsUp", SERVICE_ALL_ACCESS);
         CHECK(h && query(h).dwCurrentState == SERVICE_RUNNING, "the service was stopped while this program was loading: state %lu", query(h).dwCurrentState);
         if (h && query(h).dwCurrentState == SERVICE_RUNNING) stop(h);
+    } else if (!wcscmp(argv[1], L"stayed")) {
+        SC_HANDLE h = OpenServiceW(scm, L"TfsStays", SERVICE_ALL_ACCESS);
+        CHECK(h && query(h).dwCurrentState == SERVICE_RUNNING, "the service was stopped while a task's program ran: state %lu", query(h).dwCurrentState);
     } else { printf("FAIL: no part %ls\n", argv[1]); return 2; }
     printf(fails ? "TFS %ls: %d failures\n" : "TFS %ls OK\n", argv[1], fails);
     return fails != 0;

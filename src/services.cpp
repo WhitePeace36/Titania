@@ -2751,6 +2751,24 @@ template <class C> static void put_str(C *&p, const std::string &s, C **slot)
     memcpy(p, w.c_str(), n * sizeof(C)); p += n;
 }
 static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
+/* The resume handles this process was given: the position the list had reached, and the last service returned (its name; the
+ * handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
+ * that name (bug: at the position: a service deleted or created in between was left out or given twice). A handle that is
+ * none of ours is a position. */
+static pthread_mutex_t g_resume_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<DWORD, std::string> g_resume;
+static DWORD resume_handle(DWORD pos, const std::string &last)
+{
+    tt::ScopedLock l(g_resume_lock);
+    for (DWORD h = pos;; h += 0x10000) if (auto [it, fresh] = g_resume.emplace(h, last); fresh || it->second == last) return h;
+}
+static size_t resume_start(DWORD h, const std::vector<view> &list)
+{
+    tt::ScopedLock l(g_resume_lock);
+    auto it = g_resume.find(h);
+    if (it == g_resume.end()) return std::min<size_t>(h, list.size());
+    return std::upper_bound(list.begin(), list.end(), it->second, [](const std::string &n, const view &v) { return strcasecmp(n.c_str(), v.name.c_str()) < 0; }) - list.begin();
+}
 template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count,
                                              DWORD *resume, const std::string *group)
 {
@@ -2780,8 +2798,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     std::sort(pick.begin(), pick.end(), [](const view &a, const view &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
     const size_t P = sizeof(void *);
     size_t entry = ((ex ? 2 * P + 36 : 2 * P + 28) + P - 1) & ~(P - 1);   /* ENUM_SERVICE_STATUS(_PROCESS) */
-    size_t start = resume ? *resume : 0;
-    if (start > pick.size()) start = pick.size();
+    size_t start = resume ? resume_start(*resume, pick) : 0;
     auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
     size_t used = 0, n = 0;
     for (size_t i = start; i < pick.size(); i++) {
@@ -2808,7 +2825,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
             rest += entry + text_b;
         }
         *need = (DWORD)rest;
-        if (resume) *resume = (DWORD)(start + n);
+        if (resume && n) *resume = resume_handle((DWORD)(start + n), pick[start + n - 1].name);
         tt_set_last_error(ERROR_MORE_DATA_);
         return FALSE;
     }

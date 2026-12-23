@@ -42,7 +42,7 @@ disk-in)
     [ $ok = 1 ]; exit ;;
 *)
     shift
-    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck quiet old early last look up}; do
+    for part in ${*:-config config2 race actions wait held-control held-db held-sched held-stuck list quiet old early last look up}; do
         case $part in
         held-control)   # the lock file beside the service's socket, named as before wave 1440
             mkdir -p -m 700 "$XDG_RUNTIME_DIR/titania"
@@ -52,6 +52,7 @@ for b in b"tfsheld": h = (h ^ b) * 0x100000001b3 % 2**64
 print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG_RUNTIME_DIR/titania" "$P")" $part ;;
         held-db) hold "$P/services/scm.lock" $part ;;
         held-sched) hold "$P/services/schedule.lock" $part ;;
+        list) t list; ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t list; ended; unset TITANIA_TEST_SCM_LOOK ;;
         quiet) t quiet; ended; t quiet2 ;;
         old) t old; ended; touch -d '+1 hour' "$P/services/tfsoldahead.state"; t old2 ;;
         look) ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t look; ended; unset TITANIA_TEST_SCM_LOOK ;;
