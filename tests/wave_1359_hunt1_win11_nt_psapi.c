@@ -105,13 +105,17 @@ static void test_remote_psapi_and_process_info(const char *self_exe)
     snprintf(ev_name, sizeof ev_name, "Local\\w1359_child_%lu", (unsigned long)GetCurrentProcessId());
     HANDLE hEv = CreateEventA(NULL, TRUE, FALSE, ev_name);
     CHECK(hEv != NULL, "CreateEvent failed");
+    char up_name[80];
+    snprintf(up_name, sizeof up_name, "%s_up", ev_name);
+    HANDLE hUp = CreateEventA(NULL, TRUE, FALSE, up_name);   /* set when the child opens no more handles */
+    CHECK(hUp != NULL, "CreateEvent failed");
 
     char cmd[MAX_PATH + 128];
     snprintf(cmd, sizeof cmd, "\"%s\" --child %s", self_exe, ev_name);
     STARTUPINFOA si = { 0 }; si.cb = sizeof si;
     PROCESS_INFORMATION pi = { 0 };
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "CreateProcess failed (%lu)", GetLastError());
-    if (!pi.hProcess) { CloseHandle(hEv); return; }
+    if (!pi.hProcess) { CloseHandle(hUp); CloseHandle(hEv); return; }
 
     /* Wait until child signals it's loaded (poll EnumProcessModules up to 3s) */
     HMODULE cmods[64] = { 0 }; DWORD cneed = 0;
@@ -151,21 +155,32 @@ static void test_remote_psapi_and_process_info(const char *self_exe)
               "remote bad mod err=%lu", GetLastError());
     }
 
-    /* H1E-2: ProcessHandleInformation=51 on remote process */
+    /* H1E-2: ProcessHandleInformation=51 on remote process. Recorded on 26100 (sweep238, q1440.process.class_51.ALL_ACCESS.running):
+     * all handles of GetProcessHandleCount, exact ReturnLength; 16 bytes C0000004 with the exact length on x64, another on x86 */
     {
-        BYTE hbuf[32];
+        CHECK(WaitForSingleObject(hUp, 5000) == WAIT_OBJECT_0, "the child is up");
+        static ULONG_PTR hbuf[8192];
+        const ULONG row = sizeof(void *) == 8 ? 40u : 28u;
+        DWORD open = 0;
+        CHECK(GetProcessHandleCount(pi.hProcess, &open) && open > 0, "GetProcessHandleCount(child)=%lu", (unsigned long)open);
+        const ULONG full = (ULONG)(2 * sizeof(ULONG_PTR)) + open * row;
         memset(hbuf, 0xAA, sizeof hbuf);
         ULONG hrl = 0xdead;
-        NTSTATUS st = pQip(pi.hProcess, 51, hbuf, 16, &hrl);
+        NTSTATUS st = pQip(pi.hProcess, 51, hbuf, sizeof hbuf, &hrl);
+        CHECK(st == 0 && hrl == full, "remote cls=51 st=%#lx rl=%lu want=%lu", (unsigned long)st, (unsigned long)hrl, (unsigned long)full);
+        CHECK(hbuf[0] == open && hbuf[1] == 0, "remote cls=51 header %lu, %lu want=%lu, 0", (unsigned long)hbuf[0], (unsigned long)hbuf[1], (unsigned long)open);
+        for (DWORD i = 0; !st && i < open && i < hbuf[0]; i++) {
+            const ULONG_PTR hv = *(ULONG_PTR *)((BYTE *)&hbuf[2] + i * row);
+            CHECK(hv != 0 && !(hv & 3), "remote cls=51 row %lu handle=%#lx", (unsigned long)i, (unsigned long)hv);
+        }
+        hrl = 0xdead;
+        st = pQip(pi.hProcess, 51, hbuf, 16, &hrl);
 #ifdef _WIN64
-        CHECK(st == 0 && hrl == 16u, "remote cls=51 st=%#lx rl=%lu", (unsigned long)st, (unsigned long)hrl);
-        int all_zero = 1;
-        for (int i = 0; i < 16; i++) if (hbuf[i] != 0) all_zero = 0;
-        CHECK(all_zero, "remote cls=51 did not zero 16-byte header");
+        CHECK(st == (NTSTATUS)0xC0000004u && hrl == full, "remote cls=51 16 bytes st=%#lx rl=%lu", (unsigned long)st, (unsigned long)hrl);
         CHECK(pQip(pi.hProcess, 51, hbuf, 8, &hrl) == (NTSTATUS)0xC0000004u && hrl == 16u, "remote cls=51 short len");
         CHECK(pQip(pi.hProcess, 51, (void *)(ULONG_PTR)0x1000u, 16, &hrl) == (NTSTATUS)0xC0000005u, "remote cls=51 bad buf");
 #else
-        CHECK(st == (NTSTATUS)0xC0000231u, "i386 remote cls=51 st=%#lx", (unsigned long)st);
+        CHECK(st == (NTSTATUS)0xC0000004u && hrl && hrl != 0xdead && hrl != 16u && hrl != full, "i386 remote cls=51 16 bytes st=%#lx rl=%lu", (unsigned long)st, (unsigned long)hrl);
 #endif
     }
 
@@ -193,6 +208,7 @@ static void test_remote_psapi_and_process_info(const char *self_exe)
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    CloseHandle(hUp);
     CloseHandle(hEv);
 }
 
@@ -814,6 +830,10 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "--child") == 0) {
         HANDLE ev = OpenEventA(SYNCHRONIZE, FALSE, argv[2]);
         if (ev) {
+            char up_name[80];
+            snprintf(up_name, sizeof up_name, "%s_up", argv[2]);
+            HANDLE up = OpenEventA(EVENT_MODIFY_STATE, FALSE, up_name);
+            if (up) SetEvent(up);   /* (stays open: the count is final) */
             WaitForSingleObject(ev, 5000);
             CloseHandle(ev);
         }

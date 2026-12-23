@@ -6252,6 +6252,8 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
         if (at < win_at || at - win_at + t.object > win_n) {
             const ssize_t got = tt_pread_some(fd, window.data(), 8192, win_at = at & ~4095ull);
             win_n = got > 0 ? (size_t)got : 0;
+            /* (bug: with nothing mapped behind the first page the whole read fails, and its objects were left out) */
+            if (at - win_at + t.object > win_n && rd(at, window.data(), t.object)) { win_at = at; win_n = t.object; }
         }
         return at - win_at + t.object <= win_n ? &window[at - win_at] : nullptr;
     };
@@ -6312,14 +6314,14 @@ static bool remote_handles(DWORD pid, uint64_t start, const tt_handle_table &t, 
     return ok;
 }
 /* the handles of the process of a handle, for the classes that list one process's; false: it cannot be read. One that is
- * starting is waited for, as for its handle count */
+ * starting is waited for, as for its handle count; Steam's client, a host process, never has a table (bug: waited 5 s) */
 static bool process_handles(DWORD pid, std::vector<hrec> &out)
 {
     uint64_t start; tt_handle_table t; DWORD open;
     if (pid == (DWORD)tt_self_pid()) { live_handles(false, out); return true; }
     uint64_t n;
     if (!tt_process_handle_table(pid, &start, &t, &open) &&
-        (tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL) || !tt_process_handle_table(pid, &start, &t, &open))) return false;
+        (tt_process_scope(pid) != TT_SCOPE_PREFIX || tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL) || !tt_process_handle_table(pid, &start, &t, &open))) return false;
     return remote_handles(pid, start, t, false, out);
 }
 static std::vector<ULONG> process_handle_values(DWORD pid)

@@ -5,6 +5,7 @@
  * both architectures alike; and sweep238 (rows q1440.handles2, who, process): who is refused, the rights of classes 51 and 58.
  *   (no argument) all of it; an argument "Z:..." : the other process is that program (the other architecture's)
  *   stopped ["Z:..."]: its STOPME/CONTME lines obeyed (tests/run_tests.sh): the other process stopped from Linux
+ *   steam PID (tests/run_tests.sh): the Linux Steam client that a game is shown, a process that has no list to read
  *   cost [N [M]]: what a call costs with N more processes that have M more handles each (no test) */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -142,7 +143,10 @@ static int child(DWORD parent)
     CHECK(OpenProcessToken(me, TOKEN_QUERY, &h[TOKEN]));
     h[PARENT] = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parent);
     CHECK(DuplicateHandle(me, GetCurrentThread(), me, &h[THREAD], 0, FALSE, DUPLICATE_SAME_ACCESS));
-    for (int i = 0; i < sh->more; i++) CreateSemaphoreA(NULL, 0, 1, NULL);
+    for (int i = 0; i < sh->more; i += 2) {   /* (two handles each: test_many) */
+        HANDLE s = CreateSemaphoreA(NULL, 0, 1, NULL), d;
+        CHECK(DuplicateHandle(me, s, me, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    }
     HANDLE t[4];
     for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, storm, (void *)(ULONG_PTR)i, 0, NULL);
     t[3] = CreateThread(NULL, 0, lists_too, (void *)(ULONG_PTR)parent, 0, NULL);
@@ -422,6 +426,24 @@ static void check_quick(const PROCESS_INFORMATION *pi)
     CHECK(GetProcessHandleCount(pi->hProcess, &open) && open == all);
     free(l);
 }
+/* the Linux Steam client, shown as steam.exe: it is no process of ours, has no rows, and nobody waits for it (bug: 5 s) */
+static void test_steam(DWORD pid)
+{
+    HKEY k; ULONG ret = 0, r = 0; static __attribute__((aligned(16))) BYTE b[65536];
+    CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    CHECK(!RegSetValueExA(k, "pid", 0, REG_DWORD, (BYTE *)&pid, sizeof pid));
+    RegCloseKey(k);
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+    CHECK(h != NULL);
+    double t = ms();
+    const NTSTATUS_ st = pQIP(h, 51, b, sizeof b, &r);
+    LIST64 *l = list(64, &ret);
+    t = ms() - t;
+    printf("steam.exe %lu: %#lx, %lu rows, %.1f ms\n", pid, st, (ULONG)*(ULONG_PTR *)b, t);
+    CHECK(!st && !*(ULONG_PTR *)b && r == 2 * sizeof(ULONG_PTR) && t < 1000);
+    for (ULONG_PTR i = 0; l && i < l->Count; i++) if (l->e[i].Pid == pid) { CHECK(!"no rows of a process that is not ours"); break; }
+    free(l); CloseHandle(h);
+}
 static void linux_stop(DWORD pid, BOOL on)
 {
     printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
@@ -455,6 +477,23 @@ static void test_starting(void)
     free(l);
     TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 10000);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(ev);
+}
+/* Every handle is listed, wherever its object lies: on 32 bit 10000 objects fill several pieces of memory to the last page,
+ * with nothing mapped behind some (bug: when the read of two pages began at such a page, it failed and the handles there were
+ * left out). A part of the list, 1024 handles, has the objects of 16 handles in a row: with two handles each that is half a
+ * page, so some read begins at the last page */
+static void test_many(const char *prog)
+{
+    PROCESS_INFORMATION pi; ULONG ret; DWORD open = 0;
+    more_handles = 20000;
+    if (!start(prog, &pi)) return;
+    CHECK(GetProcessHandleCount(pi.hProcess, &open) && open > 20000);
+    LIST64 *l = list(64, &ret);
+    const ULONG all = check64(l, pi.dwProcessId, FALSE);
+    printf("%lu of %lu handles\n", all, open);
+    CHECK(all == open);
+    free(l);
+    finish(&pi);
 }
 static void test_ended(DWORD pid)
 {
@@ -502,6 +541,11 @@ int main(int argc, char **argv)
     if (!sh) { printf("no shared memory: %lu\n", GetLastError()); return 1; }
     if (is_child) return child((DWORD)strtoul(argv[3], NULL, 10));
     if (argc > 1 && !strcmp(argv[1], "cost")) { more_handles = argc > 3 ? atoi(argv[3]) : 0; cost(argc > 2 ? atoi(argv[2]) : 4); return 0; }
+    if (argc > 2 && !strcmp(argv[1], "steam")) {
+        test_steam((DWORD)strtoul(argv[2], NULL, 10));
+        printf(fails ? "%ld FAILURES\n" : "HANDLE_LIST_1440 OK\n", fails);
+        return fails != 0;
+    }
     const BOOL stopped = argc > 1 && !strcmp(argv[1], "stopped");
     const char *other = argc > 1 + stopped ? argv[1 + stopped] : self;
 
@@ -524,7 +568,7 @@ int main(int argc, char **argv)
         }
         finish(&pi);
         test_ended(pi.dwProcessId);
-        if (!stopped) test_starting();
+        if (!stopped) { test_starting(); test_many(other); }
     }
     printf(fails ? "%ld FAILURES\n" : "HANDLE_LIST_1440 OK\n", fails);
     return fails != 0;
