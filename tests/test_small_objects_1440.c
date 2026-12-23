@@ -62,7 +62,7 @@ static void test_hash(void)
 
 /* ---------------------------------------------------------------- IFileDialog::Unadvise */
 
-typedef struct { IFileDialogEvents iface; LONG refs; IFileDialog *fd; DWORD other; } Events;
+typedef struct { IFileDialogEvents iface; LONG refs; IFileDialog *fd; DWORD other; FDE_OVERWRITE_RESPONSE over; int overs; } Events;
 static HRESULT WINAPI ev_qi(IFileDialogEvents *t, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IFileDialogEvents)) { *out = t; IFileDialogEvents_AddRef(t); return S_OK; }
@@ -79,7 +79,7 @@ static ULONG WINAPI ev_release(IFileDialogEvents *t)
 static HRESULT WINAPI ev_simple(IFileDialogEvents *t, IFileDialog *fd) { (void)t; (void)fd; return S_OK; }
 static HRESULT WINAPI ev_changing(IFileDialogEvents *t, IFileDialog *fd, IShellItem *si) { (void)t; (void)fd; (void)si; return S_OK; }
 static HRESULT WINAPI ev_share(IFileDialogEvents *t, IFileDialog *fd, IShellItem *si, FDE_SHAREVIOLATION_RESPONSE *r) { (void)t; (void)fd; (void)si; (void)r; return S_OK; }
-static HRESULT WINAPI ev_over(IFileDialogEvents *t, IFileDialog *fd, IShellItem *si, FDE_OVERWRITE_RESPONSE *r) { (void)t; (void)fd; (void)si; (void)r; return S_OK; }
+static HRESULT WINAPI ev_over(IFileDialogEvents *t, IFileDialog *fd, IShellItem *si, FDE_OVERWRITE_RESPONSE *r) { (void)fd; (void)si; ((Events *)t)->overs++; *r = ((Events *)t)->over; return S_OK; }
 static IFileDialogEventsVtbl ev_vtbl = { ev_qi, ev_addref, ev_release, ev_simple, ev_changing, ev_simple, ev_simple, ev_share, ev_simple, ev_over };
 
 static void test_unadvise(void)
@@ -90,7 +90,7 @@ static void test_unadvise(void)
     CHECK(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void **)&fd) == S_OK && fd);
     if (!fd) return;
     for (int i = 0; i < 3; i++) {
-        e[i] = (Events){ { &ev_vtbl }, 1, NULL, 0 };
+        e[i] = (Events){ { &ev_vtbl }, 1, NULL, 0, FDEOR_DEFAULT, 0 };
         CHECK(IFileDialog_Advise(fd, &e[i].iface, &c[i]) == S_OK && e[i].refs == 2);
     }
     e[1].fd = fd; e[1].other = c[0];   /* the Release of the second one takes the first one out */
@@ -429,6 +429,9 @@ static int has_text(const WCHAR *dir, const WCHAR *name, const char *text)
     CloseHandle(h);
     return n == strlen(text) && !memcmp(b, text, n);
 }
+static const WCHAR *show_title;
+static const WCHAR *show_ext;
+static Events *show_events;
 static HRESULT show(REFCLSID cls, IShellItem *folder, FILEOPENDIALOGOPTIONS fos, const WCHAR *name, WCHAR **path)
 {
     IFileDialog *fd = NULL;
@@ -438,6 +441,10 @@ static HRESULT show(REFCLSID cls, IShellItem *folder, FILEOPENDIALOGOPTIONS fos,
     IFileDialog_SetFolder(fd, folder);
     if (fos) IFileDialog_SetOptions(fd, fos);
     if (name) IFileDialog_SetFileName(fd, name);
+    if (show_title) IFileDialog_SetTitle(fd, show_title);
+    if (show_ext) IFileDialog_SetDefaultExtension(fd, show_ext);
+    DWORD cookie = 0;
+    if (show_events) IFileDialog_Advise(fd, &show_events->iface, &cookie);
     HRESULT hr = IFileDialog_Show(fd, NULL);
     if (hr == S_OK) {
         CHECK(IFileDialog_GetResult(fd, &si) == S_OK && IShellItem_GetDisplayName(si, SIGDN_FILESYSPATH, path) == S_OK);
@@ -445,6 +452,58 @@ static HRESULT show(REFCLSID cls, IShellItem *folder, FILEOPENDIALOGOPTIONS fos,
     } else CHECK(IFileDialog_GetResult(fd, &si) == E_UNEXPECTED);
     IFileDialog_Release(fd);
     return hr;
+}
+/* a host folder whose name has a colon, as the network folders of the desktop have (tests/run_tests.sh makes it) */
+static void test_colon_folder(void)
+{
+    WCHAR dir[MAX_PATH], file[MAX_PATH], want[MAX_PATH], *path = NULL;
+    OPENFILENAMEW o;
+    IShellItem *folder = NULL;
+    GetCurrentDirectoryW(MAX_PATH, dir);
+    wcscat(dir, L"\\so:share=docs");
+    file[0] = 0; init_ofn(&o, file, dir, L"open");
+    swprintf(want, MAX_PATH, L"%ls\\open-f0-cnone.txt", dir);
+    CHECK(GetOpenFileNameW(&o) && !_wcsicmp(file, want));
+    wcscpy(file, L"note.txt"); init_ofn(&o, file, dir, L"save");
+    CHECK(GetSaveFileNameW(&o));
+    write_text(file, "saved");
+    CHECK(has_text(dir, L"note.txt", "saved"));
+    CHECK(SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&folder) == S_OK && folder);
+    if (!folder) return;
+    CHECK(show(&CLSID_FileOpenDialog, folder, 0, NULL, &path) == S_OK && path && !_wcsicmp(path, want));
+    CoTaskMemFree(path);
+    CHECK(show(&CLSID_FileOpenDialog, folder, FOS_PICKFOLDERS, NULL, &path) == S_OK && path && !_wcsicmp(path, dir));
+    CoTaskMemFree(path);
+    IShellItem_Release(folder);
+}
+/* names that differ from an existing one in case only, or become an existing one with the default extension */
+static const struct { const WCHAR *name, *ext; } names[] = { { L"readme.txt", NULL }, { L"readme", L"txt" } };
+static IShellItem *case_folder(WCHAR *dir, WCHAR *want)   /* a folder with README.txt */
+{
+    IShellItem *folder = NULL;
+    GetCurrentDirectoryW(MAX_PATH, dir);
+    wcscat(dir, L"\\socase");
+    CHECK(CreateDirectoryW(dir, NULL));
+    swprintf(want, MAX_PATH, L"%ls\\README.txt", dir); write_text(want, "old");
+    CHECK(SHCreateItemFromParsingName(dir, NULL, &IID_IShellItem, (void **)&folder) == S_OK && folder);
+    if (!folder) ExitProcess(1);
+    return folder;
+}
+static void test_other_case(void)
+{
+    WCHAR dir[MAX_PATH], file[MAX_PATH], want[MAX_PATH], *path = NULL;
+    OPENFILENAMEW o;
+    IShellItem *folder = case_folder(dir, want);
+    for (int i = 0; i < 2; i++) {
+        wcscpy(file, names[i].name); init_ofn(&o, file, dir, L"save"); o.lpstrDefExt = names[i].ext;
+        CHECK(GetSaveFileNameW(&o) && !_wcsicmp(file, want));
+        show_ext = names[i].ext;
+        CHECK(show(&CLSID_FileSaveDialog, folder, FOS_NOCHANGEDIR, names[i].name, &path) == S_OK && path && !_wcsicmp(path, want));
+        CoTaskMemFree(path);
+    }
+    show_ext = NULL;
+    IShellItem_Release(folder);
+    CHECK(has_text(dir, L"README.txt", "old") && DeleteFileW(want) && RemoveDirectoryW(dir));
 }
 static void test_dialog(void)
 {
@@ -523,7 +582,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     CoInitialize(NULL);
-    if (argc > 1 && !strcmp(argv[1], "dialog")) test_dialog();
+    if (argc > 1 && !strcmp(argv[1], "dialog")) { test_dialog(); test_colon_folder(); test_other_case(); }
     else {
         test_hash();
         test_unadvise();
