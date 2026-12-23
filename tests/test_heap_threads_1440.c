@@ -331,33 +331,92 @@ static void test_many_heaps(void)
     for (int i = 0; i < 4; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
 }
 
+static void shuffle(BYTE **p, int n)
+{
+    static unsigned r = 1;
+    for (int i = n - 1; i > 0; i--) {
+        r = r * 1664525 + 1013904223;
+        int j = (int)(((ULONGLONG)r * (i + 1)) >> 32);
+        BYTE *x = p[i]; p[i] = p[j]; p[j] = x;
+    }
+}
 /* freed in random order: the slabs go back all the same */
 static void test_free_in_disorder(void)
 {
     static BYTE *p[400000];
     static const struct { int n; SIZE_T size; } t[] = { { 400000, 48 }, { 80000, 256 }, { 24000, 1000 }, { 6000, 4000 } };
     HANDLE h = slab_heap(48);
-    unsigned r = 1;
     int sum = 0;
     for (int k = 0; k < 4; k++) {
         int n = t[k].n;
         for (int i = 0; i < n; i++) p[i] = HeapAlloc(h, 0, t[k].size);
-        for (int i = n - 1; i > 0; i--) {
-            r = r * 1664525 + 1013904223;
-            int j = (int)(((ULONGLONG)r * (i + 1)) >> 32);
-            BYTE *x = p[i]; p[i] = p[j]; p[j] = x;
-        }
+        shuffle(p, n);
         for (int i = 0; i < n; i++) HeapFree(h, 0, p[i]);
         int left = regions(h);
-        CHECK(left - sum <= 72, "%d x %d bytes freed in random order: %d regions left", n, (int)t[k].size, left - sum);
+        CHECK(left - sum <= 40, "%d x %d bytes freed in random order: %d regions left", n, (int)t[k].size, left - sum);
         sum = left;
     }
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+
+    /* 40 sizes, 30 slabs of each: the limit is one for all of them */
+    h = slab_heap(48);
+    for (int k = 1; k <= 40; k++) {
+        int n = 30 * 65000 / (k * 100 + 16);
+        for (int i = 0; i < n; i++) p[i] = HeapAlloc(h, 0, k * 100);
+        shuffle(p, n);
+        for (int i = 0; i < n; i++) HeapFree(h, 0, p[i]);
+    }
+    CHECK(regions(h) <= 60, "40 sizes one after the other: %d regions left", regions(h));
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+
+/* threads that free a part of the blocks and then have nothing to do keep little back when the others are freed */
+#define WORKERS 4
+static BYTE *g_block[1200000];
+static HANDLE g_idle, g_go_on;
+static DWORD WINAPI free_a_part(void *a)
+{
+    int me = (int)(INT_PTR)a, n = sizeof g_block / sizeof *g_block;
+    for (int i = me; i < n; i += 16) HeapFree(GetProcessHeap(), 0, g_block[i]);
+    ReleaseSemaphore(g_idle, 1, NULL);
+    WaitForSingleObject(g_go_on, INFINITE);
+    return 0;
+}
+static void test_idle_threads(void)
+{
+    static const SIZE_T size[] = { 32, 48, 64, 96, 128, 200 };
+    HANDLE h = GetProcessHeap(), t[WORKERS];
+    int n = sizeof g_block / sizeof *g_block, before = regions(h);
+    g_idle = CreateSemaphoreA(NULL, 0, WORKERS, NULL); g_go_on = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < n; i++) g_block[i] = HeapAlloc(h, 0, size[i % 6]);
+    int all = regions(h) - before;
+    shuffle(g_block, n);
+    for (int i = 0; i < WORKERS; i++) t[i] = CreateThread(NULL, 0, free_a_part, (void *)(INT_PTR)i, 0, NULL);
+    for (int i = 0; i < WORKERS; i++) CHECK(WaitForSingleObject(g_idle, 30000) == WAIT_OBJECT_0, "worker %d", i);
+    for (int i = 0; i < n; i++) if (i % 16 >= WORKERS) HeapFree(h, 0, g_block[i]);
+    int left = regions(h) - before;
+    CHECK(all > 1500 && left <= 72 * WORKERS + 40, "%d regions, after %d idle threads freed a part and this one the rest %d", all, WORKERS, left);
+    SetEvent(g_go_on);
+    for (int i = 0; i < WORKERS; i++) { WaitForSingleObject(t[i], INFINITE); CloseHandle(t[i]); }
+    CHECK(HeapValidate(h, 0, NULL), "the process heap");
+}
+/* most blocks of a size are gone and the slabs of the others lie there half empty: a thread is as fast as before */
+static void test_thinned_out(void)
+{
+    static struct blocks b;
+    HANDLE h = slab_heap(48);
+    int n = 80000;
+    for (int i = 0; i < n; i++) g_block[i] = HeapAlloc(h, 0, 48);
+    for (int i = 0; i < n; i++) if (i % 8) HeapFree(h, 0, g_block[i]);
+    b.heap = h; b.size = 48; b.n = 256;
+    on_thread(rounds_then_256, &b);
+    for (int i = 0; i < n; i += 8) HeapFree(h, 0, g_block[i]);
     CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
 }
 
 /* the program clears part of a slab's list of free blocks (a stray write): some are lost, none is made up. The list is found
  * by its contents after every second block was freed; another layout has nothing to clear */
-static void test_stray_write(void)
+static void test_stray_write(int set)   /* set: it writes ones there, and live blocks look free */
 {
     static struct blocks b, more;
     static BYTE *live[4096];
@@ -373,12 +432,12 @@ static void test_stray_write(void)
     }
     HeapCompact(h, 0);
     for (int i = 0; i + 16 <= 384 && !lost; i += 4)
-        if (is_all(slab + i, 0, 16, 0x55) || is_all(slab + i, 0, 16, 0xAA)) { memset(slab + i + 4, 0, 8); lost = 1; }
+        if (is_all(slab + i, 0, 16, 0x55) || is_all(slab + i, 0, 16, 0xAA)) { memset(slab + i + 4, set ? 0xFF : 0, 8); lost = 1; }
     alloc_n(&more);
     for (int i = 0; i < more.n; i++) if (more.p[i]) memset(more.p[i], 0x22, 48);
     int bad = 0;
     for (int i = 0; i < n; i++) bad += !is_all(live[i], 0, 48, 0xFF);
-    CHECK(!bad, "%d live blocks overwritten by new ones after a stray write", bad);
+    CHECK(!bad, "%d live blocks overwritten by new ones after a stray write of %s", bad, set ? "ones" : "zeros");
     HeapDestroy(h);
 }
 
@@ -537,7 +596,10 @@ int main(void)
     test_many_live();
     test_many_heaps();
     test_free_in_disorder();
-    test_stray_write();
+    test_stray_write(0);
+    test_stray_write(1);
+    test_idle_threads();
+    test_thinned_out();
     test_many_threads();
     test_walk_beside(0);
     test_walk_beside(1);
