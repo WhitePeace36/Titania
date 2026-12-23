@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
+#include "util/ldr_walk.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -1544,7 +1545,10 @@ struct remote_mod {
     void *entry_point;
 };
 
-static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mod> &out, DWORD *err_out)
+static bool still_there(int pidfd);
+extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
+/* *moving: the process is there and its list was read, but it kept changing (every reading: tt_ldr_walk) */
+static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mod> &out, DWORD *err_out, bool *moving = nullptr)
 {
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     K32(pRPM, rpm_t, "ReadProcessMemory");
@@ -1556,6 +1560,45 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
         SIZE_T got = 0;
         return addr && pRPM(hp, (const void *)addr, buf, len, &got) && got == len;
     };
+    pid_t vpid = 0; int pidfd = -1;
+    tt::Ref hold = tt::handle(hp, TT_OBJ_PROCESS);
+    if (tt_vm_target_nt(hp, 0x10 /* PROCESS_VM_READ */, &vpid)) { *err_out = ERROR_PARTIAL_COPY; return false; }
+    if (hold) pidfd = hold->u.process.pidfd;
+    /* one system call for the pieces; one by one through ReadProcessMemory, which knows more kinds of memory, if that fails */
+    auto gather = [&](const tt_ldr_part *part, int n) -> bool {
+        struct iovec l[TT_LDR_PARTS], r[TT_LDR_PARTS]; size_t sum = 0;
+        for (int i = 0; i < n; i++) {
+            if (!part[i].at || part[i].at > ~(uintptr_t)0 - part[i].n) return false;
+            l[i] = { part[i].to, part[i].n }; r[i] = { (void *)(uintptr_t)part[i].at, part[i].n }; sum += part[i].n;
+        }
+        if (vpid && process_vm_readv(vpid, l, (unsigned long)n, r, (unsigned long)n, 0) == (ssize_t)sum) return true;
+        for (int i = 0; i < n; i++) if (!rread((uintptr_t)part[i].at, part[i].to, part[i].n)) return false;
+        return true;
+    };
+    auto finish = [&](bool ok, const std::vector<tt_ldr_mod> &found) -> bool {
+        bool there = still_there(pidfd);   /* (ended: its pid, and what was read, may be another's) */
+        if (!ok || !there) { *err_out = ERROR_PARTIAL_COPY; if (moving) *moving = there; return false; }
+        out.reserve(found.size());
+        for (const tt_ldr_mod &f : found) {
+            remote_mod rm = {};
+            MODULEENTRY32W_ &m = rm.me;
+            m.dwSize = sizeof m;
+            m.th32ModuleID = 1;
+            m.th32ProcessID = pid;
+            m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
+            m.modBaseAddr = (BYTE *)(uintptr_t)f.base;
+            m.modBaseSize = f.size;
+            m.hModule = (HMODULE)(uintptr_t)f.base;
+            rm.entry_point = (void *)(uintptr_t)f.entry;
+            copy_wstr(m.szExePath, (const WCHAR *)f.full.c_str(), 260);
+            copy_wstr(m.szModule, (const WCHAR *)f.name.c_str(), 256);
+            if (!m.szExePath[0]) copy_wstr(m.szExePath, m.szModule, 260);
+            if (!m.szModule[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
+            out.push_back(rm);
+        }
+        return true;
+    };
+    std::vector<tt_ldr_mod> found;
     if (TT_64 && is32 > 0) {
         ULONG_PTR peb32 = 0;
         if (tt_nt_query_info_process_internal(hp, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr) || !peb32) {
@@ -1570,52 +1613,13 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
         struct LE32 { uint32_t Flink, Blink; };
         struct US32 { USHORT Length, MaximumLength; uint32_t Buffer; };
         struct LDR32 {
-            LE32 InLoad, InMem, InInit;
+            LE32 InLoadOrderLinks, InMem, InInit;
             uint32_t DllBase, EntryPoint, SizeOfImage;
             US32 FullDllName, BaseDllName;
         };
         static_assert(offsetof(LDR32, DllBase) == 0x18 && offsetof(LDR32, FullDllName) == 0x24 && offsetof(LDR32, BaseDllName) == 0x2C, "LDR32");
         uintptr_t head = (uintptr_t)ldr32 + 0x0Cu /* PEB_LDR_DATA32.InLoadOrderModuleList */;
-        LE32 le = {};
-        if (!rread(head, &le, sizeof le)) { *err_out = ERROR_PARTIAL_COPY; return false; }
-        size_t steps = 0;
-        for (uintptr_t cur = (uintptr_t)le.Flink; cur && cur != head && out.size() < 4096 && steps++ < 4096;) {
-            LDR32 ent = {};
-            if (!rread(cur, &ent, sizeof ent)) break;
-            uintptr_t next = (uintptr_t)ent.InLoad.Flink;
-            if (next == cur) break;
-            cur = next;
-            if (!ent.DllBase) continue;
-            remote_mod rm = {};
-            MODULEENTRY32W_ &m = rm.me;
-            m.dwSize = sizeof m;
-            m.th32ModuleID = 1;
-            m.th32ProcessID = pid;
-            m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
-            m.modBaseAddr = (BYTE *)(uintptr_t)ent.DllBase;
-            m.modBaseSize = ent.SizeOfImage;
-            m.hModule = (HMODULE)(uintptr_t)ent.DllBase;
-            rm.entry_point = (void *)(uintptr_t)ent.EntryPoint;
-            if (ent.FullDllName.Length && ent.FullDllName.Buffer) {
-                size_t cnt = std::min<size_t>(ent.FullDllName.Length / 2, 259);
-                WCHAR tmp[260] = {};
-                if (rread((uintptr_t)ent.FullDllName.Buffer, tmp, cnt * 2)) {
-                    tmp[cnt] = 0;
-                    copy_wstr(m.szExePath, tmp, 260);
-                }
-            }
-            if (ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
-                size_t cnt = std::min<size_t>(ent.BaseDllName.Length / 2, 255);
-                WCHAR tmp[256] = {};
-                if (rread((uintptr_t)ent.BaseDllName.Buffer, tmp, cnt * 2)) {
-                    tmp[cnt] = 0;
-                    copy_wstr(m.szModule, tmp, 256);
-                    if (!m.szExePath[0]) copy_wstr(m.szExePath, tmp, 260);
-                }
-            }
-            if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
-            out.push_back(rm);
-        }
+        if (!finish(tt_ldr_walk<LDR32, LE32>(gather, head, found), found)) return false;
         /* Preserve caller-supplied path casing on the main module (Win11 GetFullPathName keeps input case). */
         uint32_t pp32 = 0;
         if (!out.empty() && out[0].me.szExePath[0] &&
@@ -1658,47 +1662,7 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
     ULONG_PTR ldr = 0;
     if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { *err_out = ERROR_PARTIAL_COPY; return false; }
     uintptr_t head = (uintptr_t)ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
-    LIST_ENTRY le = {};
-    if (!rread(head, &le, sizeof le)) { *err_out = ERROR_PARTIAL_COPY; return false; }
-    size_t steps = 0;
-    for (uintptr_t cur = (uintptr_t)le.Flink; cur && cur != head && out.size() < 4096 && steps++ < 4096;) {
-        LDR_DATA_TABLE_ENTRY ent = {};
-        if (!rread(cur, &ent, sizeof ent)) break;
-        uintptr_t next = (uintptr_t)ent.InLoadOrderLinks.Flink;
-        if (next == cur) break;
-        cur = next;
-        if (!ent.DllBase) continue;
-        remote_mod rm = {};
-        MODULEENTRY32W_ &m = rm.me;
-        m.dwSize = sizeof m;
-        m.th32ModuleID = 1;
-        m.th32ProcessID = pid;
-        m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
-        m.modBaseAddr = (BYTE *)ent.DllBase;
-        m.modBaseSize = ent.SizeOfImage;
-        m.hModule = (HMODULE)ent.DllBase;
-        rm.entry_point = ent.EntryPoint;
-        if (ent.FullDllName.Length && ent.FullDllName.Buffer) {
-            size_t cnt = std::min<size_t>(ent.FullDllName.Length / 2, 259);
-            WCHAR tmp[260] = {};
-            if (rread((uintptr_t)ent.FullDllName.Buffer, tmp, cnt * 2)) {
-                tmp[cnt] = 0;
-                copy_wstr(m.szExePath, tmp, 260);
-            }
-        }
-        if (ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
-            size_t cnt = std::min<size_t>(ent.BaseDllName.Length / 2, 255);
-            WCHAR tmp[256] = {};
-            if (rread((uintptr_t)ent.BaseDllName.Buffer, tmp, cnt * 2)) {
-                tmp[cnt] = 0;
-                copy_wstr(m.szModule, tmp, 256);
-                if (!m.szExePath[0]) copy_wstr(m.szExePath, tmp, 260);
-            }
-        }
-        if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
-        out.push_back(rm);
-    }
-    return true;
+    return finish(tt_ldr_walk<LDR_DATA_TABLE_ENTRY, LIST_ENTRY>(gather, head, found), found);
 }
 
 extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out)
@@ -1744,7 +1708,8 @@ static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENT
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(hp);
     std::vector<remote_mod> rmods;
-    bool ok = collect_remote_modules_h(hp, pid, rmods, err_out);
+    bool moving = false, ok = collect_remote_modules_h(hp, pid, rmods, err_out, &moving);
+    if (!ok && moving) *err_out = ERROR_BAD_LENGTH;   /* (documented for TH32CS_SNAPMODULE: the caller tries again) */
     pCH(hp);
     if (ok) {
 #ifdef __x86_64__

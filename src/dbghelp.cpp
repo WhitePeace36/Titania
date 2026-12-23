@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
+#include "util/ldr_walk.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "nt_internal.h"
@@ -5780,18 +5781,14 @@ void remote_modules(HANDLE p, std::vector<module_dump> &out)
     ULONG_PTR ldr = 0;
     if (!rread(p, (ULONG64)(uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) return;
     ULONG64 head = ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
-    LIST_ENTRY le;
-    if (!rread(p, head, &le, sizeof le)) return;
-    for (ULONG64 cur = (ULONG64)(uintptr_t)le.Flink; cur && cur != head && out.size() < 4096;) {
-        LDR_DATA_TABLE_ENTRY e;
-        if (!rread(p, cur, &e, sizeof e)) break;
-        cur = (ULONG64)(uintptr_t)e.InLoadOrderLinks.Flink;
-        if (!e.DllBase) continue;
-        module_dump m = {}; m.base = (ULONG64)(uintptr_t)e.DllBase; m.size = e.SizeOfImage;
-        std::vector<WCHAR> name(e.FullDllName.Length / 2 + 1, 0);
-        if (e.FullDllName.Length && rread(p, (ULONG64)(uintptr_t)e.FullDllName.Buffer, name.data(), e.FullDllName.Length)) {
-            char *u = tt_w2u(name.data(), -1); if (u) { m.name = u; free(u); }
-        }
+    std::vector<tt_ldr_mod> found;   /* (a list that never holds still: what the last reading had) */
+    tt_ldr_walk<LDR_DATA_TABLE_ENTRY, LIST_ENTRY>([&](const tt_ldr_part *part, int n) {
+        for (int i = 0; i < n; i++) if (!rread(p, part[i].at, part[i].to, part[i].n)) return false;
+        return true;
+    }, head, found);
+    for (const tt_ldr_mod &f : found) {
+        module_dump m = {}; m.base = f.base; m.size = f.size;
+        if (char *u = f.full.empty() ? nullptr : tt_w2u((const WCHAR *)f.full.c_str(), -1)) { m.name = u; free(u); }
         IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS nt;
         if (rread(p, m.base, &dos, sizeof dos) && dos.e_magic == 0x5A4D && rread(p, m.base + (ULONG64)dos.e_lfanew, &nt, sizeof nt) && nt.Signature == 0x4550) {
             m.checksum = nt.OptionalHeader.CheckSum; m.stamp = nt.FileHeader.TimeDateStamp;
