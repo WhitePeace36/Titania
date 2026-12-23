@@ -9321,10 +9321,15 @@ src/user32_misc.cpp            ^test_sec_read_twice_1440\b
 src/samlib.cpp                 ^test_sec_read_twice_1440\b
 src/ntdll_sec_syscalls.cpp     ^test_sec_read_twice_1440\b
 src/util/sa_copy.h             ^(test_sec_read_twice_1440|test_sd_refused_1440)\b
+src/file_path.cpp              ^(test_sec_read_twice_1440|test_sd_refused_1440)\b
 src/security_internal.h        ^test_sd_refused_1440\b
 src/security.cpp               ^test_sd_refused_1440\b
 src/security_objects.cpp       ^test_sd_refused_1440\b
 src/security_access.cpp        ^test_sd_refused_1440\b
+src/security_sd.cpp            ^test_sd_refused_1440\b
+src/security_aclapi.cpp        ^test_sd_refused_1440\b
+src/spawn.cpp                  ^test_sd_refused_1440\b
+src/console_output.cpp         ^test_sd_refused_1440\b
 src/advapi32_ext.cpp           ^test_sd_refused_1440\b
 src/file.cpp                   ^test_sd_refused_1440\b
 src/kernel32_ext.cpp           ^test_sd_refused_1440\b

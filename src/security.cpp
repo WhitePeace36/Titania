@@ -15,6 +15,7 @@
 #include "util/sid.h"
 #include "proclist.h"
 #include "util/random.h"
+#include "util/sa_copy.h"
 #include <unordered_map>
 #include <time.h>
 #include <new>
@@ -779,9 +780,10 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
     token_unref(n);
     return *out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
-static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
+static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, const void *sa, int level, int type, HANDLE *out)
 {
-    DWORD e = tt_sa_check(sa);
+    tt_sa_copy own;
+    DWORD e = own.check(sa, true);
     if (!e && !out) e = ERROR_INVALID_PARAMETER;
     if (!e && type != 1 && type != 2) e = ERROR_INVALID_PARAMETER;
     if (!e) e = duplicate_token(src, access, level, type, false, out);

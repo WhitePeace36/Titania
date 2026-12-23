@@ -178,6 +178,116 @@ static void create(void)
         }
     }
 }
+/* SACLs without SeSecurityPrivilege: these take an empty one (sweep182, q1440.sacl.*); a NULL one nobody takes */
+static void sacl(void)
+{
+    static const int some[] = { SACL_, SACL_EMPTY, SACL_NULL, SACL_NA };
+    static const char *const fn[] = { "CreateJobObjectW", "CreateJobObjectW.named", "CreateProcessW", "DuplicateTokenEx", "CreateConsoleScreenBuffer" };
+    WCHAR self[MAX_PATH];
+    HANDLE t;
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t), "OpenProcessToken %lu", GetLastError());
+    const BOOL con = AllocConsole();
+    TOKEN_PRIVILEGES on = { 1, { { { 0 }, SE_PRIVILEGE_ENABLED } } }, off = { 1 };
+    CHECK(LookupPrivilegeValueW(NULL, L"SeSecurityPrivilege", &on.Privileges[0].Luid), "LookupPrivilegeValueW %lu", GetLastError());
+    off.Privileges[0].Luid = on.Privileges[0].Luid;
+    for (int pv = 0; pv < 2; pv++) for (int f = 0; f < 5; f++) for (int i = 0; i < 4; i++) {
+        const int k = some[i];
+        const DWORD want = k == SACL_EMPTY ? 0 : f == 4 && k != SACL_NA ? ERROR_ACCESS_DENIED : pv && k != SACL_NA ? 0 : cases[k].err;
+        SECURITY_ATTRIBUTES sa = { sizeof sa, make(k), FALSE };
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        HANDLE h = NULL;
+        if (pv && (!AdjustTokenPrivileges(t, FALSE, &on, 0, NULL, NULL) || GetLastError())) { f = 5; break; }   /* not the administrator's token */
+        SetLastError(0xBAD);
+        switch (f) {
+        case 0: h = CreateJobObjectW(&sa, NULL); break;
+        case 1: h = CreateJobObjectW(&sa, L"sd_refused_1440_job"); break;
+        case 2: if (CreateProcessW(self, NULL, &sa, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) h = pi.hProcess; break;
+        case 3: if (!DuplicateTokenEx(t, TOKEN_ALL_ACCESS, &sa, SecurityImpersonation, TokenPrimary, &h)) h = NULL; break;
+        case 4: h = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, &sa, CONSOLE_TEXTMODE_BUFFER, NULL); if (h == INVALID_HANDLE_VALUE) h = NULL; break;
+        }
+        const DWORD e = GetLastError();
+        CHECK(!h == !!want && (h || e == want), "sacl.%s.%s.%s: %p, error %lu, not %lu", fn[f], pv ? "SeSecurityPrivilege_on" : "without_the_privilege", cases[k].name, (void *)h, e, want);
+        if (pi.hProcess) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hThread); }
+        if (h) CloseHandle(h);
+    }
+    AdjustTokenPrivileges(t, FALSE, &off, 0, NULL, NULL);
+    if (con) FreeConsole();
+    CloseHandle(t);
+}
+/* ACLs whose sizes do not fit: what the checks say, and the two functions that take the sizes as they are (sweep182,
+ * q1440.ace.*). The whole list is looked at first: a first ACE that grants does not help */
+static void ace(void)
+{
+    static const struct { const char *name; WORD size, count, ace1, ace2; BOOL good; int at, used; } t[] = {   /* at: of the last ACE, < 0: 87; used < 0: 87 */
+        { "valid", 28, 1, 20, 0, TRUE, 8, 28 }, { "AceSize_128_past_the_end.AclSize_28", 28, 1, 128, 0, FALSE, 8, 28 },
+        { "AceSize_128_past_the_end.AclSize_132", 132, 1, 128, 0, FALSE, 8, 132 }, { "AceSize_128_fits_exactly.AclSize_136", 136, 1, 128, 0, TRUE, 8, 136 },
+        { "AceSize_21_not_a_multiple.AclSize_64", 64, 1, 21, 0, FALSE, 8, 29 }, { "AceSize_24_larger_than_the_SID.AclSize_64", 64, 1, 24, 0, TRUE, 8, 32 },
+        { "AceSize_0", 28, 1, 0, 0, FALSE, 8, 8 }, { "AceSize_16_cuts_the_SID", 28, 1, 16, 0, FALSE, 8, 24 },
+        { "header_past_the_end.AclSize_8", 8, 1, 20, 0, FALSE, -8, -1 }, { "header_past_the_end.AclSize_9", 9, 1, 20, 0, FALSE, 8, 9 },
+        { "AclSize_27", 27, 1, 20, 0, FALSE, 8, 27 }, { "AclSize_30", 30, 1, 20, 0, TRUE, 8, 28 }, { "AclSize_7", 7, 1, 20, 0, FALSE, -8, -1 },
+        { "AclSize_0.no_ACE", 0, 0, 20, 0, FALSE, -1, 0 }, { "AclSize_4.no_ACE", 4, 0, 20, 0, FALSE, -1, 4 },
+        { "second_header_past_the_end.first_grants", 28, 2, 20, 20, FALSE, -28, -1 }, { "second_128_past_the_end.first_grants", 48, 2, 20, 128, FALSE, 28, 48 },
+        { "second_AceSize_0.first_grants", 48, 2, 20, 0, FALSE, 28, 28 }, { "first_AceSize_21.second_after_it", 64, 2, 21, 20, FALSE, 29, 49 },
+    };
+    LONG (WINAPI *nt_check)(void *, HANDLE, DWORD, GENERIC_MAPPING *, void *, DWORD *, DWORD *, LONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtAccessCheck");
+    GENERIC_MAPPING gm = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    HANDLE proc, imp, ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc) && DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp), "tokens %lu", GetLastError());
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+        static union { ACL acl; BYTE b[400]; } u;
+        const DWORD want = t[i].good ? 0 : ERROR_INVALID_ACL;
+        SECURITY_DESCRIPTOR sd;
+        memset(&u, 0, sizeof u);
+        u.acl.AclRevision = 2; u.acl.AclSize = t[i].size; u.acl.AceCount = t[i].count;
+        for (int n = 0, at = 8; n < 2; n++, at += t[i].ace1) {
+            const DWORD all = FILE_ALL_ACCESS;
+            if (n && t[i].count < 2) break;
+            memcpy(u.b + at + 2, n ? &t[i].ace2 : &t[i].ace1, 2);
+            memcpy(u.b + at + 4, &all, 4);
+            memcpy(u.b + at + 8, everyone, 12);
+        }
+        InitializeSecurityDescriptor(&sd, 1);
+        sd.Owner = sd.Group = me; sd.Control |= SE_DACL_PRESENT; sd.Dacl = &u.acl;
+        for (int f = 0; f < 5; f++) {
+            static const char *const fn[] = { "AccessCheck", "AccessCheckByType", "IsValidAcl", "IsValidSecurityDescriptor", "CreateEventW" };
+            SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+            DWORD g = 0x5A5A5A5A, pl = 1000;
+            BOOL st = 0x5A, ok = FALSE;
+            BYTE ps[1000];
+            HANDLE h;
+            SetLastError(0xBAD);
+            switch (f) {
+            case 0: ok = AccessCheck(&sd, imp, FILE_READ_DATA, &gm, (PRIVILEGE_SET *)ps, &pl, &g, &st); break;
+            case 1: ok = AccessCheckByType(&sd, NULL, imp, FILE_READ_DATA, NULL, 0, &gm, (PRIVILEGE_SET *)ps, &pl, &g, &st); break;
+            case 2: ok = IsValidAcl(&u.acl); break;
+            case 3: ok = IsValidSecurityDescriptor(&sd); break;
+            case 4: ok = (h = CreateEventW(&sa, TRUE, FALSE, NULL)) != NULL; if (h) CloseHandle(h); break;
+            }
+            CHECK(ok == t[i].good && (ok || GetLastError() == (f == 3 ? ERROR_INVALID_SECURITY_DESCR : want)), "ace.%s.%s: %d, error %lu", fn[f], t[i].name, ok, GetLastError());
+            CHECK(f > 1 || (ok ? g == FILE_READ_DATA && st == TRUE : g == 0x5A5A5A5A && st == 0x5A), "ace.%s.%s: %lx %d", fn[f], t[i].name, g, st);
+        }
+        DWORD g = 0x5A5A5A5A, pl = 1000;
+        LONG st = 0x5A;
+        BYTE ps[1000];
+        const LONG r = nt_check(&sd, imp, FILE_READ_DATA, &gm, ps, &pl, &g, &st);
+        CHECK(r == (t[i].good ? 0 : (LONG)0xC0000077) && (r ? g == 0x5A5A5A5A && st == 0x5A : g == FILE_READ_DATA && !st), "ace.NtAccessCheck.%s: %#lx %lx %#lx", t[i].name, r, g, st);
+        SetLastError(0xBAD);
+        CHECK(t[i].good || (!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, &sd) && GetLastError() == want), "ace.SetKernelObjectSecurity.%s: %lu", t[i].name, GetLastError());
+        void *p = NULL;
+        SetLastError(0xBAD);
+        BOOL ok = GetAce(&u.acl, t[i].count > 1, &p);
+        CHECK(ok == (t[i].at > 0) && GetLastError() == (ok ? 0xBAD : ERROR_INVALID_PARAMETER) && p == (t[i].at == -1 ? NULL : u.b + abs(t[i].at)), "ace.GetAce.%s: %d, error %lu, %p of %p", t[i].name, ok, GetLastError(), p, (void *)&u);
+        ACL_SIZE_INFORMATION z = { 77, 77, 77 };
+        SetLastError(0xBAD);
+        ok = GetAclInformation(&u.acl, &z, sizeof z, AclSizeInformation);
+        CHECK(ok == (t[i].used >= 0) && GetLastError() == (ok ? 0xBAD : ERROR_INVALID_PARAMETER) &&
+              (ok ? z.AceCount == t[i].count && z.AclBytesInUse == (DWORD)t[i].used && z.AclBytesFree == t[i].size - z.AclBytesInUse : z.AceCount == 77 && z.AclBytesInUse == 77 && z.AclBytesFree == 77),
+              "ace.GetAclInformation.%s: %d, error %lu; %lu %lu %lu", t[i].name, ok, GetLastError(), z.AceCount, z.AclBytesInUse, z.AclBytesFree);
+    }
+    CloseHandle(imp); CloseHandle(proc); CloseHandle(ev);
+}
 /* the thread has the descriptor CreateThread got */
 static void thread_keeps(void)
 {
@@ -218,19 +328,19 @@ static void change(void)
     CloseHandle(f); CloseHandle(ev);
 }
 
-/* ---- registry keys: answers of their own (sweep165; SACL_empty is 1314 there, still 5 here) */
+/* ---- registry keys: answers of their own (sweep165) */
 static void regcreate(void)
 {
-    static const int some[] = { OWNER_SYSTEM, OWNER_FOREIGN, SACL_, SACL_NULL, COUNT_2, SIZE_4, REVISION_9, ACE_SIZE_0, ACE_BAD_SID, REV_2, REV_0, OWNER_REV_0, OWNER_NA, GROUP_NA, DACL_NA, SACL_NA, SD_NA, SD_HALF, ACE2_NA, HEADER_HALF, OWNER_HALF, SELF_REL_ODD };
+    static const int some[] = { OWNER_SYSTEM, OWNER_FOREIGN, SACL_, SACL_EMPTY, SACL_NULL, COUNT_2, SIZE_4, REVISION_9, ACE_SIZE_0, ACE_BAD_SID, REV_2, REV_0, OWNER_REV_0, OWNER_NA, GROUP_NA, DACL_NA, SACL_NA, SD_NA, SD_HALF, ACE2_NA, HEADER_HALF, OWNER_HALF, SELF_REL_ODD };
     for (size_t i = 0; i < sizeof some / sizeof *some; i++) {
         const int k = some[i];
-        const BOOL sacl = k == SACL_ || k == SACL_NULL, owner = k == OWNER_SYSTEM || k == OWNER_FOREIGN;
+        const BOOL sacl = k == SACL_ || k == SACL_NULL, named = k == OWNER_SYSTEM || k == OWNER_FOREIGN || k == SACL_EMPTY;   /* its own error */
         SECURITY_ATTRIBUTES sa = { sizeof sa, make(k), FALSE };
         HKEY q = (HKEY)UNTOUCHED;
         DWORD disp = 77;
         const LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\sd_refused_1440", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, &sa, &q, &disp);
-        CHECK(r == (sacl ? ERROR_ACCESS_DENIED : owner ? ERROR_INVALID_OWNER : ERROR_INVALID_PARAMETER) &&
-              q == (sacl || owner ? NULL : (HKEY)UNTOUCHED) && disp == (owner ? 2u : 77u),
+        CHECK(r == (LONG)(sacl ? ERROR_ACCESS_DENIED : named ? cases[k].err : ERROR_INVALID_PARAMETER) &&
+              q == (sacl || named ? NULL : (HKEY)UNTOUCHED) && disp == (named ? 2u : 77u),
               "regcreate.RegCreateKeyExW.%s: %ld, key %p, disposition %lu", cases[k].name, r, (void *)q, disp);
     }
     HKEY key;
@@ -373,6 +483,8 @@ int main(int argc, char **argv)
     native_others();
     AddVectoredExceptionHandler(1, on_fault);
     create();
+    sacl();
+    ace();
     thread_keeps();
     change();
     regcreate();

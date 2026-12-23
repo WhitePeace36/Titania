@@ -13,9 +13,10 @@
 struct tt_sa_copy {
     struct { DWORD len; const void *sd; BOOL inherit; } own;
     std::vector<BYTE> sd;
-    /* 0 (NULL stays NULL) or the error, as tt_sa_check (security_objects.cpp). thread: for a thread, which Windows
-     * makes with an empty SACL without SeSecurityPrivilege; the copy then has none */
-    DWORD check(const void *&sa, bool thread = false);
+    /* 0 (NULL stays NULL) or the error, as tt_sa_check (security_objects.cpp). empty_sacl: for a thread, process, job,
+     * token or console buffer, which Windows makes with an empty SACL without SeSecurityPrivilege (sweep182,
+     * q1440.sacl.*); the copy then has none */
+    DWORD check(const void *&sa, bool empty_sacl = false);
 };
 /* the status of the error check() or tt_sa_check gave; `other` for any other error */
 static inline NTSTATUS tt_sa_status(DWORD err, NTSTATUS other)

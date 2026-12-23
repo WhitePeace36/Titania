@@ -28,6 +28,7 @@
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "util/regf.h"
+#include "util/sa_copy.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -6715,7 +6716,8 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
         if (!win32) return (LONG)e;
         if (e != 1307 /* ERROR_INVALID_OWNER */ && e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return ERROR_INVALID_PARAMETER;
         *out = NULL;
-        if (e == 1314) return ERROR_ACCESS_DENIED;
+        const void *again = sa;
+        if (e == 1314 && tt_sa_copy().check(again, true)) return ERROR_ACCESS_DENIED;   /* an empty SACL, which a thread may have, stays 1314 */
         if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
         return (LONG)e;
     }

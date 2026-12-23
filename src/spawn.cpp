@@ -2639,16 +2639,16 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     sa_probe_ pattr_snap = {}, tattr_snap = {};
     tt_sa_copy pattr_own, tattr_own;
     const void *proc_sa = pattr ? &pattr_snap : nullptr, *thread_sa = tattr ? &tattr_snap : nullptr;
-    auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap, tt_sa_copy &own, const void *&checked, bool thread) -> bool {
+    auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap, tt_sa_copy &own, const void *&checked) -> bool {
         NTSTATUS pst = (NTSTATUS)0xC0000005;
         if (!tt_probe_read_range(sa, sizeof(sa_probe_), &pst)) { tt_set_last_nt_error(pst); return false; }
         memcpy(&snap, sa, sizeof(sa_probe_));
         if (snap.sd && !job_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
-        if (DWORD se = own.check(checked, thread)) { tt_set_last_error(se); return false; }
+        if (DWORD se = own.check(checked, true)) { tt_set_last_error(se); return false; }
         return true;
     };
-    if (pattr && !probe_and_check_sa(pattr, pattr_snap, pattr_own, proc_sa, false)) return FALSE;
-    if (tattr && !probe_and_check_sa(tattr, tattr_snap, tattr_own, thread_sa, true)) return FALSE;
+    if (pattr && !probe_and_check_sa(pattr, pattr_snap, pattr_own, proc_sa)) return FALSE;
+    if (tattr && !probe_and_check_sa(tattr, tattr_snap, tattr_own, thread_sa)) return FALSE;
     if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
@@ -4198,9 +4198,8 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
 {
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061u;
-    if (sa) {
-        if (DWORD se = tt_sa_check(sa)) return job_sec_err_nt(se);
-    }
+    tt_sa_copy own;
+    if (DWORD se = own.check(sa, true)) return job_sec_err_nt(se);
     if (name && !*name) name = NULL;
     DWORD err = 0;
     char *cn = name ? tt_pns_translate(name, &err) : NULL;   /* the key every named object has ("Local\\x" is "x") */

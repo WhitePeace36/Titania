@@ -607,14 +607,14 @@ DWORD tt_sa_check(const void *sa)
     sd_snap v;
     return !sd ? 0 : sd_copy(v, sd) ? creator_error(v) : v.err;
 }
-DWORD tt_sa_copy::check(const void *&sa, bool thread)
+DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl)
 {
     if (!sa) return 0;
     own = { sizeof own, nullptr, ((const SA_ *)sa)->inherit };
     if (const SD_ *p = sa_sd(sa)) {
         sd_snap v;
         if (!sd_copy(v, p)) return v.err;
-        if (thread && v.part[2] && !((const ACL_ *)v.part[2])->AceCount) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
+        if (empty_sacl && v.part[2] && !((const ACL_ *)v.part[2])->AceCount && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
         if (DWORD e = creator_error(v)) return e;
         sd = build_sd(v, 0xF);
         own.sd = sd.data();

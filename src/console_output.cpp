@@ -19,6 +19,8 @@
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
+#include "util/endian.h"
+#include "util/sa_copy.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1653,7 +1655,14 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if (access & 0x10000000u /* GENERIC_ALL */) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
-    if (DWORD se = tt_sa_check(sa)) { tt_set_last_error(se); return INVALID_HANDLE_VALUE; }
+    tt_sa_copy own;
+    DWORD se = own.check(sa, true);
+    if (own.sd.size() && (own.sd[2] & 0x10 /* SE_SACL_PRESENT */)) {   /* no SACL but an empty one, with the privilege too */
+        const DWORD at = tt_rd32_le(&own.sd[12]);
+        if (!at || tt_rd16_le(&own.sd[at + 4])) se = ERROR_ACCESS_DENIED;
+    }
+    if (se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */) se = ERROR_ACCESS_DENIED;
+    if (se) { tt_set_last_error(se); return INVALID_HANDLE_VALUE; }
     bool inh = sa && tt_sa_inherit(sa);
     int w = 80, hgt = 25;
     WORD init_attr = 0x07;
