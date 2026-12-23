@@ -459,6 +459,8 @@ static void pairs_test(void)
     CHECK(hr == S_OK && hr2 == E_INVALID_OPERATION_, "WsReadMessageStart twice: %08lx %08lx", hr, hr2);
     v = 0;
     hr = WsReadBody(m[2], &g_body, WS_READ_REQUIRED_VALUE, NULL, &v, sizeof v, NULL);
+    hr2 = WsReadMessageEnd(out, m[2], NULL, NULL);
+    CHECK(hr2 == E_INVALID_OPERATION_, "WsReadMessageEnd on another channel: %08lx", hr2);
     hr2 = WsReadMessageEnd(in, m[2], NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK && v == 7, "the first message is still there: %08lx %08lx, value %d", hr, hr2, v);
     hr = receive_value(in, &v);

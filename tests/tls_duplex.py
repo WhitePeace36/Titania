@@ -9,9 +9,12 @@ The path of a connection's first request says what the server does with it:
   /nosend/M    reads M requests, then sends the one response with their number
   /late/M/N    sends N responses, each behind a KeyUpdate that asks for one, and only then reads the M requests and sends
                the one with their number: the client answers the KeyUpdates while its own requests fill the socket
+  /keys/1      sends nothing but KeyUpdates that ask for one, as fast as it can, and throws away what comes; /keys/0 reads nothing
   /silent      reads and sends nothing more
 A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first;
 if it begins with a search, it gets 24 entries of 1 MB, each behind a KeyUpdate, before anything else is read.
+A search below "keys" or "never" is answered like /keys/1 or /keys/0, after one below "stop" nothing is read or sent any more.
+A connection that begins with plain LDAP gets a yes to its first request, which has to be StartTLS.
 usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
 import ctypes
 import ctypes.util
@@ -110,6 +113,34 @@ class Conn:
                 raise EOFError
             self.wait(e)
 
+    def keys(self, reads):
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        end, n = time.time() + 12, 0
+        while time.time() < end:
+            S.SSL_key_update(self.ssl, 1)
+            while True:
+                r, e = self.call(S.SSL_do_handshake)
+                if r != 1 and e not in (WANT_READ, WANT_WRITE):
+                    raise EOFError
+                try:
+                    n += 1
+                    if reads and (r != 1 or n % 64 == 0) and not self.sock.recv(65536):
+                        raise EOFError
+                except BlockingIOError:
+                    pass
+                if r == 1:
+                    break
+                select.select([self.sock] if reads else [], [self.sock], [], 0.05)
+                if time.time() > end:
+                    return
+
+    def starttls(self):
+        self.sock.setblocking(True)
+        if self.sock.recv(1, socket.MSG_PEEK) == b"\x30":
+            ident = self.sock.recv(4096)[2:5]
+            self.sock.sendall(b"\x30\x0c" + ident + b"\x78\x07\x0a\x01\x00\x04\x00\x04\x00")
+        self.sock.setblocking(False)
+
     def ldap_late(self):
         def tlv(tag, body):
             return bytes([tag, 0x84]) + len(body).to_bytes(4, "big") + body
@@ -130,6 +161,7 @@ class Conn:
         self.write(b"\x30\x0c" + ident + b"\x6f\x07\x0a\x01\x06\x04\x00\x04\x00")
 
     def serve(self):
+        self.starttls()
         while True:
             n, e = self.call(S.SSL_accept)
             if n == 1:
@@ -143,6 +175,12 @@ class Conn:
         what, *a = self.path.strip("/").split("/")
         a = [int(x) for x in a]
         if what == "ldap" and len(self.inp) > 5 and self.inp[5] == 0x63:
+            if b"stop" in self.inp:
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                time.sleep(6)
+                return
+            if b"keys" in self.inp or b"never" in self.inp:
+                return self.keys(b"keys" in self.inp)
             self.ldap_late()
         if what == "ldap":
             ids = []
@@ -157,6 +195,8 @@ class Conn:
                     del ids[:2]
                 if not self.read():
                     self.wait(WANT_READ)
+        if what == "keys":
+            return self.keys(a[0])
         if what == "silent":
             time.sleep(6)
             return

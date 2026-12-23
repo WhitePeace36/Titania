@@ -809,6 +809,7 @@ struct LdapSession {
     size_t in_pos = 0;
     int64_t lock_since = 0;    /* ms: when the reader or the writer last gave the lock to others (session_share_lock) */
     pid_t exclusive = 0;   /* StartTLS: no other request may be on the connection */
+    bool handshake = false;    /* and while its handshake runs, none of that thread either (from the certificate callback) */
     std::string host;
     std::string connected_host;
     char *cached_host_a = nullptr;
@@ -1335,7 +1336,11 @@ static bool session_wait_others_locked(LdapSession *s, int64_t deadline)
         s->writer = 0;
         session_close_transport_locked(s);
     }
-    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) s->exclusive = 0;
+    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) {
+        s->exclusive = 0;
+        if (s->handshake) session_close_transport_locked(s);   /* half a handshake went out */
+        s->handshake = false;
+    }
     for (auto it = s->waiting.begin(); it != s->waiting.end();) {
         if (tt_thread_tid_stopped(it->second.tid, false)) it = s->waiting.erase(it);
         else ++it;
@@ -1349,6 +1354,7 @@ static bool session_gone_locked(const LdapSession *s, uint64_t gen) { return s->
 static void session_poll_unlocked(LdapSession *s, short events, int64_t deadline)
 {
     int fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);   /* the session's own may be closed and its number reused */
+    int64_t from = now_ms();
     pthread_mutex_unlock(&s->lock);
     if (fd >= 0) {
         poll_deadline(fd, events, deadline);
@@ -1358,7 +1364,8 @@ static void session_poll_unlocked(LdapSession *s, short events, int64_t deadline
         nanosleep(&nap, nullptr);
     }
     pthread_mutex_lock(&s->lock);
-    s->lock_since = now_ms();
+    int64_t now = now_ms();
+    if (now - from >= 2) s->lock_since = now;   /* (when it was ready at once nobody else got the lock) */
 }
 
 /* While data goes in or out without a pause: lets the others have s->lock now and then (an unlock alone does not, the waiting
@@ -1857,7 +1864,7 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
             rc = LDAP_SERVER_DOWN;
             break;
         }
-        int64_t now = now_ms(), deadline = begun ? send_deadline : start_deadline;
+        int64_t now = now_ms(), deadline = begun && !s->unbound ? send_deadline : start_deadline;
         if (now >= deadline) {
             if (begun) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
             rc = LDAP_TIMEOUT;
@@ -1866,17 +1873,18 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
         /* a server that sends before it reads on waits for a reader: without another one, this thread is it */
         bool reads = !s->reader && !s->use_udp;
         if (reads) {
-            short unused;
+            short more;
             s->reader = self;
-            ULONG got = session_fill_locked(s, &unused);
+            ULONG got = session_fill_locked(s, &more);
             if (got == LDAP_SUCCESS) session_dispatch_locked(s, 0);
-            else if (got == LDAP_TIMEOUT) session_poll_unlocked(s, events | POLLIN, deadline);
+            else if (got == LDAP_TIMEOUT) session_poll_unlocked(s, events | more, deadline);
             s->reader = 0;
             pthread_cond_broadcast(&s->cond);
         } else {
             /* (in slices: the reader may leave, or take the bytes that TLS waits for) */
             session_poll_unlocked(s, events, std::min(deadline, now + 50));
         }
+        if (!session_gone_locked(s, gen)) session_share_lock(s);
         if (session_gone_locked(s, gen)) { rc = LDAP_SERVER_DOWN; break; }
     }
     if (s->writer == self) s->writer = 0;
@@ -1910,13 +1918,13 @@ static ULONG session_next_reply_locked(LdapSession *s, ULONG msgid, LdapWaiter &
             rc = session_fill_locked(s, &events);
             if (rc == LDAP_SUCCESS) {
                 rc = session_dispatch_locked(s, msgid);
-                if (rc == LDAP_SUCCESS) session_share_lock(s);
-                if (rc == LDAP_SUCCESS && session_gone_locked(s, gen)) break;
             } else if (rc == LDAP_TIMEOUT) {
                 rc = LDAP_SUCCESS;
                 session_poll_unlocked(s, events, deadline);
-                if (session_gone_locked(s, gen)) break;
             }
+            if (rc != LDAP_SUCCESS || session_gone_locked(s, gen)) break;
+            session_share_lock(s);
+            if (session_gone_locked(s, gen)) break;
         }
         s->reader = 0;
         pthread_cond_broadcast(&s->cond);   /* the next one reads, or finds its reply */
@@ -1938,6 +1946,7 @@ static ULONG session_transact_locked(LdapSession *s, ULONG msgid, const std::vec
         rc = session_connect_locked(s, nullptr);
         if (rc != LDAP_SUCCESS) return rc;
         /* (whoever loses the connection while it waits for its turn has sent nothing yet, and gets a new one) */
+        if (s->handshake && s->exclusive == self) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
         if (!s->writer && (!s->exclusive || s->exclusive == self)) break;
         if (!session_wait_others_locked(s, deadline)) { set_ldap_err(&s->pub, LDAP_TIMEOUT); return LDAP_TIMEOUT; }
     }
@@ -4152,8 +4161,8 @@ static CDECL ULONG tt_ldap_abandon(LDAP_ *ld, ULONG msgid)
     const int64_t deadline = now_ms() + 5000;
     const pid_t self = tt_current()->tid;
     /* (both at once: a StartTLS may come while this waits for a writer, and nothing plain may go into its handshake) */
-    auto must_wait = [&] { return s->writer || (s->exclusive && s->exclusive != self); };
-    while (must_wait() && session_wait_others_locked(s.get(), deadline)) { }
+    auto must_wait = [&] { return s->writer || (s->exclusive && (s->handshake || s->exclusive != self)); };
+    while (must_wait() && s->exclusive != self && session_wait_others_locked(s.get(), deadline)) { }
     if (s->connected && s->sock >= 0 && !must_wait()) {
         ULONG aid = s->next_msgid++;
         std::vector<uint8_t> op, body, wire;
@@ -4235,6 +4244,7 @@ struct SessionExclusive {
         if (!s) return;
         tt::ScopedLock l(s->lock);
         s->exclusive = 0;
+        s->handshake = false;
         pthread_cond_broadcast(&s->cond);
     }
 };
@@ -4282,6 +4292,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         orig_gen = s->sock_gen;
         dup_fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        s->handshake = true;
     }
     SSL_CTX *new_ctx = nullptr;
     SSL *new_ssl = nullptr;

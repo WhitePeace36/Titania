@@ -1,7 +1,7 @@
 /* Wave 1440: threads that share a wldap32 session. The session was locked while a call waited for the server's answer: every
  * other call on it, ldap_unbind included, waited for the slowest one, and a thread ended in that wait blocked the session for good.
  * Nor does one request's timeout, or a request that is still being sent, disturb the others.
- * usage: test_ldap_shared_1440.exe [TLSPORT | -1 ... -6 (one of the later parts)]   (the TLS 1.3 port of tests/tls_duplex.py) */
+ * usage: test_ldap_shared_1440.exe [TLSPORT [0 ... 2 (one part)] | -1 ... -6 (one of the later parts)]   (the TLS 1.3 port of tests/tls_duplex.py) */
 #include <winsock2.h>
 #include <windows.h>
 #include <winldap.h>
@@ -90,12 +90,13 @@ static DWORD WINAPI big_comparer(void *p)
     c->rc = ldap_compare_ext_sA(c->ld, "cn=a", "cn", NULL, &v, NULL, NULL);
     return 0;
 }
+static const char *g_base = "cn=a";
 static DWORD WINAPI searcher(void *p)   /* n: the timeout in ms; good: the entries */
 {
     call *c = p;
     struct l_timeval tv = { c->n / 1000, c->n % 1000 * 1000 };
     LDAPMessage *res = NULL;
-    c->rc = ldap_search_ext_sA(c->ld, "cn=a", LDAP_SCOPE_SUBTREE, "(cn=*)", NULL, 0, NULL, NULL, &tv, 0, &res);
+    c->rc = ldap_search_ext_sA(c->ld, (char *)g_base, LDAP_SCOPE_SUBTREE, "(cn=*)", NULL, 0, NULL, NULL, &tv, 0, &res);
     if (res) { c->good = ldap_count_entries(c->ld, res); ldap_msgfree(res); }
     return 0;
 }
@@ -407,6 +408,110 @@ static void flood_test(void)
     closesocket(p.s);
 }
 
+static LDAP *tls_session(int port)
+{
+    LDAP *ld = ldap_sslinitA("127.0.0.1", port, 1);
+    CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
+    CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "TLS connection: %lu", LdapGetLastError());
+    return ld;
+}
+
+/* a server that sends KeyUpdates without a pause: a search ends at its timeout, ldap_unbind gets through, and a server that
+ * does not take the answers either loses the connection */
+static void keys_test(int port)
+{
+    call a, b;
+    LDAP *ld = tls_session(port);
+    g_base = "cn=keys";
+    ULONGLONG t = GetTickCount64();
+    start_other(&a, ld, 1000, searcher);
+    ended(a.th, 15000, "a search behind KeyUpdates");
+    t = GetTickCount64() - t;
+    CHECK(a.rc == LDAP_TIMEOUT && t < 2500, "a search with a timeout behind KeyUpdates: %lu after %lu ms", a.rc, (ULONG)t);
+    ldap_unbind_s(ld);
+
+    ld = tls_session(port);
+    start_other(&a, ld, 20000, searcher);
+    Sleep(500);
+    t = GetTickCount64();
+    ldap_unbind_s(ld);
+    t = GetTickCount64() - t;
+    CHECK(t < 1000, "ldap_unbind_s behind KeyUpdates: %lu ms", (ULONG)t);
+    ended(a.th, 1500, "a search during ldap_unbind_s");
+    CHECK(a.rc == LDAP_SERVER_DOWN, "a search during ldap_unbind_s: %lu", a.rc);
+
+    ld = tls_session(port);
+    g_base = "cn=never";
+    memset(g_big, 'a', BIG);
+    start_other(&a, ld, 20000, searcher);
+    Sleep(200);
+    start_other(&b, ld, 1, big_comparer);   /* (or the socket's own buffer takes the answers for a long time) */
+    ended(a.th, 10000, "a search beside a server that takes no answers");
+    ended(b.th, 1500, "a large request beside it");
+    CHECK(a.rc == LDAP_SERVER_DOWN, "a search beside a server that takes no answers: %lu", a.rc);
+    ldap_unbind_s(ld);
+    g_base = "cn=a";
+}
+
+/* ldap_unbind does not wait for a server that has stopped reading, also when the last request just filled the socket */
+static void full_socket_test(int port)
+{
+    enum { ONE = 300000 };
+    static char base[ONE + 1];
+    ULONG secs = 2, worst = 0;
+    int fit[3] = { 0 };   /* large searches, small ones, ldap_abandon: how many the socket takes, one kind behind the other */
+    memset(base, 'a', ONE);
+    for (int step = 0; step < 6; step++) {   /* the last three fill it exactly so far (not every time: the kernel's buffers vary) */
+        LDAP *ld = tls_session(port);
+        ldap_set_optionW(ld, LDAP_OPT_SEND_TIMEOUT, &secs);
+        call a = { ld, 5, 0, 0, NULL };
+        g_base = "cn=stop";
+        searcher(&a);
+        for (int kind = 0; kind < 3 && kind <= step; kind++)
+            for (int n = 0; n < (kind < step ? fit[kind] : 5000); n++) {
+                ULONGLONG t = GetTickCount64();
+                g_base = base + (kind ? ONE - 20000 : 0);
+                if (kind == 2) ldap_abandon(ld, 1); else searcher(&a);
+                if (GetTickCount64() - t < 1500) continue;
+                fit[kind] = n;   /* (it waited for the send timeout) */
+                break;
+            }
+        ULONGLONG t = GetTickCount64();
+        ldap_unbind_s(ld);
+        t = GetTickCount64() - t;
+        if (t > worst) worst = (ULONG)t;
+    }
+    CHECK(fit[0] + fit[1] + fit[2], "the socket never was full");
+    CHECK(worst < 1000, "ldap_unbind_s behind a full socket: %lu ms", worst);
+    g_base = "cn=a";
+}
+
+/* calls of the certificate callback on the session itself: nothing plain may go into the handshake */
+static ULONG g_inner;
+static BOOLEAN __cdecl calling_cert(PLDAP ld, PCCERT_CONTEXT *cert)
+{
+    (void)cert;
+    ldap_abandon(ld, 99);
+    g_inner = ldap_compare_sA(ld, "cn=a", "cn", "a");
+    return TRUE;
+}
+static void callback_test(int port)
+{
+    call t, a, b;
+    LDAP *ld = ldap_initA("127.0.0.1", port);
+    CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)calling_cert) == LDAP_SUCCESS, "certificate callback");
+    start_other(&t, ld, 1, tls_starter);
+    ended(t.th, 9000, "StartTLS with calls in the callback");
+    CHECK(t.rc == LDAP_SUCCESS && g_inner == LDAP_LOCAL_ERROR, "StartTLS %lu, a request in its callback %lu", t.rc, g_inner);
+    if (g_fail) return;
+    start(&a, ld, 1);
+    start(&b, ld, 1);
+    ended(a.th, 3000, "a request after StartTLS");
+    ended(b.th, 3000, "a request after StartTLS");
+    CHECK(a.rc == LDAP_COMPARE_TRUE && b.rc == LDAP_COMPARE_TRUE, "requests after StartTLS: %lu %lu", a.rc, b.rc);
+    if (!g_fail) ldap_unbind_s(ld);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
@@ -485,7 +590,10 @@ int main(int argc, char **argv)
     static void (*const part[])(void) = { timeout_test, large_test, starttls_test, abandon_test, broken_starttls_test, flood_test };
     for (int i = 0; i < 6; i++) if (argc < 2 || atoi(argv[1]) == -i - 1) part[i]();
 
-    if (argc > 1 && atoi(argv[1]) > 0) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
+    static void (*const tls_part[])(int) = { keys_test, full_socket_test, callback_test };
+    if (argc > 1 && atoi(argv[1]) > 0) for (int i = 0; i < 3; i++) if (argc < 3 || atoi(argv[2]) == i) tls_part[i](atoi(argv[1]));
+
+    if (argc == 2 && atoi(argv[1]) > 0) {   /* over TLS 1.3: the first bytes after the handshake are session tickets, not an answer */
         ld = ldap_sslinitA("127.0.0.1", (ULONG)atoi(argv[1]), 1);
         CHECK(ldap_set_optionW(ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)accept_cert) == LDAP_SUCCESS, "certificate callback");
         CHECK(ldap_connect(ld, NULL) == LDAP_SUCCESS, "TLS connection: %lu", LdapGetLastError());

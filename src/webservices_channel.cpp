@@ -10,6 +10,7 @@
 #include "util/tls_out.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -1268,6 +1269,11 @@ static inline int ws_remaining_ms(int64_t deadlineNs) {
 static bool sock_wait_io(int fd, short events, int timeoutMs) {
     return tt_poll_fd_eintr(fd, events, timeoutMs) > 0;
 }
+/* the same for a loop whose every round may find the socket ready: the deadline ends it all the same */
+static bool sock_wait_until(int fd, short events, int64_t deadline) {
+    int left = ws_remaining_ms(deadline);
+    return left != 0 && sock_wait_io(fd, events, left);
+}
 
 /* The TLS connection of a channel: one thread may read while another writes, but OpenSSL allows only one call on an SSL
  * at a time. The lock covers one SSL_* call with its SSL_get_error (the socket is non-blocking), never a wait: a peer
@@ -1275,6 +1281,7 @@ static bool sock_wait_io(int fd, short events, int timeoutMs) {
 struct WsTls {
     SSL *ssl;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::atomic<bool> ended{ false };   /* aborted or shut down: what has already arrived does not count any more */
     explicit WsTls(SSL *s) : ssl(s) {}
     ~WsTls() {
         ERR_clear_error(); SSL_shutdown(ssl); tt_tls_flush(ssl); SSL_free(ssl); ERR_clear_error();
@@ -1327,6 +1334,7 @@ static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int
 static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int timeoutMs) {
     int64_t deadline = ws_deadline_ns(timeoutMs);
     while (tls) {
+        if (tls->ended.load(std::memory_order_relaxed)) return -1;
         int n, out, err = SSL_ERROR_NONE;
         {
             tt::ScopedLock l(tls->lock);
@@ -1342,7 +1350,7 @@ static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int 
         if (n > 0) return n;
         if (err == SSL_ERROR_ZERO_RETURN) return 0;
         if (err != SSL_ERROR_WANT_READ || out < 0) return -1;
-        if (!sock_wait_io(fd, (short)(out ? POLLIN : POLLIN | POLLOUT), ws_remaining_ms(deadline))) return -2; /* timeout */
+        if (!sock_wait_until(fd, (short)(out ? POLLIN : POLLIN | POLLOUT), deadline)) return -2; /* timeout */
     }
     if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
     while (true) {
@@ -1368,8 +1376,8 @@ static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
         if (r == 1) return true;
         int err = SSL_get_error(ssl, r);
         ERR_clear_error();
-        if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return false; }
-        else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return false; }
+        if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_until(fd, POLLIN, deadline)) return false; }
+        else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_until(fd, POLLOUT, deadline)) return false; }
         else if (err == SSL_ERROR_SYSCALL && r < 0 && saved_errno == EINTR) continue;
         else return false;
     }
@@ -1656,11 +1664,16 @@ static void channel_close_socket_locked(WS_CHANNEL *ch) {
     ch->recvRest.clear();
 }
 
+static void channel_shutdown_socket_locked(WS_CHANNEL *ch) {
+    if (ch->tls) ch->tls->ended.store(true, std::memory_order_relaxed);
+    if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+}
+
 /* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
 static void channel_wake_locked(WS_CHANNEL *ch) {
     ch->aborted = true;
     if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r = write(ch->wakeFd, &one, sizeof(one)); (void)r; }
-    else if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+    else channel_shutdown_socket_locked(ch);
     if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     pthread_cond_broadcast(&ch->cond);
 }
@@ -1747,7 +1760,7 @@ struct ChannelIoScope {
         if (closeAfter) {
             ch->closeWhenIdle = true;
             /* half a frame went out: nothing more can follow it, and no answer will come for the reader */
-            if (dir == WRITE && ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+            if (dir == WRITE) channel_shutdown_socket_locked(ch);
         }
         if (ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
         pthread_cond_broadcast(&ch->cond);
@@ -2804,6 +2817,7 @@ HRESULT WINAPI WsReadMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
     if (channel->isCustom && channel->customCbs.readMessageEndCallback && channel->customInstance)
         return channel->customCbs.readMessageEndCallback(channel->customInstance, message, asyncContext, error);
+    if (message->startedOn != channel) return WS_E_INVALID_OPERATION;   /* (inferred, Windows question 114) */
     channel_message_over(channel, message);
     return WsReadEnvelopeEnd(message, error);
 }

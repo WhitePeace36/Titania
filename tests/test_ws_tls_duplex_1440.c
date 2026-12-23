@@ -170,6 +170,31 @@ static void half_sent(int port)
     done(ch);
 }
 
+/* a server that sends KeyUpdates without a pause: a receive still ends at its timeout and with an abort, and a server that
+ * does not take the answers either loses the connection */
+static void keys(int port)
+{
+    static const struct { const char *path; ULONG timeout, abort; } t[] = { { "/keys/1", 1000, 0 }, { "/keys/1", 20000, 300 }, { "/keys/0", 20000, 0 } };
+    for (int i = 0; i < 3; i++) {
+        WS_CHANNEL *ch = open_channel(port, "https", t[i].path, 5000);
+        if (!ch) return;
+        ULONG ms = t[i].timeout;
+        HRESULT hr = WsSetChannelProperty(ch, WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT, &ms, sizeof ms, NULL);
+        CHECK(hr == S_OK && send_one(ch, 0, 10) == S_OK, "first message, %#lx", (unsigned long)hr);
+        job r = { ch, 1, 0, 0, S_OK, 0 };
+        ULONGLONG from = GetTickCount64();
+        HANDLE th = CreateThread(NULL, 0, reader, &r, 0, NULL);
+        /* (or the socket's own buffer takes the answers for a long time) */
+        job w = { ch, 2000, 40000, 0, S_OK, 0 };
+        HANDLE tw = i == 2 ? CreateThread(NULL, 0, writer, &w, 0, NULL) : NULL;
+        if (t[i].abort) { Sleep(t[i].abort); from = GetTickCount64(); WsAbortChannel(ch, NULL); }
+        wait2(th, tw);
+        int took = (int)(r.ended - from);
+        CHECK(FAILED(r.hr) && took < (i == 0 ? 2500 : i == 1 ? 1000 : 10000), "a receive behind KeyUpdates (%d) ended after %d ms, hr=%#lx", i, took, (unsigned long)r.hr);
+        done(ch);
+    }
+}
+
 /* responses that arrive in one piece: each is read (the rest behind the first was dropped), also behind a chunked one */
 #define ENV(v) "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://www.w3.org/2005/08/addressing\"><s:Header>" \
     "<a:Action s:mustUnderstand=\"1\">urn:titania:Rep</a:Action></s:Header><s:Body><Rep xmlns=\"urn:titania:tls\">" v "</Rep></s:Body></s:Envelope>"
@@ -327,6 +352,7 @@ int main(int argc, char **argv)
         duplex(p12, "duplex", 150, 600, 0);
         duplex(p12, "reneg", 150, 600, 0);
         duplex(p13, "nosend", 50, 0, 0);
+        keys(p13);
         duplex(p13, "late", 300, 20, 40000);   /* (passed before too: only wldap32 wrote into a full socket again and again) */
         blocked(p13, 0);
         blocked(p13, 1);
