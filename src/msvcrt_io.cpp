@@ -239,7 +239,8 @@ void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INI
 struct IoHold { ioinfo *i; ~IoHold() { release_ioinfo(i); } };
 struct IoLock : IoHold {
     tt_unwind_entry unwind;
-    __attribute__((always_inline)) explicit IoLock(int fd) : IoHold{get_ioinfo(fd)}, unwind(i, [](void *p) { if (!tt_unwind_ending) release_ioinfo((ioinfo *)p); }) {}
+    __attribute__((always_inline)) explicit IoLock(int fd) : IoLock(get_ioinfo(fd)) {}
+    __attribute__((always_inline)) explicit IoLock(ioinfo *held) : IoHold{held}, unwind(i, [](void *p) { if (!tt_unwind_ending) release_ioinfo((ioinfo *)p); }) {}
 };
 
 bool alloc_block(int fd)
@@ -422,6 +423,10 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
         HANDLE r = KCALL(CreateFileW, path, 0x80000000, 3, &sa, 3, 0x80, (HANDLE)nullptr);
         if (r != INVALID_H) { oflags = check_bom(r, oflags, false); KCALL(CloseHandle, r); }
     }
+    /* the descriptor first, as the UCRT: without one the file must not be emptied. Its lock keeps it until the end */
+    int nfd;
+    IoLock slot(get_ioinfo_alloc(&nfd));
+    if (slot.i == &badioinfo) return errno;
     HANDLE h = KCALL(CreateFileW, path, access, sharing, &sa, creation, attrib, (HANDLE)nullptr);
     if (h == INVALID_H) { set_errno_last(); return errno; }
     wx |= type_flags(h);
@@ -460,10 +465,10 @@ extern "C" int tt_crt_wsopen(const WCHAR *path, int oflags, int shflags, int pmo
             if (!u8) oflags |= O_U16TEXT_;
         } else if (access & 0x80000000) oflags = check_bom(h, oflags, true);
     }
-    *fd = alloc_fd(h, wx);
-    if (*fd == -1) { int e = errno; KCALL(CloseHandle, h); errno = e; return e; }
+    ioinfo *i = slot.i;
+    set_fd(i, h, wx);
+    *fd = nfd;
     if (!(oflags & O_BINARY_)) {
-        ioinfo *i = get_ioinfo_nolock(*fd);
         if (oflags & O_WTEXT_) set_unicode(i, true);
         if (oflags & O_U16TEXT_) set_textmode(i, TM_UTF16);
         else if (oflags & O_U8TEXT_) set_textmode(i, TM_UTF8);
@@ -2248,20 +2253,18 @@ void *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
     if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int fd;
-    if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
-    void *f = nullptr;
-    {
+    void *f;
+    {   /* the stream first, as the UCRT: without one the file must not be emptied. The flag and the stream's lock keep it (_fcloseall waits) */
         FilesLock fl;
         f = alloc_fp(ucrt);
-        if (!f) errno = EMFILE_;
-        else if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; f = nullptr; }
+        if (!f) { errno = EMFILE_; return nullptr; }
+        FView(f).flag() = FView(f).fl_nbf();
+        tt__lock_file(f);
     }
-    if (!f) {
-        int saved = errno;
-        tt__close(fd);
-        errno = saved;
-        return nullptr;
-    }
+    FLock l(f);
+    tt__unlock_file(f);
+    if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) { FView(f).flag() = 0; return nullptr; }
+    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
     return f;
 }
 void *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
