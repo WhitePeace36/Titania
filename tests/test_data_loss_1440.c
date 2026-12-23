@@ -1,6 +1,7 @@
 /* Calls after which the user's data was gone (Wave 1440).
  *   storage  a copy whose target lies around its source, on it or behind it in the same stream; a commit on a full disk
  *   atl      the ATL registrar: ForceRemove, NoRemove, Delete and unregistering with an empty name, CLSID, a backslash
+ *   cert     deleting a certificate store whose name is empty or has a backslash
  * One part: its name as argument; none: all. Windows' answers: sweep195 and sweep196 (10.0.26100, x64 and x86 alike). */
 #define COBJMACROS
 #include "own_prefix.h"
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <setjmp.h>
 #include <wchar.h>
+#include <wincrypt.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
@@ -351,9 +353,52 @@ static void atl(void)
     ((ULONG (WINAPI *)(void *))vt[2])(r);
 }
 
+/* ================================================================== cert */
+static void cert(void)
+{
+    static const WCHAR base[] = L"Software\\Microsoft\\SystemCertificates\\";
+    static const WCHAR *const names[] = { L"q1440a", L"q1440a\\Certificates\\x", L"q1440a\\sub\\deep", L"q1440b\\Certificates\\x", L"My\\Certificates\\x", L"q1440a\\PhysicalStores\\p" };
+    static const struct { const WCHAR *n; DWORD err; const char *after; DWORD err_reg; const char *after_reg; } c[] = {   /* the last two: SYSTEM_REGISTRY_W */
+        { L"q1440a", 0, "000110", 0, "101111" },
+        { L"q1440a\\", 0x80070057, "111111", 0x80070057, "111111" }, { L"\\q1440a", 0x80070057, "111111", 0x80070057, "111111" },
+        { L"q1440a\\sub", 0x80070057, "111111", 0x80070057, "111111" }, { L"q1440a\\\\sub", 0x80070057, "111111", 0x80070057, "111111" },
+        { L"My\\", 0x80070057, "111111", 0x80070057, "111111" }, { NULL, 0x80070057, "111111", 0x80070057, "111111" },
+        { L"", 0x80070057, "111111", 0x80070057, "111111" }, { L"\\", 0x80070057, "111111", 0x80070057, "111111" },
+        { L"\\\\", 0x80070057, "111111", 0x80070057, "111111" }, { L"q1440missing", 2, "111111", 0, "111111" },
+        { L".", 2, "111111", 0, "111111" }, { L"/", 2, "111111", 0, "111111" },
+    };
+    static const struct { const WCHAR *sys, *phys; BOOL ok; const char *after; } ph[] = {   /* (the refusals are not recorded: ours) */
+        { L"q1440a", L"\\", FALSE, "111111" }, { L"q1440a", L"p\\", FALSE, "111111" }, { L"\\", L"p", FALSE, "111111" }, { L"q1440a\\", L"p", FALSE, "111111" },
+        { L"q1440a", L"..", FALSE, "111111" }, { L"q1440a", L"p", TRUE, "111110" },
+    };
+    int i, f; const char *have; HKEY k;
+    for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (f = 0; f < 3; f++) {
+        static const char *const fn[] = { "CertUnregisterSystemStore", "CertOpenStore(SYSTEM_W, DELETE)", "CertOpenStore(SYSTEM_REGISTRY_W, DELETE)" };
+        DWORD e, want = f == 2 ? c[i].err_reg : c[i].err; const char *after = f == 2 ? c[i].after_reg : c[i].after; BOOL ok = FALSE; HCERTSTORE s = NULL; WCHAR p[200];
+        keys_make(base, names, 6); SetLastError(0xBEEF);
+        if (!f) ok = CertUnregisterSystemStore(c[i].n, CERT_SYSTEM_STORE_CURRENT_USER);
+        else s = CertOpenStore(f == 1 ? CERT_STORE_PROV_SYSTEM_W : CERT_STORE_PROV_SYSTEM_REGISTRY_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_DELETE_FLAG, c[i].n);
+        e = GetLastError(); have = keys_look(base, names, 6);
+        CHECK(!s && ok == (!f && !want) && (ok || e == want) && !strcmp(have, after), "%s \"%ls\": %d, error %08lx, keys %s; want %08lx, %s", fn[f], c[i].n ? c[i].n : L"(null)", ok, e, have, want, after);
+        if (f == 2 && !want && c[i].n[0] != L'q') continue;
+        if (f == 2 && !want) { _snwprintf(p, 200, L"%ls%ls", base, c[i].n); CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, p, 0, KEY_READ, &k), "%ls is not there", p); RegCloseKey(k); }
+    }
+    /* another user's store is named "user\\store" (documented); the user alone would be all of theirs (ours) */
+    static const struct { const WCHAR *n; DWORD err; } us[] = { { L"q1440u", 0x80070057 }, { L"q1440u\\", 0x80070057 }, { L"\\My", 0x80070057 }, { L"q1440u\\My", 2 } };
+    for (i = 0; i < 4; i++) {
+        SetLastError(0xBEEF);
+        CHECK(!CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_USERS | CERT_STORE_DELETE_FLAG, us[i].n) && GetLastError() == us[i].err, "USERS \"%ls\": error %08lx, want %08lx", us[i].n, GetLastError(), us[i].err);
+    }
+    for (i = 0; i < (int)(sizeof ph / sizeof *ph); i++) {
+        BOOL ok; keys_make(base, names, 6);
+        ok = CertUnregisterPhysicalStore(ph[i].sys, CERT_SYSTEM_STORE_CURRENT_USER, ph[i].phys); have = keys_look(base, names, 6);
+        CHECK(ok == ph[i].ok && !strcmp(have, ph[i].after), "CertUnregisterPhysicalStore \"%ls\" \"%ls\" = %d, keys %s; want %d, %s", ph[i].sys, ph[i].phys, ok, have, ph[i].ok, ph[i].after);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl } };
+    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert } };
     unsigned i;
     need_own_prefix();
     CoInitialize(NULL);

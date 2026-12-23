@@ -9182,3 +9182,5 @@ src/util/stream_copy.h         ^test_data_loss_1440 storage\b
 tests/test_data_loss_1440.c    ^test_data_loss_1440\b
 tests/own_prefix.h             ^test_data_loss_1440\b
 src/atl.cpp                    ^test_data_loss_1440 atl\b
+src/crypt32.cpp                ^test_data_loss_1440 cert\b
+src/crypt32_ext.cpp            ^test_data_loss_1440 cert\b

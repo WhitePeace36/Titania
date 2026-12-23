@@ -361,9 +361,17 @@ static WINAPI BOOL tt_CertRegisterSystemStore(const void *store, DWORD flags, CE
 
 static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 {
+    if (!(flags & CERT_SYS_STORE_RELOCATE_FLAG_)) {
+        size_t len = 0;
+        if (store && !tt_safe_cwcsnlen((const WCHAR *)store, 512, &len)) return fail(ERROR_FILE_NOT_FOUND);
+        typedef void *(WINAPI *open_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+        api<open_t>("crypt32", "CertOpenStore")((const char *)10 /* CERT_STORE_PROV_SYSTEM_W */, 0, 0, (flags & CERT_SYS_STORE_LOC_MASK_) | 0x10 /* CERT_STORE_DELETE_FLAG */, store);
+        return !tt_get_last_error();
+    }
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
+    if (sub.find('\\') != sub.npos) return fail(E_INVALIDARG_);
     typedef LONG (WINAPI *rdt_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rdt_t>("advapi32", "RegDeleteTreeW");
     auto rdelkey = api<rdt_t>("advapi32", "RegDeleteKeyW");
@@ -438,11 +446,15 @@ static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD f
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
+    std::string phys = w2u(phys_name), name = flags & CERT_SYS_STORE_RELOCATE_FLAG_ ? sub : sub.substr(strlen(sys_store_base_path(flags)));
+    DWORD loc = flags & CERT_SYS_STORE_LOC_MASK_;   /* services, users: "whose\store" */
+    if (phys.find('\\') != phys.npos || (loc != CERT_SYS_STORE_SERVICES_ && loc != CERT_SYS_STORE_USERS_ && name.find('\\') != name.npos))
+        return fail(E_INVALIDARG_);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rd_t>("advapi32", "RegDeleteTreeW");
     auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
     if (!rdeltree && !rdel) return fail(E_NOTIMPL_);
-    std::string full = sub + "\\PhysicalStores\\" + w2u(phys_name);
+    std::string full = sub + "\\PhysicalStores\\" + phys;
     std::vector<WCHAR> wfull = u2w(full);
     LONG rc = rdeltree ? rdeltree(root, wfull.data()) : rdel(root, wfull.data());
     if (rc != 0) return fail((DWORD)rc);

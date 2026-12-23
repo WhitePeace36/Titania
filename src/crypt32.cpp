@@ -1537,11 +1537,27 @@ void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
     while (it != coll->sibs.end() && it->prio >= prio) ++it;   /* higher priority first, then in order of adding */
     coll->sibs.insert(it, sb);
 }
-/* CERT_STORE_DELETE_FLAG on a system store (name canonical): its key, and CurrentUser\My's certificate files */
-void system_store_delete(DWORD loc, const std::string &name, DWORD *err)
+/* the certificates, CRLs and CTLs in a store's key */
+[[nodiscard]] DWORD reg_delete_contents(HANDLE k)
 {
+    DWORD err = 0;
+    for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { DWORD e = reg_delete_tree(k, u2w(reg_sub(t)).data()); if (!err) err = e; }
+    return err;
+}
+/* CERT_STORE_DELETE_FLAG on a system store (name canonical): its key, and CurrentUser\My's certificate files.
+ * contents: a registry store (SYSTEM_REGISTRY); its key stays, or is made, with whatever else is in it (Win11 26100) */
+void system_store_delete(DWORD loc, const std::string &name, bool contents, DWORD *err)
+{
+    /* one key: '' and '\' would be all stores. A service's or user's is "whose\store"; without a store all of theirs would go */
+    size_t bs = name.find('\\');
+    bool whose = loc == LOC_SERVICES || loc == LOC_USERS;
+    if (whose ? !bs || bs == name.npos || bs + 1 == name.size() || name.find('\\', bs + 1) != name.npos : name.empty() || bs != name.npos) { *err = E_INVALIDARG_; return; }
     std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + name);
-    *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
+    if (contents) {
+        HANDLE k = nullptr;
+        *err = (DWORD)api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+        if (!*err) { *err = reg_delete_contents(k); api<reg_close_t>("advapi32", "RegCloseKey")(k); }
+    } else *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
     if (loc == LOC_CU && name == "MY") { DWORD e = my_cert_files_delete(); if (!*err) *err = e; }
     physical_forget(loc, name);
     trust_changed();
@@ -1552,7 +1568,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
 {
     if (!loc) loc = LOC_CU;
     std::string name = canon_name(name0);
-    if (flags & OPEN_DELETE) { system_store_delete(loc, name, err); return nullptr; }
+    if (flags & OPEN_DELETE) { system_store_delete(loc, name, false, err); return nullptr; }
     store *coll = collection_new();
     coll->flags = flags;
     coll->readonly = (flags & OPEN_READONLY) != 0;
@@ -1614,8 +1630,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 4: {   /* CERT_STORE_PROV_REG: an HKEY */
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
         if (flags & OPEN_DELETE) {
-            *err = 0;
-            for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { DWORD e = reg_delete_tree((HANDLE)para, u2w(reg_sub(t)).data()); if (!*err) *err = e; }
+            *err = reg_delete_contents((HANDLE)para);
             trust_changed();
             tls_trust_changed();
             return nullptr;
@@ -1626,7 +1641,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     }
     case 9: case 10: case 12: case 13: {   /* system stores & system registry stores by name */
         bool is_sys_reg = (id == 12 || id == 13);
-        if (!para) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
+        if (!para) { *err = is_sys_reg || (flags & OPEN_DELETE) ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         /* CERT_SYSTEM_STORE_RELOCATE_FLAG: para is a CERT_SYSTEM_STORE_RELOCATE_PARA, not a name (unsupported) */
         if (flags & 0x80000000u) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
         std::string name = id == 9 || id == 12 ? std::string(tt::AU((const char *)para).c_str()) : w2u((const WCHAR *)para);   /* A: the ANSI code page */
@@ -1641,7 +1656,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             }
         }
         if (is_sys_reg) {
-            if (flags & OPEN_DELETE) { system_store_delete(loc, canon_name(name), err); return nullptr; }
+            if (flags & OPEN_DELETE) { system_store_delete(loc, canon_name(name), true, err); return nullptr; }
             return physical_store(loc, name, flags & ~0x00FF0000u, err);
         }
         return system_store(loc, name, flags & ~0x00FF0000u, err);
