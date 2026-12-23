@@ -112,7 +112,10 @@ static void test_locale(void)
     /* other spellings */
     CHECK(setlocale(LC_ALL, "de-DE") && !strcmp(setlocale(LC_ALL, NULL), "de-DE") && ___lc_codepage_func() == 1252 && MB_CUR_MAX == 1);   /* its ANSI code page (bug: UTF-8) */
     CHECK(setlocale(LC_ALL, "de-DE.utf8") && ___lc_codepage_func() == CP_UTF8 && MB_CUR_MAX == 4);
-    CHECK(setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "fr-FR.1252"));
+    /* a tag with a code page other than UTF-8 is refused, and the locale stays (Win11 26100: this very line on x86, own-tests
+     * crtext.c:115; sweep221 point.localeconv.ucrtbase.fa-IR.1256 on both) */
+    CHECK(!setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "de-DE.utf8"));
+    CHECK(setlocale(LC_ALL, "French_France.1252") && !strcmp(setlocale(LC_ALL, NULL), "French_France.1252"));
     CHECK(setlocale(LC_ALL, "english_united states.1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(setlocale(LC_ALL, "american") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(setlocale(LC_ALL, "deu_deu") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.1252"));

@@ -73,7 +73,6 @@ const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's nam
 
 /* strtod in the locale (its decimal point instead of '.') */
 double crt_strtod(const char *s, char **end, void *locale);
-float crt_strtof(const char *s, char **end, void *locale);
 /* strftime with the names and pictures of td (NULL: the current LC_TIME) into out (UTF-8); *h is a host
  * struct tm; false: a field out of range or an unknown conversion (handler called, errno EINVAL) */
 bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99, bool own_block);

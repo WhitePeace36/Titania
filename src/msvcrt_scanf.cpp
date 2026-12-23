@@ -8,7 +8,7 @@
  *     each %s %c %[ pointer; a too-small buffer gets an empty string and ends the scan;
  *   - %n stores the characters read so far; %p reads a pointer in hex; %i detects 0x and 0;
  *   - the result counts assignments; EOF if the input ends before the first conversion;
- *   - the decimal point and the code page of narrow text are those of the _l functions' locale, else the current one's.
+ *   - the decimal point is that of the _l functions' locale, else the current one's; errno stays as it is (Win11 26100).
  * Arguments are read in pointer-sized slots, which matches the variadic ABI of both architectures.
  */
 #include "titania.h"
@@ -63,9 +63,30 @@ struct wcon_src {
 bool is_space(int c) { return c == ' ' || (c >= 9 && c <= 13); }
 int digit_val(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99; }
 
-/* text converted between widths for %s/%c/%[ stores: LC_CTYPE's encoding (bug: always UTF-8) */
-std::u16string to_wide(const std::string &s, void *loc) { return crt_to_wide(crt_ctype_cp(loc), s.data(), s.size()); }
-std::string to_narrow(const std::u16string &w, void *loc) { return crt_to_narrow(crt_ctype_cp(loc), (const WCHAR *)w.data(), w.size()); }
+/* text converted between widths for %s/%c/%[ stores (Win11 26100, sweep221 chars.*). To wide: msvcrt.dll by the _l
+ * functions' locale, else the current one; ucrtbase.dll makes each signed char a unit (0x80 is U+FF80), whatever the locale:
+ * shortcut: a valid sequence of a current multibyte locale is still decoded, until Windows' answer to one is recorded */
+std::u16string to_wide(const std::string &s, void *loc, bool ms)
+{
+    if (ms) return crt_to_wide(crt_ctype_cp(loc), s.data(), s.size());
+    unsigned cp = crt_ctype_cp(nullptr);
+    std::u16string r;
+    for (size_t i = 0; i < s.size(); i++) {
+        WCHAR w; int n = (signed char)s[i] < 0 ? crt_mb_char(cp, s.data() + i, s.size() - i, &w) : 1;
+        if (n > 1) { r += crt_to_wide(cp, s.data() + i, (size_t)n); i += (size_t)n - 1; }
+        else r += (char16_t)(signed char)s[i];
+    }
+    return r;
+}
+/* to narrow: by the current locale, even in the _l functions; what has no bytes there is nothing, and ok gets false */
+std::string to_narrow(const std::u16string &w, bool &ok)
+{
+    unsigned cp = crt_ctype_cp(nullptr);
+    if (cp == 65001) return crt_to_narrow(cp, (const WCHAR *)w.data(), w.size());
+    std::string r;
+    for (char16_t c : w) { char b[4]; int n = crt_wc_char(cp, (WCHAR)c, b); if (n > 0) r.append(b, (size_t)n); else ok = false; }
+    return r;
+}
 
 struct set_t { bool neg = false; std::u16string ranges; };   /* pairs lo,hi */
 bool in_set(const set_t &s, int c)
@@ -179,10 +200,10 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (suppress) continue;
             void *dst = ap.ptr();
             unsigned cap = secure ? ap.size() : 0xFFFFFFFFu;
-            /* the token's characters are input characters: narrow input bytes are text in LC_CTYPE's encoding */
-            std::u16string wtok; std::string ntok;
-            if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok, loc); }
-            else { wtok = token; if (!wide_store) ntok = to_narrow(token, loc); }
+            /* the token's characters are input characters */
+            std::u16string wtok; std::string ntok; bool ok = true;
+            if (sizeof(C) == 1) { ntok.assign(token.begin(), token.end()); if (wide_store) wtok = to_wide(ntok, loc, opt & SCANF_MSVCRT); }
+            else { wtok = token; if (!wide_store) ntok = to_narrow(token, ok); }
             size_t len = wide_store ? wtok.size() : ntok.size(), need = len + (is_c ? 0 : 1);
             if (need > cap) {   /* too small: what fits is written, then the first character cleared (as Windows leaves it) */
                 if (cap) {
@@ -193,6 +214,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             }
             if (wide_store) { memcpy(dst, wtok.data(), len * 2); if (!is_c) ((WCHAR *)dst)[len] = 0; }
             else { memcpy(dst, ntok.data(), len); if (!is_c) ((char *)dst)[len] = 0; }
+            if (!ok && (opt & SCANF_MSVCRT)) return assigned;    /* a character without bytes ends msvcrt.dll's scan */
             assigned++;
             continue;
         }
@@ -242,12 +264,14 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (suppress) continue;
             if (dl > 1 || (dl && num[at] != '.')) num.replace(at, dl, whole ? "." : "");
             void *dst = ap.ptr();
+            int saved = errno;
             if (size == 3 || size == 6) *(double *)dst = strtod(num.c_str(), nullptr);
-            else {   /* rounded once (bug: through double); errno only for what is out of double's range, as before */
-                int saved = errno;
+            else {   /* rounded once (bug: through double), which msvcrt.dll does with the first 25 digits */
+                size_t seen = 0;
+                if (opt & SCANF_MSVCRT) for (char &d : num) { if (d == 'e' || d == 'E') break; if (d >= '0' && d <= '9' && (seen || d != '0') && ++seen > 25) d = '0'; }
                 *(float *)dst = strtof(num.c_str(), nullptr);
-                if (errno != saved) { errno = saved; strtod(num.c_str(), nullptr); }
             }
+            errno = saved;
             assigned++;
             continue;
         }

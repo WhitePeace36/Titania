@@ -1243,9 +1243,9 @@ static double math_check2(const char *name, double x, double y, double r, int sa
 #define M2F_AS(f, n) static CDECL float f(float x, float y) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
 #define M2F(n) M2F_AS(tt_m_##n, n)
 /* Functions that cannot fail for the arguments `ok` lets through: the CPU's instruction, no call of the host's libm (that
- * costs the saved XMM6-15), no errno. NaN, a negative square root and CPUs without SSE4.1 take the way above, so the
- * results, errno, _matherr and the status flags are the same on both. Not gnu::cold: optimized for size, floor, ceil and
- * trunc there become calls of the libm's, which lose "inexact" and make a signalling NaN quiet. */
+ * costs the saved XMM6-15), no errno. A negative square root and CPUs without SSE4.1 take the way above.
+ * The status flags are Windows' (Win11 26100: test_crt_numbers_1440.c, flags[]). A comparison or a difference of a denormal
+ * sets its flag, and one of a signalling NaN "invalid": where Windows sets neither, only the bits of x are looked at. */
 static const bool crt_sse41 = __builtin_cpu_supports("sse4.1");
 #define SLOW [[gnu::noinline]]
 #define TT_LEAF __attribute__((no_stack_protector))
@@ -1258,12 +1258,29 @@ template <int mode> static inline __attribute__((always_inline)) double sse_roun
 template <int mode> static inline __attribute__((always_inline)) float sse_round(float x) { float r; __asm__("roundss %2, %1, %0" : "=x"(r) : "x"(x), "i"(mode)); return r; }
 static inline __attribute__((always_inline)) double sse_sqrt(double x) { double r; __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x)); return r; }
 static inline __attribute__((always_inline)) float sse_sqrt(float x) { float r; __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x)); return r; }
-/* floor, ceil and trunc set "inexact" when they change the value, round and nearbyint do not: as before, not recorded on
- * Windows. Halves away from zero; x - trunc(x) is exact, and so is the step by one below 2^52 (2^23). Not for a denormal:
- * its difference is a denormal, an underflow for a program that has unmasked that */
+/* by the current rounding mode, without "inexact". i386: the x87 control word's, as the host's nearbyint does it, where
+ * roundsd takes MXCSR's: a program may set one alone (__control87_2) */
+template <class T> static inline __attribute__((always_inline)) T sse_nearbyint(T x)
+{
+#ifdef __x86_64__
+    return sse_round<12>(x);
+#else
+    uint16_t cw; __asm__ volatile("fnstcw %0" : "=m"(cw));
+    switch (cw >> 10 & 3) { case 0: return sse_round<8>(x); case 1: return sse_round<9>(x); case 2: return sse_round<10>(x); default: return sse_round<11>(x); }
+#endif
+}
+template <class T> using bits_of = std::conditional_t<sizeof(T) == 8, uint64_t, uint32_t>;
+template <class T> static inline __attribute__((always_inline)) bits_of<T> to_bits(T x) { return __builtin_bit_cast(bits_of<T>, x); }
+template <class T> static constexpr int mant_bits = sizeof(T) == 8 ? 52 : 23;
+template <class T> static inline __attribute__((always_inline)) bool bits_nan(T x) { return bits_of<T>(to_bits(x) << 1) > bits_of<T>(~bits_of<T>(0) << (mant_bits<T> + 1)); }
+template <class T> static inline __attribute__((always_inline)) T quiet_nan(T x) { return __builtin_bit_cast(T, bits_of<T>(to_bits(x) | bits_of<T>(1) << (mant_bits<T> - 1))); }
+/* halves away from zero; x - trunc(x) is exact, and so is the step by one below 2^52 (2^23); what is above, a NaN too, is x */
 template <class T> static inline __attribute__((always_inline)) T sse_half_away(T x)
 {
-    if (x < T(0.5) && x > T(-0.5)) return x * T(0);
+    constexpr unsigned half = sizeof(T) == 8 ? 1022 : 126;      /* the exponent of 0.5 */
+    unsigned e = (unsigned)(bits_of<T>(to_bits(x) << 1) >> (mant_bits<T> + 1));
+    if (e < half) return __builtin_bit_cast(T, bits_of<T>(to_bits(x) & bits_of<T>(1) << (sizeof(T) * 8 - 1)));
+    if (e > half + mant_bits<T>) return x;
     T t = sse_round<11>(x), d = x - t;
     return d >= T(0.5) ? t + 1 : d <= T(-0.5) ? t - 1 : t;
 }
@@ -1271,14 +1288,6 @@ M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1_NAN_EDOM(atan) M1(sinh) M1(cosh) M1
 M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(cbrt)
 static CDECL double ucrt_m_exp(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(exp(p.in(x))); } return math_check1("exp", x, r, s); }
 M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
-/* Signed two52/two23 with volatile barrier avoids GCC's -fno-rounding-math fabs+copysign rewrite */
-static CDECL double tt_m_rint(double x)
-{
-    if (!isfinite(x) || fabs(x) >= 4503599627370496.0) return x;
-    volatile double two52 = 4503599627370496.0;
-    volatile double r = (x < 0.0) ? ((x - two52) + two52) : ((x + two52) - two52);
-    return copysign((double)r, x);
-}
 M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(remainder) M2(nextafter) M2(fdim)
 #ifdef __x86_64__
 static CDECL double ucrt_m_pow(double x, double y)
@@ -1291,26 +1300,37 @@ static CDECL double ucrt_m_pow(double x, double y)
 #endif
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
 M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf)
-static CDECL float tt_m_rintf(float x)
-{
-    if (!isfinite(x) || fabsf(x) >= 8388608.0f) return x;
-    volatile float two23 = 8388608.0f;
-    volatile float r = (x < 0.0f) ? ((x - two23) + two23) : ((x + two23) - two23);
-    return copysignf((float)r, x);
-}
 M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf)
+#ifdef __x86_64__   /* msvcrt.dll's: no flag at all; ceilf alone leaves a signalling NaN as it is */
+#define MS1(n, T, AS, mode, nan) FAST1(n, T, AS, crt_sse41, __builtin_expect(bits_nan(x), 0) ? (nan) : sse_round<mode>(x))
+MS1(floor, double, M1_AS, 9, quiet_nan(x)) MS1(floorf, float, M1F_AS, 9, quiet_nan(x)) MS1(ceil, double, M1_AS, 10, quiet_nan(x)) MS1(ceilf, float, M1F_AS, 10, x)
+#else   /* "inexact" and the denormal flag */
 FAST1(floor, double, M1_AS, crt_sse41 && x == x, sse_round<1>(x)) FAST1(floorf, float, M1F_AS, crt_sse41 && x == x, sse_round<1>(x))
 FAST1(ceil, double, M1_AS, crt_sse41 && x == x, sse_round<2>(x)) FAST1(ceilf, float, M1F_AS, crt_sse41 && x == x, sse_round<2>(x))
-FAST1(trunc, double, M1_AS, crt_sse41 && x == x, sse_round<3>(x)) FAST1(truncf, float, M1F_AS, crt_sse41 && x == x, sse_round<3>(x))
-#ifdef __x86_64__
-FAST1(nearbyint, double, M1_AS, crt_sse41, sse_round<12>(x))   /* no look at x: comparing a denormal leaves its flag */
-#else   /* the host's follows the x87 control word, roundsd MXCSR: a program may set one alone (__control87_2) */
-M1(nearbyint)
 #endif
-FAST1(round, double, M1_AS, crt_sse41 && __builtin_isless(__builtin_fabs(x), 0x1p52), sse_half_away(x))
-FAST1(roundf, float, M1F_AS, crt_sse41 && __builtin_isless(__builtin_fabsf(x), 0x1p23f), sse_half_away(x))
+#define UCRT1(n, T, expr) static CDECL TT_LEAF T ucrt_m_##n(T x) { return __builtin_expect(crt_sse41, 1) ? (expr) : slow_##n(x); }
+UCRT1(floor, double, sse_round<9>(x)) UCRT1(floorf, float, sse_round<9>(x)) UCRT1(ceil, double, sse_round<10>(x)) UCRT1(ceilf, float, sse_round<10>(x))
+FAST1(trunc, double, M1_AS, crt_sse41, sse_round<11>(x)) FAST1(truncf, float, M1F_AS, crt_sse41, sse_round<11>(x))
+FAST1(nearbyint, double, M1_AS, crt_sse41, sse_nearbyint(x)) FAST1(nearbyintf, float, M1F_AS, crt_sse41, sse_nearbyint(x))
+FAST1(rint, double, M1_AS, crt_sse41, sse_round<4>(x)) FAST1(rintf, float, M1F_AS, crt_sse41, sse_round<4>(x))
+FAST1(round, double, M1_AS, crt_sse41, sse_half_away(x)) FAST1(roundf, float, M1F_AS, crt_sse41, sse_half_away(x))
+#ifdef __x86_64__   /* a signalling NaN comes back quiet without "invalid", and a negative denormal sets nothing but that */
+template <class T> static T slow_root(const char *name, T x)
+{
+    if (bits_nan(x)) return quiet_nan(x);
+    if (!bits_of<T>(to_bits(x) << 1)) return x;                 /* -0 */
+    double arg;
+    if constexpr (sizeof(T) == 8) arg = x;
+    else arg = to_bits(x) & 0x7F800000u ? (double)x : -(double)(int)(to_bits(x) & 0x7FFFFFu) * 0x1p-149;   /* to convert a denormal sets its flag */
+    return (T)crt_math_error(1 /* _DOMAIN */, name, arg, 0.0, sse_sqrt(x), errno);
+}
+#define ROOT_AS(f, n) static CDECL decltype(n(0)) f(decltype(n(0)) x) { return slow_root(#n, x); }
+FAST1(sqrt, double, ROOT_AS, to_bits(x) <= to_bits(__builtin_inf()), sse_sqrt(x)) FAST1(sqrtf, float, ROOT_AS, to_bits(x) <= to_bits(__builtin_inff()), sse_sqrt(x))
+#else
 FAST1(sqrt, double, M1_AS, __builtin_isgreaterequal(x, 0.0), sse_sqrt(x)) FAST1(sqrtf, float, M1F_AS, __builtin_isgreaterequal(x, 0.0f), sse_sqrt(x))
-FAST1(fabs, double, M1_AS, x == x, __builtin_fabs(x)) FAST1(fabsf, float, M1F_AS, x == x, __builtin_fabsf(x))
+#endif
+FAST1(fabs, double, M1_AS, !bits_nan(x), __builtin_fabs(x)) FAST1(fabsf, float, M1F_AS, !bits_nan(x), __builtin_fabsf(x))
+static CDECL TT_LEAF double ucrt_m_fabs(double x) { return __builtin_fabs(x); }
 FAST2(copysign, double, M2_AS, x == x, __builtin_copysign(x, y)) FAST2(copysignf, float, M2F_AS, x == x, __builtin_copysignf(x, y))
 /* two zeros of different sign: which one comes back is left to the host's */
 #define PICKS(x, y) (__builtin_islessgreater(x, y) || (x == y && x != 0))
@@ -1392,13 +1412,14 @@ static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; retu
 static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 2147483647.0 ? (LONG)r : 0; }
 static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
 static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
-static CDECL LONG tt_lrint(double x) { return crt_long_or_0(rint(x)); }
+template <class T> static T crt_rint(T x) { return crt_sse41 ? sse_round<4>(x) : (T)rint(x); }
+static CDECL LONG tt_lrint(double x) { return crt_long_or_0(crt_rint(x)); }
 static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
-static CDECL long long tt_llrint(double x) { return crt_llong_or_0(rint(x)); }
+static CDECL long long tt_llrint(double x) { return crt_llong_or_0(crt_rint(x)); }
 static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
-static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(rintf(x)); }
+static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(crt_rint(x)); }
 static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
-static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(rintf(x)); }
+static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(crt_rint(x)); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
 static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
@@ -1637,7 +1658,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
 TT_EXPORTS("ucrtbase", ucrt_math,
     { "exp2", (void *)tt_m_exp2 }, { "expm1", (void *)tt_m_expm1 }, { "log2", (void *)tt_m_log2 }, { "log1p", (void *)tt_m_log1p },
     { "cbrt", (void *)tt_m_cbrt }, { "round", (void *)tt_m_round }, { "trunc", (void *)tt_m_trunc }, { "rint", (void *)tt_m_rint },
-    { "nearbyint", (void *)tt_m_nearbyint }, { "erf", (void *)tt_m_erf }, { "erfc", (void *)tt_m_erfc }, { "tgamma", (void *)tt_m_tgamma },
+    { "nearbyint", (void *)tt_m_nearbyint }, { "nearbyintf", (void *)tt_m_nearbyintf }, { "nearbyintl", (void *)tt_m_nearbyint }, { "erf", (void *)tt_m_erf }, { "erfc", (void *)tt_m_erfc }, { "tgamma", (void *)tt_m_tgamma },
     { "lgamma", (void *)tt_m_lgamma }, { "logb", (void *)tt_m_logb }, { "hypot", (void *)tt_m_hypot }, { "fmin", (void *)tt_m_fmin },
     { "fmax", (void *)tt_m_fmax }, { "copysign", (void *)tt_m_copysign }, { "remainder", (void *)tt_m_remainder },
     { "nextafter", (void *)tt_m_nextafter }, { "fdim", (void *)tt_m_fdim }, { "asinh", (void *)tt_m_asinh }, { "acosh", (void *)tt_m_acosh },
@@ -1915,7 +1936,8 @@ TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
 #ifdef __x86_64__
     { "pow", (void *)ucrt_m_pow },
 #endif
-    { "exp", (void *)ucrt_m_exp })
+    { "floor", (void *)ucrt_m_floor }, { "floorf", (void *)ucrt_m_floorf }, { "ceil", (void *)ucrt_m_ceil }, { "ceilf", (void *)ucrt_m_ceilf },
+    { "fabs", (void *)ucrt_m_fabs }, { "exp", (void *)ucrt_m_exp })
 
 TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),

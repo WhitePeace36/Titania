@@ -9297,4 +9297,8 @@ src/msvcrt.cpp                 ^test_crt_numbers_1440\b
 src/msvcrt_str.cpp             ^test_crt_numbers_1440\b
 src/crt_locale.cpp             ^test_crt_numbers_1440\b
 src/msvcrt_scanf.cpp           ^test_crt_numbers_1440\b
+src/msvcrt_ext.cpp             ^test_crt_numbers_1440\b
+src/msvcirt.cpp                ^test_crt_numbers_1440\b
+src/nls.cpp                    ^test_crt_numbers_1440\b
+src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
