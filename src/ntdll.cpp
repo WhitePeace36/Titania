@@ -2236,6 +2236,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (!tt_handle_name(o.get(), &src)) return io->Status = o->u.file.link ? (NTSTATUS_)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : ST_INVALID_PARAMETER;
         std::u16string n(nl / 2, u'\0');
         if (nl) memcpy(n.data(), b + hdr, nl);
+        if (n.find(u'\0') != std::u16string::npos) return io->Status = ST_OBJECT_NAME_INVALID;   /* sweep194 rename.* (bug: "there<NUL>ev" replaced the file "there") */
         HANDLE root = NULL; memcpy(&root, b + P, sizeof root);
         char *ux;
         if (!root && !n.empty() && n[0] != u'\\') {   /* a relative name without a root: the file's own directory */
@@ -2271,6 +2272,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
+            if (istarts(dst, "\\\\.\\")) {   /* a device, what "nul" and "C:\dir\nul" are, is no new name (sweep116 devnames.*; bug: a file "nul") */
+                bool port = istarts(dst, "\\\\.\\COM") || istarts(dst, "\\\\.\\LPT") || istarts(dst, "\\\\.\\AUX") || istarts(dst, "\\\\.\\PRN");
+                bool con = dst.size() == 7 && istarts(dst, "\\\\.\\CON"), volume = dst.back() == u':';
+                return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : (NTSTATUS_)0xC00000D4; /* STATUS_NOT_SAME_DEVICE */
+            }
             extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
             char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1);
             DWORD aerr = u8 ? tt_ads_resolve_unix(u8, &ux, nullptr, nullptr) : ERROR_NOT_ENOUGH_MEMORY;

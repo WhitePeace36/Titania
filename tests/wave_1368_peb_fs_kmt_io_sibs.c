@@ -308,15 +308,26 @@ static void test_w3d_filesystem_and_sd(void)
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(h != INVALID_HANDLE_VALUE, "create orig.txt");
     if (h != INVALID_HANDLE_VALUE) {
-        /* W3-D #2: odd FileNameLength -> ERROR_INVALID_PARAMETER */
+        /* W3-D #2: an odd FileNameLength: NtSetInformationFile refuses it, for SetFileInformationByHandle the length does not count
+         * and the bare name goes to the current directory (Windows 11 26100, sweep194 rename.NtSetInformationFile.*.length_odd,
+         * sweep205 rename.FileRenameInfo.bare_name.length_count_of_characters) */
         BYTE rbuf[64] = { 0 };
         const size_t P = sizeof(void *);
         *(DWORD *)(rbuf + 2 * P) = 3; /* odd byte length */
         memcpy(rbuf + 2 * P + 4, L"x", 4);
+        LONG (WINAPI *pNtSet)(HANDLE, void *, void *, ULONG, int) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile");
+        ULONG_PTR iosb[2];
+        LONG st = pNtSet(h, iosb, rbuf, sizeof rbuf, 10 /* FileRenameInformation */);
+        CHECK(st == (LONG)0xC000000D && GetFileAttributesW(f1) != INVALID_FILE_ATTRIBUTES, "odd FileNameLength rejected st=%#lx", st);
+        WCHAR cwd[MAX_PATH], fx[MAX_PATH];
+        swprintf(fx, MAX_PATH, L"%s\\x", base);
+        CHECK(GetCurrentDirectoryW(MAX_PATH, cwd) && SetCurrentDirectoryW(base), "current directory");
         SetLastError(0);
-        CHECK(!SetFileInformationByHandle(h, FileRenameInfo, rbuf, sizeof rbuf) &&
-              GetLastError() == ERROR_INVALID_PARAMETER,
-              "odd FileNameLength rejected gle=%lu", (unsigned long)GetLastError());
+        CHECK(SetFileInformationByHandle(h, FileRenameInfo, rbuf, sizeof rbuf) &&
+              GetFileAttributesW(fx) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(f1) == INVALID_FILE_ATTRIBUTES,
+              "odd FileNameLength does not count gle=%lu", (unsigned long)GetLastError());
+        SetCurrentDirectoryW(cwd);
+        CHECK(MoveFileW(fx, f1), "MoveFileW back gle=%lu", (unsigned long)GetLastError());
 
         /* W3-D #3: rename while open -> FileNameInfo & FileNormalizedNameInfo reflect renamed.txt */
         CHECK(MoveFileW(f1, f2), "MoveFileW while open");

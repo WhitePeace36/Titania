@@ -19,6 +19,7 @@ enum { XOR_KEY = 0x5A };
 static const LONGLONG VIRT_SIZE = 0x123456;
 static HANDLE g_vfs;   /* the handle the NtCreateFile hook tagged */
 static int n_create, n_read, n_write, n_qif, n_sif, n_flush, n_close;
+static BYTE g_ren[1200];   /* the last FILE_RENAME_INFORMATION */
 
 typedef NTSTATUS (WINAPI *create_t)(HANDLE *, ACCESS_MASK, OA *, IOSB *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
 typedef NTSTATUS (WINAPI *rw_t)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, LARGE_INTEGER *, ULONG *);
@@ -79,6 +80,7 @@ static NTSTATUS WINAPI h_qif(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 static NTSTATUS WINAPI h_sif(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
     if (h && h == g_vfs) n_sif++;
+    if (cls == 10 /* FileRenameInformation */ && len >= 2 * sizeof(void *) + 4 && len <= sizeof g_ren) memcpy(g_ren, buf, len);
     return t_sif(h, io, buf, len, cls);
 }
 static NTSTATUS WINAPI h_flush(HANDLE h, IOSB *io)
@@ -261,6 +263,21 @@ int main(void)
 
     CHECK(FlushFileBuffers(h) && n_flush == 1);
     CHECK(CloseHandle(h) && n_close == 1 && g_vfs == NULL);
+
+    /* a rename: the hook gets the whole counted NT path, whatever the program wrote as FileNameLength (here the number of characters) */
+    {
+        struct { DWORD flags; HANDLE root; DWORD len; WCHAR name[MAX_PATH + 32]; } ri = { 0 };
+        WCHAR from[MAX_PATH + 32], want[MAX_PATH + 40];
+        const size_t at = 2 * sizeof(void *);
+        swprintf(from, MAX_PATH + 32, L"%lsren1.tmp", dir);
+        ri.len = (DWORD)swprintf(ri.name, MAX_PATH + 32, L"%lsren2.tmp", dir);
+        swprintf(want, MAX_PATH + 40, L"\\??\\%ls", ri.name);
+        h = CreateFileW(from, DELETE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE && SetFileInformationByHandle(h, FileRenameInfo, &ri, sizeof ri));
+        CHECK(*(DWORD *)(g_ren + at) == wcslen(want) * 2 && !memcmp(g_ren + at + 4, want, wcslen(want) * 2));
+        CHECK(GetFileAttributesW(ri.name) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(from) == INVALID_FILE_ATTRIBUTES);
+        CloseHandle(h);
+    }
 
     uninstall();
     for (size_t i = 0; i < NHOOKS; i++) CHECK(!memcmp(hooks[i].fn, hooks[i].saved, hooks[i].len));
