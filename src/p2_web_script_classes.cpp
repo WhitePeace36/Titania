@@ -9089,6 +9089,50 @@ public:
         pthread_mutex_unlock(&mu_);
         return true;
     }
+    /* Array.shift, for elements that stand one after the other: each value goes to the name before it. Returns how many elements were
+     * seen to (1: none moved); the last of them has the first one's value then, until the caller deletes or sets it. Bug: two lookups by
+     * a new string, two copies and a new box for each element. */
+    size_t shift_elements(size_t len)
+    {
+        size_t seen = 0;
+        VarBox first_val;
+        pthread_mutex_lock(&mu_);
+        const int first = is_vbs() || args_alias_ ? -1 : find_prop_locked(u"0", false);
+        Prop *to = nullptr;
+        for (size_t i = (size_t)first; first >= 0 && i < props_.size() && seen < len; i++) {
+            Prop &p = props_[i];
+            if (p.deleted) continue;
+            size_t k = seen, d = p.name.size();
+            while (d && p.name[d - 1] == '0' + k % 10) { k /= 10; d--; if (!k) break; }
+            if (d || k || p.readonly || p.dont_delete || !p.val) break;
+            if (to) { to->val.swap(p.val); to->gen = ++write_seq_; }
+            else first_val.swap(p.val);
+            to = &p; seen++;
+        }
+        if (to) to->val.swap(first_val);
+        pthread_mutex_unlock(&mu_);
+        return seen;
+    }
+    /* ReDim Preserve that only adds elements: done in the variable's array itself, not in copies of it. False: nothing done. */
+    bool grow_array(const std::u16string &nm, SAFEARRAYBOUND *bounds, size_t dims, bool declared)
+    {
+        auto redim = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayRedim");
+        pthread_mutex_lock(&mu_);
+        const int idx = find_prop_locked(nm, is_vbs());
+        Prop *p = idx >= 0 ? &props_[(size_t)idx] : nullptr;
+        /* one user of the box, under the lock: nobody is copying the array */
+        bool ok = redim && p && !p->readonly && p->val && p->val.use_count() == 1 && p->val->v.vt == (VT_ARRAY | VT_VARIANT) &&
+                  script_sa_is_variant(p->val->v.parray, (UINT)dims);
+        SAFEARRAY *sa = ok ? p->val->v.parray : nullptr;
+        for (size_t i = 0; ok && i < dims; i++) {
+            const SAFEARRAYBOUND &had = sa->rgsabound[dims - 1 - i];
+            ok = had.lLbound == bounds[i].lLbound && (i + 1 < dims ? had.cElements == bounds[i].cElements : had.cElements <= bounds[i].cElements);
+        }
+        ok = ok && redim(sa, &bounds[dims - 1]) >= 0;
+        if (ok) { p->gen = ++write_seq_; if (declared) p->is_declared = true; }
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
     void set_member_flags(const std::u16string &nm, bool dont_delete, bool readonly)
     {
         pthread_mutex_lock(&mu_);
@@ -13737,8 +13781,9 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t len = script_arr_len(a);
         if (len > 0) {
             if (out) a->get_member(u"0", out);
-            size_t lim = std::min(len, SCRIPT_ARR_LOOP_CAP);
-            for (size_t i = 1; i < lim; i++) {
+            const size_t seen = std::max<size_t>(1, a->shift_elements(len));
+            size_t lim = std::min(len, seen - 1 + SCRIPT_ARR_LOOP_CAP);
+            for (size_t i = seen; i < lim; i++) {
                 char ib1[32], ib0[32];
                 snprintf(ib1, sizeof ib1, "%zu", i);
                 snprintf(ib0, sizeof ib0, "%zu", i - 1);
@@ -22060,6 +22105,8 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                 if (FAILED(ehr)) return ehr;
                                 decl_err = true; ok = false;
                             }
+                            if (ok && !decl_err && is_preserve && !vn.empty() &&
+                                redim_owner->grow_array(vn, bnds, dims.size(), redim_owner == scope)) continue;
                             if (ok && !decl_err && is_preserve && !vn.empty()) {
                                 VARIANT oldv; tt_VariantInit(&oldv);
                                 if (redim_owner->get_member(vn, &oldv) && (oldv.vt & VT_ARRAY) && oldv.parray) {
