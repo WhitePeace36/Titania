@@ -5,6 +5,7 @@
 #include "security_internal.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
 #include <algorithm>
@@ -1581,7 +1582,6 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     auto snsi = api<snsi_t>("advapi32", "SetNamedSecurityInfoW");
     auto gnsi = api<gnsi_t>("advapi32", "GetNamedSecurityInfoW");
     auto ropen = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto renum = api<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("advapi32", "RegEnumKeyExW");
     auto rclose = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     if (!snsi) return ERR_CALL_NOT_IMPLEMENTED_;
 
@@ -1635,12 +1635,21 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
 
     for (size_t idx = 0; idx < work.size(); idx++) {
         std::u16string cur = work[idx];
+        /* opened before the change, which may take the right to list the subkeys away; listed after it, so that a subkey
+         * made meanwhile has the new rights by inheritance or is in the list */
+        HANDLE hk = nullptr, hive = nullptr;
+        std::u16string sub;
+        const bool is_key = obj_type == 4 && parse_named_reg_key_u16(cur, hive, sub);
+        LONG kerr = is_key ? ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) : 0;
         DWORD err = apply_one(cur, idx == 0);
         if (progress && (setting == 2 /* ProgressInvokeEveryObject */ ||
                          (setting == 3 /* ProgressInvokeOnError */ && err != 0))) {
             int next_set = setting;
             progress((WCHAR *)cur.c_str(), err, &next_set, args, err == 0 ? TRUE : FALSE);
-            if (next_set == 5 /* ProgressCancelOperation */) return err ? err : ERR_SUCCESS_;
+            if (next_set == 5 /* ProgressCancelOperation */) {
+                if (hk) rclose(hk);
+                return err ? err : ERR_SUCCESS_;
+            }
             if (next_set == 6 /* ProgressRetryOperation */) {
                 err = apply_one(cur, idx == 0);
             } else {
@@ -1649,8 +1658,8 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         }
         if (err && !first_err) first_err = err;
 
-        /* Enqueue immediate children (cap total work to 4096 to prevent runaway). */
-        if (obj_type == 1 && work.size() < 4096) {
+        /* then everything in it: what cannot be listed keeps its old rights, so that is an error */
+        if (obj_type == 1) {
             tt::U8 u8((const WCHAR *)cur.c_str());
             char *upath = tt_win_to_unix(u8.c_str());
             if (upath) {
@@ -1659,35 +1668,23 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
                     if (DIR *d = opendir(upath)) {
                         while (struct dirent *de = readdir(d)) {
                             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                            if (work.size() >= 4096) break;
                             std::u16string child = cur;
                             if (!child.empty() && child.back() != u'\\' && child.back() != u'/') child.push_back(u'\\');
                             child += tt_utf8_to_u16(de->d_name);
                             work.push_back(std::move(child));
                         }
                         closedir(d);
-                    }
+                    } else if (errno != ENOENT && !first_err) first_err = tt_errno_to_win(errno);
                 }
                 free(upath);
             }
-        } else if (obj_type == 4 && work.size() < 4096 && ropen && renum && rclose) {
-            HANDLE hive = nullptr;
-            std::u16string sub;
-            if (parse_named_reg_key_u16(cur, hive, sub)) {
-                HANDLE hk = nullptr;
-                if (ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) == 0 && hk) {
-                    for (DWORD k = 0; work.size() < 4096; k++) {
-                        WCHAR subname[260] = {};
-                        DWORD slen = 260;
-                        if (renum(hk, k, subname, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-                        std::u16string child = cur;
-                        if (!child.empty() && child.back() != u'\\') child.push_back(u'\\');
-                        child.append((const char16_t *)subname, slen);
-                        work.push_back(std::move(child));
-                    }
-                    rclose(hk);
-                }
-            }
+        } else if (is_key) {
+            std::vector<std::u16string> names;
+            if (kerr) kerr = ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008, &hk);
+            if (!kerr) kerr = tt_reg_list_keys(hk, names);
+            if (kerr && !tt_reg_gone(kerr) && !first_err) first_err = (DWORD)kerr;
+            for (const auto &n : names) work.push_back(cur + (cur.back() == u'\\' ? u"" : u"\\") + n);
+            if (hk) rclose(hk);
         }
     }
     return first_err;
@@ -2725,27 +2722,25 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
 }
 
 /* ---- LsaEnumerateAccounts / LsaEnumerateAccountsWithUserRight ---- */
-static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *filter_right)
+static LONG enumerate_lsa_right_accounts(const std::u16string *filter_right, std::vector<sid_buf> &out)
 {
-    std::vector<sid_buf> out;
     tt_reg_system reg_sys_;
     auto ropen = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto renum = api<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("advapi32", "RegEnumKeyExW");
     auto rclose = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     auto s2s = api<BOOL (WINAPI *)(const WCHAR *, void **)>("advapi32", "ConvertStringSidToSidW");
-    if (!ropen || !renum || !rclose || !s2s) return out;
+    if (!ropen || !rclose || !s2s) return ST_SUCCESS_;
 
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
     HANDLE hk = nullptr;
     const char16_t *base = u"SYSTEM\\CurrentControlSet\\Control\\Lsa\\AccountRights";
-    if (ropen(hklm, (const WCHAR *)base, 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return out;
+    std::vector<std::u16string> subs;
+    LONG err = ropen(hklm, (const WCHAR *)base, 0, 0x20019 /* KEY_READ */, &hk);
+    if (!err) { err = tt_reg_list_keys(hk, subs); rclose(hk); }
+    if (err) return tt_reg_gone(err) ? ST_SUCCESS_ : ST_ACCESS_DENIED_;
     std::u16string want = filter_right ? to_lower_u16(*filter_right) : std::u16string();
 
-    for (DWORD i = 0;; i++) {
-        WCHAR sub[256] = {};
-        DWORD slen = 256;
-        if (renum(hk, i, sub, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        std::u16string full = std::u16string(base) + u"\\" + std::u16string((const char16_t *)sub, slen);
+    for (const auto &sub : subs) {
+        std::u16string full = std::u16string(base) + u"\\" + sub;
         std::vector<std::u16string> rights;
         if (!lsa_read_rights_for_sid(full, rights) || rights.empty()) continue;
         if (filter_right) {
@@ -2754,7 +2749,7 @@ static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *f
             if (!match) continue;
         }
         void *psid = nullptr;
-        if (s2s(sub, &psid) && psid) {
+        if (s2s((const WCHAR *)sub.c_str(), &psid) && psid) {
             if (sid_valid(psid)) {
                 sid_buf sb{};
                 memcpy(sb.b, psid, sid_len(psid));
@@ -2763,8 +2758,7 @@ static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *f
             tt_heap_free(psid);
         }
     }
-    rclose(hk);
-    return out;
+    return ST_SUCCESS_;
 }
 
 static LONG pack_lsa_enum_sids(const std::vector<sid_buf> &sids, void **buf_out, ULONG *count_out)
@@ -2800,7 +2794,9 @@ static WINAPI LONG tt_LsaEnumerateAccounts(HANDLE pol, ULONG *ctx, void **buf_ou
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     if (*ctx != 0) return ST_NO_MORE_ENTRIES_;
-    std::vector<sid_buf> sids = enumerate_lsa_right_accounts(nullptr);
+    std::vector<sid_buf> sids;
+    st = enumerate_lsa_right_accounts(nullptr, sids);
+    if (st) return st;
     if (sids.empty()) return ST_NO_MORE_ENTRIES_;
     LONG r = pack_lsa_enum_sids(sids, buf_out, count_out);
     if (r == ST_SUCCESS_) *ctx = (ULONG)sids.size();
@@ -2821,7 +2817,9 @@ static WINAPI LONG tt_LsaEnumerateAccountsWithUserRight(HANDLE pol, LSA_US_ *rig
     if (right) {
         if (!read_lsa_us(right, rname, false, &st)) return st;
     }
-    std::vector<sid_buf> sids = enumerate_lsa_right_accounts(right ? &rname : nullptr);
+    std::vector<sid_buf> sids;
+    st = enumerate_lsa_right_accounts(right ? &rname : nullptr, sids);
+    if (st) return st;
     return pack_lsa_enum_sids(sids, buf_out, count_out);
 }
 
