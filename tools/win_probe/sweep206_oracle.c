@@ -33,7 +33,7 @@
 #define VT(p, n, ...) ((HRESULT (WINAPI *)(void *, ##__VA_ARGS__))(*(void ***)(p))[n])
 static ULONG rel(void *p) { return p ? ((ULONG (WINAPI *)(void *))(*(void ***)p)[2])(p) : 0; }
 static ULONG refs(void *p) { ((ULONG (WINAPI *)(void *))(*(void ***)p)[1])(p); return rel(p); }
-static const char *outp(void *p) { return p == (void *)(ULONG_PTR)1 ? "untouched" : p ? "object" : "NULL"; }
+static const char *out_is(void *p) { return p == (void *)(ULONG_PTR)1 ? "untouched" : p ? "object" : "NULL"; }
 
 /* ==== 227 ==== */
 typedef struct { void *const *v; LONG refs; int kind, asked; ILockBytes *lb; } Fil;     /* kind 0: only IUnknown and IFillLockBytes, 1: ILockBytes as well, 2: S_OK to everything */
@@ -74,12 +74,12 @@ static void grp_fill(int arg)
         if (i == 4) ILockBytes_WriteAt(lb, z, "0123456789abcdef", 16, &n);
         r0 = refs(lb); CALL(get(i == 0 || i == 2 ? NULL : lb, i == 1 || i == 2 ? NULL : &out)); r1 = refs(lb); memset(&st, 0, sizeof st);
         { LONGLONG r = g_ret; DWORD x = g_exc; ILockBytes_Stat(lb, &st, STATFLAG_NONAME); n = 0; if (i == 4) ILockBytes_ReadAt(lb, z, b, 16, &n); g_ret = r; g_exc = x; }
-        ROWST("output=%s references_of_the_array=%lu->%lu size_afterwards=%lu%s%s", outp(out), r0, r1, (ULONG)st.cbSize.QuadPart, i == 4 ? " bytes=" : "", b);
+        ROWST("output=%s references_of_the_array=%lu->%lu size_afterwards=%lu%s%s", out_is(out), r0, r1, (ULONG)st.cbSize.QuadPart, i == 4 ? " bytes=" : "", b);
     }
     for (i = 0; i < 6; i++) for (m = 0; m < 2; m++) if (CASE("StgOpenAsyncDocfileOnIFillLockBytes.%s.%s", on[i], m ? "READWRITE_SHARE_EXCLUSIVE.output_NULL_before" : "READ_SHARE_EXCLUSIVE")) {
         Fil f = { fl_vt, 1, 0, 0, NULL }; void *out = m ? NULL : (void *)(ULONG_PTR)1; f.lb = document(); f.kind = i < 3 ? 1 : i - 3;
         CALL(open(i == 0 || i == 2 ? NULL : (void *)&f, (m ? STGM_READWRITE : STGM_READ) | STGM_SHARE_EXCLUSIVE, 0, i == 1 || i == 2 ? NULL : &out));
-        ROWST("output=%s QueryInterface_calls=%d references_of_the_object=1->%ld", outp(out), f.asked, f.refs);
+        ROWST("output=%s QueryInterface_calls=%d references_of_the_object=1->%ld", out_is(out), f.asked, f.refs);
     }
 }
 
@@ -244,17 +244,26 @@ static void grp_voice(int arg)
 STDAPI MFCreateMFByteStreamOnStream(IStream *stream, IMFByteStream **out);
 DEFINE_GUID(MFAudioFormat_Dolby_AC3_t, 0xe06d802c, 0xdb46, 0x11cf, 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea);
 #include "lines17/mf4.inc"
+/* types with all that the format wants (push 15: the sinks refuse the test's types, C00D36B4) */
+static IMFMediaType *whole_type(int video)
+{
+    static const BYTE sps[] = { 0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x7b, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3, 3, 0x20, 0xf1, 0x22, 0x64, 0x80, 0, 0, 0, 1, 0x68, 0xcb, 0x83, 0xcb, 0x20 }, aac[] = { 0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x10 };
+    IMFMediaType *t = video ? video_type(&MFVideoFormat_H264, 64, 48) : audio_type(&MFAudioFormat_AAC, 44100, 2, 16);
+    if (video) { IMFMediaType_SetUINT64(t, &MF_MT_FRAME_RATE, (UINT64)25 << 32 | 1); IMFMediaType_SetUINT64(t, &MF_MT_PIXEL_ASPECT_RATIO, (UINT64)1 << 32 | 1); IMFMediaType_SetUINT32(t, &MF_MT_INTERLACE_MODE, 2); IMFMediaType_SetUINT32(t, &MF_MT_AVG_BITRATE, 200000); IMFMediaType_SetUINT32(t, &MF_MT_MPEG2_PROFILE, 66); IMFMediaType_SetUINT32(t, &MF_MT_MPEG2_LEVEL, 10); IMFMediaType_SetBlob(t, &MF_MT_MPEG_SEQUENCE_HEADER, sps, sizeof sps); }
+    else { IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000); IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 1); IMFMediaType_SetUINT32(t, &MF_MT_AAC_PAYLOAD_TYPE, 0); IMFMediaType_SetUINT32(t, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29); IMFMediaType_SetBlob(t, &MF_MT_USER_DATA, aac, sizeof aac); }
+    return t;
+}
 static void grp_mp4sink(int arg)
 {
-    static const char *const fn[] = { "MFCreateMPEG4MediaSink", "MFCreateFMPEG4MediaSink", "MFCreate3GPMediaSink" }, *const an[] = { "NULL_stream", "NULL_stream_and_types", "NULL_output", "no_types", "video_and_audio", "only_video", "only_audio" };
+    static const char *const fn[] = { "MFCreateMPEG4MediaSink", "MFCreateFMPEG4MediaSink", "MFCreate3GPMediaSink" }, *const an[] = { "NULL_stream", "NULL_stream_and_types", "NULL_output", "no_types", "video_and_audio", "only_video", "only_audio", "whole_types.video_and_audio", "whole_types.only_video", "whole_types.only_audio", "whole_types.NULL_stream" };
     int f, i; HRESULT hr; HMODULE h; (void)arg; (void)seen_index; CoInitializeEx(NULL, COINIT_MULTITHREADED); hr = MFStartup(MF_VERSION, MFSTARTUP_FULL); h = LoadLibraryW(L"mf.dll");
     INFO("setup", "MFStartup=%08lX functions=%d%d%d", (unsigned long)hr, GET(h, fn[0]) != NULL, GET(h, fn[1]) != NULL, GET(h, fn[2]) != NULL);
     for (f = 0; f < 3; f++) {
         PF(HRESULT, (WINAPI *make))(void *, void *, void *, void **) = GET(h, fn[f]);
-        for (i = 0; i < 7; i++) if (CASE("%s.%s", fn[f], an[i])) {
+        for (i = 0; i < 11; i++) if (CASE("%s.%s", fn[f], an[i])) {
             IStream *mem; IMFByteStream *bs = make_mem_bytestream(&mem); IMFMediaType *v = i == 1 || i == 3 || i == 6 ? NULL : video_type(&MFVideoFormat_H264, 64, 48), *a = i == 1 || i == 3 || i == 5 ? NULL : audio_type(&MFAudioFormat_AAC, 44100, 2, 16);
-            void *sink = (void *)(ULONG_PTR)1; char o[500] = "";
-            CALL(make(i < 2 ? NULL : bs, v, a, i == 2 ? NULL : &sink));
+            void *sink = (void *)(ULONG_PTR)1; char o[500] = ""; if (i >= 7) { v = i == 9 ? NULL : whole_type(1); a = i == 8 ? NULL : whole_type(0); }
+            CALL(make(i < 2 || i == 10 ? NULL : bs, v, a, i == 2 ? NULL : &sink));
             if (!g_exc && !g_ret && sink && sink != (void *)(ULONG_PTR)1) {
                 IMFMediaSink *s = sink; IMFStreamSink *ss = NULL; DWORD c = 0, n = 99, id = 99; HRESULT r[8]; LONGLONG keep = g_ret;
                 r[0] = IMFMediaSink_GetCharacteristics(s, &c); r[1] = IMFMediaSink_GetStreamSinkCount(s, &n); r[2] = IMFMediaSink_RemoveStreamSink(s, 0); r[3] = IMFMediaSink_AddStreamSink(s, 9, NULL, &ss); if (ss) { IMFStreamSink_Release(ss); ss = NULL; }
@@ -263,14 +272,21 @@ static void grp_mp4sink(int arg)
                         (unsigned long)r[0], c, (unsigned long)r[1], n, (unsigned long)r[2], (unsigned long)r[3], (unsigned long)r[4], (unsigned long)r[5], (unsigned long)r[6], (unsigned long)r[7], id);
                 hr = IMFMediaSink_Shutdown(s); sprintf(o + strlen(o), " Shutdown=%08lX", (unsigned long)hr); sprintf(o + strlen(o), " last_Release=%lu", IMFMediaSink_Release(s)); g_ret = keep; g_exc = 0;
             }
-            g_err = SEED; ROWST("output=%s%s", outp(sink), o); NEXT_PROCESS();
+            g_err = SEED; ROWST("output=%s%s", out_is(sink), o); NEXT_PROCESS();
         }
         if (CASE("life_of_%s", fn[f])) {       /* mfsession.c:3102 to 3109 */
-            IMFMediaSink *sink = NULL; IStream *mem; char o[60] = "-"; t_begin(0);
+            IMFMediaSink *sink = NULL; IStream *mem; char o[60] = ""; t_begin(0);
             hr = make(make_mem_bytestream(&mem), video_type(&MFVideoFormat_H264, 64, 48), f == 1 ? NULL : audio_type(&MFAudioFormat_AAC, 44100, 2, 16), (void **)&sink);
-            if (sink) { check_archive_sink_lifecycle(sink, f == 1 ? 1 : 2, TRUE, &MFMediaType_Video, NULL); sprintf(o, "last_Release=%lu", IMFMediaSink_Release(sink)); }
+            if (!sink) { strcpy(o, "whole types, "); hr = make(make_mem_bytestream(&mem), whole_type(1), f == 1 ? NULL : whole_type(0), (void **)&sink); }
+            if (sink) { check_archive_sink_lifecycle(sink, f == 1 ? 1 : 2, TRUE, &MFMediaType_Video, NULL); sprintf(o + strlen(o), "last_Release=%lu", IMFMediaSink_Release(sink)); }
             t_end(o); NEXT_PROCESS();
         }
+    }
+    for (f = 0; f < 6; f++) for (i = 0; i < 4; i++) if (CASE("%s.%s", f == 0 ? "MFCreateMPEG4MediaSink" : f == 1 ? "MFCreateFMPEG4MediaSink" : f == 2 ? "MFCreate3GPMediaSink" : f == 3 ? "MFCreateMP3MediaSink" : f == 4 ? "MFCreateAC3MediaSink" : "MFCreateADTSMediaSink", i == 0 ? "NULL_stream_and_no_type" : i == 1 ? "a_wrong_type" : i == 2 ? "no_type" : "stream_and_type_but_NULL_output")) {
+        static const char *const en[] = { "MFCreateMPEG4MediaSink", "MFCreateFMPEG4MediaSink", "MFCreate3GPMediaSink", "MFCreateMP3MediaSink", "MFCreateAC3MediaSink", "MFCreateADTSMediaSink" }; HMODULE m = LoadLibraryW(L"mf.dll"); PF(HRESULT, (WINAPI *two))(IMFByteStream *, IMFMediaType *, void **) = GET(m, en[f]); PF(HRESULT, (WINAPI *three))(IMFByteStream *, IMFMediaType *, IMFMediaType *, void **) = GET(m, en[f]); HRESULT hr0 = MFStartup(MF_VERSION, MFSTARTUP_FULL); IStream *mem1; IMFByteStream *bs1 = i ? make_mem_bytestream(&mem1) : NULL; IMFMediaType *t1 = i == 2 || !i ? NULL : f < 3 ? video_type(&MFVideoFormat_RGB32, 64, 48) : audio_type(&MFAudioFormat_PCM, 44100, 2, 16); void *sink = (void *)(ULONG_PTR)1; (void)hr0;
+        if (!two) { SKIPROW("no_export"); continue; }
+        if (f == 3) CALL(((HRESULT(WINAPI *)(IMFByteStream *, void **))(void *)two)(bs1, i == 3 ? NULL : &sink)); else if (f < 3) CALL(three(bs1, t1, NULL, i == 3 ? NULL : &sink)); else CALL(two(bs1, t1, i == 3 ? NULL : &sink));
+        g_err = SEED; ROWST("output=%s", sink == (void *)(ULONG_PTR)1 ? "untouched" : sink ? "object" : "NULL"); NEXT_PROCESS();
     }
     if (CASE("test_archive_sinks_basic_arguments")) { t_begin(0); test_archive_sinks_basic(); t_end(""); NEXT_PROCESS(); }
 }

@@ -64,21 +64,65 @@ static IAMMultiMediaStream *new_mmstream(void)
     return mm;
 }
 #include "lines17/eos_pin.inc"
-static int g_peer, g_alloc;     /* the peer: 0 no IMediaSeeking, 1 one that answers E_NOTIMPL and S_FALSE, 2 the one of the new test; g_alloc: the peer settles the allocator */
+static int g_peer;              /* the peer: 0 no IMediaSeeking, 1 one that answers E_NOTIMPL and S_FALSE, 2 the one of the new test */
+/* The peer belongs to a filter of ours (push 15: without one amstream's ReceiveConnection raises an access violation), settles the allocator
+ * and notes what it was asked, so that a row can say how far a call came. */
+static char g_asked[300], g_at[80]; static const AM_MEDIA_TYPE *g_mt; static IPin *g_to; static IFilterGraph *g_graph; static LONG g_fst;
+static void asked(const char *n) { size_t l = strlen(g_asked), k = strlen(n); if (l + k + 2 < sizeof g_asked && !(l > k && !strcmp(g_asked + l - k, n))) { if (l) strcat(g_asked, ","); strcat(g_asked, n); } }
+DEFINE_GUID(U_IBaseFilter, 0x56a86895, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70); DEFINE_GUID(U_IMediaFilter, 0x56a86899, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70); DEFINE_GUID(U_IEnumPins, 0x56a86892, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+typedef struct { IEnumPinsVtbl *v; ULONG i; } Enp;
+static HRESULT WINAPI ep_qi(IEnumPins *i, REFIID r, void **o) { *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &U_IEnumPins)) return E_NOINTERFACE; *o = i; return S_OK; }
+static ULONG WINAPI ep_ref(IEnumPins *i) { (void)i; return 2; }
+static HRESULT WINAPI ep_next(IEnumPins *i, ULONG n, IPin **p, ULONG *d) { Enp *e = (Enp *)i; ULONG k = 0; if (n && !e->i) { p[0] = &fake_pin; e->i = 1; k = 1; } if (d) *d = k; return k == n ? S_OK : S_FALSE; }
+static HRESULT WINAPI ep_skip(IEnumPins *i, ULONG n) { ((Enp *)i)->i += n; return S_OK; }
+static HRESULT WINAPI ep_reset(IEnumPins *i) { ((Enp *)i)->i = 0; return S_OK; }
+static HRESULT WINAPI ep_clone(IEnumPins *i, IEnumPins **o) { (void)i; *o = NULL; return E_NOTIMPL; }
+static IEnumPinsVtbl ep_vt = { ep_qi, ep_ref, ep_ref, ep_next, ep_skip, ep_reset, ep_clone };
+static HRESULT WINAPI f_qi(IBaseFilter *i, REFIID r, void **o) { asked("filter.QueryInterface"); *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &IID_IPersist) && !IsEqualGUID(r, &U_IMediaFilter) && !IsEqualGUID(r, &U_IBaseFilter)) return E_NOINTERFACE; *o = i; return S_OK; }
+static ULONG WINAPI f_ref(IBaseFilter *i) { (void)i; return 2; }
+static HRESULT WINAPI f_id(IBaseFilter *i, CLSID *c) { (void)i; memset(c, 0x44, sizeof *c); return S_OK; }
+static HRESULT WINAPI f_stop(IBaseFilter *i) { (void)i; g_fst = State_Stopped; return S_OK; }
+static HRESULT WINAPI f_pause(IBaseFilter *i) { (void)i; g_fst = State_Paused; return S_OK; }
+static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { (void)i; (void)t; g_fst = State_Running; return S_OK; }
+static HRESULT WINAPI f_state(IBaseFilter *i, DWORD ms, FILTER_STATE *s) { (void)i; (void)ms; *s = (FILTER_STATE)g_fst; return S_OK; }
+static HRESULT WINAPI f_setc(IBaseFilter *i, IReferenceClock *c) { (void)i; (void)c; return S_OK; }
+static HRESULT WINAPI f_getc(IBaseFilter *i, IReferenceClock **c) { (void)i; *c = NULL; return S_OK; }
+static HRESULT WINAPI f_enum(IBaseFilter *i, IEnumPins **o) { Enp *e = calloc(1, sizeof *e); (void)i; e->v = &ep_vt; *o = (IEnumPins *)e; return S_OK; }
+static HRESULT WINAPI f_find(IBaseFilter *i, LPCWSTR n, IPin **o) { (void)i; (void)n; *o = NULL; return VFW_E_NOT_FOUND; }
+static HRESULT WINAPI f_info(IBaseFilter *i, FILTER_INFO *f) { asked("filter.QueryFilterInfo"); (void)i; memset(f, 0, sizeof *f); wcscpy(f->achName, L"q1440"); f->pGraph = g_graph; if (g_graph) IFilterGraph_AddRef(g_graph); return S_OK; }
+static HRESULT WINAPI f_join(IBaseFilter *i, IFilterGraph *g, LPCWSTR n) { (void)i; (void)n; g_graph = g; return S_OK; }
+static HRESULT WINAPI f_vend(IBaseFilter *i, LPWSTR *s) { (void)i; (void)s; return E_NOTIMPL; }
+static IBaseFilterVtbl f_vt = { f_qi, f_ref, f_ref, f_id, f_stop, f_pause, f_run, f_state, f_setc, f_getc, f_enum, f_find, f_info, f_join, f_vend };
+static IBaseFilter g_flt = { &f_vt };
 static HRESULT WINAPI no_format(IMediaSeeking *t, const GUID *f) { (void)t; (void)f; return S_FALSE; }
 static HRESULT WINAPI no_time(IMediaSeeking *t, LONGLONG *d) { (void)t; (void)d; return E_NOTIMPL; }
-static HRESULT WINAPI peer_qi(IPin *t, REFIID iid, void **out) { if (!g_peer && IsEqualIID(iid, &IID_IMediaSeeking)) { *out = NULL; return E_NOINTERFACE; } return fake_pin_qi(t, iid, out); }
+static HRESULT WINAPI peer_qi(IPin *t, REFIID iid, void **out) { if (IsEqualIID(iid, &IID_IMediaSeeking)) { asked("IMediaSeeking"); if (!g_peer) { *out = NULL; return E_NOINTERFACE; } } else asked("QueryInterface"); return fake_pin_qi(t, iid, out); }
+static HRESULT WINAPI peer_info(IPin *t, PIN_INFO *i) { (void)t; asked("QueryPinInfo"); memset(i, 0, sizeof *i); i->dir = PINDIR_OUTPUT; i->pFilter = &g_flt; wcscpy(i->achName, L"Out"); return S_OK; }
+static HRESULT WINAPI peer_dir(IPin *t, PIN_DIRECTION *d) { (void)t; asked("QueryDirection"); *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI peer_to(IPin *t, IPin **p) { (void)t; asked("ConnectedTo"); *p = g_to; if (g_to) IPin_AddRef(g_to); return g_to ? S_OK : VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI peer_type(IPin *t, AM_MEDIA_TYPE *mt) { (void)t; asked("ConnectionMediaType"); if (!g_mt) { memset(mt, 0, sizeof *mt); return VFW_E_NOT_CONNECTED; } *mt = *g_mt; mt->pbFormat = CoTaskMemAlloc(mt->cbFormat); memcpy(mt->pbFormat, g_mt->pbFormat, mt->cbFormat); return S_OK; }
+static HRESULT WINAPI peer_id(IPin *t, LPWSTR *id) { (void)t; asked("QueryId"); *id = CoTaskMemAlloc(8); wcscpy(*id, L"Out"); return S_OK; }
 static HRESULT receive_connection(IPin *pin, IPin *from, const AM_MEDIA_TYPE *mt)
 {
-    HRESULT hr; IMemInputPin *mem = NULL; IMemAllocator *al = NULL; ALLOCATOR_PROPERTIES want = { 1, AVI_W * AVI_H * 4, 1, 0 }, got;
-    fake_pin_vtbl.QueryInterface = peer_qi; if (g_peer == 1) { fake_seek_vtbl.IsFormatSupported = no_format; fake_seek_vtbl.GetDuration = no_time; fake_seek_vtbl.GetStopPosition = no_time; }
-    hr = pin->lpVtbl->ReceiveConnection(pin, from, mt);
-    if (g_alloc && hr == S_OK && IPin_QueryInterface(pin, &IID_IMemInputPin, (void **)&mem) == S_OK) {
-        CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&al);
-        if (al) { IMemAllocator_SetProperties(al, &want, &got); IMemInputPin_NotifyAllocator(mem, al, FALSE); IMemAllocator_Release(al); }
-        IMemInputPin_Release(mem);
-    }
-    return hr;
+    HRESULT hr; IMemInputPin *mem = NULL; IMemAllocator *al = NULL; ALLOCATOR_PROPERTIES want = { 1, 88200, 1, 0 }, got;
+    g_mt = mt; g_to = pin; asked("[ReceiveConnection"); hr = pin->lpVtbl->ReceiveConnection(pin, from, mt); asked("]"); if (hr != S_OK) { g_to = NULL; return hr; }
+    IPin_AddRef(pin); if (IPin_QueryInterface(pin, &IID_IMemInputPin, (void **)&mem) != S_OK) return hr;
+    CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&al);
+    if (al) { IMemAllocator_SetProperties(al, &want, &got); IMemInputPin_NotifyAllocator(mem, al, FALSE); IMemAllocator_Release(al); }
+    IMemInputPin_Release(mem); return hr;
+}
+static HRESULT WINAPI peer_connect(IPin *t, IPin *to, const AM_MEDIA_TYPE *mt) { asked("Connect"); return receive_connection(to, t, mt); }
+static void peer(int kind)
+{
+    g_peer = kind; fake_pin_vtbl.QueryInterface = peer_qi; fake_pin_vtbl.QueryPinInfo = peer_info; fake_pin_vtbl.QueryDirection = peer_dir; fake_pin_vtbl.ConnectedTo = peer_to; fake_pin_vtbl.ConnectionMediaType = peer_type; fake_pin_vtbl.QueryId = peer_id; fake_pin_vtbl.Connect = peer_connect;
+    if (kind == 1) { fake_seek_vtbl.IsFormatSupported = no_format; fake_seek_vtbl.GetDuration = no_time; fake_seek_vtbl.GetStopPosition = no_time; }
+}
+static LONG CALLBACK crash_place(EXCEPTION_POINTERS *x)     /* module and offset of the first access violation */
+{
+    HMODULE m = NULL; char f[MAX_PATH] = "", *b; ULONG_PTR a = x->ExceptionRecord->NumberParameters > 1 ? x->ExceptionRecord->ExceptionInformation[1] : 0;
+    if (x->ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION || g_at[0]) return EXCEPTION_CONTINUE_SEARCH;
+    GetModuleHandleExW(6, (LPCWSTR)x->ExceptionRecord->ExceptionAddress, &m); if (m) GetModuleFileNameA(m, f, MAX_PATH);
+    b = strrchr(f, '\\'); snprintf(g_at, sizeof g_at, "%.30s+%lX:address_%s", b ? b + 1 : "no_module", m ? (unsigned long)((char *)x->ExceptionRecord->ExceptionAddress - (char *)m) : 0ul, a < 0x1000 ? "near_0" : "other"); return EXCEPTION_CONTINUE_SEARCH;
 }
 #undef IPin_ReceiveConnection
 #define IPin_ReceiveConnection(p, f, m) receive_connection(p, f, m)
@@ -88,32 +132,38 @@ static HRESULT receive_connection(IPin *pin, IPin *from, const AM_MEDIA_TYPE *mt
 #define test_async test_async_new
 #include "lines17/eos_new.inc"
 #undef test_async
+DEFINE_GUID(U_AUDIO, 0xa35ff56b, 0x9fda, 0x11d0, 0x8f, 0xdf, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d); DEFINE_GUID(U_MT_Audio, 0x73647561, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71); DEFINE_GUID(U_PCM, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71); DEFINE_GUID(U_WaveFormatEx, 0x05589f81, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 static void grp_eos(int arg)
 {
-    static const char *const pn[] = { "peer_without_IMediaSeeking", "peer_whose_IMediaSeeking_supports_nothing", "peer_with_IMediaSeeking" }; int p, s, f, k; (void)arg; CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    for (p = 0; p < 3; p++) for (s = 0; s < 3; s++) for (f = 0; f < 2; f++) if (CASE("event.%s.%s.%s", pn[p], s == 0 ? "no_SupportSeeking" : s == 1 ? "SupportSeeking_TRUE" : "SupportSeeking_FALSE", f ? "after_a_frame" : "no_frame")) {
-        IAMMultiMediaStream *mm = new_mmstream(); IMediaStream *ms = NULL; IDirectDrawMediaStream *dds = NULL; IDirectDrawStreamSample *smp = NULL; IPin *pin = NULL; IMemInputPin *mem = NULL; IMediaStreamFilter *flt = NULL;
-        IMemAllocator *al = NULL; IMediaSample *med = NULL; HANDLE eos = NULL; VIDEOINFOHEADER vih; AM_MEDIA_TYPE mt; ALLOCATOR_PROPERTIES req = { 1, 64, 1, 0 }, got; char o[900] = "";
-        HRESULT hr = mm ? IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &ms) : E_FAIL; g_peer = p; g_alloc = 1;
-        if (ms) { IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds); IMediaStream_QueryInterface(ms, &IID_IPin, (void **)&pin); IMediaStream_QueryInterface(ms, &IID_IMemInputPin, (void **)&mem); }
-        if (!dds || !pin || !mem) { g_ret = hr; g_exc = 0; ROWST("NOT_REACHED: no video stream"); NEXT_PROCESS(); }
-        memset(&vih, 0, sizeof vih); vih.bmiHeader.biSize = sizeof vih.bmiHeader; vih.bmiHeader.biWidth = 4; vih.bmiHeader.biHeight = 4; vih.bmiHeader.biPlanes = 1; vih.bmiHeader.biBitCount = 32;
-        memset(&mt, 0, sizeof mt); mt.majortype = MEDIATYPE_Video; mt.subtype = MEDIASUBTYPE_RGB32; mt.formattype = FORMAT_VideoInfo; mt.bFixedSizeSamples = TRUE; mt.lSampleSize = 64; mt.cbFormat = sizeof vih; mt.pbFormat = (BYTE *)&vih;
+    static const char *const pn[] = { "peer_without_IMediaSeeking", "peer_whose_IMediaSeeking_supports_nothing", "peer_with_IMediaSeeking" }, *const kn[] = { "video", "audio", "video_without_a_graph" }; int kind, p, s, f, k; (void)arg; CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (kind = 0; kind < 3; kind++) for (p = 0; p < 3; p++) for (s = 0; s < 3; s++) for (f = 0; f < 2; f++) {
+        IAMMultiMediaStream *mm; IMediaStream *ms = NULL; IDirectDrawMediaStream *dds = NULL; IDirectDrawStreamSample *smp = NULL; IPin *pin = NULL; IMemInputPin *mem = NULL; IMediaStreamFilter *flt = NULL; IGraphBuilder *g = NULL;
+        IMemAllocator *al = NULL; IMediaSample *med = NULL; HANDLE eos = NULL; static VIDEOINFO vih; static WAVEFORMATEX wfx = { WAVE_FORMAT_PCM, 1, 11025, 22050, 2, 16, 0 }; AM_MEDIA_TYPE mt; ALLOCATOR_PROPERTIES req = { 1, 64, 1, 0 }, got; char o[1500] = ""; HRESULT hr, hc;
+        if ((kind && f) || (kind == 2 && s == 2)) continue;
+        if (!CASE("event.%s.%s.%s.%s", kn[kind], pn[p], s == 0 ? "no_SupportSeeking" : s == 1 ? "SupportSeeking_TRUE" : "SupportSeeking_FALSE", f ? "after_a_frame" : "no_frame")) continue;
+        AddVectoredExceptionHandler(1, crash_place); peer(p); mm = new_mmstream(); hr = mm ? IAMMultiMediaStream_AddMediaStream(mm, NULL, kind == 1 ? &U_AUDIO : &MSPID_PrimaryVideo, 0, &ms) : E_FAIL;
+        if (ms) { if (kind != 1) IMediaStream_QueryInterface(ms, &IID_IDirectDrawMediaStream, (void **)&dds); IMediaStream_QueryInterface(ms, &IID_IPin, (void **)&pin); IMediaStream_QueryInterface(ms, &IID_IMemInputPin, (void **)&mem); }
+        if ((kind != 1 && !dds) || !pin || !mem) { g_ret = hr; g_exc = 0; ROWST("NOT_REACHED: no stream"); NEXT_PROCESS(); }
+        memset(&vih, 0, sizeof vih); vih.bmiHeader.biSize = sizeof vih.bmiHeader; vih.bmiHeader.biWidth = 4; vih.bmiHeader.biHeight = 4; vih.bmiHeader.biPlanes = 1; vih.bmiHeader.biBitCount = 32; vih.bmiHeader.biSizeImage = 64;
+        memset(&mt, 0, sizeof mt); mt.bFixedSizeSamples = TRUE; if (kind == 1) { mt.majortype = U_MT_Audio; mt.subtype = U_PCM; mt.formattype = U_WaveFormatEx; mt.lSampleSize = 2; mt.cbFormat = sizeof wfx; mt.pbFormat = (BYTE *)&wfx; } else { mt.majortype = MEDIATYPE_Video; mt.subtype = MEDIASUBTYPE_RGB32; mt.formattype = FORMAT_VideoInfo; mt.lSampleSize = 64; mt.cbFormat = sizeof(VIDEOINFOHEADER); mt.pbFormat = (BYTE *)&vih; }
 #define STEP(name, expr) do { hr = 0x77777777; g_exc = 0; TRY hr = (expr); CATCH sprintf(o + strlen(o), g_exc ? "%s=EXC:%08lX " : "%s=%08lX ", name, g_exc ? (unsigned long)g_exc : (unsigned long)hr); } while (0)
 #define SEEN(name, ms) do { DWORD w_ = eos ? WaitForSingleObject(eos, ms) : 99; sprintf(o + strlen(o), "%s=%s ", name, w_ == 0 ? "SET" : w_ == WAIT_TIMEOUT ? "not_set" : "no_handle"); } while (0)
-        STEP("ReceiveConnection", IPin_ReceiveConnection(pin, &fake_pin, &mt)); STEP("CreateSample", IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &smp));
+        if (kind != 2) { IAMMultiMediaStream_GetFilterGraph(mm, &g); if (g) STEP("AddFilter", IGraphBuilder_AddFilter(g, &g_flt, L"q1440")); }
+        if (g) STEP("ConnectDirect", IGraphBuilder_ConnectDirect(g, &fake_pin, pin, &mt)); else STEP("ReceiveConnection", receive_connection(pin, &fake_pin, &mt));
+        hc = hr; if (hc != S_OK) { g_ret = hc; g_err = SEED; ROWST("NOT_REACHED: %s first_exception=%s asked=%s", o, g_at[0] ? g_at : "none", g_asked); NEXT_PROCESS(); }
+        if (dds) STEP("CreateSample", IDirectDrawMediaStream_CreateSample(dds, NULL, NULL, 0, &smp));
         if (s) { IAMMultiMediaStream_GetFilter(mm, &flt); if (flt) STEP("SupportSeeking", IMediaStreamFilter_SupportSeeking(flt, s == 1)); }
         STEP("GetEndOfStreamEventHandle", IAMMultiMediaStream_GetEndOfStreamEventHandle(mm, &eos)); STEP("RUN", IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN));
         if (f && smp) {
             CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&al); IMemAllocator_SetProperties(al, &req, &got); IMemAllocator_Commit(al); IMemAllocator_GetBuffer(al, &med, NULL, NULL, 0); IMediaSample_SetActualDataLength(med, 64);
             STEP("Update_async", IDirectDrawStreamSample_Update(smp, SSUPDATE_ASYNC, NULL, NULL, 0)); if (hr == MS_S_PENDING) STEP("Receive", IMemInputPin_Receive(mem, med));
         }
-        SEEN("event_before", 0); STEP("EndOfStream", IPin_EndOfStream(pin)); SEEN("event_after", 700); if (smp) { STEP("Update_async", IDirectDrawStreamSample_Update(smp, SSUPDATE_ASYNC, NULL, NULL, 0)); SEEN("event_after_Update", 100); }
-        for (k = 0; k < 2; k++) { STEP("STOP", IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP)); if (!k) { SEEN("event_stopped", 0); STEP("RUN", IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN)); SEEN("event_in_the_second_run", 0); STEP("EndOfStream", IPin_EndOfStream(pin)); SEEN("event_after", 300); } }
-        g_ret = 0; g_exc = 0; g_err = SEED; ROWST("%s", o); NEXT_PROCESS();
+        SEEN("event_before", 0); STEP("EndOfStream", IPin_EndOfStream(pin)); SEEN("event_after", 400); if (smp) { STEP("Update_async", IDirectDrawStreamSample_Update(smp, SSUPDATE_ASYNC, NULL, NULL, 0)); SEEN("event_after_Update", 50); }
+        for (k = 0; k < 2; k++) { STEP("STOP", IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP)); if (!k) { SEEN("event_stopped", 0); STEP("RUN", IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN)); SEEN("event_in_the_second_run", 0); STEP("EndOfStream", IPin_EndOfStream(pin)); SEEN("event_after", 200); } }
+        g_ret = 0; g_exc = 0; g_err = SEED; ROWST("%sfirst_exception=%s asked=%s", o, g_at[0] ? g_at : "none", g_asked); NEXT_PROCESS();
     }
-    for (k = 0; k < 6; k++) if (CASE("test_async.%s.%s", k < 2 ? "old_lines" : k < 4 ? "new_lines" : "old_lines_peer_with_IMediaSeeking", k & 1 ? "with_an_allocator" : "as_it_is")) {
-        g_peer = k < 2 ? 0 : 2; g_alloc = k & 1; t_begin(0); if (k == 2 || k == 3) test_async_new(); else test_async_old(); t_end(""); NEXT_PROCESS();
+    for (k = 0; k < 3; k++) if (CASE("test_async.%s", k == 0 ? "old_lines" : k == 1 ? "new_lines" : "old_lines_peer_with_IMediaSeeking")) {
+        char o[420]; AddVectoredExceptionHandler(1, crash_place); peer(k ? 2 : 0); t_begin(0); if (k == 1) test_async_new(); else test_async_old(); snprintf(o, sizeof o, "first_exception=%s asked=%s", g_at[0] ? g_at : "none", g_asked); t_end(o); NEXT_PROCESS();
     }
 }
 
@@ -238,7 +288,7 @@ static void grp_msclose(int arg)
 }
 
 static const Group groups[] = {
-    { "held2_env", grp_env, 0, 0, 5000 }, { "msclose", grp_msclose, 0, 0, 30000 }, { "procs", grp_procs, 0, 0, 12000 }, { "procs_v6", grp_procs, 1, 0, 10000 }, { "text", grp_text, 0, 0, 6000 }, { "line575", grp_line575, 0, 0, 14000 },
-    { "awmsg", grp_awmsg, 0, 0, 16000 }, { "eos", grp_eos, 0, 0, 45000 },
+    { "held2_env", grp_env, 0, 0, 5000 }, { "eos", grp_eos, 0, 0, 45000 }, { "msclose", grp_msclose, 0, 0, 30000 }, { "procs", grp_procs, 0, 0, 12000 }, { "procs_v6", grp_procs, 1, 0, 10000 }, { "text", grp_text, 0, 0, 6000 }, { "line575", grp_line575, 0, 0, 14000 },
+    { "awmsg", grp_awmsg, 0, 0, 16000 },
 };
 int main(int argc, char **argv) { (void)guarded; (void)t_quiet; (void)groups151; (void)main151; (void)U_VideoInfo; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440held2"); }

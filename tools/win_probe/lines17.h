@@ -3,7 +3,7 @@
  * per check: <case>.line_N[.k-th time] <TAB> OK or EXC:<code> <TAB> 1 (the check holds) or 0, for a HRESULT its value.
  * A crash or a hang outside of a check: the row <case>.after_line_N.
  * Commits: ntdll_conf_583 5b742a413, wndproc_image_575 d48f90795, codepage 66bb104f6, mfsession and the old amstream a5dbe09f3 (test_archive_sinks_basic up to its argument checks);
- * eos_pin and eos_new: amstream.c of w1440-red-media after 66bb104f6, not committed yet.
+ * eos_pin and eos_new: amstream.c of w1440-red-media 5e8d97b6e; udp879: wave_879 3eca662ad.
  */
 #ifdef __GNUC__
 #pragma GCC diagnostic ignored "-Wunused-variable"    /* a function that is cut short */
