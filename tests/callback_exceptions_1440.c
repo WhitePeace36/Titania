@@ -1807,6 +1807,86 @@ static void x_close_ms_jump(void)
     }
     SetThreadDpiAwarenessContext(before);
 }
+/* a jump that stays inside a callback, with a frame handler of the program between setjmp and longjmp: the API call around it goes on
+ * and puts back its state once (bug, x86: the jump ended it; LdrEnumerateLoadedModules freed its list twice) */
+static void boom_arg(void *p) { (void)p; boom(); }
+static void boom_framed(void) { struct node n = { NULL, NULL, 0, 0, 0 }; seh_call(boom_arg, NULL, &n); }
+static int g_within, g_no_jump;
+static void jump_framed(void) { g_within++; g_raise = 4; g_ms_left = ms_out(boom_framed); CHECK(g_ms_left, "no jump"); }
+static void WINAPI module_jumps(void *e, void *n, BOOLEAN *stop) { (void)e; (void)stop; ++*(int *)n; jump_framed(); }
+static LRESULT CALLBACK wnd_jumps(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    DPI_AWARENESS_CONTEXT c = GetThreadDpiAwarenessContext();
+    if (m != WM_APP) return DefWindowProcW(h, m, w, l);
+    jump_framed();
+    CHECK(AreDpiAwarenessContextsEqual(c, GetThreadDpiAwarenessContext()), "in the window procedure: %p, not %p", GetThreadDpiAwarenessContext(), c);
+    return 0;
+}
+static int CALLBACK record_jumps(HDC d, HANDLETABLE *t, const ENHMETARECORD *r, int n, LPARAM l) { (void)l; if (!g_no_jump) jump_framed(); PlayEnhMetaFileRecord(d, t, r, n); return 1; }
+static LRESULT CALLBACK io_jumps(LPSTR info, UINT m, LPARAM a, LPARAM b) { (void)info; (void)a; if (m == MMIOM_READ) jump_framed(); return m == MMIOM_READ ? b : 0; }
+static void x_jump_within(void)
+{
+    LONG (NTAPI *modules)(ULONG, void *, void *) = GET(L"ntdll", "LdrEnumerateLoadedModules");
+    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), want;
+    HWND h = window_of(wnd_jumps, L"within", NULL);
+    HDC e = CreateEnhMetaFileW(NULL, NULL, NULL, NULL), d = CreateCompatibleDC(NULL);
+    HENHMETAFILE emf;
+    RECT r = { 0, 0, 20, 20 };
+    MSG m = { 0 };
+    MMIOINFO i;
+    HMMIO io;
+    char b[4];
+    int k, n = 0, x, y, black[2] = { 0, 0 };
+    CHECK(!modules(0, (void *)module_jumps, &n) && n > 2 && g_within == n, "LdrEnumerateLoadedModules: %d modules, %d jumps", n, g_within);
+    CHECK(soon(a_modules) && !R->other_ret, "LdrEnumerateLoadedModules on another thread: %ld", (long)R->other_ret);
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+    want = GetThreadDpiAwarenessContext();
+    m.hwnd = h; m.message = WM_APP;
+    for (k = 0; k < 2; k++) {
+        g_within = 0;
+        if (k) DispatchMessageW(&m); else SendMessageW(h, WM_APP, 0, 0);
+        CHECK(g_within == 1 && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), want), "after %s: %p, not %p", k ? "DispatchMessage" : "SendMessage", GetThreadDpiAwarenessContext(), want);
+    }
+    SetThreadDpiAwarenessContext(before);
+    SelectObject(e, GetStockObject(BLACK_BRUSH));
+    Rectangle(e, 5, 5, 15, 15);
+    emf = CloseEnhMetaFile(e);
+    SelectObject(d, CreateBitmap(20, 20, 1, 32, NULL));
+    for (k = 0; k < 2; k++) {
+        g_no_jump = !k;
+        PatBlt(d, 0, 0, 20, 20, WHITENESS);
+        CHECK(EnumEnhMetaFile(d, emf, record_jumps, NULL, &r), "EnumEnhMetaFile");
+        for (y = 0; y < 20; y++) for (x = 0; x < 20; x++) black[k] += !GetPixel(d, x, y);
+    }
+    CHECK(black[0] && black[1] == black[0], "EnumEnhMetaFile: %d black pixels, with a jump %d", black[0], black[1]);
+    memset(&i, 0, sizeof i); i.pIOProc = io_jumps;
+    io = mmioOpenW(NULL, &i, MMIO_READ);
+    for (k = 0; k < 3; k++) CHECK(mmioRead(io, b, 4) == 4, "mmioRead %d", k);
+    CHECK(!mmioClose(io, 0) && mmioClose(io, 0) == MMSYSERR_INVALHANDLE, "mmioClose");
+}
+/* acmDriverRemove waits for a driver's DRV_OPEN, and then the driver is open (bug: it was removed under the HACMDRIVER) */
+static int g_acm_opens;
+static LRESULT CALLBACK acm_slow_open(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
+{
+    (void)id; (void)a; (void)b;
+    if (m == 3 && g_acm_opens) { g_acm_opens = 0; g_acm = h; CHECK(!soon_ms(acm_remove, 100), "acmDriverRemove during DRV_OPEN: %ld", (long)R->other_ret); }
+    return m == 0x600A ? MMSYSERR_NOERROR : 1;
+}
+static void x_acm_remove_open(void)
+{
+    HACMDRIVERID h = NULL, of = NULL;
+    HACMDRIVER had = NULL;
+    MMRESULT open, id, close;
+    int i;
+    CHECK(!acmDriverAddW(&h, GetModuleHandleW(NULL), (LPARAM)acm_slow_open, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+    g_acm_opens = 1;
+    open = acmDriverOpen(&had, h, 0);
+    for (i = 0; i < 200 && !R->other_back; i++) Sleep(10);
+    CHECK(!open && R->other_back && R->other_ret == MMSYSERR_ALLOCATED, "acmDriverOpen %u, acmDriverRemove: back %ld, %ld", open, R->other_back, (long)R->other_ret);
+    id = acmDriverID((HACMOBJ)had, &of, 0);
+    close = acmDriverClose(had, 0);
+    CHECK(!id && of == h && !close && !acmDriverRemove(h, 0), "acmDriverID %u, acmDriverClose %u", id, close);
+}
 static void x_close_ip(void)
 {
     g_raise = 2;
@@ -2009,7 +2089,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "jump_create_api", x_jump_create_api }, { "jump_filter", x_jump_filter }, { "jump_finally", x_jump_finally }, { "jump_many", x_jump_many },
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
-    { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
+    { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },

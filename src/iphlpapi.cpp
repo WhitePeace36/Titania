@@ -1208,7 +1208,7 @@ void sub_call(mib_sub *s, void *row, int type)
         pthread_cond_broadcast(&note_cond);
     };
     /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
-    tt::SharedUndo running_unwind(s, done);
+    tt::UnwindUndo running_unwind(s, done, true);
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
     else ((mib_cb)s->cb)(s->ctx, row, type);
     done(s);
@@ -1560,7 +1560,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (initial) {
         /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
         auto unref = [](void *p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); };
-        tt::SharedUndo on_unwind(s, unref);
+        tt::UnwindUndo on_unwind(s, unref, true);
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
         unref(s);
     }

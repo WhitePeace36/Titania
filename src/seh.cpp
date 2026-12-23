@@ -2527,7 +2527,7 @@ static __attribute__((noinline, cold)) bool host_ctx_caller(const CONTEXT *ctx, 
     sigjmp_buf jb, *outer = tt_unwind_guard;
     volatile bool found = false;
     *caller = *ctx;
-    if (sigsetjmp(jb, 1) == 0) {   /* with the mask: the fault handler blocks SIG_SUSPEND, the thread (and those it starts) could never be suspended again */
+    if (sigsetjmp(jb, 0) == 0) {   /* without the mask (a system call for each exception): fault_handler gives it back when it jumps */
         tt_unwind_guard = &jb;
         found = tt_host_ctx_caller(ctx, caller, note);
     }

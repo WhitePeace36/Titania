@@ -14,7 +14,11 @@
  * middle, so a call knows its own by a number, not by the place. */
 struct tt_undo_list {
     unsigned n, room, cap;   /* room: without a look for what jumps left */
-    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; unsigned seq; bool at_end; } *e;
+    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; unsigned seq; bool at_end;
+#if !TT_64
+        uintptr_t next;   /* fs:0 before self's registration record; 0: it has none */
+#endif
+    } *e;
 };
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp; outermost first */
 extern "C" WINAPI __attribute__((visibility("hidden"))) bool tt_undo_grow(uintptr_t frame, uintptr_t self);
@@ -27,7 +31,9 @@ static inline __attribute__((always_inline)) void tt_undo_left(void)
     if (__builtin_expect(tt_undos.n != 0, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
 }
 #if !TT_64
-extern "C" __attribute__((visibility("hidden"))) void tt_undo_record_enter(void *rec, uintptr_t frame), tt_undo_record_leave(void *rec);   /* seh32.cpp */
+extern "C" __attribute__((cdecl, visibility("hidden"))) int tt_undo_record_handler(void *, void *, void *, void *);   /* seh32.cpp */
+static inline __attribute__((always_inline)) uintptr_t tt_undo_chain(void) { uintptr_t p; __asm__ volatile("movl %%fs:0, %0" : "=r"(p)); return p; }
+static inline __attribute__((always_inline)) void tt_undo_chain_set(uintptr_t p) { __asm__ volatile("movl %0, %%fs:0" : : "r"(p) : "memory"); }
 #endif
 /* What this thread (all its fibers) keeps from going away while it calls the program; who waits for the end of such calls
  * must not wait for these. false: no memory. */
@@ -51,6 +57,14 @@ static inline void tt_pin_drop(void *what)
 namespace tt {
 
 class UnwindUndo {
+#if !TT_64
+    /* i386: a registration record { Next, Handler, frame } as well. A setjmp in the callback keeps fs:0, and longjmp calls RtlUnwind
+     * up to there: the record tells a jump that stays inside the call from one that leaves it (bug: a jump inside a window
+     * procedure ended the SendMessage around it), and Microsoft's static C runtime calls RtlUnwind only when fs:0 changed (bug: a
+     * close waited for a call that was gone). Next 0: not in the chain, which must ascend: a record of the same frame, lower
+     * on the stack, is there. First member: the entry's self is its address. x64 has no need: longjmp names its target. */
+    uintptr_t rec_[3];
+#endif
     unsigned at;
 public:
     /* Declare it before the change it undoes: older entries can run here, which put back what they know. So a value
@@ -64,12 +78,25 @@ public:
                     tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
         void *obj;
         if constexpr (std::is_invocable_v<Obj &>) obj = get(); else obj = get;
+#if !TT_64
+        uintptr_t next = tt_undo_chain();
+        rec_[1] = (uintptr_t)tt_undo_record_handler; rec_[2] = (uintptr_t)__builtin_frame_address(0);
+        if (__builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
+        rec_[0] = next;
+#endif
         if (room) {
             n = tt_undos.n;
-            tt_undos.e[n] = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at, at_end };
+            tt_undos.e[n] = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at, at_end
+#if !TT_64
+                              , next
+#endif
+            };
             tt_undos.n = n + 1;
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
+#if !TT_64
+        if (next) tt_undo_chain_set((uintptr_t)this);
+#endif
     }
     /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
     void end()
@@ -81,28 +108,13 @@ public:
     __attribute__((always_inline)) ~UnwindUndo()
     {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#if !TT_64
+        if (rec_[0]) tt_undo_chain_set(rec_[0]);
+#endif
         while (tt_undos.n && tt_undos.e[tt_undos.n - 1].seq >= at) tt_undos.n--;
     }
     UnwindUndo(const UnwindUndo &) = delete;
     UnwindUndo &operator=(const UnwindUndo &) = delete;
-};
-/* What another thread waits for: also undone when the thread ends in the call (at_end). On i386 the call gets a registration record:
- * longjmp of Microsoft's static C runtime tells RtlUnwind only if fs:0 changed since setjmp (bug: the other thread waited for
- * good). x64: that longjmp always calls RtlUnwindEx. */
-class SharedUndo : public UnwindUndo {
-#if !TT_64
-    uintptr_t rec_[3];
-#endif
-public:
-    template <class Obj> __attribute__((always_inline)) SharedUndo(Obj get, void (*undo)(void *), bool at_end = true) : UnwindUndo(get, undo, at_end)
-    {
-#if !TT_64
-        tt_undo_record_enter(rec_, (uintptr_t)__builtin_frame_address(0));
-#endif
-    }
-#if !TT_64
-    ~SharedUndo() { tt_undo_record_leave(rec_); }
-#endif
 };
 
 }

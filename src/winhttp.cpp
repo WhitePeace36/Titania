@@ -258,7 +258,7 @@ void notify(whandle *h, DWORD status, void *info, DWORD len)
         tt::AppCall app;
         /* the call that was left keeps the handle on Windows 11: WinHttpCloseHandle works, HANDLE_CLOSING never comes (recorded
          * for synchronous requests) */
-        tt::SharedUndo on_unwind(h->async ? nullptr : h, [](void *p) { if (p) __atomic_store_n(&((whandle *)p)->left, true, __ATOMIC_RELEASE); });
+        tt::UnwindUndo on_unwind(h->async ? nullptr : h, [](void *p) { if (p) __atomic_store_n(&((whandle *)p)->left, true, __ATOMIC_RELEASE); }, true);
         cb(h->self, ctx, status, info, len);
     }
 }
@@ -1500,7 +1500,7 @@ static BOOL finish_async_inline(whandle *hp, WinHttpInlineStrand &strand, int ma
     if (winhttp_cb_depth < max_depth) {
         tt_set_last_error(0);
         {
-            tt::SharedUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); }, false);   /* an exception out of the status callback (not at the thread's end: it can call the program) */
+            tt::UnwindUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); });   /* an exception out of the status callback (not at the thread's end: it can call the program) */
             WinHttpDepthGuard dg(winhttp_cb_depth);
             fn();
         }

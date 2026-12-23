@@ -936,26 +936,33 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
 #define EXCEPTION_NESTED_CALL 0x10
 /* tt::KernelCallback (util/kernel_callback.h): a registration record the dispatch knows by its handler */
 static EXCEPTION_DISPOSITION CDECL kernel_callback_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *) { return ExceptionContinueSearch; }
-static_assert(sizeof(EXCEPTION_REGISTRATION_RECORD) <= sizeof(tt::KernelCallback));
+/* below: a tt::UnwindUndo record of the same function that the compiler placed lower: the chain must ascend, so this one goes behind it */
+struct kernel_callback_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *below; };
+static_assert(sizeof(kernel_callback_record) <= sizeof(tt::KernelCallback));
 extern "C" void tt_kernel_callback_enter(void *p, void *)
 {
-    EXCEPTION_REGISTRATION_RECORD *r = (EXCEPTION_REGISTRATION_RECORD *)p;
-    r->Next = chain_head(); r->Handler = kernel_callback_handler;
+    kernel_callback_record *k = (kernel_callback_record *)p;
+    EXCEPTION_REGISTRATION_RECORD *h = chain_head();
+    k->r.Handler = kernel_callback_handler; k->below = nullptr;
+    if (__builtin_expect((uintptr_t)h < (uintptr_t)p && (uintptr_t)h > (uintptr_t)__builtin_frame_address(0) && h->Handler == (void *)tt_undo_record_handler, 0)) {
+        while ((uintptr_t)h->Next < (uintptr_t)p) h = h->Next;
+        k->r.Next = h->Next; k->below = h;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        h->Next = &k->r;
+        return;
+    }
+    k->r.Next = h;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    chain_set(r);
+    chain_set(&k->r);
 }
-extern "C" void tt_kernel_callback_leave(void *p) { chain_set(((EXCEPTION_REGISTRATION_RECORD *)p)->Next); }
-/* tt::SharedUndo (util/unwind_undo.h) */
-struct undo_record { EXCEPTION_REGISTRATION_RECORD r; uintptr_t frame; };
-static EXCEPTION_DISPOSITION CDECL undo_record_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *) { return ExceptionContinueSearch; }
-extern "C" void tt_undo_record_enter(void *p, uintptr_t frame)
+extern "C" void tt_kernel_callback_leave(void *p)
 {
-    undo_record *u = (undo_record *)p;
-    u->r.Next = chain_head(); u->r.Handler = undo_record_handler; u->frame = frame;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    chain_set(&u->r);
+    kernel_callback_record *k = (kernel_callback_record *)p;
+    if (k->below) k->below->Next = k->r.Next; else chain_set(k->r.Next);
 }
-extern "C" void tt_undo_record_leave(void *p) { chain_set(((undo_record *)p)->r.Next); }
+/* tt::UnwindUndo (util/unwind_undo.h) */
+struct undo_record { EXCEPTION_REGISTRATION_RECORD r; uintptr_t frame; };
+extern "C" __attribute__((cdecl)) int tt_undo_record_handler(void *, void *, void *, void *) { return ExceptionContinueSearch; }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
@@ -1240,7 +1247,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         /* (bug: STATUS_INVALID_DISPOSITION) */
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
         EXCEPTION_REGISTRATION_RECORD *dispatcher = nullptr;
-        const bool undo = handler_raw == (void *)undo_record_handler;
+        const bool undo = handler_raw == (void *)tt_undo_record_handler;
         undo_only = undo && (undo_only || f == first);
         /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
         unwind_calls_left(undo ? ((undo_record *)f)->frame + 1 : (uintptr_t)f);
@@ -1278,8 +1285,8 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     }
     if (!steps && f != REG_END && f != end) unwind_raise(0xC0000028u, rec);   /* walk limit: the chain did not end */
     if (end && f != end) unwind_raise(0xC0000029u, rec);   /* the chain ended below a target not on it */
-    /* the caller (__except, catch) continues in the frame of 'end'. Only our own undo records on the way: a longjmp, to a frame
-     * that can lie far below 'end', with calls in between that go on */
+    /* the caller (__except, catch) continues in the frame of 'end'. Only our own undo records on the way: a longjmp that is reported
+     * because of them, to a frame that can lie far below 'end': the locks (tt::UnwindLock) of calls in between are still held */
     if (end && !undo_only) unwind_calls_left((uintptr_t)end);
     restore_context(ctx);
 }

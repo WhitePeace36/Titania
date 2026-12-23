@@ -315,6 +315,10 @@ static void undo_left(uintptr_t sp, uintptr_t self)
         if (e.frame == live && !(self && e.self == self)) continue;
         memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n - i - 1) * sizeof e);
         tt_undos.n--;
+#if !TT_64
+        /* a jump that left fs:0 at the record of the call it left (__builtin_longjmp) */
+        if (uintptr_t head = tt_undo_chain(); e.next && (e.frame == live ? head == e.self : head <= e.self)) tt_undo_chain_set(e.next);
+#endif
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         e.undo(e.obj);
     }
