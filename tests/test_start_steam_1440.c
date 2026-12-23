@@ -42,6 +42,14 @@ static long sleeps_of_thread(DWORD pid, DWORD tid)
     snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", pid, tid);
     return number_in(p, "voluntary_ctxt_switches:");
 }
+static int clock_thread(DWORD pid, DWORD tid)   /* it sets the clock of the shared page, up to every ms */
+{
+    char p[96], line[64] = "";
+    snprintf(p, sizeof p, "Z:\\proc\\%lu\\task\\%lu\\status", pid, tid);
+    FILE *f = fopen(p, "r");
+    if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
+    return !strncmp(line, "Name:\ttt-kuser", 14);
+}
 static void write_file(const char *path, const char *text)
 {
     FILE *f = fopen(path, "wb");
@@ -124,7 +132,7 @@ static void game(DWORD boot)
     for (int i = 0; i < n; i++) {
         long d = sleeps_of_thread(launcher, tid[i]) - before[i];
         if (d) printf("launcher thread %lu: %ld sleeps in 700 ms\n", tid[i], d);
-        if (d > 0 && d < 100) sum += d;   /* (not the thread that sets the clock of the shared page every ms) */
+        if (d > 0 && !clock_thread(launcher, tid[i])) sum += d;
     }
     CHECK(sum <= 2, "%ld sleeps: it asks again and again", sum);
 }
