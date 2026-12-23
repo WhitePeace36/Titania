@@ -718,7 +718,8 @@ $(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/test_registry_save_1440.exe: $(BUILD)/tests/regfault.so
 # a Vulkan driver that looks at the structures it is given
-$(BUILD)/tests/test_vk32_layout_1440.exe: tests/vk32_layout.h | $(BUILD)/tests/vk32_layout_icd.so
+$(BUILD)/tests/test_vk32_layout_1440.exe: tests/vk32_layout.h $(BUILD)/vk_thunks.inc | $(BUILD)/tests/vk32_layout_icd.so
+$(BUILD)/tests/test_vk32_layout_1440.exe: TEST_LIBS += -I$(BUILD)
 $(BUILD)/tests/vk32_layout_icd.so: tests/vk32_layout_icd.c tests/vk32_layout.h | $(BUILD)/tests
 	$(UNIXCC) -O2 -Wall -Wextra -Ithird_party/vulkan -shared -fPIC -fvisibility=hidden -o $@ $<
 	printf '{"file_format_version":"1.0.0","ICD":{"library_path":"./vk32_layout_icd.so","api_version":"1.3.0"}}\n' > $(BUILD)/tests/vk32_layout_icd.json

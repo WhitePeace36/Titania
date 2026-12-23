@@ -8,6 +8,9 @@
 #include <string.h>
 #include "vk_common.h"
 #include "vk32_layout.h"
+#ifndef _WIN64
+#include "vk_thunks.inc"   /* here only asserts: this compiler lays out every structure as gen_vulkan32.py says the program does */
+#endif
 
 static int failures;
 static void vkl_bad(const char *what, const char *field, unsigned seed)

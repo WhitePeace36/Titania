@@ -437,6 +437,8 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   its count member, array of struct pointers, pNext, gap); an interpreter converts parameters in and
   outputs back per call, using an arena. Neighbouring members with the same shift are one copy, and
   the generator proves that a program writes every host byte exactly once: nothing is cleared beforehand.
+  Both compilers prove its layouts: generated asserts on every structure's size and offsets, for the
+  driver's side in `vulkan.o` and for the program's side (mingw) in `test_vk32_layout_1440`.
   The structures of nearly every call of a frame (`VK32_HOT`: descriptor writes and heaps, push data,
   barriers, rendering, submits, copies) have the same steps written out by the compiler. Counts are
   read once: that of an array inside a structure from the copy, and for one that comes by pointer the
