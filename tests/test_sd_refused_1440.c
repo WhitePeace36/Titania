@@ -12,6 +12,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef ERROR_INVALID_ACL
@@ -216,6 +217,291 @@ static void sacl(void)
     if (con) FreeConsole();
     CloseHandle(t);
 }
+/* a SACL of nothing but a mandatory label is no SACL for the privilege (sweep190, q1440.labels.CreateConsoleScreenBuffer.*;
+ * bug: refused with 5) */
+static void label_on_console(void)
+{
+    static BYTE low[12] = { 1, 1, 0, 0, 0, 0, 0, 16, 0, 16 };
+    union { ACL acl; BYTE b[100]; } l;
+    SECURITY_DESCRIPTOR *sd = make(VALID);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+    const BOOL con = AllocConsole();
+    CHECK(InitializeAcl(&l.acl, sizeof l, 2) && AddMandatoryAce(&l.acl, 2, 0, 1, low), "a label %lu", GetLastError());
+    sd->Control |= SE_SACL_PRESENT; sd->Sacl = &l.acl;
+    HANDLE h = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, &sa, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "CreateConsoleScreenBuffer with a label: %lu", GetLastError());
+    CloseHandle(h);
+    if (con) FreeConsole();
+}
+
+/* ---- targets that exist, and creating calls whose descriptor has a SACL, without SeSecurityPrivilege (sweep190,
+ * q1440.exists.*): an empty one does not matter, a NULL one refuses like a real one, and for files the errors of the name
+ * come first. Bug: the call refused an empty one before it looked whether it makes anything. The first targets other
+ * processes see too */
+typedef struct { ULONG Length; HANDLE Root; void *Name; ULONG Attributes; void *Sd, *Qos; } OATTR;
+typedef struct { USHORT Length, Max; WCHAR *Buffer; } USTR;
+typedef void *P;
+#define NT(f, ...) ((LONG (WINAPI *)(__VA_ARGS__))GetProcAddress(GetModuleHandleA("ntdll"), f))
+enum { T_EVENT, T_MUTEX, T_SEMAPHORE, T_TIMER, T_MAPPING, T_FILE_MAPPING, T_JOB, T_OPEN_ALWAYS, T_CREATE_ALWAYS, T_CREATE_NEW, T_DIR, T_KEY, T_PIPE, T_NAMESPACE,
+       T_NT_EVENT, T_NT_EVENT_NO_OPENIF, T_NT_SECTION, T_NT_JOB, T_NT_FILE, T_NT_DIR, T_NT_KEY, SHARED, T_OPEN_EXISTING = SHARED, T_TRUNCATE, T_NUL, T_BY_ID,
+       T_DESKTOP, T_WINSTA, T_NT_DIR_OBJECT, T_NT_LINK, T_NT_KEYED, T_NT_PORT, TARGETS };
+#define KEPT 0xBAD
+#define ANY (-1)
+#define EXISTS ((LONG)0x40000000)
+#define COLLISION ((LONG)0xC0000035)
+/* want: without a descriptor and with an empty SACL; refused: with a NULL one and with a real one (ANY: not recorded) */
+#define NO_PRIV ((LONG)0xC0000061)
+static const struct { const char *name; LONG want, refused; } targets[TARGETS] = {
+    { "CreateEventW", 183, 1314 }, { "CreateMutexW", 183, 1314 }, { "CreateSemaphoreW", 183, 1314 }, { "CreateWaitableTimerW", 183, 1314 }, { "CreateFileMappingW", 183, 1314 },
+    { "CreateFileMappingW.file", 183, 1314 }, { "CreateJobObjectW", 183, 1314 }, { "CreateFileW.OPEN_ALWAYS", 183, 1314 }, { "CreateFileW.CREATE_ALWAYS", 183, 1314 },
+    { "CreateFileW.CREATE_NEW", 80, 80 }, { "CreateDirectoryW", 183, 183 }, { "RegCreateKeyExW", 0, 5 }, { "CreateNamedPipeW", 183, 1314 }, { "CreatePrivateNamespaceW", 183, ANY },
+    { "NtCreateEvent", EXISTS, NO_PRIV }, { "NtCreateEvent.no_OPENIF", COLLISION, ANY }, { "NtCreateSection", EXISTS, NO_PRIV }, { "NtCreateJobObject", EXISTS, ANY }, { "NtCreateFile.OPEN_IF", 0, NO_PRIV },
+    { "NtCreateFile.directory", 0, NO_PRIV }, { "NtCreateKey", 0, (LONG)0xC0000022 }, { "CreateFileW.OPEN_EXISTING", 0, 1314 }, { "CreateFileW.TRUNCATE_EXISTING", 0, 1314 }, { "CreateFileW.NUL", 0, 5 },
+    { "OpenFileById", ANY, ANY }, { "CreateDesktopW", ANY, ANY }, { "CreateWindowStationW", ANY, ANY }, { "NtCreateDirectoryObject", EXISTS, ANY }, { "NtCreateSymbolicLinkObject", 0 /* Windows does not say that it is there */, ANY },
+    { "NtCreateKeyedEvent", EXISTS, ANY }, { "NtCreateIoCompletion", EXISTS, ANY },
+};
+static DWORD g_owner;   /* the process whose targets these are */
+static LONG target(int t, void *sd, BOOL fresh, HANDLE *h, ULONG *more)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE }, *a = sd ? &sa : NULL;
+    WCHAR n[MAX_PATH], nt[MAX_PATH + 8] = L"\\??\\", f[MAX_PATH];
+    LARGE_INTEGER size = { .QuadPart = 4096 };
+    ULONG_PTR iosb[2] = { 0 };
+    USTR u = { 0, sizeof nt, nt };
+    OATTR oa = { sizeof oa, NULL, &u, fresh && !sd ? 0x40 : 0x80 | 0x40 /* OBJ_CASE_INSENSITIVE, OBJ_OPENIF */, sd, NULL };
+    const BOOL file = t == T_OPEN_ALWAYS || t == T_CREATE_ALWAYS || t == T_CREATE_NEW || t == T_NT_FILE || t == T_OPEN_EXISTING || t == T_TRUNCATE || t == T_FILE_MAPPING || t == T_BY_ID;
+    wsprintfW(n, L"sd_refused_%lu_%d%s", g_owner, t, fresh ? L"_new" : L"");
+    wcscpy(f, g_dir);
+    f[wcslen(f) - 1] = 0;
+    *wcsrchr(f, '\\') = 0;
+    wsprintfW(f + wcslen(f), L"\\%s", file && !fresh ? t == T_FILE_MAPPING ? L"sd_refused_map" : L"sd_refused_file" : n);
+    if (t == T_NT_FILE || t == T_NT_DIR) wcscat(nt, f);
+    else if (t == T_NT_KEY || t == T_KEY) wsprintfW(nt, L"Software\\%s", n);
+    else wsprintfW(nt, L"\\BaseNamedObjects\\%s", n);
+    u.Length = (USHORT)(wcslen(nt) * 2);
+    *h = NULL; *more = 77;
+    SetLastError(KEPT);
+    switch (t) {
+    case T_EVENT: *h = CreateEventW(a, TRUE, FALSE, n); break;
+    case T_MUTEX: *h = CreateMutexW(a, FALSE, n); break;
+    case T_SEMAPHORE: *h = CreateSemaphoreW(a, 1, 2, n); break;
+    case T_TIMER: *h = CreateWaitableTimerW(a, TRUE, n); break;
+    case T_MAPPING: *h = CreateFileMappingW(INVALID_HANDLE_VALUE, a, PAGE_READWRITE, 0, 4096, n); break;
+    case T_FILE_MAPPING: {
+        HANDLE b = CreateFileW(fresh ? path(L"grow") : f, GENERIC_READ | GENERIC_WRITE, 7, NULL, fresh ? CREATE_ALWAYS : OPEN_EXISTING, 0, NULL);
+        SetLastError(KEPT);
+        *h = CreateFileMappingW(b, a, PAGE_READWRITE, 0, 4096, n);
+        const DWORD e = GetLastError();
+        if (fresh && !*h) *more = GetFileSize(b, NULL);   /* a refused section has not grown its file */
+        CloseHandle(b);
+        SetLastError(e);
+        break;
+    }
+    case T_JOB: *h = CreateJobObjectW(a, n); break;
+    case T_OPEN_ALWAYS: case T_CREATE_ALWAYS: case T_CREATE_NEW: case T_OPEN_EXISTING: case T_TRUNCATE: case T_NUL:
+        if (sd && !fresh && t != T_NUL) {   /* with three bytes, which a refused call leaves there */
+            HANDLE b = CreateFileW(f, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            CHECK(WriteFile(b, "abc", 3, &size.LowPart, NULL), "WriteFile %lu", GetLastError());
+            CloseHandle(b);
+            SetLastError(KEPT);
+        }
+        *h = CreateFileW(t == T_NUL ? L"NUL" : f, GENERIC_READ | GENERIC_WRITE, 7, a, t == T_OPEN_ALWAYS ? OPEN_ALWAYS : t == T_CREATE_ALWAYS ? CREATE_ALWAYS :
+                         t == T_CREATE_NEW ? CREATE_NEW : t == T_TRUNCATE ? TRUNCATE_EXISTING : OPEN_EXISTING, 0, NULL);
+        if (*h == INVALID_HANDLE_VALUE) {
+            const DWORD e = GetLastError();
+            WIN32_FILE_ATTRIBUTE_DATA d;
+            *h = NULL;
+            CHECK(!sd || fresh || t == T_NUL || (GetFileAttributesExW(f, GetFileExInfoStandard, &d) && d.nFileSizeLow == 3), "%s: a refused call truncated the file", targets[t].name);
+            SetLastError(e);
+        }
+        break;
+    case T_DIR: *h = CreateDirectoryW(f, a) ? GetCurrentProcess() : NULL; break;
+    case T_KEY: return RegCreateKeyExW(HKEY_CURRENT_USER, nt, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, a, (HKEY *)h, more);
+    case T_PIPE:
+        wsprintfW(nt, L"\\\\.\\pipe\\%s", n);
+        *h = CreateNamedPipeW(nt, PIPE_ACCESS_DUPLEX, 0, 10, 100, 100, 0, a);
+        if (*h == INVALID_HANDLE_VALUE) *h = NULL;
+        break;
+    case T_NAMESPACE: {
+        HANDLE b = CreateBoundaryDescriptorW(n, 0);
+        CHECK(b && AddSIDToBoundaryDescriptor(&b, everyone), "a boundary %lu", GetLastError());
+        SetLastError(KEPT);
+        *h = CreatePrivateNamespaceW(a, b, n);
+        const DWORD e = GetLastError();
+        DeleteBoundaryDescriptor(b);
+        SetLastError(e);
+        break;
+    }
+    case T_BY_ID: {
+        FILE_ID_DESCRIPTOR d = { sizeof d };
+        BY_HANDLE_FILE_INFORMATION i;
+        HANDLE b = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(GetFileInformationByHandle(b, &i), "an id %lu", GetLastError());
+        d.FileId.LowPart = i.nFileIndexLow; d.FileId.HighPart = (LONG)i.nFileIndexHigh;
+        SetLastError(KEPT);
+        *h = OpenFileById(b, &d, GENERIC_READ, 7, a, 0);
+        const DWORD e = GetLastError();
+        if (*h == INVALID_HANDLE_VALUE) *h = NULL;
+        CloseHandle(b);
+        SetLastError(e);
+        break;
+    }
+    case T_DESKTOP: *h = CreateDesktopW(n, NULL, NULL, 0, GENERIC_ALL, a); break;
+    case T_WINSTA: *h = CreateWindowStationW(n, 0, GENERIC_ALL, a); break;
+    case T_NT_EVENT_NO_OPENIF: oa.Attributes = 0x40;   /* fall through */
+    case T_NT_EVENT: return NT("NtCreateEvent", P, DWORD, P, int, BOOLEAN)(h, EVENT_ALL_ACCESS, &oa, 0, 0);
+    case T_NT_SECTION: return NT("NtCreateSection", P, DWORD, P, P, ULONG, ULONG, HANDLE)(h, SECTION_ALL_ACCESS, &oa, &size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    case T_NT_JOB: return NT("NtCreateJobObject", P, DWORD, P)(h, JOB_OBJECT_ALL_ACCESS, &oa);
+    case T_NT_FILE: return NT("NtCreateFile", P, DWORD, P, P, P, ULONG, ULONG, ULONG, ULONG, P, ULONG)(h, GENERIC_READ | SYNCHRONIZE, &oa, iosb, NULL, 0, 7, 3 /* FILE_OPEN_IF */, 0x20, NULL, 0);
+    case T_NT_DIR: return NT("NtCreateFile", P, DWORD, P, P, P, ULONG, ULONG, ULONG, ULONG, P, ULONG)(h, GENERIC_READ | SYNCHRONIZE, &oa, iosb, NULL, 0, 7, 3, 0x21 /* FILE_DIRECTORY_FILE */, NULL, 0);
+    case T_NT_KEY: {
+        LONG st;
+        CHECK(!NT("RtlOpenCurrentUser", DWORD, P)(KEY_ALL_ACCESS, &oa.Root), "RtlOpenCurrentUser");
+        st = NT("NtCreateKey", P, DWORD, P, ULONG, P, ULONG, P)(h, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_VOLATILE, more);
+        CloseHandle(oa.Root);
+        return st;
+    }
+    case T_NT_DIR_OBJECT: return NT("NtCreateDirectoryObject", P, DWORD, P)(h, 0xF000F, &oa);
+    case T_NT_LINK: { USTR to = { 16, 18, (WCHAR *)L"\\Sess\\xy" }; return NT("NtCreateSymbolicLinkObject", P, DWORD, P, P)(h, 0xF0001, &oa, &to); }
+    case T_NT_KEYED: return NT("NtCreateKeyedEvent", P, DWORD, P, ULONG)(h, 0xF0003, &oa, 0);
+    case T_NT_PORT: return NT("NtCreateIoCompletion", P, DWORD, P, ULONG)(h, 0x1F0003, &oa, 0);
+    }
+    return *h && GetLastError() == KEPT ? 0 : (LONG)GetLastError();
+}
+static void target_close(int t, HANDLE h)
+{
+    if (!h || h == GetCurrentProcess()) return;
+    if (t == T_DESKTOP) CloseDesktop((HDESK)h);
+    else if (t == T_WINSTA) CloseWindowStation((HWINSTA)h);
+    else if (t == T_NAMESPACE) ClosePrivateNamespace(h, 0);
+    else if (t == T_KEY) RegCloseKey((HKEY)h);
+    else CloseHandle(h);
+}
+static void existing(BOOL other_process)
+{
+    static const int some[] = { SACL_EMPTY, SACL_NULL, SACL_ };
+    HANDLE keep[TARGETS] = { 0 }, h, f;
+    ULONG more, was;
+    WCHAR self[MAX_PATH], cmd[64], shared[MAX_PATH];
+    wcscpy(shared, g_dir);
+    shared[wcslen(shared) - 1] = 0;
+    if (!other_process) {
+        g_owner = GetCurrentProcessId();
+        for (int i = 0; i < 2; i++) {
+            wcscpy(wcsrchr(shared, '\\'), i ? L"\\sd_refused_file" : L"\\sd_refused_map");
+            f = CreateFileW(shared, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE, "%ls %lu", shared, GetLastError());
+            CloseHandle(f);
+        }
+        for (int t = 0; t < TARGETS; t++) target(t, NULL, FALSE, &keep[t], &more);
+    }
+    for (int t = 0; t < (other_process ? SHARED : TARGETS); t++) {
+        const LONG ref = target(t, NULL, FALSE, &h, &was);
+        const BOOL made = h != NULL;
+        CHECK((targets[t].want == ANY && made) || ref == targets[t].want, "existing.%s without a descriptor: %#lx", targets[t].name, ref);
+        target_close(t, h);
+        for (int i = 0; i < 3; i++) {
+            if (i && targets[t].refused == ANY) continue;
+            const LONG got = target(t, make(some[i]), FALSE, &h, &more), want = i ? targets[t].refused : ref;
+            CHECK(got == want && (i ? !h && more == 77 : !h == !made && more == was), "existing%s.%s.%s: %#lx, not %#lx; handle %p, %lu", other_process ? ".in_another_process" : "", targets[t].name, cases[some[i]].name, got, want, (void *)h, more);
+            target_close(t, h);
+        }
+        /* and what is not there is still refused and not made */
+        if (other_process || (t > T_OPEN_EXISTING && t <= T_BY_ID)) continue;
+        for (int i = 0; i < 3; i++) {
+            LONG want = t >= T_NT_EVENT ? (LONG)0xC0000061 : ERROR_PRIVILEGE_NOT_HELD;
+            if (t == T_DESKTOP || t == T_WINSTA) want = ERROR_PRIVILEGE_NOT_HELD;
+            if ((t == T_JOB || t == T_NT_JOB) && !i) continue;   /* made (sacl) */
+            if (t == T_KEY && i) want = ERROR_ACCESS_DENIED;
+            if (t == T_OPEN_EXISTING) want = ERROR_FILE_NOT_FOUND;
+            const LONG got = target(t, make(some[i]), TRUE, &h, &more);
+            CHECK(got == want && !h && (t != T_FILE_MAPPING || !more), "new.%s.%s: %#lx, not %#lx; handle %p, %lu", targets[t].name, cases[some[i]].name, got, want, (void *)h, more);
+        }
+        if (t == T_NT_EVENT_NO_OPENIF || t == T_OPEN_EXISTING) continue;
+        const LONG got = target(t, t == T_NAMESPACE || t == T_WINSTA ? make(VALID) : NULL, TRUE, &h, &more);
+        const DWORD e = GetLastError();
+        CHECK(t != T_WINSTA || !e, "sacl.CreateWindowStationW.no_SACL: last error %lu, not 0", e);
+        CHECK(t != T_NAMESPACE || e == KEPT, "sacl.CreatePrivateNamespaceW.no_SACL: last error %lu, not kept", e);
+        CHECK(h && got != ERROR_ALREADY_EXISTS && got != EXISTS && more != 2, "new.%s: a refused call made it: %#lx, %lu", targets[t].name, got, more);
+        target_close(t, h);
+    }
+    if (other_process) return;
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    DWORD code = 99;
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    wsprintfW(cmd, L"x existing %lu", g_owner);
+    CHECK(CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) && WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 &&
+          GetExitCodeProcess(pi.hProcess, &code) && !code, "existing in another process: %lu", code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    for (int t = 0; t < TARGETS; t++) target_close(t, keep[t]);
+    for (int t = 0; t < TARGETS; t++) for (int fresh = 0; fresh < 2; fresh++) {
+        WCHAR n[MAX_PATH], k[MAX_PATH];
+        wcscpy(n, shared);
+        wsprintfW(wcsrchr(n, '\\'), L"\\sd_refused_%lu_%d%s", g_owner, t, fresh ? L"_new" : L"");
+        if (t == T_DIR || t == T_NT_DIR) CHECK(RemoveDirectoryW(n), "a directory is left: %lu", GetLastError());
+        else DeleteFileW(n);
+        wsprintfW(k, L"Software%s", wcsrchr(n, '\\'));
+        if (t == T_KEY || t == T_NT_KEY) CHECK(!RegDeleteKeyW(HKEY_CURRENT_USER, k), "a key is left");
+    }
+    DeleteFileW(path(L"grow"));
+    CHECK(DeleteFileW(shared), "the file is left: %lu", GetLastError());
+    wcscpy(wcsrchr(shared, '\\'), L"\\sd_refused_map");
+    CHECK(DeleteFileW(shared), "the mapped file is left: %lu", GetLastError());
+}
+/* the native calls beside the ones of sacl(): the token and process ones answer as DuplicateTokenEx and CreateProcessW, a
+ * debug object takes no SACL at all (sweep190, q1440.ntmore.*; not recorded: NtCreateLowBoxToken, NtCreateToken) */
+static void sacl_native(void)
+{
+    static const int some[] = { SACL_, SACL_EMPTY, SACL_NULL };
+    static BYTE app[16] = { 1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1 };
+    static const char *const fn[] = { "NtDuplicateToken", "NtCreateLowBoxToken", "NtCreateUserProcess", "NtCreateDebugObject", "NtCreateToken" };
+    WCHAR self[MAX_PATH], nt[MAX_PATH + 8] = L"\\??\\";
+    HANDLE t, h;
+    void *params = NULL;
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    wcscat(nt, self);
+    USTR us = { (USHORT)(wcslen(self) * 2), sizeof self, self };
+    CHECK(!NT("RtlCreateProcessParametersEx", P, P, P, P, P, P, P, P, P, P, ULONG)(&params, &us, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1), "process parameters");
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t), "OpenProcessToken %lu", GetLastError());
+    for (int f = 0; f < 5; f++) for (int i = -1; i < 3; i++) {
+        static LONG plain;
+        OATTR oa = { sizeof oa, NULL, NULL, 0, i < 0 ? NULL : make(some[i]), NULL };
+        LONG st = -1, want = i < 0 || (some[i] == SACL_EMPTY && f != 3) ? 0 : (LONG)0xC0000061;
+        h = NULL;
+        switch (f) {
+        case 0: st = NT("NtDuplicateToken", HANDLE, DWORD, P, BOOLEAN, int, P)(t, TOKEN_ALL_ACCESS, &oa, 0, TokenPrimary, &h); break;
+        case 1: st = NT("NtCreateLowBoxToken", P, HANDLE, DWORD, P, P, ULONG, P, ULONG, P)(&h, t, 0, &oa, app, 0, NULL, 0, NULL); break;
+        case 2: {
+            struct { SIZE_T size; ULONG state; BYTE rest[sizeof(void *) == 8 ? 72 : 64]; } ci;
+            struct { SIZE_T total; ULONG_PTR attr; SIZE_T size; void *value; SIZE_T *ret; } al = { sizeof al, 0x20005 /* PS_ATTRIBUTE_IMAGE_NAME */, wcslen(nt) * 2, nt, NULL };
+            HANDLE th = NULL;
+            memset(&ci, 0, sizeof ci);
+            ci.size = sizeof ci;
+            st = NT("NtCreateUserProcess", P, P, DWORD, DWORD, P, P, ULONG, ULONG, P, P, P)(&h, &th, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, &oa, NULL, 0, 1 /* suspended */, params, &ci, &al);
+            if (!st) { TerminateProcess(h, 0); CloseHandle(th); }
+            break;
+        }
+        case 3: st = NT("NtCreateDebugObject", P, DWORD, P, ULONG)(&h, 0x1F000F, &oa, 0); break;
+        case 4: {   /* Windows wants SeCreateTokenPrivilege: an empty SACL answers what no descriptor does */
+            LUID auth = { 0x3e7, 0 };
+            LARGE_INTEGER never = { .QuadPart = 0x7fffffffffffffffLL };
+            struct { void *sid; ULONG attrs; } user = { everyone, 0 };
+            void *owner = everyone, *dacl = NULL;
+            ULONG none[4] = { 0 };
+            TOKEN_SOURCE src = { "sd1440", { 0, 0 } };
+            st = NT("NtCreateToken", P, DWORD, P, int, P, P, P, P, P, P, P, P, P)(&h, TOKEN_ALL_ACCESS, &oa, TokenPrimary, &auth, &never, &user, none, none, &owner, &owner, &dacl, &src);
+            if (i < 0) plain = st;
+            if (!want) want = plain;
+            break;
+        }
+        }
+        CHECK(st == want && !h == !!st, "sacl.%s.%s: %#lx, not %#lx", fn[f], i < 0 ? "no_descriptor" : cases[some[i]].name, st, want);
+        if (h && !st) CloseHandle(h);
+    }
+    NT("RtlDestroyProcessParameters", P)(params);
+    CloseHandle(t);
+}
 /* ACLs whose sizes do not fit: what the checks say, and the two functions that take the sizes as they are (sweep182,
  * q1440.ace.*). The whole list is looked at first: a first ACE that grants does not help */
 static void ace(void)
@@ -405,7 +691,6 @@ static void check_as_system(void)
 }
 
 /* ---- the native call gives the status instead */
-typedef struct { ULONG Length; HANDLE Root; void *Name; ULONG Attributes; void *Sd, *Qos; } OATTR;
 static LONG status_of(DWORD err)
 {
     switch (err) {
@@ -433,7 +718,6 @@ static void native(void)
  * their Win32 errors). Bug of the change itself: a bad SID was STATUS_NO_MEMORY or STATUS_UNSUCCESSFUL there */
 static void native_others(void)
 {
-    typedef struct { USHORT Length, Max; WCHAR *Buffer; } USTR;
     HMODULE nt = GetModuleHandleA("ntdll");
     LONG (WINAPI *create_section)(HANDLE *, DWORD, OATTR *, LARGE_INTEGER *, ULONG, ULONG, HANDLE) = (void *)GetProcAddress(nt, "NtCreateSection");
     LONG (WINAPI *create_key)(HANDLE *, DWORD, OATTR *, ULONG, USTR *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtCreateKey");
@@ -476,7 +760,8 @@ int main(int argc, char **argv)
     wsprintfW(g_dir + wcslen(g_dir), L"sd_refused_%lu_", GetCurrentProcessId());
     if (argc > 1) {
         AddVectoredExceptionHandler(1, on_fault);
-        check(!strcmp(argv[1], "as_system"));
+        if (argc > 2) { g_owner = strtoul(argv[2], NULL, 10); existing(TRUE); }
+        else check(!strcmp(argv[1], "as_system"));
         return !!g_fails;
     }
     native();
@@ -484,6 +769,9 @@ int main(int argc, char **argv)
     AddVectoredExceptionHandler(1, on_fault);
     create();
     sacl();
+    label_on_console();
+    sacl_native();
+    existing(FALSE);
     ace();
     thread_keeps();
     change();

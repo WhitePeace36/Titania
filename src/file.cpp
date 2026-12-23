@@ -546,15 +546,33 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
 }
 static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file_ntstatus(err)); }
 
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false);
+/* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
+ * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*) */
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
 }
+/* dn, after "\\\\.\\" or "\\\\?\\", names something in a file system, no device */
+static bool local_name_is_file(const char *dn)
+{
+    return (isalpha((unsigned char)dn[0]) && dn[1] == ':' && (dn[2] == '\\' || dn[2] == '/')) ||
+           (!strncasecmp(dn, "Volume{", 7) && strlen(dn) >= 45 && dn[43] == '}' && (dn[44] == '\\' || dn[44] == '/')) ||
+           !strncasecmp(dn, "GLOBALROOT\\", 11) || !strncasecmp(dn, "GLOBALROOT/", 11) ||
+           !strncasecmp(dn, "UNC\\", 4) || !strncasecmp(dn, "UNC/", 4) ||
+           (!strncasecmp(dn, "unix", 4) && (!dn[4] || dn[4] == '\\' || dn[4] == '/'));
+}
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused)
 {
+    const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
+    auto not_made = [&](const char *path) {
+        DWORD e = tt_path_error(path, ENOENT);
+        if (no_new && e == ERROR_FILE_NOT_FOUND) set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
+        else set_file_win_err(e);
+        return INVALID_HANDLE_VALUE;
+    };
     if (share & ~7u) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     /* a successful open reports 0 (ERROR_ALREADY_EXISTS where the path below says so), device opens (NUL, console,
      * pipes, mailslots, HID, COM, disks) included: Windows sets it after every NtCreateFile success */
@@ -583,6 +601,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (int kind = tt_path_device(wpath, dev + 4)) {
         const char *d = dev + 4;
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+        if (refused == 2) { set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
         if (!strcasecmp(d, "CON") || !strcasecmp(d, "CONIN$") || !strcasecmp(d, "CONOUT$")) {
             extern bool tt_console_attached(void);
             if (!tt_console_attached()) { set_file_err(ERROR_INVALID_HANDLE, (NTSTATUS)0xC0000008); return INVALID_HANDLE_VALUE; }
@@ -605,6 +624,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
         else wpath = dev;   /* "\\\\.\\COMn" (comm.cpp) */
+    }
+    if (refused == 2 && (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !local_name_is_file(wpath + 4)) {
+        if (tt_path_device(wpath + 4, dev + 4) == TT_PATH_DEVICE) set_file_win_err(ERROR_ACCESS_DENIED);
+        else set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061);
+        return INVALID_HANDLE_VALUE;
     }
     if (!strcasecmp(wpath, "\\\\.\\NUL") || !strcasecmp(wpath, "\\\\?\\NUL")) {
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -689,12 +713,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {   /* devices (PhysicalDrive, ...) — let filesystem local-device paths route normally */
         const char *dn = wpath + 4;
-        bool fs_dev = (isalpha((unsigned char)dn[0]) && dn[1] == ':' && (dn[2] == '\\' || dn[2] == '/')) ||
-                      (!strncasecmp(dn, "Volume{", 7) && strlen(dn) >= 45 && dn[43] == '}' && (dn[44] == '\\' || dn[44] == '/')) ||
-                      !strncasecmp(dn, "GLOBALROOT\\", 11) || !strncasecmp(dn, "GLOBALROOT/", 11) ||
-                      !strncasecmp(dn, "UNC\\", 4) || !strncasecmp(dn, "UNC/", 4) ||
-                      (!strncasecmp(dn, "unix", 4) && (!dn[4] || dn[4] == '\\' || dn[4] == '/'));
-        if (!fs_dev) {
+        if (!local_name_is_file(dn)) {
             TT_TRACE("CreateFile on device %s not supported\n", wpath);
             tt_set_last_error(strpbrk(dn, "\\/") ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
@@ -742,6 +761,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 set_file_win_err(e);
                 return INVALID_HANDLE_VALUE;
             }
+            if (no_new && errno == ENOENT) { free(up); return not_made(base_up); }
             if (errno == ENOENT) {
                 int bfd = open(base_up, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
                 if (bfd >= 0) {
@@ -785,6 +805,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     bool existed = (res_state == 1) ? true : (res_state == -1 ? false : (lstat(up, &st) == 0));
+    if (refused == 2 && existed && disp != CREATE_NEW) { free(up); set_file_err(1314 /* ERROR_PRIVILEGE_NOT_HELD */, (NTSTATUS)0xC0000061); return INVALID_HANDLE_VALUE; }
     {
         ULONG ctag = 0;
         if (existed && !S_ISLNK(st.st_mode) && !(flags & FILE_FLAG_OPEN_REPARSE_POINT) &&
@@ -859,7 +880,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
                 return INVALID_HANDLE_VALUE;
             }
-            if (as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
+            if (as_dir && !existed && !no_new && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
                 if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                     free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
                 }
@@ -946,7 +967,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         free(up); set_file_win_err(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
     }
     /* CREATE_NEW with BACKUP_SEMANTICS | POSIX_SEMANTICS | FILE_ATTRIBUTE_DIRECTORY creates a directory (Win11). */
-    if (!existed && disp == CREATE_NEW &&
+    if (!existed && !no_new && disp == CREATE_NEW &&
         (flags & (FILE_FLAG_BACKUP_SEMANTICS | 0x01000000u /* FILE_FLAG_POSIX_SEMANTICS */ | FILE_ATTRIBUTE_DIRECTORY)) ==
             (FILE_FLAG_BACKUP_SEMANTICS | 0x01000000u | FILE_ATTRIBUTE_DIRECTORY)) {
         if (!mkdir(up, 0755) && !stat(up, &st)) {
@@ -985,6 +1006,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return h;
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
+    if (no_new && !existed) { HANDLE bad = not_made(up); free(up); return bad; }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
      * handle denies writing to must leave it as it is) */
     bool truncate = false;
@@ -996,6 +1018,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     case TRUNCATE_EXISTING: truncate = true; break;
     default: free(up); set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE;
     }
+    if (no_new && disp != CREATE_NEW) of &= ~O_CREAT;   /* gone since: not made */
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_ACCESS_DENIED if write/truncate also requested, else STATUS_CANNOT_DELETE */
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) {
@@ -1193,10 +1216,14 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
 }
 static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow)
 {
+    int refused = 0;
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
-        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        if (DWORD e = tt_sa_check(sa)) {
+            if (e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+            refused = tt_sa_refuses_new(e, sa) ? 1 : 2;
+        }
     }
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow);
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
@@ -1216,7 +1243,8 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         void *sd = NULL;
         memcpy(&sd, (const BYTE *)sa + sizeof(void *), sizeof sd);
         if (sd) {
-            if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+            DWORD e = tt_sa_check(sa);
+            if (e && !tt_sa_refuses_new(e, sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
         }
     }
     if (acc & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {

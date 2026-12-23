@@ -464,7 +464,8 @@ static bool sd_denies_dir_write(const void *sa)
 static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
 {
     tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
-    if (DWORD e = own.check(sa)) { tt_set_last_error(e); return FALSE; }
+    const DWORD refused = own.check(sa);
+    if (refused && refused != 1314 /* ERROR_PRIVILEGE_NOT_HELD: only for a new one (sweep190, q1440.exists.CreateDirectoryW.*) */) { tt_set_last_error(refused); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
@@ -486,11 +487,13 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
         if (sl != std::string::npos) {
             std::string par(trimmed, 0, sl == 0 ? 1 : sl);
             struct stat pst{};
-            if (!stat(par.c_str(), &pst) && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
+            const bool parent = !stat(par.c_str(), &pst);
+            if (parent && tt_share_path_delete_pending(pst.st_dev, pst.st_ino)) {
                 free(u);
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return FALSE;
             }
+            if (refused && parent && S_ISDIR(pst.st_mode) && lstat(trimmed.c_str(), &pst)) { free(u); tt_set_last_error(refused); return FALSE; }   /* it would be made */
         }
     }
     BOOL r = mkdir(u, 0755) == 0;
@@ -511,7 +514,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
         tt_ci_cache_invalidate_dir(u);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
-        if (sd_denies_dir_write(sa)) chmod(u, 0555);
+        if (refused || sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush(false);   /* (what is made in it before its watch is found later) */
     }
     free(u);

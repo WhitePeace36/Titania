@@ -1038,7 +1038,8 @@ void pns_destroy(void *d)
 }
 HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false, bool bd_probed = false)
 {
-    if (create) if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    const DWORD refused = create ? tt_sa_check(sa) : 0;
+    if (refused && !tt_sa_refuses_new(refused, sa)) { tt_set_last_error(refused); return NULL; }
     std::vector<uint8_t> bd_snap;
     if (!bd_probed) {
         bool ok = false;
@@ -1070,7 +1071,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     bool have_init_sd = create && sa && tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, PNS_KIND, sa, &init_sd) && init_sd.size() <= XATTR_SD_MAX_;
     {
         NoSuspend region;
-        fd = ns_open(path, create, &fresh, &err, pns_ready);
+        fd = ns_open(path, create && !refused, &fresh, &err, pns_ready);
+        if (fd < 0 && refused && err == ERROR_FILE_NOT_FOUND) err = refused;
         if (fd >= 0 && create && !fresh) { ns_release(fd, NULL); close(fd); fd = -1; err = ERROR_ALREADY_EXISTS; }   /* one creator */
         else if (fd >= 0 && fresh) {   /* this namespace's creation id, written under the exclusive hold */
             ssize_t pw = -1;

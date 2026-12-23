@@ -3448,7 +3448,8 @@ __thread bool tt_nt_create_no_openif;
 static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access, DWORD raw_access)
 {
     tt_sa_copy own;
-    if (DWORD e = own.check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
+    const DWORD refused = own.check(sa);
+    if (refused && !(name && *name && tt_sa_refuses_new(refused, sa))) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(refused)); return NULL; }
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
     if ((raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_object_release(o);
@@ -3484,9 +3485,9 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
         return h;
     }
     bool existed = false; DWORD err = 0;
-    tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err, sa);
+    tt_object *sh = tt_shobj_named(type, name, o, !refused, &existed, &err, sa);
     tt_object_release(o);
-    if (!sh) { tt_set_last_nt_error(sync_named_nt(err)); return NULL; }
+    if (!sh) { tt_set_last_nt_error(sync_named_nt(refused && err == ERROR_FILE_NOT_FOUND ? refused : err)); return NULL; }
     if (type == TT_OBJ_TIMER && !existed) sh->u.timer.is_ir_timer = is_ir;
     DWORD eff = tracked_access | (raw_access & 0x01000000u);
     if (existed) {

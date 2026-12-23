@@ -3,6 +3,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "security_internal.h"
+#include "util/sa_copy.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
@@ -368,8 +369,10 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
 {
     ensure_user_objects_init();
     const SD_ *sa_sd = nullptr;
+    DWORD refused = 0;
     if (sa) {
-        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+        refused = tt_sa_check(sa);
+        if (refused && !tt_sa_refuses_new(refused, sa)) { tt_set_last_error(refused); return NULL; }
         NTSTATUS pst = 0;
         SA_ sa_v = {};
         if (!tt_probe_read_val((const SA_ *)sa, &sa_v, &pst)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
@@ -407,7 +410,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     }
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::vector<BYTE> init_sd;
-    if (create && sa_sd) {
+    if (create && sa_sd && !refused) {
         if (DWORD e = user_obj_init_sd(sa_sd, desktop, &init_sd)) {
             free(n);
             tt_set_last_error(e);
@@ -437,6 +440,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
         }
         if (!user_objects[i].used && free_obj < 0) free_obj = i;
     }
+    if (refused) { free(n); tt_set_last_error(refused); return NULL; }
     if (!create || free_obj < 0) { free(n); tt_set_last_error(create ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : 2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
     snprintf(user_objects[free_obj].name, sizeof user_objects[free_obj].name, "%s", n);
     user_objects[free_obj].desktop = desktop;

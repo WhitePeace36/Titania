@@ -3610,7 +3610,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         if (pipe_dbg_budget(ERROR_PATH_NOT_FOUND)) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
     }
-    if (DWORD e = tt_sa_check(sa)) {
+    const DWORD refused = tt_sa_check(sa);
+    if (DWORD e = tt_sa_refuses_new(refused, sa) ? 0 : refused) {
         if (pipe_dbg_budget((DWORD)e)) { int se = errno; TT_TRACE("CreateNamedPipeW bad sa -> err=%u\n", (unsigned)e); errno = se; }
         tt_set_last_error(e); return INVALID_HANDLE_VALUE;
     }
@@ -3639,6 +3640,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     std::vector<BYTE> init_sd;
     if (!live) {   /* the first instance (or what a dead process left): the pipe's parameters */
         if (must_exist) err = ERROR_FILE_NOT_FOUND;
+        else if (refused) err = refused;   /* (another instance of a pipe takes no descriptor) */
         else {
             uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : 0;
             memset(pg, 0, sizeof *pg);

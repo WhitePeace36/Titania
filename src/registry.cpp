@@ -82,6 +82,7 @@ using u16 = std::u16string;
 #define REG_OPTION_BACKUP_RESTORE 4
 #define REG_OPTION_OPEN_LINK 8
 #define OPT_NO_PARENTS 0x10000   /* NtCreateKey: the key's parent has to be there */
+#define OPT_NO_NEW 0x20000       /* the creator's descriptor is refused: only a key that exists is opened */
 
 #define HKEY_CLASSES_ROOT ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKEY_CURRENT_USER ((HANDLE)(ULONG_PTR)0x80000001)
@@ -4283,6 +4284,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
     if (enforce && app_checks())
         if (a != p0 || !ph || is_predefined(ph) || need(ph, a, KEY_CREATE_SUB))
             if (LONG e = need_key(a, KEY_CREATE_SUB)) return e;
+    if (opt & OPT_NO_NEW) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) {
@@ -6708,16 +6710,18 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
     if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
+static WINAPI LONG tt_RegCloseKey(HANDLE k);
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor. win32: RegCreateKeyEx
  * itself, which has answers of its own for a descriptor it refuses (sweep165, q1440.regcreate.*) */
 static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32)
 {
-    if (DWORD e = tt_sa_check(sa)) {
+    const DWORD e = tt_sa_check(sa);
+    const bool denied = e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_refuses_new(e, sa);   /* also a key that exists (sweep190, q1440.exists.*) */
+    if (e == 1314) opt |= OPT_NO_NEW;
+    else if (e) {
         if (!win32) return (LONG)e;
-        if (e != 1307 /* ERROR_INVALID_OWNER */ && e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return ERROR_INVALID_PARAMETER;
+        if (e != 1307 /* ERROR_INVALID_OWNER */) return ERROR_INVALID_PARAMETER;
         *out = NULL;
-        const void *again = sa;
-        if (e == 1314 && tt_sa_copy().check(again, true)) return ERROR_ACCESS_DENIED;   /* an empty SACL, which a thread may have, stays 1314 */
         if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
         return (LONG)e;
     }
@@ -6725,7 +6729,12 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
-    LONG r = open_key(k, sub, true, out, disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
+    LONG r = open_key(k, sub, true, out, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
+    if (denied && !r) { tt_RegCloseKey(*out); *out = NULL; return ERROR_ACCESS_DENIED; }
+    if (win32 && r == 1314 && e) {
+        if (denied) return ERROR_ACCESS_DENIED;
+        if (disp) *disp = 2;
+    }
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;

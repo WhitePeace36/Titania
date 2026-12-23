@@ -1445,9 +1445,11 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
     std::vector<BYTE> init_sd;
+    DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, &sa_, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -1491,6 +1493,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
                     }
                 }
                 if (dir_id < 0) {
+                    if (refused) return ntobj_sec_err_to_nt(refused);
                     dir_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1, init_sd });
                 }
@@ -1575,9 +1578,11 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
     std::vector<BYTE> init_sd;
+    DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, &sa_, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -1621,6 +1626,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
                     }
                 }
                 if (!existed) {
+                    if (refused) return ntobj_sec_err_to_nt(refused);
                     dyn_link_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1, init_sd });
                 }
@@ -2745,10 +2751,12 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    DWORD refused = 0;
     if (oa && oa_copy.SecurityDescriptor) {
         if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(!n.empty() && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -2771,7 +2779,9 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
-        if (tt_object *ex = tt_named_insert(o)) {
+        tt_object *ex = refused ? tt_named_lookup(name) : tt_named_insert(o);
+        if (refused && !ex) { tt_object_release(o); return ntobj_sec_err_to_nt(refused); }
+        if (ex) {
             tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
             if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }

@@ -9337,4 +9337,10 @@ src/ntdll_thread.cpp           ^test_sd_refused_1440\b
 src/registry.cpp               ^test_sd_refused_1440\b
 src/ntdll.cpp                  ^test_sd_refused_1440\b
 src/ntdll_vm.cpp               ^test_sd_refused_1440\b
+src/file_map.cpp               ^test_sd_refused_1440\b
+src/pipe.cpp                   ^test_sd_refused_1440\b
+src/shobj.cpp                  ^test_sd_refused_1440\b
+src/user32_misc.cpp            ^test_sd_refused_1440\b
+src/ntdll_obj.cpp              ^test_sd_refused_1440\b
+src/debugapi.cpp               ^test_sd_refused_1440\b
 tests/test_sd_refused_1440.c   ^test_sd_refused_1440\b
