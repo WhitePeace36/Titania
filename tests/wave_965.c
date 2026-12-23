@@ -53,12 +53,22 @@ static void test_heap_lfh_and_valid_slot(void)
         ptrs[i] = HeapAlloc(h, HEAP_ZERO_MEMORY, sizes[i]);
         CHECK(ptrs[i] != NULL, "HeapAlloc(%zu) failed", (size_t)sizes[i]);
         if (!ptrs[i]) continue;
-        CHECK(((uintptr_t)ptrs[i] & 15) == 0, "HeapAlloc(%zu) unaligned %p", (size_t)sizes[i], ptrs[i]);
+        /* 20000 on x86: 8, see below */
+        CHECK(((uintptr_t)ptrs[i] & (sizeof(void *) == 4 && sizes[i] == 20000 ? 7 : 15)) == 0, "HeapAlloc(%zu) unaligned %p", (size_t)sizes[i], ptrs[i]);
         CHECK(HeapSize(h, 0, ptrs[i]) == sizes[i], "HeapSize(%zu) got %zu", (size_t)sizes[i], (size_t)HeapSize(h, 0, ptrs[i]));
         CHECK(HeapValidate(h, 0, ptrs[i]), "HeapValidate(%zu) failed", (size_t)sizes[i]);
         unsigned char *b = (unsigned char *)ptrs[i];
         CHECK(b[0] == 0 && b[sizes[i] - 1] == 0, "HEAP_ZERO_MEMORY dirty for %zu", (size_t)sizes[i]);
         memset(b, (int)(0xA0 + (i & 0x3F)), sizes[i]);
+    }
+    /* Eight live blocks of 20000 bytes: bit n is set when one has (address & 15) == n. Recorded on 10.0.26100: sweep111
+     * q1440.heap.HeapAlloc.process.20000, x64 1 (all 16-aligned), x86 101 (8-aligned, both kinds seen) */
+    {
+        void *live[8];
+        unsigned seen = 0;
+        for (int i = 0; i < 8; i++) if ((live[i] = HeapAlloc(h, 0, 20000))) seen |= 1u << ((uintptr_t)live[i] & 15);
+        CHECK(seen == (sizeof(void *) == 4 ? 0x101u : 1u), "HeapAlloc(20000) alignments seen: %x", seen);
+        for (int i = 0; i < 8; i++) if (live[i]) CHECK(HeapFree(h, 0, live[i]), "HeapFree(20000)");
     }
     /* Test bogus interior pointers (both unaligned and 16-byte-aligned with forged header) */
     {
