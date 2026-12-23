@@ -732,6 +732,40 @@ static DWORD WINAPI full(void *p)
     for (i = 0; i < 5; i++) { do_store(&s); check_calls(&s, what == 1 ? 2 : 1); }
     return 7;
 }
+static int descriptors(void)
+{
+    WIN32_FIND_DATAA d;
+    HANDLE h = FindFirstFileA("Z:\\proc\\self\\fd\\*", &d);
+    int n = 0;
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) { do n++; while (FindNextFileA(h, &d)); FindClose(h); }
+    return n;
+}
+/* Another thread opens this one's watchpoint at the same moment (bug: two were open, and one stayed for good) */
+static DWORD WINAPI opened_twice(void *p)
+{
+    int before, i;
+    (void)p;
+    descriptors(); before = descriptors();
+    CHECKX(guard(NULL, (void *)1, 0x7E570009), 0);
+    do_store(&null_store); check_null_store(&null_store);
+    CHECKX(guard(NULL, NULL, 0x7E570009), 1);
+    CHECKX(descriptors(), before + 1);
+    for (i = 0; i < 100 && descriptors() != before; i++) Sleep(20);   /* its time runs out */
+    CHECKX(descriptors(), before);
+    return 7;
+}
+/* The watchpoint is open, there is a new reason for it, and right then its timer's signal comes (p 2), or two of a timer that is not its own (3):
+ * it stays (bug: the next store by an instruction that is not known raised nothing) */
+static DWORD WINAPI ticked(void *p)
+{
+    struct store s = stores[(size_t)p + 3];
+    CHECKX(guard(NULL, p, 0x7E570009), 0);   /* (it is open since the thread began, more stores are known than places: nothing has asked for it since) */
+    do_store(&null_store); check_null_store(&null_store);
+    CHECKX(guard(NULL, NULL, 0x7E570009), 1);
+    do_store(&s); check_store(&s);
+    return 7;
+}
 static int places(void)
 {
     struct store s;
@@ -740,6 +774,7 @@ static int places(void)
     guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
     if (no_watchpoint()) { printf("SEGMENT PLACES OK\n"); return 0; }
+    run("opened by two at once", opened_twice, NULL); step = "places";
     do_store(&null_store); do_store(&s); check_store(&s);   /* one is known */
     Sleep(500);                                             /* (a new thread has the watchpoint too for this time) */
     run("one known store, the program's breakpoint there and two registers", full, (void *)1);
@@ -748,6 +783,8 @@ static int places(void)
     do_store(&null_store); do_store(&s); check_store(&s);   /* three */
     Sleep(500);
     run("three known stores, one register", full, (void *)2);
+    run("its timer's signal while there is a new reason", ticked, (void *)2);
+    run("another timer's signals", ticked, (void *)3);
     if (!fails) printf("SEGMENT PLACES OK\n");
     return fails != 0;
 }

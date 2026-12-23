@@ -25,7 +25,7 @@ struct alignas(16) tt_sig_top {
     uint64_t mark;
     uintptr_t dtv;     /* what lay at base[1] when a handler last looked */
     int watch;         /* x64: the watchpoint at fs:0 (debugapi.cpp), its descriptor + 1; below 0: refused, -errno */
-    int timer;         /* ... and what ends it */
+    int timer;         /* ... and what ends it, the last one's number; -1: there was none */
     int again;         /* ... unless there was a reason for it in the meantime */
     int site[3];       /* x64: the breakpoints at the known stores, descriptor + 1; -1: other code is there now */
 };
@@ -55,6 +55,7 @@ void tt_sig_dtv(tt_sig_top *top);   /* debugapi.cpp: the word between them, whic
 #include <asm/prctl.h>
 extern bool tt_fs_stored;   /* seh.cpp: a thread of this program has stored at fs:0 */
 enum { TT_FS_WATCH = 5, TT_FS_SITE = 6 };   /* the SIGTRAP of its watchpoint, of a breakpoint at a known store (Dr0-3 are 1 to 4) */
+enum { FS_WATCH_OPENING = -0x7FFFFFFF };    /* tt_sig_top::watch while a thread opens it */
 void tt_fs_watch_open(tt_sig_top *top, pid_t tid = 0);   /* debugapi.cpp; for the calling thread, async-signal-safe */
 void tt_fs_watch_start(tt_sig_top *top);  /* ... that starts, tt_fs_stored being set */
 void tt_fs_site_add(tt_sig_top *top, uintptr_t pc);   /* ... that stored at fs:0 with the instruction at pc */
@@ -65,6 +66,7 @@ int tt_dr_exec(uintptr_t pc);
 void tt_fs_lost_note(void);               /* seh.cpp: a line in the log, once */
 void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal (not SIGTRAP: the kernel keeps one waiting and drops a breakpoint's then) */
 extern unsigned tt_fs_watch_ms;
+extern int tt_fs_open_test;               /* TitaniaSehGuardTest 0x7E570009 */
 void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */
 extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */
 [[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)

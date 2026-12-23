@@ -1277,7 +1277,7 @@ static void thread_bind(tt_thread *t)
     static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
     ss.ss_size = TT_SIG_STACK_SIZE;
     tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);
-    *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, ((uintptr_t *)pthread_self())[1], 0, 0, 0, {} };   /* (the thread pointer: where %fs:0, %gs:0 is) */
+    *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, ((uintptr_t *)pthread_self())[1], 0, -1, 0, {} };   /* (the thread pointer: where %fs:0, %gs:0 is) */
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_start(top);   /* (else from the thread's first store at address 0 on) */

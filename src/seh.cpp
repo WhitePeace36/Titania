@@ -4992,7 +4992,12 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
 {
-    if (si->si_code == SI_TIMER) { if (tt_sig_top *top = tt_sig_top_of(ucv)) tt_fs_watch_tick(top); return; }
+    if (si->si_code == SI_TIMER) {   /* (bug: a host library's own timer ended the watchpoint, and the library missed it) */
+        extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
+        if (tt_sig_top *top = tt_sig_top_of(ucv); top && si->si_timerid == top->timer) tt_fs_watch_tick(top);
+        else tt_signal_host_chain(sig, si, ucv);
+        return;
+    }
     if (tt_signal_foreign(sig, si, ucv)) return;
     unsigned long gs = read_gs_base();
     if (!gs) return;
@@ -5245,9 +5250,11 @@ __attribute__((noinline, cold)) void tt_fs_lost_note(void)
 {
     static bool said;
     if (__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
+    const int e = errno;   /* (in a signal handler) */
     char buf[200];
     const size_t p = crash_append_str(buf, sizeof buf, 0, "a store of the program at fs:[0] may have raised no access violation: a new instruction in a later thread; from now on they do");
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    errno = e;
 }
 static int fs_site_signal;   /* TitaniaSehGuardTest 0x7E570008: this thread gets SIGRTMIN + this while the breakpoint's signal is handled, once */
 /* what the program overwrote at fs:0: whole again */
@@ -5259,7 +5266,7 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     syscall(SYS_arch_prctl, ARCH_GET_FS, tcb);   /* the kernel stores the base there: a store of ours would meet the watchpoint */
     tt_sig_dtv(top);   /* (a store of 16 bytes) */
     __atomic_store_n(&tt_fs_stored, true, __ATOMIC_RELAXED);
-    if (top->watch <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, top->watch);   /* (else fs_stored does) */
+    if (const int w = top->watch; w <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, w == FS_WATCH_OPENING ? 0 : w);   /* (else fs_stored does) */
     if (was != top->base) tt_fs_site_missed(top);
     else tt_fs_watch_open(top);
 }
@@ -5381,7 +5388,7 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
                 note_fs_store(pc, 0, 15, FS_AT_SITE);
                 if (const int s = __builtin_expect(fs_site_signal, 0)) {
                     siginfo_t q = {};
-                    q.si_signo = SIGRTMIN + s; q.si_code = SI_TIMER;
+                    q.si_signo = SIGRTMIN + s; q.si_code = SI_TIMER; q.si_timerid = top->timer;
                     syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIGRTMIN + s, &q);
                     fs_site_signal = 0;
                 }
@@ -5643,10 +5650,10 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
         tt_fs_watch_ms = (unsigned)(uintptr_t)arg;
         return 0;
     }
-    if (only == 0x7E570008) {   /* fs_site_signal; arg 0: 1 when it was sent */
+    if (only == 0x7E570008 || only == 0x7E570009) {   /* fs_site_signal, tt_fs_open_test; arg 0: 1 when it was done */
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
-        const int left = __atomic_exchange_n(&fs_site_signal, (int)(uintptr_t)arg, __ATOMIC_RELAXED);
+        const int left = __atomic_exchange_n(only == 0x7E570008 ? &fs_site_signal : &tt_fs_open_test, (int)(uintptr_t)arg, __ATOMIC_RELAXED);
         return !arg && !left;
     }
     if (t.held || (only >= 0x7E570002 && only <= 0x7E570006)) {

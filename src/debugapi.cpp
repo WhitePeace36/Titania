@@ -2584,7 +2584,6 @@ static constexpr unsigned fs_sites = sizeof tt_sig_top::site / sizeof(int);
 static uintptr_t fs_site[fs_sites];
 static uint64_t fs_site_new;   /* when the last one was found */
 static bool fs_site_more;
-enum { FS_WATCH_OPENING = -0x7FFFFFFF };   /* tt_sig_top::watch while a thread opens it */
 static bool fs_data_shut(tt_sig_top *top)   /* true: it was open */
 {
     int old = __atomic_load_n(&top->watch, __ATOMIC_ACQUIRE);
@@ -2677,13 +2676,27 @@ void tt_fs_watch_start(tt_sig_top *top)
     if (!__atomic_load_n(&fs_site[0], __ATOMIC_ACQUIRE) || __atomic_load_n(&fs_site_more, __ATOMIC_RELAXED) ||
         tt_monotonic_100ns() - __atomic_load_n(&fs_site_new, __ATOMIC_ACQUIRE) < tt_fs_watch_ms * (uint64_t)10000) tt_fs_watch_open(top);
 }
+/* tests/test_segment_registers_1440.c, once: 1 opens the watchpoint again while it is being opened, as another thread does; where it is open
+ * already 2 sends the signal of its timer, 3 that of a timer of somebody else's twice */
+int tt_fs_open_test;
+__attribute__((noinline, cold)) static void fs_open_test_signal(const tt_sig_top *top)
+{
+    siginfo_t q = {};
+    q.si_signo = SIG_STACKDUMP; q.si_code = SI_TIMER; q.si_timerid = tt_fs_open_test == 2 ? top->timer : ~top->timer;
+    for (int n = tt_fs_open_test; --n; ) syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIG_STACKDUMP, &q);
+    tt_fs_open_test = 0;
+}
 void tt_fs_watch_open(tt_sig_top *top, pid_t tid)
 {
     top->again = 1;   /* (first: its time may run out right now) */
     int none = 0;
-    if (!__atomic_compare_exchange_n(&top->watch, &none, FS_WATCH_OPENING, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (!__atomic_compare_exchange_n(&top->watch, &none, FS_WATCH_OPENING, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (__builtin_expect(tt_fs_open_test > 1, 0)) fs_open_test_signal(top);
+        return;
+    }
     top->again = 0;
     const int e = errno;
+    if (__builtin_expect(tt_fs_open_test == 1, 0)) { tt_fs_open_test = 0; tt_fs_watch_open(top, tid); }
     int fd = dr_open(tid, top->base, 1, 2 /* 8 bytes */, TT_FS_WATCH - 1);
     while (fd < 0 && errno == ENOSPC && fs_site_shut(top)) fd = dr_open(tid, top->base, 1, 2, TT_FS_WATCH - 1);   /* (it sees that store too) */
     if (fd >= 0) {
