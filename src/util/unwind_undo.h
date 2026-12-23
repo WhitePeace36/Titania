@@ -165,7 +165,7 @@ public:
 template <class Locks, class Left> static inline void tt_unwind_entries_drop(Locks &locks, uintptr_t sp, Left left)
 {
     for (;;) {
-        uintptr_t lock_frame = locks.n ? locks.e[locks.n - 1].frame & ~(uintptr_t)1 : 0;   /* (bit 0 is a mark of tt::CallLock) */
+        uintptr_t lock_frame = locks.n ? locks.e[locks.n - 1].frame & ~(uintptr_t)3 : 0;   /* (marks of tt::CallEntry and tt::CallOut) */
         bool lock = locks.n && left(lock_frame, sp);
         unsigned i = tt_undos.n();
 #if TT_64

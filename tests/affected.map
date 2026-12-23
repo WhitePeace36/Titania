@@ -9314,6 +9314,8 @@ src/user32_display.cpp         ^(callback_exceptions_1440)\b
 src/user32_hooks.cpp           ^(callback_exceptions_1440)\b
 src/user32_internal.h          ^(callback_exceptions_1440)\b
 src/user32_misc.cpp            ^(callback_exceptions_1440)\b
+src/user32_geom.cpp            ^(callback_exceptions_1440)\b
+src/process.cpp                ^(callback_exceptions_1440)\b
 src/user32_msg.cpp             ^(callback_exceptions_1440)\b
 src/user32_window.cpp          ^(callback_exceptions_1440)\b
 src/user32_xlate.cpp           ^(callback_exceptions_1440)\b
