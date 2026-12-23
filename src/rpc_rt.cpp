@@ -686,7 +686,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const vo
     std::string file = endpoint_file(ps, ep);
     /* one server at a time: two that make the same endpoint must not mix one's socket with the other's descriptor */
     tt::ScopedFlockFd making(open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (making.lock(LOCK_EX)) return RPC_S_CANT_CREATE_ENDPOINT;
+    if (making.lock_for(LOCK_EX, 5000)) return RPC_S_CANT_CREATE_ENDPOINT;
     tt::ScopedLock l(srv_lock);
     if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
     for (Endpoint &e : *endpoints) if (e.ps == ps && lower(e.name) == lower(ep)) return 0;   /* ours already */
