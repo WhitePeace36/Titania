@@ -18,18 +18,21 @@
  *   - a write keeps the file exclusively from its read to its end (Windows locks the .ini file too), so that
  *     two processes writing different keys both keep theirs; a write that fails leaves the file as it was;
  *   - a write waits without limit while another handle has locked any part of the file (LockFile).
- * Parsed files are cached per path and revalidated by size and change time.
+ * Parsed files are cached per path for reading and revalidated by size and change time. A write reads the bytes anew and
+ * changes only those of its lines: what another program wrote meanwhile is never overwritten with something remembered.
  */
 #include "file_internal.h"
 #include "nls.h"
 #include "codepage.h"
 #include "util/file_save.h"
 #include "util/rwlock.h"
+#include "util/str_conv.h"
 #include <sys/stat.h>
 #include <wctype.h>
 #include <atomic>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -44,7 +47,11 @@ static bool utf8_nonascii(const std::string &d)
     bool multi = false;
     for (size_t i = 0; i < d.size();) {
         unsigned char c = (unsigned char)d[i];
-        if (c < 0x80) { i++; continue; }
+        if (c < 0x80) {
+            uint64_t w;   /* eight at once: every write of a file without a BOM comes here */
+            for (i++; i + 8 <= d.size() && (memcpy(&w, &d[i], 8), !(w & 0x8080808080808080ull)); i += 8) {}
+            continue;
+        }
         size_t n = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
         if (!n || i + n > d.size()) return false;
         for (size_t k = 1; k < n; k++) if (((unsigned char)d[i + k] & 0xC0) != 0x80) return false;
@@ -54,15 +61,8 @@ static bool utf8_nonascii(const std::string &d)
     }
     return multi;
 }
-/* kind: 0 other, 1 [section], 2 key=value; eol: the line's own end ("\r\n", "\n", or none on a last line
- * without one), kept so that a write changes nothing but the lines it is about */
-struct ini_line {
-    ws raw; int kind; ws name, value; ws eol = u"\r\n"; bool has_eq = true;
-    /* an 8-bit file: the line's bytes as read and what they decoded to; written back byte for byte
-     * while the line is unchanged (review F6: bytes that are no valid UTF-8 were replaced on the first
-     * write of an unrelated key) */
-    bool keep = false; std::string bytes; ws orig;
-};
+/* kind: 0 other, 1 [section], 2 key=value */
+struct ini_line { int kind = 0; ws name, value; bool has_eq = true; };
 struct ini_sec_index {
     int begin = -1, end = -1, last_key_end = -1;
     std::unordered_map<ws, int> first_key;      /* upcase key -> first kind==2 line in [begin, end) */
@@ -94,13 +94,14 @@ static ws upcase_ws(const ws &s)
     return r;
 }
 
-static ws trim(const ws &s)
+template <class C> static std::basic_string_view<C> trim_view(std::basic_string_view<C> s)
 {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
     return s.substr(a, b - a);
 }
+static ws trim(const ws &s) { return ws(trim_view(std::u16string_view(s))); }
 static bool ieq(const ws &a, const ws &b)
 {
     if (a.size() != b.size()) return false;
@@ -205,10 +206,10 @@ static std::string cache_key(const ws &full)
     return r;
 }
 
-static ini_line make_line(const ws &raw, const ws &eol)
+static ini_line make_line(const ws &raw)
 {
-    ini_line l{ raw, 0, {}, {}, eol };
-    ws t = trim(l.raw);
+    ini_line l;
+    ws t = trim(raw);
     if (!t.empty() && t[0] == u'[') {
         size_t close = t.find(u']');
         l.kind = 1; l.name = trim(t.substr(1, close == ws::npos ? ws::npos : close - 1));
@@ -221,46 +222,34 @@ static ini_line make_line(const ws &raw, const ws &eol)
     }
     return l;
 }
-static void parse(ini_file &f, const ws &text)
+/* f(start, end, next line) for the lines of d, which end in CR LF, LF or a lone CR; true ends the walk */
+template <class C, class F> static void each_line(std::basic_string_view<C> d, F f)
+{
+    size_t nl = d.find(C('\n'));
+    for (size_t i = 0; i < d.size();) {
+        if (nl < i) nl = d.find(C('\n'), i);
+        size_t e = std::min(nl, d.size()), next = std::min(e + 1, d.size()), cr = d.substr(i, e - i).find(C('\r'));
+        if (cr != d.npos) { e = i + cr; next = e + 1 == nl ? nl + 1 : e + 1; }
+        if (f(i, e, next)) return;
+        i = next;
+    }
+}
+/* text of the file, which is UTF-16 or bytes (utf8: UTF-8, else the ANSI code page), and back */
+static ws decode(std::u16string_view s, bool) { return ws(s); }
+static ws decode(std::string_view s, bool utf8) { return utf8 ? tt_utf8_to_u16(s.data(), s.size()) : tt_acp_to_u16(s.data(), s.size()); }
+static void put(ws &out, const ws &s, bool) { out += s; }
+static void put(std::string &out, const ws &s, bool utf8) { out += utf8 ? tt_u16_to_utf8(s) : tt_u16_to_acp(s); }
+template <class C> static void parse_lines(ini_file &f, std::basic_string_view<C> d)
 {
     f.lines.clear();
     f.indexed = false;
     f.sec_map.clear();
-    size_t i = 0;
-    while (i < text.size()) {
-        /* a line ends in CR LF, LF or a lone CR */
-        size_t e = text.find_first_of(u"\r\n", i);
-        ws eol;
-        if (e == ws::npos) e = text.size();
-        else if (text[e] == u'\r' && e + 1 < text.size() && text[e + 1] == u'\n') eol = u"\r\n";
-        else eol = ws(1, text[e]);
-        f.lines.push_back(make_line(text.substr(i, e - i), eol));
-        i = e + eol.size();
-    }
+    bool utf8 = f.encoding == ENC_UTF8_BOM || f.encoding == ENC_UTF8;
+    each_line(d, [&](size_t i, size_t e, size_t) { f.lines.push_back(make_line(decode(d.substr(i, e - i), utf8))); return false; });
 }
-/* an 8-bit file (without a BOM the ANSI code page, as on Windows, or UTF-8 with a BOM): line by line
- * on the bytes, each line decoded on its own and its bytes kept */
-static void parse_bytes(ini_file &f, const char *d, size_t n)
-{
-    f.lines.clear();
-    f.indexed = false;
-    f.sec_map.clear();
-    size_t i = 0;
-    while (i < n) {
-        size_t e = i;
-        while (e < n && d[e] != '\r' && d[e] != '\n') e++;
-        ws eol;
-        if (e < n) eol = d[e] == '\r' && e + 1 < n && d[e + 1] == '\n' ? ws(u"\r\n") : ws(1, (char16_t)d[e]);
-        bool utf8 = f.encoding == ENC_UTF8_BOM || f.encoding == ENC_UTF8;
-        int m = utf8 ? tt_utf8_to_utf16(d + i, (int)(e - i), nullptr, 0) : tt_acp_to_utf16(d + i, (int)(e - i), nullptr, 0);
-        ws raw(m > 0 ? m : 0, u'\0');
-        if (m > 0) { if (utf8) tt_utf8_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); else tt_acp_to_utf16(d + i, (int)(e - i), (WCHAR *)&raw[0], m); }
-        ini_line l = make_line(raw, eol);
-        l.keep = true; l.bytes.assign(d + i, e - i); l.orig = raw;
-        f.lines.push_back(std::move(l));
-        i = e + eol.size();
-    }
-}
+static void parse(ini_file &f, const ws &text) { parse_lines(f, std::u16string_view(text)); }
+/* an 8-bit file (without a BOM the ANSI code page, as on Windows, or UTF-8 with a BOM) */
+static void parse_bytes(ini_file &f, const char *d, size_t n) { parse_lines(f, std::string_view(d, n)); }
 /* open the file for reading and writing, created if missing, and wait until no other handle has a range of it locked, also
  * one beyond its end (win26100 sweep152 misc.WritePrivateProfileStringW.another_handle.*): the caller holds no lock of
  * Titania. A file that was locked stays locked for others until fh closes it. false with the error set */
@@ -353,31 +342,38 @@ static void flush_ini_cache(const ws *file)
         if (it->second.use_count() == 1) ini_cache.erase(it);
     }
 }
+/* the encoding of a file and the bytes of its text: behind the byte order mark, without pure trailing NULs (WriteFile with
+ * sizeof(str)); NULs in the text are kept */
+static enc text_of(const std::string &data, std::string_view *text)
+{
+    std::string_view d = data;
+    if (d.size() >= 2 && (d.substr(0, 2) == "\xFF\xFE" || d.substr(0, 2) == "\xFE\xFF")) {
+        *text = d.substr(2, (d.size() - 2) & ~(size_t)1);
+        return d[0] == '\xFF' ? ENC_UTF16 : ENC_UTF16BE;
+    }
+    enc e = ENC_ANSI;
+    if (d.substr(0, 3) == "\xEF\xBB\xBF") { e = ENC_UTF8_BOM; d.remove_prefix(3); }
+    /* Migration: Titania wrote BOM-less files as UTF-8 before the ANSI code page followed the locale; a
+     * file that is entirely valid UTF-8 with non-ASCII text, under a single-byte ANSI code page, is such
+     * a file (genuine 1252/1251 text is practically never valid UTF-8) and stays UTF-8 when written back */
+    else if (tt_acp_table && tt_acp_table->maxchar == 1 && utf8_nonascii(data)) e = ENC_UTF8;
+    while (!d.empty() && !d.back()) d.remove_suffix(1);
+    *text = d;
+    return e;
+}
+static ws utf16_text(std::string_view text, bool big_endian)
+{
+    ws w(text.size() / 2, u'\0');
+    if (!w.empty()) memcpy(&w[0], text.data(), w.size() * 2);
+    if (big_endian) for (char16_t &c : w) c = __builtin_bswap16(c);
+    return w;
+}
 static void parse_file_data(ini_file &f, const std::string &data, const struct stat &st)
 {
-    ws text;
-    f.encoding = ENC_ANSI;
-    if (data.size() >= 2 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xFE) {
-        f.encoding = ENC_UTF16;
-        text.assign((data.size() - 2) / 2, u'\0');
-        if (!text.empty()) memcpy(&text[0], data.data() + 2, text.size() * 2);
-    } else if (data.size() >= 2 && (unsigned char)data[0] == 0xFE && (unsigned char)data[1] == 0xFF) {
-        f.encoding = ENC_UTF16BE;
-        text.assign((data.size() - 2) / 2, u'\0');
-        for (size_t i = 0; i < text.size(); i++) text[i] = (char16_t)((unsigned char)data[2 + 2 * i] << 8 | (unsigned char)data[3 + 2 * i]);
-    } else {
-        size_t off = 0;
-        if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) { f.encoding = ENC_UTF8_BOM; off = 3; }
-        /* Migration: Titania wrote BOM-less files as UTF-8 before the ANSI code page followed the locale; a
-         * file that is entirely valid UTF-8 with non-ASCII text, under a single-byte ANSI code page, is such
-         * a file (genuine 1252/1251 text is practically never valid UTF-8) and stays UTF-8 when written back */
-        if (!off && tt_acp_table && tt_acp_table->maxchar == 1 && utf8_nonascii(data)) f.encoding = ENC_UTF8;
-        /* by length: embedded NUL bytes are kept, but strip pure trailing NUL(s) at EOF (e.g. WriteFile sizeof(str)) */
-        size_t blen = data.size() - off;
-        while (blen > 0 && data[off + blen - 1] == '\0') blen--;
-        parse_bytes(f, data.data() + off, blen);
-    }
-    if (f.encoding == ENC_UTF16 || f.encoding == ENC_UTF16BE) parse(f, text);
+    std::string_view text;
+    f.encoding = text_of(data, &text);
+    if (f.encoding == ENC_UTF16 || f.encoding == ENC_UTF16BE) parse(f, utf16_text(text, f.encoding == ENC_UTF16BE));
+    else parse_bytes(f, text.data(), text.size());
     f.size = st.st_size; f.ctime = st.st_ctim; f.ino = st.st_ino;
     /* the change time (a program can set the write time back, SetFileTime) counts in clock ticks before Linux 6.13: a
      * file changed just now may change again without a new time, so it is read again next time */
@@ -386,35 +382,6 @@ static void parse_file_data(ini_file &f, const std::string &data, const struct s
     int64_t age_ms = ((int64_t)now.tv_sec - st.st_ctim.tv_sec) * 1000 + (now.tv_nsec - st.st_ctim.tv_nsec) / 1000000;
     f.exists = age_ms < -20 || age_ms > 20;
     ensure_index(f);
-}
-/* the text of f over the file, which holds old; on failure the error is set and the file holds old again */
-static bool save(HANDLE h, ini_file &f, const std::string &old)
-{
-    ws text;
-    for (auto &l : f.lines) { text += l.raw; text += l.eol; }
-    std::string out;
-    if (f.encoding == ENC_UTF16) { out = "\xFF\xFE"; out.append((const char *)text.data(), text.size() * 2); }
-    else if (f.encoding == ENC_UTF16BE) {
-        out = "\xFE\xFF";
-        for (char16_t c : text) { out += (char)(c >> 8); out += (char)(c & 0xFF); }
-    } else {
-        if (f.encoding == ENC_UTF8_BOM) out = "\xEF\xBB\xBF";
-        /* a BOM-less file in the ANSI code page, as on Windows */
-        bool utf8 = f.encoding == ENC_UTF8_BOM || f.encoding == ENC_UTF8;
-        auto put = [&out, utf8](const ws &w) {
-            int n = utf8 ? tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), nullptr, 0) : tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
-            size_t at = out.size();
-            out.resize(at + (n > 0 ? n : 0));
-            if (n > 0) { if (utf8) tt_utf16_to_utf8((const WCHAR *)w.data(), (int)w.size(), &out[at], n); else tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), &out[at], n); }
-        };
-        for (auto &l : f.lines) {
-            if (l.keep && l.raw == l.orig) out += l.bytes; else put(l.raw);
-            put(l.eol);
-        }
-    }
-    DWORD e = tt_save_over(h, old.data(), old.size(), out.data(), out.size());
-    if (e) tt_set_last_error(e);
-    return !e;
 }
 static void ensure_index(ini_file &f)
 {
@@ -447,12 +414,46 @@ static void section_range(const ini_file &f, const ws &sec, int *begin, int *end
     if (const ini_sec_index *si = find_section(f, sec)) { *begin = si->begin; *end = si->end; }
     else { *begin = *end = -1; }
 }
-/* insert lines at index at; the line before them gets a line end if it had none (a file whose last
- * line was not terminated) */
-static void insert_lines(ini_file &f, int at, const std::vector<ini_line> &add)
+/* where a section and a key are in the text of a file */
+struct ini_spot {
+    static constexpr size_t NONE = ~(size_t)0;
+    size_t head = NONE, end = 0;               /* the section, from its header to the next one */
+    size_t add = 0;                            /* behind its last key: a comment or blank line before the next section stays there */
+    size_t key = NONE, key_end = 0, next = 0;  /* the key's line, its end and the next line */
+};
+/* only the headers up to the section and its own keys are looked at closely */
+template <class C> static ini_spot find_spot(std::basic_string_view<C> d, bool utf8, const ws &sec, const ws *key)
 {
-    if (at > 0 && f.lines[at - 1].eol.empty()) f.lines[at - 1].eol = u"\r\n";
-    f.lines.insert(f.lines.begin() + at, add.begin(), add.end());
+    ini_spot s;
+    s.end = d.size();
+    auto is_key = [&](std::basic_string_view<C> n) {
+        for (size_t i = 0; i < n.size(); i++) {   /* ASCII is the same in every encoding here */
+            if ((std::make_unsigned_t<C>)n[i] >= 0x80) return ieq(decode(n, utf8), *key);
+            if (i == key->size() || tt_upcase16((WCHAR)n[i]) != tt_upcase16((*key)[i])) return false;
+        }
+        return n.size() == key->size();
+    };
+    each_line(d, [&](size_t i, size_t e, size_t next) {
+        auto t = trim_view(d.substr(i, e - i));
+        if (t.empty()) return false;
+        if (t[0] == '[') {
+            if (s.head != s.NONE) { s.end = i; return true; }
+            if (ieq(make_line(decode(t, utf8)).name, sec)) { s.head = i; s.add = next; }
+        } else if (s.head != s.NONE && t[0] != ';') {
+            s.add = next;
+            if (key && s.key == s.NONE && is_key(trim_view(t.substr(0, t.find(C('=')))))) { s.key = i; s.key_end = e; s.next = next; }
+        }
+        return false;
+    });
+    return s;
+}
+/* whole lines at a place where one starts; a last line without a line end gets one first */
+template <class C> static void insert_lines(std::basic_string<C> &d, size_t at, const ws &lines, bool utf8)
+{
+    std::basic_string<C> t;
+    if (at && at == d.size() && d.back() != '\n' && d.back() != '\r') t.assign({ C('\r'), C('\n') });
+    put(t, lines, utf8);
+    d.insert(at, t);
 }
 static ws unquote(const ws &v)
 {
@@ -518,9 +519,8 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     }
     return nf;
 }
-/* keeps the open file from other writers and reads it: its bytes in old, parsed in work. false (error set): not readable; it
- * is never taken for empty then */
-static bool load_write_work(ini_handle &fh, ini_file &work, std::string &old)
+/* keeps the open file from other writers and reads its bytes. false (error set): not readable; it is never taken for empty then */
+static bool lock_and_read(ini_handle &fh, std::string &old)
 {
     struct stat st;
     if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
@@ -529,10 +529,27 @@ static bool load_write_work(ini_handle &fh, ini_file &work, std::string &old)
     DWORD n = 0;
     if (!old.empty() && !k32<rf_t>("ReadFile")(fh.h, &old[0], (DWORD)old.size(), &n, nullptr)) return false;
     old.resize(n);
-    parse_file_data(work, old, st);
     return true;
 }
-/* edit (false: nothing to write) on the parsed file, which exists from here on, as on Windows, even if nothing changes */
+/* edit(text, utf8) on the text of a file that holds old, new content in out; false: nothing to write */
+template <class F> static bool edit_text(const std::string &old, std::string &out, F edit)
+{
+    std::string_view t;
+    enc e = text_of(old, &t);
+    out.assign(old, 0, (size_t)(t.data() - old.data()));   /* the byte order mark */
+    if (e == ENC_UTF16 || e == ENC_UTF16BE) {
+        ws w = utf16_text(t, e == ENC_UTF16BE);
+        if (!edit(w, false)) return false;
+        if (e == ENC_UTF16BE) for (char16_t &c : w) c = __builtin_bswap16(c);
+        out.append((const char *)w.data(), w.size() * 2);
+        return true;
+    }
+    std::string b(t);
+    if (!edit(b, e != ENC_ANSI)) return false;
+    out += b;
+    return true;
+}
+/* edit as in edit_text on the file, which exists from here on, as on Windows, even if nothing changes */
 template <class F> static BOOL edit_ini(const ws &file, F edit)
 {
     ws full = win_path(file);
@@ -544,11 +561,10 @@ template <class F> static BOOL edit_ini(const ws &file, F edit)
         auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
         static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
         tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
-        ini_file f;
-        std::string old;
-        bool ok = load_write_work(fh, f, old);
-        if (ok && edit(f)) {
-            ok = save(fh.h, f, old);
+        std::string old, out;
+        bool ok = lock_and_read(fh, old);
+        if (ok && edit_text(old, out, edit)) {
+            if (DWORD e = tt_save_over(fh.h, old.data(), old.size(), out.data(), out.size())) { tt_set_last_error(e); ok = false; }
             if (entry) {
                 tt::ScopedWrLock wr(ini_rwlock);
                 entry->snap.reset();
@@ -916,42 +932,31 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             }
         }
     }
-    return edit_ini(file, [&](ini_file &f) {
-        const ini_sec_index *si = find_section(f, *sec);
+    return edit_ini(file, [&](auto &d, bool utf8) {
+        using C = typename std::decay_t<decltype(d)>::value_type;
+        const std::basic_string_view<C> text = d;
+        const ini_spot s = find_spot(text, utf8, *sec, key);
         if (!key) {   /* delete the section */
-            if (!si) return false;
-            int b = si->begin, e = si->end;
-            f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
+            if (s.head == s.NONE) return false;
+            d.erase(s.head, s.end - s.head);
             return true;
         }
-        if (si) {
-            auto kit = si->first_key.find(upcase_ws(*key));
-            if (kit != si->first_key.end()) {
-                int i = kit->second;
-                ini_line &ln = f.lines[i];
-                if (!val) f.lines.erase(f.lines.begin() + i);
-                else {
-                    /* only the value changes: the key as written, the blanks around '=' and the line end stay */
-                    size_t eq = ln.raw.find(u'=');
-                    if (eq == ws::npos) ln.raw = ln.raw + u"=" + *val;
-                    else {
-                        size_t v = eq + 1;
-                        while (v < ln.raw.size() && (ln.raw[v] == u' ' || ln.raw[v] == u'\t')) v++;
-                        ln.raw = ln.raw.substr(0, v) + *val;
-                    }
-                    ln.value = *val;
-                    ln.has_eq = true;
-                }
-                return true;
-            }
-            if (!val) return false;
-            int at = si->last_key_end;   /* after the section's last key (a comment or blank line before the next section stays there) */
-            insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
+        if (s.key != s.NONE) {
+            if (!val) { d.erase(s.key, s.next - s.key); return true; }
+            /* only the value changes: the key as written, the blanks around '=' and the line end stay */
+            size_t eq = text.substr(0, s.key_end).find(C('='), s.key), at = eq == text.npos ? s.key_end : eq + 1;
+            while (at < s.key_end && (text[at] == ' ' || text[at] == '\t')) at++;
+            if (eq != text.npos && decode(text.substr(at, s.key_end - at), utf8) == *val) return true;   /* its bytes too: they may be no valid text */
+            std::basic_string<C> v;
+            put(v, eq == text.npos ? u"=" + *val : *val, utf8);
+            d.replace(at, s.key_end - at, v);
             return true;
         }
         if (!val) return false;
         /* a new section goes at the end, directly after the last line (Windows adds no blank line) */
-        insert_lines(f, (int)f.lines.size(), { ini_line{ u"[" + *sec + u"]", 1, *sec, {} }, ini_line{ *key + u"=" + *val, 2, *key, *val } });
+        const ws line = *key + u"=" + *val + u"\r\n";
+        if (s.head == s.NONE) insert_lines(d, d.size(), u"[" + *sec + u"]\r\n" + line, utf8);
+        else insert_lines(d, s.add, line, utf8);
         return true;
     });
 }
@@ -1014,20 +1019,15 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
             return TRUE;
         }
     }
-    return edit_ini(file, [&](ini_file &f) {
-        int b, e; section_range(f, sec, &b, &e);
-        if (b >= 0) f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-        if (!list) return b >= 0;
-        int at = b >= 0 ? b - 1 : (int)f.lines.size();   /* in place, or at the end without a blank line */
-        std::vector<ini_line> add{ ini_line{ u"[" + sec + u"]", 1, sec, {} } };
-        for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
-            ws t = trim(from_w(p));
-            size_t eq = t.find(u'=');
-            ini_line ln{ t, 2, trim(eq == ws::npos ? t : t.substr(0, eq)), eq == ws::npos ? ws() : trim(t.substr(eq + 1)) };
-            ln.has_eq = eq != ws::npos;
-            add.push_back(ln);
-        }
-        insert_lines(f, at, add);
+    return edit_ini(file, [&](auto &d, bool utf8) {
+        using C = typename std::decay_t<decltype(d)>::value_type;
+        const ini_spot s = find_spot(std::basic_string_view<C>(d), utf8, sec, nullptr);
+        const bool there = s.head != s.NONE;
+        if (there) d.erase(s.head, s.end - s.head);
+        if (!list) return there;
+        ws lines = u"[" + sec + u"]\r\n";
+        for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) lines += trim(from_w(p)) + u"\r\n";
+        insert_lines(d, there ? s.head : d.size(), lines, utf8);   /* in place, or at the end without a blank line */
         return true;
     });
 }
