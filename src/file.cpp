@@ -12,6 +12,7 @@
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "nt_internal.h"
@@ -1229,7 +1230,12 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
-    if (d == CREATE_NEW || ((d == CREATE_ALWAYS || d == OPEN_ALWAYS) && e != ERROR_ALREADY_EXISTS)) tt_file_created(h, sa);
+    if (d == CREATE_NEW || ((d == CREATE_ALWAYS || d == OPEN_ALWAYS) && e != ERROR_ALREADY_EXISTS))
+        if (DWORD se = tt_sd_file_created(h, sa)) {   /* no file without the protection it was to have */
+            if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) { o->u.file.delete_on_close = true; tt_handle_close_if(h, o.get()); }
+            set_file_win_err(se);
+            return INVALID_HANDLE_VALUE;
+        }
     tt_set_last_error(e);
     return h;
 }

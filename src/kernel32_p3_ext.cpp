@@ -227,7 +227,8 @@ static uint64_t tx_stage_nonce()
 static std::atomic<uint64_t> s_tx_stage_seq{1};
 static uint64_t tx_next_stage_seq() { return s_tx_stage_seq.fetch_add(1, std::memory_order_relaxed); }
 
-static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = nullptr)
+/* data false: an empty file with the descriptor and attributes only */
+static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = nullptr, bool data = true)
 {
     if (err_out) *err_out = 0;
     int in_fd = open(src, O_RDONLY | O_CLOEXEC);
@@ -242,9 +243,12 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
         return false;
     }
     char buf[16384];
-    bool ok = true;
-    int copy_err = 0;
-    for (;;) {
+    /* what the commit puts in the file's place is protected as it was (bug: it had lost its descriptor and attributes) */
+    int copy_err = tt_sd_file_copy(in_fd, out_fd);
+    bool ok = !copy_err;
+    ssize_t xl = ok ? fgetxattr(in_fd, "user.DOSATTRIB", buf, 32) : -1;
+    if (xl > 0) fsetxattr(out_fd, "user.DOSATTRIB", buf, (size_t)xl, 0);
+    while (ok && data) {
         ssize_t nr;
         do { nr = read(in_fd, buf, sizeof(buf)); } while (nr < 0 && errno == EINTR);
         if (nr == 0) break;
@@ -1079,7 +1083,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             }
         }
 
-        bool need_copy = (!was_deleted && exists && (disp == DISP_OPEN_EXISTING || disp == DISP_OPEN_ALWAYS));
+        bool need_copy = !was_deleted && exists, truncates = disp == DISP_CREATE_ALWAYS || disp == DISP_TRUNCATE_EXISTING;
         std::string stage_unix;
         std::u16string stage_win;
         HANDLE hf = INVALID_HANDLE_VALUE;
@@ -1088,12 +1092,12 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                 return pCF((const WCHAR *)wname.c_str(), access, share, sa, disp, flags, templ);
             if (need_copy) {
                 int cerr = 0;
-                if (!tx_copy_file_unix(target_unix.c_str(), stage_unix.c_str(), &cerr)) {
+                if (!tx_copy_file_unix(target_unix.c_str(), stage_unix.c_str(), &cerr, !truncates)) {
                     if (cerr == EEXIST) continue;
                     tt_set_last_error(ERROR_ACCESS_DENIED);
                     return INVALID_HANDLE_VALUE;
                 }
-                hf = pCF((const WCHAR *)stage_win.c_str(), access, share, sa, DISP_OPEN_EXISTING, flags, templ);
+                hf = pCF((const WCHAR *)stage_win.c_str(), access, share, sa, truncates ? disp : DISP_OPEN_EXISTING, flags, templ);
                 if (hf == INVALID_HANDLE_VALUE) {
                     DWORD err = tt_get_last_error();
                     (void)unlink(stage_unix.c_str());

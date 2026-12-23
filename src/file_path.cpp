@@ -5,6 +5,7 @@
 #include "nls.h"
 #include "util/dos_wild.h"
 #include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
@@ -514,8 +515,15 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
         if (made) *made = nst;
         tt_ci_cache_invalidate_dir(u);
-        tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
-        if (refused || sd_denies_dir_write(sa)) chmod(u, 0555);
+        /* the directory keeps what its descriptor says, or is not made. (refused: one that stood there a moment ago is gone) */
+        if (DWORD e = refused ? refused : tt_sd_path_created(-1, u, true, sa)) {
+            rmdir(u);
+            tt_ci_cache_invalidate_dir(u);
+            free(u);
+            tt_set_last_error(e);
+            return FALSE;
+        }
+        if (sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush(false);   /* (what is made in it before its watch is found later) */
     }
     free(u);
@@ -818,14 +826,20 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
+static bool keep_sd(HANDLE from, HANDLE to)
+{
+    tt::Ref f = tt::handle(from, TT_OBJ_FILE), t = tt::handle(to, TT_OBJ_FILE);
+    return f && t && !tt_sd_file_copy(f->u.file.fd, t->u.file.fd);
+}
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
+ * The replaced file's descriptor stays (bug: a protected document that a program saved this way was open to everybody).
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
  * replacement exclusively, so any other open of the replacement (or the same file named twice)
  * fails with ERROR_SHARING_VIOLATION. */
 static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
-    (void)flags; (void)x; (void)y;
+    (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
     if (DWORD e = tt_ads_resolve_unix(replaced, &ud, nullptr, nullptr)) { tt_set_last_error(e); return FALSE; }
@@ -840,6 +854,7 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if (!keep_sd(hd, hs) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
     else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }

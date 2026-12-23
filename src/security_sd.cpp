@@ -1032,8 +1032,9 @@ stored_t tt_sec::stored_sd(int fd, const char *upath)
     r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
     return r;
 }
-/* writes a file's descriptor in Wine's layout; 0 or the error (a file system that cannot keep it:
- * 0, nothing kept, an older stored descriptor dropped) */
+/* writes a file's descriptor in Wine's layout; 0 or the error (a file system without such attributes, or a file that is not
+ * the user's: 0, nothing kept, an older stored descriptor dropped). One with no room for it (ext4 about 4 KB, btrfs 16 KB):
+ * ERROR_DISK_FULL, the older one stays (bug: success, and the file had neither) */
 uint64_t tt_sec::sd_gen;   /* bumped by every descriptor this process stores (the directory DACL cache below) */
 DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
@@ -1060,7 +1061,8 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
     if (!r) return 0;
     int e = errno;
     switch (e) {
-    case ENOTSUP: case EPERM: case EACCES: case ENOSPC: case E2BIG: case ERANGE: case EROFS: case EDQUOT: {
+    case ENOSPC: case E2BIG: case ERANGE: case EDQUOT: return 112 /* ERROR_DISK_FULL */;
+    case ENOTSUP: case EPERM: case EACCES: case EROFS: {
         static int warned;
         if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
         if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
@@ -1068,6 +1070,14 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
     }
     }
     return tt_errno_to_win(e);
+}
+int tt_sd_file_copy(int from, int to)
+{
+    BYTE b[65536];
+    ssize_t n = fgetxattr(from, SD_XATTR, b, sizeof b);
+    if (n >= 0) return fsetxattr(to, SD_XATTR, b, (size_t)n, 0) && errno != ENOTSUP ? errno : 0;
+    if (errno != ENODATA) return errno == ENOTSUP ? 0 : errno;
+    return fremovexattr(to, SD_XATTR) && errno != ENODATA && errno != ENOTSUP ? errno : 0;
 }
 /* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
  * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a

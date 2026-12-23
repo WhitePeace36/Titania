@@ -667,28 +667,28 @@ static bool inherits_any(const eff_dacl &d, bool container)
     for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[1] & (container ? 0x03 : 0x01)) return true;
     return false;
 }
-static void file_created(int fd, const std::string &path, bool dir, const void *sa)
+static DWORD file_created(int fd, const std::string &path, bool dir, const void *sa)
 {
     sd_snap in;
-    if (path.empty() || !creation_sd(sa, in)) return;
+    if (path.empty() || !creation_sd(sa, in)) return 0;
     std::string up = parent_dir(path);
     bool pi = (in.ctrl & 0xC) == 0xC && inherits_any(up.empty() ? profile_root() : dir_dacl(up, 0), dir);
     set_parts sp;
-    if (!creation_parts(in, &file_mapping, pi, sp)) return;
-    write_sd(fd, fd >= 0 ? nullptr : path.c_str(), sp.v, sp.dyn);
+    if (!creation_parts(in, &file_mapping, pi, sp)) return 0;
+    return write_sd(fd, fd >= 0 ? nullptr : path.c_str(), sp.v, sp.dyn);
 }
 /* CreateFile made a new file: it keeps what the creator's descriptor says */
-void tt_file_created(HANDLE h, const void *sa)
+DWORD tt_sd_file_created(HANDLE h, const void *sa)
 {
-    if (!sa_sd(sa)) return;
+    if (!sa_sd(sa)) return 0;
     tt::Ref r = tt::handle(h, TT_OBJ_FILE);
-    if (!r || r->u.file.fd < 0 || r->u.file.pipe || r->u.file.sock) return;
+    if (!r || r->u.file.fd < 0 || r->u.file.pipe || r->u.file.sock) return 0;
     struct stat st;
-    if (!fstat(r->u.file.fd, &st) && S_ISFIFO(st.st_mode)) { tt_object_created(r.get(), sa); return; }
+    if (!fstat(r->u.file.fd, &st) && S_ISFIFO(st.st_mode)) { tt_object_created(r.get(), sa); return 0; }
     tt::Malloc<char> fp(tt_file_path_dup(r.get()));
-    file_created(r->u.file.fd, fd_path(r->u.file.fd, fp), r->u.file.is_dir, sa);
+    return file_created(r->u.file.fd, fd_path(r->u.file.fd, fp), r->u.file.is_dir, sa);
 }
-void tt_dir_created(const char *upath, const void *sa) { if (sa_sd(sa) && upath) file_created(-1, upath, true, sa); }
+DWORD tt_sd_path_created(int fd, const char *upath, bool dir, const void *sa) { return sa_sd(sa) ? file_created(fd, fd >= 0 ? fd_path(fd, upath) : upath, dir, sa) : 0; }
 /* a new kernel object's descriptor: the creator's parts, the token's defaults for the others; empty: all defaults */
 static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_ *map)
 {
@@ -1310,6 +1310,8 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
     case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
     case 233 /* ERROR_PIPE_NOT_CONNECTED */: return (NTSTATUS_S)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
+    case 112 /* ERROR_DISK_FULL */: return (NTSTATUS_S)0xC000007F;
+    case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS_S)0xC000009A;
     default: return (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
 }

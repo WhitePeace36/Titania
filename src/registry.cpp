@@ -29,6 +29,7 @@
 #include "util/filetime.h"
 #include "util/regf.h"
 #include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -5672,15 +5673,18 @@ LONG key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> &buf, const char *pa
     }
     return ser_ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
-LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
+LONG save_key(HANDLE h, const char16_t *file, const void *sa, DWORD format = TT_REGF_FMT_LATEST)
 {
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    if (DWORD e = tt_sa_check(sa)) return (LONG)e;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     std::vector<uint8_t> buf;
     if (LONG e = key_bytes(h, format, buf, path.c_str())) return e;
-    bool ok = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
-    return ok ? ERROR_SUCCESS : save_file_error(path, errno);
+    if (!tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true)) return save_file_error(path, errno);
+    DWORD e = tt_sd_path_created(-1, path.c_str(), false, sa);   /* the saved keys are as protected as the caller says */
+    if (e) unlink(path.c_str());
+    return (LONG)e;
 }
 
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
@@ -7225,13 +7229,13 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
-static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
-static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
+static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa); }
+static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags)
-{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
+{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags)
-{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
+{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }

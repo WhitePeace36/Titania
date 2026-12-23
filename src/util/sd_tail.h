@@ -16,6 +16,12 @@
  * is made: the status that creation then fails with, or 0 and `out` for tt_object_sd_set_raw (empty: the defaults) */
 NTSTATUS tt_sd_for_new(const void *sd, int obj_type, int custom_kind, std::vector<BYTE> *out);
 void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+/* A new file (its handle) or a new file or directory (its fd or -1, its path or NULL) gets what the SECURITY_ATTRIBUTES say.
+ * An error: it did not, and the caller takes the new file away. A file system without attributes keeps none, as FAT: 0. */
+DWORD tt_sd_file_created(HANDLE h, const void *sa);
+DWORD tt_sd_path_created(int fd, const char *upath, bool dir, const void *sa);
+/* `to` gets the descriptor that `from` has stored, or none: 0 or the errno */
+int tt_sd_file_copy(int from, int to);
 DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
 DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 

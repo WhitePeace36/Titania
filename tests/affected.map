@@ -9372,3 +9372,12 @@ src/ntdll_workerfactory.cpp    ^test_sd_ports_1440\b
 src/ntdll_sysadmin_syscalls.cpp ^test_sd_ports_1440\b
 src/dcomp.cpp                  ^test_sd_ports_1440\b
 tests/test_sd_ports_1440.c     ^test_sd_ports_1440\b
+src/util/sd_tail.h             ^test_sd_files_1440\b
+src/security_objects.cpp       ^test_sd_files_1440\b
+src/security_sd.cpp            ^test_sd_files_1440\b
+src/file.cpp                   ^test_sd_files_1440\b
+src/file_path.cpp              ^test_sd_files_1440\b
+src/misc.cpp                   ^test_sd_files_1440\b
+src/registry.cpp               ^test_sd_files_1440\b
+src/kernel32_p3_ext.cpp        ^test_sd_files_1440\b
+tests/test_sd_files_1440.c     ^test_sd_files_1440\b

@@ -20,6 +20,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/random.h"
+#include "util/sd_tail.h"
 #include "util/service_profile.h"
 #include <initializer_list>
 #include <algorithm>
@@ -42,7 +43,7 @@ extern "C" bool tt_shell_known_is_virtual(const GUID *id);
 /* Create a directory and missing parents without traversing or accepting symlinks/non-dirs.
  * Returns 0 on creation; -1 with *out_errno set (EEXIST iff final path is a real directory,
  * ENOTDIR if a regular file blocks creation, ELOOP if any component is a symlink). */
-static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir = nullptr)
+static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir = nullptr, const void *sa = nullptr)
 {
     if (final_nondir) *final_nondir = false;
     if (!path || path[0] != '/') { if (out_errno) *out_errno = EINVAL; return -1; }
@@ -82,11 +83,24 @@ static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir
         p = q;
     }
     if (comps.empty()) { close(cur); if (out_errno) *out_errno = EEXIST; return -1; }
+    /* one folder of the way: with the descriptor of `sa`, or not at all */
+    auto make = [&](const std::string &name) {
+        if (mkdirat(cur, name.c_str(), 0755)) return false;
+        if (!sa) return true;
+        int d;
+        do { d = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (d < 0 && errno == EINTR);
+        bool kept = d >= 0 && !tt_sd_path_created(d, nullptr, true, sa);
+        if (d >= 0) close(d);
+        if (kept) return true;
+        unlinkat(cur, name.c_str(), AT_REMOVEDIR);
+        errno = ENOSPC;
+        return false;
+    };
     for (size_t i = 0; i + 1 < comps.size(); i++) {
         int next;
         do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
         if (next < 0 && errno == ENOENT) {
-            if (mkdirat(cur, comps[i].c_str(), 0755) == 0 || errno == EEXIST) {
+            if (make(comps[i]) || errno == EEXIST) {
                 do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
             }
         }
@@ -95,7 +109,7 @@ static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir
         cur = next;
     }
     const std::string &last = comps.back();
-    if (mkdirat(cur, last.c_str(), 0755) == 0) { close(cur); return 0; }
+    if (make(last)) { close(cur); return 0; }
     int e = errno;
     if (e == EEXIST) {
         struct stat st = {};
@@ -551,22 +565,24 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
 }
 static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
 {
-    (void)h; (void)sa;
+    (void)h;
     if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
     bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
                       (p[0] == u'\\' && p[1] == u'\\'));
     if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
+    if (DWORD bad = tt_sa_check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
     int e = 0;
     bool final_file = false;
-    int r = mkdir_p_nofollow(u, &e, &final_file);
+    int r = mkdir_p_nofollow(u, &e, &final_file, sa);
     free(u);
     if (r == 0) return 0;
     if (e == EEXIST) return 183;          /* ERROR_ALREADY_EXISTS */
     if (final_file) return 80;            /* ERROR_FILE_EXISTS */
+    if (e == ENOSPC) return 112;          /* ERROR_DISK_FULL */
     return 3;                             /* ERROR_PATH_NOT_FOUND */
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
