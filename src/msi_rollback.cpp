@@ -80,10 +80,12 @@ static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view
     if (t.link) {
         SysWrite sys_;
         HKEY_ h = nullptr;
-        if (!api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr)) {
-            for (auto &v : t.values) api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size());
+        LONG e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr);
+        if (!e) {
+            for (auto &v : t.values) if (LONG r = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) e = r;
             close_key(h);
-        } else rb_log("link %s could not be restored", u8(key).c_str());
+        }
+        if (e) rb_log("link %s could not be restored", u8(key).c_str());
         return;
     }
     if (!reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(key).c_str());

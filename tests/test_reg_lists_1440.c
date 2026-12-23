@@ -13,6 +13,7 @@
  *   unread                 with a system.reg that cannot be read
  *   heldlock DIR           another program keeps the lock of HKLM for a while (files in DIR say when)
  *   unread-user            with a user.reg that cannot be read
+ *   oddlink                user.reg has a link, HKCU\Software\W1440\msi\odd, that cannot be made again
  *   envstorm DIR | envcheck   HKCU\Environment, read when a program is started from Linux (run_tests.sh) */
 #define COBJMACROS
 #define INITGUID
@@ -1115,6 +1116,23 @@ static void msi(void)
     MsiCloseHandle(h);
 }
 
+/* a link that cannot be brought back whole is told in the installer's log */
+static int odd_link(void)
+{
+    static const char PKG[] = "C:\\windows\\temp\\w1440.msi", LOG[] = "C:\\windows\\temp\\w1440.log";
+    char is[600] = ""; tree(CU, BASE L"\\msi\\odd", is); CHECK(!strcmp(is, "LINK"));
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL); build_package(PKG, ROLLBACK); CHECK(!MsiEnableLogA(INSTALLLOGMODE_VERBOSE, LOG, 0));
+    CHECK(MsiInstallProductA(PKG, NULL) == ERROR_INSTALL_FAILURE); MsiEnableLogA(0, NULL, 0);
+    HANDLE f = CreateFileA(LOG, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); DWORD n = 0; BOOL told = FALSE;
+    CHECK(ReadFile(f, out, sizeof out - 1, &n, NULL)); CloseHandle(f);
+    if (n > 1 && (BYTE)out[0] == 0xFF) { for (DWORD i = 0; i < n / 2; i++) out[i] = (char)((WCHAR *)out)[i]; n /= 2; }
+    out[n] = 0;
+    for (char *l = strtok(out, "\r\n"); l; l = strtok(NULL, "\r\n")) told |= strstr(l, "W1440\\msi\\odd") && strstr(l, "could not be restored");
+    CHECK(told);
+    if (!fails) puts("ODD LINK OK");
+    return fails != 0;
+}
+
 /* ---- crypt32 */
 #define CERTS L"Software\\Microsoft\\SystemCertificates"
 static int stores;
@@ -1576,6 +1594,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "unread")) return unread();
     if (argc > 2 && !strcmp(argv[1], "heldlock")) return held_lock(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "unread-user")) return unread_user();
+    if (argc > 1 && !strcmp(argv[1], "oddlink")) return odd_link();
     if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "envcheck")) return env_check();
     if (argc > 2 && !strcmp(argv[1], "envstorm")) return env_storm(argv[2]);
