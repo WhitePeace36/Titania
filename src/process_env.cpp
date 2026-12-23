@@ -876,6 +876,15 @@ static pthread_mutex_t cwd_publish_lock = PTHREAD_MUTEX_INITIALIZER;   /* the wh
 static WCHAR *cwd_peb_buf;
 static size_t cwd_peb_chars;
 static tt_object *cwd_peb_obj;   /* guards stale CurrentDirectoryHandle against handle-slot ABA */
+/* whether the parameters name the directory w (n characters, `slash`: plus a backslash) in our buffer; false when unreadable */
+static bool cwd_peb_names(RTL_USER_PROCESS_PARAMETERS *pp, const WCHAR *buf, const WCHAR *w, size_t n, bool slash)
+{
+    void *b = NULL; uint16_t len = 0, c = 0;
+    if (!tt_peek_ptr(&pp->CurrentDirectoryPath.Buffer, &b) || b != buf || !tt_peek_u16(&pp->CurrentDirectoryPath.Length, &len) ||
+        len != (n + slash) * sizeof(WCHAR)) return false;
+    for (size_t i = 0; i < n; i++) if (!tt_peek_u16(buf + i, &c) || c != w[i]) return false;
+    return true;
+}
 static void cwd_publish_impl(bool force_reopen)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
@@ -911,8 +920,7 @@ static void cwd_publish_impl(bool force_reopen)
         if (!w || !buf) {}
         else if (n + slash >= cwd_peb_chars)   /* no memory for it: the PEB keeps naming the previous directory */
             TT_TRACE("current directory of %zu characters: no PEB buffer for it\n", n);
-        else if (force_reopen || pp->CurrentDirectoryPath.Buffer != buf || pp->CurrentDirectoryPath.Length != (n + slash) * sizeof(WCHAR) ||
-                 memcmp(buf, w, n * sizeof(WCHAR))) {
+        else if (force_reopen || !cwd_peb_names(pp, buf, w, n, slash)) {
             typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
             create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
             DWORD keep = tt_get_last_error();
@@ -922,21 +930,22 @@ static void cwd_publish_impl(bool force_reopen)
             if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
             tt::Ref hobj = h ? tt::handle(h, TT_OBJ_FILE) : tt::Ref();
             if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
-            memcpy(buf, w, n * sizeof(WCHAR));
-            if (slash) buf[n++] = '\\';
-            buf[n] = 0;
-            pp->CurrentDirectoryPath.Buffer = buf;
-            pp->CurrentDirectoryPath.MaximumLength = (USHORT)(cwd_peb_chars * sizeof(WCHAR) > 0xFFFE ? 0xFFFE : cwd_peb_chars * sizeof(WCHAR));
-            pp->CurrentDirectoryPath.Length = (USHORT)(n * sizeof(WCHAR));
-            {
+            std::u16string name((const char16_t *)w, n);
+            if (slash) name += u'\\';
+            size_t max = std::min<size_t>(cwd_peb_chars * sizeof(WCHAR), 0xFFFE);
+            void *old = NULL;
+            /* The parameters and the buffer are the program's: a write they refuse leaves the PEB as it is, no fault under
+             * the lock (bug: that ended the process). Buffer before the lengths (one store), for readers without the lock. */
+            if (tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
+                tt_poke((uint32_t *)&pp->CurrentDirectoryPath.Length, (uint32_t)(max << 16 | name.size() * sizeof(WCHAR))) &&
+                tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, h)) {
+                stale = old;
+                stale_obj = cwd_peb_obj;
+                cwd_peb_obj = hobj ? hobj.get() : NULL;
+                if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
                 tt::ScopedWrLock wl(cwd_lock);
-                cwd_published_w.assign((const char16_t *)buf, n);
-            }
-            stale = pp->CurrentDirectoryHandle;
-            stale_obj = cwd_peb_obj;
-            pp->CurrentDirectoryHandle = h;
-            cwd_peb_obj = hobj ? hobj.get() : NULL;
-            if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
+                cwd_published_w = std::move(name);
+            } else stale = h;   /* nobody took it */
 #if !TT_64
             tt_process::peb64_params_sync_cwd();
 #endif

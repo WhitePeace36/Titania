@@ -1,9 +1,10 @@
-/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|crlf|mailslot|wnf|addr DIR];
+/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|crlf|cwd|mailslot|wnf|addr DIR];
  * without a name: all parts that need neither a compositor (title) nor tests/addr_first_change.sh (addr).
  *  title    a window title of more than 4 KB in UTF-8 does not end the process; GetWindowText returns all of it
  *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it
  *  images   LR_SHARED images: one handle per name and size, and never the image of a module that was unloaded
  *  crlf     HitTestPoint at or past the end of a line that ends in CR LF gives the CR
+ *  cwd      SetCurrentDirectory with process parameters that cannot be written or read does not end the process
  *  wnf      the session's foreground table is taken over from an earlier session without its foreground process (test hook)
  *  mailslot a cancelled mailslot read is complete when CancelIoEx returns, also for the thread that found nothing
  *  addr     NotifyAddrChange reports a change that comes right after it returned
@@ -240,6 +241,38 @@ static void part_crlf(void)
     IDWriteFactory_Release(f);
 }
 
+/* ---- cwd */
+static void part_cwd(void)
+{
+    /* What SetCurrentDirectory returns here on Windows is not recorded: only that the process goes on is checked */
+    static const DWORD prot[] = { PAGE_READONLY, PAGE_NOACCESS };
+    BYTE **slot = (BYTE **)((BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock + (sizeof(void *) == 8 ? 0x20 : 0x10)), *real = *slot;
+    WCHAR d[2][MAX_PATH], old[MAX_PATH], now[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, old);
+    for (int i = 0; i < 2; i++) { wcscpy(d[i], in_tmp(i ? L"cwd1" : L"cwd0")); CreateDirectoryW(d[i], NULL); }
+    for (int i = 0; i < 2; i++) {
+        DWORD o;
+        BYTE *copy = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        memcpy(copy, real, *(ULONG *)(real + 4) < 8192 ? *(ULONG *)(real + 4) : 8192);
+        VirtualProtect(copy, 8192, prot[i], &o);
+        *slot = copy;
+        SetCurrentDirectoryW(d[0]);
+        SetCurrentDirectoryW(d[1]);
+        *slot = real;
+        VirtualFree(copy, 0, MEM_RELEASE);
+        /* with the parameters back everything works as before, no lock stayed taken */
+        CHECK(SetCurrentDirectoryW(d[i]) && GetCurrentDirectoryW(MAX_PATH, now) && !lstrcmpiW(now, d[i]), "%ls, not %ls (%lu)", now, d[i], GetLastError());
+        UNICODE_STRING *u = (UNICODE_STRING *)(real + (sizeof(void *) == 8 ? 0x38 : 0x24));
+        int n = (int)wcslen(d[i]);
+        CHECK(u->Length == (n + 1) * 2 && !_wcsnicmp(u->Buffer, d[i], n) && u->Buffer[n] == '\\' && !u->Buffer[n + 1] && u->MaximumLength > u->Length,
+              "the PEB names %.*ls", u->Length / 2, u->Buffer);
+        HANDLE dir = *(HANDLE *)(u + 1); BY_HANDLE_FILE_INFORMATION fi;
+        CHECK(GetFileInformationByHandle(dir, &fi) && (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY), "directory handle %p: %lu", dir, GetLastError());
+    }
+    SetCurrentDirectoryW(old);
+    for (int i = 0; i < 2; i++) CHECK(RemoveDirectoryW(d[i]), "%ls is still open: %lu", d[i], GetLastError());
+}
+
 /* ---- mailslot */
 typedef NTSTATUS (NTAPI *create_mailslot_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG, ULONG, LARGE_INTEGER *);
 enum { BULK = 1500, ROUNDS = 100, ONE = 4 };
@@ -348,7 +381,7 @@ int main(void)
 {
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const struct { const WCHAR *name; void (*fn)(void); } parts[] = {
-        { L"sec", part_sec }, { L"images", part_images }, { L"crlf", part_crlf }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
+        { L"sec", part_sec }, { L"images", part_images }, { L"crlf", part_crlf }, { L"cwd", part_cwd }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
     };
     const WCHAR *only = argc > 1 ? argv[1] : NULL;
     WCHAR base[MAX_PATH]; int ran = 0;
