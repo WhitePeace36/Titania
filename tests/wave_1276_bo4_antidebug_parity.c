@@ -46,9 +46,10 @@ static void verify_debug_regs_zero(const CONTEXT *c, const char *tag)
           (unsigned long long)c->Dr0, (unsigned long long)c->Dr1, (unsigned long long)c->Dr2,
           (unsigned long long)c->Dr3, (unsigned long long)c->Dr6, (unsigned long long)c->Dr7);
 #ifdef _WIN64
-    CHECK(c->DebugControl == 0 && c->LastBranchToRip == 0 && c->LastBranchFromRip == 0 &&
+    /* DebugControl is left as the caller had it (0xCC here; own-tests run5 on Windows 11 26100) */
+    CHECK(c->DebugControl == 0xCCCCCCCCCCCCCCCCull && c->LastBranchToRip == 0 && c->LastBranchFromRip == 0 &&
           c->LastExceptionToRip == 0 && c->LastExceptionFromRip == 0,
-          "%s: DebugControl/LBR not zero (dc=%llx lbt=%llx lbf=%llx let=%llx lef=%llx)", tag,
+          "%s: DebugControl changed or LBR not zero (dc=%llx lbt=%llx lbf=%llx let=%llx lef=%llx)", tag,
           (unsigned long long)c->DebugControl,
           (unsigned long long)c->LastBranchToRip, (unsigned long long)c->LastBranchFromRip,
           (unsigned long long)c->LastExceptionToRip, (unsigned long long)c->LastExceptionFromRip);
@@ -243,8 +244,9 @@ static void test_qsi_cls11_and_cls5(fn_NtQuerySystemInformation pQsi)
             ULONG_PTR pid = (ULONG_PTR)sp->UniqueProcessId;
             if (pid == 0) {
                 saw_idle = 1;
-                CHECK(sp->HandleCount == 0 && sp->WorkingSetPrivateSize == 0,
-                      "Idle PID 0 expected 0 handles/ws, got hc=%lu ws=%lld",
+                /* own-tests run5 on Windows 11 26100: hc=0 ws=8192 */
+                CHECK(sp->HandleCount == 0 && sp->WorkingSetPrivateSize == 8192,
+                      "Idle PID 0 expected 0 handles, ws 8192, got hc=%lu ws=%lld",
                       (unsigned long)sp->HandleCount, (long long)sp->WorkingSetPrivateSize);
             } else if (pid == 4) {
                 saw_sys = 1;

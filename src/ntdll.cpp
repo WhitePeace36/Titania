@@ -36,6 +36,7 @@
 #include "thread_times.h"
 #include "nt_internal.h"
 #include "util/dos_wild.h"
+#include "seh_diag.h"
 #include "util/sa_copy.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -3570,7 +3571,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
             if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
-            else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats (Idle PID 0 stays 0) */
+            else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats */
                 constexpr SIZE_T sys_ws = 4096u * 64u, sys_priv = 4096u * 32u;
                 spi.WorkingSetPrivateSize = (LONGLONG)sys_priv;
                 spi.VmCounters[0] = sys_ws * 4u; /* PeakVirtualSize */
@@ -3580,7 +3581,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 spi.VmCounters[9] = sys_priv;    /* PagefileUsage */
                 spi.VmCounters[10] = sys_priv;   /* PeakPagefileUsage */
                 spi.VmCounters[11] = sys_priv;   /* PrivatePageCount */
-            }
+            } else spi.WorkingSetPrivateSize = 8192;   /* Idle (recorded) */
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -3666,7 +3667,7 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
     if (!tt_debug) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 103);
+    bool log_ok_detail = tt_debug >= 2 && st == 0 && buf && (cls == 5 || cls == 11 || cls == 35 || cls == 64 || cls == 77 || cls == 103);
     bool log_fail = st < 0 && !(st == ST_INFO_LENGTH_MISMATCH && ret);
     if (log_fail) {
         char d[32];
@@ -3718,6 +3719,14 @@ static __attribute__((noinline, cold)) void trace_query_sysinfo(NTSTATUS_ st, co
             if (cnt > 0) { read_mod(0, first, sizeof first); read_mod(cnt - 1, last, sizeof last); }
             TT_TRACE("NtQuerySystemInformation(cls=11, len=%u) -> 0 count=%u first=\"%s\" last=\"%s\" from %s\n",
                      (unsigned)len, (unsigned)cnt, first, last, c);
+            return;
+        }
+        if (cls == 64 || cls == 77) {
+            ULONG_PTR cnt = 0;   /* 64: NumberOfHandles; 77: the entries, by their NextOffset */
+            if (cls == 64) { if (len >= sizeof cnt && !tt_probe_read_val((const ULONG_PTR *)buf, &cnt, &pst)) cnt = 0; }
+            else for (uint16_t next = 0; ; cnt++, buf = (const uint8_t *)buf + next, len -= next)
+                if (len < 2 || !tt_probe_read_val((const uint16_t *)buf, &next, &pst) || !next || next > len) break;
+            TT_TRACE("NtQuerySystemInformation(cls=%d) -> 0 count=%u from %s\n", cls, (unsigned)cnt, c);
             return;
         }
         if (cls == 5) {
@@ -9679,7 +9688,7 @@ static WINAPI NTSTATUS_ tt_RtlWow64GetProcessMachines(HANDLE process, USHORT *cu
 }
 
 static __attribute__((noinline, cold)) void trace_raise_hard_error(NTSTATUS_ status, ULONG nparams, ULONG str_mask,
-                                                             const std::u16string strs[5], ULONG option, ULONG resp,
+                                                             const std::u16string strs[5], const UNICODE_STRING us[5], ULONG option, ULONG resp,
                                                              NTSTATUS_ st, const void *ra)
 {
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -9690,7 +9699,7 @@ static __attribute__((noinline, cold)) void trace_raise_hard_error(NTSTATUS_ sta
         if (str_mask & (1u << i)) {
             std::string u = utf8(strs[i]);
             if (u.size() > 120) u.resize(120);
-            extra += " s" + std::to_string(i) + "=\"" + u + "\"";
+            extra += " s" + std::to_string(i) + "=\"" + u + "\" (Length " + std::to_string(us[i].Length) + ", MaximumLength " + std::to_string(us[i].MaximumLength) + ")";
         }
     }
     TT_TRACE("NtRaiseHardError(status=%#x, nparams=%u, mask=%#x, opt=%u, resp=%u%s) -> %#x from %s\n",
@@ -9702,9 +9711,10 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
 {
     const void *ra = __builtin_return_address(0);
     std::u16string strs[5];
+    UNICODE_STRING us[5] = {};
     auto finish = [&](NTSTATUS_ st, ULONG resp) -> NTSTATUS_ {
         if (__builtin_expect(tt_debug, 0))
-            trace_raise_hard_error(status, nparams, str_mask, strs, option, resp, st, ra);
+            trace_raise_hard_error(status, nparams, str_mask, strs, us, option, resp, st, ra);
         return st;
     };
     NTSTATUS pst = 0;
@@ -9712,8 +9722,10 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         return finish((NTSTATUS_)pst, 0);
     bool svc_notif = (((ULONG)status & ~0x10000000u) == 0x40000018u);   /* STATUS_SERVICE_NOTIFICATION */
     ULONG max_p = svc_notif ? 5u : 4u;
-    if (option > 8u || nparams > max_p)
-        return finish(ST_INVALID_PARAMETER, 0);
+    /* (which parameter: recorded for STATUS_SERVICE_NOTIFICATION only) */
+    if (option > 8u) return finish(svc_notif ? (NTSTATUS_)0xC00000F2 /* STATUS_INVALID_PARAMETER_4 */ : ST_INVALID_PARAMETER, 0);
+    if (nparams > max_p || (svc_notif && nparams && !params))
+        return finish(svc_notif ? (NTSTATUS_)0xC00000F0 /* STATUS_INVALID_PARAMETER_2 */ : ST_INVALID_PARAMETER, 0);
     ULONG_PTR local_params[5] = {};
     if (nparams) {
         if (!tt_probe_read_range(params, (size_t)nparams * sizeof(ULONG_PTR), &pst))
@@ -9723,17 +9735,14 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
     for (ULONG i = 0; i < nparams; i++) {
         if (!(str_mask & (1u << i))) continue;
         const void *up = (const void *)local_params[i];
-        UNICODE_STRING us;
-        if (!tt_probe_read_val((const UNICODE_STRING *)up, &us, &pst))
+        if (!tt_probe_read_aligned(up, sizeof us[i], TT_64 ? 8 : 1, &pst))
             return finish((NTSTATUS_)pst, 0);
-        if ((us.Length & 1u) || us.Length > us.MaximumLength)
-            return finish(ST_INVALID_PARAMETER, 0);
-        if (us.Length) {
-            if (!tt_probe_read_range(us.Buffer, us.Length, &pst))
-                return finish((NTSTATUS_)pst, 0);
-            strs[i].resize(us.Length / 2);
-            memcpy(&strs[i][0], us.Buffer, us.Length);
-        }
+        memcpy(&us[i], up, sizeof us[i]);
+        /* Windows 26100: MaximumLength is not looked at, the last byte of an odd Length is left out, and a text that cannot be read is
+         * an empty one (bug: STATUS_INVALID_PARAMETER and no box) */
+        const size_t n = us[i].Length & ~(size_t)1;
+        strs[i].resize(n / 2);
+        if (n && !(tt_probe_read_range(us[i].Buffer, n, &pst) && tt_seh_safe_read((uintptr_t)us[i].Buffer, &strs[i][0], n))) strs[i].clear();
     }
     if (option == 6u /* OptionShutdownSystem */) {
         extern bool tt_privilege_enabled(DWORD luid);
@@ -9743,10 +9752,17 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
     /* Windows _HARDERROR_RESPONSE enum: ReturnToCaller=0, NotHandled=1, Abort=2, Cancel=3, Ignore=4,
      * No=5, Ok=6, Retry=7, Yes=8, TryAgain=9, Continue=10 */
     ULONG resp = (option == 7u /* OptionOkNoWait */) ? 6u /* ResponseOk */ : 1u /* ResponseNotHandled */;
-    if (svc_notif && nparams >= 3 && (str_mask & 3u) == 3u) {
-        FN(mb, "user32", MessageBoxW, int (WINAPI *MessageBoxW_t)(HWND, LPCWSTR, LPCWSTR, UINT));
-        int btn = mb ? mb(NULL, (LPCWSTR)strs[0].c_str(), (LPCWSTR)strs[1].c_str(), (UINT)local_params[2]) : 0;
+    extern UINT tt_error_mode_get(void);
+    if (option == 7u) {   /* no box, no waiting */
+    } else if (!((ULONG)status & 0x10000000u /* HARDERROR_OVERRIDE_ERRORMODE */) && (tt_error_mode_get() & 1u /* SEM_FAILCRITICALERRORS */)) {
+        resp = 0u;   /* ResponseReturnToCaller */
+    } else if (svc_notif && (nparams == 3 || nparams == 4) && (str_mask & 3u) == 3u && !(str_mask >> nparams)) {
+        /* parameters: text, caption, type, time in ms after which the box closes by itself (without it: never) */
+        FN(mb, "user32", MessageBoxTimeoutW, int (WINAPI *MessageBoxTimeoutW_t)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD));
+        int btn = mb ? mb(NULL, (LPCWSTR)strs[0].c_str(), strs[1].empty() ? NULL /* "Error" */ : (LPCWSTR)strs[1].c_str(), (UINT)local_params[2],
+                          0, nparams == 4 ? (DWORD)local_params[3] : 0) : 0;
         switch (btn) {
+        case 32000:   /* IDTIMEOUT: ResponseOk too, whatever the buttons are */
         case 1: resp = 6u; break;   /* IDOK -> ResponseOk */
         case 2: resp = 3u; break;   /* IDCANCEL -> ResponseCancel */
         case 3: resp = 2u; break;   /* IDABORT -> ResponseAbort */

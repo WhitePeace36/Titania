@@ -3175,10 +3175,11 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
 
 static void capture_debug_context(CONTEXT *ctx)
 {
+    ctx->DebugControl = 0;
     if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
     else {
         ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0;
-        ctx->DebugControl = ctx->LastBranchToRip = ctx->LastBranchFromRip =
+        ctx->LastBranchToRip = ctx->LastBranchFromRip =
             ctx->LastExceptionToRip = ctx->LastExceptionFromRip = 0;
     }
     ctx->ContextFlags |= CONTEXT_AMD64 | 0x10u /* CONTEXT_DEBUG_REGISTERS */;

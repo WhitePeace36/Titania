@@ -6783,7 +6783,8 @@ static void test_context_and_ordinals_364(void)
         CONTEXT got;
         memset(&got, 0, sizeof got);
         got.ContextFlags = ARCH | 0x10u;
-        CHECK(GetThreadContext(GetCurrentThread(), &got) && got.Dr0 == (ULONG_PTR)&dr_target && got.Dr7 == 0x1);
+        CHECK(GetThreadContext(GetCurrentThread(), &got) && got.Dr0 == (ULONG_PTR)&dr_target &&
+              got.Dr7 == (sizeof(void *) == 8 ? 0x401 : 0x1));   /* x64: bit 10, inferred, as debugapi.c test_hw_breakpoints */
         memset(&dr, 0, sizeof dr);
         dr.ContextFlags = ARCH | 0x10u;
         if (self_real) {

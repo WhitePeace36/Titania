@@ -1029,6 +1029,9 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
             DWORD sf = f & ~(DWORD)0x40;
             tt_context_copy(d, c, sf);
             d->ContextFlags = all | sf;
+            /* the thread's own at once: most events (the first breakpoint, a DLL, a string) drop their copy (bug: a debugger's hardware
+             * breakpoints were gone with it) */
+            if (sf & 0x10u) tt_dr_set(t, c);
             if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
     }
@@ -2775,17 +2778,46 @@ static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. 
     (void)t;
     return false;
 }
+/* What Windows keeps of the debug registers of a SetThreadContext: no address above the program's, no reserved Dr7 bits (10..15
+ * incl. GD=0x2000). User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. x64, recorded on
+ * 26100: Dr6 is not taken over, and with nothing armed all of them are 0 once the thread has run (before that: inferred, only that
+ * they do not stay is recorded). (x86, the WOW64 context: the addresses stay.) */
+static void dr_sanitize(uint64_t dr[4], uint32_t *dr6, uint32_t *dr7)
+{
+    const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
+    *dr7 &= ~0xFC00u;
+    const bool armed = *dr7 & 0x55u;
+    *dr6 &= TT_64 || !armed ? 0 : 0xF00Fu;
+    if (!armed) *dr7 = 0;
+    for (int i = 0; i < 4; i++) if (dr[i] > max_user || (TT_64 && !armed)) dr[i] = 0;
+}
+#ifdef __x86_64__
+void tt_dr_sanitize(CONTEXT *c)
+{
+    uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
+    uint32_t dr6 = (uint32_t)c->Dr6, dr7 = (uint32_t)c->Dr7;
+    dr_sanitize(dr, &dr6, &dr7);
+    c->Dr0 = dr[0]; c->Dr1 = dr[1]; c->Dr2 = dr[2]; c->Dr3 = dr[3]; c->Dr6 = dr6; c->Dr7 = dr7;
+}
+#endif
+/* Bit 10 of the CPU's Dr7 is always set. Windows' x64 GetThreadContext shows it once the thread has run with the value; before that
+ * it says what was set (recorded for another process' 32-bit thread, for the own thread inferred). It is kept in tt_thread::dr7. */
+static constexpr uint32_t DR7_RAN = 0x400;
+void tt_dr_ran(tt_thread *t)   /* t goes on */
+{
+    if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & 0x55u) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
+}
+/* after tt_dr_get, for a 64-bit program's GetThreadContext. (Not recorded: the context of an exception) */
+void tt_dr_show_ran(const tt_thread *t, CONTEXT *c)
+{
+    if ((c->ContextFlags & 0x10u) && (c->Dr7 & 0x55u)) c->Dr7 |= __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & DR7_RAN;
+}
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
-    uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
     uint64_t dr[4] = { c->Dr0, c->Dr1, c->Dr2, c->Dr3 };
-    for (int i = 0; i < 4; i++) if (dr[i] > max_user) dr[i] = 0;
-    /* Win11 KxSanitizeContext: strip reserved DR7 bits (10..15 incl. GD=0x2000) and non-writable DR6 bits.
-     * User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. */
-    uint32_t dr7 = (uint32_t)c->Dr7 & ~0xFC00u;
-    uint32_t dr6 = (uint32_t)c->Dr6 & 0xF00Fu;
-    if (!(dr7 & 0x55u)) { dr7 = 0; dr6 = 0; }
+    uint32_t dr6 = (uint32_t)c->Dr6, dr7 = (uint32_t)c->Dr7;
+    dr_sanitize(dr, &dr6, &dr7);
     tt::ScopedLock l(dr_lock);
     for (int i = 0; i < 4; i++) {
         bool on = (dr7 >> (2 * i)) & 1;
@@ -2815,6 +2847,7 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
     for (int i = 0; i < 4; i++) __atomic_store_n(&t->dr[i], dr[i], __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, dr6, __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr7, dr7, __ATOMIC_RELEASE);
+    if (!t->suspended && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) tt_dr_ran(t);   /* (else when it goes on) */
 }
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {
@@ -2825,12 +2858,11 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
     c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
     if (dr7 & 0x55u) {
         c->Dr6 = __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
-        c->Dr7 = dr7;
+        c->Dr7 = dr7 & ~DR7_RAN;
     } else {
         c->Dr6 = 0; c->Dr7 = 0;
     }
-#ifdef __x86_64__
-    c->DebugControl = 0;
+#ifdef __x86_64__   /* (DebugControl stays the caller's: recorded) */
     c->LastBranchToRip = 0;
     c->LastBranchFromRip = 0;
     c->LastExceptionToRip = 0;
@@ -2882,7 +2914,7 @@ void tt_dr_restore(const CONTEXT *c)
     tt_thread *t = tt_current();
     uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
     uint32_t want6 = (dr7 & 0x55u) ? ((uint32_t)c->Dr6 & 0xF00Fu) : 0u;
-    if (c->Dr7 == dr7 &&
+    if ((c->Dr7 & ~(decltype(c->Dr7))DR7_RAN) == (dr7 & ~DR7_RAN) &&
         c->Dr0 == __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED) &&
         c->Dr1 == __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED) &&
         c->Dr2 == __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED) &&

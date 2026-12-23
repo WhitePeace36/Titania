@@ -18,6 +18,8 @@
  * count drops to zero. Suspension is synchronous: SuspendThread returns once the thread stopped. */
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
+extern void tt_dr_ran(tt_thread *t);   /* debugapi.cpp */
+extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);
 #ifdef __x86_64__
 extern "C" void tt_ucontext_force_cs64(void *ucv);
 #endif
@@ -1900,6 +1902,7 @@ bool tt_process::thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from
  * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
 void tt_process::susp_release(tt_thread *t)
 {
+    if (t->dr7 && !t->suspended) tt_dr_ran(t);
     t->susp_slow = false;   /* (the next suspension waits for its stop again) */
     __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
@@ -1922,6 +1925,7 @@ DWORD tt_process::resume_thread(tt_thread *t)
         if (t->suspended) {
             tt_suspended_peb_restore();
             t->suspended = 0;
+            if (t->dr7) tt_dr_ran(t);
             uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             tt_futex_wake(&t->resume_futex, 1);
@@ -2482,7 +2486,13 @@ DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         }
     }
     DWORD err = thread_context_regs(t, c, set, ymm);
-    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
+    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
+        if (set) tt_dr_set(t, c);
+        else if (TT_64 || !t->suspended) {   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
+            tt_dr_get(t, c);
+            if (TT_64) tt_dr_show_ran(t, c);
+        }
+    }
     return err;
 }
 /* a Get's YMM upper halves from the thread's (state 1), a Set's into them (pending: applied where it goes on) */
@@ -2739,7 +2749,10 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
         c->ContextFlags = apply_exception_request_flags(f, 0x10000000u /* CONTEXT_SERVICE_ACTIVE */);
-        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
+            tt_dr_get(t, c);
+            if (TT_64) tt_dr_show_ran(t, c);
+        }
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
             if (self) memcpy(ymm->h, self->ymmh, 256);
             else tt_ymmh_save(ymm->h);

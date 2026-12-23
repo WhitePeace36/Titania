@@ -1733,7 +1733,7 @@ static int seh_context_parity_364(void)
         memset(&got, 0, sizeof got);
         got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (!GetThreadContext(GetCurrentThread(), &got) ||
-            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x5) {
+            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x405 /* bit 10, inferred: as debugapi.c test_hw_breakpoints */) {
             printf("H5(d) continue FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
             ok = 0;
@@ -1755,7 +1755,7 @@ static int seh_context_parity_364(void)
         memset(&got, 0, sizeof got);
         got.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (!GetThreadContext(GetCurrentThread(), &got) ||
-            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x5) {
+            got.Dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || got.Dr1 != (DWORD64)(ULONG_PTR)&h5_var2 || got.Dr7 != 0x405 /* bit 10, inferred: as debugapi.c test_hw_breakpoints */) {
             printf("H6(a) DR mask FAIL: dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    (unsigned long long)got.Dr0, (unsigned long long)got.Dr1, (unsigned long long)got.Dr7);
             ok = 0;
