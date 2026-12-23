@@ -902,6 +902,26 @@ static void cycle_rows(void)
         RegDeleteTreeW(LM, DEL);
     }
 }
+/* one value that grows and shrinks all the time: its size and its data are of the same moment */
+static DWORD WINAPI resizer(void *stop)
+{
+    static BYTE b[5000]; HKEY k = make(CU, WALK L"\\P");
+    for (int i = 0; !*(volatile LONG *)stop; i++) RegSetValueExW(k, L"grows", 0, REG_BINARY, b, i & 1 ? sizeof b : 10);
+    RegCloseKey(k);
+    return 0;
+}
+static void resize_rows(void)
+{
+    static volatile LONG stop; LONG bad[2] = { 0 }; DWORD n, d; char name[100]; WCHAR w[20];
+    for (int i = 0; i < 100; i++) { swprintf(w, 20, L"v%d", i); put_dword(CU, WALK L"\\P", w, 7); }   /* (time between the question for the sizes and the last value) */
+    put_dword(CU, WALK L"\\P", L"grows", 7);
+    HKEY k = make(CU, WALK L"\\P"), to = make(CU, WALK L"\\C"); HANDLE t = CreateThread(NULL, 0, resizer, (void *)&stop, 0, NULL);
+    for (ULONGLONG until = GetTickCount64() + 300; GetTickCount64() < until; ) { LONG r = SHCopyKeyW(k, NULL, to, 0); if (r) bad[0] = r; }
+    for (ULONGLONG until = GetTickCount64() + 200; GetTickCount64() < until; ) { n = 100; LONG r = SHEnumValueA(k, 100, name, &n, NULL, NULL, &d); if (r) bad[1] = r; }
+    stop = 1; CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t); RegCloseKey(k); RegCloseKey(to); RegDeleteTreeW(CU, WALK);
+    if (bad[0] || bad[1]) { printf("FAIL a value that grows: SHCopyKeyW %ld, SHEnumValueA %ld\n", bad[0], bad[1]); fails++; }
+}
+
 static void delete_va(void) { CHECK(!RegDeleteKeyW(CU, BASE L"\\va")); }
 #define KEY "HKCU\\Software\\W1440\\"
 #define T(s) L"C:\\windows\\temp\\w1440" s
@@ -1705,7 +1725,7 @@ static int env_check(void)
 int main(int argc, char **argv)
 {
     need_own_prefix();
-    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "counted", counted_rows }, { "cycles", cycle_rows }, { "msi", msi }, { "crypt", crypt },
+    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "counted", counted_rows }, { "cycles", cycle_rows }, { "resize", resize_rows }, { "msi", msi }, { "crypt", crypt },
         { "media", media }, { "com", com }, { "wmi", wmi }, { "eventlog", eventlog }, { "rights", rights }, { "firewall", firewall }, { "packages", packages } };
     WCHAR self[MAX_PATH], line[MAX_PATH + 20]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
     setvbuf(stdout, NULL, _IONBF, 0);

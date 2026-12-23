@@ -288,9 +288,8 @@ static WINAPI LONG tt_SHEnumValueA(HANDLE k, DWORD i, char *name, DWORD *nlen, D
     std::vector<WCHAR> w(16384); DWORD n = 16384, type = 0, dn = 0;
     LONG r = reg_enum_value(k, i, w.data(), &n, &type, nullptr, &dn);
     if (r) return r;
-    std::vector<BYTE> data((size_t)dn + 2, 0);
-    n = 16384;
-    if ((r = reg_enum_value(k, i, w.data(), &n, &type, data.data(), &dn))) return r;
+    std::vector<BYTE> data;
+    if ((r = tt_sized_read(dn, ERROR_MORE_DATA_, [&](DWORD &size) { data.assign((size_t)size + 2, 0); n = 16384; return reg_enum_value(k, i, w.data(), &n, &type, data.data(), &size); }))) return r;
     if (name || nlen) {
         std::string a = to_a(w.data());
         if (!name || !nlen) return ERROR_INVALID_PARAMETER_;
