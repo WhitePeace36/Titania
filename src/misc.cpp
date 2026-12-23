@@ -1126,9 +1126,8 @@ static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
     if (current_apartment(&implicit) < 0) { *out = NULL; return (LONG)0x800401F0; }
     return current_context()->QueryInterface(*iid, out);
 }
-/* COM's wait: in an STA it keeps dispatching window messages (so cross-apartment calls and UI
- * stay alive), in the MTA it is a plain wait. COWAIT_WAITALL 1, COWAIT_ALERTABLE 2,
- * COWAIT_INPUTAVAILABLE 4; a timeout is RPC_S_CALLPENDING. */
+/* COM's wait: in an STA it runs incoming calls, sent messages and DDE messages meanwhile, in the MTA it is a plain wait.
+ * COWAIT_WAITALL 1, COWAIT_ALERTABLE 2, COWAIT_INPUTAVAILABLE 4; a timeout is RPC_S_CALLPENDING. */
 static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
     if (!index) return E_INVALIDARG;
@@ -1138,99 +1137,49 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
     auto mwfmo = TT_BUILTIN_FN("user32", MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD);
     auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
-    auto tmsg = TT_BUILTIN_FN("user32", TranslateMessage, BOOL, const void *);
     auto dmsg = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
-    auto gqs = TT_BUILTIN_FN("user32", GetQueueStatus, DWORD, UINT);
     bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
-    bool sta = apt == APT_STA || apt == APT_MAINSTA, pump = sta && mwfmo && peek && n < 64;
+    bool sta = apt == APT_STA || apt == APT_MAINSTA;
     DWORD r;
-    if (!pump) r = wfmo(n, hs, all, ms, alertable);
+    if (!sta || !mwfmo || !peek || n >= 64) r = wfmo(n, hs, all, ms, alertable);
     else {
         /* Win11: check handles/APCs first so already-signaled handles or queued APCs return without pumping */
         r = wfmo(n, hs, all, 0, alertable);
         /* COWAIT_DISPATCH_WINDOW_MESSAGES: Windows 11, sweep169 CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.* */
         if (r == WAIT_TIMEOUT && (flags & 0x10)) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
-        if (r == WAIT_TIMEOUT) {
-            constexpr UINT WM_ORPC_MSG = 0x0400 + 0x2C7;
-            constexpr UINT WM_QUIT_MSG = 0x0012;
-            auto pump_orpc = [&]() {
-                MSG m;
-                while (peek(&m, NULL, WM_ORPC_MSG, WM_ORPC_MSG, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
-            };
-            bool re_post_quit = false;
-            WPARAM re_post_quit_wp = 0;
-            uint64_t start = tt_monotonic_100ns();
-            bool first_pass = true;
-            for (;;) {
-                /* Read queue status BEFORE pump_orpc() so PeekMessageW inside pump_orpc() doesn't
-                 * consume QS_SENDMESSAGE before we distinguish send-only wakes from post wakes. */
-                DWORD qs = (!first_pass && gqs) ? gqs(0x04FF /* QS_ALLINPUT */) : 0;
-                pump_orpc();
-                MSG m;
-                if (first_pass) {
-                    first_pass = false;
-                    /* Win11 STA modal loop: PostQuitMessage (hwnd==NULL) stops initial DDE pump and is removed;
-                     * otherwise peek head (dispatches sent messages + marks queued messages seen) and pump DDE. */
-                    if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 0 /* PM_NOREMOVE */) && m.hwnd == NULL) {
-                        if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
-                            re_post_quit = true; re_post_quit_wp = m.wParam;
-                        }
-                        peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */);
-                    } else if (peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */)) {
-                        MSG qchk;
-                        bool quit_behind = (m.message != WM_QUIT_MSG) &&
-                                           peek(&qchk, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 0 /* PM_NOREMOVE */);
-                        if (quit_behind) {
-                            if (peek(&m, NULL, 0x03E0, 0x03E8, 1 /* PM_REMOVE */)) { tmsg(&m); dmsg(&m); }
-                            if (peek(&m, NULL, 0x03E0, 0x03E8, 0 /* PM_NOREMOVE */)) {
-                                if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
-                                    re_post_quit = true; re_post_quit_wp = m.wParam;
-                                }
-                            }
-                        } else {
-                            if (m.message == WM_QUIT_MSG && com_rpc_call_depth > 0) {
-                                if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */)) {
-                                    re_post_quit = true; re_post_quit_wp = m.wParam;
-                                }
-                            }
-                            while (peek(&m, NULL, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */, 1 /* PM_REMOVE */)) {
-                                tmsg(&m); dmsg(&m);
-                            }
-                        }
-                    }
-                } else {
-                    bool has_send = ((qs >> 16) & 0x0040 /* QS_SENDMESSAGE */) != 0;
-                    bool new_post = (qs & 0x0008 /* QS_POSTMESSAGE */) != 0;
-                    if (has_send && !new_post) {
-                        peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */ | (0x0040u << 16) /* PM_QS_SENDMESSAGE */);
-                    } else if (peek(&m, NULL, 0, 0, 0 /* PM_NOREMOVE */)) {
-                        if (m.message == WM_QUIT_MSG) {
-                            if (peek(&m, NULL, WM_QUIT_MSG, WM_QUIT_MSG, 1 /* PM_REMOVE */) && com_rpc_call_depth > 0) {
-                                re_post_quit = true; re_post_quit_wp = m.wParam;
-                            }
-                        } else if (peek(&m, NULL, 0x03E0, 0x03E8, 1 /* PM_REMOVE */)) {
-                            tmsg(&m); dmsg(&m);
-                        }
-                    }
-                }
-                pump_orpc();
-                r = wfmo(n, hs, all, 0, alertable);
-                if (r != WAIT_TIMEOUT) break;
-                DWORD left = ms;
-                if (ms != INFINITE) {
-                    uint64_t el = (tt_monotonic_100ns() - start) / 10000;
-                    if (el >= ms) { r = WAIT_TIMEOUT; break; }
-                    left = ms - (DWORD)el;
-                }
-                r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0));
-                if (r != WAIT_OBJECT_0 + n) break;
+        /* Only COM's own calls and DDE messages are handled; everything else stays queued for the program, WM_QUIT too
+         * (sweep169 CoWaitForMultipleHandles.*.two_DDE_and_WM_QUIT and WM_QUIT_and_WM_USER) */
+        bool quit = false;
+        WPARAM quit_code = 0;
+        auto pump = [&](HWND h, UINT first, UINT last) {
+            MSG m;
+            while (peek(&m, h, first, last, 1 /* PM_REMOVE */)) {
+                if (m.message == 0x0012 /* WM_QUIT */) { quit = true; quit_code = m.wParam; }   /* PeekMessage may give it for any range: put back below */
+                else dmsg(&m);
             }
-            if (re_post_quit) {
-                auto pqm = TT_BUILTIN_FN("user32", PostQuitMessage, void, int);
-                if (pqm) pqm((int)re_post_quit_wp);
+        };
+        uint64_t start = tt_monotonic_100ns();
+        while (r == WAIT_TIMEOUT) {
+            if (HWND w = orpc::sta_window()) pump(w, orpc::WM_ORPC, orpc::WM_ORPC);
+            pump(NULL, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */);
+            /* the calls come out of their own queue here: a peek marks every message as seen, and one more after the DDE
+             * messages' would hide a DDE message that arrived in between from the wait */
+            bool ran = orpc::run_sta_calls();
+            r = wfmo(n, hs, all, 0, alertable);
+            if (r != WAIT_TIMEOUT) break;
+            DWORD left = ms;
+            if (ms != INFINITE) {
+                uint64_t el = (tt_monotonic_100ns() - start) / 10000;
+                if (el >= ms) break;
+                left = ms - (DWORD)el;
             }
+            if (ran) continue;   /* a call may have looked at the queue: again from the start */
+            r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0));
+            if (r != WAIT_OBJECT_0 + n) break;
+            r = WAIT_TIMEOUT;
         }
+        if (quit) TT_BUILTIN_FN("user32", PostQuitMessage, void, int)((int)quit_code);
     }
     if (r == WAIT_TIMEOUT) { if (!sta) *index = WAIT_TIMEOUT; return (LONG)0x80010115; }   /* RPC_S_CALLPENDING */
     if (r == WAIT_IO_COMPLETION) { *index = WAIT_IO_COMPLETION; return S_OK; }

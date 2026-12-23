@@ -109,6 +109,11 @@ void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an export
  * STA keeps serving its messages meanwhile. apt's thread made itself reachable with sta_ready(). */
 HRESULT call_sta(long apt, void (*f)(void *), void *arg);
 bool sta_ready(void);
+/* for a wait of an STA thread: its apartment's window (null: none yet), which gets a WM_ORPC for each queued call, and those
+ * calls themselves, run here (false: there was none) */
+constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n: a program's own windows may use the same number */
+HWND sta_window(void);
+bool run_sta_calls(void);
 bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
 /* private: answered only by the proxies between two apartments of one process (src/marshal.cpp) and by objects that are in
  * another process on Windows but in this one here */
