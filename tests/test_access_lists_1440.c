@@ -6,7 +6,7 @@
  * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; a file
  *         whose stored list is lost is one without a list (bug: ERROR_DISK_FULL).
  * SEC-26: ReplaceFile on a fiber with 60 KB of stack left (bug: a buffer of 64 KB there).
- * TITANIA_TEST_RUNDIR: the host's directory with the shared files of named objects. */
+ * XDG_RUNTIME_DIR: the host's directory with the shared files of named objects (the parallel runner gives each test its own). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -84,7 +84,7 @@ static BYTE *content(const char *path, DWORD *size)
 static void beside_the_old_one(void)
 {
     char run[MAX_PATH] = "Z:", path[MAX_PATH];
-    CHECK(GetEnvironmentVariableA("TITANIA_TEST_RUNDIR", run + 2, MAX_PATH - 2), "TITANIA_TEST_RUNDIR");
+    CHECK(GetEnvironmentVariableA("XDG_RUNTIME_DIR", run + 2, MAX_PATH - 2), "XDG_RUNTIME_DIR");
     HANDLE h[] = { CreateEventW(NULL, TRUE, FALSE, L"Local\\acclist-event"),
                    CreateNamedPipeW(L"\\\\.\\pipe\\acclist-pipe", PIPE_ACCESS_DUPLEX | WRITE_DAC, PIPE_TYPE_BYTE, 1, 512, 512, 0, NULL),
                    CreateJobObjectW(NULL, L"Local\\acclist-job") };
