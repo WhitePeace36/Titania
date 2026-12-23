@@ -17,6 +17,7 @@
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
@@ -308,10 +309,10 @@ struct inet {
     std::atomic<int> busy{0};
     /* FTP / Gopher state */
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
-    int io_inflight = 0;
+    tt_io_threads io;   /* the threads inside a transfer: a close waits for them */
     bool io_closing = false;
     bool data_closing = false;
-    bool ftp_busy = false;
+    pid_t ftp_busy = 0;   /* the thread (also in io) that uses the control connection */
     int ftp_list_fd = -1;
     int ftp_ctrl = -1;
     int wake_fd = -1;
@@ -328,6 +329,12 @@ struct inet {
     std::vector<GopherFindItem> gopher_items;
     size_t find_pos = 0;
     std::atomic<int> req_locks{0};
+    /* mu held */
+    void io_leave()
+    {
+        io.leave(tt_current()->tid);
+        if (io.idle() && (io_closing || data_closing)) pthread_cond_broadcast(&io_cv);
+    }
     ~inet() {
         scrub_string(pass);
         if (data_fd >= 0) { close(data_fd); data_fd = -1; }
@@ -1027,9 +1034,11 @@ struct FtpCtrlLease {
     bool acquired = false;
     bool acquire(inet *c, bool allow_during_transfer = false) {
         pthread_mutex_lock(&c->mu);
-        if (allow_during_transfer) {
-            while (c->ftp_busy && !c->io_closing)
-                pthread_cond_wait(&c->io_cv, &c->mu);
+        while (c->ftp_busy) {
+            /* a thread ended in the middle of a command: nobody knows which answer comes next */
+            c->io.drop_ended([c](pid_t t) { if (t == c->ftp_busy) { c->ftp_busy = 0; (void)shutdown(c->ftp_ctrl, SHUT_RDWR); } });
+            if (!c->ftp_busy || !allow_during_transfer || c->io_closing) break;
+            tt_cond_wait_look(&c->io_cv, &c->mu);
         }
         if (c->io_closing || c->ftp_ctrl < 0) {
             pthread_mutex_unlock(&c->mu);
@@ -1041,8 +1050,8 @@ struct FtpCtrlLease {
             tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
             return false;
         }
-        c->ftp_busy = true;
-        c->io_inflight++;
+        c->ftp_busy = tt_current()->tid;
+        c->io.enter();
         ch = c;
         acquired = true;
         pthread_mutex_unlock(&c->mu);
@@ -1053,8 +1062,8 @@ struct FtpCtrlLease {
         pthread_mutex_lock(&ch->mu);
         if (set_transfer) ch->ftp_transfer_active = true;
         if (clear_transfer) ch->ftp_transfer_active = false;
-        ch->ftp_busy = false;
-        ch->io_inflight--;
+        ch->ftp_busy = 0;
+        ch->io.leave(tt_current()->tid);
         pthread_cond_broadcast(&ch->io_cv);
         pthread_mutex_unlock(&ch->mu);
         acquired = false;
@@ -1069,8 +1078,7 @@ int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
     file_h->data_closing = true;
     if (forced_abort && file_h->data_fd >= 0)
         (void)shutdown(file_h->data_fd, SHUT_RDWR);
-    while (file_h->io_inflight > 0)
-        pthread_cond_wait(&file_h->io_cv, &file_h->mu);
+    file_h->io.wait_out(&file_h->io_cv, &file_h->mu);
     int dfd = file_h->data_fd;
     file_h->data_fd = -1;
     bool was_write = file_h->data_write;
@@ -1528,12 +1536,11 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
             return FALSE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         bool ok = !n || tcp_send_all(dfd, buf, n);
         pthread_mutex_lock(&h->mu);
-        if (--h->io_inflight == 0 && (h->io_closing || h->data_closing))
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (!ok) { tt_set_last_error(ERROR_FTP_DROPPED); return FALSE; }
         *written = n;
@@ -1603,7 +1610,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             return TRUE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         ssize_t k;
         do { k = recv(dfd, buf, n, 0); } while (k < 0 && errno == EINTR);
@@ -1611,8 +1618,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
         if (k == 0 && !closing) h->data_eof = true;
-        if (--h->io_inflight == 0 && closing)
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (k < 0 || (k == 0 && closing)) {
             tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
@@ -1652,7 +1658,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             pthread_mutex_unlock(&hp->mu);
             return (DWORD)ERR(17);
         }
-        hp->io_inflight++;
+        hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
         long k = tt_http_read(hp->req, buf, n, true);
@@ -1662,8 +1668,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         if (!cancelled && k >= 0 && tt_mem_writable(got, sizeof *got)) *got = dk;
 
         pthread_mutex_lock(&hp->mu);
-        if (--hp->io_inflight == 0 && hp->io_closing)
-            pthread_cond_broadcast(&hp->io_cv);
+        hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
         if (cancelled) return (DWORD)ERR(17);
@@ -1729,7 +1734,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
                 pthread_mutex_unlock(&hp->mu);
                 return (DWORD)ERR(17);
             }
-            hp->io_inflight++;
+            hp->io.enter();
             pthread_mutex_unlock(&hp->mu);
 
             size_t k = tt_http_avail(hp->req, true);
@@ -1737,8 +1742,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || e == TT_HTTP_CANCELLED;
 
             pthread_mutex_lock(&hp->mu);
-            if (--hp->io_inflight == 0 && hp->io_closing)
-                pthread_cond_broadcast(&hp->io_cv);
+            hp->io_leave();
             pthread_mutex_unlock(&hp->mu);
 
             if (cancelled) return (DWORD)ERR(17);
@@ -1756,7 +1760,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             pthread_mutex_unlock(&hp->mu);
             return (DWORD)ERR(17);
         }
-        hp->io_inflight++;
+        hp->io.enter();
         pthread_mutex_unlock(&hp->mu);
 
         long k = tt_http_read(hp->req, buf, n, fill);
@@ -1766,8 +1770,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         if (!cancelled && k >= 0 && tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
 
         pthread_mutex_lock(&hp->mu);
-        if (--hp->io_inflight == 0 && hp->io_closing)
-            pthread_cond_broadcast(&hp->io_cv);
+        hp->io_leave();
         pthread_mutex_unlock(&hp->mu);
 
         if (cancelled) return (DWORD)ERR(17);
@@ -1807,7 +1810,7 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             return TRUE;
         }
         int dfd = h->data_fd;
-        h->io_inflight++;
+        h->io.enter();
         pthread_mutex_unlock(&h->mu);
         char peek[1024];
         ssize_t k;
@@ -1816,8 +1819,7 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
         pthread_mutex_lock(&h->mu);
         closing = h->io_closing || h->data_closing;
         if (k == 0 && !closing) h->data_eof = true;
-        if (--h->io_inflight == 0 && closing)
-            pthread_cond_broadcast(&h->io_cv);
+        h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (k <= 0) {
             if (k == 0 && !closing) ftp_close_data_unlocked(h.get(), false);
@@ -2783,8 +2785,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     }
     pthread_cond_broadcast(&h->io_cv);
     if (!has_data) {
-        while (h->io_inflight > 0)
-            pthread_cond_wait(&h->io_cv, &h->mu);
+        h->io.wait_out(&h->io_cv, &h->mu);
         if (h->ftp_ctrl >= 0) {
             close(h->ftp_ctrl);
             h->ftp_ctrl = -1;
@@ -2797,8 +2798,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     if (has_data) {
         ftp_close_data_unlocked(h, true);
         pthread_mutex_lock(&h->mu);
-        while (h->io_inflight > 0)
-            pthread_cond_wait(&h->io_cv, &h->mu);
+        h->io.wait_out(&h->io_cv, &h->mu);
         if (h->ftp_ctrl >= 0) {
             close(h->ftp_ctrl);
             h->ftp_ctrl = -1;

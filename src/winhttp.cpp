@@ -19,6 +19,7 @@
 #include "nt_io.h"
 #include "util/base64.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
@@ -117,7 +118,7 @@ struct whandle {
     bool send_failed = false;   /* request: the last send failed, nothing to receive (__atomic; cleared by the next send) */
     HANDLE unload_event = nullptr;                        /* session: WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT */
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
-    std::atomic<int> ws_busy{ 0 };
+    tt_io_threads ws_busy;                                /* mu: the threads in a call on the socket handle */
     ~whandle() {
         if (req) delete req;
         if (worker) delete worker;
@@ -2452,7 +2453,8 @@ struct wsock {
     std::atomic<int> state{ WS_OPEN };
     pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;   /* guards sending_/send_cancelled/send_frag; never held across blocking send */
     pthread_cond_t send_cv = PTHREAD_COND_INITIALIZER;
-    bool sending_ = false, send_cancelled = false;
+    tt_io_threads sending_;                                /* the one that sends */
+    bool send_cancelled = false;
     int send_frag = 0;                                     /* 0 none, WS_OP_BINARY / WS_OP_TEXT: a fragmented message is open */
     /* receive side (one receive at a time) */
     std::string rbuf; size_t rpos = 0;
@@ -2522,19 +2524,28 @@ static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *f
     *flen = at + n;
     return f;
 }
+/* send_mu held: until it is this thread's turn; false: nothing can be sent any more */
+static bool ws_send_turn(wsock *w)
+{
+    while (!w->sending_.idle() && !w->send_cancelled) {
+        /* a thread that was ended in a send left a piece of its frame behind, nothing can follow it (bug: the next send waited for good) */
+        w->sending_.drop_ended([w](pid_t) { w->send_cancelled = true; });
+        if (!w->send_cancelled) tt_cond_wait_look(&w->send_cv, &w->send_mu);
+    }
+    return !w->send_cancelled;
+}
 static bool ws_send_begin(wsock *w)
 {
     pthread_mutex_lock(&w->send_mu);
-    while (w->sending_ && !w->send_cancelled) pthread_cond_wait(&w->send_cv, &w->send_mu);
-    if (w->send_cancelled) { pthread_mutex_unlock(&w->send_mu); return false; }
-    w->sending_ = true;
+    if (!ws_send_turn(w)) { pthread_mutex_unlock(&w->send_mu); return false; }
+    w->sending_.enter();
     pthread_mutex_unlock(&w->send_mu);
     return true;
 }
 static void ws_send_end(wsock *w)
 {
     pthread_mutex_lock(&w->send_mu);
-    w->sending_ = false;
+    w->sending_.leave(tt_current()->tid);
     pthread_cond_broadcast(&w->send_cv);
     pthread_mutex_unlock(&w->send_mu);
 }
@@ -2649,10 +2660,11 @@ struct ws_use {
     whandle *h; wsock *w = nullptr; bool ok;
     explicit ws_use(whandle *hh) : h(hh)
     {
-        h->ws_busy.fetch_add(1, std::memory_order_seq_cst);
+        tt::ScopedLock l(h->mu);
         ok = !__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST) && (w = __atomic_load_n(&h->ws, __ATOMIC_ACQUIRE));
+        if (ok) h->ws_busy.enter();
     }
-    ~ws_use() { h->ws_busy.fetch_sub(1, std::memory_order_seq_cst); }
+    ~ws_use() { if (ok) { tt::ScopedLock l(h->mu); h->ws_busy.leave(tt_current()->tid); } }
 };
 static href get_socket(void *hh, DWORD *err)
 {
@@ -2723,15 +2735,14 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     bool text = type >= WS_UTF8_MESSAGE, fin = type == WS_BINARY_MESSAGE || type == WS_UTF8_MESSAGE;
     if (!h->async) {
         pthread_mutex_lock(&w->send_mu);
-        while (w->sending_ && !w->send_cancelled) pthread_cond_wait(&w->send_cv, &w->send_mu);
-        if (w->send_cancelled) { pthread_mutex_unlock(&w->send_mu); return ERROR_WINHTTP_CONNECTION_ERROR; }
+        if (!ws_send_turn(w)) { pthread_mutex_unlock(&w->send_mu); return ERROR_WINHTTP_CONNECTION_ERROR; }
         if (w->state.load() != WS_OPEN || w->close_received) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_OPERATION; }
         if (!ws_type_ok(w->send_frag, type)) { pthread_mutex_unlock(&w->send_mu); return ERROR_INVALID_PARAMETER; }
         int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
         size_t flen; char *f = ws_build_frame(op, fin, snap.get(), len, &flen);
         if (!f) { pthread_mutex_unlock(&w->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
         w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
-        w->sending_ = true;
+        w->sending_.enter();
         pthread_mutex_unlock(&w->send_mu);
         bool ok = tt_ws_send_all(w->conn, f, flen);
         ws_send_end(w);
@@ -2925,7 +2936,12 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
         /* closed is set: no call enters any more; those inside see the cancel and leave. Only then are
            the workers counted (bug: a call still inside could make one and post a job that ran after
            the free). */
-        while (h->ws_busy.load(std::memory_order_seq_cst)) usleep(1000);
+        auto inside = [h] {
+            tt::ScopedLock l(h->mu);
+            h->ws_busy.drop_ended([](pid_t) {});   /* (bug: a thread ended in a send or receive was waited for, for good) */
+            return !h->ws_busy.idle();
+        };
+        while (inside()) usleep(1000);
         struct closer { std::atomic<int> n; whandle *h; wsock *w; };
         closer *c = new closer{ { 1 + (w->rworker ? 1 : 0) + (w->sworker ? 1 : 0) }, h, w };
         auto drop = [c] {
