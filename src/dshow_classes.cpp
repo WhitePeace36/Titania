@@ -10924,6 +10924,7 @@ class MediaStreamFilterImpl final : public tt::AggCom<MediaStreamFilterImpl, IMe
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    MediaStreamFilterImpl() { ds::w32_load(); }   /* bug: WaitUntil failed in a program without a filter graph */
     uint32_t sink_inflight_ = 0;
     uint32_t graph_inflight_ = 0;   /* QueryFilterInfo readers of graph_ (drained by JoinFilterGraph) */
     FILTER_STATE state_ = State_Stopped;
