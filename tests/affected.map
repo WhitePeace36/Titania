@@ -9573,3 +9573,15 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+src/wayland.cpp                ^test_readers_1440\b
+src/monitor_list.h             ^test_readers_1440\b
+src/wayland_popup.cpp          ^test_readers_1440\b
+src/user32.cpp                 ^test_readers_1440\b
+src/user32_display.cpp         ^test_readers_1440\b
+src/user32_misc.cpp            ^test_readers_1440\b
+src/kernelbase_p3_ext.cpp      ^test_readers_1440\b
+src/loader.cpp                 ^test_readers_1440\b
+src/crypto_cng.inc             ^test_readers_1440\b
+tests/step_count.py            ^test_readers_1440\b
+tests/test_readers_1440.c      ^test_readers_1440\b
+src/monitor_list.h             ^(dwm|dpi|display|test_aion2_hotplug_clamp_1440)\b
