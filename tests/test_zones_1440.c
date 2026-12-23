@@ -6,6 +6,9 @@
  *    and in the registry's ActiveTimeBias. Run with London too: the same answers as Dublin. WINTER: a UTC time with the
  *    standard offset.
  *  - years (TIME-15): rules of years after 2037. Bug: 32-bit programs had no daylight saving time there (time_t).
+ *  - set (W11-8; recorded, RUN2-ANSWERS.md, Q38: SetTimeZoneInformation and SetDynamicTimeZoneInformation are followed at once by
+ *    GetLocalTime, FileTimeToLocalFileTime and SystemTimeToTzSpecificLocalTime(NULL), in the caller and in a process that already
+ *    runs). Bug: only by the last one, only in the caller.
  *  - follow FILE (TIME-10): the PC's zone changes from Vienna to Tokyo (tests/zones_1440.sh does it once FILE is there). Bug: some
  *    calls followed after a minute, the others never.
  */
@@ -101,6 +104,67 @@ static void years(void)
               "%d: bias %ld, daylight %ld from month %d, week %d to month %d, week %d", ys[i], tz.Bias, tz.DaylightBias, tz.DaylightDate.wMonth, tz.DaylightDate.wDay, tz.StandardDate.wMonth, tz.StandardDate.wDay);
     }
 }
+/* ---- set */
+static struct seen *shared;   /* what the process that already runs sees */
+static void watch(void)
+{
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)atoi(getenv("ZONES_PARENT")));
+    while (WaitForSingleObject(parent, 2) == WAIT_TIMEOUT) { struct seen s; look(&s); for (size_t i = 0; i < sizeof s / sizeof(LONG); i++) InterlockedExchange((LONG *)shared + i, ((LONG *)&s)[i]); }
+}
+static HANDLE start(const char *what)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 32]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    GetModuleFileNameA(NULL, exe, MAX_PATH); snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, what);
+    CHECK(CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static BOOL reaches(LONG want) { for (DWORD t = GetTickCount(); GetTickCount() - t < 2000; Sleep(1)) if (all(shared, want)) return TRUE; return FALSE; }
+/* the zone was just set: this process, the one that runs, a new one */
+static void check_set(const char *who, LONG want)
+{
+    struct seen s; look(&s); CHECK_SEEN(&s, want, who);
+    CHECK(reaches(want), "%s", who); s = *shared; CHECK_SEEN(&s, want, "the process that already runs");
+    HANDLE p = start("once"); DWORD code = 0;
+    WaitForSingleObject(p, 20000); GetExitCodeProcess(p, &code); CloseHandle(p);
+    CHECK((LONG)code - 10000 == want, "%s: a new process has %ld, expected %ld", who, (LONG)code - 10000, want);
+}
+static void set(void)
+{
+    BOOL (WINAPI *set_dyn)(const DYNAMIC_TIME_ZONE_INFORMATION *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetDynamicTimeZoneInformation");
+    DYNAMIC_TIME_ZONE_INFORMATION odyn, dyn = { 0 }; TIME_ZONE_INFORMATION orig, tz = { 0 }; struct seen s; char pid[16];
+    GetTimeZoneInformation(&orig); GetDynamicTimeZoneInformation(&odyn);
+    look(&s); const LONG host = s.local; CHECK_SEEN(&s, host, "before");
+    snprintf(pid, sizeof pid, "%lu", GetCurrentProcessId()); SetEnvironmentVariableA("ZONES_PARENT", pid);
+    HANDLE child = start("watch");
+    for (int i = 0; i < 5000 && !all(shared, host); i++) Sleep(2);
+    CHECK(all(shared, host), "the second process does not start");
+    /* the recorded zones */
+    tz.Bias = 330; wcscpy(tz.StandardName, L"Zones A"); wcscpy(tz.DaylightName, L"Zones A");
+    CHECK(SetTimeZoneInformation(&tz), "error %lu", GetLastError()); check_set("SetTimeZoneInformation(330)", 330);
+    dyn.Bias = -210; wcscpy(dyn.StandardName, L"Zones B"); wcscpy(dyn.TimeZoneKeyName, L"Zones B"); dyn.DynamicDaylightTimeDisabled = TRUE;
+    CHECK(set_dyn(&dyn), "error %lu", GetLastError()); check_set("SetDynamicTimeZoneInformation(-210)", -210);
+    /* daylight saving time by the zone's own rule: one of the two halves of the year has it, whatever the PC's zone does now */
+    for (int south = 0; south < 2; south++) {
+        SYSTEMTIME u, l, spring = { 0, 3, 0, 1, 2, 0, 0, 0 }, autumn = { 0, 9, 0, 1, 2, 0, 0, 0 };
+        tz.Bias = 300; tz.DaylightBias = -60; tz.DaylightDate = south ? autumn : spring; tz.StandardDate = south ? spring : autumn;
+        CHECK(SetTimeZoneInformation(&tz), "error %lu", GetLastError());
+        GetSystemTime(&u); SystemTimeToTzSpecificLocalTime(&tz, &u, &l); LONG want = minutes((LONGLONG)(st64(&u) - st64(&l)));
+        BOOL dst = (u.wMonth > 3 && u.wMonth < 9) != south;
+        if (u.wMonth != 3 && u.wMonth != 9) CHECK(want == (dst ? 240 : 300), "%ld in month %d", want, u.wMonth);
+        look(&s); CHECK_SEEN(&s, want, south ? "southern rule" : "northern rule");
+        CHECK(GetTimeZoneInformation(&tz) == (want == 240 ? 2u : 1u) && *(const volatile DWORD *)(PAGE + 0x240) == (want == 240 ? 2u : 1u), "bias %ld, the page's id %lu", want, *(const volatile DWORD *)(PAGE + 0x240));
+        CHECK(reaches(want), "%ld", want);
+    }
+    /* back to the PC's zone */
+    CHECK(set_dyn(&odyn), "error %lu", GetLastError()); check_set("the PC's zone (dynamic)", host);
+    tz.Bias = -765; memset(&tz.DaylightDate, 0, sizeof tz.DaylightDate); tz.StandardDate = tz.DaylightDate;
+    CHECK(SetTimeZoneInformation(&tz), "error %lu", GetLastError()); check_set("SetTimeZoneInformation(-765)", -765);
+    CHECK(SetTimeZoneInformation(&orig), "error %lu", GetLastError()); check_set("the PC's zone", host);
+    GetDynamicTimeZoneInformation(&dyn);
+    CHECK(!wcscmp(dyn.TimeZoneKeyName, odyn.TimeZoneKeyName) && !wcscmp(dyn.StandardName, odyn.StandardName), "%ls, before %ls", dyn.TimeZoneKeyName, odyn.TimeZoneKeyName);
+    TerminateProcess(child, 0); CloseHandle(child);
+}
 /* ---- follow */
 static void follow(const char *file)
 {
@@ -124,10 +188,15 @@ int main(int argc, char **argv)
         HMODULE m = LoadLibraryA(crts[i].dll);
         crts[i].lt = (void *)GetProcAddress(m, "_localtime64"); crts[i].mk = (void *)GetProcAddress(m, "_mktime64"); crts[i].fmt = (void *)GetProcAddress(m, "strftime");
     }
-    if (!strcmp(what, "rules") && argc > 2) rules(_atoi64(argv[2]));
+    if (!strcmp(what, "once")) { struct seen s; look(&s); return all(&s, s.local) ? 10000 + s.local : 1; }
+    if (!strcmp(what, "set") || !strcmp(what, "watch")) {
+        shared = MapViewOfFile(CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *shared, "zones-1440"), FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (*what == 'w') { watch(); return 0; }
+        memset(shared, 0x7f, sizeof *shared); set();
+    } else if (!strcmp(what, "rules") && argc > 2) rules(_atoi64(argv[2]));
     else if (!strcmp(what, "years")) years();
     else if (!strcmp(what, "follow") && argc > 2) follow(argv[2]);
-    else CHECK(0, "usage: rules WINTER | years | follow FILE");
+    else CHECK(0, "usage: rules WINTER | years | set | follow FILE");
     if (!fails) printf("TEST_ZONES_1440 OK\n");
     return fails != 0;
 }

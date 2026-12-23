@@ -51,6 +51,7 @@ extern bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
                                     std::vector<std::pair<std::u16string, std::u16string>> &out);
 
 bool tt_get_dtz_override(void *dtzi_out);
+void tt_set_dtz_override(const void *dtzi);
 void tt_clear_dtz_override(void);
 
 namespace {
@@ -1239,13 +1240,10 @@ static bool store_dtz_override(const DYNAMIC_TIME_ZONE_INFORMATION_KB4 *dtz, boo
     snap.tz.StandardName[31] = 0;
     snap.tz.DaylightName[31] = 0;
     snap.TimeZoneKeyName[127] = 0;
-    {
-        tt::ScopedLock lk(g_dtz_lock);
-        g_dtz_override = snap;
-        g_dtz_has_override = true;
-    }
+    if (!is_client) { tt_zone_set(2, &snap); return true; }
+    tt_set_dtz_override(&snap);
     tt_set_tz_override(&snap.tz);
-    if (is_client) g_tz_redirection_enabled.store(true, std::memory_order_release);
+    g_tz_redirection_enabled.store(true, std::memory_order_release);
     g_tz_cache_gen.fetch_add(1, std::memory_order_acq_rel);
     tt_tz_invalidate_cache();
     return true;
@@ -2714,6 +2712,13 @@ bool tt_get_dtz_override(void *dtzi_out)
     if (!g_dtz_has_override) return false;
     if (dtzi_out) memcpy(dtzi_out, &g_dtz_override, sizeof(g_dtz_override));
     return true;
+}
+
+void tt_set_dtz_override(const void *dtzi)
+{
+    tt::ScopedLock lk(g_dtz_lock);
+    memcpy(&g_dtz_override, dtzi, sizeof g_dtz_override);
+    g_dtz_has_override = true;
 }
 
 void tt_clear_dtz_override(void)

@@ -21,6 +21,7 @@
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/flock_ns.h"
 #include "util/time64.h"
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
@@ -300,11 +301,12 @@ static TT_K32_AI bool ticks_to_systemtime_inline(int64_t t, WORD *f)
 }
 /* Lock-free minute-keyed UTC->local offset cache: high 32 bits = UTC minute since 1601 (0 = invalid),
  * low 32 bits = signed offset in seconds (tt_local_offset). Cleared by tt_tz_invalidate_cache(). */
-extern uint32_t tt_zone_changes;   /* below */
+extern uint32_t tt_zone_changes; void tt_zone_look(void);   /* below */
 alignas(8) static uint64_t g_local_tz_cache;
 static_assert(alignof(g_local_tz_cache) >= 8, "g_local_tz_cache must be 8-byte aligned");
 static WINAPI __attribute__((noinline, cold)) int64_t local_gmtoff_100ns_slow(uint64_t utc_ticks, uint32_t min_key)
 {
+    tt_zone_look();
     const uint32_t changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
     const int32_t off = tt_local_offset((int64_t)(utc_ticks / 10000000ULL) - TT_FT_EPOCH_SEC);
     if (min_key) {
@@ -397,10 +399,32 @@ typedef struct { TIME_ZONE_INFORMATION tz; WCHAR TimeZoneKeyName[128]; BOOLEAN D
  * the names are the Windows zone's ("W. Europe Standard Time", from ICU's IANA-to-Windows map). */
 int tt_nls_tz_key(WCHAR *buf, int n);
 static bool wcs_eq(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-extern bool tt_get_tz_override(void *tzi_out);   /* kernelbase_p3_ext.cpp */
+/* ---- the zone in use: the PC's, or one that a program set (timezones.h) */
+extern bool tt_get_tz_override(void *tzi_out), tt_get_dtz_override(void *dtzi_out);   /* kernelbase_p3_ext.cpp, kernelbase_nls_ext.cpp */
+extern void tt_set_tz_override(const void *tzi), tt_clear_tz_override(void), tt_set_dtz_override(const void *dtzi), tt_clear_dtz_override(void);
+extern bool tt_tz_utc_ticks_to_local_for_year(const void *tz_in, int64_t u, int year, WORD *local_out);   /* kernel32_ext.cpp */
 extern void tt_crt_zone_changed(void);       /* msvcrt_time.cpp */
 extern "C" uint32_t tt_system_cookie(void);  /* kuser.cpp: one number per start of the PC */
+extern void tt_kuser_zone_changed(void);     /* kuser.cpp */
+bool tt_tz_is_set;                           /* a program set it */
 uint32_t tt_zone_changes;                    /* goes up with every change of the zone; then the caches are emptied. Who fills one looks at it before and after */
+static bool zone_in_use(TIME_ZONE_INFORMATION *tz)   /* false: the PC's */
+{
+    DYNAMIC_TIME_ZONE_INFORMATION d;
+    if (!tt_get_dtz_override(&d)) return tt_get_tz_override(tz);
+    *tz = d.tz;
+    if (d.DynamicDaylightTimeDisabled) tz->StandardDate.wMonth = tz->DaylightDate.wMonth = 0;
+    return true;
+}
+static int32_t set_zone_offset(const TIME_ZONE_INFORMATION &tz, int64_t t, bool *daylight)
+{
+    const int64_t u = (int64_t)tt_unix_sec_to_ft100(t), std_bias = (int64_t)tz.Bias + tz.StandardBias;
+    int64_t off = -(int64_t)tz.Bias * 60, local; WORD f[8];
+    if (ticks_to_systemtime_inline(u - std_bias * 600000000, f) && tt_tz_utc_ticks_to_local_for_year(&tz, u, f[0], f) && systemtime_to_ticks_inline(f, &local))
+        off = (local - u) / 10000000;
+    if (daylight) *daylight = tz.StandardDate.wMonth && tz.DaylightDate.wMonth && tz.DaylightBias != tz.StandardBias && off == -((int64_t)tz.Bias + tz.DaylightBias) * 60;
+    return (int32_t)off;
+}
 static long gmtoff_at(int64_t t) { struct tm tm; return tt_localtime64(t, &tm) ? tm.tm_gmtoff : 0; }
 /* For each year from 1900 on (the last one: every later year): is tm_isdst of the PC's zone set in winter? 0: not looked at yet,
  * 1: no, 2: yes, the time with the flag is behind the one without it (Ireland, Morocco since 2019). Bug: the flag was taken for
@@ -424,8 +448,17 @@ static __attribute__((noinline, cold)) uint8_t look_at_year(unsigned i)
     if (__atomic_load_n(&tt_zone_changes, __ATOMIC_SEQ_CST) != changes) __atomic_store_n(&year_flag[i], 0, __ATOMIC_RELAXED);
     return v;
 }
+static __attribute__((noinline, cold)) bool local_offset_set(int64_t t, bool *daylight, int32_t *off)
+{
+    TIME_ZONE_INFORMATION tz;
+    if (!zone_in_use(&tz)) return false;
+    *off = set_zone_offset(tz, t, daylight);
+    return true;
+}
 int32_t tt_local_offset(int64_t t, bool *daylight)   /* util/time64.h */
 {
+    int32_t off;
+    if (__builtin_expect(__atomic_load_n(&tt_tz_is_set, __ATOMIC_RELAXED), 0) && local_offset_set(t, daylight, &off)) return off;
     struct tm tm;
     if (!tt_localtime64(t, &tm)) { if (daylight) *daylight = false; return 0; }
     if (daylight) {
@@ -581,6 +614,36 @@ void tt_host_zone_look(void)
     tzset();
     tt_tz_invalidate_cache();
 }
+/* what a program of this prefix set (timezones.h) */
+static uint32_t zone_seen;   /* changes of the page that this process has taken over */
+static void zone_apply(const tt_set_zone &z)
+{
+    if (z.kind == 2) tt_set_dtz_override(z.zone); else tt_clear_dtz_override();
+    if (z.kind) tt_set_tz_override(z.zone); else tt_clear_tz_override();
+    tt_tz_invalidate_cache();
+}
+bool tt_zone_news(void)
+{
+    const tt_zone_page *p = tt_reg_zone_page();
+    return p && __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE) != __atomic_load_n(&zone_seen, __ATOMIC_ACQUIRE);
+}
+void tt_zone_look(void)
+{
+    if (!tt_zone_news()) return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    const tt_zone_page *p = tt_reg_zone_page();
+    tt_set_zone z; uint32_t n;
+    tt::ScopedLock l(lock);
+    do {   /* once more when the slot was filled anew meanwhile */
+        n = __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE);
+        memcpy(&z, &p->slot[n & 1], sizeof z);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    } while (__atomic_load_n(&p->changes, __ATOMIC_RELAXED) != n);
+    if (n == zone_seen) return;
+    if (z.boot != tt_system_cookie() || z.kind > 2) z.kind = 0;
+    zone_apply(z);
+    __atomic_store_n(&zone_seen, n, __ATOMIC_RELEASE);
+}
 /* the id of the host's zone now (year_zone_id): the year is looked at again when it, the offset or the zone changes */
 static DWORD host_zone_id(void)
 {
@@ -600,7 +663,8 @@ static DWORD host_zone_id(void)
 static DWORD set_zone_id(const TIME_ZONE_INFORMATION &tz)
 {
     if (tz.StandardDate.wMonth == 0 || tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
-    return host_zone_id() == 2 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
+    bool daylight; set_zone_offset(tz, time(NULL), &daylight);   /* (bug: whether the PC's zone has it now) */
+    return daylight ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
 }
 /* What GetTimeZoneInformation returns, for the page (kuser.cpp) and NtQuerySystemInformation: without the zone's names, for
  * which ICU would be loaded at every start. Bug: tm_isdst, which does not tell a zone without daylight saving time
@@ -608,7 +672,7 @@ static DWORD set_zone_id(const TIME_ZONE_INFORMATION &tz)
 DWORD tt_tz_id_now(void)
 {
     TIME_ZONE_INFORMATION tz;
-    return tt_get_tz_override(&tz) ? set_zone_id(tz) : host_zone_id();
+    return zone_in_use(&tz) ? set_zone_id(tz) : host_zone_id();
 }
 static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
@@ -661,11 +725,40 @@ bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], W
     WCHAR win[128];
     return tt_nls_tz_key(win, 128) > 0;   /* false: the key is tzname's ("+03"), not a Windows zone ID */
 }
+static bool same_zone(const TIME_ZONE_INFORMATION &a, const TIME_ZONE_INFORMATION &b)
+{
+    return a.Bias == b.Bias && a.StandardBias == b.StandardBias && a.DaylightBias == b.DaylightBias && !memcmp(&a.StandardDate, &b.StandardDate, sizeof a.StandardDate)
+        && !memcmp(&a.DaylightDate, &b.DaylightDate, sizeof a.DaylightDate) && wcs_eq(a.StandardName, b.StandardName) && wcs_eq(a.DaylightName, b.DaylightName);
+}
+/* timezones.h. The PC's own zone set again: the zone follows the PC's from then on */
+void tt_zone_set(uint32_t kind, const void *zone)
+{
+    tt_set_zone z = {}; DYNAMIC_TIME_ZONE_INFORMATION d = {}; TIME_ZONE_INFORMATION host; WCHAR key[128];
+    memcpy(&d, zone, kind == 2 ? sizeof z.zone : sizeof d.tz);
+    d.tz.StandardName[31] = d.tz.DaylightName[31] = d.TimeZoneKeyName[127] = 0;
+    static_assert(sizeof d == sizeof z.zone, "DYNAMIC_TIME_ZONE_INFORMATION");
+    memcpy(z.zone, &d, sizeof d);
+    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+    zone_for_year(tm.tm_year + 1900, &host, key);
+    const bool own = same_zone(d.tz, host) && (kind == 1 || (!d.DynamicDaylightTimeDisabled && wcs_eq(d.TimeZoneKeyName, key)));
+    z.kind = own ? 0 : kind; z.boot = tt_system_cookie();
+    tt_zone_page *p = tt_reg_zone_page(); char path[PATH_MAX];
+    tt::ScopedFlockFd f(p && (size_t)snprintf(path, sizeof path, "%s/registry.gen", tt_prefix) < sizeof path ? open(path, O_RDWR | O_CLOEXEC) : -1);
+    if (!f.lock_for(LOCK_EX, 1000)) {
+        const uint32_t n = __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE) + 1;
+        memcpy(&p->slot[n & 1], &z, sizeof z);
+        __atomic_store_n(&p->changes, n, __ATOMIC_RELEASE);
+        f.close();
+        tt_zone_look();
+    } else zone_apply(z);   /* a prefix that cannot be written: for this process only */
+    tt_kuser_zone_changed();
+}
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
     if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    if (tt_get_tz_override(tz)) return set_zone_id(*tz);
+    tt_zone_look();
+    if (tt_get_tz_override(tz)) return tt_tz_id_now();
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, tz, nullptr);
 }
@@ -674,7 +767,7 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (!tt_mem_writable(dtz, sizeof *dtz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
     memset(dtz, 0, sizeof *dtz);
-    extern bool tt_get_dtz_override(void *dtzi_out);
+    tt_zone_look();
     if (tt_get_dtz_override(dtz)) return dtz->DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(dtz->tz);
     if (tt_get_tz_override(&dtz->tz)) return set_zone_id(dtz->tz);
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
@@ -688,7 +781,10 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out) || (dtz && !tt_mem_readable(dtz, sizeof *dtz))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     WCHAR key[128] = {};
-    TIME_ZONE_INFORMATION tz;
+    TIME_ZONE_INFORMATION tz; DYNAMIC_TIME_ZONE_INFORMATION set;
+    tt_zone_look();
+    if (!dtz && tt_get_dtz_override(&set)) dtz = &set;
+    else if (!dtz && tt_get_tz_override(&tz)) { *out = tz; return TRUE; }
     zone_for_year(year, &tz, key);
     if (dtz && dtz->TimeZoneKeyName[0] && !wcs_eq(dtz->TimeZoneKeyName, key)) {
         uint8_t tzi[44];
@@ -698,7 +794,7 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
             *out = tz;
             return TRUE;
         }
-        if (dtz->DynamicDaylightTimeDisabled || !dtz->tz.StandardName[0]) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        if (dtz != &set && (dtz->DynamicDaylightTimeDisabled || !dtz->tz.StandardName[0])) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
         *out = dtz->tz;
         return TRUE;
     }

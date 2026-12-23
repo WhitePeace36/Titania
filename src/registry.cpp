@@ -6127,6 +6127,13 @@ uint64_t tt_reg_generation(void)
     return g;
 }
 
+/* timezones.h: the counters are in the first half of the page */
+tt_zone_page *tt_reg_zone_page(void)
+{
+    uint64_t *p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
+    return p ? (tt_zone_page *)((uint8_t *)p + TT_ZONE_PAGE_AT) : nullptr;
+}
+
 /* Titania's own per-prefix values below HKLM\SECURITY\Runtime (src/fingerprint.cpp: the reported clock, volume serials),
  * which the registry API does not open for programs */
 bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dword, std::string *sz)

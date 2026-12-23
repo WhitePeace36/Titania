@@ -360,7 +360,7 @@ uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and Inte
 uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
 static uint32_t tz_changes;                     /* tt_zone_changes then */
-extern uint32_t tt_zone_changes; void tt_host_zone_look(void);   /* kernel32.cpp */
+extern uint32_t tt_zone_changes; bool tt_zone_news(void); void tt_zone_look(void); void tt_host_zone_look(void);   /* kernel32.cpp */
 /* by_program: a thread of the program whose wait ended: the updater, woken next, looks at the time zone (glibc asks
  * the file system for it) */
 static void update_clocks_locked(bool by_program)
@@ -401,7 +401,7 @@ static void update_clocks_locked(bool by_program)
     if (it < it_last) it = it_last;
     it_last = it;
     bool tz = !by_program && (!tz_updated || it - tz_updated >= 10000000 ||   /* once a second, whatever the period */
-                              tz_changes != __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE));
+                              tz_changes != __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE) || tt_zone_news());
     ks_write(0x008, it);                            /* InterruptTime */
     if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
     uint64_t st = filetime_now();
@@ -414,7 +414,7 @@ static void update_clocks_locked(bool by_program)
     __atomic_store_n((uint32_t *)(rw + 0x000), (uint32_t)ms, __ATOMIC_RELEASE);   /* TickCountLowDeprecated */
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
-        tt_host_zone_look();
+        tt_zone_look(); tt_host_zone_look();
         tz_changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
         ks_write(0x020, (uint64_t)(-(int64_t)tt_local_offset(time(NULL)) * 10000000));   /* TimeZoneBias: UTC - local */
         extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
@@ -426,6 +426,8 @@ static void update_clocks_locked(bool by_program)
 }
 
 static void update_clocks(void) { tt::ScopedLock l(update_lock); update_clocks_locked(false); }
+/* this process changed the zone: the page has it when the call returns */
+void tt_kuser_zone_changed(void) { tt::ScopedLock l(update_lock); if (rw) update_clocks_locked(false); }
 static void set_state_locked(clock_state s) { __atomic_store_n(&state, s, __ATOMIC_RELEASE); __atomic_store_n(&tt_kuser_mapped, s == CLOCK_RUNS, __ATOMIC_RELEASE); }
 static void kick(void)   /* the updater looks at the state and the periods again */
 {
