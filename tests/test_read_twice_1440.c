@@ -93,15 +93,15 @@ static void take_away(const char *w)   /* what frees the cells must fail while t
     asked++;
 }
 /* Win11 26100 (sweep166): Redim, DestroyData, Destroy and SetRecordInfo hold no lock, and what is called for the array there succeeds */
-static int inside;   /* what the first of them calls: nothing, Redim, DestroyData, Destroy, DestroyDescriptor */
+static int inside;   /* what the first of them calls: nothing, Redim, DestroyData, Destroy, DestroyDescriptor, Redim and DestroyData */
 static void let_go(const char *w)
 {
     (void)w;
     SAFEARRAYBOUND one = { 1, 0 };
     if (asked++) return;   /* (the array can be gone) */
     CHECK(arr->cLocks == 0 && SafeArrayLock(arr) == S_OK && SafeArrayUnlock(arr) == S_OK);
-    if (inside == 1) CHECK(SafeArrayRedim(arr, &one) == S_OK);
-    if (inside == 2) CHECK(SafeArrayDestroyData(arr) == S_OK);
+    if (inside == 1 || inside == 5) CHECK(SafeArrayRedim(arr, &one) == S_OK);
+    if (inside == 2 || inside == 5) CHECK(SafeArrayDestroyData(arr) == S_OK);
     if (inside == 3) CHECK(SafeArrayDestroy(arr) == S_OK);
     if (inside == 4) CHECK(SafeArrayDestroyDescriptor(arr) == S_OK);
 }
@@ -264,7 +264,7 @@ static void left_locked(int how)
         if (i == 8) { CHECK(((IRecordInfo **)arr)[-1] == &rinfo && ri_refs == 1); ((IRecordInfo **)arr)[-1] = NULL; }   /* (as PutElement) */
         if (a != arr) CHECK(SafeArrayDestroy(a) == S_OK);
         CHECK(SafeArrayDestroy(arr) == S_OK);
-        if (how < 2 && (i == 5 || i == 6)) CHECK(ri_refs == 1);   /* nothing keeps the descriptor */
+        if (i == 5 || i == 6) CHECK(ri_refs == 1);   /* nothing keeps the descriptor */
         if (i == 11 || i == 14) CHECK(ob[3].refs == 1);
         if (i == 16) CHECK(ri_refs == 1);
         if (fails != before) printf("  in call %d, %s\n", i, leave_at);
@@ -321,7 +321,7 @@ static void release(void)
     /* the calls without a lock, and what the program can call for the array in them: each object is released once, the array is
      * freed once (an inner Destroy or DestroyDescriptor: not recorded, inferred from the inner DestroyData) */
     static const int without[] = { 5, 6, 8, 11, 14, 16, -1 };   /* -1: Destroy */
-    for (int n = 0; n < 7; n++) for (inside = 0; inside < 5; inside++) {
+    for (int n = 0; n < 7; n++) for (inside = 0; inside < 6; inside++) {
         const int i = without[n], before = fails;
         op(i < 0 ? 11 : i, 1); if (!arr) return;
         if (i < 0) { for (int k = 0; k < 4; k++) CHECK(ob[k].refs == 2); }
@@ -329,10 +329,10 @@ static void release(void)
         if (i < 0) op_hr = SafeArrayDestroy(arr); else op(i, 0);
         on_call = NULL;
         CHECK(op_hr == S_OK && asked >= 1);
-        const BOOL gone = i < 0 || i == 16 || inside >= 3;
+        const BOOL gone = i < 0 || i == 16 || inside == 3 || inside == 4;
         if (!gone) {
-            CHECK(arr->cLocks == 0 && !arr->pvData == (i == 6 || inside == 2));
-            CHECK(arr->rgsabound[0].cElements == (inside == 1 ? 1 : i == 6 || i == 8 ? 4 : 3));
+            CHECK(arr->cLocks == 0 && !arr->pvData == (i == 6 || inside == 2 || inside == 5));
+            CHECK(arr->rgsabound[0].cElements == (inside == 1 || inside == 5 ? 1 : i == 6 || i == 8 ? 4 : 3));
             if (i == 8) CHECK(((IRecordInfo **)arr)[-1] == &rinfo2);
             CHECK(SafeArrayDestroy(arr) == S_OK);
         }
@@ -356,6 +356,60 @@ static void release(void)
     CHECK(SafeArrayDestroyData(arr) == S_OK && V_VT(cell) == VT_EMPTY && !V_ARRAY(cell) && inner->cLocks == 1 && ob[1].refs == 1);
     arr->fFeatures &= ~FADF_STATIC;
     CHECK(SafeArrayUnlock(inner) == S_OK && SafeArrayDestroy(inner) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
+}
+
+/* a child that looks itself up in its last Release: the array is there, with the objects that are not released yet */
+static int in_variants;
+static IUnknown *cell_object(void *data, LONG k)
+{
+    if (!in_variants) return ((IUnknown **)data)[k];
+    return V_VT((VARIANT *)data + k) == VT_UNKNOWN ? V_UNKNOWN((VARIANT *)data + k) : NULL;
+}
+static void look_up(const char *w)
+{
+    if (strcmp(w, "Release")) return;
+    void *data = NULL; LONG k = asked++;
+    CHECK(SafeArrayAccessData(arr, &data) == S_OK && data);
+    if (!data) return;
+    for (LONG i = 0; i < 4; i++) CHECK(cell_object(data, i) == (i > k ? (IUnknown *)&ob[i] : NULL));   /* (its own cell: inferred) */
+    CHECK(SafeArrayUnaccessData(arr) == S_OK && arr->rgsabound[0].cElements == 4);
+    for (LONG i = k; i < 4; i++) {
+        VARIANT v; VariantInit(&v);
+        CHECK(SafeArrayGetElement(arr, &i, in_variants ? (void *)&v : (void *)&V_UNKNOWN(&v)) == S_OK);
+        CHECK((in_variants && V_VT(&v) != VT_UNKNOWN ? NULL : V_UNKNOWN(&v)) == (i > k ? (IUnknown *)&ob[i] : NULL));
+        if (i > k) ob[i].refs--;
+    }
+}
+static DWORD WINAPI destroys(void *all) { if (all) SafeArrayDestroy(arr); else SafeArrayDestroyData(arr); return 1; }
+static void lookup(void)
+{
+    void *h = AddVectoredExceptionHandler(1, veh);
+    for (in_variants = 0; in_variants < 2; in_variants++) for (int all = 0; all < 2; all++) {
+        op(in_variants ? 12 : 9, 1); if (!arr) return;
+        asked = 0; on_call = look_up;
+        CHECK((all ? SafeArrayDestroy(arr) : SafeArrayDestroyData(arr)) == S_OK && asked == 4);
+        on_call = NULL;
+        if (!all) CHECK(!arr->pvData && SafeArrayDestroy(arr) == S_OK);
+        for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+        /* the first Release does not come back: a second Destroy releases the others */
+        for (leave_how = 0; leave_how < 3; leave_how++) {
+            int before = fails;
+            op(in_variants ? 12 : 9, 1); if (!arr) return;
+            leave_at = "Release"; asked = 0; on_call = leave;
+            if (leave_how < 2) CHECK(LEFT(destroys((void *)(INT_PTR)all)));
+            else {
+                HANDLE t = CreateThread(NULL, 0, destroys, (void *)(INT_PTR)all, 0, NULL); DWORD code = 0;
+                CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 7); CloseHandle(t);
+            }
+            on_call = NULL;
+            CHECK(asked == 1 && ob[0].refs == 1 && ob[1].refs == 2 && arr->cLocks == 0 && arr->pvData);
+            CHECK(SafeArrayDestroy(arr) == S_OK);
+            for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+            if (fails != before) printf("  variants %d, Destroy %d, left by %d\n", in_variants, all, leave_how);
+        }
+    }
+    RemoveVectoredExceptionHandler(h);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
@@ -884,7 +938,7 @@ int main(int argc, char **argv)
         { "safearray", safearray }, { "cells", cells }, { "variant", variant }, { "byref", byref },
         { "env", env }, { "rtlenv", rtlenv }, { "convert", convert }, { "expand", expand }, { "script", script }, { "setup", setup },
         { "patch", patch }, { "mapi", mapi }, { "trust", trust }, { "stretch", stretch }, { "decode", decode },
-        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "conversion", conversion }, { "key", key },
+        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "conversion", conversion }, { "key", key },
         { "image", image }, { "codec", codec }, { "codecrace", codecrace } };
     setvbuf(stdout, NULL, _IONBF, 0);
     int ran = 0;
