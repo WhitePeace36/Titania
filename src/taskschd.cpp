@@ -1794,19 +1794,22 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     {
         if (!count || !times) return E_POINTER;
         *times = nullptr;
-        /* (Windows 26100, sweep156 runs.GetRunTimes) the runs after start, up to and with end; no start, or one of zeros, is now;
-         * 4062 runs at most (65,000 bytes of them); S_FALSE: there are more up to the end.
+        /* (Windows 26100, sweep156 runs.GetRunTimes) the runs after start, up to and with end; 4062 runs at most
+         * (65,000 bytes of them); S_FALSE: there are more up to the end.
+         * Inferred, not recorded: no start, or one of zeros, is the start of time (MS-TSCH 3.2.5.4.16 for NULL; recorded is
+         * that there are runs); 4062 with an end too; an end of zeros is an impossible date; 41305 without a time
+         * trigger (MS-TSCH); 41304 when all of them are disabled.
          * bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
         static const SYSTEMTIME_ zero = {};
         const size_t most = 65000 / sizeof(SYSTEMTIME_);
-        int64_t a = (int64_t)time(nullptr), b = TS_NEVER;
+        int64_t a = wall_time(1601, 1, 1, 0, 0, 0) - 1, b = TS_NEVER;   /* (a SYSTEMTIME's first) */
         if ((start && memcmp(start, &zero, sizeof zero) && !parse_systime(&start->y, &a)) || (end && !parse_systime(&end->y, &b))) { *count = 0; return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         const size_t want = *count ? std::min<size_t>(*count, most) : most;
         std::vector<int64_t> got;
         std::vector<std::pair<Node *, int64_t>> each;   /* a trigger and its next run, which holds until it is over */
-        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) each.push_back({ k, TS_NEVER });
+        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) each.push_back({ k, TS_NEVER });
         while (got.size() <= want) {   /* (one more than wanted: are there more?) */
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
@@ -1820,7 +1823,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         const bool more = got.size() > want;
         if (more) got.pop_back();
         *count = (DWORD)got.size();
-        if (got.empty()) return SCHED_S_TASK_NO_MORE_RUNS;
+        if (got.empty()) return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
         size_t nb = got.size() * sizeof(SYSTEMTIME_);
         *times = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
         if (!*times) { *count = 0; return E_OUTOFMEMORY; }
