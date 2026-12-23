@@ -1,6 +1,6 @@
 /*
  * Topic 549: kernelbase.dll Wave KB-4 — 56 NLS, Locale, MUI, TimeZone, String,
- * Console & Shlwapi exports regression test (21 shared kernel32 + 35 kb-only).
+ * Console & Shlwapi exports regression test (18 shared kernel32 + 38 kb-only).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -48,7 +48,7 @@ typedef struct {
     };
 } T_EVENT_DATA_DESC;
 
-static const char *const kShared21[] = {
+static const char *const kShared18[] = {
     /* Documented shared (5) */
     "GetDurationFormatEx",
     "GetStringScripts",
@@ -61,10 +61,8 @@ static const char *const kShared21[] = {
     "GetConsoleAliasesA",
     "GetConsoleAliasesW",
     "SetLastConsoleEventActive",
-    /* Undocumented shared (11) */
-    "GetCPFileNameFromRegistry",
+    /* Undocumented shared (8) */
     "GetEraNameCountedString",
-    "IsTimeZoneRedirectionEnabled",
     "LoadStringBaseExW",
     "NlsCheckPolicy",
     "NlsEventDataDescCreate",
@@ -72,14 +70,16 @@ static const char *const kShared21[] = {
     "NlsUpdateLocale",
     "NlsUpdateSystemLocale",
     "NlsWriteEtwEvent",
-    "SetClientTimeZoneInformation",
 };
 
-static const char *const kKbOnly35[] = {
+static const char *const kKbOnly38[] = {
     /* Documented kb-only (2) */
     "LoadStringByReference",
     "StrChrNIW",
-    /* Undocumented kb-only (33) */
+    /* Undocumented kb-only (36; the first 3: recorded, q1440_exports_x64/x86.tsv) */
+    "GetCPFileNameFromRegistry",
+    "IsTimeZoneRedirectionEnabled",
+    "SetClientTimeZoneInformation",
     "CloseGlobalizationUserSettingsKey",
     "GetCPHashNode",
     "GetCalendar",
@@ -129,25 +129,25 @@ static void *get_k32(const char *name)
 
 static void test_resolution_and_hygiene(void)
 {
-    printf("1. Resolution & kernelbase/kernel32 hygiene (21 shared + 35 kb-only = 56)\n");
+    printf("1. Resolution & kernelbase/kernel32 hygiene (18 shared + 38 kb-only = 56)\n");
     HMODULE kb  = GetModuleHandleA("kernelbase.dll");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(kb != NULL, "kernelbase.dll loaded");
     CHECK(k32 != NULL, "kernel32.dll loaded");
-    CHECK(sizeof(kShared21) / sizeof(kShared21[0]) == 21, "shared count == 21");
-    CHECK(sizeof(kKbOnly35) / sizeof(kKbOnly35[0]) == 35, "kb-only count == 35");
+    CHECK(sizeof(kShared18) / sizeof(kShared18[0]) == 18, "shared count == 18");
+    CHECK(sizeof(kKbOnly38) / sizeof(kKbOnly38[0]) == 38, "kb-only count == 38");
 
-    for (size_t i = 0; i < sizeof(kShared21) / sizeof(kShared21[0]); i++) {
-        void *pkb  = (void *)GetProcAddress(kb, kShared21[i]);
-        void *pk32 = (void *)GetProcAddress(k32, kShared21[i]);
-        CHECK(pkb != NULL, "shared %s missing on kernelbase", kShared21[i]);
-        CHECK(pk32 != NULL, "shared %s missing on kernel32", kShared21[i]);
+    for (size_t i = 0; i < sizeof(kShared18) / sizeof(kShared18[0]); i++) {
+        void *pkb  = (void *)GetProcAddress(kb, kShared18[i]);
+        void *pk32 = (void *)GetProcAddress(k32, kShared18[i]);
+        CHECK(pkb != NULL, "shared %s missing on kernelbase", kShared18[i]);
+        CHECK(pk32 != NULL, "shared %s missing on kernel32", kShared18[i]);
     }
-    for (size_t i = 0; i < sizeof(kKbOnly35) / sizeof(kKbOnly35[0]); i++) {
-        void *pkb  = (void *)GetProcAddress(kb, kKbOnly35[i]);
-        void *pk32 = (void *)GetProcAddress(k32, kKbOnly35[i]);
-        CHECK(pkb != NULL, "kb-only %s missing on kernelbase", kKbOnly35[i]);
-        CHECK(pk32 == NULL, "kb-only %s leaked onto kernel32", kKbOnly35[i]);
+    for (size_t i = 0; i < sizeof(kKbOnly38) / sizeof(kKbOnly38[0]); i++) {
+        void *pkb  = (void *)GetProcAddress(kb, kKbOnly38[i]);
+        void *pk32 = (void *)GetProcAddress(k32, kKbOnly38[i]);
+        CHECK(pkb != NULL, "kb-only %s missing on kernelbase", kKbOnly38[i]);
+        CHECK(pk32 == NULL, "kb-only %s leaked onto kernel32", kKbOnly38[i]);
     }
 }
 
@@ -402,8 +402,8 @@ static void test_timezones(void)
 
     sdtz_t pSDTZ  = (sdtz_t)get_k32("SetDynamicTimeZoneInformation");
     sdtz_t pSCDTZ = (sdtz_t)get_kb("SetClientDynamicTimeZoneInformation");
-    sctz_t pSCTZ  = (sctz_t)get_k32("SetClientTimeZoneInformation");
-    itzr_t pITZR  = (itzr_t)get_k32("IsTimeZoneRedirectionEnabled");
+    sctz_t pSCTZ  = (sctz_t)get_kb("SetClientTimeZoneInformation");
+    itzr_t pITZR  = (itzr_t)get_kb("IsTimeZoneRedirectionEnabled");
     itzc_t pITZC  = (itzc_t)get_kb("InvalidateTzSpecificCache");
     CHECK(pSDTZ && pSCDTZ && pSCTZ && pITZR && pITZC, "TZ APIs resolved");
     if (!pSDTZ || !pSCDTZ || !pSCTZ || !pITZR || !pITZC) return;
@@ -591,7 +591,7 @@ static void test_strchr_and_codepage(void)
 
     strchrniw_t pNIW = (strchrniw_t)get_kb("StrChrNIW");
     strchra_mb_t pMB = (strchra_mb_t)get_kb("StrChrA_MB");
-    gcpfn_t pCPFN    = (gcpfn_t)get_k32("GetCPFileNameFromRegistry");
+    gcpfn_t pCPFN    = (gcpfn_t)get_kb("GetCPFileNameFromRegistry");
     gcphn_t pCPHN    = (gcphn_t)get_kb("GetCPHashNode");
     smb2wc_t pSMB    = (smb2wc_t)get_kb("SpecialMBToWC");
     CHECK(pNIW && pMB && pCPFN && pCPHN && pSMB, "String/CP APIs resolved");

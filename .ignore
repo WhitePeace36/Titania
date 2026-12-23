@@ -9,6 +9,7 @@ src/messages.inc
 src/uia_ids.h
 src/wic_guids.h
 src/kernelbase_only.inc
+tests/kernel_exports_26100.inc
 src/eat_shared_names.inc
 build*/codepage_tables.inc
 build*/vk_thunks.inc

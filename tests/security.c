@@ -1161,10 +1161,10 @@ static void test_impersonation(void)
         /* a primary token is no impersonation token */
         SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership(proc, bu, &member) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
         SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership((HANDLE)0xdead0, bu, &member) && GetLastError() == ERROR_INVALID_HANDLE);
-        /* CheckTokenMembershipEx (kernelbase only). Bug: it was missing, and on i386 the import stub returned without
+        /* CheckTokenMembershipEx (kernelbase and kernel32: recorded, q1440_exports_x64/x86.tsv). Bug: it was missing, and on i386 the import stub returned without
          * popping its 16 argument bytes (GameInputRedist.dll crashed); the esp check pins the stdcall cleanup */
         BOOL (WINAPI *ctm_ex)(HANDLE, PSID, DWORD, BOOL *) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CheckTokenMembershipEx");
-        CHECK(ctm_ex && !GetProcAddress(GetModuleHandleA("kernel32.dll"), "CheckTokenMembershipEx"));
+        CHECK(ctm_ex && GetProcAddress(GetModuleHandleA("kernel32.dll"), "CheckTokenMembershipEx"));
         /* nor advapi32 (review 146 L6; bug: its table listed it); the API set has it */
         CHECK(!GetProcAddress(LoadLibraryA("advapi32.dll"), "CheckTokenMembershipEx"));
         HMODULE secbase = LoadLibraryA("api-ms-win-security-base-l1-2-0.dll");

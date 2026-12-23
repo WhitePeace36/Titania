@@ -90,39 +90,25 @@ static void test_resolution_and_hygiene(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(kb != NULL && k32 != NULL, "base modules missing");
 
-    /* All 43 kernelbase-only exports in this wave (must exist on kernelbase, NOT kernel32) */
+    /* The 28 kernelbase-only exports in this wave (must exist on kernelbase, NOT kernel32) */
     static const char *const kb_only_names[] = {
-        "AddResourceAttributeAce",
-        "AddScopedPolicyIDAce",
-        "CeipIsOptedIn",
-        "CheckAllowDecryptedRemoteDestinationPolicy",
         "CheckGroupPolicyEnabled",
-        "CheckTokenCapability",
-        "CreateEnclave",
         "DecodeRemotePointer",
         "DelayLoadFailureHookLookup",
         "EncodeRemotePointer",
-        "GetCachedSigningLevel",
         "GetIsEdpEnabled",
-        "GetMemoryErrorHandlingCapabilities",
         "GetOsManufacturingMode",
         "GetOsSafeBootMode",
         "GetProcAddressForCaller",
         "GuardCheckLongJumpTarget",
-        "InitializeEnclave",
-        "InstallELAMCertificateInfo",
         "IsDeveloperModeEnabled",
         "IsDeveloperModePolicyApplied",
         "IsSideloadingEnabled",
         "IsSideloadingPolicyApplied",
-        "LoadEnclaveData",
         "LoadEnclaveImageA",
         "LoadEnclaveImageW",
         "QueryOptionalDelayLoadedAPI",
-        "RegisterBadMemoryNotification",
-        "ResolveDelayLoadsFromDll",
         "RsopLoggingEnabledInternal",
-        "SetComputerNameEx2W",
         "SetIsDeveloperModeEnabled",
         "SetIsSideloadingEnabled",
         "SetProcessValidCallTargets",
@@ -130,7 +116,6 @@ static void test_resolution_and_hygiene(void)
         "SharedLocalIsEnabled",
         "SubscribeEdpEnabledStateChange",
         "TerminateProcessOnMemoryExhaustion",
-        "UnregisterBadMemoryNotification",
         "UnsubscribeEdpEnabledStateChange",
         "WTSGetServiceSessionId",
         "WTSIsServerContainer",
@@ -143,8 +128,23 @@ static void test_resolution_and_hygiene(void)
         CHECK(pk32 == NULL, "kernel32!%s leaked (must be kernelbase-only)", kb_only_names[i]);
     }
 
-    /* All 10 shared kernelbase + kernel32 exports in this wave */
+    /* All 25 shared kernelbase + kernel32 exports in this wave (the first 15: recorded, q1440_exports_x64/x86.tsv) */
     static const char *const shared_names[] = {
+        "AddResourceAttributeAce",
+        "AddScopedPolicyIDAce",
+        "CeipIsOptedIn",
+        "CheckAllowDecryptedRemoteDestinationPolicy",
+        "CheckTokenCapability",
+        "CreateEnclave",
+        "GetCachedSigningLevel",
+        "GetMemoryErrorHandlingCapabilities",
+        "InitializeEnclave",
+        "InstallELAMCertificateInfo",
+        "LoadEnclaveData",
+        "RegisterBadMemoryNotification",
+        "ResolveDelayLoadsFromDll",
+        "SetComputerNameEx2W",
+        "UnregisterBadMemoryNotification",
         "GetProcessorSystemCycleTime",
         "IsProcessCritical",
         "QueryProcessAffinityUpdateMode",

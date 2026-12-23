@@ -113,9 +113,23 @@ static const char *const kAll108[] = {
     "UpdatePackageStatusForUser",
 };
 
+/* recorded on 26100 (q1440_exports_x64/x86.tsv): kernel32 exports these 16 too, and none of the others */
+static BOOL in_kernel32(const char *name)
+{
+    static const char *const shared[16] = {
+        "AppXGetOSMaxVersionTested", "ClosePackageInfo", "FindPackagesByPackageFamily", "FormatApplicationUserModelId",
+        "GetAppContainerAce", "GetAppContainerNamedObjectPath", "GetApplicationUserModelId", "GetPackageApplicationIds",
+        "GetPackageId", "GetPackageInfo", "GetStagedPackagePathByFullName", "GetSystemAppDataKey",
+        "OpenPackageInfoByFullName", "PackageFamilyNameFromFullName", "PackageNameAndPublisherIdFromFamilyName",
+        "ParseApplicationUserModelId",
+    };
+    for (int i = 0; i < 16; i++) if (!strcmp(name, shared[i])) return TRUE;
+    return FALSE;
+}
+
 static void test_resolution_and_hygiene(void)
 {
-    printf("1. All 108 KB-2 exports present on kernelbase.dll & absent from kernel32.dll\n");
+    printf("1. All 108 KB-2 exports present on kernelbase.dll, 16 of them & no others on kernel32.dll\n");
     HMODULE kb  = GetModuleHandleA("kernelbase.dll");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(kb != NULL && k32 != NULL, "module handles");
@@ -125,7 +139,8 @@ static void test_resolution_and_hygiene(void)
         void *p_kb  = (void *)GetProcAddress(kb, kAll108[i]);
         void *p_k32 = (void *)GetProcAddress(k32, kAll108[i]);
         CHECK(p_kb != NULL, "missing kernelbase!%s", kAll108[i]);
-        CHECK(p_k32 == NULL, "leaked into kernel32!%s", kAll108[i]);
+        if (in_kernel32(kAll108[i])) CHECK(p_k32 != NULL, "missing kernel32!%s", kAll108[i]);
+        else CHECK(p_k32 == NULL, "leaked into kernel32!%s", kAll108[i]);
     }
 }
 

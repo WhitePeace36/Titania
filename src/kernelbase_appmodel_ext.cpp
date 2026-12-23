@@ -9,8 +9,8 @@
  *   4. PSM — Process State Manager (11)
  *   5. Package Context / Status / Folder / ProductId (54)
  *
- * All 108 symbols are listed in src/kernelbase_only.inc and registered under
- * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
+ * All 108 symbols are registered under TT_EXPORTS("kernelbase", ...); kernel32.dll has the
+ * 16 of them that are not listed in src/kernelbase_only.inc, as on Windows.
  */
 #include "titania.h"
 #include "util/ascii.h"

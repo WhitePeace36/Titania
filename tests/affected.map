@@ -8970,6 +8970,10 @@ src/xinput.cpp                 ^test_opt_startup_exports_1440\b
 src/crypto.cpp                 ^test_opt_startup_exports_1440\b
 src/ntdll_csr.cpp              ^test_opt_startup_exports_1440\b
 tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b
+src/loader.cpp                 ^test_fix_kernel_exports_1440\b
+src/kernelbase_only.inc        ^test_fix_kernel_exports_1440\b
+tests/kernel_exports_26100.inc ^test_fix_kernel_exports_1440\b
+tests/test_fix_kernel_exports_1440.c ^test_fix_kernel_exports_1440\b
 
 # Wave 1440: guest memory and callbacks under the media locks
 src/dshow_render.cpp           ^wave_1440_media_lock_faults\b

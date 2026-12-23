@@ -9,8 +9,8 @@
  *   4. Quirks — AppCompat Feature Flags (8)
  *   5. Group Policy Internal (22)
  *
- * All 95 symbols are listed in src/kernelbase_only.inc and registered under
- * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
+ * All 95 symbols are registered under TT_EXPORTS("kernelbase", ...); kernel32.dll has the
+ * 4 of them that are not listed in src/kernelbase_only.inc, as on Windows.
  */
 #include "titania.h"
 #include "fingerprint.h"

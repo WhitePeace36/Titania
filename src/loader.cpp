@@ -1000,8 +1000,8 @@ static bool k32_advapi32_name(const char *n)
 {
     static const char *const exact[] = {
         "CreateProcessAsUserA", "CreateProcessAsUserW", "OpenProcessToken", "OpenThreadToken", "SetThreadToken",
-        "RegCloseKey", "RegCreateKeyExA", "RegCreateKeyExW", "RegDeleteKeyExA", "RegDeleteKeyExW",
-        "RegDeleteTreeA", "RegDeleteTreeW", "RegDeleteValueA", "RegDeleteValueW",
+        "RegCloseKey", "RegCopyTreeW", "RegCreateKeyExA", "RegCreateKeyExW", "RegDeleteKeyExA", "RegDeleteKeyExW",
+        "RegDeleteTreeA", "RegDeleteTreeW", "RegDeleteValueA", "RegDeleteValueW", "RegDisablePredefinedCacheEx",
         "RegEnumKeyExA", "RegEnumKeyExW", "RegEnumValueA", "RegEnumValueW", "RegFlushKey",
         "RegGetKeySecurity", "RegGetValueA", "RegGetValueW", "RegLoadKeyA", "RegLoadKeyW",
         "RegLoadMUIStringA", "RegLoadMUIStringW", "RegNotifyChangeKeyValue",
@@ -8341,7 +8341,11 @@ static bool is_ntdll_only(const char *name)
     static const char *const kernel32_rtl[] = { "NtVdm64CreateProcessInternalW", "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace", "RtlCompareMemory",
         "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlIsEcCode", "RtlLookupFunctionEntry",
         "RtlMoveMemory", "RtlPcToFileHeader", "RtlRaiseException", "RtlRestoreContext", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
-        "RtlZeroMemory" };
+        "RtlZeroMemory",
+#ifdef __x86_64__
+        "RtlVirtualUnwind2",
+#endif
+    };
     for (const char *k : kernel32_rtl) if (!strcmp(name, k)) return false;
     return true;
 }

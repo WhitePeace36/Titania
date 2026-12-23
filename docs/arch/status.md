@@ -55,7 +55,7 @@
   calls, exception and APC dispatch and a new thread's start, matching Windows 10/11; also set in another process.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
   crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
-  exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).
+  exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from the export tables of Windows 10.0.26100).
 - Overlapped sockets: one epoll reactor drives `WSAEventSelect`, overlapped operations
   (event, IOCP, APC completion), `AcceptEx`/`ConnectEx`/`DisconnectEx` and IP Helper.
 - Cross-process kernel objects:
