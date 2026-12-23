@@ -518,7 +518,7 @@ ustr decode_text(const std::string &d)
         for (size_t i = 1; i < sample; i += 2) zeros += !p[i];
         if (zeros * 2 >= sample / 2 + 1 && zeros >= 2) return ustr((const char16_t *)p, n / 2);
     }
-    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return msi::u16(d.c_str() + 3);
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) return tt_utf8_to_u16(d.substr(3));
     return msi::cp_decode(d, 0);
 }
 bool read_file(const ustr &win, std::string &out, DWORD &err)
