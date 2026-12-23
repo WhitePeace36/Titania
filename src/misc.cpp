@@ -1126,6 +1126,8 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     else {
         /* Win11: check handles/APCs first so already-signaled handles or queued APCs return without pumping */
         r = wfmo(n, hs, all, 0, alertable);
+        /* COWAIT_DISPATCH_WINDOW_MESSAGES: Windows 11, sweep169 CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.* */
+        if (r == WAIT_TIMEOUT && (flags & 0x10)) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
         if (r == WAIT_TIMEOUT) {
             constexpr UINT WM_ORPC_MSG = 0x0400 + 0x2C7;
             constexpr UINT WM_QUIT_MSG = 0x0012;
