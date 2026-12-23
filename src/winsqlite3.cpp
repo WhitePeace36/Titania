@@ -3898,9 +3898,8 @@ static WINAPI void tt_sqlite3_win32_sleep(DWORD ms)
 
 static WINAPI void tt_sqlite3_win32_write_debug(const char *zBuf, int nBuf)
 {
-    if (!zBuf || nBuf <= 0 || !probe_in_ptr(zBuf, static_cast<size_t>(nBuf))) return;
-    std::string s(zBuf, static_cast<size_t>(nBuf));
-    TT_TRACE("winsqlite3: %s", s.c_str());
+    if (__builtin_expect(tt_debug, 0) && zBuf && nBuf > 0 && probe_in_ptr(zBuf, static_cast<size_t>(nBuf)))
+        TT_TRACE("winsqlite3: %.*s", nBuf, zBuf);
 }
 
 /* ==========================================================================

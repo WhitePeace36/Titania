@@ -323,7 +323,7 @@ DWORD WINAPI render_thread(void *)
         else aud.lag += (raw - aud.lag) * 0.05;
         if (aud.lag - aud.inserted > g.rate / 100) { dump_gap(aud.lag - aud.inserted); aud.inserted = aud.lag; }
     };
-    bool stats_on = getenv("TITANIA_MIDI_STATS") != nullptr;
+    const bool stats_on = tt_debug || getenv("TITANIA_MIDI_STATS");   /* else no clock is read and nothing counted for the line at the end */
     Stats st;
     static uint8_t scratch[MAX_SYSEX];
     float master = 1.0f;
@@ -468,7 +468,7 @@ DWORD WINAPI render_thread(void *)
         out = (float *)buf;
         pos = 0; seg = 0; in_block = true;
         bool any = false;
-        uint64_t s0 = tt_monotonic_100ns();
+        uint64_t s0 = stats_on ? tt_monotonic_100ns() : 0;
         uint32_t r = g.r.load(std::memory_order_relaxed), w = g.w.load(std::memory_order_acquire);
         while (r != w) {
             uint32_t head; uint64_t stamp;
@@ -483,7 +483,7 @@ DWORD WINAPI render_thread(void *)
                  * 200 ms). Much later (an application stalling in a stream callback, a server outage)
                  * is no reason to delay everything after it (bug: the latency grew by the whole
                  * lateness, without a bound) */
-                if (off < -1) { st.late++; if (!fixed_lat && -off < rate / 20) lat = std::min<int64_t>(lat + (int64_t)(-off) + rate / 1000, rate / 5); }
+                if (off < -1) { if (stats_on) st.late++; if (!fixed_lat && -off < rate / 20) lat = std::min<int64_t>(lat + (int64_t)(-off) + rate / 1000, rate / 5); }
                 off = 0;
             }
             last_target = target;
@@ -501,10 +501,15 @@ DWORD WINAPI render_thread(void *)
         if (!quiet) quiet_since = 0; else if (!quiet_since) quiet_since = t0;
         bool silent = quiet && pos == 0 && t0 - quiet_since > 20000000;
         if (!silent) { if (room > pos) e->render(out + 2 * pos, room - pos); }
-        uint64_t sdt = tt_monotonic_100ns() - s0;
+        uint64_t sdt = stats_on ? tt_monotonic_100ns() - s0 : 0;
         if (!silent) gain(seg, room);
         else set_gain(false);
-        uint64_t dt = tt_monotonic_100ns() - t0;   /* the dump (a debug aid) is not counted */
+        if (__builtin_expect(stats_on, 0)) {
+            uint64_t dt = tt_monotonic_100ns() - t0;   /* the dump (a debug aid) is not counted */
+            st.calls++; st.total += dt; st.frames += room; st.synth_total += sdt;
+            if (dt > st.max) st.max = dt;
+            if (sdt > st.synth_max) st.synth_max = sdt;
+        }
         if (dump >= 0) {
             if (silent) memset(out, 0, (size_t)room * 8);
             ssize_t w;
@@ -513,9 +518,6 @@ DWORD WINAPI render_thread(void *)
         }
         ss.render->ReleaseBuffer(room, silent && dump < 0 ? 2 /* AUDCLNT_BUFFERFLAGS_SILENT */ : 0);
         written += room;
-        st.calls++; st.total += dt; st.frames += room; st.synth_total += sdt;
-        if (dt > st.max) st.max = dt;
-        if (sdt > st.synth_max) st.synth_max = sdt;
         /* nothing sounding for 2 s: stop the stream and sleep until the next event */
         if (silent) {
             if (!idle_since) idle_since = t0;
@@ -528,7 +530,7 @@ DWORD WINAPI render_thread(void *)
     }
     close_session(ss);
     if (dump >= 0) close(dump);
-    if (__builtin_expect(stats_on || tt_debug, 0))
+    if (__builtin_expect(stats_on, 0))
         tt_log("midi: %s synthesiser: %llu render callbacks, %llu frames, average %.1f us, max %.1f us (synthesis average %.1f us, max %.1f us); latency %.1f ms, %llu late events\n",
                e->name(), (unsigned long long)st.calls, (unsigned long long)st.frames, st.calls ? st.total / 10.0 / st.calls : 0.0, st.max / 10.0,
                st.calls ? st.synth_total / 10.0 / st.calls : 0.0, st.synth_max / 10.0, 1000.0 * lat / rate, (unsigned long long)st.late);

@@ -9051,6 +9051,11 @@ tests/test_ldap_shared_1440.c    ^test_ldap_shared_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
 src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b
+tests/test_log_silent_1440.c     ^test_log_silent_1440\b
+src/loader_image.cpp             ^test_log_silent_1440\b
+src/schannel.cpp                 ^test_log_silent_1440\b
+src/xaudio2_codec.cpp            ^test_log_silent_1440\b
+src/util/traced.h                ^keyed_event_probe_508\b
 src/p4_satellites.cpp            ^test_cryptdll_finish_1440\b
 tests/test_cryptdll_finish_1440.c ^test_cryptdll_finish_1440\b
 src/mm_drivers.cpp               ^test_acm_streams_1440\b

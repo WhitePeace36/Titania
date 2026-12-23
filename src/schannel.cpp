@@ -2399,13 +2399,19 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x8000u /* STREAM */ | (c->is_dtls ? ISC_REQ_DATAGRAM : 0u)));
     const int64_t forever = (c->is_dtls && is_new) ? 0ll : 0x7FFFFFFFFFFFFFFFll;
     if (expiry) tt_poke_copy(expiry, &forever, sizeof forever);
-    if (st == SEC_E_OK && c->done && !c->closed) {
+    if (__builtin_expect(tt_debug, 0) && st == SEC_E_OK && c->done && !c->closed) {
         const SSL_CIPHER *ci = SSL_get_current_cipher(c->ssl);
         TT_TRACE("Schannel: %s connected, %s %s\n", c->target.c_str(), SSL_get_version(c->ssl), ci ? SSL_CIPHER_get_name(ci) : "?");
     }
     return st;
 }
 
+__attribute__((noinline, cold)) void trace_ssl_error(const char *api, int e)
+{
+    char buf[256];
+    ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+    tt_log("Schannel: %s: ssl_err=%d %s\n", api, e, buf);
+}
 SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, const SecBufSnap *pre_snap = nullptr)
 {
     ctx_ref c = get_ctx(h);
@@ -2456,15 +2462,13 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, co
         ERR_clear_error();
         int r = SSL_write(c->ssl, rec, (int)db.cbBuffer);
         if (r <= 0) {
-            int e = SSL_get_error(c->ssl, r);
-            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-            tt_log("Schannel: EncryptMessage: ssl_err=%d %s\n", e, buf);
+            if (__builtin_expect(tt_debug, 0)) trace_ssl_error("EncryptMessage", SSL_get_error(c->ssl, r));
             return SEC_E_INTERNAL_ERROR;
         }
         size_t n = BIO_ctrl_pending(c->wb);
         if (n < (size_t)hdr + db.cbBuffer || n - hdr - db.cbBuffer > tb.cbBuffer || n > sizeof rec) {
             BIO_reset(c->wb);
-            tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
+            TT_TRACE("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
             return SEC_E_INTERNAL_ERROR;
         }
         actual_trl = (ULONG)(n - hdr - db.cbBuffer);
@@ -2521,8 +2525,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop, c
             int e = SSL_get_error(c->ssl, r);
             if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
             if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
-            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-            tt_log("Schannel: DecryptMessage: ssl_err=%d %s\n", e, buf);
+            if (__builtin_expect(tt_debug, 0)) trace_ssl_error("DecryptMessage", e);
             return SEC_E_DECRYPT_FAILURE;
         }
         /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE

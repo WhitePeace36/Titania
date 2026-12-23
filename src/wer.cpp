@@ -629,8 +629,7 @@ static WINAPI LONG tt_WerReportSubmit(HANDLE hReportHandle, int consent, DWORD d
 
     pthread_mutex_lock(&rep->lock);
     rep->submitted = true;
-    size_t nfiles = rep->files.size();
-    size_t ndumps = rep->dumps.size();
+    size_t nfiles = tt_debug ? rep->files.size() : 0, ndumps = tt_debug ? rep->dumps.size() : 0;
     pthread_mutex_unlock(&rep->lock);
 
     TT_TRACE("wer: WerReportSubmit(handle=%p, consent=%d, files=%zu, dumps=%zu) -> offline/disabled\n",

@@ -601,7 +601,6 @@ static VkResult tt_wrap_vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, 
         ((PFN_##name)tt_vk_dev_dispatch((void *)harg, spec_idx_##name)) call; \
     }
 
-TT_SPEC_DISP_RET(vkWaitSemaphores, VkResult, d, (VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout), (d, wi, timeout))
 TT_SPEC_DISP_RET(vkCreateSwapchainKHR, VkResult, d, (VkDevice d, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out), (d, ci, a, out))
 TT_SPEC_DISP_VOID(vkDestroySwapchainKHR, d, (VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a), (d, s, a))
 TT_SPEC_DISP_RET(vkGetSwapchainImagesKHR, VkResult, d, (VkDevice d, VkSwapchainKHR s, uint32_t *n, VkImage *imgs), (d, s, n, imgs))
@@ -665,7 +664,6 @@ static void init_dispatch_tables_locked(void)
     int _i = bind_idx(#name); \
     if (_i >= 0) { spec_idx_##name = _i; special_disp[_i] = (void *)tt_vk_spec_disp_##name; } \
 } while (0)
-    REG_SPEC_DISP(vkWaitSemaphores);
     REG_SPEC_DISP(vkCreateSwapchainKHR);
     REG_SPEC_DISP(vkDestroySwapchainKHR);
     REG_SPEC_DISP(vkGetSwapchainImagesKHR);
@@ -826,8 +824,7 @@ static void dev_downgrade_locked(int idx)
  * still routes through any active implicit device layers before reaching the ICD). */
 static bool special_direct_ok(const char *name)
 {
-    return !strcmp(name, "vkWaitSemaphores") ||
-           !strcmp(name, "vkAcquireNextImageKHR") ||
+    return !strcmp(name, "vkAcquireNextImageKHR") ||
            !strcmp(name, "vkAcquireNextImage2KHR") ||
            !strcmp(name, "vkQueuePresentKHR") ||
            !strcmp(name, "vkWaitForPresentKHR") ||
@@ -4190,12 +4187,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     return r;
 }
 
-static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
+/* takes the thunk's place with TITANIA_DEBUG (guest_fn) */
+static __attribute__((cold)) VKT_WINAPI VkResult traced_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
 {
-    PFN_vkWaitSemaphores fn = __atomic_load_n(&tt_real_vkWaitSemaphores, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!tt_debug, 1)) return fn(d, wi, timeout);
-    VkResult r = fn(d, wi, timeout);
-    if (__builtin_expect(tt_debug > 2 || r != VK_SUCCESS, 0))
+    VkResult r = tt_vk_vkWaitSemaphores(d, wi, timeout);
+    if (tt_debug > 2 || r != VK_SUCCESS)
         tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;
@@ -5924,6 +5920,7 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
     return out->head;
 }
 }
+static bool xp_stats;   /* tt_xp_stats(), asked once at the start (tt_vk_host_env_init) */
 static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
 {
     NTSTATUS pst = 0;
@@ -5959,7 +5956,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
      * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
      * becomes each frame's acquire point, which the compositor waits for. */
     VkDevice dev = first->d->dev;
-    bool stats = tt_xp_stats();
+    const bool stats = xp_stats;
     uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     bool cpu_wait = false, waited = false;   /* waited: one of the fallbacks waited although nothing should */
     for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) cpu_wait = !rs[i] || !rs[i]->sync;
@@ -7165,10 +7162,15 @@ static PFN_vkVoidFunction win32_dev_func(const char *name, int *ext_kind_out)
     return NULL;
 }
 
-/* what a program calls: the thunk, with frame times in the log (frame_trace.cpp) its timed version */
+/* what a program calls: the thunk; while logging the one with the line, and with frame times (frame_trace.cpp) its timed version */
+static __attribute__((noinline, cold)) void *guest_fn(const char *name, void *thunk)
+{
+    if (tt_debug && !strcmp(name, "vkWaitSemaphores")) thunk = (void *)traced_vkWaitSemaphores;
+    return tt_frame_vk(name, thunk);
+}
 static PFN_vkVoidFunction guest_thunk(const tt_vk_func *f)
 {
-    return (PFN_vkVoidFunction)(__builtin_expect(tt_frame_trace, 0) ? tt_frame_vk(f->name, f->thunk) : f->thunk);
+    return (PFN_vkVoidFunction)(__builtin_expect(tt_trace_gate, 0) ? guest_fn(f->name, f->thunk) : f->thunk);
 }
 static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInstance inst, const char *name)
 {
@@ -7300,7 +7302,8 @@ static tt_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
 void tt_vk_host_env_init(void)
 {
     tt_frame_trace_init();
-    if (tt_frame_trace) for (size_t i = 0; i < vk_table.count; i++) vk_exports[i].fn = tt_frame_vk(vk_exports[i].name, vk_exports[i].fn);
+    if (tt_trace_gate) for (size_t i = 0; i < vk_table.count; i++) vk_exports[i].fn = guest_fn(vk_exports[i].name, vk_exports[i].fn);
+    xp_stats = tt_xp_stats();
     const char *cur = getenv("LP_NUM_THREADS");
     const char *auto_v = getenv("TITANIA_AUTO_LP_THREADS");
     bool own = !cur || (auto_v && !strcmp(cur, auto_v));
