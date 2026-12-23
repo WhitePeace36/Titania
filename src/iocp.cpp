@@ -311,7 +311,9 @@ TT_AI void publish_count(port *p)
     uint32_t sig = (p->count != 0 ? 1u : 0u) | (p->closed ? PORT_CLOSED_BIT : 0u);
     if (__builtin_expect(sig != p->pub_sig, 0)) {
         p->pub_sig = sig;
-        if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, sig, __ATOMIC_SEQ_CST);   /* Dekker pair with sync.cpp entry_link/obj_signaled */
+        /* Dekker pair with sync.cpp entry_link/obj_signaled. An exchange: gcc -march=i686 makes a SEQ_CST store mov + mfence,
+         * several times an xchg, twice per post/get pair */
+        if (p->obj) (void)__atomic_exchange_n(&p->obj->u.iocp.queued, sig, __ATOMIC_SEQ_CST);
     }
 }
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
@@ -938,12 +940,17 @@ void inflight_end(pending *p)
  * (futex) moves when one is, for the waiters cancel_wait counts */
 uint32_t cancel_left, cancel_seq, cancel_waiters;
 }
+void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
+{
+    if (!__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST)) return;
+    __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+}
 void tt_cancel_finishing(bool begin)
 {
     if (begin) { __atomic_add_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST); return; }
     __atomic_sub_fetch(&cancel_left, 1u, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST)) syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+    tt_cancel_wake();
 }
 namespace {
 
@@ -1494,6 +1501,7 @@ static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWOR
     return any;
 }
 extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only);
+extern bool tt_uring_finishing(const tt_object *o);
 /* the lists first: an operation leaves them and enters cancel_left in one critical section */
 static bool cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
@@ -1527,7 +1535,9 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     bool any = cancel_matching(o, ov, only);
     if (!ov && !only && sio_cancel_on(o)) any = true;   /* CancelIoEx(h, NULL): the synchronous transfers too */
     if (tt_uring_cancel(NULL, o, ov, only)) any = true;
-    if (any) cancel_wait(o, ov, only);
+    /* also for a request that is completing right now: ERROR_NOT_FOUND means that its OVERLAPPED is final (bug: it still
+     * said STATUS_PENDING, and io_uring's thread wrote to it after the program had reused it) */
+    if (any || tt_uring_finishing(o)) cancel_wait(o, ov, only);
     if (tt_http_queue_is(o)) return tt_http_queue_cancel(o, ov, only) || any;
     if (o->type != TT_OBJ_FILE) return any;
     if (o->u.file.pipe && tt_pipe_cancel_conn(o, ov, only, ST_CANCELLED)) any = true;
@@ -1552,14 +1562,16 @@ extern void tt_pipe_last_close(tt_object *o);
 /* the last handle of the object was closed (sync.cpp): every pending operation ends with
  * STATUS_CANCELLED, whichever thread issued it (Windows: IRP_MJ_CLEANUP); on a pipe end with STATUS_PIPE_BROKEN,
  * as NPFS completes the reads, writes and listens it still holds (Win11: ERROR_BROKEN_PIPE, not 995). The operations keep
- * their references until they complete, so the object goes away after the last completion.
+ * their references until they complete, so the object goes away after the last completion. One that is completing
+ * right now is waited for (bug: the program had its packet and closed the handle, but the ring's thread still held the
+ * file: opening it again failed with ERROR_SHARING_VIOLATION, a delete-on-close file still existed).
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
     bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
     bool shared_pipe = pipe && tt_pipe_is_shared(o);
     __atomic_or_fetch(&o->port_flags, (uint8_t)(TT_PORT_IO_CLOSED | (shared_pipe ? TT_PORT_IO_SHARED_CLOSE : 0u)), __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) != 0) {
+    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) != 0 || tt_uring_finishing(o)) {
         DWORD st = (pipe && !shared_pipe) ? ST_PIPE_BROKEN : ST_CANCELLED;
         bool any = cancel_matching(o, NULL, NULL, st);
         if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any || cancel_busy(o, NULL, NULL)) cancel_wait(o, NULL, NULL);

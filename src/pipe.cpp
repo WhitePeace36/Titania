@@ -194,6 +194,7 @@ struct pipe_conn {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     tt_object *ends[2] = { nullptr, nullptr };   /* 0: server, 1: client (non-owning, cleared under mu) */
     pipe_dir_q dir[2];                           /* 0: server->client, 1: client->server */
+    bool closed = false;                         /* mu: an end's last handle was closed; its socket is shut down a moment later */
     uint32_t shared = 0;                         /* atomic: exported cross-process */
     uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count */
     uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE */
@@ -3212,9 +3213,12 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             } else if (p->nowait) {
                 action = 1; out_st = ST_PIPE_EMPTY; out_bytes = 0;
             } else if (ov && o->u.file.overlapped) {
-                /* 3. Nothing available: pend overlapped read in FIFO queue */
+                /* 3. Nothing available: pend overlapped read in FIFO queue (bug: also after the peer's close had failed
+                 * the queued reads, before it shut the socket down: nothing completed that read any more) */
                 if (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
                     action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
+                } else if (c->closed) {
+                    action = 1; out_st = ST_PIPE_BROKEN; out_bytes = 0;
                 } else {
                     tt_thread *cur = tt_current();
                     tt_thread *ath = apc ? cur : nullptr;
@@ -3264,6 +3268,18 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         NTSTATUS rst = 0;
         DWORD got = 0;
         bool fell_shared = false;
+        bool need_drain = false;
+        /* c->mu held. A read that has its result leaves the list before it wakes the others (bug: it woke itself:
+         * an eventfd write and the read that drained it again for every blocking read) */
+        auto unregister = [&](pipe_dir_q &dq) {
+            for (auto it = dq.sync_rd_efds.begin(); it != dq.sync_rd_efds.end(); ++it) {
+                if (it->fd == rd_efd) {
+                    need_drain = it->signaled;
+                    dq.sync_rd_efds.erase(it);
+                    break;
+                }
+            }
+        };
         for (;;) {
             struct pollfd pfs[2] = { { fd, POLLIN | POLLRDHUP, 0 }, { rd_efd, POLLIN, 0 } };
             int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, rd_efd >= 0 ? 2 : 1, rd_efd >= 0 ? -1 : 5);
@@ -3294,11 +3310,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     NTSTATUS st;
                     { tt::ScopedLock rl(p->rl); st = recv_locked(p, fd, (char *)buf, n, &got); }
                     if (st != ST_PENDING && !(st == ST_PIPE_BROKEN && !dq.writes.empty())) {
+                        unregister(dq);
                         if (st == 0 || st == ST_BUFFER_OVERFLOW) { conn_drain_writes_locked(c, d, sl, done.items); conn_wake_flush(dq); }
                         if (st == ST_PIPE_BROKEN && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) st = ST_PIPE_DISCONNECTED;
                         rst = st;
                         got_result = true;
                     } else if (!dq.writes.empty()) {
+                        unregister(dq);
                         conn_read_from_writes_locked(c, d, p, sl, buf, n, msg_mode, &got, &rst, done.items);
                         got_result = true;
                     } else if ((pfs[0].revents & POLLNVAL) || client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
@@ -3312,17 +3330,10 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         }
         if (rd_efd >= 0) {
             bool keep = false;
-            bool need_drain = false;
             {
                 tt::ScopedLock l(c->mu);
                 pipe_dir_q &dq = c->dir[d];
-                for (auto it = dq.sync_rd_efds.begin(); it != dq.sync_rd_efds.end(); ++it) {
-                    if (it->fd == rd_efd) {
-                        need_drain = it->signaled;
-                        dq.sync_rd_efds.erase(it);
-                        break;
-                    }
-                }
+                unregister(dq);
                 if (dq.sync_rd_efd_pool.size() < 4) {
                     if (need_drain) {
                         uint64_t sink = 0;
@@ -3433,6 +3444,7 @@ void tt_pipe_last_close(tt_object *o)
                         } else ++it;
                     }
                     if (!sh) {
+                        c->closed = true;
                         /* Peer's pending writes fail with BROKEN_PIPE; peer's pending reads fail with BROKEN_PIPE */
                         conn_fail_dir_locked(c, rd_dir, true, false, ST_PIPE_BROKEN, done.items);
                         conn_fail_dir_locked(c, wr_dir, false, true, ST_PIPE_BROKEN, done.items);
