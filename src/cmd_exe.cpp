@@ -26,6 +26,9 @@
 #include <time.h>
 #include <unistd.h>
 
+extern int64_t tt_console_getch(bool wide, bool look);   /* console_input.cpp */
+extern BOOL tt_console_flush_input(HANDLE h);
+
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
 
 namespace cli {
@@ -177,6 +180,28 @@ bool read_line(HANDLE h, ws &line)
     int len = MultiByteToWideChar_()(cp, 0, b.data(), (int)b.size(), nullptr, 0);
     line.assign((size_t)len, u'\0');
     if (len) MultiByteToWideChar_()(cp, 0, b.data(), (int)b.size(), (WCHAR *)&line[0], len);
+    return true;
+}
+
+int64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+/* one key, without Enter, from the console (console_input.cpp), else one byte; false at the end or at `end` (mono_ms, 0: never).
+ * (bug: pause and choice on a terminal waited for Enter, and choice for ever) */
+bool read_key(HANDLE h, char16_t *c, int64_t end = 0)
+{
+    DWORD n = 0;
+    if (!h || h == BAD) return false;
+    if (GetConsoleMode_()(h, &n)) {
+        while (end && !tt_console_getch(true, true)) {
+            const int64_t left = end - mono_ms();
+            if (left <= 0 || WaitForSingleObject_()(h, (DWORD)left)) return false;
+            if (!tt_console_getch(true, true)) tt_console_flush_input(h);   /* (a key-up) */
+        }
+        const int64_t k = tt_console_getch(true, false);
+        if (k != -2) { *c = k < 0 || k >> 31 ? u'\0' : (char16_t)k; return k >= 0; }
+    }
+    char b;
+    if (!ReadFile_()(h, &b, 1, &n, nullptr) || !n) return false;
+    *c = (unsigned char)b;
     return true;
 }
 
@@ -1977,9 +2002,10 @@ int run_simple(ws text, IO io, int &el_policy)
             return 0;
         }
         if (name == u"pause") {
+            tt_console_flush_input(io.in);
             say(io, u"Press any key to continue . . . ");
-            char c; DWORD n = 0;
-            BOOL ok = io.in && io.in != BAD && ReadFile_()(io.in, &c, 1, &n, nullptr) && n > 0;
+            char16_t c;
+            const bool ok = read_key(io.in, &c);
             say(io, u"\n");
             return ok ? 0 : 1;
         }
@@ -2045,7 +2071,9 @@ int run_simple(ws text, IO io, int &el_policy)
                     if (cs ? (choices[idx] == ch) : (lc(choices[idx]) == lc(ch))) return (int)(idx + 1);
                 return 0;
             };
-            auto emit = [&](char16_t chosen) {
+            DWORD cm;
+            const bool console = io.in && io.in != BAD && GetConsoleMode_()(io.in, &cm);
+            auto prompt = [&] {
                 ws pr;
                 if (!msg.empty()) pr += msg + u" ";
                 if (!hide) {
@@ -2053,20 +2081,24 @@ int run_simple(ws text, IO io, int &el_policy)
                     for (size_t j = 0; j < choices.size(); j++) { if (j) pr += u','; pr += cs ? choices[j] : uc(choices[j]); }
                     pr += u"]?";
                 }
-                pr += cs ? chosen : uc(chosen);
-                pr += u"\n";
                 say(io, pr);
             };
+            auto emit = [&](char16_t chosen) {
+                if (!console) prompt();
+                say(io, ws(1, cs ? chosen : uc(chosen)) + u"\n");
+            };
+            if (console) prompt();   /* (redirected input: only before the answer) */
             if (has_t && timeout_s == 0 && def_ch) {
                 int idx = match_idx(def_ch);
                 if (!idx) return 1;
                 emit(def_ch);
                 return idx;
             }
-            char ch = 0; DWORD got = 0;
-            while (io.in && io.in != BAD && ReadFile_()(io.in, &ch, 1, &got, nullptr) && got) {
-                int idx = match_idx((char16_t)(unsigned char)ch);
-                if (idx) { emit((char16_t)(unsigned char)ch); return idx; }
+            char16_t ch;
+            const int64_t end = has_t && timeout_s >= 0 ? mono_ms() + (int64_t)timeout_s * 1000 : 0;
+            while (read_key(io.in, &ch, end)) {
+                int idx = match_idx(ch);
+                if (idx) { emit(ch); return idx; }
             }
             if (has_t && def_ch) {
                 int idx = match_idx(def_ch);

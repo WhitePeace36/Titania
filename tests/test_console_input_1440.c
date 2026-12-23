@@ -324,6 +324,20 @@ static void test_conio(void)
 /* ---- on a terminal ---- */
 static void ask(const char *name) { DWORD n; char s[40]; sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
 static DWORD WINAPI forever(void *a) { (void)a; INPUT_RECORD r; DWORD n; ReadConsoleInputW(in, &r, 1, &n); return 0; }
+static DWORD run(const WCHAR *cmd)
+{
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    WCHAR line[100];
+    DWORD code = 1000;
+    if (!CreateProcessW(NULL, wcscpy(line, cmd), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return code;
+    if (WaitForSingleObject(pi.hProcess, 15000)) TerminateProcess(pi.hProcess, 1001);
+    WaitForSingleObject(pi.hProcess, 5000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
 static int test_tty(void)
 {
     static Rd r;
@@ -378,6 +392,11 @@ static int test_tty(void)
     CloseHandle(t);
     ask("key");
     CHECK(ReadConsoleInputW(in, rec, 16, &n) && n == 2 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'k');
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT));
+    CHECK(run(L"cmd.exe /c pause& exit 5") == 5);   /* cmd's pause and choice take one key, without Enter */
+    ask("key");
+    CHECK(run(L"cmd.exe /c choice /c nk") == 2);
+    CHECK(run(L"cmd.exe /c choice /c nk /t 1 /d k") == 2);   /* (bug: waited for ever) */
     CHECK(SetConsoleMode(in, LINE));   /* no echo: console_pty_1440.py looks for the word */
     ask("secret");
     memset(&r, 0, sizeof r); r.want = 64; reader(&r); show(&r, got); CHECK(!strcmp(got, "8:7365637265740D0A "));

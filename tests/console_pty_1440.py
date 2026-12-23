@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs "<program...>" on a pseudo terminal and types what it asks for ("@name"): test_console_input_1440.c tty.
+"""Runs "<program...>" on a pseudo terminal and types what it asks for ("@name", and the prompt of pause): test_console_input_1440.c tty.
 Exit code: the program's; 90 and up: what this script found."""
 import os, pty, re, select, signal, sys, termios, time
 
@@ -13,6 +13,7 @@ INPUT = {
     b"raw": [b"r", b"aw"],
     b"getch": [b"a", b"\x1b[A", b"\xc3\xa9"],
     b"secret": [b"secret\r"],
+    b"any key": [b"p"],
 }
 pid, fd = pty.fork()
 if pid == 0:
@@ -29,9 +30,9 @@ while time.monotonic() < end:
         if not data:
             break
         out += data
-    for m in list(re.finditer(rb"@(\w+)\r?\n", out))[asked:]:
+    for m in list(re.finditer(rb"@(\w+)\r?\n|(any key) to continue", out))[asked:]:
         asked += 1
-        for piece in INPUT[m.group(1)]:
+        for piece in INPUT[m.group(1) or m.group(2)]:
             os.write(fd, piece)
             time.sleep(0.004)
     if code is None:
