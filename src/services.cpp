@@ -422,16 +422,6 @@ const char *builtin_account(const std_svc &b)
     if (k && (!strncasecmp(k + 4, "NetworkService", 14) || !strncasecmp(k + 4, "rpcss", 5))) return "NT AUTHORITY\\NetworkService";
     return "LocalSystem";
 }
-/* services and drivers of every Windows 11 that this list has not: Titania does their work without them, so one that depends on
- * them can run. shortcut: OpenService does not find them, give them an entry above if a program asks for one */
-bool on_every_windows(const std::string &n)
-{
-    static const char *const names[] = { "AudioEndpointBuilder", "BFE", "BrokerInfrastructure", "CNG", "DcomLaunch", "DPS", "EventSystem", "FltMgr", "gpsvc",
-        "hidserv", "HTTP", "IKEEXT", "iphlpsvc", "KeyIso", "LanmanServer", "LSM", "mpsdrv", "MpsSvc", "NDIS", "NetBT", "Netman", "netprofm", "NlaSvc",
-        "PolicyAgent", "RpcEptMapper", "SamSs", "SENS", "SystemEventsBroker", "tdx", "TermService", "UserManager", "Wcmsvc", "WinHttpAutoProxySvc" };
-    for (const char *w : names) if (!strcasecmp(w, n.c_str())) return true;
-    return false;
-}
 int find_builtin(const std::string &n) { for (int i = 0; i < NBUILTIN; i++) if (!strcasecmp(builtins[i].name, n.c_str())) return i; return -1; }
 
 pthread_mutex_t g_drv_diag_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2453,9 +2443,10 @@ void tt_services_process_start(void)
     for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
     start_explorer_host();
 }
+static bool runs_svchost(const std::string &cmd);
 /* What the service `name` depends on runs first, each started as by StartService, in the order of its list and with its own
- * dependencies before it, by the SCM itself (Windows does not ask whether the caller may start them). 0; 1075: one is not
- * installed (nothing is started then); 1068: one does not run, or no member of a group after all were tried. */
+ * dependencies before it, by the SCM itself (Windows does not ask whether the caller may start them). 0; 1068: one does not
+ * run, or no member of a group after all were tried. What Titania runs no program for does not hold the service up. */
 static DWORD start_dependencies(const std::string &name, const std::string &deps)
 {
     struct link { const std::string &name; link *up; };
@@ -2463,13 +2454,14 @@ static DWORD start_dependencies(const std::string &name, const std::string &deps
     for (link *l = chain; l; l = l->up) if (!strcasecmp(l->name.c_str(), name.c_str())) return 1059 /* ERROR_CIRCULAR_DEPENDENCY */;
     const std::vector<std::string> list = dep_list(deps);
     config c;
-    for (const std::string &d : list) if (d[0] != '+' && find_builtin(d) < 0 && !on_every_windows(d) && !load_config(d, c)) return 1075 /* ERROR_SERVICE_DEPENDENCY_DELETED */;
     const bool was = tt_scm_system;
     tt_scm_system = true;
     link self = { name, chain };
     chain = &self;
     HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);
     auto runs = [&](const std::string &d) {
+        config x;   /* not installed: a service of Windows that has no entry here, or (Windows: 1075) none at all */
+        if (find_builtin(d) < 0 && (!load_config(d, x) || is_driver_type(x.type) || runs_svchost(x.binary))) return true;
         dir_watch w;
         HANDLE h = open_service(scm, d, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
         bool ok = h && (start_service(h, {}) || tt_get_last_error() == ERROR_SERVICE_ALREADY_RUNNING);
@@ -2479,12 +2471,12 @@ static DWORD start_dependencies(const std::string &name, const std::string &deps
         DWORD step;
         do { step = s.checkpoint; s = wait_status(w, d, 30000, [&](const status &x) { return x.state != SVC_START_PENDING || x.checkpoint != step; }); }
         while (s.state == SVC_START_PENDING && s.checkpoint != step);
-        return s.state == SVC_RUNNING;
+        return s.state >= SVC_RUNNING;   /* (a paused one too) */
     };
     DWORD err = 0;
     for (const std::string &d : list) {
         bool ok = false, known = false;
-        if (d[0] != '+') ok = (on_every_windows(d) && !load_config(d, c)) || runs(d);
+        if (d[0] != '+') ok = runs(d);
         else {
             for (const std_svc &b : builtins) if (b.group && !strcasecmp(b.group, d.c_str() + 1)) ok = b.running || ok;
             for (const std::string &n : ok ? std::vector<std::string>() : installed())
@@ -2725,7 +2717,7 @@ static std::vector<std::string> installed(void)
  * process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not the
  * standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
  * svchost hosts no ServiceDll). A service in a dependency cycle (Windows: ERROR_CIRCULAR_DEPENDENCY) or whose dependency
- * failed or is not installed (ERROR_SERVICE_DEPENDENCY_FAIL / _DELETED) is not started. Started as StartService starts
+ * failed (ERROR_SERVICE_DEPENDENCY_FAIL) is not started. Started as StartService starts
  * a service (its process, token and lifetime: running until stopped). TITANIA_NO_AUTOSTART_SERVICES=1 turns it off. */
 enum { AS_NEW, AS_VISITING, AS_RUNNING, AS_FAILED };
 /* the program a service's command line runs is svchost.exe: its file name (quoted, or up to the first space), not a
@@ -2746,8 +2738,8 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
     config c;
     bool ok = load_config(name, c) && c.start != 4 && (c.type & 0x30) && !is_driver_type(c.type);
     for (const std::string &dep : ok ? dep_list(c.deps) : std::vector<std::string>()) {
-        /* (groups and Windows' own services: start_service) */
-        if (dep[0] != '+' && find_builtin(dep) < 0 && !on_every_windows(dep) && !(ok = autostart(dep, mark, scm))) break;
+        config x;   /* (groups and what is not installed: start_service) */
+        if (dep[0] != '+' && find_builtin(dep) < 0 && load_config(dep, x) && !(ok = autostart(dep, mark, scm))) break;
     }
     if (ok && read_status(c.name).state == SVC_STOPPED) {
         if (runs_svchost(c.binary)) ok = false;

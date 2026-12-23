@@ -4,7 +4,7 @@
  *   answers  recorded answers (SV-9, LV-1), a thread ended in a service notification (LOCK-13)
  *   up, helper, boot: with tests/session_start_1440.sh (PLK-1, SV-12)
  * Windows data (10.0.26100): win-26100-q1440 run14 sweep146 (questions 95, 122) and own-tests/classified.tsv, at the checks.
- * The errors of a dependency (1068, 1075) are from Microsoft's StartService page, not recorded. */
+ * The error of a dependency (1068) is from Microsoft's StartService page, not recorded. */
 #include <windows.h>
 #include <winsvc.h>
 #include <shellapi.h>
@@ -46,13 +46,14 @@ static SERVICE_STATUS_HANDLE sh;
 static HANDLE stop_ev;
 static void report(DWORD state, DWORD exit)
 {
-    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
+    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING || state == SERVICE_PAUSED ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
     SetServiceStatus(sh, &s);
 }
 static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
 {
     (void)type; (void)data; (void)ctx;
     if (code == 200) TerminateProcess(GetCurrentProcess(), 7);
+    if (code == 201) report(SERVICE_PAUSED, 0);
     if (code == SERVICE_CONTROL_STOP) SetEvent(stop_ev);
     return NO_ERROR;
 }
@@ -107,7 +108,7 @@ static void depend(void)
     const char *o = order();
     CHECK(!strcmp(o, "+TssB =TssB +TssD =TssD +TssC =TssC +TssA =TssA "), "%s", o);   /* TssD reports RUNNING late: TssC waits for it */
 
-    /* the dependency fails, is disabled, has no program, is not installed */
+    /* the dependency fails, is disabled, has no program */
     SC_HANDLE f = make(L"TssFails", L"fails", SERVICE_DEMAND_START, NULL, NULL), f1 = make(L"TssF1", L"run", SERVICE_DEMAND_START, NULL, L"TssFails\0");
     FAILS(StartServiceW(f1, 0, NULL), ERROR_SERVICE_DEPENDENCY_FAIL);
     CHECK(!strcmp(o = order(), "+TssFails "), "%s", o);
@@ -116,8 +117,6 @@ static void depend(void)
     FAILS(StartServiceW(f1, 0, NULL), ERROR_SERVICE_DEPENDENCY_FAIL);
     CHECK(ChangeServiceConfigW(f, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, L"C:\\tss\\none.exe", NULL, NULL, NULL, NULL, NULL, NULL), "no program");
     FAILS(StartServiceW(f1, 0, NULL), ERROR_SERVICE_DEPENDENCY_FAIL);
-    SC_HANDLE m = make(L"TssM", L"run", SERVICE_DEMAND_START, NULL, L"TssNone\0");
-    FAILS(StartServiceW(m, 0, NULL), ERROR_SERVICE_DEPENDENCY_DELETED);
     CHECK(!strcmp(o = order(), ""), "%s", o);
 
     /* a load order group: one running member is enough, all are tried */
@@ -133,7 +132,25 @@ static void depend(void)
     CHECK(StartServiceW(s, 0, NULL) && reach(s, SERVICE_RUNNING), "Windows' services");
     CHECK(query(sp).dwCurrentState == SERVICE_RUNNING, "stisvc");
 
-    SC_HANDLE all[] = { a, b, c, d, f1, f, m, g, g1, g2, g3, only, s };
+    /* what Titania has no program or no entry for does not hold a service up: a driver, a group of drivers, a service in
+     * svchost.exe, names of Windows. A paused one counts as running */
+    SC_HANDLE drv = CreateServiceW(scm, L"TssDrv", NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\tss\\tssdrv.sys", L"TssDrivers", NULL, NULL, NULL, NULL),
+              host = CreateServiceW(scm, L"TssHost", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_SHARE_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\Windows\\System32\\svchost.exe -k tss", NULL, NULL, NULL, NULL, NULL),
+              r = make(L"TssRow", L"run", SERVICE_DEMAND_START, NULL, NULL);
+    CHECK(drv && host, "CreateService");
+    CHECK(ControlService(b, 201, &st) && query(b).dwCurrentState == SERVICE_PAUSED, "pause");
+    order();
+    static const WCHAR *const rows[] = { L"TssDrv\0", L"+TssDrivers\0", L"TssHost\0", L"WlanSvc\0msiserver\0", L"TssB\0" };
+    for (int i = 0; i < (int)(sizeof rows / sizeof *rows); i++) {
+        CHECK(ChangeServiceConfigW(r, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, rows[i], NULL, NULL, NULL), "%ls", rows[i]);
+        BOOL ok = StartServiceW(r, 0, NULL);
+        CHECK(ok, "depends on %ls", rows[i]);
+        if (!ok) continue;
+        CHECK(reach(r, SERVICE_RUNNING) && !strcmp(o = order(), "+TssRow =TssRow "), "%ls: %s", rows[i], o);
+        CHECK(ControlService(r, SERVICE_CONTROL_STOP, &st) && reach(r, SERVICE_STOPPED), "stop, %ls", rows[i]);
+    }
+
+    SC_HANDLE all[] = { a, b, c, d, f1, f, r, drv, host, g, g1, g2, g3, only, s };
     for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) { if (query(all[i]).dwCurrentState != SERVICE_STOPPED) ControlService(all[i], SERVICE_CONTROL_STOP, &st); CHECK(reach(all[i], SERVICE_STOPPED), "stop %d", i); CHECK(DeleteService(all[i]), "delete %d", i); CloseServiceHandle(all[i]); }
 }
 
@@ -190,7 +207,7 @@ int main(void)
         what = argv[2];
         return StartServiceCtrlDispatcherW(t) ? 0 : (int)GetLastError();
     }
-    if (!wcscmp(argv[1], L"sleep")) { note("", L"helper"); Sleep(2500); return 0; }
+    if (!wcscmp(argv[1], L"sleep")) { WCHAR id[32]; swprintf(id, 32, L"helper %lu", GetCurrentProcessId()); note("", id); Sleep(8000); return 0; }
     CloseHandle(CreateThread(NULL, 0, watchdog, (void *)20000, 0, NULL));
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     if (!wcscmp(argv[1], L"depend")) depend();
