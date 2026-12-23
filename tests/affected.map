@@ -9299,6 +9299,7 @@ src/ntdll_obj.cpp             ^test_kernel_loader_1440\b
 src/loader.cpp                ^test_kernel_loader_1440\b
 src/loader_api.cpp            ^test_kernel_loader_1440\b
 src/threadpool.cpp            ^test_kernel_loader_1440\b
+src/ntdll.cpp                 ^test_kernel_loader_1440\b
 src/file.cpp                  ^test_kernel_loader_1440\b
 src/file_path.cpp             ^test_kernel_loader_1440\b
 src/file_reparse.cpp          ^test_kernel_loader_1440\b

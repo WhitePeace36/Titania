@@ -1,9 +1,11 @@
 /* Fiber local storage, the PEB's module lists, waitable timers' completion routines, waits on handles without
- * SYNCHRONIZE, the locks of the object layer after TerminateThread, the flags of every kind of open, and names with a
- * trailing backslash. The expectations are recorded rows of Windows 10.0.26100 (x64 and x86 alike): sweep114 timer.*,
- * sweep118 nosync.*, sweep130 fls.*, mount.*, pipedir.*, reparse.*. Three parts have none: the module lists ask what
- * GetModuleHandle says, the open flags ask what CreateFile of a plain file shows, the lock part looks at Titania's own
- * counters (TITANIA_TEST_HOOKS=1). No check depends on how long something takes. */
+ * SYNCHRONIZE, the locks of the object layer after TerminateThread, the flags of every kind of open, names with a
+ * trailing backslash, and interlocked lists whose entries another thread frees. The expectations are recorded rows of
+ * Windows 10.0.26100 (x64 and x86 alike): sweep114 timer.*, sweep118 nosync.*, sweep130 fls.*, mount.*, pipedir.*,
+ * reparse.*. Parts without a recording: the module lists ask what GetModuleHandle says, the open flags ask what CreateFile
+ * of a plain file shows, the lock parts look at Titania's own counters (TITANIA_TEST_HOOKS=1), the standard handles do
+ * what WaitForSingleObject does, NtCreateFile's statuses for a name with a backslash and DeleteVolumeMountPoint on a
+ * junction are what Titania said before sweep130. No check depends on how long something takes. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
@@ -330,8 +332,83 @@ static __attribute__((noinline)) void test_nosync(void)
         if (h < 3) CloseHandle(x);
         if (f) CloseHandle(f);
     }
+    /* RegisterWaitForSingleObject translates the standard handles, as WaitForSingleObject does */
+    static const DWORD std[] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+    for (int i = 0; i < 3; i++) for (int wide = 0; wide < 2; wide++) {
+        HANDLE was = GetStdHandle(std[i]), reg = NULL, h = wide ? (HANDLE)(LONG_PTR)(LONG)std[i] : (HANDLE)(ULONG_PTR)std[i];
+        BOOL ok = FALSE;
+        SetStdHandle(std[i], ev);
+        CHECK(WaitForSingleObject(h, 0) == WAIT_OBJECT_0, "%d", i);
+        DWORD exc = RAISES(ok = RegisterWaitForSingleObject(&reg, h, reg_cb, done, INFINITE, WT_EXECUTEONLYONCE));
+        SetStdHandle(std[i], was);
+        CHECK(!exc && ok, "standard handle %d, %d: %lx %d", i, wide, exc, ok);
+        if (!exc && ok) { CHECK(WaitForSingleObject(done, INFINITE) == 0 && g_wait_result == FALSE, "%d", i); UnregisterWaitEx(reg, INVALID_HANDLE_VALUE); }
+    }
     CloseHandle(ev);
     CloseHandle(done);
+}
+
+/* ---- an entry that is popped and freed while another pop is about to read it ---- */
+static PSLIST_HEADER g_list;
+static volatile LONG g_faults, g_pops, g_pop_stop;
+static LONG CALLBACK slist_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode, old;
+    if (code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&g_faults);
+    VirtualProtect((void *)(ep->ExceptionRecord->ExceptionInformation[1] & ~(ULONG_PTR)4095), 4096, PAGE_READWRITE, &old);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static DWORD WINAPI popper(void *p)
+{
+    (void)p;
+    while (!g_pop_stop) {
+        PSLIST_ENTRY e = InterlockedPopEntrySList(g_list);
+        if (e) InterlockedPushEntrySList(g_list, e);
+        g_pops++;
+    }
+    return 0;
+}
+static __attribute__((noinline)) void test_slist_pop(void)
+{
+    BYTE *m = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    PSLIST_ENTRY e[2] = { (PSLIST_ENTRY)m, (PSLIST_ENTRY)(m + 4096) };
+    DWORD old;
+    int swapped = 0;
+    g_list = _aligned_malloc(sizeof *g_list, 16);
+    InitializeSListHead(g_list);
+    void *v = AddVectoredExceptionHandler(1, slist_veh);
+    /* the program's own fault is still one, and the pop goes on when the handler repairs it */
+    InterlockedPushEntrySList(g_list, e[0]);
+    VirtualProtect(e[0], 4096, PAGE_NOACCESS, &old);
+    PSLIST_ENTRY got = InterlockedPopEntrySList(g_list);
+    CHECK(got == e[0] && g_faults == 1 && !QueryDepthSList(g_list), "%ld faults", g_faults);
+    /* a thread stopped anywhere in its pops; meanwhile the entry is popped and gone, another one is in the list */
+    InterlockedPushEntrySList(g_list, e[0]);
+    g_faults = 0;
+    HANDLE t = CreateThread(NULL, 0, popper, NULL, 0, NULL);
+    for (int i = 0; i < 6000; i++) {
+        CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+        SuspendThread(t);
+        GetThreadContext(t, &c);   /* (it is stopped now) */
+        PSLIST_ENTRY was = InterlockedPopEntrySList(g_list);
+        if (was) {
+            VirtualProtect(was, 4096, PAGE_NOACCESS, &old);
+            InterlockedPushEntrySList(g_list, was == e[0] ? e[1] : e[0]);
+            swapped++;
+        }
+        LONG n = g_pops;
+        ResumeThread(t);
+        while (g_pops - n < 2) YieldProcessor();
+        if (was) VirtualProtect(was, 4096, PAGE_READWRITE, &old);
+    }
+    g_pop_stop = 1;
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    CHECK(swapped && !g_faults && QueryDepthSList(g_list) == 1, "%d times: %ld access violations of an entry that is no longer in the list", swapped, g_faults);
+    RemoveVectoredExceptionHandler(v);
+    _aligned_free(g_list);
+    VirtualFree(m, 0, MEM_RELEASE);
 }
 
 /* ---- the counters of sleepers in the object layer's locks ---- */
@@ -369,6 +446,27 @@ static __attribute__((noinline)) void test_terminated_sleepers(void)
     CloseHandle(g_port);
 }
 
+/* a stop between the thread's decision to sleep for a lock and its count as blocked: it stops at once, not when the lock is
+ * free, and does not count as a sleeper meanwhile */
+static volatile LONG g_lock = 1, g_ready;
+static DWORD WINAPI lock_sleeper(void *hook) { return ((BOOL (WINAPI *)(volatile LONG *, volatile LONG *))hook)(&g_lock, &g_ready); }
+static __attribute__((noinline)) void test_early_stop(void)
+{
+    void *hook = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestCountLockSleep");
+    DWORD code = 1;
+    HANDLE t = hook ? CreateThread(NULL, 0, lock_sleeper, hook, 0, NULL) : NULL;
+    while (t && !g_ready && WaitForSingleObject(t, 0) == WAIT_TIMEOUT) Sleep(0);
+    if (!g_ready) { printf("note: no test hooks, the early stop is not tested\n"); if (t) CloseHandle(t); return; }
+    CHECK(SuspendThread(t) == 0, "suspend");
+    CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+    CHECK(GetThreadContext(t, &c), "context");
+    CHECK(g_lock == 1, "the stopped thread counts as sleeping for the lock: %lx", g_lock);
+    if (g_lock != 1) return;   /* (it sleeps for a lock nobody gives back) */
+    g_lock = 0;
+    CHECK(ResumeThread(t) == 1 && WaitForSingleObject(t, INFINITE) == 0 && GetExitCodeThread(t, &code) && code == 1 && g_lock == 1, "it takes the lock: %lx %lu", g_lock, code);
+    CloseHandle(t);
+}
+
 /* ---- the flags of an open, whatever is opened and however ---- */
 static ULONG mode_of(HANDLE h)
 {
@@ -381,26 +479,40 @@ static ULONG mode_of(HANDLE h)
 static __attribute__((noinline)) void test_open_flags(const char *exe)
 {
     static const WCHAR *const names[] = { L"of_file", L"of_dir", L"of_link" };
-    static const char *const how[] = { "CreateFile", "OpenFileById", "ReOpenFile" };
+    static const char *const how[] = { "CreateFile", "OpenFileById", "ReOpenFile", "NtCreateFile by file id" };
+    NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
     const DWORD all = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN;
     CloseHandle(CreateFileW(names[0], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL));
     CreateDirectoryW(names[1], NULL);
     CHECK(CreateSymbolicLinkW(names[2], names[0], SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE), "link");
     HANDLE vol = CreateFileW(L".", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    for (int i = 0; i < 3; i++) for (int w = 0; w < 3; w++) for (int ov = 0; ov < 2; ov++) {
+    for (int i = 0; i < 3; i++) for (int w = 0; w < 4; w++) for (int ov = 0; ov < 2; ov++) {
         DWORD base = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, fl = all | (ov ? FILE_FLAG_OVERLAPPED : 0);
         HANDLE h, p = CreateFileW(names[i], GENERIC_READ, 7, NULL, OPEN_EXISTING, base, NULL);
         CHECK(p != INVALID_HANDLE_VALUE && mode_of(p) == 0x20, "%d: %lx", i, mode_of(p));
         if (w == 0) h = CreateFileW(names[i], GENERIC_READ, 7, NULL, OPEN_EXISTING, base | fl, NULL);
-        else if (w == 1) {
+        else if (w == 1 || w == 3) {
             FILE_ID_DESCRIPTOR d = { sizeof d, FileIdType, { { 0 } } };
             BY_HANDLE_FILE_INFORMATION fi;
             CHECK(GetFileInformationByHandle(p, &fi), "%d", i);
             d.FileId.LowPart = fi.nFileIndexLow; d.FileId.HighPart = (LONG)fi.nFileIndexHigh;
-            h = OpenFileById(vol, &d, GENERIC_READ, 7, NULL, base | fl);
+            UNICODE_STRING us = { 8, 8, (WCHAR *)&d.FileId };
+            OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .RootDirectory = vol, .ObjectName = &us };
+            IO_STATUS_BLOCK io;
+            if (w == 1) h = OpenFileById(vol, &d, GENERIC_READ, 7, NULL, base | fl);
+            else if (NtCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, 0, 7, 1 /* FILE_OPEN */, 0x20200E | (ov ? 0 : 0x20) /* by id, the link itself, the three flags */, NULL, 0)) h = INVALID_HANDLE_VALUE;
         } else if (i == 0) h = ReOpenFile(p, GENERIC_READ, 7, fl);
         else { CloseHandle(p); continue; }
         CHECK(h != INVALID_HANDLE_VALUE && mode_of(h) == (ov ? 0x0Eu : 0x2Eu), "%s of %d, overlapped %d: mode %lx", how[w], i, ov, mode_of(h));
+        if (i == 0) {   /* no buffering: whole sectors only */
+            BYTE *b = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            OVERLAPPED o = { 0 };
+            DWORD n;
+            o.Offset = 100;
+            SetLastError(SEED);
+            CHECK(!ReadFile(h, b, 100, &n, &o) && GetLastError() == 87, "%s, overlapped %d: an unaligned read", how[w], ov);
+            VirtualFree(b, 0, MEM_RELEASE);
+        }
         HANDLE port = CreateIoCompletionPort(h, NULL, 1, 0);
         CHECK(!port == !ov, "%s of %d, overlapped %d: a completion port", how[w], i, ov);
         if (port) CloseHandle(port);
@@ -440,6 +552,37 @@ static BOOL junction(const WCHAR *link, const WCHAR *prefix, const WCHAR *target
     CloseHandle(h);
     return ok;
 }
+static volatile LONG g_flip = 1;
+static DWORD WINAPI flip_length(void *len)
+{
+    while (g_flip) { *(volatile WORD *)len = 0xFFF0; *(volatile WORD *)len = 4096 - 8; }
+    return 0;
+}
+/* the program changes the buffer during the call: it is read once, nothing behind it is */
+static void reparse_length_changes(void)
+{
+    BYTE *b = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD old, n;
+    int bad = 0;
+    VirtualProtect(b + 4096, 4096, PAGE_NOACCESS, &old);
+    CreateDirectoryW(L"bs_flip", NULL);
+    HANDLE h = CreateFileW(L"bs_flip", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE, "open");
+    *(DWORD *)b = IO_REPARSE_TAG_MOUNT_POINT;
+    *(WORD *)(b + 10) = 0xF000;   /* the target's length: more than the buffer */
+    HANDLE t = CreateThread(NULL, 0, flip_length, b + 4, 0, NULL);
+    for (int i = 0; i < 2000; i++) {
+        SetLastError(SEED);
+        if (DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, b, 4096, NULL, 0, &n, NULL) || GetLastError() != ERROR_INVALID_REPARSE_DATA) bad++;
+    }
+    g_flip = 0;
+    WaitForSingleObject(t, INFINITE);
+    CHECK(!bad, "%d calls", bad);
+    CloseHandle(t);
+    CloseHandle(h);
+    RemoveDirectoryW(L"bs_flip");
+    VirtualFree(b, 0, MEM_RELEASE);
+}
 static __attribute__((noinline)) void test_backslash(void)
 {
     static const WCHAR *const n[] = { L"bs_dangling", L"bs_flink", L"bs_dlink", L"bs_junc", L"bs_file", L"bs_missing" };
@@ -462,6 +605,28 @@ static __attribute__((noinline)) void test_backslash(void)
         CHECK((h != INVALID_HANDLE_VALUE) == !want[i][f][s] && e == want[i][f][s], "%ls, flags %d: %lu, not %lu", p, f, e, want[i][f][s]);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
+    /* NtCreateFile and NtOpenFile with FILE_NON_DIRECTORY_FILE keep their own statuses for a name with a backslash */
+    for (int i = 0; i < 2; i++) for (int open = 0; open < 2; open++) {
+        NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
+        NT(NTSTATUS, NtOpenFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG));
+        UNICODE_STRING us;
+        OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
+        IO_STATUS_BLOCK io;
+        HANDLE h = NULL;
+        us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls\\", cwd, i ? n[0] : n[4]));
+        us.MaximumLength = us.Length; us.Buffer = p;
+        NTSTATUS st = open ? NtOpenFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, 7, 0x60) : NtCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, 7, 1, 0x60, NULL, 0);
+        CHECK(st == (NTSTATUS)(i ? 0xC000003A : 0xC0000033), "%ls: %lx", p, st);
+    }
+    /* DeleteVolumeMountPoint: a plain folder is no reparse point, a junction is one (its target there or not) */
+    for (int i = 0; i < 3; i++) {
+        if (i == 1) CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
+        SetLastError(SEED);
+        BOOL ok = DeleteVolumeMountPointW(i == 0 ? L"bs_dir\\" : i == 1 ? L"bs_mp\\" : L"bs_junc\\");
+        CHECK(!ok && GetLastError() == (i ? 2 : 4390), "%d: %d", i, ok);
+        if (i == 1) RemoveDirectoryW(L"bs_mp");
+    }
+    reparse_length_changes();
     for (int i = 0; i < 5; i++) for (int s = 0; s < 2; s++) {
         WIN32_FIND_DATAW fd;
         CHECK(junction(L"bs_j", jt[i].prefix, s ? L"C:\\Windows" : L"C:\\") && GetFileAttributesW(L"bs_j") == 0x410, "%ls", jt[i].prefix);
@@ -500,7 +665,9 @@ int main(int argc, char **argv)
     PART("timers", test_timers());
     PART("storms", test_storms());
     PART("nosync", test_nosync());
+    PART("slist", test_slist_pop());
     PART("sleepers", test_terminated_sleepers());
+    PART("earlystop", test_early_stop());
     PART("flags", test_open_flags(argv[0]));
     PART("backslash", test_backslash());
     if (g_fail) { printf("TEST_KERNEL_LOADER_1440 FAIL (%d)\n", g_fail); return 1; }
