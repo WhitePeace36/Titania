@@ -1448,6 +1448,7 @@ wayland_tests() {  # compositor-label
     run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     run "test_frame_trace_1440 gl on Wayland (SwapBuffers: one hitch line)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh gl
     run "test_frame_trace_1440 glwait on Wayland (SwapBuffers waits for the compositor: present, not other waits)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh glwait
+    run "test_gl_picture_1440 interval (SwapBuffers with swap interval 2, 3, -3, 4, 8 takes that many refreshes)" "GL PICTURE OK" env TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe interval
     # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
     run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "OpenGL pixels on screen (wglSwapBuffers -> wl_egl_window)"; then
