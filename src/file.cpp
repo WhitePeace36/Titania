@@ -9,6 +9,7 @@
 #include "nt_io.h"
 #include "frame_trace.h"
 #include "util/endian.h"
+#include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
@@ -3031,7 +3032,8 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
                 return FALSE;
             }
         }
-        fdatasync(fd);
+        /* bug: TRUE for data that is not on the disk (delayed allocation, a quota and a network share refuse it only now) */
+        if (int e = tt_fd_sync(fd, true)) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     }
     return TRUE;
 }

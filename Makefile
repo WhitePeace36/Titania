@@ -718,7 +718,8 @@ $(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows
 $(BUILD)/tests/test_registry_save_1440.exe: $(BUILD)/tests/regfault.so
 $(BUILD)/tests/regfault.so: tests/regfault_unix.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl
-$(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
+$(BUILD)/tests/files.exe: | $(BUILD)/tests/syncfail.so
+$(BUILD)/tests/forkprobe.so $(BUILD)/tests/syncfail.so: $(BUILD)/tests/%.so: tests/%.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<

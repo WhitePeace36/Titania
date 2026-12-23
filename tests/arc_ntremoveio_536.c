@@ -270,7 +270,7 @@ static void test_iocp_handle_before_probe_and_align(HMODULE nt)
             CHECK(VirtualProtect(pg + 0x1000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect guard 3");
             CHECK_EQ(pQry(iocp, 0, pg + 0x1001, 4, &rlen), ST_DATATYPE_MISALIGN);
             CHECK_EQ(pQry(iocp, 0, pg + 0x1000, 4, &rlen), ST_GUARD_PAGE);
-            rlen = 0;
+            rlen = 0x5555;
             CHECK_EQ(pQry(iocp, 0, NULL, 0, &rlen), ST_INFO_LENGTH_MISMATCH);
             CHECK(rlen == 0x5555, "a wrong length leaves the return length alone, rlen=%#lx", (unsigned long)rlen);   /* ...info_null.length_0 */
             test_query_order(pQry, iocp, badh, ev);
@@ -436,8 +436,15 @@ static void test_iosb_and_large_integer_alignment(HMODULE nt)
         CHECK_EQ(pQVIF(fh, mis_io1, fbuf, 8, 4), ST_DATATYPE_MISALIGN);
         CHECK_EQ(pQVIF(fh, io4,     fbuf, 8, 4), ST_SUCCESS);
 
-        CHECK_EQ(pFlush(fh, mis_io), ST_DATATYPE_MISALIGN);
-        CHECK_EQ(pFlush(fh, mis_io1), ST_DATATYPE_MISALIGN);
+        /* NtFlushBuffersFile takes a status block at any address (sweep130 q1440.iocp.NtFlushBuffersFile.file.iosb_9,
+         * iosb_1001, iosb_mod4_2, iosb_null, iosb_10; Wine ntdll file.c:5797) */
+        CHECK_EQ(pFlush(fh, mis_io), ST_ACCESS_VIOLATION);
+        memset(pg, 0x55, 0x40);
+        CHECK_EQ(pFlush(fh, mis_io1), ST_SUCCESS);
+        IOSB_ got_flush; memcpy(&got_flush, mis_io1, sizeof got_flush);
+        CHECK(got_flush.Status == 0 && got_flush.Information == 0, "the misaligned status block is written");
+        CHECK_EQ(pFlush(fh, NULL), ST_INVALID_PARAMETER);
+        CHECK_EQ(pFlush(fh, (IOSB_ *)(uintptr_t)0x10), ST_ACCESS_VIOLATION);
         CHECK_EQ(pFlush(fh, io4), ST_SUCCESS);
 
         CHECK_EQ(pLock(fh, NULL, NULL, NULL, mis_io, &off0, &len4, 0, TRUE, TRUE), ST_DATATYPE_MISALIGN);

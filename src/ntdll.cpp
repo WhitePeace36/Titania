@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/clock_sync.h"
 #include "util/str_conv.h"
 #include "util/endian.h"
@@ -2926,8 +2927,7 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
             if (!tt_comm_flush(o.get())) flush_st = win32_to_status(tt_get_last_error());
             tt_set_last_error(saved);
         } else if (o->u.file.fd >= 0) {
-            if (flags == 1 || flags == 4) (void)fdatasync(o->u.file.fd);
-            else (void)fsync(o->u.file.fd);
+            if (int e = tt_fd_sync(o->u.file.fd, flags == 1 || flags == 4)) flush_st = win32_to_status(tt_errno_to_win(e));
         }
     }
     IOSB out = {};
@@ -2938,6 +2938,12 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
+    /* sweep130 q1440.iocp.NtFlushBuffersFile.file.iosb_null: a handle that may write (nothing is recorded for another) */
+    if (!io && (tt_handle_access(h) & 6)) {
+        tt::Ref o;
+        if (NTSTATUS_ st = file_ref(h, o)) return st;
+        return ST_INVALID_PARAMETER;
+    }
     return tt_NtFlushBuffersFileEx(h, 0, NULL, 0, io);
 }
 

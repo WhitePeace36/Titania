@@ -3417,6 +3417,29 @@ static int test_nt_paths(void)
     DeleteFileA("C:\\ntp1440\\f"); RemoveDirectoryA("C:\\ntp1440");
     return rfails;
 }
+/* A disk that takes a write and refuses it at the flush (syncfail.so): the flush says so. Bug: success, the data lost. */
+static int test_sync_fail(void)
+{
+    static const struct { const char *name; DWORD err; ULONG st; } c[] = {
+        { "tt_syncfail_full", ERROR_DISK_FULL, 0xC000007F /* STATUS_DISK_FULL */ }, { "tt_syncfail_io", 0, 0 }, { "tt_syncgood", 0, 0 } };
+    LONG (WINAPI *nt_flush)(HANDLE, void *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFlushBuffersFile");
+    int f0 = rfails;
+    for (int i = 0; i < 3; i++) {
+        ULONG_PTR io[2] = { 0 }; DWORD n = 0;
+        HANDLE h = CreateFileA(c[i].name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "data", 4, &n, NULL) && n == 4);
+        SetLastError(0);
+        BOOL ok = FlushFileBuffers(h);
+        DWORD e = GetLastError();
+        ULONG st = (ULONG)nt_flush(h, io);
+        printf("%s: FlushFileBuffers %d error %lu, NtFlushBuffersFile %#lx\n", c[i].name, ok, e, st);
+        if (i == 2) RCHECK(ok && e == 0 && st == 0);
+        else RCHECK(!ok && e != 0 && (st >> 30) == 3);
+        if (c[i].err) RCHECK(e == c[i].err && st == c[i].st);
+        CloseHandle(h);
+    }
+    return rfails != f0;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "fartime")) {   /* run_tests.sh: a directory with host-set far times */
@@ -3429,6 +3452,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "ntpaths")) {
         int r = test_nt_paths();
         printf(r ? "FILES NTPATHS FAIL\n" : "FILES NTPATHS OK\n");
+        return r;
+    }
+    if (argc > 1 && !strcmp(argv[1], "syncfail")) {   /* with syncfail.so in LD_PRELOAD */
+        int r = test_sync_fail();
+        printf(r ? "FILES SYNCFAIL FAIL\n" : "FILES SYNCFAIL OK\n");
         return r;
     }
     if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */
