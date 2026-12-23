@@ -48,7 +48,7 @@ enum : DWORD {
     NF_LAST_ACCESS = 0x20, NF_CREATION = 0x40, NF_SECURITY = 0x100,
     ACT_ADDED = 1, ACT_REMOVED = 2, ACT_MODIFIED = 3, ACT_RENAMED_OLD = 4, ACT_RENAMED_NEW = 5,
 };
-static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C,
+static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_NOTIFY_CLEANUP = 0x0000010B, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C,
                       ST_DELETE_PENDING = (NTSTATUS)0xC0000056;
 static const size_t MAX_SUBDIRS = 8192;
 static const size_t MAX_GONE = 512;            /* watches kept for directories that left the tree */
@@ -925,10 +925,16 @@ static void watch_register_locked(tt_dirwatch *w)
     epoll_event e = {}; e.events = EPOLLIN; e.data.u64 = w->id;
     epoll_ctl(ep, EPOLL_CTL_ADD, w->ino, &e);
 }
+/* How a request ends that no change ended: with 995, but after the last CloseHandle (o->handles is 0 by then) with success
+ * and 0 bytes (recorded on 10.0.26100). A synchronous one keeps 995: CloseHandle would wait for it there. */
+static NTSTATUS end_status(const tt_dirwatch *w, const dw_req &r)
+{
+    return !r.sync_done && w->owner && __atomic_load_n(&w->owner->handles, __ATOMIC_ACQUIRE) <= 0 ? ST_NOTIFY_CLEANUP : ST_CANCELLED;
+}
 static void watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, tt_object **ev_out = nullptr)
 {
     for (auto &r : w->reqs) {
-        dw_completion c = finish_req_locked(w->owner, r, ST_CANCELLED, 0, false, false);
+        dw_completion c = finish_req_locked(w->owner, r, end_status(w, r), 0, false, false);
         if (c.has) comps->push_back(c);
     }
     w->reqs.clear();
@@ -968,7 +974,7 @@ template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw
         }
         hit = true;
         bool sig = (((it->nt_iosb && !it->nt_event) || (it->nt_gen && !it->nt_iosb)) && w->owner != nullptr);
-        dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, pinned, sig);
+        dw_completion c = finish_req_locked(w->owner, *it, end_status(w, *it), 0, pinned, sig);
         if (c.has) comps->push_back(c);
         it = w->reqs.erase(it);
     }
@@ -1210,7 +1216,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
     if (async) {
-        for (const auto &c : comps) if (c.nt_iosb == iosb && c.status != ST_CANCELLED) return c.status;
+        for (const auto &c : comps) if (c.nt_iosb == iosb && c.status != ST_NOTIFY_CLEANUP) return c.status;
         return ST_PENDING_;
     }
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))

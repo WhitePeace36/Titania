@@ -493,6 +493,50 @@ static void test_request_sizes(void)
     }
 }
 
+/* What ends a waiting request without a change. Recorded on 10.0.26100 x64 and x86: the last CloseHandle ends it with success
+ * and 0 bytes (sweep120 q1440.lastclose.ReadDirectoryChangesW.event, .iocp, .no_event), not while another handle is left
+ * (.event.other_handle_left); CancelIoEx with 995. How a completion routine sees it is inferred. */
+enum { EVENT, PORT, OTHER_HANDLE, NO_EVENT, ROUTINE };
+static void test_last_close(int how, BOOL cancel)
+{
+    static OVERLAPPED o;
+    static DWORD buf[256];
+    HANDLE d = open_dir(TRUE), port = NULL, dup = NULL, ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    const ULONG_PTR status = how == OTHER_HANDLE && !cancel ? 0x103 : cancel ? 0xC0000120 : 0x10B;
+    const DWORD err = cancel ? ERROR_OPERATION_ABORTED : 0;
+    OVERLAPPED *got = NULL;
+    ULONG_PTR key = 0;
+    DWORD n = 0x5555;
+    memset(&o, 0, sizeof o);
+    if (how == EVENT || how == OTHER_HANDLE) o.hEvent = ev;
+    if (how == PORT) port = CreateIoCompletionPort(d, NULL, 77, 0);
+    if (how == OTHER_HANDLE) CHECK(DuplicateHandle(GetCurrentProcess(), d, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    routine_calls = 0; routine_err = routine_bytes = 0x5555;
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &o, how == ROUTINE ? routine : NULL));
+    CHECK((DWORD)o.Internal == 0x103);
+    if (cancel) CHECK(CancelIoEx(d, &o));
+    CHECK(CloseHandle(d));
+    if (how == PORT) {
+        SetLastError(0);
+        CHECK(GetQueuedCompletionStatus(port, &n, &key, &got, 5000) == !cancel && GetLastError() == err && got == &o && key == 77 && n == 0);
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 0) && !got);   /* one packet */
+    } else if (status == 0x103) CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT);
+    else if (o.hEvent) {
+        SetLastError(0);
+        CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+        CHECK(GetOverlappedResult(GetCurrentProcess(), &o, &n, FALSE) == !cancel && GetLastError() == err && n == 0);
+    } else if (how == ROUTINE) {
+        for (int i = 0; i < 100 && !routine_calls; i++) SleepEx(50, TRUE);
+        CHECK(routine_calls == 1 && routine_err == err && routine_bytes == 0);
+    }
+    if ((DWORD)o.Internal != (DWORD)status || o.InternalHigh) printf("how %d, cancel %d: status %lx\n", how, cancel, (DWORD)o.Internal);
+    CHECK((DWORD)o.Internal == (DWORD)status && o.InternalHigh == 0);
+    if (dup) { CHECK(CloseHandle(dup) && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0); }
+    if (port) CloseHandle(port);
+    CloseHandle(ev);
+    routine_calls = 0;
+}
+
 /* The last CloseHandle comes while ReadDirectoryChangesW is under way: the request ends. Bug: queued after that, a
  * synchronous one waited for ever. first: the call that makes the watch; tree: that takes long */
 static struct { HANDLE d; OVERLAPPED ov; BOOL sync, tree, r; DWORD err; BYTE buf[1024] __attribute__((aligned(8))); } late;
@@ -730,7 +774,7 @@ int main(int argc, char **argv)
     CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, TRUE, all, NULL, &ov2, NULL));
     CloseHandle(d);
     got = NULL;
-    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && key == 77 && n == 0 && ov2.Internal == 0x10B);   /* (recorded: test_last_close) */
     CloseHandle(port);
 
     /* completion routine: an APC to the issuing thread + H1 GetOverlappedResult(wait=TRUE) wake */
@@ -782,6 +826,7 @@ int main(int argc, char **argv)
     test_renames(q);
     test_moves(q);
     test_recorded();
+    for (int how = EVENT; how <= ROUTINE; how++) { test_last_close(how, FALSE); test_last_close(how, TRUE); }
     test_close_races();
     test_request_sizes();
     CHECK(RemoveDirectoryW(q));
