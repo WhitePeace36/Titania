@@ -1994,6 +1994,8 @@ static pthread_rwlock_t env_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 char **tt_env;      /* UTF-8 "NAME=value" */
 int tt_env_n;
 static bool peb_env_active;
+static WCHAR *peb_env_written;        /* what peb_env_sync_locked last wrote to the PEB block (env_import_peb_wrlocked) */
+static size_t peb_env_written_n;
 static constexpr unsigned PEB_ENV_RETIRED_N = 16;
 static void *peb_env_retired[PEB_ENV_RETIRED_N];
 static unsigned peb_env_retired_idx;
@@ -2037,6 +2039,15 @@ static WCHAR *env_block_w_locked(size_t *out_bytes)
     return w;
 }
 
+static void peb_env_write_locked(WCHAR *w, size_t chars)
+{
+    WCHAR *copy = (WCHAR *)realloc(peb_env_written, chars * sizeof(WCHAR));
+    if (copy) peb_env_written = copy;
+    peb_env_written_n = copy ? chars : 0;
+    env_block_w_fill_locked(copy ? copy : w, chars);
+    if (copy) memcpy(w, copy, chars * sizeof(WCHAR));
+}
+
 /* Refresh PEB->ProcessParameters->Environment and EnvironmentSize (caller holds tt_env_lock).
  * When the current process-heap block already fits the updated environment (e.g. removing or
  * shortening a variable), update it in place without shrinking (Win11 26100, ntdll:env:639-643).
@@ -2052,7 +2063,7 @@ static void *peb_env_sync_locked(void)
     void *old = __atomic_load_n(&pp->Environment, __ATOMIC_RELAXED);
     SIZE_T old_sz = __atomic_load_n(&pp->EnvironmentSize, __ATOMIC_RELAXED);
     if (old && old_sz >= bytes && tt_heap_size(old) == old_sz) {
-        env_block_w_fill_locked((WCHAR *)old, chars);
+        peb_env_write_locked((WCHAR *)old, chars);
         __atomic_fetch_add(&pp->EnvironmentVersion, (SIZE_T)1, __ATOMIC_RELEASE);
 #if !TT_64
         tt_process::peb64_params_sync_env();
@@ -2061,7 +2072,7 @@ static void *peb_env_sync_locked(void)
     }
     WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
     if (!w) return NULL;
-    env_block_w_fill_locked(w, chars);
+    peb_env_write_locked(w, chars);
     if (bytes > old_sz) {
         __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
         __atomic_store_n(&pp->EnvironmentSize, (SIZE_T)bytes, __ATOMIC_RELEASE);
@@ -2149,6 +2160,7 @@ bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
         old_n = tt_env_n;
         tt_env = next;
         tt_env_n = next_n;
+        peb_env_written_n = 0;
         if (tt_peb) {
             RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
             if (pp) {
@@ -2190,11 +2202,53 @@ int tt_process::env_find(const char *name, size_t nl)
     return -1;
 }
 
+static bool peb_env_snapshot_locked(std::vector<WCHAR> &out);
+static const WCHAR *peb_env_ptr_locked(void);
+
+/* the PEB block still is what tt_env was written to it as */
+static bool peb_env_untouched_locked(void)
+{
+    const WCHAR *p = peb_env_ptr_locked();
+    if (!p) return false;
+    size_t i = 0;
+    for (int64_t v; i + 4 <= peb_env_written_n; i += 4)
+        if (!tt_peek_i64(p + i, &v) || memcmp(&v, peb_env_written + i, sizeof v)) return false;
+    for (uint16_t c; i < peb_env_written_n; i++)
+        if (!tt_peek_u16(p + i, &c) || c != peb_env_written[i]) return false;
+    return i != 0;
+}
+/* tt_env from the live PEB block, before a change: what the program wrote there itself stays (bug: SetEnvironmentVariable
+ * rebuilt the block from tt_env and undid it). Unreadable block: tt_env as it is. */
+static void env_import_peb_wrlocked(void)
+{
+    std::vector<WCHAR> snap;
+    if (!peb_env_active || peb_env_untouched_locked() || !peb_env_snapshot_locked(snap) || snap.size() >= 1u << 20 /* cut off */) return;
+    int n = 0, k = 0;
+    for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) n++;
+    char **next = (char **)calloc((size_t)n + 1, sizeof *next);
+    if (!next) return;
+    for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) {
+        char *e = tt_w2u(p, -1);
+        if (!e) {   /* (out of memory) */
+            while (k) free(next[--k]);
+            free(next);
+            return;
+        }
+        if (strchr(e + 1, '=')) next[k++] = e;
+        else free(e);   /* (no variable) */
+    }
+    for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
+    free(tt_env);
+    tt_env = next;
+    tt_env_n = k;
+}
 static void *env_set_wrlocked(const char *name, size_t nl, const char *value)
 {
+    env_import_peb_wrlocked();
     int i = tt_process::env_find(name, nl);
     if (!value) {
-        if (i >= 0) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
+        /* (every one: a block the program made may have the name twice) */
+        for (; i >= 0; i = tt_process::env_find(name, nl)) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
     } else {
         char *e = (char *)malloc(nl + strlen(value) + 2);
         if (!e) return NULL;
@@ -2226,7 +2280,7 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
     return env_set_wrlocked(name, nl, value);
 }
 
-static bool peb_env_get_w_locked(const WCHAR *name, WCHAR **val_out);
+static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out);
 
 /* returns malloc'd copy or NULL; reads live PEB->ProcessParameters->Environment first */
 char *tt_env_get(const char *name)
@@ -2237,7 +2291,7 @@ char *tt_env_get(const char *name)
     bool from_peb = false;
     {
         tt::ScopedRdLock rl(env_rwlock);
-        if (nw) from_peb = peb_env_get_w_locked(nw, &vw);
+        if (nw) from_peb = peb_env_get_w_locked(nw, tt_wcslen(nw), &vw);
         if (!from_peb) {
             int i = env_find(name, strlen(name));
             char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
@@ -2569,20 +2623,6 @@ static const WCHAR *peb_env_ptr_locked(void)
     if (!pp || !tt_mem_readable(&pp->Environment, sizeof(pp->Environment))) return NULL;
     return (const WCHAR *)__atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE);
 }
-static bool env_wname_eq(const WCHAR *a, size_t al, const WCHAR *b, size_t bl)
-{
-    if (al != bl) return false;
-    bool ascii = true;
-    for (size_t i = 0; i < al; i++) {
-        if ((a[i] | b[i]) >= 0x80) { ascii = false; break; }
-        if (tt_ascii_tolower((unsigned char)a[i]) != tt_ascii_tolower((unsigned char)b[i])) return false;
-    }
-    if (ascii) return true;
-    char *ua = tt_w2u(a, (int)al), *ub = tt_w2u(b, (int)bl);
-    bool ok = ua && ub && tt_name_eq(ua, strlen(ua), ub, strlen(ub));
-    free(ua); free(ub);
-    return ok;
-}
 /* Fault-safe bounded snapshot of double-NUL-terminated guest PEB->ProcessParameters->Environment via tt_peek_u16. */
 static bool peb_env_snapshot_locked(std::vector<WCHAR> &out)
 {
@@ -2615,28 +2655,64 @@ static bool peb_env_snapshot_locked(std::vector<WCHAR> &out)
     if (out[out.size() - 2] != 0) out.push_back(0);
     return true;
 }
-/* Look up name in live PEB->ProcessParameters->Environment (caller holds tt_env_lock).
- * Returns true if PEB Environment exists (setting *val_out to malloc'd WCHAR value or NULL if absent). */
-static bool peb_env_get_w_locked(const WCHAR *name, WCHAR **val_out)
+static inline WCHAR env_fold(WCHAR c) { return tt_downcase16_hot(tt_upcase16_hot(c)); }   /* as tt_name_eq, which env_find sets by */
+/* The NUL that ends the string at p, or NULL (unreadable, or none before end). Eight bytes at a time: an aligned load
+ * never crosses into a page the string does not reach. */
+static const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
 {
-    std::vector<WCHAR> snap;
-    if (!peb_env_snapshot_locked(snap)) return false;
+    uint16_t ch;
+    for (; (uintptr_t)p & 7u; p++) {
+        if (p >= end || !tt_peek_u16(p, &ch)) return NULL;
+        if (!ch) return p;
+    }
+    for (int64_t v; p < end; p += 4) {
+        if (!tt_peek_i64(p, &v)) return NULL;
+        uint64_t z = ((uint64_t)v - 0x0001000100010001ull) & ~(uint64_t)v & 0x8000800080008000ull;
+        if (z) return p + (__builtin_ctzll(z) >> 4);   /* (the lowest flag is exact) */
+    }
+    return NULL;
+}
+/* Look up name in live PEB->ProcessParameters->Environment, in place: the block is scanned on every call, so what the
+ * program wrote there itself counts at once (caller holds env_rwlock).
+ * Returns true if PEB Environment exists (setting *val_out to malloc'd WCHAR value or NULL if absent). What the block
+ * does not say up to where it gets unreadable is absent: tt_env may be out of date. */
+static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
+{
+    const WCHAR *p = peb_env_ptr_locked();
+    if (!p) return false;
+    const WCHAR *end = (uintptr_t)p < UINTPTR_MAX - 0x200000u ? p + (1u << 20) : (const WCHAR *)(UINTPTR_MAX - 7);
     *val_out = NULL;
-    size_t nl = tt_wcslen(name);
-    for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) {
-        const WCHAR *eq = p + 1;
-        while (*eq && *eq != '=') eq++;
-        if (!*eq) continue;
-        if (env_wname_eq(p, (size_t)(eq - p), name, nl)) {
-            const WCHAR *v = eq + 1;
-            size_t vl = tt_wcslen(v);
+    if (!nl) return true;
+    for (size_t i = 1; i < nl; i++) if (name[i] == '=') return true;   /* (a name ends at the first '=' after its first character) */
+    for (;;) {
+        uint16_t ch;
+        if (!tt_peek_u16(p, &ch) || !ch) return true;
+        size_t i = 0;
+        while (i < nl && ch && env_fold(ch) == env_fold(name[i]))
+            if (!tt_peek_u16(p + ++i, &ch)) return true;
+        const bool hit = i == nl && ch == '=';
+        const WCHAR *e = peb_env_nul(p + i + hit, end);   /* from the value on: the '=' may be gone by now */
+        if (!e) return true;
+        if (hit) {
+            const WCHAR *v = p + nl + 1;
+            size_t vl = (size_t)(e - v);
             WCHAR *out = (WCHAR *)malloc((vl + 1) * sizeof(WCHAR));
-            if (out) memcpy(out, v, (vl + 1) * sizeof(WCHAR));
+            for (size_t k = 0; out && k < vl; k++) {
+                if (!tt_peek_u16(v + k, &ch)) { free(out); return true; }
+                out[k] = (WCHAR)ch;
+            }
+            if (out) out[vl] = 0;
             *val_out = out;
             return true;
         }
+        p = e + 1;
     }
-    return true;
+}
+/* ntdll's RtlQueryEnvironmentVariable(_U) on the process environment; false: no block in the PEB */
+bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
+{
+    tt::ScopedRdLock rl(env_rwlock);
+    return peb_env_get_w_locked(name, nl, val_out);
 }
 static WCHAR *peb_env_copy_w_locked(void)
 {
@@ -2657,10 +2733,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
     WCHAR *nw = tt_acp2w(name, -1), *vw = NULL;
     bool from_peb = false;
     if (nw) {
-        {
-            tt::ScopedRdLock rl(env_rwlock);
-            from_peb = peb_env_get_w_locked(nw, &vw);
-        }
+        from_peb = tt_env_peb_get_w(nw, tt_wcslen(nw), &vw);
         free(nw);
     }
     char *v = NULL;
@@ -2683,11 +2756,8 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR *w = NULL;
-    bool from_peb = false;
-    {
-        tt::ScopedRdLock rl(env_rwlock);
-        from_peb = peb_env_get_w_locked(name, &w);
-    }
+    const std::vector<WCHAR> key(name, name + tt_wcslen(name));   /* before the lock: the program's memory may fault */
+    const bool from_peb = tt_env_peb_get_w(key.data(), key.size(), &w);
     if (from_peb) {
         if (tt_debug) { char *n8 = tt_w2u(name, -1); tt_trace_env("GetEnvironmentVariableW", n8, __builtin_return_address(0), w); free(n8); }
     } else {
@@ -2858,7 +2928,7 @@ static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
                 bool from_peb = false;
                 {
                     tt::ScopedRdLock rl(env_rwlock);
-                    from_peb = peb_env_get_w_locked(wname.data(), &val);
+                    from_peb = peb_env_get_w_locked(wname.data(), tt_wcslen(wname.data()), &val);
                 }
                 if (!from_peb) {
                     char *name = tt_w2u(src + 1, (int)(len - 1));

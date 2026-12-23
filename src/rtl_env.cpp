@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out);   /* process_env.cpp */
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
@@ -66,6 +68,12 @@ bool find_in(const std::vector<ustring> &es, const char16_t *name, size_t n, ust
 /* the value of name in a block, or false (*bad_env set on unreadable guest block) */
 bool find(const WCHAR *env, const char16_t *name, size_t n, ustring &value, bool *bad_env = nullptr)
 {
+    if (WCHAR *v = nullptr; !env && n && std::char_traits<char16_t>::find(name + 1, n - 1, u'=') == nullptr && tt_env_peb_get_w((const WCHAR *)name, n, &v)) {
+        if (!v) return false;
+        value.assign((const char16_t *)v);
+        free(v);
+        return true;
+    }
     std::vector<ustring> es;
     if (!entries(env, es)) { if (bad_env) *bad_env = true; return false; }
     return find_in(es, name, n, value);

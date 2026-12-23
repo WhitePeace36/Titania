@@ -1786,7 +1786,7 @@ static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENT
 
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
-    bool remote = pid && pid != (DWORD)getpid();
+    bool remote = pid && pid != tt_self_pid();
     if (remote && (flags & 0x1)) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
     std::vector<MODULEENTRY32W_> rmods;
     if (remote && (flags & 0x8)) {
@@ -1813,7 +1813,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                     for (DWORD i = 0; i < got; i++) {
                         HEAPLIST32_ &e = s->heaps[s->nheaps++];
                         e.dwSize = sizeof e;
-                        e.th32ProcessID = (DWORD)getpid();
+                        e.th32ProcessID = tt_self_pid();
                         e.th32HeapID = (ULONG_PTR)hs[i];
                         e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
                     }
@@ -1825,7 +1825,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     if (flags & (0x2 | 0x4)) others = tt_visible_processes();   /* the one set every enumeration reports */
     if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, this process, ...) */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
-        DWORD self_pid = (DWORD)getpid();
+        DWORD self_pid = tt_self_pid();
         for (const tt_procinfo &o : others) {
             if (!s->procs) break;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
@@ -1858,7 +1858,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
             for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
                 MODULEENTRY32W_ &e = s->mods[s->nmods++];
-                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
+                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_self_pid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
                 e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
                 std::u16string ldr_full, ldr_base;
                 bool has_full = m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_full);
@@ -1880,7 +1880,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     if (flags & 0x4) {   /* TH32CS_SNAPTHREAD: the threads of every process (bug: only this one's), whatever pid says */
         std::vector<std::pair<DWORD, DWORD>> theirs;   /* tid, pid */
         for (const tt_procinfo &o : others) {
-            if (o.pid == (DWORD)getpid()) continue;
+            if (o.pid == tt_self_pid()) continue;
             DWORD handles;
             for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid });
         }
@@ -1897,7 +1897,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished) continue;
                 THREADENTRY32_ &e = s->threads[s->nthreads++];
-                e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
+                e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = tt_self_pid(); e.tpBasePri = 8;
             }
         }
         std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */

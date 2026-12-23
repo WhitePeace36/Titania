@@ -8837,3 +8837,12 @@ src/dmusic.cpp                 ^test_audio_lock_faults_1440\b
 src/util/guest_copy.h          ^(test_audio_lock_faults_1440|winmm|midi|registry|ntdll|files|iocp|pipe)\b
 src/util/unwind_lock.h         ^test_audio_lock_faults_1440\b
 tests/test_audio_lock_faults_1440.c ^test_audio_lock_faults_1440\b
+src/process_env.cpp            ^test_opt_env_bcrypt_tp_1440\b
+src/rtl_env.cpp                ^test_opt_env_bcrypt_tp_1440\b
+src/crypto.cpp                 ^test_opt_env_bcrypt_tp_1440\b
+src/crypto_cng.inc             ^test_opt_env_bcrypt_tp_1440\b
+src/bcryptprimitives.cpp       ^test_opt_env_bcrypt_tp_1440\b
+src/util/random.h              ^test_opt_env_bcrypt_tp_1440\b
+src/threadpool.cpp             ^test_opt_env_bcrypt_tp_1440\b
+src/kernel32_ext.cpp           ^test_opt_env_bcrypt_tp_1440\b
+tests/test_opt_env_bcrypt_tp_1440.c ^test_opt_env_bcrypt_tp_1440\b

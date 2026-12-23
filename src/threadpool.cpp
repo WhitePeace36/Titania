@@ -159,8 +159,10 @@ struct tp_pool {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::deque<job> jobs;
     int workers = 0, idle = 0;   /* idle: waiting workers no submit has claimed yet */
-    int claimed = 0;             /* idle workers a submit signalled for its job that have not woken yet */
-    idle_worker *idle_list = nullptr;   /* the `idle` ones (lock) */
+    int claimed = 0;             /* idle workers a submit took for its job that have not woken yet */
+    int unwoken = 0;             /* the claimed ones not signalled yet (due_wakes_locked) */
+    int64_t wake_ns = 0;         /* when one was last signalled */
+    idle_worker *idle_list = nullptr;   /* the `idle` and `unwoken` ones (lock) */
     int long_running = 0;        /* callbacks that declared a long run (CallbackMayRunLong, WT_EXECUTELONGFUNCTION):
                                     not counted against the burst cap, so the queue behind them gets workers at once */
     int refs = 1;                /* atomic refcount: handle + bound objects + workers */
@@ -245,7 +247,8 @@ void owner_done(item_owner *o, int what)
         /* Fast lockless path: when neither closed, drop, nor any waiter is present at the moment
          * of decrement, nobody can be waiting or about to reap o -> single CAS and never touch o again.
          * If any ST_SLOW bit appears before CAS succeeds, leave count intact (pinning o) and finish under o->lock. */
-        while (!o->auto_close && (cur & ST_SLOW) == 0) {
+        /* So too, unless dropping, when others stay outstanding: they pin o, and the last one wakes the waiters and reaps. */
+        while (!o->auto_close && ((cur & ST_SLOW) == 0 || (!(cur & ST_DROP) && st_outstanding(cur - dec)))) {
             if (__atomic_compare_exchange_n(&o->state, &cur, cur - dec, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
                 return;
         }
@@ -403,17 +406,45 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     return in.may_run_long;
 }
 
-/* p->lock held: wakes up to n idle workers, claimed for queued jobs (or to recheck the pool) until they run.
- * TEB-free: the timer thread submits too. */
-void wake_idle_locked(tp_pool *p, int n)
+/* p->lock held: takes a worker off the idle list, for the caller to tt_thread_wake. TEB-free: the timer thread submits too. */
+tt_thread *pop_idle_locked(tp_pool *p)
 {
-    while (n-- > 0 && p->idle_list) {
-        idle_worker *w = p->idle_list;
-        p->idle_list = w->next;
-        p->idle--; p->claimed++;
-        __atomic_store_n(&w->woken, true, __ATOMIC_RELEASE);
-        tt_thread_wake(w->t);
-    }
+    idle_worker *w = p->idle_list;
+    p->idle_list = w->next;
+    __atomic_store_n(&w->woken, true, __ATOMIC_RELEASE);
+    return w->t;
+}
+/* p->lock held: the claimed workers to signal now. Every job claims its own worker (callbacks may wait for each other),
+ * but only WAKES of them are on their way at a time and each that arrives passes it on: a burst of short callbacks is
+ * done by the first few, and the claims left without a job are taken back here (a futex wake and two context switches
+ * per callback before). The injector goes on when a signalled worker does not come (ended by an APC, suspended).
+ * WAKES: with 2, eight 500 us callbacks took half as long again (workers started one after the other); 8 is as before. */
+constexpr int WAKES = 8;
+void claim_idle_locked(tp_pool *p) { p->idle--; p->claimed++; p->unwoken++; }
+int due_wakes_locked(tp_pool *p, tt_thread *(&out)[WAKES])
+{
+    while (p->unwoken && (size_t)p->claimed > p->jobs.size()) { p->unwoken--; p->claimed--; p->idle++; }
+    int n = 0;
+    while (p->unwoken && p->claimed - p->unwoken < WAKES) { p->unwoken--; out[n++] = pop_idle_locked(p); }
+    if (n) p->wake_ns = pool_now_ns();
+    return n;
+}
+/* Unlocks p->lock (a worker of a closing private pool may free p from then on), then wakes the n workers in wk (a
+ * tt_thread is never freed): woken under the lock they ran straight into it. No suspension in between, as under the
+ * lock: they may be other submits' workers. */
+void unlock_and_wake(tp_pool *p, tt_thread *const *wk, int n)
+{
+    tt_nosuspend_enter();
+    pthread_mutex_unlock(&p->lock);
+    for (int i = 0; i < n; i++) tt_thread_wake(wk[i]);
+    tt_nosuspend_leave();
+}
+/* p->lock held: every idle worker rechecks the pool */
+void wake_all_idle_locked(tp_pool *p)
+{
+    p->claimed += p->idle;
+    p->idle = p->unwoken = 0;
+    while (p->idle_list) tt_thread_wake(pop_idle_locked(p));
 }
 bool idle_woken(void) { return __atomic_load_n(&tp_idle_self->woken, __ATOMIC_ACQUIRE); }
 /* p->lock held: an idle worker waits up to 30 s for a job. The wait is alertable, as Windows' workers' (Vista and
@@ -434,7 +465,8 @@ bool idle_wait_locked(tp_pool *p, idle_worker *self)
         if (__atomic_load_n(&self->woken, __ATOMIC_ACQUIRE)) return true;
         if (r == WAIT_IO_COMPLETION || r == 0x101 /* STATUS_ALERTED */) continue;   /* (still in the list and counted idle) */
         for (idle_worker **pp = &p->idle_list; *pp; pp = &(*pp)->next) if (*pp == self) { *pp = self->next; break; }
-        p->idle--;
+        if (p->idle) p->idle--;
+        else { p->unwoken--; p->claimed--; }   /* (claimed meanwhile: it takes that job now) */
         return false;
     }
 }
@@ -446,6 +478,7 @@ DWORD WINAPI worker_main(void *arg)
     if (!self) self = &local;   /* (out of memory: on the stack, as long as no APC ends the thread) */
     tp_idle_self = self;
     item_owner *last_owner = nullptr;
+    tt_thread *wk[WAKES];
     pthread_mutex_lock(&p->lock);
     for (;;) {
         bool leave = (DWORD)p->workers > p->max;   /* the maximum was lowered */
@@ -454,12 +487,13 @@ DWORD WINAPI worker_main(void *arg)
              * workers stayed 30 s) */
             if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
             last_owner = nullptr;
+            due_wakes_locked(p, wk);   /* (no job: takes claims back, signals nobody) */
             bool woken = idle_wait_locked(p, self);
             if (int d = tp_wake_delay_ms()) { pthread_mutex_unlock(&p->lock); usleep(d * 1000); pthread_mutex_lock(&p->lock); }
             /* a submit that counted on an idle worker took it off `idle` already (bug: `idle` dropped only here, so a
              * second submit before this wake-up saw the same worker idle, started nobody and its job waited for the
              * first callback: a deadlock when that callback waited for it) */
-            if (woken) p->claimed--;
+            if (woken && p->claimed > p->unwoken) p->claimed--;   /* (else the injector gave this one up) */
             DWORD keep = p->is_default && p->min < 1 ? 1 : p->min;
             if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
@@ -486,7 +520,8 @@ DWORD WINAPI worker_main(void *arg)
             p->jobs.pop_front();
         }
         last_owner = j.owner;
-        pthread_mutex_unlock(&p->lock);
+        int nwk = due_wakes_locked(p, wk);
+        unlock_and_wake(p, wk, nwk);
         bool long_run = run_counted(j.owner, j.arg, p);
         pthread_mutex_lock(&p->lock);
         if (long_run) p->long_running--;
@@ -527,10 +562,12 @@ int reserve_workers_locked(tp_pool *p, int want)
 /* the injector: a host thread that adds workers to private pools whose queue does not move */
 pthread_cond_t inject_cond = PTHREAD_COND_INITIALIZER;
 bool injector_started;
+bool injector_ticking;   /* atomic: it looks at every pool again within INJECT_NS / 2, no kick needed */
 void *injector_main(void *)
 {
     pthread_mutex_lock(&pools_lock);
     for (;;) {
+        __atomic_store_n(&injector_ticking, false, __ATOMIC_SEQ_CST);   /* before the scan: a submit that still read true is seen by it */
         bool backlog = false;
         tp_pool *grow[16]; int ng = 0;
         int64_t now = pool_now_ns();
@@ -538,7 +575,19 @@ void *injector_main(void *)
         for (size_t i = 0; i <= np; i++) {
             tp_pool *p = i < np ? (*live_pools)[i] : default_pool_get();
             pthread_mutex_lock(&p->lock);
-            if (p->jobs.empty() || p->idle || p->closed || (DWORD)p->workers >= p->max) {
+            if (!p->jobs.empty() && (p->idle || p->unwoken)) {   /* the jobs count on workers signalled before */
+                backlog = true;
+                tt_thread *wk[WAKES];
+                int nwk = 0;
+                if (now - p->wake_ns >= INJECT_NS) {   /* which do not come: given up, others instead */
+                    p->claimed = p->unwoken;
+                    while (p->idle && (size_t)p->claimed < p->jobs.size()) claim_idle_locked(p);
+                    nwk = due_wakes_locked(p, wk);
+                }
+                unlock_and_wake(p, wk, nwk);
+                continue;
+            }
+            if (p->jobs.empty() || p->closed || (DWORD)p->workers >= p->max) {
                 pthread_mutex_unlock(&p->lock);
                 continue;
             }
@@ -551,6 +600,7 @@ void *injector_main(void *)
         }
         if (ng) { pthread_mutex_unlock(&pools_lock); for (int i = 0; i < ng; i++) start_workers(grow[i], 1); pthread_mutex_lock(&pools_lock); continue; }
         if (!backlog) { pthread_cond_wait(&inject_cond, &pools_lock); continue; }
+        __atomic_store_n(&injector_ticking, true, __ATOMIC_SEQ_CST);
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);   /* (as worker_main) */
         ts.tv_nsec += INJECT_NS / 2; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
         pthread_cond_clockwait(&inject_cond, &pools_lock, CLOCK_MONOTONIC, &ts);
@@ -560,6 +610,7 @@ void *injector_main(void *)
 /* Must be called WITHOUT p->lock held */
 void injector_kick(void)
 {
+    if (__atomic_load_n(&injector_ticking, __ATOMIC_SEQ_CST)) return;
     pthread_mutex_lock(&pools_lock);
     if (!injector_started) {
         injector_started = true;
@@ -583,18 +634,19 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     }
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     pthread_mutex_lock(&p->lock);
-    bool wake = false, kick = false;
-    int spawn = 0;
+    bool kick = false;
+    int spawn = 0, nwk = 0;
+    tt_thread *wk[WAKES];
     int64_t qns = 0;
-    if (p->idle) wake = true;   /* this job's worker (claimed: a later submit does not count on it) */
+    if (p->idle) claim_idle_locked(p);   /* this job's worker (a later submit does not count on it) */
     else if ((DWORD)(p->workers - p->long_running) < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
     else if ((DWORD)p->workers < p->max) {
         qns = pool_now_ns();   /* saturated: the injector grows it while this job waits */
         kick = true;
     }
     p->jobs.push_back({ o, arg, qns });
-    if (wake) wake_idle_locked(p, 1);   /* under p->lock: a worker on a closing private pool may free p after unlock */
-    pthread_mutex_unlock(&p->lock);
+    if (p->unwoken) { nwk = due_wakes_locked(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
+    unlock_and_wake(p, wk, nwk);
     if (kick) injector_kick();
     if (spawn) start_workers(p, spawn);
 }
@@ -1930,7 +1982,7 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
     p->closed = true;
-    wake_idle_locked(p, p->idle);
+    wake_all_idle_locked(p);
     pthread_mutex_unlock(&p->lock);
     pool_unref(p);
 }
@@ -1942,7 +1994,7 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     pthread_mutex_lock(&p->lock);
     p->max = n ? n : 1;
     if (p->min > p->max) p->min = p->max;
-    wake_idle_locked(p, p->idle);
+    wake_all_idle_locked(p);
     /* a backlog that waited for the old maximum gets workers (bug: nothing started until the next submit): up to the
      * burst cap at once, as submit starts them, the rest through the injector (review 172 L7) */
     int spawn = 0;
