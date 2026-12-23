@@ -9906,3 +9906,8 @@ src/controls.cpp               ^test_list_bars_1440\b
 src/listview.cpp               ^test_list_bars_1440\b
 src/treeview.cpp               ^test_list_bars_1440\b
 tests/test_list_bars_1440.c    ^test_list_bars_1440\b
+# Wave 1440 SOUND-MIX (XAudio2 engine lock, end of the process, mixer)
+src/xaudio2.cpp                ^test_sound_mix_1440\b
+src/xaudio2_internal.h         ^test_sound_mix_1440\b
+src/xaudio2_voice.cpp          ^test_sound_mix_1440\b
+tests/test_sound_mix_1440.c    ^test_sound_mix_1440\b

@@ -327,7 +327,7 @@ void Engine::destroy(Voice *v, bool force)
         if (pending[i].v != v && pending[i].d != v) { if (k != i) pending[k] = std::move(pending[i]); k++; }
     pending.resize(k);
     for (CommitScope *c = committing; c; c = c->prev)
-        for (Pending &p : *c->due) if (p.v == v || p.d == v) p.dropped = true;
+        for (Pending &p : c->due) if (p.v == v || p.d == v) p.dropped = true;
     if (v->kind == MASTER) master = nullptr;
     if (in_pass) {
         v->dead = true;
@@ -394,12 +394,16 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
     clear_busy(&fx_busy);
 }
 
-static void apply_gain_unlocked(float *p, UINT32 n, UINT32 c, float vol, const float *chvol)
-{
+/* the volumes of a voice, taken under the lock */
+struct Gain {
     float g[XAUDIO2_MAX_AUDIO_CHANNELS];
     bool unity = true;
-    for (UINT32 k = 0; k < c; k++) { g[k] = vol * chvol[k]; if (g[k] != 1.0f) unity = false; }
-    if (unity) return;
+    Gain(const Voice *v, UINT32 c) { for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; } }
+};
+static void apply_gain_unlocked(float *p, UINT32 n, UINT32 c, const Gain &gain)
+{
+    const float *g = gain.g;
+    if (gain.unity) return;
     if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
     else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
     else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
@@ -555,7 +559,17 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
     UINT32 ch = f.ch;
     switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
     case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)pos * ch + i] - 128) / 128.0f; break;
-    case 16: { const int16_t *s = (const int16_t *)data + (size_t)pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 32768.0f; break; }
+    case 16: {
+        const int16_t *s = (const int16_t *)data + (size_t)pos * ch;
+        UINT32 i = 0, m = n * ch;
+        for (; i + 8 <= m; i += 8) {
+            __m128i x = _mm_loadu_si128((const __m128i *)(s + i));
+            _mm_storeu_ps(dst + i, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(x, x), 16)) / 32768.0f);
+            _mm_storeu_ps(dst + i + 4, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(x, x), 16)) / 32768.0f);
+        }
+        for (; i < m; i++) dst[i] = s[i] / 32768.0f;
+        break;
+    }
     case 24: {
         const BYTE *s = data + (size_t)pos * ch * 3;
         for (UINT32 i = 0; i < n * ch; i++) dst[i] = (int32_t)((uint32_t)s[i * 3] << 8 | (uint32_t)s[i * 3 + 1] << 16 | (uint32_t)s[i * 3 + 2] << 24) / 2147483648.0f;
@@ -704,8 +718,7 @@ void Engine::process_source(Voice *v)
             const SrcFormat &f = v->fmt;   /* pinned immutable while dsp_busy == v (review 359 L1: avoid copying extra) */
             const BYTE *data = qb.b.pAudioData;
             UINT32 pos = qb.pos;
-            float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-            memcpy(chvol, v->chvol, ch * sizeof(float));
+            const Gain gain(v, ch);
             bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
             XAUDIO2_FILTER_PARAMETERS filt = v->filt;
             bool unity = v->rs.is_unity(step);
@@ -737,7 +750,7 @@ void Engine::process_source(Voice *v)
                     if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
                 }
                 if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
-                apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
+                apply_gain_unlocked(v->a.data(), n, ch, gain);
                 mix_to_sends_unlocked(v, v->a.data(), n, ch);
             });
             if (!v->dead) {
@@ -759,8 +772,7 @@ void Engine::process_source(Voice *v)
     XAUDIO2_FILTER_PARAMETERS filt = v->filt;
     UINT32 used = 0;
     if (v->fx.empty()) {
-        float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-        memcpy(chvol, v->chvol, ch * sizeof(float));
+        const Gain gain(v, ch);
         snapshot_sends(v);
         set_busy(&dsp_busy, v);
         callout([&]() {
@@ -770,7 +782,7 @@ void Engine::process_source(Voice *v)
             if (made < n) memset(v->a.data() + (size_t)made * ch, 0, (size_t)(n - made) * ch * sizeof(float));
             if (!more) v->rs.reset(ch);
             if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
-            apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
+            apply_gain_unlocked(v->a.data(), n, ch, gain);
             mix_to_sends_unlocked(v, v->a.data(), n, ch);
         });
         if (!v->dead) v->played = more ? v->played + used : 0;
@@ -796,12 +808,11 @@ void Engine::process_source(Voice *v)
     UINT32 c = ch;
     apply_fx(v, buf, n, &c);
     if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
-    float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-    memcpy(chvol, v->chvol, c * sizeof(float));
+    const Gain gain(v, c);
     snapshot_sends(v);
     set_busy(&dsp_busy, v);
     callout([&]() {
-        apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+        apply_gain_unlocked(buf->data(), n, c, gain);
         mix_to_sends_unlocked(v, buf->data(), n, c);
     });
     clear_busy(&dsp_busy);
@@ -834,8 +845,7 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
     bool use_filt = v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER);
     if (v->fx.empty()) {
         XAUDIO2_FILTER_PARAMETERS filt = v->filt;
-        float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-        memcpy(chvol, v->chvol, c * sizeof(float));
+        const Gain gain(v, c);
         UINT32 orate = v->kind == SUBMIX ? out_rate(v) : v->in_rate;
         UINT32 on = v->kind == SUBMIX && orate != v->in_rate ? pass_frames(orate, pass) : n;
         UINT32 m_och = v->kind == MASTER ? (v->out_ch ? v->out_ch : v->in_ch) : c;
@@ -843,7 +853,7 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
         set_busy(&dsp_busy, v);
         callout([&]() {
             if (use_filt) run_filter(filt, v->fstate, buf->data(), n, c);
-            apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+            apply_gain_unlocked(buf->data(), n, c, gain);
             if (v->kind == MASTER) {
                 clamp_to_master(master_out, master_frames, v->in_ch, *buf, m_och);
             } else if (orate == v->in_rate) {
@@ -869,15 +879,14 @@ void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
     }
     apply_fx(v, buf, n, &c);
     if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
-    float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
-    memcpy(chvol, v->chvol, c * sizeof(float));
+    const Gain gain(v, c);
     UINT32 orate = v->kind == SUBMIX ? out_rate(v) : v->in_rate;
     UINT32 on = v->kind == SUBMIX && orate != v->in_rate ? pass_frames(orate, pass) : n;
     UINT32 m_och = v->kind == MASTER ? (v->out_ch ? v->out_ch : v->in_ch) : c;
     if (v->kind == SUBMIX) snapshot_sends(v);
     set_busy(&dsp_busy, v);
     callout([&]() {
-        apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+        apply_gain_unlocked(buf->data(), n, c, gain);
         if (v->kind == MASTER) {
             clamp_to_master(master_out, master_frames, v->in_ch, *buf, m_och);
         } else if (orate == v->in_rate) {

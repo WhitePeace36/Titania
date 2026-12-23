@@ -3,8 +3,10 @@
 
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <deque>
+#include <emmintrin.h>
 #include <math.h>
 #include <string>
 #include <unordered_map>
@@ -224,6 +226,29 @@ struct Resampler {
         if (is_unity(step)) return (UINT32)pos + n;
         return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3;
     }
+    /* the weights of the four frames around a position, for one (float) or four (__m128) */
+    template <class T> static __attribute__((always_inline)) inline void cubic(T t, T *c)
+    {
+        T t2 = t * t, t3 = t2 * t;
+        c[0] = -0.5f * t3 + t2 - 0.5f * t;
+        c[1] = 1.5f * t3 - 2.5f * t2 + 1.0f;
+        c[2] = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+        c[3] = 0.5f * t3 - 0.5f * t2;
+    }
+    /* one output frame of two or more channels from the four frames at s; c: the weights */
+    static __attribute__((always_inline)) inline void taps(float *dst, const float *s, UINT32 ch, __m128 c)
+    {
+        if (ch == 2) {
+            __m128 a = _mm_unpacklo_ps(c, c) * _mm_loadu_ps(s), b = _mm_unpackhi_ps(c, c) * _mm_loadu_ps(s + 4);
+            _mm_storel_pi((__m64 *)dst, a + _mm_movehl_ps(a, a) + b + _mm_movehl_ps(b, b));
+            return;
+        }
+        __m128 c0 = _mm_shuffle_ps(c, c, 0x00), c1 = _mm_shuffle_ps(c, c, 0x55), c2 = _mm_shuffle_ps(c, c, 0xAA), c3 = _mm_shuffle_ps(c, c, 0xFF);
+        const float *s1 = s + ch, *s2 = s1 + ch, *s3 = s2 + ch;
+        UINT32 k = 0;
+        for (; k + 4 <= ch; k += 4) _mm_storeu_ps(dst + k, c0 * _mm_loadu_ps(s + k) + c1 * _mm_loadu_ps(s1 + k) + c2 * _mm_loadu_ps(s2 + k) + c3 * _mm_loadu_ps(s3 + k));
+        for (; k < ch; k++) dst[k] = c0[0] * s[k] + c1[0] * s1[k] + c2[0] * s2[k] + c3[0] * s3[k];
+    }
     /* produces up to n frames; the rest of out stays as it is (silence); returns frames produced and the
      * stream frames the read position passed (not the padding) */
     UINT32 run(float *out, UINT32 n, double step, UINT32 *consumed)
@@ -235,45 +260,32 @@ struct Resampler {
             made = n < avail ? n : avail;
             if (made) memcpy(out, fifo.data() + (size_t)i * ch, (size_t)made * ch * sizeof(float));
             p += made;
-        } else if (ch == 1) {
-            for (; made < n; made++) {
-                UINT32 i = (UINT32)p;
-                if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s = &fifo[(size_t)(i - 1)];
-                out[made] = c0 * s[0] + c1 * s[1] + c2 * s[2] + c3 * s[3];
-                p += step;
-            }
-        } else if (ch == 2) {
-            for (; made < n; made++) {
-                UINT32 i = (UINT32)p;
-                if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s0 = &fifo[(size_t)(i - 1) * 2];
-                out[(size_t)made * 2] = c0 * s0[0] + c1 * s0[2] + c2 * s0[4] + c3 * s0[6];
-                out[(size_t)made * 2 + 1] = c0 * s0[1] + c1 * s0[3] + c2 * s0[5] + c3 * s0[7];
-                p += step;
-            }
         } else {
-            for (; made < n; made++) {
+            const float *f = fifo.data();
+            for (; made + 4 <= n; made += 4) {   /* four output frames at a time, the same operations in the same order */
+                double p1 = p + step, p2 = p1 + step, p3 = p2 + step;
+                int i[4] = { (int)p, (int)p1, (int)p2, (int)p3 };
+                if ((UINT32)i[3] + 2 >= frames) break;
+                __m128 c[4];
+                cubic(_mm_setr_ps((float)(p - i[0]), (float)(p1 - i[1]), (float)(p2 - i[2]), (float)(p3 - i[3])), c);
+                if (ch == 1) {
+                    __m128 s0 = _mm_loadu_ps(f + i[0] - 1), s1 = _mm_loadu_ps(f + i[1] - 1), s2 = _mm_loadu_ps(f + i[2] - 1), s3 = _mm_loadu_ps(f + i[3] - 1);
+                    _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+                    _mm_storeu_ps(out + made, c[0] * s0 + c[1] * s1 + c[2] * s2 + c[3] * s3);
+                } else {
+                    _MM_TRANSPOSE4_PS(c[0], c[1], c[2], c[3]);
+                    for (UINT32 k = 0; k < 4; k++) taps(out + (size_t)(made + k) * ch, f + (size_t)(i[k] - 1) * ch, ch, c[k]);
+                }
+                p = p3 + step;
+            }
+            for (; made < n; made++) {   /* the last ones */
                 UINT32 i = (UINT32)p;
                 if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s0 = &fifo[(size_t)(i - 1) * ch], *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
+                float c[4];
+                cubic((float)(p - i), c);
+                const float *s0 = f + (size_t)(i - 1) * ch, *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
                 float *dst = out + (size_t)made * ch;
-                for (UINT32 c = 0; c < ch; c++) dst[c] = c0 * s0[c] + c1 * s1[c] + c2 * s2[c] + c3 * s3[c];
+                for (UINT32 k = 0; k < ch; k++) dst[k] = c[0] * s0[k] + c[1] * s1[k] + c[2] * s2[k] + c[3] * s3[k];
                 p += step;
             }
         }
@@ -464,6 +476,7 @@ struct SendSnap {
 struct EngineLock {
     pthread_mutex_t m;
     int depth = 0;
+    tt::CallEntry *entry = nullptr;   /* of the hold that took it */
     void acquire()
     {
         tt_nosuspend_enter();
@@ -481,12 +494,27 @@ struct EngineLock {
 };
 class EngineHold {
     struct Hold { EngineLock &l; ~Hold() { l.release(); } } hold_;
-    tt_unwind_entry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
+    tt::CallEntry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
 public:
     __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
-        : hold_{ (l.acquire(), l) }, on_unwind_(&l, [](void *p) { auto *e = static_cast<EngineLock *>(p); e->depth--; tt_mutex_unlock_unwind(&e->m); }) {}
+        : hold_{ (l.acquire(), l) }, on_unwind_([](void *p) { if (auto *e = static_cast<EngineLock *>(p)) { e->depth--; tt_mutex_unlock_unwind(&e->m); } })
+    {
+        on_unwind_.held(&l);
+        if (l.depth == 1) l.entry = &on_unwind_;
+    }
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
+};
+/* the lock, held once, given back for a call of the program or a wait. The hold's entry holds nothing meanwhile: a call that
+ * does not come back (a jump, an exception, an ended thread) gave the lock back a second time, and the depth stayed wrong */
+class EngineFree {
+    EngineLock &l_;
+    tt::CallEntry *entry_;
+public:
+    explicit EngineFree(EngineLock &l) : l_(l), entry_(l.entry) { entry_->held(nullptr); l_.release(); }
+    ~EngineFree() { l_.acquire(); l_.entry = entry_; entry_->held(&l_); }
+    EngineFree(const EngineFree &) = delete;
+    EngineFree &operator=(const EngineFree &) = delete;
 };
 class Engine {
 public:
@@ -496,14 +524,12 @@ public:
     std::vector<IXAudio2EngineCallback *> cbs;
     std::vector<Pending> pending;   /* operation sets */
     /* CommitChanges running (innermost first): the operations it runs, so a voice destroyed meanwhile
-     * drops its own */
-    struct CommitScope { std::vector<Pending> *due; CommitScope *prev; } *committing = nullptr;
+     * drops its own. On the heap: an effect's SetParameters may leave the call by a jump. spare_commit: one to use again */
+    struct CommitScope { Engine *e; std::vector<Pending> due; CommitScope *prev; } *committing = nullptr, *spare_commit = nullptr;
     /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
      * (reused buffers: no allocation per pass once they have grown) */
     std::vector<Voice *> order, subs, doomed;
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
-    std::vector<Pending> commit_due;   /* reused by non-recursive CommitChanges */
-    bool commit_due_busy = false;
     std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
     std::vector<float> snap_mat;       /* reused flattened send matrices */
     bool running = true, quit = false, in_pass = false;
@@ -570,6 +596,8 @@ public:
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
         close_h(wake);
+        delete spare_commit;
+        for (CommitScope *c = committing; c; c = c->prev) c->e = nullptr;
         pthread_cond_destroy(&busy_cv);
         pthread_mutex_destroy(&busy_mx);
         pthread_mutex_destroy(&lock.m);
@@ -629,26 +657,35 @@ public:
     {
         EngineHold l(lock);
         if (pending.empty()) return S_OK;
-        std::vector<Pending> local_due;
-        bool use_shared = !commit_due_busy;
-        if (use_shared) commit_due_busy = true;
-        std::vector<Pending> &due = use_shared ? commit_due : local_due;
-        due.clear();
+        CommitScope *scope = spare_commit ? spare_commit : new CommitScope;
+        spare_commit = nullptr;
+        std::vector<Pending> &due = scope->due;
         size_t keep = 0;
         for (size_t i = 0; i < pending.size(); i++) {
             if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || pending[i].opset == opset) due.push_back(std::move(pending[i]));
             else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
         }
         pending.resize(keep);
-        if (due.empty()) { if (use_shared) commit_due_busy = false; return S_OK; }
-        CommitScope scope = { &due, committing };   /* an effect's SetParameters may call back in */
-        committing = &scope;
-        for (Pending &p : due) if (!p.dropped) run_pending(p);
-        for (CommitScope **pp = &committing; *pp; pp = &(*pp)->prev)
-            if (*pp == &scope) { *pp = scope.prev; break; }
-        due.clear();
-        if (use_shared) commit_due_busy = false;
+        scope->e = this;
+        scope->prev = committing;   /* an effect's SetParameters may call back in */
+        committing = scope;
+        {
+            tt_unwind_entry on_unwind(scope, commit_end);
+            for (Pending &p : due) if (!p.dropped) run_pending(p);
+        }
+        commit_end(scope);
         return S_OK;
+    }
+    static void commit_end(void *p)
+    {
+        CommitScope *scope = (CommitScope *)p;
+        Engine *e = scope->e;
+        if (!e) { delete scope; return; }   /* (left by a jump that nobody reported in time: the engine is gone) */
+        EngineHold l(e->lock);
+        for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
+            if (*pp == scope) { *pp = scope->prev; break; }
+        scope->due.clear();
+        if (e->spare_commit) delete scope; else e->spare_commit = scope;
     }
 
     Voice *find(IXAudio2Voice *i)
@@ -675,9 +712,8 @@ public:
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
-        lock.release();
+        EngineFree out(lock);
         f();
-        lock.acquire();
     }
     void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
     void clear_busy(const void **slot)
@@ -716,13 +752,16 @@ public:
             TT_FIXME("xaudio2: wait for a running callback with the engine lock held recursively; not waiting\n");
             return;
         }
+        /* ExitProcess ended the engine thread before DLL_PROCESS_DETACH: it was waited for until the watchdog ended the process.
+         * What it was busy with stays as it is (in_pass: a voice destroyed now is never freed, it may be half changed) */
+        if (!api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0)) return;
         busy_waiters++;
-        while (busy()) {
+        tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
+        while (busy()) {   /* the engine may have started another one meanwhile */
+            EngineFree out(lock);
             pthread_mutex_lock(&busy_mx);
-            lock.release();
             while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
             pthread_mutex_unlock(&busy_mx);
-            lock.acquire();   /* the engine may have started another one meanwhile */
         }
         busy_waiters--;
     }
