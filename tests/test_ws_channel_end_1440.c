@@ -1,7 +1,8 @@
 /* Wave 1440 (CT-1): how a webservices.dll channel ends: a receive timeout is no end of the session, an abort does not close
  * the socket under a thread that accepts, a thread ended by TerminateThread inside an I/O holds up no close, a closed UDP channel
  * leaves its listener alone, and an answer over UDP goes to a whole address.
- * usage: test_ws_channel_end_1440.exe [timeout | abort | kill | udp | peer] */
+ * Two threads may send, two may receive on one channel; a frame given up half read is the end of the connection.
+ * usage: test_ws_channel_end_1440.exe [timeout | abort | kill | udp | peer | opened | pairs | frame | connect | http] */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -14,6 +15,8 @@ HRESULT WINAPI WsAbortChannel(WS_CHANNEL *channel, WS_ERROR *error);   /* (not i
 #define E_TIMED_OUT_ ((HRESULT)0x803D0006)   /* WS_E_OPERATION_TIMED_OUT, WS_E_OPERATION_ABORTED, WS_S_END */
 #define E_ABORTED_ ((HRESULT)0x803D0004)
 #define S_END_ ((HRESULT)0x003D0001)
+#define E_INVALID_OPERATION_ ((HRESULT)0x803D0003)   /* WS_E_INVALID_OPERATION, WS_E_ENDPOINT_DISCONNECTED */
+#define E_DISCONNECTED_ ((HRESULT)0x803D0014)
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
 
@@ -52,6 +55,27 @@ static SOCKET client(void)
 /* .NET Message Framing: version 1.0, mode duplex, via, encoding, end of the preamble */
 static const char preamble[] = "\0\1\0" "\1\2" "\2\7net.tcp" "\3\10" "\14";
 
+static WS_XML_STRING g_act = WS_XML_STRING_VALUE("urn:titania:N"), g_loc = WS_XML_STRING_VALUE("N"), g_ns = WS_XML_STRING_VALUE("urn:titania:end");
+static WS_ELEMENT_DESCRIPTION g_body = { &g_loc, &g_ns, WS_INT32_TYPE, NULL };
+static WS_MESSAGE_DESCRIPTION g_desc = { &g_act, &g_body };
+static HRESULT send_value(WS_CHANNEL *ch, int value)
+{
+    WS_MESSAGE *m = NULL;
+    HRESULT hr = WsCreateMessageForChannel(ch, NULL, 0, &m, NULL);
+    if (hr == S_OK) hr = WsSendMessage(ch, m, &g_desc, WS_WRITE_REQUIRED_VALUE, &value, sizeof value, NULL, NULL);
+    if (m) WsFreeMessage(m);
+    return hr;
+}
+static HRESULT receive_value(WS_CHANNEL *ch, int *value)
+{
+    const WS_MESSAGE_DESCRIPTION *d = &g_desc;
+    WS_MESSAGE *m = NULL;
+    HRESULT hr = WsCreateMessageForChannel(ch, NULL, 0, &m, NULL);
+    if (hr == S_OK) hr = WsReceiveMessage(ch, m, &d, 1, WS_RECEIVE_REQUIRED_MESSAGE, WS_READ_REQUIRED_VALUE, NULL, value, sizeof *value, NULL, NULL, NULL);
+    if (m) WsFreeMessage(m);
+    return hr;
+}
+
 static HRESULT receive(WS_CHANNEL *ch)
 {
     WS_MESSAGE *m = NULL;
@@ -62,7 +86,7 @@ static HRESULT receive(WS_CHANNEL *ch)
 }
 
 typedef struct { int op; WS_LISTENER *l; WS_CHANNEL *ch; volatile HRESULT hr; HANDLE th; } job;
-enum { ACCEPT, RECEIVE, RECEIVE_ALL, CLOSE, FREE, CLOSE_LISTENER, FREE_LISTENER };
+enum { ACCEPT, RECEIVE, RECEIVE_ALL, SEND, ABORT, CLOSE, FREE, CLOSE_LISTENER, FREE_LISTENER };
 static DWORD WINAPI worker(void *p)
 {
     job *j = p;
@@ -70,6 +94,8 @@ static DWORD WINAPI worker(void *p)
     case ACCEPT: j->hr = WsAcceptChannel(j->l, j->ch, NULL, NULL); break;
     case RECEIVE: j->hr = receive(j->ch); break;
     case RECEIVE_ALL: do j->hr = receive(j->ch); while (j->hr != E_TIMED_OUT_); break;
+    case SEND: j->hr = send_value(j->ch, 1); break;
+    case ABORT: j->hr = WsAbortChannel(j->ch, NULL); break;
     case CLOSE: j->hr = WsCloseChannel(j->ch, NULL, NULL); break;
     case FREE: WsFreeChannel(j->ch); j->hr = S_OK; break;
     case CLOSE_LISTENER: j->hr = WsCloseListener(j->l, NULL, NULL); break;
@@ -252,6 +278,10 @@ static void udp_test(void)
     udp_to_listener(s);
     HRESULT got = receive(b);   /* (no envelope: an error, but not the end and no timeout) */
     CHECK(got != S_END_ && got != E_TIMED_OUT_ && got != E_ABORTED_, "the other channel with a message: %08lx", got);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(g_port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    sendto(s, "", 0, 0, (void *)&to, sizeof to);
+    got = receive(b);
+    CHECK(FAILED(got) && got != E_TIMED_OUT_, "an empty datagram: %08lx", got);
     /* two channels wait and one gets the message: the other one's timeout still counts */
     WS_CHANNEL *c = channel(l, 200);
     job two[2];
@@ -345,12 +375,187 @@ static void peer_test(void)
     WsFreeListener(l);
 }
 
+/* a UDP channel opened with WsOpenChannel, closed, freed, aborted while another thread receives: that one ends */
+static void opened_test(void)
+{
+    static const struct { int op; const char *what; } t[] = { { CLOSE, "WsCloseChannel" }, { ABORT, "WsAbortChannel" }, { FREE, "WsFreeChannel" } };
+    static job r[3];
+    static const WCHAR url[] = L"soap.udp://127.0.0.1:24399/";
+    for (int i = 0; i < 3; i++) {
+        WS_CHANNEL *ch = NULL;
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), (WCHAR *)url }, NULL, NULL, NULL };
+        HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX, WS_UDP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
+        CHECK(hr == S_OK && hr2 == S_OK, "WsOpenChannel %08lx %08lx", hr, hr2);
+        start(&r[i], RECEIVE, NULL, ch);
+        Sleep(50);
+        CHECK(WaitForSingleObject(r[i].th, 0) == WAIT_TIMEOUT, "the receive did not wait: %08lx", r[i].hr);
+        BOOL over = finishes(t[i].op, NULL, ch, NULL, t[i].what);
+        CHECK(WaitForSingleObject(r[i].th, 1000) == WAIT_OBJECT_0 && r[i].hr == E_ABORTED_, "a receive during %s: %08lx", t[i].what, r[i].hr);
+        if (over && t[i].op != FREE) finishes(FREE, NULL, ch, NULL, "WsFreeChannel after the receive");
+    }
+}
+
+/* two threads send whole messages on one net.tcp channel, two receive them: each arrives once and undamaged */
+enum { PAIR_N = 300 };
+static volatile LONG g_seen[2 * PAIR_N], g_next;
+static DWORD WINAPI pair_sender(void *ch)
+{
+    for (LONG v; (v = InterlockedIncrement(&g_next) - 1) < 2 * PAIR_N; ) {
+        HRESULT hr = send_value(ch, v);
+        CHECK(hr == S_OK, "message %ld of two senders: %08lx", v, hr);
+        if (hr != S_OK) return 1;
+    }
+    return 0;
+}
+static DWORD WINAPI pair_receiver(void *ch)
+{
+    for (int i = 0, v = -1; i < PAIR_N; i++) {
+        HRESULT hr = receive_value(ch, &v);
+        CHECK(hr == S_OK && v >= 0 && v < 2 * PAIR_N, "message %d of a receiver: %08lx, value %d", i, hr, v);
+        if (hr != S_OK) return 1;
+        InterlockedIncrement(&g_seen[v]);
+    }
+    return 0;
+}
+static void pairs_test(void)
+{
+    WS_LISTENER *l = tcp_listener();
+    WS_CHANNEL *in = channel(l, 3000), *out = NULL;
+    WCHAR url[64];
+    swprintf(url, 64, L"net.tcp://127.0.0.1:%u/", g_port);
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
+    job a;
+    start(&a, ACCEPT, l, in);
+    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, NULL, 0, NULL, &out, NULL), hr2 = WsOpenChannel(out, &ep, NULL, NULL);
+    CHECK(hr == S_OK && hr2 == S_OK && WaitForSingleObject(a.th, 2000) == WAIT_OBJECT_0 && a.hr == S_OK, "open %08lx %08lx, accept %08lx", hr, hr2, a.hr);
+    HANDLE th[4] = { CreateThread(NULL, 0, pair_receiver, in, 0, NULL), CreateThread(NULL, 0, pair_receiver, in, 0, NULL),
+                     CreateThread(NULL, 0, pair_sender, out, 0, NULL), CreateThread(NULL, 0, pair_sender, out, 0, NULL) };
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 10000) == WAIT_OBJECT_0, "two senders and two receivers hang");
+    int wrong = 0;
+    for (int i = 0; i < 2 * PAIR_N; i++) wrong += g_seen[i] != 1;
+    CHECK(!wrong, "%d of %d messages lost or doubled", wrong, 2 * PAIR_N);
+    if (g_fail) return;
+
+    /* a second bare Start while the first one's message is open (INFERRED code) */
+    WS_MESSAGE *m[4];
+    int v = 7;
+    for (int i = 0; i < 4; i++) {
+        WsCreateMessageForChannel(i < 2 ? out : in, NULL, 0, &m[i], NULL);
+        if (i < 2) WsInitializeMessage(m[i], WS_BLANK_MESSAGE, NULL, NULL);
+        if (i < 2) WsSetHeader(m[i], WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE, &g_act, sizeof g_act, NULL);
+    }
+    hr = WsWriteMessageStart(out, m[0], NULL, NULL);
+    hr2 = WsWriteMessageStart(out, m[1], NULL, NULL);
+    CHECK(hr == S_OK && hr2 == E_INVALID_OPERATION_, "WsWriteMessageStart twice: %08lx %08lx", hr, hr2);
+    hr = WsWriteBody(m[0], &g_body, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, NULL);
+    hr2 = WsWriteMessageEnd(out, m[0], NULL, NULL);
+    CHECK(hr == S_OK && hr2 == S_OK, "the first message goes on: %08lx %08lx", hr, hr2);
+    hr = send_value(out, 8);
+    CHECK(hr == S_OK, "WsSendMessage after the End: %08lx", hr);
+    hr = WsReadMessageStart(in, m[2], NULL, NULL);
+    hr2 = WsReadMessageStart(in, m[3], NULL, NULL);
+    CHECK(hr == S_OK && hr2 == E_INVALID_OPERATION_, "WsReadMessageStart twice: %08lx %08lx", hr, hr2);
+    v = 0;
+    hr = WsReadBody(m[2], &g_body, WS_READ_REQUIRED_VALUE, NULL, &v, sizeof v, NULL);
+    hr2 = WsReadMessageEnd(in, m[2], NULL, NULL);
+    CHECK(hr == S_OK && hr2 == S_OK && v == 7, "the first message is still there: %08lx %08lx, value %d", hr, hr2, v);
+    hr = receive_value(in, &v);
+    CHECK(hr == S_OK && v == 8, "the next message: %08lx, value %d", hr, v);
+    for (int i = 0; i < 4; i++) WsFreeMessage(m[i]);
+    WsFreeChannel(out);
+    WsFreeChannel(in);
+    WsCloseListener(l, NULL, NULL);
+    WsFreeListener(l);
+}
+
+/* a receive that gives up inside a frame: the next bytes are the rest of it, not a record (07 is the end record) */
+static void frame_test(void)
+{
+    SOCKET s;
+    WS_LISTENER *l = tcp_listener();
+    WS_CHANNEL *ch = accepted(l, 600, &s);
+    job a, b;
+    send(s, "\6\12ab", 4, 0);
+    start(&a, RECEIVE, NULL, ch);
+    Sleep(300);
+    start(&b, RECEIVE, NULL, ch);
+    WaitForSingleObject(a.th, 2000);
+    CHECK(FAILED(a.hr), "half a frame: %08lx", a.hr);
+    send(s, "\7", 1, 0);
+    CHECK(WaitForSingleObject(b.th, 2000) == WAIT_OBJECT_0 && b.hr == E_DISCONNECTED_, "a receive that waited behind half a frame: %08lx", b.hr);
+    closesocket(s);
+    WsFreeChannel(ch);
+
+    ch = accepted(l, 600, &s);   /* a record that does not exist */
+    send(s, "\125\7", 2, 0);
+    HRESULT hr = receive(ch), hr2 = receive(ch);
+    CHECK(FAILED(hr) && hr2 == E_DISCONNECTED_, "an unknown record: %08lx, after it %08lx", hr, hr2);
+    closesocket(s);
+    WsFreeChannel(ch);
+    WsCloseListener(l, NULL, NULL);
+    WsFreeListener(l);
+}
+
+/* a thread that only waited for its turn is ended while another one connects: the connection is not its own */
+static void connect_test(void)
+{
+    static job j[3];
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int len = sizeof sa;
+    CHECK(!bind(srv, (void *)&sa, sizeof sa) && !listen(srv, 4) && !getsockname(srv, (void *)&sa, &len), "listen");
+    WS_CHANNEL *ch = NULL;
+    WCHAR url[64];
+    swprintf(url, 64, L"https://127.0.0.1:%u/", ntohs(sa.sin_port));   /* a server that answers no handshake */
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
+    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
+    CHECK(hr == S_OK && hr2 == S_OK, "WsOpenChannel %08lx %08lx", hr, hr2);
+    start(&j[0], SEND, NULL, ch);
+    SOCKET s = accept(srv, NULL, NULL);
+    char buf[4096];
+    CHECK(recv(s, buf, sizeof buf, 0) > 0, "no handshake");
+    start(&j[1], SEND, NULL, ch);
+    end_inside(&j[1]);
+    start(&j[2], SEND, NULL, ch);   /* (whoever comes next clears up behind the ended thread) */
+    fd_set f;
+    struct timeval tv = { 0, 300000 };
+    FD_ZERO(&f);
+    FD_SET(s, &f);
+    CHECK(select(0, &f, NULL, NULL, &tv) == 0, "the connection of the first thread was closed");
+    CHECK(WaitForSingleObject(j[0].th, 0) == WAIT_TIMEOUT, "the first thread gave up: %08lx", j[0].hr);
+    finishes(FREE, NULL, ch, NULL, "WsFreeChannel during a handshake");
+    closesocket(s);
+    closesocket(srv);
+}
+
+/* a request that stops half way: the server cannot find the next one, but it can answer */
+static void http_test(void)
+{
+    static const char head[] = "POST / HTTP/1.1\r\nContent-Type: application/soap+xml\r\nContent-Length: 100\r\n\r\nabc";
+    WS_LISTENER *l = open_listener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, L"http://127.0.0.1:%u/");
+    WS_CHANNEL *ch = channel(l, 200);
+    SOCKET s = client();
+    HRESULT hr = WsAcceptChannel(l, ch, NULL, NULL);
+    send(s, head, sizeof head - 1, 0);
+    HRESULT hr1 = receive(ch);
+    send(s, "defgh\r\n\r\n", 9, 0);
+    HRESULT hr2 = receive(ch), hr3 = send_value(ch, 1);
+    CHECK(hr == S_OK && FAILED(hr1) && hr2 == E_DISCONNECTED_, "accept %08lx, half a request %08lx, after it %08lx", hr, hr1, hr2);
+    char buf[512];
+    CHECK(hr3 == S_OK && recv(s, buf, sizeof buf, 0) > 0, "the answer to half a request: %08lx", hr3);
+    closesocket(s);
+    WsFreeChannel(ch);
+    WsCloseListener(l, NULL, NULL);
+    WsFreeListener(l);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } t[] = { { "timeout", timeout_test }, { "abort", abort_test }, { "kill", kill_test }, { "udp", udp_test }, { "peer", peer_test } };
+    static const struct { const char *name; void (*run)(void); } t[] = { { "timeout", timeout_test }, { "abort", abort_test }, { "kill", kill_test }, { "udp", udp_test }, { "peer", peer_test },
+        { "opened", opened_test }, { "pairs", pairs_test }, { "frame", frame_test }, { "connect", connect_test }, { "http", http_test } };
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    for (int i = 0; i < 5; i++) if (argc < 2 || !strcmp(argv[1], t[i].name)) t[i].run();
+    for (int i = 0; i < 10; i++) if (argc < 2 || !strcmp(argv[1], t[i].name)) t[i].run();
     if (!g_fail) printf("test_ws_channel_end_1440: all OK\n");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (a hanging thread must not hold up the end) */

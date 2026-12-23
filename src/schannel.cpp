@@ -2450,7 +2450,8 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, co
     {
         tt::ScopedLock l(c->lock);
         /* the answer to a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) goes out through InitializeSecurityContext, and
-         * before any record made with the new key (bug: it was thrown away here, which ended the connection) */
+         * before any record made with the new key (bug: it was thrown away here, which ended the connection). INFERRED, not
+         * measured: that a call before it is refused, and with this code; Windows question 99. */
         if (BIO_ctrl_pending(c->wb)) return SEC_E_INTERNAL_ERROR;
         ERR_clear_error();
         int r = SSL_write(c->ssl, rec, (int)db.cbBuffer);

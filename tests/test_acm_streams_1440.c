@@ -168,7 +168,8 @@ static void gone_test(void)
     }
 }
 
-/* a thread that is ended inside a conversion leaves nothing locked: this stream and all others go on */
+/* a thread that is ended inside a conversion leaves nothing locked: this stream and all others go on
+ * (the old runtime passes this part: its one lock was a no-suspend region) */
 static DWORD WINAPI after_kill(void *p)
 {
     codec *c = p, d;
