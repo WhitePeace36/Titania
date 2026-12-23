@@ -2828,8 +2828,11 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         DWORD acc = tt_handle_access(h);
         if (!acc) acc = o->u.file.access;
         NTSTATUS st; ULONG n;
-        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n, acc))
-            return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
+        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n, acc)) {
+            nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)st, n);
+            /* an overlapped handle's STATUS_BUFFER_OVERFLOW is in the IOSB, the call says STATUS_PENDING (10.0.26100) */
+            return ((ULONG)st >> 30) == 2 && o->u.file.overlapped ? (NTSTATUS_)0x103 : (NTSTATUS_)st;
+        }
     }
     return ST_INVALID_DEVICE_REQUEST;
 }

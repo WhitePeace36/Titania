@@ -540,19 +540,35 @@ static void test_fsctl_overlapped_overflow(void)
             memset(&ov, 0, sizeof ov);
             ov.hEvent = ev;
             ResetEvent(ev);
-            got = 0;
+            /* recorded on 10.0.26100: sweep111 q1440.reparse.junction.get.{DeviceIoControl,NtFsControlFile}_iocp.{24,27,28}:
+             * below sizeof(REPARSE_GUID_DATA_BUFFER), 28, the call fails and nothing completes; from there on the data is cut
+             * off, the call pends and the completion says so */
+            DWORD bytes = 0; ULONG_PTR key = 0; OVERLAPPED *pov = NULL;
+            got = 0x5555;
             SetLastError(0);
             BOOL ok = DeviceIoControl(hj, FSCTL_GET_REPARSE_POINT, NULL, 0, rp, 24, &got, &ov);
-            CHECK(!ok && GetLastError() == ERROR_MORE_DATA && got == 24,
+            CHECK(!ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && got == 0x5555,
+                  "GET_REPARSE_POINT 24 ok=%d err=%lu got=%lu", ok, GetLastError(), got);
+            CHECK((DWORD)ov.Internal == 0x103u && ov.InternalHigh == 0 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT,
+                  "GET_REPARSE_POINT 24 ov Internal=0x%lx High=%lu", (unsigned long)ov.Internal, (unsigned long)ov.InternalHigh);
+            CHECK(!GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT && !pov,
+                  "GET_REPARSE_POINT 24 queued a completion");
+
+            memset(&ov, 0, sizeof ov);
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            got = 0;
+            SetLastError(0);
+            ok = DeviceIoControl(hj, FSCTL_GET_REPARSE_POINT, NULL, 0, rp, 28, &got, &ov);
+            CHECK(!ok && GetLastError() == ERROR_IO_PENDING && got == 28,
                   "GET_REPARSE_POINT overflow ok=%d err=%lu got=%lu", ok, GetLastError(), got);
-            CHECK((DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 24 &&
+            CHECK((DWORD)ov.Internal == 0x80000005u && ov.InternalHigh == 28 &&
                   WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
                   "GET_REPARSE_POINT ov Internal=0x%lx High=%lu",
                   (unsigned long)ov.Internal, (unsigned long)ov.InternalHigh);
-            DWORD bytes = 0; ULONG_PTR key = 0; OVERLAPPED *pov = NULL;
             SetLastError(0);
             BOOL gq = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0);
-            CHECK(!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0x7E9A && pov == &ov && bytes == 24,
+            CHECK(!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0x7E9A && pov == &ov && bytes == 28,
                   "GET_REPARSE_POINT overflow GQCS ok=%d err=%lu pov=%p bytes=%lu", gq, GetLastError(), pov, bytes);
 
             /* Full read succeeds and skips IOCP */
@@ -560,7 +576,7 @@ static void test_fsctl_overlapped_overflow(void)
             ov.hEvent = ev;
             ResetEvent(ev);
             ok = DeviceIoControl(hj, FSCTL_GET_REPARSE_POINT, NULL, 0, rp, sizeof rp, &got, &ov);
-            CHECK(ok && got > 24 && (DWORD)ov.Internal == 0 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
+            CHECK(ok && got > 28 && (DWORD)ov.Internal == 0 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
                   "GET_REPARSE_POINT full ok=%d err=%lu got=%lu", ok, GetLastError(), got);
             CHECK(!GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT,
                   "GET_REPARSE_POINT success did not skip IOCP");
@@ -569,16 +585,26 @@ static void test_fsctl_overlapped_overflow(void)
             IO_STATUS_BLOCK_ io;
             ResetEvent(ev);
             NTSTATUS st = pNtFsControlFile(hj, ev, NULL, (void *)(ULONG_PTR)0x7101, &io,
-                                           FSCTL_GET_REPARSE_POINT, NULL, 0, rp, 24);
-            CHECK(st == (NTSTATUS)0x80000005 && io.Status == (NTSTATUS)0x80000005 &&
-                  io.Information == 24 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
+                                           FSCTL_GET_REPARSE_POINT, NULL, 0, rp, 28);
+            CHECK(st == (NTSTATUS)0x103 && io.Status == (NTSTATUS)0x80000005 &&
+                  io.Information == 28 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0,
                   "NtFsControlFile(GET_REPARSE_POINT) st=0x%08lx info=%lu",
                   (unsigned long)st, (unsigned long)io.Information);
             SetLastError(0);
             gq = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0);
             CHECK(!gq && GetLastError() == ERROR_MORE_DATA && key == (ULONG_PTR)0x7E9A &&
-                  pov == (OVERLAPPED *)(ULONG_PTR)0x7101 && bytes == 24,
+                  pov == (OVERLAPPED *)(ULONG_PTR)0x7101 && bytes == 28,
                   "NtFsControlFile(GET_REPARSE_POINT) GQCS ok=%d err=%lu", gq, GetLastError());
+
+            for (ULONG small = 24; small <= 27; small += 3) {
+                ResetEvent(ev);
+                io.Status = io.Information = 0x5555;
+                st = pNtFsControlFile(hj, ev, NULL, (void *)(ULONG_PTR)0x7101, &io, FSCTL_GET_REPARSE_POINT, NULL, 0, rp, small);
+                CHECK(st == (NTSTATUS)0xC0000023 && io.Status == 0x5555 && io.Information == 0x5555 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT,
+                      "NtFsControlFile(GET_REPARSE_POINT, %lu) st=0x%08lx info=%lu", small, (unsigned long)st, (unsigned long)io.Information);
+                CHECK(!GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT,
+                      "NtFsControlFile(GET_REPARSE_POINT, %lu) queued a completion", small);
+            }
         }
         if (iocp) CloseHandle(iocp);
         CloseHandle(hj);
