@@ -88,6 +88,7 @@ __attribute__((constructor)) static void gl_noop_slots()
 
 enum : DWORD {
     ERROR_INVALID_PIXEL_FORMAT = 2000, ERROR_BUSY_ = 170, ERROR_INVALID_OPERATION_ = 4317,
+    ERROR_TRANSFORM_NOT_SUPPORTED_ = 2004,   /* (what wglMakeCurrent answers for the DC of a destroyed window) */
     ERROR_INVALID_VERSION_ARB = 0x2095, ERROR_INVALID_PROFILE_ARB = 0x2096,
 };
 
@@ -1099,6 +1100,8 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     uint32_t frame_seq = 0;
     uint32_t frame_wait_seq = 0;
     bool frame_pending = false;
+    int swap_mon = -1;             /* swap interval 2 and more: the monitor and its vblank count at the last swap */
+    uint64_t swap_count = 0;
     bool preconfig_swapped = false;
     int interval = 1;
     bool interval_applied = false;
@@ -2342,6 +2345,20 @@ static bool fmts_compatible(int fa, int fb)
     return a.dbl == b.dbl && a.color_bits == b.color_bits && a.alpha == b.alpha &&
            a.depth == b.depth && a.stencil == b.stencil && a.samples == b.samples;
 }
+static void drop_current(void)
+{
+    if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
+    if (cur_ctx) h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    pthread_mutex_lock(&gl_lock);
+    if (cur_ctx) cur_ctx->owner = 0;
+    glsurf *od = cur_draw, *or_ = cur_read;
+    cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
+    glsurf_unref_locked(od);
+    glsurf_unref_locked(or_);
+    pthread_mutex_unlock(&gl_lock);
+}
+/* What fails after the DCs were found good (a bad context, a pixel format that is not the context's) leaves no
+ * context current; a bad DC, one without a format or of a destroyed window keeps the old one (recorded, sweep112 wgl.*) */
 [[gnu::noinline]] static WINAPI bool make_current(HDC draw_dc, HDC read_dc, void *h)
 {
     if (!h) {   /* release */
@@ -2349,21 +2366,17 @@ static bool fmts_compatible(int fa, int fb)
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return false;
         }
-        if (cur_ctx && cur_ctx->is_peer) gl_flush_peer_to_surf();
-        if (cur_ctx) h_eglMakeCurrent(cur_ctx->edpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        pthread_mutex_lock(&gl_lock);
-        if (cur_ctx) cur_ctx->owner = 0;
-        glsurf *od = cur_draw, *or_ = cur_read;
-        cur_ctx = nullptr; cur_dc = cur_rdc = nullptr; cur_draw = cur_read = nullptr;
-        glsurf_unref_locked(od);
-        glsurf_unref_locked(or_);
-        pthread_mutex_unlock(&gl_lock);
+        drop_current();
         return true;
     }
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     /* Resolve DC validity, HWNDs, and memDC pixel formats before acquiring gl_lock (lock order). */
     bool d_valid = valid_dc(draw_dc), r_valid = (read_dc == draw_dc) ? d_valid : valid_dc(read_dc);
-    if (!d_valid || !r_valid) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    if (!d_valid || !r_valid) {
+        bool gone = !d_valid && draw_dc && draw_dc == cur_dc && cur_draw && __atomic_load_n(&cur_draw->dead, __ATOMIC_ACQUIRE);
+        tt_set_last_error(gone ? (DWORD)ERROR_TRANSFORM_NOT_SUPPORTED_ : ERROR_INVALID_HANDLE);
+        return false;
+    }
     HWND dw = tt_gdi_dc_window(draw_dc), rw = (read_dc == draw_dc) ? dw : tt_gdi_dc_window(read_dc);
     int d_dc_fmt = 0, r_dc_fmt = 0;
     if (!dw || !rw) {
@@ -2375,27 +2388,34 @@ static bool fmts_compatible(int fa, int fb)
     }
     pid_t me = (pid_t)syscall(SYS_gettid);
     pthread_mutex_lock(&gl_lock);
-    auto cit = contexts.find(h);
-    if (cit == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-    glctx *c = cit->second;
-    if (c->owner && c->owner != me) {
-        pthread_mutex_unlock(&gl_lock);
-        tt_set_last_error(ERROR_BUSY_);
-        return false;
-    }
     int dfmt = 0, rfmt = 0;
     if (dw) { auto it = win_format.find(dw); dfmt = it != win_format.end() ? it->second : 0; }
     else    { dfmt = d_dc_fmt; }
     if (rw == dw && read_dc == draw_dc) rfmt = dfmt;
     else if (rw) { auto it = win_format.find(rw); rfmt = it != win_format.end() ? it->second : 0; }
     else         { rfmt = r_dc_fmt; }
+    auto cit = contexts.find(h);
+    if (cit == contexts.end()) {
+        pthread_mutex_unlock(&gl_lock);
+        if (dfmt && rfmt) drop_current();
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    glctx *c = cit->second;
+    if (c->owner && c->owner != me) {
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_BUSY_);
+        return false;
+    }
     if (!dfmt || !rfmt) {
         pthread_mutex_unlock(&gl_lock);
         tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return false;
     }
-    if (!fmts_compatible(dfmt, rfmt) || (c->fmt && !fmts_compatible(c->fmt, dfmt)) || (c->is_bitmap != (dw == nullptr))) {
+    bool other = c->fmt && !fmts_compatible(c->fmt, dfmt);
+    if (other || !fmts_compatible(dfmt, rfmt) || (c->is_bitmap != (dw == nullptr))) {
         pthread_mutex_unlock(&gl_lock);
+        if (other) drop_current();
         tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return false;
     }
@@ -2609,6 +2629,39 @@ static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq
     return true;
 }
 
+/* wglSwapIntervalEXT(n), n >= 2 or <= -2: until the n-th vblank after the last swap. Counted on the monitor's own grid:
+ * the compositor sends no frame callbacks while nothing of the surface is visible (bug: 100 ms for each frame).
+ * On the surface's futex, so that DestroyWindow ends it */
+static void wait_vblanks(glsurf *s, int mon, uint64_t due, int pace)
+{
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE)) return;
+        tt_vblank_info v;
+        tt_vblank_query(mon, tt_vblank_now(), &v);
+        if (v.count >= due || due - v.count > (uint64_t)pace) return;   /* (more: another monitor has this number now) */
+        int64_t at = v.last_ns + (int64_t)(due - v.count) * v.period_ns;
+        struct timespec abs = { (time_t)(at / 1000000000LL), (long)(at % 1000000000LL) };
+        tt_present_wait_syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_BITSET_PRIVATE, seq, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
+    }
+}
+/* gl_lock held, right before a swap with an interval: what the next one waits for */
+static void arm_pacing_locked(glsurf *s, int pace)
+{
+    if (pace >= 2) {
+        int mon = tt_wl_window_monitor(s->ww);
+        tt_vblank_info v;
+        s->swap_mon = mon < 0 ? 0 : mon;
+        tt_vblank_query(s->swap_mon, tt_vblank_now(), &v);
+        s->swap_count = v.count;
+    } else {
+        uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
+        bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(s->ww, &s->frame_seq, s->wls);
+        s->frame_wait_seq = fseq;
+        s->frame_pending = armed;
+    }
+}
+
 /* Windows SwapBuffers(HDC) does not require a current GL context (e.g. CEF3 ScopedGLContext calling
  * wglMakeCurrent(NULL, NULL) before SwapBuffers) nor cur_draw == s, whereas Mesa eglSwapBuffers fails
  * with EGL_BAD_SURFACE (0x300d) unless surf == ctx->DrawSurface on the calling thread.
@@ -2800,36 +2853,25 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     bool do_wait = s->frame_pending;
     uint32_t wait_seq = s->frame_wait_seq;
     s->frame_pending = false;
-    bool adaptive = interval < 0;
-    int pace = adaptive ? (interval == INT_MIN ? 60 : -interval) : interval;
-    bool need_wait = do_wait && ((pace >= 2 && !adaptive) || __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
+    int pace = interval < 0 ? -std::max(interval, -60) : std::min(interval, 60);
+    bool vblanks = pace >= 2 && s->swap_mon >= 0;
+    bool need_wait = vblanks || (do_wait && __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
     int ew = 0, eh = 0;
     bool is_dbl = false;
     if (!need_wait) {
         /* Fast path (interval == 0, first frame, or interval == +/-1 whose vblank already fired):
          * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
-        if (pace > 0) {
-            uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
-            s->frame_wait_seq = fseq;
-            s->frame_pending = armed;
-        }
+        if (pace) arm_pacing_locked(s, pace);
         s->in_swap++;
         ew = s->w; eh = s->h;
         is_dbl = s->fmt > 0 && (size_t)s->fmt <= fmts.size() && fmts[s->fmt - 1].dbl;
         pthread_mutex_unlock(&gl_lock);
     } else {
+        int mon = s->swap_mon;
+        uint64_t due = s->swap_count + (uint64_t)pace;
         pthread_mutex_unlock(&gl_lock);
-        bool fired = wait_frame_seq(s, ww, wait_seq);
-        /* For wglSwapIntervalEXT(|n| >= 2), wait the remaining (pace - 1) vblanks on the toplevel surface */
-        if (fired && pace >= 2) {
-            int extra = pace > 60 ? 59 : pace - 1;
-            for (int k = 0; k < extra && !__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) && tt_wl_is_shown(ww); k++) {
-                uint32_t prev = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-                if (!tt_wl_toplevel_frame(ww, &s->frame_seq)) break;
-                if (!wait_frame_seq(s, ww, prev)) break;
-            }
-        }
+        if (vblanks) wait_vblanks(s, mon, due, pace);
+        else wait_frame_seq(s, ww, wait_seq);
         pthread_mutex_lock(&gl_lock);
         if (s->dead) {
             glsurf_unref_locked(s);
@@ -2848,12 +2890,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 return TRUE;
             }
         }
-        if (pace > 0) {
-            uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
-            s->frame_wait_seq = fseq;
-            s->frame_pending = armed;
-        }
+        if (pace) arm_pacing_locked(s, pace);
         s->in_swap++;
         ew = s->w; eh = s->h;
         is_dbl = s->fmt > 0 && (size_t)s->fmt <= fmts.size() && fmts[s->fmt - 1].dbl;

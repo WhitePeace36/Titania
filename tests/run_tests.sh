@@ -1490,6 +1490,7 @@ wayland_tests() {  # compositor-label
     run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     run "test_frame_trace_1440 gl on Wayland (SwapBuffers: one hitch line)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh gl
     run "test_frame_trace_1440 glwait on Wayland (SwapBuffers waits for the compositor: present, not other waits)" "FRAME TRACE CHECKED" ${NO_VK:+skip="FRAME_TRACE SKIP"} env TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 sh ../../tests/frame_trace_check.sh glwait
+    run "test_gl_picture_1440 interval (SwapBuffers with swap interval 2, 3, -3, 4, 8 takes that many refreshes)" "GL PICTURE OK" env TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe interval
     # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
     run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "OpenGL pixels on screen (wglSwapBuffers -> wl_egl_window)"; then
@@ -1556,6 +1557,17 @@ wayland_tests() {  # compositor-label
             run "vkwsi: a second surface's swapchain on screen while the first lives, then the first again (bug 282)" "^ok" \
                 sh -c "cat '$sd/out'; grep -q 'VKWSI OK' '$sd/out' && python3 ../../gen/png_colors.py '$p1' 00ff00:20000 && ! python3 ../../gen/png_colors.py '$p1' ff0000:2000 && python3 ../../gen/png_colors.py '$p2' 0000ff:20000 && ! python3 ../../gen/png_colors.py '$p2' 00ff00:2000 && echo ok"
         else cannot_run "vkwsi: a second surface's swapchain on screen while the first lives, then the first again (bug 282)" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)"; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania test_covered_paint_1440.exe "Z:$sd" >"$sd/out" 2>&1) & gp=$!
+        for n in painted kept; do
+            shown "MARK $n"; mkdir "$sd/$n.d"; (cd "$sd/$n.d" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$n"
+        done
+        wait $gp || cannot_run "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)" "its program ended with exit code $?"
+        run "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)" "^ok" ${NO_VK:+skip="COVERED PAINT SKIP"} \
+            sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:\$3; }; grep -q 'COVERED PAINT OK' '$sd/out' && is painted 8000ff 120000 && is kept 00ff00 120000 && echo ok"
         rm -rf "$sd"
     fi
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
@@ -2212,6 +2224,7 @@ run "deadlock_mouse_498 (1x1 ClipCursor zero-WM_MOUSEMOVE rawinput parity, no-op
 run "realgame_run13_499 (ARC Raiders keyed-event precedence, AION 2 PF_INSTR custom/normal stack VEH, FragPunk system32 ntoskrnl.exe & hal.dll stubs)" "REALGAME_RUN13_499 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_run13_499.exe
 run "i386_user_limit_500 (32-bit non-LAA high-gap reseal + pthread_attr_setstack bypassing glibc stack_cache + guest mmap sweep)" "I386_USER_LIMIT_500 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania i386_user_limit_500.exe
 run "realgame_run14_501 (32/64-bit remote Vulkan swapchain hooks + SEH zero-red-zone fault_frame placement & unwritable-stack hardening)" "REALGAME_RUN14_501 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania realgame_run14_501.exe
+run "test_rswap_ended_1440 (LOCK-5: a thread ended in vkAcquireNextImageKHR holds up no vkDestroySwapchainKHR)" "RSWAP_ENDED OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania test_rswap_ended_1440.exe
 run "vk_rswap_timing_504 (rswap real wp_presentation XP_PRESENTED feedback, vkWaitForPresentKHR/2KHR, VK_EXT_present_timing)" "VK_RSWAP_TIMING_504 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania vk_rswap_timing_504.exe
 run "vk_external_win32_502 (VK_KHR_external_{memory,semaphore,fence}_win32 + D3DKMT NT/KMT/Escape handle bridge)" "VK_EXTERNAL_WIN32_502 OK (0 failures)" ${NO_VK:+skip="VK_EXTERNAL_WIN32_502 OK (skipped"} env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk_external_win32_502.exe
 run "vk32_tagged_unions_505 (32-bit Vulkan discriminated tagged-union struct conversion + un-hidden extensions)" "VK32_TAGGED_UNIONS_505 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania vk32_tagged_unions_505.exe
@@ -4143,6 +4156,7 @@ run "test_font_lists_1440 (Wave 1440: installed fonts are read without the GDI l
 # MALLOC_PERTURB_: the runtime's freed memory is filled, so that a read of it cannot find the old values
 run "wave_1440_control_callbacks (Wave 1440: list, combo box, toolbar, list view, tree view, tab, status bar, pager, ComboBoxEx and image list code that calls the program in the middle: other text lengths than announced, deleted items and buttons, texts without an end)" "wave_1440_control_callbacks OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'MALLOC_PERTURB_=164 ../titania wave_1440_control_callbacks.exe -huge && ../titania wave_1440_control_callbacks.exe huge'
 run "test_list_bars_1440 (PERF-10: the scroll bar of a list box, list view and tree view is drawn when its thumb, arrows or place changed, not for every item, and always shows what a repaint shows)" "test_list_bars_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_list_bars_1440.exe
+run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current, as recorded on Windows)" "GL PICTURE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe current
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

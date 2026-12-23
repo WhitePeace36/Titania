@@ -9911,3 +9911,13 @@ src/xaudio2.cpp                ^test_sound_mix_1440\b
 src/xaudio2_internal.h         ^test_sound_mix_1440\b
 src/xaudio2_voice.cpp          ^test_sound_mix_1440\b
 tests/test_sound_mix_1440.c    ^test_sound_mix_1440\b
+src/opengl.cpp                 ^test_gl_picture_1440\b
+src/vblank.cpp                 ^test_gl_picture_1440\b
+tests/test_gl_picture_1440.c   ^test_gl_picture_1440\b
+src/wayland_surface.cpp        ^test_covered_paint_1440\b
+src/wayland_popup.cpp          ^test_covered_paint_1440\b
+src/vulkan.cpp                 ^test_covered_paint_1440\b
+tests/test_covered_paint_1440.c ^test_covered_paint_1440\b
+src/vulkan.cpp            ^test_rswap_ended_1440\b
+src/util/io_threads.h     ^test_rswap_ended_1440\b
+tests/test_rswap_ended_1440.c ^test_rswap_ended_1440\b

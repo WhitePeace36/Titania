@@ -462,6 +462,15 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     if (!ww->viewport && ww->xdg && !ww->is_popup && (ww->cfg_fullscreen || ww->cfg_maximized) &&
         (g->w > ww->surf_w || g->h > ww->surf_h))
         return;
+    /* The last frame of a swapchain stays until GDI paints: a program that makes the next one at once shows no gap.
+     * (bug: it stayed for good and hid every paint after it) */
+    if (__builtin_expect(ww->vk_stale, 0) && !ww->local_presenters && !ww->remote_content) {
+        if (ww->vk_surface) {
+            wl_surface_attach(ww->vk_surface, NULL, 0, 0);
+            wl_surface_commit(ww->vk_surface);
+        }
+        ww->vk_stale = false;
+    }
     bool prev_gdi = false;
     if (ww->attached_buf && ww->attached_compose_gen == g->compose_gen &&
         ww->attached_surf_w == ww->surf_w && ww->attached_surf_h == ww->surf_h) {

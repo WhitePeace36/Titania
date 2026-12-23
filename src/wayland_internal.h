@@ -120,6 +120,7 @@ struct tt_wl_window {
     uint32_t scale120;      /* exact 120ths preferred_scale from wp_fractional_scale_v1 (0: unset) */
     bool configured, shown, want_show, fullscreen, maximized, cfg_fullscreen, cfg_maximized, cfg_tiled, activated, resizable, decorated;
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
+    bool vk_stale;          /* vk_surface may still show the last frame of a Vulkan surface that is gone (gdi_commit takes it down) */
     bool remote_content;    /* another process has presented a frame on vk_surface */
     bool remote_opaque;     /* ... and the last one had no alpha */
     int pending_w, pending_h;
