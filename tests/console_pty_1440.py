@@ -244,6 +244,42 @@ def jobs_case(name, arg):
         check(j.said(b"<yes>", 4), "the script's read")
         j.finish()
         j.kill()
+    elif name == "orphan":                     # its child reads a line in the background when the user types one for the shell
+        def cpu():
+            """seconds, of the processes of the job"""
+            t = 0
+            for p in filter(str.isdigit, os.listdir("/proc")):
+                try:
+                    f = open("/proc/%s/stat" % p).read().rsplit(")", 1)[1].split()
+                except OSError:
+                    continue
+                if int(f[2]) == j.pid:
+                    t += int(f[11]) + int(f[12])
+            return t / os.sysconf("SC_CLK_TCK")
+        j = Job(run + ["leave"])
+        check(j.said(b"@left") and j.said(b"@ready") and j.finish(8) == 0, "it did not start")
+        before = cpu()
+        os.write(j.fd, b"typed\r")
+        time.sleep(1.5)
+        check(cpu() - before < 0.3, "the child used %.2f s of CPU" % (cpu() - before))
+        check(j.said(b"(no line end)", 2), "the child's read goes on")
+        j.kill()
+    elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
+        j = Job(run + ["busy"])
+        check(j.said(b"@ready"), "it did not start")
+        modes, end = [], time.monotonic() + 0.7
+        while time.monotonic() < end:
+            modes.append(j.mode() != j.before)
+        check(sum(modes) * 50 < len(modes), "another mode %d times of %d" % (sum(modes), len(modes)))
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+    elif name == "kill" and arg == "wait":     # SIGKILL in a wait: the user sees and edits what he types. (Ctrl+Z stays a character)
+        j = Job(run + ["idle", "cw"])
+        check(j.said(b"@ready"), "it did not start")
+        time.sleep(0.1)
+        os.kill(j.pid, signal.SIGKILL)
+        check(j.finish(8) == -signal.SIGKILL, "it ended with %s" % j.code)
+        check(j.mode()[:4] == j.before[:4], "after it the terminal has " + differ(j.mode(), j.before))
+        return bad
     elif name == "kill":                       # a signal without a handler, after a look
         j = Job(run + ["idle", "cl"])
         check(j.said(b"@ready"), "it did not start")
@@ -322,6 +358,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
+CASES += [("left", "f"), ("orphan", ""), ("busy", ""), ("kill", "wait")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 

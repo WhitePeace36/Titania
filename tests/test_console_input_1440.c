@@ -555,7 +555,7 @@ static void end(const char *how)
     SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
     CloseHandle(CreateThread(NULL, 0, blocked, (void *)3, 0, NULL));
     ask_later("ready");
-    Sleep(300);
+    Sleep(1000);
     if (!strcmp(how, "fastfail")) __fastfail(7);
     if (!strcmp(how, "FatalExit")) FatalExit(5);
     if (!strcmp(how, "LdrFastFailInLoaderCallout")) ((void (WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), how))();
@@ -676,6 +676,12 @@ static int jobs(const char *what, const char *arg)
         else { ask_later(name); WaitForSingleObject(in, *arg == 's' ? 5000 : *arg == 'c' ? 3000 : 500); Sleep(200); }
     } else if (!strcmp(what, "left")) {        /* ends before its child, which does that */
         WaitForSingleObject(start(*arg == 'l' ? "jobs idle cl" : "jobs idle cw"), 700);
+        if (*arg == 'f') FreeConsole();        /* (bug: only the end of the process counted) */
+    } else if (!strcmp(what, "busy")) {        /* looks at the input all the time, as games and tools do it */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        say("go\n", "");
+        ask("ready");
+        for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
     } else if (!strcmp(what, "end")) {
         end(arg);
     } else if (!strcmp(what, "debug")) {       /* the debugger's end is that of the program */
