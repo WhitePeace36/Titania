@@ -35,7 +35,7 @@ cases() {
 # await COND: until COND (as for ck) holds, 30 s at most
 await() { _i=0; until eval "$1" || [ $_i -ge 600 ]; do sleep 0.05; _i=$((_i + 1)); done; }
 # alone PREFIX: programs in it start no services.exe and no service hosts (a session of its own, 0.7 s of processor time for each prefix):
-# their start locks are taken until this shell ends. Only for a test that is not about services or the list of processes
+# their start locks are taken until this shell ends. Only where the thing under test cannot meet a service: never a real install
 alone() {
     mkdir -p "$1/services" || exit 1
     _s=$1/services; set -- sleep 600
@@ -43,10 +43,11 @@ alone() {
     setpriv --pdeathsig KILL "$@" >/dev/null 2>&1 &
     while flock -n "$_s/services.lock" true; do sleep 0.01; done
 }
-# old_prefix PREFIX: one that is there already (no installs of a new prefix's first start), alone: a copy of the runner's, else an empty hive
+# old_prefix PREFIX [hosts]: one that is there already (no installs of a new prefix's first start): a copy of the runner's, else an empty
+# hive; alone, unless its programs shall run beside the service hosts
 old_prefix() {
     mkdir -p "$1" && if [ -d "$TITANIA_TEST_TEMPLATE" ]; then cp -a --reflink=auto "$TITANIA_TEST_TEMPLATE/." "$1/"; else : >"$1/system.reg"; fi || exit 1
-    alone "$1"
+    [ -n "$2" ] || alone "$1"
 }
 # fixtures FILE...: $S, what the cases of a script share (signed installers and their test root): its function make_fixtures fills it once,
 # again when the script or a FILE has changed, and every day (the certificates live for two)

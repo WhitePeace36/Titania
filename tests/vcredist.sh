@@ -46,6 +46,8 @@ inst() { "$R" --install-vcredist "$1" >"$T/out" 2>&1; }
 reg() { grep -qiE "^\[Software\\\\\\\\(Wow6432Node\\\\\\\\)?Microsoft\\\\\\\\VisualStudio\\\\\\\\14.0\\\\\\\\VC\\\\\\\\Runtimes\\\\\\\\$2\]" "$1/system.reg" 2>/dev/null; }
 state() { grep -q "^state=$2\$" "$1/vcredist.state"; }
 cache() { export XDG_CACHE_HOME=$T/cache; C=$XDG_CACHE_HOME/titania/redist; }
+# The cases base, newpfx, imports and physx run beside the service hosts, as programs and installers do for the user; the others ask what
+# Titania does before and after an installer that no service has a part in: their prefixes are alone (tests/in_sandbox.sh)
 # --clean-cache removes the installers of every entry (N of them are cached)
 cleaned() { _n=$1; out=$("$R" --clean-cache 2>&1); rc=$?
     ck "--clean-cache" '[ $rc -eq 0 ] && printf "%s" "$out" | grep -q "removed $_n cached redistributable installer" && [ ! -e "$C" ]'; }
@@ -54,7 +56,7 @@ CASES="base wine cached table refused failing newpfx states older sxsless pins i
 
 base() { cache
 # download, verify, cache, install both architectures
-urls good.exe; P=$T/p1; alone "$P"
+urls good.exe; P=$T/p1
 inst "$P"; rc=$?
 ck "install succeeds" '[ $rc -eq 0 ] && grep -q "runtime is installed (x64 14.99.12345, x86 14.99.12345)" "$T/out"'
 ck "progress names both downloads" 'grep -q "x64: downloading file://" "$T/out" && grep -q "x86: signature OK" "$T/out"'
@@ -149,7 +151,7 @@ ck "1638 (newer version present) counts, if registered" 'grep -q "x64 installer 
 
 newpfx() { cache; urls good.exe
 # a new prefix: one notice, the program runs at once, the install finishes in the background
-P=$T/auto; alone "$P"
+P=$T/auto
 out=$(TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" a 2>&1)
 ck "notice on a new prefix" 'printf "%s" "$out" | grep -q "installing Microsoft.s Visual C++ runtime into this new prefix in the background" && printf "%s" "$out" | grep -q "kernel32=yes"'
 await 'state "$P" installed 2>/dev/null'
@@ -159,7 +161,7 @@ ck "no second notice" '! printf "%s" "$out" | grep -q "Visual C++"'
 # a new prefix whose first program is one of Steam's helpers (legacycompat/iscriptevaluator.exe): no job from it, the
 # next program starts it
 SR=$T/steamroot; mkdir -p "$SR/legacycompat"; cp "$B/tests/hello.exe" "$SR/legacycompat/helper.exe"
-P=$T/steamhelper; alone "$P"
+P=$T/steamhelper
 out=$(STEAM_COMPAT_CLIENT_INSTALL_PATH=$SR TITANIA_PREFIX=$P "$R" "$SR/legacycompat/helper.exe" a 2>&1)
 ck "Steam helper on a new prefix: no job" '! printf "%s" "$out" | grep -q "Visual C++" && state "$P" pending && grep -qx "time=0" "$P/vcredist.state"'
 out=$(STEAM_COMPAT_CLIENT_INSTALL_PATH=$SR TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" a 2>&1)
@@ -308,7 +310,7 @@ export VCFAKE_DLL="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.
 runp() { _p=$1; shift; (cd "$B/tests" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
 ARCHDIR=system32; [ "$("$R" --version | grep -c i386)" -eq 1 ] && ARCHDIR=SysWOW64
 imports() { trig
-P=$T/trig1; old_prefix "$P"
+P=$T/trig1; old_prefix "$P" hosts
 out=$(TITANIA_VCREDIST=0 runp "$P" redist_import.exe); rc=$?
 ck "TITANIA_VCREDIST=0: no install, the program cannot load its DLL (as before)" '[ $rc -ne 0 ] && ! printf "%s" "$out" | grep -q "r=" && grep -q "cannot load dependency msvcp100.dll" "$T/err" &&
     [ ! -e "$P/redist-vc2010.state" ]'
@@ -590,7 +592,7 @@ physx() { cache
 # entries that are not Microsoft's and Windows Installer packages: NVIDIA's PhysX System Software (entry physx), a stand-in package
 if command -v wixl >/dev/null 2>&1; then
     phx() { env "TITANIA_REDIST_URL_PHYSX_X86=file://$S/$2" TITANIA_REDIST_SHA256_PHYSX_X86=- "$R" --install-redist physx "$1" >"$T/out" 2>&1; }
-    P=$T/phx1; alone "$P"; phx "$P" physx_ms.msi; rc=$?
+    P=$T/phx1; phx "$P" physx_ms.msi; rc=$?
     ck "physx: a package signed by another vendor (Microsoft) is refused" '[ $rc -ne 0 ] && grep -q "signer is not NVIDIA Corporation" "$T/out" && [ ! -e "$C/physx.x86.msi" ] &&
         [ ! -d "$P/drive_c/Program Files (x86)/NVIDIA Corporation" ]'
     phx "$P" physx.msi; rc=$?
@@ -611,7 +613,7 @@ if command -v wixl >/dev/null 2>&1; then
     out=$(TITANIA_VCREDIST=0 runp "$P" redist_load.exe PhysXLoader.dll)
     ck "a DLL in a directory of the registry's system Path is found" 'printf "%s" "$out" | grep -qi "^LOADED PhysXLoader.dll native C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" || { printf "%s\n" "$out"; false; }'
     # a program importing PhysXLoader.dll: the foreground install, then the loader finds it through the Path it now has
-    P=$T/phx2; old_prefix "$P"
+    P=$T/phx2; old_prefix "$P" hosts
     out=$(TITANIA_REDIST_URL_PHYSX_X86="file://$S/physx.msi" TITANIA_REDIST_SHA256_PHYSX_X86=- runp "$P" redist_physx.exe)
     ck "physx: an import of PhysXLoader.dll installs it first, then the program runs on it" 'printf "%s" "$out" | grep -qi "^PHYSX IMPORT OK C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.PhysXLoader.dll" &&
         grep -qi "physxloader.dll is not in this prefix: installing NVIDIA.s PhysX System Software now" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
