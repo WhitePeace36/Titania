@@ -272,9 +272,9 @@ static volatile LONG g_proc_detach_check = 0;
  * that the TEB describes. Also from a stack that the thread switched to by hand, without (1, 5) and with (2, 3, 4) that stack in
  * the TEB (bug: the callbacks ran on top of the frames that wait on the thread's own stack). 3: a stack that grows, 16 KiB of it
  * committed. 4, 5: 8 KiB (5: half of it in use), too little for the runtime's own code: the memory below stays as it is. 6: the
- * own stack without an overflow, with 40 KiB left, x64: 28 of them kept for the overflow (bug: the callbacks got it). 7: after an
- * overflow, with about 8 KiB left */
-enum { EXIT_OWN_STACK, EXIT_BY_HAND, EXIT_BY_HAND_TEB, EXIT_BY_HAND_GROW, EXIT_BY_HAND_SMALL, EXIT_BY_HAND_SMALL_NO_TEB, EXIT_OWN_STACK_LOW, EXIT_OWN_STACK_END, EXIT_KINDS };
+ * own stack without an overflow, with 40 KiB left, x64: 28 of them kept for the overflow (bug: the callbacks got it). 7: the
+ * same with 72 KiB left and 64 asked for with SetThreadStackGuarantee. 8: after an overflow, with about 8 KiB left */
+enum { EXIT_OWN_STACK, EXIT_BY_HAND, EXIT_BY_HAND_TEB, EXIT_BY_HAND_GROW, EXIT_BY_HAND_SMALL, EXIT_BY_HAND_SMALL_NO_TEB, EXIT_OWN_STACK_LOW, EXIT_OWN_STACK_GUARANTEE, EXIT_OWN_STACK_END, EXIT_KINDS };
 static int g_exit_kind;
 static struct { unsigned char *low, *limit, *top; } g_exit_stack;
 static volatile LONG g_exit_teb_ok = 0;
@@ -338,10 +338,12 @@ static DWORD WINAPI w1345_locals_worker(void *p)
     memset(locals, 0xA5, sizeof locals);
     FlsSetValue((DWORD)(uintptr_t)p, locals);
     TlsSetValue(g_locals_tls, locals);
-    if (g_exit_kind == EXIT_OWN_STACK_LOW) {
+    if (g_exit_kind == EXIT_OWN_STACK_LOW || g_exit_kind == EXIT_OWN_STACK_GUARANTEE) {
         uintptr_t da, sl, sb;
+        ULONG room = 0x10000;
+        if (g_exit_kind == EXIT_OWN_STACK_GUARANTEE) CHECK(SetThreadStackGuarantee(&room), "SetThreadStackGuarantee err=%lu", (unsigned long)GetLastError());
         get_teb_stack(&da, &sl, &sb);
-        exit_near_end(sizeof(void *) == 8 ? da : sl, 0xA000);   /* (x86: StackLimit is where the overflow begins) */
+        exit_near_end(sizeof(void *) == 8 ? da : sl, g_exit_kind == EXIT_OWN_STACK_LOW ? 0xA000 : 0x12000);   /* (x86: StackLimit is where the overflow begins) */
     }
     if (g_exit_kind == EXIT_OWN_STACK_END) overflow_stack();
     if (g_exit_kind != EXIT_OWN_STACK) call_on_custom_stack(exit_by_hand, NULL, (uintptr_t)(g_exit_stack.top - (g_exit_kind == EXIT_BY_HAND_SMALL_NO_TEB ? 0x1000 : 64)));
@@ -756,7 +758,7 @@ static void test_fix1_arc_raiders(void)
         CHECK(g_locals_ok == 2 * (g_exit_kind + 1), "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: kind %d ok=%ld want %d", g_exit_kind, (long)g_locals_ok, 2 * (g_exit_kind + 1));
         CHECK(g_exit_teb_ok == teb_ok + 1, "FLS callback after ExitThread, stack in the TEB and handlers: kind %d ok=%ld want 1", g_exit_kind, (long)(g_exit_teb_ok - teb_ok));
         VirtualFree(mem, 0, MEM_RELEASE);
-        if (g_exit_kind != EXIT_OWN_STACK && g_exit_kind != EXIT_OWN_STACK_LOW && g_exit_kind != EXIT_OWN_STACK_END) {   /* the stack the callbacks ran on is gone too */
+        if (g_exit_kind != EXIT_OWN_STACK && g_exit_kind < EXIT_OWN_STACK_LOW) {   /* the stack the callbacks ran on is gone too */
             MEMORY_BASIC_INFORMATION mbi;
             CHECK(VirtualQuery(g_exit_cb_sp, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE, "kind %d: the callbacks' stack is still there", g_exit_kind);
         }

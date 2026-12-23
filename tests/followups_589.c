@@ -245,8 +245,8 @@ static DWORD WINAPI guard_above_zone(void *arg)
     CHECK(!guarded(touch_limit_page) && !seen_code && *(volatile char *)limit_page == 1);
     return 0;
 }
-/* a program's stack below the thread's own, whose overflow was not followed by _resetstkoflw (bug on x86: the zone at the
- * thread's end, open and without a guard, counted as the next guard of every stack below it: this one did not grow) */
+/* a program's stack below the thread's own, whose overflow was not followed by _resetstkoflw (bug on x86 and on x64's initial
+ * thread: the zone at the thread's end, open and without a guard, counted as the next guard of every stack below it: this one did not grow) */
 static DWORD WINAPI after_own_overflow(void *arg)
 {
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
@@ -279,6 +279,8 @@ static void stack_ends(void)
 {
     p_chkstk = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), sizeof(void *) == 8 ? "__chkstk" : "_chkstk");
     CHECK(p_chkstk != NULL);
+    guard_above_zone(NULL); after_own_overflow(NULL);   /* here too: on x64 only the initial thread's stack has the zone */
+    CHECK(_resetstkoflw() == 1);
     in_thread(stacks);
     in_thread(plain_thread); in_thread(fiber_thread);
     in_thread(switching_thread); in_thread(converted_thread); in_thread(guarantee_thread);
