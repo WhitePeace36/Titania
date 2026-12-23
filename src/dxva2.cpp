@@ -123,7 +123,7 @@ struct DXVA2_ConfigPictureDecode_ {
     UINT ConfigHostInverseScan;
     UINT ConfigSpecificIDCT;
     UINT Config4GroupedCoefs;
-    UINT ConfigMinRenderTargetBuffCount;
+    USHORT ConfigMinRenderTargetBuffCount;   /* MinGW has a UINT here (bug: copied, 4 bytes too many) */
     USHORT ConfigDecoderSpecific;
 };
 
@@ -197,7 +197,7 @@ struct alignas(8) DXVA2_VideoSample_ {
 };
 
 static_assert(sizeof(DXVA2_VideoDesc_) == 40, "DXVA2_VideoDesc layout");
-static_assert(sizeof(DXVA2_ConfigPictureDecode_) == 104, "DXVA2_ConfigPictureDecode layout");
+static_assert(sizeof(DXVA2_ConfigPictureDecode_) == 100 && offsetof(DXVA2_ConfigPictureDecode_, ConfigDecoderSpecific) == 98, "DXVA2_ConfigPictureDecode layout");
 static_assert(sizeof(DXVA2_DecodeBufferDesc_) == (TT_64 ? 48 : 44), "DXVA2_DecodeBufferDesc layout");
 static_assert(sizeof(DXVA2_DecodeExtensionData_) == (TT_64 ? 40 : 20), "DXVA2_DecodeExtensionData layout");
 static_assert(sizeof(DXVA2_DecodeExecuteParams_) == (TT_64 ? 24 : 12), "DXVA2_DecodeExecuteParams layout");

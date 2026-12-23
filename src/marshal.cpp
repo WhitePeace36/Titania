@@ -1413,7 +1413,7 @@ struct InprocProxyManager {
                     if (tt::IUnknown *mf_u = tt_com_current_message_filter()) {
                         auto *mf = static_cast<IMessageFilter_m *>(mf_u);
                         INTERFACEINFO_m info = { c->cf, IID_IClassFactory_m, c->method };
-                        DWORD sc = mf->HandleInComingCall(0 /* CALLTYPE_TOPLEVEL */, (HANDLE)(uintptr_t)c->caller_tid, 0, &info);
+                        DWORD sc = mf->HandleInComingCall(1 /* CALLTYPE_TOPLEVEL */, (HANDLE)(uintptr_t)c->caller_tid, 0, &info);
                         if (sc == 1 /* SERVERCALL_REJECTED */ || sc == 2 /* SERVERCALL_RETRYLATER */) {
                             c->servercall = sc;
                             return;

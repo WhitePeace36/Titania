@@ -5375,7 +5375,7 @@ static WINAPI DWORD tt_GetNetworkConnectivityHint(ConnectivityHint_ *hint)
 {
     if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
     memset(hint, 0, sizeof *hint);
-    hint->level = 4 /* NetworkConnectivityLevelHintInternetAccess */;
+    hint->level = 3 /* NetworkConnectivityLevelHintInternetAccess */;
     hint->cost = 1 /* NetworkConnectivityCostHintUnrestricted */;
     return NO_ERROR_;
 }

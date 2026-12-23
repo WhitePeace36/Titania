@@ -91,6 +91,7 @@ static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std
 }
 
 /* ---- CTL Verification structures ---- */
+constexpr DWORD CTL_ANY_SUBJECT_TYPE_ = 1, CTL_CERT_SUBJECT_TYPE_ = 2;
 struct CTL_ANY_SUBJECT_INFO_ { ALGID SubjectAlgorithm; BLOB SubjectIdentifier; };
 struct CTL_VERIFY_USAGE_PARA_ {
     DWORD cbSize;
@@ -595,7 +596,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
 
     /* Compute subject identifier bytes (SHA-256, SHA-1, MD5 for certs) */
     std::vector<BYTE> subj_sha256, subj_sha1, subj_md5, subj_raw;
-    if (subj_type == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+    if (subj_type == CTL_CERT_SUBJECT_TYPE_) {
         if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
         CERT_CONTEXT cc;
         memcpy(&cc, subj, sizeof cc);
@@ -610,7 +611,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         subj_md5.resize(16);
         dlen = 16;
         EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
-    } else if (subj_type == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+    } else if (subj_type == CTL_ANY_SUBJECT_TYPE_) {
         if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
         CTL_ANY_SUBJECT_INFO_ any;
         memcpy(&any, subj, sizeof any);
@@ -668,7 +669,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                     const BLOB &id = ci->rgCTLEntry[idx].SubjectIdentifier;
                     if (!id.pbData || id.cbData == 0) continue;
                     bool hit = false;
-                    if (subj_type == 1) {
+                    if (subj_type == CTL_CERT_SUBJECT_TYPE_) {
                         if (id.cbData == 32 && memcmp(id.pbData, subj_sha256.data(), 32) == 0) hit = true;
                         else if (id.cbData == 20 && memcmp(id.pbData, subj_sha1.data(), 20) == 0) hit = true;
                         else if (id.cbData == 16 && memcmp(id.pbData, subj_md5.data(), 16) == 0) hit = true;
@@ -1695,7 +1696,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         return nullptr;
     }
     std::vector<BYTE> id_bytes;
-    if (dwSubjectType == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+    if (dwSubjectType == CTL_CERT_SUBJECT_TYPE_) {
         if (!tt_mem_readable(pvSubject, sizeof(CERT_CONTEXT))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
@@ -1709,7 +1710,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
             prop = 4 /* CERT_MD5_HASH_PROP_ID */;
         if (get_prop && get_prop((const CERT_CONTEXT *)pvSubject, prop, hash, &cb) && cb > 0)
             id_bytes.assign(hash, hash + cb);
-    } else if (dwSubjectType == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+    } else if (dwSubjectType == CTL_ANY_SUBJECT_TYPE_) {
         if (!tt_mem_readable(pvSubject, sizeof(CTL_ANY_SUBJECT_INFO_))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }

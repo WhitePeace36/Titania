@@ -9573,3 +9573,11 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+
+# Wave 1440 (CONST-*): numbers, ids and layouts of Microsoft's headers
+src/dxva2.cpp                    ^test_const_media_1440\b
+src/iphlpapi.cpp                 ^test_const_media_1440\b
+src/winmm_mci.cpp                ^test_const_media_1440\b
+src/richedit.cpp                 ^test_const_media_1440\b
+src/marshal.cpp                  ^wave_1333_ole32_dplayx_closure\b
+tests/test_const_media_1440.c    ^test_const_media_1440\b

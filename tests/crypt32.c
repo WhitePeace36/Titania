@@ -1153,6 +1153,19 @@ static void test_ctl_find(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     PCCTL_CONTEXT f = CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL);
     CHECK(f && f->pCtlInfo->cCTLEntry == 1);
     if (f) CertFreeCTLContext(f);
+    /* bug (CONST-9): CertVerifyCTLUsage and CertFindSubjectInCTL had the two subject types mixed up */
+    CTL_ANY_SUBJECT_INFO any = { { (LPSTR)szOID_OIWSEC_sha1, { 0, NULL } }, { sizeof hash, hash } };
+    CTL_VERIFY_USAGE_PARA vp = { sizeof vp, { 0, NULL }, 1, &s, 0, NULL };
+    CTL_VERIFY_USAGE_STATUS vs = { sizeof vs };
+    CTL_USAGE su = { 1, &usage };
+    for (DWORD type = 1 /* CTL_ANY_SUBJECT_TYPE */; type <= 2 /* CTL_CERT_SUBJECT_TYPE */; type++) {
+        void *subject = type == 2 ? (void *)leaf : (void *)&any;
+        CHECK(CertVerifyCTLUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, type, subject, &su, 0, &vp, &vs) && !vs.dwError);
+        PCCTL_CONTEXT cc = CertEnumCTLsInStore(s, NULL);
+        CHECK(cc && CertFindSubjectInCTL(X509_ASN_ENCODING, type, subject, cc, 0) == &cc->pCtlInfo->rgCTLEntry[0]);
+        if (cc) CertFreeCTLContext(cc);
+    }
+    CHECK(!CertVerifyCTLUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 2, (void *)inter, &su, 0, &vp, &vs));
     fp.pvSubject = (void *)inter;
     CHECKERR(CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL), CRYPT_E_NOT_FOUND);
     CertCloseStore(s, 0);
