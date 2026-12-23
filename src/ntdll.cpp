@@ -6769,20 +6769,21 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
     uintptr_t aligned_base = (uintptr_t)req_base & ~0xFFFul;
     SIZE_T aligned_size = (((uintptr_t)req_base + req_size + 0xFFFul) & ~0xFFFul) - aligned_base;
     ULONG out_old = 0;
+    auto refused_old = [old] { ULONG noacc = 1 /* PAGE_NOACCESS */; memcpy(old, &noacc, sizeof noacc); };
     if (pid) {
         uint64_t o = 0; NTSTATUS ntst = 0;
         DWORD err = tt_hbroker_vm(pid, TT_VM_PROTECT, aligned_base, aligned_size, 0, prot, 0, &o, NULL, &ntst);
-        if (err) return ntst ? (NTSTATUS_)ntst : tt_vm_status(err, TT_VM_PROTECT);
+        if (err) {
+            if (ntst == (NTSTATUS)0xC0000018 || o) refused_old();
+            return ntst ? (NTSTATUS_)ntst : tt_vm_status(err, TT_VM_PROTECT);
+        }
         out_old = (ULONG)o;
     } else {
         DWORD o = 0;
         extern NTSTATUS tt_virtual_protect_nt_from(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *caller);
         NTSTATUS st = tt_virtual_protect_nt_from((void *)aligned_base, aligned_size, prot, &o, ra);
         if (st) {
-            if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ || o /* PAGE_NOACCESS: a refusal */) {
-                ULONG noacc = 1 /* PAGE_NOACCESS */;
-                memcpy(old, &noacc, sizeof noacc);
-            }
+            if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ || o /* PAGE_NOACCESS: a refusal */) refused_old();
             return (NTSTATUS_)st;
         }
         out_old = (ULONG)o;

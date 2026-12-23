@@ -336,6 +336,11 @@ static WINAPI BOOL tt_UnmapViewOfFile2(HANDLE process, void *base, ULONG flags)
 {
     DWORD perr = 0;
     if (!check_process_handle(process, 0x0008u /* PROCESS_VM_OPERATION */, true, &perr)) {
+        if (perr == ERROR_NOT_SUPPORTED && !(flags & ~0x1u)) {   /* another process; its placeholders are not done */
+            NTSTATUS st = TT_BUILTIN_FN("ntdll", NtUnmapViewOfSection, NTSTATUS, HANDLE, void *)(process, base);
+            if (st) tt_set_last_nt_error(st);
+            return !st;
+        }
         tt_set_last_error(perr);
         return FALSE;
     }

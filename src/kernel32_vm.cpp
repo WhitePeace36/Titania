@@ -4935,10 +4935,6 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
         mem_lock_leave();
-        if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80) {   /* no WRITECOPY on private memory (as below) */
-            if (old) put_old_noaccess();
-            return (NTSTATUS)0xC00000F2;
-        }
         if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a))
             return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
         if (!old) return (NTSTATUS)0xC0000005;        /* STATUS_ACCESS_VIOLATION */
@@ -4968,6 +4964,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             if (walk == lo_a) cur = mbi.Protect;
             uintptr_t step_end = walk + mbi.RegionSize;
             walk = step_end < hi_a ? step_end : hi_a;
+        }
+        if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80) {   /* no WRITECOPY on private memory (as below); the address comes first */
+            put_old_noaccess();
+            return (NTSTATUS)0xC00000F2;
         }
         /* PAGE_GUARD / PAGE_NOACCESS here (a heap block, a stack): re-verify under mem_lock that no
          * concurrent VirtualAlloc / pool / hidden range raced into [lo_a, hi_a), and update hguard/hnoacc
@@ -5187,8 +5187,16 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     uint64_t old = 0;
-    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o, 0, 0); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
+    NTSTATUS st = 0;
+    DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL, &st);
     DWORD old32 = (DWORD)old;
+    if (e) {
+        if (old32) tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, 0);   /* PAGE_NOACCESS: a refusal, as in this process */
+        if (!st) st = tt_vm_status(e, TT_VM_PROTECT);
+        vm_zero_old_wow64(o, st, pr);
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
     tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;
 }

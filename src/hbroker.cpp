@@ -829,7 +829,7 @@ bool serve(int c, bool need_pidfd)
         case TT_VM_UNMAP_VIEW: {
             bool ok = tt_unmap_view_local(addr, false);
             a.ntst = ok ? 0u : (uint32_t)tt_memory_unmap_refused(addr);
-            err = ok ? 0 : 487 /* ERROR_INVALID_ADDRESS */;
+            err = ok ? 0 : tt_ntstatus_to_dos_error((NTSTATUS)a.ntst);
             break;
         }
         default: err = ERROR_INVALID_PARAMETER;
@@ -1514,8 +1514,8 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     if (err) return err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 ? ERROR_ACCESS_DENIED : err;
     hb_vm a; memcpy(&a, r.path, sizeof a);
     if (ntst_out) *ntst_out = (NTSTATUS)a.ntst;
+    if (out && (!a.err || op == TT_VM_PROTECT)) *out = op == TT_VM_PROTECT ? a.old : a.addr;   /* a refused protection has an old value too */
     if (a.err) return a.err;
-    if (out) *out = op == TT_VM_PROTECT ? a.old : a.addr;
     if (out_size) *out_size = a.size;
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
     return 0;
