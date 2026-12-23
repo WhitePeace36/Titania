@@ -458,7 +458,15 @@ static bool win_exists(const std::u16string &p)
     free(u);
     return there;
 }
-/* the file a relative name means: in lpDirectory, else the current directory; a bare name without
+/* what a path names; one without an extension also with a program's: .com before .exe (sweep208 q1440.start.*), and never
+ * .scr. path: room for MAX_PATH characters or more */
+static bool file_or_program(WCHAR *path)
+{
+    if (win_exists((const char16_t *)path)) return true;
+    auto def_ext = TT_BUILTIN_FN("shlwapi", PathFileExistsDefExtW, BOOL, WCHAR *, DWORD);
+    return def_ext && def_ext(path, 0x3E /* .com .exe .bat .lnk .cmd */);
+}
+/* the file a name means: in lpDirectory, else the current directory; a bare name without
  * extension is also looked for as a program on the search path (review F8) */
 static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir)
 {
@@ -470,22 +478,25 @@ static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir)
         if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
         std::u16string c = d + file;
         DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, buf, nullptr);
-        if (n && n < 1024 && win_exists((const char16_t *)buf)) return (const char16_t *)buf;
+        if (n && n < 1024 && file_or_program(buf)) return (const char16_t *)buf;
     }
     DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)file.c_str(), 1024, buf, nullptr);
-    std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf) : file;
-    if (win_exists(full) || abs || file.find_first_of(u"\\/.") != std::u16string::npos) return full;
+    if (!n || n >= 1024) return file;
+    bool bare = !abs && file.find_first_of(u"\\/.") == std::u16string::npos;
+    if (!bare) { file_or_program(buf); return (const char16_t *)buf; }
+    std::u16string full = (const char16_t *)buf;
+    if (win_exists(full)) return full;
     typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf, nullptr);
     return n && n < 1024 ? std::u16string((const char16_t *)buf) : full;
 }
-static const char *const program_exts[] = { ".exe", ".com", ".bat", ".cmd", ".msi" };
+static const char *const program_exts[] = { ".exe", ".com", ".bat", ".cmd", ".msi", ".scr" };
 /* a class that stands for running the file as a program (review F4: SEE_MASK_CLASSNAME "exefile" ran
- * nothing): exefile comfile batfile cmdfile Msi.Package, or their extensions */
+ * nothing): exefile comfile batfile cmdfile Msi.Package scrfile, or their extensions */
 static int program_class(const std::u16string &c)
 {
-    static const char *const names[] = { "exefile", "comfile", "batfile", "cmdfile", "Msi.Package" };
-    for (int i = 0; i < 5; i++) if (ieq(c, names[i]) || ieq(c, program_exts[i])) return i + 1;
+    static const char *const names[] = { "exefile", "comfile", "batfile", "cmdfile", "Msi.Package", "scrfile" };
+    for (int i = 0; i < 6; i++) if (ieq(c, names[i]) || ieq(c, program_exts[i])) return i + 1;
     return 0;
 }
 static HANDLE WINAPI dde_shlexec_cb(UINT, UINT, HANDLE, HANDLE, HANDLE, HANDLE, ULONG_PTR, ULONG_PTR)
@@ -815,7 +826,7 @@ static int shell_execute(SEIW *e, int depth = 0)
             }
             return 31;
         }
-        for (int i = 0; i < 5; i++) if (ieq(ext, program_exts[i])) prog = i + 1;
+        for (int i = 0; i < 6; i++) if (ieq(ext, program_exts[i])) prog = i + 1;
         if (!prog && !ext.empty()) {
             std::u16string progid;
             found = (cr_str(ext, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd, &verb_key)) ||
@@ -825,7 +836,8 @@ static int shell_execute(SEIW *e, int depth = 0)
     if (prog) {   /* programs run as Windows processes; a Windows Installer package in msiexec.exe /i */
         if (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "runas")) return 31;   /* SE_ERR_NOASSOC */
         std::u16string c = prog == 5 ? u"\"C:\\windows\\system32\\msiexec.exe\" /i \"" + file + u"\"" : u"\"" + file + u"\"";
-        if (!a.params.empty()) c += u" " + a.params;
+        if (prog == 6) c += u" /S";   /* the scrfile class: "%1" /S, without the parameters */
+        else if (!a.params.empty()) c += u" " + a.params;
         return run_command(e, c, a, verb, true);   /* the parameters as given: no directives, no expansion (review R1) */
     }
     if (found) return run_dde_command(e, verb_root, verb_key, cmd, a, verb);
