@@ -24,7 +24,8 @@ static volatile LONG fails;
 /* ---- server: a thread per connection, keep-alive unless the path is /close; /stall never sends its whole body.
  * /echo answers with the request's cookies, /ck?<cookie> too and sets that cookie; /rel?<cookie> sets it and redirects
  * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1; /loop redirects to itself;
- * /held?<cookie> is /ck, but signals held_in and answers only after held_go; /long sets a cookie of LONG_CK bytes ---- */
+ * /held?<cookie> is /ck, but signals held_in and answers only after held_go; /long sets a cookie of LONG_CK bytes;
+ * /big?<n>&<name>=<attributes> sets one with n bytes of value; /many?<n>&<name> sets <name>0= to <name><n-1>= ---- */
 #define LONG_CK 4500
 typedef struct { SOCKET lst; USHORT port, peer; volatile LONG stop, open, accepted, cookies; } server_t;
 typedef struct { server_t *sv; SOCKET s; } conn_t;
@@ -56,7 +57,7 @@ static DWORD WINAPI conn_proc(LPVOID p)
             if (strncmp(req, "GET /echo", 9))   /* '&' separates several cookies */
                 for (const char *q = strchr(req, '?'); *q != ' '; q += 1 + strcspn(q + 1, "& "))
                     sprintf(set + strlen(set), "Set-Cookie: %.*s\r\n", (int)strcspn(q + 1, "& "), q + 1);
-            for (char *q = set; (q = strchr(q, '+')); ) *q = ' ';   /* '+' is a space, for dates */
+            for (char *q = set; *q; q++) if (*q == '+') *q = ' '; else if (*q == '!') *q = '+';   /* '+' is a space, for dates, and '!' a '+' */
             if (hop) sprintf(to, "Location: http://127.0.0.1:%u/echo\r\n", ntohs(c.sv->peer));
             else if (rel) strcpy(to, "Location: /echo\r\n");
             have = 0;
@@ -74,6 +75,21 @@ static DWORD WINAPI conn_proc(LPVOID p)
             int n = sprintf(resp, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: big=");
             memset(resp + n, 'x', LONG_CK);
             n += LONG_CK + sprintf(resp + n + LONG_CK, "\r\n\r\n");
+            have = 0;
+            if (send(c.s, resp, n, 0) != n) break;
+            continue;
+        }
+        BOOL big = !strncmp(req, "GET /big?", 9);
+        if (big || !strncmp(req, "GET /many?", 10)) {
+            char *q = strchr(req, '&');
+            int cnt = atoi(strchr(req, '?') + 1), nl = (int)strcspn(++q, "= "), n = sprintf(resp, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n");
+            if (big) {
+                n += sprintf(resp + n, "Set-Cookie: %.*s=", nl, q);
+                memset(resp + n, 'x', cnt);
+                n += cnt;
+                n += sprintf(resp + n, "%.*s\r\n", (int)strcspn(q + nl + 1, " "), q + nl + 1);
+            } else for (int i = 0; i < cnt; i++) n += sprintf(resp + n, "Set-Cookie: %.*s%d=1\r\n", nl, q, i);
+            n += sprintf(resp + n, "\r\n");
             have = 0;
             if (send(c.s, resp, n, 0) != n) break;
             continue;
@@ -416,7 +432,8 @@ static void cookie_domains(BOOL inet, server_t *sv)
     CHECK(has_ck(out, "mine=1") && !count_ck(out, "m=") && !count_ck(out, "r="), "deleted by own-header requests: '%s'", out);
     fetch(&c, "a.www.t1440.test", http, "/echo", out, sizeof out);
     CHECK(has_ck(out, "n=1"), "domain cookie from an own-header request: '%s'", out);
-    /* longer than libcurl's limit for a cookie: such requests keep it all the same, in place of the short one */
+    /* longer than libcurl's limit for a cookie, but not than Windows' (limits()): kept, in place of the short one, also
+     * for a request with its own Cookie header */
     static char big[16384];
     fetch(&c, "long.t1440.test", http, "/ck?big=short", big, sizeof big);
     fetch(&c, "long.t1440.test", http, "/long", big, sizeof big);
@@ -465,25 +482,30 @@ static void cookie_domains(BOOL inet, server_t *sv)
                     CHECK(count_ck(out, "f=") == form[i].sent[inet][k], "'f=1%s' api=%d own=%d on %s: '%s'", attr, api, own, host, out);
                 }
             }
-    /* what libcurl did for a server's cookies stays: a host without a dot, also named in Domain; __Host-; no Secure over http */
+    /* a host without a dot, also named in Domain (as libcurl did, not recorded); a Secure cookie is not sent over http */
     fetch(&c, "intranet", http, "/ck?i1=1&i2=1;domain=intranet&i3=1;secure", out, sizeof out);
     fetch(&c, "intranet", http, "/echo", out, sizeof out);
     CHECK(has_ck(out, "i1=1") && has_ck(out, "i2=1") && !count_ck(out, "i3="), "host without a dot: '%s'", out);
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
 }
 
-/* Bug: a server could set a cookie for a public suffix, that is for the sites of others. With the list libcurl uses, and
- * with TITANIA_TEST_NO_PSL (no such list) by the short built-in rule. As libcurl did it; Windows is not recorded. */
+/* Bug: a server could set a cookie for a public suffix, that is for the sites of others. Recorded for the list
+ * (win-26100-q1440 run8/sweep124 q1440.suffix.{WinHTTP,WinINet}.header.*, .InternetSetCookieA.*): WinHTTP has no private
+ * suffixes. TITANIA_TEST_NO_PSL stands for a libcurl without a list: the short built-in rule. */
 static void suffixes(BOOL inet, server_t *sv, BOOL psl)
 {
-    static const struct { const char *host, *domain, *other; int sent[2][2]; } row[] = {   /* [psl]: to host, to other */
-        { "user.github.io", ";domain=github.io", "other.github.io", { { 1, 1 }, { 0, 0 } } },
-        { "www.example.co.uk", ";domain=co.uk", "www.other.co.uk", { { 0, 0 }, { 0, 0 } } },
-        { "www.example.co.uk", ";domain=example.co.uk", "b.example.co.uk", { { 1, 1 }, { 1, 1 } } },
-        { "github.io", ";domain=github.io", "user.github.io", { { 1, 1 }, { 1, 0 } } },
-        { "github.io", "", "user.github.io", { { 1, 1 }, { 1, 0 } } },
-        { "co.uk", ";domain=co.uk", "example.co.uk", { { 1, 0 }, { 1, 0 } } },
-        { "10.0.0.1", ";domain=0.0.1", "9.0.0.1", { { 0, 0 }, { 0, 0 } } },
+    static const struct { const char *host, *domain, *other; int sent[2][2][2]; } row[] = {   /* [WinINet][psl]: to host, to other */
+        { "user.github.io", ";domain=github.io", "other.github.io", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 0, 0 } } } },
+        { "www.example.co.uk", ";domain=co.uk", "www.other.co.uk", { { { 0, 0 }, { 0, 0 } }, { { 0, 0 }, { 0, 0 } } } },
+        { "www.example.co.uk", ";domain=example.co.uk", "b.example.co.uk", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 1, 1 } } } },
+        { "github.io", ";domain=github.io", "user.github.io", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 0, 0 } } } },
+        { "github.io", "", "user.github.io", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 1, 0 } } } },
+        { "co.uk", ";domain=co.uk", "example.co.uk", { { { 1, 0 }, { 1, 0 } }, { { 0, 0 }, { 0, 0 } } } },
+        { "co.uk", "", "example.co.uk", { { { 1, 0 }, { 1, 0 } }, { { 1, 0 }, { 1, 0 } } } },
+        { "a.b.kawasaki.jp", ";domain=b.kawasaki.jp", "c.b.kawasaki.jp", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 0, 0 } } } },
+        { "www.city.kawasaki.jp", ";domain=city.kawasaki.jp", "a.city.kawasaki.jp", { { { 1, 1 }, { 1, 1 } }, { { 1, 1 }, { 1, 1 } } } },
+        { "a.b.ck", ";domain=b.ck", "c.b.ck", { { { 1, 1 }, { 0, 0 } }, { { 1, 1 }, { 0, 0 } } } },
+        { "10.0.0.1", ";domain=0.0.1", "9.0.0.1", { { { 0, 0 }, { 0, 0 } }, { { 0, 0 }, { 0, 0 } } } },   /* not recorded */
     };
     char out[4096], pa[32], path[96], ck[16];
     WCHAR pw[32];
@@ -496,7 +518,7 @@ static void suffixes(BOOL inet, server_t *sv, BOOL psl)
     if (!c.ses) return;
     for (int own = 0; own < 2; own++)
         for (int i = 0; i < (int)(sizeof row / sizeof *row); i++) {
-            sprintf(ck, "s%d%d=", own, i);
+            sprintf(ck, "s%d%c=", own, 'a' + i);
             for (int v = 1; v < 3; v++) {   /* set, then changed */
                 sprintf(path, "/ck?%s%d%s", ck, v, row[i].domain);
                 c.own = own;
@@ -506,12 +528,25 @@ static void suffixes(BOOL inet, server_t *sv, BOOL psl)
                     char want[20];
                     sprintf(want, "%s%d", ck, v);
                     fetch(&c, k ? row[i].other : row[i].host, http, "/echo", out, sizeof out);
-                    CHECK(count_ck(out, ck) == row[i].sent[psl][k] && has_ck(out, want) == row[i].sent[psl][k],
-                          "list=%d own=%d %s '%s' sent to %s: '%s'", psl, own, row[i].host, row[i].domain, k ? row[i].other : row[i].host, out);
+                    CHECK(count_ck(out, ck) == row[i].sent[inet][psl][k] && has_ck(out, want) == row[i].sent[inet][psl][k],
+                          "list=%d (1 needs a libcurl with libpsl) own=%d %s '%s' sent to %s: '%s'", psl, own, row[i].host, row[i].domain, k ? row[i].other : row[i].host, out);
                 }
             }
         }
-    if (inet) {   /* the program's own cookies go by the built-in rule only, as before */
+    if (inet) {   /* the program's own cookies go by the same rules */
+        for (int i = 0; i < (int)(sizeof row / sizeof *row); i++) {
+            char data[64];
+            sprintf(path, "http://%s/", row[i].host); sprintf(data, "p%c=1%s", 'a' + i, row[i].domain);
+            SetLastError(0);
+            BOOL ok = i_set_cookie(path, NULL, data);
+            DWORD e = GetLastError();
+            CHECK(ok == row[i].sent[1][psl][0] && e == (ok ? 0 : ERROR_INVALID_PARAMETER), "InternetSetCookie %s '%s': %d gle=%lu", path, data, ok, e);
+            sprintf(data, "p%c=", 'a' + i);
+            for (int k = 0; k < 2; k++) {
+                fetch(&c, k ? row[i].other : row[i].host, http, "/echo", out, sizeof out);
+                CHECK(count_ck(out, data) == row[i].sent[1][psl][k], "InternetSetCookie %s, sent to %s: '%s'", path, k ? row[i].other : row[i].host, out);
+            }
+        }
         CHECK(!i_set_cookie("http://www.example.co.uk/", NULL, "i1=1;domain=co.uk") && GetLastError() == ERROR_INVALID_PARAMETER, "InternetSetCookie co.uk gle=%lu", GetLastError());
         CHECK(i_set_cookie("http://www.example.co.uk/", NULL, "i2=1;domain=example.co.uk"), "InternetSetCookie example.co.uk gle=%lu", GetLastError());
         /* one cookie, whether the program or the server set it */
@@ -522,7 +557,172 @@ static void suffixes(BOOL inet, server_t *sv, BOOL psl)
         CHECK(i_set_cookie("http://github.io/", NULL, "tw=3"), "InternetSetCookie github.io gle=%lu", GetLastError());
         fetch(&c, "github.io", http, "/echo", out, sizeof out);
         CHECK(has_ck(out, "tw=3") && count_ck(out, "tw=") == 1, "set by the program after the server: '%s'", out);
+        CHECK(i_set_cookie("http://github.io/echo/d/x", NULL, "tp=1"), "InternetSetCookie github.io/echo/d gle=%lu", GetLastError());
+        fetch(&c, "github.io", http, "/ck?tp=2;path=/echo/d/", out, sizeof out);
+        fetch(&c, "github.io", http, "/echo/d/y", out, sizeof out);
+        CHECK(has_ck(out, "tp=2") && count_ck(out, "tp=") == 1, "the same in a directory: '%s'", out);
     }
+    if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
+}
+
+/* which of <name>0= to <name><n-1>= are in `out`, as ranges: "0-0,11-59" */
+static const char *which(const char *out, const char *name, int n)
+{
+    static char r[256];
+    int from = -1;
+    r[0] = 0;
+    for (int i = 0; i <= n; i++) {
+        char k[24];
+        sprintf(k, "%s%d=1", name, i);
+        if (i < n && has_ck(out, k)) { if (from < 0) from = i; continue; }
+        if (from >= 0 && strlen(r) < 200) sprintf(r + strlen(r), "%s%d-%d", *r ? "," : "", from, i - 1);
+        from = -1;
+    }
+    return r;
+}
+
+/* Bug: cookies over 3800 bytes went around the checks, and one that was refused deleted the good one. The limits, recorded:
+ * win-26100-q1440 run8/sweep126 q1440.{length,lines,perhost,secure}.*, sweep124 q1440.{age,secure}.* */
+static void limits(BOOL inet, server_t *sv)
+{
+    static char out[16384], data[12288];
+    char pa[32], path[128], host[48];
+    WCHAR pw[32];
+    client_t c = { 0 };
+    const USHORT http = htons(80);
+    c.inet = inet;
+    sprintf(pa, "127.0.0.1:%u", ntohs(sv->port)); swprintf(pw, 32, L"%hs", pa);
+    c.ses = inet ? i_open("curl-share", 3, pa, NULL, 0) : WinHttpOpen(L"curl-share", WINHTTP_ACCESS_TYPE_NAMED_PROXY, pw, NULL, 0);
+    CHECK(c.ses, "proxy session gle=%lu", GetLastError());
+    if (!c.ses) return;
+    /* size: name and value; a cookie that is too long leaves the old one alone */
+    static const struct { int size, sent[2]; } len[] = {   /* sent: WinHTTP, WinINet; -1: the old one */
+        { 3900, { 3900, 3900 } }, { 4096, { 4096, 4096 } }, { 4097, { 4097, 4097 } }, { 5117, { 5112, 5117 } }, { 5118, { 5112, -1 } }, { 5119, { 5112, -1 } }, { 5120, { -1, -1 } }, { 10000, { -1, -1 } } };
+    for (int own = 0; own < 2; own++)
+        for (int i = 0; i < (int)(sizeof len / sizeof *len); i++) {
+            sprintf(host, "l%d%d.test", own, i);
+            fetch(&c, host, http, "/ck?qq=old", out, sizeof out);
+            sprintf(path, "/big?%d&qq=", len[i].size - 2);
+            c.own = own;
+            fetch(&c, host, http, path, out, sizeof out);
+            c.own = FALSE;
+            fetch(&c, host, http, "/echo", out, sizeof out);
+            const char *q = strstr(out, "qq=x");
+            CHECK(count_ck(out, "qq=") == 1 && (len[i].sent[inet] < 0 ? has_ck(out, "qq=old") : q && strspn(q + 3, "x") + 2 == (size_t)len[i].sent[inet]),
+                  "own=%d a cookie of %d bytes: '%.20s' %d bytes", own, len[i].size, out, q ? (int)strspn(q + 3, "x") + 2 : -1);
+        }
+    if (inet) {
+        static const struct { int size; BOOL ok; } prog[] = { { 4097, 1 }, { 5000, 1 }, { 5117, 0 }, { 5118, 0 }, { 10000, 0 } };
+        for (int i = 0; i < 5; i++) {
+            strcpy(data, "qq="); memset(data + 3, 'y', prog[i].size - 2); data[prog[i].size + 1] = 0;
+            SetLastError(0);
+            BOOL ok = i_set_cookie("http://lp.test/", NULL, data);
+            CHECK(ok == prog[i].ok && GetLastError() == (ok ? 0 : ERROR_INSUFFICIENT_BUFFER), "InternetSetCookie of %d bytes: %d gle=%lu", prog[i].size, ok, GetLastError());
+        }
+        for (int n = 4097; n <= 10000; n += 5903) {
+            strcpy(data, "qa=1; x="); memset(data + 8, 'y', n); data[8 + n] = 0;
+            SetLastError(0);
+            BOOL ok = i_set_cookie("http://lp.test/", NULL, data);
+            CHECK(ok == (n == 4097) && GetLastError() == (ok ? 0 : ERROR_INSUFFICIENT_BUFFER), "InternetSetCookie, attribute of %d bytes: %d gle=%lu", n, ok, GetLastError());
+        }
+    }
+    /* __Host- and __Secure- mean nothing, short or long; Secure is kept over plain http, for https */
+    for (int own = 0; own < 2; own++) {
+        sprintf(host, "www.p%d.test", own);
+        sprintf(path, "/ck?__Host-a=1&__Host-b=1;path=/;domain=p%d.test&__Secure-c=1&__Host-d=1;secure;path=/&se=1;secure", own);
+        c.own = own;
+        fetch(&c, host, http, path, out, sizeof out);
+        fetch(&c, host, http, "/big?3900&__Host-l=", out, sizeof out);
+        fetch(&c, host, http, "/big?3900&sl=;secure", out, sizeof out);
+        c.own = FALSE;
+        fetch(&c, host, http, "/echo", out, sizeof out);
+        CHECK(has_ck(out, "__Host-a=1") && has_ck(out, "__Host-b=1") && has_ck(out, "__Secure-c=1") && count_ck(out, "__Host-l=x") == 1 &&
+              !count_ck(out, "__Host-d=") && !count_ck(out, "se=") && !count_ck(out, "sl="), "own=%d prefixes and Secure over http: '%.120s'", own, out);
+        if (inet) {
+            DWORD n = sizeof out;
+            sprintf(path, "https://%s/", host);
+            CHECK(i_get_cookie(path, NULL, out, &n) && has_ck(out, "__Host-d=1") && has_ck(out, "se=1") && count_ck(out, "sl=x") == 1, "own=%d Secure ones for https: '%.120s'", own, out);
+        }
+    }
+    if (inet) {   /* q1440.secure.*.same_name.*: a Secure cookie, then another over plain http, by a server or the program */
+        static const struct { const char *second, *https[2], *http; } sec[] = {
+            { "s=plain", { "s=plain", NULL }, "s=plain" },
+            { "s=plain;path=/echo", { "s=safe", NULL }, "s=plain" },   /* InternetGetCookie goes by the directory */
+            { "s=plain;domain=s2%d.test", { "s=safe", "s=plain" }, "s=plain" },
+            { "s=;" PAST, { NULL, NULL }, NULL },
+            { "s=plain;secure", { "s=plain", NULL }, NULL },
+        };
+        for (int api = 0; api < 2; api++)
+            for (int i = 0; i < 5; i++) {
+                char sec_url[64];
+                DWORD n = sizeof out;
+                sprintf(host, "www.s%d%d.test", i, api);
+                sprintf(sec_url, "https://%s/echo", host);
+                CHECK(i_set_cookie(sec_url, NULL, "s=safe; path=/; secure"), "InternetSetCookie %s gle=%lu", sec_url, GetLastError());
+                sprintf(path, "/ck?"); sprintf(path + 4, sec[i].second, api);
+                if (api) {
+                    for (char *q = path; (q = strchr(q, '+')); ) *q = ' ';
+                    sprintf(sec_url, "http://%s/echo", host);
+                    CHECK(i_set_cookie(sec_url, NULL, path + 4), "InternetSetCookie '%s' gle=%lu", path + 4, GetLastError());
+                    sprintf(sec_url, "https://%s/echo", host);
+                } else fetch(&c, host, http, path, out, sizeof out);
+                *out = 0;
+                i_get_cookie(sec_url, NULL, out, &n);
+                int want = !!sec[i].https[0] + !!sec[i].https[1];
+                CHECK(count_ck(out, "s=") == want && (!sec[i].https[0] || has_ck(out, sec[i].https[0])) && (!sec[i].https[1] || has_ck(out, sec[i].https[1])),
+                      "api=%d '%s' after a Secure one, for https: '%s'", api, sec[i].second, out);
+                fetch(&c, host, http, "/echo", out, sizeof out);
+                CHECK(count_ck(out, "s=") == !!sec[i].http && (!sec[i].http || has_ck(out, sec[i].http)), "api=%d '%s' after a Secure one, for http: '%s'", api, sec[i].second, out);
+            }
+    }
+    /* no limit per answer, but 180 (WinINet) or 50 cookies of a domain: the one set the longest ago goes */
+    static const struct { int n; const char *kept[2]; } many[] = {
+        { 50, { "0-49", "0-49" } }, { 51, { "1-50", "0-50" } }, { 60, { "10-59", "0-59" } }, { 180, { "130-179", "0-179" } }, { 181, { "131-180", "1-180" } }, { 400, { "350-399", "220-399" } } };
+    for (int i = 0; i < (int)(sizeof many / sizeof *many); i++) {
+        sprintf(host, "n%d.test", i);
+        sprintf(path, "/many?%d&q", many[i].n);
+        fetch(&c, host, http, path, out, sizeof out);
+        fetch(&c, host, http, "/echo", out, sizeof out);
+        CHECK(!strcmp(which(out, "q", many[i].n), many[i].kept[inet]), "%d cookies in one answer: kept %s, want %s", many[i].n, which(out, "q", many[i].n), many[i].kept[inet]);
+        fetch(&c, host, http, "/rel?z=1", out, sizeof out);   /* all of them after a redirect too, and one more in place of the oldest */
+        char want[32]; int a, b;
+        sscanf(many[i].kept[inet], "%d-%d", &a, &b);
+        sprintf(want, "%d-%d", a + (b - a + 1 == (inet ? 180 : 50)), b);
+        CHECK(has_ck(out, "z=1") && !strcmp(which(out, "q", many[i].n), want), "one more after %d: kept %s, want %s", many[i].n, which(out, "q", many[i].n), want);
+    }
+    fetch(&c, "a.nd.test", http, "/many?20&d", out, sizeof out);   /* q0 set again counts as new */
+    fetch(&c, "a.nd.test", http, "/ck?d0=1", out, sizeof out);
+    sprintf(path, "/many?%d&e", inet ? 161 : 31);
+    fetch(&c, "a.nd.test", http, path, out, sizeof out);
+    fetch(&c, "a.nd.test", http, "/echo", out, sizeof out);
+    CHECK(!strcmp(which(out, "d", 20), "0-0,2-19") && count_ck(out, "e") == (inet ? 161 : 31), "set again: kept %s", which(out, "d", 20));
+    /* Max-Age: '-' gone, '+' kept; a server's cookie by WinHTTP, by WinINet, the program's */
+    static const struct { const char *attr, *kept; } age[] = {
+        { "max-age=0", "+--" }, { "max-age=-1", "+--" }, { "Max-Age=-100000", "+--" }, { "max-age=1000", "+++" }, { "max-age=", "+++" }, { "max-age", "+++" }, { "max-age=abc", "+++" },
+        { "max-age=1x", "+++" }, { "max-age=\"0\"", "+++" }, { "max-age=\"-1\"", "+++" }, { "max-age= -1", "+--" }, { "max-age=+0", "++-" }, { "max-age=99999999999999999999", "++-" },
+        { "max-age=-99999999999999999999", "++-" }, { "max-age=1000; expires=Thu, 01-Jan-1998 00:00:00 GMT", "-+-" }, { "expires=Thu, 01-Jan-1998 00:00:00 GMT; max-age=1000", "-+-" },
+        { "max-age=-1; expires=Fri, 01-Jan-2038 00:00:00 GMT", "+--" }, { "expires=Fri, 01-Jan-2038 00:00:00 GMT; max-age=-1", "+--" }, { "max-age=0; expires=Fri, 01-Jan-2038 00:00:00 GMT", "+--" },
+        { "expires=Thu, 01-Jan-1998 00:00:00 GMT", "---" }, { "max-age=-1; max-age=1000", "++-" }, { "max-age=1000; max-age=-1", "+--" } };
+    for (int api = 0; api <= inet; api++)
+        for (int i = 0; i < (int)(sizeof age / sizeof *age); i++) {
+            sprintf(host, "g%d%c.test", api, 'a' + i);
+            fetch(&c, host, http, "/ck?a=old", out, sizeof out);
+            if (api) {
+                sprintf(path, "http://%s/", host); sprintf(data, "a=new; %s", age[i].attr);
+                CHECK(i_set_cookie(path, NULL, data), "InternetSetCookie '%s' gle=%lu", data, GetLastError());
+            } else {
+                strcpy(path, "/ck?a=new;"); strcat(path, age[i].attr);
+                for (char *q = path; *q; q++) if (*q == '+') *q = '!'; else if (*q == ' ') *q = '+';
+                fetch(&c, host, http, path, out, sizeof out);
+            }
+            fetch(&c, host, http, "/echo", out, sizeof out);
+            char want = age[i].kept[api ? 2 : inet];
+            CHECK(count_ck(out, "a=") == (want == '+') && has_ck(out, "a=new") == (want == '+'), "api=%d '%s': '%s', want %c", api, age[i].attr, out, want);
+        }
+    /* attributes, not recorded: an empty Expires is none, any foreign Domain refuses, a path without '/' is "/" */
+    fetch(&c, "www.p5.test", http, "/ck?e3=old;domain=p5.test&e2=1;expires=&e3=1;domain=other.test;domain=p5.test&e4=1;domain=.&e5=1;path=nonsense", out, sizeof out);
+    fetch(&c, "www.p5.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "e2=1") && has_ck(out, "e3=old") && count_ck(out, "e3=") == 1 && !count_ck(out, "e4=") && has_ck(out, "e5=1"), "odd attributes: '%s'", out);
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
 }
 
@@ -602,6 +802,13 @@ static void cookies(BOOL inet, server_t *sv, server_t *sv2)
         CHECK(a == 1, "own Cookie header: %ld connections for 5 sequential requests", a);
         WinHttpCloseHandle(con);
     }
+
+    /* our own Cookie line has the order of libcurl's, which sends them after a redirect to another origin */
+    fetch(&c, "127.0.0.1", sv->port, "/ck?o1=1&oo2=1&o3=1&o4=1;path=/echo&oo5=1;path=/echo&o1=2&o6=1;path=/ec&o7=1;path=/echo/", out, sizeof out);
+    char hop[sizeof out];
+    fetch(&c, "127.0.0.1", sv2->port, "/echo", out, sizeof out);
+    fetch(&c, "localhost", sv->port, "/hop?r=3;" PAST, hop, sizeof hop);
+    CHECK(count_ck(out, "o") == 6 && !strcmp(out, hop), "our order '%s', libcurl's '%s'", out, hop);
 
     if (inet) {   /* cookies the program sets, more than one libcurl handle takes as header lines (50) */
         for (int i = 0; i < 60; i++) { sprintf(ck, "m%02d=1", i); CHECK(i_set_cookie("http://127.0.0.1/", NULL, ck), "InternetSetCookie gle=%lu", GetLastError()); }
@@ -707,11 +914,12 @@ int main(int argc, char **argv)   /* "nopsl": only suffixes(), under TITANIA_TES
         run(FALSE, &sv[0], &sv[1]);
         cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
         send_then_fail(&sv[0]);
+        limits(FALSE, &sv[0]);
     }
     suffixes(FALSE, &sv[0], !nopsl);
     CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie, "wininet exports");
     if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) {
-        if (!nopsl) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
+        if (!nopsl) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); limits(TRUE, &sv[0]); }
         suffixes(TRUE, &sv[0], !nopsl);
     }
 

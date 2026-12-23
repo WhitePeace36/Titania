@@ -22,6 +22,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <unistd.h>
 #include <time.h>
 #include <algorithm>
+#include <charconv>
 #include <atomic>
 #include <memory>
 #include <unordered_set>
@@ -281,13 +282,14 @@ uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
 constexpr size_t BODY_MAX = 16u << 20;
 
 bool ieq(const std::string &a, const char *b) { return !strcasecmp(a.c_str(), b); }
-std::string trim(const std::string &s)
+std::string_view trim_view(std::string_view s)
 {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
     return s.substr(a, b - a);
 }
+std::string trim(const std::string &s) { return std::string(trim_view(s)); }
 
 } // namespace
 
@@ -308,21 +310,15 @@ struct tt_http_share_box {
     pthread_mutex_t idle_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<std::string, CURLM *>> idle;
 };
-struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
+struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; unsigned long long set = 0; };
 struct tt_http_share {
     std::atomic<int> refs{ 1 };
     bool is_global = false;
     pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
-    CURL *jar = nullptr;   /* (jar_mu) never transfers: its cookie engine holds the cookies, copied per hop (jar_load) */
-    curl_slist *jar_cache = nullptr;   /* (jar_mu) its cookies as Netscape lines, if jar_cached: listing many costs more than a request */
-    bool jar_cached = false;
-    bool has_secure = false, has_host_only = false;   /* (jar_mu) it may hold a Secure cookie, one for its host alone */
+    std::vector<jar_cookie> cookies;   /* (jar_mu) oldest first, one of a name, domain and path */
+    unsigned long long sets = 0;       /* (jar_mu) */
     pthread_mutex_t sh_mu = PTHREAD_MUTEX_INITIALIZER;
     tt_http_share_box *box = nullptr;
-    std::unordered_map<std::string, std::string> exact_paths;   /* preserves trailing '/' stripped by libcurl */
-    std::vector<jar_cookie> long_cookies;   /* cookies too long for libcurl's COOKIELIST line cap */
-    std::unordered_map<std::string, std::vector<std::string>> httponly_by_name; /* name -> domains; avoids O(N^2) COOKIELIST dump */
-    std::atomic<bool> httponly_dirty{ false };
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
@@ -421,7 +417,6 @@ static void share_unref(tt_http_share *s)
     if (!s || s->is_global) return;
     if (s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     box_unref(s->box);
-    if (s->jar) { cu.easy_cleanup(s->jar); cu.slist_free_all(s->jar_cache); }
     pthread_mutex_destroy(&s->sh_mu);
     pthread_mutex_destroy(&s->jar_mu);
     pthread_mutex_destroy(&s->chain_mu);
@@ -437,38 +432,15 @@ void tt_http_apply_sec_flags(tt_http_req *r, DWORD flags)
                      ((flags & 0x1000u) ? TT_CERT_IGNORE_CN : 0) |
                      ((flags & 0x2000u) ? TT_CERT_IGNORE_DATE : 0);
 }
-/* (jar_mu) */
-static CURL *jar_handle(tt_http_share *s)
-{
-    if (!s->jar && (s->jar = cu.easy_init())) cu.easy_setopt(s->jar, CURLOPT_COOKIEFILE, "");
-    return s->jar;
-}
-/* (jar_mu) every change to the jar: a cookie line or a CURLOPT_COOKIELIST command */
-static bool jar_put(tt_http_share *s, const char *line)
-{
-    CURL *j = jar_handle(s);
-    if (!j) return false;
-    cu.easy_setopt(j, CURLOPT_COOKIELIST, line);
-    cu.slist_free_all(s->jar_cache);
-    s->jar_cache = nullptr; s->jar_cached = false;
-    return true;
-}
-/* (jar_mu) valid until the next jar_put */
-static const curl_slist *jar_lines(tt_http_share *s)
-{
-    if (!s->jar_cached)
-        if (CURL *j = jar_handle(s)) { cu.easy_getinfo(j, CURLINFO_COOKIELIST, &s->jar_cache); s->jar_cached = true; }
-    return s->jar_cache;
-}
 static std::string url_host(const char *url, std::string *path, bool *secure)
 {
-    std::string u = url;
+    std::string_view u = url;
     size_t p = u.find("://");
     if (secure) *secure = p != std::string::npos && (!strncasecmp(url, "https", 5) || !strncasecmp(url, "wss", 3));
     u = p == std::string::npos ? u : u.substr(p + 3);
     size_t e = u.find_first_of("/?#");
-    std::string auth = u.substr(0, e);
-    if (path) { *path = e == std::string::npos || u[e] != '/' ? "/" : u.substr(e, u.find_first_of("?#", e) - e); }
+    std::string auth(u.substr(0, e));
+    if (path) *path = e == std::string::npos || u[e] != '/' ? "/" : u.substr(e, u.find_first_of("?#", e) - e);
     size_t at = auth.rfind('@'); if (at != std::string::npos) auth = auth.substr(at + 1);
     if (!auth.empty() && auth[0] == '[') { size_t b = auth.find(']'); return auth.substr(1, b == std::string::npos ? std::string::npos : b - 1); }
     size_t c = auth.find(':'); if (c != std::string::npos) auth.resize(c);
@@ -492,23 +464,48 @@ static bool parse_jar_line(const char *data, jar_cookie &c)   /* Netscape format
     c.name = f[5]; c.value = f[6];
     return true;
 }
-static std::string jar_line(const jar_cookie &c)   /* the inverse */
+static std::string jar_line(const jar_cookie &c, bool subdomains = true)   /* the inverse */
 {
-    return std::string(c.httponly ? "#HttpOnly_" : "") + (c.subdomains ? "." : "") + c.domain + '\t' + (c.subdomains ? "TRUE" : "FALSE") +
-           '\t' + c.path + '\t' + (c.secure ? "TRUE" : "FALSE") + '\t' + std::to_string(c.expires) + '\t' + c.name + '\t' + c.value;
+    subdomains &= c.subdomains;
+    std::string r;
+    r.reserve(64 + c.domain.size() + c.path.size() + c.name.size() + c.value.size());
+    r.append(c.httponly ? "#HttpOnly_" : "").append(subdomains ? "." : "").append(c.domain).append(subdomains ? "\tTRUE\t" : "\tFALSE\t");
+    r.append(c.path).append(c.secure ? "\tTRUE\t" : "\tFALSE\t").append(std::to_string(c.expires)).append("\t").append(c.name).append("\t").append(c.value);
+    return r;
 }
 static bool domain_covers(const std::string &dom, const std::string &host)
 {
     return host == dom || (host.size() > dom.size() && !host.compare(host.size() - dom.size(), dom.size(), dom) && host[host.size() - dom.size() - 1] == '.');
 }
-static std::vector<jar_cookie> jar_list(tt_http_share *s)
+static std::string_view path_key(const std::string &p) { return std::string_view(p).substr(0, p.size() - (p.size() > 1 && p.back() == '/')); }   /* "/a/" is "/a" */
+/* where Secure cookies are sent, by libcurl's Curl_secure_context */
+static bool secure_context(bool https, const std::string &host) { return https || host == "localhost" || host == "127.0.0.1" || host == "::1"; }
+static bool expired(const jar_cookie &c, time_t now) { return c.expires && c.expires < now; }
+/* (jar_mu) c takes the place of the cookie of its name, domain and path; an expired one only removes it. A domain has at most
+ * 180 (WinHTTP: 50), then the one that was set the longest ago goes (run8 sweep126 q1440.perhost.*, q1440.lines.*) */
+static void jar_set(tt_http_share *s, jar_cookie c)
 {
-    std::vector<jar_cookie> r;
-    jar_cookie c;
-    pthread_mutex_lock(&s->jar_mu);
-    for (const curl_slist *l = jar_lines(s); l; l = l->next) if (parse_jar_line(l->data, c)) r.push_back(c);
-    pthread_mutex_unlock(&s->jar_mu);
-    return r;
+    auto &v = s->cookies;
+    time_t now = time(nullptr);
+    const std::string name = c.name, dom = c.domain, path(path_key(c.path));
+    auto o_same = [&](const jar_cookie &o) { return o.name == name && o.domain == dom && path_key(o.path) == path; };
+    bool gone = expired(c, now), put = gone;
+    size_t of_dom = 0;
+    c.set = ++s->sets;
+    for (auto it = v.begin(); it != v.end();) {
+        bool same = o_same(*it);
+        if (same && !gone) { *it = std::move(c); put = true; }
+        if (expired(*it, now) || (same && gone)) { it = v.erase(it); continue; }
+        of_dom += it->domain == dom;
+        ++it;
+    }
+    if (put) return;
+    if (of_dom >= (s->is_global ? 180 : 50)) {
+        auto old = v.end();
+        for (auto it = v.begin(); it != v.end(); ++it) if (it->domain == dom && (old == v.end() || it->set < old->set)) old = it;
+        v.erase(old);
+    }
+    v.push_back(std::move(c));
 }
 /* dom: lower case, no leading dot; also used by wininet's IsDomainLegalCookieDomain */
 bool tt_http_public_suffix(const std::string &dom)
@@ -527,7 +524,7 @@ bool tt_http_public_suffix(const std::string &dom)
 /* the public suffix list libcurl itself uses: of the libpsl it is linked to, if any (dlsym looks through its dependencies) */
 static struct {
     const void *list;
-    int (*is_suffix)(const void *, const char *);               /* psl_is_public_suffix */
+    int (*is_suffix)(const void *, const char *, int);            /* psl_is_public_suffix2 */
     int (*domain_ok)(const void *, const char *, const char *);   /* psl_is_cookie_domain_acceptable: host, cookie domain */
 } psl;
 static void psl_load(void)
@@ -537,195 +534,135 @@ static void psl_load(void)
     const void *(*latest)(const char *), *(*builtin)(void);
     *(void **)&latest = dlsym(cu.lib, "psl_latest");
     *(void **)&builtin = dlsym(cu.lib, "psl_builtin");
-    *(void **)&psl.is_suffix = dlsym(cu.lib, "psl_is_public_suffix");
+    *(void **)&psl.is_suffix = dlsym(cu.lib, "psl_is_public_suffix2");
     *(void **)&psl.domain_ok = dlsym(cu.lib, "psl_is_cookie_domain_acceptable");
     if (!psl.is_suffix || !psl.domain_ok) return;
     psl.list = latest ? latest(nullptr) : nullptr;
     if (!psl.list && builtin) psl.list = builtin();
 }
-/* may a server on `host` set a cookie for `domain`, which covers it? *alone: host is a public suffix, whose cookies stay
- * with it. As libcurl decided (what Windows does is not recorded yet); without a list by our own rule. */
-static bool server_domain_ok(const std::string &host, const std::string &domain, bool *alone)
+/* May `host` set a cookie for `domain` (empty: no Domain), *alone: which stays with it as host is a public suffix. As recorded
+ * (run8 sweep124 q1440.suffix.*): WinINet goes by the whole list and refuses a Domain that is on it even from that very
+ * host; WinHTTP knows no private suffixes (github.io) and none of three labels (b.kawasaki.jp). A host without a dot is not
+ * recorded and may name itself. Without a list by our own rule. */
+static bool domain_ok(const std::string &host, const std::string &domain, bool wininet, bool *alone)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, psl_load);
+    auto suffix = [&](const std::string &d) {
+        if (!psl.list) return tt_http_public_suffix(d);
+        return (wininet || std::count(d.begin(), d.end(), '.') < 2) && psl.is_suffix(psl.list, d.c_str(), wininet ? 3 /* PSL_TYPE_ANY */ : 1 /* PSL_TYPE_ICANN */);
+    };
     in_addr v4;
-    *alone = host.find('.') != std::string::npos && (psl.list ? psl.is_suffix(psl.list, host.c_str()) != 0 : tt_http_public_suffix(host));
-    if (domain == host) return true;
-    if (host.find(':') != std::string::npos || inet_pton(AF_INET, host.c_str(), &v4) == 1) return false;   /* part of an address */
-    return psl.list ? psl.domain_ok(psl.list, host.c_str(), domain.c_str()) != 0 : !tt_http_public_suffix(domain);
+    *alone = host.find('.') != std::string::npos && suffix(host);
+    if (domain.empty() || domain == host) return domain.empty() || !*alone || !wininet;
+    if (!domain_covers(domain, host) || host.find(':') != std::string::npos || inet_pton(AF_INET, host.c_str(), &v4) == 1) return false;   /* part of an address */
+    return !suffix(domain) && (!wininet || !psl.list || psl.domain_ok(psl.list, host.c_str(), domain.c_str()));
 }
-/* (jar_mu) the jar's line of this cookie, whatever its value, expiry and flags */
-static curl_slist *jar_find(tt_http_share *s, const jar_cookie &c)
-{
-    std::string dom = (c.subdomains ? "." : "") + c.domain, path = std::string(c.subdomains ? "\tTRUE\t" : "\tFALSE\t") + c.path + '\t', name = '\t' + c.name + '\t';
-    jar_lines(s);
-    for (curl_slist *l = s->jar_cache; l; l = l->next) {
-        const char *d = l->data + (strncmp(l->data, "#HttpOnly_", 10) ? 0 : 10);
-        if (strncasecmp(d, dom.c_str(), dom.size()) || strncmp(d + dom.size(), path.c_str(), path.size())) continue;
-        d = strchr(d + dom.size() + path.size(), '\t');   /* after Secure */
-        if (d) d = strchr(d + 1, '\t');                   /* after the expiry */
-        if (d && !strncmp(d, name.c_str(), name.size())) return l;
-    }
-    return nullptr;
-}
-static std::string cookie_path_key(const std::string &dom, const std::string &name, std::string p)
-{
-    while (p.size() > 1 && p.back() == '/') p.pop_back();
-    return dom + '\0' + name + '\0' + p;
-}
-/* a cookie's Expires by libcurl's parser, with its limits: 0 for none it understands, 1 or the date for a past one */
-static long long cookie_date(const std::string &v)
+/* the expiry that libcurl reads from Expires and Max-Age attributes ("; expires=..."), with its limits: 0 for none it
+ * understands, 1 or the date for a past one */
+static long long cookie_expiry(const std::string &attrs)
 {
     CURL *h = cu.easy_init();
     if (!h) return 0;
     curl_slist *l = nullptr;
     jar_cookie c;
     cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
-    cu.easy_setopt(h, CURLOPT_COOKIELIST, ("Set-Cookie: d=1; domain=date.test; path=/; expires=" + v).c_str());
+    cu.easy_setopt(h, CURLOPT_COOKIELIST, ("Set-Cookie: d=1; domain=date.test; path=/" + attrs).c_str());
     cu.easy_getinfo(h, CURLINFO_COOKIELIST, &l);
     long long t = l && parse_jar_line(l->data, c) ? c.expires : 1;   /* newer libcurl lists no expired cookies */
     cu.slist_free_all(l);
     cu.easy_cleanup(h);
     return t;
 }
-/* One cookie into the session, from the program or (from_server) a Set-Cookie line. As on Windows 11 (win-26100-q1440
- * run5/sweep118, q1440.cookies.*): without a Domain it is one for Domain=<host>, subdomains included; the last call wins;
- * WinHTTP ignores Max-Age, and an empty Domain, which WinINet refuses. */
+/* a Max-Age: -1 a whole number, 0 one out of range, 1 none */
+static int age_number(std::string_view v, long long *n)
+{
+    auto r = std::from_chars(v.data(), v.data() + v.size(), *n);
+    return r.ptr != v.data() + v.size() || r.ec == std::errc::invalid_argument ? 1 : r.ec == std::errc() ? -1 : 0;
+}
+/* One cookie into the session, from the program or a server's Set-Cookie line. All checks come before any change.
+ * Recorded on Windows 11 (win-26100-q1440 run5/sweep118 q1440.cookies.*, run8/sweep124 and sweep126 q1440.*):
+ *   Domain: none is Domain=<host>, subdomains included; it must cover the host; empty is none for WinHTTP and an error for
+ *   WinINet; public suffixes see domain_ok. The last answer wins.
+ *   Size (length.*): name and value up to 5117 bytes; WinHTTP takes 5119 and keeps 5112. InternetSetCookie took 5000 and gave
+ *   122 from 5117 on. An attribute of 4097 is fine, one of 10000 drops the cookie; here the size limit is that of an attribute too.
+ *   Age (age.*): WinHTTP ignores Max-Age. A server's last whole number wins over Expires, one out of range is none; for
+ *   InternetSetCookie the cookie is gone if any Max-Age is not positive or out of range, or Expires is past.
+ *   Secure (secure.*): stored over plain http too, which may also replace a Secure cookie; __Host- and __Secure- mean nothing.
+ *   Number (lines.*, perhost.*): none per answer, see jar_set; all of a domain's are sent.
+ * What Curl_cookie_add (8.23) and what it calls check besides, which is not recorded:
+ *   kept: no name; control bytes anywhere; one bad Domain of several; part of an address; path quotes, "/" for a path that
+ *   does not start with it, the URL's directory for none; Expires by its parser; a replaced cookie keeps its place in the line.
+ *   Sending is by its rules (request_cookies).
+ *   different by the rows above: 4096 bytes, 5000 a line, 50 an answer, 150 sent, Secure only from https, prefixes, a Secure
+ *   cookie guarded from http, host-only cookies as a kind of their own. */
 DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok, bool from_server)
 {
     if (!s || !cu_ready()) return 0;
     if (strpbrk(cookie, "\r\n")) return ERROR_INVALID_PARAMETER;   /* a long cookie goes into a header line raw */
-    bool https, wininet = s->is_global;
-    std::string path, host = url_host(url, &path, &https), c = cookie, name, val, domain, cpath, date;
-    bool has_path = false, httponly = false, secure = false, has_dom = false, no_dom = false, has_date = false, has_age = false;
-    long long age = 0;
-    for (size_t a = 0, i = 0; a <= c.size(); i++) {   /* "name=value; attr=x; flag" */
-        size_t e = c.find(';', a); if (e == std::string::npos) e = c.size();
-        std::string part = c.substr(a, e - a);
+    const bool wininet = s->is_global;
+    const size_t limit = !from_server ? 5116 : wininet ? 5117 : 5119;
+    std::string path, host = url_host(url, &path, nullptr), domain, cpath, expires, age;
+    std::string_view name, val;
+    bool httponly = false, secure = false, no_dom = false, bad_dom = false, ctl = false, big = false, gone = false;
+    int i = 0;
+    for (std::string_view rest = cookie;; i++) {   /* "name=value; attr=x; flag" */
+        size_t e = rest.find(';');
+        std::string_view part = rest.substr(0, e);
         size_t eq = part.find('=');
-        std::string key = trim(part.substr(0, eq)), v = eq == std::string::npos ? "" : trim(part.substr(eq + 1));
-        if (!i) {
-            if (eq == std::string::npos) val = key;
-            else { name = key; val = v; }
-        } else if (ieq(key, "path") && eq != std::string::npos) {
-            has_path = true;
-            cpath = v;
-        } else if (ieq(key, "httponly")) httponly = true;
-        else if (ieq(key, "secure")) secure = true;
-        else if (ieq(key, "expires") && eq != std::string::npos) { has_date = true; date = v; }
-        else if (ieq(key, "max-age") && eq != std::string::npos && wininet) {
-            const char *d = v.c_str() + (v[0] == '"');
-            has_age = true;
-            age = isdigit((unsigned char)*d) ? strtoll(d, nullptr, 10) : 0;
-        } else if (ieq(key, "domain") && eq != std::string::npos) {
-            has_dom = true; no_dom = v.empty();
-            domain = v;
-            for (char &ch : domain) ch = (char)tolower((unsigned char)ch);
-            if (!domain.empty() && domain[0] == '.') domain = domain.substr(1);
+        std::string_view key = trim_view(part.substr(0, eq)), v = eq == part.npos ? part.substr(0, 0) : trim_view(part.substr(eq + 1));
+        for (std::string_view t : { key, v }) ctl |= std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
+        big |= key.size() + v.size() > limit;
+        auto is = [&](std::string_view k) { return key.size() == k.size() && !strncasecmp(key.data(), k.data(), k.size()); };
+        long long n = 0;
+        if (!i) { if (eq != part.npos) { name = key; val = v; } }
+        else if (is("httponly")) httponly = true;
+        else if (is("secure")) secure = true;
+        else if (is("path") && eq != part.npos) cpath = v;
+        else if (is("expires") && !v.empty()) expires.append("; expires=").append(v);
+        else if (is("max-age") && wininet) {
+            if (!from_server && v.starts_with("+") && !v.starts_with("+-")) v.remove_prefix(1);
+            int bad = age_number(v, &n);
+            if (bad < 0) age.assign("; max-age=").append(v);
+            gone |= !from_server && (!bad || (bad < 0 && n <= 0));
         }
-        a = e + 1;
+        else if (is("domain") && eq != part.npos) {
+            if (v.empty()) no_dom = true;
+            else {
+                domain = v.substr(v[0] == '.');
+                for (char &ch : domain) ch = (char)tolower((unsigned char)ch);
+                bad_dom |= !domain_covers(domain, host);
+            }
+        }
+        if (e == rest.npos) break;
+        rest.remove_prefix(e + 1);
     }
     if (httponly && !httponly_ok) return 4317 /* ERROR_INVALID_OPERATION */;
-    if (no_dom && wininet) return ERROR_INVALID_PARAMETER;
-    std::string eff_dom = domain.empty() ? host : domain;
-    bool alone = false;
-    if (!domain.empty() && !domain_covers(domain, host)) return ERROR_INVALID_PARAMETER;
-    if (from_server ? !server_domain_ok(host, eff_dom, &alone) : !domain.empty() && tt_http_public_suffix(domain)) return ERROR_INVALID_PARAMETER;
-    std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
-    auto ctl = [](const std::string &t) { return std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; }); };
-    if (host.empty() || ctl(name) || ctl(val) || ctl(eff_dom) || ctl(eff_path)) return 0;   /* dropped, as by libcurl */
-    /* libcurl's rules for servers: no Secure cookies over plain http, except from this machine */
-    bool trusted = https || host == "localhost" || host == "127.0.0.1" || host == "::1";
-    if (from_server && secure && !trusted) return 0;
+    if (big) return ERROR_INSUFFICIENT_BUFFER;
+    bool alone;
+    if ((no_dom && wininet) || bad_dom || !domain_ok(host, domain, wininet, &alone)) return ERROR_INVALID_PARAMETER;
+    if (ctl || name.empty() || host.empty()) return 0;   /* dropped without a word, as by libcurl */
+    if (!wininet) val = val.substr(0, 5112 - std::min<size_t>(name.size(), 5112));
+    if (cpath.empty()) cpath = path_dir(path);
+    else if (cpath[0] == '"') { cpath.erase(0, 1); if (!cpath.empty() && cpath.back() == '"') cpath.pop_back(); }
+    if (cpath[0] != '/') cpath = "/";
     time_t now = time(nullptr);
-    long long expires = has_age ? (age <= 0 ? 1 : age > LLONG_MAX - now ? LLONG_MAX : now + age) : has_date ? cookie_date(date) : 0;
-    /* a __Host- cookie is for its host alone (libcurl keeps no other) */
-    jar_cookie jc{ eff_dom, eff_path, name, val, !alone && (has_dom || strncasecmp(name.c_str(), "__Host-", 7)), secure, httponly, expires };
-    if (!httponly_ok) {
-        pthread_mutex_lock(&s->jar_mu);
-        if (s->httponly_dirty.load(std::memory_order_acquire)) {
-            curl_slist *list = nullptr;
-            if (CURL *j = jar_handle(s)) cu.easy_getinfo(j, CURLINFO_COOKIELIST, &list);
-            s->httponly_by_name.clear();
-            jar_cookie jc;
-            for (curl_slist *l = list; l; l = l->next)
-                if (parse_jar_line(l->data, jc) && jc.httponly)
-                    s->httponly_by_name[jc.name].push_back(jc.domain);
-            if (list) cu.slist_free_all(list);
-            s->httponly_dirty.store(false, std::memory_order_release);
-        }
-        bool blocked = false;
-        auto hit = s->httponly_by_name.find(name);
-        if (hit != s->httponly_by_name.end()) {
-            for (const std::string &dom : hit->second)
-                if (domain_covers(dom, host)) { blocked = true; break; }
-        }
-        if (!blocked) {
-            for (const jar_cookie &j : s->long_cookies)
-                if (j.httponly && j.name == name && domain_covers(j.domain, host)) { blocked = true; break; }
-        }
-        pthread_mutex_unlock(&s->jar_mu);
-        if (blocked) return 4317 /* ERROR_INVALID_OPERATION */;
-    }
-    pthread_mutex_lock(&s->jar_mu);
-    if (from_server && !trusted && !secure && s->has_secure)   /* nor may plain http replace one ("/login" also guards "/login/x") */
-        for (const curl_slist *l = jar_lines(s); l; l = l->next) {
-            jar_cookie o;
-            if (!parse_jar_line(l->data, o) || !o.secure || o.name != name || strcasecmp(o.domain.c_str(), eff_dom.c_str())) continue;
-            if (strncasecmp(o.path.c_str(), eff_path.c_str(), std::min(o.path.find('/', 1), o.path.size()))) continue;
-            pthread_mutex_unlock(&s->jar_mu);
-            return 0;
-        }
-    if (httponly) {
-        if (expires) {
-            s->httponly_dirty.store(true, std::memory_order_release);
-        } else {
-            auto &doms = s->httponly_by_name[name];
-            if (std::find(doms.begin(), doms.end(), eff_dom) == doms.end()) doms.push_back(eff_dom);
-        }
-    } else if (httponly_ok && (expires || s->httponly_by_name.count(name))) {
-        s->httponly_dirty.store(true, std::memory_order_release);
-    }
-    if (eff_path.size() > 1 && eff_path.back() == '/')
-        s->exact_paths[cookie_path_key(eff_dom, name, eff_path)] = eff_path;
-    else
-        s->exact_paths.erase(cookie_path_key(eff_dom, name, eff_path));
-    auto old = std::find_if(s->long_cookies.begin(), s->long_cookies.end(),
-                            [&](const jar_cookie &ex) { return ex.domain == eff_dom && ex.path == eff_path && ex.name == name; });
-    s->has_secure |= secure;
-    s->has_host_only |= !jc.subdomains;
-    if (s->has_host_only) {   /* Windows knows one cookie of a name, domain and path */
-        jar_cookie h = jc;
-        h.subdomains = !jc.subdomains; h.expires = 1;
-        if (jar_find(s, h)) jar_put(s, jar_line(h).c_str());
-    }
-    if (jar_line(jc).size() > 3800) {
-        if (old != s->long_cookies.end()) *old = jc;
-        else s->long_cookies.push_back(jc);
-        jc.value.clear(); jc.expires = 1;   /* a short copy in libcurl's jar would be sent instead: an expired line deletes it */
-    } else if (old != s->long_cookies.end()) s->long_cookies.erase(old);
-    std::string line = jar_line(jc);
-    jar_cookie o;
-    curl_slist *l = s->jar_cached ? jar_find(s, jc) : nullptr, *n = nullptr;
-    if (name.empty() || (l && line == l->data)) {   /* libcurl keeps no nameless cookies */
-    } else if (l && !jc.expires && parse_jar_line(l->data, o) && o.secure == secure && (n = cu.slist_append(nullptr, line.c_str()))) {
-        cu.easy_setopt(s->jar, CURLOPT_COOKIELIST, line.c_str());   /* only a new value: the listing takes it without a new dump */
-        std::swap(n->data, l->data);
-        cu.slist_free_all(n);
-    } else jar_put(s, line.c_str());
-    pthread_mutex_unlock(&s->jar_mu);
+    long long until = gone ? 1 : expires.empty() ? 0 : cookie_expiry(expires);
+    if (!age.empty() && (from_server || !until || until >= now)) until = cookie_expiry(age);
+    jar_cookie jc{ domain.empty() ? host : domain, cpath, std::string(name), std::string(val), !alone, secure, httponly, until };
+    tt::ScopedLock l(s->jar_mu);
+    if (!httponly_ok)
+        for (const jar_cookie &o : s->cookies)
+            if (o.httponly && o.name == name && domain_covers(o.domain, host) && !expired(o, now)) return 4317 /* ERROR_INVALID_OPERATION */;
+    jar_set(s, std::move(jc));
     return 0;
 }
 void tt_http_end_session_cookies(tt_http_share *s)
 {
     if (!s || !cu_ready()) return;
     pthread_mutex_lock(&s->jar_mu);
-    jar_put(s, "SESS");   /* drops cookies without an expiry */
-    s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
-                                         [](const jar_cookie &jc) { return jc.expires == 0; }),
-                          s->long_cookies.end());
-    s->httponly_dirty.store(true, std::memory_order_release);
+    auto &v = s->cookies;
+    v.erase(std::remove_if(v.begin(), v.end(), [](const jar_cookie &c) { return !c.expires; }), v.end());
     pthread_mutex_unlock(&s->jar_mu);
 }
 /* the persistent, unexpired cookies as Netscape cookies.txt lines (session cookies live only in this process) */
@@ -733,15 +670,9 @@ std::string tt_http_cookies_netscape(tt_http_share *s)
 {
     std::string r;
     if (!s || !cu_ready()) return r;
-    std::vector<jar_cookie> all = jar_list(s);
-    pthread_mutex_lock(&s->jar_mu);
-    all.insert(all.end(), s->long_cookies.begin(), s->long_cookies.end());
-    pthread_mutex_unlock(&s->jar_mu);
     time_t now = time(nullptr);
-    for (const jar_cookie &c : all) {
-        if (c.expires <= 0 || c.expires < now) continue;
-        r += jar_line(c) + '\n';
-    }
+    tt::ScopedLock l(s->jar_mu);
+    for (const jar_cookie &c : s->cookies) if (c.expires && !expired(c, now)) r += jar_line(c) + '\n';
     return r;
 }
 /* one cookies.txt line into the jar; false: not a cookie line (comment, blank, malformed or expired) */
@@ -754,71 +685,71 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
     const char *exp = strchr(line, '\t');
     for (int i = 0; exp && i < 3; i++) exp = strchr(exp + 1, '\t');   /* the expiry field must be a number */
     if (!exp || !isdigit((unsigned char)exp[1]) || c.expires <= 0 || c.expires < time(nullptr)) return false;
-    pthread_mutex_lock(&s->jar_mu);
-    s->has_secure |= c.secure; s->has_host_only |= !c.subdomains;
-    bool ok = jar_put(s, line);   /* libcurl takes a Netscape line as is */
-    if (ok && c.httponly) {
-        auto &doms = s->httponly_by_name[c.name];
-        if (std::find(doms.begin(), doms.end(), c.domain) == doms.end()) doms.push_back(c.domain);
-    }
-    pthread_mutex_unlock(&s->jar_mu);
-    return ok;
+    auto ctl = [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; };
+    if (c.name.empty() || std::any_of(c.name.begin(), c.name.end(), ctl) || std::any_of(c.value.begin(), c.value.end(), ctl)) return false;
+    for (char &ch : c.domain) ch = (char)tolower((unsigned char)ch);
+    tt::ScopedLock l(s->jar_mu);
+    jar_set(s, std::move(c));
+    return true;
 }
 static bool cookie_matches(const jar_cookie &c, const std::string &host, bool secure, bool httponly_ok, time_t now)   /* all but the path */
 {
     bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
-    return match && (!c.secure || secure) && (!c.httponly || httponly_ok) && !(c.expires && c.expires < now);
+    return match && (!c.secure || secure) && (!c.httponly || httponly_ok) && !expired(c, now);
 }
 /* sending, RFC 6265 5.1.4: cookie path "/a" matches "/a" and "/a/x", not "/ab" */
 static bool path_matches(const std::string &cp, const std::string &p)
 {
     return !p.compare(0, cp.size(), cp) && (p.size() == cp.size() || cp.empty() || cp.back() == '/' || p[cp.size()] == '/');
 }
-/* the long cookies a request to `url` carries ("a=1; b=2"); libcurl's jar never holds them */
-static std::string long_cookies_for(tt_http_share *s, const char *url)
-{
-    std::string r;
-    pthread_mutex_lock(&s->jar_mu);
-    if (!s->long_cookies.empty()) {
-        bool secure; std::string path, host = url_host(url, &path, &secure);
-        time_t now = time(nullptr);
-        for (const jar_cookie &c : s->long_cookies) {
-            if (!cookie_matches(c, host, secure, true, now) || !path_matches(c.path, path)) continue;
-            if (!r.empty()) r += "; ";
-            r += c.name.empty() ? c.value : c.name + "=" + c.value;
-        }
-    }
-    pthread_mutex_unlock(&s->jar_mu);
-    return r;
-}
-static std::string get_cookies_impl(tt_http_share *s, const char *url, bool httponly_ok, const char *name, bool rfc_path)
+/* too long for libcurl's engine */
+static bool long_cookie(const jar_cookie &c) { return c.name.size() + c.value.size() > 4096; }
+/* "a=1; b=2" for `url`; for_request: by the rules of requests, and only the long ones unless `all` */
+static std::string get_cookies_impl(tt_http_share *s, const char *url, bool httponly_ok, const char *name, bool for_request, bool all = true)
 {
     std::string r;
     if (!s || !cu_ready()) return r;
     bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
     time_t now = time(nullptr);
-    std::vector<jar_cookie> all = jar_list(s);
-    pthread_mutex_lock(&s->jar_mu);
-    for (jar_cookie &c : all) {
-        auto it = s->exact_paths.find(cookie_path_key(c.domain, c.name, c.path));
-        if (it != s->exact_paths.end()) c.path = it->second;
-    }
-    if (!s->long_cookies.empty()) {
-        all.erase(std::remove_if(all.begin(), all.end(), [&](const jar_cookie &c) {
-            for (const jar_cookie &lc : s->long_cookies)
-                if (lc.domain == c.domain && lc.path == c.path && lc.name == c.name) return true;
-            return false;
-        }), all.end());
-        for (const jar_cookie &c : s->long_cookies) all.push_back(c);
-    }
-    pthread_mutex_unlock(&s->jar_mu);
-    for (const jar_cookie &c : all) {
-        bool pok = rfc_path ? path_matches(c.path, path) : !dir.compare(0, c.path.size(), c.path);
-        if (!cookie_matches(c, host, secure, httponly_ok, now) || !pok || (name && c.name != name)) continue;
+    tt::ScopedLock l(s->jar_mu);
+    for (const jar_cookie &c : s->cookies) {
+        if ((!all && !long_cookie(c)) || (name && c.name != name) || !cookie_matches(c, host, secure, httponly_ok, now)) continue;
+        if (!(for_request ? path_matches(c.path, path) : !dir.compare(0, c.path.size(), c.path))) continue;
         if (!r.empty()) r += "; ";
-        r += c.name.empty() ? c.value : c.name + "=" + c.value;
+        r += c.name + "=" + c.value;
     }
     return r;
+}
+static std::string long_cookies_for(tt_http_share *s, const char *url) { return get_cookies_impl(s, url, true, nullptr, true, false); }
+/* the Cookie line of a request, as libcurl's engine makes it (Curl_cookie_getlist, http_cookies): longest path, domain, name
+ * and then the newest first, under 8190 bytes; behind them the long ones, if nothing was cut. Not its limit of 150 cookies:
+ * Windows sends 180 (q1440.perhost.WinINet.*) */
+static std::string request_cookies(tt_http_share *s, const char *url)
+{
+    bool https; std::string r, path, host = url_host(url, &path, &https);
+    time_t now = time(nullptr);
+    size_t len = 8;
+    {
+        tt::ScopedLock l(s->jar_mu);
+        std::vector<const jar_cookie *> v;
+        for (const jar_cookie &c : s->cookies)
+            if (!long_cookie(c) && cookie_matches(c, host, secure_context(https, host), true, now) && path_matches(std::string(path_key(c.path)), path))
+                v.push_back(&c);
+        std::reverse(v.begin(), v.end());
+        std::stable_sort(v.begin(), v.end(), [](const jar_cookie *a, const jar_cookie *b) {
+            size_t pa = path_key(a->path).size(), pb = path_key(b->path).size();
+            if (pa != pb) return pa > pb;
+            return a->domain.size() != b->domain.size() ? a->domain.size() > b->domain.size() : a->name.size() > b->name.size();
+        });
+        for (const jar_cookie *c : v) {
+            size_t add = c->name.size() + c->value.size() + 1;
+            if (len + add >= 8190) return r;
+            len += add + (r.empty() ? 0 : 2);
+            r.append(r.empty() ? "" : "; ").append(c->name).append("=").append(c->value);
+        }
+    }
+    std::string lc = long_cookies_for(s, url);
+    return r.empty() ? lc : lc.empty() ? r : r + "; " + lc;
 }
 std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok, const char *name)
 {
@@ -914,8 +845,8 @@ bool tt_http_available(void) { return cu_ready(); }
 namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
-    bool full_in_mem = false, long_ck = false, manual_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false;
-    std::string ck, app_ck_val, orig_host;
+    bool full_in_mem = false, long_ck = false, manual_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
+    std::string ck, app_ck_val, orig_host, ck_url;   /* ck_url: cookie_url of this hop */
 };
 /* a name or IPv4 address that libcurl compares with cookies as it is */
 bool plain_host(const std::string &host)
@@ -958,15 +889,14 @@ void jar_load(xfer *x)
     std::string host = url_host(eff ? eff : "", nullptr, nullptr);
     bool all = !plain_host(host) || std::any_of(x->r->headers.begin(), x->r->headers.end(), [](const auto &kv) { return ieq(kv.first, "Host"); });
     cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
-    pthread_mutex_lock(&x->sh->jar_mu);
-    for (const curl_slist *l = jar_lines(x->sh); l; l = l->next) {
-        const char *dom = l->data + (strncmp(l->data, "#HttpOnly_", 10) ? 0 : 10);
-        dom += *dom == '.';
-        size_t n = strcspn(dom, "\t"), hn = host.size();
-        if (!all && (hn < n || strncasecmp(host.c_str() + hn - n, dom, n) || (hn != n && host[hn - n - 1] != '.'))) continue;
-        cu.easy_setopt(x->h, CURLOPT_COOKIELIST, l->data);
+    time_t now = time(nullptr);
+    tt::ScopedLock l(x->sh->jar_mu);
+    for (const jar_cookie &c : x->sh->cookies) {
+        if (!(all || domain_covers(c.domain, host)) || long_cookie(c) || expired(c, now)) continue;
+        /* the engine takes a __Host- cookie for one host only; it serves this hop, so that is enough */
+        bool one = c.subdomains && c.name.starts_with("__Host-") && c.domain == host;
+        cu.easy_setopt(x->h, CURLOPT_COOKIELIST, jar_line(c, !one).c_str());
     }
-    pthread_mutex_unlock(&x->sh->jar_mu);
 }
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
@@ -1088,7 +1018,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         pthread_mutex_unlock(&r->mu);
         if (!sc_val.empty()) {
             xfer *x = (xfer *)u;
-            tt_http_set_cookie(x->sh, cookie_url(x).c_str(), sc_val.c_str(), true, true);
+            tt_http_set_cookie(x->sh, (cu_version < 0x075000 ? cookie_url(x) : x->ck_url).c_str(), sc_val.c_str(), true, true);
             if (x->jar_enabled && cu_version < 0x075000) jar_load(x);   /* no on_prereq before a redirect's next hop */
         }
         return len;
@@ -1185,6 +1115,11 @@ void share_chain(tt_http_share *s, std::vector<std::string> &certs)
     } else if (it != c.end()) certs = *it;
     pthread_mutex_unlock(&s->chain_mu);
 }
+bool same_origin(std::string_view a, std::string_view b)   /* as written: false may be wrong ("h" and "h:80") */
+{
+    auto origin = [](std::string_view u) { size_t p = u.find("://"); return u.substr(0, p == u.npos ? 0 : u.find_first_of("/?#", p + 3)); };
+    return !origin(a).empty() && origin(a) == origin(b);
+}
 int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int local_port)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
@@ -1200,10 +1135,18 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
             return 1 /* CURL_PREREQFUNC_ABORT */;
         }
     }
-    if (x->jar_enabled && x->sh) jar_load(x);
+    if (r->cookies && x->sh) x->ck_url = cookie_url(x);
+    /* one ready line costs less than filling libcurl's engine, but libcurl sends no CURLOPT_COOKIE to another origin
+     * shortcut: after a redirect to one its engine's rules count (150 cookies of 4096 bytes, __Host- and __Secure- with Secure); follow redirects here when that matters */
+    bool ready = x->jar_enabled && (!x->hopped || (eff && same_origin(eff, r->url)));
+    x->hopped = true;
+    if (x->jar_enabled && x->sh) {
+        if (ready) cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");   /* a pooled handle's, the last hop's */
+        else jar_load(x);
+    }
     if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
-        std::string cu_url = cookie_url(x);
-        std::string lc = x->manual_ck ? get_cookies_impl(x->sh, cu_url.c_str(), true, nullptr, true) : long_cookies_for(x->sh, cu_url.c_str());
+        std::string lc = x->manual_ck ? get_cookies_impl(x->sh, x->ck_url.c_str(), true, nullptr, true) :
+                         ready ? request_cookies(x->sh, x->ck_url.c_str()) : long_cookies_for(x->sh, x->ck_url.c_str());
         std::string combined;
         if (x->has_app_ck && eff && url_host(eff, nullptr, nullptr) == x->orig_host) {
             combined = x->app_ck_val;
