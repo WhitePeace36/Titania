@@ -9105,6 +9105,7 @@ src/setupapi_inf.cpp           ^test_read_twice_1440 script\b
 src/p2_inst_ext.cpp            ^test_read_twice_1440 script\b
 src/mapi32.cpp                 ^test_read_twice_1440 script\b
 src/wintrust_cat.cpp           ^test_read_twice_1440 script\b
+src/crypt_msg.cpp              ^test_read_twice_1440 script\b
 src/msvfw32.cpp                ^test_read_twice_1440 script\b
 tests/test_read_twice_1440.c   ^test_read_twice_1440\b
 tests/test_live_lists_1440.c   ^test_live_lists_1440\b
