@@ -3,7 +3,10 @@
  * dead (tests/name_server.sh, where the name server answers nobody and a lookup takes 3 s): WS-10, a request whose time was up, or whose
  *   handle was closed, came back only when libcurl's lookup thread ended. INFERRED that Windows is in time (documented for the timeouts).
  * limits: HC-2, the receive time limit starts again with every piece of the answer, also within a line of its head (recorded:
- *   run14/sweep149 q1440.drip.{WinHTTP,WinINet}.receive_timeout_1000.{body,head}); and it does not run while the request still goes out.
+ *   run14/p2, p3 and p4_sweep149_win26100_{x64,x86}.tsv, q1440.drip.{WinHTTP,WinINet}.receive_timeout_1000.{body,head}: all 40 bytes, x64 as x86.
+ *   The rows with 12002 for .head are Titania's own, p2_sweep149_titania-9bdeee4b9_*.tsv, not Windows'); and it does not run while the request still goes out.
+ * gone (tests/name_server.sh): the network goes away under a kept connection: the limit counts once. And the program lives on when the
+ *   lookup that a request left behind ends.
  * stuck: a server that stops taking the request, though its TCP still answers, ends with 12002 all the same.
  */
 #define COBJMACROS
@@ -133,6 +136,7 @@ static DWORD WINAPI crl_limit(void *arg)
 /* ---- server: /half a short answer; /head and /body answer in 8 pieces, 200 ms apart; /slow takes the request's body slowly ---- */
 #define PIECES 8
 #define UPLOAD (6 << 20)
+static volatile LONG connections;
 static DWORD WINAPI connection(void *p)
 {
     static const char head[] = "HTTP/1.1 200 OK\r\nX-Pad: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r\nConnection: close\r\nContent-Length: 40\r\n\r\n";
@@ -141,6 +145,12 @@ static DWORD WINAPI connection(void *p)
     int n = 0, r, k = sizeof head - 1, on = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof on);
     while (n < 4095 && (r = recv(s, b + n, 1, 0)) > 0) { n += r; b[n] = 0; if (strstr(b, "\r\n\r\n")) break; }
+    InterlockedIncrement(&connections);
+    while (strstr(b, " /kept")) {
+        send(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 40, 0);
+        for (n = 0, b[0] = 0; n < 4095 && (r = recv(s, b + n, 1, 0)) > 0;) { n += r; b[n] = 0; if (strstr(b, "\r\n\r\n")) break; }
+        if (r <= 0) { closesocket(s); return 0; }
+    }
     if (strstr(b, " /stuck")) { WaitForSingleObject(answered, INFINITE); closesocket(s); return 0; }
     if (strstr(b, " /slow")) {
         for (LONGLONG got = 0; got < UPLOAD; got += r) {
@@ -179,12 +189,13 @@ static DWORD WINAPI server(void *p)
     return 0;
 }
 /* the A record comes at once, the AAAA record never: the request must not wait for it, nor the close of its session */
+/* websocket: 1 an upgrade, 2 one that the program never completes */
 static DWORD WINAPI half_answer(void *websocket)
 {
     HINTERNET s, c, r = request(&s, &c, L"half.titania.test", port, L"GET", L"/half", 20000, 20000), ws = NULL;
     if (websocket) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0), "upgrade: %lu", GetLastError());
     ULONGLONG t = GetTickCount64();
-    BOOL ok = WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && (!websocket || (ws = WinHttpWebSocketCompleteUpgrade(r, 0)));
+    BOOL ok = WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && (websocket != (void *)1 || (ws = WinHttpWebSocketCompleteUpgrade(r, 0)));
     DWORD e = GetLastError(), sent = (DWORD)(GetTickCount64() - t);
     if (ws) WinHttpCloseHandle(ws);
     WinHttpCloseHandle(r); WinHttpCloseHandle(c); WinHttpCloseHandle(s);
@@ -244,6 +255,42 @@ static void stuck(void)
     WinHttpCloseHandle(c); WinHttpCloseHandle(s);
 }
 
+/* one request on the connection; the time until its error, 0: answered */
+static DWORD kept_request(HINTERNET c, DWORD *e)
+{
+    HINTERNET r = WinHttpOpenRequest(c, L"GET", L"/kept", NULL, NULL, NULL, 0);
+    char b[64];
+    DWORD n = 0, all = 0;
+    ULONGLONG t = GetTickCount64();
+    BOOL ok = WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL);
+    while (ok && (ok = WinHttpReadData(r, b, sizeof b, &n)) && n) all += n;
+    *e = ok ? 0 : GetLastError();
+    t = GetTickCount64() - t;
+    WinHttpCloseHandle(r);
+    return ok ? 0 : (DWORD)t;
+}
+static void gone(const char *dir)
+{
+    char down[300], done[300];
+    HINTERNET s, c;
+    DWORD e, t;
+    const ULONGLONG start = GetTickCount64();
+    winhttp_limit(NULL);   /* leaves its lookup behind, for 3 s */
+    /* 1500, not 1000: libcurl looks once a second, and whether 1000 are over in the first look is chance */
+    WinHttpCloseHandle(request(&s, &c, L"127.0.0.1", port, L"GET", L"/", 20000, 1500));
+    CHECK(!kept_request(c, &e), "the first request: %lu", e);
+    snprintf(down, sizeof down, "Z:%s/down", dir);
+    snprintf(done, sizeof done, "Z:%s/gone", dir);
+    CloseHandle(CreateFileA(down, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    for (int k = 0; k < 250 && GetFileAttributesA(done) == INVALID_FILE_ATTRIBUTES; k++) Sleep(20);
+    CHECK(GetFileAttributesA(done) != INVALID_FILE_ATTRIBUTES, "the network is still there");
+    t = kept_request(c, &e);
+    printf("network gone: %lu after %lu ms, %ld connections\n", e, t, connections);
+    CHECK(e == ERROR_WINHTTP_TIMEOUT && t >= 1500 && t < 2250 && connections == 1, "the network went away, limit of 1500 ms: %lu after %lu ms, %ld connections", e, t, connections);
+    WinHttpCloseHandle(c); WinHttpCloseHandle(s);
+    while (GetTickCount64() - start < 3300) Sleep(20);
+}
+
 typedef struct { LPTHREAD_START_ROUTINE f; void *arg; } ROW;
 static void rows(const ROW *r, int n)
 {
@@ -273,6 +320,9 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "dead")) {
         rows((const ROW[]){ { winhttp_limit, NULL }, { winhttp_close, NULL }, { wininet_limit, NULL }, { msxml_limit, NULL } }, 4);
         rows((const ROW[]){ { winhttp_limit, (void *)1 }, { crl_limit, NULL }, { half_answer, NULL }, { half_answer, (void *)1 } }, 4);
+        rows((const ROW[]){ { half_answer, (void *)2 } }, 1);
+    } else if (argc > 1 && !strcmp(argv[1], "gone")) {
+        gone(getenv("NAME_SERVER_DIR"));
     } else if (argc > 1 && !strcmp(argv[1], "stuck")) {
         answered = CreateEventW(NULL, TRUE, FALSE, NULL);
         stuck();

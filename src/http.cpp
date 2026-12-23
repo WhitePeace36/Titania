@@ -1149,18 +1149,18 @@ int on_seek(void *u, curl_off_t offset, int origin)
     return CURL_SEEKFUNC_OK;
 }
 /* How long the connection has been without progress; ~0: unknown. Asked only when the receive limit seems up, which starts again with every
- * piece of the answer, also in the middle of a header line (run14/sweep149 q1440.drip.*.head; libcurl hands out whole lines only), and does
- * not run while the server still takes in the request. */
+ * piece of the answer, also in the middle of a header line, which libcurl keeps to itself (run14/p2 to p4_sweep149_win26100_*.tsv, q1440.drip.*.head:
+ * all 40 bytes; the rows with 12002 are Titania's own, p2_sweep149_titania-*.tsv), and does not run while the server still takes in the request. */
 uint64_t quiet_ms(xfer *x)
 {
     curl_socket_t s = CURL_SOCKET_BAD;
     tcp_info ti{};
     socklen_t n = sizeof ti;
     if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
-        n < offsetof(tcp_info, tcpi_notsent_bytes) + sizeof ti.tcpi_notsent_bytes) return ~0ull;
+        n < offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked) return ~0ull;
     if (ti.tcpi_bytes_acked == x->acked) return ti.tcpi_last_data_recv;   /* (last_ack_recv will not do: a server that takes nothing more still answers probes) */
     x->acked = ti.tcpi_bytes_acked;
-    return ti.tcpi_unacked || ti.tcpi_notsent_bytes ? 0 : std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
+    return std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
 }
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
