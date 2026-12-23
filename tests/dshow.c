@@ -1724,9 +1724,10 @@ static void test_render_mp4(void) { test_renderfile(L"dshow.mp4", TRUE, TRUE, 2.
 static void test_grabber_24(void) { test_grabber(&MEDIASUBTYPE_RGB24, 24); }
 static void test_grabber_32(void) { test_grabber(&MEDIASUBTYPE_RGB32, 32); }
 static void test_grabber_12(void) { test_grabber(&MEDIASUBTYPE_I420, 12); }
-/* playback in real time, 25 s in a row */
-static void (*const media_cases[])(void) = { test_files, test_render_mp4, test_grabber_24, test_grabber_32, test_grabber_12,
-                                             test_video_window, test_vmr9_windowless, test_oneshot_not_renderer };
+/* playback in real time, 25 s in all */
+static const struct part media_cases[] = { PART(test_files), PART(test_render_mp4), PART(test_grabber_24),
+                                           PART(test_grabber_32), PART(test_grabber_12), PART(test_video_window),
+                                           PART(test_vmr9_windowless), PART(test_oneshot_not_renderer) };
 
 /* ------------------------------------------------------------------ VMR-9 renderless with Direct3D 9 */
 typedef struct {
@@ -3273,7 +3274,8 @@ int main(int argc, char **argv)
         test_no_decoder();
         if (!fails) printf("DSHOW NODECODER OK\n");
     } else if (!strcmp(mode, "media")) {
-        if (parts(media_cases, 8, &fails) && !fails) printf("DSHOW MEDIA OK\n");
+        parts(media_cases, 8, &fails);
+        if (!fails) printf("DSHOW MEDIA OK\n");
     } else if (!strcmp(mode, "vmr9")) {
         test_video_window();
         test_vmr9_windowless();

@@ -1779,9 +1779,11 @@ int main(int argc, char **argv)
     }
     if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
     setvbuf(stdout, NULL, _IONBF, 0);
-    static void (*const side[])(void) = { test_attach, kill_on_exit, keep_on_exit, test_attach_loader_lock, test_hostile, test_low_attach,
-                                          test_breakin_fails, test_reply_later_suspended, test_freeze, test_wait_single_step };
-    if (!parts(side, 10, &fails)) return fails;
+    static const struct part side[] = { PART(test_attach), PART(kill_on_exit), PART(keep_on_exit),
+                                        PART(test_attach_loader_lock), PART(test_hostile), PART(test_low_attach),
+                                        PART(test_breakin_fails), PART(test_reply_later_suspended), PART(test_freeze),
+                                        PART(test_wait_single_step) };
+    if (!parts(side, 10, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
     test_not_debugged();
     test_dbgprint();
     test_hw_breakpoints();

@@ -1,35 +1,23 @@
-/* Cases that mostly wait (playback in real time, timeouts), side by side: parts() starts this program once more for each case,
- * with " part=N" after its command line, so that each has a process of its own as if it were run alone. In such a part it
- * runs the case and returns 0: main ends then. In the program itself it waits for all, adds a failure to *fails for each part
- * that did not end with 0 and returns 1. main calls it before the cases it runs itself. Cases must not share files or names. */
+/* Cases of a program that have entries of their own in run_tests.sh: "X.exe part=a,b" runs the cases a and b, "part=rest" what main
+ * does after parts(), and without " part=" (always the last argument) everything runs, one after the other. Each name in a
+ * PART list needs a run line (tests/par_runner_test.sh, script_cases). */
 #include <windows.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-static int parts(void (*const *cases)(void), int n, int *fails)
+struct part { const char *name; void (*run)(void); };
+#define PART(f) { #f, f }
+static int parts(const struct part *p, int n, int *fails)   /* 1: main goes on with the rest */
 {
-    const char *part = strstr(GetCommandLineA(), " part=");
-    if (part) { cases[atoi(part + 6)](); return 0; }
-    HANDLE h[32];
-    char exe[MAX_PATH], cmd[1024];
-    GetModuleFileNameA(NULL, exe, sizeof exe);
-    fflush(stdout);
-    for (int i = 0; i < n; i++) {
-        STARTUPINFOA si = { sizeof si };
-        PROCESS_INFORMATION pi;
-        snprintf(cmd, sizeof cmd, "%s part=%d", GetCommandLineA(), i);
-        h[i] = NULL;
-        if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { printf("FAIL part %d: not started, error %lu\n", i, GetLastError()); ++*fails; continue; }
-        CloseHandle(pi.hThread);
-        h[i] = pi.hProcess;
+    const char *want = strstr(GetCommandLineA(), " part=");
+    if (!want) { for (int i = 0; i < n; i++) p[i].run(); return 1; }
+    if (!strcmp(want += 6, "rest")) return 1;
+    while (*want) {
+        size_t len = strcspn(want, ",");
+        int i = 0;
+        while (i < n && (strlen(p[i].name) != len || strncmp(p[i].name, want, len))) i++;
+        if (i < n) p[i].run();
+        else { printf("FAIL: no part %.*s\n", (int)len, want); ++*fails; }
+        want += len + (want[len] == ',');
     }
-    for (int i = 0; i < n; i++) {
-        DWORD code = 1;
-        if (!h[i]) continue;
-        WaitForSingleObject(h[i], INFINITE);
-        GetExitCodeProcess(h[i], &code);
-        if (code) { printf("FAIL part %d: exit code %#lx\n", i, code); ++*fails; }
-        CloseHandle(h[i]);
-    }
-    return 1;
+    return 0;
 }

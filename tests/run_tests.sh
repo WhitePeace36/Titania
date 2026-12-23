@@ -12,7 +12,8 @@
 #                                    only their setup and skips (want/picked below; make check-affected computes it)
 #   TITANIA_TEST_MAYBE_NONE=1 ...    a filter that selects nothing is no failure (make check-affected: a change may have
 #                                    no test on this architecture)
-#   TITANIA_TEST_JOBS=N ...          N tests at a time (default 1: serial); docs/arch/testing.md "Parallel test runner"
+#   TITANIA_TEST_JOBS=N ...          N tests at a time (default 1: serial); docs/arch/testing.md "Parallel test runner". With 2 or
+#                                    more an entry over 5 s fails; with 1, and for entries that run inline, nothing is measured
 #   TITANIA_TEST_BUILD=build32 ...   the 32-bit runtime and tests
 #   sh tests/sandbox.sh -w "$PWD/build" [env VAR=VALUE...] sh tests/run_tests.sh
 #                                    in the sandbox it asks for; TITANIA_TEST_NO_SANDBOX=1: without one, only on a computer
@@ -414,7 +415,7 @@ if [ "$B" = build ]; then
     run "vcredist loads (LoadLibrary of mfc120.dll waits for the install; a full path that does not exist starts none)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" loads
     run "vcredist slow (LoadLibrary waits for an install that takes 3 s)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" slow
     run "vcredist limit (the install at a program's start goes on in the background after the limit)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" limit
-    run "vcredist locked (the limit while another install holds the prefix: no second install beside it)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" locked
+    run_serial "vcredist locked (the limit while another install holds the prefix: no second install beside it)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" locked
     run "vcredist ctrlc (Ctrl-C during the install ends the installer too)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" ctrlc
     run "vcredist failed (a failed install: ERROR_MOD_NOT_FOUND, the reason, no retry for a minute, then a new try)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" failed
     run "vcredist vc90 (msvcp90.dll and msvcr90.dll through a manifest, bound to the installed assembly)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" vc90
@@ -424,7 +425,9 @@ if [ "$B" = build ]; then
     run "vcredist wow (a prefix from before WOW64 redirection: 32-bit files are copied to SysWOW64 once)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" wow
     run "vcredist none (DLL names that only look like a runtime's start no install)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" none
     run "vcredist env1 (the environment a process started from Linux takes from the registry)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" env1
-    run "vcredist physx (NVIDIA's package: another signer is refused, msiexec, the registry's Path is read again)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" physx
+    if command -v wixl >/dev/null; then
+        run "vcredist physx (NVIDIA's package: another signer is refused, msiexec, the registry's Path is read again)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" physx
+    else skip "vcredist physx" "wixl (msitools) is not installed"; fi
     run "vcredist all (--install-redist all: what an entry needs goes first, no .NET runtimes, a refusal downloads nothing)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" all
     run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" skip="REDIST UI SKIP" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
@@ -601,7 +604,10 @@ else skip "trayicon" "dbus-run-session or python3-dbus/gi missing"; fi
 par_group ""
 run "eventlog (RegisterEventSource/ReportEvent/OpenEventLog/ReadEventLog/ClearEventLog: the prefix store, A/W, another process, threads)" "EVENTLOG OK" env TITANIA_STRICT=1 ../titania eventlog.exe
 run "etw (ETW providers, real sessions/controllers/consumers via advapi32+sechost, EventAccess, tdh.dll, ntdll Etw*)" "ETW OK" env TITANIA_STRICT=1 ../titania etw.exe
-run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/second chance, initial breakpoint, thread contexts, single step, hardware breakpoints, kill-on-exit, debug port queries, MiniDumpWriteDump of another process)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe
+run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/second chance, initial breakpoint, thread contexts, single step, hardware breakpoints, kill-on-exit, debug port queries, MiniDumpWriteDump of another process)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=rest
+run "debugapi attach (DebugActiveProcess, detach, kill-on-exit on and off, a reply later while suspended)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_attach,kill_on_exit,keep_on_exit,test_reply_later_suspended
+run "debugapi loader lock (attach to a process that holds its loader lock, that denies rights, whose breakin fails)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_attach_loader_lock,test_low_attach,test_breakin_fails
+run "debugapi hostile (a debuggee that works against its debugger; frozen threads; waits while single-stepping)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe part=test_hostile,test_freeze,test_wait_single_step
 # printing: only "Microsoft Print to PDF" (never the host's CUPS queues) and no portal (its save dialog: cancelled)
 run "printing (winspool printers/DEVMODE/forms/raw jobs, printer DCs to PDF, StartDoc/EndPage/AbortDoc/escapes, PrintDlg/PrintDlgEx/PageSetupDlg)" "PRINTING OK" env TITANIA_PRINT_CUPS=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania printing.exe
 run "wtsapi send (WTSSendMessageW/A: answers, IDASYNC, session 0 IDTIMEOUT, bad server/session/style/arguments)" "WTSAPI SEND OK" env TITANIA_MSGBOX=auto TITANIA_STRICT=1 ../titania wtsapi.exe send
@@ -835,7 +841,9 @@ par_group ""
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
-run_serial "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" sh -c 'TITANIA_WINENV_TMPDIR="${TMPDIR:-/tmp}" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania process.exe'   # TMPDIR is host-only: proclist_entry looks there
+run_serial "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs)" "PROCESS PART 1 OK" sh -c 'TITANIA_WINENV_TMPDIR="${TMPDIR:-/tmp}" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania process.exe part1'   # TMPDIR is host-only: proclist_entry looks there
+run_serial "process: Nt thread and job calls, thread memory and lifetime" "PROCESS PART 2 OK" sh -c 'TITANIA_WINENV_TMPDIR="${TMPDIR:-/tmp}" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania process.exe part2'
+run_serial "process: SuspendThread in locks, regions and libc, initial contexts" "PROCESS PART 3 OK" sh -c 'TITANIA_WINENV_TMPDIR="${TMPDIR:-/tmp}" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania process.exe part3'
 run "process: no TITANIA_* host setting and no host-only variable (HOME, PWD, LD_*, XDG_*, QT_*, VK_*, ...) in the environment block, the child's either (as Windows)" "PROCESS NOENV OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 HOME="${HOME:-/root}" TMPDIR=/tmp PWD=/tmp OLDPWD= SHLVL=2 SHELL=/bin/sh USER=tt LOGNAME=tt LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/nonexistent}" XDG_TT_TEST=1 DBUS_TT_TEST=1 WAYLAND_TT_TEST=1 QT_QPA_PLATFORM=wayland VK_TT_TEST=1 SSH_AUTH_SOCK=/nonexistent KDE_FULL_SESSION=true XCURSOR_SIZE=24 DISPLAY=:99 DXVK_TT_TEST=1 VKD3D_TT_TEST=2 PROTON_TT_TEST=3 SteamGameId=480 TERM=xterm LANG=C.UTF-8 HOMEDRIVE_TT=4 LD=5 XDG=6 __GL_TT_TEST=7 VKX_TT=8 MANGOHUD=0 SDL_VIDEODRIVER=wayland,x11 SDL_AUDIODRIVER=pipewire GDK_BACKEND=x11 SDL_GAMECONTROLLERCONFIG=tt SDL_AUDIO_DRIVER=pulseaudio,wasapi INVOCATION_ID=1 GTK_MODULES=x TITANIA_WINENV_HOME=C:/home TITANIA_WINENV_QT_SCALE_FACTOR=2 ../titania process.exe noenv
 run "process: unimplemented-import stubs are never writable and executable (review S2)" "PROCESS STUBPAGE OK" ../titania process.exe stubpage
 run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA_STRICT set, aborting" rc=134 env TITANIA_STRICT=1 ../titania process.exe stubpage
@@ -956,7 +964,11 @@ run "followups_589 (stack overflow on a program's stack and a fiber's, alertable
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run_serial "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
 run_serial "threads: another process's settings while its handle broker is busy (review 248 R-M1)" "PINFO BUSY OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400 ../titania threads.exe pinfo-busy
-run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
+run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe part=rest
+run "files suspended 1 (SuspendThread of a thread inside the lock check hangs no other transfer; the first 2.5 s of 5)" "FILES OK" ../titania files.exe part=suspended_io_1
+run "files suspended 2 (the same, the other 2.5 s)" "FILES OK" ../titania files.exe part=suspended_io_2
+run "files lock spinners (an unlock or a lock conversion lets no other process in between)" "FILES OK" ../titania files.exe part=test_lock_review_fixes
+run "files across processes (LockFile ranges, transfers on locked ranges and file ids seen by another process)" "FILES OK" ../titania files.exe part=lock_cross,lock_io,file_ids
 run "files ntpaths (NT paths and QueryDosDevice without a listing of all drives and disks; links and drives that come and go)" "FILES NTPATHS OK" env TITANIA_TEST_HOOKS=1 ../titania files.exe ntpaths
 run "files far-future and pre-1601 host file times (clamped to the FILETIME range, never negative)" "FILES FARTIME OK" sh -c 'd=$(mktemp -d /dev/shm/tt-fartime.XXXXXX 2>/dev/null || mktemp -d) || exit 1; touch "$d/far" "$d/edge" "$d/old"; touch -m -d @1000000000000 "$d/far" && touch -m -d @910692730085.999999999 "$d/edge" && touch -m -d @-20000000000 "$d/old"; if [ "$(stat -c %Y "$d/far" "$d/old" | tr "\n" " ")" != "1000000000000 -20000000000 " ]; then echo "file system without 64-bit times: FILES FARTIME OK (skipped)"; rm -rf "$d"; exit 0; fi; ../titania files.exe fartime "Z:$d"; R=$?; rm -rf "$d"; exit $R'
 run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" sh -c 'exec env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe'
@@ -1200,6 +1212,7 @@ run "parallel test runner pool (par_run.py: jobs side by side, isolation, waits 
 run "parallel test runner groups (order inside a group, shared prefixes, BRE markers, failure reports, the time limit ends the whole group)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh groups
 run "parallel test runner limit (an entry ends within 5 s: the list and the verdict, 3 jobs)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh limit
 run "parallel test runner limit1 (the same with 1 job; tests/long_entries.txt)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh limit1
+run "parallel test runner limit_early (an entry is looked at from its start)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh limit_early
 run "parallel test runner verdicts (exit code, FAIL lines, crash, timeout and SKIP give one verdict in run and in par_run.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh verdicts
 run "parallel test runner end (the summary, its list of skips and the exit code)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh end
 run "parallel test runner filter (TITANIA_TEST_ONLY selects what grep -E does)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh filter
@@ -1923,7 +1936,12 @@ if command -v ffmpeg >/dev/null && have_av; then
 else skip "xaudio2 xWMA" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ xwma
-run_serial "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
+run_serial "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=rest
+run_serial "sync stress (per-object lock stress, three rounds)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=stress
+run_serial "sync clock (timers and a clock that is set, WaitOnAddress order and time limits)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=test_timer_clock_set,test_wait_on_address_fifo_and_stress
+run_serial "sync waits (WaitForSingleObject, waitable timers, condition variables)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=test_wait_single,test_timers,test_condvars
+run "sync events (events and semaphores)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=test_events,test_semaphores
+run "sync names (a name ends with its last handle; timers far in the future)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3 part=test_name_ends_with_last_handle,test_timer_far_due
 # topic 265: TITANIA_DEBUG=1 logs the named objects a program opens (and creates that exist or fail): name escaped, access,
 # handle, error/status, caller; Titania's own calls (ntdll's through kernel32) and new objects are left out
 run "sync: TITANIA_DEBUG traces named object opens with the caller (topic 265)" "OBJTRACE DIAG OK" sh -c "env TITANIA_DEBUG=1 ../titania sync.exe objtrace 2>&1 | tr -d '\r' > objtrace.out; ok=1
@@ -2022,8 +2040,12 @@ if want dshow; then
 # playback decodes with FFmpeg (a runtime that has it, HAVE_AV): clips made by ffmpeg(1), top half red, bottom half blue
 if command -v ffmpeg >/dev/null && have_av; then
     dshow_clips
-    run "dshow playback (FFmpeg splitter: RenderFile to EC_COMPLETE, sample grabber colours, seeking, Stop/Run, video window as a child window, VMR-9 windowless)" "DSHOW MEDIA OK" \
-        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
+    run "dshow playback files (FFmpeg splitter: RenderFile to EC_COMPLETE, raw AVI and WAV files, odd sizes, stale pins)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_files,test_render_mp4
+    run "dshow playback RGB24 (sample grabber colours, seeking, Stop/Run, stop position, one-shot)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_grabber_24
+    run "dshow playback RGB32 (the same with RGB32)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_grabber_32
+    run "dshow playback I420 (the same with I420)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_grabber_12
+    run "dshow playback window (video window as a child window)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_video_window
+    run "dshow playback VMR-9 (VMR-9 windowless; a one-shot grabber that is no renderer)" "DSHOW MEDIA OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media part=test_vmr9_windowless,test_oneshot_not_renderer
     for st in audio video scaler; do
         run "dshow without the $st decoder (that stream ends at once, the graph completes; scaler: EC_ERRORABORT)" "DSHOW NODECODER OK" \
             env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_DSHOW_DECODER_FAIL=$st ../titania dshow.exe nodecoder
@@ -3893,10 +3915,12 @@ run "test_cert_store_save_1440 (Wave 1440: certificate stores on a full disk, wi
 run "test_cryptmsg_threads_1440 (Wave 1440: CryptMsgUpdate/GetParam/Control/Duplicate of one message from five threads, calls that wait for pfnStreamOutput, an exception out of it, CryptMsgUpdate and CryptMsgClose inside it)" "TEST_CRYPTMSG_THREADS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cryptmsg_threads_1440.exe
 run "test_distrust_unreadable_1440 (Wave 1440: a Disallowed or Root store that cannot be read is not an empty one: CertGetCertificateChain, schannel, WinHTTP, wldap32, webservices, WinVerifyTrust; a passing read error; CertControlStore(RESYNC) keeps what programs hold; lists that another process changes while they are read; tokens given and taken meanwhile)" "TEST_DISTRUST_UNREADABLE_1440 OK" sh -c 'd=$(mktemp -d); env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" ../titania test_distrust_unreadable_1440.exe; rc=$?; rm -rf "$d"; exit $rc'
 run "test_fix_services_1440 (Wave 1440: services: one name, two callers; failure actions with delays, reset period and command; triggers; waiting without wake-ups, killed services; stopped lock holders and services; display names, exit codes)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts config config2 race actions wait held-control held-db held-sched held-stuck
-run "test_fix_services_1440 sessions (no CPU time after start, stop, crash, delete, closed watch and session change; failures of the last session, of a session's first moments, actions and commands at its end, what they and tasks started runs on; a service that stops while it is looked at; explorer.exe's parent; a program that still loads)" "FIX SERVICES 1440 OK" sh -c '
-    bad=0 w=   # side by side, each with a prefix of its own: they mostly wait
-    for p in quiet "old early last" "look up"; do sh ../../tests/fix_services_1440.sh parts $p & w="$w $!"; done
-    for p in $w; do wait $p || bad=1; done; exit $bad'
+run "test_fix_services_1440 quiet (no CPU time after start, stop, crash, delete, closed watch and session change)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts quiet
+run "test_fix_services_1440 old (failures of the last session)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts old
+run "test_fix_services_1440 early (services and explorer caught at a session's first moments; explorer.exe's parent)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts early
+run "test_fix_services_1440 last (actions and commands at a session's end; what they and what tasks started runs on)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts last
+run "test_fix_services_1440 look (a service that stops while it is looked at)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts look
+run "test_fix_services_1440 up (a program that still loads keeps the session's hosts)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts up
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi

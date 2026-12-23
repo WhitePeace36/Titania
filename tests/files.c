@@ -1535,7 +1535,7 @@ static int susp_child(void)
     if (!LockFile(l, 0, 0, 1, 0)) return 2;
     HANDLE t[3];
     for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, susp_reader, NULL, 0, NULL);
-    DWORD until = GetTickCount() + 5000;
+    DWORD until = GetTickCount() + 2500;   /* (twice) */
     for (int i = 0; (LONG)(GetTickCount() - until) < 0; i++) {
         HANDLE x = t[i % 3];
         SuspendThread(x);
@@ -1585,6 +1585,9 @@ static void test_suspended_io(void)
     /* bug: SuspendThread of a thread inside the lock check (a lock held anywhere) hung every other transfer */
     RCHECK(start_child("susp-io", &pi) && finish_child(&pi, 30000) == 0);
 }
+/* 5 s of it, in two entries */
+static void suspended_io_1(void) { test_suspended_io(); }
+static void suspended_io_2(void) { test_suspended_io(); }
 static void test_lock_review_fixes(void)
 {
     PROCESS_INFORMATION pi;
@@ -3442,8 +3445,9 @@ int main(int argc, char **argv) {
         printf(r ? "FILES TEMPNAME FAIL\n" : "FILES TEMPNAME OK\n");
         return r;
     }
-    static void (*const side[])(void) = { test_suspended_io, test_lock_review_fixes, lock_cross, lock_io, file_ids };
-    if (!parts(side, 5, &rfails)) return rfails;
+    static const struct part side[] = { PART(suspended_io_1), PART(suspended_io_2), PART(test_lock_review_fixes), PART(lock_cross),
+                                        PART(lock_io), PART(file_ids) };
+    if (!parts(side, 6, &rfails)) { if (!rfails) printf("FILES OK\n"); return rfails; }
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

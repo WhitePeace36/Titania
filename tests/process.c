@@ -4,7 +4,6 @@
 #include <wchar.h>
 #include <windows.h>
 #include <malloc.h>
-#include "parts.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -5295,7 +5294,6 @@ static void test_bad_reserved2(void)
     }
 }
 
-static void test_exits(void) { test_exit_locks(); test_exit_flush_suspended_holder(); }
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"ctime")) return ctime_child(wcstoul(argv[2], NULL, 10));
@@ -5376,14 +5374,14 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS DUPNULL FAIL\n" : "PROCESS DUPNULL OK\n");
         return fails;
     }
-    static void (*const side[])(void) = { test_child_thread, test_thread_memory, test_thread_lifetime, test_suspend_in_locks, test_suspend_edges,
-                                          test_pe_frame_context, test_exits, test_robust_shared };
-    if (!parts(side, 8, &fails)) return fails;
+    /* everything, or one of three parts: together they are as long as RUN_TIMEOUT of tests/run_tests.sh on a loaded machine */
+    const int part = argc > 1 && !wcsncmp(argv[1], L"part", 4) ? _wtoi(argv[1] + 4) : 0;
+    PROCESS_INFORMATION pi; DWORD code = 0;
+    if (part > 1) goto threads;
     test_ntqip_other();
     test_dup_null_target();
     test_dup_access();
     test_remote_vm();
-    PROCESS_INFORMATION pi; DWORD code = 0;
 
     /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */
     {
@@ -5496,6 +5494,8 @@ int wmain(int argc, wchar_t **argv)
         CHECK(DeleteFileW(L"spawn_touched"));
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
+
+    test_child_thread();
 
     /* TerminateProcess sets the exit code; OpenProcess on the child waits too */
     {
@@ -5774,16 +5774,31 @@ int wmain(int argc, wchar_t **argv)
         SetLastError(0xdeadbeef); CHECK(!GetThreadTimes((HANDLE)(UINT_PTR)0x1234, &c, &e, &k, &u) && GetLastError() == ERROR_INVALID_HANDLE);
     }
 
+threads:
+    if (part == 1) goto rest;
+    if (part == 3) goto suspension;
     test_nt_threads();
     test_terminate_starting_thread();
     test_terminate_thread_creator();
+    test_thread_memory();
+    test_thread_lifetime();
+    if (part == 2) goto done;
+suspension:
+    test_suspend_in_locks();
+    test_suspend_edges();
     test_regions();
+    test_pe_frame_context();
     test_suspend_in_libc();
     test_suspend_return_rules();
     test_initial_context();
     test_deferred_termination();
     test_suspend_in_dlopen();
     test_open_ended_thread();
+    if (part == 3) goto done;
+rest:
+    test_exit_locks();
+    test_exit_flush_suspended_holder();
+    test_robust_shared();
     test_jobs();
     test_time_timer_probes();
     test_query_full_image_name();
@@ -5795,6 +5810,8 @@ int wmain(int argc, wchar_t **argv)
     test_create_times();
     test_bad_reserved2();
 
-    if (!fails) printf("PROCESS OK\n");
+done:
+    if (!fails && part) printf("PROCESS PART %d OK\n", part);
+    else if (!fails) printf("PROCESS OK\n");
     return fails;
 }
