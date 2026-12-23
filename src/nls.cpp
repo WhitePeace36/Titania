@@ -16,6 +16,8 @@
  * code page comes from the system locale (codepage.cpp's tt_codepage_init).
  */
 #include "nls.h"
+#include "util/cache_file.h"
+#include "util/fnv1a.h"
 #include "util/tls_pointer.h"
 #include <initializer_list>
 #include <unordered_map>
@@ -1054,9 +1056,35 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
     if (non_ling_turkic) r += u"&i<<<I<<\u0131<<\u0130";
     /* Win11 Romansh (rm-CH) sorts È/è after F. */
     if (romansh) r += u"&F<\u00E8<<<\u00C8";
-    UParseError pe; UErrorCode e = U_ZERO_ERROR;
+    /* Compiling the rules takes 50 million instructions: ICU's compiled form is kept for the next process. The rules themselves
+     * and the ICU that compiled them are the file's name (the two architectures may have different ones); a damaged file is
+     * none (tt_cache_read). */
+    struct { UVersionInfo icu, uca; } v;
+    u_getVersion(v.icu); ucol_getUCAVersion(base, v.uca);
+    const uint32_t version = tt_crc32(&v, sizeof v);
+    char name[40]; snprintf(name, sizeof name, "sort-%08x-%016llx", version, (unsigned long long)tt_fnv1a_64(r.data(), r.size() * sizeof r[0]));
+    UErrorCode e = U_ZERO_ERROR;
+    std::vector<uint8_t> file;
+    if (tt_cache_read(name, version, file)) {
+        static UCollator *const root = [] { UErrorCode re = U_ZERO_ERROR; return ucol_open("", &re); }();
+        const size_t size = file.size() - sizeof(tt_cache_head);
+        if (uint8_t *bin = root ? (uint8_t *)malloc(size) : nullptr) {   /* the collator goes on reading it: never freed, as the collator */
+            memcpy(bin, file.data() + sizeof(tt_cache_head), size);
+            UCollator *c = ucol_openBinary(bin, (int32_t)size, root, &e);
+            if (U_SUCCESS(e)) return c;
+            free(bin);
+            e = U_ZERO_ERROR;
+        }
+    }
+    UParseError pe;
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
+    const int32_t size = ucol_cloneBinary(c, nullptr, 0, &e);
+    if (size > 0) {
+        std::string bin((size_t)size, 0);
+        e = U_ZERO_ERROR;
+        if (ucol_cloneBinary(c, (uint8_t *)bin.data(), size, &e) == size && U_SUCCESS(e)) tt_cache_write(name, version, bin);
+    }
     return c;
 }
 inline bool is_french(const tt_nls_locale *l)
@@ -2388,19 +2416,29 @@ static WINAPI BOOL tt_IsNLSDefinedString(DWORD func, DWORD flags, void *ver, con
     return TRUE;
 }
 
-/* the locales ICU has, specific ones first */
-static void each_locale(bool neutrals, bool specifics, bool (*fn)(const tt_nls_locale *, void *), void *ctx)
+/* the locales ICU has, in the order of its names; the list is made once (19 million instructions) */
+struct listed_locale { const tt_nls_locale *l; bool region; };
+static std::atomic<std::vector<listed_locale> *> locale_list;
+static const std::vector<listed_locale> &listed_locales()
 {
+    if (auto *v = locale_list.load(std::memory_order_acquire)) return *v;
+    auto *v = new std::vector<listed_locale>();
     for (const std::string &id : available()) {
         if (id.find('@') != std::string::npos) continue;
         char region[16]; UErrorCode e = U_ZERO_ERROR;
         uloc_getCountry(id.c_str(), region, sizeof region, &e);
-        if (region[0] ? !specifics : !neutrals) continue;
         WCHAR n[86];
         if (!windows_name(id.c_str(), n, 86)) continue;
-        const tt_nls_locale *l = tt_nls_from_name(n);
-        if (l && !fn(l, ctx)) return;
+        if (const tt_nls_locale *l = tt_nls_from_name(n)) v->push_back({ l, region[0] != 0 });
     }
+    std::vector<listed_locale> *was = nullptr;
+    if (!locale_list.compare_exchange_strong(was, v)) { delete v; return *was; }
+    return *v;
+}
+static void each_locale(bool neutrals, bool specifics, bool (*fn)(const tt_nls_locale *, void *), void *ctx)
+{
+    for (const listed_locale &e : listed_locales())
+        if ((e.region ? specifics : neutrals) && !fn(e.l, ctx)) return;
 }
 typedef BOOL (WINAPI *LOCALE_ENUMPROCW_)(WCHAR *);
 typedef BOOL (WINAPI *LOCALE_ENUMPROCA_)(char *);
