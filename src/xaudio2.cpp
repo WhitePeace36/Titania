@@ -327,7 +327,7 @@ void Engine::destroy(Voice *v, bool force)
         if (pending[i].v != v && pending[i].d != v) { if (k != i) pending[k] = std::move(pending[i]); k++; }
     pending.resize(k);
     for (CommitScope *c = committing; c; c = c->prev)
-        for (Pending &p : *c->due) if (p.v == v || p.d == v) p.dropped = true;
+        for (Pending &p : c->due) if (p.v == v || p.d == v) p.dropped = true;
     if (v->kind == MASTER) master = nullptr;
     if (in_pass) {
         v->dead = true;

@@ -3,6 +3,7 @@
 
 #include "wasapi_com.h"
 #include "mmcss.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <deque>
 #include <math.h>
@@ -464,6 +465,7 @@ struct SendSnap {
 struct EngineLock {
     pthread_mutex_t m;
     int depth = 0;
+    tt::CallEntry *entry = nullptr;   /* of the hold that took it */
     void acquire()
     {
         tt_nosuspend_enter();
@@ -481,12 +483,27 @@ struct EngineLock {
 };
 class EngineHold {
     struct Hold { EngineLock &l; ~Hold() { l.release(); } } hold_;
-    tt_unwind_entry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
+    tt::CallEntry on_unwind_;   /* gone before the release: a thread that was ended stops in there and runs what is listed */
 public:
     __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
-        : hold_{ (l.acquire(), l) }, on_unwind_(&l, [](void *p) { auto *e = static_cast<EngineLock *>(p); e->depth--; tt_mutex_unlock_unwind(&e->m); }) {}
+        : hold_{ (l.acquire(), l) }, on_unwind_([](void *p) { if (auto *e = static_cast<EngineLock *>(p)) { e->depth--; tt_mutex_unlock_unwind(&e->m); } })
+    {
+        on_unwind_.held(&l);
+        if (l.depth == 1) l.entry = &on_unwind_;
+    }
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
+};
+/* the lock, held once, given back for a call of the program or a wait. The hold's entry holds nothing meanwhile: a call that
+ * does not come back (a jump, an exception, an ended thread) gave the lock back a second time, and the depth stayed wrong */
+class EngineFree {
+    EngineLock &l_;
+    tt::CallEntry *entry_;
+public:
+    explicit EngineFree(EngineLock &l) : l_(l), entry_(l.entry) { entry_->held(nullptr); l_.release(); }
+    ~EngineFree() { l_.acquire(); l_.entry = entry_; entry_->held(&l_); }
+    EngineFree(const EngineFree &) = delete;
+    EngineFree &operator=(const EngineFree &) = delete;
 };
 class Engine {
 public:
@@ -496,14 +513,12 @@ public:
     std::vector<IXAudio2EngineCallback *> cbs;
     std::vector<Pending> pending;   /* operation sets */
     /* CommitChanges running (innermost first): the operations it runs, so a voice destroyed meanwhile
-     * drops its own */
-    struct CommitScope { std::vector<Pending> *due; CommitScope *prev; } *committing = nullptr;
+     * drops its own. On the heap: an effect's SetParameters may leave the call by a jump. spare_commit: one to use again */
+    struct CommitScope { Engine *e; std::vector<Pending> due; CommitScope *prev; } *committing = nullptr, *spare_commit = nullptr;
     /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
      * (reused buffers: no allocation per pass once they have grown) */
     std::vector<Voice *> order, subs, doomed;
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
-    std::vector<Pending> commit_due;   /* reused by non-recursive CommitChanges */
-    bool commit_due_busy = false;
     std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
     std::vector<float> snap_mat;       /* reused flattened send matrices */
     bool running = true, quit = false, in_pass = false;
@@ -570,6 +585,8 @@ public:
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
         close_h(wake);
+        delete spare_commit;
+        for (CommitScope *c = committing; c; c = c->prev) c->e = nullptr;
         pthread_cond_destroy(&busy_cv);
         pthread_mutex_destroy(&busy_mx);
         pthread_mutex_destroy(&lock.m);
@@ -629,26 +646,35 @@ public:
     {
         EngineHold l(lock);
         if (pending.empty()) return S_OK;
-        std::vector<Pending> local_due;
-        bool use_shared = !commit_due_busy;
-        if (use_shared) commit_due_busy = true;
-        std::vector<Pending> &due = use_shared ? commit_due : local_due;
-        due.clear();
+        CommitScope *scope = spare_commit ? spare_commit : new CommitScope;
+        spare_commit = nullptr;
+        std::vector<Pending> &due = scope->due;
         size_t keep = 0;
         for (size_t i = 0; i < pending.size(); i++) {
             if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || pending[i].opset == opset) due.push_back(std::move(pending[i]));
             else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
         }
         pending.resize(keep);
-        if (due.empty()) { if (use_shared) commit_due_busy = false; return S_OK; }
-        CommitScope scope = { &due, committing };   /* an effect's SetParameters may call back in */
-        committing = &scope;
-        for (Pending &p : due) if (!p.dropped) run_pending(p);
-        for (CommitScope **pp = &committing; *pp; pp = &(*pp)->prev)
-            if (*pp == &scope) { *pp = scope.prev; break; }
-        due.clear();
-        if (use_shared) commit_due_busy = false;
+        scope->e = this;
+        scope->prev = committing;   /* an effect's SetParameters may call back in */
+        committing = scope;
+        {
+            tt_unwind_entry on_unwind(scope, commit_end);
+            for (Pending &p : due) if (!p.dropped) run_pending(p);
+        }
+        commit_end(scope);
         return S_OK;
+    }
+    static void commit_end(void *p)
+    {
+        CommitScope *scope = (CommitScope *)p;
+        Engine *e = scope->e;
+        if (!e) { delete scope; return; }   /* (left by a jump that nobody reported in time: the engine is gone) */
+        EngineHold l(e->lock);
+        for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
+            if (*pp == scope) { *pp = scope->prev; break; }
+        scope->due.clear();
+        if (e->spare_commit) delete scope; else e->spare_commit = scope;
     }
 
     Voice *find(IXAudio2Voice *i)
@@ -675,9 +701,8 @@ public:
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
-        lock.release();
+        EngineFree out(lock);
         f();
-        lock.acquire();
     }
     void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
     void clear_busy(const void **slot)
@@ -717,12 +742,12 @@ public:
             return;
         }
         busy_waiters++;
-        while (busy()) {
+        tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
+        while (busy()) {   /* the engine may have started another one meanwhile */
+            EngineFree out(lock);
             pthread_mutex_lock(&busy_mx);
-            lock.release();
             while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
             pthread_mutex_unlock(&busy_mx);
-            lock.acquire();   /* the engine may have started another one meanwhile */
         }
         busy_waiters--;
     }
