@@ -139,17 +139,38 @@ static void test_screen_buffer(void)
     CHECK(ReadConsoleOutputW(b, out, at(3, 2), at(0, 0), &r) && out[4].Char.UnicodeChar == 't' && out[4].Attributes == 0x14);
     SMALL_RECT edge = { (short)(W - 2), 14, (short)(W + 2), 14 };
     CHECK(WriteConsoleOutputW(b, rect, at(3, 2), at(0, 0), &edge) && edge.Right == W - 1 && cells_are(b, W - 2, 14, L"pq"));
-    SetLastError(0);
-    void *veh = AddVectoredExceptionHandler(1, on_av);   /* (an exception is a failure here, not the end of the program) */
-    if (!setjmp(av_jmp)) CHECK(!WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r) && GetLastError() == ERROR_INVALID_ACCESS);
-    else CHECK(!"WriteConsoleOutputW(NULL, 3x2) raised an access violation");
-    RemoveVectoredExceptionHandler(veh);
-    /* no cells, 1x1 and 0x0: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 284, 285, 288, 289, 292, 293
-     * (console.{WriteConsoleOutputW,WriteConsoleOutputA,ReadConsoleOutputW}.null: C0000005, .null.count_0) */
+    /* sweep125_win26100_{x64,x86}.tsv 7 (Windows Server 2025 10.0.26100.34034, conbuf.WriteConsoleOutputW.null.3x2) */
+    CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r));
+    /* the same file, 7-42: a null, unreadable or (for a read) read-only buffer raises for every size, the region stays */
     SMALL_RECT cell = { 0, 0, 0, 0 };
-    CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(1, 1), at(0, 0), &cell));
-    CHECK_RAISES(WriteConsoleOutputA(b, NULL, at(1, 1), at(0, 0), &cell));
-    CHECK_RAISES(ReadConsoleOutputW(b, NULL, at(1, 1), at(0, 0), &cell));
+    void *none = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS), *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    CHECK(none && ro);
+    static const COORD sizes[] = { { 3, 2 }, { 2, 2 }, { 1, 1 } };
+    for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) {
+        CHAR_INFO *buf = k == 0 ? NULL : k == 1 ? none : ro;
+        SMALL_RECT to = { 0, 0, (short)(sizes[i].X - 1), (short)(sizes[i].Y - 1) }, was = to;
+        CHECK_RAISES(ReadConsoleOutputW(b, buf, sizes[i], at(0, 0), &to));
+        CHECK_RAISES(ReadConsoleOutputA(b, buf, sizes[i], at(0, 0), &to));
+        if (k < 2) {
+            CHECK_RAISES(WriteConsoleOutputW(b, buf, sizes[i], at(0, 0), &to));
+            CHECK_RAISES(WriteConsoleOutputA(b, buf, sizes[i], at(0, 0), &to));
+        } else {
+            CHECK(WriteConsoleOutputW(b, buf, sizes[i], at(0, 0), &to));
+            CHECK(WriteConsoleOutputA(b, buf, sizes[i], at(0, 0), &to));
+        }
+        CHECK(!memcmp(&to, &was, sizeof to));
+    }
+    /* 43-69: the character and attribute reads fail instead; nothing asked for is fine */
+    for (int k = 0; k < 3; k++) for (int f = 0; f < 3; f++) for (DWORD len = 0; len <= 4; len += len ? 3 : 1) {
+        void *buf = k == 0 ? NULL : k == 1 ? none : ro;
+        n = 0x5555; SetLastError(0xDEAD);
+        BOOL ok = f == 0 ? ReadConsoleOutputCharacterW(b, buf, len, at(0, 0), &n) : f == 1 ? ReadConsoleOutputCharacterA(b, buf, len, at(0, 0), &n)
+                : ReadConsoleOutputAttribute(b, buf, len, at(0, 0), &n);
+        DWORD e = GetLastError();
+        if (ok != !len || e != (len ? ERROR_NOACCESS : 0xDEAD) || n) { printf("FAIL line %d: read %d, buffer %d, %lu cells = %d, error %lu, count %lu\n", __LINE__, f, k, len, ok, e, n); fails++; }
+    }
+    VirtualFree(none, 0, MEM_RELEASE); VirtualFree(ro, 0, MEM_RELEASE);
+    /* 0x0 cells: sweep118_win26100_{x64,x86}.tsv 285, 289, 293 (console.*.null.count_0) */
     SetLastError(0);
     CHECK(!WriteConsoleOutputW(b, NULL, at(0, 0), at(0, 0), &cell) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);

@@ -10,9 +10,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <setjmp.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (gle=%lu)\n", __LINE__, #c, (unsigned long)GetLastError()); fails++; } } while (0)
+
+/* the call raises an access violation */
+static jmp_buf av_jmp;
+static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) longjmp(av_jmp, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define CHECK_RAISES(call) do { \
+    void *veh = AddVectoredExceptionHandler(1, on_av); \
+    if (!setjmp(av_jmp)) { BOOL ok = (call); printf("FAIL line %d: %s = %d (error %lu), no exception\n", __LINE__, #call, ok, GetLastError()); fails++; } \
+    RemoveVectoredExceptionHandler(veh); } while (0)
 
 static void *alloc_noaccess_page(void)
 {
@@ -223,10 +236,9 @@ static void test_console_output(void *bad)
 
     SMALL_RECT rect = {0, 0, 1, 1};
     COORD sz2 = {2, 2};
-    SetLastError(0);
-    CHECK(!WriteConsoleOutputW(b, (const CHAR_INFO *)bad, sz2, zero, &rect) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!ReadConsoleOutputW(b, (CHAR_INFO *)bad, sz2, zero, &rect) && GetLastError() == ERROR_NOACCESS);
+    /* Windows Server 2025 10.0.26100.34034, sweep125_win26100_{x64,x86}.tsv 11, 29 (conbuf.{Write,Read}ConsoleOutputW.noaccess.2x2) */
+    CHECK_RAISES(WriteConsoleOutputW(b, (const CHAR_INFO *)bad, sz2, zero, &rect));
+    CHECK_RAISES(ReadConsoleOutputW(b, (CHAR_INFO *)bad, sz2, zero, &rect));
     CHAR_INFO fillc;
     fillc.Char.UnicodeChar = L' ';
     fillc.Attributes = 7;

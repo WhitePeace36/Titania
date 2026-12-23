@@ -1449,7 +1449,7 @@ static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COOR
     if (!check_count(done)) return FALSE;
     if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    if (n && !out) { tt_set_last_error(12); return FALSE; }
+    if (n && !out) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (sweep125 43-62) */
     WORD *host = nullptr;
     DWORD got = 0;
     {
@@ -1520,19 +1520,12 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         return TRUE;   /* nothing to transfer */
     }
     size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
-    /* no cells: an access violation, recorded with 1x1 cells only (sweep118 284, 288, 292). Unreadable cells raise there
-     * too (286, 290, 294); the 998 below for them stays until larger sizes are measured. */
-    if (!ci) { tt_raise_av(!write); return FALSE; }
-    if (rw == (size_t)size.X) {
-        CHAR_INFO_ *base = ci + (size_t)at.Y * size.X + at.X;
-        bool ok = write ? tt_mem_readable(base, rw * rh * sizeof(CHAR_INFO_)) : tt_mem_writable(base, rw * rh * sizeof(CHAR_INFO_));
-        if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    } else {
-        for (size_t dy = 0; dy < rh; dy++) {
-            CHAR_INFO_ *row = ci + (size_t)(at.Y + dy) * size.X + at.X;
-            bool ok = write ? tt_mem_readable(row, rw * sizeof(CHAR_INFO_)) : tt_mem_writable(row, rw * sizeof(CHAR_INFO_));
-            if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        }
+    /* kernelbase copies the cells itself: a null, unreadable or read-only buffer raises (10.0.26100, sweep125 7-42) */
+    bool whole = rw == (size_t)size.X;   /* the rows follow each other: one probe */
+    for (size_t dy = 0; dy < (whole ? 1 : rh); dy++) {
+        CHAR_INFO_ *row = ci ? ci + (size_t)(at.Y + dy) * size.X + at.X : nullptr;
+        size_t bytes = (whole ? rw * rh : rw) * sizeof(CHAR_INFO_);
+        if (!row || !(write ? tt_mem_readable(row, bytes) : tt_mem_writable(row, bytes))) { tt_raise_av(!write, row); return FALSE; }
     }
     CHAR_INFO_ *host = (CHAR_INFO_ *)malloc(rw * rh * sizeof(CHAR_INFO_));
     if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
