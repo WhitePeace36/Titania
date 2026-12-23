@@ -371,6 +371,19 @@ static void release(void)
     on_call = NULL;
     CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK);
     for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+    /* a bad pointer half way: PutElement keeps the old object, CopyData keeps no reference, onto itself it changes nothing */
+    IUnknown *wrong = (IUnknown *)(ULONG_PTR)0x12340, **raw;
+    op(9, 1); if (!arr || !(to = SafeArrayCreateVector(VT_UNKNOWN, 0, 4))) return;
+    CHECK(SafeArrayPutElement(arr, &ix, wrong) == E_INVALIDARG && ((IUnknown **)arr->pvData)[1] == (IUnknown *)&ob[1] && ob[1].refs == 2);
+    raw = to->pvData; raw[0] = (IUnknown *)&ob[3]; raw[1] = (IUnknown *)&ob[2]; raw[2] = wrong; ob[2].refs++; ob[3].refs++;
+    for (int n = 0; n < 2; n++) {
+        CHECK(SafeArrayCopyData(to, n ? to : arr) == E_INVALIDARG);
+        for (int i = 0; i < 4; i++) CHECK(!((IUnknown **)arr->pvData)[i] && ob[i].refs == (i < 2 ? 1 : 2));
+        CHECK(raw[0] == (IUnknown *)&ob[3] && raw[1] == (IUnknown *)&ob[2] && raw[2] == wrong);
+    }
+    raw[2] = NULL;
+    CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
     /* the calls without a lock, and what the program can call for the array in them: each object is released once, the array is
      * freed once (an inner Destroy or DestroyDescriptor: not recorded, inferred from the inner DestroyData) */
     static const int without[] = { 5, 6, 8, 11, 14, 16, -1 };   /* -1: Destroy */

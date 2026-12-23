@@ -1636,6 +1636,7 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
         IUnknown *u = (IUnknown *)val, *old;
         SaHold hold(psa, true);
         if (hold.full) return E_UNEXPECTED_;
+        if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;   /* before the old one goes */
         /* Win11 26100: the old one's Release while the cell still has it, then the new one goes in, then its AddRef */
         if ((old = *(IUnknown **)cell)) variant_unk_release_ms(old);
         *(IUnknown **)cell = u;
@@ -1739,7 +1740,11 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             IUnknown *u = ((IUnknown **)src.pv)[i], **d = (IUnknown **)dst.pv + i, *old = swap ? *d : nullptr;
             if (u) {
                 HRESULT ahr = variant_unk_addref_ms(u);
-                if (ahr < 0) return ahr;   /* each cell owns what is in it */
+                if (ahr < 0) {   /* keep no reference */
+                    if (!swap) while (i) { d = (IUnknown **)dst.pv + --i; if ((old = *d)) { *d = nullptr; variant_unk_release_ms(old); } }
+                    else if (src.pv != dst.pv) sa_clear_cells(dst, nullptr, true);
+                    return ahr;
+                }
             }
             *d = u;
             if (old) variant_unk_release_ms(old);   /* one by one, after the new one's AddRef (Win11 26100) */
