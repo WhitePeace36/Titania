@@ -161,8 +161,8 @@ typedef struct { ULONG_PTR dwData; DWORD cbData; void *lpData; } COPYDATASTRUCT_
 typedef struct { RECT rgrc[3]; void *lppos_; } NCCALCSIZE_PARAMS_;   /* lppos: a WINDOWPOS * */
 typedef void (WINAPI *SENDASYNCPROC_)(HWND, UINT, ULONG_PTR, LRESULT);
 /* done: 0 pending, 1 handled (result valid), 2 abandoned by a SENT_WAIT sender that stopped waiting
- * (timeout, the receiver ended): whoever moves it on second frees it; 4 dropped unhandled by the receiving
- * thread's end (its queue went): the waiter frees it. A SENT_WAIT without a sender
+ * (timeout, the receiver ended): whoever moves it on second frees it; 4 dropped unhandled at the end of the
+ * window or the receiving thread (sent_drop): the waiter frees it. A SENT_WAIT without a sender
  * comes from another process (tt_user_xm_serve's native thread waits on `done` itself). run: an
  * operation to run on the window's thread instead of its procedure (another process's SetParent,
  * SetWindowPos, ...). Marshaled data of another process lives in the same allocation. */
@@ -528,6 +528,8 @@ void attach_thread_exit(DWORD tid);
 void send_size_move(tt_window *w);
 void send_create_size(tt_window *w, bool shown);
 bool sent_abandon(tt_sent *s);
+void sent_drop_waiting(struct tt_msgq *q, HWND h);
+void sent_frames_ended(tt_thread *t);
 void sent_free_unwaited(tt_sent *s);
 void set_active(tt_window *w);
 bool set_active_cas(tt_window *w, HWND expected);
@@ -675,7 +677,7 @@ bool xc_notify(tt_thread *t, HWND h, UINT op, WPARAM w, LPARAM l, uint64_t a0 = 
 void destroy_on_thread(tt_thread *t, HWND h, bool quiet = false);   /* t destroys its window when it next handles sent messages; quiet: the window gets none */
 void xchildren_of(HWND parent, std::vector<HWND> &out);
 void *xl_str(const void *s, bool to_uni);
-void xm_answer(tt_sent *s);
+void xm_answer(tt_sent *s, DWORD status = 0);   /* status: not the result but this error */
 bool xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags = 0, UINT timeout = XM_NO_TIMEOUT);
 BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, SENDASYNCPROC_ cb, ULONG_PTR data);
 bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);

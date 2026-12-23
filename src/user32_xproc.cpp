@@ -653,13 +653,14 @@ static LRESULT lbtext_run(tt_sent *s)
  * connection's thread, which sends it */
 enum { XC_SCROLL_SET = 100, XC_SCROLL_SHOW = 101, XC_SCROLL_ENABLE = 102, XC_PRINTWINDOW = 103 };
 static LRESULT xc_run(tt_sent *s);
-void tt_user32::xm_answer(tt_sent *s)
+void tt_user32::xm_answer(tt_sent *s, DWORD status)
 {
     tt_xm_hdr r = {};
     r.op = s->run == xc_run ? XM_CALL : XM_SEND; r.hwnd = (uint32_t)(uintptr_t)s->hwnd; r.msg = s->msg;
-    r.result = (uint64_t)(int64_t)s->result;
+    r.result = (uint64_t)(int64_t)s->result; r.status = status;
     std::vector<uint8_t> out;
-    if (s->run != xc_run) xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags);
+    if (status) { }
+    else if (s->run != xc_run) xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags);
     else if (s->msg == XC_PRINTWINDOW && s->xbuf && s->arg[0]) put(out, s->xbuf, (size_t)s->arg[0]);
     free(s->xbuf); s->xbuf = NULL;
     if (tt_xm_send(s->xsock - 1, &r, out.data(), out.size(), true) >= 0) return;   /* sent, or a sender that is gone: nothing to tell */
@@ -668,26 +669,44 @@ void tt_user32::xm_answer(tt_sent *s)
     memcpy(p, &r, sizeof r); if (!out.empty()) memcpy(p + sizeof r, out.data(), out.size());
     s->xpend = p; s->xpend_n = sizeof r + out.size();
 }
-/* queue s to w's thread and wait for it (a native thread: futex on done); false: the window or its
+/* queue s to w's thread and wait for it (a native thread); false: the window or its
  * thread went away, or the sender closed the connection (gave up): s is abandoned (or freed) then */
-static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
+static bool xm_run_wait(tt_window *w, tt_sent *s, int sock, uint32_t timeout)
 {
     s->kind = SENT_WAIT; s->sender = NULL; s->xsock = sock + 1;
-    __atomic_store_n(&s->xrefs, 2u, __ATOMIC_RELEASE);   /* 1 for xm_run_wait/tt_user_xm_serve, 1 for process_sent/free_queue */
-    if (!queue_sent(w->thread, s)) { free(s); return false; }
+    __atomic_store_n(&s->xrefs, 2u, __ATOMIC_RELEASE);   /* 1 for xm_run_wait/tt_user_xm_serve, 1 for the receiving thread (process_sent, sent_drop) */
+    tt_thread *const receiver = w->thread;
+    if (!queue_sent(receiver, s)) { free(s); return false; }
+    /* The receiving thread sends the reply itself, also when the window or the thread goes (sent_drop); this thread has to hear of that
+     * and of a sender that hangs up (it gave up or was killed). No single wait sees both, so: until the sender's time is up, at most a
+     * second, for the answer; after that on the socket, where the sender's next request or its end arrives (bug: a look every
+     * 20 ms). The slow look once a second there is for a message that took longer and has no next one: its memory is
+     * freed, and a reply that found the socket full is sent. */
+    bool on_socket = false;
     for (;;) {
         int d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE);
         if (d == 1) return true;
-        if (d == 4) { sent_xunref(s); return false; }   /* dropped with the thread's queue */
-        struct timespec ts = { 0, 20000000 };
-        tt_futex_wait((uint32_t *)&s->done, (uint32_t)d, &ts);
-        if ((d = __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) == 1) return true;
-        if (d == 3 || d == 4) continue;   /* being answered; dropped */
-        pollfd p = { sock, POLLRDHUP, 0 };
-        /* a window its own handler destroys still answers (M5) */
-        bool gone = (w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished
-                    || (poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)));
-        if (gone && sent_abandon(s)) { sent_xunref(s); return false; }
+        if (d == 3) { tt_futex_wait((uint32_t *)&s->done, 3, NULL); continue; }   /* being answered */
+        /* they may have gone before the message was queued. A window its own handler destroys still answers (M5) */
+        bool gone = (tt_window_get(s->hwnd) != w && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || __atomic_load_n(&receiver->finished, __ATOMIC_ACQUIRE);
+        if (!gone && !on_socket) {
+            uint32_t ms = std::min(timeout, 1000u);
+            struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+            tt_futex_wait((uint32_t *)&s->done, 0, &ts);
+            on_socket = true;
+            continue;
+        }
+        if (!gone) {
+            pollfd p = { sock, POLLIN | POLLRDHUP, 0 };
+            if (tt_poll_eintr(&p, 1, 1000) <= 0) continue;
+            gone = (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+            if (!gone) {   /* the next request: this one is answered; or a peer that does not wait for its answer */
+                struct timespec ts = { 1, 0 };
+                tt_futex_wait((uint32_t *)&s->done, 0, &ts);
+                continue;
+            }
+        }
+        if (sent_abandon(s)) { sent_xunref(s); return false; }
     }
 }
 extern "C" bool tt_scrollbar_xquery(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t *out_len, DWORD *err);
@@ -1101,7 +1120,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             if (!xm_build(q, d, n, w, &b, &err)) { r->status = err; return; }
         }
         b.s->xkind = (uint8_t)b.kind; b.s->xcap = (uint32_t)b.cap;
-        if (!xm_run_wait(w, b.s, sock)) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
+        if (!xm_run_wait(w, b.s, sock, q->timeout)) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
         if (b.s->xpend) {   /* the window's thread found the socket full */
             tt_xm_hdr rh; memcpy(&rh, b.s->xpend, sizeof rh);
             if (!tt_xm_write(sock, &rh, (const uint8_t *)b.s->xpend + sizeof rh, b.s->xpend_n - sizeof rh)) shutdown(sock, SHUT_RDWR);

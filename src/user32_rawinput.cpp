@@ -384,25 +384,9 @@ static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
 static void free_queue(struct tt_msgq *q)
 {
     msgq_aux_free(q);
-    /* sent messages nobody will handle: the queue owns notifications, callbacks and replies; a waiting
-     * sender owns its SENT_WAIT and sees the thread finished (review 99 L1: the list leaked) */
-    for (tt_sent *x = q->sent; x; ) {
-        tt_sent *n = x->next;
-        int z = 0;
-        tt_thread *snd = x->sender;   /* (read first: once it says 4, the waiter may free x) */
-        bool is_xproc = !snd && x->xsock != 0;
-        if (x->kind != SENT_WAIT) sent_free_unwaited(x);
-        /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
-         * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
-        else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (is_xproc) sent_xunref(x);
-            else free(x);
-        } else if (!snd) {
-            tt_futex_wake((uint32_t *)&x->done, 1);   /* (a futex wake on freed memory wakes nobody) */
-            if (is_xproc) sent_xunref(x);
-        } else tt_thread_wake(snd);
-        x = n;
-    }
+    /* sent messages nobody will handle (review 99 L1: the list leaked). Those somebody waits for were given back when the thread ended
+     * (sent_drop_waiting) */
+    for (tt_sent *x = q->sent; x; ) { tt_sent *n = x->next; sent_free_unwaited(x); x = n; }
     if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
     free(q->e);
     free(q);
@@ -438,6 +422,7 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
     kbd_thread_exit(t);
     desktop_thread_exit(t);
     hooks_thread_exit(t);
+    sent_frames_ended(t);
     reap_retired();
     /* Remove attach edges after t->msgq becomes &dead_queue so no racing AttachThreadInput can insert a zombie edge */
     struct attach_exit_guard { DWORD tid; ~attach_exit_guard() { if (tid) attach_thread_exit(tid); } } ag{ t ? (DWORD)t->tid : 0 };
@@ -451,10 +436,11 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
         }
         FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
         struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
-        if (!r) return;
         msgq_lock(q);   /* a poster inside queue_post finishes first */
         __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
         msgq_unlock(q);
+        sent_drop_waiting(q, NULL);
+        if (!r) return;   /* (no memory: the queue stays) */
         r->q = q;
         pthread_mutex_lock(&retired_lock);
         r->next = retired; retired = r;
@@ -465,6 +451,14 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
 }
 /* (bug: tt_xm_thread_exit's loop over an array of the thread had its end from the wrong pointer and wrote over what follows) */
 void tt_user_thread_exit(tt_thread *t) { tt_tls_pointer_check(); user_thread_exit(t); }
+/* TerminateThread stopped t for good, wherever it was: its windows and its queue stay, but nobody waits for an answer of it any more */
+void tt_user_thread_terminated(tt_thread *t)
+{
+    struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+    if (!q || q == &dead_queue) return;
+    sent_frames_ended(t);
+    sent_drop_waiting(q, NULL);
+}
 static WINAPI BOOL tt_TitaniaTestXwinSteal(HWND h) { return test_hooks_on() && tt_xwin_test_steal(h); }
 int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms);
 int tt_xm_test_conns(pid_t pid, int count);

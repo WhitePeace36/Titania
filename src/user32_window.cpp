@@ -1794,6 +1794,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     implicit_attach_detach(h);
     tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     tt_user32_purge_window_msgs(w->thread, h);
+    if (w->thread) { queue_ref ref(w->thread); if (ref.q != &dead_queue) sent_drop_waiting(ref.q, h); }
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wrgn) {
         pthread_mutex_lock(&tt_wrgn_lock);
