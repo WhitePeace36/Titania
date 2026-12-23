@@ -3232,10 +3232,11 @@ static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG att
 static WINAPI SECURITY_STATUS tt_QueryContextAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_attr(h, attr, buf, false); }
 static WINAPI SECURITY_STATUS tt_SetContextAttributesW(SecHandle *h, ULONG attr, void *buf, ULONG n)
 {
-    (void)attr;
     if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (n && (!buf || !tt_mem_readable(buf, n))) return SEC_E_INVALID_PARAMETER;
-    return SEC_E_OK;
+    /* hints that change nothing a program could rely on: SECPKG_ATTR_USE_NCRYPT, UI_INFO, EARLY_START. The rest (a policy for client
+     * certificates, exported keys, ...) would be a promise that is not kept; the code for it is INFERRED */
+    return !n || attr == 0x62 || attr == 0x68 || attr == 0x69 ? SEC_E_OK : SEC_E_UNSUPPORTED_FUNCTION;
 }
 static WINAPI SECURITY_STATUS tt_SetContextAttributesA(SecHandle *h, ULONG attr, void *buf, ULONG n)
 {

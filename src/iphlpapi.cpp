@@ -5357,7 +5357,8 @@ static WINAPI DWORD tt_SetInterfaceDnsSettings(IP_GUID guid, const DnsInterfaceS
 {
     (void)guid;
     if (!s || !tt_mem_readable(s, sizeof *s)) return ERR_INVALID_PARAMETER;
-    return NO_ERROR_;
+    /* the host's resolver settings are not Titania's to change; a program that wants DNS over HTTPS only must not hear "done" */
+    return 5 /* ERROR_ACCESS_DENIED, as for a user without administrator rights */;
 }
 static WINAPI void tt_FreeInterfaceDnsSettings(DnsInterfaceSettings_ *s)
 {

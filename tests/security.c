@@ -4700,6 +4700,18 @@ static void test_secur32_lsa_sspi(void)
         CHECK(pCat(&ctx, &cd) == 0);
         CHECK(pSetA(&ctx, 0, NULL, 0) == 0);
         CHECK(pSetA(&bad, 0, NULL, 0) == (LONG)0x80090301);
+        /* CLR-21: "done" only for hints (USE_NCRYPT, UI_INFO, EARLY_START), not for what is not done, such as CLIENT_CERT_POLICY,
+         * KEYING_MATERIAL_INFO or a number nobody knows; the error is INFERRED */
+        sca_a_t   pSetW  = (sca_a_t)(void *)GetProcAddress(hSec, "SetContextAttributesW");
+        ULONG setting[8] = { sizeof setting };
+        static const struct { ULONG attr; LONG st; } sets[] = { { 0x62, 0 }, { 0x68, 0 }, { 0x69, 0 }, { 0x22, (LONG)0x80090302 },
+            { 0x5e, (LONG)0x80090302 }, { 0x60, (LONG)0x80090302 }, { 0x65, (LONG)0x80090302 }, { 0x6a, (LONG)0x80090302 }, { 0x1234, (LONG)0x80090302 } };
+        for (unsigned i = 0; i < sizeof sets / sizeof *sets; i++) {
+            CHECK(pSetA(&ctx, sets[i].attr, setting, sizeof setting) == sets[i].st);
+            CHECK(pSetW && pSetW(&ctx, sets[i].attr, setting, sizeof setting) == sets[i].st);
+            CHECK(pSetA(&ctx, sets[i].attr, NULL, 4) != 0);
+            CHECK(pSetA(&bad, sets[i].attr, setting, sizeof setting) == (LONG)0x80090301);
+        }
 
         /* MakeSignature / VerifySignature */
         char msg[] = "Hello signed SSPI payload";

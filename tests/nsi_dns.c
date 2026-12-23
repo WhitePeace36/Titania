@@ -3034,6 +3034,22 @@ static void test_dnsapi_566(void)
     SetLastError(0); CHECK(!pBuildW(NULL, L"h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, (WCHAR **)(ULONG_PTR)16) && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
+/* CLR-19: "DNS over HTTPS only" for an adapter answered 0 and changed nothing, so names went on in clear text. The host's
+ * settings stay as they are; the program hears what a user without administrator rights hears. */
+static void test_dns_settings_1440(void)
+{
+    static const GUID adapter = { 0x14400019, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 1 } };
+    ULONG64 settings[32] = { 0 };   /* DNS_INTERFACE_SETTINGS3: Version, Flags, ... */
+    *(ULONG *)settings = 3;
+    settings[1] = 0x1000 /* DNS_SETTING_DOH */;
+    for (int i = 0; i < 2; i++) {
+        DWORD (WINAPI *set)(GUID, const void *) = (void *)GetProcAddress(LoadLibraryA(i ? "dnsapi.dll" : "iphlpapi.dll"), i ? "DnsSetInterfaceSettings" : "SetInterfaceDnsSettings");
+        CHECK(set != NULL);
+        if (!set) continue;
+        CHECK(set(adapter, settings) == ERROR_ACCESS_DENIED);
+        CHECK(set(adapter, NULL) == ERROR_INVALID_PARAMETER);
+    }
+}
 
 int main(void)
 {
@@ -3049,6 +3065,7 @@ int main(void)
     test_dnsapi();
     test_dnsapi_mdns();
     test_dnsapi_566();
+    test_dns_settings_1440();
     WSACleanup();
     if (!fails) printf("NSI_DNS OK\n");
     return fails ? 1 : 0;
