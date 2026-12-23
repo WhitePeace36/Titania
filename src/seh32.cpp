@@ -2511,6 +2511,8 @@ static __attribute__((noinline)) void test_walk_fault(DWORD code)
 }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
+    extern DWORD tt_test_vm_away(uintptr_t which);
+    if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");

@@ -5591,6 +5591,8 @@ __asm__(".pushsection .text\n.type tt_test_wrong_table,@function\ntt_test_wrong_
 static void test_raise(DWORD code) { tt_RaiseException(code, 0, 0, NULL); }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
+    extern DWORD tt_test_vm_away(uintptr_t which);
+    if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (only == 0x7E570007) {   /* the time a watchpoint at fs:0 stays, arg in ms (tests/test_segment_registers_1440.c) */
         const char *h = getenv("TITANIA_TEST_HOOKS");

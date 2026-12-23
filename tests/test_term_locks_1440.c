@@ -793,7 +793,7 @@ static DWORD WINAPI region_out(void *f)
     uint64_t a = (uintptr_t)f;
     p_region(48, (DWORD)a);
     InterlockedIncrement(&g_ok);
-    p_region(52, (DWORD)(a >> 32));
+    p_region(54, (DWORD)(a >> 32));
     return 0;
 }
 static void t_region(void)

@@ -18,6 +18,10 @@
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
+#include <spawn.h>
+#include <sys/random.h>
+#include <termios.h>
+#include <threads.h>
 #include <link.h>
 uint8_t *tt_peb;
 int tt_debug;
@@ -1268,6 +1272,11 @@ int tt_process::create_fail_ms;   /* test hook (op 22): the next CreateThread's 
 static void thread_bind(tt_thread *t)
 {
     set_gs(t->teb);
+#ifdef __x86_64__
+    /* glibc makes a thread's random state at its first getrandom (arc4random, mkstemp), with every signal blocked: now, on
+     * the host's stack, not below the guard page of the program's (touch_stack) */
+    { char c; (void)!getrandom(&c, 1, GRND_NONBLOCK); }
+#endif
     /* Bound before the tid is published (review F1): SuspendThread signals as soon as it sees the tid, and a
      * suspend_handler that finds no bound thread returns without acknowledging, so the suspender waited forever
      * holding suspend_lock (and ExitProcess with it). tt_current() is valid once GS is set. */
@@ -1797,10 +1806,12 @@ template <typename F> static void tt_libc_resolve(F &fn, const char *name)
 {
     __atomic_store_n(&fn, (F)dlsym(RTLD_NEXT, name), __ATOMIC_RELAXED);   /* racing threads store the same value */
 }
+static void touch_stack(void);
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
+    touch_stack();   /* (below) */
     return real_fork();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
@@ -1823,6 +1834,69 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
 }
 #undef TT_LIBC_REALIGN
 #endif
+/* A program's stack grows by the fault of its guard page (tt_vm_fault). glibc blocks every signal while it starts a
+ * thread or a process and while it signals a thread: with one of its frames the first below the guard, nobody could
+ * handle the fault and the kernel ended the program without a word (bug: a WriteFile on a pipe, from one position of
+ * the stack in ten; graphics drivers start their threads on the program's stack, too). So the calls of the runtime and
+ * of the host libraries (src/unixlib.dynlist) come here first, and the next page is touched while the fault can still
+ * grow the stack, or be the program's STATUS_STACK_OVERFLOW. glibc needs less than 1.4 KB of it (system).
+ * The second group gives the kernel a buffer in its own small frame, with nothing below it touched: a guard page there
+ * is no fault but EFAULT (bug: isatty said that a console is none).
+ * pthread_kill is hidden, for the runtime only: libc has two versions of it, and Steam's libraries ask the old one whether a
+ * thread has ended (ESRCH; the new one answers 0). A function here has no version and would answer both. */
+static __attribute__((noinline)) void touch_stack(void) { (void)*(volatile char *)((char *)__builtin_frame_address(0) - 4096); }   /* (read: behind a small stack of a coroutine lies foreign memory) */
+#define TT_BLOCKED_CALLS(X) \
+    X(int, pthread_create, (pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg), (th, at, fn, arg), noexcept) \
+    X(int, pthread_cancel, (pthread_t th), (th), ) \
+    X(int, posix_spawn, (pid_t *pid, const char *path, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]), (pid, path, fa, at, argv, env), ) \
+    X(int, posix_spawnp, (pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]), (pid, file, fa, at, argv, env), ) \
+    X(FILE *, popen, (const char *command, const char *mode), (command, mode), ) \
+    X(int, system, (const char *command), (command), ) \
+    X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), ) \
+    X(__attribute__((visibility("hidden"))) int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
+    TT_FORK_CALL(X) \
+    X(int, isatty, (int fd), (fd), noexcept) \
+    X(int, tcgetattr, (int fd, struct termios *t), (fd, t), noexcept) \
+    X(int, tcsetattr, (int fd, int when, const struct termios *t), (fd, when, t), noexcept)
+#ifdef __x86_64__
+#define TT_FORK_CALL(X) X(pid_t, fork, (void), (), noexcept)
+#else
+#define TT_FORK_CALL(X)   /* (above, with the alignment) */
+#endif
+/* and nobody blocks SIGSEGV: under a driver's full mask any depth of its code would do (d3dkmt.cpp and shobj.cpp
+ * start threads like that, and Mesa). The touch is for the sigaction that often follows: a small frame, too */
+#define TT_MASK_CALLS(X) X(pthread_sigmask) X(sigprocmask)
+#define X(ret, name, params, args, ex) static decltype(&::name) next_##name;
+TT_BLOCKED_CALLS(X)
+#undef X
+#define X(name) static decltype(&::name) next_##name;
+TT_MASK_CALLS(X)
+#undef X
+/* before main (fork's caller may be a signal handler, where dlsym is not allowed), or for a library's constructor */
+__attribute__((constructor)) static void load_blocked_calls(void)
+{
+#define X(ret, name, params, args, ex) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
+    TT_BLOCKED_CALLS(X)
+#undef X
+#define X(name) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
+    TT_MASK_CALLS(X)
+#undef X
+}
+#define X(ret, name, params, args, ex) \
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(); return next_##name args; }
+TT_BLOCKED_CALLS(X)
+#undef X
+#define X(name) \
+    extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \
+    { \
+        sigset_t most; \
+        if (!next_##name) load_blocked_calls(); \
+        touch_stack(); \
+        if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; } \
+        return next_##name(how, set, old); \
+    }
+TT_MASK_CALLS(X)
+#undef X
 struct tt_fiber_park;
 extern "C" void tt_fiber_park_wait_and_release(struct tt_fiber_park *p);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);

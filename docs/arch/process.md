@@ -163,6 +163,12 @@ process and its children always see each other.
     the window. Where it does not (the kernel's bottom-up layout: `setarch -L`, `vm.legacy_va_layout=1`;
     valgrind, qemu-user: their address space ends below the window) every reservation is given back and
     the process runs in the legacy layout, with one log line;
+  - Freeing 4 MB or more (`VirtualFree`, `UnmapViewOfFile`, `DiscardVirtualMemory`; `vm_away`): under the memory lock the pages are
+    only moved out of the range (`mremap` with `MREMAP_DONTUNMAP`, microseconds), the kernel frees them after it. Other
+    threads' `VirtualAlloc` & co. do not wait for that (64 MB: 0.1 ms instead of 2 to 9 ms). The place the pages are moved to is
+    hidden from `VirtualQuery`. Not for ranges the kernel cannot move, and on i386 not where 256 MB would not stay free beside it,
+    nor before Linux 6.11, where the kernel cannot tell.
+    An i386 allocation that finds no room waits for the moves that are running and tries again, up to 8 times.
   - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
     `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses
     (`vm.max_map_count`), anonymous memory is dropped and closed in place instead; a range for which that
@@ -204,6 +210,17 @@ process and its children always see each other.
   (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
   keeps its lowest quarter, 28 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
   code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
+- **Signals blocked on a program's stack**: the fault that grows the stack must be handled, and the kernel ends the process
+  when SIGSEGV is blocked at that moment. glibc blocks every signal inside `pthread_create`, `pthread_cancel`,
+  `posix_spawn(p)`, `fork`, `popen`, `system` and in a thread's first `getrandom`; graphics drivers and the runtime do so
+  around their thread starts. The executable therefore stands in front of these functions, for host libraries too
+  (process.cpp `touch_stack`, `src/unixlib.dynlist`): it touches the next page before the call, takes SIGSEGV out of the
+  masks of `pthread_sigmask`/`sigprocmask`, and `thread_bind` makes a thread's random state on the host's stack. The SIGSYS
+  handler, which builds the exception for `int 0x80`, leaves SIGSEGV open for the same reason. A new function of glibc
+  that blocks signals belongs into the list, but not one of which libc has two versions with different answers: `pthread_kill` is
+  hidden, the runtime's only (Steam's libraries ask the old one whether a thread has ended). The kernel's own writes to a local buffer are safe (the
+  `call` of the system call's wrapper pushes its return address below the buffer first, which grows the stack), except in
+  the glibc functions with the system call in their own frame, which got EFAULT: `isatty`, `tcgetattr`, `tcsetattr`.
 - **Segment registers the program writes** (`src/util/sig_entry.h`): the host's thread data are behind `%fs` (x64)
   or `%gs` (i386), which mean nothing to a Windows program, so it may write them (`push fs; pop fs`, `mov fs, 0`,
   `wrfsbase`). Nothing checks that on an API call. The host's next access through the register faults, every handler

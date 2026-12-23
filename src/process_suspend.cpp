@@ -4,6 +4,11 @@
 #include "util/unwind_lock.h"
 #include "thread_times.h"
 #include "util/sig_entry.h"
+#include <spawn.h>
+#include <sys/random.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <threads.h>
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -2172,6 +2177,42 @@ static int dl_test_spin(struct dl_phdr_info *, size_t, void *arg)
     for (DWORD k = 0, n = *(DWORD *)arg * 2000; k < n; k++) __asm__ volatile("" ::: "memory");
     return 1;
 }
+/* op 52: a host function that has every signal blocked for a moment or gives the kernel a buffer in its own frame, or
+ * code under a full mask as in a graphics driver.
+ * The program calls it from every position of its stack (tests/test_stack_growth_1440.c). 0: done */
+static __attribute__((noinline)) void use_stack(void) { volatile char room[6000]; room[0] = 0; (void)room[0]; }
+static const pthread_t first_thread = pthread_self();
+static __attribute__((noinline)) LONG masked_calls_test(DWORD which)
+{
+    static char *none[] = { (char *)"/nonexistent", nullptr };
+    static pthread_t target;
+    static const int tty = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    pthread_t th; thrd_t c11; pid_t pid; sigset_t all, old; FILE *f; char c; termios t;
+    switch (which) {
+    case 0: return pthread_create(&th, nullptr, [](void *) -> void * { return nullptr; }, nullptr) || pthread_join(th, nullptr);
+    case 1: return posix_spawn(&pid, none[0], nullptr, nullptr, none, environ) != ENOENT;
+    case 2: return posix_spawnp(&pid, none[0], nullptr, nullptr, none, environ) != ENOENT;
+    case 3:
+        if (!(pid = fork())) _exit(0);
+        while (pid > 0 && waitpid(pid, nullptr, 0) < 0) if (errno != EINTR) return -1;
+        return pid < 0;
+    case 4: return !(f = popen(":", "r")) || pclose(f);
+    case 5: return system(":") != 0;
+    case 6: return pthread_cancel(target) || pthread_join(target, nullptr);
+    case 7: sigfillset(&all); pthread_sigmask(SIG_BLOCK, &all, &old); use_stack(); return pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    case 8: sigfillset(&all); sigprocmask(SIG_SETMASK, &all, &old); use_stack(); return sigprocmask(SIG_SETMASK, &old, nullptr);
+    case 9: return getrandom(&c, 1, 0) != 1;
+    case 10: { char far[6000]; return readlink("/proc/self/exe", far, sizeof far) <= 0; }   /* the kernel writes to the new page first: not EFAULT */
+    case 11: return thrd_create(&c11, [](void *) { return 0; }, nullptr) || thrd_join(c11, nullptr);
+    case 12: return pthread_kill(first_thread, 0);
+    case 13: return isatty(tty) != 1;
+    case 14: return tcgetattr(tty, &t);
+    case 15: return tcgetattr(tty, &t) || tcsetattr(tty, TCSANOW, &t);
+    case 101: return dlsym(RTLD_DEFAULT, "pthread_kill") != dlsym(RTLD_NEXT, "pthread_kill");   /* what the host's libraries get is libc's own */
+    case 100: return pthread_create(&target, nullptr, [](void *) -> void * { for (;;) pause(); }, nullptr);   /* for 6 */
+    }
+    return -1;
+}
 static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2218,6 +2259,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         (dlclose)(h);
         return 1;
     }
+    if (op == 52) return masked_calls_test(arg);
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
@@ -2351,7 +2393,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     }
     static DWORD out_ms;
     if (op == 53) { out_ms = arg; return 0; }
-    if (op == 52) {   /* a call that finishes, about to call the program (op 48's address, arg: its high half): sleeps right before, for op 53's ms */
+    if (op == 54) {   /* a call that finishes, about to call the program (op 48's address, arg: its high half): sleeps right before, for op 53's ms */
         static pthread_mutex_t call_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
         cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
         tt::CallLock l(&call_mu);
