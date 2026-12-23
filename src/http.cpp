@@ -122,6 +122,11 @@ struct {
     int (*version)(const void *); const void *(*cipher)(const void *); int (*cipher_bits)(const void *, int *);
     uint16_t (*cipher_id)(const void *); const char *(*cipher_name)(const void *);
     bool peer;
+    /* a WebSocket's own BIOs (tt_ws_take), all from 1.1.0 on: SSL_set0_rbio/_wbio, BIO_new, BIO_s_mem, BIO_ctrl, BIO_read, BIO_write */
+    void (*set0_rbio)(void *, void *); void (*set0_wbio)(void *, void *);
+    void *(*bio_new)(const void *); const void *(*bio_s_mem)(void); long (*bio_ctrl)(void *, int, long, void *);
+    int (*bio_read)(void *, void *, int); int (*bio_write)(void *, const void *, int);
+    bool bio;
 } ossl;
 struct OsslTrust {
     unsigned gen = 0;
@@ -188,6 +193,14 @@ void ossl_load(void)
     *(void **)&ossl.cipher_name = dlsym(cu.lib, "SSL_CIPHER_standard_name");
     ossl.peer = ossl.x509_free && ossl.peer_cert && ossl.peer_chain && ossl.sk_num && ossl.sk_value && ossl.i2d_x509 &&
                 ossl.version && ossl.cipher && ossl.cipher_bits;
+    *(void **)&ossl.set0_rbio = dlsym(cu.lib, "SSL_set0_rbio");
+    *(void **)&ossl.set0_wbio = dlsym(cu.lib, "SSL_set0_wbio");
+    *(void **)&ossl.bio_new = dlsym(cu.lib, "BIO_new");
+    *(void **)&ossl.bio_s_mem = dlsym(cu.lib, "BIO_s_mem");
+    *(void **)&ossl.bio_ctrl = dlsym(cu.lib, "BIO_ctrl");
+    *(void **)&ossl.bio_read = dlsym(cu.lib, "BIO_read");
+    *(void **)&ossl.bio_write = dlsym(cu.lib, "BIO_write");
+    ossl.bio = ossl.set0_rbio && ossl.set0_wbio && ossl.bio_new && ossl.bio_s_mem && ossl.bio_ctrl && ossl.bio_read && ossl.bio_write;
     if (!ossl.peer) tt_log("HTTP: libcurl's OpenSSL lacks the peer certificate functions; WinHTTP certificate queries fail\n");
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
@@ -1180,6 +1193,8 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
     ci.remote_port = primary_port;
     tt_http_tls t;
     curl_tlssessioninfo *ti = nullptr;   /* internals: the connection's SSL, null on plain http */
+    if (r->websocket)   /* for tt_ws_take: no longer to be had after the transfer */
+        cu.easy_setopt(x->h, CURLOPT_PRIVATE, cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->backend == CURLSSLBACKEND_OPENSSL ? ti->internals : nullptr);
     if (r->want_tls && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
         /* shortcut: other TLS backends (GnuTLS, ...) report no peer; add theirs (gnutls_certificate_get_peers) when such a libcurl matters */
         if (ti->backend == CURLSSLBACKEND_OPENSSL && ossl_ready_peer()) ossl_peer(ti->internals, t);
@@ -1570,7 +1585,8 @@ void transfer_one(tt_http_req *r)
     }
     if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (lax) {
-        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L); cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
+        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
+        if (!r->websocket) cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);   /* (it would close the upgraded socket, see above) */
         cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
     }
     if (x.jar_enabled && !use_prereq_ck) {
@@ -1727,7 +1743,50 @@ struct tt_ws_conn {
     CURL *h; curl_slist *hl; tt_http_share *share = nullptr; tt_http_share_box *box = nullptr; int fd, wake;
     pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
     std::atomic<bool> cancelled{ false };
+    std::atomic<int> senders{ 0 };   /* that are about to take io */
+    std::atomic<int> readers{ 0 };   /* what the socket has is for them: a sender that took it would leave them in poll */
+    /* TLS on OpenSSL: its records pass through memory (owned by the SSL). With a socket below it, a full one leaves it with half
+     * a record, and a read that then has to answer a KeyUpdate ends the connection; and one read goes on, with io held, for as
+     * long as the server sends KeyUpdates. */
+    void *in = nullptr, *out = nullptr;
+    bool eof = false;
 };
+static void ws_own_bios(tt_ws_conn *c, const std::string &proxy)
+{
+    char *ssl = nullptr;
+    if (cu.easy_getinfo(c->h, CURLINFO_PRIVATE, &ssl) != CURLE_OK || !ssl || !(ossl_ready_peer(), ossl.bio)) return;
+    if (cu_version >= 0x075800 && cu_version < 0x080c00) return;   /* these can hold bytes back between the socket and OpenSSL */
+    long used = 1;   /* TLS to the proxy itself: another TLS is between this one and the socket */
+    if ((cu.easy_getinfo(c->h, CURLINFO_USED_PROXY, &used) != CURLE_OK || used) && (proxy.empty() || !strncasecmp(proxy.c_str(), "https", 5))) return;
+    void *in = ossl.bio_new(ossl.bio_s_mem()), *out = ossl.bio_new(ossl.bio_s_mem());
+    if (in) ossl.set0_rbio(ssl, c->in = in);
+    if (out) ossl.set0_wbio(ssl, c->out = out);
+}
+/* (io) the records written so far to the socket. 1: all are out, 0: it is full, -1: the connection is gone */
+static int ws_flush(tt_ws_conn *c)
+{
+    char *p = nullptr;
+    for (long n; c->out && (n = ossl.bio_ctrl(c->out, 3 /* BIO_CTRL_INFO */, 0, &p)) > 0;) {
+        ssize_t sent = send(c->fd, p, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (sent < 0 && errno == EINTR) continue;
+        /* a server that only asks for answers and never reads them does not get more than 1 MB of memory */
+        if (sent < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) && n < 1 << 20 ? 0 : -1;
+        char sink[16384];
+        while (sent > 0) sent -= ossl.bio_read(c->out, sink, (int)std::min<ssize_t>(sent, (ssize_t)sizeof sink));
+    }
+    return 1;
+}
+/* (io) up to 16 KB from the socket to OpenSSL, which wants more. 1: call it again, 0: nothing there, -1: it has seen the end */
+static int ws_pull(tt_ws_conn *c)
+{
+    char b[16384];
+    if (!c->in || c->eof) return -c->eof;
+    ssize_t n;
+    do n = recv(c->fd, b, sizeof b, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n <= 0 || ossl.bio_write(c->in, b, (int)n) != (int)n) c->eof = true, ossl.bio_ctrl(c->in, 130 /* BIO_C_SET_BUF_MEM_EOF_RETURN */, 0, nullptr);
+    return 1;
+}
 tt_ws_conn *tt_ws_take(tt_http_req *r)
 {
     if (!tt_http_is_started(r)) return nullptr;
@@ -1744,6 +1803,7 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
     tt_ws_conn *c = new tt_ws_conn;
     c->h = h; c->hl = hl; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    ws_own_bios(c, r->proxy);
     return c;
 }
 static bool ws_wait(tt_ws_conn *c, short ev)
@@ -1760,30 +1820,47 @@ static bool ws_wait(tt_ws_conn *c, short ev)
 bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
 {
     const char *b = (const char *)p;
-    while (n) {
+    for (int out = 0; n || !out;) {
         if (c->cancelled) return false;
         size_t k = 0;
+        c->senders++;
         pthread_mutex_lock(&c->io);
-        CURLcode e = cu.easy_send(c->h, b, n, &k);
+        c->senders--;
+        CURLcode e = CURLE_OK;
+        out = ws_flush(c);
+        if (n && out > 0 && !(e = cu.easy_send(c->h, b, c->out ? std::min<size_t>(n, 65536) : n, &k))) out = ws_flush(c);
+        bool other = e == CURLE_AGAIN && c->in && c->readers;   /* a renegotiation (TLS 1.2) that a reader goes on with */
+        int again = e == CURLE_AGAIN && !other ? ws_pull(c) : 0;
         pthread_mutex_unlock(&c->io);
-        if (e == CURLE_AGAIN) { if (!ws_wait(c, POLLOUT)) return false; continue; }
-        if (e != CURLE_OK) return false;
+        if (out < 0 || again < 0 || (e != CURLE_OK && e != CURLE_AGAIN)) return false;
         b += k; n -= k;
+        if (other) usleep(1000);
+        else if (!again && (!out || e == CURLE_AGAIN) && !ws_wait(c, out && c->in ? POLLIN : POLLOUT)) return false;
     }
     return true;
 }
-long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n)
+static long ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 {
     for (;;) {
         if (c->cancelled) return -1;
         size_t k = 0;
+        for (int i = 0; c->senders && i < 200; i++) usleep(50);   /* the mutex is not fair: a server that never pauses would keep them out */
         pthread_mutex_lock(&c->io);
         CURLcode e = cu.easy_recv(c->h, p, n, &k);
+        int out = ws_flush(c);   /* the answer to a KeyUpdate */
+        int again = e == CURLE_AGAIN ? ws_pull(c) : 0;
         pthread_mutex_unlock(&c->io);
-        if (e == CURLE_AGAIN) { if (!ws_wait(c, POLLIN)) return -1; continue; }
         if (e == CURLE_OK) return (long)k;   /* 0: the peer closed the connection */
-        return -1;
+        if (e != CURLE_AGAIN || out < 0 || again < 0) return -1;
+        if (!again && !ws_wait(c, out ? POLLIN : POLLIN | POLLOUT)) return -1;
     }
+}
+long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n)
+{
+    c->readers++;
+    long r = ws_recv_some(c, p, n);
+    c->readers--;
+    return r;
 }
 void tt_ws_cancel(tt_ws_conn *c)
 {

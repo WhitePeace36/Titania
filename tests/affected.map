@@ -8871,6 +8871,10 @@ include/http.h                 ^test_http_cookies_1440\b
 src/winhttp.cpp                ^test_http_cookies_1440\b
 src/wininet.cpp                ^test_http_cookies_1440\b
 tests/test_http_cookies_1440.c ^test_http_cookies_1440\b
+src/http.cpp                   ^test_winhttpws_keys_1440\b
+src/winhttp.cpp                ^test_winhttpws_keys_1440\b
+tests/test_winhttpws_keys_1440.c ^test_winhttpws_keys_1440\b
+tests/wss_keys.py              ^test_winhttpws_keys_1440\b
 src/wayland_surface.cpp        ^test_ww_layered_noredir_1440\b
 src/xembed.cpp                 ^test_ww_layered_noredir_1440\b
 src/user32_ext.cpp             ^test_ww_layered_noredir_1440\b
