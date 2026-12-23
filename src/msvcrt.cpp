@@ -1231,17 +1231,43 @@ static double math_check2(const char *name, double x, double y, double r, int sa
     if (r != 0.0 && isfinite(r) && errno == ERANGE && saved != ERANGE) errno = saved;
     return r;
 }
-#define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
+#define M1_AS(f, n) static CDECL double f(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
+#define M1(n) M1_AS(tt_m_##n, n)
 #define M1_NAN_EDOM(n) static CDECL double tt_m_##n(double x) { int s = errno; if (isnan(x)) { errno = EDOM; return n(x); } double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return math_check1(#n, x, r, s); }
 /* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr */
 #define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } if (r == 0.0 && errno == ERANGE) errno = s; return r; }
-#define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return math_check2(#n, x, y, r, s); }
-#define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return (float)math_check1(#n, (double)x, (double)r, s); }
-#define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
+#define M2_AS(f, n) static CDECL double f(double x, double y) { int s = errno; double r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return math_check2(#n, x, y, r, s); }
+#define M2(n) M2_AS(tt_m_##n, n)
+#define M1F_AS(f, n) static CDECL float f(float x) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x))); } return (float)math_check1(#n, (double)x, (double)r, s); }
+#define M1F(n) M1F_AS(tt_m_##n, n)
+#define M2F_AS(f, n) static CDECL float f(float x, float y) { int s = errno; float r; { X87LibmPrecision p; r = p.out(n(p.in(x), p.in(y))); } return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
+#define M2F(n) M2F_AS(tt_m_##n, n)
+/* Functions that cannot fail for the arguments `ok` lets through: the CPU's instruction, no call of the host's libm (that
+ * costs the saved XMM6-15), no errno. NaN, a negative square root and CPUs without SSE4.1 take the way above, so the
+ * results, errno, _matherr and the status flags are the same on both. */
+static const bool crt_sse41 = __builtin_cpu_supports("sse4.1");
+#define SLOW [[gnu::noinline, gnu::cold]]
+#define TT_LEAF __attribute__((no_stack_protector))
+#define FAST1(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
+    static CDECL TT_LEAF T tt_m_##n(T x) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x); }
+#define FAST2(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
+    static CDECL TT_LEAF T tt_m_##n(T x, T y) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x, y); }
+/* roundsd/roundss; mode: _MM_FROUND_TO_*, with _MM_FROUND_NO_EXC (8) the status flags stay as they are */
+template <int mode> static inline __attribute__((always_inline)) double sse_round(double x) { double r; __asm__("roundsd %2, %1, %0" : "=x"(r) : "x"(x), "i"(mode)); return r; }
+template <int mode> static inline __attribute__((always_inline)) float sse_round(float x) { float r; __asm__("roundss %2, %1, %0" : "=x"(r) : "x"(x), "i"(mode)); return r; }
+static inline __attribute__((always_inline)) double sse_sqrt(double x) { double r; __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x)); return r; }
+static inline __attribute__((always_inline)) float sse_sqrt(float x) { float r; __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x)); return r; }
+/* floor, ceil and trunc set "inexact" when they change the value, round and nearbyint do not: as before, not recorded on
+ * Windows. Halves away from zero; x - trunc(x) is exact, and so is the step by one below 2^52 (2^23) */
+template <class T> static inline __attribute__((always_inline)) T sse_half_away(T x)
+{
+    T t = sse_round<11>(x), d = x - t;
+    return d >= T(0.5) ? t + 1 : d <= T(-0.5) ? t - 1 : t;
+}
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1_NAN_EDOM(atan) M1(sinh) M1(cosh) M1_NAN_EDOM(tanh) M1(asinh) MC1(acosh) MC1(atanh)
-M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
+M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(cbrt)
 static CDECL double ucrt_m_exp(double x) { int s = errno; double r; { X87LibmPrecision p; r = p.out(exp(p.in(x))); } return math_check1("exp", x, r, s); }
-M1(fabs) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
+M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
 /* Signed two52/two23 with volatile barrier avoids GCC's -fno-rounding-math fabs+copysign rewrite */
 static CDECL double tt_m_rint(double x)
 {
@@ -1250,7 +1276,7 @@ static CDECL double tt_m_rint(double x)
     volatile double r = (x < 0.0) ? ((x - two52) + two52) : ((x + two52) - two52);
     return copysign((double)r, x);
 }
-M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(fmin) M2(fmax) M2(copysign) M2(remainder) M2(nextafter) M2(fdim)
+M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(remainder) M2(nextafter) M2(fdim)
 #ifdef __x86_64__
 static CDECL double ucrt_m_pow(double x, double y)
 {
@@ -1261,7 +1287,7 @@ static CDECL double ucrt_m_pow(double x, double y)
 }
 #endif
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
-M1F(sqrtf) M1F(floorf) M1F(ceilf) M1F(roundf) M1F(truncf) M1F(fabsf) M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf)
+M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf)
 static CDECL float tt_m_rintf(float x)
 {
     if (!isfinite(x) || fabsf(x) >= 8388608.0f) return x;
@@ -1269,7 +1295,20 @@ static CDECL float tt_m_rintf(float x)
     volatile float r = (x < 0.0f) ? ((x - two23) + two23) : ((x + two23) - two23);
     return copysignf((float)r, x);
 }
-M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf) M2F(fminf) M2F(fmaxf) M2F(copysignf)
+M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf)
+FAST1(floor, double, M1_AS, crt_sse41 && x == x, sse_round<1>(x)) FAST1(floorf, float, M1F_AS, crt_sse41 && x == x, sse_round<1>(x))
+FAST1(ceil, double, M1_AS, crt_sse41 && x == x, sse_round<2>(x)) FAST1(ceilf, float, M1F_AS, crt_sse41 && x == x, sse_round<2>(x))
+FAST1(trunc, double, M1_AS, crt_sse41 && x == x, sse_round<3>(x)) FAST1(truncf, float, M1F_AS, crt_sse41 && x == x, sse_round<3>(x))
+FAST1(nearbyint, double, M1_AS, crt_sse41 && x == x, sse_round<12>(x))
+FAST1(round, double, M1_AS, crt_sse41 && __builtin_isless(__builtin_fabs(x), 0x1p52), sse_half_away(x))
+FAST1(roundf, float, M1F_AS, crt_sse41 && __builtin_isless(__builtin_fabsf(x), 0x1p23f), sse_half_away(x))
+FAST1(sqrt, double, M1_AS, __builtin_isgreaterequal(x, 0.0), sse_sqrt(x)) FAST1(sqrtf, float, M1F_AS, __builtin_isgreaterequal(x, 0.0f), sse_sqrt(x))
+FAST1(fabs, double, M1_AS, x == x, __builtin_fabs(x)) FAST1(fabsf, float, M1F_AS, x == x, __builtin_fabsf(x))
+FAST2(copysign, double, M2_AS, x == x, __builtin_copysign(x, y)) FAST2(copysignf, float, M2F_AS, x == x, __builtin_copysignf(x, y))
+/* two zeros of different sign: which one comes back is left to the host's */
+#define PICKS(x, y) (__builtin_islessgreater(x, y) || (x == y && x != 0))
+FAST2(fmin, double, M2_AS, PICKS(x, y), __builtin_isless(y, x) ? y : x) FAST2(fminf, float, M2F_AS, PICKS(x, y), __builtin_isless(y, x) ? y : x)
+FAST2(fmax, double, M2_AS, PICKS(x, y), __builtin_isless(x, y) ? y : x) FAST2(fmaxf, float, M2F_AS, PICKS(x, y), __builtin_isless(x, y) ? y : x)
 static CDECL double ucrt_ldexp(double x, int e)
 {
     int saved = errno;
@@ -1345,13 +1384,13 @@ static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; retu
  * lrint(DBL_MAX), lrint(-Inf), lrint(NaN) 0; the host's give the type's minimum, or its low bits for a long on x64) */
 static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 2147483647.0 ? (LONG)r : 0; }
 static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
-static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
+static CDECL LONG tt_lround(double x) { return crt_long_or_0(tt_m_round(x)); }
 static CDECL LONG tt_lrint(double x) { return crt_long_or_0(rint(x)); }
-static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
+static CDECL long long tt_llround(double x) { return crt_llong_or_0(tt_m_round(x)); }
 static CDECL long long tt_llrint(double x) { return crt_llong_or_0(rint(x)); }
-static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
+static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(tt_m_roundf(x)); }
 static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(rintf(x)); }
-static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
+static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(tt_m_roundf(x)); }
 static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(rintf(x)); }
 static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }

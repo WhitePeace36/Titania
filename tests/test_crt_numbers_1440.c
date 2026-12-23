@@ -4,6 +4,7 @@
  *   print    %f %e %g of exact, tied, huge, tiny and random doubles with both roundings and msvcrt.dll's 17 digits,
  *            and what they cost: the digits worked out (TITANIA_TEST_HOOKS=1), not the time
  *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
+ *   math     rounding, square roots, fmin, fabs and others by their bits, with errno, _matherr and the status flags
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -359,12 +360,138 @@ static void test_strings(void)
     }
 }
 
+/* ================================================================== math */
+
+static double plain_trunc(double x)
+{
+    int e = (int)(bits(x) >> 52 & 0x7ff) - 1023;
+    if (e >= 52) return x;                                              /* whole, infinite or NaN */
+    if (e < 0) return dbl(bits(x) & 1ull << 63);
+    return dbl(bits(x) & ~(0xFFFFFFFFFFFFFull >> e));
+}
+static double step(double t, double x) { return x < 0 ? t - 1 : t + 1; }   /* away from zero */
+static double plain(int k, double x)
+{
+    if (x != x) return dbl(bits(x) | 1ull << 51);                       /* quiet, the same payload */
+    double t = plain_trunc(x), d = x - t;
+    if (t == x) return x;
+    if (d < 0) d = -d;
+    switch (k) {
+    case 0: return x < 0 ? step(t, x) : t;                              /* floor */
+    case 1: return x > 0 ? step(t, x) : t;                              /* ceil */
+    case 2: return t;                                                   /* trunc */
+    case 3: return d >= 0.5 ? step(t, x) : t;                           /* round */
+    default: return d > 0.5 || (d == 0.5 && plain_trunc(t / 2) != t / 2) ? step(t, x) : t;   /* nearbyint: to even */
+    }
+}
+static int matherr_calls;
+static int __cdecl on_matherr(struct _exception *e)
+{
+    matherr_calls++;
+    if (e->type != _DOMAIN || strcmp(e->name, "sqrt") || e->arg1 != -4.0) matherr_calls += 100;
+    e->retval = 5.0;
+    return 1;
+}
+static void test_math(void)
+{
+    static const char *const names[] = { "floor", "ceil", "trunc", "round", "nearbyint" };
+    static const uint64_t some[] = {
+        0, 0x3FE0000000000000ull, 0x3FF0000000000000ull, 0x3FF8000000000000ull, 0x4004000000000000ull, 0x3FDFFFFFFFFFFFFFull, 0x3FE0000000000001ull,
+        0x3FEFFFFFFFFFFFFFull, 0x4330000000000000ull, 0x4330000000000001ull, 0x432FFFFFFFFFFFFFull, 0x432FFFFFFFFFFFFEull, 0x4340000000000000ull,
+        0x433FFFFFFFFFFFFFull, 0x4340000000000001ull, 0x4160000000000000ull, 0x415FFFFFE0000000ull, 0x415FFFFFF0000000ull, 0x4170000000000000ull,
+        1, 0x000FFFFFFFFFFFFFull, 0x0010000000000000ull, 0x36A0000000000000ull, 0x7FEFFFFFFFFFFFFFull, 0x7FF0000000000000ull,
+        0x7FF8000000000000ull, 0x7FF8000012340000ull, 0x41DFFFFFFFC00000ull, 0x41EFFFFFFFF00000ull, 0x43E0000000000000ull };
+    static double v[1200];
+    int n = 0, tested = 0;
+    for (int i = 0; i < (int)(sizeof some / sizeof *some); i++) { v[n++] = dbl(some[i]); v[n++] = dbl(some[i] | 1ull << 63); }
+    for (int i = -20; i < 20; i++) v[n++] = i + 0.5;
+    while (n < 1200) v[n++] = dbl((next_random() & 0x800FFFFFFFFFFFFFull) | (uint64_t)(1020 + next_random() % 60) << 52);
+
+    for (int d = 0; d < 2; d++) {
+        int *(__cdecl *errno_)(void) = SYM(d, "_errno");
+        unsigned (__cdecl *status)(void) = SYM(d, "_statusfp"), (__cdecl *clear)(void) = SYM(d, "_clearfp");
+        void (__cdecl *set_matherr)(int (__cdecl *)(struct _exception *)) = SYM(d, "__setusermatherr");
+        CHECK(errno_ && status && clear && set_matherr, "%s: exports", dll_name[d]);
+        if (!errno_ || !status || !clear || !set_matherr) continue;
+        char name[16];
+        for (int k = 0; k < 5; k++) {
+            double (__cdecl *f)(double) = SYM(d, names[k]);
+            sprintf(name, "%sf", names[k]);
+            float (__cdecl *ff)(float) = SYM(d, name);
+            tested += !!f + !!ff;
+            *errno_() = 77;
+            clear();
+            for (int i = 0; i < n; i++) {
+                if (f) { double r = f(v[i]); CHECK(bits(r) == bits(plain(k, v[i])), "%s!%s(%016llx) is %016llx, expected %016llx", dll_name[d], names[k], (unsigned long long)bits(v[i]), (unsigned long long)bits(r), (unsigned long long)bits(plain(k, v[i]))); }
+            }
+            CHECK(!(status() & (_SW_ZERODIVIDE | _SW_OVERFLOW | _SW_UNDERFLOW)), "%s!%s: status %x", dll_name[d], names[k], status());
+            /* "inexact" for a changed value from floor, ceil and trunc, not from round and nearbyint (as Titania always had it) */
+            if (f) { clear(); f(3.0); unsigned whole = status(); f(-1.3); CHECK(!(whole & 31) && (status() & 31) == (k < 3 ? _SW_INEXACT : 0), "%s!%s: status %x, then %x", dll_name[d], names[k], whole, status()); }
+            if (ff) { clear(); ff(3.0f); unsigned whole = status(); ff(-1.5f); CHECK(!(whole & 31) && (status() & 31) == (k < 3 ? _SW_INEXACT : 0), "%s!%s: status %x, then %x", dll_name[d], name, whole, status()); }
+            for (int i = 0; ff && i < n; i++) {
+                float x = (float)v[i], want = (float)plain(k, x), r = ff(x);
+                CHECK(bitsf(r) == bitsf(want), "%s!%s(%08x) is %08x, expected %08x", dll_name[d], name, bitsf(x), bitsf(r), bitsf(want));
+            }
+            CHECK(*errno_() == 77, "%s!%s: errno %d", dll_name[d], names[k], *errno_());
+        }
+        double (__cdecl *root)(double) = SYM(d, "sqrt"), (__cdecl *fabs_)(double) = SYM(d, "fabs");
+        double (__cdecl *min_)(double, double) = SYM(d, "fmin"), (__cdecl *max_)(double, double) = SYM(d, "fmax"), (__cdecl *copysign_)(double, double) = SYM(d, "copysign");
+        float (__cdecl *rootf)(float) = SYM(d, "sqrtf"), (__cdecl *fabsf_)(float) = SYM(d, "fabsf"), (__cdecl *copysignf_)(float, float) = SYM(d, "copysignf");
+        float (__cdecl *minf)(float, float) = SYM(d, "fminf"), (__cdecl *maxf)(float, float) = SYM(d, "fmaxf");
+        tested += !!root + !!fabs_ + !!min_ + !!max_ + !!copysign_ + !!rootf + !!fabsf_ + !!copysignf_ + !!minf + !!maxf;
+        for (int i = 0; i < n; i++) {
+            double x = v[i], y = v[(i * 7 + 3) % n], r;
+            float g = (float)x, h = (float)y;
+            int nan = x != x || y != y, zeros = x == 0 && y == 0, nanf_ = g != g || h != h, zerosf = g == 0 && h == 0;
+            if (fabs_) { r = fabs_(x); CHECK(bits(r) == (bits(x) & ~(1ull << 63)), "%s!fabs(%016llx) is %016llx", dll_name[d], (unsigned long long)bits(x), (unsigned long long)bits(r)); }
+            if (fabsf_) { float q = fabsf_(g); CHECK(bitsf(q) == (bitsf(g) & 0x7fffffffu), "%s!fabsf(%08x) is %08x", dll_name[d], bitsf(g), bitsf(q)); }
+            if (copysign_) { r = copysign_(x, y); CHECK(bits(r) == ((bits(x) & ~(1ull << 63)) | (bits(y) & 1ull << 63)), "%s!copysign", dll_name[d]); }
+            if (copysignf_) { float q = copysignf_(g, h); CHECK(bitsf(q) == ((bitsf(g) & 0x7fffffffu) | (bitsf(h) & 0x80000000u)), "%s!copysignf", dll_name[d]); }
+            if (min_ && !zeros) { r = min_(x, y); CHECK(nan ? (x != x ? y != y || r == y : r == x) : bits(r) == bits(x < y ? x : y), "%s!fmin(%g, %g) is %g", dll_name[d], x, y, r); }
+            if (max_ && !zeros) { r = max_(x, y); CHECK(nan ? (x != x ? y != y || r == y : r == x) : bits(r) == bits(x > y ? x : y), "%s!fmax(%g, %g) is %g", dll_name[d], x, y, r); }
+            if (minf && !zerosf) { float q = minf(g, h); CHECK(nanf_ ? (g != g ? h != h || q == h : q == g) : bitsf(q) == bitsf(g < h ? g : h), "%s!fminf(%g, %g) is %g", dll_name[d], g, h, q); }
+            if (maxf && !zerosf) { float q = maxf(g, h); CHECK(nanf_ ? (g != g ? h != h || q == h : q == g) : bitsf(q) == bitsf(g > h ? g : h), "%s!fmaxf(%g, %g) is %g", dll_name[d], g, h, q); }
+        }
+        if (!root) continue;
+        static const uint64_t roots[][2] = { { 0x4000000000000000ull, 0x3FF6A09E667F3BCDull }, { 0x4008000000000000ull, 0x3FFBB67AE8584CAAull },
+            { 0x4024000000000000ull, 0x40094C583ADA5B53ull }, { 0x3FD0000000000000ull, 0x3FE0000000000000ull }, { 0x7FEFFFFFFFFFFFFFull, 0x5FEFFFFFFFFFFFFFull },
+            { 1, 0x1E60000000000000ull }, { 0, 0 }, { 1ull << 63, 1ull << 63 }, { 0x7FF0000000000000ull, 0x7FF0000000000000ull }, { 0x7FF8000012340000ull, 0x7FF8000012340000ull } };
+        *errno_() = 77;
+        for (int i = 0; i < 9; i++) { double r = root(dbl(roots[i][0])); CHECK(bits(r) == roots[i][1], "%s!sqrt(%016llx) is %016llx", dll_name[d], (unsigned long long)roots[i][0], (unsigned long long)bits(r)); }
+        for (int i = 0; i < 500; i++) {
+            double w = (double)(next_random() & 0x3ffffff), r = root(w * w);
+            CHECK(r == w, "%s!sqrt(%.0f squared) is %.17g", dll_name[d], w, r);
+            float g = flt((uint32_t)(next_random() % 0x7f800000u)), want = (float)root(g);
+            if (rootf) { float q = rootf(g); CHECK(bitsf(q) == bitsf(want), "%s!sqrtf(%08x) is %08x, expected %08x", dll_name[d], bitsf(g), bitsf(q), bitsf(want)); }
+        }
+        CHECK(*errno_() == 77, "%s!sqrt: errno %d", dll_name[d], *errno_());
+        clear(); root(4.0); CHECK(!(status() & _SW_INEXACT), "%s!sqrt(4): status %x", dll_name[d], status());
+        root(2.0); CHECK((status() & (_SW_INEXACT | _SW_INVALID)) == _SW_INEXACT, "%s!sqrt(2): status %x", dll_name[d], status());
+        clear();
+        double r = root(-1.0);
+        CHECK(r != r && *errno_() == 33 /* EDOM */ && (status() & _SW_INVALID), "%s!sqrt(-1) is %016llx, errno %d, status %x", dll_name[d], (unsigned long long)bits(r), *errno_(), status());
+        if (rootf) { *errno_() = 77; float q = rootf(-1.0f); CHECK(q != q && *errno_() == 33, "%s!sqrtf(-1): errno %d", dll_name[d], *errno_()); }
+        clear();
+        *errno_() = 77; matherr_calls = 0; set_matherr(on_matherr);
+        r = root(-4.0);
+        CHECK(r == 5.0 && matherr_calls == 1 && *errno_() == 77, "%s: _matherr for sqrt(-4): result %g, calls %d, errno %d", dll_name[d], r, matherr_calls, *errno_());
+        double (__cdecl *down)(double) = SYM(d, "floor");
+        down(-0.5); down(dbl(0x7FF8000000000000ull)); down(1e300);
+        CHECK(matherr_calls == 1, "%s: floor called _matherr", dll_name[d]);
+        set_matherr(NULL);
+        long (__cdecl *lround_)(double) = SYM(d, "lround"); long long (__cdecl *llroundf_)(float) = SYM(d, "llroundf");
+        if (lround_ && llroundf_) CHECK(lround_(2.5) == 3 && lround_(-2.5) == -3 && lround_(0.49999999999999994) == 0 && lround_(2147483647.5) == 0 && llroundf_(-0.5f) == -1 && llroundf_(8388609.0f) == 8388609, "%s: lround", dll_name[d]);
+    }
+    CHECK(tested == 28, "%d math functions found", tested);
+}
+
 int main(void)
 {
     dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
     if (!dll[0] || !dll[1]) { printf("FAIL: no C runtime\n"); return 1; }
     test_print();
     test_strings();
+    test_math();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_NUMBERS_1440 OK\n");
     return fails != 0;
 }
