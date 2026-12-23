@@ -3167,7 +3167,7 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
          * the resume that let the child run to ExitProcess failed instead of returning 0; tests/process.c ct_alt_entry) */
         bool gone = rthread_gone(t);
         if (!gone && p->u.process.pidfd >= 0) gone = pidfd_readable(p->u.process.pidfd, 250);
-        if (gone) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
+        if (gone) { if (resume) return __atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE); err = ERROR_ACCESS_DENIED; }
         tt_set_last_error(err); return (DWORD)-1;
     }
     uint32_t start = (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) & 1u) ? 1 : 0;

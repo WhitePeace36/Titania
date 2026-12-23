@@ -13,9 +13,11 @@
  *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
  *   keep:  with TITANIA_TEST_HB_ACCEPT_DELAY=40: queries do not connect to the child each time
+ *   ended: with TITANIA_TEST_HB_WORK_DELAY=200: calls that end the process they are made on, before it can answer
  *   closed: with TITANIA_TEST_HB_SENT_DELAY=30: what DuplicateHandle took out of a process or put into it is not held there after
  *          the call
- *   foreign: with TITANIA_TEST_HB_FOREIGN=1 (every other process counts as another Titania's): a refusal is not asked again
+ *   foreign: with TITANIA_TEST_HB_FOREIGN=1 (every other process counts as another Titania's; 2: found out only after its request was taken): a refusal
+ *          is not asked again and is no success
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -45,6 +47,8 @@ static NTSTATUS_ (WINAPI *pQueueApc)(HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG
 static NTSTATUS_ (WINAPI *pMapView)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, ULONG, ULONG, ULONG);
 static NTSTATUS_ (WINAPI *pUnmapView)(HANDLE, void *);
 static NTSTATUS_ (WINAPI *pQueryProcess)(HANDLE, ULONG, void *, ULONG, ULONG *);
+static NTSTATUS_ (WINAPI *pCreateThreadEx)(HANDLE *, ACCESS_MASK, void *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
+static NTSTATUS_ (WINAPI *pCreateUserThread)(HANDLE, void *, BOOLEAN, ULONG, SIZE_T, SIZE_T, void *, void *, HANDLE *, void *);
 
 static void CALLBACK child_apc(ULONG_PTR a) { if (a == 0x1234) InterlockedIncrement(&sh->apc_user); }
 static void CALLBACK child_apc3(ULONG_PTR a, ULONG_PTR b, ULONG_PTR c)
@@ -626,6 +630,8 @@ static int threads_of(DWORD pid)
     CloseHandle(s);
     return n;
 }
+static volatile LONG poke_end;
+static DWORD WINAPI poke(void *t) { for (int i = 0; i < 80 && !poke_end; i++) { SuspendThread(t); ResumeThread(t); Sleep(50); } return 0; }
 /* bug: a call that had been told it failed was done all the same, when the stop came while the child worked on it */
 static void test_late(void)
 {
@@ -640,6 +646,16 @@ static void test_late(void)
     SetLastError(0); CHECK(ResumeThread(w) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0); CHECK(SuspendThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0); CHECK(ResumeThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    /* bug: every signal to the waiting thread began its wait again: it did not give up while they came */
+    HANDLE pk = NULL, meth = NULL;
+    CHECK(DuplicateHandle(me, GetCurrentThread(), me, &meth, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    pk = CreateThread(NULL, 0, poke, meth, 0, NULL);
+    ULONGLONG t0 = GetTickCount64();
+    CHECK(SuspendThread(w) == (DWORD)-1);
+    t0 = GetTickCount64() - t0;
+    printf("%llu ms with signals\n", t0);
+    CHECK(t0 < 2000);
+    poke_end = 1; WaitForSingleObject(pk, INFINITE); CloseHandle(pk); CloseHandle(meth);
     linux_stop(pi.dwProcessId, FALSE);
     CHECK(pResumeProcess(p) == 0);
     CHECK(ResumeThread(w) == 0 && ResumeThread(pi.hThread) == 0);
@@ -702,6 +718,58 @@ static void test_late(void)
     CloseHandle(w);
     finish(&pi);
 }
+/* bug: a process that ended because of the call, before it had answered, made the call fail. As recorded on Windows 11 (sweep192
+ * remote.*, resume.*, each always so): the three ways to make a thread that ends the process at once, in a process that runs or
+ * has never run, give success and a handle to a thread of that process, whose exit code is the process's */
+static void test_ended(void)
+{
+    for (int i = 0; i < 12; i++) {
+        const BOOL new_process = i & 1, end_7 = i & 2;
+        PROCESS_INFORMATION pi; HANDLE t = NULL; DWORD pc = STILL_ACTIVE, tc = STILL_ACTIVE; NTSTATUS_ st = 0;
+        void *f = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), end_7 ? "ExitProcess" : "TerminateProcess"), *a = (void *)(LONG_PTR)(end_7 ? 7 : -1);
+        if (!start(self, "idle", new_process ? CREATE_SUSPENDED : 0, &pi)) return;
+        if (!new_process) CHECK(wait_for(&sh->ready));
+        SetLastError(0);
+        if (i < 4) t = CreateRemoteThread(pi.hProcess, NULL, 0, (LPTHREAD_START_ROUTINE)f, a, 0, NULL);
+        else if (i < 8) st = pCreateUserThread(pi.hProcess, NULL, FALSE, 0, 0, 0, f, a, &t, NULL);
+        else st = pCreateThreadEx(&t, THREAD_ALL_ACCESS, NULL, pi.hProcess, f, a, 0, 0, 0, 0, NULL);
+        const DWORD e = GetLastError();
+        if (!t || st || e) printf("%d: status %08lX, error %lu\n", i, (unsigned long)st, e);
+        CHECK(t && st == 0 && e == 0 && GetProcessIdOfThread(t) == pi.dwProcessId);
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &pc) && pc != STILL_ACTIVE);
+        CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &tc) && tc == pc && (!end_7 || pc == 7));
+        if (pc == STILL_ACTIVE) TerminateProcess(pi.hProcess, 1);
+        /* one that has ended */
+        CHECK(pResumeProcess(pi.hProcess) == (NTSTATUS_)0xC000010A && pSuspendProcess(pi.hProcess) == (NTSTATUS_)0xC000010A);
+        CHECK(ResumeThread(pi.hThread) == 0);
+        if (t) CloseHandle(t);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    PROCESS_INFORMATION pi; DWORD code; HANDLE t, w;
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    LPTHREAD_START_ROUTINE end = (LPTHREAD_START_ROUTINE)GetProcAddress(k, "ExitProcess");
+    for (int i = 1; i < 7; i++) {
+        const BOOL alone = i == 1 || i > 3;   /* its main thread is the only one */
+        if (!start(self, alone ? "nap" : "idle", 0, &pi)) return;
+        CHECK(wait_for(alone ? &sh->spin_tid : &sh->ready));
+        w = OpenThread(THREAD_ALL_ACCESS, FALSE, i == 5 ? pi.dwThreadId : (DWORD)sh->wait_tid); t = NULL;
+        SetLastError(0);
+        switch (i) {
+        case 1: CHECK(pSuspendProcess(pi.hProcess) == 0); sh->pad = 1; CHECK(pResumeProcess(pi.hProcess) == 0); break;
+        case 2: t = CreateRemoteThread(pi.hProcess, NULL, 0, end, (void *)55, CREATE_SUSPENDED, NULL); CHECK(t && ResumeThread(t) == 1); break;
+        case 3: CHECK(w && QueueUserAPC((PAPCFUNC)end, w, 55)); break;
+        case 4: CHECK(TerminateThread(pi.hThread, 55)); break;
+        case 5: CHECK(w && TerminateThread(w, 55)); break;
+        case 6: CHECK(SuspendThread(pi.hThread) == 0); sh->pad = 1; CHECK(ResumeThread(pi.hThread) == 1); break;
+        }
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == (i == 1 || i == 6 ? 7 : 55));
+        if (code == STILL_ACTIVE) TerminateProcess(pi.hProcess, 1);
+        if (t) { CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t); }
+        if (w) CloseHandle(w);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
 /* bug: DuplicateHandle returned while the other process still held what it had given or got, so a file that was closed since
  * could not be opened alone, and a named object was still there */
 static void test_closed(void)
@@ -753,6 +821,7 @@ static void test_foreign(void)
     t0 = GetTickCount64() - t0;
     printf("%llu ms for 80 refused queries\n", t0);
     CHECK(t0 < 1500);
+    CHECK(pResumeProcess(pi.hProcess) != 0);   /* (refused is not done, although it ends without an answer too) */
     finish(&pi);
 }
 static int linux_fds(DWORD pid)
@@ -850,6 +919,7 @@ int main(int argc, char **argv)
     pSuspendProcess = (void *)GetProcAddress(nt, "NtSuspendProcess"); pResumeProcess = (void *)GetProcAddress(nt, "NtResumeProcess");
     pSuspendThread = (void *)GetProcAddress(nt, "NtSuspendThread"); pResumeThread = (void *)GetProcAddress(nt, "NtResumeThread");
     pQueueApc = (void *)GetProcAddress(nt, "NtQueueApcThread");
+    pCreateThreadEx = (void *)GetProcAddress(nt, "NtCreateThreadEx"); pCreateUserThread = (void *)GetProcAddress(nt, "RtlCreateUserThread");
     pMapView = (void *)GetProcAddress(nt, "NtMapViewOfSection"); pUnmapView = (void *)GetProcAddress(nt, "NtUnmapViewOfSection");
     snprintf(map_name, sizeof map_name, "Local\\remote_state_1440_%lu", GetCurrentProcessId());
     HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *sh, map_name);
@@ -869,6 +939,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "askers")) test_askers();
     else if (!strcmp(mode, "closed")) test_closed();
     else if (!strcmp(mode, "foreign")) test_foreign();
+    else if (!strcmp(mode, "ended")) test_ended();
     else {
         test_creation_class(prog);
         test_created_suspended(prog, !cross);
