@@ -692,6 +692,7 @@ static void collect_cycle(tt_module *m)
         }
     }
     if (!inner[0]) return;   /* nothing m reaches holds m: no cycle through it */
+    if (m->refcount != inner[0]) return;   /* held from outside as well */
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     modlist_synchronize();
@@ -769,23 +770,30 @@ bool tt_loader::release_module(tt_module *m)
 }
 int tt_loader::refs_unsettled;
 bool tt_loader::forwarder_unattached;
-/* Can m be part of a cycle of DLLs that import each other? Then its count stays under the lock: any release may be the one
- * after which only the cycle holds itself (collect_cycle). Read section; what an initialised DLL needs only grows by
- * forwarders. shortcut: a DLL that imports another one of the program's is a "maybe", mark real cycles when that shows up. */
-static bool maybe_cyclic(const tt_module *m)
+/* Is there a cycle of DLLs that need each other? Any release may be the one after which only the cycle holds itself
+ * (collect_cycle), so from then on the counts of the program's DLLs stay under the lock. Asked where an edge is made: it
+ * closes a cycle when t leads back to owner. Imports: resolve_imports. Loader lock held. */
+bool tt_loader::import_cycles;
+void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
 {
-    if (m->pinned || m == tt_main_module) return false;
-    if (__atomic_load_n(&m->nfwd_deps, __ATOMIC_ACQUIRE)) return true;
-    for (int i = 0, n = __atomic_load_n(&m->nimport_deps, __ATOMIC_ACQUIRE); i < n; i++) {
-        const tt_module *d = __atomic_load_n(&m->import_deps[i], __ATOMIC_ACQUIRE);
-        if (!d->builtin && !d->pinned && d != tt_main_module) return true;
+    if (owner->builtin || owner == tt_main_module) return;
+    std::vector<tt_module *> seen{ t };
+    for (size_t i = 0; i < seen.size(); i++) {
+        if (seen[i] == owner) { __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST); return; }
+        std::vector<tt_module *> deps;
+        module_refs(seen[i], deps);
+        for (tt_module *d : deps)
+            if (!d->builtin && d != tt_main_module && std::find(seen.begin(), seen.end(), d) == seen.end()) seen.push_back(d);
     }
-    return false;
 }
 bool tt_loader::ref_unlocked(tt_module *m, int d)
 {
     if (__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST)) return false;
-    if (!m->builtin && (!__atomic_load_n(&m->initialized, __ATOMIC_ACQUIRE) || m->init_failed || module_dying(m) || maybe_cyclic(m))) return false;
+    if (!m->builtin) {
+        /* (exe_as_library: DONT_RESOLVE_DLL_REFERENCES says initialized before the last check that can refuse the load) */
+        if (!__atomic_load_n(&m->initialized, __ATOMIC_ACQUIRE) || m->exe_as_library || m->init_failed || module_dying(m)) return false;
+        if (__atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST) && !m->pinned && m != tt_main_module) return false;
+    }
     if (!module_ref_above_0(m, d)) return false;
     ldr_sync_refs(m);
     return true;

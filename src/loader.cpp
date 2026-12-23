@@ -6478,8 +6478,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
+                modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
-                modlist_synchronize();   /* (maybe_cyclic follows them) */
                 for (int i = 0; i < m->nfwd_deps; i++) release_and_collect(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 for (int i = 0; i < m->nimport_deps; i++) release_and_collect(m->import_deps[i]);   /* (resolve_imports succeeded) */
@@ -6666,6 +6666,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
                 tt_module **n = (tt_module **)realloc(owner->fwd_deps, (size_t)(owner->nfwd_deps + 1) * sizeof *n);
                 if (n) {
                     if (!t->initialized) __atomic_store_n(&forwarder_unattached, true, __ATOMIC_RELEASE);
+                    forwarder_edge(owner, t);
                     owner->fwd_deps = n; n[owner->nfwd_deps++] = t;
                     if (fwd_sink) { module_ref(t); fwd_sink->push_back({ owner, t, true }); }
                 } else { release_module(t); t = NULL; }
@@ -8110,6 +8111,7 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
     } else {
         tt_module **deps = (tt_module **)realloc(m->fwd_deps, (size_t)(m->nfwd_deps + 1) * sizeof *deps);
         if (!deps) { release_module(ls); return false; }
+        forwarder_edge(m, ls);
         m->fwd_deps = deps;
         m->fwd_deps[m->nfwd_deps++] = ls;
     }
@@ -8754,6 +8756,8 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     /* kept: init order, unload and the cycle collector walk these exact modules, never a by-name lookup (cheap on big
      * graphs; an SxS-redirected import may share its base name with another loaded DLL) */
     if (!loaded_deps.empty()) {
+        /* a cycle closes at the import of its member that is loaded first: the others, loaded for it, hold it already */
+        if (m != tt_main_module && m->refcount > 1) __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
         m->import_deps = (tt_module **)malloc(loaded_deps.size() * sizeof *m->import_deps);
         if (!m->import_deps) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }
         memcpy(m->import_deps, loaded_deps.data(), loaded_deps.size() * sizeof *m->import_deps);

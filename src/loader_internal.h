@@ -215,6 +215,8 @@ static inline bool module_ref_above_0(tt_module *m, int d)   /* false, nothing c
  * and LoadLibrary must have it loaded when they return. */
 extern int refs_unsettled;
 extern bool forwarder_unattached;   /* a forwarder ever named a DLL whose DllMain had not run yet: LoadLibrary of a builtin looks for such ones */
+extern bool import_cycles;
+void forwarder_edge(const tt_module *owner, tt_module *t);   /* before t joins owner->fwd_deps: does that close a cycle? */
 bool ref_unlocked(tt_module *m, int d);   /* one reference more (1) or less (-1) without the lock, in a read section; false: not possible */
 void refs_settle(void);                   /* after it, outside the read section */
 /* the loader entry's counts after m->refcount or m->pinned changed (pinned: -1 for good). A builtin's LoadCount says

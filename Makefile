@@ -1278,7 +1278,7 @@ $(BUILD)/tests/wave_918.exe: TEST_LIBS += -lusp10 -lole32 -loleaut32 -luuid -lgd
 $(BUILD)/tests/wave_927.exe: TEST_LIBS += -lusp10 -ldbghelp -lole32 -loleaut32 -luuid -lgdi32 -luser32
 $(BUILD)/tests/wave_847.exe: $(BUILD)/tests/unload_dep.dll
 $(BUILD)/tests/test_opt_u32_com_ldr_1440.exe: $(BUILD)/tests/unload_dep.dll
-$(BUILD)/tests/test_loader_speed_1440.exe: $(BUILD)/tests/unload_dll.dll
+$(BUILD)/tests/test_loader_speed_1440.exe: $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll
 $(BUILD)/tests/test_dll_headers_1440.exe: $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests/msi.exe   # msi_ca32.dll, msi_ca64.dll
 $(BUILD)/tests/media_misc_618.exe: TEST_LIBS += -lole32 -loleaut32 -luuid
 $(BUILD)/tests/com_task_wmi_619.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -ladvapi32 -lwintrust -lwbemuuid

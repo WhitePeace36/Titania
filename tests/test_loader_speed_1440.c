@@ -1,10 +1,14 @@
 /* The loader's hot paths.
  *   counts   GetModuleHandleEx, FreeLibrary and LoadLibrary of a loaded DLL do not need the loader lock while the count stays
  *            above 0 (Windows: LdrpFastpthReloadedDll, LdrpDecrementModuleLoadCountEx): another thread holds it meanwhile
+ *            (also of a DLL that imports another one of the program's)
+ *   refused  LoadLibraryEx(DONT_RESOLVE_DLL_REFERENCES) of an image that must be signed and is not: no handle to it, ever
  *   last     FreeLibrary that ends a DLL, with others in the middle of it: no handle to it any more, and it has ended when
  *            FreeLibrary returns, also while a thread start holds references for a moment
  *   log      LoadLibrary of a DLL that needs a missing one fails with 126, five times (run_tests.sh counts the log's lines)
- *   bench N T   N rounds of GetModuleHandleEx and FreeLibrary of kernel32 on each of T threads, for perf stat */
+ *   bench N T [WHAT]   N rounds of GetModuleHandleEx and FreeLibrary on each of T threads, for perf stat, of kernel32 or
+ *            WHAT: one, three (a DLL with that many of the program's below it), cycle (two DLLs that import each other);
+ *            benchload N T: LoadLibrary and FreeLibrary of kernel32 */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,15 +34,16 @@ static LONG count_of(HMODULE m)
 }
 
 /* ---- counts ---- */
-static HMODULE k32, dep;
-static void *k32_code, *dep_code;
+static HMODULE k32, dep, top;   /* top imports dep */
+static void *k32_code, *dep_code, *top_code;
 static const char *step = "";
 static DWORD WINAPI handle_pairs(void *n)
 {
     for (int i = 0; i < (int)(INT_PTR)n; i++) {
-        void *at = i & 1 ? k32_code : dep_code;
+        int which = i % (top ? 3 : 2);
         HMODULE m = NULL;
-        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, at, &m) || m != (i & 1 ? k32 : dep) || !FreeLibrary(m)) return 1;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, which == 0 ? dep_code : which == 1 ? k32_code : top_code, &m) ||
+            m != (which == 0 ? dep : which == 1 ? k32 : top) || !FreeLibrary(m)) return 1;
     }
     return 0;
 }
@@ -51,6 +56,7 @@ static DWORD WINAPI all_pairs(void *n)
         if (LoadLibraryA("kernel32.dll") != k32 || !FreeLibrary(k32)) return 2;
         step = "LoadLibrary and FreeLibrary of the program's DLL";
         if (LoadLibraryW(L"unload_dep.dll") != dep || !FreeLibrary(dep)) return 3;
+        if (LoadLibraryA("unload_dll.dll") != top || !FreeLibrary(top)) return 4;
     }
     step = "done";
     return 0;
@@ -75,8 +81,12 @@ static int counts(void)
     dep_code = (void *)GetProcAddress(dep, "dep_value");
     CHECK(dep && dep_code && lock && unlock, "set-up");
     if (fails) return 1;
-    LONG k0 = count_of(k32), d0 = count_of(dep);
-    CHECK(d0 == 1, "count of the DLL loaded once: %ld", d0);
+    CHECK(count_of(dep) == 1, "count of the DLL loaded once: %ld", count_of(dep));
+    top = LoadLibraryA("unload_dll.dll");
+    top_code = (void *)GetProcAddress(top, "main_value");
+    CHECK(top && top_code, "unload_dll.dll");
+    LONG k0 = count_of(k32), d0 = count_of(dep), t0 = count_of(top);
+    CHECK(d0 == 2 && t0 == 1, "counts of the DLL that another one imports, and of that one: %ld, %ld", d0, t0);
 
     ULONG_PTR cookie = 0;
     gate = CreateEventA(NULL, TRUE, FALSE, NULL);   /* the thread starts before the lock is taken: its start needs it */
@@ -93,13 +103,17 @@ static int counts(void)
     GetExitCodeThread(t, &w);
     CHECK(w == 0, "%s failed (%lu)", step, w);
     CloseHandle(t);
+    CHECK(count_of(top) == t0, "count %ld, before %ld", count_of(top), t0);
     CHECK(count_of(k32) == k0 && count_of(dep) == d0, "counts %ld and %ld, before %ld and %ld", count_of(k32), count_of(dep), k0, d0);
 
     HANDLE ts[8];   /* no change of eight threads is lost */
     for (int i = 0; i < 8; i++) ts[i] = CreateThread(NULL, 0, handle_pairs, (void *)4001, 0, NULL);
     CHECK(WaitForMultipleObjects(8, ts, TRUE, 10000) == WAIT_OBJECT_0, "eight threads");
     for (int i = 0; i < 8; i++) { GetExitCodeThread(ts[i], &w); CHECK(w == 0, "thread %d failed", i); CloseHandle(ts[i]); }
+    CHECK(count_of(top) == t0, "after eight threads: count %ld, before %ld", count_of(top), t0);
     CHECK(count_of(k32) == k0 && count_of(dep) == d0, "after eight threads: counts %ld and %ld, before %ld and %ld", count_of(k32), count_of(dep), k0, d0);
+    CHECK(FreeLibrary(top) && !GetModuleHandleA("unload_dll.dll") && count_of(dep) == 1, "the DLL that imports it is unloaded, its reference given back");
+    top = NULL;
     CHECK(FreeLibrary(dep) && !GetModuleHandleA("unload_dep.dll"), "the last reference unloads it");
 
     HMODULE m;   /* pinned stays pinned */
@@ -114,7 +128,7 @@ static int counts(void)
 }
 
 /* ---- last ---- */
-static HANDLE attaching, taker;
+static HANDLE attaching, taker, ending, asking;
 static volatile LONG hold_attach;
 static void NTAPI on_tls(void *inst, DWORD reason, void *reserved)
 {
@@ -126,16 +140,25 @@ static void NTAPI on_tls(void *inst, DWORD reason, void *reserved)
 __attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK tls_entry = on_tls;
 static DWORD WINAPI nothing(void *p) { (void)p; return 0; }
 static HMODULE taken = (HMODULE)1;
-static DWORD WINAPI take(void *at) { return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, at, &taken); }
+static DWORD WINAPI take(void *at)
+{
+    SetEvent(asking);   /* it runs: its start needs the loader lock */
+    WaitForSingleObject(ending, INFINITE);
+    SetEvent(asking);
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, at, &taken);
+}
 typedef struct { ULONG Flags; void *Full, *Base; void *DllBase; ULONG Size; } NOTE;
-static HMODULE going;
+static HMODULE going, early;
+static BOOL asked;
 static void CALLBACK on_dll(ULONG reason, const NOTE *d, void *ctx)
 {
     (void)ctx;
     if (reason != 2 || d->DllBase != going) return;
     going = NULL;
-    ResumeThread(taker);
-    WaitForSingleObject(taker, 150);   /* it asks for the DLL that is just ending (and may wait for this thread) */
+    SetEvent(ending);
+    asked = WaitForSingleObject(asking, 5000) == WAIT_OBJECT_0;
+    Sleep(100);   /* it asks for the DLL that is just ending (and may wait for this thread) */
+    early = taken;
 }
 static int last(void)
 {
@@ -157,11 +180,15 @@ static int last(void)
     dep_code = (void *)GetProcAddress(dep, "dep_value");
     LONG (WINAPI *reg)(ULONG, void *, void *, void **) = (void *)GetProcAddress(GetModuleHandleA("ntdll"), "LdrRegisterDllNotification");
     void *cookie = NULL;
-    taker = CreateThread(NULL, 0, take, dep_code, CREATE_SUSPENDED, NULL);
+    ending = CreateEventA(NULL, FALSE, FALSE, NULL);
+    asking = CreateEventA(NULL, FALSE, FALSE, NULL);
+    taker = CreateThread(NULL, 0, take, dep_code, 0, NULL);
+    CHECK(WaitForSingleObject(asking, 5000) == WAIT_OBJECT_0, "the other thread does not start");
     CHECK(reg && reg(0, (void *)on_dll, NULL, &cookie) == 0, "LdrRegisterDllNotification");
     going = dep;
     CHECK(FreeLibrary(dep), "FreeLibrary");
     CHECK(!going, "no notification of the unload");
+    CHECK(asked && (!early || early == (HMODULE)1), "while it was ending: asked %d, handle %p", asked, (void *)early);
     CHECK(WaitForSingleObject(taker, 5000) == WAIT_OBJECT_0, "the other thread does not end");
     DWORD got = 1;
     GetExitCodeThread(taker, &got);
@@ -169,22 +196,57 @@ static int last(void)
     return 0;
 }
 
-/* ---- log ---- */
-static int log_lines(void)
+/* ---- copies of a DLL with changes ---- */
+static char path[MAX_PATH];
+static void copy_as(const char *from, const char *name, const char *import, WORD characteristics)   /* to path, in the temporary directory */
 {
-    static char d[4 << 20], path[MAX_PATH];
+    static char d[4 << 20];
     DWORD n = 0, done = 0;
-    HANDLE f = CreateFileA("unload_dll.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    CHECK(ReadFile(f, d, sizeof d, &n, NULL) && n > 0 && n < sizeof d, "unload_dll.dll: %lu", GetLastError());
+    HANDLE f = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(ReadFile(f, d, sizeof d, &n, NULL) && n > 0 && n < sizeof d, "%s: %lu", from, GetLastError());
     CloseHandle(f);
-    int named = 0;   /* it needs a DLL that is not there */
-    for (DWORD i = 0; i + 14 < n; i++) if (!memcmp(d + i, "unload_dep.dll", 15)) { memcpy(d + i, "unload_zzz", 10); named++; }
-    CHECK(named, "no import to rename");
+    int named = 0;   /* import: what it needs in place of unload_dep.dll */
+    for (DWORD i = 0; import && i + 14 < n; i++) if (!memcmp(d + i, "unload_dep.dll", 15)) { memcpy(d + i, import, 14); named++; }
+    CHECK(!import || named, "no import to rename");
+    ((IMAGE_NT_HEADERS *)(d + ((IMAGE_DOS_HEADER *)d)->e_lfanew))->OptionalHeader.DllCharacteristics |= characteristics;
     GetTempPathA(sizeof path - 20, path);
-    strcat(path, "tt_needs_zzz.dll");
+    strcat(path, name);
     f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(WriteFile(f, d, n, &done, NULL) && done == n, "%s: %lu", path, GetLastError());
     CloseHandle(f);
+}
+
+/* ---- refused ---- */
+static volatile LONG loads_over;
+static DWORD WINAPI ask_always(void *got)
+{
+    HMODULE m;
+    SetEvent(ready);
+    while (!loads_over) if (GetModuleHandleExA(0, "tt_unsigned.dll", &m)) ++*(LONG *)got;   /* (m is never used: its memory may be gone) */
+    return 0;
+}
+static int refused(void)
+{
+    LONG got = 0;
+    copy_as("unload_dep.dll", "tt_unsigned.dll", NULL, 0x80 /* IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY */);
+    ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, ask_always, &got, 0, NULL);
+    WaitForSingleObject(ready, 5000);
+    for (int i = 0; i < 600; i++) {
+        HMODULE m = LoadLibraryExA(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+        if (m || GetLastError() != ERROR_INVALID_IMAGE_HASH) { CHECK(0, "load %d: %p, error %lu", i, (void *)m, GetLastError()); break; }
+    }
+    loads_over = 1;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "the asking thread does not end");
+    CHECK(!got, "%ld handles to a DLL whose load was refused", got);
+    DeleteFileA(path);
+    return 0;
+}
+
+/* ---- log ---- */
+static int log_lines(void)
+{
+    copy_as("unload_dll.dll", "tt_needs_zzz.dll", "unload_zzz.dll", 0);   /* it needs a DLL that is not there */
     for (int i = 0; i < 5; i++) {
         SetLastError(0);
         HMODULE m = LoadLibraryA(path);
@@ -205,7 +267,17 @@ int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
     if (!strncmp(mode, "bench", 5) && argc > 3) {
+        const char *what = argc > 4 ? argv[4] : "";
         k32_code = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "GetTickCount");
+        if (!strcmp(what, "one")) k32_code = (void *)GetProcAddress(LoadLibraryA("unload_dll.dll"), "main_value");
+        if (!strcmp(what, "cycle")) k32_code = (void *)GetProcAddress(LoadLibraryA("unload_cyc_a.dll"), "cyc_a");
+        if (!strcmp(what, "three")) {
+            copy_as("unload_dll.dll", "unload_zz1.dll", NULL, 0);
+            copy_as("unload_dll.dll", "unload_zz2.dll", "unload_zz1.dll", 0);
+            copy_as("unload_dll.dll", "unload_zz3.dll", "unload_zz2.dll", 0);
+            k32_code = (void *)GetProcAddress(LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH), "main_value");
+        }
+        CHECK(k32_code, "%s: %lu", what, GetLastError());
         HANDLE t[64];
         int n = atoi(argv[3]);
         LARGE_INTEGER a, b, hz;
@@ -215,9 +287,10 @@ int main(int argc, char **argv)
         WaitForMultipleObjects(n, t, TRUE, INFINITE);
         QueryPerformanceCounter(&b);
         printf("%d threads: %.2f million pairs a second\n", n, (double)atoi(argv[2]) * n / ((double)(b.QuadPart - a.QuadPart) / hz.QuadPart) / 1e6);
-        return 0;
+        return fails;
     }
     if (!strcmp(mode, "counts")) counts();
+    else if (!strcmp(mode, "refused")) refused();
     else if (!strcmp(mode, "last")) last();
     else if (!strcmp(mode, "log")) log_lines();
     else CHECK(0, "mode '%s'", mode);
