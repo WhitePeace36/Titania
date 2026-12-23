@@ -188,19 +188,23 @@ done
 mkdir -p "$D/e/q"
 (
     set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
-    eval "$(sed -n '/^_par_exec_queue() {/,/^}/p; /^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
+    eval "$(sed -n '/^built() {/p; /^_par_exec_queue() {/,/^}/p; /^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
     end=$(sed -n '/^\[ -n "$skipped" \] &&/,$p' tests/run_tests.sh)
     PAR_ACTIVE=1 PAR_TAIL= PAR_QSEQ=0 PAR_GROUP= PAR_DIR=$D/e PAR_RT= nlog=0 pass=0 fail=0 skip=0 skipped= T=$(realpath --relative-to=. "$D")
     run "ends well" "T OK" sh -c 'echo T OK'
     run "pool skip" "T OK" skip="T SKIP" sh -c 'echo T SKIP'
     _par_exec_queue "$D/e/q" 2 >/dev/null
+    B=$D/b; mkdir "$B"; touch "$B/a.o" "$B/titania"; BUILT=$(built)
     (eval "$end") >"$D/v-end"; echo $? >"$D/rc-end"
+    (echo x >"$B/a.o"; echo x >"$B/new.o"; eval "$end") >"$D/v-endbuilt"; echo $? >"$D/rc-endbuilt"; BUILT=$(built)
     (cannot_run "no server" "it did not start"; eval "$end") >"$D/v-endfail"; echo $? >"$D/rc-endfail"
 )
 ck "end: the pool's skip is counted" 'grep -qx "== 1 passed, 0 failed, 1 skipped" "$D/v-end"' || cat "$D/v-end"
 ck "end: the pool's skip is listed" 'grep -q "^== skipped, not passed:" "$D/v-end" && grep -q "^ *pool skip: T SKIP" "$D/v-end"' || cat "$D/v-end"
 ck "end: a skip is no failure (exit code 0)" '[ "$(cat "$D/rc-end")" = 0 ]'
 ck "end: cannot_run counts as a failure" 'grep -qx "== 1 passed, 1 failed, 1 skipped" "$D/v-endfail"' || cat "$D/v-endfail"
+ck "end: a test that writes objects into the build folder is a failure (STOOL-1)" '[ "$(cat "$D/rc-endbuilt")" = 1 ] && grep -qx "== 1 passed, 1 failed, 1 skipped" "$D/v-endbuilt" &&
+    grep -q "^  FAIL  .*a test wrote into it, build again: a.o (.* new.o (.* 2 bytes) $" "$D/v-endbuilt"' || cat "$D/v-endbuilt"
 ck "end: a failure ends the runner with 1" '[ "$(cat "$D/rc-endfail")" = 1 ]'
 
 # 3e. TITANIA_TEST_ONLY: selected gives grep -E's answer for names written out, names with a variable and filters only grep
