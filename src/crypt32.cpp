@@ -903,7 +903,7 @@ std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "01234
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
 DWORD save_err(int e);
 bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only = false);
-[[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d);
+[[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d, bool readonly_too = false);
 std::string unix_of(const std::string &win);
 /* CurrentUser\My keeps its certificates as files, each the serialized element the registry would hold under its
  * SHA-1 (Windows: %APPDATA%\Microsoft\SystemCertificates\My\Certificates; its CRLs and CTLs stay in the registry) */
@@ -1355,19 +1355,22 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
 DWORD save_err(int e) { return e == EDQUOT || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : e == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(e); }
 /* A new file takes the place of the old one, which is whole at any time, and gets its mode. Where that would change the
  * owner or the directory is closed to us: in place, as Windows writes. */
-DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
+DWORD write_unix(const std::string &path, const std::vector<BYTE> &d, bool readonly_too)
 {
     struct stat st;
     bool had = !lstat(path.c_str(), &st) && S_ISREG(st.st_mode);
-    if (had && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
+    if (had && !readonly_too && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
     if (had && (st.st_uid != geteuid() || st.st_gid != getegid() || access(path.substr(0, path.rfind('/') + 1).c_str(), W_OK | X_OK))) {
+        /* shortcut: Windows still has it open for writing; here it is writable for others during the save, and stays so if
+         * the process is killed in it. Keep the descriptor of CertOpenStore if that ever matters */
+        const bool ro = readonly_too && access(path.c_str(), W_OK) && !chmod(path.c_str(), (st.st_mode | S_IWUSR) & 07777);
         char *win = tt_unix_to_win(path.c_str());
         HANDLE h = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
             u2w(win ? win : "").data(), 0xC0000000 /* GENERIC_READ | GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         free(win);
-        if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
-        DWORD err = write_handle(h, d, true);
-        api<handle_t>("kernel32", "CloseHandle")(h);
+        DWORD err = h == INVALID_HANDLE_VALUE ? tt_get_last_error() : write_handle(h, d, true);
+        if (h != INVALID_HANDLE_VALUE) api<handle_t>("kernel32", "CloseHandle")(h);
+        if (ro) (void)!chmod(path.c_str(), st.st_mode & 07777);
         return err;
     }
     if (!tt_write_file_atomic(path.c_str(), d.data(), d.size(), had ? st.st_mode & 0777 : 0644, true)) return save_err(errno);
@@ -1388,7 +1391,8 @@ DWORD file_save(store *s, bool force)
     uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
     if (!force && gen <= s->flushed_gen) return 0;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
-    DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d);
+    /* a file that became read-only after the open is still written (run9/sweep132 q1440.certstore.file.commit_enable.became_readonly.*) */
+    DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d, true);
     if (!err && gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
     return err;
 }
@@ -1713,6 +1717,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             if ((flags & OPEN_EXISTING) && !exists) { store_release(s); *err = ERROR_FILE_NOT_FOUND; return nullptr; }
             if ((flags & OPEN_CREATE_NEW) && exists) { store_release(s); *err = ERROR_FILE_EXISTS; return nullptr; }
             if (exists && !read_unix(s->path, f)) { store_release(s); *err = ERROR_ACCESS_DENIED; return nullptr; }
+            if (exists && s->commit && access(s->path.c_str(), W_OK)) { *err = save_err(errno); store_release(s); return nullptr; }   /* run16/sweep163 q1440.rostore.readonly_attribute.commit_enable*: 5 */
             if (!exists && !s->readonly && s->commit) if (DWORD e = write_unix(s->path, store_serialized(s))) { store_release(s); *err = e; return nullptr; }
             size_t dot = win.rfind('.');
             if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;

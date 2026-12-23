@@ -465,7 +465,7 @@ static void test_full(void)
 }
 
 /* ---- made by the script: link.sst -> real/target.sst (mode 664), closed\in.sst (an empty file in a directory without write
- * permission: written in place) */
+ * permission: written in place), closed\ro.sst (the same, read-only after the open) */
 static void test_links(void)
 {
     WCHAR p[MAX_PATH];
@@ -474,13 +474,44 @@ static void test_links(void)
     CHECK(s && add(s, a, CERT_STORE_ADD_NEW) && commit(s) && CertCloseStore(s, 0) && certs_in(p) == 1);
     s = file_store(in_dir(p, L"closed\\in.sst"), 0);
     CHECK(s && add(s, a, CERT_STORE_ADD_NEW) && commit(s) && add(s, b, CERT_STORE_ADD_NEW) && CertCloseStore(s, 0) && certs_in(p) == 2);
+    /* a file the open itself made, read-only after it: written (run16/sweep163 q1440.rostore.created.*) */
     s = file_store(in_dir(p, L"ro.sst"), 0);
     CHECK(s && add(s, a, CERT_STORE_ADD_NEW) && commit(s));
     CHECK(SetFileAttributesW(p, FILE_ATTRIBUTE_READONLY));
-    CHECK(add(s, b, CERT_STORE_ADD_NEW));
-    FAILS(commit(s), ERROR_ACCESS_DENIED);
-    CHECK(certs_in(p) == 1);
-    FAILS(CertCloseStore(s, 0), ERROR_ACCESS_DENIED);
+    CHECK(add(s, b, CERT_STORE_ADD_NEW) && commit(s) && certs_in(p) == 2);
+    CHECK(CertCloseStore(s, 0));
+    /* a file that was there: run9/sweep132 q1440.certstore.file.commit_enable.became_readonly.* */
+    static const WCHAR *const names[] = { L"ro_commit.sst", L"ro_delete.sst", L"ro_close.sst" };
+    for (int i = 0; i < 3; i++) {
+        s = file_store(in_dir(p, names[i]), 0);
+        CHECK(s && add(s, a, CERT_STORE_ADD_NEW) && commit(s) && CertCloseStore(s, 0));
+        s = file_store(p, CERT_STORE_OPEN_EXISTING_FLAG);
+        CHECK(s && SetFileAttributesW(p, FILE_ATTRIBUTE_READONLY));
+        if (i == 0) CHECK(add(s, b, CERT_STORE_ADD_NEW) && commit(s) && certs_in(p) == 2);                   /* .add_then_COMMIT */
+        if (i == 1) CHECK(CertDeleteCertificateFromStore(CertEnumCertificatesInStore(s, NULL)));   /* .delete */
+        if (i == 2) CHECK(add(s, b, CERT_STORE_ADD_NEW));                                          /* .add_then_close */
+        CHECK(CertCloseStore(s, 0) && certs_in(p) == (i == 1 ? 0 : 2));
+        CHECK(GetFileAttributesW(p) & FILE_ATTRIBUTE_READONLY);
+    }
+    s = file_store(in_dir(p, L"closed\\ro.sst"), 0);   /* written in place (bug: 5 there, also for a file of another group) */
+    CHECK(s && SetFileAttributesW(p, FILE_ATTRIBUTE_READONLY));
+    CHECK(add(s, a, CERT_STORE_ADD_NEW) && commit(s));
+    CHECK(CertCloseStore(s, 0) && certs_in(p) == 1);
+    CHECK(GetFileAttributesW(p) & FILE_ATTRIBUTE_READONLY);
+    in_dir(p, names[2]);
+    /* read-only before the open: refused there, nothing changes (run16/sweep163 q1440.rostore.readonly_attribute.commit_enable*.open) */
+    for (int k = 0; k < 2; k++) {
+        SetLastError(0);
+        s = file_store(p, k ? CERT_STORE_OPEN_EXISTING_FLAG : 0);
+        DWORD e = GetLastError();
+        CHECK(!s && e == ERROR_ACCESS_DENIED);
+        CHECK(certs_in(p) == 2 && GetFileAttributesW(p) & FILE_ATTRIBUTE_READONLY);
+    }
+    /* CertSaveStore to a file name keeps refusing it: 5, nothing written */
+    s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(s && add(s, a, CERT_STORE_ADD_NEW));
+    FAILS(CertSaveStore(s, X509_ASN_ENCODING, CERT_STORE_SAVE_AS_STORE, CERT_STORE_SAVE_TO_FILENAME_W, p, 0), ERROR_ACCESS_DENIED);
+    CHECK(certs_in(p) == 2 && CertCloseStore(s, 0));
 }
 
 int main(int argc, char **argv)

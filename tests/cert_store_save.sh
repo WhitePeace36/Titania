@@ -23,7 +23,7 @@ export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx" "$T/f" "$T/f/real" "$T/mnt"
 if [ $rc != 0 ] || ! tr -d '\r' <"$T/out" | grep -q "^plain OK"; then fail=1; echo "plain (exit code $rc):"; cat "$T/out"; tail -3 "$T/err"; fi
 # an existing file keeps its mode, a link stays a link
 : >"$T/f/real/target.sst"; chmod 664 "$T/f/real/target.sst"; ln -s real/target.sst "$T/f/link.sst"
-mkdir "$T/f/closed"; : >"$T/f/closed/in.sst"; chmod 555 "$T/f/closed"
+mkdir "$T/f/closed"; : >"$T/f/closed/in.sst"; : >"$T/f/closed/ro.sst"; chmod 555 "$T/f/closed"
 step links "Z:$T/f"
 chmod 755 "$T/f/closed"
 [ -L "$T/f/link.sst" ] && [ -s "$T/f/real/target.sst" ] || { fail=1; echo "the link was replaced or its file is empty"; }
