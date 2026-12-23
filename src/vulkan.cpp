@@ -2538,10 +2538,11 @@ static void ext_copy_sa(const void *sa, bool *inherit, std::vector<BYTE> *sd_raw
     sd_raw->clear();
     if (!sa) return;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(sa, TT_64 ? 24 : 12, &pst)) return;
-    *inherit = tt_sa_inherit(sa);
-    if (tt_sa_check(sa) == 0)
-        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_KMT_NT_KIND, sa, sd_raw);
+    struct SA { DWORD len; const void *sd; BOOL inherit; } own;
+    /* what cannot be read or is refused becomes an empty DACL (bug: the export had no descriptor, open to everyone) */
+    if (!tt_probe_read_val((const SA *)sa, &own, &pst)) own = { sizeof own, sa, FALSE };
+    *inherit = own.inherit;
+    tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_KMT_NT_KIND, &own, sd_raw);
 }
 
 static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatProperties2 real_fn,
