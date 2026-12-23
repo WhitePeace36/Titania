@@ -296,6 +296,12 @@ best-fit data at build time: decoding tables plus best-fit differences (about 27
 Unicode-to-code-page direction is built on first use per code page. Terminal I/O of console
 programs is converted from/to the console code pages.
 
+**Console input** (`src/console_input.cpp`). One queue of records serves `ReadConsoleInput`, `ReadConsole`, `ReadFile`,
+`_getch` and waits on the handle. Whatever arrives (typed keys, `WriteConsoleInput`) is handed to the oldest waiting read
+inside the call that brought it, as conhost does, so a later read never gets in first. Only one thread reads the terminal at
+a time: a waiting read, or for a pending `WaitForSingleObject` the watch thread, in raw mode only while it waits. What a read
+leaves over stays for the next one: the rest of a line, and the rest of the bytes of a character that did not fit (`mb_rem`).
+
 ## Structured exception handling (`src/seh.cpp`, `src/seh_asm.S`)
 
 A complete x64 SEH implementation:

@@ -988,6 +988,7 @@ static void exit_teardown(int code)
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
+    { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode (console_input.cpp) */
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
@@ -1218,6 +1219,7 @@ void tt_process::freeze_gate(tt_thread *t)
 extern void tt_io_thread_exit(tt_thread *);
 extern void tt_reg_thread_exit(tt_thread *t);     /* registry.cpp */
 extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp */
+extern void tt_console_thread_gone(tt_thread *t); /* console_input.cpp */
 /* what tt_thread_finished does for a thread that ends itself, for one stopped for good (off suspend_lock) */
 static void rundown_owned(tt_thread *t)
 {
@@ -1228,6 +1230,7 @@ static void rundown_owned(tt_thread *t)
 void tt_process::rundown_terminated(tt_thread *t)
 {
     thread_teardown_subsys(t);
+    ::tt_console_thread_gone(t);
     ::tt_io_thread_exit(t);
     rundown_owned(t);
 }

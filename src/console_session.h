@@ -59,10 +59,14 @@ int tt_console_obj_export_fd(const tt_object *o);         /* dup'd shm fd or -1 
 tt_object *tt_console_obj_import(uint32_t kind, int fd);  /* takes ownership of fd */
 int tt_console_raw_kind(HANDLE h);                        /* 'i'/'o' even when detached (GetFileType) */
 bool tt_console_is_any_handle(HANDLE h);                  /* true for CIB/CSB/CONDRV_* or tty */
+/* the number a console call reports: its work is done when a bad pointer raises (sweep119 concount); a call that failed
+ * only clears it. No lock held. Returns ok */
+BOOL tt_console_report(DWORD *count, DWORD v, BOOL ok);
 extern "C" WINAPI bool tt_console_obj_signaled(const tt_object *o);
 
 /* Helpers in console_input.cpp / kernel32.cpp / kernel32_more.cpp / hbroker.cpp / spawn.cpp */
 void tt_console_input_clear(void);
+bool tt_console_tty_claim(bool take);                     /* the one reader of the terminal on stdin; false: another one is */
 void tt_ctrl_handlers_reset(void);
 int tt_hbroker_console_fd(pid_t pid, DWORD *err_out);
 bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h);
@@ -70,7 +74,7 @@ bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows);
 bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_fd_out, int *out_fd_out);
 int tt_pcon_in_fd(void);
 int tt_pcon_out_fd(void);
-void tt_console_pcon_echo(const WCHAR *s, size_t n);
+void tt_console_echo(const WCHAR *s, size_t n);           /* the console shows what a line read collects */
 
 /* tt_spawn_console_info flags */
 static constexpr uint32_t TT_SCON_NO_WINDOW      = 1u;

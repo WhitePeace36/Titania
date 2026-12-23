@@ -10,6 +10,7 @@
 #include "frame_trace.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/mb_tail.h"
 #include "util/rwlock.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
@@ -1545,13 +1546,13 @@ static inline bool seekable(tt_object *o, int fd)
 }
 /* The terminal speaks UTF-8, a console program its console code pages (the OEM code page unless it
  * calls SetConsole(Output)CP): bytes written to a terminal std handle are converted from the output
- * code page, bytes read from the terminal to the input one, as conhost shows and delivers them.
+ * code page, bytes read from the terminal to the input one (console_input.cpp), as conhost shows and delivers them.
  * WriteConsoleW writes UTF-8 itself (tt_console_raw). Redirected handles are left alone. */
 __thread bool tt_console_raw;
-static bool console_conv(int fd, bool output)
+static bool console_conv(int fd)
 {
-    if (fd < 0 || fd > 2 || (output ? fd == 0 : fd != 0) || tt_console_raw) return false;
-    if (tt_console_cp(output) == 65001) return false;
+    if (fd < 1 || fd > 2 || tt_console_raw) return false;
+    if (tt_console_cp(true) == 65001) return false;
     static int tty[3] = { -1, -1, -1 };   /* the std descriptors' terminals do not change (as tt_console_written) */
     if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
     return tty[fd] == 1;
@@ -1559,7 +1560,7 @@ static bool console_conv(int fd, bool output)
 /* Writes keep a DBCS lead byte that ends one WriteFile for the next one, per handle, as conhost does, and
  * convert with the length (bugs: an embedded NUL cut the rest of the buffer off while n was reported
  * written; a lead byte and its trail byte in two writes became two default characters) */
-static pthread_mutex_t console_wlock = PTHREAD_MUTEX_INITIALIZER, console_rlock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t console_wlock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char console_lead[3];
 static ssize_t console_write(int fd, const void *buf, DWORD n)
 {
@@ -1571,18 +1572,10 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
         std::string staged((const char *)buf + done, chunk);   /* copy guest memory outside console_wlock */
         tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
         unsigned cp = tt_console_cp(true);
-        const cp_table *t = tt_cp_find(cp);
         std::string in;
         if (console_lead[fd]) { in += (char)console_lead[fd]; console_lead[fd] = 0; }
         in.append(staged);
-        if (t && t->maxchar == 2) {   /* a lead byte at the very end waits */
-            size_t i = 0;
-            while (i < in.size()) {
-                if (!tt_cp_lead(t, (unsigned char)in[i])) { i++; continue; }
-                if (i + 1 == in.size()) { console_lead[fd] = (unsigned char)in[i]; in.pop_back(); break; }
-                i += 2;
-            }
-        }
+        if (tt_mb_tail(cp, in.data(), in.size())) { console_lead[fd] = (unsigned char)in.back(); in.pop_back(); }   /* a lead byte at the very end waits */
         std::string u;
         if (!in.empty()) {
             int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
@@ -1599,94 +1592,6 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
         done += chunk;
     }
     return (ssize_t)n;
-}
-/* Reads: the start of a UTF-8 sequence a read cut off waits, and converted input beyond n is kept for the
- * next read (bugs: unsynchronised state; the rest of a long line was dropped) */
-static char console_pending[8];
-static size_t console_npending;
-static std::string console_out;
-static ssize_t console_read(int fd, void *buf, DWORD n)
-{
-    if (!n) return 0;
-    size_t cap = std::min<size_t>(n, 1u << 20);
-    if (!buf || !tt_mem_writable(buf, cap)) { errno = EFAULT; return -1; }
-    std::vector<char> raw(cap + sizeof console_pending);
-    std::string out_chunk;
-    size_t got = 0, end = 0;
-    {
-        tt::ScopedLock l(console_rlock);
-        if (!console_out.empty()) {
-            size_t k = std::min<size_t>(cap, console_out.size());
-            out_chunk.assign(console_out, 0, k);
-            console_out.erase(0, k);
-        } else {
-            got = console_npending;
-            if (got) memcpy(raw.data(), console_pending, got);
-            console_npending = 0;
-        }
-    }
-    if (!out_chunk.empty()) {
-        memcpy(buf, out_chunk.data(), out_chunk.size());
-        return (ssize_t)out_chunk.size();
-    }
-    tt::SyncIo sio;   /* a terminal read: CancelSynchronousIo ends it (outside console_rlock) */
-    uint8_t tty = tt::SyncIo::NO_NOWAIT;   /* (a terminal refuses RWF_NOWAIT) */
-    for (;;) {
-        ssize_t r = sio.read(fd, raw.data() + got, cap, &tty);
-        if (r < 0) {
-            int e = errno;
-            if (got) {
-                tt::ScopedLock l(console_rlock);
-                size_t keep = std::min(got, sizeof console_pending);
-                memcpy(console_pending, raw.data(), keep);
-                console_npending = keep;
-            }
-            errno = e;
-            return -1;
-        }
-        got += (size_t)r;
-        end = got;   /* an incomplete last sequence waits for the next read */
-        for (size_t k = 1; k <= 3 && k <= got; k++) {
-            unsigned char c = (unsigned char)raw[got - k];
-            if ((c & 0xC0) == 0x80) continue;
-            int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if ((size_t)len > k) end = got - k;
-            break;
-        }
-        if (end || !r) break;   /* something complete, or the end of the input */
-        if (got + cap > raw.size()) raw.resize(got + cap);
-    }
-    if (!end) {
-        if (got) {
-            tt::ScopedLock l(console_rlock);
-            size_t keep = std::min(got, sizeof console_pending);
-            memcpy(console_pending, raw.data(), keep);
-            console_npending = keep;
-        }
-        return 0;
-    }
-    unsigned cp = tt_console_cp(false);
-    int wn = tt_utf8_to_utf16(raw.data(), (int)end, nullptr, 0);
-    std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
-    if (wn > 0) tt_utf8_to_utf16(raw.data(), (int)end, w.data(), wn);
-    int k = wn > 0 ? tt_utf16_to_mb(cp, w.data(), wn, nullptr, 0) : 0;
-    std::string o;
-    if (k > 0) {
-        o.resize((size_t)k);
-        tt_utf16_to_mb(cp, w.data(), wn, &o[0], k);
-    }
-    size_t give = std::min<size_t>(cap, o.size());
-    {
-        tt::ScopedLock l(console_rlock);
-        if (got > end) {
-            size_t keep = std::min(got - end, sizeof console_pending);
-            memcpy(console_pending, raw.data() + end, keep);
-            console_npending = keep;
-        }
-        if (give < o.size()) console_out.append(o, give, std::string::npos);
-    }
-    if (give) memcpy(buf, o.data(), give);
-    return (ssize_t)give;
 }
 /* Byte-range locks are mandatory for transfers (rules at the lock code below). Testing costs two loads while no
  * process holds a lock: the number of files this process has locks on, and the session's total from the shared
@@ -1749,12 +1654,15 @@ static int64_t read_rest(int fd, void *buf, DWORD n, int64_t r, off_t at)
     return r;
 }
 /* key: NtReadFile's Key (0 for ReadFile): the transfer may enter exclusive locks its handle took with that key */
+bool tt_console_is_input_fd(int fd);                                  /* console_input.cpp */
+ssize_t tt_console_read_bytes(void *buf, DWORD n, bool file);
 static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
-    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE); int fd = o ? o->u.file.fd : -1;
     if (!o) {   /* the input buffer of a console without a terminal (console_input.cpp) */
         extern bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok);
         BOOL ok; if (tt_console_input_read(h, buf, n, nread, &ok)) return ok;
+        file_handle(h);   /* the error */
         return FALSE;
     }
     /* bad or partially unwritable buffer: ERROR_NOACCESS before touching the file (Win11 probes full range) */
@@ -1811,7 +1719,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
-    else if (!ov && console_conv(fd, false)) r = console_read(fd, buf, n);
+    else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(buf, n, true);
     else if (sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
     else { do r = read(fd, buf, first); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, -1); }
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); set_file_win_err(e); if (nread) *nread = 0; return FALSE; }
@@ -1960,10 +1868,11 @@ static int64_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
 }
 static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
 {
-    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE); int fd = o ? o->u.file.fd : -1;
     if (!o) {   /* an off-screen console screen buffer (console_output.cpp) */
         extern bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok);
         BOOL ok; if (tt_console_buffer_write(h, buf, n, written, &ok)) return ok;
+        file_handle(h);   /* the error */
         return FALSE;
     }
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER) */
@@ -2013,7 +1922,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         r = write_rest(fd, buf, n, r, at);
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
-    else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
+    else if (!ov && console_conv(fd)) r = console_write(fd, buf, n);
     else if (!o->u.file.append && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else if (to_end) r = write_at_end(fd, buf, n, !o->u.file.overlapped);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
@@ -3603,18 +3512,6 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     return TRUE;
 }
 
-/* WriteConsole: console_output.cpp */
-static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c)
-{
-    (void)c;
-    extern int tt_console_kind(HANDLE h);
-    if (tt_console_kind(h) == 'i') {
-        if (n && (!b || !tt_mem_writable(b, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (r && !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
-    return tt_ReadFile(h, b, n, r, NULL);
-}
-
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CreateFileA)
 TT_NT_BRIDGE(CreateFileW)
@@ -3637,11 +3534,10 @@ TT_NT_BRIDGE(GetFileTime)
 TT_NT_BRIDGE(SetFileTime)
 TT_NT_BRIDGE(GetFileInformationByHandleEx)
 TT_NT_BRIDGE(SetFileInformationByHandle)
-TT_NT_BRIDGE(ReadConsoleA)
 TT_EXPORTS("kernel32", file, TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFileSizeA), TT_X(GetVolumePathNameW), TT_X(GetVolumePathNameA),
     TT_X(GetVolumeNameForVolumeMountPointA), TT_X(GetVolumeNameForVolumeMountPointW), TT_X(GetStdHandle), TT_X(SetStdHandle),
     TT_XNT(CreateFileA), TT_XNT(CreateFileW), TT_XNT(CreateFile2), TT_XNT(ReadFile), TT_XNT(WriteFile), TT_XNT(ReadFileEx), TT_XNT(WriteFileEx), TT_XNT(ReadFileScatter), TT_XNT(WriteFileGather), TT_X(GetVolumeInformationByHandleW),
     TT_XNT(SetFilePointer), TT_XNT(SetFilePointerEx), TT_XNT(GetFileSize), TT_XNT(GetFileSizeEx), TT_XNT(GetFileType), TT_XNT(FlushFileBuffers),
     TT_XNT(SetEndOfFile), TT_XNT(GetFileInformationByHandle), TT_XNT(GetFileTime), TT_XNT(SetFileTime), TT_XNT(GetFileInformationByHandleEx),
-    TT_XNT(SetFileInformationByHandle), TT_X(CreatePipe), TT_XNT(ReadConsoleA))
+    TT_XNT(SetFileInformationByHandle), TT_X(CreatePipe))
 TT_EXPORTS("crypt32", crypt32_file, { "CreateFileU", (void *)tt_CreateFileW })

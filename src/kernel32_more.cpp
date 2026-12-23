@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
 #include "nt_internal.h"
@@ -1283,7 +1284,7 @@ static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INF
 {
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!info || !tt_mem_writable(info, sizeof *info)) { tt_raise_av(true, info); return FALSE; }   /* (sweep125) */
     info->nFont = 0;
     if (max) {
         extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);

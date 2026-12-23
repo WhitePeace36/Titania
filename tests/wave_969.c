@@ -22,9 +22,9 @@ static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
     if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) longjmp(av_jmp, 1);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-#define CHECK_RAISES(call) do { \
+#define CHECK_RAISES(...) do { \
     void *veh = AddVectoredExceptionHandler(1, on_av); \
-    if (!setjmp(av_jmp)) { BOOL ok = (call); printf("FAIL line %d: %s = %d (error %lu), no exception\n", __LINE__, #call, ok, GetLastError()); fails++; } \
+    if (!setjmp(av_jmp)) { BOOL ok = (__VA_ARGS__); printf("FAIL line %d: %s = %d (error %lu), no exception\n", __LINE__, #__VA_ARGS__, ok, GetLastError()); fails++; } \
     RemoveVectoredExceptionHandler(veh); } while (0)
 
 static void *alloc_noaccess_page(void)
@@ -64,10 +64,9 @@ static int test_console_input_tty(BOOL null_fd0)
     if (in == INVALID_HANDLE_VALUE || in == NULL) return 1;
     CHECK(FlushConsoleInputBuffer(in));
 
-    /* GetConsoleMode on input handle with bad pointer must fail cleanly with ERROR_NOACCESS */
+    /* Windows Server 2025 10.0.26100.34034, sweep119_win26100_{x64,x86}.tsv concount.GetConsoleMode.noaccess: raises */
     void *bad = alloc_noaccess_page();
-    SetLastError(0);
-    CHECK(!GetConsoleMode(in, (DWORD *)bad) && GetLastError() == ERROR_NOACCESS);
+    CHECK_RAISES(GetConsoleMode(in, (DWORD *)bad));
     DWORD cmode = 0;
     CHECK(GetConsoleMode(in, &cmode));
 
@@ -210,17 +209,13 @@ static void test_console_output(void *bad)
     SetLastError(0);
     CHECK(!SetConsoleScreenBufferInfoEx(b, &ex) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
 
-    /* Bad pointers across probed console_output APIs must fail with ERROR_NOACCESS without leaking lock/nosuspend */
-    SetLastError(0);
-    CHECK(!GetConsoleScreenBufferInfo(b, (CONSOLE_SCREEN_BUFFER_INFO *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!GetConsoleScreenBufferInfoEx(b, (CONSOLE_SCREEN_BUFFER_INFOEX *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!SetConsoleScreenBufferInfoEx(b, (CONSOLE_SCREEN_BUFFER_INFOEX *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!GetConsoleCursorInfo(b, (CONSOLE_CURSOR_INFO *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!SetConsoleCursorInfo(b, (const CONSOLE_CURSOR_INFO *)bad) && GetLastError() == ERROR_NOACCESS);
+    /* Bad pointers must not leak lock/nosuspend. Structures raise (sweep125_win26100_{x64,x86}.tsv conbuf.<name>.noaccess,
+     * GetConsoleMode sweep119 concount.GetConsoleMode.noaccess), character buffers fail with ERROR_NOACCESS */
+    CHECK_RAISES(GetConsoleScreenBufferInfo(b, (CONSOLE_SCREEN_BUFFER_INFO *)bad));
+    CHECK_RAISES(GetConsoleScreenBufferInfoEx(b, (CONSOLE_SCREEN_BUFFER_INFOEX *)bad));
+    CHECK_RAISES(SetConsoleScreenBufferInfoEx(b, (CONSOLE_SCREEN_BUFFER_INFOEX *)bad));
+    CHECK_RAISES(GetConsoleCursorInfo(b, (CONSOLE_CURSOR_INFO *)bad));
+    CHECK_RAISES(SetConsoleCursorInfo(b, (const CONSOLE_CURSOR_INFO *)bad));
     SetLastError(0);
     CHECK(!WriteConsoleOutputCharacterW(b, (const WCHAR *)bad, 4, zero, &got) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
@@ -242,18 +237,14 @@ static void test_console_output(void *bad)
     CHAR_INFO fillc;
     fillc.Char.UnicodeChar = L' ';
     fillc.Attributes = 7;
+    CHECK_RAISES(ScrollConsoleScreenBufferW(b, (const SMALL_RECT *)bad, NULL, (COORD){0, 1}, &fillc));
+    CHECK_RAISES(ScrollConsoleScreenBufferW(b, &rect, (const SMALL_RECT *)bad, (COORD){0, 1}, &fillc));
+    CHECK_RAISES(SetConsoleWindowInfo(b, TRUE, (const SMALL_RECT *)bad));
     SetLastError(0);
-    CHECK(!ScrollConsoleScreenBufferW(b, (const SMALL_RECT *)bad, NULL, (COORD){0, 1}, &fillc) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!ScrollConsoleScreenBufferW(b, &rect, (const SMALL_RECT *)bad, (COORD){0, 1}, &fillc) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!SetConsoleWindowInfo(b, TRUE, (const SMALL_RECT *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!SetConsoleTitleW((const WCHAR *)bad) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!SetConsoleTitleW((const WCHAR *)bad) && GetLastError() == ERROR_INVALID_ACCESS);   /* sweep125 conbuf.SetConsoleTitleW.noaccess: 0/12 */
     SetLastError(0);
     CHECK(!SetConsoleTitleA((const char *)bad) && GetLastError() == ERROR_NOACCESS);
-    SetLastError(0);
-    CHECK(!GetConsoleMode(b, (DWORD *)bad) && GetLastError() == ERROR_NOACCESS);
+    CHECK_RAISES(GetConsoleMode(b, (DWORD *)bad));
     DWORD cmode = 0;
     CHECK(GetConsoleMode(b, &cmode));
 

@@ -13,6 +13,8 @@
 #include "titania.h"
 #include "console_session.h"
 #include "kbdlayout.h"
+#include "util/guest_probe.h"
+#include "util/mb_tail.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
 #include <errno.h>
@@ -24,13 +26,17 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <algorithm>
 #include <deque>
+#include <initializer_list>
 #include <vector>
 #include <mutex>
 #include <string>
 
 extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
 extern DWORD tt_console_input_mode(void);
+extern bool tt_console_attached(void);
+extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
 
 /* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
  * to the handle's device, a pipe refuses it (ERROR_INVALID_FUNCTION), a file fails with file_err (ReadConsole:
@@ -51,15 +57,21 @@ struct INPUT_RECORD_ { WORD EventType; WORD pad; union { KEY_EVENT_RECORD_ Key; 
 static_assert(sizeof(INPUT_RECORD_) == 20, "INPUT_RECORD");
 enum : WORD { KEY_EVENT = 1, MOUSE_EVENT = 2, WINDOW_BUFFER_SIZE_EVENT = 4 };
 constexpr DWORD RIGHT_ALT = 1, LEFT_ALT = 2, RIGHT_CTRL = 4, LEFT_CTRL = 8, SHIFT = 0x10, ENHANCED = 0x100;
-constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_ECHO_INPUT = 4, ENABLE_WINDOW_INPUT = 8;
+constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_ECHO_INPUT = 4, ENABLE_WINDOW_INPUT = 8, ENABLE_VIRTUAL_TERMINAL_INPUT = 0x200;
 struct CONSOLE_READCONSOLE_CONTROL_ { ULONG nLength, nInitialChars, dwCtrlWakeupMask, dwControlKeyState; };
 
 pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
 std::deque<INPUT_RECORD_> queue;
 std::vector<WCHAR> line_rem;                   /* unread tail of a completed line in ENABLE_LINE_INPUT mode */
+std::vector<WCHAR> line_cur;                   /* the line being typed: all line reads that wait collect the same one */
+size_t line_init;                              /* its first characters are a reader's nInitialChars */
+std::string mb_rem;                            /* bytes of a character that did not fit a ReadFile/ReadConsoleA buffer */
+std::deque<INPUT_RECORD_> ansi_rem;            /* the same for the records of ReadConsoleInputA (a record holds one byte) */
 std::string pending;                           /* terminal bytes not yet complete as a key */
 volatile sig_atomic_t resized;
-int wake_efd = -1;
+void efd_signal(int fd) { uint64_t one = 1; ssize_t r; do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR); }
+void efd_drain(int fd) { uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); }
+int wake_efd = -1;                             /* a signal (on_winch) for the thread that waits for input */
 pthread_once_t wake_once = PTHREAD_ONCE_INIT;
 void init_wake()
 {
@@ -67,25 +79,6 @@ void init_wake()
     __atomic_store_n(&wake_efd, fd, __ATOMIC_RELEASE);
 }
 int get_wake_fd() { pthread_once(&wake_once, init_wake); return __atomic_load_n(&wake_efd, __ATOMIC_ACQUIRE); }
-void signal_wake()
-{
-    int fd = get_wake_fd();
-    if (fd >= 0) { uint64_t one = 1; ssize_t r; do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR); }
-}
-void drain_wake()
-{
-    int fd = get_wake_fd();
-    if (fd >= 0) { uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); }
-}
-/* readable while line_rem holds text, so that a reader that waits already comes for it (wake_efd says "events": any waiter
- * that finds none drains it); made by the first one that waits. qlock held */
-int rem_efd = -1;
-void line_rem_changed()
-{
-    if (rem_efd < 0) return;
-    uint64_t v = 1; ssize_t r;
-    do { r = line_rem.empty() ? read(rem_efd, &v, sizeof v) : write(rem_efd, &v, sizeof v); } while (r < 0 && errno == EINTR);
-}
 /* CONIN$ of a console without a terminal on stdin (redirected stdio: a CI runner, a service, a test harness):
  * conhost's input buffer with no keyboard, fed by WriteConsoleInput. One object for all its handles; a wait on it
  * is satisfied while events are queued (sync.cpp obj_signaled reads cib_events, published under the object lock) */
@@ -95,16 +88,64 @@ void cib_destroy(void *p) { tt_console_sess_release((tt_console_sess *)p); }
 static bool is_pcon() { return tt_pcon_in_fd() >= 0; }
 /* no terminal on stdin: the input is the queue alone; fd 0 holds the program's data and is never read as keys */
 bool headless() { if (is_pcon()) return false; static const bool h = !isatty(0); return h; }
+
+/* ---- waits on console handles (WaitForSingleObject): a handle is signaled while events are queued. sync.cpp reports the
+ * objects threads wait for (waited: one entry each, valid while it is there because its waiter holds a reference).
+ * Locks: qlock -> waited_lock, an object's lock -> waited_lock; never an object's lock under qlock. ---- */
+pthread_mutex_t waited_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<tt_object *> waited;
+uint32_t queued;                               /* atomic: queue.size() for waits on the terminal's handles */
+bool wake_due;                                 /* qlock: events for `waited` */
+bool any_waited() { tt::ScopedLock l(waited_lock); return !waited.empty(); }
+void wake_waited()
+{
+    std::vector<tt_object *> objs;
+    {
+        tt::ScopedLock l(waited_lock);
+        objs = waited;
+        for (tt_object *o : objs) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    }
+    for (tt_object *o : objs) {
+        tt_obj_wake(o);
+        tt_object_release(o);
+    }
+}
+/* A wait cannot read the terminal itself: while one is open and nobody reads, a thread does (watch_main). */
+int watch_efd = -1;
+void *watch_main(void *);
+void watch_start()
+{
+    __atomic_store_n(&watch_efd, eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), __ATOMIC_RELEASE);
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+    if (watch_efd >= 0 && pthread_create(&t, &a, watch_main, nullptr)) { close(watch_efd); watch_efd = -1; }
+    pthread_attr_destroy(&a);
+}
+void watch_kick() { int fd = __atomic_load_n(&watch_efd, __ATOMIC_ACQUIRE); if (fd >= 0) efd_signal(fd); }
+/* qlock; its end shows the echo of reads and wakes the waiters publish_locked found */
+void flush_echo();
+class QueueLock {
+public:
+    QueueLock() { pthread_mutex_lock(&qlock); }
+    ~QueueLock()
+    {
+        const bool w = wake_due;
+        wake_due = false;
+        pthread_mutex_unlock(&qlock);
+        flush_echo();
+        if (w) wake_waited();
+    }
+    QueueLock(const QueueLock &) = delete;
+    QueueLock &operator=(const QueueLock &) = delete;
+};
 /* the queue's length for waits on the input object; qlock held */
 void publish_locked()
 {
-    uint32_t cnt = (uint32_t)queue.size();
+    const uint32_t cnt = (uint32_t)queue.size();
     tt_console_sess_set_input_count(cnt);
-    if (cnt && cib_cur) {
-        tt_obj_lock(cib_cur);
-        tt_obj_wake_locked(cib_cur);
-        tt_obj_unlock(cib_cur);
-    }
+    __atomic_store_n(&queued, cnt, __ATOMIC_SEQ_CST);
+    wake_due = cnt != 0;
+    if (!cnt && any_waited()) watch_kick();
 }
 
 /* US layout: VK and scan code of a character, and whether Shift produces it */
@@ -180,7 +221,7 @@ int parse_escape(const std::string &s, size_t i)
 }
 }   /* namespace */
 /* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
-void tt_console_input_unread(const char *bytes, size_t n) { tt::ScopedLock l(qlock); pending.append(bytes, n); signal_wake(); }
+void tt_console_input_unread(const char *bytes, size_t n) { QueueLock l; pending.append(bytes, n); }
 namespace {
 /* ConPTY VT100 input parser: emits Win10/11 KEY_EVENT records (including synthesized modifier key-downs/ups) */
 static void push_pcon_key(WCHAR ch, WORD vk, DWORD ctrl)
@@ -373,6 +414,28 @@ void parse_pending(bool flush_escape)
     }
     pending.erase(0, i);
 }
+constexpr WORD SHOWN = 1;                      /* INPUT_RECORD_::pad: the terminal edited and echoed the character */
+/* one character as a key-down without a virtual key */
+INPUT_RECORD_ char_record(WCHAR c, WORD pad = 0)
+{
+    INPUT_RECORD_ r = {};
+    r.EventType = KEY_EVENT;
+    r.pad = pad;
+    r.Event.Key = { TRUE, 1, 0, 0, { c }, 0 };
+    return r;
+}
+void push_char(WCHAR c) { queue.push_back(char_record(c)); }
+/* the pending bytes as the characters they are: a line the terminal edited (line: it ends in '\n'), or
+ * ENABLE_VIRTUAL_TERMINAL_INPUT, where the program wants the sequences; a cut-off character waits for its rest */
+void take_pending_text(bool line)
+{
+    const size_t end = pending.size() - tt_mb_tail(65001, pending.data(), pending.size());
+    const int wn = end ? tt_utf8_to_utf16(pending.data(), (int)end, nullptr, 0) : 0;
+    std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0));
+    if (wn > 0) tt_utf8_to_utf16(pending.data(), (int)end, w.data(), wn);
+    for (WCHAR c : w) queue.push_back(char_record(line && c == '\n' ? (WCHAR)'\r' : c, line ? SHOWN : 0));
+    pending.erase(0, end);
+}
 void on_winch(int, siginfo_t *, void *)
 {
     int saved = errno;
@@ -384,6 +447,7 @@ void on_winch(int, siginfo_t *, void *)
         do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
         (void)r;
     }
+    watch_kick();
     errno = saved;
 }
 void ensure_winch()
@@ -394,6 +458,7 @@ void ensure_winch()
     sa.sa_sigaction = tt_sig_entry<on_winch>;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     sigaction(SIGWINCH, &sa, nullptr);
+    sigaction(SIGCONT, &sa, nullptr);          /* fg: a wait that left the terminal alone in the background may read it now */
 }
 void window_event_if_resized()
 {
@@ -407,79 +472,107 @@ void window_event_if_resized()
     r.Event.Size.X = (short)ws.ws_col; r.Event.Size.Y = (short)ws.ws_row;
     queue.push_back(r);
 }
-/* raw terminal while reading events (canonical input would hold keys until Enter), refcounted under qlock */
-int raw_refs = 0;
-struct termios raw_saved;
-bool raw_saved_ok = false;
+/* The terminal's mode while its one reader (fd0_busy) reads: raw for events (canonical input holds keys until Enter). A line
+ * is left to the terminal, which edits it; there the console's own echo and Ctrl+C modes count. */
+struct termios tty_saved;
+bool tty_changed;                              /* atomic: tty_saved has to come back (tt_console_exit) */
 bool fd0_busy = false;
-int waiters = 0;
-void raw_tty_acquire_locked()
+tt_thread *fd0_thread;                         /* the program's thread that reads it */
+bool fd0_watch = false;                        /* the reader is watch_main, which gives way to a program's read */
+bool tty_enter(bool line)
 {
-    if (raw_refs++ != 0) return;
-    raw_saved_ok = !tcgetattr(0, &raw_saved);
-    if (!raw_saved_ok) return;
-    struct termios t = raw_saved;
-    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-    if (!(tt_console_input_mode() & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
-    t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
-    t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
-    tcsetattr(0, TCSANOW, &t);
-}
-void raw_tty_release_locked()
-{
-    if (--raw_refs == 0 && raw_saved_ok) tcsetattr(0, TCSANOW, &raw_saved);
-}
-/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; called and returns with
- * qlock held, unlocking qlock across blocking poll/read so concurrent WriteConsoleInput wakes us via wake_efd;
- * only the single thread claiming fd0_busy polls/reads fd 0; false: CancelSynchronousIo ended the wait */
-static bool tty_fg(void) { pid_t fg = tcgetpgrp(0); return fg < 0 || fg == getpgrp(); }
-bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr, bool text = false)   /* text: wait for line_rem too */
-{
-    ensure_winch();
-    int wfd = get_wake_fd();
-    if (queue.empty() && timeout_ms != 0) drain_wake();
-    window_event_if_resized();
-    if (!pending.empty()) parse_pending(true);
-    bool had = !queue.empty();
-    if (had && timeout_ms != 0) return true;
-    bool pcon = is_pcon();
-    int rfd = pcon ? tt_pcon_in_fd() : 0;
-    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && (pcon || (!headless() && tty_fg()));
-    bool wait_wfd = !had && timeout_ms != 0 && wfd >= 0;
-    if (!poll_fd0 && !wait_wfd) return true;
-    if (poll_fd0) fd0_busy = true;
-    if (wait_wfd) waiters++;
-    if (wait_wfd && text && rem_efd < 0) rem_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    const int tfd = wait_wfd && text ? rem_efd : -1;
-    bool is_tty = false;
-    if (poll_fd0 && !pcon) {
-        raw_tty_acquire_locked();
-        is_tty = raw_saved_ok;
+    if (tcgetattr(0, &tty_saved)) return false;
+    struct termios t = tty_saved;
+    const DWORD mode = tt_console_input_mode();
+    if (!(mode & ENABLE_PROCESSED_INPUT)) t.c_lflag &= ~(tcflag_t)ISIG;   /* Ctrl+C as a key */
+    t.c_cc[VSUSP] = _POSIX_VDISABLE;                                      /* Ctrl+Z is a character, the end of input */
+    if (line) {
+        if (!(mode & ENABLE_ECHO_INPUT)) t.c_lflag &= ~(tcflag_t)ECHO;    /* (bug: a typed password was shown) */
+    } else {
+        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        t.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+        t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0;
     }
+    __atomic_store_n(&tty_changed, true, __ATOMIC_RELEASE);
+    tcsetattr(0, TCSANOW, &t);
+    return true;
+}
+void tty_leave() { if (__atomic_exchange_n(&tty_changed, false, __ATOMIC_ACQ_REL)) tcsetattr(0, TCSANOW, &tty_saved); }
+static bool tty_fg(void) { pid_t fg = tcgetpgrp(0); return fg < 0 || fg == getpgrp(); }
+/* A read that waits. What arrives goes to the oldest one that can use it, before the call that brought it returns, as conhost
+ * does it inside WriteConsoleInput: a later read, or a look at the queue, never gets in first (sweep133/135 con.waiting_in_*). */
+struct Read {
+    bool line = false;                         /* a line, which the terminal edits */
+    bool text = false;                         /* ReadFile, ReadConsole */
+    bool ended = false;                        /* the terminal hung up, Ctrl+D */
+    bool done = false;
+    int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
+    tt_thread *const thread = tt_current();
+    virtual bool attempt() = 0;                /* takes its data; false: it has to wait. qlock held */
+};
+std::vector<Read *> readers;                   /* qlock; the oldest first */
+void serve_readers()
+{
+    for (size_t i = 0; i < readers.size();) {
+        Read *r = readers[i];
+        if (!r->attempt()) { i++; continue; }
+        r->done = true;
+        efd_signal(r->efd);
+        readers.erase(readers.begin() + (ptrdiff_t)i);
+        i = 0;                                 /* (what it left may be for an older one) */
+    }
+}
+/* nobody reads the terminal now: the oldest read does, or the thread for waits. qlock held */
+void pass_on()
+{
+    if (fd0_busy) return;
+    if (!readers.empty()) efd_signal(readers.front()->efd);
+    else if (queue.empty() && any_waited()) watch_kick();
+}
+void take_pending(bool line, bool flush)
+{
+    if (pending.empty()) return;
+    const bool vt = !is_pcon() && (tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT);
+    if (line || vt) take_pending_text(line);
+    else parse_pending(flush);
+}
+/* Moves what the terminal has to the queue. A read r, or watch_main (watch), waits for it, or for r->efd (watch_efd); without
+ * both it is only a look. Called and returns with qlock held, not across the wait; only the one thread that claims fd0_busy
+ * reads fd 0. false: CancelSynchronousIo ended the wait */
+bool pump_locked(Read *r, bool watch = false)
+{
+    const int wake = get_wake_fd();
+    ensure_winch();
+    const bool wait = r || watch, line = r && r->line;
+    window_event_if_resized();
+    take_pending(line, true);
+    if (wait && !queue.empty()) return true;
+    const bool pcon = is_pcon(), drive = !fd0_busy;
+    const int rfd = pcon ? tt_pcon_in_fd() : 0;
+    /* a background process leaves the keys to the shell; a read of text stops it (SIGTTIN), as any program's */
+    const bool fg = pcon || headless() || tty_fg();
+    const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || (r && r->text))));
+    if (!term && !wait) return true;
+    if (r && fd0_busy && fd0_watch) watch_kick();   /* (it passes the terminal on) */
+    if (drive) { fd0_busy = true; fd0_watch = watch; fd0_thread = r ? r->thread : nullptr; }
+    const bool is_tty = term && !pcon && fg && tty_enter(line);
     pthread_mutex_unlock(&qlock);
+    flush_echo();
 
     struct pollfd pf[3];
     nfds_t nfds = 0;
-    if (poll_fd0) pf[nfds++] = { rfd, POLLIN, 0 };
-    if (wait_wfd) pf[nfds++] = { wfd, POLLIN, 0 };
-    if (tfd >= 0) pf[nfds++] = { tfd, POLLIN, 0 };
-    tt::SyncIo sio(!had && timeout_ms);
-    int pr = sio.poll(pf, nfds, had ? 0 : timeout_ms);
-    if (pr < 0 && errno == ECANCELED) {
-        pthread_mutex_lock(&qlock);
-        if (wait_wfd) waiters--;
-        if (poll_fd0) {
-            if (!pcon) raw_tty_release_locked();
-            fd0_busy = false;
-            if (waiters > 0 || !queue.empty()) signal_wake();
-        }
-        return false;
-    }
+    if (term) pf[nfds++] = { rfd, POLLIN, 0 };
+    if (wait) pf[nfds++] = { watch ? watch_efd : r->efd, POLLIN, 0 };
+    if (r && drive) pf[nfds++] = { wake, POLLIN, 0 };
+    tt::SyncIo sio(r != nullptr);
+    const int pr = sio.poll(pf, nfds, wait ? -1 : 0);
+    const bool cancelled = pr < 0 && errno == ECANCELED;
     std::string chunk;
-    if (poll_fd0 && pr > 0) {
+    bool ended = false;
+    if (term && pr > 0) {
         ssize_t n = -1;
         if (pf[0].revents & POLLIN) {
-            char buf[256];
+            char buf[4096];   /* (a line of a terminal is never longer) */
             for (;;) {
                 n = read(rfd, buf, sizeof buf);
                 if (n < 0 && errno == EINTR) continue;
@@ -490,19 +583,19 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr, bool text = false)   
                     if (tt_poll_fd_eintr(rfd, POLLIN, 0, &more) <= 0 || !(more & POLLIN)) break;
                     continue;
                 }
-                if (!is_tty) break;
+                if (!is_tty || line) break;
             }
         }
-        if (chunk.empty() && ((n == 0 && !is_tty) || (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)))) {
-            if (skip_fd0) *skip_fd0 = true;
-        }
+        ended = chunk.empty() && ((n == 0 && (!is_tty || line)) || (pf[0].revents & (POLLHUP | POLLERR | POLLNVAL)));
     }
 
     pthread_mutex_lock(&qlock);
-    if (!chunk.empty()) pending.append(chunk);
+    if (r) efd_drain(r->efd);
+    if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
+    pending.append(chunk);
     if (pcon) parse_pending(false);
-    bool need_esc_wait = pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B);
-    if (need_esc_wait && poll_fd0) {                                       /* ESC/CSI: flush unless more bytes follow within 30 ms */
+    const bool need_esc_wait = !line && (pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B));
+    if (need_esc_wait && term && !cancelled) {                             /* ESC/CSI: flush unless more bytes follow within 30 ms */
         pthread_mutex_unlock(&qlock);
         short erev = 0;
         int ep = tt_poll_fd_eintr(rfd, POLLIN, 30, &erev);
@@ -514,15 +607,50 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr, bool text = false)   
         pthread_mutex_lock(&qlock);
         if (n > 0) pending.append(buf, (size_t)n);
     }
-    parse_pending(true);
+    if (!cancelled) take_pending(line, true);
     window_event_if_resized();
-    if (wait_wfd) waiters--;
-    if (poll_fd0) {
-        if (!pcon) raw_tty_release_locked();
-        fd0_busy = false;
-        if (waiters > 0 || !queue.empty()) signal_wake();
+    if (is_tty) tty_leave();
+    if (drive) { fd0_busy = fd0_watch = false; fd0_thread = nullptr; }
+    if (r && ended) r->ended = true;
+    if (!r) {
+        serve_readers();
+        if (!watch || !readers.empty()) pass_on();
     }
-    return true;
+    return !cancelled && !(watch && ended);
+}
+/* r's data, waiting for it. qlock held (not across the wait). false: *err */
+bool read_wait(Read &r, DWORD *err)
+{
+    if (r.attempt()) return true;
+    r.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (r.efd < 0) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    readers.push_back(&r);
+    while (!r.done && pump_locked(&r)) serve_readers();
+    close(r.efd);
+    if (!r.done) {
+        readers.erase(std::find(readers.begin(), readers.end(), &r));
+        *err = 995 /* ERROR_OPERATION_ABORTED */;
+    }
+    pass_on();
+    return r.done;
+}
+/* reads the terminal's keys for threads in a wait on the console's input, in their place */
+void *watch_main(void *)
+{
+    for (;;) {
+        efd_drain(watch_efd);
+        bool again = false;
+        {
+            QueueLock l;
+            if (!queue.empty()) publish_locked();   /* (events from just before the wait began) */
+            else if (readers.empty() && !fd0_busy && any_waited()) {
+                again = pump_locked(nullptr, true);
+                publish_locked();
+            }
+        }
+        if (!again) tt_poll_fd_eintr(watch_efd, POLLIN, -1);
+    }
+    return nullptr;
 }
 
 /* io: a read of console input (ReadConsole, ReadConsoleInput), which fails on other handles as tt_console_io_error says */
@@ -532,48 +660,81 @@ bool input_handle(HANDLE h, bool io = false)
     tt_set_last_error(io ? tt_console_io_error(h, ERROR_INVALID_PARAMETER) : ERROR_INVALID_HANDLE);
     return false;
 }
-void to_ansi(INPUT_RECORD_ *r)
+/* the character(s) in a code page; half a surrogate pair is the replacement character */
+std::string to_bytes(unsigned cp, const WCHAR *w, int n)
 {
-    /* the console input code page */
-    if (r->EventType == KEY_EVENT) {
-        WCHAR c = r->Event.Key.uChar.UnicodeChar; char b[4];
-        r->Event.Key.uChar.UnicodeChar = 0;
-        r->Event.Key.uChar.AsciiChar = c < 0x80 ? (char)c : tt_utf16_to_mb(tt_console_cp(false), &c, 1, b, 4) == 1 ? b[0] : '?';
+    if (cp == 65001 && n == 1 && w[0] >= 0xD800 && w[0] <= 0xDFFF) return "\xEF\xBF\xBD";
+    std::string s;
+    char b[8];
+    for (int i = 0, step = cp == 65001 || cp == 54936 /* GB18030 */ ? n : 1; i < n; i += step) {
+        const int k = tt_utf16_to_mb(cp, w + i, step, b, sizeof b);
+        if (k > 0) s.append(b, (size_t)k);
+    }
+    return s;
+}
+/* a record for an A function: one for each byte of its character in the input code page */
+void append_ansi(std::deque<INPUT_RECORD_> &out, INPUT_RECORD_ r)
+{
+    if (r.EventType != KEY_EVENT) { out.push_back(r); return; }
+    const WCHAR c = r.Event.Key.uChar.UnicodeChar;
+    for (char b : c < 0x80 ? std::string(1, (char)c) : to_bytes(tt_console_cp(false), &c, 1)) {
+        r.Event.Key.uChar.UnicodeChar = 0;
+        r.Event.Key.uChar.AsciiChar = b;
+        out.push_back(r);
     }
 }
+/* n records from the queue, more only while `ansi` splits characters: the others of a removed one wait in ansi_rem */
+void take_events(std::deque<INPUT_RECORD_> &out, DWORD n, bool remove, bool ansi)
+{
+    size_t taken = 0;
+    if (ansi) out = ansi_rem;
+    for (; out.size() < n && taken < queue.size(); taken++) {
+        INPUT_RECORD_ r = queue[taken];
+        r.pad = 0;
+        if (ansi) append_ansi(out, r); else out.push_back(r);
+    }
+    if (remove) {
+        queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)taken);
+        if (ansi) ansi_rem.clear();
+        if (out.size() > n) ansi_rem.assign(out.begin() + n, out.end());
+    }
+    if (out.size() > n) out.resize(n);
+    publish_locked();
+}
+struct EventRead : Read {                      /* ReadConsoleInput */
+    std::deque<INPUT_RECORD_> &out;
+    const DWORD n;
+    const bool ansi;
+    EventRead(std::deque<INPUT_RECORD_> &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
+    bool attempt() override
+    {
+        if (queue.empty() && (!ansi || ansi_rem.empty())) return false;
+        take_events(out, n, true, ansi);
+        return true;
+    }
+};
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
-    if (got) {
-        if (!tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        *got = 0;
-    }
-    if (!input_handle(h, remove)) return FALSE;
-    if (!got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!n) return TRUE;   /* (with a null buffer too; one that has to be filled is ERROR_NOACCESS: sweep118 296-302) */
+    if (!input_handle(h, remove)) return tt_console_report(got, 0, FALSE);
+    if (!n) return tt_console_report(got, 0, TRUE);   /* (with a null buffer too: sweep118 296-302) */
     if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) {
-        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+        tt_set_last_error(ERROR_NOACCESS); return tt_console_report(got, 0, FALSE);
     }
-    std::vector<INPUT_RECORD_> out;
+    std::deque<INPUT_RECORD_> out;
+    DWORD err = 0;
     {
-        tt::ScopedLock l(qlock);
-        if (remove) {   /* ReadConsoleInput waits for an event */
-            bool skip_fd0 = false;
-            while (queue.empty()) {
-                if (headless() && get_wake_fd() < 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-                if (!pump_locked(-1, &skip_fd0)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
-            }
-        } else pump_locked(0);
-        DWORD k = (DWORD)(n < queue.size() ? n : queue.size());
-        out.assign(queue.begin(), queue.begin() + k);
-        if (remove) queue.erase(queue.begin(), queue.begin() + k);
-        publish_locked();
+        QueueLock l;
+        if (remove) {
+            EventRead r(out, n, ansi);
+            read_wait(r, &err);
+        } else {
+            pump_locked(nullptr);
+            take_events(out, n, false, ansi);
+        }
     }
-    for (DWORD k = 0; k < (DWORD)out.size(); k++) {
-        buf[k] = out[k];
-        if (ansi) to_ansi(&buf[k]);
-    }
-    *got = (DWORD)out.size();
-    return TRUE;
+    if (err) { tt_set_last_error(err); return tt_console_report(got, 0, FALSE); }
+    for (size_t k = 0; k < out.size(); k++) buf[k] = out[k];
+    return tt_console_report(got, (DWORD)out.size(), TRUE);
 }
 
 } // namespace
@@ -585,38 +746,32 @@ static WINAPI BOOL tt_PeekConsoleInputA(HANDLE h, INPUT_RECORD_ *b, DWORD n, DWO
 static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 {
     if (!input_handle(h)) return FALSE;
-    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(n, sizeof *n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD cnt = 0;
     {
-        tt::ScopedLock l(qlock);
-        pump_locked(0);
+        QueueLock l;
+        pump_locked(nullptr);
         publish_locked();
         cnt = (DWORD)queue.size();
     }
-    *n = cnt;
-    return TRUE;
+    return tt_console_report(n, cnt, TRUE);
+}
+/* qlock held */
+static void forget_input()
+{
+    queue.clear(); line_rem.clear(); mb_rem.clear(); ansi_rem.clear(); pending.clear();
 }
 static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
-    tt::ScopedLock l(qlock);
-    queue.clear(); line_rem.clear(); line_rem_changed(); pending.clear();
+    QueueLock l;
+    forget_input();
     if (!is_pcon() && !headless() && tty_fg()) tcflush(0, TCIFLUSH);
     publish_locked();
-    signal_wake();
     return TRUE;
 }
 /* ENABLE_VIRTUAL_TERMINAL_INPUT: conhost turns a key written to the input into the characters of its xterm sequence
  * (TerminalInput::HandleKey), each a key-down without a virtual key; key-ups go (libuv tty_duplicate_vt100_fn_key_winvt).
  * qlock held. */
-static void push_char(WCHAR c)
-{
-    INPUT_RECORD_ r = {};
-    r.EventType = KEY_EVENT;
-    r.Event.Key = { TRUE, 1, 0, 0, { c }, 0 };
-    queue.push_back(r);
-}
 static void push_vt_key(const KEY_EVENT_RECORD_ &k)
 {
     if (!k.bKeyDown) return;
@@ -646,196 +801,334 @@ static void push_vt_key(const KEY_EVENT_RECORD_ &k)
 }
 static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done, bool ansi)
 {
-    if (done) {
-        if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        *done = 0;
+    const bool bad = n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b));
+    if (!input_handle(h) || bad) {
+        /* (the records are looked at before a null handle, not before others: Wine kernel32 console.c:1936, 2173 on 10.0.26100) */
+        if (bad && (!h || tt_console_kind(h) == 'i')) tt_set_last_error(ERROR_NOACCESS);
+        return tt_console_report(done, 0, FALSE);
     }
-    if (!input_handle(h)) return FALSE;
-    if (!done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::vector<INPUT_RECORD_> in;
     if (n) in.assign(b, b + n);
-    bool vt = tt_console_input_mode() & 0x200 /* ENABLE_VIRTUAL_TERMINAL_INPUT */;
+    bool vt = tt_console_input_mode() & ENABLE_VIRTUAL_TERMINAL_INPUT;
     {
-        tt::ScopedLock l(qlock);
+        QueueLock l;
         for (DWORD i = 0; i < n; i++) {
             INPUT_RECORD_ r = in[i];
+            r.pad = 0;
             if (ansi && r.EventType == KEY_EVENT) { char c = r.Event.Key.uChar.AsciiChar; WCHAR w = (unsigned char)c; if ((unsigned char)c >= 0x80) tt_mb_to_utf16(tt_console_cp(false), &c, 1, &w, 1); r.Event.Key.uChar.UnicodeChar = w; }
             if (vt && r.EventType == KEY_EVENT) push_vt_key(r.Event.Key);
             else if (n == 1 && r.EventType == MOUSE_EVENT && !queue.empty() && queue.back().EventType == MOUSE_EVENT)
                 queue.back() = r;   /* conhost coalesces a single written mouse event onto an adjacent queued mouse event */
             else queue.push_back(r);
         }
-        if (n) { publish_locked(); signal_wake(); }
+        serve_readers();
+        publish_locked();
     }
-    *done = n;
-    return TRUE;
+    return tt_console_report(done, n, TRUE);
 }
 BOOL tt_console_flush_input(HANDLE h) { return tt_FlushConsoleInputBuffer(h); }
 static WINAPI BOOL tt_WriteConsoleInputW(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, false); }
 static WINAPI BOOL tt_WriteConsoleInputA(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, true); }
-static WINAPI BOOL tt_GetNumberOfConsoleMouseButtons(DWORD *n) { if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *n = 3; return TRUE; }
+static WINAPI BOOL tt_GetNumberOfConsoleMouseButtons(DWORD *n) { return tt_console_report(n, 3, TRUE); }
 
-/* the bytes of an incomplete UTF-8 character at the end of s[0..n) (0: none) */
-static size_t utf8_cut(const char *s, size_t n)
-{
-    for (size_t k = 1; k <= 4 && k <= n; k++) {
-        unsigned char c = (unsigned char)s[n - k];
-        if ((c & 0xC0) == 0x80) continue;
-        size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-        return len > k ? k : 0;
-    }
-    return 0;
-}
 namespace {
-/* appends to `out` the characters of queued key-downs (ReadConsole): in line mode collects up to Enter or a
- * CONSOLE_READCONSOLE_CONTROL wakeup character (echoing incrementally when ENABLE_ECHO_INPUT is set
- * in ConPTY and saving any excess past `n` in `line_rem`); in raw mode returns available chars up to `n`.
- * *finished: they are of a finished line, not keys. qlock held (not across waits). false: CancelSynchronousIo. */
-bool read_text_locked(std::vector<WCHAR> &out, DWORD n, bool line, bool *finished, DWORD wakeup_mask, DWORD *wakeup_state)
+/* ---- text (ReadFile, ReadConsole). What conhost does, as recorded on Windows 11 (sweep120 conread, sweep133/135 con):
+ * a line belongs to the reads until it is used up, whatever the mode is by then; a read without ENABLE_LINE_INPUT takes the
+ * characters that are there and waits only for the first; events without a character are dropped by both. ---- */
+
+/* is there a character in the queue? The events before it are dropped. qlock held */
+bool next_char()
 {
-    const bool pcon = is_pcon(), echo = pcon && (tt_console_input_mode() & ENABLE_ECHO_INPUT);
-    const size_t init = out.size();
-    bool done = false, skip_fd0 = !pcon;
-    std::vector<WCHAR> echo_buf;
-    *finished = line;
-    for (;;) {
-        /* conhost: pending input comes first, in raw mode too (looked at after each wait: another reader may have left it) */
-        if (out.size() == init && !line_rem.empty()) {
-            size_t take = (size_t)n < line_rem.size() ? (size_t)n : line_rem.size();
-            out.assign(line_rem.begin(), line_rem.begin() + take);
-            line_rem.erase(line_rem.begin(), line_rem.begin() + take);
-            line_rem_changed();
-            *finished = true;
-            return true;
-        }
-        while (!done && !queue.empty() && (line || out.size() < n)) {
-            INPUT_RECORD_ r = queue.front();
-            queue.pop_front();
-            if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
-            WCHAR c = r.Event.Key.uChar.UnicodeChar;
-            if (line && c < 32 && (wakeup_mask & (1u << c))) {
-                out.push_back(c);
-                *wakeup_state = r.Event.Key.dwControlKeyState;
-                done = true;
-                break;
-            }
-            if (line && c == '\r') {
-                out.push_back('\r');
-                out.push_back('\n');
-                if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
-                done = true;
-                break;
-            }
-            out.push_back(c);
-            if (echo) {
-                if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
-                else echo_buf.push_back(c);
-            }
-            if (!line && !pcon) done = true;
-        }
-        publish_locked();
-        if (!echo_buf.empty()) {
-            std::vector<WCHAR> to_echo;
-            to_echo.swap(echo_buf);
-            pthread_mutex_unlock(&qlock);
-            tt_console_pcon_echo(to_echo.data(), to_echo.size());
-            pthread_mutex_lock(&qlock);
-        }
-        if (!line && pcon && !out.empty()) break;
-        if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
-        if (skip_fd0 && !headless()) break;
-        if (!pump_locked(-1, &skip_fd0, out.size() == init)) return false;
+    for (; !queue.empty(); queue.pop_front()) {
+        const KEY_EVENT_RECORD_ &k = queue.front().Event.Key;
+        /* (the character of Alt and digits comes with the release of Alt) */
+        if (queue.front().EventType == KEY_EVENT && k.uChar.UnicodeChar && (k.bKeyDown || k.wVirtualKeyCode == 0x12 /* VK_MENU */)) return true;
     }
-    if (line && out.size() > n) {
-        line_rem.insert(line_rem.begin(), out.begin() + n, out.end());
-        line_rem_changed();
-        out.resize(n);
-    }
+    return false;
+}
+/* takes it; *shown: the terminal showed it already */
+bool pop_char(WCHAR *c, bool *shown, DWORD *state)
+{
+    if (!next_char()) return false;
+    INPUT_RECORD_ &r = queue.front();
+    KEY_EVENT_RECORD_ &k = r.Event.Key;
+    *c = k.uChar.UnicodeChar; *shown = r.pad == SHOWN; *state = k.dwControlKeyState;
+    if (k.bKeyDown && k.wRepeatCount > 1) k.wRepeatCount--;
+    else queue.pop_front();
     return true;
 }
-bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask, DWORD init_chars, DWORD *wakeup_state)
+/* what line reads show of characters the terminal did not echo. A read returns, and a waiting thread goes on, when it is out */
+std::vector<WCHAR> show;                       /* qlock */
+bool showing;                                  /* atomic: show has text, or a thread writes it */
+pthread_mutex_t show_lock = PTHREAD_MUTEX_INITIALIZER;   /* the order of the writes; before qlock and console_output's lock */
+void flush_echo()
 {
-    std::vector<WCHAR> out;
-    if (line && init_chars) out.assign(buf, buf + init_chars);
-    bool ok, finished;
-    {
-        tt::ScopedLock l(qlock);
-        ok = read_text_locked(out, n, line, &finished, wakeup_mask, wakeup_state);
-    }
-    if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
-    *got = (DWORD)out.size();
-    return ok;
+    if (!__atomic_load_n(&showing, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(show_lock);
+    std::vector<WCHAR> t;
+    { tt::ScopedLock q(qlock); t.swap(show); }
+    tt_console_echo(t.data(), t.size());
+    tt::ScopedLock q(qlock);
+    if (show.empty()) __atomic_store_n(&showing, false, __ATOMIC_RELEASE);
 }
+struct Wakeup { DWORD mask = 0, state = 0; };   /* CONSOLE_READCONSOLE_CONTROL */
+/* moves queued characters to line_cur, a finished line to line_rem. The terminal edits what is typed at it. qlock held */
+void collect_line(DWORD mode, Wakeup *wake)
+{
+    WCHAR c; bool shown; DWORD state;
+    auto echo = [&](std::initializer_list<WCHAR> t) {
+        if (shown || !(mode & ENABLE_ECHO_INPUT)) return;
+        show.insert(show.end(), t);
+        __atomic_store_n(&showing, true, __ATOMIC_RELEASE);
+    };
+    auto width = [](WCHAR w) { return w < 32 ? 2 : 1; };   /* ^A */
+    while (line_rem.empty() && pop_char(&c, &shown, &state)) {
+        bool done = false;
+        if (c < 32 && (wake->mask & (1u << c))) {
+            line_cur.push_back(c);
+            wake->state = state;
+            done = true;
+        } else if (c == '\r') {
+            line_cur.push_back('\r');
+            if (mode & ENABLE_PROCESSED_INPUT) line_cur.push_back('\n');
+            echo({ '\r', '\n' });
+            done = true;
+        } else if (c == '\b' && !shown && (mode & ENABLE_PROCESSED_INPUT)) {
+            if (line_cur.empty()) continue;
+            const WCHAR last = line_cur.back();
+            line_cur.pop_back();
+            if (last >= 0xDC00 && last <= 0xDFFF && !line_cur.empty() && line_cur.back() >= 0xD800 && line_cur.back() <= 0xDBFF) line_cur.pop_back();
+            for (int i = 0; i < width(last); i++) echo({ '\b', ' ', '\b' });
+        } else {
+            line_cur.push_back(c);
+            if (c < 32) echo({ '^', (WCHAR)('@' + c) }); else echo({ c });
+        }
+        if (done) { line_rem.swap(line_cur); line_cur.clear(); line_init = 0; }
+    }
+}
+struct TextRead : Read {
+    const DWORD mode = tt_console_input_mode();
+    const DWORD n;
+    Wakeup wake;
+    explicit TextRead(DWORD count) : n(count) { text = true; line = (mode & ENABLE_LINE_INPUT) && !is_pcon(); }
+    /* is there text: the rest of a line (line_rem) or, in raw mode, a queued character. True without any when the input ended */
+    bool ready()
+    {
+        if (!line_rem.empty()) return true;
+        if (mode & ENABLE_LINE_INPUT) collect_line(mode, &wake);
+        else if (next_char()) return true;
+        publish_locked();
+        if (line_rem.empty() && ended && !headless()) { line_rem.swap(line_cur); line_init = 0; return true; }
+        return !line_rem.empty();
+    }
+    bool run(DWORD *err)
+    {
+        if (read_wait(*this, err)) return true;
+        if (mode & ENABLE_LINE_INPUT) {   /* what was typed stays for the next read */
+            for (size_t i = line_cur.size(); i > line_init; i--) queue.push_front(char_record(line_cur[i - 1], SHOWN));
+            line_cur.clear(); line_init = 0;
+            serve_readers();
+            publish_locked();
+        }
+        return false;
+    }
+};
+/* up to n bytes in the input code page. A character that does not fit gives its first bytes and leaves the others to the
+ * next read of bytes */
+struct ByteRead : TextRead {
+    std::string &out;
+    const unsigned cp = tt_console_cp(false);
+    ByteRead(std::string &o, DWORD count) : TextRead(count), out(o) {}
+    bool attempt() override
+    {
+        if (mb_rem.empty() && !ready()) return false;
+        const cp_table *t = tt_cp_find(cp);
+        /* a double-byte character at the end of a pseudoconsole's read: its length counts, its rest is gone */
+        const bool dbcs = is_pcon() && t && t->maxchar == 2;
+        out = mb_rem.substr(0, n);
+        mb_rem.erase(0, out.size());
+        const bool rest = !line_rem.empty();
+        size_t at = 0;
+        while (out.size() < n) {
+            WCHAR w[2]; int wn = 1; bool shown; DWORD state;
+            if (rest) {
+                if (at == line_rem.size()) break;
+                w[0] = line_rem[at];
+                if (w[0] >= 0xD800 && w[0] <= 0xDBFF && at + 1 < line_rem.size() && line_rem[at + 1] >= 0xDC00 && line_rem[at + 1] <= 0xDFFF) w[wn++] = line_rem[at + 1];
+            } else if ((mode & ENABLE_LINE_INPUT) || !pop_char(w, &shown, &state)) break;   /* (raw: each half of a pair for itself) */
+            const std::string b = to_bytes(cp, w, wn);
+            const size_t fits = b.size() < n - out.size() ? b.size() : n - out.size();
+            /* conhost goes on after the first half of a pair it cut: the second half follows as a character of its own */
+            at += fits < b.size() ? 1 : (size_t)wn;
+            if (dbcs) out += b;
+            else { out.append(b, 0, fits); mb_rem.assign(b, fits, std::string::npos); }
+        }
+        if (rest) line_rem.erase(line_rem.begin(), line_rem.begin() + (ptrdiff_t)at);
+        publish_locked();
+        return true;
+    }
+};
+struct WideRead : TextRead {
+    std::vector<WCHAR> &out;
+    WideRead(std::vector<WCHAR> &o, DWORD count, DWORD wakeup_mask) : TextRead(count), out(o) { wake.mask = wakeup_mask; }
+    bool attempt() override
+    {
+        if (!ready()) return false;
+        mb_rem.clear();
+        const size_t k = n < line_rem.size() ? n : line_rem.size();
+        out.assign(line_rem.begin(), line_rem.begin() + (ptrdiff_t)k);
+        line_rem.erase(line_rem.begin(), line_rem.begin() + (ptrdiff_t)k);
+        WCHAR c; bool shown; DWORD state;
+        if (!k && !(mode & ENABLE_LINE_INPUT)) while (out.size() < n && pop_char(&c, &shown, &state)) out.push_back(c);
+        publish_locked();
+        return true;
+    }
+};
 }   /* namespace */
 
-/* file.cpp: ReadFile on the headless input object reads as ReadConsoleA does; false when h is not that object */
+/* ReadFile on the console's input (file) and ReadConsoleA: the bytes read, -1 with errno. A result that starts with Ctrl+Z
+ * is the end of the input to ReadFile: 0 bytes, the others are gone */
+ssize_t tt_console_read_bytes(void *buf, DWORD n, bool file)
+{
+    if (!n) return 0;
+    if (!buf || !tt_mem_writable(buf, n)) { errno = EFAULT; return -1; }
+    std::string s;   /* (the program's buffer is written after the lock) */
+    DWORD err = 0;
+    {
+        QueueLock l;
+        ByteRead(s, n).run(&err);
+    }
+    if (err) { errno = err == ERROR_NOT_ENOUGH_MEMORY ? ENOMEM : ECANCELED; return -1; }
+    if (file && !s.empty() && s[0] == 0x1A) return 0;
+    memcpy(buf, s.data(), s.size() < n ? s.size() : n);
+    return (ssize_t)s.size();
+}
+/* is this ReadFile's descriptor the console's input: the terminal on stdin */
+bool tt_console_is_input_fd(int fd) { return fd == 0 && !headless() && tt_console_attached(); }
+/* file.cpp: ReadFile on the headless input object; false when h is not that object */
 bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || (o->u.custom.kind != CIB_KIND && o->u.custom.kind != TT_CONDRV_IN_KIND)) return false;
-    extern bool tt_console_attached(void);
-    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
     *ok = FALSE;
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return true; }
     if (nread) *nread = 0;
-    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
-    const bool line = tt_console_input_mode() & ENABLE_LINE_INPUT, pcon = is_pcon();
-    const DWORD cp = tt_console_cp(false);
-    std::string conv;   /* (the program's buffer is written after the lock) */
-    if (n) {
-        std::vector<WCHAR> w;   /* a character takes a byte at least: never more than n of them */
-        size_t used = 0;
-        bool finished; DWORD wakeup;
-        tt::ScopedLock l(qlock);   /* up to the push-back: a second reader never gets what follows it first */
-        if (!read_text_locked(w, n < 1024 ? n : 1024, line, &finished, 0, &wakeup)) { l.unlock(); tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
-        while (used < w.size()) {
-            size_t step = (used + 1 < w.size() && w[used] >= 0xD800 && w[used] <= 0xDBFF && w[used + 1] >= 0xDC00 && w[used + 1] <= 0xDFFF) ? 2 : 1;
-            char mb[8];
-            int ml = tt_utf16_to_mb(cp, w.data() + used, (int)step, mb, sizeof mb);
-            if (ml > 0 && conv.size() + (size_t)ml > n) {
-                /* Win10/11 conhost DBCS quirk: copies bytes that fit in n without overflowing, reports full DBCS length */
-                if (pcon ? conv.size() < n : conv.empty()) {
-                    conv.append(mb, (size_t)ml);
-                    if (!pcon) conv.resize(n);
-                    used += step;
-                }
-                break;
-            }
-            if (ml > 0) conv.append(mb, (size_t)ml);
-            used += step;
-        }
-        if (used < w.size()) {   /* push uncopied characters back so multi-byte output is never lost or turned into EOF */
-            if (finished) {   /* (bug: queued as keys its '\n' ended no line, and the next read hung) */
-                line_rem.insert(line_rem.begin(), w.begin() + (ptrdiff_t)used, w.end());
-                line_rem_changed();
-            } else {
-                for (size_t i = w.size(); i > used; i--) {
-                    INPUT_RECORD_ r = {};
-                    r.EventType = KEY_EVENT;
-                    r.Event.Key.bKeyDown = TRUE;
-                    r.Event.Key.wRepeatCount = 1;
-                    r.Event.Key.uChar.UnicodeChar = w[i - 1];
-                    queue.push_front(r);
-                }
-                publish_locked();
-                signal_wake();
-            }
-        }
-    }
-    if (n) memcpy(buf, conv.data(), conv.size() < n ? conv.size() : n);
-    if (nread) *nread = (DWORD)conv.size();
+    const ssize_t r = tt_console_read_bytes(buf, n, true);
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return true; }
+    if (nread) *nread = (DWORD)r;
     *ok = TRUE;
     return true;
+}
+bool tt_console_tty_claim(bool take)
+{
+    tt::ScopedLock l(qlock);
+    if (take && fd0_busy) return false;
+    fd0_busy = take;
+    if (!take) pass_on();
+    return true;
+}
+/* process_thread.cpp: TerminateThread stopped t for good, perhaps in a read. Input would go to that read, and nobody else
+ * would read the terminal (bug: every later console read hung) */
+void tt_console_thread_gone(tt_thread *t)
+{
+    tt::ScopedLock l(qlock);
+    for (size_t i = readers.size(); i-- > 0;)
+        if (readers[i]->thread == t) { close(readers[i]->efd); readers.erase(readers.begin() + (ptrdiff_t)i); }
+    if (!fd0_busy || fd0_thread != t) return;
+    tty_leave();
+    fd0_busy = false; fd0_thread = nullptr;
+    pass_on();
+}
+/* the codes _getch gives for a key without a character, first | second << 8 (0: none): keys with ENHANCED_KEY and function
+ * keys, for the key alone, with Shift, Ctrl and Alt (ucrt getwch.cpp) */
+static unsigned key_codes(const KEY_EVENT_RECORD_ &k)
+{
+    const DWORD st = k.dwControlKeyState;
+    const int m = (st & (LEFT_ALT | RIGHT_ALT)) ? 3 : (st & (LEFT_CTRL | RIGHT_CTRL)) ? 2 : (st & SHIFT) ? 1 : 0;
+    static const struct { BYTE scan, lead, code[4]; } keys[] = {   /* lead 0xE0; with Alt it is 0 */
+        { 71, 0xE0, { 71, 71, 119, 151 } }, { 72, 0xE0, { 72, 72, 141, 152 } }, { 73, 0xE0, { 73, 73, 134, 153 } },
+        { 75, 0xE0, { 75, 75, 115, 155 } }, { 77, 0xE0, { 77, 77, 116, 157 } }, { 79, 0xE0, { 79, 79, 117, 159 } },
+        { 80, 0xE0, { 80, 80, 145, 160 } }, { 81, 0xE0, { 81, 81, 118, 161 } }, { 82, 0xE0, { 82, 82, 146, 162 } },
+        { 83, 0xE0, { 83, 83, 147, 163 } } };
+    const WORD s = k.wVirtualScanCode;
+    if (st & ENHANCED) {
+        for (const auto &e : keys) if (e.scan == s) return (m == 3 ? 0u : e.lead) | (unsigned)e.code[m] << 8;
+        return 0;
+    }
+    static const BYTE f1[4] = { 59, 84, 94, 104 };
+    if (s >= 59 && s <= 68) return (unsigned)(f1[m] + s - 59) << 8;   /* F1-F10, lead 0 */
+    if (s == 87 || s == 88) return 0xE0u | (unsigned)(133 + 2 * m + s - 87) << 8;
+    return 0;
+}
+/* crt_c99.cpp _kbhit (look: is a key there, 1 or 0) and _getwch, _getch (a byte in the input code page): the key's
+ * character, or its two codes with bit 31. They take the same events as the console calls (bug: they read the terminal
+ * beside the queue). -1: no key; -2: a console without a keyboard and without events */
+int64_t tt_console_getch(bool wide, bool look)
+{
+    if (!tt_console_attached()) return -2;
+    QueueLock l;
+    if (headless() && queue.empty() && ansi_rem.empty()) return -2;
+    auto has_key = [](const INPUT_RECORD_ &r) { return r.EventType == KEY_EVENT && r.Event.Key.bKeyDown && (r.Event.Key.uChar.UnicodeChar || key_codes(r.Event.Key)); };
+    if (look) {
+        pump_locked(nullptr);
+        publish_locked();
+        return std::any_of(queue.begin(), queue.end(), has_key) || std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
+    }
+    for (;;) {
+        std::deque<INPUT_RECORD_> one;
+        DWORD err = 0;
+        EventRead r(one, 1, !wide);
+        if (!read_wait(r, &err) || one.empty()) return -1;
+        if (!has_key(one[0])) continue;
+        const KEY_EVENT_RECORD_ &k = one[0].Event.Key;
+        if (!k.uChar.UnicodeChar) return (int64_t)1 << 31 | key_codes(k);
+        return wide ? k.uChar.UnicodeChar : (unsigned char)k.uChar.AsciiChar;
+    }
+}
+/* process_thread.cpp, the end of the process: a thread that still reads leaves the terminal in its own mode */
+void tt_console_exit(void) { tty_leave(); }
+
+/* ---- sync.cpp: waits on the console's input ---- */
+static bool wait_is_input(const tt_object *o)
+{
+    if (o->type == TT_OBJ_FILE) return tt_console_is_input_fd(o->u.file.fd);
+    const int k = o->u.custom.kind;
+    return o->type == TT_OBJ_CUSTOM && (k == TT_CIB_KIND || k == TT_CSB_KIND || k == TT_CONDRV_IN_KIND || k == TT_CONDRV_OUT_KIND);
+}
+/* a file object: signaled unless it is the terminal's input without events */
+extern "C" WINAPI bool tt_console_file_signaled(const tt_object *o)
+{
+    return !wait_is_input(o) || __atomic_load_n(&queued, __ATOMIC_SEQ_CST) != 0;
+}
+/* the same before a wait: takes what was typed meanwhile (no lock held) */
+extern "C" WINAPI bool tt_console_look(const tt_object *o)
+{
+    if (!wait_is_input(o)) return true;
+    QueueLock l;
+    pump_locked(nullptr);
+    publish_locked();
+    return !queue.empty();
+}
+/* a thread starts or ends its wait for o. o is locked */
+extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
+{
+    if (!wait_is_input(o)) return;
+    {
+        tt::ScopedLock l(waited_lock);
+        if (starts) waited.push_back(o);
+        else for (size_t i = waited.size(); i-- > 0;) if (waited[i] == o) { waited.erase(waited.begin() + (ptrdiff_t)i); break; }
+    }
+    if (!starts || (headless() && !__atomic_load_n(&queued, __ATOMIC_SEQ_CST))) return;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;   /* reads the terminal, or wakes for events that came just now */
+    pthread_once(&once, watch_start);
+    watch_kick();
 }
 void tt_console_input_clear(void)
 {
     tt_object *old = nullptr;
     {
-        tt::ScopedLock l(qlock);
-        queue.clear();
-        line_rem.clear();
-        line_rem_changed();
-        pending.clear();
+        QueueLock l;
+        forget_input();
         old = cib_cur;
         cib_cur = nullptr;
         publish_locked();
@@ -845,13 +1138,12 @@ void tt_console_input_clear(void)
 /* file.cpp CreateFile("CONIN$"): the input object of a console without a terminal on stdin; NULL: open the terminal */
 HANDLE tt_console_open_conin(void)
 {
-    extern bool tt_console_attached(void);   /* kernel32.cpp */
     if ((!headless() && !is_pcon()) || !tt_console_attached()) return nullptr;
     tt_console_sess *s = tt_console_sess_current();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = nullptr, *old = nullptr;
     {
-        tt::ScopedLock l(qlock);
+        QueueLock l;
         if (cib_cur && cib_cur->u.custom.data == s) {
             o = cib_cur;
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -873,7 +1165,6 @@ HANDLE tt_console_open_conin(void)
     return h;
 }
 
-/* ReadConsoleW: queued key events first (WriteConsoleInput, keys read as events), then the terminal's lines */
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
     if (!input_handle(h, true)) return FALSE;
@@ -889,7 +1180,6 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
         *nread = 0;
     }
     CONSOLE_READCONSOLE_CONTROL_ crc = {};
-    bool has_ctl = false;
     if (ctl) {
         if (!tt_mem_readable(ctl, sizeof crc) || !tt_mem_writable(ctl, sizeof crc)) {
             tt_set_last_error(ERROR_NOACCESS);
@@ -900,59 +1190,39 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        has_ctl = true;
     }
     if (!n) return TRUE;
-    bool line = (tt_console_input_mode() & ENABLE_LINE_INPUT) != 0;
-    DWORD q = 0, wstate = 0;
-    if (!read_queue(buf, n, line, &q, has_ctl ? crc.dwCtrlWakeupMask : 0, has_ctl ? crc.nInitialChars : 0, &wstate)) {
-        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
-        return FALSE;
-    }
-    if (has_ctl) ((CONSOLE_READCONSOLE_CONTROL_ *)ctl)->dwControlKeyState = wstate;
-    if (q || headless() || is_pcon()) { if (nread) *nread = q; return TRUE; }
-    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow; terminal bytes not yet taken as
-       keys (a cancelled read's, a character cut off) come first */
-    char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
+    std::vector<WCHAR> out;
+    const std::vector<WCHAR> init(buf, buf + crc.nInitialChars);
+    DWORD err = 0, state;
     {
-        tt::ScopedLock l(qlock);
-        got = pending.size() < cap ? pending.size() : cap;
-        memcpy(tmp, pending.data(), got);
-        pending.erase(0, got);
+        QueueLock l;
+        WideRead r(out, n, crc.dwCtrlWakeupMask);
+        if ((r.mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_cur = init; line_init = init.size(); }
+        r.run(&err);
+        state = r.wake.state;
     }
-    tt::SyncIo sio;   /* CancelSynchronousIo ends the wait: ERROR_OPERATION_ABORTED */
-    static uint8_t hint;   /* fd 0 (a terminal refuses RWF_NOWAIT: tt::SyncIo remembers it here) */
-    /* a canonical terminal's read ends at the line's end: one read for the line, else a byte at a time */
-    struct termios tio;
-    bool canon = line && !tcgetattr(0, &tio) && (tio.c_lflag & ICANON);
-    /* (a character's last bytes are read past cap: tmp has room) */
-    while ((got < cap || utf8_cut(tmp, got)) && !(got && !utf8_cut(tmp, got) && (tmp[got - 1] == '\n' || !line))) {
-        ssize_t r = sio.read(0, tmp + got, canon && got < cap ? cap - got : 1, &hint);
-        if (r < 0 && errno == ECANCELED) {   /* the bytes read stay raw for the next read (its line), or a pump's keys */
-            if (got) { tt::ScopedLock l(qlock); pending.insert(0, tmp, got); }
-            tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
-            return FALSE;
-        }
-        if (r <= 0) break;
-        got += (size_t)r;
+    if (err) { tt_set_last_error(err); return FALSE; }
+    if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+    if (ctl) ((CONSOLE_READCONSOLE_CONTROL_ *)ctl)->dwControlKeyState = state;
+    if (nread) *nread = (DWORD)out.size();
+    return TRUE;
+}
+/* (its count pointer behaves as ReadConsoleW's; the control structure is for ReadConsoleW alone) */
+static WINAPI BOOL tt_ReadConsoleA(HANDLE h, char *buf, DWORD n, DWORD *nread, void *)
+{
+    if (!input_handle(h, true)) return FALSE;
+    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (nread) {
+        if (!tt_mem_writable(nread, sizeof *nread)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *nread = 0;
     }
-    if (size_t cut = utf8_cut(tmp, got)) {   /* the end of input cut a character off: its bytes wait for the rest */
-        tt::ScopedLock l(qlock);
-        got -= cut;
-        pending.insert(0, tmp + got, cut);
-    }
-    if (!got) return TRUE;
-    WCHAR *w = tt_u2w(tmp, (int)got);
-    size_t wl = tt_wcslen(w), o = 0;
-    for (size_t i = 0; i < wl && o + 1 < n; i++) {                 /* console input ends lines with \r\n */
-        if (w[i] == '\n' && (o == 0 || buf[o - 1] != '\r')) buf[o++] = '\r';
-        buf[o++] = w[i];
-    }
-    free(w);
-    if (nread) *nread = (DWORD)o;
+    const ssize_t r = tt_console_read_bytes(buf, n, false);
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (nread) *nread = (DWORD)r;
     return TRUE;
 }
 
 TT_EXPORTS("kernel32", console_input,
     TT_X(ReadConsoleInputW), TT_X(ReadConsoleInputA), TT_X(PeekConsoleInputW), TT_X(PeekConsoleInputA), TT_X(GetNumberOfConsoleInputEvents),
-    TT_X(FlushConsoleInputBuffer), TT_X(WriteConsoleInputW), TT_X(WriteConsoleInputA), TT_X(GetNumberOfConsoleMouseButtons), TT_X(ReadConsoleW))
+    TT_X(FlushConsoleInputBuffer), TT_X(WriteConsoleInputW), TT_X(WriteConsoleInputA), TT_X(GetNumberOfConsoleMouseButtons), TT_X(ReadConsoleW), TT_X(ReadConsoleA))

@@ -254,8 +254,16 @@ static CDECL int tt__heapmin(void) { tt_heap_compact_process(); tt_nosuspend_ent
 
 /* ------------------------------------------------------------------ conio: the console, not stdio. Input
  * comes from the terminal raw (no echo, no line buffering); _ungetch pushes one character back */
+extern int64_t tt_console_getch(bool wide, bool look);   /* console_input.cpp */
 namespace {
-int pushed = -1;
+int pushed = -1;                               /* _ungetch, or the second code of a key without a character */
+int console_key(bool wide)                     /* -2: no console, the bytes of stdin instead */
+{
+    const int64_t k = tt_console_getch(wide, false);
+    if (k < 0 || !(k >> 31)) return (int)k;
+    pushed = (int)(k >> 8 & 0xFF);
+    return (int)(k & 0xFF);
+}
 int con_out() { static int fd = -2; if (fd == -2) { int t = open("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY); fd = t >= 0 ? t : 1; } return fd; }
 int raw_byte()
 {
@@ -295,14 +303,18 @@ static CDECL int tt__ungetwch(unsigned short c)
 static CDECL int tt__kbhit(void)
 {
     if (pushed != -1) return 1;
+    const int k = (int)tt_console_getch(true, true);
+    if (k >= 0) return k;
     struct pollfd p = { 0, POLLIN, 0 };
     return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) ? 1 : 0;
 }
-static CDECL int tt__getch_conio(void) { if (pushed != -1) { int c = pushed; pushed = -1; return c; } return raw_byte(); }
+static CDECL int tt__getch_conio(void) { if (pushed != -1) { int c = pushed; pushed = -1; return c; } int k = console_key(false); return k == -2 ? raw_byte() : k; }
 static CDECL unsigned short tt__getwch(void)
 {
     if (pushed != -1) { int c = pushed; pushed = -1; return (unsigned short)c; }
-    int c = raw_byte();
+    int c = console_key(true);
+    if (c != -2) return (unsigned short)c;
+    c = raw_byte();
     if (c < 0) return 0xFFFF;
     if (c < 0x80) return (unsigned short)c;
     int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;

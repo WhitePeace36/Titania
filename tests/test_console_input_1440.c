@@ -1,0 +1,439 @@
+/* Console input as recorded on Windows Server 2025 10.0.26100.34034, both arches: sweep133/135 (group con), sweep120 (conread),
+ * sweep119 (concount), sweep125 (conbuf). Each expected string is the row's text.
+ *  default: a console without a terminal (stdin is /dev/null)
+ *  tty:     on a pseudo terminal, typed at by console_pty_1440.py: "@name" asks for the input of that name
+ *  bench:   times, for a comparison of two builds */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <conio.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+static HANDLE in;
+enum { P = ENABLE_PROCESSED_INPUT, L = ENABLE_LINE_INPUT, LINE = P | L };
+#define MIX L"\x00E9\xD83D\xDE00\x4E2D" L"a\r"   /* e acute, an emoji, a Chinese character */
+
+static jmp_buf av_jmp;
+static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) longjmp(av_jmp, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define CHECK_RAISES(call) do { \
+    void *veh = AddVectoredExceptionHandler(1, on_av); \
+    if (!setjmp(av_jmp)) { int ok = (int)(call); printf("FAIL line %d: %s = %d (error %lu), no exception\n", __LINE__, #call, ok, GetLastError()); fails++; } \
+    RemoveVectoredExceptionHandler(veh); } while (0)
+
+/* a key-down and a key-up for each character, one call for each */
+static void type(const WCHAR *s)
+{
+    for (; *s; s++) {
+        INPUT_RECORD r[2] = { 0 };
+        DWORD n = 0;
+        r[0].EventType = r[1].EventType = KEY_EVENT;
+        r[0].Event.KeyEvent.bKeyDown = TRUE;
+        r[0].Event.KeyEvent.wRepeatCount = r[1].Event.KeyEvent.wRepeatCount = 1;
+        r[0].Event.KeyEvent.uChar.UnicodeChar = r[1].Event.KeyEvent.uChar.UnicodeChar = *s;
+        r[0].Event.KeyEvent.wVirtualKeyCode = r[1].Event.KeyEvent.wVirtualKeyCode = *s == '\r' ? VK_RETURN : 0;
+        CHECK(WriteConsoleInputW(in, r, 2, &n) && n == 2);
+    }
+}
+static DWORD events(void) { DWORD n = 99; CHECK(GetNumberOfConsoleInputEvents(in, &n)); return n; }
+
+/* ---- reads: "count:bytes" or "count:characters" ---- */
+typedef struct { int wide; DWORD want, n; BOOL ret; BYTE b[256]; } Rd;
+static DWORD WINAPI reader(void *a)
+{
+    Rd *r = a;
+    r->ret = r->wide ? ReadConsoleW(in, r->b, r->want, &r->n, NULL) : ReadFile(in, r->b, r->want, &r->n, NULL);
+    return 0;
+}
+static void show(const Rd *r, char *out)
+{
+    out += sprintf(out, r->ret ? "%lu:" : "failed:", r->n);
+    for (DWORD i = 0; i < r->n && i < 64; i++) out += r->wide ? sprintf(out, "%04X", ((const WCHAR *)r->b)[i]) : sprintf(out, "%02X", r->b[i]);
+    strcpy(out, " ");
+}
+/* the reads of one row; the one that waits gets a typed "z" and Enter */
+static void row(int line, UINT cp, const WCHAR *text, const char *steps, const char *want)
+{
+    char got[1200] = "";
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(cp));
+    for (const char *s = steps; *s; ) {   /* "L4 " a line read of 4, "R4" raw, "l4" without PROCESSED_INPUT, "wL4" ReadConsoleW */
+        static Rd r;
+        int wide = *s == 'w', used = 0;
+        char m;
+        s += wide;
+        memset(&r, 0, sizeof r);
+        r.wide = wide;
+        sscanf(s, "%c%lu %n", &m, &r.want, &used);
+        s += used;
+        CHECK(SetConsoleMode(in, m == 'L' ? LINE : m == 'l' ? L : m == 'r' ? 0 : P));
+        if (text) { type(text); text = NULL; }
+        HANDLE t = CreateThread(NULL, 0, reader, &r, 0, NULL);
+        if (WaitForSingleObject(t, *s ? 10000 : 300)) {
+            strcat(got, "waits,");
+            type(L"z\r");
+            CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+        }
+        CloseHandle(t);
+        show(&r, got + strlen(got));
+    }
+    if (strcmp(got, want)) { printf("FAIL line %d: %s\n    got  %s\n    want %s\n", line, steps, got, want); fails++; }
+}
+#define ROW(cp, text, steps, want) row(__LINE__, cp, text, steps, want)
+
+static void test_reads(void)
+{
+    /* con.utf8.mixed.*: a character cut by the end of the buffer. The rest is first in the next read; an emoji cut in line mode
+     * is followed by one replacement character more, in raw mode each half of it is one */
+    ROW(65001, MIX, "L1 L1 L1 L1 L1 L1 L1 L1 L1 L1 L1 L1 L1 L1 L1", "1:C3 1:A9 1:F0 1:9F 1:98 1:80 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D 1:0A ");
+    ROW(65001, MIX, "L2 L2 L2 L2 L2 L2 L2 L2", "2:C3A9 2:F09F 2:9880 2:EFBF 2:BDE4 2:B8AD 2:610D 1:0A ");
+    ROW(65001, MIX, "L3 L3 L3 L3 L3", "3:C3A9F0 3:9F9880 3:EFBFBD 3:E4B8AD 3:610D0A ");
+    ROW(65001, MIX, "L4 L4 L4 L4", "4:C3A9F09F 4:9880EFBF 4:BDE4B8AD 3:610D0A ");
+    ROW(65001, MIX, "L64 L64", "12:C3A9F09F9880E4B8AD610D0A waits,3:7A0D0A ");
+    ROW(65001, L"\xD83D\xDE00\r", "L3 L3 L3", "3:F09F98 3:80EFBF 3:BD0D0A ");
+    ROW(65001, L"\x4E2D\r", "L2 L2 L2", "2:E4B8 2:AD0D 1:0A ");
+    ROW(437, MIX, "L1 L1 L1 L1 L1 L1 L1 L1", "1:82 1:3F 1:3F 1:3F 1:3F 1:61 1:0D 1:0A ");
+    ROW(65001, MIX, "R1 R1 R1 R1 R1 R1 R1 R1 R1 R1 R1 R1 R1", "1:C3 1:A9 1:EF 1:BF 1:BD 1:EF 1:BF 1:BD 1:E4 1:B8 1:AD 1:61 1:0D ");
+    ROW(65001, MIX, "R2 R2 R2 R2 R2 R2 R2 R2", "2:C3A9 2:EFBF 2:BDEF 2:BFBD 2:E4B8 2:AD61 1:0D waits,1:7A ");
+    ROW(65001, MIX, "R64 R64", "13:C3A9EFBFBDEFBFBDE4B8AD610D waits,1:7A ");
+    ROW(65001, MIX, "wL1 wL1 wL1 wL1 wL1 wL1 wL1 wL1", "1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D 1:000A waits,1:007A ");
+    ROW(65001, MIX, "wR1 wR1 wR1 wR1 wR1 wR1 wR1", "1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D waits,1:007A ");
+    /* con.ctrl_z.*: Ctrl+Z at the start of what ReadFile takes is the end of the input: 0 bytes, what came with it is gone */
+    ROW(437, L"\x1A" L"abc\r", "L64 L64", "0: waits,3:7A0D0A ");
+    ROW(437, L"\x1A" L"abc\r", "L2 L2 L2", "0: 2:6263 2:0D0A ");
+    ROW(437, L"ab\x1A" L"c\r", "L64", "6:61621A630D0A ");
+    ROW(437, L"ab\r\x1A\rcd\r", "L64 L64 L64", "4:61620D0A 0: 4:63640D0A ");
+    ROW(437, L"\x1A" L"abc\r", "l64 l64", "0: waits,2:7A0D ");   /* Enter is \r alone without ENABLE_PROCESSED_INPUT */
+    ROW(437, L"\x1A" L"abc\r", "R64 R64", "0: waits,1:7A ");
+    ROW(437, L"\x1A" L"abc\r", "wL64", "6:001A006100620063000D000A ");
+    /* conread.*: the rest of a line is text for every later read, in raw mode too, and in the middle of a character */
+    ROW(65001, L"\xE9\xE9\r", "L3 R3 L16", "3:C3A9C3 3:A90D0A waits,3:7A0D0A ");
+    ROW(65001, L"\xE9\xE9\xE9\r", "L2 R4 R16", "2:C3A9 4:C3A9C3A9 2:0D0A ");
+    ROW(65001, L"\xE9\r", "L3 R3", "3:C3A90D 1:0A ");
+    ROW(437, L"abcd\r", "L2 R2 L16", "2:6162 2:6364 2:0D0A ");
+    ROW(437, L"abcd\r", "L2 R16 R16", "2:6162 4:63640D0A waits,1:7A ");
+    ROW(437, L"abcd\r", "R2 L16", "2:6162 4:63640D0A ");
+    ROW(437, L"abcd\r", "wL2 wR16 wL16", "2:00610062 4:00630064000D000A waits,3:007A000D000A ");
+    /* a line longer than one read's 1024 characters came in two "lines" */
+    static WCHAR longline[3002];
+    for (int i = 0; i < 3000; i++) longline[i] = (WCHAR)('a' + i % 26);
+    longline[3000] = '\r';
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(437) && SetConsoleMode(in, LINE));
+    type(longline);
+    static char big[4096];
+    DWORD n = 0;
+    CHECK(ReadFile(in, big, sizeof big, &n, NULL) && n == 3002 && big[2999] == 'a' + 2999 % 26 && big[3001] == '\n');
+}
+
+/* ---- con.waiting_in_*: a thread waits, WriteConsoleInputW writes one kind of record ---- */
+static const char *const wait_name[] = { "ReadConsoleW line", "ReadFile line", "ReadConsoleW raw", "ReadFile raw", "ReadConsoleInputW", "ReadConsoleInputA", "WaitForSingleObject", "WaitForMultipleObjects" };
+static struct { int kind; Rd r; INPUT_RECORD rec[8]; DWORD n, ret; } w;
+static DWORD WINAPI waiting(void *a)
+{
+    (void)a;
+    if (w.kind < 4) return reader(&w.r);
+    if (w.kind == 4) w.ret = ReadConsoleInputW(in, w.rec, 8, &w.n);
+    if (w.kind == 5) w.ret = ReadConsoleInputA(in, w.rec, 8, &w.n);
+    if (w.kind == 6) w.ret = WaitForSingleObject(in, 20000);
+    if (w.kind == 7) {
+        HANDLE h[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), in };
+        w.ret = WaitForMultipleObjects(2, h, FALSE, 20000) - 1;
+        CloseHandle(h[0]);
+    }
+    return 0;
+}
+static void test_waits(void)
+{
+    /* what the reader got from a and Enter; from a; after z and Enter (when the record did not wake it) */
+    static const char *const text[4][3] = {
+        { "3:0061000D000A ", "4:0061007A000D000A ", "3:007A000D000A " }, { "3:610D0A ", "4:617A0D0A ", "3:7A0D0A " },
+        { "2:0061000D ", "1:0061 ", "1:007A " }, { "2:610D ", "1:61 ", "1:7A " },
+    };
+    SetConsoleCP(65001);
+    for (int i = 0; i < 8; i++) for (int k = 0; k < 6; k++) {   /* a and Enter (4 records), a, focus, mouse, Shift, a key-up */
+        INPUT_RECORD r[4] = { 0 };
+        DWORD n = 0, cnt = 1;
+        char got[300];
+        CHECK(FlushConsoleInputBuffer(in) && SetConsoleMode(in, i < 2 ? LINE : 0));
+        memset(&w, 0, sizeof w); w.kind = i; w.r.wide = i == 0 || i == 2; w.r.want = 16;
+        HANDLE t = CreateThread(NULL, 0, waiting, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(t, 40) == WAIT_TIMEOUT);
+        r[0].EventType = KEY_EVENT; r[0].Event.KeyEvent.bKeyDown = k != 5; r[0].Event.KeyEvent.wRepeatCount = 1;
+        r[0].Event.KeyEvent.uChar.UnicodeChar = L'a'; r[0].Event.KeyEvent.wVirtualKeyCode = 'A';
+        if (k == 0) { r[1] = r[0]; r[1].Event.KeyEvent.bKeyDown = FALSE; r[2] = r[0]; r[2].Event.KeyEvent.uChar.UnicodeChar = L'\r'; r[2].Event.KeyEvent.wVirtualKeyCode = VK_RETURN; r[3] = r[2]; r[3].Event.KeyEvent.bKeyDown = FALSE; cnt = 4; }
+        if (k == 2) { memset(r, 0, sizeof r); r[0].EventType = FOCUS_EVENT; r[0].Event.FocusEvent.bSetFocus = TRUE; }
+        if (k == 3) { memset(r, 0, sizeof r); r[0].EventType = MOUSE_EVENT; r[0].Event.MouseEvent.dwMousePosition.X = 1; r[0].Event.MouseEvent.dwEventFlags = MOUSE_MOVED; }
+        if (k == 4) { r[0].Event.KeyEvent.uChar.UnicodeChar = 0; r[0].Event.KeyEvent.wVirtualKeyCode = VK_SHIFT; r[0].Event.KeyEvent.dwControlKeyState = SHIFT_PRESSED; }
+        CHECK(WriteConsoleInputW(in, r, cnt, &n) && n == cnt);
+        const BOOL wakes = i >= 4 || k == 0 || (k == 1 && i >= 2);
+        const BOOL woke = WaitForSingleObject(t, wakes ? 10000 : 30) == WAIT_OBJECT_0;
+        if (woke != wakes) { printf("FAIL %s: record %d woke %d\n", wait_name[i], k, woke); fails++; }
+        if (!woke) { type(L"z\r"); CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); }
+        CloseHandle(t);
+        if (i < 4) {
+            show(&w.r, got);
+            if (strcmp(got, text[i][k == 0 ? 0 : k == 1 ? 1 : 2])) { printf("FAIL %s: record %d gave %s\n", wait_name[i], k, got); fails++; }
+        } else if (i < 6) CHECK(w.ret && w.n == cnt && w.rec[0].EventType == r[0].EventType && events() == 0);
+        else CHECK(w.ret == 0 && events() == cnt && WaitForSingleObject(in, 0) == WAIT_OBJECT_0);
+    }
+    CHECK(FlushConsoleInputBuffer(in) && WaitForSingleObject(in, 0) == WAIT_TIMEOUT);
+}
+
+/* ---- concount.*, conbuf.*: null and unreadable pointers ---- */
+static void test_pointers(void)
+{
+    char *none = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(none && b != INVALID_HANDLE_VALUE);
+    const COORD o = { 0, 0 };
+    WCHAR c; WORD a; char s[8]; DWORD n;
+    INPUT_RECORD rec[2] = { 0 };
+    rec[0].EventType = rec[1].EventType = KEY_EVENT;
+    rec[0].Event.KeyEvent.bKeyDown = TRUE; rec[0].Event.KeyEvent.uChar.UnicodeChar = L'k';
+    CHECK(SetConsoleMode(in, LINE));
+#define CELL(x) (c = 0, ReadConsoleOutputCharacterW(b, &c, 1, o, &n) && n == 1 && c == (x))
+#define ATTR(x) (a = 0, ReadConsoleOutputAttribute(b, &a, 1, o, &n) && n == 1 && a == (x))
+    for (int i = 0; i < 2; i++) {
+        DWORD *p = i ? (DWORD *)none : NULL;
+        const WORD at = (WORD)(0x31 + i);
+        /* the work is done, then the count's write raises */
+        CHECK_RAISES(FillConsoleOutputCharacterW(b, L'p' + i, 1, o, p)); CHECK(CELL(L'p' + i));
+        CHECK_RAISES(FillConsoleOutputCharacterA(b, 'r' + i, 1, o, p)); CHECK(CELL(L'r' + i));
+        CHECK_RAISES(FillConsoleOutputAttribute(b, at, 1, o, p)); CHECK(ATTR(at));
+        CHECK_RAISES(WriteConsoleOutputCharacterW(b, i ? L"t" : L"u", 1, o, p)); CHECK(CELL(i ? L't' : L'u'));
+        CHECK_RAISES(WriteConsoleOutputCharacterA(b, i ? "v" : "w", 1, o, p)); CHECK(CELL(i ? L'v' : L'w'));
+        const WORD at2 = at + 16;
+        CHECK_RAISES(WriteConsoleOutputAttribute(b, &at2, 1, o, p)); CHECK(ATTR(at2));
+        c = 0; CHECK_RAISES(ReadConsoleOutputCharacterW(b, &c, 1, o, p)); CHECK(c == (i ? L'v' : L'w'));
+        s[0] = 0; CHECK_RAISES(ReadConsoleOutputCharacterA(b, s, 1, o, p)); CHECK(s[0] == (i ? 'v' : 'w'));
+        a = 0; CHECK_RAISES(ReadConsoleOutputAttribute(b, &a, 1, o, p)); CHECK(a == at2);
+        CHECK(FlushConsoleInputBuffer(in));
+        CHECK_RAISES(WriteConsoleInputW(in, rec, 1, p)); CHECK(events() == 1);
+        rec[1].Event.KeyEvent.uChar.UnicodeChar = 0;
+        CHECK_RAISES(PeekConsoleInputW(in, rec + 1, 1, p)); CHECK(events() == 1 && rec[1].Event.KeyEvent.uChar.UnicodeChar == L'k');
+        CHECK_RAISES(ReadConsoleInputW(in, rec + 1, 1, p)); CHECK(events() == 0);
+        CHECK_RAISES(GetConsoleMode(in, p));
+        CHECK_RAISES(GetConsoleMode(b, p));
+        CHECK_RAISES(GetNumberOfConsoleInputEvents(in, p));
+        CHECK_RAISES(GetNumberOfConsoleMouseButtons(p));
+        CHECK(SetConsoleCursorPosition(b, o));
+        if (!i) { SetLastError(5); CHECK(WriteConsoleW(b, L"x", 1, p, NULL) && WriteConsoleA(b, "y", 1, p, NULL) && WriteFile(b, "z", 1, p, NULL) && GetLastError() == 5); }
+        else { CHECK_RAISES(WriteConsoleW(b, L"x", 1, p, NULL)); CHECK(CELL(L'x')); }
+
+        /* structures */
+        const SMALL_RECT rc = { 0, 0, 1, 1 };
+        const CHAR_INFO f = { { L'.' }, 7 };
+        CHAR_INFO cells[4] = { 0 };
+        const COORD two = { 2, 2 }, down = { 0, 1 };
+        CHECK_RAISES(GetConsoleScreenBufferInfo(b, (void *)p));
+        CHECK_RAISES(GetConsoleScreenBufferInfoEx(b, (void *)p));
+        CHECK_RAISES(SetConsoleScreenBufferInfoEx(b, (void *)p));
+        CHECK_RAISES(GetConsoleCursorInfo(b, (void *)p));
+        CHECK_RAISES(SetConsoleCursorInfo(b, (void *)p));
+        CHECK_RAISES(SetConsoleWindowInfo(b, TRUE, (void *)p));
+        CHECK_RAISES(GetCurrentConsoleFont(b, FALSE, (void *)p));
+        CHECK_RAISES(ScrollConsoleScreenBufferW(b, (void *)p, NULL, down, &f));
+        CHECK_RAISES(ScrollConsoleScreenBufferW(b, &rc, NULL, down, (void *)p));
+        if (i) CHECK_RAISES(ScrollConsoleScreenBufferW(b, &rc, (void *)p, down, &f));
+        else CHECK(ScrollConsoleScreenBufferW(b, &rc, NULL, down, &f));
+        CHECK_RAISES(WriteConsoleOutputW(b, cells, two, o, (void *)p));
+        CHECK_RAISES(ReadConsoleOutputW(b, cells, two, o, (void *)p));
+
+        /* buffers: 0 with 998, SetConsoleTitleW with 12 */
+#define FAILS(call, e) do { n = 5555; SetLastError(0); CHECK(!(call) && GetLastError() == (e)); } while (0)
+        const void *q = p;
+        FAILS(ReadConsoleOutputCharacterW(b, (WCHAR *)q, 4, o, &n), 998); CHECK(n == 0);
+        FAILS(ReadConsoleOutputAttribute(b, (WORD *)q, 4, o, &n), 998); CHECK(n == 0);
+        FAILS(WriteConsoleOutputCharacterW(b, q, 4, o, &n), 998); CHECK(n == 0);
+        FAILS(WriteConsoleOutputAttribute(b, q, 4, o, &n), 998); CHECK(n == 0);
+        FAILS(WriteConsoleW(b, q, 4, &n, NULL), 998); CHECK(n == 5555);
+        FAILS(WriteConsoleA(b, q, 4, &n, NULL), 998); CHECK(n == 5555);
+        FAILS(WriteConsoleInputW(in, q, 1, &n), 998); CHECK(n == 0);
+        FAILS(WriteConsoleInputW(NULL, q, 1, &n), 998);   /* Wine kernel32 console.c:1936, 2173 */
+        FAILS(WriteConsoleInputA(NULL, q, 1, &n), 998);
+        FAILS(WriteConsoleInputW(INVALID_HANDLE_VALUE, q, 1, &n), 6);
+        FAILS(WriteConsoleInputW(NULL, rec, 1, &n), 6);
+        FAILS(PeekConsoleInputW(in, (void *)q, 1, &n), 998); CHECK(n == 0);
+        FAILS(SetConsoleTitleW(q), 12);
+        FAILS(GetConsoleTitleW((WCHAR *)q, 64), 998);
+    }
+    n = 99; SetLastError(0);
+    CHECK(!ReadConsoleInputW(INVALID_HANDLE_VALUE, rec, 1, &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0);
+    CloseHandle(b);
+    VirtualFree(none, 0, MEM_RELEASE);
+}
+
+/* ReadConsoleInputA: a character of several bytes is a record for each (conhost SplitToOem; bug: one '?'); what does not fit
+ * the buffer is first in the next call */
+static void test_ansi_records(void)
+{
+    INPUT_RECORD r[8];
+    DWORD n = 0;
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(65001));
+    type(L"\x4E2D" L"b");
+    CHECK(ReadConsoleInputA(in, r, 2, &n) && n == 2 && (BYTE)r[0].Event.KeyEvent.uChar.AsciiChar == 0xE4 && (BYTE)r[1].Event.KeyEvent.uChar.AsciiChar == 0xB8);
+    CHECK(ReadConsoleInputA(in, r, 8, &n) && n == 6 && (BYTE)r[0].Event.KeyEvent.uChar.AsciiChar == 0xAD && r[0].Event.KeyEvent.bKeyDown &&
+          !r[1].Event.KeyEvent.bKeyDown && r[4].Event.KeyEvent.uChar.AsciiChar == 'b');
+    CHECK(events() == 0);
+}
+
+/* a character cut between two writes to a screen buffer is one character (conhost keeps the first part; codepage.c conwrite
+ * tests the same on a terminal) */
+static void test_split_writes(void)
+{
+    HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    const COORD o = { 0, 0 };
+    CONSOLE_SCREEN_BUFFER_INFO si;
+    const UINT cp = GetConsoleOutputCP();
+    WCHAR c[4];
+    DWORD n;
+    for (int i = 0; i < 4; i++) {
+        const char *s = i & 1 ? "\x82\xA0z" : "\xE4\xB8\xADz";   /* one byte in each call */
+        CHECK(SetConsoleOutputCP(i & 1 ? 932 : 65001) && SetConsoleCursorPosition(b, o));
+        for (; *s; s++) CHECK((i < 2 ? WriteFile(b, s, 1, &n, NULL) : WriteConsoleA(b, s, 1, &n, NULL)) && n == 1);
+        memset(c, 0, sizeof c);
+        CHECK(GetConsoleScreenBufferInfo(b, &si) && ReadConsoleOutputCharacterW(b, c, 4, o, &n) && c[0] == (i & 1 ? 0x3042 : 0x4E2D));
+        CHECK(c[si.dwCursorPosition.X - 1] == L'z' && si.dwCursorPosition.X <= 3);
+    }
+    CHECK(SetConsoleOutputCP(cp));
+    CloseHandle(b);
+}
+
+/* _kbhit, _getch, _getwch take the console's events: characters byte by byte, 0xE0 or 0 and a code for a key without one */
+static void test_conio(void)
+{
+    INPUT_RECORD r[2] = { 0 };
+    DWORD n;
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(65001));
+    type(L"g\xE9\xE9");
+    CHECK(_kbhit() && _getch() == 'g' && _getch() == 0xC3 && _getch() == 0xA9 && _getwch() == 0xE9);
+    r[0].EventType = r[1].EventType = KEY_EVENT; r[0].Event.KeyEvent.bKeyDown = TRUE;
+    r[0].Event.KeyEvent.wVirtualKeyCode = r[1].Event.KeyEvent.wVirtualKeyCode = VK_UP;
+    r[0].Event.KeyEvent.wVirtualScanCode = r[1].Event.KeyEvent.wVirtualScanCode = 72;
+    r[0].Event.KeyEvent.dwControlKeyState = r[1].Event.KeyEvent.dwControlKeyState = ENHANCED_KEY;
+    CHECK(WriteConsoleInputW(in, r, 2, &n) && _kbhit() && _getch() == 0xE0 && _kbhit() && _getch() == 72);
+    r[0].Event.KeyEvent.wVirtualKeyCode = VK_F5; r[0].Event.KeyEvent.wVirtualScanCode = 63; r[0].Event.KeyEvent.dwControlKeyState = 0;
+    CHECK(WriteConsoleInputW(in, r, 1, &n) && _getwch() == 0 && _getwch() == 63);
+}
+
+/* ---- on a terminal ---- */
+static void ask(const char *name) { DWORD n; char s[40]; sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
+static DWORD WINAPI forever(void *a) { (void)a; INPUT_RECORD r; DWORD n; ReadConsoleInputW(in, &r, 1, &n); return 0; }
+static int test_tty(void)
+{
+    static Rd r;
+    char got[300];
+    DWORD n = 0;
+    INPUT_RECORD rec[16];
+    CHECK(SetConsoleCP(65001) && FlushConsoleInputBuffer(in) && SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT));
+    CHECK(WaitForSingleObject(in, 0) == WAIT_TIMEOUT);   /* (bug: a terminal's handle was always signaled) */
+    for (int i = 0; i < 4; i++) {   /* a read that waits for the terminal gets records that the program writes */
+        memset(&r, 0, sizeof r); r.wide = i & 1; r.want = 16;
+        CHECK(FlushConsoleInputBuffer(in) && SetConsoleMode(in, i < 2 ? LINE : 0));
+        HANDLE t = CreateThread(NULL, 0, reader, &r, 0, NULL);
+        CHECK(WaitForSingleObject(t, 60) == WAIT_TIMEOUT);
+        type(L"q\r");
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        show(&r, got);
+        CHECK(!strcmp(got, i == 0 ? "3:710D0A " : i == 1 ? "3:0071000D000A " : i == 2 ? "1:71 " : "1:0071 "));
+    }
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT));
+    ask("key");    /* a typed key ends a wait, and is there once */
+    CHECK(WaitForSingleObject(in, 20000) == WAIT_OBJECT_0);
+    CHECK(ReadConsoleInputW(in, rec, 16, &n) && n == 2 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'k' && !rec[1].Event.KeyEvent.bKeyDown);
+    CHECK(WaitForSingleObject(in, 50) == WAIT_TIMEOUT);
+    ask("keys");   /* 300 keys in pieces, waits and reads in turn: none lost, none twice */
+    int k = 0, bad = 0;
+    while (k < 300 && WaitForSingleObject(in, 20000) == WAIT_OBJECT_0) {
+        if (!ReadConsoleInputW(in, rec, 1 + k % 5, &n)) break;
+        for (DWORD i = 0; i < n; i++) if (rec[i].EventType == KEY_EVENT && rec[i].Event.KeyEvent.bKeyDown) { bad += rec[i].Event.KeyEvent.uChar.UnicodeChar != (WCHAR)('a' + k % 26); k++; }
+    }
+    CHECK(k == 300 && !bad);
+    CHECK(FlushConsoleInputBuffer(in));
+    static const char *const want[] = { "3:C3A9F0 ", "3:9F9880 ", "3:EFBFBD ", "3:E4B8AD ", "3:610D0A " };
+    ask("mix");    /* the rows of ROW(... "L3 L3 L3 L3 L3"), typed */
+    for (int i = 0; i < 5; i++) { memset(&r, 0, sizeof r); r.want = 3; reader(&r); show(&r, got); if (strcmp(got, want[i])) { printf("FAIL typed read %d: %s\n", i, got); fails++; } }
+    ask("ctrl_z");
+    memset(&r, 0, sizeof r); r.want = 64; r.n = 9; reader(&r); show(&r, got); CHECK(!strcmp(got, "0: "));
+    ask("line");   /* the rest of a typed line stays, also for a raw read and ReadConsoleA */
+    memset(&r, 0, sizeof r); r.want = 2; reader(&r); show(&r, got); CHECK(!strcmp(got, "2:6162 "));
+    CHECK(SetConsoleMode(in, 0));
+    memset(&r, 0, sizeof r); r.want = 2; reader(&r); show(&r, got); CHECK(!strcmp(got, "2:6364 "));
+    CHECK(ReadConsoleA(in, got, 16, &n, NULL) && n == 2 && got[0] == '\r' && got[1] == '\n');
+    ask("raw");    /* raw mode: at once, without Enter, all that is there */
+    memset(&r, 0, sizeof r); r.want = 16; r.wide = 1; reader(&r); CHECK(r.n >= 1 && ((WCHAR *)r.b)[0] == L'r');
+    for (DWORD have = r.n; have < 3; have += r.n) reader(&r);
+    ask("getch");
+    CHECK(_getch() == 'a' && _getch() == 0xE0 && _getch() == 72 && _getwch() == 0xE9 && !_kbhit());
+    /* a thread that ends in its read (TerminateThread) takes neither the terminal nor the next key with it */
+    CHECK(FlushConsoleInputBuffer(in));   /* (the key-up of the last one) */
+    HANDLE t = CreateThread(NULL, 0, forever, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT && TerminateThread(t, 1) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    ask("key");
+    CHECK(ReadConsoleInputW(in, rec, 16, &n) && n == 2 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'k');
+    CHECK(SetConsoleMode(in, LINE));   /* no echo: console_pty_1440.py looks for the word */
+    ask("secret");
+    memset(&r, 0, sizeof r); r.want = 64; reader(&r); show(&r, got); CHECK(!strcmp(got, "8:7365637265740D0A "));
+    printf(fails ? "%d failures\n" : "TEST_CONSOLE_INPUT_1440 TTY OK\n", fails);
+    fflush(stdout);
+    CloseHandle(CreateThread(NULL, 0, forever, NULL, 0, NULL));   /* its raw mode does not outlive the process */
+    Sleep(60);
+    return fails != 0;
+}
+
+/* ---- times ---- */
+static double now(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double)t.QuadPart * 1e9 / (double)f.QuadPart; }
+#define BENCH(name, count, stmt) do { double t0 = now(); for (int i_ = 0; i_ < (count); i_++) { stmt; } printf("%-34s %8.0f ns\n", name, (now() - t0) / (count)); } while (0)
+static int bench(void)
+{
+    HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL), pr, pw, ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    static WCHAR w4[4096]; static char a4[4096]; static INPUT_RECORD r[1000], back[1000];
+    DWORD n;
+    for (int i = 0; i < 4096; i++) { w4[i] = i % 80 == 79 ? '\n' : 'x'; a4[i] = (char)w4[i]; }
+    for (int i = 0; i < 1000; i++) { r[i].EventType = KEY_EVENT; r[i].Event.KeyEvent.bKeyDown = TRUE; r[i].Event.KeyEvent.wRepeatCount = 1; r[i].Event.KeyEvent.uChar.UnicodeChar = L'a'; }
+    CreatePipe(&pr, &pw, NULL, 65536);
+    for (int round = 0; round < 2; round++) {   /* the first one warms up */
+        if (round) printf("--\n");
+        BENCH("WriteConsoleW 1", 20000, WriteConsoleW(b, L"x", 1, &n, NULL));
+        BENCH("WriteConsoleW 4096", 300, WriteConsoleW(b, w4, 4096, &n, NULL));
+        BENCH("WriteFile console 1", 20000, WriteFile(b, "x", 1, &n, NULL));
+        BENCH("WriteFile console 4096", 300, WriteFile(b, a4, 4096, &n, NULL));
+        BENCH("WriteFile+ReadFile pipe 1", 20000, WriteFile(pw, "x", 1, &n, NULL); ReadFile(pr, a4, 1, &n, NULL));
+        BENCH("WriteFile+ReadFile pipe 4096", 5000, WriteFile(pw, a4, 4096, &n, NULL); ReadFile(pr, a4, 4096, &n, NULL));
+        FlushConsoleInputBuffer(in);
+        for (int i = 0; i < 20; i++) WriteConsoleInputW(in, r, 1000, &n);
+        BENCH("PeekConsoleInputW 1, full queue", 20000, PeekConsoleInputW(in, back, 1, &n));
+        BENCH("ReadConsoleInputW 1, full queue", 10000, ReadConsoleInputW(in, back, 1, &n));
+        BENCH("ReadConsoleInputW 1000", 10, ReadConsoleInputW(in, back, 1000, &n));
+        SetConsoleMode(in, 0);
+        BENCH("WriteConsoleInputW+ReadFile 1", 10000, WriteConsoleInputW(in, r, 1, &n); ReadFile(in, a4, 1, &n, NULL));
+        BENCH("WaitForSingleObject event", 100000, WaitForSingleObject(ev, 0));
+        BENCH("WaitForSingleObject process", 100000, WaitForSingleObject(GetCurrentProcess(), 0));
+        BENCH("WaitForSingleObject pipe", 100000, WaitForSingleObject(pr, 0));
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "tty")) { in = GetStdHandle(STD_INPUT_HANDLE); return test_tty(); }
+    in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(in != INVALID_HANDLE_VALUE);
+    if (in == INVALID_HANDLE_VALUE) return 1;
+    if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
+    test_pointers();
+    test_ansi_records();
+    test_conio();
+    test_split_writes();
+    test_waits();
+    test_reads();
+    if (!fails) printf("TEST_CONSOLE_INPUT_1440 OK\n");
+    return fails != 0;
+}

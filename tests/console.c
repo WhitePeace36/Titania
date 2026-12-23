@@ -111,8 +111,10 @@ static void test_screen_buffer(void)
     CHECK(FillConsoleOutputCharacterA(b, '=', 10, at(W - 2, H - 1), &n) && n == 2 && cells_are(b, W - 2, H - 1, L"=="));
     CHECK(FillConsoleOutputAttribute(b, 0x47, 3, at(0, 11), &n) && n == 3 && ReadConsoleOutputAttribute(b, &attr, 1, at(2, 11), &n) && attr == 0x47);
     CHECK(FillConsoleOutputCharacterW(b, L'a', 0, at(0, 0), &n) && n == 0);
-    SetLastError(0);
-    CHECK(!FillConsoleOutputCharacterW(b, L'a', 1, at(0, 0), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    /* Windows Server 2025 10.0.26100.34034, sweep119_win26100_{x64,x86}.tsv concount.FillConsoleOutputCharacterW.null: the
+     * character is written, then the null count raises */
+    CHECK_RAISES(FillConsoleOutputCharacterW(b, L'a', 1, at(0, 0), NULL));
+    CHECK(cells_are(b, 0, 0, L"a"));
     n = 99; SetLastError(0);
     CHECK(!FillConsoleOutputCharacterW(INVALID_HANDLE_VALUE, L'a', 1, at(0, 0), &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0);
     /* WriteConsoleOutputCharacter / Attribute, ReadConsoleOutputCharacterA */
@@ -122,8 +124,8 @@ static void test_screen_buffer(void)
     CHECK(WriteConsoleOutputAttribute(b, attrs, 2, at(5, 12), &n) && n == 2 && ReadConsoleOutputAttribute(b, back, 2, at(5, 12), &n) && back[0] == 0x12 && back[1] == 0x34);
     char ca[6] = { 0 };
     CHECK(ReadConsoleOutputCharacterA(b, ca, 5, at(5, 12), &n) && n == 5 && !strcmp(ca, "hello"));
-    SetLastError(0);
-    CHECK(!WriteConsoleOutputCharacterW(b, L"x", 1, at(0, 0), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    CHECK_RAISES(WriteConsoleOutputCharacterW(b, L"x", 1, at(0, 0), NULL));   /* the same file, concount.WriteConsoleOutputCharacterW.null */
+    CHECK(cells_are(b, 0, 0, L"x"));
     SetLastError(0);
     CHECK(!ReadConsoleOutputAttribute((HANDLE)(ULONG_PTR)0xdead0, back, 1, at(0, 0), &n) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(WriteConsoleOutputCharacterW(b, L"x", 1, at(W, 0), &n) && n == 0);   /* outside: nothing written */
@@ -204,8 +206,8 @@ static void test_screen_buffer(void)
     WriteConsoleOutputCharacterW(b, L"DEF", 3, at(0, 16), &n);
     fill.Char.UnicodeChar = '-';
     CHECK(ScrollConsoleScreenBufferW(b, &src, &clip, at(0, 17), &fill) && cells_are(b, 0, 16, L"---") && cells_are(b, 0, 17, L"ABC"));
-    SetLastError(0);
-    CHECK(!ScrollConsoleScreenBufferW(b, &src, NULL, at(0, 17), NULL) && GetLastError() == ERROR_INVALID_ACCESS);
+    /* sweep125_win26100_{x64,x86}.tsv conbuf.ScrollConsoleScreenBufferW.fill.null */
+    CHECK_RAISES(ScrollConsoleScreenBufferW(b, &src, NULL, at(0, 17), NULL));
     fill.Char.AsciiChar = '+';
     CHECK(ScrollConsoleScreenBufferA(b, &src, NULL, at(5, 16), &fill) && cells_are(b, 0, 16, L"+++"));
 
@@ -236,7 +238,7 @@ static void test_screen_buffer(void)
     CHECK(GetConsoleOriginalTitleA(ta, MAX_PATH) && strstr(ta, "console.exe"));
     CHECK(SetConsoleTitleA("ansi title") && GetConsoleTitleW(t, MAX_PATH) == 10);
     SetLastError(0);
-    CHECK(!SetConsoleTitleW(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!SetConsoleTitleW(NULL) && GetLastError() == ERROR_INVALID_ACCESS);   /* sweep125 conbuf.SetConsoleTitleW.null: 0/12 */
     SetLastError(0);
     CHECK(GetConsoleTitleW(t, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
 }
@@ -294,13 +296,14 @@ static DWORD WINAPI con_read_thread(void *a)
     c->err = GetLastError();
     return 0;
 }
-/* "ttysplit" (a non-canonical terminal, read a byte at a time, typed "x\xc3" then 5 s later "\xa9y\r"): a line read
+/* "ttysplit" (a non-canonical terminal, read a byte at a time, typed "x\xc3" after CONSOLE READY, then 5 s later "\xa9y\r"): a line read
  * cancelled in the middle of the UTF-8 character keeps the bytes it took; the next read returns the whole line */
 static int test_split(HANDLE in)
 {
     struct con_read c = { in, 0, 0, TRUE, 0 };
     HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
     while (!c.started) Sleep(1);
+    printf("CONSOLE READY\n"); fflush(stdout);   /* run_tests.sh types from here on */
     Sleep(2500);   /* "x\xc3" has arrived and was taken */
     CHECK(CancelSynchronousIo(t));
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && !c.ok && c.err == ERROR_OPERATION_ABORTED);
@@ -348,6 +351,7 @@ int main(int argc, char **argv)
     CHECK(ReadConsoleInputW(in, rec, 0, &n) && n == 0);
 
     /* ---- keys typed into the terminal: a, B (Shift), Up (enhanced), F5, Enter ---- */
+    printf("CONSOLE READY\n"); fflush(stdout);   /* run_tests.sh types from here on */
     WORD want_vk[] = { 'A', 'B', VK_UP, VK_F5, VK_RETURN };
     int seen = 0;
     DWORD t0 = GetTickCount();
