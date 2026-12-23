@@ -22,6 +22,7 @@
 #include <imm.h>
 #include <iphlpapi.h>
 #include <winternl.h>
+#include <dshow.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -802,6 +803,17 @@ static void run_starts(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &b) == S_OK, "CreateStreamOnHGlobal");
     starts("CoMarshalInterface", CoMarshalInterface(a, &IID_IStream, (IUnknown *)b, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL) == S_OK);
+    IReferenceClock *clock = NULL;
+    REFERENCE_TIME now = 0;
+    DWORD_PTR advise = 0;
+    HANDLE due = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(CoCreateInstance(&CLSID_SystemClock, NULL, CLSCTX_INPROC_SERVER, &IID_IReferenceClock, (void **)&clock) == S_OK, "CLSID_SystemClock");
+    if (clock) {
+        IReferenceClock_GetTime(clock, &now);
+        starts("IReferenceClock::AdviseTime", IReferenceClock_AdviseTime(clock, now, 10000, (HEVENT)due, &advise) == S_OK && !WaitForSingleObject(due, 10000));
+        IReferenceClock_Release(clock);
+    }
+    CloseHandle(due);
     LONG (WINAPI *use)(const char *, UINT, const char *, void *) = (void *)GetProcAddress(LoadLibraryA("rpcrt4.dll"), "RpcServerUseProtseqEpA");
     snprintf(cmd, sizeof cmd, "tt_cancel_stop_%lu", GetCurrentProcessId());
     starts("RpcServerUseProtseqEp", use && use("ncalrpc", 10, cmd, NULL) == 0);

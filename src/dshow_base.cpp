@@ -193,11 +193,12 @@ static DWORD WINAPI thread_thunk(void *p)
     t.fn(t.ctx);
     return 0;
 }
+/* often called under a lock: not through kernel32, where a hook of the program on ntdll would run (util/completing.h) */
 HANDLE thread_start(void (*fn)(void *), void *ctx)
 {
-    w32_load();
     ThreadStart *t = new ThreadStart{ fn, ctx };
-    HANDLE h = w32.CreateThread(nullptr, 0, thread_thunk, t, 0, nullptr);
+    DWORD err;
+    HANDLE h = tt_thread_create_internal(0, thread_thunk, t, 0, nullptr, &err);
     if (!h) delete t;
     return h;
 }
