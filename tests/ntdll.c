@@ -1403,7 +1403,8 @@ typedef NTSTATUS (WINAPI *rtl_setcd_t)(USTR *);
 typedef BOOLEAN (WINAPI *rtl_exists_t)(const WCHAR *);
 /* Every Win32 file call and the C runtime take a device name as CreateFile does (one set of rules, rtl_path.cpp).
  * Bug (review 100 R3): only CreateFile had them; DeleteFile("Z:\dir\nul") deleted a host file named nul, MoveFile
- * renamed it, GetFileAttributes and FindFirstFile showed it, CreateDirectory made a directory of that name. */
+ * renamed it, GetFileAttributes and FindFirstFile showed it, CreateDirectory made a directory of that name. The errors are
+ * those of Windows 11 26100 (run4 sweep116 devnames, run6 sweep119 devfile). */
 static DWORD host_size(const WCHAR *verbatim)
 {
     WIN32_FILE_ATTRIBUTE_DATA ad;
@@ -1426,15 +1427,15 @@ static void test_device_names_everywhere(const WCHAR *tmp)
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     CHECK(host_size(vnul) == 4 && host_size(vcon) == 4);
-    SetLastError(0xdeadbeef); CHECK(!DeleteFileW(nul) && GetLastError() == ERROR_ACCESS_DENIED);
-    SetLastError(0xdeadbeef); CHECK(!DeleteFileA("nul") && GetLastError() == ERROR_ACCESS_DENIED);
-    SetLastError(0xdeadbeef); CHECK(!MoveFileW(nul, moved) && GetLastError() == ERROR_ACCESS_DENIED);
-    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(other, nul, MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ACCESS_DENIED);
-    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(nul, NULL, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileW(nul) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!DeleteFileA("nul") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileW(nul, moved) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(other, nul, MOVEFILE_REPLACE_EXISTING) && GetLastError() == ERROR_ALREADY_EXISTS);
+    SetLastError(0xdeadbeef); CHECK(!MoveFileExW(nul, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(CopyFileW(other, nul, FALSE));                                         /* into the null device */
-    SetLastError(0xdeadbeef); CHECK(!CreateDirectoryW(nul, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
-    SetLastError(0xdeadbeef); CHECK(!RemoveDirectoryW(nul) && GetLastError() == ERROR_DIRECTORY);
-    SetLastError(0xdeadbeef); CHECK(!SetFileAttributesW(nul, FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef); CHECK(CreateDirectoryW(nul, NULL) && GetLastError() == 0xdeadbeef && host_size(vnul) == 4);   /* TRUE, nothing made */
+    SetLastError(0xdeadbeef); CHECK(!RemoveDirectoryW(nul) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!SetFileAttributesW(nul, FILE_ATTRIBUTE_HIDDEN) && GetLastError() == ERROR_INVALID_FUNCTION);
     CHECK(GetFileAttributesW(nul) == FILE_ATTRIBUTE_ARCHIVE && GetFileAttributesA("lpt1") == FILE_ATTRIBUTE_ARCHIVE);
     WIN32_FILE_ATTRIBUTE_DATA ad; memset(&ad, 0xCC, sizeof ad);
     SetLastError(0xdeadbeef);
@@ -1455,12 +1456,12 @@ static void test_device_names_everywhere(const WCHAR *tmp)
     CHECK(SetCurrentDirectoryW(dir));
     SetLastError(0xdeadbeef); CHECK(!DeleteFileW(L"con") && GetLastError() == ERROR_ACCESS_DENIED);
     errno = 0; CHECK(_wremove(L"con") == -1 && errno == EACCES);
-    errno = 0; CHECK(_wunlink(nul) == -1 && errno == EACCES);
-    errno = 0; CHECK(_wrename(L"nul", L"moved") == -1 && errno == EACCES);
-    errno = 0; CHECK(_wrename(L"other", L"nul") == -1 && errno == EACCES);
-    CHECK(_waccess(L"nul", 0) == 0);
-    errno = 0; CHECK(_wmkdir(nul) == -1 && errno == EACCES);
-    errno = 0; CHECK(_wrmdir(L"nul") == -1 && errno == EACCES);
+    errno = 0; _doserrno = 0; CHECK(_wunlink(nul) == -1 && errno == EINVAL && _doserrno == ERROR_INVALID_PARAMETER);
+    errno = 0; _doserrno = 0; CHECK(_wrename(L"nul", L"moved") == -1 && errno == EINVAL && _doserrno == ERROR_INVALID_PARAMETER);
+    errno = 0; _doserrno = 0; CHECK(_wrename(L"other", L"nul") == -1 && errno == EEXIST && _doserrno == ERROR_ALREADY_EXISTS);
+    errno = 0; _doserrno = 0; CHECK(_waccess(L"nul", 0) == -1 && errno == EINVAL && _doserrno == ERROR_INVALID_PARAMETER);
+    errno = 0; _doserrno = 0; CHECK(_wmkdir(nul) == 0 && errno == 0 && _doserrno == 0);
+    errno = 0; _doserrno = 0; CHECK(_wrmdir(L"nul") == -1 && errno == EINVAL && _doserrno == ERROR_INVALID_PARAMETER);
     FILE *f = _wfopen(nul, L"w");                                                /* the null device too */
     CHECK(f && fputs("gone", f) >= 0);
     if (f) fclose(f);

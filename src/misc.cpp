@@ -558,17 +558,19 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
-    extern bool tt_device_refused(const char *wpath, DWORD err);   /* file_path.cpp */
-    if (tt_device_refused(a, ERROR_ACCESS_DENIED)) { free(a); return (LONG)tt_get_last_error(); }   /* as CreateDirectory */
+    /* "C:\dir\NUL": the folders above it, never a folder NUL, and success, as CreateDirectory (question 241) */
+    char dev[8];
+    bool device = tt_path_device(a, dev) != 0;
+    if (device) { char *end = a + strlen(a); while (end > a && end[-1] != '\\' && end[-1] != '/') end--; *end = 0; }
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
     int e = 0;
     bool final_file = false;
     int r = mkdir_p_nofollow(u, &e, &final_file);
     free(u);
-    if (r == 0) return 0;
+    if (r == 0 || (device && e == EEXIST)) return 0;
     if (e == EEXIST) return 183;          /* ERROR_ALREADY_EXISTS */
-    if (final_file) return 80;            /* ERROR_FILE_EXISTS */
+    if (final_file && !device) return 80;            /* ERROR_FILE_EXISTS */
     return 3;                             /* ERROR_PATH_NOT_FOUND */
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)

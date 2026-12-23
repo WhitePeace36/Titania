@@ -3073,7 +3073,11 @@ static void test_heap_fs(const char *self)
         *err() = 0; CHECK(acc(NULL, 0) == -1 && *err() == EINVAL);
         *err() = 0; CHECK(wacc(NULL, 0) == -1 && *err() == EINVAL);
         CHECK(acc("C:\\", 0) == 0 && acc("C:\\", 6) == 0 && acc("C:\\windows\\", 2) == 0 && acc("e\\", 2) == 0);   /* drive root, trailing '\\' */
-        CHECK(acc("NUL", 0) == 0 && acc("nul", 6) == 0 && wacc(L"C:\\windows\\temp\\NUL", 2) == 0);           /* a device */
+        if (!pass) CHECK(acc("NUL", 0) == 0 && acc("nul", 6) == 0 && wacc(L"C:\\windows\\temp\\NUL", 2) == 0);           /* a device */
+        else for (int i = 0; i < 3; i++) {   /* the UCRT refuses it (Windows 11 26100, run6 sweep119 devfile 1461 and 1441) */
+            *err() = 0; *doserr() = 0;
+            CHECK((i == 0 ? acc("NUL", 0) : i == 1 ? acc("nul", 6) : wacc(L"C:\\windows\\temp\\NUL", 2)) == -1 && *err() == EINVAL && *doserr() == ERROR_INVALID_PARAMETER);
+        }
         *err() = 0; CHECK(acc("nodir\\nul", 0) == -1 && *err() == ENOENT);                         /* a device in a missing directory */
         CHECK(wacc(L"a.tmp", 6) == 0 && wacc(L"e", 0) == 0);
         /* the directory's READONLY attribute: mode 2 still passes (the UCRT's rule, for both) */
@@ -3089,7 +3093,8 @@ static void test_heap_fs(const char *self)
         *err() = 0; *doserr() = 0; CHECK(rmf("e") == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED);
         *err() = 0; *doserr() = 0; CHECK(rmf("missing.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
         *err() = 0; CHECK(rmf("nodir\\x.tmp") == -1 && *err() == ENOENT);
-        *err() = 0; CHECK(rmf("NUL") == -1 && *err() == EACCES);
+        if (!pass) { *err() = 0; CHECK(rmf("NUL") == -1 && *err() == EACCES); }
+        else { *err() = 0; *doserr() = 0; CHECK(rmf("NUL") == -1 && *err() == EINVAL && *doserr() == ERROR_INVALID_PARAMETER); }   /* the UCRT (run6 sweep119 devfile 1458) */
         *err() = 0; CHECK(rmf(NULL) == -1 && *err() == EINVAL && wrmf(NULL) == -1 && unl(NULL) == -1 && wunl(NULL) == -1);
         put_file("held.tmp", "H");
         HANDLE hh = CreateFileA("held.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);

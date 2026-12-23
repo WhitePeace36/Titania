@@ -4,8 +4,10 @@
  *  - SearchPathA, OpenFile, LZOpenFile, GetExpandedName (DUP-1), Process32First, Module32First, LdrQueryProcessModuleInformation
  *    (DUP-2), and the same mistake in msdelta, pdh, gdiplus, avicap32, cfgmgr32, jsproxy, npptools, rpcrt4, regapi, wdscore,
  *    inetcomm and atmlib
- *  - LZOpenFile with OF_CREATE or OF_DELETE never turns to the packed name (DUP-10)
- *  - CreateHardLink, CreateSymbolicLink, SHCreateDirectoryEx and ReplaceFile's backup make no file with a device's name (DUP-13)
+ *  - LZOpenFile with OF_CREATE, OF_DELETE, OF_WRITE or OF_READWRITE never turns to the packed name (DUP-10)
+ *  - OpenFile, LZOpenFile and GetExpandedName with a folder or name outside the ANSI code page: never the file its best fit names
+ *  - device names: the answers of Windows 11 26100 for links, moves, folders, deletes (run4 sweep116 devnames, run6 sweep119
+ *    devfile), and no file of that name (DUP-13)
  * run_tests.sh runs it under the ANSI code pages 1252, 932, 936 and UTF-8 (TITANIA_LOCALE, TITANIA_ACP), as a user whose name
  * is not ASCII either.
  */
@@ -21,6 +23,7 @@
 #include <tlhelp32.h>
 
 static int fails;
+static void wipe(const WCHAR *folder);
 #define CHECK(c, fmt, ...) do { if (!(c)) { printf("FAIL line %d: " fmt " [%s]\n", __LINE__, ##__VA_ARGS__, #c); fails++; } } while (0)
 #define PROC(ret, name, args) ret (WINAPI *p##name) args = (ret (WINAPI *) args)(void *)GetProcAddress(m, #name); \
     CHECK(p##name != NULL, #name " missing")
@@ -73,6 +76,16 @@ static int same_file(HANDLE h, const WCHAR *path)
     int r = GetFileInformationByHandle(h, &a) && GetFileInformationByHandle(o, &b) &&
             a.nFileIndexLow == b.nFileIndexLow && a.nFileIndexHigh == b.nFileIndexHigh;
     CloseHandle(o);
+    return r;
+}
+
+static int holds(const WCHAR *path, const char *text)
+{
+    char b[16] = "";
+    DWORD n = 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    int r = h != INVALID_HANDLE_VALUE && ReadFile(h, b, sizeof b - 1, &n, NULL) && !strcmp(b, text);
+    CloseHandle(h);
     return r;
 }
 
@@ -178,6 +191,16 @@ static void t_lz_modes(void)
     CHECK(there(x_), "OF_DELETE deleted the packed file lzx.tx_");
     h = LZOpenFileA(p, &of, OF_EXIST);
     CHECK(h == 1 && !strcmp((char *)of.szPathName, "C:\\lzx.tx_"), "OF_EXIST still finds the packed file: %d", h);
+    /* what is written is meant for the plain file, missing (i < 2) or in use */
+    for (int i = 0; i < 4; i++) {
+        if (i == 2) { put(x, "plain", 5); held = CreateFileW(x, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); }
+        h = LZOpenFileA(p, &of, i & 1 ? OF_READWRITE : OF_WRITE);
+        CHECK(h < 0 && of.nErrCode == (i < 2 ? ERROR_FILE_NOT_FOUND : ERROR_SHARING_VIOLATION), "to write, case %d: %d, error %u, %s", i, h, of.nErrCode, (char *)of.szPathName);
+        if (h >= 0) { _lwrite(h, "XX", 2); _lclose(h); }
+        CHECK(holds(x_, "packed"), "case %d wrote over the packed file", i);
+    }
+    CloseHandle(held);
+    DeleteFileW(x);
     DeleteFileW(t); DeleteFileW(t_); DeleteFileW(x_);
 }
 
@@ -194,27 +217,125 @@ static int listed(const WCHAR *folder, const WCHAR *file)
     FindClose(h);
     return hit;
 }
+enum { LINK, SYMLINK, SHMKDIR, BACKUP, DEL, RMDIR, FROM, ONTO, MKDIR, ATTRS };
+#define KEPT 77             /* the last error from before */
+#define ANY 0xFFFFFFFF      /* not recorded on Windows yet (question 241): no error code is expected */
 static void t_devices(void)
 {
-    static const WCHAR *const dev[] = { L"NUL", L"com7" };   /* after a folder only NUL is a device, alone com7 is one too */
-    static const char *const what[] = { "CreateHardLinkW", "CreateSymbolicLinkW", "SHCreateDirectoryExW", "ReplaceFileW" };
-    WCHAR r[MAX_PATH], s[MAX_PATH], d[MAX_PATH], sub[MAX_PATH];
+    static const char *const what[] = { "CreateHardLinkW", "CreateSymbolicLinkW", "SHCreateDirectoryExW", "ReplaceFileW (backup)", "DeleteFileW",
+        "RemoveDirectoryW", "MoveFileExW from", "MoveFileExW onto", "CreateDirectoryW", "SetFileAttributesW" };
+    /* names with a '\' in front: in the folder, where only nul is a device; the others alone, from the current folder */
+    static const struct { BYTE call; const WCHAR *n; BOOL ok; DWORD err; BOOL made; } t[] = {
+        { LINK, L"\\NUL", 0, 17 }, { LINK, L"nul", 0, 17 }, { LINK, L"con", 0, 87 }, { LINK, L"aux", 0, 2 }, { LINK, L"com1", 0, 2 },
+        { LINK, L"lpt1", 0, 2 }, { LINK, L"com7", 0, 2 }, { LINK, L"conin$", 0, 17 }, { LINK, L"\\missing\\nul", 0, 3 },
+        { LINK, L"\\nul.txt", 1, KEPT, 1 }, { LINK, L"\\com7", 1, KEPT, 1 }, { LINK, L"\\con", 1, KEPT, 1 }, { LINK, L"com1.txt", 1, KEPT, 1 },
+        { SYMLINK, L"\\NUL", 0, ANY }, { SYMLINK, L"com7", 0, ANY },
+        { SHMKDIR, L"com7", 0, ANY },
+        { BACKUP, L"\\NUL", 0, 1175 }, { BACKUP, L"com7", 0, 1175 }, { BACKUP, L"\\missing\\b", 0, 1175 },
+        { BACKUP, NULL, 0, 1176 },   /* the replaced file itself */
+        { DEL, L"\\nul", 0, 87 }, { DEL, L"nul", 0, 87 }, { DEL, L"con", 0, 5 }, { DEL, L"aux", 0, 2 }, { DEL, L"com1", 0, 2 },
+        { DEL, L"lpt1", 0, 2 }, { DEL, L"conin$", 0, 5 }, { DEL, L"\\con", 0, 2 }, { DEL, L"nul.txt", 0, 2 },
+        { RMDIR, L"\\nul", 0, 87 }, { RMDIR, L"con", 0, 5 }, { FROM, L"\\nul", 0, 87 }, { FROM, L"con", 0, 5 },
+        { ONTO, L"\\nul", 0, 183 }, { ONTO, L"nul", 0, 183 }, { ONTO, L"con", 0, 183 }, { ONTO, L"aux", 0, 183 }, { ONTO, L"com1", 0, 183 },
+        { ONTO, L"lpt1", 0, 183 }, { ONTO, L"conin$", 0, 183 }, { ONTO, L"\\aux", 1, KEPT, 1 },
+        { MKDIR, L"\\nul", 1, KEPT }, { MKDIR, L"nul", 1, KEPT }, { MKDIR, L"conin$", 1, KEPT }, { MKDIR, L"con", 0, 267 }, { MKDIR, L"aux", 0, 267 },
+        { MKDIR, L"com1", 0, 267 }, { MKDIR, L"lpt1", 0, 267 }, { MKDIR, L"\\con", 1, KEPT, 1 }, { MKDIR, L"nul.txt", 1, KEPT, 1 },
+        { ATTRS, L"\\nul", 0, 1 },
+    };
+    WCHAR r[MAX_PATH], s[MAX_PATH], sub[MAX_PATH], other[MAX_PATH], moved[MAX_PATH], d[MAX_PATH];
     wcscpy(r, in_dir(L"replaced")); wcscpy(s, in_dir(L"replacement"));
+    wcscpy(sub, in_dir(L"dev\\")); wcscpy(other, in_dir(L"dev\\other")); wcscpy(moved, in_dir(L"dev\\moved"));
+    CHECK(CreateDirectoryW(sub, NULL) && SetCurrentDirectoryW(sub), "a folder: %lu", GetLastError());
     put(r, "old", 3); put(s, "newer", 5);
-    for (int i = 0; i < 8; i++) {   /* each call in a folder of its own */
-        swprintf(sub, MAX_PATH, L"%lsdev%d\\", dir, i);
-        CreateDirectoryW(sub, NULL);
-        SetCurrentDirectoryW(sub);
-        swprintf(d, MAX_PATH, L"%ls%ls", i & 1 ? L"" : sub, dev[i & 1]);
-        SetLastError(0);
-        BOOL made = i / 2 == 0 ? CreateHardLinkW(d, r, NULL) : i / 2 == 1 ? CreateSymbolicLinkW(d, r, 2)
-                  : i / 2 == 2 ? !SHCreateDirectoryExW(NULL, d, NULL) : ReplaceFileW(r, s, d, 0, NULL, NULL);
-        CHECK(!made && (i / 2 == 2 || GetLastError()), "%s says it made %ls", what[i / 2], dev[i & 1]);
-        CHECK(!listed(sub, dev[i & 1]), "%s made a file %ls", what[i / 2], dev[i & 1]);
+    for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
+        const WCHAR *n = t[i].n ? t[i].n : r, *base = wcsrchr(n, '\\') ? wcsrchr(n, '\\') + 1 : n;
+        BOOL ok = FALSE;
+        put(other, "x", 1);
+        swprintf(d, MAX_PATH, L"%ls%ls", *n == '\\' ? sub : L"", n + (*n == '\\'));
+        SetLastError(KEPT);
+        switch (t[i].call) {
+        case LINK: ok = CreateHardLinkW(d, r, NULL); break;
+        case SYMLINK: ok = CreateSymbolicLinkW(d, r, 2); break;
+        case SHMKDIR: ok = !SHCreateDirectoryExW(NULL, d, NULL); break;
+        case BACKUP: ok = ReplaceFileW(r, s, d, 0, NULL, NULL); break;
+        case DEL: ok = DeleteFileW(d); break;
+        case RMDIR: ok = RemoveDirectoryW(d); break;
+        case FROM: ok = MoveFileExW(d, moved, 0); break;
+        case ONTO: ok = MoveFileExW(other, d, MOVEFILE_REPLACE_EXISTING); break;
+        case MKDIR: ok = CreateDirectoryW(d, NULL); break;
+        case ATTRS: ok = SetFileAttributesW(d, FILE_ATTRIBUTE_HIDDEN); break;
+        }
+        DWORD e = GetLastError();
+        CHECK(!ok == !t[i].ok && (e == t[i].err || (t[i].err == ANY && (e != KEPT || t[i].call == SHMKDIR))), "%s %ls: %d, error %lu, not %d, %lu", what[t[i].call], t[i].n ? n : L"itself", ok, e, t[i].ok, t[i].err);
+        CHECK(listed(sub, base) == t[i].made, "%s %ls: %s", what[t[i].call], n, t[i].made ? "not made" : "a file or folder of that name");
+        CHECK(there(other) == !(t[i].call == ONTO && t[i].ok) && !there(moved), "%s %ls moved a file", what[t[i].call], n);
+        swprintf(d, MAX_PATH, L"\\\\?\\%ls%ls", sub, base);
+        if (!DeleteFileW(d)) RemoveDirectoryW(d);
+    }
+    /* SHCreateDirectoryEx in a folder: only that no nul appears, until Windows' answer is recorded (question 241) */
+    swprintf(d, MAX_PATH, L"%lsNUL", sub);
+    SHCreateDirectoryExW(NULL, d, NULL);
+    CHECK(!listed(sub, L"NUL"), "SHCreateDirectoryExW made a folder NUL");
+    swprintf(d, MAX_PATH, L"%lsmissing\\NUL", sub);
+    SHCreateDirectoryExW(NULL, d, NULL);
+    swprintf(d, MAX_PATH, L"%lsmissing\\", sub);
+    CHECK(!there(d) || !listed(d, L"NUL"), "SHCreateDirectoryExW made missing\\NUL");
+    /* ReplaceFile looks at the two files before the backup */
+    swprintf(d, MAX_PATH, L"%lsNUL", sub);
+    for (int i = 0; i < 2; i++) {
+        SetLastError(KEPT);
+        CHECK(!ReplaceFileW(i ? r : moved, i ? moved : s, d, 0, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND, "ReplaceFileW, %s missing, backup NUL: %lu", i ? "replacement" : "replaced file", GetLastError());
     }
     SetCurrentDirectoryW(L"C:\\");
     WIN32_FILE_ATTRIBUTE_DATA fa = { 0 };
     CHECK(GetFileAttributesExW(r, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == 3 && there(s), "ReplaceFileW moved files and failed");
+}
+
+/* ---- a folder outside the ANSI code page whose best fit is the name of another folder: that one stays as it is */
+static void t_best_fit(void)
+{
+    static const BYTE packed[] = { 'S','Z','D','D',0x88,0xF0,0x27,0x33,'A','1', 1,0,0,0, 1,'r' };
+    static const UINT modes[] = { OF_READ, OF_WRITE, OF_READWRITE, OF_CREATE, OF_DELETE, OF_EXIST };
+    static const char *const how[] = { "OpenFile", "LZOpenFileA", "LZOpenFileW" };
+    WCHAR right[MAX_PATH], wrong[MAX_PATH], f[MAX_PATH], g[MAX_PATH], out[MAX_PATH];
+    OFSTRUCT of;
+    BYTE other[sizeof packed], b[2] = "";
+    char c[8] = "L", v[] = "v.dat", p[] = "p.tx1";
+    int h;
+    WCHAR odd = 0x141;   /* L with stroke; else the first character that becomes a plain letter (UTF-8 has none) */
+#define FITS (WideCharToMultiByte(CP_ACP, 0, &odd, 1, c, 8, NULL, NULL) == 1 && (BYTE)((c[0] | 0x20) - 'a') < 26)
+    if (GetACP() != CP_UTF8 && !FITS) for (odd = 0xA1; odd && !FITS; odd++) {}
+    CHECK(odd, "no character with a best fit in code page %u", GetACP());
+    swprintf(right, MAX_PATH, L"C:\\bf_%lc\\", odd);
+    swprintf(wrong, MAX_PATH, L"C:\\bf_%c\\", GetACP() == CP_UTF8 ? 'L' : c[0]);
+    CHECK(CreateDirectoryW(right, NULL) && CreateDirectoryW(wrong, NULL), "folders: %lu", GetLastError());
+    swprintf(f, MAX_PATH, L"%lsv.dat", right); swprintf(g, MAX_PATH, L"%lsv.dat", wrong);
+    for (int i = 0; i < 18; i++) {
+        UINT mode = modes[i % 6];
+        put(f, "right", 5); put(g, "wrong", 5);
+        SetCurrentDirectoryW(i / 6 == 2 ? L"C:\\" : right);
+        h = i / 6 == 0 ? OpenFile(v, &of, mode) : i / 6 == 1 ? LZOpenFileA(v, &of, mode) : LZOpenFileW(f, &of, mode);
+        CHECK(mode == OF_DELETE || mode == OF_EXIST ? h == 1 : h >= 0 && same_file((HANDLE)(LONG_PTR)h, f), "%s, mode %x: %d, error %u, %s", how[i / 6], mode, h, of.nErrCode, hex((char *)of.szPathName));
+        if (h > 1) _lclose(h);
+        CHECK(mode == OF_DELETE ? !there(f) : holds(f, mode == OF_CREATE ? "" : "right"), "%s, mode %x: the file named", how[i / 6], mode);
+        CHECK(holds(g, "wrong"), "%s, mode %x changed the other folder's file", how[i / 6], mode);
+    }
+    SetCurrentDirectoryW(right);
+    memcpy(other, packed, sizeof packed);
+    other[9] = '2'; other[15] = 'w';
+    swprintf(f, MAX_PATH, L"%lsp.tx_", right); swprintf(g, MAX_PATH, L"%lsp.tx_", wrong);
+    put(f, packed, sizeof packed); put(g, other, sizeof other);
+    swprintf(g, MAX_PATH, L"%lsp.tx1", right);
+    for (int i = 0; i < 2; i++) {
+        h = i ? LZOpenFileW(g, &of, OF_READ) : LZOpenFileA(p, &of, OF_READ);
+        CHECK(h >= 0 && LZRead(h, (char *)b, 1) == 1 && b[0] == 'r', "%s, packed: %d, error %u, %c", how[i + 1], h, of.nErrCode, b[0]);
+        if (h >= 0) LZClose(h);
+    }
+    out[0] = 0;
+    GetExpandedNameW(f, out);
+    CHECK(!wcscmp(out, g), "GetExpandedNameW: %s", hex(cv(CP_UTF8, out)));
+    SetCurrentDirectoryW(L"C:\\");
+    wipe(right); wipe(wrong);
 }
 
 /* ---- DUP-2: the child is a copy of this program in a folder of that name */
@@ -612,6 +733,7 @@ int main(int argc, char **argv)
     t_search_path(); t_open_file(); t_lz();
     SetFileApisToANSI();
     t_lz_modes();
+    t_best_fit();
     t_devices();
     t_toolhelp();
     t_pdh_paths();

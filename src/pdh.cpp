@@ -265,7 +265,7 @@ std::string to_acp(const std::string &s)
 
 size_t encoded_len_chars(const std::string &s, bool wide)
 {
-    if (!wide) return to_acp(s).size();
+    if (!wide) return tt_au_same(s.c_str(), tt_acp) ? s.size() : to_acp(s).size();
     if (s.empty()) return 0;
     int n = tt_utf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
     return n > 0 ? (size_t)n : 0;
