@@ -3256,12 +3256,11 @@ static void pfr_execute_all_locked(void)
                     continue;
                 std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
                 DWORD got = cb;
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) == 0 &&
-                    type == 7 && got >= sizeof(WCHAR)) {
-                    auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
-                    all_pairs.insert(all_pairs.end(), std::make_move_iterator(pairs.begin()),
-                                     std::make_move_iterator(pairs.end()));
-                }
+                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7)
+                    continue;   /* not read: it stays for the next start */
+                auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+                all_pairs.insert(all_pairs.end(), std::make_move_iterator(pairs.begin()),
+                                 std::make_move_iterator(pairs.end()));
                 reg_delv(hk, (const WCHAR *)val_names[vi]);
             }
             reg_close(hk);
@@ -3371,12 +3370,17 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
 
     std::vector<std::pair<std::u16string, std::u16string>> pairs;
     DWORD type = 0, cb = 0;
-    if (reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb) == 0 &&
-        type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR) && cb <= (16u << 20)) {
-        std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
-        DWORD got = cb;
-        if (reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) == 0 && type == 7)
-            pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+    LONG q = reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb);
+    bool readable = !q || q == ERROR_FILE_NOT_FOUND;
+    if (!q && type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR)) {
+        std::vector<BYTE> raw(std::min(cb, 16u << 20) + sizeof(WCHAR), 0);
+        DWORD got = (DWORD)(raw.size() - sizeof(WCHAR));
+        readable = !reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) && type == 7;
+        if (readable) pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+    }
+    if (!readable) {   /* not taken for empty: what other programs recorded would be lost */
+        reg_close(hk);
+        return false;
     }
     pairs.emplace_back(std::move(src_u16), std::move(dst_u16));
     std::vector<WCHAR> out = pfr_serialize_pairs(pairs);
