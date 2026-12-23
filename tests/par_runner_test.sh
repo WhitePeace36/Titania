@@ -193,6 +193,7 @@ sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
     out=$(export WAYLAND_DISPLAY=w WAYLAND_SOCKET=9; tree "$@" /mnt/tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
         awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; [ "$(readlink /proc/self/ns/net)" != "$1" ] || echo "the network of the host"
         # (the kernel puts its own tunnel devices into every new network)
+        find /run /var/run/ -type s 2>/dev/null | head -3; [ -r /etc/resolv.conf ] || echo "no resolv.conf"; [ ! -d "/run/user/$(id -u)" ] || touch "/run/user/$(id -u)/x" || echo "no runtime directory"
         sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -vxE "tunl0|sit0|ip6tnl0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|ip6gre0"
         sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS"; exit 7' sh "$net"); rc=$?
     ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'
@@ -290,7 +291,6 @@ timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/
 timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/diff_run.py --exe /mnt/rt.sh >"$D/dr2" 2>&1
 ck "diff_run.py: a program without a runtime runs there too" '[ "$(grep -A1 "^stdout=" "$D/dr2" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr2"
 ck "diff_run.py: the runtime runs in the sandbox" '[ "$(grep -A1 "^stdout=" "$D/dr" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr"
-
 # run_san.sh and run_oracle.py have a bwrap of their own: the user's session is not reachable there, nor the network (NOSBX-10)
 mkdir -p "$D/san/tests/san" "$D/san/build-ubsan" "$D/san/build" "$D/oh" "$D/gcc"; command cp tests/san/run_san.sh "$D/san/tests/san/"; command cp -r tests/win_oracle "$D/san/tests/"
 printf '%s\n' '#!/bin/sh' 'find /run -type s; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; echo END' >"$D/san/tests/run_tests.sh"

@@ -24,7 +24,12 @@ while [ "$1" = -w ]; do   # (the directory that DIR leads to counts, not its tex
     binds="$binds --bind $w $w"; shift 2
 done
 case $1 in ''|-*) echo "sandbox.sh: no COMMAND: '$1'" >&2; exit 125 ;; esac   # (bwrap would take --bind for its own)
-box() { $x bwrap --ro-bind / / --dev /dev --proc /proc $dirs $binds --unshare-net --unshare-pid --die-with-parent --chdir "$PWD" \
+# The host's services in /run (CUPS, avahi, systemd-resolved, the system bus) are reached without a network: only files stay there
+run="--tmpfs /run"
+for f in /run/udev/data /run/opengl-driver "$(realpath -e /etc/resolv.conf 2>/dev/null)"; do
+    case $f in /run/*) run="$run --ro-bind-try $f $f" ;; esac
+done
+box() { $x bwrap --ro-bind / / --dev /dev --proc /proc $run $dirs $binds --remount-ro /run --unshare-net --unshare-pid --die-with-parent --chdir "$PWD" \
     --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET --unsetenv DISPLAY --unsetenv TT_SANDBOX_DIRS --unsetenv TT_SANDBOX_IDS \
     --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
     --setenv PIPEWIRE_REMOTE titania-no-such-server --setenv TITANIA_VCREDIST 0 --setenv TITANIA_PREFIX /tmp/pfx "$@"; }
