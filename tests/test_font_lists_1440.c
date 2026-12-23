@@ -409,6 +409,69 @@ static void part_drawtext(void)
     SelectObject(dc, old); DeleteObject(f); DeleteDC(dc); DeleteObject(b);
 }
 
+/* ------------------------------------------------------------------ bad pointers (recorded: ptr.*, misc.*, eto.*) */
+static void part_pointers(void)
+{
+    BYTE *pages = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), *bad = pages + 0x1000, *ro = pages + 0x2000; DWORD old;
+    DWORD *px; HDC dib = dib_dc(16, 16, &px);
+    CHECK(VirtualProtect(bad, 0x1000, PAGE_NOACCESS, &old));
+    *(DRAWTEXTPARAMS *)ro = (DRAWTEXTPARAMS){ sizeof(DRAWTEXTPARAMS), 0, 0, 0, 0 };
+    CHECK(VirtualProtect(ro, 0x1000, PAGE_READONLY, &old));
+    RECT r = { 0, 0, 16, 16 }; WCHAR text[8] = L"abc";
+    /* DrawText */
+    ANSWER(0, KEPT, DrawTextW(dib, NULL, 3, &r, 0)); ANSWER(0, KEPT, DrawTextW(dib, NULL, -1, &r, 0));
+    ANSWER(0, KEPT, DrawTextA(dib, NULL, 3, &r, 0)); ANSWER(1, KEPT, DrawTextA(dib, NULL, -1, &r, 0));
+    RAISES(DrawTextW(dib, (WCHAR *)bad, 3, &r, 0)); RAISES(DrawTextW(dib, (WCHAR *)bad, -1, &r, 0)); RAISES(DrawTextA(dib, (char *)bad, 3, &r, 0)); RAISES(DrawTextA(dib, (char *)bad, -1, &r, 0));
+    RECT *rects[] = { NULL, (RECT *)bad, (RECT *)(bad - 8) };
+    for (int i = 0; i < 3; i++) for (UINT fmt = 0; fmt <= DT_CALCRECT; fmt += DT_CALCRECT) { RAISES(DrawTextW(dib, text, 3, rects[i], fmt)); RAISES(DrawTextA(dib, "abc", 3, rects[i], fmt)); }
+    RAISES(DrawTextW(dib, text, 3, (RECT *)ro, DT_CALCRECT)); RAISES(DrawTextA(dib, "abc", 3, (RECT *)ro, DT_CALCRECT));
+    CHECK(DrawTextW(dib, text, 3, (RECT *)ro, 0) > 0 && DrawTextExW(dib, text, 3, &r, 0, NULL) > 0);
+    RAISES(DrawTextExW(dib, text, 3, &r, 0, (DRAWTEXTPARAMS *)bad)); RAISES(DrawTextExW(dib, text, 3, &r, 0, (DRAWTEXTPARAMS *)ro));
+    memcpy(bad - 8, ro, 8);
+    RAISES(DrawTextExW(dib, text, 3, &r, 0, (DRAWTEXTPARAMS *)(bad - 8)));
+    DRAWTEXTPARAMS wrong = { 4, 0, 0, 0, 0 };
+    ANSWER(0, ERROR_INVALID_PARAMETER, DrawTextExW(dib, text, 3, &r, 0, &wrong));
+    /* GetTextMetrics */
+    ANSWER(0, KEPT, GetTextMetricsW(dib, NULL));
+    RAISES(GetTextMetricsW(dib, (TEXTMETRICW *)bad)); RAISES(GetTextMetricsW(dib, (TEXTMETRICW *)ro));
+    RAISES(GetTextMetricsA(dib, NULL)); RAISES(GetTextMetricsA(dib, (TEXTMETRICA *)bad)); RAISES(GetTextMetricsA(dib, (TEXTMETRICA *)ro));
+    /* GetCharacterPlacement with no places */
+    for (int k = 0; k < 3; k++) {
+        GCP_RESULTSW g = { sizeof g }; WCHAR gl[8] = { 0x5555 }; int dx[8] = { 0x5555 };
+        if (k == 1) g.lpGlyphs = gl;
+        if (k == 2) g.lpDx = dx;
+        g.nMaxFit = 7;
+        ANSWER(0, 0, GetCharacterPlacementW(dib, L"abc", 3, 0, &g, 0));
+        CHECK(!g.nGlyphs && !g.nMaxFit && gl[0] == 0x5555 && dx[0] == 0x5555);
+    }
+    /* ExtTextOut's rectangle: an access violation, but not on a DIB section */
+    HDC empty = CreateCompatibleDC(NULL), ddb = CreateCompatibleDC(NULL), screen = GetDC(NULL), emf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    HBITMAP bm = CreateBitmap(16, 16, 1, 32, NULL);
+    SelectObject(ddb, bm);
+    rects[0] = (RECT *)8;
+    memset(px, 0, 16 * 16 * 4);
+    for (int i = 0; i < 3; i++) {
+        for (UINT opts = ETO_OPAQUE; opts <= (ETO_OPAQUE | ETO_CLIPPED); opts += ETO_OPAQUE) {
+            ANSWER(0, 0, ExtTextOutW(dib, 0, 0, opts, rects[i], L"abc", 3, NULL)); ANSWER(0, 0, ExtTextOutA(dib, 0, 0, opts, rects[i], "abc", 3, NULL));
+            HDC others[] = { empty, ddb, screen, emf };
+            for (int k = 0; k < 4; k++) { RAISES(ExtTextOutW(others[k], 0, 0, opts, rects[i], L"abc", 3, NULL)); RAISES(ExtTextOutA(others[k], 0, 0, opts, rects[i], "abc", 3, NULL)); }
+            if (opts & ETO_OPAQUE) {
+                ANSWER(0, KEPT, ExtTextOutW(dib, 0, 0, opts, rects[i], L"", 0, NULL));
+                for (int k = 0; k < 4; k++) RAISES(ExtTextOutW(others[k], 0, 0, opts, rects[i], L"", 0, NULL));
+            } else {   /* clipping nothing: the rectangle is not looked at, but recorded in a metafile */
+                ANSWER(1, KEPT, ExtTextOutW(dib, 0, 0, opts, rects[i], L"", 0, NULL));
+                for (int k = 0; k < 3; k++) ANSWER(1, KEPT, ExtTextOutW(others[k], 0, 0, opts, rects[i], L"", 0, NULL));
+                RAISES(ExtTextOutW(emf, 0, 0, opts, rects[i], L"", 0, NULL));
+            }
+        }
+    }
+    for (int i = 0; i < 256; i++) if (px[i]) { CHECK(!"drawn"); break; }
+    CHECK(ExtTextOutW(ddb, 0, 0, 0, (RECT *)bad, L"abc", 3, NULL));   /* neither flag: not used */
+    DeleteEnhMetaFile(CloseEnhMetaFile(emf)); ReleaseDC(NULL, screen); DeleteDC(empty); DeleteDC(ddb); DeleteObject(bm);
+    HGDIOBJ b = GetCurrentObject(dib, OBJ_BITMAP); DeleteDC(dib); DeleteObject(b);
+    VirtualFree(pages, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -426,6 +489,7 @@ int main(int argc, char **argv)
     PART("cache", part_cache());
     PART("names", part_names());
     PART("drawtext", part_drawtext());
+    PART("pointers", part_pointers());
     if (fails) { printf("TEST_FONT_LISTS_1440: %ld failures\n", fails); return 1; }
     printf("TEST_FONT_LISTS_1440 OK\n");
     return 0;

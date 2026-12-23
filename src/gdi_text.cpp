@@ -3064,14 +3064,30 @@ static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const
     if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared)) return -1;
     return text_draw(dc, t.font, t.fc->face, x, y, opts, rc, s, n, 0, adv, pdy ? advy : nullptr, shared);
 }
-/* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*): an unreadable string is the program's
- * access violation, an unreadable rectangle or first spacing fails with last error 0, a spacing array that ends early
- * faults again. Before any buffer of ours, which an exception would leak. */
-static bool text_args(const RECT *&rc, UINT opts, const void *s, size_t bytes, const int *dx, size_t ndx)
+/* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*; the rectangle: sweep170, eto.*): an unreadable
+ * string is the program's access violation, an unreadable first spacing fails with last error 0, a spacing array that ends early
+ * faults again. A rectangle that is used and cannot be read fails on a DIB section and is an access violation on everything else.
+ * Before any buffer of ours, which an exception would leak. */
+static bool text_args(HDC h, const RECT *&rc, UINT opts, const void *s, size_t n, size_t bytes, const int *dx, size_t ndx)
 {
     if (!tt_mem_readable(s, bytes)) { tt_raise_av(false, s); return false; }
-    if (rc && !(opts & 6 /* ETO_OPAQUE | ETO_CLIPPED */) && !tt_mem_readable(rc, sizeof *rc)) rc = nullptr;   /* not used: Win11 does not mind (wave_1167 on Windows) */
-    if ((rc && !tt_mem_readable(rc, sizeof *rc)) || (dx && ndx && !tt_mem_readable(dx, sizeof *dx))) { tt_set_last_error(0); return false; }
+    if (rc && !tt_mem_readable(rc, sizeof *rc)) {
+        bool dib = false, mf = false, there;
+        {
+            gdi_guard g;
+            const gdi_dc *dc = gdi_get_dc(h);
+            there = dc != nullptr;
+            if (dc) { mf = dc->mf != nullptr; dib = dc->type == G_MEMDC && dc->surface && dc->surface->dib; }
+        }
+        const bool used = (opts & 2 /* ETO_OPAQUE */) || ((opts & 4 /* ETO_CLIPPED */) && (n || mf));
+        if (used && there) {
+            if (!dib || mf) tt_raise_av(false, rc);
+            else if (n) tt_set_last_error(0);
+            return false;
+        }
+        rc = nullptr;
+    }
+    if (dx && ndx && !tt_mem_readable(dx, sizeof *dx)) { tt_set_last_error(0); return false; }
     if (dx && ndx && !tt_mem_readable(dx, ndx * sizeof *dx)) { tt_raise_av(false, dx); return false; }
     return true;
 }
@@ -3080,7 +3096,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     if (pdy && !dx && n > 0) return FALSE;
-    if (!text_args(rc, opts, s, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
+    if (!text_args(h, rc, opts, s, (size_t)n, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 2 * max_shared_text> ldx(dx ? (size_t)n * (pdy ? 2 : 1) : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
@@ -3333,7 +3349,7 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     if (n > 16u * 1024u * 1024u) return FALSE;
     if (!s && n) return FALSE;
     if (opts & 0x10 /* ETO_GLYPH_INDEX */) return text_done(text_out(h, x, y, opts, rc, (const WCHAR *)s, (int)n, dx), n);
-    if (!text_args(rc, opts, s, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
+    if (!text_args(h, rc, opts, s, n, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
@@ -3388,7 +3404,8 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
     SIZE sz; std::vector<int> part((size_t)n); int fit = n;
     if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.data(), &sz)) return 0;
     if (r) {
-        int cnt = r->nGlyphs ? (int)std::min<UINT>((UINT)n, r->nGlyphs) : n;
+        if (!r->nGlyphs) { r->nMaxFit = 0; tt_set_last_error(0); return 0; }   /* no places: nothing is written, whatever arrays there are (sweep144) */
+        int cnt = (int)std::min<UINT>((UINT)n, r->nGlyphs);
         if (maxext) cnt = std::min(cnt, fit);
         for (int i = 0; i < cnt; i++) {
             if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
@@ -4619,7 +4636,11 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (n == 0) {
         if (str[0]) return lh;
     }
-    if (params && (!tt_mem_writable(params, sizeof *params) || params->cbSize != sizeof *params)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (params) {
+        if (!tt_mem_readable(params, sizeof params->cbSize)) { tt_raise_av(false, params); return 0; }
+        if (params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_mem_writable(params, sizeof *params)) { tt_raise_av(true, params); return 0; }
+    }
     size_t slen = 0;
     if (n < 0) {
         if (!tt_safe_wcsnlen(str, 16 * 1024 * 1024, &slen)) { tt_raise_av(false, str); return 0; }
@@ -4816,7 +4837,7 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     bool modify = wn && fmt & DT_MODIFYSTRING;
     int r = draw_text_ex_w(h, (LPWSTR)w.data(), modify || !wn ? -1 : wn, rc, fmt, params);
     if (modify && r) tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, s, n + 4);
-    return r;
+    return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
 static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
 static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params()); }
@@ -5004,9 +5025,9 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
     GCP_RESULTSW_ rw; memcpy(&rw, r, sizeof rw);
     /* at most one glyph per character: a garbage nGlyphs zero-filled gigabytes (or, 0xFFFFFFFF,
      * wrapped to an empty buffer the W call wrote through) */
-    rw.nGlyphs = std::min<UINT>(r->nGlyphs, (UINT)w.size());
+    rw.nGlyphs = r->nGlyphs ? std::min<UINT>(r->nGlyphs, (UINT)w.size()) : (UINT)w.size();   /* (0 is not recorded for this form) */
     std::vector<WCHAR> outw;
-    if (r->lpOutString) { outw.resize(w.size() + 1); /* nGlyphs 0: the W call writes them all */ rw.lpOutString = outw.data(); }
+    if (r->lpOutString) { outw.resize(w.size() + 1); rw.lpOutString = outw.data(); }
     DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
     if (ret) {
         if (r->lpOutString) {
