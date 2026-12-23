@@ -2213,6 +2213,14 @@ static __attribute__((noinline)) LONG masked_calls_test(DWORD which)
     }
     return -1;
 }
+/* host code that needs n bytes of stack: in small frames, or (n odd) in one that touches its far end first */
+static __attribute__((noinline)) int host_deep(DWORD n)
+{
+    volatile char frame[3000];
+    if (n & 1) { volatile char *p = (volatile char *)__builtin_alloca(n); p[0] = 1; return p[0]; }
+    frame[0] = 1;
+    return n > 3072 ? frame[0] & host_deep(n - 3072) : frame[0];
+}
 static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2260,6 +2268,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         return 1;
     }
     if (op == 52) return masked_calls_test(arg);
+    if (op == 55) return host_deep(arg);
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */

@@ -9531,6 +9531,7 @@ tt_module *tt_load_exe(const char *unix_path)
     tt_peb64_store_u32(PEB64_ImageSubsystemMajorVersion, subsystem[1]);
     tt_peb64_store_u32(PEB64_ImageSubsystemMinorVersion, subsystem[2]);
 #endif
+    { extern void tt_main_stack_start(void); tt_main_stack_start(); }   /* (process.cpp) */
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
     tt_crt_clock_start();   /* clock() counts from here */

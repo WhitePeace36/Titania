@@ -855,13 +855,15 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);   /* src/actctx.cpp */
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name);   /* src/actctx.cpp */
 /* a DLL an activation context redirected is found by its bare name only while that context (or the program's) is
  * active, as LoadLibrary finds it (tt_load_library): the module mapped from the file the context names */
 static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
 {
-    char p[4096];
-    return tt_sxs_find_dll(nullptr, name, p, sizeof p) ? module_base_by_path(p) : NULL;
+    char *p = tt_sxs_dll_path(nullptr, name);
+    void *b = p ? module_base_by_path(p) : NULL;
+    free(p);
+    return b;
 }
 static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
@@ -917,9 +919,10 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     bool redirected = false;
     HMODULE h = NULL;
     if (!by_path && !from_apiset) {
-        char sxs_p[4096];
-        if (tt_sxs_find_dll(nullptr, name, sxs_p, sizeof sxs_p)) {
+        /* (no buffer of a path's size: this runs on the program's stack, of which Windows commits 12 KB at the start) */
+        if (char *sxs_p = tt_sxs_dll_path(nullptr, name)) {
             h = (HMODULE)module_base_by_path(sxs_p);
+            free(sxs_p);
             if (!h) {
                 if (__builtin_expect((tt_trace_syscalls || tt_debug >= 2) && caller, 0))
                     trace_gmh(api ? api : "GetModuleHandle", orig_name, NULL, caller);

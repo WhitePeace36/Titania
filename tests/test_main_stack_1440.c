@@ -11,7 +11,7 @@
  * first frames there after that).
  * Children: the stack cleared for good in main and ExitProcess, or ExitThread; a function that uses 40 MB of the 64 MB
  * the program's header asks for; and the rows recorded on Windows 11 26100 (tools/win_probe/sweep225_oracle.c, question
- * 295): where a stack begins, what lies on it above the entry point, and how a program ends after the wipe.
+ * 295, and sweep228_oracle.c): where a stack begins, what lies on it above the entry point, and how a program ends after the wipe.
  */
 #include <windows.h>
 #include <malloc.h>
@@ -148,8 +148,8 @@ int mainCRTStartup(void);
 static SIZE_T entry_depth, reserve;
 
 /* ---- the recorded rows: how[0] who clears the stack (e the entry point, t a thread, m main), how[1] what (0 nothing, 1 all
- * above its return address, 2 that too), how[2] how it ends (x ExitProcess, r a return, u an uncaught exception, f that with
- * a top-level filter) */
+ * above its return address, 2 that too), how[2] how it ends (x ExitProcess, r a return, n a return at once, without
+ * a call before it, u an uncaught exception, f that with a top-level filter) */
 #define RET_AT() ((char *)__builtin_dwarf_cfa() - sizeof(void *))
 static const char *row_how;
 static LONG WINAPI top_filter(EXCEPTION_POINTERS *e) { (void)e; ExitProcess(77); }
@@ -159,9 +159,10 @@ static __attribute__((noinline)) void row(char *ret_at)
 {
     static volatile char *p, *end;
     static int before, lost;
-    before = frames();
+    if (row_how[2] != 'n') before = frames();
     end = STACK_BASE;
     if (row_how[1] != '0') for (p = ret_at + (row_how[1] == '1' ? sizeof(void *) : 0); p < end; p++) *p = 0;
+    if (row_how[2] == 'n') return;
     lost = before - frames();
     /* the frames of kernel32 and ntdll above a first function: x64 5 of 6 are left, then 4; x86 1 of 3 */
     if (row_how[0] != 'm' && (sizeof(void *) == 8 || row_how[1] < '2') && lost != (row_how[1] - '0') * (sizeof(void *) == 8 ? 1 : 2)) ExitProcess(100 + lost);
@@ -268,8 +269,8 @@ static DWORD child(const char *how)
     return code;
 }
 /* The suspended thread's first instruction is a "ret" to where it would have started: its return address is pushed on its
- * stack, as injectors and launchers do. */
-static BOOL start_through_ret(HANDLE process, HANDLE thread)
+ * stack, `below` bytes further down, as injectors and launchers do. */
+static BOOL start_through_ret(HANDLE process, HANDLE thread, SIZE_T below)
 {
     CONTEXT c = { .ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER };
     BYTE *ret = VirtualAllocEx(process, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -279,7 +280,7 @@ static BOOL start_through_ret(HANDLE process, HANDLE thread)
 #else
     DWORD *sp = &c.Esp, *pc = &c.Eip;
 #endif
-    *sp -= sizeof *sp;
+    *sp -= sizeof *sp + below;
     if (!WriteProcessMemory(process, (void *)*sp, pc, sizeof *pc, NULL)) return FALSE;
     *pc = (ULONG_PTR)ret;
     return SetThreadContext(thread, &c) && ResumeThread(thread) == 1;
@@ -295,14 +296,16 @@ static void pushed_before_the_start(void)
     stage = "pushed before the start";
     GetModuleFileNameA(NULL, exe, sizeof exe);
     snprintf(cmd, sizeof cmd, "\"%s\" child row e0x", exe);
-    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "error %lu", GetLastError());
-    CHECK(start_through_ret(pi.hProcess, pi.hThread), "error %lu", GetLastError());
-    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
-    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 42, "%#lx", code);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    for (SIZE_T below = 0; below <= 3072; below += 512) {   /* (the DLLs' initialisation ran 1 KB below the first stack pointer, over it) */
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+        CHECK(start_through_ret(pi.hProcess, pi.hThread, below), "error %lu", GetLastError());
+        if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 42, "%#lx, pushed %lu bytes below", code, (ULONG)below);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
     for (int i = 0; i < 100; i++) {
         HANDLE t = CreateThread(NULL, 0, returns_43, &pool_done, CREATE_SUSPENDED, NULL);
-        if (!start_through_ret(GetCurrentProcess(), t) || WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code) || code != 43) lost++;
+        if (!start_through_ret(GetCurrentProcess(), t, i % 7 * 512) || WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code) || code != 43) lost++;
         CloseHandle(t);
     }
     CHECK(!lost, "%d of 100 threads, the last code %#lx", lost, code);
@@ -337,6 +340,7 @@ int main(int argc, char **argv)
     static const struct { const char *how; DWORD x64, x86; } rows[] = {
         { "row e0x", 42, 42 }, { "row e0u", 0xE0001443, 0xE0001443 }, { "row e0f", 77, 77 },
         { "row e1x", 42, 0xE0001441 }, { "row e1u", 0xE0001443, 0xE0001441 }, { "row e1f", 0xE0001443, 0xE0001441 },
+        { "row e0n", 41, 41 }, { "row e0r", 41, 41 }, { "row e1n", 41, 41 }, { "row e1r", 41, 0xE0001441 },   /* (sweep228: q1440.returns.*) */
         { "row e2x", 42, 0xE0001441 }, { "row e2r", 0xC0000005, 0xE0001441 }, { "row e2f", 0xE0001443, 0xE0001441 },
         { "row t0r", 44, 44 }, { "row t0f", 77, 77 },
         { "row t1x", 42, 0xE0001441 }, { "row t1r", 44, 0xE0001441 }, { "row t1f", 0xE0001443, 0xE0001441 },

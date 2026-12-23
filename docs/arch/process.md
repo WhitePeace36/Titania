@@ -21,8 +21,9 @@
   TLS slots at `0x1480`). `GS` is free on x86-64 Linux (glibc uses `FS`), so it is set with
   `arch_prctl(ARCH_SET_GS)` and never switched again. PE code and Titania code share the
   thread, so a Win32 call is a plain function call with no context switch.
-- **Threads** are pthreads with a TEB, an alternate signal stack and generous stacks (8 MiB
-  minimum). Host code like shader compilers in Vulkan drivers runs on these stacks too.
+- **Threads** are pthreads with a TEB and an alternate signal stack. The program's threads, the main thread too, run on a
+  stack from the program's address space with the size, guard pages and committed part that Windows gives it; host code
+  like shader compilers in Vulkan drivers runs there too and goes on below it ("The stack of a program's thread").
   Host threads that call into PE code (driver debug callbacks) get a TEB on demand.
 - **Process end** as on Windows: the main thread may `ExitThread` while others run; the process
   ends with the last program thread (threads whose start routine lies in a PE module; Titania's
@@ -184,6 +185,26 @@ process and its children always see each other.
   above most of what it places from `mmap_base` (1 TiB of random bits); about one start in 3000 finds the runtime or a
   host library there, and `tt_address_space_init` starts the runtime again (at most 3 times, `TITANIA_VA_LAYOUT` counts).
   i386: the slots of `core_slots_32`. Never choose such an address from what happens to be free in this process.
+
+## The stack of a program's thread
+
+- **What the program sees** (Windows 11 26100, tests/test_stack_layout_1440.c): one reservation from `DeallocationStack` to
+  `StackBase` of the size the header or `CreateThread` asks for (1 MiB at least), from the bottom: reserved, guard pages
+  (three on x64, two on x86; growth keeps their number), committed from `StackLimit`. A stack committed as a whole has no guard
+  pages. Nothing of the runtime lies in the range (no host frames, no static TLS, no `struct pthread`): a program may
+  clear it (tests/test_main_stack_1440.c). The pthread's own stack is small and only holds the frames below the program's.
+- **Room for host code** (`src/stack_room.h`, `tt_vm_stack_alloc`): Windows' own DLLs need little stack, drivers, shader
+  compilers and Vulkan layers may need megabytes. Below `DeallocationStack` lies a second allocation, 8 MiB on x64 and up to
+  2 MiB minus the stack on i386 (256 KiB at least), without access. Only a fault in host code opens it
+  (`tt_vm_stack_host`), in growing steps, so a call costs nothing; the program's own code faults there as below any
+  stack. When such a call returns, the guard pages go back in place if the program's own frames leave room for them; if not,
+  the program gets its `STATUS_STACK_OVERFLOW` there, once (`tt_stack_end_quiet`). The room's memory goes back with the thread.
+- **A guard page under the runtime's own frames**: `VirtualProtect` runs on the program's stack, Windows' on the kernel's. A page
+  that it takes from itself while it holds `mem_lock` is opened at once, and `mem_lock_leave` notes the guard as used up
+  (`mem_stack_own`), as on Windows when the call returns to that page.
+- **Order at the start**: a thread's TEB is complete before its id is published (`thread_bind`), and the initialisation of
+  the DLLs runs below the lower of the first stack pointer and the one the creator set (`init_calls_sp`): what an injector
+  has pushed stays.
 
 ## Guard pages and the end of a stack
 

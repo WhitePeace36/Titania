@@ -214,23 +214,24 @@ static DWORD WINAPI stack_vq_worker(void *param)
         *ok_out = 0; return 0;
     }
     MEMORY_BASIC_INFORMATION mbi;
-    /* 1. Reserved region [DeallocationStack, StackLimit - 0x1000) */
+    const uintptr_t guard = sizeof(void *) == 8 ? 0x3000 : 0x2000;   /* Windows 11 26100: three pages on x64, two on x86 (q1440.place.*.thread_CreateThread) */
+    /* 1. Reserved region [DeallocationStack, StackLimit - guard) */
     if (!VirtualQuery((void *)dalloc, &mbi, sizeof(mbi)) ||
         (uintptr_t)mbi.BaseAddress != dalloc ||
         (uintptr_t)mbi.AllocationBase != dalloc ||
         mbi.State != MEM_RESERVE || mbi.Protect != 0 || mbi.Type != MEM_PRIVATE ||
         mbi.AllocationProtect != PAGE_READWRITE ||
-        (uintptr_t)mbi.BaseAddress + mbi.RegionSize != slim - 0x1000) {
+        (uintptr_t)mbi.BaseAddress + mbi.RegionSize != slim - guard) {
         printf("FAIL stack reserve: base=%p abase=%p sz=%Ix state=%lx prot=%lx aprot=%lx want_end=%p\n",
-               mbi.BaseAddress, mbi.AllocationBase, (size_t)mbi.RegionSize, mbi.State, mbi.Protect, mbi.AllocationProtect, (void *)(slim - 0x1000));
+               mbi.BaseAddress, mbi.AllocationBase, (size_t)mbi.RegionSize, mbi.State, mbi.Protect, mbi.AllocationProtect, (void *)(slim - guard));
         ok = 0;
     }
-    /* 2. Guard page [StackLimit - 0x1000, StackLimit) */
-    if (!VirtualQuery((void *)(slim - 0x1000), &mbi, sizeof(mbi)) ||
-        (uintptr_t)mbi.BaseAddress != slim - 0x1000 ||
+    /* 2. Guard pages [StackLimit - guard, StackLimit) */
+    if (!VirtualQuery((void *)(slim - guard), &mbi, sizeof(mbi)) ||
+        (uintptr_t)mbi.BaseAddress != slim - guard ||
         (uintptr_t)mbi.AllocationBase != dalloc ||
         mbi.State != MEM_COMMIT || mbi.Protect != (PAGE_READWRITE | PAGE_GUARD) ||
-        mbi.RegionSize != 0x1000 || mbi.Type != MEM_PRIVATE) {
+        mbi.RegionSize != guard || mbi.Type != MEM_PRIVATE) {
         printf("FAIL stack guard: base=%p abase=%p sz=%Ix state=%lx prot=%lx\n",
                mbi.BaseAddress, mbi.AllocationBase, (size_t)mbi.RegionSize, mbi.State, mbi.Protect);
         ok = 0;

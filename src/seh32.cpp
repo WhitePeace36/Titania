@@ -1503,6 +1503,7 @@ extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
 extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -1516,7 +1517,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
     uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
-    if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
+    if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
     if (program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
@@ -1975,6 +1976,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
             pc = (uintptr_t)ret; g[REG_EIP] = (greg_t)pc;
             if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (uintptr_t)g[REG_EIP];   /* a pending SetThreadContext first */
+            if (tt_stack_end_quiet(tt_current(), (uintptr_t)g[REG_ESP])) return;
             vm = 2; overflow_return = true;
         }
     }
