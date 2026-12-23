@@ -738,7 +738,8 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
 static std::u16string ver_lang_lookup(DWORD lang)
 {
     const WORD id = (WORD)lang;
-    /* names that are not those of the locale data: the first five as recorded (win26100 sweep212 q1440.lang.*), the others not recorded yet */
+    /* names that are not those of the locale data: the first five as recorded (win26100 sweep212 q1440.lang.*;
+     * four cut at 30 characters, their ends inferred from the length), the others not recorded yet */
     static const struct { WORD id; const char16_t *name; } exact[] = {
         { 0x0400, u"Process Default Language" }, { 0x040A, u"Spanish (Spain, Traditional Sort)" }, { 0x0C0A, u"Spanish (Spain, International Sort)" },
         { 0x081A, u"Serbian (Latin, Serbia and Montenegro (Former))" }, { 0x0C1A, u"Serbian (Cyrillic, Serbia and Montenegro (Former))" },
