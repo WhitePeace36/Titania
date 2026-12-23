@@ -2772,7 +2772,8 @@ struct Branch {
     IMFMediaSink_ *media_sink = nullptr;
     std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
     int sink_requests = 0, source_pending = 0;
-    bool source_eos = false, marker_sent = false, done = false, failed = false;
+    bool source_eos = false, marker_sent = false, done = false, failed = false, cut = false;
+    LONGLONG stop_pos = 0;   /* the node's MF_TOPONODE_MEDIASTOP; 0: to the end. cut: ended there */
     bool has_markin = false, trim_active = false;
     LONGLONG trim_pos = 0;
     IMFSample_ *trim_held = nullptr;
@@ -2793,7 +2794,7 @@ struct Branch {
         trim_active = false;
         early_eos = false;
         source_pending = 0;
-        source_eos = marker_sent = done = failed = false;
+        source_eos = marker_sent = done = failed = cut = false;
         for (size_t i = 0; i < drained.size(); i++) {
             drained[i] = false;
             if (i < mft_waiting_input.size()) mft_waiting_input[i] = false;
@@ -3129,6 +3130,8 @@ public:
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
             }
             { tt::AppCall app; sd->GetStreamIdentifier(&b.stream_id); sd->Release(); }
+            UINT64 stop = 0;
+            if (n->GetUINT64(MF_TOPONODE_MEDIASTOP, &stop) >= 0) b.stop_pos = (LONGLONG)stop;
             while (!cur->outputs_.empty() && cur->outputs_[0].node) {
                 DWORD in_idx = cur->outputs_[0].index;
                 cur = cur->outputs_[0].node;
@@ -3408,6 +3411,13 @@ public:
         while (b.sink_requests > 0 && !b.marker_sent) {
             IMFSample_ *s = nullptr;
             Pull p = pull(b, b.transforms.size(), &s);
+            /* shortcut: ends with a whole sample; cut the last sound sample when the 50 ms of a wave file matter */
+            LONGLONG at = 0;
+            if (p == GOT && b.stop_pos > 0 && s->GetSampleTime(&at) >= 0 && at >= b.stop_pos) {
+                { tt::AppCall app; s->Release(); }
+                b.source_eos = b.cut = true;
+                p = END;
+            }
             if (p == GOT) {
                 if (b.trim_active) {
                     LONGLONG st = 0, sd = 0;
@@ -3453,7 +3463,7 @@ public:
         if (ended_ || exec_state_ != STARTED || pending_ != P_NONE || branches_.empty()) return;
         bool over = source_eop_, all_done = true, all_eos = true;
         for (auto &b : branches_) {
-            if (b.failed) over = true;
+            if (b.failed || b.cut) over = true;
             if (!b.done) all_done = false;
             if (!b.source_eos) all_eos = false;
         }

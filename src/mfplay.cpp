@@ -1359,8 +1359,10 @@ public:
         ComRef<IMFMediaSource_> src;
         ComRef<IMFPresentationDescriptor_> pd;
         std::vector<ComRef<tt::IUnknown>> custom_sinks;
+        LONGLONG stop_pos = 0;
         {
             tt::ScopedLock l(item->lock_);
+            if (item->has_stop_) stop_pos = item->stop_pos_;
             src = item->source_;
             pd = item->pd_;
             custom_sinks = item->stream_sinks_;
@@ -1421,6 +1423,7 @@ public:
                 sn->SetUnknown(MF_TOPONODE_SOURCE, src.get());
                 sn->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd.get());
                 sn->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
+                if (stop_pos > 0) sn->SetUINT64(MF_TOPONODE_MEDIASTOP, (UINT64)stop_pos);
                 on->SetObject(sink_obj);
                 topo->AddNode(sn);
                 topo->AddNode(on);
