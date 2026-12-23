@@ -9161,7 +9161,7 @@ tests/dump_union_unix.cpp      ^dump_union\b
 src/util/ldr_walk.h            ^test_live_lists_1440 modules\b
 src/util/sized_read.h          ^test_live_lists_1440 values\b
 src/util/task_children.h       ^(steambridge|task_children)\b
-src/oleaut32.cpp               ^test_read_twice_1440 safearray\b
+src/oleaut32.cpp               ^test_read_twice_1440 (safearray|arrays)\b
 src/oleaut32_typelib.cpp       ^test_read_twice_1440 arrays\b
 src/process_env.cpp            ^test_read_twice_1440 env\b
 src/process.cpp                ^test_read_twice_1440 env\b

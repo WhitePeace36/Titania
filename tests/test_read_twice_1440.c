@@ -8,6 +8,7 @@
  * and what the same calls do when the method does not come back, or gets at the array half way:
  *   raise, jump, threadend: an exception, a longjmp or ExitThread in it leaves no array locked
  *   release: Release sees the array as it is after the call    key: a result that is the argument
+ *   order: what each Release sees in the cells, for every kind of descriptor
  *   invoke: DispInvoke with a result that is an argument
  *   conversion: a string that never stops changing    image: biClrUsed    codec, codecrace: the headers and pages of a picture */
 #define COBJMACROS
@@ -709,6 +710,76 @@ static void owner(void)
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
+/* what a Release sees while its cell gets another value, for every kind of descriptor (Win11 26100: sweep191 cell.*, sweep223 own.*) */
+static Obj fresh[4]; static int cell_kind, copying; static SAFEARRAY *from_arr;
+static void put_cell(void *data, int i, Obj *o)
+{
+    if (cell_kind < 2) { ((Obj **)data)[i] = o; return; }
+    V_VT((VARIANT *)data + i) = cell_kind == 2 ? VT_UNKNOWN : VT_DISPATCH; V_UNKNOWN((VARIANT *)data + i) = (IUnknown *)o;
+}
+static int has_cell(void *data, int i, Obj *o, int released)   /* released: a VARIANT is empty by then, its pointer still behind */
+{
+    if (cell_kind < 2) return ((Obj **)data)[i] == o;
+    return V_VT((VARIANT *)data + i) == (released ? VT_EMPTY : cell_kind == 2 ? VT_UNKNOWN : VT_DISPATCH) && V_UNKNOWN((VARIANT *)data + i) == (IUnknown *)o;
+}
+static void sees_old(const char *w)
+{
+    if (strcmp(w, "Release")) return;
+    const int k = copying ? asked : 1; asked++;
+    for (int i = 0; i < 4; i++) CHECK(has_cell(arr->pvData, i, copying && i < k ? &fresh[i] : &ob[i], i == k));
+    CHECK(arr->cLocks == 1 && arr->rgsabound[0].cElements == 4);
+}
+static void sees_old_block(const char *w)   /* Redim: the array has the new block, the old one is as it was */
+{
+    if (strcmp(w, "Release")) return;
+    asked++;
+    for (int i = 0; i < 4; i++) CHECK(has_cell(old_block, i, &ob[i], 0));
+    CHECK(arr->pvData != old_block && arr->rgsabound[0].cElements == 2 && has_cell(arr->pvData, 0, &ob[0], 0) && has_cell(arr->pvData, 1, &ob[1], 0));
+}
+static void filled(void)   /* from_arr: the four fresh ones; ob and fresh have one reference each, the cell's */
+{
+    SAFEARRAYBOUND b = { 4, 0 };
+    from_arr = SafeArrayCreate(cell_kind == 0 ? VT_UNKNOWN : cell_kind == 1 ? VT_DISPATCH : VT_VARIANT, 1, &b);
+    for (int i = 0; i < 4; i++) { fresh[i].v = &ob_vtbl; fresh[i].refs = ob[i].refs = 1; put_cell(from_arr->pvData, i, &fresh[i]); }
+}
+static void order_seen(void)
+{
+    static const USHORT type[] = { FADF_UNKNOWN, FADF_DISPATCH, FADF_VARIANT, FADF_VARIANT }, more[] = { 0, FADF_AUTO, FADF_STATIC, FADF_EMBEDDED };
+    for (int m = 0; m < 7; m++) for (cell_kind = 0; cell_kind < 4; cell_kind++) for (copying = 0; copying < 2; copying++) {
+        static BYTE mem[256] __attribute__((aligned(16))); const int before = fails; LONG ix = 1;
+        const VARTYPE vt = cell_kind == 0 ? VT_UNKNOWN : cell_kind == 1 ? VT_DISPATCH : VT_VARIANT;
+        filled(); memset(mem, 0, sizeof mem); arr = (SAFEARRAY *)(mem + 16);
+        if (m == 5) CHECK(SafeArrayAllocDescriptor(1, &arr) == S_OK);
+        if (m == 6) CHECK(SafeArrayAllocDescriptorEx(vt, 1, &arr) == S_OK && arr->fFeatures == (cell_kind < 2 ? FADF_HAVEIID : FADF_HAVEVARTYPE));
+        arr->cDims = 1; if (m < 4) arr->fFeatures = type[cell_kind] | more[m]; if (m == 5) arr->fFeatures |= type[cell_kind];   /* 4: no flag at all */
+        arr->cbElements = cell_kind < 2 ? sizeof(void *) : sizeof(VARIANT); arr->rgsabound[0].cElements = 4; arr->rgsabound[0].lLbound = 0;
+        CHECK(SafeArrayAllocData(arr) == S_OK); if (!arr->pvData) return;
+        for (int i = 0; i < 4; i++) put_cell(arr->pvData, i, &ob[i]);
+        asked = 0; on_call = sees_old;
+        if (copying) CHECK(SafeArrayCopyData(from_arr, arr) == S_OK);
+        else CHECK(SafeArrayPutElement(arr, &ix, cell_kind < 2 ? (void *)&fresh[0] : from_arr->pvData) == S_OK);
+        on_call = NULL;
+        const int counted = copying || (m != 4 && m != 6);   /* PutElement without a type flag copies bytes */
+        CHECK(asked == (copying ? 4 : counted) && arr->cLocks == 0 && from_arr->cLocks == 0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(ob[i].refs == (copying || (counted && i == 1) ? 0 : 1) && fresh[i].refs == (copying || (counted && i == 0) ? 2 : 1));
+            if (copying || i != 1 || (counted || cell_kind > 1)) CHECK(has_cell(arr->pvData, i, copying ? &fresh[i] : i == 1 ? &fresh[0] : &ob[i], 0));
+        }
+        memset(arr->pvData, 0, 4 * arr->cbElements); arr->fFeatures = 0;   /* the block is freed without its cells */
+        CHECK(SafeArrayDestroyData(arr) == S_OK && (m < 5 || SafeArrayDestroyDescriptor(arr) == S_OK) && SafeArrayDestroy(from_arr) == S_OK);
+        if (fails != before) printf("  descriptor %d, cells %d, %s\n", m, cell_kind, copying ? "CopyData" : "PutElement");
+    }
+    for (cell_kind = 0; cell_kind < 4; cell_kind++) {   /* Redim 4 to 2 */
+        SAFEARRAYBOUND half = { 2, 0 }; const int before = fails;
+        filled(); arr = from_arr; for (int i = 0; i < 4; i++) put_cell(arr->pvData, i, &ob[i]);
+        old_block = arr->pvData; asked = 0; on_call = sees_old_block;
+        CHECK(SafeArrayRedim(arr, &half) == S_OK && asked == 2);
+        on_call = NULL;
+        CHECK(SafeArrayDestroy(arr) == S_OK); for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 0);
+        if (fails != before) printf("  Redim, cells %d\n", cell_kind);
+    }
+    for (int i = 0; i < 4; i++) ob[i].refs = 1;
+}
 /* HRESULT Next([in] VARIANT *a, [out, retval] VARIANT *r) through DispInvoke, with one VARIANT for both */
 static HRESULT WINAPI next_number(void *t, VARIANT *a, VARIANT *r)
 {
@@ -1304,7 +1375,7 @@ int main(int argc, char **argv)
         { "safearray", safearray }, { "cells", cells }, { "variant", variant }, { "byref", byref },
         { "env", env }, { "rtlenv", rtlenv }, { "convert", convert }, { "expand", expand }, { "script", script }, { "setup", setup },
         { "patch", patch }, { "mapi", mapi }, { "trust", trust }, { "stretch", stretch }, { "decode", decode },
-        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "owner", owner }, { "invoke", invoke }, { "conversion", conversion }, { "key", key },
+        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "owner", owner }, { "order", order_seen }, { "invoke", invoke }, { "conversion", conversion }, { "key", key },
         { "image", image }, { "codec", codec }, { "codecrace", codecrace } };
     setvbuf(stdout, NULL, _IONBF, 0);
     int ran = 0;
