@@ -36,6 +36,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/unwind_undo.h"
 #include "util/known_wait.h"
 #include "mmcss.h"
 #include "winmm_int.h"
@@ -921,6 +922,7 @@ struct Stream {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     std::deque<StreamBuf> q;
+    tt_io_threads calling;         /* lock: the player, while it calls back; a stop waits for it, the program frees the header next */
     DWORD off = 0;                 /* next event in q.front() */
     bool playing = false, quit = false, idle = true, self_close = false;
     DWORD tempo = 500000, timediv = 24;
@@ -970,6 +972,16 @@ void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
     pthread_cond_clockwait(cv, m, CLOCK_MONOTONIC, &ts);
 }
 
+/* the player has called back. A close out of that callback says so early: a stop on another thread waits for it, and the close
+ * for that one. false: not in one */
+bool stream_called(Stream *s)
+{
+    bool in;
+    { tt::ScopedLock l(s->lock); in = s->calling.leave(tt_current()->tid); }
+    if (in) pthread_cond_broadcast(&s->cv);
+    return in;
+}
+
 DWORD WINAPI player(void *arg)
 {
     Stream *s = (Stream *)arg;
@@ -989,8 +1001,10 @@ DWORD WINAPI player(void *arg)
             s->q.pop_front();
             s->off = 0;
             hdr_done(h);
+            s->calling.enter();
             pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_DONE, (DWORD_PTR)h);
+            stream_called(s);
             pthread_mutex_lock(&s->lock);
             continue;
         }
@@ -1045,8 +1059,10 @@ DWORD WINAPI player(void *arg)
         }
         if (ev & MEVT_F_CALLBACK) {
             tt_poke(&h->dwOffset, at);
+            s->calling.enter();
             pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_POSITIONCB, (DWORD_PTR)h);
+            stream_called(s);
             pthread_mutex_lock(&s->lock);
         }
     }
@@ -1071,7 +1087,7 @@ DWORD WINAPI player(void *arg)
     return 0;
 }
 
-/* returns every queued header (DONE, MOM_DONE), the clock to zero, paused; notes off */
+/* returns every queued header (DONE, MOM_DONE), the clock to zero, paused; notes off; the player's callback has returned */
 void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
 {
     std::vector<MIDIHDR_ *> local_done;
@@ -1089,6 +1105,10 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
     if (s->out->kind == PORT_SYNTH) {
         tt::ScopedLock l(g.lock);
         release_owned(s->out);
+    }
+    {
+        tt::ScopedLock l(s->lock);
+        s->calling.wait_others(&s->cv, &s->lock);
     }
     if (!done_out) for (auto *h : done) callback(s->out, MOM_DONE, (DWORD_PTR)h);
 }
@@ -1176,6 +1196,10 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         o = find_locked(h);
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
+    }
+    bool in_call = o->strm && stream_called(o->strm);
+    {
+        tt::ScopedLock l(g.lock);
         o->users.wait_out(&handles_idle, &g.lock);
     }
     {
@@ -1192,6 +1216,7 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
             {
                 tt::ScopedLock sl(o->strm->lock);
                 busy = !o->strm->q.empty();
+                if (busy && in_call) o->strm->calling.enter();
             }
             if (busy) {
                 tt::ScopedLock l(g.lock);
@@ -1301,6 +1326,7 @@ struct MidiIn {
     uint64_t start_time = 0;
     std::deque<MIDIHDR_ *> queued;
     tt_io_threads users;
+    tt_io_threads calling;   /* in_lock: the threads that call back; reset, stop and close wait for them, the program frees the header next */
     bool closing = false;
     bool self_close = false;
     /* ALSA sequencer capture state */
@@ -1343,104 +1369,74 @@ struct MidiInUse {
 
 constexpr int MAX_MIDI_CONN_DEPTH = 4;
 
-void deliver_in_short_cb(HANDLE h, const CbInfo &cb, DWORD ts, DWORD msg, int depth)
+/* A message goes to m, with hdr into its next header. false: m is closed, stopped or has none. Else in_called(m) follows the callback. */
+bool in_call(MidiIn *m, CbInfo *cb, DWORD *ts, MIDIHDR_ **hdr = nullptr)
 {
-    fire_cb(cb, MIM_DATA, (DWORD_PTR)msg, (DWORD_PTR)ts);
+    tt::ScopedLock l(in_lock);
+    if (std::find(in_handles.begin(), in_handles.end(), m) == in_handles.end() || !m->running || m->closing || (hdr && m->queued.empty())) return false;
+    if (hdr) { *hdr = m->queued.front(); m->queued.pop_front(); }
+    *cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
+    uint64_t now = tt_monotonic_100ns();
+    *ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
+    m->calling.enter();
+    return true;
+}
+void in_called(void *p)   /* (closed in its callback, m may be gone) */
+{
+    tt::ScopedLock l(in_lock);
+    auto it = std::find(in_handles.begin(), in_handles.end(), (MidiIn *)p);
+    if (it != in_handles.end() && (*it)->calling.leave(tt_current()->tid)) pthread_cond_broadcast(&in_handles_idle);
+}
+
+void deliver_in_short(MidiIn *m, DWORD msg, int depth)
+{
+    CbInfo cb;
+    DWORD ts;
+    if (!in_call(m, &cb, &ts)) return;
+    {
+        tt::UnwindUndo left(m, in_called);   /* (the program's own thread, for the virtual port) */
+        fire_cb(cb, MIM_DATA, (DWORD_PTR)msg, (DWORD_PTR)ts);
+    }
+    in_called(m);
     if (depth >= MAX_MIDI_CONN_DEPTH) return;
     /* Forward to any midiConnect-ed HMIDIOUT handles (bounded depth prevents virtual loopback recursion) */
     std::vector<HANDLE> targets;
     {
         tt::ScopedLock lk(g_midi_conn_lock);
         for (const auto &p : g_midi_conns)
-            if (p.first == h) targets.push_back(p.second);
+            if (p.first == (HANDLE)m) targets.push_back(p.second);
     }
     for (HANDLE out : targets) midi_out_short_impl(out, msg, depth + 1);
 }
 
-void deliver_in_short_unlocked(MidiIn *m, DWORD msg, int depth = 0)
+void deliver_in_long(MidiIn *m, const uint8_t *data, DWORD len)
 {
-    CbInfo cb = {};
-    DWORD ts = 0;
-    {
-        tt::ScopedLock l(in_lock);
-        if (!m->running || m->closing) return;
-        cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
-        uint64_t now = tt_monotonic_100ns();
-        ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
-    }
-    deliver_in_short_cb((HANDLE)m, cb, ts, msg, depth);
-}
-
-void deliver_in_long_cb(const CbInfo &cb, MIDIHDR_ *hdr, DWORD ts, const uint8_t *data, DWORD len)
-{
+    MIDIHDR_ *hdr, s;
+    CbInfo cb;
+    DWORD ts;
+    if (!data || !len || !in_call(m, &cb, &ts, &hdr)) return;
     /* one of our threads, and the program may free the header or its buffer at any time */
-    MIDIHDR_ s;
     if (hdr && tt_mem_writable(hdr, HDR_MIN) && tt_peek_copy(&s, hdr, HDR_MIN)) {
         DWORD n = len < s.dwBufferLength ? len : s.dwBufferLength;
         if (!tt_poke_copy(s.lpData, data, n)) n = 0;
         tt_poke(&hdr->dwBytesRecorded, n);
         hdr_done(hdr);
+        tt::UnwindUndo left(m, in_called);
         fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
     }
+    in_called(m);
 }
 
-void deliver_in_long_unlocked(MidiIn *m, const uint8_t *data, DWORD len)
+std::vector<MidiIn *> virtual_ins()
 {
-    if (!data || !len) return;
-    MIDIHDR_ *hdr = nullptr;
-    CbInfo cb = {};
-    DWORD ts = 0;
-    {
-        tt::ScopedLock l(in_lock);
-        if (!m->running || m->closing || m->queued.empty()) return;
-        hdr = m->queued.front();
-        m->queued.pop_front();
-        cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
-        uint64_t now = tt_monotonic_100ns();
-        ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
-    }
-    deliver_in_long_cb(cb, hdr, ts, data, len);
+    std::vector<MidiIn *> v;
+    tt::ScopedLock l(in_lock);
+    for (MidiIn *m : in_handles) if (m->kind == PORT_VIRTUAL) v.push_back(m);
+    return v;
 }
-
-void deliver_virtual_short(DWORD msg, int depth)
-{
-    struct Target { HANDLE h; CbInfo cb; DWORD ts; };
-    std::vector<Target> dsts;
-    {
-        tt::ScopedLock l(in_lock);
-        uint64_t now = tt_monotonic_100ns();
-        for (MidiIn *m : in_handles) {
-            if (!m->closing && m->running && m->kind == PORT_VIRTUAL) {
-                DWORD ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
-                dsts.push_back({ (HANDLE)m, { (HANDLE)m, m->cb_type, m->cb, m->inst }, ts });
-            }
-        }
-    }
-    /* Deliver with in_lock released and m->users == 0 so re-entrant midiInClose() inside MIM_DATA never deadlocks */
-    for (const Target &t : dsts)
-        deliver_in_short_cb(t.h, t.cb, t.ts, msg, depth);
-}
-
-void deliver_virtual_long(const uint8_t *data, DWORD len)
-{
-    if (!data || !len) return;
-    struct Target { CbInfo cb; MIDIHDR_ *hdr; DWORD ts; };
-    std::vector<Target> dsts;
-    {
-        tt::ScopedLock l(in_lock);
-        uint64_t now = tt_monotonic_100ns();
-        for (MidiIn *m : in_handles) {
-            if (!m->closing && m->running && m->kind == PORT_VIRTUAL && !m->queued.empty()) {
-                MIDIHDR_ *hdr = m->queued.front();
-                m->queued.pop_front();
-                DWORD ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
-                dsts.push_back({ { (HANDLE)m, m->cb_type, m->cb, m->inst }, hdr, ts });
-            }
-        }
-    }
-    for (const Target &t : dsts)
-        deliver_in_long_cb(t.cb, t.hdr, t.ts, data, len);
-}
+/* Delivered with in_lock released and m->users == 0, so that midiInClose() inside MIM_DATA never deadlocks */
+void deliver_virtual_short(DWORD msg, int depth) { for (MidiIn *m : virtual_ins()) deliver_in_short(m, msg, depth); }
+void deliver_virtual_long(const uint8_t *data, DWORD len) { for (MidiIn *m : virtual_ins()) deliver_in_long(m, data, len); }
 
 DWORD WINAPI alsa_in_thread(void *arg)
 {
@@ -1474,7 +1470,7 @@ DWORD WINAPI alsa_in_thread(void *arg)
                     if (sysex.size() < MAX_SYSEX) sysex.push_back(b);
                     if (b == 0xF7) {
                         if (sysex.size() < MAX_SYSEX)
-                            deliver_in_long_unlocked(m, sysex.data(), (DWORD)sysex.size());
+                            deliver_in_long(m, sysex.data(), (DWORD)sysex.size());
                         sysex.clear();
                     }
                 }
@@ -1483,10 +1479,10 @@ DWORD WINAPI alsa_in_thread(void *arg)
             long n = alsa.p_snd_midi_event_decode(m->alsa_dec, dec, sizeof(dec), ev);
             if (n <= 0) continue;
             if (dec[0] == 0xF0) {
-                deliver_in_long_unlocked(m, dec, (DWORD)n);
+                deliver_in_long(m, dec, (DWORD)n);
             } else if (n <= 3) {
                 DWORD msg = dec[0] | (n > 1 ? ((DWORD)dec[1] << 8) : 0) | (n > 2 ? ((DWORD)dec[2] << 16) : 0);
-                deliver_in_short_unlocked(m, msg, 0);
+                deliver_in_short(m, msg, 0);
             }
         }
     }
@@ -1872,7 +1868,10 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         if (!m->queued.empty()) return MIDIERR_STILLPLAYING;
         m->closing = true;
         m->running = false;
+        while (m->calling.leave(tt_current()->tid)) { }   /* closed in its callback: it waits for no call around it, and nobody else does */
+        pthread_cond_broadcast(&in_handles_idle);
         m->users.wait_out(&in_handles_idle, &in_lock);
+        m->calling.wait_out(&in_handles_idle, &in_lock);
         auto it = std::find(in_handles.begin(), in_handles.end(), m);
         if (it != in_handles.end()) in_handles.erase(it);
     }
@@ -1923,6 +1922,7 @@ static WINAPI MMRESULT tt_midiInStop(HANDLE h)
     if (!m) return MMSYSERR_INVALHANDLE;
     tt::ScopedLock l(in_lock);
     m->running = false;
+    m->calling.wait_others(&in_handles_idle, &in_lock);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiInReset(HANDLE h)
@@ -1943,6 +1943,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
             drained.push_back(m->queued.front());
             m->queued.pop_front();
         }
+        m->calling.wait_others(&in_handles_idle, &in_lock);
     }
     for (MIDIHDR_ *hdr : drained) {
         if (hdr && tt_mem_writable(hdr, HDR_MIN)) {

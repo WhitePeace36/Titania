@@ -20,7 +20,8 @@
  * waveInReset all of them.
  *
  * Callbacks: function, window, thread, event. No lock is held while a callback runs, so callbacks
- * may call waveOut/waveIn functions.
+ * may call waveOut/waveIn functions. Reset and stop return only when a callback for a header that is
+ * already on its way has returned (`calling`): the program frees the header and its buffer next.
  */
 #include "titania.h"
 #include "util/com_alloc.h"
@@ -184,6 +185,22 @@ MMRESULT hdr_unprepare(WAVEHDR_ *hdr)   /* lock held */
     return tt_poke(&hdr->dwFlags, (DWORD)(f & ~WHDR_PREPARED)) ? MMSYSERR_NOERROR : MMSYSERR_INVALPARAM;
 }
 
+/* the worker of w has called back for the headers it had taken off the queue. A close out of that callback says so
+ * early, as a reset on another thread waits for it and is itself waited for by the close; false: not in one */
+template <class W> bool calls_done(W *w)
+{
+    bool in;
+    { tt::ScopedLock l(w->lock); in = w->calling.leave(tt_current()->tid); }
+    if (in) pthread_cond_broadcast(&w->cv);
+    return in;
+}
+/* reset, stop (no lock held, w in use): until the worker's callbacks have returned */
+template <class W> void calls_wait(W *w)
+{
+    tt::ScopedLock l(w->lock);
+    w->calling.wait_others(&w->cv, &w->lock);
+}
+
 struct wave_out {
     uint32_t magic = 0x574F5554;   /* 'WOUT' */
     UINT dev = 0;                  /* device ID as opened (WAVE_MAPPER: the default endpoint) */
@@ -194,6 +211,7 @@ struct wave_out {
     pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    tt_io_threads calling;                   /* lock: the worker, while it calls back for headers */
     std::deque<queued> queue;                /* written, not yet completed (WHDR_INQUEUE) */
     size_t cur = 0;                          /* index into queue of the header being copied */
     DWORD cur_off = 0;                       /* bytes of queue[cur] already copied */
@@ -573,9 +591,12 @@ DWORD WINAPI worker(void *arg)
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             pump(w, done);
+            if (done.empty()) continue;
+            w->calling.enter();
         }
         for (auto *h : done) callback(w, WOM_DONE, (DWORD_PTR)h);
         done.clear();
+        calls_done(w);
     }
     w->client->Stop();
     if (w->simple) { w->simple->Release(); w->simple = nullptr; }
@@ -755,13 +776,17 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         tt::ScopedLock l(handles_lock);
         for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
         if (!w) return MMSYSERR_INVALHANDLE;
+    }
+    bool in_call = calls_done(w);
+    {
+        tt::ScopedLock l(handles_lock);
         w->users.wait_out(&handles_idle, &handles_lock);
     }
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
-        if (!w->queue.empty()) busy = true;
+        if (!w->queue.empty()) { busy = true; if (in_call) w->calling.enter(); }
         else { w->quit = true; if (self) w->self_close = true; }
     }
     if (busy) {
@@ -872,6 +897,8 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
             w->paused = false;
         }
         if (cl) cl->Start();
+        cl_guard.unlock();
+        calls_wait(w);
     }
     for (auto *hd : done) fire_cb(cb, WOM_DONE, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
@@ -1036,6 +1063,7 @@ struct wave_in {
     pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI Start/Stop/Reset; order: ctrl_lock -> lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    tt_io_threads calling;         /* lock: the worker, while it calls back for headers */
     std::deque<queued> queue;      /* added, not yet returned (WHDR_INQUEUE), filled in order */
     uint64_t bytes = 0;            /* recorded since the last reset (waveInGetPosition) */
     bool started = false, quit = false, self_close = false, invalidated = false;
@@ -1168,9 +1196,12 @@ DWORD WINAPI in_worker(void *arg)
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             in_pump(w, done);
+            if (done.empty()) continue;
+            w->calling.enter();
         }
         for (auto *h : done) in_callback(w, WIM_DATA, (DWORD_PTR)h);
         done.clear();
+        calls_done(w);
     }
     w->client->Stop();
     w->capture->Release();
@@ -1308,13 +1339,17 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         tt::ScopedLock l(handles_lock);
         for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
         if (!w) return MMSYSERR_INVALHANDLE;
+    }
+    bool in_call = calls_done(w);
+    {
+        tt::ScopedLock l(handles_lock);
         w->users.wait_out(&handles_idle, &handles_lock);
     }
     bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
     bool busy = false;
     {
         tt::ScopedLock l(w->lock);
-        if (!w->queue.empty()) busy = true;
+        if (!w->queue.empty()) { busy = true; if (in_call) w->calling.enter(); }
         else { w->quit = true; if (self) w->self_close = true; }
     }
     if (busy) {
@@ -1407,6 +1442,8 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
             if (!w->queue.empty() && w->queue.front().rec) { WAVEHDR_ *f = w->queue.front().hdr; w->queue.pop_front(); in_complete(f, done); }
         }
         if (cl) cl->Stop();
+        cl_guard.unlock();
+        calls_wait(w);
     }
     for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
@@ -1436,6 +1473,8 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
             if (need_stop) cl->Stop();
             cl->Reset();
         }
+        cl_guard.unlock();
+        calls_wait(w);
     }
     for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
