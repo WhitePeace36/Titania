@@ -1,7 +1,7 @@
 /* Wave 1066: Win11 10.0.26100 Sweep 85/86 parity (tools/win_probe/sweep8{5,6}_oracle.c goldens):
  *   1. sparse files: SET_SPARSE keeps ARCHIVE, SET_ZERO_DATA frees whole 64 KiB units, GetCompressedFileSize counts
  *      the allocated units, a directory is 0 (also FileStandardInfo's EndOfFile);
- *   2. reparse points: GET needs sizeof(REPARSE_DATA_BUFFER) (24), a third-party tag needs the GUID header, a mount
+ *   2. reparse points: GET needs sizeof(REPARSE_DATA_BUFFER) (28), a third-party tag needs the GUID header, a mount
  *      point on a file is ERROR_DIRECTORY, DELETE takes an 8 or a 24 byte header;
  *   3. GetVolumeInformationByHandleW with a too small FS name buffer: ERROR_BAD_LENGTH, nothing filled;
  *   4. "dir::$INDEX_ALLOCATION" names the directory; GetDiskFreeSpace(Ex) on a file ERROR_DIRECTORY, on a missing
@@ -84,7 +84,7 @@ static void test_sparse(void)
     memset(&si, 0xCC, sizeof si);
     CHECK(h != INVALID_HANDLE_VALUE && GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.Directory && si.EndOfFile.QuadPart == 0,
           "directory EndOfFile %lld", (long long)si.EndOfFile.QuadPart);
-    /* 3. FS name buffer of 2: FALSE, ERROR_BAD_LENGTH, nothing filled; the path form takes it and leaves the name out */
+    /* 3. FS name buffer of 2: FALSE, ERROR_BAD_LENGTH, nothing filled, by handle and by path */
     WCHAR fs[32] = L"zz";
     DWORD maxc = 0xDEAD, fl = 0xDEAD;
     SetLastError(0);
@@ -94,7 +94,10 @@ static void test_sparse(void)
     CloseHandle(h);
     WCHAR root[4] = { g_dir[0], L':', L'\\', 0 };
     wcscpy(fs, L"zz");
-    CHECK(GetVolumeInformationW(root, NULL, 0, NULL, &maxc, &fl, fs, 2) && maxc == 255, "by path, 2 chars %lu", GetLastError());
+    maxc = fl = 0xDEAD;
+    SetLastError(0);   /* recorded on 10.0.26100: sweep111 q1440.volinfo.fsname.by_path.2 */
+    CHECK(!GetVolumeInformationW(root, NULL, 0, NULL, &maxc, &fl, fs, 2) && GetLastError() == ERROR_BAD_LENGTH && !wcscmp(fs, L"zz") &&
+          maxc == 0xDEAD && fl == 0xDEAD, "by path, 2 chars: %lu", GetLastError());
 }
 
 #define TAG_MOUNT_POINT 0xA0000003u
