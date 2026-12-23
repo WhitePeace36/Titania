@@ -42,6 +42,7 @@
 #include <vector>
 #include <strings.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -604,7 +605,8 @@ static_assert(sizeof(ShmClipHdr) == 120, "32/64 SHM clipboard header ABI");
 struct ShmClipItem { uint32_t fmt, kind, len; };
 uint32_t local_shm_seq;
 uint64_t local_pub_gen;
-constexpr const char *CLIP_SHM_NAME = "clipboard";
+constexpr const char *CLIP_SHM_NAME = "clipboard2";   /* 2: never shorter than its header */
+const ShmClipHdr *clip_shm_page;   /* the file's header, for a look at seq without its lock */
 pthread_mutex_t clip_shm_lock = PTHREAD_MUTEX_INITIALIZER;
 int clip_shm_fd = -1;
 
@@ -688,6 +690,8 @@ int get_clip_shm_fd()
             return -1;
         }
         clip_shm_fd = fd;
+        void *p = tt_fd_fill(fd, sizeof(ShmClipHdr)) ? mmap(nullptr, sizeof(ShmClipHdr), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (p != MAP_FAILED) __atomic_store_n(&clip_shm_page, (const ShmClipHdr *)p, __ATOMIC_RELEASE);
     }
     return clip_shm_fd;
 }
@@ -786,6 +790,12 @@ bool write_all_fd(int fd, const void *buf, size_t n)
     return tt_write_all_fd(fd, buf, n);
 }
 
+/* the file's new contents (locked). It stays as long as its header meanwhile: clip_shm_page of any process */
+bool rewrite_clip_shm(int fd, const void *buf, size_t n)
+{
+    return lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, sizeof(ShmClipHdr)) == 0 && write_all_fd(fd, buf, n);
+}
+
 bool shm_read_hdr(ShmClipHdr *out)
 {
     *out = {};
@@ -822,11 +832,7 @@ bool shm_update_hdr(Fn fn)
             shm_sanitize_hdr(hdr);
         }
         fn(hdr);
-        if (existed) {
-            ok = (lseek(fd, 0, SEEK_SET) == 0 && write_all_fd(fd, &hdr, sizeof hdr));
-        } else {
-            ok = (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, &hdr, sizeof hdr));
-        }
+        ok = existed ? lseek(fd, 0, SEEK_SET) == 0 && write_all_fd(fd, &hdr, sizeof hdr) : rewrite_clip_shm(fd, &hdr, sizeof hdr);
         lock_clip_shm(fd, F_UNLCK);
     }
     return ok;
@@ -1008,7 +1014,7 @@ uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen, int64_t expect = -1, int
         hdr.seq = seq;
         memcpy(payload.data, &hdr, sizeof hdr);
         if ((expect >= 0 && cur != (uint32_t)expect) ||
-            !(lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, payload.data, payload.size)))
+            !rewrite_clip_shm(fd, payload.data, payload.size))
             seq = 0;
         lock_clip_shm(fd, F_UNLCK);
     }
@@ -1066,7 +1072,7 @@ bool shm_merge_item(UINT fmt, HANDLE h, bool bump_seq, uint32_t *out_seq)
                     if (!replaced && out.append(item_buf.data, item_buf.size)) ncnt++;
                     nh.count = ncnt;
                     memcpy(out.data, &nh, sizeof nh);
-                    if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, out.data, out.size)) {
+                    if (rewrite_clip_shm(fd, out.data, out.size)) {
                         if (out_seq) *out_seq = nh.seq;
                         ok = true;
                     }
@@ -1088,6 +1094,8 @@ uint32_t peek_shm_seq()
 void sync_shm_clip(bool allow_open = false, bool force_reload = false)
 {
     uint32_t cur_seq = local_shm_seq;
+    const ShmClipHdr *page = __atomic_load_n(&clip_shm_page, __ATOMIC_ACQUIRE);
+    if (page && !force_reload && __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE) == cur_seq) return;   /* programs poll the clipboard */
     pthread_mutex_unlock(&clip_lock);
     ShmBuf data;
     ShmClipHdr hdr{};
