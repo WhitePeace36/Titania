@@ -3,6 +3,7 @@
  * full volume are recorded (Windows 11 26100); 112 from the other calls is inferred. */
 #include <windows.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,8 +89,7 @@ static void full(const char *dir)
     CHECK((r = RegSetValueExA(l, "Big", 0, REG_BINARY, big, BIG)) == 112, "HKLM new value: %ld", r);
     CHECK((r = RegSetValueExA(k, "Keep", 0, REG_BINARY, big, BIG)) == 112, "HKCU replaced value: %ld", r);
     struct { USHORT l, m; const WCHAR *b; } us = { 6, 8, L"Big" };
-    *(FARPROC *)&nt_set = GetProcAddress(GetModuleHandleA("ntdll"), "NtSetValueKey");
-    CHECK((r = nt_set(k, &us, 0, REG_BINARY, big, BIG)) < 0, "NtSetValueKey: %lx", r);
+    CHECK((r = nt_set(k, &us, 0, REG_BINARY, big, BIG)) == (LONG)0xC000007F /* STATUS_DISK_FULL */, "NtSetValueKey: %lx", r);
     deep_name(deep);
     h = (HKEY)1;
     CHECK((r = RegCreateKeyExA(HKEY_CURRENT_USER, deep, 0, 0, 0, KEY_ALL_ACCESS, 0, &h, 0)) == 112 && !h, "RegCreateKeyEx: %ld", r);
@@ -149,6 +149,10 @@ static void tiny(void)
     PSECURITY_DESCRIPTOR sd = 0; DWORD n = sd_size(s);
     CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;KA;;;WD)(A;;KR;;;BU)(A;;KR;;;BG)(A;;KR;;;AN)(A;;KR;;;LS)(A;;KR;;;NS)(A;;KR;;;IU)", 1, &sd, 0), "sd");
     CHECK((r = RegSetKeySecurity(s, DACL_SECURITY_INFORMATION, sd)) == 112, "RegSetKeySecurity: %ld", r);
+    PACL acl; BOOL there, def;
+    GetSecurityDescriptorDacl(sd, &there, &acl, &def);
+    CHECK((r = (LONG)SetSecurityInfo(s, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, 0, 0, acl, 0)) == 112, "SetSecurityInfo: %ld", r);
+    CHECK((r = (LONG)SetNamedSecurityInfoA((char *)"CURRENT_USER\\" KEY "\\" KEEPKEY, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, 0, 0, acl, 0)) == 112, "SetNamedSecurityInfo: %ld", r);
     CHECK(sd_size(s) == n, "the descriptor after the failure: %lu, not %lu bytes", sd_size(s), n);
     CHECK(get_dw(s, "Inner") == 8, "a handle to the key: %lx", get_dw(s, "Inner"));
     kept();
@@ -261,9 +265,11 @@ static void serve(void)
         /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, a: the application hive */
         k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
         if (*c == 's' || *c == 't') r = set_dw(k, a, *c == 's' ? 1 : 2);
+        else if (*c == 'n') { WCHAR n[8] = { a[0] }; struct { USHORT l, m; const WCHAR *b; } us = { 2, 4, n }; r = nt_set(k, &us, 0, REG_BINARY, big, 4); }
         else if (*c == 'g') r = (LONG)get_dw(k, a);
         else if (*c == 'v') { HKEY v = 0; r = RegCreateKeyExA(k, "Vol", 0, 0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, 0, &v, 0); if (!r) r = set_dw(v, "V", 1); RegCloseKey(v); }
         else if (*c == 'L') r = RegLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad", a);
+        else if (*c == 'R') r = RegRestoreKeyA(k, a, 0);
         else if (*c == 'A') r = RegLoadAppKeyA(a, &app, KEY_ALL_ACCESS, 0, 0);
         else if (*c == 'U') { RegCloseKey(k); k = 0; r = RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad"); }
         else break;
@@ -290,6 +296,7 @@ int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "", *a = argc > 2 ? argv[2] : "";
     memset(big, 0x5A, sizeof big);
+    *(FARPROC *)&nt_set = GetProcAddress(GetModuleHandleA("ntdll"), "NtSetValueKey");
     if (!strcmp(c, "prep")) { privileges(); prep(a); }
     else if (!strcmp(c, "full")) { privileges(); full(a); }
     else if (!strcmp(c, "small")) { int n = small_fill(); printf("saved %d\n", n); }

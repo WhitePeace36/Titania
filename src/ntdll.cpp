@@ -605,7 +605,9 @@ NTSTATUS_ reg_status(LONG e)
     case 3: return ST_OBJECT_PATH_NOT_FOUND;
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
+    case 19: return (NTSTATUS_)0xC00000A2;     /* ERROR_WRITE_PROTECT: STATUS_MEDIA_WRITE_PROTECTED */
     case 87: return ST_INVALID_PARAMETER;
+    case 112: return (NTSTATUS_)0xC000007F;    /* ERROR_DISK_FULL: STATUS_DISK_FULL */
     case 122: return ST_BUFFER_TOO_SMALL;
     case 998: return ST_ACCESS_VIOLATION;      /* ERROR_NOACCESS */
     case 1010: return ST_INVALID_HANDLE;       /* ERROR_BADKEY */
@@ -619,6 +621,7 @@ NTSTATUS_ reg_status(LONG e)
     case 234: return ST_BUFFER_OVERFLOW;
     case 259: return ST_NO_MORE_ENTRIES;
     case 1009: return (NTSTATUS_)0xC000014C;   /* ERROR_BADDB: STATUS_REGISTRY_CORRUPT */
+    case 1016: return (NTSTATUS_)0xC000014D;   /* ERROR_REGISTRY_IO_FAILED: STATUS_REGISTRY_IO_FAILED */
     case 1018: return (NTSTATUS_)0xC000017C;   /* ERROR_KEY_DELETED */
     case 1021: return (NTSTATUS_)0xC0000181;   /* ERROR_CHILD_MUST_BE_VOLATILE */
     case 206: return (NTSTATUS_)0xC0000106;    /* ERROR_FILENAME_EXCED_RANGE: STATUS_NAME_TOO_LONG (key depth limit) */

@@ -141,21 +141,26 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # files that cannot be opened or read are neither empty nor old: a change fails (3f8: ERROR_REGISTRY_IO_FAILED), nothing is lost
-while read -r f code; do
+while read -r f code status; do
     what="fault $f"; fresh; step set First
     serve 8 $faults REGFAULT=$f; serve 9
     ask 9 "su Logged" 0
     cp "$L" "$T/log"; : >"$T/on"
-    ask 8 "su After" $code
+    ask 8 "su After" $code; ask 8 "nu N" $status
     cmp "$L" "$T/log" || { fail=1; echo "$what: the log was changed"; }
     rm "$T/on"
     ask 8 "su Later" 0; ask 8 "gu Logged" 1
     step get Logged; step get Later; quit 8; quit 9; step base
 done <<END
-o:user.reg:24 3f8
-r:user.reg.log:5 3f8
-o:user.reg:30 13
+o:user.reg:24 3f8 c000014d
+r:user.reg.log:5 3f8 c000014d
+o:user.reg:30 13 c00000a2
 END
+# tt_errno_to_win: EDQUOT is a full disk, EIO ERROR_IO_DEVICE
+for f in 122:70 5:45d; do
+    what="hive file, errno ${f%:*}"; fresh; : >"$T/on"; serve 8 $faults REGFAULT=o:big.dat:${f%:*}
+    ask 8 "Ru Z:$T/f/big.dat" ${f#*:}; rm "$T/on"; quit 8; step base
+done
 # an application hive that cannot be read again: what another process saved is not written over
 what="app hive"; fresh; serve 8 $faults REGFAULT=o:apps.dat:5; serve 9
 for i in 8 9; do ask $i "App Z:$T/f/apps.dat" 0; done

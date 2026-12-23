@@ -6041,22 +6041,21 @@ bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<
     return true;
 }
 /* stored with the key in its hive (shared by the prefix's processes, as Windows keeps it in the hive) */
-static thread_local LONG sd_put_err;   /* why the thread's last tt_key_sd_put failed (RegSetKeySecurity) */
-bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
+LONG tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 {
     RegLock l;
     Key *key = key_of(k);
-    if (!key) return false;
+    if (!key) return no_key();
     Txn t(key->hive);
-    if (key->deleted) { sd_put_err = ERROR_KEY_DELETED; return false; }
+    if (key->deleted) return ERROR_KEY_DELETED;
     std::vector<BYTE> old = std::exchange(key->sd, sd);
     bool old_dyn = std::exchange(key->sd_dyn, dyn);
     if (!sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     Value v; v.type = dyn; v.data.assign(sd.begin(), sd.end());
     record(OP_SD, key, &v);
-    if ((sd_put_err = t.commit())) { key->sd = old; key->sd_dyn = old_dyn; return false; }
+    if (LONG e = t.commit()) { key->sd = old; key->sd_dyn = old_dyn; return e; }
     notify(key, NOTIFY_SECURITY);
-    return true;
+    return ERROR_SUCCESS;
 }
 /* the handle k grants `rights` (RegGetKeySecurity, RegSetKeySecurity, Get/SetSecurityInfo) */
 DWORD tt_key_need(HANDLE k, DWORD rights)
@@ -7094,9 +7093,7 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
     if (sd && !sd_ok(sd)) return ERROR_NOACCESS;
     if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
-    sd_put_err = ERROR_SUCCESS;
-    LONG e = (LONG)tt_key_store(k, what, sd, false);
-    return e ? e : sd_put_err;
+    return (LONG)tt_key_store(k, what, sd, false);
 }
 
 /* whole trees and hive files */

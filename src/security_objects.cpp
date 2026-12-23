@@ -802,7 +802,7 @@ static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
 /* the stored descriptors of a key and its ancestors (the key's first, up to its hive's root), whether each inherits
  * live, and its kind: 0 HKLM, 1 the user's hive, 2 HKCU\Software\AppDataLow, 3 below it; false: not an open key */
 bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn, int *kind);   /* registry.cpp */
-bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn);
+LONG tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn);
 DWORD tt_key_need(HANDLE k, DWORD rights);   /* registry.cpp: the handle grants them (0) or ERROR_ACCESS_DENIED */
 /* the rights Get/SetSecurityInfo of `what` need on the object (Windows: READ_CONTROL; WRITE_OWNER, WRITE_DAC,
  * ACCESS_SYSTEM_SECURITY; a label is written with WRITE_OWNER) */
@@ -926,8 +926,7 @@ static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoin
         v.part[2] = lab.data(); v.ctrl |= 0x10;
     }
     if (what & 4) d = sp.dyn;
-    tt_key_sd_put(k, build_sd(v, 0xF), d);
-    return 0;
+    return (DWORD)tt_key_sd_put(k, build_sd(v, 0xF), d);
 }
 DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
 {
@@ -941,13 +940,6 @@ bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn)
     *sd = build_sd(sp.v, 0xF);
     *dyn = sp.dyn;
     return true;
-}
-/* RegCreateKeyEx made a new key */
-void tt_key_created(HANDLE k, const void *sa)
-{
-    std::vector<BYTE> sd; bool dyn = false;
-    if (!tt_key_creation_sd(sa, &sd, &dyn)) return;
-    tt_key_sd_put(k, sd, dyn);
 }
 /* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
 static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)

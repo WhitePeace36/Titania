@@ -30,6 +30,7 @@ DWORD tt_errno_to_win(int e)
     /* EDQUOT: the user's quota; EFBIG: the file system's or the process' file size limit, a full disk to Microsoft's FAT
      * driver too (fastfat: STATUS_DISK_FULL past 4 GiB). Bug: both were ERROR_GEN_FAILURE */
     case ENOSPC: case EDQUOT: case EFBIG: return 112;  /* ERROR_DISK_FULL */
+    case EIO: return 1117;    /* ERROR_IO_DEVICE (STATUS_IO_DEVICE_ERROR) */
     case EISDIR: return ERROR_ACCESS_DENIED;
     case EINVAL: return ERROR_INVALID_PARAMETER;
     case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
