@@ -5,6 +5,7 @@
  * of webservices.dll.
  */
 #include "webservices_internal.h"
+#include "util/call_refs.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include "util/tls_out.h"
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -30,6 +32,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 
 extern tt_thread *tt_ensure_thread(void);
 bool tt_tls_has_disallowed(void);                                    /* src/crypt32.cpp */
@@ -107,7 +110,11 @@ struct WS_MESSAGE {
     std::vector<MappedHeaderEntry> mappedHeaders;
     std::unordered_set<void *> understoodHeaders;
     WS_SECURITY_CONTEXT *securityContext = nullptr;
-    WS_CHANNEL *startedOn = nullptr;       /* the channel of its last WsReadMessageStart, WsWriteMessageStart */
+    WS_CHANNEL *startedOn = nullptr;       /* the channel of its last Start: only compared, that one may be gone */
+    WS_CHANNEL *linked = nullptr;          /* WS_CHANNEL::msg has it, in linkDir (g_links) */
+    int linkDir = 0;
+    bool freed = false;                    /* WsFreeMessage came while a call used it: that call deletes it (g_links) */
+    pid_t resetting = 0;                   /* the thread inside WsResetMessage (g_links) */
 
     ~WS_MESSAGE() {
         if (ownedReader) WsFreeReader(ownedReader);
@@ -118,6 +125,19 @@ struct WS_MESSAGE {
 
 static bool valid_message(const WS_MESSAGE *m) {
     return ws_obj_valid(m, MAGIC_MSG);
+}
+
+/* Which message a channel is busy with, and the way back: WS_CHANNEL::msg and owner, WS_MESSAGE::linked, linkDir, freed and
+ * startedOn. After WS_CHANNEL::lock, before nothing.
+ * shortcut: the calls of a channel, WsResetMessage and WsFreeMessage look at it; WsSetHeader, WsWriteBody and the like do not, a
+ * program may not use those on one message in two threads. Let them look as well when a program does. */
+static pthread_mutex_t g_links = PTHREAD_MUTEX_INITIALIZER;
+static bool message_in_call_locked(const WS_MESSAGE *m);
+static void message_unlink_locked(WS_MESSAGE *m);
+static bool message_left_to_call_locked(WS_MESSAGE *m);
+static void message_gone_locked(WS_MESSAGE *m) {   /* nobody finds it any more: to be deleted */
+    ws_obj_unregister(m, MAGIC_MSG);
+    m->magic = 0;
 }
 
 static bool valid_heap(const WS_HEAP *h) {
@@ -183,7 +203,7 @@ static XmlNode *msg_header_root(WS_MESSAGE *m) {
 static HRESULT apply_message_properties(WS_MESSAGE *m, const WS_MESSAGE_PROPERTY *props, ULONG count) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &p = props[i];
+        const auto p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
@@ -232,13 +252,23 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
 }
 
 void WINAPI WsFreeMessage(WS_MESSAGE *message) {
-    if (!ws_obj_unregister(message, MAGIC_MSG)) return;
-    message->magic = 0;
+    {
+        tt::ScopedLock l(g_links);
+        if (!valid_message(message) || message->freed || message_left_to_call_locked(message)) return;
+        message_unlink_locked(message);
+        message_gone_locked(message);
+    }
     delete message;
 }
 
 HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(g_links);
+        if (!valid_message(message)) return E_INVALIDARG;
+        if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
+        message_unlink_locked(message);
+        message->resetting = tt_current()->tid;
+    }
     message->state = WS_MESSAGE_STATE_EMPTY;
     message->headerBuffer = nullptr;
     message->bodyReader = nullptr;
@@ -252,6 +282,14 @@ HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
     message->mappedHeaders.clear();
     message->understoodHeaders.clear();
     if (message->heap) WsResetHeap(message->heap, error);
+    bool freed;
+    {
+        tt::ScopedLock l(g_links);
+        message->resetting = 0;
+        freed = message->freed;
+        if (freed) message_gone_locked(message);
+    }
+    if (freed) delete message;
     return S_OK;
 }
 
@@ -390,15 +428,15 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
         if (headerType == WS_ACTION_HEADER || headerType == WS_TO_HEADER) {
             std::string valStr;
             if (valueType == WS_XML_STRING_TYPE) {
-                if (!value || valueSize != sizeof(WS_XML_STRING) || !probe_xml_string((const WS_XML_STRING *)value))
-                    return E_INVALIDARG;
                 const auto *xs = (const WS_XML_STRING *)value;
+                WS_XML_STRING xsCopy;
+                if (valueSize != sizeof(WS_XML_STRING) || !take_xml_string(xs, xsCopy)) return E_INVALIDARG;
                 if (xs->bytes && xs->length > 0) valStr.assign((const char *)xs->bytes, xs->length);
             } else if (valueType == WS_STRING_TYPE) {
-                if (!value || valueSize != sizeof(WS_STRING) || !probe_ws_string((const WS_STRING *)value))
+                WS_STRING ws;
+                if (valueSize != sizeof(WS_STRING) || !ws_take((const WS_STRING *)value, &ws) || !probe_ws_string(&ws))
                     return E_INVALIDARG;
-                const auto *ws = (const WS_STRING *)value;
-                if (ws->chars && ws->length > 0) valStr = utf16_to_utf8(ws->chars, ws->length);
+                if (ws.chars && ws.length > 0) valStr = utf16_to_utf8(ws.chars, ws.length);
             } else if (valueType == WS_WSZ_TYPE) {
                 if (!value || valueSize != sizeof(WCHAR *) || !probe_read(value, sizeof(WCHAR *)))
                     return E_INVALIDARG;
@@ -674,17 +712,18 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
                                  WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
                                  WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                  ULONG *headerAttributes, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(headerDescription) || !value || !probe_write(value, valueSize))
+    WS_ELEMENT_DESCRIPTION hd;
+    WS_XML_STRING nameCopy, nsCopy;
+    if (!valid_message(message) || !ws_take(headerDescription, &hd) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
-    if (!probe_xml_string(headerDescription->elementLocalName)) return E_INVALIDARG;
-    if (headerDescription->elementNs && !probe_xml_string(headerDescription->elementNs)) return E_INVALIDARG;
+    const WS_XML_STRING *name = hd.elementLocalName, *ns = hd.elementNs;
+    if (!take_xml_string(name, nameCopy) || (ns && !take_xml_string(ns, nsCopy))) return E_INVALIDARG;
     if (headerAttributes && !probe_write_t(headerAttributes)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
 
     WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
-    const WS_XML_STRING *ns = headerDescription->elementNs ? headerDescription->elementNs : &emptyNs;
     std::vector<XmlNode *> matches;
-    msg_find_header_nodes(message, headerDescription->elementLocalName, ns, matches);
+    msg_find_header_nodes(message, name, ns ? ns : &emptyNs, matches);
 
     if (repeatingOption == WS_SINGLETON_HEADER) {
         if (headerIndex != 0) return E_INVALIDARG;
@@ -710,7 +749,7 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
         WsGetHeaderAttributes(message, r, headerAttributes, error);
     }
     if (SUCCEEDED(hr)) {
-        hr = WsReadElement(r, headerDescription, readOption, heap ? heap : message->heap, value, valueSize, error);
+        hr = WsReadElement(r, &hd, readOption, heap ? heap : message->heap, value, valueSize, error);
     }
     if (SUCCEEDED(hr)) message->understoodHeaders.insert(hdrNode);
     if (r) WsFreeReader(r);
@@ -719,7 +758,8 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
 
 HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
                                     const WS_XML_STRING *headerNs, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_xml_string(headerName) || !probe_xml_string(headerNs))
+    WS_XML_STRING nameCopy, nsCopy;
+    if (!valid_message(message) || !take_xml_string(headerName, nameCopy) || !take_xml_string(headerNs, nsCopy))
         return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     return msg_remove_header_nodes(message, headerName, headerNs);
@@ -728,7 +768,8 @@ HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *he
 HRESULT WINAPI WsAddMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
                                  WS_TYPE valueType, WS_WRITE_OPTION writeOption,
                                  const void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_xml_string(headerName))
+    WS_XML_STRING nameCopy;
+    if (!valid_message(message) || !take_xml_string(headerName, nameCopy))
         return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
@@ -771,7 +812,8 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
                                  WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
                                  WS_TYPE valueType, WS_READ_OPTION readOption, WS_HEAP *heap,
                                  void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_xml_string(headerName) || !value || !probe_write(value, valueSize))
+    WS_XML_STRING nameCopy;
+    if (!valid_message(message) || !take_xml_string(headerName, nameCopy) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
     std::vector<const MappedHeaderEntry *> matches;
@@ -805,7 +847,8 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
 }
 
 HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_xml_string(headerName)) return E_INVALIDARG;
+    WS_XML_STRING nameCopy;
+    if (!valid_message(message) || !take_xml_string(headerName, nameCopy)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
     message->mappedHeaders.erase(
@@ -967,8 +1010,10 @@ HRESULT WINAPI WsAddressMessage(WS_MESSAGE *message, const WS_ENDPOINT_ADDRESS *
         message->isAddressed = TRUE;
         return S_OK;
     }
-    if (!probe_read_t(address) || !probe_ws_string(&address->url))
+    WS_ENDPOINT_ADDRESS own;
+    if (!ws_take(address, &own) || !probe_ws_string(&own.url))
         return E_INVALIDARG;
+    address = &own;
     if (address->headers && !valid_xmlbuf(address->headers)) return E_INVALIDARG;
 
     HRESULT hr = WsSetHeader(message, WS_TO_HEADER, WS_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
@@ -1317,8 +1362,7 @@ static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, i
     }
 }
 
-static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int timeoutMs) {
-    int64_t deadline = ws_deadline_ns(timeoutMs);
+static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int64_t deadline) {
     if (tls) return ws_tls_write_all(fd, tls, data, len, deadline);
     size_t sent = 0;
     while (sent < len) {
@@ -1331,8 +1375,7 @@ static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int
     return true;
 }
 
-static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int timeoutMs) {
-    int64_t deadline = ws_deadline_ns(timeoutMs);
+static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int64_t deadline) {
     while (tls) {
         if (tls->ended.load(std::memory_order_relaxed)) return -1;
         int n, out, err = SSL_ERROR_NONE;
@@ -1366,8 +1409,7 @@ static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int 
 
 /* the TLS handshake on a non-blocking socket, each wait bounded by the timeout (bug: a blocking SSL_connect hung on a
  * silent server, and nothing could end it) */
-static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
-    int64_t deadline = ws_deadline_ns(timeoutMs);
+static bool ssl_connect_nb(int fd, SSL *ssl, int64_t deadline) {
     for (;;) {
         ERR_clear_error();
         errno = 0;
@@ -1383,21 +1425,21 @@ static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
     }
 }
 
-static bool sock_read_exact(int fd, WsTls *tls, BYTE *buf, size_t len, int timeoutMs) {
+static HRESULT sock_read_exact(int fd, WsTls *tls, BYTE *buf, size_t len, int64_t deadline) {
     size_t got = 0;
     while (got < len) {
-        ssize_t n = sock_read_some(fd, tls, buf + got, len - got, timeoutMs);
-        if (n <= 0) return false;
+        ssize_t n = sock_read_some(fd, tls, buf + got, len - got, deadline);
+        if (n <= 0) return n == -2 ? WS_E_OPERATION_TIMED_OUT : WS_E_ENDPOINT_DISCONNECTED;
         got += (size_t)n;
     }
-    return true;
+    return S_OK;
 }
 
 /* the socket a channel's connect waits on (-1: none), so an abort or close can shut it down at once, also with
  * timeouts disabled; false: the channel is aborted (nothing published) */
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd);
 /* sockets stay non-blocking: every wait is a poll that an abort's shutdown() ends */
-static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port, int timeoutMs, WS_IP_VERSION ipVer) {
+static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port, int64_t deadline, WS_IP_VERSION ipVer) {
     struct addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = (ipVer == WS_IP_VERSION_4) ? AF_INET : (ipVer == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
@@ -1421,7 +1463,7 @@ static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port
             break;
         }
         if (errno == EINPROGRESS || errno == EINTR) {
-            if (sock_wait_io(s, POLLOUT, timeoutMs)) {
+            if (sock_wait_io(s, POLLOUT, ws_remaining_ms(deadline))) {
                 int soErr = 0; socklen_t slen = sizeof(soErr);
                 if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
                     fd = s;
@@ -1446,20 +1488,21 @@ static void nmf_append_mbint31(std::vector<uint8_t> &out, uint32_t v) {
     out.push_back((uint8_t)v);
 }
 
-static bool nmf_read_mbint31(int fd, WsTls *tls, uint32_t *out, int timeoutMs) {
+static HRESULT nmf_read_mbint31(int fd, WsTls *tls, uint32_t *out, int64_t deadline) {
     uint32_t val = 0;
     for (int shift = 0; shift < 35; shift += 7) {
         BYTE b = 0;
-        if (!sock_read_exact(fd, tls, &b, 1, timeoutMs)) return false;
-        if (shift == 28 && (b & 0xF8u) != 0) return false;
+        HRESULT hr = sock_read_exact(fd, tls, &b, 1, deadline);
+        if (FAILED(hr)) return hr;
+        if (shift == 28 && (b & 0xF8u) != 0) return WS_E_ENDPOINT_DISCONNECTED;
         val |= (uint32_t)(b & 0x7Fu) << shift;
         if (!(b & 0x80u)) {
-            if (val > 0x7FFFFFFFu) return false;
+            if (val > 0x7FFFFFFFu) return WS_E_ENDPOINT_DISCONNECTED;
             *out = val;
-            return true;
+            return S_OK;
         }
     }
-    return false;
+    return WS_E_ENDPOINT_DISCONNECTED;
 }
 
 static constexpr size_t kMaxChannelMsgBytes = 64u * 1024u * 1024u;
@@ -1513,12 +1556,18 @@ struct WS_CHANNEL {
     uint32_t magic = MAGIC_CHAN;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    tt_io_threads io;                       /* the threads inside an I/O (ChannelIoScope) */
+    tt_io_threads io;                       /* the threads that use the connection or wait for their turn: none of them runs code of
+                                             * the program, so WsCloseChannel and WsFreeChannel may wait for them */
+    unsigned calls = 0;                     /* the calls inside, in their callbacks too (ChannelCall): nobody waits for those */
+    unsigned ends = 0;                      /* how often it was closed or aborted: a call from before that sends nothing afterwards */
+    bool freed = false;                     /* while calls were inside: the last of them deletes it */
     bool aborted = false;
-    pid_t frameOwner[2] = { 0, 0 };         /* who is reading, writing a frame */
+    pid_t owner[2] = { 0, 0 };              /* whose call reads, writes a message (with g_links too) */
+    bool onWire[2] = { false, false };      /* it is inside a frame, or waits for one */
+    pid_t opener = 0;                       /* whose WsOpenChannel, WsAcceptChannel */
     bool closeWhenIdle = false;             /* the connection is over: closed by its last I/O */
     bool readBroken = false;                /* given up inside a request: no next one can be found, an answer may still go out */
-    WS_MESSAGE *started[2] = { nullptr, nullptr };   /* by WsReadMessageStart, WsWriteMessageStart: until its End */
+    WS_MESSAGE *msg[2] = { nullptr, nullptr };   /* read, written now: a call has it, or it is between its Start and its End */
     WS_CHANNEL_TYPE type = WS_CHANNEL_TYPE_REQUEST;
     WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
     WS_CHANNEL_STATE state = WS_CHANNEL_STATE_CREATED;
@@ -1560,9 +1609,8 @@ struct WS_CHANNEL {
     USHORT port = 80;
     std::string path = "/";
     int sockFd = -1;
-    int wakeFd = -1;                   /* UDP: an abort signals this (an accepted channel's socket is the listener's too) */
+    int wakeFd = -1;                   /* UDP and WsAcceptChannel: an abort signals this (the socket is the listener's too) */
     int connectFd = -1;                /* a connect or handshake in progress (channel_set_connect_fd) */
-    pid_t connectTid = 0;              /* the thread that owns connectFd */
     SSL_CTX *sslCtx = nullptr;
     WsTls *tls = nullptr;
     struct sockaddr_storage udpPeer{};
@@ -1672,32 +1720,81 @@ static void channel_shutdown_socket_locked(WS_CHANNEL *ch) {
 /* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
 static void channel_wake_locked(WS_CHANNEL *ch) {
     ch->aborted = true;
+    ch->ends++;
     if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r = write(ch->wakeFd, &one, sizeof(one)); (void)r; }
     else channel_shutdown_socket_locked(ch);
     if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     pthread_cond_broadcast(&ch->cond);
 }
 
-/* The threads that TerminateThread ended inside an I/O never leave it by themselves (ch->lock held). Whoever had a frame
- * half read or written leaves a connection that is out of step: the channel is aborted. */
+/* a call that is not over uses it (one that TerminateThread ended does not count) */
+static bool message_in_call_locked(const WS_MESSAGE *m) {
+    const pid_t tid = m->linked ? m->linked->owner[m->linkDir] : 0;
+    return (tid && !tt_thread_tid_stopped(tid, false)) || (m->resetting && !tt_thread_tid_stopped(m->resetting, false));
+}
+/* freed while a call uses it: the end of the call (or whoever clears up behind its thread) deletes it */
+static bool message_left_to_call_locked(WS_MESSAGE *m) {
+    if (!(m->linked && m->linked->owner[m->linkDir]) && !(m->resetting && !tt_thread_tid_stopped(m->resetting, false))) return false;
+    return m->freed = true;
+}
+static void message_unlink_locked(WS_MESSAGE *m) {
+    if (m->linked) m->linked->msg[m->linkDir] = nullptr;
+    m->linked = nullptr;
+}
+/* The direction's message goes. The result, if any, is for the caller to delete: its WsFreeMessage came during the call. */
+static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir) {
+    WS_MESSAGE *m = ch->msg[dir];
+    if (m) message_unlink_locked(m);
+    if (!m || !m->freed) return nullptr;
+    message_gone_locked(m);
+    return m;
+}
+
+/* A thread is gone in the middle of its I/O. The socket it was connecting is nobody's now; a frame half read or half written leaves
+ * a connection that is out of step: the channel is aborted. */
+static void channel_io_lost_locked(WS_CHANNEL *ch, int dir, bool connects) {
+    if (connects && ch->connectFd >= 0) { close(ch->connectFd); ch->connectFd = -1; }
+    if (dir >= 0 && ch->onWire[dir] && ch->binding != WS_UDP_CHANNEL_BINDING) {
+        channel_wake_locked(ch);
+        ch->state = WS_CHANNEL_STATE_FAULTED;
+    }
+}
+
+/* A thread that TerminateThread ended gives back by itself what its call has (ChannelIoScope). Whoever finds it before it has done
+ * that does it here (ch->lock held). */
 static void channel_drop_ended_locked(WS_CHANNEL *ch) {
     ch->io.drop_ended([ch](pid_t tid) {
-        bool inFrame = false;
-        for (pid_t &owner : ch->frameOwner) if (owner == tid) { owner = 0; inFrame = true; }
-        if (inFrame && ch->binding != WS_UDP_CHANNEL_BINDING) {
-            channel_wake_locked(ch);
-            ch->state = WS_CHANNEL_STATE_FAULTED;
+        for (int d = 0; d < 2; d++) {
+            if (ch->owner[d] != tid) continue;
+            WS_MESSAGE *gone;
+            {
+                tt::ScopedLock l(g_links);
+                ch->owner[d] = 0;
+                gone = channel_unlink_locked(ch, d);
+            }
+            delete gone;
+            channel_io_lost_locked(ch, d, d == 1);
+            ch->onWire[d] = false;
         }
-        if (ch->connectFd >= 0 && ch->connectTid == tid) {   /* it was connecting: the socket is nobody's now */
-            close(ch->connectFd);
-            ch->connectFd = -1;
+        if (ch->opener == tid) {
+            channel_io_lost_locked(ch, -1, true);
+            ch->opener = 0;
         }
         pthread_cond_broadcast(&ch->cond);
     });
 }
 
 static void channel_wait_idle_locked(WS_CHANNEL *ch) {
-    for (channel_drop_ended_locked(ch); !ch->io.idle(); channel_drop_ended_locked(ch)) tt_cond_wait_look(&ch->cond, &ch->lock);
+    for (;;) {
+        channel_drop_ended_locked(ch);
+        if (ch->io.idle()) return;
+        tt_cond_wait_look(&ch->cond, &ch->lock);
+    }
+}
+
+static void channel_forget_messages_locked(WS_CHANNEL *ch) {
+    tt::ScopedLock l(g_links);
+    for (int d = 0; d < 2; d++) if (!ch->owner[d]) channel_unlink_locked(ch, d);
 }
 
 static void channel_abort_native(WS_CHANNEL *ch) {
@@ -1710,54 +1807,141 @@ static void channel_abort_native(WS_CHANNEL *ch) {
     pthread_mutex_unlock(&ch->lock);
 }
 
-/* An I/O on the channel's connection, which stays open until end(). Frames take turns: one thread at a time reads one,
- * one writes one, or two threads would share out the bytes of a frame between them. */
-struct ChannelIoScope {
+static void channel_delete(WS_CHANNEL *ch) {
+    if (!tt_unwind_ending && ch->isCustom && ch->customCbs.freeChannelCallback && ch->customInstance)
+        ch->customCbs.freeChannelCallback(ch->customInstance);
+    ch->magic = 0;
+    delete ch;
+}
+/* A call has left the channel, whose lock it gives back here */
+static void channel_left_locked(WS_CHANNEL *ch) {
+    const bool last = !--ch->calls && ch->freed;
+    pthread_mutex_unlock(&ch->lock);
+    if (last) channel_delete(ch);
+}
+
+/* One call inside the channel, whose memory stays there until end(). It may hold a turn, also while it runs code of the program (a
+ * callback that reads or writes the body): one message at a time in each direction, a second call is refused with
+ * WS_E_INVALID_OPERATION at once, and the message it brought stays as it was (recorded: q1440.ws.ws, second_message, two_threads,
+ * during_a_bare_write). Reading and writing do not hinder each other. Only from io() to io_end() does it use the connection, and only
+ * there others wait for it: no code of the program runs meanwhile. */
+struct ChannelCall {
     enum Dir { READ, WRITE };
+    enum What { START, END, WHOLE, SHUT };   /* SHUT: only the connection, not the turn, which a call in a callback may have */
     WS_CHANNEL *ch = nullptr;
-    bool active = false;
-    bool closeAfter = false;
-    bool connected = false;   /* begin() found a connection */
+    const pid_t tid = tt_current()->tid;
+    unsigned ends = 0;        /* WS_CHANNEL::ends when it came */
     int dir = -1;
-    pid_t tid = 0;
-    void enter() { ch->io.enter(); tid = ch->io.tids.back(); active = true; }
-    /* no turn, any state: for a connection that is being made */
+    bool active = false;
+    bool inIo = false;
+    bool connects = false;    /* WS_CHANNEL::connectFd is its own */
+    bool opens = false;       /* ... and WS_CHANNEL::opener */
+    bool owns = false;        /* ... and WS_CHANNEL::owner[dir] */
+    bool closeAfter = false;  /* nothing more can follow on the connection */
+    bool connected = false;   /* io() found a connection */
+    bool keep = false;        /* the message stays the channel's: a Start that worked */
+
+    void enter_locked(WS_CHANNEL *c) { ch = c; c->calls++; ends = c->ends; active = true; }
+    void io_enter_locked() { ch->io.enter(); inIo = true; }
+    /* no turn, any state: the channel only has to stay there */
+    void stay(WS_CHANNEL *c) {
+        tt::ScopedLock l(c->lock);
+        enter_locked(c);
+    }
+    /* the same, for a connection that is being made */
     bool pin(WS_CHANNEL *c) {
         tt::ScopedLock l(c->lock);
         if (c->aborted) return false;
-        ch = c;
-        enter();
-        return true;
+        enter_locked(c);
+        io_enter_locked();
+        return connects = true;
     }
-    HRESULT begin(WS_CHANNEL *c, Dir d, int timeoutMs) {
-        int64_t deadline = ws_deadline_ns(timeoutMs);
-        HRESULT hr = S_OK;
-        ch = c;
-        {
-            tt::ScopedLock l(ch->lock);
-            enter();   /* counted while it waits for its turn too: a close waits for it */
-            while (!ch->aborted && ch->state == WS_CHANNEL_STATE_OPEN && ch->frameOwner[d] && hr == S_OK) {
-                channel_drop_ended_locked(ch);
-                if (ch->frameOwner[d] && !tt_cond_wait_look(&ch->cond, &ch->lock, deadline)) hr = WS_E_OPERATION_TIMED_OUT;
-            }
-            if (ch->aborted || ch->state != WS_CHANNEL_STATE_OPEN) hr = WS_E_OPERATION_ABORTED;
-            else if (hr == S_OK && (ch->closeWhenIdle || (d == READ && ch->readBroken))) hr = WS_E_ENDPOINT_DISCONNECTED;
-            if (hr == S_OK) {
-                ch->frameOwner[d] = tid;
-                dir = d;
-                connected = ch->sockFd >= 0;
-            }
+    /* the one call that opens it */
+    HRESULT open(WS_CHANNEL *c) {
+        tt::ScopedLock l(c->lock);
+        if (c->opener) channel_drop_ended_locked(c);
+        if (c->state != WS_CHANNEL_STATE_CREATED || c->opener) return WS_E_INVALID_OPERATION;
+        enter_locked(c);
+        io_enter_locked();
+        c->opener = tid;
+        opens = true;
+        return S_OK;
+    }
+    /* m: the message (null: none). wait: until then for another call to end, instead of being refused. since: the turn is for the
+     * channel as that call found it */
+    HRESULT claim(WS_CHANNEL *c, Dir d, What what, WS_MESSAGE *m, int64_t wait = 0, const ChannelCall *since = nullptr) {
+        tt::ScopedLock l(c->lock);
+        enter_locked(c);
+        if (since) ends = since->ends;
+        HRESULT hr = wait_turn_locked(d, what, wait);
+        if (inIo) io_leave_locked();
+        if (FAILED(hr)) return hr;
+        if (what == SHUT) { dir = d; return io_locked(); }   /* (at once: nobody else sends in between) */
+        tt::ScopedLock links(g_links);
+        if (m) {
+            if (!valid_message(m) || m->freed) return E_INVALIDARG;
+            /* (recorded: End(second), WsWriteMessageEnd.on_another_channel, WsReadMessageEnd.on_another_channel) */
+            if (what == END && m->startedOn != c) return E_INVALIDARG;
+            if (message_in_call_locked(m)) return WS_E_INVALID_OPERATION;
+            if (what == END && d == WRITE && c->msg[d] != m) return WS_E_INVALID_OPERATION;
         }
-        if (FAILED(hr)) end();
-        return hr;
+        /* (a message that the program has brought to another state by itself is over) */
+        if (WS_MESSAGE *now = c->msg[d]; now && m && (what != END || now != m) && now->state == (d == WRITE ? WS_MESSAGE_STATE_WRITING : WS_MESSAGE_STATE_READING))
+            return WS_E_INVALID_OPERATION;
+        dir = d;
+        c->owner[d] = tid;
+        owns = true;
+        if (m && c->msg[d] != m) {
+            channel_unlink_locked(c, d);   /* (no call has it: it is not freed) */
+            message_unlink_locked(m);
+            c->msg[d] = m;
+            m->linked = c;
+            m->linkDir = d;
+        }
+        return S_OK;
     }
-    void end() {
-        if (!active || !ch) return;
-        active = false;
+    HRESULT wait_turn_locked(Dir d, What what, int64_t wait) {
+        const bool any = what == END && d == READ;   /* (all of the message is here: the state of the channel does not matter) */
+        for (;;) {
+            if (ch->owner[d]) channel_drop_ended_locked(ch);
+            if (ch->state == WS_CHANNEL_STATE_FAULTED && !any) return WS_E_OBJECT_FAULTED;
+            if (ch->state != WS_CHANNEL_STATE_OPEN && !any) return WS_E_INVALID_OPERATION;
+            if (ends != ch->ends) return WS_E_OPERATION_ABORTED;
+            const pid_t writer = ch->owner[WRITE];
+            /* RECORDED: q1440.ws.ws2.http.https_connect_waits.*, a receive while another call makes the connection */
+            if (d == READ && what != END && writer && writer != tid && ch->sockFd < 0 && ch->binding == WS_HTTP_CHANNEL_BINDING && !ch->isServerSide) return WS_E_INVALID_OPERATION;
+            if (what == SHUT ? !ch->onWire[d] : !ch->owner[d]) return S_OK;
+            if (!wait || ch->owner[d] == tid) return WS_E_INVALID_OPERATION;
+            if (ch->aborted) return WS_E_OPERATION_ABORTED;
+            if (!inIo) io_enter_locked();
+            if (!tt_cond_wait_look(&ch->cond, &ch->lock, wait)) return WS_E_OPERATION_TIMED_OUT;
+        }
+    }
+    /* a frame begins, or the wait for one */
+    HRESULT io() { tt::ScopedLock l(ch->lock); return io_locked(); }
+    HRESULT io_locked() {
+        if (ch->aborted || ends != ch->ends || ch->state != WS_CHANNEL_STATE_OPEN) return WS_E_OPERATION_ABORTED;
+        if (ch->onWire[dir]) return WS_E_INVALID_OPERATION;   /* (WsShutdownSessionChannel ends the session) */
+        /* (this call was waiting for its turn when the last one ended the connection: a request gets a new one) */
+        if (ch->closeWhenIdle && !ch->onWire[READ] && !ch->onWire[WRITE]) channel_close_socket_locked(ch);
+        if (ch->closeWhenIdle || (dir == READ && ch->readBroken)) return WS_E_ENDPOINT_DISCONNECTED;
+        io_enter_locked();
+        ch->onWire[dir] = true;
+        connected = ch->sockFd >= 0;
+        return S_OK;
+    }
+    /* the frame is over. From here on the call may run code of the program */
+    void io_end() {
+        if (!inIo) return;
         tt::ScopedLock l(ch->lock);
-        ch->io.leave(tid);
-        if (dir >= 0) ch->frameOwner[dir] = 0;
-        if (closeAfter) {
+        io_leave_locked();
+    }
+    void io_leave_locked(bool left = false) {
+        if (std::exchange(inIo, false) && ch->io.leave(tid)) {
+            if (left) channel_io_lost_locked(ch, dir, connects);
+            if (dir >= 0) ch->onWire[dir] = false;
+        }
+        if (std::exchange(closeAfter, false) && ends == ch->ends) {
             ch->closeWhenIdle = true;
             /* half a frame went out: nothing more can follow it, and no answer will come for the reader */
             if (dir == WRITE) channel_shutdown_socket_locked(ch);
@@ -1765,7 +1949,37 @@ struct ChannelIoScope {
         if (ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
         pthread_cond_broadcast(&ch->cond);
     }
-    ~ChannelIoScope() { end(); }
+    /* left: an exception, a longjmp or the end of the thread leaves the call where it is */
+    void end(bool left = false) {
+        if (!active) return;
+        WS_MESSAGE *gone = nullptr;
+        pthread_mutex_lock(&ch->lock);
+        active = false;
+        if (opens && ch->opener == tid) ch->opener = 0;
+        if (owns && ch->owner[dir] == tid) {
+            tt::ScopedLock links(g_links);
+            ch->owner[dir] = 0;
+            if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed)) gone = channel_unlink_locked(ch, dir);
+        }
+        io_leave_locked(left);
+        channel_left_locked(ch);
+        delete gone;
+    }
+};
+/* It ends with the function that has it, also when an exception or a longjmp leaves that function, or its thread ends in a callback
+ * (then no destructor runs: the state is on the heap for on_unwind). */
+struct ChannelIoScope {
+    std::unique_ptr<ChannelCall> call{ new ChannelCall };
+    tt::CallEntry on_unwind;
+    __attribute__((always_inline)) ChannelIoScope() : on_unwind(left) { on_unwind.held(call.get()); }
+    ~ChannelIoScope() { call->end(); on_unwind.pop(); }   /* (a second end() does nothing) */
+    ChannelCall *operator->() const { return call.get(); }
+    ChannelCall &operator*() const { return *call; }
+private:
+    static void left(void *p) {
+        std::unique_ptr<ChannelCall> c((ChannelCall *)p);
+        if (c) c->end(true);
+    }
 };
 
 static bool is_session_channel_type(WS_CHANNEL_TYPE t) {
@@ -1797,7 +2011,7 @@ static bool nmf_parse_mbint31_buf(const BYTE *buf, size_t len, size_t &pos, uint
 static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERTY *props, ULONG count, bool atCreate) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &p = props[i];
+        const auto p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: {
@@ -1986,12 +2200,10 @@ void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     channel_wake_locked(channel);
     channel_wait_idle_locked(channel);
     channel_close_socket_locked(channel);
-    pthread_mutex_unlock(&channel->lock);
-    if (channel->isCustom && channel->customCbs.freeChannelCallback && channel->customInstance) {
-        channel->customCbs.freeChannelCallback(channel->customInstance);
-    }
-    channel->magic = 0;
-    delete channel;
+    channel_forget_messages_locked(channel);
+    channel->freed = true;
+    channel->calls++;
+    channel_left_locked(channel);   /* (deletes it, or the last call inside does) */
 }
 
 HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
@@ -2005,7 +2217,7 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel_close_socket_locked(channel);
     channel->aborted = false;
     channel->state = WS_CHANNEL_STATE_CREATED;
-    channel->started[0] = channel->started[1] = nullptr;
+    channel_forget_messages_locked(channel);
     channel->isSessionShutDown = FALSE;
     channel->recvPayload.clear();
     channel->sessionDictStorage.clear();
@@ -2104,13 +2316,11 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
             ch->path.push_back('?');
             ch->path += utf16_to_utf8(u->query.chars, u->query.length);
         }
-        if (urlStr.chars && urlStr.length > 0) {
-            ch->urlUtf16.assign((const char16_t *)urlStr.chars, urlStr.length);
-            ch->urlUtf8 = utf16_to_utf8(urlStr.chars, urlStr.length);
-        } else {
-            ch->urlUtf16.clear();
-            ch->urlUtf8.clear();
-        }
+        std::u16string url;
+        if (urlStr.chars && urlStr.length > 0) url.assign((const char16_t *)urlStr.chars, urlStr.length);
+        ch->urlUtf8 = url.empty() ? std::string() : utf16_to_utf8((const WCHAR *)url.data(), (ULONG)url.size());
+        tt::ScopedLock l(ch->lock);   /* (a call from before the last close may read it: send_message_body) */
+        ch->urlUtf16.swap(url);
     }
     WsFreeHeap(tmp);
     return hr;
@@ -2137,7 +2347,7 @@ static int ws_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
     pthread_mutex_lock(&ch->lock);
     bool ok = fd < 0 || !ch->aborted;
-    if (ok) { ch->connectFd = fd; ch->connectTid = tt_current()->tid; }
+    if (ok) ch->connectFd = fd;
     pthread_mutex_unlock(&ch->lock);
     return ok;
 }
@@ -2145,9 +2355,9 @@ static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
 static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
     /* counted as an I/O: WsCloseChannel / WsFreeChannel shut the connect down and wait for it to give up */
     ChannelIoScope connecting;
-    if (!connecting.pin(ch)) return WS_E_OPERATION_ABORTED;
-    int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : -1;
-    int fd = tcp_connect_host(ch, ch->host, ch->port, timeout, ch->ipVersion);
+    if (!connecting->pin(ch)) return WS_E_OPERATION_ABORTED;
+    const int64_t deadline = ws_deadline_ns(ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : -1);
+    int fd = tcp_connect_host(ch, ch->host, ch->port, deadline, ch->ipVersion);
     if (fd < 0) {
         pthread_mutex_lock(&ch->lock);
         bool aborted = ch->aborted;
@@ -2192,7 +2402,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
             }
         }
         SSL_set_fd(ssl, fd);
-        if (!ssl_connect_nb(fd, ssl, timeout) || !tt_tls_out_init(ssl)) {
+        if (!ssl_connect_nb(fd, ssl, deadline) || !tt_tls_out_init(ssl)) {
             cleanup_local();
             return WS_E_SECURITY_VERIFICATION_FAILURE;
         }
@@ -2209,14 +2419,15 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         pre.insert(pre.end(), (const uint8_t *)ch->urlUtf8.data(), (const uint8_t *)ch->urlUtf8.data() + ch->urlUtf8.size());
         pre.push_back(0x03); pre.push_back(nmf_known_encoding(ch->envelopeVersion, ch->encoding));
         pre.push_back(0x0C); /* PreambleEnd */
-        if (!sock_write_all(fd, nullptr, pre.data(), pre.size(), timeout)) {
+        if (!sock_write_all(fd, nullptr, pre.data(), pre.size(), deadline)) {
             cleanup_local();
             return WS_E_ENDPOINT_DISCONNECTED;
         }
         BYTE ack = 0;
-        if (!sock_read_exact(fd, nullptr, &ack, 1, timeout) || ack != 0x0B) {
+        HRESULT hr = sock_read_exact(fd, nullptr, &ack, 1, deadline);
+        if (FAILED(hr) || ack != 0x0B) {
             cleanup_local();
-            return WS_E_ENDPOINT_FAILURE;
+            return hr == WS_E_OPERATION_TIMED_OUT ? hr : WS_E_ENDPOINT_FAILURE;
         }
         nmfDone = true;
     }
@@ -2236,6 +2447,14 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
     return S_OK;
 }
 
+/* The end of WsOpenChannel, WsAcceptChannel, unless an abort or a close came first */
+static HRESULT channel_opened(WS_CHANNEL *ch) {
+    tt::ScopedLock l(ch->lock);
+    if (ch->aborted) return WS_E_OPERATION_ABORTED;
+    ch->state = WS_CHANNEL_STATE_OPEN;
+    return S_OK;
+}
+
 HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *endpointAddress,
                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
@@ -2247,23 +2466,26 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         return hr;
     }
 
-    if (!probe_read_t(endpointAddress) || !probe_ws_string(&endpointAddress->url))
+    WS_ENDPOINT_ADDRESS own;
+    if (!ws_take(endpointAddress, &own) || !probe_ws_string(&own.url))
         return E_INVALIDARG;
-    HRESULT hr = channel_parse_url(channel, endpointAddress->url, error);
+    endpointAddress = &own;
+    ChannelIoScope call;
+    HRESULT hr = call->open(channel);
+    if (FAILED(hr)) return hr;
+    hr = channel_parse_url(channel, endpointAddress->url, error);
     if (FAILED(hr)) return WS_E_INVALID_ENDPOINT_URL;
 
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_HTTP_SCHEME_TYPE && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE)
             return WS_E_INVALID_ENDPOINT_URL;
         /* HTTP connects lazily per request (or keeps socket open); validate host/port */
-        channel->state = WS_CHANNEL_STATE_OPEN;
-        return S_OK;
+        return channel_opened(channel);
     }
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_NETTCP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
         hr = channel_tcp_connect_and_preamble(channel, error);
-        if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
-        return hr;
+        return FAILED(hr) ? hr : channel_opened(channel);
     }
     if (channel->binding == WS_UDP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_SOAPUDP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
@@ -2289,8 +2511,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         }
         freeaddrinfo(res);
         if (fd < 0) return WS_E_ENDPOINT_UNREACHABLE;
-        channel->state = WS_CHANNEL_STATE_OPEN;
-        return S_OK;
+        return channel_opened(channel);
     }
     return WS_E_NOT_SUPPORTED;
 }
@@ -2311,6 +2532,12 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
     return S_OK;
 }
 
+/* test hook (test_ws_rows_1440.exe shutdown): time for another thread to send before the end record */
+static void ws_test_shutdown_pause() {
+    static const int ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_WS_SHUTDOWN_MS"); return h && h[0] == '1' && v ? atoi(v) : 0; }();
+    if (__builtin_expect(ms > 0, 0)) usleep(ms * 1000);
+}
+
 HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
     if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
@@ -2322,10 +2549,11 @@ HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONT
         return hr;
     }
     ChannelIoScope io;
-    if (SUCCEEDED(io.begin(channel, ChannelIoScope::WRITE, 5000))) {
-        if (channel->binding == WS_TCP_CHANNEL_BINDING && channel->sockFd >= 0) {
+    if (SUCCEEDED(io->claim(channel, ChannelCall::WRITE, ChannelCall::SHUT, nullptr, ws_deadline_ns(5000)))) {
+        ws_test_shutdown_pause();
+        if (channel->binding == WS_TCP_CHANNEL_BINDING && io->connected) {
             BYTE endRec = 0x07; /* MC-NMF EndRecord */
-            sock_write_all(channel->sockFd, channel->tls, &endRec, 1, 5000);
+            sock_write_all(channel->sockFd, channel->tls, &endRec, 1, ws_deadline_ns(5000));
             shutdown(channel->sockFd, SHUT_WR);
         }
     }
@@ -2373,37 +2601,15 @@ static HRESULT setup_reader_for_channel(WS_CHANNEL *ch, WS_XML_READER *reader,
     return WsSetInput(reader, &txt.encoding, &in.input, nullptr, 0, error);
 }
 
-/* A channel has one message per direction between Start and End; a second Start is refused. WsSendMessage and
- * WsReceiveMessage (ours) are not counted: their messages go out, come in one after the other. INFERRED, not measured: the
- * documented "not allowed due to the current state of the object"; Windows question 99. */
-static HRESULT channel_check_started(WS_CHANNEL *ch, int dir) {
-    tt::ScopedLock l(ch->lock);
-    WS_MESSAGE *m = ch->started[dir];
-    /* (freed or reset without its End: over; another message may have its address now) */
-    if (m && valid_message(m) && m->startedOn == ch && m->state == (dir ? WS_MESSAGE_STATE_WRITING : WS_MESSAGE_STATE_READING)) return WS_E_INVALID_OPERATION;
-    ch->started[dir] = nullptr;
-    return S_OK;
-}
-static void channel_set_started(WS_CHANNEL *ch, int dir, WS_MESSAGE *m) {
-    tt::ScopedLock l(ch->lock);
-    ch->started[dir] = m;
-}
-static void channel_message_over(WS_CHANNEL *ch, WS_MESSAGE *m) {
-    tt::ScopedLock l(ch->lock);
-    for (WS_MESSAGE *&s : ch->started) if (s == m) s = nullptr;
+/* the callbacks of a custom channel do the whole work, and nothing here is claimed */
+static bool channel_is_foreign(const WS_CHANNEL *ch, const void *callback) {
+    return ch->isCustom && callback && ch->customInstance;
 }
 
-static HRESULT write_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, const WS_ASYNC_CONTEXT *asyncContext,
-                                   WS_ERROR *error, bool whole) {
-    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
-    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
-    if (channel->isCustom && channel->customCbs.writeMessageStartCallback && channel->customInstance)
-        return channel->customCbs.writeMessageStartCallback(channel->customInstance, message, asyncContext, error);
-
-    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;   /* (its writer may be in use) */
-    HRESULT hr = channel_check_started(channel, ChannelIoScope::WRITE);
-    if (FAILED(hr)) return hr;
+/* In the call that has claimed channel and message */
+static HRESULT write_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    HRESULT hr = S_OK;
     if (!message->ownedWriter) {
         hr = WsCreateWriter(nullptr, 0, &message->ownedWriter, error);
         if (FAILED(hr)) return hr;
@@ -2411,17 +2617,27 @@ static HRESULT write_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, con
     hr = setup_writer_for_channel(channel, message->ownedWriter, error);
     if (SUCCEEDED(hr)) hr = WsWriteEnvelopeStart(message, message->ownedWriter, nullptr, nullptr, error);
     if (SUCCEEDED(hr)) message->startedOn = channel;
-    if (SUCCEEDED(hr) && !whole) channel_set_started(channel, ChannelIoScope::WRITE, message);
     return hr;
 }
 
 HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
                                    const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    return write_message_start(channel, message, asyncContext, error, false);
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.writeMessageStartCallback)) {
+        if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
+        if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        return channel->customCbs.writeMessageStartCallback(channel->customInstance, message, asyncContext, error);
+    }
+    ChannelIoScope call;
+    HRESULT hr = call->claim(channel, ChannelCall::WRITE, ChannelCall::START, message);
+    if (SUCCEEDED(hr)) hr = write_message_start(channel, message, error);
+    call->keep = SUCCEEDED(hr);
+    return hr;
 }
 
 static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool isResponse,
                                          bool *closeAfterOut, WS_ERROR *error) {
+    *closeAfterOut = isResponse;   /* until all of the answer is here: one that comes late must not become the answer of the next request */
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
     size_t maxMsg = channel_max_msg_bytes(ch);
     std::string raw = std::move(ch->recvRest);
@@ -2430,7 +2646,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     size_t hdrEnd = raw.find("\r\n\r\n");
     while (hdrEnd == std::string::npos) {
         if (!raw.empty()) *closeAfterOut = true;   /* given up inside a message: the next one cannot be found */
-        ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
+        ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
         if (n == -2) return WS_E_OPERATION_TIMED_OUT;
         if (n <= 0) return raw.empty() ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
         raw.append((const char *)buf, (size_t)n);
@@ -2498,7 +2714,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             size_t crlf = body.find("\r\n");
             while (crlf == std::string::npos) {
                 if (body.size() > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
-                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
+                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
@@ -2532,7 +2748,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             if (!tt::checked_add(chunkLen, (size_t)2, &needBytes))
                 return WS_E_QUOTA_EXCEEDED;
             while (body.size() < needBytes) {
-                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
+                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
@@ -2551,7 +2767,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         while (body.size() < need) {
             size_t rem = need - body.size();
             size_t toRead = std::min(rem, sizeof(buf));
-            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, toRead, timeout);
+            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, toRead, ws_deadline_ns(timeout));
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
             body.append((const char *)buf, (size_t)n);
@@ -2563,7 +2779,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         connClose = true;
         if (body.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
         while (true) {
-            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
+            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) break;
             size_t nextSz = 0;
@@ -2583,15 +2799,8 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     return S_OK;
 }
 
-HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
-                                 const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
-    if (channel->isCustom && channel->customCbs.writeMessageEndCallback && channel->customInstance)
-        return channel->customCbs.writeMessageEndCallback(channel->customInstance, message, asyncContext, error);
-
-    if (message->startedOn != channel) return WS_E_INVALID_OPERATION;   /* (inferred, Windows question 99) */
-    channel_message_over(channel, message);
+/* As write_message_start; io: that call */
+static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
     if (!message->ownedWriter || message->bodyWriter != message->ownedWriter) return WS_E_INVALID_OPERATION;
     HRESULT hr = WsWriteEnvelopeEnd(message, error);
     if (FAILED(hr)) return hr;
@@ -2601,16 +2810,17 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     hr = xml_writer_get_bytes(message->ownedWriter, &payload, &payloadLen);
     if (FAILED(hr)) return hr;
 
-    int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->sendTimeout) : -1;
-    ChannelIoScope io;
-    hr = io.begin(channel, ChannelIoScope::WRITE, timeout);
+    hr = io.io();
     if (FAILED(hr)) return hr;
+    int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->sendTimeout) : -1;
+    int64_t deadline = ws_deadline_ns(timeout);
 
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (!channel->isServerSide) {
             if (!io.connected) {
                 hr = channel_tcp_connect_and_preamble(channel, error);
                 if (FAILED(hr)) return hr;
+                deadline = ws_deadline_ns(timeout);
             }
             std::string req = "POST " + channel->path + " HTTP/1.1\r\n";
             req += "Host: " + channel->host;
@@ -2629,8 +2839,8 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
             char clbuf[64];
             snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
             req += clbuf;
-            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)req.data(), req.size(), timeout) ||
-                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, timeout))) {
+            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)req.data(), req.size(), deadline) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, deadline))) {
                 io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
@@ -2647,8 +2857,8 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
             char clbuf[64];
             snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
             resp += clbuf;
-            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)resp.data(), resp.size(), timeout) ||
-                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, timeout))) {
+            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)resp.data(), resp.size(), deadline) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, deadline))) {
                 io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
@@ -2665,7 +2875,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
         if (hasSessionDictHdr) frame.push_back(0x00); /* 0 new session dictionary bytes */
         if (payloadLen > 0 && payload)
             frame.insert(frame.end(), payload, payload + payloadLen);
-        if (!sock_write_all(channel->sockFd, channel->tls, frame.data(), frame.size(), timeout)) {
+        if (!sock_write_all(channel->sockFd, channel->tls, frame.data(), frame.size(), deadline)) {
             io.closeAfter = true;
             return WS_E_ENDPOINT_DISCONNECTED;
         }
@@ -2685,21 +2895,35 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     return WS_E_NOT_SUPPORTED;
 }
 
-static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, const WS_ASYNC_CONTEXT *asyncContext,
-                                  WS_ERROR *error, bool whole) {
+HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
+                                 const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
-    if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
-    if (channel->isCustom && channel->customCbs.readMessageStartCallback && channel->customInstance)
-        return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.writeMessageEndCallback)) {
+        if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        return channel->customCbs.writeMessageEndCallback(channel->customInstance, message, asyncContext, error);
+    }
+    ChannelIoScope call;
+    HRESULT hr = call->claim(channel, ChannelCall::WRITE, ChannelCall::END, message);
+    return FAILED(hr) ? hr : write_message_end(*call, channel, message, error);
+}
 
-    if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;   /* (its reader may be in use) */
+/* The time for a net.tcp message is over: the rest of it, or the next one, cannot be told from what comes late. RECORDED:
+ * q1440.ws.ws, receive_timeout_500 and timeout_1000.receive.*. (Not recorded: HTTP, where the connection ends, and datagrams, where nothing does.) */
+static HRESULT channel_receive_timed_out(ChannelCall &io) {
+    tt::ScopedLock l(io.ch->lock);
+    if (io.ch->state == WS_CHANNEL_STATE_OPEN) io.ch->state = WS_CHANNEL_STATE_FAULTED;
+    io.closeAfter = true;
+    return WS_E_OPERATION_TIMED_OUT;
+}
+
+/* In the call io, which has claimed channel and message */
+static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     {
-        int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->recvTimeout) : -1;
-        ChannelIoScope io;   /* until the message's own reader has the payload */
-        HRESULT turn = io.begin(channel, ChannelIoScope::READ, timeout);
-        if (SUCCEEDED(turn)) turn = channel_check_started(channel, ChannelIoScope::READ);
+        HRESULT turn = io.io();
         if (FAILED(turn)) return turn;
+        int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->recvTimeout) : -1;
+        const int64_t deadline = ws_deadline_ns(timeout);   /* (for all of the message, however it comes) */
         channel->recvPayload.clear();
 
         if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
@@ -2712,8 +2936,8 @@ static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, cons
         } else if (channel->binding == WS_TCP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             BYTE recType = 0;
-            ssize_t got = sock_read_some(channel->sockFd, channel->tls, &recType, 1, timeout);
-            if (got == -2) return WS_E_OPERATION_TIMED_OUT;
+            ssize_t got = sock_read_some(channel->sockFd, channel->tls, &recType, 1, deadline);
+            if (got == -2) return channel_receive_timed_out(io);
             if (got <= 0) return WS_S_END;
             if (recType == 0x07) { /* EndRecord */
                 channel->isSessionShutDown = TRUE;
@@ -2722,13 +2946,15 @@ static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, cons
             io.closeAfter = true;   /* given up inside a frame: the next one cannot be found */
             if (recType != 0x06) return WS_E_INVALID_FORMAT;
             uint32_t frameLen = 0;
-            if (!nmf_read_mbint31(channel->sockFd, channel->tls, &frameLen, timeout))
-                return WS_E_ENDPOINT_DISCONNECTED;
+            HRESULT hr = nmf_read_mbint31(channel->sockFd, channel->tls, &frameLen, deadline);
+            if (hr == WS_E_OPERATION_TIMED_OUT) return channel_receive_timed_out(io);
+            if (FAILED(hr)) return hr;
             if (frameLen > channel_max_msg_bytes(channel))
                 return WS_E_QUOTA_EXCEEDED;
             channel->recvPayload.resize(frameLen);
-            if (frameLen > 0 && !sock_read_exact(channel->sockFd, channel->tls, channel->recvPayload.data(), frameLen, timeout))
-                return WS_E_ENDPOINT_DISCONNECTED;
+            hr = sock_read_exact(channel->sockFd, channel->tls, channel->recvPayload.data(), frameLen, deadline);
+            if (hr == WS_E_OPERATION_TIMED_OUT) return channel_receive_timed_out(io);
+            if (FAILED(hr)) return hr;
             io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
@@ -2736,7 +2962,6 @@ static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, cons
             struct sockaddr_storage peer{};
             socklen_t peerLen;
             ssize_t n;
-            int64_t deadline = ws_deadline_ns(timeout);
             do {   /* (again when another channel of the listener took the datagram) */
                 struct pollfd p[2] = { { channel->sockFd, POLLIN, 0 }, { channel->wakeFd, POLLIN, 0 } };
                 int ready = tt_poll_eintr(p, 2, ws_remaining_ms(deadline));
@@ -2802,66 +3027,120 @@ static HRESULT read_message_start(WS_CHANNEL *channel, WS_MESSAGE *message, cons
         if (FAILED(hr)) return hr;
         hr = WsReadEnvelopeStart(message, message->ownedReader, nullptr, nullptr, error);
         if (SUCCEEDED(hr)) message->startedOn = channel;
-        if (SUCCEEDED(hr) && !whole) channel_set_started(channel, ChannelIoScope::READ, message);
         return hr;
     }
 }
 
 HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
                                   const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    return read_message_start(channel, message, asyncContext, error, false);
+    if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.readMessageStartCallback)) {
+        if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
+        if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+        return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
+    }
+    ChannelIoScope call;
+    HRESULT hr = call->claim(channel, ChannelCall::READ, ChannelCall::START, message);
+    if (SUCCEEDED(hr)) hr = read_message_start(*call, channel, message, error);
+    call->keep = hr == S_OK;   /* (WS_S_END: no message) */
+    return hr;
+}
+
+/* An element of the body that nobody has read */
+static bool message_body_unread(WS_MESSAGE *m) {
+    const WS_XML_NODE *node = nullptr;
+    return m->state == WS_MESSAGE_STATE_READING && m->bodyReader && m->envelopeVersion != WS_ENVELOPE_VERSION_NONE &&
+           SUCCEEDED(WsGetReaderNode(m->bodyReader, &node, nullptr)) && node->nodeType == WS_XML_NODE_TYPE_ELEMENT;
 }
 
 HRESULT WINAPI WsReadMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
                                 const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel->isCustom && channel->customCbs.readMessageEndCallback && channel->customInstance)
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.readMessageEndCallback))
         return channel->customCbs.readMessageEndCallback(channel->customInstance, message, asyncContext, error);
-    if (message->startedOn != channel) return WS_E_INVALID_OPERATION;   /* (inferred, Windows question 114) */
-    channel_message_over(channel, message);
+    ChannelIoScope call;
+    HRESULT hr = call->claim(channel, ChannelCall::READ, ChannelCall::END, message);
+    if (FAILED(hr)) return hr;
+    /* RECORDED: q1440.ws.ws, WsReadMessageStart.second_message.first_is_read, WsReadMessageEnd.on_another_channel; the message stays the
+     * one that is being read: q1440.ws.ws2.WsReadMessageStart.refused_then_again_after_End_of_the_first */
+    call->keep = message_body_unread(message);
+    if (call->keep) return WS_E_INVALID_FORMAT;
     return WsReadEnvelopeEnd(message, error);
 }
 
 HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
-    if (channel->isCustom && channel->customCbs.abandonMessageCallback && channel->customInstance)
+    if (channel_is_foreign(channel, (const void *)channel->customCbs.abandonMessageCallback))
         return channel->customCbs.abandonMessageCallback(channel->customInstance, message, error);
-    channel_message_over(channel, message);
+    tt::ScopedLock l(g_links);
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
+    if (message->linked == channel) message_unlink_locked(message);
     message->state = WS_MESSAGE_STATE_DONE;
     return S_OK;
+}
+
+/* A whole message goes out in the call io. An empty one is initialized as `init` first. */
+static HRESULT send_message_body(bool foreign, WS_CHANNEL *channel, WS_MESSAGE *message, WS_MESSAGE_INITIALIZATION init, WS_MESSAGE *request,
+                                 const WS_MESSAGE_DESCRIPTION &desc, WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
+                                 WS_ERROR *error) {
+    HRESULT hr = S_OK;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) hr = WsInitializeMessage(message, init, request, error);
+    if (SUCCEEDED(hr) && desc.action)
+        hr = WsSetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE, desc.action, sizeof(WS_XML_STRING), error);
+    if (FAILED(hr)) return hr;
+    std::u16string url;
+    if (!message->isAddressed && message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
+        tt::ScopedLock l(channel->lock);
+        url = channel->urlUtf16;
+    }
+    if (!url.empty()) {
+        WS_ENDPOINT_ADDRESS ep{};
+        ep.url.length = (ULONG)url.size();
+        ep.url.chars = (WCHAR *)url.data();
+        WsAddressMessage(message, &ep, error);
+    }
+    hr = foreign ? WsWriteMessageStart(channel, message, nullptr, error) : write_message_start(channel, message, error);
+    if (SUCCEEDED(hr) && desc.bodyElementDescription)
+        hr = WsWriteBody(message, desc.bodyElementDescription, writeOption, bodyValue, bodyValueSize, error);
+    return hr;
+}
+static HRESULT send_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    return io.active ? write_message_end(io, channel, message, error) : WsWriteMessageEnd(channel, message, nullptr, error);
+}
+
+static HRESULT send_message(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_MESSAGE_INITIALIZATION init, WS_MESSAGE *request,
+                            const WS_MESSAGE_DESCRIPTION &desc, WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
+                            WS_ERROR *error) {
+    HRESULT hr = send_message_body(!io.active, channel, message, init, request, desc, writeOption, bodyValue, bodyValueSize, error);
+    return SUCCEEDED(hr) ? send_message_end(io, channel, message, error) : hr;
+}
+
+static bool does_whole_itself(const WS_CHANNEL *channel, ChannelCall::Dir dir) {
+    const auto &cb = channel->customCbs;
+    return channel->isCustom && channel->customInstance &&
+           (dir == ChannelCall::WRITE ? cb.writeMessageStartCallback || cb.writeMessageEndCallback
+                                         : cb.readMessageStartCallback || cb.readMessageEndCallback);
+}
+/* The start of a call that sends (or receives) a whole message. A custom channel does that itself: io stays inactive, and the
+ * message goes through the functions of the API. */
+static HRESULT claim_whole(ChannelCall &io, WS_CHANNEL *channel, ChannelCall::Dir dir, WS_MESSAGE *message, int64_t wait = 0,
+                           const ChannelCall *since = nullptr) {
+    if (!does_whole_itself(channel, dir)) return io.claim(channel, dir, ChannelCall::WHOLE, message, wait, since);
+    return channel->state == WS_CHANNEL_STATE_FAULTED ? WS_E_OBJECT_FAULTED : S_OK;
 }
 
 HRESULT WINAPI WsSendMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
                              const WS_MESSAGE_DESCRIPTION *messageDescription,
                              WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    if (!valid_channel(channel) || !valid_message(message) || !probe_read_t(messageDescription))
+    WS_MESSAGE_DESCRIPTION desc;
+    if (!valid_channel(channel) || !valid_message(message) || !ws_take(messageDescription, &desc))
         return E_INVALIDARG;
-    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
-
-    HRESULT hr = S_OK;
-    if (message->state == WS_MESSAGE_STATE_EMPTY) {
-        hr = WsInitializeMessage(message, WS_BLANK_MESSAGE, nullptr, error);
-        if (FAILED(hr)) return hr;
-    }
-    if (messageDescription->action) {
-        hr = WsSetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
-                         messageDescription->action, sizeof(WS_XML_STRING), error);
-        if (FAILED(hr)) return hr;
-    }
-    if (!message->isAddressed && !channel->urlUtf16.empty() &&
-        message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
-        WS_ENDPOINT_ADDRESS ep{};
-        ep.url.length = (ULONG)channel->urlUtf16.size();
-        ep.url.chars = (WCHAR *)channel->urlUtf16.data();
-        WsAddressMessage(message, &ep, error);
-    }
-    hr = write_message_start(channel, message, nullptr, error, true);
-    if (SUCCEEDED(hr) && messageDescription->bodyElementDescription) {
-        hr = WsWriteBody(message, messageDescription->bodyElementDescription, writeOption, bodyValue, bodyValueSize, error);
-    }
-    if (SUCCEEDED(hr)) hr = WsWriteMessageEnd(channel, message, nullptr, error);
-    return hr;
+    ChannelIoScope io;
+    HRESULT hr = claim_whole(*io, channel, ChannelCall::WRITE, message);
+    if (FAILED(hr)) return hr;
+    return send_message(*io, channel, message, WS_BLANK_MESSAGE, nullptr, desc, writeOption, bodyValue, bodyValueSize, error);
 }
 
 HRESULT WINAPI WsSendReplyMessage(WS_CHANNEL *channel, WS_MESSAGE *replyMessage,
@@ -2869,13 +3148,13 @@ HRESULT WINAPI WsSendReplyMessage(WS_CHANNEL *channel, WS_MESSAGE *replyMessage,
                                   WS_WRITE_OPTION writeOption, const void *bodyValue, ULONG bodyValueSize,
                                   WS_MESSAGE *requestMessage, const WS_ASYNC_CONTEXT *asyncContext,
                                   WS_ERROR *error) {
-    if (!valid_channel(channel) || !valid_message(replyMessage) || !probe_read_t(messageDescription))
+    WS_MESSAGE_DESCRIPTION desc;
+    if (!valid_channel(channel) || !valid_message(replyMessage) || !ws_take(messageDescription, &desc))
         return E_INVALIDARG;
-    if (replyMessage->state == WS_MESSAGE_STATE_EMPTY) {
-        HRESULT hr = WsInitializeMessage(replyMessage, WS_REPLY_MESSAGE, requestMessage, error);
-        if (FAILED(hr)) return hr;
-    }
-    return WsSendMessage(channel, replyMessage, messageDescription, writeOption, bodyValue, bodyValueSize, asyncContext, error);
+    ChannelIoScope io;
+    HRESULT hr = claim_whole(*io, channel, ChannelCall::WRITE, replyMessage);
+    if (FAILED(hr)) return hr;
+    return send_message(*io, channel, replyMessage, WS_REPLY_MESSAGE, requestMessage, desc, writeOption, bodyValue, bodyValueSize, error);
 }
 
 HRESULT WINAPI WsSendFaultMessageForError(WS_CHANNEL *channel, WS_MESSAGE *replyMessage,
@@ -2883,12 +3162,11 @@ HRESULT WINAPI WsSendFaultMessageForError(WS_CHANNEL *channel, WS_MESSAGE *reply
                                           WS_FAULT_DISCLOSURE faultDisclosure, WS_MESSAGE *requestMessage,
                                           const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(replyMessage)) return E_INVALIDARG;
-    if (replyMessage->state == WS_MESSAGE_STATE_EMPTY) {
-        HRESULT hr = WsInitializeMessage(replyMessage, WS_FAULT_MESSAGE, requestMessage, error);
-        if (FAILED(hr)) return hr;
-    }
+    ChannelIoScope io;
+    HRESULT hr = claim_whole(*io, channel, ChannelCall::WRITE, replyMessage);
+    if (FAILED(hr)) return hr;
     WS_FAULT fault{};
-    HRESULT hr = WsCreateFaultFromError(faultError, faultErrorCode, faultDisclosure, replyMessage->heap, &fault);
+    hr = WsCreateFaultFromError(faultError, faultErrorCode, faultDisclosure, replyMessage->heap, &fault);
     if (FAILED(hr)) return hr;
 
     const char *sNs = envelope_ns(replyMessage->envelopeVersion);
@@ -2897,12 +3175,16 @@ HRESULT WINAPI WsSendFaultMessageForError(WS_CHANNEL *channel, WS_MESSAGE *reply
     WS_XML_STRING faultNs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
     WS_FAULT_DESCRIPTION fdesc{ replyMessage->envelopeVersion };
     WS_ELEMENT_DESCRIPTION bodyDesc{ &faultLoc, &faultNs, WS_FAULT_TYPE, &fdesc };
-    WS_MESSAGE_DESCRIPTION msgDesc{ nullptr, &bodyDesc };
-
-    return WsSendMessage(channel, replyMessage, &msgDesc, WS_WRITE_REQUIRED_VALUE, &fault, sizeof(fault), asyncContext, error);
+    return send_message(*io, channel, replyMessage, WS_FAULT_MESSAGE, requestMessage, { nullptr, &bodyDesc }, WS_WRITE_REQUIRED_VALUE,
+                        &fault, sizeof(fault), error);
 }
 
-static HRESULT handle_received_fault(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+/* The end of a message that the call itself has read, with whatever is left of it */
+static HRESULT read_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
+    return io.ch ? WsReadEnvelopeEnd(message, error) : WsReadMessageEnd(channel, message, nullptr, error);
+}
+
+static HRESULT handle_received_fault(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERROR *error) {
     if (!message->isFault || !channel->faultsAsErrors) return S_OK;
     const char *sNs = envelope_ns(message->envelopeVersion);
     static const BYTE kFault[] = "Fault";
@@ -2917,8 +3199,60 @@ static HRESULT handle_received_fault(WS_CHANNEL *channel, WS_MESSAGE *message, W
             WsAddErrorString(error, &fault.reasons[0].text);
         }
     }
-    WsReadMessageEnd(channel, message, nullptr, nullptr);
+    read_message_end(io, channel, message, nullptr);
     return WS_E_ENDPOINT_FAULT_RECEIVED;
+}
+
+/* A whole message comes in, in the call io (WsReceiveMessage). turns: other calls wait for this one (WsCall), and the next has its
+ * turn as soon as the message is here: a callback of the program that reads the body may make a call itself */
+static HRESULT receive_message(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE *message,
+                               const WS_MESSAGE_DESCRIPTION *const *messageDescriptions,
+                               ULONG messageDescriptionCount, WS_RECEIVE_OPTION receiveOption,
+                               WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
+                               ULONG *index, WS_ERROR *error, bool turns = false) {
+    HRESULT hr = io.ch ? read_message_start(io, channel, message, error) : WsReadMessageStart(channel, message, nullptr, error);
+    if (turns) io.end(); else io.io_end();
+    if (hr == WS_S_END) {
+        return (receiveOption == WS_RECEIVE_OPTIONAL_MESSAGE) ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
+    }
+    if (FAILED(hr)) return hr;
+
+    if (message->isFault && channel->faultsAsErrors) {
+        return handle_received_fault(io, channel, message, error);
+    }
+
+    /* Match incoming Action against messageDescriptions */
+    WS_XML_STRING actionWs{};
+    bool hasAction = SUCCEEDED(WsGetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE,
+                                           WS_READ_REQUIRED_VALUE, message->heap, &actionWs, sizeof(actionWs), nullptr));
+
+    ULONG matchedIdx = 0;
+    bool matched = false;
+    WS_MESSAGE_DESCRIPTION md{};
+    for (ULONG i = 0; i < messageDescriptionCount; ++i) {
+        const WS_MESSAGE_DESCRIPTION *own = nullptr;
+        WS_XML_STRING actionCopy;
+        if (!ws_take(messageDescriptions + i, &own) || !ws_take(own, &md)) return E_INVALIDARG;
+        const WS_XML_STRING *action = md.action;
+        if (action && !take_xml_string(action, actionCopy)) return E_INVALIDARG;
+        if (!action || (hasAction && xml_str_eq(&actionWs, action)) ||
+            (!hasAction && channel->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT)) {
+            matchedIdx = i;
+            matched = true;
+            break;
+        }
+    }
+    if (messageDescriptionCount > 0 && !matched) {
+        read_message_end(io, channel, message, nullptr);
+        /* (RECORDED: q1440.ws.ws2.WsWriteMessageStart.refused_then_another_message_after_End, peer_receives: it has no action at all) */
+        return hasAction ? WS_E_ENDPOINT_ACTION_NOT_SUPPORTED : WS_E_INVALID_FORMAT;
+    }
+
+    if (matched && md.bodyElementDescription && value)
+        hr = WsReadBody(message, md.bodyElementDescription, readOption, heap, value, valueSize, error);
+    if (SUCCEEDED(hr)) hr = read_message_end(io, channel, message, error);
+    if (SUCCEEDED(hr) && index) *index = matchedIdx;
+    return hr;
 }
 
 HRESULT WINAPI WsReceiveMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
@@ -2930,47 +3264,11 @@ HRESULT WINAPI WsReceiveMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
     if (messageDescriptionCount > 0 && !probe_read_t(messageDescriptions, messageDescriptionCount))
         return E_INVALIDARG;
     if (index && !probe_write_t(index)) return E_INVALIDARG;
-
-    HRESULT hr = read_message_start(channel, message, nullptr, error, true);
-    if (hr == WS_S_END) {
-        return (receiveOption == WS_RECEIVE_OPTIONAL_MESSAGE) ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
-    }
+    ChannelIoScope io;
+    HRESULT hr = claim_whole(*io, channel, ChannelCall::READ, message);
     if (FAILED(hr)) return hr;
-
-    if (message->isFault && channel->faultsAsErrors) {
-        return handle_received_fault(channel, message, error);
-    }
-
-    /* Match incoming Action against messageDescriptions */
-    WS_XML_STRING actionWs{};
-    bool hasAction = SUCCEEDED(WsGetHeader(message, WS_ACTION_HEADER, WS_XML_STRING_TYPE,
-                                           WS_READ_REQUIRED_VALUE, message->heap, &actionWs, sizeof(actionWs), nullptr));
-
-    ULONG matchedIdx = 0;
-    bool matched = false;
-    for (ULONG i = 0; i < messageDescriptionCount; ++i) {
-        const WS_MESSAGE_DESCRIPTION *md = messageDescriptions[i];
-        if (!probe_read_t(md)) return E_INVALIDARG;
-        if (md->action && !probe_xml_string(md->action)) return E_INVALIDARG;
-        if (!md->action || (hasAction && xml_str_eq(&actionWs, md->action)) ||
-            (!hasAction && channel->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT)) {
-            matchedIdx = i;
-            matched = true;
-            break;
-        }
-    }
-    if (messageDescriptionCount > 0 && !matched) {
-        WsReadMessageEnd(channel, message, nullptr, nullptr);
-        return WS_E_ENDPOINT_ACTION_NOT_SUPPORTED;
-    }
-
-    if (matched && messageDescriptions[matchedIdx]->bodyElementDescription && value) {
-        hr = WsReadBody(message, messageDescriptions[matchedIdx]->bodyElementDescription,
-                        readOption, heap, value, valueSize, error);
-    }
-    if (SUCCEEDED(hr)) hr = WsReadMessageEnd(channel, message, nullptr, error);
-    if (SUCCEEDED(hr) && index) *index = matchedIdx;
-    return hr;
+    return receive_message(*io, channel, message, messageDescriptions, messageDescriptionCount, receiveOption, readOption, heap,
+                           value, valueSize, index, error);
 }
 
 HRESULT WINAPI WsRequestReply(WS_CHANNEL *channel, WS_MESSAGE *requestMessage,
@@ -2980,21 +3278,24 @@ HRESULT WINAPI WsRequestReply(WS_CHANNEL *channel, WS_MESSAGE *requestMessage,
                               const WS_MESSAGE_DESCRIPTION *replyMessageDescription,
                               WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                               const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    WS_MESSAGE_DESCRIPTION request, reply;
     if (!valid_channel(channel) || !valid_message(requestMessage) || !valid_message(replyMessage) ||
-        !probe_read_t(requestMessageDescription) || !probe_read_t(replyMessageDescription))
+        !ws_take(requestMessageDescription, &request) || !ws_take(replyMessageDescription, &reply))
         return E_INVALIDARG;
 
-    if (requestMessage->state == WS_MESSAGE_STATE_EMPTY) {
-        HRESULT hr = WsInitializeMessage(requestMessage, WS_REQUEST_MESSAGE, nullptr, error);
-        if (FAILED(hr)) return hr;
-    }
-    HRESULT hr = WsSendMessage(channel, requestMessage, requestMessageDescription, writeOption,
-                               requestBodyValue, requestBodyValueSize, nullptr, error);
+    /* both ways at once: a request whose answer could not be read must not go out */
+    ChannelIoScope in, out;
+    HRESULT hr = claim_whole(*out, channel, ChannelCall::WRITE, requestMessage);
+    if (SUCCEEDED(hr)) hr = claim_whole(*in, channel, ChannelCall::READ, replyMessage);
+    if (SUCCEEDED(hr))
+        hr = send_message(*out, channel, requestMessage, WS_REQUEST_MESSAGE, nullptr, request, writeOption, requestBodyValue,
+                          requestBodyValueSize, error);
     if (FAILED(hr)) return hr;
-
-    const WS_MESSAGE_DESCRIPTION *descs[1] = { replyMessageDescription };
-    return WsReceiveMessage(channel, replyMessage, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
-                            readOption, heap, value, valueSize, nullptr, nullptr, error);
+    in->closeAfter = channel->binding != WS_UDP_CHANNEL_BINDING;   /* (until the answer is read, see WsCall) */
+    out->end();
+    const WS_MESSAGE_DESCRIPTION *descs[1] = { &reply };
+    return receive_message(*in, channel, replyMessage, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE, readOption, heap, value, valueSize,
+                           nullptr, error);
 }
 
 /* =========================================================================
@@ -3004,7 +3305,7 @@ HRESULT WINAPI WsRequestReply(WS_CHANNEL *channel, WS_MESSAGE *requestMessage,
 static HRESULT apply_listener_properties(WS_LISTENER *l, const WS_LISTENER_PROPERTY *props, ULONG count, bool atCreate) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &p = props[i];
+        const auto p = props[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_LISTENER_PROPERTY_LISTEN_BACKLOG:
@@ -3270,34 +3571,36 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
 }
 
 static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
-    int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : 10000;
+    const int64_t deadline = ws_deadline_ns(ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : 10000);
     while (true) {
         BYTE rec = 0;
-        if (!sock_read_exact(ch->sockFd, ch->tls, &rec, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+        if (FAILED(sock_read_exact(ch->sockFd, ch->tls, &rec, 1, deadline))) return WS_E_ENDPOINT_DISCONNECTED;
         if (rec == 0x00) { /* Version */
             BYTE ver[2];
-            if (!sock_read_exact(ch->sockFd, ch->tls, ver, 2, timeout)) return WS_E_INVALID_FORMAT;
+            if (FAILED(sock_read_exact(ch->sockFd, ch->tls, ver, 2, deadline))) return WS_E_INVALID_FORMAT;
         } else if (rec == 0x01) { /* Mode */
             BYTE mode = 0;
-            if (!sock_read_exact(ch->sockFd, ch->tls, &mode, 1, timeout)) return WS_E_INVALID_FORMAT;
+            if (FAILED(sock_read_exact(ch->sockFd, ch->tls, &mode, 1, deadline))) return WS_E_INVALID_FORMAT;
         } else if (rec == 0x02) { /* Via */
             uint32_t ulen = 0;
-            if (!nmf_read_mbint31(ch->sockFd, ch->tls, &ulen, timeout) || ulen > 8192) return WS_E_INVALID_FORMAT;
+            if (FAILED(nmf_read_mbint31(ch->sockFd, ch->tls, &ulen, deadline)) || ulen > 8192) return WS_E_INVALID_FORMAT;
             std::string via(ulen, '\0');
-            if (ulen > 0 && !sock_read_exact(ch->sockFd, ch->tls, (BYTE *)via.data(), ulen, timeout))
+            if (FAILED(sock_read_exact(ch->sockFd, ch->tls, (BYTE *)via.data(), ulen, deadline)))
                 return WS_E_INVALID_FORMAT;
             ch->urlUtf8 = via;
-            ch->urlUtf16 = utf8_to_utf16(via.data(), via.size());
+            std::u16string url = utf8_to_utf16(via.data(), via.size());
+            tt::ScopedLock l(ch->lock);   /* (as in channel_parse_url) */
+            ch->urlUtf16.swap(url);
         } else if (rec == 0x03) { /* KnownEncoding */
             BYTE enc = 0;
-            if (!sock_read_exact(ch->sockFd, ch->tls, &enc, 1, timeout)) return WS_E_INVALID_FORMAT;
+            if (FAILED(sock_read_exact(ch->sockFd, ch->tls, &enc, 1, deadline))) return WS_E_INVALID_FORMAT;
             if (enc == 0x00) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_1; ch->encoding = WS_ENCODING_XML_UTF8; }
             else if (enc == 0x03) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_UTF8; }
             else if (enc == 0x07) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_1; }
             else if (enc == 0x08) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1; }
         } else if (rec == 0x0C) { /* PreambleEnd */
             BYTE ack = 0x0B; /* PreambleAck */
-            if (!sock_write_all(ch->sockFd, ch->tls, &ack, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+            if (!sock_write_all(ch->sockFd, ch->tls, &ack, 1, deadline)) return WS_E_ENDPOINT_DISCONNECTED;
             ch->nmfPreambleDone = true;
             return S_OK;
         } else {
@@ -3316,6 +3619,17 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         HRESULT hr = listener->customCbs.acceptChannelCallback(listener->customInstance, channel->customInstance, asyncContext, error);
         if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
         return hr;
+    }
+
+    /* the channel stays while it waits for a connection; an abort, a close or a free of it ends the wait */
+    ChannelIoScope call;
+    HRESULT hr = call->open(channel);
+    if (FAILED(hr)) return hr;
+    {
+        tt::ScopedLock l(channel->lock);
+        if (channel->aborted) return WS_E_OPERATION_ABORTED;
+        if (channel->wakeFd < 0) channel->wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (channel->wakeFd < 0) return WS_E_OTHER;
     }
 
     pthread_mutex_lock(&listener->lock);
@@ -3341,34 +3655,32 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         /* Share dup of UDP socket */
         int dupFd = fcntl(lfd, F_DUPFD_CLOEXEC, 0);
         release_acceptor();
-        int wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        if (dupFd < 0 || wakeFd < 0) {
-            if (dupFd >= 0) close(dupFd);
-            if (wakeFd >= 0) close(wakeFd);
-            return WS_E_OTHER;
+        if (dupFd < 0) return WS_E_OTHER;
+        {
+            tt::ScopedLock l(channel->lock);
+            channel->sockFd = dupFd;
+            channel->isServerSide = true;
         }
-        channel->sockFd = dupFd;
-        channel->wakeFd = wakeFd;
-        channel->isServerSide = true;
-        channel->state = WS_CHANNEL_STATE_OPEN;
-        return S_OK;
+        return channel_opened(channel);
     }
 
-    struct pollfd pfds[2]{};
+    struct pollfd pfds[3]{};
     pfds[0].fd = lfd;
     pfds[0].events = POLLIN;
     pfds[1].fd = wakeFd;
     pfds[1].events = POLLIN;
+    pfds[2].fd = channel->wakeFd;
+    pfds[2].events = POLLIN;
 
     int acceptedFd = -1;
     HRESULT acceptHr = S_OK;
     while (true) {
-        int r = tt_poll_eintr(pfds, 2, -1);
+        int r = tt_poll_eintr(pfds, 3, -1);
         if (r < 0) {
             acceptHr = WS_E_OPERATION_ABORTED;
             break;
         }
-        if (pfds[1].revents & POLLIN) {
+        if ((pfds[1].revents | pfds[2].revents) & POLLIN) {
             acceptHr = WS_E_OPERATION_ABORTED;
             break;
         }
@@ -3384,25 +3696,30 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         }
     }
     release_acceptor();
+    {   /* from here on an abort shuts the connection */
+        tt::ScopedLock l(channel->lock);
+        close(channel->wakeFd);
+        channel->wakeFd = -1;
+        if (channel->aborted) acceptHr = WS_E_OPERATION_ABORTED;
+        else if (acceptedFd >= 0) {
+            channel->sockFd = acceptedFd;
+            channel->isServerSide = true;
+        }
+    }
+    if (FAILED(acceptHr) && acceptedFd >= 0) close(acceptedFd);
 
     if (FAILED(acceptHr) || acceptedFd < 0) return FAILED(acceptHr) ? acceptHr : WS_E_OPERATION_ABORTED;
 
     int one = 1;
     setsockopt(acceptedFd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    pthread_mutex_lock(&channel->lock);
-    channel->sockFd = acceptedFd;
-    channel->isServerSide = true;
-    pthread_mutex_unlock(&channel->lock);
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
-        ChannelIoScope preamble;   /* an abort must not close the socket under it */
-        HRESULT hr = preamble.pin(channel) ? accept_nmf_server_preamble(channel, error) : WS_E_OPERATION_ABORTED;
+        hr = accept_nmf_server_preamble(channel, error);
         if (FAILED(hr)) {
-            preamble.closeAfter = true;
+            call->closeAfter = true;
             return hr;
         }
     }
-    channel->state = WS_CHANNEL_STATE_OPEN;
-    return S_OK;
+    return channel_opened(channel);
 }
 
 /* =========================================================================
@@ -3434,7 +3751,7 @@ static bool valid_proxy(const WS_SERVICE_PROXY *p) {
 static HRESULT apply_proxy_properties(WS_SERVICE_PROXY *p, const WS_PROXY_PROPERTY *props, ULONG count) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto &pr = props[i];
+        const auto pr = props[i];
         if (!pr.value || !probe_read(pr.value, pr.valueSize)) return E_INVALIDARG;
         switch (pr.id) {
             case WS_PROXY_PROPERTY_CALL_TIMEOUT:
@@ -3623,7 +3940,10 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
 HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIPTION *operation,
                       const void **arguments, WS_HEAP *heap, const WS_CALL_PROPERTY *callProperties,
                       ULONG callPropertyCount, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    if (!valid_proxy(serviceProxy) || !probe_read_t(operation)) return E_INVALIDARG;
+    /* everything that describes the call is copied: other threads and the message callbacks may change it in the middle */
+    WS_OPERATION_DESCRIPTION op;
+    if (!valid_proxy(serviceProxy) || !ws_take(operation, &op)) return E_INVALIDARG;
+    operation = &op;
     if (serviceProxy->state != WS_SERVICE_PROXY_STATE_OPEN) return WS_E_INVALID_OPERATION;
     if (operation->parameterCount > 0 && (!arguments || !probe_read_t(arguments, operation->parameterCount)))
         return E_INVALIDARG;
@@ -3634,8 +3954,8 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
     WS_PROXY_MESSAGE_CALLBACK_CONTEXT sendCb{}, recvCb{};
     ULONG callId = 0;
     for (ULONG i = 0; i < callPropertyCount; ++i) {
-        const auto &cp = callProperties[i];
-        if (!cp.value || !probe_read(cp.value, cp.valueSize)) return E_INVALIDARG;
+        WS_CALL_PROPERTY cp;
+        if (!ws_take(&callProperties[i], &cp) || !cp.value || !probe_read(cp.value, cp.valueSize)) return E_INVALIDARG;
         if (cp.id == WS_CALL_PROPERTY_CHECK_MUST_UNDERSTAND && cp.valueSize == sizeof(BOOL))
             memcpy(&checkMu, cp.value, sizeof(BOOL));
         else if (cp.id == WS_CALL_PROPERTY_SEND_MESSAGE_CONTEXT && cp.valueSize == sizeof(sendCb))
@@ -3653,14 +3973,28 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
         if (aband) return WS_E_OPERATION_ABANDONED;
     }
 
-    if (operation->inputMessageDescription && !probe_read_t(operation->inputMessageDescription))
-        return E_INVALIDARG;
-    if (operation->outputMessageDescription && !probe_read_t(operation->outputMessageDescription))
-        return E_INVALIDARG;
+    WS_MESSAGE_DESCRIPTION inDesc, outDesc;
+    if (op.inputMessageDescription) {
+        if (!ws_take(op.inputMessageDescription, &inDesc)) return E_INVALIDARG;
+        op.inputMessageDescription = &inDesc;
+    }
+    if (op.outputMessageDescription) {
+        if (!ws_take(op.outputMessageDescription, &outDesc)) return E_INVALIDARG;
+        op.outputMessageDescription = &outDesc;
+    }
+    constexpr ULONG maxBody = 64u * 1024u * 1024u;
 
+    /* (any callback may free the proxy) */
+    WS_CHANNEL *const channel = serviceProxy->channel;
+    const int callTimeout = ws_clamp_timeout(serviceProxy->callTimeout);
+    ChannelIoScope stay;
+    stay->stay(channel);
+    tt::CallRefs messages;   /* (freed also when a callback leaves the call) */
+    auto free_message = [](void *m) { WsFreeMessage((WS_MESSAGE *)m); };
     WS_MESSAGE *reqMsg = nullptr, *repMsg = nullptr;
-    HRESULT hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &reqMsg, error);
+    HRESULT hr = WsCreateMessageForChannel(channel, nullptr, 0, &reqMsg, error);
     if (FAILED(hr)) return hr;
+    messages.hold(reqMsg, free_message);
     hr = WsInitializeMessage(reqMsg, WS_REQUEST_MESSAGE, nullptr, error);
     if (SUCCEEDED(hr) && operation->inputMessageDescription && operation->inputMessageDescription->action) {
         hr = WsSetHeader(reqMsg, WS_ACTION_HEADER, WS_XML_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
@@ -3676,26 +4010,31 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
     const void *inBodyPtr = nullptr;
     ULONG inBodySz = 0;
     if (SUCCEEDED(hr) && operation->inputMessageDescription && operation->inputMessageDescription->bodyElementDescription) {
-        const auto *bed = operation->inputMessageDescription->bodyElementDescription;
-        if (!probe_read_t(bed)) {
+        WS_ELEMENT_DESCRIPTION bedCopy;
+        WS_STRUCT_DESCRIPTION sdCopy;
+        const auto *bed = &bedCopy;
+        if (!ws_take(inDesc.bodyElementDescription, &bedCopy)) {
             hr = E_INVALIDARG;
         } else if (bed->type == WS_STRUCT_TYPE) {
-            if (!bed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
+            if (!ws_take((const WS_STRUCT_DESCRIPTION *)bed->typeDescription, &sdCopy)) {
                 hr = E_INVALIDARG;
             } else {
-                const auto *sd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
+                const auto *sd = &sdCopy;
                 if (operation->parameterCount > 0 && (!operation->parameterDescription || !probe_read_t(operation->parameterDescription, operation->parameterCount)))
                     hr = E_INVALIDARG;
                 if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
                     hr = E_INVALIDARG;
+                if (SUCCEEDED(hr) && sd->size > maxBody) hr = E_OUTOFMEMORY;
                 if (SUCCEEDED(hr)) {
                     inBodyBuf.resize(sd->size, 0);
                     for (USHORT i = 0; i < operation->parameterCount; ++i) {
-                        const auto &pd = operation->parameterDescription[i];
+                        WS_PARAMETER_DESCRIPTION pd;
+                        if (!ws_take(&operation->parameterDescription[i], &pd)) { hr = E_INVALIDARG; break; }
                         if (pd.inputMessageIndex != 0xFFFF && pd.inputMessageIndex < sd->fieldCount) {
-                            const auto *f = sd->fields[pd.inputMessageIndex];
-                            if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
-                            const void *argSrc = arguments[i];
+                            WS_FIELD_DESCRIPTION field;
+                            const auto *f = &field;
+                            const void *argSrc = nullptr;
+                            if (!ws_take_at(sd->fields, pd.inputMessageIndex, &field) || !ws_take(&arguments[i], &argSrc)) { hr = E_INVALIDARG; break; }
                             if (pd.outputMessageIndex != 0xFFFF && argSrc) {
                                 if (!probe_read(argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
                                 memcpy(&argSrc, argSrc, sizeof(void *));
@@ -3721,107 +4060,98 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     inBodySz = (ULONG)inBodyBuf.size();
                 }
             }
-        } else if (operation->parameterCount > 0 && arguments[0]) {
-            inBodyPtr = arguments[0];
+        } else if (operation->parameterCount > 0 && ws_take(&arguments[0], &inBodyPtr) && inBodyPtr) {
             inBodySz = ws_type_size(bed->type, bed->typeDescription);
         }
     }
 
-    if (SUCCEEDED(hr) && operation->outputMessageDescription && operation->outputMessageDescription->bodyElementDescription) {
-        const auto *obed = operation->outputMessageDescription->bodyElementDescription;
-        if (!probe_read_t(obed)) hr = E_INVALIDARG;
-        else if (obed->type == WS_STRUCT_TYPE && (!obed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)obed->typeDescription)))
+    WS_ELEMENT_DESCRIPTION outBed;
+    WS_STRUCT_DESCRIPTION outSdSnap{};
+    std::vector<uint8_t> outBodyBuf;   /* (made here: once the request is out, nothing may end the call without its answer) */
+    uint8_t zeroBodyDummy = 0;
+    void *outBodyPtr = nullptr;
+    bool hasOutSd = false;
+    if (SUCCEEDED(hr) && operation->outputMessageDescription && outDesc.bodyElementDescription) {
+        if (!ws_take(outDesc.bodyElementDescription, &outBed) ||
+            (outBed.type == WS_STRUCT_TYPE && !ws_take((const WS_STRUCT_DESCRIPTION *)outBed.typeDescription, &outSdSnap))) {
             hr = E_INVALIDARG;
-    }
-
-    if (SUCCEEDED(hr) && operation->inputMessageDescription) {
-        hr = WsSendMessage(serviceProxy->channel, reqMsg, operation->inputMessageDescription,
-                           WS_WRITE_REQUIRED_VALUE, inBodyPtr, inBodySz, nullptr, error);
-    }
-
-    if (SUCCEEDED(hr) && operation->outputMessageDescription) {
-        hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &repMsg, error);
-        if (SUCCEEDED(hr)) {
-            std::vector<uint8_t> outBodyBuf;
-            uint8_t zeroBodyDummy = 0;
-            void *outBodyPtr = nullptr;
-            ULONG outBodySz = 0;
-            const auto *bed = operation->outputMessageDescription->bodyElementDescription;
-            WS_STRUCT_DESCRIPTION outSdSnap{};
-            bool hasOutSd = false;
-            if (bed && !probe_read_t(bed)) {
+        } else {
+            hasOutSd = outBed.type == WS_STRUCT_TYPE;
+            const ULONG size = hasOutSd ? outSdSnap.size : outBed.type == WS_VOID_TYPE ? 0 : ws_type_size(outBed.type, outBed.typeDescription);
+            if (hasOutSd && outSdSnap.fieldCount > 0 && (!outSdSnap.fields || !probe_read_t(outSdSnap.fields, outSdSnap.fieldCount)))
                 hr = E_INVALIDARG;
-            } else if (bed && bed->type == WS_STRUCT_TYPE) {
-                if (!bed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
-                    hr = E_INVALIDARG;
-                } else {
-                    memcpy(&outSdSnap, bed->typeDescription, sizeof(outSdSnap));
-                    hasOutSd = true;
-                    if (outSdSnap.fieldCount > 0 && (!outSdSnap.fields || !probe_read_t(outSdSnap.fields, outSdSnap.fieldCount)))
-                        hr = E_INVALIDARG;
-                    if (SUCCEEDED(hr) && outSdSnap.size > 64u * 1024u * 1024u)
-                        hr = E_OUTOFMEMORY;
-                    if (SUCCEEDED(hr)) {
-                        outBodyBuf.resize(outSdSnap.size, 0);
-                        outBodyPtr = outSdSnap.size > 0 ? (void *)outBodyBuf.data() : (void *)&zeroBodyDummy;
-                        outBodySz = (ULONG)outBodyBuf.size();
-                    }
-                }
-            } else if (bed && bed->type != WS_VOID_TYPE) {
-                ULONG sz = ws_type_size(bed->type, bed->typeDescription);
-                if (sz > 0) {
-                    outBodyBuf.resize(sz, 0);
-                    outBodyPtr = outBodyBuf.data();
-                    outBodySz = sz;
-                }
-            }
-            if (SUCCEEDED(hr)) {
-                const WS_MESSAGE_DESCRIPTION *descs[1] = { operation->outputMessageDescription };
-                hr = WsReceiveMessage(serviceProxy->channel, repMsg, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
-                                      WS_READ_REQUIRED_VALUE, heap ? heap : repMsg->heap, outBodyPtr, outBodySz,
-                                      nullptr, nullptr, error);
-            }
-            if (SUCCEEDED(hr) && checkMu) hr = WsCheckMustUnderstandHeaders(repMsg, error);
-            if (SUCCEEDED(hr) && recvCb.callback) {
-                hr = recvCb.callback(repMsg, heap ? heap : repMsg->heap, recvCb.state, error);
-            }
-            if (SUCCEEDED(hr) && hasOutSd && operation->parameterDescription &&
-                probe_read_t(operation->parameterDescription, operation->parameterCount)) {
-                for (USHORT i = 0; i < operation->parameterCount; ++i) {
-                    const auto &pd = operation->parameterDescription[i];
-                    if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSdSnap.fieldCount && arguments[i]) {
-                        const auto *f = outSdSnap.fields[pd.outputMessageIndex];
-                        if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
-                        if (!probe_read(arguments[i], sizeof(void *))) { hr = E_INVALIDARG; break; }
-                        void *argDst = nullptr;
-                        memcpy(&argDst, arguments[i], sizeof(void *));
-                        if (!argDst) continue;
-                        size_t endOff = 0;
-                        if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
-                            if (tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(ULONG)))
-                                memcpy(argDst, outBodyBuf.data() + f->countOffset, sizeof(ULONG));
-                        } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
-                            if (tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(void *)))
-                                memcpy(argDst, outBodyBuf.data() + f->offset, sizeof(void *));
-                        } else {
-                            ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
-                            if (sz > 0 && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write(argDst, sz))
-                                memcpy(argDst, outBodyBuf.data() + f->offset, sz);
-                        }
-                    }
-                }
-            } else if (SUCCEEDED(hr) && !hasOutSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
-                       arguments[1] && probe_write((void *)arguments[1], outBodyBuf.size())) {
-                memcpy((void *)arguments[1], outBodyBuf.data(), outBodyBuf.size());
+            else if (size > maxBody)
+                hr = E_OUTOFMEMORY;
+            else {
+                outBodyBuf.resize(size, 0);
+                if (size > 0) outBodyPtr = outBodyBuf.data();
+                else if (hasOutSd) outBodyPtr = &zeroBodyDummy;
             }
         }
     }
 
-    if (repMsg) WsFreeMessage(repMsg);
-    if (reqMsg) WsFreeMessage(reqMsg);
+    /* shortcut: the calls of several threads take turns, each with its own answer; Windows has them under way at the same time.
+     * More than one connection (or matching the answers by their RelatesTo) when a program needs that. */
+    ChannelIoScope out, in;
+    const int64_t wait = ws_deadline_ns(callTimeout);
+    if (SUCCEEDED(hr) && operation->outputMessageDescription) hr = WsCreateMessageForChannel(channel, nullptr, 0, &repMsg, error);
+    if (repMsg) messages.hold(repMsg, free_message);
+    /* (before its turn: a callback of the program that writes the body may make a call itself) */
+    if (SUCCEEDED(hr) && operation->inputMessageDescription)
+        hr = send_message_body(does_whole_itself(channel, ChannelCall::WRITE), channel, reqMsg, WS_BLANK_MESSAGE, nullptr, inDesc,
+                               WS_WRITE_REQUIRED_VALUE, inBodyPtr, inBodySz, error);
+    if (SUCCEEDED(hr) && operation->inputMessageDescription) hr = claim_whole(*out, channel, ChannelCall::WRITE, reqMsg, wait, &*stay);
+    if (SUCCEEDED(hr) && operation->outputMessageDescription) hr = claim_whole(*in, channel, ChannelCall::READ, repMsg, wait, &*stay);
+    if (SUCCEEDED(hr) && operation->inputMessageDescription) {
+        hr = send_message_end(*out, channel, reqMsg, error);
+        /* until read_message_start takes over: a call that ends here leaves an answer on its way, and the next one would get it */
+        if (SUCCEEDED(hr) && channel->binding != WS_UDP_CHANNEL_BINDING) in->closeAfter = true;
+        out->end();
+    }
+
+    if (SUCCEEDED(hr) && operation->outputMessageDescription) {
+        const WS_MESSAGE_DESCRIPTION *descs[1] = { operation->outputMessageDescription };
+        hr = receive_message(*in, channel, repMsg, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE, WS_READ_REQUIRED_VALUE,
+                             heap ? heap : repMsg->heap, outBodyPtr, (ULONG)outBodyBuf.size(), nullptr, error, true);
+        if (SUCCEEDED(hr) && checkMu) hr = WsCheckMustUnderstandHeaders(repMsg, error);
+        if (SUCCEEDED(hr) && recvCb.callback) {
+            hr = recvCb.callback(repMsg, heap ? heap : repMsg->heap, recvCb.state, error);
+        }
+        if (SUCCEEDED(hr) && hasOutSd && operation->parameterDescription &&
+            probe_read_t(operation->parameterDescription, operation->parameterCount)) {
+            for (USHORT i = 0; i < operation->parameterCount; ++i) {
+                WS_PARAMETER_DESCRIPTION pd;
+                const void *arg = nullptr;
+                if (!ws_take(&operation->parameterDescription[i], &pd) || !ws_take(&arguments[i], &arg)) { hr = E_INVALIDARG; break; }
+                if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSdSnap.fieldCount && arg) {
+                    WS_FIELD_DESCRIPTION field;
+                    const auto *f = &field;
+                    void *argDst = nullptr;
+                    if (!ws_take_at(outSdSnap.fields, pd.outputMessageIndex, &field) || !ws_take((void *const *)arg, &argDst)) { hr = E_INVALIDARG; break; }
+                    if (!argDst) continue;
+                    size_t endOff = 0;
+                    if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
+                        if (tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
+                            endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(ULONG)))
+                            memcpy(argDst, outBodyBuf.data() + f->countOffset, sizeof(ULONG));
+                    } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
+                        if (tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
+                            endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(void *)))
+                            memcpy(argDst, outBodyBuf.data() + f->offset, sizeof(void *));
+                    } else {
+                        ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
+                        if (sz > 0 && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
+                            endOff <= outBodyBuf.size() && probe_write(argDst, sz))
+                            memcpy(argDst, outBodyBuf.data() + f->offset, sz);
+                    }
+                }
+            }
+        } else if (const void *arg = nullptr; SUCCEEDED(hr) && !hasOutSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
+                   ws_take(&arguments[1], &arg) && probe_write((void *)arg, outBodyBuf.size())) {
+            memcpy((void *)arg, outBodyBuf.data(), outBodyBuf.size());
+        }
+    }
+
     return hr;
 }
 
@@ -3932,7 +4262,7 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
     if (!h) return E_OUTOFMEMORY;
 
     for (ULONG i = 0; i < servicePropertyCount; ++i) {
-        const auto &p = serviceProperties[i];
+        const auto p = serviceProperties[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) { delete h; return E_INVALIDARG; }
         switch (p.id) {
             case WS_SERVICE_PROPERTY_HOST_USER_STATE:
@@ -3957,14 +4287,13 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
     }
 
     for (USHORT i = 0; i < endpointCount; ++i) {
-        if (!probe_read_t(endpoints[i])) { delete h; return E_INVALIDARG; }
         auto *e = new (std::nothrow) WS_SERVICE_HOST::EndpointEntry();
         if (!e) { delete h; return E_OUTOFMEMORY; }
-        e->ep = *endpoints[i];
+        const WS_SERVICE_ENDPOINT *from = nullptr;
+        if (!ws_take(endpoints + i, &from) || !ws_take(from, &e->ep)) { delete e; delete h; return E_INVALIDARG; }
         if (e->ep.contract) {
-            if (!probe_read_t(e->ep.contract)) { delete e; delete h; return E_INVALIDARG; }
+            if (!ws_take(e->ep.contract, &e->contractCopy)) { delete e; delete h; return E_INVALIDARG; }
             e->hasContract = true;
-            e->contractCopy = *e->ep.contract;
             e->ep.contract = &e->contractCopy;
         }
         if (probe_ws_string(&e->ep.address.url) && e->ep.address.url.length > 0) {
@@ -4022,7 +4351,7 @@ static void *service_host_accept_thread(void *arg) {
         WsCreateMessageForChannel(ch, nullptr, 0, &outMsg, nullptr);
         WsCreateHeap(1024 * 1024, 0, nullptr, 0, &opHeap, nullptr);
 
-        if (inMsg && outMsg && opHeap && SUCCEEDED(read_message_start(ch, inMsg, nullptr, nullptr, true))) {
+        if (inMsg && outMsg && opHeap && WsReadMessageStart(ch, inMsg, nullptr, nullptr) == S_OK) {
             WS_OPERATION_CONTEXT ctx{};
             ctx.channel = ch;
             ctx.contractDescription = entry->hasContract ? entry->contractCopy.contractDescription : nullptr;
@@ -4266,7 +4595,7 @@ HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG pr
     HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &m->heap, error);
     if (FAILED(hr)) { delete m; return hr; }
     for (ULONG i = 0; i < propertyCount; ++i) {
-        const auto &p = properties[i];
+        const auto p = properties[i];
         if (!p.value || !probe_read(p.value, p.valueSize)) { delete m; return E_INVALIDARG; }
         if (p.id == WS_METADATA_PROPERTY_MAX_DOCUMENTS && p.valueSize == sizeof(ULONG))
             memcpy(&m->maxDocuments, p.value, sizeof(ULONG));

@@ -2,7 +2,7 @@
  * The threads inside a blocking operation of an object. A close has to wait until they are out, and a thread that was ended
  * with TerminateThread never gets out: a plain count would make that wait endless.
  *
- *   enter/leave   under the object's lock; leave does nothing for a thread that was already dropped
+ *   enter/leave   under the object's lock; leave does nothing, and says false, for a thread that was already dropped
  *   drop_ended    under the object's lock: forgets the threads that have ended, calls gone(tid) for each
  *   wait_out      under the object's lock: until every thread has left or ended
  *   tt_cond_wait_look   the wait of a loop that calls drop_ended: an ended thread signals nothing, so look now and then
@@ -22,10 +22,12 @@ struct tt_io_threads {
 
     bool idle() const { return tids.empty(); }
     void enter() { tids.push_back(tt_current()->tid); }
-    void leave(pid_t tid)
+    bool leave(pid_t tid)
     {
         auto it = std::find(tids.begin(), tids.end(), tid);
-        if (it != tids.end()) tids.erase(it);
+        if (it == tids.end()) return false;
+        tids.erase(it);
+        return true;
     }
     template <typename F> void drop_ended(F gone)
     {
