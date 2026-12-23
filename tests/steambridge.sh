@@ -5,14 +5,15 @@
 # gets HKCU\Software\Valve\Steam(\ActiveProcess) and C:\Program Files (x86)\Steam\steamclient*.dll; "pid" is the
 # running Steam client and follows a Steam restart, 0 when Steam does not run or the pid file is stale/garbage;
 # nothing for other programs, without a Steam installation or with PROTON_DISABLE_LSTEAMCLIENT=1.
-# Run from the repository root: tests/steambridge.sh [build-dir]. Prints STEAMBRIDGE SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steambridge.sh [build-dir]. Prints STEAMBRIDGE SH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 BT=$(cd "$B" && pwd)/tests
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/steambridge-test.XXXXXX") || exit 1
 SPID=
-trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; [ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; rm_prefixes "$R" "$T"' EXIT
 fails=0; n=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto

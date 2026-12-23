@@ -2,7 +2,8 @@
 # A program with a large payload appended after its sections (an Inno Setup installer with its data: 4Classic's is
 # 1.6 GiB) loads: the loader maps the headers and sections only. Bug: the whole file was mapped and a 32-bit
 # process had no room for it (the load failed with ERROR_MOD_NOT_FOUND, "failed to load"). The payload here is a
-# sparse 3.5 GiB hole (no disk space). Run from the repository root: tests/bigexe.sh [build-dir]. Prints BIGEXE OK.
+# sparse 3.5 GiB hole (no disk space). Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/bigexe.sh [build-dir]. Prints BIGEXE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

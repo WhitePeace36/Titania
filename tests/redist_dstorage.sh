@@ -6,7 +6,8 @@
 # TITANIA_DLL_PATH, the runner checks). The packages come from $XDG_CACHE_HOME/titania/redist (downloaded once from
 # nuget.org and checked against the pinned hash), or TITANIA_TEST_DSTORAGE_NUPKG (a local copy of the newest pinned
 # package); without either and without network this prints a SKIP line.
-# Run from the repository root: tests/redist_dstorage.sh [build-dir]. Prints REDIST DSTORAGE OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_dstorage.sh [build-dir]. Prints REDIST DSTORAGE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

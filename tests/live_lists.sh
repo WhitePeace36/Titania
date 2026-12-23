@@ -1,11 +1,18 @@
 #!/bin/sh
 # IP Helper's lists while they change, where the test program alone cannot make the case:
-#   nodiag: NETLINK_SOCK_DIAG refused by a seccomp filter, as in some containers: the tables come from /proc
+#   tables: the program's own cases; it compares counts of all sockets, so in a network namespace of its own
+#   nodiag: the same with NETLINK_SOCK_DIAG refused by a seccomp filter, as in some containers: the tables come from /proc
 #   processes: 300 entries in the prefix's process list, each of a living process of ours (sleep)
 #   routes: 600 routes and neighbours in a network namespace of our own, ip(8) adds and removes others
-# usage: live_lists.sh nodiag|processes|routes RUNTIME EXE   (in the test directory)
+# usage: live_lists.sh tables|nodiag|processes|routes RUNTIME EXE   (in the test directory)
+. "$(dirname "$0")/in_sandbox.sh"
 what=$1 R=$2 EXE=$3
+case $what in tables|nodiag)
+    # (without namespaces in the runner's network: right as long as no other test runs)
+    [ -n "$LL_NET" ] || ! unshare -rn ip link set lo up 2>/dev/null || LL_NET=1 exec unshare -rn sh -c 'ip link set lo up && exec sh "$@"' sh "$0" "$@"
+esac
 case $what in
+tables) exec "$R" "$EXE" tables ;;
 nodiag)
     exec python3 -I -c '
 import ctypes, os, struct, sys   # below: AUDIT_ARCH_X86_64 socket = 41, AUDIT_ARCH_I386 socket = 359

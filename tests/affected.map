@@ -3,6 +3,7 @@
 #   FULL    run every test (core files: wins over everything)
 #   NONE    no test (docs, test selection itself)
 #   <ERE>   also the run() tests whose name matches (Python re, on the names as written in run_tests.sh)
+#   +<ERE>  the same for a file of tests/ or gen/, but this line alone does not reach it: without another test it runs FULL
 # A changed file that no line and no automatic rule reaches runs FULL.
 
 # core: every test goes through these
@@ -74,12 +75,16 @@ src/dnsapi.cpp          ^fuzz-regress
 src/cursoricon.cpp      ^fuzz-regress
 src/version.cpp         ^fuzz-regress
 
+# what the self-test of the runner starts or reads: every script of the tests (one that no run line uses still runs FULL)
+gen/corpus.sh           ^parallel test runner\b
+tests/*.sh              +^parallel test runner\b
+tests/win_oracle/run_oracle.py +^parallel test runner\b
+
 # no test sees these
 *.md                    NONE
 docs/*                  NONE
 gen/missing/*           NONE
 gen/wtest/*             NONE
-gen/corpus.sh           NONE
 # the conformance tests have their own selection: make conformance DLL=changed
 gen/conformance/*       NONE
 tests/conformance/*     NONE
@@ -100,7 +105,7 @@ tests/ci_skip.list      NONE
 tests/par_run.py        ^parallel test runner
 packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk|lsteamclient_bundled|self_contained)
 # ICU and libxml2 loading (Titania's own copy first): their users and the deps/ check
-src/hostlibs.cpp        ^(self_contained|icu|nls|codepage|msxml|webservices|kernelbase_nls_549|kernel32_nls_cal_551|wave_833)\b
+src/hostlibs.cpp        ^(self_contained|icu|conf_nls_comctl_gl_1437|wave_1085_wine_conf_nls_locale|codepage|msxml|webservices|kernelbase_nls_549|kernel32_nls_cal_551|wave_833)\b
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests
 src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat|steamclient|lsteamclient_bundled)|DXVK|PROTON_NO_D3D11
 
@@ -152,7 +157,7 @@ src/mfdxgi.cpp          ^mf(engine|plat|session)
 src/mfformat.cpp        ^mf
 src/mf_ext*             ^(mfplat|mfsession|export_parity)\b
 src/mfplay.cpp          ^(mfengine|export_parity)\b
-src/rtworkq.*           ^(rtworkq|mf|evr|dshow|dxva|export_parity)
+src/rtworkq.*           ^(rtworkq|mf|p2_mf_evr_edge_1440|dshow|dxva|export_parity)
 src/ffmpeg_libs.h       ^(mf|ffmpeg libraries|xaudio2|mci)
 packaging/ffmpeg.sh     ^(ffmpeg libraries|mfplat source reader|xaudio2 xWMA|mfsession playback|install|steam tool)
 tests/ffmpeg_libs.sh    ^ffmpeg libraries
@@ -196,14 +201,14 @@ tests/fake_logind.py    ^wtsapi
 src/oleaut32*.cpp        ^(oleaut32|typelib|comlocal|marshal|comrt|builtinprog)
 src/portal.cpp          ^(filedlg|shelldefaults)
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services|tasksched)
-src/proclist.cpp        ^(procscope_581|wtsapi|wmi|toolhelp|psapi|pdh|iphlpapi|rstrtmgr|debugapi|console|msi|steam|user32_hooks)
+src/proclist.cpp        ^(procscope_581|wtsapi|wmi|test_live_lists_1440|wave_1414_conf_nt_psapi|wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh|IP helper|wave_984|debugapi|console|msi|steam|user32_hooks)
 src/xwindow.cpp         ^procscope_581 prefix
 src/taskschd*           ^(tasksched|services)
 src/services.cpp        ^(services|tasksched)
-src/share.cpp           ^(files|ntdll|shared|process|dllpath)
+src/share.cpp           ^(files|ntdll|shared|process|TITANIA_DLLOVERRIDES|LoadLibrary\w*)
 src/steam.cpp           ^(steam|anticheat)
 src/uring.cpp           ^(iocp|files|pipe|ntdll)
-src/nt_io.*             ^(afd|iocp|files|pipe|ntdll|sockext)
+src/nt_io.*             ^(.Device.Afd|iocp|files|pipe|ntdll|Winsock follow-ups)
 src/wgi.cpp             ^(gameinput|xinput|dinput|hid)
 src/wgi_ff.cpp          ^gameinput \(
 src/amd_*               ^amdlibs
@@ -224,7 +229,7 @@ src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popu
 src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
 src/d3drm.cpp           ^d3drm|^export_parity
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
-src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
+src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|IP helper|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)
 src/propsys.cpp         ^(propsys|mfplat)
 src/licensing.cpp       ^(licensing|export_parity)\b
@@ -260,7 +265,7 @@ src/coremessaging.cpp   ^(propsys|eat_sparse_p3_470|comrt|export_parity|builtin)
 src/uiautomation.cpp    ^(eat_sparse_p2_469|propsys|user32 resources|comrt|export_parity|builtin)\b
 src/ninput.cpp          ^(propsys|export_parity|builtin)\b
 src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builtin)\b
-src/wldap32.cpp         ^(wldap32|dllpath|export_parity|builtin)\b
+src/wldap32.cpp         ^(wldap32|TITANIA_DLLOVERRIDES|LoadLibrary\w*|export_parity|builtin)\b
 src/netapi32.cpp        ^(netapi32|p2_sec_439|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
 src/netapi32_ext.cpp    ^(netapi32|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
 src/netapi32_internal.h ^(netapi32|eat_sparse_p3_470|netapi_final_sparse_eat_479|export_parity|rtl|builtinprog)\b
@@ -319,8 +324,8 @@ src/credui.cpp          ^(p2_sec_439|credman|export_parity|builtin)\b
 src/cryptui.cpp         ^(p2_sec_439|crypt32|export_parity|builtin)\b
 src/p2_security_ext.cpp ^(p2_sec_439|wine_impl_sec_bt_snmp_474|security|export_parity|builtin)\b
 tests/p2_sec_439.c      ^p2_sec_439\b
-src/user32_ui_ext.cpp   ^(p3_ui_core_446|user32ext|export_parity|builtin)\b
-src/gdi_ext.cpp         ^(p3_ui_core_446|gdi|export_parity|builtin)\b
+src/user32_ui_ext.cpp   ^(p3_ui_core_446|user32 resources|export_parity|builtin)\b
+src/gdi_ext.cpp         ^(p3_ui_core_446|gdi32|export_parity|builtin)\b
 src/uxtheme_ext.cpp     ^(p3_ui_core_446|comctl32|export_parity|builtin)\b
 src/dwmapi_ext.cpp      ^(eat_sparse_p2_469|p3_ui_core_446|dwm|export_parity|builtin)\b
 tests/p3_ui_core_446.c  ^p3_ui_core_446\b
@@ -358,7 +363,7 @@ src/print_internal.h    ^(p3_ui_print_449|printing|export_parity|builtin)\b
 src/winspool_ext.cpp    ^(p3_ui_print_449|printing|export_parity|builtin)\b
 src/prntvpt.cpp         ^(p3_ui_print_449|printing|export_parity|builtin)\b
 src/t2embed.cpp         ^(p3_ui_print_449|eat_sparse_p3_470|gdifont|export_parity|builtin)\b
-src/wing32.cpp          ^(p3_ui_print_449|gdi|export_parity|builtin)\b
+src/wing32.cpp          ^(p3_ui_print_449|gdi32|export_parity|builtin)\b
 src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin)\b
 src/ui_satellites.cpp   ^(eat_sparse_p2_469|p3_ui_print_449|export_parity|builtin)\b
 tests/p3_ui_print_449.c ^p3_ui_print_449\b
@@ -385,7 +390,7 @@ tests/p3_crt_456.c      ^p3_crt_456\b
 src/avifil32.cpp        ^(sibling_com_ipa_457|export_parity)\b
 src/usrmarshal.cpp      ^(ole_wave1_573|sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
 tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b
-src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin|wave_825)\b
+src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi32|user32 resources|builtin|wave_825)\b
 src/win32u_table.inc    ^(p4_win32u_458|syscall|instrcb|export_parity|wave_825)\b
 tests/p4_win32u_458.c   ^p4_win32u_458\b
 src/winsqlite3.cpp      ^(p4_db_459|export_parity|builtin)\b
@@ -412,8 +417,8 @@ tests/eat_sparse_p0_467.c ^eat_sparse_p0_467\b
 src/cfgmgr32_ext.cpp    ^(eat_sparse_p0_467|setupapi|export_parity|builtin)\b
 src/tdh.cpp             ^(eat_sparse_p0_467|etw|export_parity|builtin)\b
 src/wevtapi.cpp         ^(eat_sparse_p0_467|eventlog|export_parity|builtin)\b
-src/wintrust_cat.cpp    ^(eat_sparse_p0_467|wintrust_cryptnet|authenticode|export_parity|builtin)\b
-src/crypt_sip.cpp       ^(eat_sparse_p0_467|wintrust_cryptnet|authenticode|export_parity|builtin)\b
+src/wintrust_cat.cpp    ^(eat_sparse_p0_467|wintrust_cryptnet|Authenticode|export_parity|builtin)\b
+src/crypt_sip.cpp       ^(eat_sparse_p0_467|wintrust_cryptnet|Authenticode|export_parity|builtin)\b
 src/licensing.cpp       ^(eat_sparse_p0_467|licensing|export_parity|builtin)\b
 src/dbgeng.cpp          ^(eat_sparse_p0_467|ntdll_ext_433|export_parity|builtin)\b
 src/mpr.cpp             ^(eat_sparse_p0_467|p2_sec_439|export_parity|builtin)\b
@@ -421,7 +426,7 @@ src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b
 tests/eat_sparse_p1_468.c ^eat_sparse_p1_468\b
 tests/eat_sparse_p2_469.c ^eat_sparse_p2_469\b
 tests/eat_sparse_p4_471.c ^eat_sparse_p4_471\b
-src/eat_grouped_sat.cpp ^(eat_sparse_grouped_472|security|schannel|p3_sec_442|p3_kernel_453|export_parity|builtin)\b
+src/eat_grouped_sat.cpp ^(eat_sparse_grouped_472|security|Schannel|p3_sec_442|p3_kernel_453|export_parity|builtin)\b
 tests/eat_sparse_grouped_472.c ^eat_sparse_grouped_472\b
 src/rasapi32.cpp        ^(rasapi32|p4_win32u_458|eat_sparse_p3_470|export_parity)\b
 src/rasapi32_pbk.cpp    ^(rasapi32|hardening_safe_cstrnlen_481)\b
@@ -443,7 +448,7 @@ src/setupapi_inf.cpp    ^(setupapi_and_stubs_477|setupapi|p2_inst_440|export_par
 src/devenum.cpp         ^(setupapi_and_stubs_477|setupapi|hid|display|xusb)\b
 src/cfgmgr32_ext.cpp    ^(setupapi_and_stubs_477|eat_sparse_p0_467|setupapi|export_parity|builtin)\b
 src/msacm.cpp           ^(setupapi_and_stubs_477|msacm|audio)\b
-src/mscoree.cpp         ^(setupapi_and_stubs_477|redist_clr|redist dotnet)\b
+src/mscoree.cpp         ^(setupapi_and_stubs_477|redist dotnet48)\b
 tests/hardening_safe_cstrnlen_481.c ^hardening_safe_cstrnlen_481\b
 src/dmusic.cpp          ^(p1_2_audio_dmusic_480|dsound|comrt|export_parity|builtin)\b
 tests/p1_2_audio_dmusic_480.c ^p1_2_audio_dmusic_480\b
@@ -460,7 +465,7 @@ src/p2_web_ifaces.cpp   ^(p2_2_web_ifaces_495|p2_2_web_mshtml_487|p2_2_web_xml_s
 src/p2_web_ifaces.h     ^(p2_2_web_ifaces_495|p2_2_web_mshtml_487|p2_2_web_xml_script_486|msxml|urlmon|export_parity|builtin)\b
 tests/p2_2_web_ifaces_495.c ^p2_2_web_ifaces_495\b
 tests/p1_game_core_stub_burn_491.c ^p1_game_core_stub_burn_491\b
-src/p123_com_classes.cpp ^(p123_com_classes_489|comrt|winhttp|ddraw|msxml|msi|activeds|export_parity|builtin)\b
+src/p123_com_classes.cpp ^(p123_com_classes_489|comrt|WinHTTP|ddraw|msxml|msi|activeds|export_parity|builtin)\b
 tests/p123_com_classes_489.c ^p123_com_classes_489\b
 src/p4_com_classes.cpp  ^(p4_com_classes_490|comrt|export_parity|builtin)\b
 tests/p4_com_classes_490.c ^p4_com_classes_490\b
@@ -508,7 +513,7 @@ tests/user32_hooks.c ^user32_hooks\b
 tests/wndproc_image_575.c ^wndproc_image_575\b
 tests/ac_probes_527.c ^ac_probes_527\b
 tests/manual_map_builtin_525.c ^manual_map_builtin_525\b
-src/ntdll_ldr.cpp       ^(ntdll_wave2_529|ntdll|rtl|dllpath|sxs|export_parity|builtin)\b
+src/ntdll_ldr.cpp       ^(ntdll_wave2_529|ntdll|rtl|TITANIA_DLLOVERRIDES|LoadLibrary\w*|sxs|export_parity|builtin)\b
 src/ntdll_trace_ext.cpp ^(ntdll_wave2_529|ntdll|rtl|debugapi|ntdll_ext_433|p3_ntdll_452|export_parity|builtin)\b
 src/ntdll_proc_rtl.cpp  ^(ntdll_wave2_529|ntdll|rtl|process|threads|heapexec|p3_ntdll_452|export_parity|builtin)\b
 tests/ntdll_wave2_529.c ^ntdll_wave2_529\b
@@ -563,24 +568,24 @@ tests/kernel32_nls_cal_551.c ^kernel32_nls_cal_551\b
 src/combase_proxy_ext.cpp ^(combase_proxy_554|comrt|marshal|comlocal|rpcndr|p1_stub_zero_ndrmarshal_493|p3_com_oleaut_451|p3_com_450|export_parity|builtin)\b
 tests/combase_proxy_554.c ^combase_proxy_554\b
 tests/codepage_siblings_553.c ^codepage_siblings_553\b
-src/gdi_opm_icm_dpi.cpp ^(gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|display|dpi|dpi_pm|dpi_sys|export_parity|builtin)\b
+src/gdi_opm_icm_dpi.cpp ^(gdi_opm_icm_555|gdi32|gdifont|gdiwl|display|dpi|dpi manifest|export_parity|builtin)\b
 tests/gdi_opm_icm_555.c ^gdi_opm_icm_555\b
-src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|user32ext|user32sizes|user32_docgaps|user32_hooks|winhier|dwm|dcomp|p2_ui_435|p3_ui_core_446|p4_win32u_458|export_parity|builtin)\b
+src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|user32 resources|user32 struct sizes|user32_docgaps|user32_hooks|winhier|dwm|dcomp|p2_ui_435|p3_ui_core_446|p4_win32u_458|export_parity|builtin)\b
 tests/user32_dwm_band_556.c ^user32_dwm_band_556\b
 src/combase_winrt_co_ext.cpp ^(combase_winrt_co_557|combase_proxy_554|comrt|marshal|comlocal|rpcndr|winrt_classes_closure_488|p3_com_450|export_parity|builtin)\b
 tests/combase_winrt_co_557.c ^combase_winrt_co_557\b
-src/gdi_font_emf_ext.cpp ^(gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|printing|export_parity|builtin)\b
+src/gdi_font_emf_ext.cpp ^(gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdifont|gdiwl|printing|export_parity|builtin)\b
 tests/gdi_font_emf_558.c ^gdi_font_emf_558\b
-src/user32_rim_inject_ext.cpp ^(user32_rim_inject_559|user32_dwm_band_556|rawinput|keyboard|user32ext|cursoricon|export_parity|builtin)\b
+src/user32_rim_inject_ext.cpp ^(user32_rim_inject_559|user32_dwm_band_556|rawinput|keyboard|user32 resources|cursoricon|export_parity|builtin)\b
 tests/game_p0_563.c ^game_p0_563\b
 tests/user32_rim_inject_559.c ^user32_rim_inject_559\b
-src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|ddraw|printing|export_parity|builtin)\b
+src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdifont|gdiwl|ddraw|printing|export_parity|builtin)\b
 tests/gdi_ddi_local_561.c ^gdi_ddi_local_561\b
 src/combase_internal_ext.cpp ^(combase_internal_560|combase_winrt_co_557|combase_proxy_554|comrt|marshal|comlocal|rpcndr|winrt_classes_closure_488|p3_com_450|export_parity|builtin)\b
 tests/combase_internal_560.c ^combase_internal_560\b
-src/user32_mag_desk_ime_ext.cpp ^(user32_mag_desk_ime_562|user32_rim_inject_559|user32_dwm_band_556|ime|user32ext|winhier|export_parity|builtin)\b
+src/user32_mag_desk_ime_ext.cpp ^(user32_mag_desk_ime_562|user32_rim_inject_559|user32_dwm_band_556|ime|user32 resources|winhier|export_parity|builtin)\b
 tests/user32_mag_desk_ime_562.c ^user32_mag_desk_ime_562\b
-src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|user32_rim_inject_559|user32_dwm_band_556|user32ext|winhier|export_parity|builtin)\b
+src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|user32_rim_inject_559|user32_dwm_band_556|user32 resources|winhier|export_parity|builtin)\b
 tests/user32_shell_legacy_564.c ^user32_shell_legacy_564\b
 src/ole32_ole1.cpp ^(ole_wave1_573|p3_com_450|storage|comrt|export_parity|builtin)\b
 tests/ole_wave1_573.c ^ole_wave1_573\b
@@ -660,14 +665,14 @@ src/ws2_32*               ^wave_841\b
 src/iphlpapi*             ^wave_841\b
 # Wave 842 (MSI Wine conformance pass): DB/SQL, format, SourceList, package/costing/actions, product queries
 tests/wave_842.c          ^wave_842\b
-src/msi.h                 ^(msi|msi_patch|wave_842)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_842)\b
-src/msi_db.cpp            ^(msi|msi_patch|wave_842)\b
-src/msi_ext.cpp           ^(msi|msi_patch|wave_842)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_842)\b
-src/msi_patch.cpp         ^(msi|msi_patch|wave_842)\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_842)\b
-src/msi_remote.cpp        ^(msi|msi_patch|wave_842)\b
+src/msi.h                 ^(msi|msi patches|wave_842)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_842)\b
+src/msi_db.cpp            ^(msi|msi patches|wave_842)\b
+src/msi_ext.cpp           ^(msi|msi patches|wave_842)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_842)\b
+src/msi_patch.cpp         ^(msi|msi patches|wave_842)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_842)\b
+src/msi_remote.cpp        ^(msi|msi patches|wave_842)\b
 # Wave 846 (Concurrency Hardening Domain B): Schannel, Vulkan rswap, WinHTTP, WinINet, HTTP backpressure, MF attributes/topology
 tests/wave_846.c          ^wave_846\b
 src/schannel.cpp          ^wave_846\b
@@ -709,11 +714,11 @@ src/crypt_msg.cpp         ^wave_852\b
 tests/wave_854.c          ^wave_854\b
 src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|wave_854)\b
 src/d2d1_target.cpp       ^(d2d1|wave_854)\b
-src/gdi_blit.cpp          ^(gdi|wave_854)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_854)\b
+src/gdi_blit.cpp          ^(gdi32|wave_854)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_854)\b
 src/shell_fileop.cpp      ^(dialog|shfileop|wave_854)\b
 src/dialog.cpp            ^(dialog|wave_854)\b
-src/user32_ext.cpp        ^(user32ext|wave_854)\b
+src/user32_ext.cpp        ^(user32 resources|wave_854)\b
 src/scrollbar.cpp         ^(nonclient|wave_854)\b
 src/user32_rawinput.cpp   ^(rawinput|wave_854)\b
 src/wic_codecs.cpp        ^(wic|wave_854)\b
@@ -771,9 +776,9 @@ src/esent.cpp             ^(p4_db_459|wave_855)\b
 src/httpapi.cpp           ^(httpapi|wave_855)\b
 src/p2_web_script_classes.cpp ^(msxml|p2_2_web_ifaces_495|wave_855)\b
 src/xmllite.cpp           ^(msxml|wave_855)\b
-src/wininet.cpp           ^(wininet|wave_855)\b
+src/wininet.cpp           ^(WinINet|wave_855)\b
 src/urlmon.cpp            ^(urlmon|wave_855)\b
-src/jsproxy.cpp           ^(wininet|wave_855)\b
+src/jsproxy.cpp           ^(WinINet|wave_855)\b
 src/msacm.cpp             ^(msacm|wave_855)\b
 src/d2d1_effect.cpp       ^(d2d1_effect|wave_855)\b
 src/d3d10.cpp             ^(d3d10|wave_855)\b
@@ -870,31 +875,31 @@ tests/wave_862.c          ^wave_862\b
 src/tapi32.cpp            ^(wine_impl_cng_dbg_tapi_473|wave_862)\b
 src/winscard.cpp          ^(msctf_scard|wave_854|wave_862)\b
 src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_862)\b
-src/gdi.cpp               ^(gdi|wave_862)\b
-src/gdi_dc.cpp            ^(gdi|wave_862)\b
-src/gdi_draw.cpp          ^(gdi|wave_862)\b
-src/gdi_blit.cpp          ^(gdi|wave_854|wave_862)\b
-src/gdi_region.cpp        ^(gdi|wave_862)\b
-src/gdi_misc.cpp          ^(gdi|stub_burn_476|wave_862)\b
-src/gdi_ext.cpp           ^(gdi|gdi_opm_icm_555|stub_burn_476|wave_862)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862)\b
-src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_862)\b
+src/gdi.cpp               ^(gdi32|wave_862)\b
+src/gdi_dc.cpp            ^(gdi32|wave_862)\b
+src/gdi_draw.cpp          ^(gdi32|wave_862)\b
+src/gdi_blit.cpp          ^(gdi32|wave_854|wave_862)\b
+src/gdi_region.cpp        ^(gdi32|wave_862)\b
+src/gdi_misc.cpp          ^(gdi32|stub_burn_476|wave_862)\b
+src/gdi_ext.cpp           ^(gdi32|gdi_opm_icm_555|stub_burn_476|wave_862)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_854|wave_862)\b
+src/metafile.cpp          ^(gdi32|gdi_font_emf_558|wave_862)\b
 src/opengl.cpp            ^(opengl|wave_862)\b
 src/cursoricon.cpp        ^(cursoricon|wave_862)\b
 src/dialog.cpp            ^(dialog|wave_854|wave_862)\b
-src/menu.cpp              ^(user32ext|wave_862)\b
-src/user32_ext.cpp        ^(user32ext|wave_854|wave_862)\b
+src/menu.cpp              ^(user32 resources|wave_862)\b
+src/user32_ext.cpp        ^(user32 resources|wave_854|wave_862)\b
 src/user32_geom.cpp       ^(window|wlhints|wave_862)\b
 src/user32_input.cpp      ^(cursoricon|keyboard|wave_862)\b
 src/user32_events.cpp     ^(window|user32_585|wave_862)\b
 src/user32_msg.cpp        ^(msgqueue|window|wave_862)\b
 src/user32_window.cpp     ^(window|user32_585|user_gdi_610|msgqueue|wave_862)\b
 src/scrollbar.cpp         ^(nonclient|wave_854|wave_862)\b
-src/user32_misc.cpp       ^(user32ext|wave_862)\b
-src/user32_ui_ext.cpp     ^(user32ext|user32_docgaps|wave_862)\b
+src/user32_misc.cpp       ^(user32 resources|wave_862)\b
+src/user32_ui_ext.cpp     ^(user32 resources|user32_docgaps|wave_862)\b
 src/clipboard.cpp         ^(clipboard|wave_862)\b
-src/user32_pointer.cpp    ^(user32ext|wave_862)\b
-src/dde.cpp               ^(user32ext|wave_862)\b
+src/user32_pointer.cpp    ^(user32 resources|wave_862)\b
+src/dde.cpp               ^(user32 resources|wave_862)\b
 # Wave 859 (x86 abi_delta stack-pop fixes + matrix host crashes & hangs)
 tests/wave_859.c          ^wave_859\b
 src/combase_ext.cpp       ^(combase_proxy_554|p3_com_450|wave_859)\b
@@ -903,7 +908,7 @@ src/p2_web_ext.cpp        ^(p2_web_436|wave_859)\b
 src/p3_com_sat.cpp        ^(wave_859)\b
 src/shell32_ui.cpp        ^(shelllink|p1_game_core_stub_burn_491|wave_859)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_859)\b
-src/ws2_32_ws1.cpp        ^(sockmsg|wine_impl_storage_icu_wsock_475|wave_859)\b
+src/ws2_32_ws1.cpp        ^(message sockets|wine_impl_storage_icu_wsock_475|wave_859)\b
 src/shlwapi_misc.cpp      ^(shlwapi|wave_859)\b
 src/shlwapi.cpp           ^(shlwapi|wave_859)\b
 src/threadpool.cpp        ^(threads|wave_859)\b
@@ -926,7 +931,7 @@ src/mfformat.cpp          ^(mfplat|wave_859)\b
 src/mftransform.cpp       ^(mfplat|wave_859)\b
 src/propsheet.cpp         ^(comctl32|wave_859)\b
 src/msi_product.cpp       ^(msi|wave_859)\b
-src/ansi_compat.cpp       ^(ansicompat|wave_859)\b
+src/ansi_compat.cpp       ^(ANSI entry points|wave_859)\b
 src/clipboard.cpp         ^(clipboard|wave_859)\b
 src/winmm_driver.cpp      ^(winmm|wave_859)\b
 src/winmm_wave.cpp        ^(winmm|wave_859)\b
@@ -941,23 +946,23 @@ src/normaliz.cpp          ^(wave_859)\b
 src/ntdll_ldr.cpp         ^(ntdll|wave_859)\b
 src/oleaut32_ext.cpp      ^(oleaut32|wave_859)\b
 src/security_aclapi.cpp   ^(security|wave_859)\b
-src/wininet.cpp           ^(wininet|wave_859)\b
+src/wininet.cpp           ^(WinINet|wave_859)\b
 src/winspool_ext.cpp      ^(printing|wave_859)\b
 src/wlanapi.cpp           ^(wave_859)\b
 
 tests/wave_863.c          ^wave_863\b
-src/wininet.cpp           ^(wininet|wave_863)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_842|wave_863)\b
-src/msi_ext.cpp           ^(msi|msi_patch|wave_842|wave_863)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_842|wave_863)\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_842|wave_863)\b
+src/wininet.cpp           ^(WinINet|wave_863)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_842|wave_863)\b
+src/msi_ext.cpp           ^(msi|msi patches|wave_842|wave_863)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_842|wave_863)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_842|wave_863)\b
 src/setupapi_inf.cpp      ^(setupapi|setupapi_and_stubs_477|wave_863)\b
 src/devenum.cpp           ^(setupapi|setupapi_and_stubs_477|wave_863)\b
 src/wldap32.cpp           ^(wldap32|wave_857|wave_863)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_841|wave_853|wave_863)\b
+src/iphlpapi.cpp          ^(IP helper|wave_841|wave_853|wave_863)\b
 src/uxtheme_ext.cpp       ^(p3_ui_core_446|wave_845|wave_863)\b
-src/shell_ext.cpp         ^(gdi|p3_ui_core_446|wave_845|wave_863)\b
-src/ansi_compat.cpp       ^(ansicompat|wave_863)\b
+src/shell_ext.cpp         ^(gdi32|p3_ui_core_446|wave_845|wave_863)\b
+src/ansi_compat.cpp       ^(ANSI entry points|wave_863)\b
 src/advpack.cpp           ^(p2_inst_440|wave_863)\b
 src/rasapi32.cpp          ^(rasapi32|wave_863)\b
 src/pdh.cpp               ^(dbghelp|wave_863)\b
@@ -984,8 +989,8 @@ src/advapi32_ext.cpp      ^wave_865\b
 tests/wave_859b.c         ^wave_859b\b
 src/apphelp.cpp           ^(licensing|compat|wave_859b)\b
 src/mpr.cpp               ^(netapi32|p2_sec_439|wave_857|wave_859b)\b
-src/kbdlayout.cpp         ^(keyboard|user32ext|wave_859b)\b
-src/ansi_compat.cpp       ^(ansicompat|user32ext|wave_859b)\b
+src/kbdlayout.cpp         ^(keyboard|user32 resources|wave_859b)\b
+src/ansi_compat.cpp       ^(ANSI entry points|user32 resources|wave_859b)\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_859b)\b
 # Wave 867 (Win11 26100 matrix error-code & GLE parity: ws2_32, winhttp, wtsapi32, mscms, powrprof, httpapi, msacm32, dwmapi, rsaenh)
 tests/wave_867.c          ^wave_867\b
@@ -997,10 +1002,10 @@ src/httpapi.cpp           ^(httpapi|wave_855|wave_867)\b
 src/powrprof.cpp          ^(p3_kernel_sat_445|wtsapi|wave_856|wave_867)\b
 src/mscms.cpp             ^(p3_kernel_sat_445|wave_856|wave_867)\b
 src/session.cpp           ^(wtsapi|wave_853|wave_867)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_841|wave_867)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
-src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
-src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_841|wave_867)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
+src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
 tests/wave_870.c          ^wave_870\b
 src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|marshal|p3_com_450|wave_860|wave_864|wave_870)\b
 src/ntdll.cpp             ^(ntdll|kernelext|registry|wave_870|wave_871)\b
@@ -1041,7 +1046,7 @@ src/toolbar.cpp           ^(comctl32|wave_868)\b
 src/urlmon.cpp            ^(urlmon|wave_868)\b
 tests/wave_871.c          ^wave_871\b
 src/user32_geom.cpp       ^(dpi|wave_832|wave_871)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_841|wave_853|wave_863|wave_871)\b
+src/iphlpapi.cpp          ^(IP helper|wave_841|wave_853|wave_863|wave_871)\b
 src/wmi.cpp               ^(wmi|wave_853|wave_871)\b
 src/security_objects.cpp  ^(security|wave_865|wave_871)\b
 src/sync.cpp              ^(sync|security|wave_871)\b
@@ -1060,15 +1065,15 @@ src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|security|p2_sec_439|wine_impl_cng_dbg_
 src/crypto_ncrypt.inc     ^(ncrypt|p2_sec_439|wine_impl_cng_dbg_tapi_473|wave_872)\b
 src/p4_satellites.cpp     ^(p4_other_460|hardening_safe_cstrnlen_481|wave_872)\b
 src/msvfw32.cpp           ^(dshow|dshow_conf_600|wave_872)\b
-src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_859|win26100_errcodes_786|wave_872)\b
+src/dnsapi.cpp            ^(IP helper|nsi_dns|wave_859|win26100_errcodes_786|wave_872)\b
 src/odbc32.cpp            ^(p4_db_459|wave_865|wave_872)\b
 
 # Wave 869 (Matrix Part 6 error-code parity + Oracle p7 IOCP/Job xproc dup + p16 Ldr LSV)
 tests/wave_869.c          ^wave_869\b
-src/ansi_compat.cpp       ^(ansicompat|wave_869)\b
+src/ansi_compat.cpp       ^(ANSI entry points|wave_869)\b
 src/com_runtime.cpp       ^(comrt|oleaut32|wave_869)\b
 src/iocp.cpp              ^(iocp|wave_869)\b
-src/loader_api.cpp        ^(ntdll|unload|dllpath|wave_850|wave_869)\b
+src/loader_api.cpp        ^(ntdll|unload|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_850|wave_869)\b
 src/misc.cpp              ^(p3_shell32_444|shelldefaults|wave_869)\b
 src/ndr_ext.cpp           ^(rpcrt4|rpcndr|wave_853|wave_869)\b
 src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_869)\b
@@ -1091,7 +1096,7 @@ src/winspool_ext.cpp      ^(printing|p3_ui_print_449|wave_869)\b
 # Wave 873 (Win11 26100 matrix error-code, GLE & crash parity: propsys, schannel, windowscodecs, atl, imagehlp, uiautomationcore, bluetoothapis, psapi, wevtapi, userenv + wmi ETW)
 tests/wave_873.c          ^wave_873\b
 src/propsys.cpp           ^(propsys|runtime_av_605|wave_873)\b
-src/schannel.cpp          ^(schannel|security|wave_813|wave_873)\b
+src/schannel.cpp          ^(Schannel|security|wave_813|wave_873)\b
 src/wic.cpp               ^(wic|wic_conf_603|p2_ui_435|wave_873)\b
 src/atl.cpp               ^(p3_kernel_sat_445|stub_burn_476|sys_net_misc_617|wave_873)\b
 src/imagehlp.cpp          ^(security|wave_873)\b
@@ -1103,7 +1108,7 @@ src/etw_int.h             ^(etw|wmi|advapi32_etw_elf_537|wave_873)\b
 src/ntdll_trace_ext.cpp   ^(ntdll|wmi|etw|wave_873)\b
 src/kernel32_ext.cpp      ^(kernelext|p3_kernel_sat_445|xproc_vm_mapped_name_511|wave_873)\b
 src/ntdll_vm.cpp          ^(vm|addrspace|kernelext|wave_873)\b
-src/ntdll.cpp             ^(ntdll|user32ext|wave_873)\b
+src/ntdll.cpp             ^(ntdll|user32 resources|wave_873)\b
 # Wave 874 (Win11 26100 matrix parity part 9: combase, bcrypt, wsock32, ws2_32_ws1, mspatcha, snmpapi, gdiplus, mf, version, lz32)
 tests/wave_874.c          ^wave_874\b
 src/combase_ext.cpp       ^(comrt|com_conformance_586|p3_com_450|wave_874)\b
@@ -1112,8 +1117,8 @@ src/usrmarshal.cpp        ^(marshal|com_conformance_586|p1_stub_zero_ndrmarshal_
 src/crypto_cng.inc        ^(bcrypt|security|wave_874)\b
 src/crypto_cng_props.inc  ^(bcrypt|security|wave_874)\b
 src/crypto_cng_asym.inc   ^(bcrypt|security|wave_874)\b
-src/ws2_32_ws1.cpp        ^(sockets|sockext|sockmsg|sockrobust|wine_impl_storage_icu_wsock_475|wave_874)\b
-src/ws2_32_ext.cpp        ^(sockets|sockext|sockasync|sockrobust|wave_874)\b
+src/ws2_32_ws1.cpp        ^(sockets|Winsock follow-ups|message sockets|Winsock robustness|wine_impl_storage_icu_wsock_475|wave_874)\b
+src/ws2_32_ext.cpp        ^(sockets|Winsock follow-ups|async sockets|Winsock robustness|wave_874)\b
 src/p2_inst_ext.cpp       ^(p2_diag_441|wave_874)\b
 src/snmp_net_ext.cpp      ^(wine_impl_sec_bt_snmp_474|wave_874)\b
 src/gdiplus.h             ^(gdiplus|gdiplusext|wave_874)\b
@@ -1152,11 +1157,11 @@ src/wer.cpp               ^(dbghelp|eat_sparse_p1_468|wave_876)\b
 src/shcore_ext.cpp        ^(p3_shell_443|wave_876|wave_880a)\b
 # Wave 879 (Hot-path perf: UDP bound_fd cache, io_uring single-lock CQE reap, lock-free track_motion)
 tests/wave_879.c          ^wave_879\b
-src/ws2_32_internal.h     ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_867|wave_879)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_867|wave_879)\b
-src/ws2_32_sock.cpp       ^(sockets|sockasync|sockext|sockmsg|sockrobust|wave_867|wave_879)\b
-src/ws2_32_ext.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|wave_867|wave_879)\b
-src/ws2_32_afd.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_879)\b
+src/ws2_32_internal.h     ^(sockets|async sockets|Winsock follow-ups|message sockets|Winsock robustness|.Device.Afd|wave_867|wave_879)\b
+src/ws2_32.cpp            ^(sockets|async sockets|Winsock follow-ups|message sockets|Winsock robustness|.Device.Afd|wave_867|wave_879)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|Winsock follow-ups|message sockets|Winsock robustness|wave_867|wave_879)\b
+src/ws2_32_ext.cpp        ^(sockets|async sockets|Winsock follow-ups|message sockets|Winsock robustness|wave_867|wave_879)\b
+src/ws2_32_afd.cpp        ^(sockets|async sockets|Winsock follow-ups|message sockets|Winsock robustness|.Device.Afd|wave_879)\b
 src/uring.cpp             ^(iocp|files|pipe|wave_879)\b
 src/user32_rawinput.cpp   ^(rawinput|window|winhier|wave_879)\b
 # Wave 877 (whole-codebase systemic safety siblings + gdiplus order proton fix)
@@ -1174,11 +1179,11 @@ src/services.cpp          ^(services|wave_877)\b
 src/advapi32_ext.cpp      ^(security|wave_865|wave_877)\b
 src/crypt_asn1.cpp        ^(crypt32|security|wave_868|wave_877)\b
 src/crypto.cpp            ^(bcrypt|crypt32|security|wave_874|wave_877)\b
-src/schannel.cpp          ^(schannel|wave_873|wave_877)\b
+src/schannel.cpp          ^(Schannel|wave_873|wave_877)\b
 src/dssenh.cpp            ^(dssenh|crypt32|security|wave_877)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_868|wave_877)\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_877)\b
-src/gdi_ext.cpp           ^(gdi|printing|wave_877)\b
+src/gdi_ext.cpp           ^(gdi32|printing|wave_877)\b
 src/ui_satellites.cpp     ^(user32_mag_desk_ime_562|wave_877)\b
 src/rpcrt4_ext.cpp        ^(rpcrt4|wave_869|wave_877)\b
 src/netapi32.cpp          ^(netapi32|wave_865|wave_877)\b
@@ -1186,7 +1191,7 @@ src/netapi32_ext.cpp      ^(netapi32|wave_865|wave_877)\b
 src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_874|wave_877)\b
 src/mf_ext_asf.cpp        ^(mfplat|mfsession|wave_877)\b
 src/mfsource.cpp          ^(mfplat|mfsession|wave_877)\b
-src/loader.cpp            ^(gdiplus order|unload|dllpath|wave_877)\b
+src/loader.cpp            ^(gdiplus order|unload|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_877)\b
 
 tests/wave_875.c          ^wave_875\b
 src/ole32_ext.cpp         ^wave_875\b
@@ -1212,7 +1217,7 @@ src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b)\b
 
 # Wave 881 (Schannel lock-free atomic slot table + Class B Tier 2 + 3 test alignments)
 tests/wave_881.c          ^wave_881\b
-src/schannel.cpp          ^(schannel|winhttp|wininet|wave_873|wave_877|wave_881)\b
+src/schannel.cpp          ^(Schannel|WinHTTP|WinINet|wave_873|wave_877|wave_881)\b
 src/msxml.cpp             ^(msxml|wave_881)\b
 src/dbghelp.cpp           ^(dbghelp|wave_881)\b
 src/esent.cpp             ^(wave_881)\b
@@ -1225,7 +1230,7 @@ src/mscms.cpp             ^(wave_881)\b
 tests/wave_883.c          ^wave_883\b
 src/user32_msg.cpp        ^(user32|msgqueue|rawinput|wave_883)\b
 src/user32_events.cpp     ^(user32|rawinput|keyboard|wave_883)\b
-src/gdi_blit.cpp          ^(gdi|wave_883)\b
+src/gdi_blit.cpp          ^(gdi32|wave_883)\b
 src/winmm_timer.cpp       ^(winmm|wave_883)\b
 src/wayland.cpp           ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
 src/wayland_surface.cpp   ^(gdiwl|wlhints|vkwsi|wave_883)\b
@@ -1240,15 +1245,15 @@ src/file.cpp              ^(files|wave_882)\b
 src/pipe.cpp              ^(pipe|wave_882)\b
 src/uring.cpp             ^(files|wave_879|wave_882)\b
 src/spawn.cpp             ^(process|wave_882)\b
-src/loader.cpp            ^(unload|dllpath|wave_882)\b
+src/loader.cpp            ^(unload|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_882)\b
 
 tests/wave_884.c          ^wave_884\b
 src/rpcrt4_ext.cpp        ^(rpcrt4|wave_869|wave_877|wave_884)\b
 src/crypto_capi_rsa.inc   ^(crypt32|bcrypt|security|wave_884)\b
-src/http.cpp              ^(wininet|winhttp|wave_884)\b
-src/wininet.cpp           ^(wininet|winhttp|wave_884)\b
+src/http.cpp              ^(WinINet|WinHTTP|wave_884)\b
+src/wininet.cpp           ^(WinINet|WinHTTP|wave_884)\b
 src/msi_db.cpp            ^(msi|wave_884)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_884)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_884)\b
 src/crypt_keys.cpp        ^(crypt32|wave_884|wave_886b)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|wave_884)\b
 src/crypt_msg.cpp         ^(crypt32|wintrust_cryptnet|wave_884)\b
@@ -1294,17 +1299,17 @@ src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892)\b
 src/syslink.cpp           ^(comctl32|comctl32_conf_602|wave_892)\b
 
 tests/wave_891.c          ^wave_891\b
-src/gdi.cpp               ^(gdi|oleaut32|wave_862|wave_887|wave_891)\b
-src/gdi_dc.cpp            ^(gdi|wave_862|wave_891)\b
-src/gdi_draw.cpp          ^(gdi|wave_862|wave_891)\b
-src/gdi_blit.cpp          ^(gdi|wave_854|wave_862|wave_883|wave_891)\b
-src/gdi_region.cpp        ^(gdi|window|repaint|wave_862|wave_891|wave_890)\b
-src/gdi_misc.cpp          ^(gdi|stub_burn_476|wave_862|wave_891)\b
-src/gdi_ext.cpp           ^(gdi|gdi_opm_icm_555|stub_burn_476|wave_862|wave_891)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862|wave_891|wave_890)\b
-src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_862|wave_891)\b
+src/gdi.cpp               ^(gdi32|oleaut32|wave_862|wave_887|wave_891)\b
+src/gdi_dc.cpp            ^(gdi32|wave_862|wave_891)\b
+src/gdi_draw.cpp          ^(gdi32|wave_862|wave_891)\b
+src/gdi_blit.cpp          ^(gdi32|wave_854|wave_862|wave_883|wave_891)\b
+src/gdi_region.cpp        ^(gdi32|window|repaint|wave_862|wave_891|wave_890)\b
+src/gdi_misc.cpp          ^(gdi32|stub_burn_476|wave_862|wave_891)\b
+src/gdi_ext.cpp           ^(gdi32|gdi_opm_icm_555|stub_burn_476|wave_862|wave_891)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_854|wave_862|wave_891|wave_890)\b
+src/metafile.cpp          ^(gdi32|gdi_font_emf_558|wave_862|wave_891)\b
 
-src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
+src/gdi.cpp               ^(gdi32|oleaut32|wave_887)\b
 
 tests/wave_893.c          ^wave_893\b
 src/registry.cpp          ^(registry|wave_893)\b
@@ -1363,14 +1368,14 @@ src/registry.cpp          ^(registry|msi|wave_897)\b
 src/hbroker.cpp           ^(process|xproc_vm_mapped_name_511|wave_897)\b
 
 src/kernelbase_p3_ext.cpp ^(kernelbase_nls_549|oleaut32|wave_887|wave_889)\b
-src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
+src/gdi.cpp               ^(gdi32|oleaut32|wave_887)\b
 
 tests/wave_889.c          ^wave_889\b
 src/kernel32_vm.cpp       ^(vm|wave_880a|wave_880b|wave_889)\b
 src/rtl.cpp               ^(rtl|sibling_sweep_455|wave_889)\b
 src/ole32_ext.cpp         ^(p3_com_450|wave_875|wave_889)\b
 src/codepage.cpp          ^(codepage|rtl|wave_875|wave_889)\b
-src/wininet.cpp           ^(wininet|wave_884|wave_889)\b
+src/wininet.cpp           ^(WinINet|wave_884|wave_889)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_889)\b
 
 tests/wave_901.c          ^wave_901\b
@@ -1384,19 +1389,19 @@ src/shlwapi_stream.cpp    ^(shlwapi|wave_901)\b
 src/shlwapi_url.cpp       ^(shlwapi|wave_868|wave_901)\b
 
 tests/wave_896.c          ^wave_896\b
-src/menu.cpp              ^(user32ext|nonclient|xwindow|wave_896)\b
-src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896)\b
-src/scrollbar.cpp         ^(user32ext|nonclient|xwindow|wave_896)\b
+src/menu.cpp              ^(user32 resources|nonclient|xwindow|wave_896)\b
+src/controls.cpp          ^(user32 resources|dialog|combobox|xwindow|wave_896)\b
+src/scrollbar.cpp         ^(user32 resources|nonclient|xwindow|wave_896)\b
 src/imm.cpp               ^(ime|xwindow|wave_896)\b
 src/dwmapi_ext.cpp        ^(dwm|wave_867|wave_896)\b
-src/uxtheme_ext.cpp       ^(user32ext|wave_863|wave_896)\b
+src/uxtheme_ext.cpp       ^(user32 resources|wave_863|wave_896)\b
 
 tests/wave_898.c          ^wave_898\b
 src/user32_misc.cpp       ^(window|xwindow|wave_898)\b
 src/user32_events.cpp     ^(window|wave_898)\b
 src/user32_geom.cpp       ^(window|xwindow|wave_898)\b
 src/user32.cpp            ^(window|xwindow|wave_898)\b
-src/user32_ext.cpp        ^(user32ext|xwindow|wave_898)\b
+src/user32_ext.cpp        ^(user32 resources|xwindow|wave_898)\b
 src/user32_ui_ext.cpp     ^(p3_ui_core_446|xwindow|wave_898)\b
 src/user32_display.cpp    ^(dpi|display|wave_898)\b
 src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|wave_898)\b
@@ -1404,7 +1409,7 @@ src/user32_pointer.cpp    ^(user32_rim_inject_559|wave_898)\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_898)\b
 src/misc.cpp              ^(dwm|wave_898)\b
 src/shell_ext.cpp         ^(p3_shell_443|wave_898)\b
-src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898)\b
+src/gdi.cpp               ^(gdi32|cursoricon|wave_891|wave_898)\b
 
 tests/wave_900.c          ^wave_900\b
 src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
@@ -1453,9 +1458,9 @@ src/seh.cpp               ^(seh|wave_905)\b
 src/seh_asm.S             ^(seh|wave_905)\b
 tests/wave_907.c          ^wave_907\b
 src/urlmon.cpp            ^(urlmon|wave_863|wave_907)\b
-src/wininet.cpp           ^(wininet|wave_884|wave_889|wave_907)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_907)\b
-src/http.cpp              ^(wininet|winhttp|winhttpws|urlmon|wave_907)\b
+src/wininet.cpp           ^(WinINet|wave_884|wave_889|wave_907)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_907)\b
+src/http.cpp              ^(WinINet|WinHTTP|WinHTTP WebSockets|urlmon|wave_907)\b
 tests/wave_906.c          ^wave_906\b
 src/sync.cpp              ^(sync|fiber|threads|wave_906|wave_913)\b
 src/formatmsg.cpp         ^(formatmsg|wave_906)\b
@@ -1527,14 +1532,14 @@ src/ntdll.cpp             ^(ntdll|pipe|files|process|wave_911)\b
 src/pipe.cpp              ^(pipe|ntdll|files|wave_911)\b
 src/file.cpp              ^(files|pipe|process|wave_906|wave_911)\b
 src/file_path.cpp         ^(files|pipe|wave_906|wave_911)\b
-src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898|wave_911)\b
+src/gdi.cpp               ^(gdi32|cursoricon|wave_891|wave_898|wave_911)\b
 
 tests/wave_914.c          ^wave_914\b
 src/ws2_32*               ^wave_914\b
 src/iphlpapi.cpp          ^wave_914\b
 src/dnsapi.cpp            ^wave_914\b
 tests/wave_921.c          ^wave_921\b
-src/d3dcompiler*          ^(d3dcompiler|d3dcompiler_dxbc|wave_921)\b
+src/d3dcompiler*          ^(d3dcompiler|d3dcompiler DXBC|wave_921)\b
 src/webservices*          ^(webservices|wave_921)\b
 tests/wave_902.c          ^wave_902\b
 src/winmm_mci.cpp         ^(mci|winmm|wave_868|wave_902)\b
@@ -1547,17 +1552,17 @@ src/rpcproxy.cpp          ^(rpcndr|rpcrt4|wave_915)\b
 src/rpc_rt.cpp            ^(rpcndr|rpcrt4|wave_915)\b
 src/rpcrt4_ext.cpp        ^(rpcndr|rpcrt4|wave_915)\b
 src/orpc_types.cpp        ^(rpcndr|rpcrt4|marshal|comrt|wave_915)\b
-src/schannel.cpp          ^(schannel|p2_sec_439|wave_915)\b
+src/schannel.cpp          ^(Schannel|p2_sec_439|wave_915)\b
 src/session.cpp           ^(security|wtsapi|wave_915)\b
 # Wave 919: comdlg32 + msi Win11 26100 conformance & Matrix OK->EXC zero-kill
 tests/wave_919.c          ^wave_919\b
 src/comdlg.cpp            ^(filedlg|wave_919)\b
-src/msi.h                 ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
-src/msi_api.cpp           ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
-src/msi_db.cpp            ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
-src/msi_package.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
-src/msi_product.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
-src/msi_rollback.cpp      ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
+src/msi.h                 ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
+src/msi_api.cpp           ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
+src/msi_db.cpp            ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
+src/msi_package.cpp       ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
+src/msi_product.cpp       ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
+src/msi_rollback.cpp      ^(msi|msi patches|text_msi_wmi_609|wave_919)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|msi|wave_919)\b
 # Wave 917 (msxml3 + msxml6 + xmllite Win11 10.0.26100 conformance & Matrix OK->EXC zero-kill)
 tests/wave_917.c          ^wave_917\b
@@ -1571,7 +1576,7 @@ tests/wave_927.c          ^wave_927\b
 src/dshow_classes.cpp     ^(dshow|dshow_conf_600|wave_927)\b
 src/p123_com_classes.cpp  ^(p123_com_classes_489|msxml|msi|wave_927)\b
 src/marshal.cpp           ^(marshal|wave_927)\b
-src/gdi_text.cpp          ^(gdi|gdifont|usp10|wave_927)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|usp10|wave_927)\b
 src/builtin_programs.cpp  ^(builtinprog|wave_894|dbghelp|wave_927)\b
 src/file.cpp              ^(files|pathcch|wave_906|wave_927)\b
 src/usp10.cpp             ^(usp10|text_msi_wmi_609|wave_918)\b
@@ -1628,7 +1633,7 @@ src/d3d10.cpp             ^(d3d10|wave_928)\b
 src/dcomp.cpp             ^(dcomp|wave_928)\b
 src/avifil32.cpp          ^(mfwriter|wave_928)\b
 src/imm.cpp               ^(ime|p3_ui_core_446|wave_928)\b
-src/dhcpcsvc.cpp          ^(iphlpapi|wave_928)\b
+src/dhcpcsvc.cpp          ^(IP helper|wave_928)\b
 src/rasapi32.cpp          ^(rasapi32|wave_928)\b
 src/t2embed.cpp           ^(p3_ui_print_449|wave_928)\b
 src/coremessaging.cpp     ^(wave_928)\b
@@ -1654,10 +1659,10 @@ src/oleaut32.cpp          ^(oleaut32|wave_929)\b
 src/oleaut32_ext.cpp      ^(oleaut32|wave_929)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_929)\b
 src/winmm_wave.cpp        ^(winmm|wave_929)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_929)\b
-src/gdi_ext.cpp           ^(gdi|wave_929)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_929)\b
+src/gdi_ext.cpp           ^(gdi32|wave_929)\b
 src/dpa.cpp               ^(comctl32|wave_929)\b
-src/d3dcompiler_link.cpp  ^(d3dcompiler|d3dcompiler_dxbc|wave_921|wave_929)\b
+src/d3dcompiler_link.cpp  ^(d3dcompiler|d3dcompiler DXBC|wave_921|wave_929)\b
 src/webservices_xml.cpp   ^(webservices|wave_921|wave_929)\b
 src/setupapi_inf.cpp      ^(setupapi|wave_922|wave_929)\b
 src/devenum.cpp           ^(setupapi|wave_922|wave_929)\b
@@ -1682,12 +1687,12 @@ src/wldap32.cpp           ^(wldap32|wave_924|wave_929)\b
 src/richedit.cpp          ^(richedit|wave_918|wave_929)\b
 # Wave 933: ws2_32 getsockopt/setsockopt/WSAIoctl/ioctlsocket Win11 26100 parity
 tests/wave_933.c          ^wave_933\b
-src/ws2_32_sock.cpp       ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b
-src/ws2_32_ext.cpp        ^(wave_933|wave_841|sockets|sockasync|sockmsg|sockext|sockrobust|afd)\b
+src/ws2_32_sock.cpp       ^(wave_933|wave_841|sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd)\b
+src/ws2_32_ext.cpp        ^(wave_933|wave_841|sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd)\b
 # Wave 934: WinHTTP & WinINet option validation & precedence Win11 26100 parity
 tests/wave_934.c          ^wave_934\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_934)\b
-src/wininet.cpp           ^(wininet|wave_934)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_934)\b
+src/wininet.cpp           ^(WinINet|wave_934)\b
 tests/wave_937.c          ^wave_937\b
 src/etw.cpp               ^(etw|advapi32_etw_elf_537|wave_937)\b
 src/security.cpp          ^(security|wave_932|wave_937)\b
@@ -1696,7 +1701,7 @@ src/services.cpp          ^(services|wave_937)\b
 # Wave 935: Win11 26100 NT kernel part 2 + NtQuerySystemInformationEx + Sweep 1-3 parity
 tests/wave_935.c          ^wave_935\b
 src/ntdll_sysinfo.cpp     ^(ntdll|kernelext|realgame_631|realgame_647|wave_930|wave_935)\b
-src/ntdll_obj.cpp         ^(ntdll|afd|wave_850|wave_897|wave_935)\b
+src/ntdll_obj.cpp         ^(ntdll|.Device.Afd|wave_850|wave_897|wave_935)\b
 src/ntdll_thread.cpp      ^(ntdll|process|threads|procscope_581|wave_935)\b
 src/ntdll_vm.cpp          ^(vm|ntdll|wave_935)\b
 src/spawn.cpp             ^(process|wave_935)\b
@@ -1707,19 +1712,19 @@ src/kernel32.cpp          ^(ntdll|wave_935)\b
 tests/wave_936.c          ^wave_936\b
 src/crypto_cng.inc        ^(bcrypt|ncrypt|wave_936)\b
 src/crypto_cng_props.inc  ^(bcrypt|ncrypt|wave_936)\b
-src/crypt32.cpp           ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
-src/crypt_cmsg_param.cpp  ^(crypt32|authenticode|wave_936)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
+src/crypt32.cpp           ^(crypt32|Authenticode|wintrust_cryptnet|wave_936)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|Authenticode|wave_936)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wintrust_cryptnet|wave_936)\b
 src/wmi.cpp               ^(wmi|fingerprint|dotted_dll_wmi_515|compat|wave_936)\b
 
 # Wave 938: Win11 26100 sweep parity (DWM/User32/GDI/SetupAPI/CfgMgr32/Shell/Variant/PropVariant/IOCTL)
 tests/wave_938.c          ^wave_938\b
 src/misc.cpp              ^(dwm|shell_ui_611|wave_928|wave_938)\b
-src/user32.cpp            ^(user32ext|user32sizes|wave_832|wave_938)\b
-src/user32_display.cpp    ^(user32ext|user32sizes|wave_832|wave_938)\b
-src/user32_geom.cpp       ^(user32ext|wave_938)\b
-src/user32_misc.cpp       ^(user32ext|wave_938)\b
-src/gdi_dc.cpp            ^(gdi|wave_938)\b
+src/user32.cpp            ^(user32 resources|user32 struct sizes|wave_832|wave_938)\b
+src/user32_display.cpp    ^(user32 resources|user32 struct sizes|wave_832|wave_938)\b
+src/user32_geom.cpp       ^(user32 resources|wave_938)\b
+src/user32_misc.cpp       ^(user32 resources|wave_938)\b
+src/gdi_dc.cpp            ^(gdi32|wave_938)\b
 src/devenum.cpp           ^(setupapi|wave_922|wave_929|wave_938)\b
 src/oleaut32.cpp          ^(oleaut32|wave_929|wave_938)\b
 src/propsys.cpp           ^(propsys|wave_938)\b
@@ -1735,7 +1740,7 @@ src/advapi32_ext.cpp      ^(p3_sec_442|wave_865|wave_943)\b
 src/crypto.cpp            ^(crypt32|realgame_gw2_cef_466|wave_943)\b
 src/crypto_capi_rsa.inc   ^(crypt32|realgame_gw2_cef_466|wave_943)\b
 src/crypto_ncrypt.inc     ^(ncrypt|wave_943)\b
-src/schannel.cpp          ^(schannel|wave_852|wave_943)\b
+src/schannel.cpp          ^(Schannel|wave_852|wave_943)\b
 src/netapi32.cpp          ^(netapi32|wave_943)\b
 src/rpcrt4.cpp            ^(rpcrt4|wave_943)\b
 src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_943)\b
@@ -1755,7 +1760,7 @@ src/seh.cpp               ^(seh_parity_577|wave_941)\b
 
 # Wave 944: Win11 26100 sweep 7 parity (WinSta/Desktop/Hooks/Keys/Clipboard/RawInput/HID/SxS/Paths/Env/FormatMessage/WinMM)
 tests/wave_944.c          ^wave_944\b
-src/user32_misc.cpp       ^(user32ext|wave_944)\b
+src/user32_misc.cpp       ^(user32 resources|wave_944)\b
 src/user32_hooks.cpp      ^(user32_hooks|wave_944)\b
 src/user32_input.cpp      ^(keyboard|wave_944)\b
 src/user32_rawinput.cpp   ^(rawinput|wave_944)\b
@@ -1790,8 +1795,8 @@ src/shlwapi.cpp           ^(shlwapi|storage|wave_947)\b
 src/shlwapi_url.cpp       ^(shlwapi|wave_947)\b
 src/shlwapi_path.cpp      ^(shlwapi|wave_947)\b
 src/shlwapi_str.cpp       ^(shlwapi|wave_947)\b
-src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947)\b
-src/winhttp.cpp           ^(winhttp|wave_934|wave_947)\b
+src/wininet.cpp           ^(WinINet|WinHTTP|wave_934|wave_947)\b
+src/winhttp.cpp           ^(WinHTTP|wave_934|wave_947)\b
 
 tests/wave_942.c          ^wave_942\b
 src/ntdll.cpp             ^(ntdll|files|registry|wave_942)\b
@@ -1805,15 +1810,15 @@ src/seh.cpp               ^(seh_parity_577|wave_942)\b
 
 # Wave 946: Win11 26100 sweep 9 parity (User32 Windowing/Menus/Messages + GDI32 Regions/DC/DIBs/GetObjectW)
 tests/wave_946.c          ^wave_946\b
-src/user32_window.cpp     ^(user32ext|winhier|wave_946)\b
-src/user32_geom.cpp       ^(user32ext|wave_938|wave_946)\b
-src/user32_msg.cpp        ^(user32ext|wave_946)\b
-src/user32_misc.cpp       ^(user32ext|wave_944|wave_946)\b
-src/menu.cpp              ^(user32ext|user32sizes|user32_585|wave_946)\b
-src/gdi.cpp               ^(gdi|wave_946)\b
-src/gdi_dc.cpp            ^(gdi|wave_938|wave_946)\b
-src/gdi_region.cpp        ^(gdi|wave_946)\b
-src/gdi_blit.cpp          ^(gdi|wave_946)\b
+src/user32_window.cpp     ^(user32 resources|winhier|wave_946)\b
+src/user32_geom.cpp       ^(user32 resources|wave_938|wave_946)\b
+src/user32_msg.cpp        ^(user32 resources|wave_946)\b
+src/user32_misc.cpp       ^(user32 resources|wave_944|wave_946)\b
+src/menu.cpp              ^(user32 resources|user32 struct sizes|user32_585|wave_946)\b
+src/gdi.cpp               ^(gdi32|wave_946)\b
+src/gdi_dc.cpp            ^(gdi32|wave_938|wave_946)\b
+src/gdi_region.cpp        ^(gdi32|wave_946)\b
+src/gdi_blit.cpp          ^(gdi32|wave_946)\b
 
 # Wave 948: P0/P1 Concurrency, Deadlock & UAF Hardening
 tests/wave_948.c          ^wave_948\b
@@ -1821,14 +1826,14 @@ src/wayland_popup.cpp     ^(gdiwl|window|wave_948)\b
 src/threadpool.cpp        ^(threads|kernelext|wave_948)\b
 src/xaudio2_voice.cpp     ^(xaudio2|wave_948)\b
 src/xaudio2_internal.h    ^(xaudio2|wave_948)\b
-src/ws2_32_afd.cpp        ^(afd|wave_948)\b
+src/ws2_32_afd.cpp        ^(.Device.Afd|wave_948)\b
 src/winmm_wave.cpp        ^(winmm|wave_868|wave_944|wave_948)\b
 
 # Wave 950: Audit #2 P0 unprobed guest pointer & overflow hardening (Winsock, Security SD/ACL, CryptoAPI)
 tests/wave_950.c          ^wave_950\b
-src/ws2_32.cpp            ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
-src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
-src/ws2_32_internal.h     ^(sockets|sockext|sockrobust|wave_933|wave_950)\b
+src/ws2_32.cpp            ^(sockets|Winsock follow-ups|Winsock robustness|wave_933|wave_950)\b
+src/ws2_32_sock.cpp       ^(sockets|Winsock follow-ups|Winsock robustness|wave_933|wave_950)\b
+src/ws2_32_internal.h     ^(sockets|Winsock follow-ups|Winsock robustness|wave_933|wave_950)\b
 src/security_sd.cpp       ^(security|wave_943|wave_950)\b
 src/crypto.cpp            ^(crypt32|wave_943|wave_950)\b
 src/crypto_capi_rsa.inc   ^(crypt32|wave_943|wave_950)\b
@@ -1844,21 +1849,21 @@ src/mfreader.cpp          ^(mfplat|mfwriter|wave_949)\b
 
 # Wave 951: Audit #1/#2 User32/GDI32/Wayland hardening + timer lock-free fast path
 tests/wave_951.c          ^wave_951\b
-src/user32_geom.cpp       ^(user32ext|wave_938|wave_946|wave_951)\b
-src/user32_window.cpp     ^(user32ext|winhier|wave_946|wave_951)\b
-src/user32_ui_ext.cpp     ^(user32ext|wave_951)\b
-src/user32_xproc.cpp      ^(user32ext|xwindow|wave_951)\b
+src/user32_geom.cpp       ^(user32 resources|wave_938|wave_946|wave_951)\b
+src/user32_window.cpp     ^(user32 resources|winhier|wave_946|wave_951)\b
+src/user32_ui_ext.cpp     ^(user32 resources|wave_951)\b
+src/user32_xproc.cpp      ^(user32 resources|xwindow|wave_951)\b
 src/user32_input.cpp      ^(keyboard|wave_944|wave_951)\b
-src/user32_msg.cpp        ^(user32ext|msgqueue|wave_946|wave_951)\b
+src/user32_msg.cpp        ^(user32 resources|msgqueue|wave_946|wave_951)\b
 src/wayland_surface.cpp   ^(window|gdiwl|wave_951)\b
 src/wayland_internal.h    ^(window|gdiwl|wave_951)\b
-src/gdi.cpp               ^(gdi|wave_898|wave_911|wave_946|wave_951)\b
+src/gdi.cpp               ^(gdi32|wave_898|wave_911|wave_946|wave_951)\b
 
 # Wave 952: Win11 26100 Sweep Pack 14 Codepages/Unicode/Collation/NLS Formatting parity
 tests/wave_952.c          ^wave_952\b
 src/nls.cpp               ^(codepage|kernelext|wave_952)\b
 src/normaliz.cpp          ^(compat|kernelext|wave_952)\b
-src/codepage.cpp          ^(codepage|ansicompat|codepage_siblings|wave_952)\b
+src/codepage.cpp          ^(codepage|ANSI entry points|codepage_siblings_553|wave_952)\b
 src/kernel32.cpp          ^(codepage|kernelext|wave_952)\b
 src/kernel32_ext.cpp      ^(kernelext|wave_952)\b
 src/rtl.cpp               ^(rtl|kernelext|wave_952)\b
@@ -1905,9 +1910,9 @@ src/msvcrt_file.cpp       ^wave_957\b
 
 # Wave 958: Win11 26100 Oracle Pass 1-30 GUI/Win32u/ComCtl32/COM/RPC parity
 tests/wave_958.c          ^wave_958\b
-src/gdi.cpp               ^(gdi|cursoricon|wave_898|wave_911|wave_946|wave_958)\b
+src/gdi.cpp               ^(gdi32|cursoricon|wave_898|wave_911|wave_946|wave_958)\b
 src/win32u_ext.cpp        ^(p4_win32u_458|wave_958)\b
-src/user32.cpp            ^(user32ext|winhier|p4_win32u_458|wave_946|wave_958)\b
+src/user32.cpp            ^(user32 resources|winhier|p4_win32u_458|wave_946|wave_958)\b
 src/atom.cpp              ^(atom|p4_win32u_458|wave_958)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_953|wave_958)\b
 src/usrmarshal.cpp        ^(marshal|sibling_com_ipa_457|wave_958)\b
@@ -1918,16 +1923,16 @@ tests/wave_956.c          ^wave_956\b
 src/pipe.cpp              ^(pipe|iocp|wave_949|wave_956)\b
 src/file.cpp              ^(files|wave_949|wave_956)\b
 src/file_path.cpp         ^(files|wave_956)\b
-src/share.cpp             ^(files|ntdll|shared|process|dllpath|wave_956)\b
+src/share.cpp             ^(files|ntdll|shared|process|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_956)\b
 src/registry.cpp          ^(registry|skeleton|wave_942|wave_956)\b
 gen/skeleton.txt          ^(registry|skeleton|wave_956)\b
 src/spawn.cpp             ^(process|wave_956)\b
-src/ws2_32_sock.cpp       ^(sockets|sockext|sockrobust|wave_950|wave_956)\b
+src/ws2_32_sock.cpp       ^(sockets|Winsock follow-ups|Winsock robustness|wave_950|wave_956)\b
 
 # Wave 959: Audit #3 Media/COM P0/P1 concurrency, UAF, OOB, overflow & deadlock hardening
 tests/wave_959.c          ^wave_959\b
 src/ole32_lockbytes.cpp   ^(storage|wave_959)\b
-src/metafile.cpp          ^(gdi|wave_959)\b
+src/metafile.cpp          ^(gdi32|wave_959)\b
 src/mmio.cpp              ^(winmm|wave_959)\b
 src/dshow_base.cpp        ^(dshow|dshow_conf_600|wave_959)\b
 src/oleaut32.cpp          ^(oleaut32|wave_959)\b
@@ -1950,7 +1955,7 @@ src/crypt_cmsg.cpp        ^(crypt32|wave_936|wave_954|wave_960)\b
 src/crypt_cmsg_encode.cpp ^(crypt32|wave_936|wave_954|wave_960)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|wave_936|wave_954|wave_960)\b
 src/crypt_chain.cpp       ^(crypt32|wave_936|wave_954|wave_960)\b
-src/schannel.cpp          ^(schannel|wave_910|wave_936|wave_943|wave_960)\b
+src/schannel.cpp          ^(Schannel|wave_910|wave_936|wave_943|wave_960)\b
 src/actctx.cpp            ^(sxs|wave_944|wave_960)\b
 
 # Wave 963: Audit #5 P0/P1 hardening in WMI / Direct2D / MSI / EventLog / ESENT
@@ -1959,26 +1964,26 @@ src/wmi.cpp               ^(wmi|wave_936|wave_963)\b
 src/d2d1.cpp              ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
 src/d2d1_target.cpp       ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
 src/d2d1_list.cpp         ^(d2d1|d2d1_geom|d2d1_effect|wave_963)\b
-src/msi_db.cpp            ^(msi|msi_patch|wave_963)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_963)\b
+src/msi_db.cpp            ^(msi|msi patches|wave_963)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_963)\b
 src/eventlog.cpp          ^(eventlog|wave_963)\b
 src/esent.cpp             ^(wave_963)\b
 
 # Wave 962: Deep Audit #5 P0 SEH/C++EH & HTTP/WinHTTP/WinINet hardening
 tests/wave_962.c          ^wave_962\b
-include/http.h            ^(winhttp|winhttpws|wininet|wave_934|wave_947|wave_962)\b
-src/http.cpp              ^(winhttp|winhttpws|wininet|wave_934|wave_947|wave_962)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962)\b
-src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947|wave_962)\b
+include/http.h            ^(WinHTTP|WinHTTP WebSockets|WinINet|wave_934|wave_947|wave_962)\b
+src/http.cpp              ^(WinHTTP|WinHTTP WebSockets|WinINet|wave_934|wave_947|wave_962)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_934|wave_947|wave_962)\b
+src/wininet.cpp           ^(WinINet|WinHTTP|wave_934|wave_947|wave_962)\b
 src/seh.cpp               ^(seh_parity_577|wave_962)\b
 src/cxx_eh64.cpp          ^(cxx|wave_962)\b
 
 # Wave 961: Audit #4 P0/P1 Loader / Sync / RTL hardening
 tests/wave_961.c          ^wave_961\b
-src/loader.cpp            ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
-src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
+src/loader.cpp            ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|rtl|wave_961)\b
+src/loader_api.cpp        ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|rtl|wave_961)\b
 src/loader_image.cpp      ^(unload|loader_reentrant|imgcache|wave_961)\b
-src/loader_internal.h     ^(unload|loader_reentrant|dllpath|rtl|wave_961)\b
+src/loader_internal.h     ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|rtl|wave_961)\b
 src/rtl_sync.cpp          ^(sync|rtl|wave_961)\b
 src/rtl.cpp               ^(rtl|wave_942|wave_961)\b
 src/rtl_ext.cpp           ^(rtl|wave_961)\b
@@ -1986,10 +1991,10 @@ src/ntdll_ldr.cpp         ^(rtl|ntdll_wave1_530|ntdll_wave2_529|wave_961)\b
 
 # Wave 965: Deep Audit #6 Heap/Sync/Handle/FLS/IOCP hot-path optimizations
 tests/wave_965.c          ^wave_965\b
-src/kernel32_heap.cpp     ^(heapexec|wave_949|wave_965|bench|mtbench)\b
-src/sync.cpp              ^(sync|fiber|wave_942|wave_965|bench|mtbench)\b
+src/kernel32_heap.cpp     ^(heapexec|wave_949|wave_965)\b
+src/sync.cpp              ^(sync|fiber|wave_942|wave_965)\b
 src/ntdll_obj.cpp         ^(ntdll|sync|wave_965)\b
-src/iocp.cpp              ^(iocp|wave_965|bench|mtbench)\b
+src/iocp.cpp              ^(iocp|wave_965)\b
 
 # Wave 966: Path / UI Message-Loop / DirectInput / VirtualQuery / Winsock-Reactor hot-path optimizations
 tests/wave_966.c          ^wave_966\b
@@ -1997,15 +2002,15 @@ src/process_env.cpp       ^(files|pathcch|wave_966)\b
 src/user32_msg.cpp        ^(msgqueue|wave_951|wave_966)\b
 src/dinput.cpp            ^(dinput|wave_966)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockrobust|wave_950|wave_966)\b
+src/ws2_32.cpp            ^(sockets|async sockets|Winsock robustness|wave_950|wave_966)\b
 
 # Wave 967: Sweep Pack 18 Win11 parity (DNS, IPHlpApi, WinHTTP, WinINet, SSPI, Services, WTS, Power, Volume)
 tests/wave_967.c          ^wave_967\b
-src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_967)\b
-src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|wave_967)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962|wave_967)\b
-src/wininet.cpp           ^(wininet|winhttp|wave_934|wave_947|wave_962|wave_967)\b
-src/schannel.cpp          ^(schannel|wave_910|wave_936|wave_943|wave_960|wave_967)\b
+src/dnsapi.cpp            ^(IP helper|nsi_dns|wave_967)\b
+src/iphlpapi.cpp          ^(IP helper|nsi_dns|wave_967)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_934|wave_947|wave_962|wave_967)\b
+src/wininet.cpp           ^(WinINet|WinHTTP|wave_934|wave_947|wave_962|wave_967)\b
+src/schannel.cpp          ^(Schannel|wave_910|wave_936|wave_943|wave_960|wave_967)\b
 src/services.cpp          ^(services|wave_967)\b
 src/session.cpp           ^(wtsapi|gameinput_os|wave_967)\b
 src/powrprof.cpp          ^(wtsapi|ac_probes_527|wave_853|wave_967)\b
@@ -2014,7 +2019,7 @@ src/file.cpp              ^(files|fingerprint|wave_906|wave_927|wave_967)\b
 src/file_path.cpp         ^(files|fingerprint|wave_906|wave_967)\b
 # Wave 968: Sweep Pack 16 Win11 sync/timer/job/threadpool/keyed-event parity
 tests/wave_968.c          ^wave_968\b
-src/sync.cpp              ^(sync|fiber|wave_942|wave_965|wave_968|bench|mtbench)\b
+src/sync.cpp              ^(sync|fiber|wave_942|wave_965|wave_968)\b
 src/spawn.cpp             ^(process|wave_935|wave_968)\b
 src/threadpool.cpp        ^(sync|iocp|kernelext|wave_948|wave_968)\b
 src/ntdll_obj.cpp         ^(ntdll|sync|keyed_event_probe_508|wave_965|wave_968)\b
@@ -2022,7 +2027,7 @@ src/ntdll_obj.cpp         ^(ntdll|sync|keyed_event_probe_508|wave_965|wave_968)\
 tests/wave_969.c          ^wave_969\b
 src/console_input.cpp     ^(console|wave_969)\b
 src/console_output.cpp    ^(console|codepage|wave_969)\b
-src/dirwatch.cpp          ^(dirwatch|wave_969)\b
+src/dirwatch.cpp          ^(Directory change|wave_969)\b
 src/hbroker.cpp           ^(process|threads|wave_969)\b
 src/imm.cpp               ^(ime|wave_969)\b
 # Wave 970: Deep Audit #7 Wayland/Vulkan WSI concurrency, IPC lock & callback queue fixes
@@ -2040,21 +2045,21 @@ tests/wave_971.c          ^wave_971\b
 src/kernel32.cpp          ^(kernelext|k32conf_584|kernelbase_w1_542|wave_971)\b
 src/kuser.cpp             ^(kernelext|ntdll|wave_971)\b
 src/kernel32_heap.cpp     ^(heapexec|kernelext|realgame_bdo_heap_464|wave_949|wave_965|wave_971)\b
-src/loader_api.cpp        ^(rtl|kernelext|dllpath|loader_reentrant|wave_813|wave_961|wave_971)\b
+src/loader_api.cpp        ^(rtl|kernelext|TITANIA_DLLOVERRIDES|LoadLibrary\w*|loader_reentrant|wave_813|wave_961|wave_971)\b
 src/kernelbase_p3_ext.cpp ^(p3_kernel_453|k32conf_584|wave_875|wave_971)\b
 src/actctx.cpp            ^(compat|k32conf_584|core_ntdll_614|crash_sweep_636|followups_589|wave_971)\b
 src/kernel32_vm.cpp       ^(vm|addrspace|wave_949|wave_966|wave_971)\b
 tests/wave_975.c          ^wave_975\b
 src/dshow_classes.cpp     ^(dshow|wave_975)\b
 src/d2d1_internal.h       ^(d2d1|wave_963|wave_975)\b
-src/http.cpp              ^(winhttp|wininet|wave_962|wave_975)\b
-src/winhttp.cpp           ^(winhttp|wave_962|wave_975)\b
+src/http.cpp              ^(WinHTTP|WinINet|wave_962|wave_975)\b
+src/winhttp.cpp           ^(WinHTTP|wave_962|wave_975)\b
 tests/sec_crash_620.c     ^sec_crash_620\b
 # Wave 974: RichEdit/ListView/ListBox re-entrant destroy UAF, FINDITEM start bounds, guest-pointer probes
 tests/wave_974.c          ^wave_974\b
 src/richedit.cpp          ^(richedit|wave_918|wave_929|wave_974)\b
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974)\b
-src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896|wave_974)\b
+src/controls.cpp          ^(user32 resources|dialog|combobox|xwindow|wave_896|wave_974)\b
 # Wave 973: Deep Audit #8 A (GDI+ stride/UAF/string formats/probes, process PE wrap)
 tests/wave_973.c          ^wave_973\b
 src/gdiplus_metafile.cpp  ^(gdiplus|gdiplusext|wave_973)\b
@@ -2067,18 +2072,18 @@ src/quartz.cpp            ^(dshow|dshow_conf_600|wave_972)\b
 src/dshow_source.cpp      ^(dshow|wave_972)\b
 # Wave 977: Deep Audit #9 B+C (Shell32/Shlwapi probes, MSVCRT printf/freopen, User32 SetProp/SetTimer)
 tests/wave_977.c          ^wave_977\b
-src/shell_fileop.cpp      ^(shfileop|shell|wave_854|wave_888|wave_977)\b
+src/shell_fileop.cpp      ^(shfileop|p3_shell32_444|p3_shell_443|wave_854|wave_888|wave_977)\b
 src/shlwapi_str.cpp       ^(shlwapi|wave_868|wave_901|wave_947|wave_977)\b
-src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977)\b
-src/msvcrt_io.cpp         ^(crt|crtext|crtconf|msvcrt|ucrt|wave_903|wave_945|wave_977)\b
-src/user32_misc.cpp       ^(window|user32ext|wave_944|wave_977)\b
-src/user32_msg.cpp        ^(window|msgqueue|user32ext|wave_951|wave_977)\b
+src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|wave_1096_wine_conf_ucrt_msvcrt|wave_1118_sweep90_crt_ucrt_math|wave_953|wave_977)\b
+src/msvcrt_io.cpp         ^(crt|crtext|crtconf|wave_1096_wine_conf_ucrt_msvcrt|wave_1118_sweep90_crt_ucrt_math|wave_903|wave_945|wave_977)\b
+src/user32_misc.cpp       ^(window|user32 resources|wave_944|wave_977)\b
+src/user32_msg.cpp        ^(window|msgqueue|user32 resources|wave_951|wave_977)\b
 # Wave 976: Deep Audit #9 A RPC binding/cctx, pipe buffers, COM FTM & apt revoke, IsAccelerator, InternalIrot
 tests/wave_976.c          ^wave_976\b
 src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_976)\b
 src/rpcrt4_ext.cpp        ^(rpcrt4|rpcndr|wave_976)\b
 src/marshal.cpp           ^(marshal|comrt|comlocal|wave_958|wave_976)\b
-src/ole32_ole.cpp         ^(comrt|ole32|wave_976)\b
+src/ole32_ole.cpp         ^(comrt|test_p2_ole32_moniker_1440|wave_1333_ole32_dplayx_closure|wave_976)\b
 src/combase_ext.cpp       ^(comrt|comlocal|combase_internal_560|wave_976)\b
 # Wave 978: Sweep Pack 19 Win11 parity (D2D1, GDI+, USP10, ComCtl32/Edit/ComboBox/ListView/RichEdit)
 tests/wave_978.c          ^wave_978\b
@@ -2088,7 +2093,7 @@ src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_973|wave_978)\b
 src/gdiplus_image.cpp     ^(gdiplus|gdiplusext|wave_973|wave_978)\b
 src/usp10.cpp             ^(usp10|wave_859|wave_869|wave_918|wave_978)\b
 src/comctl32.cpp          ^(comctl32|comctl32_conf_602|wndproc_image_575|wave_868|wave_978|wave_1099_user32_ansi_subclass_text)\b
-src/stdctrls.cpp          ^(dialog|user32ext|wave_978)\b
+src/stdctrls.cpp          ^(dialog|user32 resources|wave_978)\b
 src/combobox.cpp          ^(combobox|wave_978)\b
 src/listview.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_974|wave_978)\b
 src/richedit.cpp          ^(richedit|codepage_siblings_553|wave_866|wave_918|wave_929|wave_974|wave_978)\b
@@ -2096,28 +2101,28 @@ src/richedit.cpp          ^(richedit|codepage_siblings_553|wave_866|wave_918|wav
 tests/wave_979.c          ^wave_979\b
 src/propsys.cpp           ^(propsys|wave_856|wave_873|wave_938|wave_979)\b
 src/mfplat.cpp            ^(mfplat|propsys|wave_979)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_979)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wintrust_cryptnet|wave_979)\b
 src/crypt32.cpp           ^(crypt32|wave_979)\b
 src/crypt_asn1.cpp        ^(crypt32|p3_sec_442|wave_979)\b
 src/credman.cpp           ^(credman|wave_979)\b
 src/lzexpand.cpp          ^(files|wave_857|wave_874|wave_979)\b
 src/dbghelp.cpp           ^(dbghelp|wave_979)\b
 src/kernel32_ext.cpp      ^(kernelext|xproc_vm_mapped_name_511|wave_873|wave_979)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_979)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_979)\b
 
 tests/wave_980.c          ^wave_980\b
-src/gdi_dc.cpp            ^(gdi32|gdi|gdifont|wave_980)\b
-src/gdi_draw.cpp          ^(gdi32|gdi|wave_980)\b
-src/gdi_region.cpp        ^(gdi32|gdi|wave_980)\b
-src/gdi_text.cpp          ^(gdi32|gdi|gdifont|wave_980)\b
-src/gdi_misc.cpp          ^(gdi32|gdi|wave_980)\b
-src/gdi_blit.cpp          ^(gdi32|gdi|wave_883|wave_980)\b
-src/user32_window.cpp     ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
-src/user32_geom.cpp       ^(window|winhier|dpi|xwindow|user32ext|wave_980)\b
-src/shell_ext.cpp         ^(gdi32|user32ext|wave_980)\b
+src/gdi_dc.cpp            ^(gdi32|gdifont|wave_980)\b
+src/gdi_draw.cpp          ^(gdi32|wave_980)\b
+src/gdi_region.cpp        ^(gdi32|wave_980)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_980)\b
+src/gdi_misc.cpp          ^(gdi32|wave_980)\b
+src/gdi_blit.cpp          ^(gdi32|wave_883|wave_980)\b
+src/user32_window.cpp     ^(window|winhier|dpi|xwindow|user32 resources|wave_980)\b
+src/user32_geom.cpp       ^(window|winhier|dpi|xwindow|user32 resources|wave_980)\b
+src/shell_ext.cpp         ^(gdi32|user32 resources|wave_980)\b
 
 tests/wave_982.c          ^wave_982\b
-src/mmio.cpp              ^(winmm|mmio|compat|wave_982)\b
+src/mmio.cpp              ^(winmm|wave_959|compat|wave_982)\b
 src/winmm_joy.cpp         ^(winmm|gameinput|wave_982)\b
 src/winmm_mci.cpp         ^(winmm|mci|wave_982)\b
 src/winmm_wave.cpp        ^(winmm|audio|wave_902|wave_982)\b
@@ -2132,31 +2137,31 @@ tests/wave_983.c          ^wave_983\b
 src/shell32_folder.cpp    ^(shellns_590|filedlg|wave_953|wave_983)\b
 src/shell32_pidl.cpp      ^(shellns_590|p3_shell32_444|filedlg|wave_953|wave_983)\b
 src/comdlg.cpp            ^(filedlg|codepage|wave_856|wave_983)\b
-src/gdi_blit.cpp          ^(gdi32|gdi|wave_854|wave_980|wave_983)\b
+src/gdi_blit.cpp          ^(gdi32|wave_854|wave_980|wave_983)\b
 src/shell_ext.cpp         ^(wave_876|wave_983)\b
 src/winspool.cpp          ^(printing|wave_983)\b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|wave_953|wave_983)\b
 src/oleaut32_var.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b
 src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|wave_947|wave_983)\b
 tests/wave_984.c          ^wave_984\b
-src/pdh.cpp               ^(pdh|dbghelp|kernelext|wave_863|wave_881|wave_984)\b
+src/pdh.cpp               ^(wave_1158_p1_p2_rpc_dbg_esent_pdh|wave_1179_s98_rpc_dbg_esent_pdh|dbghelp|kernelext|wave_863|wave_881|wave_984)\b
 src/wevtapi.cpp           ^(eventlog|wave_984)\b
 src/rstrtmgr.cpp          ^(msi|procscope_581|wave_984)\b
 src/licensing.cpp         ^(licensing|wave_984)\b
 src/devenum.cpp           ^(setupapi|wave_984)\b
-src/mscms.cpp             ^(mscms|wave_984)\b
+src/mscms.cpp             ^(wave_856|wave_984)\b
 src/mpr.cpp               ^(netapi32|wave_857|wave_872|wave_984)\b
 src/normaliz.cpp          ^(kernelext|p3_ntdll_452|wave_984)\b
 src/bluetooth_bth.cpp     ^(wine_impl_sec_bt_snmp_474|wave_984)\b
-src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_984)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler DXBC|wave_984)\b
 
 # Wave 987 (Deep Audit #11 Part 1: Winsock / Reactor / Async DNS / Overlapped Socket FileEx)
 tests/wave_987.c          ^wave_987\b
-src/ws2_32_internal.h     ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_987)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_987)\b
-src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
-src/ws2_32_ext.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
-src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_987)\b
+src/ws2_32_internal.h     ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd|wave_987)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd|wave_987)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_987)\b
+src/ws2_32_ext.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_987)\b
+src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_987)\b
 src/file.cpp              ^(files|iocp|wave_987)\b
 tests/wave_988.c          ^wave_988\b
 src/pipe.cpp              ^(pipe|iocp|wave_949|wave_956|wave_988)\b
@@ -2167,9 +2172,9 @@ src/d3dkmt.cpp            ^(kmt_keyed_mutex_shm_506|wave_862|wave_988)\b
 tests/wave_989.c          ^wave_989\b
 src/xaudio2_voice.cpp     ^(xaudio2|wave_989)\b
 src/audio.cpp             ^(audio|xaudio2|wave_989)\b
-src/loader.cpp            ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
-src/loader_image.cpp      ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
-src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|exelib|wave_989)\b
+src/loader.cpp            ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|exelib|wave_989)\b
+src/loader_image.cpp      ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|exelib|wave_989)\b
+src/loader_api.cpp        ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|exelib|wave_989)\b
 src/mfbuffer.cpp          ^(mfplat|wave_989)\b
 tests/wave_990.c          ^wave_990\b
 src/security.cpp          ^(security|p2_sec_439|p3_sec_442|advapi32_sec_audit_544|advapi32_lsa_efs_546|wave_942|wave_943|wave_990)\b
@@ -2225,9 +2230,9 @@ src/d2d1_target.cpp       ^(d2d1|d2d1_geom|d2d1_effect|wave_978|wave_996)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_996)\b
 # Wave 998 (Deep Audit #16 Part 2: WinHTTP WebSocket / WinINet Cache / WinTrust Catalog P0 Hardening)
 tests/wave_998.c          ^wave_998\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_998)\b
-src/wininet.cpp           ^(wininet|wave_998)\b
-src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_846|wave_998)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_998)\b
+src/wininet.cpp           ^(WinINet|wave_998)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|wave_846|wave_998)\b
 
 tests/wave_997.c          ^wave_997\b
 src/hid.cpp               ^(hid|gameinput|wave_997)\b
@@ -2239,11 +2244,11 @@ src/vulkan.cpp            ^(vkinfo|vkclear|vk_rswap_timing_504|wave_997)\b
 tests/wave_1000.c         ^wave_1000\b
 src/taskschd.cpp          ^(tasksched|wave_1000)\b
 src/wmi.cpp               ^(wmi|wave_1000)\b
-src/msi.h                 ^(msi|msi_patch|wave_979|wave_1000)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_979|wave_1000)\b
-src/msi_db.cpp            ^(msi|msi_patch|wave_979|wave_1000)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_979|wave_1000)\b
+src/msi.h                 ^(msi|msi patches|wave_979|wave_1000)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_979|wave_1000)\b
+src/msi_db.cpp            ^(msi|msi patches|wave_979|wave_1000)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_979|wave_1000)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_979|wave_1000)\b
 src/eventlog.cpp          ^(eventlog|wave_1000)\b
 src/cabinet.cpp           ^(msi|wave_1000)\b
 
@@ -2251,7 +2256,7 @@ tests/wave_999.c          ^wave_999\b
 src/clipboard.cpp         ^(clipboard|oledrag|wave_999)\b
 src/oleclip.cpp           ^(clipboard|wave_848|wave_999)\b
 src/oledrag.cpp           ^(oledrag|wave_999)\b
-src/menu.cpp              ^(user32ext|user32_585|wave_999)\b
+src/menu.cpp              ^(user32 resources|user32_585|wave_999)\b
 src/dcomp.cpp             ^(dcomp|wave_999)\b
 src/dcomp_xform.inc       ^(dcomp|wave_999)\b
 tests/lmdb_env_poe2.c     ^lmdb_env_poe2\b
@@ -2260,7 +2265,7 @@ src/kernel32_vm.cpp       ^(lmdb_env_poe2|vm)\b
 tests/rtlheap_growable_aoe3.c ^rtlheap_growable_aoe3\b
 src/kernel32_heap.cpp     ^(rtlheap_growable_aoe3|p3_ntdll_452)\b
 tests/stubburn_game_core.c ^stubburn_game_core\b
-src/gdi_misc.cpp          ^(stubburn_game_core|gdi)\b
+src/gdi_misc.cpp          ^(stubburn_game_core|gdi32)\b
 src/metafile.cpp          ^(stubburn_game_core|gdi_font_emf_558)\b
 src/gdi_ext.cpp           ^(stubburn_game_core|wave_891)\b
 src/kernel32_console_vdm_ext.cpp ^(stubburn_game_core|kernel32_console_vdm_552)\b
@@ -2290,7 +2295,7 @@ src/seh.cpp               ^(seh|audit_vm_seh)\b
 src/winspool_ext.cpp      ^(stubburn_game_core|printing|p3_ui_print_449)\b
 src/winspool.cpp          ^(stubburn_game_core|printing)\b
 tests/wave_1001_sweep53_54.c ^wave_1001_sweep53_54\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_934|wave_947|wave_962|wave_967|wave_1001_sweep53_54)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_934|wave_947|wave_962|wave_967|wave_1001_sweep53_54)\b
 src/pipe.cpp              ^(pipe|iocp|wave_1001_sweep53_54)\b
 src/iocp.cpp              ^(iocp|pipe|wave_1001_sweep53_54)\b
 src/uring.cpp             ^(iocp|pipe|files|wave_1001_sweep53_54)\b
@@ -2308,20 +2313,20 @@ src/share.cpp             ^(files|ntdll|wave_1001_sweep53_54)\b
 tests/wave_1002_ntlm_cab.c ^wave_1002_ntlm_cab\b
 src/cab.cpp               ^(wave_1002_ntlm_cab|wave_1000|msi)\b
 src/schannel.cpp          ^(wave_1002_ntlm_cab|wave_852|wave_915)\b
-src/http.cpp              ^(winhttpws|winhttp|wininet)\b
-src/crypt_msg.cpp         ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|authenticode)\b
+src/http.cpp              ^(WinHTTP WebSockets|WinHTTP|WinINet)\b
+src/crypt_msg.cpp         ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|Authenticode)\b
 src/crypt_sip.cpp         ^(crypt_bigfile|mssip32_lru_521)\b
 src/wintrust_cat.cpp      ^(crypt_bigfile|mssip32_lru_521)\b
-src/crypt_int.h           ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|authenticode|crypt32)\b
+src/crypt_int.h           ^(crypt_bigfile|mssip32_lru_521|wintrust_cryptnet|Authenticode|crypt32)\b
 tests/wave_1002_sweep57_58.c ^wave_1002_sweep57_58\b
 src/com_runtime.cpp       ^(comrt|wave_1002_sweep57_58)\b
 src/mfplat.cpp            ^(mfplat|propsys|wave_1002_sweep57_58)\b
 src/misc.cpp              ^(shelldefaults|wave_1002_sweep57_58)\b
 src/shell32_folder.cpp    ^(shellns_590|wave_1002_sweep57_58)\b
 src/shell32_pidl.cpp      ^(shellns_590|wave_1002_sweep57_58)\b
-src/gdi.h                 ^(gdi|wave_1002_sweep57_58)\b
-src/gdi_dc.cpp            ^(gdi|wave_1002_sweep57_58)\b
-src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58)\b
+src/gdi.h                 ^(gdi32|wave_1002_sweep57_58)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1002_sweep57_58)\b
+src/gdi_region.cpp        ^(gdi32|wave_1002_sweep57_58)\b
 src/shell_fileop.cpp      ^(dialog|shfileop|wave_1002_sweep57_58)\b
 src/controls.cpp          ^(dialog|combobox|wave_1002_sweep57_58)\b
 src/dialog.cpp            ^(dialog|wave_1002_sweep57_58)\b
@@ -2334,16 +2339,16 @@ src/crypto_cng.inc        ^(bcrypt|wave_1002_sweep57_58)\b
 src/crypto_cng_sym.inc    ^(bcrypt|wave_1002_sweep57_58)\b
 src/crypto_cng_asym.inc   ^(bcrypt|wave_1002_sweep57_58)\b
 tests/wave_1003_sweep55_56.c ^wave_1003_sweep55_56\b
-src/dde.cpp               ^(user32ext|user32_585|wave_1003_sweep55_56)\b
+src/dde.cpp               ^(user32 resources|user32_585|wave_1003_sweep55_56)\b
 src/clipboard.cpp         ^(clipboard|wave_904|wave_1003_sweep55_56)\b
 src/oleclip.cpp           ^(clipboard|wave_904|wave_1003_sweep55_56)\b
 src/winspool.cpp          ^(printing|wave_1003_sweep55_56)\b
 src/winspool_ext.cpp      ^(printing|wave_1003_sweep55_56)\b
 src/comdlg_print.cpp      ^(printing|wave_1003_sweep55_56)\b
-src/gdi_draw.cpp          ^(gdi|wave_1003_sweep55_56)\b
-src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_1003_sweep55_56)\b
+src/gdi_draw.cpp          ^(gdi32|wave_1003_sweep55_56)\b
+src/metafile.cpp          ^(gdi32|gdi_font_emf_558|wave_1003_sweep55_56)\b
 src/opengl.cpp            ^(opengl|wave_1003_sweep55_56)\b
-src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1003_sweep55_56)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler DXBC|wave_1003_sweep55_56)\b
 src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_1003_sweep55_56)\b
 src/netapi32.cpp          ^(netapi32|wave_1003_sweep55_56)\b
 src/normaliz.cpp          ^(wave_859|wave_1003_sweep55_56)\b
@@ -2357,9 +2362,9 @@ src/dshow_source.cpp      ^amstream\b
 src/dshow_base.cpp        ^amstream\b
 src/ddraw.cpp             ^amstream\b
 tests/wave_1005_state_oracle.c ^wave_1005_state_oracle\b
-gen/skeleton.txt          ^(registry|skeleton|regenv|wave_1005_state_oracle)\b
+gen/skeleton.txt          ^(registry|skeleton|lutris tool|wave_1005_state_oracle)\b
 gen/gen_skeleton.py       ^(registry|skeleton|wave_1005_state_oracle)\b
-src/registry.cpp          ^(registry|skeleton|regenv|wave_1005_state_oracle)\b
+src/registry.cpp          ^(registry|skeleton|lutris tool|wave_1005_state_oracle)\b
 src/services.cpp          ^(services|skeleton|wave_1005_state_oracle)\b
 src/ntdll_obj.cpp         ^(ntdll|wave_1005_state_oracle)\b
 src/ntdll_sysinfo.cpp     ^(ntdll|wave_1005_state_oracle)\b
@@ -2378,7 +2383,7 @@ src/process.cpp           ^(process|wave_1004_proc_oracle)\b
 src/proclist.cpp          ^wave_1004_proc_oracle\b
 src/proclist.h            ^(process|procscope_581|wave_1004_proc_oracle)\b
 tests/wave_1009_sweep59_60.c ^wave_1009_sweep59_60\b
-src/ws2_32_sock.cpp       ^(sockets|sockrobust|wave_841|wave_1009_sweep59_60)\b
+src/ws2_32_sock.cpp       ^(sockets|Winsock robustness|wave_841|wave_1009_sweep59_60)\b
 src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_1009_sweep59_60)\b
 src/wmi.cpp               ^(wmi|wave_1000|sec_crash_620|wave_1009_sweep59_60)\b
 src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_1009_sweep59_60)\b
@@ -2432,7 +2437,7 @@ src/wic.cpp               ^(wic|wave_1013_sweep67_68)\b
 src/d2d1_geom.cpp         ^(d2d1|d2d1_geom|wave_1013_sweep67_68)\b
 src/richedit.cpp          ^(richedit|wave_974|wave_1013_sweep67_68)\b
 src/httpapi.cpp           ^(httpapi|wave_1013_sweep67_68)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1013_sweep67_68)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1013_sweep67_68)\b
 src/crypto_cng.inc        ^(bcrypt|wave_1013_sweep67_68)\b
 src/crypto_cng_asym.inc   ^(bcrypt|wave_1013_sweep67_68)\b
 src/kernel32_ext.cpp      ^(win26100_errcodes_767|wave_1013_sweep67_68)\b
@@ -2480,9 +2485,9 @@ src/iocp.cpp              ^(iocp|pipe|wave_1011_go_upstream)\b
 src/pipe.cpp              ^(pipe|wave_1011_go_upstream)\b
 src/file.cpp              ^(files|pipe|wave_1011_go_upstream)\b
 src/nt_io.h               ^(iocp|pipe|files|wave_1011_go_upstream)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_1011_go_upstream)\b
-src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_1011_go_upstream)\b
-src/ws2_32_internal.h     ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_1011_go_upstream)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_1011_go_upstream)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_1011_go_upstream)\b
+src/ws2_32_internal.h     ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd|wave_1011_go_upstream)\b
 src/share.cpp             ^(files|shared|wave_1011_go_upstream)\b
 src/ntdll.cpp             ^(ntdll|files|iocp|wave_1011_go_upstream)\b
 src/process_env.cpp       ^(process|files|wave_1011_go_upstream)\b
@@ -2497,13 +2502,13 @@ src/ntdll_vm.cpp          ^(vm|ntdll|wave_1007_sweep62_64)\b
 src/security_aclapi.cpp   ^(security|wave_1007_sweep62_64)\b
 src/security_internal.h   ^(security|wave_1007_sweep62_64)\b
 src/security.cpp          ^(security|wave_1007_sweep62_64)\b
-src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|wave_1007_sweep62_64)\b
+src/iphlpapi.cpp          ^(IP helper|nsi_dns|wave_1007_sweep62_64)\b
 src/rtl.cpp               ^(rtl|wave_1007_sweep62_64)\b
-src/ws2_32_dns.cpp        ^(sockrobust|wave_1007_sweep62_64)\b
-src/menu.cpp              ^(user32ext|wave_1007_sweep62_64)\b
+src/ws2_32_dns.cpp        ^(Winsock robustness|wave_1007_sweep62_64)\b
+src/menu.cpp              ^(user32 resources|wave_1007_sweep62_64)\b
 src/user32_geom.cpp       ^(window|wave_1007_sweep62_64)\b
 src/nls.cpp               ^(kernelext|codepage|wave_1007_sweep62_64)\b
-src/kernel32.cpp          ^(codepage|codepage_utf8|wave_1007_sweep62_64)\b
+src/kernel32.cpp          ^(codepage|codepage utf8|wave_1007_sweep62_64)\b
 src/kernel32_ext.cpp      ^(kernelext|wave_952|wave_1007_sweep62_64)\b
 src/profile.cpp           ^(compat|kernelext|wave_906|wave_1007_sweep62_64)\b
 src/process_env.cpp       ^(process|wave_1007_sweep62_64)\b
@@ -2523,11 +2528,11 @@ src/crypt_cmsg.cpp        ^(crypt32|wave_1015_sweep69_70)\b
 src/crypt_cmsg_encode.cpp ^(crypt32|wave_1015_sweep69_70)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|wave_1015_sweep69_70)\b
 src/crypt_cmsg_internal.h ^(crypt32|wave_1015_sweep69_70)\b
-src/menu.cpp              ^(user32ext|nonclient|user32_docgaps|wave_1015_sweep69_70)\b
-src/user32_ext.cpp        ^(user32ext|ansicompat|wave_859b|wave_1015_sweep69_70)\b
-src/gdi_dc.cpp            ^(gdi|wave_1015_sweep69_70)\b
+src/menu.cpp              ^(user32 resources|nonclient|user32_docgaps|wave_1015_sweep69_70)\b
+src/user32_ext.cpp        ^(user32 resources|ANSI entry points|wave_859b|wave_1015_sweep69_70)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1015_sweep69_70)\b
 src/pathcch.cpp           ^(pathcch|shlwapi|wave_1015_sweep69_70)\b
-src/ws2_32_sock.cpp       ^(sockets|sockmsg|sockext|sockrobust|wave_841|wave_933|wave_1015_sweep69_70)\b
+src/ws2_32_sock.cpp       ^(sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_841|wave_933|wave_1015_sweep69_70)\b
 src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b|wave_1015_sweep69_70)\b
 src/msvcrt_time.cpp       ^(crtconf|crtext|wave_945|wave_1015_sweep69_70)\b
 # wave_1016: Win11 26100 Sweep 71/72 parity
@@ -2540,14 +2545,14 @@ src/crypt_msg.cpp         ^(crypt32|security|hardening_ovf_lp64_478|wave_1016_sw
 src/crypt_asn1.cpp        ^(crypt32|wave_1016_sweep71_72)\b
 src/ole32_moniker.cpp     ^(com_conformance_586|wave_1016_sweep71_72)\b
 src/shlwapi.cpp           ^(shlwapi|wave_1016_sweep71_72)\b
-src/metafile.cpp          ^(gdi|wave_1016_sweep71_72)\b
-src/gdi_dc.cpp            ^(gdi|wave_1016_sweep71_72)\b
-src/gdi_draw.cpp          ^(gdi|wave_1016_sweep71_72)\b
+src/metafile.cpp          ^(gdi32|wave_1016_sweep71_72)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1016_sweep71_72)\b
+src/gdi_draw.cpp          ^(gdi32|wave_1016_sweep71_72)\b
 src/registry.cpp          ^(registry|wave_937|wave_1016_sweep71_72)\b
 src/ntdll.cpp             ^(ntdll|wave_830|ntdll_wcp_timer2_513|wave_1016_sweep71_72)\b
 tests/wave_1018_audit23_24.c ^wave_1018_audit23_24\b
 include/http.h            ^wave_1018_audit23_24\b
-src/http.cpp              ^(winhttp|winhttpws|wininet|wave_1018_audit23_24)\b
+src/http.cpp              ^(WinHTTP|WinHTTP WebSockets|WinINet|wave_1018_audit23_24)\b
 src/winhttp.cpp           ^wave_1018_audit23_24\b
 src/gdi.h                 ^wave_1018_audit23_24\b
 src/gdi.cpp               ^wave_1018_audit23_24\b
@@ -2575,7 +2580,7 @@ src/imm.cpp               ^(ime|wave_1020_sweep73_74)\b
 src/stdctrls.cpp          ^(dialog|combobox|wave_1020_sweep73_74)\b
 src/user32_input.cpp      ^(keyboard|wave_1020_sweep73_74)\b
 src/user32.cpp            ^(window|user32_585|dialog|wave_1020_sweep73_74)\b
-src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|apiset_parity_447|wave_1020_sweep73_74)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|apiset_parity_447|wave_1020_sweep73_74)\b
 src/scrollbar.cpp         ^(nonclient|wave_1020_sweep73_74)\b
 src/controls.cpp          ^(dialog|combobox|wave_1020_sweep73_74)\b
 src/combobox.cpp          ^(combobox|wave_1020_sweep73_74)\b
@@ -2584,9 +2589,9 @@ src/security_aclapi.cpp   ^(security|advapi32_sec_audit_544|wave_1020_sweep73_74
 src/security_internal.h   ^(security|wave_1020_sweep73_74)\b
 src/ntdll_sec_ext.cpp     ^(ntdll_wave5_532|security|wave_1020_sweep73_74)\b
 src/ole32_propset.cpp     ^(storage|wave_1020_sweep73_74)\b
-src/gdi.h                 ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
-src/gdi_dc.cpp            ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
-src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/gdi.h                 ^(gdi32|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
+src/gdi_region.cpp        ^(gdi32|wave_1002_sweep57_58|wave_1020_sweep73_74)\b
 src/formatmsg.cpp         ^(formatmsg|wave_1020_sweep73_74)\b
 tests/wave_1023_go_upstream_v2.c ^wave_1023_go_upstream_v2\b
 src/fiber.cpp             ^(fiber|wave_1023_go_upstream_v2)\b
@@ -2598,7 +2603,7 @@ tests/wave_1025_audit27_28.c ^wave_1025_audit27_28\b
 src/crypt32.cpp           ^(crypt32|p3_sec_442|wave_1025_audit27_28)\b
 src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1025_audit27_28)\b
 src/crypto.cpp            ^(ntdll_ext_433|wave_1025_audit27_28)\b
-src/crypt_chain.cpp       ^(crypt32|authenticode|wave_1025_audit27_28)\b
+src/crypt_chain.cpp       ^(crypt32|Authenticode|wave_1025_audit27_28)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1025_audit27_28)\b
 src/crypt_cmsg.cpp        ^(crypt32|wave_1025_audit27_28)\b
 src/crypt_cmsg_encode.cpp ^(crypt32|wave_1025_audit27_28)\b
@@ -2615,7 +2620,7 @@ src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|export_parity|wave_1026_stub_b
 src/comctl32.cpp          ^(comctl32|comctl32_v6_520|comctl32_conf_602|wave_1026_stub_burn_p1p2)\b
 src/stdctrls.cpp          ^(window|dialog|combobox|user32_585|wave_1026_stub_burn_p1p2)\b
 src/shlwapi_misc.cpp      ^(shlwapi|wave_1026_stub_burn_p1p2)\b
-src/wininet.cpp           ^(wininet|wave_1026_stub_burn_p1p2)\b
+src/wininet.cpp           ^(WinINet|wave_1026_stub_burn_p1p2)\b
 src/msvcrt_math32.cpp     ^(crt|wave_1026_stub_burn_p1p2)\b
 tests/wave_1028_audit29_31.c ^wave_1028_audit29_31\b
 src/kernel32_vm.cpp       ^(vm|wave_1028_audit29_31)\b
@@ -2627,13 +2632,13 @@ src/process.cpp           ^(opengl|wave_1028_audit29_31)\b
 src/process_suspend.cpp   ^wave_1028_audit29_31\b
 src/vulkan.cpp            ^wave_1028_audit29_31\b
 src/wayland_popup.cpp     ^(vkwsi|wave_1028_audit29_31)\b
-src/dirwatch.cpp          ^(dirwatch|wave_1028_audit29_31)\b
-src/iocp.cpp              ^(iocp|dirwatch|wave_1028_audit29_31)\b
-src/ws2_32_sock.cpp       ^(sockmsg|wave_1028_audit29_31)\b
-src/ws2_32_ext.cpp        ^(sockext|netprofm|wave_1028_audit29_31)\b
-src/ws2_32_internal.h     ^(sockets|sockext|wave_1028_audit29_31)\b
-src/iphlpapi.cpp          ^(netprofm|sockext|wave_1028_audit29_31)\b
-src/netlist.h             ^(iphlpapi|netprofm|sockext|wave_1028_audit29_31)\b
+src/dirwatch.cpp          ^(Directory change|wave_1028_audit29_31)\b
+src/iocp.cpp              ^(iocp|Directory change|wave_1028_audit29_31)\b
+src/ws2_32_sock.cpp       ^(message sockets|wave_1028_audit29_31)\b
+src/ws2_32_ext.cpp        ^(Winsock follow-ups|netprofm|wave_1028_audit29_31)\b
+src/ws2_32_internal.h     ^(sockets|Winsock follow-ups|wave_1028_audit29_31)\b
+src/iphlpapi.cpp          ^(netprofm|Winsock follow-ups|wave_1028_audit29_31)\b
+src/netlist.h             ^(IP helper|netprofm|Winsock follow-ups|wave_1028_audit29_31)\b
 src/file.cpp              ^(files|wave_1028_audit29_31)\b
 src/file_path.cpp         ^(files|wave_1028_audit29_31)\b
 src/registry.cpp          ^(registry|wave_1028_audit29_31)\b
@@ -2664,10 +2669,10 @@ src/kernel32_ext.cpp       ^(kernelext|wave_1024_sweep75_76)\b
 src/crypt_asn1.cpp         ^(crypt32|wave_979|wave_1024_sweep75_76)\b
 src/crypt_msg.cpp          ^(crypt32|wave_1024_sweep75_76)\b
 src/crypt_int.h            ^(crypt32|wave_1024_sweep75_76)\b
-src/winhttp.cpp            ^(winhttp|wave_820|wave_1001_sweep53_54|wave_1024_sweep75_76)\b
-src/wininet.cpp            ^(wininet|wave_855|wave_916|wave_1024_sweep75_76)\b
-src/http.cpp               ^(wininet|winhttp|wave_1024_sweep75_76)\b
-include/http.h             ^(wininet|winhttp|wave_1024_sweep75_76)\b
+src/winhttp.cpp            ^(WinHTTP|wave_820|wave_1001_sweep53_54|wave_1024_sweep75_76)\b
+src/wininet.cpp            ^(WinINet|wave_855|wave_916|wave_1024_sweep75_76)\b
+src/http.cpp               ^(WinINet|WinHTTP|wave_1024_sweep75_76)\b
+include/http.h             ^(WinINet|WinHTTP|wave_1024_sweep75_76)\b
 src/gdiplus.cpp            ^(gdiplus|wave_1024_sweep75_76)\b
 src/gdiplus_draw.cpp       ^(gdiplus|wave_1024_sweep75_76)\b
 # wave_1027: Win11 26100 parity for Sweep Packs 77 and 78
@@ -2675,10 +2680,10 @@ tests/wave_1027_sweep77_78.c ^wave_1027_sweep77_78\b
 src/pathcch.cpp           ^(pathcch|shlwapi|wave_1027_sweep77_78)\b
 src/comdlg.cpp            ^(filedlg|shellns_590|wave_1027_sweep77_78)\b
 src/crypto_ncrypt.inc     ^(ncrypt|wave_1027_sweep77_78)\b
-src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1027_sweep77_78)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler DXBC|wave_1027_sweep77_78)\b
 src/shell_ext.cpp         ^(crash_sweep_642|wave_1027_sweep77_78)\b
 src/dnsapi.cpp            ^(nsi_dns|wave_1027_sweep77_78)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1027_sweep77_78)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1027_sweep77_78)\b
 src/ntdll_rtl_ext.cpp     ^(ntdll|rtl|wave_905|wave_954|wave_1027_sweep77_78)\b
 src/rtl.cpp               ^(rtl|ntdll|wave_1027_sweep77_78)\b
 src/user32_geom.cpp       ^(window|dshow|wave_1027_sweep77_78)\b
@@ -2700,7 +2705,7 @@ src/shell_ext.cpp         ^(p3_shell32_444|wave_1031_stub_burn_w2)\b
 src/builtin_programs.cpp  ^wave_912\b
 # Wave 1030: Win11 26100 Sweep 80 parity + MSXML detached-child UAF (Audit #34)
 tests/wave_1030_sweep80_msxml.c ^wave_1030_sweep80_msxml\b
-src/msxml.cpp             ^(msxml|redist_msxml|wave_1030_sweep80_msxml)\b
+src/msxml.cpp             ^(msxml|redist msxml|wave_1030_sweep80_msxml)\b
 src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1030_sweep80_msxml)\b
 src/crypt_asn1.cpp        ^(crypt32|wave_1030_sweep80_msxml)\b
 src/crypt_int.h           ^(crypt32|wave_1030_sweep80_msxml)\b
@@ -2718,7 +2723,7 @@ src/shell32_ns.h          ^(shellns_590|p3_shell32_444|wave_1030_sweep80_msxml)\
 # wave_1033: IDWriteTextLayout1/2/3, IDWriteTextFormat2
 tests/wave_1033_dwrite_textlayout123.c ^wave_1033_dwrite_textlayout123\b
 src/dwrite_layout.cpp     ^(dwrite|dwrite2|dwrite3|wave_955|wave_1009_sweep59_60|wave_1033_dwrite_textlayout123)\b
-src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123)
+src/dwrite.h              ^(dwrite|dwrite2|dwrite3|wave_1033_dwrite_textlayout123)\b
 # wave_1034: Direct2D DXGI and transformed image sources (src/d2d1_ink.cpp; drawn through the effect and bitmap paths)
 tests/wave_1034_d2d1_imgsrc.c ^wave_1034_d2d1_imgsrc\b
 src/d2d1*                 ^wave_1034_d2d1_imgsrc\b
@@ -2737,11 +2742,11 @@ src/shell_fileop.cpp      ^(shfileop|wave_1032_reparse_symlink_junction)\b
 # wave_1037: P1 media / P2 install exports (msi source list, package code, missing file, SID change, disk space;
 # mfplat IStream over a byte stream, local handler queries, MFClearLocalMFTs; sfc protected files)
 tests/wave_1037_p1_media_install.c ^wave_1037_p1_media_install\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_1037_p1_media_install)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_1037_p1_media_install)\b
-src/msi_ext.cpp           ^(msi|msi_patch|wave_1037_p1_media_install)\b
-src/msi_remote.cpp        ^(msi|msi_patch|wave_1037_p1_media_install)\b
-src/msi.h                 ^(msi|msi_patch|wave_1037_p1_media_install)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_1037_p1_media_install)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_1037_p1_media_install)\b
+src/msi_ext.cpp           ^(msi|msi patches|wave_1037_p1_media_install)\b
+src/msi_remote.cpp        ^(msi|msi patches|wave_1037_p1_media_install)\b
+src/msi.h                 ^(msi|msi patches|wave_1037_p1_media_install)\b
 src/mfsource.cpp          ^(mfplat|mfsession|wave_1037_p1_media_install)\b
 src/mftransform.cpp       ^(mfplat|wave_1037_p1_media_install)\b
 src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_1037_p1_media_install)\b
@@ -2764,12 +2769,12 @@ src/tdh.cpp               ^wave_1038_crt_winrt_diag\b
 src/dbghelp.cpp           ^wave_1038_crt_winrt_diag\b
 src/crt_legacy.cpp        ^wave_1038_crt_winrt_diag\b
 tests/wave_1035_stub_burn_w3.c ^wave_1035_stub_burn_w3\b
-include/http.h            ^(wininet|winhttp|wave_1035_stub_burn_w3)\b
-src/http.cpp              ^(wininet|winhttp|wave_1035_stub_burn_w3)\b
-src/wininet.cpp           ^(wininet|wave_1035_stub_burn_w3)\b
+include/http.h            ^(WinINet|WinHTTP|wave_1035_stub_burn_w3)\b
+src/http.cpp              ^(WinINet|WinHTTP|wave_1035_stub_burn_w3)\b
+src/wininet.cpp           ^(WinINet|wave_1035_stub_burn_w3)\b
 src/urlmon.cpp            ^(urlmon|wave_1035_stub_burn_w3)\b
 src/ordinals_win26100.cpp ^(urlmon|wave_1035_stub_burn_w3)\b
-src/kernel32_ext.cpp      ^(kernelext|wave_873|user32ext|wave_1035_stub_burn_w3)\b
+src/kernel32_ext.cpp      ^(kernelext|wave_873|user32 resources|wave_1035_stub_burn_w3)\b
 src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|wave_1035_stub_burn_w3)\b
 src/ntdll_nls_ext.cpp     ^(ntdll_wave5_532|wave_1035_stub_burn_w3)\b
 src/dnsapi.cpp            ^(nsi_dns|wave_1035_stub_burn_w3)\b
@@ -2777,13 +2782,13 @@ src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|wave_1035_stub_burn_
 # Wave 1039 (libuv v1.51.0 upstream suite: unspecified connect, oversize datagram, directory reads, symlink loop,
 # disk free space, mkdir names, pipe state on files, empty TMP, a removed watched directory, headless console)
 tests/wave_1039_libuv_v1.c ^wave_1039_libuv_v1\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockrobust|wave_1039_libuv_v1)\b
+src/ws2_32.cpp            ^(sockets|async sockets|Winsock robustness|wave_1039_libuv_v1)\b
 src/file.cpp              ^(files|wave_1039_libuv_v1)\b
 src/file_path.cpp         ^(files|wave_1039_libuv_v1)\b
 src/process_env.cpp       ^(process|wave_1039_libuv_v1)\b
 src/shell_fileop.cpp      ^(shfileop|wave_1039_libuv_v1)\b
 src/pipe.cpp              ^(pipe|wave_1039_libuv_v1)\b
-src/dirwatch.cpp          ^(dirwatch|wave_1039_libuv_v1)\b
+src/dirwatch.cpp          ^(Directory change|wave_1039_libuv_v1)\b
 src/console_input.cpp     ^(console|wave_1039_libuv_v1|test_p2_conhost_tty_heap_1440)\b
 src/console_output.cpp    ^(console|wave_1039_libuv_v1)\b
 # fingerprint.sh: the session svchost keeps the test host identity (keep_env: TITANIA_FP_ROOT/TITANIA_FP_VOLDEV)
@@ -2828,19 +2833,19 @@ src/iphlpapi.cpp          ^wave_1047_aoe3de_bcast_seh\b
 tests/wave_1042_wine_conf_core.c ^wave_1042_wine_conf_core\b
 src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core)\b
 src/user32_input.cpp      ^(cursoricon|wave_1042_wine_conf_core)\b
-src/ansi_compat.cpp       ^(ansicompat|wave_1042_wine_conf_core)\b
+src/ansi_compat.cpp       ^(ANSI entry points|wave_1042_wine_conf_core)\b
 src/spawn.cpp             ^(process|threads|wave_1042_wine_conf_core)\b
 # wave_1040: Win11 26100 parity for Sweep Packs 81 and 82
 tests/wave_1040_sweep81_82.c ^wave_1040_sweep81_82\b
 src/ntdll_vm.cpp          ^(ntdll|vm|wave_1028_audit29_31|wave_1040_sweep81_82)\b
 src/kernel32_vm.cpp       ^(vm|wave_1040_sweep81_82)\b
-src/dirwatch.cpp          ^(dirwatch|wave_1040_sweep81_82)\b
+src/dirwatch.cpp          ^(Directory change|wave_1040_sweep81_82)\b
 src/crypt_asn1.cpp        ^(crypt32|wave_1025_audit27_28|wave_1040_sweep81_82)\b
 src/crypt_msg.cpp         ^(crypt32|security|wave_1040_sweep81_82)\b
 src/crypto.cpp            ^(security|wave_1040_sweep81_82)\b
 src/security.cpp          ^(security|wave_1040_sweep81_82)\b
 src/comctl32.cpp          ^(comctl32|wave_1040_sweep81_82)\b
-src/stdctrls.cpp          ^(user32ext|dialog|wave_1040_sweep81_82)\b
+src/stdctrls.cpp          ^(user32 resources|dialog|wave_1040_sweep81_82)\b
 src/msi_db.cpp            ^(msi|wave_1040_sweep81_82)\b
 src/msi_api.cpp           ^(msi|wave_1040_sweep81_82)\b
 src/msi.h                 ^(msi|wave_1040_sweep81_82)\b
@@ -2851,13 +2856,13 @@ src/qedit.cpp             ^(dshow|wave_1040_sweep81_82)\b
 src/msvcrt.cpp            ^(crtext|crtconf|wave_1040_sweep81_82)\b
 src/msvcrt_mbcs.cpp       ^(crt|codepage|wave_1040_sweep81_82)\b
 src/d2d1_svg.cpp          ^(d2d1_svg)\b
-src/wininet.cpp           ^(wininet|wave_907|wave_1040_sweep81_82)\b
-src/http.cpp              ^(wininet|wave_1040_sweep81_82)\b
-include/http.h            ^(wininet|winhttp|wave_1040_sweep81_82)\b
+src/wininet.cpp           ^(WinINet|wave_907|wave_1040_sweep81_82)\b
+src/http.cpp              ^(WinINet|wave_1040_sweep81_82)\b
+include/http.h            ^(WinINet|WinHTTP|wave_1040_sweep81_82)\b
 src/urlmon.cpp            ^(urlmon|wave_1040_sweep81_82)\b
-src/gdi_text.cpp          ^(gdi|gdifont|wave_1040_sweep81_82)\b
-src/gdi.cpp               ^(gdi|wave_1040_sweep81_82)\b
-src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_1040_sweep81_82)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|wave_1040_sweep81_82)\b
+src/gdi.cpp               ^(gdi32|wave_1040_sweep81_82)\b
+src/metafile.cpp          ^(gdi32|gdi_font_emf_558|wave_1040_sweep81_82)\b
 # wave_1048: MMDevices endpoint store before the first enumerator (registry open hook), one svchost.exe per svchost group
 tests/wave_1048_mmdevices_svchost.c ^wave_1048_mmdevices_svchost\b
 src/audio.cpp             ^wave_1048_mmdevices_svchost\b
@@ -2889,7 +2894,7 @@ src/user32_msg.cpp        ^wave_1052_bdo_focus_input\b
 src/user32_events.cpp     ^(wave_1052_bdo_focus_input|user32_hooks|keyboard|dinput)\b
 src/wayland_input.cpp     ^(wave_1052_bdo_focus_input|keyboard)\b
 src/dinput.cpp            ^(wave_1052_bdo_focus_input|keyboard)\b
-tests/wave_1052_bdo_focus_input.c ^wave_1052_bdo_focus_input
+tests/wave_1052_bdo_focus_input.c ^wave_1052_bdo_focus_input\b
 src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge)\b
 src/wayland_clipboard.cpp ^wave_1053_clip_shm_bridge\b
 tests/wave_1053_clip_shm_bridge.c ^(wave_1053_clip_shm_bridge\b|clipboard with a native)
@@ -3002,12 +3007,12 @@ src/winhttp.cpp           ^wave_1063_wine_conf_http_wic\b
 src/wininet.cpp           ^wave_1063_wine_conf_http_wic\b
 src/http.cpp              ^wave_1063_wine_conf_http_wic\b
 tests/wave_1061_wine_conf_crypt32.c ^wave_1061_wine_conf_crypt32\b
-src/crypt_chain.cpp       ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+src/crypt_chain.cpp       ^(crypt32|Authenticode|wave_1061_wine_conf_crypt32)\b
 src/crypt_asn1.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt_keys.cpp        ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/crypt32.cpp           ^(crypt32|wave_1061_wine_conf_crypt32)\b
 src/cryptnet.cpp          ^(wintrust_cryptnet|wave_1061_wine_conf_crypt32)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1061_wine_conf_crypt32)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wave_1061_wine_conf_crypt32)\b
 # wave_1069: BO4 live run: WMI association classes on SELECT, KUSER MitigationPolicies/SharedDataFlags, Session Manager\kernel values, per-thread relay ring
 tests/wave_1069_bo4_wmi_kuser_diag.c ^wave_1069_bo4_wmi_kuser_diag\b
 src/wmi.cpp               ^(wmi|game_p0_540|wave_1069_bo4_wmi_kuser_diag)\b
@@ -3042,8 +3047,8 @@ tests/wave_1065_sweep83_86_gfx_ui.c ^wave_1065_sweep83_86_gfx_ui\b
 src/listview.cpp          ^(comctl32|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
 src/toolbar.cpp           ^(comctl32|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
 src/gdiplus_region.cpp    ^(gdiplus|gdiplusext|wave_1044_sweep83_84|wave_1065_sweep83_86_gfx_ui)\b
-src/gdi_dc.cpp            ^(gdi|wave_1015_sweep69_70|wave_1065_sweep83_86_gfx_ui)\b
-src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1065_sweep83_86_gfx_ui)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1015_sweep69_70|wave_1065_sweep83_86_gfx_ui)\b
+src/gdi_draw.cpp          ^(gdi32|wave_1041_sweep75_80_tail|wave_1065_sweep83_86_gfx_ui)\b
 src/cursoricon.cpp        ^(cursoricon|wave_1042_wine_conf_core|wave_1065_sweep83_86_gfx_ui)\b
 # wave_1072: AoE3:DE: __wine_dbg_output to TITANIA_LOG, its unfinished line and the caller chain at MessageBox
 tests/wave_1072_dbglog_msgbox.c ^wave_1072_dbglog_msgbox\b
@@ -3094,7 +3099,7 @@ tests/wave_1078_sweep85_86_tail_ui.c ^wave_1078_sweep85_86_tail_ui\b
 src/urlmon.cpp            ^(urlmon|wave_1035_stub_burn_w3|wave_1078_sweep85_86_tail_ui)\b
 src/uxtheme_ext.cpp       ^(wave_1036_stub_burn_w4|win26100_errcodes_767|wave_1078_sweep85_86_tail_ui)\b
 src/comctl32.cpp          ^(comctl32|wave_1036_stub_burn_w4|wave_1078_sweep85_86_tail_ui)\b
-src/ansi_compat.cpp       ^(ansicompat|wave_890|wave_1042_wine_conf_core|wave_1078_sweep85_86_tail_ui)\b
+src/ansi_compat.cpp       ^(ANSI entry points|wave_890|wave_1042_wine_conf_core|wave_1078_sweep85_86_tail_ui)\b
 # wave_1073: Wine ole32:compobj/marshal + oleaut32:vartype conformance (CY exactness, BSTR realloc aliasing, StdFont registry, suspended class objects)
 tests/wave_1073_wine_conf_ole_rpc.c ^wave_1073_wine_conf_ole_rpc\b
 src/oleaut32.cpp          ^(oleaut32|com_conformance_586|wave_1073_wine_conf_ole_rpc)\b
@@ -3114,14 +3119,14 @@ tests/wave_1076_audit41_objnew_oom.c ^wave_1076_audit41_objnew_oom\b
 src/comm.cpp              ^(comm|wave_1076_audit41_objnew_oom)\b
 src/console_output.cpp    ^(console|wave_1076_audit41_objnew_oom)\b
 src/debugapi.cpp          ^(debugapi|wave_1076_audit41_objnew_oom)\b
-src/dirwatch.cpp          ^(dirwatch|wave_1076_audit41_objnew_oom)\b
+src/dirwatch.cpp          ^(Directory change|wave_1076_audit41_objnew_oom)\b
 src/diskdev.cpp           ^(files|wave_1076_audit41_objnew_oom)\b
 src/file_map.cpp          ^(vm|shared|wave_1076_audit41_objnew_oom)\b
 src/file_path.cpp         ^(files|wave_1076_audit41_objnew_oom)\b
 src/hid.cpp               ^(hid|wave_1076_audit41_objnew_oom)\b
 src/iocp.cpp              ^(iocp|wave_1076_audit41_objnew_oom)\b
 src/threadpool.cpp        ^(iocp|threads|wave_1076_audit41_objnew_oom)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1076_audit41_objnew_oom)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1076_audit41_objnew_oom)\b
 src/kernel32_ext.cpp      ^(kernelext|wave_1076_audit41_objnew_oom)\b
 src/kernel32_more.cpp     ^(files|wave_1076_audit41_objnew_oom)\b
 src/pipe.cpp              ^(pipe|wave_1076_audit41_objnew_oom)\b
@@ -3134,7 +3139,7 @@ src/spawn.cpp             ^(process|wave_1076_audit41_objnew_oom)\b
 src/wayland_popup.cpp     ^wave_1076_audit41_objnew_oom\b
 src/ws2_32.cpp            ^(sockets|wave_1076_audit41_objnew_oom)\b
 src/ws2_32_sock.cpp       ^(sockets|wave_1076_audit41_objnew_oom)\b
-src/ws2_32_afd.cpp        ^(afd|wave_1076_audit41_objnew_oom)\b
+src/ws2_32_afd.cpp        ^(.Device.Afd|wave_1076_audit41_objnew_oom)\b
 src/xusb.cpp              ^(xusb|wave_1076_audit41_objnew_oom)\b
 src/ntdll.cpp             ^(ntdll|debugapi|wave_1076_audit41_objnew_oom)\b
 # wave_1079: Audit #42: TITANIA_XINPUT=0 also hides the pads from XInputGetKeystroke
@@ -3169,8 +3174,8 @@ src/ole32_moniker.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
 src/ole32_propset.cpp     ^wave_1086_wine_conf_storage_rpc_xml\b
 # wave_1084: real MDI (MDICLIENT, DefFrameProc, DefMDIChildProc, TranslateMDISysAccel) and SetMenu on a child window
 tests/wave_1084_user32_mdi_menu.c ^wave_1084_user32_mdi_menu\b
-src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu)\b
-src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1084_user32_mdi_menu)\b
+src/controls.cpp          ^(user32 resources|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu)\b
+src/menu.cpp              ^(user32 resources|nonclient|user32_585|wave_1084_user32_mdi_menu)\b
 # wave_1085: Wine kernel32:locale burn-down: EnumSystemLocales flags, neutral locales, locale ANSI code pages, IDN labels
 tests/wave_1085_wine_conf_nls_locale.c ^wave_1085_wine_conf_nls_locale\b
 src/nls.cpp               ^wave_1085_wine_conf_nls_locale\b
@@ -3189,16 +3194,16 @@ src/seh32.cpp             ^(seh32|wave_1088_audit44_core_heap_seh_vm)\b
 src/ntdll_vm.cpp          ^(vm|wave_1088_audit44_core_heap_seh_vm)\b
 # Wave 1090 (Wine secur32:ntlm: NTLMv2 client against real servers, MS-NLMP sign/seal)
 tests/wave_1090_wine_conf_crypto_trust_sec.c ^wave_1090_wine_conf_crypto_trust_sec\b
-src/schannel.cpp          ^(wave_1090_wine_conf_crypto_trust_sec|wave_1002_ntlm_cab|wave_852|wave_813|schannel|security)\b
+src/schannel.cpp          ^(wave_1090_wine_conf_crypto_trust_sec|wave_1002_ntlm_cab|wave_852|wave_813|Schannel|security)\b
 # wave_1096: Wine conformance ucrtbase/msvcrt: clock() starts at the program's load
 tests/wave_1096_wine_conf_ucrt_msvcrt.c ^wave_1096_wine_conf_ucrt_msvcrt\b
 src/msvcrt_time.cpp       ^wave_1096_wine_conf_ucrt_msvcrt\b
 src/loader.cpp            ^wave_1096_wine_conf_ucrt_msvcrt\b
 # wave_1091: Wine iphlpapi/winhttp/wininet conformance fixes (ICMP errors, routes, owner module, last error, credentials, Keep-Alive)
 tests/wave_1091_wine_conf_net_http_dns.c ^wave_1091_wine_conf_net_http_dns\b
-src/iphlpapi.cpp          ^(iphlpapi|realgame_644|wave_1091_wine_conf_net_http_dns)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
-src/wininet.cpp           ^(wininet|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
+src/iphlpapi.cpp          ^(IP helper|realgame_644|wave_1091_wine_conf_net_http_dns)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
+src/wininet.cpp           ^(WinINet|wave_1063_wine_conf_http_wic|wave_1091_wine_conf_net_http_dns)\b
 # wave_1093: Wine comctl32 conformance (tooltips, list view, toolbar, propsheet leak)
 tests/wave_1093_wine_conf_comctl32.c ^wave_1093_wine_conf_comctl32\b
 src/tooltips.cpp          ^(comctl32|comctl32_conf_602|wave_892|wave_1044_sweep83_84|wave_1093_wine_conf_comctl32)\b
@@ -3270,9 +3275,9 @@ src/registry.cpp          ^wave_1107_winreg_nt_reg_tx\b
 src/ntdll.cpp             ^wave_1107_winreg_nt_reg_tx\b
 # wave_1102: sweep88 ws2_ext_io (ConnectEx family, TransmitFile offset/range), ReactOS getnameinfo/getservbyname, AFD overlapped handles
 tests/wave_1102_sweep88_ws2_dns_afd.c ^wave_1102_sweep88_ws2_dns_afd\b
-src/ws2_32_ext.cpp        ^(sockext|wave_1102_sweep88_ws2_dns_afd)\b
-src/ws2_32_dns.cpp        ^(sockmsg|sockrobust|wave_1102_sweep88_ws2_dns_afd)\b
-src/ws2_32_afd.cpp        ^(afd|wave_948|wave_1102_sweep88_ws2_dns_afd)\b
+src/ws2_32_ext.cpp        ^(Winsock follow-ups|wave_1102_sweep88_ws2_dns_afd)\b
+src/ws2_32_dns.cpp        ^(message sockets|Winsock robustness|wave_1102_sweep88_ws2_dns_afd)\b
+src/ws2_32_afd.cpp        ^(.Device.Afd|wave_948|wave_1102_sweep88_ws2_dns_afd)\b
 # wave_1109: sweep88 ws2_ext_io Win11 26100 rows (AcceptEx/ConnectEx context, TF_REUSE_SOCKET rebind, WSARecvMsg CTRUNC length, misuse, WSAPoll NVAL, TCP IP_TOS/SO_SNDBUF, TTL 128) + UDP STATUS_PORT_UNREACHABLE
 tests/wave_1109_sweep88_ws2_sock_udp.c ^wave_1109_sweep88_ws2_sock_udp\b
 src/ws2_32.cpp            ^wave_1109_sweep88_ws2_sock_udp\b
@@ -3339,15 +3344,15 @@ src/sync.cpp              ^(sync|fiber|ntdll_wcp_timer2_513|wave_1113_sweep90_gd
 src/iocp.cpp              ^(iocp|wave_1098_sweep88_console_ole_iocp|wave_1113_sweep90_gdi_job_fiber)\b
 src/file.cpp              ^(files|iocp|wave_1098_sweep88_console_ole_iocp|wave_1113_sweep90_gdi_job_fiber)\b
 src/spawn.cpp             ^(process|wave_1051_sweep83_84_job_sd|wave_1113_sweep90_gdi_job_fiber)\b
-src/gdi_region.cpp        ^(gdi|wave_946|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
-src/gdi_draw.cpp          ^(gdi|wave_1041_sweep75_80_tail|wave_1113_sweep90_gdi_job_fiber)\b
-src/gdi_dc.cpp            ^(gdi|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
-src/gdi_text.cpp          ^(gdi|gdifont|gdi_font_emf_558|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_region.cpp        ^(gdi32|wave_946|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_draw.cpp          ^(gdi32|wave_1041_sweep75_80_tail|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1020_sweep73_74|wave_1113_sweep90_gdi_job_fiber)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|gdi_font_emf_558|wave_1113_sweep90_gdi_job_fiber)\b
 # wave_1117: Win11 26100 sweep90 u32_mdi_dlg (MDI state/menus, CheckMenuRadioItem first>last, Edit EM_LIMITTEXT)
 tests/wave_1117_sweep90_u32_mdi_dlg.c ^wave_1117_sweep90_u32_mdi_dlg\b
-src/controls.cpp          ^(user32ext|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
-src/menu.cpp              ^(user32ext|nonclient|user32_585|wave_1015_sweep69_70|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
-src/stdctrls.cpp          ^(user32ext|dialog|wave_1040_sweep81_82|wave_1117_sweep90_u32_mdi_dlg)\b
+src/controls.cpp          ^(user32 resources|user32_585|codepage|wlhints|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/menu.cpp              ^(user32 resources|nonclient|user32_585|wave_1015_sweep69_70|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/stdctrls.cpp          ^(user32 resources|dialog|wave_1040_sweep81_82|wave_1117_sweep90_u32_mdi_dlg)\b
 # wave_1116: BDO clipboard (focus re-send of the unchanged selection vs a window-less copy; text synthesis) + GetKeyNameText scan 0x7F
 tests/wave_1116_bdo_clip_kbd.c ^wave_1116_bdo_clip_kbd\b
 src/clipboard.cpp         ^(clipboard|wave_1053_clip_shm_bridge|wave_1116_bdo_clip_kbd)\b
@@ -3388,7 +3393,7 @@ src/file_path.cpp         ^(files|wave_1095_reactos_nt_k32_ws2|wave_1121_cpython
 tests/wave_1118_sweep90_crt_ucrt_math.c ^wave_1118_sweep90_crt_ucrt_math\b
 src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
 src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
-src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977|wave_1118_sweep90_crt_ucrt_math)\b
+src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|wave_1096_wine_conf_ucrt_msvcrt|wave_1118_sweep90_crt_ucrt_math|wave_953|wave_977)\b
 # wave_1126: msvcrt vs ucrtbase _wcstombs_l C-locale size query (sweep90 023/172), DirectShow AudioRenderer paused buffering, kernelext UTF-8 partial surrogate split
 tests/wave_1126_msvcrt_dshow_kernelext.c ^wave_1126_msvcrt_dshow_kernelext\b
 src/msvcrt_str.cpp        ^wave_1126_msvcrt_dshow_kernelext\b
@@ -3415,11 +3420,11 @@ src/mapi32.cpp            ^wave_1127_memfd_exec_shortread_siblings\b
 src/redist_dotnet.cpp     ^wave_1127_memfd_exec_shortread_siblings\b
 # wave_1129: CI -Werror fixes (iphlpapi ParseNetworkString + actctx FindActCtxSectionStringW)
 tests/wave_1129_ci_werror_iphlpapi_actctx.c ^wave_1129_ci_werror_iphlpapi_actctx\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1129_ci_werror_iphlpapi_actctx)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1129_ci_werror_iphlpapi_actctx)\b
 src/actctx.cpp            ^(sxs|compat|wave_1129_ci_werror_iphlpapi_actctx)\b
 # wave_1123: ReactOS gdi32:CreateFontIndirect, user32:RegisterClassEx ScrollBar, imm32 stale ime_event race
 tests/wave_1123_reactos_font_regclass_imm.c ^wave_1123_reactos_font_regclass_imm\b
-src/gdi_text.cpp          ^(gdifont|gdi|wave_1123_reactos_font_regclass_imm)\b
+src/gdi_text.cpp          ^(gdifont|gdi32|wave_1123_reactos_font_regclass_imm)\b
 src/user32.cpp            ^(window|user32_585|wave_1020_sweep73_74|wave_1123_reactos_font_regclass_imm)\b
 src/imm.cpp               ^(ime|msgqueue|wave_1123_reactos_font_regclass_imm)\b
 # wave_1128: write_at_end 64-bit loop, nt_scatter_gather/read_mem64, rtl_path UNC collapse, wave_1032:436
@@ -3431,8 +3436,8 @@ src/rtl_path.cpp          ^(files|ntdll|rtl|wave_1095_reactos_nt_k32_ws2|wave_11
 tests/wave_1120_cpython_reactos_pipe_async_vol.c ^wave_1120_cpython_reactos_pipe_async_vol\b
 src/pipe.cpp              ^(pipe|iocp|wave_1104_cpython_mio_pipe_vol|wave_1120_cpython_reactos_pipe_async_vol)\b
 src/iocp.cpp              ^(iocp|pipe|wave_1120_cpython_reactos_pipe_async_vol)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockext|wave_1120_cpython_reactos_pipe_async_vol)\b
-src/ws2_32_sock.cpp       ^(sockets|sockasync|sockext|wave_841|wave_1120_cpython_reactos_pipe_async_vol)\b
+src/ws2_32.cpp            ^(sockets|async sockets|Winsock follow-ups|wave_1120_cpython_reactos_pipe_async_vol)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|Winsock follow-ups|wave_841|wave_1120_cpython_reactos_pipe_async_vol)\b
 src/ntdll_thread.cpp      ^(threads|wave_1120_cpython_reactos_pipe_async_vol)\b
 src/builtin_programs.cpp  ^(builtinprog|wave_1120_cpython_reactos_pipe_async_vol)\b
 # wave_1124: ARC Raiders runtime.dll: host bridge stack for tt_ntb_bridge, guest-stack scratch, read-only .rdata IMPORT+IAT on kernelbase.dll
@@ -3459,18 +3464,18 @@ src/mfplat.cpp            ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b
 src/mfformat.cpp          ^(mfplat|mfsession|wave_1131_fuzz_parser_fixes)\b
 # wave_1132: Win11 26100 sweep91 u32_winpos_zorder + gdi_dc_clip_xform
 tests/wave_1132_sweep91_u32_gdi.c ^wave_1132_sweep91_u32_gdi\b
-src/gdi_misc.cpp          ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
-src/gdi_region.cpp        ^(gdi|wave_1002_sweep57_58|wave_1024_sweep75_76|wave_813|wave_1132_sweep91_u32_gdi)\b
-src/gdi_dc.cpp            ^(gdi|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
-src/user32.cpp            ^(window|user32ext|nonclient|wave_1132_sweep91_u32_gdi)\b
-src/user32_window.cpp     ^(window|user32ext|wave_813|wave_832|wave_946|wave_980|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
-src/user32_geom.cpp       ^(window|user32ext|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
-src/user32_events.cpp     ^(window|user32ext|wave_1132_sweep91_u32_gdi)\b
-src/user32_misc.cpp       ^(user32ext|wave_1132_sweep91_u32_gdi)\b
+src/gdi_misc.cpp          ^(gdi32|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
+src/gdi_region.cpp        ^(gdi32|wave_1002_sweep57_58|wave_1024_sweep75_76|wave_813|wave_1132_sweep91_u32_gdi)\b
+src/gdi_dc.cpp            ^(gdi32|wave_1113_sweep90_gdi_job_fiber|wave_1132_sweep91_u32_gdi)\b
+src/user32.cpp            ^(window|user32 resources|nonclient|wave_1132_sweep91_u32_gdi)\b
+src/user32_window.cpp     ^(window|user32 resources|wave_813|wave_832|wave_946|wave_980|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
+src/user32_geom.cpp       ^(window|user32 resources|nonclient|wave_813|wave_832|wave_1132_sweep91_u32_gdi|wave_1140_sweep91_u32_spi_polish)\b
+src/user32_events.cpp     ^(window|user32 resources|wave_1132_sweep91_u32_gdi)\b
+src/user32_misc.cpp       ^(user32 resources|wave_1132_sweep91_u32_gdi)\b
 # wave_1133: sweep91 win11_wineism_probes + ole_moniker_bind + nt_sec_tok_acl
 tests/wave_1133_sweep91_wineism_ole_sec.c ^wave_1133_sweep91_wineism_ole_sec\b
 src/atom.cpp              ^(atom|wave_1133_sweep91_wineism_ole_sec)\b
-src/user32.cpp            ^(window|user32ext|wave_1133_sweep91_wineism_ole_sec)\b
+src/user32.cpp            ^(window|user32 resources|wave_1133_sweep91_wineism_ole_sec)\b
 src/kernel32.cpp          ^(threads|kernelext|wave_1133_sweep91_wineism_ole_sec)\b
 src/dbghelp.cpp           ^(dbghelp|wave_1067_abseil_dbghelp_pdb|wave_1133_sweep91_wineism_ole_sec)\b
 src/scrollbar.cpp         ^(compat|comctl32|wave_1133_sweep91_wineism_ole_sec)\b
@@ -3487,7 +3492,7 @@ src/advapi32_ext.cpp      ^(security|p3_sec_442|wave_1133_sweep91_wineism_ole_se
 tests/wave_1136_llvm_openssl_curl_parity.c ^wave_1136_llvm_openssl_curl_parity\b
 src/file_path.cpp         ^(files|wave_1074_audit40_runtime_oom|wave_1136_llvm_openssl_curl_parity)\b
 src/normaliz.cpp          ^(compat|kernelext|hardening_safe_cstrnlen_481|wave_1136_llvm_openssl_curl_parity)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockext|sockrobust|afd|wave_1120_cpython_reactos_pipe_async_vol|wave_1136_llvm_openssl_curl_parity)\b
+src/ws2_32.cpp            ^(sockets|async sockets|Winsock follow-ups|Winsock robustness|.Device.Afd|wave_1120_cpython_reactos_pipe_async_vol|wave_1136_llvm_openssl_curl_parity)\b
 # wave_1138: Sweep 94 Win11 26100 parity (websocket, odbc32, wldap32, wic, avifil32)
 tests/wave_1138_sweep94_ws_odbc_ldap_avi_wic.c ^wave_1138_sweep94_ws_odbc_ldap_avi_wic\b
 src/websocket.cpp         ^(WinHTTP|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
@@ -3502,11 +3507,11 @@ src/msvcrt_printf.cpp     ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_cryp
 src/msvcrt_scanf.cpp      ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/msvcrt_io.cpp         ^(crt|crtconf|crtext|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/actctx.cpp            ^(sxs|k32conf_584|followups_589|compat|wave_906|wave_1134_sweep92_crt_actctx_crypt_sh)\b
-src/loader.cpp            ^(unload|loader_reentrant|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
-src/loader_api.cpp        ^(unload|loader_reentrant|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
-src/kernel32_ext.cpp      ^(kernelext|dllpath|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/loader.cpp            ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/loader_api.cpp        ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/kernel32_ext.cpp      ^(kernelext|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/crypt32.cpp           ^(crypt32|wave_1134_sweep92_crt_actctx_crypt_sh)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wave_1134_sweep92_crt_actctx_crypt_sh)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/crypt_asn1.cpp        ^(crypt32|msasn1|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/shlwapi_str.cpp       ^(shlwapi|wave_1024_sweep75_76|wave_1134_sweep92_crt_actctx_crypt_sh)\b
 src/shlwapi_url.cpp       ^(shlwapi|wave_1134_sweep92_crt_actctx_crypt_sh)\b
@@ -3539,7 +3544,7 @@ tests/wave_1144_sweep96_asn1_etw_dcomp.c ^wave_1144_sweep96_asn1_etw_dcomp\b
 src/msasn1.cpp            ^(msasn1|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/cryptxml.cpp          ^(wintrust_cryptnet|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_868|wave_889|wave_998|wave_1144_sweep96_asn1_etw_dcomp)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_936|wave_1144_sweep96_asn1_etw_dcomp)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wintrust_cryptnet|wave_936|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/wevtapi.cpp           ^(eventlog|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/tdh.cpp               ^(etw|wave_1144_sweep96_asn1_etw_dcomp)\b
 src/dcomp.cpp             ^(dcomp|p2_ui_435|wave_856|wave_928|wave_999|wave_1144_sweep96_asn1_etw_dcomp)\b
@@ -3555,9 +3560,9 @@ src/pipe.cpp              ^(pipe|wave_1077_tokio_mio_afd_pipe|wave_1143_go_stdli
 src/process.cpp           ^(process|files|wave_1143_go_stdlib_os_root)\b
 src/process_env.cpp       ^(process|files|wave_1143_go_stdlib_os_root)\b
 src/kernel32_ext.cpp      ^(kernelext|files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
-src/ws2_32_ext.cpp        ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
-src/ws2_32_sock.cpp       ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
-src/ws2_32_ws1.cpp        ^(sockets|sockext|sockasync|sockmsg|afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_ext.cpp        ^(sockets|Winsock follow-ups|async sockets|message sockets|.Device.Afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_sock.cpp       ^(sockets|Winsock follow-ups|async sockets|message sockets|.Device.Afd|wave_1143_go_stdlib_os_root)\b
+src/ws2_32_ws1.cpp        ^(sockets|Winsock follow-ups|async sockets|message sockets|.Device.Afd|wave_1143_go_stdlib_os_root)\b
 src/cmd_exe.cpp           ^(cmdexe|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root)\b
 src/builtin_programs.cpp  ^(builtinprog|cmdexe|wave_1143_go_stdlib_os_root)\b
 # wave_1146: Sweep95 Win11 26100 oracle parity (richedit, comctl32, uiautomation, msctf, ktmw32, ole32/oleaut32)
@@ -3584,7 +3589,7 @@ tests/wave_1145_tsan_races.c ^wave_1145_tsan_races\b
 src/sync.cpp              ^(sync|threads|wave_1145_tsan_races)\b
 src/kernel32_vm.cpp       ^(vm|heapexec|wave_1145_tsan_races)\b
 src/kernel32_heap.cpp     ^(heapexec|kernelext|wave_1145_tsan_races)\b
-src/loader.cpp            ^(unload|loader_reentrant|dllpath|wave_1145_tsan_races)\b
+src/loader.cpp            ^(unload|loader_reentrant|TITANIA_DLLOVERRIDES|LoadLibrary\w*|wave_1145_tsan_races)\b
 src/spawn.cpp             ^(process|wave_1145_tsan_races)\b
 src/uring.cpp             ^(files|iocp|pipe|wave_1145_tsan_races)\b
 src/iocp.cpp              ^(iocp|pipe|files|wave_1145_tsan_races)\b
@@ -3607,7 +3612,7 @@ src/shlwapi.cpp           ^(shlwapi|comlocal|wave_1148_guardpage_faults)\b
 src/rpcrt4_ext.cpp        ^(rpcrt4|wave_1148_guardpage_faults)\b
 src/rpc_rt.cpp            ^(rpcrt4|wave_1148_guardpage_faults)\b
 src/comm.cpp              ^(comm|wave_1148_guardpage_faults)\b
-src/menu.cpp              ^(user32ext|wave_1084_user32_mdi_menu|wave_1148_guardpage_faults)\b
+src/menu.cpp              ^(user32 resources|wave_1084_user32_mdi_menu|wave_1148_guardpage_faults)\b
 src/dbghelp.cpp           ^(dbghelp|wave_1067_abseil_dbghelp_pdb|wave_1148_guardpage_faults)\b
 src/usp10.cpp             ^(usp10|wave_1148_guardpage_faults)\b
 src/gdiplus_text.cpp      ^(gdiplus|wave_1148_guardpage_faults)\b
@@ -3622,10 +3627,10 @@ src/winmm_joy.cpp         ^(winmm|wave_1148_guardpage_faults)\b
 src/winmm_mci.cpp         ^(mci|wave_1148_guardpage_faults)\b
 # wave_1150: Go 1.27.5 stdlib AF_UNIX AcceptEx, pipe dir GetFileInformationByHandle, junction/reparse/Volume GUID, ws2_32 guard-page safety
 tests/wave_1150_go_afunix_acceptex.c ^wave_1150_go_afunix_acceptex\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|afd|wave_1150_go_afunix_acceptex)\b
-src/ws2_32_ext.cpp        ^(sockets|sockasync|sockmsg|sockext|afd|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
-src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|wave_1150_go_afunix_acceptex)\b
-src/ws2_32_ws1.cpp        ^(sockets|sockasync|sockmsg|sockext|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|.Device.Afd|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_ext.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|.Device.Afd|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_ws1.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file.cpp              ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_path.cpp         ^(files|wave_1136_llvm_openssl_curl_parity|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_reparse.cpp      ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
@@ -3636,7 +3641,7 @@ src/process.cpp           ^(process|threads|vm|wave_1149_tsan_gp_followups)\b
 src/process_env.cpp       ^(process|wave_1149_tsan_gp_followups)\b
 src/process_thread.cpp    ^(threads|process|wave_1149_tsan_gp_followups)\b
 src/pipe.cpp              ^(pipe|wave_1149_tsan_gp_followups)\b
-src/user32_window.cpp     ^(window|user32ext|sockmsg|wave_1149_tsan_gp_followups)\b
+src/user32_window.cpp     ^(window|user32 resources|message sockets|wave_1149_tsan_gp_followups)\b
 src/console_input.cpp     ^(console|wave_1149_tsan_gp_followups)\b
 src/ntdll.cpp             ^(ntdll|files|wave_1149_tsan_gp_followups)\b
 src/ntdll_ldr.cpp         ^(ntdll|ntdll_conf_583|wave_1149_tsan_gp_followups)\b
@@ -3678,8 +3683,8 @@ src/taskschd_model.cpp    ^(tasksched|com_task_wmi_619|wave_1151_fuzz_parsers_3)
 # wave_1152: Anti-Cheat Bug-Hunt Audit 2 (WMI/SMBIOS, DNS cache, IPv6 UDP, HID, RawInput, Input, DInput8, Disk, Sysinfo)
 tests/wave_1152_anticheat_wmi_net_input.c ^wave_1152_anticheat_wmi_net_input\b
 src/wmi.cpp               ^(wmi|compat|wave_1152_anticheat_wmi_net_input)\b
-src/dnsapi.cpp            ^(iphlpapi|nsi_dns|wave_1152_anticheat_wmi_net_input)\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1152_anticheat_wmi_net_input)\b
+src/dnsapi.cpp            ^(IP helper|nsi_dns|wave_1152_anticheat_wmi_net_input)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1152_anticheat_wmi_net_input)\b
 src/hid.cpp               ^(hid|wave_1029_audit32_33|wave_1152_anticheat_wmi_net_input)\b
 src/user32_rawinput.cpp   ^(rawinput|keyboard|wave_1152_anticheat_wmi_net_input)\b
 src/user32_events.cpp     ^(rawinput|keyboard|wave_1052_bdo_focus_input|wave_1152_anticheat_wmi_net_input)\b
@@ -3691,21 +3696,21 @@ src/ntdll_sysinfo.cpp     ^(ntdll|compat|wave_1152_anticheat_wmi_net_input)\b
 
 # wave_1153: Anti-Cheat Bug-Hunt Audit 3 fixes (Schannel/WinHTTP/WinTrust/BCrypt/ETW/SCM)
 tests/wave_1153_anticheat_tls_wintrust_etw_scm.c ^wave_1153_anticheat_tls_wintrust_etw_scm\b
-src/schannel.cpp          ^(schannel|wave_1153_anticheat_tls_wintrust_etw_scm)\b
-include/http.h            ^(winhttp|wininet|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
-src/http.cpp              ^(winhttp|wininet|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_1153_anticheat_tls_wintrust_etw_scm)\b
-src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/schannel.cpp          ^(Schannel|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+include/http.h            ^(WinHTTP|WinINet|WinHTTP WebSockets|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/http.cpp              ^(WinHTTP|WinINet|WinHTTP WebSockets|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/crypt_msg.cpp         ^(crypt32|Authenticode|wintrust_cryptnet|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/crypt_cmsg.cpp        ^(crypt32|wintrust_cryptnet|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/crypto_cng_sym.inc    ^(bcrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/crypto_cng_asym.inc   ^(bcrypt|ncrypt|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/etw.cpp               ^(etw|wave_1148_guardpage_faults|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/services.cpp          ^(services|wave_1075_aion2_services_wmi|wave_1153_anticheat_tls_wintrust_etw_scm)\b
-src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 # wave_1147: UBSan full-corpus bug-hunt fixes
 tests/wave_1147_ubsan_bughunt.c ^wave_1147_ubsan_bughunt\b
 src/kernel32_heap.cpp     ^(heapexec|kernelext|mfplat|wave_1147_ubsan_bughunt)\b
-src/gdi_blit.cpp          ^(gdi|setupapi|wave_1147_ubsan_bughunt)\b
+src/gdi_blit.cpp          ^(gdi32|setupapi|wave_1147_ubsan_bughunt)\b
 src/security_aclapi.cpp   ^(security|wave_1147_ubsan_bughunt)\b
 src/misc.cpp              ^(dwm|wave_1147_ubsan_bughunt)\b
 src/vblank.cpp            ^(dwm|wave_1147_ubsan_bughunt)\b
@@ -3722,13 +3727,13 @@ src/pipe.cpp              ^(pipe|wave_851|wave_1154_anticheat_seh_ldr_vm_sec)\b
 
 # wave_1156: Network & I/O Lock Contention, Deadlock, UAF & Reliability (#1)
 tests/wave_1156_netio_lock_contention_1.c ^wave_1156_netio_lock_contention_1\b
-src/iphlpapi.cpp          ^(iphlpapi|nsi_dns|netprofm|wave_1156_netio_lock_contention_1)\b
-src/ws2_32_afd.cpp        ^(afd|sockets|sockasync|wave_1156_netio_lock_contention_1)\b
-src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|afd|wave_1156_netio_lock_contention_1)\b
-src/dirwatch.cpp          ^(dirwatch|wave_1156_netio_lock_contention_1)\b
-src/winhttp.cpp           ^(winhttp|winhttpws|wave_1156_netio_lock_contention_1)\b
-src/wininet.cpp           ^(wininet|wave_1156_netio_lock_contention_1)\b
-src/http.cpp              ^(winhttp|wininet|winhttpws|wave_1156_netio_lock_contention_1)\b
+src/iphlpapi.cpp          ^(IP helper|nsi_dns|netprofm|wave_1156_netio_lock_contention_1)\b
+src/ws2_32_afd.cpp        ^(.Device.Afd|sockets|async sockets|wave_1156_netio_lock_contention_1)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|.Device.Afd|wave_1156_netio_lock_contention_1)\b
+src/dirwatch.cpp          ^(Directory change|wave_1156_netio_lock_contention_1)\b
+src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_1156_netio_lock_contention_1)\b
+src/wininet.cpp           ^(WinINet|wave_1156_netio_lock_contention_1)\b
+src/http.cpp              ^(WinHTTP|WinINet|WinHTTP WebSockets|wave_1156_netio_lock_contention_1)\b
 src/httpapi.cpp           ^(httpapi|wave_1156_netio_lock_contention_1)\b
 src/file.cpp              ^(files|console|wave_1156_netio_lock_contention_1)\b
 # wave_1159: P2 stub burndown across coremessaging, twinapi.appcore, netapi32, bluetoothapis, cryptui, newdev
@@ -3772,12 +3777,12 @@ src/ole32_ext.cpp         ^(ole_wave1_573|stub_burn_476|wave_1163_p1_core_net_gf
 src/urlmon.cpp            ^(urlmon|stub_burn_476|wave_1163_p1_core_net_gfx_stubs)\b
 src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1163_p1_core_net_gfx_stubs)\b
 src/msi_ext.cpp           ^(msi|wave_1163_p1_core_net_gfx_stubs)\b
-src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler_dxbc|wave_1163_p1_core_net_gfx_stubs)\b
+src/d3dcompiler.cpp       ^(d3dcompiler|d3dcompiler DXBC|wave_1163_p1_core_net_gfx_stubs)\b
 src/d3d10.cpp             ^(d3d10|wave_1163_p1_core_net_gfx_stubs)\b
 
 # wave_1164: P1+P2 final tail stub burn-down & missing exports
 tests/wave_1164_p1_p2_final_tail.c ^wave_1164_p1_p2_final_tail\b
-src/wininet.cpp           ^(wininet|wave_1164_p1_p2_final_tail)\b
+src/wininet.cpp           ^(WinINet|wave_1164_p1_p2_final_tail)\b
 src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail)\b
 src/dplay.cpp             ^(wave_1164_p1_p2_final_tail)\b
 src/comdlg_extra.cpp      ^(eat_sparse_p4_471|wave_1164_p1_p2_final_tail)\b
@@ -3802,19 +3807,19 @@ src/xps.cpp               ^(wave_1166_p3_spool_com_url)\b
 # wave_1167: Wayland WSI / Input / Clipboard / User32 / GDI deep audit fixes
 tests/wave_1167_wayland_u32_gdi_clip_repeat.c ^wave_1167_wayland_u32_gdi_clip_repeat\b
 src/user32_msg.cpp        ^(msgqueue|user32_585|user32_hooks|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/user32_input.cpp      ^(keyboard|rawinput|user32ext|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/user32_input.cpp      ^(keyboard|rawinput|user32 resources|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/clipboard.cpp         ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/oleclip.cpp           ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/wayland.cpp           ^(window|gdiwl|keyboard|clipboard|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/wayland_clipboard.cpp ^(clipboard|oledrag|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/wayland_input.cpp     ^(keyboard|rawinput|window|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/wayland_surface.cpp   ^(window|gdiwl|wlhints|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi.cpp               ^(gdi|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi_dc.cpp            ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi_misc.cpp          ^(gdi|printing|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi_region.cpp        ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi_draw.cpp          ^(gdi|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
-src/gdi_text.cpp          ^(gdi|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi.cpp               ^(gdi32|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_dc.cpp            ^(gdi32|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_misc.cpp          ^(gdi32|printing|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_region.cpp        ^(gdi32|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_draw.cpp          ^(gdi32|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
+src/gdi_text.cpp          ^(gdi32|gdifont|user_gdi_610|wave_1167_wayland_u32_gdi_clip_repeat)\b
 src/windows_storage.cpp   ^(wine_impl_storage_icu_wsock_475|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
 src/winrt_classes_ext.cpp ^(winrt_classes_closure_488|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
 src/richedit.cpp          ^(richedit|wave_1162_p2_winrt_storage_msftedit_qmgr)\b
@@ -3870,7 +3875,7 @@ src/advapi32_lsa_efs_safer.cpp ^(advapi32_lsa_efs_546|wave_1171_sibling_heaplock
 src/security_access.cpp   ^(security|wave_1171_sibling_heaplock_condwait)\b
 src/fwpuclnt.cpp          ^(wave_1171_sibling_heaplock_condwait)\b
 src/netapi32.cpp          ^(netapi32|wave_1171_sibling_heaplock_condwait)\b
-src/wininet.cpp           ^(wininet|wave_1171_sibling_heaplock_condwait)\b
+src/wininet.cpp           ^(WinINet|wave_1171_sibling_heaplock_condwait)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_1171_sibling_heaplock_condwait)\b
 src/com_runtime.cpp       ^(comrt|wave_1171_sibling_heaplock_condwait)\b
 src/oleaut32_ext.cpp      ^(oleaut32|typelib|wave_1171_sibling_heaplock_condwait)\b
@@ -3886,7 +3891,7 @@ src/crypto_cng_props.inc  ^(bcrypt|ncrypt|wave_1173_reg_file_crypto_com_fixes)\b
 src/crypto_ncrypt.inc     ^(bcrypt|ncrypt|wave_1173_reg_file_crypto_com_fixes)\b
 src/crypt32.cpp           ^(crypt32|security|wave_1173_reg_file_crypto_com_fixes)\b
 src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|wave_1025_audit27_28|wave_1030_sweep80_msxml|wave_1173_reg_file_crypto_com_fixes)\b
-src/crypt_msg.cpp         ^(authenticode|wintrust_cryptnet|wave_1173_reg_file_crypto_com_fixes)\b
+src/crypt_msg.cpp         ^(Authenticode|wintrust_cryptnet|wave_1173_reg_file_crypto_com_fixes)\b
 src/file_lock.cpp         ^(files|wave_1173_reg_file_crypto_com_fixes)\b
 src/file.cpp              ^(files|console|wave_1173_reg_file_crypto_com_fixes)\b
 src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1173_reg_file_crypto_com_fixes)\b
@@ -3916,7 +3921,7 @@ src/ole32_ext.cpp         ^wave_1176_callback_probe_appcall_1\b
 
 # wave_1175: Class 1A/1B host free/delete/realloc validation & Class 3 p3_com_sat lock-held guest ptr derefs
 tests/wave_1175_host_free_validation_1.c ^wave_1175_host_free_validation_1\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1175_host_free_validation_1)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1175_host_free_validation_1)\b
 src/credman.cpp           ^(credman|wave_1175_host_free_validation_1)\b
 src/ntdll_ldr.cpp         ^(ntdll|wave_1175_host_free_validation_1)\b
 src/ntdll_rtl_range.cpp   ^(ntdll|wave_1175_host_free_validation_1)\b
@@ -3944,7 +3949,7 @@ tests/wave_1177_callback_probe_free_2.c ^wave_1177_callback_probe_free_2\b
 src/crypt32.cpp           ^(crypt32|security|wave_1177_callback_probe_free_2)\b
 src/crypt32_ext.cpp       ^(crypt32|p3_sec_442|mssip32_lru_521|eat_sparse_p4_471|wave_1177_callback_probe_free_2)\b
 src/ole32_ole1.cpp        ^(ole_wave1_573|wave_1177_callback_probe_free_2)\b
-src/wintrust_cat.cpp      ^(wintrust_cryptnet|authenticode|wave_1177_callback_probe_free_2)\b
+src/wintrust_cat.cpp      ^(wintrust_cryptnet|Authenticode|wave_1177_callback_probe_free_2)\b
 # wave_1183: rtworkq AsyncResult lifetime + forged fiber free + crypt_chain/dpnet callback probes
 tests/wave_1183_rtworkq_fiber_cb_final.c ^wave_1183_rtworkq_fiber_cb_final\b
 src/rtworkq.cpp           ^(rtworkq|mfplat|mfengine|wave_1183_rtworkq_fiber_cb_final)\b
@@ -3957,8 +3962,8 @@ src/ntdll_proc_rtl.cpp    ^(ntdll|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_
 src/comdlg_extra.cpp      ^(filedlg|wave_1164_p1_p2_final_tail|wave_1182_s98_core_icu_net_sec)\b
 src/winspool_ext.cpp      ^(printing|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_core_icu_net_sec)\b
 src/icu.cpp               ^(icu|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_core_icu_net_sec)\b
-src/wininet.cpp           ^(wininet|wave_1035_stub_burn_w3|wave_1164_p1_p2_final_tail|wave_1182_s98_core_icu_net_sec)\b
-src/dnsapi.cpp            ^(iphlpapi|wave_1035_stub_burn_w3|wave_1182_s98_core_icu_net_sec)\b
+src/wininet.cpp           ^(WinINet|wave_1035_stub_burn_w3|wave_1164_p1_p2_final_tail|wave_1182_s98_core_icu_net_sec)\b
+src/dnsapi.cpp            ^(IP helper|wave_1035_stub_burn_w3|wave_1182_s98_core_icu_net_sec)\b
 src/p2_security_ext.cpp   ^(security|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_core_icu_net_sec)\b
 src/urlmon.cpp            ^(urlmon|stub_burn_476|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_core_icu_net_sec)\b
 src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1163_p1_core_net_gfx_stubs|wave_1182_s98_core_icu_net_sec)\b
@@ -4016,7 +4021,7 @@ src/richedit.cpp          ^(richedit|wave_1162_p2_winrt_storage_msftedit_qmgr|wa
 src/ordinals.inc          ^(wave_861|export_parity|eat_sparse_p3_470|wave_1162_p2_winrt_storage_msftedit_qmgr|wave_1184_s98_msftedit_win11)\b
 # wave_1188: Wave 19 residuals (iphlpapi GetExtendedUdpTable ALIGN_SIZE, schannel SslGetMaximumKeySize)
 tests/wave_1188_w19_udp6_schannel.c ^wave_1188_w19_udp6_schannel\b
-src/iphlpapi.cpp          ^(iphlpapi|wave_1152_anticheat_wmi_net_input|wave_1188_w19_udp6_schannel)\b
+src/iphlpapi.cpp          ^(IP helper|wave_1152_anticheat_wmi_net_input|wave_1188_w19_udp6_schannel)\b
 src/eat_grouped_sat.cpp   ^(eat_sparse_grouped_472|wave_1164_p1_p2_final_tail|wave_1188_w19_udp6_schannel)\b
 # wave_1185: DirectComposition 100% COM closure (14 filter effect interfaces + DCompositionCreateSurfaceHandle round-trip)
 tests/wave_1185_dcomp_effects_100.c ^wave_1185_dcomp_effects_100\b
@@ -4109,8 +4114,8 @@ src/msgbox.cpp            ^wave_1201_msgbox_caller_code\b
 # wave_1200: P3 stub burn-down across bluetooth/bthprops/irprops, mscms, odbc32/odbccp32, tapi32, rasapi32
 tests/wave_1200_p3_stubs_rest.c ^wave_1200_p3_stubs_rest\b
 src/bluetooth_bth.cpp     ^(wave_1200_p3_stubs_rest|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin|wine_impl_sec_bt_snmp_474)\b
-src/mscms.cpp             ^(wave_1200_p3_stubs_rest|eat_sparse_p3_470|wave_1137)\b
-src/odbc32.cpp            ^(wave_1200_p3_stubs_rest|p4_db_459|wave_1138)\b
+src/mscms.cpp             ^(wave_1200_p3_stubs_rest|eat_sparse_p3_470|wave_1137_winrs_winrt_hstring)\b
+src/odbc32.cpp            ^(wave_1200_p3_stubs_rest|p4_db_459|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
 src/tapi32.cpp            ^(wave_1200_p3_stubs_rest|wave_862|wine_impl_cng_dbg_tapi_473)\b
 src/rasapi32.cpp          ^(wave_1200_p3_stubs_rest|rasapi32)\b
 # wave_1199: 317->0 stubs in src/snmp_net_ext.cpp across 11 DLLs
@@ -4179,7 +4184,7 @@ src/console_input.cpp     ^(wave_1206_conf_regressions|console|siblings_545)\b
 src/file.cpp              ^(wave_1206_conf_regressions|files|console)\b
 src/file_path.cpp         ^(wave_1206_conf_regressions|files|shfileop)\b
 src/shell_fileop.cpp      ^(wave_1206_conf_regressions|shfileop|files)\b
-src/gdi_text.cpp          ^(wave_1206_conf_regressions|gdifont|gdi|comctl32)\b
+src/gdi_text.cpp          ^(wave_1206_conf_regressions|gdifont|gdi32|comctl32)\b
 src/odbc32.cpp            ^(wave_1206_conf_regressions|p4_db_459|wave_1200_p3_stubs_rest|wave_1138_sweep94_ws_odbc_ldap_avi_wic)\b
 src/richedit.cpp          ^(wave_1206_conf_regressions|richedit|wave_1089_wine_conf_richedit_usp10|wave_1146_sweep95_re_comctl_uia_ktm_ole)\b
 src/p2_inst_ext.cpp       ^(wave_1206_conf_regressions|p2_diag_441|wave_874)\b
@@ -4213,8 +4218,8 @@ src/ntdll.cpp             ^(wave_1205_game_diag_dumps|wave_1209_host_vma_hide)\b
 # wave_1213: Wave #22 sweep104 P3 Win11 26100 parity (netapi32, dnsapi, websocket, newdev, tdh, comdlg32, ninput, dbgeng, esent)
 tests/wave_1213_w22_s104_p3.c ^wave_1213_w22_s104_p3\b
 src/netapi32_ext.cpp      ^(wave_1213_w22_s104_p3|netapi32|wave_857)\b
-src/dnsapi.cpp            ^(wave_1213_w22_s104_p3|nsi_dns|iphlpapi|win26100_errcodes_786)\b
-src/websocket.cpp         ^(wave_1213_w22_s104_p3|winhttp)\b
+src/dnsapi.cpp            ^(wave_1213_w22_s104_p3|nsi_dns|IP helper|win26100_errcodes_786)\b
+src/websocket.cpp         ^(wave_1213_w22_s104_p3|WinHTTP)\b
 src/newdev.cpp            ^(wave_1213_w22_s104_p3|msi)\b
 src/tdh.cpp               ^(wave_1213_w22_s104_p3|etw|wave_1038_crt_winrt_diag)\b
 src/comdlg.cpp            ^(wave_1213_w22_s104_p3|filedlg|wave_856|wave_983)\b
@@ -4280,8 +4285,8 @@ src/proton_ntdll.cpp      ^(wave_1217_wineism_ntdll_sec_k32|ntdll|process)\b
 src/security_access.cpp   ^(wave_1217_wineism_ntdll_sec_k32|security)\b
 src/iocp.cpp              ^(wave_1217_wineism_ntdll_sec_k32|iocp|pipe)\b
 src/spawn.cpp             ^(wave_1217_wineism_ntdll_sec_k32|process)\b
-src/pipe.cpp              ^(wave_1217_wineism_ntdll_sec_k32|pipe|afd)\b
-src/schannel.cpp          ^(wave_1217_wineism_ntdll_sec_k32|schannel|wave_915|wave_960|wave_1153_anticheat_tls_wintrust_etw_scm)\b
+src/pipe.cpp              ^(wave_1217_wineism_ntdll_sec_k32|pipe|.Device.Afd)\b
+src/schannel.cpp          ^(wave_1217_wineism_ntdll_sec_k32|Schannel|wave_915|wave_960|wave_1153_anticheat_tls_wintrust_etw_scm)\b
 src/file.cpp              ^(wave_1217_wineism_ntdll_sec_k32|files|console)\b
 src/kernel32_p3_ext.cpp   ^(wave_1217_wineism_ntdll_sec_k32|console)\b
 src/kernel32_more.cpp     ^(wave_1217_wineism_ntdll_sec_k32|console)\b
@@ -4310,9 +4315,9 @@ tests/wave_1223_wineism_ui_com.c ^wave_1223_wineism_ui_com\b
 src/usrmarshal.cpp        ^(wave_1223_wineism_ui_com|marshal)\b
 src/oleaut32_var.cpp      ^(wave_1223_wineism_ui_com|oleaut32)\b
 src/oleaut32_typelib.cpp  ^(wave_1223_wineism_ui_com|typelib)\b
-src/gdi_region.cpp        ^(wave_1223_wineism_ui_com|gdi)\b
-src/gdi.cpp               ^(wave_1223_wineism_ui_com|gdi)\b
-src/gdi_misc.cpp          ^(wave_1223_wineism_ui_com|gdi)\b
+src/gdi_region.cpp        ^(wave_1223_wineism_ui_com|gdi32)\b
+src/gdi.cpp               ^(wave_1223_wineism_ui_com|gdi32)\b
+src/gdi_misc.cpp          ^(wave_1223_wineism_ui_com|gdi32)\b
 src/ddraw.cpp             ^(wave_1223_wineism_ui_com|ddraw)\b
 src/p2_launcher_ui_classes.cpp ^(wave_1223_wineism_ui_com|p2_1_launcher_ui_classes_484)\b
 src/shell32_ui.cpp        ^(wave_1223_wineism_ui_com|shelllink)\b
@@ -4320,7 +4325,7 @@ src/p2_web_script_classes.cpp ^(wave_1223_wineism_ui_com|sec_crash_624|script_ta
 src/clipboard.cpp         ^(wave_1223_wineism_ui_com|clipboard)\b
 src/dialog.cpp            ^(wave_1223_wineism_ui_com|dialog|wave_1002_sweep57_58)\b
 src/user32_rawinput.cpp   ^(wave_1223_wineism_ui_com|rawinput)\b
-src/menu.cpp              ^(wave_1223_wineism_ui_com|user32ext)\b
+src/menu.cpp              ^(wave_1223_wineism_ui_com|user32 resources)\b
 src/user32_display.cpp    ^(wave_1223_wineism_ui_com|display|wave_1049_wine_conf_ui_gdi)\b
 
 # wave_1222: Wave #23 sweep105 core parity + sweep106 InitOnceComplete/RtlRunOnceComplete alignment
@@ -4330,7 +4335,7 @@ src/rtl_path.cpp          ^(wave_1222_w23_s105_core|ntdll)\b
 src/formatmsg.cpp         ^(wave_1222_w23_s105_core|formatmsg|wave_1206_conf_regressions)\b
 src/rtl_sync.cpp          ^(wave_1222_w23_s105_core|sync)\b
 src/sync.cpp              ^(wave_1222_w23_s105_core|sync)\b
-src/schannel.cpp          ^(wave_1222_w23_s105_core|schannel|wave_1217_wineism_ntdll_sec_k32)\b
+src/schannel.cpp          ^(wave_1222_w23_s105_core|Schannel|wave_1217_wineism_ntdll_sec_k32)\b
 src/session.cpp           ^(wave_1222_w23_s105_core|security|wave_915)\b
 src/dbghelp.cpp           ^(wave_1222_w23_s105_core|dbghelp|wave_868|wave_922|wave_1148_guardpage_faults)\b
 src/loader.cpp            ^(wave_1222_w23_s105_core|wndproc_image_575|manual_map_builtin_525|ac_probes_527|ac_syscalls_528|dbghelp)\b
@@ -4370,8 +4375,8 @@ src/process.cpp           ^(wave_1230_heap_peb_antidebug|process|wave_1219_peb_c
 src/debugapi.cpp          ^(wave_1230_heap_peb_antidebug|debugapi)\b
 src/nls.cpp               ^(wave_1230_heap_peb_antidebug|process)\b
 src/kuser.cpp             ^(wave_1230_heap_peb_antidebug)\b
-src/gdi.cpp               ^(wave_1230_heap_peb_antidebug|gdi)\b
-src/gdi_ext.cpp           ^(wave_1230_heap_peb_antidebug|gdi)\b
+src/gdi.cpp               ^(wave_1230_heap_peb_antidebug|gdi32)\b
+src/gdi_ext.cpp           ^(wave_1230_heap_peb_antidebug|gdi32)\b
 
 # wave_1228: AoE IV #UD VEH flood perf & per-ExceptionCode log burst cap
 tests/wave_1228_aoe4_veh_flood_perf.c ^wave_1228_aoe4_veh_flood_perf\b
@@ -4437,15 +4442,15 @@ src/seh_host_unwind.cpp   ^wave_1233_hotpath_perf_debug\b
 src/instrcb.cpp           ^wave_1233_hotpath_perf_debug\b
 src/kernel32_vm.cpp       ^(wave_1233_hotpath_perf_debug|files|vm|wave_906)\b
 src/dcomp.cpp             ^(wave_1233_hotpath_perf_debug|dcomp)\b
-src/user32_window.cpp     ^(wave_1233_hotpath_perf_debug|window|user32ext)\b
+src/user32_window.cpp     ^(wave_1233_hotpath_perf_debug|window|user32 resources)\b
 src/crypto_cng*           ^(wave_1233_hotpath_perf_debug|bcrypt)\b
 src/crypto_ncrypt.inc     ^(wave_1233_hotpath_perf_debug|ncrypt)\b
 src/com_runtime.cpp       ^(wave_1233_hotpath_perf_debug|comrt)\b
 src/winrt.cpp             ^(wave_1233_hotpath_perf_debug|winrt_classes_closure_488)\b
-src/ws2_32*               ^(wave_1233_hotpath_perf_debug|sockets|sockasync)\b
-src/schannel.cpp          ^(wave_1233_hotpath_perf_debug|schannel)\b
+src/ws2_32*               ^(wave_1233_hotpath_perf_debug|sockets|async sockets)\b
+src/schannel.cpp          ^(wave_1233_hotpath_perf_debug|Schannel)\b
 src/pipe.cpp              ^(wave_1233_hotpath_perf_debug|pipe)\b
-src/gdi_region.cpp        ^(wave_1233_hotpath_perf_debug|gdi)\b
+src/gdi_region.cpp        ^(wave_1233_hotpath_perf_debug|gdi32)\b
 src/vulkan.cpp            ^(wave_1233_hotpath_perf_debug|vkinfo)\b
 src/msvcrt_eh32.cpp       ^(wave_1233_hotpath_perf_debug|seh32)\b
 
@@ -5115,12 +5120,12 @@ src/console_output.cpp    ^wave_1302_track1_safety_abi\b
 
 # wave_1304: Win11 26100 MSI conformance burn-down
 tests/wave_1304_msi_conformance.c ^wave_1304_msi_conformance\b
-src/msi.h                 ^(msi|msi_patch|wave_1304_msi_conformance)\b
-src/msi_db.cpp            ^(msi|msi_patch|wave_1304_msi_conformance)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
-src/msi_ext.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi.h                 ^(msi|msi patches|wave_1304_msi_conformance)\b
+src/msi_db.cpp            ^(msi|msi patches|wave_1304_msi_conformance)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_1304_msi_conformance)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_1304_msi_conformance)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_1304_msi_conformance)\b
+src/msi_ext.cpp           ^(msi|msi patches|wave_1304_msi_conformance)\b
 
 # wave_1305_edit_gdi_conformance: Win11 26100 gdi32 dib/gdiobj, gdiplus graphics/image, shared Edit v5/v6, Menu, IMM, SetFocus parity
 tests/wave_1305_edit_gdi_conformance.c ^wave_1305_edit_gdi_conformance\b
@@ -5440,16 +5445,16 @@ tests/wave_1322_vbscript_conformance.c ^wave_1322_vbscript_conformance\b
 src/p2_web_script_classes.cpp ^wave_1322_vbscript_conformance\b
 # wave_1331_msi_closure_conformance: Win11 26100 msi 298->0 closure + services Spooler STOP + FCI split
 tests/wave_1331_msi_closure_conformance.c ^wave_1331_msi_closure_conformance\b
-src/msi.h                 ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_api.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_db.cpp            ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_ext.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_package.cpp       ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_product.cpp       ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/msi_rollback.cpp      ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/cab.h                 ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/cab.cpp               ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
-src/cabinet.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi.h                 ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_api.cpp           ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_db.cpp            ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_ext.cpp           ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_package.cpp       ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_product.cpp       ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/msi_rollback.cpp      ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/cab.h                 ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/cab.cpp               ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
+src/cabinet.cpp           ^(msi|msi patches|wave_1331_msi_closure_conformance)\b
 src/services.cpp          ^(services|wave_1331_msi_closure_conformance)\b
 # wave_1330: Win11 26100 ntdll:virtual + kernel32:virtual + kernel32:heap conformance closure
 src/kernel32_vm.cpp       ^wave_1330_vm_heap_conformance\b
@@ -5556,11 +5561,11 @@ src/cursoricon.cpp        ^(cursoricon|wave_1342_ui_pass4_combo_dce)\b
 src/user32_rawinput.cpp   ^(rawinput|wave_1342_ui_pass4_combo_dce)\b
 src/user32_misc.cpp       ^(wave_1325_track2_pass3_winstation_cursor|wave_1342_ui_pass4_combo_dce)\b
 src/user32_hooks.cpp      ^(user32_hooks|wave_1342_ui_pass4_combo_dce)\b
-src/user32_ext.cpp        ^(user32ext|wave_898|wave_916|wave_1342_ui_pass4_combo_dce)\b
+src/user32_ext.cpp        ^(user32 resources|wave_898|wave_916|wave_1342_ui_pass4_combo_dce)\b
 src/user32_display.cpp    ^(display|dxcore|wave_1342_ui_pass4_combo_dce)\b
 src/user32_window.cpp     ^(repaint|window|wave_1342_ui_pass4_combo_dce)\b
 src/user32_geom.cpp       ^(repaint|window|wave_1342_ui_pass4_combo_dce)\b
-src/gdi_region.cpp        ^(gdi|repaint|wave_1342_ui_pass4_combo_dce)\b
+src/gdi_region.cpp        ^(gdi32|repaint|wave_1342_ui_pass4_combo_dce)\b
 src/combobox.cpp          ^(combobox|comctl32|wave_1342_ui_pass4_combo_dce)\b
 src/richedit.cpp          ^(richedit|wave_1342_ui_pass4_combo_dce)\b
 src/imm.cpp               ^(ime|com_conformance_586|wave_1342_ui_pass4_combo_dce)\b
@@ -5685,7 +5690,7 @@ src/writewatch.cpp        ^wave_1345_winstack_livegame_regressions\b
 
 # wave_1347_net_crypto_heap_tp_siblings: Pass-4C Net/Crypto + Pass-4B Heap/TP + Pass-3C Services 7 sibling fixes
 tests/wave_1347_net_crypto_heap_tp_siblings.c ^wave_1347_net_crypto_heap_tp_siblings\b
-src/wininet.cpp           ^(wininet|wave_1347_net_crypto_heap_tp_siblings)\b
+src/wininet.cpp           ^(WinINet|wave_1347_net_crypto_heap_tp_siblings)\b
 src/crypt_chain.cpp       ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
 src/crypt_int.h           ^(crypt32|wave_1347_net_crypto_heap_tp_siblings)\b
 src/crypto_cng_props.inc  ^(bcrypt|wave_1347_net_crypto_heap_tp_siblings)\b
@@ -5767,10 +5772,10 @@ src/ntdll_ldr.cpp         ^wave_1350_core_pass5c_siblings\b
 tests/wave_1353_heap_web_mailslot_siblings.c ^wave_1353_heap_web_mailslot_siblings\b
 src/kernel32_heap.cpp     ^(heapexec|wave_1330_vm_heap_conformance|wave_1353_heap_web_mailslot_siblings)\b
 src/ntdll_obj.cpp         ^(keyed_event_probe_508|ntdll|wave_1353_heap_web_mailslot_siblings)\b
-src/wininet.cpp           ^(wininet|wave_1353_heap_web_mailslot_siblings)\b
-src/winhttp.cpp           ^(winhttp|wave_1353_heap_web_mailslot_siblings)\b
-src/http.cpp              ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
-include/http.h            ^(wininet|winhttp|wave_1353_heap_web_mailslot_siblings)\b
+src/wininet.cpp           ^(WinINet|wave_1353_heap_web_mailslot_siblings)\b
+src/winhttp.cpp           ^(WinHTTP|wave_1353_heap_web_mailslot_siblings)\b
+src/http.cpp              ^(WinINet|WinHTTP|wave_1353_heap_web_mailslot_siblings)\b
+include/http.h            ^(WinINet|WinHTTP|wave_1353_heap_web_mailslot_siblings)\b
 # wave_1352_ui_opengl_reg_p5: Hunter #2/#4 + Pass-5A/5B UI/Wayland/Focus/Visibility + OpenGL Regression & Sibling Closure
 tests/wave_1352_ui_opengl_reg_p5.c ^wave_1352_ui_opengl_reg_p5\b
 src/opengl.cpp            ^(opengl|wave_1335_track4_pass4_opengl32|wave_1352_ui_opengl_reg_p5)\b
@@ -5778,10 +5783,10 @@ src/user32_window.cpp     ^(window|winhier|wave_1342_ui_pass4_combo_dce|wave_135
 src/user32_geom.cpp       ^(window|winhier|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
 src/user32_input.cpp      ^(cursoricon|window|wave_1352_ui_opengl_reg_p5)\b
 src/user32_events.cpp     ^(window|wave_1352_ui_opengl_reg_p5)\b
-src/user32_misc.cpp       ^(window|user32ext|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
-src/user32_ui_ext.cpp     ^(user32ext|wave_1352_ui_opengl_reg_p5)\b
+src/user32_misc.cpp       ^(window|user32 resources|wave_1342_ui_pass4_combo_dce|wave_1352_ui_opengl_reg_p5)\b
+src/user32_ui_ext.cpp     ^(user32 resources|wave_1352_ui_opengl_reg_p5)\b
 src/user32_rawinput.cpp   ^(rawinput|wave_1352_ui_opengl_reg_p5)\b
-include/user.h            ^(window|winhier|cursoricon|user32ext|wave_1352_ui_opengl_reg_p5)\b
+include/user.h            ^(window|winhier|cursoricon|user32 resources|wave_1352_ui_opengl_reg_p5)\b
 src/vulkan.cpp                 ^wave_1354_arc_imm_apc_final\b
 src/d3dkmt.cpp                 ^wave_1354_arc_imm_apc_final\b
 src/ws2_32_ext.cpp             ^wave_1354_arc_imm_apc_final\b
@@ -5804,12 +5809,12 @@ src/sync.cpp                   ^wave_1361_xproc_section_sd\b
 src/kernel32.cpp               ^wave_1362_bo4_isdebuggerpresent\b
 # wave_1356_hunt1_net_pipe_reg: Hunt-1 Pipe, Winsock, WinHTTP, Registry, Crypto & Services Perf/Locks/Safety
 tests/wave_1356_hunt1_net_pipe_reg.c ^wave_1356_hunt1_net_pipe_reg\b
-src/ws2_32.cpp                 ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
-src/ws2_32_sock.cpp            ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
-src/ws2_32_internal.h          ^(sockets|sockasync|wave_1356_hunt1_net_pipe_reg)\b
+src/ws2_32.cpp                 ^(sockets|async sockets|wave_1356_hunt1_net_pipe_reg)\b
+src/ws2_32_sock.cpp            ^(sockets|async sockets|wave_1356_hunt1_net_pipe_reg)\b
+src/ws2_32_internal.h          ^(sockets|async sockets|wave_1356_hunt1_net_pipe_reg)\b
 src/pipe.cpp                   ^(pipe|wave_1349_reg_pipe_net_dshow|wave_1356_hunt1_net_pipe_reg)\b
-src/winhttp.cpp                ^(winhttp|winhttpws|wave_1356_hunt1_net_pipe_reg)\b
-src/http.cpp                   ^(winhttp|winhttpws|wave_1356_hunt1_net_pipe_reg)\b
+src/winhttp.cpp                ^(WinHTTP|WinHTTP WebSockets|wave_1356_hunt1_net_pipe_reg)\b
+src/http.cpp                   ^(WinHTTP|WinHTTP WebSockets|wave_1356_hunt1_net_pipe_reg)\b
 src/registry.cpp               ^(registry|wave_1349_reg_pipe_net_dshow|wave_1356_hunt1_net_pipe_reg)\b
 src/services.cpp               ^(services|wave_1356_hunt1_net_pipe_reg)\b
 src/crypto.cpp                 ^(bcrypt|crypt32|wave_1356_hunt1_net_pipe_reg)\b
@@ -5820,26 +5825,26 @@ src/msxml_http.cpp             ^(msxml|wave_1356_hunt1_net_pipe_reg)\b
 tests/wave_1357_hunt1_ui_gdi_safety.c ^wave_1357_hunt1_ui_gdi_safety\b
 src/user32_window.cpp          ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b
 src/user32_geom.cpp            ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b
-src/user32_misc.cpp            ^(window|user32ext|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_misc.cpp            ^(window|user32 resources|wave_1357_hunt1_ui_gdi_safety)\b
 src/user32_rawinput.cpp        ^(rawinput|wave_1357_hunt1_ui_gdi_safety)\b
 src/user32_display.cpp         ^(display|wave_1357_hunt1_ui_gdi_safety)\b
-src/user32_ui_ext.cpp          ^(user32ext|wave_1357_hunt1_ui_gdi_safety)\b
+src/user32_ui_ext.cpp          ^(user32 resources|wave_1357_hunt1_ui_gdi_safety)\b
 src/clipboard.cpp              ^(clipboard|wave_1357_hunt1_ui_gdi_safety)\b
 src/portal.cpp                 ^(filedlg|wave_1357_hunt1_ui_gdi_safety)\b
 src/util/file_url.h            ^(clipboard|filedlg|wave_1357_hunt1_ui_gdi_safety)\b
-src/gdi.cpp                    ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
-src/gdi_ext.cpp                ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
-src/gdi_opm_icm_dpi.cpp        ^(gdi|gdi_opm_icm_555|wave_1357_hunt1_ui_gdi_safety)\b
-src/gdi_font_emf_ext.cpp       ^(gdi|gdi_font_emf_558|wave_1357_hunt1_ui_gdi_safety)\b
-src/gdi_ddi_local_ext.cpp      ^(gdi|gdi_ddi_local_561|wave_1357_hunt1_ui_gdi_safety)\b
-src/metafile.cpp               ^(gdi|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi.cpp                    ^(gdi32|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_ext.cpp                ^(gdi32|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_opm_icm_dpi.cpp        ^(gdi32|gdi_opm_icm_555|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_font_emf_ext.cpp       ^(gdi32|gdi_font_emf_558|wave_1357_hunt1_ui_gdi_safety)\b
+src/gdi_ddi_local_ext.cpp      ^(gdi32|gdi_ddi_local_561|wave_1357_hunt1_ui_gdi_safety)\b
+src/metafile.cpp               ^(gdi32|wave_1357_hunt1_ui_gdi_safety)\b
 src/propsheet.cpp              ^(comctl32|dialog|wave_1357_hunt1_ui_gdi_safety)\b
 src/mscms.cpp                  ^wave_1357_hunt1_ui_gdi_safety\b
 include/user.h                 ^(window|winhier|wave_1357_hunt1_ui_gdi_safety)\b
 tests/wave_1360_hunt1_safety_unify_abi.c ^wave_1360_hunt1_safety_unify_abi\b
 src/shlwapi.cpp                ^(shlwapi|wave_1360_hunt1_safety_unify_abi)\b
 src/setupapi_inf.cpp           ^(setupapi|wave_1360_hunt1_safety_unify_abi)\b
-src/ole32_ext.cpp              ^(ole32|storage|wave_1360_hunt1_safety_unify_abi)\b
+src/ole32_ext.cpp              ^(test_p2_ole32_moniker_1440|wave_1333_ole32_dplayx_closure|storage|wave_1360_hunt1_safety_unify_abi)\b
 src/p3_com_sat.cpp             ^(p3_com_450|wave_1360_hunt1_safety_unify_abi)\b
 src/winrt_classes_ext.cpp      ^(winrt_classes_closure_488|wave_1360_hunt1_safety_unify_abi)\b
 src/rpcrt4_ext.cpp             ^(rpcrt4|wave_1360_hunt1_safety_unify_abi)\b
@@ -5926,34 +5931,34 @@ src/wmi.cpp                    ^wave_1359_hunt1_win11_nt_psapi\b
 src/p3_kernel_sat.cpp          ^wave_1359_hunt1_win11_nt_psapi\b
 # wave_1363_net_http_tls_reg_sibs: Network, HTTP, TLS, Crypto, Registry & Winsock Wave 1-3 Sibling Closure
 tests/wave_1363_net_http_tls_reg_sibs.c ^wave_1363_net_http_tls_reg_sibs\b
-include/http.h                 ^(wininet|winhttp|wave_1363_net_http_tls_reg_sibs)\b
-src/http.cpp                   ^(wininet|winhttp|wave_1363_net_http_tls_reg_sibs)\b
-src/wininet.cpp                ^(wininet|wave_1363_net_http_tls_reg_sibs)\b
-src/winhttp.cpp                ^(winhttp|wave_1363_net_http_tls_reg_sibs)\b
-src/schannel.cpp               ^(schannel|wave_1363_net_http_tls_reg_sibs)\b
-src/crypt_chain.cpp            ^(crypt32|schannel|wave_1363_net_http_tls_reg_sibs)\b
+include/http.h                 ^(WinINet|WinHTTP|wave_1363_net_http_tls_reg_sibs)\b
+src/http.cpp                   ^(WinINet|WinHTTP|wave_1363_net_http_tls_reg_sibs)\b
+src/wininet.cpp                ^(WinINet|wave_1363_net_http_tls_reg_sibs)\b
+src/winhttp.cpp                ^(WinHTTP|wave_1363_net_http_tls_reg_sibs)\b
+src/schannel.cpp               ^(Schannel|wave_1363_net_http_tls_reg_sibs)\b
+src/crypt_chain.cpp            ^(crypt32|Schannel|wave_1363_net_http_tls_reg_sibs)\b
 src/crypt_asn1.cpp             ^(crypt32|wave_1363_net_http_tls_reg_sibs)\b
 src/crypt_message.cpp          ^(crypt32|wave_1363_net_http_tls_reg_sibs)\b
 src/crypt_keys.cpp             ^(crypt32|wave_1363_net_http_tls_reg_sibs)\b
 src/crypt32_ext.cpp            ^(crypt32|wave_1363_net_http_tls_reg_sibs)\b
 src/crypto_cng_sym.inc         ^(bcrypt|wave_1363_net_http_tls_reg_sibs)\b
-src/ws2_32.cpp                 ^(sockets|sockasync|wave_1363_net_http_tls_reg_sibs)\b
-src/ws2_32_afd.cpp             ^(sockets|sockasync|afd|wave_1363_net_http_tls_reg_sibs)\b
+src/ws2_32.cpp                 ^(sockets|async sockets|wave_1363_net_http_tls_reg_sibs)\b
+src/ws2_32_afd.cpp             ^(sockets|async sockets|.Device.Afd|wave_1363_net_http_tls_reg_sibs)\b
 src/ws2_32_dns.cpp             ^(sockets|wave_1363_net_http_tls_reg_sibs)\b
-src/ws2_32_ext.cpp             ^(sockets|sockext|wave_1363_net_http_tls_reg_sibs)\b
-src/ws2_32_sock.cpp            ^(sockets|sockasync|sockmsg|wave_1363_net_http_tls_reg_sibs)\b
+src/ws2_32_ext.cpp             ^(sockets|Winsock follow-ups|wave_1363_net_http_tls_reg_sibs)\b
+src/ws2_32_sock.cpp            ^(sockets|async sockets|message sockets|wave_1363_net_http_tls_reg_sibs)\b
 src/dnsapi.cpp                 ^(nsi_dns|wave_1363_net_http_tls_reg_sibs)\b
 src/urlmon.cpp                 ^(urlmon|wave_1363_net_http_tls_reg_sibs)\b
 src/registry.cpp               ^(registry|wave_1363_net_http_tls_reg_sibs)\b
 src/webservices_channel.cpp    ^(webservices|wave_1363_net_http_tls_reg_sibs)\b
 src/webservices_xml.cpp        ^(webservices|wave_1259_unify_guid_b64|wave_1363_net_http_tls_reg_sibs)\b
 src/msxml_http.cpp             ^(msxml|wave_1363_net_http_tls_reg_sibs)\b
-src/util/idn.h                 ^(sockets|nsi_dns|crypt32|schannel|wave_1363_net_http_tls_reg_sibs)\b
+src/util/idn.h                 ^(sockets|nsi_dns|crypt32|Schannel|wave_1363_net_http_tls_reg_sibs)\b
 tests/wave_1367_abi_probes_io_sibs.c ^wave_1367_abi_probes_io_sibs\b
 src/crt_legacy.cpp                   ^(p3_legacy_crt_461|wave_1367_abi_probes_io_sibs)\b
 src/msvcrt_extra.cpp                 ^(crtext|wave_1367_abi_probes_io_sibs)\b
 src/winspool_ext.cpp                 ^(printing|wave_869|wave_1367_abi_probes_io_sibs)\b
-src/ole32_ext.cpp                    ^(ole32|storage|wave_1367_abi_probes_io_sibs)\b
+src/ole32_ext.cpp                    ^(test_p2_ole32_moniker_1440|wave_1333_ole32_dplayx_closure|storage|wave_1367_abi_probes_io_sibs)\b
 src/p2_web_ext.cpp                   ^(p2_web_436|wave_1367_abi_probes_io_sibs)\b
 src/xaudio2_hrtf.cpp                 ^(xaudio2|wave_1367_abi_probes_io_sibs)\b
 src/shell_ext.cpp                    ^(p3_shell_443|wave_1367_abi_probes_io_sibs)\b
@@ -5974,20 +5979,20 @@ src/oleaut32.cpp                     ^(oleaut32|wave_1367_abi_probes_io_sibs)\b
 src/atl.cpp                          ^(wave_1367_abi_probes_io_sibs)\b
 src/gdiplus_image.cpp                ^(gdiplus|wave_1367_abi_probes_io_sibs)\b
 src/msasn1.cpp                       ^(msasn1|wave_1367_abi_probes_io_sibs)\b
-src/mssign32.cpp                     ^(authenticode|wave_1367_abi_probes_io_sibs)\b
+src/mssign32.cpp                     ^(Authenticode|wave_1367_abi_probes_io_sibs)\b
 src/p4_com_classes.cpp               ^(p4_com_classes_490|wave_1367_abi_probes_io_sibs)\b
 src/hid.cpp                          ^(hid|wave_1367_abi_probes_io_sibs)\b
 src/xusb.cpp                         ^(xusb|wave_1367_abi_probes_io_sibs)\b
 src/comm.cpp                         ^(comm|wave_1367_abi_probes_io_sibs)\b
 # wave_1364_ui_wsi_disp_sibs: W3-C Vulkan/WSI/Display/Input/OpenGL/XEmbed, W2-B/C/D/A UI/GDI & SIB-SD-16
 tests/wave_1364_ui_wsi_disp_sibs.c ^wave_1364_ui_wsi_disp_sibs\b
-src/util/poll_eintr.h          ^(vulkan|xwindow|trayicon|clipboard|wave_1364_ui_wsi_disp_sibs)\b
+src/util/poll_eintr.h          ^(wave_1160_vulkan_poe2_wsi|xwindow|trayicon|clipboard|wave_1364_ui_wsi_disp_sibs)\b
 src/vulkan.cpp                 ^(vkinfo|vkclear|vk_external_win32_502|wave_1364_ui_wsi_disp_sibs)\b
 src/wayland_surface.cpp        ^(window|wave_1364_ui_wsi_disp_sibs)\b
 src/wayland_input.cpp          ^(cursoricon|window|wave_1364_ui_wsi_disp_sibs)\b
 src/wayland_clipboard.cpp      ^(clipboard|wave_1364_ui_wsi_disp_sibs)\b
 src/user32.cpp                 ^(window|display|wave_1364_ui_wsi_disp_sibs)\b
-src/user32_display.cpp         ^(display|user32sizes|wave_1364_ui_wsi_disp_sibs)\b
+src/user32_display.cpp         ^(display|user32 struct sizes|wave_1364_ui_wsi_disp_sibs)\b
 src/user32_input.cpp           ^(window|rawinput|wave_1364_ui_wsi_disp_sibs)\b
 src/user32_events.cpp          ^(window|msgqueue|wave_1364_ui_wsi_disp_sibs)\b
 src/user32_geom.cpp            ^(window|winhier|wave_1364_ui_wsi_disp_sibs)\b
@@ -6004,7 +6009,7 @@ src/win32u_ext.cpp             ^(p4_win32u_458|wave_1364_ui_wsi_disp_sibs)\b
 src/trayicon.cpp               ^(trayicon|wave_1364_ui_wsi_disp_sibs)\b
 src/treeview.cpp               ^(comctl32|wave_1364_ui_wsi_disp_sibs)\b
 src/d2d1_effect.cpp            ^(d2d1_effect|wave_1364_ui_wsi_disp_sibs)\b
-src/gdi_ddi_local_ext.cpp      ^(gdi|gdi_ddi_local_561|wave_1364_ui_wsi_disp_sibs)\b
+src/gdi_ddi_local_ext.cpp      ^(gdi32|gdi_ddi_local_561|wave_1364_ui_wsi_disp_sibs)\b
 src/msctf.cpp                  ^(msctf_scard|wave_1364_ui_wsi_disp_sibs)\b
 src/stdctrls.cpp               ^(window|wave_1364_ui_wsi_disp_sibs)\b
 src/actctx.cpp                 ^(sxs|wave_1355_hunt1_core_perf_locks|wave_1366_loader_seh_ctx_sibs)\b
@@ -6072,7 +6077,7 @@ src/instrcb.cpp                ^(instrcb|wave_1368_peb_fs_kmt_io_sibs)\b
 src/cxx_throw.cpp              ^(cxx|wave_1368_peb_fs_kmt_io_sibs)\b
 src/d3dkmt.cpp                 ^(dxcore|wave_1368_peb_fs_kmt_io_sibs)\b
 src/dshow_base.cpp             ^(dshow|wave_1368_peb_fs_kmt_io_sibs)\b
-src/dhcpcsvc.cpp               ^(iphlpapi|wave_1368_peb_fs_kmt_io_sibs)\b
+src/dhcpcsvc.cpp               ^(IP helper|wave_1368_peb_fs_kmt_io_sibs)\b
 src/snmp_net_ext.cpp           ^(wine_impl_sec_bt_snmp_474|wave_1368_peb_fs_kmt_io_sibs)\b
 src/httpapi.cpp                ^(httpapi|wave_1368_peb_fs_kmt_io_sibs)\b
 src/devenum.cpp                ^(hid|wave_1336_track1_pass4_console|wave_1368_peb_fs_kmt_io_sibs)\b
@@ -6118,8 +6123,8 @@ src/dbghelp.cpp                ^wave_1372_peb_ac_toctou_backlog\b
 src/loader.cpp                 ^wave_1372_peb_ac_toctou_backlog\b
 src/ntdll_ldr.cpp              ^wave_1372_peb_ac_toctou_backlog\b
 tests/wave_1370_conf_user32_ui.c ^wave_1370_conf_user32_ui\b
-src/user32_pointer.cpp         ^(user32ext|wave_1370_conf_user32_ui)\b
-src/user32_display.cpp         ^(user32sizes|user32ext|dpi|wave_1370_conf_user32_ui)\b
+src/user32_pointer.cpp         ^(user32 resources|wave_1370_conf_user32_ui)\b
+src/user32_display.cpp         ^(user32 struct sizes|user32 resources|dpi|wave_1370_conf_user32_ui)\b
 src/user32_hooks.cpp           ^(user32_hooks|wave_1370_conf_user32_ui)\b
 src/user32_xproc.cpp           ^(xwindow|wave_1370_conf_user32_ui)\b
 src/win32u_ext.cpp             ^(p4_win32u_458|wave_1370_conf_user32_ui)\b
@@ -6129,12 +6134,12 @@ src/wldap32.cpp                ^(wldap32|wave_1375_net_tls_rpc_svc)\b
 src/services.cpp               ^(services|wave_1375_net_tls_rpc_svc)\b
 src/ndr.cpp                    ^(rpcndr|wave_1375_net_tls_rpc_svc)\b
 src/ndr_call.cpp               ^(rpcndr|wave_1375_net_tls_rpc_svc)\b
-src/schannel.cpp               ^(schannel|wave_1375_net_tls_rpc_svc)\b
+src/schannel.cpp               ^(Schannel|wave_1375_net_tls_rpc_svc)\b
 src/dnsapi.cpp                 ^(nsi_dns|wave_1375_net_tls_rpc_svc)\b
 src/ws2_32_ws1.cpp             ^(sockets|wave_1375_net_tls_rpc_svc)\b
-src/ws2_32_ext.cpp             ^(sockext|wave_1375_net_tls_rpc_svc)\b
+src/ws2_32_ext.cpp             ^(Winsock follow-ups|wave_1375_net_tls_rpc_svc)\b
 src/ws2_32_dns.cpp             ^(sockets|wave_1375_net_tls_rpc_svc)\b
-src/websocket.cpp              ^(winhttpws|wave_1375_net_tls_rpc_svc)\b
+src/websocket.cpp              ^(WinHTTP WebSockets|wave_1375_net_tls_rpc_svc)\b
 src/crypt_chain.cpp            ^(crypt32|wave_1375_net_tls_rpc_svc)\b
 src/cryptnet.cpp               ^(wintrust_cryptnet|wave_1375_net_tls_rpc_svc)\b
 src/cryptdlg.cpp               ^(wintrust_cryptnet|wave_1375_net_tls_rpc_svc)\b
@@ -6142,9 +6147,9 @@ src/wintrust_cat.cpp           ^(wintrust_cryptnet|wave_1375_net_tls_rpc_svc)\b
 src/crypto_ncrypt.inc          ^(ncrypt|wave_1375_net_tls_rpc_svc)\b
 src/rpcrt4.cpp                 ^(rpcrt4|wave_1375_net_tls_rpc_svc)\b
 src/rpc_rt.cpp                 ^(rpcndr|rpcrt4|wave_1375_net_tls_rpc_svc)\b
-src/iphlpapi.cpp               ^(iphlpapi|wave_1375_net_tls_rpc_svc)\b
-src/wininet.cpp                ^(wininet|wave_1375_net_tls_rpc_svc)\b
-src/winhttp.cpp                ^(winhttp|wave_1375_net_tls_rpc_svc)\b
+src/iphlpapi.cpp               ^(IP helper|wave_1375_net_tls_rpc_svc)\b
+src/wininet.cpp                ^(WinINet|wave_1375_net_tls_rpc_svc)\b
+src/winhttp.cpp                ^(WinHTTP|wave_1375_net_tls_rpc_svc)\b
 src/webservices_channel.cpp    ^(webservices|wave_1375_net_tls_rpc_svc)\b
 src/ntdll.cpp                  ^wave_1374b_nt_k32_sec_dbg\b
 src/ntdll_vm.cpp               ^wave_1374b_nt_k32_sec_dbg\b
@@ -6267,7 +6272,7 @@ src/propsheet.cpp              ^(comctl32|dialog|wave_1378_ui_comctl_richedit)\b
 src/richedit.cpp               ^(richedit|wave_1378_ui_comctl_richedit)\b
 src/user32_msg.cpp             ^(msgqueue|window|wave_1378_ui_comctl_richedit)\b
 src/user32_xproc.cpp           ^(xwindow|wave_1378_ui_comctl_richedit)\b
-src/user32.cpp                 ^(window|user32sizes|wave_1378_ui_comctl_richedit)\b
+src/user32.cpp                 ^(window|user32 struct sizes|wave_1378_ui_comctl_richedit)\b
 src/user32_window.cpp          ^(window|wave_1378_ui_comctl_richedit)\b
 src/process.cpp                ^wave_1374a_core_io_clocks\b
 src/process_thread.cpp         ^wave_1374a_core_io_clocks\b
@@ -6294,12 +6299,12 @@ src/seh32.cpp                  ^wave_1374a_core_io_clocks\b
 # Wave 1382 (Pass-4 UI Controls, IMM, DDE, Clipboard, Win32u, GDI & WLDAP32 Siblings)
 src/combobox.cpp               ^(combobox|wave_1382_p4_ui_imm_dde)\b
 src/comdlg_extra.cpp           ^(filedlg|wave_1382_p4_ui_imm_dde)\b
-src/ansi_compat.cpp            ^(ansicompat|wave_1382_p4_ui_imm_dde)\b
+src/ansi_compat.cpp            ^(ANSI entry points|wave_1382_p4_ui_imm_dde)\b
 src/imm.cpp                    ^(ime|wave_1382_p4_ui_imm_dde)\b
 src/stdctrls.cpp               ^(clipboard|window|wave_1382_p4_ui_imm_dde)\b
 src/win32u_ext.cpp             ^(user32_hooks|wave_1382_p4_ui_imm_dde)\b
 src/user32_hooks.cpp           ^(user32_hooks|wave_1382_p4_ui_imm_dde)\b
-src/user32_misc.cpp            ^(user32ext|window|wave_1382_p4_ui_imm_dde)\b
+src/user32_misc.cpp            ^(user32 resources|window|wave_1382_p4_ui_imm_dde)\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_1382_p4_ui_imm_dde)\b
 src/scrollbar.cpp              ^(window|wave_1382_p4_ui_imm_dde)\b
 src/msgbox.cpp                 ^(window|wave_1382_p4_ui_imm_dde)\b
@@ -7318,7 +7323,7 @@ src/vulkan.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
 src/d3dkmt.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
 tests/test_conf_gfx_d3dkmt_gl_1434.c ^test_conf_gfx_d3dkmt_gl_1434\b
 # Wave 1435: Win11 26100 user32:dde, user32:input, and display orientation conformance fixes
-src/dde.cpp                    ^(conf_u32_dde_inp_mon_1435|user32ext|wave_1382_p4_ui_imm_dde)\b
+src/dde.cpp                    ^(conf_u32_dde_inp_mon_1435|user32 resources|wave_1382_p4_ui_imm_dde)\b
 src/user32_input.cpp           ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
 src/user32_rawinput.cpp        ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
 src/user32_display.cpp         ^(conf_u32_dde_inp_mon_1435|display)\b
@@ -7512,8 +7517,8 @@ tests/test_hostile_qi_b_1436.c ^hostile_qi_b_1436\b
 # Wave 1436: sxs WinSxS 4-lane hash, WMI COM hardening, xmllite/shlwapi live-set CAS, propsys Win11 alignment
 src/p2_inst_ext.cpp            ^(p2_inst_440|marshal_sxs_wmi_sibs_1436)\b
 src/wmi.cpp                    ^(wmi|marshal_sxs_wmi_sibs_1436)\b
-src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436)\b
-src/shlwapi.cpp                ^(shlwapi|ole32|marshal_sxs_wmi_sibs_1436)\b
+src/xmllite.cpp                ^(wave_1086_wine_conf_storage_rpc_xml|wave_855|marshal_sxs_wmi_sibs_1436)\b
+src/shlwapi.cpp                ^(shlwapi|test_p2_ole32_moniker_1440|wave_1333_ole32_dplayx_closure|marshal_sxs_wmi_sibs_1436)\b
 tests/test_marshal_sxs_wmi_sibs_1436.c ^marshal_sxs_wmi_sibs_1436\b
 src/menu.cpp                   ^conf_menu_input_gdifont_1437\b
 tests/test_conf_menu_input_gdifont_1437.c ^conf_menu_input_gdifont_1437\b
@@ -7770,7 +7775,7 @@ src/rpcrt4_ext.cpp             ^(rpcrt4|hunt6_wave_m_1439)\b
 src/process_env.cpp            ^(process|hunt6_wave_m_1439)\b
 src/debugapi.cpp               ^(debugapi|hunt6_wave_m_1439)\b
 src/ntdll.cpp                  ^(ntdll|hunt6_wave_m_1439)\b
-src/schannel.cpp               ^(schannel|Schannel|hunt6_wave_m_1439)\b
+src/schannel.cpp               ^(Schannel|hunt6_wave_m_1439)\b
 src/threadpool.cpp             ^hunt6_wave_m_1439\b
 src/process_suspend.cpp        ^(process|hunt6_wave_m_1439)\b
 src/msvcirt.cpp                ^p3_msvcirt_462\b
@@ -7994,7 +7999,7 @@ src/security.cpp               ^(security|wave_ao_sec_xml_sync_1439)\b
 src/security_internal.h        ^(security|wave_ao_sec_xml_sync_1439)\b
 src/advapi32_sec_audit_ext.cpp ^wave_ao_sec_xml_sync_1439\b
 src/kernel32_sysinfo.cpp       ^wave_ao_sec_xml_sync_1439\b
-src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436|wave_ao_sec_xml_sync_1439)\b
+src/xmllite.cpp                ^(wave_1086_wine_conf_storage_rpc_xml|wave_855|marshal_sxs_wmi_sibs_1436|wave_ao_sec_xml_sync_1439)\b
 tests/msgqueue.c               ^(msgqueue|wave_ao_sec_xml_sync_1439)\b
 tests/test_wave_ao_sec_xml_sync_1439.c ^wave_ao_sec_xml_sync_1439\b
 src/loader.cpp                   ^wave_aq_loader_tray_1439\b
@@ -8037,7 +8042,7 @@ src/ws2_32_ext.cpp             ^wave_az_ws2_1439\b
 src/ws2_32_ws1.cpp             ^wave_az_ws2_1439\b
 tests/test_wave_az_ws2_1439.c  ^wave_az_ws2_1439\b
 include/com.h                  ^(wave_ax_com_skel_1439|com_conformance_586|marshal)\b
-src/mscms.cpp                  ^(wave_ax_com_skel_1439|skeleton|wave_1125_bo4_uring_shlwapi_parity|gdi)\b
+src/mscms.cpp                  ^(wave_ax_com_skel_1439|skeleton|wave_1125_bo4_uring_shlwapi_parity|gdi32)\b
 src/process_env.cpp            ^(wave_ax_com_skel_1439|skeleton|services)\b
 src/services.cpp               ^(wave_ax_com_skel_1439|skeleton|services)\b
 src/util/service_profile.h     ^(wave_ax_com_skel_1439|test_wave_as_svc_prof_1439)\b
@@ -8117,7 +8122,7 @@ src/services.cpp               ^(wave_bg_p1_tail_1439|wmi|wave_1075_aion2_servic
 src/proclist.cpp               ^(wave_bg_p1_tail_1439|wave_1075_aion2_services_wmi)\b
 src/explorer.cpp               ^wave_bg_p1_tail_1439\b
 src/taskschd_engine.cpp        ^wave_bg_p1_tail_1439\b
-src/nls.cpp                    ^(wave_bg_p1_tail_1439|wave_1085_wine_conf_nls_locale|test_conf_nls_comctl_gl_1437)\b
+src/nls.cpp                    ^(wave_bg_p1_tail_1439|wave_1085_wine_conf_nls_locale|conf_nls_comctl_gl_1437)\b
 src/dinput.cpp                 ^(wave_bg_p1_tail_1439|dinput)\b
 src/wmvcore.cpp                ^(wave_bg_p1_tail_1439|wave_bo_wmvcore_tail_1439|wmvcore)\b
 tests/test_wave_bg_p1_tail_1439.c ^wave_bg_p1_tail_1439\b
@@ -8203,7 +8208,7 @@ src/security_sd.cpp            ^(wave_bw_shell_oa_re_1439|security)\b
 src/registry.cpp               ^(wave_bw_shell_oa_re_1439|registry)\b
 tests/test_wave_bw_shell_oa_re_1439.c ^wave_bw_shell_oa_re_1439\b
 src/updown.cpp                 ^(wave_bx_comctl_combase_ws2_1439|comctl32)\b
-src/ws2_32_sock.cpp            ^(wave_bx_comctl_combase_ws2_1439|wave_1349_reg_pipe_net_dshow|wave_az_ws2_1439|sockets|sockext)\b
+src/ws2_32_sock.cpp            ^(wave_bx_comctl_combase_ws2_1439|wave_1349_reg_pipe_net_dshow|wave_az_ws2_1439|sockets|Winsock follow-ups)\b
 tests/test_wave_bx_comctl_combase_ws2_1439.c ^wave_bx_comctl_combase_ws2_1439\b
 src/misc.cpp                   ^(wave_bz_sec_dup_kf_1439|p2_1_launcher_ui_classes_484)\b
 src/p2_launcher_ui_classes.cpp ^(wave_bz_sec_dup_kf_1439|p2_1_launcher_ui_classes_484)\b
@@ -8224,9 +8229,9 @@ src/windows_storage.cpp        ^(wave_cb_p1_tail_1439|storage)\b
 src/winrt_net.cpp              ^wave_cb_p1_tail_1439\b
 tests/test_wave_cb_p1_tail_1439.c ^wave_cb_p1_tail_1439\b
 include/xwindow.h              ^(wave_by_u32_burn3_1439|xwindow|rawinput)\b
-src/user32_internal.h          ^(wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|msgqueue|winhier)\b
-src/user32_window.cpp          ^(wave_by_u32_burn3_1439|wave_br_mdi_scroll_1439|winhier)\b
-src/user32_geom.cpp            ^(wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|winhier)\b
+src/user32_internal.h          ^(wave_by_u32_burn3_1439|test_wave_bm_u32_burn2_1439|msgqueue|winhier)\b
+src/user32_window.cpp          ^(wave_by_u32_burn3_1439|test_wave_br_mdi_scroll_1439|winhier)\b
+src/user32_geom.cpp            ^(wave_by_u32_burn3_1439|test_wave_bm_u32_burn2_1439|winhier)\b
 src/user32_events.cpp          ^(wave_by_u32_burn3_1439|msgqueue|rawinput)\b
 src/user32_misc.cpp            ^(wave_by_u32_burn3_1439|msgqueue)\b
 src/user32_rawinput.cpp        ^(wave_by_u32_burn3_1439|rawinput)\b
@@ -8244,10 +8249,10 @@ src/mfplat.cpp                 ^wave_ca_mf_dinput_1439\b
 tests/test_wave_ca_mf_dinput_1439.c ^wave_ca_mf_dinput_1439\b
 src/kbdlayout.cpp              ^(wave_cd_dwp_kbdus_1439|keyboard)\b
 src/loader_builtin.cpp         ^(wave_cd_dwp_kbdus_1439|export_parity)\b
-src/controls.cpp               ^(wave_cd_dwp_kbdus_1439|wave_br_mdi_scroll_1439|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
-src/user32_geom.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|winhier)\b
+src/controls.cpp               ^(wave_cd_dwp_kbdus_1439|test_wave_br_mdi_scroll_1439|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/user32_geom.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|test_wave_bm_u32_burn2_1439|winhier)\b
 src/user32_misc.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|msgqueue)\b
-src/user32_window.cpp          ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|wave_br_mdi_scroll_1439|winhier)\b
+src/user32_window.cpp          ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|test_wave_br_mdi_scroll_1439|winhier)\b
 tests/test_wave_cd_dwp_kbdus_1439.c ^wave_cd_dwp_kbdus_1439\b
 src/audio_pw.cpp               ^(wave_ch_ns_blocked_sibs_1439|audio)\b
 src/pipe.cpp                   ^(wave_ch_ns_blocked_sibs_1439|pipe)\b
@@ -8258,8 +8263,8 @@ src/mfbuffer.cpp               ^(wave_cg_mfplat_1439|mfplat)\b
 src/mfdxgi.cpp                 ^(wave_cg_mfplat_1439|mfplat)\b
 tests/test_wave_cg_mfplat_1439.c ^wave_cg_mfplat_1439\b
 src/ddraw.cpp                  ^(wave_ce_ddraw_reg_1439|ddraw|wave_t_conf_win32u_wsd_1439)\b
-src/ws2_32_ext.cpp             ^(p2_i386_ws2_ctrl_ddraw_1440|sockext|sockets|netprofm|wave_933)\b
-src/controls.cpp               ^(p2_i386_ws2_ctrl_ddraw_1440|comctl32|wave_br_mdi_scroll_1439)\b
+src/ws2_32_ext.cpp             ^(p2_i386_ws2_ctrl_ddraw_1440|Winsock follow-ups|sockets|netprofm|wave_933)\b
+src/controls.cpp               ^(p2_i386_ws2_ctrl_ddraw_1440|comctl32|test_wave_br_mdi_scroll_1439)\b
 src/ddraw.cpp                  ^(p2_i386_ws2_ctrl_ddraw_1440|ddraw|wave_ce_ddraw_reg_1439)\b
 src/user32_geom.cpp            ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|wave_by_u32_burn3_1439)\b
 src/user32_window.cpp          ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|winhier)\b
@@ -8295,7 +8300,7 @@ src/winrt_classes_ext.cpp      ^(p2_com_winrt_1440|winrt_classes_closure_488)\b
 tests/test_p2_com_winrt_1440.c ^p2_com_winrt_1440\b
 src/process_thread.cpp         ^(test_p2_i386_loader_aslr_1440|wave_1237_conf_core_reg|process)\b
 src/loader_api.cpp             ^(test_p2_i386_loader_aslr_1440|wave_1237_conf_core_reg|loader_reentrant)\b
-src/user32_ui_ext.cpp          ^(test_p2_i386_loader_aslr_1440|user32ext)\b
+src/user32_ui_ext.cpp          ^(test_p2_i386_loader_aslr_1440|user32 resources)\b
 src/snmp_net_ext.cpp           ^(test_p2_i386_loader_aslr_1440|wave_1211_w22_s103_snmp_net)\b
 tests/test_p2_i386_loader_aslr_1440.c ^test_p2_i386_loader_aslr_1440\b
 src/p2_launcher_ui_classes.cpp ^(p2_com_shell_script_1440|p2_1_launcher_ui_classes_484|shelllink)\b
@@ -8323,12 +8328,12 @@ tests/test_p2_mshtml_w1_1440.c ^p2_mshtml_w1_1440\b
 tests/test_p2_mshtml_w2_dom_1440.c ^p2_mshtml_w2_dom_1440\b
 tests/test_p2_mshtml_w3_1440.c ^p2_mshtml_w3_1440\b
 tests/test_p2_mshtml_w4_1440.c ^p2_mshtml_w4_1440\b
-src/winhttp.cpp                      ^(test_p2_i386_net_sec_1440|winhttp|wave_1353_heap_web_mailslot_siblings)\b
+src/winhttp.cpp                      ^(test_p2_i386_net_sec_1440|WinHTTP|wave_1353_heap_web_mailslot_siblings)\b
 src/msxml_http.cpp                   ^(test_p2_i386_net_sec_1440|msxml)\b
 tests/test_p2_i386_net_sec_1440.c    ^test_p2_i386_net_sec_1440\b
 src/msacm.cpp                  ^(test_p2_i386_winmm_msi_1440|msacm|wave_1405_h4_sibs_safety)\b
 src/version.cpp                ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleton)\b
-src/msi_package.cpp            ^(test_p2_i386_winmm_msi_1440|msi|msi_patch)\b
+src/msi_package.cpp            ^(test_p2_i386_winmm_msi_1440|msi|msi patches)\b
 src/builtin_programs.cpp       ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleton)\b
 tests/test_p2_i386_winmm_msi_1440.c ^test_p2_i386_winmm_msi_1440\b
 src/p4_tail_w1.cpp             ^(p2_p4_tail_w1_1440|p4_other_460|p4_db_459|p4_com_classes_490)\b
@@ -8356,7 +8361,7 @@ src/setupapi_inf.cpp           ^(test_p2_i386_pack_sibs_1440|setupapi)\b
 src/advpack.cpp                ^(test_p2_i386_pack_sibs_1440|setupapi)\b
 src/kernel32_ext.cpp           ^(test_p2_i386_pack_sibs_1440|kernelext)\b
 tests/test_p2_i386_pack_sibs_1440.c ^test_p2_i386_pack_sibs_1440\b
-src/gdi.cpp                    ^(test_p2_i386_gfx_d3dkmt_1440|gdi)\b
+src/gdi.cpp                    ^(test_p2_i386_gfx_d3dkmt_1440|gdi32)\b
 src/vulkan.cpp                 ^(test_p2_i386_gfx_d3dkmt_1440|vkinfo|vkwsi)\b
 src/proton.cpp                 ^(test_p2_i386_gfx_d3dkmt_1440|proton)\b
 src/d2d1.cpp                   ^(test_p2_i386_gfx_d3dkmt_1440|d2d1)\b
@@ -8373,7 +8378,7 @@ src/ntdll_vm.cpp               ^(test_p2_i386_core_burn_1440|vm|ntdll)\b
 src/ntdll_sysinfo.cpp          ^(test_p2_i386_core_burn_1440|ntdll)\b
 src/ntdll_syscalls_ext.cpp     ^(test_p2_i386_core_burn_1440|ntdll_ext_433|ntdll)\b
 src/user32_rawinput.cpp        ^(test_p2_i386_core_burn_1440|rawinput)\b
-src/user32_geom.cpp            ^(test_p2_i386_core_burn_1440|winhier|user32sizes)\b
+src/user32_geom.cpp            ^(test_p2_i386_core_burn_1440|winhier|user32 struct sizes)\b
 src/user32_xlate.cpp           ^(test_p2_i386_core_burn_1440|winhier)\b
 tests/test_p2_i386_core_burn_1440.c ^test_p2_i386_core_burn_1440\b
 src/mapi32.cpp                 ^(p2_p4_tail_w3_1440|p4_other_460)\b
@@ -8382,7 +8387,7 @@ tests/test_p2_p4_tail_w3_1440.c ^p2_p4_tail_w3_1440\b
 src/dbghelp.cpp                ^(test_p2_i386_misc_burn_1440|dbghelp)\b
 src/dmusic.cpp                 ^(test_p2_i386_misc_burn_1440|p1_2_audio_dmusic_480)\b
 src/dwrite_text.cpp            ^(test_p2_i386_misc_burn_1440|dwrite)\b
-src/gdi_text.cpp               ^(test_p2_i386_misc_burn_1440|gdifont|gdi)\b
+src/gdi_text.cpp               ^(test_p2_i386_misc_burn_1440|gdifont|gdi32)\b
 src/usp10.cpp                  ^(test_p2_i386_misc_burn_1440|usp10)\b
 src/richedit.cpp               ^(test_p2_i386_misc_burn_1440|richedit)\b
 src/oleaut32_typelib.cpp       ^(test_p2_i386_misc_burn_1440|typelib|oleaut32)\b
@@ -8391,11 +8396,11 @@ src/registry.cpp               ^(test_p2_i386_misc_burn_1440|registry)\b
 src/debugapi.cpp               ^(test_p2_i386_misc_burn_1440|debugapi)\b
 src/file_map.cpp               ^(test_p2_i386_misc_burn_1440|debugapi|files)\b
 tests/test_p2_i386_misc_burn_1440.c ^test_p2_i386_misc_burn_1440\b
-src/p4_tail_w4.cpp             ^(p2_p4_tail_w4_1440|p4_other_460|net_db_speech_615|runtime_av_606|sec_crash_625|wave_1317_track3_conformance_closure|test_conf_wia_sched_advapi_1436)\b
+src/p4_tail_w4.cpp             ^(p2_p4_tail_w4_1440|p4_other_460|net_db_speech_615|runtime_av_606|sec_crash_625|wave_1317_track3_conformance_closure|conf_wia_sched_advapi_1436)\b
 src/p4_satellites.cpp          ^p2_p4_tail_w4_1440\b
 tests/test_p2_p4_tail_w4_1440.c ^p2_p4_tail_w4_1440\b
 src/prntvpt.cpp                ^(test_p2_i386_urlmon_shell_1440|printing|test_conf_midtier_tail_1434)\b
-src/user32_display.cpp         ^(test_p2_i386_urlmon_shell_1440|user32sizes|display)\b
+src/user32_display.cpp         ^(test_p2_i386_urlmon_shell_1440|user32 struct sizes|display)\b
 tests/test_p2_i386_urlmon_shell_1440.c ^test_p2_i386_urlmon_shell_1440\b
 src/util/wow64_mirror.h        ^(test_p2_i386_peb64_sibs_1440|test_p2_com_notimpl_w6_1440|process|ntdll)\b
 tests/test_p2_i386_peb64_sibs_1440.c ^test_p2_i386_peb64_sibs_1440\b
@@ -8427,9 +8432,9 @@ src/mscms.cpp                  ^(test_p2_unit_triage_1440|p3_kernel_sat_445)\b
 src/snmp_net_ext.cpp           ^(test_p2_unit_triage_1440|wine_impl_sec_bt_snmp_474)\b
 src/shell_fileop.cpp           ^(test_p2_unit_triage_1440|shfileop)\b
 tests/test_p2_unit_triage_1440.c ^test_p2_unit_triage_1440\b
-src/dshow_classes.cpp          ^(test_p2_com_notimpl_w6_1440|test_p2_com_dshow_1440|dshow)\b
-src/dshow_render.cpp           ^(test_p2_com_notimpl_w6_1440|test_p2_com_dshow_1440|dshow)\b
-src/shdocvw.cpp                ^(test_p2_com_notimpl_w6_1440|test_p2_ieframe_w1_1440)\b
+src/dshow_classes.cpp          ^(test_p2_com_notimpl_w6_1440|p2_com_dshow_1440|dshow)\b
+src/dshow_render.cpp           ^(test_p2_com_notimpl_w6_1440|p2_com_dshow_1440|dshow)\b
+src/shdocvw.cpp                ^(test_p2_com_notimpl_w6_1440|p2_ieframe_w1_1440)\b
 src/urlmon.cpp                 ^(test_p2_com_notimpl_w6_1440|urlmon)\b
 tests/test_p2_com_notimpl_w6_1440.c ^test_p2_com_notimpl_w6_1440\b
 src/coremessaging.cpp          ^(test_p2_winrt_uwp_edge_1440|p2_com_winrt_1440)\b
@@ -8487,8 +8492,8 @@ src/imm.cpp                    ^(test_p5b1_wayland_desktop_1440|ime|wave_1319_im
 src/clipboard.cpp              ^(test_p5b1_wayland_desktop_1440|clipboard|oledrag|test_user32_clip_msg_p2_1438)\b
 src/wayland_clipboard.cpp      ^(test_p5b1_wayland_desktop_1440|clipboard|oledrag)\b
 src/wayland_input.cpp          ^(test_p5b1_wayland_desktop_1440|ime|keyboard|wlhints|wave_1319_imm32_wayland)\b
-src/user32_pointer.cpp         ^(test_p5b1_wayland_desktop_1440|user32ext)\b
-src/user32_events.cpp          ^(test_p5b1_wayland_desktop_1440|user32ext|test_user32_clip_msg_p2_1438)\b
+src/user32_pointer.cpp         ^(test_p5b1_wayland_desktop_1440|user32 resources)\b
+src/user32_events.cpp          ^(test_p5b1_wayland_desktop_1440|user32 resources|test_user32_clip_msg_p2_1438)\b
 src/portal.cpp                 ^(test_p5b1_wayland_desktop_1440|filedlg|compat)\b
 src/ntdll_syscalls_ext.cpp     ^(test_p5b1_wayland_desktop_1440|compat|ntdll_ext_433|pace)\b
 src/kernel32_ext.cpp           ^(test_p5b1_wayland_desktop_1440|compat|kernelext)\b
@@ -8518,7 +8523,7 @@ tests/test_p4_peripherals_1440.c ^test_p4_peripherals_1440\b
 tests/fake_steam_pads.py       ^test_p4_peripherals_1440\b
 src/winspool.cpp               ^(test_p5b2_cups_devchange_1440|printing|p3_ui_print_449|wave_1429_conf_ldap_print_acc_ddraw)\b
 src/winspool_ext.cpp           ^(test_p5b2_cups_devchange_1440|printing|p3_ui_print_449|wave_1429_conf_ldap_print_acc_ddraw)\b
-src/devenum.cpp                ^(test_p5b2_cups_devchange_1440|hid|test_wave_cc_u32_aux_marshal_1439)\b
+src/devenum.cpp                ^(test_p5b2_cups_devchange_1440|hid|wave_cc_u32_aux_marshal_1439)\b
 src/user32_window.cpp          ^test_p5b2_cups_devchange_1440\b
 tests/test_p5b2_cups_devchange_1440.c ^test_p5b2_cups_devchange_1440\b
 src/dstorage.cpp               ^(test_p6c_dstorage_1440|redist dstorage)\b
@@ -8552,12 +8557,12 @@ src/vulkan.cpp                 ^(test_p5a_wayland_hdr_vrr_dpi_1440|vkinfo|vkwsi)
 src/amd_gpu.cpp                ^(test_p5a_wayland_hdr_vrr_dpi_1440|amdlibs)\b
 src/winrt_classes_ext.cpp      ^test_p5a_wayland_hdr_vrr_dpi_1440\b
 tests/test_p5a_wayland_hdr_vrr_dpi_1440.c ^test_p5a_wayland_hdr_vrr_dpi_1440\b
-src/bluetooth_bth.cpp          ^(test_p6e_bt_upnp_mdns_1440|wine_impl_sec_bt_snmp_474|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin|test_wave_bt_dplay_sapi_mf_1439)\b
+src/bluetooth_bth.cpp          ^(test_p6e_bt_upnp_mdns_1440|wine_impl_sec_bt_snmp_474|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin|wave_bt_dplay_sapi_mf_1439)\b
 src/util/bluez_dbus.h          ^(test_p6e_bt_upnp_mdns_1440|wine_impl_sec_bt_snmp_474|winrt_classes_closure_488)\b
 src/util/ssdp_upnp.h           ^(test_p6e_bt_upnp_mdns_1440|qwave)\b
 src/hnetcfg.cpp                ^(test_p6e_bt_upnp_mdns_1440|qwave|wave_1203_w21_ui_com_tail)\b
 src/upnp.cpp                   ^test_p6e_bt_upnp_mdns_1440\b
-src/dnsapi.cpp                 ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|test_wave_be_iphlp_dns_1439|wave_1091_wine_conf_net_http_dns)\b
+src/dnsapi.cpp                 ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|wave_be_iphlp_dns_1439|wave_1091_wine_conf_net_http_dns)\b
 src/ws2_32_dns.cpp             ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|wave_1102_sweep88_ws2_dns_afd|sockets)\b
 tests/test_p6e_bt_upnp_mdns_1440.c ^test_p6e_bt_upnp_mdns_1440\b
 src/util/v4l2_cam.h            ^(test_p5c_hwvideo_capture_1440|mfsession|dshow)\b
@@ -8582,7 +8587,7 @@ src/directml.cpp               ^test_p7a_gpu_compute_1440\b
 tests/test_p7a_gpu_compute_1440.c ^test_p7a_gpu_compute_1440\b
 tests/seq_fuzz/seq_fuzz_common.h ^test_p7f1_seq_fuzz_core_1440\b
 tests/seq_fuzz/seq_fuzz_core.c ^test_p7f1_seq_fuzz_core_1440\b
-tests/seq_fuzz/diff_run.py     ^test_p7f1_seq_fuzz_core_1440\b
+tests/seq_fuzz/diff_run.py     ^test_p7f1_seq_fuzz_core_1440\b|^parallel test runner\b
 tests/test_p7f2_seq_fuzz_sec_1440.c ^test_p7f2_seq_fuzz_sec_1440\b
 tests/test_p7m_realworld_matrix_1440.c ^test_p7m_realworld_matrix_1440\b
 src/display.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore|display)\b
@@ -8599,8 +8604,8 @@ src/wayland_popup.cpp          ^(test_p7b_hybrid_nvapi_gamescope_1440|wlhints)\b
 tests/test_p7b_hybrid_nvapi_gamescope_1440.c ^test_p7b_hybrid_nvapi_gamescope_1440\b
 src/windows_storage.cpp        ^test_p7f3_seq_fuzz_tail_1440\b
 tests/test_p7f3_seq_fuzz_tail_1440.c ^test_p7f3_seq_fuzz_tail_1440\b
-src/prefix_tools.cpp           ^(test_p7p_packaging_prefix_1440|steam_tool|lutris_tool|shortcuts)\b
-src/prefix_tools.h             ^(test_p7p_packaging_prefix_1440|steam_tool|lutris_tool|shortcuts)\b
+src/prefix_tools.cpp           ^(test_p7p_packaging_prefix_1440|steam tool|lutris tool|shortcuts)\b
+src/prefix_tools.h             ^(test_p7p_packaging_prefix_1440|steam tool|lutris tool|shortcuts)\b
 tests/test_p7p_packaging_prefix_1440.c ^test_p7p_packaging_prefix_1440\b
 src/gdi.cpp                    ^test_p2_conf_reg_1440\b
 src/dbghelp.cpp                ^test_p2_conf_reg_1440\b
@@ -8644,8 +8649,8 @@ src/user32_ui_ext.cpp          ^test_arc_ulw_paint_1440\b
 src/user32_misc.cpp            ^test_arc_ulw_paint_1440\b
 src/gdi_region.cpp             ^test_arc_ulw_paint_1440\b
 tests/test_arc_ulw_paint_1440.c ^test_arc_ulw_paint_1440\b
-src/crypt_cmsg.cpp             ^(authenticode|crypt32)\b
-tests/authenticode_sign.py     ^authenticode\b
+src/crypt_cmsg.cpp             ^(Authenticode|crypt32)\b
+tests/authenticode_sign.py     ^Authenticode\b
 src/seh.cpp                    ^test_veh_fastpath_1440\b
 src/seh32.cpp                  ^test_veh_fastpath_1440\b
 src/seh_diag.h                 ^test_veh_fastpath_1440\b
@@ -9077,7 +9082,7 @@ src/thread_times.h             ^test_thread_times_1440\b
 src/thread_times.h             ^(wave_1359_hunt1_win11_nt_psapi|ntdll_conf_583|process|sync)\b
 tests/test_thread_times_1440.c ^test_thread_times_1440\b
 # lists read while others change them (scan-lists-by-index LI-2, LI-4)
-src/iphlpapi.cpp               ^(iphlpapi|test_live_lists_1440)\b
+src/iphlpapi.cpp               ^(IP helper|test_live_lists_1440)\b
 src/snmp_net_ext.cpp           ^test_live_lists_1440\b
 src/nsi.cpp                    ^test_live_lists_1440\b
 src/kernel32_ext.cpp           ^test_live_lists_1440\b
@@ -9243,7 +9248,7 @@ src/proton.cpp                 ^test_fix_services_1440\b
 src/advapi32_etw_elf_reg.cpp   ^test_fix_services_1440\b
 src/wmi.cpp                    ^test_fix_services_1440\b
 src/hbroker.cpp                ^(remote_state_1440|threads)\b
-src/proc_page.h                ^(remote_state_1440|threads|winmm)\b
+src/proc_page.h                ^(remote_state_1440|threads|game_p0_563|winmm)\b
 src/kernel32_ext.cpp           ^remote_state_1440\b
 src/process_thread.cpp         ^remote_state_1440\b
 src/spawn.cpp                  ^remote_state_1440\b

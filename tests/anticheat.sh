@@ -7,12 +7,13 @@
 # anti-cheat sees nothing of it (no notice, no belauncher stub); the
 # bridge replaces the game's DLL only when the game ships the Linux library next to it and a valid runtime is found;
 # the legacy launcher keeps the game's DLL; the EOS bootstrapper starts in its directory with the two variables.
-# Run from the repository root: tests/anticheat.sh [build-dir]. Prints ANTICHEAT SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/anticheat.sh [build-dir]. Prints ANTICHEAT SH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/anticheat-test.XXXXXX") || exit 1
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto

@@ -15,6 +15,7 @@
 #  - the bridge: a process without a Wayland seat sees native text through /dev/shm; the native program keeps
 #    the selection; a selection without text withdraws the mirror
 #  - WM_RENDERALLFORMATS: delayed data rendered when the owner window goes stays readable
+. "$(dirname "$0")/in_sandbox.sh"
 TT=${1:-../titania}
 D=$(mktemp -d)
 fails=0

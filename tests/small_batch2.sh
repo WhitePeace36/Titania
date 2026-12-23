@@ -10,9 +10,10 @@
 # 3. A process stopped while it holds the lock of the D3DKMT records does not hold up the others,
 #    and their records go all the same.
 # Run from the tests directory: small_batch2.sh <titania> boot|kmt (1 and 2, or 3). Prints SMALL BATCH2 SH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 T=$1; E=test_small_batch2_1440.exe
 P=$(mktemp -d "$PWD/small-batch2.XXXXXX") || exit 1
-trap 'rm -rf "$P"' EXIT
+trap 'rm_prefixes "$T" "$P"' EXIT
 export TITANIA_PREFIX="$P" TITANIA_VCREDIST=0 TITANIA_TEST_HOOKS=1
 S=$P/tasksched; M=$S/autostart-booted; D=$P/drive_c/sb2-served
 fails=0

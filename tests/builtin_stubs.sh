@@ -4,12 +4,13 @@
 # at the next start of a new runtime; a program's own file of that name is left alone. Review 170 L1.
 # Topic 578: so are the stubs and the builtin DLL images of a prefix made before the NT headers moved behind a
 # Windows-like DOS stub (stubs: e_lfanew 0x80; images: 0x40 after a DOS header of zeros); a DLL link wrote stays.
-# Run from the repository root: tests/builtin_stubs.sh [build-dir]. Prints BUILTIN STUBS OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/builtin_stubs.sh [build-dir]. Prints BUILTIN STUBS OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/stubs-test.XXXXXX") || exit 1   # scratch prefix under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_PREFIX=$T/p

@@ -8,9 +8,9 @@ what real programs need and in which order they call it.
 
 ```sh
 make && make ARCH=i386                     # the 64-bit and 32-bit runtimes
+export TITANIA_PREFIX=~/Projects/titania-games/corpus/prefix-copy   # a copy of the prefix, never the default one
 T=30 sh gen/corpus.sh run-name             # every program, 30 s each
 ONLY="vlc chromium" sh gen/corpus.sh x     # a subset
-TITANIA_PREFIX=~/Projects/titania-games/corpus/prefix-copy T=30 sh gen/corpus.sh x   # in a copy of the prefix
 ```
 
 - Programs live in the prefix (`~/.local/share/titania/default`, unpacked by
@@ -18,6 +18,8 @@ TITANIA_PREFIX=~/Projects/titania-games/corpus/prefix-copy T=30 sh gen/corpus.sh
   a copy of that prefix (`cp -a`, then `TITANIA_PREFIX`): the programs write to their prefix
   (registry, settings, credentials), and the default one is also the maintainer's test prefix. Logs and
   `results.tsv` go to `~/Projects/titania-games/corpus/logs/<run-name>`.
+- The script runs everything in a sandbox: only the prefix copy and the run's logs are writable; no network, session bus or
+  sound server.
 - The script starts its own headless Weston on the socket `tt-corpus` and never touches the desktop
   session. DXVK and VKD3D-Proton come from `~/Projects/titania-deps` (override with
   `TITANIA_DLL_PATH`).

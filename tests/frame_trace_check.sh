@@ -1,6 +1,7 @@
 #!/bin/sh
 # frame_trace_check.sh MODE: runs test_frame_trace_1440.exe MODE and compares its count of hitches with the log.
 # FRAME_TRACE_WANT=none: nothing may be logged. Run in the tests' directory.
+. "$(dirname "$0")/in_sandbox.sh"
 mode=$1
 if [ "$mode" = log ] || [ "$mode" = two ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
     out=$({ { ../titania test_frame_trace_1440.exe $mode 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)

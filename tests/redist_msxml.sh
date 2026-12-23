@@ -5,12 +5,13 @@
 # (files, winsxs, the Updates key and the DOMDocument40 class in either registry view), the COM triggers
 # (CoCreateInstance of a class, CLSIDFromProgID of a ProgID, LoadLibrary of msxml4.dll wait for the install: Titania has
 # no builtin MSXML 4), and that a 64-bit program does not start an install that cannot help it. Prints REDIST MSXML OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build32}; B64=${2:-build}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-msxml-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 S=$T/srv; mkdir -p "$S"

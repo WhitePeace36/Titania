@@ -5,8 +5,9 @@
 # (d7vk has no 64-bit build) and without a Vulkan device (d7vk's DirectDrawCreate fails without one); a program's
 # own ddraw.dll wins over all of them. With D7VK_DEPS=<a make deps output that has d7vk> also the real d7vk: it wraps
 # the builtin (ddraw_.dll), creates surfaces through it and gets its Direct3D shells.
-# tests/d7vk.sh [build-dir] (needs build32) prints D7VK OK. tests/d7vk.sh build-dir draw (needs D7VK_DEPS, Wayland and a
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/d7vk.sh [build-dir] (needs build32) prints D7VK OK. sh tests/sandbox.sh -w "$PWD/build" sh tests/d7vk.sh build-dir draw (needs D7VK_DEPS, Wayland and a
 # Vulkan device; else it says what is missing): a real Direct3D 7 frame through d7vk with 16/24/32-bit z, D7VK DRAW OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 MODE=${2:-}

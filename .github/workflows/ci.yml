@@ -7,6 +7,7 @@ permissions:
   contents: read
 
 env:
+  TITANIA_TEST_NO_SANDBOX: 1   # tests/ci_smoke.sh: this computer is made for the tests (tests/in_sandbox.sh)
   CXXFLAGS: -O2 -g -Werror   # the runtime's C++ (the Makefile appends its own flags)
 
 jobs:

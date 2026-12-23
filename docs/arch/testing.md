@@ -109,9 +109,23 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
 - `test_winhttpws_keys_1440` needs a host libcurl before 7.88 or after 8.11: with those between, WebSockets over TLS read
   and write without the records in memory that the test is about (`src/http.cpp`).
 
+## Short runs
+- `tests/run_tests.sh` (also `make check*`) refuses to start outside a sandbox: it wants / and the home directory read-only and
+  no session bus. `TITANIA_TEST_NO_SANDBOX=1` is for a computer made for it; the GitHub workflows set it. The question is
+  `tests/in_sandbox.sh`: every script that starts Titania begins with `. "$(dirname "$0")/in_sandbox.sh"`.
+- `timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh`: the sandbox of
+  AGENTS.md; 32-bit: `-w "$PWD/build32" env TITANIA_TEST_BUILD=build32 ...`. Its private `/tmp` has no huge pages: with bwrap's own `--tmpfs` a prefix takes 1 GB of memory on kernels whose
+  tmpfs default is `huge=always` (each small file 2 MB) and a third more CPU time.
+- A run with `TITANIA_TEST_ONLY` spends 0.4 s on itself. A setup (server, clips, compositor) belongs between two `#@ TAG` lines
+  behind `want TAG`, a check of the host into a function that asks once (`have_av`, `have_dbus`).
+- What a test costs (x64): a program in a running session 0.08 s of CPU time, a session of
+  its own 0.35 s (the service hosts and the prefix). So: many cases in one program, many programs in one session.
+- Wait for the event, never for a time: a marker file or line, `until ...; do sleep 0.05; done` with a limit. A fixed sleep
+  only where the time itself is tested.
+
 ## Parallel test runner
 `make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
-win, `TEST_JOBS=1` builds in parallel and tests serially) runs N tests at a time; a plain `make check` stays serial.
+win, `TEST_JOBS=1` builds in parallel and tests serially), inside `tests/sandbox.sh`, runs N tests at a time; a plain `make check` stays serial.
 `run` queues the test; `tests/par_run.py` runs the queue at the end, each test with its own `TITANIA_PREFIX` (a
 copy of one made at the start), `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_DATA/CONFIG/STATE_HOME` and PID namespace
 (`bwrap --unshare-pid`: the HWND/atom/WNF/WinEvent tables in /dev/shm are per PID namespace, so tests never see
@@ -133,7 +147,13 @@ completion order. `run_dxvk` tests always run inline (GPU, presentation timing).
   or make it `run_serial`. A `MAKEFLAGS=-jN` exported in the shell makes a plain `make check` parallel too.
 
 ## Full run on a machine with a GPU
-`TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
+`tests/sandbox.sh` hides the GPU, so (after `make runtime test-bins`):
+```sh
+bwrap --ro-bind / / --dev /dev --dev-bind /dev/dri /dev/dri --proc /proc --tmpfs /tmp --tmpfs /dev/shm --tmpfs "/run/user/$(id -u)" \
+    --bind "$PWD/build" "$PWD/build" --unshare-net --unshare-pid --die-with-parent --unsetenv WAYLAND_DISPLAY \
+    --setenv PIPEWIRE_REMOTE titania-no-such-server --setenv TITANIA_TEST_WESTON 1 \
+    --setenv TITANIA_DLL_PATH /path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] sh tests/run_tests.sh
+```
 - DXVK 3.2 has a submission-timeout race (fixed upstream in 736e80b): use `make deps`' DXVK.
 - The runner prefers Weston's GL renderer: hardware Vulkan drivers need `linux-dmabuf` to present,
   which pixman Weston lacks (`TITANIA_WESTON_RENDERER=pixman` forces it).
