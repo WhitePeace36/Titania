@@ -1608,20 +1608,9 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
     if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
-    /* only locked pages unlock: ask the kernel whether the mapping holding the range is locked
-     * (VM_LOCKED in /proc/self/smaps) */
-    bool locked = false;
-    FILE *f = fopen("/proc/self/smaps", "re");
-    if (f) {
-        char line[512]; bool in = false;
-        while (fgets(line, sizeof line, f)) {
-            unsigned long s0, s1;
-            if (sscanf(line, "%lx-%lx ", &s0, &s1) == 2 && strchr(line, '-') && line[0] != ' ') { in = a >= s0 && a < s1; continue; }
-            if (in && !strncmp(line, "VmFlags:", 8)) { locked = strstr(line + 8, " lo") != NULL; break; }   /* VM_LOCKED */
-        }
-        fclose(f);
-    }
-    if (!locked) return ST_NOT_LOCKED;
+    /* Only locked pages unlock, the first one decides. The kernel is asked, so memory that was freed and mapped again does not
+     * count as locked: msync refuses a locked page with EBUSY, and with MS_ASYNC does nothing to another one. */
+    if (!msync((void *)a, 4096, MS_ASYNC | MS_INVALIDATE) || errno != EBUSY) return ST_NOT_LOCKED;
     munlock((void *)a, e - a);
     void *ab = (void *)a; SIZE_T len = e - a;
     memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
