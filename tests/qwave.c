@@ -1723,6 +1723,156 @@ static void test_fwpuclnt_block_1440(void)
     FreeLibrary(mod);
 }
 
+/* CLR-17: the same for IPsec. Titania does not encrypt, so nothing that asks for a tunnel, an association or its keys may
+ * answer 0 as it does on Windows (docs/UNSUPPORTED.md); lists stay empty. */
+static void test_fwpuclnt_ipsec_1440(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+#define LOAD_FWP(fn) __typeof__(fn) *p_##fn = (__typeof__(fn) *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+#define LOAD(fn, ...) DWORD (WINAPI *p_##fn)(__VA_ARGS__) = (void *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+    LOAD_FWP(FwpmEngineOpen0);
+    LOAD_FWP(FwpmEngineClose0);
+    LOAD_FWP(FwpmFreeMemory0);
+    LOAD_FWP(FwpmTransactionBegin0);
+    LOAD_FWP(FwpmTransactionCommit0);
+    LOAD_FWP(FwpmTransactionAbort0);
+    LOAD_FWP(FwpmProviderContextGetByKey0);
+    LOAD_FWP(FwpmFilterCreateEnumHandle0);
+    LOAD_FWP(FwpmFilterEnum0);
+    LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+    LOAD_FWP(IPsecSaContextCreate0);
+    LOAD_FWP(IPsecSaContextCreate1);
+    LOAD_FWP(IPsecSaContextAddInbound0);
+    LOAD_FWP(IPsecSaContextAddInbound1);
+    LOAD_FWP(IPsecSaContextAddOutbound0);
+    LOAD_FWP(IPsecSaContextAddOutbound1);
+    LOAD_FWP(IPsecSaContextSetSpi0);
+    LOAD_FWP(IPsecSaContextCreateEnumHandle0);
+    LOAD_FWP(IPsecSaContextEnum1);
+    LOAD_FWP(IPsecSaContextDestroyEnumHandle0);
+    LOAD_FWP(IPsecGetStatistics0);
+    LOAD_FWP(IPsecGetStatistics1);
+    LOAD(FwpmIPsecTunnelAdd0, HANDLE, UINT32, const void *, const void *, UINT32, const void *, void *);
+    LOAD(FwpmIPsecTunnelAdd1, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAdd2, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAdd3, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAddConditions0, HANDLE, UINT64, UINT32, const void *);
+    LOAD(FwpmIPsecS2STunnelAddConditions0, HANDLE, UINT64, UINT32, const void *, UINT32, const void *);
+    LOAD(FwpmIPsecS2STunnelAddInterfaceToCompartment0, HANDLE, UINT32, UINT64 *);
+    LOAD(IPsecSaContextUpdate0, HANDLE, UINT64, const void *);
+    LOAD(IPsecKeyManagerAddAndRegister0, HANDLE, const void *, const void *, HANDLE *);
+    LOAD(IPsecKeyManagersGet0, HANDLE, void ***, UINT32 *);
+    LOAD(IPsecKeyModuleAdd0, HANDLE, const void *, void *);
+    LOAD(IPsecKeyModuleUpdateAcquire0, HANDLE, UINT64, const void *, UINT32);
+    LOAD(IPsecKeyModuleCompleteAcquire0, HANDLE, UINT64, const void *);
+    LOAD(IkeextSaUpdateAdditionalAddressesByTunnelId0, HANDLE, UINT64, UINT32, const void *, void *);
+    LOAD(IkeextSaUpdatePreferredAddressesByTunnelId0, HANDLE, UINT64, UINT32, const void *, void *);
+#undef LOAD
+#undef LOAD_FWP
+    static const GUID kTunnel = { 0x14400004, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 4 } }, kMain = { 0x14400005, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 5 } };
+    static const GUID kRemotePort = { 0xc35a604d, 0xd22b, 0x4e1a, { 0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b } };
+    HANDLE e = NULL, en = NULL, key = (HANDLE)0x55;
+    FWPM_FILTER0 **filters = NULL;
+    FWPM_PROVIDER_CONTEXT0 *stored = NULL;
+    UINT32 before = 0, after = 0, n = 77;
+    UINT64 id = 0x1234, fid = 0x5678;
+#define FILTERS(count) do { CHECK(p_FwpmFilterCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS && \
+        p_FwpmFilterEnum0(e, en, 1000, &filters, &count) == ERROR_SUCCESS); p_FwpmFreeMemory0((void **)&filters); \
+        CHECK(p_FwpmFilterDestroyEnumHandle0(e, en) == ERROR_SUCCESS); } while (0)
+#define NOTHING() do { CHECK(p_FwpmProviderContextGetByKey0(e, &kTunnel, &stored) == (DWORD)FWP_E_PROVIDER_CONTEXT_NOT_FOUND && !stored); \
+        CHECK(p_FwpmProviderContextGetByKey0(e, &kMain, &stored) == (DWORD)FWP_E_PROVIDER_CONTEXT_NOT_FOUND && !stored); \
+        FILTERS(after); CHECK(after == before); } while (0)
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &e) == ERROR_SUCCESS && e);
+    FILTERS(before);
+
+    /* tunnels */
+    IPSEC_TUNNEL_POLICY0 p0 = { .tunnelEndpoints = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 }, .saIdleTimeout = { 300, 60 } };
+    IPSEC_TUNNEL_POLICY1 p1 = { .tunnelEndpoints = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 }, .saIdleTimeout = { 300, 60 } };
+    IKEEXT_POLICY0 mp = { .softExpirationTime = 3600 };
+    FWPM_PROVIDER_CONTEXT0 t0 = { .providerContextKey = kTunnel, .displayData.name = (wchar_t *)L"Tunnel1440", .type = FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT };
+    FWPM_PROVIDER_CONTEXT0 mm = { .providerContextKey = kMain, .displayData.name = (wchar_t *)L"Main1440", .type = FWPM_IPSEC_IKE_MM_CONTEXT };
+    FWPM_PROVIDER_CONTEXT1 t1 = { .providerContextKey = kTunnel, .displayData.name = (wchar_t *)L"Tunnel1440", .type = FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT };
+    FWPM_FILTER_CONDITION0 port = { .fieldKey = kRemotePort, .matchType = FWP_MATCH_EQUAL, .conditionValue = { .type = FWP_UINT16, .uint16 = 443 } };
+    t0.ikeQmTunnelPolicy = &p0;
+    mm.ikeMmPolicy = &mp;
+    t1.ikeV2QmTunnelPolicy = &p1;
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &t0, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 1 /* FWPM_TUNNEL_FLAG_POINT_TO_POINT */, &mm, &t0, 1, &port, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecTunnelAdd2(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecTunnelAdd3(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmTransactionBegin0(e, 0) == ERROR_SUCCESS);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, &mm, &t0, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmTransactionCommit0(e) == ERROR_SUCCESS);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAddConditions0(e, 1, 1, &port) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecS2STunnelAddConditions0(e, 1, 1, &port, 0, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecS2STunnelAddInterfaceToCompartment0(e, 1, &id) == ERROR_NOT_SUPPORTED && id == 0x1234);
+
+    /* Windows' own answers come first */
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, NULL, 0, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, NULL, 0, NULL, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 1, NULL, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &mm, 0, NULL, NULL) == (DWORD)FWP_E_PROVIDER_CONTEXT_MISMATCH);
+    CHECK(p_FwpmTransactionBegin0(e, 1 /* FWPM_TXN_READ_ONLY */) == ERROR_SUCCESS);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &t0, 0, NULL, NULL) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 0, NULL, NULL, NULL) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmTransactionAbort0(e) == ERROR_SUCCESS);
+
+    /* associations: none is made, so every id is unknown */
+    IPSEC_TRAFFIC0 tr0 = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 };
+    IPSEC_TRAFFIC1 tr1 = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 };
+    IPSEC_VIRTUAL_IF_TUNNEL_INFO0 vif = { 11, 12 };
+    IPSEC_SA_BUNDLE0 b0 = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_SA_BUNDLE1 b1 = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_GETSPI1 spi = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_SA_CONTEXT1 values = { .saContextId = 1 };
+    CHECK(p_IPsecSaContextCreate0(e, &tr0, &fid, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && fid == 0x5678);
+    CHECK(p_IPsecSaContextCreate1(e, &tr1, NULL, &fid, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && fid == 0x5678);
+    CHECK(p_IPsecSaContextCreate1(e, &tr1, &vif, NULL, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && vif.virtualIfTunnelId == 11 && vif.trafficSelectorId == 12);
+    for (id = 0; id < 3; id++) {
+        CHECK(p_IPsecSaContextAddInbound0(e, id, &b0) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddInbound1(e, id, &b1) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddOutbound0(e, id, &b0) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddOutbound1(e, id, &b1) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextSetSpi0(e, id, &spi, 0x1000) == (DWORD)FWP_E_NOT_FOUND);
+    }
+    CHECK(p_IPsecSaContextUpdate0(e, 1 /* IPSEC_SA_DETAILS_UPDATE_TRAFFIC */, &values) == (DWORD)FWP_E_NOT_FOUND);
+    IPSEC_SA_CONTEXT1 **contexts = (IPSEC_SA_CONTEXT1 **)&n;
+    CHECK(p_IPsecSaContextCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS);
+    CHECK(p_IPsecSaContextEnum1(e, en, 10, &contexts, &n) == ERROR_SUCCESS && !contexts && !n);
+    CHECK(p_IPsecSaContextDestroyEnumHandle0(e, en) == ERROR_SUCCESS);
+    IPSEC_STATISTICS0 s0, zero0 = { 0 };
+    IPSEC_STATISTICS1 s1, zero1;
+    memset(&s0, 0x55, sizeof s0);
+    memset(&s1, 0x55, sizeof s1);
+    memset(&zero1, 0, sizeof zero1);
+    CHECK(p_IPsecGetStatistics0(e, &s0) == ERROR_SUCCESS && !memcmp(&s0, &zero0, sizeof s0));
+    CHECK(p_IPsecGetStatistics1(e, &s1) == ERROR_SUCCESS && !memcmp(&s1, &zero1, sizeof s1));
+
+    /* keys and who hands them out */
+    struct { GUID key; FWPM_DISPLAY_DATA0 name; UINT32 flags, timeout; } manager = { kMain, { (wchar_t *)L"Keys1440", NULL }, 1, 0 };
+    void *callbacks[8] = { 0 }, **managers = (void **)&n;
+    CHECK(p_IPsecKeyManagerAddAndRegister0(e, &manager, callbacks, &key) == ERROR_NOT_SUPPORTED && key == (HANDLE)0x55);
+    n = 77;
+    CHECK(p_IPsecKeyManagersGet0(e, &managers, &n) == ERROR_SUCCESS && !managers && !n);
+    CHECK(p_IPsecKeyModuleAdd0(e, &manager, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IPsecKeyModuleUpdateAcquire0(e, 1, NULL, 0) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IPsecKeyModuleCompleteAcquire0(e, 1, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IkeextSaUpdateAdditionalAddressesByTunnelId0(e, 1, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IkeextSaUpdatePreferredAddressesByTunnelId0(e, 1, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmEngineClose0(e) == ERROR_SUCCESS);
+#undef NOTHING
+#undef FILTERS
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
@@ -1900,6 +2050,7 @@ int main(void)
     test_hnetcfg_review346();
     test_fwpuclnt_review346();
     test_fwpuclnt_block_1440();
+    test_fwpuclnt_ipsec_1440();
 
     if (!fails) printf("QWAVE OK\n");
     return fails;
