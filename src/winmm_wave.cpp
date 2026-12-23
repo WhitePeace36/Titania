@@ -1539,6 +1539,7 @@ struct player {
     DWORD pcm_len = 0;
     bool loop = false;
     HANDLE stop = nullptr;
+    pid_t tid = 0;             /* ps_lock: the thread that plays it (that of the caller until that one runs) */
 };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
@@ -1772,6 +1773,7 @@ BOOL play(player *p)
     auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    { tt::ScopedLock l(ps_lock); p->tid = tt_current()->tid; }
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
@@ -1804,6 +1806,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     constexpr DWORD SND_VALID_FLAGS_ = 0x003F20DFu;
     if (flags & ~SND_VALID_FLAGS_) return FALSE;
     player *p = nullptr;
+    const pid_t me = tt_current()->tid;
     if (name && !(flags & SND_PURGE)) {
         p = new (std::nothrow) player();
         if (!p) return FALSE;
@@ -1824,15 +1827,24 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         tt::ScopedLock l(ps_lock);
         if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
+            /* its thread was ended, by ExitProcess before a DLL_PROCESS_DETACH or by the program (bug: waited for good)
+             * shortcut: its waveOut handle stays open, and a loop goes on, if the program ends the thread of an SND_LOOP itself */
+            if (tt_thread_tid_stopped(ps_current->tid, false)) break;
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ps_current->stop);
-            pthread_cond_wait(&ps_cv, &ps_lock);
+            tt_cond_wait_look(&ps_cv, &ps_lock);
         }
         ps_current = p;
+        if (p) p->tid = me;
     }
     if (!p) return TRUE;
     if (!(flags & SND_ASYNC)) return play(p);
-    HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, play_thread, p, 0, nullptr);
+    DWORD tid = 0;
+    HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, play_thread, p, 0, &tid);
     if (!t) { play(p); return TRUE; }
+    {   /* ExitProcess may end it before it gets to run */
+        tt::ScopedLock l(ps_lock);
+        if (ps_current == p && p->tid == me) p->tid = (pid_t)tid;
+    }
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     return TRUE;
 }
