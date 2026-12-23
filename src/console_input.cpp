@@ -94,9 +94,10 @@ bool headless() { if (is_pcon()) return false; static const bool h = !isatty(0);
  * Locks: qlock -> waited_lock, an object's lock -> waited_lock; never an object's lock under qlock. ---- */
 pthread_mutex_t waited_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_object *> waited;
+uint32_t waits;                                /* atomic: waited.size(), changed before `queued` is read and read after it is changed */
 uint32_t queued;                               /* atomic: queue.size() for waits on the terminal's handles */
 bool wake_due;                                 /* qlock: events for `waited` */
-bool any_waited() { tt::ScopedLock l(waited_lock); return !waited.empty(); }
+bool any_waited() { return __atomic_load_n(&waits, __ATOMIC_SEQ_CST) != 0; }
 void wake_waited()
 {
     std::vector<tt_object *> objs;
@@ -144,7 +145,7 @@ void publish_locked()
     const uint32_t cnt = (uint32_t)queue.size();
     tt_console_sess_set_input_count(cnt);
     __atomic_store_n(&queued, cnt, __ATOMIC_SEQ_CST);
-    wake_due = cnt != 0;
+    wake_due = any_waited() && cnt;
     if (!cnt && any_waited()) watch_kick();
 }
 
@@ -683,29 +684,37 @@ void append_ansi(std::deque<INPUT_RECORD_> &out, INPUT_RECORD_ r)
         out.push_back(r);
     }
 }
-/* n records from the queue, more only while `ansi` splits characters: the others of a removed one wait in ansi_rem */
-void take_events(std::deque<INPUT_RECORD_> &out, DWORD n, bool remove, bool ansi)
+/* records read: a few without an allocation */
+struct Records {
+    INPUT_RECORD_ few[8];
+    std::vector<INPUT_RECORD_> many;
+    size_t n = 0;
+    const INPUT_RECORD_ *data() const { return many.empty() ? few : many.data(); }
+};
+/* n records from the queue; with `ansi` the other bytes of a removed character wait in ansi_rem */
+void take_events(Records &out, DWORD n, bool remove, bool ansi)
 {
     size_t taken = 0;
-    if (ansi) out = ansi_rem;
-    for (; out.size() < n && taken < queue.size(); taken++) {
-        INPUT_RECORD_ r = queue[taken];
-        r.pad = 0;
-        if (ansi) append_ansi(out, r); else out.push_back(r);
+    if (ansi) {
+        std::deque<INPUT_RECORD_> a = ansi_rem;
+        for (; a.size() < n && taken < queue.size(); taken++) append_ansi(a, queue[taken]);
+        out.n = a.size() < n ? a.size() : n;
+        out.many.assign(a.begin(), a.begin() + (ptrdiff_t)out.n);
+        if (remove) ansi_rem.assign(a.begin() + (ptrdiff_t)out.n, a.end());
+    } else {
+        out.n = taken = queue.size() < n ? queue.size() : n;
+        if (taken > sizeof out.few / sizeof *out.few) out.many.assign(queue.begin(), queue.begin() + (ptrdiff_t)taken);
+        else std::copy_n(queue.begin(), taken, out.few);
     }
-    if (remove) {
-        queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)taken);
-        if (ansi) ansi_rem.clear();
-        if (out.size() > n) ansi_rem.assign(out.begin() + n, out.end());
-    }
-    if (out.size() > n) out.resize(n);
+    for (INPUT_RECORD_ *p = out.many.empty() ? out.few : out.many.data(), *e = p + out.n; p < e; p++) p->pad = 0;
+    if (remove) queue.erase(queue.begin(), queue.begin() + (ptrdiff_t)taken);
     publish_locked();
 }
 struct EventRead : Read {                      /* ReadConsoleInput */
-    std::deque<INPUT_RECORD_> &out;
+    Records &out;
     const DWORD n;
     const bool ansi;
-    EventRead(std::deque<INPUT_RECORD_> &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
+    EventRead(Records &o, DWORD count, bool a) : out(o), n(count), ansi(a) {}
     bool attempt() override
     {
         if (queue.empty() && (!ansi || ansi_rem.empty())) return false;
@@ -720,7 +729,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) {
         tt_set_last_error(ERROR_NOACCESS); return tt_console_report(got, 0, FALSE);
     }
-    std::deque<INPUT_RECORD_> out;
+    Records out;
     DWORD err = 0;
     {
         QueueLock l;
@@ -733,8 +742,8 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
         }
     }
     if (err) { tt_set_last_error(err); return tt_console_report(got, 0, FALSE); }
-    for (size_t k = 0; k < out.size(); k++) buf[k] = out[k];
-    return tt_console_report(got, (DWORD)out.size(), TRUE);
+    memcpy(buf, out.data(), out.n * sizeof *buf);
+    return tt_console_report(got, (DWORD)out.n, TRUE);
 }
 
 } // namespace
@@ -1075,12 +1084,12 @@ int64_t tt_console_getch(bool wide, bool look)
         return std::any_of(queue.begin(), queue.end(), has_key) || std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
     }
     for (;;) {
-        std::deque<INPUT_RECORD_> one;
+        Records one;
         DWORD err = 0;
         EventRead r(one, 1, !wide);
-        if (!read_wait(r, &err) || one.empty()) return -1;
-        if (!has_key(one[0])) continue;
-        const KEY_EVENT_RECORD_ &k = one[0].Event.Key;
+        if (!read_wait(r, &err) || !one.n) return -1;
+        if (!has_key(*one.data())) continue;
+        const KEY_EVENT_RECORD_ &k = one.data()->Event.Key;
         if (!k.uChar.UnicodeChar) return (int64_t)1 << 31 | key_codes(k);
         return wide ? k.uChar.UnicodeChar : (unsigned char)k.uChar.AsciiChar;
     }
@@ -1117,6 +1126,7 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
         tt::ScopedLock l(waited_lock);
         if (starts) waited.push_back(o);
         else for (size_t i = waited.size(); i-- > 0;) if (waited[i] == o) { waited.erase(waited.begin() + (ptrdiff_t)i); break; }
+        __atomic_store_n(&waits, (uint32_t)waited.size(), __ATOMIC_SEQ_CST);
     }
     if (!starts || (headless() && !__atomic_load_n(&queued, __ATOMIC_SEQ_CST))) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;   /* reads the terminal, or wakes for events that came just now */

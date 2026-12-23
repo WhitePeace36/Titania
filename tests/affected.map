@@ -9163,3 +9163,5 @@ src/console_input.cpp     ^(test_console_input_1440|console|wave_969|wave_1039_l
 src/console_output.cpp    ^(test_console_input_1440|console|wave_969|kernel32_console_vdm_552)\b
 src/console_session.h     ^(test_console_input_1440|console|wave_969|test_p2_conhost_tty_heap_1440)\b
 tests/console_pty_1440.py ^test_console_input_1440\b
+src/cmd_exe.cpp                ^test_console_input_1440\b
+src/util/mb_tail.h             ^(test_console_input_1440|codepage)\b
