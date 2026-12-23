@@ -1859,7 +1859,7 @@ static WINAPI __attribute__((noinline, cold)) void guards_full(void)
     if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) tt_log("more than 64 guarded calls into the program inside each other: an exception out of a deeper one passes its guard\n");
 }
 static __thread guard_list guards;
-static unsigned guard_push(uintptr_t sp, seh_guard *g, void *ret)
+static void guard_push(uintptr_t sp, seh_guard *g, void *ret)
 {
     uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     unsigned n = guards.n;
@@ -1867,12 +1867,29 @@ static unsigned guard_push(uintptr_t sp, seh_guard *g, void *ret)
     while (n && __builtin_expect(guards.e[n - 1].sp <= sp, 0) && guards.e[n - 1].sp >= lo && sp < hi) n--;   /* left without a jump we saw */
     if (n < sizeof guards.e / sizeof *guards.e) { guards.e[n] = { sp, (uintptr_t)ret, g, ddepth }; __atomic_signal_fence(__ATOMIC_SEQ_CST); guards.n = n + 1; }
     else guards_full();   /* shortcut: 64 of them inside each other, a longer list when a program nests deeper (logged) */
-    return n;
 }
-static __attribute__((noinline)) unsigned guard_enter(seh_guard *g, void *ret) { unsigned at = guard_push(g->sp, g, ret); g->ddepth = ddepth; return at; }   /* (out of the function with the setjmp) */
+static __attribute__((noinline, cold)) void guard_pop_slow(uintptr_t sp)
+{
+    unsigned i = guards.n, n = i;
+    while (i && guards.e[i - 1].sp != sp) i--;
+    if (!i) return;   /* the list was full */
+    bool here = on_this_stack(sp);
+    unsigned k = i - 1;
+    for (; i < n; i++) if (!here || !on_this_stack(guards.e[i].sp)) guards.e[k++] = guards.e[i];
+    guards.n = k;
+}
+/* The guarded call at sp is over: its entry goes, and with it what jumps nobody reported left after it on this stack. A program
+ * that switches stacks by hand has one list for all of them: calls in progress on another one keep theirs. (Bug: all entries
+ * after it went, and an exception out of a TIMERPROC there ended the program.) */
+static inline void guard_pop(uintptr_t sp)
+{
+    if (__builtin_expect(guards.n && guards.e[guards.n - 1].sp == sp, 1)) guards.n--;
+    else guard_pop_slow(sp);
+}
+static __attribute__((noinline)) void guard_enter(seh_guard *g, void *ret) { guard_push(g->sp, g, ret); g->ddepth = ddepth; }   /* (out of the function with the setjmp) */
 /* tt::KernelCallback (util/kernel_callback.h) */
-extern "C" void tt_kernel_callback_enter(void *p, void *ret) { *(unsigned *)p = guard_push((uintptr_t)p, NULL, ret); }
-extern "C" void tt_kernel_callback_leave(void *p) { guards.n = *(unsigned *)p; }
+extern "C" void tt_kernel_callback_enter(void *p, void *ret) { guard_push((uintptr_t)p, NULL, ret); }
+extern "C" void tt_kernel_callback_leave(void *p) { guard_pop((uintptr_t)p); }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
@@ -2576,19 +2593,20 @@ static __attribute__((noinline, cold)) bool guard_live(const CONTEXT *ctx, const
  * above it; without usable CFI no program return address) and they hold no no-suspend region (a lock: the jump would leave it held). Bug: any guard took it at the first host stop, an outer one
  * what the inner declined, past program frames whose filters were not asked and whose __finally did not run.
  * shortcut: passed (the walk came through an API at this nesting already): only a tt::KernelCallback takes it (tests/seh.c
- * guard_order_tests), until a recording shows what Windows' loader does with a DllMain -> InitOnceExecuteOnce -> raise. */
+ * guard_order_tests). Windows' loader takes it (DllMain -> InitOnceExecuteOnce -> raise: sweep143, CBK-1). */
 static const guard_rec *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, const CONTEXT *at, int level, int held, const CONTEXT *host_caller, bool passed)
 {
     const DWORD64 rsp = at->Rsp;
     for (unsigned i = guards.n; i--;) {
         const guard_rec *r = &guards.e[i];
         seh_guard *g = r->g;
+        if (!on_this_stack(r->sp)) continue;   /* another stack's call */
         if (!g) {   /* a tt::KernelCallback */
-            if (r->ddepth == level && r->sp >= rsp && on_this_stack(r->sp) && (!host_caller || frame_left(r->sp, host_caller->Rsp)) && guard_live(at, r)) return r;
+            if (r->ddepth == level && r->sp >= rsp && (!host_caller || frame_left(r->sp, host_caller->Rsp)) && guard_live(at, r)) return r;
             if (r->ddepth < level) return nullptr;
             continue;
         }
-        if (!on_this_stack(r->sp) || r->sp < orig->Rsp || g->sp != r->sp) continue;   /* another fiber's, or left without a jump we saw */
+        if (r->sp < orig->Rsp || g->sp != r->sp) continue;           /* left without a jump we saw */
         if (g->ddepth > level) continue;                             /* inside a handler the walk has left */
         if (g->ddepth < level) return nullptr;
         if (g->sp < rsp) { passed = true; continue; }                /* it declined */
@@ -2750,14 +2768,14 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
     g.sp = (uintptr_t)__builtin_frame_address(0);
     g.nosuspend = tt_nosuspend; g.ns_blocked = tt_ns_blocked;
     g.filter = filter; g.fctx = fctx; g.code = 0; g.call_sp = 0;
-    const unsigned at = guard_enter(&g, __builtin_return_address(0));
+    guard_enter(&g, __builtin_return_address(0));
     if (setjmp(g.jb)) {
-        guards.n = at;
+        guard_pop(g.sp);
         if (code) *code = ((volatile seh_guard *)&g)->code;
         return false;
     }
     guard_invoke(fn, arg, &g.call_sp);
-    guards.n = at;
+    guard_pop(g.sp);
     return true;
 }
 
