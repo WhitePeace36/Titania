@@ -1,6 +1,7 @@
 /* sleep_flag.h: "a thread may sleep on this futex word", for a waker that makes a system call only then. A flag, not a count: a
  * thread that TerminateThread ends in its sleep never takes a count back, and every later wake would be a system call that
- * wakes nobody. Each waiter sets it before it looks at the word (again) on every round; the first waker takes it and wakes all. */
+ * wakes nobody. Each waiter sets it before it looks at the word (again) on every round; the first waker takes it and wakes all.
+ * Only for words that count up: with one that returns to an old value a waiter can sleep on after its flag was taken. */
 #pragma once
 #include <stdint.h>
 

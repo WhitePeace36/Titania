@@ -943,14 +943,17 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
  * for the ring or a thread of its own pause before they are waited for, and the last CloseHandle before it releases what the file holds;
  * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp); pipe.cpp: 4: a blocking write
- * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens */
+ * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
+ * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
+ * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue */
 void tt_test_io_pause(int when)
 {
-    struct pause { int ms[7]; };
+    struct pause { int ms[10]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4], &r.ms[5], &r.ms[6]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9]);
         return r;
     }();
     if (__builtin_expect(p.ms[when] > 0, 0)) usleep((useconds_t)p.ms[when] * 1000u);
@@ -1947,7 +1950,7 @@ static void sio_close_wait(tt_object *o)
     if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_ELSEWHERE) return;
     if (o->u.file.pipe ? tt_pipe_is_shared(o) : !__atomic_load_n(&o->u.file.locks, __ATOMIC_ACQUIRE)) {
         struct stat st;
-        if (o->u.file.pipe || o->u.file.fd <= 2 || fstat(o->u.file.fd, &st) || !S_ISFIFO(st.st_mode)) return;
+        if (o->u.file.pipe || o->u.file.fd <= 2 || (__atomic_load_n(&o->u.file.waits, __ATOMIC_SEQ_CST) & 3) != 1 /* sync_waits */ || fstat(o->u.file.fd, &st) || !S_ISFIFO(st.st_mode)) return;
     }
     tt_sio_wait_out(o);
 }

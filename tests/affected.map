@@ -8851,7 +8851,7 @@ src/writewatch.cpp             ^test_net_state_1440\b
 tests/net_state_wakes.sh       ^net_state_wakes\b
 # test_pipes_1440 (tests/pipes_wakes.sh): calls on pipes and byte-range locks that wait, and what ends them
 src/pipe.cpp                   ^test_pipes_1440
-src/iocp.cpp                   ^test_pipes_1440
+src/iocp.cpp                   ^(test_pipes_1440|pipes_wakes)
 src/file_lock.cpp              ^(test_pipes_1440|pipes_wakes)
 src/file.cpp                   ^test_pipes_1440_(close|others)\b
 src/spawn.cpp                  ^test_pipes_1440_others\b

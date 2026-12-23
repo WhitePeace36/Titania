@@ -14,6 +14,9 @@
  *  idle     a write that waits for the reader sleeps (bug: 200 looks a second).
  *  ended    a thread that TerminateThread ends in such a call gives back what the call held.
  *  unlock   the same for LockFileEx: no wake-up call for each later UnlockFile (run_tests.sh counts them).
+ *  order    with pauses: CancelIoEx slept for ever when one thread had just completed a request and another began to; a
+ *           thread ended while its cancelled write left the queue never ended.
+ *  files    CloseHandle of an ordinary file asks nothing about the file while a thread waits in a pipe call (pipes_wakes.sh).
  */
 #include <windows.h>
 #include <stdio.h>
@@ -27,7 +30,7 @@ static int fails;
 #define BIG 200000
 
 /* ---- a call in a thread of its own */
-enum { READ, WRITE, CONNECT, LOCK, CLOSE, DISCONNECT, FLUSH, WAIT };
+enum { READ, WRITE, CONNECT, LOCK, CLOSE, DISCONNECT, FLUSH, WAIT, SEND, CANCEL, END };
 typedef struct { HANDLE h; int what; DWORD size; HANDLE thread; DWORD tid; volatile LONG entered; BOOL ok; DWORD err, n; OVERLAPPED ov; } call;
 static BYTE big[BIG];
 static DWORD WINAPI call_thread(void *p)
@@ -45,6 +48,9 @@ static DWORD WINAPI call_thread(void *p)
     case DISCONNECT: c->ok = DisconnectNamedPipe(c->h); break;
     case WAIT: c->ok = WaitForSingleObject(c->h, INFINITE) == WAIT_OBJECT_0; break;
     case FLUSH: c->ok = FlushFileBuffers(c->h); break;
+    case SEND: c->ok = WriteFile(c->h, big, c->size, NULL, &c->ov); break;
+    case CANCEL: c->ok = CancelIoEx(c->h, NULL); break;
+    case END: c->ok = TerminateThread(c->h, 0); break;
     }
     c->err = c->ok ? 0 : GetLastError();
     return 0;
@@ -491,6 +497,57 @@ static void test_unlock(void)
     CloseHandle(f[0]); CloseHandle(f[1]); DeleteFileA(path);
 }
 
+/* ---- order: TITANIA_TEST_IO_PAUSE=0,0,0,0,0,0,0,400,200,300 (src/iocp.cpp tt_test_io_pause, places 7 to 9) */
+static void test_order(void)
+{
+    call w, a, b, k; DWORD n; char in[2][8]; OVERLAPPED ov[2] = { { 0 } };
+    /* a has completed a read and is about to look for sleepers when b begins to complete one; CancelIoEx, which waits for both, has
+     * seen b's count but does not sleep yet when a looks. b is the one that has to wake it */
+    HANDLE s = server(BYTES, FILE_FLAG_OVERLAPPED, NULL), c = client(FILE_FLAG_OVERLAPPED);
+    CHECK(!ReadFile(s, in[0], 1, NULL, &ov[0]) && GetLastError() == ERROR_IO_PENDING, "the server's read: %lu", GetLastError());
+    CHECK(!ReadFile(c, in[1], 1, NULL, &ov[1]) && GetLastError() == ERROR_IO_PENDING, "the client's read: %lu", GetLastError());
+    start_size(&a, c, SEND, 1);
+    Sleep(450);
+    CHECK(!over(&a, 0), "a pauses (place 8)");
+    start_size(&b, s, SEND, 1);
+    Sleep(40);
+    start(&k, s, CANCEL);
+    CHECK(over(&a, SOON) && a.ok && over(&b, SOON) && b.ok, "the writes: %lu, %lu", a.err, b.err);
+    CHECK(over(&k, SOON), "CancelIoEx sleeps although nothing is being completed any more");
+    CHECK(GetOverlappedResult(s, &ov[0], &n, FALSE) && n == 1 && GetOverlappedResult(c, &ov[1], &n, FALSE) && n == 1, "the reads: %lu", GetLastError());
+    CloseHandle(a.thread); CloseHandle(b.thread); CloseHandle(k.thread); CloseHandle(c); CloseHandle(s);
+    /* a blocking write is cancelled, and its thread ended when the write has just left the queue */
+    s = server(MESSAGES, 0, NULL); c = client(0);
+    start(&w, s, WRITE);
+    CHECK(!over(&w, 0), "the write waits: %lu", w.err);
+    CHECK(CancelSynchronousIo(w.thread), "CancelSynchronousIo: %lu", GetLastError());
+    CHECK(!over(&w, 50), "the write pauses (place 9)");
+    start(&k, w.thread, END);
+    CHECK(over(&k, SOON) && k.ok && over(&w, SOON), "TerminateThread");
+    CloseHandle(k.thread); CloseHandle(w.thread);
+    CHECK(WaitForSingleObject(s, 0) == WAIT_OBJECT_0, "the handle is idle");
+    CHECK(PeekNamedPipe(c, NULL, 0, NULL, &n, NULL) && !n, "nothing is left of the write: %lu bytes", n);
+    CloseHandle(c); CloseHandle(s);
+}
+/* ---- files: under strace (tests/pipes_wakes.sh): what CloseHandle of a file does while another thread waits in a pipe call */
+static void test_files(void)
+{
+    static HANDLE f[200]; char dir[MAX_PATH], path[MAX_PATH]; HANDLE rd, wr; call r; DWORD n;
+    GetTempPathA(MAX_PATH, dir); GetTempFileNameA(dir, "ttp", 0, path);
+    for (int i = 0; i < 200; i++) {
+        f[i] = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f[i] != INVALID_HANDLE_VALUE, "CreateFile: %lu", GetLastError());
+    }
+    CHECK(CreatePipe(&rd, &wr, NULL, 0), "CreatePipe");
+    start(&r, rd, READ);
+    CHECK(!over(&r, 0), "the read waits");
+    printf("closing\n");   /* pipes_wakes.sh looks at what follows */
+    for (int i = 0; i < 200; i++) CHECK(CloseHandle(f[i]), "CloseHandle: %lu", GetLastError());
+    CHECK(!over(&r, 0), "the read still waits");
+    CHECK(WriteFile(wr, "x", 1, &n, NULL) && over(&r, SOON) && r.ok, "the read: %lu", r.err);
+    CloseHandle(r.thread); CloseHandle(rd); CloseHandle(wr); DeleteFileA(path);
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -505,6 +562,8 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "idle")) test_idle();
     else if (!strcmp(what, "ended")) test_ended();
     else if (!strcmp(what, "unlock")) test_unlock();
+    else if (!strcmp(what, "order")) test_order();
+    else if (!strcmp(what, "files")) test_files();
     else fails = printf("which test?\n");
     printf("%s: %lu ms\n", what, GetTickCount() - t0);
     printf(fails ? "PIPES 1440 FAIL (%d)\n" : "PIPES 1440 OK\n", fails);

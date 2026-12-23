@@ -74,6 +74,7 @@ extern void tt_sec_release_pipe_token(void *tok);
 void tt_pipe_transfer_pends(tt_object *o);
 void tt_pipe_transfer_done(tt_object *o);
 extern void tt_test_io_pause(int when);   /* iocp.cpp */
+static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
 void tt_sio_wait_out(tt_object *o);       /* iocp.cpp */
 
 namespace {
@@ -208,7 +209,7 @@ struct pipe_conn {
     bool closed = false;                         /* mu: an end's last handle was closed; its socket is shut down a moment later */
     uint32_t shared = 0;                         /* atomic: exported cross-process */
     uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count */
-    uint32_t finishing_waiters = 0;              /* gates FUTEX_WAKE (sleep_flag.h) */
+    uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE (not a sleep_flag.h: completing goes up and down) */
     int refs = 1;
 };
 static void conn_ref(pipe_conn *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
@@ -259,22 +260,26 @@ static inline void pipe_conn_completing_add(pipe_conn *c)
 }
 static inline void pipe_conn_completing_done(pipe_conn *c)
 {
-    if (__atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST) == 0 &&
-        tt_sleep_flag_take(&c->finishing_waiters))
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(7);
+    uint32_t left = __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(8);
+    if (left == 0 && __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
         syscall(SYS_futex, &c->completing, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     tt_nosuspend_leave();
 }
 static void pipe_conn_finishing(pipe_conn *c)
 {
     if (!c || __atomic_load_n(&c->completing, __ATOMIC_ACQUIRE) == 0) return;
+    __atomic_add_fetch(&c->finishing_waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
-        tt_sleep_flag_set(&c->finishing_waiters);
         uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_SEQ_CST);
         if (!v) break;
+        tt_test_io_pause(8);
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
+    __atomic_sub_fetch(&c->finishing_waiters, 1u, __ATOMIC_RELAXED);
 }
 struct ConnDone {
     pipe_conn *c;
@@ -625,7 +630,7 @@ struct tt_pipe {
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
-    uint32_t accept_waiters = 0;     /* gates the SYS_futex wake on accepts (sleep_flag.h) */
+    uint32_t accept_waiters = 0;     /* waiter count gating the SYS_futex wake on accepts (as finishing_waiters) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
@@ -673,10 +678,12 @@ bool client_dropped(tt_pipe *p)
  * not complete until DisconnectNamedPipe) */
 void wait_accepts(tt_pipe *p, tt_object *o)
 {
-    for (uint32_t v; tt_sleep_flag_set(&p->accept_waiters), (v = __atomic_load_n(&p->accepts, __ATOMIC_SEQ_CST)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0);) {
+    __atomic_add_fetch(&p->accept_waiters, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t v; (v = __atomic_load_n(&p->accepts, __ATOMIC_SEQ_CST)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0);) {
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &p->accepts, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
     }
+    __atomic_sub_fetch(&p->accept_waiters, 1u, __ATOMIC_RELEASE);
 }
 void pipe_fd_unref(tt_pipe *p)
 {
@@ -1704,7 +1711,7 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
     pipe_idle_wake(o, &p->accepts);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (tt_sleep_flag_take(&p->accept_waiters))
+    if (__atomic_load_n(&p->accept_waiters, __ATOMIC_SEQ_CST))
         syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     slot_accept_drop(p);   /* the client that waits in its open for this completion (wait_accepted) */
 }
@@ -3227,6 +3234,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         if (st == ST_CANCELLED) conn_drain_writes_locked(c, d, sl, done.items);
                         conn_wake_flush(c->dir[d]);
                         sync_pw->sync_st = st;
+                        __atomic_store_n(&sync_pw->sync_done, 1u, __ATOMIC_RELEASE);   /* undo takes it back again when the thread is ended now */
                         already_done = true;
                     }
                     done.mark_locked();
@@ -3258,6 +3266,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     break;
                 }
             }
+            tt_test_io_pause(9);
             hold.reset();
             NTSTATUS wst = sync_pw->sync_st;
             bool fell_shared = sync_pw->sync_shared;
