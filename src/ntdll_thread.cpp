@@ -909,11 +909,12 @@ __asm__(".pushsection .text\n"
         "    .cfi_endproc\n"
         ".size tt_NtGetContextThread, .-tt_NtGetContextThread\n"
         ".popsection\n");
-static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+extern "C" WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx);   /* seh_asm.S */
+extern bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out, const CONTEXT *caller);   /* misc.cpp */
+extern "C" __attribute__((visibility("hidden"))) NTSTATUS tt_nt_set_context_c(HANDLE h, const void *ctx, const CONTEXT *caller)
 {
-    extern bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out);
     NTSTATUS st = 0;
-    if (tt_i386_set_self_context(h, (const CONTEXT *)ctx, &st)) return st;
+    if (tt_i386_set_self_context(h, (const CONTEXT *)ctx, &st, caller)) return st;
     return nt_set_context_thread_impl(h, ctx, true);
 }
 #endif

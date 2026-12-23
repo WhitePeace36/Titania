@@ -9162,3 +9162,10 @@ src/kernel32_more.cpp          ^test_segment_registers_1440\b
 src/process_suspend.cpp      ^test_suspend_after_unwind_1440\b
 src/seh_host_unwind.cpp     ^(test_suspend_after_unwind_1440|test_hunt5_boundary)\b
 tests/test_suspend_after_unwind_1440.c ^test_suspend_after_unwind_1440\b
+src/seh.cpp                    ^(test_context_flags_1440|wave_916|wave_905)\b
+src/seh32.cpp                  ^test_context_flags_1440\b
+src/seh_asm.S                  ^(test_context_flags_1440|wave_916|wave_905)\b
+src/process_suspend.cpp        ^test_context_flags_1440\b
+src/misc.cpp                   ^test_context_flags_1440\b
+src/ntdll_thread.cpp           ^test_context_flags_1440\b
+tests/test_context_flags_1440.c ^test_context_flags_1440\b
