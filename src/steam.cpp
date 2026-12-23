@@ -382,9 +382,11 @@ void append_win_arg(std::string &out, const char *arg)
  * with session == 0 in tt_proclist): they are not the game, and services.exe/svchost.exe run while any user-session
  * process does, steam.exe included (bug: each waited for the other forever, the game "Running" in Steam after it
  * closed). Orphans of any of its threads count, so every task's list is read; an empty read (a racing fork or exit)
- * is never "only hosts". */
-static bool only_service_hosts_left(void)
+ * is never "only hosts". *until_exit: a program of the prefix is among them: nothing changes before a child ends (a
+ * child that the process list does not know yet may still become a host). */
+static bool only_service_hosts_left(bool *until_exit)
 {
+    *until_exit = false;
     std::string kids;   /* (bug: a child was overlooked when a thread of ours ended meanwhile, the launcher could end while the game ran) */
     if (!tt_task_children(kids)) return false;
     bool any = false, other = false;
@@ -397,7 +399,9 @@ static bool only_service_hosts_left(void)
             any = true;
             if (getsid((pid_t)c) != (pid_t)c) {
                 tt_procinfo pi;
-                if (c <= 0 || !tt_procinfo_of((DWORD)c, pi) || pi.session != 0) other = true;
+                bool known = c > 0 && tt_procinfo_of((DWORD)c, pi);
+                if (!known || pi.session != 0) other = true;
+                if (known && pi.session != 0) *until_exit = true;
             }
         }
     }
@@ -575,14 +579,16 @@ int tt_steam_launcher_main(int argc, char **argv)
     steam_child_pid = 0;
     TT_TRACE("steam: launcher child pid=%u exited code=0x%x; waiting for descendants\n", (unsigned)pi.pid, (unsigned)code);
 
+    signal(SIGCHLD, SIG_DFL);   /* ignored (as whoever started us may leave it), waitpid sleeps until the last child ends, a host too */
     int wst = 0;
     unsigned reaped = 0;
-    for (;;) {
-        pid_t w = waitpid(-1, &wst, WNOHANG);
+    for (bool until_exit = false;;) {
+        pid_t w = waitpid(-1, &wst, until_exit ? 0 : WNOHANG);
+        until_exit = false;
         if (w > 0) { reaped++; continue; }
         if (w < 0 && errno == EINTR) continue;
-        if (w < 0 || only_service_hosts_left()) break;
-        usleep(100000);
+        if (w < 0 || only_service_hosts_left(&until_exit)) break;
+        if (!until_exit) usleep(100000);
     }
     TT_TRACE("steam: launcher descendants finished (reaped=%u)\n", reaped);
 

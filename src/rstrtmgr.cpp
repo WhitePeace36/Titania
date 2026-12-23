@@ -10,6 +10,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
+#include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "proclist.h"
@@ -17,6 +18,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <time.h>
@@ -940,6 +942,12 @@ static bool proc_still_same(pid_t pid, RM_FILETIME_ expected_start)
 
 static void rm_wait_pid_exit(pid_t pid, RM_FILETIME_ expected_start, uint64_t max_ms)
 {
+    if (int fd = (int)syscall(SYS_pidfd_open, pid, 0); fd >= 0) {
+        if (proc_still_same(pid, expected_start)) tt_poll_fd_eintr(fd, POLLIN, (int)max_ms);   /* (asked after the open: fd is that process) */
+        close(fd);
+        return;
+    }
+    /* a kernel without pidfd */
     struct timespec start_ts = {}, now_ts = {};
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
     uint64_t deadline_ns = (uint64_t)start_ts.tv_sec * 1000000000ull + (uint64_t)start_ts.tv_nsec + max_ms * 1000000ull;
