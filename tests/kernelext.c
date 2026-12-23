@@ -2408,7 +2408,9 @@ static void test_private_heaps(void)
     CHECK(n0 + 2 <= 64 && GetProcessHeaps(64, hs) == n0 + 2 && hs[0] == GetProcessHeap() && hs[n0] == h1 && hs[n0 + 1] == h2);
     /* blocks: sizes, zeroing, growth, the whole heap validates */
     BYTE *a = HeapAlloc(h1, HEAP_ZERO_MEMORY, 300), *b = HeapAlloc(h1, 0, 5000), *c = HeapAlloc(h2, 0, 24);
-    CHECK(a && b && c && !((ULONG_PTR)a & 15) && !((ULONG_PTR)b & 15));
+    /* 16 bytes on x64, 8 on x86 (Windows 10.0.26100, sweep130 q1440.heap.new_heap.300 and .5000) */
+    const ULONG_PTR blk = 2 * sizeof(void *) - 1;
+    CHECK(a && b && c && !((ULONG_PTR)a & blk) && !((ULONG_PTR)b & blk));
     int nz = 0; for (int i = 0; a && i < 300; i++) nz |= a[i];
     CHECK(nz == 0 && HeapSize(h1, 0, a) == 300 && HeapSize(h1, 0, b) == 5000 && HeapSize(h2, 0, c) == 24);
     if (b) memset(b, 0x3c, 5000);
@@ -2500,11 +2502,12 @@ static void test_private_heaps(void)
         SetLastError(0xdeadbeef); CHECK(!HeapFree(fx, 0, x2) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a second free */
         CHECK(HeapDestroy(fx));
     }
-    /* review 114 M1 / Wave 1330: compact 16-byte xheap header matches Windows x64 _HEAP_ENTRY (32B total for 16B alloc) */
+    /* review 114 M1 / Wave 1330: compact xheap header matches Windows' _HEAP_ENTRY: 16 bytes take 32 on x64, 24 on x86
+     * (Windows 10.0.26100, sweep130 q1440.heap.new_heap.16) */
     {
         HANDLE g = HeapCreate(0, 0, 0);
         BYTE *s1 = HeapAlloc(g, 0, 16), *s2 = HeapAlloc(g, 0, 16), *s3 = HeapAlloc(g, 0, 16);
-        CHECK(s1 && s2 && s3 && s2 - s1 == 32 && s3 - s2 == s2 - s1);
+        CHECK(s1 && s2 && s3 && s2 - s1 == (sizeof(void *) == 8 ? 32 : 24) && s3 - s2 == s2 - s1);
         CHECK(g && HeapDestroy(g));
     }
     /* review 114 L1: a 4 KiB fixed heap holds what Windows' does (bug: the 2.9 KB header took most of it: 18 blocks;
@@ -4040,9 +4043,9 @@ static void test_write_watch(void)
  * its parameter order; FSCTL_SET_SPARSE / FSCTL_QUERY_ALLOCATED_RANGES; a failed DeviceIoControl leaves the count */
 static void test_file_info_816(void)
 {
-    char tmp[MAX_PATH], path[MAX_PATH];
-    GetTempPathA(MAX_PATH, tmp);
-    snprintf(path, sizeof path, "%stt_816_file", tmp);
+    /* beside the test, on a disk: a prefix on tmpfs may have 2 MB pages, whose ranges are not NTFS' 64 KB ones */
+    char path[MAX_PATH];
+    CHECK(GetFullPathNameA("tt_816_file", MAX_PATH, path, NULL));
     HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(f != INVALID_HANDLE_VALUE);
     static BYTE data[4096];
