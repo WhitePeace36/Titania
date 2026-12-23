@@ -10109,3 +10109,11 @@ src/file.cpp                   ^test_process_start_1440 late\b
 src/unixlib.dynlist            ^test_process_start_1440 calls\b
 tests/test_process_start_1440.c  ^test_process_start_1440\b
 tests/process_start_1440.sh    ^test_process_start_1440\b
+src/http.cpp                                 ^test_name_server_1440\b
+include/http.h                               ^test_name_server_1440\b
+src/winhttp.cpp                              ^test_name_server_1440\b
+src/wininet.cpp                              ^test_name_server_1440\b
+src/msxml_http.cpp                           ^test_name_server_1440\b
+src/cryptnet.cpp                             ^test_name_server_1440\b
+tests/name_server.sh                         ^test_name_server_1440\b
+tests/test_name_server_1440.c                ^test_name_server_1440\b

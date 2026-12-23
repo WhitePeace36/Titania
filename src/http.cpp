@@ -19,6 +19,7 @@ unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std:
 #include <dlfcn.h>
 #include <unordered_map>
 #include <poll.h>
+#include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -59,6 +60,7 @@ struct curl_api {
     CURLMcode (*multi_wakeup)(CURLM *);
     CURLMsg *(*multi_info_read)(CURLM *, int *);
     CURLMcode (*multi_cleanup)(CURLM *);
+    CURLMcode (*multi_setopt)(CURLM *, CURLMoption, ...);   /* may be missing */
     /* optional (libcurl 7.62+): the host as libcurl compares it with cookies */
     CURLU *(*url)(void);
     CURLUcode (*url_set)(CURLU *, CURLUPart, const char *, unsigned);
@@ -92,6 +94,7 @@ void cu_load(void)
     O(multi_init, "curl_multi_init") O(multi_add_handle, "curl_multi_add_handle") O(multi_remove_handle, "curl_multi_remove_handle")
     O(multi_perform, "curl_multi_perform") O(multi_poll, "curl_multi_poll") O(multi_wakeup, "curl_multi_wakeup")
     O(multi_info_read, "curl_multi_info_read") O(multi_cleanup, "curl_multi_cleanup")
+    *(void **)&cu.multi_setopt = dlsym(h, "curl_multi_setopt");
     if (!all) cu.multi_init = nullptr;   /* older libcurl: curl_easy_perform, a cancel waits for its 1 s idle poll */
     all = true;
     O(url_set, "curl_url_set") O(url_get, "curl_url_get") O(url_cleanup, "curl_url_cleanup") O(free, "curl_free") O(url, "curl_url")
@@ -128,6 +131,8 @@ struct {
     void *(*bio_new)(const void *); const void *(*bio_s_mem)(void); long (*bio_ctrl)(void *, int, long, void *);
     int (*bio_read)(void *, void *, int); int (*bio_write)(void *, const void *, int);
     bool bio;
+    void *(*get_ex_data)(const void *, int); int (*set_ex_data)(void *, int, void *);   /* SSL_get_ex_data, SSL_set_ex_data */
+    int revocation = -1;   /* their index: a connection's answer of tt_tls_revocation */
 } ossl;
 struct OsslTrust {
     unsigned gen = 0;
@@ -202,6 +207,10 @@ void ossl_load(void)
     *(void **)&ossl.bio_read = dlsym(cu.lib, "BIO_read");
     *(void **)&ossl.bio_write = dlsym(cu.lib, "BIO_write");
     ossl.bio = ossl.set0_rbio && ossl.set0_wbio && ossl.bio_new && ossl.bio_s_mem && ossl.bio_ctrl && ossl.bio_read && ossl.bio_write;
+    *(void **)&ossl.get_ex_data = dlsym(cu.lib, "SSL_get_ex_data");
+    *(void **)&ossl.set_ex_data = dlsym(cu.lib, "SSL_set_ex_data");
+    if (auto ex = (int (*)(int, long, void *, void *, void *, void *))dlsym(cu.lib, "CRYPTO_get_ex_new_index"); ex && ossl.get_ex_data && ossl.set_ex_data)
+        ossl.revocation = ex(0 /* CRYPTO_EX_INDEX_SSL */, 0, nullptr, nullptr, nullptr, nullptr);
     if (!ossl.peer) tt_log("HTTP: libcurl's OpenSSL lacks the peer certificate functions; WinHTTP certificate queries fail\n");
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
@@ -378,6 +387,14 @@ static void box_unref(tt_http_share_box *b)
     pthread_mutex_destroy(&b->idle_mu);
     delete b;
 }
+/* A name server that is silent holds a lookup for 10 s and more: no cleanup waits for it. The multi handle has the lookup threads from
+ * libcurl 8.20 on, the easy handle before (CURLOPT_QUICK_EXIT) */
+static CURLM *multi_new(void)
+{
+    CURLM *m = cu.multi_init();
+    if (m && cu.multi_setopt && cu_version >= 0x081400) cu.multi_setopt(m, (CURLMoption)21 /* CURLMOPT_QUICK_EXIT */, 1L);
+    return m;
+}
 static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
 {
     CURLM *m = nullptr;
@@ -385,7 +402,7 @@ static CURLM *box_take_multi(tt_http_share_box *b, const std::string &origin)
     for (size_t i = b->idle.size(); i-- > 0;)
         if (b->idle[i].first == origin) { m = b->idle[i].second; b->idle.erase(b->idle.begin() + (ptrdiff_t)i); break; }
     pthread_mutex_unlock(&b->idle_mu);
-    return m ? m : cu.multi_init();
+    return m ? m : multi_new();
 }
 static void box_put_multi(tt_http_share_box *b, std::string origin, CURLM *m)
 {
@@ -872,6 +889,7 @@ namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
     bool full_in_mem = false, prereq_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true, in_head = false, hopped = false;
+    uint64_t acked = 0;   /* see quiet_ms */
     std::string ck, app_ck_val, ck_url;   /* ck_url: cookie_url of this hop */
     curl_slist *hl = nullptr, *hop_hl = nullptr;   /* the request's headers; for a hop to another origin */
 };
@@ -1130,6 +1148,20 @@ int on_seek(void *u, curl_off_t offset, int origin)
     pthread_mutex_unlock(&r->mu);
     return CURL_SEEKFUNC_OK;
 }
+/* How long the connection has been without progress; ~0: unknown. Asked only when the receive limit seems up, which starts again with every
+ * piece of the answer, also in the middle of a header line, which libcurl keeps to itself (run14/p2 to p4_sweep149_win26100_*.tsv, q1440.drip.*.head:
+ * all 40 bytes; the rows with 12002 are Titania's own, p2_sweep149_titania-*.tsv), and does not run while the server still takes in the request. */
+uint64_t quiet_ms(xfer *x)
+{
+    curl_socket_t s = CURL_SOCKET_BAD;
+    tcp_info ti{};
+    socklen_t n = sizeof ti;
+    if (cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &s) != CURLE_OK || s == CURL_SOCKET_BAD || getsockopt(s, IPPROTO_TCP, TCP_INFO, &ti, &n) ||
+        n < offsetof(tcp_info, tcpi_bytes_acked) + sizeof ti.tcpi_bytes_acked) return ~0ull;
+    if (ti.tcpi_bytes_acked == x->acked) return ti.tcpi_last_data_recv;   /* (last_ack_recv will not do: a server that takes nothing more still answers probes) */
+    x->acked = ti.tcpi_bytes_acked;
+    return std::min(ti.tcpi_last_data_recv, ti.tcpi_last_ack_recv);
+}
 int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
@@ -1137,6 +1169,8 @@ int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
     bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
     if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
     bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
+    if (stalled)
+        if (uint64_t q = quiet_ms(x); q <= (uint64_t)r->recv_ms) { r->last_data_ms = now_ms() - q; stalled = false; }
     if (stalled) r->timed_out = true;
     pthread_mutex_unlock(&r->mu);
     if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
@@ -1211,9 +1245,12 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
-    /* shortcut: asked again for every request on a kept connection (a chain, the list from the disk cache); once per connection when that shows */
     if (r->check_revocation && ((ti && ti->internals) || (eff && !strncasecmp(eff, "https:", 6)))) {
-        DWORD e = tt_tls_revocation(t.certs);
+        /* once per connection, as Windows asks in the handshake; its answer stays with the SSL (1: good) */
+        const bool keeps = ti && ti->internals && ti->backend == CURLSSLBACKEND_OPENSSL && ossl.revocation >= 0;
+        const uintptr_t known = keeps ? (uintptr_t)ossl.get_ex_data(ti->internals, ossl.revocation) : 0;
+        const DWORD e = known ? known == 1 ? 0 : (DWORD)known : tt_tls_revocation(t.certs);
+        if (keeps && !known) ossl.set_ex_data(ti->internals, ossl.revocation, (void *)(uintptr_t)(e ? e : 1));
         if (e && !(r->revocation_offline_ok && e == 0x80092013u /* CRYPT_E_REVOCATION_OFFLINE */)) {
             pthread_mutex_lock(&r->mu);
             r->err = e == 0x80092010u /* CRYPT_E_REVOKED */ ? TT_HTTP_CERT_REVOKED : TT_HTTP_CERT_REV_UNKNOWN;
@@ -1391,7 +1428,7 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
     size_t sch = r->url.find("://");
     std::string origin = r->url.substr(0, sch == std::string::npos ? sch : r->url.find_first_of("/?#", sch + 3));
     CURLM *m = nullptr;
-    if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : cu.multi_init();
+    if (cu.multi_init && !r->websocket) m = b ? box_take_multi(b, origin) : multi_new();
     if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
     if (!m) return cu.easy_perform(h);
     pthread_mutex_lock(&r->mu);
@@ -1564,6 +1601,7 @@ void transfer_one(tt_http_req *r)
     if (!req_target.empty()) cu.easy_setopt(h, CURLOPT_REQUEST_TARGET, req_target.c_str());
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    if (cu_version >= 0x075700) cu.easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);   /* see multi_new */
     cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     cu.easy_setopt(h, CURLOPT_HTTPHEADER, hl);
     cu.easy_setopt(h, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
