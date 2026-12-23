@@ -8965,8 +8965,12 @@ src/share.cpp                  ^Directory change notifications\b
 tests/dirwatch_ext.py          ^Directory change notifications\b
 
 # Wave 1440 (CT-1, CT-3, CT-4): library objects and program memory shared by threads
-src/webservices_channel.cpp      ^test_ws_tls_duplex_1440\b
-tests/tls_duplex.py              ^test_ws_tls_duplex_1440\b
+src/webservices_channel.cpp      ^(test_ws_tls_duplex_1440|test_ws_channel_end_1440)\b
+src/wldap32.cpp                  ^test_ldap_shared_1440\b
+src/util/io_threads.h            ^(test_ws_channel_end_1440|test_ldap_shared_1440)\b
+tests/tls_duplex.py              ^(test_ws_tls_duplex_1440|test_ldap_shared_1440)\b
+tests/test_ws_channel_end_1440.c ^test_ws_channel_end_1440\b
+tests/test_ldap_shared_1440.c    ^test_ldap_shared_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
 src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b

@@ -8,6 +8,7 @@ The path of a connection's first request says what the server does with it:
   /noread/N    sends N responses and reads nothing more
   /nosend/M    reads M requests, then sends the one response with their number
   /silent      reads and sends nothing more
+A connection that speaks LDAP instead (tests/test_ldap_shared_1440.c) gets its answers two by two, the second request's first.
 usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
 import ctypes
 import ctypes.util
@@ -74,6 +75,9 @@ class Conn:
         return False
 
     def parse(self):
+        if self.inp[:1] == b"\x30":
+            self.path = "/ldap"
+            return
         while True:
             end = self.inp.find(b"\r\n\r\n")
             if end < 0:
@@ -107,6 +111,19 @@ class Conn:
                 self.wait(WANT_READ)
         what, *a = self.path.strip("/").split("/")
         a = [int(x) for x in a]
+        if what == "ldap":
+            ids = []
+            while True:
+                while len(self.inp) >= 2 and len(self.inp) >= 2 + self.inp[1]:   # (short messages, ids below 128)
+                    ids.append(self.inp[4])
+                    del self.inp[:2 + self.inp[1]]
+                while len(ids) >= 2:
+                    for i in (ids[1], ids[0]):   # compareTrue
+                        out = bytes([0x30, 12, 2, 1, i, 0x6f, 7, 10, 1, 6, 4, 0, 4, 0])
+                        self.call(S.SSL_write, out, len(out))
+                    del ids[:2]
+                if not self.read():
+                    self.wait(WANT_READ)
         if what == "silent":
             time.sleep(6)
             return

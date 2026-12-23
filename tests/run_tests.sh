@@ -951,8 +951,9 @@ if command -v openssl >/dev/null && python3 -I -c 'import ctypes.util,sys; sys.e
     DUPPORT=$(mktemp -u); DUPCERT=$(mktemp); python3 -I tests/tls_duplex.py "$DUPPORT" "$DUPCERT" ${SRV_LIFE:-60} & DUPPID=$!
     for i in $(seq 1 25); do [ -s "$DUPPORT" ] && break; sleep 0.2; done
     run "test_ws_tls_duplex_1440 (Wave 1440: a webservices https channel read and written by two threads at once, KeyUpdate and renegotiation, abort/close/timeout with a blocked writer, responses in one piece)" "test_ws_tls_duplex_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_tls_duplex_1440.exe $(cat "$DUPPORT") "$DUPCERT"
+    run "test_ldap_shared_1440 tls (Wave 1440: threads that share an LDAP session, also over TLS 1.3)" "test_ldap_shared_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ldap_shared_1440.exe $(cut -d' ' -f1 "$DUPPORT")
     par_defer "kill $DUPPID 2>/dev/null; rm -f '$DUPPORT' '$DUPCERT'"
-else skip test_ws_tls_duplex_1440 "no openssl command or libssl for the test server"; fi
+else skip "test_ws_tls_duplex_1440, test_ldap_shared_1440 tls" "no openssl command or libssl for the test server"; fi
 fi
 #@ tls
 # Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte
@@ -3687,6 +3688,8 @@ run "test_file_saves_1440 full (the same savers, colour profiles, AVI files, ima
 run "test_file_saves_1440 native (another program holds an flock on an .ini file and a document: reads go on, writes fail soon with a sharing violation; a write-only file is saved)" "TEST_FILE_SAVES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_saves.sh ../titania test_file_saves_1440.exe native
 run "test_schannel_fault_1440 (Wave 1440: message and handshake buffers that go away during a TLS or NTLM call: an error, not the end of the process)" "test_schannel_fault_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_schannel_fault_1440.exe
 run "test_cryptdll_finish_1440 (Wave 1440: a cryptdll checksum context finished while another thread sums, a buffer that goes away)" "test_cryptdll_finish_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cryptdll_finish_1440.exe
+run "test_ws_channel_end_1440 (Wave 1440: webservices receive timeout, abort during an accept, threads ended inside an I/O, UDP channels of one listener)" "test_ws_channel_end_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_channel_end_1440.exe
+run "test_ldap_shared_1440 (Wave 1440: threads that share an LDAP session do not wait for each other)" "test_ldap_shared_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ldap_shared_1440.exe
 run "test_acm_streams_1440 (Wave 1440: ACM codec streams convert side by side, a buffer that goes away, a thread ended inside a conversion)" "test_acm_streams_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_acm_streams_1440.exe
 par_flush
 par_flush_serial

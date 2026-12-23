@@ -5,6 +5,7 @@
  * of webservices.dll.
  */
 #include "webservices_internal.h"
+#include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -22,6 +23,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -1494,9 +1496,9 @@ struct WS_CHANNEL {
     uint32_t magic = MAGIC_CHAN;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    int activeIo = 0;
+    tt_io_threads io;                       /* the threads inside an I/O (ChannelIoScope) */
     bool aborted = false;
-    bool frameBusy[2] = { false, false };   /* a frame is being read, written (ChannelIoScope) */
+    pid_t frameOwner[2] = { 0, 0 };         /* who is reading, writing a frame */
     bool closeWhenIdle = false;             /* the connection is over: closed by its last I/O */
     WS_CHANNEL_TYPE type = WS_CHANNEL_TYPE_REQUEST;
     WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
@@ -1539,6 +1541,7 @@ struct WS_CHANNEL {
     USHORT port = 80;
     std::string path = "/";
     int sockFd = -1;
+    int wakeFd = -1;                   /* UDP, accepted: the socket is the listener's too, so an abort signals this instead */
     int connectFd = -1;                /* a connect or handshake in progress (channel_set_connect_fd) */
     SSL_CTX *sslCtx = nullptr;
     WsTls *tls = nullptr;
@@ -1569,6 +1572,7 @@ struct WS_CHANNEL {
         delete tls;
         if (sslCtx) SSL_CTX_free(sslCtx);
         if (sockFd >= 0) close(sockFd);
+        if (wakeFd >= 0) close(wakeFd);
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&lock);
     }
@@ -1578,7 +1582,7 @@ struct WS_LISTENER {
     uint32_t magic = MAGIC_LIST;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    int activeAcceptors = 0;
+    tt_io_threads acceptors;
     bool closing = false;
     WS_CHANNEL_TYPE channelType = WS_CHANNEL_TYPE_REPLY;
     WS_CHANNEL_BINDING channelBinding = WS_HTTP_CHANNEL_BINDING;
@@ -1631,12 +1635,13 @@ static size_t channel_max_msg_bytes(const WS_CHANNEL *ch) {
     return kMaxChannelMsgBytes;
 }
 
-/* Caller MUST hold ch->lock and ch->activeIo == 0 (or be in destructor). */
+/* Caller MUST hold ch->lock and ch->io.idle() (or be in destructor). */
 static void channel_close_socket_locked(WS_CHANNEL *ch) {
     delete ch->tls;
     ch->tls = nullptr;
     if (ch->sslCtx) { SSL_CTX_free(ch->sslCtx); ch->sslCtx = nullptr; }
     if (ch->sockFd >= 0) { close(ch->sockFd); ch->sockFd = -1; }
+    if (ch->wakeFd >= 0) { close(ch->wakeFd); ch->wakeFd = -1; }
     ch->nmfPreambleDone = false;
     ch->closeWhenIdle = false;
     ch->recvRest.clear();
@@ -1645,9 +1650,31 @@ static void channel_close_socket_locked(WS_CHANNEL *ch) {
 /* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
 static void channel_wake_locked(WS_CHANNEL *ch) {
     ch->aborted = true;
-    if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+    if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r = write(ch->wakeFd, &one, sizeof(one)); (void)r; }
+    else if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
     if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     pthread_cond_broadcast(&ch->cond);
+}
+
+/* The threads that TerminateThread ended inside an I/O never leave it by themselves (ch->lock held). Whoever had a frame
+ * half read or written leaves a connection that is out of step: the channel is aborted. */
+static void channel_drop_ended_locked(WS_CHANNEL *ch) {
+    ch->io.drop_ended([ch](pid_t tid) {
+        bool inFrame = false;
+        for (pid_t &owner : ch->frameOwner) if (owner == tid) { owner = 0; inFrame = true; }
+        if (inFrame && ch->binding != WS_UDP_CHANNEL_BINDING) {
+            channel_wake_locked(ch);
+            ch->state = WS_CHANNEL_STATE_FAULTED;
+        } else if (!inFrame && ch->connectFd >= 0) {   /* it was connecting: the socket is nobody's now */
+            close(ch->connectFd);
+            ch->connectFd = -1;
+        }
+        pthread_cond_broadcast(&ch->cond);
+    });
+}
+
+static void channel_wait_idle_locked(WS_CHANNEL *ch) {
+    for (channel_drop_ended_locked(ch); !ch->io.idle(); channel_drop_ended_locked(ch)) tt_cond_wait_look(&ch->cond, &ch->lock);
 }
 
 static void channel_abort_native(WS_CHANNEL *ch) {
@@ -1655,7 +1682,8 @@ static void channel_abort_native(WS_CHANNEL *ch) {
     pthread_mutex_lock(&ch->lock);
     channel_wake_locked(ch);
     ch->state = WS_CHANNEL_STATE_FAULTED;
-    if (ch->activeIo == 0) channel_close_socket_locked(ch);
+    channel_drop_ended_locked(ch);
+    if (ch->io.idle()) channel_close_socket_locked(ch);
     pthread_mutex_unlock(&ch->lock);
 }
 
@@ -1668,30 +1696,30 @@ struct ChannelIoScope {
     bool closeAfter = false;
     bool connected = false;   /* begin() found a connection */
     int dir = -1;
+    pid_t tid = 0;
+    void enter() { ch->io.enter(); tid = ch->io.tids.back(); active = true; }
     /* no turn, any state: for a connection that is being made */
     bool pin(WS_CHANNEL *c) {
         tt::ScopedLock l(c->lock);
         if (c->aborted) return false;
         ch = c;
-        ++ch->activeIo;
-        return active = true;
+        enter();
+        return true;
     }
     HRESULT begin(WS_CHANNEL *c, Dir d, int timeoutMs) {
         int64_t deadline = ws_deadline_ns(timeoutMs);
-        struct timespec until = { (time_t)(deadline / 1000000000LL), (long)(deadline % 1000000000LL) };
         HRESULT hr = S_OK;
         ch = c;
         {
             tt::ScopedLock l(ch->lock);
-            ++ch->activeIo;   /* counted while it waits for its turn too: a close waits for it */
-            active = true;
-            while (!ch->aborted && ch->state == WS_CHANNEL_STATE_OPEN && ch->frameBusy[d] && hr == S_OK) {
-                if (deadline < 0) pthread_cond_wait(&ch->cond, &ch->lock);
-                else if (pthread_cond_clockwait(&ch->cond, &ch->lock, CLOCK_MONOTONIC, &until) == ETIMEDOUT) hr = WS_E_OPERATION_TIMED_OUT;
+            enter();   /* counted while it waits for its turn too: a close waits for it */
+            while (!ch->aborted && ch->state == WS_CHANNEL_STATE_OPEN && ch->frameOwner[d] && hr == S_OK) {
+                channel_drop_ended_locked(ch);
+                if (ch->frameOwner[d] && !tt_cond_wait_look(&ch->cond, &ch->lock, deadline)) hr = WS_E_OPERATION_TIMED_OUT;
             }
             if (ch->aborted || ch->state != WS_CHANNEL_STATE_OPEN) hr = WS_E_OPERATION_ABORTED;
             if (hr == S_OK) {
-                ch->frameBusy[d] = true;
+                ch->frameOwner[d] = tid;
                 dir = d;
                 connected = ch->sockFd >= 0;
             }
@@ -1703,14 +1731,14 @@ struct ChannelIoScope {
         if (!active || !ch) return;
         active = false;
         tt::ScopedLock l(ch->lock);
-        --ch->activeIo;
-        if (dir >= 0) ch->frameBusy[dir] = false;
+        ch->io.leave(tid);
+        if (dir >= 0) ch->frameOwner[dir] = 0;
         if (closeAfter) {
             ch->closeWhenIdle = true;
             /* half a frame went out: nothing more can follow it, and no answer will come for the reader */
             if (dir == WRITE && ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
         }
-        if (ch->activeIo == 0 && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
+        if (ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
         pthread_cond_broadcast(&ch->cond);
     }
     ~ChannelIoScope() { end(); }
@@ -1932,7 +1960,7 @@ void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     if (!ws_obj_unregister(channel, MAGIC_CHAN)) return;
     pthread_mutex_lock(&channel->lock);
     channel_wake_locked(channel);
-    while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
+    channel_wait_idle_locked(channel);
     channel_close_socket_locked(channel);
     pthread_mutex_unlock(&channel->lock);
     if (channel->isCustom && channel->customCbs.freeChannelCallback && channel->customInstance) {
@@ -1949,7 +1977,7 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
         pthread_mutex_unlock(&channel->lock);
         return WS_E_INVALID_OPERATION;
     }
-    while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
+    channel_wait_idle_locked(channel);
     channel_close_socket_locked(channel);
     channel->aborted = false;
     channel->state = WS_CHANNEL_STATE_CREATED;
@@ -2247,7 +2275,7 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
     }
     pthread_mutex_lock(&channel->lock);
     channel_wake_locked(channel);
-    while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
+    channel_wait_idle_locked(channel);
     channel_close_socket_locked(channel);
     channel->state = WS_CHANNEL_STATE_CLOSED;
     pthread_mutex_unlock(&channel->lock);
@@ -2637,12 +2665,20 @@ HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
             io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
-            if (!sock_wait_io(channel->sockFd, POLLIN, timeout)) return WS_E_OPERATION_TIMED_OUT;
             channel->recvPayload.resize(65535);
             struct sockaddr_storage peer{};
-            socklen_t peerLen = sizeof(peer);
-            ssize_t n = recvfrom(channel->sockFd, channel->recvPayload.data(), channel->recvPayload.size(), 0,
-                                 (struct sockaddr *)&peer, &peerLen);
+            socklen_t peerLen;
+            ssize_t n;
+            int64_t deadline = ws_deadline_ns(timeout);
+            do {   /* (again when another channel of the listener took the datagram) */
+                struct pollfd p[2] = { { channel->sockFd, POLLIN, 0 }, { channel->wakeFd, POLLIN, 0 } };
+                int ready = tt_poll_eintr(p, 2, ws_remaining_ms(deadline));
+                if (p[1].revents) return WS_E_OPERATION_ABORTED;
+                if (ready <= 0) return WS_E_OPERATION_TIMED_OUT;
+                peerLen = sizeof(peer);
+                n = recvfrom(channel->sockFd, channel->recvPayload.data(), channel->recvPayload.size(), MSG_DONTWAIT,
+                             (struct sockaddr *)&peer, &peerLen);
+            } while (n < 0 && (errno == EAGAIN || errno == EINTR));
             if (n < 0) return WS_S_END;
             { tt::ScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
             if (n == 0) return WS_S_END;
@@ -2962,8 +2998,29 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
     return S_OK;
 }
 
+static void listener_wake(WS_LISTENER *l) {
+    if (l->wakePipe[1] >= 0) {
+        BYTE b = 1;
+        ssize_t r = write(l->wakePipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+static void listener_wait_idle_locked(WS_LISTENER *l) {
+    for (;;) {
+        l->acceptors.drop_ended([](pid_t) {});
+        if (l->acceptors.idle()) return;
+        tt_cond_wait_look(&l->cond, &l->lock);
+    }
+}
+
 void WINAPI WsFreeListener(WS_LISTENER *listener) {
     if (!ws_obj_unregister(listener, MAGIC_LIST)) return;
+    pthread_mutex_lock(&listener->lock);
+    listener->closing = true;
+    listener_wake(listener);
+    listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
+    pthread_mutex_unlock(&listener->lock);
     if (listener->isCustom && listener->customCbs.freeListenerCallback && listener->customInstance)
         listener->customCbs.freeListenerCallback(listener->customInstance);
     listener->magic = 0;
@@ -3077,13 +3134,6 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     return S_OK;
 }
 
-static void listener_wake(WS_LISTENER *l) {
-    if (l->wakePipe[1] >= 0) {
-        BYTE b = 1;
-        ssize_t r = write(l->wakePipe[1], &b, 1);
-        (void)r;
-    }
-}
 
 HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_listener(listener)) return E_INVALIDARG;
@@ -3097,7 +3147,7 @@ HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *as
     listener->closing = true;
     listener->state = WS_LISTENER_STATE_CLOSED;
     listener_wake(listener);
-    while (listener->activeAcceptors > 0) pthread_cond_wait(&listener->cond, &listener->lock);
+    listener_wait_idle_locked(listener);
     if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
     pthread_mutex_unlock(&listener->lock);
     return S_OK;
@@ -3115,7 +3165,7 @@ HRESULT WINAPI WsAbortListener(WS_LISTENER *listener, WS_ERROR *error) {
     listener->closing = true;
     listener->state = WS_LISTENER_STATE_FAULTED;
     listener_wake(listener);
-    while (listener->activeAcceptors > 0) pthread_cond_wait(&listener->cond, &listener->lock);
+    listener_wait_idle_locked(listener);
     if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
     pthread_mutex_unlock(&listener->lock);
     return S_OK;
@@ -3129,7 +3179,7 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
         pthread_mutex_unlock(&listener->lock);
         return WS_E_INVALID_OPERATION;
     }
-    while (listener->activeAcceptors > 0) pthread_cond_wait(&listener->cond, &listener->lock);
+    listener_wait_idle_locked(listener);
     if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
     /* Drain wake pipe */
     BYTE drain[32];
@@ -3197,15 +3247,16 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         pthread_mutex_unlock(&listener->lock);
         return wasClosing ? WS_E_OPERATION_ABORTED : WS_E_INVALID_OPERATION;
     }
-    ++listener->activeAcceptors;
+    listener->acceptors.enter();
+    pid_t self = listener->acceptors.tids.back();
     int lfd = listener->listenFd;
     int wakeFd = listener->wakePipe[0];
     pthread_mutex_unlock(&listener->lock);
 
     auto release_acceptor = [&]() {
         pthread_mutex_lock(&listener->lock);
-        --listener->activeAcceptors;
-        if (listener->activeAcceptors == 0) pthread_cond_broadcast(&listener->cond);
+        listener->acceptors.leave(self);
+        if (listener->acceptors.idle()) pthread_cond_broadcast(&listener->cond);
         pthread_mutex_unlock(&listener->lock);
     };
 
@@ -3213,8 +3264,14 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         /* Share dup of UDP socket */
         int dupFd = fcntl(lfd, F_DUPFD_CLOEXEC, 0);
         release_acceptor();
-        if (dupFd < 0) return WS_E_OTHER;
+        int wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (dupFd < 0 || wakeFd < 0) {
+            if (dupFd >= 0) close(dupFd);
+            if (wakeFd >= 0) close(wakeFd);
+            return WS_E_OTHER;
+        }
         channel->sockFd = dupFd;
+        channel->wakeFd = wakeFd;
         channel->isServerSide = true;
         channel->state = WS_CHANNEL_STATE_OPEN;
         return S_OK;
