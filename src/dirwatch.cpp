@@ -846,6 +846,10 @@ std::string tt_dirwatch_replacing(const char *dst)
     tt::Malloc<char> dir(realpath(!sl ? "." : sl == dst ? "/" : std::string(dst, (size_t)(sl - dst)).c_str(), nullptr));
     if (!dir) return {};
     const std::string p = std::string(dir.get()) + "/" + (sl ? sl + 1 : dst);
+    pthread_mutex_lock(&dw_lock);
+    const bool seen = std::any_of(live.begin(), live.end(), [&](const auto &kv) { return !below_root(kv.second, p).empty(); });
+    pthread_mutex_unlock(&dw_lock);
+    if (!seen) return {};   /* (both flushes read every watch) */
     tt_dirwatch_flush();
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) kv.second->replacing.push_back(rel);
