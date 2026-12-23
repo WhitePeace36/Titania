@@ -1187,8 +1187,8 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
 
     char *u8 = tt_w2u(pw, (int)path_w.size());
     if (!u8) return AVIERR_MEMORY_;
-    char *unix_path = tt_win_to_unix(u8);
-    free(u8);
+    tt::Malloc<char> name(u8);
+    char *unix_path = tt_win_to_unix(name);
     if (!unix_path) return AVIERR_FILEOPEN_;
 
     bool create = (mode & OF_CREATE_) != 0;
@@ -1197,19 +1197,16 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
         ? (access == OF_WRITE_ || access == OF_READWRITE_)
         : (create || access == OF_WRITE_ || access == OF_READWRITE_);
 
-    int oflags = O_CLOEXEC;
-    if (create) oflags |= O_RDWR | O_CREAT | O_TRUNC;
-    else if (write) oflags |= O_RDWR;
-    else oflags |= O_RDONLY;
-
-    int fd = write && tt_save_share_check(unix_path) ? -1 : open(unix_path, oflags, 0666);
+    DWORD err;
+    int fd = !create && !write ? open(unix_path, O_RDONLY | O_CLOEXEC)
+                               : tt_save_open(name, unix_path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, create ? 2 /* CREATE_ALWAYS */ : 3 /* OPEN_EXISTING */, &err);
     if (fd < 0) {
         free(unix_path);
         return AVIERR_FILEOPEN_;
     }
 
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || (create && S_ISCHR(st.st_mode) /* NUL */)) || st.st_size < 0) {
         close(fd);
         free(unix_path);
         return AVIERR_FILEOPEN_;

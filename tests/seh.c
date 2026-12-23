@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <windows.h>
 #include <delayimp.h>
+#include "test_hooks.h"
 static int finally_ran = 0;
 static LONG WINAPI veh(EXCEPTION_POINTERS *ep) { return EXCEPTION_CONTINUE_SEARCH; }
 static int filter(DWORD code, int *seen) { *seen = code; return EXCEPTION_EXECUTE_HANDLER; }
@@ -429,7 +430,7 @@ static int guard_order_tests(void)
     /* review 165 M2: a lock held between the guard and the program code (test hook): not taken */
     g_uef_n = g_finally = g_after = 0;
     c = guard_test(g_raise, (void *)0xE00000C7, 0x7E570001);
-    if (c == 0xFFFFFFFF) printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n");
+    if (c == 0xFFFFFFFF) { printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n"); if (test_hooks_on()) ok = 0; }
     else if (c || g_uef_n != 1 || g_finally != 1 || g_after != 1) { printf("guard: taken with a lock held: %#lx uef %d finally %d after %d\n", c, g_uef_n, g_finally, g_after); ok = 0; }
     HANDLE t = CreateThread(NULL, 0, fb_thread, NULL, 0, NULL);
     DWORD a = 1;

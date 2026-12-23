@@ -26,6 +26,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include "abi32.h"
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -501,7 +502,7 @@ static void test_concurrent(void)
 static void test_injected(int mon, UINT mode_hz)
 {
     LONGLONG out[6], in[4];
-    if (!p_hook || !p_hook(mon, NULL, out)) { printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_hook || !p_hook(mon, NULL, out)) { CHECK(!test_hooks_on()); printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
     CHECK(!p_hook(-1, NULL, out) && !p_hook(GetSystemMetrics(SM_CMONITORS), NULL, out));
     CHECK(out[4] == 0 && out[3] == 0);   /* nothing presented yet: the plain grid of the mode */
     CHECK(close_to(out[0], 1000000000LL / mode_hz, 1));
@@ -640,7 +641,7 @@ static DWORD WINAPI mode_waiter(void *p)
 static void test_mode_change(int mon, UINT mode_hz)
 {
     LONGLONG a[6], b[6], c[6], in[4];
-    if (!p_hook || !p_hook(mon, NULL, a)) { printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
+    if (!p_hook || !p_hook(mon, NULL, a)) { CHECK(!test_hooks_on()); printf("skip: no TitaniaVblankTest (TITANIA_TEST_HOOKS=1)\n"); return; }
     mode_mon = mon;
     /* misuse of the hook's mode call: no data, unknown operation */
     CHECK(!p_hook(HOOK_MODE | mon, NULL, b) && !p_hook(0x100000 | mon, NULL, b) && !p_hook(HOOK_DWM_MONITOR, NULL, NULL));

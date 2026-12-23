@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (gle=%lu)\n", __LINE__, #c, (unsigned long)GetLastError()); fails++; } } while (0)
@@ -162,7 +163,7 @@ int main(void)
         }
         CHECK(key_events >= 72);
         DestroyWindow(hw);
-    }
+    } else CHECK(!test_hooks_on());
 
     if (fails) { printf("wave_1250_kbd_klid: %d failures\n", fails); return 1; }
     printf("WAVE_1250 OK\n");

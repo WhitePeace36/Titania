@@ -7,6 +7,7 @@
 #include <windows.h>
 #include "stackalign.h"
 #include "stack_wipe.h"
+#include "test_hooks.h"
 
 typedef LONG NTSTATUS;
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
@@ -272,6 +273,7 @@ __declspec(dllexport) int run_unix_tests(void)
         }
         LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
         if (region && region(2, 0) >= 0) CHECK(region(43, 0) == 0);   /* no resume slot left behind */
+        else CHECK(!test_hooks_on());
         /* the handler leaves by setcontext, swaps out and back (either form of the call), swaps out for good: the
          * program's next system call is still the runtime's (bug: after setcontext and swapcontext it ran as Linux's
          * msgsnd); setcontext gives the slot up, the swap out for good leaks it (the frames it left may come back); a

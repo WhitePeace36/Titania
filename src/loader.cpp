@@ -304,6 +304,8 @@ static void list_append(LIST_ENTRY *head, LIST_ENTRY *e)
     e->Flink = head; e->Blink = head->Blink; head->Blink->Flink = e; head->Blink = e;
 }
 
+/* e keeps its own links, as after Windows' RemoveEntryList: a thread that walks the list without the lock and stands on
+ * e goes on to the rest */
 static void list_unlink(LIST_ENTRY *e)
 {
     if (!e) return;
@@ -315,8 +317,13 @@ static void list_unlink(LIST_ENTRY *e)
             b->Flink = f;
             f->Blink = b;
         }
-        e->Flink = e->Blink = nullptr;
     }
+}
+/* e is on a list (its neighbour points back at it); after list_unlink, or never appended: false */
+static bool list_linked(const LIST_ENTRY *e)
+{
+    void *bl = NULL, *fl = NULL;
+    return tt_peek_ptr(&e->Blink, &bl) && bl && tt_peek_ptr(&((LIST_ENTRY *)bl)->Flink, &fl) && fl == (const void *)e;
 }
 
 static void ldr_init(void)
@@ -602,6 +609,24 @@ void tt_loader::module_unlink(tt_module *m)
         LIST_ENTRY *ls[5] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks,
                               &m->ldr->HashLinks, &m->ldr->NodeModuleLink };
         for (LIST_ENTRY *e : ls) list_unlink(e);
+    }
+}
+
+/* A builtin whose last reference went (on: false), or that is loaded again. Its image and its entry stay for the next
+ * load, but to the program it is unloaded: off the PEB's lists, the hash chain and the address index tree (bug: it stayed
+ * on them), then at the end of each as a module loaded anew. Loader lock held. */
+void tt_loader::builtin_listed(tt_module *m, bool on)
+{
+    LDR_DATA_TABLE_ENTRY *e = m->ldr;
+    if (!e || on != (m->refcount > 0)) return;   /* (a callback of the unload loaded it again) */
+    struct { LIST_ENTRY *head, *link; } ls[4] = {
+        { &ldr_hash_table[e->BaseNameHashValue & 31u], &e->HashLinks }, { &ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks },
+        { &ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks }, { &ldr_data->InInitializationOrderModuleList, &e->InInitializationOrderLinks } };
+    if (!on) ldr_addr_remove(e);
+    else if (!list_linked(&e->InLoadOrderLinks)) { ldr_addr_insert(e); e->LoadTime = ldr_now_filetime(); }
+    for (auto &l : ls) {
+        if (!on) list_unlink(l.link);
+        else if (!list_linked(l.link)) list_append(l.head, l.link);
     }
 }
 
@@ -6082,6 +6107,20 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
     bool builtin_only_dll = is_builtin_only(lname);
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
+    auto take = [&](tt_module *m) {
+        int prev = m->refcount++;
+        tt_module_sync_loadcount(m);
+        if (m->builtin && prev == 0) { builtin_listed(m, true); notify_dll(m, 1); }
+        if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
+        return m;
+    };
+    /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
+     * environment, which would be scanned on every LoadLibrary */
+    char sxs_path[4096] = "";
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
+    tt_module *m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
+    if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
         pthread_mutex_unlock(&tt_loader_lock);
@@ -6106,19 +6145,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
     if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname) && !ags) only_builtin = true;
 
-    char sxs_path[4096] = "";
-    bool sxs_redirect = !by_path && !only_builtin && !from_apiset && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    bool sxs_redirect = sxs_found && !only_builtin;
     bool comctl32_v6 = !strcmp(lname, "comctl32") &&
                        ((!by_path && comctl32_v6_active()) || (by_path && strcasestr(name, "winsxs") != nullptr));
-    tt_module *m = NULL;
     if (comctl32_v6) {
         m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
     } else if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
-    } else if (!by_path) {
+    } else if (!by_path && !by_name) {
         m = find_live_module_by_name_locked(name, from_apiset);
     }
-    if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m && !module_dying(m)) return take(m);
     m = NULL;
     if (sxs_redirect) { name = sxs_path; by_path = true; }
     /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
@@ -6199,7 +6236,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
                 if (!by_path) m = find_live_module_by_name_locked(name, from_apiset);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m && !module_dying(m)) return take(m);
                 m = NULL;
                 if (installed && !have_file) {
                     char bn[128]; base_name_lower(name, bn, sizeof bn, false);
@@ -6397,7 +6434,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
-        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
+        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) { builtin_listed(m, true); notify_dll(m, 1); } }   /* by path: loaded already */
         else {
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
@@ -9120,6 +9157,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
             if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
             if (m->ldr) {
                 list_unlink(&m->ldr->InInitializationOrderLinks);
+                m->ldr->InInitializationOrderLinks = {};   /* (the next attach appends it) */
                 __atomic_fetch_or(&m->ldr->Flags, LDRP_PROCESS_ATTACH_FAILED, __ATOMIC_RELEASE);   /* detach_module */
                 if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
             }
@@ -9314,7 +9352,7 @@ void tt_process_attach_all(void)
      * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
     std::vector<tt_module *> snap;
     for (tt_module *m = tt_modules; m; m = m->next) {
-        if (module_dying(m)) continue;
+        if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
         m->refcount++;
         snap.push_back(m);
     }

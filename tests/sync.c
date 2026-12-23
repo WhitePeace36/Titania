@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (GetLastError %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -29,7 +30,7 @@ static DWORD WINAPI wait_thread(void *p)
 static void wait_queued(HANDLE t, int n)
 {
     static int (WINAPI *queued)(HANDLE); static int looked;
-    if (!looked) { queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued"); looked = 1; if (queued && queued(GetCurrentThread()) < 0) queued = NULL; }
+    if (!looked) { queued = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQueued"); looked = 1; if (queued && queued(GetCurrentThread()) < 0) queued = NULL; CHECK(queued || !test_hooks_on()); }
     if (!queued) { Sleep(150); return; }
     for (int i = 0; i < 20000; i++) {
         if (queued(t) >= n || WaitForSingleObject(t, 0) == WAIT_OBJECT_0) return;
@@ -1024,7 +1025,7 @@ static void test_timer_far_due(void)
 static void test_timer_clock_set(void)
 {
     LONGLONG (WINAPI *step)(LONGLONG) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestClockStep");
-    if (!step || step(0) != 0) { printf("note: no clock test hook, clock-set tests skipped\n"); return; }
+    if (!step || step(0) != 0) { CHECK(!test_hooks_on()); printf("note: no clock test hook, clock-set tests skipped\n"); return; }
     HANDLE ta = CreateWaitableTimerW(NULL, TRUE, NULL), tr = CreateWaitableTimerW(NULL, TRUE, NULL);
     /* forward 400 ms: the absolute one (now + 600 ms) fires ~200 ms in, the relative one (600 ms) still at 600 ms */
     LARGE_INTEGER da, dr; da.QuadPart = ft_now() + 6000000; dr.QuadPart = -6000000;

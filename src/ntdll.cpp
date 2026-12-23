@@ -811,7 +811,7 @@ static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, 
     }
     return st;
 }
-static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
+static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io_out, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
 {
     struct GleGuard {
         DWORD saved = tt_get_last_error();
@@ -820,11 +820,17 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
-        if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-    } else if (!out || !io) {
+        if (!tt_probe_write_iosb(io_out, &pst)) return (NTSTATUS_)pst;
+    } else if (!out || !io_out) {
         return ST_ACCESS_VIOLATION;
     }
     if (!oa) return ST_INVALID_PARAMETER;
+    /* the caller's IO_STATUS_BLOCK is written by a successful open only (sweep183 open.*) */
+    struct IoOnSuccess {
+        IOSB *to, v = { { (NTSTATUS_)0xC0000001 }, 0 };
+        ~IoOnSuccess() { if (v.Status >= 0) { memcpy(&to->Status, &v.Status, sizeof v.Status); memcpy(&to->Information, &v.Information, sizeof v.Information); } }
+    } iosb = { io_out };
+    IOSB *const io = &iosb.v;
     if (NTSTATUS_ st = oa_misaligned(oa)) return st;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
@@ -868,6 +874,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (!(opts & 0x30u)) flags |= 0x40000000u;
         if (opts & 0x1000u) flags |= 0x04000000u;
         if (opts & 0x200000u) flags |= 0x00200000u;
+        if (opts & 0x2u) flags |= 0x80000000u;   /* write through, sequential, no buffering: as below */
+        if (opts & 0x4u) flags |= 0x08000000u;
+        if (opts & 0x8u) flags |= 0x20000000u;
         struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2) != 0 };
         DWORD saved_err = tt_get_last_error();
         HANDLE h = ofbi(oac.RootDirectory, &desc, access, share, (sa.sd || sa.inherit) ? &sa : NULL, flags);
@@ -1062,13 +1071,17 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         while (stripped.size() > 3 && stripped.back() == u'\\') stripped.pop_back();
         if (!stripped.empty() && stripped.back() != u':') {
             DWORD sb = tt_file_get_attrs_w((const WCHAR *)stripped.c_str());
-            if (sb != 0xFFFFFFFF && !(sb & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
+            if (sb != 0xFFFFFFFF && !(sb & 0x10)) return io->Status = disp == 2 ? ST_OBJECT_NAME_COLLISION : ST_NOT_A_DIRECTORY;
         }
     }
     bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
-    if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
-    if (is_dir && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
+    if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = disp == 2 ? ST_OBJECT_NAME_COLLISION /* (sweep116 create.file.DIRECTORY.*) */ : ST_NOT_A_DIRECTORY;
+    const bool dir_link = is_dir && (before & 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */);
+    /* a link: file.cpp says, the target may be missing or the link loop. FILE_SUPERSEDE makes the target, as FILE_CREATE does (sweep183 open.*) */
+    const bool asks_target = dir_link && !(opts & 0x200000 /* FILE_OPEN_REPARSE_POINT */);
+    if (is_dir && !asks_target && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
+    if (asks_target && disp == 0) disp = 2;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (!(opts & 0x30u /* FILE_SYNCHRONOUS_IO_* */)) flags |= 0x40000000u /* FILE_FLAG_OVERLAPPED */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
@@ -1095,6 +1108,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = 0;
     std::string upath = utf8(path);
     HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false, (oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) != 0, made.st_ino ? &made : nullptr);
+    const bool made_target = dir_link && (disp == 2 || (disp == 3 && tt_get_last_error() != 183 /* ERROR_ALREADY_EXISTS */));   /* through a dangling link */
     NTSTATUS_ cf_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = saved_last_st;
     if (h == (HANDLE)(LONG_PTR)-1) {
@@ -1104,6 +1118,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             tt_set_file_attrs_w((const WCHAR *)path.c_str(), before);
             tt_set_last_error(saved_e);
         }
+        if (asks_target && disp == 4 && cf_st == ST_INVALID_PARAMETER) return io->Status = ST_OBJECT_NAME_COLLISION;   /* the target is there (CreateFileW: 87) */
         return io->Status = (cf_st < 0 && ((uint32_t)cf_st >> 16) != 0xC007u) ? cf_st : win32_to_status(tt_get_last_error());
     }
     if ((disp == 0 || disp == 4 || disp == 5) && exists && !is_dir && !dev && (attrs & 1u)) {
@@ -1126,7 +1141,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     memcpy(out, &h, sizeof h);
     io->Status = ST_SUCCESS;
-    io->Information = dev ? 0 : !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
+    io->Information = dev ? 0 : !exists || made_target ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
 }
 static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT_ATTRIBUTES_ *oa,
@@ -9833,7 +9848,7 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
         {
             tt::ScopedLock l(tt_loader_lock);
             for (tt_module *m = tt_modules; m; m = m->next) {
-                if (!m->base) continue;
+                if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
                 mod_snap s = {};
                 s.base = m->base;
                 s.size = (ULONG)m->size;

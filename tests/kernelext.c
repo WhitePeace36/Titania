@@ -4313,6 +4313,18 @@ static void CALLBACK tpw_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_W
 }
 static DWORD WINAPI tpw_signaller(void *ev) { tpw_tls_dir++; while (!tpw_stop) { SetEvent((HANDLE)ev); SwitchToThread(); } return 0; }
 static DWORD WINAPI tpw_unregister_blocking(void *rw) { return UnregisterWaitEx((HANDLE)rw, INVALID_HANDLE_VALUE); }
+static void *tpw_jb[5];
+static volatile DWORD tpw_code;
+static LONG WINAPI tpw_veh(EXCEPTION_POINTERS *ep) { tpw_code = ep->ExceptionRecord->ExceptionCode; __builtin_longjmp(tpw_jb, 1); return 0; }
+/* the exception SetThreadpoolWait raises, 0: none */
+static __attribute__((noinline)) DWORD tpw_set_raises(PTP_WAIT w, HANDLE h, FILETIME *ft)
+{
+    tpw_code = 0;
+    void *veh = AddVectoredExceptionHandler(1, tpw_veh);
+    if (!__builtin_setjmp(tpw_jb)) SetThreadpoolWait(w, h, ft);
+    RemoveVectoredExceptionHandler(veh);
+    return tpw_code;
+}
 static DWORD WINAPI tpw_abandon(void *m) { return WaitForSingleObject((HANDLE)m, 0); }   /* ends owning it */
 /* bug (235 L1): signalled, then disarmed or re-armed before the waiter thread took its lock: the waiter had consumed
  * an auto-reset event / a semaphore count / a synchronization timer and dropped it (SetThreadpoolWaitEx returned TRUE,
@@ -4324,6 +4336,34 @@ static void tpw_signal(int kind, HANDLE h)
     else if (kind == 1) ReleaseSemaphore(h, 1, NULL);
     else if (kind == 2) ReleaseMutex(h);   /* the test thread owns it */
     else SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE);
+}
+/* Titania's own wait on a mutex, which SetThreadpoolWait refuses (a hook: RtwqPutWaitingWorkItem's; TITANIA_TEST_HOOKS=1) */
+static void (WINAPI *tpw_arm_mutex)(PTP_WAIT, HANDLE);
+static void tpw_arm(int kind, PTP_WAIT w, HANDLE h) { if (kind == 2) tpw_arm_mutex(w, h); else SetThreadpoolWait(w, h, NULL); }
+/* a mutex cannot be waited for by the threadpool, free, owned or abandoned: every call raises, nothing fires and the mutex
+ * is as it was (Windows 26100, sweep193 tpwait.*) */
+static void test_tp_wait_mutex(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
+{
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int state = 0; state < 3; state++) for (int call = 0; call < 4; call++) {
+        HANDLE m = CreateMutexW(NULL, state == 1, NULL), rw = NULL;
+        if (state == 2) { HANDLE t = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+        PTP_WAIT w = CreateThreadpoolWait(tpw_cb, done, NULL);   /* (not closed: Windows blocks there after the exception) */
+        tpw_count = 0; tpw_fired_flag = -1; tpw_code = 0;
+        void *veh = AddVectoredExceptionHandler(1, tpw_veh);
+        if (!__builtin_setjmp(tpw_jb)) {
+            if (call == 0) SetThreadpoolWait(w, m, NULL);
+            else if (call == 1) set_ex(w, m, NULL, NULL);
+            else RegisterWaitForSingleObject(&rw, m, tpw_legacy_flag_cb, done, INFINITE, call == 2 ? 0 : WT_EXECUTEONLYONCE);
+        }
+        RemoveVectoredExceptionHandler(veh);
+        CHECK(tpw_code == 0xC000070A && (call < 2 || rw));
+        if (state == 1) ReleaseMutex(m);
+        CHECK(WaitForSingleObject(done, 30) == WAIT_TIMEOUT && !tpw_count && tpw_fired_flag == -1);
+        CHECK(WaitForSingleObject(m, 0) == (state == 2 ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) && ReleaseMutex(m) && !ReleaseMutex(m));
+        CloseHandle(m);
+    }
+    CloseHandle(done);
 }
 /* review 237 L1: an abandoned mutex the waiter took for a wait disarmed meanwhile stays abandoned (bug: given back
  * with ReleaseMutex, the next owner saw WAIT_OBJECT_0) */
@@ -4360,7 +4400,7 @@ static void test_tp_wait_followups(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILE
         CHECK(WaitForSingleObject(tpa_got, 3000) == WAIT_OBJECT_0);
         tpw_last_result = -1;
         ResetEvent(done);
-        SetThreadpoolWait(w, m, NULL);
+        tpw_arm_mutex(w, m);
         SetEvent(tpa_go);
         WaitForSingleObject(t, 3000); CloseHandle(t);
         if (set_ex(w, NULL, NULL, NULL)) {
@@ -4831,7 +4871,7 @@ static void test_tp_wait_give_back(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILE
         /* cancel: SetThreadpoolWaitEx(w, NULL) right after the signal; TRUE (no callback) leaves the signal in the object */
         for (int it = 0; it < 400 && !lost && !extra; it++) {
             tpw_count = 0;
-            SetThreadpoolWait(w, h, NULL);
+            tpw_arm(kind, w, h);
             tpw_signal(kind, h);
             if (set_ex(w, NULL, NULL, NULL)) {
                 cancelled++;
@@ -4879,6 +4919,10 @@ static void test_tp_waits(void)
     SetWaitEx_fn set_ex = (SetWaitEx_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadpoolWaitEx");
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), done = CreateEventW(NULL, FALSE, FALSE, NULL), rw;
     CHECK(set_ex != NULL);
+    test_tp_wait_mutex(set_ex);
+    tpw_arm_mutex = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestWaitQuiet");
+    CHECK(tpw_arm_mutex != NULL);
+    if (!tpw_arm_mutex) return;
 
     /* bug (audit2 10.7): the registered wait's callback re-armed it after UnregisterWait(Ex) had disarmed it: the
      * callback kept running after the unregister returned, and UnregisterWaitEx(INVALID_HANDLE_VALUE) could wait
@@ -4961,7 +5005,15 @@ static void test_tp_waits(void)
     /* invalid arguments */
     SetLastError(0); CHECK(!RegisterWaitForSingleObject(NULL, ev, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     rw = (HANDLE)0x1234; SetLastError(0);
-    CHECK(!RegisterWaitForSingleObject(&rw, ev, NULL, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == (HANDLE)0x1234);
+    CHECK(!RegisterWaitForSingleObject(&rw, ev, NULL, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == NULL);
+    LONG (WINAPI *rtl_reg)(HANDLE *, HANDLE, WAITORTIMERCALLBACK, void *, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRegisterWait");
+    for (int i = -2; i <= 0; i++) {   /* GetCurrentThread(), GetCurrentProcess(), NULL (sweep193 tpwait.*) */
+        HANDLE h = (HANDLE)(LONG_PTR)i;
+        rw = (HANDLE)0x1234; SetLastError(0);
+        CHECK(!RegisterWaitForSingleObject(&rw, h, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == NULL);
+        rw = (HANDLE)0x1234;
+        CHECK(rtl_reg(&rw, h, tpw_legacy_cb, NULL, INFINITE, 0) == (LONG)0xC000000D && rw == (HANDLE)0x1234);
+    }
     SetLastError(0); CHECK(!UnregisterWaitEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 
     /* SetThreadpoolWait: NULL cancels; re-arm after a cancel; SetThreadpoolWaitEx reports whether it was armed */
@@ -5009,47 +5061,39 @@ static void test_tp_waits(void)
     SetEvent(e2b);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_OBJECT_0);
     CloseHandle(e2b);
-    /* an invalid handle: never signalled (bug: a failed wait was reported as WAIT_TIMEOUT); its timeout still fires,
-     * and it does not break the other waits sharing the waiter */
+    /* an invalid handle raises STATUS_THREADPOOL_HANDLE_EXCEPTION (Windows 26100, sweep118 nosync.closed.*), with a
+     * timeout too, nothing fires, and it does not break the other waits sharing the waiter */
     LONG before = tpw_count;
-    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, NULL);
+    CHECK(tpw_set_raises(pw, (HANDLE)(ULONG_PTR)0x7ffc, NULL) == 0xC000070A);
     PTP_WAIT pw2 = CreateThreadpoolWait(tpw_cb, done, NULL);
     SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == before + 1 && tpw_last_result == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT);
-    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft);
-    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT);
-    /* a handle that cannot be waited for (a registry key) */
+    CHECK(tpw_set_raises(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft) == 0xC000070A);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == before + 1);
+    /* a handle that cannot be waited for (a registry key) is refused the same way (Windows 26100, sweep157 regwait.*) */
     HKEY key; CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &key));
     before = tpw_count;
-    SetThreadpoolWait(pw, (HANDLE)key, &ft);
+    CHECK(tpw_set_raises(pw, (HANDLE)key, &ft) == 0xC000070A);
     SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
-    t0 = GetTickCount();
-    while (tpw_count < before + 2 && GetTickCount() - t0 < 2000) Sleep(5);
-    CHECK(tpw_count == before + 2);
-    Sleep(20); ResetEvent(done);   /* both callbacks set it */
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == before + 1 && tpw_last_result == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == before + 1);
     RegCloseKey(key);
     CloseThreadpoolWait(pw2);
 
-    /* an abandoned mutex: WAIT_ABANDONED_0 (bug, audit2 10.8: reported as WAIT_TIMEOUT); the legacy callback's
-     * TimerOrWaitFired is FALSE */
+    /* an abandoned mutex: WAIT_ABANDONED_0 (bug, audit2 10.8: reported as WAIT_TIMEOUT) */
     HANDLE m = CreateMutexW(NULL, FALSE, NULL);
     HANDLE ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000); CloseHandle(ab);
-    SetThreadpoolWait(pw, m, NULL);
+    tpw_arm_mutex(pw, m);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_ABANDONED_0);
     /* the waiter does not keep the mutex (Titania: it would block every other thread for good) */
     CHECK(WaitForSingleObject(m, 2000) == WAIT_OBJECT_0 && ReleaseMutex(m));
-    SetThreadpoolWait(pw, m, NULL);
+    tpw_arm_mutex(pw, m);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_OBJECT_0);
     ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000);
     DWORD abr = 0; GetExitCodeThread(ab, &abr); CloseHandle(ab);
     CHECK(abr == WAIT_OBJECT_0);   /* the waiter let go of it */
     CHECK(WaitForSingleObject(m, 2000) == WAIT_ABANDONED_0 && ReleaseMutex(m));
-    ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000); CloseHandle(ab);
-    tpw_fired_flag = -1;
-    CHECK(RegisterWaitForSingleObject(&rw, m, tpw_legacy_flag_cb, done, INFINITE, WT_EXECUTEONLYONCE));
-    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_fired_flag == 0);
-    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
     CloseHandle(m);
 
     /* 200 waits armed at once share a few waiter threads (bug, audit2 10.8: a thread each); all fire */

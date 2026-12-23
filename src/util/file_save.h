@@ -6,10 +6,13 @@
 #include "titania.h"
 #include "flock_ns.h"
 #include <algorithm>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string>
 #include <sys/stat.h>
 #include <time.h>
+#include <utility>
 
 /* from at on, all of data[0, len); 0 or the Win32 error */
 static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint64_t at)
@@ -95,12 +98,40 @@ struct tt_save_lock {
     }
     ~tt_save_lock() { unlock(); }
 };
-/* may a file at a host path be opened for writing now, as another handle's share mode has it? 0 or the error; for
- * savers that open it themselves. shortcut: checked, not kept, use CreateFileW where the race matters */
+/* a descriptor for what writes a file anew: CreateFileW (which has the checks: share modes, kind of link, read-only) opens the
+ * program's name and empties the file. name: as the program gave it (a host path turned back into a Windows name can be another
+ * file's), unix_path: its tt_win_to_unix. -1 with errno as open() has it and *err as GetLastError, *err 183: OPEN_ALWAYS found the file */
+extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made);   /* file.cpp */
+static inline int tt_save_open(const char *name, const char *unix_path, DWORD access, DWORD disp, DWORD *err)
+{
+    struct stat st;
+    bool fifo = !stat(unix_path, &st) && S_ISFIFO(st.st_mode);   /* its open waits for a reader */
+    HANDLE h = fifo ? INVALID_HANDLE_VALUE : tt_file_create_sa(name, access, 7, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, true, false, nullptr);
+    *err = fifo ? ERROR_ACCESS_DENIED : tt_get_last_error();
+    if (h == INVALID_HANDLE_VALUE) {
+        bool there = !stat(unix_path, &st);
+        if (there || (errno == ENOENT && *err != ERROR_FILE_NOT_FOUND && *err != ERROR_PATH_NOT_FOUND))   /* else stat's, as open()'s */
+            errno = there && S_ISDIR(st.st_mode) ? EISDIR : *err == ERROR_ACCESS_DENIED || *err == 32 /* ERROR_SHARING_VIOLATION, as the C runtime */ ? EACCES
+                  : *err == 267 /* ERROR_DIRECTORY */ ? ENOTDIR : *err == 112 /* ERROR_DISK_FULL */ ? ENOSPC : EIO;
+        return -1;
+    }
+    tt::Ref f = tt::handle(h, TT_OBJ_FILE);
+    if (!f) { *err = ERROR_INVALID_HANDLE; errno = EBADF; return -1; }
+    tt_handle_close_if(h, f.get());
+    /* the file is cut already, so its descriptor is taken over: a second one may not be had. Not a console's: 0 to 2 are the process',
+     * and may be regular files */
+    if (f->u.file.fd <= 2 || fstat(f->u.file.fd, &st) || !S_ISREG(st.st_mode)) return fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    return std::exchange(f->u.file.fd, -1);
+}
+/* may a file at a host path be opened for writing now, as another handle's share mode and the kind of link have it? 0 or the
+ * error; for savers that open it themselves. shortcut: checked, not kept, use tt_save_open where the race matters */
+extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 static inline DWORD tt_save_share_check(const char *unix_path)
 {
     struct stat st;
+    bool dir = false;
+    if (tt_link_mark_get(unix_path, nullptr, &dir) && dir) return 267;   /* ERROR_DIRECTORY */
     return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 2 /* FILE_WRITE_DATA */, 7);
 }
 /* the file at a host path becomes a new one with data (0 or the Win32 error): a killed program leaves the whole old or the

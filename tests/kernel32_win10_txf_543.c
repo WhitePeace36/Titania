@@ -633,7 +633,10 @@ static void test_mapping_volmount_bw_shortname_ums(void)
             CHECK(pSetVM(mp1, volName) && pSetVM(mp2, volName), "register 2 volume mount points");
 
             WCHAR outW[MAX_PATH];
-            HANDLE hvm = pFstVMW(rootW, outW, MAX_PATH);
+            /* only a volume's root is enumerated, a folder in it is refused (Windows 26100, sweep130 mount.*) */
+            SetLastError(0);
+            CHECK(pFstVMW(rootW, outW, MAX_PATH) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND, "FindFirstVolumeMountPointW of a folder");
+            HANDLE hvm = pFstVMW(L"C:\\", outW, MAX_PATH);
             CHECK(hvm != INVALID_HANDLE_VALUE && outW[0] != 0, "FindFirstVolumeMountPointW");
             if (hvm != INVALID_HANDLE_VALUE) {
                 /* Small buffer -> ERROR_MORE_DATA without advancing! */
@@ -647,7 +650,9 @@ static void test_mapping_volmount_bw_shortname_ums(void)
             }
 
             char outA[MAX_PATH];
-            HANDLE hvma = pFstVMA(rootA, outA, MAX_PATH);
+            SetLastError(0);
+            CHECK(pFstVMA(rootA, outA, MAX_PATH) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND, "FindFirstVolumeMountPointA of a folder");
+            HANDLE hvma = pFstVMA("C:\\", outA, MAX_PATH);
             CHECK(hvma != INVALID_HANDLE_VALUE && outA[0] != 0, "FindFirstVolumeMountPointA");
             if (hvma != INVALID_HANDLE_VALUE) {
                 char tinyA[2];

@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int g_fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (gle=%lu)\n", __LINE__, #c, (unsigned long)GetLastError()); g_fails++; } } while (0)
@@ -160,7 +161,7 @@ static void test_vblank_hook_overflow(void)
     typedef BOOL (WINAPI *hook_t)(int, const LONGLONG *, LONGLONG *);
     hook_t hook = (hook_t)(void *)GetProcAddress(dwm, "TitaniaVblankTest");
     LONGLONG out[6] = { 0 };
-    if (!hook || !hook(0, NULL, out)) return; /* only runs when TITANIA_TEST_HOOKS=1 */
+    if (!hook || !hook(0, NULL, out)) { CHECK(!test_hooks_on()); return; } /* only runs when TITANIA_TEST_HOOKS=1 */
 
     /* Live UBSan repro from dwm.c: in[0] - tt_suspend_bias_ns() overflow when in[0] ~ INT64_MAX */
     LONGLONG in_hi[4] = { 0x7fffffffffffff00LL, 16666667LL, 0, 1 };

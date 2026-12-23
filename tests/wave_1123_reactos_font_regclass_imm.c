@@ -4,6 +4,7 @@
 #include <imm.h>
 #include <stdio.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (gle=%lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -238,6 +239,7 @@ static void test_imm_stale_event(void)
     inject_ime_t inject_ime = (inject_ime_t)(void *)GetProcAddress(GetModuleHandleW(L"imm32.dll"), "TitaniaInjectIme");
     inject_key_t inject_key = (inject_key_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaInjectKey");
     if (!inject_ime || !inject_key || !inject_ime(L"", -1, -1, L"", 0, 0)) {
+        CHECK(!test_hooks_on());
         printf("imm stale test skipped (no TITANIA_TEST_HOOKS=1)\n");
         return;
     }

@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <winternl.h>
+#include "test_hooks.h"
 #ifndef STATUS_USER_APC
 #define STATUS_USER_APC ((LONG)0xC0)
 #endif
@@ -1161,7 +1162,7 @@ static void test_threadpool_io_lows(void)
     LONG (WINAPI *bindings)(void) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestIoBindings");
     WSADATA wd; CHECK(!WSAStartup(MAKEWORD(2, 2), &wd));
     LONG n0 = bindings ? bindings() : -1;
-    if (n0 < 0) printf("skip: TitaniaTestIoBindings needs TITANIA_TEST_HOOKS=1\n");
+    if (n0 < 0) { CHECK(!test_hooks_on()); printf("skip: TitaniaTestIoBindings needs TITANIA_TEST_HOOKS=1\n"); }
     for (int i = 0; i < 1000; i++) {
         SOCKET s = socket(AF_INET, i & 1 ? SOCK_DGRAM : SOCK_STREAM, 0);
         CHECK(s != INVALID_SOCKET && BindIoCompletionCallback((HANDLE)s, bind_cb, 0));

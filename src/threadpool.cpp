@@ -1320,13 +1320,14 @@ static void destroy_common(item_owner *o)
 static void free_work(item_owner *o) { delete o; }
 static void destroy_work(item_owner *o) { tp_unreg(o, TP_KIND_WORK); destroy_common(o); owner_unref(o); }
 
-/* ntdll's thread pool raises STATUS_INVALID_PARAMETER for a misused argument instead of failing */
-static __attribute__((noinline)) void raise_invalid_parameter()
+/* ntdll's thread pool raises for a misused argument instead of failing (no lock and no reference held: it unwinds) */
+static __attribute__((noinline)) void raise_status(NTSTATUS st)
 {
     typedef void (WINAPI *raise_st_t)(NTSTATUS);
     static void *slot_;
-    if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+    if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn(st);
 }
+static void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) {
@@ -1599,16 +1600,27 @@ static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx
     apply_env(&w->owner, env);
     return w;
 }
-/* h null: disarm. A handle that cannot be duplicated (invalid, closed) never signals: only the timeout fires. */
-static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
+/* h null: disarm. Returns whether it was armed, or WAIT_REFUSED (disarmed, too) for a handle that is closed, lacks
+ * SYNCHRONIZE or is a registry key or a mutex: the caller raises for it, as Windows does (sweep118 nosync.*, sweep145
+ * waits.*, sweep157 regwait.*). mutexes: RtwqPutWaitingWorkItem still waits for one (not recorded) */
+constexpr int WAIT_REFUSED = -1;
+static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexes = false)
 {
     keep_last_error kle;
     if (!h) return wait_set(w, false);
     int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
     if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
+    if (!dup && !tt::handle(h)) { wait_set(w, false); return WAIT_REFUSED; }
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
     if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
+        DWORD access = tt_handle_access(dup);   /* (the duplicate's: h can be closed meanwhile) */
+        if (o->type == TT_OBJ_KEY || (o->type == TT_OBJ_MUTEX && !mutexes) || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
+            wait_set(w, false);
+            static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+            ch(dup);
+            return WAIT_REFUSED;
+        }
         switch (o->type) {
         case TT_OBJ_MUTEX: kind = GB_MUTEX; break;
         case TT_OBJ_SEMAPHORE: kind = GB_SEMAPHORE; break;
@@ -1622,16 +1634,28 @@ static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return;
-    if (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) wait_arm(w, h, timeout);
+    int r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
+    owner_unref(o);
+    if (r == WAIT_REFUSED) raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
+}
+/* SetThreadpoolWait for a caller of our own that holds a lock: a handle Windows raises for is a wait that never signals */
+void tt_threadpool_wait_quiet(void *w, HANDLE h)
+{
+    item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
+    if (!o) return;
+    wait_arm((wait_state *)w, h, nullptr, true);
     owner_unref(o);
 }
+/* test hook (TITANIA_TEST_HOOKS=1, kernelext.exe tp-waits) */
+static WINAPI void tt_TitaniaTestWaitQuiet(wait_state *w, HANDLE h) { tt_threadpool_wait_quiet(w, h); }
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
 {
     (void)reserved;
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return FALSE;
-    BOOL r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
+    int r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
     owner_unref(o);
+    if (r == WAIT_REFUSED) { raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */); return FALSE; }
     return r;
 }
 static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
@@ -2636,9 +2660,9 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
     legacy_wait *l = (legacy_wait *)ctx;
     l->cb(l->ctx, result == 0x102 /* WAIT_TIMEOUT: TimerOrWaitFired */);
 }
-static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
-    if (!out || !cb || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
@@ -2650,8 +2674,16 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     HANDLE hl = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */
     memcpy(out, &hl, sizeof hl);
     int64_t rel = -(int64_t)ms * 10000;
-    wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel);
+    if (wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel) == WAIT_REFUSED)   /* (*out stays a wait that never fires) */
+        raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
     return TRUE;
+}
+static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+{
+    extern HANDLE tt_std_translate(HANDLE h);   /* sync.cpp */
+    if (register_wait(out, tt_std_translate(h), cb, ctx, ms, flags)) return TRUE;   /* (STD_INPUT_HANDLE etc.: kernel32 only, not RtlRegisterWait) */
+    if (tt_mem_writable(out, sizeof *out)) { HANDLE none = nullptr; memcpy(out, &none, sizeof none); }   /* (RtlRegisterWait leaves it: sweep193 tpwait.*) */
+    return FALSE;
 }
 /* completion INVALID_HANDLE_VALUE: waits for a running callback. Otherwise asynchronous, as on Windows
  * (bug: it blocked until a running callback returned): FALSE with ERROR_IO_PENDING while a callback of
@@ -2749,7 +2781,7 @@ static WINAPI NTSTATUS tt_RtlRegisterWait(HANDLE *out, HANDLE h, WAITORTIMER cb,
     if (!out || !cb) return STATUS_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     DWORD saved = tt_get_last_error();
-    return tp_win32_to_nt(tt_RegisterWaitForSingleObject(out, h, cb, ctx, ms, flags), saved);
+    return tp_win32_to_nt(register_wait(out, h, cb, ctx, ms, flags), saved);
 }
 static WINAPI NTSTATUS tt_RtlDeregisterWaitEx(HANDLE wait, HANDLE completion)
 {
@@ -2791,4 +2823,4 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(CreateTimerQueue), TT_X(CreateTimerQueueTimer), TT_X(ChangeTimerQueueTimer), TT_X(DeleteTimerQueueTimer),
     TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
     TT_X(CreateThreadpoolIo), TT_X(StartThreadpoolIo), TT_X(CancelThreadpoolIo), TT_X(WaitForThreadpoolIoCallbacks),
-    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings))
+    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings), TT_X(TitaniaTestWaitQuiet))

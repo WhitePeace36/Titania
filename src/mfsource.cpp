@@ -408,6 +408,7 @@ HRESULT seek_pos(pthread_mutex_t &lock, QWORD &cur, int origin, LONGLONG off, DW
 class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     HANDLE h_;
+    tt::Ref file_;   /* h_'s object: fd_ is its descriptor, not a second one, which may not be had once the open has emptied the file */
     int fd_;
     DWORD access_;
     QWORD pos_ = 0;
@@ -415,8 +416,9 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     {
         static void *s_close;
         const DWORD kept = tt_get_last_error();
-        if (fd_ >= 0) close(fd_);
+        if (fd_ >= 0 && !file_) close(fd_);
         fd_ = -1;
+        file_ = tt::Ref();
         if (h_) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle"))(h_);
         h_ = nullptr;
         tt_set_last_error(kept);
@@ -437,8 +439,10 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
         return S_OK;
     }
 public:
-    /* takes fd and h: null, or its file open through CreateFileW, which keeps others from it until Close */
-    FileStream(HANDLE h, int fd, DWORD access) : h_(h), fd_(fd), access_(access) {}
+    explicit FileStream(int fd, DWORD access) : h_(nullptr), fd_(fd), access_(access) {}   /* takes fd */
+    /* takes h, a file open through CreateFileW, which keeps others from it until Close */
+    FileStream(HANDLE h, DWORD access) : h_(h), file_(tt::handle(h, TT_OBJ_FILE)), fd_(file_ ? file_->u.file.fd : -1), access_(access) {}
+    int fd() const { return fd_; }
     ~FileStream() { close_file(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -593,15 +597,10 @@ static HRESULT open_file(const WCHAR *path, DWORD access, DWORD mode, DWORD flag
         h = open_with(7);
     if (h == INVALID_HANDLE_VALUE) return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFF));
     tt_set_last_error(kept);
-    int fd = -1;
-    {
-        tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-        if (o && o->u.file.fd >= 0) fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
-    }
-    FileStream *f = new FileStream(h, fd, access & 3);
-    if (fd < 0) { f->Release(); return E_FAIL; }
+    FileStream *f = new FileStream(h, access & 3);
     struct stat st;
-    if (mode == 3 && !fstat(fd, &st)) f->SetCurrentPosition((QWORD)st.st_size);
+    if (fstat(f->fd(), &st)) { f->Release(); return E_FAIL; }
+    if (mode == 3) f->SetCurrentPosition((QWORD)st.st_size);
     *out = f;
     return S_OK;
 }
@@ -1283,7 +1282,7 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     else if (hr != E_INVALIDARG && mode != 0 && mode != 2) {   /* the modes that need an existing file fail */
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {
-            FileStream *f = new (std::nothrow) FileStream(nullptr, mfd, access & 3);
+            FileStream *f = new (std::nothrow) FileStream(mfd, access & 3);
             if (f) { *out = f; hr = S_OK; }
             else { close(mfd); hr = E_OUTOFMEMORY; }
         }
@@ -2903,7 +2902,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
             if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
             if (body_len && !tt_write_all_fd(mfd, body, body_len)) { close(mfd); free(u); return E_FAIL; }
             lseek(mfd, 0, SEEK_SET);
-            FileStream *fs = new (std::nothrow) FileStream(nullptr, mfd, 1 /* READ */);
+            FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
             if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }
             IMFAttributes_ *attrs = nullptr;
             if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {

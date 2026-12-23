@@ -1458,6 +1458,7 @@ extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: 
 extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: ntdll's _alldiv family dividing by zero */
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
+extern "C" const char tt_slist_pop_read[], tt_slist_pop_fault[];   /* sync.cpp: InterlockedPopEntrySList's reads of the entry: the first one never uses a PAGE_GUARD up, the second one is the program's fault */
 extern __thread uintptr_t tt_peek_fault_addr;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first read */
 static uintptr_t titania_lo, titania_len, vdso_lo, vdso_len;
@@ -1948,7 +1949,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     }
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
-    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
+    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR && pc != (uintptr_t)tt_slist_pop_read ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
     if (sig == SIGSEGV && (vm == 0 || vm == 3) && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
@@ -2003,7 +2004,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             if (vm == 2 && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
             if (host) return;
         }
-        if (vm == 1) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (vm == 1 && pc != (uintptr_t)tt_slist_pop_fault) return;   /* the runtime's own code touched the page: the access goes through now (but InterlockedPopEntrySList raises: sweep157 slist.*) */
         if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
         if (single_step && pe_thread) {

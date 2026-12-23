@@ -2462,6 +2462,9 @@ static tt_object *find_open(const char *wpat)
         DWORD err = !ud ? (is_unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_PATH_NOT_FOUND)
                         : (errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
         err = name_error((dir + "\\x").c_str(), err);   /* every component of dir as a folder ("C:\a:b\*") */
+        extern bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out);   /* file_reparse.cpp */
+        if (NTSTATUS st; ud && tt_reparse_bad_target_status(ud, &st) && st == (NTSTATUS)0xC0000033)
+            err = 123 /* ERROR_INVALID_NAME: a junction whose target is no NT path (sweep130 reparse.junction_target.*) */;
         if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
             static uint32_t fff_n;
             if (__atomic_fetch_add(&fff_n, 1, __ATOMIC_RELAXED) < 2000)

@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <wchar.h>
 #include <GL/gl.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -410,6 +411,7 @@ static void test_content_type(void)
         int (WINAPI *pace)(HWND, int, LONGLONG *, int, void *, const LONGLONG *) =
             (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPace");
         LONGLONG dummy = 0;
+        CHECK(pace || !test_hooks_on());
         if (pace && pace(gl, 3, &dummy, 1, NULL, NULL) == 0) {
             ShowWindow(gl, SW_HIDE); pump_for(100); ShowWindow(gl, SW_SHOW); pump_for(200);
             CHECK(hints(gl, 0) == want);
@@ -1532,6 +1534,7 @@ static void test_wayland_popup_lifecycle(void)
 
     /* 4. Hide during interactive move grab clears wl.grab_ww and ends the modal loop (WM_EXITSIZEMOVE) */
     BOOL (WINAPI *ptr)(HWND, int, int, UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    CHECK(ptr || !test_hooks_on());
     if (ptr && ptr(p, 60, 60, 0, FALSE, 0)) {
         lc_exitsizemove = 0; lc_saw_grab = 0;
         ptr(p, 60, 60, 0x110, TRUE, 5220);
@@ -2017,6 +2020,7 @@ static void test_foreground_wayland(void)
 static void test_fs_refused(void)
 {
     BOOL (WINAPI *ptr)(HWND, int, int, UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    CHECK(ptr || !test_hooks_on());
     if (!ptr) return;
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
     HWND f = CreateWindowExW(0, L"WlHints", L"fsrefused", WS_POPUP | WS_VISIBLE, 50, 50, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -2093,7 +2097,7 @@ static void test_minimize(void)
     ShowWindow(h, SW_MINIMIZE);
     pump_for(50);
     nmlog = 0;
-    if (!hints || hints(h, 11) < 0) printf("SKIP minimized window refocused: no Wayland surface or no test hooks\n");
+    if (!hints || hints(h, 11) < 0) { CHECK(hints || !test_hooks_on()); printf("SKIP minimized window refocused: no Wayland surface or no test hooks\n"); }
     else {
         pump_for(50);
         i = mlog_find(WM_ACTIVATE, (WPARAM)-1, 0);

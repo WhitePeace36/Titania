@@ -172,14 +172,6 @@ extern "C" bool tt_crt_trylock(int n, pid_t *owner)
     *owner = __atomic_load_n(&s->owner, __ATOMIC_RELAXED);
     return false;
 }
-/* another thread holds lock n (it may be stopped there); the calling thread does not wait */
-extern "C" bool tt_crt_lock_busy(int n)
-{
-    pid_t dummy = 0;
-    if (!tt_crt_trylock(n, &dummy)) return true;
-    tt__unlock(n);
-    return false;
-}
 
 static int crt_argc; static char **crt_argv; static WCHAR **crt_wargv;
 static char *crt_acmdln; static WCHAR *crt_wcmdln;

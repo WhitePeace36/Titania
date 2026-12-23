@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <windows.h>
 #include <delayimp.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -265,7 +266,7 @@ static void guard_tests(void)
     LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(g_uef);
     g_unwound = g_after = g_uef_n = 0;
     DWORD c = guard_test(g_raise, (void *)0xE00000C7, 0x7E570001);
-    if (c == 0xFFFFFFFF) printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n");
+    if (c == 0xFFFFFFFF) { CHECK(!test_hooks_on()); printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n"); }
     else CHECK(c == 0 && g_uef_n == 1 && g_after == 1 && !g_unwound);
     SetUnhandledExceptionFilter(old);
     CHECK(tib->ExceptionList == head);

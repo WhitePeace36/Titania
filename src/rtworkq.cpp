@@ -24,6 +24,8 @@
 #include <unordered_set>
 #include <vector>
 
+void tt_threadpool_wait_quiet(void *w, HANDLE h);   /* threadpool.cpp */
+
 namespace tt_rtworkq {   /* named, not anonymous: no GCC IPA devirtualisation of the COM classes the guest calls */
 
 /* ================================================================== async results */
@@ -784,13 +786,13 @@ int current_thread_periodic_depth(void)
     return n;
 }
 
+/* (waits are set with tt_threadpool_wait_quiet: SetThreadpoolWait raises for a bad handle, and timed_lock is held) */
 struct Tp {
     void *(WINAPI *create_timer)(void *cb, void *ctx, void *env);
     void (WINAPI *set_timer)(void *t, const LONGLONG *due, DWORD period, DWORD window);
     void (WINAPI *wait_timer)(void *t, BOOL cancel);
     void (WINAPI *close_timer)(void *t);
     void *(WINAPI *create_wait)(void *cb, void *ctx, void *env);
-    void (WINAPI *set_wait)(void *w, HANDLE h, const LONGLONG *timeout);
     void (WINAPI *wait_wait)(void *w, BOOL cancel);
     void (WINAPI *close_wait)(void *w);
 };
@@ -803,7 +805,6 @@ const Tp &tp()
         (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
         (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
         (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
-        (decltype(Tp::set_wait))tt_builtin_lookup("kernel32", "SetThreadpoolWait"),
         (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
         (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
     };
@@ -910,7 +911,7 @@ void stop_item(TimedItem *it)
 {
     if (!it->tp) return;
     if (it->key & KEY_WAITING) {
-        tp().set_wait(it->tp, nullptr, nullptr);
+        tt_threadpool_wait_quiet(it->tp, nullptr);
         tp().wait_wait(it->tp, TRUE);
         tp().close_wait(it->tp);
         return;
@@ -1348,7 +1349,7 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER; /* (sweep157 regwait.MFPutWaitingWorkItem.*) */
     const ULONGLONG k = KEY_WAITING | alloc_timed_seq();
     if (key) *key = k;
     TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };
@@ -1366,7 +1367,7 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
             return RTWQ_E_SHUTDOWN;
         }
         timed_items.push_back(it);
-        if (it->tp) tp().set_wait(it->tp, event, nullptr);
+        if (it->tp) tt_threadpool_wait_quiet(it->tp, event);
     }
     return S_OK;
 }

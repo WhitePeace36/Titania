@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 DEFINE_GUID(TT_IID_ISpatialAudioClient2, 0xcaabe452, 0xa66a, 0x4bee, 0xa9, 0x3e, 0xe3, 0x20, 0x46, 0x3f, 0x6a, 0x53);
 
@@ -127,6 +128,7 @@ static void test_hotplug_notifications(IMMDeviceEnumerator *en)
     if (!mm) mm = LoadLibraryA("mmdevapi.dll");
     LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
     if (!hook || hook(10) == -3) {
+        CHECK(!test_hooks_on(), "no TitaniaAudioTest");
         printf("hotplug hook unavailable (no TITANIA_TEST_HOOKS=1); basic notification checks passed\n");
         return;
     }
@@ -420,7 +422,7 @@ static void test_spatial_hotplug_invalidation(IMMDeviceEnumerator *en)
     HMODULE mm = GetModuleHandleA("mmdevapi.dll");
     if (!mm) mm = LoadLibraryA("mmdevapi.dll");
     LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
-    if (!hook || hook(10) == -3) return;
+    if (!hook || hook(10) == -3) { CHECK(!test_hooks_on(), "no TitaniaAudioTest"); return; }
 
     /* Hotplug headset as default, activate default-following ISpatialAudioClient AND pinned ISpatialAudioClient on it */
     CHECK(hook(5) == 0, "spatial-hp: hook(5)");

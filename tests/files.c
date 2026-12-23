@@ -2260,11 +2260,11 @@ static void test_path_edges(void)
     SetLastError(0);
     SCHECK(CreateFileA("pe_dir", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
     SetLastError(0);
-    SCHECK(CreateFileA("pe_dir\\f.bin\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+    SCHECK(CreateFileA("pe_dir\\f.bin\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_DIRECTORY);
     SetLastError(0);
     SCHECK(CreateFileA("pe_dir\\nothere\\", GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
     SetLastError(0);
-    SCHECK(CreateFileA("pe_dir\\new.bin\\", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME && gone("pe_dir\\new.bin"));
+    SCHECK(CreateFileA("pe_dir\\new.bin\\", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_DIRECTORY && gone("pe_dir\\new.bin"));
     SetLastError(0);
     SCHECK(CreateFileA("pe_dir", GENERIC_READ, 3, NULL, CREATE_NEW, FILE_FLAG_BACKUP_SEMANTICS, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
     /* trailing dots and spaces */

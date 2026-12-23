@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static const GUID SUBTYPE_FLOAT = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static int ok = 1;
@@ -1431,6 +1432,7 @@ static void test_invalidation(IMMDeviceEnumerator *en, int null_mode)
     HMODULE mm = GetModuleHandleA("mmdevapi.dll");
     if (!mm) mm = LoadLibraryA("mmdevapi.dll");
     LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
+    CHECK(hook || !test_hooks_on(), "no TitaniaAudioTest");
     if (!hook) return;
 
     IMMDevice *def = NULL, *dev = NULL;

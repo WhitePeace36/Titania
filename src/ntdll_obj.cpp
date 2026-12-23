@@ -2345,9 +2345,9 @@ static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
-    if (!cwt(h)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
-    if (state) { BOOLEAN b = timer_signaled(r.get()) ? 1 : 0; memcpy(state, &b, sizeof b); }
+    extern bool tt_timer_cancel(tt_object *o);   /* sync.cpp */
+    BOOLEAN b = tt_timer_cancel(r.get()) ? 1 : 0;
+    if (state) memcpy(state, &b, sizeof b);
     return ST_SUCCESS;
 }
 /* TimerBasicInformation: { LARGE_INTEGER RemainingTime; BOOLEAN TimerState; } (16 bytes) */

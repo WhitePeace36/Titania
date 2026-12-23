@@ -110,6 +110,36 @@ static HRESULT WINAPI scb_invoke(IRtwqAsyncCallback *t, IRtwqAsyncResult *r)
 }
 static IRtwqAsyncCallbackVtbl scb_vtbl = { scb_qi, scb_addref, scb_release, scb_params, scb_invoke };
 
+/* ---- a waiting item on a bad handle ---- */
+static void *bad_jb[5];
+static DWORD bad_tid, bad_exc;
+static HRESULT bad_hr;
+static HANDLE bad_handle;
+static IRtwqAsyncResult *bad_ar;
+static RTWQWORKITEM_KEY *bad_key;
+static LONG CALLBACK bad_veh(EXCEPTION_POINTERS *ep)
+{
+    if (GetCurrentThreadId() != bad_tid) return EXCEPTION_CONTINUE_SEARCH;
+    bad_exc = ep->ExceptionRecord->ExceptionCode;
+    __builtin_longjmp(bad_jb, 1);
+    return 0;
+}
+static DWORD WINAPI put_bad(void *p)
+{
+    bad_tid = GetCurrentThreadId(); bad_exc = 0;
+    void *v = AddVectoredExceptionHandler(1, bad_veh);
+    if (!__builtin_setjmp(bad_jb)) bad_hr = p ? pRtwqScheduleWorkItem(bad_ar, -60000, bad_key) : pRtwqPutWaitingWorkItem(bad_handle, 0, bad_ar, bad_key);
+    RemoveVectoredExceptionHandler(v);
+    return 0;
+}
+static DWORD WINAPI abandon(void *m) { return WaitForSingleObject(m, 0); }
+static DWORD WINAPI schedule_far(void *ar)
+{
+    RTWQWORKITEM_KEY k = 0;
+    CHECK(pRtwqScheduleWorkItem(ar, -60000, &k) == S_OK && k != 0 && pRtwqCancelWorkItem(k) == S_OK);
+    return 0;
+}
+
 /* ---- platform events listener ---- */
 typedef struct {
     IRtwqPlatformEvents iface;
@@ -549,7 +579,8 @@ static void test_waiting_scheduled_periodic(void)
     /* Waiting work item: event signaled */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     ResetEvent(cb.ev);
-    CHECK(pRtwqPutWaitingWorkItem(ev, 0, NULL, &key) == E_INVALIDARG);
+    key = 0x5555;
+    CHECK(pRtwqPutWaitingWorkItem(ev, 0, NULL, &key) == E_POINTER && key == 0x5555);   /* (Windows 26100, sweep157 regwait.MFPutWaitingWorkItem.*) */
     CHECK(pRtwqPutWaitingWorkItem(ev, 0, ar, &key) == S_OK && key != 0);
     CHECK(WaitForSingleObject(cb.ev, 80) == WAIT_TIMEOUT);
     SetEvent(ev);
@@ -562,6 +593,56 @@ static void test_waiting_scheduled_periodic(void)
     CHECK(pRtwqCancelWorkItem(key) == S_OK);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == RTWQ_E_OPERATION_CANCELLED);
     CloseHandle(ev);
+
+    /* Waiting work item on a mutex (not recorded; SetThreadpoolWait raises for one, sweep145 waits.*): free, abandoned, owned
+     * and cancelled: one callback, and the mutex is there for the next owner */
+    for (int i = 0; i < 3; i++) {
+        HANDLE m = CreateMutexW(NULL, i == 2, NULL);
+        if (i == 1) { HANDLE t = CreateThread(NULL, 0, abandon, m, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+        ResetEvent(cb.ev);
+        IRtwqAsyncResult_SetStatus(ar, S_OK);
+        CHECK(pRtwqPutWaitingWorkItem(m, 0, ar, &key) == S_OK);
+        if (i == 2) { CHECK(pRtwqCancelWorkItem(key) == S_OK); ReleaseMutex(m); }
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == (i == 2 ? RTWQ_E_OPERATION_CANCELLED : S_OK));
+        CHECK(WaitForSingleObject(m, 2000) == WAIT_OBJECT_0 && ReleaseMutex(m) && !ReleaseMutex(m));
+        CloseHandle(m);
+    }
+
+    /* Waiting work item on a handle SetThreadpoolWait raises for (no SYNCHRONIZE, closed): succeeds, never signals, and the
+     * call leaves no lock behind (it raised with the lock of all timed items held) */
+    for (int i = 0; i < 2; i++) {
+        HANDLE all = CreateEventW(NULL, TRUE, TRUE, NULL), bad = NULL, t;
+        CHECK(DuplicateHandle(GetCurrentProcess(), all, GetCurrentProcess(), &bad, EVENT_MODIFY_STATE, FALSE, 0));
+        if (i) CloseHandle(bad);
+        ResetEvent(cb.ev);
+        key = 0;
+        bad_ar = ar; bad_handle = bad; bad_key = &key; bad_hr = 0xDEAD;
+        t = CreateThread(NULL, 0, put_bad, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(t, INFINITE) == WAIT_OBJECT_0 && bad_exc == 0 && bad_hr == S_OK && key != 0);
+        CloseHandle(t);
+        t = CreateThread(NULL, 0, schedule_far, ar, 0, NULL);
+        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) { printf("FAIL line %d: the lock of the timed items is held\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+        CloseHandle(t);
+        CHECK(WaitForSingleObject(cb.ev, 60) == WAIT_TIMEOUT);
+        CHECK(pRtwqCancelWorkItem(key) == S_OK);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == RTWQ_E_OPERATION_CANCELLED);
+        if (!i) CloseHandle(bad);
+        CloseHandle(all);
+    }
+
+    /* A bad key pointer raises in the caller, waiting and scheduled: the process goes on, no lock and no reference stay behind
+     * (written with the lock of the timed items held, it ended the process) */
+    for (int i = 0; i < 3; i++) {
+        HANDLE unset = CreateEventW(NULL, TRUE, FALSE, NULL), t;
+        bad_ar = ar; bad_handle = i == 1 ? NULL : unset; bad_key = (RTWQWORKITEM_KEY *)0x10; bad_hr = 0xDEAD;
+        t = CreateThread(NULL, 0, put_bad, (void *)(ULONG_PTR)(i == 2), 0, NULL);
+        CHECK(WaitForSingleObject(t, INFINITE) == WAIT_OBJECT_0 && bad_exc == EXCEPTION_ACCESS_VIOLATION && bad_hr == (HRESULT)0xDEAD);
+        CloseHandle(t);
+        t = CreateThread(NULL, 0, schedule_far, ar, 0, NULL);
+        if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) { printf("FAIL line %d: the lock of the timed items is held\n", __LINE__); fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); }
+        CloseHandle(t);
+        CloseHandle(unset);
+    }
 
     /* Waiting work item with NULL handle: succeeds and completes on cancel */
     ResetEvent(cb.ev);

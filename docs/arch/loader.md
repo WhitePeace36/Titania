@@ -70,7 +70,9 @@ resolves imports, applies section protections, and handles:
   lock; FreeLibrary frees a module struct only after the read sections that might see it end.
   `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
 - **Unloading.** A module holds one reference per import descriptor and per forwarder target; it unloads
-  at count 0. DLLs that import each other (a cycle) would keep each other loaded, so FreeLibrary (and
+  at count 0. A builtin's image and loader entry stay mapped for the next load, but at count 0 the
+  entry leaves the PEB's three lists, the hash chain and the address index tree (`builtin_listed`), and the
+  next load appends it. DLLs that import each other (a cycle) would keep each other loaded, so FreeLibrary (and
   every reference an unload gives back) runs trial deletion over the native modules the released one
   reaches: a set held only from inside unloads as one unit, as Windows' single DDAG node for a cycle:
   every member's DLL_PROCESS_DETACH (reverse initialisation order) before the first

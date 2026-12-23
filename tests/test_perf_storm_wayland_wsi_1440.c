@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include "test_hooks.h"
 
 #define MAX_THREADS 8
 #define SAMPLES_PER_THREAD 256
@@ -674,6 +675,7 @@ int main(void)
     p_frames = (int (WINAPI *)(HWND, int, int, DWORD *, RECT *, int))(void *)GetProcAddress(u, "TitaniaWlTestFrames");
     p_compose = (BOOL (WINAPI *)(HWND, int, int, DWORD *, DWORD *, int *))(void *)GetProcAddress(u, "TitaniaWlTestCompose");
     p_pace = (int (WINAPI *)(HWND, int, LONGLONG *, int, void *, const LONGLONG *))(void *)GetProcAddress(u, "TitaniaWlTestPace");
+    CHECK((p_frames && p_compose && p_pace) || !test_hooks_on(), "a test hook is missing");
 
     /* the runtime makes a window of the tooltip class an xdg_popup of its owner; ours paints like the other windows */
     static const WCHAR *const classes[] = { L"Storm7c", L"tooltips_class32" };

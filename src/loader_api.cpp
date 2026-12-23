@@ -98,6 +98,7 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                 if (m->refcount > 0 && --m->refcount == 0) {
                     tt_module_sync_loadcount(m);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+                    builtin_listed(m, false);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
                 } else {
                     tt_module_sync_loadcount(m);
@@ -739,6 +740,7 @@ void tt_loader::release_module(tt_module *m)
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
             }
             notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+            builtin_listed(m, false);
             pe_unload_info pe = read_pe_unload_info(m->base, m->size);
             record_unload(m, pe);
             tt_alt_res_unload((HMODULE)m->base);

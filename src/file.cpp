@@ -11,6 +11,7 @@
 #include "util/endian.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -59,22 +60,30 @@ extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
 {
     file_set_mode_extra(o, extra);
 }
+/* what FileModeInformation shows of the FILE_FLAG_* an object was opened with, whatever it is (a directory, a link, a
+ * device, by name or by file id), besides u.file.overlapped */
+void tt_file_note_open_flags(tt_object *o, DWORD flags)
+{
+    if (o->u.file.unbuffered) flags &= ~0x20000000u;   /* tt_file_get_mode_flags has it from there */
+    if (__builtin_expect(!(flags & 0xA8000000u), 1)) return;
+    file_set_mode_extra(o, ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u : 0u) | ((flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) ? 0x08u : 0u) |
+                           ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u));
+}
+DWORD tt_file_mode_extra(tt_object *o)   /* for another process that gets the handle (spawn.cpp) */
+{
+    if (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) return 0;
+    tt::ScopedLock l(mode_extra_lock);
+    auto it = mode_extra_map ? mode_extra_map->find(o) : decltype(mode_extra_map->end()){};
+    return mode_extra_map && it != mode_extra_map->end() ? it->second : 0;
+}
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o)
 {
     if (!o) return 0x20u;
     DWORD m = (o->u.file.overlapped ? 0u : 0x20u /* FILE_SYNCHRONOUS_IO_NONALERT */) |
               (o->u.file.unbuffered ? 0x08u /* FILE_NO_INTERMEDIATE_BUFFERING */ : 0u);
-    if (__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(mode_extra_lock);
-        if (mode_extra_map) {
-            auto it = mode_extra_map->find(o);
-            if (it != mode_extra_map->end()) {
-                if (it->second & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
-                m |= it->second;
-            }
-        }
-    }
-    return m;
+    DWORD x = tt_file_mode_extra(o);
+    if (x & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) m &= ~0x20u;
+    return m | x;
 }
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
 extern bool tt_mailslot_any(void);
@@ -828,6 +837,14 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         bool as_dir = false;
         ULONG mtag = tt_link_mark_get(up, &ls, &as_dir);
         bool marked = (flags & FILE_FLAG_OPEN_REPARSE_POINT) && mtag != 0;
+        /* "link\\" (sweep130 reparse.*, sweep157 slash.*): the link of a file is no directory, there or not; the link of a
+         * directory opens only with FILE_FLAG_BACKUP_SEMANTICS, as a directory does */
+        if (trailing && mtag && (!as_dir || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
+            free(up);
+            if (as_dir) set_file_err(ERROR_PATH_NOT_FOUND, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
+            else set_file_win_err(267 /* ERROR_DIRECTORY */);
+            return INVALID_HANDLE_VALUE;
+        }
         if (marked) {
             HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
             free(up);
@@ -856,10 +873,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
         if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
         if (!mtag) as_dir = link == TT_LINK_DIR;
-        if (trailing && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
+        const bool dir_symlink = mtag == TT_REPARSE_TAG_SYMLINK && as_dir;
+        const bool makes_target = dir_symlink && !existed && !loop_err && (disp == CREATE_NEW || disp == OPEN_ALWAYS);   /* below */
+        if (trailing && !makes_target && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
             free(up);
             if (loop_err) set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
-            else set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
+            else set_file_win_err(existed ? 267 /* ERROR_DIRECTORY */ : mtag && (disp == OPEN_EXISTING || disp == TRUNCATE_EXISTING) ? ERROR_FILE_NOT_FOUND :
+                                  dir_symlink && disp == CREATE_ALWAYS ? 123 /* ERROR_INVALID_NAME */ : ERROR_PATH_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
         if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
@@ -871,6 +891,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             free(up);
             set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
             return INVALID_HANDLE_VALUE;
+        }
+        /* the link of a directory whose target is a file (bug: emptied it) */
+        if (as_dir && existed && !S_ISDIR(st.st_mode) && (disp == CREATE_ALWAYS || disp == TRUNCATE_EXISTING)) {
+            free(up); set_file_win_err(267 /* ERROR_DIRECTORY */); return INVALID_HANDLE_VALUE;
         }
         if (mtag == 0xA0000003u /* IO_REPARSE_TAG_MOUNT_POINT */) {
             /* Windows junctions are directory mount points: opening a junction to a file or creating through a dangling one fails. */
@@ -886,10 +910,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
                 return INVALID_HANDLE_VALUE;
             }
+            /* no open: a file that appears at the target meanwhile would be emptied */
+            if (as_dir && !existed && disp == TRUNCATE_EXISTING) { DWORD e = tt_path_error(up, stat(up, &st) ? errno : ENOENT); free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
             if (as_dir && !existed && !no_new && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
                 if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                     free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
                 }
+                if (disp == CREATE_ALWAYS) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME (sweep183 open.dangling.*) */); return INVALID_HANDLE_VALUE; }
                 /* Opening a dangling directory symlink with FILE_OPEN_IF | FILE_DIRECTORY_FILE creates the target directory. */
                 char rt[PATH_MAX];
                 ssize_t rn = readlink(up, rt, sizeof rt - 1);
@@ -970,7 +997,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* a trailing backslash names a directory: an existing one opens only as a directory
      * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
     if (trailing && existed && (!S_ISDIR(st.st_mode) || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
-        free(up); set_file_win_err(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
+        free(up);
+        if (S_ISDIR(st.st_mode)) set_file_err(ERROR_PATH_NOT_FOUND, (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
+        else set_file_win_err(267 /* ERROR_DIRECTORY */);
+        return INVALID_HANDLE_VALUE;
     }
     /* CREATE_NEW with BACKUP_SEMANTICS | POSIX_SEMANTICS | FILE_ATTRIBUTE_DIRECTORY creates a directory (Win11). */
     if (!existed && !no_new && disp == CREATE_NEW &&
@@ -1011,7 +1041,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_set_last_error((!created_dir && disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
         return h;
     }
-    if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
+    if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
+        /* without the parent 3 (sweep193 slash.CreateFileW.*) */
+        DWORD e = tt_path_error(up, ENOENT) == ERROR_FILE_NOT_FOUND ? 267 /* ERROR_DIRECTORY */ : ERROR_PATH_NOT_FOUND;
+        free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
     if (no_new && !existed) { HANDLE bad = not_made(up); free(up); return bad; }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
      * handle denies writing to must leave it as it is) */
@@ -1109,25 +1143,30 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     /* a file this call created is empty already: no change event for it */
-    if (truncate && have_fst && fst.st_size) {
+    truncate = truncate && have_fst && fst.st_size;
+    if (truncate) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
         extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
         if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino) || tt_file_map_has_section(fst.st_dev, fst.st_ino)) {
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
-        if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until it is cut */
     }
-    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
+    tt::Ref held(truncate ? o : nullptr);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     /* the sector rules apply to regular files (unbuffered_misaligned) */
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && have_fst && S_ISREG(fst.st_mode);
     o->u.file.append = append;
-    DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
-                       ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
-    if (extra_mode) file_set_mode_extra(o, extra_mode);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+    /* last, when nothing else can fail: an open that is refused leaves the contents */
+    if (truncate && ftruncate(fd, 0)) {
+        DWORD e = tt_errno_to_win(errno);
+        o->u.file.delete_on_close = false;
+        tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
+    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
@@ -1231,6 +1270,8 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     }
     HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
+    if (h != INVALID_HANDLE_VALUE && (f & 0xA8000000u))   /* every kind of open (bug: regular files only) */
+        if (tt::Ref o = tt::handle(h, TT_OBJ_FILE)) tt_file_note_open_flags(o.get(), f);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
@@ -1300,7 +1341,8 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             o->u.file.access = rights;
             o->u.file.link = TT_FILE_LINK;
             o->u.file.is_dir = as_dir;
-            o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: no completion port took it) */
+            o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+            tt_file_note_open_flags(o, flags);
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
             HANDLE h = tt_handle_alloc_access(o, granted);
@@ -1322,8 +1364,9 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         tt_object *o = file_obj(fd, up);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         o->u.file.is_dir = true;
-        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.access = rights;
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: a directory opened by its id could not be watched asynchronously) */
+        tt_file_note_open_flags(o, flags);
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
             tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
         }
@@ -1366,6 +1409,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && S_ISREG(ns.st_mode);
+    tt_file_note_open_flags(o, flags);
     o->u.file.append = append;
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc_access(o, granted);
@@ -3248,8 +3292,9 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_finfo_via_nt(fn, h, fi);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern bool tt_pipe_is_dir(const tt_object *o);
-    if (o && tt_pipe_is_dir(o.get())) {
-        if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o && tt_pipe_is_dir(o.get())) {   /* sweep130 pipedir.*: the device itself ("\\\\.\\pipe") fails, a bad buffer raises */
+        if (tt_pipe_dir_no_slash_has(o.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_writable(fi, sizeof(*fi))) { o = tt::Ref(); tt_raise_av(true, fi); return FALSE; }
         memset(fi, 0, sizeof(*fi));
         fi->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
         fi->nNumberOfLinks = 1;

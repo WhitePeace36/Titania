@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -311,6 +312,7 @@ int main(void)
 
     /* Deterministic high-hole + glibc stack_cache poisoning on 32-bit non-LAA (when TITANIA_TEST_HOOKS=1) */
     LONGLONG (WINAPI *region_test)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "TitaniaRegionTest");
+    CHECK(region_test || !test_hooks_on());
 #ifndef _WIN64
     if (region_test) {
         /* Phase A: punch a 16 MiB high hole before EACH guest allocator and verify all stay <= 0x7FFEFFFF */

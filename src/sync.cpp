@@ -13,6 +13,8 @@
 #include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/count_lock.h"
+#include "util/leaf.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include <stddef.h>
@@ -93,17 +95,7 @@ static WINAPI __attribute__((noinline, cold)) void handle_lock_slow(uint32_t *l)
         }
         __builtin_ia32_pause();
     }
-    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        ms_futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        v = __atomic_load_n(l, __ATOMIC_RELAXED);
-    }
+    tt_count_lock_sleep(l, ms_futex_wait);
 }
 static inline __attribute__((always_inline)) void hstripe_lock(uint32_t s)
 {
@@ -1749,17 +1741,7 @@ static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
         }
         __builtin_ia32_pause();
     }
-    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        ms_futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        v = __atomic_load_n(l, __ATOMIC_RELAXED);
-    }
+    tt_count_lock_sleep(l, ms_futex_wait);
 }
 static TT_AI void lk(uint32_t *l)
 {
@@ -2177,20 +2159,39 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 /* ---- APCs ---- */
 /* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
 struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; void (*drop)(ULONG_PTR); struct tt_apc *next, *tail; };
+/* The one APC of a waitable timer, as the one KAPC in Windows' timer object (sweep114 timer.*): while it is queued another
+ * expiry queues nothing, so the routine runs once, with the time of the first; a cancel or a new set takes it out again;
+ * after CloseHandle it still runs. u.timer.apc is it, or NULL without a routine. */
+struct timer_call { void (WINAPI *fn)(void *, DWORD, DWORD); void *arg; uint64_t ft; };
+struct timer_apc : tt_apc {
+    timer_call call;
+    tt_thread *on;   /* the thread it is queued on, or NULL; cleared under that thread's apc_lock */
+    bool orphan;     /* the timer is gone: whoever takes it off the queue frees it (apc_lock) */
+};
+static WINAPI void timer_apc_run(ULONG_PTR p)
+{
+    const timer_call *c = (const timer_call *)p;
+    c->fn(c->arg, (DWORD)c->ft, (DWORD)(c->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
+}
 
 static WINAPI __attribute__((noinline)) void run_apc_list(tt_thread *t, struct tt_apc **slot)
 {
     for (;;) {
+        timer_call tc;
         apc_lock(t);
         struct tt_apc *a = *slot;
         if (a) {
             if (a->next) a->next->tail = a->tail;
             __atomic_store_n(slot, a->next, __ATOMIC_RELEASE);
-        }
-        apc_unlock(t);
-        if (!a) return;
+        } else { apc_unlock(t); return; }
         void (WINAPI *fn)(ULONG_PTR) = a->fn;
         ULONG_PTR arg = a->arg;
+        if (fn == timer_apc_run) {   /* from here on the timer can queue it again, or free it */
+            timer_apc *k = static_cast<timer_apc *>(a);
+            tc = k->call; arg = (ULONG_PTR)&tc;
+            if (!k->orphan) { a = NULL; __atomic_store_n(&k->on, (tt_thread *)NULL, __ATOMIC_RELEASE); }   /* (last: the timer may free it now) */
+        }
+        apc_unlock(t);
         free(a);
 #ifdef __x86_64__
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
@@ -2211,6 +2212,17 @@ static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user
 
 void tt_apc_drop_free(ULONG_PTR p) { free((void *)p); }
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
+static bool apc_append(tt_thread *t, struct tt_apc **slot, struct tt_apc *a)   /* false: t has ended */
+{
+    a->next = NULL; a->tail = a;
+    apc_lock(t);
+    if (tt_apc_closed(t)) { apc_unlock(t); return false; }
+    struct tt_apc *head = *slot;
+    if (head) { head->tail->next = a; head->tail = a; }
+    else __atomic_store_n(slot, a, __ATOMIC_RELEASE);
+    apc_unlock(t);
+    return true;
+}
 static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
 {
     if (tt_apc_closed(t)) {
@@ -2222,19 +2234,11 @@ static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)
         if (drop) drop(arg);
         return false;
     }
-    a->fn = fn; a->arg = arg; a->drop = drop; a->tail = a;
-    apc_lock(t);
-    if (tt_apc_closed(t)) {
-        apc_unlock(t);
-        free(a);
-        if (drop) drop(arg);
-        return false;
-    }
-    struct tt_apc *head = *slot;
-    if (head) { head->tail->next = a; head->tail = a; }
-    else __atomic_store_n(slot, a, __ATOMIC_RELEASE);
-    apc_unlock(t);
-    return true;
+    a->fn = fn; a->arg = arg; a->drop = drop;
+    if (apc_append(t, slot, a)) return true;
+    free(a);
+    if (drop) drop(arg);
+    return false;
 }
 static void apc_wake_thread(tt_thread *t)
 {
@@ -2273,12 +2277,44 @@ static void drop_apc_chain(struct tt_apc *a)
         a = next;
     }
 }
+/* takes k (the timer locked, or gone) off the queue it is on */
+static void timer_apc_dequeue(timer_apc *k)
+{
+    tt_thread *t = __atomic_load_n(&k->on, __ATOMIC_ACQUIRE);   /* (pinned: SetWaitableTimer) */
+    if (!t) return;
+    apc_lock(t);
+    if (k->on) {
+        struct tt_apc *head = t->apcs, *prev = NULL;
+        for (struct tt_apc *a = head; a != k; a = a->next) prev = a;
+        if (prev) {
+            prev->next = k->next;
+            if (head->tail == k) head->tail = prev;
+        } else {
+            if (k->next) k->next->tail = k->tail;
+            __atomic_store_n(&t->apcs, k->next, __ATOMIC_RELEASE);
+        }
+        k->on = NULL;
+    }
+    apc_unlock(t);
+}
+/* apc_lock held, the queue taken from the thread: the timers' APCs leave the chain */
+static struct tt_apc *timer_apcs_leave(struct tt_apc *chain)
+{
+    for (struct tt_apc **pp = &chain; struct tt_apc *a = *pp; ) {
+        if (a->fn != timer_apc_run) { pp = &a->next; continue; }
+        *pp = a->next;
+        timer_apc *k = static_cast<timer_apc *>(a);
+        if (k->orphan) free(k);
+        else __atomic_store_n(&k->on, (tt_thread *)NULL, __ATOMIC_RELEASE);   /* (last: the timer may free it now) */
+    }
+    return chain;
+}
 void tt_apc_drain_free(tt_thread *t)
 {
     if (!t) return;
     apc_lock(t);
     __atomic_store_n(&t->apc_closed, 1, __ATOMIC_RELEASE);
-    struct tt_apc *a1 = __atomic_exchange_n(&t->apcs, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL);
+    struct tt_apc *a1 = timer_apcs_leave(__atomic_exchange_n(&t->apcs, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL));
     struct tt_apc *a2 = __atomic_exchange_n(&t->special_apcs, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL);
     apc_unlock(t);
     drop_apc_chain(a1);
@@ -2691,6 +2727,7 @@ static TT_AI HANDLE std_translate(HANDLE h)
     int i = std_index(h);
     return i >= 0 ? ms_std_handle(i) : h;
 }
+HANDLE tt_std_translate(HANDLE h) { return std_translate(h); }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 
 static TT_AI void wait_deadline(DWORD timeout, struct timespec *end)
@@ -2960,12 +2997,30 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
-    tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
+    tt::Ref o = tt::handle(thread);
+    if (o && o->type != TT_OBJ_THREAD) {   /* sleepers counted in the locks of an object, its port and its handle */
+        extern uint32_t tt_iocp_lock_sleepers(tt_object *o);   /* iocp.cpp */
+        return (int)((__atomic_load_n(&o->lock, __ATOMIC_ACQUIRE) >> 1) + tt_iocp_lock_sleepers(o.get()) +
+                     (__atomic_load_n(&g_hstripes[((uintptr_t)thread / 4) & HSTRIPE_MASK].lock, __ATOMIC_ACQUIRE) >> 1));
+    }
     if (!o || !o->u.thread.t) return -1;
     void *p = __atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
     if (!p) return 0;
     if ((uintptr_t)p & 1) return addr_waiter_linked((void *)((uintptr_t)p & ~(uintptr_t)1)) ? 1 : 0;
     return (int)((tt_wait_q *)p)->nlinked;
+}
+/* test hook: sleeps for the held lock *l, which a stop reaches after the thread has gone to sleep for it and before it
+ * counts as blocked */
+static WINAPI BOOL tt_TitaniaTestCountLockSleep(uint32_t *l, LONG *ready)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    tt_nosuspend_enter();
+    __atomic_store_n(ready, 1, __ATOMIC_RELEASE);
+    while (!*(volatile int *)&tt_suspend_pending) __builtin_ia32_pause();
+    tt_count_lock_sleep(l, ms_futex_wait);
+    tt_nosuspend_leave();
+    return TRUE;
 }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
@@ -3980,9 +4035,9 @@ WINAPI TT_NOSP NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev)
  * Named and inherited timers keep their state (tt_timer_state) in a shared page (shobj.cpp): every process
  * holding one has it on its own list (a set or cancel elsewhere reaches it through the relay, tt_timer_sync),
  * the first to see it due fires it under the page lock and the others find it fired, so a timer keeps running
- * after the process that set it ended, as Windows' kernel timers do. The setter's process runs the
- * completion routine for every expiry of its set (fires), whoever fired it. CLOCK_MONOTONIC is one clock for
- * all processes. Unnamed timers stay process-local: no page, no extra cost. */
+ * after the process that set it ended, as Windows' kernel timers do. The setter's process queues the
+ * completion routine (timer_apc) for the expiries of its set (fires), whoever fired it. CLOCK_MONOTONIC is one
+ * clock for all processes. Unnamed timers stay process-local: no page, no extra cost. */
 static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Intrusive O(log N) binary min-heap of armed timers (u.timer.next stores the heap index when u.timer.listed). */
 static tt_object **timer_heap;
@@ -4180,34 +4235,48 @@ static inline void timer_set_apc_thread_locked(tt_object *o, tt_thread *th)
     if (!old && th) __atomic_add_fetch(&g_apc_timer_count, 1, __ATOMIC_SEQ_CST);
     else if (old && !th) __atomic_sub_fetch(&g_apc_timer_count, 1, __ATOMIC_SEQ_CST);
 }
+/* object locked: no completion routine any more, also not one that is due and has not run */
+static void timer_apc_drop_locked(tt_object *o)
+{
+    timer_apc *k = (timer_apc *)o->u.timer.apc;
+    if (!k) return;
+    timer_apc_dequeue(k);
+    free(k);
+    o->u.timer.apc = NULL;
+}
 void tt_timer_destroy(tt_object *o)   /* object_destroy: refs are 0 */
 {
     timer_set_apc_thread_locked(o, NULL);
     pthread_mutex_lock(&timer_lock);
     timer_unlink_locked(o);
     pthread_mutex_unlock(&timer_lock);
+    timer_apc *k = (timer_apc *)o->u.timer.apc;
+    if (!k) return;
+    if (tt_thread *t = __atomic_load_n(&k->on, __ATOMIC_ACQUIRE)) {
+        apc_lock(t);
+        k->orphan = k->on != NULL;
+        bool queued = k->orphan;
+        apc_unlock(t);
+        if (queued) return;   /* a due routine still runs */
+    }
+    free(k);
 }
 
-struct timer_apc { void (WINAPI *fn)(void *, DWORD, DWORD); void *arg; uint64_t ft; };
-static WINAPI void timer_apc_thunk(ULONG_PTR p)
-{
-    timer_apc c = *(timer_apc *)p;
-    free((void *)p);
-    c.fn(c.arg, (DWORD)c.ft, (DWORD)(c.ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
-}
-/* object (and page) locked: an expiry of this process's set (another process may have fired it) owes its
- * completion routine; queue it with timer_apc_queue once the locks are gone */
-static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
+/* object (and page) locked: an expiry of this process's set (another process may have fired it) queues the completion
+ * routine, unless it is queued already. The thread to wake (apc_wake_thread) once the locks are gone, or NULL */
+static tt_thread *timer_apc_fire_locked(tt_object *o)
 {
     tt_timer_state *s = tt_tms(o);
-    if (!o->u.timer.apc || s->gen != o->u.timer.apc_gen || s->fires == o->u.timer.fires_seen) return NULL;
+    timer_apc *k = (timer_apc *)o->u.timer.apc;
+    if (!k || s->gen != o->u.timer.apc_gen || s->fires == o->u.timer.fires_seen) return NULL;
     o->u.timer.fires_seen = s->fires;
-    if (!o->u.timer.apc_thread || __atomic_load_n(&o->u.timer.apc_thread->finished, __ATOMIC_ACQUIRE)) return NULL;
-    timer_apc *apc = (timer_apc *)malloc(sizeof *apc);
-    if (!apc) return NULL;
-    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
-    *th = o->u.timer.apc_thread;
-    return apc;
+    tt_thread *t = o->u.timer.apc_thread;
+    if (!t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->on, __ATOMIC_ACQUIRE)) return NULL;
+    k->call.ft = filetime_now();
+    k->on = t;
+    if (apc_append(t, &t->apcs, k)) return t;
+    k->on = NULL;
+    return NULL;
 }
 /* the wall clock was set (tt_clock_watch): every listed absolute timer's deadline from its FILETIME again. Shared
  * ones: each holder's watcher re-converts (to the same instant), the others are told by the notify */
@@ -4249,14 +4318,14 @@ static void timer_clock_watch(void)
 /* a shared timer changed in another process (the relay, tt_obj_wake) or arrived here (shobj.cpp): follow it */
 void tt_timer_sync(tt_object *o)
 {
-    tt_thread *th = NULL;
     tt_obj_lock(o); tt_shobj_lock(o);
     timer_sched_locked(o);
     bool absolute = tt_tms(o)->armed && tt_tms(o)->due_ft;
-    timer_apc *apc = timer_apc_take_locked(o, &th);
+    if (timer_apc *k = (timer_apc *)o->u.timer.apc; k && tt_tms(o)->gen != o->u.timer.apc_gen) timer_apc_dequeue(k);   /* set or cancelled there */
+    tt_thread *th = timer_apc_fire_locked(o);
     tt_shobj_unlock(o); tt_obj_unlock(o);
     if (absolute) timer_clock_watch();   /* set absolute in another process: this one follows clock sets too */
-    if (apc) tt_queue_apc(th, timer_apc_thunk, (ULONG_PTR)apc, tt_apc_drop_free);
+    if (th) apc_wake_thread(th);
 }
 
 /* object (and page) locked: ExTimerRundown. A timer whose completion routine targets a thread that ended is
@@ -4266,7 +4335,7 @@ static bool timer_ran_down_locked(tt_object *o)
     tt_thread *t = o->u.timer.apc_thread;
     if (!t || !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
     tt_timer_state *s = tt_tms(o);
-    timer_set_apc_thread_locked(o, NULL); o->u.timer.apc = NULL;
+    timer_set_apc_thread_locked(o, NULL); timer_apc_drop_locked(o);
     if (s->gen != o->u.timer.apc_gen || !s->armed) return false;   /* set again since (maybe elsewhere): not its timer */
     s->armed = false;
     s->gen++;
@@ -4298,7 +4367,7 @@ void tt_timer_rundown(tt_thread *t)
             tt_thread *at = o->u.timer.apc_thread;
             if (at && (!t || at == t)) {
                 tt_timer_state *s = tt_tms(o);
-                timer_set_apc_thread_locked(o, NULL); o->u.timer.apc = NULL;
+                timer_set_apc_thread_locked(o, NULL); timer_apc_drop_locked(o);
                 if (s->gen == o->u.timer.apc_gen && s->armed) { s->armed = false; s->gen++; changed = true; }
                 timer_sched_locked(o);
             }
@@ -4345,7 +4414,6 @@ static void *timer_main(void *)
         pthread_mutex_unlock(&timer_lock);
         for (int i = 0; i < n; i++) {
             tt_object *o = fire[i];
-            tt_thread *apc_thread = NULL;
             bool fired = false, expired = false;
             tt_obj_lock(o); tt_shobj_lock(o);
             tt_timer_state *s = tt_tms(o);
@@ -4376,14 +4444,13 @@ static void *timer_main(void *)
                 expired = true;
             }
             timer_sched_locked(o);   /* periodic, or moved by another process */
-            timer_apc *apc = timer_apc_take_locked(o, &apc_thread);
             /* Link the timer APC before waking waiters so WaitForSingleObject(Ex)+SleepEx(0,TRUE) never misses it. */
-            bool apc_queued = apc && queue_apc_link(apc_thread, &apc_thread->apcs, timer_apc_thunk, (ULONG_PTR)apc, tt_apc_drop_free);
+            tt_thread *apc_thread = timer_apc_fire_locked(o);
             if (expired) tt_obj_wake_locked(o);
             tt_shobj_unlock(o);
             if (fired) tt_shobj_notify(o);
             tt_obj_unlock(o);
-            if (apc_queued) apc_wake_thread(apc_thread);
+            if (apc_thread) apc_wake_thread(apc_thread);
             tt_object_release(o);
         }
         if (n > 0) continue;   /* recompute next/seq after firing or re-queuing timers */
@@ -4475,7 +4542,17 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
      * relative ones (bug: 0 counted as absolute, so a "now, then every 16 ms" timer followed clock sets) */
     int64_t due_ft = *due > (int64_t)ft ? *due : 0;
     if (due_ft) timer_clock_watch();
-    tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+    tt_obj_lock(o.get());
+    if (!cb) timer_apc_drop_locked(o.get());
+    else {
+        timer_apc *k = (timer_apc *)o->u.timer.apc;
+        if (k) timer_apc_dequeue(k);
+        else if (!(k = (timer_apc *)calloc(1, sizeof *k))) { tt_obj_unlock(o.get()); tt_set_last_nt_error((NTSTATUS)0xC0000017); return FALSE; }
+        k->fn = timer_apc_run;
+        k->call.fn = (void (WINAPI *)(void *, DWORD, DWORD))cb; k->call.arg = arg;
+        o->u.timer.apc = k;
+    }
+    tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
     __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);   /* setting a timer resets it */
     s->armed = true;
@@ -4485,7 +4562,6 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     s->period = period;
     o->u.timer.period_ns = 0;
     if (o->sh) o->sh->p->tm_period_ns = 0;
-    o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
     timer_set_apc_thread_locked(o.get(), cb ? tt_current() : NULL);
@@ -4514,20 +4590,29 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
     }
     return tt_SetWaitableTimer(h, due, period, cb, arg, FALSE);
 }
-/* disarms it; the signaled state stays as it is */
+/* disarms it and takes back a due routine that has not run; the signaled state stays as it is. The state NtCancelTimer
+ * reports: signaled, but not for a running periodic timer with a routine, whatever it had expired (sweep114
+ * timer.NtSetTimer.periodic5_cancel_after100; without one sweep157 timer.NtCancelTimer.*.periodic.fired) */
+bool tt_timer_cancel(tt_object *o)
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    tt_timer_state *s = tt_tms(o);
+    bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
+    s->armed = false;
+    s->gen++;
+    timer_sched_locked(o);
+    if (timer_apc *k = (timer_apc *)o->u.timer.apc) timer_apc_dequeue(k);
+    tt_shobj_unlock(o);
+    tt_shobj_notify(o);
+    tt_obj_unlock(o);
+    return state;
+}
 static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
-    tt_obj_lock(o.get()); tt_shobj_lock(o.get());
-    tt_timer_state *s = tt_tms(o.get());
-    s->armed = false;
-    s->gen++;
-    timer_sched_locked(o.get());
-    tt_shobj_unlock(o.get());
-    tt_shobj_notify(o.get());
-    tt_obj_unlock(o.get());
+    tt_timer_cancel(o.get());
     return TRUE;
 }
 
@@ -4569,7 +4654,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     s->period = period_ms;
     o->u.timer.period_ns = period_ns;
     if (o->sh) o->sh->p->tm_period_ns = period_ns;
-    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; timer_set_apc_thread_locked(o, NULL);
+    timer_apc_drop_locked(o); timer_set_apc_thread_locked(o, NULL);
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     timer_sched_locked(o);
     if (due_ft && tt_clock_set_seq() != seq) {
@@ -4583,6 +4668,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
 void tt_timer2_cancel(tt_object *o)
 {
     tt_obj_lock(o); tt_shobj_lock(o);
+    if (timer_apc *k = (timer_apc *)o->u.timer.apc) timer_apc_dequeue(k);
     tt_timer_state *s = tt_tms(o);
     s->armed = false;
     s->gen++;
@@ -4595,12 +4681,12 @@ void tt_timer2_cancel(tt_object *o)
 }
 
 /* ---- WaitCompletionPacket (WCP) core (iocp.cpp Nt*WaitCompletionPacket) ---- */
-enum { WCP_IDLE = 0, WCP_WAITING = 1, WCP_FIRING = 2, WCP_QUEUED = 3, WCP_CANCELLING = 4 };
+/* WCP_FIRING_WAITED: firing, and a thread sleeps on the state until it is over (wcp_wait_fired) */
+enum { WCP_IDLE = 0, WCP_WAITING = 1, WCP_FIRING = 2, WCP_QUEUED = 3, WCP_CANCELLING = 4, WCP_FIRING_WAITED = 5 };
 struct tt_wcp {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     int refs = 1;
     uint32_t state = WCP_IDLE;
-    uint32_t firing_waiters = 0;
     tt_object *owner_obj = nullptr;
     bool (*last_close_cb)(tt_object *) = nullptr;
     tt_object *target = nullptr;
@@ -4619,6 +4705,16 @@ static uint64_t g_wcp_tag_seq;
 static void wcp_release(tt_wcp *w)
 {
     if (w && __atomic_sub_fetch(&w->refs, 1, __ATOMIC_ACQ_REL) == 0) delete w;
+}
+/* w->lock held, w firing: the firing ends; whether a thread sleeps for that */
+static bool wcp_fired(tt_wcp *w, uint32_t st) { return __atomic_exchange_n(&w->state, st, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING_WAITED; }
+/* w->lock held, w firing: lets go of the lock and sleeps until this firing is over. The mark is in the state and not in a
+ * count beside it, which a terminated waiter would leave up */
+static void wcp_wait_fired(tt_wcp *w)
+{
+    __atomic_store_n(&w->state, (uint32_t)WCP_FIRING_WAITED, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&w->lock);
+    tt_futex_wait(&w->state, (uint32_t)WCP_FIRING_WAITED, NULL);
 }
 static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e)
 {
@@ -4651,19 +4747,19 @@ static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void)
         uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
         bool in_ring = iocp ? tt_iocp_post_wcp(iocp, key, apc, (DWORD)st, info, tag) : false;
         pthread_mutex_lock(&w->lock);
+        bool waited;
         w->target = nullptr;
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_QUEUED);
             iocp = nullptr;   /* ownership stays in w->iocp */
         } else {
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_IDLE);
         }
         pthread_mutex_unlock(&w->lock);
-        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
-            tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(waited, 0)) tt_futex_wake(&w->state, INT32_MAX);
         if (target) tt_object_release(target);
         if (iocp) tt_object_release(iocp);
         wcp_release(w);   /* drop wait-list / deferred-delivery ref */
@@ -4674,12 +4770,8 @@ static NTSTATUS wcp_cancel_impl(tt_wcp *w, bool remove_signaled, bool closing)
     for (;;) {
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-        if (st == WCP_FIRING) {
-            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&w->lock);
-            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
-                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
-            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
+        if (st == WCP_FIRING || st == WCP_FIRING_WAITED) {
+            wcp_wait_fired(w);
             continue;
         }
         if (st == WCP_IDLE) {
@@ -4797,12 +4889,8 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     for (;;) {
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
-        if (st == WCP_FIRING) {
-            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&w->lock);
-            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
-                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
-            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
+        if (st == WCP_FIRING || st == WCP_FIRING_WAITED) {
+            wcp_wait_fired(w);
             continue;
         }
         if (st == WCP_WAITING || st == WCP_CANCELLING) {
@@ -4868,19 +4956,19 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
         bool in_ring = tt_iocp_post_wcp(iocp_obj, key, apc, (DWORD)status, info, tag);
         tt_object *drop_iocp = nullptr;
+        bool waited;
         pthread_mutex_lock(&w->lock);
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_QUEUED);
         } else {
             drop_iocp = w->iocp;
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
+            waited = wcp_fired(w, WCP_IDLE);
         }
         pthread_mutex_unlock(&w->lock);
-        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
-            tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(waited, 0)) tt_futex_wake(&w->state, INT32_MAX);
         if (drop_iocp) tt_object_release(drop_iocp);
         *already_signaled = true;
         return 0;
@@ -5276,7 +5364,7 @@ TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
     return n > 0 ? (uintptr_t)n : 0;   /* the readers woken */
 }
 
-static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { if (l) l->Ptr = NULL; }
+static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { TT_LEAF(); if (l) l->Ptr = NULL; }
 
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
@@ -5399,12 +5487,14 @@ static WINAPI TT_NOSP void tt_ReleaseSRWLockShared(SRWLOCK *l)
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
+    TT_LEAF();
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {
+    TT_LEAF();
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
     return (!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
@@ -6321,30 +6411,18 @@ static GLOBAL_FLS_DATA_ g_fls_data = {
     { &g_fls_data.fls_list_head, &g_fls_data.fls_list_head },
     0
 };
-static __thread TEB_FLS_DATA_ *fls_fallback;
 static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
 static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
 
 static TT_AI unsigned fls_chunk_size(unsigned c) { return 0x10u << c; }
 static TT_AI unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
 {
-    unsigned c = 0;
-    while (idx >= (0x10u << c)) { idx -= (0x10u << c); c++; }
-    *in_c = idx;
+    unsigned c = (31u ^ (unsigned)__builtin_clz(idx + 0x10u)) - 4u;   /* chunk c starts at index 16 * (2^c - 1) */
+    *in_c = idx + 0x10u - (0x10u << c);
     return c;
 }
-static TT_AI TEB_FLS_DATA_ *fls_cur_get(void)
-{
-    tt_thread *t = tt_current();
-    if (t && t->teb) return *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off);
-    return fls_fallback;
-}
-static inline void fls_cur_set(TEB_FLS_DATA_ *d)
-{
-    tt_thread *t = tt_current();
-    if (t && t->teb) *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
-    fls_fallback = d;
-}
+static TT_AI TEB_FLS_DATA_ *fls_cur_get(void) { return TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off); }
+static inline void fls_cur_set(TEB_FLS_DATA_ *d) { TEB_FIELD(TEB_FLS_DATA_ *, TEB_FlsSlots_off) = d; }
 static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
 {
     TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)tt_heap_alloc(sizeof *d, true);
@@ -6466,16 +6544,18 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     pthread_mutex_unlock(&tls_lock);
     return TRUE;
 }
+/* Windows looks only at the range of the index, not whether it is allocated: 1 to FLS_MAX - 1 can be read and set, also
+ * never allocated or freed again (26100, sweep130 fls.never_allocated, fls.freed); ERROR_INVALID_PARAMETER for the others
+ * and for a read on a thread or fiber without values yet (fls.fresh_fiber) */
+static TT_AI bool fls_in_range(DWORD i) { return i - 1u < FLS_MAX - 1u; }
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
     TEB_FLS_DATA_ *d = fls_cur_get();
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi || !d, 0)) {
+    if (__builtin_expect(!fls_in_range(i) || !d, 0)) {
         ms_bad_param();
         return NULL;
     }
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
     tt_set_last_error(0);
     void **dc = d->fls_data_chunks[c];
     return dc ? dc[in_c + 1] : NULL;
@@ -6483,37 +6563,39 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 /* Win11 24H2 FlsGetValue2: identical to FlsGetValue without modifying LastError. */
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 {
+    TT_LEAF();
     TEB_FLS_DATA_ *d = fls_cur_get();
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi || !d, 0)) return NULL;
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
+    if (__builtin_expect(!fls_in_range(i) || !d, 0)) return NULL;
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
     return dc ? dc[in_c + 1] : NULL;
 }
+/* a bad index, or the first value of this thread or fiber in the index's chunk */
+static WINAPI __attribute__((noinline, cold)) bool ms_fls_set_slow(DWORD i, void *v)
+{
+    if (!fls_in_range(i)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    unsigned in_c, c = fls_chunk_of(i, &in_c);
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (!d) d = ms_fls_block_new();
+    void **dc = d ? d->fls_data_chunks[c] : NULL;
+    if (d && !dc) dc = ms_fls_chunk_new(d, c);
+    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+    return true;
+}
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!i || i > hi, 0)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    unsigned in_c = 0;
-    unsigned c = fls_chunk_of(i, &in_c);
     TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!d, 0)) {
-        d = ms_fls_block_new();
-        if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(fls_in_range(i) && d, 1)) {
+        unsigned in_c, c = fls_chunk_of(i, &in_c);
+        if (void **dc = d->fls_data_chunks[c]; __builtin_expect(dc != NULL, 1)) {
+            __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+            return TRUE;
+        }
     }
-    void **dc = d->fls_data_chunks[c];
-    if (__builtin_expect(!dc, 0)) {
-        dc = ms_fls_chunk_new(d, c);
-        if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    }
-    __atomic_store_n(&dc[in_c + 1], v, __ATOMIC_RELEASE);
+    if (!ms_fls_set_slow(i, v)) return FALSE;
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's TEB::FlsSlots pointer */
 void **tt_fls_swap(void **values)
 {
@@ -6591,7 +6673,6 @@ void tt_fls_thread_init(tt_thread *t)
     g_fls_data.fls_list_head.Blink = &d->fls_list_entry;
     pthread_mutex_unlock(&fls_list_lock);
     *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
-    if (tt_current() == t) fls_fallback = d;
 }
 
 void tt_fls_thread_callbacks(tt_thread *t)
@@ -6616,15 +6697,24 @@ typedef struct SLIST_ENTRY { struct SLIST_ENTRY *Next; } SLIST_ENTRY;
  * updated with cmpxchg16b (-mcx16). x86: 8 bytes { Next, Depth(16), Sequence(16) }, cmpxchg8b. */
 #ifdef __x86_64__
 typedef union { struct { ULONGLONG Alignment, Region; } s; unsigned __int128 v; } __attribute__((aligned(16))) SLIST_HEADER;
-typedef unsigned __int128 slist_raw;
-static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)(uint64_t)(v >> 64); }
-static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v & 0xFFFF); }
-static inline uint64_t raw_seq(slist_raw v) { return (uint64_t)v >> 16; }
+/* two halves and a compare-exchange by hand: with unsigned __int128 GCC compares the 16 bytes again instead of looking at
+ * ZF, and saves up to six registers for the shuffling */
+struct slist_raw { uint64_t lo, hi; };
+static inline SLIST_ENTRY *raw_first(slist_raw v) { return (SLIST_ENTRY *)(uintptr_t)v.hi; }
+static inline uint32_t raw_depth(slist_raw v) { return (uint32_t)(v.lo & 0xFFFF); }
+static inline uint64_t raw_seq(slist_raw v) { return v.lo >> 16; }
 static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
-{ return ((slist_raw)(uintptr_t)f << 64) | (uint64_t)((depth & 0xFFFF) | (seq << 16)); }
+{ return { (uint64_t)((depth & 0xFFFF) | (seq << 16)), (uint64_t)(uintptr_t)f }; }
 /* a torn initial read is caught by the CAS */
 static inline slist_raw raw_load(SLIST_HEADER *h)
-{ SLIST_HEADER r; r.s.Alignment = ((volatile SLIST_HEADER *)h)->s.Alignment; r.s.Region = ((volatile SLIST_HEADER *)h)->s.Region; return r.v; }
+{ return { __atomic_load_n(&h->s.Alignment, __ATOMIC_RELAXED), __atomic_load_n(&h->s.Region, __ATOMIC_RELAXED) }; }
+static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desired)
+{
+    bool ok;
+    __asm__ volatile("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(h->v), "+a"(expected->lo), "+d"(expected->hi)
+                     : "b"(desired.lo), "c"(desired.hi) : "memory");
+    return ok;
+}
 #else
 typedef union { struct { SLIST_ENTRY *Next; WORD Depth, Sequence; } s; uint64_t v; } __attribute__((aligned(8))) SLIST_HEADER;
 typedef uint64_t slist_raw;
@@ -6634,15 +6724,10 @@ static inline uint64_t raw_seq(slist_raw v) { return v >> 48; }
 static inline slist_raw raw_make(SLIST_ENTRY *f, uint32_t depth, uint64_t seq)
 { return (uint64_t)(uintptr_t)f | (uint64_t)(depth & 0xFFFF) << 32 | (seq & 0xFFFF) << 48; }
 static inline slist_raw raw_load(SLIST_HEADER *h) { return __atomic_load_n(&h->v, __ATOMIC_ACQUIRE); }
-#endif
 static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desired)
-{
-    slist_raw old = __sync_val_compare_and_swap(&h->v, *expected, desired);
-    if (old == *expected) return true;
-    *expected = old;
-    return false;
-}
-static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { if (h) h->v = 0; }
+{ return __atomic_compare_exchange_n(&h->v, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+#endif
+static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { TT_LEAF(); if (h) h->v = 0; }
 static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_ENTRY *e)
 {
     if (!h || !e) return NULL;
@@ -6651,15 +6736,31 @@ static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_E
     while (!raw_cas(h, &o, raw_make(e, raw_depth(o) + 1, raw_seq(o) + 1)));
     return raw_first(o);
 }
-static WINAPI SLIST_ENTRY *tt_InterlockedPopEntrySList(SLIST_HEADER *h)
+static WINAPI __attribute__((noinline, noclone)) SLIST_ENTRY *tt_InterlockedPopEntrySList(SLIST_HEADER *h)
 {
     slist_raw o = raw_load(h);
-    SLIST_ENTRY *first;
+    SLIST_ENTRY *first, *next;
+again:
     do {
         first = raw_first(o);
         if (!first) return NULL;
-    } while (!raw_cas(h, &o, raw_make(first->Next, raw_depth(o) - 1, raw_seq(o) + 1)));
+        /* first->Next, with an entry in the fault handlers' table (kernel32_heap.cpp, tt_peek_resume) */
+        __asm__ goto(".globl tt_slist_pop_read\n.hidden tt_slist_pop_read\ntt_slist_pop_read:\n1: mov (%1), %0\n"
+                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                     : "=r"(next) : "r"(first) : "memory" : fault);
+    } while (!raw_cas(h, &o, raw_make(next, raw_depth(o) - 1, raw_seq(o) + 1)));
     return first;
+fault:
+    /* Another thread popped the entry and freed it: again with the new head, as the Windows kernel does
+     * (ExpInterlockedPopEntrySListFault). The same head: the program's own fault, by a read outside the table; the first
+     * one left a PAGE_GUARD as it is (seh.cpp). (No call here: it would cost the path above a frame.) */
+    uint64_t seq = raw_seq(o);
+    o = raw_load(h);
+    if (raw_first(o) == first && raw_seq(o) == seq) {
+        __asm__ volatile(".globl tt_slist_pop_fault\n.hidden tt_slist_pop_fault\ntt_slist_pop_fault: mov (%1), %0" : "=r"(next) : "r"(first) : "memory");
+        o = raw_load(h);
+    }
+    goto again;
 }
 static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
 {
@@ -6667,7 +6768,7 @@ static WINAPI SLIST_ENTRY *tt_InterlockedFlushSList(SLIST_HEADER *h)
     while (!raw_cas(h, &o, raw_make(NULL, 0, raw_seq(o) + 1))) {}
     return raw_first(o);
 }
-static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)raw_depth(raw_load(h)); }
+static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { TT_LEAF(); return (USHORT)raw_depth(raw_load(h)); }
 /* a chain first..last of count entries pushed at once; the previous first entry */
 static WINAPI SLIST_ENTRY *tt_InterlockedPushListSListEx(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
 {
@@ -6684,7 +6785,7 @@ static WINAPI SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_EN
 static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
 { return tt_InterlockedPushListSListEx(h, first, last, count); }
 #endif
-static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
+static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { TT_LEAF(); return raw_first(raw_load(h)); }
 
 /* Direct WINAPI internal bridges for src/rtl_sync.cpp (avoids tt_cached_builtin / SysV XMM spills on hot ntdll paths). */
 extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return tt_InitOnceBeginInitialize((INIT_ONCE *)once, flags, pending, ctx); }
@@ -6704,7 +6805,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),
@@ -6723,7 +6824,7 @@ TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockS
     TT_X(WaitOnAddress), TT_X(WakeByAddressAll), TT_X(WakeByAddressSingle),
     TT_X(InitOnceBeginInitialize), TT_X(InitOnceComplete), TT_X(InitOnceExecuteOnce), TT_X(InitOnceInitialize),
     TT_X(TlsAlloc), TT_X(TlsFree), TT_X(TlsGetValue), TT_X(TlsSetValue),
-    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsGetValue2), TT_X(FlsSetValue), TT_X(FlsSetValue2),
+    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsGetValue2), TT_X(FlsSetValue), { "FlsSetValue2", (void *)tt_FlsSetValue },
     TT_X(InitializeSListHead), TT_X(InterlockedPushEntrySList), TT_X(InterlockedPopEntrySList),
     TT_X(InterlockedFlushSList), TT_X(QueryDepthSList), TT_X(InterlockedPushListSList), TT_X(InterlockedPushListSListEx))
 
@@ -6756,4 +6857,4 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeConditionVariable", (void *)tt_InitializeConditionVariable },
     { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize },
     TT_X(RtlpWaitForCriticalSection), TT_X(RtlpUnWaitCriticalSection),
-    TT_X(RtlProcessFlsData))
+    TT_X(RtlProcessFlsData), { "RtlFlsGetValue2", (void *)tt_FlsGetValue2 })

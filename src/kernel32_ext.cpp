@@ -1820,6 +1820,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             int n = 0; TT_FOR_EACH_MODULE(m) n++;
             s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
             for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
+                if (m->builtin && m->refcount <= 0) continue;   /* freed */
                 MODULEENTRY32W_ &e = s->mods[s->nmods++];
                 e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_self_pid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
                 e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
@@ -2572,7 +2573,7 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
         }
     } else if (!skip_64_only_32) {
         tt::ModListRead rd;   /* not the loader lock: that would wait for a DllMain on another thread */
-        TT_FOR_EACH_MODULE(m) list.push_back((HMODULE)m->base);
+        TT_FOR_EACH_MODULE(m) if (!m->builtin || m->refcount > 0) list.push_back((HMODULE)m->base);
     }
     DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(HMODULE), (DWORD)list.size()) * (DWORD)sizeof(HMODULE);
     if (fill) {

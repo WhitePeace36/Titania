@@ -1741,19 +1741,17 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     } else {
         char *upath = tt_win_to_unix(fcopy.c_str());
         if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
-        /* (a CRT fopen in the original: a file another program keeps to itself is EACCES) */
-        int fd = tt_save_share_check(upath) ? (errno = EACCES, -1) : ::open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666);
+        DWORD err;
+        int fd = tt_save_open(fcopy.c_str(), upath, 0x40000000u /* GENERIC_WRITE */, 2 /* CREATE_ALWAYS */, &err);
         e = fd < 0 ? errno : 0;
         free(upath);
         if (fd >= 0) {
             struct stat st{};
-            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (::fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISCHR(st.st_mode) /* NUL, CON */)) {
                 ::close(fd);
                 snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
                 return nullptr;
             }
-            int fl = ::fcntl(fd, F_GETFL, 0);
-            if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
             fp = fdopen(fd, "wb");
             if (!fp) { e = errno; ::close(fd); }
         }
@@ -2254,18 +2252,17 @@ static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fna
     if (fcopy == "-") return tt_pcap_dump_open(p, fname);
     char *upath = tt_win_to_unix(fcopy.c_str());
     if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
-    int fd = ::open(upath, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+    DWORD err;
+    int fd = tt_save_open(fcopy.c_str(), upath, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 4 /* OPEN_ALWAYS */, &err);
     int e = fd < 0 ? errno : 0;
     free(upath);
     if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISCHR(st.st_mode))) {
         ::close(fd);
         snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
         return nullptr;
     }
-    int fl = ::fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     FILE *fp = fdopen(fd, "r+b");
     if (!fp) { e = errno; ::close(fd); snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     uint32_t expected_magic = (p->tstamp_prec == PCAP_TSTAMP_PRECISION_NANO) ? 0xA1B23C4Du : 0xA1B2C3D4u;

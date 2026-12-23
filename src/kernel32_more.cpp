@@ -691,6 +691,8 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     struct stat rs;   /* regular files only, as CreateFile */
     n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
     n->u.file.append = append;
+    extern void tt_file_note_open_flags(tt_object *o, DWORD flags);   /* file.cpp */
+    tt_file_note_open_flags(n, flags);
     HANDLE nh = tt_handle_alloc_access(n, rights | 0x00800000u);
     if (!nh) { n->u.file.delete_on_close = false; tt_object_release(n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }   /* handle table full (the file stays) */
     extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);

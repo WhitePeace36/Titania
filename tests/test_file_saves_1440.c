@@ -6,6 +6,8 @@
  *       bench       1000 WritePrivateProfileString calls
  *       native DIR  another program of this system holds an flock on DIR\held.ini and DIR\held.xml until DIR\release
  *                   exists; DIR\writeonly.xml may only be written (tests/file_saves.sh)
+ *       names DIR   the current folder has a name Windows would change, few descriptors are free (tests/file_saves.sh)
+ *       console     standard output is a file, the console a terminal (tests/file_saves.sh)
  *       keys, cache, docs child processes */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -20,6 +22,7 @@
 #include <vfw.h>
 #include <d3drm.h>
 #include <msxml.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -743,6 +746,294 @@ static void test_native(const WCHAR *dir)
     CHECK(save_xml(p), "save over a write-only file: %#lx", (unsigned long)g_err);
 }
 
+/* what opens a file by its name to write it anew leaves alone a file that is open without FILE_SHARE_WRITE, and the target of
+ * a directory's link (CREATE_ALWAYS is refused for both; opening a file to append to it goes through the link) */
+static BOOL empties(int c, const WCHAR *q)
+{
+    static HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *);
+    static HRESULT (WINAPI *mf)(int, int, int, LPCWSTR, IUnknown **);
+    static void *(__cdecl *dump[2])(void *, const char *), *(__cdecl *dead)(int, int), (__cdecl *dclose)(void *), (__cdecl *pclose)(void *);
+    if (!aopen) {
+        aopen = proc("avifil32", "AVIFileOpenW"); mf = proc("mfplat", "MFCreateFile");
+        dump[0] = proc("wpcap", "pcap_dump_open"); dump[1] = proc("wpcap", "pcap_dump_open_append");
+        dead = proc("wpcap", "pcap_open_dead"); dclose = proc("wpcap", "pcap_dump_close"); pclose = proc("wpcap", "pcap_close");
+    }
+    if (c == 0) { IAVIFile *f = NULL; BOOL ok = hres(aopen(&f, q, OF_CREATE | OF_WRITE, NULL)); if (f) AVIFileRelease(f); return ok; }
+    if (c > 5) {   /* the same object's IPersistFile: OF_CREATE without OF_WRITE, Save */
+        IAVIFile *f = NULL; IPersistFile *pf = NULL; WCHAR s[MAX_PATH]; BOOL ok = FALSE;
+        swprintf(s, MAX_PATH, L"%ls\\src.avi", g_dir);
+        if (!avi_make(s, 3, &f) && !f->lpVtbl->QueryInterface(f, &IID_IPersistFile, (void **)&pf)) {
+            ok = hres(c == 6 ? IPersistFile_Load(pf, q, OF_CREATE) : IPersistFile_Save(pf, q, FALSE));
+            IPersistFile_Release(pf);
+        }
+        if (f) AVIFileRelease(f);
+        DeleteFileW(s);
+        return ok;
+    }
+    if (c < 4) {   /* MF_OPENMODE_RESET_IF_EXIST, MF_OPENMODE_DELETE_IF_EXIST for writing; the latter for reading and writing */
+        IUnknown *b = NULL; BOOL ok = hres(mf(c == 3 ? 3 : 2, c == 1 ? 2 : 4, 0, q, &b));
+        if (b) IUnknown_Release(b);
+        return ok;
+    }
+    char a[MAX_PATH]; void *p = dead(1, 65535), *d;
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL);
+    if ((d = dump[c - 4](p, a))) dclose(d);
+    pclose(p);
+    return d != NULL;
+}
+static void test_emptied(void)
+{
+    static const char *const names[] = { "AVIFileOpen OF_CREATE", "MFCreateFile reset", "MFCreateFile delete", "MFCreateFile delete, read and write", "pcap_dump_open", "pcap_dump_open_append", "AVI Load OF_CREATE", "AVI Save" };
+    static const DWORD cap[] = { 0xA1B2C3D4, 0x00040002, 0, 0, 65535, 1 };   /* what may be appended to */
+    WCHAR q[MAX_PATH], l[MAX_PATH], dot[MAX_PATH]; IAVIFile *f = NULL;
+    AVIFileInit();
+    swprintf(q, MAX_PATH, L"%ls\\held.avi", g_dir); swprintf(l, MAX_PATH, L"%ls\\link.avi", g_dir);
+    for (int c = 0; c < 8; c++) {
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(q, old, len), "%s: old file", names[c]);
+        HANDLE h = CreateFileW(q, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL ok = empties(c, q);
+        CHECK(!ok && holds(q, old, len), "%s over a file open without FILE_SHARE_WRITE: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
+        CloseHandle(h);
+        CHECK(put(q, old, len) && CreateSymbolicLinkW(l, L"held.avi", 3), "%s: link", names[c]);
+        ok = empties(c, l);
+        CHECK(ok == (c == 5) && holds(q, old, len), "%s over a directory's link to a file: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
+        CHECK(GetFileAttributesW(l) != INVALID_FILE_ATTRIBUTES, "%s: the link is gone", names[c]);
+        RemoveDirectoryW(l); DeleteFileW(l);
+        /* a name that ends in a dot is another file than the one without */
+        swprintf(dot, MAX_PATH, L"\\\\?\\%ls.", q);
+        CHECK(put(q, old, len) && put(dot, old, len), "%s: held.avi and held.avi.", names[c]);
+        ok = empties(c, dot);
+        CHECK(ok && (c == 5 || !holds(dot, old, len)) && holds(q, old, len), "%s of held.avi.: %d, content of held.avi %s", names[c], ok, holds(q, old, len) ? "kept" : "gone");
+        CHECK(DeleteFileW(dot), "%s: held.avi. is gone", names[c]);
+        CHECK(empties(c, q) && (c == 5 || !holds(q, old, len)), "%s over a file nobody holds", names[c]);
+        DeleteFileW(q);
+    }
+    /* opened for writing, not to be written anew: through the link as before */
+    HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *) = proc("avifil32", "AVIFileOpenW");
+    CHECK(!avi_make(q, 3, NULL) && CreateSymbolicLinkW(l, L"held.avi", 3), "AVI file and link");
+    HRESULT hr = aopen(&f, l, OF_READWRITE, NULL);
+    CHECK(hr == S_OK && f, "AVIFileOpen OF_READWRITE through a directory's link: %#lx", (unsigned long)hr);
+    if (f) AVIFileRelease(f);
+    RemoveDirectoryW(l); DeleteFileW(q);
+    CHECK(empties(0, L"NUL") && empties(4, L"NUL") && empties(5, L"NUL"), "AVIFileOpen OF_CREATE %d, pcap_dump_open %d, pcap_dump_open_append %d of NUL", empties(0, L"NUL"), empties(4, L"NUL"), empties(5, L"NUL"));
+    if (sizeof(void *) == 4) for (int c = 0; c < 8; c++) {   /* two folders for a 32-bit process, two files */
+        static const WCHAR nat[] = L"C:\\windows\\sysnative\\fs1440.avi", wow[] = L"C:\\windows\\syswow64\\fs1440.avi";
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(nat, old, len) && put(wow, old, len), "%s: files", names[c]);
+        BOOL ok = empties(c, nat);
+        CHECK(ok && (c == 5 || !holds(nat, old, len)) && holds(wow, old, len), "%s in sysnative: %d, the file in SysWOW64 %s", names[c], ok, holds(wow, old, len) ? "kept" : "gone");
+        DeleteFileW(nat); DeleteFileW(wow);
+    }
+}
+/* no stream, then no descriptor of the C runtime is left: a file is not emptied by an open that fails */
+static void test_crt_full(void)
+{
+    static const char *const dll[] = { "msvcrt", "ucrtbase" };
+    static void *f[9000]; static int d[9000];
+    WCHAR q[MAX_PATH]; char a[MAX_PATH];
+    swprintf(q, MAX_PATH, L"%ls\\crt.txt", g_dir);
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL);
+    for (int c = 0; c < 2; c++) {
+        void *(__cdecl *open_f)(const char *, const char *) = proc(dll[c], "fopen");
+        int (__cdecl *close_f)(void *) = proc(dll[c], "fclose"), (__cdecl *open_d)(const char *, int, ...) = proc(dll[c], "_open"), (__cdecl *close_d)(int) = proc(dll[c], "_close");
+        int n = 0;
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        while (n < 9000 && (f[n] = open_f("NUL", "r"))) n++;
+        void *w = open_f(a, "w");
+        CHECK(n < 9000 && !w && holds(q, OLD, sizeof OLD - 1), "%s: %d streams, then fopen w: %s, old content %s", dll[c], n, w ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+        if (w) close_f(w);
+        if (n) close_f(f[--n]);
+        w = open_f(a, "w");
+        CHECK(w && holds(q, "", 0), "%s: fopen w with one stream free", dll[c]);
+        if (w) close_f(w);
+        while (n) close_f(f[--n]);
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        while (n < 9000 && (d[n] = open_d("NUL", 0)) >= 0) n++;
+        w = open_f(a, "w");
+        int e = open_d(a, 0x201 /* _O_WRONLY | _O_TRUNC */);
+        CHECK(n < 9000 && !w && e < 0 && holds(q, OLD, sizeof OLD - 1), "%s: %d descriptors, then fopen w, _open _O_TRUNC: %s, old content %s", dll[c], n, w || e >= 0 ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+        if (w) close_f(w);
+        if (e >= 0) close_d(e);
+        if (n) close_d(d[--n]);
+        e = open_d(a, 0x201);
+        CHECK(e >= 0 && holds(q, "", 0), "%s: _open _O_TRUNC with one descriptor free", dll[c]);
+        if (e >= 0) close_d(e);
+        while (n) close_d(d[--n]);
+    }
+    DeleteFileW(q);
+}
+/* a program's hook on NtCreateFile (a mod, a copy protection) that uses the C runtime while its fopen is on the way */
+typedef LONG (WINAPI *create_t)(HANDLE *, ACCESS_MASK, void *, void *, void *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+static BYTE *g_nt, g_head[5], g_jump[5];
+static void (*g_nested)(void);
+static LONG WINAPI hook_create(HANDLE *h, ACCESS_MASK a, void *oa, void *io, void *size, ULONG attr, ULONG share, ULONG disp, ULONG opt, void *ea, ULONG n)
+{
+    void (*nested)(void) = g_nested;
+    memcpy(g_nt, g_head, 5);
+    g_nested = NULL;
+    if (nested) nested();
+    LONG st = ((create_t)g_nt)(h, a, oa, io, size, attr, share, disp, opt, ea, n);
+    memcpy(g_nt, g_jump, 5);
+    return st;
+}
+static BOOL hook(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll");
+    BYTE *page = NULL; const void *to = (void *)hook_create; DWORD old;
+    g_nt = proc("ntdll", "NtCreateFile");
+    ULONG_PTR at = ((ULONG_PTR)nt + ((IMAGE_NT_HEADERS *)((BYTE *)nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew))->OptionalHeader.SizeOfImage + 0xFFFF) & ~(ULONG_PTR)0xFFFF;
+    for (int i = 0; i < 4096 && !page; i++) page = VirtualAlloc(sizeof(void *) == 4 ? NULL : (void *)(at + i * (ULONG_PTR)0x10000), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);   /* in reach of a jump */
+    if (!page || !VirtualProtect(g_nt, 5, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    if (sizeof(void *) == 8) { memcpy(page, "\xFF\x25\0\0\0\0", 6); memcpy(page + 6, &to, 8); }
+    else { INT32 rel = (INT32)((ULONG_PTR)to - (ULONG_PTR)page - 5); page[0] = 0xE9; memcpy(page + 1, &rel, 4); }
+    memcpy(g_head, g_nt, 5);
+    INT32 rel = (INT32)((ULONG_PTR)page - (ULONG_PTR)g_nt - 5);
+    g_jump[0] = 0xE9; memcpy(g_jump + 1, &rel, 4);
+    memcpy(g_nt, g_jump, 5);
+    return TRUE;
+}
+static void *(__cdecl *n_fopen)(const char *, const char *);
+static int (__cdecl *n_open)(const char *, int, ...), (__cdecl *n_all)(void);
+static char g_log[MAX_PATH]; static void *n_file; static int n_fd;
+static void nested_fopen(void) { n_file = n_fopen(g_log, "w"); }
+static void nested_open(void) { n_fd = n_open(g_log, 0x8301 /* _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY */, 0600); }
+static void nested_all(void) { n_all(); nested_fopen(); }
+static jmp_buf g_out;
+static void __cdecl jump_out(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; longjmp(g_out, 1); }
+static void test_crt_nested(void)
+{
+    static const char *const dll[] = { "msvcrt", "ucrtbase" };
+    WCHAR q[MAX_PATH], l[MAX_PATH]; char a[MAX_PATH];
+    swprintf(q, MAX_PATH, L"%ls\\save.dat", g_dir); swprintf(l, MAX_PATH, L"%ls\\mod.log", g_dir);
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL); WideCharToMultiByte(CP_ACP, 0, l, -1, g_log, MAX_PATH, NULL, NULL);
+    if (!hook()) { CHECK(0, "no hook"); return; }
+    void *(__cdecl *set_ip)(void *) = proc("ucrtbase", "_set_invalid_parameter_handler");
+    for (int c = 0; c < 2; c++) {
+        int (__cdecl *close_f)(void *) = proc(dll[c], "fclose"), (__cdecl *puts_f)(const char *, void *) = proc(dll[c], "fputs");
+        int (__cdecl *close_d)(int) = proc(dll[c], "_close"), (__cdecl *write_d)(int, const void *, unsigned) = proc(dll[c], "_write");
+        void *(__cdecl *open_s)(const char *, const char *, int) = proc(dll[c], "_fsopen");
+        n_fopen = proc(dll[c], "fopen"); n_open = proc(dll[c], "_open"); n_all = proc(dll[c], "_fcloseall");
+        for (int all = 0; all < 2; all++) {   /* the hook opens its log; closes all streams first */
+            n_file = NULL;
+            g_nested = all ? nested_all : nested_fopen;
+            void *f = n_fopen(a, "w");
+            CHECK(f && n_file && f != n_file && !g_nested, "%s: fopen %p, in the hook %p%s", dll[c], f, n_file, all ? " after _fcloseall" : "");
+            if (n_file) puts_f("log", n_file);
+            if (f) { puts_f("save", f); close_f(f); }
+            if (n_file && n_file != f) close_f(n_file);
+            CHECK(holds(q, "save", 4) && holds(l, "log", 3), "%s: the file of fopen %s, the one of the hook %s%s", dll[c], holds(q, "save", 4) ? "right" : "wrong", holds(l, "log", 3) ? "right" : "wrong", all ? " after _fcloseall" : "");
+        }
+        n_fd = -1;
+        g_nested = nested_open;
+        int d = n_open(a, 0x8301, 0600);
+        CHECK(d >= 0 && n_fd >= 0 && d != n_fd, "%s: _open %d, in the hook %d", dll[c], d, n_fd);
+        if (n_fd >= 0) write_d(n_fd, "log", 3);
+        if (d >= 0) { write_d(d, "SAVE", 4); close_d(d); }
+        if (n_fd >= 0 && n_fd != d) close_d(n_fd);
+        CHECK(holds(q, "SAVE", 4) && holds(l, "log", 3), "%s: the file of _open %s, the one of the hook %s", dll[c], holds(q, "SAVE", 4) ? "right" : "wrong", holds(l, "log", 3) ? "right" : "wrong");
+        /* an open that a longjmp out of the invalid-parameter handler leaves gives its stream back */
+        void *old = set_ip((void *)jump_out);
+        static volatile int n;
+        for (n = 0; n < 600; n++) if (!setjmp(g_out)) open_s(a, "w", 0x99);
+        set_ip(old);
+        void *f = n_fopen(a, "r");
+        CHECK(f, "%s: no stream is left after 600 calls of _fsopen left by longjmp", dll[c]);
+        if (f) close_f(f);
+    }
+    memcpy(g_nt, g_head, 5);
+    DeleteFileW(q); DeleteFileW(l);
+}
+/* standard output is a file, the console a terminal (tests/file_saves.sh): a capture written to the console does not close it */
+static void test_console(void)
+{
+    static const char *const con[] = { "CON", "CONOUT$" };
+    void *(__cdecl *dead)(int, int) = proc("wpcap", "pcap_open_dead"), *p = dead(1, 65535);
+    void *(__cdecl *dump)(void *, const char *) = proc("wpcap", "pcap_dump_open"), (__cdecl *dclose)(void *) = proc("wpcap", "pcap_dump_close");
+    WCHAR q[MAX_PATH]; DWORD n;
+    swprintf(q, MAX_PATH, L"%ls\\next.txt", g_dir);
+    for (int i = 0; i < 2; i++) {
+        void *d = dump(p, con[i]);
+        CHECK(d, "pcap_dump_open(%s)", con[i]);
+        if (d) dclose(d);
+        HANDLE h = CreateFileW(q, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "output\n", 7, &n, NULL) && n == 7, "standard output is closed after %s", con[i]);
+        CHECK(GetFileSize(h, NULL) == 0, "the output after %s went into the file opened next: %lu bytes", con[i], GetFileSize(h, NULL));
+        CloseHandle(h);
+    }
+    DeleteFileW(q);
+}
+/* no handle is left: a file is not emptied by an open that fails */
+static void test_full_table(void)
+{
+    static HANDLE h[70000]; WCHAR q[MAX_PATH]; int n = 0;
+    swprintf(q, MAX_PATH, L"%ls\\full.txt", g_dir);
+    CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+    while (n < 70000 && (h[n] = CreateEventW(NULL, TRUE, FALSE, NULL))) n++;
+    HANDLE a = CreateFileW(q, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL), b = CreateFileW(q, GENERIC_WRITE, 7, NULL, TRUNCATE_EXISTING, 0, NULL);
+    BOOL refused = a == INVALID_HANDLE_VALUE && b == INVALID_HANDLE_VALUE;
+    CloseHandle(a); CloseHandle(b);
+    int all = n;
+    while (n) CloseHandle(h[--n]);
+    CHECK(all == 70000 ? !refused : refused && holds(q, OLD, sizeof OLD - 1), "%d events, then CREATE_ALWAYS, TRUNCATE_EXISTING: %s, old content %s", all, refused ? "refused" : "done", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+    DeleteFileW(q);
+}
+/* the current folder is one Windows would name otherwise ("R.E.M." with the neighbour "R.E.M", "Who is it?"), at most 400 descriptors, and
+ * dir\closed has no rights (tests/file_saves.sh) */
+static void test_names(const WCHAR *dir)
+{
+    static const DWORD cap[] = { 0xA1B2C3D4, 0x00040002, 0, 0, 65535, 1 };
+    WCHAR next[MAX_PATH], q[MAX_PATH]; static HANDLE h[1000]; int n;
+    AVIFileInit();
+    swprintf(next, MAX_PATH, L"%ls\\R.E.M\\rel.avi", dir);
+    for (int c = 0; c < 8; c++) {
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(L"rel.avi", old, len) && put(next, old, len), "opener %d: files", c);
+        BOOL ok = empties(c, L"rel.avi");
+        CHECK(ok && (c == 5 || !holds(L"rel.avi", old, len)) && holds(next, old, len), "opener %d, relative name: %d, own file %s, neighbour's %s", c, ok,
+              holds(L"rel.avi", old, len) ? "as it was" : "new", holds(next, old, len) ? "kept" : "gone");
+        DeleteFileW(L"rel.avi");
+    }
+    /* one descriptor is free; everything is loaded by now */
+    swprintf(q, MAX_PATH, L"%ls\\one.avi", g_dir); swprintf(next, MAX_PATH, L"%ls\\many", g_dir);
+    CHECK(put(next, "", 0), "file");
+    for (int c = 0; c < 5; c++) {
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        for (n = 0; n < 1000 && (h[n] = CreateFileW(next, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE; n++) {}
+        int all = n;
+        CloseHandle(h[--n]);
+        BOOL ok = empties(c, q);
+        while (n) CloseHandle(h[--n]);
+        CHECK(all < 1000 && ok != holds(q, OLD, sizeof OLD - 1) && ok, "opener %d with one free descriptor (%d files open): %s, old content %s", c, all, ok ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+    }
+    DeleteFileW(q); DeleteFileW(next);
+    /* the target of a directory's link is in a folder without rights */
+    swprintf(q, MAX_PATH, L"%ls\\closed\\sub", dir); swprintf(next, MAX_PATH, L"%ls\\shut", g_dir);
+    CHECK(CreateSymbolicLinkW(next, q, 3), "link");
+    for (int i = 0; i < 4; i++) {
+        HANDLE f = CreateFileW(next, GENERIC_WRITE, 7, NULL, i & 1 ? TRUNCATE_EXISTING : OPEN_EXISTING, i & 2 ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+        CHECK(f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "%s, flags %d, of a link into a folder without rights", i & 1 ? "TRUNCATE_EXISTING" : "OPEN_EXISTING", i >> 1);
+    }
+    RemoveDirectoryW(next);
+    /* a missing folder, a folder: MFCreateFile answers the same whether the file is to be emptied, replaced or only opened */
+    HRESULT (WINAPI *mf)(int, int, int, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
+    for (int i = 0; i < 2; i++) {
+        IUnknown *b = NULL; HRESULT r[3];
+        swprintf(q, MAX_PATH, i ? L"%ls" : L"%ls\\none\\x.avi", g_dir);
+        for (int m = 0; m < 3; m++) r[m] = mf(2, m * 2, 0, q, &b);
+        CHECK(FAILED(r[0]) && r[1] == r[0] && r[2] == r[0], "MFCreateFile of a %s: %#lx, reset %#lx, delete %#lx", i ? "folder" : "name in a missing folder", (unsigned long)r[0], (unsigned long)r[1], (unsigned long)r[2]);
+    }
+    void *(__cdecl *dead)(int, int) = proc("wpcap", "pcap_open_dead"), *p = dead(1, 65535);
+    const char *(__cdecl *err)(void *) = proc("wpcap", "pcap_geterr");
+    for (int i = 0; i < 2; i++) {
+        void *(__cdecl *dump)(void *, const char *) = proc("wpcap", i ? "pcap_dump_open_append" : "pcap_dump_open");
+        CHECK(!dump(p, "C:\\none\\x.cap") && strstr(err(p), "No such file or directory"), "pcap_geterr: '%s'", err(p));
+        CHECK(!dump(p, "C:\\") && strstr(err(p), "Is a directory"), "pcap_geterr of C:\\: '%s'", err(p));
+        CHECK(!dump(p, "C:\\windows\\") && strstr(err(p), "Is a directory"), "pcap_geterr of a folder: '%s'", err(p));
+    }
+    ((void (__cdecl *)(void *))proc("wpcap", "pcap_close"))(p);
+}
+
 /* ---- AVI files and installer databases ---- */
 static void test_avi_msi(void)
 {
@@ -1007,6 +1298,8 @@ int main(void)
     if (argc > 1 && !wcscmp(argv[1], L"bench")) bench();
     else if (argc > 2 && !wcscmp(argv[1], L"full")) { wcscpy(g_full, argv[2]); test_full(); test_full_wm(); }
     else if (argc > 2 && !wcscmp(argv[1], L"native")) test_native(argv[2]);
+    else if (argc > 2 && !wcscmp(argv[1], L"names")) test_names(argv[2]);
+    else if (argc > 1 && !wcscmp(argv[1], L"console")) test_console();
     else {
         test_font();
         test_held();
@@ -1015,6 +1308,10 @@ int main(void)
         test_ini();
         test_docs();
         test_avi_msi();
+        test_emptied();
+        test_full_table();
+        test_crt_full();
+        test_crt_nested();
         test_cache();
     }
     RemoveDirectoryW(g_dir);

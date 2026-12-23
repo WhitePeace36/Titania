@@ -481,7 +481,7 @@ void add_remote_modules(sym_process *p, const std::vector<remote_mod_dbg> &rmods
 void refresh_modules(sym_process *p)
 {
     tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the loader lock would wait for a DllMain */
-    TT_FOR_EACH_MODULE(m) if (m->base) add_module(p, m);
+    TT_FOR_EACH_MODULE(m) if (m->base && !(m->builtin && m->refcount <= 0)) add_module(p, m);
 }
 void load_pdb(sym_process *p, module_info &mi);
 /* a matching PDB's symbols replace the export table (Windows: SymPdb); virtual modules have only added symbols */
@@ -5502,7 +5502,7 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
         if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the callbacks run outside it */
         TT_FOR_EACH_MODULE(m) {
-            if (!m->base) continue;
+            if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
             char *p = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
             list.push_back({ p ? p : m->name, { (DWORD64)m->base, (ULONG)m->size } });
             free(p);
@@ -5986,7 +5986,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         }
         tt::ModListRead rd;   /* FreeLibrary frees no module while it is held */
         TT_FOR_EACH_MODULE(m) {
-            if (!m->base) continue;
+            if (!m->base || (m->builtin && m->refcount <= 0)) continue;   /* (freed) */
             module_dump r = {};
             r.base = (ULONG64)m->base; r.size = (ULONG32)m->size;
             const IMAGE_NT_HEADERS *nt = nt_of(m->base);
