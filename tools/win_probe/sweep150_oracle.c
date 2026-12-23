@@ -80,13 +80,13 @@ static void start(void)
     static int up;
     WSADATA wd;
     struct sockaddr_in a;
-    int al = sizeof a, small = 8192;
+    int al = sizeof a, rbuf = 8192;
     SOCKET l;
     if (up++) return;
     WSAStartup(MAKEWORD(2, 2), &wd);
     InitializeCriticalSection(&g_lk);
     memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(l, SOL_SOCKET, SO_RCVBUF, (char *)&small, sizeof small);
+    l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(l, SOL_SOCKET, SO_RCVBUF, (char *)&rbuf, sizeof rbuf);
     bind(l, (struct sockaddr *)&a, sizeof a); listen(l, 10); getsockname(l, (struct sockaddr *)&a, &al); g_lport = ntohs(a.sin_port);
     CloseHandle(CreateThread(NULL, 0, ldsrv, (void *)(ULONG_PTR)l, 0, NULL));
 }

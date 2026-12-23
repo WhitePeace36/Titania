@@ -37,19 +37,24 @@ static PCCERT_CONTEXT cert(const WCHAR *name)
     return CertCreateSelfSignCertificate(g_cp, &sub, 0, &kpi, NULL, NULL, NULL, NULL);
 }
 static void cert_done(void) { HCRYPTPROV p; WCHAR c[60]; _snwprintf(c, 60, L"q1440c_%lu", GetCurrentProcessId()); if (g_cp) CryptReleaseContext(g_cp, 0); CryptAcquireContextW(&p, c, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET); }
-/* how: 0 inherit again, 1 nobody may read, 2 nobody may write */
+/* how: 0 as before, 1 nobody may read, 2 nobody may write. Without inheritance to the keys below: SetNamedSecurityInfoW left them unreadable for ever */
 static DWORD acl(const WCHAR *key, int how)
 {
-    WCHAR p[500];
+    static struct { WCHAR k[400]; BYTE sd[1024]; } old[8];
     PSECURITY_DESCRIPTOR sd = NULL;
-    PACL d = NULL;
-    BOOL a, b;
-    DWORD e;
-    _snwprintf(p, 500, L"CURRENT_USER\\%ls", key);
-    ConvertStringSecurityDescriptorToSecurityDescriptorW(how == 0 ? L"D:" : how == 1 ? L"D:P(D;;KR;;;WD)(A;;RCWDSD;;;WD)" : L"D:P(D;;KW;;;WD)(A;;KRWDSD;;;WD)", 1, &sd, NULL);
-    GetSecurityDescriptorDacl(sd, &a, &d, &b);
-    e = SetNamedSecurityInfoW(p, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | (how ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION), NULL, NULL, d, NULL);
-    LocalFree(sd);
+    HKEY k;
+    DWORD e, n;
+    int i;
+    e = (DWORD)RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, READ_CONTROL | WRITE_DAC, &k);
+    if (e) return e;
+    for (i = 0; i < 7 && old[i].k[0] && wcscmp(old[i].k, key); i++) ;
+    if (how) {
+        if (!old[i].k[0]) { n = sizeof old[i].sd; e = (DWORD)RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, old[i].sd, &n); if (!e) wcscpy(old[i].k, key); }
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(how == 1 ? L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)" : L"D:P(D;;0x26;;;WD)(A;;KA;;;WD)", 1, &sd, NULL);
+        if (!e) e = (DWORD)RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, sd);
+        LocalFree(sd);
+    } else if (old[i].k[0]) { e = (DWORD)RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, old[i].sd); old[i].k[0] = L'?'; old[i].k[1] = 0; }
+    RegCloseKey(k);
     return e;
 }
 static DWORD readable(const WCHAR *key) { HKEY k; DWORD e = (DWORD)RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &k); if (!e) RegCloseKey(k); return e; }

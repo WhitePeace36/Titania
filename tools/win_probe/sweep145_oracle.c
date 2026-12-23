@@ -16,6 +16,7 @@
 #include <tlhelp32.h>
 #include <objbase.h>
 #include <urlmon.h>
+#include <sddl.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -328,12 +329,12 @@ static int fsop(int n, const char *dir8)
     HANDLE h;
     MultiByteToWideChar(CP_ACP, 0, dir8, -1, d, MAX_PATH);
     if (n == 0 || n == 3) {
-        _snwprintf(a, MAX_PATH, L"%ls\\w\\new", d); CreateDirectoryW(a, NULL);
+        _snwprintf(a, MAX_PATH, L"%ls\\watched\\new", d); CreateDirectoryW(a, NULL);
         if (n == 3) Sleep(400);
         _snwprintf(b, MAX_PATH, L"%ls\\one.txt", a); h = CreateFileW(b, GENERIC_WRITE, 7, NULL, CREATE_NEW, 0, NULL); CloseHandle(h);
         _snwprintf(c, MAX_PATH, L"%ls\\two.txt", a); MoveFileW(b, c);
     } else if (n == 1 || n == 2) {      /* a folder with contents from outside into a folder just made; 2: straight into the watched one */
-        _snwprintf(a, MAX_PATH, L"%ls\\w\\new", d); if (n == 1) CreateDirectoryW(a, NULL);
+        _snwprintf(a, MAX_PATH, L"%ls\\watched\\new", d); if (n == 1) CreateDirectoryW(a, NULL);
         _snwprintf(b, MAX_PATH, L"%ls\\outside", d);
         _snwprintf(c, MAX_PATH, n == 1 ? L"%ls\\moved" : L"%ls_moved", a);
         MoveFileW(b, c);
@@ -354,7 +355,7 @@ static void grp_watch(int arg)
         int len = 0, req = 0;
         DWORD got, t0;
         if (!CASE("%s.%s", n[k], big ? "all_filters" : "names")) continue;
-        path_in(w, L"w"); CreateDirectoryW(w, NULL);
+        path_in(w, L"watched"); CreateDirectoryW(w, NULL);
         path_in(o, L"outside"); CreateDirectoryW(o, NULL);
         _snwprintf(f, MAX_PATH, L"%ls\\in.txt", o); CloseHandle(CreateFileW(f, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL));
         _snwprintf(f, MAX_PATH, L"%ls\\sub", o); CreateDirectoryW(f, NULL);
@@ -495,10 +496,30 @@ static void grp_lists(int arg)
             m->lpVtbl->MapUrlToZone(m, L"http://zone1440.example/", &z[2], 0);
             m->lpVtbl->Release(m); m = NULL; CoInternetCreateSecurityManager(NULL, &m, 0);
             if (m) { m->lpVtbl->MapUrlToZone(m, L"http://zone1440.example/", &z[3], 0); m->lpVtbl->Release(m); }
+            { DWORD np = 99; p = run(L"zone"); WaitForSingleObject(p, 5000); GetExitCodeProcess(p, &np); CloseHandle(p);
             _snwprintf(c, 600, L"!reg.exe delete \"%ls\" /f", key); p = run(c); WaitForSingleObject(p, 5000); CloseHandle(p);
             g_ret = 0; g_err = SEED;
-            ROW("before=%lu at_once=%lu after_1.2_s=%lu with_a_new_manager=%lu", z[0], z[1], z[2], z[3]);
+            ROW("before=%lu at_once=%lu after_1.2_s=%lu with_a_new_manager=%lu in_a_new_process=%lu", z[0], z[1], z[2], z[3], np); }
         }
+    }
+    if (CASE("reg_export.over_a_key_that_nobody_may_read")) {
+        static const WCHAR base[] = L"Software\\q1440export";
+        WCHAR c[600], f[MAX_PATH];
+        static BYTE b[20000];
+        PSECURITY_DESCRIPTOR sd = NULL;
+        HKEY k, k2;
+        HANDLE p, h;
+        DWORD n = 0, x = 99, i;
+        for (i = 0; i < 3; i++) { _snwprintf(c, 600, L"%ls\\k%lu\\in", base, i); RegCreateKeyExW(HKEY_CURRENT_USER, c, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL); RegCloseKey(k); }
+        _snwprintf(c, 600, L"%ls\\k1", base); RegOpenKeyExW(HKEY_CURRENT_USER, c, 0, READ_CONTROL | WRITE_DAC, &k2);
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)", 1, &sd, NULL); RegSetKeySecurity(k2, DACL_SECURITY_INFORMATION, sd); LocalFree(sd);
+        path_in(f, L"exp.reg"); DeleteFileW(f);
+        _snwprintf(c, 600, L"!reg.exe export \"HKCU\\%ls\" \"%ls\" /y", base, f); p = run(c); WaitForSingleObject(p, 8000); GetExitCodeProcess(p, &x); CloseHandle(p);
+        h = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); if (h != INVALID_HANDLE_VALUE) { ReadFile(h, b, sizeof b - 2, &n, NULL); CloseHandle(h); }
+        CALL(x); g_err = SEED;
+        { WCHAR *t = (WCHAR *)b; ROW("(exit code) file=%s k0=%d k0\\in=%d k1=%d k1\\in=%d k2=%d", n ? "there" : "none", wcsstr(t, L"export\\k0]") != NULL, wcsstr(t, L"\\k0\\in]") != NULL, wcsstr(t, L"export\\k1]") != NULL, wcsstr(t, L"\\k1\\in]") != NULL, wcsstr(t, L"export\\k2]") != NULL); }
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;KA;;;WD)", 1, &sd, NULL); RegSetKeySecurity(k2, DACL_SECURITY_INFORMATION, sd); LocalFree(sd); RegCloseKey(k2);
+        RegDeleteTreeW(HKEY_CURRENT_USER, base); DeleteFileW(f);
     }
     if (CASE("Win32_OperatingSystem.LastBootUpTime")) {
         WCHAR c[700], o[MAX_PATH];
@@ -529,12 +550,19 @@ static const Group groups[] = {
     { "params", grp_params, 0, 0, 10000 },
     { "shared_icon", grp_shared, 0, 0, 8000 },
     { "rtl", grp_rtl, 0, 0, 5000 },
-    { "krn2_watch", grp_watch, 0, 0, 25000 },
+    { "krn2_watch", grp_watch, 0, 0, 60000 },
     { "lists", grp_lists, 0, 0, 30000 },
 };
 int main(int argc, char **argv)
 {
     GetModuleFileNameW(NULL, g_self, MAX_PATH);
+    if (argc == 2 && !strcmp(argv[1], "zone")) {
+        IInternetSecurityManager *m = NULL;
+        DWORD z = 98;
+        CoInitialize(NULL); CoInternetCreateSecurityManager(NULL, &m, 0);
+        if (m) m->lpVtbl->MapUrlToZone(m, L"http://zone1440.example/", &z, 0);
+        return (int)z;
+    }
     if (argc == 4 && !strcmp(argv[1], "fsop")) return fsop(atoi(argv[2]), argv[3]);
     if (argc == 2 && !strcmp(argv[1], "churn")) return churn();
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440krn2");

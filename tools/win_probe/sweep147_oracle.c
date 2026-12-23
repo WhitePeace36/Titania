@@ -234,6 +234,64 @@ static void grp_gone(int arg)
 
 static HWND g_oth;
 static LRESULT CALLBACK sink(HWND h, UINT m, WPARAM w, LPARAM l) { if (m == WM_LBUTTONDOWN) g_oth = h; return DefWindowProcW(h, m, w, l); }
+/* <exe> over: a popup with WS_EX_TRANSPARENT of another process, for 3 s */
+static int over(void)
+{
+    HWND c;
+    WNDCLASSW w;
+    memset(&w, 0, sizeof w); w.lpfnWndProc = sink; w.hInstance = GetModuleHandleW(NULL); w.lpszClassName = L"q1440over"; w.hbrBackground = CreateSolidBrush(RGB(0, 0, 255)); RegisterClassW(&w);
+    c = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"q1440over", L"", WS_POPUP | WS_VISIBLE, 150, 150, 100, 100, NULL, NULL, w.hInstance, NULL);
+    SetWindowPos(c, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    pump(3000);
+    return g_oth == c ? 7 : 0;
+}
+static DWORD WINAPI over_thread(void *z) { (void)z; return (DWORD)over(); }
+static void grp_hit2(int arg)
+{
+    static const char *const n[] = { "another_thread", "another_process" };
+    int k;
+    (void)arg;
+    classes();
+    for (k = 0; k < 2; k++) {
+        WCHAR me[MAX_PATH], a[MAX_PATH + 20], cn[32] = L"none";
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi;
+        HWND p, f;
+        WNDCLASSW w;
+        HANDLE t;
+        DWORD x = 0;
+        POINT pt = { 200, 200 };
+        if (!CASE("popup.TRANSPARENT.of_%s", n[k])) continue;
+        memset(&w, 0, sizeof w); w.lpfnWndProc = sink; w.hInstance = GetModuleHandleW(NULL); w.lpszClassName = L"q1440sink"; w.hbrBackground = g_red; RegisterClassW(&w);
+        p = win(L"q1440sink", WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE, 100, 100, 200, 200, NULL);
+        SetForegroundWindow(p); pump(100);
+        if (k) { GetModuleFileNameW(NULL, me, MAX_PATH); _snwprintf(a, MAX_PATH + 20, L"\"%ls\" over", me); CreateProcessW(me, a, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi); t = pi.hProcess; CloseHandle(pi.hThread); }
+        else t = CreateThread(NULL, 0, over_thread, NULL, 0, NULL);
+        pump(1200); SetCursorPos(200, 200); pump(100);
+        g_oth = NULL; f = WindowFromPoint(pt); if (f) GetClassNameW(f, cn, 32);
+        click(MOUSEEVENTF_LEFTDOWN); pump(60); click(MOUSEEVENTF_LEFTUP); pump(100);
+        CALL(FindWindowW(L"q1440over", NULL) != NULL); g_err = SEED;
+        ROW("(the popup exists) WindowFromPoint=%s click_went_to=%s", !wcscmp(cn, L"q1440over") ? "it" : f == p ? "the_one_below" : "other", g_oth == p ? "the_one_below" : g_oth ? "it" : "not_the_one_below");
+        while (MsgWaitForMultipleObjects(1, &t, FALSE, 4000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) pump(10);
+        if (k) GetExitCodeProcess(t, &x); else GetExitCodeThread(t, &x);
+        INFO("popup_of_other_got_the_click", "%d", x == 7);
+        CloseHandle(t); DestroyWindow(p); pump(30);
+    }
+}
+static void grp_metrics(int arg)
+{
+    static const UINT dpi[] = { 96, 120, 144, 192, 288 };
+    PF(BOOL, (WINAPI *spi))(UINT, UINT, void *, UINT, UINT) = GET(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi");
+    int i, k;
+    (void)arg;
+    for (k = 0; k < 2; k++) for (i = -1; i < 5; i++) {
+        NONCLIENTMETRICSW m;
+        if (i < 0 ? !CASE("SystemParametersInfoW.%s", k ? "old_size" : "new_size") : !CASE("SystemParametersInfoForDpi.%u.%s", dpi[i], k ? "old_size" : "new_size")) continue;
+        memset(&m, 0xDD, sizeof m); m.cbSize = k ? (UINT)offsetof(NONCLIENTMETRICSW, iPaddedBorderWidth) : (UINT)sizeof m;
+        if (i < 0) CALL(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, m.cbSize, &m, 0)); else CALL(spi(SPI_GETNONCLIENTMETRICS, m.cbSize, &m, 0, dpi[i]));
+        ROW("iBorderWidth=%d iPaddedBorderWidth=%d iScrollWidth=%d iCaptionHeight=%d iMenuHeight=%d", m.iBorderWidth, m.iPaddedBorderWidth, m.iScrollWidth, m.iCaptionHeight, m.iMenuHeight);
+    }
+}
 static void grp_hit(int arg)
 {
     static const char *const n[] = { "child.plain", "child.TRANSPARENT", "popup.TRANSPARENT", "popup.TRANSPARENT_LAYERED", "child.DISABLED" };
@@ -285,5 +343,7 @@ static const Group groups[] = {
     { "keys", grp_keys, 0, 0, 15000 },
     { "gone", grp_gone, 0, 0, 12000 },
     { "hit", grp_hit, 0, 0, 10000 },
+    { "hit2", grp_hit2, 0, 0, 15000 },
+    { "metrics", grp_metrics, 0, 0, 5000 },
 };
-int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440win2"); }
+int main(int argc, char **argv) { if (argc == 2 && !strcmp(argv[1], "over")) { return over(); } return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440win2"); }

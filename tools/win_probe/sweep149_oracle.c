@@ -25,7 +25,7 @@ static SOCKET g_ls[2];
 static int g_pt[2];
 static char *g_reply;                   /* extra header lines of the next answers */
 static CRITICAL_SECTION g_slock;
-static int g_piece, g_gap, g_pieces;    /* drip */
+static int g_piece, g_gap, g_pieces, g_silence = 3000;    /* drip */
 static void grab(const char *in, const char *name, char *out, size_t n)
 {
     const char *q = strstr(in, name), *e;
@@ -61,13 +61,14 @@ static DWORD WINAPI conn(void *p)
     EnterCriticalSection(&g_slock);
     w = &g_seen[g_nreq & 7]; *w = t; g_nreq++;
     LeaveCriticalSection(&g_slock);
-    if (strstr(t.req, "/drip")) {
+    if (strstr(t.req, "/dripnone")) Sleep((DWORD)g_silence);
+    else if (strstr(t.req, "/drip")) {
         int head = strstr(t.req, "/driphead") != NULL, silent = strstr(t.req, "/dripsilent") != NULL;
         k = snprintf(o, sizeof o, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Pad: 0123456789012345678901234567890123456789\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", silent ? 100 : g_piece * g_pieces);
         BOOL nd = TRUE; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&nd, sizeof nd);
         if (!head) send(s, o, k, 0);
         else for (r = 0; r < k; ) { int m = k / g_pieces + 1; if (m > k - r) m = k - r; if (send(s, o + r, m, 0) <= 0) break; r += m; Sleep((DWORD)g_gap); }
-        for (r = 0; r < g_pieces; r++) { if (silent && r == 1) { Sleep(3000); break; } if (!head) Sleep((DWORD)g_gap); if (send(s, "0123456789", g_piece, 0) <= 0) break; }
+        for (r = 0; r < g_pieces; r++) { if (silent && r == 1) { Sleep((DWORD)g_silence); break; } if (!head) Sleep((DWORD)g_gap); if (send(s, "0123456789", g_piece, 0) <= 0) break; }
     } else if ((q = strstr(t.req, "/go?")) != NULL) {
         k = snprintf(o, sizeof o, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", q + 4);
         send(s, o, k, 0);
@@ -249,7 +250,7 @@ static void grp_import(int arg)
         { "comment_good", "# comment\r\n" L_("i4.test", "a", "1"), { "i4.test" } }, { "six_columns_good", "i5.test\tFALSE\t/\tFALSE\t4102444800\ta\r\n" L_("j5.test", "a", "1"), { "i5.test", "j5.test" } },
         { "public_suffix.co.uk", T_("co.uk", "a", "1") L_("j6.test", "a", "1"), { "x.co.uk", "co.uk", "j6.test" } }, { "public_suffix.com", T_(".com", "a", "1"), { "y.com" } }, { "public_suffix_host_only", L_("co.uk", "a", "1"), { "x.co.uk", "co.uk" } }, { "single_label", T_("q1440im", "a", "1"), { "q1440im", "a.q1440im" } },
         { "expired_good", "i7.test\tFALSE\t/\tFALSE\t1000\ta\t1\r\n" L_("j7.test", "a", "1"), { "i7.test", "j7.test" } }, { "time_zero", "i8.test\tFALSE\t/\tFALSE\t0\ta\t1\r\n", { "i8.test" } }, { "time_not_a_number", "i9.test\tFALSE\t/\tFALSE\tsoon\ta\t1\r\n", { "i9.test" } }, { "linefeed_only", "i10.test\tFALSE\t/\tFALSE\t4102444800\ta\t1\nj10.test\tFALSE\t/\tFALSE\t4102444800\ta\t1\n", { "i10.test", "j10.test" } },
-        { "no_newline_at_the_end", "i11.test\tFALSE\t/\tFALSE\t4102444800\ta\t1", { "i11.test" } }, { "long_5117_good", NULL, { "i12.test", "j12.test" } }, { "long_5118_good", NULL, { "i13.test", "j13.test" } }, { "long_20000_good", NULL, { "i14.test", "j14.test" } } };
+        { "no_newline_at_the_end", "i11.test\tFALSE\t/\tFALSE\t4102444800\ta\t1", { "i11.test" } }, { "long_5117_good", NULL, { "i12.test", "j12.test" } }, { "long_4096_good", NULL, { "i15.test", "j15.test" } }, { "long_5000_good", NULL, { "i16.test", "j16.test" } }, { "long_5095_good", NULL, { "i17.test", "j17.test" } }, { "long_5116_good", NULL, { "i18.test", "j18.test" } }, { "long_5118_good", NULL, { "i13.test", "j13.test" } }, { "long_20000_good", NULL, { "i14.test", "j14.test" } } };
 
     PF(BOOL, (WINAPI *imn))(const WCHAR *) = GET(LoadLibraryW(L"wininet.dll"), (const char *)110);     /* ImportCookieFileW */
     int i, k;
@@ -407,15 +408,16 @@ static void grp_limit(int arg)
 }
 static void grp_drip(int arg)
 {
-    static const char *const n[] = { "body", "head", "silent_after_the_first_piece" }, *const pa[] = { "/drip", "/driphead", "/dripsilent" };
+    static const char *const n[] = { "body", "head", "silent_after_the_first_piece", "15_s_silent_after_the_first_piece", "15_s_without_an_answer" }, *const pa[] = { "/drip", "/driphead", "/dripsilent", "/dripsilent", "/dripnone" };
     int w, k;
     (void)arg;
     net();
     g_piece = 5; g_pieces = 8; g_gap = 400;             /* 3.2 s in all, the timeout is 1 s */
-    for (w = 0; w < 2; w++) for (k = 0; k < 3; k++) {
+    for (w = 0; w < 2; w++) for (k = 0; k < 5; k++) {
         DWORD t0, t1, t2, n1 = 0, tot = 0, to = 1000, e1 = 0, e2 = 0;
         char b[200];
         if (!CASE("%s.receive_timeout_1000.%s", wn[w], n[k])) continue;
+        g_silence = k > 2 ? 15000 : 3000;
         t0 = GetTickCount(); t1 = t0;
         if (w) {
             WCHAR p[40]; void *c, *r;
@@ -438,12 +440,12 @@ static void grp_drip(int arg)
 static const Group groups[] = {
     { "net2_env", grp_env, 0, 0, 5000 },
     { "expires", grp_expires, 0, 0, 14000 },
-    { "domain", grp_domain, 0, 0, 9000 },
+    { "domain", grp_domain, 0, 0, 40000 },
     { "export", grp_export, 0, 0, 5000 },
     { "import", grp_import, 0, 0, 5000 },
-    { "securelo", grp_securelo, 0, 0, 7000 },
+    { "securelo", grp_securelo, 0, 0, 40000 },
     { "redirect", grp_redirect, 0, 0, 5000 },
-    { "drip", grp_drip, 0, 0, 20000 },
+    { "drip", grp_drip, 0, 0, 90000 },
     { "limit", grp_limit, 0, 0, 25000 },
 };
 int main(int argc, char **argv) { (void)ROWST; (void)guarded; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440net2"); }

@@ -343,6 +343,7 @@ static void grp_font(int arg)
         IPersistPropertyBag_Release(p);
     }
 }
+static DWORD WINAPI ini_thread(void *f) { CALL(WritePrivateProfileStringW(L"s", L"k", L"a_new_value", f)); return 0; }
 static void grp_misc(int arg)
 {
     static const char *const l[] = { "whole_file", "first_byte", "beyond_the_end", "none_share_0", "none_share_read" };
@@ -350,18 +351,18 @@ static void grp_misc(int arg)
     (void)arg;
     for (i = 0; i < 5; i++) {
         WCHAR f[MAX_PATH], v[20];
-        HANDLE h;
-        DWORD n;
+        HANDLE h, t;
+        DWORD n, w1, w2;
         LONGLONG r; DWORD e;
         if (!CASE("WritePrivateProfileStringW.another_handle.%s", l[i])) continue;
         path_in(f, L"p.ini"); h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); WriteFile(h, "[s]\r\nk=old\r\n", 12, &n, NULL); CloseHandle(h);
         h = CreateFileW(f, GENERIC_READ, i == 3 ? 0 : i == 4 ? 1 : 7, NULL, OPEN_EXISTING, 0, NULL);
         if (i < 3) { OVERLAPPED o; memset(&o, 0, sizeof o); o.Offset = i == 2 ? 100000 : 0; LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, i == 0 ? 1000 : 1, 0, &o); }
-        CALL(WritePrivateProfileStringW(L"s", L"k", L"a_new_value", f)); r = g_ret; e = g_err;
-        CloseHandle(h);
+        g_ret = -1; g_err = SEED; t = CreateThread(NULL, 0, ini_thread, f, 0, NULL);
+        w1 = WaitForSingleObject(t, 4000); CloseHandle(h); w2 = WaitForSingleObject(t, 4000); r = g_ret; e = g_err;
         GetPrivateProfileStringW(L"s", L"k", L"(none)", v, 20, f);
         g_ret = r; g_err = e;
-        ROW("value_afterwards=%ls size=%lld", v, size_of(f));
+        ROW("%s; value_afterwards=%ls size=%lld", !w1 ? "at_once" : !w2 ? "waits_until_the_lock_is_gone" : "hangs", v, size_of(f));
         DeleteFileW(f);
     }
     {
@@ -407,7 +408,7 @@ static const Group groups[] = {
     { "msi", grp_msi, 0, 0, 25000 },
     { "font", grp_font, 0, 0, 5000 },
     { "save_to", grp_save, 0, 0, 35000 },
-    { "misc", grp_misc, 0, 0, 25000 },
+    { "misc", grp_misc, 0, 0, 40000 },
 };
 int main(int argc, char **argv)
 {

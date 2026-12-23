@@ -50,7 +50,12 @@ static HRESULT mf(void) { static HRESULT hr = 1; if (hr == 1) { CoInitializeEx(N
 
 /* the callback of the grabber */
 static volatile LONG gb_samples, gb_stops; static volatile LONGLONG gb_last;
-static HRESULT WINAPI gb_qi(IMFSampleGrabberSinkCallback *i, REFIID r, void **o) { (void)r; *o = i; return S_OK; }
+static HRESULT WINAPI gb_qi(IMFSampleGrabberSinkCallback *i, REFIID r, void **o) 
+{   /* no newer interface: the table ends after OnShutdown */
+    *o = NULL;
+    if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &IID_IMFClockStateSink) && !IsEqualGUID(r, &IID_IMFSampleGrabberSinkCallback)) return E_NOINTERFACE;
+    *o = i; return S_OK;
+}
 static ULONG WINAPI gb_ref(IMFSampleGrabberSinkCallback *i) { (void)i; return 2; }
 static HRESULT WINAPI gb_start(IMFSampleGrabberSinkCallback *i, MFTIME s, LONGLONG o) { (void)i; (void)s; (void)o; return S_OK; }
 static HRESULT WINAPI gb_stop(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; gb_stops++; return S_OK; }
