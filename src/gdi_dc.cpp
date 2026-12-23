@@ -131,7 +131,7 @@ static void state_init(gdi_dcstate &s)
     ensure_stock();
     s = gdi_dcstate();
     /* Default pen/brush/font/palette/bitmap are immortal stock objects: no refcount needed. */
-    s.pen = stock[7]; s.brush = stock[0]; s.font = stock[13]; s.palette = stock[15]; s.bitmap = stock[20];
+    s.pen = stock[7]; s.brush = stock[0]; s.font = stock[13]; s.palette = stock[15]; s.bitmap = stock[21];
 }
 static void state_release(gdi_dcstate &s)
 {
@@ -1659,8 +1659,8 @@ static WINAPI __attribute__((noinline)) HGDIOBJ select_object_slow(HDC h, HGDIOB
 }
 static WINAPI __attribute__((noinline)) HGDIOBJ select_object_bitmap_or_slow(HDC h, HGDIOBJ obj)
 {
-    /* Fast parallel path for SelectObject(memdc, HBITMAP) — ext type 0x09 (NTGDI_OBJ_BITMAP). */
-    if ((((uint32_t)(uintptr_t)obj >> 16) & 0x7Fu) == 0x09u) {
+    /* Fast parallel path for SelectObject(memdc, HBITMAP) — type 0x05 of ntgdi_ext_type(). */
+    if ((((uint32_t)(uintptr_t)obj >> 16) & 0x7Fu) == 0x05u) {
         HGDIOBJ old = nullptr;
         if (select_bitmap_shared(h, obj, &old)) return old;
     }
