@@ -3570,7 +3570,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.HandleCount = pr.handles;
             spi.SessionId = pr.session;
             if (!pr.kernel) fill_proc_stats(pr.pid, spi);   /* (no /proc of Idle's or System's) */
-            else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats (Idle PID 0 stays 0) */
+            else if (pr.pid) {   /* System (PID 4): non-zero kernel memory stats */
                 constexpr SIZE_T sys_ws = 4096u * 64u, sys_priv = 4096u * 32u;
                 spi.WorkingSetPrivateSize = (LONGLONG)sys_priv;
                 spi.VmCounters[0] = sys_ws * 4u; /* PeakVirtualSize */
@@ -3580,7 +3580,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 spi.VmCounters[9] = sys_priv;    /* PagefileUsage */
                 spi.VmCounters[10] = sys_priv;   /* PeakPagefileUsage */
                 spi.VmCounters[11] = sys_priv;   /* PrivatePageCount */
-            }
+            } else spi.WorkingSetPrivateSize = 8192;   /* Idle (recorded) */
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {

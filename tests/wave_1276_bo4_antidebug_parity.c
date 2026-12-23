@@ -242,8 +242,9 @@ static void test_qsi_cls11_and_cls5(fn_NtQuerySystemInformation pQsi)
             ULONG_PTR pid = (ULONG_PTR)sp->UniqueProcessId;
             if (pid == 0) {
                 saw_idle = 1;
-                CHECK(sp->HandleCount == 0 && sp->WorkingSetPrivateSize == 0,
-                      "Idle PID 0 expected 0 handles/ws, got hc=%lu ws=%lld",
+                /* own-tests run5 on Windows 11 26100: hc=0 ws=8192 */
+                CHECK(sp->HandleCount == 0 && sp->WorkingSetPrivateSize == 8192,
+                      "Idle PID 0 expected 0 handles, ws 8192, got hc=%lu ws=%lld",
                       (unsigned long)sp->HandleCount, (long long)sp->WorkingSetPrivateSize);
             } else if (pid == 4) {
                 saw_sys = 1;
