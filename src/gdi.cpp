@@ -1397,10 +1397,15 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (!bi) return nullptr;
     if (usage > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     dib_header info;
-    if (!dib_fetch(bi, usage, &info)) { if ((uintptr_t)bi >= 0x10000) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* Desktop Windows (Win11 26100) rejects WinCE-only BI_ALPHABITFIELDS in CreateDIBSection without setting LastError,
+     * also with no masks behind the header. */
+    auto wince = [](const BIH &h) { return valid_bih_size(h.biSize) && h.biCompression == 6 /* BI_ALPHABITFIELDS */; };
+    if (BIH h; !dib_fetch(bi, usage, &info)) {
+        if ((uintptr_t)bi >= 0x10000 && !(tt_peek_copy(&h, bi, sizeof h) && wince(h))) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     bi = info.bih();
-    /* Desktop Windows (Win11 26100) rejects WinCE-only BI_ALPHABITFIELDS in CreateDIBSection without setting LastError. */
-    if (valid_bih_size(bi->biSize) && bi->biCompression == 6 /* BI_ALPHABITFIELDS */) return nullptr;
+    if (wince(*bi)) return nullptr;
     gdi_guard g;
     if (usage == 1 && !gdi_get_dc(hdc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     bool bad_param = false;
