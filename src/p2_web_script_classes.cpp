@@ -12505,8 +12505,13 @@ static bool script_date_parts(double ms, bool utc, int *y, int *mon, int *mday, 
 
 static double script_local_to_utc(double local_ms)
 {
-    if (!std::isfinite(local_ms)) return NAN;
-    return script_time_clip(local_ms - script_local_offset_ms(local_ms));
+    if (!std::isfinite(local_ms) || fabs(local_ms) > 8.65e15) return NAN;
+    /* ECMA-262: the offset is that of local time minus the standard offset, which is the smaller one of the year. Bug: local time was
+     * taken for UTC, an hour wrong for some hours around each clock change. */
+    int y, mon, mday, wday, H, M, S, MS;
+    script_date_parts(local_ms, true, &y, &mon, &mday, &wday, &H, &M, &S, &MS);
+    const double standard = std::min(script_local_offset_ms(script_utc_from_parts(y, 0, 1, 0, 0, 0, 0)), script_local_offset_ms(script_utc_from_parts(y, 6, 1, 0, 0, 0, 0)));
+    return script_time_clip(local_ms - script_local_offset_ms(local_ms - standard));
 }
 
 static const char16_t *script_hresult_err_name(HRESULT hr)
