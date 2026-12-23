@@ -211,12 +211,13 @@ struct xchunk { size_t size; };
 struct xchunk { size_t size; size_t meta; };
 #endif
 static const size_t XNBINS = 64 + 4 * (sizeof(size_t) == 8 ? 38 : 23), XMAPW = (XNBINS + 63) / 64;
+struct xseg_at { uintptr_t base; xseg *s; };
 /* (h->lock is a no-suspend region like Titania's other plain mutexes: pthread_mutex_lock is tt_mutex_lock_ns,
  * titania.h; SuspendThread never stops a thread holding it. HeapLock takes it with the plain functions:
  * the program holds it across calls) */
 struct xheap {
     nt_heap_hdr hdr;                   /* Win11 26100 _HEAP prefix at offset 0 for raw-memory readers */
-    xseg seg0;
+    xseg seg0;                         /* (its prev: the last segment, NULL: itself) */
     size_t sig;
     pthread_mutex_t lock;
     pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
@@ -242,6 +243,10 @@ struct xheap {
     unsigned nfast;                    /* chunks in the fast lists */
     unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
+    xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
+    unsigned nsegs, segs_cap;
+    size_t none_size;                  /* no chunk in bin none_bin is that large (0: not known of any) */
+    unsigned none_bin;
     uint64_t map[XMAPW];
     xchunk *bins[XNBINS];
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
@@ -589,17 +594,32 @@ static void xh_link(xheap *h, xchunk *c)
     if (h->bins[b]) xh_prevf(h->bins[b]) = c;
     h->bins[b] = c;
     h->map[b / 64] |= 1ull << (b % 64);
+    if (b == h->none_bin && sz >= h->none_size) h->none_bin = 0;
 }
-/* Locate the segment of `h` containing chunk `c` with at least XMIN bytes before the fence (lock held). */
+/* how many extra segments start at or below a: the last of them is the only one that can contain it (lock held) */
+static inline unsigned xh_segs_upto(const xheap *h, uintptr_t a)
+{
+    unsigned lo = 0, hi = h->nsegs;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (h->segs[mid].base <= a) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+/* Locate the segment of `h` containing chunk `c` with at least XMIN bytes before the fence (lock held). (Bug: it walked the list
+ * of all segments, for each free chunk xh_take looked at: with a large heap one allocation took milliseconds.) */
 static inline xseg *xh_find_seg(xheap *h, const void *p)
 {
     uintptr_t a = (uintptr_t)p;
     if (!a || (a & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) return NULL;
-    for (xseg *s = &h->seg0; s; s = s->next) {
-        uintptr_t lo = (uintptr_t)xh_first(s, h), hi = (uintptr_t)xh_fence(s, h);
-        if (a >= lo && hi > a && hi - a >= XMIN) return s;
+    xseg *s = &h->seg0;
+    size_t at = a - (uintptr_t)h, hdr = XHEAP_HDR;
+    if (at >= s->size) {
+        unsigned i = xh_segs_upto(h, a);
+        if (!i) return NULL;
+        s = h->segs[i - 1].s; at = a - h->segs[i - 1].base; hdr = xh_seg_hdr(s, h);
     }
-    return NULL;
+    return at >= hdr && at + XMIN + XFENCE <= s->size ? s : NULL;
 }
 static __attribute__((noinline, cold)) void xh_corrupt_log(const char *where, const xheap *h, const void *c)
 {
@@ -740,6 +760,12 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
     size_t sz = vblk ? min_sz + (room & ~(size_t)0xFFFF) : min_sz >= g ? min_sz : g;
     DWORD err = 0;
+    if (h->nsegs == h->segs_cap) {
+        unsigned cap = h->segs_cap ? h->segs_cap * 2 : 16;
+        xseg_at *at = (xseg_at *)realloc(h->segs, cap * sizeof *at);
+        if (!at) return NULL;
+        h->segs = at; h->segs_cap = cap;
+    }
     const DWORD type = h->is_process && !(vblk && room) ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE;
     size_t commit_sz = 0x1000 + ((need + 0xFFFu) & ~(size_t)0xFFFu);
     if (commit_sz < ((want + 0xFFFu) & ~(size_t)0xFFFu)) commit_sz = (want + 0xFFFu) & ~(size_t)0xFFFu;
@@ -765,10 +791,13 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, size_t room = 0)
     }
     if (*fresh && !h->is_process && !vblk && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
     s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;   /* append at tail so HeapWalk preserves creation order */
-    xseg *tail = &h->seg0;
-    while (tail->next) tail = tail->next;
+    xseg *tail = h->seg0.prev ? h->seg0.prev : &h->seg0;
     s->prev = tail; s->next = NULL;
     tail->next = s;
+    h->seg0.prev = s;
+    unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));
+    memmove(h->segs + at + 1, h->segs + at, (h->nsegs++ - at) * sizeof *h->segs);
+    h->segs[at] = { (uintptr_t)xh_seg_base(s, h), s };
     h->walk_seg = NULL;
     return xh_format(h, s, seg_hdr, commit_sz - seg_hdr - XFENCE);
 }
@@ -967,6 +996,26 @@ static bool xtb_drain(xheap *h)
         }
     return any;
 }
+/* the first chunk of bin b that has `need` bytes, if it is among the first `looks` (lock held). A search of the whole bin without a
+ * find is not made again until a chunk that large comes into it.
+ * shortcut: one that finds a chunk far behind is as long as the bin; a tree by size if that ever shows in a profile */
+static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks)
+{
+    if (b == h->none_bin && need >= h->none_size) return NULL;
+    xchunk *prev = NULL;
+    for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
+        if (!looks--) return NULL;
+        if (!xh_find_seg(h, x) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
+            xh_corrupt_log("xh_take(walk)", h, x);
+            h->bins[b] = NULL;
+            h->map[b / 64] &= ~(1ull << (b % 64));
+            break;
+        }
+        if (xh_csize(x) >= need) return x;
+    }
+    h->none_bin = b; h->none_size = need;
+    return NULL;
+}
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out, size_t room)
 {
@@ -988,19 +1037,10 @@ search:
     if (want_vblk) {
         c = xh_grow(h, need, &fresh, room); from_bin = XNBINS;
     } else {
-        if (need >= XFAST_MAX) {
-            xchunk *prev = NULL;
-            for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
-                if (!xh_find_seg(h, x) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
-                    xh_corrupt_log("xh_take(walk)", h, x);
-                    h->bins[b] = NULL;
-                    h->map[b / 64] &= ~(1ull << (b % 64));
-                    break;
-                }
-                if (xh_csize(x) >= need) { c = x; break; }
-            }
-        } else c = h->bins[b];   /* one size */
+        const bool one_size = need < XFAST_MAX;
+        c = one_size ? h->bins[b] : xh_fit(h, b, need, 16);
         if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
+        if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
         if (!c && h->nfast) { xh_consolidate(h); goto search; }
         if (!c && xtb_drain(h)) goto search;
         if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
@@ -1106,7 +1146,9 @@ static void xh_release(xheap *h, xchunk *c)
     if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         h->walk_seg = NULL;
         s->prev->next = s->next;
-        if (s->next) s->next->prev = s->prev;
+        (s->next ? s->next : &h->seg0)->prev = s->prev;
+        unsigned at = xh_segs_upto(h, (uintptr_t)xh_seg_base(s, h));   /* (the one behind it) */
+        memmove(h->segs + at - 1, h->segs + at, (h->nsegs-- - at) * sizeof *h->segs);
         s->prev = NULL;
         s->next = h->dead_segs;
         h->dead_segs = s;
@@ -2695,6 +2737,7 @@ static bool xheap_destroy(HANDLE hh)
         tt_vm_unhide_range(h->lfh, lfh_sz);
         munmap(h->lfh, lfh_sz);
     }
+    free(h->segs);
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     if (!h->external_base) tt_virtual_free(h, 0, MEM_RELEASE);   /* caller owns external_base */
     lfh_reserve_drop(lfh_reserve_max());   /* its part */
