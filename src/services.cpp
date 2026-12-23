@@ -756,7 +756,8 @@ bool ctl_write(int fd, const std::string &s)
     }
     return true;
 }
-/* one control for the service process pid/start, its answer within ms milliseconds in all (bug: connect, send and answer had
+/* (109 ERROR_BROKEN_PIPE: the process ended before its answer; Windows 26100, run14 sweep146)
+ * one control for the service process pid/start, its answer within ms milliseconds in all (bug: connect, send and answer had
  * that time each): 0, or ERROR_SERVICE_REQUEST_TIMEOUT (documented for a service that does not answer in time; connect
  * waits too, when the queue of a service that does not run is full), or ERROR_SERVICE_CANNOT_ACCEPT_CTRL */
 DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char *tag, DWORD code, int ms, std::string *answer)
@@ -775,9 +776,17 @@ DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char
     }
     char req[32];
     snprintf(req, sizeof req, "%s\t%u\n", tag, (unsigned)code);
-    ok = ok && tt_hb_peer_ok(fd) &&   /* the dispatcher: a Titania process of ours */
-         ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
+    const bool reached = ok && tt_hb_peer_ok(fd);   /* the dispatcher: a Titania process of ours */
+    ok = reached && ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
     close(fd);
+    if (reached && !ok && left()) {   /* the socket closed: the process that ends has a moment left to be gone */
+        status s; s.pid = pid; s.start = start; s.has_start = true;
+        const int pfd = pidfd_of(s);
+        pollfd p = { pfd, POLLIN, 0 };
+        const bool gone = pfd < 0 ? !alive(s) : tt_poll_eintr(&p, 1, std::min(left(), 1000)) > 0;
+        if (pfd >= 0) close(pfd);
+        if (gone) return 109 /* ERROR_BROKEN_PIPE */;
+    }
     return ok ? 0 : left() ? ERROR_SERVICE_CANNOT_ACCEPT_CTRL : ERROR_SERVICE_REQUEST_TIMEOUT;
 }
 
@@ -1652,7 +1661,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     case 1: if (ptr) in.description = text(ptr); break;
     case 2: {
         memcpy(&f, info, sizeof f);
-        if (f.actions && f.count > 1024 /* [MS-SCMR] 2.2.39 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (f.actions && f.count > 1024 /* [MS-SCMR] 2.2.39 */) { tt_set_last_error(1734 /* RPC_S_INVALID_BOUND: Windows 26100, run14 sweep146 */); return FALSE; }
         std::vector<sc_action> acts(f.actions ? f.count : 0);
         if (!acts.empty() && !tt_mem_readable(f.actions, acts.size() * sizeof(sc_action))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         if (!acts.empty()) memcpy(acts.data(), f.actions, acts.size() * sizeof(sc_action));
@@ -1701,7 +1710,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     case 6: c.privileges = in.privileges; break;
     case 7: c.preshutdown = num; break;
     case 8: c.triggers = in.triggers; break;
-    case 9: c.node = in.node; break;
+    case 9: if (in.node < 0 && c.node < 0) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND: nothing to delete */); return FALSE; } c.node = in.node; break;
     case 12: c.prot = num; break;
     }
     if (DWORD err = store_config(c, &old, level)) { tt_set_last_error(err); return FALSE; }
