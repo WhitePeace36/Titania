@@ -243,6 +243,17 @@ static void test_console(void)
     type(u8line);
     CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 3 && (unsigned char)cb[0] == 0xC3 && (unsigned char)cb[1] == 0xA9 && cb[2] == '\r');
     CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 1 && cb[0] == '\n');
+    type(u8line);   /* the rest of a line is not lost to a read in raw mode either */
+    CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 3);
+    CHECK(SetConsoleMode(conin, 0));
+    CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 1 && cb[0] == '\n');
+    CHECK(SetConsoleMode(conin, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT));
+    type(L"\x00E9\x00E9\r");   /* nor reordered by one whose buffer ends inside it */
+    CHECK(ReadFile(conin, cb, 2, &n, NULL) && n == 2 && !memcmp(cb, "\xC3\xA9", 2));
+    CHECK(SetConsoleMode(conin, 0));
+    CHECK(ReadFile(conin, cb, 2, &n, NULL) && n == 2 && !memcmp(cb, "\xC3\xA9", 2));
+    CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 2 && !memcmp(cb, "\r\n", 2));
+    CHECK(SetConsoleMode(conin, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT));
     CHECK(SetConsoleCP(old_cp));
     type(L"b\r");
     CHECK(!ReadFile(conin, (void *)(ULONG_PTR)1, 16, &n, NULL) && GetLastError() == ERROR_NOACCESS);
@@ -262,7 +273,8 @@ static void test_console(void)
     CHECK(SetConsoleMode(conin, mode));
 
     SetLastError(0);
-    CHECK(!WriteConsoleInputW(conin, NULL, 1, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* recorded on Win11 26100: Wine console.c:2132, 2174 pass there (998 or 12, never 87) */
+    CHECK(!WriteConsoleInputW(conin, NULL, 1, &n) && GetLastError() == ERROR_INVALID_ACCESS);
     CHECK(!WriteConsoleInputW(conin, (INPUT_RECORD *)(ULONG_PTR)16, 1, &n) && GetLastError() == ERROR_NOACCESS);
     CloseHandle(conin);
 

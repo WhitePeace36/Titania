@@ -690,7 +690,7 @@ bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask = 
     bool ok = true;
     {
         tt::ScopedLock l(qlock);
-        if (line && !line_rem.empty()) {
+        if (!line_rem.empty()) {   /* (conhost: pending input comes first, in raw mode too) */
             size_t take = (size_t)n < line_rem.size() ? (size_t)n : line_rem.size();
             out.assign(line_rem.begin(), line_rem.begin() + take);
             line_rem.erase(line_rem.begin(), line_rem.begin() + take);
@@ -763,7 +763,8 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
     WCHAR w[1024];   /* a character takes a byte at least: never more than n of them */
     DWORD k = 0;
-    if (n && !read_queue(w, n < 1024 ? n : 1024, tt_console_input_mode() & ENABLE_LINE_INPUT, &k)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
+    bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
+    if (n && !read_queue(w, n < 1024 ? n : 1024, line, &k)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
     DWORD cp = tt_console_cp(false), used_w = 0;
     size_t out_b = 0;
     char *dst = (char *)buf;
@@ -791,16 +792,20 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     }
     if (used_w < k) {   /* push uncopied characters back so multi-byte output is never lost or turned into EOF */
         tt::ScopedLock l(qlock);
-        for (DWORD i = k; i > used_w; i--) {
-            INPUT_RECORD_ r = {};
-            r.EventType = KEY_EVENT;
-            r.Event.Key.bKeyDown = TRUE;
-            r.Event.Key.wRepeatCount = 1;
-            r.Event.Key.uChar.UnicodeChar = w[i - 1];
-            queue.push_front(r);
+        if (line || !line_rem.empty()) {   /* the tail of a finished line (bug: queued as keys its '\n' ended no line, and the next read hung) */
+            line_rem.insert(line_rem.begin(), w + used_w, w + k);
+        } else {
+            for (DWORD i = k; i > used_w; i--) {
+                INPUT_RECORD_ r = {};
+                r.EventType = KEY_EVENT;
+                r.Event.Key.bKeyDown = TRUE;
+                r.Event.Key.wRepeatCount = 1;
+                r.Event.Key.uChar.UnicodeChar = w[i - 1];
+                queue.push_front(r);
+            }
+            publish_locked();
+            signal_wake();
         }
-        publish_locked();
-        signal_wake();
     }
     if (nread) *nread = (DWORD)out_b;
     *ok = TRUE;
