@@ -28,6 +28,7 @@
 #include "mshtml_text.h"
 #include "com_moniker.h"
 #include "util/str_conv.h"
+#include "util/io_threads.h"
 #include "util/guest_probe.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
@@ -794,7 +795,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     PROTOCOLDATA_m switch_pd_{};
     bool done_ = false;
     bool detaching_ = false;
-    int active_readers_ = 0;
+    tt_io_threads readers_;   /* inside the program's Read */
 
     struct BiSub final : IInternetBindInfo_m {
         MonProtSink *o_;
@@ -881,7 +882,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         IInternetProtocolEx_m *old = nullptr;
         pthread_mutex_lock(&mu_);
         detaching_ = true;
-        while (active_readers_ > 0) pthread_cond_wait(&cv_, &mu_);
+        readers_.wait_out(&cv_, &mu_);
         old = proto_;
         proto_ = nullptr;
         pthread_mutex_unlock(&mu_);
@@ -917,7 +918,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         pthread_mutex_lock(&mu_);
         if (proto_ && !detaching_) {
             p = proto_;
-            active_readers_++;
+            readers_.enter();
         }
         pthread_mutex_unlock(&mu_);
         if (!p) return S_OK;
@@ -940,8 +941,8 @@ struct MonProtSink final : IInternetProtocolSink_m {
             }
         }
         pthread_mutex_lock(&mu_);
-        active_readers_--;
-        if (active_readers_ == 0 && detaching_) pthread_cond_broadcast(&cv_);
+        readers_.leave(tt_current()->tid);
+        if (readers_.idle() && detaching_) pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
