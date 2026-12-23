@@ -28,6 +28,7 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <errno.h>
+#include <time.h>
 #include <limits.h>
 #include <pthread.h>
 #include <atomic>
@@ -1095,7 +1096,10 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
  * from the terminal or kill(1) while an earlier one is still being handled ends the process at once
  * (a hung handler or loader lock cannot make it unkillable); events from GenerateConsoleCtrlEvent never
  * escalate. A process without a console (a GUI program, FreeConsole) has no console events: a host SIGINT/SIGQUIT
- * ends it as the default handler does, its handlers do not run. */
+ * ends it as the default handler does, its handlers do not run.
+ * SIGHUP (the terminal was closed) and SIGTERM are CTRL_CLOSE_EVENT for a console program with a handler, which can save
+ * (bug: it ended at once). However the handler returns the process ends, by the same signal, 5 s after it at the latest:
+ * a timer sends the signal again. */
 extern int tt_has_console;         /* kernel32.cpp */
 extern "C" bool tt_debug_signal_dump(int sig);   /* process.cpp */
 bool tt_console_attached(void);
@@ -1105,17 +1109,19 @@ std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;
 int ctrl_ignore_c;             /* SetConsoleCtrlHandler(NULL, TRUE); read by the signal handler */
 int ctrl_pipe[2] = { -1, -1 };
 int ctrl_ready;                /* the service thread runs: signals go to the pipe */
+int ctrl_any;                  /* there is a handler of the program: read by the signal handlers */
+int ctrl_closing;              /* CTRL_CLOSE_EVENT: its signal */
 int ctrl_pending;              /* host signals written to the pipe whose handlers have not finished */
 enum { CTRL_EV_COUNTED = 0x80 };
 
-void ctrl_default_end(void)    /* async-signal-safe */
+void ctrl_default_end(int sig = SIGINT)    /* async-signal-safe. SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
 {
     tt_console_exit();         /* the terminal's mode */
-    if (tt_debug_signal_dump(SIGINT)) return;
-    signal(SIGINT, SIG_DFL);   /* SIGINT for both events: the parent's STATUS_CONTROL_C_EXIT, no core dump */
-    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGINT);
+    if (tt_debug_signal_dump(sig)) return;
+    signal(sig, SIG_DFL);
+    sigset_t s; sigemptyset(&s); sigaddset(&s, sig);
     pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
-    raise(SIGINT);
+    raise(sig);
 }
 void ctrl_signal(int sig, siginfo_t *si, void *)
 {
@@ -1137,6 +1143,22 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     ctrl_default_end();        /* no service thread: the default end */
     errno = e;
 }
+timer_t ctrl_limit;
+long ctrl_limit_ms = 5000;     /* SPI_GETHUNGAPPTIMEOUT, however long handlers and DLLs take */
+void ctrl_close(int sig, siginfo_t *si, void *)
+{
+    const int e = errno;
+    int none = 0;
+    const char ev = 2;
+    const struct itimerspec at = { { 1, 0 }, { ctrl_limit_ms / 1000, ctrl_limit_ms % 1000 * 1000000L } };
+    if (si && si->si_code == SI_TIMER) ctrl_default_end(__atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE));
+    else if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || !__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE)) ctrl_default_end(sig);
+    /* (once: the shell and the kernel both send SIGHUP) */
+    else if (__atomic_compare_exchange_n(&ctrl_closing, &none, sig, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+             (timer_settime(ctrl_limit, 0, &at, nullptr) || write(ctrl_pipe[1], &ev, 1) != 1))
+        ctrl_default_end(sig);
+    errno = e;
+}
 __attribute__((constructor)) void ctrl_signals_init(void)
 {
     struct sigaction sa = {};
@@ -1151,13 +1173,20 @@ __attribute__((constructor)) void ctrl_signals_init(void)
 /* one event: the handlers in turn until one returns TRUE, else the default handler */
 WINAPI DWORD ctrl_event_thread(void *arg)
 {
-    DWORD raw = (DWORD)(ULONG_PTR)arg, ev = raw & 1;
+    DWORD raw = (DWORD)(ULONG_PTR)arg, ev = raw & 3;
     pthread_mutex_lock(&ctrl_lock);
     bool ignore = ev == 0 && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE);
     std::vector<BOOL (WINAPI *)(DWORD)> hs(ctrl_handlers);
     pthread_mutex_unlock(&ctrl_lock);
     bool handled = ignore;
     for (size_t i = hs.size(); !handled && i--; ) handled = hs[i](ev) != FALSE;
+    if (ev == 2) {
+        const int sig = __atomic_load_n(&ctrl_closing, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&tt_exit_signal, sig, __ATOMIC_RELEASE);
+        /* a handler that returns TRUE: the system terminates the process */
+        if (handled) api<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess")((HANDLE)(LONG_PTR)-1, 0xC000013A);
+        api<void (WINAPI *)(UINT)>("kernel32", "ExitProcess")(0xC000013A);
+    }
     if (handled) {
         if (raw & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
         return 0;
@@ -1194,9 +1223,34 @@ bool ctrl_start_locked(void)
     if (!h) { close(ctrl_pipe[0]); close(ctrl_pipe[1]); ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
     tt_handle_close(h);
     __atomic_store_n(&ctrl_ready, 1, __ATOMIC_RELEASE);
+    struct sigaction sa = {}, old;
+    sa.sa_sigaction = tt_sig_entry<ctrl_close>;
+    sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    const char *hooks = getenv("TITANIA_TEST_HOOKS"), *less = getenv("TITANIA_TEST_CLOSE_LESS");
+    if (hooks && *hooks == '1' && less) ctrl_limit_ms -= atoi(less);
+    for (int sig : { SIGHUP, SIGTERM }) {
+        if (sigaction(sig, nullptr, &old) || old.sa_handler == SIG_IGN) continue;   /* (nohup) */
+        struct sigevent se = {};
+        se.sigev_notify = SIGEV_SIGNAL; se.sigev_signo = sig;
+        static bool timer;
+        if (!timer && timer_create(CLOCK_MONOTONIC, &se, &ctrl_limit)) continue;   /* (without the limit: the default end) */
+        timer = true;
+        sigaction(sig, &sa, nullptr);
+    }
     return true;
 }
 } // namespace
+
+/* console_input.cpp: a read found the terminal closed. The program's end of the input would come before its handler has saved,
+ * and end the process: on Windows the read goes on until the process ends */
+void tt_ctrl_terminal_closed(void)
+{
+    struct sigaction sa;
+    if (!__atomic_load_n(&ctrl_any, __ATOMIC_ACQUIRE) || sigaction(SIGHUP, nullptr, &sa) || sa.sa_sigaction != tt_sig_entry<ctrl_close>) return;
+    raise(SIGHUP);             /* (it may still be on its way, or go only to the shell) */
+    for (;;) pause();
+}
 
 bool tt_ctrl_c_ignored(void)
 {
@@ -1232,6 +1286,7 @@ void tt_ctrl_handlers_reset(void)
 {
     tt::ScopedLock l(ctrl_lock);
     ctrl_handlers.clear();
+    __atomic_store_n(&ctrl_any, 0, __ATOMIC_RELEASE);
 }
 
 static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
@@ -1241,10 +1296,15 @@ static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
     if (add) {
         if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctrl_handlers.push_back(h);
+        __atomic_store_n(&ctrl_any, 1, __ATOMIC_RELEASE);
         return TRUE;
     }
     for (size_t i = ctrl_handlers.size(); i--; )   /* the most recent registration of it */
-        if (ctrl_handlers[i] == h) { ctrl_handlers.erase(ctrl_handlers.begin() + (ptrdiff_t)i); return TRUE; }
+        if (ctrl_handlers[i] == h) {
+            ctrl_handlers.erase(ctrl_handlers.begin() + (ptrdiff_t)i);
+            __atomic_store_n(&ctrl_any, !ctrl_handlers.empty(), __ATOMIC_RELEASE);
+            return TRUE;
+        }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }

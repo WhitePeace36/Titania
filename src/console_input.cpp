@@ -38,6 +38,7 @@ extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' ou
 extern DWORD tt_console_input_mode(void);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);   /* kernel32.cpp */
 extern bool tt_console_attached(void);
+extern void tt_ctrl_terminal_closed(void);     /* kernel32_more.cpp */
 extern void tt_obj_wake(tt_object *o);         /* sync.cpp */
 
 /* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
@@ -628,6 +629,7 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
         if (ctrl_d) chunk = "\x04";
         shown = ctrl_d ? 0 : is_tty && !chunk.empty() ? chunk.size() - tt_tty_took(chunk.data(), chunk.size(), line) : line ? chunk.size() : 0;
         ended = chunk.empty() && (failed || (n == 0 && (!is_tty || line)) || (pf[0].revents & GONE));
+        if (ended && r && !pcon && (pf[0].revents & GONE)) tt_ctrl_terminal_closed();
     }
 
     pthread_mutex_lock(&qlock);

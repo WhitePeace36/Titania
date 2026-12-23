@@ -449,7 +449,11 @@ without one the terminal keeps the raw mode. After a read of a line the terminal
 Ctrl+Z stay plain characters. That limit is accepted, because nothing can run after `SIGKILL`: bash puts all of it back
 for itself, zsh only editing and echo, so there the special keys stay off for the programs after it until `stty sane`. The
 same holds for a fault handler that faults in itself (`tt_sig_last_words`), which can call nothing. `SIGCONT` sets the
-console's mode again. Ctrl+D is character 4 of the line, as on Windows; only a closed terminal ends the input. The
+console's mode again. For a console program with a `SetConsoleCtrlHandler` handler `SIGHUP` (the terminal was closed) and
+`SIGTERM` are `CTRL_CLOSE_EVENT` (`src/kernel32_more.cpp`): however the handler returns, the process ends by that signal, at
+the latest 5 s after it (a kernel timer sends the signal again), and a read of the closed terminal does not return before
+that, because the end of the input would end the program while its handler saves. Without a handler the signal ends it at
+once. Ctrl+D is character 4 of the line, as on Windows; only a closed terminal ends the input. The
 first output asks the terminal for the cursor position (`ESC[6n`) and waits 200 ms at most. The answer comes as if it was
 typed, over a slow connection later than that: for 10 s whoever reads the terminal takes it out, and a line read edits
 and echoes itself meanwhile. An answer that comes after the program's end goes to the shell. Which
