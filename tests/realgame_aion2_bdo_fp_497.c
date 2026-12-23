@@ -242,7 +242,7 @@ static void test_sysinfo_modules_and_debug_align(void)
                 CHECK(_stricmp(ex->BaseInfo.FullPathName + ex->BaseInfo.OffsetToFileName, "ntoskrnl.exe") == 0,
                       "cls=77[0]='%s'", ex->BaseInfo.FullPathName);
             }
-            CHECK(ex->DefaultBase == ex->BaseInfo.ImageBase, "cls=77[%lu] DefaultBase mismatch", (unsigned long)walked);
+            CHECK(ex->DefaultBase == NULL, "cls=77[%lu] DefaultBase=%p, want 0", (unsigned long)walked, ex->DefaultBase);   /* 0 in all 257 entries (Windows 11 26100, RUN18 CE a) */
             off += nxt;
             walked++;
         }
