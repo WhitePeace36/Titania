@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep149", "sweep150", "sweep154"]
+        suite: ["sweep155", "sweep156", "sweep157", "sweep158", "sweep159"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
