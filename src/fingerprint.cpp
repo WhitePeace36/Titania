@@ -42,6 +42,8 @@
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 extern uint32_t tt_drive_lists;   /* file_path.cpp */
+extern LONG tt_reg_open_top(DWORD sam, HANDLE *out);   /* registry.cpp */
+namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
 namespace tt_fp {
 
 static const std::string &fp_root()
@@ -481,11 +483,20 @@ std::string host_computer_name()
  * process read the redirected Wow6432Node\Microsoft\Cryptography, which has no MachineGuid on Windows either,
  * and its C: serial differed from a 64-bit process's) */
 typedef LONG (WINAPI *get_value_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+/* "\REGISTRY" for Titania's own lookups: MACHINE below it is the system's HKLM, whatever the program's token may read and
+ * RegOverridePredefKey made of HKEY_LOCAL_MACHINE */
+struct SystemReg {
+    tt_reg_system sys_;   /* (titania.h) */
+    HANDLE h = nullptr;
+    SystemReg() { if (tt_reg_open_top(0x20019 /* KEY_READ */, &h)) h = nullptr; }
+    ~SystemReg() { if (h) tt_handle_close(h); }
+};
 static std::string reg_sz(const char16_t *key, const char16_t *value)
 {
+    SystemReg top;
     auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     WCHAR buf[128]; DWORD n = sizeof buf;
-    if (!get || get((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, (const WCHAR *)key, (const WCHAR *)value, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY: a 32-bit process too */, nullptr, buf, &n)) return "";
+    if (!top.h || !get || get(top.h, (const WCHAR *)(std::u16string(u"MACHINE\\") + key).c_str(), (const WCHAR *)value, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY: a 32-bit process too */, nullptr, buf, &n)) return "";
     tt::U8 u(buf);
     return u.c_str();
 }
@@ -766,7 +777,7 @@ static uint32_t compute_serial(dev_t dev, int fd, const char *path)
  * the same data. Ours: "DMIO:ID:" and 16 bytes (Windows' GPT form), the bytes being the volume GUID; random at
  * the drive's first use, so no two prefixes share one (bug: Volume{7174616e-6961-40xx-8000-...}, the same on
  * every machine) */
-#define MDKEY u"SYSTEM\\MountedDevices"
+#define MDKEY u"MACHINE\\SYSTEM\\MountedDevices"
 std::string new_mounted_device()
 {
     uint8_t g[16];
@@ -780,9 +791,10 @@ std::string new_mounted_device()
 }
 static std::string md_get(const std::u16string &name)
 {
+    SystemReg top;
     auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     uint8_t buf[512]; DWORD n = sizeof buf;
-    if (!get || get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, (const WCHAR *)name.c_str(), 0x8 | 0x10000 /* REG_BINARY, 64-bit view */, nullptr, buf, &n)) return "";
+    if (!top.h || !get || get(top.h, (const WCHAR *)MDKEY, (const WCHAR *)name.c_str(), 0x8 | 0x10000 /* REG_BINARY, 64-bit view */, nullptr, buf, &n)) return "";
     return std::string((const char *)buf, n);
 }
 static std::u16string dos_name(char l) { std::u16string n = u"\\DosDevices\\"; n += (char16_t)l; n += u':'; return n; }
@@ -798,8 +810,9 @@ static std::string guid_of_data(const std::string &data)
     auto open_ = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto enum_ = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close_ = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    SystemReg top;
     HANDLE k; std::string found;
-    if (!open_ || !enum_ || !close_ || open_((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, 0, 0x1 | 0x8 | 0x100, &k)) return "";
+    if (!top.h || !open_ || !enum_ || !close_ || open_(top.h, (const WCHAR *)MDKEY, 0, 0x1 | 0x8 | 0x100, &k)) return "";
     for (DWORD i = 0; found.empty(); i++) {
         WCHAR name[128]; DWORD nl = 128, type = 0; BYTE d[512]; DWORD dl = sizeof d;
         LONG r = enum_(k, i, name, &nl, nullptr, &type, d, &dl);
@@ -875,17 +888,20 @@ char volume_letter(const std::string &guid)
     std::string want = guid;
     for (auto &c : want) c = (char)tolower((unsigned char)c);
     if (!want.empty() && want[0] != '{') want = "{" + want + "}";
-    bool known[26];
+    uint32_t known = 0, same = 0;
     {   /* the registry only for a GUID no known drive has */
         tt::ScopedLock lk(guid_lock);
-        for (int i = 0; i < 26; i++) { if (guid_cache[i] == want && !want.empty()) return (char)('A' + i); known[i] = !guid_cache[i].empty(); }
+        for (int i = 0; i < 26; i++) if (!guid_cache[i].empty()) { known |= 1u << i; if (guid_cache[i] == want) same |= 1u << i; }
     }
-    for (char l = 'A'; l <= 'Z'; l++) {
-        if (known[l - 'A']) continue;
-        std::string data = md_get(dos_name(l));   /* only drives that have one: never creates */
-        if (!data.empty() && guid_of_data(data) == want) return l;
+    for (int i = 0; i < 26; i++) if ((same >> i & 1) && tt_file::drive_present(i)) return (char)('A' + i);
+    for (int i = 0; i < 26; i++) {
+        if (known >> i & 1) continue;
+        std::string data = md_get(dos_name((char)('A' + i)));   /* only drives that have one: never creates */
+        if (data.empty() || guid_of_data(data) != want) continue;
+        if (tt_file::drive_present(i)) return (char)('A' + i);
+        same |= 1u << i;
     }
-    return 0;
+    return same ? (char)('A' + __builtin_ctz(same)) : 0;   /* a drive that is not there: only if no other one has the GUID */
 }
 static pthread_mutex_t vol_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<dev_t, uint32_t> *vol_cache;   /* (vol_lock) every device asked for: no lookup twice */

@@ -3196,6 +3196,57 @@ static HANDLE ntp_link(const WCHAR *name, const WCHAR *target)   /* target NULL:
     if (st || !h) { printf("FAIL %ls: %lx\n", name, st); rfails++; }
     return h;
 }
+/* argv: files.exe ntpaths-guid MODE FILE TARGET: a process that has not used the GUID in FILE ("\\\\?\\Volume{G}\\...") yet asks for it, in mode
+ * "override" with its own HKLM, in mode "denied" (a restricted token) without access to the system's one. Returns what failed */
+static int ntp_guid_child(const char *mode, const char *file, const char *target)
+{
+    WCHAR f[300], name[60], out[512], want[64];
+    HKEY k;
+    int bad = 0;
+    *(FARPROC *)&ntp_open_link = GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenSymbolicLinkObject");
+    swprintf(f, 300, L"%hs", file); swprintf(want, 64, L"%hs", target);
+    if (!strcmp(mode, "override") && (RegCreateKeyA(HKEY_CURRENT_USER, "Software\\ntp1440", &k) || RegOverridePredefKey(HKEY_LOCAL_MACHINE, k))) bad |= 1;
+    if (strcmp(mode, "plain") && !RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_READ, &k)) bad |= 2;
+    HANDLE h = CreateFileW(f, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) bad |= 16; else CloseHandle(h);
+    swprintf(name, 60, L"\\??\\%.44ls", f + 4);
+    if (!QueryDosDeviceW(name + 4, out, 512) || lstrcmpW(out, want)) bad |= 4;
+    if (ntp(4, name)) bad |= 8;
+    return bad;
+}
+static void ntp_guid(const char *mode, const WCHAR *file, const char *target)
+{
+    SID_IDENTIFIER_AUTHORITY nobody = { { 0 } };
+    SID_AND_ATTRIBUTES only = { NULL, 0 };
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    HANDLE t = NULL, r = NULL;
+    char exe[MAX_PATH], cmd[900];
+    DWORD code = ~0u;
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" ntpaths-guid %s %ls %s", exe, mode, file, target);
+    if (!strcmp(mode, "denied")) RCHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t) && AllocateAndInitializeSid(&nobody, 1, 0, 0, 0, 0, 0, 0, 0, 0, &only.Sid) && CreateRestrictedToken(t, 0, 0, NULL, 0, NULL, 1, &only, &r));
+    if (r ? CreateProcessAsUserA(r, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) : CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    if (code) { printf("FAIL %s, %ls: %lx (1, 2 the setup, 16 CreateFile, 4 QueryDosDevice, 8 the link)\n", mode, file, code); rfails++; }
+    if (only.Sid) FreeSid(only.Sid);
+    if (r) CloseHandle(r);
+    if (t) CloseHandle(t);
+}
+static long ntp_reads(void)   /* how many read system calls this process has made */
+{
+    char b[512] = "", *p;
+    DWORD n = 0;
+    HANDLE h = CreateFileW(L"\\\\?\\unix\\proc\\self\\io", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    ReadFile(h, b, sizeof b - 1, &n, NULL);
+    CloseHandle(h);
+    p = strstr(b, "syscr:");
+    RCHECK(p);
+    return p ? atol(p + 6) : 0;
+}
 static int test_nt_paths(void)
 {
     static const struct { const char *name; void *to; } fn[] = {
@@ -3237,6 +3288,17 @@ static int test_nt_paths(void)
         if (l) CloseHandle(l);
         if (d) CloseHandle(d);
     }
+    /* the same without the hook: a listing reads the attributes of every disk */
+    for (int k = 0; k < 3; k++) {
+        long before = ntp_reads(), added;
+        for (int i = 0; i < 100; i++) if (k < 2 ? ntp(k ? 4 : 0, k ? L"\\??\\C:" : L"\\??\\C:\\ntp1440\\f") : !QueryDosDeviceW(L"C:", out, 512)) rfails++;
+        added = ntp_reads() - before;
+        if (added >= 100) { printf("FAIL %d: 100 calls read %ld times\n", k, added); rfails++; }
+    }
+    /* a volume GUID this process did not use yet: the drives are the system's, whatever the program's registry says */
+    swprintf(out, 512, L"%lsntp1440\\f", vol);
+    for (int i = 0; i < 3; i++) ntp_guid(i == 0 ? "plain" : i == 1 ? "override" : "denied", out, "\\Device\\HarddiskVolume1");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\ntp1440");
     /* links of the program's own: a new name, a drive letter without a drive, in a directory, from \DosDevices */
     RCHECK(ntp(0, L"\\??\\ntp1440l\\f") == NOPATH && ntp(0, L"\\??\\Q:\\f") == NOPATH);
     HANDLE a = ntp_link(L"\\??\\ntp1440l", L"\\??\\C:\\ntp1440"), b = ntp_link(L"\\??\\Q:", L"\\Device\\HarddiskVolume1\\ntp1440"), c = ntp_link(L"\\??\\ntp1440d", NULL);
@@ -3272,6 +3334,17 @@ static int test_nt_paths(void)
         RCHECK((GetLogicalDrives() & 1 << 18) && GetDriveTypeW(L"S:\\") == DRIVE_FIXED);
         RCHECK(ntp(0, L"\\??\\S:\\f") == 0 && ntp(1, L"\\Device\\HarddiskVolume21\\f") == 0 && ntp(4, L"\\??\\S:") == 0);
         RCHECK(QueryDosDeviceW(L"S:", out, 512) && !lstrcmpW(out, L"\\Device\\HarddiskVolume21"));
+        {   /* an entry for A:, a drive that is not there, with the same data */
+            BYTE data[64];
+            DWORD n = sizeof data;
+            HKEY k = NULL;
+            RCHECK(GetVolumeNameForVolumeMountPointW(L"S:\\", vol, 64) && !RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k));
+            RCHECK(!RegQueryValueExA(k, "\\DosDevices\\S:", NULL, NULL, data, &n) && !RegSetValueExA(k, "\\DosDevices\\A:", 0, REG_BINARY, data, n));
+            swprintf(out, 512, L"%lsf", vol);
+            ntp_guid("plain", out, "\\Device\\HarddiskVolume21");
+            RCHECK(!RegDeleteValueA(k, "\\DosDevices\\A:"));
+            RegCloseKey(k);
+        }
         RCHECK(MoveFileW(link, L"C:\\ntp1440\\out") && RemoveDirectoryA("C:\\ntp1440\\out"));
         RCHECK(!(GetLogicalDrives() & 1 << 18) && ntp(0, L"\\??\\S:\\f") == NOPATH && ntp(4, L"\\??\\S:") == NONAME && !QueryDosDeviceW(L"S:", out, 512));
     }
@@ -3285,6 +3358,7 @@ int main(int argc, char **argv) {
         printf(r ? "FILES FARTIME FAIL\n" : "FILES FARTIME OK\n");
         return r;
     }
+    if (argc > 4 && !strcmp(argv[1], "ntpaths-guid")) return ntp_guid_child(argv[2], argv[3], argv[4]);
     if (argc > 1 && !strcmp(argv[1], "ntpaths")) {
         int r = test_nt_paths();
         printf(r ? "FILES NTPATHS FAIL\n" : "FILES NTPATHS OK\n");

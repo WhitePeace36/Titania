@@ -1485,7 +1485,10 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
     snprintf(dir, sizeof dir, "%s/dosdevices", tt_prefix);
     __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     if (DIR *d = opendir(dir)) {
-        while (dirent *e = readdir(d)) if (e->d_name[0] >= 'a' && e->d_name[0] <= 'z' && e->d_name[1] == ':' && !e->d_name[2]) links |= 1u << (e->d_name[0] - 'a');
+        while (dirent *e = readdir(d)) {
+            char l = e->d_name[0] | 0x20;   /* ("D:" where the host's file system ignores case) */
+            if (l >= 'a' && l <= 'z' && e->d_name[1] == ':' && !e->d_name[2]) links |= 1u << (l - 'a');
+        }
         closedir(d);
     } else if (errno != ENOENT) links = ~0u;
     for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;

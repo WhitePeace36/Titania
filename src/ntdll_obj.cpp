@@ -1258,7 +1258,7 @@ static bool dyn_ns_name_collides(int parent_id, const std::u16string &leaf, bool
 static bool names_device(int dir, const std::u16string &name, bool ci)
 {
     if (dir != DIR_DEVICE && dir != DIR_DOSDEVICES && dir != DIR_GLOBAL_DOSDEVICES) return false;
-    if (dir != DIR_DEVICE && (u16_eq(name, u"Global", ci) || u16_eq(name, u"GLOBALROOT", ci))) return false;
+    if (dir != DIR_DEVICE && (u16_eq(name, u"Global", ci) || u16_eq(name, u"GLOBALROOT", ci) || u16_has_prefix(name, "PhysicalDrive"))) return false;
     tt::ScopedRdLock l(dyn_ns_lock);
     for (const auto &n : dyn_ns_nodes()) if (n.parent_dir == dir && u16_eq(n.name, name, ci)) return false;
     return true;
