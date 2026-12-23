@@ -20,6 +20,7 @@
 #include "util/fd_sync.h"
 #include "util/clock_sync.h"
 #include "util/str_conv.h"
+#include "util/win_path.h"
 #include "util/endian.h"
 #include "util/ascii.h"
 #include "module_lookup.h"
@@ -1147,7 +1148,7 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
         } else {
             std::u16string wpath;
             if (nt_to_win32_oa(oac, wpath) == ST_SUCCESS && !wpath.empty())
-                pstr = utf8(wpath);
+                pstr = utf8(tt_win_path_is_prefixed_disk(wpath.c_str(), wpath.size()) ? wpath.substr(4) : wpath);
             else
                 pstr = utf8(oac.name);
             if (pstr.size() > 260) { pstr.resize(257); pstr += "..."; }
@@ -1174,7 +1175,7 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
     if (is_open)
         tt_log("NtOpenFile(path=%s, access=0x%x, opts=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)opts, (unsigned)st, c);
     else
-        tt_log("NtCreateFile(path=%s, access=0x%x, disp=%u, opts=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)disp, (unsigned)opts, (unsigned)st, c);
+        tt_log("NtCreateFile(path=%s, access=0x%x, opts=0x%x, disp=%u) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)opts, (unsigned)disp, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
