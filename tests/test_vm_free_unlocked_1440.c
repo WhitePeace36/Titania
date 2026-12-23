@@ -1,7 +1,9 @@
 /* Freeing a large range must not stop the other threads' VirtualAlloc and VirtualFree (bug: the process-wide memory lock was
  * held while the kernel freed the pages: 9 ms for 64 MB), and nothing about the range may be unfinished meanwhile.
  * With TITANIA_VM_TEST=pause the runtime waits 200 ms between "the range is free" and "the kernel has freed the pages".
- * A number runs one of the cases (enum below). Run with "time", without that variable, it prints how long small and large frees take (no verdict). */
+ * Nobody may see the pages at the place they were moved to, and what the call does may not depend on the size of the address range.
+ * With "refused" and TITANIA_VM_TEST=refuse the kernel does not move pages, as before Linux 5.7: they are freed the old way.
+ * A number runs one of the cases (enum below; then foreign_write, sparse). Run with "time", without that variable, it prints how long small and large frees take (no verdict). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -17,7 +19,7 @@ static const char *const names[MODES] = { "release", "release, several protectio
 static const char *what = "";
 static BYTE *range;
 static int mode;
-static volatile LONG inside;   /* 1: the call runs, 2: it is over */
+static volatile LONG ready, go, inside;   /* inside: 1: the call runs, 2: it is over */
 static BOOL result;
 static HANDLE leave;
 
@@ -28,6 +30,8 @@ static DWORD WINAPI worker(void *unused)
     LONG (NTAPI *nt_free)(HANDLE, PVOID *, SIZE_T *, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtFreeVirtualMemory");
     PVOID base = range + SIZE / 4;
     SIZE_T size = SIZE / 2;
+    InterlockedExchange(&ready, 1);
+    while (!go) {}
     InterlockedExchange(&inside, 1);
     switch (mode) {
     case RELEASE: case MIXED: result = VirtualFree(range, 0, MEM_RELEASE); break;
@@ -46,6 +50,17 @@ static DWORD state(void *p)
     CHECK(VirtualQuery(p, &m, sizeof m) == sizeof m);
     return m.State;
 }
+/* how many bytes outside the range a walk through the whole address space finds in use */
+static SIZE_T in_use(void)
+{
+    SIZE_T n = 0;
+    MEMORY_BASIC_INFORMATION m;
+    for (BYTE *p = NULL; VirtualQuery(p, &m, sizeof m) == sizeof m; p = (BYTE *)m.BaseAddress + m.RegionSize) {
+        if (m.State != MEM_FREE && ((BYTE *)m.BaseAddress < range || (BYTE *)m.BaseAddress >= range + SIZE)) n += m.RegionSize;
+        if ((ULONG_PTR)m.BaseAddress + m.RegionSize <= (ULONG_PTR)m.BaseAddress) break;
+    }
+    return n;
+}
 static void fill(BYTE *p, SIZE_T n) { for (SIZE_T i = 0; i < n; i += 0x1000) p[i] = 0xAA; }
 static BOOL all(const BYTE *p, SIZE_T n, BYTE v) { for (SIZE_T i = 0; i < n; i += 0x1000) if (p[i] != v) return FALSE; return TRUE; }
 
@@ -53,7 +68,7 @@ static void run(int m, BOOL suspend)
 {
     DWORD old;
     HANDLE section = NULL;
-    mode = m; what = names[m]; result = FALSE; inside = 0;
+    mode = m; what = names[m]; result = FALSE; ready = go = inside = 0;
     if (m == UNMAP) {
         CHECK((section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)SIZE, NULL)) != NULL);
         CHECK((range = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0)) != NULL);
@@ -66,9 +81,13 @@ static void run(int m, BOOL suspend)
 
     HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     CHECK(t);
+    while (!ready) {}
+    const SIZE_T others = in_use();
+    go = 1;
     while (!inside) {}
     if (suspend) { CHECK(SuspendThread(t) == 0); for (int i = 0; i < 100; i++) { void *p = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); CHECK(p && VirtualFree(p, 0, MEM_RELEASE)); } CHECK(ResumeThread(t) == 1); }
     int pairs = 0;
+    BOOL during = FALSE;
     while (!suspend && inside == 1) {
         void *p = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(p && VirtualFree(p, 0, MEM_RELEASE));
@@ -78,13 +97,14 @@ static void run(int m, BOOL suspend)
         CHECK(state(freed + size - 1) == after);
         if (m == RELEASE || m == MIXED || m == PARTIAL) CHECK(!VirtualFree(freed, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
         if (m == UNMAP) CHECK(!UnmapViewOfFile(freed) && GetLastError() == ERROR_INVALID_ADDRESS);
+        during = inside == 1;
+        CHECK(in_use() < others + (4 << 20));   /* bug: the old pages were found somewhere else, readable, until they were freed */
         if (m == DISCARD) break;
         CHECK(VirtualAlloc(freed, size, m == DECOMMIT ? MEM_COMMIT : MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == freed);
         CHECK(all(freed, size, 0));
         fill(freed, size);
         break;
     }
-    const BOOL during = inside == 1;
     SetEvent(leave);
     CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0);
     CloseHandle(t);
@@ -132,6 +152,77 @@ static void special(void)
     CHECK(VirtualLock(p + 0x400000, 0x10000) && VirtualFree(p, 0, MEM_RELEASE));
 }
 
+/* Another process writes with what it remembers of our writable ranges (WriteProcessMemory). Bug: it was told of the free only when the
+ * old pages were gone, and until then wrote into the free range (x64; on i386 nothing is mapped there) */
+static int poke(char **arg)
+{
+    HANDLE h = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_VM_OPERATION, FALSE, strtoul(arg[0], NULL, 16));
+    void *at = (void *)(ULONG_PTR)strtoull(arg[1], NULL, 16);
+    SIZE_T n;
+    if (!h || !WriteProcessMemory(h, at, "a", 1, &n)) return 2;
+    SetEvent((HANDLE)(ULONG_PTR)strtoull(arg[2], NULL, 16));
+    WaitForSingleObject((HANDLE)(ULONG_PTR)strtoull(arg[3], NULL, 16), 20000);
+    return WriteProcessMemory(h, at, "b", 1, &n) ? 1 : 0;
+}
+static void foreign_write(void)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE done = CreateEventW(&sa, FALSE, FALSE, NULL), again = CreateEventW(&sa, FALSE, FALSE, NULL);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    char exe[MAX_PATH], line[MAX_PATH + 100];
+    DWORD code;
+    what = "write of another process"; mode = RELEASE; result = FALSE; ready = go = inside = 0;
+    CHECK((range = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) != NULL);
+    fill(range, SIZE);
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(line, sizeof line, "\"%s\" poke %lx %llx %llx %llx", exe, (unsigned long)GetCurrentProcessId(), (unsigned long long)(ULONG_PTR)(range + 0x3000),
+             (unsigned long long)(ULONG_PTR)done, (unsigned long long)(ULONG_PTR)again);
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);   /* (before the first write: any change of our memory makes the writer ask again) */
+    CHECK(t);
+    while (!ready) {}
+    CHECK(CreateProcessA(exe, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+    HANDLE either[2] = { done, pi.hProcess };
+    CHECK(WaitForMultipleObjects(2, either, FALSE, 20000) == WAIT_OBJECT_0 && range[0x3000] == 'a');
+    go = 1;
+    while (state(range) != MEM_FREE) {}
+    SetEvent(again);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+    printf("%s: %lu\n", what, (unsigned long)code);
+    CHECK(code == 0);
+    SetEvent(leave);
+    CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0 && result);
+    CloseHandle(t); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(done); CloseHandle(again);
+}
+
+/* how often the runtime tried to move pages (0), and in how many steps it freed moved ones (1) */
+static DWORD count(int which)
+{
+    DWORD (WINAPI *hook)(void *, void *, DWORD) = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "TitaniaSehGuardTest");
+    CHECK(hook);
+    DWORD n = hook(NULL, (void *)(ULONG_PTR)which, 0x7E570008);
+    CHECK(n != 0xFFFFFFFF);
+    return n;
+}
+/* A view of 4 GB (i386: 512 MB, there has to be room for it a second time) with 16 pages in it. Bug: the work was one step per 2 MB of address space */
+static void sparse(BOOL refused)
+{
+    const ULONGLONG size = sizeof(void *) == 8 ? 4ull << 30 : 512ull << 20;
+    what = refused ? "sparse view, not moved" : "sparse view";
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, NULL);
+    CHECK(s);
+    BYTE *p = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(p);
+    for (int i = 0; i < 16; i++) p[(SIZE_T)(size / 16) * i] = 1;
+    DWORD moves = count(0), steps = count(1);
+    CHECK(UnmapViewOfFile(p));
+    moves = count(0) - moves; steps = count(1) - steps;
+    printf("%s: %lu moves, %lu steps\n", what, (unsigned long)moves, (unsigned long)steps);
+    CHECK(moves == 1);   /* bug: on a kernel that never moves pages it was tried again for each half, down to 2 MB */
+    CHECK(refused ? steps == 0 : steps >= 1 && steps <= 65);
+    CloseHandle(s);
+}
+
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
 static int cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
 static void timing(void)
@@ -160,9 +251,17 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "time")) { timing(); return 0; }
     leave = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (argc > 1) { run(atoi(argv[1]) % MODES, FALSE); return 0; }
+    if (argc > 5 && !strcmp(argv[1], "poke")) return poke(argv + 2);
+    if (argc > 1 && !strcmp(argv[1], "refused")) { sparse(TRUE); special(); printf("VM FREE REFUSED OK\n"); return 0; }
+    if (argc > 1) {
+        int m = atoi(argv[1]);
+        if (m < MODES) run(m, FALSE); else if (m == MODES) foreign_write(); else sparse(FALSE);
+        return 0;
+    }
     for (int m = 0; m < MODES; m++) { run(m, FALSE); if (m == RELEASE || m == UNMAP) run(m, TRUE); }
     special();
+    foreign_write();
+    sparse(FALSE);
     printf("VM FREE UNLOCKED OK\n");
     return 0;
 }

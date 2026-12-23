@@ -2760,6 +2760,17 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
  * 9 ms, 18 ms for a view of 256 MB: a stutter). mremap moves the page tables elsewhere in microseconds and leaves the range
  * mapped and empty, so nothing else changes under the lock and nobody sees anything unfinished after it. (In those
  * microseconds a late access of another thread reads zeros; a late write is dropped with the range.) */
+static unsigned vm_away_count[2];   /* (tests) how often a move was tried, and in how many steps moved pages were freed */
+DWORD tt_test_vm_away(uintptr_t which)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    return h && !strcmp(h, "1") ? __atomic_load_n(&vm_away_count[which & 1], __ATOMIC_RELAXED) : 0xFFFFFFFF;
+}
+static int vm_away_test(void)   /* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7 */
+{
+    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : 0; }();
+    return v;
+}
 struct vm_away {
     static constexpr size_t LARGE = 4u << 20, TABLE = 2u << 20;   /* below LARGE, freeing takes hardly longer than moving */
     struct { void *at; size_t size; } part[16];
@@ -2778,10 +2789,11 @@ struct vm_away {
     __attribute__((noinline, cold)) void take_mapped(void *a, size_t size)
     {
         /* a free place, aligned like the range (whole page tables move then). Only a hint: MREMAP_FIXED that fails can leave a
-         * hole, which another thread's mapping may fill */
-        void *room = mmap(NULL, size + TABLE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+         * hole, which another thread's mapping may fill. i386: not out of the last 256 MB, which others may want meanwhile */
+        const size_t space = size + TABLE + (sizeof(void *) == 4 ? 256u << 20 : 0);
+        void *room = mmap(NULL, space, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (room == MAP_FAILED) return;
-        munmap(room, size + TABLE);
+        munmap(room, space);
         int had = n;
         move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
         if (!had && n) tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
@@ -2790,22 +2802,40 @@ private:
     void move(uintptr_t a, uintptr_t to, size_t size)
     {
         if (n == (int)std::size(part)) return;
-        long p = syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
-        if (p != -1) { part[n++] = { (void *)p, size }; return; }
-        if (size < LARGE) return;   /* what stays is freed under the lock, as is everything on a kernel without this */
-        size_t half = (size / 2 + TABLE - 1) & ~(TABLE - 1);   /* several mappings: piece by piece */
+        __atomic_fetch_add(&vm_away_count[0], 1, __ATOMIC_RELAXED);
+        tt_vm_hide_range((void *)to, size);   /* (first: a program that walks its address space must not find the pages there) */
+        errno = EINVAL;
+        long p = vm_away_test() == 2 ? -1 : syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
+        const bool pieces = p == -1 && errno == EFAULT;   /* several mappings */
+        if (p != (long)to) tt_vm_unhide_range((void *)to, size);
+        if (p != -1) {
+            if (p != (long)to) tt_vm_hide_range((void *)p, size);
+            part[n++] = { (void *)p, size };
+            return;
+        }
+        if (!pieces || size < LARGE) return;   /* what stays is freed under the lock, as is everything on a kernel without this */
+        size_t half = (size / 2 + TABLE - 1) & ~(TABLE - 1);
         move(a, to, half);
         move(a + half, to + half, size - half);
     }
     __attribute__((noinline, cold)) void drop()
     {
-        static const bool pause = [] { const char *m = getenv("TITANIA_VM_TEST"); return m && !strcmp(m, "pause"); }();
-        if (pause) { timespec ts = { 0, 200000000 }; nanosleep(&ts, NULL); }   /* (tests: what others can do meanwhile) */
+        vm_changed();   /* (not only after the slow part: another process writes into what it remembers until it sees this) */
+        if (vm_away_test() == 1) { timespec ts = { 0, 200000000 }; nanosleep(&ts, NULL); }   /* (tests: what others can do meanwhile) */
         for (int i = 0; i < n; i++) {
             /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
-             * 6.17 it lets them in between two steps) */
-            for (size_t o = 0; o < part[i].size; o += TABLE) madvise((char *)part[i].at + o, std::min(TABLE, part[i].size - o), MADV_DONTNEED);
+             * 6.17 it lets them in between two steps). At most 65 steps, however little of the range is in use, and none ends
+             * within a huge page */
+            uintptr_t p = (uintptr_t)part[i].at;
+            const uintptr_t e = p + part[i].size, step = (part[i].size / 64 + TABLE - 1) & ~(TABLE - 1);
+            for (uintptr_t next; p < e; p = next) {
+                const uintptr_t d = step - p % step;
+                next = e - p > d ? p + d : e;
+                madvise((void *)p, next - p, MADV_DONTNEED);
+                __atomic_fetch_add(&vm_away_count[1], 1, __ATOMIC_RELAXED);
+            }
             munmap(part[i].at, part[i].size);
+            tt_vm_unhide_range(part[i].at, part[i].size);
         }
         tt_nosuspend_leave();
     }
