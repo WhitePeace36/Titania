@@ -13,6 +13,7 @@
 #include "msi.h"
 #include "util/file_save.h"
 #include "util/pe_view.h"
+#include "util/reg_list.h"
 #include "util/oleaut_decl.h"
 #include "cab.h"
 #include "com_server.h"
@@ -2509,7 +2510,12 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     } else {
         /* the service's key goes with it (Parameters, Environment...: review 189 M1); the undo of this tree runs
          * after the service's, over the key the recreated service has */
-        if (!rb_reg_tree(reg_root(2), u"SYSTEM\\CurrentControlSet\\Services\\" + name, 0)) {
+        bool saved;
+        {
+            tt_reg_system installer_;   /* Windows' installer runs as LocalSystem: it reads what programs may not */
+            saved = rb_reg_tree(reg_root(2), u"SYSTEM\\CurrentControlSet\\Services\\" + name, 0);
+        }
+        if (!saved) {
             if (p) { p->log("DeleteServices: %s: its key cannot be read", u8(name).c_str()); r = fail(p, u"Service " + name + u" could not be deleted."); }
             svc_close(svc);
             svc_close(scm);
@@ -2630,14 +2636,18 @@ static UINT registry_error(Package *p, const ustr &key, const ustr &name)
     p->log("Registry: writing %s\\%s failed", u8(key).c_str(), u8(name).c_str());
     return fail(p, u"Error 1406. Could not write value " + name + u" to key " + key + u". Verify that you have sufficient access to that key, or contact your support personnel.");
 }
-static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
+/* *err: why the value cannot be read (0 when it is not there): what is written back must hold the old entries */
+static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const ustr &name, DWORD view, LONG *err)
 {
+    SysWrite sys_;
     std::vector<ustr> out;
     HKEY_ h = nullptr;
     typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
     typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HKEY_);
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
+    LONG o = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    if (err) *err = tt_reg_gone(o) ? 0 : o;
+    if (o) return out;
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
     if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2 && size <= 64u * 1024u * 1024u) {
@@ -2725,7 +2735,9 @@ static UINT act_write_registry(Package *p)
             schedule(p, [p, root, key, name, view, lead, trail, items]() {
                 std::vector<ustr> res;
                 if (lead != trail) {
-                    std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view);
+                    LONG unreadable;
+                    std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view, &unreadable);
+                    if (unreadable) return registry_error(p, key, name);
                     if (lead) {
                         res = cur;
                         for (auto &it : items) {
@@ -2804,7 +2816,9 @@ static UINT act_remove_registry(Package *p)
                         i = j;
                     }
                     schedule(p, [root, key, name, view, drop]() {
-                        std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view), kept;
+                        LONG unreadable;
+                        std::vector<ustr> cur = reg_read_multi_sz(root, key, name, view, &unreadable), kept;
+                        if (unreadable) return (UINT)ERROR_SUCCESS;
                         for (auto &e : cur) {
                             bool rem = false;
                             for (auto &d : drop) if (ieq(e, d)) { rem = true; break; }
@@ -2939,7 +2953,9 @@ static UINT act_environment(Package *p, bool remove)
             }
             schedule(p, [root, key, name, value, part, append, prepend, is_part, create_only]() {
                 ustr old, v = value;
-                bool had = reg_get_str(root, key, name, old);
+                LONG unreadable;
+                bool had = reg_get_str(root, key, name, old, REG_VIEW64, &unreadable);
+                if (unreadable) return (UINT)ERROR_SUCCESS;   /* (what it would be added to is not known) */
                 if (create_only && had && !is_part) return (UINT)ERROR_SUCCESS;
                 if (is_part) {
                     if (part.empty()) return (UINT)ERROR_SUCCESS;
@@ -4390,7 +4406,9 @@ static UINT act_publish_components(Package *p, bool remove)
         ustr desc = b85_prod + r->str(5) + u">" + b85_comp;
         if (!r->null(4) && !r->str(4).empty()) desc += r->str(4);
         schedule(p, [root, key, qual, desc]() {
-            std::vector<ustr> cur = reg_read_multi_sz(root, key, qual, 0);
+            LONG unreadable;
+            std::vector<ustr> cur = reg_read_multi_sz(root, key, qual, 0, &unreadable);
+            if (unreadable) return (UINT)ERROR_SUCCESS;
             if (std::none_of(cur.begin(), cur.end(), [&](const ustr &e) { return e == desc; })) cur.push_back(desc);
             ustr buf;
             for (auto &it : cur) { buf += it; buf.push_back(u'\0'); }

@@ -540,7 +540,8 @@ HKEY_ reg_root(int root);                         /* 0 HKCR, 1 HKCU, 2 HKLM, 3 H
 bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view = REG_VIEW64);
 bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, DWORD view = REG_VIEW64);
 bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view = REG_VIEW64);
-bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64);
+/* *err: why the key cannot be read (0 when it is not there) */
+bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64, LONG *err = nullptr);
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 /* a Windows Installer system policy (Software\\Policies\\Microsoft\\Windows\\Installer): the user's, else the machine's */
 bool installer_policy(const ustr &name, ustr &v);
@@ -562,7 +563,16 @@ struct MachineWrites {
     MachineWrites(const MachineWrites &) = delete;
     MachineWrites &operator=(const MachineWrites &) = delete;
 };
-std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* tt_reg_system (titania.h) for a per-machine package's action only; reads too: what a delete or write is based on is
+ * read with the same rights, or a list that programs may not read would count as empty */
+struct SysWrite {
+    bool on = machine_writes != 0;
+    SysWrite() { if (on) tt_reg_sys++; }
+    ~SysWrite() { if (on) tt_reg_sys--; }
+    SysWrite(const SysWrite &) = delete;
+    SysWrite &operator=(const SysWrite &) = delete;
+};
+std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64, LONG *err = nullptr);
 /* whether the package is a 64-bit one (its Template summary property names a 64-bit platform) */
 bool package_64bit(Package *p);
 /* host paths */
