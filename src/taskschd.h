@@ -70,6 +70,7 @@ std::string utf16_file_to_utf8(const std::vector<uint8_t> &b);   /* BOM / encodi
 bool parse_bool(const std::string &s, bool *v);
 bool parse_duration(const std::string &s, int64_t *secs);   /* ISO 8601 PnYnMnDTnHnMnS */
 bool parse_time(const std::string &s, int64_t *t);          /* xs:dateTime, local without a zone */
+int64_t wall_time(int Y, int M, int D, int h, int m, int s);   /* local; an impossible one rolls over */
 bool parse_systime(const WORD st[8], int64_t *t);           /* a SYSTEMTIME, local; false: not a date Windows has */
 std::string format_time(int64_t t);                         /* local, "YYYY-MM-DDTHH:MM:SS" */
 int days_in_month(int year, int month);                     /* month 1-12 */

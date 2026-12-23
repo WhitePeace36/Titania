@@ -1794,16 +1794,22 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     {
         if (!start || !count || !times) return E_POINTER;
         *times = nullptr;
-        /* bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one, and a 13th month rolled over */
-        int64_t a, b = TS_NEVER;
-        if (!parse_systime(&start->y, &a) || (end && !parse_systime(&end->y, &b))) return E_INVALIDARG;
-        a--;
+        /* bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one. An impossible date rolls over
+         * (what Windows does with one is not recorded) */
+        auto at = [](const SYSTEMTIME_ &s) { return wall_time(s.y, s.m, s.d, s.h, s.mi, s.s); };
+        int64_t a = at(*start) - 1, b = end ? at(*end) : TS_NEVER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         DWORD want = *count ? *count : 0xFFFFFFFF;
         std::vector<int64_t> got;
+        std::vector<std::pair<Node *, int64_t>> each;   /* a trigger and its next run, which holds until it is over */
+        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) each.push_back({ k, TS_NEVER });
         while (got.size() < want && got.size() < 100000) {
-            int64_t x = next(t, a);
+            int64_t x = TS_NEVER;
+            for (auto &[k, at] : each) {
+                if (at <= a || at == TS_NEVER) at = next_fire(k, a);
+                x = std::min(x, at);
+            }
             if (x == TS_NEVER || x > b) break;
             got.push_back(x); a = x;
         }

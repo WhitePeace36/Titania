@@ -367,13 +367,17 @@ int days_in_month(int y, int m)
     static const int d[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : d[m - 1];
 }
-/* M6: digits only (%4d took a sign or a space), the day within its month (2026-02-31 was March 3), zone offsets in range */
-/* a wall clock time -> seconds: checked by the caller, so there always is one */
-static int64_t wall_time(int Y, int M, int D, int h, int m, int sec)
+/* a wall clock time -> seconds. One that does not exist rolls over (a 13th month is the next January, a time the clocks
+ * skip is as much later); one that comes twice is the first. (Bug: mktime() answers both by the call before it.) */
+int64_t wall_time(int Y, int M, int D, int h, int m, int sec)
 {
-    struct tm tm = {};
-    tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D; tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec; tm.tm_isdst = -1;
-    return tt_mktime64(&tm);
+    int64_t months = Y * 12LL + M - 1, y = months >= 0 ? months / 12 : (months - 11) / 12;
+    int64_t utc = (tt_days_from_civil(y, (int)(months - y * 12) + 1, 1) + D - 1) * 86400 + h * 3600LL + m * 60 + sec;
+    auto off = [](int64_t t) -> int64_t { struct tm tm; return tt_localtime64(t, &tm) ? tm.tm_gmtoff : 0; };
+    tzset();   /* the host's zone may have changed; localtime_r() does not look */
+    int64_t before = off(utc - 86400), after = off(utc + 86400);   /* (every zone is within 14 hours) */
+    if (before != after && off(utc - before) != before && off(utc - after) == after) return utc - after;
+    return utc - before;
 }
 bool parse_systime(const WORD st[8], int64_t *t)
 {
@@ -381,6 +385,7 @@ bool parse_systime(const WORD st[8], int64_t *t)
     *t = wall_time(st[0], st[1], st[3], st[4], st[5], st[6]);
     return true;
 }
+/* M6: digits only (%4d took a sign or a space), the day within its month (2026-02-31 was March 3), zone offsets in range */
 bool parse_time(const std::string &s, int64_t *t)
 {
     if (!digits(s, 0, 4) || s.size() < 10 || s[4] != '-' || !digits(s, 5, 2) || s[7] != '-' || !digits(s, 8, 2)) return false;
@@ -605,6 +610,8 @@ int64_t next_fire(Node *t, int64_t after, bool starts_only)
         constexpr int64_t kMaxBack = 366 * 8 + 2;
         int64_t step_days = type == TT_DAILY ? every : 7 * every;
         int64_t back = (dur ? std::min<int64_t>(dur / 86400 + 2, kMaxBack) : step_days) + 1;
+        /* without repetitions an earlier day matters only where a late time in a clock change's gap falls on the next day */
+        if (!iv) back = hms >= 20 * 3600;
         int64_t first = std::max(d0, da - back), sunday0 = d0 - st.tm_wday;
         for (int64_t d = first; d <= std::max(da, d0) + 7 * every + 1; d++) {
             if (type == TT_DAILY) { if ((d - d0) % every) continue; }
