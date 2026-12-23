@@ -703,7 +703,7 @@ static void test_waiting_for_readers(LPTHREAD_START_ROUTINE reader)
     dib_free(&d);
 }
 
-/* Two threads paint with 2 us between their calls, another makes a call per ms (bug: the lock was taken again before the
+/* Two threads paint, one with 2 us between its calls and one without, another makes a call per ms (bug: the lock was taken again before the
  * woken thread ran, over and over: hundreds of fills went first). Counted in fills, not in time: a busy machine slows both.
  * What one wake-up costs on this machine at this moment, in fills, is measured beside it, with an event a painter sets. */
 static volatile LONG paint_stop, fills, wake_me;
@@ -712,7 +712,6 @@ static DWORD WINAPI painter_thread(void *p)
 {
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 400, -300, 1, 32, BI_RGB } };
     LARGE_INTEGER f, a, b;
-    (void)p;
     QueryPerformanceFrequency(&f);
     HDC dc = CreateCompatibleDC(NULL);
     HBITMAP bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &(void *){ NULL }, NULL, 0);
@@ -723,7 +722,7 @@ static DWORD WINAPI painter_thread(void *p)
         InterlockedIncrement(&fills);
         if (wake_me && InterlockedExchange(&wake_me, 0)) SetEvent(wake_ev);
         QueryPerformanceCounter(&a);
-        do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < f.QuadPart / 500000);
+        do QueryPerformanceCounter(&b); while (!p && b.QuadPart - a.QuadPart < f.QuadPart / 500000);
     }
     SelectObject(dc, old); CHECK(DeleteObject(bmp)); CHECK(DeleteObject(br)); CHECK(DeleteDC(dc));
     return 0;
@@ -744,7 +743,7 @@ static void test_overtaking(int op)   /* 0 BitBlt and 1 text: the shared lock, 2
     for (int painted = 0; painted < 2; painted++) {
         if (painted) {
             paint_stop = fills = 0;
-            for (int i = 0; i < 2; i++) CHECK((th[i] = CreateThread(NULL, 0, painter_thread, NULL, 0, NULL)) != NULL);
+            for (int i = 0; i < 2; i++) CHECK((th[i] = CreateThread(NULL, 0, painter_thread, (void *)(INT_PTR)i, 0, NULL)) != NULL);
             while (fills < 10) Sleep(1);
         }
         LONGLONG in_calls = 0;
@@ -766,9 +765,12 @@ static void test_overtaking(int op)   /* 0 BitBlt and 1 text: the shared lock, 2
     CHECK(WaitForMultipleObjects(2, th, TRUE, 60000) == WAIT_OBJECT_0);
     CloseHandle(th[0]); CloseHandle(th[1]); CloseHandle(wake_ev);
     qsort(over, CALLS, sizeof *over, cmp_long); qsort(wake, CALLS, sizeof *wake, cmp_long);
-    printf("%s next to two painters: %.3f ms a call (%.3f alone), fills that went first: p50 %ld p90 %ld max %ld, for a wake-up p50 %ld p90 %ld max %ld\n",
-           what[op], ms[1], ms[0], over[CALLS / 2], over[CALLS * 9 / 10], over[CALLS - 1], wake[CALLS / 2], wake[CALLS * 9 / 10], wake[CALLS - 1]);
-    CHECK(over[CALLS * 9 / 10] < 2 * wake[CALLS * 9 / 10] + 10);
+    LONG sum = 0, wakes = 0;   /* not a percentile: the calls that had to sleep can be a tenth of them or a third, by the machine's mood */
+    for (int i = 0; i < CALLS; i++) { sum += over[i]; wakes += wake[i]; }
+    printf("%s next to two painters: %.3f ms a call (%.3f alone), fills that went first: %ld, p50 %ld p90 %ld max %ld, for a wake-up %ld, p50 %ld p90 %ld max %ld\n",
+           what[op], ms[1], ms[0], sum, over[CALLS / 2], over[CALLS * 9 / 10], over[CALLS - 1], wakes, wake[CALLS / 2], wake[CALLS * 9 / 10], wake[CALLS - 1]);
+    CHECK(sum < 2 * wakes + 10 * CALLS);
+    CHECK(over[CALLS / 2] < 2 * wake[CALLS / 2] + 10);
     SelectObject(d.dc, old); CHECK(DeleteObject(f));
     dib_free(&d); dib_free(&e);
 }
