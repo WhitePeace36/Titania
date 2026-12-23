@@ -294,16 +294,32 @@ static DWORD WINAPI con_read_thread(void *a)
     c->err = GetLastError();
     return 0;
 }
-/* "ttysplit" (a non-canonical terminal, read a byte at a time, typed "x\xc3" then 5 s later "\xa9y\r"): a line read
- * cancelled in the middle of the UTF-8 character keeps the bytes it took; the next read returns the whole line */
+/* argv[2] of "tty" and "ttysplit": a directory shared with whoever types; mark tells it NAME, the typist's own marks are awaited */
+static const char *share;
+static void mark(const char *name)
+{
+    char p[MAX_PATH];
+    if (!share) return;
+    snprintf(p, sizeof p, "%s/%s", share, name);
+    CloseHandle(CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+}
+/* "ttysplit" (a non-canonical terminal, read a byte at a time, typed "x\xc3" once "reading" is there, and "\xa9y\r" after
+ * "cancelled"): a line read cancelled in the middle of the UTF-8 character keeps the bytes it took; the next read returns the
+ * whole line */
 static int test_split(HANDLE in)
 {
+    char typed[MAX_PATH];
     struct con_read c = { in, 0, 0, TRUE, 0 };
     HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
     while (!c.started) Sleep(1);
-    Sleep(2500);   /* "x\xc3" has arrived and was taken */
+    mark("reading");
+    snprintf(typed, sizeof typed, "%s/typed", share);
+    for (int i = 0; i < 2000 && GetFileAttributesA(typed) == INVALID_FILE_ATTRIBUTES; i++) Sleep(10);
+    CHECK(GetFileAttributesA(typed) != INVALID_FILE_ATTRIBUTES);
+    Sleep(1500);   /* "x\xc3" has gone through script(1) and the terminal and was taken: nothing here shows when */
     CHECK(CancelSynchronousIo(t));
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && !c.ok && c.err == ERROR_OPERATION_ABORTED);
+    mark("cancelled");
     CloseHandle(t);
     WCHAR w[16]; DWORD got = 0;
     CHECK(ReadConsoleW(in, w, 16, &got, NULL));
@@ -315,7 +331,8 @@ int main(int argc, char **argv)
 {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
     INPUT_RECORD rec[32]; DWORD n = 0;
-    if (argc > 1 && !strcmp(argv[1], "ttysplit")) return test_split(in);
+    if (argc > 2) share = argv[2];
+    if (argc > 2 && !strcmp(argv[1], "ttysplit")) return test_split(in);
     if (argc < 2 || strcmp(argv[1], "tty")) {
         /* stdin is not a terminal here: no console input buffer */
         SetLastError(0);
@@ -354,7 +371,7 @@ int main(int argc, char **argv)
     while (seen < 5 && GetTickCount() - t0 < 15000) {
         DWORD avail = 0;
         CHECK(GetNumberOfConsoleInputEvents(in, &avail));
-        if (!avail) { Sleep(20); continue; }
+        if (!avail) { mark("reading"); Sleep(20); continue; }
         CHECK(PeekConsoleInputW(in, rec, 1, &n) && n == 1);
         DWORD again = 0;
         CHECK(GetNumberOfConsoleInputEvents(in, &again) && again >= avail);                     /* peeking does not remove */
