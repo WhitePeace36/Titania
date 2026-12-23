@@ -2780,7 +2780,8 @@ static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep
 static uint32_t vm_away_begun, vm_away_done;
 uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
- * running are waited for), and it may try once more. Not with mem_lock, or any other lock that a free takes after it. */
+ * running are waited for), and it may try again. Other pages may have been moved meanwhile: the callers go on until this is false,
+ * 8 times at most. Not with mem_lock, or any other lock that a free takes after it. */
 bool tt_vm_away_wait(uint32_t seen)
 {
     if (sizeof(void *) == 8) return false;
@@ -3023,9 +3024,11 @@ static void *vm_map_try(void *addr, size_t size, int prot, unsigned flags)
 }
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 {
-    const uint32_t seen = tt_vm_away_seen();
-    void *p = vm_map_try(addr, size, prot, flags);
-    return p || !tt_vm_away_wait(seen) ? p : vm_map_try(addr, size, prot, flags);
+    for (int round = 1;; round++) {
+        const uint32_t seen = tt_vm_away_seen();
+        void *p = vm_map_try(addr, size, prot, flags);
+        if (p || round == 8 || !tt_vm_away_wait(seen)) return p;
+    }
 }
 void tt_vm_unmap(void *addr, size_t size)
 {
@@ -3261,9 +3264,11 @@ static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t ali
 }
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
-    const uint32_t seen = tt_vm_away_seen();
-    uintptr_t a = vm_find_try(size, lo, hi, align, top_down);
-    return a || !tt_vm_away_wait(seen) ? a : vm_find_try(size, lo, hi, align, top_down);
+    for (int round = 1;; round++) {
+        const uint32_t seen = tt_vm_away_seen();
+        uintptr_t a = vm_find_try(size, lo, hi, align, top_down);
+        if (a || round == 8 || !tt_vm_away_wait(seen)) return a;
+    }
 }
 /* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
 static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
@@ -3691,15 +3696,16 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
          * requested pages of an unaligned addr); beyond_limit above keeps addr + bytes from wrapping */
         uintptr_t base = (uintptr_t)addr & ~0xFFFFul;
         if (addr) size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - base;
-        const uint32_t seen = tt_vm_away_seen();
-        res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
-        if (sizeof(void *) == 4 && !res) {
+        for (int round = 1;; round++) {
+            const uint32_t seen = tt_vm_away_seen();
+            res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+            if (sizeof(void *) == 8 || res || round == 8) break;
             const int e = errno;
             mem_lock_leave();
             const bool again = tt_vm_away_wait(seen);
             mem_lock_enter();
             errno = e;
-            if (again) res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+            if (!again) break;
         }
     }
     mem_lock_leave();

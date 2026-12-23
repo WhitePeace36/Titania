@@ -231,11 +231,18 @@ static void sparse(BOOL refused)
 }
 
 /* i386 (large address aware): the whole address space is in use but for one hole. Bugs: with 24 MB the pages were moved into it, and until
- * they were freed another thread could not allocate 20 MB; with 300 MB there is room for them, but not for 290 MB beside them */
-enum { PLAIN, VIEW, ALIGNED };
+ * they were freed another thread could not allocate 20 MB; with 300 MB there is room for them, but not for 290 MB beside them
+ * (TWICE: nor after the wait, when the next range has been freed meanwhile) */
+enum { PLAIN, VIEW, ALIGNED, TWICE };
+static DWORD WINAPI free_another(void *p)
+{
+    while (!inside) {}
+    Sleep(50);   /* (the allocation waits for the first range's pages, 200 ms) */
+    return (DWORD)VirtualFree(p, 0, MEM_RELEASE);
+}
 static void full(SIZE_T hole_mb, SIZE_T want_mb, int how, DWORD moved)
 {
-    static const char *const whats[] = { "full address space", "full address space, view", "full address space, VirtualAlloc2" };
+    static const char *const whats[] = { "full address space", "full address space, view", "full address space, VirtualAlloc2", "full address space, two ranges freed" };
     const BOOL view = how == VIEW;
     MEM_ADDRESS_REQUIREMENTS req = { NULL, NULL, 0x10000 };
     MEM_EXTENDED_PARAMETER param = { { MemExtendedParameterAddressRequirements, 0 }, { 0 } };
@@ -246,9 +253,14 @@ static void full(SIZE_T hole_mb, SIZE_T want_mb, int how, DWORD moved)
     param.Pointer = &req;
     what = whats[how]; mode = RELEASE; result = FALSE; ready = go = inside = 0;
     CHECK((range = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) != NULL);
-    void *between = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS), *hole = VirtualAlloc(NULL, hole_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
+    void *between = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS), *apart = NULL;
+    BYTE *another = how == TWICE ? VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) : NULL;
+    if (another) apart = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    void *hole = VirtualAlloc(NULL, hole_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
+    HANDLE t2 = NULL;
     CHECK(between && hole);
     fill(range, SIZE);
+    if (how == TWICE) { CHECK(another && apart); fill(another, SIZE); CHECK((t2 = CreateThread(NULL, 0, free_another, another, 0, NULL)) != NULL); }
     HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     CHECK(t);
     while (!ready) {}
@@ -266,8 +278,10 @@ static void full(SIZE_T hole_mb, SIZE_T want_mb, int how, DWORD moved)
     SetEvent(leave);
     CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0 && result);
     CloseHandle(t);
+    if (t2) { DWORD freed; CHECK(WaitForSingleObject(t2, 20000) == WAIT_OBJECT_0 && GetExitCodeThread(t2, &freed) && freed); CloseHandle(t2); }
     if (view) { UnmapViewOfFile(p); CloseHandle(section); } else VirtualFree(p, 0, MEM_RELEASE);
     VirtualFree(between, 0, MEM_RELEASE);
+    if (apart) VirtualFree(apart, 0, MEM_RELEASE);
     while (chunks) VirtualFree(chunk[--chunks], 0, MEM_RELEASE);
 }
 
@@ -348,6 +362,7 @@ int main(int argc, char **argv)
         if (argc < 3 || atoi(argv[2]) == 1) full(300, 290, PLAIN, 1);
         if (argc < 3 || atoi(argv[2]) == 2) full(300, 290, VIEW, 1);
         if (argc < 3 || atoi(argv[2]) == 3) full(300, 290, ALIGNED, 1);
+        if (argc < 3 || atoi(argv[2]) == 4) full(300, 290, TWICE, 2);
         printf("VM FREE FULL OK\n");
         return 0;
     }

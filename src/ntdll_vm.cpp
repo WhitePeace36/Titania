@@ -371,9 +371,11 @@ uintptr_t find_gap_once(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, b
 }
 uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down = false)
 {
-    const uint32_t seen = tt_vm_away_seen();
-    uintptr_t at = find_gap_once(lo, hi, size, align, top_down);
-    return at || !tt_vm_away_wait(seen) ? at : find_gap_once(lo, hi, size, align, top_down);   /* (freed pages take address space for a moment) */
+    for (int round = 1;; round++) {   /* (freed pages take address space for a moment) */
+        const uint32_t seen = tt_vm_away_seen();
+        uintptr_t at = find_gap_once(lo, hi, size, align, top_down);
+        if (at || round == 8 || !tt_vm_away_wait(seen)) return at;
+    }
 }
 /* where the last placed allocation ended, and its limits: three words, read and written without a lock (a
  * mixed set is only a wrong guess: the address is checked against the caller's limits and mapped without

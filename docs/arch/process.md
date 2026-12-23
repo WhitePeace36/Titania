@@ -134,7 +134,7 @@ process and its children always see each other.
     threads' `VirtualAlloc` & co. do not wait for that (64 MB: 0.1 ms instead of 2 to 9 ms). The place the pages are moved to is
     hidden from `VirtualQuery`. Not for ranges the kernel cannot move, and on i386 not where 256 MB would not stay free beside it,
     nor before Linux 6.11, where the kernel cannot tell.
-    An i386 allocation that finds no room waits for the moves that are running and tries once more.
+    An i386 allocation that finds no room waits for the moves that are running and tries again, up to 8 times.
   - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
     `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses
     (`vm.max_map_count`), anonymous memory is dropped and closed in place instead; a range for which that
