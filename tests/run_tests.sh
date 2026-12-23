@@ -3920,6 +3920,7 @@ run "test_reg_lists_1440 (III: the user's environment, read at the start of a pr
   rc=0; for i in 1 2 3; do ../titania test_reg_lists_1440.exe envcheck || rc=1; done
   touch "$d/stop"; wait $p || rc=1; ../titania --kill-prefix "$d/pfx" >/dev/null; rm -rf "$d"; [ $rc = 0 ] && echo "ENVIRONMENT TEST OK"; exit $rc'
 run "test_small_batch2_1440 (an array an IMallocSpy moved in a remote call; task run times after 2038, far ahead, long ago and invalid; Last-Modified after 2038; copies of power schemes; D3DKMT records of two processes; the DirectShow position while pausing; OpenGL into memory that goes away)" "TEST_SMALL_BATCH2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_small_batch2_1440.exe
+run "test_small_batch2_1440 (an array an IMallocSpy moved in a remote call; task run times after 2038, far ahead, long ago and invalid; Last-Modified after 2038; copies of power schemes; D3DKMT records of two processes; the DirectShow position while pausing; OpenGL into memory that goes away)" "TEST_SMALL_BATCH2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TZ=Europe/Berlin ../titania test_small_batch2_1440.exe
 run "test_small_batch2_1440 boot services (a program that ends at once starts the auto-start services, a service's status query does not)" "SMALL BATCH2 SH OK" env TITANIA_STRICT=1 sh ../../tests/small_batch2.sh ../titania
 par_flush
 par_flush_serial

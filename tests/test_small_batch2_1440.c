@@ -6,7 +6,9 @@
  *   kmt      D3DKMT removed the record another process had put under the same name
  *   quartz   the position ran on, then stepped back, while the filters were still pausing or stopping
  *   gl       OpenGL into a D3DKMTCreateDCFromMemory bitmap whose memory another thread takes away
- * tests/small_batch2.sh holds the one about the boot's services (`short` ends at once, `query` asks for a status). */
+ * tests/small_batch2.sh holds the ones about the boot's services (`short` ends at once, `query` asks for a status,
+ * `install` makes the auto-start service whose program is `serve`) and about a stopped process with the lock of the D3DKMT
+ * records (`kmt-held`). */
 #define COBJMACROS
 #include <winsock2.h>
 #include <windows.h>
@@ -241,13 +243,52 @@ static void part_sched(void)
     CHECK(n == 2, "a StartBoundary with blanks: %d runs", n);
     n = sched_runs(DAILY(L"2027-01-01T10:00:00", L"<Enabled> false </Enabled>"), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 0, "a disabled trigger with blanks: %d runs", n);
-    /* dates that do not exist */
-    const SYSTEMTIME bad[] = { DAY(2027, 13, 1), DAY(2027, 0, 1), DAY(2027, 2, 30), DAY(2027, 1, 0), DAY(1600, 1, 1), { 2027, 1, 0, 1, 24, 0, 0, 0 }, { 2027, 1, 0, 1, 0, 60, 0, 0 } };
+    /* impossible dates roll over: what Windows does with them is not recorded */
+    static const struct { SYSTEMTIME bad; WORD month, day; int until; } roll[] = {   /* the first run from it on; the runs until it */
+        { DAY(2027, 13, 1), 1, 1, 365 }, { DAY(2027, 0, 1), 1, 1, 0 }, { DAY(2027, 2, 30), 3, 2, 60 }, { DAY(2027, 1, 0), 1, 1, 0 }, { DAY(1600, 1, 1), 1, 1, 0 },
+        { { 2027, 1, 0, 1, 24, 0, 0, 0 }, 1, 2, 1 }, { { 2027, 1, 0, 1, 0, 600, 0, 0 }, 1, 1, 1 } };
     for (int i = 0; i < 7; i++) {
-        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), bad[i], NULL, 2, &r, &hr);
-        CHECK(n == -1 && hr == E_INVALIDARG, "bad start %d: %d runs, %#lx", i, n, (unsigned long)hr);
-        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), DAY(2027, 1, 1), &bad[i], 2, &r, &hr);
-        CHECK(n == -1 && hr == E_INVALIDARG, "bad end %d: %d runs, %#lx", i, n, (unsigned long)hr);
+        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), roll[i].bad, NULL, 2, &r, &hr);
+        CHECK(n == 2 && hr == S_OK && r.wYear == (i ? 2027 : 2028) && r.wMonth == roll[i].month && r.wDay == roll[i].day && r.wHour == 10,
+              "start %d: %d runs, %#lx, %u-%u-%u", i, n, (unsigned long)hr, r.wYear, r.wMonth, r.wDay);
+        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), DAY(2027, 1, 1), &roll[i].bad, 500, &r, &hr);
+        CHECK(n == roll[i].until && hr == S_FALSE, "end %d: %d runs, %#lx", i, n, (unsigned long)hr);
+    }
+    /* a time that comes twice, whatever time was converted before it */
+    TIME_ZONE_INFORMATION tz;
+    if (GetTimeZoneInformation(&tz) != TIME_ZONE_ID_INVALID && tz.StandardBias == 0 && tz.DaylightBias == -60 && tz.StandardDate.wMonth == 10 && tz.StandardDate.wHour == 3) {   /* TZ=Europe/Berlin */
+        for (int i = 0; i < 2; i++) {
+            n = sched_runs(DAILY(L"2027-01-01T02:30:00", L""), i ? DAY(2027, 10, 30) : DAY(2027, 10, 31), (to = DAY(2027, 11, 1), &to), 0, &r, NULL);
+            CHECK(n == 1 + i, "2:30 as the clocks go back: %d runs", n);
+        }
+    } else printf("sched: no hour that comes twice\n");
+    /* no end and no count: 100,000 runs at most, each as it is alone */
+    static const WCHAR *const all[] = { DAILY(L"2027-01-01T02:30:00", L""),
+        L"<TimeTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><Repetition><Interval>PT1H</Interval></Repetition></TimeTrigger>",
+        L"<CalendarTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>31</Day></DaysOfMonth></ScheduleByMonth></CalendarTrigger>"
+        L"<CalendarTrigger><StartBoundary>2027-01-02T10:00:00</StartBoundary><ScheduleByWeek><DaysOfWeek><Monday/><Friday/></DaysOfWeek></ScheduleByWeek></CalendarTrigger>" };
+    for (int i = 0; i < 3; i++) {
+        IRegisteredTask *t = sched_reg(L"\\SB2A", all[i]);
+        SYSTEMTIME *times = NULL, from = DAY(2027, 1, 1);
+        DWORD cnt = 0, t0 = GetTickCount();
+        hr = t ? IRegisteredTask_GetRunTimes(t, &from, NULL, &cnt, &times) : E_FAIL;
+        uint32_t sum = 2166136261u;
+        t0 = GetTickCount() - t0;
+        for (size_t k = 0; times && k < cnt * sizeof *times; k++) sum = (sum ^ ((BYTE *)times)[k]) * 16777619u;
+        printf("sched: %lu runs in %lu ms, sum %08x\n", cnt, t0, sum);
+        CHECK(hr == S_OK && cnt == 100000, "%d: %#lx, %lu runs", i, (unsigned long)hr, cnt);
+        for (DWORD k = 1; hr == S_OK && k < cnt; k += k < 400 ? 1 : 9973) {
+            SYSTEMTIME *one = NULL, a = times[k - 1];
+            DWORD c = 2;
+            if (i == 1 && a.wHour < 4) continue;   /* (the hour that comes twice in autumn has one name) */
+            HRESULT h = IRegisteredTask_GetRunTimes(t, &a, NULL, &c, &one);
+            int ok = h == S_OK && c == 2 && !memcmp(&one[1], &times[k], sizeof *one);
+            CHECK(ok, "%d, run %lu: %u-%u-%u %u", i, k, times[k].wYear, times[k].wMonth, times[k].wDay, times[k].wHour);
+            if (h >= 0) CoTaskMemFree(one);
+            if (!ok) break;
+        }
+        CoTaskMemFree(times);
+        sched_del(t, L"\\SB2A");
     }
     /* NextRunTime */
     IRegisteredTask *t = sched_reg(L"\\SB2N", DAILY(L"2099-06-01T12:00:00", L""));
@@ -259,9 +300,9 @@ static void part_sched(void)
         SYSTEMTIME a = DAY(2099, 6, 1), e = DAY(2099, 6, 5);
         n = rpc_runs(L"\\SB2N", &a, &e, 10, &hr);
         CHECK(n == 4 && hr == S_OK, "RPC: %d runs, %#lx", n, (unsigned long)hr);
-        n = rpc_runs(L"\\SB2N", &a, &bad[2], 10, &hr);
+        n = rpc_runs(L"\\SB2N", &a, &roll[2].bad, 10, &hr);
         CHECK(n == 0 && hr == E_INVALIDARG, "RPC, bad end: %d runs, %#lx", n, (unsigned long)hr);
-        n = rpc_runs(L"\\SB2N", &bad[0], &e, 10, &hr);
+        n = rpc_runs(L"\\SB2N", &roll[0].bad, &e, 10, &hr);
         CHECK(n == 0 && hr == E_INVALIDARG, "RPC, bad start: %d runs, %#lx", n, (unsigned long)hr);
     }
     sched_del(t, L"\\SB2N");
@@ -398,6 +439,24 @@ static void kmt_write(const WCHAR *path, uint32_t pid)
     CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, &r, sizeof r, &n, NULL), "write %ls: %lu", path, GetLastError());
     CloseHandle(f);
 }
+/* a record made and removed: milliseconds */
+static int kmt_held(void)
+{
+    KMT_ADAPTER a = { L"\\\\.\\DISPLAY1" };
+    KMT_DEVICE d = { 0 };
+    KMT_SYNC2 s = { 0 };
+    WCHAR path[MAX_PATH];
+    kmt("D3DKMTOpenAdapterFromGdiDisplayName")(&a);
+    d.hAdapter = a.hAdapter;
+    kmt("D3DKMTCreateDevice")(&d);
+    s.hDevice = d.hDevice; s.Info.Type = 3; s.Info.Flags = 1;
+    DWORD t0 = GetTickCount();
+    LONG st = kmt("D3DKMTCreateSynchronizationObject2")(&s);
+    CHECK(!st && kmt_path(s.Info.SharedHandle, path), "Create %#lx", (unsigned long)st);
+    CHECK(!kmt("D3DKMTDestroySynchronizationObject")(&s.hSyncObject), "Destroy");
+    printf("held %lu ms\n", GetTickCount() - t0);
+    return fails != 0;
+}
 struct kmt_shared { volatile LONG handle, stop, opens; };
 static int kmt_opener(HANDLE map)
 {
@@ -476,8 +535,20 @@ static HRESULT WINAPI f_qi(IBaseFilter *i, REFIID iid, void **o)
 }
 static ULONG WINAPI f_ref(IBaseFilter *i) { return 2; }
 static HRESULT WINAPI f_clsid(IBaseFilter *i, CLSID *c) { *c = CLSID_Orpc; return S_OK; }
-static HRESULT WINAPI f_stop(IBaseFilter *i) { if (q_slow) Sleep(150); q_state = State_Stopped; return S_OK; }
-static HRESULT WINAPI f_pause(IBaseFilter *i) { if (q_slow) Sleep(150); q_state = State_Paused; return S_OK; }
+/* the graph's position before and after the wait: where Pause and Stop have fixed it */
+static IMediaSeeking *q_ms;
+static LONGLONG q_seen[4];   /* (Stop pauses the filters first) */
+static int q_nseen;
+static void slow_step(void)
+{
+    if (!q_slow) return;
+    for (int k = 0; k < 2; k++) {
+        if (q_nseen < 4) IMediaSeeking_GetCurrentPosition(q_ms, &q_seen[q_nseen++]);
+        if (!k) Sleep(150);
+    }
+}
+static HRESULT WINAPI f_stop(IBaseFilter *i) { slow_step(); q_state = State_Stopped; return S_OK; }
+static HRESULT WINAPI f_pause(IBaseFilter *i) { slow_step(); q_state = State_Paused; return S_OK; }
 static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { q_state = State_Running; return S_OK; }
 static HRESULT WINAPI f_state(IBaseFilter *i, DWORD ms, FILTER_STATE *s) { *s = q_state; return S_OK; }
 static HRESULT WINAPI f_set_clock(IBaseFilter *i, IReferenceClock *c) { return S_OK; }
@@ -522,7 +593,8 @@ static void part_quartz(void)
     for (int stop = 0; stop < 2; stop++) {
         FILTER_STATE st = 9;
         LONGLONG at = 0, held = 0, end = 0;
-        q_last = q_back = q_quit = q_slow = 0;
+        q_last = q_back = q_quit = q_slow = q_nseen = 0;
+        q_ms = ms;
         CHECK(SUCCEEDED(IMediaControl_Run(mc)) && IMediaControl_GetState(mc, 2000, (OAFilterState *)&st) == S_OK && st == State_Running, "run, state %d", st);
         Sleep(60);
         HANDLE th = CreateThread(NULL, 0, position_thread, ms, 0, NULL);
@@ -536,7 +608,10 @@ static void part_quartz(void)
         WaitForSingleObject(th, 5000);
         CloseHandle(th);
         CHECK(!q_back, "%s: the position went back by %ld us", stop ? "stop" : "pause", (long)(q_back / 10));
-        CHECK(at > 0 && held >= at && held - at < 1000000, "%s: at %ld us, held at %ld us", stop ? "stop" : "pause", (long)(at / 10), (long)(held / 10));
+        CHECK(at > 0 && held >= at, "%s: at %ld us, held at %ld us", stop ? "stop" : "pause", (long)(at / 10), (long)(held / 10));
+        CHECK(q_nseen == (stop ? 4 : 2), "%d positions seen", q_nseen);
+        for (int k = 0; k < q_nseen; k++)
+            CHECK(q_seen[k] == held, "%s, the filter's look %d: %ld us, held at %ld us", stop ? "stop" : "pause", k, (long)(q_seen[k] / 10), (long)(held / 10));
         q_slow = 0;
         Sleep(20);
         IMediaSeeking_GetCurrentPosition(ms, &end);
@@ -647,6 +722,15 @@ int main(int argc, char **argv)
         return !ok || !sp.dwProcessId;
     }
     GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (only && !strcmp(only, "install")) {
+        WCHAR cmd[2 * MAX_PATH];
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+        swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" serve", self);
+        return !CreateServiceW(scm, L"Sb2Auto", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    }
+    if (only && !strcmp(only, "serve"))   /* (no dispatcher: that its program was started is all there is to see) */
+        return CreateFileW(L"C:\\sb2-served", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL) == INVALID_HANDLE_VALUE;
+    if (only && !strcmp(only, "kmt-held")) return kmt_held();
     if (only && !strcmp(only, "orpc-server")) return orpc_server((HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 10));
     if (only && !strcmp(only, "kmt-opener")) return kmt_opener((HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 10));
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
