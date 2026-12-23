@@ -59,6 +59,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "util/sig_entry.h"
+#include "frame_trace.h"
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
@@ -2042,6 +2043,7 @@ void tt_syscall_init(const char *exe)
     const char *tr = getenv("TITANIA_TRACE_SYSCALLS");
     tt_trace_syscalls = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
     tt_syscall_record = (tt_trace_syscalls || tt_debug) ? 1 : 0;
+    if (tt_trace_syscalls) tt_trace_gate = 1;   /* (after tt_frame_trace_init) */
     table_init();
 #ifdef __x86_64__
     sud_init(exe);
