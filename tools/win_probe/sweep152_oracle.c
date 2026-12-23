@@ -403,6 +403,7 @@ static void grp_misc(int arg)
     DeleteFileW(P(3, g_n, L"fill.bin"));
     INFO("detach", "%lu", disk(0));
 }
+#ifndef Q_NO_MAIN     /* sweep175_oracle.c takes the helpers */
 static const Group groups[] = {
     { "save_env", grp_env, 0, 0, 5000 },
     { "msi", grp_msi, 0, 0, 25000 },
@@ -415,3 +416,4 @@ int main(int argc, char **argv)
     int r = frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440save");
     return r;
 }
+#endif

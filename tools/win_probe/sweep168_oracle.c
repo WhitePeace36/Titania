@@ -210,7 +210,7 @@ static void grp_refused(int arg)
         HANDLE p, r = NULL, q = NULL; SID_AND_ATTRIBUTES s[2]; PSID wr = NULL, wd = NULL; SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE }; WCHAR key[60], f[MAX_PATH]; HKEY k; char o[400] = ""; BOOL c; DWORD hr = 9, n = 0; DWORD e;
         if (!CASE("token.%s.object_%s", tn[t], dn[d])) continue;
         ConvertStringSidToSidW(L"S-1-5-33", &wr); ConvertStringSidToSidW(L"S-1-1-0", &wd); memset(s, 0, sizeof s); s[0].Sid = t == 2 ? wr : wd; s[1].Sid = wr;
-        _snwprintf(key, 60, L"Software\\q1440wr_%lx", GetTickCount()); ConvertStringSecurityDescriptorToSecurityDescriptorW(kd[d], 1, &sa.lpSecurityDescriptor, NULL); RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_READ, &sa, &k, NULL); RegCloseKey(k);
+        _snwprintf(key, 60, L"Software\\q1440wr_%lx_%d_%d", GetTickCount(), t, d); ConvertStringSecurityDescriptorToSecurityDescriptorW(kd[d], 1, &sa.lpSecurityDescriptor, NULL); RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_READ, &sa, &k, NULL); RegCloseKey(k);
         ConvertStringSecurityDescriptorToSecurityDescriptorW(fd[d], 1, &sa.lpSecurityDescriptor, NULL); path_in(f, L"wr.txt"); CloseHandle(CreateFileW(f, GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL));
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &p); c = t == 0 ? DuplicateTokenEx(p, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &r) : CreateRestrictedToken(p, t == 1 || t == 2 || t == 3 || t == 6 ? WRITE_RESTRICTED : 0, 0, NULL, 0, NULL, t == 1 || t == 4 ? 0 : t == 6 ? 2 : 1, s, &r); e = c ? 0 : GetLastError();
         if (c) { GetTokenInformation(r, TokenHasRestrictions, &hr, 4, &n); DuplicateTokenEx(r, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &q); SetThreadToken(NULL, q); }
