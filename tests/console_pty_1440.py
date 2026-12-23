@@ -3,7 +3,7 @@
 prompt of pause):
   console_pty_1440.py PROGRAM...                    test_console_input_1440.c tty. Exit code: the program's; 90 and up: what this script found
   console_pty_1440.py --jobs [CASE] TITANIA EXE     its "jobs": signals, stopped jobs, more than one process on the terminal"""
-import fcntl, os, pty, re, resource, select, signal, sys, termios, time
+import fcntl, os, pty, re, resource, select, signal, sys, tempfile, termios, time
 
 KEYS = "".join(chr(97 + i % 26) for i in range(300)).encode()
 INPUT = {
@@ -21,17 +21,20 @@ INPUT = {
     b"bad": [b"\xe9abc!!", b"\xff", b"\xc3", b"d\xc3\xa9."],
     b"lines": [b"one\r", b"two two\r", b"3\rfour\r"],
     b"again": [b"after\r"],
-    b"abx": [b"abx"], b"fix": [b"\x7fc\r"], b"eot": [b"\x04", b"\r"], b"ctrl_d": [b"ab\x04c\x04\x7fd\r"], b"wake": [b"ab\x04"], b"yes": [b"yes\r"],
+    b"abx": [b"abx"], b"fix": [b"\x7fc\r"], b"eot": [b"\x04", b"\r"], b"eot_wait": [b"\x04", b"\r"], b"ctrl_d": [b"ab\x04c\x04\x7fd\r"], b"wake": [b"ab\x04"], b"yes": [b"yes\r"],
     b"ready": [], b"cont": [], b"left": [],    # only signs for jobs_case
 }
+IN_READ, IN_WAIT = (b"fix", b"ctrl_d", b"wake"), (b"eot_wait",)   # typed when the program reads, or waits
 MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
 
 
 class Job:
     """argv in a process group of its own in the foreground of a new terminal; this process is the shell. leader: argv has the
-    terminal and the session for itself, as the program of a terminal window or of script(1)"""
+    terminal and the session for itself, as the program of a terminal window or of script(1). answers: the terminal tells the
+    cursor position when it is asked; without an answer the first output takes 200 ms"""
 
-    def __init__(self, argv, leader=False, ignore=()):
+    def __init__(self, argv, leader=False, ignore=(), answers=True):
+        self.answers, self.answered = answers, 0
         self.fd, self.tty = pty.openpty()
         self.leader = leader
         if not leader:
@@ -62,13 +65,27 @@ class Job:
     def pump(self, seconds):
         if select.select([self.fd], [], [], seconds)[0]:
             self.out += os.read(self.fd, 65536)
+        while self.answers and self.out.count(b"\x1b[6n") > self.answered:
+            self.answered += 1
+            os.write(self.fd, b"\x1b[1;1R")
 
     def type_asked(self):
         for m in list(MARK.finditer(self.out))[self.asked:]:
             self.asked += 1
-            for piece in INPUT[m.group(1) or m.group(2)]:
+            word = m.group(1) or m.group(2)
+            end = time.monotonic() + 3
+            while (word in IN_READ and not reads(self) or word in IN_WAIT and not waits(self)) and time.monotonic() < end:
+                time.sleep(0.002)
+            for piece in INPUT[word]:
                 os.write(self.fd, piece)
                 time.sleep(0.004)
+            if "SIGNS" in os.environ and INPUT[word]:
+                time.sleep(0.02)               # (the kernel hands it to the terminal's other side)
+                self.sign("t%d" % self.asked)
+
+    def sign(self, name="go"):
+        """what the program or the shell waits for with sign() or UNTIL_END"""
+        open(os.environ["SIGNS"] + name, "w").close()
 
     def until(self, done, seconds=20):
         """types what the program asks for, until done(). False: the time is over"""
@@ -130,7 +147,7 @@ def in_shell(what):
 
 
 def tty():
-    j = Job(sys.argv[1:])
+    j = Job(sys.argv[1:], answers=False)
     code = j.finish(100)
     if code is None:
         print("FAIL: the program still ran after 100 s")
@@ -148,6 +165,7 @@ def tty():
 
 
 ECHO, ICANON = termios.ECHO, termios.ICANON
+UNTIL_END = 'while [ ! -e "$SIGNS"end ]; do sleep 0.02; done'
 
 
 os.environ["PAGER_1440"] = """if 1:
@@ -163,6 +181,7 @@ os.environ["PAGER_1440"] = """if 1:
     m[6][termios.VMIN] = 3
     termios.tcsetattr(tty, termios.TCSANOW, m)
     own = termios.tcgetattr(tty)
+    open(os.environ["SIGNS"] + "go", "w").close()
     while os.read(0, 4096):
         pass
     time.sleep(0.05)
@@ -175,6 +194,12 @@ def waits(j):
     """does it wait for keys: a mode of its own (a look does not change VSUSP), which neither edits nor echoes"""
     m = j.mode()
     return m[4][termios.VSUSP] == b"\0" and not m[3] & (ECHO | ICANON)
+
+
+def reads(j):
+    """does it read a line or keys"""
+    m = j.mode()[4]
+    return m[termios.VEOF] == b"\0" or m[termios.VMIN] in (0, b"\0")
 
 
 def differ(a, b):
@@ -228,12 +253,13 @@ def jobs_case(name, arg):
             if arg == "STOP":
                 check(j.mode() == during, "continued, the terminal has " + differ(j.mode(), during))
             if arg == "key":
+                j.sign()
                 check(j.said(b"@cont"), "it did not go on")
             os.write(j.fd, b"secret\r")
             check(j.finish(8) == 0, "it ended with %s" % j.code)
             check(b"<secret>" in j.out and j.out.count(b"secret") == 1, "the line after it")
     elif name == "leave":                      # the parent ends first. sh: a script, which leaves the terminal to the child
-        j = Job(["sh", "-c", '"$@"; echo shell; sleep 3', "sh"] + run + ["leave"] if arg == "sh" else run + ["leave"])
+        j = Job(["sh", "-c", '"$@"; echo shell; ' + UNTIL_END, "sh"] + run + ["leave"] if arg == "sh" else run + ["leave"])
         check(j.said(b"@left") and j.said(b"@ready"), "it did not start")
         if arg == "sh":
             check(j.said(b"shell"), "the parent did not end")
@@ -242,6 +268,7 @@ def jobs_case(name, arg):
             check(j.said(b"<secret>", 2), "the child did not get its line")
             check(b"secret" not in j.out.replace(b"<secret>", b""), "the child's password is on the terminal")
             check(j.until(lambda: j.mode() == j.before, 2), "the child left the terminal in another mode")
+            j.sign("end")
             j.finish()
         else:
             check(j.finish(8) == 0, "it ended with %s" % j.code)
@@ -260,12 +287,14 @@ def jobs_case(name, arg):
         j.kill()
         return bad
     elif name == "pager":                      # PROGRAM | pager, which puts back the mode it found
-        j = Job(["sh", "-c", '"$@" | { read x; m=$(stty -g </dev/tty); cat; stty "$m" </dev/tty; }', "sh"] + run + ["idle", "p" + arg])
+        j = Job(["sh", "-c", '"$@" | { read x; m=$(stty -g </dev/tty); : >"$SIGNS"go; cat; stty "$m" </dev/tty; }', "sh"] + run + ["idle", "p" + arg])
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name in ("script", "left"):           # PROGRAM; read x. left: a child of it still looks at the input
         j = Job(["sh", "-c", '"$@"; echo shell; read x; echo "<$x>"', "sh"] + run + (["idle", "s" + arg] if name == "script" else ["left", arg]))
         if name == "left":
-            check(j.said(b"@ready") and j.said(b"shell"), "it did not start")
+            check(j.said(b"@ready"), "it did not start")
+            j.sign()
+            check(j.said(b"shell"), "it did not start")
             check(j.mode() == j.before, "the terminal has " + differ(j.mode(), j.before))
             os.write(j.fd, b"yes\r")
         if arg == "d":                         # Ctrl+D in the wait is a character, as on Windows: the script gets it
@@ -293,12 +322,12 @@ def jobs_case(name, arg):
         check(j.said(b"@left") and j.said(b"@ready") and j.finish(8) == 0, "it did not start")
         before = cpu()
         os.write(j.fd, b"typed\r")
-        time.sleep(1.5)
+        j.said(b"(no line end)", 1.5)
         check(cpu() - before < 0.3, "the child used %.2f s of CPU" % (cpu() - before))
         check(j.said(b"(no line end)", 2), "the child's read goes on")
         j.kill()
     elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
-        j = Job(run + ["busy"])
+        j = Job(run + ["busy"], answers=False)
         check(j.said(b"@ready"), "it did not start")
         since, stays, start = None, [0], time.monotonic()
         while (now := time.monotonic()) < start + 0.7:
@@ -338,6 +367,13 @@ def jobs_case(name, arg):
         check(j.finish(8) == -signal.SIGKILL, "it ended with %s" % j.code)
         check(j.mode() == during, "after it the terminal has " + differ(j.mode(), during))
         return bad
+    elif name == "kill" and arg == "line":     # SIGKILL in a read of a line: the user can go on typing. (Ctrl+D and Ctrl+Z stay characters)
+        j = Job(run + ["read", "line"])
+        check(j.said(b"@ready") and j.until(lambda: reads(j), 3), "it does not read")
+        os.kill(j.pid, signal.SIGKILL)
+        check(j.finish(8) == -signal.SIGKILL, "it ended with %s" % j.code)
+        check(j.mode()[:4] == j.before[:4], "after it the terminal has " + differ(j.mode(), j.before))
+        return bad
     elif name == "less":                       # PROGRAM | less: that saves the mode after its first input and sets one of its own, which a program that only writes or waits leaves alone
         j = Job(["sh", "-c", '"$@" | %s -I -c "$PAGER_1440" %s' % (sys.executable, arg), "sh"] + run + (["idle", "pw"] if arg == "wait" else ["writer", "a"]))
         check(j.finish(8) == 0 and b"<kept>" in j.out, "it ended with %s, or changed the pager's mode" % j.code)
@@ -348,21 +384,27 @@ def jobs_case(name, arg):
         os.kill(j.pid, getattr(signal, "SIG" + arg))
         check(j.finish(8) == -getattr(signal, "SIG" + arg), "it ended with %s" % j.code)
     elif name == "end":                        # by itself, while it reads keys
-        j = Job(["sh", "-c", '"$@"; sleep 1', "sh"] + run + ["debug"] if arg == "debug" else run + ["end", arg])
-        check(j.said(b"@ready") and j.mode() != j.before, "it does not read")
+        j = Job(["sh", "-c", '"$@"; echo shell; ' + UNTIL_END, "sh"] + run + ["debug"] if arg == "debug" else run + ["end", arg])
+        check(j.said(b"@ready") and j.until(lambda: reads(j), 3) and j.mode() != j.before, "it does not read")
+        j.sign("stop" if arg == "debug" else "go")
+        if arg == "debug":
+            check(j.said(b"shell", 8) and j.until(lambda: j.mode() == j.before, 1), "the debugger's end left the terminal with " + differ(j.mode(), j.before))
+            j.sign("end")
         check(j.finish(8) is not None, "it did not end")
     elif name == "leader" and arg == "stop":   # Ctrl+Z stops no program that has the session: it goes on as before
         j = Job(run + ["stop"], leader=True)
         check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
         time.sleep(0.05)
         os.write(j.fd, b"\x1a")
+        time.sleep(0.1)
+        j.sign()
         check(j.said(b"@cont", 5), "it did not go on")
         os.write(j.fd, b"secret\r")
         check(j.finish(8) == 0, "it ended with %s" % j.code)
         check(b"<secret>" in j.out and j.out.count(b"secret") == 1, "the line after it")
     elif name == "race":                       # typed in the moment between a change of the mode and what counts the bytes
         os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_TTY_WAIT="150")
-        j = Job(run + ["race"])
+        j = Job(run + ["race"], answers=False)
         for sign, line in ((b"@ready", b"abcd"), (b"@cont", b"efgh")):
             check(j.said(sign), "it did not come to " + sign.decode())
             time.sleep(0.05)
@@ -371,18 +413,21 @@ def jobs_case(name, arg):
         for line in (b"abcd", b"efgh"):
             check(b"<%s>" % line in j.out and j.out.count(line) == 2, "%s: %d times" % (line.decode(), j.out.count(line) - 1))
     elif name == "query" and arg:              # a key that is a sequence itself, before the terminal's answer
-        j = Job(run + ["query"])
+        j = Job(run + ["query"], answers=False)
         check(j.said(b"\x1b[6n"), "it did not ask")
-        os.write(j.fd, b"Rx\x1b[Ayz\x1b[1;1Rw\r")
+        os.write(j.fd, b"Rx\x1b[Ayz\x1b[1;1Rw\r" if arg == "arrow" else b"Rx\x1b[Ayz\x1b[1;")
+        if arg == "pieces":                    # the answer comes in two reads
+            time.sleep(0.03)
+            os.write(j.fd, b"1Rw\r")
         check(j.finish(8) == 0 and b"<Rxyzw>" in j.out, "it ended with %s, or keys are gone" % j.code)
     elif name == "query":
-        j = Job(run + ["query"])
+        j = Job(run + ["query"], answers=False)
         check(j.said(b"\x1b[6n"), "it did not ask")
         os.write(j.fd, b"abx\x7fc\r\x1b[1;1R")
         check(j.finish(8) == 0, "it ended with %s" % j.code)
         check(b"<abc>" in j.out and re.search(rb"abx\x08 \x08c\r+\n", j.out), "keys typed meanwhile")
     else:
-        j = Job(run + [arg or name], leader=name == "leader")
+        j = Job(run + [arg or name], leader=name == "leader", answers=name not in ("cancel", "handler"))
         name = arg or name
         if name == "reattach":                 # (the child's sign; "ab" stays an unfinished line)
             check(j.said(b"@ready"), "it did not start")
@@ -427,7 +472,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("reattach", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("query", "pieces"), ("pager", "m"), ("kill", "line"), ("reattach", ""), ("kill", "wait")]
 CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
@@ -435,7 +480,9 @@ CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoader
 def jobs():
     def one(name, arg):
         def body():
-            bad = jobs_case(name, arg)
+            with tempfile.TemporaryDirectory() as signs:
+                os.environ["SIGNS"] = signs + "/"
+                bad = jobs_case(name, arg)
             if bad:
                 print("FAIL %s %s: %s" % (name, arg, "\n    ".join(bad)))
             return 1 if bad else 0

@@ -394,7 +394,8 @@ static void test_conio(void)
 }
 
 /* ---- on a terminal ---- */
-static void ask(const char *name) { DWORD n; char s[40]; sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
+static int asks;
+static void ask(const char *name) { asks++; DWORD n; char s[40]; sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
 static DWORD WINAPI forever(void *a) { (void)a; INPUT_RECORD r; DWORD n; ReadConsoleInputW(in, &r, 1, &n); return 0; }
 static DWORD run(const WCHAR *cmd)
 {
@@ -542,6 +543,11 @@ static void test_cancel(void)
     in = console;
     CHECK(FlushConsoleInputBuffer(in));
 }
+/* console_pty_1440.py --jobs gives signs in place of times: files in %SIGNS% */
+static BOOL have(const char *name) { char p[400]; const char *dir = getenv("SIGNS"); sprintf(p, "Z:%.300s%s", dir ? dir : "", name); return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+static void sign(const char *name) { BOOL ok; for (int i = 0; !(ok = have(name)) && i < 4000; i++) Sleep(5); CHECK(ok); }
+static void typed(void) { char s[20]; sprintf(s, "t%d", asks); sign(s); }   /* what the last ask asked for */
+static DWORD WINAPI sign_event(void *ev) { sign("go"); SetEvent(ev); return 0; }
 static DWORD WINAPI later(void *name) { Sleep(100); ask(name); return 0; }
 static void ask_later(const char *name) { CloseHandle(CreateThread(NULL, 0, later, (void *)name, 0, NULL)); }
 static void look(void)
@@ -554,8 +560,8 @@ static void end(const char *how)
 {
     SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
     CloseHandle(CreateThread(NULL, 0, blocked, (void *)3, 0, NULL));
-    ask_later("ready");
-    Sleep(1000);
+    ask("ready");
+    sign("go");
     if (!strcmp(how, "fastfail")) __fastfail(7);
     if (!strcmp(how, "FatalExit")) FatalExit(5);
     if (!strcmp(how, "LdrFastFailInLoaderCallout")) ((void (WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), how))();
@@ -579,11 +585,11 @@ static int jobs(const char *what, const char *arg)
     } else if (!strcmp(what, "ahead")) {       /* typed before the read */
         SetConsoleMode(in, LINE);
         ask("hidden");
-        Sleep(200);
+        typed();
         read_line(NULL);
         SetConsoleMode(in, 0);
         ask("edit");
-        Sleep(200);
+        typed();
         for (DWORD have = 0; have < 4; have += n) { CHECK(ReadConsoleW(in, wb + have, 32, &n, NULL)); if (have + n == 4) CHECK(!memcmp(wb, L"ab\bc", 8)); }
     } else if (!strcmp(what, "utf8")) {        /* a byte that is no UTF-8 takes no keys with it */
         SetConsoleMode(in, 0);
@@ -605,7 +611,7 @@ static int jobs(const char *what, const char *arg)
     } else if (!strcmp(what, "stop")) {        /* Ctrl+Z while it reads nothing, without echo */
         SetConsoleMode(in, LINE);
         ask("ready");
-        Sleep(600);
+        sign("go");
         read_line("cont");
     } else if (!strcmp(what, "hup")) {         /* the terminal is closed, SIGHUP ignored: the end of the input ends a wait */
         FILETIME x, k[2], u[2];
@@ -637,7 +643,7 @@ static int jobs(const char *what, const char *arg)
             SetConsoleMode(in, i == 0 ? LINE | ENABLE_ECHO_INPUT : i == 1 ? 0 : LINE);
             FlushConsoleInputBuffer(in);       /* (the key-up of Enter) */
             ask("line");
-            Sleep(150);
+            typed();
             if (i) SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
             if (i < 2) CHECK(WaitForSingleObject(in, 0) == WAIT_OBJECT_0 && PeekConsoleInputW(in, rec, 16, &n) && n >= 5 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'a');
             read_line(NULL);
@@ -646,37 +652,47 @@ static int jobs(const char *what, const char *arg)
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
         for (int i = 0; i < 2; i++) {
             ask("abx");
-            Sleep(100);
+            typed();
             CHECK(WaitForSingleObject(in, 0) == WAIT_OBJECT_0);
             if (i) CHECK(PeekConsoleInputW(in, rec, 16, &n) && n >= 3 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'a');
-            ask_later("fix");
+            ask("fix");                        /* (typed in the read) */
             read_line(NULL);
             FlushConsoleInputBuffer(in);       /* (the key-up of Enter) */
             look();
-            if (i) ask_later("eot"); else { ask("eot"); Sleep(100); }
+            ask(i ? "eot_wait" : "eot");       /* typed in the wait, or before it */
+            if (!i) typed();
             CHECK(WaitForSingleObject(in, 3000) == WAIT_OBJECT_0);
             CHECK(ReadFile(in, b, 60, &n, NULL) && n == 3 && !memcmp(b, "\4\r\n", 3));
             FlushConsoleInputBuffer(in);
         }
         for (int i = 0; i < 4; i++) {          /* before a read, and while it waits; ReadConsoleW and A */
-            if (i % 2) ask_later("ctrl_d"); else { ask("eot"); Sleep(100); }
+            ask(i % 2 ? "ctrl_d" : "eot");
+            if (!(i % 2)) typed();
             const BOOL ok = i / 2 ? ReadConsoleA(in, wb, 60, &n, NULL) : ReadConsoleW(in, wb, 60, &n, NULL);
             const DWORD want = i % 2 ? 7 : 3;   /* ab ^D cd; a ^D Backspace is gone */
             CHECK(ok && n == want && !memcmp(wb, i / 2 ? (const void *)(i % 2 ? "ab\4cd\r\n" : "\4\r\n") : i % 2 ? L"ab\4cd\r\n" : L"\4\r\n", want * (i / 2 ? 1 : 2)));
             FlushConsoleInputBuffer(in);
         }
         CONSOLE_READCONSOLE_CONTROL c = { sizeof c, 0, 1u << 4, 0 };
-        ask_later("wake");
+        ask("wake");
         CHECK(ReadConsoleW(in, wb, 60, &n, &c) && n == 3 && !memcmp(wb, L"ab\4", 6));   /* at once, without Enter */
-    } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing, or (d, t) one line before that */
+    } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing, or (d, t) one line before that. m: a mode for keys, and back */
+        if (arg[1] == 'm') SetConsoleMode(in, P);
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
         if (arg[1] == 'd' || arg[1] == 't') { read_line("line"); FlushConsoleInputBuffer(in); }
         const char *name = *arg == 's' && arg[1] != 'd' ? "yes" : "ready";
         say("go\n", "");                      /* (the first output asks the terminal for the cursor position, 200 ms without an answer) */
-        if (arg[1] == 'l') { look(); ask(name); Sleep(*arg == 'c' ? 3000 : 300); }
-        else { ask_later(name); WaitForSingleObject(in, *arg == 's' ? 5000 : *arg == 'c' ? 3000 : 500); Sleep(200); }
+        if (arg[1] == 'l') { look(); ask(name); if (*arg == 'p') sign("go"); else if (*arg == 's') typed(); else Sleep(3000); }
+        else if (*arg == 'p') {                /* the wait goes on until the pager has saved the terminal's mode */
+            const HANDLE h[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), in };
+            ask_later(name);
+            CloseHandle(CreateThread(NULL, 0, sign_event, h[0], 0, NULL));
+            CHECK(WaitForMultipleObjects(2, h, FALSE, 20000) == WAIT_OBJECT_0);
+        }
+        else { ask_later(name); WaitForSingleObject(in, *arg == 's' ? 5000 : 3000); Sleep(200); }
     } else if (!strcmp(what, "left")) {        /* ends before its child, which does that */
-        WaitForSingleObject(start(*arg == 'l' ? "jobs idle cl" : "jobs idle cw"), 700);
+        start(*arg == 'l' ? "jobs idle cl" : "jobs idle cw");
+        sign("go");                            /* the child is ready */
         if (*arg == 'f') FreeConsole();        /* (bug: only the end of the process counted) */
     } else if (!strcmp(what, "busy")) {        /* looks at the input all the time, as games and tools do it */
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
@@ -721,7 +737,7 @@ static int jobs(const char *what, const char *arg)
         GetModuleFileNameA(NULL, me, MAX_PATH);
         sprintf(line, "\"%s\" jobs end not", me);
         CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, DEBUG_PROCESS, NULL, NULL, &si, &pi));
-        for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1500;)
+        for (const DWORD t0 = GetTickCount(); !have("stop") && GetTickCount() - t0 < 20000;)
             if (WaitForDebugEvent(&ev, 100)) ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
     } else if (!strcmp(what, "role")) {        /* an inherited standard input is one, in a child and in its child */
         if (*arg != '2') { HANDLE h = start(*arg ? "jobs role 2" : "jobs role 1"); WaitForSingleObject(h, 20000); GetExitCodeProcess(h, &m); return (int)m; }
