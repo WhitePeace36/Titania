@@ -1049,6 +1049,7 @@ static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTI
     return ExceptionNestedException;
 }
 struct seh32_fiber_state {
+    bool used;   /* false: nothing in progress on the fiber's stack, every count is 0 */
     veh_call_stack veh_calls;
     uintptr_t top_filter_frame;
     veh_fn top_filter_fn;
@@ -1058,12 +1059,12 @@ struct seh32_fiber_state {
     tt_undo_list undos;   /* what runs on the fiber's own stack (seh.cpp) */
 };
 extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
-extern "C" void *tt_seh_fiber_swap(void *to_raw)
+static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_state *slot, bool used)
 {
-    auto *slot = (seh32_fiber_state *)to_raw;
     if (!slot) slot = (seh32_fiber_state *)calloc(1, sizeof *slot);
     auto swap = [](seh32_fiber_state *s) __attribute__((always_inline)) {
-        std::swap(s->veh_calls, veh_calls);
+        for (size_t i = std::max(veh_calls.n, s->veh_calls.n); i--;) std::swap(s->veh_calls.items[i], veh_calls.items[i]);
+        std::swap(s->veh_calls.n, veh_calls.n);
         std::swap(s->top_filter_frame, top_filter_frame);
         std::swap(s->top_filter_fn, top_filter_fn);
         std::swap(s->top_filter_depth, top_filter_depth);
@@ -1071,9 +1072,16 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         std::swap(s->dispatch_held, dispatch_held);
         tt_undo_swap(s->undos);
     };
-    if (slot) swap(slot);
+    if (slot) { swap(slot); slot->used = used; }
     else { seh32_fiber_state lost = {}; swap(&lost); lost.undos.drop(); }   /* no memory */
-    tt_undo_ready();
+    return slot;
+}
+extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
+{
+    auto *slot = (seh32_fiber_state *)to;
+    const bool used = veh_calls.n || top_filter_frame || dispatch_held || tt_undos.top != tt_undos.e;
+    if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
+    if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();
     return slot;
 }
 extern "C" void tt_seh_fiber_free(void *raw) { ((seh32_fiber_state *)raw)->undos.drop(); free(raw); }

@@ -54,6 +54,7 @@ struct tt_fiber {
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
     void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
+    tt_thread *runner;            /* the thread that runs it, NULL while not running (not what the TEB names: the program can write that) */
     tt_conv_stack *conv;          /* for alloc_size == 0: owning/borrowed pthread stack record (conv_fiber_lock) */
     uint32_t magic;
     alignas(16) uint8_t fx[512];  /* FXSAVE area for FIBER_FLAG_FLOAT_SWITCH */
@@ -244,11 +245,12 @@ static bool conv_fiber_register(tt_fiber *f, tt_thread *t, uintptr_t cur_sp)
 }
 
 /* Called by ExitThread: if thread t converted itself to a fiber and is now exiting on a DIFFERENT
- * fiber's stack, t's original pthread stack still holds the suspended converted-thread fiber (or a
+ * fiber, t's original pthread stack still holds the suspended converted-thread fiber (or a
  * borrower thread that ran ConvertFiberToThread on it). Return a 2-ref park object so ExitThread
  * finishes cleanup on a scratch stack and waits until DeleteFiber or the borrower releases it.
- * If t is exiting on its own stack, unregister immediately so orig_serial cannot dangle. */
-extern "C" tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp)
+ * If t still runs its own fiber, unregister immediately so orig_serial cannot dangle. (Bug: the stack pointer was taken for the
+ * fiber: ExitThread on a stack switched to by hand waited for ever, and the own fiber lost its stack when the other one's was a piece of it.) */
+extern "C" tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t)
 {
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return nullptr;
     pthread_mutex_lock(&conv_fiber_lock);
@@ -256,8 +258,7 @@ extern "C" tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintpt
     for (size_t i = 0; i < conv_stacks.size(); i++) {
         tt_conv_stack *e = conv_stacks[i];
         if (e->orig_serial == t->serial) {
-            uintptr_t lo = (uintptr_t)e->dealloc, hi = (uintptr_t)e->stack_base;
-            if (cur_sp < lo || cur_sp >= hi) {
+            if (!e->fiber || e->fiber->runner != t) {
                 park = (tt_fiber_park *)calloc(1, sizeof *park);
                 if (park) {
                     park->done = 0;
@@ -266,7 +267,7 @@ extern "C" tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintpt
                     e->orig_serial = 0;
                 }
             } else {
-                if (e->fiber) e->fiber->conv = nullptr;
+                e->fiber->conv = nullptr;
                 conv_stack_erase_locked(i);
                 free(e);
             }
@@ -494,6 +495,7 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
         tt_actctx_fiber_demote();
         free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
+    f->runner = tt_current();
     live_fiber_add(f);
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
     __atomic_fetch_or(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
@@ -680,6 +682,7 @@ static WINAPI void tt_SwitchToFiber(void *target)
     from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
     TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
+    from->runner = nullptr; to->runner = t;
     tt_fiber_switch(&from->rsp, to->rsp, (from->flags & 1u) ? from->fx : nullptr, (to->flags & 1u) ? to->fx : nullptr);
 #ifdef __x86_64__
     tt_thread *resumed = tt_current();
