@@ -3273,6 +3273,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
     bool want_km = ext_mem_wants_km(d, ht, is_nv);
     tt_object *dup_nt = nullptr;
     DWORD dup_acc = 0;
+    UINT cached_kmt = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
@@ -3280,10 +3281,8 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         uint32_t allowed = it != m->end() ? (is_nv ? it->second.nv_export_types : it->second.export_types) : 0u;
         if (!(allowed & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         if (!is_nt && it->second.kmt_handle) {
-            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-            return VK_SUCCESS;
-        }
-        if (is_nt && it->second.nt_obj && (!want_km || it->second.keyed_mutex)) {
+            cached_kmt = it->second.kmt_handle;
+        } else if (is_nt && it->second.nt_obj && (!want_km || it->second.keyed_mutex)) {
             dup_nt = it->second.nt_obj;
             __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
             dup_acc = it->second.nt_access;
@@ -3299,6 +3298,10 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
                 if (want_km && !km) return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
         }
+    }
+    if (cached_kmt) {   /* (the program's memory is written without the lock: it may raise) */
+        *pHandle = (HANDLE)(uintptr_t)cached_kmt;
+        return VK_SUCCESS;
     }
     if (dup_nt) {
         HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
