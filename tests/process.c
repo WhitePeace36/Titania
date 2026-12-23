@@ -900,7 +900,7 @@ static void test_nt_threads(void)
     CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && SleepEx(0, FALSE) == 0 && apc_ran == 5);
     CHECK(pNtTestAlert() == 0 && apc_ran == 5);                                           /* nothing queued: nothing runs */
 #else
-    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 10, 11, 12) == (NTSTATUS_)0xC00000BB);   /* WoW64: STATUS_NOT_SUPPORTED */
+    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 10, 11, 12) == (NTSTATUS_)0xC0000008);   /* WoW64: STATUS_INVALID_HANDLE (10.0.26100, sweep114 q1440.apcex) */
     CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 0) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[0] == 9);
     CHECK(!pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && GetLastError() == ERROR_NOT_SUPPORTED);
     CHECK(pNtTestAlert() == 0 && apc_ran == 3);                                           /* nothing queued: nothing runs */
