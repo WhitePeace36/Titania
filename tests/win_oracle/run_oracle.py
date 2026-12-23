@@ -123,8 +123,7 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
-            "--tmpfs", "/run",   # the sockets of the user's session and of the host's services, not only their variables
-            "--ro-bind-try", "/run/opengl-driver", "/run/opengl-driver",
+            *subprocess.run(["sh", os.path.join(HERE, "..", "sandbox.sh"), "--run", titania_bin], check=True, capture_output=True, text=True).stdout.split(),
             "--unshare-net",
             "--bind", tmph, tmph,
             "--chdir", tmph,
