@@ -5352,7 +5352,8 @@ static int test_key_names(void)
         { 1, "Software\\TitaniaOther[~]zz", "V" }, { 1, "Software\\TitaniaOther", "V[~]zz" },
         { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE },
         { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE },
-        { 1, "[ENDS]", "-", TRUE }, { 1, "[ENDS]\\sub", "-", TRUE }, { 1, "Software[SLASH]", "-" }, { 1, "Software\\{[NOPROP]}", "-" } };
+        { 1, "[ENDS]", "-", TRUE }, { 1, "[ENDS]\\sub", "-", TRUE }, { 1, "Software[SLASH]", "-" }, { 1, "Software\\{[NOPROP]}", "-" },
+        { 1, "Software[\\\\]TitaniaGone", "-", TRUE }, { 1, "Software\\TitaniaGone[\\\\]", "-", TRUE }, { 1, "Software[SLASH]TitaniaGone", "-", TRUE }, { 1, "Software\\[OTH[NOPROP]]", "-" } };
     char pkg[MAX_PATH]; need_own_prefix();
     GetTempPathA(MAX_PATH - 16, testdir); path(pkg, "names.msi"); MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int removal = 0; removal < 2; removal++) {
@@ -5362,7 +5363,7 @@ static int test_key_names(void)
             for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyExA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, 0, NULL, 0, KEY_ALL_ACCESS | (i & 4 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
         }
         DeleteFileA(pkg); CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0); create_schema(db);
-        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'" };
+        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'", "'OTH', 'TitaniaOther'" };
         for (int i = 0; i < (int)(sizeof props / sizeof *props); i++) sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES (%s)", props[i]);
         sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
         sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('C', '" COMP_MAIN "', 'TARGETDIR', 0)");
@@ -5376,8 +5377,9 @@ static int test_key_names(void)
         MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 2, NULL, NULL); MsiSummaryInfoPersist(si); MsiCloseHandle(si); CHECKR(MsiDatabaseCommit(db), 0); MsiCloseHandle(db);
         CHECKR(MsiInstallProductA(pkg, NULL), 0); CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL"), 0);
         const BOOL user = whole(HKEY_CURRENT_USER, "Software\\TitaniaOther") && whole(HKEY_CURRENT_USER, "Software\\TitaniaOther\\sub"), machine = whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther") && whole(HKEY_LOCAL_MACHINE, "Software\\TitaniaOther\\sub"),
-            there = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone\\sub");
-        if (!user || !machine || there == in[c].gone) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", there ? "there" : "gone"); fails++; }
+            there = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone\\sub"), above = whole(HKEY_CURRENT_USER, "Software\\TitaniaGone");
+        const char *last = strrchr(in[c].key, '\\');   /* a key that ends in \sub: the key above it stays */
+        if (!user || !machine || there == in[c].gone || (last && !strcmp(last, "\\sub") && !above)) { printf("FAIL %s, root %d, Key %s, Name %s: HKCU %s, HKLM %s, TitaniaGone %s, its sub %s\n", removal ? "Registry" : "RemoveRegistry", in[c].root, in[c].key, in[c].name, user ? "whole" : "LOST", machine ? "whole" : "LOST", above ? "there" : "gone", there ? "there" : "gone"); fails++; }
     }
     DeleteFileA(pkg);
     if (!fails) puts("MSI NAMES OK");

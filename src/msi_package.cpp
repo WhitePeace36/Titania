@@ -645,8 +645,8 @@ struct Formatter {
     int valid_keys = 0;
     int empty_keys = 0;
     int bad_keys = 0;
-    int blank_keys = 0;     /* values that are empty or only backslashes, outside of dropped groups */
-    bool dropped = false;   /* a {group} or {{comment}} was left out */
+    int blank_keys = 0;     /* values that are empty, also inside a name, outside of dropped groups */
+    bool dropped = false;   /* a {group} or {{comment}} was left out, or a value is only backslashes */
 
     static bool is_field_idx(const ustr &k, int &n)
     {
@@ -697,7 +697,6 @@ struct Formatter {
                     size_t j = s.find(u']', i + 3);
                     if (j != ustr::npos) {
                         out += s[i + 2];
-                        blank_keys += s[i + 2] == u'\\';
                         valid_keys++;
                         i = j;
                         continue;
@@ -723,12 +722,13 @@ struct Formatter {
                 if (!inner.empty() && inner.find(u'[') != ustr::npos) {
                     Formatter sub{ p, rec, pkg_pass, has_pkg };
                     inner = sub.run(inner, true, depth + 1);
+                    blank_keys += sub.blank_keys;
                 }
                 ustr v;
                 if (eval_key(inner, v)) {
                     valid_keys++;
-                    if (v.empty()) empty_keys++;
-                    blank_keys += v.find_first_not_of(u'\\') == ustr::npos;
+                    if (v.empty()) empty_keys++, blank_keys++;
+                    else if (v.find_first_not_of(u'\\') == ustr::npos) dropped = true;
                     out += v;
                 } else {
                     bad_keys++;
@@ -2663,8 +2663,8 @@ static bool cut_name(Package *p, const char *table, const ustr &row, int root, c
 {
     return (key + name).find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its key or name");
 }
-/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value (or "\") would make it another
- * key, mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not
+/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value (or "\" at an end) would make it
+ * another key, mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not
  * recorded.) A value that ends in a backslash still names its key */
 static bool tree_key(Package *p, const char *table, const ustr &row, int root, ustr raw, ustr &key)
 {
