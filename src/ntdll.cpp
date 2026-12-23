@@ -29,6 +29,7 @@
 #include "thread_times.h"
 #include "nt_internal.h"
 #include "util/dos_wild.h"
+#include "util/sa_copy.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "display.h"
@@ -124,13 +125,8 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 123: return ST_OBJECT_NAME_INVALID;
     case 145: return ST_DIRECTORY_NOT_EMPTY;
     case 267: return ST_NOT_A_DIRECTORY;
-    case 1305: return (NTSTATUS_)0xC0000058;   /* ERROR_UNKNOWN_REVISION */
-    case 1307: return (NTSTATUS_)0xC000005A;   /* ERROR_INVALID_OWNER */
-    case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD */
-    case 1336: return (NTSTATUS_)0xC0000077;   /* ERROR_INVALID_ACL */
-    case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
     case 1920: return (NTSTATUS_)0xC0000279;   /* ERROR_CANT_ACCESS_FILE -> STATUS_IO_REPARSE_TAG_NOT_HANDLED */
-    default: return ST_UNSUCCESSFUL;
+    default: return (NTSTATUS_)tt_sa_status(e, (NTSTATUS)ST_UNSUCCESSFUL);
     }
 }
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
@@ -612,15 +608,9 @@ NTSTATUS_ reg_status(LONG e)
     case 87: return ST_INVALID_PARAMETER;
     case 112: return (NTSTATUS_)0xC000007F;    /* ERROR_DISK_FULL: STATUS_DISK_FULL */
     case 122: return ST_BUFFER_TOO_SMALL;
-    case 998: return ST_ACCESS_VIOLATION;      /* ERROR_NOACCESS */
     case 1010: return ST_INVALID_HANDLE;       /* ERROR_BADKEY */
-    case 1305: return (NTSTATUS_)0xC0000058;   /* ERROR_UNKNOWN_REVISION */
-    case 1307: return (NTSTATUS_)0xC000005A;   /* ERROR_INVALID_OWNER */
-    case 1336: return (NTSTATUS_)0xC0000077;   /* ERROR_INVALID_ACL */
-    case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
     case 161: return (NTSTATUS_)0xC000003B;    /* ERROR_BAD_PATHNAME: STATUS_OBJECT_PATH_SYNTAX_BAD */
     case 183: return ST_OBJECT_NAME_COLLISION;
-    case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD: STATUS_PRIVILEGE_NOT_HELD */
     case 234: return ST_BUFFER_OVERFLOW;
     case 259: return ST_NO_MORE_ENTRIES;
     case 1009: return (NTSTATUS_)0xC000014C;   /* ERROR_BADDB: STATUS_REGISTRY_CORRUPT */
@@ -630,7 +620,7 @@ NTSTATUS_ reg_status(LONG e)
     case 1021: return (NTSTATUS_)0xC0000181;   /* ERROR_CHILD_MUST_BE_VOLATILE */
     case 206: return (NTSTATUS_)0xC0000106;    /* ERROR_FILENAME_EXCED_RANGE: STATUS_NAME_TOO_LONG (key depth limit) */
     case 1450: return (NTSTATUS_)0xC000009A;   /* ERROR_NO_SYSTEM_RESOURCES: STATUS_INSUFFICIENT_RESOURCES (a full handle table) */
-    default: return ST_UNSUCCESSFUL;
+    default: return (NTSTATUS_)tt_sa_status((DWORD)e, (NTSTATUS)ST_UNSUCCESSFUL);
     }
 }
 

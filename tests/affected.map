@@ -9330,4 +9330,6 @@ src/file.cpp                   ^test_sd_refused_1440\b
 src/kernel32_ext.cpp           ^test_sd_refused_1440\b
 src/ntdll_thread.cpp           ^test_sd_refused_1440\b
 src/registry.cpp               ^test_sd_refused_1440\b
+src/ntdll.cpp                  ^test_sd_refused_1440\b
+src/ntdll_vm.cpp               ^test_sd_refused_1440\b
 tests/test_sd_refused_1440.c   ^test_sd_refused_1440\b

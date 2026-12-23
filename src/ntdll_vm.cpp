@@ -16,6 +16,7 @@
 #include "frame_trace.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/sa_copy.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -295,12 +296,7 @@ NTSTATUS from_error(DWORD e)
     case ERROR_INVALID_ADDRESS: case ERROR_ALREADY_EXISTS: case 17 /* EEXIST through errno */: return ST_CONFLICTING_ADDRESSES;
     case ERROR_FILE_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS)0xC000007F;   /* a section growing its file (bug: STATUS_NO_MEMORY) */
-    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058;
-    case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005A;
-    case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
-    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077;
-    case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079;
-    default: return ST_NO_MEMORY;
+    default: return tt_sa_status(e, ST_NO_MEMORY);
     }
 }
 

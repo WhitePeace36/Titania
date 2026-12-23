@@ -319,6 +319,38 @@ static void native(void)
         if (!st) CloseHandle(h);
     }
 }
+/* the same statuses from the calls under CreateFileMapping, CreateFile and RegCreateKeyEx (rows of the first two:
+ * their Win32 errors). Bug of the change itself: a bad SID was STATUS_NO_MEMORY or STATUS_UNSUCCESSFUL there */
+static void native_others(void)
+{
+    typedef struct { USHORT Length, Max; WCHAR *Buffer; } USTR;
+    HMODULE nt = GetModuleHandleA("ntdll");
+    LONG (WINAPI *create_section)(HANDLE *, DWORD, OATTR *, LARGE_INTEGER *, ULONG, ULONG, HANDLE) = (void *)GetProcAddress(nt, "NtCreateSection");
+    LONG (WINAPI *create_key)(HANDLE *, DWORD, OATTR *, ULONG, USTR *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtCreateKey");
+    LONG (WINAPI *create_file)(HANDLE *, DWORD, OATTR *, void *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG) = (void *)GetProcAddress(nt, "NtCreateFile");
+    LONG (WINAPI *open_user)(DWORD, HANDLE *) = (void *)GetProcAddress(nt, "RtlOpenCurrentUser");
+    static const int some[] = { OWNER_FOREIGN, COUNT_2, REV_2, OWNER_REV_0, OWNER_NA };
+    static WCHAR file[MAX_PATH + 8] = L"\\??\\", key[] = L"Software\\sd_refused_1440_nt";
+    HANDLE user = NULL, h = NULL;
+    wcscat(file, path(L"n"));
+    USTR kn = { sizeof key - 2, sizeof key, key }, fn = { (USHORT)(wcslen(file) * 2), sizeof file, file };
+    CHECK(!open_user(KEY_ALL_ACCESS, &user), "RtlOpenCurrentUser");
+    for (size_t i = 0; i < sizeof some / sizeof *some; i++) {
+        const LONG want = status_of(cases[some[i]].err);
+        LARGE_INTEGER size = { .QuadPart = 4096 };
+        ULONG_PTR iosb[2];
+        OATTR oa = { sizeof oa, NULL, NULL, 0, make(some[i]), NULL };
+        LONG st = create_section(&h, SECTION_ALL_ACCESS, &oa, &size, PAGE_READWRITE, SEC_COMMIT, NULL);
+        CHECK(st == want, "NtCreateSection.%s: %#lx, not %#lx", cases[some[i]].name, st, want);
+        oa.Name = &fn;
+        st = create_file(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, iosb, NULL, 0, 0, 2 /* FILE_CREATE */, 0x20, NULL, 0);
+        CHECK(st == want, "NtCreateFile.%s: %#lx, not %#lx", cases[some[i]].name, st, want);
+        oa.Name = &kn; oa.Root = user;
+        st = create_key(&h, KEY_ALL_ACCESS, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL);
+        CHECK(st == want, "NtCreateKey.%s: %#lx, not %#lx", cases[some[i]].name, st, want);
+    }
+    CloseHandle(user);
+}
 
 int main(int argc, char **argv)
 {
@@ -338,6 +370,7 @@ int main(int argc, char **argv)
         return !!g_fails;
     }
     native();
+    native_others();
     AddVectoredExceptionHandler(1, on_fault);
     create();
     thread_keeps();
