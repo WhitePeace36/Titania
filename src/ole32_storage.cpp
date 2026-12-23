@@ -302,6 +302,7 @@ struct Doc {
     cfb::File file;
     ustr path;                          /* file-based: the full path */
     bool del_on_release = false, simple = false, closed = false;
+    bool on_ilb = false;                /* bk calls the program's ILockBytes */
     bool broken = false;                /* a failed commit could not read the file back: all is reverted */
     std::vector<ElemRef *> open;        /* opened elements (not roots) */
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -319,24 +320,19 @@ struct Doc {
     ~Doc() { pthread_mutex_destroy(&lock); }
 };
 
+/* A thread that is ended in a call finishes it first, the document is half changed until then; not over a program's
+ * ILockBytes, whose methods must not run any more. */
 struct Lock {
-    tt::UnwindLock u;
-    __attribute__((always_inline)) explicit Lock(Doc *x) : u(x->lock) {}
+    tt::CallLock u;
+    __attribute__((always_inline)) explicit Lock(Doc *x) : u(&x->lock, !x->on_ilb) {}
     Lock(const Lock &) = delete;
     Lock &operator=(const Lock &) = delete;
 };
 /* two documents in address order (copies between files) */
 struct Lock2 {
-    struct Hold {
-        Doc *a, *b;
-        Hold(Doc *x, Doc *y) : a(x < y ? x : y), b(x < y ? y : x) { pthread_mutex_lock(&a->lock); if (b != a) pthread_mutex_lock(&b->lock); }
-        ~Hold() { if (b != a) pthread_mutex_unlock(&b->lock); pthread_mutex_unlock(&a->lock); }
-    } hold;
-    tt_unwind_entry ua, ub;
+    tt::CallLock a, b;
     __attribute__((always_inline)) Lock2(Doc *x, Doc *y)
-        : hold(x, y),
-          ua(&hold.a->lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); }),
-          ub(hold.b != hold.a ? &hold.b->lock : nullptr, [](void *p) { if (p) tt_mutex_unlock_unwind((pthread_mutex_t *)p); }) {}
+        : a(&(x < y ? x : y)->lock, !x->on_ilb && !y->on_ilb), b(x == y ? nullptr : &(x < y ? y : x)->lock, !x->on_ilb && !y->on_ilb) {}
     Lock2(const Lock2 &) = delete;
     Lock2 &operator=(const Lock2 &) = delete;
 };
@@ -1592,6 +1588,7 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     Doc *doc = new (std::nothrow) Doc();
     if (!doc) return cfb::STG_E_INSUFFICIENTMEMORY;
     doc->bk = std::move(b);
+    doc->on_ilb = true;
     if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
     *out = make_root(doc, mode);
     return S_OK;
@@ -1611,6 +1608,7 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
     LockBytesBacking *bk = new (std::nothrow) LockBytesBacking(lb);
     if (!bk) { delete doc; return cfb::STG_E_INSUFFICIENTMEMORY; }
     doc->bk.reset(bk);
+    doc->on_ilb = true;
     return open_doc(doc, mode, exclude, out);
 }
 

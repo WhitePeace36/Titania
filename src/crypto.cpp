@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/rwlock.h"
+#include "util/unwind_lock.h"
 #include "com.h"
 #include "crypt_int.h"
 #include "nls.h"
@@ -293,7 +294,7 @@ struct capi_key : capi_obj {
     capi_key *clone() const {
         capi_key *n = new (std::nothrow) capi_key();
         if (!n) return nullptr;
-        tt::ScopedLock l(lock);
+        tt::CallLock l(&lock);
         n->key = key; n->salt = salt;
         n->algid = algid; n->mode = mode; n->flags = flags; n->eff_bits = eff_bits; n->orig_bitlen = orig_bitlen;
         n->base = base; n->enhanced = enhanced; n->is_dss = is_dss;
@@ -315,7 +316,7 @@ struct capi_pk_pin {
     EVP_PKEY *pk = nullptr;
     explicit capi_pk_pin(const capi_key *k) {
         if (!k) return;
-        tt::ScopedLock l(k->lock);
+        tt::CallLock l(&k->lock);
         if (k->pk) { EVP_PKEY_up_ref(k->pk); pk = k->pk; }
     }
     ~capi_pk_pin() { if (pk) EVP_PKEY_free(pk); }
@@ -933,9 +934,9 @@ static bool capi_hash_update(capi_hash *h, const void *data, size_t n)
     if (!bl || bl > sizeof h->mac_buf) return false;
     const unsigned char *p = (const unsigned char *)data;
     while (n) {
-        unsigned take = (unsigned)std::min<size_t>(n, bl - h->mac_len);
-        memcpy(h->mac_buf + h->mac_len, p, take);
-        h->mac_len += take; p += take; n -= take;
+        const unsigned at = h->mac_len, take = (unsigned)std::min<size_t>(n, bl - at);
+        memcpy(h->mac_buf + at, p, take);   /* (a handler of the program's fault here may have fed this very hash) */
+        h->mac_len = at + take; p += take; n -= take;
         if (h->mac_len == bl) {
             if (!sym_blocks(h->mac_key, true, h->mac_buf, bl)) return false;
             h->mac_len = 0;
@@ -3186,7 +3187,7 @@ static WINAPI LONG tt_SslDuplicateTranscriptHash(ULONG_PTR hProv, ULONG_PTR hHas
     if (!dst) { ssl_put(src); return NTE_NO_MEMORY__; }
     bool ok = true;
     {
-        tt::ScopedLock lk(src->lock);
+        tt::CallLock lk(&src->lock);
         dst->protocol = src->protocol;
         dst->suite = src->suite;
         dst->md = src->md;

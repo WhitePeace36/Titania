@@ -259,7 +259,7 @@ bool tls_prf(const EVP_MD *md, const BYTE *secret, size_t nsecret,
 
 bool ssl_digest_dup(ssl_hash *h, BYTE *out, unsigned int *out_len)
 {
-    tt::ScopedLock lk(h->lock);
+    tt::CallLock lk(&h->lock);
     if (!h->ctx) return false;
     EVP_MD_CTX *dup = EVP_MD_CTX_new();
     if (!dup) return false;

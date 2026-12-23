@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/rwlock.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <cmath>
 #include <fcntl.h>
@@ -2802,7 +2803,7 @@ static void doc_unlock_unpin_unwind(void *p)
     if (!d) return;
     tt_mutex_unlock_plain(&d->mu);
     if (tt_nosuspend > 0) tt_nosuspend_leave();
-    d->Release();
+    if (!tt_unwind_ending) d->Release();   /* (the last one releases objects of the program) */
 }
 static void doc_unlock_unpin_extra(Document *d) { if (d) d->Release(); }
 static Document *node_unk_doc_read(NodeUnk *u) { return u ? __atomic_load_n(&u->doc, __ATOMIC_ACQUIRE) : nullptr; }

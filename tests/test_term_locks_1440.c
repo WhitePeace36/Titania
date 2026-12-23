@@ -1,0 +1,415 @@
+/* Wave 1440: a thread that ends inside a call of the runtime leaves no lock of the object behind.
+ *
+ * A thread uses an object; it is ended in the middle by TerminateThread, by ExitProcess or by ExitThread out of an
+ * exception handler; then somebody else uses the object. No hang, the object answers. No code of the program runs on the
+ * ended thread any more, and a cipher writes nothing into the program's buffer once TerminateThread has returned.
+ *
+ * Recorded on Windows 11 26100 (q1440.lockend, both arches): BCryptEncrypt and BCryptHashData: the next user works, in all
+ * three cases. CryptHashData and CryptEncrypt: too, but CryptDestroyHash/Key then fail with ERROR_BUSY; Titania ends the
+ * call first and they succeed (known difference, not checked). A CRT stream stays locked: its next user hangs, ExitProcess
+ * ends the process at once in the use. Our own, stricter guarantee: dssenh called directly, GDI+, DirectWrite, storage and
+ * MSXML; that nothing is written after TerminateThread has returned.
+ *
+ * And a handler that feeds the very MAC hash whose call faulted, then lets the call go on: no overrun of its block buffer.
+ *
+ * No argument: everything. "term|exit|exitthread NAME", "suspended", "unmap", "handler", "reenter": one case. "bench": us
+ * from ExitProcess to DLL_PROCESS_DETACH, and of TerminateThread. "x NAME": the child of "exit". */
+#define COBJMACROS
+#include <initguid.h>
+#include <windows.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <dwrite.h>
+#include <msxml2.h>
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_fail;
+#define CHECK(c, ...) do { if (!(c)) { int e_ = (int)GetLastError(); g_fail++; printf("FAIL line %d: %s (err %#x): ", __LINE__, #c, e_); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define N(a) ((int)(sizeof(a) / sizeof *(a)))
+enum { BIG = 32 << 20 };
+static BYTE *g_big;
+static const BYTE g_key[32] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+static volatile LONG g_in, g_prog, g_block;   /* the thread is at work; calls of the program's code; it blocks in there */
+
+/* ---- the objects: one long call, and a short one of another thread */
+static BCRYPT_KEY_HANDLE g_ck; static BCRYPT_HASH_HANDLE g_ch;
+static HCRYPTPROV g_prov, g_dp; static HCRYPTHASH g_h, g_dh; static HCRYPTKEY g_k, g_dk;
+static void cng_open(void)
+{
+    BCRYPT_ALG_HANDLE a;
+    CHECK(!BCryptOpenAlgorithmProvider(&a, L"AES", NULL, 0) && !BCryptGenerateSymmetricKey(a, &g_ck, NULL, 0, (BYTE *)g_key, 16, 0), "key");
+    CHECK(!BCryptOpenAlgorithmProvider(&a, L"SHA256", NULL, 0) && !BCryptCreateHash(a, &g_ch, NULL, 0, NULL, 0, 0), "hash");
+}
+static BOOL cng_enc(BYTE *p, DWORD n) { ULONG r; BYTE iv[16] = { 0 }; return !BCryptEncrypt(g_ck, p, n, NULL, iv, 16, p, n, &r, 0); }
+static BOOL cng_hash(BYTE *p, DWORD n) { return !BCryptHashData(g_ch, p, n, 0); }
+static void capi_open(void)
+{
+    struct { BLOBHEADER h; DWORD n; BYTE k[16]; } b = { { PLAINTEXTKEYBLOB, CUR_BLOB_VERSION, 0, CALG_AES_128 }, 16, { 1, 2, 3 } };
+    CHECK(CryptAcquireContextW(&g_prov, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptCreateHash(g_prov, CALG_SHA1, 0, 0, &g_h) &&
+          CryptImportKey(g_prov, (BYTE *)&b, sizeof b, 0, 0, &g_k), "CryptoAPI");
+}
+static BOOL capi_hash(BYTE *p, DWORD n) { return CryptHashData(g_h, p, n, 0); }
+static BOOL capi_enc(BYTE *p, DWORD n) { return CryptEncrypt(g_k, 0, FALSE, 0, p, &n, n); }
+static BOOL (WINAPI *p_dss_hash)(HCRYPTPROV, HCRYPTHASH, const BYTE *, DWORD, DWORD);
+static BOOL (WINAPI *p_dss_enc)(HCRYPTPROV, HCRYPTKEY, HCRYPTHASH, BOOL, DWORD, BYTE *, DWORD *, DWORD);
+static void dss_open(void)
+{
+    HMODULE m = LoadLibraryW(L"dssenh.dll");
+    BOOL (WINAPI *open)(HCRYPTPROV *, const char *, DWORD, const void *) = (void *)GetProcAddress(m, "CPAcquireContext");
+    BOOL (WINAPI *mk)(HCRYPTPROV, ALG_ID, HCRYPTKEY, DWORD, HCRYPTHASH *) = (void *)GetProcAddress(m, "CPCreateHash");
+    BOOL (WINAPI *gen)(HCRYPTPROV, ALG_ID, DWORD, HCRYPTKEY *) = (void *)GetProcAddress(m, "CPGenKey");
+    struct { DWORD v; void *a, *b; DWORD type; BYTE *c; DWORD n; const char *name; } vt = { 3, NULL, NULL, PROV_DSS_DH };
+    p_dss_hash = (void *)GetProcAddress(m, "CPHashData"); p_dss_enc = (void *)GetProcAddress(m, "CPEncrypt");
+    CHECK(open(&g_dp, NULL, CRYPT_VERIFYCONTEXT, &vt) && mk(g_dp, CALG_SHA1, 0, 0, &g_dh) && gen(g_dp, CALG_RC4, 0, &g_dk), "dssenh");
+}
+static BOOL dss_hash(BYTE *p, DWORD n) { return p_dss_hash(g_dp, g_dh, p, n, 0); }
+static BOOL dss_enc(BYTE *p, DWORD n) { return p_dss_enc(g_dp, g_dk, g_dh, FALSE, 0, p, &n, n); }
+
+static FILE *g_f;   /* a thread waits in fgetc for a pipe that stays empty */
+static void file_open(void)
+{
+    static HANDLE wr; HANDLE rd;
+    CHECK(CreatePipe(&rd, &wr, NULL, 0) && (g_f = _fdopen(_open_osfhandle((intptr_t)rd, _O_RDONLY), "rb")), "stream");
+}
+static BOOL file_use(BYTE *p, DWORD n) { (void)p; if (n == BIG) return fgetc(g_f) != EOF; clearerr(g_f); return !ferror(g_f); }
+
+static void *g_img, *g_dst, *g_gfx;   /* GDI+: a slow stretch */
+static int (WINAPI *p_draw)(void *, void *, INT, INT, INT, INT), (WINAPI *p_smooth)(void *, int);
+static void gdip_open(void)
+{
+    HMODULE m = LoadLibraryW(L"gdiplus.dll"); ULONG_PTR tok;
+    struct { UINT32 v; void *cb; BOOL a, b; } in = { 1, NULL, FALSE, FALSE };
+    int (WINAPI *start)(ULONG_PTR *, void *, void *) = (void *)GetProcAddress(m, "GdiplusStartup");
+    int (WINAPI *bmp)(INT, INT, INT, INT, BYTE *, void **) = (void *)GetProcAddress(m, "GdipCreateBitmapFromScan0");
+    int (WINAPI *gfx)(void *, void **) = (void *)GetProcAddress(m, "GdipGetImageGraphicsContext");
+    int (WINAPI *mode)(void *, int) = (void *)GetProcAddress(m, "GdipSetInterpolationMode");
+    p_draw = (void *)GetProcAddress(m, "GdipDrawImageRectI"); p_smooth = (void *)GetProcAddress(m, "GdipSetSmoothingMode");
+    CHECK(!start(&tok, &in, NULL) && !bmp(1000, 1000, 0, 0x26200A, NULL, &g_img) && !bmp(1500, 1500, 0, 0x26200A, NULL, &g_dst) && !gfx(g_dst, &g_gfx) && !mode(g_gfx, 7), "GDI+");
+}
+static BOOL gdip_use(BYTE *p, DWORD n) { (void)p; return n == BIG ? !p_draw(g_gfx, g_img, 0, 0, 1500, 1500) : !p_smooth(g_gfx, 4); }
+
+/* DirectWrite: the layout asks the program's inline object for its size under the layout's lock */
+static HRESULT STDMETHODCALLTYPE io_qi(IDWriteInlineObject *o, REFIID r, void **out) { (void)r; *out = o; return S_OK; }
+static ULONG STDMETHODCALLTYPE io_ref(IDWriteInlineObject *o) { (void)o; return 1; }
+static HRESULT STDMETHODCALLTYPE io_draw(IDWriteInlineObject *o, void *c, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL s, BOOL t, IUnknown *e) { (void)o; (void)c; (void)r; (void)x; (void)y; (void)s; (void)t; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE io_metrics(IDWriteInlineObject *o, DWRITE_INLINE_OBJECT_METRICS *m)
+{
+    (void)o;
+    InterlockedExchange(&g_in, 1);
+    do { InterlockedIncrement(&g_prog); Sleep(1); } while (g_block);
+    memset(m, 0, sizeof *m); m->width = m->height = 10;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE io_over(IDWriteInlineObject *o, DWRITE_OVERHANG_METRICS *m) { (void)o; memset(m, 0, sizeof *m); return S_OK; }
+static HRESULT STDMETHODCALLTYPE io_brk(IDWriteInlineObject *o, DWRITE_BREAK_CONDITION *a, DWRITE_BREAK_CONDITION *b) { (void)o; *a = *b = DWRITE_BREAK_CONDITION_NEUTRAL; return S_OK; }
+static IDWriteInlineObjectVtbl io_vtbl = { io_qi, io_ref, io_ref, io_draw, io_metrics, io_over, io_brk };
+static IDWriteInlineObject g_io = { &io_vtbl };
+static IDWriteTextLayout *g_lay;
+static void dw_open(void)
+{
+    IDWriteFactory *f = NULL; IDWriteTextFormat *t = NULL; DWRITE_TEXT_RANGE r = { 1, 1 };
+    CHECK(!DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory, (IUnknown **)&f) &&
+          !IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"", &t) &&
+          !IDWriteFactory_CreateTextLayout(f, L"abc", 3, t, 100, 100, &g_lay) && !IDWriteTextLayout_SetInlineObject(g_lay, &g_io, r), "DirectWrite");
+    g_block = 1;
+}
+static BOOL dw_use(BYTE *p, DWORD n) { DWRITE_TEXT_METRICS m; (void)p; return n == BIG ? !IDWriteTextLayout_GetMetrics(g_lay, &m) : !IDWriteTextLayout_SetTextAlignment(g_lay, DWRITE_TEXT_ALIGNMENT_CENTER); }
+
+static IStream *g_stm;   /* a compound file's stream */
+static void stg_open(void)
+{
+    IStorage *s = NULL;
+    CHECK(!StgCreateDocfile(NULL, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &s) &&
+          !IStorage_CreateStream(s, L"s", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &g_stm), "storage");
+}
+static BOOL stg_use(BYTE *p, DWORD n)
+{
+    LARGE_INTEGER z = { 0 }; STATSTG st;
+    return n == BIG ? !IStream_Write(g_stm, p, 4 << 20, NULL) && !IStream_Seek(g_stm, z, STREAM_SEEK_SET, NULL) : !IStream_Stat(g_stm, &st, STATFLAG_NONAME);
+}
+
+/* the same over the program's ILockBytes: a stopped call must not go on, it would call these */
+static ILockBytes *g_lb;
+static HRESULT STDMETHODCALLTYPE lb_qi(ILockBytes *o, REFIID r, void **out) { (void)r; *out = o; return S_OK; }
+static ULONG STDMETHODCALLTYPE lb_ref(ILockBytes *o) { (void)o; return 1; }
+static HRESULT STDMETHODCALLTYPE lb_read(ILockBytes *o, ULARGE_INTEGER at, void *p, ULONG n, ULONG *r) { (void)o; InterlockedIncrement(&g_prog); return ILockBytes_ReadAt(g_lb, at, p, n, r); }
+static HRESULT STDMETHODCALLTYPE lb_write(ILockBytes *o, ULARGE_INTEGER at, const void *p, ULONG n, ULONG *w) { (void)o; InterlockedIncrement(&g_prog); return ILockBytes_WriteAt(g_lb, at, p, n, w); }
+static HRESULT STDMETHODCALLTYPE lb_flush(ILockBytes *o) { (void)o; return S_OK; }
+static HRESULT STDMETHODCALLTYPE lb_size(ILockBytes *o, ULARGE_INTEGER n) { (void)o; InterlockedIncrement(&g_prog); return ILockBytes_SetSize(g_lb, n); }
+static HRESULT STDMETHODCALLTYPE lb_lock(ILockBytes *o, ULARGE_INTEGER a, ULARGE_INTEGER n, DWORD t) { (void)o; (void)a; (void)n; (void)t; return STG_E_INVALIDFUNCTION; }
+static HRESULT STDMETHODCALLTYPE lb_stat(ILockBytes *o, STATSTG *s, DWORD f) { (void)o; return ILockBytes_Stat(g_lb, s, f); }
+static ILockBytesVtbl lb_vtbl = { lb_qi, lb_ref, lb_ref, lb_read, lb_write, lb_flush, lb_size, lb_lock, lb_lock, lb_stat };
+static ILockBytes g_mylb = { &lb_vtbl };
+static void ilb_open(void)
+{
+    IStorage *s = NULL;
+    CHECK(!CreateILockBytesOnHGlobal(NULL, TRUE, &g_lb) && !StgCreateDocfileOnILockBytes(&g_mylb, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s) &&
+          !IStorage_CreateStream(s, L"s", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &g_stm), "ILockBytes");
+}
+static BOOL ilb_use(BYTE *p, DWORD n)
+{
+    LARGE_INTEGER z = { 0 }; STATSTG st;
+    if (n != BIG) return !IStream_Stat(g_stm, &st, STATFLAG_NONAME);
+    BOOL ok = !IStream_Seek(g_stm, z, STREAM_SEEK_SET, NULL);
+    for (int i = 0; i < 1000 && ok; i++) ok = !IStream_Write(g_stm, p, 4096, NULL);
+    return ok;
+}
+
+static IXMLDOMDocument *g_doc; static BSTR g_xml;   /* MSXML: its lock is a no-suspend region already */
+static void xml_open(void)
+{
+    enum { M = 200000 };
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(!CoCreateInstance(&CLSID_DOMDocument60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument, (void **)&g_doc), "MSXML");
+    g_xml = SysAllocStringLen(NULL, M * 4 + 7);
+    memcpy(g_xml, L"<r>", 6);
+    for (int i = 0; i < M; i++) memcpy(g_xml + 3 + i * 4, L"<a/>", 8);
+    memcpy(g_xml + 3 + M * 4, L"</r>", 10);
+}
+static BOOL xml_use(BYTE *p, DWORD n)
+{
+    VARIANT_BOOL ok = 0; IXMLDOMElement *e = NULL; (void)p;
+    if (n == BIG) return !IXMLDOMDocument_loadXML(g_doc, g_xml, &ok);
+    HRESULT hr = IXMLDOMDocument_get_documentElement(g_doc, &e);
+    if (e) IXMLDOMElement_Release(e);
+    return hr >= 0;
+}
+static const struct user { const char *name; void (*open)(void); BOOL (*use)(BYTE *, DWORD); int writes, waits, stays; } users[] = {
+    { "BCryptEncrypt", cng_open, cng_enc, 1 }, { "BCryptHashData", cng_open, cng_hash }, { "CryptHashData", capi_open, capi_hash }, { "CryptEncrypt", capi_open, capi_enc, 1 },
+    { "CPHashData", dss_open, dss_hash }, { "CPEncrypt", dss_open, dss_enc, 1 }, { "FILE", file_open, file_use, 0, 1, 1 }, { "GDI+", gdip_open, gdip_use },
+    { "DirectWrite", dw_open, dw_use, 0, 1 }, { "storage", stg_open, stg_use }, { "ILockBytes", ilb_open, ilb_use }, { "MSXML", xml_open, xml_use } };
+
+static DWORD WINAPI worker(void *p) { const struct user *u = p; for (;;) { if (!u->waits || u->use == file_use) InterlockedExchange(&g_in, 1); u->use(g_big, BIG); } }
+/* a thread in the middle of u's long call */
+static HANDLE at_work(const struct user *u, int ms)
+{
+    g_in = 0;
+    HANDLE t = CreateThread(NULL, 0, worker, (void *)u, 0, NULL);
+    while (!g_in) Sleep(0);
+    Sleep(u->waits ? 30 : ms);
+    return t;
+}
+static volatile LONG g_ok;
+static DWORD WINAPI probe_thread(void *p) { BYTE b[64] = { 0 }; g_ok = ((const struct user *)p)->use(b, sizeof b); return 0; }
+static void probe(const struct user *u, const char *what)
+{
+    g_ok = -1;
+    HANDLE t = CreateThread(NULL, 0, probe_thread, (void *)u, 0, NULL);
+    if (u->stays) { CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT, "%s: %s: not locked any more", what, u->name); CloseHandle(t); return; }   /* (hangs until the process ends) */
+    DWORD w = WaitForSingleObject(t, 5000);
+    if (w != WAIT_OBJECT_0) { printf("FAIL: %s: %s: HANG\n", what, u->name); TerminateProcess(GetCurrentProcess(), 3); }
+    CHECK(g_ok == 1, "%s: %s: the object afterwards", what, u->name);
+    CloseHandle(t);
+}
+static void end_it(HANDLE t, const struct user *u, const char *what)
+{
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    CHECK(TerminateThread(t, 9), "%s", u->name);
+    QueryPerformanceCounter(&b);
+    CHECK((b.QuadPart - a.QuadPart) / f.QuadPart < 3, "%s: %s: TerminateThread took long", what, u->name);
+    DWORD c = 0;
+    CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0 && GetExitCodeThread(t, &c) && c == 9, "%s: %s: exit code %u", what, u->name, (unsigned)c);
+    LONG n = g_prog;
+    if (u->writes && what[0] == 't') memset(g_big, 0x77, BIG);
+    Sleep(20);
+    CHECK(g_prog == n, "%s: %s: the program's code runs on", what, u->name);
+    if (u->writes && what[0] == 't') { size_t i = 0; while (i < BIG && g_big[i] == 0x77) i++; CHECK(i == BIG, "%s: %s: written after the end", what, u->name); }
+    CloseHandle(t);
+    g_block = 0;
+    probe(u, what);
+}
+static void t_term(const struct user *u)
+{
+    for (int i = 0; i < (u->waits ? 1 : 5); i++) { HANDLE t = at_work(u, i); end_it(t, u, "term"); }
+}
+static void t_suspended(const struct user *u)   /* the program had stopped it already */
+{
+    for (int i = 0; i < (u->open == ilb_open ? 12 : 1); i++) {
+        HANDLE t = at_work(u, 2);
+        CHECK(SuspendThread(t) == 0, "suspend");
+        LONG n = g_prog;
+        end_it(t, u, "suspended");
+        CHECK(u->waits || g_prog == n, "%s: TerminateThread let the program's code run", u->name);
+    }
+}
+
+/* ---- the buffer goes away under the call */
+static volatile LONG g_mode, g_faults;   /* 0: only counted */
+static LONG CALLBACK veh(EXCEPTION_POINTERS *e)
+{
+    ULONG_PTR at = e->ExceptionRecord->ExceptionInformation[1];
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || at < (ULONG_PTR)g_big || at >= (ULONG_PTR)g_big + BIG) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&g_faults);
+    if (g_mode == 1) ExitThread(5);
+    if (g_mode == 3) {   /* the hash whose call this is gets three bytes, and the call goes on */
+        DWORD old;
+        VirtualProtect(g_big, BIG, PAGE_READWRITE, &old);
+        CHECK(CryptHashData(g_h, g_key, 3, 0), "MAC in the handler");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    InterlockedExchange(&g_in, 1);
+    for (;;) { InterlockedIncrement(&g_prog); Sleep(1); }
+}
+static void t_unmap(const struct user *u)   /* stopped in the call, the memory gone, then ended: no handler may see that */
+{
+    DWORD old; void *v = AddVectoredExceptionHandler(1, veh);
+    HANDLE t = at_work(u, 2);
+    g_faults = 0; g_mode = 0;
+    CHECK(SuspendThread(t) == 0 && !g_faults && VirtualProtect(g_big, BIG, PAGE_NOACCESS, &old), "suspend");
+    end_it(t, u, "unmap");
+    CHECK(!g_faults, "a handler ran on the ended thread");
+    VirtualProtect(g_big, BIG, PAGE_READWRITE, &old);
+    RemoveVectoredExceptionHandler(v);
+}
+/* the call's fault reaches the handler (the call checks its buffer first: it goes away in the middle) */
+static HANDLE at_fault(const struct user *u, int mode)
+{
+    HANDLE t = at_work(u, 1);
+    DWORD old;
+    g_faults = 0; g_mode = mode;
+    for (int r = 0; r < 100 && !g_faults; r++) {
+        CHECK(SuspendThread(t) == 0 && VirtualProtect(g_big, BIG, PAGE_NOACCESS, &old) && ResumeThread(t) == 1, "suspend");
+        for (int i = 0; i < 100 && !g_faults; i++) Sleep(1);
+        if (!g_faults) { VirtualProtect(g_big, BIG, PAGE_READWRITE, &old); Sleep(2); }
+    }
+    CHECK(g_faults == 1, "%s: %d faults", u->name, (int)g_faults);
+    return t;
+}
+static void t_handler(const struct user *u)   /* ended while the program's handler works on the call's fault */
+{
+    DWORD old; void *v = AddVectoredExceptionHandler(1, veh);
+    HANDLE t = at_fault(u, 2);
+    Sleep(5);
+    end_it(t, u, "handler");
+    VirtualProtect(g_big, BIG, PAGE_READWRITE, &old);
+    RemoveVectoredExceptionHandler(v);
+}
+static void t_exitthread(const struct user *u)
+{
+    DWORD old, c = 0; void *v = AddVectoredExceptionHandler(1, veh);
+    HANDLE t = at_fault(u, 1);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &c) && c == 5, "%s: ExitThread in the handler, code %u", u->name, (unsigned)c);
+    CloseHandle(t);
+    VirtualProtect(g_big, BIG, PAGE_READWRITE, &old);
+    RemoveVectoredExceptionHandler(v);
+    probe(u, "exitthread");
+}
+
+static DWORD WINAPI mac_thread(void *p) { g_in = 1; for (int i = 0; i < 100 && !g_faults; i++) CHECK(CryptHashData(g_h, g_big, 1 << 20, 0), "MAC"); (void)p; return 0; }
+static void t_reenter(void)
+{
+    DWORD old; BYTE m[16]; DWORD n = sizeof m; void *v = AddVectoredExceptionHandler(1, veh);
+    CHECK(CryptDestroyHash(g_h) && CryptCreateHash(g_prov, CALG_MAC, g_k, 0, &g_h), "MAC");
+    g_in = 0; g_faults = 0; g_mode = 3;
+    HANDLE t = CreateThread(NULL, 0, mac_thread, NULL, 0, NULL);
+    while (!g_in) Sleep(0);
+    for (int r = 0; r < 100 && !g_faults; r++) {
+        Sleep(2);
+        CHECK(SuspendThread(t) == 0 && VirtualProtect(g_big, BIG, PAGE_NOACCESS, &old) && ResumeThread(t) == 1, "suspend");
+        for (int i = 0; i < 20 && !g_faults; i++) Sleep(1);
+        if (!g_faults) VirtualProtect(g_big, BIG, PAGE_READWRITE, &old);
+    }
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && g_faults == 1, "%d faults", (int)g_faults);
+    CHECK(CryptGetHashParam(g_h, HP_HASHVAL, m, &n, 0) && n == 16, "MAC value");
+    CloseHandle(t);
+    RemoveVectoredExceptionHandler(v);
+}
+
+/* ---- ExitProcess with the thread at work; DLL_PROCESS_DETACH uses the object. The child ends itself there with 42 */
+static const struct user *g_child;
+static LARGE_INTEGER g_t0;
+static int g_bench;
+static void NTAPI tls_cb(void *m, DWORD reason, void *r)
+{
+    LARGE_INTEGER f, b;
+    (void)m; (void)r;
+    if (reason != DLL_PROCESS_DETACH) return;
+    QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f);
+    if (g_bench) { printf("%.1f us\n", (double)(b.QuadPart - g_t0.QuadPart) * 1e6 / (double)f.QuadPart); return; }
+    if (!g_child) return;
+    BYTE x[64] = { 0 };
+    g_block = 0;
+    TerminateProcess(GetCurrentProcess(), g_child->use(x, sizeof x) ? 42 : 43);
+}
+__attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK term_tls = tls_cb;
+static DWORD child(const char *args)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 80]; STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD c = 0;
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, args);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 1;
+    if (WaitForSingleObject(pi.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+    WaitForSingleObject(pi.hProcess, 5000);
+    GetExitCodeProcess(pi.hProcess, &c);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return c;
+}
+static void t_exit(const struct user *u)
+{
+    char a[64];
+    snprintf(a, sizeof a, "x %s", u->name);
+    ULONGLONG t0 = GetTickCount64();
+    DWORD c = child(a), want = u->stays ? 7 : 42;
+    CHECK(c == want, "exit: %s: child %u (7: the process ended in the use)", u->name, (unsigned)c);
+    CHECK(GetTickCount64() - t0 < 4500, "exit: %s: took long", u->name);   /* (the runtime ends a hung DLL_PROCESS_DETACH after 5 s) */
+}
+static DWORD WINAPI idle(void *p) { (void)p; InterlockedIncrement(&g_in); Sleep(INFINITE); return 0; }
+static void bench_child(int n, const struct user *u)
+{
+    if (u) { u->open(); at_work(u, 2); }
+    g_in = 0;
+    for (int i = 0; i < n; i++) CreateThread(NULL, 65536, idle, NULL, 0, NULL);
+    while (g_in < n) Sleep(1);
+    Sleep(20);
+    printf("BENCH %2d idle threads%s%s: ", n, u ? " + " : "", u ? u->name : "");
+    g_bench = 1;
+    QueryPerformanceCounter(&g_t0);
+    ExitProcess(0);
+}
+
+int main(int argc, char **argv)
+{
+    const char *part = argc > 1 ? argv[1] : NULL, *only = argc > 2 ? argv[2] : NULL;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    g_big = VirtualAlloc(NULL, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(g_big, "memory");
+    if (!g_big) return 1;
+    if (part && !strcmp(part, "b")) bench_child(atoi(only), argc > 3 ? &users[atoi(argv[3])] : NULL);
+    if (part && !strcmp(part, "bench")) {
+        for (int r = 0; r < 5; r++) { child("b 0"); child("b 32"); child("b 0 6"); child("b 0 0"); }
+        for (int i = 0; i < 6; i++) for (int r = 0; r < 4; r++) {
+            const struct user *u = &users[i]; LARGE_INTEGER f, a, b;
+            u->open();
+            HANDLE t = at_work(u, 2);
+            QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); TerminateThread(t, 9); QueryPerformanceCounter(&b);
+            printf("BENCH TerminateThread in %s: %.1f us\n", u->name, (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)f.QuadPart);
+        }
+        return 0;
+    }
+    memset(g_big, 1, BIG);
+    for (int i = 0; i < N(users); i++) {
+        const struct user *u = &users[i];
+        if ((only && strcmp(only, u->name)) || (part && !strcmp(part, "reenter"))) continue;
+        if (part && !strcmp(part, "x")) { u->open(); at_work(u, 3); g_child = u; ExitProcess(7); }
+        if (!part || !strcmp(part, "exit")) t_exit(u);
+        if (part && !strcmp(part, "exit")) continue;
+        g_block = 0;
+        u->open();
+        if (!part || !strcmp(part, "term")) t_term(u);
+        if ((i < 6 || u->open == ilb_open) && (!part || !strcmp(part, "suspended"))) t_suspended(u);
+        if (i > 5) continue;
+        if (!strcmp(u->name, "CPEncrypt")) continue;   /* (works on a copy) */
+        if (!part || !strcmp(part, "unmap")) t_unmap(u);
+        if (!part || !strcmp(part, "handler")) t_handler(u);
+        if (!part || !strcmp(part, "exitthread")) t_exitthread(u);
+    }
+    if (!part || !strcmp(part, "reenter")) { if (part) capi_open(); t_reenter(); }
+    if (g_fail) { printf("TEST_TERM_LOCKS_1440 FAILED (%d)\n", g_fail); return 1; }
+    printf("TEST_TERM_LOCKS_1440 OK\n");
+    return 0;
+}

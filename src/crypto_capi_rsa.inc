@@ -560,7 +560,7 @@ EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
 {
     auto k = as_ckey(h);
     if (!k) return nullptr;
-    tt::ScopedLock l(k->lock);
+    tt::CallLock l(&k->lock);
     if (!k->pk) return nullptr;
     EVP_PKEY_up_ref(k->pk);
     if (exportable) *exportable = k->flags & CRYPT_EXPORTABLE_;
@@ -1099,7 +1099,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (pub && !x) return fail(ERROR_INVALID_PARAMETER);
         EVP_PKEY *kx = nullptr;
         if (x) {
-            tt::ScopedLock xl(x->lock);
+            tt::CallLock xl(&x->lock);
             kx = x->pk;
             if (kx) EVP_PKEY_up_ref(kx);
         } else {
@@ -1234,7 +1234,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
-    if (!k || !pk) return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl);
+    if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl); }   /* (its own reference: an access violation would leak this one) */
     if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
@@ -1265,7 +1265,7 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
-    if (!k || !pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
+    if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptDecrypt(kk, hh, fin, f, d, l); }   /* (its own reference: an access violation would leak this one) */
     if (!l || !tt_mem_writable(l, sizeof *l) || !d) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();

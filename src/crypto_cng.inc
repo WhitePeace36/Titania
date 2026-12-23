@@ -119,17 +119,19 @@ template <class T> struct ref {
 };
 /* The lock of one key, hash or stream (NULL: none), held while the program's memory is read and written: a recursive mutex
  * is no no-suspend region, so a buffer that goes away under a call is the program's access violation, and leaving the call
- * that way gives back the lock and the caller's reference. Order when a call needs both: the key, then the hash. */
+ * that way gives back the lock and the caller's reference. A thread that is ended in a call finishes it (tt::CallLock,
+ * whose members these are). Order when a call needs both: the key, then the hash. */
 template <class T> struct obj_lock {
+    tt::CallEnd end;
+    tt::CallEntry on_unwind;
     struct guard {
         T *o;
         explicit guard(T *p) : o(p) { if (o) pthread_mutex_lock(&o->lock); }
         guard(const guard &) = delete;
         ~guard() { if (o) pthread_mutex_unlock(&o->lock); }
     } hold;
-    tt_unwind_entry on_unwind;
     __attribute__((always_inline)) explicit obj_lock(T *p)
-        : hold(p), on_unwind(p, [](void *v) { if (T *o = (T *)v) { tt_mutex_unlock_unwind(&o->lock); obj_put(o); } }) {}
+        : on_unwind(p, [](void *v) { if (T *o = (T *)v) { tt::unlock_owned(&o->lock); if (!tt_unwind_ending) obj_put(o); } }), hold(p) {}
 };
 
 /* ---- property helpers: a NULL buffer asks for the size; a short one fails and leaves it untouched */

@@ -484,7 +484,7 @@ class EngineHold {
     tt_unwind_entry on_unwind_;
 public:
     __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
-        : l_(l), on_unwind_((l_.acquire(), &l_), [](void *p) { static_cast<EngineLock *>(p)->release(); }) {}
+        : l_(l), on_unwind_((l_.acquire(), &l_), [](void *p) { auto *e = static_cast<EngineLock *>(p); e->depth--; tt_mutex_unlock_unwind(&e->m); }) {}
     ~EngineHold() { l_.release(); }
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;

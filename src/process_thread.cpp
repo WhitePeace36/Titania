@@ -4,6 +4,7 @@
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
+#include "util/unwind_lock.h"
 #include "util/wow64_mirror.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
@@ -1096,6 +1097,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         for (;;) pause();                             /* another thread is ending the process */
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
+    tt_unwind_locks_end();   /* called back out of a call of the runtime that will not go on */
     __atomic_store_n(&shutdown_code, code, __ATOMIC_RELEASE);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
@@ -1231,6 +1233,26 @@ void tt_process::rundown_terminated(tt_thread *t)
     ::tt_io_thread_exit(t);
     rundown_owned(t);
 }
+/* A stopped thread that holds locks of an interrupted call (susp_in 5) gives them back before it counts as ended
+ * (process_suspend.cpp, term_deferred_entry). For all threads of a call at once, then the wait: each may want a lock
+ * another one holds. Not done after 250 ms (a call over gigabytes): it goes on by itself, as inside a no-suspend region. */
+static void term_release(tt_thread *t)
+{
+    if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST) != 5 || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&t->susp_in, 2, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->term_deferred, 2, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+}
+static void term_release_wait(tt_thread *t, uint64_t start)
+{
+    while (__atomic_load_n(&t->term_deferred, __ATOMIC_ACQUIRE) == 2) {
+        uint64_t past = tt_monotonic_100ns() - start;
+        if (past >= 2500000) break;
+        struct timespec ts = { 0, (long)(2500000 - past) * 100 };
+        futex_op(&t->term_deferred, FUTEX_WAIT_PRIVATE, 2, &ts);
+    }
+}
 static void terminate_other_threads(UINT code, bool teardown)
 {
     tt_thread *self = tt_current();
@@ -1275,6 +1297,9 @@ static void terminate_other_threads(UINT code, bool teardown)
         suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
         tt_thread_unref(stops[i].t);
     }
+    for (size_t i = 0; i < ntargets; i++) term_release(targets[i].t);
+    uint64_t released = tt_monotonic_100ns();
+    for (size_t i = 0; i < ntargets; i++) term_release_wait(targets[i].t, released);
     /* the stopped threads are terminated as far as the program can tell: their handles are
      * signalled with the exit code, their mutexes abandoned (outside tt_threads_lock!) */
     for (size_t i = 0; i < ntargets; i++)
@@ -1373,6 +1398,8 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;
+            term_release(t);
+            term_release_wait(t, tt_monotonic_100ns());
             if (t == main_thread) { tt_thread_end_stamp(t, nullptr); tt_spawn_main_ending(t, code); }
             teardown = !tt_thread_terminated_at_exit(t, code);
         }

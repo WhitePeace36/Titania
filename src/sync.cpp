@@ -3388,11 +3388,15 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
      * the thread reads it after it set susp_in to 1: one of the two always sees the other. */
     uint32_t in = __atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST);
     bool own = false;
-    if (in == 2 || in == 4) {
+    if (in == 2 || in == 4 || in == 5) {
         __atomic_store_n(&t->term_deferred, 1, __ATOMIC_SEQ_CST);
         uint32_t one = 1;
         if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST) != 1 ||
-            !__atomic_compare_exchange_n(&t->term_deferred, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) own = true;
+            !__atomic_compare_exchange_n(&t->term_deferred, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            own = true;
+            __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_SEQ_CST);   /* (stopped meanwhile with locks to give back, susp_in 5) */
+            tt_futex_wake(&t->susp_req, INT32_MAX);
+        }
     }
     if (!own) { tt_thread_teardown(t); tt_apc_drain_free(t); }
     tt_proclist_thread_remove((DWORD)t->tid);
