@@ -568,25 +568,32 @@ void *nt_heap_alloc(SIZE_T bytes)
     return (gph && ha) ? ha(gph(), 8 /* HEAP_ZERO_MEMORY */, bytes) : nullptr;
 }
 
+/* the header, read once, of an ACL that is readable as far as it says */
+bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
+{
+    if (!tt_probe_read_range(acl, sizeof hdr, pst)) return false;
+    tt_read_once(hdr, acl);
+    return hdr.AclSize < sizeof hdr || tt_probe_read_range(acl, hdr.AclSize, pst);
+}
+
 NTSTATUS_S append_typed_ace(ACL_ *acl, ULONG ace_rev, ULONG ace_flags, DWORD mask, const void *sid, BYTE ace_type,
                             const void *extra, ULONG extra_len)
 {
     NTSTATUS pst = 0;
     if (!acl || !sid) return ST_INVALID_PARAMETER;
     if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
-    if (!probe_acl_read(acl, &pst)) return (NTSTATUS_S)pst;
+    ACL_ hdr;
+    if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
     std::vector<BYTE> s;
     if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
     if (extra_len && (!extra || !tt_probe_read_range(extra, extra_len, &pst))) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
 
-    ACL_ hdr{};
-    memcpy(&hdr, acl, sizeof hdr);
     if (!tt_probe_write_range(acl, hdr.AclSize, &pst)) return (NTSTATUS_S)pst;
     size_t pos = sizeof(ACL_);
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (pos + 4 > hdr.AclSize) return ST_INVALID_ACL_S;
         WORD sz = 0;
-        memcpy(&sz, (const BYTE *)acl + pos + 2, 2);
+        tt_read_once(sz, (const BYTE *)acl + pos + 2);
         if (sz < 4 || pos + sz > hdr.AclSize) return ST_INVALID_ACL_S;
         pos += sz;
     }
@@ -958,9 +965,8 @@ static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, UL
 static WINAPI void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *index)
 {
     NTSTATUS pst = 0;
-    if (!acl || !probe_acl_read(acl, &pst)) return nullptr;
-    ACL_ hdr{};
-    memcpy(&hdr, acl, sizeof hdr);
+    ACL_ hdr;
+    if (!acl || !acl_header(acl, hdr, &pst)) return nullptr;
     ULONG start = 0;
     if (index) {
         if (!tt_probe_read_val(index, &start, &pst)) return nullptr;
@@ -970,7 +976,7 @@ static WINAPI void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *i
         if (pos + 4 > hdr.AclSize) return nullptr;
         BYTE t = *((const BYTE *)acl + pos);
         WORD sz = 0;
-        memcpy(&sz, (const BYTE *)acl + pos + 2, 2);
+        tt_read_once(sz, (const BYTE *)acl + pos + 2);
         if (sz < 4 || pos + sz > hdr.AclSize) return nullptr;
         if (i >= start && t == ace_type) {
             if (index && tt_probe_write_range(index, sizeof *index, &pst)) *index = i;
@@ -987,14 +993,13 @@ static WINAPI NTSTATUS_S tt_RtlGetAcesBufferSize(const ACL_ *acl, ULONG *size)
     if (!acl || !size) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) return (NTSTATUS_S)pst;
     *size = 0;
-    if (!probe_acl_read(acl, &pst)) return (NTSTATUS_S)pst;
-    ACL_ hdr{};
-    memcpy(&hdr, acl, sizeof hdr);
+    ACL_ hdr;
+    if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
     size_t pos = sizeof(ACL_);
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (pos + 4 > hdr.AclSize) return ST_INVALID_ACL_S;
         WORD sz = 0;
-        memcpy(&sz, (const BYTE *)acl + pos + 2, 2);
+        tt_read_once(sz, (const BYTE *)acl + pos + 2);
         if (sz < 4 || pos + sz > hdr.AclSize) return ST_INVALID_ACL_S;
         pos += sz;
     }

@@ -20,6 +20,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "security_internal.h"
 #include "util/sa_copy.h"
 #include "util/flock_ns.h"
 #include "util/random.h"
@@ -935,14 +936,6 @@ bool bd_valid(const void *p)
     const bd_head *h = (const bd_head *)p;
     return h->magic == BD_MAGIC && h->total >= sizeof(bd_head) && h->total <= BD_MAX_TOTAL;
 }
-bool sid_ok(const void *s)
-{
-    if (!s || !tt_mem_readable(s, 8)) return false;
-    const uint8_t *b = (const uint8_t *)s;
-    if (b[0] != 1 || b[1] > 15) return false;   /* SID_REVISION, SID_MAX_SUB_AUTHORITIES */
-    return tt_mem_readable(s, 8 + 4 * (size_t)b[1]);
-}
-size_t sid_len(const void *s) { return 8 + 4 * (size_t)((const uint8_t *)s)[1]; }
 bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reject_dup_label = false)
 {
     if (!bd || !tt_mem_writable(bd, sizeof(*bd)) || (size && (!data || !tt_mem_readable(data, size)))) return false;
@@ -1237,13 +1230,13 @@ static WINAPI BOOL bd_add_sid(HANDLE *bd, void *sid, uint32_t type)
 {
     if (!bd || !tt_mem_writable(bd, sizeof *bd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     void *b = nullptr;
-    if (!tt_peek_ptr(bd, &b) || !bd_valid(b) || !sid_ok(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t slen = sid_len(sid);
+    tt_sec::sid_buf sb;
+    if (!tt_peek_ptr(bd, &b) || !bd_valid(b) || !sid || !tt_sec::sid_copy(sb, sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (type == BD_LABEL) {   /* one integrity label, a SID of SECURITY_MANDATORY_LABEL_AUTHORITY (16) */
-        const uint8_t *s = (const uint8_t *)sid;
+        const uint8_t *s = sb.b;
         if (s[1] != 1 || s[2] | s[3] | s[4] | s[5] | s[6] || s[7] != 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
-    if (!bd_add(&b, type, sid, (uint32_t)slen, type == BD_LABEL)) {
+    if (!bd_add(&b, type, sb.b, tt_sec::sid_len(sb.b), type == BD_LABEL)) {
         tt_set_last_error(type == BD_LABEL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }

@@ -8,6 +8,7 @@
  *   - msv1_0.dll   : NTLM LSA & User-mode security package dispatch tables (SpLsaModeInitialize, SpUserModeInitialize)
  */
 #include "titania.h"
+#include "security_internal.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include <arpa/inet.h>
@@ -196,12 +197,9 @@ static bool probe_guest_sid_len(const void *sid, size_t *out_len)
 
 static bool copy_sid_bytes(void *sid, std::vector<BYTE> &out)
 {
-    size_t len = 0;
-    if (!probe_guest_sid_len(sid, &len)) return false;
-    using is_valid_sid_t = BOOL (WINAPI *)(void *);
-    auto pValid = (is_valid_sid_t)tt_builtin_lookup("advapi32", "IsValidSid");
-    if (!pValid || !pValid(sid)) return false;
-    out.assign((const BYTE *)sid, (const BYTE *)sid + len);
+    tt_sec::sid_buf sb;
+    if (!sid || !tt_sec::sid_copy(sb, sid)) return false;
+    out.assign(sb.b, sb.b + tt_sec::sid_len(sb.b));
     return true;
 }
 
@@ -539,8 +537,8 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     }
     AUTHZ_ACCESS_REQUEST_ req{};
     AUTHZ_ACCESS_REPLY_ rep{};
-    memcpy(&req, request, sizeof(req));
-    memcpy(&rep, reply, sizeof(rep));
+    tt_read_once(req, request);
+    tt_read_once(rep, reply);
 
     if (optional_security_count > 256 ||
         (optional_security_count && (!optional_security || !tt_mem_readable(optional_security, optional_security_count * sizeof(void *))))) {
@@ -568,27 +566,18 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         ctx_copy = it->second;
     }
 
-    using valid_sd_t  = BOOL (WINAPI *)(void *);
-    using get_dacl_t  = BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *);
-    using get_owner_t = BOOL (WINAPI *)(void *, void **, BOOL *);
     using get_acli_t  = BOOL (WINAPI *)(void *, void *, DWORD, DWORD);
     using get_ace_t   = BOOL (WINAPI *)(void *, DWORD, void **);
-    auto pValidSD  = (valid_sd_t)tt_builtin_lookup("advapi32", "IsValidSecurityDescriptor");
-    auto pGetDacl  = (get_dacl_t)tt_builtin_lookup("advapi32", "GetSecurityDescriptorDacl");
-    auto pGetOwner = (get_owner_t)tt_builtin_lookup("advapi32", "GetSecurityDescriptorOwner");
     auto pGetAclI  = (get_acli_t)tt_builtin_lookup("advapi32", "GetAclInformation");
     auto pGetAce   = (get_ace_t)tt_builtin_lookup("advapi32", "GetAce");
-    if (!pValidSD || !pGetDacl || !pValidSD(security)) {
+    /* the program's callbacks and other threads can change the descriptor: the rights come from this copy */
+    sd_snap sd;
+    NTSTATUS pst = 0;
+    if (!tt_sec::sd_copy(sd, (const SD_ *)security, &pst)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-
-    BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
-    void *dacl = nullptr;
-    if (!pGetDacl(security, &dacl_present, &dacl, &dacl_defaulted)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    void *dacl = (void *)sd.part[3];
 
     DWORD desired = req.DesiredAccess;
     bool max_allowed = (desired & MAXIMUM_ALLOWED_) != 0;
@@ -597,7 +586,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     DWORD granted = 0;
     DWORD err = ERROR_SUCCESS;
 
-    if (!dacl_present || !dacl) {
+    if (!dacl) {
         /* NULL DACL grants all requested access (Windows semantics) */
         granted = max_allowed ? (req_bits | 0x001F0FFFu) : req_bits;
         err = ERROR_SUCCESS;
@@ -646,14 +635,8 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
             }
         }
         /* Owner always gets READ_CONTROL and WRITE_DAC unless explicitly denied */
-        if (pGetOwner) {
-            void *owner_sid = nullptr;
-            BOOL owner_def = FALSE;
-            if (pGetOwner(security, &owner_sid, &owner_def) && probe_guest_sid_len(owner_sid, nullptr) &&
-                ctx_matches_sid(ctx_copy, owner_sid, false)) {
-                allowed_acc |= ((READ_CONTROL_MASK_ | WRITE_DAC_MASK_) & ~denied_acc);
-            }
-        }
+        if (sd.part[0] && ctx_matches_sid(ctx_copy, (void *)sd.part[0], false))
+            allowed_acc |= ((READ_CONTROL_MASK_ | WRITE_DAC_MASK_) & ~denied_acc);
         if (max_allowed) {
             granted = allowed_acc & ~denied_acc;
             err = (granted != 0 || req_bits == 0) ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
@@ -672,14 +655,17 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         if (rep.SaclEvaluationResults) rep.SaclEvaluationResults[i] = 0;
     }
     if (access_check_result) {
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
-        if (st.results.size() >= 4096) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
+        HANDLE hr;
+        {
+            auto &st = authz_state();
+            tt::ScopedLock lk(st.mu);
+            if (st.results.size() >= 4096) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            hr = (HANDLE)(st.next_id++);
+            st.results[hr] = granted;
         }
-        HANDLE hr = (HANDLE)(st.next_id++);
-        st.results[hr] = granted;
         *access_check_result = hr;
     }
     return TRUE;
