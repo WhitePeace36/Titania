@@ -14,8 +14,9 @@ step() {
 }
 # the first program of a prefix starts services, which write defaults for 2-3 s: wait until they have ended (later ones find
 # the defaults there and write nothing)
+# (one that has just been started has only the prefix's name in its environment yet, not registry.gen in its memory)
 quiet() {
-    i=0; while grep -qs "$TITANIA_PREFIX/registry.gen" /proc/[0-9]*/maps; do
+    i=0; while grep -qs "$TITANIA_PREFIX/registry.gen" /proc/[0-9]*/maps || env -u TITANIA_PREFIX grep -qszxF "TITANIA_PREFIX=$TITANIA_PREFIX" /proc/[0-9]*/environ; do
         i=$((i + 1)); [ $i -lt 300 ] || { fail=1; echo "the prefix's background processes did not end"; break; }
         sleep 0.1
     done
@@ -150,14 +151,25 @@ if [ "$(id -u)" != 0 ]; then for l in with without; do
     ask 8 "su Later" 0; ask 8 "sm Later" 0; ask 9 "su Nfs" 0; ask 9 "sm Nfs" 0; ask 8 "gm Nfs" 1; quit 8; quit 9; rm "$T/on"
     step get Later; step get Nfs; step base
 done
-# its log is of an earlier boot: a refused change does not try the compaction that is due
-what="no write access, old log"; fresh; step set Logged; S="$TITANIA_PREFIX/system.reg"
+# its log is of an earlier boot: a refused change does not try the compaction that is due (quiet: nor has a service done it)
+what="no write access, old log"; fresh; step set Logged; quiet; S="$TITANIA_PREFIX/system.reg"
 sed -i '1s/^\(TITANIA REGLOG 1 [0-9]*\) .*/\1 00000000-0000-0000-0000-000000000000/' "$S.log"
 chmod a-w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
 serve 8; ask 8 "sm New" 5; was=$(rchar $pid8); for i in $(seq 20); do ask 8 "sm New$i" 5; done; now=$(rchar $pid8)
 [ $((now - was)) -lt $((5 * $(stat -c %s "$S"))) ] || { fail=1; echo "$what: 20 refused changes read $((now - was)) bytes"; }
 chmod u+w "$TITANIA_PREFIX"; ask 8 "sm Folder" 0   # (it is enough that a new log can be made)
 chmod u+w "$TITANIA_PREFIX"/*.reg*; ask 8 "sm Later" 0; quit 8; serve 8; ask 8 "gm Folder" 1; ask 8 "gm Later" 1; ask 8 "gm Old" 1; quit 8
+# a registry.gen this user may never open: a log of an earlier boot is compacted all the same, or no other process sees the
+# volatile keys and loaded hives that only a log of this boot carries
+for logs in 644 444; do
+    what="no access to registry.gen, logs $logs"; fresh; step set Logged; quiet; cp "$T/f/load.dat" "$T/f/g$logs.dat"
+    for h in system user; do
+        sed -i '1s/^\(TITANIA REGLOG 1 [0-9]*\) .*/\1 00000000-0000-0000-0000-000000000000/' "$TITANIA_PREFIX/$h.reg.log"
+    done
+    chmod 444 "$TITANIA_PREFIX/registry.gen"; chmod $logs "$TITANIA_PREFIX"/*.reg "$TITANIA_PREFIX"/*.reg.log
+    serve 8; ask 8 "su New" 0; ask 8 "sm New" 0
+    ask 8 "Load Z:$T/f/g$logs.dat" 0; ask 8 vu 0; ask 8 vm 0; step volatile; step get New; step get Logged; step base; quit 8
+done
 fi
 
 # a compaction killed between the new snapshot and its log: a process that runs on must not write to the old log
@@ -214,6 +226,7 @@ while read -r f code status; do
     esac
     cp "$L" "$T/log"; : >"$T/on"
     ask 8 "su After" $code; ask 8 "nu N" $status
+    ask 8 Cu $code; ask 8 "gu Big" e0000002   # (a tree change that cannot be saved is not in memory either)
     cmp "$L" "$T/log" || { fail=1; echo "$what: the log was changed"; }
     rm "$T/on"
     ask 8 "su Later" 0; ask 8 "gu Logged" 1
@@ -248,9 +261,12 @@ was=$(rchar $pid8); ask 8 "qm Old" 0; now=$(rchar $pid8); size=$(stat -c %s "$TI
 rm "$T/on"; ask 8 "gm Old" 1; ask 8 "gm First" 1; quit 8; quit 9
 # a tree change that fails because another process holds the lock is taken back from files that may be half written: they are
 # read again when the lock is free
-what="undone without the lock"; fresh; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300; ask 8 "su First" 0
-exec 7>>"${L%.log}.lock"; flock 7; mv "$L" "$L.away"
-ask 8 Cu 3f8; mv "$L.away" "$L"; exec 7>&-; ask 8 "gu First" 1; ask 8 "gu Old" 1; ask 8 "gu Big" e0000002; quit 8
+for next in "" 0.3; do   # (0.3: yet another process has the lock right after, for so long)
+    what="undone without the lock${next:+, held again}"; fresh; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300; ask 8 "su First" 0
+    exec 7>>"${L%.log}.lock"; flock 7; mv "$L" "$L.away"
+    ask 8 Cu 3f8; mv "$L.away" "$L"; [ -z "$next" ] || { flock "${L%.log}.lock" sleep $next 7>&- 8>&- & sleep 0.1; }
+    exec 7>&-; ask 8 "gu First" 1; ask 8 "gu Old" 1; ask 8 "gu Big" e0000002; quit 8
+done
 # no free descriptor when another process has compacted
 what="no descriptors"; fresh; serve 8 $faults REGFAULT=x:user.reg.lock; ask 8 "su First" 0; step grow
 : >"$T/on"; ask 8 "su After" 0; step get After; step get First; quit 8; rm "$T/on"

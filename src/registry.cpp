@@ -406,7 +406,7 @@ struct Registry {
      * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
      * hive's files (settle) */
     uint64_t *gen = nullptr;
-    bool gen_shut = false;               /* registry.gen could not be opened: other processes may have it */
+    bool gen_shut = false;               /* registry.gen could not be opened for now (map_gen): other processes may have it */
     struct Hive {
         uint64_t seen_gen = 0;           /* gen[] when this process last caught up */
         int lock_fd = -1, ex_depth = 0, sh_depth = 0;
@@ -1537,7 +1537,9 @@ void reload(int hive)
 void map_gen()
 {
     int fd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    reg.gen_shut = fd < 0;
+    /* (a user who may never open it compacts: a log of an earlier boot needs that. Shortcut: killed between the renames he leaves
+     * no mark, and what processes with registry.gen write until one without, or a new one, finishes it is lost) */
+    reg.gen_shut = fd < 0 && errno != EACCES && errno != EPERM;
     if (fd < 0) return;
     void *m = tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
@@ -5274,6 +5276,15 @@ bool copy_into(Key *dst, const Key *src, bool vol, bool copy_sd = false)
     }
     return ok;
 }
+/* why no change below k can be saved, known before it is made: undo_from_files would have to read the files without the lock,
+ * or could not read them (bug: such a state, or the change itself, was the answer of the next calls) */
+LONG refused(Key *k)
+{
+    const Registry::Hive &h = reg.hv[k->hive];
+    const Mount *m = mount_of(k);
+    int e = h.lock_err ? h.lock_err : m && m->root->parent != &reg.machine ? m->err : h.load_err;
+    return e ? save_error(e) : ERROR_SUCCESS;
+}
 /* a tree change with many parts could not be saved: k's tree as the files have it (open handles keep their keys) */
 void undo_from_files(Key *k)
 {
@@ -5285,6 +5296,7 @@ void undo_from_files(Key *k)
  * the emptied key in the same transaction (false: not all of it fitted, ERROR_FILENAME_EXCED_RANGE) */
 LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
 {
+    if (LONG e = refused(k)) return e;
     if (k == &reg.users || (k == &reg.machine && !test_hooks())) {
         for (auto it = k->children.begin(); it != k->children.end();)
             if (closed_child(k, it->second) || is_builtin_user_hive(it->second)) ++it;
@@ -5577,7 +5589,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     LONG e = ERROR_SUCCESS;
     {
         Txn t(d->hive);
-        if (!d->deleted) {
+        if (!d->deleted && !(e = refused(d))) {
             ok = copy_into(d, copy, false);
             if ((e = t.commit())) undo_from_files(d);
         }

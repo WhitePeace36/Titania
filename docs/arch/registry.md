@@ -46,7 +46,7 @@ could not be read is tried again with every call, without parsing the snapshot f
 | compaction: rename or open the new log | - | `load_err`; the next writer finishes it | the same |
 | a loaded hive's file: load | 2 (`RegLoadAppKey` makes it) | the load fails | the load fails |
 | a private one's file: read again | written again with the next change | `Mount::err`: changes fail, the next writer tries again | the same |
-| `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write, and it compacts nothing (it could leave no mark). Each call tries again; then it tells the others and looks once for a compaction that died without a mark (`map_gen`) | the same |
+| `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write, and it compacts nothing (it could leave no mark), unless this user may never open it (EACCES). Each call tries again; then it tells the others and looks once for a compaction that died without a mark (`map_gen`) | the same |
 
 A file system without flock (ENOLCK, EOPNOTSUPP, ENOSYS or EINVAL from the call, `try_flock`): nobody can hold a lock there,
 so the hive is saved without one; two programs that write at the same moment are not kept apart. Once flock has worked for a
