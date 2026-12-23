@@ -3430,7 +3430,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         uint8_t *b = ((uint8_t*)buf);
         nlink_t nlink = S_ISDIR(st.st_mode) ? (st.st_nlink != 0) : st.st_nlink;   /* a removed directory: DeletePending (libuv fs-event) */
         bool dp = tt_file_delete_pending(o.get(), nlink);
-        tt_wr64_le(b, (uint64_t)((LONGLONG)st.st_blocks * 512));
+        extern int64_t tt_file_allocated(int fd, const struct stat *st); tt_wr64_le(b, (uint64_t)tt_file_allocated(fd, &st));
         tt_wr64_le(b + 8, (uint64_t)(S_ISDIR(st.st_mode) ? 0 : (LONGLONG)st.st_size));   /* a directory has no end of file (NTFS, as fill_standard) */
         tt_wr32_le(b + 16, (DWORD)nlink - (dp && nlink ? 1u : 0u));
         b[20] = dp; b[21] = S_ISDIR(st.st_mode);

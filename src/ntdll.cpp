@@ -1298,20 +1298,21 @@ static void fill_basic(const struct stat &st, const struct timespec &birth, cons
 #endif
     b->Attributes = attrs_of(st, path); b->pad = 0;
 }
+extern "C++" int64_t tt_file_allocated(int fd, const struct stat *st);   /* misc.cpp */
 /* NumberOfLinks: NTFS counts a directory's one name, not Unix's "." and subdirectory ".." links (Win11) */
 static ULONG nt_links(const struct stat &st) { return S_ISDIR(st.st_mode) ? 1u : (ULONG)st.st_nlink; }
-static void fill_standard(const struct stat &st, bool delete_pending, FSTANDARD *s)
+static void fill_standard(const struct stat &st, int fd, bool delete_pending, FSTANDARD *s)
 {
-    s->AllocationSize = (int64_t)st.st_blocks * 512; s->EndOfFile = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+    s->AllocationSize = tt_file_allocated(fd, &st); s->EndOfFile = S_ISDIR(st.st_mode) ? 0 : st.st_size;
     /* a delete-pending name no longer counts (NTFS; Sweep 54 xproc_share) */
     s->NumberOfLinks = nt_links(st) - (delete_pending && st.st_nlink ? 1u : 0u); s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
 }
 /* FILE_NETWORK_OPEN_INFORMATION (56 bytes): a directory has no size (NTFS; review 258 L2: st_size, 4096 on ext4) */
-static void fill_network_open(const struct stat &st, const FBASIC &bi, uint8_t *b)
+static void fill_network_open(const struct stat &st, int fd, const FBASIC &bi, uint8_t *b)
 {
     bool dir = S_ISDIR(st.st_mode);
     memcpy(b, &bi, 32);
-    tt_wr64_le(b + 32, dir ? 0ull : (uint64_t)((int64_t)st.st_blocks * 512));
+    tt_wr64_le(b + 32, dir ? 0ull : (uint64_t)tt_file_allocated(fd, &st));
     tt_wr64_le(b + 40, dir ? 0ull : (uint64_t)st.st_size);
     tt_wr32_le(b + 48, bi.Attributes);
     tt_wr32_le(b + 52, 0u);
@@ -1362,7 +1363,7 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
         bi.Attributes |= rp;
         free(up);
         if (cls == 4) memcpy(b, &bi, 40);
-        else fill_network_open(sb, bi, b);
+        else fill_network_open(sb, -1, bi, b);
         memcpy(info, b, len);
         return ST_SUCCESS;
     }
@@ -1436,7 +1437,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         if (cls == 4) {
             memcpy(info, &bi, 40);
         } else if (cls == 34) {
-            uint8_t b[56]; fill_network_open(sb, bi, b);
+            uint8_t b[56]; fill_network_open(sb, -1, bi, b);
             memcpy(info, b, 56);
         } else if (cls == 71) {
             ULONG cs_flags = 0;
@@ -1781,7 +1782,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(24)) return io->Status;
         FSTANDARD fs;
         if (is_pipe) fill_pipe_std(&fs);
-        else fill_standard(fi.st, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs);
+        else fill_standard(fi.st, o->u.file.fd, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs);
         memcpy(b, &fs, sizeof fs);
         break;
     }
@@ -1816,7 +1817,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         memset(b, 0, fixed);
         FBASIC bi; FSTANDARD fs;
         if (is_pipe) { fill_pipe_basic(&bi); fill_pipe_std(&fs); }
-        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
+        else { fill_basic(fi.st, fi.birth, fi.path, &bi); bi.Attributes |= fi.reparse; fill_standard(fi.st, o->u.file.fd, tt_file_delete_pending(o.get(), fi.st.st_nlink), &fs); tt_wr64_le(b + 64, (uint64_t)fi.st.st_ino); }
         memcpy(b, &bi, sizeof bi);
         memcpy(b + 40, &fs, sizeof fs);
         tt_wr32_le(b + 76, handle_granted_access(h, o.get()));
@@ -1857,7 +1858,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         if (!need(56)) return io->Status;
         FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
         bi.Attributes |= fi.reparse;
-        fill_network_open(fi.st, bi, b);
+        fill_network_open(fi.st, o->u.file.fd, bi, b);
         break;
     }
     case 35: {                                                                                          /* FileAttributeTagInformation */

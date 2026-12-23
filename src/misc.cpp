@@ -6,6 +6,8 @@
 #include "xwindow.h"
 #include "proclist.h"
 #include <sys/ioctl.h>
+#include <linux/fiemap.h>
+#include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <linux/falloc.h>
 #include "hid.h"
@@ -2241,29 +2243,59 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
     close(sfd);
     return ok;
 }
+/* the bytes of fd's file below end that hold data, in whole units; -1 if it cannot be opened again or has more ranges */
+static int64_t data_bytes(int fd, int64_t end, int64_t unit, int64_t ranges)
+{
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int sfd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* its own file offset: the program's never moves */
+    if (sfd < 0) return -1;
+    int64_t sum = 0, done = 0;
+    for (int64_t pos = 0; pos < end;) {
+        off_t d = lseek(sfd, pos, SEEK_DATA);
+        if (d < 0 || d >= end) break;
+        if (!ranges--) { sum = -1; break; }
+        off_t hole = lseek(sfd, d, SEEK_HOLE);
+        if (hole < 0) hole = end;
+        int64_t a = std::max<int64_t>((int64_t)d & -unit, done);
+        int64_t b = std::min<int64_t>(((int64_t)hole + unit - 1) & -unit, end);
+        if (b > a) { sum += b - a; done = b; }
+        pos = hole;
+    }
+    close(sfd);
+    return sum;
+}
 /* GetCompressedFileSize of a sparse file: the bytes QUERY_ALLOCATED_RANGES reports (whole 64 KB units, within the
  * file); -1 when fd is not a sparse file */
 int64_t tt_sparse_allocated(int fd)
 {
     struct stat st;
     if (!(tt_fd_dosattrib(fd) & 0x200) || fstat(fd, &st)) return -1;
-    char path[40];
-    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    int sfd = open(path, O_RDONLY | O_CLOEXEC);   /* its own file offset for the seeks */
-    if (sfd < 0) return -1;
-    int64_t sum = 0, done = 0;
-    for (int64_t pos = 0; pos < st.st_size;) {
-        off_t d = lseek(sfd, pos, SEEK_DATA);
-        if (d < 0 || d >= st.st_size) break;
-        off_t hole = lseek(sfd, d, SEEK_HOLE);
-        if (hole < 0) hole = st.st_size;
-        int64_t a = std::max<int64_t>((int64_t)d & ~(int64_t)0xFFFF, done);
-        int64_t b = std::min<int64_t>(((int64_t)hole + 0xFFFF) & ~(int64_t)0xFFFF, st.st_size);
-        if (b > a) { sum += b - a; done = b; }
-        pos = hole;
+    return data_bytes(fd, st.st_size, 0x10000, std::numeric_limits<int64_t>::max());
+}
+/* AllocationSize of the open file fd: st's blocks, but of a sparse file with holes not the single blocks without data
+ * that tt_file_grow has to allocate at the end: Windows would have none there.
+ * shortcut: 16 ranges are looked at (and, where FIEMAP works, the last block): in a file of more ranges such blocks
+ * count, some KiB. All of 10000 ranges took 12 ms a query on tmpfs and 70 ms on btrfs. */
+int64_t tt_file_allocated(int fd, const struct stat *st)
+{
+    const int64_t blocks = (int64_t)st->st_blocks * 512, unit = 0x1000;
+    if (fd < 0 || !S_ISREG(st->st_mode) || !blocks || blocks >= st->st_size || !(tt_fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */)) return blocks;
+    int64_t unwritten = 0;
+    for (int64_t at : { (int64_t)0, ((int64_t)st->st_size - 1) & -unit }) {   /* one call for 16 extents, no file offset */
+        alignas(struct fiemap) char buf[sizeof(struct fiemap) + 16 * sizeof(struct fiemap_extent)] = {};
+        struct fiemap *m = (struct fiemap *)buf;
+        m->fm_start = (uint64_t)at; m->fm_length = FIEMAP_MAX_OFFSET - (uint64_t)at; m->fm_extent_count = 16;
+        if (ioctl(fd, FS_IOC_FIEMAP, m)) {   /* tmpfs: SEEK_DATA passes over such blocks */
+            int64_t n = data_bytes(fd, ((int64_t)st->st_size + unit - 1) & -unit, unit, 16);
+            return n < 0 ? blocks : std::min(n, blocks);
+        }
+        const uint32_t n = std::min(m->fm_mapped_extents, 16u);
+        for (uint32_t i = 0; i < n; i++)
+            if ((m->fm_extents[i].fe_flags & FIEMAP_EXTENT_UNWRITTEN) && m->fm_extents[i].fe_length <= (uint64_t)unit) unwritten += (int64_t)m->fm_extents[i].fe_length;
+        if (n < 16 || (m->fm_extents[n - 1].fe_flags & FIEMAP_EXTENT_LAST)) break;
     }
-    close(sfd);
-    return sum;
+    return std::max<int64_t>(blocks - unwritten, 0);
 }
 /* File-system FSCTLs shared by DeviceIoControl and NtFsControlFile (when NtFsControlFile is hooked and chains).
  * Returns true if the code was handled (setting *st_out and *info_out), false to fall through. */
