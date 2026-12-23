@@ -70,19 +70,29 @@ bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD by
 /* ------------------------------------------------------------------ the prefix's runtime directory
  * Shared by out-of-process COM (com/) and the process list (procs/, proclist.cpp). */
 
-/* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
+static uid_t my_uid(void) { static const uid_t uid = getuid(); return uid; }
+/* a directory that only we can change: no symlink, ours, 0700 (made so when missing). All of that is looked at every time;
+ * only what lstat does not tell (a read-only file system) is remembered for a directory that was found usable: the callers
+ * ask for each named object */
 bool tt_private_dir(const char *d)
 {
-    if (mkdir(d, 0700) && errno != EEXIST) return false;
+    static uint64_t usable[8];
+    static unsigned next;
     struct stat st;
-    return !lstat(d, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700 && !access(d, W_OK | X_OK);
+    if (lstat(d, &st) && ((mkdir(d, 0700) && errno != EEXIST) || lstat(d, &st))) return false;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != my_uid() || (st.st_mode & 0777) != 0700) return false;
+    const uint64_t id = ((uint64_t)st.st_dev << 40) ^ (uint64_t)st.st_ino;
+    for (uint64_t &u : usable) if (__atomic_load_n(&u, __ATOMIC_RELAXED) == id) return true;
+    if (access(d, W_OK | X_OK)) return false;
+    __atomic_store_n(&usable[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 8], id, __ATOMIC_RELAXED);
+    return true;
 }
 /* a directory others may not rename our entries out of: ours or root's, and sticky when others may write to it
  * (review 103 R5) */
 bool tt_safe_parent_dir(const char *d)
 {
     struct stat st;
-    return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == getuid() || st.st_uid == 0) &&
+    return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == my_uid() || st.st_uid == 0) &&
            (!(st.st_mode & 022) || (st.st_mode & S_ISVTX));
 }
 /* The fallback without XDG_RUNTIME_DIR: /tmp/<name>-<uid>, when it is a private directory of ours. Always /tmp, as the

@@ -263,7 +263,7 @@ const char *strip_namespace(const char *n)
     return n;
 }
 /* object names are case-sensitive; '/' and '%' are escaped, long names hashed */
-std::string ns_path(const char *kind, const char *name)
+std::string ns_path(const char *kind, const char *name, const std::string &dir)
 {
     std::string n = kind;
     for (const char *p = name; *p; p++) {   /* name: canonical (tt_pns_translate) */
@@ -274,7 +274,7 @@ std::string ns_path(const char *kind, const char *name)
         uint64_t h = tt_fnv1a_64(n.data(), n.size());
         char b[40]; snprintf(b, sizeof b, "%s#%016llx", kind, (unsigned long long)h); n = b;
     }
-    return ns_dir() + "/" + n;
+    return dir + "/" + n;
 }
 /* the descriptor still is the file its path names, not one its last holder unlinked meanwhile (exact: a name is
  * linked only while absent and unlinked only under a hold, and a namespace file has no other name) */
@@ -636,12 +636,13 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     bool built_sd = create && sa && tt_sa_build_sd_for_type(type, 0, sa, &init_sd);
     NoSuspend region;
     if (DWORD e = alive_token()) { *err = e; return NULL; }
-    std::string path = ns_path("o.", name);
+    const std::string dir = ns_dir();   /* checked once for the call */
+    std::string path = ns_path("o.", name, dir);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err, page_ready);
-    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("s.", name))) *err = ERROR_INVALID_HANDLE;   /* a section's name */
+    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("s.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* a section's name */
     if (fd < 0) return NULL;
-    if (fresh && ns_held(ns_path("s.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return NULL; }   /* a section's name */
+    if (fresh && ns_held(ns_path("s.", name, dir))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return NULL; }   /* a section's name */
     if (fresh && !tt_fd_fill(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
@@ -759,13 +760,14 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     std::vector<BYTE> init_sd;
     bool have_sd = create && sa && tt_sa_build_sd_for_type(TT_OBJ_MAPPING, 0, sa, &init_sd);
     NoSuspend region;
-    std::string path = ns_path("s.", name);
+    const std::string dir = ns_dir();   /* checked once for the call */
+    std::string path = ns_path("s.", name, dir);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err, section_ready);
-    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
+    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name, dir))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
     if (fd < 0) return false;
     if (fresh) {
-        if (ns_held(ns_path("o.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
+        if (ns_held(ns_path("o.", name, dir))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
         struct own_data { int fd = -1; ~own_data() { if (fd >= 0) close(fd); } } own;
         if (file_fd < 0 && size && have_sd && !tt_sd_xattr_put(fd, init_sd)) {
             /* no xattrs in this directory, or none this long: a record, whose tail has room for the descriptor, and the
@@ -833,7 +835,7 @@ void tt_named_section_unhold(int hold, int slot, const char *name)
             munmap(p, PAGE_SIZE_);
         }
     }
-    std::string path = name ? ns_path("s.", name) : std::string();
+    std::string path = name ? ns_path("s.", name, ns_dir()) : std::string();
     ns_release(hold, name ? path.c_str() : NULL);   /* (the descriptor stays open until the object goes) */
 }
 /* both descriptors in flight on a socket of their own (in-flight descriptors live as long as the socket): the
@@ -907,7 +909,7 @@ int tt_ns_hold(int fd)
 /* a pagefile-backed named section's last handle (its namespace file is its data) */
 void tt_named_section_release(int fd, const char *name)
 {
-    std::string path = ns_path("s.", name);
+    std::string path = ns_path("s.", name, ns_dir());
     ns_release(fd, path.c_str());
 }
 
