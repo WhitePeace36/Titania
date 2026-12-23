@@ -372,13 +372,13 @@ static void look_up(const char *w)
     void *data = NULL; LONG k = asked++;
     CHECK(SafeArrayAccessData(arr, &data) == S_OK && data);
     if (!data) return;
-    for (LONG i = 0; i < 4; i++) CHECK(cell_object(data, i) == (i > k ? (IUnknown *)&ob[i] : NULL));   /* (its own cell: inferred) */
+    for (LONG i = 0; i < 4; i++) if (i != k) CHECK(cell_object(data, i) == (i > k ? (IUnknown *)&ob[i] : NULL));   /* (its own cell: win-probe question 204) */
     CHECK(SafeArrayUnaccessData(arr) == S_OK && arr->rgsabound[0].cElements == 4);
-    for (LONG i = k; i < 4; i++) {
+    for (LONG i = k + 1; i < 4; i++) {
         VARIANT v; VariantInit(&v);
         CHECK(SafeArrayGetElement(arr, &i, in_variants ? (void *)&v : (void *)&V_UNKNOWN(&v)) == S_OK);
-        CHECK((in_variants && V_VT(&v) != VT_UNKNOWN ? NULL : V_UNKNOWN(&v)) == (i > k ? (IUnknown *)&ob[i] : NULL));
-        if (i > k) ob[i].refs--;
+        CHECK((!in_variants || V_VT(&v) == VT_UNKNOWN) && V_UNKNOWN(&v) == (IUnknown *)&ob[i]);
+        ob[i].refs--;
     }
 }
 static DWORD WINAPI destroys(void *all) { if (all) SafeArrayDestroy(arr); else SafeArrayDestroyData(arr); return 1; }
@@ -422,6 +422,142 @@ static void lookup(void)
         CHECK(SafeArrayDestroyData(arr) == S_OK && SafeArrayDestroyDescriptor(arr) == S_OK);
         for (int k = 0; k < 4; k++) CHECK(!cells[k] && ob[k].refs == 1);
     }
+    CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
+}
+
+/* whose block it is: two threads and two fibers on one array, a jump nobody reports, arrays in arrays */
+static BOOL freed(void *p) { return HeapSize(GetProcessHeap(), 0, p) == (SIZE_T)-1; }
+static void all_released(int line) { for (int i = 0; i < 4; i++) if (ob[i].refs != 1) { printf("FAIL %d: object %d has %ld references\n", line, i, ob[i].refs); fails++; } }
+static void *mine[64]; static SIZE_T mine_size;
+static void take_blocks(void) { for (int i = 0; i < 64; i++) memset(mine[i] = HeapAlloc(GetProcessHeap(), 0, mine_size), 0x5A, mine_size); }
+static void check_blocks(int line)   /* what the program allocated meanwhile is still its own and unchanged */
+{
+    int bad = 0;
+    for (int i = 0; i < 64; i++) {
+        if (freed(mine[i])) { bad++; continue; }
+        for (SIZE_T k = 0; k < mine_size; k++) if (((BYTE *)mine[i])[k] != 0x5A) { bad++; break; }
+        HeapFree(GetProcessHeap(), 0, mine[i]);
+    }
+    if (bad) { printf("FAIL %d: %d of the program's blocks freed or changed\n", line, bad); fails++; }
+}
+static HANDLE t1_in, t2_in, t2_go; static DWORD first_id, second_id; static int first_n, second_n, second_op;
+static void two(const char *w)
+{
+    if (strcmp(w, "Release")) return;
+    const DWORD id = GetCurrentThreadId();
+    if (id == first_id && !first_n++) { on_call = two; SetEvent(t1_in); CHECK(WaitForSingleObject(t2_in, 10000) == WAIT_OBJECT_0); }
+    if (id == second_id && !second_n++) { on_call = two; SetEvent(t2_in); CHECK(WaitForSingleObject(t2_go, 10000) == WAIT_OBJECT_0); }
+}
+static DWORD WINAPI second_thread(void *u)
+{
+    (void)u; SAFEARRAYBOUND b = { 2, 0 };
+    CHECK(WaitForSingleObject(t1_in, 10000) == WAIT_OBJECT_0);
+    CHECK((second_op ? SafeArrayRedim(arr, &b) : SafeArrayDestroyData(arr)) == S_OK);
+    return 0;
+}
+static __attribute__((noinline)) void deep_stack(void) { volatile char room[2000]; memset((void *)room, 0, sizeof room); }
+static void *silent_buf[5];
+static void silent_leave(const char *w) { if (!strcmp(w, "Release") && !asked++) __builtin_longjmp(silent_buf, 1); }
+static __attribute__((noinline)) void silent(int all) { if (!__builtin_setjmp(silent_buf)) { destroys((void *)(INT_PTR)all); CHECK(!"came back"); } }
+static void *main_fiber; static SAFEARRAY *fiber_arr[2]; static int parked;
+static void park(const char *w) { if (!strcmp(w, "Release") && parked) SwitchToFiber(main_fiber); }
+static void WINAPI fiber_destroys(void *k) { SafeArrayDestroy(fiber_arr[(INT_PTR)k]); fiber_arr[(INT_PTR)k] = NULL; SwitchToFiber(main_fiber); }
+static SAFEARRAY *in_arrays(SAFEARRAY *a, int depth)   /* a in a VARIANT in an array, and so on */
+{
+    for (int i = 1; i < depth; i++) {
+        SAFEARRAY *o = SafeArrayCreateVector(VT_VARIANT, 0, 1); VARIANT *e = o->pvData;
+        V_VT(e) = VT_ARRAY | (i == 1 ? VT_UNKNOWN : VT_VARIANT); V_ARRAY(e) = a; a = o;
+    }
+    return a;
+}
+static int leaf_op;
+static void leaf_call(const char *w)
+{
+    SAFEARRAYBOUND one = { 1, 0 };
+    if (strcmp(w, "Release") || asked++) return;
+    if (leaf_op) CHECK(SafeArrayDestroyData(arr) == S_OK); else CHECK(SafeArrayRedim(arr, &one) == S_OK);
+    take_blocks();
+}
+static Obj extra = { &ob_vtbl, 1 };
+static void redim_put(const char *w)
+{
+    SAFEARRAYBOUND b = { 4, 0 }; LONG ix = 3;
+    if (!strcmp(w, "Release") && !asked++) CHECK(SafeArrayRedim(arr, &b) == S_OK && SafeArrayPutElement(arr, &ix, &extra) == S_OK && extra.refs == 2);
+}
+static void owner(void)
+{
+    void *h = AddVectoredExceptionHandler(1, veh), *pv, *desc;
+    SAFEARRAYBOUND five = { 5, 0 }, one = { 1, 0 };
+    op(9, 1); if (!arr) return;
+    mine_size = HeapSize(GetProcessHeap(), 0, arr->pvData); SafeArrayDestroy(arr);
+    /* the second thread's DestroyData or Redim, while the first is in a Release of DestroyData: the block is freed once */
+    first_id = GetCurrentThreadId();
+    for (second_op = 0; second_op < 2; second_op++) {
+        op(9, 1); first_n = second_n = 0;
+        t1_in = CreateEventW(NULL, FALSE, FALSE, NULL); t2_in = CreateEventW(NULL, FALSE, FALSE, NULL); t2_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE t = CreateThread(NULL, 0, second_thread, NULL, CREATE_SUSPENDED, &second_id);
+        on_call = two; ResumeThread(t);
+        CHECK(SafeArrayDestroyData(arr) == S_OK);
+        take_blocks(); SetEvent(t2_go);
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); on_call = NULL;
+        CloseHandle(t); CloseHandle(t1_in); CloseHandle(t2_in); CloseHandle(t2_go);
+        CHECK(SafeArrayDestroy(arr) == S_OK);
+        all_released(__LINE__); check_blocks(__LINE__);
+    }
+    /* a jump nobody reports: the array is an ordinary one afterwards */
+    for (int all = 0; all < 2; all++) {
+        op(9, 1); pv = arr->pvData; desc = (BYTE *)arr - 16; asked = 0; on_call = silent_leave; silent(all); on_call = NULL; deep_stack();
+        CHECK(SafeArrayRedim(arr, &five) == S_OK && ((IUnknown **)arr->pvData)[3] == (IUnknown *)&ob[3]);
+        if (all) CHECK(SafeArrayRedim(arr, &one) == S_OK);
+        CHECK(SafeArrayDestroy(arr) == S_OK && freed(desc)); all_released(__LINE__);
+    }
+    /* two fibers whose Releases interleave */
+    main_fiber = ConvertThreadToFiber(NULL);
+    void *f[2];
+    for (INT_PTR k = 0; k < 2; k++) { op(9, 1); fiber_arr[k] = arr; f[k] = CreateFiber(0, fiber_destroys, (void *)k); for (int i = 0; i < 4 && k; i++) ob[i].refs = 3; }
+    on_call = park; parked = 1; SwitchToFiber(f[0]); on_call = park; SwitchToFiber(f[1]); parked = 0; on_call = NULL;
+    SwitchToFiber(f[0]); SwitchToFiber(f[1]);
+    CHECK(!fiber_arr[0] && !fiber_arr[1]); all_released(__LINE__);
+    int lost = 0;
+    for (int n = 0; n < 5; n++) {   /* later arrays, some where those two were */
+        SAFEARRAY *a[64];
+        for (int i = 0; i < 64; i++) { a[i] = SafeArrayCreateVector(VT_UNKNOWN, 0, 4); *(IUnknown **)a[i]->pvData = (IUnknown *)&extra; }
+        for (int i = 0; i < 64; i++) {
+            void *d = (BYTE *)a[i] - 16; extra.refs = 2;
+            if (SafeArrayRedim(a[i], &five) != S_OK || *(IUnknown **)a[i]->pvData != (IUnknown *)&extra) lost++;
+            SafeArrayDestroy(a[i]); if (!freed(d) || extra.refs != 1) lost++;
+        }
+    }
+    CHECK(!lost);
+    DeleteFiber(f[0]); DeleteFiber(f[1]); ConvertFiberToThread();
+    /* arrays in arrays: what the innermost Release calls, and a Release that does not come back */
+    static const int depth[] = { 1, 2, 8, 9, 31, 32, 33, 40 };
+    for (int n = 0; n < 8; n++) for (leaf_op = 0; leaf_op < 4; leaf_op++) {
+        op(9, 1); pv = arr->pvData; desc = (BYTE *)arr - 16; asked = 0;
+        SAFEARRAY *o = in_arrays(arr, depth[n]); void *odesc = (BYTE *)o - 16;
+        if (leaf_op < 2) { on_call = leaf_call; CHECK(SafeArrayDestroy(o) == S_OK); on_call = NULL; check_blocks(__LINE__); }
+        else {
+            leave_how = leaf_op - 2; leave_at = "Release"; on_call = leave;
+            CHECK(LEFT(SafeArrayDestroy(o)) && asked == 1); on_call = NULL;
+            CHECK(!freed(desc) && SafeArrayDestroy(o) == S_OK && freed(desc) && freed(pv) && freed(odesc));
+        }
+        const int before = fails; all_released(__LINE__);
+        if (fails != before) printf("  depth %d, %d\n", depth[n], leaf_op);
+    }
+    /* an object that Release puts into a new block goes with the array */
+    for (int all = 0; all < 2; all++) {
+        op(9, 1); extra.refs = 1; asked = 0; on_call = redim_put;
+        CHECK((all ? SafeArrayDestroy(arr) : SafeArrayDestroyData(arr)) == S_OK && asked >= 4); on_call = NULL;
+        CHECK(extra.refs == 1); if (!all) CHECK(!arr->pvData && SafeArrayDestroy(arr) == S_OK);
+        all_released(__LINE__);
+    }
+    /* Redim's Release does not come back: the array still has every object that is not released */
+    for (leave_how = 0; leave_how < 2; leave_how++) {
+        op(9, 1); pv = arr->pvData; asked = 0; leave_at = "Release"; on_call = leave;
+        CHECK(LEFT(SafeArrayRedim(arr, &one)) && asked == 1); on_call = NULL;
+        CHECK(SafeArrayDestroy(arr) == S_OK && freed(pv)); all_released(__LINE__);
+    }
+    RemoveVectoredExceptionHandler(h);
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
@@ -974,7 +1110,7 @@ int main(int argc, char **argv)
         { "safearray", safearray }, { "cells", cells }, { "variant", variant }, { "byref", byref },
         { "env", env }, { "rtlenv", rtlenv }, { "convert", convert }, { "expand", expand }, { "script", script }, { "setup", setup },
         { "patch", patch }, { "mapi", mapi }, { "trust", trust }, { "stretch", stretch }, { "decode", decode },
-        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "conversion", conversion }, { "key", key },
+        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "owner", owner }, { "conversion", conversion }, { "key", key },
         { "image", image }, { "codec", codec }, { "codecrace", codecrace } };
     setvbuf(stdout, NULL, _IONBF, 0);
     int ran = 0;

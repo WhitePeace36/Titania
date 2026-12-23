@@ -1017,33 +1017,58 @@ static SaRefState &sa_ref_state()
     static SaRefState *s = new SaRefState();
     return *s;
 }
-/* The arrays whose cells or record info this thread releases now, outermost first. The program is called there without a lock and
- * finds the array as it was, and can redim or destroy it (Win11 26100, sweep166): such a call leaves the block that is being
- * released (pv) and the descriptor alone, and the outer call frees them. The unwind entry's obj is the depth, no address.
- * shortcut: arrays nested deeper than the list have no such protection, more places when a program nests so deep. */
-struct SaBusy { SAFEARRAY *psa; void *pv; bool gone; };   /* gone: destroyed from inside */
-static __thread SaBusy sa_busy[32];
-static __thread unsigned sa_busy_n;
-static void sa_busy_cut(void *depth)   /* an exception or a longjmp out of the program's method */
-{
-    while (sa_busy_n > (uintptr_t)depth) if (const SaBusy &b = sa_busy[--sa_busy_n]; b.gone) tt_heap_free((uint8_t *)b.psa - 16);
-}
-struct SaBusyGuard {
-    const unsigned at;
-    tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) SaBusyGuard(SAFEARRAY *psa, void *pv, bool calls) : at(sa_busy_n), on_unwind((void *)(uintptr_t)at, sa_busy_cut)
-    {
-        if (calls && at < sizeof sa_busy / sizeof *sa_busy) { sa_busy[at] = { psa, pv, false }; sa_busy_n = at + 1; }
-    }
-    bool gone() const { return sa_busy_n > at && sa_busy[at].gone; }
-    __attribute__((always_inline)) ~SaBusyGuard() { sa_busy_n = at; }
-    SaBusyGuard(const SaBusyGuard &) = delete;
-    SaBusyGuard &operator=(const SaBusyGuard &) = delete;
+/* Behind the bounds of a descriptor we allocated: which call is releasing the cells or the record info now. The program is
+ * called there without a lock and finds the array as it was; it can redim or destroy it (Win11 26100, sweep166). Such an inner
+ * call leaves the block (pv) and the descriptor to the outer one. */
+struct SaTail {
+    volatile uint64_t word;   /* key ^ address of the SaMark (0: none; bit 0: destroyed from inside) */
+    uint64_t key() const { return 0x53414D4B5A5A5A5Aull ^ (uintptr_t)this; }
+    uint64_t busy() const { return word ^ key(); }
+    void set(uintptr_t mark) { word = key() ^ mark; }
 };
-static bool sa_releasing(const void *pv)
+static SaTail *sa_tail(SAFEARRAY *psa)   /* nullptr: the program's own descriptor; an address leaves the key's upper bits as they are */
 {
-    for (unsigned i = 0; i < sa_busy_n; i++) if (pv && sa_busy[i].pv == pv) return true;
-    return false;
+    SaTail *t = (SaTail *)(psa->rgsabound + psa->cDims);
+    size_t w;
+    return tt_peek_word((const size_t *)t, &w) && !(t->busy() >> (sizeof(void *) == 8 ? 47 : 32)) ? t : nullptr;
+}
+/* an exception or a longjmp out of the program's method. After a jump nobody reported the descriptor can be gone: its key is, too */
+static void sa_unwound(void *psa)
+{
+    SaTail *t = psa && tt_mem_readable(psa, sizeof(SAFEARRAY)) ? sa_tail((SAFEARRAY *)psa) : nullptr;
+    if (!t) return;
+    const bool gone = t->busy() & 1;
+    t->set(0);
+    if (gone) { t->word = 0; tt_heap_free((uint8_t *)psa - 16); }
+}
+struct SaMark;
+static const SaMark *sa_live(SaTail *t, const void *from);
+/* The mark of the call that owns this frame. A mark counts only while it lies above on the same stack: one of another thread or
+ * fiber, or of a frame that is gone (a jump nobody reports, a thread that ended), is taken over, and its call then stops. */
+struct SaMark {
+    SAFEARRAY *psa; SaTail *t; const void *pv; ULONG64 keep;   /* keep: the first cells of pv stay the array's (Redim) */
+    const SaMark *outer;   /* not null: this is an inner call, without a mark of its own */
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) SaMark(SAFEARRAY *a, const void *p, ULONG64 k) : psa(a), t(sa_tail(a)), pv(p), keep(k), outer(sa_live(t, this)), on_unwind(outer ? nullptr : a, sa_unwound)
+    {
+        if (t && !outer) t->set((uintptr_t)this);
+    }
+    bool own() const { return t ? (t->busy() & ~1ull) == (uintptr_t)this : psa->pvData == pv; }
+    bool end()   /* true: the program has destroyed the array, the caller frees the descriptor */
+    {
+        if (!t || outer || !own()) return false;
+        const bool gone = t->busy() & 1;
+        t->set(0);
+        return gone;
+    }
+    SaMark(const SaMark &) = delete;
+    SaMark &operator=(const SaMark &) = delete;
+};
+static const SaMark *sa_live(SaTail *t, const void *from)
+{
+    const uintptr_t f = t ? (uintptr_t)t->busy() & ~(uintptr_t)1 : 0;
+    size_t of;
+    return f > (uintptr_t)from && f < TEB_FIELD(uintptr_t, TEB_StackBase) && tt_peek_word((const size_t *)&((const SaMark *)f)->t, &of) && of == (size_t)t ? (const SaMark *)f : nullptr;
 }
 } // namespace
 static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_out = nullptr)
@@ -1064,11 +1089,12 @@ static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_ou
 static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out)
 {
     if (!out || !dims || dims > 65535 || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1);
+    size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1) + sizeof(SaTail);
     uint8_t *p = (uint8_t *)tt_heap_alloc(sz, true);
     if (!p) return E_OUTOFMEMORY;
     *out = (SAFEARRAY *)(p + 16);
     (*out)->cDims = (USHORT)dims;
+    ((SaTail *)((*out)->rgsabound + dims))->set(0);
     tt_set_last_error(0);
     return S_OK;
 }
@@ -1102,21 +1128,26 @@ static HRESULT sa_alloc_data(SAFEARRAY *psa)
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa) { return sa_alloc_data(psa); }
+static void sa_free_record_info(SAFEARRAY *psa)
+{
+    SaMark m(psa, nullptr, 0);
+    if (IRecordInfo *ri = sa_rec(psa)) { ((IRecordInfo **)psa)[-1] = nullptr; variant_unk_release_ms(ri); }
+    m.end();
+}
 /* nobody else keeps the descriptor */
 static void sa_free_descriptor(SAFEARRAY *psa)
 {
-    for (unsigned i = 0; i < sa_busy_n; i++) if (sa_busy[i].psa == psa) { sa_busy[i].gone = true; return; }
-    if (IRecordInfo *ri = (psa->fFeatures & FADF_RECORD) ? sa_rec(psa) : nullptr) {
-        ((IRecordInfo **)psa)[-1] = nullptr;
-        SaBusyGuard busy(psa, nullptr, true);
-        variant_unk_release_ms(ri);
-    }
+    if (SaTail *t = psa->fFeatures & FADF_CALLS_ ? sa_tail(psa) : nullptr) {
+        if (sa_live(t, __builtin_frame_address(0))) { t->set((uintptr_t)t->busy() | 1); return; }
+        if (psa->fFeatures & FADF_RECORD) sa_free_record_info(psa);
+        t->word = 0;
+    } else if (psa->fFeatures & FADF_RECORD) sa_free_record_info(psa);
     tt_heap_free((uint8_t *)psa - 16);
 }
-static HRESULT sa_destroy_descriptor(SAFEARRAY *psa)
+static HRESULT sa_destroy_descriptor(SAFEARRAY *psa, bool probed = false)
 {
     if (!psa) return S_OK;
-    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
+    if (!probed && !sa_probe_desc(psa, true)) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     if (g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
@@ -1137,31 +1168,42 @@ static bool sa_cells_ok(const SaCells &c)
     size_t bytes = 0;
     return c.pv && c.n && c.cb && c.bytes(&bytes) && tt_mem_writable(c.pv, bytes);
 }
-static void sa_clear_cells(const SaCells &c, bool looked = false)
+/* m: the caller's mark; the cells are another call's when it is lost */
+static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr)
 {
-    if (!looked && !sa_cells_ok(c)) return;
+    if (!sa_cells_ok(c)) return;
     if (c.feat & FADF_RECORD) {
         if (c.ri && tt_probe_com_iface(c.ri, 5, true)) {
             tt::AppCall app;
-            for (ULONG64 i = 0; i < c.n; i++) c.ri->RecordClear((uint8_t *)c.pv + i * c.cb);
+            for (ULONG64 i = 0; i < c.n && !(i && m && !m->own()); i++) c.ri->RecordClear((uint8_t *)c.pv + i * c.cb);
         }
         return;
     }
     if (c.feat & FADF_BSTR) {
         if (c.cb < sizeof(BSTR)) return;
-        for (ULONG64 i = 0; i < c.n; i++) { BSTR *b = (BSTR *)c.pv + i; tt_SysFreeString(*b); *b = NULL; }
+        for (ULONG64 i = 0; i < c.n; i++) if (BSTR *b = (BSTR *)c.pv + i; *b) { tt_SysFreeString(*b); *b = NULL; }
     } else if (c.feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
         if (c.cb < sizeof(IUnknown *)) return;
-        for (ULONG64 i = 0; i < c.n; i++) { IUnknown **u = (IUnknown **)c.pv + i, *old = *u; *u = NULL; if (old) variant_unk_release_ms(old); }
+        for (ULONG64 i = 0; i < c.n; i++) {
+            IUnknown **u = (IUnknown **)c.pv + i, *old = *u;
+            if (!old) continue;
+            *u = NULL;   /* first: Release may not come back */
+            variant_unk_release_ms(old);
+            if (m && !m->own()) return;
+        }
     } else if (c.feat & FADF_VARIANT) {
         if (c.cb < sizeof(VARIANT)) return;
         for (ULONG64 i = 0; i < c.n; i++) {
             VARIANT *v = (VARIANT *)c.pv + i;
             if (v->vt < VT_BSTR) { v->vt = VT_EMPTY; continue; }   /* a number: what VariantClear does, without the call */
             if (!vt_calls(v->vt)) { tt_VariantClear(v); continue; }
-            VARIANT old = *v;
-            v->vt = VT_EMPTY;   /* first, as above: Release can clear the cells once more, or not come back */
-            tt_VariantClear(&old);
+            if (v->vt & VT_ARRAY) tt_VariantClear(v);   /* in place: the array in it has a mark of its own, and stays when Release does not come back */
+            else {
+                VARIANT old = *v;
+                v->vt = VT_EMPTY;   /* first, as above */
+                tt_VariantClear(&old);
+            }
+            if (m && !m->own()) return;
         }
     }
 }
@@ -1176,6 +1218,16 @@ static void sa_free_data(void *data)
     }
     tt_heap_free(data);
 }
+/* Takes the block c out of the array. m: the call that is releasing cells; its own block it frees itself, and all but the first
+ * m->keep cells of it, too. */
+static void sa_detach(SAFEARRAY *psa, SaCells c, const SaMark *m, bool clear)
+{
+    const bool held = m && m->pv == c.pv;
+    if (held) c.n = m->keep;
+    psa->pvData = NULL;
+    if (clear) sa_clear_cells(c);
+    if (!held) sa_free_data(c.pv);
+}
 /* gone: the program has destroyed the array meanwhile, the caller frees the descriptor */
 static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
 {
@@ -1184,19 +1236,25 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     const SaCells c = sa_cells(psa, dims);
     const bool keep = c.feat & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO);
-    if (keep || !sa_releasing(c.pv)) {
-        SaBusyGuard busy(psa, c.pv, c.feat & FADF_CALLS_);
-        sa_clear_cells(c);
-        *gone = busy.gone();
-        if (keep) {
-            if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes);
-            return S_OK;
+    if (c.feat & FADF_CALLS_) {
+        SaMark m(psa, c.pv, 0);
+        if (m.outer && !keep) sa_detach(psa, c, m.outer, true);
+        else {
+            sa_clear_cells(c, m.outer ? nullptr : &m);
+            const bool own = m.own();
+            if (own && !keep && psa->pvData == c.pv) { psa->pvData = NULL; sa_free_data(c.pv); }
+            else if (!keep && (own || !m.t || !m.t->busy())) {   /* (busy: another thread releases them now) */
+                sa_detach(psa, sa_cells(psa, dims), own ? &m : nullptr, !(c.feat & FADF_RECORD));   /* also a block from a Redim inside */
+                if (own) sa_free_data(c.pv);
+            }
+            *gone = m.end();
         }
-        if (psa->pvData != c.pv) sa_free_data(psa->pvData);   /* from a Redim inside */
-        sa_free_data(c.pv);
+    } else {
+        if (c.feat & FADF_BSTR) sa_clear_cells(c);
+        if (!keep) { sa_free_data(c.pv); psa->pvData = NULL; }
     }
-    psa->pvData = NULL;
-    psa->fFeatures &= ~FADF_CREATEVECTOR_;
+    if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
+    else psa->fFeatures &= ~FADF_CREATEVECTOR_;
     return S_OK;
 }
 static HRESULT sa_destroy_data(SAFEARRAY *psa)
@@ -1267,11 +1325,9 @@ static WINAPI void tt_SafeArrayReleaseData(void *pData)
 static HRESULT sa_destroy(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
-    if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
-    if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     bool gone = false;
-    sa_drop_data(psa, &gone);
-    if (!gone) return sa_destroy_descriptor(psa);
+    if (const HRESULT hr = sa_drop_data(psa, &gone); hr < 0) return hr;
+    if (!gone) return sa_destroy_descriptor(psa, true);
     sa_free_descriptor(psa);
     return S_OK;
 }
@@ -1729,12 +1785,54 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     return S_OK;
 }
 /* can clearing the cells (sa_cells_ok) call the program? */
-static bool sa_calls(const SaCells &c)
+/* gives the array a block for b; the first `kept` bytes of the old one stay. fresh: a new block, and the old one stays where it is */
+static HRESULT sa_resize(SAFEARRAY *psa, const SAFEARRAYBOUND &b, void *old, size_t kept, size_t bytes, bool fresh)
 {
-    if (!(c.feat & FADF_VARIANT)) return c.feat & FADF_CALLS_;
-    if (c.cb < sizeof(VARIANT)) return false;
-    for (ULONG64 i = 0; i < c.n; i++) if (vt_calls(((VARIANT *)c.pv)[i].vt)) return true;
-    return false;
+    bool pinned = false;   /* by SafeArrayAddRef */
+    if (old && !fresh && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
+        auto &st = sa_ref_state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.datas.find(old);
+        pinned = it != st.datas.end() && it->second.extra_refs > 0;
+    }
+    void *d = fresh || pinned ? tt_heap_alloc(bytes ? bytes : 1, true) : tt_heap_realloc(old, bytes ? bytes : 1, true);
+    if (!d) return E_OUTOFMEMORY;
+    if ((fresh || pinned) && old && kept) memcpy(d, old, kept);
+    if (pinned) sa_free_data(old);
+    psa->pvData = d;
+    psa->rgsabound[0] = b;
+    tt_set_last_error(0);
+    return S_OK;
+}
+/* cells that can call the program; keep: so many stay */
+static HRESULT sa_redim_calls(SAFEARRAY *psa, const SAFEARRAYBOUND &b, SaCells c, ULONG64 keep, size_t bytes)
+{
+    const ULONG old = psa->rgsabound[0].cElements;
+    SaMark m(psa, c.pv, keep);
+    const bool held = m.outer && m.outer->pv == c.pv;   /* the outer call releases the cells behind these */
+    if (held) { c.n = m.outer->keep; if (keep > c.n) keep = c.n; }
+    SaCells gone = c;
+    gone.pv = (uint8_t *)c.pv + keep * c.cb;
+    gone.n = c.n - keep;
+    const size_t kept = (size_t)(keep * c.cb);
+    if (m.outer) {   /* no mark of our own: the array gets its new block before the program is called */
+        const HRESULT hr = sa_resize(psa, b, c.pv, kept, bytes, true);
+        if (hr < 0) return hr;
+        sa_clear_cells(gone);
+        if (!held) sa_free_data(c.pv);
+        return S_OK;
+    }
+    sa_clear_cells(gone, &m);
+    HRESULT hr = S_OK;
+    if (m.own()) {
+        if (psa->pvData == c.pv) hr = sa_resize(psa, b, c.pv, kept, bytes, false);
+        else {   /* the program has redimmed or emptied the array */
+            sa_free_data(c.pv);
+            if (!psa->pvData && psa->rgsabound[0].cElements == old) psa->rgsabound[0] = b;
+        }
+    }
+    if (m.end()) sa_free_descriptor(psa);
+    return hr;
 }
 /* only the rightmost (most significant, stored first) bound can change */
 static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
@@ -1742,50 +1840,23 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     USHORT dims = 0;
     if (!sa_probe_desc(psa, true, &dims) || !nb || !tt_mem_readable(nb, sizeof(*nb)) || !dims) return E_INVALIDARG;
     const SAFEARRAYBOUND b = *nb;
-    const SaCells c = sa_cells(psa, dims);
+    SaCells c = sa_cells(psa, dims);
     if (psa->cLocks || (c.feat & FADF_FIXEDSIZE)) return DISP_E_ARRAYISLOCKED;
     const ULONG old = psa->rgsabound[0].cElements;
     size_t bytes, old_bytes = 0;
     if (!sa_bytes(psa, b.cElements, &bytes)) return E_OUTOFMEMORY;   /* nothing changed */
-    if (!c.bytes(&old_bytes)) old_bytes = 0;
+    if (!c.bytes(&old_bytes) || !c.pv) c.n = old_bytes = 0;
     /* a block that is not ours to resize: before any cell goes (bug: they were released, then the call failed) */
     if ((c.feat & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO)) && c.pv && tt_heap_size(c.pv) == (size_t)-1) return E_OUTOFMEMORY;
-    SaCells gone = c;   /* the cells that go away */
-    const ULONG64 keep = b.cElements < old ? (dims == 1 ? 1 : c.n / old) * b.cElements : c.n;
-    gone.n = (c.feat & (FADF_CALLS_ | FADF_BSTR)) && c.pv && keep < c.n && c.n != UINT64_MAX ? c.n - keep : 0;
-    if (gone.n) {
+    const ULONG64 keep = b.cElements < old ? (dims == 1 ? 1 : c.n / old) * b.cElements : c.n;   /* the cells that stay */
+    if ((c.feat & FADF_CALLS_) && c.n) return sa_redim_calls(psa, b, c, keep < c.n ? keep : c.n, bytes);
+    if ((c.feat & FADF_BSTR) && keep < c.n) {
+        SaCells gone = c;
         gone.pv = (uint8_t *)c.pv + keep * c.cb;
-        if (!sa_cells_ok(gone)) gone.n = 0;
+        gone.n = c.n - keep;
+        sa_clear_cells(gone);
     }
-    const bool releasing = sa_releasing(c.pv);   /* called from inside DestroyData: that call releases every cell, the array gets empty ones */
-    if (releasing) { gone.n = 0; old_bytes = 0; }
-    bool move = releasing || (gone.n && sa_calls(gone));
-    if (c.pv && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
-        auto &st = sa_ref_state();
-        tt::ScopedLock l(st.lock);
-        auto it = st.datas.find(c.pv);
-        if (it != st.datas.end() && it->second.extra_refs > 0) move = true;
-    }
-    if (move) {
-        /* The array gets a block of its own for the cells that stay before the program is called for the others: there it can
-         * redim or destroy the array (Win11 26100: no lock) */
-        void *d = tt_heap_alloc(bytes ? bytes : 1, true);
-        if (!d) return E_OUTOFMEMORY;
-        if (const size_t copy_n = old_bytes < bytes ? old_bytes : bytes; copy_n && c.pv) memcpy(d, c.pv, copy_n);
-        psa->pvData = d;
-        psa->rgsabound[0] = b;
-        if (gone.n) sa_clear_cells(gone, true);
-        if (!releasing) sa_free_data(c.pv);
-        tt_set_last_error(0);
-        return S_OK;
-    }
-    if (gone.n) sa_clear_cells(gone, true);
-    void *d = tt_heap_realloc(c.pv, bytes ? bytes : 1, true);
-    if (!d) return E_OUTOFMEMORY;
-    psa->pvData = d;
-    psa->rgsabound[0] = b;
-    tt_set_last_error(0);
-    return S_OK;
+    return sa_resize(psa, b, c.pv, old_bytes < bytes ? old_bytes : bytes, bytes, false);
 }
 static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
 {
@@ -1794,15 +1865,11 @@ static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
     if (ri && !tt_probe_com_iface(ri, 3, true)) return E_INVALIDARG;
     /* Win11 26100: no lock, any lock count, the old one's Release before the new one's AddRef */
     HRESULT hr = S_OK;
-    bool gone;
-    {
-        SaBusyGuard busy(psa, nullptr, true);
-        if (IUnknown *old = *slot) variant_unk_release_ms(old);
-        if (ri) hr = variant_unk_addref_ms(ri);
-        *slot = hr >= 0 ? ri : NULL;
-        gone = busy.gone();
-    }
-    if (gone) sa_free_descriptor(psa);
+    SaMark m(psa, nullptr, 0);
+    if (IUnknown *old = *slot) variant_unk_release_ms(old);
+    if (ri) hr = variant_unk_addref_ms(ri);
+    *slot = hr >= 0 ? ri : NULL;
+    if (m.end()) sa_free_descriptor(psa);
     return hr;
 }
 static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)
