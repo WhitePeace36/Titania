@@ -84,7 +84,7 @@ int trigger_type(const Node *t);
 /* the first time the trigger fires after `after` (time and calendar triggers); TS_NEVER is later than every time (bug: 0
  * and -1 stood for "never" and "no such time", and both are times) */
 constexpr int64_t TS_NEVER = INT64_MAX;
-int64_t next_fire(Node *trigger, int64_t after, bool starts_only = false);   /* starts_only: without the repetitions */
+int64_t next_fire(Node *trigger, int64_t after, bool starts_only = false, bool disabled = false);   /* starts_only: without the repetitions; disabled: of a disabled one too */
 
 /* ---- the store: <prefix>/drive_c/windows/system32/Tasks, state in <prefix>/tasksched ---- */
 std::string tasks_dir(void);

@@ -1726,22 +1726,24 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).result; return S_OK; }
     HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!v) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
-    int64_t next(Node *t, int64_t after)
+    /* its time triggers, disabled ones too: for the run times Windows reports they count (sweep169 runs.*.disabled_daily) */
+    static std::vector<std::pair<Node *, int64_t>> timed(Node *t)
     {
-        int64_t best = TS_NEVER;
-        if (Node *tr = find(t, "Triggers"))
-            for (Node *k : tr->kids) best = std::min(best, next_fire(k, after));
-        return best;
+        std::vector<std::pair<Node *, int64_t>> r;
+        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) r.push_back({ k, TS_NEVER });
+        return r;
     }
     HRESULT WINAPI get_NextRunTime(DATE *v) override
     {
         if (!v) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        int64_t x = enabled(t) ? next(t, time(nullptr)) : TS_NEVER;
+        const auto each = timed(t);
+        int64_t now = time(nullptr), x = TS_NEVER;
+        if (enabled(t)) for (auto &[k, at] : each) x = std::min(x, next_fire(k, now, false, true));
         node_unref(t);
         *v = x != TS_NEVER ? to_date(x) : 0;
-        return x != TS_NEVER ? S_OK : SCHED_S_TASK_NO_MORE_RUNS;
+        return x != TS_NEVER ? S_OK : each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
     }
     HRESULT WINAPI get_Definition(ITaskDefinition_ **out) override
     {
@@ -1794,34 +1796,31 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     {
         if (!count || !times) return E_POINTER;
         *times = nullptr;
-        /* (Windows 26100, sweep156 runs.GetRunTimes) the runs after start, up to and with end; 4062 runs at most
-         * (65,000 bytes of them); S_FALSE: there are more up to the end.
-         * Inferred, not recorded: no start, or one of zeros, is the start of time (MS-TSCH 3.2.5.4.16 for NULL; recorded is
-         * that there are runs); 4062 with an end too; an end of zeros is an impossible date; 41305 without a time
-         * trigger (MS-TSCH); 41304 when all of them are disabled.
-         * bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
-        static const SYSTEMTIME_ zero = {};
-        const size_t most = 65000 / sizeof(SYSTEMTIME_);
-        int64_t a = wall_time(1601, 1, 1, 0, 0, 0) - 1, b = TS_NEVER;   /* (a SYSTEMTIME's first) */
-        if ((start && memcmp(start, &zero, sizeof zero) && !parse_systime(&start->y, &a)) || (end && !parse_systime(&end->y, &b))) { *count = 0; return E_INVALIDARG; }
+        /* (Windows 26100, sweep156 and sweep169 runs.*) the runs after start, up to and with end. A start of the year 0 is none:
+         * the runs from the first on; such an end is before them all. count 0: 4062 at most (65,000 bytes). S_FALSE: there are
+         * more up to the end. bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
+        const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1;
+        int64_t a = first, b = TS_NEVER;
+        auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
+        if (bad(start, &a) || bad(end, &b)) { *count = 0; return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        const size_t want = *count ? std::min<size_t>(*count, most) : most;
+        const size_t want = *count ? std::min<size_t>(*count, 100000) : 65000 / sizeof(SYSTEMTIME_);   /* shortcut: Titania's own limit of 100,000, a task without an end has no last run */
         std::vector<int64_t> got;
-        std::vector<std::pair<Node *, int64_t>> each;   /* a trigger and its next run, which holds until it is over */
-        if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) if (int y = trigger_type(k); y >= TT_TIME && y <= TT_MONTHLYDOW) each.push_back({ k, TS_NEVER });
+        auto each = timed(t);   /* a trigger and its next run, which holds until it is over */
         while (got.size() <= want) {   /* (one more than wanted: are there more?) */
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
-                if (at <= a || at == TS_NEVER) at = next_fire(k, a);
+                if (at <= a || at == TS_NEVER) at = next_fire(k, a, false, true);
                 x = std::min(x, at);
             }
             if (x == TS_NEVER || x > b) break;
-            got.push_back(x); a = x;
+            for (auto &[k, at] : each) if (at == x) got.push_back(x);   /* (a moment of two triggers: twice) */
+            a = x;
         }
         node_unref(t);
         const bool more = got.size() > want;
-        if (more) got.pop_back();
+        if (more) got.resize(want);
         *count = (DWORD)got.size();
         if (got.empty()) return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
         size_t nb = got.size() * sizeof(SYSTEMTIME_);

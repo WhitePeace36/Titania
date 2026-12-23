@@ -561,10 +561,10 @@ static int64_t at_day(int64_t d, int hms)
     return wall_time((int)y, m, day, hms / 3600, hms / 60 % 60, hms % 60);
 }
 
-int64_t next_fire(Node *t, int64_t after, bool starts_only)
+int64_t next_fire(Node *t, int64_t after, bool starts_only, bool disabled)
 {
     bool on = true;
-    if (Node *e = find(t, "Enabled")) parse_bool(e->text, &on);
+    if (Node *e = find(t, "Enabled"); e && !disabled) parse_bool(e->text, &on);
     int64_t start, end = TS_NEVER;
     if (!on || !parse_time(text(t, "StartBoundary"), &start)) return TS_NEVER;
     if (has(t, "EndBoundary") && !parse_time(text(t, "EndBoundary"), &end)) end = TS_NEVER;
