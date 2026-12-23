@@ -10,7 +10,7 @@ Everything here is a decision of the project owner and permanent. **NEVER implem
 |---|---|
 | **Ring-0 `.sys` drivers, an `ntoskrnl` emulator, a Linux kernel module (LKM)** | Loading a driver fails with the Windows error code and one log line: [KERNEL_BOUNDARY.md](KERNEL_BOUNDARY.md) |
 | **Patching, bypassing or faking anti-cheat** | Titania answers as Windows does; if a check still fails, the game is unsupported: [ANTICHEAT.md](ANTICHEAT.md) |
-| **Firewall blocking**: block filters of the Windows Filtering Platform (`FwpmFilterAdd0` with a block action), for the whole computer or only for programs inside Titania | The call fails with `ERROR_NOT_SUPPORTED`. Permit filters and the other functions of `fwpuclnt.dll` keep working |
+| **Firewall blocking**, for the whole computer or only for programs inside Titania: block filters of the Windows Filtering Platform (`FwpmFilterAdd0`) and block rules of the Windows Firewall (`INetFwRules::Add`, `INetFwPolicy2`, `netsh advfirewall`) | The call fails with `ERROR_NOT_SUPPORTED`. Allow rules, permit filters, listing and deleting keep working |
 | **Encrypted IPsec tunnels** (`FwpmIPsecTunnelAdd*`, `IPsecSaContext*` and the like) | Setting one up fails with `ERROR_NOT_SUPPORTED`. A VPN belongs on the Linux host |
 | **Steam Overlay and anything X11-related** (X11, XWayland) | Wayland and PipeWire only |
 | **Wayland Virtual Desktop mode** | Every window is a window of the Linux desktop |
