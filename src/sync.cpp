@@ -2725,6 +2725,7 @@ static TT_AI HANDLE std_translate(HANDLE h)
     int i = std_index(h);
     return i >= 0 ? ms_std_handle(i) : h;
 }
+HANDLE tt_std_translate(HANDLE h) { return std_translate(h); }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 
 static TT_AI void wait_deadline(DWORD timeout, struct timespec *end)

@@ -1632,6 +1632,14 @@ static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *
     owner_unref(o);
     if (r == WAIT_REFUSED) raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
 }
+/* SetThreadpoolWait for a caller of our own that holds a lock: a handle Windows raises for is a wait that never signals */
+void tt_threadpool_wait_quiet(void *w, HANDLE h)
+{
+    item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
+    if (!o) return;
+    wait_arm((wait_state *)w, h, nullptr);
+    owner_unref(o);
+}
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
 {
     (void)reserved;
@@ -2644,7 +2652,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
     legacy_wait *l = (legacy_wait *)ctx;
     l->cb(l->ctx, result == 0x102 /* WAIT_TIMEOUT: TimerOrWaitFired */);
 }
-static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
@@ -2661,6 +2669,11 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     if (wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel) == WAIT_REFUSED)   /* (*out stays a wait that never fires) */
         raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
     return TRUE;
+}
+static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+{
+    extern HANDLE tt_std_translate(HANDLE h);   /* sync.cpp */
+    return register_wait(out, tt_std_translate(h), cb, ctx, ms, flags);   /* (STD_INPUT_HANDLE etc.: kernel32 only, not RtlRegisterWait) */
 }
 /* completion INVALID_HANDLE_VALUE: waits for a running callback. Otherwise asynchronous, as on Windows
  * (bug: it blocked until a running callback returned): FALSE with ERROR_IO_PENDING while a callback of
@@ -2758,7 +2771,7 @@ static WINAPI NTSTATUS tt_RtlRegisterWait(HANDLE *out, HANDLE h, WAITORTIMER cb,
     if (!out || !cb) return STATUS_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     DWORD saved = tt_get_last_error();
-    return tp_win32_to_nt(tt_RegisterWaitForSingleObject(out, h, cb, ctx, ms, flags), saved);
+    return tp_win32_to_nt(register_wait(out, h, cb, ctx, ms, flags), saved);
 }
 static WINAPI NTSTATUS tt_RtlDeregisterWaitEx(HANDLE wait, HANDLE completion)
 {
