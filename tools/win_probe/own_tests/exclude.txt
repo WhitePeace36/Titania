@@ -90,3 +90,4 @@ netapi32	last	accounts
 credman	last	stored credentials
 wave_1292_reg_hku_regf	last	registry hives
 qwave	harm	can leave a firewall filter that blocks every connection of the machine
+nsi_dns	harm	releases the DHCP leases: the machine loses its network

@@ -2,13 +2,13 @@
 """Runs Titania's test programs on real Windows (own-tests.yml): run.py PACK SHARD SHARDS OUT.json PASS
 PACK: jobs.json (pick.py), tests/ (the programs), http_server.py and tls_echo.py. Every job is a process of its own in a
 new directory with its files, a fresh environment and 20 s. Pass 1: 3 at a time; pass 2: one at a time, and with
-OWN_TRACE (own.c: goes on after a crash) and 45 s if pass 1 crashed or hung. SHARD "last": the jobs marked last, both
+OWN_TRACE (own.c: goes on after a crash) and 90 s if pass 1 crashed or hung. SHARD "last": the jobs marked last, both
 passes one at a time. A job has at most 3 GB and 300 processes, and the proxy settings of the user are reset after it: a
 test that eats the machine or sets a proxy cuts the runner off, and all results of the shard are lost."""
 import ctypes, json, os, re, shutil, struct, subprocess, sys, threading, time, winreg
 from ctypes import wintypes as w
 
-LIMIT, LIMIT_TRACE, DEADLINE = 20, 45, time.time() + 25 * 60
+LIMIT, LIMIT_TRACE, DEADLINE = 20, 90, time.time() + 25 * 60
 ROOT = "C:\\t"
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.CreateJobObjectW.restype = w.HANDLE
@@ -51,13 +51,13 @@ def servers(pack):
     print("servers:", sorted(ports))
 
 def lines(exe, offsets):
-    """{offset in the .exe: "x.c:line(function)"}, only for the test's own files"""
+    """{return address, an offset in the .exe: "x.c:line(function)" of its call}, only for the test's own files"""
     d = open(exe, "rb").read(1024)
     pe = struct.unpack_from("<I", d, 0x3C)[0]
     base = struct.unpack_from("<Q", d, pe + 24 + 24)[0] if struct.unpack_from("<H", d, pe + 24)[0] == 0x20B else struct.unpack_from("<I", d, pe + 24 + 28)[0]
     tool = shutil.which("addr2line") or "C:\\mingw64\\bin\\addr2line.exe"
     try:
-        r = subprocess.run([tool, "-f", "-e", exe], input="".join("%x\n" % (base + int(o, 16)) for o in offsets), capture_output=True, text=True, timeout=60).stdout.splitlines()
+        r = subprocess.run([tool, "-f", "-e", exe], input="".join("%x\n" % (base + max(int(o, 16) - 1, 0)) for o in offsets), capture_output=True, text=True, timeout=60).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out = {}

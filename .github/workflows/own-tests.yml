@@ -95,7 +95,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, x86]
-        shard: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "last"]
+        shard: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "last"]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -109,7 +109,7 @@ jobs:
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f
           mkdir C:\out
-          python -I run.py C:\pack ${{ matrix.shard }} 12 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 1
+          python -I run.py C:\pack ${{ matrix.shard }} 18 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 1
           copy build.log C:\out\build-${{ matrix.arch }}.log
           exit /b 0
       # uploaded after each pass: a test can cut the runner off
@@ -123,7 +123,7 @@ jobs:
         shell: cmd
         run: |
           cd /d C:\pack
-          python -I run.py C:\pack ${{ matrix.shard }} 12 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 2
+          python -I run.py C:\pack ${{ matrix.shard }} 18 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json 2
           exit /b 0
       - if: always()
         uses: actions/upload-artifact@v4
