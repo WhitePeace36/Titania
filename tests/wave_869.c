@@ -6,6 +6,7 @@
  *    shell32, windows.storage, usp10, spoolss, and rpcrt4.
  */
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -351,6 +352,14 @@ static void test_usp10(void)
 }
 
 /* ---- Part A.3: spoolss.dll ---- */
+#ifdef _WIN64
+static jmp_buf spl_jmp;
+static LONG CALLBACK spl_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) longjmp(spl_jmp, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 static void test_spoolss(void)
 {
     HMODULE hm = LoadLibraryA("spoolss.dll");
@@ -395,9 +404,19 @@ static void test_spoolss(void)
     fn_GetPrinterDriverDirectoryW pDrvDir = (fn_GetPrinterDriverDirectoryW)GetProcAddress(hm, "GetPrinterDriverDirectoryW");
     DWORD needed = 0;
     SetLastError(SENTINEL);
+#ifdef _WIN64
+    /* Windows reads the name: an access violation for the program, from RPCRT4 (own-tests wave_869:398, x64) */
+    void *veh = AddVectoredExceptionHandler(1, spl_veh);
+    volatile int raised = 0;
+    if (setjmp(spl_jmp)) raised = 1;
+    else if (pDrvDir) pDrvDir((LPWSTR)(uintptr_t)0xDEAD, NULL, 1, NULL, 0, &needed);
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(pDrvDir && raised && GetLastError() == SENTINEL && needed == 0, "GetPrinterDriverDirectoryW(unmapped server) raises %d needed %lu", raised, needed);
+#else
     CHECK(pDrvDir && pDrvDir((LPWSTR)(uintptr_t)0xDEAD, NULL, 1, NULL, 0, &needed) == FALSE &&
           GetLastError() == 1801 /* ERROR_INVALID_PRINTER_NAME */,
           "GetPrinterDriverDirectoryW(unmapped server) safe");
+#endif
 }
 
 /* ---- Part A.4: rpcrt4.dll ---- */
