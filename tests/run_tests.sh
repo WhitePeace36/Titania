@@ -496,6 +496,7 @@ if command -v script >/dev/null 2>&1; then
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
 run "test_console_input_1440 (ReadFile/ReadConsole with small buffers, Ctrl+Z, the rest of a line, waits ended by WriteConsoleInput, bad pointers: as recorded)" "TEST_CONSOLE_INPUT_1440 OK" env TITANIA_STRICT=1 ../titania test_console_input_1440.exe </dev/null
 run "test_console_input_1440 tty (the same on a pseudo terminal, typed keys: none lost, none twice)" "TEST_CONSOLE_INPUT_1440 TTY OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py ../titania test_console_input_1440.exe tty
+run "test_console_input_1440 jobs (the terminal's mode after signals, stopped jobs, a parent and its child on one terminal, CancelIoEx, typed ahead without echo)" "CONSOLE JOBS OK" env TITANIA_STRICT=1 python3 -I ../../tests/console_pty_1440.py --jobs ../titania test_console_input_1440.exe
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi

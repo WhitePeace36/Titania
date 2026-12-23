@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Runs "<program...>" on a pseudo terminal and types what it asks for ("@name", and the prompt of pause): test_console_input_1440.c tty.
-Exit code: the program's; 90 and up: what this script found."""
-import os, pty, re, select, signal, sys, termios, time
+"""Runs a program as a job on a pseudo terminal, as a shell with job control does, and types what it asks for ("@name", and the
+prompt of pause):
+  console_pty_1440.py PROGRAM...                    test_console_input_1440.c tty. Exit code: the program's; 90 and up: what this script found
+  console_pty_1440.py --jobs [CASE] TITANIA EXE     its "jobs": signals, stopped jobs, more than one process on the terminal"""
+import fcntl, os, pty, re, select, signal, sys, termios, time
 
 KEYS = "".join(chr(97 + i % 26) for i in range(300)).encode()
 INPUT = {
@@ -14,47 +16,258 @@ INPUT = {
     b"getch": [b"a", b"\x1b[A", b"\xc3\xa9"],
     b"secret": [b"secret\r"],
     b"any key": [b"p"],
+    b"hidden": [b"hidden\r"],
+    b"edit": [b"ab\x7fc"],
+    b"bad": [b"\xe9abc!!", b"\xff", b"\xc3", b"d\xc3\xa9."],
+    b"lines": [b"one\r", b"two two\r", b"3\rfour\r"],
+    b"again": [b"after\r"],
 }
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp(sys.argv[1], sys.argv[1:])
-before = termios.tcgetattr(fd)
-out, asked, code = b"", 0, None
-end = time.monotonic() + 100
-while time.monotonic() < end:
-    if select.select([fd], [], [], 0.5)[0]:
+MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
+
+
+class Job:
+    """argv in a process group of its own in the foreground of a new terminal; this process is the shell"""
+
+    def __init__(self, argv):
+        self.fd, self.tty = pty.openpty()
+        fcntl.ioctl(self.tty, termios.TIOCSCTTY, 0)
+        self.before = self.mode()
+        self.out, self.asked, self.code = b"", 0, None
+        self.pid = os.fork()
+        if self.pid == 0:
+            os.setpgid(0, 0)
+            os.tcsetpgrp(self.tty, os.getpid())
+            for s in (signal.SIGTTOU, signal.SIGTTIN, signal.SIGTSTP, signal.SIGHUP, signal.SIGINT):
+                signal.signal(s, signal.SIG_DFL)
+            for i in range(3):
+                os.dup2(self.tty, i)
+            os.close(self.fd)
+            os.execvp(argv[0], argv)
+
+    def mode(self):
+        """(a failure here is the test's: nothing says then that the mode came back)"""
+        m = termios.tcgetattr(self.tty)
+        return m[:4] + [m[6]]
+
+    def pump(self, seconds):
+        if select.select([self.fd], [], [], seconds)[0]:
+            self.out += os.read(self.fd, 65536)
+
+    def type_asked(self):
+        for m in list(MARK.finditer(self.out))[self.asked:]:
+            self.asked += 1
+            for piece in INPUT.get(m.group(1) or m.group(2), []):
+                os.write(self.fd, piece)
+                time.sleep(0.004)
+
+    def until(self, done, seconds=20):
+        """types what the program asks for, until done(). False: the time is over"""
+        end = time.monotonic() + seconds
+        while not done():
+            if time.monotonic() > end:
+                return False
+            self.pump(0.02)
+            self.type_asked()
+        return True
+
+    def said(self, what, seconds=20):
+        return self.until(lambda: what in self.out, seconds)
+
+    def ended(self, flags=0):
+        if self.code is None:
+            p, st = os.waitpid(self.pid, os.WNOHANG | flags)
+            if p and os.WIFSTOPPED(st):
+                return True
+            if p:
+                self.code = os.waitstatus_to_exitcode(st)
+        return self.code is not None
+
+    def finish(self, seconds=20):
+        """the exit code, None: it still ran. The terminal is the shell's again; the output that is left is read"""
+        if not self.until(self.ended, seconds):
+            return None
+        os.tcsetpgrp(self.tty, os.getpgrp())
+        while select.select([self.fd], [], [], 0.05)[0]:
+            self.pump(0)
+        return self.code
+
+    def kill(self):
         try:
-            data = os.read(fd, 65536)
-        except OSError:
-            data = b""
-        if not data:
-            break
-        out += data
-    for m in list(re.finditer(rb"@(\w+)\r?\n|(any key) to continue", out))[asked:]:
-        asked += 1
-        for piece in INPUT[m.group(1) or m.group(2)]:
-            os.write(fd, piece)
-            time.sleep(0.004)
+            os.killpg(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def text(self):
+        return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", self.out)
+
+
+def in_shell(what):
+    """what() in a session of its own; its result, an exit code"""
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        for s in (signal.SIGTTOU, signal.SIGTTIN, signal.SIGTSTP, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        code = 97
+        try:
+            code = what()
+        except BaseException as e:
+            print("FAIL:", type(e).__name__, e, "at line", e.__traceback__.tb_lineno if e.__traceback__ else 0)
+        sys.stdout.flush()
+        os._exit(code)
+    return pid
+
+
+def tty():
+    j = Job(sys.argv[1:])
+    code = j.finish(100)
     if code is None:
-        p, st = os.waitpid(pid, os.WNOHANG)
-        if p:
-            code = os.waitstatus_to_exitcode(st)
-            after = termios.tcgetattr(fd)
-            break
-if code is None:
-    if time.monotonic() >= end:
         print("FAIL: the program still ran after 100 s")
-        os.kill(pid, signal.SIGKILL)
-    try:
-        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-        after = termios.tcgetattr(fd)
-    except (OSError, termios.error):
-        after = before
-sys.stdout.write(re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", out).decode("utf-8", "replace"))
-if b"secret" in out.replace(b"@secret", b""):
-    print("FAIL: a word typed without ENABLE_ECHO_INPUT is on the terminal")
-    code = code or 90
-if after[:4] != before[:4]:
-    print("FAIL: the terminal's mode is", after[:4], "after the program, before it was", before[:4])
-    code = code or 91
-sys.exit(code)
+        j.kill()
+        code = 92
+    after = j.mode()
+    sys.stdout.write(j.text().decode("utf-8", "replace"))
+    if b"secret" in j.out.replace(b"@secret", b""):
+        print("FAIL: a word typed without ENABLE_ECHO_INPUT is on the terminal")
+        code = code or 90
+    if after != j.before:
+        print("FAIL: after the program the terminal has", differ(after, j.before))
+        code = code or 91
+    return code
+
+
+ECHO, ICANON = termios.ECHO, termios.ICANON
+
+
+def differ(a, b):
+    """how the mode a is not b, "" if it is"""
+    words = ["%s %#x not %#x" % (n, x, y) for n, x, y in zip(("iflag", "oflag", "cflag", "lflag"), a, b) if x != y]
+    return ", ".join(words + ["cc[%d] %r not %r" % (i, x, y) for i, (x, y) in enumerate(zip(a[4], b[4])) if x != y])
+
+
+def jobs_case(name, arg):
+    """the list of what is wrong"""
+    bad = []
+
+    def check(ok, what):
+        if not ok:
+            bad.append(what)
+        return ok
+
+    run = [sys.argv[-2], sys.argv[-1], "jobs"]
+    if name == "signal":
+        mode, sig = arg.split()
+        j = Job(run + ["read", mode])
+        check(j.said(b"@ready"), "it did not start")
+        check(j.until(lambda: j.mode() != j.before, 3), "the terminal's mode never changed")
+        time.sleep(0.05)
+        if sig == "INT":
+            os.write(j.fd, b"\x03")
+        else:
+            os.kill(j.pid, getattr(signal, "SIG" + sig))
+        check(j.finish(8) == -getattr(signal, "SIG" + sig), "it ended with %s" % j.code)
+    elif name == "stop":                       # stopped and continued: SIGTSTP, SIGSTOP, and Ctrl+Z while it reads nothing
+        j = Job(run + (["stop"] if arg == "key" else ["read", "secret"]))
+        check(j.said(b"@ready"), "it did not start")
+        check(j.until(lambda: not j.mode()[3] & ECHO, 3), "the echo never went off")
+        time.sleep(0.05)
+        during = j.mode()
+        if arg == "key":
+            os.write(j.fd, b"\x1a")
+        else:
+            os.killpg(j.pid, getattr(signal, "SIG" + arg))
+        if check(j.until(lambda: j.ended(os.WUNTRACED), 5) and j.code is None, "it did not stop (%s)" % j.code):
+            os.tcsetpgrp(j.tty, os.getpgrp())
+            if arg != "STOP":
+                check(j.mode() == j.before, "stopped, it left the terminal with " + differ(j.mode(), j.before))
+            m = termios.tcgetattr(j.tty)       # the shell sets its own
+            m[3] |= ECHO | ICANON
+            termios.tcsetattr(j.tty, termios.TCSANOW, m)
+            time.sleep(0.05)
+            os.tcsetpgrp(j.tty, j.pid)
+            os.killpg(j.pid, signal.SIGCONT)
+            check(j.until(lambda: not j.mode()[3] & ECHO, 2), "continued, the echo stayed on")
+            if arg == "STOP":
+                check(j.mode() == during, "continued, the terminal has " + differ(j.mode(), during))
+            if arg == "key":
+                check(j.said(b"@cont"), "it did not go on")
+            os.write(j.fd, b"secret\r")
+            check(j.finish(8) == 0, "it ended with %s" % j.code)
+            check(b"<secret>" in j.out and j.out.count(b"secret") == 1, "the line after it")
+    elif name == "leave":                      # the parent ends first. sh: a script, which leaves the terminal to the child
+        j = Job(["sh", "-c", '"$@"; echo shell; sleep 3', "sh"] + run + ["leave"] if arg == "sh" else run + ["leave"])
+        check(j.said(b"@left") and j.said(b"@ready"), "it did not start")
+        if arg == "sh":
+            check(j.said(b"shell"), "the parent did not end")
+            time.sleep(0.05)
+            os.write(j.fd, b"secret\r")
+            check(j.said(b"<secret>", 2), "the child did not get its line")
+            check(b"secret" not in j.out.replace(b"<secret>", b""), "the child's password is on the terminal")
+            check(j.until(lambda: j.mode() == j.before, 2), "the child left the terminal in another mode")
+            j.finish()
+        else:
+            check(j.finish(8) == 0, "it ended with %s" % j.code)
+            check(j.mode() == j.before, "the parent left the terminal with " + differ(j.mode(), j.before))
+        j.kill()
+        time.sleep(0.05)
+    else:
+        j = Job(run + [name])
+        if name == "handler":
+            check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
+            time.sleep(0.05)
+            os.write(j.fd, b"\x03")
+        check(j.finish(15) == 0, "it ended with %s" % j.code)
+        out = j.text().replace(b"\r\n", b"\n")
+        if name == "ahead":
+            check(b"<hidden>" in out and out.count(b"hidden") == 2, "typed ahead without echo: shown or lost")
+        if name == "handler":
+            check(b"<after>" in out and out.count(b"after") == 1, "the line after Ctrl+C")
+        if name == "cancel":
+            check(b"<abcd>" in out, "the line after the cancelled reads")
+        if name == "role":
+            check(out.count(b"abcd\n") == 3 and "[\u00e9]".encode() in out, "the child's echo or output")
+        if name == "watch":
+            out = re.sub(rb"\r+\n", b"\n", out)
+            for line in (b"one", b"two two", b"3", b"four"):
+                check(out.count(b"<%s>" % line) == 3, "the child read %s %d times of 3" % (line.decode(), out.count(b"<%s>" % line)))
+                check(len(re.findall(rb"(?<!<)\b%s\n" % line, out)) == 3, "echo of %s" % line.decode())
+        if name == "write":
+            for c in b"ab":
+                check(out.count(b"[" + bytes([c]) * 58 + b"]\n") == 150, "whole lines of %c" % c)
+    if j.code is None:
+        j.kill()
+    check(j.mode() == j.before, "after it the terminal has " + differ(j.mode(), j.before))
+    if bad:
+        bad.append("output: %r" % j.text()[-300:])
+    return bad
+
+
+CASES = [("signal", m + " " + s) for m in ("line", "secret", "wait", "events") for s in ("INT", "TERM", "HUP")]
+CASES += [("stop", "TSTP"), ("stop", "STOP"), ("stop", "key"), ("leave", ""), ("leave", "sh")]
+CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch", "write")]
+
+
+def jobs():
+    def one(name, arg):
+        def body():
+            bad = jobs_case(name, arg)
+            if bad:
+                print("FAIL %s %s: %s" % (name, arg, "\n    ".join(bad)))
+            return 1 if bad else 0
+        return in_shell(body)
+
+    todo = [c for c in CASES if len(sys.argv) == 4 or c[0] == sys.argv[2]]
+    failed, running, total = 0, 0, len(todo)
+    while todo or running:
+        while todo and running < 4:
+            one(*todo.pop(0))
+            running += 1
+        failed += os.wait()[1] != 0
+        running -= 1
+    print("CONSOLE JOBS OK" if not failed else "%d of %d cases failed" % (failed, total))
+    return failed != 0
+
+
+if sys.argv[1] == "--jobs":
+    sys.exit(jobs())
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(in_shell(tty), 0)[1]))

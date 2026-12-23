@@ -2,6 +2,7 @@
  * sweep119 (concount), sweep125 (conbuf). Each expected string is the row's text.
  *  default: a console without a terminal (stdin is /dev/null)
  *  tty:     on a pseudo terminal, typed at by console_pty_1440.py: "@name" asks for the input of that name
+ *  jobs:    the parts of console_pty_1440.py --jobs: signals, other processes on the same terminal
  *  bench:   times, for a comparison of two builds */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -407,6 +408,145 @@ static int test_tty(void)
     return fails != 0;
 }
 
+/* ---- on a terminal, one process or a few for each case; console_pty_1440.py --jobs types, sends signals and looks ---- */
+static void say(const char *f, const char *t) { char s[600]; DWORD n; sprintf(s, f, t); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
+static HANDLE start(const char *args)
+{
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    char me[MAX_PATH], line[MAX_PATH + 60];
+    GetModuleFileNameA(NULL, me, MAX_PATH);
+    sprintf(line, "\"%s\" %s", me, args);
+    if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { say("FAIL CreateProcess %s\n", args); return NULL; }
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+/* <text>: what one read of a line gave */
+static void read_line(const char *mark)
+{
+    char b[100] = "", t[120];
+    DWORD n = 0;
+    if (mark) ask(mark);
+    if (!ReadFile(in, b, 90, &n, NULL)) sprintf(b, "error %lu", GetLastError());
+    else if (n < 2 || b[n - 2] != '\r' || b[n - 1] != '\n') sprintf(b + n, "(no line end)");
+    else b[n - 2] = 0;
+    sprintf(t, "<%s>\n", b);
+    say("%s", t);
+}
+static DWORD WINAPI blocked(void *a)
+{
+    char b[16]; WCHAR w[16]; INPUT_RECORD r; DWORD n;
+    SetLastError(0);
+    const int k = (int)(INT_PTR)a;
+    const BOOL ok = k == 0 ? ReadFile(in, b, 16, &n, NULL) : k == 1 ? ReadConsoleA(in, b, 16, &n, NULL) : k == 2 ? ReadConsoleW(in, w, 16, &n, NULL) :
+                    k == 3 ? ReadConsoleInputW(in, &r, 1, &n) : ReadConsoleInputA(in, &r, 1, &n);
+    return ok ? 0 : GetLastError();
+}
+/* CancelIoEx ends a console read, as it did before ReadFile went through the console's own reads (Windows: question 145) */
+static void test_cancel(void)
+{
+    for (int i = 0; i < 20; i++) {   /* each kind of read, code page 437 and 65001, a line and raw */
+        DWORD code = 1;
+        CHECK(SetConsoleCP(i / 5 % 2 ? 65001 : 437) && SetConsoleMode(in, i / 10 ? 0 : LINE));
+        HANDLE t = CreateThread(NULL, 0, blocked, (void *)(INT_PTR)(i % 5), 0, NULL);
+        CHECK(WaitForSingleObject(t, 25) == WAIT_TIMEOUT);
+        const BOOL ok = CancelIoEx(in, NULL);
+        if (!ok || WaitForSingleObject(t, 3000) || !GetExitCodeThread(t, &code) || code != ERROR_OPERATION_ABORTED) { printf("FAIL cancel %d: %d, the read ended with %lu\n", i, ok, code); fails++; }
+        if (code == 1) { type(L"z\r"); WaitForSingleObject(t, 3000); }
+        CloseHandle(t);
+    }
+    /* no read is left, also not one whose thread was terminated (bug: 1, for a pipe too) */
+    HANDLE console = in, pw = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (i) CHECK(CreatePipe(&in, &pw, NULL, 0));
+        HANDLE t = CreateThread(NULL, 0, blocked, NULL, 0, NULL);
+        CHECK(WaitForSingleObject(t, 50) == WAIT_TIMEOUT && TerminateThread(t, 1) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        SetLastError(0);
+        CHECK(!CancelIoEx(in, NULL) && GetLastError() == ERROR_NOT_FOUND);
+    }
+    CloseHandle(in); CloseHandle(pw);
+    in = console;
+    CHECK(FlushConsoleInputBuffer(in));
+}
+static BOOL WINAPI on_ctrl(DWORD ev) { say(ev == CTRL_C_EVENT ? "@again\n" : "FAIL event\n", ""); return TRUE; }
+static int jobs(const char *what, const char *arg)
+{
+    INPUT_RECORD rec[16];
+    char b[64];
+    WCHAR wb[64];
+    DWORD n = 0, m = 0;
+    SetConsoleCP(65001);
+    if (!strcmp(what, "read")) {               /* ends by a signal, or by a line */
+        SetConsoleMode(in, !strcmp(arg, "line") ? LINE | ENABLE_ECHO_INPUT : LINE);
+        ask("ready");
+        if (!strcmp(arg, "wait")) WaitForSingleObject(in, 20000);
+        if (!strcmp(arg, "events")) ReadConsoleInputW(in, rec, 16, &n);
+        read_line(NULL);
+    } else if (!strcmp(what, "ahead")) {       /* typed before the read */
+        SetConsoleMode(in, LINE);
+        ask("hidden");
+        Sleep(200);
+        read_line(NULL);
+        SetConsoleMode(in, 0);
+        ask("edit");
+        Sleep(200);
+        for (DWORD have = 0; have < 4; have += n) { CHECK(ReadConsoleW(in, wb + have, 32, &n, NULL)); if (have + n == 4) CHECK(!memcmp(wb, L"ab\bc", 8)); }
+    } else if (!strcmp(what, "utf8")) {        /* a byte that is no UTF-8 takes no keys with it */
+        SetConsoleMode(in, 0);
+        ask("bad");
+        int k = 0;
+        static const WCHAR want[] = L"\xFFFD" L"abc!!\xFFFD\xFFFD" L"d\xE9.";
+        while (want[k] && WaitForSingleObject(in, 3000) == WAIT_OBJECT_0 && ReadConsoleInputW(in, rec, 1, &n))
+            if (rec[0].Event.KeyEvent.bKeyDown) { CHECK(rec[0].Event.KeyEvent.uChar.UnicodeChar == want[k]); k++; }
+        CHECK(!want[k]);
+    } else if (!strcmp(what, "cancel")) {
+        test_cancel();
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        read_line("line");
+    } else if (!strcmp(what, "handler")) {     /* Ctrl+C with a handler of its own: the next line is read as before */
+        SetConsoleCtrlHandler(on_ctrl, TRUE);
+        SetConsoleMode(in, LINE);
+        ask("ready");
+        for (int i = 0; i < 3; i++) if (ReadFile(in, b, 60, &n, NULL) && n) { b[n] = 0; say("<%s>\n", strtok(b, "\r\n")); break; }
+    } else if (!strcmp(what, "stop")) {        /* Ctrl+Z while it reads nothing, without echo */
+        SetConsoleMode(in, LINE);
+        ask("ready");
+        Sleep(600);
+        read_line("cont");
+    } else if (!strcmp(what, "role")) {        /* an inherited standard input is one, in a child and in its child */
+        if (*arg != '2') { HANDLE h = start(*arg ? "jobs role 2" : "jobs role 1"); WaitForSingleObject(h, 20000); GetExitCodeProcess(h, &m); return (int)m; }
+        CHECK(GetFileType(in) == FILE_TYPE_CHAR && GetConsoleMode(in, &m) && (m & LINE) == LINE);
+        CHECK(SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT) && GetNumberOfConsoleInputEvents(in, &n) && n == 0);
+        CHECK(WaitForSingleObject(in, 0) == WAIT_TIMEOUT);
+        ask("line"); CHECK(ReadConsoleA(in, b, 60, &n, NULL) && n == 6 && !memcmp(b, "abcd\r\n", 6));
+        ask("line"); CHECK(ReadConsoleW(in, wb, 60, &n, NULL) && n == 6 && !memcmp(wb, L"abcd\r\n", 12));
+        ask("line"); CHECK(ReadFile(in, b, 60, &n, NULL) && n == 6 && !memcmp(b, "abcd\r\n", 6));
+        ask("key"); CHECK(WaitForSingleObject(in, 5000) == WAIT_OBJECT_0 && PeekConsoleInputW(in, rec, 16, &n) && n == 2);
+        CHECK(ReadConsoleInputW(in, rec, 16, &n) && n == 2 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'k');
+        CHECK(SetConsoleOutputCP(437) && WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "[\x82]\n", 4, &n, NULL));   /* e acute, as the parent's */
+    } else if (!strcmp(what, "lines")) {       /* the child of "watch" */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        for (int i = 0; i < 12; i++) read_line(i % 4 ? NULL : "lines");
+    } else if (!strcmp(what, "watch")) {       /* waits for its child and the console's input; that is the child's */
+        HANDLE h[2] = { start("jobs lines"), in };
+        while ((n = WaitForMultipleObjects(2, h, FALSE, 20000)) == WAIT_OBJECT_0 + 1) Sleep(5);
+        CHECK(n == WAIT_OBJECT_0);
+    } else if (!strcmp(what, "leave")) {       /* ends while its child reads; it waited in raw mode when that began */
+        HANDLE h[2] = { start("jobs read secret"), in };
+        CHECK(WaitForMultipleObjects(2, h, FALSE, 700) == WAIT_TIMEOUT);
+        say("@left\n", "");
+    } else if (!strcmp(what, "write")) {       /* two processes write lines at once */
+        HANDLE h[2] = { start("jobs writer a"), start("jobs writer b") };
+        CHECK(WaitForMultipleObjects(2, h, TRUE, 20000) <= 1);
+    } else if (!strcmp(what, "writer")) {
+        memset(b, *arg, 60); b[60] = '\n'; b[0] = '['; b[59] = ']';
+        for (int i = 0; i < 150; i++) CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, 61, &n, NULL) && n == 61);
+    } else return 99;
+    fflush(stdout);
+    return fails != 0;
+}
+
 /* ---- times ---- */
 static double now(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double)t.QuadPart * 1e9 / (double)f.QuadPart; }
 static const char *only;   /* bench NAME: that line alone, for perf stat -e instructions:u */
@@ -444,6 +584,7 @@ static int bench(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "tty")) { in = GetStdHandle(STD_INPUT_HANDLE); return test_tty(); }
+    if (argc > 2 && !strcmp(argv[1], "jobs")) { in = GetStdHandle(STD_INPUT_HANDLE); return jobs(argv[2], argc > 3 ? argv[3] : ""); }
     in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(in != INVALID_HANDLE_VALUE);
     if (in == INVALID_HANDLE_VALUE) return 1;
@@ -453,6 +594,7 @@ int main(int argc, char **argv)
     test_conio();
     test_split_writes();
     test_waits();
+    test_cancel();
     test_reads();
     if (!fails) printf("TEST_CONSOLE_INPUT_1440 OK\n");
     return fails != 0;
