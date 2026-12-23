@@ -795,7 +795,7 @@ public:
         if (!stm || !tt_probe_com_iface(stm, 13, true)) return true;
         STATSTG st = {};
         HRESULT hr;
-        { tt::AppCall app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
         return hr == cfb::STG_E_REVERTED;
     }
     void clear(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
@@ -814,13 +814,13 @@ public:
         std::vector<uint8_t> d;
         STATSTG st = {};
         HRESULT hr;
-        { tt::AppCall app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        { tt::CallOut app; hr = stm->Stat(&st, STATFLAG_NONAME); }
         if (hr < 0) return hr;
         if (st.cbSize > MAX_SET) return cfb::STG_E_INSUFFICIENTMEMORY;
         d.resize((size_t)st.cbSize);
         ULONG got = 0;
         {
-            tt::AppCall app;
+            tt::CallOut app;
             hr = stm->Seek(0, 0, nullptr);
             if (hr >= 0 && d.size()) hr = stm->Read(d.data(), (ULONG)d.size(), &got);
         }
@@ -951,7 +951,7 @@ public:
         HRESULT hr;
         ULONG w = 0;
         {
-            tt::AppCall app;
+            tt::CallOut app;
             hr = stm->Seek(0, 0, nullptr);
             if (hr >= 0) hr = stm->Write(o.b.data(), (ULONG)o.b.size(), &w);
             if (hr >= 0) hr = stm->SetSize(o.b.size());

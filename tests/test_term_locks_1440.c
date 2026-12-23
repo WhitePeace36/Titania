@@ -11,12 +11,13 @@
  * MSXML; that nothing is written after TerminateThread has returned.
  *
  * Ours too: the many rounds (the object is whole for its next user, or a damaged ILockBytes document says STG_E_REVERTED),
- * that a thread which only waits for the object ends at once, the locks of 12 nested documents.
+ * that a thread which only waits for the object ends at once, the locks of 12 nested documents, the rounds with three more
+ * threads at work ("busy": on the same object; "own layouts": on theirs, of the same font), the program's own font objects.
  *
  * And a handler that feeds the very MAC hash whose call faulted, then lets the call go on: no overrun of its block buffer.
  *
  * No argument: everything. "term|exit|exitthread NAME", "suspended", "unmap", "handler", "reenter", "waiter|rounds NAME", "deep",
- * "inline": one case. "bench": us
+ * "inline", "region": one case. "bench": us
  * from ExitProcess to DLL_PROCESS_DETACH, and of TerminateThread. "x NAME": the child of "exit". */
 #define COBJMACROS
 #include <initguid.h>
@@ -28,6 +29,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -495,35 +497,133 @@ static HRESULT rg_work(int i)
     return e ? E_FAIL : S_OK;
 }
 static void rg_close(void) { p_clip(g_gfx, 0, 0, 100, 100, 0); }
-static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; } rounds[] = {
+static HRESULT rd_own(int i)   /* what the other threads do: a layout of their own */
+{
+    DWRITE_TEXT_METRICS m; DWRITE_TEXT_RANGE all = { 0, g_n }; IDWriteTextLayout *l = NULL;
+    HRESULT hr = IDWriteFactory_CreateTextLayout(g_dwf, g_text, g_n, g_fmt, 200, 1000, &l);
+    if (hr) return hr;
+    for (int k = 0; k < 4 && !hr; k++) { IDWriteTextLayout_SetFontSize(l, (FLOAT)(9 + (i + k) % 9), all); hr = IDWriteTextLayout_GetMetrics(l, &m); }
+    IDWriteTextLayout_Release(l);
+    return hr;
+}
+/* the program's own collection, family, font and face: DirectWrite's, with some methods of ours in front */
+static void *v_coll[64], *v_fam[64], *v_font[64], *v_face[64], *o_coll[64], *o_fam[64], *o_font[64], *o_face[64];
+static void hook(void *obj, void **v, void **o, int slot, void *f)
+{
+    if (!o[0]) { memcpy(o, *(void **)obj, sizeof v_coll); memcpy(v, o, sizeof v_coll); }
+    v[slot] = f;
+    *(void ***)obj = v;
+}
+static ULONG STDMETHODCALLTYPE fc_addref(IDWriteFontFace *f) { InterlockedIncrement(&g_prog); return ((ULONG (STDMETHODCALLTYPE *)(IDWriteFontFace *))o_face[1])(f); }
+static ULONG STDMETHODCALLTYPE fc_release(IDWriteFontFace *f) { InterlockedIncrement(&g_prog); return ((ULONG (STDMETHODCALLTYPE *)(IDWriteFontFace *))o_face[2])(f); }
+static void STDMETHODCALLTYPE fc_metrics(IDWriteFontFace *f, DWRITE_FONT_METRICS *m) { InterlockedIncrement(&g_prog); ((void (STDMETHODCALLTYPE *)(IDWriteFontFace *, DWRITE_FONT_METRICS *))o_face[8])(f, m); }
+static HRESULT STDMETHODCALLTYPE fc_design(IDWriteFontFace *f, const UINT16 *g, UINT32 n, DWRITE_GLYPH_METRICS *m, BOOL side)
+{ InterlockedIncrement(&g_prog); return ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFontFace *, const UINT16 *, UINT32, DWRITE_GLYPH_METRICS *, BOOL))o_face[10])(f, g, n, m, side); }
+static HRESULT STDMETHODCALLTYPE fc_glyphs(IDWriteFontFace *f, const UINT32 *c, UINT32 n, UINT16 *g)
+{ InterlockedIncrement(&g_prog); return ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFontFace *, const UINT32 *, UINT32, UINT16 *))o_face[11])(f, c, n, g); }
+static HRESULT STDMETHODCALLTYPE fn_has(IDWriteFont *f, UINT32 c, BOOL *b) { InterlockedIncrement(&g_prog); return ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFont *, UINT32, BOOL *))o_font[12])(f, c, b); }
+static HRESULT STDMETHODCALLTYPE fn_face(IDWriteFont *f, IDWriteFontFace **out)
+{
+    InterlockedIncrement(&g_prog);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFont *, IDWriteFontFace **))o_font[13])(f, out);
+    if (!hr) { hook(*out, v_face, o_face, 1, fc_addref); hook(*out, v_face, o_face, 2, fc_release); hook(*out, v_face, o_face, 8, fc_metrics); hook(*out, v_face, o_face, 10, fc_design); hook(*out, v_face, o_face, 11, fc_glyphs); }
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE fm_first(IDWriteFontFamily *f, DWRITE_FONT_WEIGHT w, DWRITE_FONT_STRETCH t, DWRITE_FONT_STYLE y, IDWriteFont **out)
+{
+    InterlockedIncrement(&g_prog);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFontFamily *, DWRITE_FONT_WEIGHT, DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE, IDWriteFont **))o_fam[7])(f, w, t, y, out);
+    if (!hr) { hook(*out, v_font, o_font, 12, fn_has); hook(*out, v_font, o_font, 13, fn_face); }
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE cl_family(IDWriteFontCollection *c, UINT32 i, IDWriteFontFamily **out)
+{
+    InterlockedIncrement(&g_prog);
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFontCollection *, UINT32, IDWriteFontFamily **))o_coll[4])(c, i, out);
+    if (!hr) hook(*out, v_fam, o_fam, 7, fm_first);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE cl_find(IDWriteFontCollection *c, const WCHAR *n, UINT32 *i, BOOL *b)
+{ InterlockedIncrement(&g_prog); return ((HRESULT (STDMETHODCALLTYPE *)(IDWriteFontCollection *, const WCHAR *, UINT32 *, BOOL *))o_coll[5])(c, n, i, b); }
+static void rf_open(void)
+{
+    static IDWriteFontCollection *c; IDWriteFontFamily *fam = NULL; DWRITE_TEXT_METRICS m; UINT32 at = 0; BOOL ex = FALSE;
+    if (!c) {
+        rd_open(); rd_close();
+        IDWriteTextFormat_Release(g_fmt);
+        CHECK(!IDWriteFactory_GetSystemFontCollection(g_dwf, &c, FALSE), "rounds: collection");
+        hook(c, v_coll, o_coll, 4, cl_family); hook(c, v_coll, o_coll, 5, cl_find);
+        CHECK(!IDWriteFontCollection_FindFamilyName(c, L"Arial", &at, &ex) && !IDWriteFontCollection_GetFontFamily(c, ex ? at : 0, &fam), "rounds: family");
+        WCHAR name[80] = L"Arial"; IDWriteLocalizedStrings *ns = NULL;
+        if (!ex && !IDWriteFontFamily_GetFamilyNames(fam, &ns)) { IDWriteLocalizedStrings_GetString(ns, 0, name, N(name)); IDWriteLocalizedStrings_Release(ns); }
+        IDWriteFontFamily_Release(fam);
+        CHECK(!IDWriteFactory_CreateTextFormat(g_dwf, name, c, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"", &g_fmt), "rounds: format");
+        LONG n = g_prog;
+        rd_open(); IDWriteTextLayout_GetMetrics(g_lay, &m); rd_close();
+        CHECK(g_prog > n + 100 && o_face[0], "rounds: the program's font is not used: %d calls", (int)(g_prog - n));
+    }
+    rd_open();
+}
+static HRESULT rf_work(int i) { DWRITE_OVERHANG_METRICS o; HRESULT hr = rd_work(i); return hr ? hr : IDWriteTextLayout_GetOverhangMetrics(g_lay, &o); }
+static HRESULT rh_work(int i)
+{
+    BYTE b[600], d[32];
+    memset(b, i, sizeof b);
+    HRESULT hr = BCryptHashData(g_ch, b, i < 0 ? 64 : (ULONG)(1 + i * 37 % 600), 0);
+    return hr || i >= 0 ? hr : BCryptFinishHash(g_ch, d, sizeof d, 0);
+}
+static void rh_close(void) { BCryptDestroyHash(g_ch); BCryptDestroyKey(g_ck); }
+static HRESULT rc_work(int i)   /* the key's lock, then the hash's */
+{
+    BYTE b[608], d[20]; DWORD n = 592, m = sizeof d;
+    memset(b, i, sizeof b);
+    BOOL ok = i & 1 && i > 0 ? CryptEncrypt(g_k, g_h, FALSE, 0, b, &n, sizeof b) : CryptHashData(g_h, b, 1 + (DWORD)(i < 0 ? 63 : i * 37 % 600), 0);
+    if (ok && i < 0) ok = CryptEncrypt(g_k, 0, FALSE, 0, b, &n, sizeof b) && CryptGetHashParam(g_h, HP_HASHVAL, d, &m, 0);
+    return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+static void rc_close(void) { CryptDestroyHash(g_h); CryptDestroyKey(g_k); CryptReleaseContext(g_prov, 0); }
+/* crowd: what three more threads do meanwhile */
+static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; HRESULT (*crowd)(int); } rounds[] = {
     { "ILockBytes", rs_open_app, rs_work, rs_close, 300, 1 }, { "storage", rs_open_own, rs_work, rs_close, 200 }, { "property set", rp_open, rp_work, rp_close, 200 },
-    { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 } };
+    { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 },
+    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
+    { "busy storage", rs_open_own, rs_work, rs_close, 100, 0, rs_work }, { "busy ILockBytes", rs_open_app, rs_work, rs_close, 100, 1, rs_work }, { "busy property set", rp_open, rp_work, rp_close, 100, 0, rp_work },
+    { "busy GDI+", rg_open, rg_work, rg_close, 100, 0, rg_work }, { "busy BCrypt", cng_open, rh_work, rh_close, 150, 0, rh_work }, { "busy CryptoAPI", capi_open, rc_work, rc_close, 150, 0, rc_work } };
 static volatile HRESULT g_hr;
 static DWORD WINAPI rounds_thread(void *p) { const struct rounds *r = p; for (int i = 0;; i++) { r->work(i); InterlockedExchange(&g_in, 1); } }
+static volatile LONG g_quit;
+static DWORD WINAPI crowd_thread(void *p) { const struct rounds *r = p; for (int i = 1; !g_quit; i++) r->crowd(i); return 0; }
 static DWORD WINAPI rounds_probe(void *p) { const struct rounds *r = p; g_hr = r->work(-1); return 0; }
 static void t_rounds(const struct rounds *r)
 {
     int bad = 0, broken = 0; unsigned rnd = 1; LARGE_INTEGER f, a, b;
     QueryPerformanceFrequency(&f);
     for (int i = 0; i < r->n; i++) {
+        HANDLE c[3];
         r->open();
-        g_in = 0;
+        g_in = 0; g_quit = 0;
+        for (int k = 0; r->crowd && k < N(c); k++) CHECK(c[k] = CreateThread(NULL, 256 << 10, crowd_thread, (void *)r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL), "rounds: %s: thread", r->name);
         HANDLE t = CreateThread(NULL, 256 << 10, rounds_thread, (void *)r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (!t) { CHECK(0, "rounds: %s: no thread in round %d", r->name, i); return; }
         while (!g_in) Sleep(0);
         rnd = rnd * 1103515245u + 12345u;
         QueryPerformanceCounter(&a);
         do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < (rnd >> 16) % 700);
+        if (r->app == 2) CHECK(SuspendThread(t) == 0, "rounds: suspend");   /* from here on none of the program's code runs */
+        LONG n = g_prog;
         TerminateThread(t, 9);
         CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "rounds: %s: not ended", r->name);
-        LONG n = g_prog;
+        if (r->app != 2) n = g_prog;
         CloseHandle(t);
-        if (i % 16 == 0) { Sleep(1); CHECK(g_prog == n, "rounds: %s: the program's code runs on", r->name); }
+        if (!r->crowd && (i % 16 == 0 || r->app == 2)) { Sleep(1); CHECK(g_prog == n, "rounds: %s: the program's code runs on", r->name); }
+        g_quit = 1;
+        if (r->crowd && WaitForMultipleObjects(N(c), c, TRUE, 5000) != WAIT_OBJECT_0) { printf("FAIL: rounds: %s: another thread HANGS in round %d\n", r->name, i); TerminateProcess(GetCurrentProcess(), 3); }
+        for (int k = 0; r->crowd && k < N(c); k++) CloseHandle(c[k]);
         t = CreateThread(NULL, 0, rounds_probe, (void *)r, 0, NULL);
         if (!t) { CHECK(0, "rounds: %s: no thread in round %d", r->name, i); return; }
         if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) { printf("FAIL: rounds: %s: HANG in round %d\n", r->name, i); TerminateProcess(GetCurrentProcess(), 3); }
         CloseHandle(t);
-        if (r->app && g_hr == STG_E_REVERTED) broken++;
+        if (r->app == 1 && g_hr == STG_E_REVERTED) broken++;
         else if (g_hr) { bad++; if (bad == 1) printf("rounds: %s: %#lx in round %d\n", r->name, (unsigned long)g_hr, i); }
         r->close();
     }
@@ -610,6 +710,68 @@ static void t_inline(void)
     CloseHandle(t);
     CHECK(!g_hr && w > 10, "inline: GetMetrics of the next user: %#lx, width %f", (unsigned long)g_hr, w);
 }
+/* the runtime's test hook: a program's callback under a lock that is a no-suspend region. A thread that waits for the lock
+ * is stopped or ended there: its callback does not run */
+static LONGLONG (WINAPI *p_region)(int, DWORD);
+static void WINAPI region_first(void) { InterlockedExchange(&g_in, 1); while (g_block) Sleep(1); }
+static void WINAPI region_second(void) { InterlockedIncrement(&g_prog); }
+static DWORD WINAPI region_thread(void *f)
+{
+    uint64_t a = (uintptr_t)f;
+    p_region(48, (DWORD)a);
+    InterlockedIncrement(&g_ok);
+    p_region(49, (DWORD)(a >> 32));
+    return 0;
+}
+static DWORD WINAPI region_out(void *f)
+{
+    uint64_t a = (uintptr_t)f;
+    p_region(48, (DWORD)a);
+    InterlockedIncrement(&g_ok);
+    p_region(52, (DWORD)(a >> 32));
+    return 0;
+}
+static void t_region(void)
+{
+    p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    CHECK(p_region && p_region(0, 0) == 0, "region: needs TITANIA_TEST_HOOKS=1");
+    if (!p_region) return;
+    for (int r = 0; r < 8; r++) {
+        g_in = g_prog = g_ok = 0; g_block = 1;
+        HANDLE a = CreateThread(NULL, 0, region_thread, region_first, 0, NULL), t;
+        while (!g_in) Sleep(0);
+        t = CreateThread(NULL, 0, region_thread, region_second, 0, NULL);
+        while (g_ok < 2) Sleep(0);
+        Sleep(r < 4 ? 10 : 0);
+        if (r & 1) CHECK(SuspendThread(t) == 0, "region: suspend"); else CHECK(TerminateThread(t, 9), "region: end");
+        g_block = 0;
+        CHECK(WaitForSingleObject(a, 5000) == WAIT_OBJECT_0, "region: the owner");
+        Sleep(20);
+        CHECK(!g_prog, "region: a %s thread went on and called the program", r & 1 ? "suspended" : "ended");
+        if (r & 1) {
+            CHECK(ResumeThread(t) == 1, "region: resume");
+            CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && g_prog == 1, "region: resumed: %d calls", (int)g_prog);
+        }
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "region: the waiter");
+        CHECK(p_region(51, 0) == 0, "region: still locked");
+        CloseHandle(a); CloseHandle(t);
+    }
+    for (int r = 0; r < 4; r++) {   /* in a call that finishes, right before it calls the program */
+        g_prog = g_ok = 0;
+        p_region(53, 1000);
+        HANDLE t = CreateThread(NULL, 0, region_out, region_second, 0, NULL);
+        while (!g_ok) Sleep(0);
+        Sleep(10);
+        if (r & 1) CHECK(SuspendThread(t) == 0, "region: suspend");
+        CHECK(TerminateThread(t, 9), "region: end");
+        CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "region: not ended");
+        CloseHandle(t);
+        p_region(53, 0);
+        t = CreateThread(NULL, 0, region_out, region_second, 0, NULL);   /* gets the lock when the ended one is out of the call */
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && g_prog == 1, "region: ended right before the program's function, which ran: %d calls", (int)g_prog);
+        CloseHandle(t);
+    }
+}
 
 int main(int argc, char **argv)
 {
@@ -641,6 +803,7 @@ int main(int argc, char **argv)
     }
     if (!part || !strcmp(part, "deep")) t_deep();
     if (!part || !strcmp(part, "inline")) t_inline();
+    if (!part || !strcmp(part, "region")) t_region();
     g_gfx = NULL;
     if (part && strchr("wrdi", part[0]) && strcmp(part, "reenter")) goto done;
     for (int i = 0; i < N(users); i++) {

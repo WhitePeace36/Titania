@@ -24,6 +24,7 @@
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/unwind_lock.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -745,19 +746,23 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         }
     }
     IDWriteFontFileStream *s = NULL;
-    HRESULT hr = ldr->CreateStreamFromKey(key, key_size, &s);
+    HRESULT hr;   /* (the program's loader and stream, reached from a text layout under its lock too: a tt::CallOut for each call) */
+    { tt::CallOut app; hr = ldr->CreateStreamFromKey(key, key_size, &s); }
     if (FAILED(hr) || !s) {
-        if (s) s->Release();
+        if (s) { tt::CallOut app; s->Release(); }
         if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
         return nullptr;
     }
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
     std::shared_ptr<FaceData> d;
-    if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
+    { tt::CallOut app; if (s->GetFileSize(&size)) size = 0; }
+    if (size && size <= (UINT64)INT32_MAX) { tt::CallOut app; if (s->ReadFileFragment(&p, 0, size, &ctx)) p = NULL; }
+    if (p) {
         d = open_face_memory(p, (size_t)size, index, out_hr);
+        tt::CallOut app;
         s->ReleaseFileFragment(ctx);
     }
-    s->Release();
+    { tt::CallOut app; s->Release(); }
     if (d) {
         tt::ScopedLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();

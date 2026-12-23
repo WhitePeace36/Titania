@@ -5,6 +5,7 @@
 
 void tt_unwind_locks_end(void);   /* process_suspend.cpp: the thread ends in the middle of a call: its entries are dropped */
 extern __thread bool tt_unwind_ending;   /* ... meanwhile: a drop gives back locks only, it must not call the program (a last Release) */
+bool tt_stop_due(void);   /* process_suspend.cpp: before the wait for a lock, in a tt::NoStop and tt_ns_blocked: a stop is due first */
 WINAPI void tt_unwind_leave_ms(void) __attribute__((noinline, cold));   /* tt_nosuspend_leave_slow, sparing the caller's XMM registers */
 WINAPI void tt_unwind_wait_ms(void) __attribute__((noinline, cold));    /* tt::may_end: a thread that was ended does end here */
 
@@ -23,7 +24,7 @@ __attribute__((always_inline)) inline void may_end() { if (__builtin_expect(tt_s
 
 /* The entry of a call that finishes when its thread is ended by TerminateThread or ExitProcess (process_suspend.cpp,
  * term_deferred_entry), as if the lock were a no-suspend region, which it cannot be: the program's memory is used under
- * it, or the program called (tt::AppCall: an ended thread ends there). Only from mark() on, with the lock held and the
+ * it, or the program called (tt::CallOut: an ended thread ends there). Only from mark() on, with the lock held and the
  * object perhaps half changed: a thread that waits for the lock ends at once. drop gets NULL until held(). */
 struct CallEntry : tt_unwind_entry {
     __attribute__((always_inline)) explicit CallEntry(void (*drop)(void *)) : tt_unwind_entry(nullptr, drop) {}
@@ -38,11 +39,28 @@ struct CallEntry : tt_unwind_entry {
             if (!m || !pthread_mutex_trylock(m)) { held(obj); if (finish) mark(); return; }
         }
         may_end();
-        { NoStop s; if (tt_mutex_is_region(m)) pthread_mutex_lock(m); else tt_mutex_lock_blocked(m); held(obj); }   /* (ended while it waited: here, nothing is changed yet) */
+        /* (ended while it waited: here, nothing is changed yet. A region counts for itself: in a NoStop too, the waiter would
+         * count as one that holds a lock, and go on with it) */
+        if (tt_mutex_is_region(m)) { pthread_mutex_lock(m); held(obj); }
+        else { NoStop s; tt_mutex_lock_blocked(m); held(obj); }
         if (finish) mark();
     }
     /* the entry goes with the lock: the object may be gone right after */
     __attribute__((always_inline)) void unlock(pthread_mutex_t *m) { NoStop s; if (m) pthread_mutex_unlock(m); pop(); }
+};
+/* a call of the program in such a call: tt::AppCall, and from before its look for a stop on the thread ends where it is.
+ * (One that was stopped after that look, before the program's first instruction, was let on, into the program's function.) */
+class CallOut {
+    struct Out {
+        uintptr_t *f = nullptr;
+        __attribute__((always_inline)) Out()
+        {
+            unsigned n = tt_unwind_locks.n;
+            if (n && (tt_unwind_locks.e[n - 1].frame & 3) == 1) { f = &tt_unwind_locks.e[n - 1].frame; *f |= 2; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+        }
+        __attribute__((always_inline)) ~Out() { if (f) { __atomic_signal_fence(__ATOMIC_SEQ_CST); *f &= ~(uintptr_t)2; } }
+    } out;
+    AppCall app;
 };
 /* in a drop: the entry was marked */
 inline bool entry_marked() { return tt_unwind_locks.e[tt_unwind_locks.n].frame & 1; }
@@ -58,7 +76,7 @@ struct UnwindLock {
     UnwindLock &operator=(const UnwindLock &) = delete;
 };
 
-/* For calls that never run the program's code (cryptography), or only in a tt::AppCall. m: a recursive mutex, or NULL */
+/* For calls that never run the program's code (cryptography), or only in a tt::CallOut. m: a recursive mutex, or NULL */
 struct CallLock {
     pthread_mutex_t *m;
     CallEntry entry;

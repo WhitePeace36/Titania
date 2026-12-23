@@ -211,8 +211,8 @@ struct FileBacking final : cfb::Backing {
 struct LockBytesBacking final : cfb::Backing {
     ILockBytes *lb;
     bool own;   /* one of Titania's: the calls are none of the program */
-    /* a call of the program is a tt::AppCall: a thread that was ended does not make it */
-    template <class F> auto call(F f) { if (own) return f(); tt::AppCall app; return f(); }
+    /* a call of the program is a tt::CallOut: a thread that was ended does not make it */
+    template <class F> auto call(F f) { if (own) return f(); tt::CallOut app; return f(); }
     /* the program's end as Stat last said (refreshed whenever a read goes beyond it: it may grow); no ReadAt at or past
      * it, and none crossing it (bug: a FAT entry naming a sector past the end of the program's ILockBytes, or a short
      * last sector, read there; a program's ILockBytes over an array may assert on that, the Guild Wars 2 class) */

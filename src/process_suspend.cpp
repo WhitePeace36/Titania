@@ -1448,8 +1448,8 @@ enum : size_t { TERM_STK = 65536 };
  * A call that holds the lock of a tt::CallEntry (cryptography, storage, text layouts) goes on to its end instead, as a
  * no-suspend region does: stopped halfway it would leave a half changed object to its next user, or a lock inside
  * OpenSSL, which nobody could give back. The program's code must not run any more: such a thread ends where the call
- * would run it (tt::AppCall), and where it would wait for another lock. The innermost entry decides: a call that still
- * waits for its lock, and the calls that may run the program without an AppCall, end where they stopped. */
+ * would run it (tt::CallOut), and where it would wait for another lock. The innermost entry decides: a call that still
+ * waits for its lock, and the calls that may run the program without a CallOut, end where they stopped. */
 __thread bool tt_unwind_ending;
 void tt_unwind_locks_end(void)
 {
@@ -1471,7 +1471,7 @@ WINAPI void tt_unwind_list_full(void)
     if (!__atomic_exchange_n(&said, true, __ATOMIC_RELAXED))
         fprintf(stderr, "titania: more than %zu nested locks: one stays held if its call is left by an exception\n", sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e);
 }
-static bool in_call_lock(void) { return tt_unwind_locks.n && (tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & 1); }
+static bool in_call_lock(void) { return tt_unwind_locks.n && (tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & 3) == 1; }   /* (3: in a tt::CallOut) */
 static void __attribute__((noreturn)) term_deferred_entry(void)
 {
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
@@ -1565,7 +1565,7 @@ void tt_term_fault(void) { if (__atomic_load_n(&tt_current()->term_deferred, __A
 static bool in_finishing_call(void *ucv, const pe_walk *pw)
 {
     if (!in_call_lock()) return false;
-    uintptr_t sp = UC_SP(ucv), f = tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & ~(uintptr_t)1;
+    uintptr_t sp = UC_SP(ucv), f = tt_unwind_locks.e[tt_unwind_locks.n - 1].frame & ~(uintptr_t)3;
     if (f < sp) return false;
     if (pw) return f < (uintptr_t)pw->slot;
     if (!is_host_elf_pc(UC_PC(ucv)) || f - sp > 65536) return false;
@@ -1770,12 +1770,19 @@ void tt_app_call_pending(bool region)
 }
 WINAPI void tt_unwind_leave_ms(void) { tt_nosuspend_leave_slow(); }
 WINAPI void tt_unwind_wait_ms(void) { if (!tt_nosuspend) tt_app_call_pending(false); }
+/* Before the wait for a lock, counted as blocked: a stop came first. Not for a thread that was ended and finishes its call:
+ * the handler sets tt_suspend_pending again each time, and the lock is part of what it has to finish. */
+bool tt_stop_due(void)
+{
+    if (!tt_suspend_pending || tt_nosuspend != 1) return false;
+    return !(in_call_lock() && tt_thread_has_teb() && __atomic_load_n(&tt_current()->term_deferred, __ATOMIC_SEQ_CST));
+}
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
  * redirected to the region wrapper. */
 int tt_mutex_lock_blocked(pthread_mutex_t *m)
 {
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_nosuspend == 1) {   /* a stop that came before the count: here, not after the wait (its sender waited 250 ms) */
+    while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {   /* a stop that came before the count: here, not after the wait (its sender waited 250 ms) */
         tt_ns_blocked--;
         tt_nosuspend_leave(); tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -2312,11 +2319,11 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         return 0;
 #endif
     }
+    static __thread uint64_t cb_addr;
     if (op == 48 || op == 49 || op == 51) {
         /* Region-mutex UnwindLock test hook: 48 sets callback low32, 49 sets high32 and invokes under
          * tt::UnwindLock on a region mutex, 51 checks the mutex is unlocked and returns tt_nosuspend. */
         static pthread_mutex_t rgn_mu = PTHREAD_MUTEX_INITIALIZER;
-        static __thread uint64_t cb_addr;
         if (op == 48) { cb_addr = (uint64_t)arg; return 0; }
         if (op == 49) {
             cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
@@ -2327,6 +2334,18 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         if (pthread_mutex_trylock(&rgn_mu) != 0) return -999;
         pthread_mutex_unlock(&rgn_mu);
         return tt_nosuspend;
+    }
+    static DWORD out_ms;
+    if (op == 53) { out_ms = arg; return 0; }
+    if (op == 52) {   /* a call that finishes, about to call the program (op 48's address, arg: its high half): sleeps right before, for op 53's ms */
+        static pthread_mutex_t call_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+        cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
+        tt::CallLock l(&call_mu);
+        tt::CallOut app;
+        struct timespec ts = { (time_t)(out_ms / 1000), (long)(out_ms % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        ((void (WINAPI *)(void))(uintptr_t)cb_addr)();
+        return 0;
     }
     return -1;
 }
