@@ -59,6 +59,7 @@ src/crypt_cmsg*         ^fuzz-regress
 src/wic*.cpp            ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 src/wic*.h              ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 tests/wave_899.c        ^wave_899\b
+tests/own_prefix.h      ^regexe\b
 src/metafile.cpp        ^fuzz-regress
 src/registry.cpp        ^fuzz-regress
 src/redist.cpp          ^fuzz-regress

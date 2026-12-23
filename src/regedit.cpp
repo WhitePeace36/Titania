@@ -61,6 +61,8 @@ HANDLE open_parent(HANDLE root, const ws &rest, DWORD sam, ws &leaf)
     if (RegOpenKeyExW_()(root, W(rest.substr(0, bs)), 0, K_ALL | sam, &p)) return nullptr;
     return p;
 }
+/* a registry name ends at its first NUL: a line whose name has one means another key or value, or the root itself. It is ignored */
+bool has_nul(const ws &name) { return name.find(u'\0') != ws::npos; }
 bool is_root(HANDLE h) { return (uintptr_t)h >= 0x80000000 && (uintptr_t)h <= 0x80000006; }
 } // namespace
 LONG delete_tree(HANDLE p, const ws &name, DWORD sam)
@@ -156,7 +158,7 @@ bool reg_import(const ws &text, RegImport &opt)
             while (p < ln.size() && ln[p] != ' ' && ln[p] != '\t') p++;
             ws sub = ln.substr(hkcr_pfx.size(), p - hkcr_pfx.size());
             while (!sub.empty() && sub.back() == u'\\') sub.pop_back();
-            if (sub.empty()) continue;
+            if (sub.empty() || has_nul(sub)) continue;
             p = skip_ws(ln, p);
             ws val;
             if (p < ln.size() && ln[p] == '=') {
@@ -187,7 +189,7 @@ bool reg_import(const ws &text, RegImport &opt)
             bool del = line.size() > 1 && line[1] == '-';
             ws path = line.substr(del ? 2 : 1, e - (del ? 2 : 1)), full, rest;
             HANDLE root = parse_root(path, opt.short_roots, &full, &rest);
-            if (!root) continue;   /* malformed/unknown root key lines are ignored without failing import */
+            if (!root || has_nul(rest)) continue;   /* malformed/unknown root key lines are ignored without failing import */
             if (del) {
                 if (rest.empty()) continue;   /* a root key is never deleted */
                 ws leaf;
@@ -203,7 +205,7 @@ bool reg_import(const ws &text, RegImport &opt)
         ws name;
         size_t i = 0;
         if (line[0] == '@') i = 1;
-        else if (!quoted(line, i, name)) continue;
+        else if (!quoted(line, i, name) || has_nul(name)) continue;
         i = skip_ws(line, i);
         if (i >= line.size() || line[i] != '=') continue;
         i = skip_ws(line, i + 1);

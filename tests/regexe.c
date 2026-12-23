@@ -2,6 +2,7 @@
  * codes (the outputs as Windows' reg.exe prints them; Wine's programs/reg tests, which run on Windows, agree).
  * winetricks runs "reg add ... /f"; before, there was no reg.exe. */
 #include "cli_run.h"
+#include "own_prefix.h"
 #include <sddl.h>
 
 #define KEY "Software\\TitaniaRegTest"
@@ -57,13 +58,40 @@ static void hives(const char *file)
     }
     DeleteFileA(hive); LocalFree(sid);
 }
+/* a name with a NUL in a .reg file is not the name before the NUL, and not the root: nothing is deleted, nothing written */
+static void nul_names(const char *file)
+{
+    static const struct { const char *text; DWORD size; } in[] = {
+#define T(s) { s, sizeof s - 1 }
+        T("REGEDIT4\r\n\r\n[-HKEY_CURRENT_USER\\\0x]\r\n"), T("REGEDIT4\r\n\r\n[-HKEY_LOCAL_MACHINE\\\0x]\r\n"), T("REGEDIT4\r\n\r\n[-HKEY_LOCAL_MACHINE\\Software\\\0x]\r\n"),
+        T("REGEDIT4\r\n\r\n[-HKEY_LOCAL_MACHINE\\Software\\TitaniaNul\0junk]\r\n"), T("REGEDIT4\r\n\r\n[-HKEY_LOCAL_MACHINE\\Software\0junk\\TitaniaNul]\r\n"),
+        T("REGEDIT4\r\n\r\n[HKEY_LOCAL_MACHINE\\Software\\TitaniaNul\0junk]\r\n\"V\"=-\r\n@=\"bad\"\r\n"), T("REGEDIT4\r\n\r\n[HKEY_LOCAL_MACHINE\\Software\\TitaniaNul]\r\n\"V\0junk\"=-\r\n\"\0junk\"=\"bad\"\r\n"),
+        T("REGEDIT\r\nHKEY_CLASSES_ROOT\\TitaniaNul\0junk = bad\r\n") };
+#undef T
+    const HKEY roots[] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_CLASSES_ROOT }; const char *keys[] = { "Software\\TitaniaNul", "Software\\TitaniaNul", "TitaniaNul" }; char a[512], b[16]; DWORD n; HKEY k;
+    for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int by = 0; by < 4; by++) {
+        const char *const how[] = { REG "import \"%s\"", REG "import \"%s\" /reg:32", REG "import \"%s\" /reg:64", "C:\\windows\\regedit.exe /s \"%s\"" };
+        for (int i = 0; i < 6; i++) {
+            CHECK(!RegCreateKeyExA(roots[i / 2], keys[i / 2], 0, NULL, 0, KEY_ALL_ACCESS | (i % 2 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6));
+            RegDeleteValueA(k, NULL); RegCloseKey(k);
+        }
+        write_file(file, in[c].text, in[c].size); snprintf(a, sizeof a, how[by], file); CHECK(run(a) == 0);
+        for (int i = 0; i < 3; i++) for (int view = 0; view < 2; view++) {
+            const DWORD sam = KEY_READ | (view ? KEY_WOW64_64KEY : KEY_WOW64_32KEY); BOOL whole = !RegOpenKeyExA(roots[i], keys[i], 0, sam, &k);
+            whole = whole && (n = sizeof b, !RegQueryValueExA(k, "V", NULL, NULL, (BYTE *)b, &n)) && !strcmp(b, "whole") && RegQueryValueExA(k, NULL, NULL, NULL, NULL, &n) == ERROR_FILE_NOT_FOUND;
+            RegCloseKey(k); if (!whole) { printf("FAIL NUL %d, %s: root %d, view %d\n", c, how[by], i, view); fails++; }
+        }
+    }
+    for (int i = 0; i < 3; i++) for (int view = 0; view < 2; view++) if (!RegOpenKeyExA(roots[i], i < 2 ? "Software" : NULL, 0, KEY_ALL_ACCESS | (view ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), &k)) { RegDeleteTreeA(k, "TitaniaNul"); RegCloseKey(k); }
+}
 /* a key directly below a root, in one view: the other view's key of that name stays (its own prefix: HKLM\Software) */
 static int views(void)
 {
+    need_own_prefix();
     static const char *const root[] = { "HKEY_CLASSES_ROOT", "HKEY_CLASSES_ROOT", "HKEY_LOCAL_MACHINE" }, *const key[] = { "Media Type", "CLSID", "Software" };
     char a[512], file[MAX_PATH], text[512];
     GetTempPathA(sizeof file - 16, file); strcat(file, "regviews.reg");
-    hives(file);
+    nul_names(file); hives(file);
     for (int import = 0; import < 2; import++) for (int i = 0; i < 3; i++) for (int v = 0; v < 2; v++) {
         const int gone = v ? 64 : 32, kept = v ? 32 : 64;
         for (int w = 32; w <= 64; w += 32) {
