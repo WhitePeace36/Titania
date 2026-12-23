@@ -808,11 +808,31 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
+extern bool tt_same_entry(const char *a, const char *b);   /* share.cpp */
+/* ReplaceFile: the host path of the backup name, or why it can be none (run2 sweep113 link, run17 sweep215 devname, names).
+ * ud, us: the replaced file and the replacement; a rename onto one of them loses its contents. */
+static DWORD replace_backup(const char *backup, const char *ud, const char *us, char **ub)
+{
+    char dev[8];
+    int kind = tt_path_device(backup, dev);
+    if (kind == TT_PATH_DEVICE_NODIR) return ERROR_PATH_NOT_FOUND;
+    const char *c = strrchr(backup, ':');   /* a stream, not a drive */
+    if (kind || (c && c > backup + 1 && !strpbrk(c, "\\/")) || tt_ads_resolve_unix(backup, ub, nullptr, nullptr) || !*ub || tt_same_entry(*ub, us))
+        return 1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */;
+    return tt_same_entry(*ub, ud) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT : 0;
+}
+/* the volume of the folder that has p */
+static dev_t folder_dev(const char *p)
+{
+    std::string d(p, strrchr(p, '/') ? (size_t)(strrchr(p, '/') - p) + 1 : 0);
+    struct stat st;
+    return stat(d.empty() ? "." : d.c_str(), &st) ? 0 : st.st_dev;
+}
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
  * replacement exclusively, so any other open of the replacement (or the same file named twice)
- * fails with ERROR_SHARING_VIOLATION. */
+ * fails with ERROR_SHARING_VIOLATION. The backup name is looked at only then. */
 static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)flags; (void)x; (void)y;
@@ -820,24 +840,24 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
     if (DWORD e = tt_ads_resolve_unix(replaced, &ud, nullptr, nullptr)) { tt_set_last_error(e); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }
-    if (backup) {
-        if (DWORD e = tt_ads_resolve_unix(backup, &ub, nullptr, nullptr)) { free(ud); free(us); tt_set_last_error(e); return FALSE; }
-    }
     BOOL ok = FALSE;
+    DWORD e;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
     struct stat dst_st{};
-    char dev[8];
-    if (!ud || !us || lstat(ud, &dst_st) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (ud && lstat(ud, &dst_st) != 0) tt_set_last_error(tt_path_error(ud, errno));
+    else if (!ud || !us || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
-    /* the recorded errors of a backup (run2 sweep113); a device's name as one that cannot be made */
-    else if (ub && !strcmp(ud, ub)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else if (ub && (tt_path_device(backup, dev) || rename(ud, ub) != 0)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
+    else if (backup && (e = replace_backup(backup, ud, us, &ub)) != 0) tt_set_last_error(e);
+    /* from another volume the second step cannot succeed: before the first one takes the older backup (bug: 1177) */
+    else if (ub && folder_dev(us) != folder_dev(ud)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else if (ub && rename(ud, ub) != 0) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
     else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
+    if (ok) tt_set_last_error(backup ? 203 /* ERROR_ENVVAR_NOT_FOUND, as recorded */ : 0);
     free(ud); free(us); free(ub);
     return ok;
 }

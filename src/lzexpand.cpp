@@ -24,8 +24,8 @@
  *  - LZOpenFile opens with OpenFile, then the packed name (the last character of the extension replaced by
  *    '_', "._" appended to a name without one) and calls LZInit for OF_READ. The extension is what follows the
  *    last dot of the file name, as COMPRESS.EXE -r and EXPAND name files ("a.bcd.txt" -> "a.bcd.tx_"; bug: the
- *    first dot, Wine's rule). Only what is opened for reading may be the packed file: a program that makes, deletes or
- *    writes x.txt never gets x.tx_ in its place.
+ *    first dot, Wine's rule). It turns to the packed name only when the plain one is not found, then for every mode but
+ *    OF_CREATE; an x.txt that is in use is an error (run17 sweep215 lzopen; bug: x.tx_ on every error).
  *  - Names are UTF-16 inside: a file is searched, opened and deleted by its real name. Only szPathName is in the ANSI (OEM)
  *    code page, where the best fit of a name can be that of another file (1252: L with stroke becomes L); OF_REOPEN has no
  *    other name to go by.
@@ -217,6 +217,7 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
 {
     if (mode & OF_REOPEN) want = wide_name(std::string(ofs->szPathName, strnlen(ofs->szPathName, sizeof ofs->szPathName)).c_str());
     WORD date0 = ofs->Reserved1, time0 = ofs->Reserved2;
+    DWORD code = 0;   /* 183 when OF_CREATE emptied a file that was there */
     HANDLE h = INVALID_HANDLE_VALUE;
     char path[sizeof ofs->szPathName];
     if (want.empty()) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
@@ -232,9 +233,10 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
             strcpy(ofs->szPathName, path);
             return 0;
         }
+        strcpy(ofs->szPathName, path);
         h = create(W(fp), 0xC0000000, share_of(mode), 2 /* CREATE_ALWAYS */);
         if (h == INVALID_HANDLE_VALUE) goto fail;
-        strcpy(ofs->szPathName, path);
+        code = tt_get_last_error();
     } else {
         typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
         WCHAR found[1024];
@@ -250,10 +252,12 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
             typedef BOOL (WINAPI *df_t)(const WCHAR *);
             if (!api<df_t>("DeleteFileW")(found)) goto fail;
             ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
+            tt_set_last_error(0);
             return 1;
         }
         static const DWORD access[] = { 0x80000000 /* GENERIC_READ */, 0x40000000 /* GENERIC_WRITE */, 0xC0000000 };
-        h = create(found, access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
+        /* (OF_EXIST: also a file that is open without sharing) */
+        h = create(found, mode & OF_EXIST ? 0 : access[(mode & 3) < 3 ? (mode & 3) : 0], share_of(mode), 3 /* OPEN_EXISTING */);
         if (h == INVALID_HANDLE_VALUE) goto fail;
     }
     {
@@ -268,7 +272,8 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
     }
     ofs->cBytes = sizeof *ofs;
     ofs->fFixedDisk = 1;
-    ofs->nErrCode = 0;
+    ofs->nErrCode = (WORD)code;
+    tt_set_last_error(code);
     if (mode & OF_EXIST) { api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return 1; }
     return (int)(LONG_PTR)h;
 fail:
@@ -445,9 +450,9 @@ static int lz_open(const std::u16string &fn, OFSTRUCT_ *ofs, WORD mode)
 {
     BYTE cbytes = ofs->cBytes;
     int fd = open_file(fn, ofs, mode);
-    /* only a file to read can be the packed one: it is never made, deleted or written to in place of the one named */
-    if (fd == HFILE_ERROR_ && !(mode & (OF_CREATE | OF_DELETE | OF_WRITE | OF_READWRITE))) fd = open_file(packed_name(fn), ofs, mode);
+    if (fd == HFILE_ERROR_ && ofs->nErrCode == ERROR_FILE_NOT_FOUND_ && !(mode & OF_CREATE)) fd = open_file(packed_name(fn), ofs, mode);
     if (fd == HFILE_ERROR_) { ofs->cBytes = cbytes; return LZERROR_BADINHANDLE; }
+    if (mode & (OF_DELETE | OF_EXIST)) return 0;   /* (OpenFile: 1) */
     if ((mode & ~OF_SHARE_MASK) != OF_READ) return fd;
     int lz = tt_LZInit(fd);
     return lz < 0 ? fd : lz;

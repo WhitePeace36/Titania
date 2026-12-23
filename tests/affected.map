@@ -9308,6 +9308,7 @@ src/rpc_rt.cpp                 ^test_ansi_paths_1440\b
 src/rpcrt4_ext.cpp             ^test_ansi_paths_1440\b
 src/p4_tail_w4.cpp             ^test_ansi_paths_1440\b
 src/util/acp_cut.h             ^test_ansi_paths_1440\b
+src/share.cpp                  ^test_ansi_paths_1440\b
 src/util/dos_device.h          ^(test_ansi_paths_1440|ntdll|crtext)\b
 src/msvcrt_file.cpp            ^(test_ansi_paths_1440|ntdll|crtext)\b
 tests/test_ansi_paths_1440.c   ^test_ansi_paths_1440\b
