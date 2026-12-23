@@ -740,7 +740,7 @@ static void test_nt_access_siblings(void)
     make_empty_dacl_sd(&deny_sd);
 
     /* 12a. NtCreateEventPair makes nothing on Windows 11 26100 (own-tests, this line: 0xc0000002 on x64 and x86), so
-     *      NtOpenEventPair finds no object, whatever the access */
+     *      NtOpenEventPair finds no object, whatever the access (C0000034 is Titania's answer, not recorded) */
     {
         WCHAR name[128];
         wsprintfW(name, L"\\BaseNamedObjects\\w1340_ep_%lu", (unsigned long)pid);

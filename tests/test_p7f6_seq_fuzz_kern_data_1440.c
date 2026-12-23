@@ -742,7 +742,6 @@ static void run_pool_kern_seed(uint64_t seed, int fixed_steps)
     BYTE  *ww_mem   = NULL;
     const SIZE_T ww_pages = 4;
 
-    HANDLE           evpairs[2] = { NULL, NULL };
     RTL_ATOM_TABLE_C atom_tbl   = NULL;
     RTL_ATOM_C       atoms[3]   = { 0, 0, 0 };
 
@@ -1094,25 +1093,18 @@ static void run_pool_kern_seed(uint64_t seed, int fixed_steps)
         case 7: { /* ntdll: NtCreateEventPair / NtSetLowEventPair / NtSetHighEventPair / NtClose */
             if (g_api.NtCreateEventPair && g_api.NtSetLowEventPair &&
                 g_api.NtSetHighEventPair && g_api.NtClose) {
-                int idx = (int)rng_u32(&rng, 2u);
-                if (!evpairs[idx]) {
-                    NTSTATUS_C st = g_api.NtCreateEventPair(&evpairs[idx], 0x001F0000u /* EVENT_PAIR_ALL_ACCESS */, NULL);
-                    /* Win11 24H2 removed NtCreateEventPair (STATUS_NOT_IMPLEMENTED), Titania answers the same. */
-                    CHECK(st == (NTSTATUS_C)0xC0000002 && evpairs[idx] == NULL,
-                          "NtCreateEventPair failed 0x%08lx", (unsigned long)st);
-                    if (st == 0 && evpairs[idx]) {
-                        NTSTATUS_C s1 = g_api.NtSetLowEventPair(evpairs[idx]);
-                        NTSTATUS_C s2 = g_api.NtSetHighEventPair(evpairs[idx]);
-                        CHECK(s1 == 0 && s2 == 0, "NtSetLow/HighEventPair failed");
-                    }
-                    diff_emit("kern", seed, step, "nt_evpair_new", (uint32_t)st, 0, evpairs[idx] ? "live" : "null");
-                } else {
-                    NTSTATUS_C s1 = g_api.NtSetHighEventPair(evpairs[idx]);
-                    NTSTATUS_C s2 = g_api.NtClose(evpairs[idx]);
-                    CHECK(s1 == 0 && s2 == 0, "NtClose(evpair) failed");
-                    evpairs[idx] = NULL;
-                    diff_emit("kern", seed, step, "nt_evpair_close", (uint32_t)s2, 0, "closed");
-                }
+                HANDLE pair = NULL;
+                (void)rng_u32(&rng, 2u);   /* the draws after this one stay the same */
+                NTSTATUS_C st = g_api.NtCreateEventPair(&pair, 0x001F0000u /* EVENT_PAIR_ALL_ACCESS */, NULL);
+                /* Win11 24H2 removed NtCreateEventPair (STATUS_NOT_IMPLEMENTED), Titania answers the same. */
+                CHECK(st == (NTSTATUS_C)0xC0000002 && pair == NULL, "NtCreateEventPair failed 0x%08lx", (unsigned long)st);
+                diff_emit("kern", seed, step, "nt_evpair_new", (uint32_t)st, 0, pair ? "live" : "null");
+                /* C0000008 of the two event pair calls is Titania's answer, not recorded on Windows */
+                NTSTATUS_C s1 = g_api.NtSetLowEventPair(pair);
+                NTSTATUS_C s2 = g_api.NtSetHighEventPair(pair);
+                CHECK(s1 == (NTSTATUS_C)0xC0000008 && s2 == (NTSTATUS_C)0xC0000008, "NtSetLow/HighEventPair(NULL) 0x%08lx 0x%08lx", (unsigned long)s1, (unsigned long)s2);
+                s2 = g_api.NtClose(pair);
+                CHECK(s2 == (NTSTATUS_C)0xC0000008, "NtClose(NULL) 0x%08lx", (unsigned long)s2);
             } else {
                 diff_emit("kern", seed, step, "nt_evpair", 0, 0, "unavail");
             }
@@ -1334,9 +1326,6 @@ static void run_pool_kern_seed(uint64_t seed, int fixed_steps)
     }
     if (ww_mem) VirtualFree(ww_mem, 0, MEM_RELEASE);
 
-    for (int i = 0; i < 2; i++) {
-        if (evpairs[i] && g_api.NtClose) g_api.NtClose(evpairs[i]);
-    }
     if (atom_tbl && g_api.RtlDestroyAtomTable) g_api.RtlDestroyAtomTable(atom_tbl);
 
     rm_tree_w(seed_dir);

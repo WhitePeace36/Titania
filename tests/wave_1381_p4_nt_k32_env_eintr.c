@@ -690,7 +690,7 @@ static void test_item9_eventpair_debugobj(void)
     OA oa_if; init_oa(&oa_if, &us_ep, OBJ_OPENIF_, NULL, NULL);
     CHECK(pCreateEP(&h, DELETE, &oa_if) == (NTSTATUS)0xC0000002 && !h, "NtCreateEventPair(OBJ_OPENIF, DELETE)");
     CHECK(pCreateEP(&h, MAXIMUM_ALLOWED, &oa_if) == (NTSTATUS)0xC0000002 && !h, "NtCreateEventPair(OBJ_OPENIF, MAX)");
-    /* so there is nothing to open, with the privilege too */
+    /* so there is nothing to open, with the privilege too (C0000034 is Titania's answer, not recorded) */
     CHECK(pOpenEP(&h, SYNCHRONIZE, &oa_if) == (NTSTATUS)0xC0000034 && !h, "NtOpenEventPair");
     if (set_priv(L"SeSecurityPrivilege", TRUE)) {
         CHECK(pOpenEP(&h, ACCESS_SYSTEM_SECURITY | SYNCHRONIZE, &oa_if) == (NTSTATUS)0xC0000034 && !h, "NtOpenEventPair(ACCESS_SYSTEM_SECURITY)");

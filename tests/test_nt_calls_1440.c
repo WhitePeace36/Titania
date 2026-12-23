@@ -57,18 +57,19 @@ static void unlock(void)
 
 static const char *const kind[] = { "NtCreateEvent", "NtCreateMutant", "NtCreateSemaphore", "NtCreateTimer", "NtCreateKeyedEvent", "NtCreateSection", "NtCreateDirectoryObject", "NtCreateSymbolicLinkObject" };
 enum { EVENT, MUTANT, SEMA, TIMER, KEYED, SECTION, DIROBJ, LINK, KINDS };
-static LONG make(int k, HANDLE *h, Oa *oa)
+static LONG make_as(int k, HANDLE *h, Oa *oa, DWORD access)
 {
     LARGE_INTEGER z = { .QuadPart = 0x1000 };
     Str to = { 26, 26, (WCHAR *)L"\\q264_nowhere" };
     switch (k) {
-    case SECTION: return NT(kind[k], HANDLE *, DWORD, Oa *, LARGE_INTEGER *, ULONG, ULONG, HANDLE)(h, GENERIC_ALL, oa, &z, PAGE_READONLY, SEC_COMMIT, NULL);
-    case EVENT: case SEMA: return NT(kind[k], HANDLE *, DWORD, Oa *, LONG, LONG)(h, GENERIC_ALL, oa, 0, 1);
-    case LINK: return NT(kind[k], HANDLE *, DWORD, Oa *, Str *)(h, GENERIC_ALL, oa, &to);
-    case DIROBJ: return NT(kind[k], HANDLE *, DWORD, Oa *)(h, GENERIC_ALL, oa);
-    default: return NT(kind[k], HANDLE *, DWORD, Oa *, ULONG)(h, GENERIC_ALL, oa, 0);
+    case SECTION: return NT(kind[k], HANDLE *, DWORD, Oa *, LARGE_INTEGER *, ULONG, ULONG, HANDLE)(h, access, oa, &z, PAGE_READONLY, SEC_COMMIT, NULL);
+    case EVENT: case SEMA: return NT(kind[k], HANDLE *, DWORD, Oa *, LONG, LONG)(h, access, oa, 0, 1);
+    case LINK: return NT(kind[k], HANDLE *, DWORD, Oa *, Str *)(h, access, oa, &to);
+    case DIROBJ: return NT(kind[k], HANDLE *, DWORD, Oa *)(h, access, oa);
+    default: return NT(kind[k], HANDLE *, DWORD, Oa *, ULONG)(h, access, oa, 0);
     }
 }
+static LONG make(int k, HANDLE *h, Oa *oa) { return make_as(k, h, oa, GENERIC_ALL); }
 static Oa *named(Oa *oa, Str *s, const WCHAR *n)
 {
     s->b = (WCHAR *)n; s->n = s->m = (USHORT)(lstrlenW(n) * 2);
@@ -103,6 +104,21 @@ static void names(void)
         CHECK(st == (k == DIROBJ ? (LONG)0xC0000035 : (LONG)0xC0000024) && OUT_OK(k, h), "%s over a directory: %08lX %p", kind[k], st, h);
         h = DEAD; st = make(k, &h, named(&oa, &s, base));
         CHECK(st == (k == DIROBJ ? (LONG)0xC0000035 : (LONG)0xC0000024) && OUT_OK(k, h), "%s over BaseNamedObjects: %08lX %p", kind[k], st, h);
+    }
+    /* the directory is asked last: what is wrong with the call itself comes first, as before (for a descriptor recorded over a
+     * name that is there: q1440.exists.NtCreateEvent.OPENIF.descriptor_*, exists.NtCreateSection.OPENIF.descriptor_*) */
+    for (k = EVENT; k <= SECTION; k += SECTION - EVENT) {
+        SECURITY_DESCRIPTOR bad;
+        InitializeSecurityDescriptor(&bad, 1); bad.Revision = 2;
+        wsprintfW(in, L"%s\\x", dir);
+        h = NULL; named(&oa, &s, in)->sd = (void *)0x1234;
+        CHECK((st = make(k, &h, &oa)) == (LONG)0xC0000005 && !h, "%s, descriptor unreadable: %08lX", kind[k], st);
+        named(&oa, &s, in)->sd = &bad;
+        CHECK((st = make(k, &h, &oa)) == (LONG)0xC0000058 && !h, "%s, descriptor of revision 2: %08lX", kind[k], st);
+        named(&oa, &s, in)->at |= 0x10 /* OBJ_PERMANENT */;
+        /* (NtCreateSection does not ask for the privilege in any directory; Windows is not recorded there) */
+        if (k == EVENT) CHECK((st = make(k, &h, &oa)) == (LONG)0xC0000061 && !h, "%s, OBJ_PERMANENT: %08lX", kind[k], st);
+        CHECK((st = make_as(k, &h, named(&oa, &s, in), 0x01000000 /* ACCESS_SYSTEM_SECURITY */)) == (LONG)0xC0000061 && !h, "%s, ACCESS_SYSTEM_SECURITY: %08lX", kind[k], st);
     }
     /* what is there already is found without the directory's consent (it got there through the handle), as before */
     for (k = 0; k < KINDS; k++) {

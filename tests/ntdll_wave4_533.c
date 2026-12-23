@@ -733,7 +733,9 @@ static void test_alpc_lpc(void)
 
 /* ---- 2. EventPair (8 syscalls) ----
  * Windows 11 26100 makes no event pair: C0000002 for every descriptor, name and access (sweep190 q1440.ntmore.NtCreateEventPair.*,
- * x64 and x86; own-tests wave_1340:736, wave_1381:680 and 690). So every check that had a pair now has the answer without one. */
+ * x64 and x86; own-tests wave_1340:736, wave_1381:680 and 690). So every check that had a pair now has the answer without one.
+ * The answers of the other seven calls (C0000008, C0000024, C0000034) are those Titania always gave;
+ * Windows is not recorded there. */
 typedef struct { HANDLE ep; int rounds; int ok; } EP_CTX_;
 static DWORD WINAPI ep_worker(void *arg)
 {

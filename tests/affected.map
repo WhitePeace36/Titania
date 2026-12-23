@@ -10039,6 +10039,7 @@ src/loader_api.cpp                           ^test_ww_answers_1440 log\b
 src/ntdll_thread.cpp                         ^test_ww_answers_1440 log\b
 src/file.cpp                                 ^test_ww_answers_1440 log\b
 src/ntdll_vm.cpp                             ^test_nt_calls_1440\b
+tests/step_count.py                          ^test_nt_calls_1440\b
 src/ntdll_obj.cpp                            ^test_nt_calls_1440\b
 src/ntdll_eventpair.cpp                      ^test_nt_calls_1440\b
 src/thread_profiling.cpp                     ^test_nt_calls_1440\b

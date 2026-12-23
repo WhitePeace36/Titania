@@ -800,7 +800,6 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == 0x4E544442) return u"DebugObject";
         if (custom_kind == TT_WCP_KIND) return u"WaitCompletionPacket";
         if (custom_kind == 0x4C504343 || custom_kind == 0x4C50434D || custom_kind == 0x4C504357) return u"ALPC Port";
-        if (custom_kind == 0x45565052) return u"EventPair";
         if (custom_kind == 0x50524F46) return u"Profile";
         if (custom_kind == 0x53455353) return u"Session";
         if (custom_kind == 0x50414354) return u"ActivityReference";
@@ -943,17 +942,21 @@ static bool dir_refuses_all(int id)
     }
     return false;
 }
-/* object_name() for a call that makes the object if there is none of that name */
-static NTSTATUS new_object_name(const OA *oa, std::u16string &out, OA *oa_out)
+/* object_name() for a call that makes the object if there is none of that name. A descriptor, OBJ_PERMANENT and
+ * ACCESS_SYSTEM_SECURITY have errors of their own, which come first: such a call is not refused here (with a descriptor or a
+ * privilege that is good Windows is not recorded) */
+static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out)
 {
+    if (!oa) return ST_SUCCESS;
     int parent = -1;
     if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent)) return st;
+    if (oa_out->SecurityDescriptor || (oa_out->Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
     return dir_refuses_all(parent) && !oa_out->RootDirectory && !named_exists(out) ? ST_ACCESS_DENIED : ST_SUCCESS;
 }
-NTSTATUS tt_nt_new_object_name(const void *oa, std::u16string &out)
+NTSTATUS tt_nt_new_object_name(const void *oa, ACCESS_MASK access, std::u16string &out)
 {
     OA oa_copy;
-    return new_object_name((const OA *)oa, out, &oa_copy);
+    return new_object_name((const OA *)oa, access, out, &oa_copy);
 }
 static int dir_of(const tt_object *o) { return ((const dir_obj *)o->u.custom.data)->id; }
 static void dir_destroy(void *p)
@@ -2095,7 +2098,7 @@ TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA 
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, n, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2165,7 +2168,7 @@ TRACED_WORK NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, n, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2262,7 +2265,7 @@ TRACED_WORK NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, n, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2333,7 +2336,7 @@ TRACED_WORK NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA 
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, n, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2811,7 +2814,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (flags) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = new_object_name(oa, n, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */

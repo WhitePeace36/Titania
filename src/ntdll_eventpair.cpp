@@ -6,9 +6,10 @@
  *   NtSetHighWaitLowEventPair, NtSetLowWaitHighEventPair
  *   (+ paired Zw* exports).
  *
- * Windows 11 26100 makes no event pairs any more: NtCreateEventPair answers STATUS_NOT_IMPLEMENTED whatever the descriptor, the
- * name and the access (sweep190 ntmore.NtCreateEventPair.*, own-tests wave_1340 and wave_1381). So no name leads to one and no
- * handle is one; what the other seven calls answer on Windows is not recorded.
+ * Windows 11 26100 makes no event pairs any more: NtCreateEventPair answers STATUS_NOT_IMPLEMENTED with every descriptor and
+ * access recorded, with and without a name (sweep190 ntmore.NtCreateEventPair.*, own-tests wave_1340 and wave_1381). Not recorded,
+ * and the answers Titania always gave: a bad name (C000000D, C0000024, C000003A, C000003B), and the other seven calls (C0000008,
+ * C0000024, C0000034): no name leads to a pair and no handle is one.
  */
 #include "titania.h"
 #include <string>
