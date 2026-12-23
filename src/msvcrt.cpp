@@ -17,6 +17,7 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include "util/endian.h"
+#include "util/leaf.h"
 #include "util/page_scan.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -1341,17 +1342,22 @@ static CDECL double tt_ldexp(double x, int e) { return isnan(x) ? crt_math_error
 static CDECL double ucrt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
 /* msvcrt.dll's frexp: -0 gives +0, an infinity the x86 default NaN (Win11 26100: frexp(-Inf) 0xFFF8..., exponent -1) */
 static CDECL double tt_frexp(double x, int *e) { return ucrt_frexp(x == 0.0 ? 0.0 : isinf(x) ? -(double)NAN : x, e); }
-static CDECL double ucrt_modf(double x, double *i) { return modf(x, i); }
+SLOW static CDECL double slow_modf(double x, double *i) { return modf(x, i); }
+SLOW static CDECL float slow_modf(float x, float *i) { return modff(x, i); }
+template <bool keep_sign, class T> static inline __attribute__((always_inline)) T crt_modf(T x, T *i)
+{
+    bits_of<T> size = to_bits(x) << 1;
+    if (size < bits_of<T>(to_bits(T(1)) << 1)) { *i = __builtin_copysign(T(0), x); return x; }
+    if (__builtin_expect(!crt_sse41 || size >= bits_of<T>(to_bits(T(__builtin_inf())) << 1), 0)) return slow_modf(x, i);
+    T ip = sse_round<11>(x);
+    *i = ip;
+    return keep_sign ? T(__builtin_copysign(x - ip, x)) : x - ip;
+}
+static CDECL TT_NOSP double ucrt_modf(double x, double *i) { TT_LEAF(); return crt_modf<true>(x, i); }
 /* x64 msvcrt.dll subtracts the integral part: a negative integral x has a +0 fraction (Win11 26100: modf(-1) +0; x86
  * and the UCRT keep the sign) */
-static CDECL double tt_modf(double x, double *i)
-{
-#ifdef __x86_64__
-    if (isfinite(x) && fabs(x) >= 1.0) { double ip = trunc(x); *i = ip; return x - ip; }
-#endif
-    return ucrt_modf(x, i);
-}
-static CDECL float tt_modff(float x, float *i) { return modff(x, i); }
+static CDECL TT_NOSP double tt_modf(double x, double *i) { TT_LEAF(); return crt_modf<!TT_64>(x, i); }
+static CDECL TT_NOSP float tt_modff(float x, float *i) { TT_LEAF(); return crt_modf<true>(x, i); }
 static CDECL float tt_ldexpf(float x, int e)
 {
     int saved = errno;
@@ -1405,14 +1411,14 @@ static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 21474836
 static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
 static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
 template <class T> static T crt_rint(T x) { return crt_sse41 ? sse_round<4>(x) : (T)rint(x); }
-static CDECL LONG tt_lrint(double x) { return crt_long_or_0(crt_rint(x)); }
+static CDECL LONG tt_lrint(double x) { TT_LEAF(); return crt_long_or_0(crt_rint(x)); }
 static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
-static CDECL long long tt_llrint(double x) { return crt_llong_or_0(crt_rint(x)); }
+static CDECL long long tt_llrint(double x) { TT_LEAF(); return crt_llong_or_0(crt_rint(x)); }
 static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
-static CDECL LONG tt_lrintf(float x) { return crt_long_or_0(crt_rint(x)); }
+static CDECL LONG tt_lrintf(float x) { TT_LEAF(); return crt_long_or_0(crt_rint(x)); }
 static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
-static CDECL long long tt_llrintf(float x) { return crt_llong_or_0(crt_rint(x)); }
-static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
+static CDECL long long tt_llrintf(float x) { TT_LEAF(); return crt_llong_or_0(crt_rint(x)); }
+static CDECL double tt__copysign(double x, double y) { TT_LEAF(); return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
 static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
 static CDECL float tt__hypotf(float x, float y) { X87LibmPrecision p; return p.out(hypotf(p.in(x), p.in(y))); }

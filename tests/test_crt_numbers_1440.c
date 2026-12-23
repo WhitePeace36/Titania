@@ -738,6 +738,33 @@ static void check_read_modes(void)
               "%s, rounding mode %d: _gcvt(%g, %d) is %s, _ecvt %s (%d,%d), _fcvt %s (%d,%d)", dll_name[d], m, tie[i].v, tie[i].digits, a, b, point[0], minus[0], c, point[1], minus[1]);
     }
 }
+/* modf and modff against the plain calculation; x64 msvcrt.dll's modf(-1) has no sign (Win11 26100), and ntdll's _wcsicmp */
+static void check_modf(void)
+{
+    static const double x[] = { 0.0, 0.25, 0.999, 1.0, 1.5, 7.0, 7.75, 8388607.5, 8388609.0, 4503599627370495.5, 1e30, 1e-40, 1e-320 };
+    for (int d = 0; d < 2; d++) for (int i = 0; i < 13; i++) for (int neg = 0; neg < 2; neg++) {
+        double (__cdecl *f)(double, double *) = SYM(d, "modf"); float (__cdecl *ff)(float, float *) = SYM(0, "modff");
+        double v = neg ? -x[i] : x[i], whole = -5, part = f(v, &whole), w = plain_trunc(v);
+        int bare = d && sizeof(void *) == 8 && x[i] >= 1;
+        CHECK(bits(whole) == bits(copysign(w, v)) && bits(part) == bits(bare ? v - w : copysign(v - w, v)), "%s!modf(%g): %g and %g", dll_name[d], v, whole, part);
+        float vf = (float)v, wholef = -5, partf = ff(vf, &wholef), wf = (float)plain_trunc(vf);
+        CHECK(bitsf(wholef) == bitsf(copysignf(wf, vf)) && bitsf(partf) == bitsf(copysignf(vf - wf, vf)), "ucrtbase!modff(%g): %g and %g", vf, wholef, partf);
+        if (i) continue;
+        v = neg ? -INFINITY : INFINITY; part = f(v, &whole); partf = ff((float)v, &wholef);
+        CHECK(whole == v && part == 0 && !signbit(part) == !neg && wholef == (float)v && partf == 0 && !signbit(partf) == !neg, "%s!modf(%g): %g and %g, modff %g and %g", dll_name[d], v, whole, part, wholef, partf);
+        part = f(NAN, &whole); partf = ff(NAN, &wholef);
+        CHECK(part != part && whole != whole && partf != partf && wholef != wholef, "%s!modf(NaN): %g and %g", dll_name[d], whole, part);
+    }
+    int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "_wcsicmp"), (__cdecl *nicmp)(const WCHAR *, const WCHAR *, size_t) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "_wcsnicmp");
+    BYTE *A = guarded(), *B = guarded();
+    for (int n = 0; n <= 40; n++) for (int p = 0; p <= n; p++) for (int by = 0; by < 2; by++) {
+        WCHAR *a = (WCHAR *)(A + AREA - by * 7) - n - 1, *b = (WCHAR *)(B + AREA) - n - 1;
+        for (int i = 0; i < n; i++) { WCHAR c = L"aZ[`\xe4"[i % 5], c2 = i % 5 < 2 ? c ^ 0x20 : c; if (i == p) c2 ^= p % 2 ? 0x101 : 0x20; memcpy(a + i, &c, 2); memcpy(b + i, &c2, 2); }
+        memset(a + n, 0, 2); memset(b + n, 0, 2);
+        int want = plain_cmp(a, b, (size_t)n + 1, 1, 1, 1);
+        CHECK(icmp(a, b) == want && icmp(b, a) == -want && nicmp(a, b, (size_t)-1) == want && nicmp(a, b, (size_t)n) == want && nicmp(a, b, (size_t)p) == plain_cmp(a, b, (size_t)p, 1, 1, 1), "ntdll!_wcsicmp of %d, %d: %d, expected %d", n, p, icmp(a, b), want);
+    }
+}
 static void test_control(void)
 {
     static const char *const names[] = { "floor", "ceil", "trunc", "round", "nearbyint" };
@@ -797,6 +824,7 @@ static void test_control(void)
         }
     }
     check_read_modes();
+    check_modf();
     /* denormals, all but "inexact" unmasked: none of these is an underflow */
     printf("denormals with unmasked exceptions\n"); fflush(stdout);
     for (int d = 0; d < 2; d++) for (int neg = 0; neg < 2; neg++) {
