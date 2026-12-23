@@ -653,6 +653,27 @@ static __attribute__((noinline)) void test_backslash(void)
     DeleteFileW(n[0]); DeleteFileW(n[1]); RemoveDirectoryW(n[2]); RemoveDirectoryW(n[3]); DeleteFileW(n[4]); RemoveDirectoryW(L"bs_dir");
 }
 
+/* LoadLibrary finds a DLL that is loaded before it reads the overrides in the program's environment (scanned on every
+ * call: 4 KB of environment made each LoadLibrary half as slow again). An override still rules the next real load */
+static __attribute__((noinline)) void test_loaded_first(void)
+{
+    static const char *const vars[] = { "WINEDLLOVERRIDES", "TITANIA_DLLOVERRIDES" };
+    for (int i = 0; i < 2; i++) {
+        HMODULE h = LoadLibraryA("msimg32.dll");
+        CHECK(h != NULL, "msimg32 loads: %lu", GetLastError());
+        SetEnvironmentVariableA(vars[i], "msimg32=d");
+        HMODULE again = LoadLibraryA("msimg32.dll");
+        CHECK(again == h, "%s: the loaded DLL %p, got %p %lu", vars[i], h, again, GetLastError());
+        if (again) FreeLibrary(again);
+        FreeLibrary(h);
+        CHECK(!GetModuleHandleA("msimg32.dll"), "msimg32 is gone");
+        SetLastError(0);
+        again = LoadLibraryA("msimg32.dll");
+        CHECK(!again && GetLastError() == ERROR_MOD_NOT_FOUND, "%s: the override: %p %lu", vars[i], again, GetLastError());
+        SetEnvironmentVariableA(vars[i], NULL);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "mode")) ExitProcess(mode_of((HANDLE)(UINT_PTR)strtoull(argv[2], NULL, 10)));
@@ -671,6 +692,7 @@ int main(int argc, char **argv)
     PART("earlystop", test_early_stop());
     PART("flags", test_open_flags(argv[0]));
     PART("backslash", test_backslash());
+    PART("loadedfirst", test_loaded_first());
     if (g_fail) { printf("TEST_KERNEL_LOADER_1440 FAIL (%d)\n", g_fail); return 1; }
     printf("TEST_KERNEL_LOADER_1440 OK\n");
     return 0;
