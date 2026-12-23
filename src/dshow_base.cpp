@@ -140,7 +140,21 @@ static tt::IUnknown *slot_addref(const void *key)
 
 /* ================================================================== helpers */
 
-Win32 w32;
+/* Each function loads the table at its first call, so nobody has to load it before (bug: a sample's Update in a program that had
+ * made no filter failed with E_FAIL). */
+template <auto M> struct FirstCall;
+template <class R, class... A, R (WINAPI *Win32::*M)(A...)> struct FirstCall<M> { static R WINAPI call(A... a) { w32_load(); return (w32.*M)(a...); } };
+#define F(fn) .fn = FirstCall<&Win32::fn>::call
+Win32 w32 = {
+    F(CreateEventW), F(SetEvent), F(ResetEvent), F(ReleaseSemaphore), F(CloseHandle), F(WaitForSingleObject), F(CreateThread),
+    F(GetLastError), F(CreateFileW), F(ReadFile), F(SetFilePointerEx), F(GetFileSizeEx), F(GetCurrentThreadId), F(GetThreadId),
+    F(RegisterClassW), F(CreateWindowExW), F(DestroyWindow), F(DefWindowProcW), F(GetMessageW), F(TranslateMessage), F(DispatchMessageW),
+    F(PostMessageW), F(PostThreadMessageW), F(SendMessageW), F(IsWindow), F(IsWindowVisible), F(ShowWindow), F(SetParent), F(GetParent),
+    F(SetWindowLongPtrW), F(GetWindowLongPtrW), F(SetWindowPos), F(GetWindowRect), F(GetClientRect), F(MapWindowPoints),
+    F(SetWindowTextW), F(GetWindowTextW), F(InvalidateRect), F(BeginPaint), F(EndPaint), F(GetDC), F(ReleaseDC), F(GetSystemMetrics),
+    F(SetForegroundWindow), F(SetFocus), F(ShowCursor),
+    F(StretchDIBits), F(SetStretchBltMode), F(PatBlt), F(CreateSolidBrush), F(SelectObject), F(DeleteObject), F(timeGetTime) };
+#undef F
 static pthread_once_t w32_once = PTHREAD_ONCE_INIT;
 static void w32_init()
 {
@@ -151,15 +165,17 @@ static void w32_init()
     K(GetLastError); K(CreateFileW); K(ReadFile); K(SetFilePointerEx); K(GetFileSizeEx); K(GetCurrentThreadId); K(GetThreadId);
     U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow); U(DefWindowProcW); U(GetMessageW); U(TranslateMessage); U(DispatchMessageW);
     U(PostMessageW); U(PostThreadMessageW); U(SendMessageW); U(IsWindow); U(IsWindowVisible); U(ShowWindow); U(SetParent); U(GetParent);
-    U(SetWindowLongPtrW); U(GetWindowLongPtrW); U(SetWindowPos); U(GetWindowRect); U(GetClientRect); U(MapWindowPoints);
+    U(SetWindowPos); U(GetWindowRect); U(GetClientRect); U(MapWindowPoints);
     U(SetWindowTextW); U(GetWindowTextW); U(InvalidateRect); U(BeginPaint); U(EndPaint); U(GetDC); U(ReleaseDC); U(GetSystemMetrics);
     U(SetForegroundWindow); U(SetFocus); U(ShowCursor);
     G(StretchDIBits); G(SetStretchBltMode); G(PatBlt); G(CreateSolidBrush); G(SelectObject); G(DeleteObject);
     w32.timeGetTime = (decltype(w32.timeGetTime))tt_builtin_lookup("winmm", "timeGetTime");
-#ifndef __x86_64__
-    /* 32-bit user32 exports SetWindowLongW/GetWindowLongW only */
-    if (!w32.SetWindowLongPtrW) w32.SetWindowLongPtrW = (decltype(w32.SetWindowLongPtrW))tt_builtin_lookup("user32", "SetWindowLongW");
-    if (!w32.GetWindowLongPtrW) w32.GetWindowLongPtrW = (decltype(w32.GetWindowLongPtrW))tt_builtin_lookup("user32", "GetWindowLongW");
+#ifdef __x86_64__
+    U(SetWindowLongPtrW); U(GetWindowLongPtrW);
+#else
+    /* 32-bit user32 exports SetWindowLongW/GetWindowLongW only (never a nullptr here in between: another thread may call already) */
+    w32.SetWindowLongPtrW = (decltype(w32.SetWindowLongPtrW))tt_builtin_lookup("user32", "SetWindowLongW");
+    w32.GetWindowLongPtrW = (decltype(w32.GetWindowLongPtrW))tt_builtin_lookup("user32", "GetWindowLongW");
 #endif
 #undef K
 #undef U

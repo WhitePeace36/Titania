@@ -10008,3 +10008,8 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+
+# Wave 1440 (TIME-19, LOCK-21, RT2-2, ACM-1, ACM-3, ME-7): the DirectShow clock, own ACM drivers, MP3 through the ACM
+src/dshow_base.cpp             ^(test_media_clock_1440|test_cancel_stop_1440 hooks)\b
+src/msacm.cpp                  ^test_media_clock_1440\b
+tests/test_media_clock_1440.c  ^test_media_clock_1440\b
