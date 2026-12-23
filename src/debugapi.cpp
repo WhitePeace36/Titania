@@ -1029,6 +1029,9 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
             DWORD sf = f & ~(DWORD)0x40;
             tt_context_copy(d, c, sf);
             d->ContextFlags = all | sf;
+            /* the thread's own at once: most events (the first breakpoint, a DLL, a string) drop their copy (bug: a debugger's hardware
+             * breakpoints were gone with it) */
+            if (sf & 0x10u) tt_dr_set(t, c);
             if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
     }
