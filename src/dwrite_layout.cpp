@@ -1927,7 +1927,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (run.inline_obj) { if (spans[run.props].p.inl) add_object(spans[run.props].p.inl.get(), s.x, base); continue; }
                 /* the ink of the text (q1440.callback.inline.GetOverhangMetrics) */
                 UINT32 g0 = L->cl[s.c0].g0, g1 = L->cl[s.c1 - 1].g1;
-                if (g1 <= g0) continue;
+                if (g1 <= g0 || (run.sa.shapes & 1)) continue;   /* no visual: Draw gives none either (inferred for Windows) */
                 DWRITE_FONT_METRICS_ fm; HRESULT ghr;
                 gm.assign(g1 - g0, {});
                 enter();

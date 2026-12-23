@@ -636,6 +636,21 @@ static void case_draw(void)
     CHECK(!g_refs && !g_last && !g_nested, "%ld references, nested %#lx", g_refs, g_nested);
     g_last = 0;
 }
+/* ---- GetOverhangMetrics: what has no visual (a line break, a tab at the end, a direction mark) is no ink, as Draw gives no glyphs
+ * for it (inferred, not recorded: before, the box of the missing glyph counted) */
+static DWRITE_OVERHANG_METRICS over(const WCHAR *text)
+{
+    DWRITE_OVERHANG_METRICS o = { 0 }; IDWriteTextLayout *l = layout(text, 500);
+    CHECK(!IDWriteTextLayout_GetOverhangMetrics(l, &o), "overhang");
+    IDWriteTextLayout_Release(l);
+    return o;
+}
+static void case_ink(void)
+{
+    static const WCHAR *const text[] = { L"Hello\nHi", L"Hello\t", L"Hello\x200E" };
+    DWRITE_OVERHANG_METRICS want = over(L"Hello"), got, again, fresh;
+    for (int i = 0; i < 3; i++) { got = over(text[i]); CHECK(got.right == want.right && got.left == want.left, "%d: %g %g, not %g %g", i, got.left, got.right, want.left, want.right); }
+}
 /* ---- and it leaves the call for good */
 static DWORD WINAPI leave_thread(void *arg)
 {
@@ -1111,7 +1126,7 @@ static void case_key(void)
 }
 
 static const struct { const char *name; void (*run)(void); } g_cases[] = {
-    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "asks", case_asks }, { "last", case_last }, { "find", case_find }, { "names", case_names }, { "draw", case_draw }, { "empty", case_empty },
+    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "asks", case_asks }, { "last", case_last }, { "find", case_find }, { "names", case_names }, { "draw", case_draw }, { "ink", case_ink }, { "empty", case_empty },
     { "fallback", case_fallback }, { "format", case_format }, { "length", case_length }, { "locale", case_locale }, { "justified", case_justified }, { "spacing", case_spacing },
     { "woff", case_woff }, { "indices", case_indices }, { "match", case_match }, { "builder", case_builder }, { "file", case_file }, { "path", case_path }, { "key", case_key },
     { "leave", case_leave },   /* the last: a call left half way leaves font faces behind, "file" wants none */
