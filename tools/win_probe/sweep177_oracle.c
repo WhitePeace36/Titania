@@ -1,6 +1,6 @@
 /*
  * sweep177_oracle.c - suite "q1440dirs" (questions 168 and 180).
- *   ldap    every case is a connection of its own to a server of its own, all at the same time. The server speaks TLS (StartTLS and
+ *   ldap    every case is a process of its own with a server of its own, all at the same time. The server speaks TLS (StartTLS and
  *           LDAPS) and notes for every request whether it came in clear; a row lists the client's calls in order and what the server saw
  *   ws      web services: a second call after a refused one, two receives, a second send during a TLS connect, two WsCall on one proxy
  * Web services helpers from sweep150_oracle.c. Frame and output: see q1440.h.
@@ -187,17 +187,33 @@ static DWORD WINAPI y_run(void *p)
 #endif
     InterlockedExchange(&c->done, 1); return 0;
 }
+/* wldap32 lets a StartTLS that gets no answer hold up every other call of the process, so each case has a process of its own: "ldapcase N" */
+static int one_case(int i)
+{
+    struct sockaddr_in a; int al = sizeof a, rb = 8192, cert; DWORD t0, n; char out[1800]; Case_ *c = &cases[i]; Srv *v = &c->v;
+    start(); cert = y_cert(); memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    v->l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(v->l, SOL_SOCKET, SO_RCVBUF, (char *)&rb, sizeof rb); bind(v->l, (struct sockaddr *)&a, sizeof a); listen(v->l, 10); getsockname(v->l, (struct sockaddr *)&a, &al); v->port = ntohs(a.sin_port);
+    CloseHandle(CreateThread(NULL, 0x10000, ysrv, v, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)); CloseHandle(CreateThread(NULL, 0, y_run, c, 0, NULL));
+    for (t0 = GetTickCount(); GetTickCount() - t0 < 20000 && !c->done;) Sleep(50);
+    Sleep(200);
+    snprintf(out, sizeof out, "%ld\t%08lX\t%s%s%s; the server (connection:request):%s\n", (long)c->done, c->exc, cert ? "" : " NO_CERTIFICATE", c->o, c->done ? "" : "(not back)", v->log);
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), out, (DWORD)strlen(out), &n, NULL);
+    TerminateProcess(GetCurrentProcess(), 0); return 0;     /* an unbind of a stuck handle would hang */
+}
 static void grp_ldap(int arg)
 {
-    int i, k; BOOL cert; DWORD t0; (void)arg; start(); cert = y_cert(); INFO("setup", "certificate=%d", cert);
-    for (i = 0; i < NC; i++) {
-        struct sockaddr_in a; int al = sizeof a, rb = 8192; Srv *v = &cases[i].v; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        v->l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(v->l, SOL_SOCKET, SO_RCVBUF, (char *)&rb, sizeof rb); bind(v->l, (struct sockaddr *)&a, sizeof a); listen(v->l, 10); getsockname(v->l, (struct sockaddr *)&a, &al); v->port = ntohs(a.sin_port);
-        CloseHandle(CreateThread(NULL, 0x10000, ysrv, v, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL)); CloseHandle(CreateThread(NULL, 0, y_run, &cases[i], 0, NULL)); Sleep(20);
+    static HANDLE rp[NC], pr[NC]; int i; WCHAR me[MAX_PATH], cmd[MAX_PATH + 40]; (void)arg; GetModuleFileNameW(NULL, me, MAX_PATH);
+    for (i = 0; i < NC; i++) {      /* all at once; a pipe takes the whole line, nobody has to read it before the end */
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; HANDLE w = NULL; STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+        CreatePipe(&rp[i], &w, &sa, 8192); SetHandleInformation(rp[i], HANDLE_FLAG_INHERIT, 0); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = w; si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        _snwprintf(cmd, MAX_PATH + 40, L"\"%ls\" ldapcase %d", me, i); if (CreateProcessW(me, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { pr[i] = pi.hProcess; CloseHandle(pi.hThread); } CloseHandle(w);
     }
-    for (t0 = GetTickCount(); GetTickCount() - t0 < 21000;) { for (i = k = 0; i < NC; i++) k += cases[i].done != 0; if (k == NC) break; Sleep(100); }
-    Sleep(200);
-    for (i = 0; i < NC; i++) if (CASE("%s", cases[i].n)) { char o[900], l[700]; memcpy(o, cases[i].o, sizeof o); memcpy(l, cases[i].v.log, sizeof l); g_ret = cases[i].done; g_exc = cases[i].exc; g_err = SEED; ROW("(1: every call came back)%s%s; the server (connection:request):%s", o, cases[i].done ? "" : "(not back)", l); }
+    for (i = 0; i < NC; i++) {
+        char b[2000], *e, *t = NULL; DWORD n = 0, code = 0; if (pr[i] && WaitForSingleObject(pr[i], 36000)) TerminateProcess(pr[i], 0xDEAD);
+        if (!CASE("%s", cases[i].n)) continue;
+        if (pr[i]) { WaitForSingleObject(pr[i], 1000); GetExitCodeProcess(pr[i], &code); } if (!ReadFile(rp[i], b, sizeof b - 1, &n, NULL)) n = 0; b[n] = 0; if ((e = strchr(b, '\n'))) *e = 0;
+        g_ret = atoi(b); g_err = SEED; g_exc = 0; if ((e = strchr(b, '\t'))) { g_exc = strtoul(e + 1, NULL, 16); t = strchr(e + 1, '\t'); } if (t) ROW("(1: every call came back)%s", t + 1); else ROW("no line from the case's process, code=%08lX", code);
+    }
 }
 
 /* ==== web services ==== */
@@ -288,4 +304,4 @@ static void grp_ws2(int arg)
     }
 }
 static const Group groups[] = { { "ldap", grp_ldap, 0, 0, 46000 }, { "ws", grp_ws2, 0, 0, 46000 } };
-int main(int argc, char **argv) { (void)main_150; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440dirs"); }
+int main(int argc, char **argv) { (void)main_150; if (argc == 3 && !strcmp(argv[1], "ldapcase")) return one_case(atoi(argv[2])); return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440dirs"); }

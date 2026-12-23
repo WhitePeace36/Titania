@@ -7,7 +7,8 @@
  *              the calling thread, which is no answer of the STA)
  *   posted=1   a posted message was dispatched during the call
  *   slow_part  the thread on which the slow part ran: own (the caller itself was busy, no wait to judge), other, none
- * PART 1 (this file) clock, session, quality, activate, reader, eto; PART 2 (sweep171) writer, graph; PART 3 (sweep172) wm, streams.
+ * PART 1 (this file) clock, session, quality, activate, reader, eto; PART 2 (sweep171) writer, graph; PART 3 (sweep172) wm, streams;
+ * PART 4 (sweep184) MFPlay, PART 5 (sweep185) media engine: Shutdown and the last Release while a callback is busy.
  */
 #ifndef PART
 #define PART 1
@@ -417,43 +418,45 @@ typedef struct { IBaseFilterVtbl *v; IPinVtbl *pv; IFilterGraph *g; IPin *to; AM
 static Flt f1; static WAVEFORMATEX f_wfx = { WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0 };
 #define PIN ((IPin *)&f1.pv)
 typedef struct { IEnumPinsVtbl *v; ULONG i; } Enp;
-static HRESULT WINAPI ep_qi(IEnumPins *i, REFIID r, void **o) { *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &T_IEnumPins)) return E_NOINTERFACE; *o = i; return S_OK; }
-static ULONG WINAPI ep_ref(IEnumPins *i) { (void)i; return 2; }
-static HRESULT WINAPI ep_next(IEnumPins *i, ULONG n, IPin **p, ULONG *d) { Enp *e = (Enp *)i; ULONG k = 0; if (n && !e->i) { p[0] = PIN; e->i = 1; k = 1; } if (d) *d = k; return k == n ? S_OK : S_FALSE; }
-static HRESULT WINAPI ep_skip(IEnumPins *i, ULONG n) { ((Enp *)i)->i += n; return S_OK; }
-static HRESULT WINAPI ep_reset(IEnumPins *i) { ((Enp *)i)->i = 0; return S_OK; }
-static HRESULT WINAPI ep_clone(IEnumPins *i, IEnumPins **o) { (void)i; *o = NULL; return E_NOTIMPL; }
+static const char *volatile f_last = "none";     /* which of our methods the other side called last */
+#define HERE (f_last = __func__)
+static HRESULT WINAPI ep_qi(IEnumPins *i, REFIID r, void **o) { HERE; *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &T_IEnumPins)) return E_NOINTERFACE; *o = i; return S_OK; }
+static ULONG WINAPI ep_ref(IEnumPins *i) { HERE; (void)i; return 2; }
+static HRESULT WINAPI ep_next(IEnumPins *i, ULONG n, IPin **p, ULONG *d) { HERE; Enp *e = (Enp *)i; ULONG k = 0; if (n && !e->i) { p[0] = PIN; e->i = 1; k = 1; } if (d) *d = k; return k == n ? S_OK : S_FALSE; }
+static HRESULT WINAPI ep_skip(IEnumPins *i, ULONG n) { HERE; ((Enp *)i)->i += n; return S_OK; }
+static HRESULT WINAPI ep_reset(IEnumPins *i) { HERE; ((Enp *)i)->i = 0; return S_OK; }
+static HRESULT WINAPI ep_clone(IEnumPins *i, IEnumPins **o) { HERE; (void)i; *o = NULL; return E_NOTIMPL; }
 static IEnumPinsVtbl ep_vt = { ep_qi, ep_ref, ep_ref, ep_next, ep_skip, ep_reset, ep_clone };
-static HRESULT WINAPI f_qi(IBaseFilter *i, REFIID r, void **o) { *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &IID_IPersist) && !IsEqualGUID(r, &T_IMediaFilter) && !IsEqualGUID(r, &T_IBaseFilter)) return E_NOINTERFACE; *o = i; return S_OK; }
-static ULONG WINAPI f_ref(IBaseFilter *i) { (void)i; return 2; }
-static HRESULT WINAPI f_id(IBaseFilter *i, CLSID *c) { (void)i; memset(c, 0x44, sizeof *c); return S_OK; }
-static HRESULT WINAPI f_stop(IBaseFilter *i) { (void)i; if (f1.stop) slow(SLOW); f1.st = State_Stopped; return S_OK; }
-static HRESULT WINAPI f_pause(IBaseFilter *i) { (void)i; if (f1.pause) slow(SLOW); f1.st = State_Paused; return f1.mode ? S_FALSE : S_OK; }
-static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { (void)i; (void)t; if (f1.run) slow(SLOW); f1.st = State_Running; return S_OK; }
-static HRESULT WINAPI f_state(IBaseFilter *i, DWORD ms, FILTER_STATE *s) { (void)i; *s = (FILTER_STATE)f1.st; if (f1.mode == 1) return VFW_S_STATE_INTERMEDIATE; if (f1.mode == 2) { slow(ms < SLOW ? ms : SLOW); return VFW_S_STATE_INTERMEDIATE; } return S_OK; }
-static HRESULT WINAPI f_setc(IBaseFilter *i, IReferenceClock *c) { (void)i; (void)c; return S_OK; }
-static HRESULT WINAPI f_getc(IBaseFilter *i, IReferenceClock **c) { (void)i; *c = NULL; return S_OK; }
-static HRESULT WINAPI f_enum(IBaseFilter *i, IEnumPins **o) { Enp *e = calloc(1, sizeof *e); (void)i; e->v = &ep_vt; *o = (IEnumPins *)e; return S_OK; }
-static HRESULT WINAPI f_find(IBaseFilter *i, LPCWSTR n, IPin **o) { (void)i; (void)n; *o = NULL; return VFW_E_NOT_FOUND; }
-static HRESULT WINAPI f_info(IBaseFilter *i, FILTER_INFO *f) { (void)i; memset(f, 0, sizeof *f); wcscpy(f->achName, L"q1440"); f->pGraph = f1.g; if (f1.g) IFilterGraph_AddRef(f1.g); return S_OK; }
-static HRESULT WINAPI f_join(IBaseFilter *i, IFilterGraph *g, LPCWSTR n) { (void)i; (void)n; f1.g = g; return S_OK; }
-static HRESULT WINAPI f_vend(IBaseFilter *i, LPWSTR *s) { (void)i; (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI f_qi(IBaseFilter *i, REFIID r, void **o) { HERE; *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &IID_IPersist) && !IsEqualGUID(r, &T_IMediaFilter) && !IsEqualGUID(r, &T_IBaseFilter)) return E_NOINTERFACE; *o = i; return S_OK; }
+static ULONG WINAPI f_ref(IBaseFilter *i) { HERE; (void)i; return 2; }
+static HRESULT WINAPI f_id(IBaseFilter *i, CLSID *c) { HERE; (void)i; memset(c, 0x44, sizeof *c); return S_OK; }
+static HRESULT WINAPI f_stop(IBaseFilter *i) { HERE; (void)i; if (f1.stop) slow(SLOW); f1.st = State_Stopped; return S_OK; }
+static HRESULT WINAPI f_pause(IBaseFilter *i) { HERE; (void)i; if (f1.pause) slow(SLOW); f1.st = State_Paused; return f1.mode ? S_FALSE : S_OK; }
+static HRESULT WINAPI f_run(IBaseFilter *i, REFERENCE_TIME t) { HERE; (void)i; (void)t; if (f1.run) slow(SLOW); f1.st = State_Running; return S_OK; }
+static HRESULT WINAPI f_state(IBaseFilter *i, DWORD ms, FILTER_STATE *s) { HERE; (void)i; *s = (FILTER_STATE)f1.st; if (f1.mode == 1) return VFW_S_STATE_INTERMEDIATE; if (f1.mode == 2) { slow(ms < SLOW ? ms : SLOW); return VFW_S_STATE_INTERMEDIATE; } return S_OK; }
+static HRESULT WINAPI f_setc(IBaseFilter *i, IReferenceClock *c) { HERE; (void)i; (void)c; return S_OK; }
+static HRESULT WINAPI f_getc(IBaseFilter *i, IReferenceClock **c) { HERE; (void)i; *c = NULL; return S_OK; }
+static HRESULT WINAPI f_enum(IBaseFilter *i, IEnumPins **o) { HERE; Enp *e = calloc(1, sizeof *e); (void)i; e->v = &ep_vt; *o = (IEnumPins *)e; return S_OK; }
+static HRESULT WINAPI f_find(IBaseFilter *i, LPCWSTR n, IPin **o) { HERE; (void)i; (void)n; *o = NULL; return VFW_E_NOT_FOUND; }
+static HRESULT WINAPI f_info(IBaseFilter *i, FILTER_INFO *f) { HERE; (void)i; memset(f, 0, sizeof *f); wcscpy(f->achName, L"q1440"); f->pGraph = f1.g; if (f1.g) IFilterGraph_AddRef(f1.g); return S_OK; }
+static HRESULT WINAPI f_join(IBaseFilter *i, IFilterGraph *g, LPCWSTR n) { HERE; (void)i; (void)n; f1.g = g; return S_OK; }
+static HRESULT WINAPI f_vend(IBaseFilter *i, LPWSTR *s) { HERE; (void)i; (void)s; return E_NOTIMPL; }
 static IBaseFilterVtbl f_vt = { f_qi, f_ref, f_ref, f_id, f_stop, f_pause, f_run, f_state, f_setc, f_getc, f_enum, f_find, f_info, f_join, f_vend };
-static HRESULT WINAPI pn_qi(IPin *i, REFIID r, void **o) { *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &T_IPin)) return E_NOINTERFACE; *o = i; return S_OK; }
-static ULONG WINAPI pn_ref(IPin *i) { (void)i; return 2; }
-static HRESULT WINAPI pn_conn(IPin *i, IPin *to, const AM_MEDIA_TYPE *mt) { HRESULT hr; (void)mt; f1.to = to; hr = IPin_ReceiveConnection(to, i, &f1.mt); if (FAILED(hr)) f1.to = NULL; else IPin_AddRef(to); return hr; }
-static HRESULT WINAPI pn_recv(IPin *i, IPin *from, const AM_MEDIA_TYPE *mt) { (void)i; (void)from; (void)mt; return E_NOTIMPL; }
-static HRESULT WINAPI pn_disc(IPin *i) { (void)i; f1.to = NULL; return S_OK; }
-static HRESULT WINAPI pn_to(IPin *i, IPin **o) { (void)i; *o = f1.to; if (f1.to) IPin_AddRef(f1.to); return f1.to ? S_OK : VFW_E_NOT_CONNECTED; }
-static HRESULT WINAPI pn_mt(IPin *i, AM_MEDIA_TYPE *mt) { (void)i; *mt = f1.mt; mt->pbFormat = CoTaskMemAlloc(sizeof f_wfx); memcpy(mt->pbFormat, &f_wfx, sizeof f_wfx); return S_OK; }
-static HRESULT WINAPI pn_info(IPin *i, PIN_INFO *f) { (void)i; memset(f, 0, sizeof *f); f->pFilter = (IBaseFilter *)&f1; f->dir = PINDIR_OUTPUT; wcscpy(f->achName, L"Out"); return S_OK; }
-static HRESULT WINAPI pn_dir(IPin *i, PIN_DIRECTION *d) { (void)i; *d = PINDIR_OUTPUT; return S_OK; }
-static HRESULT WINAPI pn_id(IPin *i, LPWSTR *s) { (void)i; *s = CoTaskMemAlloc(8); wcscpy(*s, L"Out"); return S_OK; }
-static HRESULT WINAPI pn_acc(IPin *i, const AM_MEDIA_TYPE *mt) { (void)i; (void)mt; return S_OK; }
-static HRESULT WINAPI pn_types(IPin *i, IEnumMediaTypes **o) { (void)i; *o = NULL; return E_NOTIMPL; }
-static HRESULT WINAPI pn_inner(IPin *i, IPin **o, ULONG *n) { (void)i; (void)o; (void)n; return E_NOTIMPL; }
-static HRESULT WINAPI pn_none(IPin *i) { (void)i; return E_UNEXPECTED; }
-static HRESULT WINAPI pn_seg(IPin *i, REFERENCE_TIME a, REFERENCE_TIME b, double r) { (void)i; (void)a; (void)b; (void)r; return S_OK; }
+static HRESULT WINAPI pn_qi(IPin *i, REFIID r, void **o) { HERE; *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, &T_IPin)) return E_NOINTERFACE; *o = i; return S_OK; }
+static ULONG WINAPI pn_ref(IPin *i) { HERE; (void)i; return 2; }
+static HRESULT WINAPI pn_conn(IPin *i, IPin *to, const AM_MEDIA_TYPE *mt) { HERE; HRESULT hr; (void)mt; f1.to = to; hr = IPin_ReceiveConnection(to, i, &f1.mt); if (FAILED(hr)) f1.to = NULL; else IPin_AddRef(to); return hr; }
+static HRESULT WINAPI pn_recv(IPin *i, IPin *from, const AM_MEDIA_TYPE *mt) { HERE; (void)i; (void)from; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI pn_disc(IPin *i) { HERE; (void)i; f1.to = NULL; return S_OK; }
+static HRESULT WINAPI pn_to(IPin *i, IPin **o) { HERE; (void)i; *o = f1.to; if (f1.to) IPin_AddRef(f1.to); return f1.to ? S_OK : VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI pn_mt(IPin *i, AM_MEDIA_TYPE *mt) { HERE; (void)i; *mt = f1.mt; mt->pbFormat = CoTaskMemAlloc(sizeof f_wfx); memcpy(mt->pbFormat, &f_wfx, sizeof f_wfx); return S_OK; }
+static HRESULT WINAPI pn_info(IPin *i, PIN_INFO *f) { HERE; (void)i; memset(f, 0, sizeof *f); f->pFilter = (IBaseFilter *)&f1; f->dir = PINDIR_OUTPUT; wcscpy(f->achName, L"Out"); return S_OK; }
+static HRESULT WINAPI pn_dir(IPin *i, PIN_DIRECTION *d) { HERE; (void)i; *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI pn_id(IPin *i, LPWSTR *s) { HERE; (void)i; *s = CoTaskMemAlloc(8); wcscpy(*s, L"Out"); return S_OK; }
+static HRESULT WINAPI pn_acc(IPin *i, const AM_MEDIA_TYPE *mt) { HERE; (void)i; (void)mt; return S_OK; }
+static HRESULT WINAPI pn_types(IPin *i, IEnumMediaTypes **o) { HERE; (void)i; *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI pn_inner(IPin *i, IPin **o, ULONG *n) { HERE; (void)i; (void)o; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI pn_none(IPin *i) { HERE; (void)i; return E_UNEXPECTED; }
+static HRESULT WINAPI pn_seg(IPin *i, REFERENCE_TIME a, REFERENCE_TIME b, double r) { HERE; (void)i; (void)a; (void)b; (void)r; return S_OK; }
 static IPinVtbl pn_vt = { pn_qi, pn_ref, pn_ref, pn_conn, pn_recv, pn_disc, pn_to, pn_mt, pn_info, pn_dir, pn_id, pn_acc, pn_types, pn_inner, pn_none, pn_none, pn_none, pn_seg };
 static void filter(void) { memset(&f1, 0, sizeof f1); f1.v = &f_vt; f1.pv = &pn_vt; f1.mt.majortype = MEDIATYPE_Audio; f1.mt.subtype = MEDIASUBTYPE_PCM; f1.mt.bFixedSizeSamples = TRUE; f1.mt.lSampleSize = 2; f1.mt.formattype = FORMAT_WaveFormatEx; f1.mt.cbFormat = sizeof f_wfx; f1.mt.pbFormat = (BYTE *)&f_wfx; }
 #endif
@@ -546,13 +549,20 @@ DEFINE_GUID(T_AMAudioData, 0xf2468580, 0xaf8a, 0x11d0, 0x82, 0x12, 0x00, 0xc0, 0
 DEFINE_GUID(T_IAudioData, 0x54c719c0, 0xaf60, 0x11d0, 0x82, 0x12, 0x00, 0xc0, 0x4f, 0xc3, 0x2c, 0x45); DEFINE_GUID(T_PrimaryAudio, 0xa35ff56b, 0x9fda, 0x11d0, 0x8f, 0xdf, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
 static IPin *a_pin; static void *a_mm; static volatile LONG a_how;
 static DWORD WINAPI a_end(void *p) { (void)p; CoInitializeEx(NULL, COINIT_MULTITHREADED); while (!q_in) Sleep(5); Sleep(SLOW); q_other = 1; if (a_how == 1) IPin_EndOfStream(a_pin); else VT(a_mm, 7, int)(a_mm, 0); return 0; }
+static char a_where[80] = "-";
+static LONG CALLBACK a_veh(EXCEPTION_POINTERS *x)
+{
+    HMODULE m = NULL; char f[MAX_PATH] = "", *b; if (x->ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION || a_where[0] != '-') return EXCEPTION_CONTINUE_SEARCH;
+    GetModuleHandleExW(6, (LPCWSTR)x->ExceptionRecord->ExceptionAddress, &m); if (m) GetModuleFileNameA(m, f, MAX_PATH); b = strrchr(f, '\\');
+    snprintf(a_where, sizeof a_where, "in=%s+%lX", b ? b + 1 : "no_module", m ? (unsigned long)((char *)x->ExceptionRecord->ExceptionAddress - (char *)m) : 0ul); return EXCEPTION_CONTINUE_SEARCH;
+}
 static void grp_streams(int arg)
 {
     static const char *const n[] = { "IStreamSample_CompletionStatus_WAIT_900", "IStreamSample_Update.until_EndOfStream", "IStreamSample_Update.until_SetState_STOP", "IStreamSample_CompletionStatus_WAIT_ABORT_900", "IMultiMediaStream_SetState_STOP.slow_filter", "IMultiMediaStream_SetState_RUN.slow_filter" };
     static const char *step = "";
     EACH(n) {
         void *mm = NULL, *st = NULL, *as = NULL, *ad = NULL, *sm = NULL; IGraphBuilder *g = NULL; static BYTE buf[88200];
-        begin(sta); filter();
+        begin(sta); filter(); AddVectoredExceptionHandler(1, a_veh);
 #define STEP(name, expr) if (SUCCEEDED(hr)) { step = name; hr = (expr); }
         STEP("CoCreateInstance", CoCreateInstance(&T_AMMMS, NULL, CLSCTX_INPROC_SERVER, &T_IAMMMS, &mm)); a_mm = mm;
         STEP("Initialize", VT(mm, 12, int, DWORD, void *)(mm, 0, 0, NULL));
@@ -568,7 +578,7 @@ static void grp_streams(int arg)
         STEP("CreateSample", VT(as, 11, void *, DWORD, void **)(as, ad, 0, &sm));
         if (k == 5) f1.run = f1.pause = 1;
         if (SUCCEEDED(hr) && k == 5) DO(VT(mm, 7, int)(mm, 1));
-        else STEP("SetState_RUN", VT(mm, 7, int)(mm, 1));
+        else if (SUCCEEDED(hr)) { step = "SetState_RUN"; CALL(VT(mm, 7, int)(mm, 1)); hr = (HRESULT)g_ret; if (g_exc) { ROWST("SetState_RUN %s last_called=%s", a_where, f_last); NEXT_PROCESS(); } }
         if (k == 1 || k == 2) { a_how = k; CloseHandle(CreateThread(NULL, 0, a_end, NULL, 0, NULL)); }
         if (SUCCEEDED(hr) && (k == 0 || k == 3)) { STEP("Update_ASYNC", VT(sm, 6, DWORD, HANDLE, void *, DWORD_PTR)(sm, 1, NULL, NULL, 0)); if (SUCCEEDED(hr)) DO(VT(sm, 7, DWORD, DWORD)(sm, k ? 6 : 2, SLOW)); }
         else if (SUCCEEDED(hr) && k < 3) DO(VT(sm, 6, DWORD, HANDLE, void *, DWORD_PTR)(sm, 0, NULL, NULL, 0));
@@ -579,5 +589,86 @@ static void grp_streams(int arg)
 }
 static const Group groups[] = { { "wait", grp_wm, 0, 0, 40000 }, { "wait", grp_streams, 0, 0, 40000 } };
 #define SUITE "q1440waitc"
+#endif
+
+#if PART == 4 || PART == 5
+/* ==== MFPlay and media engine: Shutdown and the last Release while a callback of the program is busy ====
+ * callback=creator|other thread; message: what a callback that sends one to the creating thread got (answered, not in 3 s);
+ * during, after: a further callback began while the call ran, or within 0.7 s after it; let_go: the callback object has only our
+ * reference left when the call returns, and 0.7 s later */
+static int e_free, e_cls; static void *volatile e_p; static volatile LONG e_mode, e_in, e_type, e_own, e_other, e_msg, e_after, e_late, e_during, e_ref = 1; static HANDLE e_done;
+enum { M_COUNT, M_SLOW, M_SEND, M_CALL };
+static LONGLONG e_op(int release) { void *p = e_p; if (release) return ((ULONG (WINAPI *)(void *))(*(void ***)p)[2])(p); return e_cls ? VT(p, 42)(p) : VT(p, 38)(p); }
+static volatile LONG e_release;
+static void e_event(int type)
+{
+    int own = GetCurrentThreadId() == q_main; DWORD_PTR r;
+    if (own) e_own = 1; else e_other = 1;
+    if (e_after) e_late = 1; else if (q_in) e_during = 1;
+    if (e_mode == M_COUNT || InterlockedCompareExchange(&e_in, 1, 0)) return;
+    e_type = type; ran();
+    if (e_mode == M_SLOW) Sleep(SLOW);
+    else if (e_mode == M_SEND) { Sleep(300); e_msg = SendMessageTimeoutW(q_w, WM_USER + 5, 0, 0, SMTO_NORMAL, 3000, &r) ? 1 : 2; }
+    else { TIMED(e_op(e_release)); e_after = 1; }
+    SetEvent(e_done);
+}
+static HRESULT WINAPI ec_qi(void *i, const GUID *r, void **o)
+{
+    static const GUID a = { 0x766c8ffb, 0x5fdb, 0x4fea, { 0xa2, 0x8d, 0xb9, 0x12, 0x99, 0x6f, 0x51, 0xbd } }, b = { 0xfee7c112, 0xe776, 0x42b5, { 0x9b, 0xbf, 0x00, 0x48, 0x52, 0x4e, 0x2b, 0xd5 } };
+    *o = NULL; if (!IsEqualGUID(r, &IID_IUnknown) && !IsEqualGUID(r, e_cls ? &b : &a)) return E_NOINTERFACE;
+    InterlockedIncrement(&e_ref); *o = i; return S_OK;
+}
+static ULONG WINAPI ec_add(void *i) { (void)i; return (ULONG)InterlockedIncrement(&e_ref); }
+static ULONG WINAPI ec_rel(void *i) { (void)i; return (ULONG)InterlockedDecrement(&e_ref); }
+static void WINAPI ec_player(void *i, const int *h) { (void)i; e_event(*h); }
+static HRESULT WINAPI ec_engine(void *i, DWORD ev, DWORD_PTR a, DWORD b) { (void)i; (void)a; (void)b; e_event((int)ev); return S_OK; }
+static void *const ec_vt4[] = { (void *)ec_qi, (void *)ec_add, (void *)ec_rel, (void *)ec_player }, *const ec_vt5[] = { (void *)ec_qi, (void *)ec_add, (void *)ec_rel, (void *)ec_engine };
+static struct { void *const *v; } e_cb;
+static HRESULT e_make(void **o)
+{
+    if (!e_cls) {
+        PF(HRESULT, (WINAPI *mk))(LPCWSTR, BOOL, int, void *, HWND, void **) = GET(LoadLibraryW(L"mfplay.dll"), "MFPCreateMediaPlayer");
+        e_cb.v = ec_vt4; return mk ? mk(NULL, FALSE, e_free, &e_cb, NULL, o) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    } else {
+        static const GUID cl = { 0xb44392da, 0x499b, 0x446b, { 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5 } }, ii = { 0x4d645ace, 0x26aa, 0x4688, { 0x9b, 0xe1, 0xdf, 0x35, 0x16, 0x99, 0x0b, 0x93 } }, key = { 0xc60381b8, 0x83a4, 0x41f8, { 0xa3, 0xd0, 0xde, 0x05, 0x07, 0x68, 0x49, 0xa9 } };
+        void *f = NULL; IMFAttributes *a = NULL; HRESULT hr = CoCreateInstance(&cl, NULL, CLSCTX_INPROC_SERVER, &ii, &f);
+        e_cb.v = ec_vt5; if (SUCCEEDED(hr)) hr = MFCreateAttributes(&a, 1); if (SUCCEEDED(hr)) hr = IMFAttributes_SetUnknown(a, &key, (IUnknown *)&e_cb);
+        if (SUCCEEDED(hr)) hr = VT(f, 3, DWORD, IMFAttributes *, void **)(f, 1 /* AUDIOONLY */, a, o);
+        if (a) IMFAttributes_Release(a); REL(f); return hr;
+    }
+}
+static HRESULT e_start(void *p) { WCHAR path[MAX_PATH]; wcscpy(path, g_wav); if (e_cls) { BSTR b = SysAllocString(path); HRESULT hr = VT(p, 6, BSTR)(p, b); SysFreeString(b); return hr; } return VT(p, 14, LPCWSTR, BOOL, DWORD_PTR, void **)(p, path, FALSE, 0, NULL); }
+static DWORD WINAPI e_thread(void *p) { (void)p; CoInitializeEx(NULL, COINIT_MULTITHREADED); while (!e_in) Sleep(5); Sleep(100); TIMED(e_op(e_release)); e_after = 1; SetEvent(e_done); return 0; }
+static void grp_busy(int arg)
+{
+    static const char *const n[] = { "slow_callback", "callback_sends_a_message", "idle", "from_the_callback", "from_another_thread_during_a_slow_callback", "events_not_fetched" };
+    int k, sta, rel; e_cls = arg == 2; e_free = arg == 1;
+    for (k = 0; k < 6; k++) for (rel = 0; rel < 2; rel++) for (sta = 1; sta >= 0; sta--) {
+        HRESULT hr; void *p = NULL; DWORD t; int ok = 1, left; LONG ref;
+        if (!CASE("%s.%s.%s.%s", e_cls ? "IMFMediaEngine" : arg ? "IMFPMediaPlayer.FREE_THREADED_CALLBACK" : "IMFPMediaPlayer.no_flag", rel ? "last_Release" : "Shutdown", n[k], sta ? "STA" : "MTA")) continue;
+        begin(sta); hr = mfs(); e_release = rel; e_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (SUCCEEDED(hr)) hr = e_make(&p);
+        e_p = p; e_mode = k == 0 || k == 4 ? M_SLOW : k == 1 ? M_SEND : k == 3 ? M_CALL : M_COUNT;
+        if (k == 4) CloseHandle(CreateThread(NULL, 0, e_thread, NULL, 0, NULL));
+        if (SUCCEEDED(hr)) hr = e_start(p);
+        if (FAILED(hr)) { out(hr, 0); }
+        if (k == 5) Sleep(700); else if (k == 2) drain(700);
+        else for (t = GetTickCount(); !e_in && GetTickCount() - t < 5000;) drain(5);
+        if (k != 2 && k != 5 && !e_in) ok = 0;
+        if (ok && k != 3 && k != 4) { TIMED(e_op(rel)); e_after = 1; } else if (ok) { for (t = GetTickCount(); WaitForSingleObject(e_done, 0) && GetTickCount() - t < 6000;) drain(5); while (k == 4 && !e_after && GetTickCount() - t < 6000) drain(5); if (!e_after) ok = 0; }
+        ref = e_ref; left = e_mode == M_SEND && e_msg == 0;
+        if (!ok) { g_ret = 0; g_exc = 0; g_err = SEED; ROW("NOT_REACHED callback=%s", e_in ? "the call did not come back in 6 s" : "none"); NEXT_PROCESS(); }
+        drain(left ? 3400 : 700);
+        ROWST("callback=%s event=%ld waited=%s sent=%ld com=%ld posted=%ld message=%s during=%ld after=%ld let_go=%d,%d", e_own && e_other ? "both" : e_own ? "creator" : e_other ? "other" : "none", (long)e_type, q_t >= (e_mode == M_SEND ? 200u : 400u) ? "yes" : "no", (long)q_sent, (long)q_com, (long)q_posted, e_msg == 0 ? "-" : e_msg == 1 ? "answered" : "not_in_3_s", (long)e_during, (long)e_late, ref == 1, e_ref == 1);
+        NEXT_PROCESS();
+    }
+}
+#if PART == 4
+static const Group groups[] = { { "busy", grp_busy, 0, 0, 44000 }, { "busy", grp_busy, 1, 0, 44000 } };
+#define SUITE "q1440player"
+#else
+static const Group groups[] = { { "busy", grp_busy, 2, 0, 60000 } };
+#define SUITE "q1440engine"
+#endif
 #endif
 int main(int argc, char **argv) { (void)main151; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, SUITE); }
