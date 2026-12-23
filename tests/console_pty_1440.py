@@ -370,6 +370,11 @@ def jobs_case(name, arg):
         check(j.finish(8) == 0, "it ended with %s" % j.code)
         for line in (b"abcd", b"efgh"):
             check(b"<%s>" % line in j.out and j.out.count(line) == 2, "%s: %d times" % (line.decode(), j.out.count(line) - 1))
+    elif name == "query" and arg:              # a key that is a sequence itself, before the terminal's answer
+        j = Job(run + ["query"])
+        check(j.said(b"\x1b[6n"), "it did not ask")
+        os.write(j.fd, b"Rx\x1b[Ayz\x1b[1;1Rw\r")
+        check(j.finish(8) == 0 and b"<Rxyzw>" in j.out, "it ended with %s, or keys are gone" % j.code)
     elif name == "query":
         j = Job(run + ["query"])
         check(j.said(b"\x1b[6n"), "it did not ask")
@@ -422,7 +427,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("reattach", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("reattach", ""), ("kill", "wait")]
 CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
