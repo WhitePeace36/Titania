@@ -168,7 +168,8 @@ struct msg_t {
     std::vector<frame> stack; bool started = false, done = false, content_seen = false, content_ended = false;
     bool has_content = false;      /* the message carries content (not detached) */
     bool bad_oid = false;          /* ContentInfo of an unknown type: failed once its content is seen (Windows order) */
-    bool walking = false;          /* in walk(): its stream callback may not feed the message again */
+    bool updating = false;         /* in CryptMsgUpdate: pfnStreamOutput may not feed the message again */
+    bool raised = false;           /* pfnStreamOutput raised in this update */
     /* one CryptMsg* call at a time; recursive: pfnStreamOutput may call back with the message */
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
@@ -190,7 +191,7 @@ msg_t *msg_get(void *h);
 void msg_put(msg_t *m);
 void *msg_dup(void *h);
 void msg_close_handle(void *h);
-/* a reference; an exception the program's stream callback (or its memory) raises through the call drops it too */
+/* a reference; dropped too when the program's stream callback jumps out of the call (longjmp) */
 struct msg_ref {
     struct held { msg_t *p; ~held() { msg_put(p); } } h;
     tt_unwind_entry on_unwind;

@@ -515,12 +515,13 @@ void msg_close_handle(void *h)
 /* the stream callback; STATUS_ACCESS_VIOLATION without one (Windows faults on it) */
 bool emit(msg_t *m, const BYTE *d, size_t n, bool final)
 {
-    if (!m->si.pfnStreamOutput || !tt_mem_readable((const void *)m->si.pfnStreamOutput, 1)) {
-        tt_set_last_error(STATUS_ACCESS_VIOLATION_);
-        return false;
-    }
-    tt::AppCall app;
-    return m->si.pfnStreamOutput(m->si.pvArg, (BYTE *)d, (DWORD)n, final ? TRUE : FALSE);
+    if (!m->si.pfnStreamOutput) return fail(STATUS_ACCESS_VIOLATION_);
+    struct call { const STREAM_INFO_ *si; const BYTE *d; DWORD n; BOOL final, ok; } c = { &m->si, d, (DWORD)n, final, FALSE };
+    DWORD code = 0;
+    if (tt_seh_guard([](void *p) { call *a = (call *)p; tt::AppCall app; a->ok = a->si->pfnStreamOutput(a->si->pvArg, (BYTE *)a->d, a->n, a->final); },
+                     &c, nullptr, nullptr, &code)) return c.ok;
+    m->raised = true;   /* as on Windows: the update fails with the exception's code (an access violation's is C0000005) */
+    return fail(code);
 }
 bool emit(msg_t *m, const bytes &b, bool final) { return emit(m, b.data(), b.size(), final); }
 
