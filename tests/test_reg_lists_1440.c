@@ -11,6 +11,7 @@
  *   churn | firewall       the second process; a process that loads the firewall rules
  *   unsaved-make | unsaved | unsaved-check   trees for a prefix that is then read-only; what deletes them there; what is left
  *   unread                 with a system.reg that cannot be read
+ *   heldlock DIR           another program keeps the lock of HKLM for a while (files in DIR say when)
  *   envstorm DIR | envcheck   HKCU\Environment, read when a program is started from Linux (run_tests.sh) */
 #define COBJMACROS
 #define INITGUID
@@ -1130,6 +1131,30 @@ static BOOL WINAPI keyid_cb(const CRYPT_HASH_BLOB *id, DWORD flags, void *res, v
     return TRUE;
 }
 __declspec(dllexport) BOOL WINAPI is_mine(HANDLE file, GUID *subject) { (void)file; subject->Data1 = 0x1440; return TRUE; }
+/* after a change that failed because another program had the lock, HKLM is read as before (bug: every list was an error until the next change) */
+static void read_machine(void)
+{
+    IEnumDMO *e = NULL; HRESULT hr = DMOEnum(&NIL, DMO_ENUMF_INCLUDE_KEYED, 0, NULL, 0, NULL, &e);
+    if (hr != S_OK) { printf("FAIL DMOEnum: %#lx\n", hr); fails++; } else IEnumDMO_Release(e);
+    CHECK(CertEnumSystemStore(CERT_SYSTEM_STORE_LOCAL_MACHINE, NULL, NULL, store_cb));
+    HKEY k; CHECK(RegOpenKeyExW(LM, L"Software\\Microsoft\\EnterpriseCertificates", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+    CHECK(CertEnumSystemStore(CERT_SYSTEM_STORE_LOCAL_MACHINE_ENTERPRISE, NULL, NULL, store_cb));
+}
+static int held_lock(const char *dir)
+{
+    char f[4][300]; HKEY k;
+    for (int i = 0; i < 4; i++) snprintf(f[i], 300, "%s\\%s", dir, (const char *const[]){ "ask", "held", "free", "freed" }[i]);
+#define TELL(i) CloseHandle(CreateFileA(f[i], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL))
+#define HEARD(i) ({ int t = 0; while (GetFileAttributesA(f[i]) == INVALID_FILE_ATTRIBUTES && t++ < 1000) Sleep(10); t < 1000; })
+    CoInitialize(NULL);
+    read_machine(); CHECK(!fails);
+    TELL(0); CHECK(HEARD(1));
+    CHECK(RegCreateKeyExW(LM, L"Software\\W1440held", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) != ERROR_SUCCESS);
+    TELL(2); CHECK(HEARD(3));
+    read_machine();
+    if (!fails) puts("HELD LOCK OK");
+    return fails != 0;
+}
 static void crypt(void)
 {
     WCHAR b[400]; BYTE id[4]; GUID g; DWORD n;
@@ -1524,6 +1549,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "firewall")) return firewall_process();
     if (argc > 1 && !strncmp(argv[1], "unsaved", 7)) return unsaved(argv[1]);
     if (argc > 1 && !strcmp(argv[1], "unread")) return unread();
+    if (argc > 2 && !strcmp(argv[1], "heldlock")) return held_lock(argv[2]);
     if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "envcheck")) return env_check();
     if (argc > 2 && !strcmp(argv[1], "envstorm")) return env_storm(argv[2]);

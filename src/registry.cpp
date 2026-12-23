@@ -6320,13 +6320,20 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 }
 #include "util/reg_list.h"
 /* (what is allocated under the lock is a copy of what the key holds in memory anyway) */
+/* errno: the lock could not be had to take over what others changed. lock_err alone may be left from a change that failed: with nothing
+ * to take over nobody tries the lock again (bug: every list of HKLM was an error from then on) */
+static int behind(int hive)
+{
+    const Registry::Hive &h = reg.hv[hive];
+    return !reg.gen || __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) != h.seen_gen ? __atomic_load_n(&h.lock_err, __ATOMIC_RELAXED) : 0;
+}
 /* a list of a hive (or a loaded one) whose files could not be read is an error: the tree in memory is empty or has the defaults only.
  * (refused() is for writers: it may change `mounts`, and here is only the read lock) */
 static LONG unread(Key *k)
 {
-    const Registry::Hive &h = reg.hv[k->hive];
-    int e = h.lock_err ? h.lock_err : h.load_err;
-    for (Key *a = k; a; a = a->parent) for (const Mount &m : mounts) if (m.root == a && a->parent != &reg.machine) e = h.lock_err ? h.lock_err : m.err;
+    int e = reg.hv[k->hive].load_err;
+    for (Key *a = k; a; a = a->parent) for (const Mount &m : mounts) if (m.root == a && a->parent != &reg.machine) e = m.err;
+    if (int l = behind(k->hive)) e = l;
     return e ? save_error(e) : ERROR_SUCCESS;
 }
 static LONG unread(Key *k, const Cr &cr)
@@ -6336,7 +6343,7 @@ static LONG unread(Key *k, const Cr &cr)
 }
 bool tt_reg_unread(void)
 {
-    for (const Registry::Hive &h : reg.hv) if (__atomic_load_n(&h.lock_err, __ATOMIC_RELAXED) || __atomic_load_n(&h.load_err, __ATOMIC_RELAXED)) return true;
+    for (int i = 0; i < 2; i++) if (behind(i) || __atomic_load_n(&reg.hv[i].load_err, __ATOMIC_RELAXED)) return true;
     return false;
 }
 LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
