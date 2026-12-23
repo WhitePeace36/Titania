@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include "nls.h"
 #include "com.h"
@@ -1853,19 +1854,21 @@ struct MapiMemoryStream final : IStream_ {
                                                tt_mem_writable(pcbWritten, sizeof(ULONGLONG)) ? pcbWritten : nullptr);
         uint8_t buf[4096];
         ULONGLONG tot_r = 0, tot_w = 0;
+        HRESULT hr = S_OK;
+        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (tot_r < cb) {
             ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(buf), cb - tot_r);
             ULONG r = 0, w = 0;
-            HRESULT hr = Read(buf, chunk, &r);
+            hr = Read(buf, chunk, &r);
             if (FAILED(hr) || r == 0) break;
             tot_r += r;
-            hr = pstm->Write(buf, r, &w);
+            { tt::AppCall app; hr = pstm->Write(buf, r, &w); }
             tot_w += w;
-            if (FAILED(hr)) break;
+            if (FAILED(hr) || w < r) break;
         }
         if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONGLONG))) *pcbRead = tot_r;
         if (pcbWritten && tt_mem_writable(pcbWritten, sizeof(ULONGLONG))) *pcbWritten = tot_w;
-        return S_OK;
+        return FAILED(hr) ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override {
         pthread_mutex_lock(&mu_);

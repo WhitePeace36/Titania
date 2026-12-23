@@ -9193,6 +9193,8 @@ src/p3_nobuiltin_c.cpp         ^test_data_loss_1440 siblings\b
 src/util/stream_copy.h         ^test_data_loss_1440 siblings\b
 src/shcore_ext.cpp             ^test_data_loss_1440 copies\b
 src/mfsource.cpp               ^test_data_loss_1440 copies\b
+src/mapi32.cpp                 ^test_data_loss_1440 copies\b
+src/p4_satellites.cpp          ^test_data_loss_1440 copies\b
 src/shlwapi.cpp                ^test_data_loss_1440 copies\b
 src/shlwapi_stream.cpp         ^test_data_loss_1440 copies\b
 src/util/stream_copy.h         ^test_data_loss_1440 copies\b

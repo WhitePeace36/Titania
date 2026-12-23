@@ -651,11 +651,16 @@ static void random_access(void)
     ((ULONG (WINAPI *)(void *))(*(void ***)ra.in)[2])(ra.in);
 }
 
-/* streams nobody holds any more */
+/* streams whose target is full, and streams nobody holds any more */
 static void targets(void)
 {
-    WCHAR dir[MAX_PATH], file[MAX_PATH]; IStream *s = NULL;
-    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file);
+    WCHAR dir[MAX_PATH], file[MAX_PATH]; char a[MAX_PATH]; IStream *s = NULL; int k;
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file); WideCharToMultiByte(CP_ACP, 0, file, -1, a, MAX_PATH, NULL, NULL);
+    FN(HRESULT, OpenStreamOnFile, "mapi32.dll", (void *, void *, ULONG, const char *, const char *, IStream **)); FN(HRESULT, MimeOleCreateVirtualStream, "inetcomm.dll", (IStream **));
+    for (k = 0; k < 2; k++) {
+        HR(OpenStreamOnFile(NULL, NULL, STGM_READWRITE | 0x1000, a, NULL, &s), S_OK); if (k) dropped(s, "MAPI file stream"); else { full_target(s, "MAPI file stream"); IStream_Release(s); }
+        HR(MimeOleCreateVirtualStream(&s), S_OK); if (k) dropped(s, "MIME virtual stream"); else { full_target(s, "MIME virtual stream"); IStream_Release(s); }
+    }
     HR(CreateStreamOnHGlobal(NULL, TRUE, &s), S_OK); dropped(s, "HGLOBAL stream");
     { IStorage *root = docfile(); HR(IStorage_CreateStream(root, L"s", RW_EX, 0, 0, &s), S_OK); dropped(s, "docfile stream"); IStorage_Release(root); }
     HR(SHCreateStreamOnFileW(file, STGM_READWRITE | STGM_CREATE, &s), S_OK); dropped(s, "file stream");

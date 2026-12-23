@@ -28,6 +28,7 @@
 #include "util/k32_alloc.h"
 #include "wmi_internal.h"
 #include "util/sized_read.h"
+#include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include <ctype.h>
 #include <errno.h>
@@ -317,19 +318,21 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pstm == this) return tt_copy_in_stream<IStream_sat>(this, this, cb, pcbR, pcbW);
         uint8_t tmp[4096];
         ULONGLONG tr = 0, tw = 0;
+        HRESULT hr = S_OK;
+        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (tr < cb) {
             ULONG ch = (ULONG)std::min<ULONGLONG>(sizeof(tmp), cb - tr);
             ULONG r = 0, w = 0;
-            HRESULT hr = Read(tmp, ch, &r);
+            hr = Read(tmp, ch, &r);
             if (FAILED(hr) || !r) break;
             tr += r;
-            hr = pstm->Write(tmp, r, &w);
+            { tt::AppCall app; hr = pstm->Write(tmp, r, &w); }
             tw += w;
-            if (FAILED(hr)) break;
+            if (FAILED(hr) || w < r) break;
         }
         if (pcbR) *pcbR = tr;
         if (pcbW) *pcbW = tw;
-        return S_OK;
+        return FAILED(hr) ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }
