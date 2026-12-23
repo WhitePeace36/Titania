@@ -1743,6 +1743,162 @@ static void part_file_sink_window(void)
     }
 }
 
+/* ---- the audio renderer: its state and its clock change together ---- */
+typedef struct { IMFMediaSink *sink; IMFStreamSink *ss; IMFPresentationClock *clock; UINT32 rate, align; } Audio;
+/* a buffer of silence that reports Unlock (the presenter has rendered it) and runs `gone` at its last Release */
+typedef struct { IMFMediaBuffer b; volatile LONG refs; DWORD len; HANDLE rendered; void (*gone)(void); } Silence;
+static BYTE g_silence[2 * 48000 * 8];
+static Audio g_audio;
+static Silence g_next;
+static HRESULT WINAPI sl_qi(IMFMediaBuffer *b, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFMediaBuffer)) { *out = NULL; return E_NOINTERFACE; }
+    InterlockedIncrement(&((Silence *)b)->refs);
+    *out = b;
+    return S_OK;
+}
+static ULONG WINAPI sl_addref(IMFMediaBuffer *b) { return InterlockedIncrement(&((Silence *)b)->refs); }
+static ULONG WINAPI sl_release(IMFMediaBuffer *b)
+{
+    ULONG n = InterlockedDecrement(&((Silence *)b)->refs);
+    if (!n && ((Silence *)b)->gone) ((Silence *)b)->gone();
+    return n;
+}
+static HRESULT WINAPI sl_lock(IMFMediaBuffer *b, BYTE **p, DWORD *max, DWORD *len)
+{
+    Silence *s = (Silence *)b;
+    *p = g_silence;
+    if (max) *max = s->len;
+    if (len) *len = s->len;
+    return S_OK;
+}
+static HRESULT WINAPI sl_unlock(IMFMediaBuffer *b) { if (((Silence *)b)->rendered) SetEvent(((Silence *)b)->rendered); return S_OK; }
+static HRESULT WINAPI sl_len(IMFMediaBuffer *b, DWORD *n) { *n = ((Silence *)b)->len; return S_OK; }
+static HRESULT WINAPI sl_setlen(IMFMediaBuffer *b, DWORD n) { (void)b; (void)n; return E_NOTIMPL; }
+static IMFMediaBufferVtbl g_sl_vtbl = { sl_qi, sl_addref, sl_release, sl_lock, sl_unlock, sl_len, sl_setlen, sl_len };
+
+static void audio_sample(Silence *b, int at_ms, int ms)
+{
+    IMFSample *s = NULL;
+    b->b.lpVtbl = &g_sl_vtbl;
+    b->refs = 1;
+    b->len = g_audio.rate / 1000 * ms * g_audio.align;
+    MFCreateSample(&s);
+    IMFSample_AddBuffer(s, &b->b);
+    IMFMediaBuffer_Release(&b->b);
+    IMFSample_SetSampleTime(s, at_ms * 10000LL);
+    IMFSample_SetSampleDuration(s, ms * 10000LL);
+    HRESULT hr = IMFStreamSink_ProcessSample(g_audio.ss, s);
+    CHECK(hr == S_OK, "ProcessSample(%d ms) %#lx", at_ms, hr);
+    IMFSample_Release(s);
+}
+static BOOL audio_open(void)
+{
+    IMFMediaTypeHandler *h = NULL;
+    IMFMediaType *mt = NULL;
+    IMFPresentationTimeSource *ts = NULL;
+    memset(&g_audio, 0, sizeof g_audio);
+    HRESULT hr = MFCreateAudioRenderer(NULL, &g_audio.sink);
+    CHECK(hr == S_OK && g_audio.sink, "MFCreateAudioRenderer %#lx", hr);
+    if (!g_audio.sink) return FALSE;
+    IMFMediaSink_GetStreamSinkByIndex(g_audio.sink, 0, &g_audio.ss);
+    IMFStreamSink_GetMediaTypeHandler(g_audio.ss, &h);
+    IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt);
+    hr = IMFMediaTypeHandler_SetCurrentMediaType(h, mt);
+    CHECK(hr == S_OK, "SetCurrentMediaType %#lx", hr);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &g_audio.align);
+    IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &g_audio.rate);
+    IMFMediaType_Release(mt);
+    IMFMediaTypeHandler_Release(h);
+    MFCreatePresentationClock(&g_audio.clock);
+    IMFMediaSink_QueryInterface(g_audio.sink, &IID_IMFPresentationTimeSource, (void **)&ts);
+    hr = IMFPresentationClock_SetTimeSource(g_audio.clock, ts);
+    CHECK(hr == S_OK, "SetTimeSource %#lx", hr);
+    IMFPresentationTimeSource_Release(ts);
+    hr = IMFMediaSink_SetPresentationClock(g_audio.sink, g_audio.clock);
+    CHECK(hr == S_OK, "SetPresentationClock %#lx", hr);
+    CHECK(g_audio.rate <= 48000 && g_audio.align <= 8, "%u Hz, %u bytes", g_audio.rate, g_audio.align);
+    return g_audio.rate <= 48000 && g_audio.align <= 8;
+}
+static void audio_close(void)
+{
+    if (g_audio.sink) IMFMediaSink_Shutdown(g_audio.sink);
+    if (g_audio.ss) IMFStreamSink_Release(g_audio.ss);
+    if (g_audio.sink) IMFMediaSink_Release(g_audio.sink);
+    if (g_audio.clock) IMFPresentationClock_Release(g_audio.clock);
+}
+/* everything before a marker was played `least` and 3000 ms from `t0` */
+static void audio_marker(ULONGLONG t0, int least)
+{
+    HRESULT hr = IMFStreamSink_PlaceMarker(g_audio.ss, MFSTREAMSINK_MARKER_ENDOFSEGMENT, NULL, NULL);
+    CHECK(hr == S_OK, "PlaceMarker %#lx", hr);
+    for (MediaEventType type = 0; type != MEStreamSinkMarker;) {
+        IMFMediaEvent *e = NULL;
+        if (IMFStreamSink_GetEvent(g_audio.ss, MF_EVENT_FLAG_NO_WAIT, &e) == S_OK) { IMFMediaEvent_GetType(e, &type); IMFMediaEvent_Release(e); }
+        else if (GetTickCount64() - t0 > 3000) { CHECK(FALSE, "the end marker never comes"); return; }
+        else Sleep(5);
+    }
+    int ms = (int)(GetTickCount64() - t0);
+    CHECK(ms >= least, "the end marker comes after %d ms, not %d", ms, least);
+}
+static void render_next(void)
+{
+    audio_sample(&g_next, 0, 200);
+    CHECK(WaitForSingleObject(g_next.rendered, 3000) == WAIT_OBJECT_0, "the first sample after the start is not rendered");
+}
+/* a sample is rendered while OnClockStart is still at work (here: in the Release of a sample from before): the renderer's
+ * clock has started by then. It used to be reset afterwards, the sound was lost and playback hung. */
+static void part_audio_start_order(void)
+{
+    static Silence old, more;
+    for (int i = 0; i < 2; i++) {
+        if (audio_open()) {
+            IMFPresentationClock_Start(g_audio.clock, 0);
+            old = (Silence){ .gone = render_next };
+            g_next = (Silence){ .rendered = CreateEventW(NULL, FALSE, FALSE, NULL) };
+            audio_sample(&old, 60000, 100);
+            ULONGLONG t0 = GetTickCount64();
+            HRESULT hr = IMFPresentationClock_Start(g_audio.clock, 0);
+            CHECK(hr == S_OK && old.refs == 0, "Start %#lx, %ld references to the old sample", hr, old.refs);
+            if (i) audio_sample(&more, 200, 100);
+            audio_marker(t0, i ? 280 : 180);
+            CloseHandle(g_next.rendered);
+        }
+        audio_close();
+    }
+}
+/* no audio for a while: the clock goes on through the silence */
+static void part_audio_gap(void)
+{
+    static Silence a, b;
+    if (audio_open()) {
+        ULONGLONG t0 = GetTickCount64();
+        IMFPresentationClock_Start(g_audio.clock, 0);
+        audio_sample(&a, 0, 100);
+        audio_sample(&b, 500, 100);
+        audio_marker(t0, 580);
+    }
+    audio_close();
+}
+/* a pause in the middle of a sample longer than the device's buffer: the rest is played after it */
+static void part_audio_pause_inside(void)
+{
+    static Silence a;
+    if (audio_open()) {
+        ULONGLONG t0 = GetTickCount64();
+        IMFPresentationClock_Start(g_audio.clock, 0);
+        audio_sample(&a, 0, 1500);
+        Sleep(200);
+        HRESULT hr = IMFPresentationClock_Pause(g_audio.clock);
+        CHECK(hr == S_OK, "Pause %#lx", hr);
+        Sleep(300);
+        hr = IMFPresentationClock_Start(g_audio.clock, 0x7fffffffffffffffLL);
+        CHECK(hr == S_OK, "Start %#lx", hr);
+        audio_marker(t0, 1700);
+    }
+    audio_close();
+}
+
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
@@ -1752,6 +1908,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
     P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
+    P(audio_start_order), P(audio_gap), P(audio_pause_inside),
 };
 
 int main(int argc, char **argv)
@@ -1768,6 +1925,7 @@ int main(int argc, char **argv)
         g_part = g_parts[i].name;
         g_parts[i].fn();
     }
+    CHECK(*g_part, "no part '%s'", argc > 1 ? argv[1] : "");
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (!g_fail) printf("wave_1440_media_lock_faults OK\n");
     fflush(stdout);

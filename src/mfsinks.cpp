@@ -206,6 +206,8 @@ public:
     /* may an end-of-segment marker be answered: everything rendered before it is presented */
     virtual bool marker_ready(LONGLONG now) { (void)now; return true; }
     virtual void set_type(IMFMediaType_ *) {}
+    /* The clock's changes: a time source gets them under the sink lock together with the sink's new state, or the
+     * presenter renders for the old one in between. The grabber calls the program and gets them after it. */
     virtual void clock_start(LONGLONG, LONGLONG) {}
     virtual void clock_stop() {}
     virtual void clock_pause() {}
@@ -1250,6 +1252,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
                 sink->timer_gen_++;
             }
         }
+        if (sink->r_->time_source()) sink->r_->clock_start(system, offset);
         sink->state_ = Sink::RUNNING;
         if (sar_no_clock) {
             sink->stream_.event(MEStreamSinkStarted, MF_E_NOT_INITIALIZED);
@@ -1279,7 +1282,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     t.reset();
     if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
     sink->schedule_timer();
-    sink->r_->clock_start(system, offset);
+    if (!sink->r_->time_source()) sink->r_->clock_start(system, offset);
     return S_OK;
 }
 HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
@@ -1291,6 +1294,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && !sink->current_) return MF_E_NOT_INITIALIZED;
+        if (sink->r_->time_source()) sink->r_->clock_stop();
         sink->state_ = Sink::STOPPED;
         sink->preroll_samples_ = 0;
         sink->preroll_dur_ = 0;
@@ -1311,7 +1315,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
     t.reset();
     sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
-    sink->r_->clock_stop();
+    if (!sink->r_->time_source()) sink->r_->clock_stop();
     return S_OK;
 }
 HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
@@ -1321,10 +1325,11 @@ HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source() && (!sink->current_ || sink->state_ != Sink::RUNNING))
             return MF_E_INVALID_STATE_TRANSITION;
+        if (sink->r_->time_source()) sink->r_->clock_pause();
         sink->state_ = Sink::PAUSED;
         sink->stream_.event(MEStreamSinkPaused);
     }
-    sink->r_->clock_pause();
+    if (!sink->r_->time_source()) sink->r_->clock_pause();
     return S_OK;
 }
 HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
@@ -1335,6 +1340,7 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
         if (sink->r_->time_source() && !sink->current_) return MF_E_NOT_INITIALIZED;
         int scrub_cnt = sink->scrub_samples_;
         sink->scrub_samples_ = 0;
+        if (sink->r_->time_source()) sink->r_->clock_restart();
         sink->state_ = Sink::RUNNING;
         if (sink->r_->time_source() && scrub_cnt > 0) {
             for (int i = 0; i < scrub_cnt; ++i) {
@@ -1352,7 +1358,7 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
         sink->wake();
     }
     sink->schedule_timer();
-    sink->r_->clock_restart();
+    if (!sink->r_->time_source()) sink->r_->clock_restart();
     return S_OK;
 }
 HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
@@ -1360,12 +1366,13 @@ HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (sink->r_->time_source()) sink->r_->clock_rate(rate);
         sink->clock_rate_ = rate;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_R4; pv.fltVal = rate;
         sink->stream_.event(MEStreamSinkRateChanged, S_OK, &pv);
     }
-    sink->r_->clock_rate(rate);
+    if (!sink->r_->time_source()) sink->r_->clock_rate(rate);
     return S_OK;
 }
 
@@ -1751,7 +1758,10 @@ public:
     DWORD mask_ = 3;
     bool playing_ = false, shut_down_ = false, eos_seen_ = false;
     DWORD ts_state_ = MFCLOCK_STATE_INVALID;
-    LONGLONG ts_start_mono_ = 0, ts_start_off_ = 0, ts_paused_ = 0, rendered_end_ = 0;
+    LONGLONG ts_start_mono_ = 0, ts_start_off_ = 0, ts_paused_ = 0;
+    LONGLONG rendered_end_ = 0;   /* the clock waits here for more audio */
+    unsigned gen_ = 0, render_gen_ = 0;   /* starts and stops; the one in which due() said RENDER */
+    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* for a render() that waits out a pause */
     float clock_rate_ = 1.0f;
     LONGLONG end_ = 0;   /* presentation time at the end of the audio written so far */
     float master_ = 1.0f; BOOL mute_ = FALSE;
@@ -1786,6 +1796,7 @@ public:
         if (cl) { cl->Stop(); cl->Release(); }
         if (rc) rc->Release();
         cached_type_.reset();
+        pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
     }
     HRESULT open(IMFAttributes_ *attrs)
@@ -1894,6 +1905,8 @@ public:
         if (shut_down_ || !client_) return DROP;
         if (clock_rate_ == 0.0f) { *wait = 5; return WAIT; }
         if (clock_rate_ != 1.0f) return t <= now ? DROP : (*wait = 5, WAIT);   /* other rates play muted */
+        /* no audio up to t (a gap, or a device that took nothing): silence, and the clock goes on */
+        if (t > rendered_end_) rendered_end_ = t;
         UINT32 pad = 0;
         client_->GetCurrentPadding(&pad);
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
@@ -1901,6 +1914,7 @@ public:
         UINT frames = len / (in_bits_ / 8 * channels_);
         /* a sample bigger than the whole buffer is written in pieces (render): it waits only for an empty buffer */
         if (t > now + lead + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
+        render_gen_ = gen_;
         return RENDER;
     }
     void render(IMFSample_ *s) override
@@ -1912,14 +1926,15 @@ public:
         LONGLONG t = 0;
         s->GetSampleTime(&t);
         /* in pieces of the buffer's free room: a sample longer than the buffer (over a second) never fits at once;
-         * lock_ is dropped while the queued audio plays so the clock calls are not held up; Shutdown ends the loop
-         * through abort(), a device error (unplugged) ends it at once */
+         * lock_ is dropped while the queued audio plays so the clock calls are not held up. A pause is waited out; a
+         * stop or a new start drops the rest, Shutdown ends the loop through abort(), a device error (unplugged) at once */
         UINT done = 0, frames = 0, bpf = 0;
         for (;;) {
             {
                 tt::UnwindLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p) break;
-                if (done && !playing_) break;   /* paused or stopped mid-sample: the rest is dropped, never waited for */
+                if (gen_ != render_gen_) break;
+                if (ts_state_ == MFCLOCK_STATE_PAUSED) { pthread_cond_wait(&cond_, &lock_); continue; }
                 if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
                 else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
                 UINT32 pad = 0;
@@ -1994,6 +2009,8 @@ public:
         eos_seen_ = false;
         end_ = 0;
         rendered_end_ = ts_start_off_;
+        gen_++;
+        pthread_cond_broadcast(&cond_);
     }
     void clock_stop() override
     {
@@ -2009,6 +2026,8 @@ public:
         eos_seen_ = false;
         end_ = 0;
         rendered_end_ = 0;
+        gen_++;
+        pthread_cond_broadcast(&cond_);
     }
     void clock_pause() override
     {
@@ -2024,6 +2043,7 @@ public:
         ts_start_mono_ = mono_100ns();
         ts_start_off_ = ts_paused_;
         ts_state_ = MFCLOCK_STATE_RUNNING;
+        pthread_cond_broadcast(&cond_);
         if (!shut_down_ && client_ && !playing_) {
             if (client_->Start() >= 0) playing_ = true;
         }
@@ -2039,7 +2059,7 @@ public:
         clock_rate_ = r;
     }
     bool time_source() override { return true; }
-    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; }
+    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; pthread_cond_broadcast(&cond_); }
     void shutdown() override
     {
         tt::ScopedLock l(lock_);
