@@ -773,8 +773,8 @@ std::set<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under
 class FuncDrvUse {
     FuncDrv *fd_ = nullptr;
 public:
-    tt::SharedUndo on_unwind;   /* an exception out of the program's driver: acmDriverRemove waits for users */
-    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : fd_(use(h)), on_unwind(fd_, unuse) {}
+    tt::UnwindUndo on_unwind;   /* an exception out of the program's driver: acmDriverRemove waits for users */
+    __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : fd_(use(h)), on_unwind(fd_, unuse, true) {}
     ~FuncDrvUse() { unuse(fd_); }
     static FuncDrv *use(HANDLE h)
     {
@@ -1593,6 +1593,10 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
             fd->remover = me;
             fd->removes++;
             while (fd->users) pthread_cond_wait(&idle, &lock);
+            if (fd->opens) {   /* one of them was an acmDriverOpen (bug: its HACMDRIVER kept a driver that was freed) */
+                if (!--fd->removes) { fd->remover = nullptr; pthread_cond_broadcast(&idle); }
+                return MMSYSERR_ALLOCATED;
+            }
         } else if (drv_id(hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
@@ -1601,7 +1605,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
         }
     }
     {
-        tt::SharedUndo on_unwind(fd, remove_done);
+        tt::UnwindUndo on_unwind(fd, remove_done, true);
         for (UINT msg = 0x0004 /* DRV_CLOSE */; msg <= 0x0006 /* DRV_DISABLE, DRV_FREE */; msg++) {
             { tt::ScopedLock l(lock); if (fd->gone) break; fd->closing = msg == 0x0004; }
             fd->proc(msg == 0x0004 ? fd->drv_id : 0, hadid, msg, 0, 0);
