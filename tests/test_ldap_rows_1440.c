@@ -2,7 +2,7 @@
  * RECORDED (tools/win_probe/sweep150_oracle.c, rows q1440.timeout.*, q1440.tls.*, q1440.udp.*, q1440.unbind.*, x64 = x86; its times
  * are shorter here) unless a check says otherwise. The server counts its connections and writes down what reaches it in clear text:
  * no automatic new connection may have less protection, or another identity, than the one before it.
- * usage: test_ldap_rows_1440.exe [TLSPORT | limit]   (the TLS 1.3 port of tests/tls_duplex.py: only what needs a TLS server; limit:
+ * usage: test_ldap_rows_1440.exe [TLSPORT | limit | part N]   (the TLS 1.3 port of tests/tls_duplex.py: only what needs a TLS server; limit:
  * what ends with the time limit of ldap_start_tls_s, with TITANIA_TEST_HOOKS=1 TITANIA_TEST_LDAP_STARTTLS_MS=300) */
 #include <winsock2.h>
 #include <windows.h>
@@ -237,14 +237,15 @@ static ULONG search(struct l_timeval *t)
 static ULONG start_search(void) { return ldap_searchA(g_ld, "o=q", LDAP_SCOPE_BASE, "(objectClass=*)", NULL, 0); }
 
 /* ---- a time limit ends at once, inside a reply or before it: LDAP_TIMEOUT, an abandon, and the same connection and bind go on ---- */
-static void timeout_rows(void)
+static void timeout_rows(int part)   /* 0 to 2: every third case */
 {
     static const struct { const char *name; int mode; ULONG rc; const char *log; } row[] = {
         { "answer_comes", NORMAL, LDAP_SUCCESS, " c1:bind c1:search c1:compare c1:compare" },
         { "no_answer", NOTHING, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" },
         { "6_bytes_rest_after_1.8_s", REST_LATER, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" },
         { "2_bytes_every_0.5_s", DRIP, LDAP_TIMEOUT, " c1:bind c1:search c1:abandon c1:compare c1:compare" } };
-    for (int i = 0; i < 4; i++) for (int wait = 0; wait < 2; wait++) {
+    for (int n = part; n < 8; n += 3) {
+        const int i = n / 2, wait = n % 2;
         struct l_timeval t = { row[i].rc ? 0 : 3, 200000 };
         bound_session(row[i].name);
         g_mode = row[i].mode;
@@ -260,6 +261,7 @@ static void timeout_rows(void)
         check_log(row[i].name, row[i].log);
         end_session();
     }
+    if (part < 2) return;
     /* the rest never comes (on Windows the row "6_bytes_then_nothing" did not come back): a call with a time limit still ends */
     struct l_timeval t = { 0, 200000 };
     bound_session("6_bytes_then_nothing");
@@ -501,6 +503,19 @@ static void reconnect_rows(void)
         CHECK(connections() == 1 + reconnects, "lost with a bind (auto reconnect %d): %ld connections", reconnects, g_conns);
         end_session();
     }
+    /* RECORDED: q1440.ldap.lost.bound.bind.AUTO_RECONNECT_*: a bind as the first call behind the loss fails, then there is no bind */
+    for (int reconnects = 1; reconnects >= 0; reconnects--) {
+        new_session(0);
+        if (!reconnects) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_AUTO_RECONNECT, &off) == LDAP_SUCCESS, "LDAP_OPT_AUTO_RECONNECT");
+        ULONG b1 = bind_secret();
+        lose();
+        ULONG b2 = bind_secret(), c1 = compare();
+        CHECK(b1 == LDAP_SUCCESS && b2 == (reconnects ? LDAP_UNAVAILABLE : LDAP_SERVER_DOWN) && c1 == (reconnects ? LDAP_COMPARE_TRUE : LDAP_SERVER_DOWN),
+              "a bind behind the loss (auto reconnect %d): bind %lu, then %lu, compare %lu", reconnects, b1, b2, c1);
+        check_log("a bind behind the loss", reconnects ? " c1:bind c2:compare" : " c1:bind");
+        CHECK(!reconnects || (bind_secret() == LDAP_SUCCESS && compare() == LDAP_COMPARE_TRUE), "the bind after that one");
+        end_session();
+    }
     /* not recorded: a server that refuses the bind now is asked once, and one with another name never sees the password */
     for (int host = 0; host < 2; host++) {
         char *other = "127.0.0.1";
@@ -557,13 +572,52 @@ static void lost_rows(void)
         end_session();
     }
 
-    /* LDAP_OPT_SSL set on a connection in clear text: no further request goes out in clear text, on this one or another */
+    /* RECORDED: q1440.ldap.LDAP_OPT_SSL.on.*: refused on an open connection in clear text, which stays as it is; set before the
+     * connection it counts for that one (this server speaks no TLS: it sees the hello) */
+    for (int connects = 0; connects < 2; connects++) {
+        ULONG v = 0xDEAD;
+        new_session(0);
+        if (connects) CHECK((rc = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "ldap_connect: %lu", rc);
+        CHECK((rc = ldap_simple_bind_sA(g_ld, "cn=q", "p")) == LDAP_SUCCESS, "bind: %lu", rc);
+        CHECK((rc = ldap_set_optionW(g_ld, LDAP_OPT_SSL, &on)) == LDAP_UNWILLING_TO_PERFORM, "LDAP_OPT_SSL on an open connection: %lu", rc);
+        CHECK((rc = ldap_get_optionW(g_ld, LDAP_OPT_SSL, &v)) == LDAP_SUCCESS && v == 0, "LDAP_OPT_SSL after that: %lu, %lu", rc, v);
+        c1 = compare(); rc = ldap_simple_bind_sA(g_ld, "cn=q", "p");
+        CHECK(c1 == LDAP_COMPARE_TRUE && rc == LDAP_SUCCESS, "LDAP_OPT_SSL refused: compare %lu, bind %lu", c1, rc);
+        check_log("LDAP_OPT_SSL refused", " c1:bind c1:compare c1:bind");
+        end_session();
+    }
     new_session(0);
-    c1 = compare();
-    CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SSL, &on) == LDAP_SUCCESS, "LDAP_OPT_SSL");
-    c2 = compare();
-    CHECK(c1 == LDAP_COMPARE_TRUE && c2 == LDAP_SERVER_DOWN, "LDAP_OPT_SSL later: %lu, then %lu", c1, c2);
-    check_log("LDAP_OPT_SSL later", " c1:compare c2:not_ldap_16");
+    CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SSL, &on) == LDAP_SUCCESS, "LDAP_OPT_SSL before the connection");
+    c1 = bind_secret(); c2 = compare();
+    CHECK(c1 == LDAP_SERVER_DOWN && c2 == LDAP_SERVER_DOWN && !password_seen(), "LDAP_OPT_SSL before the connection: bind %lu, compare %lu", c1, c2);
+    check_log("LDAP_OPT_SSL before the connection", " c1:not_ldap_16 c2:not_ldap_16");
+    end_session();
+
+    /* not recorded (question 266): ldap_start_tls_s finds no server. When there is one, no request goes out in clear text before the
+     * server has answered a StartTLS; here it refuses one, and that is recorded: the connection goes on */
+    char gone[40], here[40], *host = gone;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    SOCKET unused = socket(AF_INET, SOCK_STREAM, 0);   /* (bound, but it does not listen) */
+    CHECK(!bind(unused, (void *)&a, sizeof a) && !getsockname(unused, (void *)&a, &al), "bind");
+    sprintf(gone, "127.0.0.1:%d", ntohs(a.sin_port));
+    sprintf(here, "127.0.0.1:%d", g_port);
+    new_session(0);
+    CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &host) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+    CHECK((rc = ldap_start_tls_sA(g_ld, NULL, NULL, NULL, NULL)) == LDAP_SERVER_DOWN, "StartTLS without a server: %lu", rc);
+    host = here;
+    CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &host) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+    rc = bind_secret(); c1 = compare(); c2 = ldap_connect(g_ld, NULL);
+    ULONG b2 = bind_secret();
+    CHECK(rc == LDAP_SERVER_DOWN && c1 == LDAP_SERVER_DOWN && c2 == LDAP_SUCCESS && b2 == LDAP_SERVER_DOWN,
+          "after StartTLS without a server: bind %lu, compare %lu, connect %lu, bind %lu", rc, c1, c2, b2);
+    CHECK(connections() == 1 && !g_raw_n, "after StartTLS without a server: %ld connections, %d bytes", g_conns, g_raw_n);
+    g_mode = REFUSE;
+    CHECK((rc = ldap_start_tls_sA(g_ld, NULL, NULL, NULL, NULL)) == LDAP_OTHER, "StartTLS again: %lu", rc);
+    g_mode = NORMAL;
+    CHECK((rc = bind_secret()) == LDAP_SUCCESS && (c1 = compare()) == LDAP_COMPARE_TRUE, "after a refused StartTLS: bind %lu, compare %lu", rc, c1);
+    check_log("StartTLS without a server", " c1:extended c1:bind c1:compare");
+    closesocket(unused);
     end_session();
 
     /* an asynchronous search: its messages one by one, then all at once */
@@ -635,16 +689,25 @@ static void tls_rows(void)
 {
     ULONG off = 0, code, rc;
 
-    /* a TLS connection is lost, and the program has switched LDAP_OPT_SSL off meanwhile: the new one is TLS as well */
+    /* a TLS connection is lost, and the program has switched LDAP_OPT_SSL off meanwhile: the new one is TLS as well. While it is open
+     * the option is refused (RECORDED: q1440.ldap.LDAP_OPT_SSL.off.open_LDAPS_connection) */
     for (int i = 0; i < 2; i++) {
         new_session(1);
         g_mode = RELAY;
         CHECK((rc = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "TLS connection: %lu", rc);
-        if (i) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SSL, &off) == LDAP_SUCCESS, "LDAP_OPT_SSL");
+        ULONG v = 0xDEAD, id = 0;
+        CHECK((rc = ldap_set_optionW(g_ld, LDAP_OPT_SSL, &off)) == LDAP_UNWILLING_TO_PERFORM && ldap_get_optionW(g_ld, LDAP_OPT_SSL, &v) == LDAP_SUCCESS && v == 1, "LDAP_OPT_SSL on an open connection: %lu, then %lu", rc, v);
         two_compares("over TLS", LDAP_COMPARE_TRUE);
+        if (i) id = start_search();   /* (it waits for a second request and hears of the end) */
         g_cut = 1;
         Sleep(100);
         g_cut = 0;
+        if (i) {
+            LDAPMessage *res = NULL;
+            struct l_timeval t = { 1, 0 };
+            CHECK((rc = ldap_result(g_ld, id, LDAP_MSG_ALL, &t, &res)) == ~0u && !res, "a search on a lost TLS connection: %lx", rc);
+            CHECK((rc = ldap_set_optionW(g_ld, LDAP_OPT_SSL, &off)) == LDAP_SUCCESS, "LDAP_OPT_SSL on a lost connection: %lu", rc);
+        }
         two_compares("after a lost TLS connection", LDAP_COMPARE_TRUE);
         check_log("a lost TLS connection", " c1:tls c2:tls");
         end_session();
@@ -677,7 +740,8 @@ static void tls_rows(void)
     check_log("a lost StartTLS connection", " c1:plain c1:tls");
     end_session();
 
-    /* ldap_stop_tls_s: the server still sends something over TLS, then its close_notify; behind that plain LDAP goes on */
+    /* ldap_stop_tls_s after StartTLS: nothing goes out in clear text behind it, the connection is closed (inferred, question 265: on
+     * Windows it did not come back from that server; this one would answer in clear text) */
     new_session(0);
     g_mode = RELAY;
     CHECK((rc = ldap_start_tls_sA(g_ld, &code, NULL, NULL, NULL)) == LDAP_SUCCESS, "StartTLS: %lu", rc);
@@ -688,10 +752,32 @@ static void tls_rows(void)
     LDAPMessage *res = NULL;
     struct l_timeval tv = { 0, 300000 };
     CHECK(id != ~0u && (rc = ldap_result(g_ld, id, LDAP_MSG_ALL, &tv, &res)) == ~0u && !res, "the search before ldap_stop_tls_s: %lx", rc);
-    for (int i = 0; i < 2; i++) CHECK((rc = compare()) == LDAP_COMPARE_TRUE, "request %d after ldap_stop_tls_s: %lu", i, rc);
+    CHECK((rc = bind_secret()) == LDAP_SERVER_DOWN, "a bind after ldap_stop_tls_s: %lu", rc);
+    for (int i = 0; i < 2; i++) CHECK((rc = compare()) == LDAP_SERVER_DOWN, "request %d after ldap_stop_tls_s: %lu", i, rc);
     CHECK(connections() == 1, "ldap_stop_tls_s: %ld connections", g_conns);
-    check_log("ldap_stop_tls_s", " c1:plain c1:tls c1:plain");
+    for (int i = 0; i < 300 && g_live; i++) Sleep(10);
+    CHECK(!g_live, "ldap_stop_tls_s: the connection is still open");
+    check_log("ldap_stop_tls_s", " c1:plain c1:tls");
     end_session();
+}
+
+/* most of this test is waiting: its parts run side by side, each a process with a server of its own */
+enum { PARTS = 7 };
+static void run_parts(const char *exe)
+{
+    PROCESS_INFORMATION pi[PARTS];
+    for (int i = 0; i < PARTS; i++) {
+        STARTUPINFOA si = { .cb = sizeof si };
+        char cmd[MAX_PATH + 20];
+        snprintf(cmd, sizeof cmd, "\"%s\" part %d", exe, i);
+        if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi[i])) { CHECK(0, "part %d: CreateProcess %lu", i, GetLastError()); pi[i].hProcess = NULL; }
+    }
+    for (int i = 0; i < PARTS; i++) if (pi[i].hProcess) {
+        DWORD rc = 0xDEAD, w = WaitForSingleObject(pi[i].hProcess, 30000);
+        GetExitCodeProcess(pi[i].hProcess, &rc);
+        CHECK(w == WAIT_OBJECT_0 && rc == 0, "part %d failed: %lx, exit code %lx", i, w, rc);
+        if (w) TerminateProcess(pi[i].hProcess, 1);
+    }
 }
 
 int main(int argc, char **argv)
@@ -699,23 +785,22 @@ int main(int argc, char **argv)
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     start_server();
-    if (argc > 1 && !strcmp(argv[1], "limit")) {
+    if (argc > 2) {   /* (from run_parts) */
+        int part = atoi(argv[2]);
+        if (part < 3) timeout_rows(part);
+        if (part == 3) { starttls_rows(); open_starttls_rows(); }
+        if (part == 4) unbind_rows();
+        if (part == 5) udp_rows();
+        if (part == 6) { reconnect_rows(); lost_rows(); }
+    } else if (argc > 1 && !strcmp(argv[1], "limit")) {
         HANDLE late = CreateThread(NULL, 0, late_yes, NULL, 0, NULL);
         limit_rows();
         CHECK(WaitForSingleObject(late, 9000) == WAIT_OBJECT_0, "StartTLS without an answer does not come back");
     } else if (argc > 1) {
         g_tls_port = atoi(argv[1]);
         tls_rows();
-    } else {
-        timeout_rows();
-        starttls_rows();
-        open_starttls_rows();
-        unbind_rows();
-        udp_rows();
-        reconnect_rows();
-        lost_rows();
-    }
-    if (!g_fail) printf("test_ldap_rows_1440: all OK\n");
+    } else run_parts(argv[0]);
+    if (!g_fail && argc < 3) printf("test_ldap_rows_1440: all OK\n");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_fail != 0);
     return 1;
