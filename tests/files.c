@@ -2103,7 +2103,7 @@ static void test_rename(void)
     SCHECK(!rename_by_handle(h, FileRenameInfo, 0, L"ren_d.bin") && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(h);
     h = CreateFileA("ren_c.bin", GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
-    SCHECK(rename_by_handle(h, FileRenameInfo, 0, L"ren_d.bin") && gone("ren_c.bin") && exists("ren_d.bin"));   /* a bare name: same directory */
+    SCHECK(rename_by_handle(h, FileRenameInfo, 0, L"ren_d.bin") && gone("ren_c.bin") && exists("ren_d.bin"));   /* a bare name: the current directory */
     WCHAR fullw[MAX_PATH]; GetFullPathNameW(L"ren_e.bin", MAX_PATH, fullw, NULL);
     SCHECK(rename_by_handle(h, FileRenameInfo, 0, fullw) && gone("ren_d.bin") && exists("ren_e.bin"));
     make_file("ren_f.bin");

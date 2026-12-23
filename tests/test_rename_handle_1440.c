@@ -4,7 +4,8 @@
  * bare name goes to the current directory (bug: to the file's own), a RootDirectory is refused. NtSetInformationFile counts: a NUL
  * in the counted name is an error (bug: "there<NUL>ev" replaced the file "there").
  * Recorded on Windows 11 26100, x64 = x86: sweep205 rename.* (names: part BN of RUN16-ANSWERS.md), sweep194 rename.* (nul_places and
- * counted: part BG), sweep116 devnames.*.FileRenameInfo (devices). edge: our own promise for a name without an end.
+ * counted: part BG; its bare names ran with the current directory on another drive, 0/17, that they succeed on one drive follows from sweep205),
+ * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -194,8 +195,9 @@ static void counted(int cls)
 static void devices(void)
 {
     static const struct { const WCHAR *pre, *n; DWORD err; } c[] = { { L"", L"nul", 17 }, { L"", L"conin$", 17 }, { L"", L"con", 87 }, { L"", L"aux", 2 }, { L"", L"com1", 2 }, { L"", L"lpt1", 2 }, { L"", L"nul.txt", 0 },
-        { L"", L"com0", 0 }, { L"%ls\\", L"nul", 17 }, { L"%ls\\", L"con", 0 }, { L"%ls\\", L"com1", 0 }, { L"\\\\?\\%ls\\", L"nul", 0 } };
-    for (int i = 0; i < 12; i++) {
+        { L"", L"com0", 0 }, { L"%ls\\", L"nul", 17 }, { L"%ls\\", L"con", 0 }, { L"%ls\\", L"com1", 0 }, { L"\\\\?\\%ls\\", L"nul", 0 },
+        { L"", L"\\??\\PhysicalDrive0", 3 } };   /* (this one is not recorded: a device without a recording stays what it was) */
+    for (int i = 0; i < 13; i++) {
         HANDLE h = fresh(DELETE); char what[40], leaf[20]; WCHAR *t = R->Name;
         int n = _snwprintf(t, MAX_PATH, c[i].pre, D);
         wcscpy(t + n, c[i].n); R->Length = (ULONG)wcslen(t) * 2;

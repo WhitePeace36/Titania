@@ -2273,9 +2273,12 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
             std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
             if (istarts(dst, "\\\\.\\")) {   /* a device, what "nul" and "C:\dir\nul" are, is no new name (sweep116 devnames.*; bug: a file "nul") */
-                bool port = istarts(dst, "\\\\.\\COM") || istarts(dst, "\\\\.\\LPT") || istarts(dst, "\\\\.\\AUX") || istarts(dst, "\\\\.\\PRN");
-                bool con = dst.size() == 7 && istarts(dst, "\\\\.\\CON"), volume = dst.back() == u':';
-                return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : (NTSTATUS_)0xC00000D4; /* STATUS_NOT_SAME_DEVICE */
+                const std::u16string dev = dst.substr(4);
+                auto is = [&](const char *d) { return dev.size() == strlen(d) && istarts(dev, d); };
+                bool port = is("AUX") || is("PRN") || (dev.size() == 4 && (istarts(dev, "COM") || istarts(dev, "LPT")));
+                bool con = is("CON"), volume = dev.size() == 2 && dev[1] == u':';
+                bool other = is("NUL") || is("CONIN$") || is("CONOUT$") || is("pipe") || istarts(dev, "pipe\\");
+                return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : other ? (NTSTATUS_)0xC00000D4 /* STATUS_NOT_SAME_DEVICE */ : ST_OBJECT_PATH_NOT_FOUND;
             }
             extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
             char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1);
