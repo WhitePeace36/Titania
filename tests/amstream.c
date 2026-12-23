@@ -385,9 +385,27 @@ out:
 }
 
 /* the stream pin driven by this thread: a peer the stream only stores, samples handed straight to Receive */
+static ULONG WINAPI fake_seek_ref(IMediaSeeking *t) { (void)t; return 1; }
+static HRESULT WINAPI fake_seek_duration(IMediaSeeking *t, LONGLONG *d) { (void)t; *d = 10000000; return S_OK; }
+static HRESULT WINAPI fake_seek_qi(IMediaSeeking *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI fake_seek_format(IMediaSeeking *t, const GUID *f) { (void)t; return IsEqualGUID(f, &TIME_FORMAT_MEDIA_TIME) ? S_OK : S_FALSE; }
+static HRESULT WINAPI fake_seek_set_format(IMediaSeeking *t, const GUID *f) { (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI fake_seek_caps(IMediaSeeking *t, DWORD *c) { (void)t; *c = 0; return S_OK; }
+static HRESULT WINAPI fake_seek_position(IMediaSeeking *t, LONGLONG *p) { (void)t; *p = 0; return S_OK; }
+static HRESULT WINAPI fake_seek_positions(IMediaSeeking *t, LONGLONG *c, DWORD cf, LONGLONG *s, DWORD sf) { (void)t; (void)c; (void)cf; (void)s; (void)sf; return S_OK; }
+static HRESULT WINAPI fake_seek_get_rate(IMediaSeeking *t, double *r) { (void)t; *r = 1; return S_OK; }
+static HRESULT WINAPI fake_seek_preroll(IMediaSeeking *t, LONGLONG *p) { (void)t; *p = 0; return S_OK; }
+static IMediaSeekingVtbl fake_seek_vtbl = { .QueryInterface = fake_seek_qi, .AddRef = fake_seek_ref, .Release = fake_seek_ref,
+                                            .GetCapabilities = fake_seek_caps, .IsFormatSupported = fake_seek_format,
+                                            .IsUsingTimeFormat = fake_seek_format, .SetTimeFormat = fake_seek_set_format,
+                                            .GetDuration = fake_seek_duration, .GetStopPosition = fake_seek_duration,
+                                            .GetCurrentPosition = fake_seek_position, .SetPositions = fake_seek_positions,
+                                            .GetRate = fake_seek_get_rate, .GetPreroll = fake_seek_preroll };   /* the rest is never called */
+static IMediaSeeking fake_seek = { &fake_seek_vtbl };
 static HRESULT WINAPI fake_pin_qi(IPin *t, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IPin)) { *out = t; return S_OK; }
+    if (IsEqualIID(iid, &IID_IMediaSeeking)) { *out = &fake_seek; return S_OK; }
     *out = NULL;
     return E_NOINTERFACE;
 }
@@ -408,6 +426,7 @@ static void test_async(void)
     IMemInputPin *mem = NULL;
     IMemAllocator *alloc = NULL;
     IMediaSample *media = NULL;
+    IMediaStreamFilter *filter = NULL;
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), eos = NULL;
     VIDEOINFOHEADER vih;
     AM_MEDIA_TYPE mt;
@@ -443,8 +462,9 @@ static void test_async(void)
     if (!media) goto out;
     CHECK_HR(IMediaSample_SetActualDataLength(media, req.cbBuffer), S_OK);
 
-    /* a stopped renderer refuses samples */
-    CHECK_HR(IMemInputPin_Receive(mem, media), VFW_E_WRONG_STATE);
+    /* a stopped stream takes samples and drops them (Wine's amstream.c:6349, which passes on 26100) */
+    CHECK_HR(IMemInputPin_Receive(mem, media), S_OK);
+    CHECK_HR(IDirectDrawStreamSample_CompletionStatus(sample, 0, 0), S_OK);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
 
     /* an event makes the update asynchronous; it is set when a frame lands */
@@ -482,11 +502,20 @@ static void test_async(void)
     IPin_EndOfStream(pin);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "an old end of stream completed the new run");
+    /* the event comes only after a successful SupportSeeking (Wine's amstream.c:7896 to 7945, which pass on 26100) */
+    CHECK_HR(IPin_EndOfStream(pin), S_OK);
+    if (eos) CHECK(WaitForSingleObject(eos, 100) == WAIT_TIMEOUT, "end-of-stream event without SupportSeeking");
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
+    CHECK_HR(IAMMultiMediaStream_GetFilter(mm, &filter), S_OK);
+    if (filter) CHECK_HR(IMediaStreamFilter_SupportSeeking(filter, TRUE), S_OK);
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
+    if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "an old end of stream completed the third run");
     CHECK_HR(IPin_EndOfStream(pin), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
     CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
 out:
+    if (filter) IMediaStreamFilter_Release(filter);
     if (media) IMediaSample_Release(media);
     if (alloc) { IMemAllocator_Decommit(alloc); IMemAllocator_Release(alloc); }
     if (sample) IDirectDrawStreamSample_Release(sample);
