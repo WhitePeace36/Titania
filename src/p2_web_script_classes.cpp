@@ -30214,7 +30214,7 @@ class ScriptControlObj final : public IScriptControl_ {
             struct QaContHead { ULONG cbSize; IUnknown *pClientSite; };
             struct QaCtrl { ULONG cbSize; DWORD dwMiscStatus, dwViewStatus, dwEventCookie, dwPropNotifyCookie, dwPointerActivationPolicy; };
             if (!pQaContainer || !pQaControl || !tt_mem_readable(pQaContainer, sizeof(QaContHead)) ||
-                !tt_mem_writable(pQaControl, sizeof(QaCtrl))) return E_INVALIDARG;
+                !tt_mem_writable(pQaControl, sizeof(QaCtrl))) return E_UNEXPECTED_;
             QaContHead ch{};
             memcpy(&ch, pQaContainer, sizeof ch);
             if (ch.pClientSite) p_->ole_to_.SetClientSite(ch.pClientSite);
