@@ -1,7 +1,7 @@
-/* Wave 1440 (CT-1): how a webservices.dll channel ends: a receive timeout is no end of the session, an abort does not close
+/* Wave 1440 (CT-1): how a webservices.dll channel ends: a receive timeout faults the channel, an abort does not close
  * the socket under a thread that accepts, a thread ended by TerminateThread inside an I/O holds up no close, a closed UDP channel
  * leaves its listener alone, and an answer over UDP goes to a whole address.
- * Two threads may send, two may receive on one channel; a frame given up half read is the end of the connection.
+ * Of two threads that send or receive on one channel at the same time one is refused; a frame given up half read is its end.
  * usage: test_ws_channel_end_1440.exe [timeout | abort | kill | udp | peer | opened | pairs | frame | connect | http] */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -16,6 +16,7 @@ HRESULT WINAPI WsAbortChannel(WS_CHANNEL *channel, WS_ERROR *error);   /* (not i
 #define E_ABORTED_ ((HRESULT)0x803D0004)
 #define S_END_ ((HRESULT)0x003D0001)
 #define E_INVALID_OPERATION_ ((HRESULT)0x803D0003)   /* WS_E_INVALID_OPERATION, WS_E_ENDPOINT_DISCONNECTED */
+#define E_FAULTED_ ((HRESULT)0x803D0001)   /* WS_E_OBJECT_FAULTED */
 #define E_DISCONNECTED_ ((HRESULT)0x803D0014)
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
@@ -132,7 +133,16 @@ static WS_CHANNEL *accepted(WS_LISTENER *l, ULONG timeout, SOCKET *s)
     return ch;
 }
 
-/* nothing came in time: an error, and the session goes on; its end is WS_S_END */
+static int state(WS_CHANNEL *ch)
+{
+    WS_CHANNEL_STATE st = -1;
+    WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_STATE, &st, sizeof st, NULL);
+    return st;
+}
+
+/* RECORDED (Windows 11 10.0.26100, tools/win_probe/sweep150_oracle.c, q1440.ws.ws.*). WsReceiveMessage.receive_timeout_500 and
+ * timeout_1000.receive.nothing_comes: when nothing came in time the channel is faulted, whatever comes later. The end of a
+ * session that is still open is WS_S_END */
 static void timeout_test(void)
 {
     SOCKET s;
@@ -143,6 +153,13 @@ static void timeout_test(void)
     t = GetTickCount64() - t;
     CHECK(hr == E_TIMED_OUT_ && t >= 140 && t < 1500, "a silent peer: %08lx after %lu ms", hr, (ULONG)t);
     send(s, "\7", 1, 0);   /* the end record */
+    hr = receive(ch);
+    CHECK(hr == E_FAULTED_ && state(ch) == WS_CHANNEL_STATE_FAULTED, "a receive after the timeout: %08lx, state %d", hr, state(ch));
+    closesocket(s);
+    WsFreeChannel(ch);
+
+    ch = accepted(l, 3000, &s);
+    send(s, "\7", 1, 0);
     hr = receive(ch);
     CHECK(hr == S_END_, "the end of the session: %08lx", hr);
     closesocket(s);
@@ -395,13 +412,15 @@ static void opened_test(void)
     }
 }
 
-/* two threads send whole messages on one net.tcp channel, two receive them: each arrives once and undamaged */
+/* Two threads send whole messages on one net.tcp channel, two receive them. RECORDED: WsSendMessage.two_threads: who comes while
+ * the other one is inside the call is refused with 803D0003, and what was sent arrives. (The threads ask again then.) */
 enum { PAIR_N = 300 };
 static volatile LONG g_seen[2 * PAIR_N], g_next;
 static DWORD WINAPI pair_sender(void *ch)
 {
     for (LONG v; (v = InterlockedIncrement(&g_next) - 1) < 2 * PAIR_N; ) {
-        HRESULT hr = send_value(ch, v);
+        HRESULT hr;
+        while ((hr = send_value(ch, v)) == E_INVALID_OPERATION_) SwitchToThread();
         CHECK(hr == S_OK, "message %ld of two senders: %08lx", v, hr);
         if (hr != S_OK) return 1;
     }
@@ -410,7 +429,8 @@ static DWORD WINAPI pair_sender(void *ch)
 static DWORD WINAPI pair_receiver(void *ch)
 {
     for (int i = 0, v = -1; i < PAIR_N; i++) {
-        HRESULT hr = receive_value(ch, &v);
+        HRESULT hr;
+        while ((hr = receive_value(ch, &v)) == E_INVALID_OPERATION_) SwitchToThread();
         CHECK(hr == S_OK && v >= 0 && v < 2 * PAIR_N, "message %d of a receiver: %08lx, value %d", i, hr, v);
         if (hr != S_OK) return 1;
         InterlockedIncrement(&g_seen[v]);
@@ -436,7 +456,8 @@ static void pairs_test(void)
     CHECK(!wrong, "%d of %d messages lost or doubled", wrong, 2 * PAIR_N);
     if (g_fail) return;
 
-    /* a second bare Start while the first one's message is open (INFERRED code) */
+    /* a second bare Start while the first one's message is open, an End on the wrong channel (RECORDED: WsWriteMessageStart.
+     * second_message, WsReadMessageStart.second_message.*, WsWriteMessageEnd and WsReadMessageEnd.on_another_channel) */
     WS_MESSAGE *m[4];
     int v = 7;
     for (int i = 0; i < 4; i++) {
@@ -449,7 +470,7 @@ static void pairs_test(void)
     CHECK(hr == S_OK && hr2 == E_INVALID_OPERATION_, "WsWriteMessageStart twice: %08lx %08lx", hr, hr2);
     hr = WsWriteBody(m[0], &g_body, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, NULL);
     hr2 = WsWriteMessageEnd(in, m[0], NULL, NULL);
-    CHECK(hr2 == E_INVALID_OPERATION_, "WsWriteMessageEnd on another channel: %08lx", hr2);
+    CHECK(hr2 == E_INVALIDARG, "WsWriteMessageEnd on another channel: %08lx", hr2);
     hr2 = WsWriteMessageEnd(out, m[0], NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK, "the first message goes on: %08lx %08lx", hr, hr2);
     hr = send_value(out, 8);
@@ -460,7 +481,7 @@ static void pairs_test(void)
     v = 0;
     hr = WsReadBody(m[2], &g_body, WS_READ_REQUIRED_VALUE, NULL, &v, sizeof v, NULL);
     hr2 = WsReadMessageEnd(out, m[2], NULL, NULL);
-    CHECK(hr2 == E_INVALID_OPERATION_, "WsReadMessageEnd on another channel: %08lx", hr2);
+    CHECK(hr2 == E_INVALIDARG, "WsReadMessageEnd on another channel: %08lx", hr2);
     hr2 = WsReadMessageEnd(in, m[2], NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK && v == 7, "the first message is still there: %08lx %08lx, value %d", hr, hr2, v);
     hr = receive_value(in, &v);
@@ -472,7 +493,9 @@ static void pairs_test(void)
     WsFreeListener(l);
 }
 
-/* a receive that gives up inside a frame: the next bytes are the rest of it, not a record (07 is the end record) */
+/* A receive that gives up inside a frame: the next bytes are the rest of it, not a record (07 is the end record). RECORDED:
+ * timeout_1000.receive.stops_in_the_message: 803D0006 and a faulted channel; WsReadMessageStart.second_message.nothing_there: a
+ * second receive meanwhile is refused at once */
 static void frame_test(void)
 {
     SOCKET s;
@@ -483,10 +506,12 @@ static void frame_test(void)
     start(&a, RECEIVE, NULL, ch);
     Sleep(300);
     start(&b, RECEIVE, NULL, ch);
-    WaitForSingleObject(a.th, 2000);
-    CHECK(FAILED(a.hr), "half a frame: %08lx", a.hr);
+    CHECK(WaitForSingleObject(b.th, 2000) == WAIT_OBJECT_0 && b.hr == E_INVALID_OPERATION_, "a second receive behind half a frame: %08lx", b.hr);
+    CHECK(WaitForSingleObject(a.th, 0) == WAIT_TIMEOUT, "the first receive is over: %08lx", a.hr);
+    CHECK(WaitForSingleObject(a.th, 2000) == WAIT_OBJECT_0 && a.hr == E_TIMED_OUT_, "half a frame: %08lx", a.hr);
     send(s, "\7", 1, 0);
-    CHECK(WaitForSingleObject(b.th, 2000) == WAIT_OBJECT_0 && b.hr == E_DISCONNECTED_, "a receive that waited behind half a frame: %08lx", b.hr);
+    HRESULT after = receive(ch);
+    CHECK(after == E_FAULTED_ && state(ch) == WS_CHANNEL_STATE_FAULTED, "a receive after half a frame: %08lx, state %d", after, state(ch));
     closesocket(s);
     WsFreeChannel(ch);
 
@@ -500,7 +525,8 @@ static void frame_test(void)
     WsFreeListener(l);
 }
 
-/* a thread that only waited for its turn is ended while another one connects: the connection is not its own */
+/* A second request while the first one still connects is refused at once (RECORDED: WsSendMessage.two_threads) and does not touch
+ * the connection, which is not its own */
 static void connect_test(void)
 {
     static job j[3];
@@ -518,9 +544,10 @@ static void connect_test(void)
     SOCKET s = accept(srv, NULL, NULL);
     char buf[4096];
     CHECK(recv(s, buf, sizeof buf, 0) > 0, "no handshake");
-    start(&j[1], SEND, NULL, ch);
-    end_inside(&j[1]);
-    start(&j[2], SEND, NULL, ch);   /* (whoever comes next clears up behind the ended thread) */
+    for (int i = 1; i < 3; i++) {
+        start(&j[i], SEND, NULL, ch);
+        CHECK(WaitForSingleObject(j[i].th, 1000) == WAIT_OBJECT_0 && j[i].hr == E_INVALID_OPERATION_, "a second request during the handshake: %08lx", j[i].hr);
+    }
     fd_set f;
     struct timeval tv = { 0, 300000 };
     FD_ZERO(&f);
