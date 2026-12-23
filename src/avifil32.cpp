@@ -1197,12 +1197,9 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
         ? (access == OF_WRITE_ || access == OF_READWRITE_)
         : (create || access == OF_WRITE_ || access == OF_READWRITE_);
 
-    int oflags = O_CLOEXEC;
-    if (create) oflags |= O_RDWR | O_CREAT | O_TRUNC;
-    else if (write) oflags |= O_RDWR;
-    else oflags |= O_RDONLY;
-
-    int fd = write && tt_save_share_check(unix_path) ? -1 : open(unix_path, oflags, 0666);
+    DWORD err;
+    int fd = !create && !write ? open(unix_path, O_RDONLY | O_CLOEXEC)
+                               : tt_save_open(unix_path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, create ? 2 /* CREATE_ALWAYS */ : 3 /* OPEN_EXISTING */, &err);
     if (fd < 0) {
         free(unix_path);
         return AVIERR_FILEOPEN_;

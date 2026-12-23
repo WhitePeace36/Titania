@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "flock_ns.h"
 #include <algorithm>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string>
 #include <sys/stat.h>
@@ -95,12 +96,42 @@ struct tt_save_lock {
     }
     ~tt_save_lock() { unlock(); }
 };
-/* may a file at a host path be opened for writing now, as another handle's share mode has it? 0 or the error; for
- * savers that open it themselves. shortcut: checked, not kept, use CreateFileW where the race matters */
+/* a descriptor for what writes the file at a host path anew: CreateFileW (which has the checks: share modes, kind of link,
+ * read-only) opens and empties it. -1, or *err as GetLastError has it (183: OPEN_ALWAYS found the file) */
+extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
+extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);   /* file.cpp */
+static inline int tt_save_open(const char *unix_path, DWORD access, DWORD disp, DWORD *err)
+{
+    static void *s_close;
+    auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
+    struct stat st;
+    *err = ERROR_FILE_NOT_FOUND;
+    if (!*unix_path || strstr(unix_path, "://")) return -1;   /* a URL that names no file */
+    bool dir = false;
+    *err = 267;   /* ERROR_DIRECTORY (inferred for a symbolic link that is only opened, recorded for a junction) */
+    if (tt_link_mark_get(unix_path, nullptr, &dir) && dir) return -1;
+    *err = ERROR_ACCESS_DENIED;
+    if (!stat(unix_path, &st) && S_ISFIFO(st.st_mode)) return -1;   /* its open waits for a reader */
+    tt::Malloc<char> win(tt_unix_to_win(unix_path));
+    *err = ERROR_NOT_ENOUGH_MEMORY;
+    if (!win) return -1;
+    HANDLE h = tt_file_create_sa(win, access, 7, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, true, false);
+    *err = tt_get_last_error();
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int fd = -1;
+    if (tt::Ref f = tt::handle(h, TT_OBJ_FILE)) fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) *err = ERROR_INVALID_HANDLE;
+    close(h);
+    return fd;
+}
+/* may a file at a host path be opened for writing now, as another handle's share mode and the kind of link have it? 0 or the
+ * error; for savers that open it themselves. shortcut: checked, not kept, use tt_save_open where the race matters */
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 static inline DWORD tt_save_share_check(const char *unix_path)
 {
     struct stat st;
+    bool dir = false;
+    if (tt_link_mark_get(unix_path, nullptr, &dir) && dir) return 267;   /* ERROR_DIRECTORY */
     return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 2 /* FILE_WRITE_DATA */, 7);
 }
 /* the file at a host path becomes a new one with data (0 or the Win32 error): a killed program leaves the whole old or the

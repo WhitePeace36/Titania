@@ -743,6 +743,65 @@ static void test_native(const WCHAR *dir)
     CHECK(save_xml(p), "save over a write-only file: %#lx", (unsigned long)g_err);
 }
 
+/* what opens a file by its name to write it anew leaves alone a file that is open without FILE_SHARE_WRITE, and the target of
+ * a directory's link (CREATE_ALWAYS is refused for both) */
+static BOOL empties(int c, const WCHAR *q)
+{
+    static HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *);
+    static HRESULT (WINAPI *mf)(int, int, int, LPCWSTR, IUnknown **);
+    static void *(__cdecl *dump[2])(void *, const char *), *(__cdecl *dead)(int, int), (__cdecl *dclose)(void *), (__cdecl *pclose)(void *);
+    if (!aopen) {
+        aopen = proc("avifil32", "AVIFileOpenW"); mf = proc("mfplat", "MFCreateFile");
+        dump[0] = proc("wpcap", "pcap_dump_open"); dump[1] = proc("wpcap", "pcap_dump_open_append");
+        dead = proc("wpcap", "pcap_open_dead"); dclose = proc("wpcap", "pcap_dump_close"); pclose = proc("wpcap", "pcap_close");
+    }
+    if (c == 0) { IAVIFile *f = NULL; BOOL ok = hres(aopen(&f, q, OF_CREATE | OF_WRITE, NULL)); if (f) AVIFileRelease(f); return ok; }
+    if (c > 5) {   /* the same object's IPersistFile: OF_CREATE without OF_WRITE, Save */
+        IAVIFile *f = NULL; IPersistFile *pf = NULL; WCHAR s[MAX_PATH]; BOOL ok = FALSE;
+        swprintf(s, MAX_PATH, L"%ls\\src.avi", g_dir);
+        if (!avi_make(s, 3, &f) && !f->lpVtbl->QueryInterface(f, &IID_IPersistFile, (void **)&pf)) {
+            ok = hres(c == 6 ? IPersistFile_Load(pf, q, OF_CREATE) : IPersistFile_Save(pf, q, FALSE));
+            IPersistFile_Release(pf);
+        }
+        if (f) AVIFileRelease(f);
+        DeleteFileW(s);
+        return ok;
+    }
+    if (c < 4) {   /* MF_OPENMODE_RESET_IF_EXIST, MF_OPENMODE_DELETE_IF_EXIST for writing; the latter for reading and writing */
+        IUnknown *b = NULL; BOOL ok = hres(mf(c == 3 ? 3 : 2, c == 1 ? 2 : 4, 0, q, &b));
+        if (b) IUnknown_Release(b);
+        return ok;
+    }
+    char a[MAX_PATH]; void *p = dead(1, 65535), *d;
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL);
+    if ((d = dump[c - 4](p, a))) dclose(d);
+    pclose(p);
+    return d != NULL;
+}
+static void test_emptied(void)
+{
+    static const char *const names[] = { "AVIFileOpen OF_CREATE", "MFCreateFile reset", "MFCreateFile delete", "MFCreateFile delete, read and write", "pcap_dump_open", "pcap_dump_open_append", "AVI Load OF_CREATE", "AVI Save" };
+    static const DWORD cap[] = { 0xA1B2C3D4, 0x00040002, 0, 0, 65535, 1 };   /* what may be appended to */
+    WCHAR q[MAX_PATH], l[MAX_PATH];
+    AVIFileInit();
+    swprintf(q, MAX_PATH, L"%ls\\held.avi", g_dir); swprintf(l, MAX_PATH, L"%ls\\link.avi", g_dir);
+    for (int c = 0; c < 8; c++) {
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(q, old, len), "%s: old file", names[c]);
+        HANDLE h = CreateFileW(q, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL ok = empties(c, q);
+        CHECK(!ok && holds(q, old, len), "%s over a file open without FILE_SHARE_WRITE: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
+        CloseHandle(h);
+        CHECK(put(q, old, len) && CreateSymbolicLinkW(l, L"held.avi", 3), "%s: link", names[c]);
+        ok = empties(c, l);
+        CHECK(!ok && holds(q, old, len), "%s over a directory's link to a file: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
+        CHECK(GetFileAttributesW(l) != INVALID_FILE_ATTRIBUTES, "%s: the link is gone", names[c]);
+        RemoveDirectoryW(l); DeleteFileW(l);
+        CHECK(empties(c, q) && (c == 5 || !holds(q, old, len)), "%s over a file nobody holds", names[c]);
+        DeleteFileW(q);
+    }
+}
+
 /* ---- AVI files and installer databases ---- */
 static void test_avi_msi(void)
 {
@@ -1015,6 +1074,7 @@ int main(void)
         test_ini();
         test_docs();
         test_avi_msi();
+        test_emptied();
         test_cache();
     }
     RemoveDirectoryW(g_dir);
