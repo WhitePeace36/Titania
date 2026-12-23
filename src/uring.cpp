@@ -47,7 +47,7 @@ constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: s
 void *tt_uring_reaper(void *);
 void tt_cancel_finishing(bool begin);   /* iocp.cpp */
 void tt_cancel_wake(void);
-void tt_test_io_pause(bool release);
+void tt_test_io_pause(int when);
 extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
 
 namespace {
@@ -396,12 +396,12 @@ void *tt_uring_reaper(void *arg)
                     erase_pending_locked(x);
                     if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                 }
-                tt_test_io_pause(false);
+                tt_test_io_pause(0);
                 finish(x, status, bytes);
                 if (x->done) x->done(x->ctx);
                 if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
                 uring_inflight_end(x);
-                tt_test_io_pause(true);
+                tt_test_io_pause(1);
                 tt_object_release(x->o);
                 delete x;
                 continue;
@@ -475,11 +475,11 @@ void *tt_uring_reaper(void *arg)
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
-            tt_test_io_pause(false);
+            tt_test_io_pause(0);
             finish(x, status, bytes);
             if (cancelled) tt_cancel_finishing(false);
             uring_inflight_end(x);
-            tt_test_io_pause(true);
+            tt_test_io_pause(1);
             tt_object_release(x->o);
             delete x;
         }
@@ -593,6 +593,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     submit_res sr = SUBMIT_OK;
     bool closed = false;
+    tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
     {
         tt::ScopedLock l(pending_lock);
         uring_inflight_begin(x);
@@ -607,6 +608,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         }
     }
     if (!closed) {
+        tt_test_io_pause(2);
         {
             tt::ScopedLock l(R->sq_lock);
             sr = submit_locked(*R, write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
@@ -621,6 +623,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             }
         }
     }
+    tt_nosuspend_leave();
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
         tt_cancel_finishing(false);
@@ -662,6 +665,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr = SUBMIT_OK;
     bool closed = false;
+    tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
     {
         tt::ScopedLock l(pending_lock);
         uring_inflight_begin(x);
@@ -691,6 +695,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             }
         }
     }
+    tt_nosuspend_leave();
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);

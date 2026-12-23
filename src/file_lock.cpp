@@ -602,7 +602,8 @@ void tt_flocks_release(tt_object *o)
  * OVERLAPPED or NtLockFile's IO_STATUS_BLOCK */
 bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
 {
-    if (!__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return false;   /* every CloseHandle comes here */
+    /* every CloseHandle comes here; a file with lock state may be about to list a wait (bug: missed, it got the lock later) */
+    if (!__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE) && !(o && o->u.file.locks)) return false;
     uint64_t only_serial = only ? only->serial : 0;
     auto matches = [&](const lk_wait *w) {
         return (!o || w->o == o) && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial);
@@ -703,7 +704,7 @@ static void *lock_waiter(void *arg)
     int hint_retries = 0;
     fl_lock();
     for (;;) {
-        if (w->cancelled || w->l->dead) { st = 0xC0000120; /* STATUS_CANCELLED */ break; }
+        if (w->cancelled || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) { st = 0xC0000120; /* STATUS_CANCELLED */ break; }
         uint32_t sg = 0;
         int r = try_lock(w->l, w->o, w->off, w->len, w->excl, w->key, &hint_retries, &sg);
         if (!r) { st = 0; break; }
@@ -751,6 +752,7 @@ static tt::Ref lock_target(HANDLE h)
 }
 /* ov: LockFileEx's OVERLAPPED, nt: NtLockFile's completion (completed on success; on an overlapped handle a wait
  * pends through it) */
+extern void tt_test_io_pause(int when);   /* iocp.cpp */
 static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wait, OVERLAPPED *ov, const lk_nt *nt = nullptr, ULONG key = 0)
 {
     tt::Ref o = lock_target(h);
@@ -767,6 +769,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         ov_started = true;
     }
     hint_ensure_init();
+    tt_test_io_pause(2);
     fl_lock();
     tt_flocks *l = o->u.file.locks;
     if (!l) {
@@ -818,7 +821,8 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         fl_update_nwaits();
     };
     for (;;) {
-        if (sw.cancelled || l->dead) {
+        /* the last handle was closed meanwhile: a lock taken now would stay (tt_file_last_close released them) */
+        if (sw.cancelled || l->dead || __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
             sw_unlist_locked();
             fl_unlock();
             if (ov_started) {

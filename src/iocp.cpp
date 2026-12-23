@@ -942,18 +942,19 @@ void inflight_end(pending *p)
  * (futex) moves when one is, for the waiters cancel_wait counts */
 uint32_t cancel_left, cancel_seq, cancel_waiters;
 }
-/* TITANIA_TEST_IO_PAUSE=<ms>,<ms> + TITANIA_TEST_HOOKS=1: a completer pauses before it publishes a completion, and
- * before it lets go of the object: the two moments the program's next call may fall into */
-void tt_test_io_pause(bool release)
+/* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
+ * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
+ * for the ring pause before they are waited for, and the last CloseHandle before it releases what the file holds */
+void tt_test_io_pause(int when)
 {
-    struct pause { int ms[2]; };
+    struct pause { int ms[3]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d", &r.ms[0], &r.ms[1]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2]);
         return r;
     }();
-    if (__builtin_expect(p.ms[release] > 0, 0)) usleep((useconds_t)p.ms[release] * 1000u);
+    if (__builtin_expect(p.ms[when] > 0, 0)) usleep((useconds_t)p.ms[when] * 1000u);
 }
 void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
 {
@@ -1180,7 +1181,7 @@ void *worker(void *arg)
         p->finishing = true;
         __atomic_add_fetch(&pend_finishing, 1u, __ATOMIC_SEQ_CST);
     }
-    tt_test_io_pause(false);
+    tt_test_io_pause(0);
     complete_pending(p, status, bytes);
     clear_busy(p);
     if (p->listen_fd >= 0) {
@@ -1193,7 +1194,7 @@ void *worker(void *arg)
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
     inflight_end(p);
-    tt_test_io_pause(true);
+    tt_test_io_pause(1);
     tt_object_release(p->o);
     {
         tt::ScopedLock l(pend_lock);
@@ -1613,6 +1614,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
     if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_last_close(o);
     tt_flocks_cancel(o, NULL, NULL);
+    tt_test_io_pause(2);
     tt_file_last_close(o);
 }
 /* Windows IoCancelThreadIo: cancel and drain every pending async I/O issued by a dying thread
