@@ -6,11 +6,13 @@
 #include "titania.h"
 #include "flock_ns.h"
 #include <algorithm>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string>
 #include <sys/stat.h>
 #include <time.h>
+#include <utility>
 
 /* from at on, all of data[0, len); 0 or the Win32 error */
 static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint64_t at)
@@ -96,36 +98,33 @@ struct tt_save_lock {
     }
     ~tt_save_lock() { unlock(); }
 };
-/* a descriptor for what writes the file at a host path anew: CreateFileW (which has the checks: share modes, kind of link,
- * read-only) opens and empties it. -1, or *err as GetLastError has it (183: OPEN_ALWAYS found the file) */
-extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
+/* a descriptor for what writes a file anew: CreateFileW (which has the checks: share modes, kind of link, read-only) opens the
+ * program's name and empties the file. name: as the program gave it (a host path turned back into a Windows name can be another
+ * file's), unix_path: its tt_win_to_unix. -1 with errno as open() has it and *err as GetLastError, *err 183: OPEN_ALWAYS found the file */
 extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);   /* file.cpp */
-static inline int tt_save_open(const char *unix_path, DWORD access, DWORD disp, DWORD *err)
+static inline int tt_save_open(const char *name, const char *unix_path, DWORD access, DWORD disp, DWORD *err)
 {
-    static void *s_close;
-    auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
     struct stat st;
-    *err = ERROR_FILE_NOT_FOUND;
-    if (!*unix_path || strstr(unix_path, "://")) return -1;   /* a URL that names no file */
-    bool dir = false;
-    *err = 267;   /* ERROR_DIRECTORY (inferred for a symbolic link that is only opened, recorded for a junction) */
-    if (tt_link_mark_get(unix_path, nullptr, &dir) && dir) return -1;
-    *err = ERROR_ACCESS_DENIED;
-    if (!stat(unix_path, &st) && S_ISFIFO(st.st_mode)) return -1;   /* its open waits for a reader */
-    tt::Malloc<char> win(tt_unix_to_win(unix_path));
-    *err = ERROR_NOT_ENOUGH_MEMORY;
-    if (!win) return -1;
-    HANDLE h = tt_file_create_sa(win, access, 7, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, true, false);
-    *err = tt_get_last_error();
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    int fd = -1;
-    if (tt::Ref f = tt::handle(h, TT_OBJ_FILE)) fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
-    if (fd < 0) *err = ERROR_INVALID_HANDLE;
-    close(h);
-    return fd;
+    bool fifo = !stat(unix_path, &st) && S_ISFIFO(st.st_mode);   /* its open waits for a reader */
+    HANDLE h = fifo ? INVALID_HANDLE_VALUE : tt_file_create_sa(name, access, 7, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, true, false);
+    *err = fifo ? ERROR_ACCESS_DENIED : tt_get_last_error();
+    if (h == INVALID_HANDLE_VALUE) {
+        bool there = !stat(unix_path, &st);
+        if (there || (errno == ENOENT && *err != ERROR_FILE_NOT_FOUND && *err != ERROR_PATH_NOT_FOUND))   /* else stat's, as open()'s */
+            errno = *err == ERROR_ACCESS_DENIED ? there && S_ISDIR(st.st_mode) ? EISDIR : EACCES : *err == 32 /* ERROR_SHARING_VIOLATION */ ? EBUSY
+                  : *err == 267 /* ERROR_DIRECTORY */ ? ENOTDIR : *err == 112 /* ERROR_DISK_FULL */ ? ENOSPC : EIO;
+        return -1;
+    }
+    tt::Ref f = tt::handle(h, TT_OBJ_FILE);
+    tt_handle_close(h);
+    if (!f) { *err = ERROR_INVALID_HANDLE; errno = EBADF; return -1; }
+    /* the file is cut already, so its descriptor is taken over: a second one may not be had. (A console's is not the handle's own) */
+    if (fstat(f->u.file.fd, &st) || !S_ISREG(st.st_mode)) return fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    return std::exchange(f->u.file.fd, -1);
 }
 /* may a file at a host path be opened for writing now, as another handle's share mode and the kind of link have it? 0 or the
  * error; for savers that open it themselves. shortcut: checked, not kept, use tt_save_open where the race matters */
+extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 static inline DWORD tt_save_share_check(const char *unix_path)
 {

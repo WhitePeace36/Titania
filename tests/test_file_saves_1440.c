@@ -6,6 +6,7 @@
  *       bench       1000 WritePrivateProfileString calls
  *       native DIR  another program of this system holds an flock on DIR\held.ini and DIR\held.xml until DIR\release
  *                   exists; DIR\writeonly.xml may only be written (tests/file_saves.sh)
+ *       names DIR   the current folder has a name Windows would change, few descriptors are free (tests/file_saves.sh)
  *       keys, cache, docs child processes */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -744,7 +745,7 @@ static void test_native(const WCHAR *dir)
 }
 
 /* what opens a file by its name to write it anew leaves alone a file that is open without FILE_SHARE_WRITE, and the target of
- * a directory's link (CREATE_ALWAYS is refused for both) */
+ * a directory's link (CREATE_ALWAYS is refused for both; opening a file to append to it goes through the link) */
 static BOOL empties(int c, const WCHAR *q)
 {
     static HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *);
@@ -782,7 +783,7 @@ static void test_emptied(void)
 {
     static const char *const names[] = { "AVIFileOpen OF_CREATE", "MFCreateFile reset", "MFCreateFile delete", "MFCreateFile delete, read and write", "pcap_dump_open", "pcap_dump_open_append", "AVI Load OF_CREATE", "AVI Save" };
     static const DWORD cap[] = { 0xA1B2C3D4, 0x00040002, 0, 0, 65535, 1 };   /* what may be appended to */
-    WCHAR q[MAX_PATH], l[MAX_PATH];
+    WCHAR q[MAX_PATH], l[MAX_PATH], dot[MAX_PATH]; IAVIFile *f = NULL;
     AVIFileInit();
     swprintf(q, MAX_PATH, L"%ls\\held.avi", g_dir); swprintf(l, MAX_PATH, L"%ls\\link.avi", g_dir);
     for (int c = 0; c < 8; c++) {
@@ -794,12 +795,101 @@ static void test_emptied(void)
         CloseHandle(h);
         CHECK(put(q, old, len) && CreateSymbolicLinkW(l, L"held.avi", 3), "%s: link", names[c]);
         ok = empties(c, l);
-        CHECK(!ok && holds(q, old, len), "%s over a directory's link to a file: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
+        CHECK(ok == (c == 5) && holds(q, old, len), "%s over a directory's link to a file: %s, old content %s", names[c], ok ? "done" : "refused", holds(q, old, len) ? "kept" : "gone");
         CHECK(GetFileAttributesW(l) != INVALID_FILE_ATTRIBUTES, "%s: the link is gone", names[c]);
         RemoveDirectoryW(l); DeleteFileW(l);
+        /* a name that ends in a dot is another file than the one without */
+        swprintf(dot, MAX_PATH, L"\\\\?\\%ls.", q);
+        CHECK(put(q, old, len) && put(dot, old, len), "%s: held.avi and held.avi.", names[c]);
+        ok = empties(c, dot);
+        CHECK(ok && (c == 5 || !holds(dot, old, len)) && holds(q, old, len), "%s of held.avi.: %d, content of held.avi %s", names[c], ok, holds(q, old, len) ? "kept" : "gone");
+        CHECK(DeleteFileW(dot), "%s: held.avi. is gone", names[c]);
         CHECK(empties(c, q) && (c == 5 || !holds(q, old, len)), "%s over a file nobody holds", names[c]);
         DeleteFileW(q);
     }
+    /* opened for writing, not to be written anew: through the link as before */
+    HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *) = proc("avifil32", "AVIFileOpenW");
+    CHECK(!avi_make(q, 3, NULL) && CreateSymbolicLinkW(l, L"held.avi", 3), "AVI file and link");
+    HRESULT hr = aopen(&f, l, OF_READWRITE, NULL);
+    CHECK(hr == S_OK && f, "AVIFileOpen OF_READWRITE through a directory's link: %#lx", (unsigned long)hr);
+    if (f) AVIFileRelease(f);
+    RemoveDirectoryW(l); DeleteFileW(q);
+    if (sizeof(void *) == 4) for (int c = 0; c < 8; c++) {   /* two folders for a 32-bit process, two files */
+        static const WCHAR nat[] = L"C:\\windows\\sysnative\\fs1440.avi", wow[] = L"C:\\windows\\syswow64\\fs1440.avi";
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(nat, old, len) && put(wow, old, len), "%s: files", names[c]);
+        BOOL ok = empties(c, nat);
+        CHECK(ok && (c == 5 || !holds(nat, old, len)) && holds(wow, old, len), "%s in sysnative: %d, the file in SysWOW64 %s", names[c], ok, holds(wow, old, len) ? "kept" : "gone");
+        DeleteFileW(nat); DeleteFileW(wow);
+    }
+}
+/* no handle is left: a file is not emptied by an open that fails */
+static void test_full_table(void)
+{
+    static HANDLE h[70000]; WCHAR q[MAX_PATH]; int n = 0;
+    swprintf(q, MAX_PATH, L"%ls\\full.txt", g_dir);
+    CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+    while (n < 70000 && (h[n] = CreateEventW(NULL, TRUE, FALSE, NULL))) n++;
+    HANDLE a = CreateFileW(q, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL), b = CreateFileW(q, GENERIC_WRITE, 7, NULL, TRUNCATE_EXISTING, 0, NULL);
+    BOOL refused = a == INVALID_HANDLE_VALUE && b == INVALID_HANDLE_VALUE;
+    CloseHandle(a); CloseHandle(b);
+    int all = n;
+    while (n) CloseHandle(h[--n]);
+    CHECK(all == 70000 ? !refused : refused && holds(q, OLD, sizeof OLD - 1), "%d events, then CREATE_ALWAYS, TRUNCATE_EXISTING: %s, old content %s", all, refused ? "refused" : "done", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+    DeleteFileW(q);
+}
+/* the current folder is one Windows would name otherwise ("R.E.M." with the neighbour "R.E.M", "Who is it?"), at most 400 descriptors, and
+ * dir\closed has no rights (tests/file_saves.sh) */
+static void test_names(const WCHAR *dir)
+{
+    static const DWORD cap[] = { 0xA1B2C3D4, 0x00040002, 0, 0, 65535, 1 };
+    WCHAR next[MAX_PATH], q[MAX_PATH]; static HANDLE h[1000]; int n;
+    AVIFileInit();
+    swprintf(next, MAX_PATH, L"%ls\\R.E.M\\rel.avi", dir);
+    for (int c = 0; c < 8; c++) {
+        const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
+        CHECK(put(L"rel.avi", old, len) && put(next, old, len), "opener %d: files", c);
+        BOOL ok = empties(c, L"rel.avi");
+        CHECK(ok && (c == 5 || !holds(L"rel.avi", old, len)) && holds(next, old, len), "opener %d, relative name: %d, own file %s, neighbour's %s", c, ok,
+              holds(L"rel.avi", old, len) ? "as it was" : "new", holds(next, old, len) ? "kept" : "gone");
+        DeleteFileW(L"rel.avi");
+    }
+    /* one descriptor is free; everything is loaded by now */
+    swprintf(q, MAX_PATH, L"%ls\\one.avi", g_dir); swprintf(next, MAX_PATH, L"%ls\\many", g_dir);
+    CHECK(put(next, "", 0), "file");
+    for (int c = 0; c < 5; c++) {
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        for (n = 0; n < 1000 && (h[n] = CreateFileW(next, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE; n++) {}
+        int all = n;
+        CloseHandle(h[--n]);
+        BOOL ok = empties(c, q);
+        while (n) CloseHandle(h[--n]);
+        CHECK(all < 1000 && ok != holds(q, OLD, sizeof OLD - 1) && ok, "opener %d with one free descriptor (%d files open): %s, old content %s", c, all, ok ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+    }
+    DeleteFileW(q); DeleteFileW(next);
+    /* the target of a directory's link is in a folder without rights */
+    swprintf(q, MAX_PATH, L"%ls\\closed\\sub", dir); swprintf(next, MAX_PATH, L"%ls\\shut", g_dir);
+    CHECK(CreateSymbolicLinkW(next, q, 3), "link");
+    for (int i = 0; i < 4; i++) {
+        HANDLE f = CreateFileW(next, GENERIC_WRITE, 7, NULL, i & 1 ? TRUNCATE_EXISTING : OPEN_EXISTING, i & 2 ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+        CHECK(f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "%s, flags %d, of a link into a folder without rights", i & 1 ? "TRUNCATE_EXISTING" : "OPEN_EXISTING", i >> 1);
+    }
+    RemoveDirectoryW(next);
+    /* a missing folder, a folder: MFCreateFile answers the same whether the file is to be emptied, replaced or only opened */
+    HRESULT (WINAPI *mf)(int, int, int, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
+    for (int i = 0; i < 2; i++) {
+        IUnknown *b = NULL; HRESULT r[3];
+        swprintf(q, MAX_PATH, i ? L"%ls" : L"%ls\\none\\x.avi", g_dir);
+        for (int m = 0; m < 3; m++) r[m] = mf(2, m * 2, 0, q, &b);
+        CHECK(FAILED(r[0]) && r[1] == r[0] && r[2] == r[0], "MFCreateFile of a %s: %#lx, reset %#lx, delete %#lx", i ? "folder" : "name in a missing folder", (unsigned long)r[0], (unsigned long)r[1], (unsigned long)r[2]);
+    }
+    void *(__cdecl *dead)(int, int) = proc("wpcap", "pcap_open_dead"), *p = dead(1, 65535);
+    const char *(__cdecl *err)(void *) = proc("wpcap", "pcap_geterr");
+    for (int i = 0; i < 2; i++) {
+        void *(__cdecl *dump)(void *, const char *) = proc("wpcap", i ? "pcap_dump_open_append" : "pcap_dump_open");
+        CHECK(!dump(p, "C:\\none\\x.cap") && strstr(err(p), "No such file or directory"), "pcap_geterr: '%s'", err(p));
+    }
+    ((void (__cdecl *)(void *))proc("wpcap", "pcap_close"))(p);
 }
 
 /* ---- AVI files and installer databases ---- */
@@ -1066,6 +1156,7 @@ int main(void)
     if (argc > 1 && !wcscmp(argv[1], L"bench")) bench();
     else if (argc > 2 && !wcscmp(argv[1], L"full")) { wcscpy(g_full, argv[2]); test_full(); test_full_wm(); }
     else if (argc > 2 && !wcscmp(argv[1], L"native")) test_native(argv[2]);
+    else if (argc > 2 && !wcscmp(argv[1], L"names")) test_names(argv[2]);
     else {
         test_font();
         test_held();
@@ -1075,6 +1166,7 @@ int main(void)
         test_docs();
         test_avi_msi();
         test_emptied();
+        test_full_table();
         test_cache();
     }
     RemoveDirectoryW(g_dir);

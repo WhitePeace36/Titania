@@ -1,6 +1,7 @@
 #!/bin/sh
 # tests/file_saves.sh <runtime> <test exe>: test_file_saves_1440 full, with its folder on a 256 KiB file system
 # tests/file_saves.sh <runtime> <test exe> native: with files another program of this system holds an flock on
+# tests/file_saves.sh <runtime> <test exe> names: in folders whose names Windows would change, with 400 descriptors
 R=$(realpath "$1") EXE=$(realpath "$2")
 T=$(mktemp -d) || exit 1
 W="Z:$(printf %s "$T" | tr / '\\')"
@@ -19,6 +20,14 @@ if [ "$3" = native ]; then
     done
     "$R" "$EXE" native "$W"; rc=$?
     [ "$(stat -c %s "$T/writeonly.xml")" -gt 40000 ] || { echo "the write-only file was not saved"; rc=1; }
+    exit $rc
+fi
+if [ "$3" = names ]; then
+    trap 'chmod 700 "$T/closed"; rm -rf "$T"' EXIT
+    mkdir "$T/R.E.M." "$T/R.E.M" "$T/Who is it?" "$T/closed"; chmod 0 "$T/closed"; rc=0
+    for d in "R.E.M." "Who is it?"; do
+        (cd "$T/$d" && prlimit --nofile=400:400 "$R" "$EXE" names "$W") || { echo "in the folder $d"; rc=1; }
+    done
     exit $rc
 fi
 bwrap --dev-bind / / true 2>/dev/null || { rmdir "$T"; echo 'no usable bwrap'; exit 0; }

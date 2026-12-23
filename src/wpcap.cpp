@@ -1742,10 +1742,10 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
         char *upath = tt_win_to_unix(fcopy.c_str());
         if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
         DWORD err;
-        int fd = tt_save_open(upath, 0x40000000u /* GENERIC_WRITE */, 2 /* CREATE_ALWAYS */, &err);
+        int fd = tt_save_open(fcopy.c_str(), upath, 0x40000000u /* GENERIC_WRITE */, 2 /* CREATE_ALWAYS */, &err);
+        e = fd < 0 ? errno : 0;
         free(upath);
-        if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "the file could not be opened (error %u)", (unsigned)err); return nullptr; }
-        {
+        if (fd >= 0) {
             struct stat st{};
             if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
                 ::close(fd);
@@ -2253,9 +2253,10 @@ static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fna
     char *upath = tt_win_to_unix(fcopy.c_str());
     if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
     DWORD err;
-    int e, fd = tt_save_open(upath, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 4 /* OPEN_ALWAYS */, &err);
+    int fd = tt_save_open(fcopy.c_str(), upath, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 4 /* OPEN_ALWAYS */, &err);
+    int e = fd < 0 ? errno : 0;
     free(upath);
-    if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "the file could not be opened (error %u)", (unsigned)err); return nullptr; }
+    if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);

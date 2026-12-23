@@ -883,7 +883,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 return INVALID_HANDLE_VALUE;
             }
             /* no open: a file that appears at the target meanwhile would be emptied */
-            if (as_dir && !existed && disp == TRUNCATE_EXISTING) { free(up); set_file_win_err(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+            if (as_dir && !existed && disp == TRUNCATE_EXISTING) { DWORD e = tt_path_error(up, stat(up, &st) ? errno : ENOENT); free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
             if (as_dir && !existed && (disp == CREATE_NEW || disp == CREATE_ALWAYS || disp == OPEN_ALWAYS)) {
                 if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                     free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
@@ -1113,15 +1113,16 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     /* a file this call created is empty already: no change event for it */
-    if (truncate && have_fst && fst.st_size) {
+    truncate = truncate && have_fst && fst.st_size;
+    if (truncate) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
         extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
         if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino) || tt_file_map_has_section(fst.st_dev, fst.st_ino)) {
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
-        if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* fd stays this file's until it is cut */
     }
-    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
+    tt::Ref held(truncate ? o : nullptr);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     /* the sector rules apply to regular files (unbuffered_misaligned) */
@@ -1129,6 +1130,13 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     o->u.file.append = append;
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+    /* last, when nothing else can fail: an open that is refused leaves the contents */
+    if (truncate && ftruncate(fd, 0)) {
+        DWORD e = tt_errno_to_win(errno);
+        o->u.file.delete_on_close = false;
+        tt_handle_close(h); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+    }
+    if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
