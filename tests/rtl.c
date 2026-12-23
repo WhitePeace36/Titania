@@ -2055,15 +2055,26 @@ static void test_builtin_export_dir(void)
                 const DWORD *ef = (const DWORD *)(mb + eed->AddressOfFunctions);
                 const DWORD *en = (const DWORD *)(mb + eed->AddressOfNames);
                 const WORD *eo = (const WORD *)(mb + eed->AddressOfNameOrdinals);
-                DWORD bad_rva = 0;
+                DWORD bad_rva = 0, moved = 0;
                 for (DWORD k = 0; k < eed->NumberOfNames; k++) {
                     DWORD r = ef[eo[k]];
                     int in_text = r >= t_lo && r < t_hi;
                     int in_fwd = r >= edd->VirtualAddress && r < edd->VirtualAddress + edd->Size;
                     int in_data = d_lo && r >= d_lo && r + sizeof(int) <= d_hi;
-                    if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) bad_rva++;
+                    if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) {
+                        /* x86: these four names of the loaded user32 hold ntdll's address, not a forwarder (26100: question 219;
+                         * the plain check has 5 there, own-tests rtl.c:2066) */
+                        static const char *const fwd[][2] = {
+                            { "DefDlgProcA", "NtdllDialogWndProc_A" }, { "DefDlgProcW", "NtdllDialogWndProc_W" },
+                            { "DefWindowProcA", "NtdllDefWindowProc_A" }, { "DefWindowProcW", "NtdllDefWindowProc_W" } };
+                        int ok = 0;
+                        for (int f = 0; sizeof(void *) == 4 && !strcmp(base_syms[i].dll, "user32.dll") && f < 4; f++)
+                            ok |= !strcmp((char *)mb + en[k], fwd[f][0]) && mb + r == (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), fwd[f][1]);
+                        if (ok) moved++; else bad_rva++;
+                    }
                 }
                 CHECK(bad_rva == 0);
+                CHECK(moved == (sizeof(void *) == 4 && !strcmp(base_syms[i].dll, "user32.dll") ? 4 : 0));
             }
         }
         /* API-set forwarding must resolve to the host base DLL's in-image .text thunk on both x64 and i386 */
