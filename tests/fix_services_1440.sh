@@ -56,23 +56,32 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
         old) t old; ended; touch -d '+1 hour' "$P/services/tfsoldahead.state"; t old2 ;;
         look) ended; export TITANIA_TEST_SCM_LOOK=TfsLook; t look; ended; unset TITANIA_TEST_SCM_LOOK ;;
         early) ended; catch services; catch explorer; t early; wait ;;
-        last)   # the session is over at most a second after its last program, the actions with it
-            # a task that still runs is not ended with it: the Schedule service waits for its end
+        last)   # the session is over at most a second after its last program, the actions and a failure command with it.
+            # What a task, a failure command or a service started runs on (a game started elevated by a task, a setup)
             [ -e "$P/drive_c/windows/system32/schtasks.exe" ] || t config
             mkdir "$P/task"
-            for a in "/create /f /sc once /st 23:59 /tr" /run; do
-                [ "$a" = /run ] && set -- || set -- "\"Z:$PWD/test_fix_services_1440.exe\" failsleep Z:$P/task"
-                $T "$P/drive_c/windows/system32/schtasks.exe" $a "$@" /tn TfsTask > "$P/task/out" 2>&1 || { cat "$P/task/out"; echo "FAIL: schtasks $a"; ok=0; }
+            for m in failsleep launch; do   # a task that still runs; one that has started a program and ended
+                for a in "/create /f /sc once /st 23:59 /tr" /run; do
+                    [ "$a" = /run ] && set -- || set -- "\"Z:$PWD/test_fix_services_1440.exe\" $m Z:$P/task"
+                    $T "$P/drive_c/windows/system32/schtasks.exe" $a "$@" /tn TfsTask-$m > "$P/task/out" 2>&1 || { cat "$P/task/out"; echo "FAIL: schtasks $a"; ok=0; }
+                done
             done
-            i=0; until [ -s "$P/task/sleep.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
+            i=0; until [ -s "$P/task/sleep.log" ] && [ -s "$P/task/sleep-launch.log" ] || [ $i -gt 200 ]; do sleep 0.05; i=$((i+1)); done
             t last; sleep 3.5
             a=$(wc -l < "$D/TfsLast.log"); ended; b=$(wc -l < "$D/TfsLast.log")
             [ "$a" = "$b" ] || { echo "FAIL: $((b - a)) restarts after the session's end"; ok=0; }
-            for c in $(cat "$D"/sleep-*.log | tr -d '\r'); do
-                if grep -q '^State:.[^ZX]' "/proc/$c/status" 2>/dev/null; then echo "FAIL: a program started by a failure command or a service, $c, still runs"; ok=0; kill -KILL "$c"; fi
+            for f in "$D/sleep-command" "$D/sleep-program" "$D/sleep-helper" "$D/sleep-helperstop" "$P/task/sleep" "$P/task/sleep-launch"; do
+                c=$(tr -d '\r' < "$f.log"); runs=0
+                [ -n "$c" ] || { echo "FAIL: ${f##*/} never ran"; ok=0; continue; }
+                if grep -q '^State:.[^ZX]' "/proc/$c/status" 2>/dev/null; then runs=1; kill -KILL "$c"; fi
+                case $f$runs in
+                */sleep-command1) echo "FAIL: a failure command still runs after the session's end"; ok=0 ;;
+                */sleep-command0) ;;
+                *0) echo "FAIL: ${f##*/} was ended with the session"; ok=0 ;;
+                esac
             done
-            c=$(tr -d '\r' < "$P/task/sleep.log")
-            grep -q '^State:.[^ZX]' "/proc/$c/status" 2>/dev/null && kill -KILL "$c" || { echo "FAIL: a running task was ended with the session"; ok=0; } ;;
+            # the Schedule service ends some seconds after its last task and writes to the prefix until then
+            flock -w 20 "$P/tasksched/engine.lock" true || { echo "FAIL: the Schedule service still runs"; ok=0; } ;;
         up) # a program that loads for 5 s: it holds the prefix's lock from its first steps on, but is not listed yet
             t up; h=$(hosts)
             for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sleep 8 & done

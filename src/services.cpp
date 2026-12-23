@@ -2047,11 +2047,15 @@ static void send_scm_control(const std::string &name, DWORD pid, uint64_t start,
     std::string r;
     (void)ctl_request(name, pid, start, CTL_TAG, code, 500, &r);
 }
+/* failure commands (failure_watch) that may still run; they end with the session, as the services do. Programs that a
+ * service, a command or a task started run on (an updater's setup, a game started elevated by a task) */
+static pthread_mutex_t g_fail_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<status> g_fail_commands;
 /* Session-end teardown of user-installed services: after all user-session processes have exited, deliver
  * SERVICE_CONTROL_SHUTDOWN (or STOP / PRESHUTDOWN if accepted) to every running installed service verified to belong
- * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, also of
- * what services and failure commands started, and terminate stragglers via pidfd so lingering updater/anti-cheat services
- * do not outlive the session and pin Steam's reaper. Returns false if a new user-session process appeared before termination. */
+ * to this prefix's SCM (pidfd + recorded start time + session-0 proclist entry), wait up to 2 s for clean exit, and
+ * terminate stragglers via pidfd so lingering updater/anti-cheat services do not outlive the session and pin Steam's
+ * reaper. Returns false if a new user-session process appeared before termination. */
 static bool shutdown_installed_services(bool (*session_alive)(void))
 {
     struct target { std::string name; DWORD pid; uint64_t start; DWORD code; int pidfd; };
@@ -2081,21 +2085,12 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         live.push_back({ std::move(stem), st.pid, st.start, code, pfd });
     }
     closedir(dp);
-    /* failure commands and what a service or a command started (bug: `cmd /c program` left the program): every other process
-     * of session 0, except the standard services, which end by themselves, and what those started (a task that still runs) */
-    const std::vector<tt_procinfo> procs = tt_proclist();
-    std::set<DWORD> keep;
-    for (const tt_procinfo &p : procs) for (const std_svc &b : builtins) if (p.cmd == b.binary || (b.host && p.cmd == b.host)) keep.insert(p.pid);
-    for (bool more = true; more;) {
-        more = false;
-        for (const tt_procinfo &p : procs) if (keep.count(p.ppid) && keep.insert(p.pid).second) more = true;
-    }
-    for (const target &t : live) keep.insert(t.pid);
-    for (const tt_procinfo &p : procs) {
-        if (p.session || p.host || p.kernel || p.pid == self_pid || keep.count(p.pid)) continue;
-        status c; c.pid = p.pid; c.start = tt_proc_start((pid_t)p.pid); c.has_start = true;
-        int pfd = pidfd_of(c);
-        if (pfd >= 0) live.push_back({ p.image, c.pid, c.start, 0, pfd });
+    {
+        tt::ScopedLock lk(g_fail_lock);
+        for (const status &c : g_fail_commands) {
+            int pfd = pidfd_of(c);
+            if (pfd >= 0) live.push_back({ "a failure command", c.pid, c.start, 0, pfd });
+        }
     }
     if (live.empty()) return true;
 
@@ -2232,6 +2227,12 @@ struct failure_watch {
                                                   (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
             tt_spawn_elevate = false;
             if (!ok) tt_log("service %s: its failure command cannot run (error %u): %s\n", j->name.c_str(), tt_get_last_error(), j->command.c_str());
+            else {
+                status c; c.pid = pi.pid; c.start = tt_proc_start((pid_t)pi.pid); c.has_start = true;
+                tt::ScopedLock lk(g_fail_lock);
+                std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
+                g_fail_commands.push_back(c);
+            }
             for (HANDLE h : { pi.p, pi.t }) if (h) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
         } else {   /* a restart; not when somebody started it meanwhile, disabled or deleted it */
             tt_scm_system = true;
@@ -2917,6 +2918,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         pollfd p[2] = { { ls, POLLIN, 0 }, { r->stop_fd, POLLIN, 0 } };
         if (tt_poll_eintr(p, 2, r->stop_fd < 0 ? 200 : -1) <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
         if (p[0].revents & ~POLLIN) { unlink(a.sun_path); ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
+        if (p[1].revents & ~POLLIN) __atomic_store_n(&r->stop_fd, -1, __ATOMIC_RELAXED);   /* the same: not ours to write to */
         if (ls < 0 || !(p[0].revents & POLLIN)) continue;
         int c;
         do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);

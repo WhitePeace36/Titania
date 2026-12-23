@@ -623,8 +623,9 @@ static void part_held(const WCHAR *mode)
 
 /* ---- quiet ---- */
 /* ns of CPU time each thread of a process used so far (Linux' count), without tt-kuser, the clock every process has; the
- * result: what the threads that are there now used since *t was filled in (one that has ended meanwhile does not count) */
-typedef struct { int n; struct { DWORD tid; ULONGLONG ns; } t[256]; } cpu_times;
+ * result: what the threads that are there now used since *t was filled in (one that has ended meanwhile does not count).
+ * whole: the same for the process, with the threads that have ended (Linux counts it in steps of 10 ms) */
+typedef struct { ULONGLONG all, kuser, whole; int n; struct { DWORD tid; ULONGLONG ns; } t[256]; } cpu_times;
 static ULONGLONG cpu(DWORD pid, cpu_times *t)
 {
     WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256]; cpu_times old = *t;
@@ -635,14 +636,16 @@ static ULONGLONG cpu(DWORD pid, cpu_times *t)
     if (f == INVALID_HANDLE_VALUE) return 0;
     do {
         if (fd.cFileName[0] == '.') continue;
+        BOOL kuser = FALSE;
         for (int k = 0; k < 2; k++) {
             swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\%ls", pid, fd.cFileName, k ? L"schedstat" : L"comm");
             FILE *s = _wfopen(p, L"r");
             BOOL got = s && fgets(l, sizeof l, s);
             if (s) fclose(s);
-            if (!got || (!k && !strncmp(l, "tt-kuser", 8))) break;
-            if (!k) continue;
+            if (!got) break;
+            if (!k) { kuser = !strncmp(l, "tt-kuser", 8); continue; }
             ULONGLONG ns = _strtoui64(l, NULL, 10), was = 0;
+            if (kuser) { t->kuser = ns; break; }
             DWORD tid = wcstoul(fd.cFileName, NULL, 10);
             for (int i = 0; i < old.n; i++) if (old.t[i].tid == tid && old.t[i].ns <= ns) was = old.t[i].ns;
             sum += ns - was;
@@ -651,7 +654,23 @@ static ULONGLONG cpu(DWORD pid, cpu_times *t)
         }
     } while (FindNextFileW(f, &fd));
     FindClose(f);
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\stat", pid);
+    FILE *s = _wfopen(p, L"r");
+    char all[1024] = "", *q;
+    ULONGLONG user = 0, sys = 0;
+    if (s) { fgets(all, sizeof all, s); fclose(s); }
+    CHECK((q = strrchr(all, ')')) && sscanf(q + 1, " %*c %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &user, &sys) == 2, "/proc/%lu/stat: %s", pid, all);
+    t->all = (user + sys) * 10000000;
+    ULONGLONG used = t->all - old.all, clock = t->kuser - old.kuser;
+    t->whole = used > clock ? used - clock : 0;
     return sum;
+}
+static WINAPI DWORD burn(void *p)   /* 100 ms of CPU time */
+{
+    FILETIME c, e, k, u;
+    (void)p;
+    do GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u); while (k.dwLowDateTime + u.dwLowDateTime < 1000000);
+    return 0;
 }
 static DWORD process(const WCHAR *exe, DWORD *parent)
 {
@@ -673,9 +692,12 @@ static void quiet(const char *after)
     cpu(GetCurrentProcessId(), &ta); cpu(sp, &tb);
     Sleep(1000);
     b = cpu(sp, &tb) / 1000; a = cpu(GetCurrentProcessId(), &ta) / 1000;
-    printf("CPU time in one second after %s: this program %llu us, services.exe %llu us\n", after, a, b);
+    ULONGLONG wa = ta.whole / 1000, wb = tb.whole / 1000;
+    printf("CPU time in one second after %s: this program %llu us (whole %llu), services.exe %llu us (whole %llu)\n", after, a, wa, b, wb);
     CHECK(a < 50000, "after %s this program does not go quiet: %llu us", after, a);
     CHECK(b < 50000, "after %s services.exe does not go quiet: %llu us", after, b);
+    CHECK(wa < 50000, "after %s this program does not go quiet, with ended threads: %llu us", after, wa);
+    CHECK(wb < 50000, "after %s services.exe does not go quiet, with ended threads: %llu us", after, wb);
 }
 static void watch(SC_HANDLE h, DWORD mask)
 {
@@ -697,6 +719,12 @@ static void part_quiet(BOOL second)
         }
         fence();   /* services.exe has started up */
         quiet("a session change");
+        static cpu_times t;   /* a thread that started and ended between two looks counts */
+        cpu(GetCurrentProcessId(), &t);
+        HANDLE b = CreateThread(NULL, 0, burn, NULL, 0, NULL);
+        CHECK(b && !WaitForSingleObject(b, 10000), "burn");
+        cpu(GetCurrentProcessId(), &t);
+        CHECK(t.whole >= 50000000, "an ended thread's 100 ms do not count: %llu ns", t.whole);
         return;
     }
     fence();   /* services.exe has started up */
@@ -791,7 +819,8 @@ static void part_early(void)
     CHECK(!parent, "explorer.exe's parent is %lu (this program: %lu), not 0", parent, me);
 }
 /* the session ends while a service crashes at every start and what failure commands and services started still runs: a
- * command, the program of a cmd /c, a running service's and a stopped one's program */
+ * command, which ends with the session, and what runs on: the program of a cmd /c, a running service's and a stopped one's
+ * program */
 static void part_last(void)
 {
     WCHAR cmd[3 * MAX_PATH];
@@ -866,6 +895,7 @@ int main(void)
         Sleep(120000);
         return 0;
     }
+    if (!wcscmp(argv[1], L"launch")) { what = L"launch"; failsleep(); return fails; }   /* a task that starts a program and ends */
     scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
     CHECK(scm != NULL, "SCM");
     if (!wcscmp(argv[1], L"racechild")) {
