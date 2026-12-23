@@ -643,7 +643,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             if (ret_len) *ret_len = (ULONG)total;
             return ST_SUCCESS_;
         }
-        if (msg_type == 15 /* MsV1_0ClearCachedCredentials */) return ST_SUCCESS_;
+        if (msg_type == 14 /* MsV1_0ClearCachedCredentials */) return ST_SUCCESS_;
         if (proto_status) *proto_status = ST_NOT_SUPPORTED_;
         return ST_NOT_SUPPORTED_;
     }
@@ -651,7 +651,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
     if (pkg == LSA_PKG_KERBEROS) {
         if (msg_type == 1 /* KerbQueryTicketCacheMessage */ ||
             msg_type == 14 /* KerbQueryTicketCacheExMessage */ ||
-            msg_type == 21 /* KerbQueryTicketCacheEx2Message */) {
+            msg_type == 20 /* KerbQueryTicketCacheEx2Message */) {
             struct KerbTktCacheResp { ULONG MessageType, CountOfTickets; };
             KerbTktCacheResp *r = (KerbTktCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
@@ -663,10 +663,10 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
         }
         if (msg_type == 6 /* KerbPurgeTicketCacheMessage */ ||
             msg_type == 15 /* KerbPurgeTicketCacheExMessage */ ||
-            msg_type == 28 /* KerbPurgeBindingCacheMessage */) {
+            msg_type == 29 /* KerbPurgeBindingCacheMessage */) {
             return ST_SUCCESS_;
         }
-        if (msg_type == 26 /* KerbQueryBindingCacheMessage */) {
+        if (msg_type == 28 /* KerbQueryBindingCacheMessage */) {
             struct KerbBindCacheResp { ULONG MessageType, CountOfEntries; void *Entries; };
             KerbBindCacheResp *r = (KerbBindCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;

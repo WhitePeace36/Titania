@@ -308,10 +308,78 @@ static void ktm_tdh_wer(void)
     IS("WerReportSetUIOption(11 = WerUIMax)", WerReportSetUIOption(report, 11, L"x"), (HRESULT)0x80070057);
     WerReportCloseHandle(report);
 }
+static void sign_in(void)
+{
+    FN(BOOL, CredPackAuthenticationBufferW, "credui.dll", DWORD, LPWSTR, LPWSTR, BYTE *, DWORD *)
+    BYTE packed[256];
+    DWORD n = sizeof packed;
+    IS("CredPackAuthenticationBuffer(CRED_PACK_ID_PROVIDER_CREDENTIALS)", CredPackAuthenticationBufferW(8, (LPWSTR)L"a", (LPWSTR)L"b", packed, &n), TRUE);
+
+    FN(LONG, LsaConnectUntrusted, "secur32.dll", HANDLE *)
+    FN(LONG, LsaLookupAuthenticationPackage, "secur32.dll", HANDLE, void *, ULONG *)
+    FN(LONG, LsaCallAuthenticationPackage, "secur32.dll", HANDLE, ULONG, void *, ULONG, void **, ULONG *, LONG *)
+    FN(LONG, LsaFreeReturnBuffer, "secur32.dll", void *)
+    FN(LONG, LsaDeregisterLogonProcess, "secur32.dll", HANDLE)
+    static const struct { const char *package; ULONG message; BOOL answer; const char *name; } rows[] = {
+        { "Kerberos", 20, TRUE, "KerbQueryTicketCacheEx2Message" }, { "Kerberos", 28, TRUE, "KerbQueryBindingCacheMessage" },
+        { "Kerberos", 29, FALSE, "KerbPurgeBindingCacheMessage" }, { "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0", 14, FALSE, "MsV1_0ClearCachedCredentials" },
+    };
+    HANDLE lsa = NULL;
+    LsaConnectUntrusted(&lsa);
+    for (int i = 0; i < 4; i++) {
+        struct { USHORT len, max; const char *s; } name = { (USHORT)strlen(rows[i].package), (USHORT)(strlen(rows[i].package) + 1), rows[i].package };
+        ULONG package = 0, len = 0, message[8] = { rows[i].message };
+        LONG status = -1;
+        ULONG *answer = NULL;
+        IS("LsaLookupAuthenticationPackage", LsaLookupAuthenticationPackage(lsa, &name, &package), 0);
+        IS(rows[i].name, LsaCallAuthenticationPackage(lsa, package, message, sizeof message, (void **)&answer, &len, &status), 0);
+        IS(rows[i].name, answer != NULL, rows[i].answer);
+        if (answer) { IS(rows[i].name, answer[0], rows[i].message); LsaFreeReturnBuffer(answer); }
+    }
+    LsaDeregisterLogonProcess(lsa);
+
+    FN(LONG, SCardEstablishContext, "winscard.dll", DWORD, void *, void *, ULONG_PTR *)
+    FN(LONG, SCardReleaseContext, "winscard.dll", ULONG_PTR)
+    FN(LONG, SCardIntroduceReaderW, "winscard.dll", ULONG_PTR, LPCWSTR, LPCWSTR)
+    FN(LONG, SCardForgetReaderW, "winscard.dll", ULONG_PTR, LPCWSTR)
+    FN(LONG, SCardGetDeviceTypeIdW, "winscard.dll", ULONG_PTR, LPCWSTR, DWORD *)
+    ULONG_PTR card = 0;
+    DWORD type = 0;
+    SCardEstablishContext(0, NULL, NULL, &card);
+    SCardIntroduceReaderW(card, L"Const Core 0", L"USB\\VID_1440&PID_0001");
+    IS("SCardGetDeviceTypeId", SCardGetDeviceTypeIdW(card, L"Const Core 0", &type), 0);
+    IS("SCARD_READER_TYPE_USB", type, 0x20);
+    SCardForgetReaderW(card, L"Const Core 0");
+    SCardReleaseContext(card);
+}
+static void x931(void)
+{
+    HCRYPTPROV p = 0;
+    HCRYPTKEY k = 0;
+    HCRYPTHASH h = 0;
+    BYTE plain[128], sig[128];
+    DWORD n = sizeof plain, m = sizeof sig;
+    CryptAcquireContextW(&p, NULL, NULL, 24 /* PROV_RSA_AES */, 0xF0000000);
+    IS("CryptGenKey", CryptGenKey(p, 2, 1024u << 16, &k), TRUE);
+    CryptCreateHash(p, 0x8004 /* SHA-1 */, 0, 0, &h);
+    CryptHashData(h, (const BYTE *)"abc", 3, 0);
+    IS("CryptSignHash", CryptSignHashW(h, 2, NULL, 0, plain, &n), TRUE);
+    IS("CryptSignHash(CRYPT_X931_FORMAT)", CryptSignHashW(h, 2, NULL, 4, sig, &m), TRUE);
+    IS("the two formats differ", memcmp(plain, sig, sizeof sig) != 0, 1);
+    IS("CryptVerifySignature(CRYPT_X931_FORMAT)", CryptVerifySignatureW(h, sig, m, k, NULL, 4), TRUE);
+    IS("an X9.31 signature is none in PKCS #1", ERR(CryptVerifySignatureW(h, sig, m, k, NULL, 0)), 0x80090006);
+    IS("a PKCS #1 signature is none in X9.31", ERR(CryptVerifySignatureW(h, plain, n, k, NULL, 4)), 0x80090006);
+    m = sizeof sig;
+    IS("CryptSignHash(8)", ERR(CryptSignHashW(h, 2, NULL, 8, sig, &m)), 0x80090009);
+    CryptDestroyHash(h);
+    CryptDestroyKey(k);
+    CryptReleaseContext(p, 0);
+}
+
 int main(void)
 {
     void (*const parts[])(void) = { attestation, package_dependencies, trace_buffers, serialized_store, security, trusted_domain, ioring,
-                                    placeholders, ums, ui_language, rxact, ktm_tdh_wer };
+                                    placeholders, ums, ui_language, rxact, ktm_tdh_wer, sign_in, x931 };
     for (unsigned i = 0; i < sizeof parts / sizeof *parts; i++) { parts[i](); fflush(stdout); }
     puts(g_fail ? "TEST_CONST_CORE_1440 FAILED" : "TEST_CONST_CORE_1440 OK");
     return g_fail != 0;

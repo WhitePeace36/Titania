@@ -1611,7 +1611,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
                 tt_heap_free(p);
             }
             if (!ev) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = 0; }
-            else if (have_es) es.dwQualifiers = 0x1 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
+            else if (have_es) es.dwQualifiers = 0x80 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
         }
         if (have_es) memcpy(ev_ptr, &es, sizeof es);
         break;

@@ -20,9 +20,10 @@ constexpr DWORD CRED_PERSIST_LOCAL_MACHINE_     = 2u;
 constexpr DWORD CRED_PERSIST_ENTERPRISE_        = 3u;
 
 constexpr DWORD CRED_PACK_PROTECTED_CREDENTIALS_ = 0x00000001u;
-constexpr DWORD CRED_PACK_ID_PROVIDER_           = 0x00000002u;
+constexpr DWORD CRED_PACK_WOW_BUFFER_            = 0x00000002u;
 constexpr DWORD CRED_PACK_GENERIC_CREDENTIALS_   = 0x00000004u;
-constexpr DWORD CRED_PACK_ALL_FLAGS_             = 0x00000007u;
+constexpr DWORD CRED_PACK_ID_PROVIDER_           = 0x00000008u;
+constexpr DWORD CRED_PACK_ALL_FLAGS_             = 0x0000000Fu;
 
 constexpr DWORD ERR_NO_SUCH_PACKAGE_            = 1364u;
 constexpr DWORD ERR_CANCELLED_                  = 1223u;

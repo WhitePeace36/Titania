@@ -705,7 +705,7 @@ static WINAPI BOOL tt_CryptFindCertificateKeyProvInfo(const CERT_CONTEXT *cert, 
     ULONG_PTR hprov = 0;
     DWORD spec = 0;
     BOOL caller_free = FALSE;
-    DWORD acq_flags = 0x00000040u /* CRYPT_ACQUIRE_SILENT_FLAG */ | 0x00020000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */;
+    DWORD acq_flags = 0x00000040u /* CRYPT_ACQUIRE_SILENT_FLAG */ | 0x00010000u /* CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG */;
     if (flags & 0x00000001u /* CRYPT_FIND_USER_KEYSET_FLAG */) {}
     if (acq(cert, acq_flags, nullptr, &hprov, &spec, &caller_free)) {
         if (caller_free && hprov) {
