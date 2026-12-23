@@ -8970,4 +8970,6 @@ tests/tls_duplex.py              ^test_ws_tls_duplex_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
 src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b
-src/util/guest_copy.h            ^(test_schannel_fault_1440)\b
+src/p4_satellites.cpp            ^test_cryptdll_finish_1440\b
+tests/test_cryptdll_finish_1440.c ^test_cryptdll_finish_1440\b
+src/util/guest_copy.h            ^(test_schannel_fault_1440|test_cryptdll_finish_1440)\b

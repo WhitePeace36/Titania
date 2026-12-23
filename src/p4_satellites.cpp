@@ -17,6 +17,7 @@
 #include "util/crc32.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
@@ -4565,183 +4566,159 @@ struct RANDOM_NUMBER_GENERATOR_ {
 
 /* CRC-32 checksum (type 1: KERB_CHECKSUM_CRC32) */
 
+/* The contexts the program holds. A call takes a reference: one that runs while another thread finishes the context works
+ * on, and the last of them frees it (bug: a Finish during a Sum freed the memory under it). */
 enum KrbCtxKind : uint8_t { KRB_CTX_CRC32 = 1, KRB_CTX_MD5 = 2, KRB_CTX_HMAC = 3, KRB_CTX_AES = 4, KRB_CTX_RC4 = 5 };
+struct KrbCtx {
+    const KrbCtxKind kind;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* one Sum or Finalize at a time */
+    uint32_t crc = 0;
+    EVP_MD_CTX *md = nullptr;       /* MD5; HMAC: the inner hash */
+    uint8_t key[256] = {};          /* AES, RC4: the key, HMAC: the outer pad */
+    ULONG key_len = 0;
+    explicit KrbCtx(KrbCtxKind k) : kind(k) {}
+    ~KrbCtx() {
+        EVP_MD_CTX_free(md);
+        OPENSSL_cleanse(key, sizeof key);
+        pthread_mutex_destroy(&lock);
+    }
+    KrbCtx(const KrbCtx &) = delete;
+    KrbCtx &operator=(const KrbCtx &) = delete;
+};
 static pthread_mutex_t g_krb_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<void *, KrbCtxKind> g_krb_ctxs;
-static void krb_ctx_track(void *p, KrbCtxKind k) { tt::ScopedLock l(g_krb_ctx_lock); g_krb_ctxs[p] = k; }
-static bool krb_ctx_valid(void *p, KrbCtxKind k) { tt::ScopedLock l(g_krb_ctx_lock); auto it = g_krb_ctxs.find(p); return it != g_krb_ctxs.end() && it->second == k; }
-static bool krb_ctx_take(void *p, KrbCtxKind k)
+static std::unordered_map<void *, std::shared_ptr<KrbCtx>> g_krb_ctxs;
+static NTSTATUS krb_ctx_new(std::shared_ptr<KrbCtx> c, void **ctx)
+{
+    void *p = c.get();
+    { tt::ScopedLock l(g_krb_ctx_lock); g_krb_ctxs[p] = std::move(c); }
+    *ctx = p;
+    return STATUS_SUCCESS;
+}
+static std::shared_ptr<KrbCtx> krb_ctx_get(void *p, KrbCtxKind k)
 {
     tt::ScopedLock l(g_krb_ctx_lock);
     auto it = g_krb_ctxs.find(p);
-    if (it == g_krb_ctxs.end() || it->second != k) return false;
-    g_krb_ctxs.erase(it);
-    return true;
+    return it != g_krb_ctxs.end() && it->second->kind == k ? it->second : nullptr;
+}
+template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    void *p = *ctx;
+    if (!p) return STATUS_SUCCESS;
+    {
+        std::shared_ptr<KrbCtx> gone;   /* (freed after the lock) */
+        tt::ScopedLock l(g_krb_ctx_lock);
+        auto it = g_krb_ctxs.find(p);
+        if (it == g_krb_ctxs.end() || it->second->kind != K) return STATUS_INVALID_PARAMETER;
+        gone = std::move(it->second);
+        g_krb_ctxs.erase(it);
+    }
+    *ctx = nullptr;
+    return STATUS_SUCCESS;
+}
+/* a checksum over the program's data, copied piece by piece: nothing under the lock may fault */
+template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, const BYTE *data)
+{
+    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, K);
+    if (!c || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
+    uint8_t part[8192];
+    tt::ScopedLock l(c->lock);
+    while (cb) {
+        ULONG n = std::min<ULONG>(cb, sizeof part);
+        if (!tt_peek_copy(part, data, n)) return STATUS_INVALID_PARAMETER;
+        if constexpr (K == KRB_CTX_CRC32) c->crc = tt_crc32_update(c->crc, part, n);
+        else if (EVP_DigestUpdate(c->md, part, n) != 1) return (NTSTATUS)0xC0000001;
+        data += n;
+        cb -= n;
+    }
+    return STATUS_SUCCESS;
 }
 
 static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    uint32_t *st = (uint32_t *)malloc(sizeof(uint32_t));
-    if (!st) return (NTSTATUS)0xC0000017;
-    *st = 0u;
-    krb_ctx_track(st, KRB_CTX_CRC32);
-    *ctx = st;
-    return STATUS_SUCCESS;
-}
-static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
-{
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
-    *(uint32_t *)ctx = tt_crc32_update(*(uint32_t *)ctx, data, cb);
-    return STATUS_SUCCESS;
+    return krb_ctx_new(std::make_shared<KrbCtx>(KRB_CTX_CRC32), ctx);
 }
 static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_CRC32) || !out || !tt_mem_writable(out, 4)) return STATUS_INVALID_PARAMETER;
-    memcpy(out, ctx, 4);
-    return STATUS_SUCCESS;
-}
-static WINAPI NTSTATUS krb_crc32_finish(void **ctx)
-{
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
-    if (p) {
-        if (!krb_ctx_take(p, KRB_CTX_CRC32)) return STATUS_INVALID_PARAMETER;
-        free(p);
-        *ctx = nullptr;
-    }
-    return STATUS_SUCCESS;
+    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_CRC32);
+    if (!c || !out) return STATUS_INVALID_PARAMETER;
+    tt::ScopedLock l(c->lock);
+    return tt_poke_copy(out, &c->crc, 4) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 /* MD5 checksum (type 7: KERB_CHECKSUM_MD5) */
 static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    EVP_MD_CTX *c = EVP_MD_CTX_new();
-    if (!c) return (NTSTATUS)0xC0000017;
-    if (EVP_DigestInit_ex(c, EVP_md5(), nullptr) != 1) {
-        EVP_MD_CTX_free(c);
-        return (NTSTATUS)0xC0000001;
-    }
-    krb_ctx_track(c, KRB_CTX_MD5);
-    *ctx = c;
-    return STATUS_SUCCESS;
-}
-static WINAPI NTSTATUS krb_md5_sum(void *ctx, ULONG cb, const BYTE *data)
-{
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_MD5) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
-    if (cb && EVP_DigestUpdate((EVP_MD_CTX *)ctx, data, cb) != 1) return (NTSTATUS)0xC0000001;
-    return STATUS_SUCCESS;
+    auto c = std::make_shared<KrbCtx>(KRB_CTX_MD5);
+    c->md = EVP_MD_CTX_new();
+    if (!c->md) return (NTSTATUS)0xC0000017;
+    if (EVP_DigestInit_ex(c->md, EVP_md5(), nullptr) != 1) return (NTSTATUS)0xC0000001;
+    return krb_ctx_new(std::move(c), ctx);
 }
 static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_MD5) || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
+    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_MD5);
+    if (!c || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
+    uint8_t digest[16];
     unsigned int len = 16;
-    if (EVP_DigestFinal_ex((EVP_MD_CTX *)ctx, out, &len) != 1) return (NTSTATUS)0xC0000001;
-    return STATUS_SUCCESS;
-}
-static WINAPI NTSTATUS krb_md5_finish(void **ctx)
-{
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
-    if (p) {
-        if (!krb_ctx_take(p, KRB_CTX_MD5)) return STATUS_INVALID_PARAMETER;
-        EVP_MD_CTX_free((EVP_MD_CTX *)p);
-        *ctx = nullptr;
-    }
-    return STATUS_SUCCESS;
+    tt::ScopedLock l(c->lock);
+    if (EVP_DigestFinal_ex(c->md, digest, &len) != 1) return (NTSTATUS)0xC0000001;
+    return tt_poke_copy(out, digest, 16) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 /* Streaming RFC 2104 HMAC-SHA1-96 checksum (types 15/16) using EVP_MD_CTX (O(1) memory) */
-struct KrbHmacCtx {
-    EVP_MD_CTX *inner = nullptr;
-    uint8_t opad[64] = {};
-    ~KrbHmacCtx() {
-        if (inner) EVP_MD_CTX_free(inner);
-        memset(opad, 0, sizeof(opad));
-    }
-};
 static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     if (key_len && (!key || !tt_mem_readable(key, key_len))) return STATUS_INVALID_PARAMETER;
-    KrbHmacCtx *c = new (std::nothrow) KrbHmacCtx();
-    if (!c) return (NTSTATUS)0xC0000017;
-    c->inner = EVP_MD_CTX_new();
-    if (!c->inner) { delete c; return (NTSTATUS)0xC0000017; }
-
     uint8_t k0[64] = {};
     if (key_len > 64) {
         unsigned int hlen = 20;
-        if (EVP_Digest(key, key_len, k0, &hlen, EVP_sha1(), nullptr) != 1) {
-            delete c;
-            return (NTSTATUS)0xC0000001;
-        }
+        if (EVP_Digest(key, key_len, k0, &hlen, EVP_sha1(), nullptr) != 1) return (NTSTATUS)0xC0000001;
     } else if (key_len > 0) {
         memcpy(k0, key, key_len);
     }
+    auto c = std::make_shared<KrbCtx>(KRB_CTX_HMAC);
+    c->md = EVP_MD_CTX_new();
     uint8_t ipad[64];
     for (int i = 0; i < 64; i++) {
         ipad[i] = k0[i] ^ 0x36u;
-        c->opad[i] = k0[i] ^ 0x5cu;
+        c->key[i] = k0[i] ^ 0x5cu;
     }
-    memset(k0, 0, sizeof(k0));
-
-    if (EVP_DigestInit_ex(c->inner, EVP_sha1(), nullptr) != 1 ||
-        EVP_DigestUpdate(c->inner, ipad, sizeof(ipad)) != 1) {
-        memset(ipad, 0, sizeof(ipad));
-        delete c;
-        return (NTSTATUS)0xC0000001;
-    }
-    memset(ipad, 0, sizeof(ipad));
-    krb_ctx_track(c, KRB_CTX_HMAC);
-    *ctx = c;
-    return STATUS_SUCCESS;
+    bool ok = c->md && EVP_DigestInit_ex(c->md, EVP_sha1(), nullptr) == 1 && EVP_DigestUpdate(c->md, ipad, sizeof(ipad)) == 1;
+    OPENSSL_cleanse(k0, sizeof(k0));
+    OPENSSL_cleanse(ipad, sizeof(ipad));
+    if (!ok) return c->md ? (NTSTATUS)0xC0000001 : (NTSTATUS)0xC0000017;
+    return krb_ctx_new(std::move(c), ctx);
 }
 static WINAPI NTSTATUS krb_hmac_init(ULONG f, void **ctx) { return krb_hmac_init_ex2(nullptr, 0, f, 0, ctx); }
-static WINAPI NTSTATUS krb_hmac_sum(void *ctx, ULONG cb, const BYTE *data)
-{
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_HMAC) || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
-    auto *c = (KrbHmacCtx *)ctx;
-    if (cb && EVP_DigestUpdate(c->inner, data, cb) != 1) return (NTSTATUS)0xC0000001;
-    return STATUS_SUCCESS;
-}
 static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_HMAC) || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
-    auto *c = (KrbHmacCtx *)ctx;
+    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, KRB_CTX_HMAC);
+    if (!c || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
     EVP_MD_CTX *icopy = EVP_MD_CTX_new();
     EVP_MD_CTX *outer = EVP_MD_CTX_new();
     if (!icopy || !outer) {
-        if (icopy) EVP_MD_CTX_free(icopy);
-        if (outer) EVP_MD_CTX_free(outer);
+        EVP_MD_CTX_free(icopy);
+        EVP_MD_CTX_free(outer);
         return (NTSTATUS)0xC0000017;
     }
     uint8_t inner_hash[20] = {};
     uint8_t digest[20] = {};
     unsigned int ilen = 20, dlen = 20;
-    bool ok = (EVP_MD_CTX_copy_ex(icopy, c->inner) == 1) &&
-              (EVP_DigestFinal_ex(icopy, inner_hash, &ilen) == 1) &&
-              (EVP_DigestInit_ex(outer, EVP_sha1(), nullptr) == 1) &&
-              (EVP_DigestUpdate(outer, c->opad, sizeof(c->opad)) == 1) &&
-              (EVP_DigestUpdate(outer, inner_hash, ilen) == 1) &&
-              (EVP_DigestFinal_ex(outer, digest, &dlen) == 1);
+    bool ok;
+    { tt::ScopedLock l(c->lock); ok = EVP_MD_CTX_copy_ex(icopy, c->md) == 1; }
+    ok = ok && (EVP_DigestFinal_ex(icopy, inner_hash, &ilen) == 1) &&
+         (EVP_DigestInit_ex(outer, EVP_sha1(), nullptr) == 1) &&
+         (EVP_DigestUpdate(outer, c->key, 64) == 1) &&
+         (EVP_DigestUpdate(outer, inner_hash, ilen) == 1) &&
+         (EVP_DigestFinal_ex(outer, digest, &dlen) == 1);
     EVP_MD_CTX_free(icopy);
     EVP_MD_CTX_free(outer);
     if (!ok) return (NTSTATUS)0xC0000001;
-    memcpy(out, digest, 12); /* 96 bits */
-    return STATUS_SUCCESS;
-}
-static WINAPI NTSTATUS krb_hmac_finish(void **ctx)
-{
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
-    if (p) {
-        if (!krb_ctx_take(p, KRB_CTX_HMAC)) return STATUS_INVALID_PARAMETER;
-        delete (KrbHmacCtx *)p;
-        *ctx = nullptr;
-    }
-    return STATUS_SUCCESS;
+    return tt_poke_copy(out, digest, 12) /* 96 bits */ ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
 /* CSPRNG */
@@ -4756,19 +4733,25 @@ static WINAPI BOOLEAN krb_gen_random(BYTE *buf, ULONG len)
 struct KrbAesCtx {
     uint8_t key[32];
     int key_len;
+    ~KrbAesCtx() { OPENSSL_cleanse(key, sizeof key); }
 };
+/* the key of an AES or RC4 context: a copy, so that a fault in the program's buffers leaves nothing held */
+static bool krb_key_get(void *ctx, KrbCtxKind k, uint8_t *key, size_t cap, ULONG *len)
+{
+    std::shared_ptr<KrbCtx> c = krb_ctx_get(ctx, k);
+    if (!c || c->key_len > cap) return false;
+    memcpy(key, c->key, *len = c->key_len);
+    return true;
+}
 static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     if (!key || (key_len != 16 && key_len != 32) || !tt_mem_readable(key, key_len))
         return STATUS_INVALID_PARAMETER;
-    KrbAesCtx *c = new (std::nothrow) KrbAesCtx();
-    if (!c) return (NTSTATUS)0xC0000017;
-    memcpy(c->key, key, key_len);
-    c->key_len = (int)key_len;
-    krb_ctx_track(c, KRB_CTX_AES);
-    *ctx = c;
-    return STATUS_SUCCESS;
+    auto c = std::make_shared<KrbCtx>(KRB_CTX_AES);
+    if (!tt_peek_copy(c->key, key, key_len)) return STATUS_INVALID_PARAMETER;
+    c->key_len = key_len;
+    return krb_ctx_new(std::move(c), ctx);
 }
 
 static bool aes_ecb_block(const KrbAesCtx *c, const uint8_t in[16], uint8_t out[16], bool enc)
@@ -4787,11 +4770,13 @@ static bool aes_ecb_block(const KrbAesCtx *c, const uint8_t in[16], uint8_t out[
 
 static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len, bool enc)
 {
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_AES) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    KrbAesCtx key, *c = &key;
+    ULONG key_len = 0;
+    if (!krb_key_get(ctx, KRB_CTX_AES, key.key, sizeof key.key, &key_len) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    key.key_len = (int)key_len;
     if (in_len < 16 || in_len > (ULONG)INT32_MAX || !in || !out ||
         !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len))
         return STATUS_INVALID_PARAMETER;
-    KrbAesCtx *c = (KrbAesCtx *)ctx;
     const EVP_CIPHER *cbc = (c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
     uint8_t iv[16] = {};
     ULONG rem = in_len % 16u;
@@ -4866,51 +4851,35 @@ static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BY
 }
 static WINAPI NTSTATUS krb_aes_enc(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, true); }
 static WINAPI NTSTATUS krb_aes_dec(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, false); }
-static WINAPI NTSTATUS krb_aes_finish(void **ctx) {
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
-    if (p) {
-        if (!krb_ctx_take(p, KRB_CTX_AES)) return STATUS_INVALID_PARAMETER;
-        memset(p, 0, sizeof(KrbAesCtx));
-        delete (KrbAesCtx *)p;
-        *ctx = nullptr;
-    }
-    return STATUS_SUCCESS;
-}
 static WINAPI NTSTATUS krb_aes_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 16) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
 static WINAPI NTSTATUS krb_aes256_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 32) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
 
 /* Real RC4 stream cipher for Kerberos RC4-HMAC (etype 23) */
-struct KrbRc4Ctx {
-    uint8_t key[256];
-    ULONG key_len;
-};
 static WINAPI NTSTATUS krb_rc4_init(const BYTE *key, ULONG key_len, ULONG, void **ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     if (!key || key_len == 0 || key_len > 256 || !tt_mem_readable(key, key_len))
         return STATUS_INVALID_PARAMETER;
-    KrbRc4Ctx *c = new (std::nothrow) KrbRc4Ctx();
-    if (!c) return (NTSTATUS)0xC0000017;
-    memcpy(c->key, key, key_len);
+    auto c = std::make_shared<KrbCtx>(KRB_CTX_RC4);
+    if (!tt_peek_copy(c->key, key, key_len)) return STATUS_INVALID_PARAMETER;
     c->key_len = key_len;
-    krb_ctx_track(c, KRB_CTX_RC4);
-    *ctx = c;
-    return STATUS_SUCCESS;
+    return krb_ctx_new(std::move(c), ctx);
 }
 static WINAPI NTSTATUS krb_rc4_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len)
 {
-    if (!ctx || !krb_ctx_valid(ctx, KRB_CTX_RC4) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    uint8_t key[256];
+    ULONG key_len = 0;
+    if (!krb_key_get(ctx, KRB_CTX_RC4, key, sizeof key, &key_len) || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
     if (in_len > 0 && (!in || !out || !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len)))
         return STATUS_INVALID_PARAMETER;
-    KrbRc4Ctx *c = (KrbRc4Ctx *)ctx;
     uint8_t S[256];
     for (int i = 0; i < 256; i++) S[i] = (uint8_t)i;
     uint8_t j = 0;
     for (int i = 0; i < 256; i++) {
-        j = (uint8_t)(j + S[i] + c->key[i % c->key_len]);
+        j = (uint8_t)(j + S[i] + key[i % key_len]);
         uint8_t tmp = S[i]; S[i] = S[j]; S[j] = tmp;
     }
+    OPENSSL_cleanse(key, sizeof key);
     uint8_t ii = 0, jj = 0;
     for (ULONG k = 0; k < in_len; k++) {
         ii = (uint8_t)(ii + 1);
@@ -4922,31 +4891,18 @@ static WINAPI NTSTATUS krb_rc4_crypt(void *ctx, const BYTE *in, ULONG in_len, BY
     *out_len = in_len;
     return STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS krb_rc4_finish(void **ctx)
-{
-    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    void *p = *ctx;
-    if (p) {
-        if (!krb_ctx_take(p, KRB_CTX_RC4)) return STATUS_INVALID_PARAMETER;
-        memset(p, 0, sizeof(KrbRc4Ctx));
-        delete (KrbRc4Ctx *)p;
-        *ctx = nullptr;
-    }
-    return STATUS_SUCCESS;
-}
-
 static const WCHAR kAes128Name[] = { 'A','E','S','1','2','8','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
 static const WCHAR kAes256Name[] = { 'A','E','S','2','5','6','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
 static const WCHAR kRc4Name[]    = { 'R','C','4','-','H','M','A','C',0 };
 
-static CRYPTO_SYSTEM_ g_csys_aes128 = { 17, 16, 17, 16, 16, 15, 0, kAes128Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
-static CRYPTO_SYSTEM_ g_csys_aes256 = { 18, 16, 18, 32, 16, 16, 0, kAes256Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes256_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
-static CRYPTO_SYSTEM_ g_csys_rc4    = { 23, 1,  23, 16, 16, (ULONG)-138, 0, kRc4Name, (void *)krb_rc4_init, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, (void *)krb_rc4_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, nullptr };
+static CRYPTO_SYSTEM_ g_csys_aes128 = { 17, 16, 17, 16, 16, 15, 0, kAes128Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_finish<KRB_CTX_AES>, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+static CRYPTO_SYSTEM_ g_csys_aes256 = { 18, 16, 18, 32, 16, 16, 0, kAes256Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_finish<KRB_CTX_AES>, nullptr, (void *)krb_aes256_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+static CRYPTO_SYSTEM_ g_csys_rc4    = { 23, 1,  23, 16, 16, (ULONG)-138, 0, kRc4Name, (void *)krb_rc4_init, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, (void *)krb_finish<KRB_CTX_RC4>, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, nullptr };
 
-static CHECKSUM_FUNCTION_ g_csum_crc32 = { 1,  4,  0, (void *)krb_crc32_init, (void *)krb_crc32_sum, (void *)krb_crc32_final, (void *)krb_crc32_finish, nullptr, nullptr };
-static CHECKSUM_FUNCTION_ g_csum_md5   = { 7,  16, 0, (void *)krb_md5_init,   (void *)krb_md5_sum,   (void *)krb_md5_final,   (void *)krb_md5_finish,   nullptr, nullptr };
-static CHECKSUM_FUNCTION_ g_csum_hmac1 = { 15, 12, 1, (void *)krb_hmac_init,  (void *)krb_hmac_sum,  (void *)krb_hmac_final,  (void *)krb_hmac_finish,  nullptr, (void *)krb_hmac_init_ex2 };
-static CHECKSUM_FUNCTION_ g_csum_hmac2 = { 16, 12, 1, (void *)krb_hmac_init,  (void *)krb_hmac_sum,  (void *)krb_hmac_final,  (void *)krb_hmac_finish,  nullptr, (void *)krb_hmac_init_ex2 };
+static CHECKSUM_FUNCTION_ g_csum_crc32 = { 1,  4,  0, (void *)krb_crc32_init, (void *)krb_sum<KRB_CTX_CRC32>, (void *)krb_crc32_final, (void *)krb_finish<KRB_CTX_CRC32>, nullptr, nullptr };
+static CHECKSUM_FUNCTION_ g_csum_md5   = { 7,  16, 0, (void *)krb_md5_init,   (void *)krb_sum<KRB_CTX_MD5>,   (void *)krb_md5_final,   (void *)krb_finish<KRB_CTX_MD5>,   nullptr, nullptr };
+static CHECKSUM_FUNCTION_ g_csum_hmac1 = { 15, 12, 1, (void *)krb_hmac_init,  (void *)krb_sum<KRB_CTX_HMAC>,  (void *)krb_hmac_final,  (void *)krb_finish<KRB_CTX_HMAC>,  nullptr, (void *)krb_hmac_init_ex2 };
+static CHECKSUM_FUNCTION_ g_csum_hmac2 = { 16, 12, 1, (void *)krb_hmac_init,  (void *)krb_sum<KRB_CTX_HMAC>,  (void *)krb_hmac_final,  (void *)krb_finish<KRB_CTX_HMAC>,  nullptr, (void *)krb_hmac_init_ex2 };
 
 static RANDOM_NUMBER_GENERATOR_ g_krb_rng = { 0, 0, (void *)krb_gen_random };
 static std::vector<std::unique_ptr<CRYPTO_SYSTEM_>> g_krb_csys_store;
