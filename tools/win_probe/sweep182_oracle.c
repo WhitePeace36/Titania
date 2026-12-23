@@ -141,5 +141,7 @@ static void grp_volume(int arg)
         SetThreadToken(NULL, NULL); if (c >= 7) { RegOverridePredefKey(HKEY_LOCAL_MACHINE, NULL); RegCloseKey(k); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\q1440empty"); } if (b[0] && f < 2) sprintf(o, "%.23ls", b); if (f == 13) ROWST("setup failed=%d", sf); else ROW("setup failed=%d %s", sf, o); if (i) CloseHandle(i); if (r) CloseHandle(r); CloseHandle(p);
     }
 }
+#ifndef Q_PART     /* sweep190_oracle.c has groups of its own */
 static const Group groups[] = { { "ace", grp_ace, 0, 0, 20000 }, { "maximum", grp_max, 0, 0, 10000 }, { "sacl", grp_sacl, 0, 0, 25000 }, { "shut", grp_shut, 0, 0, 10000 }, { "uthread", grp_uthread, 0, 0, 15000 }, { "volume", grp_volume, 0, 0, 15000 } };
 int main(int argc, char **argv) { (void)main_164; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440sec2"); }
+#endif

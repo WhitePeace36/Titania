@@ -309,7 +309,8 @@ typedef struct { WORD Size; BYTE Version, HwCountersCount; DWORD ContextSwitchCo
 static DWORD (WINAPI *p_enable)(HANDLE, DWORD, DWORD64, HANDLE *), (WINAPI *p_disable)(HANDLE), (WINAPI *p_query)(HANDLE, BOOLEAN *), (WINAPI *p_read)(HANDLE, DWORD, Perf *);
 static char g_t[3000]; static int g_tl;
 #define T_(...) g_tl += snprintf(g_t + g_tl, sizeof g_t - (size_t)g_tl, __VA_ARGS__)
-static void call_(const char *w) { if (g_exc) T_(" %s=EXC:%08lX", w, (unsigned long)g_exc); else T_(" %s=%lld", w, (long long)g_ret); }
+static int g_rtl;      /* 1: the functions of ntdll, which give a status */
+static void call_(const char *w) { if (g_exc) T_(" %s=EXC:%08lX", w, (unsigned long)g_exc); else if (g_rtl) T_(" %s=%08lX", w, (unsigned long)g_ret); else T_(" %s=%lld", w, (long long)g_ret); }
 static void pq(HANDLE t, const char *when) { BOOLEAN b = 0xCC; CALL(p_query(t, &b)); T_(" [%s:", when); call_("query"); T_(",%X]", b); }
 static void pread(HANDLE h, DWORD fl, int set)
 {
@@ -324,8 +325,8 @@ static void pread(HANDLE h, DWORD fl, int set)
 static void grp_profile(int arg)
 {
     static const DWORD fl[] = { 0, 1, 2, 0xFFFFFFFF }; static const DWORD64 hc[] = { 0, 1, 0xF, 0xFFFF, 0x10000, 0x8000000000000000 };
-    static const char *const tn[] = { "own_thread", "own_thread.real_handle", "another_thread", "another_thread.suspended", "another_thread.QUERY_LIMITED_handle", "thread_of_another_process", "NULL_thread", "event_as_thread" }; int t, f, c, twice; HMODULE k = GetModuleHandleW(L"kernel32.dll"); (void)arg;
-    *(void **)&p_enable = GET(k, "EnableThreadProfiling"); *(void **)&p_disable = GET(k, "DisableThreadProfiling"); *(void **)&p_query = GET(k, "QueryThreadProfiling"); *(void **)&p_read = GET(k, "ReadThreadProfilingData");
+    static const char *const tn[] = { "own_thread", "own_thread.real_handle", "another_thread", "another_thread.suspended", "another_thread.QUERY_LIMITED_handle", "thread_of_another_process", "NULL_thread", "event_as_thread" }; int t, f, c, twice; HMODULE k = GetModuleHandleW(arg ? L"ntdll.dll" : L"kernel32.dll"); g_rtl = arg;
+    *(void **)&p_enable = GET(k, arg ? "RtlEnableThreadProfiling" : "EnableThreadProfiling"); *(void **)&p_disable = GET(k, arg ? "RtlDisableThreadProfiling" : "DisableThreadProfiling"); *(void **)&p_query = GET(k, arg ? "RtlQueryThreadProfiling" : "QueryThreadProfiling"); *(void **)&p_read = GET(k, arg ? "RtlReadThreadProfilingData" : "ReadThreadProfilingData");
     INFO("exports", "%d%d%d%d sizeof=%d", !!p_enable, !!p_disable, !!p_query, !!p_read, (int)sizeof(Perf));
     if (!p_enable || !p_disable || !p_query || !p_read) return;
     for (t = 0; t < 8; t++) for (f = 0; f < 4; f++) for (c = 0; c < 6; c++) for (twice = 0; twice < 2; twice++) {
@@ -344,7 +345,7 @@ static void grp_profile(int arg)
             HANDLE h2 = SENT; if (t < 2) Sleep(1); for (i = 0; i < 4; i++) pread(h, (DWORD)i, 1); pread(h, 3, 0); CALL(p_enable(th, fl[f], hc[c], &h2)); call_("enable_again"); T_(",handle=%s", h2 == SENT ? "untouched" : !h2 ? "NULL" : h2 == h ? "the_same" : "written");
             CALL(p_disable(h)); call_("disable"); pq(th, "disabled"); if (twice) { CALL(p_disable(h)); call_("disable_again"); pq(th, "disabled again"); }
         } else if (twice) { CALL(p_disable(NULL)); call_("disable_NULL"); pread(NULL, 1, 1); }
-        g_ret = r; g_exc = x; } ROW("%s", g_t + 1); g_exc = 0;
+        g_ret = r; g_exc = x; } if (arg) ROWST("%s", g_t + 1); else ROW("%s", g_t + 1); g_exc = 0;
         if (own) { ResumeThread(own); WaitForSingleObject(own, 1000); CloseHandle(own); } if (t == 4) CloseHandle(th); if (pi.hProcess) { TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); } CloseHandle(ev);
         if (twice) NEXT_PROCESS();
     }
@@ -385,9 +386,11 @@ static void grp_timer(int arg)
         set_(h, a, 50, 0); T_(" wait=%lu", (unsigned long)WaitForSingleObject(h, 3000)); q_(h, "fired"); cancel_(h); q_(h, "cancelled"); ROWST("%s", g_t + 1); CloseHandle(h);
     }
 }
+#ifndef Q_PART
 static const Group groups[] = { { "segmem", grp_mem, 0, 0, 30000 }, { "segstr", grp_str, 0, 0, 20000 },
 #ifndef _WIN64
     { "segstay", grp_stay, 0, 0, 20000 },
 #endif
     { "profile", grp_profile, 0, 0, 20000 }, { "timer", grp_timer, 0, 0, 50000 } };
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440seg"); }
+#endif
