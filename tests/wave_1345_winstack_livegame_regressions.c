@@ -325,6 +325,44 @@ static DWORD WINAPI w1345_teardown_worker(void *p)
     return 0x41;
 }
 
+/* ExitThread on a fiber after the thread's own fiber was deleted, inside a function that has a handler registered (x86):
+ * what runs at the thread's end finds a stack and a handler chain that belong together */
+static volatile LONG g_chain_ok = 0;
+static void WINAPI w1345_fiber_fls_cb(void *val)
+{
+    (void)val;
+    int ok = sp_in_teb_stack(cur_sp_approx());
+#ifndef _WIN64
+    uintptr_t da, sl, sb, r = (uintptr_t)__readfsdword(0), at = cur_sp_approx();
+    get_teb_stack(&da, &sl, &sb);
+    for (int n = 0; ok && r != ~(uintptr_t)0; r = *(uintptr_t *)r, n++)
+        if (r <= at || r >= sb || n > 64) { printf("handler record %p outside %p..%p\n", (void *)r, (void *)at, (void *)sb); ok = 0; break; }
+        else at = r;
+#endif
+    if (ok && trigger_seh_pair()) InterlockedIncrement(&g_chain_ok);
+}
+struct fiber_exit_arg { DWORD fls_idx; void *own; };
+static void WINAPI w1345_exit_fiber(void *p)
+{
+    struct fiber_exit_arg *a = (struct fiber_exit_arg *)p;
+#ifndef _WIN64
+    struct i386_seh_rec sr = { (struct i386_seh_rec *)__readfsdword(0), (void *)&w1345_i386_seh_handler, 0, 0 };
+    __writefsdword(0, (DWORD)(uintptr_t)&sr);
+#endif
+    DeleteFiber(a->own);
+    FlsSetValue(a->fls_idx, (void *)(uintptr_t)1);
+    ExitThread(0x44);
+}
+static DWORD WINAPI w1345_fiber_worker(void *p)
+{
+    struct fiber_exit_arg a = { (DWORD)(uintptr_t)p, ConvertThreadToFiber(NULL) };
+    static struct fiber_exit_arg s;   /* (this stack goes with the fiber) */
+    s = a;
+    void *f = CreateFiber(0, w1345_exit_fiber, &s);
+    if (s.own && f) SwitchToFiber(f);
+    return 1;
+}
+
 static unsigned __stdcall w1345_crt_worker(void *p)
 {
     DWORD fls_idx = (DWORD)(uintptr_t)p;
@@ -442,6 +480,19 @@ static void test_fix1_arc_raiders(void)
     CHECK(g_tls_seh_ok == 3, "DLL_THREAD_DETACH SEH-ok=%ld want 3", (long)g_tls_seh_ok);
     CHECK(g_seh_data_hits == 6, "SEH data AV hits=%ld want 6", (long)g_seh_data_hits);
     CHECK(g_seh_exec_hits == 6, "SEH exec AV hits=%ld want 6", (long)g_seh_exec_hits);
+
+    fls_idx = FlsAlloc(w1345_fiber_fls_cb);
+    HANDLE t4 = CreateThread(NULL, 0, w1345_fiber_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
+    CHECK(fls_idx != FLS_OUT_OF_INDEXES && t4 != NULL, "CreateThread fiber worker");
+    if (t4) {
+        CHECK(WaitForSingleObject(t4, 10000) == WAIT_OBJECT_0, "wait fiber worker");
+        DWORD ec = 0;
+        GetExitCodeThread(t4, &ec);
+        CHECK(ec == 0x44, "fiber thread exit code %#lx want 0x44", (unsigned long)ec);
+        CloseHandle(t4);
+    }
+    FlsFree(fls_idx);
+    CHECK(g_chain_ok == 1, "FLS callback of a thread that ended on a fiber: stack and handlers ok=%ld want 1", (long)g_chain_ok);
 
     /* 1d. Fix 1b: UnhandledExceptionFilter recursion guard on off-TEB custom stack */
     unsigned char *cstack = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

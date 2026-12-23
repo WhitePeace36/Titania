@@ -1949,15 +1949,6 @@ static void win_stack_restore_teb(tt_thread *t)
         __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
     }
 }
-static void win_stack_call(tt_thread *t, void (*fn)(void *))
-{
-    if (t->win_stack) {
-        win_stack_restore_teb(t);
-        tt_call_at_sp(fn, t, (t->init_sp - 0x80u) & ~(uintptr_t)15u);
-    } else {
-        fn(t);
-    }
-}
 static void win_stack_free(tt_thread *t)
 {
     if (t->win_stack) {
@@ -1973,6 +1964,17 @@ static void win_stack_free(tt_thread *t)
     }
 }
 #endif
+/* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
+ * that its exception handlers count. i386: below thread_trampoline's frame, which lies above TEB.StackBase (bug: the
+ * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process) */
+static void win_stack_call(tt_thread *t, void (*fn)(void *))
+{
+#ifdef __x86_64__
+    if (!t->win_stack) { fn(t); return; }
+    win_stack_restore_teb(t);
+#endif
+    tt_call_at_sp(fn, t, (t->init_sp - 0x80u) & ~(uintptr_t)15u);
+}
 
 static void *thread_trampoline(void *p)
 {
@@ -2000,6 +2002,9 @@ static void *thread_trampoline(void *p)
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
+#ifndef __x86_64__
+    void *const orig_dealloc = *(void **)(t->teb + TEB_DeallocationStack);
+#endif
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
     if (st != START_KILLED) { freeze_gate(t); st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE); }   /* a debugger's freeze */
@@ -2113,11 +2118,7 @@ static void *thread_trampoline(void *p)
                 }
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
-#ifdef __x86_64__
                 win_stack_call(t, [](void *p) { tt_crt_thread_module_release((tt_thread *)p); });
-#else
-                tt_crt_thread_module_release(t);
-#endif
             }
             t->exit_jmp = nullptr;
         } else if (jret == 2) {
@@ -2153,6 +2154,15 @@ static void *thread_trampoline(void *p)
 #ifdef __x86_64__
             extern void tt_instr_ldr_clear(void);
             tt_instr_ldr_clear();
+#else
+            /* ExitThread left the frames of the handler chain, and on a fiber whose thread's own was deleted the TEB still
+             * describes the fiber's stack (x64: win_stack_restore_teb) */
+            *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+            *(void **)(t->teb + TEB_StackBase) = orig_stack_base;
+            *(void **)(t->teb + TEB_StackLimit) = orig_stack_limit;
+            *(void **)(t->teb + TEB_DeallocationStack) = orig_dealloc;
+            __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
 #endif
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -2197,26 +2207,16 @@ static void *thread_trampoline(void *p)
         sigjmp_buf td_jb;
         tt_teardown_exit_jmp = &td_jb;
         if (!sigsetjmp(td_jb, 0)) {
-#ifdef __x86_64__
-            /* Run guest-invoking teardown (including last-thread DLL_PROCESS_DETACH in drop_live)
-             * on t->win_stack so TEB stack bounds match RSP for SEH/unwinding. */
+            /* (including last-thread DLL_PROCESS_DETACH in drop_live) */
             win_stack_call(t, [](void *p) {
                 tt_thread *th = (tt_thread *)p;
                 drop_live(th, th->exit_code);
                 { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
                 { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
             });
-#else
-            drop_live(t, code);
-            { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-            { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
-#endif
             if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
-#ifdef __x86_64__
+            /* user32: message queue, raw input scratch */
             win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); });
-#else
-            { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
-#endif
         }
         tt_teardown_exit_jmp = nullptr;
     }
