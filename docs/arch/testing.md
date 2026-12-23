@@ -96,6 +96,8 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
   and write without the records in memory that the test is about (`src/http.cpp`).
 
 ## Short runs
+- `tests/run_tests.sh` (also `make check*`) refuses to start outside a sandbox: it wants / and the home directory read-only and
+  no session bus. `TITANIA_TEST_NO_SANDBOX=1` is for a computer made for it; the GitHub workflow sets it.
 - `timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh`: the sandbox of
   AGENTS.md; 32-bit: `-w "$PWD/build32" env TITANIA_TEST_BUILD=build32 ...`. Its private `/tmp` has no huge pages: with bwrap's own `--tmpfs` a prefix takes 1 GB of memory on kernels whose
   tmpfs default is `huge=always` (each small file 2 MB) and a third more CPU time.

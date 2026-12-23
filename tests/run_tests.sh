@@ -13,7 +13,23 @@
 #   TITANIA_TEST_MAYBE_NONE=1 ...    a filter that selects nothing is no failure (make check-affected: a change may have
 #                                    no test on this architecture)
 #   TITANIA_TEST_JOBS=N ...          N tests at a time (default 1: serial); docs/arch/testing.md "Parallel test runner"
+#   TITANIA_TEST_BUILD=build32 ...   the 32-bit runtime and tests
+#   sh tests/sandbox.sh -w "$PWD/build" [env VAR=VALUE...] sh tests/run_tests.sh
+#                                    in the sandbox it asks for; TITANIA_TEST_NO_SANDBOX=1: without one, only on a computer
+#                                    made for it (.github/ci/run-check.sh)
 cd "$(dirname "$0")/.." || exit 1
+usage() { sed -n 's/^#  //p; /^cd /q' tests/run_tests.sh; }
+case $#:$1 in 0:) ;; 1:-h|1:--help) usage; exit 0 ;; *) { echo "run_tests.sh takes no arguments, only variables:"; usage; } >&2; exit 2 ;; esac
+# The tests start, write and delete as the user, and Z: is the host's /. So: / read-only, the home directory too (not $HOME, that
+# may be a test's own), and the user's session out of reach. tests/sandbox.sh sees to all three.
+if [ "$TITANIA_TEST_NO_SANDBOX" != 1 ]; then
+    eval "_h=~$(id -un)"; _w=
+    awk '$5 == "/" { ro = $6 ~ /^ro(,|$)/ } END { exit !ro }' /proc/self/mountinfo || _w="/ is not mounted read-only"
+    [ ! -w "$_h" ] || _w="$_h is writable"
+    [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ] || _w="the user's session bus can be reached"
+    [ -z "$_w" ] || { echo "run_tests.sh: not in a sandbox ($_w), nothing started. Use
+  sh tests/sandbox.sh -w \"\$PWD/build\" [env VAR=VALUE...] sh tests/run_tests.sh" >&2; exit 2; }
+fi
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0; skipped=
@@ -28,7 +44,7 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     flock -n 9 || { echo "run_tests.sh: another test run is using $LOGS (one at a time per build directory)" >&2; exit 3; }
     export TT_RUN_LOCKED=1
     if [ -z "$TITANIA_TEST_QUIET" ] || [ "$TITANIA_TEST_QUIET" = 0 ]; then
-        setpriv --pdeathsig TERM sh tests/run_tests.sh "$@" 9>&-
+        setpriv --pdeathsig TERM sh tests/run_tests.sh 9>&-
         exit $?
     fi
     rm -f "$LOGS"/*.log "$LOGS/.pipe" && : >"$LOGS/run.log" && mkfifo "$LOGS/.pipe" || exit 1
@@ -43,7 +59,7 @@ if [ -z "$TT_RUN_LOCKED" ]; then
         { f = 0 }' <"$LOGS/.pipe" 9>&- &
     awkpid=$!
     trap 'kill $tailpid $awkpid 2>/dev/null; exit 130' INT TERM
-    TT_QUIET_RUN=1 setpriv --pdeathsig TERM sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1 9>&-; rc=$?
+    TT_QUIET_RUN=1 setpriv --pdeathsig TERM sh tests/run_tests.sh >"$LOGS/run.log" 2>&1 9>&-; rc=$?
     sleep 0.5   # the reader drains the last lines first
     kill $tailpid; wait $awkpid
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
