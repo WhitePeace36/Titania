@@ -2,6 +2,8 @@
  * SEC-25: a new descriptor of a named object stands beside the old one until it is complete (bug: written over it, so a
  *         process killed on the way left a mixture of both for the others).
  * SEC-22: no success when nothing was kept (a read-only mount, somebody else's file, a directory without the w bits).
+ * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; when the
+ *         stored list is lost, nobody gets in until the owner gives a new one (bug: ERROR_DISK_FULL).
  * TITANIA_TEST_RUNDIR: the host's directory with the shared files of named objects. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -142,6 +144,68 @@ static void nothing_kept(void)
     CHECK(RemoveDirectoryW(L"closed"), "the closed directory goes");
 }
 
+#define MOST 1819   /* 65,512 bytes, with the owner and the group more than any file system keeps with a file (64 KB) */
+#define READS (FILE_GENERIC_READ | DELETE | WRITE_DAC | WRITE_OWNER)
+static BOOL opens(const WCHAR *n, DWORD access)
+{
+    HANDLE h = CreateFileW(n, access, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return h != INVALID_HANDLE_VALUE;
+}
+static BOOL make(const WCHAR *n)
+{
+    HANDLE h = CreateFileW(n, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    CloseHandle(h);
+    return h != INVALID_HANDLE_VALUE;
+}
+static void kept(const WCHAR *n, int want, const char *when)
+{
+    int is = entries(n);
+    CHECK(is == want, "%s: %d entries, not %d", when, is, want);
+    CHECK(opens(n, GENERIC_READ) && !opens(n, GENERIC_WRITE), "%s: open for reading %d, for writing %d", when, opens(n, GENERIC_READ), opens(n, GENERIC_WRITE));
+}
+static int lose_lists(void)   /* how many there were */
+{
+    char dir[MAX_PATH] = "Z:", p[MAX_PATH];
+    CHECK(GetEnvironmentVariableA("TITANIA_PREFIX", dir + 2, MAX_PATH - 20), "TITANIA_PREFIX");
+    strcat(dir, "\\security");
+    int n = 0;
+    while (n < 100 && find(dir, "", 0, p) && DeleteFileA(p)) n++;
+    return n;
+}
+static void any_length(void)
+{
+    lose_lists();   /* of other tests with this prefix */
+    CHECK(make(L"a.txt") && give(L"a.txt", MOST, READS), "a file with %d entries", MOST + 1);
+    kept(L"a.txt", MOST + 1, "a long list");
+    CHECK(MoveFileW(L"a.txt", L"b.txt"), "a move");
+    kept(L"b.txt", MOST + 1, "after a move");
+    CHECK(CreateHardLinkW(L"c.txt", L"b.txt", NULL), "a second name");
+    kept(L"c.txt", MOST + 1, "a second name");
+    CHECK(give(L"c.txt", MOST - 1, READS), "another list through the second name");
+    kept(L"b.txt", MOST, "changed through the second name");
+    CHECK(DeleteFileW(L"c.txt"), "the second name goes");
+    kept(L"b.txt", MOST, "after the second name went");
+    CHECK(make(L"new.txt") && give(L"b.txt", MOST, READS | FILE_GENERIC_WRITE) && ReplaceFileW(L"b.txt", L"new.txt", L"bak.txt", 0, NULL, NULL), "ReplaceFile");
+    CHECK(entries(L"b.txt") == MOST + 1 && entries(L"bak.txt") == MOST + 1, "ReplaceFile: %d entries, the backup %d", entries(L"b.txt"), entries(L"bak.txt"));
+    CHECK(give(L"b.txt", 2, READS), "a short list again");
+    kept(L"b.txt", 3, "a short list");
+    CHECK(CreateDirectoryW(L"d", NULL) && give(L"d", MOST, FILE_ALL_ACCESS) && entries(L"d") == MOST + 1, "a directory: %d entries", entries(L"d"));
+    CHECK(RemoveDirectoryW(L"d"), "the directory goes");
+
+    /* a list is stored once, however many files have it; somebody deletes what is stored */
+    CHECK(give(L"b.txt", MOST, READS), "the long list");
+    int stored = lose_lists();
+    CHECK(stored == 4, "%d lists are stored, not 4", stored);   /* a.txt, c.txt, ReplaceFile, d; b.txt has a.txt's */
+    CHECK(!opens(L"b.txt", GENERIC_READ) && GetLastError() == ERROR_ACCESS_DENIED, "its list is lost: open to all");
+    CHECK(entries(L"b.txt") == 0, "its list is lost: %d entries, not 0", entries(L"b.txt"));
+    CHECK(give(L"b.txt", 1, READS), "its owner gives a new list");
+    kept(L"b.txt", 2, "after the loss");
+    CHECK(give(L"b.txt", MOST, READS), "the long list again");
+    kept(L"b.txt", MOST + 1, "stored again");
+    DeleteFileW(L"b.txt"); DeleteFileW(L"bak.txt");
+}
+
 int main(void)
 {
     WCHAR dir[MAX_PATH];
@@ -151,6 +215,7 @@ int main(void)
     CHECK(SetCurrentDirectoryW(dir), "a directory of its own");
     beside_the_old_one();
     nothing_kept();
+    any_length();
     SetCurrentDirectoryW(L"\\");
     CHECK(RemoveDirectoryW(dir), "nothing is left");
     printf(fails ? "TEST_ACCESS_LISTS_1440 FAILED: %d\n" : "TEST_ACCESS_LISTS_1440 OK\n", fails);

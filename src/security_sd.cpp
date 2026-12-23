@@ -1,7 +1,10 @@
 /* security_sd.cpp: SDDL, account lookup, security descriptors and ACLs (split from security.cpp) */
 #include "security_internal.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
+#include "util/sd_tail.h"
 #include "util/sid.h"
+#include <openssl/sha.h>
 
 /* ------------------------------------------------------------------ SDDL */
 
@@ -1017,19 +1020,68 @@ eff_dacl tt_sec::profile_root(void)
     eff_dacl e; e.acl = make_acl(aces, n); e.ctrl = 0x1000;
     return e;
 }
+/* A file system keeps about 4 KB (ext4) or 16 KB (btrfs) in an attribute, none more than 64 KB. A longer descriptor is the file
+ * <prefix>/security/<its SHA-256>, never changed, and the attribute is LONG_SD and the hash (bug: ERROR_DISK_FULL). So it goes
+ * wherever the attribute goes (rename, second name, copy, ReplaceFile) and one is stored for all files with the same list. It
+ * stays when the last of them is gone, as in NTFS' $Secure. Not found (deleted by hand, another user's or prefix's file): nobody
+ * has access until the owner sets a new one. */
+static const BYTE LONG_SD[4] = { 'T', 'S', 'D', 1 };
+constexpr size_t LONG_SD_REF = sizeof LONG_SD + SHA256_DIGEST_LENGTH;
+static std::string long_sd_path(const BYTE *ref)
+{
+    std::string p = std::string(tt_prefix ? tt_prefix : "") + "/security/";
+    for (size_t i = sizeof LONG_SD; i < LONG_SD_REF; i++) { char h[3]; snprintf(h, sizeof h, "%02x", ref[i]); p += h; }
+    return p;
+}
+static std::vector<BYTE> long_sd_get(const BYTE *ref)
+{
+    std::vector<BYTE> b;
+    tt_read_regular_file(long_sd_path(ref).c_str(), b, TT_SD_MAX);
+    return b;
+}
+static bool long_sd_put(const std::vector<BYTE> &b, BYTE *ref)
+{
+    if (!tt_prefix) return false;
+    memcpy(ref, LONG_SD, sizeof LONG_SD);
+    SHA256(b.data(), b.size(), ref + sizeof LONG_SD);
+    if (long_sd_get(ref) == b) return true;
+    mkdir((std::string(tt_prefix) + "/security").c_str(), 0700);
+    return tt_write_file_atomic(long_sd_path(ref).c_str(), b.data(), b.size(), 0600);
+}
+/* the attribute as it is; empty: none, errno says why */
+static std::vector<BYTE> sd_attr(int fd, const char *upath)
+{
+    auto get = [&](BYTE *b, size_t n) { return fd >= 0 ? fgetxattr(fd, SD_XATTR, b, n) : getxattr(upath, SD_XATTR, b, n); };
+    BYTE small[512];
+    ssize_t n = get(small, sizeof small);
+    if (n > 0) return { small, small + n };
+    if (n < 0 && errno == ERANGE) {
+        std::vector<BYTE> b(65536 /* XATTR_SIZE_MAX */);
+        if ((n = get(b.data(), b.size())) > 0) { b.resize((size_t)n); return b; }
+    }
+    if (!n) errno = ENODATA;
+    return {};
+}
+/* 0 or the errno; then the older one stays */
+static int put_sd_attr(int fd, const char *upath, const std::vector<BYTE> &b)
+{
+    auto put = [&](const BYTE *p, size_t n) { return (fd >= 0 ? fsetxattr(fd, SD_XATTR, p, n, 0) : setxattr(upath, SD_XATTR, p, n, 0)) ? errno : 0; };
+    BYTE ref[LONG_SD_REF];
+    int e = put(b.data(), b.size());
+    return (e == ENOSPC || e == E2BIG || e == ERANGE || e == EDQUOT) && b.size() > sizeof ref && long_sd_put(b, ref) ? put(ref, sizeof ref) : e;
+}
 stored_t tt_sec::stored_sd(int fd, const char *upath)
 {
     stored_t r;
-    BYTE small[512];
-    std::vector<BYTE> big;
-    BYTE *b = small; size_t cap = sizeof small;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap);
-    if (n < 0 && errno == ERANGE) {
-        n = fd >= 0 ? fgetxattr(fd, SD_XATTR, NULL, 0) : getxattr(upath, SD_XATTR, NULL, 0);
-        if (n > 0 && n <= 65536) { big.resize((size_t)n); b = big.data(); cap = big.size(); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap); }
+    std::vector<BYTE> b = sd_attr(fd, upath);
+    const bool ref = b.size() == LONG_SD_REF && !memcmp(b.data(), LONG_SD, sizeof LONG_SD);
+    if (ref) b = long_sd_get(b.data());
+    r.sd = parse_wine_sd(b.data(), b.size(), &r.dyn);
+    if (ref && r.sd.empty()) {
+        static int warned;
+        if (!warned++) tt_log("security: the access list of a file is not in %s/security: nobody may open it\n", tt_prefix);
+        r.sd.assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
     }
-    if (n <= 0 || (size_t)n > cap) return r;
-    r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
     return r;
 }
 /* writes a file's descriptor in Wine's layout; 0 or the error, then the older one stays. What cannot have one keeps none and it
@@ -1041,8 +1093,7 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
     /* cached directory DACLs are stale once the descriptor changed, so on every way out (bug: counted before the
      * write, a reader in between kept the old DACL as the current one for a second) */
     struct after_write { ~after_write() { __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL); } } bump;
-    auto put = [&]() { return (fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0)) ? errno : 0; };
-    int e = put();
+    int e = put_sd_attr(fd, upath, out);
     struct stat st;
     if ((e == EACCES || e == EPERM) && !(fd >= 0 ? fstat(fd, &st) : stat(upath, &st))) {
         if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
@@ -1051,7 +1102,7 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
         if (e == EACCES && st.st_uid == geteuid() && !(st.st_mode & S_IWUSR)) {
             mode_t m = st.st_mode & 07777;
             if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
-                e = put();
+                e = put_sd_attr(fd, upath, out);
                 if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
             }
         }
