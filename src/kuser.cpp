@@ -487,7 +487,7 @@ void tt_kuser_init(void)
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
     put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */
-    put<uint32_t>(0x2F0, 0x6Fu | ((tt_efi_is_uefi() && tt_efi_secureboot_enabled()) ? 0x80u : 0u));   /* SharedDataFlags (+DbgSecureBootEnabled when host Secure Boot is active) */
+    put<uint32_t>(0x2F0, 0x6Fu | (tt_efi_secureboot_enabled() ? 0x80u : 0u));   /* SharedDataFlags (+DbgSecureBootEnabled when host Secure Boot is active) */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */

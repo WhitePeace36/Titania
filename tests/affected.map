@@ -8795,3 +8795,8 @@ src/dshow_classes.cpp          ^test_media_overread_1440\b
 src/util/overread.h            ^test_media_overread_1440\b
 tests/wave_1351_media_tls_p5_siblings.c ^test_media_overread_1440\b
 tests/test_media_overread_1440.c ^test_media_overread_1440\b
+# test_secureboot_once_1440 (tests/secureboot_once.sh): the SecureBoot variable read once per boot
+src/util/secureboot.h          ^test_secureboot_once_1440\b
+src/kuser.cpp                  ^test_secureboot_once_1440\b
+tests/secureboot_once.sh       ^test_secureboot_once_1440\b
+tests/test_secureboot_once_1440.c ^test_secureboot_once_1440\b

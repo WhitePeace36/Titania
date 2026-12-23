@@ -1,4 +1,6 @@
 #pragma once
+#include "titania.h"
+#include "flock_ns.h"
 #include "guid.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -13,9 +15,22 @@
 /* Host UEFI / Secure Boot / efivarfs inspection shared by NtQuerySystemInformation(cls=90,145),
  * Get/SetFirmwareEnvironmentVariable, NtQuerySystemEnvironmentValueEx, boot entry syscalls,
  * GetFirmwareType, and registry seeding. */
+const char *tt_rt_dir(void);   /* hbroker.cpp: the user's private runtime directory, "" when there is none */
+/* TITANIA_TEST_EFI_ROOT (with TITANIA_TEST_HOOKS=1) stands in for /sys/firmware/efi; its file "reads" then grows by a byte
+ * with each read of the SecureBoot variable (tests/secureboot_once.sh) */
+inline const char *tt_efi_test_root(void)
+{
+    static const char *const root = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *r = getenv("TITANIA_TEST_EFI_ROOT");
+        return h && !strcmp(h, "1") && r && *r == '/' ? r : nullptr;
+    }();
+    return root;
+}
+inline const char *tt_efi_root(void) { const char *t = tt_efi_test_root(); return t ? t : "/sys/firmware/efi"; }
+
 static inline bool tt_efi_is_uefi(void)
 {
-    return access("/sys/firmware/efi", F_OK) == 0;
+    return access(tt_efi_root(), F_OK) == 0;
 }
 
 static inline bool tt_efi_read_var(const char *name, const void *guid16, std::vector<uint8_t> &data_out,
@@ -42,7 +57,7 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     }
     struct G16_ { uint8_t b[16]; } g16;
     memcpy(&g16, guid16, 16);
-    std::string path = std::string("/sys/firmware/efi/efivars/") + name + "-" + tt_guid_format_a(g16, false, false);
+    std::string path = std::string(tt_efi_root()) + "/efivars/" + name + "-" + tt_guid_format_a(g16, false, false);
     int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno_out) *errno_out = errno;
@@ -86,13 +101,64 @@ static inline bool tt_efi_read_var(const char *name, const void *guid16, std::ve
     return true;
 }
 
-static inline uint32_t tt_efi_secureboot_enabled(void)
+/* the variable itself; *known: it was read, or the firmware has none (not: a read that failed this time) */
+inline uint32_t tt_efi_secureboot_read(bool *known)
 {
-    if (!tt_efi_is_uefi()) return 0u;
     static const uint8_t k_efi_global_guid[16] = {
         0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
         0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c
     };
+    if (const char *t = tt_efi_test_root())
+        if (int fd = open((std::string(t) + "/reads").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600); fd >= 0) {
+            if (write(fd, "r", 1) != 1) { /* the test sees it */ }
+            close(fd);
+        }
     std::vector<uint8_t> val;
-    return (tt_efi_read_var("SecureBoot", k_efi_global_guid, val, nullptr, 16) && !val.empty() && val[0] != 0) ? 1u : 0u;
+    int err = 0;
+    bool ok = tt_efi_read_var("SecureBoot", k_efi_global_guid, val, nullptr, 16, &err);
+    *known = ok || err == ENOENT;
+    return ok && !val.empty() && val[0] != 0 ? 1u : 0u;
+}
+/* Fixed until the next boot, but the kernel limits a user's reads of EFI variables: when many processes start,
+ * each read waits, up to a second. So one process of the user reads it once per boot, the others (32- and 64-bit, every prefix) take
+ * it from <runtime dir>/titania/secureboot: "<boot id> <0|1>\n". Without that directory each process reads the variable. */
+inline uint32_t tt_efi_secureboot_shared(void)
+{
+    bool known;
+    char boot[40] = "", line[64];
+    if (int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); fd >= 0) {
+        ssize_t n;
+        do n = read(fd, boot, 36); while (n < 0 && errno == EINTR);
+        close(fd);
+        if (n != 36) boot[0] = 0;
+    }
+    const char *dir = tt_rt_dir();
+    if (!boot[0] || !dir[0]) return tt_efi_secureboot_read(&known);
+    std::string path = std::string(dir) + (tt_efi_test_root() ? "/secureboot-test" : "/secureboot");
+    /* a file cut short or of an earlier boot does not match */
+    auto stored = [&](int fd) {
+        ssize_t n;
+        do n = pread(fd, line, sizeof line, 0); while (n < 0 && errno == EINTR);
+        return n == 39 && !memcmp(line, boot, 36) && line[36] == ' ' && (line[37] == '0' || line[37] == '1') && line[38] == '\n' ? line[37] - '0' : -1;
+    };
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW), v = -1;
+    if (fd >= 0) { v = stored(fd); close(fd); }
+    if (v >= 0) return (uint32_t)v;
+    fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return tt_efi_secureboot_read(&known);
+    if (tt_flock_lock_ns(fd, LOCK_EX)) { close(fd); return tt_efi_secureboot_read(&known); }
+    v = stored(fd);   /* the first of many that start at once reads, the others wait for it */
+    if (v < 0) {
+        v = (int)tt_efi_secureboot_read(&known);
+        snprintf(line, sizeof line, "%s %d\n", boot, v);
+        /* emptied first: a reader sees nothing or the whole line */
+        if (known && (ftruncate(fd, 0) || pwrite(fd, line, 39, 0) != 39) && ftruncate(fd, 0)) { /* read again next time */ }
+    }
+    tt_flock_close_ns(fd);
+    return (uint32_t)v;
+}
+inline uint32_t tt_efi_secureboot_enabled(void)
+{
+    static const uint32_t on = tt_efi_is_uefi() ? tt_efi_secureboot_shared() : 0u;
+    return on;
 }
