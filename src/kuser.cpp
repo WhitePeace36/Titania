@@ -63,6 +63,7 @@
 #include "util/random.h"
 #include "fingerprint.h"
 #include "util/known_wait.h"
+#include "util/time64.h"
 #include <linux/membarrier.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -358,6 +359,8 @@ static constexpr pthread_mutex_t &update_lock = ticking.lock;
 uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and InterruptTime do not belong together (under update_lock) */
 uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
+static uint32_t tz_changes;                     /* tt_zone_changes then */
+extern uint32_t tt_zone_changes; void tt_host_zone_look(void);   /* kernel32.cpp */
 /* by_program: a thread of the program whose wait ended: the updater, woken next, looks at the time zone (glibc asks
  * the file system for it) */
 static void update_clocks_locked(bool by_program)
@@ -397,7 +400,8 @@ static void update_clocks_locked(bool by_program)
     }
     if (it < it_last) it = it_last;
     it_last = it;
-    bool tz = !by_program && (!tz_updated || it - tz_updated >= 10000000);   /* once a second, whatever the period */
+    bool tz = !by_program && (!tz_updated || it - tz_updated >= 10000000 ||   /* once a second, whatever the period */
+                              tz_changes != __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE));
     ks_write(0x008, it);                            /* InterruptTime */
     if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
     uint64_t st = filetime_now();
@@ -410,8 +414,9 @@ static void update_clocks_locked(bool by_program)
     __atomic_store_n((uint32_t *)(rw + 0x000), (uint32_t)ms, __ATOMIC_RELEASE);   /* TickCountLowDeprecated */
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
-        time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
-        ks_write(0x020, (uint64_t)(-(int64_t)lt.tm_gmtoff * 10000000));   /* TimeZoneBias: UTC - local */
+        tt_host_zone_look();
+        tz_changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
+        ks_write(0x020, (uint64_t)(-(int64_t)tt_local_offset(time(NULL)) * 10000000));   /* TimeZoneBias: UTC - local */
         extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
         __atomic_store_n((uint32_t *)(rw + 0x240), tt_tz_id_now(), __ATOMIC_RELEASE);   /* TimeZoneId */
         uint32_t stamp = __atomic_load_n((uint32_t *)(rw + 0x25C), __ATOMIC_RELAXED);

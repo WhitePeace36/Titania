@@ -10008,3 +10008,16 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# Wave 1440 (time zones)
+src/kernel32.cpp               ^test_zones_1440\b
+src/kuser.cpp                  ^test_zones_1440\b
+src/msvcrt_time.cpp            ^test_zones_1440\b
+src/util/time64.h              ^(test_zones_1440|tasksched)\b
+src/registry.cpp               ^test_zones_1440\b
+src/ntdll.cpp                  ^test_zones_1440\b
+src/rtl.cpp                    ^test_zones_1440\b
+src/nls.cpp                    ^test_zones_1440\b
+src/kernelbase_p3_ext.cpp      ^test_zones_1440\b
+src/kernelbase_nls_ext.cpp     ^test_zones_1440\b
+tests/test_zones_1440.c        ^test_zones_1440\b
+tests/zones_1440.sh            ^test_zones_1440 (set|follow)\b

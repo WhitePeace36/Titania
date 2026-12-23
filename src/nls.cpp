@@ -2902,7 +2902,7 @@ TT_EXPORTS("kernel32", nls_calendar,
 int tt_nls_tz_key(WCHAR *buf, int n)
 {
     UChar iana[128], win[128]; UErrorCode e = U_ZERO_ERROR;
-    int32_t il = ucal_getDefaultTimeZone(iana, 128, &e);
+    int32_t il = ucal_getHostTimeZone(iana, 128, &e);   /* (the default one is kept from the first call on) */
     if (U_FAILURE(e) || il <= 0) return 0;
     int32_t wl = ucal_getWindowsTimeZoneID(iana, il, win, 128, &e);
     if (U_FAILURE(e) || wl <= 0 || wl >= n) return 0;
