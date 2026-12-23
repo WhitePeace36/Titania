@@ -3887,7 +3887,8 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     guard(p->n);
     if (__atomic_load_n(&p->released, __ATOMIC_ACQUIRE)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
     ns_slot *s = slot_of(p);
-    if (s->state == S_DISCONNECTED) {   /* takes a client again, after the instances listening already */
+    const bool rearmed = s->state == S_DISCONNECTED;
+    if (rearmed) {   /* takes a client again, after the instances listening already */
         if (p->listen_fd < 0 && !server_bind_listen_locked(p)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
         s->listen_seq = __atomic_add_fetch(&p->n->pg->seq, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
@@ -3910,14 +3911,16 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         if (ov && ref->u.file.overlapped && tt_mem_writable(ov, sizeof(ULONG_PTR)))
             __atomic_store_n((ULONG_PTR *)ov, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     };
-    if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
+    if (!rearmed && (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED)) {
         PipeFdPin pin;
         if (!end_fd_pin(ref.get(), p, pin) && pin.fd >= 0) {
             mark_ov_pending();
             return trace_ret(came_first(pin.fd));
         }
     }
-    int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    /* A client that is there now came before this call, unless the call itself let clients in again: that one ends the
+     * wait below with success (bug: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it had closed already) */
+    int c = rearmed && !p->nowait ? -1 : accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (c >= 0) {
         PipeFdPin pin;
         __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
