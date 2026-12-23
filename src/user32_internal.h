@@ -145,6 +145,7 @@ typedef struct tt_timer {
     uint64_t due;
     void *proc;
     uint32_t heap_idx;
+    uint32_t set_no;           /* counts the SetTimer calls of the queue: the newest of the timers due together comes first */
     struct tt_timer *hwnd_prev, *hwnd_next;
     bool sys;
 } tt_timer;
@@ -740,20 +741,35 @@ static inline void cursor_pos_store(LONG x, LONG y)
     __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
     mouse_move_record(x, y, in_send_input ? injected_extra : 0);
 }
+/* the end of a no-suspend region, inline up to the rare stop */
+static inline __attribute__((always_inline)) void msgq_region_leave(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+        msgq_nosuspend_leave_slow();
+}
+/* A no-suspend region as long as it lives, except where its holder calls the program (calls_out): a thread ended in between left
+ * its counts raised, and the queue, or those of all ended threads, was never freed */
 struct queue_ref {
     struct tt_msgq *q;
-    bool held;
+    bool held, region;
     /* the calling thread's own queue cannot be retired while it runs: no counting (review 99 N1) */
-    explicit queue_ref(tt_thread *t) : held(false)
+    explicit queue_ref(tt_thread *t, bool calls_out = false) : held(false), region(false)
     {
         if (tt_thread_has_teb() && tt_current() == t) { q = queue_of(t); return; }
+        tt_nosuspend_enter();
         __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
         q = queue_of(t);
         held = q != &dead_queue;
         if (held) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+        if (!(region = !calls_out)) msgq_region_leave();
     }
-    ~queue_ref() { if (held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); }
+    ~queue_ref()
+    {
+        if (held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+        if (region) msgq_region_leave();
+    }
     queue_ref(const queue_ref &) = delete;
     queue_ref &operator=(const queue_ref &) = delete;
 };
@@ -777,9 +793,7 @@ static inline __attribute__((always_inline)) void msgq_unlock(struct tt_msgq *q)
     /* (SEQ_CST: a poster looks at msg_waiting next; on x86 any exchange is a full barrier) */
     if (__builtin_expect(__atomic_exchange_n(&q->qlock, 0u, __ATOMIC_SEQ_CST) != 1u, 0))
         msgq_unlock_wake(&q->qlock);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-        msgq_nosuspend_leave_slow();
+    msgq_region_leave();
 }
 struct msgq_guard {
     struct tt_msgq *q;

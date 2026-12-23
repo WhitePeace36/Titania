@@ -1494,7 +1494,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
         }
         w = tt_window_get(h);
         if (!w || w->destroyed || !w->thread) return FALSE;
-        queue_ref qr(w->thread);
+        queue_ref qr(w->thread, true);
         if (qr.q != &dead_queue && __atomic_load_n(&qr.q->fg_deact_pending, __ATOMIC_ACQUIRE)) {
             HWND w_act = __atomic_load_n(&qr.q->active_hwnd, __ATOMIC_ACQUIRE);
             if (tt_window *aw = w_act ? tt_window_get(w_act) : nullptr; aw && !aw->destroyed && aw->thread == w->thread) {

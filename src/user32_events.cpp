@@ -167,6 +167,8 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     tt_thread *me = tt_ensure_thread();
     bool quit = false; int quit_code = 0;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    /* a jump out of a window procedure: the thread counted as waiting for messages for good */
+    tt::UnwindUndo on_unwind(&me->msg_waiting, [](void *n) { __atomic_sub_fetch((uint32_t *)n, 1, __ATOMIC_RELEASE); });
     auto wl_grab_live = [&]() -> bool {
         tt_window *cur = tt_window_get(h);
         return cur && !cur->destroyed && cur->wl && tt_wl_grab_active(cur->wl);
@@ -228,6 +230,7 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }
     }
+    on_unwind.end();   /* (what follows calls the program) */
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     if (wl_grab) {
         tt_dinput_mouse_buttons_lost();
@@ -1212,9 +1215,9 @@ void tt_user_input_batch_end(void)
 
 /* queue a WM_INPUT with its data: the ring entry is made only when the queue has room (bug: it was made
  * first, so every event the full queue dropped overwrote the data of a queued one, and after a long UI
- * stall every queued WM_INPUT had lost its data, button and key events included). On a full queue a
- * relative mouse move is added to the newest queued WM_INPUT when that is a relative move of the same
- * device too, so no motion is lost; other events are dropped. Lock order: queue, then ring. */
+ * stall every queued WM_INPUT had lost its data, button and key events included). What comes to a full
+ * queue is lost, moves too (recorded on Windows 11 26100, q1440.raw.12000_moves_of_1: 9987 messages, each
+ * with its own move, their sum 9987). Lock order: queue, then ring. */
 static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0)
 {
     queue_ref ref(t);
@@ -1225,36 +1228,6 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     const LPARAM ext = in_send_input ? (LPARAM)injected_extra : (remote_injected ? remote_extra : 0);
     const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, inj ? IMO_INJECTED_ : IMO_HARDWARE_);
     msgq_lock(q);
-    /* Coalesce consecutive matching relative-mouse WM_INPUT once 256 of the input's places are left so high-polling
-     * mouse bursts leave headroom for WM_KEYDOWN/WM_KEYUP/buttons instead of starving them. */
-    if (msgq_n(q, QS_RAWINPUT_) && msgq_used(q) - msgq_n(q, QS_POSTMESSAGE_) >= QINPUT_MAX - 256 && ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
-        bool merged = false;
-        for (int r = q->tail; r != q->head; ) {
-            r = (r - 1) & q->mask;
-            if (q->e[r].msg.message != WM_INPUT || !(q->e[r].qs & QS_RAWINPUT_)) continue;
-            pthread_mutex_lock(&raw_lock);
-            int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
-            if (i >= 0 && q->e[r].msg.hwnd == h && q->e[r].msg.wParam == ri->wParam) {
-                RAWINPUT &o = raw_ring[i];
-                if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
-                    o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
-                    o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
-                    q->e[r].msg.time = msg_time(); q->e[r].msg.pt = cursor_pos_get();
-                    q->e[r].extra = ext;
-                    q->e[r].input_src = raw_src;
-                    merged = true;
-                }
-            }
-            pthread_mutex_unlock(&raw_lock);
-            break;                                       /* only the newest WM_INPUT: events stay in order */
-        }
-        if (merged) {
-            __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
-            msgq_unlock(q);
-            wake_raw_target(t);
-            return true;
-        }
-    }
     if (!msgq_room(q, qs)) {
         msgq_unlock(q);
         TT_FIXME("message queue overflow: raw input dropped\n");
