@@ -65,6 +65,7 @@ extern HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name);   /*
 extern bool tt_unmap_view_local(const void *p, bool exact_base);              /* file_map.cpp */
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
+NTSTATUS tt_nt_new_object_name(const void *oa, std::u16string &out);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
@@ -853,7 +854,7 @@ static NTSTATUS section_object_name(const OA *oa, std::u16string &out, bool need
 {
     if (oa && oa->RootDirectory && is_pseudo_handle(oa->RootDirectory, true))
         return ST_OBJECT_TYPE_MISMATCH;
-    return tt_nt_object_name(oa, out, need_name);
+    return need_name ? tt_nt_object_name(oa, out, true) : tt_nt_new_object_name(oa, out);
 }
 static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)
