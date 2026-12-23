@@ -160,6 +160,22 @@ ck "end: a skip is no failure (exit code 0)" '[ "$(cat "$D/rc-end")" = 0 ]'
 ck "end: cannot_run counts as a failure" 'grep -qx "== 1 passed, 1 failed, 1 skipped" "$D/v-endfail"' || cat "$D/v-endfail"
 ck "end: a failure ends the runner with 1" '[ "$(cat "$D/rc-endfail")" = 1 ]'
 
+# 3e. TITANIA_TEST_ONLY: selected gives grep -E's answer for names written out, names with a variable and filters only grep
+# understands (lines, "{"); want finds a tag by a name between its marks
+cat >"$D/names" <<'EOF'
+hello (CRT, printf, env, modules, exit code)
+xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)
+cxxeh64 fh3 noexcept (a throw leaving a noexcept function terminates before unwinding)
+no such test
+EOF
+for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' '^cxx.*\bthrow\b|(no) such' "$(printf 'hello\nsuch')" 'nothing'; do
+    TITANIA_TEST_ONLY=$f sh -c 'eval "$(sed -n "/^# selected NAME/,/^# run name expected/p; /^picked() {/,/^have_dbus() {/{/^have_dbus/d;p}" tests/run_tests.sh)"
+        while IFS= read -r n; do selected "$n" && printf "%s\n" "$n"; done <"$1/names" >"$1/sel"
+        want xwma && echo xwma >>"$1/sel"; want tls && echo tls >>"$1/sel"; :' sh "$D"
+    grep -E -- "$f" "$D/names" >"$D/sel-want"; grep -q '^xaudio2 xWMA' "$D/sel-want" && echo xwma >>"$D/sel-want"
+    ck "TITANIA_TEST_ONLY='$f' selects what grep -E does" 'cmp -s "$D/sel" "$D/sel-want"' || diff "$D/sel" "$D/sel-want"
+done
+
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"
 mj() { env -u TITANIA_TEST_JOBS -u TEST_JOBS -u MAKEFLAGS -u MAKELEVEL -u MFLAGS "$@" --no-print-directory -f "$D/mk" _print; }

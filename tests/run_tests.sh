@@ -87,7 +87,8 @@ if [ "$B" = build32 ] && [ -z "$TITANIA_FFMPEG_PATH" ]; then
     done
     IFS=$oifs
 fi
-HAVE_AV=; "$RT" --ffmpeg >/dev/null 2>&1 && HAVE_AV=1
+HAVE_AV=   # asked once, and only by a test that runs
+have_av() { [ -n "$HAVE_AV" ] || { HAVE_AV=0; "$RT" --ffmpeg >/dev/null 2>&1 && HAVE_AV=1; }; [ $HAVE_AV = 1 ]; }
 # Vulkan on this computer for this architecture, found without Titania: the loader and an installed driver that is a
 # software one or has a GPU's device node. NO_VK=1: a Vulkan test may skip itself (run's skip=); else its SKIP fails.
 have_vulkan() {
@@ -194,6 +195,28 @@ par_flush_serial() {
 par_serial_begin() { PAR_ACTIVE=0; }
 par_serial_end() { [ "$TT_JOBS" -gt 1 ] && PAR_ACTIVE=1; }
 
+# selected NAME: does TITANIA_TEST_ONLY (grep -E) take the test? A grep for each of 1700 names took 3.4 s of every filtered
+# run (50 s with make check-affected's long filters), so bash asks one grep about all names written out below and matches
+# the others (names with a variable) itself; another sh asks grep each time.
+WANTED= HAVE_DBUS=
+if [ -n "$TITANIA_TEST_ONLY" ] && [ -n "$BASH_VERSION" ]; then
+    declare -A NAMED
+    printf x | grep -qE -- "$TITANIA_TEST_ONLY"; [ $? != 2 ] || exit 2   # no regex: grep has said why
+    _all=$(LC_ALL=C grep -aoE '(run|run_serial|run_dxvk|remote_test|skip|kwin_missing) "[^"\\$`]*"' tests/run_tests.sh | sed 's/^[^"]*"//; s/"$//')
+    while IFS= read -r _n; do [ -n "$_n" ] && NAMED[$_n]=1; done <<EOT
+$(printf '%s\n' "$_all" | grep -vE -- "$TITANIA_TEST_ONLY")
+EOT
+    while IFS= read -r _n; do [ -n "$_n" ] && NAMED[$_n]=0; done <<EOT
+$(printf '%s\n' "$_all" | grep -E -- "$TITANIA_TEST_ONLY")
+EOT
+    selected() {
+        eval '_v=${NAMED[$1]}'
+        [ -n "$_v" ] && return "$_v"
+        case $TITANIA_TEST_ONLY in *"
+"*) ;; *) [[ $1 =~ $TITANIA_TEST_ONLY ]] 2>/dev/null; _v=$?; [ $_v = 2 ] || return $_v ;; esac   # 2: no regex for bash; lines are grep's alternatives
+        printf '%s\n' "$1" | grep -qE -- "$TITANIA_TEST_ONLY"
+    }
+else selected() { [ -z "$TITANIA_TEST_ONLY" ] || printf '%s\n' "$1" | grep -qE -- "$TITANIA_TEST_ONLY"; }; fi
 # run name expected-marker [rc=N] [skip=marker] command...
 # Passed: the exit code is 0 (rc=N: exactly N, only where the test is about that code), the marker is in the output and
 # no line of it is a failed check ("FAIL ...", "[FAIL] ...", "name: FAIL"). A timeout, or a death by SIGKILL, always
@@ -215,7 +238,7 @@ judge() {  # exit-code expected-code marker skip-marker output: sets why (empty:
 }
 run() {
     name=$1; marker=$2; shift 2
-    [ -n "$TITANIA_TEST_ONLY" ] && ! printf '%s\n' "$name" | grep -qE -- "$TITANIA_TEST_ONLY" && return 0
+    selected "$name" || return 0
     ci_skip "$name" && return 0
     if [ "$PAR_ACTIVE" = 1 ]; then   # queued with the environment of now (.NNNNN.env); run_serial: the serial tail
         if [ -n "$PAR_TAIL" ]; then PAR_SSEQ=$((PAR_SSEQ + 1)); _qf=s/$(printf '%05d' $PAR_SSEQ); _g=
@@ -256,11 +279,25 @@ ci_skip() {
 # TITANIA_TEST_ONLY: picked NAME... is any of the names selected; want TAG: has a block between two "#@ TAG" lines
 # (all of the tag's blocks) a selected run/skip name, as written here: its setup (servers, compositors, fixtures)
 # runs only then. picked takes the run line's whole name: make check-affected selects by ^whole name$
-picked() { [ -z "$TITANIA_TEST_ONLY" ] || printf '%s\n' "$@" | grep -qE -- "$TITANIA_TEST_ONLY"; }
+picked() { for _p in "$@"; do selected "$_p" && return 0; done; return 1; }
 want() {
     [ -z "$TITANIA_TEST_ONLY" ] && return 0
-    awk -v t="#@ $1" '{ s = $0; sub(/^[ \t]+/, "", s) } s == t { on = !on; next } on' tests/run_tests.sh |
-        sed -n 's/.*\(run\|run_serial\|run_dxvk\|remote_test\|skip\|kwin_missing\) "\([^"]*\)".*/\2/p' | sed 's/\\\(.\)/\1/g' | grep -qE -- "$TITANIA_TEST_ONLY"
+    if [ -z "$WANTED" ]; then   # all tags at once; "dbus": the lines that need a private session bus (have_dbus)
+        WANTED=" "; _tab=$(printf '\t')
+        while IFS=$_tab read -r _t _n; do
+            case $WANTED in *" $_t "*) ;; *) selected "$_n" && WANTED="$WANTED$_t " ;; esac
+        done <<EOT
+$(LC_ALL=C awk '{ s = $0; sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s) } s ~ /^#@ [a-z0-9]+$/ { t = substr(s, 4); if (t in on) delete on[t]; else on[t]; next }
+    /dbus-run-session/ { print "dbus\t" $0 } { for (t in on) print t "\t" $0 }' tests/run_tests.sh |
+    LC_ALL=C sed -n 's/^\([a-z0-9]*\t\).*\(run\|run_serial\|run_dxvk\|remote_test\|skip\|kwin_missing\) "\([^"]*\)".*/\1\3/p' | sed 's/\\\(.\)/\1/g')
+EOT
+    fi
+    case $WANTED in *" $1 "*) ;; *) return 1 ;; esac
+}
+have_dbus() {   # asked once, and only for a test that runs
+    want dbus || return 0
+    [ -n "$HAVE_DBUS" ] || { HAVE_DBUS=0; command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null && HAVE_DBUS=1; }
+    [ $HAVE_DBUS = 1 ]
 }
 
 # A private PipeWire server for the audio tests when none is reachable (headless/CI): its own runtime
@@ -494,7 +531,7 @@ if command -v script >/dev/null 2>&1; then
     run "console split UTF-8 (a cancelled line read on a non-canonical terminal keeps a cut-off character's bytes)" "CONSOLE SPLIT OK" \
         sh -c '(sleep 1; printf "x\303"; sleep 5; printf "\251y\r"; sleep 20) | script -qefc "stty -icanon; env TITANIA_STRICT=1 ../titania console.exe ttysplit" /dev/null'
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
-if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
+if have_dbus; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi
 CREDP=$PWD/$B/cred-prefix; rm -rf "$CREDP"; mkdir -p "$CREDP"
@@ -503,7 +540,7 @@ par_group credman
 run "credman without a Secret Service (encrypted 0600 file store in the prefix, cross-process)" "CREDFILE OK" sh -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe && [ \"\$(stat -c %a '$CREDP/credentials.dat')\" = 600 ] && ! grep -qaP 'k\\x00e\\x00p\\x00t' '$CREDP/credentials.dat' && echo CREDFILE OK"
 run "credman: a credentials.dat that does not decrypt is kept as .bad-<time>, the store starts empty (review S3)" "CREDBAD OK" sh -c "printf XXXXXXXX | dd of='$CREDP/credentials.dat' bs=1 seek=40 conv=notrunc 2>/dev/null && command cp -f '$CREDP/credentials.dat' '$CREDP.damaged' && DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe badstore && [ \"\$(ls '$CREDP' | grep -c '^credentials.dat.bad-')\" = 1 ] && cmp '$CREDP'/credentials.dat.bad-* '$CREDP.damaged' && echo CREDBAD OK"
 par_group ""
-if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null && { if [ "$B" = build32 ]; then ls /usr/lib32/libsecret-1.so.0 /usr/lib/i386-linux-gnu/libsecret-1.so.0; else ls /usr/lib/libsecret-1.so.0 /usr/lib64/libsecret-1.so.0 /usr/lib/x86_64-linux-gnu/libsecret-1.so.0; fi; } 2>/dev/null | grep -q .; then
+if have_dbus && { if [ "$B" = build32 ]; then ls /usr/lib32/libsecret-1.so.0 /usr/lib/i386-linux-gnu/libsecret-1.so.0; else ls /usr/lib/libsecret-1.so.0 /usr/lib64/libsecret-1.so.0 /usr/lib/x86_64-linux-gnu/libsecret-1.so.0; fi; } 2>/dev/null | grep -q .; then
     CREDP_SS=$PWD/$B/cred-ss-prefix; rm -rf "$CREDP_SS"; mkdir -p "$CREDP_SS"
     run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-secrets-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_secrets.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q '^READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_PREFIX='$CREDP_SS' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' \"\$L\" && [ ! -e '$CREDP_SS/credentials.dat' ] && echo CREDSS OK; rm -f \"\$L\""
     par_defer "rm -rf '$CREDP_SS'"
@@ -511,7 +548,7 @@ else skip "credman on a Secret Service" "dbus-run-session, python3-dbus/gi or li
 par_defer "rm -rf '$CREDP' '$CREDP.damaged'"
 run "trayicon without a session bus (Shell_NotifyIcon: no notification area, NIM_ADD fails as without Explorer)" "TRAYICON NOBUS OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania trayicon.exe nobus
 par_group trayicon
-if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
+if have_dbus; then
     run "trayicon (Shell_NotifyIconW/A as StatusNotifierItems on a fake watcher: properties, icon pixels, clicks back as callback messages in version 0 and 4 form, balloons as notifications, GUID icons, icons of gone windows)" "TRAYICON OK" dbus-run-session -- sh -c ": >../fake-sni.log; python3 -I ../../tests/fake_sni.py 60 >../fake-sni.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' ../fake-sni.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania trayicon.exe; R=\$?; sleep 0.3; kill \$P; [ \$R = 0 ] || exit \$R; for w in 'PROPS id=trayicon title=go status=Active tip=go icon=16x16 px=ffff0000' 'NOTIFY icon=dialog-warning summary=Hello body=click image=none' 'body=timeout image=16x16' 'CLOSE' 'STATUS Passive' 'STATUS Active' 'GONE org.kde.StatusNotifierItem-' 'PROPS id=trayicon title=cut� status=Active tip=cut�' 'summary=T� body=half�!'; do grep -qF \"\$w\" ../fake-sni.log || { echo \"fake-sni.log lacks: \$w\"; cat ../fake-sni.log; exit 1; }; done; echo TRAYICON OK"
     run "trayicon late (the watcher appears after the program: TaskbarCreated, then NIM_ADD works)" "TRAYICON LATE OK" dbus-run-session -- sh -c ": >../fake-sni.log; python3 -I ../../tests/fake_sni.py late 60 >../fake-sni.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' ../fake-sni.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania trayicon.exe late; R=\$?; kill \$P; exit \$R"
     run "tray_activation_517 (ProvideXdgActivationToken, cursor hints on tray clicks, token TTL, notification ActivationToken)" "TRAY_ACTIVATION_517 OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-sni-517-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_sni.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; WAYLAND_DISPLAY=titania-none-\$\$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania tray_activation_517.exe; R=\$?; kill \$P 2>/dev/null; rm -f \"\$L\"; exit \$R"
@@ -525,7 +562,7 @@ run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/sec
 run "printing (winspool printers/DEVMODE/forms/raw jobs, printer DCs to PDF, StartDoc/EndPage/AbortDoc/escapes, PrintDlg/PrintDlgEx/PageSetupDlg)" "PRINTING OK" env TITANIA_PRINT_CUPS=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania printing.exe
 run "wtsapi send (WTSSendMessageW/A: answers, IDASYNC, session 0 IDTIMEOUT, bad server/session/style/arguments)" "WTSAPI SEND OK" env TITANIA_MSGBOX=auto TITANIA_STRICT=1 ../titania wtsapi.exe send
 run "wtsapi without a system bus (WTSRegisterSessionNotification(Ex) succeeds, nothing arrives; bad windows, flags, servers)" "WTSAPI NOBUS OK" env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania wtsapi.exe nobus
-if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
+if have_dbus; then
     run "wtsapi (WM_WTSSESSION_CHANGE from a fake logind: lock, unlock, console disconnect/connect, unregistration)" "WTSAPI OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-logind-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_logind.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe; R=\$?; kill \$P; rm -f \"\$L\"; exit \$R"
     run "wtsapi locked (the session is locked at registration: the first change, the unlock, arrives)" "WTSAPI LOCKED OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-logind-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_logind.py locked 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe locked; R=\$?; kill \$P; rm -f \"\$L\"; exit \$R"
 else skip "wtsapi" "dbus-run-session or python3-dbus/gi missing"; fi
@@ -539,12 +576,12 @@ run "mfwriter (2D buffers, MFCreateMediaBufferFromMediaType, tracked samples, vi
 # system's directory), no half sets
 FFDIR=${TITANIA_FFMPEG_PATH:-}; case $B in build32*) FFA=i386 ;; *) FFA=x86_64 ;; esac
 [ -z "$FFDIR" ] && [ -f "deps/ffmpeg/$FFA/VERSION" ] && FFDIR=$PWD/deps/ffmpeg/$FFA
-[ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
+[ -z "$FFDIR" ] && [ "$B" = build ] && have_av && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
 run "ffmpeg libraries (titania --ffmpeg: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH first, fall-through, never a half set)" "FFMPEG LIBS OK" sh ../../tests/ffmpeg_libs.sh "$PWD/$RT" "$FFDIR"
 # the source reader decodes with FFmpeg: test clips made by ffmpeg(1), in a runtime that has FFmpeg (HAVE_AV)
 #@ mfmedia
 if ! want mfmedia; then :
-elif command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+elif command -v ffmpeg >/dev/null && have_av; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -ac 2 -c:v libx264 -pix_fmt yuv420p -c:a aac mftest.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
@@ -989,7 +1026,7 @@ fi
 # its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0
 run_serial "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks, thread ordering groups; Linux scheduling within this process's limits)" "AVRT OK" \
     env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania avrt.exe
-if command -v dbus-run-session >/dev/null && command -v prlimit >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
+if command -v prlimit >/dev/null && have_dbus; then
     for m in rtkit portal refuse; do
         # rtkit lives on the system bus: the private bus stands in for it, and no session bus (no real portal)
         sys='DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent'
@@ -1522,7 +1559,7 @@ wayland_tests() {  # compositor-label
     else skip "d3dbench d3d8/9/10/11" "set TITANIA_DLL_PATH to a DXVK build with d3d8/d3d9/d3d10core/d3d11"; fi
     #@ dshow
     # DirectShow video on screen: the video window as a child of the game's window, VMR-9 windowless, VMR-9 renderless into DXVK d3d9 textures
-    if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ] && have_dll d3d9.dll; then
+    if command -v ffmpeg >/dev/null && have_av && have_dll d3d9.dll; then
         want dshow && dshow_clips
         run_dxvk "dshow VMR-9 (video window child, windowless, renderless allocator-presenter with DXVK d3d9)" "DSHOW VMR9 OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_AUDIO=null ../titania dshow.exe vmr9
     else skip "dshow VMR-9" "no ffmpeg(1), no FFmpeg for this runtime (titania --ffmpeg), or no DXVK d3d9.dll in TITANIA_DLL_PATH"; fi
@@ -1820,7 +1857,7 @@ fi
 #@ xwma
 if want xwma; then
 # xWMA source voices decode with FFmpeg: test packets from FFmpeg's WMA v2 encoder
-if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+if command -v ffmpeg >/dev/null && have_av; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=44100 -t 1 -ac 2 -c:a wmav2 -b:a 128k -f asf xwma.wma \
         && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
     run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
@@ -1851,7 +1888,8 @@ run "iocp: CancelIoEx after part of a read: aborted, with the bytes read (TITANI
 run "iocp: an overlapped write that fails after a part fails (ERROR_DISK_FULL; TITANIA_IO_URING=wfail test hook)" "IOCP WFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=wfail ../titania iocp.exe wfail
 # an overlapped read of a file whose start alone is in the page cache completes whole (RWF_NOWAIT reads the cached
 # part; the rest comes from the ring). GNU dd's nocache flags evict it (posix_fadvise DONTNEED).
-if dd if=/dev/zero of="$T/partial.bin" bs=1M count=8 oflag=nocache conv=fdatasync 2>/dev/null && dd if="$T/partial.bin" of=/dev/null bs=1M count=8 iflag=nocache 2>/dev/null \
+if ! picked "iocp: an overlapped read of a partly cached file completes whole" "iocp partly cached read"; then :
+elif dd if=/dev/zero of="$T/partial.bin" bs=1M count=8 oflag=nocache conv=fdatasync 2>/dev/null && dd if="$T/partial.bin" of=/dev/null bs=1M count=8 iflag=nocache 2>/dev/null \
         && dd if="$T/partial.bin" of=/dev/null bs=4096 count=1 2>/dev/null; then
     run "iocp: an overlapped read of a partly cached file completes whole" "IOCP PARTIAL OK" env TITANIA_STRICT=1 ../titania iocp.exe partial partial.bin
     par_defer "rm -f '$T/partial.bin'"
@@ -1885,7 +1923,7 @@ run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration
 #@ mfsession
 if want mfsession; then
 # playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV)
-if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+if command -v ffmpeg >/dev/null && have_av; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfsess.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav \
         && echo "not a media file" > notmedia.txt
@@ -1903,7 +1941,7 @@ run "mfengine (media engine class factory, time ranges, errors, engine state and
 #@ mfengine
 if want mfengine; then
 # mfeng.mp4: 64x48 H.264 + AAC, 1 s red then 1 s blue, a keyframe every 0.5 s (in a runtime that has FFmpeg, HAVE_AV)
-if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+if command -v ffmpeg >/dev/null && have_av; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1[r];color=c=blue:s=64x48:r=10:d=1[b];[r][b]concat=n=2:v=1:a=0" \
         -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfeng.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10:d=1 -f lavfi -i sine=frequency=440:sample_rate=44100:duration=4 \
@@ -1923,7 +1961,7 @@ run "dshow (DirectShow: filter graph manager, events, system clock, allocator, F
 #@ dshow
 if want dshow; then
 # playback decodes with FFmpeg (a runtime that has it, HAVE_AV): clips made by ffmpeg(1), top half red, bottom half blue
-if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+if command -v ffmpeg >/dev/null && have_av; then
     dshow_clips
     run "dshow playback (FFmpeg splitter: RenderFile to EC_COMPLETE, sample grabber colours, seeking, Stop/Run, video window as a child window, VMR-9 windowless)" "DSHOW MEDIA OK" \
         env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
@@ -1940,7 +1978,7 @@ run "wmvcore (Windows Media Format SDK: sync/async reader API without media, pro
 if want wmvcore; then
 # a WMV2/WMA2 ASF clip by ffmpeg(1): 64x48 at 10 fps, top half red for 1 s then green, bottom half blue, key frames every
 # 0.5 s, a stereo sine, title/author tags; in a runtime that has FFmpeg (HAVE_AV)
-if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
+if command -v ffmpeg >/dev/null && have_av; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1,format=yuv420p[a];color=c=green:s=64x48:r=10:d=1,format=yuv420p[b];[a][b]concat=n=2:v=1:a=0,drawbox=y=24:w=64:h=24:color=blue:t=fill" \
         -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v wmv2 -g 5 -b:v 300k -c:a wmav2 -metadata title="Titania test" -metadata author="Tester" wmvcore.wmv \
      && echo "not a media file" > wmvcore_notmedia.txt) || rm -f $T/wmvcore.wmv
