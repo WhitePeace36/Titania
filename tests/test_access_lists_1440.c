@@ -1,7 +1,8 @@
 /* Long access lists, and changes that cannot be kept or are cut short.
  * SEC-25: a new descriptor of a named object stands beside the old one until it is complete (bug: written over it, so a
  *         process killed on the way left a mixture of both for the others).
- * SEC-22: no success when nothing was kept (a read-only mount, somebody else's file, a directory without the w bits).
+ * SEC-22: no success when nothing was kept (a read-only mount, a directory without the w bits);
+ *         a file system without attributes is no error, with or without the w bits.
  * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; when the
  *         stored list is lost, nobody gets in until the owner gives a new one (bug: ERROR_DISK_FULL).
  * SEC-26: ReplaceFile on a fiber with 60 KB of stack left (bug: a buffer of 64 KB there).
@@ -121,14 +122,14 @@ static void nothing_kept(void)
 {
     static const struct { const WCHAR *name; DWORD error; LONG status; } no[] = {
         { L"Z:\\etc\\passwd", ERROR_WRITE_PROTECT, (LONG)0xC00000A2 },   /* the sandbox has / read-only */
-        { L"Z:\\proc\\version", ERROR_ACCESS_DENIED, (LONG)0xC0000022 } };   /* root's, on a mount that can be written */
+        { L"Z:\\proc\\version", 0, 0 } };   /* root's, without w bits for the user, on a file system without attributes: nothing to keep it in, as on FAT */
     typedef LONG (WINAPI *set_t)(HANDLE, DWORD, void *);
     set_t set = (set_t)(void *)GetProcAddress(GetModuleHandleA("ntdll"), "NtSetSecurityObject");
     for (int i = 0; i < 2; i++) {
         int before = entries(no[i].name);
         SetLastError(0xdead);
         BOOL ok = give(no[i].name, 3, FILE_ALL_ACCESS);
-        CHECK(!ok && GetLastError() == no[i].error, "%ls: SetFileSecurity gave %d", no[i].name, ok);
+        CHECK(ok == !no[i].error && (ok || GetLastError() == no[i].error), "%ls: SetFileSecurity gave %d", no[i].name, ok);
         CHECK(entries(no[i].name) == before, "%ls: another list", no[i].name);
         HANDLE h = CreateFileW(no[i].name, READ_CONTROL | WRITE_DAC, 7, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(h != INVALID_HANDLE_VALUE, "%ls: open", no[i].name);

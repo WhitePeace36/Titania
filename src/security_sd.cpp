@@ -696,8 +696,8 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
 /* ---- the security of files and kernel objects
  * Files keep the descriptor programs set (SetFileSecurity, SetNamedSecurityInfo, SetSecurityInfo,
  * SetKernelObjectSecurity) in the "user.wine.sd" extended attribute in Wine's layout (see
- * parse_wine_sd), so prefixes moved between Wine and Titania keep it. A file system that cannot
- * keep it (no user xattrs, too large, read-only) keeps nothing and the call still succeeds.
+ * parse_wine_sd), so prefixes moved between Wine and Titania keep it. A file system without
+ * user xattrs keeps nothing and the call still succeeds; every other failure is the call's (write_sd).
  * Parts never set read as the defaults: the user owns everything, the group is the user's
  * primary group, and a NULL DACL (no restriction; Titania does not enforce file ACLs). Reading or
  * writing the SACL needs SeSecurityPrivilege enabled, as on Windows. Other kernel objects report
@@ -1106,6 +1106,8 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
                 if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
             }
         }
+        /* Linux looks at the w bits first (bug: error 5 for such a file on FAT) */
+        if (e && sd_attr(fd, upath).empty() && errno == ENOTSUP) e = ENOTSUP;
     }
     switch (e) {
     case E2BIG: case ERANGE: return 112 /* ERROR_DISK_FULL */;
