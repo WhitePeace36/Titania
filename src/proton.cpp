@@ -785,6 +785,13 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     }
     std::string src;
     int r = proton_resolve_source(fname, src, /*allow_vk_probe=*/true, /*log_lsteam_skip=*/true);
+    /* a program with the services' environment (tt_proton_process_init) puts nothing into system32 and takes nothing away: it
+     * loads what is there, else our copy (bug: d3d11.dll put back into a session with PROTON_NO_D3D11) */
+    if (getenv("TITANIA_SERVICES_ENV")) {
+        char there[PATH_MAX];
+        if (r != 1) return r;
+        if (!exists_ci(proton_sys_dir(), fname, there, sizeof there)) { snprintf(out, n, "%s", src.c_str()); return 1; }
+    }
     if (r == -1) {
         proton_stage_one(fname, NULL, NULL, 0, NULL);
         return -1;

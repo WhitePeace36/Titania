@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <new>
@@ -2752,22 +2753,32 @@ template <class C> static void put_str(C *&p, const std::string &s, C **slot)
     memcpy(p, w.c_str(), n * sizeof(C)); p += n;
 }
 static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
-/* The resume handles this process was given: the position the list had reached, and the last service returned (its name; the
- * handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
+/* The last 256 resume handles this process was given: the position the list had reached, and the last service returned (its name;
+ * the handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
  * that name (bug: at the position: a service deleted or created in between was left out or given twice). A handle that is
- * none of ours is a position. */
+ * not known (any more) is a position */
 static pthread_mutex_t g_resume_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::map<DWORD, std::string> g_resume;
+static std::deque<std::pair<DWORD, std::string>> g_resume;   /* the newest last */
+static std::deque<std::pair<DWORD, std::string>>::iterator resume_find(DWORD h)
+{
+    return std::find_if(g_resume.begin(), g_resume.end(), [h](const auto &r) { return r.first == h; });
+}
 static DWORD resume_handle(DWORD pos, const std::string &last)
 {
     tt::ScopedLock l(g_resume_lock);
-    for (DWORD h = pos;; h += 0x10000) if (auto [it, fresh] = g_resume.emplace(h, last); fresh || it->second == last) return h;
+    DWORD h = pos;
+    auto it = resume_find(h);
+    while (it != g_resume.end() && it->second != last) it = resume_find(h += 0x10000);
+    if (it != g_resume.end()) g_resume.erase(it);
+    else if (g_resume.size() >= 256) g_resume.pop_front();
+    g_resume.emplace_back(h, last);
+    return h;
 }
 static size_t resume_start(DWORD h, const std::vector<view> &list)
 {
     tt::ScopedLock l(g_resume_lock);
-    auto it = g_resume.find(h);
-    if (it == g_resume.end()) return std::min<size_t>(h, list.size());
+    auto it = resume_find(h);
+    if (it == g_resume.end()) return std::min<size_t>(h & 0xFFFF, list.size());
     return std::upper_bound(list.begin(), list.end(), it->second, [](const std::string &n, const view &v) { return strcasecmp(n.c_str(), v.name.c_str()) < 0; }) - list.begin();
 }
 template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count,
@@ -2854,6 +2865,12 @@ static WINAPI BOOL tt_EnumServicesStatusW(HANDLE scm, DWORD type, DWORD state, B
 { return enum_services<WCHAR>(scm, false, 0, type, state, buf, size, need, count, resume, nullptr); }
 static WINAPI BOOL tt_EnumServicesStatusA(HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume)
 { return enum_services<char>(scm, false, 0, type, state, buf, size, need, count, resume, nullptr); }
+/* EnumServiceGroupA/W (advapi32_etw_elf_reg.cpp, which has checked the pointers) */
+BOOL tt_enum_service_group(bool wide, HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const void *group)
+{
+    std::string g = wide ? w8((const WCHAR *)group) : group_a((const char *)group);
+    return (wide ? enum_services<WCHAR> : enum_services<char>)(scm, false, 0, type, state, buf, size, need, count, resume, group ? &g : nullptr);
+}
 
 /* ================================================================== inside a service process */
 namespace {

@@ -314,34 +314,6 @@ struct WIN32_SECURITY_ATTRIBUTES_ {
 };
 static_assert(sizeof(WIN32_SECURITY_ATTRIBUTES_) == (TT_64 ? 24 : 12), "SECURITY_ATTRIBUTES");
 
-struct ENUM_SERVICE_STATUSA_ {
-    char *lpServiceName;
-    char *lpDisplayName;
-    DWORD ServiceStatus[7];
-};
-static_assert(sizeof(ENUM_SERVICE_STATUSA_) == (TT_64 ? 48 : 36), "ENUM_SERVICE_STATUSA");
-
-struct ENUM_SERVICE_STATUSW_ {
-    WCHAR *lpServiceName;
-    WCHAR *lpDisplayName;
-    DWORD ServiceStatus[7];
-};
-static_assert(sizeof(ENUM_SERVICE_STATUSW_) == (TT_64 ? 48 : 36), "ENUM_SERVICE_STATUSW");
-
-struct ENUM_SERVICE_STATUS_PROCESSA_ {
-    char *lpServiceName;
-    char *lpDisplayName;
-    DWORD ServiceStatusProcess[9];
-};
-static_assert(sizeof(ENUM_SERVICE_STATUS_PROCESSA_) == (TT_64 ? 56 : 44), "ENUM_SERVICE_STATUS_PROCESSA");
-
-struct ENUM_SERVICE_STATUS_PROCESSW_ {
-    WCHAR *lpServiceName;
-    WCHAR *lpDisplayName;
-    DWORD ServiceStatusProcess[9];
-};
-static_assert(sizeof(ENUM_SERVICE_STATUS_PROCESSW_) == (TT_64 ? 56 : 44), "ENUM_SERVICE_STATUS_PROCESSW");
-
 /* ------------------------------------------------------------------ safe string/struct probing */
 
 static bool read_ansi_string(const ANSI_STRING_ *as, std::string &out, bool allow_null)
@@ -574,86 +546,6 @@ struct IdleTaskSlot {
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 static IdleTaskSlot idle_slots[MAX_IDLE_TASKS_];
 static uint32_t idle_gen_seq = 1;
-
-/* ================================================================== 6b. Service Group Packing */
-
-template <typename CharT, typename DstRecT, typename SrcRecT>
-static BOOL pack_service_group_entries(
-    const BYTE *src_buf, DWORD src_count,
-    BYTE *dst_buf, DWORD dst_size,
-    DWORD *pcbBytesNeeded, DWORD *lpServicesReturned, DWORD *lpResumeHandle)
-{
-    DWORD start = 0;
-    if (lpResumeHandle) memcpy(&start, lpResumeHandle, sizeof(start));
-    if (start > src_count) start = src_count;
-
-    auto str_len_z = [](const CharT *s) -> size_t {
-        if (!s) return 1;
-        size_t n = 0;
-        while (s[n]) n++;
-        return n + 1;
-    };
-
-    const SrcRecT *src = reinterpret_cast<const SrcRecT *>(src_buf);
-    size_t used = 0;
-    DWORD fit = 0;
-    for (DWORD i = start; i < src_count; i++) {
-        size_t n1 = str_len_z(src[i].lpServiceName);
-        size_t n2 = str_len_z(src[i].lpDisplayName);
-        size_t add = sizeof(DstRecT) + (n1 + n2) * sizeof(CharT);
-        if (!dst_buf || used + add > dst_size) break;
-        used += add;
-        fit++;
-    }
-
-    if (fit > 0 && dst_buf) {
-        DstRecT *dst = reinterpret_cast<DstRecT *>(dst_buf);
-        BYTE *str_cursor = dst_buf + fit * sizeof(DstRecT);
-        for (DWORD k = 0; k < fit; k++) {
-            const SrcRecT &s = src[start + k];
-            size_t n1 = str_len_z(s.lpServiceName);
-            size_t n2 = str_len_z(s.lpDisplayName);
-            CharT *p1 = reinterpret_cast<CharT *>(str_cursor);
-            if (s.lpServiceName) memcpy(p1, s.lpServiceName, n1 * sizeof(CharT));
-            else *p1 = 0;
-            str_cursor += n1 * sizeof(CharT);
-
-            CharT *p2 = reinterpret_cast<CharT *>(str_cursor);
-            if (s.lpDisplayName) memcpy(p2, s.lpDisplayName, n2 * sizeof(CharT));
-            else *p2 = 0;
-            str_cursor += n2 * sizeof(CharT);
-
-            DstRecT rec{};
-            rec.lpServiceName = p1;
-            rec.lpDisplayName = p2;
-            memcpy(rec.ServiceStatus, s.ServiceStatusProcess, sizeof(rec.ServiceStatus));
-            memcpy(&dst[k], &rec, sizeof(rec));
-        }
-    }
-
-    memcpy(lpServicesReturned, &fit, sizeof(fit));
-    if (start + fit < src_count) {
-        size_t rest = 0;
-        for (DWORD i = start + fit; i < src_count; i++) {
-            size_t n1 = str_len_z(src[i].lpServiceName);
-            size_t n2 = str_len_z(src[i].lpDisplayName);
-            rest += sizeof(DstRecT) + (n1 + n2) * sizeof(CharT);
-        }
-        DWORD need_dw = (DWORD)rest;
-        memcpy(pcbBytesNeeded, &need_dw, sizeof(need_dw));
-        if (lpResumeHandle) {
-            DWORD next_res = start + fit;
-            memcpy(lpResumeHandle, &next_res, sizeof(next_res));
-        }
-        tt_set_last_error(ERR_MORE_DATA_);
-        return FALSE;
-    }
-
-    DWORD zero = 0;
-    memcpy(pcbBytesNeeded, &zero, sizeof(zero));
-    if (lpResumeHandle) memcpy(lpResumeHandle, &zero, sizeof(zero));
-    return TRUE;
-}
 
 } /* anonymous namespace */
 
@@ -2173,6 +2065,7 @@ static WINAPI BOOL tt_CreateProcessAsUserSecure(
               lpStartupInfo, lpProcessInformation);
 }
 
+BOOL tt_enum_service_group(bool wide, HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const void *group);   /* services.cpp */
 static WINAPI BOOL tt_EnumServiceGroupA(
     HANDLE hSCManager, DWORD dwServiceType, DWORD dwServiceState,
     BYTE *lpServices, DWORD cbBufSize, DWORD *pcbBytesNeeded,
@@ -2198,32 +2091,8 @@ static WINAPI BOOL tt_EnumServiceGroupA(
         return FALSE;
     }
 
-    if (!pszGroupName) {
-        typedef BOOL (WINAPI *essa_t)(HANDLE, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *);
-        auto fn = lookup_api<essa_t>("advapi32", "EnumServicesStatusA");
-        if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
-        return fn(hSCManager, dwServiceType, dwServiceState, lpServices, cbBufSize,
-                  pcbBytesNeeded, lpServicesReturned, lpResumeHandle);
-    }
-
-    typedef BOOL (WINAPI *essexa_t)(HANDLE, int, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *, LPCSTR);
-    auto fn = lookup_api<essexa_t>("advapi32", "EnumServicesStatusExA");
-    if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
-
-    DWORD need = 0, cnt = 0, res = 0;
-    std::vector<BYTE> tmp;
-    if (!fn(hSCManager, 0 /* SC_ENUM_PROCESS_INFO */, dwServiceType, dwServiceState,
-            nullptr, 0, &need, &cnt, &res, pszGroupName)) {
-        DWORD err = tt_get_last_error();
-        if (err != ERR_MORE_DATA_ || need == 0 || need > (4u << 20)) return FALSE;
-        tmp.resize(need);
-        res = 0; cnt = 0; need = 0;
-        if (!fn(hSCManager, 0, dwServiceType, dwServiceState, tmp.data(), (DWORD)tmp.size(),
-                &need, &cnt, &res, pszGroupName))
-            return FALSE;
-    }
-    return pack_service_group_entries<char, ENUM_SERVICE_STATUSA_, ENUM_SERVICE_STATUS_PROCESSA_>(
-        tmp.data(), cnt, lpServices, cbBufSize, pcbBytesNeeded, lpServicesReturned, lpResumeHandle);
+    return tt_enum_service_group(false, hSCManager, dwServiceType, dwServiceState, lpServices, cbBufSize,
+                                 pcbBytesNeeded, lpServicesReturned, lpResumeHandle, pszGroupName);
 }
 
 static WINAPI BOOL tt_EnumServiceGroupW(
@@ -2251,32 +2120,8 @@ static WINAPI BOOL tt_EnumServiceGroupW(
         return FALSE;
     }
 
-    if (!pszGroupName) {
-        typedef BOOL (WINAPI *essw_t)(HANDLE, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *);
-        auto fn = lookup_api<essw_t>("advapi32", "EnumServicesStatusW");
-        if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
-        return fn(hSCManager, dwServiceType, dwServiceState, lpServices, cbBufSize,
-                  pcbBytesNeeded, lpServicesReturned, lpResumeHandle);
-    }
-
-    typedef BOOL (WINAPI *essex_t)(HANDLE, int, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *, LPCWSTR);
-    auto fn = lookup_api<essex_t>("advapi32", "EnumServicesStatusExW");
-    if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
-
-    DWORD need = 0, cnt = 0, res = 0;
-    std::vector<BYTE> tmp;
-    if (!fn(hSCManager, 0 /* SC_ENUM_PROCESS_INFO */, dwServiceType, dwServiceState,
-            nullptr, 0, &need, &cnt, &res, pszGroupName)) {
-        DWORD err = tt_get_last_error();
-        if (err != ERR_MORE_DATA_ || need == 0 || need > (4u << 20)) return FALSE;
-        tmp.resize(need);
-        res = 0; cnt = 0; need = 0;
-        if (!fn(hSCManager, 0, dwServiceType, dwServiceState, tmp.data(), (DWORD)tmp.size(),
-                &need, &cnt, &res, pszGroupName))
-            return FALSE;
-    }
-    return pack_service_group_entries<WCHAR, ENUM_SERVICE_STATUSW_, ENUM_SERVICE_STATUS_PROCESSW_>(
-        tmp.data(), cnt, lpServices, cbBufSize, pcbBytesNeeded, lpServicesReturned, lpResumeHandle);
+    return tt_enum_service_group(true, hSCManager, dwServiceType, dwServiceState, lpServices, cbBufSize,
+                                 pcbBytesNeeded, lpServicesReturned, lpResumeHandle, pszGroupName);
 }
 
 static WINAPI DWORD tt_I_ScGetCurrentGroupStateW(HANDLE hSCManager, LPWSTR pszGroupName, DWORD *pdwGroupState)
