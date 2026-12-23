@@ -8,6 +8,7 @@
  *    ends check the peer as the handle broker does (same user, same PID namespace, a Titania process).
  *    ncacn_np's pipe names, ncalrpc's port names and ncacn_ip_tcp's port numbers map to socket names; only the
  *    local machine is reachable (no TCP port is opened: the peer check needs the unix socket's credentials).
+ *    An endpoint's security descriptor is in the file sd-<socket file>; the client asks it when it connects.
  *  - Associations: a client binding handle (and the context handles opened through it) owns one association
  *    with the server: a random id sent when each of its connections opens. A binding has as many connections
  *    as it has concurrent calls. When the association's last connection closes (RpcBindingFree with no context
@@ -22,6 +23,9 @@
 #include "util/random.h"
 #include "util/fnv1a.h"
 #include "util/url_pct.h"
+#include "util/flock_ns.h"
+#include "util/sd_tail.h"
+#include "ntdll_alpc_internal.h"
 #include "orpc.h"
 #include "rpc_server_flag.h"
 #include <dirent.h>
@@ -56,7 +60,7 @@ bool fill_random(void *p, size_t n)
 typedef HANDLE (WINAPI *ct_t)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 template <class F> F fn(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 
-constexpr DWORD RPC_S_DUPLICATE_ENDPOINT = 1740, RPC_S_SERVER_TOO_BUSY = 1723, RPC_S_ACCESS_DENIED = 5,
+constexpr DWORD RPC_S_DUPLICATE_ENDPOINT = 1740, RPC_S_SERVER_TOO_BUSY = 1723, RPC_S_ACCESS_DENIED = 5, RPC_S_INVALID_SECURITY_DESC = 1338,
                 RPC_S_INVALID_ENDPOINT = 1706, RPC_S_OBJECT_NOT_FOUND = 1710, RPC_S_BINDING_HAS_NO_AUTH = 1746,
                 RPC_S_MGR_TYPE_UNKNOWN = 1716, RPC_S_INVALID_STRING_UUID_ = 1705, RPC_S_MAX_CALLS_TOO_SMALL_ = 1742;
 const GUID nil_uuid = {};
@@ -347,6 +351,29 @@ bool endpoint_addr(const std::string &dir, const std::string &file, sockaddr_un 
     return true;
 }
 
+/* an endpoint's security descriptor (empty: none), in place before its socket is; what a dead server left goes */
+bool endpoint_sd_put(const std::string &path, const std::vector<BYTE> &sd)
+{
+    unlink(path.c_str());
+    if (sd.empty()) return true;
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && tt_sd_tail_put(fd, 0, sd);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+/* what the calling thread's token gets from it: as a pipe or an ALPC port, checked where it is opened */
+DWORD endpoint_sd_check(const std::string &path, Protseq ps)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : RPC_S_SERVER_UNAVAILABLE;
+    std::vector<BYTE> sd;
+    bool there = tt_sd_tail_get(fd, 0, &sd);
+    close(fd);
+    if (!there) return RPC_S_ACCESS_DENIED;
+    return (ps == PS_NP ? tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, nullptr)
+                        : tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr)) ? RPC_S_ACCESS_DENIED : 0;
+}
+
 /* ------------------------------------------------------------------ the wire */
 
 /* T_LISTENING: RpcMgmtIsServerListening of another process; a T_REPLY with the answer as its status, no data.
@@ -618,7 +645,7 @@ DWORD WINAPI accept_thread(void *p)
     }
 }
 
-DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
+DWORD use_protseq(const std::string &protseq, const std::string *ep_in, const void *sd_in)
 {
     DWORD st = 0;
     Protseq ps = protseq_of(protseq, &st);
@@ -627,6 +654,8 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (ep_in && !endpoint_valid(ps, ep)) return RPC_S_INVALID_ENDPOINT_FORMAT;
     /* recorded for a\b/c (sweep169 rpc2.after_UseProtseqEpW_ncalrpc_bad_endpoint); inferred that the backslash is what counts */
     if (ep_in && ps == PS_LRPC && ep.find('\\') != std::string::npos) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    std::vector<BYTE> sd;   /* (documented: only ncacn_np and ncalrpc use it) */
+    if (ps != PS_TCP && tt_sd_for_new(sd_in, ps == PS_NP ? TT_OBJ_FILE : TT_OBJ_CUSTOM, ps == PS_NP ? 0 : tt_alpc::KIND_PORT_CONN, &sd)) return RPC_S_INVALID_SECURITY_DESC;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
             tt::ScopedLock l(srv_lock);
@@ -642,6 +671,9 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     std::string dir = rpc_dir();
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     std::string file = endpoint_file(ps, ep);
+    /* one server at a time: two that make the same endpoint must not mix one's socket with the other's descriptor */
+    tt::ScopedFlockFd making(open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (making.lock(LOCK_EX)) return RPC_S_CANT_CREATE_ENDPOINT;
     tt::ScopedLock l(srv_lock);
     if (!srv_init_locked()) return RPC_S_OUT_OF_MEMORY;
     for (Endpoint &e : *endpoints) if (e.ps == ps && lower(e.name) == lower(ep)) return 0;   /* ours already */
@@ -656,6 +688,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     }
     std::string path = dir + "/" + file;
     unlink(path.c_str());
+    if (!endpoint_sd_put(dir + "/sd-" + file, sd)) return RPC_S_CANT_CREATE_ENDPOINT;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) {
         int e = errno;
@@ -787,22 +820,26 @@ DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
 
 /* ------------------------------------------------------------------ the client */
 
-int connect_endpoint(const std::string &protseq, const std::string &endpoint, uint64_t assoc)
+DWORD connect_endpoint(const std::string &protseq, const std::string &endpoint, uint64_t assoc, int *out)
 {
     DWORD st;
     Protseq ps = protseq_of(protseq, &st);
     std::string dir = rpc_dir();
-    if (ps == PS_NONE || dir.empty()) return -1;
+    if (ps == PS_NONE || dir.empty()) return RPC_S_SERVER_UNAVAILABLE;
     sockaddr_un sa;
-    if (!endpoint_addr(dir, endpoint_file(ps, endpoint), &sa)) return -1;
+    std::string file = endpoint_file(ps, endpoint);
+    if (!endpoint_addr(dir, file, &sa)) return RPC_S_SERVER_UNAVAILABLE;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) return RPC_S_SERVER_UNAVAILABLE;
     int cr;
     do { cr = connect(fd, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
-    if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
+    if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return RPC_S_SERVER_UNAVAILABLE; }
+    /* (once connected: a live server's descriptor stays) */
+    if ((st = endpoint_sd_check(dir + "/sd-" + file, ps))) { close(fd); return st; }
     Hello h = { T_HELLO, (uint32_t)getpid(), assoc };
-    if (!write_all(fd, &h, sizeof h)) { close(fd); return -1; }
-    return fd;
+    if (!write_all(fd, &h, sizeof h)) { close(fd); return RPC_S_SERVER_UNAVAILABLE; }
+    *out = fd;
+    return 0;
 }
 
 } // namespace
@@ -840,8 +877,9 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, 
         tt::ScopedLock l(b->lock);
         if (!b->idle.empty()) { *fd = b->idle.back(); b->idle.pop_back(); }
     }
-    if (*fd < 0) { *fd = connect_endpoint(protseq, endpoint, assoc); if (reused) *reused = false; }
-    return *fd < 0 ? RPC_S_SERVER_UNAVAILABLE : 0;
+    if (*fd >= 0) return 0;
+    if (reused) *reused = false;
+    return connect_endpoint(protseq, endpoint, assoc, fd);
 }
 
 static void binding_drain_idle(Binding *b)
@@ -1316,7 +1354,7 @@ static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     if (sd) check_sd_gle(sd);
-    DWORD st = ep ? ([&]() { std::string e = ep; return use_protseq(ps, &e); })() : use_protseq(ps, nullptr);
+    DWORD st = ep ? ([&]() { std::string e = ep; return use_protseq(ps, &e, sd); })() : use_protseq(ps, nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1325,7 +1363,7 @@ static WINAPI LONG tt_RpcServerUseProtseqEpW(const WCHAR *ps, unsigned max, cons
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     if (sd) check_sd_gle(sd);
-    DWORD st = ep ? ([&]() { std::string e = from_w(ep); return use_protseq(from_w(ps), &e); })() : use_protseq(from_w(ps), nullptr);
+    DWORD st = ep ? ([&]() { std::string e = from_w(ep); return use_protseq(from_w(ps), &e, sd); })() : use_protseq(from_w(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1334,7 +1372,7 @@ static WINAPI LONG tt_RpcServerUseProtseqA(const char *ps, unsigned max, void *s
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     if (sd) check_sd_gle(sd);
-    DWORD st = use_protseq(ps, nullptr);
+    DWORD st = use_protseq(ps, nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1343,7 +1381,7 @@ static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
     if (sd) check_sd_gle(sd);
-    DWORD st = use_protseq(from_w(ps), nullptr);
+    DWORD st = use_protseq(from_w(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1834,13 +1872,6 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
 LONG tt_rpc_server_is_valid_binding(void *h)
 {
     return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING;
-}
-LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep)
-{
-    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    if (!ep) return (LONG)use_protseq(ps, nullptr);
-    std::string e = ep;
-    return (LONG)use_protseq(ps, &e);
 }
 
 TT_EXPORTS("rpcrt4", rpcrt4_rt,
