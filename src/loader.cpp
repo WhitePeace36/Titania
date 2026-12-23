@@ -3508,25 +3508,40 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         a >= __atomic_load_n(&lazy_unbuilt_hi, __ATOMIC_ACQUIRE))
         return false;
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
-    bool hit = false;
-    for (int i = 0; i < n; i++) {
-        lazy_dir &d = lazy_dirs[i];
-        const builtin_layout &L = d.layout;
-        uintptr_t thk_lo = (uintptr_t)d.base + L.thunk_rva, thk_hi = (uintptr_t)d.base + L.thunk_end;
-        uintptr_t dir_lo = (uintptr_t)d.base + L.dir_rva, dir_hi = (uintptr_t)d.base + L.dir_end;
-        uintptr_t pd_lo = (uintptr_t)d.base + L.pdata_rva, pd_hi = pd_lo + L.pdata_span;
-        uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + L.table_span;
-        uintptr_t rel_lo = (uintptr_t)d.base + L.reloc_rva, rel_hi = rel_lo + L.reloc_span;
-        bool in_thk = a < thk_hi && e > thk_lo;
-        bool in_dir = a < dir_hi && e > dir_lo;
-        bool in_pdata = L.pdata_span != 0 && L.pdata_rva && a < pd_hi && e > pd_lo;
-        bool in_table = a < tbl_hi && e > tbl_lo;
-        bool in_reloc = L.reloc_span != 0 && L.reloc_rva && a < rel_hi && e > rel_lo;
-        if (!in_thk && !in_dir && !in_pdata && !in_table && !in_reloc) continue;
-        if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2) continue;   /* built: a fault there is a real one (a write) */
-        lazy_dir_ensure(d, false);
-        hit = true;
+    /* VirtualProtect and VirtualQuery ask for every address of a program, and the program's own memory lies between the
+     * builtins: one look tells which image is there, however many are loaded (bug: each was compared, 45 instructions a DLL).
+     * Whoever comes first after a load enters it here; two at once enter the same. */
+    static uint16_t image_at[0x10000];   /* by bits 16 to 31 of the address: the image's place in lazy_dirs + 1 */
+    static int entered;
+    static bool ambiguous;   /* (x64) two images with the same bits: all are compared */
+    for (int i = __atomic_load_n(&entered, __ATOMIC_ACQUIRE); i < n; i++) {
+        uintptr_t base = (uintptr_t)lazy_dirs[i].base, last = (base + lazy_dirs[i].layout.size - 1) >> 16;
+        for (uintptr_t g = base >> 16; g <= last; g++) {
+            int was = __atomic_exchange_n(&image_at[g & 0xFFFF], (uint16_t)(i + 1), __ATOMIC_RELAXED);
+            if (was && was != i + 1) __atomic_store_n(&ambiguous, true, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&entered, i + 1, __ATOMIC_RELEASE);
     }
+    auto build = [&](lazy_dir &d) {
+        if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2) return false;   /* built: a fault there is a real one (a write) */
+        const builtin_layout &L = d.layout;
+        auto touches = [&](uintptr_t lo, size_t span) { return span != 0 && a < lo + span && e > lo; };
+        uintptr_t base = (uintptr_t)d.base;
+        if (!touches(base + L.thunk_rva, L.thunk_end - L.thunk_rva) && !touches(base + L.dir_rva, L.dir_end - L.dir_rva) &&
+            !(L.pdata_rva && touches(base + L.pdata_rva, L.pdata_span)) && !touches((uintptr_t)d.table, L.table_span) &&
+            !(L.reloc_rva && touches(base + L.reloc_rva, L.reloc_span)))
+            return false;
+        lazy_dir_ensure(d, false);
+        return true;
+    };
+    bool hit = false;
+    uintptr_t g = a >> 16, last = (e - 1) >> 16;
+    if (__builtin_expect(last - g > 0xFFFF || __atomic_load_n(&ambiguous, __ATOMIC_RELAXED), 0)) {
+        for (int i = 0; i < n; i++) hit |= build(lazy_dirs[i]);
+        return hit;
+    }
+    for (; g <= last; g++)
+        if (int i = __atomic_load_n(&image_at[g & 0xFFFF], __ATOMIC_RELAXED)) hit |= build(lazy_dirs[i - 1]);
     return hit;
 }
 
