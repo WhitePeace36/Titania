@@ -212,8 +212,7 @@ void tt_file_object_destroy(tt_object *o)
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         extern void tt_find_stream_destroy(tt_object *o);
-        tt_find_stream_destroy(o);
-        if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
+        tt_find_stream_destroy(o);   /* u.find.dir too */
         free(o->u.find.dirpath); free(o->u.find.pattern); free(o->u.find.first);
     } else if (o->type == TT_OBJ_MAPPING) {
         extern void tt_file_map_untrack(tt_object *o);

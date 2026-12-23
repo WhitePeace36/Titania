@@ -20,6 +20,7 @@
 #include "util/traced.h"
 #include "util/fd_sync.h"
 #include "util/fnv1a.h"
+#include "util/dir_sort.h"
 #include "util/host_move.h"
 #include "util/clock_sync.h"
 #include "util/proc_numbers.h"
@@ -144,25 +145,6 @@ std::u16string wide(const std::string &s)
     std::u16string r((size_t)n, u'\0');
     tt_wtf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)r.data(), n);
     return r;
-}
-/* A directory listing in NTFS order: "." and ".." first, then ascending as RtlCompareUnicodeString(ci) compares,
- * that is by upcased UTF-16 units (bug: strcasecmp folded to lower case, so '_' and the others between 'Z' and 'a'
- * sorted before the letters, and nothing above ASCII was folded). */
-void dir_sort(std::vector<std::string> &names)
-{
-    std::vector<std::pair<std::u16string, std::string>> keyed;
-    keyed.reserve(names.size());
-    for (std::string &n : names) {
-        std::u16string k = wide(n);
-        for (char16_t &ch : k) ch = tt_upcase16(ch);
-        keyed.emplace_back(std::move(k), std::move(n));
-    }
-    auto rank = [](const std::string &n) { return n == "." ? 0 : n == ".." ? 1 : 2; };
-    std::sort(keyed.begin(), keyed.end(), [&](const auto &a, const auto &b) {
-        int ra = rank(a.second), rb = rank(b.second);
-        return ra != rb ? ra < rb : a.first != b.first ? a.first < b.first : a.second < b.second;
-    });
-    for (size_t i = 0; i < names.size(); i++) names[i] = std::move(keyed[i].second);
 }
 bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || tt_upcase16(s[i]) != (WCHAR)toupper((unsigned char)p[i])) return false; return true; }
 int64_t to_ft(const struct timespec &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
@@ -2604,7 +2586,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 }
                 closedir(d);
             }
-            if (!is_pipe_dir) dir_sort(cp->names);
+            if (!is_pipe_dir) tt_dir_sort(cp->names);
         }
         {
             dir_cursor &c = *cp;
