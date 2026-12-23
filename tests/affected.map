@@ -10313,3 +10313,7 @@ tests/test_setup_wmi_1440.c    ^test_setup_wmi_1440\b
 # test_bits_1440: BITS jobs with web files: download, ranges, notification, proxy and time limits, credentials
 src/qmgr.cpp                   ^test_bits_1440\b
 tests/test_bits_1440.c         ^test_bits_1440\b
+src/p2_web_script_classes.cpp                ^test_script_speed_1440\b
+src/util/lru_map.h                           ^test_script_speed_1440 text\b
+tests/count_instructions.py                  ^test_script_speed_1440 speed\b
+tests/test_script_speed_1440.c               ^test_script_speed_1440\b
