@@ -5664,6 +5664,7 @@ src/taskschd_engine.cpp   ^wave_1340_siblings_async_locks_xproc\b
 # wave_1345: x64 t->win_stack live-game regressions (ARC Raiders teardown SEH + off-TEB UEF, AoE3DE mem_lock stack growth)
 tests/wave_1345_winstack_livegame_regressions.c ^wave_1345_winstack_livegame_regressions\b
 src/process.cpp           ^wave_1345_winstack_livegame_regressions\b
+src/process_suspend.cpp   ^wave_1345_winstack_livegame_regressions\b
 src/process_thread.cpp    ^wave_1345_winstack_livegame_regressions\b
 src/seh.cpp               ^wave_1345_winstack_livegame_regressions\b
 src/seh32.cpp             ^wave_1345_winstack_livegame_regressions\b
