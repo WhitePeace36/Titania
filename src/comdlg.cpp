@@ -10,6 +10,8 @@
 #include "nls.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/host_name.h"
+#include "util/win_path.h"
 #include "shell32_ns.h"
 #include <map>
 #include <string>
@@ -22,9 +24,8 @@ static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w,
 static wstr to_wa(const std::string &s) { WCHAR *w = tt_acp2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_a(const WCHAR *w) { if (!w) return ""; char *s = tt_w2acp(w, -1); std::string r = s ? s : ""; free(s); return r; }
 static std::string unix_of(const wstr &win) { std::string u = to_u(win.c_str()); char *p = tt_win_to_unix(u.c_str()); std::string r = p ? p : ""; free(p); return r; }
-static wstr win_of(const std::string &unix_path) { char *p = tt_unix_to_win(unix_path.c_str()); wstr r = to_w(p ? p : ""); free(p); return r; }
 static size_t last_sep(const wstr &p) { size_t i = p.find_last_of((const WCHAR *)u"\\/"); return i; }
-static wstr dir_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? wstr() : p.substr(0, i == 2 && p[1] == ':' ? 3 : i); }
+static wstr dir_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? wstr() : p.substr(0, i && p[i - 1] == ':' ? i + 1 : i); }
 static wstr name_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? p : p.substr(i + 1); }
 static bool exists(const wstr &p)
 {
@@ -1224,7 +1225,8 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     }
     if (o->nFilterIndex >= 1 && o->nFilterIndex <= req.filters.size()) req.current_filter = (int)o->nFilterIndex - 1;
     else if (!req.filters.empty()) req.current_filter = 0;
-    if (!dir.empty()) req.current_folder = unix_of(full_path(dir.c_str()));
+    /* GetFullPathName drops the dots of a "\\?\" name too */
+    if (!dir.empty()) req.current_folder = unix_of(tt_win_path_is_prefixed(dir.c_str()) ? dir : full_path(dir.c_str()));
     if (save) req.current_name = to_u(initial.c_str());
 
     std::vector<std::string> paths;
@@ -1234,13 +1236,20 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
     if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
 
-    std::vector<wstr> files;
-    for (auto &p : paths) files.push_back(win_of(p));
-    if (save && o->lpstrDefExt && !has_extension(name_part(files[0]))) {   /* the default extension, or the chosen filter's */
+    if (save && o->lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
         int fi = chosen >= 0 ? chosen : req.current_filter;
         wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
-        if (!ext.empty()) files[0] += (const WCHAR *)u"." + ext;
+        if (!ext.empty()) paths[0] += "." + to_u(ext.c_str());
     }
+    std::vector<wstr> files;
+    bool verbatim = false;
+    for (auto &p : paths) {
+        files.push_back(tt_win_name_of_host(p));
+        if (files.back().empty()) { dlg_error = FNERR_INVALIDFILENAME; return FALSE; }
+        verbatim |= tt_win_path_is_prefixed(files.back().c_str());
+    }
+    if (verbatim)   /* several files share the folder's name */
+        for (auto &f : files) if (!tt_win_path_is_prefixed(f.c_str())) f.insert(0, (const WCHAR *)u"\\\\?\\");
     /* several files: "dir\0name\0name\0\0" (Explorer style) */
     wstr out;
     wstr d0 = dir_part(files[0]);
@@ -1573,7 +1582,8 @@ void *browse(BROWSEINFO_ *bi, bool wide)
         return ret;
     }
     browse_free_pidl(resolved_csidl);
-    wstr p = win_of(paths[0]);
+    wstr p = tt_win_name_of_host(paths[0]);
+    if (p.empty() || tt_win_path_is_prefixed(p.c_str())) return nullptr;   /* an item list has no "\\?\" form */
     if (bi->pszDisplayName) {
         wstr n = name_part(p);
         if (n.empty()) n = p;
@@ -2126,18 +2136,24 @@ public:
             }
             if (chosen >= 0) type_index_ = (UINT)chosen + 1;
             else if (!type_index_ && !types_.empty()) type_index_ = 1;
-            results_.clear();
-            for (auto &p : paths) results_.push_back(win_of(p));
-            if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(results_[0]))) {
+            if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(to_w(paths[0])))) {
                 int fi = (int)type_index_ - 1;
                 wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
-                if (!ext.empty() && !default_ext_.empty()) results_[0] += (const WCHAR *)u"." + ext;
+                if (!ext.empty() && !default_ext_.empty()) paths[0] += "." + to_u(ext.c_str());
             }
             name_ = name_part(results_[0]);
             has_name_ = true;
             folder_ = dir_part(results_[0]);
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
+            results_.clear();
+            shown_ok_ = false;
+            for (auto &p : paths) {
+                wstr w = tt_win_name_of_host(p);
+                if (w.empty() || tt_win_path_is_prefixed(w.c_str())) break;   /* a shell item has no "\\?\" form */
+                results_.push_back(w);
+            }
+            if (results_.size() != paths.size()) { results_.clear(); ret = (HRESULT)0x8007007B /* ERROR_INVALID_NAME */; break; }
             bool refused = false;
             auto evs = snap_events();
             for (auto *ev : evs) {
