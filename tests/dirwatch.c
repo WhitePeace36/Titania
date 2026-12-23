@@ -614,8 +614,44 @@ static DWORD WINAPI watchdog(void *unused)
     return 0;
 }
 
+/* dirwatch.exe calls DIR REQUEST: calls for another directory from the time the file REQUESTn appears until the changes in
+ * DIR were too many: "longest call, all calls (ms)", three times */
+static int calls_meanwhile(const char *dir, const char *request)
+{
+    LARGE_INTEGER hz, begin, a, b;
+    char tmp[MAX_PATH], name[MAX_PATH];
+    static DWORD buf[256];
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED;
+    GetTempPathA(MAX_PATH, tmp);
+    QueryPerformanceFrequency(&hz);
+    rd.d = CreateFileA(dir, FILE_LIST_DIRECTORY, share, NULL, OPEN_EXISTING, flags, NULL);
+    rd.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE d = CreateFileA(tmp, FILE_LIST_DIRECTORY, share, NULL, OPEN_EXISTING, flags, NULL);
+    for (int i = 0; i < 3; i++) {
+        DWORD n = 1;
+        LONGLONG longest = 0;
+        arm();
+        printf("ready\n"); fflush(stdout);
+        snprintf(name, sizeof name, "%s%d", request, i);
+        while (GetFileAttributesA(name) == INVALID_FILE_ATTRIBUTES) Sleep(1);
+        QueryPerformanceCounter(&begin);
+        for (b = begin; WaitForSingleObject(rd.ov.hEvent, 0) == WAIT_TIMEOUT;) {
+            a = b;
+            CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL) && CancelIo(d));
+            QueryPerformanceCounter(&b);
+            if (b.QuadPart - a.QuadPart > longest) longest = b.QuadPart - a.QuadPart;
+        }
+        CHECK(GetOverlappedResult(rd.d, &rd.ov, &n, TRUE) && n == 0);
+        rd.armed = FALSE;
+        printf("%.3f %.3f\n", longest * 1e3 / hz.QuadPart, (b.QuadPart - begin.QuadPart) * 1e3 / hz.QuadPart); fflush(stdout);
+    }
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "calls")) return calls_meanwhile(argv[2], argv[3]);
     if (argc == 4 && !strcmp(argv[1], "print")) return print_changes(argv[2], argv[3]);
     CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     WCHAR tmp[MAX_PATH], p[MAX_PATH], q[MAX_PATH];

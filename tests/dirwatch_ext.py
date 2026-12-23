@@ -145,8 +145,8 @@ try:
     got = sync()
     check("a part comes back", got == ["2 back", "1 other", "1 other\\j", "1 other\\in\\j"], got)
 
-    # 70 KB of records at once: a waiting request takes 32 KB, the buffer has 64 KB. Bug: the request got nothing until
-    # the buffer was full, so the changes were lost.
+    # 70 KB of records at once, while a request waits: it gets one, what is kept is less than the first buffer's 128 KB.
+    # Bug: the request got nothing until the buffer was full, so the changes were lost.
     with Stopped():
         for i in range(2500): touch(W + "/d0/%04d" % i)
     got = sync()
@@ -202,6 +202,22 @@ try:
     sync()
     touch(W + "/quit")
     until("1 quit")
+    check("exit status", p.wait() == 0, p.returncode)
+
+    # The queue overflowed and a big tree is scanned again. Bug: ReadDirectoryChangesW for any other directory waited for that.
+    for i in range(6000): os.makedirs(top + "/big/%d" % i)
+    p = subprocess.Popen([sys.argv[1], sys.argv[2], "calls", win(top + "/big"), win(REQ)], stdout=subprocess.PIPE)
+    shares = []
+    for r in range(3):
+        until("ready")
+        os.kill(p.pid, signal.SIGSTOP); os.waitpid(p.pid, os.WUNTRACED)
+        for i in range(room + 2): os.chmod(top + "/big/%d" % (i & 1), 0o700)
+        touch(REQ + "%d" % r)
+        os.kill(p.pid, signal.SIGCONT)
+        longest, total = map(float, line().split())
+        shares.append((longest / total, total))
+    print("longest call during a scan (share of it, ms):", shares)
+    check("another directory during a scan", min(shares)[0] < 0.5, shares)
     check("exit status", p.wait() == 0, p.returncode)
 except (TimeoutError, EOFError) as e:
     check("no answer:", False, e)

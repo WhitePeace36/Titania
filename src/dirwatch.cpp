@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -75,6 +76,8 @@ struct dw_req {
 struct tt_dirwatch {
     uint64_t id;
     int ino = -1;
+    /* one thread at a time reads and handles the events (lock order: drain -> dw_lock); outlives the watch for the others */
+    std::shared_ptr<pthread_mutex_t> drain = std::make_shared<pthread_mutex_t>(pthread_mutex_t PTHREAD_MUTEX_INITIALIZER);
     std::string root;
     dev_t root_dev = 0; ino_t root_ino = 0;   /* the watched directory's identity (tt_dirwatch_root_removed) */
     bool subtree = false;
@@ -107,7 +110,6 @@ static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t dw_cond = PTHREAD_COND_INITIALIZER;
 static int dw_completing = 0;   /* in-flight completions popped under dw_lock */
 static __thread bool on_dw_watcher = false;
-static pthread_mutex_t dw_drain_lock = PTHREAD_MUTEX_INITIALIZER; /* lock order: dw_drain_lock -> dw_lock */
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
 static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification event objects */
@@ -541,7 +543,8 @@ static void rename_barrier(const std::string &dir)
 }
 
 /* Handles w->held up to an IN_MOVED_FROM that may still get its IN_MOVED_TO and keeps the rest, so the order stays;
- * *dirs: the directories of all such events, each needs a rename_barrier. True: the kernel's queue overflowed. */
+ * *dirs: the directories of all such events, each needs a rename_barrier. True: the kernel's queue overflowed here; the
+ * caller scans, says so, and comes back for the rest. */
 static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std::vector<dw_dir> *new_dirs,
                           std::unordered_map<int, std::string> *dirs)
 {
@@ -575,14 +578,13 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
         auto it = w->wds.find(e->wd);
         if (e->mask & IN_IGNORED) { if (it != w->wds.end()) w->wds.erase(it); w->gone.erase(e->wd); w->unlisted.erase(e->wd); continue; }
         if (e->mask & IN_Q_OVERFLOW) {
-            if (w->event) signal_locked(w); else { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
             if (w->subtree) {   /* directories may have come or moved unseen: scan the whole tree again
                                  * shortcut: one moved out unseen is still reported; drop what the scan did not reach when that matters */
                 for (const auto &kv : w->wds) w->unlisted.insert(kv.first);
                 new_dirs->push_back({ "", 0, -1 });
             }
             lost = true;
-            continue;
+            break;
         }
         if ((e->mask & IN_DELETE_SELF) && it != w->wds.end()) {
             if (w->event) signal_locked(w);
@@ -678,6 +680,11 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
 static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
 {
     uint64_t end = 0, goal = 0;
+    pthread_mutex_lock(&dw_lock);
+    auto l = live.find(id);
+    const std::shared_ptr<pthread_mutex_t> drain = l == live.end() ? nullptr : l->second->drain;
+    pthread_mutex_unlock(&dw_lock);
+    if (!drain) return;
     for (bool first = true, more = true; more; first = false) {
         std::vector<dw_completion> comps;
         std::vector<dw_dir> new_dirs;
@@ -686,7 +693,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
         DWORD wfilter = 0;
         bool lost = false;
         more = false;
-        pthread_mutex_lock(&dw_drain_lock);
+        pthread_mutex_lock(drain.get());
         pthread_mutex_lock(&dw_lock);
         auto it = live.find(id);
         if (it != live.end()) {
@@ -714,12 +721,24 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush)
          * immediately create files inside the new dir without racing inotify_add_watch, then complete
          * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
         if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
-        if (lost) {   /* "enumerate again": what changes after that enumeration must be seen, so scan before saying it */
+        complete_all_unlocked(comps);
+        if (lost) {   /* "enumerate again": what changes after that enumeration must be seen, so scan before saying it.
+                       * bug: the request was taken before the scan, and every CancelIo waited for its completion */
             add_subdirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
             new_dirs.clear();
+            comps.clear();
+            pthread_mutex_lock(&dw_lock);
+            if (auto l2 = live.find(id); l2 != live.end()) {
+                tt_dirwatch *w = l2->second;
+                if (w->event) signal_locked(w); else { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; }
+                deliver_locked(w, &comps, true);
+            }
+            if (!comps.empty()) dw_completing++;
+            pthread_mutex_unlock(&dw_lock);
+            complete_all_unlocked(comps);
+            end = 0;   /* no barriers yet for the rest */
         }
-        complete_all_unlocked(comps);
-        pthread_mutex_unlock(&dw_drain_lock);
+        pthread_mutex_unlock(drain.get());
         if (!new_dirs.empty()) add_subdirs_unlocked(id, wroot, wfilter, std::move(new_dirs));
         if (more) for (const auto &d : dirs) rename_barrier(d.second);
     }
