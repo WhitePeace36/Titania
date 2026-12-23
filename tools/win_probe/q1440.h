@@ -43,7 +43,7 @@ typedef struct { union { NTS Status; void *Pointer; }; ULONG_PTR Information; } 
 #define PF(t, f) t f        /* a function pointer of type t */
 #define GET(m, n) ((void *)GetProcAddress((m), (n)))
 
-typedef struct { volatile LONG cur, done; char key[240]; } Shared;
+typedef struct { volatile LONG cur, done, again; char key[240]; } Shared;
 typedef struct { const char *name; void (*fn)(int); int arg; int exe; int ms; } Group;   /* exe: 0 this file, 1/2 a copy
                                                                                 without/with LARGE_ADDRESS_AWARE */
 static Shared *g_sh;
@@ -294,6 +294,7 @@ static void run_group(const Group *g, int gi, HANDLE map, DWORD end)
         int hung = 0;
         g_sh->cur = 0;
         g_sh->done = 0;
+        g_sh->again = 0;
         g_sh->key[0] = 0;
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
@@ -328,6 +329,7 @@ static void run_group(const Group *g, int gi, HANDLE map, DWORD end)
             line(k, "INFO", "-", "-", st);
             return;
         }
+        if (g_sh->again) { from = g_sh->cur + 1; continue; }        /* NEXT_PROCESS: the row is written, the process is used up */
         if (hung) strcpy(st, "TIMEOUT");
         else snprintf(st, sizeof st, "CRASH:%08lX", code);
         if (g_sh->cur < from) {     /* it died before its first new case */
@@ -343,6 +345,8 @@ static void run_group(const Group *g, int gi, HANDLE map, DWORD end)
         }
     }
 }
+
+#define NEXT_PROCESS() do { g_sh->again = 1; TerminateProcess(GetCurrentProcess(), 0); } while (0)
 
 static int frame_main(int argc, char **argv, const Group *groups, int ngroups, const char *suite)
 {
