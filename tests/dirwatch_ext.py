@@ -71,6 +71,20 @@ p = subprocess.Popen([sys.argv[1], sys.argv[2], "print", win(W), win(REQ)], stdo
 try:
     until("ready")
 
+    # What is made in a new directory at once is reported too, and once. Bug: only what came after the watch was.
+    def fill(names):
+        for d in names:
+            os.makedirs(W + "/" + d + "/in"); touch(W + "/" + d + "/f"); touch(W + "/" + d + "/in/g")
+        return sorted("1 " + d + e for d in names for e in ("", "\\f", "\\in", "\\in\\g"))
+    # (a new level is looked into after the changes known by then, so the first marker may come before it: one for each)
+    with Stopped(): want = fill(["s%d" % i for i in range(20)])
+    got = sync() + sync() + sync()
+    check("made in new directories", sorted(got) == want, got)
+    for r in range(5):
+        want = fill(["r%d_%d" % (r, i) for i in range(40)])
+        got = sync() + sync() + sync()
+        check("made in new directories, watcher awake", sorted(got) == want, set(want) ^ set(got) or got)
+
     # A directory created and renamed at once. Bug: only the old name was tried, so it was never watched.
     with Stopped():
         for i in range(20):
