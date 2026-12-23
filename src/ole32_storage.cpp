@@ -292,7 +292,13 @@ struct KeepOld final : cfb::Backing {
     std::vector<Was> was;
     uint64_t old_size = 0;
     explicit KeepOld(cfb::File &x) : f(x), b(x.bk) { f.bk = this; }
-    static void end(void *p) { auto *k = static_cast<KeepOld *>(p); k->f.bk = k->b; delete k; }
+    static void end(void *p)
+    {
+        auto *k = static_cast<KeepOld *>(p);
+        if (!k || tt_unwind_ending) return;   /* (the thread ends in the program's ILockBytes: the document is broken) */
+        k->f.bk = k->b;
+        delete k;
+    }
     HRESULT keep(uint64_t off, uint64_t n)
     {
         if (off >= old_size || !n) return S_OK;
@@ -812,9 +818,17 @@ public:
     }
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
-    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied */
+    /* This storage lies in what is just being copied through a program's IStorage (or is it): that copy leads back into its source,
+     * by a way that behind() does not see, a wrapper with its own Stat or a proxy. Refused as Windows does, before anything changes */
+    bool in_a_copy() const
+    {
+        return std::any_of(doc->copying.begin(), doc->copying.end(),
+                           [&](const Copied &c) { return c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
+    }
+    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied, or is part of it */
     HRESULT destroy_elem(uint32_t n)
     {
+        if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
         for (const Copied &c : doc->copying)
             if (c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return cfb::STG_E_ACCESSDENIED;
         return vt->destroy(n);
@@ -826,6 +840,7 @@ public:
     {
         ustr nm = wstr(name);
         if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;
+        if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
         bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
         /* a stream needs a name, but a read-only parent denies first (Win11 26100) */
         if (nm.empty() && type == cfb::T_STREAM) return ro ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_INVALIDNAME;
@@ -942,6 +957,7 @@ public:
     }
     static void copied(void *c)
     {
+        if (tt_unwind_ending) return;   /* (the last reference would call the program's ILockBytes) */
         Storage *s = static_cast<Copied *>(c)->by;
         { Lock l(s->doc); s->doc->copying.remove_if([c](const Copied &x) { return &x == c; }); }
         s->unhold();
@@ -1036,8 +1052,8 @@ public:
                 if (!valid()) return cfb::STG_E_REVERTED;
                 src = child(vn);
             }
-            /* (not known whose it is, a proxy to another thread: then the target refuses, when its class, its state and the
-             * elements before are set already) */
+            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at once (in_a_copy);
+             * around it when its class, its state and the elements before are set already) */
             Copied *c = copying(src);
             HRESULT hr;
             { tt_unwind_entry u(c, copied); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); }
@@ -1199,7 +1215,9 @@ public:
         /* STGC_OVERWRITE needs no room, for it writes over the old version; that is kept until the commit is done */
         if (flags & STGC_OVERWRITE) {
             auto *old = new KeepOld(f);
-            tt_unwind_entry u(old, KeepOld::end);   /* (the program's ILockBytes may leave with an exception) */
+            tt::CallEntry u(KeepOld::end);   /* (the program's ILockBytes may leave with an exception) */
+            u.held(old);
+            u.mark();   /* as the Lock around it: a thread that is ended here finishes the commit first */
             if ((hr = f.bk->size(&old->old_size)) >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
             if (hr < 0) old->put_back();
             KeepOld::end(old);
@@ -1299,7 +1317,7 @@ public:
         GUID g = *pc;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
-        if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+        if (!can_write(mode) || in_a_copy()) return cfb::STG_E_ACCESSDENIED;   /* (the first call of a copy, so nothing is changed) */
         cfb::InfoSet s;
         s.clsid = (const uint8_t *)&g;
         return vt->set_info(vn, s);

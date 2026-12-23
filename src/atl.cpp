@@ -632,7 +632,12 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 }
                 if (t.find('\\') != t.npos) return DISP_E_EXCEPTION_;
                 const std::string name = t;
-                if (name.empty() && !do_register && remove) return DISP_E_EXCEPTION_;   /* (Windows deletes the key the block belongs to) */
+                if (name.empty() && !do_register && remove) {
+                    /* Right below the root key an empty block does nothing (Win11 26100, script.StringUnregister.empty_name). Elsewhere refused, a
+                     * deliberate difference: Windows deletes the key the block belongs to, for HKCU { NoRemove Software { '' { } } } all of HKCU\Software */
+                    if (depth || !read_token(t) || t != "{" || !read_token(t) || t[0] != '}' || !read_token(t)) return DISP_E_EXCEPTION_;
+                    continue;
+                }
                 HANDLE sub = nullptr;
                 wide w{ tt_a2w(name.c_str(), -1, 65001), free };
                 if (name.empty()) sub = missing ? nullptr : key;

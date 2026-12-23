@@ -180,6 +180,73 @@ static void around(int transacted, int foreign)
     IStorage_Release(root);
 }
 
+/* a wrapper that answers Stat itself hides where it leads: into the source of the copy, which then replaced its own streams (golden:
+ * the stream is gone). Recorded for storages that can be seen (sweep218, group storage): 80030005, nothing changed */
+static HRESULT WINAPI w_ownstat(IStorage *i, STATSTG *s, DWORD f) { (void)i; (void)f; memset(s, 0, sizeof *s); s->type = STGTY_STORAGE; return S_OK; }
+static void hidden(int transacted)
+{
+    static const CLSID mark = { 0x1440, 0, 0, { 1 } }; static IStorageVtbl vtbl; wrapped w = { { &vtbl }, NULL }; IStorage *root = docfile(), *a, *b, *x; STATSTG st, sb; HRESULT h; int k;
+    static const char *const how[] = { "CopyTo onto itself", "CopyTo into its own child", "MoveElementTo(stream) onto itself", "MoveElementTo(storage) onto itself", "MoveElementTo(storage) into itself" };
+    vtbl = w_vtbl; vtbl.Stat = w_ownstat;
+    a = mk(root, L"A"); put(a, L"s", "text"); b = mk(a, L"child"); put(b, L"in", "inner"); IStorage_Release(b); HR(IStorage_SetClass(a, &mark), S_OK); IStorage_Release(a);
+    a = op(root, L"A", transacted ? STGM_TRANSACTED : 0);
+    for (k = 0; k < 5; k++) {
+        b = op(a, L"child", 0); w.in = k == 1 || k == 4 ? b : a; if (k == 3) { IStorage_Release(b); b = NULL; }
+        h = k < 2 ? IStorage_CopyTo(a, 0, NULL, NULL, &w.iface) : IStorage_MoveElementTo(a, k == 2 ? L"s" : L"child", &w.iface, k == 2 ? L"s" : k == 3 ? L"child" : L"new", STGMOVE_COPY);
+        if (!b) b = op(a, L"child", 0);
+        memset(&st, 0, sizeof st); memset(&sb, 0, sizeof sb); IStorage_Stat(a, &st, STATFLAG_NONAME); if (b) IStorage_Stat(b, &sb, STATFLAG_NONAME);
+        CHECK(h == STG_E_ACCESSDENIED, "%s, hidden, %d = %08lx", how[k], transacted, (unsigned long)h);
+        x = b ? op(b, L"child", 0) : NULL; if (!x && b) x = op(b, L"new", 0);
+        CHECK(is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", "-") && !x && IsEqualGUID(&st.clsid, &mark) && IsEqualGUID(&sb.clsid, &GUID_NULL), "%s, hidden, %d: the source has changed", how[k], transacted);
+        if (x) IStorage_Release(x);
+        if (b) IStorage_Release(b);
+    }
+    IStorage_Release(a); IStorage_Release(root);
+}
+/* a thread that is ended by TerminateThread. In a Commit(STGC_OVERWRITE) into a file: the file holds a whole version. (The main thread
+ * sees the first sectors change in the file and ends it then; thousands are still to come. A commit that was over by then, on a busy
+ * machine, is followed by another one.) In a copy, in the program's own
+ * CreateStream: nothing of the program runs any more, the last reference would call its ILockBytes */
+#define LONG_COMMIT (4 << 20)
+static IStorage *g_root, *g_to; static HANDLE g_in;
+static DWORD WINAPI commits(void *p) { (void)p; return IStorage_Commit(g_root, STGC_OVERWRITE); }
+static DWORD WINAPI copies_out(void *p) { (void)p; return IStorage_CopyTo(g_root, 0, NULL, NULL, g_to); }
+static HRESULT WINAPI w_waits(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStream **o) { (void)i; (void)n; (void)m; (void)a; (void)b; *o = NULL; SetEvent(g_in); Sleep(INFINITE); return E_FAIL; }
+static void ended(void)
+{
+    static disk d = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF }, c = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF }; static IStorageVtbl vtbl; static wrapped w;
+    WCHAR dir[MAX_PATH], file[MAX_PATH]; IStream *s = NULL; IStorage *r = NULL; BYTE *b = malloc(LONG_COMMIT), at[2048], v; HANDLE f, t; ULONG got = 0, same = 0, i; DWORD code = 0, t0; int k, seen;
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file); memset(b, 'o', LONG_COMMIT);
+    HR(StgCreateDocfile(file, STGM_CREATE | RW_EX, 0, &g_root), S_OK); put(g_root, L"beside", "there"); HR(IStorage_CreateStream(g_root, L"s", RW_EX, 0, 0, &s), S_OK); HR(IStream_Write(s, b, LONG_COMMIT, &got), S_OK); IStream_Release(s); IStorage_Release(g_root);
+    HR(StgOpenStorage(file, NULL, STGM_READWRITE | STGM_TRANSACTED | STGM_SHARE_DENY_NONE, NULL, 0, &g_root), S_OK);
+    f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL); CHECK(f != INVALID_HANDLE_VALUE, "cannot open the file: %lu", GetLastError());
+    for (k = 0; k < 8 && code != 9; k++) {
+        v = k & 1 ? 'o' : 'n'; HR(IStorage_OpenStream(g_root, L"s", NULL, RW_EX, 0, &s), S_OK); memset(b, v, LONG_COMMIT); HR(IStream_Write(s, b, LONG_COMMIT, &got), S_OK); IStream_Release(s);
+        t = CreateThread(NULL, 0, commits, NULL, 0, NULL); t0 = GetTickCount();
+        do {   /* (one of the four sectors can be a sector of the FAT) */
+            SetFilePointer(f, 65536, NULL, FILE_BEGIN); got = 0; ReadFile(f, at, 2048, &got, NULL);
+            for (seen = 0, i = 0; i < got; i += 512) seen |= at[i] == v && at[i + 511] == v;
+        } while (!seen && GetTickCount() - t0 < 5000);
+        TerminateThread(t, 9); WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t);
+    }
+    CHECK(code == 9, "no Commit was ended in the middle (exit code %08lx)", code);
+    /* (TerminateThread waits 250 ms for the end of the call, which can last longer: Stat needs the lock it holds) */
+    { STATSTG st; HR(IStorage_Stat(g_root, &st, STATFLAG_NONAME), S_OK); }
+    c.size = GetFileSize(f, NULL); c.p = malloc(c.size); SetFilePointer(f, 0, NULL, FILE_BEGIN); ReadFile(f, c.p, c.size, &got, NULL); CloseHandle(f);
+    HR(StgOpenStorageOnILockBytes(&c.iface, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &r), S_OK); s = NULL; got = 0;
+    if (r && !IStorage_OpenStream(r, L"s", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &s)) { IStream_Read(s, b, LONG_COMMIT, &got); IStream_Release(s); }
+    for (i = 0; i < got; i++) same += b[i] == b[0];
+    CHECK(got == LONG_COMMIT && same == got && (*b == 'o' || *b == 'n') && is(r, L"beside", "there"), "thread ended in Commit(STGC_OVERWRITE): %lu of %lu bytes are of one version, the file holds neither", same, got);
+    if (r) IStorage_Release(r);
+    IStorage_Release(g_root); free(c.p); c.p = NULL; DeleteFileW(file); free(b);
+
+    vtbl = w_vtbl; vtbl.CreateStream = w_waits; w.iface.lpVtbl = &vtbl; g_to = &w.iface; g_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &g_root), S_OK); put(g_root, L"s", "text"); w.in = docfile();
+    t = CreateThread(NULL, 0, copies_out, NULL, 0, NULL); WaitForSingleObject(g_in, 5000); IStorage_Release(g_root); i = d.refs;   /* (the copy holds the last reference now) */
+    TerminateThread(t, 9); WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(g_in); IStorage_Release(w.in);
+    CHECK(d.refs == (LONG)i && i > 1, "thread ended in a copy: it has called the program's ILockBytes (%ld references, before %lu)", d.refs, i);
+}
+
 /* the program's IStorage leaves the copy with an exception: the source is free again and the file closes */
 static jmp_buf out; static DWORD out_of;
 static LONG CALLBACK leave(EXCEPTION_POINTERS *e) { if (e->ExceptionRecord->ExceptionCode == 0xE0001440 && GetCurrentThreadId() == out_of) longjmp(out, 1); return EXCEPTION_CONTINUE_SEARCH; }
@@ -404,7 +471,8 @@ static void full_overwrite(int transacted, int small)
 static void storage(void)
 {
     int k; for (k = 0; k < 4; k++) around(k & 1, k >> 1);
-    thrown();
+    hidden(0); hidden(1);
+    thrown(); ended();
     streams(); full_disk(); for (k = 0; k < 4; k++) full_overwrite(k & 1, k >> 1);
     short_move();
 }
@@ -536,13 +604,17 @@ static void recorded(void **vt, void *r)
         { "brace.line_end_behind_a_guid", BRACE, L"HKCU { " GUW L"\r\n{ q1440b } }", 0, "{Software{} " GU "{q1440b{}}}", 0, "{q1440a{} Software{} {q1440a}{}}" },
         { "brace.ForceRemove_brace_name", BRACE, L"HKCU { ForceRemove {q1440a} { } }", 0, "{Software{} {q1440a}{}}", EXC, "{q1440a{} Software{}}" },
         { "brace.Delete_brace_name", BRACE, L"HKCU { Delete {q1440a} }", 0, "{Software{}}", 0, "{q1440a{} Software{}}" },
+        { "empty_name", L"Software\\q1440x", L"HKCU { '' { } }", 0, "{Software{q1440x{}}}", 0, "{Software{q1440x{}}}" },
+        { "empty_name.with_a_value", L"Software\\q1440x", L"HKCU { '' = s 'v' }", 0, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
+        { "empty_name.with_a_child", L"Software\\q1440x;q1440c", L"HKCU { '' { q1440c { } } }", 0, "{q1440c{} Software{q1440x{}}}", EXC, "{q1440c{} Software{q1440x{}}}" },
+        { "empty_name.NoRemove", L"Software\\q1440x", L"HKCU { NoRemove '' { Software { } } }", 0, "{Software{q1440x{}}}", 0, "{Software{q1440x{}}}" },
         { "no_closing_brace", L"Software", L"HKCU { NoRemove Software { q1440x { }", EXC, "{Software{}}", EXC, "{Software{}}" },
         /* not recorded, ours: a refused script takes away what it has made, not what was there */
         { "no_closing_brace.there", L"Software\\q1440x\\c", L"HKCU { NoRemove Software { q1440x { new { a } }", EXC, "{Software{q1440x{c{}}}}", EXC, "{Software{q1440x{c{}}}}" },
         /* not recorded, ours: a {GUID} also ends behind its } */
         { "GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove " GUW L"{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
         { "replaced_GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove %G%{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
-        /* Windows deletes Software here (empty_name.inside_Software) */
+        /* a deliberate difference: Windows deletes Software here (empty_name.inside_Software) */
         { "empty_name.inside_Software", L"Software\\q1440x", L"HKCU { NoRemove Software { '' { } } }", 0, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
     };
     static const WCHAR *const names[] = { L"Software", L"SYSTEM", L"SECURITY", L"SAM", L"Hardware", L"AppID", L"CLSID", L"TypeLib", L"Interface", L"FileType", L"Mime", L"Component Categories", L"q1440other" };
@@ -581,7 +653,7 @@ static void atl(void)
         { L"ForceRemove clsid { }", 0, "11111", 0, "11111" },
         { L"Delete CLSID", 0, "11111", EXC, "11111" },
         { L"NoRemove '%P%' { }", 0, "11111", 0, "11111" },                  /* unregister: ours */
-        { L"ForceRemove '%P%' { }", EXC, "11111", EXC, "11111" },           /* ours, to the end */
+        { L"ForceRemove '%P%' { }", EXC, "11111", 0, "11111" },             /* unregister recorded (sweep195, HKCU); register ours, as all to the end */
         { L"ForceRemove '%P%'", EXC, "11111", EXC, "11111" },
         { L"ForceRemove '%P%' = s 'x' { CLSID = s 'x' }", EXC, "11111", EXC, "11111" },
         { L"Delete '%P%'", EXC, "11111", EXC, "11111" },
