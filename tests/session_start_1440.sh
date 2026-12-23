@@ -18,14 +18,22 @@ t() { $T test_session_start_1440.exe "$1" "Z:$D" || fail "part $1: exit code $?"
 until_() { i=0; until eval "$1"; do [ $i -gt 400 ] && { fail "never: $1"; return 1; }; sleep 0.01; i=$((i+1)); done; }
 case $1 in
 loading)   # a program that loads holds the prefix's lock from its first steps on, but is not listed yet: the session stays
-    t up; read -r h x < "$S/services.pid"
-    for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sleep 1.5 & done
+    $T test_session_start_1440.exe up "Z:$D" & up=$!
+    until_ 'f=$(ls "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock 2>/dev/null)'
+    flock -s "$f" sh -c ': > "$0/held"; until [ -e "$0/free" ]; do sleep 0.05; done' "$P" &
+    until_ '[ -e "$P/held" ]'
+    wait $up || fail "part up: exit code $?"
+    read -r h x < "$S/services.pid"
     sleep 1.2
     kill -0 "$h" 2>/dev/null || fail "services.exe ended while a program was loading"
-    # the helper program that the service started (session 0) runs on and does not hold the session open
-    grep -q helper "$D/order.log" || fail "no helper"
-    LC_ALL=C flock -w 1.2 "$S/services.lock" true || fail "a program of a service keeps the session open"
-    flock -w 10 "$S/svchost.lock" true || fail "the session does not end"
+    # the helper program that the service started (session 0) runs on for 8 s and does not hold the session open
+    until_ 'grep -q "helper [0-9]* " "$D/order.log"' || fail "no helper"
+    helper=$(sed 's/.*helper \([0-9]*\) .*/\1/' "$D/order.log")
+    : > "$P/free"
+    flock -w 6 "$S/services.lock" true || fail "the session does not end"
+    kill -0 "$helper" || fail "a program of a service keeps the session open"
+    flock -w 10 "$S/svchost.lock" true || fail "a host does not end"
+    kill -KILL "$helper"
     wait ;;
 boot)   # the netsvcs host is held up in the start of the first boot service until services.exe has gone: it starts no other
     t boot; flock -w 10 "$S/services.lock" true || fail "the session does not end"

@@ -3382,7 +3382,7 @@ bool tt_prefix_live_try(int fd)
     if (!got) live_byte(fd, F_OFD_SETLK, F_UNLCK, 1);
     return got;
 }
-/* a service that a program started: it took the lock as a program, before its environment said what it is */
+/* a process of session 0 took the lock as a program at first: so it waits for a boot or a sweep of the prefix, too */
 static void prefix_live_session0(void)
 {
     if (prefix_live_fd >= 0 && live_byte(prefix_live_fd, F_OFD_SETLK, F_RDLCK, 0)) flock(prefix_live_fd, LOCK_UN);
@@ -3398,8 +3398,7 @@ void tt_prefix_live_hold_shared(void)
     if ((size_t)snprintf(lp, sizeof lp, "%s/prefix-live.lock", rdir) >= sizeof lp) return;
     int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
-    extern bool tt_spawn_to_session0(void);   /* spawn.cpp: tt_session0 is not known yet */
-    if (!tt_spawn_to_session0() || !live_byte(fd, F_OFD_SETLK, F_RDLCK, 0)) tt_flock_eintr_blocked(fd, LOCK_SH);
+    tt_flock_eintr_blocked(fd, LOCK_SH);
     prefix_live_fd = fd;
 }
 
