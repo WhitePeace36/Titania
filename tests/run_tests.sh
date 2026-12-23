@@ -3666,12 +3666,16 @@ run "test_perf_storm_loader_io_1440 (Performance Storm Suite 3: Loader, Heap, Fi
 run "test_perf_storm_ui_com_1440 (Wave 1440 Performance Storm Suite 4: User32, GDI & COM 1T/8T latency & scaling)" "TEST_PERF_STORM_UI_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_ui_com_1440.exe
 run "test_perf_storm_runtime_1440 (Performance Storm Suite 5: Threadpool, threads, timers, clocks, input, Toolhelp, backtrace, BCrypt, NLS, env & anti-cheat scan interference 1T/8T)" "TEST_PERF_STORM_RUNTIME_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_runtime_1440.exe
 run "test_trace_budget_1440 (TITANIA_DEBUG=2: 200 lines and a closing one of a failure in a loop, and still the first one with another error)" "TRACE BUDGET CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '
+    for i in 1 2 3 4; do (:); done   # the program must not be PID 4 itself (a PID namespace of its own): it opens System
     out=$(TITANIA_DEBUG=2 ../titania test_trace_budget_1440.exe rare 2>&1); rc=$?; printf "%s\n" "$out" | grep -v " failed.*err=\(487\|87\) "; [ $rc = 0 ] || exit 1
     n() { printf "%s\n" "$out" | grep -c "$1"; }
     [ $(n "VirtualAlloc(.*failed: err=487 ") = 200 ] && [ $(n "VirtualAlloc failures: further lines are not logged") = 1 ] && [ $(n "VirtualAlloc(.*failed: err=8 ") = 1 ] || exit 1
     [ $(n "OpenProcess(.*failed err=87 ") = 200 ] && [ $(n "OpenProcess(pid=4 .*failed err=5 ") = 1 ] || exit 1
     out=$(TITANIA_DEBUG=1 ../titania test_trace_budget_1440.exe rare 2>&1); rc=$?; [ $rc = 0 ] || exit 1
     [ $(n "VirtualAlloc(.*failed: err=8 ") = 1 ] && [ $(n "VirtualAlloc(.*failed: err=487 ") = 0 ] && echo "TRACE BUDGET CHECKED"'
+run "test_trace_budget_1440 memory (VirtualAlloc that fails for want of memory in a loop: 200 lines too)" "TRACE BUDGET CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=1 sh -c '
+    out=$(../titania test_trace_budget_1440.exe memory 2>&1); rc=$?; [ $rc = 0 ] || { printf "%s\n" "$out"; exit 1; }
+    k=$(printf "%s\n" "$out" | grep -c "VirtualAlloc(.*failed: err=8 "); echo "$k lines"; [ $k = 200 ] && echo "TRACE BUDGET CHECKED"'
 run "test_trace_budget_1440 late (the same failure 10 s later is logged again, 20 lines)" "TRACE BUDGET CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=2 sh -c '
     out=$(../titania test_trace_budget_1440.exe late 2>&1); rc=$?; [ $rc = 0 ] || { printf "%s\n" "$out"; exit 1; }
     k=$(printf "%s\n" "$out" | grep -c "VirtualAlloc(.*failed: err=487 "); echo "$k lines"; [ $k = 220 ] && echo "TRACE BUDGET CHECKED"'

@@ -39,8 +39,8 @@ Without it there is no stamp. About 50 direct `fprintf(stderr, "titania: ...")` 
 failures) never have one, so a parser must accept both (`^([0-9]{8}\.[0-9]{3} )?`).
 
 Lines a program can cause in a loop have a budget (`tt_trace_budget`, `src/process.cpp`): 200 of a kind, then `<what>:
-further lines are not logged for up to 10 s`, then 20 more, and so on. Failing calls have a budget for each error code, and a
-`VirtualAlloc` that fails for want of memory is always logged. A new trace of a failing call passes `&n[err % 64]`.
+further lines are not logged for up to 10 s`, then 20 more, and so on. Failing calls have a budget for each error code, so
+the first `VirtualAlloc` that fails for want of memory is in the log however many others fail. A new trace of a failing call passes `&n[err % 64]`.
 
 **Frame times** (`src/frame_trace.cpp`; with `TITANIA_DEBUG`, or alone with `TITANIA_FRAME_TRACE=1`). A frame lasts from
 the return of one present to the return of the next. `frame hitch: 290.4 ms, usually 12.1 ms (Vulkan, window 0x10004):
