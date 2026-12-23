@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <windows.h>
 #include <initguid.h>
+#include "thread_wakes.h"
 
 /* ---- DirectStorage 1.2+ ABI definitions ---- */
 
@@ -962,6 +963,9 @@ int main(void)
         ok(WaitForSingleObject(cev, 5000) == WAIT_OBJECT_0, "abort custom event not signaled");
         DS_CUSTOM_REQ areq; UINT32 an = 0;
         ok(cq_abort->lpVtbl->GetRequests1(cq_abort, DS_GET_REQ_SELECT_CUSTOM, 1, &areq, &an) == S_OK && an == 1, "dequeue abort custom req");
+        /* the queue's thread sleeps until the program has decompressed (bug: it woke up 20 times a second to look for Close) */
+        int wakes = thread_wakes_most(500);
+        ok(wakes >= 0 && wakes <= 2, "a thread woke up %d times in half a second while the program decompresses", wakes);
         /* Review #5: concurrent Close() from two threads while custom decompression is still held by guest */
         HANDLE cth2 = CreateThread(NULL, 0, close_queue_thread, gq, 0, NULL);
         gq->lpVtbl->Close(gq);
