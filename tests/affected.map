@@ -9716,3 +9716,13 @@ src/console_session.h     ^(test_console_input_1440|console|wave_969|test_p2_con
 tests/console_pty_1440.py ^test_console_input_1440\b
 src/cmd_exe.cpp                ^test_console_input_1440\b
 src/util/mb_tail.h             ^(test_console_input_1440|codepage)\b
+src/handle_table.h             ^handle_list_1440\b
+src/sync.cpp                   ^handle_list_1440\b
+src/proclist.cpp               ^handle_list_1440\b
+src/proclist.h                 ^handle_list_1440\b
+src/ntdll.cpp                  ^handle_list_1440\b
+src/hbroker.cpp                ^handle_list_1440\b
+src/shobj.cpp                  ^handle_list_1440\b
+tests/handle_list_1440.c       ^handle_list_1440\b
+src/security.cpp               ^handle_list_1440\b
+src/process.cpp                ^handle_list_1440\b

@@ -12,6 +12,7 @@
  * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
  */
 #include "proclist.h"
+#include "handle_table.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
 #include <dirent.h>
@@ -59,12 +60,15 @@ static std::string entry_file(DWORD pid)
  * One writer, any number of readers without a lock; thread ids in no order, 0: a free slot.
  * shortcut: a process's threads beyond the page's room are not listed to others, make the page bigger when one has 4000 */
 struct tt_proc_page {
-    uint32_t magic, handles, top, pad;   /* top: tids[top] and later were never used */
+    uint32_t magic, top, pad[2];   /* top: tids[top] and later were never used */
     uint32_t tids[4092];
+    tt_handle_table table;
+    tt_open_handles open[TT_HANDLE_STRIPES];
     const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
+    uint32_t handles() const { uint32_t n = 0; for (const tt_open_handles &o : open) n += __atomic_load_n(&o.n, __ATOMIC_RELAXED); return n; }
 };
-static_assert(sizeof(tt_proc_page) == 16384, "tt_proc_page");
-static const uint32_t PAGE_MAGIC = 0x31545054;   /* "TPT1" */
+static_assert(sizeof(tt_proc_page) == 20608 && offsetof(tt_proc_page, table) == 16384 && offsetof(tt_proc_page, open) == 16512, "one layout for 32- and 64-bit processes");
+static const uint32_t PAGE_MAGIC = 0x32545054;   /* "TPT2" */
 static tt_proc_page first_page;                  /* until the process has registered */
 static tt_proc_page *own_page = &first_page;     /* (atomic) */
 
@@ -107,12 +111,19 @@ static void publish_page(const std::string &f)
     if (fd >= 0) close(fd);
     if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
     tt_proc_page *p = (tt_proc_page *)m;
-    p->magic = PAGE_MAGIC;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
+    tt_handles_publish(&p->table, p->open);
+    __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
     __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
     /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
     for (uint32_t t : first_page.tids) if (t && !page_has(p, t)) page_add(p, t);
-    tt_handle_count_at(&p->handles);
+}
+
+/* before the handle broker answers (process.cpp): who gets an answer from it finds the page too */
+void tt_proclist_publish(void)
+{
+    const std::string f = entry_file((DWORD)getpid());
+    if (!f.empty() && __atomic_load_n(&own_page, __ATOMIC_ACQUIRE) == &first_page) publish_page(f);
 }
 
 /* the boot's wall-clock time in whole seconds (/proc/stat btime): the same for every process, before every process */
@@ -247,7 +258,7 @@ void tt_proclist_register(void)
     if (!tt_main_module || !tt_main_module->win_path) return;
     std::string f = entry_file((DWORD)getpid());
     if (f.empty()) return;
-    publish_page(f);
+    tt_proclist_publish();
     tt_procinfo p = own_info();
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
@@ -357,6 +368,25 @@ static bool live_member(DWORD pid, tt_procinfo &out)
     /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
     if (const tt_proc_page *pg = out.peb ? map_page(pid, start) : nullptr) members[pid] = { start, out, pg };
     return true;
+}
+/* f(page, start time) for the page of the running process pid, also of one that is still starting. false: there is none */
+template <class F> static bool with_page(DWORD pid, F f)
+{
+    for (bool again = true;; again = false) {
+        {
+            tt::ScopedLock l(members_lock);
+            if (const member *m = kept(pid)) { f(m->page, m->start); return true; }
+        }
+        tt_procinfo pi;
+        if (!again || !live_member(pid, pi)) return false;
+        if (pi.peb) continue;   /* (live_member keeps it now) */
+        const uint64_t start = tt_proc_start((pid_t)pid);
+        const tt_proc_page *pg = start ? map_page(pid, start) : nullptr;
+        if (!pg) return false;
+        f(pg, start);
+        munmap((void *)pg, sizeof *pg);
+        return true;
+    }
 }
 /* the running processes of the directory; clears away what dead ones left. false: it cannot be opened */
 template <class F> static bool each_member(F f)
@@ -640,24 +670,24 @@ std::vector<DWORD> tt_visible_pids(void)
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
 {
     std::vector<DWORD> r;
-    *handles = 1;
+    *handles = p.host;   /* (one that is still starting: none) */
     if (p.kernel) {
         *handles = p.pid ? 512u : 0u;   /* Idle (PID 0): 0; System (PID 4): non-zero kernel handle count */
         for (int i = 0, n = std::max(tt_ncpus(), 1); i < n; i++) r.push_back(p.pid ? SYSTEM_TID_BASE + 4u * (DWORD)(i + 1) : 0);
         return r;
     }
-    auto take = [&](const tt_proc_page *pg) {
+    auto take = [&](const tt_proc_page *pg, uint64_t = 0) {
         for (const uint32_t *s = pg->tids, *end = pg->end(); s < end; s++) if (uint32_t t = __atomic_load_n(s, __ATOMIC_ACQUIRE)) r.push_back(t);
-        if (uint32_t n = __atomic_load_n(&pg->handles, __ATOMIC_RELAXED)) *handles = n;
+        *handles = pg->handles();
     };
-    if (p.pid == (DWORD)getpid()) take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE));
-    else if (!p.host) {
-        tt::ScopedLock l(members_lock);
-        member *m = kept(p.pid);
-        if (m && m->page) take(m->page);
-    }
+    if (p.pid == (DWORD)getpid()) { take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE)); *handles = (DWORD)tt_handle_enum(NULL, 0, false); }
+    else if (!p.host) with_page(p.pid, take);
     if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
     return r;
+}
+bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open)
+{
+    return with_page(pid, [&](const tt_proc_page *pg, uint64_t st) { *start = st; *open = pg->handles(); if (t) *t = pg->table; });
 }
 void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
 {

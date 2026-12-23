@@ -880,6 +880,19 @@ run_serial "remote_state_1440: a call that failed on a process stopped from Linu
         printf "%s\n" "$l"; set -- $l; case "$1" in STOPME) kill -STOP $2 ;; CONTME) kill -CONT $2 ;; esac; done'
 run_serial "remote_state_1440: a read that failed while the process was stopped is not remembered" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 sh -c '../titania remote_state_1440.exe gen | while IFS= read -r l; do
         printf "%s\n" "$l"; set -- $l; case "$1" in STOPME) kill -STOP $2 ;; CONTME) kill -CONT $2 ;; esac; done'
+run "handle_list_1440 (the handles of every process: NtQuerySystemInformation 64 and 16, sweep160)" "HANDLE_LIST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania handle_list_1440.exe
+run_serial "handle_list_1440: the handles of a process stopped from Linux" "HANDLE_LIST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '../titania handle_list_1440.exe stopped | while IFS= read -r l; do
+        printf "%s\n" "$l"; set -- $l; case "$1" in STOPME) kill -STOP $2 ;; CONTME) kill -CONT $2 ;; esac; done'
+if [ -e "$_other/tests/handle_list_1440.exe" ]; then
+    run "handle_list_1440: the handles of a process of the other architecture" "HANDLE_LIST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania handle_list_1440.exe "Z:$PWD/$_other/tests/handle_list_1440.exe"
+else skip "handle_list_1440: the handles of a process of the other architecture" "build the other architecture's test-bins"; fi
+run "handle_list_1440: the Linux Steam client that a game is shown has no list, and nobody waits for one" "HANDLE_LIST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '
+    d=$(mktemp -d "$PWD/handle-steam.XXXXXX") || exit 1; p=
+    trap "kill \$p 2>/dev/null; ../titania --kill-prefix \"\$d/pfx\" >/dev/null 2>&1; rm -rf \"\$d\"" EXIT
+    mkdir "$d/.steam" "$d/pfx"; command cp -f "$(command -v sleep)" "$d/steam"
+    "$d/steam" 60 & p=$!
+    echo $p >"$d/.steam/steam.pid"
+    HOME="$d" TITANIA_PREFIX="$d/pfx" ../titania handle_list_1440.exe steam $p'
 run "remote_state_1440: a child that gets on and ends between two looks at it" "REMOTE_STATE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_LOOK_DELAY=1500 ../titania remote_state_1440.exe look
 run "remote_state_1440: the system DLLs lie at the same addresses in every process, whatever address space the kernel draws, and one started again keeps its name" "REMOTE_STATE_1440 BASES OK" sh -c 'a=$(../titania remote_state_1440.exe bases) && b=$(setarch -R ../titania remote_state_1440.exe bases) && c=$(TITANIA_TEST_HOOKS=1 TITANIA_VM_TEST=coretaken ../titania remote_state_1440.exe bases) && d=$(ulimit -S -s unlimited; ../titania remote_state_1440.exe bases) && echo "$a $b $c $d" && [ -n "$a" ] && [ "$a" = "$b" ] && [ "$a" = "$c" ] && [ "$a" = "$d" ] && echo REMOTE_STATE_1440 BASES OK'
 run "remote_threads_1440 (names of another process's threads; sweep161)" "REMOTE_THREADS_1440 OK" env TITANIA_STRICT=1 ../titania remote_threads_1440.exe

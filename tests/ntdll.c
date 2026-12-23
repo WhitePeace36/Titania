@@ -5130,6 +5130,21 @@ static void test_topic340_parity(void)
             const ULONG_PTR kmin = sizeof(void *) == 8 ? (ULONG_PTR)0xFFFF800000000000ULL : (ULONG_PTR)0x80000000u;
             CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &ev2, 0, TRUE, DUPLICATE_SAME_ACCESS) && ev2);
             void *o1 = NULL, *o2 = NULL;
+            /* no Object without SeDebugPrivilege, every one with it (recorded: sweep238 handles2.Object.no_debug_privilege
+             * Object_in_class16=never Object_in_class64=never, .debug_privilege always and always, the same) */
+            for (int cls = 16; cls <= 64; cls += 48) {
+                ULONG n0 = 0, objects = 0;
+                CHECK(pNtQuerySystemInformation(cls, NULL, 0, &n0) == ST_INFO_LENGTH_MISMATCH);
+                BYTE *b0 = (BYTE *)calloc(1, n0 + 2048);
+                CHECK(b0 && pNtQuerySystemInformation(cls, b0, n0 + 2048, &n0) == 0 && *(ULONG *)b0 > 0);
+                for (ULONG i = 0; b0 && i < *(ULONG *)b0; i++) objects += (cls == 16 ? ((SHI_ *)b0)->Handles[i].Object : ((SHIX_ *)b0)->Handles[i].Object) != NULL;
+                CHECK(objects == 0);
+                free(b0);
+            }
+            HANDLE dtok = NULL;
+            TOKEN_PRIVILEGES dtp = { 1, { { { 20, 0 } /* SeDebugPrivilege */, SE_PRIVILEGE_ENABLED } } };
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &dtok));
+            CHECK(AdjustTokenPrivileges(dtok, FALSE, &dtp, 0, NULL, NULL) && GetLastError() == 0);
             /* Class 16 */
             ULONG need = 0;
             CHECK(pNtQuerySystemInformation(16, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need >= sizeof(SHI_));
@@ -5173,6 +5188,9 @@ static void test_topic340_parity(void)
                 CHECK(found);
                 free(b64);
             }
+            dtp.Privileges[0].Attributes = 0;
+            CHECK(AdjustTokenPrivileges(dtok, FALSE, &dtp, 0, NULL, NULL));
+            CloseHandle(dtok);
             if (ev2) CloseHandle(ev2);
             CloseHandle(ev);
         }
