@@ -4310,6 +4310,18 @@ static void CALLBACK tpw_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_W
 }
 static DWORD WINAPI tpw_signaller(void *ev) { tpw_tls_dir++; while (!tpw_stop) { SetEvent((HANDLE)ev); SwitchToThread(); } return 0; }
 static DWORD WINAPI tpw_unregister_blocking(void *rw) { return UnregisterWaitEx((HANDLE)rw, INVALID_HANDLE_VALUE); }
+static void *tpw_jb[5];
+static volatile DWORD tpw_code;
+static LONG WINAPI tpw_veh(EXCEPTION_POINTERS *ep) { tpw_code = ep->ExceptionRecord->ExceptionCode; __builtin_longjmp(tpw_jb, 1); return 0; }
+/* the exception SetThreadpoolWait raises, 0: none */
+static __attribute__((noinline)) DWORD tpw_set_raises(PTP_WAIT w, HANDLE h, FILETIME *ft)
+{
+    tpw_code = 0;
+    void *veh = AddVectoredExceptionHandler(1, tpw_veh);
+    if (!__builtin_setjmp(tpw_jb)) SetThreadpoolWait(w, h, ft);
+    RemoveVectoredExceptionHandler(veh);
+    return tpw_code;
+}
 static DWORD WINAPI tpw_abandon(void *m) { return WaitForSingleObject((HANDLE)m, 0); }   /* ends owning it */
 /* bug (235 L1): signalled, then disarmed or re-armed before the waiter thread took its lock: the waiter had consumed
  * an auto-reset event / a semaphore count / a synchronization timer and dropped it (SetThreadpoolWaitEx returned TRUE,
@@ -5006,16 +5018,16 @@ static void test_tp_waits(void)
     SetEvent(e2b);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_OBJECT_0);
     CloseHandle(e2b);
-    /* an invalid handle: never signalled (bug: a failed wait was reported as WAIT_TIMEOUT); its timeout still fires,
-     * and it does not break the other waits sharing the waiter */
+    /* an invalid handle raises STATUS_THREADPOOL_HANDLE_EXCEPTION (Windows 26100, sweep118 nosync.closed.*), with a
+     * timeout too, nothing fires, and it does not break the other waits sharing the waiter */
     LONG before = tpw_count;
-    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, NULL);
+    CHECK(tpw_set_raises(pw, (HANDLE)(ULONG_PTR)0x7ffc, NULL) == 0xC000070A);
     PTP_WAIT pw2 = CreateThreadpoolWait(tpw_cb, done, NULL);
     SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
     CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == before + 1 && tpw_last_result == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT);
-    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft);
-    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT);
+    CHECK(tpw_set_raises(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft) == 0xC000070A);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == before + 1);
     /* a handle that cannot be waited for (a registry key) */
     HKEY key; CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &key));
     before = tpw_count;
