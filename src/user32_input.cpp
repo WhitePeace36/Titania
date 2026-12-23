@@ -777,7 +777,7 @@ static void shm_clip_write(bool active, const RECT &r)
     shm_input_state *t = shm_inp_get();
     if (!t) return;
     pthread_mutex_lock(&shm_clip_write_lock);
-    uint32_t my_pid = (uint32_t)getpid();
+    uint32_t my_pid = tt_self_pid();
     bool locked = false;
     for (int spin = 0; spin < 10000; spin++) {
         uint32_t owner = 0;

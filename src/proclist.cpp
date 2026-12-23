@@ -228,17 +228,21 @@ static DWORD own_parent(void)
     DWORD pp = tt_parent_pid();
     return pp || !tt_session0 ? pp : tt_services_host_parent();
 }
+static uint64_t own_create_time(void)
+{
+    static const uint64_t created = own_created_time(tt_session_id() == 0 && !tt_parent_pid());
+    return created;
+}
 /* this process as the list shows it */
 static tt_procinfo own_info(void)
 {
     static const DWORD ppid = own_parent();
-    tt_procinfo p{ (DWORD)getpid(), ppid, "", "" };
+    tt_procinfo p{ tt_self_pid(), ppid, "", "" };
     if (tt_main_module && tt_main_module->win_path) p.image = image_path(tt_w2u(tt_main_module->win_path, -1));
     p.peb = (uint64_t)(uintptr_t)tt_peb;
     p.session = tt_session_id();
     p.wow64 = TT_64 ? 1 : 2;
-    static const uint64_t created = own_created_time(p.session == 0 && !tt_parent_pid());
-    p.create_time = created;
+    p.create_time = own_create_time();
     return p;
 }
 /* process start, once the main image is known */
@@ -533,7 +537,7 @@ tt_scope tt_process_scope(DWORD pid)
 {
     if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
     /* (children and the parent: also without a runtime directory, where nobody has an entry) */
-    if (pid == (DWORD)getpid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
+    if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
 /* Windows' two kernel processes, which every enumeration lists first: Idle (pid 0) and System (pid 4). No host process
@@ -692,7 +696,7 @@ std::string tt_process_image_name(DWORD pid)
 uint64_t tt_proclist_create_time_ft(DWORD pid)
 {
     if (!pid) return 0;
-    if (pid == (DWORD)getpid()) return own_info().create_time;
+    if (pid == tt_self_pid()) return own_create_time();   /* (not own_info: GetProcessTimes asks for it, and needs no names) */
     tt_procinfo pi;
     if (live_member(pid, pi) && pi.create_time) return pi.create_time;
     if (host_process(pid, &pi) && pi.create_time) return pi.create_time;

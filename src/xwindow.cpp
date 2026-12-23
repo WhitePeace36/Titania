@@ -68,7 +68,7 @@ bool slot_alive_as(uint64_t w, uint32_t tag)
     uint32_t pid = (uint32_t)w;
     if (!pid) return false;
     if (w & PENDING) return tt_pid_alive((pid_t)pid);   /* microseconds long: the pid is enough */
-    if (pid == (uint32_t)getpid()) return tag == my_tag;
+    if (pid == tt_self_pid()) return tag == my_tag;
     return tag ? tt_proc_alive_tag((pid_t)pid, tag) : tt_pid_alive((pid_t)pid);
 }
 bool slot_alive(int i, uint64_t w) { return slot_alive_as(w, __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE)); }
@@ -121,8 +121,8 @@ void claim_table(uint64_t cookie)
                 uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
                 uint32_t pid = (uint32_t)w, tag = table[i].tag;
                 if (!pid) continue;
-                bool live = (w & PENDING) ? pid == (uint32_t)getpid() || tt_pid_alive((pid_t)pid)
-                          : tag ? (pid == (uint32_t)getpid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
+                bool live = (w & PENDING) ? pid == tt_self_pid() || tt_pid_alive((pid_t)pid)
+                          : tag ? (pid == tt_self_pid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
                 if (!live) __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                 else max_live = i;
             }
@@ -142,7 +142,7 @@ bool table_ready()
     if (table_state) return table_state > 0;
     char name[96]; uint64_t cookie = 0;
     void *p = MAP_FAILED;
-    my_tag = tt_proc_tag(tt_proc_start(getpid()));
+    my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
     if (tt_session_shm_name(name, sizeof name, "hwnd", &cookie) && my_tag) {
         int fd = tt_session_shm_open(name);
         size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
@@ -268,7 +268,7 @@ static int free_hint;        /* recently freed slot for instant reuse without pu
 HWND tt_xwin_alloc(uint32_t tid, int *index)
 {
     if (!table_ready()) return NULL;
-    uint32_t me = (uint32_t)getpid();
+    uint32_t me = tt_self_pid();
     auto try_slot = [&](int i, bool advance_rover) -> HWND {
         if (i <= 0 || i >= TT_XWIN_MAX || i == RESERVED_DESKTOP) return NULL;
         for (;;) {
@@ -324,7 +324,7 @@ void tt_xwin_heal(HWND h, uint32_t tid)
 {
     int i = tt_xwin_index(h);
     if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return;
-    uint64_t n = (uint32_t)getpid() | ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32);
+    uint64_t n = tt_self_pid() | ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32);
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     if (w == n && table[i].tag == my_tag) return;
     if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   /* someone else's now: left to it */
@@ -341,7 +341,7 @@ bool tt_xwin_test_steal(HWND h)
     int i = tt_xwin_index(h);
     if (i <= 0 || !table_ready()) return false;
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-    if ((uint32_t)w != (uint32_t)getpid()) return false;
+    if ((uint32_t)w != tt_self_pid()) return false;
     __atomic_store_n(&table[i].word, w & ~0xFFFFFFFFull, __ATOMIC_RELEASE);
     __atomic_store_n(&steal_hint, i, __ATOMIC_RELEASE);
     return true;
@@ -365,7 +365,7 @@ void tt_xwin_free(HWND h)
 {
     int i = tt_xwin_index(h);
     if (i <= 0 || !table_ready()) return;
-    uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | (uint32_t)getpid();
+    uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | tt_self_pid();
     if (__atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != my_tag) return;   /* a dead namesake's */
     if (__atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         __atomic_store_n(&free_hint, i, __ATOMIC_RELAXED);
@@ -377,7 +377,7 @@ pid_t tt_xwin_owner(HWND h, uint32_t *tid)
     if (i <= 0 || i == RESERVED_DESKTOP || !table_ready()) return 0;
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     uint32_t pid = (uint32_t)w, gen = (uint32_t)(w >> 32) & 0xFFFF;
-    if (!pid || (w & PENDING) || pid == (uint32_t)getpid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive(i, w)) return 0;
+    if (!pid || (w & PENDING) || pid == tt_self_pid() || gen != ((uint32_t)(uintptr_t)h >> 16) || !slot_alive(i, w)) return 0;
     if (tid) *tid = __atomic_load_n(&table[i].tid, __ATOMIC_ACQUIRE);
     return (pid_t)pid;
 }
@@ -463,7 +463,7 @@ void tt_xm_thread_exit(void)
 void tt_xwin_pids(std::vector<pid_t> *out)
 {
     if (!table_ready()) return;
-    uint32_t me = (uint32_t)getpid();
+    uint32_t me = tt_self_pid();
     std::vector<std::pair<uint32_t, uint32_t>> dead;
     int hi = table_hi();
     for (int i = 1; i < hi; i++) {
@@ -1685,7 +1685,7 @@ int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count)
 /* the broker's socket of this process ("" without) */
 void tt_xm_test_broker_path(char *out, size_t n)
 {
-    snprintf(out, n, "%s/hb-%llx-%x-%llx", tt_rt_dir(), (unsigned long long)tt_pidns_id(), (unsigned)getpid(), (unsigned long long)tt_proc_start(getpid()));
+    snprintf(out, n, "%s/hb-%llx-%x-%llx", tt_rt_dir(), (unsigned long long)tt_pidns_id(), (unsigned)tt_self_pid(), (unsigned long long)tt_proc_start((pid_t)tt_self_pid()));
 }
 /* can pid be reached at the old abstract address ("titania-hb-<pid>")? */
 bool tt_xm_test_abstract(pid_t pid)
@@ -1730,7 +1730,7 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
         owner = tt_xwin_owner(ch, NULL);
         start = owner > 0 ? tt_proc_start(owner) : 0;
         tt_wl_lock();
-        bool ok = outer && outer->pid == peer && outer->depth + 1 <= XEMBED_DEPTH && owner > 0 && owner != getpid() && owner != peer && start;
+        bool ok = outer && outer->pid == peer && outer->depth + 1 <= XEMBED_DEPTH && owner > 0 && owner != (pid_t)tt_self_pid() && owner != peer && start;
         tt_wl_unlock();
         if (ok && sock < 0) {
             /* review 107 H1: the voucher's word is not enough: the child's own process must have asked for this very
@@ -2011,14 +2011,14 @@ bool wev_ready()
 uint32_t wev_own_tag()   /* this process's start tag (read once, when a hook is first registered or checked) */
 {
     uint32_t t = __atomic_load_n(&wev_tag, __ATOMIC_ACQUIRE);
-    if (!t) { t = tt_proc_tag(tt_proc_start(getpid())); __atomic_store_n(&wev_tag, t, __ATOMIC_RELEASE); }
+    if (!t) { t = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid())); __atomic_store_n(&wev_tag, t, __ATOMIC_RELEASE); }
     return t;
 }
 bool wev_alive(uint64_t w, uint32_t tag)
 {
     uint32_t pid = (uint32_t)w;
     if (w & PENDING) return tt_pid_alive((pid_t)pid);
-    if (pid == (uint32_t)getpid()) return tag == wev_own_tag();
+    if (pid == tt_self_pid()) return tag == wev_own_tag();
     return tt_proc_alive_tag((pid_t)pid, tag);
 }
 /* the slot's owner is alive: asked of the system at most once a second per slot and owner */
@@ -2048,7 +2048,7 @@ bool tt_wev_any()
 int tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthread, uint32_t flags)
 {
     if (!wev_ready()) return -1;
-    uint64_t me = (uint32_t)getpid();
+    uint64_t me = tt_self_pid();
     for (int i = 1; i < (int)WEV_SLOTS; i++) {
         wev_slot &s = wev_page[i];
         uint64_t w = __atomic_load_n(&s.word, __ATOMIC_ACQUIRE);
@@ -2068,7 +2068,7 @@ int tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthre
 void tt_wev_unregister(int slot)
 {
     if (slot <= 0 || slot >= (int)WEV_SLOTS || !wev_ready()) return;
-    uint64_t w = (uint32_t)getpid();
+    uint64_t w = tt_self_pid();
     if (__atomic_load_n(&wev_page[slot].tag, __ATOMIC_ACQUIRE) != wev_own_tag()) return;
     wev_reclaim(wev_page[slot], w);
 }
@@ -2076,7 +2076,7 @@ void tt_wev_unregister(int slot)
 void tt_wev_targets(uint32_t ev, uint32_t tid, std::vector<pid_t> *out, bool exact)
 {
     if (!tt_wev_any()) return;
-    uint32_t me = (uint32_t)getpid();
+    uint32_t me = tt_self_pid();
     for (int i = 1; i < (int)WEV_SLOTS; i++) {
         wev_slot &s = wev_page[i];
         uint64_t w = __atomic_load_n(&s.word, __ATOMIC_ACQUIRE);

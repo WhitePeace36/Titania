@@ -267,7 +267,7 @@ static bool disp_shm_flock(int fd, short type)
 static void disp_shm_init_locked(void)
 {
     if (disp_shm) return;
-    disp_my_tag = tt_proc_tag(tt_proc_start(getpid()));
+    disp_my_tag = tt_proc_tag(tt_proc_start((pid_t)tt_self_pid()));
     char name[96]; uint64_t cookie = 0;
     if (tt_session_shm_name(name, sizeof name, "disp", &cookie) && disp_my_tag) {
         int fd = tt_session_shm_open(name);
@@ -312,7 +312,7 @@ static void disp_sync_mon_locked(int mon)
 {
     if (mon < 0 || mon >= 16 || !disp_shm) return;
     disp_shm_mon &sm = disp_shm->mon[mon];
-    if (sm.fs_pid > 0 && sm.fs_pid != (int32_t)getpid()) {
+    if (sm.fs_pid > 0 && sm.fs_pid != (int32_t)tt_self_pid()) {
         if (!tt_proc_alive_tag((pid_t)sm.fs_pid, sm.fs_tag)) {
             /* Fullscreen process exited: Win11 restores display to saved registry mode (or native). */
             sm.fs_pid = 0; sm.fs_tag = 0;
@@ -439,7 +439,7 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
         if (mon >= 0 && mon < 16) {
             disp_shm_mon &sm = disp_shm->mon[mon];
             sm.cur_w = w; sm.cur_h = hh; sm.cur_bpp = bpp; sm.cur_orient = (uint16_t)orient;
-            if (fullscreen) { sm.fs_pid = (int32_t)getpid(); sm.fs_tag = disp_my_tag; }
+            if (fullscreen) { sm.fs_pid = (int32_t)tt_self_pid(); sm.fs_tag = disp_my_tag; }
             else { sm.fs_pid = 0; sm.fs_tag = 0; }
         }
         uint32_t prev_orient = (mon >= 0 && mon < 16) ? __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED) : 0;
@@ -1457,7 +1457,7 @@ static bool own_process(HANDLE p, bool *valid)
     DWORD pid = gpi ? gpi(p) : 0;
     tt_set_last_error(err);
     if (!pid) { *valid = false; return false; }
-    return pid == (DWORD)getpid();
+    return pid == tt_self_pid();
 }
 static WINAPI BOOL tt_GetProcessDpiAwarenessInternal(HANDLE p, int *awareness)
 {

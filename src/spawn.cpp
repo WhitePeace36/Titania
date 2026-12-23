@@ -3494,7 +3494,7 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
     return TRUE;
 }
 /* the process object stands for this process (not for an ended one whose pid we have now) */
-bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == getpid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
+bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == (pid_t)tt_self_pid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
 /* the exit code is published before the kill, so the monitor reports it; false: not a process handle, or the process has
  * ended (bug: true) or is a host one */
 bool tt_spawn_terminate(HANDLE h, UINT code)
@@ -3656,7 +3656,7 @@ HANDLE tt_spawn_open_self_dup(DWORD access)
 }
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
 {
-    if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
+    if (pid == tt_self_pid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;

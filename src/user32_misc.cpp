@@ -2581,7 +2581,7 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     extern DWORD tt_menu_gui_flags(DWORD tid);
     gi->flags |= tt_menu_gui_flags(tid);
     HWND ch; RECT cr; bool vis;
-    if (tid == (DWORD)syscall(SYS_gettid) && tt_caret_info(&ch, &cr, &vis)) {
+    if (tid == (DWORD)tt_current()->tid && tt_caret_info(&ch, &cr, &vis)) {
         gi->hwndCaret = ch; gi->rcCaret = cr;
         if (vis) gi->flags |= 0x1 /* GUI_CARETBLINKING */;
     }

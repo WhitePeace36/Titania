@@ -827,7 +827,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
     DWORD pid;
     tt::Ref proc_ref;
     bool is_self = (h == (HANDLE)(LONG_PTR)-1);
-    if (is_self) pid = (DWORD)getpid();
+    if (is_self) pid = tt_self_pid();
     else {
         proc_ref = tt::handle(h, TT_OBJ_PROCESS);
         if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -836,7 +836,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
             tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
         }
         is_self = tt_process_is_self(proc_ref.get());
-        pid = is_self ? (DWORD)getpid() : (DWORD)proc_ref->u.process.pid;
+        pid = is_self ? tt_self_pid() : (DWORD)proc_ref->u.process.pid;
     }
     if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     uint64_t cft = 0, eft = 0, ut = 0, kt = 0, start = 0;
@@ -859,11 +859,9 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
         put_ft(c, cft); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
         return TRUE;
     }
-    char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
-    bool alive = proc_stat_times(path, &ut, &kt, &start);
-    if (is_self) { struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); }
     extern uint64_t tt_proclist_create_time_ft(DWORD pid);
-    put_ft(c, alive ? tt_proclist_create_time_ft(pid) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
+    put_ft(c, tt_proclist_create_time_ft(pid)); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 /* taken as it ended (bug: its CPU times were 0, or those of a new thread with its id); false: it runs */
@@ -882,7 +880,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     DWORD tid;
     bool self = h == (HANDLE)(LONG_PTR)-2;
     tt_thread *thr = self ? tt_current() : nullptr;
-    if (self) tid = (DWORD)syscall(SYS_gettid);
+    if (self) tid = (DWORD)thr->tid;
     else {
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -898,7 +896,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
         thr = o->u.thread.t;
         if (ended_thread_times(thr, c, e, k, u)) return TRUE;
         tid = (DWORD)__atomic_load_n(&thr->tid, __ATOMIC_ACQUIRE);
-        if (tid == (DWORD)syscall(SYS_gettid)) self = true;
+        self = thr == tt_current();
     }
     uint64_t ut = 0, kt = 0, start = 0;
     bool alive = false;
@@ -928,7 +926,7 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_io_via_nt(fn, h, io);
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     static gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
-    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : gpi(h);
+    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? tt_self_pid() : gpi(h);
     if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!io) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);

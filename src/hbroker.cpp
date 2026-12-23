@@ -1335,7 +1335,7 @@ uint64_t tt_proc_start(pid_t pid)
 {
     if (pid <= 0) return 0;
     if (!proc_ours()) return tt_pid_alive(pid) ? 1 : 0;
-    if (pid == getpid()) {
+    if (pid == (pid_t)tt_self_pid()) {
         uint64_t s = __atomic_load_n(&self_start, __ATOMIC_RELAXED);
         if (!s) { s = read_start(pid); __atomic_store_n(&self_start, s, __ATOMIC_RELAXED); }
         return s;

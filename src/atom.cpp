@@ -370,7 +370,7 @@ shared_file *shared_map()
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size))
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         shared_fd = fd;
-        if (p == MAP_FAILED || !byte_lock((uint32_t)getpid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
+        if (p == MAP_FAILED || !byte_lock(tt_self_pid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
             e = p != MAP_FAILED ? ENOLCK : errno;
             if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; }
             close(fd); shared_fd = -1;
@@ -409,7 +409,7 @@ struct shared_lock {
     shared_file *f;
     explicit shared_lock(shared_file *file) : f(file)
     {
-        uint32_t me = (uint32_t)getpid() | WORD_NEW;
+        uint32_t me = tt_self_pid() | WORD_NEW;
         pthread_mutex_lock(&local_lock);
         uint32_t seen = 0; uint64_t since = 0;
         uint32_t want = me;
