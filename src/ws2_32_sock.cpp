@@ -97,10 +97,15 @@ WINAPI SOCKET tt_ws2::tt_socket(int af, int type, int proto) { return tt_WSASock
 static uint32_t emu_key(int level, int opt);
 static int emu_get(tt_sock *s, int level, int opt);
 
-/* a small array of srefs: on the stack up to 32 */
+/* n srefs: on the stack up to 32, and only those n are constructed (select() mostly has one socket) */
 struct sref_array {
-    sref small[32]; std::unique_ptr<sref[]> big; sref *p;
-    explicit sref_array(size_t n) : p(small) { if (n > 32) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
+    union { sref small[32]; }; size_t n; std::unique_ptr<sref[]> big; sref *p;
+    explicit sref_array(size_t c) : n(c > 32 ? 0 : c), p(small)
+    {
+        for (size_t i = 0; i < n; i++) new (&small[i]) sref;
+        if (c > 32) { big.reset(new sref[c]); p = big.get(); for (size_t i = 0; i < c; i++) p[i].mark = (uintptr_t)this; }
+    }
+    ~sref_array() { for (size_t i = n; i-- > 0;) small[i].~sref(); }
 };
 
 /* Windows TCP/IPv4/IPv6 bind & listen sharing table: implements exact Win11 SO_REUSEADDR,

@@ -1874,6 +1874,9 @@ static void win_stack_free(tt_thread *t)
 
 static void *thread_trampoline(void *p)
 {
+    /* Titania never cancels a thread. For one that can be cancelled glibc makes read, poll, recvmsg, ... the slow
+     * way (i386: "int $0x80" instead of the vDSO, about 1 us more per call) */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);
     tt_thread *t = ((tt_thread*)p);
     /* what its initial context shows as the stack pointer: below everything this function uses, placed as at the
      * entry of a function */
@@ -2919,6 +2922,7 @@ static void *win_main_thread(void *p)
 static uint32_t main_go;
 static void *win_main_thread_early(void *p)
 {
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);   /* as thread_trampoline */
     __atomic_store_n(&main_early_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     tt_futex_wake((uint32_t *)&main_early_tid, 1);
     while (!__atomic_load_n(&main_go, __ATOMIC_ACQUIRE)) tt_futex_wait(&main_go, 0, NULL);

@@ -8751,3 +8751,9 @@ src/loader.cpp                 ^test_opt_u32_com_ldr_1440\b
 src/loader_api.cpp             ^test_opt_u32_com_ldr_1440\b
 include/titania.h              ^test_opt_u32_com_ldr_1440\b
 tests/test_opt_u32_com_ldr_1440.c ^test_opt_u32_com_ldr_1440\b
+src/process.cpp                ^test_opt_ws2_select_1440\b
+src/process_suspend.cpp        ^test_opt_ws2_select_1440\b
+src/ws2_32.cpp                 ^test_opt_ws2_select_1440\b
+src/ws2_32_sock.cpp            ^test_opt_ws2_select_1440\b
+src/ws2_32_internal.h          ^test_opt_ws2_select_1440\b
+tests/test_opt_ws2_select_1440.c ^test_opt_ws2_select_1440\b

@@ -662,6 +662,7 @@ void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
 static void *reactor(void *)
 {
     on_reactor_thread = true;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, nullptr);   /* faster system calls: process.cpp, thread_trampoline */
     pthread_setname_np(pthread_self(), "tt-sockets");   /* (scheduler rules such as ananicy's can find it, as tt-io_uring) */
     epoll_event evs[64];
     std::vector<done_op> done;
