@@ -18,6 +18,8 @@
  */
 #include "dshow.h"
 #include "util/com_box.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/unwind_lock.h"
 #include <atomic>
@@ -450,11 +452,15 @@ struct IOverlay_ : tt::IUnknown {
     virtual HRESULT WINAPI Advise(tt::IUnknown *pOverlayNotify, DWORD dwInterests) = 0;
     virtual HRESULT WINAPI Unadvise() = 0;
 };
+struct IPropertyBag_r_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *name, VARIANT *var, void *log) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *name, VARIANT *var) = 0;
+};
 struct IPersistPropertyBag_r_ : tt::IUnknown {
     virtual HRESULT WINAPI GetClassID(GUID *c) = 0;
     virtual HRESULT WINAPI InitNew() = 0;
-    virtual HRESULT WINAPI Load(void *, void *) = 0;
-    virtual HRESULT WINAPI Save(void *, BOOL, BOOL) = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_r_ *bag, void *log) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_r_ *bag, BOOL clear, BOOL all) = 0;
 };
 
 namespace ds {
@@ -4661,8 +4667,50 @@ public:
         ULONG WINAPI Release() override { return r_->Release(); }
         HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = r_->clsid_; return S_OK; }
         HRESULT WINAPI InitNew() override { return S_OK; }
-        HRESULT WINAPI Load(void *, void *) override { return S_OK; }
-        HRESULT WINAPI Save(void *, BOOL, BOOL) override { return S_OK; }
+        /* the sound device, for the next connection: a device moniker's bag names it (bug: always the default one) */
+        HRESULT WINAPI Load(IPropertyBag_r_ *bag, void *log) override
+        {
+            if (!bag || !tt_probe_com_iface(bag)) return E_POINTER;
+            GUID guid{};
+            UINT id = WAVE_MAPPER_;
+            VARIANT v;
+            tt_VariantInit(&v);
+            v.vt = r_->dsound_ ? VT_BSTR : VT_I4;
+            HRESULT hr;
+            { tt::AppCall app; hr = bag->Read(r_->device_property(), &v, log); }
+            bool bad = false;
+            if (hr >= 0 && r_->dsound_) {
+                std::u16string s;
+                bad = v.vt != VT_BSTR || !tt_read_guest_wstr(v.bstrVal, s, 64) || !tt_guid_parse_w(s.c_str(), &guid, TT_GUID_BRACED_ONLY);
+            } else if (hr >= 0) {
+                bad = v.vt != VT_I4;
+                if (!bad) id = (UINT)v.lVal;
+            }
+            tt_VariantClear(&v);
+            if (bad) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds_guid_ = guid;
+            r_->wave_id_ = id;
+            return S_OK;
+        }
+        HRESULT WINAPI Save(IPropertyBag_r_ *bag, BOOL, BOOL) override
+        {
+            if (!bag || !tt_probe_com_iface(bag)) return E_POINTER;
+            VARIANT v;
+            tt_VariantInit(&v);
+            if (r_->dsound_) {
+                v.vt = VT_BSTR;
+                v.bstrVal = tt_SysAllocString((const WCHAR *)tt_guid_format_w(tt::locked_copy(r_->dev_lock_, r_->ds_guid_)).c_str());
+                if (!v.bstrVal) return E_OUTOFMEMORY;
+            } else {
+                v.vt = VT_I4;
+                v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
+            }
+            HRESULT hr;
+            { tt::AppCall app; hr = bag->Write(r_->device_property(), &v); }
+            tt_VariantClear(&v);
+            return hr;
+        }
     };
     struct D3DVECTOR_r_ { float x, y, z; };
     struct DS3DBUFFER_r_ {
@@ -4996,14 +5044,18 @@ public:
     HANDLE wo_ = nullptr;
     std::deque<WAVEHDR_ *> hdrs_;
     LONGLONG queued_ = 0;
+    static constexpr UINT WAVE_MAPPER_ = 0xFFFFFFFF;
+    GUID ds_guid_{};   /* the device (IPersistPropertyBag), under dev_lock_; GUID_NULL and WAVE_MAPPER_: the default one */
+    UINT wave_id_ = WAVE_MAPPER_;
+    const WCHAR *device_property() const { return dsound_ ? DSW("DSGuid") : DSW("WaveOutId"); }
     AudioRenderer(const GUID &clsid, bool ds) : Renderer(clsid, DSW("Audio Input pin (rendered)")), dsound_(ds) {}
     ~AudioRenderer() { close(); if (sys_clk_) { sys_clk_->Release(); sys_clk_ = nullptr; } pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
         if (iid == IID_IAMFilterMiscFlags) { *out = nullptr; return E_NOINTERFACE; }
+        if (iid == IID_IPersistPropertyBag_R) { AddRef(); *out = &ppb_; return S_OK; }
         if (dsound_) {
-            if (iid == IID_IPersistPropertyBag_R) { AddRef(); *out = &ppb_; return S_OK; }
             if (iid == IID_IReferenceClock) { AddRef(); *out = static_cast<IReferenceClock_ *>(&clk_); return S_OK; }
             if (iid == IID_IAMDirectSound_) { AddRef(); *out = static_cast<IAMDirectSound_r_ *>(&am_ds_); return S_OK; }
             if (iid == IID_IDirectSound3DBuffer_) { AddRef(); *out = static_cast<IDirectSound3DBuffer_r_ *>(&ds3d_); return S_OK; }
@@ -5119,7 +5171,7 @@ public:
             if (dsound_) {
                 typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
                 create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
-                if (!create || create(nullptr, &ds_, nullptr) < 0) { ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
+                if (!create || create(&ds_guid_, &ds_, nullptr) < 0) { ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
                 typedef HWND (WINAPI *desk_t)(void);
                 desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
                 ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
@@ -5137,7 +5189,7 @@ public:
                 L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
                 L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
 #undef L
-                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, 0xFFFFFFFF /* WAVE_MAPPER */, open_wf, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
+                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, wave_id_, open_wf, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
                 mm_.waveOutPause(wo_);
             }
             if (res >= 0) apply_volume();

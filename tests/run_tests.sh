@@ -4281,6 +4281,7 @@ run "test_graphs_1440 ended (a thread ended in SetSyncSource, Run, Pause or Stop
 run "test_graphs_1440 wait (Stop waits once, a second at most, for a Pause that waits for its thread)" "GRAPHS wait OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe wait
 run "test_graphs_1440 seek (Stop during another thread's seek keeps the new position)" "GRAPHS seek OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe seek
 run "test_graphs_1440 run (Run and Pause during another thread's Stop come after it; Run on a thread that Stop waits for ends within two seconds, the graph stopped)" "GRAPHS run OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe run
+run "test_graphs_1440 sound (the audio renderers open the device of their property bag; the sound devices have a name each and come back out of a stream)" "GRAPHS sound OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_graphs_1440.exe sound
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
