@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "proclist.h"
+#include "rpc_server_flag.h"
 #include "fingerprint.h"
 #include <stddef.h>
 #include <algorithm>
@@ -3909,6 +3910,8 @@ static std::vector<std::string> g_vb_counter_paths;
 static WINAPI DWORD tt_PdhVbCreateCounterPathList(DWORD detail, DWORD flags)
 {
     (void)flags;
+    tt_rpc_server_start();   /* sweep206 rpc755 its_pdh_calls: this, PdhVbGetCounterPathFromList(1) and
+                              * PdhVbGetCounterPathElements in a row; which of them does it is not recorded */
     static const char *const kDefaultPaths[] = {
         "\\Processor(_Total)\\% Processor Time",
         "\\Processor(_Total)\\% Idle Time",
@@ -3946,6 +3949,7 @@ static PDH_STATUS copy_vb_elem(const std::string &src, char *dst, DWORD buf_len)
 static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *machine, char *obj,
                                                          char *inst, char *parent, char *counter, DWORD buf_len)
 {
+    tt_rpc_server_start();   /* as PdhVbCreateCounterPathList */
     if (!vb_elem_buf_valid(machine, buf_len) ||
         !vb_elem_buf_valid(obj, buf_len) ||
         !vb_elem_buf_valid(inst, buf_len) ||
@@ -3968,6 +3972,7 @@ static WINAPI PDH_STATUS tt_PdhVbGetCounterPathElements(const char *path, char *
 
 static WINAPI DWORD tt_PdhVbGetCounterPathFromList(DWORD idx, char *buf, DWORD buf_len)
 {
+    tt_rpc_server_start();   /* as PdhVbCreateCounterPathList */
     if (!buf || !buf_len || !tt_mem_writable(buf, buf_len)) return 0;
     buf[0] = '\0';
     std::string path;

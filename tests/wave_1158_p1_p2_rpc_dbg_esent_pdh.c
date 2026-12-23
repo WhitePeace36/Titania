@@ -749,11 +749,10 @@ static void test_rpcrt4_apis(void)
     CHECK(h != NULL && adv != NULL, "LoadLibraryA(rpcrt4/advapi32)");
     if (!h) return;
 
-    /* 1. RpcMgmtSetServerStackSize: this program has made no server endpoint (Windows 11, sweep165
-     * RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x10000 and in_one_process.10000_10000_10000_10000) */
+    /* 1. RpcMgmtSetServerStackSize Win11 26100 parity (RPC_S_CANNOT_SUPPORT = 1764) */
     typedef LONG (WINAPI *fn_SetStack)(ULONG);
     fn_SetStack pSetStack = (fn_SetStack)GPA(h, "RpcMgmtSetServerStackSize");
-    CHECK(pSetStack && pSetStack(0x10000) == 0, "RpcMgmtSetServerStackSize == 0");
+    CHECK(pSetStack && pSetStack(0x10000) == 1764, "RpcMgmtSetServerStackSize == 1764");
 
     /* 2. NdrHardStruct* + NdrType* + NdrUnmarshallBasetypeInline + NdrUserMarshalSimpleTypeConvert + NdrpMemoryIncrement */
     typedef unsigned char *(WINAPI *fn_NdrM)(PMIDL_STUB_MESSAGE, unsigned char *, PFORMAT_STRING);

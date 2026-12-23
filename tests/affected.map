@@ -6754,6 +6754,8 @@ src/mfreader.cpp               ^wave_1408_h4_alloc_unify\b
 src/quartz.cpp                 ^wave_1408_h4_alloc_unify\b
 tests/wave_1408_h4_alloc_unify.c ^wave_1408_h4_alloc_unify\b
 include/rpc_server_flag.h      ^com_server_state_1440\b
+src/esent.cpp                  ^(com_server_state_1440|wave_1158_p1_p2_rpc_dbg_esent_pdh)\b
+src/pdh.cpp                    ^com_server_state_1440\b
 src/rpcrt4.cpp                 ^com_server_state_1440\b
 src/rpc_rt.cpp                 ^com_server_state_1440\b
 src/rpcrt4_ext.cpp             ^com_server_state_1440\b

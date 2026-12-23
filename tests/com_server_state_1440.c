@@ -1,6 +1,6 @@
 /* com_server_state_1440: what makes a process an RPC server for RpcMgmtSetServerStackSize (one fresh process per state),
  * which objects CoAllowSetForegroundWindow takes, COWAIT_DISPATCH_WINDOW_MESSAGES.
- * Windows 11 10.0.26100: run16/p5_sweep169 rpc2.* and com.*, run16/p4_sweep166 small.CoAllowSetForegroundWindow.*;
+ * Windows 11 10.0.26100: run16/p5_sweep169 rpc2.* and com.*, run17/p16_sweep206 rpc755.*, run16/p4_sweep166 small.CoAllowSetForegroundWindow.*;
  * INFERRED marks what is not recorded there. */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -65,6 +65,16 @@ static LONG run_state(int n)
     case 12: CoInitializeEx(NULL, COINIT_MULTITHREADED); return CoRegisterClassObject(&id, &obj, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &c);
     case 13: return WSAStartup(0x202, &wd);
     case 14: { ADDRINFOW *ai = NULL; WSAStartup(0x202, &wd); return GetAddrInfoW(L"localhost", NULL, NULL, &ai); }
+    /* sweep206 rpc755.line_755.after.*: the calls of wave_1158 */
+    case 15: { char b[5][65], *p = b[0]; memset(b, ' ', sizeof b); PROC(DWORD (WINAPI *)(DWORD, DWORD), "pdh.dll", "PdhVbCreateCounterPathList")(400, 0);
+        PROC(DWORD (WINAPI *)(DWORD, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathFromList")(1, p, 64); memset(b, ' ', sizeof b);
+        PROC(LONG (WINAPI *)(const char *, char *, char *, char *, char *, char *, DWORD), "pdh.dll", "PdhVbGetCounterPathElements")("invalid", p, b[1], b[2], b[3], b[4], 64);
+        return 0; }
+    case 16: { ULONG_PTR in = 0; LONG r = PROC(LONG (WINAPI *)(ULONG_PTR *, const WCHAR *), "esent.dll", "JetCreateInstanceW")(&in, L"own5");
+        if (!r) r = PROC(LONG (WINAPI *)(ULONG_PTR *), "esent.dll", "JetInit")(&in);
+        if (!r) r = PROC(LONG (WINAPI *)(ULONG_PTR), "esent.dll", "JetTerm")(in);
+        return r; }
+    case 17: return !PROC(BOOL (WINAPI *)(HANDLE, const char *, BOOL), "dbghelp.dll", "SymInitialize")(GetCurrentProcess(), NULL, FALSE);
     }
     return -1;
 }
@@ -73,6 +83,7 @@ static const struct { const char *row; LONG call, size; } states[] = {
     { "UseProtseqIfW_no_endpoint", 1703, 0 }, { "lineInitializeExW", 0, 1764 }, { "lineInitializeExW_and_lineShutdown", 0, 1764 },
     { "phoneInitializeExW", 0, 1764 }, { "RasEnumDevicesW", 603, 1764 }, { "CoInitialize_MTA", 0, 0 }, { "CoMarshalInterface_MTA", 0, 1764 },
     { "CoMarshalInterThreadInterfaceInStream_STA", 0, 1764 }, { "CoRegisterClassObject_LOCAL_SERVER", 0, 1764 }, { "WSAStartup", 0, 0 }, { "GetAddrInfoW", 0, 1764 },
+    { "its_pdh_calls", 0, 1764 }, { "its_esent_calls", 0, 1764 }, { "its_dbghelp_calls", 0, 0 },
 };
 static int child(int n)
 {
