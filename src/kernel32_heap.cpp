@@ -3131,7 +3131,7 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
     return heap_walk_impl(heap, e, NULL);
 }
 static WINAPI void *tt_RtlAllocateHeap(HANDLE h, ULONG f, SIZE_T n) { return tt_HeapAlloc(h, f, n); }
-static WINAPI BOOLEAN tt_RtlFreeHeap(HANDLE h, ULONG f, void *p) { return (BOOLEAN)tt_HeapFree(h, f, p); }
+static WINAPI BOOL tt_RtlFreeHeap(HANDLE h, ULONG f, void *p) { return tt_HeapFree(h, f, p); }
 static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) { return tt_HeapReAlloc(h, f, p, n); }
 static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
 

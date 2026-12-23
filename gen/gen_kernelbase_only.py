@@ -9,6 +9,7 @@ Input: q1440_exports_x64.tsv and q1440_exports_x86.tsv (dll, ordinal, name, forw
 (tests/win_oracle/q1440/raw.tar.zst, run1/).
 
 usage: gen_kernelbase_only.py q1440_exports_x64.tsv q1440_exports_x86.tsv only > src/kernelbase_only.inc
+       gen_kernelbase_only.py q1440_exports_x64.tsv q1440_exports_x86.tsv forwarders > src/kernel_forwarders.inc
        gen_kernelbase_only.py q1440_exports_x64.tsv q1440_exports_x86.tsv test > tests/kernel_exports_26100.inc
 """
 import sys
@@ -20,6 +21,9 @@ BaseReleaseProcessDllPath BaseReleaseProcessExePath BemCopyReference BemCreateCo
 BemFreeReference CloseGlobalizationUserSettingsKey GetPackageInstallTime InvalidateTzSpecificCache
 IsGlobalizationUserSettingsKeyRedirected StmAlignSize StmAllocateFlat StmCoalesceChunks StmDeinitialize StmInitialize
 StmReduceSize StmReserve StmWrite'''.split()
+# kernelbase forwards these to ntdll functions that take other arguments or fail differently in Titania: they stay
+# functions until ntdll's have recorded answers
+OWN = 'EncodeRemotePointer DecodeRemotePointer GetFeatureToggleConfiguration GetFeatureTogglesChangeToken'.split()
 
 win = []   # kernel32 x64, kernelbase x64, kernel32 x86, kernelbase x86: name -> forwarder or '-'
 for path in sys.argv[1:3]:
@@ -33,6 +37,19 @@ if sys.argv[3] == 'only':
     print(f'/* {note} */')
     for name in sorted((set(b64) | set(b86) | set(EXTRA)) - set(k64) - set(k86)):
         print(f'"{name}",')
+elif sys.argv[3] == 'forwarders':
+    print(f'/* {note}.\n * Rows of eat_forwarders.inc: sorted by (dll, name), a trailing \'.\' stands for the same name. */')
+    for dll, x64, x86 in (('kernel32', k64, k86), ('kernelbase', b64, b86)):
+        for name in sorted(set(x64) | set(x86)):
+            if dll == 'kernelbase' and name in OWN:
+                continue
+            f64, f86 = x64.get(name, '-'), x86.get(name, '-')
+            for fwd, cond in [(f64, None)] if f64 == f86 else [(f64, '#ifdef __x86_64__'), (f86, '#ifndef __x86_64__')]:
+                if fwd == '-':
+                    continue
+                target, func = fwd.rsplit('.', 1)
+                row = f'{{ "{dll}", "{name}", "{target}.{"" if func == name else func}" }},'
+                print(f'{cond}\n{row}\n#endif' if cond else row)
 elif sys.argv[3] == 'test':
     print(f'/* {note}.\n * R(who, name, forwarder): who 1 = kernel32 x64, 2 = kernelbase x64, 4 = kernel32 x86, 8 = kernelbase x86 */')
     rows = {}

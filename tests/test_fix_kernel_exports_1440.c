@@ -80,6 +80,74 @@ static void test_names(HMODULE k32, HMODULE kb)
 #endif
 }
 
+/* forwarders are the recorded ones, spelled as Windows does, and give the target's function; everything else is no forwarder */
+static void test_forwarders(HMODULE m, const char *dll, int bit)
+{
+    int fwds = 0;
+    for (size_t i = 0; i < NROWS; i++) {
+        const char *n = rows[i].name, *want = rows[i].fwd, *f, *dot;
+        char lib[80];
+        if (!(rows[i].who & bit)) continue;
+        BYTE *at = dir_entry(m, n, &f);
+        /* functions of their own in Titania, whose ntdll twins answer differently (scans/bugs.tsv KEXP-1) */
+        BOOL own = bit == KB && (!strcmp(n, "EncodeRemotePointer") || !strcmp(n, "DecodeRemotePointer") ||
+                                 !strcmp(n, "GetFeatureToggleConfiguration") || !strcmp(n, "GetFeatureTogglesChangeToken"));
+        if (!own) CHECK(want ? f && !strcmp(f, want) : !f, "%s!%s forwards to %s, Windows: %s", dll, n, f ? f : "-", want ? want : "-");
+        if (!f || !(dot = strchr(f, '.'))) continue;
+        fwds++;
+        snprintf(lib, sizeof lib, "%.*s.dll", (int)(dot - f), f);
+        FARPROC p = GetProcAddress(m, n), t = GetProcAddress(LoadLibraryA(lib), dot + 1);
+        CHECK(p && p == t && (BYTE *)p != at, "%s!%s is %p, %s is %p", dll, n, (void *)p, f, (void *)t);
+    }
+    printf("%s: %d forwarders\n", dll, fwds);
+}
+
+/* the changed names still work, through import, GetProcAddress and a call */
+static void test_calls(HMODULE k32, HMODULE kb)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK((FARPROC)TryAcquireSRWLockExclusive == GetProcAddress(nt, "RtlTryAcquireSRWLockExclusive"), "import of TryAcquireSRWLockExclusive");
+    CHECK((FARPROC)SetLastError == GetProcAddress(k32, "SetLastError"), "import of SetLastError");
+    CHECK((FARPROC)GetCurrentThreadStackLimits == GetProcAddress(kb, "GetCurrentThreadStackLimits"), "import of GetCurrentThreadStackLimits");
+    void (WINAPI *set)(DWORD) = (void *)GetProcAddress(k32, "SetLastError"), (WINAPI *setb)(DWORD) = (void *)GetProcAddress(kb, "SetLastError");
+    set(1234);
+    CHECK(GetLastError() == 1234, "kernel32!SetLastError");
+    setb(4321);
+    CHECK(GetLastError() == 4321, "kernelbase!SetLastError");
+    SRWLOCK l = SRWLOCK_INIT;
+    void (WINAPI *acq)(SRWLOCK *) = (void *)GetProcAddress(kb, "AcquireSRWLockExclusive"), (WINAPI *rel)(SRWLOCK *) = (void *)GetProcAddress(kb, "ReleaseSRWLockExclusive");
+    acq(&l);
+    CHECK(!TryAcquireSRWLockExclusive(&l), "kernelbase!AcquireSRWLockExclusive");
+    rel(&l);
+    CHECK(TryAcquireSRWLockExclusive(&l), "kernelbase!ReleaseSRWLockExclusive");
+    void *(WINAPI *al)(HANDLE, DWORD, SIZE_T) = (void *)GetProcAddress(kb, "HeapAlloc");
+    BOOL (WINAPI *fr)(HANDLE, DWORD, void *) = (void *)GetProcAddress(kb, "HeapFree");
+    void *p = al(GetProcessHeap(), HEAP_ZERO_MEMORY, 100);
+    CHECK(p && HeapSize(GetProcessHeap(), 0, p) == 100 && fr(GetProcessHeap(), 0, p) == TRUE, "kernelbase!HeapAlloc, HeapFree");
+    BOOL (WINAPI *qpc)(LARGE_INTEGER *) = (void *)GetProcAddress(kb, "QueryPerformanceCounter"), (WINAPI *qpf)(LARGE_INTEGER *) = (void *)GetProcAddress(kb, "QueryPerformanceFrequency");
+    LARGE_INTEGER a = { { 0 } }, b = { { 0 } }, c = { { 0 } }, q = { { 0 } };
+    CHECK(QueryPerformanceCounter(&a) && qpc(&b) == TRUE && QueryPerformanceCounter(&c) && a.QuadPart <= b.QuadPart && b.QuadPart <= c.QuadPart, "kernelbase!QueryPerformanceCounter");
+    CHECK(qpf(&q) == TRUE && QueryPerformanceFrequency(&a) && a.QuadPart == q.QuadPart, "kernelbase!QueryPerformanceFrequency");
+    BOOL (WINAPI *qui)(ULONGLONG *) = (void *)GetProcAddress(kb, "QueryUnbiasedInterruptTime");
+    ULONGLONG u = 0, v = 0;
+    CHECK(QueryUnbiasedInterruptTime(&u) && qui(&v) == TRUE && v >= u, "kernelbase!QueryUnbiasedInterruptTime");
+    BYTE s[4] = { 1, 2, 3, 4 }, d[4] = { 0 };
+    void (WINAPI *mv)(void *, const void *, SIZE_T) = (void *)GetProcAddress(k32, "RtlMoveMemory");
+    mv(d, s, 4);
+    CHECK(!memcmp(d, s, 4), "kernel32!RtlMoveMemory");
+    CONTEXT ctx = { 0 }, ctn = { 0 };
+    ctx.ContextFlags = ctn.ContextFlags = CONTEXT_FULL;
+    void (WINAPI *cap)(CONTEXT *) = (void *)GetProcAddress(k32, "RtlCaptureContext"), (WINAPI *capn)(CONTEXT *) = (void *)GetProcAddress(nt, "RtlCaptureContext");
+    cap(&ctx);
+    capn(&ctn);
+#ifdef _WIN64
+    CHECK(ctx.Rsp == ctn.Rsp && ctx.Rbp == ctn.Rbp && ctx.Rip < ctn.Rip && ctn.Rip - ctx.Rip < 64 && ctx.Rip - (ULONG_PTR)GetModuleHandleA(NULL) < 0x100000,
+          "kernel32!RtlCaptureContext rip %#llx rsp %#llx, ntdll's %#llx %#llx", (unsigned long long)ctx.Rip, (unsigned long long)ctx.Rsp, (unsigned long long)ctn.Rip, (unsigned long long)ctn.Rsp);
+#else   /* (goes by ebp: eip and esp are those of this function's caller, if it keeps a frame) */
+    CHECK(ctx.Esp == ctn.Esp && ctx.Ebp == ctn.Ebp && ctx.Eip == ctn.Eip && ctx.Ebp, "kernel32!RtlCaptureContext eip %#lx esp %#lx, ntdll's %#lx %#lx", ctx.Eip, ctx.Esp, ctn.Eip, ctn.Esp);
+#endif
+}
+
 /* imports by name from kernel32 */
 __declspec(dllimport) LONG WINAPI GetPackageId(HANDLE, UINT32 *, BYTE *);
 __declspec(dllimport) BOOL WINAPI CheckTokenCapability(HANDLE, PSID, PBOOL);
@@ -97,6 +165,9 @@ int main(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll");
     test_names(k32, kb);
     test_imports(k32);
+    test_forwarders(k32, "kernel32", K32);
+    test_forwarders(kb, "kernelbase", KB);
+    test_calls(k32, kb);
     if (!g_fail) printf("TEST_FIX_KERNEL_EXPORTS_1440 OK\n");
     return g_fail != 0;
 }
