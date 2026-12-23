@@ -369,6 +369,46 @@ static void part_names(void)
     finish(start("child-names \"%s\\own.ttf\"", dir));
 }
 
+/* ------------------------------------------------------------------ DrawText between Chinese and Japanese characters */
+#define KANJI L"\u6F22"
+static void part_drawtext(void)
+{
+    DWORD *px; HDC dc = dib_dc(400, 100, &px); HFONT f = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+    HGDIOBJ old = SelectObject(dc, f);
+    TEXTMETRICW tm; SIZE one, s; RECT r;
+    CHECK(GetTextMetricsW(dc, &tm) && GetTextExtentPoint32W(dc, KANJI, 1, &one) && one.cx > 4);
+    const int lh = tm.tmHeight, w = one.cx;
+#define CALC(text, width, flags, lines, right_) do { SetRect(&r, 0, 0, (width), 0); EQ(DrawTextW(dc, text, -1, &r, DT_CALCRECT | DT_WORDBREAK | (flags)), (lines) * lh); EQ(r.right, right_); } while (0)
+    /* documented (DT_NOFULLWIDTHCHARBREAK): without the flag a line can end between any two of them */
+    CALC(KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI, 4 * w + w / 2, 0, 3, 4 * w);
+    CALC(KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI KANJI, 4 * w + w / 2, DT_NOFULLWIDTHCHARBREAK, 1, 10 * w);
+    CALC(KANJI KANJI KANJI, 1, 0, 3, w);   /* too narrow for one: each on its line */
+    /* behind a space and between words */
+    GetTextExtentPoint32W(dc, L"ab " KANJI KANJI, 5, &s);
+    CALC(L"ab " KANJI KANJI KANJI KANJI, s.cx + w / 2, 0, 2, s.cx);
+    CALC(L"ab " KANJI KANJI KANJI KANJI, s.cx + w / 2, DT_NOFULLWIDTHCHARBREAK, 2, 4 * w);
+    GetTextExtentPoint32W(dc, L"hello", 5, &s);
+    CALC(L"hello" KANJI L"world", s.cx + 1, 0, 3, s.cx > w ? (GetTextExtentPoint32W(dc, L"world", 5, &one), max(s.cx, one.cx)) : w);
+    CALC(L"hello world", s.cx + 1, 0, 2, max(s.cx, one.cx));   /* words as before */
+    /* the underlined character stays with its mark */
+    CALC(KANJI KANJI L"&" KANJI KANJI, 2 * w + w / 2, 0, 2, 2 * w);
+    /* inferred: no line begins with a closing mark */
+    CALC(KANJI KANJI KANJI L"\u3002", 3 * w + w / 2, 0, 2, (GetTextExtentPoint32W(dc, KANJI L"\u3002", 2, &s), max(2 * w, s.cx)));
+    /* drawn: two lines, and the length of what an edit control shows of them */
+    DRAWTEXTPARAMS p = { sizeof p };
+    memset(px, 0, 400 * 100 * 4); SetTextColor(dc, RGB(255, 255, 255)); SetBkMode(dc, TRANSPARENT);
+    SetRect(&r, 0, 0, 2 * w + w / 2, 100);
+    EQ(DrawTextW(dc, KANJI KANJI KANJI, 3, &r, DT_WORDBREAK), 2 * lh);
+    int lit[3] = { 0 };
+    for (int y = 0; y < 100; y++) for (int x = 0; x < 400; x++) if (px[y * 400 + x]) lit[y < lh ? (x < 2 * w + 2 ? 0 : 2) : 1]++;
+    CHECK(lit[0] && lit[1] && !lit[2]);
+    SetRect(&r, 0, 0, 2 * w + w / 2, lh);
+    EQ(DrawTextExW(dc, (WCHAR[]){ 0x6F22, 0x6F22, 0x6F22, 0 }, 3, &r, DT_WORDBREAK | DT_EDITCONTROL, &p), 2 * lh);
+    EQ(p.uiLengthDrawn, 2);
+    HGDIOBJ b = GetCurrentObject(dc, OBJ_BITMAP);
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc); DeleteObject(b);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -385,6 +425,7 @@ int main(int argc, char **argv)
     PART("charset", part_lock("charset"));
     PART("cache", part_cache());
     PART("names", part_names());
+    PART("drawtext", part_drawtext());
     if (fails) { printf("TEST_FONT_LISTS_1440: %ld failures\n", fails); return 1; }
     printf("TEST_FONT_LISTS_1440 OK\n");
     return 0;

@@ -17,6 +17,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/cache_file.h"
+#include "util/cjk_break.h"
 #include "util/east_asian_fonts.h"
 #include "util/fnv1a.h"
 #include <fcntl.h>
@@ -4564,6 +4565,7 @@ static WINAPI BOOL tt_TitaniaFontReadTest(void (WINAPI *fn)(void))
 #define DT_END_ELLIPSIS 0x8000
 #define DT_MODIFYSTRING 0x10000
 #define DT_WORD_ELLIPSIS 0x40000
+#define DT_NOFULLWIDTHCHARBREAK 0x80000
 #define DT_HIDEPREFIX 0x100000
 #define DT_PREFIXONLY 0x200000
 namespace {
@@ -4655,7 +4657,8 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
             }
             cur += text[i];
         }
-        if (fmt & DT_WORDBREAK) {   /* wrap at spaces (only split inside a word when DT_EDITCONTROL is set) */
+        if (fmt & DT_WORDBREAK) {   /* wrap at spaces and at Chinese, Japanese and Korean characters (only split inside a word when DT_EDITCONTROL is set) */
+            const bool cjk = !(fmt & DT_NOFULLWIDTHCHARBREAK);
             std::vector<std::u16string> wrapped;
             std::vector<size_t> wrapped_end;
             std::vector<size_t> src;
@@ -4683,13 +4686,22 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                     size_t lim = src[(size_t)fit];   /* rest[0, lim) fits; rest[lim] does not */
                     size_t sp = lim + 1;
                     while (sp > 0 && !is_break(rest[sp - 1])) sp--;
-                    if (!sp) {
+                    size_t mid = 0;   /* the last place behind that where the line can end without a space */
+                    for (size_t k = (size_t)fit; cjk && !mid && k && src[k - 1] + 1 > sp; k--)
+                        if (tt_cjk_break(vis[k - 1], vis[k])) mid = src[k - 1] + 1;
+                    if (mid) {
+                        wrapped.emplace_back(rest.substr(0, mid));
+                        wrapped_end.push_back(base + mid);
+                        base += mid;
+                        rest.remove_prefix(mid);
+                    } else if (!sp) {
                         if (!(fmt & 0x2000 /* DT_EDITCONTROL */)) {
                             /* Without DT_EDITCONTROL, keep the overlong word intact until the next break char */
                             size_t nxt = lim;
-                            while (nxt < rest.size() && !is_break(rest[nxt])) nxt++;
+                            auto ends = [&](size_t i) { return cjk && i && ((fmt & DT_NOPREFIX) || rest[i - 1] != u'&') && tt_cjk_break(rest[i - 1], rest[i]); };
+                            while (nxt < rest.size() && !is_break(rest[nxt]) && !ends(nxt)) nxt++;
                             wrapped.emplace_back(rest.substr(0, nxt));
-                            size_t adv = nxt < rest.size() ? nxt + 1 : nxt;
+                            size_t adv = nxt < rest.size() && is_break(rest[nxt]) ? nxt + 1 : nxt;
                             wrapped_end.push_back(adv < rest.size() ? base + adv : line_end[li]);
                             base += adv;
                             rest.remove_prefix(adv);
