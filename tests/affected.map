@@ -9860,3 +9860,8 @@ src/ntdll.cpp                  ^test_folders_1440\b
 tests/test_folders_1440.c      ^test_folders_1440\b
 tests/folders.sh               ^test_folders_1440\b
 tests/one_dirent.c             ^test_folders_1440\b
+src/util/host_move.h           ^test_folders_1440\b
+src/kernel32_p3_ext.cpp        ^test_folders_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_folders_1440\b
+tests/dir_reads.c              ^test_folders_1440\b
+tests/folder_faults.c          ^test_folders_1440\b

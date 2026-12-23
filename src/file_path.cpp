@@ -12,6 +12,7 @@
 #include "util/xattr_copy.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <set>
 #include <unordered_map>
 #include <new>
 #include "util/dos_device.h"
@@ -399,6 +400,53 @@ void tt_streams_unlink(const char *base_unix)
     }
 }
 
+bool tt_mark_streams(const char *path)
+{
+    if (!setxattr(path, TT_STREAMS_XATTR, "1", 1, 0)) return true;
+    struct stat st;   /* a read-only file takes no attribute: writable for this one call (bug: no mark, and DeleteFile left the stream) */
+    if (errno != EACCES || stat(path, &st) || (st.st_mode & S_IWUSR) || chmod(path, (st.st_mode | S_IWUSR) & 07777)) return false;
+    const bool r = !setxattr(path, TT_STREAMS_XATTR, "1", 1, 0);
+    chmod(path, st.st_mode & 07777);
+    return r;
+}
+static const char *in_prefix(const char *u);
+/* May u have streams? (bug: DeleteFile read the whole folder each time.) Files that got theirs before TT_STREAMS_XATTR existed have no mark: the first
+ * question of the process in a folder reads it and marks them (no mark on the folder: its watchers would be told). copying: outside of the prefix
+ * the mark of the file alone counts, so that a source folder nobody can mark is not read for every file.
+ * shortcut: unmarked files with streams that a Linux program puts into a folder read before (cp without -a), or a new folder with the inode number of
+ * a removed one: their streams stay after a delete, as those of a file whose mark found no room on the disk. */
+static bool has_streams(const char *u, bool copying)
+{
+    if (tt_has_streams(u)) return true;
+    const bool no_marks = errno == ENOTSUP;
+    struct stat st;
+    if (!in_prefix(u) && (copying || no_marks)) return false;   /* (there a stream has a mark of its own: tt_ads_sidecar_ours) */
+    if (no_marks || (!lstat(u, &st) && S_ISLNK(st.st_mode))) return true;   /* nothing here, and no link, can be marked: look each time */
+    const char *sl = strrchr(u, '/'), *leaf = sl ? sl + 1 : u;
+    const std::string dir = sl ? std::string(u, (size_t)(leaf - u)) : "./";
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static auto &read_before = *new std::set<std::pair<dev_t, ino_t>>;
+    if (stat(dir.c_str(), &st)) return false;
+    { tt::ScopedLock l(lock); if (read_before.count({ st.st_dev, st.st_ino })) return false; }
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
+    while (struct dirent *e = readdir(d)) {
+        const char *c = strrchr(e->d_name, ':');
+        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
+    }
+    bool all = true;
+    if (!with.empty()) {
+        std::sort(with.begin(), with.end());
+        rewinddir(d);
+        while (struct dirent *e = readdir(d))
+            if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
+    }
+    closedir(d);
+    if (all) { tt::ScopedLock l(lock); read_before.insert({ st.st_dev, st.st_ino }); }
+    return std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
+}
+
 /* ------------------------------------------------------------------ path-based APIs */
 
 static inline const char *w2u_sbo(const WCHAR *p, char (&ubuf)[512], char **heap_out)
@@ -514,8 +562,9 @@ static BOOL u8_DeleteFile(LPCSTR p)
         tt_set_last_error(err);
         return FALSE;
     }
+    const bool streams = u && !is_ads && has_streams(u, false);
     BOOL r = delete_path(p, u, false);
-    if (r && !is_ads) tt_streams_unlink(u);
+    if (r && streams) tt_streams_unlink(u);
     free(u);
     return r;
 }

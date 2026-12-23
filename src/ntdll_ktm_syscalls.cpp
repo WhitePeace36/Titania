@@ -632,6 +632,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             if (sf.own_delete) continue;
             e = ENOENT;
         } else for (;;) {
+            if (tt_has_streams(to)) tt_mark_streams(sf.stage_unix.c_str());   /* they stay under the name */
             e = sf.noreplace ? ENOENT : tt_exchange(AT_FDCWD, sf.stage_unix, AT_FDCWD, to, old) ? errno : 0;
             if (!e) {
                 how = SWAPPED;

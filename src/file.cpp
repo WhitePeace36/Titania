@@ -1129,7 +1129,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
         if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
             tt_set_mark(fd, "user.titania.ads");
-            if (base_up) setxattr(base_up, TT_STREAMS_XATTR, "1", 1, 0);
+            if (base_up) tt_mark_streams(base_up);
         }
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);

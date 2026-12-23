@@ -59,6 +59,23 @@ static void empty(const char *dir)
     CHECK(!*list(dir, "*"), "left:%s", list(dir, "*"));
 }
 
+/* A stream mark survives a commit: DeleteFile finds the streams that stay under the name (it no longer reads the folder for them) */
+static void commit_over_streams(void)
+{
+    HMODULE k = LoadLibraryA("ktmw32.dll");
+    HANDLE (WINAPI *create)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR) = (void *)GetProcAddress(k, "CreateTransaction");
+    BOOL (WINAPI *commit)(HANDLE) = (void *)GetProcAddress(k, "CommitTransaction");
+    BOOL (WINAPI *move)(LPCSTR, LPCSTR, void *, void *, DWORD, HANDLE) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "MoveFileTransactedA");
+    put(at("x1"), "old"); put(at("x1:s"), "stream"); put(at("x2"), "new"); put(at("x3"), "");
+    CHECK(DeleteFileA(at("x3")), "%lu", GLE);   /* the folder is read here, if ever */
+    HANDLE tx = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK(move(at("x2"), at("x1"), NULL, NULL, MOVEFILE_REPLACE_EXISTING, tx) && commit(tx), "%lu", GLE);
+    CloseHandle(tx);
+    HOLDS(at("x1"), "new");
+    CHECK(DeleteFileA(at("x1")), "%lu", GLE);
+    put(at("x1"), "other"); HOLDS(at("x1:s"), "(none)");
+    DeleteFileA(at("x1"));
+}
 /* ---- RH-3, PERF-16: order and masks; FN-1: one handle in two threads */
 static HANDLE fn_h; static volatile LONG fn_seen[3000], fn_go;
 static DWORD WINAPI next_files(void *p)
@@ -112,6 +129,34 @@ static void handle_attrs(void)
     DeleteFileA(dot); empty(D);
 }
 
+/* ---- R3: folder reads of 51 deletes. folders.sh counts and made d0 to d49 and old, old:s and the read-only other, other:s without the mark of the file */
+static void deletes(void)
+{
+    char n[16];
+    CHECK(DeleteFileA(at("old")), "%lu", GLE);
+    HOLDS(at("old:s"), "(none)"); HOLDS(at("other:s"), "kept");
+    for (int i = 0; i < 50; i++) { snprintf(n, sizeof n, "d%d", i); CHECK(DeleteFileA(at(n)), "%lu", GLE); }
+}
+/* after the first delete of the process in this folder, which is when the folder is read: a file, its new stream, and what is left for the next file of the name */
+static void stream_goes(const char *leaf, DWORD attrs)
+{
+    char s[32]; snprintf(s, sizeof s, "%s:s", leaf);
+    put(at("first"), ""); CHECK(DeleteFileA(at("first")), "%lu", GLE);
+    if (attrs) { put(at(leaf), "file"); SetFileAttributesA(at(leaf), attrs); }
+    put(at(s), "stream"); HOLDS(at(s), "stream");
+    if (attrs) CHECK((GetFileAttributesA(at(leaf)) & 1) == (attrs & 1), "%lx", (unsigned long)GetFileAttributesA(at(leaf)));
+    if (attrs & 1) SetFileAttributesA(at(leaf), FILE_ATTRIBUTE_NORMAL);
+    CHECK(DeleteFileA(at(leaf)), "%lu", GLE);
+    put(at(leaf), "next"); HOLDS(at(s), "(none)");
+    DeleteFileA(at(leaf));
+}
+static void marks(void)
+{
+    stream_goes("ro", FILE_ATTRIBUTE_READONLY);   /* FOL-6: the mark needs write permission */
+    stream_goes("link", 0);                       /* folders.sh: a symbolic link, which can have no mark */
+    commit_over_streams();
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -120,6 +165,9 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "find")) find();
     else if (!strcmp(argv[1], "threads")) threads();
     else if (!strcmp(argv[1], "attrs")) handle_attrs();
+    else if (!strcmp(argv[1], "deletes")) deletes();
+    else if (!strcmp(argv[1], "marks")) marks();
+    else if (!strcmp(argv[1], "nomarks")) stream_goes("x", FILE_ATTRIBUTE_NORMAL);   /* FOL-7: a file system without attributes (folder_faults.c) */
     else return 2;
     if (g_fail) { printf("%s: %d failed\n", argv[1], g_fail); return 1; }
     printf("part %s ok\n", argv[1]);

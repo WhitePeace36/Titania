@@ -257,6 +257,7 @@ static bool tx_copy_file_unix(const char *src, const char *dst, int *err_out = n
     bool ok = !copy_err;
     ssize_t xl = ok ? fgetxattr(in_fd, "user.DOSATTRIB", buf, 32) : -1;
     if (xl > 0) fsetxattr(out_fd, "user.DOSATTRIB", buf, (size_t)xl, 0);
+    if (ok && tt_has_streams(src)) tt_mark_streams(dst);   /* they stay under the name: DeleteFile looks for them */
     while (ok && data) {
         ssize_t nr;
         do { nr = read(in_fd, buf, sizeof(buf)); } while (nr < 0 && errno == EINTR);
