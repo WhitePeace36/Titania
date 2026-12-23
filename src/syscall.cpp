@@ -462,28 +462,10 @@ void tt_win32u_init(void)
     pthread_mutex_unlock(&w32_init_lock);
 }
 
-static void table_init(void)
+namespace tt_loader { extern tt_export_table *export_tables; }   /* loader.cpp */
+/* the number of a system call by its Nt or Zw name, or -1: by_name is sorted */
+static int nt_index(const char *name)
 {
-    if (table_ready) return;
-    for (unsigned i = 0; i < NSYS; i++) {
-        tt_nt_syscall_fn[i] = tt_builtin_lookup("ntdll", sc_list[i].name);
-        int a = sc_list[i].nargs;
-        if (tt_nt_syscall_fn[i] && a < 0) { tt_log("syscall_table.inc: %s has no argument count\n", sc_list[i].name); a = 17; }
-        tt_nt_syscall_nargs[i] = (uint8_t)(a < 0 ? 0 : a);
-        by_name[i] = (uint16_t)i;
-    }
-    qsort(by_name, NSYS, sizeof by_name[0], [](const void *a, const void *b) {
-        return strcmp(sc_list[*(const uint16_t *)a].name, sc_list[*(const uint16_t *)b].name); });
-    table_ready = true;
-}
-
-/* The number of an Nt or Zw export (its stub in ntdll: every number with a name has one, as on Windows, so tools
- * that sort the Zw exports by address get the numbers right), else -1. Async-signal-safe (the export directory is
- * built in a fault handler). */
-int tt_syscall_stub_index(int set, const char *name)
-{
-    if (!table_ready || !name || (strncmp(name, "Nt", 2) && strncmp(name, "Zw", 2))) return -1;
-    if (set == TT_STUBS_WIN32U) return w32_index(name);   /* win32u has no Zw names */
     unsigned lo = 0, hi = NSYS;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;
@@ -493,6 +475,38 @@ int tt_syscall_stub_index(int set, const char *name)
         if (c < 0) lo = mid + 1; else hi = mid;
     }
     return -1;
+}
+static void table_init(void)
+{
+    if (table_ready) return;
+    for (unsigned i = 0; i < NSYS; i++) by_name[i] = (uint16_t)i;
+    qsort(by_name, NSYS, sizeof by_name[0], [](const void *a, const void *b) {
+        return strcmp(sc_list[*(const uint16_t *)a].name, sc_list[*(const uint16_t *)b].name); });
+    /* one walk through ntdll's own tables, which tt_builtin_lookup searches first, instead of one for each number */
+    bool seen[NSYS] = {};
+    for (tt_export_table *t = tt_loader::export_tables; t; t = t->next) {
+        if (strcmp(t->dll, "ntdll")) continue;
+        for (size_t k = 0; k < t->count; k++) {
+            int i = strncmp(t->exports[k].name, "Nt", 2) ? -1 : nt_index(t->exports[k].name);
+            if (i >= 0 && !seen[i]) { seen[i] = true; tt_nt_syscall_fn[i] = t->exports[k].fn; }
+        }
+    }
+    for (unsigned i = 0; i < NSYS; i++) {
+        if (!tt_nt_syscall_fn[i]) tt_nt_syscall_fn[i] = tt_builtin_lookup("ntdll", sc_list[i].name);
+        int a = sc_list[i].nargs;
+        if (tt_nt_syscall_fn[i] && a < 0) { tt_log("syscall_table.inc: %s has no argument count\n", sc_list[i].name); a = 17; }
+        tt_nt_syscall_nargs[i] = (uint8_t)(a < 0 ? 0 : a);
+    }
+    table_ready = true;
+}
+
+/* The number of an Nt or Zw export (its stub in ntdll: every number with a name has one, as on Windows, so tools
+ * that sort the Zw exports by address get the numbers right), else -1. Async-signal-safe (the export directory is
+ * built in a fault handler). */
+int tt_syscall_stub_index(int set, const char *name)
+{
+    if (!table_ready || !name || (strncmp(name, "Nt", 2) && strncmp(name, "Zw", 2))) return -1;
+    return set == TT_STUBS_WIN32U ? w32_index(name) : nt_index(name);   /* win32u has no Zw names */
 }
 
 #ifdef __x86_64__
