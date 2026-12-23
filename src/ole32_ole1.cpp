@@ -346,14 +346,15 @@ static bool os_get(OLESTREAM_ *os, void *p, DWORD n)
 }
 static bool os_u32(OLESTREAM_ *os, DWORD *v) { return os_get(os, v, 4); }
 /* a LengthPrefixedAnsiString (the length counts the NUL); always NUL-terminated in buf */
-static bool os_str(OLESTREAM_ *os, char *buf, DWORD cap)
+static HRESULT os_str(OLESTREAM_ *os, char *buf, DWORD cap)
 {
     DWORD n = 0;
     buf[0] = 0;
-    if (!os_u32(os, &n) || n >= cap) return false;
-    if (n && !os_get(os, buf, n)) return false;
+    if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
+    if (n >= cap) return E_OUTOFMEMORY;
+    if (n && !os_get(os, buf, n)) return CONVERT10_E_OLESTREAM_GET_;
     buf[n] = 0;
-    return true;
+    return S_OK;
 }
 /* size bytes of the OLESTREAM into the medium: a caller's stream, or a new moveable HGLOBAL */
 static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
@@ -389,7 +390,7 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
 }
 /* The presentation object after the embedded object: header (version, FormatID 0 = none), class name, then a
  * standard (METAFILEPICT/BITMAP/DIB: width, height, size, data) or generic (clipboard format, size, data) body.
- * A generic body whose format is a registered name is CONVERT10_E_OLESTREAM_FMT (the storage is converted). */
+ * Format 0 is followed by the name of a registered one. OLE 1.0 heights grow upwards: handed out negated. */
 static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorage *stg, WORD *cf, LONG *width, LONG *height,
                                                          DWORD *size, STGMEDIUM_ *med)
 {
@@ -405,8 +406,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
     DWORD ver = 0, format_id = 0;
     if (!os_u32(os, &ver) || !os_u32(os, &format_id)) return CONVERT10_E_OLESTREAM_GET_;
     if (!format_id) return S_OK;   /* no presentation: the medium stays as given */
-    char cls[64];
-    if (!os_str(os, cls, sizeof cls)) return CONVERT10_E_OLESTREAM_GET_;
+    char cls[256];
+    if ((hr = os_str(os, cls, sizeof cls)) < 0) return hr;
     DWORD w = 0, h = 0, n = 0, fmt = 0;
     if (!strcmp(cls, "METAFILEPICT")) fmt = 3;
     else if (!strcmp(cls, "BITMAP")) fmt = 2;
@@ -415,14 +416,17 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         if (!os_u32(os, &w) || !os_u32(os, &h)) return CONVERT10_E_OLESTREAM_GET_;
     } else {
         if (!os_u32(os, &fmt)) return CONVERT10_E_OLESTREAM_GET_;
-        /* 0: a registered format given by name. Its layout is not known for certain here, and a wrong guess
-         * would hand out garbage as presentation data: refused. */
+        if (!fmt) {
+            char name[256];
+            if ((hr = os_str(os, name, sizeof name)) < 0) return hr;
+            fmt = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(name);
+        }
         if (!fmt || fmt > 0xFFFF) return CONVERT10_E_OLESTREAM_FMT_;
     }
     if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
-    if (n > PRES_MAX) return CONVERT10_E_OLESTREAM_FMT_;
+    if (n > PRES_MAX) return E_OUTOFMEMORY;
     if ((hr = os_to_medium(os, n, med)) < 0) return hr;
-    *cf = (WORD)fmt; *width = (LONG)w; *height = (LONG)h; *size = n;
+    *cf = (WORD)fmt; *width = (LONG)w; *height = (LONG)(0u - h); *size = n;
     return S_OK;
 }
 

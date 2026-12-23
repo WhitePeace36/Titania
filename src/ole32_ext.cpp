@@ -6471,12 +6471,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx2(OLESTREAM_ *lpolestrea
     DWORD opt, void *pvCallbackContext, void *pQueryConvertOLELinkCallback)
 {
     (void)opt; (void)pvCallbackContext; (void)pQueryConvertOLELinkCallback;
-    if (pcfFormat && tt_mem_writable(pcfFormat, sizeof *pcfFormat)) *pcfFormat = 0;
-    if (plWidth && tt_mem_writable(plWidth, sizeof *plWidth)) *plWidth = 0;
-    if (plHeight && tt_mem_writable(plHeight, sizeof *plHeight)) *plHeight = 0;
-    if (pdwSize && tt_mem_writable(pdwSize, sizeof *pdwSize)) *pdwSize = 0;
-    if (pmedium && tt_mem_writable(pmedium, sizeof *pmedium)) memset(pmedium, 0, sizeof *pmedium);
-    return tt_OleConvertOLESTREAMToIStorage(lpolestream, pstg, nullptr);
+    return api<HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, WORD *, LONG *, LONG *, DWORD *, STGMEDIUM_ *)>("ole32", "OleConvertOLESTREAMToIStorageEx")(
+        lpolestream, pstg, pcfFormat, plWidth, plHeight, pdwSize, pmedium);
 }
 static WINAPI HRESULT tt_MonikerLoadTypeLib(const WCHAR *szFile, void **ppTypeLib)
 {

@@ -39,6 +39,7 @@ static HRESULT (WINAPI *pOleCreateLinkEx)(IMoniker *, REFIID, DWORD, DWORD, ULON
 static HRESULT (WINAPI *pOleCreateLinkFromDataEx)(IDataObject *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleCreateLinkToFileEx)(const WCHAR *, REFIID, DWORD, DWORD, ULONG, DWORD *, FORMATETC *, IAdviseSink *, DWORD *, IOleClientSite *, IStorage *, void **);
 static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *);
+static HRESULT (WINAPI *pOleConvertOLESTREAMToIStorageEx2)(OLESTREAM *, IStorage *, CLIPFORMAT *, LONG *, LONG *, DWORD *, STGMEDIUM *, DWORD, void *, void *);
 static HRESULT (WINAPI *pOpenOrCreateStream)(IStorage *, const WCHAR *, IStream **);
 static HRESULT (WINAPI *pGetDocumentBitStg)(IStorage *);
 static HRESULT (WINAPI *pSetDocumentBitStg)(IStorage *, BOOL);
@@ -596,7 +597,7 @@ static void test_olestream_ex(void)
     ESP_BEGIN();
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: metafile presentation");
     ESP_CHECK("OleConvertOLESTREAMToIStorageEx");
-    CHECK(cf == CF_METAFILEPICT && w == 100 && h == 200 && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
+    CHECK(cf == CF_METAFILEPICT && w == 100 && h == -200 /* Windows 11, ole_wave1_573:595 */ && size == 16, "OleConvertOLESTREAMToIStorageEx: format, extent and size");
     CHECK(med.tymed == TYMED_HGLOBAL && med.hGlobal && med.pUnkForRelease == NULL, "OleConvertOLESTREAMToIStorageEx: TYMED_NULL becomes an HGLOBAL");
     if (med.tymed == TYMED_HGLOBAL && med.hGlobal) {
         BYTE *p = GlobalLock(med.hGlobal);
@@ -619,11 +620,19 @@ static void test_olestream_ex(void)
     med.tymed = TYMED_ISTREAM;
     med.pstm = stm;
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: DIB into a stream");
-    CHECK(cf == CF_DIB && w == 7 && h == 9 && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 /* Windows 11, ole_wave1_573:618 */ && size == 16 && med.tymed == TYMED_ISTREAM && med.pstm == stm, "OleConvertOLESTREAMToIStorageEx: stream medium kept");
     STATSTG st;
     memset(&st, 0, sizeof st);
     IStream_Stat(stm, &st, STATFLAG_NONAME);
     CHECK(st.cbSize.QuadPart == 16, "OleConvertOLESTREAMToIStorageEx: 16 bytes written to the stream");
+
+    /* the Ex2 form hands the presentation out too */
+    os.pos = 0;
+    memset(&med, 0, sizeof med);
+    cf = 99; w = h = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx2((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med, 0, NULL, NULL), S_OK, "OleConvertOLESTREAMToIStorageEx2: DIB");
+    CHECK(cf == CF_DIB && w == 7 && h == -9 && size == 16 && med.tymed == TYMED_HGLOBAL && med.hGlobal, "OleConvertOLESTREAMToIStorageEx2: the presentation");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
     /* a generic presentation: clipboard format number instead of an extent */
     os.pos = 0;
@@ -639,7 +648,7 @@ static void test_olestream_ex(void)
     CHECK(cf == 0x1234 && w == 0 && h == 0 && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: generic format and size");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
-    /* a generic presentation whose format is a registered name (format number 0): refused, not guessed */
+    /* a generic presentation whose format is a registered name (format number 0; Windows 11, ole_wave1_573:650/651) */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
@@ -651,8 +660,9 @@ static void test_olestream_ex(void)
     os.size = at + 3;
     memset(&med, 0, sizeof med);
     cf = 99; size = 99;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
-    CHECK(cf == 0 && size == 0 && med.tymed == TYMED_NULL, "OleConvertOLESTREAMToIStorageEx: no format, size or medium from a refused presentation");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), S_OK, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
+    CHECK(cf == RegisterClipboardFormatA("Wave573Format") && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: the registered format");
+    if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
     /* no presentation: outputs zeroed, medium untouched */
     os.pos = 0;
@@ -679,13 +689,13 @@ static void test_olestream_ex(void)
     /* hostile lengths: a huge data size, a class name longer than any class */
     os.pos = 0;
     os.size = ole1_presentation(b, pres, "DIB", 1, 1, 0x7FFFFFFF);
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: absurd data size");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd data size");   /* Windows 11, ole_wave1_573:678 */
     os.pos = 0;
     at = put32(b, pres, 0x501);
     at = put32(b, at, 5);
     at = put32(b, at, 0xFFFFFFFF);
     os.size = sizeof b;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_GET, "OleConvertOLESTREAMToIStorageEx: absurd class name length");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_OUTOFMEMORY, "OleConvertOLESTREAMToIStorageEx: absurd class name length");   /* Windows 11, ole_wave1_573:684 */
 
     /* arguments */
     os.pos = 0;
@@ -1257,6 +1267,7 @@ int main(void)
     GET(ole32, MonikerRelativePathTo);
     GET(ole32, OleCreateEx); GET(ole32, OleCreateLinkEx); GET(ole32, OleCreateLinkFromDataEx); GET(ole32, OleCreateLinkToFileEx);
     GET(ole32, OleConvertOLESTREAMToIStorageEx);
+    GET(ole32, OleConvertOLESTREAMToIStorageEx2);
     GET(ole32, OpenOrCreateStream); GET(ole32, GetDocumentBitStg); GET(ole32, SetDocumentBitStg); GET(ole32, ReadOleStg); GET(ole32, WriteOleStg);
     GET(ole32, StgGetIFillLockBytesOnFile); GET(ole32, StgGetIFillLockBytesOnILockBytes); GET(ole32, StgOpenAsyncDocfileOnIFillLockBytes);
     GET(oleaut32, LPSAFEARRAY_Size); GET(oleaut32, LPSAFEARRAY_Marshal); GET(oleaut32, LPSAFEARRAY_Unmarshal);
