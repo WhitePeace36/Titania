@@ -811,8 +811,8 @@ public:
     void forget() { *this = StoredBind(); }
     bool is_for(const std::string &host_list) const { return !wire.empty() && hosts == host_list; }
     const std::vector<uint8_t> *bytes_for(const LdapSession *s) const;  /* null: the connection of s is not the one it is for */
-    /* INFERRED (question 304; recorded for one server: q1440.ldap_a.stop.*): what was sent inside TLS goes in clear text to that server, not to
-     * another one of a list, however often the connection is lost. Empty: to any of them */
+    /* INFERRED (question 304; recorded while the others do not listen: q1440.ldap_d.list.*.StartTLS_bind_stop): what was sent inside TLS
+     * goes in clear text to that server, not to another one of a list. Empty: to any of them */
     const std::string &clear_only_at() const { return tls_server; }
 };
 
@@ -873,13 +873,14 @@ struct LdapSession {
      * A StartTLS that found no server changes nothing: the next bind goes out in clear text, as on Windows 11 (RECORDED:
      * q1440.ldap_b.nobody_listens.*; decision of the project owner, 2026-12-23). */
     enum class StartTls : uint8_t { None, Asked, On } start_tls = StartTls::None;
-    bool dead = false;         /* lost while start_tls was Asked or On: there is no new connection, LDAP_SERVER_DOWN */
+    bool dead = false;         /* lost while start_tls was Asked or On, or repaired: there is no new connection, LDAP_SERVER_DOWN */
     bool tls_ended = false;    /* ldap_stop_tls_s has ended the TLS of the last connection */
     bool lost = false;         /* a connection has ended since the last call, which did not hear of it */
     bool bound = false;        /* a bind with a name succeeded */
     bool lost_bind = false;    /* a bound connection was lost: the next one begins with the same bind */
     StoredBind stored_bind;    /* that bind, a simple one; none for this host: every request is refused until the program binds */
     bool had_connection = false;
+    bool repaired = false;     /* this connection has replaced a lost one by itself, for a call that is no bind: its loss ends the session */
     int sock = -1;
     uint64_t sock_gen = 0;
     SSL_CTX *ssl_ctx = nullptr;
@@ -941,7 +942,7 @@ static void session_close_transport_locked(LdapSession *s)
         s->in.clear();
         s->in_pos = 0;
         s->out.clear();
-        if (s->start_tls >= LdapSession::StartTls::Asked) { s->dead = true; s->stored_bind.forget(); }
+        if (s->start_tls >= LdapSession::StartTls::Asked || s->repaired) { s->dead = true; s->stored_bind.forget(); }
         if (s->bound) s->lost_bind = true;
         s->bound = false;
         pthread_cond_broadcast(&s->cond);
@@ -1448,7 +1449,8 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         s->ssl_ctx = conn_ctx;
         s->ssl = conn_ssl;
         if (conn_ssl) s->use_ssl = s->need_tls = true;
-        s->connected = s->had_connection = true;
+        s->connected = true;
+        s->repaired = std::exchange(s->had_connection, true) && !is_bind && !use_udp;
         s->tls_ended = s->lost = false;
         set_ldap_err(&s->pub, LDAP_SUCCESS);
         return LDAP_SUCCESS;
@@ -1941,7 +1943,7 @@ static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
             s->lost_bind = false;
             s->bound = md->result_code == LDAP_SUCCESS && (!known || to->second.named);
             if (known) {
-                if (s->bound) s->stored_bind = to->second.bind;
+                if (s->bound) s->stored_bind = s->repaired ? StoredBind() : to->second.bind;   /* (nobody would send it again) */
                 to->second.bind.forget();   /* (its answer may wait long for ldap_result) */
             }
         }
@@ -2153,13 +2155,13 @@ static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
     {
         const StoredBind bind = w.bind = s->stored_bind;   /* (a copy of its own: when the connection ends during the send, w.bind is wiped) */
         const std::vector<uint8_t> *wire = bind.bytes_for(s);
-        /* (null: LDAP_OPT_HOST_NAME was set while the new connection was made) */
+        /* (null: LDAP_OPT_HOST_NAME was set while the first connection was made) */
         rc = !wire ? LDAP_SERVER_DOWN : session_send_all_locked(s, wire->data(), wire->size(), deadline);
     }
     if (rc == LDAP_SUCCESS) rc = session_wait_reply_locked(s, 0, w.gen, deadline, [&] { return w.done; });
     s->waiting.erase(0);
     if (rc == LDAP_SUCCESS && !s->bound) { rc = LDAP_SERVER_DOWN; s->stored_bind.forget(); }
-    if (rc != LDAP_SUCCESS) { s->lost_bind = true; session_close_transport_locked(s); }
+    if (rc != LDAP_SUCCESS) { s->lost_bind = true; s->repaired = false; session_close_transport_locked(s); }   /* (closed here, not lost) */
     session_release_locked(s);
     return rc;
 }
@@ -2177,12 +2179,13 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
     for (bool looked = false;;) {
         /* RECORDED: the first call behind a lost connection fails and sends nothing if it is a bind, and the session goes on without a
          * bind (q1440.ldap.lost.bound.bind.*, q1440.ldap_b.lost_then.*.bind.*); if it is a StartTLS behind ldap_stop_tls_s, the
-         * session is over (q1440.ldap_a.stop.*.StartTLS.*) */
-        if (std::exchange(s->lost, false) && s->auto_reconnect && !s->dead && !s->unbound && (is_bind || (op == Op::StartTls && s->tls_ended))) {
-            s->dead = !is_bind;
+         * session is over (q1440.ldap_a.stop.*.StartTLS.*), and behind a second loss whatever it is (q1440.ldap_d.list.*.bind,
+         * q1440.ldap_d.set_name.bound_lost_compared_lost_again.*) */
+        if (std::exchange(s->lost, false) && s->auto_reconnect && !s->unbound && (s->repaired || (!s->dead && (is_bind || (op == Op::StartTls && s->tls_ended))))) {
+            s->dead |= !is_bind;
             s->lost_bind = false;
             s->stored_bind.forget();
-            rc = is_bind ? LDAP_UNAVAILABLE : LDAP_OTHER;
+            rc = is_bind || s->repaired ? LDAP_UNAVAILABLE : LDAP_OTHER;
             set_ldap_err(&s->pub, rc);
             return rc;
         }
@@ -3964,13 +3967,12 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
         s->pub.ld_version = tmp;
         return LDAP_SUCCESS;
     case LDAP_OPT_HOST_NAME_:
-        /* RECORDED: a session that is connected keeps its name (q1440.ldap_b.name.*) */
-        if (!s->exclusive) session_catch_up_locked(s.get());   /* (nor are the bytes of a handshake for us) */
-        if (s->connected) { set_ldap_err(&s->pub, LDAP_UNWILLING_TO_PERFORM); return LDAP_UNWILLING_TO_PERFORM; }
+        /* RECORDED: a session that ever had a connection keeps its name, and the last error stays; else that is 82 (q1440.ldap_b.name.*,
+         * q1440.ldap_d.set_name.*) */
+        if (s->had_connection) return LDAP_UNWILLING_TO_PERFORM;
         s->host = std::move(str);
-        s->tls_ended = s->lost = false;
-        s->stored_bind.forget();   /* (the password was not meant for that server) */
         session_update_host_pub_locked(s.get());
+        set_ldap_err(nullptr, LDAP_LOCAL_ERROR);
         return LDAP_SUCCESS;
     case LDAP_OPT_ERROR_NUMBER_:        if (!read_u32(tmp)) return LDAP_PARAM_ERROR; set_ldap_err(&s->pub, tmp); return LDAP_SUCCESS;
     case LDAP_OPT_PING_KEEP_ALIVE_:     if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->ping_keep_alive = tmp; return LDAP_SUCCESS;
