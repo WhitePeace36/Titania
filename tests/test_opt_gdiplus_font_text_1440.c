@@ -651,6 +651,22 @@ static DWORD WINAPI long_draw_thread(void *p)   /* many large glyphs on one spot
     CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
     return 0;
 }
+static DWORD WINAPI long_blit_thread(void *p)   /* a copy of 128 MB, of a section to itself */
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 8192, -4096, 1, 32, BI_RGB } };
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8192u * 4096 * 4, NULL);
+    HDC dc[2]; HBITMAP bmp[2]; HGDIOBJ old[2]; void *px;
+    (void)p;
+    for (int i = 0; i < 2; i++) {
+        dc[i] = CreateCompatibleDC(NULL);
+        CHECK((bmp[i] = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &px, sec, 0)) != NULL);
+        old[i] = SelectObject(dc[i], bmp[i]);
+    }
+    while (!long_stop) { CHECK(BitBlt(dc[0], 0, 0, 8192, 4096, dc[1], 0, 0, SRCCOPY)); InterlockedIncrement(&long_draws); }
+    for (int i = 0; i < 2; i++) { SelectObject(dc[i], old[i]); CHECK(DeleteObject(bmp[i])); CHECK(DeleteDC(dc[i])); }
+    CHECK(CloseHandle(sec));
+    return 0;
+}
 static long switches(void)   /* of this thread: voluntary and not */
 {
     char b[4096];
@@ -663,10 +679,11 @@ static long switches(void)   /* of this thread: voluntary and not */
     CHECK(v && i);
     return v && i ? atol(v + 26) + atol(i + 29) : 0;
 }
-static void test_waiting_for_readers(void)
+static void test_waiting_for_readers(LPTHREAD_START_ROUTINE reader)
 {
+    long_stop = long_draws = 0;
     Dib d = dib_new(32, TRUE);
-    HANDLE th = CreateThread(NULL, 0, long_draw_thread, NULL, 0, NULL);
+    HANDLE th = CreateThread(NULL, 0, reader, NULL, 0, NULL);
     CHECK(th != NULL);
     while (long_draws < 2) Sleep(1);
     ULONGLONG tsc = 0, cpu = 0;
@@ -681,9 +698,118 @@ static void test_waiting_for_readers(void)
     long_stop = 1;
     CHECK(WaitForSingleObject(th, 60000) == WAIT_OBJECT_0);
     CloseHandle(th);
-    printf("%ld calls waited for %ld long draws with %.2f%% of a CPU, %ld context switches\n", ops, (long)long_draws, 100.0 * (double)cpu / (double)tsc, sw);
+    printf("%ld calls waited for %ld long %s with %.2f%% of a CPU, %ld context switches\n", ops, (long)long_draws, reader == long_blit_thread ? "blits" : "draws", 100.0 * (double)cpu / (double)tsc, sw);
     CHECK(cpu < tsc / 20 && sw < 8 * ops);
     dib_free(&d);
+}
+
+/* Two threads paint with 2 us between their calls, another makes a call per ms (bug: the lock was taken again before the
+ * woken thread ran, over and over: hundreds of fills went first). Counted in fills, not in time: a busy machine slows both.
+ * What one wake-up costs on this machine at this moment, in fills, is measured beside it, with an event a painter sets. */
+static volatile LONG paint_stop, fills, wake_me;
+static HANDLE wake_ev;
+static DWORD WINAPI painter_thread(void *p)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 400, -300, 1, 32, BI_RGB } };
+    LARGE_INTEGER f, a, b;
+    (void)p;
+    QueryPerformanceFrequency(&f);
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &(void *){ NULL }, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, bmp);
+    HBRUSH br = CreateSolidBrush(RGB(9, 8, 7));
+    while (!paint_stop) {
+        CHECK(FillRect(dc, &(RECT){ 0, 0, 400, 300 }, br));
+        InterlockedIncrement(&fills);
+        if (wake_me && InterlockedExchange(&wake_me, 0)) SetEvent(wake_ev);
+        QueryPerformanceCounter(&a);
+        do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < f.QuadPart / 500000);
+    }
+    SelectObject(dc, old); CHECK(DeleteObject(bmp)); CHECK(DeleteObject(br)); CHECK(DeleteDC(dc));
+    return 0;
+}
+static int cmp_long(const void *a, const void *b) { return *(const LONG *)a < *(const LONG *)b ? -1 : *(const LONG *)a > *(const LONG *)b; }
+static void test_overtaking(int op)   /* 0 BitBlt and 1 text: the shared lock, 2 SetPixel: the exclusive one */
+{
+    enum { CALLS = 200 };
+    static const char *const what[] = { "BitBlt", "ExtTextOut", "SetPixel" };
+    LONG over[CALLS], wake[CALLS];
+    Dib d = dib_new(32, TRUE), e = dib_new(32, TRUE);
+    HFONT f = new_font(-18, L"Arial"), old = SelectObject(d.dc, f);
+    double ms[2];
+    LARGE_INTEGER fr, a, b;
+    HANDLE th[2];
+    QueryPerformanceFrequency(&fr);
+    CHECK((wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL);
+    for (int painted = 0; painted < 2; painted++) {
+        if (painted) {
+            paint_stop = fills = 0;
+            for (int i = 0; i < 2; i++) CHECK((th[i] = CreateThread(NULL, 0, painter_thread, NULL, 0, NULL)) != NULL);
+            while (fills < 10) Sleep(1);
+        }
+        LONGLONG in_calls = 0;
+        for (int i = 0; i < CALLS; i++) {
+            Sleep(1);
+            LONG n = fills;
+            if (painted) { wake_me = 1; CHECK(WaitForSingleObject(wake_ev, 60000) == WAIT_OBJECT_0); wake[i] = fills - n; Sleep(1); n = fills; }
+            QueryPerformanceCounter(&a);
+            if (op == 0) CHECK(BitBlt(d.dc, 0, 0, W, H, e.dc, 0, 0, SRCCOPY));
+            if (op == 1) CHECK(ExtTextOutW(d.dc, 4, 4, 0, NULL, texts[0], 19, NULL));
+            if (op == 2) CHECK(SetPixel(d.dc, 1, 1, RGB(1, 2, 3)) == RGB(1, 2, 3));
+            QueryPerformanceCounter(&b);
+            over[i] = fills - n;
+            in_calls += b.QuadPart - a.QuadPart;
+        }
+        ms[painted] = 1e3 * (double)in_calls / (double)fr.QuadPart / CALLS;
+    }
+    paint_stop = 1;
+    CHECK(WaitForMultipleObjects(2, th, TRUE, 60000) == WAIT_OBJECT_0);
+    CloseHandle(th[0]); CloseHandle(th[1]); CloseHandle(wake_ev);
+    qsort(over, CALLS, sizeof *over, cmp_long); qsort(wake, CALLS, sizeof *wake, cmp_long);
+    printf("%s next to two painters: %.3f ms a call (%.3f alone), fills that went first: p50 %ld p90 %ld max %ld, for a wake-up p50 %ld p90 %ld max %ld\n",
+           what[op], ms[1], ms[0], over[CALLS / 2], over[CALLS * 9 / 10], over[CALLS - 1], wake[CALLS / 2], wake[CALLS * 9 / 10], wake[CALLS - 1]);
+    CHECK(over[CALLS * 9 / 10] < 2 * wake[CALLS * 9 / 10] + 10);
+    SelectObject(d.dc, old); CHECK(DeleteObject(f));
+    dib_free(&d); dib_free(&e);
+}
+
+/* Threads that the painter overtook are let in first: one that is suspended or terminated on the way must not keep the
+ * painter waiting for it */
+static DWORD WINAPI overtaken_thread(void *p)
+{
+    Dib d = dib_new(32, TRUE), e = dib_new(32, TRUE);
+    for (;;) {
+        if ((INT_PTR)p & 1) SetPixel(d.dc, 1, 1, RGB(1, 2, 3));
+        else BitBlt(d.dc, 0, 0, W, H, e.dc, 0, 0, SRCCOPY);
+    }
+    return 0;
+}
+static void painter_goes_on(void)
+{
+    LONG n = fills;
+    ULONGLONG t0 = GetTickCount64();
+    while (fills - n < 3 && GetTickCount64() - t0 < 20000) Sleep(0);
+    CHECK(fills - n >= 3);
+}
+static void test_overtaken_stopped(void)
+{
+    HANDLE th[4], pt;
+    paint_stop = fills = 0;
+    CHECK((pt = CreateThread(NULL, 0, painter_thread, NULL, 0, NULL)) != NULL);
+    for (int i = 0; i < 4; i++) CHECK((th[i] = CreateThread(NULL, 0, overtaken_thread, (void *)(INT_PTR)i, 0, NULL)) != NULL);
+    painter_goes_on();
+    for (int i = 0; i < 200 && !fails; i++) {
+        CHECK(SuspendThread(th[i % 4]) == 0);
+        painter_goes_on();
+        CHECK(ResumeThread(th[i % 4]) == 1);
+    }
+    for (int i = 0; i < 4; i++) {
+        CHECK(TerminateThread(th[i], 7));
+        painter_goes_on();
+        CHECK(WaitForSingleObject(th[i], 60000) == WAIT_OBJECT_0); CloseHandle(th[i]);
+    }
+    paint_stop = 1;
+    CHECK(WaitForSingleObject(pt, 60000) == WAIT_OBJECT_0); CloseHandle(pt);
 }
 
 /* ------------------------------------------------------------------ text next to font deletion and resources */
@@ -904,7 +1030,10 @@ int main(int argc, char **argv)
     test_bad_pointers();
     test_unmapped_text();
     test_waiting_cpu();
-    test_waiting_for_readers();
+    test_waiting_for_readers(long_draw_thread);
+    test_waiting_for_readers(long_blit_thread);
+    for (int op = 0; op < 3; op++) test_overtaking(op);
+    test_overtaken_stopped();
     shared_font = new_font(-18, L"Arial");
     HANDLE churn = CreateThread(NULL, 0, churn_thread, NULL, 0, NULL);
     run_threads(text_thread);

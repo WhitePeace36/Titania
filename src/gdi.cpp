@@ -17,6 +17,7 @@
 
 alignas(64) static uint32_t g_gdi_mu = 0;   /* 0=unlocked, 1=locked uncontended, 2=locked contended */
 alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers, 2: and readers sleep on it */
+static uint32_t g_gdi_late = 0;   /* threads that slept for the lock and found it taken again: new gdi_lock() calls let them go first */
 struct alignas(64) gdi_reader_stripe {
     uint32_t in_use;   /* readers inside, and stripe_waited */
     int32_t  live_delta;
@@ -43,6 +44,36 @@ static inline __attribute__((always_inline)) void gdi_stripe_leave(int s)
     if (__builtin_expect(__atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE) == (stripe_waited | 1u), 0))
         tt_futex_wake(&g_gdi_stripes[s].in_use, 1);
 }
+/* A sleeper needs tens of microseconds to come back; a thread that draws in a loop has the lock again by then, every time.
+ * The caller is in a no-suspend region of its own (depth 2 here): SuspendThread does not wait for this thread, which goes
+ * on and stops after its GDI call, so a stopped or terminated thread never stays counted. */
+static void gdi_late_enter(void)
+{
+    tt_nosuspend_enter();
+    tt_ns_blocked++;
+    __atomic_fetch_add(&g_gdi_late, 1u, __ATOMIC_SEQ_CST);
+}
+static void gdi_late_leave(void)
+{
+    if (__atomic_fetch_sub(&g_gdi_late, 1u, __ATOMIC_SEQ_CST) == 1u) tt_futex_wake(&g_gdi_late, INT_MAX);
+    tt_ns_blocked--;
+    tt_nosuspend_leave();
+}
+/* Holds nothing yet, and the late ones wait only for the current holder: no cycle. One wake-up is enough: with late ones
+ * coming all the time this thread goes on to the lock and becomes a late one itself. */
+static __attribute__((noinline)) void gdi_let_late_first(void)
+{
+    uint32_t v;
+    for (int i = 0; i < 200; i++) {
+        if (__atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE) == 0u) return;
+        __builtin_ia32_pause();
+    }
+    tt_ns_blocked++;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    while ((v = __atomic_load_n(&g_gdi_late, __ATOMIC_ACQUIRE)) != 0u && tt_futex_wait(&g_gdi_late, v, nullptr) != 0) {}
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_ns_blocked--;
+}
 static __attribute__((noinline)) void gdi_lock_slow(void)
 {
     for (int i = 0; i < 200; i++) {
@@ -52,13 +83,16 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
             __atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return;
     }
-    while (__atomic_exchange_n(&g_gdi_mu, 2u, __ATOMIC_ACQUIRE) != 0u) {
+    int sleeps = 0;
+    for (; __atomic_exchange_n(&g_gdi_mu, 2u, __ATOMIC_ACQUIRE) != 0u; sleeps++) {
+        if (sleeps == 1) gdi_late_enter();
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_futex_wait(&g_gdi_mu, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
     }
+    if (sleeps > 1) gdi_late_leave();
 }
 static inline __attribute__((always_inline)) void gdi_release(void)
 {
@@ -72,6 +106,7 @@ void gdi_lock(void)
 {
     if (gdi_lock_depth > 0) { gdi_lock_depth++; return; }
     tt_nosuspend_enter();
+    if (__builtin_expect(__atomic_load_n(&g_gdi_late, __ATOMIC_RELAXED) != 0u, 0)) gdi_let_late_first();
     uint32_t z = 0;
     if (__builtin_expect(!__atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
         gdi_lock_slow();
@@ -134,17 +169,22 @@ int tt_gdi::gdi_shared_try_enter(void)
         g_gdi_my_stripe = s;
     }
     uint32_t spins = 0;
+    bool slept = false, late = false;
     for (;;) {
         while (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) != 0u, 0)) {
-            if (++spins < 256u) __builtin_ia32_pause();
-            else gdi_wait_writer();
+            if (++spins < 256u) { __builtin_ia32_pause(); continue; }
+            if (slept && !late) { tt_nosuspend_enter(); gdi_late_enter(); late = true; spins = 0; continue; }
+            gdi_wait_writer();
+            slept = true;
         }
-        tt_nosuspend_enter();
+        if (__builtin_expect(!late, 1)) tt_nosuspend_enter();
         __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
-        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1))
+        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1)) {
+            if (__builtin_expect(late, 0)) gdi_late_leave();
             return s;
+        }
         gdi_stripe_leave(s);
-        tt_nosuspend_leave();
+        if (!late) tt_nosuspend_leave();
     }
 }
 void tt_gdi::gdi_shared_leave(int stripe)

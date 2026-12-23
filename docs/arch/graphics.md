@@ -325,6 +325,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
 - Measuring and drawing text with a realized font and cached glyphs (memory DCs with a 32 bpp bitmap) runs in parallel
   on the reader side of the GDI lock (`text_shared` in `gdi_text.cpp`); everything else fills the caches under the writer side.
+  A thread that slept for the lock and lost it again counts as late (`g_gdi_late`); new writers let the late ones go first.
 - GDI+'s installed font list is made once from fontconfig's names, without opening the font files, and never changes.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
