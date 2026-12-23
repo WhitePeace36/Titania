@@ -1737,6 +1737,18 @@ static int open_lock(const std::string &name)
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
     return fd;
 }
+/* now, by the state files' clock (failure_watch): the time a file of theirs gets, which then has its old one again (a start
+ * alone changes nothing in the prefix). Empty: the file keeps the time (i386 after January 2038 cannot read it) */
+static std::string state_clock(int fd)
+{
+    struct stat old, st;
+    const bool known = !fstat(fd, &old);
+    (void)futimens(fd, nullptr);
+    if (!known || fstat(fd, &st)) return "";
+    const timespec ts[2] = { { 0, UTIME_OMIT }, old.st_mtim };
+    (void)futimens(fd, ts);
+    return std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+}
 /* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
  * session, the prefix's default environment, stdio on /dev/null, fd3 at 3, fd4 (if >= 0: a shared host's svchost.lock)
  * at 4. 0 or the posix_spawn error; *unix_exe: the program's Linux path (malloc'd) */
@@ -1791,6 +1803,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
     if (boot) ev.push_back("TITANIA_BOOT_SERVICES=1");
+    if (svc && !strcmp(svc, "services")) ev.push_back("TITANIA_SESSION_START=" + state_clock(fd3));
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
     for (auto &x : ev) envp.push_back(x.data());
@@ -1983,7 +1996,6 @@ static DWORD start_host(int g, int fd, bool *failed)
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
     flock(all, LOCK_SH | LOCK_NB);
-    if (g < 0) (void)futimens(fd, nullptr);   /* services.lock's time: this session's start, by the state files' clock (failure_watch) */
     pid_t child; char *exe = nullptr;
     /* the boot's first program asks the netsvcs host for the auto-start services (taskschd_engine.cpp). Decided here, before
      * the program's code: the host comes up later, maybe after a short program's end, when nothing writes to the prefix */
@@ -2228,7 +2240,7 @@ struct failure_watch {
     struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0; uint64_t last = 0, due = 0; sc_action act = {}; };
     struct job { std::string name, command; DWORD type; };
     std::map<std::string, service> all;
-    struct timespec since;   /* when this session's services.exe was started (start_host) */
+    struct timespec since;   /* when this session's services.exe was started (state_clock) */
     bool blind = false;      /* a running service without a pidfd (no descriptor left): scan once a second */
     static inline std::atomic<int> busy{ 0 };   /* actions that run now */
     explicit failure_watch(const struct timespec &t) : since(t) {}
@@ -2364,6 +2376,11 @@ struct failure_watch {
         return r;
     }
 };
+static bool svchost_runs(void)
+{
+    for (int g = 0; g < shared_hosts().n; g++) if (host_listed(g)) return true;
+    return false;
+}
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
  * SCM itself is a library in every process). It holds services.lock (fd 3) and svchost.lock shared (fd 4), runs the
  * services' failure actions and ends with the session, as the hosts do (tt_svchost_main): 3 s after the last
@@ -2378,8 +2395,11 @@ int tt_services_main(void)
         return 1;
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
+    struct timespec since = a.st_mtim;
+    if (const char *s = getenv("TITANIA_SESSION_START")) { long long sec; long ns; if (sscanf(s, "%lld.%ld", &sec, &ns) == 2) since = { (time_t)sec, ns }; }
+    unsetenv("TITANIA_SESSION_START"); tt_env_set("TITANIA_SESSION_START", nullptr);
     dir_watch w;
-    failure_watch services(a.st_mtim);
+    failure_watch services(since);
     bool here = true;
     do {
         uint64_t next = now_ms() + 1000;
@@ -2391,6 +2411,9 @@ int tt_services_main(void)
                 next = now + 1000;
                 here = tt_services_session_alive();
                 idle = here || services.busy ? 0 : idle + 1;
+                /* its svchost.exe children first, then a second look. Bug: each counted its own three seconds, so services.exe
+                 * could end before a child that was held up or still started the boot's services */
+                if (idle > 1 && svchost_runs()) idle = 1;
                 changed = services.blind;
                 continue;
             }

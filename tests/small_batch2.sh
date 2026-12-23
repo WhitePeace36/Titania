@@ -41,6 +41,22 @@ for l in "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its
 flock -n "$P/services/services.lock" true && fail "svchost.exe ends with services.exe or after it"
 hosts_end
 
+# one svchost.exe is held up: its parent stays
+"$T" $E short || fail "short program: exit code $?"
+set -- "$P"/services/svchost-*.pid; H=${1%.pid}.lock
+read -r K x <"$1"
+# (in its loop: while it starts it can hold the registry's lock, and every other host waits for it)
+for i in $(seq 100); do cat "/proc/$K/task"/*/wchan 2>/dev/null | grep -q nanosleep && break; sleep 0.1; done
+kill -STOP "$K" || fail "no svchost.exe to stop"
+for l in "$P"/services/svchost-*.lock; do [ "$l" = "$H" ] || flock -w 20 "$l" true || fail "$l: its host does not end"; done
+sleep 3.5
+flock -n "$H" true && fail "the stopped svchost.exe has ended"
+flock -n "$P/services/services.lock" true && fail "services.exe ends before a svchost.exe that still runs"
+kill -CONT "$K"
+flock -w 20 "$H" true || fail "$H: its host does not end"
+flock -n "$P/services/services.lock" true && fail "services.exe ends with a svchost.exe that was held up"
+hosts_end
+
 TITANIA_NO_AUTOSTART_SERVICES=1 "$T" $E install || fail "CreateService: exit code $?"
 hosts_end
 [ -e "$D" ] && fail "auto-start with TITANIA_NO_AUTOSTART_SERVICES"
