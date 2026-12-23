@@ -2653,12 +2653,13 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
 
 static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
+static bool g_locale_overridden;   /* SetLocaleInfo was used: every date and number is formatted without the lock until then */
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
 
 extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lctype, WCHAR *buf, int cap)
 {
+    if (!__atomic_load_n(&g_locale_overridden, __ATOMIC_ACQUIRE)) return -1;
     tt::ScopedLock lk(g_locale_ov_lock);
-    if (g_locale_overrides.empty()) return -1;
     auto it = g_locale_overrides.find(((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu));
     if (it == g_locale_overrides.end() && lcid == user_lcid)
         it = g_locale_overrides.find(((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu));
@@ -2730,6 +2731,7 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
     tt::ScopedLock lk(g_locale_ov_lock);
     uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu);
     g_locale_overrides[key] = std::move(wdata);
+    __atomic_store_n(&g_locale_overridden, true, __ATOMIC_RELEASE);
     return TRUE;
 }
 
