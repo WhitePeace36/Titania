@@ -1272,7 +1272,7 @@ class WinHttpRequestObj final : public IWinHttpRequest_ {
     bool enable_redirects_ = true;
     bool escape_disable_ = false;
     bool escape_disable_query_ = false;
-    LONG secure_protocols_ = 0x0A80; /* TLS 1.0/1.1/1.2 */
+    LONG secure_protocols_ = 0;
     bool protocols_set_ = false;     /* by the program: only then WinHTTP's own default (TLS 1.2, 1.3) gives way */
     bool enable_tracing_ = false;
     bool revert_impersonation_ = false;
@@ -2163,8 +2163,7 @@ public:
             value->vt = VT_BOOL; value->boolVal = escape_disable_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
         case WH_REQOPT_UrlEscapeDisableQuery:
             value->vt = VT_BOOL; value->boolVal = escape_disable_query_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_SecureProtocols:
-            value->vt = VT_I4; value->lVal = secure_protocols_; return S_OK;
+        case WH_REQOPT_SecureProtocols: return E_INVALIDARG;   /* write-only: also after a put (q1440.whr.protocols.*) */
         case WH_REQOPT_EnableTracing:
             value->vt = VT_BOOL; value->boolVal = enable_tracing_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
         case WH_REQOPT_RevertImpersonationOverSsl:
@@ -2209,6 +2208,8 @@ public:
             if ((lv & ~0x3300) != 0) return E_INVALIDARG;
             break;
         case WH_REQOPT_SecureProtocols:
+            if (variant_to_long(value, &lv) < 0 || (lv & ~0x2AA8) /* SSL 2 to TLS 1.3, the client bits */) return E_INVALIDARG;
+            break;
         case WH_REQOPT_MaxAutomaticRedirects:
         case WH_REQOPT_MaxResponseHeaderSize:
         case WH_REQOPT_MaxResponseDrainSize:
