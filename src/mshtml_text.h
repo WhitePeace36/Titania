@@ -3,8 +3,10 @@
  * bytes -> tt_mshtml_decode_html -> tt_mshtml_html_to_text -> tt_mshtml_layout_text -> tt_mshtml_draw_text
  */
 #pragma once
+#include "com.h"
 #include "user.h"
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,7 +28,11 @@ struct HtmlLayout {
 std::u16string tt_mshtml_decode_html(const std::string &bytes, const std::string &content_type = {});
 std::string tt_mshtml_encode_html(const std::u16string &html);   /* for a Save; the function above reads it back */
 HtmlText tt_mshtml_html_to_text(const std::u16string &html);   /* src/mshtml_dom.cpp */
+struct DomTree;
+HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree);
 HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width);
 void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLayout &l, int scroll);
+/* IViewObject::Draw of a page; bounds is the caller's RECTL */
+HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll);
 
 } // namespace tt_mshtml

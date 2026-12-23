@@ -10281,14 +10281,10 @@ void tt_mshtml_dom_ingest_html(const std::shared_ptr<DomTree> &tree, const std::
 }
 
 /* the page as text for the painter: what a reader needs of an agreement, without CSS, images or scripts */
-HtmlText tt_mshtml_html_to_text(const std::u16string &html)
+HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
 {
     HtmlText out;
-    auto tree = tt_mshtml_create_dom_tree(nullptr, false);
-    tree->max_nodes_ = 50000;   /* any page a program shows lands here; a node takes about 2 KB */
-    tree->max_attrs_ = 0;       /* none is read here */
-    tt_mshtml_dom_ingest_html(tree, html, false);
-
+    if (!tree) return out;
     enum Kind { INLINE, SKIP, BLOCK, PARA /* a blank line around it */, LIST, ITEM, CELL };
     static constexpr struct { const char16_t *tag; Kind kind; } kTags[] = {
         { u"SCRIPT", SKIP }, { u"STYLE", SKIP }, { u"TITLE", SKIP }, { u"TEMPLATE", SKIP },
@@ -10368,8 +10364,18 @@ HtmlText tt_mshtml_html_to_text(const std::u16string &html)
         }
     }
     pthread_mutex_unlock(&tree->mu_);
-    tt_mshtml_dom_detach_host(tree);   /* the nodes hold the tree: this ends the cycle */
     while (!out.text.empty() && out.text.back() == u'\n') { out.text.pop_back(); out.style.pop_back(); }
+    return out;
+}
+
+HtmlText tt_mshtml_html_to_text(const std::u16string &html)
+{
+    auto tree = tt_mshtml_create_dom_tree(nullptr, false);
+    tree->max_nodes_ = 50000;   /* any page a program shows lands here; a node takes about 2 KB */
+    tree->max_attrs_ = 0;       /* none is read here */
+    tt_mshtml_dom_ingest_html(tree, html, false);
+    HtmlText out = tt_mshtml_dom_to_text(tree);
+    tt_mshtml_dom_detach_host(tree);   /* the nodes hold the tree: this ends the cycle */
     return out;
 }
 

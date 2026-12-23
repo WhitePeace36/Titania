@@ -1289,6 +1289,12 @@ struct IHTMLPopup_m : IDispatch {
 
 /* ================================================================== HTML parsing helpers */
 
+/* a string of document.write; one over the limit is cut there */
+static bool read_written(BSTR b, std::u16string &out)
+{
+    return read_wstr((const WCHAR *)b, out, MAX_DOC_CHARS) || tt_read_guest_wstr_n((const WCHAR *)b, MAX_DOC_CHARS, out, MAX_DOC_CHARS);
+}
+
 static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
 {
     if (!sa) return S_OK;
@@ -1318,7 +1324,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             if (extract_variant_bstr(v, &b)) {
                 if (b) {
                     std::u16string part;
-                    if (read_wstr((const WCHAR *)b, part, MAX_DOC_CHARS)) accum += part;
+                    if (read_written(b, part)) accum += part;
                 }
             } else if (extract_variant_i4(v, &iv)) {
                 char buf[32];
@@ -1330,7 +1336,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             memcpy(&b, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(BSTR));
             if (b) {
                 std::u16string part;
-                if (read_wstr((const WCHAR *)b, part, MAX_DOC_CHARS)) accum += part;
+                if (read_written(b, part)) accum += part;
             }
         }
     }

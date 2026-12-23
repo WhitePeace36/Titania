@@ -231,6 +231,40 @@ static BOOL navigate(const WCHAR *url)
 #define ZH_GBK  "\xCA\xB9\xD3\xC3\xD0\xAD\xD2\xE9\xA1\xA3"
 #define ZH_WIDE L"\x4F7F\x7528\x534F\x8BAE\x3002"
 
+/* IViewObject::Draw gives the picture in g_ref, and an error where it draws nothing */
+static void draw_view(IUnknown *from, const char *what)
+{
+    IViewObject *vo = NULL;
+    BITMAPINFO bi;
+    void *bits = NULL;
+    RECTL rc = { 0, 0, PW, PH };
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bmp;
+    HGDIOBJ old;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    old = SelectObject(dc, bmp);
+    IUnknown_QueryInterface(from, &IID_IViewObject, (void **)&vo);
+    CHECK(vo && IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == S_OK, "Draw, %s", what);
+    GdiFlush();
+    CHECK(ink(bits, 0, PH) == ink(g_ref, 0, PH), "Draw, %s, shows the page: %d and %d", what, ink(bits, 0, PH), ink(g_ref, 0, PH));
+    if (vo) {
+        CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, %s, another aspect", what);
+        CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without a DC", what);
+        CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without bounds", what);
+    }
+    SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
+    if (vo) IViewObject_Release(vo);
+}
+
+static IHTMLDocument2 *new_document(void)
+{
+    static const GUID clsid = { 0x25336920, 0x03f9, 0x11cf, { 0x8f,0xd0,0x00,0xaa,0x00,0x68,0x6f,0x13 } };
+    IHTMLDocument2 *d = NULL;
+    CHECK(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDocument2, (void **)&d) == S_OK && d, "HTMLDocument");
+    return d;
+}
 static void test_text(void)
 {
     static const WCHAR kZhPage[] = L"<p>" ZH_WIDE L"ABC</p>";
@@ -273,6 +307,19 @@ static void test_text(void)
         CHECK(ink(g_px, 0, PH) == 0, "an opened page is empty: %d", ink(g_px, 0, PH));
         doc_write(L"<p>one", FALSE); show(L"<br>two</p>", g_px);
         CHECK(same(g_ref, g_px), "and takes what is written");
+    }
+
+    {   /* a string over the size limit is cut there, not left out */
+        const int n = (1 << 21) + 100;
+        WCHAR *w = malloc((n + 1) * sizeof *w);
+        for (int i = 0; i < n; i++) w[i] = L' ';
+        w[n] = 0;
+        memcpy(w, L"<p>one</p>", 10 * sizeof *w);
+        show(L"<p>one</p>", g_ref);
+        show(L"<p>old</p>", g_px);
+        show(w, g_px);
+        CHECK(ink(g_px, 0, PH) > 0 && same(g_ref, g_px), "a page of %d characters: %d and %d", n, ink(g_px, 0, PH), ink(g_ref, 0, PH));
+        free(w);
     }
 
     show(L"<title>t</title><style>p { color: red }</style><script>document.write('x')</script><!-- c --><p></p>", g_px);
@@ -382,29 +429,33 @@ static void test_text(void)
         }
     }
 
-    {   /* IViewObject::Draw */
-        IViewObject *vo = NULL;
-        BITMAPINFO bi;
-        void *bits = NULL;
-        RECTL rc = { 0, 0, PW, PH };
-        HDC dc = CreateCompatibleDC(NULL);
-        HBITMAP bmp;
-        HGDIOBJ old;
-        memset(&bi, 0, sizeof bi);
-        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
-        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
-        old = SelectObject(dc, bmp);
-        IWebBrowser2_QueryInterface(g_wb, &IID_IViewObject, (void **)&vo);
-        CHECK(vo && IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == S_OK, "Draw");
-        GdiFlush();
-        CHECK(ink(bits, 0, PH) == ink(g_ref, 0, PH), "Draw shows the page: %d and %d", ink(bits, 0, PH), ink(g_ref, 0, PH));
-        if (vo) {
-            CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, another aspect");
-            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == E_INVALIDARG, "Draw without a DC");
-            CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == E_INVALIDARG, "Draw without bounds");
+    /* IViewObject::Draw of the control, of its document and of a document on its own */
+    draw_view((IUnknown *)g_wb, "control");
+    draw_view((IUnknown *)g_doc, "the control's document");
+    {
+        IHTMLDocument2 *d = new_document();
+        if (d) {
+            CHECK(load((IUnknown *)d, kUtf8, sizeof kUtf8 - 1) == S_OK, "Load, HTMLDocument");
+            draw_view((IUnknown *)d, "HTMLDocument");
+            IHTMLDocument2_Release(d);
         }
-        SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
-        if (vo) IViewObject_Release(vo);
+    }
+
+    {   /* a storage Save must not claim to have saved: OleLoad would bring back an empty control */
+        IPersistStorage *pst = NULL;
+        IStorage *stg = NULL;
+        CHECK(StgCreateDocfile(NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE | STGM_DELETEONRELEASE, 0, &stg) == S_OK && stg, "storage");
+        IWebBrowser2_QueryInterface(g_wb, &IID_IPersistStorage, (void **)&pst);
+        CHECK(pst != NULL, "IPersistStorage");
+        if (pst && stg) {
+            HRESULT hr;
+            CHECK(IPersistStorage_InitNew(pst, stg) == S_OK, "IPersistStorage::InitNew");
+            hr = OleSave(pst, stg, FALSE);
+            CHECK(hr == E_NOTIMPL, "OleSave %08lx", (unsigned long)hr);
+            CHECK(IPersistStorage_Load(pst, stg) == S_OK, "IPersistStorage::Load");
+        }
+        if (pst) IPersistStorage_Release(pst);
+        if (stg) IStorage_Release(stg);
     }
 
     /* a long agreement can be read to its end */
@@ -624,13 +675,6 @@ static void test_navigation(void)
 }
 
 /* ---- parts that run in a process of their own ---- */
-static IHTMLDocument2 *new_document(void)
-{
-    static const GUID clsid = { 0x25336920, 0x03f9, 0x11cf, { 0x8f,0xd0,0x00,0xaa,0x00,0x68,0x6f,0x13 } };
-    IHTMLDocument2 *d = NULL;
-    CHECK(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDocument2, (void **)&d) == S_OK && d, "HTMLDocument");
-    return d;
-}
 /* one page through the control and through a document object; everything here may only not crash */
 static void use_page(IHTMLDocument2 *d, const char *page, int n)
 {

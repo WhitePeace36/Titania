@@ -2417,6 +2417,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 *out = static_cast<IOleDocumentView_ie *>(&view_);
             } else if (g == IID_IPersistStreamInit_ie) {
                 *out = static_cast<IPersistStreamInit_ie *>(&o->persist_doc_);
+            } else if (g == IID_IViewObject_ie || g == IID_IViewObject2_ie) {
+                *out = static_cast<IViewObject2_ie *>(&o->view_doc_);
             } else {
                 return E_NOINTERFACE;
             }
@@ -2849,25 +2851,18 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     struct ViewObjTearoff final : IViewObject2_ie {
         WebBrowserImpl *o;
-        explicit ViewObjTearoff(WebBrowserImpl *w) : o(w) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        const bool is_document;   /* the document's, else the control's: the same picture */
+        explicit ViewObjTearoff(WebBrowserImpl *w, bool doc) : o(w), is_document(doc) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return is_document ? o->doc_.QueryInterface(iid, out) : o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC dc, const RECT_ie *bounds, const RECT_ie *, void *, ULONG_PTR) override
         {
-            if (aspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006Bu;   /* DV_E_DVASPECT */
-            RECT rc;
-            if (!dc || !bounds || !tt_mem_readable(bounds, sizeof rc)) return E_INVALIDARG;
-            memcpy(&rc, bounds, sizeof rc);
-            if (tt_ui::rect_empty(rc)) return S_OK;
             SelfPin pin(o);
             HWND h;
             { tt::ScopedLock lk(o->mu_); h = o->hwnd_; }
             tt_ui::SCROLLINFO_ si;
-            auto t = o->page_text();
-            tt_ui::gdi(dc).fill(rc, tt_ui::sysbrush(5 /* COLOR_WINDOW */));
-            tt_mshtml::tt_mshtml_draw_text(dc, rc, *t, tt_mshtml::tt_mshtml_layout_text(dc, *t, rc.right - rc.left), h ? scroll_info(h, si) : 0);
-            return S_OK;
+            return tt_mshtml::tt_mshtml_draw_view(aspect, dc, bounds, *o->page_text(), h ? scroll_info(h, si) : 0);
         }
         HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
@@ -2915,7 +2910,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             return o->ole_obj_.GetExtent(dwDrawAspect, lpsizel);
         }
-    } view_obj_;
+    } view_obj_, view_doc_;
 
     struct ClassInfoTearoff final : IProvideClassInfo2_ie {
         WebBrowserImpl *o;
@@ -3065,8 +3060,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetClassID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER; *g = o->clsid_; return S_OK; }
         HRESULT WINAPI IsDirty() override { return S_FALSE; }
         HRESULT WINAPI InitNew(void *) override { return S_OK; }
+        /* shortcut: ignores the stored properties, until Windows' format of them is recorded; S_OK because OleLoad drops a
+         * control whose Load fails, and with it those in documents made on Windows */
         HRESULT WINAPI Load(void *) override { return S_OK; }
-        HRESULT WINAPI Save(void *, BOOL) override { return S_OK; }
+        HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
         HRESULT WINAPI SaveCompleted(void *) override { return S_OK; }
         HRESULT WINAPI HandsOffStorage() override { return S_OK; }
     } persist_stg_;
@@ -4102,7 +4099,7 @@ public:
           dochost_(this), location_(this), window_(this), doc_(this),
           hlink_frame_(this), target_frame_(this), target_frame2_(this),
           ole_obj_(this), inplace_obj_(this), inplace_active_obj_(this),
-          ole_ctrl_(this), view_obj_(this), class_info_(this),
+          ole_ctrl_(this), view_obj_(this, false), view_doc_(this, true), class_info_(this),
           cp_events2_(this, DIID_DWebBrowserEvents2_ie),
           cp_events_(this, DIID_DWebBrowserEvents_ie),
           cp_prop_(this, IID_IPropertyNotifySink_ie),

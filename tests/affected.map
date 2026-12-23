@@ -8316,6 +8316,7 @@ src/ieframe_webbrowser.cpp     ^test_ieframe_paint_1440\b
 src/mshtml_text.cpp            ^test_ieframe_paint_1440\b
 src/mshtml_text.h              ^test_ieframe_paint_1440\b
 src/mshtml_dom.cpp             ^test_ieframe_paint_1440\b
+src/mshtml_doc.cpp             ^test_ieframe_paint_1440\b
 src/p2_web_mshtml_classes.cpp  ^test_ieframe_paint_1440\b
 src/mlang.cpp                  ^test_ieframe_paint_1440\b
 src/util/charset.h             ^test_ieframe_paint_1440\b

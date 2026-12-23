@@ -182,4 +182,16 @@ void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLa
     }
 }
 
+HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll)
+{
+    if (aspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006Bu;   /* DV_E_DVASPECT */
+    RECT rc;
+    if (!dc || !bounds || !tt_mem_readable(bounds, sizeof rc)) return E_INVALIDARG;
+    memcpy(&rc, bounds, sizeof rc);
+    if (tt_ui::rect_empty(rc)) return S_OK;
+    tt_ui::gdi(dc).fill(rc, tt_ui::sysbrush(5 /* COLOR_WINDOW */));
+    tt_mshtml_draw_text(dc, rc, t, tt_mshtml_layout_text(dc, t, rc.right - rc.left), scroll);
+    return S_OK;
+}
+
 } // namespace tt_mshtml
