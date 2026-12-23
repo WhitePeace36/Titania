@@ -118,7 +118,7 @@ struct Synth {
     std::atomic<bool> quit{false};
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     bool ready = false;
-    bool stopping = false;
+    pid_t stopper = 0;   /* life: the thread in synth_stop */
     HRESULT init_hr = S_OK;
 };
 Synth g;
@@ -539,12 +539,42 @@ DWORD WINAPI render_thread(void *)
     return 0;
 }
 
+/* ends the render thread; g.life is held, but not while it waits. Everything stays in place until the thread is over: when the program
+ * ends the calling thread in here, the next one does it again (bug: every later midiOutOpen and midiOutClose hung) */
+void synth_stop()
+{
+    g.stopper = tt_current()->tid;
+    g.quit = true;
+    HANDLE th = g.thread, ev = g.event;
+    pthread_mutex_unlock(&g.life);
+    if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+    if (th) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+    pthread_mutex_lock(&g.life);
+    { tt::ScopedLock gl(g.lock); g.event = nullptr; }
+    g.thread = nullptr;
+    g.ready = false;
+    g.stopper = 0;
+    pthread_cond_broadcast(&g.cv);
+    pthread_mutex_unlock(&g.life);
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (th) close_h(th);
+    if (ev) close_h(ev);
+    pthread_mutex_lock(&g.life);
+}
+/* g.life held: until no thread is in synth_stop */
+void synth_settle()
+{
+    while (g.stopper) {
+        if (tt_thread_tid_stopped(g.stopper, false)) synth_stop();
+        else tt_cond_wait_look(&g.cv, &g.life);
+    }
+}
 /* every opener waits for the render thread's start and gets its result (bug: a second opener
  * returned while the first was still starting the thread, and kept a handle after a failed start) */
 MMRESULT synth_acquire()
 {
     tt::ScopedLock l(g.life);
-    while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
+    synth_settle();
     bool first = false;
     { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
     if (first) {
@@ -562,58 +592,16 @@ MMRESULT synth_acquire()
     { tt::ScopedLock gl(g.lock); last = (--g.users == 0); }
     if (last) {
         tt_log("midi: no audio stream for the synthesiser (hr %#x)\n", (unsigned)hr);
-        HANDLE th = g.thread;
-        g.thread = nullptr;
-        g.ready = false;
-        g.stopping = true;
-        l.unlock();
-        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (th) { api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF); close_h(th); }
-        HANDLE ev;
-        { tt::ScopedLock gl(g.lock); ev = g.event; g.event = nullptr; }
-        if (ev) close_h(ev);
-        {
-            tt::ScopedLock l2(g.life);
-            g.stopping = false;
-        }
-        pthread_cond_broadcast(&g.cv);
+        synth_stop();
     }
     return hr == E_OUTOFMEMORY ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
 }
 void synth_release()
 {
-    HANDLE th = nullptr, ev = nullptr;
-    {
-        tt::ScopedLock l(g.life);
-        while (g.stopping) pthread_cond_wait(&g.cv, &g.life);
-        {
-            tt::ScopedLock gl(g.lock);
-            if (--g.users) return;
-            ev = g.event;
-        }
-        g.quit = true;
-        th = g.thread;
-        g.thread = nullptr;
-        g.ready = false;
-        g.stopping = true;
-    }
-    if (ev) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (th) {
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
-        close_h(th);
-    }
-    {
-        tt::ScopedLock gl(g.lock);
-        ev = g.event;
-        g.event = nullptr;
-    }
-    if (ev) close_h(ev);
-    {
-        tt::ScopedLock l(g.life);
-        g.stopping = false;
-    }
-    pthread_cond_broadcast(&g.cv);
+    tt::ScopedLock l(g.life);
+    synth_settle();
+    { tt::ScopedLock gl(g.lock); if (--g.users) return; }
+    synth_stop();
 }
 
 /* ================================================================ MIDI port discovery (GM synth + PipeWire/ALSA seq + virtual loopback) */
