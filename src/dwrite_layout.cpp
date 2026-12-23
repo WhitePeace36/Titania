@@ -1900,8 +1900,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             for (UINT32 v : vis) if (x >= cl[v].x && x < cl[v].x + cl[v].width) { k = v; break; }
             trail = !cl[k].newline && ((x >= cl[k].x + cl[k].width / 2) != cl[k].rtl);
         }
+        /* the end of a CR LF is its CR (Win11 26100: sweep60, sweep83; bug: the LF, since they are two clusters) */
+        if (cl[k].newline && k > l.c0 && text[cl[k].start] == u'\n' && text[cl[k].start - 1] == u'\r') k--;
         cluster_metrics(k, m);
-        if (cl[k].newline) m->length = 1;   /* CR of a CRLF too (Win11 26100) */
+        if (cl[k].newline) m->length = 1;
         if (vert()) page_rect(*L.get(), *m);
         *trailing = trail; *inside = in;
         return S_OK;

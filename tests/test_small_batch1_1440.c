@@ -1,8 +1,9 @@
-/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|mailslot|wnf|addr DIR];
+/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|crlf|mailslot|wnf|addr DIR];
  * without a name: all parts that need neither a compositor (title) nor tests/addr_first_change.sh (addr).
  *  title    a window title of more than 4 KB in UTF-8 does not end the process; GetWindowText returns all of it
  *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it
  *  images   LR_SHARED images: one handle per name and size, and never the image of a module that was unloaded
+ *  crlf     HitTestPoint at or past the end of a line that ends in CR LF gives the CR
  *  wnf      the session's foreground table is taken over from an earlier session without its foreground process (test hook)
  *  mailslot a cancelled mailslot read is complete when CancelIoEx returns, also for the thread that found nothing
  *  addr     NotifyAddrChange reports a change that comes right after it returned
@@ -203,6 +204,42 @@ static void part_images(void)
     DeleteFileW(red); DeleteFileW(blue);
 }
 
+/* ---- crlf */
+static const IID IID_Factory = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+static void part_crlf(void)
+{
+    static const struct { const WCHAR *s; UINT32 pos; BOOL rtl, split; } t[] = {
+        { L"ab\r\ncd", 2 }, { L"line1\r\nline2", 5 }, { L"\r\nx", 0 }, { L"ab\ncd", 2 }, { L"ab\r\ncd", 2, TRUE }, { L"ab\r\ncd", 2, FALSE, TRUE },
+    };
+    IDWriteFactory *f = NULL; IDWriteTextFormat *fmt = NULL;
+    CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_Factory, (IUnknown **)&f) == S_OK, "DWriteCreateFactory");
+    if (!f) return;
+    IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-us", &fmt);
+    for (int i = 0; fmt && i < (int)(sizeof t / sizeof *t); i++) {
+        IDWriteTextLayout *l = NULL;
+        IDWriteFactory_CreateTextLayout(f, t[i].s, (UINT32)wcslen(t[i].s), fmt, 300.0f, 100.0f, &l);
+        CHECK(l != NULL, "layout %d", i);
+        if (!l) continue;
+        if (t[i].rtl) IDWriteTextLayout_SetReadingDirection(l, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+        if (t[i].split) { DWRITE_TEXT_RANGE r = { 0, 3 }; IDWriteTextLayout_SetFontWeight(l, DWRITE_FONT_WEIGHT_BOLD, r); }
+        FLOAT x = -1, y = -1; BOOL tr = 9, in = 9; DWRITE_HIT_TEST_METRICS a, m;
+        CHECK(IDWriteTextLayout_HitTestTextPosition(l, t[i].pos, FALSE, &x, &y, &a) == S_OK, "position %d", i);
+        if (t[i].rtl) {   /* the line's end is its left edge (inferred from the left-to-right rows, no recorded data) */
+            CHECK(IDWriteTextLayout_HitTestPoint(l, -1.0e5f, 1.0f, &tr, &in, &m) == S_OK && m.textPosition == t[i].pos && m.length == 1 && !in,
+                  "%d past the line's left end: position %u length %u inside %d", i, m.textPosition, m.length, in);
+            IDWriteTextLayout_Release(l);
+            continue;
+        }
+        CHECK(IDWriteTextLayout_HitTestPoint(l, x, y + 1, &tr, &in, &m) == S_OK && m.textPosition == t[i].pos && m.length == 1 && !tr,
+              "%d at the line's end: position %u length %u trailing %d", i, m.textPosition, m.length, tr);
+        CHECK(IDWriteTextLayout_HitTestPoint(l, 1.0e5f, 1.0f, &tr, &in, &m) == S_OK && m.textPosition == t[i].pos && m.length == 1 && !tr && !in,
+              "%d past the line's end: position %u length %u trailing %d inside %d", i, m.textPosition, m.length, tr, in);
+        IDWriteTextLayout_Release(l);
+    }
+    if (fmt) IDWriteTextFormat_Release(fmt);
+    IDWriteFactory_Release(f);
+}
+
 /* ---- mailslot */
 typedef NTSTATUS (NTAPI *create_mailslot_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG, ULONG, LARGE_INTEGER *);
 enum { BULK = 1500, ROUNDS = 100, ONE = 4 };
@@ -311,7 +348,7 @@ int main(void)
 {
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const struct { const WCHAR *name; void (*fn)(void); } parts[] = {
-        { L"sec", part_sec }, { L"images", part_images }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
+        { L"sec", part_sec }, { L"images", part_images }, { L"crlf", part_crlf }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
     };
     const WCHAR *only = argc > 1 ? argv[1] : NULL;
     WCHAR base[MAX_PATH]; int ran = 0;
