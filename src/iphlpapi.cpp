@@ -51,6 +51,7 @@
 #include <string>
 #include <vector>
 
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 #define NO_ERROR_ 0
@@ -1264,18 +1265,33 @@ void known_addrs(const std::vector<ifc> &l, std::set<std::string> &known)
  * An address message counts only when an address appears or goes: the kernel repeats RTM_NEWADDR for every
  * IPv6 lifetime refresh (each router advertisement) and DAD flag change (bug: each one completed
  * NotifyAddrChange and SIO_ADDRESS_LIST_CHANGE, and Chromium flushed its host cache and idle sockets). */
-struct monitor_start { int fd; std::vector<ifc> list; };   /* what start_monitor hands to the thread */
+struct monitor_start {   /* start_monitor hands it to the thread, and one that the program ended to its successor */
+    int fd; std::vector<ifc> list;
+    std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
+    std::set<std::string> known;            /* addr_key of every address */
+};
+WINAPI DWORD monitor(void *arg);
+/* the program ended the monitor, by ExitThread in a callback or TerminateThread (bug: no notification came any more) */
+void monitor_ended(void *p)
+{
+    if (tt_process_is_terminating()) return;
+    DWORD err;
+    if (HANDLE th = tt_thread_create_internal(64 << 10, monitor, p, 0, nullptr, &err)) { tt_handle_close(th); return; }
+    close(((monitor_start *)p)->fd);
+    delete (monitor_start *)p;
+    tt::ScopedLock l(note_lock);
+    monitor_state = 0;   /* the next caller tries again */
+    pthread_cond_broadcast(&note_cond);
+}
 WINAPI DWORD monitor(void *arg)
 {
+    tt::UnwindUndo replaced(arg, monitor_ended, true);
     monitor_start *ms = (monitor_start *)arg;
-    int fd = ms->fd;
-    std::vector<ifc> prev = std::move(ms->list);
-    delete ms;
+    const int fd = ms->fd;
+    std::vector<ifc> &prev = ms->list;
+    std::map<unsigned, unsigned> &state = ms->state;
+    std::set<std::string> &known = ms->known;
     const unsigned mask = IFF_UP | IFF_RUNNING;
-    std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
-    for (const ifc &i : prev) state[i.index] = i.flags & mask;
-    std::set<std::string> known;            /* addr_key of every address */
-    known_addrs(prev, known);
     char buf[16384];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof buf, 0);
@@ -1284,6 +1300,7 @@ WINAPI DWORD monitor(void *arg)
             if (errno != ENOBUFS) break;
             n = 0;   /* messages lost: treat as a change of everything */
         }
+        tt_nosuspend_enter();   /* a successor takes state and known over: whole ones */
         bool lost = n == 0, addr = lost, route = lost, addr4 = lost, addr6 = lost, route4 = lost, route6 = lost;
         if (lost) ifc_cache_invalidate();
         struct link_change { unsigned index; int type; };
@@ -1335,6 +1352,7 @@ WINAPI DWORD monitor(void *arg)
                 else { route4 = route6 = true; }
             }
         }
+        tt_nosuspend_leave();
         bool change = addr || !links.empty();
         if (!change && !route) {
             if (!refreshed.empty())
@@ -1403,11 +1421,21 @@ WINAPI DWORD monitor(void *arg)
             call_subs(1, c.type, i, &c.a);
         }
         for (const addr_change &c : refreshed) if (const ifc *i = find_index(list, c.index)) call_subs(1, 0, i, &c.a);
-        if (lost) { state.clear(); for (const ifc &i : list) state[i.index] = i.flags & mask; known_addrs(list, known); call_subs(0, 0, any); call_subs(1, 0, any); }
+        if (lost) {
+            tt_nosuspend_enter();
+            state.clear(); for (const ifc &i : list) state[i.index] = i.flags & mask; known_addrs(list, known);
+            tt_nosuspend_leave();
+            call_subs(0, 0, any); call_subs(1, 0, any);
+        }
         if (route) call_subs(2, 0, any);
+        call_subs(4, 0, nullptr);
+        tt_nosuspend_enter();
         prev.swap(list);
+        tt_nosuspend_leave();
     }
+    replaced.end();
     close(fd);
+    delete ms;
     tt::ScopedLock l(note_lock);
     while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
     monitor_state = 0;   /* the next caller starts another (bug: notifications stopped for good) */
@@ -1428,20 +1456,22 @@ void start_monitor()
     /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
      * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
      * hold the loader lock, which a new thread needs. */
-    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {} };
+    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {}, {}, {} };
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
     if (bound) {
         ifc_cache_invalidate();      /* not a snapshot from before the bind */
         ms->list = interfaces();     /* after bind: no change is lost between the two */
+        for (const ifc &i : ms->list) ms->state[i.index] = i.flags & (IFF_UP | IFF_RUNNING);
+        known_addrs(ms->list, ms->known);
     }
     DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
     HANDLE th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
     if (th) {
         tt_handle_close(th);
         tt::ScopedLock l(note_lock);
-        monitor_state = 2;
+        if (monitor_state == 1) monitor_state = 2;   /* (0: ended already, no successor) */
         pthread_cond_broadcast(&note_cond);
     } else {
         if (ms->fd >= 0) close(ms->fd);
