@@ -107,6 +107,17 @@ page *shared;
 int shared_state;   /* 0 not tried, 1 mapped */
 pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* A table inherited from a dead pid namespace with the same inode: its foreground pid names nobody here. The cookie comes
+ * last, whoever sees ours sees that pid gone (bug: the other way round, a second process could read it). A process only
+ * sets a pid after this, so the one read before a foreign cookie is the old one, and a newer one is never taken away. */
+void adopt_page(page *pg, uint32_t c)
+{
+    uint64_t fg = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
+    uint32_t old = __atomic_load_n(&pg->cookie, __ATOMIC_ACQUIRE);
+    if (old == c) return;
+    __atomic_compare_exchange_n(&pg->fg, &fg, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    __atomic_compare_exchange_n(&pg->cookie, &old, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 page *map_page()
 {
     if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
@@ -135,10 +146,7 @@ page *map_page()
     page *pg = (page *)p;
     uint32_t c = (uint32_t)(cookie ^ (cookie >> 32)) | 1, zero = 0;
     __atomic_compare_exchange_n(&pg->magic, &zero, MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    uint32_t old = __atomic_load_n(&pg->cookie, __ATOMIC_ACQUIRE);
-    /* a table inherited from a dead pid namespace with the same inode: its foreground pid names nobody here */
-    if (old != c && __atomic_compare_exchange_n(&pg->cookie, &old, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        __atomic_store_n(&pg->fg, 0, __ATOMIC_RELEASE);
+    adopt_page(pg, c);
     shared = pg;
     __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
     return shared;
@@ -706,7 +714,10 @@ static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)
     return ST_SUCCESS;
 }
 
-TT_EXPORTS("ntdll", wnf,
+/* test hook (TITANIA_TEST_HOOKS=1, test_small_batch1_1440.exe wnf): what a process does with the session's table first */
+static WINAPI void tt_TitaniaWnfAdoptTest(void *pg, DWORD cookie) { adopt_page((page *)pg, cookie); }
+
+TT_EXPORTS("ntdll", wnf, TT_X(TitaniaWnfAdoptTest),
            TT_X(NtQueryWnfStateData), { "ZwQueryWnfStateData", (void *)tt_NtQueryWnfStateData },
            TT_X(NtQueryWnfStateNameInformation), { "ZwQueryWnfStateNameInformation", (void *)tt_NtQueryWnfStateNameInformation },
            TT_X(NtUpdateWnfStateData), { "ZwUpdateWnfStateData", (void *)tt_NtUpdateWnfStateData },

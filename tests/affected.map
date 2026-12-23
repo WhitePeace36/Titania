@@ -8980,9 +8980,15 @@ tests/test_cryptdll_finish_1440.c ^test_cryptdll_finish_1440\b
 src/mm_drivers.cpp               ^test_acm_streams_1440\b
 tests/test_acm_streams_1440.c    ^test_acm_streams_1440\b
 src/util/guest_copy.h            ^(test_schannel_fault_1440|test_cryptdll_finish_1440|test_acm_streams_1440)\b
-# test_small_batch1_1440: long titles
+# test_small_batch1_1440: long titles, directory DACL cache, mailslot cancel, WNF, address monitor
 src/wayland_internal.h         ^test_small_batch1_1440\b
 src/wayland_popup.cpp          ^test_small_batch1_1440\b
 src/wayland_surface.cpp        ^test_small_batch1_1440\b
+src/security_sd.cpp            ^test_small_batch1_1440\b
+src/security_objects.cpp       ^test_small_batch1_1440\b
+src/iphlpapi.cpp               ^test_small_batch1_1440\b
+src/kernel32_p3_ext.cpp        ^test_small_batch1_1440\b
+src/wnf.cpp                    ^test_small_batch1_1440\b
 tests/test_small_batch1_1440.c ^test_small_batch1_1440\b
+tests/addr_first_change.sh     ^test_small_batch1_1440\b
 tests/title_wire.py            ^test_small_batch1_1440\b

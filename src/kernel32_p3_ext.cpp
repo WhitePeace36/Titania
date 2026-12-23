@@ -1946,6 +1946,22 @@ bool tt_mailslot_any(void)
     return __atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE) != 0;
 }
 
+/* Ends the cancelled reads and returns when no read of the mailslot is being completed any more. Called with c->mu held, gives
+ * it up. The own reads count before anything waits (bug: a second CancelIoEx or CloseHandle, which found them gone from the
+ * list, returned before they were complete), and end before the wait, so two callers never wait for each other. */
+template <class L> static void mailslot_finish_cancelled(mailslot_core *c, L &hit)
+{
+    if (!hit.empty()) {
+        c->completing++;
+        pthread_mutex_unlock(&c->mu);
+        for (mailslot_pending &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+        pthread_mutex_lock(&c->mu);
+        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+    }
+    while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
+}
+
 bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     mailslot_core *c = nullptr;
@@ -1972,15 +1988,7 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
         }
         if (any) pthread_cond_broadcast(&c->cv);
     }
-    while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
-    if (!hit.empty()) c->completing++;
-    pthread_mutex_unlock(&c->mu);
-    for (auto &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
-    if (!hit.empty()) {
-        pthread_mutex_lock(&c->mu);
-        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
-        pthread_mutex_unlock(&c->mu);
-    }
+    mailslot_finish_cancelled(c, hit);
     mailslot_core_release(c);
     return any || !hit.empty();
 }
@@ -2009,15 +2017,7 @@ void tt_mailslot_last_close(tt_object *o)
         cancelled.swap(c->pending_reads);
         for (mailslot_sync_wait *sw : c->sync_waits) sw->cancelled = true;
         pthread_cond_broadcast(&c->cv);
-        while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
-        if (!cancelled.empty()) c->completing++;
-        pthread_mutex_unlock(&c->mu);
-        for (auto &pr : cancelled) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
-        if (!cancelled.empty()) {
-            pthread_mutex_lock(&c->mu);
-            if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
-            pthread_mutex_unlock(&c->mu);
-        }
+        mailslot_finish_cancelled(c, cancelled);
     }
     mailslot_core_release(c);
 }
@@ -2080,15 +2080,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
                 ++it;
             }
         }
-        while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
-        if (!hit.empty()) c->completing++;
-        pthread_mutex_unlock(&c->mu);
-        for (auto &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
-        if (!hit.empty()) {
-            pthread_mutex_lock(&c->mu);
-            if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
-            pthread_mutex_unlock(&c->mu);
-        }
+        mailslot_finish_cancelled(c, hit);
         mailslot_core_release(c);
     }
 }

@@ -1255,22 +1255,14 @@ void known_addrs(const std::vector<ifc> &l, std::set<std::string> &known)
  * An address message counts only when an address appears or goes: the kernel repeats RTM_NEWADDR for every
  * IPv6 lifetime refresh (each router advertisement) and DAD flag change (bug: each one completed
  * NotifyAddrChange and SIO_ADDRESS_LIST_CHANGE, and Chromium flushed its host cache and idle sockets). */
-WINAPI DWORD monitor(void *)
+struct monitor_start { int fd; std::vector<ifc> list; };   /* what start_monitor hands to the thread */
+WINAPI DWORD monitor(void *arg)
 {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
-    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-    if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) {
-        if (fd >= 0) close(fd);
-        tt::ScopedLock l(note_lock);
-        while (monitor_state == 1) pthread_cond_wait(&note_cond, &note_lock);
-        monitor_state = 0;
-        pthread_cond_broadcast(&note_cond);
-        return 1;
-    }
+    monitor_start *ms = (monitor_start *)arg;
+    int fd = ms->fd;
+    std::vector<ifc> prev = std::move(ms->list);
+    delete ms;
     const unsigned mask = IFF_UP | IFF_RUNNING;
-    ifc_cache_invalidate();                 /* not a snapshot from before the bind */
-    std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     for (const ifc &i : prev) state[i.index] = i.flags & mask;
     std::set<std::string> known;            /* addr_key of every address */
@@ -1422,16 +1414,29 @@ void start_monitor()
         if (monitor_state == 2) return;
         monitor_state = 1;
     }
+    /* On the caller's thread: a change after the caller returns is in the socket's queue, whenever the thread gets to run
+     * (bug: the thread did this, so a change before it was never reported). Nothing waits for the thread: the caller may
+     * hold the loader lock, which a new thread needs. */
+    monitor_start *ms = new monitor_start{ socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), {} };
+    sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
+    sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+    bool bound = ms->fd >= 0 && !bind(ms->fd, (sockaddr *)&sa, sizeof sa);
+    if (bound) {
+        ifc_cache_invalidate();      /* not a snapshot from before the bind */
+        ms->list = interfaces();     /* after bind: no change is lost between the two */
+    }
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, nullptr, 0, nullptr);
+    HANDLE th = bound ? ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, ms, 0, nullptr) : NULL;
     if (th) {
         tt_handle_close(th);
         tt::ScopedLock l(note_lock);
         monitor_state = 2;
         pthread_cond_broadcast(&note_cond);
     } else {
+        if (ms->fd >= 0) close(ms->fd);
+        delete ms;
         tt::ScopedLock l(note_lock);
-        monitor_state = 0;   /* (the handle table full: no thread started) the next call tries again */
+        monitor_state = 0;   /* (no socket, or the handle table full: no thread started) the next call tries again */
         pthread_cond_broadcast(&note_cond);
     }
 }

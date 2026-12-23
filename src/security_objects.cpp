@@ -36,33 +36,45 @@ static bool drive_root(const std::string &p)
 }
 /* directories' DACLs as their children see them, cached: a GetFileSecurity deep down reads its own
  * xattr and finds the rest here. An entry holds while this process stored no descriptor since
- * (sd_gen) and for one second (another process's change shows after that). */
-struct dir_cache_entry { std::string path; eff_dacl d; uint64_t gen; uint64_t when; };
+ * (sd_gen) and for one second (another process's change shows after that), and for that very directory
+ * (bug: one deleted and made again, or renamed to the path, had the DACL of its predecessor). */
+struct dir_id {
+    uint64_t dev = 0, ino = 0; int64_t born_s = 0; uint32_t born_ns = 0;
+    bool operator==(const dir_id &) const = default;
+};
+static dir_id dir_identity(const char *path)
+{
+    struct statx x;
+    if (statx(AT_FDCWD, path, 0, STATX_INO | STATX_BTIME, &x)) return {};
+    return { (uint64_t)x.stx_dev_major << 32 | x.stx_dev_minor, x.stx_ino, x.stx_btime.tv_sec, x.stx_btime.tv_nsec };
+}
+struct dir_cache_entry { std::string path; eff_dacl d; uint64_t gen; uint64_t when; dir_id id; };
 static pthread_mutex_t dir_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<dir_cache_entry> *dir_cache;
 static uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
-static bool dir_cache_get(const std::string &p, eff_dacl &out)
+static bool dir_cache_get(const std::string &p, const dir_id &id, eff_dacl &out)
 {
     uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE), t = now_ms();
     tt::ScopedLock l(dir_cache_lock);
     if (!dir_cache) return false;
-    for (auto &e : *dir_cache) if (e.path == p) { if (e.gen != g || t - e.when > 1000) return false; out = e.d; return true; }
+    for (auto &e : *dir_cache) if (e.path == p) { if (e.gen != g || t - e.when > 1000 || !(e.id == id)) return false; out = e.d; return true; }
     return false;
 }
-static void dir_cache_put(const std::string &p, const eff_dacl &d, uint64_t g)
+static void dir_cache_put(const std::string &p, const dir_id &id, const eff_dacl &d, uint64_t g)
 {
     tt::ScopedLock l(dir_cache_lock);
     if (!dir_cache) dir_cache = new std::vector<dir_cache_entry>();
-    for (auto &e : *dir_cache) if (e.path == p) { e.d = d; e.gen = g; e.when = now_ms(); return; }
+    for (auto &e : *dir_cache) if (e.path == p) { e.d = d; e.gen = g; e.when = now_ms(); e.id = id; return; }
     if (dir_cache->size() >= 128) dir_cache->erase(dir_cache->begin(), dir_cache->begin() + 64);
-    dir_cache->push_back({ p, d, g, now_ms() });
+    dir_cache->push_back({ p, d, g, now_ms(), id });
 }
 static eff_dacl file_dacl(const std::string &path, bool container, const stored_t &st, const BYTE *owner, const BYTE *group, int depth);
 /* a directory's DACL as its children see it */
 static eff_dacl dir_dacl(const std::string &path, int depth)
 {
     eff_dacl d;
-    if (dir_cache_get(path, d)) return d;
+    dir_id id = dir_identity(path.c_str());
+    if (dir_cache_get(path, id, d)) return d;
     uint64_t g = __atomic_load_n(&sd_gen, __ATOMIC_ACQUIRE);
     bool ovf = acl_overflow;
     acl_overflow = false;
@@ -72,7 +84,7 @@ static eff_dacl dir_dacl(const std::string &path, int depth)
     sd_view v;
     if (!st.sd.empty() && view_sd((const SD_ *)st.sd.data(), st.sd.size(), v)) { if (v.part[0]) owner = v.part[0]; if (v.part[1]) group = v.part[1]; }
     d = file_dacl(path, true, st, owner, group, depth);
-    if (!acl_overflow) dir_cache_put(path, d, g);
+    if (!acl_overflow) dir_cache_put(path, id, d, g);
     acl_overflow |= ovf;
     return d;
 }

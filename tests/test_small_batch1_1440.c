@@ -1,6 +1,10 @@
-/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title];
+/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|mailslot|wnf|addr DIR];
  * without a name: all parts that need neither a compositor (title) nor tests/addr_first_change.sh (addr).
  *  title    a window title of more than 4 KB in UTF-8 does not end the process; GetWindowText returns all of it
+ *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it
+ *  wnf      the session's foreground table is taken over from an earlier session without its foreground process (test hook)
+ *  mailslot a cancelled mailslot read is complete when CancelIoEx returns, also for the thread that found nothing
+ *  addr     NotifyAddrChange reports a change that comes right after it returned
  */
 #define COBJMACROS
 #include <winsock2.h>
@@ -73,17 +77,177 @@ static void part_title(void)
     DestroyWindow(w); pump(50);
 }
 
+/* ---- sec */
+static BYTE g_world[SECURITY_MAX_SID_SIZE];
+static DWORD world_mask(const WCHAR *f)   /* what f's DACL allows everyone */
+{
+    union { SECURITY_DESCRIPTOR sd; BYTE b[4096]; } u;
+    DWORD n = 0, mask = 0; BOOL present = FALSE, def; ACL *acl = NULL;
+    if (!GetFileSecurityW(f, DACL_SECURITY_INFORMATION, &u.sd, sizeof u, &n)) return ~0u;
+    if (!GetSecurityDescriptorDacl(&u.sd, &present, &acl, &def) || !present || !acl) return ~1u;
+    for (DWORD i = 0; i < acl->AceCount; i++) {
+        ACCESS_ALLOWED_ACE *a;
+        if (GetAce(acl, i, (void **)&a) && a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(&a->SidStart, g_world)) mask |= a->Mask;
+    }
+    return mask;
+}
+static DWORD set_dir(const WCHAR *d, DWORD mask)
+{
+    union { ACL acl; BYTE b[256]; } u;
+    InitializeAcl(&u.acl, sizeof u, ACL_REVISION);
+    AddAccessAllowedAceEx(&u.acl, ACL_REVISION, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, mask, g_world);
+    return SetNamedSecurityInfoW((WCHAR *)d, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, &u.acl, NULL);
+}
+static WCHAR g_child[MAX_PATH];
+static volatile LONG g_stop;
+static DWORD WINAPI sec_reader(void *p) { (void)p; while (!g_stop) world_mask(g_child); return 0; }
+static void part_sec(void)
+{
+    static const DWORD masks[2] = { FILE_ALL_ACCESS, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE };
+    WCHAR d[MAX_PATH], other[MAX_PATH];
+    DWORD n = sizeof g_world; int bad = 0, rounds = 0;
+    CreateWellKnownSid(WinWorldSid, NULL, g_world, &n);
+    wcscpy(d, in_tmp(L"sec")); wcscpy(other, in_tmp(L"sec2"));
+    CreateDirectoryW(d, NULL);
+    _snwprintf(g_child, MAX_PATH, L"%ls\\f", d);
+    make_file(g_child);
+    HANDLE th[3];
+    for (int i = 0; i < 3; i++) th[i] = CreateThread(NULL, 0, sec_reader, NULL, 0, NULL);
+    for (DWORD end = GetTickCount() + 1000; (LONG)(end - GetTickCount()) > 0; rounds++) {
+        DWORD e = set_dir(d, masks[rounds & 1]);
+        if (e) { CHECK(!e, "SetNamedSecurityInfo %lu", e); break; }
+        if (world_mask(g_child) != masks[rounds & 1]) bad++;
+    }
+    g_stop = 1;
+    WaitForMultipleObjects(3, th, TRUE, INFINITE);
+    CHECK(!bad, "the child had the directory's previous DACL in %d of %d rounds", bad, rounds);
+    /* another directory of the same name: nothing of the first one's DACL */
+    CHECK(!set_dir(d, FILE_ALL_ACCESS), "SetNamedSecurityInfo");
+    CHECK(world_mask(g_child) == FILE_ALL_ACCESS, "%#lx", world_mask(g_child));
+    CHECK(DeleteFileW(g_child) && RemoveDirectoryW(d), "delete %lu", GetLastError());
+    CreateDirectoryW(d, NULL); CreateDirectoryW(other, NULL);
+    make_file(g_child);
+    wcscat(other, L"\\f"); make_file(other);
+    CHECK(world_mask(g_child) == world_mask(other), "a file in the new directory allows everyone %#lx, elsewhere %#lx", world_mask(g_child), world_mask(other));
+    DeleteFileW(g_child); RemoveDirectoryW(d); DeleteFileW(other); RemoveDirectoryW(in_tmp(L"sec2"));
+}
+
+/* ---- mailslot */
+typedef NTSTATUS (NTAPI *create_mailslot_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG, ULONG, LARGE_INTEGER *);
+enum { BULK = 1500, ROUNDS = 100, ONE = 4 };
+static HANDLE g_slot;
+static OVERLAPPED g_bulk[BULK], g_one;
+static volatile LONG g_gate, g_late;
+static BYTE g_buf[16];
+#define PENDING(o) (*(volatile ULONG_PTR *)&(o).Internal == 0x103)
+static DWORD WINAPI cancel_one(void *p)
+{
+    if (p) {   /* a read that starts while the others are being cancelled */
+        while (PENDING(g_bulk[0]) && PENDING(g_bulk[BULK - 1])) YieldProcessor();
+        CHECK(!ReadFile(g_slot, g_buf, sizeof g_buf, NULL, &g_one) && GetLastError() == ERROR_IO_PENDING, "ReadFile %lu", GetLastError());
+    }
+    InterlockedDecrement(&g_gate);
+    while (g_gate) YieldProcessor();
+    CancelIoEx(g_slot, &g_one);   /* one of the threads takes the read, the others find nothing: it is over for all of them */
+    if (PENDING(g_one)) InterlockedIncrement(&g_late);
+    return 0;
+}
+static void part_mailslot(void)
+{
+    create_mailslot_t create = (create_mailslot_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtCreateMailslotFile");
+    WCHAR name[] = L"\\Device\\Mailslot\\small_batch1_1440";
+    UNICODE_STRING us = { .Length = sizeof name - 2, .MaximumLength = sizeof name, .Buffer = name };
+    OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
+    IO_STATUS_BLOCK io; LARGE_INTEGER to = { .QuadPart = -1 };
+    NTSTATUS st = create(&g_slot, GENERIC_READ | SYNCHRONIZE, &oa, &io, 0, 0, 0, &to);
+    CHECK(!st, "NtCreateMailslotFile %#lx", (unsigned long)st);
+    if (st) return;
+    DWORD start = GetTickCount(); int r = 0;
+    for (; r < ROUNDS && GetTickCount() - start < 2500; r++) {
+        for (int i = 0; i < BULK; i++) { memset(&g_bulk[i], 0, sizeof g_bulk[i]); ReadFile(g_slot, g_buf, sizeof g_buf, NULL, &g_bulk[i]); }
+        memset(&g_one, 0, sizeof g_one);
+        g_gate = ONE;
+        HANDLE t[ONE];
+        for (int i = 0; i < ONE; i++) t[i] = CreateThread(NULL, 0, cancel_one, (void *)(INT_PTR)!i, 0, NULL);
+        while (g_gate > 1) YieldProcessor();   /* all but the one that waits for the cancellation to begin */
+        CancelIoEx(g_slot, NULL);
+        WaitForMultipleObjects(ONE, t, TRUE, INFINITE);
+        for (int i = 0; i < ONE; i++) CloseHandle(t[i]);
+        CHECK((DWORD)g_one.Internal == 0xC0000120, "status %#lx", (DWORD)g_one.Internal);
+    }
+    CHECK(!g_late, "%ld times CancelIoEx returned before the read was complete (%d rounds)", g_late, r);
+    CloseHandle(g_slot);
+}
+
+/* ---- wnf (needs TITANIA_TEST_HOOKS=1) */
+typedef void (WINAPI *wnf_adopt_t)(void *table, DWORD cookie);
+static wnf_adopt_t g_adopt;
+static struct { DWORD magic, seq; volatile DWORD cookie; DWORD pad; volatile ULONG64 fg; } g_table __attribute__((aligned(64)));
+static volatile LONG g_round, g_done, g_stale;
+static DWORD WINAPI adopter(void *p)
+{
+    (void)p;
+    for (LONG r = 1; r <= 200000; r++) {
+        while (g_round != r) YieldProcessor();
+        g_adopt(&g_table, 7);
+        if (g_table.cookie != 7 || (DWORD)g_table.fg) InterlockedIncrement(&g_stale);
+        InterlockedIncrement(&g_done);
+    }
+    return 0;
+}
+static void part_wnf(void)
+{
+    g_adopt = (wnf_adopt_t)(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "TitaniaWnfAdoptTest");
+    CHECK(g_adopt != NULL, "no test hook (TITANIA_TEST_HOOKS=1)");
+    if (!g_adopt) return;
+    HANDLE t[2];
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, adopter, NULL, 0, NULL);
+    for (LONG r = 1; r <= 200000; r++) {   /* the table of an earlier session: its foreground process means nobody here */
+        g_table.cookie = 5; g_table.fg = 0x100001234ull; g_done = 0;
+        InterlockedExchange(&g_round, r);
+        while (g_done != 2) YieldProcessor();
+    }
+    WaitForMultipleObjects(2, t, TRUE, INFINITE);
+    CHECK(!g_stale, "%ld times the table was taken over with the previous session's foreground process", g_stale);
+}
+
+/* ---- addr */
+static volatile LONG g_hold;
+static HANDLE g_let_go;
+static void NTAPI hold_new_thread(void *mod, DWORD why, void *res)   /* the runtime's address monitor thread, too: it starts through here */
+{
+    (void)mod; (void)res;
+    if (why == DLL_THREAD_ATTACH && g_hold) WaitForSingleObject(g_let_go, 20000);
+}
+static PIMAGE_TLS_CALLBACK hold_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)hold_new_thread;
+static void part_addr(const WCHAR *dir)   /* tests/addr_first_change.sh adds an address when it sees the file "ready" */
+{
+    OVERLAPPED ov = { .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    HANDLE nh = NULL; WCHAR f[MAX_PATH]; int k = 0;
+    g_let_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_hold = 1;
+    CHECK(NotifyAddrChange(&nh, &ov) == ERROR_IO_PENDING, "NotifyAddrChange %lu", GetLastError());
+    _snwprintf(f, MAX_PATH, L"%ls\\ready", dir); make_file(f);
+    _snwprintf(f, MAX_PATH, L"%ls\\changed", dir);
+    while (GetFileAttributesW(f) == INVALID_FILE_ATTRIBUTES && ++k < 1500) Sleep(10);
+    CHECK(k < 1500, "the script did not add the address");
+    SetEvent(g_let_go);
+    DWORD w = WaitForSingleObject(ov.hEvent, 3000);
+    CHECK(w == WAIT_OBJECT_0, "the change after NotifyAddrChange was not reported (%lu)", w);
+}
+
 int main(void)
 {
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const struct { const WCHAR *name; void (*fn)(void); } parts[] = {
-        { L"title", part_title },
+        { L"sec", part_sec }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
     };
     const WCHAR *only = argc > 1 ? argv[1] : NULL;
     WCHAR base[MAX_PATH]; int ran = 0;
     GetTempPathW(MAX_PATH, base);
     _snwprintf(g_tmp, MAX_PATH, L"%lssb1_%lu", base, GetCurrentProcessId());
     CreateDirectoryW(g_tmp, NULL);
+    if (only && !wcscmp(only, L"addr") && argc > 2) { part_addr(argv[2]); ran++; }
     for (int i = 0; i < (int)(sizeof parts / sizeof *parts); i++) {
         if (only ? wcscmp(only, parts[i].name) : !wcscmp(parts[i].name, L"title")) continue;
         parts[i].fn(); ran++;

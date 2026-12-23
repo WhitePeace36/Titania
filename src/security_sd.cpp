@@ -1037,7 +1037,9 @@ uint64_t tt_sec::sd_gen;   /* bumped by every descriptor this process stores (th
 DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
     std::vector<BYTE> out = wine_sd_bytes(v, dyn);
-    __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL);   /* cached directory DACLs may be stale now */
+    /* cached directory DACLs are stale once the descriptor changed, so on every way out (bug: counted before the
+     * write, a reader in between kept the old DACL as the current one for a second) */
+    struct after_write { ~after_write() { __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL); } } bump;
     auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
     int r = put();
     if (r && errno == EACCES) {
