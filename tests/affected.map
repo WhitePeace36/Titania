@@ -9923,6 +9923,9 @@ tests/test_sound_mix_1440.c    ^test_sound_mix_1440\b
 src/opengl.cpp                 ^test_gl_picture_1440\b
 src/vblank.cpp                 ^test_gl_picture_1440\b
 tests/test_gl_picture_1440.c   ^test_gl_picture_1440\b
+src/opengl.cpp                 ^test_picture_1440\b
+src/vulkan.cpp                 ^test_picture_1440\b
+tests/test_picture_1440.c      ^test_picture_1440\b
 src/wayland_surface.cpp        ^test_covered_paint_1440\b
 src/wayland_popup.cpp          ^test_covered_paint_1440\b
 src/vulkan.cpp                 ^test_covered_paint_1440\b
