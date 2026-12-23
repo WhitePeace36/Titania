@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
+#include <signal.h>
 #include <unordered_map>
 
 /* ---- byte-range locks (LockFile/LockFileEx, NtLockFile) with Windows' rules, kept process-wide per file (device
@@ -50,6 +51,8 @@ struct kpt {
 };
 static inline kpt kend(uint64_t off, uint64_t len) { return off && len == 0 - off ? kpt{ 0, true } : kpt{ off + len, false }; }
 struct tt_flock_rec { tt_object *owner; uint64_t off, len; bool excl; ULONG key; kpt max_end; };   /* off + len may be 2^64 */
+/* a thread that waits for another process's lock (fl_wait_other); fd is -1 while it has no descriptor for that */
+struct fl_kwait { int fd = -1; pid_t tid = 0; bool excl = false, listed = false, kicked = false; };
 struct tt_flocks {
     dev_t dev;
     ino_t ino;
@@ -61,6 +64,7 @@ struct tt_flocks {
     uint32_t waiters = 0;    /* threads currently sleeping in fl_wait/fl_pause on this file (flocks_m held) */
     int refs = 1;            /* atomic lifetime refcount: table entry + active waiters + pending wakes */
     bool dead = false;       /* last handle closed; removed from flocks_files (flocks_m held) */
+    std::vector<fl_kwait *> kw;   /* the threads in fl_wait_other (flocks_m held) */
 };   /* one per file */
 namespace {
 /* how a lock request completes: LockFileEx's OVERLAPPED, or NtLockFile's IO_STATUS_BLOCK, event, APC and context */
@@ -68,7 +72,7 @@ struct lk_nt { IO_STATUS_BLOCK_ *io; tt_object *ev; void *apc; void *ctx; };
 /* a lock request that waits on an overlapped handle: a native thread grants it and completes it */
 struct lk_wait { tt_flocks *l; tt_object *o; OVERLAPPED *ov; lk_nt nt; uint64_t off, len; bool excl; ULONG key; uint64_t issuer;
                  tt_object *issuer_obj /* a reference to the issuer's thread object, for the APC */; bool cancelled; bool completing; bool busy; };
-struct sync_lk_wait { tt_flocks *l; tt_object *o; uint64_t issuer; bool cancelled; };
+struct sync_lk_wait { tt_flocks *l; tt_object *o; uint64_t issuer; bool cancelled; fl_kwait kw; };
 static inline void fl_ref(tt_flocks *l) { if (l) __atomic_add_fetch(&l->refs, 1, __ATOMIC_RELAXED); }
 static inline void fl_unref(tt_flocks *l) { if (l && __atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL) == 0) delete l; }
 static inline void fl_clear_busy(tt_object *o, bool &busy)
@@ -128,7 +132,7 @@ static void fl_wait(tt_flocks *l)   /* flocks_m held (caller holds a ref on l), 
     fl_lock();
     l->waiters--;
 }
-static void fl_pause(tt_flocks *l)   /* another process holds it: poll, waking early on cancel/unlock */
+static void fl_pause(tt_flocks *l)   /* poll, waking early on cancel/unlock: only where fl_wait_other cannot wait */
 {
     uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
     l->waiters++;
@@ -137,6 +141,73 @@ static void fl_pause(tt_flocks *l)   /* another process holds it: poll, waking e
     syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, &ts, NULL, 0);
     fl_lock();
     l->waiters--;
+}
+/* what a kicked waiter's descriptor becomes: a lock on it never waits (all of them share its one description) */
+static int fl_dummy(void)
+{
+    static const int fd = [] { int p[2]; if (pipe2(p, O_CLOEXEC)) return -1; close(p[1]); return p[0]; }();
+    return fd;
+}
+/* flocks_m held: the threads that wait for another process look again. The descriptor changes before the signal, so a
+ * thread that is only about to wait does not (and one that sleeps already leaves with EINTR). */
+static void fl_kick(tt_flocks *l, bool shared_only = false)
+{
+    for (fl_kwait *w : l->kw) {
+        if (w->kicked || (shared_only && w->excl)) continue;
+        w->kicked = true;
+        dup3(fl_dummy(), w->fd, O_CLOEXEC);
+        syscall(SYS_tgkill, getpid(), w->tid, SIG_IOWAKE);
+    }
+}
+static void fl_unlist(tt_flocks *l, fl_kwait &w)   /* flocks_m held */
+{
+    if (!w.listed) return;
+    w.listed = false;
+    l->kw.erase(std::remove(l->kw.begin(), l->kw.end(), &w), l->kw.end());
+}
+/* flocks_m held, and held again on return: sleeps while another process holds the range busy. The kernel ends the wait
+ * at every unlock, close and end of the holder (killed too), of either bitness, Titania's or not (bug: a look every 5 ms).
+ * An exclusive request waits on the file's private description: what it gets there already is the process's lock. A
+ * shared one waits on a description of its own, since on the private one it could turn an exclusive lock of this process
+ * into a shared one. The caller tries again, then calls fl_wait_end. In a no-suspend region with tt_ns_blocked, so that a
+ * thread is stopped or terminated in the wait, but not between the kernel's lock and its record. */
+static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock busy, bool excl)
+{
+    int fd = -1;
+    if (fl_dummy() >= 0) {
+        if (excl) fd = fcntl(l->kfd, F_DUPFD_CLOEXEC, 3);
+        else {   /* (opened outside flocks_m, a no-suspend region) */
+            uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
+            fl_unlock();
+            char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
+            fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+            fl_lock();
+            if (g != __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST)) { if (fd >= 0) close(fd); return; }
+        }
+    }
+    if (fd < 0) { fl_pause(l); return; }
+    tt_iowake_prepare();
+    w = { fd, (pid_t)syscall(SYS_gettid), excl, true, false };
+    l->kw.push_back(&w);
+    tt_nosuspend_enter();
+    fl_unlock();
+    sigset_t m, old;
+    sigemptyset(&m); sigaddset(&m, SIG_IOWAKE);
+    pthread_sigmask(SIG_UNBLOCK, &m, &old);
+    busy.l_type = excl ? F_WRLCK : F_RDLCK; busy.l_whence = SEEK_SET; busy.l_pid = 0;
+    int e;
+    for (;;) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (e != EBADF || busy.l_type == F_RDLCK) break;
+        busy.l_type = F_RDLCK;   /* a read-only private descriptor (kset) */
+    }
+    fl_lock();
+    fl_unlist(l, w);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    tt_nosuspend_leave();
+    if (e && e != EINTR && !w.kicked) fl_pause(l);   /* a file system without waits, or the lock table is full */
 }
 static void fl_wait_hint(uint32_t sg)   /* flocks_m held, and held again on return */
 {
@@ -513,7 +584,7 @@ static int kset(tt_flocks *l, uint64_t off, uint64_t len, short type)
  * another process to take (bug: an unlock dropped the whole range and re-applied the remaining records; a shared
  * lock over the process's own exclusive one downgraded it for a moment). EAGAIN when another process holds a
  * conflicting lock on a piece that had to go up. */
-static int kapply(tt_flocks *l, uint64_t off, uint64_t len)
+static int kapply(tt_flocks *l, uint64_t off, uint64_t len, struct flock *busy = nullptr /* such a piece */)
 {
     if (l->kfd < 0 || !len) return 0;
     const kpt start = { off, false }, end = kend(off, len);
@@ -533,6 +604,11 @@ static int kapply(tt_flocks *l, uint64_t off, uint64_t len)
     }
     std::sort(evs.begin(), evs.end(), [](const kev &x, const kev &y) { return x.p < y.p; });
     int res = 0;
+    auto set = [&](uint64_t at, uint64_t n, short type) {
+        if (!kset(l, at, n, type)) return;
+        res = EAGAIN;
+        if (busy) kernel_range(at, n, busy);
+    };
     uint64_t run = off;
     short run_type = excl_cnt > 0 ? F_WRLCK : (sh_cnt > 0 ? F_RDLCK : F_UNLCK);
     for (size_t i = 0; i < evs.size(); ) {
@@ -544,17 +620,17 @@ static int kapply(tt_flocks *l, uint64_t off, uint64_t len)
         }
         short t = excl_cnt > 0 ? F_WRLCK : (sh_cnt > 0 ? F_RDLCK : F_UNLCK);
         if (t != run_type) {
-            if (kset(l, run, p.v - run, run_type)) res = EAGAIN;
+            set(run, p.v - run, run_type);
             run = p.v;
             run_type = t;
         }
     }
     /* end.v - run wraps to 2^64 - run when end.top is true */
-    if (kset(l, run, end.v - run, run_type)) res = EAGAIN;
+    set(run, end.v - run, run_type);
     return res;
 }
-/* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process, 3 hint byte busy */
-static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool excl, ULONG key, int *hint_retries, uint32_t *sweep_gen)
+/* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process (busy: a piece of it), 3 hint byte busy */
+static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool excl, ULONG key, int *hint_retries, uint32_t *sweep_gen, struct flock *busy)
 {
     size_t lo, hi;
     fl_overlap_bounds(l->r, off, len, lo, hi);
@@ -564,13 +640,28 @@ static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool
     }
     if (!hint_set_on(l, hint_retries, sweep_gen)) return 3;   /* sweeper holds counter byte: caller drops lock and retries */
     size_t pos = fl_insert(l->r, { o, off, len, excl, key, { 0, false } });
-    if (kapply(l, off, len)) {                              /* another process: back to what the others say */
+    if (kapply(l, off, len, busy)) {                        /* another process: back to what the others say */
         fl_erase(l->r, pos);
         kapply(l, off, len);
         if (l->r.empty()) hint_set_off(l);
         return 2;
     }
+    if (excl && !l->kw.empty()) fl_kick(l, true);   /* a shared request of this handle waits for less now */
     return 0;
+}
+/* flocks_m held: after fl_wait_other and the try_lock that followed it (its result, 1 when there was none): what the wait
+ * got from the kernel and nobody recorded goes back */
+static void fl_wait_end(tt_flocks *l, fl_kwait &w, uint64_t off, uint64_t len, int r)
+{
+    if (w.fd < 0) return;
+    if (w.excl && (r == 1 || r == 3) && !l->dead) kapply(l, off, len);   /* (dead: with the last descriptor, here) */
+    if (!w.excl) {   /* unlocked, not only closed: a child before its exec has the description too */
+        struct flock fl = {};
+        fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
+        fcntl(w.fd, F_OFD_SETLK, &fl);
+    }
+    close(w.fd);
+    w.fd = -1;
 }
 /* the handle is done with locking (its object goes away): its records go, waiters retry */
 void tt_flocks_release(tt_object *o)
@@ -589,9 +680,11 @@ void tt_flocks_release(tt_object *o)
         }), l->r.end());
         if (!gone.empty() && !l->r.empty()) fl_rebuild_max_end(l->r);
         wake = fl_mark_wake(l);
+        fl_kick(l);
         if (!--l->handles) {
             flocks_files.erase({ l->dev, l->ino });
-            if (l->kfd >= 0) { close(l->kfd); l->kfd = -1; }   /* drops its kernel locks */
+            /* unlocked, not only closed: a thread in fl_wait_other has the description too, and a child before its exec */
+            if (l->kfd >= 0) { if (!gone.empty()) kset(l, 0, UINT64_MAX, F_UNLCK); close(l->kfd); l->kfd = -1; }
             hint_set_off(l);
             l->dead = true;
             drop = l;
@@ -635,6 +728,7 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
     std::vector<tt_flocks *> to_wake;
     auto add_wake = [&](tt_flocks *l) {
         if (!l) return;
+        fl_kick(l);
         for (tt_flocks *x : to_wake) if (x == l) return;
         if (tt_flocks *w = fl_mark_wake(l)) to_wake.push_back(w);
     };
@@ -675,6 +769,7 @@ bool tt_flocks_cancel_sync(uint64_t serial)
     for (sync_lk_wait *sw : flocks_sync_waits)
         if (sw->issuer == serial && !sw->cancelled) {
             sw->cancelled = true; any = true;
+            fl_kick(sw->l);
             bool seen = false;
             for (tt_flocks *x : to_wake) if (x == sw->l) { seen = true; break; }
             if (!seen) if (tt_flocks *w = fl_mark_wake(sw->l)) to_wake.push_back(w);
@@ -692,6 +787,9 @@ void tt_flocks_thread_gone(tt_thread *t)
         bool removed = false;
         for (size_t i = 0; i < flocks_sync_waits.size(); ) {
             if (flocks_sync_waits[i]->issuer == serial) {
+                sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
+                fl_unlist(sw->l, sw->kw);
+                if (sw->kw.fd >= 0) close(sw->kw.fd);
                 flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
                 removed = true;
             } else {
@@ -725,15 +823,18 @@ static void *lock_waiter(void *arg)
     lk_wait *w = (lk_wait *)arg;
     DWORD st;
     int hint_retries = 0;
+    fl_kwait kw;
     fl_lock();
     for (;;) {
-        if (w->cancelled || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) { st = 0xC0000120; /* STATUS_CANCELLED */ break; }
+        if (w->cancelled || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) { fl_wait_end(w->l, kw, w->off, w->len, 1); st = 0xC0000120; /* STATUS_CANCELLED */ break; }
         uint32_t sg = 0;
-        int r = try_lock(w->l, w->o, w->off, w->len, w->excl, w->key, &hint_retries, &sg);
+        struct flock busy = {};
+        int r = try_lock(w->l, w->o, w->off, w->len, w->excl, w->key, &hint_retries, &sg, &busy);
+        fl_wait_end(w->l, kw, w->off, w->len, r);
         if (!r) { st = 0; break; }
         if (r == 3) fl_wait_hint(sg);
         else if (r == 1) fl_wait(w->l);
-        else fl_pause(w->l);
+        else fl_wait_other(w->l, w->o, kw, busy, w->excl);
     }
     w->completing = true;
     fl_unlock();
@@ -834,7 +935,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     struct FlRef { tt_flocks *p; ~FlRef() { fl_unref(p); } } l_guard{ l };
     fl_ref(l);
     int hint_retries = 0;
-    sync_lk_wait sw = { l, o.get(), tt_issuer(), false };
+    sync_lk_wait sw = { l, o.get(), tt_issuer(), false, {} };
     bool sw_listed = false;
     auto sw_unlist_locked = [&]() {
         if (!sw_listed) return;
@@ -844,8 +945,11 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         fl_update_nwaits();
     };
     for (;;) {
-        /* the last handle was closed meanwhile: a lock taken now would stay (tt_file_last_close released them) */
+        /* no handle left: the close may have come before the wait was listed, and a lock taken now could stay for good
+         * (tt_file_last_close released them).
+         * (On a synchronous handle Windows' CloseHandle waits for the call; until it does here, ERROR_OPERATION_ABORTED.) */
         if (sw.cancelled || l->dead || __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
+            fl_wait_end(l, sw.kw, off, len, 1);
             sw_unlist_locked();
             fl_unlock();
             if (ov_started) {
@@ -856,8 +960,11 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             return FALSE;
         }
         uint32_t sg = 0;
-        int r = try_lock(l, o.get(), off, len, excl, key, &hint_retries, &sg);
+        struct flock busy = {};
+        int r = try_lock(l, o.get(), off, len, excl, key, &hint_retries, &sg, &busy);
+        fl_wait_end(l, sw.kw, off, len, r);
         if (!r) break;
+        if (wait && !sw_listed) { flocks_sync_waits.push_back(&sw); sw_listed = true; fl_update_nwaits(); }
         if (r == 3) { fl_wait_hint(sg); continue; }
         if (!wait) { sw_unlist_locked(); fl_unlock(); tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
         if ((ov || nt) && o->u.file.overlapped) {          /* pends: a native thread waits */
@@ -916,9 +1023,8 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
-        if (!sw_listed) { flocks_sync_waits.push_back(&sw); sw_listed = true; fl_update_nwaits(); }
         if (r == 1) fl_wait(l);                             /* a handle of this process holds it */
-        else fl_pause(l);                                   /* another process: no wakeup, poll */
+        else fl_wait_other(l, o.get(), sw.kw, busy, excl);
     }
     sw_unlist_locked();
     fl_unlock();
