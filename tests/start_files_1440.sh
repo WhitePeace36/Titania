@@ -45,13 +45,15 @@ if [ "$2" = images ]; then
     echo "FAIL: not less than 300000: $a / $b"; exit 1
 fi
 if [ "$2" = warm ]; then
+    # with the names collected once: 147 and 195 million; collected twice, i386: 235 million
+    max=215000000; [ "$all" = 1 ] && max=155000000
     start "a new prefix"; settle; start "the second start"
     a=$(python3 -I ../../tests/count_instructions.py "$R" test_start_files_1440.exe 2>&1 | tr -d '\r')
     case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; esac
     n=${a##*INSTRUCTIONS }; echo "a warm start: $n instructions"
     case $a in *"START ntdll="*) ;; *) n= ;; esac
-    [ "${n:-0}" -gt 1000000 ] && [ "$n" -lt 250000000 ] && echo "START FILES 1440 OK" && exit 0
-    echo "FAIL: not less than 250000000: $a"; exit 1
+    [ "${n:-0}" -gt 1000000 ] && [ "$n" -lt $max ] && echo "START FILES 1440 OK" && exit 0
+    echo "FAIL: not less than $max: $a"; exit 1
 fi
 if [ "$2" = second ]; then
     # STF-1: ntdll.dll changed when the kernel's clock (5: CLOCK_REALTIME_COARSE) reaches a full second, 1 file in 1000 by
