@@ -984,7 +984,12 @@ public:
         if (o) o->AddRef();
     }
     ~StdMarshal() { if (object_) object_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMarshal_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IMarshal_ });
+        /* what CoAllowSetForegroundWindow gives for it (Windows 11, sweep169 marshaler_of_the_standard) */
+        return hr == E_NOINTERFACE && *tt_refiid_ptr(iid) == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : hr;
+    }
     HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
     {
         if (!clsid) return E_POINTER;

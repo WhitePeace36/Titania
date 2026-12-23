@@ -1824,6 +1824,25 @@ static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
 static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
 /* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process
  * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
+/* Windows makes the elevation moniker's object in a process of its own, so it is a proxy there.
+ * shortcut: the last 8 by address and without a reference: a later object of Titania at the same address counts too, which
+ * only gives it S_OK in CoAllowSetForegroundWindow; a real server process would end this */
+static void *elevated_objects[8];
+static unsigned elevated_next;
+static void *com_identity(tt::IUnknown *unk)
+{
+    tt::IUnknown *id = nullptr;
+    if (unk->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !id) return nullptr;
+    id->Release();
+    return id;
+}
+bool tt_com_was_elevated(tt::IUnknown *unk)
+{
+    if (!__atomic_load_n(&elevated_next, __ATOMIC_RELAXED)) return false;
+    void *id = com_identity(unk);
+    for (void *&e : elevated_objects) if (id && __atomic_load_n(&e, __ATOMIC_RELAXED) == id) return true;
+    return false;
+}
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
 {
     if (out && tt_mem_writable(out, sizeof(void *))) *out = NULL;
@@ -1831,7 +1850,8 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
-    if (starts(u"Elevation:")) {
+    bool elevation = starts(u"Elevation:");
+    if (elevation) {
         size_t bang = n.find(u'!');
         if (bang == std::u16string::npos) return (LONG)0x800401E4 /* MK_E_SYNTAX */;
         n = n.substr(bang + 1);
@@ -1844,7 +1864,11 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
             if (tt_CLSIDFromString((const WCHAR *)braced.c_str(), &clsid) < 0) return (LONG)0x800401E4;
         }
         auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
-        return cci ? cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out) : (LONG)0x800401E4;
+        if (!cci) return (LONG)0x800401E4;
+        LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out);
+        if (elevation && hr >= 0 && *out)
+            __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], com_identity((tt::IUnknown *)*out), __ATOMIC_RELAXED);
+        return hr;
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
     typedef HRESULT (WINAPI *mpdn_t)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **);

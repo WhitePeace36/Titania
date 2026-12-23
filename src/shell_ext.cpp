@@ -2333,6 +2333,7 @@ struct IForegroundTransfer_ : tt::IUnknown {
 };
 static const GUID IID_IForegroundTransfer_ = { 0x00000145, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 tt::IUnknown *tt_ndr_proxy_outer(void *itf);   /* src/rpcproxy.cpp */
+bool tt_com_was_elevated(tt::IUnknown *unk);   /* src/misc.cpp */
 static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
 {
     if (!unk || r != nullptr) return E_INVALIDARG_;
@@ -2351,8 +2352,12 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     if (orpc::is_proxy(unk, &pid, &oid) || tt_ndr_proxy_outer(unk)) return 0;
     void *vtbl = nullptr, *qi = nullptr;
     tt::IUnknown *proxy = nullptr;
-    if (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi) &&   /* no program is asked for it */
-        unk->QueryInterface(orpc::IID_TitaniaInprocProxy, (void **)&proxy) >= 0 && proxy) { proxy->Release(); return 0; }
+    if (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi)) {   /* of a program only the owner of an aggregate is asked */
+        if (tt_com_was_elevated(unk)) return 0;
+        HRESULT ph = unk->QueryInterface(orpc::IID_TitaniaInprocProxy, (void **)&proxy);
+        if (ph >= 0 && proxy) { proxy->Release(); return 0; }
+        if (ph == E_INVALIDARG_) return ph;   /* the standard marshaler */
+    }
     return hr < 0 ? hr : E_INVALIDARG_;
 }
 /* RoGetAgileReference: wraps an interface pointer for cross-apartment resolution via real COM marshaling. */

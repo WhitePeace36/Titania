@@ -718,6 +718,10 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
             for (const GUID &bg : kBitsClsids) {
                 if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
             }
+            /* INFERRED (not recorded): Windows makes it in Explorer then, and launchers go on only if
+             * CoAllowSetForegroundWindow takes the proxy; in process it is not one (sweep166) */
+            static const GUID aam = { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } };
+            if (clsid == aam) return tt_com_builtin_class_object(orpc::CLSID_TitaniaServerAam, iid, out);
         }
         return hr;
     }
