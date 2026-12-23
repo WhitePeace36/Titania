@@ -30,7 +30,7 @@ struct tt_console_tty {
     struct termios user;       /* its mode before the first change */
     uint32_t creator;          /* pid: the console's first process, which the shell waits for */
     uint32_t others;           /* atomic: TT_TTY_ALONE... */
-    uint32_t over;             /* the creator was the shell's job and ended: the terminal is the shell's */
+    uint32_t over;             /* the creator was the shell's job and ended: the terminal is the shell's. 2: never, it writes into a pipe */
     uint32_t looked;           /* atomic: CLOCK_MONOTONIC ms, the last look that changed the mode for a moment */
     uint32_t owed, asked;      /* atomic: answers to ESC[6n that did not come yet, and the time of the last question */
 };

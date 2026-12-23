@@ -171,11 +171,12 @@ void give_back(tt_console_shm *s)
 }
 /* has the job ended for the shell? Its leader did, which was the console's first process: the shell takes the terminal back, a
  * moment later, and a mode that a child sets until then stays for it (bug: the shell was without echo). over: the leader is on
- * its way out; without it kill -9 ended the leader, or it had left the console before. Lock held */
+ * its way out; without it kill -9 ended the leader, or it had left the console before. 2: PROGRAM | cat, where the shell waits
+ * for cat as well: the child still has the terminal (bug: _getch had echo and came with Enter). Lock held */
 bool job_over(tt_console_shm *s)
 {
     const uint32_t c = s->tty.creator;
-    return group == (pid_t)c && (s->tty.over || !alive(c));
+    return group == (pid_t)c && s->tty.over != 2 && (s->tty.over || !alive(c));
 }
 /* the mode for what all processes claim now; Lock held. false: not our terminal, or not now */
 bool apply(tt_console_shm *s)
@@ -269,6 +270,7 @@ void tt_tty_bind(int fd)
         struct stat st;
         for (int out : { 1, 2 }) if (!fstat(out, &st) && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) others = TT_TTY_PIPE;
         __atomic_store_n(&view->tty.others, others, __ATOMIC_RELEASE);
+        view->tty.over = others == TT_TTY_PIPE ? 2 : 0;
     }
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *ms = getenv("TITANIA_TEST_TTY_WAIT");
     test_wait_ms = hooks && *hooks == '1' && ms ? atoi(ms) : 0;
@@ -407,7 +409,7 @@ static void leave(bool ends)
         set_claim(&s->tty, l.me, TT_TTY_NONE);
         if (s->tty.creator == l.me) __atomic_store_n(&s->tty.others, TT_TTY_LEFT, __ATOMIC_RELEASE);
         const bool leader = group == self && getpgid(getppid()) != group;
-        if (ends && leader && s->tty.creator == l.me) s->tty.over = 1;
+        if (ends && leader && s->tty.creator == l.me && !s->tty.over) s->tty.over = 1;
         if (last || leader) give_back(s);
         else apply(s);
         __atomic_store_n(&bound, false, __ATOMIC_RELEASE);               /* (a thread that still reads changes nothing any more) */
