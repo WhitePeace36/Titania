@@ -149,9 +149,17 @@ static void test_cat_a(void)
             char mp[MAX_PATH] = {};
             snprintf(mp, sizeof(mp), "%ssib545_mp\\", tmpdir);
             CreateDirectoryA(mp, NULL);
-            CHECK(pSvmpA(mp, "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\"), "err=%lu", GetLastError());
-            char found[MAX_PATH] = {};
-            HANDLE hf = pFfvmpA(tmpdir, found, sizeof(found));
+            /* sweep130 mount.SetVolumeMountPointA.unknown_guid, .drive_C: no such volume, a folder is no volume's root, a
+             * plain folder no mount point; C:'s volume can be mounted there */
+            SetLastError(0);
+            CHECK(!pSvmpA(mp, "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\") && GetLastError() == ERROR_INVALID_PARAMETER, "err=%lu", GetLastError());
+            char found[MAX_PATH] = {}, vol[64] = {};
+            SetLastError(0);
+            CHECK(pFfvmpA(tmpdir, found, sizeof(found)) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND, "err=%lu", GetLastError());
+            SetLastError(0);
+            CHECK(!pDvmpA(mp) && GetLastError() == ERROR_NOT_A_REPARSE_POINT, "err=%lu", GetLastError());
+            CHECK(GetVolumeNameForVolumeMountPointA("C:\\", vol, sizeof vol) && pSvmpA(mp, vol), "err=%lu", GetLastError());
+            HANDLE hf = pFfvmpA("C:\\", found, sizeof(found));
             CHECK(hf != INVALID_HANDLE_VALUE, "err=%lu", GetLastError());
             if (hf != INVALID_HANDLE_VALUE) {
                 /* Part 2: protect FindVolumeMountPointClose handle */
@@ -828,10 +836,9 @@ static void test_handle_close_hardening(void)
         cch_t pCch = (cch_t)GetProcAddress(k32, "CloseConsoleHandle");
         if (pCch) {
             HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            CHECK(pCch(ev), "err=%lu", GetLastError());   /* any handle: Wine's kernel32 console.c:1796, which Windows passes */
             SetLastError(0);
-            CHECK(!pCch(ev) && GetLastError() == ERROR_INVALID_HANDLE);
-            CHECK(SetEvent(ev));
-            CloseHandle(ev);
+            CHECK(!SetEvent(ev) && GetLastError() == ERROR_INVALID_HANDLE);
 
             HANDLE cb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
             if (cb && cb != INVALID_HANDLE_VALUE) {

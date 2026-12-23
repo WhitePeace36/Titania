@@ -300,9 +300,10 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
         return ST_OK;
     }
-    bool had_nt = !w.compare(0, 4, "\\??\\");
-    if (had_nt) {
-        w.erase(0, 4);
+    /* ("\DosDevices" is a link to "\??": sweep130 reparse.junction_target.DosDevices.*) */
+    size_t nt = !w.compare(0, 4, "\\??\\") ? 4 : !strncasecmp(w.c_str(), "\\DosDevices\\", 12) ? 12 : 0;
+    if (nt) {
+        w.erase(0, nt);
         /* Reject raw "." or ".." components inside absolute NT reparse targets (Win11: PATH_NOT_FOUND for "\.\", NAME_INVALID for "\..\"). */
         if (w.find("\\..\\") != std::string::npos || (w.size() >= 3 && !w.compare(w.size() - 3, 3, "\\.."))) {
             *target = ".tt-nt-bad/c0000033";   /* STATUS_OBJECT_NAME_INVALID */

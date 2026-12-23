@@ -292,7 +292,9 @@ static void test_named_pipe_dir_enum(void)
               "GetNamedPipeHandleStateW(pdir) gle=%lu", GetLastError());
         BY_HANDLE_FILE_INFORMATION bhfi;
         SetLastError(0);
-        CHECK(!GetFileInformationByHandle(pdir, &bhfi) && GetLastError() == ERROR_INVALID_HANDLE,
+        memset(&bhfi, 0xCC, sizeof bhfi);   /* sweep130 pipedir.wave_911.NtCreateFile.good */
+        CHECK(GetFileInformationByHandle(pdir, &bhfi) && GetLastError() == 0 && bhfi.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY &&
+              bhfi.nNumberOfLinks == 1 && !bhfi.nFileSizeLow && !bhfi.dwVolumeSerialNumber,
               "GetFileInformationByHandle(pdir) gle=%lu", GetLastError());
 
         /* Enumerate with FileDirectoryInformation (cls 1) */

@@ -238,6 +238,23 @@ static void test_afunix_acceptex(const WCHAR *base)
     DeleteFileW(spathw);
 }
 
+/* GetFileInformationByHandle's exception, 0: none */
+static void *finfo_jb[5];
+static volatile DWORD finfo_exc;
+static LONG CALLBACK finfo_veh(EXCEPTION_POINTERS *ep)
+{
+    finfo_exc = ep->ExceptionRecord->ExceptionCode;
+    __builtin_longjmp(finfo_jb, 1);
+    return 0;
+}
+static __attribute__((noinline)) DWORD finfo_raises(HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
+{
+    finfo_exc = 0;
+    void *veh = AddVectoredExceptionHandler(1, finfo_veh);
+    if (!__builtin_setjmp(finfo_jb)) GetFileInformationByHandle(h, fi);
+    RemoveVectoredExceptionHandler(veh);
+    return finfo_exc;
+}
 static void test_pipe_dir_getfileinfo(void)
 {
     HANDLE h = CreateFileW(L"\\\\.\\pipe\\", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -250,14 +267,13 @@ static void test_pipe_dir_getfileinfo(void)
     CHECK((fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && fi.nNumberOfLinks == 1,
           "pipe dir attrs=%#lx nlinks=%lu", fi.dwFileAttributes, fi.nNumberOfLinks);
 
-    SetLastError(0);
-    CHECK(!GetFileInformationByHandle(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
-          "GetFileInformationByHandle(pipe dir, NULL) err=%lu", GetLastError());
+    /* a bad buffer raises (sweep130 pipedir.wave_1150.CreateFileW.trailing_backslash.null, .readonly) */
+    DWORD exc = finfo_raises(h, NULL);
+    CHECK(exc == 0xC0000005, "GetFileInformationByHandle(pipe dir, NULL) exc=%lx", exc);
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     if (ro) {
-        SetLastError(0);
-        CHECK(!GetFileInformationByHandle(h, (BY_HANDLE_FILE_INFORMATION *)ro) && GetLastError() == ERROR_NOACCESS,
-              "GetFileInformationByHandle(pipe dir, RO) err=%lu", GetLastError());
+        exc = finfo_raises(h, (BY_HANDLE_FILE_INFORMATION *)ro);
+        CHECK(exc == 0xC0000005, "GetFileInformationByHandle(pipe dir, RO) exc=%lx", exc);
         VirtualFree(ro, 0, MEM_RELEASE);
     }
     CloseHandle(h);
@@ -306,7 +322,7 @@ static void test_trailing_slash_junction_open_reparse(const WCHAR *base)
     /* Dangling FILE symlink with trailing slash must still fail even with OPEN_REPARSE_POINT */
     HANDLE hfl = CreateFileW(flnk_sl, 0, 0, NULL, OPEN_EXISTING,
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    CHECK(hfl == INVALID_HANDLE_VALUE, "CreateFileW(f_dangling/, OPEN_REPARSE_POINT) unexpectedly succeeded");
+    CHECK(hfl == INVALID_HANDLE_VALUE && GetLastError() == ERROR_DIRECTORY, "CreateFileW(f_dangling/, OPEN_REPARSE_POINT) unexpectedly succeeded");
     if (hfl != INVALID_HANDLE_VALUE) CloseHandle(hfl);
 
     DeleteFileW(flnk);
@@ -364,8 +380,15 @@ static void test_fsctl_question_prefix_symlink(const WCHAR *base)
         DeleteFileW(p);
     }
 
-    /* Junction with \\?\ (not \??\) must still be rejected */
-    CHECK(!make_junction_win(jbad, L"\\\\?\\", L"C:\\"), "junction with \\\\?\\ unexpectedly succeeded");
+    /* a junction with \\?\ (not \??\) can be made, but leads nowhere (sweep130 reparse.junction_target.win32_prefix.*) */
+    CHECK(make_junction_win(jbad, L"\\\\?\\", L"C:\\"), "junction with \\\\?\\ failed (%lu)", GetLastError());
+    CHECK(GetFileAttributesW(jbad) == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT), "its attributes %lx", GetFileAttributesW(jbad));
+    WIN32_FIND_DATAW fd;
+    WCHAR list[MAX_PATH + 70];
+    swprintf(list, MAX_PATH + 70, L"%ls\\*", jbad);
+    HANDLE hl = FindFirstFileW(list, &fd);
+    CHECK(hl == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME, "listing it (%lu)", GetLastError());
+    CHECK(RemoveDirectoryW(jbad), "removing it (%lu)", GetLastError());
 }
 
 static void test_findfirst_volume_guid_root(void)

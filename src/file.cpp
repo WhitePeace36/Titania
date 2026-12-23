@@ -10,6 +10,7 @@
 #include "frame_trace.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
@@ -802,11 +803,18 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     int link = TT_LINK_NONE;
     bool created_dir = false;
+    /* "file\\", also through a link (sweep130 reparse.*; nothing recorded without either flag or for another disposition) */
+    bool seen_flags = disp == OPEN_EXISTING && (flags & (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT));
+    const DWORD no_dir_err = seen_flags ? 267 /* ERROR_DIRECTORY */ : 123 /* ERROR_INVALID_NAME */;
     if (existed && S_ISLNK(st.st_mode)) {
         struct stat ls = st;
         bool as_dir = false;
         ULONG mtag = tt_link_mark_get(up, &ls, &as_dir);
         bool marked = (flags & FILE_FLAG_OPEN_REPARSE_POINT) && mtag != 0;
+        /* "link\\": the link of a file is no directory, there or not; the link of a directory opens as itself only with
+         * FILE_FLAG_BACKUP_SEMANTICS, as a directory does */
+        DWORD te = !trailing || !seen_flags || !mtag ? 0 : !as_dir ? no_dir_err : !(flags & FILE_FLAG_BACKUP_SEMANTICS) ? ERROR_PATH_NOT_FOUND : 0;
+        if (te) { free(up); set_file_win_err(te); return INVALID_HANDLE_VALUE; }
         if (marked) {
             HANDLE h = open_link(up, rights, granted, share, disp, flags, as_dir);
             free(up);
@@ -838,7 +846,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (trailing && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
             free(up);
             if (loop_err) set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
-            else set_file_win_err(!existed ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */);
+            else set_file_win_err(existed ? no_dir_err : mtag == 0xA0000003u /* a junction */ && seen_flags ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
         if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING || (nofollow && link == TT_LINK_FILE))) {
@@ -949,7 +957,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* a trailing backslash names a directory: an existing one opens only as a directory
      * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
     if (trailing && existed && (!S_ISDIR(st.st_mode) || !(flags & FILE_FLAG_BACKUP_SEMANTICS))) {
-        free(up); set_file_win_err(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : 123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE;
+        free(up); set_file_win_err(S_ISDIR(st.st_mode) ? ERROR_PATH_NOT_FOUND : no_dir_err); return INVALID_HANDLE_VALUE;
     }
     /* CREATE_NEW with BACKUP_SEMANTICS | POSIX_SEMANTICS | FILE_ATTRIBUTE_DIRECTORY creates a directory (Win11). */
     if (!existed && disp == CREATE_NEW &&
@@ -3216,8 +3224,9 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_finfo_via_nt(fn, h, fi);
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern bool tt_pipe_is_dir(const tt_object *o);
-    if (o && tt_pipe_is_dir(o.get())) {
-        if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (o && tt_pipe_is_dir(o.get())) {   /* sweep130 pipedir.*: the device itself ("\\\\.\\pipe") fails, a bad buffer raises */
+        if (tt_pipe_dir_no_slash_has(o.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_writable(fi, sizeof(*fi))) { o = tt::Ref(); tt_raise_av(true, fi); return FALSE; }
         memset(fi, 0, sizeof(*fi));
         fi->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
         fi->nNumberOfLinks = 1;

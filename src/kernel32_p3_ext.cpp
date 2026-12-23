@@ -424,6 +424,8 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return FALSE;
     }
+    if (char *vol = tt_win_to_unix(vs.c_str())) free(vol);
+    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* no such volume (sweep130 mount.*) */
     /* Create a real IO_REPARSE_TAG_MOUNT_POINT reparse point on the directory (Win11 parity). */
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *dioc_t)(HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *);
@@ -501,7 +503,9 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
         tt::ScopedLock lk(g_dosdev_lock);
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
         if (it == g_vol_mounts.end()) {
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            struct stat st;   /* (sweep130 mount.*: a plain folder) */
+            tt::Malloc<char> up(tt_win_to_unix(ms.c_str()));
+            tt_set_last_error(up && !stat(up, &st) && S_ISDIR(st.st_mode) ? 4390 /* ERROR_NOT_A_REPARSE_POINT */ : ERROR_FILE_NOT_FOUND);
             return FALSE;
         }
         g_vol_mounts.erase(it);
@@ -551,6 +555,11 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, WCH
 {
     std::string rs = to_lower_ascii(tt_u16_to_utf8(rp_w));
     if (rs.empty() || rs.back() != '\\') { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
+    /* a volume's root only, not a folder in it (sweep130 mount.*) */
+    if (!(rs.size() == 3 && rs[1] == ':') && !(tt_win_path_is_prefixed_volume(rp_w.c_str(), rp_w.size()) && rp_w.size() == 49)) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
 
     std::vector<std::string> found;
     {
