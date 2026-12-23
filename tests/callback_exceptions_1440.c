@@ -1914,30 +1914,46 @@ static void sent_to(HWND h)
 }
 static void stale_sent(void) { sent_to(g_stale); }
 static void stale_read(void) { char b[4]; mmioRead(g_io, b, 4); }
-enum { AFTER_TRASH = 1, AFTER_CALLS = 2, AFTER_OWN = 4, AFTER_DEEP = 8, AFTER_JUMP = 16, AFTER_FRAMES = 32, AFTER_TIGHT = 64, AFTER_ALL = 128 };   /* what the program does between the jump and the exception */
-struct stale { void (*f)(void); int after; };
+enum { AFTER_TRASH = 1, AFTER_CALLS = 2, AFTER_OWN = 4, AFTER_DEEP = 8, AFTER_JUMP = 16, AFTER_FRAMES = 32, AFTER_ALL = 64 };   /* what the program does between the jump and the exception */
+enum { NEXT_FAR, NEXT_NEAR, NEXT_START, NEXT_END, NEXT_LIVE };   /* what lies where the gone record was (raise_framed) */
+struct stale { void (*f)(void); int after, kind, odd; ULONG_PTR live, end[2]; };
+static struct stale *g_stale_now;
+static int g_met;
 static void stale_own(struct node *n) { (void)n; g_within++; }
 static __attribute__((noinline)) void raise_deep(void) { volatile char b[4000]; size_t i; for (i = 0; i < sizeof b; i++) b[i] = 0; do_raise(NULL); }
-/* ... where the gone record was there are saved frame pointers and return addresses now; step 2: one of them points to the place of
- * another gone record (bug, x86: then they counted as a record of the program. It depended on how a message arrived) */
-__attribute__((used)) int __cdecl no_handler_c(void) { CHECK(0, "a return address was called as a handler"); ExitProcess(0xBAD); }
-extern char no_handler[];   /* behind a call */
+/* ... where the gone record was there are saved registers and return addresses now: a frame pointer 32 bytes on, or 8, which meets the
+ * place of another gone record; the start of a function behind a pointer to what is no record; -1; the address of the program's own
+ * record (bug, x86: these counted as a record of the program, and the return address was called. The first came to light by luck) */
+__attribute__((used)) int __cdecl no_handler_c(void)
+{
+    CHECK(0, "a return address was called as a handler: arrangement %d, odd %d, after %d", g_stale_now->kind, g_stale_now->odd, g_stale_now->after);
+    fflush(stdout);
+    ExitProcess(0xBAD);
+}
+extern char no_handler[], no_handler_start[];   /* behind a call; not */
 #ifdef __i386__
-__asm__(".text\n\tcall _no_handler_c\n_no_handler:\n\tcall _no_handler_c\n\tnop\n");
+__asm__(".text\n\tcall _no_handler_c\n_no_handler:\n\tcall _no_handler_c\n\t.space 16, 0x90\n_no_handler_start:\n\tjmp _no_handler_c\n");
 #else
-__asm__(".text\n\tcall no_handler_c\nno_handler:\n\tcall no_handler_c\n\tnop\n");
+__asm__(".text\n\tcall no_handler_c\nno_handler:\n\tcall no_handler_c\n\t.space 16, 0x90\nno_handler_start:\n\tjmp no_handler_c\n");
 #endif
-static __attribute__((noinline)) void raise_framed(int odd, int step)
+static __attribute__((noinline)) void raise_framed(struct stale *s)
 {
     ULONG_PTR volatile b[1000];
     int i;
-    for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? (ULONG_PTR)no_handler : i < 990 ? (ULONG_PTR)&b[i + step] : 0;
+#ifdef __i386__
+    ULONG_PTR at = __readfsdword(0);
+    if (at - (ULONG_PTR)b >= sizeof b) at = *(ULONG_PTR *)at;   /* the record of the handler made after the jump: what follows it */
+    if (at - (ULONG_PTR)b < sizeof b - 80 && ((at - (ULONG_PTR)b) / 4 & 1) == (ULONG_PTR)s->odd) g_met |= 1 << s->kind;
+#endif
+    for (i = 0; i < 1000; i++)
+        if ((i ^ s->odd) & 1) b[i] = (ULONG_PTR)(s->kind == NEXT_START ? no_handler_start : no_handler);
+        else b[i] = s->kind == NEXT_START ? (ULONG_PTR)s->end : s->kind == NEXT_END ? (ULONG_PTR)-1 : s->kind == NEXT_LIVE ? s->live : i < 990 ? (ULONG_PTR)&b[i + (s->kind == NEXT_NEAR ? 2 : 8)] : 0;
     do_raise(NULL);
 }
 static void stale_then(void *p)
 {
     struct stale *s = p;
-    if (s->after & AFTER_FRAMES) raise_framed(!!(s->after & AFTER_CALLS), s->after & AFTER_TIGHT ? 2 : 8);
+    if (s->after & AFTER_FRAMES) raise_framed(s);
     if (s->after & AFTER_DEEP) raise_deep();
     if (s->after & AFTER_CALLS) { s->f(); s->f(); }
     do_raise(NULL);
@@ -1946,6 +1962,9 @@ static void stale_raise(void *p)
 {
     struct stale *s = p;
     struct node own = { NULL, stale_own, 0, 0, 0 }, mine = { take, NULL, 0, 0, 0 };
+#ifdef __i386__
+    s->live = __readfsdword(0);
+#endif
     g_raise = 2;
     CHECK(jump_bare(s->f), "no jump");
     if (s->after & AFTER_JUMP) { g_raise = 2; CHECK(jump_bare(s->f), "no jump"); }
@@ -1958,21 +1977,25 @@ static void stale_raise(void *p)
     } else stale_then(s);
     CHECK(0, "went on");
 }
-static void stale_chain(void (*f)(void))
+static void stale_kinds(void (*f)(void), int first, int last)
 {
-    struct stale s = { f, 0 };
+    struct stale s = { f, 0, 0, 0, 0, { 0, 0 } };
 #ifdef __i386__
     DWORD list = __readfsdword(0);
 #endif
-    for (; s.after < AFTER_ALL; s.after++) {
-        struct node n = { take, NULL, 0, 0, 0 };
-        if ((s.after & (AFTER_TIGHT | AFTER_FRAMES)) == AFTER_TIGHT) continue;
-        CHECK(seh_call(stale_raise, &s, &n) == 1 && n.asked == 1 && n.code == CODE && g_within == !!(s.after & AFTER_OWN), "%d: asked %ld, %#lx, __finally %d", s.after, n.asked, n.code, g_within);
+    g_stale_now = &s;
+    for (; s.after < AFTER_ALL; s.after++)
+        for (s.kind = first; s.kind <= last; s.kind++)
+            for (s.odd = 0; s.odd < 2; s.odd++) {
+                struct node n = { take, NULL, 0, 0, 0 };
+                if (!(s.after & AFTER_FRAMES) && (s.kind || s.odd)) continue;
+                CHECK(seh_call(stale_raise, &s, &n) == 1 && n.asked == 1 && n.code == CODE && g_within == !!(s.after & AFTER_OWN), "%d, %d, %d: asked %ld, %#lx, __finally %d", s.after, s.kind, s.odd, n.asked, n.code, g_within);
 #ifdef __i386__
-        CHECK(__readfsdword(0) == list, "%d: fs:0 %#lx, not %#lx", s.after, __readfsdword(0), list);
+                CHECK(__readfsdword(0) == list, "%d: fs:0 %#lx, not %#lx", s.after, __readfsdword(0), list);
 #endif
-    }
+            }
 }
+static void stale_chain(void (*f)(void)) { stale_kinds(f, NEXT_FAR, NEXT_START); }
 static void stale_window(void) { g_stale = window_of(stale_wnd, L"stale", NULL); }
 static void stale_dpi(void) { stale_window(); SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
 static void x_bare_mmio(void)
@@ -2053,7 +2076,12 @@ static void x_bare_place(void)
 static void x_bare_send(void) { stale_dpi(); stale_chain(stale_send); }
 static void x_bare_pos(void) { stale_window(); stale_chain(stale_pos); }
 static void x_bare_sent(void) { stale_window(); stale_chain(stale_sent); }
-static void x_bare_sent_dpi(void) { stale_dpi(); stale_chain(stale_sent); }
+/* (the rows that lay something else there say so when they met no gone record, else they show nothing) */
+static void stale_met(int kinds) { if (sizeof(void *) == 4 && hooked(GET(L"kernel32", "TitaniaSehGuardTest"))) CHECK((g_met & kinds) == kinds, "met %#x, not %#x", g_met, kinds); }
+static void x_bare_sent_dpi(void) { stale_dpi(); stale_chain(stale_sent); stale_met(1 << NEXT_FAR | 1 << NEXT_NEAR | 1 << NEXT_START); }
+static void x_bare_near(void) { stale_dpi(); stale_kinds(stale_sent, NEXT_NEAR, NEXT_NEAR); stale_met(1 << NEXT_NEAR); }
+static void x_bare_end(void) { stale_dpi(); stale_kinds(stale_sent, NEXT_END, NEXT_END); stale_met(1 << NEXT_END); }
+static void x_bare_live(void) { stale_dpi(); stale_kinds(stale_sent, NEXT_LIVE, NEXT_LIVE); stale_met(1 << NEXT_LIVE); }
 /* ... and an exception in a later callback, of the kernel's kind or not, is judged by that call, not by the one that is gone */
 static void x_bare_kinds(void)
 {
@@ -2754,7 +2782,7 @@ static void x_builtin_tables(void)
  *   InitOnceExecuteOnce), kernel_stack_end (EnumDisplayMonitors), stub_stack_end (qsort), stacks_timer, stacks_given_up (TIMERPROC),
  *   stacks_kernel (143: SetWindowPos.WM_WINDOWPOSCHANGING).
  * recorded, and not Windows' answer, by decision: a jump out of a window procedure, a hook or another thread's message and an exception
- *   later (209: Windows ends the program): bare_send, bare_pos, bare_sent, bare_sent_dpi, bare_kinds, jump_sent, jump_create,
+ *   later (209: Windows ends the program): bare_send, bare_pos, bare_sent, bare_sent_dpi, bare_near, bare_end, bare_live, bare_kinds, jump_sent, jump_create,
  *   jump_create_api, jump_bounded.
  * not recorded, but Windows probably ends the program: a longjmp out of WM_PAINT (paint, paint_again), as out of WM_CREATE (143:
  *   CreateWindowExW.WM_CREATE.longjmp: C000041D).
@@ -2768,7 +2796,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
-    { "stub_stack_end_jump", x_stub_stack_end_jump }, { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
+    { "stub_stack_end_jump", x_stub_stack_end_jump }, { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_near", x_bare_near }, { "bare_end", x_bare_end }, { "bare_live", x_bare_live }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
     { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_given_up", x_stacks_given_up }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
     { "thread_ends", x_thread_ends }, { "main_ends", x_main_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },

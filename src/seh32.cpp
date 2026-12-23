@@ -950,14 +950,16 @@ static bool undo_intact(const tt_undo_list::entry &e)
  * part, leads to no end of the chain and to no record of ours */
 static bool undo_program(const void *f)
 {
+    /* (bug: saved registers and a return address behind them, whatever they point at, were taken for a record and the return address was called) */
+    void *first;
+    if (tt_peek_ptr((void **)f + 1, &first) && tt_after_call((uintptr_t)first)) return false;
     for (size_t steps = walk_limit(); steps; steps--) {
         void *next, *handler;
         /* (bug: { -1, an address on the stack }, the end of an MSVC C++ frame, was called as a handler) */
         if (!frame_ok((EXCEPTION_REGISTRATION_RECORD *)f) || !tt_peek_ptr(f, &next) || !tt_peek_ptr((void **)f + 1, &handler) ||
             ((uintptr_t)handler >= stack_low() && (uintptr_t)handler < *(uintptr_t *)(tt_teb() + TEB_StackBase)) || !tt_code_executable(handler)) return false;
         if (next == REG_END) return true;
-        /* (a saved ebp may point at the place of another gone record: then a return address follows it, no handler) */
-        for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return !tt_after_call((uintptr_t)handler);
+        for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return true;
         if ((uintptr_t)next <= (uintptr_t)f) return false;
         f = next;
     }
