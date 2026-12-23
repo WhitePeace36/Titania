@@ -455,17 +455,20 @@ static void grp_nosync(int arg)
     for (h = 0; h < 7; h++) for (f = 0; f < 4; f++) {
         HANDLE ev, x = NULL, t;
         WJob *j;
+        int closing = 0;
         if (!CASE("%s.%s", hn[h], fn[f])) continue;
         ev = CreateEventW(NULL, TRUE, TRUE, NULL);
         if (h == 0) x = ev;
         if (h == 1) DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &x, EVENT_MODIFY_STATE, FALSE, 0);
         if (h == 2) x = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
         if (h == 3) { WCHAR p[MAX_PATH]; HANDLE q = CreateFileW(path_in(p, L"ns.bin"), GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL); DuplicateHandle(GetCurrentProcess(), q, GetCurrentProcess(), &x, FILE_WRITE_DATA, FALSE, 0); CloseHandle(q); }
-        if (h == 4) { DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &x, 0, FALSE, DUPLICATE_SAME_ACCESS); CloseHandle(x); }
+        if (h == 4) { DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &x, 0, FALSE, DUPLICATE_SAME_ACCESS); closing = 1; }
         if (h == 6) x = GetCurrentProcess();
         j = calloc(1, sizeof *j);
         j->x = x; j->f = f; j->err = SEED;
-        t = CreateThread(NULL, 0, w_run, j, 0, NULL);
+        t = CreateThread(NULL, 0, w_run, j, CREATE_SUSPENDED, NULL);
+        if (closing) CloseHandle(x);        /* after the thread exists, or the thread could get this handle number */
+        ResumeThread(t);
         WaitForSingleObject(t, 1500);
         g_ret = j->step >= 2 ? j->ret : -99; g_err = j->err; g_exc = j->exc;
         ROW("step=%ld (9: all calls came back) callbacks=%ld reason=%ld unregister=%lu", j->step, j->cb, j->fired, j->un);
@@ -577,7 +580,7 @@ static void draw(const char *what, IUnknown *u)
         GdiFlush();
         for (y = 0; y < 200; y++) for (x = 0; x < 200; x++) if ((px[y * 200 + x] & 0xFFFFFF) != 0x123456) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
         if (x1 < 0) ROWST("nothing drawn");
-        else ROWST("drawn=%d,%d-%d,%d first=%06lX last=%06lX", x0, y0, x1, y1, px[(y0 + 2) * 200 + x0 + 2] & 0xFFFFFF, px[(y1 - 2) * 200 + x0 + 2] & 0xFFFFFF);
+        else ROWST("drawn=%d,%d-%d,%d first=%06lX last=%06lX", x0, y0, x1, y1, px[(y0 + (y1 - y0 > 4 ? 2 : 0)) * 200 + x0] & 0xFFFFFF, px[(y1 - (y1 - y0 > 4 ? 2 : 0)) * 200 + x0] & 0xFFFFFF);
         DeleteDC(dc);
         DeleteObject(bm);
     }
