@@ -14,6 +14,7 @@
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "gdi32.lib")
 #endif
 
 /* ==== DIB sections: 64 KiB, one row is half a page ==== */
