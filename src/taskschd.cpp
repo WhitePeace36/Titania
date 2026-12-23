@@ -1792,19 +1792,22 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     }
     HRESULT WINAPI GetRunTimes(const SYSTEMTIME_ *start, const SYSTEMTIME_ *end, DWORD *count, SYSTEMTIME_ **times) override
     {
-        if (!start || !count || !times) return E_POINTER;
+        if (!count || !times) return E_POINTER;
         *times = nullptr;
-        /* bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one. An impossible date rolls over
-         * (what Windows does with one is not recorded) */
-        auto at = [](const SYSTEMTIME_ &s) { return wall_time(s.y, s.m, s.d, s.h, s.mi, s.s); };
-        int64_t a = at(*start) - 1, b = end ? at(*end) : TS_NEVER;
+        /* (Windows 26100, sweep156 runs.GetRunTimes) the runs after start, up to and with end; no start, or one of zeros, is now;
+         * 4062 runs at most (65,000 bytes of them); S_FALSE: there are more up to the end.
+         * bug: the end was -1 after January 2038 on i386 (no runs), without an end 2038 was one */
+        static const SYSTEMTIME_ zero = {};
+        const size_t most = 65000 / sizeof(SYSTEMTIME_);
+        int64_t a = (int64_t)time(nullptr), b = TS_NEVER;
+        if ((start && memcmp(start, &zero, sizeof zero) && !parse_systime(&start->y, &a)) || (end && !parse_systime(&end->y, &b))) { *count = 0; return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        DWORD want = *count ? *count : 0xFFFFFFFF;
+        const size_t want = *count ? std::min<size_t>(*count, most) : most;
         std::vector<int64_t> got;
         std::vector<std::pair<Node *, int64_t>> each;   /* a trigger and its next run, which holds until it is over */
         if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) each.push_back({ k, TS_NEVER });
-        while (got.size() < want && got.size() < 100000) {
+        while (got.size() <= want) {   /* (one more than wanted: are there more?) */
             int64_t x = TS_NEVER;
             for (auto &[k, at] : each) {
                 if (at <= a || at == TS_NEVER) at = next_fire(k, a);
@@ -1814,8 +1817,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
             got.push_back(x); a = x;
         }
         node_unref(t);
+        const bool more = got.size() > want;
+        if (more) got.pop_back();
         *count = (DWORD)got.size();
-        if (got.empty()) return S_FALSE;
+        if (got.empty()) return SCHED_S_TASK_NO_MORE_RUNS;
         size_t nb = got.size() * sizeof(SYSTEMTIME_);
         *times = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
         if (!*times) { *count = 0; return E_OUTOFMEMORY; }
@@ -1824,7 +1829,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
             struct tm tm = {}; tt_localtime64(got[i], &tm);
             (*times)[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };
         }
-        return got.size() < want && want != 0xFFFFFFFF ? S_FALSE : S_OK;
+        return more ? S_FALSE : S_OK;
     }
 };
 
