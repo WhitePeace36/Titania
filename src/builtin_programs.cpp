@@ -1124,8 +1124,9 @@ static void images_key(char (&key)[160])
     struct stat st;
     key[0] = 0;
     if (!stat("/proc/self/exe", &st))
-        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
                  (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                 (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec,
                  TT_64 && tt_syscall_stubs_native() ? 1 : 0);
 }
 
@@ -1160,7 +1161,8 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
     if (pf >= 0) close(pf);
     if (ok || store) return ok;
     /* storable only where every change gives a new ctime (FAT has none, a network's or FUSE's may be late), and not for a file
-     * changed in this tick of the kernel's clock (10 ms at most): a change during the comparison could have the same ctime */
+     * changed in this tick of the kernel's clock (10 ms at most; a second where ctime has only full ones, as an ext4 with small
+     * inodes): a change during the comparison could have the same ctime */
     struct statfs fs;
     struct timespec now;
     if (fstatfs(fd, &fs) || clock_gettime(CLOCK_REALTIME, &now)) return -1;
@@ -1170,7 +1172,7 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
     default: return -1;
     }
     int64_t age = (int64_t)(now.tv_sec - st.st_ctim.tv_sec) * 1000000000 + (now.tv_nsec - st.st_ctim.tv_nsec);
-    return age >= 100000000 && st.st_ctim.tv_nsec /* 0: full seconds, an ext4 with small inodes */ ? 0 : -1;
+    return age >= (st.st_ctim.tv_nsec ? 100000000 : 2000000000) ? 0 : -1;
 }
 #endif
 

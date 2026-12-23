@@ -2,7 +2,7 @@
 # A program's start and the system32 files Titania wrote (src/loader.cpp tt_builtin_file_back_base_dlls: six DLLs are mapped
 # from them on x86-64, when they are the same as the modules in memory). PERF-6: each start read and compared all of them,
 # 6.9 MB. Now only until they were found the same once; every change of a file afterwards must still be noticed: then the
-# module stays in anonymous memory and the program runs. Run in build*/tests: start_files_1440.sh [RUNTIME]
+# module stays in anonymous memory and the program runs. Run in build*/tests: start_files_1440.sh RUNTIME [second]
 . "$(dirname "$0")/in_sandbox.sh"
 R=${1:-../titania}
 T=$(mktemp -d "$PWD/start-files.XXXXXX") || exit 1
@@ -22,13 +22,45 @@ files() {
 }
 few() { [ "${n:-9999999}" -lt 1000000 ] 2>/dev/null || bad "read $n bytes, not less than 1000000"; }
 much() { [ $all = 0 ] || [ "${n:-0}" -gt 5000000 ] 2>/dev/null || bad "read $n bytes: the files were not compared"; }
-settle() { sleep 0.12; }   # a file changed less than 100 ms ago is compared once more
+# a file changed less than 100 ms ago is compared once more; one changed on a full second for 2 s (STF-1): not left to chance
+settle() {
+    for f in ntdll kernelbase kernel32 win32u user32 gdi32; do
+        case $(stat -Lc %z "$S/$f.dll" 2>/dev/null) in *.000000000*) touch -a "$S/$f.dll" ;; esac
+    done
+    sleep 0.12
+}
 # patch FILE: one byte of its code page changed in place, the size and the time of the last write as before
 patch() { touch -r "$1" "$T/ref"; printf '\220' | dd of="$1" bs=1 seek=4100 conv=notrunc 2>/dev/null; touch -r "$T/ref" "$1"; }
 
+if [ "$2" = second ]; then
+    # STF-1: ntdll.dll changed when the kernel's clock (5: CLOCK_REALTIME_COARSE) reaches a full second, 1 file in 1000 by
+    # chance (each one on a file system without fractions): it was never remembered, every start read it again
+    start "a new prefix"; settle; start "the second start"
+    python3 -I -c '
+import os, sys, time
+s = os.stat(sys.argv[1])
+for _ in range(3):
+    n = int(time.time()) + 1; time.sleep(max(0, n - time.time() - .01))
+    while time.clock_gettime(5) < n: pass
+    os.utime(sys.argv[1], ns=(s.st_atime_ns, s.st_mtime_ns))
+    if os.stat(sys.argv[1]).st_ctime_ns % 10**9 == 0: sys.exit()
+sys.exit(1)' "$S/ntdll.dll" || { echo "SKIP: this kernel gives no change time on a full second"; exit 0; }
+    start "ntdll changed on a full second"; more=$n
+    start "changed less than 2 seconds ago"; [ $all = 0 ] || [ "$n" -gt $((more - 100000)) ] || bad "remembered too early: read $n bytes, before $more"
+    sleep 2.05
+    start "compared once more"; m=$n
+    start "remembered"; files 111111; few; [ $all = 0 ] || [ "$n" -lt $((m - 1000000)) ] || bad "read $n bytes, and $m with the comparison"
+    [ $fails = 0 ] && echo "START FILES 1440 OK"
+    exit $fails
+fi
 start "a new prefix"; files 111111
 settle
 start "the second start"; files 111111
+# STF-2: the files and the proof belong to this runtime only: its change time too, not only what a package sets (size, mtime)
+rt=:$(LC_ALL=C stat -Lc %.9Z "$R"):n   # (C: with a point)
+for f in "$T"/p/.titania-images-[36]* $([ $all = 0 ] || echo "$P"); do
+    grep -aqF -e "$rt" "$f" || { echo "FAIL: ${f##*/} does not have the runtime's change time $rt: $(head -c 150 "$f" | tr -d '\0')"; fails=$((fails+1)); }
+done
 start "a warm start"; files 111111; few
 
 mkdir "$T/ours"; cp -p "$S/ntdll.dll" "$S/kernelbase.dll" "$S/kernel32.dll" "$S/win32u.dll" "$S/user32.dll" "$S/gdi32.dll" "$T/ours"
