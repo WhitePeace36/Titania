@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+#include "orpc.h"
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
@@ -12937,7 +12938,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
-        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_) {
+        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ || *piid == orpc::IID_TitaniaInprocProxy) {
             *out = static_cast<IBindStatusCallback_ *>(this);
             AddRef();
             return S_OK;

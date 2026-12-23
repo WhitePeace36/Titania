@@ -512,7 +512,7 @@ static void test_progress_activation_autoplay(void)
               "ActivateApp nonexistent");
         CHECK(IApplicationActivationManager_ActivateForFile(aam, L"app", NULL, L"open", &pid) == E_INVALIDARG, "ActivateForFile NULL array");
         CHECK(IApplicationActivationManager_ActivateForProtocol(aam, L"app", NULL, &pid) == E_INVALIDARG, "ActivateForProtocol NULL array");
-        CHECK(CoAllowSetForegroundWindow((IUnknown *)aam, NULL) == S_OK, "CoAllowSetForegroundWindow(aam)");   /* what programs do first; not recorded */
+        CHECK(CoAllowSetForegroundWindow((IUnknown *)aam, NULL) == E_NOINTERFACE, "CoAllowSetForegroundWindow(aam)");   /* in this process: no proxy (Windows 11, sweep166 ApplicationActivationManager) */
         IApplicationActivationManager_Release(aam);
     }
 

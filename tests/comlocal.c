@@ -266,6 +266,7 @@ static int shell_path(const char *file)
     V_VT(&loc) = VT_I4; V_I4(&loc) = CSIDL_DESKTOP; VariantInit(&root); VariantInit(&empty);
     HRESULT hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_LOCAL_SERVER, &IID_IShellWindows, (void **)&sw);
     if (FAILED(hr)) { printf("ShellWindows: %#lx\n", hr); return 101; }
+    if (CoAllowSetForegroundWindow((IUnknown *)sw, NULL) != S_OK) return 120;   /* Windows 11, sweep166 CoAllowSetForegroundWindow.ShellWindows */
     step++; if (IShellWindows_FindWindowSW(sw, &loc, &root, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp) != S_OK || !disp || !hwnd) return 101 + step;
     IDispatch *none = (IDispatch *)1; long h2 = 1;
     step++; if (IShellWindows_FindWindowSW(sw, &loc, &root, SWC_BROWSER, &h2, SWFO_NEEDDISPATCH, &none) != S_FALSE || none || h2) return 101 + step;
