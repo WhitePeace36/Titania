@@ -112,7 +112,11 @@ process and its children always see each other.
   only a net under a broker that hangs): no time limit decides whether a call works.
   A state another process publishes is read again once that process was found dead (it may have published it and ended
   after the first look). APCs for another process's thread are queued by its broker, for a primary thread that has not
-  started they wait in the shared page.
+  started they wait in the shared page. A request whose caller gave up is dropped, not carried out late.
+  The settings another process may set and read (priority class and base priority, boost, page and I/O priority,
+  throttling, working-set limits) need no answer: they are kept only in the one page each process shares
+  (`src/proc_page.h`), read and written there by both sides. The monitor thread, which sees every child end, never waits
+  for another process: a thread's exit code is asked for on a thread of its own (`rthread_code_worker`).
 
 ## Address space
 

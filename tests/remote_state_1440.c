@@ -2,7 +2,10 @@
  * suspended (NtSuspendProcess), its broker slow to answer, ending. They work, or they fail as on Windows 11; never now and
  * then, never after a time limit, never half and reported as success.
  *   (no argument) all of it; an argument "Z:..." : the child is that program (the other architecture's; memory and threads only)
- *   bases: prints where the system DLLs lie; tests/run_tests.sh compares starts with a different address space
+ *   bases: prints where the system DLLs lie and what Linux calls the process; tests/run_tests.sh compares starts with a
+ *          different address space
+ *   quick ["Z:..."]: with TITANIA_TEST_HB_ACCEPT_DELAY=400 set (each answer takes 400 ms): what needs no answer is quick
+ *   monitor: with TITANIA_TEST_HB_ACCEPT_DELAY=4000 set: a slow process does not keep the end of another one back
  *   look:  with TITANIA_TEST_LOOK_DELAY set: the child gets on and ends while we look at it
  *   slow:  with TITANIA_TEST_HB_BUSY set: the child's broker serves its first request late
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
@@ -47,10 +50,62 @@ static DWORD WINAPI child_wait(void *arg)
     while (!sh->quit) SleepEx(50, TRUE);
     return 0;
 }
+static NTSTATUS_ (WINAPI *pSetProcess)(HANDLE, ULONG, void *, ULONG);
+/* the settings another process may set, on p: v is what they should be (first: those the parent sets, then the child) */
+struct settings { DWORD cls, boost_off, io, page, ctl, state, ws_flags; SIZE_T mn, mx; };
+static const struct settings by_parent = { HIGH_PRIORITY_CLASS, TRUE, 1, 2, 1, 1, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE, 1 << 20, 4 << 20 },
+                             by_child = { BELOW_NORMAL_PRIORITY_CLASS, FALSE, 0, 3, 1, 0, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE, 2 << 20, 8 << 20 };
+#define QUICK(c) do { ULONGLONG t0_ = GetTickCount64(); CHECK(c); t0_ = GetTickCount64() - t0_; \
+    if (t0_ >= 300) { printf("FAIL line %d: %llu ms: %s\n", __LINE__, t0_, #c); fails++; } } while (0)
+static void set_settings(HANDLE p, const struct settings *v)
+{
+    PROCESS_POWER_THROTTLING_STATE t = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, v->ctl, v->state };
+    ULONG io = v->io, page = v->page;
+    QUICK(SetPriorityClass(p, v->cls));
+    QUICK(SetProcessPriorityBoost(p, (BOOL)v->boost_off));
+    QUICK(pSetProcess(p, 33 /* ProcessIoPriority */, &io, 4) == 0);
+    QUICK(pSetProcess(p, 39 /* ProcessPagePriority */, &page, 4) == 0);
+    QUICK(pSetProcess(p, 77 /* ProcessPowerThrottlingState */, &t, sizeof t) == 0);
+    QUICK(SetProcessWorkingSetSizeEx(p, v->mn, v->mx, v->ws_flags));
+}
+/* ProcessExtendedBasicInformation (a 32-bit program gets no BasePriority in the short one) */
+static LONG base_priority(HANDLE p)
+{
+    ULONG_PTR e[8] = { sizeof e };
+    CHECK(pQueryProcess(p, 0, e, sizeof e, NULL) == 0);
+    return (LONG)e[4];
+}
+static void check_settings(HANDLE p, const struct settings *v)
+{
+    PROCESS_POWER_THROTTLING_STATE t = { 0 };
+    ULONG io = 9, page = 9; BOOL b = 9; SIZE_T mn = 0, mx = 0; DWORD f = 0;
+    QUICK(GetPriorityClass(p) == v->cls);
+    CHECK(base_priority(p) == (v->cls == HIGH_PRIORITY_CLASS ? 13 : 6));   /* bug: that of the process that asks (its affinity is asked for: not quick) */
+    QUICK(GetProcessPriorityBoost(p, &b) && (DWORD)b == v->boost_off);
+    QUICK(pQueryProcess(p, 33, &io, 4, NULL) == 0 && io == v->io);
+    QUICK(pQueryProcess(p, 39, &page, 4, NULL) == 0 && page == v->page);
+    QUICK(pQueryProcess(p, 77, &t, sizeof t, NULL) == 0 && t.ControlMask == v->ctl && t.StateMask == v->state);
+    QUICK(GetProcessWorkingSetSizeEx(p, &mn, &mx, &f) && mn == v->mn && mx == v->mx && f == v->ws_flags);
+}
+static DWORD WINAPI child_77(void *arg) { (void)arg; while (!sh->count) Sleep(1); return 77; }
 /* the main thread counts, another one waits alertably */
 static int child(const char *what)
 {
     if (!strcmp(what, "exit")) return 7;
+    if (!strcmp(what, "nap")) { sh->spin_tid = 1; while (!sh->pad) Sleep(1); return 7; }
+    if (!strcmp(what, "end77")) {
+        HANDLE e = CreateThread(NULL, 0, child_77, NULL, 0, (DWORD *)&sh->wait_tid);
+        sh->ready = e != NULL;
+        while (!sh->quit) Sleep(1);
+        return 7;
+    }
+    if (!strcmp(what, "settings")) {
+        check_settings(GetCurrentProcess(), &by_parent);
+        set_settings(GetCurrentProcess(), &by_child);
+        sh->ready = 1;
+        while (!sh->quit) Sleep(1);
+        return fails ? 8 : 7;
+    }
     sh->fn_apc = (uint64_t)(ULONG_PTR)child_apc; sh->fn_apc3 = (uint64_t)(ULONG_PTR)child_apc3;
     sh->page = (uint64_t)(ULONG_PTR)VirtualAlloc(NULL, 0x200000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     for (int i = 0; i < 4; i++) sh->bases[i] = (uint64_t)(ULONG_PTR)LoadLibraryA(core[i]);
@@ -303,15 +358,69 @@ static void test_look(void)
     finish(&pi);
 }
 
+/* bug: every one of these calls waited for the child's one listener, for a suspended child as well */
+static void test_quick(const char *program)
+{
+    PROCESS_INFORMATION pi;
+    if (!start(program, "settings", CREATE_SUSPENDED, &pi)) return;
+    CHECK(GetPriorityClass(pi.hProcess) == NORMAL_PRIORITY_CLASS);   /* (the first one asks, once) */
+    LONG bp = 10, mine = base_priority(GetCurrentProcess());
+    QUICK(pSetProcess(pi.hProcess, 5 /* ProcessBasePriority */, &bp, 4) == 0);
+    CHECK(base_priority(pi.hProcess) == 10 && base_priority(GetCurrentProcess()) == mine);
+    set_settings(pi.hProcess, &by_parent);
+    check_settings(pi.hProcess, &by_parent);
+    CHECK(ResumeThread(pi.hThread) == 1);
+    CHECK(wait_for(&sh->ready));
+    check_settings(pi.hProcess, &by_child);
+    /* bug: a failed read of memory that is there but not to be read asked the child each time */
+    static const DWORD prot[2] = { PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS };
+    BYTE *a = VirtualAllocEx(pi.hProcess, NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), b[0x2000];
+    CHECK(a != NULL);
+    for (int i = 0; a && i < 2; i++) {
+        DWORD old; SIZE_T n;
+        CHECK(VirtualProtectEx(pi.hProcess, a, 0x4000, prot[i], &old));
+        CHECK(!ReadProcessMemory(pi.hProcess, a + 0x10, b, sizeof b, &n));
+        for (int k = 0; k < 3; k++) QUICK(!ReadProcessMemory(pi.hProcess, a + 0x10 + k * 0x800, b, sizeof b / 2, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0);
+        CHECK(VirtualProtectEx(pi.hProcess, a, 0x4000, PAGE_READWRITE, &old) && old == prot[i]);
+        CHECK(ReadProcessMemory(pi.hProcess, a + 0x10, b, sizeof b, &n) && n == sizeof b);
+    }
+    finish(&pi);
+}
+/* bug: the one thread that sees all children end asked a slow process for the exit code of its thread first */
+static void test_monitor(void)
+{
+    PROCESS_INFORMATION pi, own; DWORD code = 0; STARTUPINFOA si = { sizeof si };
+    char cmd[2 * MAX_PATH + 100];
+    if (!start(self, "end77", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    HANDLE t = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION, FALSE, (DWORD)sh->wait_tid);
+    CHECK(t != NULL);
+    snprintf(cmd, sizeof cmd, "\"%s\" child %s nap", self, map_name);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &own));
+    CHECK(wait_for(&sh->spin_tid));
+    sh->count = 1;                      /* the thread ends, */
+    Sleep(200);
+    sh->pad = 1;                        /* then our child */
+    CHECK(WaitForSingleObject(own.hProcess, 2000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(own.hProcess, &code) && code == 7);
+    CHECK(WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(t, &code) && code == 77);
+    CloseHandle(t); CloseHandle(own.hThread); CloseHandle(own.hProcess);
+    finish(&pi);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "bases")) {
         for (int i = 0; i < 4; i++) printf("%s %p ", core[i], (void *)LoadLibraryA(core[i]));
-        printf("\n");
+        char comm[64] = ""; FILE *f = fopen("Z:\\proc\\self\\comm", "r");
+        if (f) { if (!fgets(comm, sizeof comm, f)) comm[0] = 0; fclose(f); }
+        printf("%s\n", comm);
         return 0;
     }
+    pQueryProcess = (void *)GetProcAddress(nt, "NtQueryInformationProcess"); pSetProcess = (void *)GetProcAddress(nt, "NtSetInformationProcess");
     if (argc > 3 && !strcmp(argv[1], "child")) {
         HANDLE h = OpenFileMappingA(FILE_MAP_WRITE, FALSE, argv[2]);
         sh = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0);
@@ -319,16 +428,19 @@ int main(int argc, char **argv)
     }
     pSuspendProcess = (void *)GetProcAddress(nt, "NtSuspendProcess"); pResumeProcess = (void *)GetProcAddress(nt, "NtResumeProcess");
     pSuspendThread = (void *)GetProcAddress(nt, "NtSuspendThread"); pResumeThread = (void *)GetProcAddress(nt, "NtResumeThread");
-    pQueueApc = (void *)GetProcAddress(nt, "NtQueueApcThread"); pQueryProcess = (void *)GetProcAddress(nt, "NtQueryInformationProcess");
+    pQueueApc = (void *)GetProcAddress(nt, "NtQueueApcThread");
     pMapView = (void *)GetProcAddress(nt, "NtMapViewOfSection"); pUnmapView = (void *)GetProcAddress(nt, "NtUnmapViewOfSection");
     snprintf(map_name, sizeof map_name, "Local\\remote_state_1440_%lu", GetCurrentProcessId());
     HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *sh, map_name);
     sh = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0);
     if (!sh) { printf("no shared page\n"); return 1; }
     GetModuleFileNameA(NULL, self, sizeof self);
-    const char *cross = argc > 1 && strcmp(argv[1], "slow") && strcmp(argv[1], "look") ? argv[1] : NULL;
+    const char *mode = argc > 1 && strncmp(argv[1], "Z:", 2) ? argv[1] : "", *cross = argc > 1 && !strncmp(argv[argc - 1], "Z:", 2) ? argv[argc - 1] : NULL;
     snprintf(prog, sizeof prog, "%s", cross ? cross : self);
-    if (argc > 1 && !cross) { if (!strcmp(argv[1], "slow")) test_slow(); else test_look(); }
+    if (!strcmp(mode, "slow")) test_slow();
+    else if (!strcmp(mode, "look")) test_look();
+    else if (!strcmp(mode, "quick")) test_quick(prog);
+    else if (!strcmp(mode, "monitor")) test_monitor();
     else {
         test_created_suspended(prog, !cross);
         test_starting(prog, !cross);

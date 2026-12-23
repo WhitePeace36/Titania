@@ -9213,7 +9213,8 @@ src/hbroker.cpp                ^test_fix_services_1440\b
 src/proton.cpp                 ^test_fix_services_1440\b
 src/advapi32_etw_elf_reg.cpp   ^test_fix_services_1440\b
 src/wmi.cpp                    ^test_fix_services_1440\b
-src/hbroker.cpp                ^remote_state_1440\b
+src/hbroker.cpp                ^(remote_state_1440|threads)\b
+src/proc_page.h                ^(remote_state_1440|threads|timers|winmm)\b
 src/kernel32_ext.cpp           ^remote_state_1440\b
 src/process_thread.cpp         ^remote_state_1440\b
 src/spawn.cpp                  ^remote_state_1440\b

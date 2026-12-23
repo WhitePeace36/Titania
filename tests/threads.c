@@ -730,6 +730,64 @@ static int pinfo_busy_tests(void)
     printf("%s\n", pfails ? "PINFO BUSY FAIL" : "PINFO BUSY OK");
     return pfails ? 1 : 0;
 }
+/* a child stopped from Linux (SIGSTOP, job control, a debugger): nothing in it runs, its broker neither, and what needs it
+ * fails soon (review 248 H1). tests/run_tests.sh sends the signals our STOPME and CONTME lines ask for */
+static char linux_state(DWORD pid)
+{
+    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pid);
+    FILE *f = fopen(path, "r"); if (!f) return 0;
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+    char *q = strrchr(buf, ')');
+    return q && q[1] ? q[2] : 0;
+}
+#define PSOON(c) do { ULONGLONG t0_ = GetTickCount64(); SetLastError(0); PCHECK(c); PCHECK(GetTickCount64() - t0_ < 2000); } while (0)
+static int linux_stopped_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    sip_fn sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip_fn qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    LONG (WINAPI *nsus)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess");
+    char exe[MAX_PATH], cmd[MAX_PATH + 8];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\"", exe);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    PCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    HANDLE c = pi.hProcess;
+    if (!c) return 1;
+    DWORD *a = VirtualAllocEx(c, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), v = 0x12345678, r = 0; SIZE_T n = 0;
+    HANDLE d = NULL; DWORD handles = 0, now = 1;
+    PCHECK(a != NULL && GetProcessHandleCount(c, &handles));
+    printf("STOPME %lu\n", pi.dwProcessId); fflush(stdout);
+    for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) != 'T'; i++) Sleep(1);
+    PCHECK(linux_state(pi.dwProcessId) == 'T');
+    pinfo_fast_checks(c, sip, qip, "stopped from Linux", 1);
+    PSOON(!VirtualAllocEx(c, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) && GetLastError() == ERROR_ACCESS_DENIED);
+    PSOON(!CreateRemoteThread(c, NULL, 0, (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId"), NULL, 0, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    PSOON(nsus(c) == (LONG)0xC0000022);
+    PSOON(!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), c, &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    PSOON(WriteProcessMemory(c, a, &v, 4, &n) && n == 4);
+    PSOON(ReadProcessMemory(c, a, &r, 4, &n) && n == 4 && r == v);
+    printf("CONTME %lu\n", pi.dwProcessId); fflush(stdout);
+    for (int i = 0; i < 30000 && linux_state(pi.dwProcessId) == 'T'; i++) Sleep(1);
+    PCHECK(linux_state(pi.dwProcessId) != 'T');
+    /* what could not be set is not set late */
+    BOOL b = 7; SIZE_T mn = 0, mx = 0; ULONG u = 9;
+    PCHECK(GetPriorityClass(c) == NORMAL_PRIORITY_CLASS);
+    PCHECK(GetProcessPriorityBoost(c, &b) && !b);
+    PCHECK(GetProcessWorkingSetSize(c, &mn, &mx) && mn == 200 * 1024 && mx == 1380 * 1024);
+    PCHECK(qip(c, 33, &u, 4, NULL) == 0 && u == 2);
+    u = 9; PCHECK(qip(c, 39, &u, 4, NULL) == 0 && u == 5);
+    PCHECK(SetProcessPriorityBoost(c, TRUE) && GetProcessPriorityBoost(c, &b) && b);   /* reached again */
+    /* bug: the NtSuspendProcess and the DuplicateHandle that had failed were done now */
+    PCHECK(SuspendThread(pi.hThread) == 1 && ResumeThread(pi.hThread) == 2);
+    PCHECK(GetProcessHandleCount(c, &now) && now == handles);
+    PCHECK(ResumeThread(pi.hThread) == 1);
+    TerminateProcess(c, 0); WaitForSingleObject(c, 5000);
+    CloseHandle(pi.hThread); CloseHandle(c);
+    printf("%s\n", pfails ? "LINUX STOPPED FAIL" : "LINUX STOPPED OK");
+    return pfails ? 1 : 0;
+}
 static int process_info_tests(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -1753,6 +1811,7 @@ static int topic438_thread_parity_tests(void)
 }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
+    if (argc > 1 && !strcmp(argv[1], "linux-stopped")) return linux_stopped_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
