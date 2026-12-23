@@ -1538,10 +1538,16 @@ struct StreamOverRas final : IStream_ {
         BYTE tmp[16384];
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the program's random access stream or target can drop the last one */
-        /* the same bytes: this stream, a clone, or a second stream on ras (which has one position) */
+        /* the same bytes: this stream or a second one on ras (which has one position), or a clone */
         StreamOverRas *to = *(void **)pstm == *(void **)static_cast<IStream_ *>(this) ? static_cast<StreamOverRas *>(pstm) : nullptr;
         const bool inside = to && to->origin == origin;
-        if (inside) hr = tt_copy_in_stream<IStream_>(this, to->ras == ras ? this : to, cb, &total_rd, &total_wr);
+        if (inside && to->ras == ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
+            uint64_t at = 0, end = 0;
+            if ((hr = ras->get_Position(&at)) >= 0 && (hr = ras->get_Size(&end)) >= 0) {
+                cb = std::min(cb, end > at ? end - at : 0);
+                if ((hr = ras->Seek(at + 2 * cb)) >= 0) total_rd = total_wr = cb;
+            }
+        } else if (inside) hr = tt_copy_in_stream<IStream_>(this, to, cb, &total_rd, &total_wr);
         while (!inside && total_rd < cb) {
             ULONG want = (ULONG)std::min<uint64_t>(cb - total_rd, sizeof(tmp));
             ULONG got = 0, wr = 0;

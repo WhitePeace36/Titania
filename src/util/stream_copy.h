@@ -1,6 +1,6 @@
 #pragma once
-/* IStream::CopyTo inside one stream (to the stream itself or to a clone). Documented: as if all n bytes were read before the
- * first one is written. Piece by piece from the front, one piece would overwrite what the next ones are to read. */
+/* IStream::CopyTo to a clone or to a second stream on the same bytes: as if all n bytes were read before the first one is written
+ * (Win11 26100). To the stream itself Windows' own streams do other things (their CopyTo has it); this is for those not recorded. */
 #include "titania.h"
 #include <algorithm>
 #include <vector>

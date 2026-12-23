@@ -12,7 +12,6 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/call_refs.h"
-#include "util/stream_copy.h"
 #include <vector>
 
 using namespace shl;
@@ -106,9 +105,8 @@ struct FileStream final : IStream_ {
         if (rd && !tt_mem_writable(rd, sizeof(*rd))) return STG_E_INVALIDPOINTER_;
         if (wr && !tt_mem_writable(wr, sizeof(*wr))) return STG_E_INVALIDPOINTER_;
         if (dst && !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
-        if (dst == this) return tt_copy_in_stream<IStream_>(this, this, n, rd, wr);
         uint64_t in = 0, out = 0;
-        std::vector<BYTE> buf(65536);
+        std::vector<BYTE> buf(65536);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n && dst) {

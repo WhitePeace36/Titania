@@ -113,16 +113,16 @@ static int is(IStorage *s, const WCHAR *n, const char *t)
 static void around(int transacted, int foreign)
 {
     DWORD t = transacted ? STGM_TRANSACTED : 0;
-    IStorage *root = docfile(), *a, *b, *p; wrapped w = { { &w_vtbl }, NULL }; IStorage *to; HRESULT h;
+    IStorage *root = docfile(), *a, *b, *p; wrapped w = { { &w_vtbl }, NULL }; IStorage *to; HRESULT h; int k;
     WCHAR nameA[] = L"A", *snb[] = { nameA, NULL }; IID stm = IID_IStream;
     printf("around: %s%s\n", transacted ? "transacted" : "direct", foreign ? ", through the program's own IStorage" : "");
 
-    /* A holds a stream A: beside A it would take A's place, and all of A with it. (What Windows answers is not recorded) */
+    /* A holds a stream A: beside A it would take A's place, and all of A with it. Recorded (sweep218, group storage), as all answers here */
     a = mk(root, L"A"); put(a, L"A", "inner"); put(a, L"B", "beside"); IStorage_Release(a);
     a = op(root, L"A", t); w.in = root; to = foreign ? &w.iface : root;
     h = IStorage_CopyTo(a, 0, NULL, NULL, to);
-    CHECK(h == STG_E_ACCESSDENIED, "copy to the parent = %08lx", (unsigned long)h);
-    CHECK(is(a, L"A", "inner") && is(a, L"B", "beside"), "the source has lost its streams");
+    CHECK(h == STG_E_FILEALREADYEXISTS, "copy to the parent = %08lx", (unsigned long)h);
+    CHECK(is(a, L"A", "inner") && is(a, L"B", "beside") && is(root, L"B", "-"), "the source has lost its streams, or something was copied");
     /* without that stream there is nothing in the way */
     HR(IStorage_CopyTo(a, 0, NULL, snb, to), S_OK);
     CHECK(is(root, L"B", "beside") && is(a, L"A", "inner"), "copy without A");
@@ -135,7 +135,7 @@ static void around(int transacted, int foreign)
     /* one level more: the stream would replace the source's parent */
     p = mk(root, L"P"); put(p, L"own", "parent"); a = mk(p, L"Q"); put(a, L"P", "inner"); IStorage_Release(a); a = op(p, L"Q", t);
     h = IStorage_CopyTo(a, 0, NULL, NULL, to);
-    CHECK(h == STG_E_ACCESSDENIED, "copy to the grandparent = %08lx", (unsigned long)h);
+    CHECK(h == STG_E_FILEALREADYEXISTS, "copy to the grandparent = %08lx", (unsigned long)h);
     CHECK(is(a, L"P", "inner") && is(p, L"own", "parent"), "the source or its parent has lost its streams");
     IStorage_Release(a);
 
@@ -147,15 +147,30 @@ static void around(int transacted, int foreign)
     h = IStorage_MoveElementTo(p, L"own", foreign ? &w.iface : p, L"own", STGMOVE_COPY);
     CHECK(h == STG_E_ACCESSDENIED, "MoveElementTo onto itself = %08lx", (unsigned long)h);
     CHECK(is(p, L"own", "parent"), "MoveElementTo onto itself: the element is gone");
+    /* the same as a move, and with a storage: refused before "it is there already" */
+    a = mk(p, L"sub"); put(a, L"in", "inner"); IStorage_Release(a);
+    for (k = 0; k < 8; k++) {
+        const WCHAR *n = k & 1 ? L"sub" : L"own"; w.in = k & 2 ? p : root;
+        h = IStorage_MoveElementTo(p, n, foreign ? &w.iface : w.in, k & 2 ? n : L"P", k & 4 ? STGMOVE_MOVE : STGMOVE_COPY);
+        CHECK(h == STG_E_ACCESSDENIED, "MoveElementTo(%ls) %s, %s = %08lx", n, k & 2 ? "onto itself" : "over the source's storage", k & 4 ? "MOVE" : "COPY", (unsigned long)h);
+        a = op(p, L"sub", 0); CHECK(is(p, L"own", "parent") && a && is(a, L"in", "inner"), "MoveElementTo(%ls), %d: the source is gone", n, k); if (a) IStorage_Release(a);
+    }
     IStorage_Release(p);
 
-    /* A holds a storage A: it is merged into the source while that is being read */
+    /* a storage onto itself and into its own child */
+    a = mk(root, L"I"); put(a, L"s", "text"); b = mk(a, L"child"); IStorage_Release(b); IStorage_Release(a); a = op(root, L"I", t); b = op(a, L"child", 0);
+    for (k = 0; k < 2; k++) {
+        w.in = k ? b : a; h = IStorage_CopyTo(a, 0, NULL, NULL, foreign ? &w.iface : w.in);
+        CHECK(h == STG_E_ACCESSDENIED && is(a, L"s", "text") && is(b, L"s", "-"), "copy %s = %08lx, or the source has changed", k ? "into its own child" : "onto itself", (unsigned long)h);
+    }
+    IStorage_Release(b); IStorage_Release(a);
+
+    /* M holds a storage M: it would be merged into the source, and nothing is copied */
     a = mk(root, L"M"); b = mk(a, L"M"); put(b, L"x", "new"); IStorage_Release(b); put(a, L"x", "old"); IStorage_Release(a); a = op(root, L"M", t); w.in = root;
     h = IStorage_CopyTo(a, 0, NULL, NULL, to);
-    if (foreign) CHECK(h == STG_E_ACCESSDENIED && is(a, L"x", "old"), "merge into the source = %08lx", (unsigned long)h);   /* it is open */
-    else CHECK(h == S_OK && is(root, L"x", "old"), "merge into the source = %08lx: \"old\" is nowhere any more", (unsigned long)h);
+    CHECK(h == STG_E_ACCESSDENIED && is(a, L"x", "old") && is(root, L"x", "-"), "merge into the source = %08lx, or something was copied", (unsigned long)h);
     IStorage_Release(a);
-    if (!foreign) { CHECK((a = op(root, L"M", 0)) && is(a, L"x", "new"), "merged"); if (a) IStorage_Release(a); }
+    a = op(root, L"M", 0); b = a ? op(a, L"M", 0) : NULL; CHECK(b && is(a, L"x", "old") && is(b, L"x", "new"), "M has changed"); if (b) IStorage_Release(b); if (a) IStorage_Release(a);
 
     /* documented: a storage that is there already keeps what the source does not have */
     { IStorage *other = docfile(); a = mk(other, L"S"); put(a, L"kept", "kept"); put(a, L"both", "older"); IStorage_Release(a);
@@ -186,23 +201,38 @@ static void thrown(void)
     CHECK(DeleteFileW(file), "the file is still open: error %lu", GetLastError());
 }
 
-/* IStream::CopyTo in one stream: documented as if all bytes were read first and written then */
+/* IStream::CopyTo of a stream onto itself. Recorded (sweep218, group stream, *.itself.*): a docfile stream copies pieces of 8192 bytes
+ * and reads what it has written, no more than there was; a file stream does so with 65536, to the end; the memory streams and
+ * those over a random access stream move their position and change nothing. AT_ONCE: not recorded, all bytes are read first */
 #define BIG 200000
-static BYTE pat[BIG], got_[4 * BIG];
-static void same_stream(IStream *s, IStream *ahead, const char *what)
+enum { AT_ONCE, NOTHING, DOCFILE, BY_64K };
+static BYTE pat[BIG], got_[4 * BIG], want_[4 * BIG];
+static void onto_itself(IStream *s, IStream *same, ULONG at, ULONG n, int how, const char *what)
 {
-    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w, pos; ULONG got = 0; int k;
+    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER c, r, w, pos; ULONG got = 0, size = BIG, end = at, done = 0, k; HRESULT h, want = S_OK;
     for (k = 0; k < BIG; k++) pat[k] = (BYTE)(k * 7 + (k >> 8) + (k >> 16));
-    IStream_Seek(s, z, STREAM_SEEK_SET, NULL); n.QuadPart = 0; IStream_SetSize(s, n);
-    HR(IStream_Write(s, pat, BIG, &got), S_OK); IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
-    n.QuadPart = 3 * BIG; r.QuadPart = w.QuadPart = 7;
-    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK);
-    CHECK(r.QuadPart == BIG && w.QuadPart == BIG, "%s onto itself: read %lu, written %lu", what, r.LowPart, w.LowPart);
-    IStream_Seek(s, z, STREAM_SEEK_CUR, &pos); CHECK(pos.QuadPart == 2 * BIG, "%s: position %lu", what, pos.LowPart);
+    c.QuadPart = 0; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_SetSize(s, c); HR(IStream_Write(s, pat, BIG, &got), S_OK);
+    memset(want_, 0, sizeof want_); memcpy(want_, pat, BIG);
+    if (how != BY_64K && n > BIG - at) n = BIG - at;
+    while (done < n) {
+        k = how == DOCFILE ? 8192 : how == BY_64K ? 65536 : n; if (k > n - done) k = n - done;
+        if (end + k > size) { if (how == DOCFILE) { want = STG_E_READFAULT; end = size; break; } if (end >= size) break; k = size - end; }
+        if (how != NOTHING) { memcpy(want_ + end + k, want_ + end, k); if (end + 2 * k > size) size = end + 2 * k; }
+        end += 2 * k; done += k;
+    }
+    z.LowPart = at; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); c.QuadPart = at + n > BIG || n == BIG - at ? 3 * BIG : n; r.QuadPart = w.QuadPart = 7;
+    h = IStream_CopyTo(s, same, c, &r, &w); z.LowPart = 0; IStream_Seek(s, z, STREAM_SEEK_CUR, &pos);
     IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Read(s, got_, sizeof got_, &got);
-    CHECK(got == 2 * BIG && !memcmp(got_, pat, BIG) && !memcmp(got_ + BIG, pat, BIG), "%s onto itself: bytes lost (size %lu)", what, got);
+    CHECK(h == want && r.QuadPart == done && w.QuadPart == done && pos.QuadPart == end, "%s onto itself from %lu = %08lx, read %lu, written %lu, position %lu; want %08lx, %lu, %lu", what, at, (unsigned long)h, r.LowPart, w.LowPart, pos.LowPart, (unsigned long)want, done, end);
+    CHECK(got == size && !memcmp(got_, want_, size), "%s onto itself from %lu: bytes lost, or others (size %lu, want %lu)", what, at, got, size);
+}
+static void same_stream(IStream *s, IStream *ahead, const char *what, int how)
+{
+    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w, pos; ULONG got = 0;
+    onto_itself(s, s, 0, BIG, how, what); onto_itself(s, s, 1000, 30000, how, what); onto_itself(s, s, 1000, BIG, how, what); onto_itself(s, s, BIG - 10, 100, how, what);
     if (!ahead) return;
-    n.QuadPart = BIG; IStream_SetSize(s, n); IStream_Seek(s, z, STREAM_SEEK_SET, NULL); z.LowPart = 1000; IStream_Seek(ahead, z, STREAM_SEEK_SET, NULL); z.LowPart = 0;
+    n.QuadPart = BIG; IStream_SetSize(s, n); IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Write(s, pat, BIG, &got);
+    IStream_Seek(s, z, STREAM_SEEK_SET, NULL); z.LowPart = 1000; IStream_Seek(ahead, z, STREAM_SEEK_SET, NULL); z.LowPart = 0;
     n.QuadPart = 3 * BIG;
     HR(IStream_CopyTo(s, ahead, n, &r, &w), S_OK);
     CHECK(r.QuadPart == BIG && w.QuadPart == BIG, "%s to a clone: read %lu, written %lu", what, r.LowPart, w.LowPart);
@@ -220,12 +250,13 @@ static void streams(void)
 {
     IStorage *root = docfile(); IStream *s = NULL, *c = NULL; WCHAR dir[MAX_PATH], file[MAX_PATH];
     HR(IStorage_CreateStream(root, L"s", RW_EX, 0, 0, &s), S_OK); HR(IStream_Clone(s, &c), S_OK);
-    same_stream(s, c, "docfile stream"); IStream_Release(c); IStream_Release(s); IStorage_Release(root);
+    same_stream(s, c, "docfile stream", DOCFILE); IStream_Release(c); IStream_Release(s); IStorage_Release(root);
     HR(CreateStreamOnHGlobal(NULL, TRUE, &s), S_OK); HR(IStream_Clone(s, &c), S_OK);
-    same_stream(s, c, "HGLOBAL stream"); IStream_Release(c); IStream_Release(s);
+    same_stream(s, c, "HGLOBAL stream", NOTHING); IStream_Release(c); IStream_Release(s);
     GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file);
     HR(SHCreateStreamOnFileW(file, STGM_READWRITE | STGM_CREATE, &s), S_OK);
-    same_stream(s, NULL, "file stream"); IStream_Release(s); DeleteFileW(file);
+    same_stream(s, NULL, "file stream", BY_64K); IStream_Release(s); DeleteFileW(file);
+    s = SHCreateMemStream(NULL, 0); HR(IStream_Clone(s, &c), S_OK); same_stream(s, c, "SHCreateMemStream", NOTHING); IStream_Release(c); IStream_Release(s);
     { HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, 2 * BIG); LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w; ULONG got = 0;   /* two streams on one HGLOBAL */
       HR(CreateStreamOnHGlobal(h, FALSE, &s), S_OK); HR(CreateStreamOnHGlobal(h, FALSE, &c), S_OK);
       HR(IStream_Write(s, pat, BIG, &got), S_OK); IStream_Seek(s, z, STREAM_SEEK_SET, NULL); z.LowPart = 1000; IStream_Seek(c, z, STREAM_SEEK_SET, NULL); z.LowPart = 0;
@@ -248,11 +279,11 @@ static HRESULT WINAPI sk_write(IStream *i, const void *b, ULONG n, ULONG *done)
     if (done) *done = 0;
     if (++s->writes > 1 && s->fail) return STG_E_MEDIUMFULL;
     if (s->raise) RaiseException(0xE0001440, 0, 0, NULL);
-    if (s->half) n /= 2;
+    if (s->half) n = s->half == 2 ? 0 : n / 2;
     if (s->in) h = IStream_Write(s->in, b, n, &w);
     else if (s->at + n <= sizeof got_) { memcpy(got_ + s->at, b, w = n); s->at += n; }
     if (done) *done = w;
-    return h;
+    return s->half == 3 ? STG_E_MEDIUMFULL : h;
 }
 static HRESULT WINAPI sk_seek(IStream *i, LARGE_INTEGER a, DWORD o, ULARGE_INTEGER *p) { (void)a; (void)o; if (p) p->QuadPart = sk(i)->at; return S_OK; }
 static HRESULT WINAPI sk_setsize(IStream *i, ULARGE_INTEGER n) { (void)i; (void)n; return S_OK; }
@@ -264,12 +295,14 @@ static HRESULT WINAPI sk_stat(IStream *i, STATSTG *s, DWORD f) { (void)i; (void)
 static HRESULT WINAPI sk_clone(IStream *i, IStream **o) { (void)i; *o = NULL; return E_NOTIMPL; }
 static IStreamVtbl sk_vtbl = { sk_qi, sk_addref, sk_release, sk_read, sk_write, sk_seek, sk_setsize, sk_copyto, sk_commit, sk_revert, sk_lock, sk_lock, sk_stat, sk_clone };
 
-/* a move through the program's IStorage whose streams take only half of each write: the copy is cut short, so the source stays */
+/* through the program's IStorage whose streams take half of each write (1), nothing (2), or half and say so (3): the source stays
+ * whole, and the cut element does not stay in the target. Recorded (sweep218, group half) */
+static int half;
 static HRESULT WINAPI w_mkhalf(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStream **o)
 {
     static sink s; IStream *in = NULL; HRESULT h = IStorage_CreateStream(INNER(i), n, m, a, b, &in);
     if (h) return h;
-    memset(&s, 0, sizeof s); s.iface.lpVtbl = &sk_vtbl; s.refs = 1; s.in = in; s.half = 1; *o = &s.iface; return S_OK;
+    memset(&s, 0, sizeof s); s.iface.lpVtbl = &sk_vtbl; s.refs = 1; s.in = in; s.half = half; *o = &s.iface; return S_OK;
 }
 static IStorageVtbl half_vtbl;
 static ULONG WINAPI w_subrelease(IStorage *i) { if (INNER(i)) IStorage_Release(INNER(i)); INNER(i) = NULL; return 0; }
@@ -278,24 +311,30 @@ static HRESULT WINAPI w_mksub(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, D
     static IStorageVtbl vtbl; static wrapped sub; HRESULT h = IStorage_CreateStorage(INNER(i), n, m, a, b, &sub.in);
     vtbl = half_vtbl; vtbl.Release = w_subrelease; sub.iface.lpVtbl = &vtbl; *o = h ? NULL : &sub.iface; return h;
 }
+static int empty(IStorage *s) { IEnumSTATSTG *e = NULL; STATSTG st; ULONG n = 0; IStorage_EnumElements(s, 0, NULL, 0, &e); if (IEnumSTATSTG_Next(e, 1, &st, &n) == S_OK) CoTaskMemFree(st.pwcsName); IEnumSTATSTG_Release(e); return !n; }
 static void short_move(void)
 {
-    wrapped w = { { &half_vtbl }, NULL }; IStorage *from = docfile(), *to = docfile(), *a; IStream *s = NULL; STATSTG st; ULONG n = 0; HRESULT h; int k;
+    static const char *const how[] = { "MoveElementTo(stream), MOVE", "MoveElementTo(stream), COPY", "MoveElementTo(storage), MOVE", "MoveElementTo(storage), COPY", "CopyTo" };
+    wrapped w = { { &half_vtbl }, NULL }; IStorage *from = docfile(), *to = docfile(), *a; IStream *s = NULL; ULONG n = 0; HRESULT h; int k;
     half_vtbl = w_vtbl; half_vtbl.CreateStream = w_mkhalf; half_vtbl.CreateStorage = w_mksub; w.in = to;
     for (k = 0; k < BIG; k++) pat[k] = (BYTE)(k * 7 + (k >> 8) + (k >> 16));
     HR(IStorage_CreateStream(from, L"s", RW_EX, 0, 0, &s), S_OK); HR(IStream_Write(s, pat, BIG, &n), S_OK); IStream_Release(s);
-    h = IStorage_MoveElementTo(from, L"s", &w.iface, L"s", STGMOVE_MOVE); s = NULL; memset(&st, 0, sizeof st);
-    if (!IStorage_OpenStream(from, L"s", NULL, RW_EX, 0, &s)) { IStream_Read(s, got_, sizeof got_, &n); IStream_Release(s); } else n = 0;
-    CHECK(h == STG_E_MEDIUMFULL && n == BIG && !memcmp(got_, pat, BIG), "MoveElementTo through a stream that takes half = %08lx, the source has %lu bytes", (unsigned long)h, n);
     a = mk(from, L"A"); put(a, L"in", "precious"); IStorage_Release(a);   /* and one floor below */
-    h = IStorage_MoveElementTo(from, L"A", &w.iface, L"A", STGMOVE_MOVE); a = op(from, L"A", 0);
-    CHECK(h == STG_E_MEDIUMFULL && is(a, L"in", "precious"), "MoveElementTo of a storage through streams that take half = %08lx, the source is %s", (unsigned long)h, a ? "there" : "gone");
-    if (a) IStorage_Release(a);
+    for (half = 1; half <= 3; half++) for (k = 0; k < 5; k++) {
+        HRESULT want = half == 3 ? STG_E_MEDIUMFULL : STG_E_WRITEFAULT;
+        h = k == 4 ? IStorage_CopyTo(from, 0, NULL, NULL, &w.iface) : IStorage_MoveElementTo(from, k & 2 ? L"A" : L"s", &w.iface, L"new", k & 1 ? STGMOVE_COPY : STGMOVE_MOVE);
+        CHECK(h == want, "%s, target %d = %08lx, want %08lx", how[k], half, (unsigned long)h, (unsigned long)want);
+        s = NULL; n = 0; if (!IStorage_OpenStream(from, L"s", NULL, RW_EX, 0, &s)) { IStream_Read(s, got_, sizeof got_, &n); IStream_Release(s); }
+        a = op(from, L"A", 0);
+        CHECK(n == BIG && !memcmp(got_, pat, BIG) && a && is(a, L"in", "precious"), "%s, target %d: the source has %lu bytes, its storage is %s", how[k], half, n, a ? "there" : "gone");
+        CHECK(empty(to), "%s, target %d: a cut element is there", how[k], half);
+        if (a) IStorage_Release(a);
+    }
     IStorage_Release(from); IStorage_Release(to);
 }
 
 /* a transacted storage in a file that is open in direct mode: a commit that finds the disk full changes nothing, and
- * works once there is room (documented: only STGC_OVERWRITE may lose the old version) */
+ * works once there is room */
 static void full_disk(void)
 {
     static disk d = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF };
@@ -331,11 +370,42 @@ static void full_disk(void)
     }
     free(full); free(d.p);
 }
+/* STGC_OVERWRITE too, which needs no room to write over a stream. Recorded (sweep218, group full: *.STGC_OVERWRITE.room_0, *.STGC_CONSOLIDATE.*) */
+static void full_overwrite(int transacted, int small)
+{
+    static disk d = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF }, c = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF };
+    IStorage *root = NULL, *t, *r2 = NULL; IStream *s = NULL; ULONG got = 0; HRESULT h, want = small ? STG_E_MEDIUMFULL : S_OK; int k; BYTE was;
+    memset(pat, 'o', 20000); d.room = 0x7FFFFFFF; d.size = 0;
+    HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | RW_EX, 0, &root), S_OK); t = mk(root, L"S"); put(t, L"gone", "gone");
+    HR(IStorage_CreateStream(t, L"old", RW_EX, 0, 0, &s), S_OK); IStream_Write(s, pat, 20000, &got); IStream_Release(s); IStorage_Release(t); IStorage_Release(root);
+    HR(StgOpenStorageOnILockBytes(&d.iface, NULL, RW_EX | (transacted ? STGM_TRANSACTED : 0), NULL, 0, &root), S_OK); t = op(root, L"S", STGM_TRANSACTED);
+    memset(got_, 'n', 20000); if (small) { HR(IStorage_CreateStream(t, L"new", RW_EX, 0, 0, &s), S_OK); } else HR(IStorage_OpenStream(t, L"old", NULL, RW_EX, 0, &s), S_OK);
+    HR(IStream_Write(s, got_, small ? 100 : 20000, &got), S_OK); IStream_Release(s);
+    d.room = d.size;
+    if (transacted) { HR(IStorage_Commit(t, STGC_CONSOLIDATE), 0x00030206 /* STG_S_CANNOTCONSOLIDATE: not the file's */); HR(IStorage_Commit(t, STGC_OVERWRITE), S_OK); }
+    h = IStorage_Commit(transacted ? root : t, STGC_OVERWRITE); CHECK(h == want, "Commit(STGC_OVERWRITE) on a full disk, %d %d = %08lx, want %08lx", transacted, small, (unsigned long)h, (unsigned long)want);
+    for (k = 0; k < 2; k++) {
+        free(c.p); c.p = malloc(d.size); memcpy(c.p, d.p, c.size = d.size); was = k || !small ? 'n' : 'o'; r2 = NULL;
+        HR(StgOpenStorageOnILockBytes(&c.iface, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &r2), S_OK);
+        if (r2) {
+            IStorage *t2 = NULL; IStorage_OpenStorage(r2, L"S", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &t2); s = NULL; got = 0;
+            if (t2) IStorage_OpenStream(t2, L"old", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &s);
+            if (s) { IStream_Read(s, got_, sizeof got_, &got); IStream_Release(s); }
+            memset(want_, small ? 'o' : 'n', 20000);
+            CHECK(got == 20000 && !memcmp(got_, want_, got) && is(t2, L"gone", "gone"), "Commit(STGC_OVERWRITE) on a full disk, %d %d: %s", transacted, small, k ? "after the second commit" : "the old version is gone");
+            s = NULL; if (small && t2) { h = IStorage_OpenStream(t2, L"new", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &s); if (s) IStream_Release(s); CHECK(!h == (was == 'n'), "the new stream, %d: %08lx", k, (unsigned long)h); }
+            if (t2) IStorage_Release(t2);
+            IStorage_Release(r2);
+        }
+        d.room = 0x7FFFFFFF; if (!k) HR(IStorage_Commit(transacted ? root : t, STGC_OVERWRITE), S_OK);
+    }
+    IStorage_Release(t); IStorage_Release(root); free(d.p); d.p = NULL; free(c.p); c.p = NULL;
+}
 static void storage(void)
 {
     int k; for (k = 0; k < 4; k++) around(k & 1, k >> 1);
     thrown();
-    streams(); full_disk();
+    streams(); full_disk(); for (k = 0; k < 4; k++) full_overwrite(k & 1, k >> 1);
     short_move();
 }
 
@@ -386,11 +456,82 @@ static void wizard(void **vt, void *r)
     h = RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS L"\\Implemented Categories\\" LIB, 0, KEY_READ, &k); if (!h) RegCloseKey(k);
     CHECK(!h && !RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS L"\\Implemented Categories\\" CLS, 0, KEY_READ, &k) && !RegCloseKey(k), "a category of the class is missing");
     h = ((run_t)vt[10])(r, s);
-    CHECK(h == S_OK && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS, 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"q1440.Class.1", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Unregister of a wizard's script = %08lx, or the class is still there", (unsigned long)h);
+    /* (the block of a key without subkeys: recorded, sweep219, script.StringUnregister.missing_then_there.no_child and both_there) */
+    CHECK(h == (HRESULT)EXC && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"CLSID\\" CLS, 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND && RegOpenKeyExW(HKEY_CLASSES_ROOT, L"q1440.Class.1", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Unregister of a wizard's script = %08lx, or the class is still there", (unsigned long)h);
     CHECK(!strcmp(keys_look(L"Software\\Classes\\", names, 1), "1"), "the other class is gone");
     /* the same {GUID} behind a path, and replaced; a block may still follow a name without a space */
     HR(((run_t)vt[9])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); { WCHAR v[8] = L""; DWORD cb = sizeof v; CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Software\\q1440w\\{guid}", NULL, RRF_RT_REG_SZ, NULL, v, &cb) && !wcscmp(v, L"{a}"), "{%%Q%%} = s {a}: no key, or \"%ls\"", v); }
     HR(((run_t)vt[10])(r, L"HKCU{ NoRemove Software{ q1440w{ {%Q%} = s {a} val x = d 1 } } }"), S_OK); CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\q1440w", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "q1440w is still there");
+}
+/* HKCU and HKCR lead to an empty key of our own: with some of these scripts Windows deletes all of HKCU\\Software */
+static HKEY own;
+static void own_roots(int on)
+{
+    static const WCHAR base[] = L"Software\\q1440own";
+    if (!on) { RegOverridePredefKey(HKEY_CURRENT_USER, NULL); RegOverridePredefKey(HKEY_CLASSES_ROOT, NULL); RegCloseKey(own); }
+    RegDeleteTreeW(HKEY_CURRENT_USER, base);
+    if (on) { HR(RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &own, NULL), 0); HR(RegOverridePredefKey(HKEY_CURRENT_USER, own), 0); HR(RegOverridePredefKey(HKEY_CLASSES_ROOT, own), 0); }
+}
+static void tree(HKEY r, const WCHAR *p, char *o)
+{
+    HKEY k; DWORD i, n, l; WCHAR nm[100], d[60]; int any = 0; if (RegOpenKeyExW(r, p, 0, KEY_READ, &k)) { strcat(o, "GONE"); return; }
+    strcat(o, "{");
+    for (i = 0; n = 100, l = sizeof d - 2, memset(d, 0, sizeof d), !RegEnumValueW(k, i, nm, &n, NULL, NULL, (BYTE *)d, &l); i++) sprintf(o + strlen(o), "%s%ls=%ls", any++ ? " " : "", nm[0] ? nm : L"(default)", d);
+    for (i = 0; n = 100, !RegEnumKeyExW(k, i, nm, &n, NULL, NULL, NULL, NULL); i++) { sprintf(o + strlen(o), "%s%ls", any++ ? " " : "", nm); tree(k, nm, o); }
+    strcat(o, "}"); RegCloseKey(k);
+}
+/* the scripts and answers of Windows 11 26100 (sweep219, groups script and fixed; x64 and x86 the same). prep: path, path=default value, path!value V */
+static void recorded(void **vt, void *r)
+{
+#define GUW L"{01234567-1440-1440-1440-0123456789AB}"
+#define GU "{01234567-1440-1440-1440-0123456789AB}"
+    static const struct { const char *n; const WCHAR *prep, *s; HRESULT reg; const char *after_reg; HRESULT unreg; const char *after_unreg; } c[] = {
+        { "missing_then_there.no_child", L"Software\\q1440there", L"HKCU { NoRemove Software { q1440miss { } q1440there { } } }", 0, "{Software{q1440miss{} q1440there{}}}", EXC, "{Software{}}" },
+        { "missing_then_there.no_block", L"Software\\q1440there", L"HKCU { NoRemove Software { q1440miss q1440there { } } }", 0, "{Software{q1440miss{} q1440there{}}}", 0, "{Software{q1440there{}}}" },
+        { "missing_NoRemove_then_there", L"Software\\q1440there", L"HKCU { NoRemove Software { NoRemove q1440miss { a { } } q1440there { } } }", 0, "{Software{q1440miss{a{}} q1440there{}}}", EXC, "{Software{q1440there{}}}" },
+        { "there_then_missing", L"Software\\q1440there", L"HKCU { NoRemove Software { q1440there { } q1440miss { InprocServer32 = s 'x' } } }", 0, "{Software{q1440miss{InprocServer32{(default)=x}} q1440there{}}}", EXC, "{Software{}}" },
+        { "both_there", L"Software\\q1440miss\\InprocServer32;Software\\q1440there", L"HKCU { NoRemove Software { q1440miss { InprocServer32 = s 'x' } q1440there { } } }", 0, "{Software{q1440miss{InprocServer32{(default)=x}} q1440there{}}}", EXC, "{Software{}}" },
+        { "there_with_a_foreign_subkey", L"Software\\q1440there\\foreign", L"HKCU { NoRemove Software { q1440there { } } }", 0, "{Software{q1440there{foreign{}}}}", 0, "{Software{q1440there{foreign{}}}}" },
+        { "the_block_around_is_missing", L"other", L"HKCU { NoRemove Software { q1440there { } } }", 0, "{other{} Software{q1440there{}}}", 0, "{other{}}" },
+        { "backslash_in_a_name.no_subkey", L"Software\\q1440x", L"HKCU { 'Software\\q1440x' { } }", EXC, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
+        { "NoRemove_with_a_default_value", L"Software\\q1440x=old", L"HKCU { NoRemove Software { NoRemove q1440x = s 'v' } }", 0, "{Software{q1440x{(default)=v}}}", 0, "{Software{q1440x{(default)=old}}}" },
+        { "NoRemove_with_a_default_value.and_a_block", L"Software\\q1440x=old", L"HKCU { NoRemove Software { NoRemove q1440x = s 'v' { } } }", 0, "{Software{q1440x{(default)=v}}}", EXC, "{Software{q1440x{(default)=old}}}" },
+        { "NoRemove_with_val.missing_value", L"Software\\q1440x=old", L"HKCU { NoRemove Software { NoRemove q1440x { val V = s 'x' } q1440y { } } }", 0, "{Software{q1440x{(default)=old V=x} q1440y{}}}", EXC, "{Software{q1440x{(default)=old}}}" },
+        { "plain_with_val.foreign_subkey", L"Software\\q1440x\\foreign;Software\\q1440x!old;Software\\q1440x=old", L"HKCU { NoRemove Software { q1440x = s 'v' { val V = s 'x' } } }", 0, "{Software{q1440x{V=x (default)=v foreign{}}}}", 0, "{Software{q1440x{(default)=old foreign{}}}}" },
+        { "plain_with_val", L"Software\\q1440x!old;Software\\q1440x=old", L"HKCU { NoRemove Software { q1440x = s 'v' { val V = s 'x' } } }", 0, "{Software{q1440x{V=x (default)=v}}}", 0, "{Software{}}" },
+        { "Delete.missing", L"Software", L"HKCU { Delete MissingKeyQ1440 }", 0, "{Software{}}", 0, "{Software{}}" },
+        { "Delete.missing.in_Software", L"Software", L"HKCU { NoRemove Software { Delete MissingKeyQ1440 } }", 0, "{Software{}}", EXC, "{Software{}}" },
+        { "Delete.missing.then_another", L"Software;q1440y", L"HKCU { Delete MissingKeyQ1440 q1440y { } }", 0, "{q1440y{} Software{}}", 0, "{q1440y{} Software{}}" },
+        { "Delete.there.in_Software", L"Software\\q1440x", L"HKCU { NoRemove Software { Delete q1440x } }", 0, "{Software{}}", 0, "{Software{}}" },
+        { "Delete.there_with_a_subkey.in_Software", L"Software\\q1440x\\c", L"HKCU { NoRemove Software { Delete q1440x } }", 0, "{Software{}}", EXC, "{Software{q1440x{c{}}}}" },
+        { "Delete.with_a_block", L"q1440x\\c", L"HKCU { Delete q1440x { } }", 0, "{}", 0, "{q1440x{c{}}}" },
+        { "Delete.with_a_block.no_subkey", L"q1440x", L"HKCU { Delete q1440x { } }", 0, "{}", EXC, "{}" },
+        { "wizard.HKCR.unquoted_GUID.there", L"CLSID\\other;CLSID\\" GUW L"\\foreign;CLSID\\" GUW L"=old", L"HKCR { NoRemove CLSID { ForceRemove " GUW L" = s 'x' { InprocServer32 = s 'a.dll' { val ThreadingModel = s 'Both' } ProgID = s 'q.1' } } }", 0, "{CLSID{other{} " GU "{(default)=x InprocServer32{(default)=a.dll ThreadingModel=Both} ProgID{(default)=q.1}}}}", 0, "{CLSID{other{} " GU "{(default)=old foreign{}}}}" },
+        { "wizard.HKCR.unquoted_GUID.no_word", L"CLSID\\other;CLSID\\" GUW L"=old", L"HKCR { NoRemove CLSID { " GUW L" = s 'x' { InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{(default)=x InprocServer32{(default)=a.dll}}}}", EXC, "{CLSID{other{}}}" },
+        { "no_closing_brace", L"Software", L"HKCU { NoRemove Software { q1440x { }", EXC, "{Software{}}", EXC, "{Software{}}" },
+        /* not recorded, ours: a refused script takes away what it has made, not what was there */
+        { "no_closing_brace.there", L"Software\\q1440x\\c", L"HKCU { NoRemove Software { q1440x { new { a } }", EXC, "{Software{q1440x{c{}}}}", EXC, "{Software{q1440x{c{}}}}" },
+        /* Windows deletes Software here (empty_name.inside_Software) */
+        { "empty_name.inside_Software", L"Software\\q1440x", L"HKCU { NoRemove Software { '' { } } }", 0, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
+    };
+    static const WCHAR *const names[] = { L"Software", L"SYSTEM", L"SECURITY", L"SAM", L"Hardware", L"AppID", L"CLSID", L"TypeLib", L"Interface", L"FileType", L"Mime", L"Component Categories", L"q1440other" };
+    char have[1200], want[200]; WCHAR p[300], *q, *n; HRESULT h, hw; int i, u; HKEY k;
+    for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
+        own_roots(1); wcscpy(p, c[i].prep);
+        for (q = p; q; q = n) {
+            WCHAR *v = wcspbrk(q, L"=!;"), kind = v ? *v : 0; if (v) *v++ = 0; n = kind == L';' ? v : NULL; if (kind && !n) { n = wcschr(v, L';'); if (n) *n++ = 0; }
+            HR(RegCreateKeyExW(own, q, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); if (kind && kind != L';') RegSetValueExW(k, kind == L'!' ? L"V" : NULL, 0, REG_SZ, (const BYTE *)v, (DWORD)(wcslen(v) + 1) * 2); RegCloseKey(k);
+        }
+        h = ((run_t)vt[u ? 10 : 9])(r, c[i].s); have[0] = 0; tree(own, NULL, have); own_roots(0); hw = u ? c[i].unreg : c[i].reg;
+        CHECK(h == hw && !strcmp(have, u ? c[i].after_unreg : c[i].after_reg), "%s %s = %08lx, %s; want %08lx, %s", u ? "Unregister" : "Register", c[i].n, (unsigned long)h, have, (unsigned long)hw, u ? c[i].after_unreg : c[i].after_reg);
+    }
+    /* ForceRemove and Delete spare CLSID and TypeLib, nothing else */
+    for (i = 0; i < 13; i++) for (u = 0; u < 4; u++) {
+        own_roots(1); _snwprintf(p, 300, L"%ls\\m", names[i]); HR(RegCreateKeyExW(own, p, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); RegCloseKey(k);
+        _snwprintf(p, 300, u & 1 ? L"%ls { Delete '%ls' }" : L"%ls { ForceRemove '%ls' { } }", u & 2 ? L"HKCR" : L"HKCU", names[i]); h = ((run_t)vt[9])(r, p); have[0] = 0; tree(own, NULL, have); own_roots(0);
+        if (i == 6 || i == 7) sprintf(want, "{%ls{m{}}}", names[i]); else if (u & 1) strcpy(want, "{}"); else sprintf(want, "{%ls{}}", names[i]);
+        CHECK(h == S_OK && !strcmp(have, want), "Register %ls = %08lx, %s; want %s", p, (unsigned long)h, have, want);
+    }
 }
 static void atl(void)
 {
@@ -416,7 +557,7 @@ static void atl(void)
         { L"Delete '\\'", EXC, "11111", EXC, "11111" },
         { L"'%P%'", 0, "11111", EXC, "11111" },
         { L"NoRemove Software { ForceRemove '%P%' { } }", EXC, "11111", EXC, "11111" },
-        { L"ForceRemove Software { }", 0, "11111", 0, "11111" },
+        { L"ForceRemove Software { }", 0, "11011", 0, "11111" },            /* recorded (sweep219, fixed.*.StringRegister.ForceRemove.Software) */
         { L"ForceRemove TypeLib { }", 0, "11111", 0, "11111" },
         { L"Delete TypeLib", 0, "11111", EXC, "11111" },
         { L"Software { q1440new { val a = s 'b' } }", 0, "11111", 0, "11111" },   /* a forgotten NoRemove */
@@ -430,13 +571,16 @@ static void atl(void)
     HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"Q", L"guid"), S_OK);
     for (root = 0; root < 2; root++) for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
         const WCHAR *base = root ? L"Software\\Classes\\" : L""; WCHAR s[300]; const char *want = u ? c[i].after_unreg : c[i].after_reg; HRESULT hw = u ? c[i].unreg : c[i].reg;
+        if (!root) own_roots(1);
         keys_make(base, names, 5);
         _snwprintf(s, 300, L"%ls { %ls }", root ? L"HKCR" : L"HKCU", c[i].s);
         h = ((run_t)vt[u ? 10 : 9])(r, s);   /* StringUnregister : StringRegister */
         have = keys_look(base, names, 5);
+        if (!root) own_roots(0);
         CHECK(h == hw && !strcmp(have, want), "%s %ls = %08lx, keys %s; want %08lx, %s", u ? "Unregister" : "Register", s, (unsigned long)h, have, (unsigned long)hw, want);
     }
-    /* unregistering skips a Delete whose key is not there, as before (question 246: Windows' answer is not recorded) */
+    recorded(vt, r);
+    /* unregistering skips a Delete whose key is not there. (Delete.missing.in_Software above fails, for there Software has no subkeys) */
     HR(((run_t)vt[10])(r, L"HKCU { Delete q1440missing NoRemove Software { Delete q1440missing } NoRemove q1440missing { Delete 'c' } q1440mine }"), S_OK);
     wizard(vt, r);
     /* a script in a file can have a NUL in a name; the registry functions end the name there */
@@ -469,10 +613,17 @@ static void cert(void)
         { L"\\\\", 0x80070057, "111111", 0x80070057, "111111" }, { L"q1440missing", 2, "111111", 0, "111111" },
         { L".", 2, "111111", 0, "111111" }, { L"/", 2, "111111", 0, "111111" },
     };
-    static const struct { const WCHAR *sys, *phys; BOOL ok; const char *after; } ph[] = {   /* (the refusals are not recorded: ours) */
-        { L"q1440a", L"\\", FALSE, "111111" }, { L"q1440a", L"p\\", FALSE, "111111" }, { L"\\", L"p", FALSE, "111111" }, { L"q1440a\\", L"p", FALSE, "111111" },
-        { L"q1440a", L"..", FALSE, "111111" }, { L"q1440a", L"p", TRUE, "111110" },
+    /* recorded (sweep219, group cert). phys: which of PhysicalStores, \\r, \\p and \\p\\sub are there; open: CertOpenStore(PHYSICAL_W, DELETE) */
+    static const struct { const WCHAR *sys, *phys; DWORD err; const char *after; } ph[] = {
+        { L"q1440a", L"\\", 161, "1111" }, { L"q1440a", L"p\\", 0, "1100" }, { L"\\", L"p", 0x80070057, "1111" }, { L"q1440a\\", L"p", 0x80070057, "1111" },
+        { L"q1440a", L"..", 2, "1111" }, { L"q1440a", L"p", 0, "1100" }, { L"q1440a", L"\\p", 161, "1111" }, { L"q1440a", L"p\\sub", 0, "1110" }, { L"q1440a", L"a\\b", 2, "1111" },
+        { L"q1440a", L"", 0, "0000" }, { L"q1440a", NULL, ERROR_INVALID_PARAMETER, "1000" }, { L"q1440a", L"missing", 2, "1111" }, { L"\\q1440a", L"p", 0x80070057, "1111" }, { L"", L"p", 0x80070057, "1111" },
+        { NULL, L"p", 0x80070057, "1111" }, { L"q1440a\\PhysicalStores", L"p", 0x80070057, "1111" }, { L"missing", L"p", 2, "1111" },
+    }, open[] = {
+        { L"q1440a\\p", NULL, 0, "1100" }, { L"q1440a\\", NULL, 0x80070057, "1111" }, { L"q1440a\\p\\", NULL, 0x80070057, "1111" }, { L"q1440a\\p\\sub", NULL, 0x80070057, "1111" },
+        { L"\\p", NULL, 0x80070057, "1111" }, { L"q1440a", NULL, 0x80070057, "1111" }, { L"q1440a\\missing", NULL, 2, "1111" }, { L"\\", NULL, 0x80070057, "1111" },
     };
+    static const WCHAR *const parts[] = { L"q1440a\\PhysicalStores", L"q1440a\\PhysicalStores\\r", L"q1440a\\PhysicalStores\\p", L"q1440a\\PhysicalStores\\p\\sub" };
     int i, f; const char *have; HKEY k;
     for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (f = 0; f < 3; f++) {
         static const char *const fn[] = { "CertUnregisterSystemStore", "CertOpenStore(SYSTEM_W, DELETE)", "CertOpenStore(SYSTEM_REGISTRY_W, DELETE)" };
@@ -485,16 +636,30 @@ static void cert(void)
         if (f == 2 && !want && c[i].n[0] != L'q') continue;
         if (f == 2 && !want) { _snwprintf(p, 200, L"%ls%ls", base, c[i].n); CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, p, 0, KEY_READ, &k), "%ls is not there", p); RegCloseKey(k); }
     }
-    /* another user's store is named "user\\store" (documented); the user alone would be all of theirs (ours) */
-    static const struct { const WCHAR *n; DWORD err; } us[] = { { L"q1440u", 0x80070057 }, { L"q1440u\\", 0x80070057 }, { L"\\My", 0x80070057 }, { L"q1440u\\My", 2 } };
-    for (i = 0; i < 4; i++) {
+    /* another user's store is named "user\\store" (documented); the user alone would be all of theirs. Recorded (sweep219, group cert) */
+    static const struct { const WCHAR *n; DWORD err; } us[] = { { L"q1440u", 0x80070057 }, { L"q1440u\\", 0x80070057 }, { L"\\My", 0x80070057 }, { L"q1440u\\My", 2 }, { L"q1440u\\My\\x", 53 }, { L"q1440u\\My\\", 0x80070057 }, { L"\\", 0x80070057 }, { L"My", 0x80070057 } };
+    for (i = 0; i < 8; i++) {
         SetLastError(0xBEEF);
         CHECK(!CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_USERS | CERT_STORE_DELETE_FLAG, us[i].n) && GetLastError() == us[i].err, "USERS \"%ls\": error %08lx, want %08lx", us[i].n, GetLastError(), us[i].err);
     }
-    for (i = 0; i < (int)(sizeof ph / sizeof *ph); i++) {
-        BOOL ok; keys_make(base, names, 6);
-        ok = CertUnregisterPhysicalStore(ph[i].sys, CERT_SYSTEM_STORE_CURRENT_USER, ph[i].phys); have = keys_look(base, names, 6);
-        CHECK(ok == ph[i].ok && !strcmp(have, ph[i].after), "CertUnregisterPhysicalStore \"%ls\" \"%ls\" = %d, keys %s; want %d, %s", ph[i].sys, ph[i].phys, ok, have, ph[i].ok, ph[i].after);
+    /* a service's stores: HKLM\\Software\\Microsoft\\Cryptography\\Services\\<service>\\SystemCertificates\\<store>. That store goes, the others stay */
+#define SV L"Software\\Microsoft\\Cryptography\\Services\\q1440u\\SystemCertificates"
+    for (f = 0; f < 2; f++) for (i = 0; i < 9; i++) {
+        const WCHAR *n = i < 8 ? us[i].n : L"q1440u\\missing"; const DWORD want = i == 3 ? 0 : i == 8 ? 2 : us[i].err; BOOL ok = FALSE, my, other; HCERTSTORE s = NULL; DWORD e;
+        HR(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SV L"\\My\\x", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); RegCloseKey(k); HR(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SV L"\\q1440s", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); RegCloseKey(k); SetLastError(0xBEEF);
+        if (f) s = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_SERVICES | CERT_STORE_DELETE_FLAG, n); else ok = CertUnregisterSystemStore(n, CERT_SYSTEM_STORE_SERVICES);
+        e = GetLastError(); my = !RegOpenKeyExW(HKEY_LOCAL_MACHINE, SV L"\\My\\x", 0, KEY_READ, &k); if (my) RegCloseKey(k); other = !RegOpenKeyExW(HKEY_LOCAL_MACHINE, SV L"\\q1440s", 0, KEY_READ, &k); if (other) RegCloseKey(k);
+        CHECK(!s && ok == (!f && !want) && e == (!want && !f ? 2 : want) && my == (want != 0) && other, "%s SERVICES \"%ls\" = %d, error %08lx, My %d, the other store %d", f ? "CertOpenStore" : "CertUnregisterSystemStore", n, ok, e, my, other);
+    }
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Cryptography\\Services\\q1440u");
+    for (f = 0; f < 2; f++) for (i = 0; i < (int)(f ? sizeof open / sizeof *open : sizeof ph / sizeof *ph); i++) {
+        const WCHAR *sys = f ? open[i].sys : ph[i].sys, *phys = f ? NULL : ph[i].phys; const DWORD want = f ? open[i].err : ph[i].err; const char *after = f ? open[i].after : ph[i].after;
+        BOOL ok = FALSE; HCERTSTORE s = NULL; DWORD e; char is_there[5] = ""; int n; keys_make(base, names, 6); keys_make(base, parts, 4); SetLastError(0xBEEF);
+        if (f) s = CertOpenStore(CERT_STORE_PROV_PHYSICAL_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_DELETE_FLAG, sys); else ok = CertUnregisterPhysicalStore(sys, CERT_SYSTEM_STORE_CURRENT_USER, phys);
+        e = GetLastError(); for (n = 0; n < 4; n++) { WCHAR p[200]; _snwprintf(p, 200, L"%ls%ls", base, parts[n]); is_there[n] = '0' + !RegOpenKeyExW(HKEY_CURRENT_USER, p, 0, KEY_READ, &k); if (is_there[n] == '1') RegCloseKey(k); }
+        have = is_there;
+        CHECK(!s && ok == (!f && !want) && e == want && !strcmp(have, after), "%s \"%ls\" \"%ls\" = %d, error %08lx, keys %s; want %08lx, %s", f ? "CertOpenStore(PHYSICAL_W, DELETE)" : "CertUnregisterPhysicalStore", sys ? sys : L"(null)", phys ? phys : L"(null)", ok, e, have, want, after);
+        have = keys_look(base, names, 5); CHECK(!strcmp(have, "11111"), "\"%ls\" \"%ls\": keys %s", sys ? sys : L"(null)", phys ? phys : L"(null)", have);
     }
 }
 
@@ -512,19 +677,19 @@ static void siblings(void)
     FN(HRESULT, CreateRandomAccessStreamOnFile, "shcore.dll", (LPCWSTR, DWORD, REFIID, void **)); FN(HRESULT, CreateStreamOverRandomAccessStream, "shcore.dll", (IUnknown *, REFIID, void **));
     HR(CreateRandomAccessStreamOnFile(file, 1 /* ReadWrite */, &ras_iid, (void **)&u), S_OK);
     if (u) { HR(CreateStreamOverRandomAccessStream(u, &IID_IStream, (void **)&s), S_OK); IUnknown_Release(u); }
-    if (s) { same_stream(s, NULL, "stream over a random access stream"); IStream_Release(s); s = NULL; }
+    if (s) { same_stream(s, NULL, "stream over a random access stream", BY_64K); IStream_Release(s); s = NULL; }   /* over a file: Titania hands out the file stream (question 249) */
     FN(HRESULT, OpenStreamOnFile, "mapi32.dll", (void *, void *, ULONG, const char *, const char *, IStream **));
     HR(OpenStreamOnFile(NULL, NULL, STGM_READWRITE | 0x1000, a, NULL, &s), S_OK);
-    if (s) { same_stream(s, NULL, "MAPI file stream"); IStream_Release(s); s = NULL; }
+    if (s) { same_stream(s, NULL, "MAPI file stream", AT_ONCE); IStream_Release(s); s = NULL; }
     DeleteFileW(file);
     FN(HRESULT, MimeOleCreateVirtualStream, "inetcomm.dll", (IStream **));
     HR(MimeOleCreateVirtualStream(&s), S_OK);
-    if (s) { same_stream(s, NULL, "MIME virtual stream"); IStream_Release(s); s = NULL; }
+    if (s) { same_stream(s, NULL, "MIME virtual stream", AT_ONCE); IStream_Release(s); s = NULL; }
     FN(HRESULT, MFCreateTempFile, "mfplat.dll", (int, int, int, IUnknown **)); FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IUnknown *, IStream **));
     FN(HRESULT, MFStartup, "mfplat.dll", (ULONG, DWORD)); FN(HRESULT, MFShutdown, "mfplat.dll", (void));
     HR(MFStartup(0x20070, 0), S_OK); u = NULL; HR(MFCreateTempFile(3 /* read and write */, 4 /* delete if there */, 0, &u), S_OK);
     if (u) { HR(MFCreateStreamOnMFByteStream(u, &s), S_OK); IUnknown_Release(u); }
-    if (s) { same_stream(s, NULL, "stream on a media byte stream"); IStream_Release(s); }
+    if (s) { same_stream(s, NULL, "stream on a media byte stream", AT_ONCE); IStream_Release(s); }
     MFShutdown();
 
     /* names that stand for the key above */
@@ -545,15 +710,8 @@ static void fill(IStream *s)
     n.QuadPart = 0; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_SetSize(s, n);
     HR(IStream_Write(s, pat, BIG, &got), S_OK); CHECK(got == BIG, "wrote %lu", got); IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
 }
-/* s to a second stream that has its data and its position: as s onto itself, the bytes go behind those that were read */
-static void one_position(IStream *s, IStream *same, const char *what)
-{
-    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w; ULONG got = 0;
-    fill(s); n.QuadPart = 3 * BIG; r.QuadPart = w.QuadPart = 7;
-    HR(IStream_CopyTo(s, same, n, &r, &w), S_OK);
-    IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Read(s, got_, sizeof got_, &got);
-    CHECK(r.QuadPart == BIG && w.QuadPart == BIG && got == 2 * BIG && !memcmp(got_, pat, BIG) && !memcmp(got_ + BIG, pat, BIG), "%s: bytes lost (read %lu, written %lu, size %lu)", what, r.LowPart, w.LowPart, got);
-}
+/* s to a second stream that has its data and its position: as s onto itself */
+static void one_position(IStream *s, IStream *same, const char *what, int how) { onto_itself(s, same, 0, BIG, how, what); }
 /* the target leaves the copy with an exception: nothing holds s any more */
 static void raised(IStream *s, const char *what)
 {
@@ -623,14 +781,14 @@ static void media(void)
     FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IMFByteStream *, IStream **)); FN(HRESULT, MFCreateMFByteStreamOnStream, "mfplat.dll", (IStream *, IMFByteStream **));
     HR(MFStartup(0x20070, 0), S_OK); by.iface.lpVtbl = &by_vtbl;
     HR(MFCreateStreamOnMFByteStream(&by.iface, &s), S_OK); HR(IStream_Clone(s, &c), S_OK);
-    one_position(s, c, "media stream to its clone"); IStream_Release(c);
-    HR(MFCreateStreamOnMFByteStream(&by.iface, &c), S_OK); one_position(s, c, "media stream to a second one"); IStream_Release(c);
+    one_position(s, c, "media stream to its clone", AT_ONCE); IStream_Release(c);
+    HR(MFCreateStreamOnMFByteStream(&by.iface, &c), S_OK); one_position(s, c, "media stream to a second one", AT_ONCE); IStream_Release(c);
     /* recorded (sweep85): the counts are 0 unless the whole copy succeeds */
     fill(s); by.fail = 2; by.writes = 0; n.QuadPart = BIG; r.QuadPart = w.QuadPart = 7; h = IStream_CopyTo(s, s, n, &r, &w); by.fail = 0;
     CHECK(h == E_ACCESSDENIED && !r.QuadPart && !w.QuadPart, "media stream onto itself, second write fails = %08lx, read %lu, written %lu", (unsigned long)h, r.LowPart, w.LowPart);
     /* two byte streams on one IStream, each with its own position */
     HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &a), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &b), S_OK); c = NULL;
-    { IStream *x = NULL; HR(MFCreateStreamOnMFByteStream(a, &x), S_OK); HR(MFCreateStreamOnMFByteStream(b, &c), S_OK); same_stream(x, c, "media stream on a shared IStream"); IStream_Release(x); IStream_Release(c); }
+    { IStream *x = NULL; HR(MFCreateStreamOnMFByteStream(a, &x), S_OK); HR(MFCreateStreamOnMFByteStream(b, &c), S_OK); same_stream(x, c, "media stream on a shared IStream", AT_ONCE); IStream_Release(x); IStream_Release(c); }
     IMFByteStream_Release(a); IMFByteStream_Release(b); IStream_Release(hg);
     fill(s); by.drop = s; n.QuadPart = 3 * BIG; printf("media stream onto itself: released in the middle\n"); fflush(stdout);
     HR(IStream_CopyTo(s, s, n, &r, &w), S_OK); CHECK(by.len == 2 * BIG && !memcmp(by.p, pat, BIG) && !memcmp(by.p + BIG, pat, BIG), "media stream released in the middle: bytes lost");
@@ -652,7 +810,7 @@ static ULONG WINAPI ra_ref(void *i) { (void)i; return 1; }
 static HRESULT WINAPI ra_iids(void *i, ULONG *n, GUID **g) { (void)i; return RA(3, (void *, ULONG *, GUID **))(ra.in, n, g); }
 static HRESULT WINAPI ra_4(void *i, void *a) { (void)i; return RA(4, (void *, void *))(ra.in, a); }
 static HRESULT WINAPI ra_5(void *i, void *a) { (void)i; return RA(5, (void *, void *))(ra.in, a); }
-static HRESULT WINAPI ra_getsize(void *i, ULONGLONG *n) { (void)i; return RA(6, (void *, ULONGLONG *))(ra.in, n); }
+static HRESULT WINAPI ra_getsize(void *i, ULONGLONG *n) { IStream *d = ra.drop; (void)i; ra.drop = NULL; if (d) IStream_Release(d); return RA(6, (void *, ULONGLONG *))(ra.in, n); }
 static HRESULT WINAPI ra_putsize(void *i, ULONGLONG n) { (void)i; return RA(7, (void *, ULONGLONG))(ra.in, n); }
 static HRESULT WINAPI ra_at(void *i, ULONGLONG n, void **o) { (void)i; (void)n; *o = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI ra_getpos(void *i, ULONGLONG *n) { (void)i; return RA(10, (void *, ULONGLONG *))(ra.in, n); }
@@ -669,14 +827,19 @@ static void random_access(void)
     if (!u) return;
     HR(IUnknown_QueryInterface(u, &iid_ras, &ra.in), S_OK); IUnknown_Release(u); ra.vt = ra_vtbl;
     HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&s), S_OK); HR(IStream_Clone(s, &c), S_OK);
-    same_stream(s, c, "stream over an InMemoryRandomAccessStream"); IStream_Release(c);
-    HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); one_position(s, c, "second stream over an InMemoryRandomAccessStream"); IStream_Release(c);
+    same_stream(s, c, "stream over an InMemoryRandomAccessStream", NOTHING); IStream_Release(c);
+    HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); one_position(s, c, "second stream over an InMemoryRandomAccessStream", NOTHING); IStream_Release(c);
     full_target(s, "stream over a random access stream"); dropped(s, "stream over a random access stream");
     HR(CreateStreamOverRandomAccessStream(&ra, &IID_IStream, (void **)&s), S_OK);
-    fill(s); ra.drop = s; n.QuadPart = 3 * BIG; printf("stream over the program's random access stream onto itself: released in the middle\n"); fflush(stdout);
-    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK);
-    { LARGE_INTEGER z = { { 0 } }; ULONG got = 0; HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); IStream_Seek(c, z, STREAM_SEEK_SET, NULL); IStream_Read(c, got_, sizeof got_, &got); IStream_Release(c);
-      CHECK(got == 2 * BIG && !memcmp(got_, pat, BIG) && !memcmp(got_ + BIG, pat, BIG), "stream released in the middle: bytes lost (size %lu)", got); }
+    { LARGE_INTEGER z = { { 0 } }; ULONG got = 0; int k;   /* onto itself, and to a clone (which reads and writes) */
+      for (k = 0; k < 2; k++) {
+        IStream *to = s; if (k) { HR(CreateStreamOverRandomAccessStream(&ra, &IID_IStream, (void **)&s), S_OK); HR(IStream_Clone(s, &to), S_OK); }
+        fill(s); z.LowPart = BIG; if (k) IStream_Seek(to, z, STREAM_SEEK_SET, NULL); z.LowPart = 0;
+        ra.drop = s; n.QuadPart = 3 * BIG; printf("stream over the program's random access stream %s: released in the middle\n", k ? "to its clone" : "onto itself"); fflush(stdout);
+        HR(IStream_CopyTo(s, to, n, &r, &w), S_OK); CHECK(!ra.drop && r.QuadPart == BIG && w.QuadPart == BIG, "not released, or read %lu, written %lu", r.LowPart, w.LowPart); if (k) IStream_Release(to);
+        HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); IStream_Seek(c, z, STREAM_SEEK_SET, NULL); IStream_Read(c, got_, sizeof got_, &got); IStream_Release(c);
+        CHECK(got == (k ? 2 * BIG : BIG) && !memcmp(got_, pat, BIG) && (!k || !memcmp(got_ + BIG, pat, BIG)), "stream released in the middle: bytes lost (size %lu)", got);
+      } }
     ((ULONG (WINAPI *)(void *))(*(void ***)ra.in)[2])(ra.in);
 }
 
@@ -706,10 +869,10 @@ static void wrappers(void)
     IUnknown *f = NULL; IStream *hg = NULL, *s[2] = { NULL, NULL }, *c = NULL; int k;
     HR(CoCreateInstance(&wic, NULL, CLSCTX_INPROC_SERVER, &iid_wic, (void **)&f), S_OK); HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK);
     for (k = 0; k < 2 && f; k++) { HR(((HRESULT (WINAPI *)(void *, IStream **))(*(void ***)f)[14])(f, &s[k]), S_OK); HR(((HRESULT (WINAPI *)(void *, IStream *))(*(void ***)s[k])[14])(s[k], hg), S_OK); }   /* CreateStream, InitializeFromIStream */
-    if (s[1]) { HR(IStream_Clone(s[0], &c), S_OK); same_stream(s[0], c, "WIC stream"); IStream_Release(c); one_position(s[0], s[1], "WIC stream to a second one"); IStream_Release(s[0]); IStream_Release(s[1]); IUnknown_Release(f); }
+    if (s[1]) { HR(IStream_Clone(s[0], &c), S_OK); same_stream(s[0], c, "WIC stream", AT_ONCE); IStream_Release(c); one_position(s[0], s[1], "WIC stream to a second one", AT_ONCE); IStream_Release(s[0]); IStream_Release(s[1]); IUnknown_Release(f); }
     s[0] = s[1] = NULL;
     for (k = 0; k < 2; k++) { HR(CoCreateInstance(&sp, NULL, CLSCTX_INPROC_SERVER, &iid_sp, (void **)&s[k]), S_OK); if (s[k]) HR(((HRESULT (WINAPI *)(void *, IStream *, REFIID, const WAVEFORMATEX *))(*(void ***)s[k])[15])(s[k], hg, &wave, &fmt), S_OK); }   /* SetBaseStream */
-    if (s[1]) { same_stream(s[0], NULL, "speech stream"); one_position(s[0], s[1], "speech stream to a second one"); IStream_Release(s[0]); IStream_Release(s[1]); }
+    if (s[1]) { same_stream(s[0], NULL, "speech stream", AT_ONCE); one_position(s[0], s[1], "speech stream to a second one", AT_ONCE); IStream_Release(s[0]); IStream_Release(s[1]); }
     IStream_Release(hg);
     /* a stream of urlmon takes no Write: the copy fails and changes nothing */
     WCHAR dir[MAX_PATH], file[MAX_PATH], url[MAX_PATH + 8]; ULARGE_INTEGER n, r, w; LARGE_INTEGER z = { { 0 } }; ULONG got = 0; HRESULT h; FILE *o;

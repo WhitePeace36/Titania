@@ -822,7 +822,15 @@ struct Stream final : IStream_ {
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
-        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? This stream, a clone or a second one on the HGLOBAL */
+        if (dst == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
+            tt::ScopedLock l(mb->m);
+            n = std::min<uint64_t>(n, pos < mb->len() ? mb->len() - pos : 0);
+            pos += 2 * n;
+            if (rd) *rd = n;
+            if (wr) *wr = n;
+            return S_OK;
+        }
+        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
             membuf *to = static_cast<Stream *>(dst)->mb;
             void *h = to == mb ? nullptr : mb->handle();
             if (to == mb || (h && to->handle() == h)) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);

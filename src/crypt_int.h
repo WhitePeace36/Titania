@@ -229,6 +229,10 @@ void *store_dup(void *h);
 void *store_collection();
 void store_coll_add(void *coll, void *s);
 void *system_store_open_loc(const char *name, bool machine);
+/* the registry key of a system store below its location's root; loc: CERT_SYSTEM_STORE_* >> 16 */
+std::string system_store_key(DWORD loc, const std::string &name);
+/* 0 when name stands for exactly one store of that location, else the error to delete it with */
+DWORD system_store_name_error(DWORD loc, const std::string &name);
 /* why a store lacks something that is there (a key that could not be read), 0 when it is whole; decides: nothing may be
  * called trusted without it (else it is not read again at every call) */
 DWORD store_load_error(void *store, bool decides = true);
