@@ -1757,7 +1757,8 @@ static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start)
 {
     tt::ScopedFlockFd lk(kmt_gsync_open_dir());
     kmt_gsync_rec rec = {};
-    lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS);
+    /* (without the lock only our own: a dead process's name may get a new record right now) */
+    if (lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS) && pid != kmt_my_pid()) return;
     if (kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
 }
 
