@@ -640,16 +640,29 @@ static void recorded(void **vt, void *r)
         { "no_closing_brace", L"Software", L"HKCU { NoRemove Software { q1440x { }", EXC, "{Software{}}", EXC, "{Software{}}" },
         /* not recorded, ours: a refused script takes away what it has made, not what was there */
         { "no_closing_brace.there", L"Software\\q1440x\\c", L"HKCU { NoRemove Software { q1440x { new { a } }", EXC, "{Software{q1440x{c{}}}}", EXC, "{Software{q1440x{c{}}}}" },
-        /* not recorded, ours: a {GUID} also ends behind its } */
-        { "GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove " GUW L"{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
-        { "replaced_GUID_and_brace", L"CLSID\\other", L"HKCR { NoRemove CLSID { ForceRemove %G%{ InprocServer32 = s 'a.dll' } } }", 0, "{CLSID{other{} " GU "{InprocServer32{(default)=a.dll}}}}", 0, "{CLSID{other{}}}" },
+        /* only white space ends a name, also behind a GUID (sweep219, script4.*; for Register only Software is there; the recording shows 40 letters of a name) */
+        { "guid.GUID_and_brace.ForceRemove", L"CLSID\\other;CLSID\\" GUW L"\\InprocServer32", L"HKCR { NoRemove CLSID { ForceRemove " GUW L"{ InprocServer32 = s 'a.dll' } } }", EXC, "{CLSID{InprocServer32{(default)=a.dll} " GU "{{}} Software{}}", EXC, "{CLSID{other{} " GU "{InprocServer32{}}}}" },
+        { "guid.GUID_and_brace.plain", L"CLSID\\other;CLSID\\" GUW L"\\InprocServer32", L"HKCR { NoRemove CLSID { " GUW L"{ InprocServer32 = s 'a.dll' } } }", EXC, "{CLSID{InprocServer32{(default)=a.dll} " GU "{{}} Software{}}", EXC, "{CLSID{other{} " GU "{InprocServer32{}}}}" },
+        { "guid.GUID_and_closing_brace", L"Software;q1440a\\" GUW L"", L"HKCU { q1440a { " GUW L"} }", EXC, "{Software{}}", EXC, "{q1440a{" GU "{}} Software{}}" },
+        { "guid.GUID_and_closing_brace.Delete", L"Software;q1440a\\" GUW L"", L"HKCU { NoRemove q1440a { Delete " GUW L"} }", EXC, "{q1440a{} Software{}}", EXC, "{q1440a{" GU "{}} Software{}}" },
+        { "guid.GUID_and_equals_sign", L"Software;q1440a\\" GUW L"", L"HKCU { q1440a { " GUW L"=s 'x' } }", 0, "{q1440a{x{} " GU "=s{}} Software{}}", 0, "{q1440a{" GU "{}} Software{}}" },
+        { "guid.GUID_and_letters", L"Software;q1440a\\" GUW L"", L"HKCU { q1440a { " GUW L"abc } }", 0, "{q1440a{" GU "abc{}} Software{}}", 0, "{q1440a{" GU "{}} Software{}}" },
+        { "guid.GUID_of_37_characters_and_brace", L"Software;q1440a", L"HKCU { q1440a { {01234567-1440-1440-1440-0123456789A}{ b } } }", EXC, "{q1440a{b{} {01234567-1440-1440-1440-0123456789A}{{}} Software{}}", EXC, "{Software{}}" },
+        { "guid.GUID_of_39_characters_and_brace", L"Software;q1440a", L"HKCU { q1440a { {01234567-1440-1440-1440-0123456789ABC}{ b } } }", EXC, "{q1440a{b{} {01234567-1440-1440-1440-0123456789ABC}{{}} Software{}}", EXC, "{Software{}}" },
+        { "guid.38_characters_that_are_no_GUID_and_brace", L"Software;q1440a", L"HKCU { q1440a { {012345678144081440814408012345678901AB}{ b } } }", EXC, "{q1440a{b{} {012345678144081440814408012345678901AB}{{}} Software{}}", EXC, "{Software{}}" },
+        { "guid.letters_behind_the_closing_brace", L"Software;q1440a\\b", L"HKCU { q1440a { b }x }", 0, "{q1440a{b{}} Software{}}", 0, "{Software{}}" },
+        { "guid.letters_behind_the_closing_brace.then_a_key", L"Software;q1440a\\b;q1440c", L"HKCU { q1440a { b }x q1440c }", 0, "{q1440a{b{}} q1440c{} Software{}}", 0, "{Software{}}" },
+        { "guid.letters_behind_the_last_closing_brace", L"Software;q1440a\\b", L"HKCU { q1440a { b } }x", 0, "{q1440a{b{}} Software{}}", 0, "{Software{}}" },
+        { "guid.letters_behind_the_opening_brace", L"Software;q1440a\\b", L"HKCU { q1440a {b } }", EXC, "{q1440a{} Software{} {b{}}", 0, "{q1440a{b{}} Software{}}" },
+        /* the same script, for a replacement is put in first */
+        { "guid.replaced_GUID_and_brace", L"CLSID\\other;CLSID\\" GUW L"\\InprocServer32", L"HKCR { NoRemove CLSID { ForceRemove %G%{ InprocServer32 = s 'a.dll' } } }", EXC, "{CLSID{InprocServer32{(default)=a.dll} " GU "{{}} Software{}}", EXC, "{CLSID{other{} " GU "{InprocServer32{}}}}" },
         /* a deliberate difference: Windows deletes Software here (empty_name.inside_Software) */
         { "empty_name.inside_Software", L"Software\\q1440x", L"HKCU { NoRemove Software { '' { } } }", 0, "{Software{q1440x{}}}", EXC, "{Software{q1440x{}}}" },
     };
     static const WCHAR *const names[] = { L"Software", L"SYSTEM", L"SECURITY", L"SAM", L"Hardware", L"AppID", L"CLSID", L"TypeLib", L"Interface", L"FileType", L"Mime", L"Component Categories", L"q1440other" };
     char have[1200], want[200]; WCHAR p[300], *q, *n; HRESULT h, hw; int i, u; HKEY k;
     for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
-        own_roots(1); wcscpy(p, c[i].prep ? c[i].prep : u ? L"Software;q1440a;{q1440a}" : L"Software");
+        own_roots(1); wcscpy(p, !u && !strncmp(c[i].n, "guid.", 5) ? L"Software" : c[i].prep ? c[i].prep : u ? L"Software;q1440a;{q1440a}" : L"Software");
         for (q = p; q; q = n) {
             WCHAR *v = wcspbrk(q, L"=!;"), kind = v ? *v : 0; if (v) *v++ = 0; n = kind == L';' ? v : NULL; if (kind && !n) { n = wcschr(v, L';'); if (n) *n++ = 0; }
             HR(RegCreateKeyExW(own, q, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0); if (kind && kind != L';') RegSetValueExW(k, kind == L'!' ? L"V" : NULL, 0, REG_SZ, (const BYTE *)v, (DWORD)(wcslen(v) + 1) * 2); RegCloseKey(k);
