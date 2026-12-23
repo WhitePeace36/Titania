@@ -3975,6 +3975,7 @@ enum : DWORD { MUI_RESET_FILTERS = 0x1, MUI_LANGUAGE_ID = 0x4, MUI_LANGUAGE_NAME
 /* a thread's preferred UI languages (SetThreadPreferredUILanguages): up to five LANGIDs */
 static thread_local WORD thread_langs[5];
 static thread_local int thread_nlangs;
+bool tt_thread_has_ui_languages(void) { return thread_nlangs != 0; }   /* threadpool.cpp */
 /* the list as MULTI_SZ of names or 4-digit LANGIDs. NTSTATUS-style: 0, STATUS_INVALID_PARAMETER or
  * STATUS_BUFFER_TOO_SMALL (*size set to what is needed) */
 static NTSTATUS ui_languages(DWORD flags, DWORD valid, ULONG *num, WCHAR *buf, ULONG *size, const WORD *langs, int n)

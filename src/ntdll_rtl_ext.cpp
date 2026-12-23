@@ -2257,6 +2257,7 @@ static WINAPI HANDLE tt_RtlGetCurrentTransaction(void)
 {
     return tt_thread_has_teb() ? *(HANDLE volatile *)(tt_teb() + TEB_CURRENT_TX_OFF) : g_current_tx;
 }
+HANDLE tt_thread_transaction(void) { return tt_RtlGetCurrentTransaction(); }   /* threadpool.cpp */
 static WINAPI BOOL tt_RtlSetCurrentTransaction(HANDLE tx)
 {
     if (tx == (HANDLE)(LONG_PTR)-1) return FALSE;

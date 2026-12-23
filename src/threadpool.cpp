@@ -27,6 +27,9 @@
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
+void tt_token_thread_exit(tt_thread *t);   /* security.cpp: takes its impersonation token off */
+HANDLE tt_thread_transaction(void);   /* ntdll_rtl_ext.cpp: RtlGetCurrentTransaction */
+bool tt_thread_has_ui_languages(void);   /* kernel32_ext.cpp: SetThreadPreferredUILanguages set some */
 
 namespace {
 
@@ -378,6 +381,14 @@ void run_instance_actions(instance &in)
 
 static void group_disassoc_done(struct cleanup_group *g);
 
+/* what a callback left on its thread (sweep199, 200 state.*). Other state (priority, affinity, MXCSR, TLS, locks) stays for the
+ * next callback on Windows, too */
+inline bool leaves_state(const tt_thread *t)
+{
+    return __atomic_load_n(&t->imp_token, __ATOMIC_RELAXED) || t->background || tt_loader_lock.__data.__owner == t->tid || tt_thread_transaction() || tt_thread_has_ui_languages();
+}
+void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
+
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
  * -> CallbackMayRunLong ran in it */
 bool run_counted(item_owner *o, void *arg, tp_pool *p)
@@ -392,6 +403,8 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     tp_current = o;
     o->run(o, &in, arg);
     tp_current = nullptr;
+    tt_thread *t = tt_current();
+    if (__builtin_expect(leaves_state(t), 0)) left_behind(in.disassociated ? nullptr : o, t);
     run_instance_actions(in);
     if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
     if (in.disassociated) {
@@ -1443,6 +1456,26 @@ static void run_legacy(item_owner *, instance *in, void *arg)
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
+/* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
+ * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
+namespace {
+void left_behind(item_owner *o, tt_thread *t)
+{
+    bool ours = o && !tp_in_waiter && (o == &simple_owner || ((o->kind == 'W' || o->kind == 'T' || o->kind == 'P') && !o->free_legacy));
+    if (t->imp_token) {
+        tt_token_thread_exit(t);
+        DWORD code;   /* (a frame of the pool catches it; a vectored handler sees it) */
+        if (ours) tt_seh_guard([](void *) { raise_status((NTSTATUS)0xC0000710 /* STATUS_CALLBACK_RETURNED_WHILE_IMPERSONATING */); }, nullptr,
+                               [](const EXCEPTION_RECORD *r, void *) { return r->ExceptionCode == 0xC0000710; }, nullptr, &code);
+    }
+    if (tp_in_waiter || (!ours && o != &legacy_owner)) return;
+    /* nobody handles these: the process ends, as on Windows */
+    if (t->background) raise_status((NTSTATUS)0xC0000720 /* STATUS_CALLBACK_RETURNED_PRI_BACK */);
+    if (tt_thread_has_ui_languages()) raise_status((NTSTATUS)0xC000071F /* STATUS_CALLBACK_RETURNED_LANG */);
+    if (tt_thread_transaction()) raise_status((NTSTATUS)0xC000071D /* STATUS_CALLBACK_RETURNED_TRANSACTION */);
+    if (tt_loader_lock.__data.__owner == t->tid) raise_status((NTSTATUS)0xC000071E /* STATUS_CALLBACK_RETURNED_LDR_LOCK */);
+}
+} // namespace
 static void run_simple_owned(item_owner *o, instance *in, void *)
 {
     __atomic_store_n(&o->simple_ran, true, __ATOMIC_RELEASE);
