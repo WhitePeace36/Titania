@@ -5770,7 +5770,7 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 
 /* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
  * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
- * host frames hold); without the hooks 0xFFFFFFFF. only == 0x7E570005: this thread's DWARF walks so far; with arg 1 the count
+ * host frames hold); without the hooks 0xFFFFFFFF. only == 0x7E57000A: this thread's DWARF walks so far; with arg 1 the count
  * of its tt::UnwindUndo entries, with arg 2 (and the hooks) also: the next SwitchToFiber gets no memory for this fiber's state */
 struct guard_test { void (WINAPI *cb)(void *); void *arg; bool held; };
 static void guard_test_call(void *p)
@@ -5793,7 +5793,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 {
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
-    if (only == 0x7E570005) {
+    if (only == 0x7E57000A) {
         if (!arg) return host_walks;
         const char *h = arg == (void *)2 ? getenv("TITANIA_TEST_HOOKS") : NULL;
         if (h && !strcmp(h, "1")) fiber_no_memory = true;

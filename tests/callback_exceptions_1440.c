@@ -918,13 +918,13 @@ static void x_no_walks(void)
     int inside = 0;
     if (!hooked(test)) return;   /* Windows */
     window(NULL);
-    before = test(NULL, NULL, 0x7E570005);
+    before = test(NULL, NULL, 0x7E57000A);
     CHECK(seh_call(do_raise, NULL, &n) == 1 && seh_call(four_finally, (void *)4, &n) == 1 && !strcmp(g_log, "nnnn"), "'%s'", g_log);
     CHECK(seh_call(write_bad, NULL, &n) == 1, "access violation");
     EnumThreadWindows(GetCurrentThreadId(), caught_inside, (LPARAM)&inside);
-    after = test(NULL, NULL, 0x7E570005);
+    after = test(NULL, NULL, 0x7E57000A);
     CHECK(inside >= 1 && after == before, "%lu walks, %d inside", after - before, inside);
-    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && test(NULL, NULL, 0x7E570005) > after, "the counter counts nothing");
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && test(NULL, NULL, 0x7E57000A) > after, "the counter counts nothing");
 #endif
 }
 /* ---- a jump that nobody reports out of a callback: nothing of the dispatcher may lie on the stack it left ---- */
@@ -1087,9 +1087,9 @@ __asm__(
 static void x_wrapped_handler(void)
 {
 #ifdef __x86_64__
-    DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"), before = test ? test(NULL, NULL, 0x7E570005) : 0;
+    DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"), before = test ? test(NULL, NULL, 0x7E57000A) : 0;
     CHECK(wrap_try(do_raise) == 1 && g_filtered == 1 && wrap_try(do_raise) == 1 && g_filtered == 2, "%d", g_filtered);
-    if (hooked(test)) CHECK(test(NULL, NULL, 0x7E570005) == before, "%lu walks", test(NULL, NULL, 0x7E570005) - before);
+    if (hooked(test)) CHECK(test(NULL, NULL, 0x7E57000A) == before, "%lu walks", test(NULL, NULL, 0x7E57000A) - before);
 #endif
 }
 /* ---- an exception an API raises itself (in the export, and in a function below it), on a new thread at every offset inside a
@@ -1155,7 +1155,7 @@ static void x_two_fibers(void)
 }
 /* a switch that gets no memory for the state of the fiber it leaves: the other fiber does not inherit it (x64, Titania's test export) */
 static DWORD g_inherited;
-static DWORD undo_entries(int no_memory) { DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"); return hooked(test) ? test(NULL, (void *)(LONG_PTR)(1 + no_memory), 0x7E570005) : 0; }
+static DWORD undo_entries(int no_memory) { DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"); return hooked(test) ? test(NULL, (void *)(LONG_PTR)(1 + no_memory), 0x7E57000A) : 0; }
 static LRESULT CALLBACK poor_io_proc(LPSTR info, UINT m, LPARAM a, LPARAM b)
 {
     (void)info; (void)a; (void)b;
@@ -2182,7 +2182,7 @@ static void x_jump_bounded(void)
         g_raise = 2;
         CHECK(jump_out(jump_dpi), "no jump");
     }
-    if (hooked(test)) CHECK(test(NULL, (void *)1, 0x7E570005) <= 32, "%lu entries", test(NULL, (void *)1, 0x7E570005));
+    if (hooked(test)) CHECK(test(NULL, (void *)1, 0x7E57000A) <= 32, "%lu entries", test(NULL, (void *)1, 0x7E57000A));
     SetThreadDpiAwarenessContext(before);
     memset(&i, 0, sizeof i); i.pIOProc = io_proc;
     g_io = mmioOpenW(NULL, &i, MMIO_READ);

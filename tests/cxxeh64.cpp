@@ -395,12 +395,12 @@ static void no_walks()
 {
     auto walks = (unsigned long (__stdcall *)(void *, void *, unsigned long))GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaSehGuardTest");
     if (sizeof(void *) != 8 || !walks) return;                /* i386 has no such search */
-    unsigned long before = walks(nullptr, nullptr, 0x7E570005);
+    unsigned long before = walks(nullptr, nullptr, 0x7E57000A);
     int n = 0;
     for (int i = 0; i < 4; i++) { try { Local l; Err e(i); try { thrower(1); } catch (int) { throw; } } catch (int) { n++; } }
-    CHECK(n == 4 && walks(nullptr, nullptr, 0x7E570005) == before);
+    CHECK(n == 4 && walks(nullptr, nullptr, 0x7E57000A) == before);
     try { EnumSystemLocalesEx(on_locale, 0, 1, nullptr); } catch (Err &) { n++; }
-    CHECK(n == 5 && walks(nullptr, nullptr, 0x7E570005) > before);
+    CHECK(n == 5 && walks(nullptr, nullptr, 0x7E57000A) > before);
 }
 int main()
 {

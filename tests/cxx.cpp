@@ -12,7 +12,7 @@ static int depth(int n) { Guard g{"frame"}; if (n == 0) throw std::runtime_error
 /* the first throw of a new thread, at every offset inside a stack page */
 static __attribute__((noinline)) int throw_at(int i) { volatile char *a = (char *)_alloca(16 + i * 64); a[0] = 1; try { depth(1); } catch (const std::exception &) { return a[0]; } return 0; }
 /* how often Titania walked its own frames for an exception (x64): a throw with no API in between needs none */
-static unsigned walks() { auto f = (DWORD (WINAPI *)(void *, void *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaSehGuardTest"); return sizeof(void *) == 8 && f ? f(NULL, NULL, 0x7E570005) : 0; }
+static unsigned walks() { auto f = (DWORD (WINAPI *)(void *, void *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaSehGuardTest"); return sizeof(void *) == 8 && f ? f(NULL, NULL, 0x7E57000A) : 0; }
 static int cheap_throws() { unsigned w = walks(); int n = 0; for (int i = 0; i < 4; i++) try { throw i; } catch (int) { n++; } return n == 4 && walks() == w; }
 int main() {
     std::vector<std::string> v; for (int i = 0; i < 5; i++) v.push_back("item" + std::to_string(i));

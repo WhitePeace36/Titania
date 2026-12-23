@@ -459,7 +459,7 @@ chain passes it). So the program's handler around the API call is reached, `__fi
 way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
 cost (a CFI walk) is the exception's. An exception that ends below the next API pays none either: every handler, filter
 and `__finally` call notes where its host stack began (`dstack_low`), and a stop there needs no walk (test:
-`TitaniaSehGuardTest(NULL, NULL, 0x7E570005)` counts them). A walk may touch a new stack page: the fault handler grows the
+`TitaniaSehGuardTest(NULL, NULL, 0x7E57000A)` counts them). A walk may touch a new stack page: the fault handler grows the
 stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
 
 - **The handler is reached**: the default.
