@@ -122,7 +122,7 @@ extern "C" ULONG *tt_crt_doserrno(void);   /* msvcrt.cpp */
 extern "C" void tt_crt_invalid_parameter(void);
 extern "C" void tt_crt_lock(int n);
 extern "C" void tt_crt_unlock(int n);
-extern "C" bool tt_crt_lock_busy(int n);
+extern "C" bool tt_crt_trylock(int n, pid_t *owner);
 
 namespace {
 int crt_lock_n(int n) { tt_crt_lock(n); return 0; }
@@ -269,9 +269,11 @@ ioinfo *get_ioinfo_alloc(int *fd)
             if (!alloc_block(k)) return &badioinfo;
             i = get_ioinfo_nolock(k);
         }
+        if (__atomic_load_n(&i->handle, __ATOMIC_RELAXED) != INVALID_H) continue;
         init_cs(i);
         if (TryEnterCriticalSection_p()(&i->crit)) {
-            if (i->handle == INVALID_H) { *fd = k; return i; }
+            /* (deeper: this thread's own open further up has it, whose CreateFileW ran a hook of the program) */
+            if (i->handle == INVALID_H && i->crit.recursion == 1) { *fd = k; return i; }
             LeaveCriticalSection_p()(&i->crit);
         }
     }
@@ -1211,6 +1213,7 @@ struct FView {
     int fl_read() const { return u ? UIOREAD : IOREAD; }
     int fl_wrt() const { return u ? UIOWRT : IOWRT; }
     int fl_rw() const { return u ? UIORW : IORW; }
+    bool opened() const { return flag() & (fl_read() | fl_wrt() | fl_rw()); }   /* else free, or only taken (fl_nbf alone) */
     int fl_nbf() const { return u ? UIONBF : IONBF; }
     int fl_mybuf() const { return u ? UIOMYBUF : IOMYBUF; }
     int fl_userbuf() const { return u ? UIOUSERBUF : IOUSERBUF; }
@@ -1274,10 +1277,22 @@ static CDECL TT_NOSP void tt__unlock_file(void *f)
     crt_leave_cs_slow_ms(cs);
 }
 namespace {
-struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } ~FHold() { tt__unlock_file(f); } };
+struct Locked { void *f; };   /* a stream whose lock the thread has */
+struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } explicit FHold(Locked s) : f(s.f) {} ~FHold() { tt__unlock_file(f); } };
 struct FLock : FHold {
     tt_unwind_entry unwind;
     __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) tt__unlock_file(s); }) {}
+};
+/* a stream that is about to get a file: free again if none comes, also when a longjmp or an exception leaves the open
+ * (the invalid-parameter handler, a hook of the program) */
+struct NewHold : FHold {
+    using FHold::FHold;
+    static void end(void *s) { FView v(s); if (!v.opened()) v.flag() = 0; }
+    ~NewHold() { end(f); }
+};
+struct NewStream : NewHold {
+    tt_unwind_entry unwind;
+    template <class T> __attribute__((always_inline)) explicit NewStream(T p) : NewHold(p), unwind(f, [](void *s) { if (!tt_unwind_ending) { end(s); tt__unlock_file(s); } }) {}
 };
 /* The stream table's lock: a mutex of its own and a no-suspend region, as it is held across the open of the
  * file. (Bug: it was the CRT's _lock(1), no region: a thread suspended inside fopen kept it, and the first
@@ -1296,13 +1311,6 @@ struct FilesLock : FilesHold {
     tt_unwind_entry unwind{&files_mutex, [](void *m) { tt_mutex_unlock_plain((pthread_mutex_t *)m); }};
 };
 
-/* the stream's critical section is free (entered and left again at once) */
-bool try_crit(cs_t *c)
-{
-    if (!TryEnterCriticalSection_p()(c)) return false;
-    LeaveCriticalSection_p()(c);
-    return true;
-}
 /* ensure UCRT stream array & std streams 0..2 are initialized; files_mutex held by caller or fast-path */
 void ensure_ucrt_iob_locked(void)
 {
@@ -1337,7 +1345,7 @@ void *std_fp(int idx)
     if (__atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE)) return &ufstreams[idx];
     return &iob[idx];
 }
-/* a free stream; the files lock is held */
+/* a free stream, now taken and locked (Locked); the files lock is held */
 void *alloc_fp(bool ucrt = false)
 {
     ensure_init();
@@ -1347,11 +1355,12 @@ void *alloc_fp(bool ucrt = false)
         if (!us) return nullptr;
         for (int k = 3; k < max_streams; k++) {
             if (!us[k]._flag) {
-                if (k < ustream_idx && !try_crit(&us[k].crit)) continue;
                 if (k >= ustream_idx) {
                     for (int t = ustream_idx; t <= k; t++) InitializeCriticalSection_p()(&us[t].crit);
                     ustream_idx = k + 1;
                 }
+                if (!TryEnterCriticalSection_p()(&us[k].crit)) continue;
+                us[k]._flag = UIONBF;
                 return &us[k];
             }
         }
@@ -1365,13 +1374,14 @@ void *alloc_fp(bool ucrt = false)
              * freed and before it unlocks it, maybe suspended right there. Handed out, the new owner's first
              * locked call waited for that lock, for good if the holder stayed suspended (bug: fopen and fclose
              * in a thread that had suspended another one inside fclose hung; process.c fopensusp). */
-            if (k < IOB_ENTRIES ? tt_crt_lock_busy(STREAM_LOCKS + k)
-                                : k < stream_idx && !try_crit(&fstreams[k - IOB_ENTRIES].crit)) continue;
             if (k >= stream_idx) {
                 for (int t = stream_idx > IOB_ENTRIES ? stream_idx : IOB_ENTRIES; t <= k; t++)
                     InitializeCriticalSection_p()(&fstreams[t - IOB_ENTRIES].crit);
                 stream_idx = k + 1;
             }
+            pid_t owner;
+            if (!(k < IOB_ENTRIES ? tt_crt_trylock(STREAM_LOCKS + k, &owner) : TryEnterCriticalSection_p()(&fstreams[k - IOB_ENTRIES].crit))) continue;
+            f->_flag = IONBF;
             return f;
         }
     }
@@ -2128,7 +2138,6 @@ void tt_crt_flush_all(void) { if (__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE)) 
  *     was left out at once and stdout's buffer was lost.)
  *   mode 1, TerminateProcess on itself, _exit, abort: left out at once (Windows flushes nothing there).
  *   mode 2: ExitProcess has stopped every other thread, nobody will release anything: no waiting at all. */
-extern "C" bool tt_crt_trylock(int n, pid_t *owner);
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
 namespace {
 bool exit_suspended_gone;
@@ -2254,17 +2263,14 @@ void *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int fd;
     void *f;
-    {   /* the stream first, as the UCRT: without one the file must not be emptied. The flag and the stream's lock keep it (_fcloseall waits) */
+    {   /* the stream first, as the UCRT: without one the file must not be emptied */
         FilesLock fl;
         f = alloc_fp(ucrt);
-        if (!f) { errno = EMFILE_; return nullptr; }
-        FView(f).flag() = FView(f).fl_nbf();
-        tt__lock_file(f);
     }
-    FLock l(f);
-    tt__unlock_file(f);
-    if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) { FView(f).flag() = 0; return nullptr; }
-    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
+    if (!f) { errno = EMFILE_; return nullptr; }
+    NewStream l(Locked{f});
+    if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
+    if (init_fp(f, fd, sf) < 0) { tt__close(fd); return nullptr; }
     return f;
 }
 void *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
@@ -2282,8 +2288,8 @@ void *wfdopen_(int fd, const WCHAR *mode, bool ucrt)
     FilesLock fl;
     void *f = alloc_fp(ucrt);
     if (!f) { errno = EMFILE_; return nullptr; }
-    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; return nullptr; }
-    return f;
+    NewStream l(Locked{f});
+    return init_fp(f, fd, sf) < 0 ? nullptr : f;
 }
 }
 static CDECL void *tt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen(p, m, sh, false); }
@@ -2341,7 +2347,7 @@ static int fclose_nolock(void *fp, bool keep_reserved)
 {
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
-    if (!(f.flag() & (f.fl_read() | f.fl_wrt() | f.fl_rw()))) { f.flag() = keep_reserved ? f.fl_nbf() : 0; return EOF_; }
+    if (!f.opened()) { f.flag() = keep_reserved ? f.fl_nbf() : 0; return EOF_; }
     int flag = f.flag();
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
@@ -2368,11 +2374,11 @@ static CDECL int tt__fcloseall(void)
     FilesLock fl;
     for (int k = 3; k < stream_idx && k < max_streams; k++) {
         FILEm *f = get_file(k);
-        if (f && f->_flag && !tt_fclose(f)) n++;
+        if (f && FView(f).opened() && !tt_fclose(f)) n++;   /* (not one that a fopen has just taken) */
     }
     if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
         for (int k = 3; k < ustream_idx && k < max_streams; k++)
-            if (us[k]._flag && !tt_fclose(&us[k])) n++;
+            if (FView(&us[k]).opened() && !tt_fclose(&us[k])) n++;
     }
     return n;
 }
@@ -2398,11 +2404,11 @@ static void *wfreopen_(const WCHAR *path, const WCHAR *mode, void *fp, bool ucrt
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int of, sf, fd, bad = parse_mode(mode, &of, &sf, ucrt);
     /* Keep FLock(fp) and a non-zero sentinel flag across tt_crt_wsopen (no FilesLock held over I/O). */
-    FLock l(fp);
+    NewStream l(fp);
     fclose_nolock(fp, bad == 0);
     if (bad < 0) return nullptr;
-    if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) { FView(fp).flag() = 0; return nullptr; }
-    if (init_fp(fp, fd, sf) < 0) { FView(fp).flag() = 0; tt__close(fd); return nullptr; }
+    if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
+    if (init_fp(fp, fd, sf) < 0) { tt__close(fd); return nullptr; }
     return fp;
 }
 static void *freopen_a(const char *path, const char *mode, void *f, bool ucrt)
@@ -2480,7 +2486,8 @@ static void *tmpfile_(bool ucrt)
         if (r) return nullptr;
         void *f = alloc_fp(ucrt);
         if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
-        if (init_fp(f, fd, IORW) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
+        NewStream l(Locked{f});
+        if (init_fp(f, fd, IORW) < 0) { tt__close(fd); return nullptr; }
         FView(f).tmpfname() = tt_w2u(path, -1);
         return f;
     }

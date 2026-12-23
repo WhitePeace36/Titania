@@ -22,6 +22,7 @@
 #include <vfw.h>
 #include <d3drm.h>
 #include <msxml.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -862,6 +863,87 @@ static void test_crt_full(void)
     }
     DeleteFileW(q);
 }
+/* a program's hook on NtCreateFile (a mod, a copy protection) that uses the C runtime while its fopen is on the way */
+typedef LONG (WINAPI *create_t)(HANDLE *, ACCESS_MASK, void *, void *, void *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+static BYTE *g_nt, g_head[5], g_jump[5];
+static void (*g_nested)(void);
+static LONG WINAPI hook_create(HANDLE *h, ACCESS_MASK a, void *oa, void *io, void *size, ULONG attr, ULONG share, ULONG disp, ULONG opt, void *ea, ULONG n)
+{
+    void (*nested)(void) = g_nested;
+    memcpy(g_nt, g_head, 5);
+    g_nested = NULL;
+    if (nested) nested();
+    LONG st = ((create_t)g_nt)(h, a, oa, io, size, attr, share, disp, opt, ea, n);
+    memcpy(g_nt, g_jump, 5);
+    return st;
+}
+static BOOL hook(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll");
+    BYTE *page = NULL; const void *to = (void *)hook_create; DWORD old;
+    g_nt = proc("ntdll", "NtCreateFile");
+    ULONG_PTR at = ((ULONG_PTR)nt + ((IMAGE_NT_HEADERS *)((BYTE *)nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew))->OptionalHeader.SizeOfImage + 0xFFFF) & ~(ULONG_PTR)0xFFFF;
+    for (int i = 0; i < 4096 && !page; i++) page = VirtualAlloc(sizeof(void *) == 4 ? NULL : (void *)(at + i * (ULONG_PTR)0x10000), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);   /* in reach of a jump */
+    if (!page || !VirtualProtect(g_nt, 5, PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    if (sizeof(void *) == 8) { memcpy(page, "\xFF\x25\0\0\0\0", 6); memcpy(page + 6, &to, 8); }
+    else { INT32 rel = (INT32)((ULONG_PTR)to - (ULONG_PTR)page - 5); page[0] = 0xE9; memcpy(page + 1, &rel, 4); }
+    memcpy(g_head, g_nt, 5);
+    INT32 rel = (INT32)((ULONG_PTR)page - (ULONG_PTR)g_nt - 5);
+    g_jump[0] = 0xE9; memcpy(g_jump + 1, &rel, 4);
+    memcpy(g_nt, g_jump, 5);
+    return TRUE;
+}
+static void *(__cdecl *n_fopen)(const char *, const char *);
+static int (__cdecl *n_open)(const char *, int, ...), (__cdecl *n_all)(void);
+static char g_log[MAX_PATH]; static void *n_file; static int n_fd;
+static void nested_fopen(void) { n_file = n_fopen(g_log, "w"); }
+static void nested_open(void) { n_fd = n_open(g_log, 0x8301 /* _O_BINARY | _O_CREAT | _O_TRUNC | _O_WRONLY */, 0600); }
+static void nested_all(void) { n_all(); nested_fopen(); }
+static jmp_buf g_out;
+static void __cdecl jump_out(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; longjmp(g_out, 1); }
+static void test_crt_nested(void)
+{
+    static const char *const dll[] = { "msvcrt", "ucrtbase" };
+    WCHAR q[MAX_PATH], l[MAX_PATH]; char a[MAX_PATH];
+    swprintf(q, MAX_PATH, L"%ls\\save.dat", g_dir); swprintf(l, MAX_PATH, L"%ls\\mod.log", g_dir);
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL); WideCharToMultiByte(CP_ACP, 0, l, -1, g_log, MAX_PATH, NULL, NULL);
+    if (!hook()) { CHECK(0, "no hook"); return; }
+    void *(__cdecl *set_ip)(void *) = proc("ucrtbase", "_set_invalid_parameter_handler");
+    for (int c = 0; c < 2; c++) {
+        int (__cdecl *close_f)(void *) = proc(dll[c], "fclose"), (__cdecl *puts_f)(const char *, void *) = proc(dll[c], "fputs");
+        int (__cdecl *close_d)(int) = proc(dll[c], "_close"), (__cdecl *write_d)(int, const void *, unsigned) = proc(dll[c], "_write");
+        void *(__cdecl *open_s)(const char *, const char *, int) = proc(dll[c], "_fsopen");
+        n_fopen = proc(dll[c], "fopen"); n_open = proc(dll[c], "_open"); n_all = proc(dll[c], "_fcloseall");
+        for (int all = 0; all < 2; all++) {   /* the hook opens its log; closes all streams first */
+            n_file = NULL;
+            g_nested = all ? nested_all : nested_fopen;
+            void *f = n_fopen(a, "w");
+            CHECK(f && n_file && f != n_file && !g_nested, "%s: fopen %p, in the hook %p%s", dll[c], f, n_file, all ? " after _fcloseall" : "");
+            if (n_file) puts_f("log", n_file);
+            if (f) { puts_f("save", f); close_f(f); }
+            if (n_file && n_file != f) close_f(n_file);
+            CHECK(holds(q, "save", 4) && holds(l, "log", 3), "%s: the file of fopen %s, the one of the hook %s%s", dll[c], holds(q, "save", 4) ? "right" : "wrong", holds(l, "log", 3) ? "right" : "wrong", all ? " after _fcloseall" : "");
+        }
+        n_fd = -1;
+        g_nested = nested_open;
+        int d = n_open(a, 0x8301, 0600);
+        CHECK(d >= 0 && n_fd >= 0 && d != n_fd, "%s: _open %d, in the hook %d", dll[c], d, n_fd);
+        if (n_fd >= 0) write_d(n_fd, "log", 3);
+        if (d >= 0) { write_d(d, "SAVE", 4); close_d(d); }
+        if (n_fd >= 0 && n_fd != d) close_d(n_fd);
+        CHECK(holds(q, "SAVE", 4) && holds(l, "log", 3), "%s: the file of _open %s, the one of the hook %s", dll[c], holds(q, "SAVE", 4) ? "right" : "wrong", holds(l, "log", 3) ? "right" : "wrong");
+        /* an open that a longjmp out of the invalid-parameter handler leaves gives its stream back */
+        void *old = set_ip((void *)jump_out);
+        static volatile int n;
+        for (n = 0; n < 600; n++) if (!setjmp(g_out)) open_s(a, "w", 0x99);
+        set_ip(old);
+        void *f = n_fopen(a, "r");
+        CHECK(f, "%s: no stream is left after 600 calls of _fsopen left by longjmp", dll[c]);
+        if (f) close_f(f);
+    }
+    memcpy(g_nt, g_head, 5);
+    DeleteFileW(q); DeleteFileW(l);
+}
 /* standard output is a file, the console a terminal (tests/file_saves.sh): a capture written to the console does not close it */
 static void test_console(void)
 {
@@ -1229,6 +1311,7 @@ int main(void)
         test_emptied();
         test_full_table();
         test_crt_full();
+        test_crt_nested();
         test_cache();
     }
     RemoveDirectoryW(g_dir);
