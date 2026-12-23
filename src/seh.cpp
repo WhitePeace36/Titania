@@ -73,7 +73,7 @@ static void unwind_locks_drop(uintptr_t sp);
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 /* A SetThreadContext made while this thread was inside a raise, an unwind or a longjmp (process_suspend.cpp tt_pe_new) counts from
  * here on: the call is left for it. */
-extern "C" void tt_pe_look(void);
+extern "C" WINAPI void tt_pe_look(void);   /* (WINAPI: called from tt_eh_call and tt_veh_enter, whose callers keep rsi, rdi, xmm6-15) */
 extern __thread uint8_t tt_pe_new;
 static inline void pe_look(void) { if (__builtin_expect(tt_pe_new, 0)) tt_pe_look(); }
 static bool stack_ok(DWORD64 frame);
@@ -1550,7 +1550,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
 }
 extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm);   /* process_suspend.cpp */
 static bool on_this_stack(uintptr_t a);
-extern "C" __attribute__((noinline, cold)) void tt_pe_look(void)
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
 {
     alignas(16) CONTEXT set;
     alignas(16) uint8_t ymmh[256];
