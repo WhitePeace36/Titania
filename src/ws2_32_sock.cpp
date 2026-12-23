@@ -648,6 +648,10 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
                 if (r.s->snd_buf || !r.s->wq.empty()) { r.s->snd_shut_pending = true; defer_shut = true; }
             }
             if (!defer_shut && shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) return fail();
+        } else if (r.s->family != AF_UNIX) {
+            tt::ScopedLock l(r.s->m);
+            int n = 0;   /* data nobody will read any more: Windows ends the connection (sweep117 sockread.*.after_SD_RECEIVE_data) */
+            if (!r.s->closed && r.s->rq.empty() && !ioctl(r.fd, FIONREAD, &n) && n > 0) abort_conn_locked(r.s, r.fd);
         }
     } else {
         if (shutdown(r.fd, how) && errno != ENOTCONN) return fail();
@@ -1148,8 +1152,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         set_wsa(WSAEFAULT);
         return SOCKET_ERROR;
     }
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
     for (;;) {   /* MSG_WAITALL on a blocking stream: until full, closed or failed */
         iovec v = { b + got, want - got };
@@ -1185,8 +1188,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) a = nullptr, alen = nullptr;   /* ignored, left untouched */
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
     sockaddr_storage ss;
@@ -2059,7 +2061,16 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
             ghosts = (int)r.s->oob_ghost_offsets.size();
             urg_at_zero = r.s->oob_urg_in_skb && r.s->oob_urg_pos == 0;
         }
-        if (ioctl(r.fd, FIONREAD, &n)) return fail();
+        if (r.s->type == SOCK_DGRAM) {   /* one call also when nothing waits: games ask every frame */
+            ssize_t k;
+            while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
+                if (errno == EINTR) continue;
+                if (!is_udp(r.s)) return fail();
+                int e = errno;   /* looking took the socket's error: a reset waits for the next receive */
+                udp_note(r.s, udp_errq_take(r.fd, e).cls | (e == ECONNREFUSED ? UE_RESET : 0));
+            }
+            n = k < 0 ? 0 : k ? (int)k : 1;   /* an empty datagram counts as 1: a loop that reads while there is something would never read past it */
+        } else if (ioctl(r.fd, FIONREAD, &n)) return fail();
         if (n == 0 && urg_at_zero) {
             /* Linux SIOCINQ returns urg_seq - copied_seq (= 0) while TCP_URG_READ sits at offset 0
              * even when normal bytes follow it; peek to report those readable normal bytes. */
@@ -2069,12 +2080,6 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         }
         n = (n > ghosts) ? (n - ghosts) : 0;
         n += extra;
-        /* 0: no datagram, or an empty one. Win11 answers 1 for that, and a loop that reads while there is something would
-         * never read past it. Asked again: the datagram may have come only now, and then 1 would cut it off. */
-        if (pollfd pf = { r.fd, POLLIN | POLLRDHUP, 0 }; !n && r.s->type == SOCK_DGRAM && poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLRDHUP)) == POLLIN) {
-            if (ioctl(r.fd, FIONREAD, &n)) return fail();
-            if (!n) n = 1;
-        }
         /* a datagram socket reports no more than the SO_RCVBUF the program set (Win11: 1 for a 155-byte datagram
          * with SO_RCVBUF 1) */
         if (r.s->type == SOCK_DGRAM && n > 0 && emu_find(r.s, 0xFFFF, 0x1002, &rb) && rb > 0 && n > rb) n = rb;
@@ -2605,8 +2610,11 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     int hf = host_rflags((int)*flags);
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    int refused = recv_refused(r.s, r.fd, h);
+    /* the OVERLAPPED of a call that fails for the socket's state stays at STATUS_PENDING (sweep117, sweep118 sockread.*.WSARecv.overlapped) */
+    if (__builtin_expect(ov && (refused || (r.s->type == SOCK_STREAM && __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) != ST_CONNECTED)), 0))
+        tt_poke(&ov->Internal, (ULONG_PTR)S_PENDING);
+    if (refused) { set_wsa(refused); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov && !r.s->sync_io)
         return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd, flags));
@@ -2673,8 +2681,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* datagram and raw sockets only (Win11 26100) */
     if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && (dup_unbound_check(h) || (r.s->state == ST_FRESH && unbound(r.s, r.fd)))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     WSAMSG_ ms;
     memcpy(&ms, m, sizeof ms);
     if (ms.name && (ms.namelen < 0 || !from_ok(r.s, ms.name, &ms.namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }

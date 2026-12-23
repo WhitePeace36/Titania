@@ -176,8 +176,10 @@ static BOOL xmit_sync(sref &r, sock_op *op)
         pthread_mutex_lock(&r.s->m);
         if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
         bool wq_busy = !r.s->wq.empty();
+        size_t before = op->done;
         int a = wq_busy ? 0 : attempt_xmit(r.s, op, &st);
         pthread_mutex_unlock(&r.s->m);
+        if (op->done != before) r.until = 0;   /* (as do_sendmsg_raw: SO_SNDTIMEO counts from the last progress) */
         if (a) {
             delete op;
             if (st) { set_wsa(status_wsa(st)); return FALSE; }
@@ -360,8 +362,7 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     ssize_t k = do_recvmsg(r, &m, host_rflags(*flags));

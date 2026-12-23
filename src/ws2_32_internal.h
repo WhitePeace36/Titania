@@ -397,6 +397,7 @@ const sigset_t *sockwake_open_mask();
 extern __thread pid_t sockwake_tid;
 int status_wsa(DWORD st);
 DWORD errno_status(int e);   /* the NTSTATUS an overlapped operation completes with */
+void abort_conn_locked(tt_sock *s, int fd);
 int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
 int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                    const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
@@ -466,6 +467,15 @@ inline bool wsa_handle_known(SOCKET h) { return (::tt_handle_get_internal_flags(
 inline void dup_unbound_mark(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 8u); }
 inline void dup_unbound_clear(SOCKET h) { ::tt_handle_set_internal_flags((HANDLE)h, 8u, 0u); }
 inline bool dup_unbound_check(SOCKET h) { return (::tt_handle_get_internal_flags((HANDLE)h) & 8u) != 0; }
+/* Why a receive on the socket (h: its handle, 0 when the caller has none) cannot start: 0 or the Winsock error. Win11 26100: a
+ * datagram socket without an address says so also after SD_RECEIVE, and SD_RECEIVE over data that waited ended the connection
+ * (sweep117 and sweep118 sockread.*, x64 and x86) */
+inline int recv_refused(tt_sock *s, int fd, SOCKET h)
+{
+    if (s->type == SOCK_DGRAM && ((h && dup_unbound_check(h)) || (s->state == ST_FRESH && unbound(s, fd)))) return WSAEINVAL;
+    if (!__atomic_load_n(&s->rd_shut, __ATOMIC_ACQUIRE)) return 0;
+    return __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED ? WSAECONNABORTED : WSAESHUTDOWN;
+}
 /* the queue length was set to 0. A flag that the waker takes, not a count: a thread ended in its sleep leaves one useless
  * wake behind, not one for every operation to come. */
 inline void qlen_wake(uint32_t *waiting)

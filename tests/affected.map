@@ -8806,6 +8806,8 @@ tests/test_opt_ws2_select_1440.c ^test_opt_ws2_select_1440\b
 src/ws2_32.cpp                 ^(test_net_state_1440|net_state_wakes)\b
 src/ws2_32_sock.cpp            ^(test_net_state_1440|net_state_wakes)\b
 src/ws2_32_ext.cpp             ^test_net_state_1440\b
+src/ws2_32_afd.cpp             ^test_net_state_1440\b
+src/kernel32_vm.cpp            ^test_net_state_1440\b
 src/ws2_32_internal.h          ^(test_net_state_1440|net_state_wakes)\b
 src/writewatch.cpp             ^test_net_state_1440\b
 tests/net_state_wakes.sh       ^net_state_wakes\b

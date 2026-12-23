@@ -194,7 +194,9 @@ static void test_udp_bound_cache(void)
           "c3 recvfrom after AF_UNSPEC+sendto err=%d", WSAGetLastError());
     closesocket(c3);
 
-    /* After AF_UNSPEC (-2 sentinel), explicit bind() + recvfrom() succeeds */
+    /* A socket that only connect() bound keeps its port after AF_UNSPEC and gives up its address: bind() is refused, the name is
+     * 0.0.0.0, to which nothing can be sent, and the port still receives (Win11 26100 x64 and x86: sweep209 udplines.wave_879.*
+     * for these lines, udp.autobound_by_connect.AF_UNSPEC.*, sweep111 bcast.sendto.*.0.0.0.0) */
     SOCKET c4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(c4 != INVALID_SOCKET, "socket(c4)");
     DWORD limit = 1000;   /* a call below that fails must not wait for ever */
@@ -208,13 +210,16 @@ static void test_udp_bound_cache(void)
     memset(&sa4, 0, sizeof sa4);
     sa4.sin_family = AF_INET;
     sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(bind(c4, (struct sockaddr *)&sa4, sizeof sa4) == 0, "bind(c4) after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(bind(c4, (struct sockaddr *)&sa4, sizeof sa4) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "bind(c4) after AF_UNSPEC err=%d", WSAGetLastError());
     int slen4 = sizeof sa4;
     CHECK(getsockname(c4, (struct sockaddr *)&sa4, &slen4) == 0 && sa4.sin_port != 0, "getsockname(c4)");
+    CHECK(sa4.sin_addr.s_addr == 0, "c4 is at %#lx", (unsigned long)sa4.sin_addr.s_addr);
+    CHECK(sendto(c, "b4", 2, 0, (struct sockaddr *)&sa4, sizeof sa4) == SOCKET_ERROR && WSAGetLastError() == WSAEADDRNOTAVAIL, "sendto the any address err=%d", WSAGetLastError());
+    sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(sendto(c, "b4", 2, 0, (struct sockaddr *)&sa4, sizeof sa4) == 2, "sendto c4");
     fromlen = sizeof from;
     CHECK(recvfrom(c4, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == 2 && memcmp(buf, "b4", 2) == 0,
-          "c4 recvfrom after AF_UNSPEC+bind err=%d", WSAGetLastError());
+          "c4 recvfrom after AF_UNSPEC err=%d", WSAGetLastError());
     closesocket(c4);
 
     /* Explicitly bound to a non-zero port: connect then AF_UNSPEC stays bound */

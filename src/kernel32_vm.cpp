@@ -1001,14 +1001,20 @@ bool tt_vm_page_ws_evicted(const void *va)
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return ev;
 }
+static bool rview_materialize(uintptr_t lo, uintptr_t hi);
+/* The pages of [addr, addr+len) that the program may use and that only a fault would give to the host: a system call into
+ * program memory fails there with EFAULT. True when something changed. */
 bool tt_vm_ws_materialize(const void *addr, size_t len)
 {
-    if (!len || !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
+    if (!len) return false;
     uintptr_t a = (uintptr_t)addr, end = a + len;
     if (end < a) return false;
     uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (end + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi < lo) return false;
-    bool any = false;
+    bool any = rview_materialize(lo, hi);
+    if (!__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return any;
+    bool hit = true;   /* without the lock first: a datagram socket asks before every receive */
+    if (vm_read([&] { hit = ws_evict_overlaps_locked(lo, hi); return true; }) && !hit) return any;
     mem_lock_enter();
     for (;;) {
         uintptr_t s = 0, t = 0;
@@ -2248,6 +2254,30 @@ static bool rview_fault(void *addr, int write)
     bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
     mem_lock_leave();
     return ok;
+}
+/* pages of reserve views that another view of the section committed (tt_vm_ws_materialize) */
+static bool rview_materialize(uintptr_t lo, uintptr_t hi)
+{
+    if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
+    bool any = false;
+    for (uintptr_t p = lo, at; ; p = at + 4096) {
+        auto look = [&] {   /* the next reserved page of a view, region by region: a datagram socket asks before every receive */
+            at = hi;
+            for (uintptr_t q = p; q < hi; ) {
+                region_node *n = region_find((void *)q);
+                if (!n && !(n = region_upper_bound(q))) break;
+                region r = rload(n->r);
+                uintptr_t b = (uintptr_t)r.base, e = b + r.size;
+                if (b >= hi || e <= q) break;
+                if (r.state == MEM_RESERVE && r.type == 0x40000 /* MEM_MAPPED */) { at = std::max(b, q); break; }
+                q = e;
+            }
+            return true;
+        };
+        if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+        if (at >= hi) return any;
+        if (rview_fault((void *)at, 0)) any = true;
+    }
 }
 void tt_memory_unregister(void *base)
 {
