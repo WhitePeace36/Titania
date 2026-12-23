@@ -10,6 +10,8 @@
  *       db FILE MODE      child process: has the database open until the event is set
  *       lock FILE         child process: has a byte of the file locked, then exits without unlocking
  *       commit DIR 0|1    child process: commits (0: MsiDatabaseCommit, 1: MsiSummaryInfoPersist) until it is killed
+ *       count FILE N      child process: adds one to the number in the database N times, each time with an open and a commit
+ *       put FILE TEXT     child process: writes the file
  *       wait FILE         child process: waits in WritePrivateProfileString */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -17,6 +19,7 @@
 #include <mfidl.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +64,14 @@ static LONGLONG size_of(const WCHAR *p)
     return GetFileAttributesExW(p, GetFileExInfoStandard, &a) ? (LONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow : -1;
 }
 static BOOL there(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+static int names(const WCHAR *all)   /* in a folder, . and .. too */
+{
+    WIN32_FIND_DATAW fd; int n = 0; HANDLE d = FindFirstFileW(all, &fd);
+    if (d == INVALID_HANDLE_VALUE) return 0;
+    do n++; while (FindNextFileW(d, &fd));
+    FindClose(d);
+    return n;
+}
 static void *proc(const char *dll, const char *fn)
 {
     void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn);
@@ -316,6 +327,10 @@ static void test_msi_held(void)
         MSIHANDLE db = 0; HANDLE h = INVALID_HANDLE_VALUE; DWORD he = 0;
         if (i == 3 && (k == 1 || k == 2)) continue;
         new_db(f, L"Old");
+        PSECURITY_DESCRIPTOR sd = NULL; BYTE s0[512], s1[512]; DWORD l0 = 0, l1 = 0;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)", 1, &sd, NULL) && SetFileSecurityW(f, DACL_SECURITY_INFORMATION, sd) &&
+              GetFileSecurityW(f, DACL_SECURITY_INFORMATION, s0, sizeof s0, &l0), "a descriptor of its own");
+        LocalFree(sd);
         if (k == 4) h = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
         UINT r = MsiOpenDatabaseW(f, MODE(i), &db), e1 = table(db, L"New");
         if (k < 3) { h = CreateFileW(f, GENERIC_READ, sh[k], NULL, OPEN_EXISTING, 0, NULL); he = h == INVALID_HANDLE_VALUE ? GetLastError() : 0; }
@@ -326,7 +341,8 @@ static void test_msi_held(void)
         int o = has(f, L"Old"), n = has(f, L"New");
         CHECK(!r && !e1 && !e2 && he == (k == 1 || k == 2 ? 32u : 0u) && o == (i < 3) && n == 1,
               "msi.commit.%s.%s: %u, open %u, table %u, holder's_open %lu, has_Old %d, has_New %d", mode[i], w[k], e2, r, e1, (unsigned long)he, o, n);
-        CHECK(!(GetFileAttributesW(f) & FILE_ATTRIBUTE_READONLY) == (k != 3), "the attributes of the file after a commit: %#lx", (unsigned long)GetFileAttributesW(f));
+        CHECK(GetFileAttributesW(f) == (k == 3 ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_ARCHIVE), "the attributes of the file after a commit: %#lx", (unsigned long)GetFileAttributesW(f));
+        CHECK(GetFileSecurityW(f, DACL_SECURITY_INFORMATION, s1, sizeof s1, &l1) && l0 == l1 && !memcmp(s0, s1, l0), "the descriptor of the file after a commit");
         SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
     }
     for (int i = 0; i < 5; i++) for (int k = 0; k < 4; k++) {
@@ -497,6 +513,63 @@ static void test_msi_killed(void)
     FindClose(h);
     DeleteFileW(in_dir(f, L"k0.msi")); DeleteFileW(in_dir(f, L"k1.msi")); DeleteFileW(in_dir(f, L"a.bin")); DeleteFileW(in_dir(f, L"b.bin"));
 }
+/* the number in a database, -1 if there is none */
+static int number(MSIHANDLE db)
+{
+    MSIHANDLE v = 0, r = 0; int n = -1;
+    if (!MsiDatabaseOpenViewW(db, L"SELECT `N` FROM `T` WHERE `K` = 1", &v) && !MsiViewExecute(v, 0) && !MsiViewFetch(v, &r)) n = MsiRecordGetInteger(r, 1);
+    MsiCloseHandle(r); MsiCloseHandle(v);
+    return n;
+}
+static int child_count(const WCHAR *f, int n)
+{
+    ULONGLONG end = GetTickCount64() + 60000;
+    while (n && GetTickCount64() < end) {
+        MSIHANDLE db = 0; WCHAR q[80];
+        UINT e = MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db);
+        if (e == ERROR_OPEN_FAILED) { Sleep(0); continue; }   /* another one has it */
+        swprintf(q, 80, L"UPDATE `T` SET `N` = %d WHERE `K` = 1", number(db) + 1);
+        if (e || (e = sql(db, q)) || (e = MsiDatabaseCommit(db))) { printf("count: %u\n", e); return 1; }
+        MsiCloseHandle(db);
+        n--;
+    }
+    return n != 0;
+}
+/* three processes open, change and commit one database: no commit that succeeded is lost (1: a file with two names) */
+static void test_msi_counted(void)
+{
+    enum { N = 200 };
+    WCHAR f[MAX_PATH], g[MAX_PATH], a[MAX_PATH + 16];
+    in_dir(f, L"n.msi"); in_dir(g, L"n2.msi");
+    swprintf(a, MAX_PATH + 16, L"count \"%ls\" %d", f, N);
+    for (int two = 0; two < 2; two++) {
+        MSIHANDLE db = 0; HANDLE p[3]; DWORD e; int n;
+        CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db) && !sql(db, L"CREATE TABLE `T` (`K` SHORT NOT NULL, `N` LONG PRIMARY KEY `K`)") &&
+              !sql(db, L"INSERT INTO `T` (`K`, `N`) VALUES (1, 0)") && !MsiDatabaseCommit(db), "a database with a number");
+        MsiCloseHandle(db);
+        if (two) CHECK(CreateHardLinkW(g, f, NULL), "a second name");
+        for (int i = 0; i < 3; i++) p[i] = spawn(a);
+        for (int i = 0; i < 3; i++) {
+            CHECK(WaitForSingleObject(p[i], 90000) == WAIT_OBJECT_0 && GetExitCodeProcess(p[i], &e) && !e, "a counting process: %lu", (unsigned long)e);
+            CloseHandle(p[i]);
+        }
+        CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db), "the database after all");
+        n = number(db);
+        MsiCloseHandle(db);
+        CHECK(n == 3 * N, "%s: %d of %d commits are in the file", two ? "two names" : "one name", n, 3 * N);
+        DeleteFileW(f); if (two) DeleteFileW(g);
+    }
+}
+/* a file that another process makes: 1, or 0 if it cannot */
+static BOOL other_puts(const WCHAR *f, const WCHAR *text)
+{
+    WCHAR a[MAX_PATH + 40]; DWORD e = 9;
+    swprintf(a, MAX_PATH + 40, L"put \"%ls\" %ls", f, text);
+    HANDLE p = spawn(a);
+    CHECK(WaitForSingleObject(p, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(p, &e) && e < 2, "the other process: %lu", (unsigned long)e);
+    CloseHandle(p);
+    return !e;
+}
 /* a commit that fails says so and loses nothing: something else has the place of the new file meanwhile */
 static void test_ktm(void)
 {
@@ -508,6 +581,7 @@ static void test_ktm(void)
     LONG (WINAPI *enlist)(HANDLE *, DWORD, HANDLE, HANDLE, void *, ULONG, ULONG, void *) = proc("ntdll", "NtCreateEnlistment");
     HANDLE (WINAPI *open)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, void *, void *) = proc("kernel32", "CreateFileTransactedW");
     BOOL (WINAPI *del)(LPCWSTR, HANDLE) = proc("kernel32", "DeleteFileTransactedW");
+    BOOL (WINAPI *move)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE) = proc("kernel32", "MoveFileTransactedW");
     WCHAR f[MAX_PATH], g[MAX_PATH]; DWORD w;
     in_dir(f, L"tx.dat"); in_dir(g, L"gone.dat");
     HANDLE tm = NULL, rm = NULL, en = NULL;
@@ -529,6 +603,54 @@ static void test_ktm(void)
         DeleteFileW(f); DeleteFileW(g);
     }
     CloseHandle(en); CloseHandle(rm); CloseHandle(tm);
+    /* another program takes the new name before the commit. Windows lets this process not do it (test_hunt6_sibs_batch3_1438);
+     * whether it lets the other one and what the commit says then is question 215, so: no success where the other one could */
+    for (int i = 0; i < 3; i++) {   /* a moved file; a new one; a moved one, and the transaction is given up */
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL), h;
+        if (i == 1) CHECK((h = open(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "the only copy", 13, &w, NULL) && CloseHandle(h), "a new file");
+        else CHECK(put(g, "the only copy", 13) && move(g, f, NULL, NULL, 0, t), "a moved file");
+        BOOL took = other_puts(f, L"other"), ok = commit(t);
+        CHECK(ok == !took && holds(f, took ? "other" : "the only copy", took ? 5 : 13), "%d: another program could take the name: %d, commit: %d", i, took, ok);
+        if (took) {
+            CHECK(i == 1 || holds(g, "the only copy", 13), "%d: the file after the failed commit", i);
+            CHECK(DeleteFileW(f), "the other file goes");
+            if (i == 2) CHECK(rollback(t) && holds(g, "the only copy", 13) && !there(f), "RollbackTransaction");
+            else CHECK(commit(t) && holds(f, "the only copy", 13) && !there(g), "%d: the second commit", i);
+        }
+        CloseHandle(t);
+        DeleteFileW(f); DeleteFileW(g);
+    }
+    /* eight files get a new content, one is deleted, one is new; one of them cannot be placed */
+    for (int i = 0; i < 6; i++) {
+        WCHAR n[10][MAX_PATH], x[8]; int old = 0, gone, made, left;
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL), h;
+        for (int k = 0; k < 10; k++) {
+            swprintf(x, 8, L"r%d.dat", k);
+            in_dir(n[k], x);
+            if (k < 9) put(n[k], "old", 3);
+            if (k == 8) CHECK(del(n[k], t), "a deletion");
+            else CHECK((h = open(n[k], GENERIC_WRITE, 0, NULL, k == 9 ? CREATE_NEW : CREATE_ALWAYS, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "file %d", k);
+        }
+        CHECK(DeleteFileW(n[i]) && CreateDirectoryW(n[i], NULL), "a folder in the place of one");
+        CHECK(!commit(t), "the commit cannot place it");
+        for (int again = 0; again < 2; again++) {   /* after the commit, and after RollbackTransaction */
+            for (int k = old = 0; k < 8; k++) old += k != i && holds(n[k], "old", 3);
+            gone = holds(n[8], "old", 3); made = there(n[9]);
+            CHECK(old == 7 && gone && !made, "%s: %d of 7 files are the old ones, the deleted one %d, the new one %d", again ? "RollbackTransaction" : "the failed commit", old, gone, made);
+            if (i == 5) break;   /* once: the second commit does all of it */
+            if (!again) CHECK(rollback(t), "RollbackTransaction");
+        }
+        CHECK(RemoveDirectoryW(n[i]), "the folder goes");
+        if (i == 5) {
+            CHECK(commit(t), "the second commit");
+            for (int k = old = 0; k < 10; k++) old += holds(n[k], "NEW", 3);
+            CHECK(old == 9 && !there(n[8]), "the second commit: %d of 9 files", old);
+        }
+        CloseHandle(t);
+        for (int k = 0; k < 10; k++) DeleteFileW(n[k]);
+        left = names(in_dir(n[0], L".tt_ktm*"));
+        CHECK(!left, "%d files left in the folder", left);
+    }
 }
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)
@@ -703,13 +825,20 @@ static int pending(WCHAR (*s)[MAX_PATH], int max)
     for (DWORD i = 0; i + 1 < n / 2 && k < max; i += (DWORD)wcslen(b + i) + 1) wcscpy(s[k++], b + i);
     return k;
 }
-static int names(const WCHAR *all)   /* in a folder, . and .. too */
+/* a list so long that it cannot be read (Windows: whatever it does with it): a new entry comes to it or fails, the old ones stay */
+static void test_long_list(void)
 {
-    WIN32_FIND_DATAW fd; int n = 0; HANDLE d = FindFirstFileW(all, &fd);
-    if (d == INVALID_HANDLE_VALUE) return 0;
-    do n++; while (FindNextFileW(d, &fd));
-    FindClose(d);
-    return n;
+    static const WCHAR sm[] = L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", v[] = L"PendingFileRenameOperations";
+    static const WCHAR one[] = L"\\??\\C:\\none";   /* and an empty string: a deletion */
+    enum { LEN = sizeof one / sizeof *one + 1, N = (17 << 20) / 2 / LEN };
+    HKEY k = NULL; DWORD n = (N * LEN + 1) * sizeof(WCHAR), after = 0;
+    WCHAR *b = calloc(1, n);
+    for (int i = 0; i < N; i++) wcscpy(b + i * LEN, one);
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, sm, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k) && !RegSetValueExW(k, v, 0, REG_MULTI_SZ, (BYTE *)b, n), "a long list");
+    BOOL ok = MoveFileExW(L"C:\\none too", NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    CHECK(!RegQueryValueExW(k, v, NULL, NULL, NULL, &after) && (ok ? after > n : after == n), "a long list of %lu bytes has %lu after MoveFileEx = %d", (unsigned long)n, (unsigned long)after, ok);
+    CHECK(!RegDeleteValueW(k, v), "the long list goes");
+    RegCloseKey(k); free(b);
 }
 #define TARGET L"TARGETDIR=" PEND L"\\to"
 /* old files that are in use, and an installation over them: its files wait for the next start */
@@ -729,6 +858,7 @@ static void test_pending(int run)
     HANDLE h[2]; UINT r;
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     if (run == 1) {
+        test_long_list();
         CHECK(CreateDirectoryW(PEND, NULL) && CreateDirectoryW(PEND L"\\from", NULL) && CreateDirectoryW(PEND L"\\to", NULL), "folders");
         write_package(msi, L"files");
         add_files(msi, PEND L"\\from\\w.cab");
@@ -923,6 +1053,30 @@ static void test_siblings(void)
         CHECK(k == 11 ? !there(f) : holds(f, old, n) == (drop || want), "EndUpdateResourceW%s.%s.held_%s: bytes as before", drop ? "_discard" : "", rs[k].n, late ? "after_Begin" : "before_Begin");
         SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
     }
+    /* what BeginUpdateResource refuses (win26100 sweep191 q1440.begin.BeginUpdateResourceA|W.*[.delete_existing]) */
+    static const struct { const char *n; const WCHAR *file; DWORD at; int held; DWORD e; } bs[] = {
+        { "a_file", L"u.dll", 0, 0, 0 }, { "read_only", L"u.dll", FILE_ATTRIBUTE_READONLY, 0, 19 }, { "hidden", L"u.dll", FILE_ATTRIBUTE_HIDDEN, 0, 19 }, { "held_read.share_0", L"u.dll", 0, 1, 32 },
+        { "held_read.share_read", L"u.dll", 0, 2, 0 }, { "held_read.share_read_write", L"u.dll", 0, 3, 0 }, { "held_read.share_all", L"u.dll", 0, 4, 0 }, { "held_write.share_all", L"u.dll", 0, 5, 32 },
+        { "held_attributes_only.share_0", L"u.dll", 0, 6, 0 }, { "missing", L"none.dll", 0, 0, 2 }, { "missing_folder", L"missing\\u.dll", 0, 0, 3 }, { "a_folder", L"", 0, 0, 19 }, { "empty_name", NULL, 0, 0, 87 }, { "NULL_name", NULL, 1, 0, 87 },
+        { "text_file", L"u.txt", 0, 0, 193 }, { "empty_file", L"e.txt", 0, 0, 1006 }, { "drive_root", L"C:\\", 0, 0, 19 }, { "bad_character", L"a*b.dll", 0, 0, 123 }, { "NUL", L"NUL", 0, 0, 2 }, { "read_only_and_held.share_0", L"u.dll", FILE_ATTRIBUTE_READONLY, 1, 19 } };
+    static const DWORD share[] = { 0, 0, 1, 3, 7, 7, 0 };
+    for (int k = 0; k < 20 * 4; k++) {
+        WCHAR p[MAX_PATH] = L""; char a[MAX_PATH]; HANDLE h = NULL; int i = k / 4;
+        CHECK(CopyFileW(dll, in_dir(f, L"u.dll"), FALSE) && put(in_dir(p, L"u.txt"), "hello", 5) && put(in_dir(p, L"e.txt"), "", 0), "files");
+        if (!bs[i].file) p[0] = 0; else if (i == 16 || i == 18) wcscpy(p, bs[i].file); else if (i == 11) wcscpy(p, g_dir); else in_dir(p, bs[i].file);
+        SetFileAttributesW(f, bs[i].at ? bs[i].at : FILE_ATTRIBUTE_NORMAL);
+        if (bs[i].held) CHECK((h = CreateFileW(p, bs[i].held == 5 ? GENERIC_WRITE : bs[i].held == 6 ? FILE_READ_ATTRIBUTES : GENERIC_READ, share[bs[i].held], NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE, "%s", bs[i].n);
+        WideCharToMultiByte(CP_ACP, 0, p, -1, a, MAX_PATH, NULL, NULL);
+        SetLastError(0);
+        HANDLE u = k & 1 ? BeginUpdateResourceA(i == 13 ? NULL : a, k & 2) : BeginUpdateResourceW(i == 13 ? NULL : p, k & 2);
+        DWORD e = GetLastError();
+        CHECK(!u == !!bs[i].e && e == bs[i].e, "BeginUpdateResource%c.%s%s: %lu, not %lu", k & 1 ? 'A' : 'W', bs[i].n, k & 2 ? ".delete_existing" : "", (unsigned long)e, (unsigned long)bs[i].e);
+        if (u) CHECK(EndUpdateResourceW(u, TRUE), "%s: discard", bs[i].n);
+        if (h) CloseHandle(h);
+        CHECK(holds(f, old, n), "%s: the file stays as it is", bs[i].n);
+        SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(f); DeleteFileW(in_dir(p, L"u.txt")); DeleteFileW(in_dir(p, L"e.txt"));
+    }
     free(old);
     /* a byte stream keeps its file as Windows does (it passes mfplat:mfplat, mfplat.c:3436-3492) */
     HRESULT (WINAPI *create)(DWORD, DWORD, DWORD, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
@@ -1051,6 +1205,8 @@ int wmain(int argc, WCHAR **argv)
     if (argc > 2 && !wcscmp(argv[1], L"lock")) return child_lock(argv[2]);
     if (argc > 3 && !wcscmp(argv[1], L"commit")) return child_commits(argv[2], _wtoi(argv[3]));
     if (argc > 2 && !wcscmp(argv[1], L"wait")) return child_wait(argv[2]);
+    if (argc > 3 && !wcscmp(argv[1], L"count")) return child_count(argv[2], _wtoi(argv[3]));
+    if (argc > 3 && !wcscmp(argv[1], L"put")) { char t[80]; return !put(argv[2], t, sprintf(t, "%ls", argv[3])); }
     if (argc > 2 && !wcscmp(argv[1], L"pending")) {
         test_pending(_wtoi(argv[2]));
         if (!g_fail) printf("TEST_HELD_FILES_1440 PENDING %ls OK\n", argv[2]);
@@ -1067,6 +1223,7 @@ int wmain(int argc, WCHAR **argv)
         test_msi_left();
         test_msi_direct();
         test_msi_killed();
+        test_msi_counted();
         test_msi_savers();
         test_msi_install();
         test_siblings();

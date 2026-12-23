@@ -9269,3 +9269,6 @@ src/ktm.cpp                    ^test_held_files_1440\b
 src/ktm_internal.h             ^test_held_files_1440\b
 src/ntdll_ktm_syscalls.cpp     ^test_held_files_1440\b
 src/process_env.cpp            ^test_held_files_1440 pending
+src/kernel32_p3_ext.cpp        ^test_held_files_1440\b
+src/file.cpp                   ^test_hunt6_sibs_batch3_1438\b
+src/ntdll_ktm_syscalls.cpp     ^test_hunt6_sibs_batch3_1438\b
