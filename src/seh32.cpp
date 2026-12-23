@@ -25,6 +25,7 @@
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
+#include "util/after_call.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -959,6 +960,9 @@ static bool undo_intact(const tt_undo_list::entry &e)
  * part, leads to no end of the chain and to no record of ours */
 static bool undo_program(const void *f)
 {
+    /* (bug: saved registers and a return address behind them, whatever they point at, were taken for a record and the return address was called) */
+    void *first;
+    if (tt_peek_ptr((void **)f + 1, &first) && tt_after_call((uintptr_t)first)) return false;
     for (size_t steps = walk_limit(); steps; steps--) {
         void *next, *handler;
         /* (bug: { -1, an address on the stack }, the end of an MSVC C++ frame, was called as a handler) */
