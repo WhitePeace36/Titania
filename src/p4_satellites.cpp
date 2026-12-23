@@ -29,7 +29,6 @@
 #include "wmi_internal.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
-#include "util/stream_copy.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -243,6 +242,7 @@ struct VirtualStreamImpl final : IStream_sat {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> buf_;
     size_t pos_ = 0;
+    bool body_ = false;   /* the data of a body: whether that has a Clone on Windows is not recorded, so it keeps the one it had */
 
     ~VirtualStreamImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -315,7 +315,15 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pcbR && !tt_mem_writable(pcbR, sizeof(ULONGLONG))) return E_POINTER;
         if (pcbW && !tt_mem_writable(pcbW, sizeof(ULONGLONG))) return E_POINTER;
         if (!sat_stream_vtable_ok(pstm, 4)) return E_POINTER;
-        if (pstm == this) return tt_copy_in_stream<IStream_sat>(this, this, cb, pcbR, pcbW);
+        if (pstm == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
+            pthread_mutex_lock(&mu_);
+            cb = std::min<ULONGLONG>(cb, pos_ < buf_.size() ? buf_.size() - pos_ : 0);
+            pos_ += (size_t)(2 * cb);
+            pthread_mutex_unlock(&mu_);
+            if (pcbR) *pcbR = cb;
+            if (pcbW) *pcbW = cb;
+            return S_OK;
+        }
         uint8_t tmp[4096];
         ULONGLONG tr = 0, tw = 0;
         HRESULT hr = S_OK;
@@ -349,11 +357,13 @@ struct VirtualStreamImpl final : IStream_sat {
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
+        if (!body_) { *ppstm = nullptr; return E_NOTIMPL; }   /* Win11 26100, sweep218 stream2.MimeOleCreateVirtualStream.clone.* */
         VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
         if (!c) { *ppstm = nullptr; return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
         c->buf_ = buf_;
         c->pos_ = pos_;
+        c->body_ = true;
         pthread_mutex_unlock(&mu_);
         *ppstm = c;
         return S_OK;
@@ -2092,6 +2102,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
         vs->buf_ = std::move(out);
+        vs->body_ = true;
         *pp = vs;
         return S_OK;
     }

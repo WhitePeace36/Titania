@@ -966,15 +966,17 @@ public:
         BYTE chunk[16384];
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
-        /* the same bytes: this stream, a clone, another stream on the byte stream or on the IStream below it. Two streams on one
-         * byte stream have one position */
+        /* a byte stream has one position: to this stream, a clone or another one on it Windows 11 reads and writes 4096 bytes in turn,
+         * each piece over those behind it (sweep218 stream2.*). Two byte streams on one IStream are not recorded: every byte arrives */
         ByteStreamIStream *to = *(void **)dst == *(void **)static_cast<IStream_ *>(this) ? static_cast<ByteStreamIStream *>(dst) : nullptr;
-        const bool inside = (to ? StreamByteStream::data_of(to->bs_) : (void *)dst) == StreamByteStream::data_of(bs_);
-        if (inside) hr = tt_copy_in_stream<IStream_>(this, to && to->bs_ == bs_ ? this : dst, cb, &total_r, &total_w);
+        const bool one = to && to->bs_ == bs_;
+        const bool inside = !one && (to ? StreamByteStream::data_of(to->bs_) : (void *)dst) == StreamByteStream::data_of(bs_);
+        const uint64_t piece = one ? 4096 : sizeof chunk;
+        if (inside) hr = tt_copy_in_stream<IStream_>(this, dst, cb, &total_r, &total_w);
         /* Windows 11 writes every chunk read, an empty one too (a failing destination fails the copy), and reports
          * the counts only when the whole copy succeeded */
         while (!inside && total_r < cb) {
-            ULONG want = (ULONG)(cb - total_r < sizeof chunk ? cb - total_r : sizeof chunk), got = 0, put = 0;
+            ULONG want = (ULONG)(cb - total_r < piece ? cb - total_r : piece), got = 0, put = 0;
             { tt::AppCall app; hr = bs_->Read(chunk, want, &got); }
             if (hr < 0) break;
             if (got > want) got = want;

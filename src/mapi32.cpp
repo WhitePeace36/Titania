@@ -1849,7 +1849,7 @@ struct MapiMemoryStream final : IStream_ {
     }
     HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override {
         if (!pstm) return E_POINTER;
-        if (pstm == this)
+        if (pstm == this)   /* Windows 11 never comes back from this (sweep218 stream2.OpenStreamOnFile); here every byte arrives */
             return tt_copy_in_stream<IStream_>(this, this, cb, tt_mem_writable(pcbRead, sizeof(ULONGLONG)) ? pcbRead : nullptr,
                                                tt_mem_writable(pcbWritten, sizeof(ULONGLONG)) ? pcbWritten : nullptr);
         uint8_t buf[4096];

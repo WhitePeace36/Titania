@@ -203,9 +203,9 @@ static void thrown(void)
 
 /* IStream::CopyTo of a stream onto itself. Recorded (sweep218, group stream, *.itself.*): a docfile stream copies pieces of 8192 bytes
  * and reads what it has written, no more than there was; a file stream does so with 65536, to the end; the memory streams and
- * those over a random access stream move their position and change nothing. AT_ONCE: not recorded, all bytes are read first */
+ * those over a random access stream move their position and change nothing; a media stream copies 4096 bytes in turn. AT_ONCE: not recorded, all bytes are read first */
 #define BIG 200000
-enum { AT_ONCE, NOTHING, DOCFILE, BY_64K };
+enum { AT_ONCE, NOTHING, DOCFILE, BY_64K, BY_4K };
 static BYTE pat[BIG], got_[4 * BIG], want_[4 * BIG];
 static void onto_itself(IStream *s, IStream *same, ULONG at, ULONG n, int how, const char *what)
 {
@@ -213,9 +213,9 @@ static void onto_itself(IStream *s, IStream *same, ULONG at, ULONG n, int how, c
     for (k = 0; k < BIG; k++) pat[k] = (BYTE)(k * 7 + (k >> 8) + (k >> 16));
     c.QuadPart = 0; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_SetSize(s, c); HR(IStream_Write(s, pat, BIG, &got), S_OK);
     memset(want_, 0, sizeof want_); memcpy(want_, pat, BIG);
-    if (how != BY_64K && n > BIG - at) n = BIG - at;
+    if (how < BY_64K && n > BIG - at) n = BIG - at;
     while (done < n) {
-        k = how == DOCFILE ? 8192 : how == BY_64K ? 65536 : n; if (k > n - done) k = n - done;
+        k = how == DOCFILE ? 8192 : how == BY_64K ? 65536 : how == BY_4K ? 4096 : n; if (k > n - done) k = n - done;
         if (end + k > size) { if (how == DOCFILE) { want = STG_E_READFAULT; end = size; break; } if (end >= size) break; k = size - end; }
         if (how != NOTHING) { memcpy(want_ + end + k, want_ + end, k); if (end + 2 * k > size) size = end + 2 * k; }
         end += 2 * k; done += k;
@@ -712,16 +712,16 @@ static void siblings(void)
     if (s) { same_stream(s, NULL, "stream over a random access stream", BY_64K); IStream_Release(s); s = NULL; }   /* over a file: Titania hands out the file stream (question 249) */
     FN(HRESULT, OpenStreamOnFile, "mapi32.dll", (void *, void *, ULONG, const char *, const char *, IStream **));
     HR(OpenStreamOnFile(NULL, NULL, STGM_READWRITE | 0x1000, a, NULL, &s), S_OK);
-    if (s) { same_stream(s, NULL, "MAPI file stream", AT_ONCE); IStream_Release(s); s = NULL; }
+    if (s) { same_stream(s, NULL, "MAPI file stream", AT_ONCE); IStream_Release(s); s = NULL; }   /* Windows never comes back (stream2.OpenStreamOnFile) */
     DeleteFileW(file);
     FN(HRESULT, MimeOleCreateVirtualStream, "inetcomm.dll", (IStream **));
     HR(MimeOleCreateVirtualStream(&s), S_OK);
-    if (s) { same_stream(s, NULL, "MIME virtual stream", AT_ONCE); IStream_Release(s); s = NULL; }
+    if (s) { IStream *c = NULL; HR(IStream_Clone(s, &c), E_NOTIMPL); same_stream(s, NULL, "MIME virtual stream", NOTHING); IStream_Release(s); s = NULL; }
     FN(HRESULT, MFCreateTempFile, "mfplat.dll", (int, int, int, IUnknown **)); FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IUnknown *, IStream **));
     FN(HRESULT, MFStartup, "mfplat.dll", (ULONG, DWORD)); FN(HRESULT, MFShutdown, "mfplat.dll", (void));
     HR(MFStartup(0x20070, 0), S_OK); u = NULL; HR(MFCreateTempFile(3 /* read and write */, 4 /* delete if there */, 0, &u), S_OK);
     if (u) { HR(MFCreateStreamOnMFByteStream(u, &s), S_OK); IUnknown_Release(u); }
-    if (s) { same_stream(s, NULL, "stream on a media byte stream", AT_ONCE); IStream_Release(s); }
+    if (s) { same_stream(s, NULL, "stream on a media byte stream", BY_4K); IStream_Release(s); }
     MFShutdown();
 
     /* names that stand for the key above */
@@ -813,17 +813,18 @@ static void media(void)
     FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IMFByteStream *, IStream **)); FN(HRESULT, MFCreateMFByteStreamOnStream, "mfplat.dll", (IStream *, IMFByteStream **));
     HR(MFStartup(0x20070, 0), S_OK); by.iface.lpVtbl = &by_vtbl;
     HR(MFCreateStreamOnMFByteStream(&by.iface, &s), S_OK); HR(IStream_Clone(s, &c), S_OK);
-    one_position(s, c, "media stream to its clone", AT_ONCE); IStream_Release(c);
-    HR(MFCreateStreamOnMFByteStream(&by.iface, &c), S_OK); one_position(s, c, "media stream to a second one", AT_ONCE); IStream_Release(c);
+    one_position(s, c, "media stream to its clone", BY_4K); IStream_Release(c);
+    HR(MFCreateStreamOnMFByteStream(&by.iface, &c), S_OK); one_position(s, c, "media stream to a second one", BY_4K); IStream_Release(c);
     /* recorded (sweep85): the counts are 0 unless the whole copy succeeds */
     fill(s); by.fail = 2; by.writes = 0; n.QuadPart = BIG; r.QuadPart = w.QuadPart = 7; h = IStream_CopyTo(s, s, n, &r, &w); by.fail = 0;
     CHECK(h == E_ACCESSDENIED && !r.QuadPart && !w.QuadPart, "media stream onto itself, second write fails = %08lx, read %lu, written %lu", (unsigned long)h, r.LowPart, w.LowPart);
     /* two byte streams on one IStream, each with its own position */
     HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &a), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &b), S_OK); c = NULL;
-    { IStream *x = NULL; HR(MFCreateStreamOnMFByteStream(a, &x), S_OK); HR(MFCreateStreamOnMFByteStream(b, &c), S_OK); same_stream(x, c, "media stream on a shared IStream", AT_ONCE); IStream_Release(x); IStream_Release(c); }
+    { IStream *x = NULL; HR(MFCreateStreamOnMFByteStream(a, &x), S_OK); HR(MFCreateStreamOnMFByteStream(b, &c), S_OK); same_stream(x, c, "media stream on a shared IStream", BY_4K); IStream_Release(x); IStream_Release(c); }
     IMFByteStream_Release(a); IMFByteStream_Release(b); IStream_Release(hg);
+    one_position(s, s, "media stream", BY_4K);   /* (sets want_) */
     fill(s); by.drop = s; n.QuadPart = 3 * BIG; printf("media stream onto itself: released in the middle\n"); fflush(stdout);
-    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK); CHECK(by.len == 2 * BIG && !memcmp(by.p, pat, BIG) && !memcmp(by.p + BIG, pat, BIG), "media stream released in the middle: bytes lost");
+    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK); CHECK(r.QuadPart == 101696 && w.QuadPart == 101696 && by.len == 203392 && !memcmp(by.p, want_, 203392), "media stream released in the middle: read %lu, written %lu, or other bytes", r.LowPart, w.LowPart);
     HR(MFCreateStreamOnMFByteStream(&by.iface, &s), S_OK); dropped(s, "media stream");
     MFShutdown();
 }
@@ -901,10 +902,19 @@ static void wrappers(void)
     IUnknown *f = NULL; IStream *hg = NULL, *s[2] = { NULL, NULL }, *c = NULL; int k;
     HR(CoCreateInstance(&wic, NULL, CLSCTX_INPROC_SERVER, &iid_wic, (void **)&f), S_OK); HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK);
     for (k = 0; k < 2 && f; k++) { HR(((HRESULT (WINAPI *)(void *, IStream **))(*(void ***)f)[14])(f, &s[k]), S_OK); HR(((HRESULT (WINAPI *)(void *, IStream *))(*(void ***)s[k])[14])(s[k], hg), S_OK); }   /* CreateStream, InitializeFromIStream */
-    if (s[1]) { HR(IStream_Clone(s[0], &c), S_OK); same_stream(s[0], c, "WIC stream", AT_ONCE); IStream_Release(c); one_position(s[0], s[1], "WIC stream to a second one", AT_ONCE); IStream_Release(s[0]); IStream_Release(s[1]); IUnknown_Release(f); }
+    if (s[1]) {   /* no CopyTo and no Clone, to nothing (recorded, sweep218 stream2.IWICStream.*) */
+        IStream *const to[] = { s[0], s[1], hg }; LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w, pos; ULONG got = 0; HRESULT h;
+        HR(IStream_Clone(s[0], &c), E_NOTIMPL); n.QuadPart = BIG;
+        for (k = 0; k < 3; k++) {
+            fill(s[0]); z.LowPart = 1000; IStream_Seek(s[0], z, STREAM_SEEK_SET, NULL); r.QuadPart = w.QuadPart = 7; h = IStream_CopyTo(s[0], to[k], n, &r, &w);
+            z.LowPart = 0; IStream_Seek(s[0], z, STREAM_SEEK_CUR, &pos); IStream_Seek(s[0], z, STREAM_SEEK_SET, NULL); IStream_Read(s[0], got_, sizeof got_, &got);
+            CHECK(h == E_NOTIMPL && r.QuadPart == 7 && w.QuadPart == 7 && pos.QuadPart == 1000 && got == BIG && !memcmp(got_, pat, BIG), "WIC stream to %d = %08lx, read %lu, written %lu, position %lu, size %lu", k, (unsigned long)h, r.LowPart, w.LowPart, pos.LowPart, got);
+        }
+        IStream_Release(s[0]); IStream_Release(s[1]); IUnknown_Release(f);
+    }
     s[0] = s[1] = NULL;
     for (k = 0; k < 2; k++) { HR(CoCreateInstance(&sp, NULL, CLSCTX_INPROC_SERVER, &iid_sp, (void **)&s[k]), S_OK); if (s[k]) HR(((HRESULT (WINAPI *)(void *, IStream *, REFIID, const WAVEFORMATEX *))(*(void ***)s[k])[15])(s[k], hg, &wave, &fmt), S_OK); }   /* SetBaseStream */
-    if (s[1]) { same_stream(s[0], NULL, "speech stream", AT_ONCE); one_position(s[0], s[1], "speech stream to a second one", AT_ONCE); IStream_Release(s[0]); IStream_Release(s[1]); }
+    if (s[1]) { same_stream(s[0], NULL, "speech stream", NOTHING); one_position(s[0], s[1], "speech stream to a second one", NOTHING); IStream_Release(s[0]); IStream_Release(s[1]); }
     IStream_Release(hg);
     /* a stream of urlmon takes no Write: the copy fails and changes nothing */
     WCHAR dir[MAX_PATH], file[MAX_PATH], url[MAX_PATH + 8]; ULARGE_INTEGER n, r, w; LARGE_INTEGER z = { { 0 } }; ULONG got = 0; HRESULT h; FILE *o;

@@ -44,7 +44,6 @@
 #include "oleauto.h"
 #include "oaidl.h"
 #include "util/sized_read.h"
-#include "util/stream_copy.h"
 #include <pthread.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -15750,8 +15749,6 @@ public:
             if (dst && tt_probe_com_iface(dst, 5, true) && *(void **)dst == *(void **)static_cast<IStream_ *>(this) &&
                 static_cast<SpStreamObj *>(dst)->snap_open_stream(&to) >= 0 && to && to->ptr) dst = to->ptr;
             tt::AppCall app;
-            /* onto itself most streams copy less than all; what Windows' wrapper does is not recorded, so every byte arrives */
-            if (dst == bs->ptr) return tt_copy_in_stream(bs->ptr, bs->ptr, cb, r, w);
             return bs->ptr->CopyTo(dst, cb, r, w);
         }
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;

@@ -12,7 +12,6 @@
 #include "util/dib.h"
 #include "util/guest_probe.h"
 #include "util/fd_io.h"
-#include "util/stream_copy.h"
 #include "com_server.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -276,20 +275,7 @@ public:
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
-        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 8, true)) return E_NOTIMPL;
-            if (dst && !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
-            /* the stream inside does not know the wrappers around itself: it gets the stream inside the target */
-            while (dst && *(void **)dst == *(void **)static_cast<IStream_ *>(this) && static_cast<WicStream *>(dst)->kind == INNER)
-                dst = static_cast<WicStream *>(dst)->inner;
-            tt::AppCall app;
-            /* onto itself most streams copy less than all; what Windows' wrapper does is not recorded, so every byte arrives */
-            if (dst == inner && tt_probe_com_iface(inner, 6, true) && (!rd || tt_mem_writable(rd, sizeof *rd)) && (!wr || tt_mem_writable(wr, sizeof *wr)))
-                return tt_copy_in_stream(inner, inner, n, rd, wr);
-            return inner->CopyTo(dst, n, rd, wr);
-        }
-        return E_NOTIMPL;
+        return kind == NONE ? WINCODEC_ERR_NOTINITIALIZED : E_NOTIMPL;   /* also over an IStream (Win11 26100, sweep218 stream2.IWICStream.*) */
     }
     HRESULT WINAPI Commit(DWORD f) override
     {
@@ -327,9 +313,7 @@ public:
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) { if (!tt_probe_com_iface(inner, 14, true)) return E_NOTIMPL; tt::AppCall app; return inner->Clone(out); }
-        return E_NOTIMPL;
+        return kind == NONE ? WINCODEC_ERR_NOTINITIALIZED : E_NOTIMPL;
     }
     HRESULT WINAPI InitializeFromIStream(IStream_ *s) override
     {
