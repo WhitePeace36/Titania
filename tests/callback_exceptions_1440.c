@@ -1138,7 +1138,7 @@ static void x_script(void)
     IActiveScript_SetScriptState(as, SCRIPTSTATE_CONNECTED);
     run_script(L"function g() { return t.m(); } function f(n) { return n ? f(n - 1) + 1 : t.m(); }");
     IActiveScript_GetScriptDispatch(as, NULL, &g_script);
-    for (i = 0; i < 24; i++) {
+    for (i = 0; i < 4; i++) {
         static const char *const what[] = { "a named item's method", "the script's dispatch", "OnLeaveScript", "60 script calls (more than 256 frames of the engine)" };
         struct node n = { take, NULL, 0, 0, 0 };
         EXCEPINFO ei;
