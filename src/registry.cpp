@@ -2106,7 +2106,7 @@ static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int la
 /* TimeZoneInformation (GetDynamicTimeZoneInformation's zone) and its Time Zones key's rules (TZI, Dynamic DST) from the
  * tzdata of now, as kernel32 sees it: a tzdata update after the build must not split the two (.NET's TimeZoneInfo.Local
  * reads the key). The source has /etc/localtime's link target and its inode and mtime (a copied file, a tzdata update),
- * the year, current DST flag (so ActiveTimeBias stays truthful across transitions), and the table hash. */
+ * the year, the offset now (so ActiveTimeBias stays truthful across transitions), and the table hash. */
 void seed_zone(Key *m, Key *tk)
 {
     Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
@@ -2120,7 +2120,7 @@ void seed_zone(Key *m, Key *tk)
     size_t nz; uint64_t hash; tt_tz_zones(&nz, &hash);
     src += '|'; src += zone;
     src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900)
-         + '|' + (tm.tm_isdst > 0 ? "1" : "0") + '|' + std::to_string((unsigned long long)hash);
+         + '|' + std::to_string(tm.tm_gmtoff) + '|' + std::to_string((unsigned long long)hash);
     if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     uint8_t tzi[44], years[TT_TZ_LAST - TT_TZ_FIRST + 1][44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
     bool windows_id = tt_tz_host_registry(tzi, years, key, sn, dn);
@@ -2128,9 +2128,7 @@ void seed_zone(Key *m, Key *tk)
     put_sz(tzk, u"StandardName", w16(sn)); put_sz(tzk, u"DaylightName", w16(dn));
     put_value(tzk, u"Bias", REG_DWORD, tzi, 4); put_value(tzk, u"StandardBias", REG_DWORD, tzi + 4, 4);
     put_value(tzk, u"DaylightBias", REG_DWORD, tzi + 8, 4);
-    int32_t bias = 0, std_bias = 0, dlt_bias = 0;
-    memcpy(&bias, tzi, 4); memcpy(&std_bias, tzi + 4, 4); memcpy(&dlt_bias, tzi + 8, 4);
-    uint32_t active_bias = (uint32_t)(bias + (tm.tm_isdst > 0 ? dlt_bias : std_bias));
+    uint32_t active_bias = (uint32_t)(-tm.tm_gmtoff / 60);   /* (bug: by tm_isdst, which is set in winter in Ireland) */
     put_value(tzk, u"ActiveTimeBias", REG_DWORD, &active_bias, 4);
     put_value(tzk, u"StandardStart", REG_BINARY, tzi + 12, 16); put_value(tzk, u"DaylightStart", REG_BINARY, tzi + 28, 16);
     uint32_t zero = 0; put_value(tzk, u"DynamicDaylightTimeDisabled", REG_DWORD, &zero, 4);
