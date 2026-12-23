@@ -2797,14 +2797,13 @@ static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. 
     return false;
 }
 /* What Windows keeps of the debug registers of a SetThreadContext: no address above the program's, no reserved Dr7 bits (10..15
- * incl. GD=0x2000). User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. x64, recorded on
- * 26100: Dr6 is not taken over, and with nothing armed all of them are 0 once the thread has run (before that: inferred, only that
- * they do not stay is recorded). (x86, the WOW64 context: the addresses stay.) */
+ * incl. GD=0x2000), no global enable bits (1, 3, 5, 7). x64, recorded on 26100: Dr6 is not taken over, and with nothing left in Dr7
+ * all of them are 0; bits 8 and 9 (300h) count as something. (x86, the WOW64 context: the addresses stay.) */
 static void dr_sanitize(uint64_t dr[4], uint32_t *dr6, uint32_t *dr7)
 {
     const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
-    *dr7 &= ~0xFC00u;
-    const bool armed = *dr7 & 0x55u;
+    *dr7 &= ~0xFCAAu;
+    const bool armed = *dr7 & (TT_64 ? 0x355u : 0x55u);
     *dr6 &= TT_64 || !armed ? 0 : 0xF00Fu;
     if (!armed) *dr7 = 0;
     for (int i = 0; i < 4; i++) if (dr[i] > max_user || (TT_64 && !armed)) dr[i] = 0;
@@ -2823,7 +2822,7 @@ void tt_dr_sanitize(CONTEXT *c)
 static constexpr uint32_t DR7_RAN = 0x400, DR6_NONE = 0xFFFF0FF0u;
 void tt_dr_ran(tt_thread *t)   /* t goes on */
 {
-    if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & 0x55u) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE)) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
 }
 /* after tt_dr_get in a 32-bit process, for a 64-bit program's GetThreadContext */
 void tt_dr_show_ran(const tt_thread *t, CONTEXT *c)
@@ -2874,7 +2873,7 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
     c->Dr1 = __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED);
     c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
     c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
-    if (dr7 & 0x55u) {
+    if (dr7) {   /* (dr_sanitize: 0 with nothing armed) */
         c->Dr6 = dr7 & DR7_RAN ? DR6_NONE : __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
         c->Dr7 = TT_64 ? dr7 : dr7 & ~DR7_RAN;
     } else {

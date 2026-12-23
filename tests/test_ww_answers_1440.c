@@ -100,6 +100,17 @@ static void test_dr(void)
         CHECKX(c.Dr0, a); CHECKX(c.Dr1, 0); CHECKX(c.Dr7, 0xD0001 | ran);
     }
 
+    cur = "own thread, local and global";   /* q1440.own.set_by_itself.armed_local_and_global_D0003, .nothing_300 */
+    set_dr(me, a, 0, 0, 0xD0003);
+    c = get_dr(me);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr6, 0xFFFF0FF0); CHECKX(c.Dr7, 0xD0001 | ran);
+    if (X64) {   /* (x86: addresses, Dr6 FFFF0FF0 and Dr7 100h, as with 0: row WWA-5, still open) */
+        cur = "own thread, Dr7 = 300h";
+        set_dr(me, a, b, 0, 0x300);
+        c = get_dr(me);
+        CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr6, 0xFFFF0FF0); CHECKX(c.Dr7, 0x700);
+    }
+
     /* nothing armed, x64: all 0 (own-tests test_wave_ap_wow64_dbg_1439.c:687, there for a thread that was stopped); x86 keeps the addresses */
     cur = "own thread, nothing armed";
     set_dr(me, a, b, 0, 0);
@@ -118,12 +129,20 @@ static void test_dr(void)
     HANDLE ready = CreateEventW(NULL, FALSE, FALSE, NULL);
     go_on = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, waiter, ready, CREATE_SUSPENDED, NULL);
-    /* a thread that never ran (own-tests wave_1312_track1_pass2_audit.c:231 to :266; x64, Dr0 and Dr1 0 with nothing armed: inferred) */
+    /* a thread that never ran (p28_sweep277 q1440.never.*) */
     cur = "never ran, nothing armed";
     set_dr(t, (ULONG_PTR)-0x1000, 0x12345000, 0xFFFFFFFF, 0xFC00);
     c = get_dr(t);
     CHECKX(c.Dr0, X64 ? 0 : (ULONG_PTR)-0x1000); CHECKX(c.Dr1, X64 ? 0 : 0x12345000);
     CHECKX(c.Dr6, X64 ? 0 : 0xFFFFFFFF); CHECKX(c.Dr7, X64 ? 0 : 0xFC00);
+    cur = "never ran, Dr7 = 300h";   /* counts as set (never.nothing_300) */
+    set_dr(t, a, b, 0, 0x300);
+    c = get_dr(t);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr1, b); CHECKX(c.Dr6, 0); CHECKX(c.Dr7, 0x300);
+    cur = "never ran, local and global";
+    set_dr(t, a, 0, 0, 0xD0003);
+    c = get_dr(t);
+    CHECKX(c.Dr0, a); CHECKX(c.Dr6, 0); CHECKX(c.Dr7, X64 ? 0xD0001 : 0xD0003);
     cur = "never ran, armed";
     set_dr(t, a, b, 0xFFFFFFFF, armed | 0xFC00);
     c = get_dr(t);
