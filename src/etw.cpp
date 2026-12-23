@@ -28,6 +28,8 @@
 #include <unistd.h>
 #include <vector>
 
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp: ExitProcess; the other threads have ended or are about to */
+
 #ifndef ERROR_FILE_NOT_FOUND
 #define ERROR_FILE_NOT_FOUND 2
 #endif
@@ -1026,7 +1028,7 @@ static bool unregister_provider(ULONGLONG h)
     providers[idx].context = nullptr;
     providers[idx].name.clear();
     uint32_t self_depth = tt_pin_count(&providers[idx]);
-    while (providers[idx].cb_active > self_depth)
+    while (providers[idx].cb_active > self_depth && !tt_process_is_shutting_down())   /* (ExitProcess ended the others: UNDO-2) */
         pthread_cond_wait(&etw_cb_done, &etw_lock);
     providers_release_hint_locked(idx);
     return true;
