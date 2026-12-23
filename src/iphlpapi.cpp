@@ -424,7 +424,8 @@ static size_t layout_adapters(char *base, ULONG family, ULONG flags, const std::
                     bool ll = u.a.ss_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&((const sockaddr_in6 *)&u.a)->sin6_addr);
                     n->Length = sizeof *n; n->Flags = i.iftype == 24 ? 0 : 1;   /* IP_ADAPTER_ADDRESS_DNS_ELIGIBLE */
                     n->Address = r;
-                    n->PrefixOrigin = ll ? 2 /* WellKnown */ : 1 /* Manual */; n->SuffixOrigin = ll ? 4 /* LinkLayerAddress */ : 1;
+                    const bool lo = i.iftype == 24;
+                    n->PrefixOrigin = ll || lo ? 2 /* WellKnown */ : 1 /* Manual */; n->SuffixOrigin = ll ? 4 /* LinkLayerAddress */ : lo ? 2 /* WellKnown */ : 1;
                     n->DadState = 4;   /* IpDadStatePreferred */
                     n->ValidLifetime = n->PreferredLifetime = n->LeaseLifetime = 0xFFFFFFFF;
                     n->OnLinkPrefixLength = (uint8_t)u.prefix;
@@ -1179,9 +1180,18 @@ namespace {
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OV_;
 typedef void (WINAPI *mib_cb)(void *ctx, void *row, int type);
 typedef void (WINAPI *teredo_cb)(void *ctx, USHORT port, int type);
-/* kind 0 interface, 1 unicast address, 2 route, 3 teredo port. refs: the list's and each caller's about to call it; running: its
+struct ConnectivityHint_ { DWORD level, cost; BYTE lower_cost, roaming, approaching_limit, over_limit; };
+typedef void (WINAPI *hint_cb)(void *ctx, ConnectivityHint_ hint);
+/* NL_NETWORK_CONNECTIVITY_LEVEL_HINT of all adapters (index 0) or of one */
+DWORD hint_level(DWORD index)
+{
+    unsigned c = 0;
+    for (const tt_netlist_if &i : tt_netlist_connected()) if (!index || i.index == index) c |= i.connectivity;
+    return !c ? 1 /* None */ : c & TT_NLM_INTERNET ? 3 /* InternetAccess */ : 2 /* LocalAccess */;
+}
+/* kind 0 interface, 1 unicast address, 2 route, 3 teredo port, 4 connectivity hint (level: the last one the monitor saw). refs: the list's and each caller's about to call it; running: its
  * callbacks in progress (CancelMibChangeNotify2 waits for them, except its own when called from one) (note_lock) */
-struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; };
+struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; DWORD level = 0; };
 pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
 std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
@@ -1211,6 +1221,7 @@ void sub_call(mib_sub *s, void *row, int type)
         running_unwind.held(s);
     }
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
+    else if (s->kind == 4) ((hint_cb)s->cb)(s->ctx, ConnectivityHint_{ s->level, 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 });
     else ((mib_cb)s->cb)(s->ctx, row, type);
     tt::ScopedLock l(note_lock);
     done(s);
@@ -1221,9 +1232,11 @@ void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = 
 {
     std::vector<mib_sub *> now;
     { tt::ScopedLock l(note_lock); for (mib_sub *s : subs) if (s->kind == kind) { s->refs++; now.push_back(s); } }
+    const DWORD level = kind == 4 && !now.empty() ? hint_level(0) : 0;
     alignas(8) uint8_t row[256];   /* MIB_IPINTERFACE_ROW / MIB_UNICASTIPADDRESS_ROW / MIB_IPFORWARD_ROW2: the identifying fields */
     for (mib_sub *sp : now) {
         const mib_sub &s = *sp;   /* kind, family: fixed at subscription */
+        if (kind == 4) { if (s.level == level) continue; sp->level = level; }   /* (only this thread changes it) */
         if (addr && !family_ok(s.family, addr->ss_family)) continue;   /* an AF_INET subscriber hears no IPv6 address */
         memset(row, 0, sizeof row);
         if (i) {
@@ -1586,6 +1599,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (!cb || !out) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
+    if (kind == 4) s->level = hint_level(0);   /* before the monitor knows it: no change is lost */
     tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
     {
         tt::ScopedLock l(note_lock);
@@ -2322,8 +2336,8 @@ static void fill_unirow(UNIROW *w, const ifc &i, const uaddr &u)
     put_inet(&w->Address, v6 ? AF_INET6 : AF_INET, v6 ? a6->sin6_addr.s6_addr : (const uint8_t *)&((const sockaddr_in *)&u.a)->sin_addr, ll ? i.index : 0);
     w->InterfaceLuid = luid_of(i); w->InterfaceIndex = i.index;
     bool lo = i.iftype == 24;
-    w->PrefixOrigin = lo || ll ? 1 /* IpPrefixOriginWellKnown */ : 3 /* IpPrefixOriginDhcp */;
-    w->SuffixOrigin = lo ? 1 : ll ? 4 /* IpSuffixOriginLinkLayerAddress */ : 3 /* IpSuffixOriginDhcp */;
+    w->PrefixOrigin = lo || ll ? 2 /* IpPrefixOriginWellKnown */ : 3 /* IpPrefixOriginDhcp */;
+    w->SuffixOrigin = lo ? 2 /* IpSuffixOriginWellKnown */ : ll ? 4 /* IpSuffixOriginLinkLayerAddress */ : 3 /* IpSuffixOriginDhcp */;
     w->ValidLifetime = w->PreferredLifetime = 0xFFFFFFFF;
     w->OnLinkPrefixLength = (BYTE)u.prefix;
     w->DadState = 4;   /* IpDadStatePreferred */
@@ -5114,14 +5128,6 @@ struct alignas(8) UdpStats2_ {
     DWORD _pad0;
 };
 static_assert(sizeof(UdpStats2_) == 32, "MIB_UDPSTATS2 size");
-struct ConnectivityHint_ {
-    DWORD level;
-    DWORD cost;
-    BYTE lower_cost;
-    BYTE roaming;
-    BYTE approaching_limit;
-    BYTE over_limit;
-};
 struct alignas(8) NlBandwidthInfo_ {
     alignas(8) uint64_t bps;
     alignas(8) uint64_t instability;
@@ -5138,7 +5144,6 @@ std::map<DWORD, IpCompartmentObj> *g_compartments;
 std::set<uintptr_t> *g_comp_handles;
 std::set<uintptr_t> *g_comp_notify_handles;
 std::set<uintptr_t> *g_ts_notify_handles;
-std::set<uintptr_t> *g_conn_hint_handles;
 std::set<uintptr_t> *g_phys_if_handles;
 std::map<uint64_t, FlVirtIfEntry> *g_fl_vifs;
 uintptr_t g_iph26_next = 0x82000;
@@ -5146,8 +5151,6 @@ DWORD g_comp_next_id = 2;
 std::atomic<DWORD> g_thr_comp_scope{ 0 };
 std::atomic<uint32_t> g_tcp_dyn_range{ (49152u << 16) | 16384u };
 std::atomic<uint32_t> g_udp_dyn_range{ (49152u << 16) | 16384u };
-std::string g_dns_cfg_host, g_dns_cfg_domain, g_dns_cfg_search;
-uint64_t g_dns_cfg_flags = 0;
 
 constexpr IP_GUID k_primary_comp_guid = { 0x11111111u, 0x2222u, 0x3333u, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB } };
 
@@ -5287,7 +5290,6 @@ static bool iph26_cancel_notify(HANDLE h)
 {
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (g_comp_notify_handles && g_comp_notify_handles->erase((uintptr_t)h) > 0) return true;
-    if (g_conn_hint_handles && g_conn_hint_handles->erase((uintptr_t)h) > 0) return true;
     return false;
 }
 
@@ -5353,17 +5355,12 @@ static WINAPI void tt_CancelIfTimestampConfigChange(HANDLE nh) { tt_UnregisterIn
 static WINAPI DWORD tt_GetDnsSettings(DnsSettings_ *s)
 {
     if (!s || !tt_mem_writable(s, sizeof *s)) return ERR_INVALID_PARAMETER;
-    std::string host, dom, srch;
-    uint64_t fl = 0;
-    {
-        tt::ScopedLock l(g_iphlp_extra_lock);
-        host = g_dns_cfg_host; dom = g_dns_cfg_domain; srch = g_dns_cfg_search; fl = g_dns_cfg_flags;
-    }
-    if (host.empty()) { char hb[256] = {}; if (gethostname(hb, sizeof hb - 1) == 0) host = hb; }
-    s->version = 1; s->flags = fl;
-    s->hostname = host.empty() ? nullptr : iph_wdup_heap(host);
-    s->domain = dom.empty() ? nullptr : iph_wdup_heap(dom);
-    s->searchlist = srch.empty() ? nullptr : iph_wdup_heap(srch);
+    char host[256] = {};
+    if (gethostname(host, sizeof host - 1) != 0) host[0] = 0;
+    s->version = 1; s->flags = 0;
+    s->hostname = host[0] ? iph_wdup_heap(host) : nullptr;
+    s->domain = nullptr;
+    s->searchlist = nullptr;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
@@ -5372,12 +5369,7 @@ static WINAPI DWORD tt_SetDnsSettings(const DnsSettings_ *s)
     std::string host, dom, srch;
     if (!iph_read_wstr(s->hostname, host) || !iph_read_wstr(s->domain, dom) || !iph_read_wstr(s->searchlist, srch))
         return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    g_dns_cfg_host = std::move(host);
-    g_dns_cfg_domain = std::move(dom);
-    g_dns_cfg_search = std::move(srch);
-    g_dns_cfg_flags = s->flags;
-    return NO_ERROR_;
+    return 5 /* ERROR_ACCESS_DENIED: as tt_SetInterfaceDnsSettings */;
 }
 static WINAPI void tt_FreeDnsSettings(DnsSettings_ *s)
 {
@@ -5387,12 +5379,24 @@ static WINAPI void tt_FreeDnsSettings(DnsSettings_ *s)
 }
 static WINAPI DWORD tt_GetInterfaceDnsSettings(IP_GUID guid, DnsInterfaceSettings_ *s)
 {
-    (void)guid;
     if (!s || !tt_mem_writable(s, sizeof *s)) return ERR_INVALID_PARAMETER;
+    std::string servers;
+    {
+        const std::vector<ifc> list = interfaces();
+        const ifc *i = nullptr;
+        for (const ifc &c : list) { const IP_GUID g = guid_of(c.name); if (!memcmp(&g, &guid, sizeof g)) { i = &c; break; } }
+        if (!i) return 2 /* ERROR_FILE_NOT_FOUND */;
+        if (up(*i) && i->iftype != 24)   /* (as GetAdaptersAddresses lists them) */
+            for (const sockaddr_storage &d : dns_servers()) {
+                char a[INET6_ADDRSTRLEN];
+                const void *raw = d.ss_family == AF_INET ? (const void *)&((const sockaddr_in *)&d)->sin_addr : (const void *)&((const sockaddr_in6 *)&d)->sin6_addr;
+                if (inet_ntop(d.ss_family, raw, a, sizeof a)) (servers += servers.empty() ? "" : ",") += a;
+            }
+    }
     DWORD ver = s->version ? s->version : 1u;
     memset(s, 0, sizeof *s);
     s->version = ver;
-    s->nameserver = iph_wdup_heap("1.1.1.1");
+    s->nameserver = servers.empty() ? nullptr : iph_wdup_heap(servers);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_SetInterfaceDnsSettings(IP_GUID guid, const DnsInterfaceSettings_ *s)
@@ -5414,35 +5418,20 @@ static WINAPI void tt_FreeInterfaceDnsSettings(DnsInterfaceSettings_ *s)
 static WINAPI DWORD tt_GetNetworkConnectivityHint(ConnectivityHint_ *hint)
 {
     if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
-    memset(hint, 0, sizeof *hint);
-    hint->level = 3 /* NetworkConnectivityLevelHintInternetAccess */;
-    hint->cost = 1 /* NetworkConnectivityCostHintUnrestricted */;
+    *hint = { hint_level(0), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetNetworkConnectivityHintForInterface(DWORD idx, ConnectivityHint_ *hint)
 {
-    (void)idx;
-    return tt_GetNetworkConnectivityHint(hint);
-}
-static WINAPI DWORD tt_NotifyNetworkConnectivityHintChange(void (WINAPI *cb)(void *, ConnectivityHint_), void *ctx, BOOL init, HANDLE *nh)
-{
-    if (!cb || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
-    *nh = nullptr;
-    uintptr_t h = 0;
-    {
-        tt::ScopedLock l(g_iphlp_extra_lock);
-        if (!g_conn_hint_handles) g_conn_hint_handles = new (std::nothrow) std::set<uintptr_t>;
-        if (!g_conn_hint_handles) return ERROR_NOT_ENOUGH_MEMORY;
-        h = g_iph26_next++;
-        g_conn_hint_handles->insert(h);
-    }
-    *nh = (HANDLE)h;
-    if (init) {
-        ConnectivityHint_ hint = {};
-        tt_GetNetworkConnectivityHint(&hint);
-        cb(ctx, hint);
-    }
+    if (!hint || !tt_mem_writable(hint, sizeof *hint)) return ERR_INVALID_PARAMETER;
+    if (!find_index(interfaces(), idx)) return 2 /* ERROR_FILE_NOT_FOUND */;
+    *hint = { hint_level(idx), 1 /* NetworkConnectivityCostHintUnrestricted */, 0, 0, 0, 0 };
     return NO_ERROR_;
+}
+static WINAPI DWORD tt_NotifyNetworkConnectivityHintChange(hint_cb cb, void *ctx, BOOLEAN init, HANDLE *nh)
+{
+    if (!nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
+    return subscribe(4, AF_UNSPEC, (void *)cb, ctx, init, nh);
 }
 static WINAPI DWORD tt_GetIpNetworkConnectionBandwidthEstimates(DWORD idx, DWORD af, BandwidthEst_ *est)
 {
@@ -5518,9 +5507,9 @@ static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
     memcpy(row, raw.data(), std::min<size_t>(64, raw.size()));
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetFlVirtualInterfaceTable(void **tbl)
+static WINAPI DWORD tt_GetFlVirtualInterfaceTable(USHORT family, void **tbl)
 {
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
+    if (!family_arg(family) || !tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
     *tbl = nullptr;
     DWORD *out = (DWORD *)tt_heap_alloc(16, true);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
