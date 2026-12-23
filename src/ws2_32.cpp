@@ -3431,6 +3431,34 @@ void tt_sock_apc_kick(tt_thread *t)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
+/* TCP: the host could not write into the program's buffer. Win11 26100 ends the connection when data waits for it: this call and
+ * all later ones say WSAECONNABORTED, the peer gets a reset, and a guard page loses its guard (sweep202 buffer.guard_page.recv;
+ * own-tests test_dplayx_ws2_1434.c:252, 257, 259, 274, 276). -1 and errno (EINTR: writable by now), or 0 at the peer's end. */
+static ssize_t recv_fault(sref &r, const msghdr *m)
+{
+    char c; ssize_t k;
+    do k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); while (k < 0 && errno == EINTR);
+    if (k <= 0) return k;   /* nothing to write: recvmsg_no_ww_slow looks at the buffer before the data */
+    uintptr_t bad = 0;
+    for (size_t i = 0; i < m->msg_iovlen && !bad; i++)
+        for (uintptr_t a = (uintptr_t)m->msg_iov[i].iov_base, end = a + m->msg_iov[i].iov_len; a < end; a = (a | 4095) + 1)
+            if (!tt_touch_write_byte((void *)a)) { bad = a; break; }   /* takes the guard away */
+    if (!bad) { errno = EINTR; return -1; }
+    /* below the used part of its own stack Windows writes the data and moves the guard (buffer.stack_guard_page.recv). Until we
+     * do, the call fails and the data is still there for the next one. */
+    if (r.owner && bad >= *(uintptr_t *)(r.owner->teb + TEB_DeallocationStack) && bad < *(uintptr_t *)(r.owner->teb + TEB_StackBase)) { errno = EFAULT; return -1; }
+    {
+        tt::ScopedLock l(r.s->m);   /* the reactor must not see the host's ECONNRESET */
+        __atomic_store_n(&r.s->reset_err, ECONNABORTED, __ATOMIC_RELEASE);
+        sockaddr none = {}; none.sa_family = AF_UNSPEC;
+        (void)!connect(r.fd, &none, sizeof none);   /* sends the reset and drops the data */
+        int e; socklen_t el = sizeof e;
+        getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &e, &el);
+        shutdown(r.fd, SHUT_RDWR);   /* from now on 0 and EPIPE, as after any end: reset_err says which */
+    }
+    errno = ECONNABORTED;
+    return -1;
+}
 /* blocking or non-blocking receive into an iovec list. MSG_WAITALL: what comes first, as without it; the caller goes on */
 ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)
 {
@@ -3521,11 +3549,15 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         }
     }
     bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
-    bool gave_up = false;
+    bool gave_up = false, touched = false;
     for (;;) {
         n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow, at_once);
         pre_cow = false;
         if (n >= 0) break;
+        if (errno == EFAULT && !touched && r.s->type == SOCK_STREAM && r.s->family != AF_UNIX && !(flags & (MSG_OOB | MSG_PEEK))) {
+            if (!(n = recv_fault(r, m))) break;
+            touched = errno == EINTR;   /* once: no loop when only the host cannot write */
+        }
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
