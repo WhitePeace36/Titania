@@ -1,0 +1,705 @@
+/* A file that is there stays as it is, and others are kept from it, as recorded on Windows 11 26100 (sweep152, q1440.*):
+ *   icm   OpenColorProfile: a file that is no profile is not touched, a new one has 132 bytes
+ *   ini   WritePrivateProfileString waits while another handle has a range of the file locked
+ *   msi   an open installer database: what others can do with its file, what a close without a commit leaves; the package is
+ *         free again after an installation, a repair and an uninstallation; exports, transforms and logs over a held file
+ *   others that write a file by its name leave one alone that another program keeps to itself (not recorded; as CreateFile)
+ * argv: (none)            all of it
+ *       bench [N]         N times OpenColorProfile, WritePrivateProfileString, and a database with 100 queries
+ *       db FILE MODE      child process: has the database open until the event is set
+ *       lock FILE         child process: has a byte of the file locked, then exits without unlocking
+ *       wait FILE         child process: waits in WritePrivateProfileString */
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <icm.h>
+#include <msi.h>
+#include <msiquery.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+static int g_fail, g_checks;
+#define CHECK(cond, fmt, ...) do { DWORD gle_ = GetLastError(); g_checks++; if (!(cond)) { g_fail++; \
+    fprintf(stderr, "FAIL %s:%d: " fmt " (gle=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)gle_); } } while (0)
+#define SEED 0xDEADBEEF
+
+static WCHAR g_dir[MAX_PATH], g_self[MAX_PATH];
+static const WCHAR *in_dir(WCHAR *p, const WCHAR *n) { swprintf(p, MAX_PATH, L"%ls\\%ls", g_dir, n); return p; }
+static BOOL put(const WCHAR *p, const void *d, DWORD n)
+{
+    DWORD w = 0;
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    BOOL ok = h != INVALID_HANDLE_VALUE && WriteFile(h, d, n, &w, NULL) && w == n;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return ok;
+}
+static BYTE *slurp(const WCHAR *p, DWORD *n)
+{
+    HANDLE h = CreateFileW(p, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    *n = 0;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(h, NULL);
+    BYTE *b = calloc(1, sz + 1);
+    ReadFile(h, b, sz, n, NULL);
+    CloseHandle(h);
+    return b;
+}
+static BOOL holds(const WCHAR *p, const void *d, DWORD n)
+{
+    DWORD got; BYTE *b = slurp(p, &got);
+    BOOL same = b && got == n && !memcmp(b, d, n);
+    free(b);
+    return same;
+}
+static LONGLONG size_of(const WCHAR *p)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    return GetFileAttributesExW(p, GetFileExInfoStandard, &a) ? (LONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow : -1;
+}
+static BOOL there(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+static HANDLE spawn(const WCHAR *args)
+{
+    WCHAR c[2 * MAX_PATH + 80]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    swprintf(c, 2 * MAX_PATH + 80, L"\"%ls\" %ls", g_self, args);
+    CHECK(CreateProcessW(NULL, c, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "child %ls", args);
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+/* ---- colour profiles ---- */
+static HPROFILE icm_open(const WCHAR *f, DWORD acc, DWORD share, DWORD disp)
+{
+    PROFILE p = { PROFILE_FILENAME, (void *)f, (DWORD)(2 * wcslen(f) + 2) };
+    SetLastError(SEED);
+    return OpenColorProfileW(&p, acc, share, disp);
+}
+static void test_icm(void)
+{
+    static const struct { const char *row; int size; DWORD disp, acc, share, err; LONGLONG after; } c[] = {
+        { "OPEN_ALWAYS.5_bytes.READWRITE", 5, OPEN_ALWAYS, PROFILE_READWRITE, 0, 2011, 5 },
+        { "OPEN_ALWAYS.5_bytes.READ", 5, OPEN_ALWAYS, PROFILE_READ, FILE_SHARE_READ, 2011, 5 },
+        { "OPEN_EXISTING.5_bytes.READWRITE", 5, OPEN_EXISTING, PROFILE_READWRITE, 0, 2011, 5 },
+        { "OPEN_EXISTING.empty.READWRITE", 0, OPEN_EXISTING, PROFILE_READWRITE, 0, 2011, 0 },
+        { "OPEN_ALWAYS.empty.READWRITE", 0, OPEN_ALWAYS, PROFILE_READWRITE, 0, 2011, 0 },
+        { "CREATE_ALWAYS.5_bytes.READWRITE", 5, CREATE_ALWAYS, PROFILE_READWRITE, 0, 2012, 132 },
+        { "OPEN_ALWAYS.no_file.READWRITE", -1, OPEN_ALWAYS, PROFILE_READWRITE, 0, 2012, 132 },
+        { "TRUNCATE_EXISTING.5_bytes.READWRITE", 5, TRUNCATE_EXISTING, PROFILE_READWRITE, 0, 2012, 132 },
+        { "OPEN_EXISTING.no_file.READ", -1, OPEN_EXISTING, PROFILE_READ, FILE_SHARE_READ, 2, -1 },
+    };
+    WCHAR f[MAX_PATH];
+    in_dir(f, L"c.icm");
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
+        DeleteFileW(f);
+        if (c[i].size >= 0) put(f, "notes", (DWORD)c[i].size);
+        HPROFILE h = icm_open(f, c[i].acc, c[i].share, c[i].disp);
+        DWORD e = GetLastError();
+        CHECK(!h == (c[i].err != 2012) && e == c[i].err, "misc.OpenColorProfileW.%s: %d, error %lu", c[i].row, h != NULL, (unsigned long)e);
+        if (h) {
+            BOOL valid = 9;
+            IsColorProfileValid(h, &valid);
+            CHECK(valid == FALSE, "misc.OpenColorProfileW.%s: valid %d", c[i].row, valid);
+            SetLastError(SEED);
+            BOOL cl = CloseColorProfile(h);
+            e = GetLastError();
+            CHECK(cl == TRUE && e == SEED, "misc.OpenColorProfileW.%s: CloseColorProfile %d, error %lu", c[i].row, cl, (unsigned long)e);
+        }
+        CHECK(size_of(f) == c[i].after, "misc.OpenColorProfileW.%s: %lld bytes afterwards", c[i].row, size_of(f));
+        if (c[i].size > 0 && c[i].err == 2011) CHECK(holds(f, "notes", 5), "misc.OpenColorProfileW.%s: the content changed", c[i].row);
+    }
+    /* a new profile takes elements */
+    DWORD off = 0, n = 5; BYTE got[8] = { 0 }; BOOL ref;
+    DeleteFileW(f);
+    HPROFILE h = icm_open(f, PROFILE_READWRITE, 0, CREATE_NEW);
+    CHECK(h && SetColorProfileElementSize(h, 0x54657374, 5) && SetColorProfileElement(h, 0x54657374, 0, &n, "hello"), "element of a new profile");
+    CHECK(CloseColorProfile(h) && size_of(f) > 132, "a new profile with an element: %lld bytes", size_of(f));
+    h = icm_open(f, PROFILE_READ, FILE_SHARE_READ, OPEN_EXISTING);
+    n = sizeof got;
+    CHECK(h && GetColorProfileElement(h, 0x54657374, off, &n, got, &ref) && !memcmp(got, "hello", 5), "the element again: \"%s\"", (char *)got);
+    CloseColorProfile(h);
+    DeleteFileW(f);
+}
+
+/* ---- .ini files ---- */
+static WCHAR g_ini[MAX_PATH];
+static BOOL g_ok; static DWORD g_err;
+static DWORD WINAPI ini_writer(void *v) { SetLastError(SEED); g_ok = WritePrivateProfileStringW(L"s", L"k", v, g_ini); g_err = GetLastError(); return 0; }
+static DWORD WINAPI section_writer(void *v) { SetLastError(SEED); g_ok = WritePrivateProfileSectionW(L"s", v, g_ini); g_err = GetLastError(); return 0; }
+static BOOL ini_is(const WCHAR *want) { WCHAR v[32]; GetPrivateProfileStringW(L"s", L"k", L"(none)", v, 32, g_ini); return !wcscmp(v, want); }
+static HANDLE lock_range(const WCHAR *f, DWORD at, DWORD len)
+{
+    OVERLAPPED o = { 0 }; o.Offset = at;
+    HANDLE h = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, len, 0, &o), "LockFileEx");
+    return h;
+}
+static void test_ini(void)
+{
+    static const struct { const char *row; DWORD share, at, len; } c[] = {
+        { "whole_file", 7, 0, 1000 }, { "first_byte", 7, 0, 1 }, { "beyond_the_end", 7, 100000, 1 },
+        { "none_share_0", 0, 0, 0 }, { "none_share_read", FILE_SHARE_READ, 0, 0 },
+    };
+    in_dir(g_ini, L"p.ini");
+    for (int i = 0; i < 5; i++) {
+        put(g_ini, "[s]\r\nk=old\r\n", 12);
+        HANDLE h = c[i].len ? lock_range(g_ini, c[i].at, c[i].len) : CreateFileW(g_ini, GENERIC_READ, c[i].share, NULL, OPEN_EXISTING, 0, NULL);
+        g_ok = 9; g_err = 0;
+        HANDLE t = CreateThread(NULL, 0, ini_writer, (void *)L"a_new_value", 0, NULL);
+        DWORD w = WaitForSingleObject(t, c[i].len ? 150 : 10000);
+        /* it waits without a lock of the runtime: another file and other handles can be used meanwhile */
+        if (c[i].len) {
+            WCHAR other[MAX_PATH];
+            CHECK(WritePrivateProfileStringW(L"s", L"k", L"v", in_dir(other, L"other.ini")) && DeleteFileW(other), "another .ini meanwhile");
+        }
+        CloseHandle(h);
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "misc.WritePrivateProfileStringW.another_handle.%s hangs", c[i].row);
+        CloseHandle(t);
+        CHECK(w == (c[i].len ? WAIT_TIMEOUT : WAIT_OBJECT_0), "misc.WritePrivateProfileStringW.another_handle.%s: at once %d", c[i].row, w == WAIT_OBJECT_0);
+        CHECK(g_ok == (c[i].len ? TRUE : FALSE) && g_err == (c[i].len ? SEED : ERROR_SHARING_VIOLATION), "misc.WritePrivateProfileStringW.another_handle.%s: %d, error %lu",
+              c[i].row, g_ok, (unsigned long)g_err);
+        CHECK(ini_is(c[i].len ? L"a_new_value" : L"old"), "misc.WritePrivateProfileStringW.another_handle.%s: the value", c[i].row);
+    }
+    /* a section, and a second range that is locked before the first one is free */
+    HANDLE h = lock_range(g_ini, 0, 1), h2 = lock_range(g_ini, 3, 1), t = CreateThread(NULL, 0, section_writer, (void *)L"k=sect\0", 0, NULL);
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "WritePrivateProfileSection does not wait");
+    CloseHandle(h);
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "WritePrivateProfileSection does not wait for the second range");
+    CloseHandle(h2);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && g_ok && ini_is(L"sect"), "WritePrivateProfileSection after the wait");
+    CloseHandle(t);
+    /* two writers wait for one lock */
+    h = lock_range(g_ini, 0, 1);
+    HANDLE w[2] = { CreateThread(NULL, 0, ini_writer, (void *)L"both", 0, NULL), CreateThread(NULL, 0, ini_writer, (void *)L"both", 0, NULL) };
+    CHECK(WaitForMultipleObjects(2, w, FALSE, 100) == WAIT_TIMEOUT, "two writers do not wait");
+    CloseHandle(h);
+    CHECK(WaitForMultipleObjects(2, w, TRUE, 10000) == WAIT_OBJECT_0 && ini_is(L"both"), "two writers after the wait");
+    CloseHandle(w[0]); CloseHandle(w[1]);
+    /* a lock of another process, which ends without giving it back */
+    WCHAR a[MAX_PATH + 16];
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp"), go = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesGo");
+    swprintf(a, MAX_PATH + 16, L"lock \"%ls\"", g_ini);
+    HANDLE pr = spawn(a);
+    CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0, "the locking process");
+    t = CreateThread(NULL, 0, ini_writer, (void *)L"cross", 0, NULL);
+    CHECK(WaitForSingleObject(t, 150) == WAIT_TIMEOUT, "a lock of another process: no wait");
+    SetEvent(go);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && g_ok && ini_is(L"cross"), "a lock of another process that ended");
+    CloseHandle(t); WaitForSingleObject(pr, 10000); CloseHandle(pr);
+    /* the wait ends with its thread and with its process: nothing is written and the file is free again */
+    h = lock_range(g_ini, 0, 1);
+    swprintf(a, MAX_PATH + 16, L"wait \"%ls\"", g_ini);
+    pr = spawn(a);
+    CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0 && WaitForSingleObject(pr, 100) == WAIT_TIMEOUT, "the waiting process");
+    CHECK(TerminateProcess(pr, 7) && WaitForSingleObject(pr, 5000) == WAIT_OBJECT_0, "TerminateProcess of a waiting writer");
+    CloseHandle(pr); CloseHandle(h);
+    CHECK(ini_is(L"cross") && WritePrivateProfileStringW(L"s", L"k", L"last", g_ini) && ini_is(L"last"), "the file after a writer ended while it waited");
+    CloseHandle(up); CloseHandle(go);
+    DeleteFileW(g_ini);
+}
+
+/* ---- installer databases ---- */
+static UINT sql(MSIHANDLE db, const WCHAR *q)
+{
+    MSIHANDLE v = 0;
+    UINT e = MsiDatabaseOpenViewW(db, q, &v);
+    if (e) return e;
+    e = MsiViewExecute(v, 0);
+    MsiCloseHandle(v);
+    return e;
+}
+static UINT table(MSIHANDLE db, const WCHAR *name)
+{
+    WCHAR q[200];
+    swprintf(q, 200, L"CREATE TABLE `%ls` (`A` SHORT NOT NULL, `B` CHAR(72) PRIMARY KEY `A`)", name);
+    return sql(db, q);
+}
+#define MODE(m) ((LPCWSTR)(ULONG_PTR)(m))
+static void new_db(const WCHAR *f, const WCHAR *t)
+{
+    MSIHANDLE db = 0;
+    DeleteFileW(f);
+    CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db) && !table(db, t) && !MsiDatabaseCommit(db), "new database");
+    MsiCloseHandle(db);
+}
+static int has(const WCHAR *f, const WCHAR *t)   /* -1: cannot be opened */
+{
+    MSIHANDLE db = 0; WCHAR q[100];
+    if (MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db)) return -1;
+    swprintf(q, 100, L"SELECT * FROM `%ls`", t);
+    int r = !sql(db, q);
+    MsiCloseHandle(db);
+    return r;
+}
+static DWORD opens(const WCHAR *f, DWORD acc, DWORD share)
+{
+    SetLastError(0);
+    HANDLE h = CreateFileW(f, acc, share, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    CloseHandle(h);
+    return 0;
+}
+static const char *const mode[] = { "READONLY", "TRANSACT", "DIRECT", "CREATE", "CREATEDIRECT" };
+static void what_others_can_do(const WCHAR *f, int i, const char *when, int copy_old)
+{
+    WCHAR g[MAX_PATH], m[MAX_PATH]; MSIHANDLE db2 = 0;
+    in_dir(g, L"copy.msi"); in_dir(m, L"moved.msi");
+    DWORD a = opens(f, GENERIC_READ, 7), b = opens(f, GENERIC_READ, 1), c = opens(f, GENERIC_READ, 0), d = opens(f, GENERIC_WRITE, 7), cp, mv, del;
+    UINT o = MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db2);
+    if (!o) MsiCloseHandle(db2);
+    DeleteFileW(g);
+    SetLastError(0); cp = CopyFileW(f, g, FALSE) ? 0 : GetLastError();
+    SetLastError(0); mv = MoveFileExW(f, m, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+    if (!mv) MoveFileW(m, f);
+    SetLastError(0); del = DeleteFileW(f) ? 0 : GetLastError();
+    CHECK(a == 0 && b == (i ? 32u : 0u) && c == 32 && d == 32, "msi.open_%s.%s: CreateFileW %lu %lu %lu, to write %lu", mode[i], when,
+          (unsigned long)a, (unsigned long)b, (unsigned long)c, (unsigned long)d);
+    CHECK(o == (i ? 110u : 0u), "msi.open_%s.%s: MsiOpenDatabase_again %u", mode[i], when, o);
+    int old = cp ? -2 : has(g, L"Old");
+    CHECK(cp == 0 && old == copy_old && mv == 32 && del == 32, "msi.open_%s.%s: CopyFile %lu, copy_has_Old %d, MoveFile %lu, DeleteFile %lu", mode[i], when,
+          (unsigned long)cp, old, (unsigned long)mv, (unsigned long)del);
+    DeleteFileW(g);
+}
+static void test_msi_open(void)
+{
+    static const char *const when[] = { "just_opened", "after_a_table", "after_a_commit" };
+    WCHAR f[MAX_PATH];
+    in_dir(f, L"a.msi");
+    for (int i = 0; i < 5; i++) for (int k = 0; k < (i ? 3 : 1); k++) {
+        MSIHANDLE db = 0; DWORD n;
+        new_db(f, L"Old");
+        BYTE *old = slurp(f, &n);
+        UINT r = MsiOpenDatabaseW(f, MODE(i), &db), e1 = k ? table(db, L"New") : 0, e2 = k > 1 ? MsiDatabaseCommit(db) : 0;
+        CHECK(!r && !e1 && !e2, "msi.open_%s.%s: %u, table %u, commit %u", mode[i], when[k], r, e1, e2);
+        what_others_can_do(f, i, when[k], i < 3 ? 1 : k == 2 ? 0 : i == 3 ? 1 : -1);
+        CHECK(holds(f, old, n) == (i != 4 && k < 2), "msi.open_%s.%s: size_same_as_before", mode[i], when[k]);
+        free(old);
+        MsiCloseHandle(db);
+        SetLastError(0);
+        CHECK(DeleteFileW(f) || GetLastError() == ERROR_FILE_NOT_FOUND, "msi.open_%s.%s: the file is still held after the close", mode[i], when[k]);
+    }
+    for (int i = 1; i < 5; i++) for (int k = 0; k < 3; k++) {
+        static const char *const w[] = { "nothing_done", "table", "table_and_commit" };
+        MSIHANDLE db = 0; DWORD n;
+        new_db(f, L"Old");
+        BYTE *old = slurp(f, &n);
+        CHECK(!MsiOpenDatabaseW(f, MODE(i), &db), "msi.existing_file.%s.%s", mode[i], w[k]);
+        CHECK(size_of(f) == n, "msi.existing_file.%s.%s: size_while_open %lld, not %lu", mode[i], w[k], size_of(f), (unsigned long)n);
+        UINT e1 = k ? table(db, L"New") : 0, e2 = k > 1 ? MsiDatabaseCommit(db) : 0;
+        MsiCloseHandle(db);
+        BOOL same = holds(f, old, n);
+        int o = has(f, L"Old"), ne = has(f, L"New"), direct = i < 3;
+        CHECK(!e1 && !e2 && same == (direct && k < 2) && o == (direct ? 1 : k == 2 ? 0 : -1) && ne == (k == 2 ? 1 : direct ? 0 : -1),
+              "msi.existing_file.%s.%s: table %u, commit %u, bytes_as_before %d, has_Old %d, has_New %d", mode[i], w[k], e1, e2, same, o, ne);
+        free(old);
+        DeleteFileW(f);
+    }
+}
+static void test_msi_held(void)
+{
+    static const char *const w[] = { "held_share_all", "held_share_read", "held_share_0", "read_only_file", "held_since_before_the_open" };
+    static const DWORD sh[] = { 7, 1, 0 };
+    WCHAR f[MAX_PATH];
+    in_dir(f, L"a.msi");
+    for (int i = 1; i < 4; i++) for (int k = 0; k < 5; k++) {
+        MSIHANDLE db = 0; HANDLE h = INVALID_HANDLE_VALUE; DWORD he = 0;
+        if (i == 3 && (k == 1 || k == 2)) continue;
+        new_db(f, L"Old");
+        if (k == 4) h = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        UINT r = MsiOpenDatabaseW(f, MODE(i), &db), e1 = table(db, L"New");
+        if (k < 3) { h = CreateFileW(f, GENERIC_READ, sh[k], NULL, OPEN_EXISTING, 0, NULL); he = h == INVALID_HANDLE_VALUE ? GetLastError() : 0; }
+        if (k == 3) SetFileAttributesW(f, FILE_ATTRIBUTE_READONLY);
+        UINT e2 = MsiDatabaseCommit(db);
+        MsiCloseHandle(db);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        int o = has(f, L"Old"), n = has(f, L"New");
+        CHECK(!r && !e1 && !e2 && he == (k == 1 || k == 2 ? 32u : 0u) && o == (i < 3) && n == 1,
+              "msi.commit.%s.%s: %u, open %u, table %u, holder's_open %lu, has_Old %d, has_New %d", mode[i], w[k], e2, r, e1, (unsigned long)he, o, n);
+        SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
+    }
+    for (int i = 0; i < 5; i++) for (int k = 0; k < 4; k++) {
+        UINT want = k == 0 ? 0 : i == 0 ? (k == 2 ? 110 : 0) : i < 3 ? 110 : 1631;
+        MSIHANDLE db = 0; HANDLE h = INVALID_HANDLE_VALUE; DWORD n;
+        new_db(f, L"Old");
+        BYTE *old = slurp(f, &n);
+        if (k < 3) h = CreateFileW(f, GENERIC_READ, sh[k], NULL, OPEN_EXISTING, 0, NULL); else SetFileAttributesW(f, FILE_ATTRIBUTE_READONLY);
+        UINT r = MsiOpenDatabaseW(f, MODE(i), &db);
+        if (!r) MsiCloseHandle(db);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        CHECK(r == want, "msi.MsiOpenDatabaseW.%s.%s: %u", mode[i], w[k], r);
+        CHECK(!r || holds(f, old, n), "msi.MsiOpenDatabaseW.%s.%s: the file changed", mode[i], w[k]);
+        free(old);
+        SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
+    }
+    /* the same between two processes */
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp"), go = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesGo");
+    for (int i = 0; i < 2; i++) {
+        WCHAR a[MAX_PATH + 16];
+        new_db(f, L"Old");
+        swprintf(a, MAX_PATH + 16, L"db \"%ls\" %d", f, i);
+        HANDLE pr = spawn(a);
+        CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0, "the other process");
+        what_others_can_do(f, i, "just_opened", 1);
+        SetEvent(go);
+        CHECK(WaitForSingleObject(pr, 30000) == WAIT_OBJECT_0, "the other process ends");
+        CloseHandle(pr);
+        CHECK(DeleteFileW(f), "the database of a process that ended without closing it");
+    }
+    CloseHandle(up); CloseHandle(go);
+}
+/* exports and transforms over a file another program has open (each is a save) */
+static void test_msi_savers(void)
+{
+    static const char OLD[] = "the old content";
+    WCHAR f[MAX_PATH], g[MAX_PATH], t[MAX_PATH], i[MAX_PATH]; MSIHANDLE a = 0, b = 0;
+    in_dir(f, L"a.msi"); in_dir(g, L"b.msi"); in_dir(t, L"t.mst"); in_dir(i, L"Old.idt");
+    new_db(f, L"Old"); new_db(g, L"New");
+    put(t, OLD, sizeof OLD - 1); put(i, OLD, sizeof OLD - 1);
+    CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &a) && !MsiOpenDatabaseW(g, MSIDBOPEN_READONLY, &b), "two databases");
+    HANDLE h = CreateFileW(t, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL), k = CreateFileW(i, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    UINT rt = MsiDatabaseGenerateTransformW(b, a, t, 0, 0), ri = MsiDatabaseExportW(a, L"Old", g_dir, L"Old.idt");
+    CloseHandle(h); CloseHandle(k);
+    CHECK(rt && holds(t, OLD, sizeof OLD - 1), "MsiDatabaseGenerateTransform over a held file: %u", rt);
+    CHECK(ri && holds(i, OLD, sizeof OLD - 1), "MsiDatabaseExport over a held file: %u", ri);
+    CHECK(!MsiDatabaseGenerateTransformW(b, a, t, 0, 0) && !holds(t, OLD, sizeof OLD - 1), "MsiDatabaseGenerateTransform");
+    CHECK(!MsiDatabaseExportW(a, L"Old", g_dir, L"Old.idt") && !holds(i, OLD, sizeof OLD - 1), "MsiDatabaseExport");
+    MsiCloseHandle(a); MsiCloseHandle(b);
+    DeleteFileW(f); DeleteFileW(g); DeleteFileW(t); DeleteFileW(i);
+}
+
+/* ---- installations: a component with a registry value and a custom action that never closes its database handle ---- */
+#ifdef _WIN64
+#define BITS L"260"   /* the 64-bit view of the registry */
+#else
+#define BITS L"4"
+#endif
+#define PRODUCT L"{7C1E9A40-2B3D-4F5E-8A6B-1440DA7A1055}"
+static void write_package(const WCHAR *p, const WCHAR *value)
+{
+    static const WCHAR *const q[] = {
+        L"CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY `Property`)",
+        L"CREATE TABLE `Directory` (`Directory` CHAR(72) NOT NULL, `Directory_Parent` CHAR(72), `DefaultDir` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Directory`)",
+        L"CREATE TABLE `Component` (`Component` CHAR(72) NOT NULL, `ComponentId` CHAR(38), `Directory_` CHAR(72) NOT NULL, `Attributes` SHORT NOT NULL, `Condition` CHAR(255), `KeyPath` CHAR(72) PRIMARY KEY `Component`)",
+        L"CREATE TABLE `Feature` (`Feature` CHAR(38) NOT NULL, `Feature_Parent` CHAR(38), `Title` CHAR(64) LOCALIZABLE, `Description` CHAR(255) LOCALIZABLE, `Display` SHORT, `Level` SHORT NOT NULL, `Directory_` CHAR(72), `Attributes` SHORT NOT NULL PRIMARY KEY `Feature`)",
+        L"CREATE TABLE `FeatureComponents` (`Feature_` CHAR(38) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Feature_`, `Component_`)",
+        L"CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Value` LONGCHAR LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)",
+        L"CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)",
+        L"CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)",
+        L"CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '" PRODUCT L"')",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Held files')",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')",
+        L"INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')",
+        L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')",
+        L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('C', '{7C1E9A40-2B3D-4F5E-8A6B-1440DA7A1056}', 'TARGETDIR', " BITS L", 'r')",
+        L"INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)",
+        L"INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'C')",
+        L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('Leak', 1, 'Dll', 'CaLeakDatabase')",
+    };
+    static const struct { const WCHAR *a; int s; } seq[] = {
+        { L"CostInitialize", 800 }, { L"FileCost", 900 }, { L"CostFinalize", 1000 }, { L"Leak", 1010 }, { L"InstallValidate", 1400 }, { L"InstallInitialize", 1500 },
+        { L"ProcessComponents", 1600 }, { L"RemoveRegistryValues", 2600 }, { L"WriteRegistryValues", 5000 }, { L"RegisterUser", 6000 }, { L"RegisterProduct", 6100 },
+        { L"PublishFeatures", 6300 }, { L"PublishProduct", 6400 }, { L"InstallFinalize", 6600 } };
+    MSIHANDLE db = 0, v = 0, rec = MsiCreateRecord(1), si = 0; WCHAR s[400], dll[MAX_PATH];
+    DeleteFileW(p);
+    CHECK(!MsiOpenDatabaseW(p, MSIDBOPEN_CREATE, &db), "package");
+    for (int i = 0; i < (int)(sizeof q / sizeof *q); i++) { UINT e = sql(db, q[i]); CHECK(!e, "%u from %ls", e, q[i]); }
+    swprintf(s, 400, L"INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('r', 2, 'Software\\TitaniaHeldFiles', 'V', '%ls', 'C')", value);
+    CHECK(!sql(db, s), "registry row");
+    for (int i = 0; i < (int)(sizeof seq / sizeof *seq); i++) {
+        swprintf(s, 400, L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%ls', %d)", seq[i].a, seq[i].s);
+        CHECK(!sql(db, s), "sequence");
+    }
+    wcscpy(dll, g_self);
+    wcscpy(wcsrchr(dll, L'\\') + 1, sizeof(void *) == 8 ? L"msi_ca64.dll" : L"msi_ca32.dll");
+    CHECK(!MsiRecordSetStreamW(rec, 1, dll) && !MsiDatabaseOpenViewW(db, L"INSERT INTO `Binary` (`Name`, `Data`) VALUES ('Dll', ?)", &v) && !MsiViewExecute(v, rec), "%ls", dll);
+    MsiCloseHandle(v); MsiCloseHandle(rec);
+    CHECK(!MsiGetSummaryInformationW(db, NULL, 5, &si) && !MsiSummaryInfoSetPropertyW(si, 7, VT_LPSTR, 0, NULL, sizeof(void *) == 8 ? L"x64;1033" : L"Intel;1033") &&
+          !MsiSummaryInfoSetPropertyW(si, 9, VT_LPSTR, 0, NULL, L"{7C1E9A40-2B3D-4F5E-8A6B-1440DA7A1057}") && !MsiSummaryInfoSetPropertyW(si, 14, VT_I4, 200, NULL, NULL) &&
+          !MsiSummaryInfoSetPropertyW(si, 15, VT_I4, 0, NULL, NULL) && !MsiSummaryInfoPersist(si), "summary information");
+    MsiCloseHandle(si);
+    CHECK(!MsiDatabaseCommit(db), "commit of the package");
+    MsiCloseHandle(db);
+}
+static BOOL reg_is(const WCHAR *want)
+{
+    WCHAR v[32] = L""; DWORD n = sizeof v;
+    return !RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\TitaniaHeldFiles", L"V", RRF_RT_REG_SZ, NULL, v, &n) ? !wcscmp(v, want) : !want[0];
+}
+static void test_msi_install(void)
+{
+    WCHAR p[MAX_PATH], q[MAX_PATH], log[MAX_PATH], cached[MAX_PATH] = L""; DWORD n = MAX_PATH; MSIHANDLE db = 0;
+    in_dir(p, L"pkg.msi"); in_dir(q, L"away.msi"); in_dir(log, L"msi.log");
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    write_package(p, L"one");
+    /* another program reads the package meanwhile, as its own database */
+    CHECK(!MsiOpenDatabaseW(p, MSIDBOPEN_READONLY, &db), "the package as a database");
+    UINT r = MsiInstallProductW(p, L"");
+    CHECK(!r && reg_is(L"one"), "installation: %u", r);
+    MsiCloseHandle(db);
+    CHECK(MoveFileW(p, q) && MoveFileW(q, p), "the package is held after the installation");
+    CHECK(!MsiGetProductInfoW(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, cached, &n) && there(cached), "the cached package \"%ls\"", cached);
+    CHECK(opens(cached, GENERIC_READ | GENERIC_WRITE, 0) == 0, "the cached package is held after the installation");
+    /* a repair that takes the package again (REINSTALLMODE=v), while a program reads the old cached one */
+    write_package(p, L"two");
+    CHECK(!MsiOpenDatabaseW(cached, MSIDBOPEN_READONLY, &db), "the cached package as a database");
+    r = MsiInstallProductW(p, L"REINSTALL=ALL REINSTALLMODE=vomus");
+    CHECK(!r && reg_is(L"two"), "repair: %u", r);
+    MsiCloseHandle(db);
+    n = MAX_PATH;
+    CHECK(!MsiGetProductInfoW(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, cached, &n) && there(cached), "the cached package after the repair");
+    CHECK(!MsiOpenDatabaseW(cached, MSIDBOPEN_READONLY, &db) && !sql(db, L"SELECT * FROM `Registry` WHERE `Value` = 'two'"), "the cached package is the new one");
+    MsiCloseHandle(db);
+    CHECK(DeleteFileW(p), "the package is held after the repair");
+    /* the log file of another program that holds it */
+    put(log, "mine", 4);
+    HANDLE h = CreateFileW(log, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    MsiEnableLogW(INSTALLLOGMODE_VERBOSE, log, 0);
+    CloseHandle(h);
+    CHECK(holds(log, "mine", 4), "MsiEnableLog cut a file another program holds");
+    MsiEnableLogW(0, NULL, 0);
+    /* the uninstallation runs from the cached package and removes it */
+    r = MsiConfigureProductW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT);
+    CHECK(!r && reg_is(L""), "uninstallation: %u", r);
+    CHECK(!there(cached), "the cached package stayed: %ls", cached);
+    CHECK(MsiQueryProductStateW(PRODUCT) == INSTALLSTATE_UNKNOWN, "the product is still installed");
+    DeleteFileW(log);
+    /* msiexec started twice for one package: one installs, the other does too or reports the running one, neither finds the file held */
+    write_package(p, L"three");
+    HANDLE m[2]; DWORD c[2];
+    for (int i = 0; i < 2; i++) {
+        WCHAR cl[MAX_PATH + 40]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        swprintf(cl, MAX_PATH + 40, L"msiexec.exe /i \"%ls\" /qn", p);
+        CHECK(CreateProcessW(NULL, cl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "msiexec");
+        CloseHandle(pi.hThread); m[i] = pi.hProcess;
+    }
+    CHECK(WaitForMultipleObjects(2, m, TRUE, 60000) == WAIT_OBJECT_0, "two msiexec");
+    for (int i = 0; i < 2; i++) { GetExitCodeProcess(m[i], &c[i]); CloseHandle(m[i]); }
+    CHECK((!c[0] || !c[1]) && (!c[0] || c[0] == ERROR_INSTALL_ALREADY_RUNNING) && (!c[1] || c[1] == ERROR_INSTALL_ALREADY_RUNNING) && reg_is(L"three"),
+          "two msiexec: %lu, %lu", (unsigned long)c[0], (unsigned long)c[1]);
+    CHECK(DeleteFileW(p), "the package is held after msiexec");
+    CHECK(!MsiConfigureProductW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT) && reg_is(L""), "uninstallation after msiexec");
+}
+
+/* ---- other functions that write a file the program names: one that another program keeps to itself stays as it is ---- */
+static void *proc(const char *dll, const char *fn)
+{
+    void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn);
+    if (!p) { printf("no %s!%s\n", dll, fn); exit(3); }
+    return p;
+}
+static BOOL save_extract(const WCHAR *f)
+{
+    HRESULT (WINAPI *extract)(LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPVOID, DWORD) = proc("advpack", "ExtractFilesW");
+    WCHAR cab[MAX_PATH];
+    wcscpy(cab, g_self);
+    wcscpy(wcsrchr(cab, L'\\') + 1, L"msi_store.cab");   /* holds one file, f_ext */
+    return SUCCEEDED(extract(cab, g_dir, 0, NULL, NULL, 0));
+}
+static BOOL save_perf(const WCHAR *f) { DWORD (WINAPI *b)(LPCWSTR, LPCWSTR) = proc("loadperf", "BackupPerfRegistryToFileW"); return !b(f, L""); }
+static BOOL mf_create(const WCHAR *f, DWORD m)
+{
+    HRESULT (WINAPI *create)(DWORD, DWORD, DWORD, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
+    IUnknown *s = NULL;
+    if (FAILED(create(2 /* MF_ACCESSMODE_WRITE */, m, 0, f, &s))) return FALSE;
+    s->lpVtbl->Release(s);
+    return TRUE;
+}
+static BOOL save_mf_reset(const WCHAR *f) { return mf_create(f, 2 /* MF_OPENMODE_RESET_IF_EXIST */); }
+static BOOL save_mf_delete(const WCHAR *f) { return mf_create(f, 4 /* MF_OPENMODE_DELETE_IF_EXIST */); }
+static BOOL save_dsn(const WCHAR *f) { BOOL (WINAPI *w)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR) = proc("odbccp32", "SQLWriteFileDSNW"); return w(f, L"ODBC", L"DRIVER", L"x"); }
+static BOOL save_wim(const WCHAR *f)
+{
+    HANDLE (WINAPI *create)(LPCWSTR, DWORD, DWORD, DWORD, DWORD, DWORD *) = proc("wimgapi", "WIMCreateFile");
+    BOOL (WINAPI *cl)(HANDLE) = proc("wimgapi", "WIMCloseHandle");
+    DWORD made;
+    HANDLE h = create(f, GENERIC_WRITE, CREATE_ALWAYS, 0, 0, &made);
+    return h && cl(h);
+}
+static BOOL save_setup_log(const WCHAR *f)
+{
+    BOOL (WINAPI *o)(BOOL) = proc("setupapi", "SetupOpenLog"); void (WINAPI *c)(void) = proc("setupapi", "SetupCloseLog");
+    if (!o(TRUE)) return FALSE;
+    c();
+    return TRUE;
+}
+static BOOL save_pcap(const WCHAR *f)
+{
+    void *(__cdecl *dead)(int, int) = proc("wpcap", "pcap_open_dead"), *(__cdecl *dump)(void *, const char *) = proc("wpcap", "pcap_dump_open");
+    void (__cdecl *dc)(void *) = proc("wpcap", "pcap_dump_close"), (__cdecl *pc)(void *) = proc("wpcap", "pcap_close");
+    char a[MAX_PATH];
+    WideCharToMultiByte(CP_ACP, 0, f, -1, a, MAX_PATH, NULL, NULL);
+    void *p = dead(1, 65535), *d = dump(p, a);
+    if (d) dc(d);
+    pc(p);
+    return d != NULL;
+}
+static BOOL save_version(const WCHAR *f)
+{
+    WCHAR src[MAX_PATH]; UINT n = 0;
+    put(in_dir(src, L"src.txt"), "new", 3);
+    DWORD r = VerInstallFileW(VIFF_FORCEINSTALL, L"src.txt", wcsrchr(f, L'\\') + 1, g_dir, g_dir, g_dir, src, &n);
+    DeleteFileW(in_dir(src, L"src.txt"));
+    return !r;
+}
+static BOOL save_phonebook(const WCHAR *f) { DWORD (WINAPI *d)(LPCWSTR, LPCWSTR) = proc("rasapi32", "RasDeleteEntryW"); return !d(f, L"s"); }
+static void test_siblings(void)
+{
+    static const char OLD[] = "[s]\r\nk=old\r\n";
+    static const struct { const char *what; BOOL (*save)(const WCHAR *); const WCHAR *file; } c[] = {
+        { "ExtractFiles", save_extract, L"f_ext" }, { "BackupPerfRegistryToFile", save_perf, L"perf.bak" },
+        { "MFCreateFile RESET_IF_EXIST", save_mf_reset, L"a.mp4" }, { "MFCreateFile DELETE_IF_EXIST", save_mf_delete, L"a.mp4" },
+        { "SQLWriteFileDSN", save_dsn, L"a.dsn" }, { "WIMCreateFile", save_wim, L"a.wim" }, { "SetupOpenLog", save_setup_log, NULL },
+        { "pcap_dump_open", save_pcap, L"a.pcap" }, { "VerInstallFile", save_version, L"a.txt" }, { "RasDeleteEntry", save_phonebook, L"a.pbk" },
+    };
+    WCHAR f[MAX_PATH], g[MAX_PATH];
+    for (int i = 0; i < (int)(sizeof c / sizeof *c); i++) {
+        if (c[i].file) in_dir(f, c[i].file);
+        else { GetWindowsDirectoryW(f, MAX_PATH); wcscat(f, L"\\setupapi.log"); }
+        CHECK(put(f, OLD, sizeof OLD - 1), "%s", c[i].what);
+        HANDLE h = CreateFileW(f, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL ok = c[i].save(f);
+        CloseHandle(h);
+        CHECK(!ok, "%s over a held file: success", c[i].what);
+        CHECK(holds(f, OLD, sizeof OLD - 1), "%s over a held file: the file changed", c[i].what);
+        CHECK(c[i].save(f) && !holds(f, OLD, sizeof OLD - 1), "%s once the file is free", c[i].what);
+        DeleteFileW(f);
+    }
+    /* resources of a file that another program opened after BeginUpdateResource */
+    WCHAR dll[MAX_PATH]; DWORD n;
+    wcscpy(dll, g_self);
+    wcscpy(wcsrchr(dll, L'\\') + 1, L"msi_ca64.dll");
+    in_dir(f, L"res.dll");
+    CHECK(CopyFileW(dll, f, FALSE), "copy of a DLL");
+    BYTE *old = slurp(f, &n);
+    for (int held = 1; held >= 0; held--) {
+        HANDLE u = BeginUpdateResourceW(f, FALSE), h = INVALID_HANDLE_VALUE;
+        CHECK(u && UpdateResourceW(u, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(7), 0, (void *)OLD, sizeof OLD), "UpdateResource");
+        if (held) h = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        BOOL ok = EndUpdateResourceW(u, FALSE);
+        if (held) CloseHandle(h);
+        CHECK(ok == !held && holds(f, old, n) == held, "EndUpdateResource, held %d: %d", held, ok);
+    }
+    free(old); DeleteFileW(f);
+    /* a byte stream keeps its file as Windows does (it passes mfplat:mfplat, mfplat.c:3436-3492) */
+    HRESULT (WINAPI *create)(DWORD, DWORD, DWORD, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
+    IUnknown *s1 = NULL, *s2 = NULL;
+    const HRESULT held32 = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
+    in_dir(f, L"s.bin"); put(f, OLD, sizeof OLD - 1);
+    CHECK(create(1, 0, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 0 && opens(f, GENERIC_WRITE, 7) == 32, "a stream that reads: others may read");
+    HRESULT h1 = create(1, 0, 0, f, &s2);
+    if (h1 == S_OK) s2->lpVtbl->Release(s2);
+    HRESULT h2 = create(2, 0, 0, f, &s2), h3 = create(3, 0, 0, f, &s2);
+    CHECK(h1 == S_OK && h2 == held32 && h3 == held32, "MFCreateFile again, to read %#lx, to write %#lx, both %#lx", (unsigned long)h1, (unsigned long)h2, (unsigned long)h3);
+    CHECK(DeleteFileW(f), "DeleteFile while a stream reads");
+    s1->lpVtbl->Release(s1);
+    CHECK(create(2, 1 /* MF_OPENMODE_FAIL_IF_EXIST */, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 32, "a stream that writes: others may not read");
+    h1 = create(1, 0, 0, f, &s2); h2 = create(2, 0, 1 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */, f, &s2);
+    CHECK(h1 == held32 && h2 == held32, "MFCreateFile again, to read %#lx, to write %#lx", (unsigned long)h1, (unsigned long)h2);
+    s1->lpVtbl->Release(s1);
+    CHECK(create(1, 0, 0, f, &s1) == S_OK, "MFCreateFile once the stream is gone");
+    s1->lpVtbl->Release(s1);
+    swprintf(g, MAX_PATH, L"file://%ls", f);
+    CHECK(FAILED(create(1, 0, 0, g, &s1)), "MFCreateFile of a file: URL");
+    DeleteFileW(f);
+    /* a held file keeps its name */
+    UINT (WINAPI *ren)(LPCWSTR, LPCWSTR, void *, DWORD) = proc("winmm", "mmioRenameW");
+    in_dir(f, L"a.wav"); in_dir(g, L"b.wav");
+    put(f, OLD, sizeof OLD - 1);
+    HANDLE h = CreateFileW(f, GENERIC_READ, 3, NULL, OPEN_EXISTING, 0, NULL);
+    UINT r = ren(f, g, NULL, 0);
+    CloseHandle(h);
+    CHECK(r && there(f) && !there(g), "mmioRename of a held file: %u", r);
+    CHECK(!ren(f, g, NULL, 0) && !there(f) && there(g), "mmioRename");
+    DeleteFileW(f); DeleteFileW(g);
+}
+
+static int child_db(const WCHAR *f, int m)
+{
+    MSIHANDLE db = 0;
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp"), go = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesGo");
+    if (MsiOpenDatabaseW(f, MODE(m), &db)) return 1;
+    SetEvent(up);
+    WaitForSingleObject(go, 30000);
+    ExitProcess(0);
+}
+static int child_lock(const WCHAR *f)
+{
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp"), go = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesGo");
+    lock_range(f, 2, 1);
+    SetEvent(up);
+    WaitForSingleObject(go, 30000);
+    ExitProcess(0);
+}
+static int child_wait(const WCHAR *f)   /* a waiting thread is terminated; then this one waits */
+{
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp");
+    wcscpy(g_ini, f);
+    HANDLE t = CreateThread(NULL, 0, ini_writer, (void *)L"never", 0, NULL);
+    if (WaitForSingleObject(t, 100) != WAIT_TIMEOUT || !TerminateThread(t, 7) || WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) return 1;
+    SetEvent(up);
+    return WritePrivateProfileStringW(L"s", L"k", L"never", f);
+}
+static void bench(int what, int n)
+{
+    WCHAR f[MAX_PATH];
+    LARGE_INTEGER q, a, b;
+    QueryPerformanceFrequency(&q);
+    if (what == 0) {   /* a profile of 60 KB */
+        in_dir(f, L"b.icm");
+        HPROFILE h = icm_open(f, PROFILE_READWRITE, 0, CREATE_ALWAYS);
+        SetColorProfileElementSize(h, 0x54657374, 60000);
+        CloseColorProfile(h);
+    } else if (what == 1) { in_dir(g_ini, L"b.ini"); put(g_ini, "[s]\r\nk=old\r\n", 12); }
+    else {
+        MSIHANDLE db = 0;
+        in_dir(f, L"b.msi");
+        MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db); table(db, L"T");
+        for (int i = 0; i < 100; i++) { WCHAR s[100]; swprintf(s, 100, L"INSERT INTO `T` (`A`, `B`) VALUES (%d, 'v%d')", i, i); sql(db, s); }
+        MsiDatabaseCommit(db); MsiCloseHandle(db);
+    }
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < n; i++) {
+        if (what == 0) CloseColorProfile(icm_open(f, PROFILE_READ, FILE_SHARE_READ, OPEN_EXISTING));
+        else if (what == 1) WritePrivateProfileStringW(L"s", L"k", i & 1 ? L"one" : L"two", g_ini);
+        else {
+            MSIHANDLE db = 0;
+            MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db);
+            for (int k = 0; k < 100; k++) { WCHAR s[100]; swprintf(s, 100, L"SELECT `B` FROM `T` WHERE `A` = %d", k); sql(db, s); }
+            MsiCloseHandle(db);
+        }
+    }
+    QueryPerformanceCounter(&b);
+    printf("%s x %d: %.2f ms\n", what == 0 ? "OpenColorProfile" : what == 1 ? "WritePrivateProfileString" : "MsiOpenDatabase and 100 queries", n,
+           (double)(b.QuadPart - a.QuadPart) * 1000 / (double)q.QuadPart);
+    DeleteFileW(what == 1 ? g_ini : f);
+}
+
+int wmain(int argc, WCHAR **argv)
+{
+    GetModuleFileNameW(NULL, g_self, MAX_PATH);
+    if (argc > 3 && !wcscmp(argv[1], L"db")) return child_db(argv[2], _wtoi(argv[3]));
+    if (argc > 2 && !wcscmp(argv[1], L"lock")) return child_lock(argv[2]);
+    if (argc > 2 && !wcscmp(argv[1], L"wait")) return child_wait(argv[2]);
+    swprintf(g_dir, MAX_PATH, L"C:\\heldfiles%lu", (unsigned long)GetCurrentProcessId());
+    CHECK(CreateDirectoryW(g_dir, NULL), "folder");
+    if (argc > 3 && !wcscmp(argv[1], L"bench")) bench(_wtoi(argv[2]), _wtoi(argv[3]));
+    else {
+        test_icm();
+        test_ini();
+        test_msi_open();
+        test_msi_held();
+        test_msi_savers();
+        test_msi_install();
+        test_siblings();
+    }
+    if (!RemoveDirectoryW(g_dir)) {
+        WCHAR all[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(in_dir(all, L"*"), &fd);
+        do CHECK(fd.cFileName[0] == L'.', "left in the folder: %ls", fd.cFileName); while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (g_fail) printf("TEST_HELD_FILES_1440 FAILED: %d of %d\n", g_fail, g_checks);
+    else printf("TEST_HELD_FILES_1440 OK (%d checks)\n", g_checks);
+    return g_fail != 0;
+}

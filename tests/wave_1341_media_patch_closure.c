@@ -157,6 +157,14 @@ static void test_mspatcha(void)
         CloseHandle(ho);
     }
 
+    /* another program keeps the output file to itself: it is not replaced */
+    ho = CreateFileW(f_out, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    CHECK(pApply(f_patch, f_old, f_out, 0) == FALSE);
+    CHECK(GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(ho);
+    CHECK(pApply(f_patch, f_old, f_out, 0) == TRUE);
+
     /* Missing output directory -> ERROR_PATH_NOT_FOUND */
     SetLastError(0);
     CHECK(pApply(f_patch, f_old, f_bad, 0) == FALSE);

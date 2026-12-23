@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "codepage.h"
@@ -2027,6 +2028,11 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         wr32(&pe[(size_t)L.opt_off + 56], (uint32_t)new_img_sz);
     }
 
+    if (DWORD e = tt_save_share_check(ctx->unix_path.c_str())) {   /* another program keeps the file to itself (inferred) */
+        delete ctx;
+        tt_set_last_error(e);
+        return FALSE;
+    }
     /* Atomic write via temp sibling file + EINTR-retrying write + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);

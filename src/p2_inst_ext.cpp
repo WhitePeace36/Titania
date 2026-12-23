@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -740,6 +741,9 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
         return r;
     };
 
+    if (want_write || creation_disp == 2 /* CREATE_ALWAYS */) {   /* not over a file another program keeps to itself */
+        if (DWORD e = tt_save_share_check(upath.c_str())) { tt_set_last_error(e); return nullptr; }
+    }
     int fd = -1;
     bool created = false;
     bool newly_created = false;
@@ -4246,16 +4250,13 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        std::string nu = win_to_unix_u16(*new_w);
-        errno = 0;
-        bool ok = !nu.empty() && tt_write_file_atomic(nu.c_str(), out_ptr, out_sz, 0644, true);
-        int werr = errno;
+        DWORD werr = tt_save_file((const WCHAR *)new_w->c_str(), out_ptr, out_sz);
         if (out_ptr) {
             if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
                 pVf(out_ptr, 0, 0x8000);
         }
-        if (!ok) {
-            tt_set_last_error((werr == ENOENT || werr == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : ERROR_WRITE_FAULT_);
+        if (werr) {
+            tt_set_last_error(werr);
             return FALSE;
         }
     }
