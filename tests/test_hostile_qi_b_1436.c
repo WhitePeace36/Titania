@@ -177,7 +177,17 @@ static void test_ole32_filllockbytes(void)
     check(CreateILockBytesOnHGlobal(NULL, TRUE, &lb) == S_OK && lb, "CreateILockBytesOnHGlobal for flb");
     IUnknown *real_flb = NULL;
     HRESULT hr = pGetFlb(lb, (void **)&real_flb);
-    check(hr == S_OK && real_flb != NULL, "StgGetIFillLockBytesOnILockBytes ok");
+    check(hr == (HRESULT)0x800300FEu && real_flb == NULL, "StgGetIFillLockBytesOnILockBytes is not implemented (Windows 11, ole_wave1:917)");
+    /* the real object comes from a file */
+    typedef HRESULT (WINAPI *on_file_t)(const WCHAR *, void **);
+    on_file_t pOnFile = (on_file_t)(void *)GetProcAddress(ole32, "StgGetIFillLockBytesOnFile");
+    WCHAR fill[MAX_PATH];
+    GetTempPathW(MAX_PATH - 40, fill);
+    lstrcatW(fill, L"hostile_qi_b_fill.bin");
+    DeleteFileW(fill);
+    hr = pOnFile ? pOnFile(fill, (void **)&real_flb) : E_FAIL;
+    check(hr == S_OK && real_flb != NULL, "StgGetIFillLockBytesOnFile ok");
+    if (!real_flb) return;
 
     IStorage *stg = NULL;
     hr = pOpenAsync(real_flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
@@ -199,6 +209,7 @@ static void test_ole32_filllockbytes(void)
     check(rc_before == rc_after, "StgOpenAsyncDocfileOnIFillLockBytes preserves real_flb refcount");
 
     IUnknown_Release(real_flb);
+    DeleteFileW(fill);
     ILockBytes_Release(lb);
 }
 

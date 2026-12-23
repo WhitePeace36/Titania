@@ -1,5 +1,6 @@
 /* wave_1108: Wine/XP behaviour replaced by Windows 11 26100's (the 877-unit Wine conformance run on 26100):
- * RtlQueryAtomInAtomTable reads NameLength first for every atom; CoWaitForMultipleHandles leaves *index on a timeout;
+ * RtlQueryAtomInAtomTable reads NameLength first for every atom; CoWaitForMultipleHandles' *index on a timeout (WAIT_TIMEOUT,
+ * untouched in an STA);
  * CoRevokeClassObject from another apartment; the event log checks the handle first; idle thread pool workers and
  * wait threads run APCs; GetThreadGroupAffinity(NULL) per architecture; msvcrt strtol/strtoul clear errno, _gmtime32
  * and _gmtime64 take -43200..-1; WldpGetLockdownPolicy S_OK; IHolographicSpaceInterop::CreateForWindow checks the IID
@@ -54,8 +55,9 @@ static void cowait(void)
 {
     HANDLE ev[2] = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
     DWORD idx = 0xdeadbeef;
-    CHECK(CoWaitForMultipleHandles(0, 10, 2, ev, &idx) == RPC_S_CALLPENDING && idx == 0xdeadbeef);
-    CHECK(CoWaitForMultipleHandles(COWAIT_WAITALL, 10, 2, ev, &idx) == RPC_S_CALLPENDING && idx == 0xdeadbeef);
+    CHECK(CoWaitForMultipleHandles(0, 10, 2, ev, &idx) == RPC_S_CALLPENDING && idx == WAIT_TIMEOUT);   /* Windows 11, wave_1108:57/58 */
+    idx = 0xdeadbeef;
+    CHECK(CoWaitForMultipleHandles(COWAIT_WAITALL, 10, 2, ev, &idx) == RPC_S_CALLPENDING && idx == WAIT_TIMEOUT);
     CHECK(CoWaitForMultipleHandles(0, 0, 2, ev, NULL) == E_INVALIDARG);
     idx = 0xdeadbeef;
     CHECK(CoWaitForMultipleHandles(0, 0, 0, NULL, &idx) == E_INVALIDARG && idx == 0);
@@ -96,7 +98,7 @@ static DWORD WINAPI sta_thread(void *arg)
 {
     IClassFactory *got = NULL;
     CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
-    /* an STA's wait pumps: a timeout leaves *index too */
+    /* an STA's wait pumps: a timeout leaves *index */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     DWORD idx = 0xdeadbeef;
     PostThreadMessageW(GetCurrentThreadId(), WM_USER, 0, 0);
@@ -108,9 +110,12 @@ static DWORD WINAPI sta_thread(void *arg)
     HANDLE t = CreateThread(NULL, 0, revoke_thread, NULL, 0, NULL);
     WaitForSingleObject(t, 10000); CloseHandle(t);
     CHECK(revoke_hr == S_OK);   /* Win8+: any apartment (XP: RPC_E_WRONG_THREAD) */
-    CHECK(CoGetClassObject(&CLSID_Wave1108, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&got) == REGDB_E_CLASSNOTREG);
-    CHECK(cf_refs == base);
+    /* but the registration stays its owner's (Windows 11, wave_1108:111/112) */
+    CHECK(CoGetClassObject(&CLSID_Wave1108, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&got) == S_OK && got == (IClassFactory *)&cf);
+    if (got) IClassFactory_Release(got);
+    CHECK(cf_refs == base + 1);
     CHECK(CoRevokeClassObject(revoke_cookie) == S_OK);
+    CHECK(cf_refs == base);
     CoUninitialize();
     return 0;
 }

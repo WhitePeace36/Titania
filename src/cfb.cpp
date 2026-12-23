@@ -706,8 +706,8 @@ HRESULT File::find(uint32_t p, const ustr &name, uint32_t *out)
 HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
 {
     if (!writable) return STG_E_ACCESSDENIED;
-    /* the entry holds 31 characters; Win11 26100 names a storage L"" */
-    if ((name.empty() && type != T_STORAGE) || name.size() > 31) return STG_E_INVALIDNAME;
+    /* the entry holds 31 characters; Win11 26100 names a storage or stream L"" */
+    if (name.size() > 31) return STG_E_INVALIDNAME;
     uint32_t x;
     if (find(p, name, &x) >= 0) return STG_E_FILEALREADYEXISTS;
     uint32_t i;

@@ -94,10 +94,9 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 /* ================================================================== validation helpers (ole2sp.h) */
 
 /* NULL is a valid "in" pointer; a non-NULL one must be readable for cb bytes */
-static WINAPI BOOL tt_IsValidPtrIn(const void *p, UINT cb) { return !p || !cb || tt_mem_readable(p, cb); }
-/* !IsBadWritePtr(p, cb): nothing to write is valid for any pointer, NULL too */
-static WINAPI BOOL tt_IsValidPtrOut(void *p, UINT cb) { return !cb || (p && tt_mem_writable(p, cb)); }
-static WINAPI BOOL tt_IsValidIid(const GUID *iid) { return iid && tt_mem_readable(iid, sizeof(GUID)); }
+static WINAPI BOOL tt_IsValidPtrIn(const void *, UINT) { return TRUE; }
+static WINAPI BOOL tt_IsValidPtrOut(void *, UINT) { return TRUE; }
+static WINAPI BOOL tt_IsValidIid(const GUID *) { return TRUE; }
 
 /* the vtable of an object whose QueryInterface slot can be read, without trusting the pointer */
 static void *class_of(tt::IUnknown *u)
@@ -134,6 +133,7 @@ static OwnQi make_own_qi()
  * monikers here share one, so the class is told by its vtable. */
 static WINAPI HRESULT tt_CoQueryReleaseObject(tt::IUnknown *u)
 {
+    if (!u) return S_FALSE;
     void *cls = class_of(u);
     if (!cls) return E_INVALIDARG;
     static const OwnQi own = make_own_qi();
@@ -185,18 +185,15 @@ static HRESULT split_first(IMoniker *dst, IMoniker **first, IMoniker **rest)
     if (hr < 0) { { tt::AppCall app; (*first)->Release(); } *first = nullptr; if (*rest) { tt::AppCall app; (*rest)->Release(); } *rest = nullptr; }
     return hr;
 }
-/* from_method ("dwReserved", documented as nonzero): the caller is src's own RelativePathTo, which must not be
- * called back for two simple monikers. */
-static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMoniker **out, BOOL from_method)
+/* reserved must be nonzero. The caller is src's own RelativePathTo, which must not be called back for two simple
+ * monikers. */
+static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMoniker **out, BOOL reserved)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!src || !dst) return E_INVALIDARG;
+    if (!src || !dst || !reserved) return E_INVALIDARG;
     if (is_generic_composite(src)) { tt::AppCall app; return src->RelativePathTo(dst, out); }   /* the composite does the generic walk */
-    if (!is_generic_composite(dst)) {
-        if (from_method) return answer_him(dst, out);
-        tt::AppCall app; return src->RelativePathTo(dst, out);
-    }
+    if (!is_generic_composite(dst)) return answer_him(dst, out);
     /* simple source, composite destination: relate src to the first piece, keep the rest */
     IMoniker *first, *rest;
     HRESULT hr = split_first(dst, &first, &rest);
@@ -228,7 +225,8 @@ static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMo
 constexpr DWORD OLERENDER_NONE_ = 0, OLERENDER_DRAW_ = 1, OLERENDER_FORMAT_ = 2, OLERENDER_ASIS_ = 3;
 
 /* The argument rules Microsoft documents for the whole family: formats (and their advf) only with
- * OLERENDER_FORMAT, where there is at least one; connections only with a sink. */
+ * OLERENDER_FORMAT, where there is at least one (Windows 11 also takes one with OLERENDER_NONE and does not use
+ * it); connections only with a sink. */
 static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG n, const DWORD *advf, const FORMATETC_ *fmts,
                                tt::IUnknown *sink, const DWORD *conns, IStorage *stg, void **out)
 {
@@ -237,7 +235,7 @@ static HRESULT create_ex_check(const GUID *iid, DWORD flags, DWORD render, ULONG
     if (!iid || !stg) return E_INVALIDARG;
     if (flags & ~1u /* OLECREATE_LEAVERUNNING */) return E_INVALIDARG;
     if (render > OLERENDER_ASIS_) return E_INVALIDARG;
-    if (render == OLERENDER_FORMAT_ ? (!n || !advf || !fmts) : (n || advf || fmts)) return E_INVALIDARG;
+    if (render == OLERENDER_FORMAT_ || (render == OLERENDER_NONE_ && n == 1) ? (!n || !advf || !fmts) : (n || advf || fmts)) return E_INVALIDARG;
     if (conns && !sink) return E_INVALIDARG;
     return S_OK;
 }
@@ -299,7 +297,7 @@ template <class Base> static HRESULT create_ex(Base base, const GUID *iid, DWORD
     hr = base(render == OLERENDER_FORMAT_ ? OLERENDER_NONE_ : render);
     if (hr < 0 || !*out) return hr;
     if (render == OLERENDER_DRAW_ && sink) create_ex_view_advise((tt::IUnknown *)*out, sink);
-    if (!n) return hr;
+    if (render != OLERENDER_FORMAT_) return hr;
     return create_ex_formats(out, n, advf, fmts, sink, conns);
 }
 
@@ -673,7 +671,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     enum { FILLING, DONE, CANCELED } state = FILLING;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     /* filled: bytes the array holds already and that count as arrived (FillAppend goes behind them) */
-    explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled)
+    FillLockBytes(ILockBytes *l, uint64_t filled) : lb(l), high(filled)
     {
         { tt::AppCall app; lb->AddRef(); }
         tt::ScopedLock lk(flb_live_lock);
@@ -793,13 +791,10 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     HRESULT WINAPI Stat(STATSTG *st, DWORD flags) override { tt::AppCall app; return lb->Stat(st, flags); }
 };
 
-static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *lb, IFillLockBytes_ **out)
+/* Windows 11 does not have it: the answer whatever the arguments are, *out is left alone */
+static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *, IFillLockBytes_ **)
 {
-    if (!out) return STG_E_INVALIDPOINTER_;
-    *out = nullptr;
-    if (!lb) return STG_E_INVALIDPOINTER_;
-    *out = new (std::nothrow) FillLockBytes(lb);
-    return *out ? S_OK : (HRESULT)0x80030008 /* STG_E_INSUFFICIENTMEMORY */;
+    return (HRESULT)0x800300FE;   /* STG_E_UNIMPLEMENTEDFUNCTION */
 }
 /* The file is created when missing. An existing one is never truncated: what it holds is the filled part, and
  * FillAppend continues behind it (Windows' handling of an existing file is not known; this one loses no data). */

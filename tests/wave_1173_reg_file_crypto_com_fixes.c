@@ -486,7 +486,9 @@ static void test_fill_lockbytes_reentrant(void)
 
     IFillLockBytes *flb = NULL;
     HRESULT hr = pGetFLB(&rlb.iface, &flb);
-    CHECK(hr == S_OK && flb != NULL, "StgGetIFillLockBytesOnILockBytes hr=0x%lx", (unsigned long)hr);
+    /* not implemented on Windows 11 (wave_1173:489): no program's array is ever filled */
+    CHECK(hr == (HRESULT)0x800300FEu && flb == NULL, "StgGetIFillLockBytesOnILockBytes hr=0x%lx", (unsigned long)hr);
+    CHECK(rlb.refs == 1 && rlb.inner_called == 0, "the array is left alone refs=%ld", (long)rlb.refs);
     if (flb) {
         rlb.flb = flb;
         ULONG written = 0;

@@ -154,13 +154,14 @@ static void test_ubound_wrap(void)
     SAFEARRAY *sa = SafeArrayCreateVector(VT_UI1, 0x7FFFFFFF, 2);
     CHECK(sa != NULL, "SafeArrayCreateVector(lbound INT_MAX)");
     if (sa) {
-        CHECK(SafeArrayGetUBound(sa, 1, &ub) == S_OK && ub == (LONG)0x80000000, "UBound past INT_MAX: %ld", ub);
+        /* outside a LONG: an error, not a wrapped bound (Windows 11, wave_1058:157/163) */
+        CHECK(SafeArrayGetUBound(sa, 1, &ub) == DISP_E_OVERFLOW, "UBound past INT_MAX: %ld", ub);
         SafeArrayDestroy(sa);
     }
     sa = SafeArrayCreateVector(VT_UI1, (LONG)0x80000000, 0);
     CHECK(sa != NULL, "SafeArrayCreateVector(lbound INT_MIN, 0)");
     if (sa) {
-        CHECK(SafeArrayGetUBound(sa, 1, &ub) == S_OK && ub == 0x7FFFFFFF, "UBound below INT_MIN: %ld", ub);
+        CHECK(SafeArrayGetUBound(sa, 1, &ub) == DISP_E_OVERFLOW, "UBound below INT_MIN: %ld", ub);
         CHECK(SafeArrayGetUBound(sa, 2, &ub) == DISP_E_BADINDEX, "dimension 2");
         CHECK(SafeArrayGetUBound(sa, 1, NULL) == E_INVALIDARG, "NULL out");
         SafeArrayDestroy(sa);

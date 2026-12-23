@@ -165,10 +165,9 @@ static void test_open_modes(void)
     /* readers that deny writing share the file */
     CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_DENY_WRITE | STGM_READ, NULL, 0, &stg2), S_OK);
     if (stg2) IStorage_Release(stg2);
-    /* Win11 (storage32.c:3418): direct STGM_READ | STGM_SHARE_DENY_WRITE holds no byte-range locks (FILE_SHARE_READ only),
-     * so STGM_READ | STGM_SHARE_EXCLUSIVE succeeds while RW_EX (GENERIC_WRITE) fails with STG_E_SHAREVIOLATION. */
-    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), S_OK);
-    if (stg2) { IStorage_Release(stg2); stg2 = NULL; }
+    /* an exclusive reader wants the file for itself, however the others share it (Windows 11, storage:170) */
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
+    CHECK(stg2 == NULL);
     CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK(IStorage_Release(stg) == 0);
 
@@ -259,7 +258,9 @@ static void test_streams(void)
     CHECK_HR(IStorage_CreateStream(stg, longname, RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_CreateStream(stg, L"a/b", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_CreateStream(stg, L"a!b", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
-    CHECK_HR(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm), STG_E_INVALIDNAME);
+    CHECK_HR(IStorage_CreateStream(stg, L"", RW_EX, 0, 0, &stm), S_OK);                 /* Windows 11, storage:262 */
+    CHECK(stm != NULL);
+    if (stm) { IStream_Release(stm); stm = NULL; }
     CHECK_HR(IStorage_CreateStream(stg, L"s", STGM_READWRITE, 0, 0, &stm), STG_E_INVALIDFLAG);
     CHECK_HR(IStorage_CreateStream(stg, L"s", STGM_SHARE_DENY_NONE | STGM_READWRITE, 0, 0, &stm), STG_E_INVALIDFLAG);
     CHECK_HR(IStorage_CreateStream(stg, L"s", RW_EX | STGM_TRANSACTED, 0, 0, &stm), STG_E_INVALIDFUNCTION);
@@ -467,7 +468,7 @@ static void test_enum(void)
     IEnumSTATSTG_Release(e2);
     IEnumSTATSTG_Release(e);
     /* RenameElement */
-    CHECK_HR(IStorage_RenameElement(stg, L"A", L"bb"), STG_E_FILEALREADYEXISTS);
+    CHECK_HR(IStorage_RenameElement(stg, L"A", L"bb"), STG_E_ACCESSDENIED);   /* Windows 11, storage:470 */
     CHECK_HR(IStorage_RenameElement(stg, L"zz", L"q"), STG_E_FILENOTFOUND);
     CHECK_HR(IStorage_RenameElement(stg, L"A", L"a:b"), STG_E_INVALIDNAME);
     CHECK_HR(IStorage_RenameElement(stg, L"A", L"zzzz"), S_OK);
@@ -1102,7 +1103,9 @@ static void test_propsets(void)
 
     CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX, 0, &stg), S_OK);
     if (!stg) return;
-    CHECK_HR(StgCreatePropSetStg(stg, 1, &pss), STG_E_INVALIDPARAMETER);
+    CHECK_HR(StgCreatePropSetStg(stg, 1, &pss), S_OK);                                  /* Windows 11, storage:1105 */
+    CHECK(pss != NULL);
+    if (pss) { IPropertySetStorage_Release(pss); pss = NULL; }
     CHECK_HR(StgCreatePropSetStg(stg, 0, &pss), S_OK);
     if (!pss) { IStorage_Release(stg); return; }
     /* the tear-off answers for the storage */
@@ -1573,8 +1576,8 @@ static void test_ole_persist(void)
     }
     /* a storage without a class: nothing to make */
     CHECK_HR(IStorage_CreateStorage(stg, L"empty", RW_EX, 0, 0, &sub), S_OK);
-    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), S_OK);   /* the default handler stands in for an unknown class */
-        CHECK(ps != NULL);
+    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), REGDB_E_CLASSNOTREG);   /* Windows 11, storage:1576/1577 */
+        CHECK(ps == NULL);
         if (ps) { IPersistStorage_Release(ps); ps = NULL; } IStorage_Release(sub); }
     IStorage_Release(stg);
 

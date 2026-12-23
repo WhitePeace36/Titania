@@ -12,7 +12,7 @@
  *     RSA KP_MODE=0 & KP_PADDING=0; RSA CRYPT_OAEP decrypt failure sets *pdwDataLen=0 and ERROR_GEN_FAILURE.
  *   - ole32 monikers: FileMoniker::GetSizeMax returns 124 before Save and 108 after Save for 17-char ASCII path;
  *     FileMoniker::BindToStorage(IID_IStream) returns E_FAIL; MkParseDisplayName rejects nonexistent file paths
- *     not in ROT with MK_E_SYNTAX; ClassMoniker::IsEqual(NULL)==E_INVALIDARG and BindToStorage==E_UNEXPECTED;
+ *     not in ROT with MK_E_CANTOPENFILE; ClassMoniker::IsEqual(NULL)==E_INVALIDARG and BindToStorage as BindToObject;
  *     NewMoniker::IsEqual(NULL)==S_FALSE; ProgIDFromCLSID(CLSID_FileMoniker)=="file".
  *   - advapi32 security: elevated process TokenOwner is S-1-5-32-544 (BUILTIN\Administrators); FindFirstFreeAce
  *     on an 8-byte empty ACL returns base+8; SDDL AD-domain aliases ("DU","DA") fail with ERROR_INVALID_SID on
@@ -312,13 +312,13 @@ static void test_ole_monikers(void)
         IMoniker_Release(fm);
     }
 
-    /* 2. MkParseDisplayName rejects nonexistent file paths not in ROT with MK_E_SYNTAX */
+    /* 2. MkParseDisplayName rejects nonexistent file paths not in ROT (Windows 11, wave_1133:319/321) */
     if (bc) {
         ULONG eaten = 99;
         IMoniker *mk = (IMoniker *)1;
-        CHECK(MkParseDisplayName(bc, L"C:\\sw91nx\\file.txt!item1!item2", &eaten, &mk) == MK_E_SYNTAX && eaten == 0 && mk == NULL);
+        CHECK(MkParseDisplayName(bc, L"C:\\sw91nx\\file.txt!item1!item2", &eaten, &mk) == MK_E_CANTOPENFILE && eaten == 0 && mk == NULL);
         eaten = 99; mk = (IMoniker *)1;
-        CHECK(MkParseDisplayName(bc, L"..\\rel\\a.txt", &eaten, &mk) == MK_E_SYNTAX && eaten == 0 && mk == NULL);
+        CHECK(MkParseDisplayName(bc, L"..\\rel\\a.txt", &eaten, &mk) == MK_E_CANTOPENFILE && eaten == 0 && mk == NULL);
 
         /* Existing file still parses cleanly */
         WCHAR sysdir[MAX_PATH], k32path[MAX_PATH + 32];
@@ -332,14 +332,15 @@ static void test_ole_monikers(void)
         }
     }
 
-    /* 3. ClassMoniker: IsEqual(NULL) == E_INVALIDARG, BindToStorage == E_UNEXPECTED */
+    /* 3. ClassMoniker: IsEqual(NULL) == E_INVALIDARG, BindToStorage binds the class object */
     static const CLSID kGit = { 0x00000323, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     IMoniker *cm = NULL;
     CHECK(CreateClassMoniker(&kGit, &cm) == S_OK && cm);
     if (cm && bc) {
         CHECK(IMoniker_IsEqual(cm, NULL) == E_INVALIDARG);
         void *obj = (void *)1;
-        CHECK(IMoniker_BindToStorage(cm, bc, NULL, &IID_IClassFactory, &obj) == E_UNEXPECTED && obj == NULL);
+        CHECK(IMoniker_BindToStorage(cm, bc, NULL, &IID_IClassFactory, &obj) == S_OK && obj && obj != (void *)1);   /* Windows 11, wave_1133:342 */
+        if (obj && obj != (void *)1) IUnknown_Release((IUnknown *)obj);
         IMoniker_Release(cm);
     }
 
