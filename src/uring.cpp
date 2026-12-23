@@ -14,7 +14,8 @@
  *    the thread that asks for it 0.1 ms (256 KB) to 2 ms (4 MB)
  *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests); =short with
  *    TITANIA_TEST_HOOKS=1 (tests only) also splits each transfer into 64 KiB ring requests and, after each
- *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact)
+ *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact); =refuse, as well
+ *    for tests: io_uring takes no request
  *  - one ring per process, set up on first use with raw syscalls (no liburing dependency, the
  *    32-bit runtime has none); io_uring_setup failing (ENOSYS, EPERM, io_uring_disabled) leaves
  *    the synchronous path
@@ -99,6 +100,7 @@ ring rings[RINGS];         /* the first is set up before any other; without it t
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
 bool rshort_hook;          /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: first read comes back half */
+bool refuse_hook;          /* TITANIA_IO_URING=refuse + TITANIA_TEST_HOOKS=1: every request goes to the ring, which takes none */
 bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
 pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;   /* pending map, next_op_id (never nested with a sq_lock) */
@@ -172,7 +174,8 @@ int setup_locked(ring &R)
         short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
         rshort_hook = rs && !strcmp(rs, "1") && hooks && !strcmp(hooks, "1");
         wfail_hook = e && !strcmp(e, "wfail") && hooks && !strcmp(hooks, "1");
-        always = e && (!strcmp(e, "always") || short_hook);
+        refuse_hook = e && !strcmp(e, "refuse") && hooks && !strcmp(hooks, "1");
+        always = e && (!strcmp(e, "always") || short_hook || refuse_hook);
         page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     }
     io_uring_params p = {};
@@ -191,7 +194,7 @@ int setup_locked(ring &R)
         if (sq != MAP_FAILED) munmap(sq, sq_sz);
     };
     if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { unmap_ring(); close(fd); return fail(); }
-    R.fd = fd;
+    R.fd = refuse_hook ? -1 : fd;
     R.sq_head = (unsigned *)(sq + p.sq_off.head); R.sq_tail = (unsigned *)(sq + p.sq_off.tail);
     R.sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask); R.sq_entries = p.sq_entries; R.sq_array = (unsigned *)(sq + p.sq_off.array);
     R.sqes = sqes;
@@ -665,7 +668,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             }
         }
     }
-    tt_nosuspend_leave();
+    if (sr != SUBMIT_ERR) tt_nosuspend_leave();   /* (else after the request has ended; bug: a thread terminated here left it pending) */
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
         uring_inflight_end(x);
@@ -679,6 +682,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         clear_busy(x);
         uring_inflight_end(x);
         tt_object_release(o); delete x;
+        tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -736,7 +740,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             }
         }
     }
-    tt_nosuspend_leave();
+    if (sr != SUBMIT_ERR) tt_nosuspend_leave();   /* (else after the request has ended; bug: a thread terminated here left it pending) */
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
@@ -751,6 +755,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
         uring_inflight_end(x);
         tt_object_release(o); delete x;
+        tt_nosuspend_leave();
         return false;
     }
     return true;
