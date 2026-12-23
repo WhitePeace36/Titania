@@ -87,7 +87,7 @@ template <class C> TT_SCAN_INLINE void str_copy(C *d, const C *s)
     for (int i = 0; i < 4; i++) { C c = rd_ch(s++); wr_ch(d++, c); if (!c) return; }
     size_t len = scan_len(s, SIZE_MAX);
     if (copy_eats_source(d, s, len)) wr_ch(d + copy_by_char(d, s, SIZE_MAX), (C)0);
-    else crt_move(d, s, (len + 1) * sizeof(C));
+    else { crt_move(d, s, len * sizeof(C)); wr_ch(d + len, (C)0); }   /* not the source's own end: another thread may have moved it since */
 }
 /* where strcat goes on. An empty d was often written just now, by one byte: a 16-byte load would have to wait for that */
 template <class C> TT_SCAN_INLINE C *end_of(C *d) { return rd_ch(d) ? d + scan_len(d, SIZE_MAX) : d; }
@@ -148,9 +148,9 @@ static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { return strt
 static CDECL char *tt__strdup(const char *s)
 {
     if (!s) return NULL;
-    size_t l = strlen(s) + 1;
-    char *d = (char *)tt_heap_alloc(l, false);
-    if (d) memcpy(d, s, l);
+    size_t l = strlen(s);
+    char *d = (char *)tt_heap_alloc(l + 1, false);
+    if (d) { memcpy(d, s, l); d[l] = 0; }   /* (as in str_copy) */
     return d;
 }
 /* _strlwr/_strupr: the letters of the locale (a multibyte character whose other case has as many bytes too: full-width
@@ -942,7 +942,7 @@ static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; rd16(s);
 static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
-static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = (WCHAR *)tt_heap_alloc(l, false); if (d) memcpy(d, s, l); return d; }
+static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) { memcpy(d, s, l * 2); wr16(d + l, 0); } return d; }
 static __thread WCHAR *wcstok_tls;
 static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {

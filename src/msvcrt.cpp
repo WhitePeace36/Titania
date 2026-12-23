@@ -1280,14 +1280,17 @@ static CDECL double ucrt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e
 static CDECL double tt_frexp(double x, int *e) { return ucrt_frexp(x == 0.0 ? 0.0 : isinf(x) ? -(double)NAN : x, e); }
 SLOW static CDECL double slow_modf(double x, double *i) { return modf(x, i); }
 SLOW static CDECL float slow_modf(float x, float *i) { return modff(x, i); }
+/* no float through double: with the denormal exception unmasked the conversion raises it */
+static inline __attribute__((always_inline)) double sign_of(double size, double x) { return __builtin_copysign(size, x); }
+static inline __attribute__((always_inline)) float sign_of(float size, float x) { return __builtin_copysignf(size, x); }
 template <bool keep_sign, class T> static inline __attribute__((always_inline)) T crt_modf(T x, T *i)
 {
     bits_of<T> size = to_bits(x) << 1;
-    if (size < bits_of<T>(to_bits(T(1)) << 1)) { *i = __builtin_copysign(T(0), x); return x; }
+    if (size < bits_of<T>(to_bits(T(1)) << 1)) { *i = sign_of(T(0), x); return x; }
     if (__builtin_expect(!crt_sse41 || size >= bits_of<T>(to_bits(T(__builtin_inf())) << 1), 0)) return slow_modf(x, i);
     T ip = sse_round<11>(x);
     *i = ip;
-    return keep_sign ? T(__builtin_copysign(x - ip, x)) : x - ip;
+    return keep_sign ? sign_of(x - ip, x) : x - ip;
 }
 static CDECL TT_NOSP double ucrt_modf(double x, double *i) { TT_LEAF(); return crt_modf<true>(x, i); }
 /* x64 msvcrt.dll subtracts the integral part: a negative integral x has a +0 fraction (Win11 26100: modf(-1) +0; x86

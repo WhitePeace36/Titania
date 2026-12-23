@@ -5,6 +5,7 @@
  *   compare  memcmp and memchr of every size to 300 with a difference at every place
  *   strings  strcpy, strncpy, strcat, strncat, strstr and the wide ones, against an unreadable page and overlapping
  *   faults   the exception of a bad pointer names an address of the bad page; what cannot be read in full changes nothing
+ *   changing the source gets longer while it is copied, by a fault handler and by a second thread: the copy ends all the same
  *   cost     the stack one call of a short block writes to: glibc's function behind it would save xmm6-15 there (not the time,
  *            which a loaded PC changes), and the registers and the direction flag it must keep
  */
@@ -253,6 +254,68 @@ static void test_faults(void)
     RemoveVectoredExceptionHandler(h);
 }
 
+/* ================================================================== changing */
+
+/* the source's end goes and one farther on takes its place: a copy with either end is good, one without any is not */
+static BYTE *volatile end_at; static volatile LONG stop; static int end_size;
+static void set_end(int c) { if (end_size == 1) *(volatile BYTE *)end_at = (BYTE)c; else *(volatile WCHAR *)end_at = (WCHAR)c; }
+static LONG CALLBACK on_write(EXCEPTION_POINTERS *e)
+{
+    DWORD old;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !end_at) return EXCEPTION_CONTINUE_SEARCH;
+    set_end('x');
+    return VirtualProtect(D + PAGE, 2 * PAGE, PAGE_READWRITE, &old) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD WINAPI changer(void *arg) { (void)arg; while (!stop) { set_end('x'); set_end(0); } return 0; }
+static int ends(const BYTE *d, int wide, int max) { for (int i = 0; i < max; i++) if (wide ? !((const WCHAR *)d)[i] : !d[i]) return 1; return 0; }
+static void test_changing(void)
+{
+    static const char *const name[] = { "strcpy", "strcat", "_strdup", "wcscpy", "wcscat", "_wcsdup" };
+    static const int size[] = { 5, 7, 12, 20, 36, 60, 100, 200, 300, 600, 3000 };
+    DWORD old; int bad[2][6] = { { 0 } }, faulted = 0;
+    void *h = AddVectoredExceptionHandler(1, on_write);
+    /* the first write behind the four characters copied one by one faults */
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 6; k++) for (int i = 0; k % 3 < 2 && i < 11; i++) {
+        int wide = k >= 3, len = size[i]; BYTE *s = S, *d = D + PAGE - (4 << wide);
+        end_size = 1 << wide;
+        memset(D, 0x7A, AREA); if (k % 3) memset(d, 0, 2);
+        for (int j = 0; j < len + 40; j++) if (wide) ((WCHAR *)s)[j] = 'a'; else s[j] = 'a';
+        memset(s + ((len + 40) << wide), 0, 2);
+        end_at = s + (len << wide); set_end(0);
+        VirtualProtect(D + PAGE, 2 * PAGE, PAGE_NOACCESS, &old);
+        ((str_t)SYM(l, name[k]))((char *)d, (char *)s);
+        faulted += wide ? *(WCHAR *)end_at != 0 : *end_at != 0;
+        CHECK(ends(d, wide, len + 41), "%s!%s of %d characters: longer while it is copied, the copy has no end", dll_name[l], name[k], len);
+        end_at = NULL;
+    }
+    RemoveVectoredExceptionHandler(h);
+    CHECK(faulted == 88, "%d of 88 copies faulted", faulted);
+    /* a second thread, for 0.2 s in all */
+    for (int wide = 0; wide < 2; wide++) {
+        enum { LEN = 40, LONGER = 60 };
+        for (int j = 0; j < LONGER; j++) if (wide) ((WCHAR *)S)[j] = 'a'; else S[j] = 'a';
+        memset(S + (LONGER << wide), 0, 2);
+        end_size = 1 << wide; end_at = S + (LEN << wide); stop = 0;
+        HANDLE t = CreateThread(NULL, 0, changer, NULL, 0, NULL);
+        CHECK(t != NULL, "no thread");
+        if (!t) return;
+        for (DWORD start = GetTickCount(); GetTickCount() - start < 100;) for (int n = 0; n < 64; n++) for (int l = 0; l < 2; l++) for (int k = 3 * wide; k < 3 * wide + 3; k++) {
+            if (k % 3 == 2) {
+                void *d = ((void *(__cdecl *)(const void *))SYM(l, name[k]))(S);
+                bad[l][k] += !d || !ends(d, wide, (int)(((size_t (__cdecl *)(void *))SYM(l, "_msize"))(d) >> wide));
+                ((void (__cdecl *)(void *))SYM(l, "free"))(d);
+                continue;
+            }
+            memset(D, 0x7A, (LONGER + 1) << wide); if (k % 3) memset(D, 0, 2);
+            ((str_t)SYM(l, name[k]))((char *)D, (char *)S);
+            bad[l][k] += !ends(D, wide, LONGER + 1);
+        }
+        stop = 1; WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    }
+    end_at = NULL;
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 6; k++) CHECK(!bad[l][k], "%s!%s: %d copies without an end while another thread changes the source", dll_name[l], name[k], bad[l][k]);
+}
+
 /* ================================================================== cost */
 
 /* calls f(a, b, c); kept: what the registers were before and after, below: the BELOW words under the stack pointer, 0 before */
@@ -327,6 +390,7 @@ int main(void)
     test_compare();
     test_strings();
     test_faults();
+    test_changing();
     test_cost();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_COPY_SPEED_1440 OK\n");
     return fails != 0;

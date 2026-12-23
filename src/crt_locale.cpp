@@ -942,7 +942,7 @@ template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
     }
     return (size_t)(p - s);
 }
-template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc)
+template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc, unsigned rounding = 0)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
     std::string t;
@@ -953,7 +953,7 @@ template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std:
     errno = 0;
     T r;
     {
-        X87ReadRounding mode(0);
+        X87ReadRounding mode(rounding);
         if constexpr (sizeof(T) == 4) r = strtof(t.c_str(), nullptr);
         else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
         else r = strtold(t.c_str(), nullptr);
@@ -1051,12 +1051,13 @@ static CDECL float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_
 static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
 static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
 static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
-/* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals */
+/* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals. These four follow the rounding mode in both DLLs:
+ * not recorded, as before (question CSPD-9) */
 static CDECL int tt__atodbl_l(double *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
-    *v = ms_strto<double>(s, nullptr, l);
+    *v = ms_strto<double>(s, nullptr, l, X87ReadRounding::ucrt());
     int err = errno; errno = saved;
     return ato_status(*v, 2.2250738585072014e-308, err);
 }
@@ -1065,7 +1066,7 @@ static CDECL int tt__atoflt_l(float *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) *v = 0; return EINVAL; }
     int saved = errno; errno = 0;
-    double d = ms_strto<double>(s, nullptr, l);
+    double d = ms_strto<double>(s, nullptr, l, X87ReadRounding::ucrt());
     int err = errno; errno = saved;
     *v = (float)d;
     return __builtin_isinf(*v) ? 3 : ((d != 0 || err == ERANGE) && *v > -1.17549435e-38f && *v < 1.17549435e-38f) ? 4 : 0;
@@ -1076,7 +1077,7 @@ static CDECL int tt__atoldbl_l(void *v, char *s, void *l)
 {
     if (!v || !s) { tt_crt_invalid_parameter(); errno = EINVAL; if (v) memset(v, 0, 10); return EINVAL; }
     int saved = errno; errno = 0;
-    long double x = ms_strto<long double>(s, nullptr, l);
+    long double x = ms_strto<long double>(s, nullptr, l, X87ReadRounding::ucrt());
     int err = errno; errno = saved;
     memcpy(v, &x, 10);
     return ato_status(x, 3.36210314311209350626e-4932L, err);
@@ -1095,7 +1096,7 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
     int saved = errno;
     errno = 0;
     char *ep = nullptr;
-    long double x = ms_strto<long double>(s, &ep, nullptr);
+    long double x = ms_strto<long double>(s, &ep, nullptr, X87ReadRounding::ucrt());
     int err = errno;
     errno = saved;
     if (endptr) *endptr = ep ? ep : (char *)s;
