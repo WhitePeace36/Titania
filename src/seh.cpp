@@ -2980,7 +2980,7 @@ static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const 
     sigjmp_buf jb, *outer = tt_unwind_guard;
     volatile bool found = false;
     *out = *ctx;
-    if (sigsetjmp(jb, 0) == 0) {   /* fault_handler uses SA_NODEFER: no signal mask save/restore needed */
+    if (sigsetjmp(jb, 0) == 0) {   /* without the mask (a system call for each exception): fault_handler gives it back when it jumps */
         tt_unwind_guard = &jb;
         found = tt_host_call_caller(out);
     }
@@ -4400,7 +4400,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     if (ac && (ac_reported || tt_unwind_guard || (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) == 0x23u || host_exec_code(pc))) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
-    if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1);
+    if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) {
+        /* the interrupted code's signals: this handler blocks SIG_SUSPEND, and with it blocked SuspendThread waits for
+         * ever for this thread and for every thread it starts (test_suspend_after_unwind_1440) */
+        syscall(SYS_rt_sigprocmask, SIG_SETMASK, &uc->uc_sigmask, NULL, _NSIG / 8);
+        tt_real_siglongjmp(*tt_unwind_guard, 1);
+    }
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
