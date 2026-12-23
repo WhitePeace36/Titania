@@ -880,7 +880,8 @@ struct LdapSession {
     bool lost_bind = false;    /* a bound connection was lost: the next one begins with the same bind */
     StoredBind stored_bind;    /* that bind, a simple one; none for this host: every request is refused until the program binds */
     bool had_connection = false;
-    bool repaired = false;     /* this connection has replaced a lost one by itself, for a call that is no bind: its loss ends the session */
+    bool repaired = false;     /* this connection has replaced a lost one that was bound, for a call that is no bind: its loss ends the
+                                * session (without a bind that is not recorded: question 327) */
     int sock = -1;
     uint64_t sock_gen = 0;
     SSL_CTX *ssl_ctx = nullptr;
@@ -1450,7 +1451,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         s->ssl = conn_ssl;
         if (conn_ssl) s->use_ssl = s->need_tls = true;
         s->connected = true;
-        s->repaired = std::exchange(s->had_connection, true) && !is_bind && !use_udp;
+        s->repaired = std::exchange(s->had_connection, true) && s->lost_bind && !is_bind && !use_udp;
         s->tls_ended = s->lost = false;
         set_ldap_err(&s->pub, LDAP_SUCCESS);
         return LDAP_SUCCESS;
@@ -2141,8 +2142,9 @@ static void session_catch_up_locked(LdapSession *s)
         if (session_fill_locked(s, &events) == LDAP_SUCCESS) session_dispatch_locked(s, 0);
 }
 
-/* A connection in place of one with a bind: the same bind goes out first (RECORDED: q1440.ldap.lost.bound.compare). A server that
- * refuses it now is not asked again. The caller has its turn; nobody else sends meanwhile. */
+/* A connection in place of one with a bind: the same bind goes out first (RECORDED: q1440.ldap.lost.bound.compare), and only once,
+ * also when the server refuses it, does not answer or answers with something else. (Bug: it went out with every further call.) The
+ * caller has its turn; nobody else sends meanwhile. */
 static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
 {
     const pid_t self = tt_current()->tid;
@@ -2152,16 +2154,23 @@ static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
     w.named = true;
     w.gen = s->sock_gen;
     ULONG rc;
+    bool sent;
     {
         const StoredBind bind = w.bind = s->stored_bind;   /* (a copy of its own: when the connection ends during the send, w.bind is wiped) */
         const std::vector<uint8_t> *wire = bind.bytes_for(s);
         /* (null: LDAP_OPT_HOST_NAME was set while the first connection was made) */
+        sent = wire;
         rc = !wire ? LDAP_SERVER_DOWN : session_send_all_locked(s, wire->data(), wire->size(), deadline);
     }
     if (rc == LDAP_SUCCESS) rc = session_wait_reply_locked(s, 0, w.gen, deadline, [&] { return w.done; });
     s->waiting.erase(0);
-    if (rc == LDAP_SUCCESS && !s->bound) { rc = LDAP_SERVER_DOWN; s->stored_bind.forget(); }
-    if (rc != LDAP_SUCCESS) { s->lost_bind = true; s->repaired = false; session_close_transport_locked(s); }   /* (closed here, not lost) */
+    if (rc == LDAP_SUCCESS && !s->bound) rc = LDAP_SERVER_DOWN;
+    if (rc != LDAP_SUCCESS) {   /* (closed here, not lost) */
+        if (sent) s->stored_bind.forget();
+        s->lost_bind = true;
+        s->repaired = false;
+        session_close_transport_locked(s);
+    }
     session_release_locked(s);
     return rc;
 }

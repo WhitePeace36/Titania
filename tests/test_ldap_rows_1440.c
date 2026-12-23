@@ -17,7 +17,7 @@ static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
 
 /* ==== the server. What it does with a search or StartTLS depends on g_mode ==== */
-enum { NORMAL, NOTHING, REST_LATER, DRIP, STOPS, REFUSE, GARBAGE, CLOSE, EXTRA, NOREAD, HANG_UP, ENTRIES, RELAY, HALF, CLOSED_INSTEAD, NOTICE, YES_ONLY, BAD_BIND, BIND_LATER, OLD_ANSWER };
+enum { NORMAL, NOTHING, REST_LATER, DRIP, STOPS, REFUSE, GARBAGE, CLOSE, EXTRA, NOREAD, HANG_UP, ENTRIES, RELAY, HALF, CLOSED_INSTEAD, NOTICE, YES_ONLY, BAD_BIND, BIND_LATER, OLD_ANSWER, SILENT_BIND, UNREADABLE_BIND };
 static volatile LONG g_mode, g_conns, g_live, g_cut;
 static SOCKET g_last, g_lost;   /* the newest connection; the one that lose() has closed */
 static int g_tls_port;
@@ -90,7 +90,7 @@ static void relay(SOCKET s, LONG c)
     char b[16384];
     int kind = -1;
     connect(t, (void *)&a, sizeof a);
-    while (!g_cut) {
+    while (!g_cut && s != g_lost) {   /* (lose(): a select() that begins behind it does not end. Bug: neither did this loop) */
         fd_set f;
         struct timeval tv = { 0, 20000 };
         FD_ZERO(&f); FD_SET(s, &f); FD_SET(t, &f);
@@ -128,7 +128,8 @@ static DWORD WINAPI serve(void *p)
         if (!full(s, m, len)) { free(m); break; }
         int op = m[3], mode = g_mode;
         switch (op) {
-        case 0x60: saw(" c%ld:bind", c); while (g_mode == BIND_LATER) Sleep(5); if (mode != HANG_UP) answer(s, m, 0x61, mode == BAD_BIND ? 49 : 0, 0); break;
+        case 0x60: saw(" c%ld:bind", c); while (g_mode == BIND_LATER) Sleep(5);
+            if (mode == UNREADABLE_BIND) send(s, "\x30\x02\x05\x00", 4, 0); else if (mode != HANG_UP && mode != SILENT_BIND) answer(s, m, 0x61, mode == BAD_BIND ? 49 : 0, 0); break;
         case 0x42: saw(" c%ld:unbind", c); break;
         case 0x63: saw(" c%ld:search", c);
             if (mode == ENTRIES) for (int i = 0; i < 2; i++) { unsigned char e[] = { 0x30, 11, 2, 1, m[2], 0x64, 6, 4, 2, 'o', '=', 0x30, 0 }; send(s, (char *)e, sizeof e, 0); }
@@ -614,6 +615,24 @@ static void reconnect_rows(void)
     check_log("a bind that is not repeated", " c1:bind c2:bind");
     CHECK(bind_secret() == LDAP_SUCCESS && compare() == LDAP_COMPARE_TRUE, "a new bind");
     end_session();
+    /* not recorded: the same when the server leaves it without an answer, or answers with something else. (Bug: every further call sent the
+     * password again) */
+    for (int silent = 0; silent < 2; silent++) {
+        struct l_timeval t = { 0, 150000 };
+        new_session(0);
+        CHECK(bind_secret() == LDAP_SUCCESS, "bind");
+        lose();
+        g_mode = silent ? SILENT_BIND : UNREADABLE_BIND;
+        ULONG rc[4];
+        for (int i = 0; i < 4; i++) rc[i] = search(&t);
+        g_mode = NORMAL;
+        CHECK(rc[0] == (silent ? LDAP_TIMEOUT : LDAP_DECODING_ERROR) && rc[1] == LDAP_SERVER_DOWN && rc[2] == LDAP_SERVER_DOWN && rc[3] == LDAP_SERVER_DOWN,
+              "no good answer to the repeated bind (silent %d): search %lu %lu %lu %lu", silent, rc[0], rc[1], rc[2], rc[3]);
+        CHECK(connections() == 2 && times_seen(PASSWORD) == 2, "no good answer to the repeated bind (silent %d): %ld connections, the password %d times", silent, g_conns, times_seen(PASSWORD));
+        check_log("no good answer to the repeated bind", " c1:bind c2:bind");
+        CHECK(bind_secret() == LDAP_SUCCESS && compare() == LDAP_COMPARE_TRUE, "a new bind behind it (silent %d)", silent);
+        end_session();
+    }
     /* RECORDED: q1440.ldap.ldap_stop_tls_s.on_a_plain_connection */
     bound_session("ldap_stop_tls_s without TLS");
     BOOLEAN stopped = ldap_stop_tls_s(g_ld);
@@ -928,11 +947,11 @@ static void password_rows(void)
     g_raw_n = 0;
     g_mode = OLD_ANSWER;
     c = compare();
-    ULONG then = compare();   /* (the second loss) */
+    ULONG then = compare();   /* (no bind was lost: not recorded, question 327) */
     b = fetch_bind(g_old);
-    CHECK(c == LDAP_SERVER_DOWN && then == LDAP_SERVER_DOWN && b == 999, "a yes on the next connection: compare %lu %lu, the bind %lu", c, then, b);
+    CHECK(c == LDAP_SERVER_DOWN && then == LDAP_COMPARE_TRUE && b == 999, "a yes on the next connection: compare %lu %lu, the bind %lu", c, then, b);
     CHECK(!password_seen(), "a yes on the next connection: it got the password");
-    check_log("a yes on the next connection", " c1:bind c2:compare");
+    check_log("a yes on the next connection", " c1:bind c2:compare c3:compare");
     end_session();
 
     /* the answer to the bind waits for ldap_result while the bind is repeated. (Bug: nothing was sent and every request failed) */
