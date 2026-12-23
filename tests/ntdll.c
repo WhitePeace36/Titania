@@ -431,6 +431,53 @@ static void test_sysinfo(void)
 /* ---- sections and virtual memory (src/ntdll_vm.cpp) ---- */
 typedef struct { DWORD64 Type; union { DWORD64 ULong64; void *Pointer; SIZE_T Size; HANDLE Handle; DWORD ULong; }; } EXTP;
 typedef struct { void *Lowest, *Highest; SIZE_T Alignment; } AREQ;
+/* The output handle of a failed create. x64: kept, but for a directory object 0 once the name is looked up. x86: WoW64 writes 0
+ * after every failure but a wrong Length. Windows 11 26100, sweep264 q1440.out.*: every line of this table is recorded. */
+static void test_failed_create_handles(void)
+{
+    NTF(NTSTATUS, NtCreateEvent, HANDLE *, ACCESS_MASK, OA *, int, BOOLEAN);
+    NTF(NTSTATUS, NtCreateMutant, HANDLE *, ACCESS_MASK, OA *, BOOLEAN);
+    NTF(NTSTATUS, NtCreateSemaphore, HANDLE *, ACCESS_MASK, OA *, LONG, LONG);
+    NTF(NTSTATUS, NtCreateTimer, HANDLE *, ACCESS_MASK, OA *, int);
+    NTF(NTSTATUS, NtCreateDirectoryObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtCreateSymbolicLinkObject, HANDLE *, ACCESS_MASK, OA *, USTR *);
+    NTF(NTSTATUS, NtCreateSection, HANDLE *, ACCESS_MASK, OA *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+    enum { EVENT, MUTANT, SEMAPHORE, TIMER, SYMLINK, SECTION, DIRECTORY, KINDS };
+    static const char *const kinds[KINDS] = { "event", "mutant", "semaphore", "timer", "symlink", "section", "directory" };
+    static const struct { const WCHAR *name; ULONG length, attributes; NTSTATUS st; } c[] = {
+        { L"\\BaseNamedObjects\\tt_nt_out_first", sizeof(OA), 0, ST_NAME_COLLISION },
+        { L"\\BaseNamedObjects\\tt_nt_out_other", sizeof(OA), 0, ST_TYPE_MISMATCH },
+        { L"\\BaseNamedObjects\\tt_nt_no_dir\\x", sizeof(OA), 0, ST_PATH_NOT_FOUND },
+        { L"tt_nt_out_x", sizeof(OA), 0, ST_PATH_SYNTAX_BAD },
+        { L"\\BaseNamedObjects\\tt_nt_out_x", 0, 0, ST_INVALID_PARAMETER },
+        { L"\\BaseNamedObjects\\tt_nt_out_x", sizeof(OA), 0x80000000u, ST_INVALID_PARAMETER },
+    };
+    for (int k = 0; k < KINDS; k++) {
+        HANDLE first = NULL, other = NULL;
+        for (int i = -2; i < (int)(sizeof c / sizeof *c); i++) {
+            USTR n, target; us(&target, L"\\BaseNamedObjects"); us(&n, c[i < 0 ? i + 2 : i].name);
+            OA oa = { i < 0 ? sizeof oa : c[i].length, NULL, &n, i < 0 ? 0 : c[i].attributes }; LARGE_INTEGER sz = { .QuadPart = 0x1000 };
+            HANDLE h = (HANDLE)0xdead; NTSTATUS st;
+            switch (i == -1 ? (k == EVENT ? MUTANT : EVENT) : k) {
+            case EVENT: st = pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE); break;
+            case MUTANT: st = pNtCreateMutant(&h, MUTANT_ALL_ACCESS, &oa, FALSE); break;
+            case SEMAPHORE: st = pNtCreateSemaphore(&h, SEMAPHORE_ALL_ACCESS, &oa, 1, 2); break;
+            case TIMER: st = pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 0); break;
+            case SYMLINK: st = pNtCreateSymbolicLinkObject(&h, 0xF0001, &oa, &target); break;
+            case SECTION: st = pNtCreateSection(&h, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL); break;
+            default: st = pNtCreateDirectoryObject(&h, 0xF000F, &oa); break;
+            }
+            if (i < 0) { CHECK(st == 0 && h != (HANDLE)0xdead); *(i == -2 ? &first : &other) = st ? NULL : h; continue; }
+            const int zero = (sizeof(void *) == 8) ? k == DIRECTORY && c[i].st != ST_INVALID_PARAMETER : c[i].length != 0;
+            const int ok = st == c[i].st && h == (zero ? NULL : (HANDLE)0xdead);
+            if (!ok) printf("%s, case %d: %#lx (Windows %#lx), handle %p (Windows %s)\n", kinds[k], i, (unsigned long)st, (unsigned long)c[i].st, h, zero ? "0" : "kept");
+            CHECK(ok);
+            if (st == 0) CloseHandle(h);
+        }
+        if (first) CloseHandle(first);
+        if (other) CloseHandle(other);
+    }
+}
 static void test_sections(void)
 {
     NTF(NTSTATUS, NtCreateSection, HANDLE *, ACCESS_MASK, OA *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
@@ -574,10 +621,12 @@ static void test_sections(void)
         USTR fn; OA foa = { sizeof foa, NULL, &fn, 0 }; HANDLE fs = NULL, fs2 = (HANDLE)0xdead; LARGE_INTEGER one = { .QuadPart = 0x1000 };
         us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
         CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
-        /* Win11 26100 (windows-26100-x86_64.tsv ntdll:om:597,607): NtCreateSection leaves *out untouched on failure */
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
+        /* Win11 26100: a failed NtCreateSection leaves *out untouched on x64 (windows-26100-x86_64.tsv ntdll:om:597,607), on x86
+         * WoW64 writes 0 (sweep264 out.NtCreateSection.*, out.NtCreateSection(file).*: name_exists, name_of_another_type) */
+        const HANDLE failed_out = (sizeof(void *) == 8) ? (HANDLE)0xdead : NULL;
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == failed_out);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == failed_out);
         foa.Attributes = 0x80;   /* OBJ_OPENIF */
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_OBJECT_NAME_EXISTS && fs2 && fs2 != (HANDLE)0xdead && fs2 != fs);
         const char *fv = fs2 && fs2 != (HANDLE)0xdead ? (const char *)MapViewOfFile(fs2, FILE_MAP_READ, 0, 0, 0) : NULL;
@@ -595,12 +644,12 @@ static void test_sections(void)
         fs2 = (HANDLE)0xdead;
         CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == NULL);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == failed_out);
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == failed_out);
         foa.Attributes = 0x80;   /* OBJ_OPENIF does not open another type */
         fs2 = (HANDLE)0xdead;
-        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == failed_out);
         CloseHandle(ev);
         /* and a section's name for an event: the event side already maps it (ntdll_obj.cpp) */
         us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
@@ -6627,6 +6676,11 @@ int main(int argc, char **argv)
     RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
     if (fails) { printf("NTDLL FAIL\n"); return 1; }
     if (argc > 2 && !strcmp(argv[1], "qattr")) return query_attributes_host(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "failedcreate")) {   /* this test alone */
+        test_failed_create_handles();
+        printf(fails ? "NTDLL FAILEDCREATE FAIL\n" : "NTDLL FAILEDCREATE OK\n");
+        return fails != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "path")) {   /* this test alone */
         test_rtl_path();
         printf(fails ? "NTDLL PATH FAIL\n" : "NTDLL PATH OK\n");
@@ -7101,6 +7155,7 @@ int main(int argc, char **argv)
     test_sysinfo();
     test_external_affinity();
     test_sections();
+    test_failed_create_handles();
     test_known_dlls();
     test_object_types_info();
     test_topic340_parity();

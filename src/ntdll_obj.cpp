@@ -1529,7 +1529,13 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
 
 static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    return tt_wow64_out(nt_NtCreateDirectoryObject(out, access, oa), out, oa);
+    NTSTATUS st = nt_NtCreateDirectoryObject(out, access, oa), bad;
+    /* This call writes 0 before it looks at the name, on x64 too (sweep264 out.NtCreateDirectoryObject.*; a wrong Length and
+     * bad Attributes keep *out) */
+    const HANDLE zero = NULL;
+    if ((st == ST_OBJECT_NAME_COLLISION || st == ST_OBJECT_TYPE_MISMATCH || st == ST_OBJECT_PATH_NOT_FOUND || st == ST_OBJECT_PATH_SYNTAX_BAD ||
+         st == ST_ACCESS_DENIED) && tt_probe_write_range(out, sizeof zero, &bad)) memcpy(out, &zero, sizeof zero);
+    return tt_wow64_out(st, out, oa);
 }
 static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
                                                     HANDLE shadow_dir, ULONG flags)
