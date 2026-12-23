@@ -65,7 +65,7 @@ The second line follows the frame back to the thread that held it up: `in that f
 99.4 ms for a condition variable at d3d11.dll+0x1519f7, woken by 85 "dxvk-cs", which waited 100.1 ms for a condition
 variable at d3d11.dll+0xaa77f, woken by 5 "Render thread", which waited 100.0 ms for time at game.exe+0x5a58; on the CPU
 in the last 82.0 ms: ...; all threads: 2.7 ms, usually 2.1 ms per frame; calls: 3 VirtualFree`. It starts with the
-presenting thread; each thread is shown with its longest wait of 5 ms or more in this frame (what for, and where the
+presenting thread; each thread is shown with the wait of 5 ms or more that took the most of this frame (what for, and where the
 program made the call) and who ended it. The last one decides: with a wait it waited for that (`time`: `Sleep`, or a
 wait that ran into its time limit); `without a long wait` and with about all of the CPU time it computed; without either
 it was in a call the trace does not see as a wait (reading a file, a pipe or a socket, `select`, the driver: see `fence
@@ -74,10 +74,11 @@ usual length, 5 ms at least), for the threads of the chain and the three busiest
 is not what the frame waited for. A name is the one the program gave (`SetThreadDescription`), or Linux's. The first thread after a
 wake that Titania or the kernel made (a timer, the end of I/O) can be a helper of Titania.
 
-A present of 5 ms or more adds a line with what it waited in, looked at once, after 5 ms: `5.1 ms into the present:
-drm_syncobj_array_wait (system call 16) from libdrm.so.2+0x9d3f, libvulkan_radeon.so+0x1c2d3e, titania+0x64ae06`: the kernel's
-function, then who called, innermost first. The callers are the return addresses found on the stack: the first is the one that
-waits, among the later ones can be old ones. A `libVkLayer_...` or overlay library before the driver means a layer.
+If the present itself took 5 ms or more, the lines of a hitch have one more: what it waited in, looked at
+after 5 ms: `5.1 ms into the present: drm_syncobj_array_wait (system call 16) from libdrm.so.2+0x9d3f,
+libvulkan_radeon.so+0x1c2d3e, titania`: the kernel's function, then the libraries that called, innermost first, each once, up
+to Titania (`...`: there were more). They are the return addresses found on the stack: the first is the one that waits, among the
+later ones can be old ones. A `libVkLayer_...` or overlay library before the driver means a layer.
 
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:

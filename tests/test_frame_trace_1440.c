@@ -13,6 +13,8 @@
  *   log       as sleep, with a reader of the log that is behind: the next frame is long too
  *   feed      the presenting thread waits for a semaphore that a thread named "FeederThread" releases; in one frame that thread computes
  *             for 100 ms, in a later one it sleeps for 100 ms. "Cruncher" computes all the time and is not the reason
+ *   idle      "IdleThread", which has waited since the start, is woken in one frame, sleeps for 60 ms and releases the presenting thread;
+ *             in a later frame that one sleeps for 20 ms before it wakes "IdleThread", which computes for 100 ms
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
  *   two       as log, with two swapchains in one vkQueuePresentKHR
  *   gl        Sleep(100) between two SwapBuffers
@@ -211,6 +213,18 @@ static DWORD WINAPI feeder(void *unused)
     }
     return 0;
 }
+static HANDLE wake_idler;
+static DWORD WINAPI idler(void *unused)
+{
+    (void)unused;
+    named(L"IdleThread");
+    for (int i = 0; i < 2; i++) {
+        WaitForSingleObject(wake_idler, INFINITE);
+        if (i) compute(100); else Sleep(60);
+        ReleaseSemaphore(fed, 1, NULL);
+    }
+    return 0;
+}
 static DWORD WINAPI cruncher(void *unused)
 {
     (void)unused;
@@ -252,10 +266,12 @@ static void long_frame(const char *mode)
 
 struct target { HWND hwnd; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[16]; VkCommandBuffer cb[16]; int ready[16]; };
 static VkEvent rendered;
+static HANDLE presenting;
 static PFN_vkSetEvent vkSetEvent;
 static DWORD WINAPI render(void *unused)
 {
     (void)unused;
+    WaitForSingleObject(presenting, 20000);
     Sleep(100);
     vkSetEvent(dev, rendered);
     return 0;
@@ -346,9 +362,19 @@ static int vulkan(const char *mode)
         feeding[1] = CreateThread(NULL, 0, cruncher, NULL, 0, NULL);
         if (!fed || !feeding[0] || !feeding[1]) DIE("threads");
     }
+    const bool idle = !strcmp(mode, "idle");
+    if (idle) {
+        fed = CreateSemaphoreW(NULL, 0, 1, NULL);
+        wake_idler = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CloseHandle(CreateThread(NULL, 0, idler, NULL, 0, NULL));
+    }
     for (int f = 0; f < FRAMES; f++) {
-        if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
-        else if (fed) {
+        if (idle && (f == WARM || f == WARM + 3)) {
+            if (f != WARM) Sleep(20);
+            if (!SetEvent(wake_idler) || WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the idler");
+        }
+        else if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
+        else if (fed && !idle) {
             if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder");
             if (f == WARM + 3) Sleep(25);   /* (both threads wait again before the frame ends: that must not hide the long wait) */
         }
@@ -399,14 +425,16 @@ static int vulkan(const char *mode)
             vkCmdWaitEvents(cb, 1, &rendered, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
             VK(vkEndCommandBuffer(cb));
             VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-            if (!(rendering = CreateThread(NULL, 0, render, NULL, 0, NULL))) DIE("thread");
+            presenting = CreateEventW(NULL, FALSE, FALSE, NULL);
+            if (!presenting || !(rendering = CreateThread(NULL, 0, render, NULL, 0, NULL))) DIE("thread");
         }
         double from = now_ms();
+        if (rendering) SetEvent(presenting);   /* (directly before: the 100 ms begin in the present) */
         VK(vkQueuePresentKHR(queue, &pi));
         presented(from);
         if (rendering) { WaitForSingleObject(rendering, 20000); CloseHandle(rendering); }
     }
-    if (fed) { stop_crunching = true; WaitForMultipleObjects(2, feeding, TRUE, 20000); }
+    if (feeding[0]) { stop_crunching = true; WaitForMultipleObjects(2, feeding, TRUE, 20000); }
     VK(vkDeviceWaitIdle(dev));
     for (uint32_t k = 0; k < targets; k++) vkDestroySwapchainKHR(dev, target[k].sc, NULL);
     vkDestroyDevice(dev, NULL);

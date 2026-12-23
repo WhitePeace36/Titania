@@ -36,8 +36,17 @@ case $mode in
     vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     glwait) printf '%s\n' "$hitches" | grep -q "present [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the compositor"; exit 1; } ;;
-    driver) printf '%s\n' "$hitches" | grep -q "present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present"; exit 1; }
-        printf '%s\n' "$out" | grep -q "\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from .*libvulkan_lvp\.so+0x[0-9a-f]*, .*titania+0x[0-9a-f]*$" || { echo "FAIL: no line for what the present waited in"; exit 1; } ;;
+    driver) long="present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; "
+        printf '%s\n' "$hitches" | grep -q "$long" || { echo "FAIL: no line for the present"; exit 1; }
+        list=$(printf '%s\n' "$out" | grep -A2 "\] frame hitch: .*$long" | sed -n "s/.*\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from //p")
+        case $list in libvulkan_lvp.so+0x*) ;; *) echo "FAIL: the driver is not the first: $list"; exit 1 ;; esac
+        twice=$(printf '%s\n' "$list" | tr ',' '\n' | sed 's/^ *//; s/+0x.*//' | sort | uniq -d)
+        [ -z "$twice" ] || { echo "FAIL: named twice, the list is full of old addresses:" $twice; exit 1; }
+        case $list in *", titania") ;; *) echo "FAIL: the list ends before the present: $list"; exit 1 ;; esac ;;
+    idle) twice=$(printf '%s\n' "$out" | sed -n 's/.*; on the CPU in the last [0-9.]* ms: \(.*\); all threads: .*/\1/p' | while IFS= read -r l; do printf '%s\n' "$l" | tr ',' '\n' | sed -n 's/^ *\([0-9]* "[^"]*"\).*/\1/p' | sort | uniq -d; done)
+        [ -z "$twice" ] || { echo "FAIL: a thread is listed twice:" $twice; exit 1; }
+        printf '%s\n' "$out" | grep -q 'woken by [0-9]* "IdleThread", which waited [0-9.]* ms for an event at [^,]*, woken by \([0-9]*\) ' || { echo "FAIL: no way back to the presenting thread"; exit 1; }
+        printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited $ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"IdleThread\", which waited \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for time at " || { echo "FAIL: the wait before the frame hides the one in it"; exit 1; } ;;
     sleep|gl) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; this thread: $ms on the CPU, [0-9]* page faults" || { echo "FAIL: no line for the sleep"; exit 1; }
         printf '%s\n' "$hitches" | grep 'pipelines' && { echo "FAIL: pipelines"; exit 1; } ;;
     pipeline) printf '%s\n' "$hitches" | grep -q "pipelines \([89]\|[1-9][0-9]\)[0-9]\.[0-9] ms ([0-9]* x, longest $ms), " || { echo "FAIL: no line for the pipelines"; exit 1; } ;;
