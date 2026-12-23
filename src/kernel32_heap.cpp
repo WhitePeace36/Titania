@@ -22,7 +22,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 extern bool tt_proton_heap_zero, tt_proton_force_laa;
 static TT_AI size_t heap_magic(const void *user) { return (size_t)0x48434C4E5449544Eull ^ (size_t)(uintptr_t)user; }
-static inline void *heap_alloc(size_t n, bool zero);
+static inline void *heap_alloc(size_t n, bool zero, size_t room = 0);
 static inline void heap_zero(void *p, size_t n)
 {
     if (!n) return;
@@ -716,8 +716,9 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
     }
     return NULL;
 }
-/* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held) */
-static xchunk *xh_grow(xheap *h, size_t need)
+/* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held). room: address space behind a big block
+ * that it can grow into (xh_commit_more), if there is that much */
+static xchunk *xh_grow(xheap *h, size_t need, size_t room = 0)
 {
     if (need > (size_t)-1 / 2 || h->fixed || (h->external_base && !(h->flags & HEAP_GROWABLE_))) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
@@ -727,11 +728,11 @@ static xchunk *xh_grow(xheap *h, size_t need)
     size_t seg_hdr = vblk ? XVBLK_OFF : XSEG;
     size_t want = need + seg_hdr + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
     size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
-    size_t sz = (vblk || min_sz >= g) ? min_sz : g;
+    size_t sz = vblk ? min_sz + (room & ~(size_t)0xFFFF) : min_sz >= g ? min_sz : g;
     DWORD err = 0;
     xseg *s = (xseg *)malloc(sizeof *s);
     if (!s) return NULL;
-    const DWORD type = h->is_process ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE;
+    const DWORD type = h->is_process && !(vblk && room) ? MEM_RESERVE | MEM_COMMIT : MEM_RESERVE;
     uint8_t *base = (uint8_t *)xh_map(sz, type, xh_prot(h->flags));
     if (!base && sz > min_sz) base = (uint8_t *)xh_map(sz = min_sz, type, xh_prot(h->flags));
     size_t commit_sz = sz;
@@ -840,7 +841,7 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
 }
 static void xh_consolidate(xheap *h);
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
-__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out = NULL)
+__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out, size_t room)
 {
     unsigned b = xh_bin(need);
     xh_held taken = xh_enter(h);
@@ -858,7 +859,7 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
 search:
     unsigned from_bin = b;
     if (want_vblk) {
-        c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL);
+        c = xh_grow(h, need, room); from_bin = XNBINS; fresh = (c != NULL);
     } else {
         if (need >= XFAST_MAX) {
             xchunk *prev = NULL;
@@ -896,7 +897,7 @@ search:
     if (fresh_out) *fresh_out = fresh;
     return c;
 }
-static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
+static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
 {
     if (__builtin_expect(n > (size_t)-1 / 4 || (h->fixed && n > XFIXED_MAX), 0)) return NULL;
     size_t need = xh_need(n);
@@ -910,7 +911,7 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
         p = (uint8_t *)c + XHDR;
         xh_revive(c, n);
     } else {
-        if (!(c = xh_take(h, need, n, &fresh))) return NULL;
+        if (!(c = xh_take(h, need, n, &fresh, room))) return NULL;
         p = (uint8_t *)c + XHDR;
     }
     if (zero) {
@@ -1099,8 +1100,25 @@ static inline bool xh_span_writable(void *p, size_t n)
 {
     return tt_touch_write_byte(p) && tt_touch_write_byte((uint8_t *)p + n - 1);
 }
-/* resize without moving: shrink, or grow into a free chunk after it */
-static bool xh_resize_in_place(void *p, size_t n)
+/* the address space for a block that has to move to become larger: half its size again, so that one that grows in small steps
+ * moves a few times and not at every page. A 32-bit program does not have much */
+static inline size_t xh_room(size_t old, size_t n) { return n <= old || xh_need(n) <= XFIXED_MAX ? 0 : TT_64 ? n / 2 : std::min(n / 2, (size_t)16 << 20); }
+/* a big block gets pages of its segment that were only reserved, 64 KiB at least (lock held) */
+static bool xh_commit_more(xheap *h, xseg *s, xchunk *c, size_t need)
+{
+    size_t size = (XVBLK_OFF + need + XFENCE + 0xFFFF) & ~(size_t)0xFFFF;
+    DWORD err = 0;
+    if (size > s->reserved || !xh_span_writable(xh_fence(s, h), XFENCE)
+        || !tt_virtual_alloc(s->base + s->size, size - s->size, MEM_COMMIT, xh_prot(h->flags), &err)) return false;
+    memset((void *)xh_fence(s, h), 0, XFENCE);   /* it is inside the block now, whose new pages are zero */
+    s->size = size;
+    xh_vblk(c)->csize = size - XVBLK_OFF - XFENCE;
+    xh_set_fence(xh_fence(s, h), XH_PINUSE);
+    return true;
+}
+/* resize without moving: shrink, or grow into a free chunk after it. commit: or into what a big block has reserved, which
+ * HEAP_REALLOC_IN_PLACE_ONLY does not do: Windows fails it at the end of the block's pages */
+static bool xh_resize_in_place(void *p, size_t n, bool commit)
 {
     if (n > (size_t)-1 / 4) return false;
     xchunk *c = xh_chunk(p);
@@ -1113,6 +1131,7 @@ static bool xh_resize_in_place(void *p, size_t n)
     bool is_vblk = seg && xh_seg_is_vblk(seg, h);
     if (!is_vblk && need > XFIXED_MAX) { xh_leave(h, taken); return false; }
     size_t csz = xh_csize(c);
+    if (commit && is_vblk && need > csz && xh_commit_more(h, seg, c, need)) csz = xh_csize(c);
     if (need > csz) {
         xchunk *nx = xh_next(c);
         if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
@@ -1148,7 +1167,7 @@ static bool xh_resize_in_place(void *p, size_t n)
     if (is_vblk) {
         size_t seg_hdr = xh_seg_hdr(seg, h);
         size_t new_commit = (seg_hdr + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
-        if (new_commit < seg->size) {
+        if (n < xh_user_size(p) && new_commit < seg->size) {   /* (bug: also when it grew: the next step had no room and copied it) */
             uint8_t *base = xh_seg_base(seg, h);
             if (!xh_span_writable(base + new_commit - XFENCE, sizeof(xchunk))) { xh_leave(h, taken); return false; }
             const size_t old_commit = seg->size;
@@ -2417,16 +2436,16 @@ extern "C" void tt_heap_apply_debug_flags(void)
     pthread_mutex_unlock(&heaps_lock);
 }
 
-static inline void *heap_alloc_raw(size_t n, bool zero)
+static inline void *heap_alloc_raw(size_t n, bool zero, size_t room = 0)
 {
     xheap *h = process_heap();
     if (__builtin_expect(!h, 0)) return NULL;
     if (__builtin_expect(n <= LFH_MAX_SIZE, 1)) return lfh_alloc_process(h, n, zero);
-    return xh_alloc_raw(h, n, zero);
+    return xh_alloc_raw(h, n, zero, room);
 }
-static inline void *heap_alloc(size_t n, bool zero)
+static inline void *heap_alloc(size_t n, bool zero, size_t room)
 {
-    return heap_alloc_raw(n, zero || tt_proton_heap_zero);
+    return heap_alloc_raw(n, zero || tt_proton_heap_zero, room);
 }
 
 /* HeapCreate: NULL with the error set */
@@ -2718,13 +2737,13 @@ WINAPI TT_NOSP size_t tt_heap_size_ms(const void *p)
 }
 /* resize one of our blocks without moving it: shrinking always works, growing while the slab slot
  * or xheap chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
-bool tt_heap_resize_in_place(void *p, size_t n)
+static bool heap_resize_in_place(void *p, size_t n, bool commit)
 {
     if (!p) return false;
     heap_kind k = heap_classify(p);
     if (k == HEAP_PRIVATE) {
         heap_user_info_detach_inline(p);
-        return xh_resize_in_place(p, n);
+        return xh_resize_in_place(p, n, commit);
     }
     if (k == HEAP_OURS) {
         lfh_slab *s = lfh_slab_of(p);
@@ -2735,6 +2754,7 @@ bool tt_heap_resize_in_place(void *p, size_t n)
     }
     return false;
 }
+bool tt_heap_resize_in_place(void *p, size_t n) { return heap_resize_in_place(p, n, false); }
 /* NULL with *err set for a pointer that is no block (the block stays as it was) */
 static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
 {
@@ -2760,7 +2780,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (!h) { *err = ERROR_INVALID_PARAMETER; return NULL; }
         size_t old = xh_user_size(p);
         heap_user_info_detach_inline(p);
-        if (xh_resize_in_place(p, n)) { if (z && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
+        if (xh_resize_in_place(p, n, true)) { if (z && n > old) heap_zero((uint8_t *)p + old, n - old); return p; }
         if (__atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE) && n <= LFH_MAX_SIZE) {   /* large block shrinking into LFH */
             void *q = lfh_alloc_raw(h, n, false);
             if (q) {
@@ -2772,7 +2792,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
             }
             return q;
         }
-        void *q = xh_alloc_raw(h, n, false);
+        void *q = xh_alloc_raw(h, n, false, xh_room(old, n));
         if (q) {
             size_t cp = old < n ? old : n;
             if (cp) memcpy(q, p, cp);
@@ -2792,7 +2812,7 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         if (z && n > old) heap_zero((uint8_t *)p + old, n - old);
         return p;
     }
-    void *q = n <= LFH_MAX_SIZE ? lfh_alloc_raw(h, n, false) : xh_alloc_raw(h, n, false);
+    void *q = n <= LFH_MAX_SIZE ? lfh_alloc_raw(h, n, false) : xh_alloc_raw(h, n, false, xh_room(old, n));
     if (!q) return NULL;
     size_t cp = old < n ? old : n;
     if (cp) memcpy(q, p, cp);
@@ -4059,11 +4079,11 @@ static void mem_entry_release(mem_entry *m)
 
 /* Windows GlobalAlloc/LocalAlloc(LMEM_MOVEABLE) allocates backing storage with HEAP_ADD_USER_INFO
  * (+2*sizeof(void*) bytes), putting small moveable blocks in a distinct LFH size class from fixed blocks. */
-static void *heap_alloc_moveable_backing(size_t n, bool zero)
+static void *heap_alloc_moveable_backing(size_t n, bool zero, size_t room = 0)
 {
     const size_t pad = 2 * sizeof(void *);
     if (n > (size_t)-1 / 4 - pad) return NULL;
-    void *p = heap_alloc(n + pad, zero);
+    void *p = heap_alloc(n + pad, zero, room);
     if (!p) return NULL;
     if (((const size_t *)p)[-1] == heap_magic(p)) ((size_t *)p)[-2] = n;
     else xh_set_user_size(p, n);
@@ -4348,7 +4368,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         if (hdr_ok && need <= csz) {
                             if (c->size & XH_VBLK) {
                                 size_t new_commit = (XVBLK_OFF + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
-                                if (new_commit < XVBLK_OFF + csz + XFENCE)
+                                if (n < old_sz && new_commit < XVBLK_OFF + csz + XFENCE)
                                     hdr_ok = mem_probe_fault((uint8_t *)c - XVBLK_OFF + new_commit - XFENCE, sizeof(xchunk), true, &fault_st, &fault_addr);
                             } else if (csz <= XFIXED_MAX && csz - need >= XMIN) {
                                 hdr_ok = mem_probe_fault((const uint8_t *)c + need, XMIN, true, &fault_st, &fault_addr) &&
@@ -4357,7 +4377,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         }
                         if (!hdr_ok) {
                             fault_write = true;
-                        } else if (tt_heap_resize_in_place(old, n)) {
+                        } else if (heap_resize_in_place(old, n, !in_place)) {
                             if (z && n > old_sz && !mem_probe_fault((const uint8_t *)old + old_sz, n - old_sz, true, &fault_st, &fault_addr)) {
                                 fault_write = true;
                                 tt_heap_resize_in_place(old, old_sz);
@@ -4383,7 +4403,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 if (cp && !mem_probe_fault(old, cp, false, &fault_st, &fault_addr))
                     fault_write = false;
                 if (!fault_st) {
-                    np = heap_alloc_moveable_backing(n, !old && zero);
+                    np = heap_alloc_moveable_backing(n, !old && zero, xh_room(old ? old_sz : n, n));
                     if (!np) {
                         err = ERROR_NOT_ENOUGH_MEMORY;
                     } else if (old) {
