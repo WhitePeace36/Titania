@@ -188,6 +188,11 @@ recurring across new code:
        Disassembles the i386 `vulkan.o` (`<obj>32/`) and flags `rep movs`/`rep stos` in the
        32-bit Vulkan converter (`vk32_*`): 30 cycles for a member of 4 bytes, and an
        instruction count sees one instruction.
+ 43. test-hook-number-twice:
+       Flags a number of a test hook (`tt_Titania*`, `if (op == 52) return ...;`) that is
+       asked for again after the branch that has already returned for it: two branches of
+       work took the same free number, and the second meaning is never reached.
+       (Twice in a `switch` does not compile.)
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -1615,6 +1620,65 @@ def check_unwind_entry_outlives_undo(files: Sequence[Tuple[str, str]], cache: "C
 # ---------------------------------------------------------------------------
 
 _ANON_NS_RE = re.compile(r"\bnamespace\s*\{")
+_HOOK_IF_RE = re.compile(r"\bif\s*\(")
+
+
+def check_test_hook_number_twice(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    """A merge keeps both sides' `if (op == N) return ...;`: it compiles, and the later one is dead."""
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if "tt_Titania" not in cache.raw(rel):
+            continue
+        code = cache.stripped_no_strings(rel)
+        for fm in re.finditer(r"\btt_Titania\w+(?=\s*\()", code):
+            sig = _extract_balanced_parens(code, code.index("(", fm.end()))
+            bm = re.compile(r"\s*\{").match(code, sig)
+            if not bm:   # a declaration, a call or an export row
+                continue
+            end = _extract_balanced_braces(code, bm.end() - 1)
+            for param in re.findall(r"\b(?:int|UINT|DWORD|ULONG|LONG|unsigned)\s+(\w+)\s*(?=[,)])", code[fm.end():sig]):
+                number = re.compile(r"\b" + param + r"\s*==\s*(0[xX][0-9a-fA-F]+|\d+)")
+                taken: Dict[int, int] = {}   # number -> line of the branch that returns for it
+                pos = bm.end()
+                while True:
+                    im = _HOOK_IF_RE.search(code, pos, end)
+                    upto = im.start() if im else end
+                    for nm in number.finditer(code, pos, upto):   # (in no condition of its own: `d = op == 1 ? a : b`)
+                        _hook_number_again(findings, rel, code, fm.group(0), nm, taken)
+                    if not im:
+                        break
+                    stop = _extract_balanced_parens(code, im.end() - 1)
+                    asked = list(number.finditer(code, im.end(), stop))
+                    for nm in asked:
+                        _hook_number_again(findings, rel, code, fm.group(0), nm, taken)
+                    body = re.compile(r"\s*(\{)?").match(code, stop)
+                    if body.group(1):
+                        after = _extract_balanced_braces(code, body.end() - 1)
+                        returns = re.search(r"\breturn\b[^;]*;\s*\}$", code[body.end() - 1:after])
+                    else:
+                        after = code.index(";", stop) + 1
+                        returns = re.match(r"return\b", code[body.end():])
+                    if asked and returns and "&&" not in code[im.end():stop]:
+                        for nm in asked:
+                            taken.setdefault(int(nm.group(1), 0), _line_no(code, nm.start()))
+                        pos = after
+                    else:
+                        pos = stop
+    return findings
+
+
+def _hook_number_again(findings: List[Finding], rel: str, code: str, func: str, nm: re.Match, taken: Dict[int, int]) -> None:
+    n = int(nm.group(1), 0)
+    if n in taken:
+        findings.append(Finding(
+            check="test-hook-number-twice",
+            path=rel,
+            line=_line_no(code, nm.start()),
+            key=f"{func}:{n:#x}" if n > 0xFFFF else f"{func}:{n}",
+            message=f"`{func}` has returned for number {nm.group(1)} at line {taken[n]}: this one is never reached, take a free number",
+        ))
+
+
 _ANON_CLASS_RE = re.compile(
     r"\b(?:struct|class)\s+(?:(?:(?:alignas|__attribute__)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\[\[[^\]]*\]\])\s*)*"
     r"([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*([^{;]*))?\{")
@@ -4636,6 +4700,7 @@ def run_audit(
     all_findings.extend(check_no_win_linux_sched(files, cache))
     all_findings.extend(check_curl_thread_share(files, cache))
     all_findings.extend(check_unwind_entry_outlives_undo(files, cache))
+    all_findings.extend(check_test_hook_number_twice(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
     all_findings.extend(check_refguid_null_ub(files, cache))
     all_findings.extend(check_fake_ok_null_out(files, cache))
@@ -5152,6 +5217,26 @@ def run_self_test() -> int:
                'struct alignas(16) Aligned { tt_unwind_entry e; ~Aligned() { leave(1); } };\n'
                'class __attribute__((aligned(16))) Attr final { tt_unwind_entry e; ~Attr() { leave(1); } };\n'
                'struct [[gnu::packed]] Bracket { tt_unwind_entry e; ~Bracket() { leave(1); } };\n')
+        # Check 43 violations (tt_TitaniaGoodTest has every number once)
+        _write(bad_root, "src/bad_hook_number.cpp",
+               'static WINAPI LONGLONG tt_TitaniaBadTest(int op, DWORD arg)\n{\n'
+               '    if (op == 4 || op == 5) { DWORD n = op == 4 ? arg : 0; return n; }\n'
+               '    if (op == 17 && arg <= 1) return 0;\n'
+               '    if (op == 17) return 1;\n'
+               '    if (op == 52) return one(arg);\n'
+               '    if (op == 6) { two(arg); }\n'
+               '    if (op == 0x34) return two(arg);\n'
+               '    if (arg) { if (op == 5) return 2; }\n'
+               '    return op == 6 ? 3 : -1;\n}\n'
+               'static WINAPI DWORD tt_TitaniaBadGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)\n{\n'
+               '    if (only == 0x7E570008) return away(arg);\n'
+               '    if (only >= 0x7E570002) { t.held = only == 0x7E570008; return 0; }\n'
+               '    return 0;\n}\n'
+               'WINAPI int tt_TitaniaGoodTest(int op);\n'
+               'static WINAPI int tt_TitaniaGoodTest(int op)\n{\n'
+               '    if (op == 1) { if (!ready) return -1; return 1; }\n'
+               '    if (op == 2) return tt_TitaniaGoodTest(1);\n'
+               '    return -1;\n}\n')
         # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
         _write(bad_root, "src/process_thread.cpp",
                'static void bad_prio(int tid) {\n'
@@ -5571,6 +5656,12 @@ def run_self_test() -> int:
             [(f.key, f.line) for f in c41] == [
                 ("Body", 1), ("Outside", 3), ("Call", 4), ("Two", 9), ("Array", 10), ("Aligned", 11), ("Attr", 12), ("Bracket", 13)],
             f"check 41 catches a destructor that gives back while its unwind entry is listed (got {[(f.key, f.line) for f in c41]})",
+        )
+        c43 = by_check.get("test-hook-number-twice", [])
+        expect(
+            [(f.key, f.line) for f in c43] == [
+                ("tt_TitaniaBadTest:52", 8), ("tt_TitaniaBadTest:5", 9), ("tt_TitaniaBadGuardTest:0x7e570008", 15)],
+            f"check 43 catches a test hook number that stands for two things (got {[(f.key, f.line) for f in c43]})",
         )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(
