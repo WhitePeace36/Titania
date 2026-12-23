@@ -1338,11 +1338,11 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 
 /* SHChangeNotifyRegister / SHChangeNotifyDeregister / SHChangeNotify */
 extern void *tt_pidl_from_path(const WCHAR *path);   /* shell32_pidl.cpp */
-struct SHChangeNotifyEntry_ {
+struct [[gnu::packed]] SHChangeNotifyEntry_ {   /* ShlObj_core.h packs to 1 byte: the second entry starts at 12 on x64 */
     const void *pidl;
     BOOL fRecursive;
 };
-static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 16 : 8), "SHChangeNotifyEntry layout");
+static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 12 : 8), "SHChangeNotifyEntry layout");
 struct shcn_watch {
     std::vector<uint8_t> pidl;
     std::u16string path;   /* the file system path pidl names ("" = none); the desktop's for the empty list */
