@@ -3,6 +3,7 @@
 #include "util/sa_copy.h"
 #include "nls.h"
 #include "util/fd_io.h"
+#include "util/wow64_out.h"
 #include <errno.h>
 #include <sys/mman.h>
 #include <new>
@@ -1588,6 +1589,7 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_S)pst;
+    tt_wow64_zero_handle(out, oa);
     obj_attrs_ local_oa = {};
     bool has_oa = false;
     int level = 0;

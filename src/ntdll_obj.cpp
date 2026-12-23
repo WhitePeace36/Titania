@@ -21,6 +21,7 @@
 #include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/wow64_out.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -1417,6 +1418,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     OA oa_copy = {};
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
@@ -1440,6 +1442,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
                 return ST_OBJECT_NAME_EXISTS;
             }
         }
+        if (st == ST_OBJECT_PATH_NOT_FOUND) memset(out, 0, sizeof *out);   /* 64-bit too, for directories (wave_1217 on Windows) */
         return st;
     }
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
@@ -1551,6 +1554,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     if (!oa) return ST_ACCESS_VIOLATION;
     if (!target_us || !obj_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
         return target_us ? pst : ST_ACCESS_VIOLATION;
@@ -2018,6 +2022,7 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2093,6 +2098,7 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
@@ -2193,6 +2199,7 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2268,6 +2275,7 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_wow64_zero_handle(out, oa);
     if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
