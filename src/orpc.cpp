@@ -2049,11 +2049,17 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         explorer = true;
     }
     /* one launch at a time per class (two clients must not start two servers) */
+    /* Windows waits two minutes for CoRegisterClassObject: here from now on, for another client's launch and for ours.
+     * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_COM_LAUNCH_MS=ms) */
+    static const unsigned COM_LAUNCH_MS = 120000;
+    static const unsigned limit_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_COM_LAUNCH_MS"); return h && h[0] == '1' && n ? (unsigned)atoi(n) : COM_LAUNCH_MS; }();
+    const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
     std::string lp = cp + ".lock";
     tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (lfk.fd() >= 0) lfk.lock(LOCK_EX);
+    const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
     if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     size_t n = tt_wcslen(cmd);
+    if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
     cmd[n] = 0;
@@ -2083,7 +2089,7 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         }
         std::string mine = cp + "." + std::to_string(pi.pid);
         bool exited = false;
-        for (int ms = 0; ms < 120000;) {   /* Windows waits two minutes for CoRegisterClassObject */
+        for (int ms = 0; tt_monotonic_100ns() < end;) {
             if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
             if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); exited = true; break; }
             ms += ms < 100 ? 1 : 10;
