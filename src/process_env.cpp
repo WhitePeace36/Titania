@@ -38,6 +38,14 @@ DWORD tt_errno_to_win(int e)
     case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
     case ECANCELED: return 995;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo (tt::SyncIo) */
     case ELOOP: return 1921;  /* ERROR_CANT_RESOLVE_FILENAME: a link loop (STATUS_REPARSE_POINT_NOT_RESOLVED; bug: ERROR_GEN_FAILURE) */
+    /* (bug: ERROR_GEN_FAILURE for all of these. A program closes files, copies instead of moving, or tries again only when it is told) */
+    case EMFILE: case ENFILE: return 4;   /* ERROR_TOO_MANY_OPEN_FILES */
+    case EXDEV: return 17;    /* ERROR_NOT_SAME_DEVICE */
+    case ETXTBSY: return 32;  /* ERROR_SHARING_VIOLATION: writing to a program that runs */
+    case EMLINK: return 1142; /* ERROR_TOO_MANY_LINKS */
+    case ENOSYS: case EOPNOTSUPP: return 50;   /* ERROR_NOT_SUPPORTED */
+    case ETIMEDOUT: return 121;   /* ERROR_SEM_TIMEOUT (STATUS_IO_TIMEOUT) */
+    case ENODEV: return 1167; /* ERROR_DEVICE_NOT_CONNECTED: a device that was unplugged */
     default: return 31;       /* ERROR_GEN_FAILURE */
     }
 }
