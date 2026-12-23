@@ -7,7 +7,9 @@
   their own thread. Requests are sent from any thread (libwayland is thread-safe for that).
 - **Mapping.** Every top-level `HWND` becomes an `xdg_toplevel` when first shown (hidden
   helper windows never create surfaces). Its own `wl_surface` carries a 1×1 black buffer
-  stretched by `wp_viewport`. The client area used by Vulkan is a **desynchronized
+  stretched by `wp_viewport`: a transparent one while an unredirected `WS_EX_LAYERED` window has no content, and
+  for `WS_EX_NOREDIRECTIONBITMAP` windows, whose GDI output is never shown (`background_fill`; it follows style and
+  constant alpha changes at once, letterbox bars stay black). The client area used by Vulkan is a **desynchronized
   `wl_subsurface`**, so DXVK/VKD3D-Proton swapchains present straight through Mesa's WSI:
   no blit, no copy, no extra compositor pass. A further `VkSurfaceKHR` on the window while one
   holds that subsurface (a second D3D swapchain or device) gets a sibling subsurface of its own

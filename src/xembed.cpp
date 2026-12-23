@@ -281,12 +281,17 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     client *c = find(e);
     if (!c) return false;
     if (w <= 0 || h <= 0) return true;
+    /* WS_EX_NOREDIRECTIONBITMAP: GDI has no bitmap to draw into, only UpdateLayeredWindow brings one (bug: a launcher's
+     * white class brush covered its content); swapchains on E have channels of their own and are not affected */
+    tt_window *win = tt_window_get(e);
+    bool no_bitmap = win && (win->exstyle & 0x00200000u) && !tt_window_is_ulw(win);
     tt::ScopedLock l(c->lock);
     if (c->closed) return true;
     RECT d = damage ? *damage : RECT{ 0, 0, 0, 0 };
     d.left = std::max(0L, (long)d.left); d.top = std::max(0L, (long)d.top); d.right = std::min((long)w, (long)d.right); d.bottom = std::min((long)h, (long)d.bottom);
     for (sbuf &b : c->bufs) if (b.live) add_rect(b.pend, b.pend_on, d);
     add_rect(c->unsent, c->unsent_on, d);
+    if (no_bitmap) return true;   /* (the damage stays pending for a style or UpdateLayeredWindow that shows it) */
     if (!c->unsent_on && !c->dirty) return true;   /* nothing new */
     sbuf *pick = NULL;
     for (sbuf &b : c->bufs) if (b.live && !b.busy && b.w == w && b.h == h) { pick = &b; break; }

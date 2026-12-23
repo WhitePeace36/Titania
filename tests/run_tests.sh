@@ -1171,6 +1171,7 @@ remote_tests() {
     fi
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain on a child window embedded in another process's window (dmabufs on the host's subsurface for that child)" embed any
+    remote_test "remote swapchain on an embedded WS_EX_NOREDIRECTIONBITMAP child window (only its GDI frames are dropped)" embed any VKCLEAR_NOREDIR=1
     remote_test "remote swapchain of a third process on a child of an embedded child (topic 107: the host composes it, above the embedded child)" nested any
     run "vkclear remote reparent: a window with a Vulkan surface re-parented into another process's window stays unmapped across ShowWindow, maps again on the desktop (review 107 R-L4)" "VKCLEAR REMOTE OK" env TITANIA_TEST_HOOKS=1 ../titania vkclear.exe 10 remote reparent
     remote_test "remote swapchain on an embedded child that stops presenting: its last frame comes back after the host hides and shows it" embedidle any
@@ -1225,6 +1226,7 @@ wayland_tests() {  # compositor-label
     run "layered windows and window regions on Wayland (constant alpha by wp_alpha_modifier_v1 or premultiplied pixels, colour key, UpdateLayeredWindow, SetWindowRgn input/visual clip)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe layered
     run "layered windows without wp_alpha_modifier_v1 (the alpha multiplied into the pixels)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_ALPHA_MODIFIER=1 ../titania repaint.exe layered
     run "test_wwm_layered_clickthrough_1440 on Wayland (WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 empty input region, SetWindowRgn/SWP_FRAMECHANGED restore, post_mouse click-through)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
+    run "test_ww_layered_noredir_1440 on Wayland (unredirected layered window transparent until its content, no GDI frames of WS_EX_NOREDIRECTIONBITMAP toplevels and embedded children, letterbox bars stay black)" "TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 WW1440_NEED_WAYLAND=1 ../titania test_ww_layered_noredir_1440.exe
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
@@ -3656,6 +3658,17 @@ run "test_media_overread_1440 (Wave 1440: SIMD FFmpeg vs program memory: video s
 run "test_secureboot_once_1440 (Wave 1440: the SecureBoot EFI variable is read once per boot for all processes of the user; another boot's value, a cut file, a read-only or missing runtime directory)" "SECUREBOOT ONCE OK" sh ../../tests/secureboot_once.sh ../titania test_secureboot_once_1440.exe
 run "test_audio_lock_faults_1440 (audio APIs given bad or concurrently freed memory: no fault under a runtime lock; freed queued wave/MIDI buffers)" "TEST_AUDIO_LOCK_FAULTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 TITANIA_TEST_AUDIO_MOCK_MIC=1 TITANIA_MIDI_SYNTH=builtin ../titania test_audio_lock_faults_1440.exe
 run "test_opt_env_bcrypt_tp_1440 (Wave 1440 opt: in-place PEB environment lookup, BCryptGenRandom uniqueness 8T, thread pool wake chain, suspended workers, cancel/close & cleanup groups)" "TEST_OPT_ENV_BCRYPT_TP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_env_bcrypt_tp_1440.exe
+run "test_ww_layered_noredir_1440 (Wuthering Waves launcher: WS_EX_LAYERED / WS_EX_NOREDIRECTIONBITMAP window state, CreateProcess errors)" "TEST_WW_LAYERED_NOREDIR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_ww_layered_noredir_1440.exe
+# children killed from here by the signals the test asks for (SIGNALME pid signal); the log names each signal and each CreateProcess failure, once
+run "test_ww_layered_noredir_1440 diag (exit codes of children ended by a signal; TITANIA_DEBUG names the signal and why CreateProcess failed)" "WW1440 LOG OK" sh -c 'o=ww1440-diag.$$; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DEBUG=1 ../titania test_ww_layered_noredir_1440.exe diag 2>&1 | while IFS= read -r l; do
+        printf "%s\n" "$l"; case "$l" in "SIGNALME "*) set -- $l; kill -$3 $2 ;; esac; done >$o
+    ok=1; grep -q "WW1440 DIAG OK" $o || ok=0
+    for w in "0x1 (signal 9," "0x3 (signal 6," "0xc0000005 (signal 11," "0xc0000005 (signal 7," "0xc000001d (signal 4," "0xc0000094 (signal 8,"; do
+        [ "$(grep -c "ended: exit code $w core dumped [01])" $o)" = 1 ] || { echo "not logged once: $w"; ok=0; }; done
+    grep -q "ended: exit code 0x2a\$" $o || { echo "exit code 42 not logged"; ok=0; }
+    [ "$(grep -c "CreateProcess failed: error" $o)" = 3 ] || { echo "not 3 CreateProcess failures"; ok=0; }
+    for w in "2 (.*ww1440_missing.exe" "3 (.*ww1440_nodir" "193 (.*ww1440_empty.bin"; do grep -q "CreateProcess failed: error $w" $o || { echo "not logged: $w"; ok=0; }; done
+    [ $ok = 1 ] && echo WW1440 LOG OK || grep "FAIL\|SIGNALME\|ended:\|CreateProcess failed" $o; rm -f $o'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

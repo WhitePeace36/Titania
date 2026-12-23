@@ -305,6 +305,7 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
     if (!(diff & WS_EX_LAYERED_)) {
         if ((diff & WS_EX_TRANSPARENT_) && (cur_ex & WS_EX_LAYERED_))
             tt_layered_sync_input_region(w);
+        if (diff & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */) tt_layered_compose(w);   /* the undrawn background */
         return;
     }
     if (!(cur_ex & WS_EX_LAYERED_)) {
@@ -390,7 +391,9 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     w->ulw_key = key;
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
     w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
-    __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
+    /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
+     * the dirty rectangle or a smaller source, added white to everything below the window) */
+    bool first = __atomic_exchange_n(&w->lw_state, 2, __ATOMIC_ACQ_REL) != 2;
     tt_layered_compose(w);
     if (!src) return TRUE;   /* only moved */
     int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
@@ -401,6 +404,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     HDC wdc = u32<gdc_t>("GetWindowDC")(h);
     w->ulw_drawing = false;
     if (!wdc) return FALSE;
+    if (first && w->ulw_pixel_alpha) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
     BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
                                                           (spt ? spt->x : 0) + d.left, (spt ? spt->y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
     u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */

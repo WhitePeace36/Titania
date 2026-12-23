@@ -582,7 +582,7 @@ int main(int argc, char **argv)
             return s0 == 1 && s1 == 0 && s2 == 0 && s2l == 0 && s3 == 1 && s4 == 0 ? 0 : 1;
         }
         if (argc > 4 && (!strcmp(argv[4], "embed") || !strcmp(argv[4], "embedidle"))) {   /* into a child of ours in that window */
-            hwnd = CreateWindowExW(0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
+            hwnd = CreateWindowExW(getenv("VKCLEAR_NOREDIR") ? 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */ : 0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
             printf("presenting into our child %p of that window\n", (void *)hwnd);
             if (!hwnd) return 1;
         }

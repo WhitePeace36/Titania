@@ -107,6 +107,7 @@ struct tt_wl_window {
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
+    uint32_t bg_fill;       /* the colour bg was made with */
     struct wl_buffer *attached_buf; /* wl_buffer currently attached to ww->surface (NULL if none) */
     int attached_surf_w, attached_surf_h;
     uint32_t attached_compose_gen;

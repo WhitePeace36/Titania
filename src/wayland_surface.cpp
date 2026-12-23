@@ -16,7 +16,7 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
     for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) px[i] = argb;
     munmap(px, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
     return b;
@@ -154,6 +154,18 @@ static void sync_window_geometry(struct tt_wl_window *ww)
     ww->geom_w = ww->surf_w;
     ww->geom_h = ww->surf_h;
 }
+/* WS_EX_NOREDIRECTIONBITMAP: the window has no bitmap for GDI to draw into, so GDI output never shows (bug: a
+ * launcher's white class brush over its swapchain); UpdateLayeredWindow brings a bitmap of its own */
+static bool no_gdi_bitmap(const tt_window *w) { return w && (w->exstyle & 0x00200000u) && !tt_window_is_ulw(w); }
+/* The colour (premultiplied ARGB) of a surface nothing was drawn on. Windows shows nothing of a layered window before
+ * its first UpdateLayeredWindow or SetLayeredWindowAttributes (bug: a splash screen was black until then) */
+static uint32_t background_fill(const struct tt_wl_window *ww)
+{
+    /* the bars beside aspect-fit content (compute_placement) of a fullscreen window stay black; 1: its rounding */
+    bool bars = ww->cfg_fullscreen && (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
+    if (!bars && (tt_window_is_unredirected_layered(ww->win) || no_gdi_bitmap(ww->win))) return 0;
+    return (wl.alpha_mgr ? 255u : (uint32_t)ww->c_alpha) << 24;   /* (else apply_alpha_modifier does the constant alpha) */
+}
 static void attach_background_buf(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
@@ -200,20 +212,25 @@ static void attach_background_buf(struct tt_wl_window *ww)
             return;
         }
     }
-    declare_opaque(ww, false);
+    uint32_t fill = background_fill(ww);
+    declare_opaque(ww, fill >> 24 != 0xFF);
+    apply_alpha_modifier(ww);
     if (wl.viewporter) {
-        if (ww->bg && ww->bg->busy > 0 && ww->attached_buf == ww->bg->b) {
+        bool same = ww->bg && ww->bg_fill == fill, attached = ww->bg && ww->attached_buf == ww->bg->b;
+        if (same && attached && ww->bg->busy > 0) {
             wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
             ww->attached_surf_w = ww->surf_w;
             ww->attached_surf_h = ww->surf_h;
             return;
         }
-        if (ww->bg && ww->bg->busy > 0) {
+        if (ww->bg && (!same || ww->bg->busy > 0)) {
+            if (attached) ww->attached_buf = NULL;
             buf_retire(ww->bg);
             ww->bg = NULL;
         }
-        if (!ww->bg) ww->bg = buf_wrap(solid_buffer(0xFF000000, 1, 1));
+        if (!ww->bg) ww->bg = buf_wrap(solid_buffer(fill, 1, 1));
         if (!ww->bg) return;
+        ww->bg_fill = fill;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         ww->attached_buf = ww->bg->b;
@@ -223,8 +240,9 @@ static void attach_background_buf(struct tt_wl_window *ww)
     } else {
         if (ww->bg && ww->attached_buf == ww->bg->b) ww->attached_buf = NULL;
         buf_retire(ww->bg);
-        ww->bg = buf_wrap(solid_buffer(0xFF000000, ww->surf_w, ww->surf_h));
+        ww->bg = buf_wrap(solid_buffer(fill, ww->surf_w, ww->surf_h));
         if (!ww->bg) return;
+        ww->bg_fill = fill;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         ww->attached_buf = ww->bg->b;
@@ -740,6 +758,7 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     bool px_changed = (ww->alpha != new_alpha) || (ww->c_key_on != new_key_on) ||
         (new_key_on && ww->c_key != new_key) || clip_changed || (ww->c_pixel_alpha != pixel_alpha) ||
         (!wl.alpha_mgr && ww->c_alpha != new_ca);
+    bool ca_changed = ww->c_alpha != new_ca;
     ww->c_alpha = new_ca;
     ww->c_key_on = new_key_on;
     ww->c_key = new_key;
@@ -749,7 +768,11 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     ww->c_pixel_alpha = pixel_alpha;
     ww->alpha = new_alpha;
     if (px_changed) ww->compose_gen++;
+    /* nothing drawn yet: no frame will bring the new state, the background follows it now */
+    bool bg = ww->surface && ww->configured && ww->shown && ww->bg && ww->attached_buf == ww->bg->b && (ca_changed || ww->bg_fill != background_fill(ww));
+    if (bg) { attach_background(ww); wl_surface_commit(ww->surface); }
     tt_wl_unlock();
+    if (bg) flush();
 }
 /* SetLayeredWindowAttributes changing only the constant alpha: when the compositor applies it
  * (wp_alpha_modifier_v1) and the surface shows a frame, a commit with the new multiplier is all it takes,
@@ -870,7 +893,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     tt_wl_lock();
     uint64_t min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
     uint64_t my_seq = seq ? seq : (std::max({ ww->gdi_committed_seq, ww->pend_seq, min_seq ? min_seq - 1 : 0 }) + 1);
-    if ((!ww->surface && !ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
+    if ((!ww->surface && !ww->win) || no_gdi_bitmap(ww->win) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
         tt_wl_unlock();
         return;
     }
