@@ -3197,17 +3197,47 @@ static HANDLE ntp_link(const WCHAR *name, const WCHAR *target)   /* target NULL:
     return h;
 }
 /* argv: files.exe ntpaths-guid MODE FILE TARGET: a process that has not used the GUID in FILE ("\\\\?\\Volume{G}\\...") yet asks for it, in mode
- * "override" with its own HKLM, in mode "denied" (a restricted token) without access to the system's one. Returns what failed */
+ * "override" with its own HKLM, in mode "denied" (a restricted token) without access to the system's one, in mode "call" inside a registry
+ * call, with the key closed to everyone. Returns what failed */
 static int ntp_guid_child(const char *mode, const char *file, const char *target)
 {
     WCHAR f[300], name[60], out[512], want[64];
     HKEY k;
+    HANDLE h;
     int bad = 0;
     *(FARPROC *)&ntp_open_link = GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenSymbolicLinkObject");
     swprintf(f, 300, L"%hs", file); swprintf(want, 64, L"%hs", target);
     if (!strcmp(mode, "override") && (RegCreateKeyA(HKEY_CURRENT_USER, "Software\\ntp1440", &k) || RegOverridePredefKey(HKEY_LOCAL_MACHINE, k))) bad |= 1;
+    if (!strcmp(mode, "call")) {   /* RegLoadAppKeyW finds its file as CreateFileW does */
+        static BYTE old[4096];
+        SECURITY_DESCRIPTOR none;
+        ACL a;
+        HKEY app;
+        DWORD n = sizeof old;
+        LONG r;
+        swprintf(name, 60, L"%.48ls\\h1440", f);
+        InitializeAcl(&a, sizeof a, ACL_REVISION); InitializeSecurityDescriptor(&none, 1); SetSecurityDescriptorDacl(&none, TRUE, &a, FALSE);
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, READ_CONTROL | WRITE_DAC, &k) ||
+            RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, old, &n) || RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, &none)) return 1;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_READ, &app) != ERROR_ACCESS_DENIED) bad |= 2;
+        if ((r = RegLoadAppKeyW(name, &app, KEY_READ, 0, 0))) { printf("RegLoadAppKeyW %ls: %ld\n", name, r); bad |= 64; } else RegCloseKey(app);
+        if (RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, old)) bad |= 1;
+        RegCloseKey(k);
+        DeleteFileW(name);
+        return bad;
+    }
     if (strcmp(mode, "plain") && !RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_READ, &k)) bad |= 2;
-    HANDLE h = CreateFileW(f, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (!strcmp(mode, "denied")) {   /* the names and the device; the files on it and QueryDosDevice are refused. Windows 26100's rows (sweep182
+         * volume.restricted.SID_Everyone_only) come from a thread that impersonates such a token; here a process starts with it */
+        DWORD n;
+        swprintf(name, 60, L"%.48ls", f);
+        h = CreateFileW(name, 0, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) bad |= 16; else CloseHandle(h);
+        wcscat(name, L"\\");
+        if (!GetVolumePathNamesForVolumeNameW(name, out, 512, &n) || lstrcmpW(out, L"C:\\")) bad |= 32;
+        return bad;
+    }
+    h = CreateFileW(f, FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) bad |= 16; else CloseHandle(h);
     swprintf(name, 60, L"\\??\\%.44ls", f + 4);
     if (!QueryDosDeviceW(name + 4, out, 512) || lstrcmpW(out, want)) bad |= 4;
@@ -3216,7 +3246,7 @@ static int ntp_guid_child(const char *mode, const char *file, const char *target
 }
 static void ntp_guid(const char *mode, const WCHAR *file, const char *target)
 {
-    SID_IDENTIFIER_AUTHORITY nobody = { { 0 } };
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
     SID_AND_ATTRIBUTES only = { NULL, 0 };
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
@@ -3225,13 +3255,13 @@ static void ntp_guid(const char *mode, const WCHAR *file, const char *target)
     DWORD code = ~0u;
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     snprintf(cmd, sizeof cmd, "\"%s\" ntpaths-guid %s %ls %s", exe, mode, file, target);
-    if (!strcmp(mode, "denied")) RCHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t) && AllocateAndInitializeSid(&nobody, 1, 0, 0, 0, 0, 0, 0, 0, 0, &only.Sid) && CreateRestrictedToken(t, 0, 0, NULL, 0, NULL, 1, &only, &r));
+    if (!strcmp(mode, "denied")) RCHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t) && AllocateAndInitializeSid(&world, 1, 0, 0, 0, 0, 0, 0, 0, 0, &only.Sid) && CreateRestrictedToken(t, 0, 0, NULL, 0, NULL, 1, &only, &r));
     if (r ? CreateProcessAsUserA(r, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) : CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
-    if (code) { printf("FAIL %s, %ls: %lx (1, 2 the setup, 16 CreateFile, 4 QueryDosDevice, 8 the link)\n", mode, file, code); rfails++; }
+    if (code) { printf("FAIL %s, %ls: %lx (1, 2 the setup, 16 CreateFile, 4 QueryDosDevice, 8 the link, 32 GetVolumePathNamesForVolumeName, 64 RegLoadAppKey)\n", mode, file, code); rfails++; }
     if (only.Sid) FreeSid(only.Sid);
     if (r) CloseHandle(r);
     if (t) CloseHandle(t);
@@ -3297,7 +3327,7 @@ static int test_nt_paths(void)
     }
     /* a volume GUID this process did not use yet: the drives are the system's, whatever the program's registry says */
     swprintf(out, 512, L"%lsntp1440\\f", vol);
-    for (int i = 0; i < 3; i++) ntp_guid(i == 0 ? "plain" : i == 1 ? "override" : "denied", out, "\\Device\\HarddiskVolume1");
+    for (int i = 0; i < 4; i++) ntp_guid(i == 0 ? "plain" : i == 1 ? "override" : i == 2 ? "denied" : "call", out, "\\Device\\HarddiskVolume1");
     RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\ntp1440");
     /* links of the program's own: a new name, a drive letter without a drive, in a directory, from \DosDevices */
     RCHECK(ntp(0, L"\\??\\ntp1440l\\f") == NOPATH && ntp(0, L"\\??\\Q:\\f") == NOPATH);

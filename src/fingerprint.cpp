@@ -484,12 +484,17 @@ std::string host_computer_name()
  * and its C: serial differed from a 64-bit process's) */
 typedef LONG (WINAPI *get_value_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 /* "\REGISTRY" for Titania's own lookups: MACHINE below it is the system's HKLM, whatever the program's token may read and
- * RegOverridePredefKey made of HKEY_LOCAL_MACHINE */
+ * RegOverridePredefKey made of HKEY_LOCAL_MACHINE. Also inside a registry call of the program (RegLoadAppKey of a file on a
+ * volume GUID): calls of their own, depth 0 */
 struct SystemReg {
     tt_reg_system sys_;   /* (titania.h) */
+    int depth = tt_reg_depth;
+    bool app = tt_reg_app;
     HANDLE h = nullptr;
-    SystemReg() { if (tt_reg_open_top(0x20019 /* KEY_READ */, &h)) h = nullptr; }
-    ~SystemReg() { if (h) tt_handle_close(h); }
+    SystemReg() { tt_reg_depth = 0; if (tt_reg_open_top(0x20019 /* KEY_READ */, &h)) h = nullptr; }
+    ~SystemReg() { if (h) tt_handle_close(h); tt_reg_depth = depth; tt_reg_app = app; }
+    SystemReg(const SystemReg &) = delete;
+    SystemReg &operator=(const SystemReg &) = delete;
 };
 static std::string reg_sz(const char16_t *key, const char16_t *value)
 {
@@ -789,9 +794,8 @@ std::string new_mounted_device()
     g[8] = (uint8_t)((g[8] & 0x3F) | 0x80);
     return std::string("DMIO:ID:") + std::string((const char *)g, 16);
 }
-static std::string md_get(const std::u16string &name)
+static std::string md_get(const SystemReg &top, const std::u16string &name)
 {
-    SystemReg top;
     auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     uint8_t buf[512]; DWORD n = sizeof buf;
     if (!top.h || !get || get(top.h, (const WCHAR *)MDKEY, (const WCHAR *)name.c_str(), 0x8 | 0x10000 /* REG_BINARY, 64-bit view */, nullptr, buf, &n)) return "";
@@ -801,7 +805,7 @@ static std::u16string dos_name(char l) { std::u16string n = u"\\DosDevices\\"; n
 static std::string lower_guid(const uint8_t *g) { std::string s = guid_string(g); for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
 /* the GUID the drive's data names: our own form carries it; another (a Windows MBR entry) is found by its
  * "\??\Volume{...}" value with the same data */
-static std::string guid_of_data(const std::string &data)
+static std::string guid_of_data(const SystemReg &top, const std::string &data)
 {
     if (data.size() == 24 && !data.compare(0, 8, "DMIO:ID:")) return lower_guid((const uint8_t *)data.data() + 8);
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
@@ -810,7 +814,6 @@ static std::string guid_of_data(const std::string &data)
     auto open_ = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto enum_ = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close_ = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    SystemReg top;
     HANDLE k; std::string found;
     if (!top.h || !open_ || !enum_ || !close_ || open_(top.h, (const WCHAR *)MDKEY, 0, 0x1 | 0x8 | 0x100, &k)) return "";
     for (DWORD i = 0; found.empty(); i++) {
@@ -832,17 +835,17 @@ static pthread_mutex_t guid_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::string guid_cache[26];   /* (guid_lock) */
 std::string volume_guid(char letter)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     letter = (char)toupper((unsigned char)letter);
     if (letter < 'A' || letter > 'Z') return "";
     {
         tt::ScopedLock l(guid_lock);
         if (!guid_cache[letter - 'A'].empty()) return guid_cache[letter - 'A'];
     }
-    std::string g = guid_of_data(md_get(dos_name(letter)));
+    SystemReg top;
+    std::string g = guid_of_data(top, md_get(top, dos_name(letter)));
     if (g.empty()) {   /* a drive added since the prefix was seeded (registry.cpp seed_mounted_devices): created once, under the
                         * registry's lock, so racing processes agree on it */
-        g = guid_of_data(claim_mounted_device(letter, new_mounted_device()));
+        g = guid_of_data(top, claim_mounted_device(letter, new_mounted_device()));
         if (g.empty()) { static bool logged; if (!logged) { logged = true; tt_log("titania: cannot store volume GUIDs in HKLM\\SYSTEM\\MountedDevices\n"); } return ""; }
     }
     tt::ScopedLock l(guid_lock);
@@ -894,10 +897,11 @@ char volume_letter(const std::string &guid)
         for (int i = 0; i < 26; i++) if (!guid_cache[i].empty()) { known |= 1u << i; if (guid_cache[i] == want) same |= 1u << i; }
     }
     for (int i = 0; i < 26; i++) if ((same >> i & 1) && tt_file::drive_present(i)) return (char)('A' + i);
+    SystemReg top;
     for (int i = 0; i < 26; i++) {
         if (known >> i & 1) continue;
-        std::string data = md_get(dos_name((char)('A' + i)));   /* only drives that have one: never creates */
-        if (data.empty() || guid_of_data(data) != want) continue;
+        std::string data = md_get(top, dos_name((char)('A' + i)));   /* only drives that have one: never creates */
+        if (data.empty() || guid_of_data(top, data) != want) continue;
         if (tt_file::drive_present(i)) return (char)('A' + i);
         same |= 1u << i;
     }

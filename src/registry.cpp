@@ -6703,8 +6703,8 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
     if ((!mapped && !(sam & 0x02000000u /* MAXIMUM_ALLOWED */)) || (mapped & ~0x02020019u /* MAXIMUM_ALLOWED, KEY_READ */) ||
         (sam & 0x0C800000u))
         return ERROR_ACCESS_DENIED;
-    RegLock l;
-    refresh_all();
+    RegRdLock l;
+    if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
