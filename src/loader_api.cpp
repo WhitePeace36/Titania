@@ -60,7 +60,8 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
     load_dir = dir; load_flags = flags;
-    tt_module *m = tt_load_library_impl(name, &err, true);
+    bool locked = false;
+    tt_module *m = tt_load_library_impl(name, &err, &locked);
     load_dir = prev_dir; load_flags = prev_flags;
     NTSTATUS cur_img = image_status;
     image_status = prev_img;
@@ -82,13 +83,14 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
         ~ExplicitPathClear() { tt_loader_swap_explicit_path(prev); }
     } exp_clear;
     if (m->builtin) {
-        if (m->nfwd_deps) tt_process_attach_module(m);
+        if (m->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE)) tt_process_attach_module(m);
         typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
         dllmain_t fn = nullptr;
-        pthread_mutex_lock(&tt_loader_lock);
-        if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && hooked_builtin_claim(m))
-            fn = (dllmain_t)m->ldr->EntryPoint;
-        pthread_mutex_unlock(&tt_loader_lock);
+        if (m->ldr && m->ldr->EntryPoint != m->entry) {
+            tt::ScopedLock l(tt_loader_lock);
+            if (m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && hooked_builtin_claim(m))
+                fn = (dllmain_t)m->ldr->EntryPoint;
+        }
         if (fn) {
             BOOL ok;
             { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
@@ -96,7 +98,7 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
                 pthread_mutex_lock(&tt_loader_lock);
                 hooked_builtin_drop(m);
-                if (m->refcount > 0 && --m->refcount == 0) {
+                if (m->refcount > 0 && module_unref(m) == 0) {
                     ldr_sync_refs(m);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     builtin_listed(m, false);
@@ -112,6 +114,7 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
         }
         return m->base;
     }
+    if (!locked) return m->base;   /* loaded and initialised before */
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
@@ -212,7 +215,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { module_ref(loaded); ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = NULL;
     if (bare) {
@@ -249,7 +252,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             }
         }
         free(rp);
-        if (loaded) { loaded->refcount++; ldr_sync_refs(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
+        if (loaded) { module_ref(loaded); ldr_sync_refs(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -689,6 +692,9 @@ static void collect_cycle(tt_module *m)
         }
     }
     if (!inner[0]) return;   /* nothing m reaches holds m: no cycle through it */
+    /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    modlist_synchronize();
     std::vector<char> live(set.size(), 0);
     std::vector<int> work;
     for (size_t i = 0; i < set.size(); i++)   /* != rather than >: a count below the inner references is not ours to judge */
@@ -698,18 +704,18 @@ static void collect_cycle(tt_module *m)
         work.pop_back();
         for (int j : edges[i]) if (!live[j]) { live[j] = 1; work.push_back(j); }
     }
-    if (live[0]) return;
-    std::vector<tt_module *> unit;
-    for (size_t i = 0; i < set.size(); i++) if (!live[i]) unit.push_back(set[i]);
-    TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
-    unload_unit(unit);
+    if (!live[0]) {
+        std::vector<tt_module *> unit;
+        for (size_t i = 0; i < set.size(); i++) if (!live[i]) unit.push_back(set[i]);
+        TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
+        unload_unit(unit);
+    }
+    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
 }
 /* a reference given back by FreeLibrary, an unload or a snapshot: the module goes at 0, or with the cycle that alone still holds it */
 void tt_loader::release_and_collect(tt_module *m)
 {
-    bool stays = collectable(m) && m->refcount > 1;   /* decided before: at 0 the release frees m */
-    release_module(m);
-    if (stays) collect_cycle(m);
+    if (release_module(m)) collect_cycle(m);
 }
 unsigned tt_loader::module_releases;
 /* a snapshot's temporary references: only when a callback gave a reference back meanwhile can they be all that still
@@ -719,6 +725,7 @@ void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned 
     bool collect = module_releases != rel0;
     if (!collect) {
         for (tt_module *m : snap) release_module(m);
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
         return;
     }
     std::vector<void *> bases;
@@ -728,14 +735,15 @@ void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned 
         if (tt::find_module_by_addr_locked(bases[i]) == snap[i])
             release_and_collect(snap[i]);
     }
+    __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
 }
-void tt_loader::release_module(tt_module *m)
+bool tt_loader::release_module(tt_module *m)
 {
-    if (m->unloading) return;
+    if (m->unloading) return false;
     module_releases++;
-    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; ldr_sync_refs(m); return; }
+    if (m == tt_main_module || m->pinned) { module_ref_above_0(m, -1); ldr_sync_refs(m); return true; }
     if (m->builtin) {
-        if (m->refcount > 0 && --m->refcount == 0) {
+        if (m->refcount > 0 && module_unref(m) == 0) {
             ldr_sync_refs(m);
             bool was_hooked = hooked_builtin_drop(m);
             if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && was_hooked) {
@@ -749,14 +757,52 @@ void tt_loader::release_module(tt_module *m)
             record_unload(m, pe);
             tt_alt_res_unload((HMODULE)m->base);
             if (m->ldr) m->ldr->EntryPoint = m->entry;
-            return;
+            return false;
         }
         ldr_sync_refs(m);
-        return;
+        return true;
     }
-    if (--m->refcount > 0) { ldr_sync_refs(m); return; }
+    if (module_unref(m) > 0) { ldr_sync_refs(m); return true; }
     ldr_sync_refs(m);
     unload_module(m);
+    return false;
+}
+int tt_loader::refs_unsettled;
+bool tt_loader::forwarder_unattached;
+/* Can m be part of a cycle of DLLs that import each other? Then its count stays under the lock: any release may be the one
+ * after which only the cycle holds itself (collect_cycle). Read section; what an initialised DLL needs only grows by
+ * forwarders. shortcut: a DLL that imports another one of the program's is a "maybe", mark real cycles when that shows up. */
+static bool maybe_cyclic(const tt_module *m)
+{
+    if (m->pinned || m == tt_main_module) return false;
+    if (__atomic_load_n(&m->nfwd_deps, __ATOMIC_ACQUIRE)) return true;
+    for (int i = 0, n = __atomic_load_n(&m->nimport_deps, __ATOMIC_ACQUIRE); i < n; i++) {
+        const tt_module *d = __atomic_load_n(&m->import_deps[i], __ATOMIC_ACQUIRE);
+        if (!d->builtin && !d->pinned && d != tt_main_module) return true;
+    }
+    return false;
+}
+bool tt_loader::ref_unlocked(tt_module *m, int d)
+{
+    if (__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST)) return false;
+    if (!m->builtin && (!__atomic_load_n(&m->initialized, __ATOMIC_ACQUIRE) || m->init_failed || module_dying(m) || maybe_cyclic(m))) return false;
+    if (!module_ref_above_0(m, d)) return false;
+    ldr_sync_refs(m);
+    return true;
+}
+void tt_loader::refs_settle(void)   /* it began just before the count changed: wait until it is over */
+{
+    if (__atomic_load_n(&refs_unsettled, __ATOMIC_SEQ_CST)) tt::ScopedLock l(tt_loader_lock);
+}
+static bool handle_ref_unlocked(HMODULE h, int d)
+{
+    {
+        tt::ModListRead rd;
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (!m || m->base != (uint8_t *)h || !ref_unlocked(m, d)) return false;
+    }
+    refs_settle();
+    return true;
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
 BOOL tt_free_library(HMODULE h)
@@ -765,6 +811,7 @@ BOOL tt_free_library(HMODULE h)
         extern bool tt_process_is_shutting_down(void);
         if (tt_process_is_shutting_down()) return TRUE;   /* Win11 LdrUnloadDll is a no-op during LdrShutdownProcess */
     }
+    if (handle_ref_unlocked(h, -1)) return TRUE;   /* not the last one */
     pthread_mutex_lock(&tt_loader_lock);
     tt_module *m = tt::find_module_by_addr_locked(h);
     if (!m || m->base != (uint8_t *)h || (m->builtin && m->refcount <= 0)) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
@@ -991,8 +1038,8 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
                                                : u8_GetModuleHandle(u8);
     /* checked again where FreeLibrary cannot unload it in between: a plain lookup (UNCHANGED_REFCOUNT) in a module
-     * list read section, so it never waits for a DllMain running on another thread; a pin or reference under the
-     * loader lock, which orders reference counts with FreeLibrary. For NULL module name, Win11 reads live
+     * list read section, so it never waits for a DllMain running on another thread; a reference as well while the count
+     * is above 0, else it and a pin under the loader lock, which orders them with FreeLibrary's last one. For NULL module name, Win11 reads live
      * PEB->ImageBaseAddress directly even if guest code wrote a canary there. */
     if (h && (flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
         if (!null_name) {
@@ -1000,12 +1047,12 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
             tt_module *m = tt::find_module_by_addr_locked(h);
             if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) h = NULL;
         }
-    } else if (h) {
+    } else if (h && ((flags & 1) || !handle_ref_unlocked(h, 1))) {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
         if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
             if (flags & 1 /* PIN */) m->pinned = true;
-            else m->refcount++;
+            else module_ref(m);
             ldr_sync_refs(m);
         } else if (!null_name) {
             h = NULL;

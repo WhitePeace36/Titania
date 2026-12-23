@@ -70,7 +70,7 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
     HMODULE out;
     return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
-namespace tt_loader { void *module_base_by_addr(const void *addr); void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0); extern unsigned module_releases; }   /* loader.cpp, loader_api.cpp */
+namespace tt_loader { void *module_base_by_addr(const void *addr); void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0); extern unsigned module_releases; extern int refs_unsettled; }   /* loader.cpp, loader_api.cpp */
 static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
     NTSTATUS pst = 0;
@@ -99,6 +99,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
     struct walk { std::vector<LDR_DATA_TABLE_ENTRY *> all; std::vector<tt_module *> pinned; unsigned rel0; } *w = new (std::nothrow) walk{ {}, {}, tt_loader::module_releases };
     if (!w) return ST_NO_MEMORY;
+    __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     void *list_head = &ldr->InLoadOrderModuleList;
     void *cur = nullptr;
     if (tt_peek_ptr(&ldr->InLoadOrderModuleList.Flink, &cur)) {
@@ -107,7 +108,7 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
             void *next = nullptr, *dll_base = nullptr;
             if (!tt_peek_ptr(&((LIST_ENTRY *)cur)->Flink, &next) || !tt_peek_ptr(&d->DllBase, &dll_base)) break;
             tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : nullptr;
-            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) { m->refcount++; w->pinned.push_back(m); }
+            if (m && m->ldr == d && !m->builtin && !m->pinned && !m->unloading && m != tt_main_module && m->refcount > 0) { __atomic_add_fetch(&m->refcount, 1, __ATOMIC_SEQ_CST); w->pinned.push_back(m); }
             w->all.push_back(d);
             cur = next;
         }

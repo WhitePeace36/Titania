@@ -6134,7 +6134,7 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -6166,36 +6166,49 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         name = host_dll;
         from_apiset = true;
     }
-    pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
+    bool known = is_known_dll(lname);
+    bool builtin_only_dll = is_builtin_only(lname);
+    /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
+     * environment, which would be scanned on every LoadLibrary */
+    char sxs_path[4096] = "";
+    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
+    tt_module *m = NULL;
+    if (by_name) {   /* loaded and initialised: no wait for another thread's load */
+        {
+            tt::ModListRead rd;
+            m = find_live_module_by_name_locked(name, from_apiset);
+            if (m && !ref_unlocked(m, 1)) m = NULL;
+        }
+        if (m) { refs_settle(); return m; }
+    }
+    pthread_mutex_lock(&tt_loader_lock);
+    if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
     if (eff_lf & 0x1000) eff_lf |= 0xe00;
-    bool known = is_known_dll(lname);
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
-    bool builtin_only_dll = is_builtin_only(lname);
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
     auto add_ref = [&](tt_module *m) {
-        int prev = m->refcount++;
+        const bool again = m->builtin && m->refcount <= 0;   /* (from 0 only under the lock) */
+        if (again) __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        module_ref(m);
         ldr_sync_refs(m);
-        if (!m->builtin || prev != 0) return;
+        if (!again) return;
         /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
         if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
         builtin_listed(m, true);
         notify_dll(m, 1);
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
-    /* A DLL the program has loaded is found before the overrides are read (Wine's order, too): they are in the program's
-     * environment, which would be scanned on every LoadLibrary */
-    char sxs_path[4096] = "";
-    bool sxs_found = !by_path && !from_apiset && !(builtin_only_dll && known) && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
-    const bool by_name = !by_path && !sxs_found && strcmp(lname, "comctl32");
-    tt_module *m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
+    m = by_name ? find_live_module_by_name_locked(name, from_apiset) : NULL;
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
@@ -6268,7 +6281,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
                             o = tt::find_module_by_addr_locked(ib);
                     }
                     free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -6362,7 +6375,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
                     o = tt::find_module_by_addr_locked(ib);
             }
             free(rp);
-            if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { module_ref(o); ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -6463,8 +6476,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
-                modlist_synchronize();
                 drop_refs_to(m);   /* a cycle member it loaded (B in A->B->A) recorded m in its import_deps */
+                modlist_synchronize();   /* (maybe_cyclic follows them) */
                 for (int i = 0; i < m->nfwd_deps; i++) release_and_collect(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
                 for (int i = 0; i < m->nimport_deps; i++) release_and_collect(m->import_deps[i]);   /* (resolve_imports succeeded) */
@@ -6512,6 +6525,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
+            __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
                     if (!builtin_by_lname(dep)) {
@@ -6550,6 +6564,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
          * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
     }
+    if (new_builtin) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */
     if (new_builtin && (!strcmp(lname, "riched20") || !strcmp(lname, "riched32") || !strcmp(lname, "msftedit"))) {
@@ -6565,7 +6580,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
     if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }
     return m;
 }
-tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_library_impl(name, err, false); }
+tt_module *tt_load_library(const char *name, DWORD *err) { return tt_load_library_impl(name, err, nullptr); }
 
 /* ------------------------------------------------------------------ exports */
 
@@ -6644,16 +6659,17 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             for (int i = 0; !dup && i < owner->nfwd_deps; i++) dup = owner->fwd_deps[i] == t;
             if (dup) {
                 release_module(t);
-                if (t != m && fwd_sink && !t->initialized) { t->refcount++; fwd_sink->push_back({ owner, t, false }); }
+                if (t != m && fwd_sink && !t->initialized) { module_ref(t); fwd_sink->push_back({ owner, t, false }); }
             } else {
                 tt_module **n = (tt_module **)realloc(owner->fwd_deps, (size_t)(owner->nfwd_deps + 1) * sizeof *n);
                 if (n) {
+                    if (!t->initialized) __atomic_store_n(&forwarder_unattached, true, __ATOMIC_RELEASE);
                     owner->fwd_deps = n; n[owner->nfwd_deps++] = t;
-                    if (fwd_sink) { t->refcount++; fwd_sink->push_back({ owner, t, true }); }
+                    if (fwd_sink) { module_ref(t); fwd_sink->push_back({ owner, t, true }); }
                 } else { release_module(t); t = NULL; }
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
-            t->refcount++;
+            module_ref(t);
             ldr_sync_refs(t);
             fwd_sink->push_back({ owner, t, false });
         }
@@ -8685,7 +8701,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         DWORD err = 0;
         tt_module *prev_importer = sxs_importer;
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
-        tt_module *dep = tt_load_library_impl(dll, &err, false, true);
+        tt_module *dep = tt_load_library_impl(dll, &err, nullptr, true);
         sxs_importer = prev_importer;
         if (dep && dep != m) loaded_deps.push_back(dep);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
@@ -9431,9 +9447,10 @@ void tt_process_attach_all(void)
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
     std::vector<tt_module *> snap;
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     for (tt_module *m = tt_modules; m; m = m->next) {
         if (module_dying(m) || (m->builtin && m->refcount <= 0)) continue;   /* (freed: the pin would load it again) */
-        m->refcount++;
+        module_ref(m);
         snap.push_back(m);
     }
     unsigned rel0 = module_releases;
@@ -9501,6 +9518,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
      * DLL_THREAD_DETACH (matching Windows LdrpInitializeThread / LdrShutdownThread), with fault-safe
      * probing and cycle bounds in case guest code modified the list. */
     std::vector<tt_module *> snap;
+    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_snapshot: over */
     bool reverse = (reason == DLL_THREAD_DETACH);
     if (ldr_data) {
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
@@ -9518,7 +9536,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
                 bool dup = false;
                 for (tt_module *s : snap) if (s == m) { dup = true; break; }
                 if (!dup) {
-                    m->refcount++;
+                    module_ref(m);
                     snap.push_back(m);
                 }
             }
@@ -9528,7 +9546,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     /* the program's TLS callbacks after every DLL's, for an attach and a detach alike (Windows: an MSVC program's
      * thread_local destructors run after a DLL's DllMain(DLL_THREAD_DETACH); bug: before the DLLs on a detach) */
     if (tt_main_module && tt_main_module->initialized) {
-        tt_main_module->refcount++;
+        module_ref(tt_main_module);
         snap.push_back(tt_main_module);
     }
     unsigned rel0 = module_releases;
