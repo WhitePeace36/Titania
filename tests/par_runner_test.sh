@@ -361,8 +361,8 @@ mkdir -p "$D/e/q"
 mkdir -p "$D/u/q" "$D/u/s"
 (
     set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
-    eval "$(sed -n '/^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
-    TT_JOBS=2 PAR_ACTIVE=1 PAR_TAIL= PAR_QSEQ=0 PAR_SSEQ=0 PAR_GROUP= PAR_DIR=$D/u nlog=0 pass=0 fail=0 skip=0 skipped=
+    eval "$(sed -n '/^built() {/p; /^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
+    B=$D/u TT_JOBS=2 PAR_ACTIVE=1 PAR_TAIL= PAR_QSEQ=0 PAR_SSEQ=0 PAR_GROUP= PAR_DIR=$D/u nlog=0 pass=0 fail=0 skip=0 skipped=
     run "too late" "T OK" sh -c 'echo T OK'
     run_serial "too late too" "T OK" sh -c 'echo T OK'
     eval "$(sed -n '/^par_flush_serial$/,$p' tests/run_tests.sh | sed -n '/^\[ -z "$ran_wayland" \]/d; 2,$p')"
