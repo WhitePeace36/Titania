@@ -35,6 +35,7 @@ namespace {
 struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; bool argb; };   /* req: asked for, no answer yet */
 struct client {
     HWND e, parent; pid_t pid; int sock;
+    bool parent_shown;           /* the parent is on screen (XE_PARENT) */
     pthread_mutex_t lock;
     sbuf bufs[3];
     uint32_t next_id;
@@ -169,6 +170,9 @@ void *reader(void *arg)
             if (ok) tt_gdi_embed_reflush(c->e);
             break;
         }
+        case XE_PARENT:
+            if (!__atomic_exchange_n(&c->parent_shown, m.id != 0, __ATOMIC_ACQ_REL) && m.id) tt_user_xembed_parent_shown(c->e);
+            break;
         case XE_FOCUSIN:
             tt_user_xembed_focusin(c->e, (HWND)(uintptr_t)(uint32_t)m.modifier);
             break;
@@ -259,6 +263,8 @@ client *open_client(HWND e, HWND parent)
     c->parent_none = has_no_bitmap(parent);   /* shortcut: not asked again when a window above parent gets another parent */
     pixman_region32_init(&c->layers);
     c->e = e; c->parent = parent; c->pid = pid; c->sock = s; c->next_id = 1; c->cursor = -1;
+    tt_xwin_info pi;
+    c->parent_shown = !tt_xwin_query(parent, &pi) || pi.visible;   /* until the first XE_PARENT */
     pthread_mutex_init(&c->lock, NULL);
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
@@ -362,6 +368,13 @@ bool tt_xembed_origin(HWND parent, POINT *origin)
         if (c->has_origin) { *origin = c->origin; return true; }
     }
     return false;
+}
+/* E's parent is on screen, as its process said last: 1, 0; -1: E is not embedded */
+int tt_xembed_parent_shown(HWND e)
+{
+    if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return -1;
+    client *c = find(e);   /* (never freed) */
+    return c ? __atomic_load_n(&c->parent_shown, __ATOMIC_ACQUIRE) : -1;
 }
 /* hbroker.cpp, listener thread: we are asking for an embed channel for our window child, whose parent is
  * parent (another process's window) */

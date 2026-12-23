@@ -959,6 +959,7 @@ struct embed {
     struct tt_wl_embed *surf;
     channel *ctl;
     RECT rel; bool visible;      /* from the child's process: its window rectangle relative to parent's client origin */
+    bool parent_shown, parent_told;   /* its parent is on screen (WS_VISIBLE up to the toplevel; clipped or not); XE_PARENT said so */
     HWND top; RECT pos, vis;     /* placed last: the host toplevel, surface pixels, the visible part */
     RECT hit;                    /* the visible part on the screen (input), empty: none */
     POINT origin; bool origin_sent;
@@ -1044,13 +1045,14 @@ void embed_post(embed *e, uint32_t op, uint32_t id, int32_t x, int32_t y, uint32
 /* a nested child's place (topic 107): from its outer embed's and the client area of the outer process's
  * window it is under (XE_SUBCLIENT), clipped to what of the outer embed is visible. Under tt_wl_lock;
  * false: the outer one is gone or was never placed. */
-bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)
+bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input, bool *shown)
 {
     embed *o = e->outer;
     if (!o || o->dead || !o->placed_once) return false;
     const tt_xp_msg *sub = NULL;
     for (const tt_xp_msg &m : o->subs) if (m.id == (uint32_t)(uintptr_t)e->parent) sub = &m;
     *top = o->top; *input = o->input;
+    *shown = o->parent_shown && o->visible && sub && sub->flags;
     LONG ox = o->pos.left, oy = o->pos.top;   /* the outer child's window origin on the toplevel's surface */
     LONG cx = sub ? (int32_t)sub->offset : 0, cy = sub ? (int32_t)sub->stride : 0;
     LONG w = e->rel.right - e->rel.left, h = e->rel.bottom - e->rel.top;
@@ -1074,10 +1076,10 @@ void relayout_one(embed *e, int level = 0)
     bool dead = e->dead; HWND parent = e->parent; RECT rel = e->rel; bool visible = e->visible; bool nested = e->outer != NULL;
     tt_wl_unlock();
     if (dead) return;
-    HWND top = NULL; RECT pos = {}, vis = {}; POINT origin = {}; bool input = false;
+    HWND top = NULL; RECT pos = {}, vis = {}; POINT origin = {}; bool input = false, shown = false;
     bool ok;
-    if (nested) { tt_wl_lock(); ok = nested_geometry(e, &top, &pos, &vis, &origin, &input); tt_wl_unlock(); }
-    else ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input);
+    if (nested) { tt_wl_lock(); ok = nested_geometry(e, &top, &pos, &vis, &origin, &input, &shown); tt_wl_unlock(); }
+    else ok = tt_user_embed_geometry(parent, rel, visible, &top, &pos, &vis, &origin, &input, &shown);
     tt_window *tw = ok ? tt_window_get(top) : NULL;
     std::vector<embed *> inner;
     bool need_reapply = false;
@@ -1118,6 +1120,10 @@ void relayout_one(embed *e, int level = 0)
             embed_post(e, XE_ORIGIN, 0, origin.x, origin.y);
         }
         if (need) embed_post(e, XE_EXPOSE, 0, 0, 0);
+        if (ok && (!e->parent_told || shown != e->parent_shown)) {
+            e->parent_shown = shown; e->parent_told = true;
+            embed_post(e, XE_PARENT, shown, 0, 0);
+        }
         if (level < XEMBED_DEPTH) for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
     }
     tt_wl_unlock();
@@ -1901,6 +1907,16 @@ HWND tt_xembed_activate(HWND top, bool active)
     }
     tt_wl_unlock();
     return r;
+}
+/* a window of process pid is embedded in our window h */
+bool tt_xembed_has_child(HWND h, pid_t pid)
+{
+    if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
+    bool yes = false;
+    tt_wl_lock();
+    for (embed *e : embeds) yes |= !e->dead && !e->outer && e->parent == h && e->pid == pid;
+    tt_wl_unlock();
+    return yes;
 }
 bool tt_xembed_owns_child(HWND h)
 {

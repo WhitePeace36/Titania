@@ -564,10 +564,8 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
                 RECT maxr = monitor_rect(window_monitor(w));
                 if (w->parent && tt_is_child(w)) {
-                    if (tt_window *pw = tt_window_get(w->parent))
-                        maxr = (RECT){ 0, 0, pw->client.right - pw->client.left, pw->client.bottom - pw->client.top };
-                    else
-                        maxr = (RECT){ 0, 0, 0, 0 };
+                    SIZE pc = parent_client_size(w);
+                    maxr = (RECT){ 0, 0, pc.cx, pc.cy };
                 }
                 RECT max_ins; frame_insets(w, &max_ins);
                 if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { max_ins.left += 2; max_ins.top += 2; max_ins.right += 2; max_ins.bottom += 2; }

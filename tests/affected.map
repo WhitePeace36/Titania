@@ -9290,3 +9290,13 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/user32_window.cpp          ^test_embedded_paint_1440\b
+src/user32_geom.cpp            ^test_embedded_paint_1440\b
+src/user32_misc.cpp            ^test_embedded_paint_1440\b
+src/user32_events.cpp          ^test_embedded_paint_1440\b
+src/user32_msg.cpp             ^test_embedded_paint_1440\b
+src/user32_xproc.cpp           ^test_embedded_paint_1440\b
+src/xembed.cpp                 ^test_embedded_paint_1440\b
+src/xwindow.cpp                ^test_embedded_paint_1440\b
+include/xwindow.h              ^test_embedded_paint_1440\b
+tests/test_embedded_paint_1440.c ^test_embedded_paint_1440\b

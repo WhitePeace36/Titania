@@ -778,7 +778,7 @@ static LRESULT xc_run(tt_sent *s)
     case XC_SHOWWINDOW: return tt_ShowWindow(s->hwnd, (int)s->w);
     case XC_ENABLE: return tt_EnableWindow(s->hwnd, (BOOL)s->w);
     case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true, (unsigned)xc_setlong_size(s->arg[0]));
-    case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, s->w && !w->first_child ? DESTROY_QUIET : DESTROY_CALL) : 0; }
+    case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, s->l ? DESTROY_WITH_PARENT : s->w && !w->first_child ? DESTROY_QUIET : DESTROY_CALL) : 0; }
     case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
     case XC_SCROLL_SET: case XC_SCROLL_SHOW: case XC_SCROLL_ENABLE:
         return tt_scrollbar_xcall(s->hwnd, (uint32_t)(s->msg - XC_SCROLL_SET + 1), (uint32_t)s->w, (uint32_t)s->l, s->arg[0], s->arg[1]);
@@ -1082,10 +1082,10 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             if (q->msg == XC_CHILD_ADD || q->msg == XC_CHILD_REMOVE) { xchild_note(h, (HWND)(uintptr_t)q->wp, q->msg == XC_CHILD_ADD); return; }
             if ((q->msg < XC_SETPARENT || q->msg > XC_SETLONG) && q->msg != XC_SETFOCUS &&
                 (q->msg < XC_SCROLL_SET || q->msg > XC_PRINTWINDOW)) break;
-            /* SetFocus on our window only from the process it is embedded in (their input is shared) */
+            /* SetFocus on our window only from the process it is embedded in, or one with a child in it (their input is shared) */
             if (q->msg == XC_SETFOCUS) {
                 HWND root = embed_root(w);
-                if (!root || !peer || tt_xembed_host(root) != peer || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
+                if (!peer || ((!root || tt_xembed_host(root) != peer) && !tt_xembed_has_child(h, peer)) || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
             }
             if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp, xc_setlong_size(q->arg[0]))) { r->status = ERROR_ACCESS_DENIED; return; }
             /* DestroyWindow refuses another process's window; the one exception is a parent's process

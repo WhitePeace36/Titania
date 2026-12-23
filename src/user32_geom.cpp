@@ -782,7 +782,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         }
         /* SWP_NOMOVE/SWP_NOSIZE: the window's rectangle; SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE: its client area, which
          * DefWindowProc's WM_MOVE and WM_SIZE follow (Windows) */
-        bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
+        bool parent_vis = !tt_is_child(w) || parent_shown(w);
         UINT wp_flags = flags & ~(UINT)(SWP_NOMOVE | SWP_NOSIZE | 0x1800);
         if (was_visible) wp_flags &= ~(UINT)SWP_SHOWWINDOW;
         if (!moved) wp_flags |= SWP_NOMOVE;
@@ -823,11 +823,11 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         POINT pt = cursor_pos_get();
         RECT old_s = old, new_s = fin_r;
         if (tt_is_child(w) && w->parent) {
-            if (tt_window *pw = tt_window_get(w->parent)) {
-                LONG ox, oy; client_origin(pw, &ox, &oy);
-                old_s.left += ox; old_s.right += ox; old_s.top += oy; old_s.bottom += oy;
-                new_s.left += ox; new_s.right += ox; new_s.top += oy; new_s.bottom += oy;
-            }
+            LONG ox = 0, oy = 0;
+            if (tt_window *pw = tt_window_get(w->parent)) client_origin(pw, &ox, &oy);
+            else foreign_parent_origin(w, &ox, &oy);
+            old_s.left += ox; old_s.right += ox; old_s.top += oy; old_s.bottom += oy;
+            new_s.left += ox; new_s.right += ox; new_s.top += oy; new_s.bottom += oy;
         }
         if (pt_in(old_s, pt) || pt_in(new_s, pt)) {
             if (HWND target = window_from_point_geom(pt)) {
@@ -1919,6 +1919,24 @@ static WINAPI TT_NOSP HWND tt_GetFocus(void)
         return get_focus_slow(NULL, NULL);
     return NULL;
 }
+/* SetFocus on another process's window that has a child of ours: parent and child threads share their input, so its
+ * process gives it the focus (bug: refused, so a browser's window kept the focus when it was hidden or destroyed) */
+static HWND focus_foreign_parent(HWND h, DWORD my_tid)
+{
+    HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *ow = tt_window_get(o);
+    bool mine = ow && own_input_queue(ow);
+    if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)(mine ? o : NULL))) return NULL;
+    if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
+    HWND bg = bg_focus_swap_queue(my_tid, NULL);
+    if (!mine || !__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) o = bg;
+    else if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
+    ow = tt_window_get(o);
+    if (!ow || ow->destroyed) return NULL;
+    send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
+    tt_imm_focus_changed(o, NULL);
+    return o;
+}
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
     DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
@@ -1956,6 +1974,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     tt_window *nw = tt_window_get(h);
     if (nw) { if (!own_input_queue(nw)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; } }
+    else if (POINT at; tt_xembed_origin(h, &at)) return focus_foreign_parent(h, my_tid);   /* (h has a child of ours) */
     else if (!tt_xembed_owns_child(h)) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     HWND cur_act0 = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     bool fg_mine0 = fg_owned_by_me(cur_act0) && fg_allowed();

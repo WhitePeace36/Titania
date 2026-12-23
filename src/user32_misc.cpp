@@ -2024,11 +2024,12 @@ void tt_user32::sync_toplevel(tt_window *w)
     }
 }
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
-bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input)
+bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input, bool *shown)
 {
     tt::ScopedLock l(win_lock);
     tt_window *p = tt_window_get(parent);
     if (!p || p->destroyed) return false;
+    *shown = shown_on_screen(p);
     /* input over it only while P and its ancestors are enabled (review 104b L6: the child stayed clickable
      * under our modal dialog) */
     *input = true;
@@ -2049,7 +2050,7 @@ bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT
         if (!tt_is_child(a)) break;
     }
     *pos = { win.left - sr.left, win.top - sr.top, win.right - sr.left, win.bottom - sr.top };
-    if (!visible || !shown_on_screen(p) || clip.right <= clip.left || clip.bottom <= clip.top) *vis = {};
+    if (!visible || !*shown || clip.right <= clip.left || clip.bottom <= clip.top) *vis = {};
     else *vis = { clip.left - win.left, clip.top - win.top, clip.right - win.left, clip.bottom - win.top };
     return true;
 }
@@ -2110,6 +2111,12 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     LONG cx, cy; client_origin(t, &cx, &cy);
     queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
     if (msg == WM_MOUSEMOVE) track_motion();
+}
+/* E's process: the parent is on screen again, so E and what is under it paint, as the children of its own process do */
+void tt_user_xembed_parent_shown(HWND eh)
+{
+    tt_window *e = tt_window_get(eh);
+    if (e && !e->destroyed && e->visible && !tt_window_is_unredirected_layered(e)) redraw_tree(e);
 }
 /* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
 static void xembed_killfocus_run(void *arg)
@@ -2183,16 +2190,24 @@ static void retarget(MSG *m, tt_window *w)
     m->hwnd = w->hwnd;
     m->lParam = (LPARAM)((((m->pt.y - oy) & 0xFFFF) << 16) | ((m->pt.x - ox) & 0xFFFF));
 }
-/* WM_PARENTNOTIFY for a button press: up the WS_CHILD chain until WS_EX_NOPARENTNOTIFY, the point in
- * each parent's client coordinates */
+/* WM_PARENTNOTIFY for a button press: up the WS_CHILD chain (also through other processes) until WS_EX_NOPARENTNOTIFY,
+ * the point in each parent's client coordinates */
 static void send_parent_notify(tt_window *w, UINT event, POINT spt)
 {
     for (int depth = 0; w && depth < 64; depth++) {
         if (!(tt_is_child(w)) || (w->exstyle & 0x4 /* WS_EX_NOPARENTNOTIFY */)) break;
+        auto tell = [&](HWND p, LONG ox, LONG oy) { send_notify(p, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF))); };
         tt_window *p = tt_window_get(w->parent);
-        if (!p) break;
+        if (!p) {
+            tt_xwin_info xi;
+            for (HWND h = w->parent; depth < 64 && foreign(h, &xi); depth++, h = (HWND)(uintptr_t)xi.parent) {
+                tell(h, xi.client.left, xi.client.top);
+                if (!(xi.style & WS_CHILD) || (xi.exstyle & 0x4)) break;
+            }
+            break;
+        }
         LONG ox, oy; client_origin(p, &ox, &oy);
-        send_notify(p->hwnd, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF)));
+        tell(p->hwnd, ox, oy);
         w = p;
     }
 }
