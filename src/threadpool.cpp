@@ -2657,7 +2657,7 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
 }
 static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
-    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread(): sweep145 waits.* */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cb || !h || h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 /* GetCurrentThread() */ || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     legacy_wait *l = new (std::nothrow) legacy_wait{ 0, nullptr, cb, ctx };
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
@@ -2676,7 +2676,9 @@ static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULON
 static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     extern HANDLE tt_std_translate(HANDLE h);   /* sync.cpp */
-    return register_wait(out, tt_std_translate(h), cb, ctx, ms, flags);   /* (STD_INPUT_HANDLE etc.: kernel32 only, not RtlRegisterWait) */
+    if (register_wait(out, tt_std_translate(h), cb, ctx, ms, flags)) return TRUE;   /* (STD_INPUT_HANDLE etc.: kernel32 only, not RtlRegisterWait) */
+    if (tt_mem_writable(out, sizeof *out)) { HANDLE none = nullptr; memcpy(out, &none, sizeof none); }   /* (RtlRegisterWait leaves it: sweep193 tpwait.*) */
+    return FALSE;
 }
 /* completion INVALID_HANDLE_VALUE: waits for a running callback. Otherwise asynchronous, as on Windows
  * (bug: it blocked until a running callback returned): FALSE with ERROR_IO_PENDING while a callback of

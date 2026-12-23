@@ -850,7 +850,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (trailing && !makes_target && (!existed || !S_ISDIR(st.st_mode)) && !((flags & FILE_FLAG_OPEN_REPARSE_POINT) && as_dir)) {
             free(up);
             if (loop_err) set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
-            else set_file_win_err(existed ? 267 /* ERROR_DIRECTORY */ : mtag && disp == OPEN_EXISTING ? ERROR_FILE_NOT_FOUND :
+            else set_file_win_err(existed ? 267 /* ERROR_DIRECTORY */ : mtag && (disp == OPEN_EXISTING || disp == TRUNCATE_EXISTING) ? ERROR_FILE_NOT_FOUND :
                                   dir_symlink && disp == CREATE_ALWAYS ? 123 /* ERROR_INVALID_NAME */ : ERROR_PATH_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
@@ -882,6 +882,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                 if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
                     free(up); set_file_win_err(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
                 }
+                if (disp == CREATE_ALWAYS) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME (sweep183 open.dangling.*) */); return INVALID_HANDLE_VALUE; }
                 /* Opening a dangling directory symlink with FILE_OPEN_IF | FILE_DIRECTORY_FILE creates the target directory. */
                 char rt[PATH_MAX];
                 ssize_t rn = readlink(up, rt, sizeof rt - 1);
@@ -1007,8 +1008,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return h;
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
-        /* 267 ERROR_DIRECTORY (sweep145 mode.CreateFileW.trailing_backslash.*, sweep157 slash.*); without the parent not recorded */
-        DWORD e = tt_path_error(up, ENOENT) == ERROR_FILE_NOT_FOUND ? 267 : 123 /* ERROR_INVALID_NAME */;
+        /* without the parent 3 (sweep193 slash.CreateFileW.*) */
+        DWORD e = tt_path_error(up, ENOENT) == ERROR_FILE_NOT_FOUND ? 267 /* ERROR_DIRECTORY */ : ERROR_PATH_NOT_FOUND;
         free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another

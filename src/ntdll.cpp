@@ -820,7 +820,7 @@ static __attribute__((noinline, cold)) NTSTATUS_ dont_reparse(const tt_oa &oac, 
     }
     return st;
 }
-static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
+static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io_out, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
 {
     struct GleGuard {
         DWORD saved = tt_get_last_error();
@@ -829,11 +829,17 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
-        if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-    } else if (!out || !io) {
+        if (!tt_probe_write_iosb(io_out, &pst)) return (NTSTATUS_)pst;
+    } else if (!out || !io_out) {
         return ST_ACCESS_VIOLATION;
     }
     if (!oa) return ST_INVALID_PARAMETER;
+    /* the caller's IO_STATUS_BLOCK is written by a successful open only (sweep183 open.*) */
+    struct IoOnSuccess {
+        IOSB *to, v = { { (NTSTATUS_)0xC0000001 }, 0 };
+        ~IoOnSuccess() { if (v.Status >= 0) memcpy(to, &v, sizeof v); }
+    } iosb = { io_out };
+    IOSB *const io = &iosb.v;
     if (NTSTATUS_ st = oa_misaligned(oa)) return st;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
@@ -1074,16 +1080,17 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         while (stripped.size() > 3 && stripped.back() == u'\\') stripped.pop_back();
         if (!stripped.empty() && stripped.back() != u':') {
             DWORD sb = tt_file_get_attrs_w((const WCHAR *)stripped.c_str());
-            if (sb != 0xFFFFFFFF && !(sb & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
+            if (sb != 0xFFFFFFFF && !(sb & 0x10)) return io->Status = disp == 2 ? ST_OBJECT_NAME_COLLISION : ST_NOT_A_DIRECTORY;
         }
     }
     bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = disp == 2 ? ST_OBJECT_NAME_COLLISION /* (sweep116 create.file.DIRECTORY.*) */ : ST_NOT_A_DIRECTORY;
     const bool dir_link = is_dir && (before & 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */);
-    /* "link\": file.cpp says, the target may be missing (sweep157 slash.*). Not for the link itself or one that loops: not recorded */
-    const bool asks_target = disp == 5 && dir_link && path.back() == u'\\' && !(opts & 0x200000 /* FILE_OPEN_REPARSE_POINT */);
-    if (is_dir && (disp == 0 || disp == 4 || (disp == 5 && !asks_target))) return io->Status = ST_OBJECT_NAME_COLLISION;
+    /* a link: file.cpp says, the target may be missing or the link loop. FILE_SUPERSEDE makes the target, as FILE_CREATE does (sweep183 open.*) */
+    const bool asks_target = dir_link && !(opts & 0x200000 /* FILE_OPEN_REPARSE_POINT */);
+    if (is_dir && !asks_target && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
+    if (asks_target && disp == 0) disp = 2;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (!(opts & 0x30u /* FILE_SYNCHRONOUS_IO_* */)) flags |= 0x40000000u /* FILE_FLAG_OVERLAPPED */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
@@ -1119,7 +1126,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
             tt_set_file_attrs_w((const WCHAR *)path.c_str(), before);
             tt_set_last_error(saved_e);
         }
-        if (asks_target && cf_st == (NTSTATUS_)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */) return io->Status = ST_OBJECT_NAME_COLLISION;
+        if (asks_target && disp == 4 && cf_st == ST_INVALID_PARAMETER) return io->Status = ST_OBJECT_NAME_COLLISION;   /* the target is there (CreateFileW: 87) */
         return io->Status = (cf_st < 0 && ((uint32_t)cf_st >> 16) != 0xC007u) ? cf_st : win32_to_status(tt_get_last_error());
     }
     if ((disp == 0 || disp == 4 || disp == 5) && exists && !is_dir && !dev && (attrs & 1u)) {

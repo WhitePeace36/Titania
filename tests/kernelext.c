@@ -4338,7 +4338,7 @@ static void tpw_signal(int kind, HANDLE h)
 static void (WINAPI *tpw_arm_mutex)(PTP_WAIT, HANDLE);
 static void tpw_arm(int kind, PTP_WAIT w, HANDLE h) { if (kind == 2) tpw_arm_mutex(w, h); else SetThreadpoolWait(w, h, NULL); }
 /* a mutex cannot be waited for by the threadpool, free, owned or abandoned: every call raises, nothing fires and the mutex
- * is as it was (Windows 26100, sweep145 waits.*.mutex) */
+ * is as it was (Windows 26100, sweep193 tpwait.*) */
 static void test_tp_wait_mutex(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
 {
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -5002,8 +5002,15 @@ static void test_tp_waits(void)
     /* invalid arguments */
     SetLastError(0); CHECK(!RegisterWaitForSingleObject(NULL, ev, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     rw = (HANDLE)0x1234; SetLastError(0);
-    CHECK(!RegisterWaitForSingleObject(&rw, ev, NULL, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == (HANDLE)0x1234);
-    SetLastError(0); CHECK(!RegisterWaitForSingleObject(&rw, GetCurrentThread(), tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == (HANDLE)0x1234);
+    CHECK(!RegisterWaitForSingleObject(&rw, ev, NULL, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == NULL);
+    LONG (WINAPI *rtl_reg)(HANDLE *, HANDLE, WAITORTIMERCALLBACK, void *, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRegisterWait");
+    for (int i = -2; i <= 0; i++) {   /* GetCurrentThread(), GetCurrentProcess(), NULL (sweep193 tpwait.*) */
+        HANDLE h = (HANDLE)(LONG_PTR)i;
+        rw = (HANDLE)0x1234; SetLastError(0);
+        CHECK(!RegisterWaitForSingleObject(&rw, h, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == NULL);
+        rw = (HANDLE)0x1234;
+        CHECK(rtl_reg(&rw, h, tpw_legacy_cb, NULL, INFINITE, 0) == (LONG)0xC000000D && rw == (HANDLE)0x1234);
+    }
     SetLastError(0); CHECK(!UnregisterWaitEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 
     /* SetThreadpoolWait: NULL cancels; re-arm after a cancel; SetThreadpoolWaitEx reports whether it was armed */
