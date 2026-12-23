@@ -180,6 +180,45 @@ static void copy_watched(void)
     HOLDS(at("t"), "new");
     empty(D);
 }
+/* MoveFile to another file system (RH-21) with the streams (RH-47) */
+static void move_far(void)
+{
+    put(at("a"), "far"); put(at("a:s"), "stream");
+    CHECK(!MoveFileExA(at("a"), in(O, "a"), 0) && GetLastError() == ERROR_NOT_SAME_DEVICE, "%lu", GLE);
+    CHECK(MoveFileA(at("a"), in(O, "a")), "%lu", GLE);
+    HOLDS(in(O, "a"), "far"); HOLDS(in(O, "a:s"), "stream"); HOLDS(at("a"), "(none)");
+    put(at("a"), "second");
+    CHECK(!MoveFileA(at("a"), in(O, "a")), "over a file");
+    HOLDS(at("a"), "second"); HOLDS(in(O, "a"), "far");
+    CHECK(MoveFileExA(in(O, "a"), at("a"), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING), "%lu", GLE);
+    HOLDS(at("a"), "far"); HOLDS(at("a:s"), "stream"); HOLDS(in(O, "a"), "(none)");
+    SetFileAttributesA(at("a"), FILE_ATTRIBUTE_READONLY);   /* sweep113 volume.cross.MoveFileEx.COPY_ALLOWED.source_readonly */
+    CHECK(MoveFileExA(at("a"), in(O, "r"), MOVEFILE_COPY_ALLOWED), "%lu", GLE);
+    HOLDS(at("a"), "(none)"); HOLDS(in(O, "r"), "far");
+    empty(D); empty(O);
+}
+/* DL2-14: the disk refuses the copy only when it is synced (folder_faults.c: names with "nosync"): the source stays */
+static void move_unsynced(void)
+{
+    put(at("nosync"), "the only one"); SetFileAttributesA(at("nosync"), FILE_ATTRIBUTE_READONLY); put(at("b"), "data"); put(at("b:nosync"), "stream");
+    CHECK(!MoveFileA(at("nosync"), in(O, "nosync")), "a copy that is not on the disk");
+    HOLDS(at("nosync"), "the only one"); HOLDS(in(O, "nosync"), "(none)"); CHECK(GetFileAttributesA(at("nosync")) & 1);
+    CHECK(!MoveFileA(at("b"), in(O, "b")), "a stream that is not on the disk");
+    HOLDS(at("b"), "data"); HOLDS(at("b:nosync"), "stream"); HOLDS(in(O, "b"), "(none)");
+    CHECK(CopyFileA(at("nosync"), in(O, "nosync"), TRUE), "%lu", GLE);   /* a copy alone does not wait for the disk */
+    empty(D); empty(O);
+}
+/* FOL-8: a source that nobody can delete (folders.sh: its folder is not writable) keeps its attributes. The answer is not recorded (FOL-9) */
+static void move_stuck(void)
+{
+    const DWORD before = GetFileAttributesA(at("a"));
+    CHECK((before & 7) == 7, "%lx", (unsigned long)before);
+    MoveFileExA(at("a"), in(O, "stuck"), MOVEFILE_COPY_ALLOWED);
+    HOLDS(at("a"), "stuck");
+    CHECK(GetFileAttributesA(at("a")) == before, "%lx, before %lx", (unsigned long)GetFileAttributesA(at("a")), (unsigned long)before);
+    empty(O);
+}
+
 /* ---- F-T4: a copy that fails (folders.sh: no file may be larger than 4 MB) leaves no target, also where one was: sweep113 volume.full.CopyFile.over_existing */
 static void copy_fails(void)
 {
@@ -372,6 +411,9 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "fails")) copy_fails();
     else if (!strcmp(argv[1], "copy2")) copy2();
     else if (!strcmp(argv[1], "replace")) replace();
+    else if (!strcmp(argv[1], "move")) move_far();
+    else if (!strcmp(argv[1], "unsynced")) move_unsynced();
+    else if (!strcmp(argv[1], "stuck")) move_stuck();
     else return 2;
     if (g_fail) { printf("%s: %d failed\n", argv[1], g_fail); return 1; }
     printf("part %s ok\n", argv[1]);

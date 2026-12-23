@@ -5,6 +5,7 @@
 #include "nls.h"
 #include "util/dir_sort.h"
 #include "util/dos_wild.h"
+#include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/host_move.h"
 #include "util/sa_copy.h"
@@ -891,7 +892,7 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
-static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync = false);
 static std::string full_path_str(const char *in);
 static std::string pfr_make_nt_path(const char *p)
 {
@@ -946,8 +947,19 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
     DWORD src_err = st && lstat(ua, &sd) ? tt_path_error(ua, errno) : 0;   /* the source opens first: else the new name failed */
     free(ua); free(ub);
-    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
-        return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
+    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir) {
+        if (!u8_CopyFile(a, b, !(flags & 1), true)) return FALSE;
+        if (u8_DeleteFile(a)) return TRUE;
+        DWORD err = tt_get_last_error();
+        const DWORD at = err == ERROR_ACCESS_DENIED ? u8_GetFileAttributes(a) : INVALID_FILE_ATTRIBUTES;
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_READONLY) && u8_SetFileAttributes(a, at & ~FILE_ATTRIBUTE_READONLY)) {   /* a read-only file moves too (sweep113 volume.cross) */
+            if (u8_DeleteFile(a)) return TRUE;
+            err = tt_get_last_error();
+            u8_SetFileAttributes(a, at);   /* it stays, as it was */
+        }
+        tt_set_last_error(err);
+        return FALSE;
+    }
     if (st) {
         DWORD base_err = tt_set_last_nt_error(st);
         tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
@@ -956,7 +968,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
-static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
+static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
 /* the stored attributes of from, or none; from may be on a file system without them */
 static bool dosattrib_copy(int from, int to)
 {
@@ -1111,7 +1123,7 @@ static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWST
 typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 typedef int (WINAPI *copy2_progress_t)(const void *message, void *data);   /* 0 to 3 as PROGRESS_*, 4 pause */
-struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; };
+struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ };
 enum { C2_CHUNK_STARTED = 1, C2_CHUNK_FINISHED, C2_STREAM_STARTED, C2_STREAM_FINISHED, C2_ERROR = 6 };
 /* COPYFILE2_MESSAGE: v is (chunk, its size,) stream size (, stream done), total (, total done) */
 struct copy2_message { DWORD type, pad, stream, flags; HANDLE src, dst; alignas(8) uint64_t v[6]; };
@@ -1237,7 +1249,11 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
             chunk++;
         }
         bool told = !err && !report(C2_STREAM_FINISHED);
-        if (k) { if (close(w) && !err) err = tt_errno_to_win(errno); close(in); }
+        if (k) {
+            if (int e = call.sync && !err ? tt_fd_sync(w, false) : 0) err = tt_errno_to_win(e);
+            if (close(w) && !err) err = tt_errno_to_win(errno);
+            close(in);
+        }
         /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
         if (err && !told && call.two) {
             copy2_error m = { C2_ERROR, 0, 4 /* COPYFILE2_PHASE_WRITE_DESTINATION */, (DWORD)k + 1, (LONG)(0x80070000u | (err & 0xFFFF)), 0, { chunk, parts[k].size, part_done, total, done } };
@@ -1257,7 +1273,9 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
             if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
         }
         if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
-    } else if (can_delete_dst) {   /* also a target that was there: sweep113 volume.full.CopyFile.over_existing, sweep117 cancel_at_*.over_existing */
+        if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
+    }
+    if (!keep && can_delete_dst) {   /* also a target that was there: sweep113 volume.full.CopyFile.over_existing, sweep117 cancel_at_*.over_existing */
         d->u.file.delete_on_close = true;
     }
     if (s) tt_handle_close_if(h1, s.get());
@@ -1267,7 +1285,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     tt_set_last_error(0);
     return TRUE;
 }
-static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, {}); }
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_file(a, b, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, sync }); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, {}); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
 { if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, { p, nullptr, d, c }); }
@@ -3075,7 +3093,7 @@ static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBU
     return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d);
 }
 static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
-static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
+static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 2 /* MOVEFILE_COPY_ALLOWED */); }
 static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     tt::AU a(replaced, FCP), b(replacement, FCP), c(backup, FCP);

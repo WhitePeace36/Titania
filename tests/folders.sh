@@ -29,6 +29,13 @@ for part; do
     fails)
         head -c 5242880 /dev/zero >"$d/big5"
         prlimit --fsize=4194304 "$T" "$X" fails "$(win "$d")" || fail=1;;
+    unsynced) LD_PRELOAD=$B/folder_faults.so "$T" "$X" unsynced "$(win "$d")" "$(win "$O")" || fail=1;;
+    stuck)
+        printf stuck >"$d/a"
+        python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "user.DOSATTRIB", b"0x6")' "$d/a" || exit 1
+        chmod 444 "$d/a"; chmod 555 "$d"
+        "$T" "$X" stuck "$(win "$d")" "$(win "$O")" || fail=1
+        chmod 755 "$d";;
     threads) LD_PRELOAD=$B/one_dirent.so "$T" "$X" threads "$(win "$d")" || fail=1;;
     *)  "$T" "$X" "$part" "$(win "$d")" "$(win "$O")" || fail=1;;
     esac
