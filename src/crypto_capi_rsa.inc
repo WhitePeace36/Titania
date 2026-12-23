@@ -1293,7 +1293,7 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
-    if (flags & ~(0x1 /* CRYPT_NOHASHOID */ | 0x8 /* CRYPT_X931_FORMAT */)) return fail(NTE_BAD_FLAGS);
+    if (flags & ~(0x1 /* CRYPT_NOHASHOID */ | 0x4 /* CRYPT_X931_FORMAT */)) return fail(NTE_BAD_FLAGS);
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_ALGID);
     capi_prov *p = h->prov;
     EVP_PKEY *k = nullptr;
@@ -1326,7 +1326,7 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     const unsigned char *dig_p = h->h.value; size_t dig_n = h->h.vlen;
     unsigned char md_di[34];
     bool manual_di = false;
-    if ((h->h.is_md2 || h->algid == 0x8002 /* CALG_MD4 */) && !(flags & 1)) {
+    if ((h->h.is_md2 || h->algid == 0x8002 /* CALG_MD4 */) && !(flags & (1 | 4))) {
         static constexpr unsigned char pfx_md2[18] = { 0x30,0x20,0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x02,0x02,0x05,0x00,0x04,0x10 };
         static constexpr unsigned char pfx_md4[18] = { 0x30,0x20,0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x02,0x04,0x05,0x00,0x04,0x10 };
         memcpy(md_di, h->h.is_md2 ? pfx_md2 : pfx_md4, 18); memcpy(md_di + 18, h->h.value, 16);
@@ -1336,6 +1336,7 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     bool ok = c && EVP_PKEY_sign_init(c) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) > 0;
     if (ok && !(flags & 1) && !manual_di && h->algid != 0x8008 /* CALG_SSL3_SHAMD5 */)
         ok = h->h.type && EVP_PKEY_CTX_set_signature_md(c, h->h.type) > 0;
+    if (flags & 4) ok = ok && EVP_PKEY_CTX_set_rsa_padding(c, RSA_X931_PADDING) > 0;   /* after the hash, whose number is part of X9.31 */
     std::vector<BYTE> out(ml);
     ok = ok && EVP_PKEY_sign(c, out.data(), &sl, dig_p, dig_n) > 0;
     EVP_PKEY_CTX_free(c); EVP_PKEY_free(k);
@@ -1355,7 +1356,7 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     capi_pk_pin pk(k.get());
     if (!pk) return fail(NTE_BAD_KEY);
     if (!sig) return fail(ERROR_INVALID_PARAMETER);
-    if (flags & ~(0x1 | 0x8)) return fail(NTE_BAD_FLAGS);
+    if (flags & ~(0x1 | 0x4 /* CRYPT_X931_FORMAT */)) return fail(NTE_BAD_FLAGS);
     obj_lock hl(h.get());
     if (EVP_PKEY_base_id(pk) == EVP_PKEY_DSA) {
         if (n != 40) return fail(NTE_BAD_SIGNATURE__);
@@ -1376,6 +1377,7 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
         EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(pk, NULL);
         bool ok = c && EVP_PKEY_verify_init(c) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) > 0;
         if (ok && md) ok = EVP_PKEY_CTX_set_signature_md(c, md) > 0;
+        if (flags & 4) ok = ok && EVP_PKEY_CTX_set_rsa_padding(c, RSA_X931_PADDING) > 0;
         ok = ok && EVP_PKEY_verify(c, s.data(), s.size(), dp, dn) == 1;
         EVP_PKEY_CTX_free(c);
         return ok;

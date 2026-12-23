@@ -643,7 +643,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             if (ret_len) *ret_len = (ULONG)total;
             return ST_SUCCESS_;
         }
-        if (msg_type == 15 /* MsV1_0ClearCachedCredentials */) return ST_SUCCESS_;
+        if (msg_type == 14 /* MsV1_0ClearCachedCredentials */) return ST_SUCCESS_;
         if (proto_status) *proto_status = ST_NOT_SUPPORTED_;
         return ST_NOT_SUPPORTED_;
     }
@@ -651,7 +651,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
     if (pkg == LSA_PKG_KERBEROS) {
         if (msg_type == 1 /* KerbQueryTicketCacheMessage */ ||
             msg_type == 14 /* KerbQueryTicketCacheExMessage */ ||
-            msg_type == 21 /* KerbQueryTicketCacheEx2Message */) {
+            msg_type == 20 /* KerbQueryTicketCacheEx2Message */) {
             struct KerbTktCacheResp { ULONG MessageType, CountOfTickets; };
             KerbTktCacheResp *r = (KerbTktCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
@@ -663,10 +663,10 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
         }
         if (msg_type == 6 /* KerbPurgeTicketCacheMessage */ ||
             msg_type == 15 /* KerbPurgeTicketCacheExMessage */ ||
-            msg_type == 28 /* KerbPurgeBindingCacheMessage */) {
+            msg_type == 29 /* KerbPurgeBindingCacheMessage */) {
             return ST_SUCCESS_;
         }
-        if (msg_type == 26 /* KerbQueryBindingCacheMessage */) {
+        if (msg_type == 28 /* KerbQueryBindingCacheMessage */) {
             struct KerbBindCacheResp { ULONG MessageType, CountOfEntries; void *Entries; };
             KerbBindCacheResp *r = (KerbBindCacheResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
@@ -993,7 +993,6 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)
 /* Server handle table for WTSOpenServer{,Ex}{A,W} / WTSCloseServer */
 namespace {
 constexpr DWORD ERR_CTX_WINSTATION_NOT_FOUND_ = 7022;
-constexpr DWORD ERR_CTX_NOT_CONSOLE_          = 7024;
 constexpr DWORD ERR_RPC_SERVER_UNAVAILABLE_   = 1722;
 
 pthread_mutex_t wts_srv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2129,7 +2128,7 @@ static WINAPI BOOL tt_WTSSetUserConfigW(const WCHAR *srv, const WCHAR *user, DWO
 static WINAPI BOOL tt_WTSSetUserConfigA(const char *srv, const char *user, DWORD cls, const char *buf, DWORD len) { return wts_set_user_config_impl<char>(srv, user, cls, buf, len); }
 
 /* Virtual channels: handle table + I/O queues. Local console sessions have no RDP transport, so
- * WTSVirtualChannelOpen/OpenEx return ERROR_CTX_NOT_CONSOLE as on Windows; Close/Read/Write/Purge/Query
+ * WTSVirtualChannelOpen/OpenEx fail with ERROR_INVALID_FUNCTION as on Windows (recorded, CONST-47); Close/Read/Write/Purge/Query
  * validate against the channel table and operate on registered channel buffers. */
 namespace {
 struct WtsVChan {
@@ -2148,8 +2147,7 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpen(HANDLE srv, DWORD session, const c
     size_t n = 0;
     if (!name || !tt_safe_strnlen(name, 1, 16, &n) || n == 0 || n > 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
-    tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
+    tt_set_last_error(wts_is_valid_session(session) ? ERROR_INVALID_FUNCTION : ERROR_FILE_NOT_FOUND);
     return nullptr;
 }
 static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name, DWORD flags)
@@ -2158,7 +2156,7 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name,
     size_t n = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0 || n >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
-    tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
+    tt_set_last_error(ERROR_INVALID_FUNCTION);
     return nullptr;
 }
 static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)

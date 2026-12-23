@@ -31,6 +31,17 @@ static int g_fail = 0;
     } \
 } while (0)
 
+static void *av_jb[5];
+static volatile LONG av_armed;
+static LONG CALLBACK on_av(EXCEPTION_POINTERS *ep)
+{
+    if (!av_armed || ep->ExceptionRecord->ExceptionCode != 0xC0000005) return EXCEPTION_CONTINUE_SEARCH;
+    av_armed = 0;
+    __builtin_longjmp(av_jb, 1);
+}
+#define RAISES_AV(call) ({ volatile BOOL r_ = TRUE; void *v_ = AddVectoredExceptionHandler(1, on_av); av_armed = 1; \
+    if (!__builtin_setjmp(av_jb)) { (void)(call); r_ = FALSE; } av_armed = 0; RemoveVectoredExceptionHandler(v_); r_; })
+
 /* ---- 1. setupapi StringTable TOCTOU / guard-page + DriverStore enum ---- */
 static BOOL WINAPI ds_enum_cb(const WCHAR *inf_path, void *ctx)
 {
@@ -554,12 +565,12 @@ static void test_ntdll_rxact_cleanup(void)
 
     RXACT_CTX_T *ctx = NULL;
     LONG st = pInit(hroot, FALSE, &ctx);
-    CHECK((st == 0 || st == 0x4000000Au /* STATUS_RXACT_STATE_CREATED */) && ctx != NULL,
+    CHECK((st == 0 || st == 0x40000004 /* STATUS_RXACT_STATE_CREATED */) && ctx != NULL,
           "RtlInitializeRXact st=0x%lx", (unsigned long)st);
     if (ctx) {
-        /* Before start: Apply/Abort return STATUS_RXACT_INVALID_STATE (0xC000011B) */
-        CHECK(pApply(ctx) == (LONG)0xC000011Bu, "Apply before start -> INVALID_STATE");
-        CHECK(pAbort(ctx) == (LONG)0xC000011Bu, "Abort before start -> INVALID_STATE");
+        /* Before start, recorded on Win11 26100: Apply reads the log, a NULL pointer; Abort returns STATUS_RXACT_INVALID_STATE */
+        CHECK(RAISES_AV(pApply(ctx)), "Apply before start -> access violation");
+        CHECK(pAbort(ctx) == (LONG)0xC000011Cu, "Abort before start -> INVALID_STATE");
 
         /* Cycle 32 times alternating Abort and Apply to verify g_rxacts erases on both */
         WCHAR sub_w[] = L"SubKey";
@@ -570,10 +581,10 @@ static void test_ntdll_rxact_cleanup(void)
             CHECK(pAdd(ctx, 2 /* SetValue */, &sub, REG_DWORD, &val, sizeof(val)) == 0, "AddAction #%d", i);
             if ((i & 1) == 0) {
                 CHECK(pAbort(ctx) == 0 && ctx->RXactLog == NULL, "RtlAbortRXact #%d", i);
-                CHECK(pAbort(ctx) == (LONG)0xC000011Bu, "Double abort rejected #%d", i);
+                CHECK(pAbort(ctx) == (LONG)0xC000011Cu, "Double abort rejected #%d", i);
             } else {
                 CHECK(pApply(ctx) == 0 && ctx->RXactLog == NULL, "RtlApplyRXact #%d", i);
-                CHECK(pApply(ctx) == (LONG)0xC000011Bu, "Double apply rejected #%d", i);
+                CHECK(RAISES_AV(pApply(ctx)), "Double apply -> access violation #%d", i);
             }
         }
         /* Verify last committed value (i=31) is in registry */

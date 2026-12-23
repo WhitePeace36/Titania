@@ -1608,7 +1608,7 @@ static WINAPI char tt_RtlQueryThreadPlaceholderCompatibilityMode(void)
 }
 static WINAPI char tt_RtlSetThreadPlaceholderCompatibilityMode(char mode)
 {
-    if ((unsigned char)mode > 2u) return (char)-2 /* PHCM_ERROR_INVALID_PARAMETER */;
+    if ((unsigned char)mode > 2u) return (char)-1 /* PHCM_ERROR_INVALID_PARAMETER */;
     if (tt_thread_has_teb()) {
         volatile char *p = (volatile char *)(tt_teb() + TEB_PHCM_OFF);
         char prev = *p;
@@ -1621,7 +1621,7 @@ static WINAPI char tt_RtlSetThreadPlaceholderCompatibilityMode(char mode)
 }
 static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
 {
-    if ((unsigned char)mode > 2u) return (char)-2 /* PHCM_ERROR_INVALID_PARAMETER */;
+    if ((unsigned char)mode > 2u) return (char)-1 /* PHCM_ERROR_INVALID_PARAMETER */;
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
     if (peb && tt_mem_writable(peb + PEB_PHCM_OFF, 1)) {
         volatile char *p = (volatile char *)(peb + PEB_PHCM_OFF);

@@ -2194,10 +2194,10 @@ static WINAPI BOOL tt_CreateAppSiloToken(HANDLE hBaseToken, const void *appSiloS
     return fn(hBaseToken, 0x02000000u /* MAXIMUM_ALLOWED */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, phNewToken);
 }
 
-static WINAPI BOOL tt_GetRuntimeAttestationReport(const void *nonce, USHORT packageVersion, WORD reportType,
+static WINAPI BOOL tt_GetRuntimeAttestationReport(const BYTE *nonce, USHORT packageVersion, ULONG64 reportTypesBitmap,
                                                  void *reportBuf, DWORD *reportBufSize)
 {
-    (void)nonce; (void)packageVersion; (void)reportType; (void)reportBuf;
+    (void)nonce; (void)packageVersion; (void)reportTypesBitmap; (void)reportBuf;
     if (!reportBufSize || !tt_mem_writable(reportBufSize, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

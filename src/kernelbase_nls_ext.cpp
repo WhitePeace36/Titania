@@ -2898,8 +2898,8 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
     *out = nullptr;
     if (version != 1 && version != 2 && version != 3 && version != 4 && version != 300 && version != 400)
-        return (HRESULT_W705)0x80460004; /* IORING_E_UNKNOWN_VERSION */
-    if (flags.Required != 0) return (HRESULT_W705)0x80460002; /* IORING_E_UNKNOWN_REQUIRED_FLAG */
+        return (HRESULT_W705)0x80460003; /* IORING_E_VERSION_NOT_SUPPORTED */
+    if (flags.Required != 0) return (HRESULT_W705)0x80460001; /* IORING_E_REQUIRED_FLAG_NOT_SUPPORTED */
     auto o = std::make_shared<IoRingObj>();
     o->version = version;
     o->flags = flags;
@@ -2956,7 +2956,7 @@ static HRESULT_W705 ioring_push_sqe(HANDLE h, IoRingSqe &&sqe)
     pthread_mutex_lock(&o->mu);
     if (o->sq.size() >= o->sq_cap) {
         pthread_mutex_unlock(&o->mu);
-        return (HRESULT_W705)0x80460001; /* IORING_E_SUBMISSION_QUEUE_FULL */
+        return (HRESULT_W705)0x80460002; /* IORING_E_SUBMISSION_QUEUE_FULL */
     }
     o->sq.push_back(std::move(sqe));
     pthread_mutex_unlock(&o->mu);

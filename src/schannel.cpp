@@ -4533,21 +4533,22 @@ static WINAPI NTSTATUS tt_SpUserModeInitialize(ULONG lsa_version, ULONG *package
     return SCH_ST_OK_;
 }
 
-static WINAPI SECURITY_STATUS tt_SslDeserializeCertificateStore(HANDLE *phCertStore, BYTE *pbSerialized, DWORD cbSerialized)
+struct SCH_CERT_BLOB_ { DWORD cbData; BYTE *pbData; };
+/* the first certificate of the store; it keeps the store alive */
+static WINAPI SECURITY_STATUS tt_SslDeserializeCertificateStore(SCH_CERT_BLOB_ blob, const void **ppCertContext)
 {
-    if (!phCertStore || !tt_mem_writable(phCertStore, sizeof(HANDLE))) return SEC_E_INVALID_TOKEN;
-    *phCertStore = nullptr;
-    if (!pbSerialized || cbSerialized == 0 || !tt_mem_readable(pbSerialized, cbSerialized))
-        return SEC_E_INVALID_TOKEN;
-    struct BLOB_ { DWORD cb; BYTE *pb; } blob{ cbSerialized, pbSerialized };
-    static void *s_cos;
-    typedef HANDLE (WINAPI *cos_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
-    auto pCos = (cos_t)tt_cached_builtin(&s_cos, "crypt32", "CertOpenStore");
-    if (!pCos) return SEC_E_UNSUPPORTED_FUNCTION;
-    HANDLE h = pCos((const char *)(uintptr_t)6 /* CERT_STORE_PROV_SERIALIZED */, 0x10001u, 0, 0, &blob);
+    if (!ppCertContext || !tt_mem_writable(ppCertContext, sizeof(*ppCertContext))) return SEC_E_INVALID_TOKEN;
+    *ppCertContext = nullptr;
+    if (!blob.pbData || !blob.cbData || !tt_mem_readable(blob.pbData, blob.cbData)) return SEC_E_INVALID_TOKEN;
+    auto open = TT_BUILTIN_FN("crypt32", CertOpenStore, HANDLE, const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    auto next = TT_BUILTIN_FN("crypt32", CertEnumCertificatesInStore, const void *, HANDLE, const void *);
+    auto close = TT_BUILTIN_FN("crypt32", CertCloseStore, BOOL, HANDLE, DWORD);
+    if (!open || !next || !close) return SEC_E_UNSUPPORTED_FUNCTION;
+    HANDLE h = open((const char *)(uintptr_t)6 /* CERT_STORE_PROV_SERIALIZED */, 0x10001u, 0, 0, &blob);
     if (!h) return SEC_E_INVALID_TOKEN;
-    *phCertStore = h;
-    return SEC_E_OK;
+    *ppCertContext = next(h, nullptr);
+    close(h, 0);
+    return *ppCertContext ? SEC_E_OK : SEC_E_INVALID_TOKEN;
 }
 
 static WINAPI void tt_SslFreeCustomBuffer(void *pvBuffer)

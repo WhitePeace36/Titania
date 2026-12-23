@@ -790,7 +790,7 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
         return FALSE;
     }
     if (rev != 4 /* ACL_REVISION_DS */) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    if (hdr.AceCount == 0xFFFFu) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    if (hdr.AceCount == 0xFFFFu) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     if (obj_type && !tt_mem_readable(obj_type, sizeof(*obj_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     if (inherit_type && !tt_mem_readable(inherit_type, sizeof(*inherit_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
 
@@ -809,7 +809,7 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
     if (inherit_type) { obj_flags |= 2u; ace_sz += 16; }
     ace_sz = (ace_sz + 3u) & ~3u;
     if (ace_sz > 0xFFFFu || (size_t)ace_sz > (size_t)(end - p)) {
-        tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */);
+        tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */);
         return FALSE;
     }
 
@@ -1638,7 +1638,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         if (!progress || !(setting == 2 /* ProgressInvokeEveryObject */ || (setting == 3 /* ProgressInvokeOnError */ && status))) return 0;
         int next = setting;
         progress((WCHAR *)cur.c_str(), status, &next, args, set);
-        if (next != 5 /* ProgressCancelOperation */ && next != 6 /* ProgressRetryOperation */) setting = next;
+        if (next != 4 /* ProgressCancelOperation */ && next != 5 /* ProgressRetryOperation */) setting = next;
         return next;
     };
     /* (a key deleted between its opening and its change: ERROR_INVALID_HANDLE, src/security_objects.cpp key_store_handle) */
@@ -1688,13 +1688,13 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         if (o.next < o.in.size()) {
             const bool first = !o.next;
             std::u16string cur = std::move(o.in[o.next++]);
-            if (!first && call(cur, 0, FALSE) == 5) return first_err;
+            if (!first && call(cur, 0, FALSE) == 4) return first_err;
             enter(std::move(cur));   /* (o is no longer valid) */
             continue;
         }
         int next = call(o.name, o.err ? o.err : o.list_err, o.err == 0);
-        if (next == 5) return o.err;
-        if (next == 6) o.err = apply_one(o.name, path.size() == 1);
+        if (next == 4) return o.err;
+        if (next == 5) o.err = apply_one(o.name, path.size() == 1);
         if (o.err && !first_err && !(path.size() > 1 && vanished(o.err))) first_err = o.err;
         path.pop_back();
     }
@@ -2839,8 +2839,8 @@ static DWORD map_td_access(DWORD desired)
 {
     DWORD g = desired & (0x000F007Fu | 0x01000000u /* ACCESS_SYSTEM_SECURITY */);
     if (desired & 0x80000000u) g |= 0x00020001u; /* TRUSTED_READ */
-    if (desired & 0x40000000u) g |= 0x0002001Cu; /* TRUSTED_WRITE */
-    if (desired & 0x20000000u) g |= 0x0002000Cu; /* TRUSTED_EXECUTE */
+    if (desired & 0x40000000u) g |= 0x00020034u; /* TRUSTED_WRITE */
+    if (desired & 0x20000000u) g |= 0x0002000Au; /* TRUSTED_EXECUTE */
     if (desired & 0x10000000u) g |= 0x000F007Fu; /* TRUSTED_ALL_ACCESS */
     if (desired & 0x02000000u) g |= 0x000F007Fu; /* MAXIMUM_ALLOWED */
     return g;
@@ -3862,7 +3862,7 @@ static WINAPI DWORD tt_CommandLineFromMsiDescriptor(WCHAR *descriptor, WCHAR *cm
     if (!mgcp) return 1605 /* ERROR_UNKNOWN_PRODUCT */;
     int st = mgcp((const WCHAR *)prod.c_str(), (const WCHAR *)comp.c_str(), cmdline, cch);
     if (st == 3 /* INSTALLSTATE_LOCAL */ || st == 4 /* INSTALLSTATE_SOURCE */) return ERR_SUCCESS_;
-    if (st == 5 /* INSTALLSTATE_MOREDATA */) return ERR_MORE_DATA_;
+    if (st == -3 /* INSTALLSTATE_MOREDATA */) return ERR_MORE_DATA_;
     if (st == -2 /* INSTALLSTATE_INVALIDARG */) return ERR_INVALID_PARAMETER_;
     return 1607 /* ERROR_UNKNOWN_COMPONENT */;
 }

@@ -191,11 +191,12 @@ static void test_etw_and_nt_trace_control(void)
     memset(&qbuf, 0, sizeof qbuf);
     qbuf.hdr.Wnode.BufferSize = sizeof qbuf;
     qbuf.hdr.Wnode.HistoricalContext = sh;
+    qbuf.hdr.Wnode.Flags = WNODE_FLAG_TRACED_GUID;   /* without it Windows gives C000000D */
     CHECK(pNTC(3, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == 0 && qbuf.hdr.EnableFlags == 0x77);
 
     /* Stop + subsequent query -> STATUS_WMI_INSTANCE_NOT_FOUND */
     CHECK(pNTC(2 /* Stop */, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == 0);
-    CHECK(pNTC(3, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == (NTSTATUS)0xC0000295u);
+    CHECK(pNTC(3, &qbuf, sizeof qbuf, &qbuf, sizeof qbuf, &rl) == (NTSTATUS)0xC0000296u);   /* CONST-14: sweep267, q1440.etw.stopped_session.by_number */
 
     /* Query EventLog-System succeeds, Stop EventLog-System -> STATUS_ACCESS_DENIED */
     memset(&qbuf, 0, sizeof qbuf);

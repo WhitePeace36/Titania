@@ -3263,10 +3263,8 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
     return 0;
 }
 
-static WINAPI HRESULT_W705 tt_AddPackageDependency2(const WCHAR *depId, INT32 rank, DWORD options, const void *opts2,
-                                                    HANDLE *ctxOut, WCHAR **pkgFullNameOut)
+static WINAPI HRESULT_W705 tt_AddPackageDependency2(const WCHAR *depId, INT32 rank, DWORD options, HANDLE *ctxOut, WCHAR **pkgFullNameOut)
 {
-    (void)opts2;
     return tt_AddPackageDependency(depId, rank, options, ctxOut, pkgFullNameOut);
 }
 
@@ -3356,28 +3354,37 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageFullName(const WCHAR
     return 0;
 }
 
-static WINAPI HRESULT_W705 tt_FindPackageDependency(HANDLE user, const WCHAR *pkgFamilyName, UINT32 *count, WCHAR ***depIds)
+struct FindPackageDependencyCriteria_ { void *User; BOOL ScopeIsSystem; const WCHAR *PackageFamilyName; };
+static_assert(sizeof(FindPackageDependencyCriteria_) == (TT_64 ? 24 : 12), "FindPackageDependencyCriteria size");
+static WINAPI HRESULT_W705 tt_FindPackageDependency(const FindPackageDependencyCriteria_ *criteria, UINT32 *count, WCHAR ***depIds)
 {
-    (void)user; (void)pkgFamilyName;
     if (!count || !tt_mem_writable(count, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
     *count = 0;
     if (!depIds || !tt_mem_writable(depIds, sizeof(WCHAR **))) return (HRESULT_W705)0x80070057;
     *depIds = nullptr;
-    return 0;
+    return criteria && tt_mem_readable(criteria, sizeof(*criteria)) ? 0 : (HRESULT_W705)0x80070057;
 }
 
-static WINAPI HRESULT_W705 tt_GetPackageDependencyInformation(const WCHAR *depId, UINT32 *bufLen, BYTE *buf)
+static WINAPI HRESULT_W705 tt_GetPackageDependencyInformation(const WCHAR *depId, void **user, WCHAR **pkgFamilyName, ULONG64 *minVer,
+                                                               DWORD *archs, DWORD *lifetimeKind, WCHAR **lifetimeArtifact,
+                                                               DWORD *options, ULONG64 *time /* FILETIME */)
 {
-    if (!bufLen || !tt_mem_writable(bufLen, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
-    *bufLen = 0;
-    (void)buf;
+    auto clear = [](auto *p) {
+        if (p && !tt_mem_writable(p, sizeof(*p))) return false;
+        if (p) memset(p, 0, sizeof(*p));
+        return true;
+    };
+    if (!clear(user) || !clear(pkgFamilyName) || !clear(minVer) || !clear(archs) || !clear(lifetimeKind) ||
+        !clear(lifetimeArtifact) || !clear(options) || !clear(time)) return (HRESULT_W705)0x80070057;
     std::u16string id;
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
     return (HRESULT_W705)0x80070490;
 }
 
-static WINAPI HRESULT_W705 tt_GetProcessesUsingPackageDependency(const WCHAR *depId, UINT32 *count, DWORD **pids)
+static WINAPI HRESULT_W705 tt_GetProcessesUsingPackageDependency(const WCHAR *depId, const void *user, BOOL scopeIsSystem,
+                                                                 UINT32 *count, DWORD **pids)
 {
+    (void)user; (void)scopeIsSystem;
     if (!count || !tt_mem_writable(count, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
     *count = 0;
     if (!pids || !tt_mem_writable(pids, sizeof(DWORD *))) return (HRESULT_W705)0x80070057;

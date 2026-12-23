@@ -83,7 +83,7 @@ constexpr DWORD SCARD_STATE_UNKNOWN_ = 0x00000004u;
 constexpr DWORD SCARD_STATE_EMPTY_   = 0x00000010u;
 
 constexpr DWORD SCARD_ABSENT_        = 1;
-constexpr DWORD SCARD_READER_TYPE_USB_ = 0x08;
+constexpr DWORD SCARD_READER_TYPE_USB_ = 0x20;
 constexpr DWORD MAX_ATR_LEN_         = 36;
 constexpr DWORD MAX_CACHE_BYTES_     = 16u * 1024u * 1024u;
 
@@ -2335,20 +2335,6 @@ static DWORD WINAPI tt_ClassInstall32(DWORD InstallFunction, void *DeviceInfoSet
 {
     constexpr DWORD ERR_DI_DO_DEFAULT_         = 0xE000020Eu;
     constexpr DWORD ERR_INVALID_USER_BUFFER_   = 1784u;
-    constexpr DWORD DIF_SELECTDEVICE_          = 0x00000001u;
-    constexpr DWORD DIF_INSTALLDEVICE_         = 0x00000002u;
-    constexpr DWORD DIF_REMOVE_                = 0x00000005u;
-    constexpr DWORD DIF_INSTALLCLASSDRIVERS_   = 0x0000000Au;
-    constexpr DWORD DIF_DESTROYPRIVATEDATA_    = 0x00000010u;
-    constexpr DWORD DIF_PROPERTYCHANGE_        = 0x00000012u;
-    constexpr DWORD DIF_ADDPROPERTYPAGE_ADV_   = 0x00000013u;
-    constexpr DWORD DIF_SELECTBESTCOMPATDRV_   = 0x00000017u;
-    constexpr DWORD DIF_ALLOW_INSTALL_         = 0x00000018u;
-    constexpr DWORD DIF_REGISTERDEVICE_        = 0x00000019u;
-    constexpr DWORD DIF_NEWDEVICEWIZARD_FIN_   = 0x0000001Au;
-    constexpr DWORD DIF_INSTALLDEVICEFILES_    = 0x0000001Bu;
-    constexpr DWORD DIF_REGISTER_COINSTALLERS_ = 0x0000001Du;
-    constexpr DWORD DIF_INSTALLINTERFACES_     = 0x0000001Eu;
 
     if (!DeviceInfoSet || DeviceInfoSet == INVALID_HANDLE_VALUE)
         return ERROR_INVALID_HANDLE;
@@ -2362,25 +2348,7 @@ static DWORD WINAPI tt_ClassInstall32(DWORD InstallFunction, void *DeviceInfoSet
         if (did.cbSize != sizeof(SP_DEVINFO_DATA_SC_))
             return ERROR_INVALID_PARAMETER;
     }
-    switch (InstallFunction) {
-    case DIF_SELECTDEVICE_:
-    case DIF_INSTALLDEVICE_:
-    case DIF_REMOVE_:
-    case DIF_INSTALLCLASSDRIVERS_:
-    case DIF_DESTROYPRIVATEDATA_:
-    case DIF_PROPERTYCHANGE_:
-    case DIF_ADDPROPERTYPAGE_ADV_:
-    case DIF_SELECTBESTCOMPATDRV_:
-    case DIF_ALLOW_INSTALL_:
-    case DIF_REGISTERDEVICE_:
-    case DIF_NEWDEVICEWIZARD_FIN_:
-    case DIF_INSTALLDEVICEFILES_:
-    case DIF_REGISTER_COINSTALLERS_:
-    case DIF_INSTALLINTERFACES_:
-        return ERR_DI_DO_DEFAULT_;
-    default:
-        return ERR_DI_DO_DEFAULT_;
-    }
+    return ERR_DI_DO_DEFAULT_;   /* whatever the DIF_ function: the default action of setupapi does it */
 }
 
 /* ---- scarddlg.dll (smart card selection dialogs) ---- */
