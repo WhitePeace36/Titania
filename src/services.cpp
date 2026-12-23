@@ -440,7 +440,7 @@ constexpr size_t MAX_DRV_DIAG_LOGGED = 256;
 
 /* ---- installed services ---- */
 struct config { std::string name, display, binary, group, deps, account, description, sd /* hex, self-relative */, privileges /* ';'-separated */;
-                DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0;
+                DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 10000 /* Windows 26100: classified.tsv services.c:130 */, failflag = 0, sidtype = 0, prot = 0;
                 DWORD fail_reset = 0; std::string fail_reboot, fail_command, fail_actions /* "type,delay;" each */;   /* SERVICE_FAILURE_ACTIONS */
                 std::string triggers /* hex, as change_config2 packs them */; int node = -1 /* preferred NUMA node, -1: none */; };
 /* connected: the dispatcher called, also when the service has ended since (StartService succeeded then: bug, a service that
@@ -1531,7 +1531,8 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 2:                                                                                    /* SERVICE_FAILURE_ACTIONS */
         total = sizeof(failure_actions_) + acts.size() * sizeof(sc_action) + text_bytes(v.fail_reboot) + text_bytes(v.fail_command);
         break;
-    case 3: case 4: case 5: case 7: case 9: case 11: case 12: total = 4; break;                /* delayed auto-start, failure flag, SID type, preshutdown, preferred node, runlevel, launch protected */
+    case 3: case 4: case 5: case 7: case 9: case 12: total = 4; break;                         /* delayed auto-start, failure flag, SID type, preshutdown, preferred node, launch protected */
+    case 11: total = 1; break;                                                                 /* runlevel (Windows 26100: classified.tsv wave_937.c:299) */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
         size_t wn = 1, an = 1; std::string p = v.privileges; size_t a = 0;
         while (a < p.size()) {
@@ -1571,7 +1572,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 4: *(DWORD *)p = v.failflag; break;
     case 5: *(DWORD *)p = v.sidtype; break;
     case 7: *(DWORD *)p = v.preshutdown; break;
-    case 11: *(DWORD *)p = 0; break;
+    case 11: *p = 0; break;
     case 12: *(DWORD *)p = v.prot; break;
     case 8: { std::vector<BYTE> t = unpack_triggers(v.triggers, buf); memcpy(buf, t.data(), t.size()); break; }
     case 6: {

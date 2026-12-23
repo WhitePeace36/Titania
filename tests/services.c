@@ -127,7 +127,7 @@ static void test_enum_config(SC_HANDLE svc)
     CHECK(QueryServiceConfig2A(svc, SERVICE_CONFIG_DESCRIPTION, cb, need, &need) && !strcmp(da->lpDescription, "Description"));
     CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, cb, sizeof cb, &need) && !wcscmp(dw->lpDescription, L"Description"));
     SERVICE_PRESHUTDOWN_INFO pi = { 0 }; SERVICE_DELAYED_AUTO_START_INFO di = { 5 };
-    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, (BYTE *)&pi, sizeof pi, &need) && need == sizeof pi && pi.dwPreshutdownTimeout == 180000);
+    CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, (BYTE *)&pi, sizeof pi, &need) && need == sizeof pi && pi.dwPreshutdownTimeout == 10000 /* Windows 11 26100 */);
     pi.dwPreshutdownTimeout = 1234; CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, &pi));
     pi.dwPreshutdownTimeout = 0; CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_PRESHUTDOWN_INFO, (BYTE *)&pi, sizeof pi, &need) && pi.dwPreshutdownTimeout == 1234);
     CHECK(QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, (BYTE *)&di, sizeof di, &need) && need == sizeof di && di.fDelayedAutostart == 0);
