@@ -9,6 +9,7 @@
  * on Windows.
  */
 #include "titania.h"
+#include "frame_trace.h"
 #include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
@@ -1650,7 +1651,7 @@ tt_object *tt_named_insert(tt_object *o)
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait_abs(uint32_t *a, uint32_t v, const struct timespec *abs)
 {
-    return (int)syscall(SYS_futex, a, FUTEX_WAIT_BITSET_PRIVATE, v, abs, NULL, FUTEX_BITSET_MATCH_ANY);
+    return (int)tt_wait_syscall(SYS_futex, a, FUTEX_WAIT_BITSET_PRIVATE, v, abs, NULL, FUTEX_BITSET_MATCH_ANY);
 }
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
 static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
@@ -5243,7 +5244,7 @@ typedef struct { void *Ptr; } SRWLOCK;
 
 TT_COLD_FN static uintptr_t cold_srw_wait_excl(uintptr_t a, uintptr_t v)
 {
-    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
+    tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
     return 0;
 }
 /* a writer waiting through a readers' turn (on SRW_BIT_EXCL, so the readers' wake does not count it): 1 if 2 ms passed */
@@ -5253,11 +5254,11 @@ TT_COLD_FN static uintptr_t cold_srw_wait_excl_turn(uintptr_t a, uintptr_t v)
     clock_gettime(CLOCK_MONOTONIC, &ts);   /* FUTEX_WAIT_BITSET takes an absolute time */
     ts.tv_nsec += 2000000;
     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-    return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_EXCL) < 0 && errno == ETIMEDOUT;
+    return tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_EXCL) < 0 && errno == ETIMEDOUT;
 }
 TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
 {
-    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_SHARED);
+    tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_SHARED);
     return 0;
 }
 TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)

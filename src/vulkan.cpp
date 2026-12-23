@@ -12,6 +12,7 @@
 #include "display.h"
 #include "user.h"
 #include "xwindow.h"
+#include "frame_trace.h"
 #include "util/drm_ioctl.h"
 #include "util/poll_eintr.h"
 #include <algorithm>
@@ -6096,6 +6097,14 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     }
     return wsi_present_result(pi, worst);
 }
+/* the window of a live swapchain, of this process or of another one (frame_trace.cpp) */
+HWND tt_vk_swapchain_window(VkSwapchainKHR s)
+{
+    if (rswap_ref r = rswap_of(s)) return r->hwnd;
+    tt::ScopedLock l(wsi_lock);
+    for (const auto &c : wsi_chains) if (c.sc == s) return c.hwnd;
+    return NULL;
+}
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     NTSTATUS pst = 0;
@@ -7116,6 +7125,11 @@ static PFN_vkVoidFunction win32_dev_func(const char *name, int *ext_kind_out)
     return NULL;
 }
 
+/* what a program calls: the thunk, with frame times in the log (frame_trace.cpp) its timed version */
+static PFN_vkVoidFunction guest_thunk(const tt_vk_func *f)
+{
+    return (PFN_vkVoidFunction)(__builtin_expect(tt_frame_trace, 0) ? tt_frame_vk(f->name, f->thunk) : f->thunk);
+}
 static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInstance inst, const char *name)
 {
     if (!name || !vk_load()) return NULL;
@@ -7153,7 +7167,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
             vk_store_real_locked(idx, host);
     }
     if (!host) return NULL;
-    return (PFN_vkVoidFunction)f->thunk;
+    return guest_thunk(f);
 }
 
 static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice dev, const char *name)
@@ -7232,7 +7246,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
             vk_store_real_locked(idx, tramp ? tramp : host);
         }
     }
-    return (PFN_vkVoidFunction)f->thunk;
+    return guest_thunk(f);
 }
 
 /* ------------------------------------------------------------------ export table */
@@ -7245,6 +7259,8 @@ static tt_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
  * x86_64 or 32-bit LAA processes while preserving user-supplied LP_NUM_THREADS. */
 void tt_vk_host_env_init(void)
 {
+    tt_frame_trace_init();
+    if (tt_frame_trace) for (size_t i = 0; i < vk_table.count; i++) vk_exports[i].fn = tt_frame_vk(vk_exports[i].name, vk_exports[i].fn);
     const char *cur = getenv("LP_NUM_THREADS");
     const char *auto_v = getenv("TITANIA_AUTO_LP_THREADS");
     bool own = !cur || (auto_v && !strcmp(cur, auto_v));

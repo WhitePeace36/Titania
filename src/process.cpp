@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "frame_trace.h"
 #include "prefix_tools.h"
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
@@ -33,13 +34,13 @@ pthread_rwlock_t tt_threads_lock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZE
 pthread_rwlock_t tt_threads_lock = PTHREAD_RWLOCK_INITIALIZER;
 #endif
 
-/* With TITANIA_DEBUG every log line starts with the monotonic clock, "SSSSSSSS.mmm " (13 bytes, fixed width), so a
+/* With TITANIA_DEBUG or TITANIA_FRAME_TRACE every log line starts with the monotonic clock, "SSSSSSSS.mmm " (13 bytes, fixed width), so a
  * hang shows as a gap and a quick exit does not. CLOCK_MONOTONIC itself, not a per-process zero: the processes of a
  * run (launcher, game, anti-cheat) write one log and share one time base. Read only when a line is written, never
  * when logging is off. Async-signal-safe (the crash and relay writers use it). Returns the bytes written: 13 or 0 */
 size_t tt_log_stamp(char *out)
 {
-    if (!tt_debug) return 0;
+    if (!tt_debug && !tt_frame_trace) return 0;
     struct timespec ts = {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     unsigned long s = (unsigned long)ts.tv_sec % 100000000ul;
@@ -105,7 +106,7 @@ void tt_milestone_slow(int kind, const char *what)
 
 int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 {
-    return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
+    return (int)tt_wait_syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, rel, NULL, 0);
 }
 int tt_futex_wake(uint32_t *addr, int n) { return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 

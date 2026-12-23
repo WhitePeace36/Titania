@@ -33,10 +33,21 @@ the review covered and what is still unverified.
 
 ## Reading a TITANIA_DEBUG log
 
-With `TITANIA_DEBUG` set every line `tt_log`/`TT_TRACE` and the crash and relay writers write starts with a 13-byte time
+With `TITANIA_DEBUG` or `TITANIA_FRAME_TRACE` set every line `tt_log`/`TT_TRACE` and the crash and relay writers write starts with a 13-byte time
 stamp, `SSSSSSSS.mmm ` (CLOCK_MONOTONIC in seconds: one base for all processes of a run), then `[titania:<thread id>] `.
 Without it there is no stamp. About 50 direct `fprintf(stderr, "titania: ...")` messages (usage errors, start-up
 failures) never have one, so a parser must accept both (`^([0-9]{8}\.[0-9]{3} )?`).
+
+**Frame times** (`src/frame_trace.cpp`; with `TITANIA_DEBUG`, or alone with `TITANIA_FRAME_TRACE=1`). A frame lasts from
+the return of one present to the return of the next. `frame hitch: 290.4 ms, usually 12.1 ms (Vulkan, window 0x10004):
+pipelines 80.1 ms (128 x, longest 1.0 ms), the rest 210.3 ms; this thread: 139.4 ms on the CPU, 93 page faults + 0 from the
+disk, preempted 201 x` is written for a frame of at least 10 ms and more than 2.5 times the median of the 32 before it, once
+16 are known. The first time of a cause is the presenting thread's; `+ N ms on other threads` ran next to it (a pipeline
+compiled in the background does not have to be the reason). `other waits` are the presenting thread's sleeps and waits for
+other threads; `the rest` is its own code, the driver, and waiting for a CPU. Ten lines per swapchain and 10 s, a frame
+longer than all before it in those 10 s always; the summary (`frames: ... hitches: ...`) counts all of them. DXVK and
+VKD3D-Proton pass through the same Vulkan functions. The timed functions are chosen when a program looks them up, so
+without tracing they cost nothing.
 
 ## Wine parity tools
 `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not resolve (it asks

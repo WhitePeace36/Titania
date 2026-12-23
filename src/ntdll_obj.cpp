@@ -17,6 +17,7 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
+#include "frame_trace.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "nt_internal.h"
@@ -525,10 +526,10 @@ bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
 /* futex wait on *word while it equals val, up to an absolute monotonic+QPC deadline; false: timed out */
 bool futex_wait_until(uint32_t *word, uint32_t val, obj_deadline &dl)
 {
-    if (dl.mono_ns < 0) { syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
+    if (dl.mono_ns < 0) { tt_wait_syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0); return true; }
     if (obj_deadline_expired(dl, false)) return false;
     struct timespec abs = { (time_t)(dl.mono_ns / 1000000000), (long)(dl.mono_ns % 1000000000) };
-    long r = syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, val, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
+    long r = tt_wait_syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, val, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     if (r < 0 && errno == ETIMEDOUT) return !obj_deadline_expired(dl, true);
     return true;
 }

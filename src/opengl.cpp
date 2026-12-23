@@ -29,6 +29,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include "titania.h"
 #include "display.h"
+#include "frame_trace.h"
 #include "util/guest_probe.h"
 #include "user.h"
 #include "gdi.h"
@@ -947,6 +948,7 @@ static void gl_init()
     EGL_FUNCS(X)
 #undef X
     if (!h_eglGetPlatformDisplay || !h_eglInitialize) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
+    if (tt_frame_trace) h_eglSwapBuffers = (decltype(h_eglSwapBuffers))tt_frame_gl("eglSwapBuffers", (void *)h_eglSwapBuffers);
     void *wl = tt_wl_available() ? tt_wl_display() : NULL;
     if (wl) {
         void *we = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -989,7 +991,7 @@ static void gl_init()
         void *p = libgl ? dlsym(libgl, f.name) : NULL;
         if (!p) p = (void *)h_eglGetProcAddress(f.name);
         void *w = wrap_gl_win32_get(f.name, p);
-        if (w) *f.host = w;
+        if (w) *f.host = tt_frame_gl(f.name, w);
     }
     p_glBlendBarrier = (void (*)(void))h_eglGetProcAddress("glBlendBarrier");
     TT_TRACE("OpenGL: EGL %d.%d on %s, %zu pixel formats, vendor %s\n", maj, min, gl_wayland ? "Wayland" : "surfaceless",
@@ -2611,7 +2613,7 @@ static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq
             ns = (long)diff;
         }
         struct timespec rel = { ns / 1000000000L, ns % 1000000000L };
-        syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
+        tt_wait_syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
     }
     return true;
 }

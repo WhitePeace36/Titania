@@ -222,6 +222,7 @@ titania [OPTIONS] [--] program.exe [args...]
 | Variable | Default | Description |
 |---|---|---|
 | `TITANIA_DEBUG` | `0` (off) | `1` traces loader, windowing, and Vulkan; `2` also traces SEH unwinds. |
+| `TITANIA_FRAME_TRACE` | as `TITANIA_DEBUG` | `1` logs only frame times: one line per hitch (a frame of more than 10 ms and 2.5 times the usual length) with where its time went (pipeline creation, acquire, present, submit, fences, waits, page faults), and a summary every 10 s; `0` leaves these lines out. On Steam: `PROTON_LOG=1 TITANIA_FRAME_TRACE=1 %command%`. |
 | `TITANIA_LOG` | `stderr` | File path for Titania, DXVK, and VKD3D-Proton log output. |
 | `TITANIA_STRICT` | `0` (off) | Set to abort immediately on the first call to an unimplemented import or guard violation. |
 | `TITANIA_RELAY` | `0` (off) | `1` records a ring buffer of recent builtin/syscall calls dumped on crash/exit; `count` dumps call counts at exit. |

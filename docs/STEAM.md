@@ -105,6 +105,7 @@ Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
 | Variable | Meaning |
 |---|---|
 | `PROTON_LOG=1` | Titania's log (`TITANIA_LOG`) goes to `$PROTON_LOG_DIR` (default `$HOME`)`/steam-<appid>.log` |
+| `TITANIA_FRAME_TRACE=1` | with `PROTON_LOG=1`: what made a frame long, for a game that stutters (the lines: `docs/arch/testing.md`) |
 | `TITANIA_PREFIX` | use this prefix instead of the one under compatdata |
 | `TITANIA_STEAM_KEEP_LDPATH=1` | keep the Steam runtime's `LD_LIBRARY_PATH` |
 | `TITANIA_SHORTCUTS=1` | menu entries for the prefix's Windows shortcuts |

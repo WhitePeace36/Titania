@@ -16,6 +16,7 @@
  *                                  RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
+#include "frame_trace.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "nt_due.h"
@@ -269,7 +270,7 @@ constexpr uint32_t PHASE_SLEEPER = 1u, PHASE_STEP = 2u;
 constexpr uint32_t INSIDE_DELETE_WAIT = 0x80000000u;
 static WINAPI __attribute__((noinline, cold)) void ms_futex_wait(uint32_t *w, uint32_t v)
 {
-    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+    tt_wait_syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
 }
 static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w)
 {
