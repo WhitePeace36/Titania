@@ -172,6 +172,9 @@ recurring across new code:
        Reuses `_iter_under_lock` to flag blocking waits (`WaitForSingleObject`,
        `WaitForMultipleObjects`, `pthread_join`, `tt_futex_wait`) or recursive
        `LoadLibrary`/`tt_load_library` calls while holding `tt_loader_lock`.
+ 40. curl-thread-share:
+       Flags `CURL_LOCK_DATA_COOKIE`/`CONNECT`/`HSTS`: libcurl does not support
+       sharing these between concurrent threads, whatever the lock callbacks do.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -1493,6 +1496,28 @@ def check_no_win_linux_sched(files: Sequence[Tuple[str, str]], cache: "CodeCache
                     f"in `{enclosing}`: rtkit/portal method `{method}` alters Linux thread scheduling from a Windows priority/MMCSS API "
                     "(record Windows state only; leave Linux nice/scheduling to host OS / ananicy-cpp / scx_elara)"
                 ),
+            ))
+    return findings
+
+
+_CURL_THREAD_SHARE_RE = re.compile(r"\bCURL_LOCK_DATA_(COOKIE|CONNECT|HSTS)\b")
+
+
+def check_curl_thread_share(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    """CURLSHOPT_SHARE(3): cookies, connections and HSTS may not be shared between concurrent threads, locks or not."""
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if "CURL_LOCK_DATA_" not in cache.raw(rel):
+            continue
+        code = cache.stripped(rel)
+        for m in _CURL_THREAD_SHARE_RE.finditer(code):
+            enclosing, _ = find_enclosing_function(code, m.start())
+            findings.append(Finding(
+                check="curl-thread-share",
+                path=rel,
+                line=_line_no(code, m.start()),
+                key=f"{enclosing}:{m.group(1)}",
+                message=f"in `{enclosing}`: libcurl does not support sharing {m.group(0)} between threads (crashes in 8.11-8.15)",
             ))
     return findings
 
@@ -4516,6 +4541,7 @@ def run_audit(
     all_findings.extend(check_hot_path_alloc_or_lookup(files, cache, allow_missing=allow_missing_targets))
     all_findings.extend(check_exports_and_loader(files, cache))
     all_findings.extend(check_no_win_linux_sched(files, cache))
+    all_findings.extend(check_curl_thread_share(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
     all_findings.extend(check_refguid_null_ub(files, cache))
     all_findings.extend(check_fake_ok_null_out(files, cache))
@@ -5010,6 +5036,13 @@ def run_self_test() -> int:
         _write(bad_root, "src/bad_exports_zero.cpp",
                'TT_EXPORTS("kernel32", bad_tab2, // 1) legacy comment\n'
                '    { "OopsZero", (void *)0 })\n')
+        # Check 40 violations (the DNS cache may be shared)
+        _write(bad_root, "src/bad_curl_share.cpp",
+               'static void bad_share(CURLSH *sh) {\n'
+               '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);\n'
+               '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);\n'
+               '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);\n'
+               '}\n')
         # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
         _write(bad_root, "src/process_thread.cpp",
                'static void bad_prio(int tid) {\n'
@@ -5418,6 +5451,11 @@ def run_self_test() -> int:
             and any("sched_setscheduler" in f.message for f in c9)
             and any("MakeThreadRealtime" in f.message for f in c9),
             f"check 9 catches setpriority, SYS_ioprio_set, sched_setscheduler, and MakeThreadRealtime (got {len(c9)})",
+        )
+        c40 = by_check.get("curl-thread-share", [])
+        expect(
+            [f.line for f in c40] == [2, 3],
+            f"check 40 catches cookies and connections shared through CURLSH, not DNS (got {[f.message for f in c40]})",
         )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(

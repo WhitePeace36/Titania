@@ -920,6 +920,7 @@ run "WinHTTP (sync/async callbacks, options, cookies, TLS server certificate)" "
 run "wave_1353_heap_web_mailslot_siblings (Wave 1353: Pass-5C GlobalReAlloc/LocalReAlloc MEM_BUSY+SEH, Pass-4B KeyedEvent alertable APC, Pass-5D WinINet TLS/guards + WinHTTP CONNECTION_INFO)" "WAVE_1353_HEAP_WEB_MAILSLOT_SIBLINGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1353_heap_web_mailslot_siblings.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
+run "test_http_curl_share_mt_1440 (8 threads of WinHTTP and WinINet requests on one session: libcurl shares neither connections nor cookies between threads, keep-alive, cookies per host, path and redirect, idle connections closed with the session)" "TEST_HTTP_CURL_SHARE_MT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_http_curl_share_mt_1440.exe
 MSXTLS=; MSXTLSPID=
 if command -v openssl >/dev/null; then
     MSXTLS=$(mktemp); python3 -I tests/tls_echo.py "$MSXTLS" ${SRV_LIFE:-60} & MSXTLSPID=$!
