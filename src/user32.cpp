@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user32_internal.h"
+#include "monitor_list.h"
 #include "nls.h"
 #include <unordered_map>
 #include <string>
@@ -1353,7 +1354,7 @@ RECT tt_user32::monitor_phys_rect(int idx)
     int w, h; phys_dim(m, &w, &h);
     return (RECT){ x, y, x + w, y + h };
 }
-RECT tt_user32::monitor_rect(int i)
+static RECT monitor_rect_in_list(int i)
 {
     uint32_t ctx = current_dpi_ctx_pub();
     UINT awareness = ctx & 0xfu;
@@ -1382,7 +1383,8 @@ RECT tt_user32::monitor_rect(int i)
     }
     return (RECT){ x, y, x + mw, y + mh };
 }
-RECT tt_user32::virtual_desktop_rect(void)
+RECT tt_user32::monitor_rect(int i) { return tt_one_monitor_list([i] { return monitor_rect_in_list(i); }); }
+static RECT virtual_desktop_rect_in_list(void)
 {
     int n = tt_wl_monitor_count();
     RECT v = monitor_rect(0);
@@ -1395,6 +1397,7 @@ RECT tt_user32::virtual_desktop_rect(void)
     }
     return v;
 }
+RECT tt_user32::virtual_desktop_rect(void) { return tt_one_monitor_list(virtual_desktop_rect_in_list); }
 /* src/amd_gpu.cpp: a monitor's desktop rectangle as GetMonitorInfo reports it to this process */
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 /* an HMONITOR is its monitor's stable id (tt_monitor.id): a handle a program kept (DXGI outputs) still names the same

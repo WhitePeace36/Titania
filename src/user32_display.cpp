@@ -1,5 +1,6 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
+#include "monitor_list.h"
 #include "util/display_guid.h"
 #include "util/guest_probe.h"
 #include "nls.h"
@@ -57,10 +58,11 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 {
     if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     bool on_screen;
-    if (tt_window *w = tt_window_get(h)) {
-        int i = window_monitor(w, &on_screen);
-        return monitor_by_flags(i, on_screen, f);
-    }
+    if (tt_window *w = tt_window_get(h))
+        return tt_one_monitor_list([&] {
+            int i = window_monitor(w, &on_screen);
+            return monitor_by_flags(i, on_screen, f);
+        });
     tt_xwin_info xi;
     if (foreign(h, &xi)) return monitor_by_flags(xi.monitor, !xi.off_screen, f);
     if (h == tt_GetDesktopWindow()) return HMONITOR_OF(0);   /* covers the primary */
@@ -73,9 +75,11 @@ static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
     NTSTATUS pst = 0;
     if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     if (!is_interactive_winsta()) return monitor_by_flags(0, windisc_rect_on(r), f);
-    bool on_screen;
-    int i = monitor_from_rect(r, &on_screen);
-    return monitor_by_flags(i, on_screen, f);
+    return tt_one_monitor_list([&] {
+        bool on_screen;
+        int i = monitor_from_rect(r, &on_screen);
+        return monitor_by_flags(i, on_screen, f);
+    });
 }
 static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return tt_MonitorFromRect(&r, f); }
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
@@ -98,9 +102,14 @@ static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
         if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, windisc, sizeof windisc);
         return TRUE;
     }
-    mi->rcMonitor = mi->rcWork = monitor_rect(i);
-    mi->dwFlags = tt_wl_monitor(i)->primary ? 1 : 0;
-    if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
+    struct { int i; RECT r; tt_monitor *m; } a = tt_one_monitor_list([&] {
+        int k = monitor_index(h);
+        return decltype(a){ k, monitor_rect(k), tt_wl_monitor(k) };
+    });
+    if (a.i < 0) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }   /* unplugged meanwhile */
+    mi->rcMonitor = mi->rcWork = a.r;
+    mi->dwFlags = a.m->primary ? 1 : 0;
+    if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, a.m->device, 64);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
@@ -130,8 +139,15 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
         if (cr.left >= cr.right || cr.top >= cr.bottom) return TRUE;
     }
     bool vis = is_interactive_winsta();
-    for (int i = 0; i < (vis ? tt_wl_monitor_count() : 1); i++) {
-        RECT r = vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 };
+    struct all { int n; HMONITOR h[16]; RECT r[16]; };   /* before the first call: the program may take its time in it */
+    all a = tt_one_monitor_list([&] {
+        all l;
+        l.n = vis ? tt_wl_monitor_count() : 1;
+        for (int i = 0; i < l.n; i++) { l.h[i] = HMONITOR_OF(i); l.r[i] = vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 }; }
+        return l;
+    });
+    for (int i = 0; i < a.n; i++) {
+        RECT r = a.r[i];
         if (clip) {
             if (r.left < cr.left) r.left = cr.left;
             if (r.top < cr.top) r.top = cr.top;
@@ -139,7 +155,7 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
             if (r.bottom > cr.bottom) r.bottom = cr.bottom;
             if (r.left >= r.right || r.top >= r.bottom) continue;
         }
-        if (!fn(HMONITOR_OF(i), NULL, &r, lp)) return FALSE;
+        if (!fn(a.h[i], NULL, &r, lp)) return FALSE;
     }
     return TRUE;
 }
@@ -327,9 +343,7 @@ static void disp_sync_mon_locked(int mon)
     int eb = sm.cur_bpp == 32 ? 0 : sm.cur_bpp;
     uint32_t eo = sm.cur_orient <= 3 ? sm.cur_orient : 0;
     if (m->emu_w != ew || m->emu_h != eh || m->emu_bpp != eb || mon_orient[mon] != eo) {
-        __atomic_store_n(&m->emu_w, ew, __ATOMIC_RELAXED);
-        __atomic_store_n(&m->emu_h, eh, __ATOMIC_RELAXED);
-        __atomic_store_n(&m->emu_bpp, eb, __ATOMIC_RELAXED);
+        tt_wl_monitor_emulate(mon, ew, eh, eb);
         __atomic_store_n(&mon_orient[mon], eo, __ATOMIC_RELAXED);
         __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     }
@@ -344,6 +358,7 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
     DWORD orient = 0;
     if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
+        m = tt_wl_monitor(mon);   /* (a new list) */
         w = monitor_w(m); h = monitor_h(m);
         int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
         if (eb) bpp = eb;
@@ -387,14 +402,14 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
     memcpy(dm, &tmp, write_sz);
     return TRUE;
 }
-static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags) { return enum_display_settings_w(dev, idx, dm, flags, true); }
-static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return enum_display_settings_w(dev, idx, dm, 0, false); }
+static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags) { return tt_one_monitor_list([&] { return enum_display_settings_w(dev, idx, dm, flags, true); }); }
+static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_one_monitor_list([&] { return enum_display_settings_w(dev, idx, dm, 0, false); }); }
 static BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags, bool clamp_dm_size)
 {
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL;
     DEVMODEW d = {}; d.dmSize = sizeof d;
-    BOOL ok = enum_display_settings_w(w, idx, &d, flags, false); free(w);
+    BOOL ok = tt_one_monitor_list([&] { return enum_display_settings_w(w, idx, &d, flags, false); }); free(w);
     if (!ok) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
     NTSTATUS pst = 0;
@@ -436,6 +451,7 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
     {
         disp_shm_guard g;
         disp_sync_mon_locked(mon);
+        m = tt_wl_monitor(mon);   /* (a new list) */
         if (mon >= 0 && mon < 16) {
             disp_shm_mon &sm = disp_shm->mon[mon];
             sm.cur_w = w; sm.cur_h = hh; sm.cur_bpp = bpp; sm.cur_orient = (uint16_t)orient;
@@ -445,9 +461,7 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
         uint32_t prev_orient = (mon >= 0 && mon < 16) ? __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED) : 0;
         changed = (m->emu_w != w || m->emu_h != hh || m->emu_bpp != bpp || prev_orient != orient);
         if (changed) {
-            __atomic_store_n(&m->emu_w, w, __ATOMIC_RELAXED);
-            __atomic_store_n(&m->emu_h, hh, __ATOMIC_RELAXED);
-            __atomic_store_n(&m->emu_bpp, bpp, __ATOMIC_RELAXED);
+            tt_wl_monitor_emulate(mon, w, hh, bpp);
             if (mon >= 0 && mon < 16) __atomic_store_n(&mon_orient[mon], orient, __ATOMIC_RELAXED);
             __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
         }
@@ -484,6 +498,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         }
     } else {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
+        m = tt_wl_monitor(mon);   /* (a new list) */
         bool has_w = (dm->dmFields & DM_PELSWIDTH) != 0;
         bool has_h = (dm->dmFields & DM_PELSHEIGHT) != 0;
         if (has_w || has_h) {
@@ -684,23 +699,20 @@ static WINAPI LONG tt_GetDisplayConfigBufferSizes(UINT f, UINT *np, UINT *nm)
     *nm = *np * ((f & QDC_VIRTUAL_MODE_AWARE) ? 3u : 2u);
     return 0;
 }
-static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm, DC_MODE *mi, UINT *topo)
+static LONG query_display_config(UINT f, UINT max_paths, UINT max_modes, UINT *np, DC_PATH *pi, UINT *nm, DC_MODE *mi, UINT *topo)
 {
-    if (!np || !nm || !pi || !mi || !qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
-    if (!(f & QDC_DATABASE_CURRENT) != !topo) return ERROR_INVALID_PARAMETER;   /* the topology only with QDC_DATABASE_CURRENT */
-    if (!*np || !*nm) return ERROR_INVALID_PARAMETER;
     UINT n = (UINT)tt_wl_monitor_count();
     bool virt = (f & QDC_VIRTUAL_MODE_AWARE) != 0;
     UINT need_modes = virt ? 3u * n : 2u * n;
-    if (*np < n || *nm < need_modes) return ERROR_INSUFFICIENT_BUFFER;
+    if (max_paths < n || max_modes < need_modes) return ERROR_INSUFFICIENT_BUFFER;
     bool internal = false;
     const DC_LUID dc_luid = get_dc_luid();
     for (UINT i = 0; i < n; i++) {
+        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
         tt_monitor *m = tt_wl_monitor((int)i);
         tt_display_mon dm;
         tt_display_monitor((int)i, &dm);
         if (dm.otech == 6 || dm.otech == 11 || dm.otech == (int)0x80000000) internal = true;
-        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
         RECT r = monitor_rect((int)i);
         DC_PATH *p = &pi[i];
         memset(p, 0, sizeof *p);
@@ -742,6 +754,14 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
     *np = n; *nm = need_modes;
     if (topo) *topo = n > 1 ? 4 /* EXTEND */ : internal ? 1 /* INTERNAL */ : 8 /* EXTERNAL */;
     return 0;
+}
+static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm, DC_MODE *mi, UINT *topo)
+{
+    if (!np || !nm || !pi || !mi || !qdc_flags_ok(f)) return ERROR_INVALID_PARAMETER;
+    if (!(f & QDC_DATABASE_CURRENT) != !topo) return ERROR_INVALID_PARAMETER;   /* the topology only with QDC_DATABASE_CURRENT */
+    const UINT max_paths = *np, max_modes = *nm;
+    if (!max_paths || !max_modes) return ERROR_INVALID_PARAMETER;
+    return tt_one_monitor_list([&] { return query_display_config(f, max_paths, max_modes, np, pi, nm, mi, topo); });
 }
 static uint64_t dc_boot_persist;
 static uint64_t dc_disable_virt_res;

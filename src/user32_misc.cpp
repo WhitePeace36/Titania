@@ -114,7 +114,8 @@ user_handle user_handles[64] = {
 };
 pthread_rwlock_t user_objects_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_once_t user_objects_once = PTHREAD_ONCE_INIT;
-HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;
+HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;   /* cannot be closed: its object stays */
+bool process_winsta_interactive;   /* atomic: that object's, for every question about a monitor (is_interactive_winsta) */
 HANDLE input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
 int input_desktop_obj = 1;
 std::vector<std::pair<uint64_t, HANDLE>> thread_desktops;
@@ -161,6 +162,7 @@ void user_objects_init_once(void)
             }
         }
     }
+    process_winsta_interactive = user_objects[0].interactive;
     tt_set_last_error(saved_le);
 }
 void ensure_user_objects_init(void) { pthread_once(&user_objects_once, user_objects_init_once); }
@@ -482,14 +484,13 @@ static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
     user_object *o = user_obj_locked(h);
     if (!o || o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     process_winsta = h;
+    __atomic_store_n(&process_winsta_interactive, o->interactive, __ATOMIC_RELEASE);
     return TRUE;
 }
 bool tt_user32::is_interactive_winsta(void)
 {
     ensure_user_objects_init();
-    tt::ScopedRdLock l(user_objects_lock);
-    user_object *o = user_obj_locked(process_winsta);
-    return !o || o->interactive;
+    return __atomic_load_n(&process_winsta_interactive, __ATOMIC_ACQUIRE);
 }
 static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
 {
