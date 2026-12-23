@@ -398,6 +398,34 @@ static void test_written_is_readable(void)
     for (; n >= 0; n--) { IStorage_Release(at[n]); at[n] = NULL; }
 }
 
+/* CopyTo has no limit at 200 levels (Windows 11, sweep169 com.IStorage_CopyTo.4000_levels.direct / transacted) */
+static void test_copy_deep(void)
+{
+    static const BYTE d[] = "at the end";
+    enum { N = 4000 };
+    static IStorage *at[N + 1];
+    int n = 0;
+    CHECK_HR(StgCreateDocfile(NULL, STGM_CREATE | RW_EX, 0, &at[0]), S_OK);
+    if (!at[0]) return;
+    while (n < N && IStorage_CreateStorage(at[n], L"n", RW_EX, 0, 0, &at[n + 1]) == S_OK) n++;
+    CHECK(n == N);
+    CHECK_HR(put_stream(at[n], L"s", d, sizeof d), S_OK);
+    for (; n > 0; n--) IStorage_Release(at[n]);
+    for (int tx = 0; tx < 2; tx++) {
+        IStorage *x = NULL, *y;
+        CHECK_HR(StgCreateDocfile(NULL, STGM_CREATE | RW_EX | (tx ? STGM_TRANSACTED : 0), 0, &x), S_OK);
+        if (!x) continue;
+        CHECK_HR(IStorage_CopyTo(at[0], 0, NULL, NULL, x), S_OK);
+        CHECK_HR(IStorage_Commit(x, STGC_DEFAULT), S_OK);
+        for (n = 0; IStorage_OpenStorage(x, L"n", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &y) == S_OK; n++) at[n + 1] = x, x = y;
+        CHECK(n == N);
+        CHECK(stream_is(x, L"s", d, sizeof d));
+        IStorage_Release(x);
+        for (; n > 0; n--) IStorage_Release(at[n]);
+    }
+    IStorage_Release(at[0]);
+}
+
 /* data across the mini stream cutoff, in both directions, and big streams in v3 and v4 */
 static void round_trip(int v4)
 {
@@ -2783,6 +2811,7 @@ int main(int argc, char **argv)
     test_open_modes();
     test_streams();
     test_written_is_readable();
+    test_copy_deep();
     round_trip(0);
     round_trip(1);
     test_enum();

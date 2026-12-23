@@ -1265,41 +1265,48 @@ HRESULT Overlay::commit()
 
 /* ------------------------------------------------------------------ copying between trees */
 
-HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams, int depth)
+static HRESULT copy_stream(Tree *src, uint32_t from, Tree *dst, uint32_t to)
 {
-    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
-    Info si;
-    HRESULT hr = src->info(from, si);
+    HRESULT hr = dst->set_size(to, 0);
     if (hr < 0) return hr;
-    if (si.type == T_STREAM) {
-        if ((hr = dst->set_size(to, 0)) < 0) return hr;
-        std::vector<uint8_t> buf(65536);
-        for (uint64_t off = 0;;) {
-            size_t got = 0;
-            if ((hr = src->read(from, off, buf.data(), buf.size(), &got)) < 0) return hr;
-            if (!got) break;
-            if ((hr = dst->write(to, off, buf.data(), got)) < 0) return hr;
-            off += got;
-        }
-        return S_OK;
+    std::vector<uint8_t> buf(65536);
+    for (uint64_t off = 0;;) {
+        size_t got = 0;
+        if ((hr = src->read(from, off, buf.data(), buf.size(), &got)) < 0) return hr;
+        if (!got) return S_OK;
+        if ((hr = dst->write(to, off, buf.data(), got)) < 0) return hr;
+        off += got;
     }
-    InfoSet s;
-    s.clsid = si.clsid; s.state_bits = si.state; s.state_mask = ~0u;
-    if ((hr = dst->set_info(to, s)) < 0) return hr;
-    std::vector<uint32_t> k;
-    if ((hr = src->kids(from, k)) < 0) return hr;
-    for (uint32_t c : k) {
-        Info ci;
-        if ((hr = src->info(c, ci)) < 0) return hr;
-        if (skip) { bool sk = false; for (auto &n : *skip) if (!name_cmp(n, ci.name)) sk = true; if (sk) continue; }
-        if ((ci.type == T_STORAGE && skip_storages) || (ci.type == T_STREAM && skip_streams)) continue;
-        uint32_t d;
-        if (dst->find(to, ci.name, &d) >= 0) {
-            Info di;
-            dst->info(d, di);
-            if (di.type != ci.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr; }
-        } else if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr;
-        if ((hr = copy_element(src, c, dst, d, nullptr, skip_storages, skip_streams, depth + 1)) < 0) return hr;
+}
+HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams)
+{
+    /* no recursion; in the order of one. Windows 11 copies 4000 levels (sweep169 com.IStorage_CopyTo.*), more is not recorded */
+    constexpr int COPY_DEPTH = 4000;
+    struct Item { uint32_t from, to; int depth; };   /* depth 0: `to` is the copy itself, else the storage to make it in */
+    std::vector<Item> work = { { from, to, 0 } };
+    while (!work.empty()) {
+        Item it = work.back(); work.pop_back();
+        Info si;
+        HRESULT hr = src->info(it.from, si);
+        if (hr < 0) return hr;
+        if (it.depth > COPY_DEPTH && si.type == T_STORAGE) return STG_E_INSUFFICIENTMEMORY;
+        uint32_t d = it.to;
+        if (it.depth) {
+            if (it.depth == 1 && skip) { bool sk = false; for (auto &n : *skip) if (!name_cmp(n, si.name)) sk = true; if (sk) continue; }
+            if ((si.type == T_STORAGE && skip_storages) || (si.type == T_STREAM && skip_streams)) continue;
+            if (dst->find(it.to, si.name, &d) >= 0) {
+                Info di;
+                dst->info(d, di);
+                if (di.type != si.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(it.to, si.name, si.type, &d)) < 0) return hr; }
+            } else if ((hr = dst->create(it.to, si.name, si.type, &d)) < 0) return hr;
+        }
+        if (si.type == T_STREAM) { if ((hr = copy_stream(src, it.from, dst, d)) < 0) return hr; continue; }
+        InfoSet s;
+        s.clsid = si.clsid; s.state_bits = si.state; s.state_mask = ~0u;
+        if ((hr = dst->set_info(d, s)) < 0) return hr;
+        std::vector<uint32_t> k;
+        if ((hr = src->kids(it.from, k)) < 0) return hr;
+        for (size_t i = k.size(); i-- > 0;) work.push_back({ k[i], d, it.depth + 1 });
     }
     return S_OK;
 }
