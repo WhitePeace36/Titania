@@ -747,7 +747,6 @@ static void *async_fetch_worker(void *arg)
     req.connect_ms = 10000;
     req.recv_ms = 10000;
     req.follow = true;
-    req.verify = false;
     if (tt_http_start(&req) && tt_http_wait_headers(&req)) {
         long st = tt_http_status(&req);
         std::string data;

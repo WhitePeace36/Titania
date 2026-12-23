@@ -9462,3 +9462,8 @@ gen/sort_peek_table.py         ^test_small_batch2_1440\b
 tests/small_batch2.sh          ^test_small_batch2_1440\b
 tests/test_small_batch2_1440.c ^test_small_batch2_1440\b
 src/util/time64.h              ^(tasksched|wave_1151_fuzz_parsers_3|com_task_wmi_619)\b
+src/mshtml_xhr.cpp             ^test_mshtml_https_1440\b
+src/mshtml_dom.cpp             ^test_mshtml_https_1440\b
+src/http.cpp                   ^test_mshtml_https_1440\b
+tests/http_server.py           ^test_mshtml_https_1440\b
+tests/test_mshtml_https_1440.c ^test_mshtml_https_1440\b
