@@ -3,8 +3,8 @@
  *         process killed on the way left a mixture of both for the others).
  * SEC-22: no success when nothing was kept (a read-only mount, a directory without the w bits);
  *         a file system without attributes is no error, with or without the w bits.
- * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; when the
- *         stored list is lost, nobody gets in until the owner gives a new one (bug: ERROR_DISK_FULL).
+ * SEC-27: a file keeps a list of any legal length, through a move, a second name, ReplaceFile and a transaction; a file
+ *         whose stored list is lost is one without a list (bug: ERROR_DISK_FULL).
  * SEC-26: ReplaceFile on a fiber with 60 KB of stack left (bug: a buffer of 64 KB there).
  * TITANIA_TEST_RUNDIR: the host's directory with the shared files of named objects. */
 #define WIN32_LEAN_AND_MEAN
@@ -199,8 +199,9 @@ static void any_length(void)
     CHECK(give(L"b.txt", MOST, READS), "the long list");
     int stored = lose_lists();
     CHECK(stored == 4, "%d lists are stored, not 4", stored);   /* a.txt, c.txt, ReplaceFile, d; b.txt has a.txt's */
-    CHECK(!opens(L"b.txt", GENERIC_READ) && GetLastError() == ERROR_ACCESS_DENIED, "its list is lost: open to all");
-    CHECK(entries(L"b.txt") == 0, "its list is lost: %d entries, not 0", entries(L"b.txt"));
+    CHECK(opens(L"b.txt", GENERIC_READ) && opens(L"b.txt", GENERIC_WRITE), "its list is lost: the user's own file does not open");
+    CHECK(make(L"a.txt") && entries(L"b.txt") == entries(L"a.txt"), "its list is lost: %d entries, a new file has %d", entries(L"b.txt"), entries(L"a.txt"));
+    DeleteFileW(L"a.txt");
     CHECK(give(L"b.txt", 1, READS), "its owner gives a new list");
     kept(L"b.txt", 2, "after the loss");
     CHECK(give(L"b.txt", MOST, READS), "the long list again");

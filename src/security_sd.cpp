@@ -1023,8 +1023,8 @@ eff_dacl tt_sec::profile_root(void)
 /* A file system keeps about 4 KB (ext4) or 16 KB (btrfs) in an attribute, none more than 64 KB. A longer descriptor is the file
  * <prefix>/security/<its SHA-256>, never changed, and the attribute is LONG_SD and the hash (bug: ERROR_DISK_FULL). So it goes
  * wherever the attribute goes (rename, second name, copy, ReplaceFile) and one is stored for all files with the same list. It
- * stays when the last of them is gone, as in NTFS' $Secure. Not found (deleted by hand, another user's or prefix's file): nobody
- * has access until the owner sets a new one. */
+ * stays when the last of them is gone, as in NTFS' $Secure. Not found (deleted by hand, another user's or prefix's file): the
+ * file is one without a descriptor, as it is to a Titania that does not know LONG_SD. */
 static const BYTE LONG_SD[4] = { 'T', 'S', 'D', 1 };
 constexpr size_t LONG_SD_REF = sizeof LONG_SD + SHA256_DIGEST_LENGTH;
 static std::string long_sd_path(const BYTE *ref)
@@ -1068,7 +1068,7 @@ static int put_sd_attr(int fd, const char *upath, const std::vector<BYTE> &b)
     auto put = [&](const BYTE *p, size_t n) { return (fd >= 0 ? fsetxattr(fd, SD_XATTR, p, n, 0) : setxattr(upath, SD_XATTR, p, n, 0)) ? errno : 0; };
     BYTE ref[LONG_SD_REF];
     int e = put(b.data(), b.size());
-    return (e == ENOSPC || e == E2BIG || e == ERANGE || e == EDQUOT) && b.size() > sizeof ref && long_sd_put(b, ref) ? put(ref, sizeof ref) : e;
+    return (e == ENOSPC || e == E2BIG || e == ERANGE || e == EDQUOT || e == EFBIG /* ntfs3 */) && b.size() > sizeof ref && long_sd_put(b, ref) ? put(ref, sizeof ref) : e;
 }
 stored_t tt_sec::stored_sd(int fd, const char *upath)
 {
@@ -1079,8 +1079,7 @@ stored_t tt_sec::stored_sd(int fd, const char *upath)
     r.sd = parse_wine_sd(b.data(), b.size(), &r.dyn);
     if (ref && r.sd.empty()) {
         static int warned;
-        if (!warned++) tt_log("security: the access list of a file is not in %s/security: nobody may open it\n", tt_prefix);
-        r.sd.assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
+        if (!warned++) tt_log("security: the access list of a file is not in %s/security: treated as a file without one\n", tt_prefix);
     }
     return r;
 }
