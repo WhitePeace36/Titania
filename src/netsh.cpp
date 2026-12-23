@@ -16,6 +16,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/sized_read.h"
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -572,7 +573,7 @@ int interface_cmd(const std::vector<str> &a, size_t i)
     gaa_t gaa = api<gaa_t>("iphlpapi", "GetAdaptersAddresses");
     ULONG len = 0;
     std::vector<uint8_t> buf;
-    if (gaa) { gaa(0, 0, nullptr, nullptr, &len); buf.resize(len ? len : 1); if (gaa(0, 0, nullptr, buf.data(), &len)) buf.clear(); }
+    if (gaa) { gaa(0, 0, nullptr, nullptr, &len); if (tt_sized_read(len, 111 /* ERROR_BUFFER_OVERFLOW */, [&](ULONG &n) { buf.resize(n ? n : 1); return gaa(0, 0, nullptr, buf.data(), &n); })) buf.clear(); }
     IP_ADAPTER_ADDRESSES_ *first = buf.empty() ? nullptr : (IP_ADAPTER_ADDRESSES_ *)buf.data();
     bool show = i < a.size() && word(a[i], "show");
     if (show && i + 1 < a.size() && word(a[i + 1], "interface")) {

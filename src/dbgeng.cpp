@@ -281,9 +281,10 @@ static void refresh_modules_locked(DebugClientObj *o)
     DWORD needed = 0;
     std::vector<HANDLE> mods(128);
     if (!penum(o->proc_handle, mods.data(), (DWORD)(mods.size() * sizeof(HANDLE)), &needed)) return;
-    if (needed > mods.size() * sizeof(HANDLE)) {
+    for (int i = 0; i < 8 && needed > mods.size() * sizeof(HANDLE); i++) {   /* (more may be loaded meanwhile) */
         size_t count = needed / sizeof(HANDLE);
         if (count > 8192) count = 8192;
+        if (count == mods.size()) break;
         mods.resize(count);
         if (!penum(o->proc_handle, mods.data(), (DWORD)(mods.size() * sizeof(HANDLE)), &needed)) return;
     }
@@ -425,7 +426,12 @@ static WINAPI HRESULT dc_GetRunningProcessSystemIds(void *s, uint64_t server, UL
     auto fn = (enum_p_t)tt_builtin_lookup("psapi", "EnumProcesses");
     std::vector<DWORD> pids(256);
     DWORD bytes = 0;
-    if (fn && fn(pids.data(), (DWORD)(pids.size() * sizeof(DWORD)), &bytes)) {
+    bool ok = fn && fn(pids.data(), (DWORD)(pids.size() * sizeof(DWORD)), &bytes);
+    while (ok && bytes >= pids.size() * sizeof(DWORD)) {   /* (full: there may be more; bug: 256 at most) */
+        pids.resize(pids.size() * 2);
+        ok = fn(pids.data(), (DWORD)(pids.size() * sizeof(DWORD)), &bytes);
+    }
+    if (ok) {
         ULONG n = bytes / sizeof(DWORD);
         if (actual) *actual = n;
         if (ids && count) {

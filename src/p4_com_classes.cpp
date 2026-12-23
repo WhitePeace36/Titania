@@ -43,6 +43,7 @@
 #include "com_server.h"
 #include "oleauto.h"
 #include "oaidl.h"
+#include "util/sized_read.h"
 #include <pthread.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -13831,8 +13832,8 @@ public:
             if (err != 0) return sp_reg_err_to_hr(err);
             if (type != SP_REG_SZ_ && type != SP_REG_EXPAND_SZ_) return SPERR_NOT_FOUND_;
             if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
-            std::vector<BYTE> buf((size_t)cb + 4, 0);
-            err = sp_reg_query(hk, vn, &type, buf.data(), &cb);
+            std::vector<BYTE> buf;
+            err = tt_sized_read(cb, ERROR_MORE_DATA, [&](DWORD &size) { buf.assign((size_t)size + 4, 0); return sp_reg_query(hk, vn, &type, buf.data(), &size); });
             if (err != 0) return sp_reg_err_to_hr(err);
             size_t chars = cb / 2;
             const char16_t *ws = reinterpret_cast<const char16_t *>(buf.data());

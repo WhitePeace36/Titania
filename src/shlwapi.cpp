@@ -8,6 +8,7 @@
 #include "istream.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/sized_read.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -903,8 +904,9 @@ static WINAPI IStream_ *tt_SHOpenRegStream2W(HANDLE key, const WCHAR *sub, const
     if (access != 1 /* STGM_WRITE */) {
         DWORD n = 0;
         auto query = SHL_API("advapi32", RegQueryValueExW, LONG, HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-        if (!query(k, value, NULL, NULL, NULL, &n) && n && s->mb->resize(n)) {
-            if (query(k, value, NULL, NULL, s->mb->buf, &n) || !s->mb->resize(n)) s->mb->resize(0);
+        if (!query(k, value, NULL, NULL, NULL, &n) && n) {
+            LONG r = tt_sized_read(n, ERROR_MORE_DATA, [&](DWORD &len) { return s->mb->resize(len) ? query(k, value, NULL, NULL, s->mb->buf, &len) : (LONG)ERROR_NOT_ENOUGH_MEMORY; });
+            if (r || !s->mb->resize(n)) s->mb->resize(0);
         }
     }
     s->mb->reg = k;

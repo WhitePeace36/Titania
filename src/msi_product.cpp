@@ -14,6 +14,7 @@
 #include "lnk.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/sized_read.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -71,8 +72,8 @@ bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD v
     typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    std::vector<uint8_t> d(size + 2);
-    if (!e) e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size);
+    std::vector<uint8_t> d;
+    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
     close_key(h);
     if (e) return false;
     if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = itos(x); return true; }
@@ -1235,8 +1236,8 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
                             return ERROR_SUCCESS;
                         }
                         if (tp == 1 || tp == 2) {
-                            std::vector<uint8_t> d(sz + 4, 0);
-                            if (!api<q_t>("advapi32", "RegQueryValueExW")(hk, wc(u"PackageCode"), nullptr, &tp, d.data(), &sz)) {
+                            std::vector<uint8_t> d;
+                            if (!tt_sized_read(sz, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return api<q_t>("advapi32", "RegQueryValueExW")(hk, wc(u"PackageCode"), nullptr, &tp, d.data(), &n); })) {
                                 ustr raw = wz((const WCHAR *)d.data());
                                 close_key(hk);
                                 if (raw.empty()) { v.clear(); return ERROR_SUCCESS; }
@@ -2606,8 +2607,8 @@ static bool sl_reg_get_msi_str(HKEY_ root, const ustr &key, const ustr &name, us
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
     if (e || size > 64u * 1024u * 1024u) { close_key(h); return false; }
-    std::vector<uint8_t> d((size_t)size + 2);
-    e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size);
+    std::vector<uint8_t> d;
+    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
     close_key(h);
     if (e) return false;
     if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = u"#" + itos(x); return true; }
@@ -3558,8 +3559,8 @@ static UINT read_patches_multi_sz(HKEY_ root, const ustr &pkey, std::vector<ustr
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, nullptr, &size);
     if (e) { close_key(h); return ERROR_SUCCESS; }
     if (type != 7 /* REG_MULTI_SZ */ || size > 16u * 1024u * 1024u) { close_key(h); return E_BAD_CONFIGURATION; }
-    std::vector<uint8_t> d(size + 4);
-    e = api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, d.data(), &size);
+    std::vector<uint8_t> d;
+    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, d.data(), &n); });
     if (e) { close_key(h); return ERROR_SUCCESS; }
     ustr raw((const char16_t *)d.data(), size / 2);
     bool any_bad = false;

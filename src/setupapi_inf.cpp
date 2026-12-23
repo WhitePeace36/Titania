@@ -30,6 +30,7 @@
 #include "com_server.h"
 #include "util/file_save.h"
 #include "util/k32_alloc.h"
+#include "util/sized_read.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -6436,10 +6437,13 @@ WINAPI LONG tt_QueryRegistryValue(HKEY hkey, const WCHAR *val_name, BYTE **data_
     DWORD sz = 0;
     LONG rc = reg_query(hkey, val_name ? wc(vn) : nullptr, nullptr, type_out, nullptr, &sz);
     if (rc != 0) return rc;
-    BYTE *buf = (BYTE *)tt_MyMalloc(sz ? sz : 1);
-    if (!buf) return (LONG)ERR_NOT_ENOUGH_MEMORY;
-    rc = reg_query(hkey, val_name ? wc(vn) : nullptr, nullptr, type_out, buf, &sz);
-    if (rc != 0) { tt_MyFree(buf); return rc; }
+    BYTE *buf = nullptr;
+    rc = tt_sized_read(sz, ERROR_MORE_DATA, [&](DWORD &size) {
+        if (buf) tt_MyFree(buf);
+        buf = (BYTE *)tt_MyMalloc(size ? size : 1);
+        return buf ? reg_query(hkey, val_name ? wc(vn) : nullptr, nullptr, type_out, buf, &size) : (LONG)ERR_NOT_ENOUGH_MEMORY;
+    });
+    if (rc != 0) { if (buf) tt_MyFree(buf); return rc; }
     *data_out = buf;
     *size_out = sz;
     return 0;
@@ -8142,13 +8146,13 @@ WINAPI DWORD tt_RetrieveServiceConfig(HANDLE hsvc, void **cfg_out)
     DWORD need = 0;
     qsc(hsvc, nullptr, 0, &need);
     if (need == 0) return last_error() ? last_error() : ERR_INVALID_HANDLE;
-    void *buf = tt_MyMalloc(need);
-    if (!buf) return ERR_NOT_ENOUGH_MEMORY;
-    if (!qsc(hsvc, buf, need, &need)) {
-        DWORD err = last_error() ? last_error() : ERR_INVALID_DATA;
-        tt_MyFree(buf);
-        return err;
-    }
+    void *buf = nullptr;
+    DWORD err = tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &size) -> DWORD {
+        if (buf) tt_MyFree(buf);
+        if (!(buf = tt_MyMalloc(size))) return ERR_NOT_ENOUGH_MEMORY;
+        return qsc(hsvc, buf, size, &size) ? 0 : last_error() ? last_error() : ERR_INVALID_DATA;
+    });
+    if (err) { if (buf) tt_MyFree(buf); return err; }
     *cfg_out = buf;
     return 0;
 }

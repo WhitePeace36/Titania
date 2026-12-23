@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/k32_alloc.h"
+#include "util/sized_read.h"
 #include <atomic>
 #include <ctype.h>
 #include <set>
@@ -1024,10 +1025,13 @@ static WINAPI DWORD tt_ResUtilGetBinaryValue(HKEY hkeyClusterKey, const WCHAR *p
     DWORD type = 0, cb = 0;
     DWORD err = resutil_reg_query(hkeyClusterKey, pszValueName, &type, nullptr, &cb);
     if (err != ERROR_SUCCESS) return err;
-    BYTE *buf = (BYTE *)tt_local_alloc(cb ? cb : 1, true);
-    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
-    err = resutil_reg_query(hkeyClusterKey, pszValueName, &type, buf, &cb);
-    if (err != ERROR_SUCCESS) { resutil_local_free(buf); return err; }
+    BYTE *buf = nullptr;
+    err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
+        if (buf) resutil_local_free(buf);
+        buf = (BYTE *)tt_local_alloc(size ? size : 1, true);
+        return buf ? (DWORD)resutil_reg_query(hkeyClusterKey, pszValueName, &type, buf, &size) : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+    });
+    if (err != ERROR_SUCCESS) { if (buf) resutil_local_free(buf); return err; }
     *ppbOutValue = buf;
     *pcbOutValueSize = cb;
     return ERROR_SUCCESS;
@@ -1047,11 +1051,13 @@ static WINAPI WCHAR *tt_ResUtilGetSzValue(HKEY hkeyClusterKey, const WCHAR *pszV
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;
     }
-    if (cb > 0x7FFFFFFCu) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    auto *buf = (WCHAR *)tt_local_alloc((size_t)cb + sizeof(WCHAR), true);
-    if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    err = resutil_reg_query(hkeyClusterKey, pszValueName, &type, (BYTE *)buf, &cb);
-    if (err != ERROR_SUCCESS) { resutil_local_free(buf); tt_set_last_error(err); return nullptr; }
+    WCHAR *buf = nullptr;
+    err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
+        if (buf) resutil_local_free(buf);
+        buf = size > 0x7FFFFFFCu ? nullptr : (WCHAR *)tt_local_alloc((size_t)size + sizeof(WCHAR), true);
+        return buf ? (DWORD)resutil_reg_query(hkeyClusterKey, pszValueName, &type, (BYTE *)buf, &size) : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+    });
+    if (err != ERROR_SUCCESS) { if (buf) resutil_local_free(buf); tt_set_last_error(err); return nullptr; }
     return buf;
 }
 
@@ -1260,9 +1266,11 @@ static WINAPI DWORD tt_ResUtilGetProperty(HKEY hkeyClusterKey, const RESUTIL_PRO
     DWORD err = resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, nullptr, &cb);
     std::vector<BYTE> data;
     if (err == ERROR_SUCCESS) {
-        if (cb > MAX_RESUTIL_REG_BYTES_) return ERROR_NOT_ENOUGH_MEMORY;
-        data.resize(cb ? cb : 1, 0);
-        err = resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, data.data(), &cb);
+        err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
+            if (size > MAX_RESUTIL_REG_BYTES_) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+            data.assign(size ? size : 1, 0);
+            return (DWORD)resutil_reg_query(hkeyClusterKey, pPropertyTableItem->Name, &type, data.data(), &size);
+        });
         if (err != ERROR_SUCCESS) return err;
     } else if (err == ERROR_FILE_NOT_FOUND) {
         if (pPropertyTableItem->Format == CLUSPROP_FORMAT_DWORD_ || pPropertyTableItem->Format == CLUSPROP_FORMAT_LONG_) {
@@ -1305,9 +1313,12 @@ static DWORD get_properties_common(HKEY hkeyClusterKey, const RESUTIL_PROPERTY_I
         DWORD type = 0, cb = 0;
         err = resutil_reg_query(hkeyClusterKey, it.Name, &type, nullptr, &cb);
         if (err == ERROR_SUCCESS) {
-            if (cb > MAX_RESUTIL_REG_BYTES_) return ERROR_NOT_ENOUGH_MEMORY;
-            std::vector<BYTE> data(cb ? cb : 1, 0);
-            err = resutil_reg_query(hkeyClusterKey, it.Name, &type, data.data(), &cb);
+            std::vector<BYTE> data;
+            err = tt_sized_read(cb, ERROR_MORE_DATA_, [&](DWORD &size) {
+                if (size > MAX_RESUTIL_REG_BYTES_) return (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+                data.assign(size ? size : 1, 0);
+                return (DWORD)resutil_reg_query(hkeyClusterKey, it.Name, &type, data.data(), &size);
+            });
             if (err != ERROR_SUCCESS) return err;
             append_clusprop_entry(out, it.Name, nlen, it.Format, data.data(), cb);
             count++;

@@ -27,6 +27,7 @@
 #include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include "wmi_internal.h"
+#include "util/sized_read.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -6112,8 +6113,8 @@ static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerNa
         DWORD needed = 0, returned = 0;
         fn(pServerName, 2, nullptr, 0, &needed, &returned);
         if (needed > 0) {
-            std::vector<BYTE> buf(needed);
-            if (fn(pServerName, 2, buf.data(), needed, &needed, &returned)) {
+            std::vector<BYTE> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(pServerName, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
                 auto *arr = (const MONITOR_INFO_2W_SAT *)buf.data();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName) {

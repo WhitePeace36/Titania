@@ -29,6 +29,7 @@
 #include "util/screencast_pw.h"
 #include "com_server.h"
 #include "util/k32_alloc.h"
+#include "util/sized_read.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -21151,9 +21152,9 @@ static bool lookup_kbase_family_first(const std::u16string &family, std::u16stri
     uint32_t count = 0, buflen = 0;
     LONG r = fn((const WCHAR *)family.c_str(), &count, nullptr, &buflen, nullptr);
     if (r != ERROR_INSUFFICIENT_BUFFER || count == 0 || buflen == 0 || count > 4096 || buflen > 65536) return false;
-    std::vector<WCHAR *> ptrs(count);
-    std::vector<WCHAR> buf(buflen);
-    r = fn((const WCHAR *)family.c_str(), &count, ptrs.data(), &buflen, buf.data());
+    std::vector<WCHAR *> ptrs;
+    std::vector<WCHAR> buf;
+    r = tt_sized_read(buflen, ERROR_INSUFFICIENT_BUFFER, [&](uint32_t &n) { ptrs.resize(count); buf.resize(n); return fn((const WCHAR *)family.c_str(), &count, ptrs.data(), &n, buf.data()); });
     if (r != ERROR_SUCCESS || count == 0 || !ptrs[0]) return false;
     full_out.assign((const char16_t *)ptrs[0]);
     return true;

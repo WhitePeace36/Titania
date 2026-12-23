@@ -8,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
+#include "util/sized_read.h"
 #include <vector>
 
 using namespace shl;
@@ -68,8 +69,8 @@ LONG query_value(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *le
     DWORD t = 0, n = 0;
     LONG r = reg_query(k, name, &t, nullptr, &n);
     if (r) return r;
-    std::vector<BYTE> raw(n + 2, 0);
-    if ((r = reg_query(k, name, &t, raw.data(), &n))) return r;
+    std::vector<BYTE> raw;
+    if ((r = tt_sized_read(n, ERROR_MORE_DATA_, [&](DWORD &size) { raw.assign((size_t)size + 2, 0); return reg_query(k, name, &t, raw.data(), &size); }))) return r;
     DWORD out_n = n, raw_n = n;
     if (t == REG_EXPAND_SZ_) {
         auto ees = SHL_API("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
@@ -97,8 +98,8 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
     DWORD t = 0, n = 0;
     LONG r = query_value(k, name, &t, nullptr, &n);
     if (r) return r;
-    std::vector<BYTE> buf(n + 2, 0);
-    if ((r = query_value(k, name, &t, buf.data(), &n))) return r;
+    std::vector<BYTE> buf;
+    if ((r = tt_sized_read(n, ERROR_MORE_DATA_, [&](DWORD &size) { buf.assign((size_t)size + 2, 0); return query_value(k, name, &t, buf.data(), &size); }))) return r;
     if (t == REG_SZ_ || t == REG_EXPAND_SZ_ || t == REG_MULTI_SZ_) {
         int need = tt_utf16_to_acp((const WCHAR *)buf.data(), (int)(n / 2), nullptr, 0);
         std::vector<BYTE> nb((size_t)need + 1, 0);
@@ -108,8 +109,8 @@ LONG query_value_a(HANDLE k, const WCHAR *name, DWORD *type, void *data, DWORD *
     DWORD out_n = n;
     DWORD st = 0, sn = 0;   /* a REG_EXPAND_SZ: the same rules on the stored string's ANSI size */
     if (!reg_query(k, name, &st, nullptr, &sn) && st == REG_EXPAND_SZ_) {
-        std::vector<BYTE> raw(sn + 2, 0);
-        reg_query(k, name, &st, raw.data(), &sn);
+        std::vector<BYTE> raw;
+        tt_sized_read(sn, ERROR_MORE_DATA_, [&](DWORD &size) { raw.assign((size_t)size + 2, 0); return reg_query(k, name, &st, raw.data(), &size); });
         DWORD raw_a = (DWORD)tt_utf16_to_acp((const WCHAR *)raw.data(), -1, nullptr, 0);
         if (raw_a > out_n) out_n = raw_a;
         if (data && *len >= raw_a && *len < n) { *(char *)data = 0; *len = out_n; if (type) *type = t; return ERROR_MORE_DATA_; }
@@ -373,9 +374,13 @@ static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHA
     DWORD size = 0;
     LONG r = query_value(key.h, v, nullptr, nullptr, &size);
     if (r) return hr_from(r);
-    void *buf = tt_local_alloc(size + 2, true);
+    void *buf = nullptr;
+    r = tt_sized_read(size, ERROR_MORE_DATA_, [&](DWORD &len) {
+        if (buf) tt_LocalFree(buf);
+        return (buf = tt_local_alloc((size_t)len + 2, true)) ? query_value(key.h, v, t, buf, &len) : (LONG)ERROR_NOT_ENOUGH_MEMORY;
+    });
     if (!buf) return E_OUTOFMEMORY;
-    if ((r = query_value(key.h, v, t, buf, &size))) { tt_LocalFree(buf); return hr_from(r); }
+    if (r) { tt_LocalFree(buf); return hr_from(r); }
     *d = buf;
     if (n) *n = size;
     return S_OK;

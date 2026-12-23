@@ -30,6 +30,7 @@
 #include <climits>
 #include "util/fnv1a.h"
 #include "util/win_path.h"
+#include "util/sized_read.h"
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
 
@@ -2293,8 +2294,9 @@ static bool svc_config(HANDLE svc, SvcConfig &c)
     typedef BOOL (WINAPI *q_t)(HANDLE, void *, DWORD, DWORD *);
     DWORD need = 0;
     adv<q_t>("QueryServiceConfigW")(svc, nullptr, 0, &need);
-    std::vector<uint64_t> b(need / 8 + 1);
-    if (!need || !adv<q_t>("QueryServiceConfigW")(svc, b.data(), (DWORD)b.size() * 8, &need)) return false;
+    auto err_of = [](BOOL ok) -> DWORD { return ok ? 0 : tt_get_last_error(); };   /* (ERROR_INSUFFICIENT_BUFFER: longer by now) */
+    std::vector<uint64_t> b;
+    if (!need || tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { b.assign(n / 8 + 1, 0); return err_of(adv<q_t>("QueryServiceConfigW")(svc, b.data(), (DWORD)b.size() * 8, &n)); })) return false;
     const Q *q = (const Q *)b.data();
     c.type = q->type; c.start = q->start; c.errctl = q->errctl;
     c.cmd = wstr(q->cmd); c.group = wstr(q->group); c.user = wstr(q->user); c.display = wstr(q->display);
@@ -2306,8 +2308,8 @@ static bool svc_config(HANDLE svc, SvcConfig &c)
         typedef BOOL (WINAPI *q2_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
         DWORD n = 0;
         adv<q2_t>("QueryServiceConfig2W")(svc, level, nullptr, 0, &n);
-        d.assign(n / 8 + 1, 0);
-        return n && adv<q2_t>("QueryServiceConfig2W")(svc, level, d.data(), (DWORD)d.size() * 8, &n);
+        d.assign(1, 0);
+        return n && !tt_sized_read(n, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &len) { d.assign(len / 8 + 1, 0); return err_of(adv<q2_t>("QueryServiceConfig2W")(svc, level, d.data(), (DWORD)d.size() * 8, &len)); });
     };
     if (q2(SVC_CONFIG_DESCRIPTION)) c.desc = wstr(*(WCHAR **)d.data());
     for (DWORD l : { 3u, 4u, 5u, 7u }) if ((c.have[l] = q2(l))) c.dw[l] = *(DWORD *)d.data();
@@ -2324,8 +2326,8 @@ static bool svc_config(HANDLE svc, SvcConfig &c)
     typedef BOOL (WINAPI *qs_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
     need = 0;
     adv<qs_t>("QueryServiceObjectSecurity")(svc, 4 /* DACL_SECURITY_INFORMATION */, nullptr, 0, &need);
-    c.sd.assign(need ? need / 8 + 1 : 0, 0);
-    if (need && !adv<qs_t>("QueryServiceObjectSecurity")(svc, 4, c.sd.data(), (DWORD)c.sd.size() * 8, &need)) c.sd.clear();
+    c.sd.clear();
+    if (need && tt_sized_read(need, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { c.sd.assign(n / 8 + 1, 0); return err_of(adv<qs_t>("QueryServiceObjectSecurity")(svc, 4, c.sd.data(), (DWORD)c.sd.size() * 8, &n)); })) c.sd.clear();
     return true;
 }
 /* the levels 2-7 and the DACL as saved (after the service is created or reconfigured) */
@@ -2615,8 +2617,8 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
     if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2 && size <= 64u * 1024u * 1024u) {
-        std::vector<uint8_t> d((size_t)size + 2);
-        if (!api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size)) {
+        std::vector<uint8_t> d;
+        if (!tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); })) {
             const char16_t *w = (const char16_t *)d.data();
             size_t len = size / 2, i = 0;
             while (i < len && w[i]) {
@@ -3193,8 +3195,8 @@ static ustr reg_raw_value(HKEY_ root, const ustr &key, const ustr &name, bool &f
     if (api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return ustr();
     DWORD type = 0, size = 0;
     LONG e = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    std::vector<uint8_t> d(size + 4);
-    if (!e) e = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &size);
+    std::vector<uint8_t> d;
+    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
     api<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey")(h);
     if (e) return ustr();
     found = true;

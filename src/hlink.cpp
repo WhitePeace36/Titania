@@ -13,6 +13,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "com_moniker.h"
+#include "util/sized_read.h"
 #include <cstring>
 #include <memory>
 #include <new>
@@ -2280,10 +2281,15 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
         return *ppwzReference ? S_OK : E_OUTOFMEMORY_;
     }
 
-    WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes + sizeof(WCHAR));
+    WCHAR *buf = nullptr;
+    r = tt_sized_read(bytes, ERROR_MORE_DATA, [&](DWORD &size) {
+        if (buf) co_free_hl(buf);
+        buf = size > MAX_HL_STR * sizeof(WCHAR) ? nullptr : (WCHAR *)tt_CoTaskMemAlloc(size + sizeof(WCHAR));
+        if (!buf) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        memset(buf, 0, size + sizeof(WCHAR));
+        return regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002, nullptr, buf, &size);
+    });
     if (!buf) return E_OUTOFMEMORY_;
-    memset(buf, 0, bytes + sizeof(WCHAR));
-    r = regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002, nullptr, buf, &bytes);
     if (r != 0) {
         co_free_hl(buf);
         return (HRESULT)(0x80070000u | (DWORD)r);

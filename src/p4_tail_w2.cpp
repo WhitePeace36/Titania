@@ -12,6 +12,7 @@
 #include "util/ascii.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/sized_read.h"
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <pthread.h>
@@ -258,8 +259,8 @@ static void ntprint_populate_defaults(std::vector<NtPrintDriverEntry> &out)
         DWORD needed = 0, returned = 0;
         fn(nullptr, nullptr, 2, nullptr, 0, &needed, &returned);
         if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf(needed);
-            if (fn(nullptr, nullptr, 2, buf.data(), needed, &needed, &returned)) {
+            std::vector<BYTE> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
                 auto *arr = (const WinSpoolDriverInfo2W *)buf.data();
                 for (DWORD i = 0; i < returned && out.size() < NTPRINT_MAX_ENTRIES; i++) {
                     if (!arr[i].pName) continue;
@@ -350,8 +351,8 @@ static bool ntprint_has_spooler_driver(const std::u16string &name)
         DWORD needed = 0, returned = 0;
         fn(nullptr, nullptr, 2, nullptr, 0, &needed, &returned);
         if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf(needed);
-            if (fn(nullptr, nullptr, 2, buf.data(), needed, &needed, &returned)) {
+            std::vector<BYTE> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
                 auto *arr = (const WinSpoolDriverInfo2W *)buf.data();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))
@@ -375,8 +376,8 @@ static bool ntprint_has_spooler_monitor(const std::u16string &name)
         DWORD needed = 0, returned = 0;
         fn(nullptr, 2, nullptr, 0, &needed, &returned);
         if (needed > 0 && needed < 4u * 1024u * 1024u) {
-            std::vector<BYTE> buf(needed);
-            if (fn(nullptr, 2, buf.data(), needed, &needed, &returned)) {
+            std::vector<BYTE> buf;
+            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD { buf.resize(n); return fn(nullptr, 2, buf.data(), n, &n, &returned) ? 0 : tt_get_last_error(); })) {
                 auto *arr = (const WinSpoolMonitorInfo2W *)buf.data();
                 for (DWORD i = 0; i < returned; i++) {
                     if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))

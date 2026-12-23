@@ -11,6 +11,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/sized_read.h"
 #include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD code, DWORD flags, DWORD n, const ULONG_PTR *args);
@@ -55,8 +56,7 @@ bool raw_value(HANDLE k, const WCHAR *name, DWORD *type, std::vector<BYTE> &out)
     auto q = ADV(RegQueryValueExW, LONG, HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD n = 0;
     if (q(k, name, nullptr, type, nullptr, &n)) return false;
-    out.resize(n);
-    if (n && q(k, name, nullptr, type, out.data(), &n)) return false;
+    if (n && tt_sized_read(n, ERROR_MORE_DATA, [&](DWORD &len) { out.resize(len); return q(k, name, nullptr, type, out.data(), &len); })) return false;
     out.resize(n);
     return true;
 }

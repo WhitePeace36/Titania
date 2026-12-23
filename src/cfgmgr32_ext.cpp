@@ -27,6 +27,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/sized_read.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -3078,8 +3079,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             DWORD pt = 0; ULONG sz = 0;
             CONFIGRET cr = pGp(dn, &key, &pt, nullptr, &sz, 0);
             if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) return false;
-            out_data.resize(sz);
-            if (sz > 0 && pGp(dn, &key, &pt, out_data.data(), &sz, 0) != CR_SUCCESS) return false;
+            if (sz > 0 && tt_sized_read(sz, CR_BUFFER_SMALL, [&](ULONG &n) { out_data.resize(n); return pGp(dn, &key, &pt, out_data.data(), &n, 0); }) != CR_SUCCESS) return false;
             out_type = pt;
             out_data.resize(sz);
             return true;
@@ -3091,8 +3091,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             DWORD pt = 0; ULONG sz = 0;
             CONFIGRET cr = pGip((const WCHAR *)id.c_str(), &key, &pt, nullptr, &sz, 0);
             if (cr != CR_BUFFER_SMALL && cr != CR_SUCCESS) return false;
-            out_data.resize(sz);
-            if (sz > 0 && pGip((const WCHAR *)id.c_str(), &key, &pt, out_data.data(), &sz, 0) != CR_SUCCESS) return false;
+            if (sz > 0 && tt_sized_read(sz, CR_BUFFER_SMALL, [&](ULONG &n) { out_data.resize(n); return pGip((const WCHAR *)id.c_str(), &key, &pt, out_data.data(), &n, 0); }) != CR_SUCCESS) return false;
             out_type = pt;
             out_data.resize(sz);
             return true;
@@ -3111,8 +3110,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             if (pLoc && pGk && pLoc(&dn, (WCHAR *)id.c_str(), 0) == CR_SUCCESS) {
                 ULONG n = 0;
                 if (pGk(dn, nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0 && n <= 256) {
-                    keys.resize(n);
-                    if (pGk(dn, keys.data(), &n, 0) == CR_SUCCESS) keys.resize(n);
+                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) { keys.resize(k); return pGk(dn, keys.data(), &k, 0); }) == CR_SUCCESS) keys.resize(n);
                     else keys.clear();
                 }
             }
@@ -3122,8 +3120,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
             if (pGik) {
                 ULONG n = 0;
                 if (pGik((const WCHAR *)id.c_str(), nullptr, &n, 0) == CR_BUFFER_SMALL && n > 0 && n <= 256) {
-                    keys.resize(n);
-                    if (pGik((const WCHAR *)id.c_str(), keys.data(), &n, 0) == CR_SUCCESS) keys.resize(n);
+                    if (tt_sized_read(n, CR_BUFFER_SMALL, [&](ULONG &k) { keys.resize(k); return pGik((const WCHAR *)id.c_str(), keys.data(), &k, 0); }) == CR_SUCCESS) keys.resize(n);
                     else keys.clear();
                 }
             }

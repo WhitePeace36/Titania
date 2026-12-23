@@ -37,6 +37,7 @@
 #include "util/steam_input_filter.h"
 #include "com.h"
 #include "user.h"
+#include "util/sized_read.h"
 #include <sys/eventfd.h>
 #include <pthread.h>
 #include <dirent.h>
@@ -1669,8 +1670,9 @@ bool class_prop(const GUID &cls, bool iface, const DEVPROPKEY &k, Prop &p)
                     DWORD rt = 0, req = 0;
                     DWORD err = class_reg_prop_get(cls, sp, &rt, nullptr, 0, &req, true);
                     if (err == ERROR_INSUFFICIENT_BUFFER || err == 0) {
-                        std::vector<uint8_t> rv(req);
-                        if (class_reg_prop_get(cls, sp, &rt, rv.empty() ? nullptr : rv.data(), req, &req, true) == 0) {
+                        std::vector<uint8_t> rv;
+                        if (tt_sized_read(req, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) { rv.resize(n); return class_reg_prop_get(cls, sp, &rt, rv.empty() ? nullptr : rv.data(), n, &n, true); }) == 0) {
+                            rv.resize(req);
                             reg_to_prop(*rs, rt, std::move(rv), p);
                             return true;
                         }

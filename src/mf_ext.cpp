@@ -1129,6 +1129,7 @@ static WINAPI HRESULT tt_MFGetConfigurationString(const WCHAR *subkey, const WCH
         if (!buf || *cch < need) { *cch = need; return E_NOT_SUFFICIENT_BUFFER; }
         cb = *cch * (DWORD)sizeof(WCHAR);
         r = reg_get_value()(root, (const WCHAR *)key.c_str(), name, RRF_RT_REG_SZ_, nullptr, buf, &cb);
+        if (r == ERROR_MORE_DATA) { *cch = cb / sizeof(WCHAR); return E_NOT_SUFFICIENT_BUFFER; }   /* (it has grown since) */
         if (r) return hresult_from_win32((DWORD)r);
         *cch = cb / sizeof(WCHAR);
         return S_OK;

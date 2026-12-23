@@ -14,6 +14,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/sized_read.h"
 #include <arpa/inet.h>
 #include <array>
 #include <netinet/in.h>
@@ -6412,9 +6413,13 @@ static WINAPI void *tt_DnsQueryConfigAllocEx(DWORD config, const WCHAR *adapter,
     DWORD len = 0;
     tt_DnsQueryConfig(config, 0, adapter, nullptr, nullptr, &len);
     if (!len) len = 64;
-    void *p = tt_DnsApiAllocZero(len);
-    if (!p) return nullptr;
-    if (tt_DnsQueryConfig(config, 0, adapter, nullptr, p, &len) != 0) { tt_DnsApiFree(p); return nullptr; }
+    void *p = nullptr;
+    auto r = tt_sized_read(len, ERROR_MORE_DATA_, [&](DWORD &n) {
+        if (p) tt_DnsApiFree(p);
+        p = tt_DnsApiAllocZero(n);
+        return p ? (DWORD)tt_DnsQueryConfig(config, 0, adapter, nullptr, p, &n) : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
+    });
+    if (r && p) { tt_DnsApiFree(p); return nullptr; }
     return p;
 }
 static WINAPI DWORD tt_DnsSetConfigDword(DWORD flag, const WCHAR *adapter, DWORD val)

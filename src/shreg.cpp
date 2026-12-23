@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "com.h"
+#include "util/sized_read.h"
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -181,8 +182,8 @@ static WINAPI LONG tt_SHRegQueryUSValueA(void *h, const char *value, DWORD *type
     std::u16string v = w(value);
     DWORD t = 0, n = 0;
     LONG r = tt_SHRegQueryUSValueW(h, wp(value, v), &t, nullptr, &n, ignore_hkcu, nullptr, 0);
-    std::vector<BYTE> d(n);
-    if (!r) r = tt_SHRegQueryUSValueW(h, wp(value, v), &t, d.data(), &n, ignore_hkcu, nullptr, 0);
+    std::vector<BYTE> d;
+    if (!r) r = tt_sized_read(n, ERROR_MORE_DATA, [&](DWORD &size) { d.resize(size); return tt_SHRegQueryUSValueW(h, wp(value, v), &t, d.data(), &size, ignore_hkcu, nullptr, 0); });
     if (r) {
         return use_default(r, def, deflen, data, len);
     }

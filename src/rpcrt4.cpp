@@ -7,6 +7,7 @@
 #include "util/random.h"
 #include <vector>
 #include "com.h"
+#include "util/sized_read.h"
 #include <time.h>
 
 namespace {
@@ -70,8 +71,8 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
         ULONG len = 0;
         bool ok = false;
         if (gai && gai(nullptr, &len) == 111 /* ERROR_BUFFER_OVERFLOW */ && len >= sizeof(ai_head)) {
-            std::vector<unsigned char> b(len);
-            if (!gai(b.data(), &len))
+            std::vector<unsigned char> b;
+            if (!tt_sized_read(len, 111, [&](ULONG &n) { b.resize(n); return gai(b.data(), &n); }))
                 for (ai_head *a = (ai_head *)b.data(); a && !ok; a = (ai_head *)a->next)
                     if (a->addrlen == 6) { memcpy(node, a->addr, 6); ok = true; }
         }
