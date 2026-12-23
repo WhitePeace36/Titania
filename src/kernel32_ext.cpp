@@ -3226,10 +3226,11 @@ static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
         v = {}; v.base = 1ull << 32; v.size = 0 - v.base;   /* a 32-bit process: nothing there, ever */
     }
     if (touched) return true;
-    /* committed memory that may be read, but cannot be: a DLL that is just being set up. It is there in a moment, and nothing
-     * says so (bug: it was remembered, and a debugger waiting for the DLL did not see it) */
+    /* committed memory that may be read: another thread's question filled it meanwhile (bug: "not by me" was taken for "not
+     * there"), or a DLL is just being set up: it is there in a moment, and nothing says so (bug: it was remembered, and a
+     * debugger waiting for the DLL did not see it). The caller reads once more */
     const bool commit = v.state == 0x1000 /* MEM_COMMIT */;
-    if (commit && !(v.protect & 0x100 /* PAGE_GUARD */) && (v.protect & 0xFF) != 0x01 /* PAGE_NOACCESS */) return false;
+    if (commit && !(v.protect & 0x100 /* PAGE_GUARD */) && (v.protect & 0xFF) != 0x01 /* PAGE_NOACCESS */) return true;
     tt::ScopedLock l(c->lock);
     /* committed, but not to be read: the pages asked for; else the whole region */
     if (commit) { v.base = a & ~(uintptr_t)0xFFF; v.size = (((uint64_t)a + n + 0xFFF) & ~0xFFFull) - v.base; }

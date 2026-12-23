@@ -509,6 +509,13 @@ static int images(HANDLE p, ULONG_PTR *out, int max)
     }
     return n;
 }
+static HANDLE read_go; static volatile ULONG_PTR read_at;
+static DWORD WINAPI read_dir(void *p)
+{
+    IMAGE_EXPORT_DIRECTORY e; SIZE_T n;
+    WaitForSingleObject(read_go, INFINITE);
+    return ReadProcessMemory(p, (void *)read_at, &e, sizeof e, &n) && n == sizeof e && e.NumberOfFunctions;
+}
 static void test_dlls(void)
 {
     static ULONG_PTR before[1000], now[1000];
@@ -546,6 +553,25 @@ static void test_dlls(void)
         CHECK(ReadProcessMemory(pi.hProcess, (void *)d, &e, sizeof e, &n) && n == sizeof e && e.NumberOfFunctions);
     }
     finish(&pi);
+    /* bug: of several threads that read it at once only the first was answered */
+    for (int k = 0; k < 3; k++) {
+        int bad = 0;
+        if (!start(self, "load:winmm.dll,ws2_32.dll,crypt32.dll,dbghelp.dll", 0, &pi)) return;
+        sh->count = 1;
+        CHECK(wait_for(&sh->wait_tid));
+        for (int i = 0; i < 4; i++) {
+            HANDLE t[4]; DWORD ok;
+            read_at = export_dir(pi.hProcess, (ULONG_PTR)sh->bases[i]);
+            read_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+            for (int j = 0; j < 4; j++) t[j] = CreateThread(NULL, 0, read_dir, pi.hProcess, 0, NULL);
+            SetEvent(read_go);
+            for (int j = 0; j < 4; j++) { bad += WaitForSingleObject(t[j], 60000) != WAIT_OBJECT_0 || !GetExitCodeThread(t[j], &ok) || !ok; CloseHandle(t[j]); }
+            CloseHandle(read_go);
+        }
+        if (bad) printf("%d of 16 reads failed\n", bad);
+        CHECK(!bad);
+        finish(&pi);
+    }
 }
 static char linux_state(DWORD pid)
 {
