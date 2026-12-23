@@ -1193,7 +1193,8 @@ int main(int argc, char **argv)
     wc.lpfnWndProc = tip_proc; wc.lpszClassName = L"w1440tip"; RegisterClassW(&wc);
     g_parent = CreateWindowExW(0, L"w1440parent", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
     for (size_t i = 0; i < COUNT(g_parts); i++) {
-        if (argc > 1 && strcmp(argv[1], g_parts[i].name)) continue;
+        /* an argument is one part, "huge" the parts huge_*, "-huge" all others: with MALLOC_PERTURB_ calloc writes their 4 GB */
+        if (argc > 1 && strcmp(argv[1], g_parts[i].name) && strcmp(argv[1], strncmp(g_parts[i].name, "huge_", 5) ? "-huge" : "huge")) continue;
         g_part = g_parts[i].name;
         g_parts[i].fn();
     }
