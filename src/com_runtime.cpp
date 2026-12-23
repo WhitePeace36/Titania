@@ -602,6 +602,32 @@ static bool is_urlmon_builtin_clsid(const GUID &c)
     for (const GUID &g : k) if (g.d1 == c.d1 && g == c) return true;
     return false;
 }
+/* Where Windows makes a class Titania has built in: in the process that asks, except these (recorded: sweep183
+ * q1440.front.*, sweep209 q1440.classes.*). ole32's own classes also answer to INPROC_HANDLER here (not recorded). */
+static DWORD builtin_contexts(const GUID &c)
+{
+    enum : DWORD { IN = CLSCTX_INPROC_SERVER, LOCAL = CLSCTX_LOCAL_SERVER };
+    static const struct { GUID clsid; DWORD ctx; } k[] = {
+        { { 0x0002df01, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } }, LOCAL },      /* InternetExplorer */
+        { { 0xdf4fcc34, 0x067a, 0x4e0a, { 0x83, 0x52, 0x4a, 0x1a, 0x50, 0x95, 0x34, 0x6e } }, LOCAL },      /* InternetExplorerManager */
+        { { 0xc08afd90, 0xf2a1, 0x11d1, { 0x84, 0x55, 0x00, 0xa0, 0xc9, 0x1f, 0x38, 0x80 } }, LOCAL },      /* ShellBrowserWindow */
+        { { 0x000c101c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } }, LOCAL },      /* MsiServer */
+        { { 0x49bd2028, 0x1523, 0x11d1, { 0xad, 0x79, 0x00, 0xc0, 0x4f, 0xd8, 0xfd, 0xff } }, LOCAL },      /* UnsecuredApartment */
+        { { 0x4991d34b, 0x80a1, 0x4291, { 0x83, 0xb6, 0x33, 0x28, 0x36, 0x6b, 0x90, 0x97 } }, LOCAL },      /* BackgroundCopyManager */
+        { { 0xf087771f, 0xd74f, 0x4c1a, { 0xbb, 0x8a, 0xe1, 0x6a, 0xca, 0x91, 0x24, 0xea } }, LOCAL },      /* its 1.5, 2.0, 2.5 and */
+        { { 0x6d18ad12, 0xbde3, 0x4393, { 0xb3, 0x11, 0x09, 0x9c, 0x34, 0x6e, 0x6d, 0xf9 } }, LOCAL },      /* 3.0: the same service */
+        { { 0x03ca98d6, 0xff5d, 0x49b8, { 0xab, 0xc6, 0x03, 0xdd, 0x84, 0x12, 0x70, 0x20 } }, LOCAL },      /* (not recorded) */
+        { { 0x659cdea7, 0x489e, 0x11d9, { 0xa9, 0xcd, 0x00, 0x0d, 0x56, 0x96, 0x52, 0x51 } }, LOCAL },
+        { { 0xb6c292bc, 0x7c88, 0x41ee, { 0x8b, 0x54, 0x8e, 0xc9, 0x26, 0x17, 0xe5, 0x99 } }, LOCAL },      /* WiaDevMgr2 */
+        { { 0x3ad05575, 0x8857, 0x4850, { 0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09 } }, IN | LOCAL }, /* FileOperation */
+        { { 0x00021401, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } }, IN | LOCAL }, /* ShellLink: always in this process */
+        { { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } }, IN | LOCAL }, /* ApplicationActivationManager */
+    };
+    for (auto &e : k) if (e.clsid.d1 == c.d1 && e.clsid == c) return e.ctx;
+    GUID ole = CLSID_InProcFreeMarshaler;
+    ole.d1 = c.d1;
+    return c.d1 < 0x1000 && ole == c ? CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER : CLSCTX_INPROC_SERVER;
+}
 static HRESULT builtin_or_dll_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     if (is_urlmon_builtin_clsid(clsid)) {
@@ -663,27 +689,20 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
                 }
                 return hr;
             }
-        } else {   /* every other class: Titania's builtin first */
+        } else if (ctx & builtin_contexts(clsid_in) & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {   /* every other class: Titania's builtin first */
             HRESULT hr = builtin_or_dll_class_object(clsid_in, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;
         }
     }
     if (!(ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER))) return REGDB_E_CLASSNOTREG;
     GUID clsid = treat_as(clsid_in);
-    if (!(clsid == clsid_in)) {                             /* the emulating class may be builtin or registered */
+    if (!(clsid == clsid_in) && (ctx & builtin_contexts(clsid))) {   /* the emulating class may be builtin or registered */
         HRESULT hr = builtin_or_dll_class_object(clsid, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
     }
     if (ctx & CLSCTX_LOCAL_SERVER) {
         /* Builtin LocalService classes (BITS, WIA): activate via Titania's builtin class object rather than blocking
          * on out-of-process ORPC marshaling (IWiaDevMgr/IBackgroundCopyManager have no custom ORPC proxy/stub). */
-        static const GUID kBitsClsids[] = {
-            { 0x4991D34B, 0x80A1, 0x4291, { 0x83, 0xB6, 0x33, 0x28, 0x36, 0x6B, 0x90, 0x97 } },
-            { 0xF087771F, 0xD74F, 0x4C1A, { 0xBB, 0x8A, 0xE1, 0x6A, 0xCA, 0x91, 0x24, 0xEA } },
-            { 0x6D18AD12, 0xBDE3, 0x4393, { 0xB3, 0x11, 0x09, 0x9C, 0x34, 0x6E, 0x6D, 0xF9 } },
-            { 0x03CA98D6, 0xFF5D, 0x49B8, { 0xAB, 0xC6, 0x03, 0xDD, 0x84, 0x12, 0x70, 0x20 } },
-            { 0x659CDEA7, 0x489E, 0x11D9, { 0xA9, 0xCD, 0x00, 0x0D, 0x56, 0x96, 0x52, 0x51 } },
-        };
         static const GUID kWiaClsids[] = {
             { 0xa1f4e726, 0x8cf1, 0x11d1, { 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11 } }, /* CLSID_WiaDevMgr */
             { 0xb6c292bc, 0x7c88, 0x41ee, { 0x8b, 0x54, 0x8e, 0xc9, 0x26, 0x17, 0xe5, 0x99 } }, /* CLSID_WiaDevMgr2 */
@@ -715,13 +734,11 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
         }
         HRESULT hr = inproc_from_registry(clsid, ctx, iid, out);
         if (hr == REGDB_E_CLASSNOTREG) {
-            for (const GUID &bg : kBitsClsids) {
-                if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
-            }
             /* Windows makes it in Explorer then, and launchers go on only if CoAllowSetForegroundWindow takes the
              * proxy (sweep183 q1440.front.*); in process it is not one (sweep166) */
             static const GUID aam = { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } };
-            if (clsid == aam) return tt_com_builtin_class_object(orpc::CLSID_TitaniaServerAam, iid, out);
+            if (builtin_contexts(clsid) & CLSCTX_LOCAL_SERVER)
+                return tt_com_builtin_class_object(clsid == aam ? orpc::CLSID_TitaniaServerAam : clsid, iid, out);
         }
         return hr;
     }
@@ -970,7 +987,7 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
 {
     /* Fast path for builtin inproc classes when no SxS/registered/redist/urlmon override applies:
      * instantiates directly without allocating a transient ClassFactory. */
-    if (__builtin_expect((ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) && !(ctx & 0x400000u) &&
+    if (__builtin_expect((ctx & builtin_contexts(clsid) & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) && !(ctx & 0x400000u) &&
                          __atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0 &&
                          !is_urlmon_builtin_clsid(clsid) && !tt_redist_has_clsid(&clsid), 1)) {
         tt_sxs_class sxs_tmp;

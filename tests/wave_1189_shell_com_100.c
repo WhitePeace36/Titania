@@ -1027,7 +1027,9 @@ static void test_misc_shell_com(void)
 
     /* ShellBrowserWindow -> INewWindowManager */
     IUnknown *sbw = NULL;
-    if (CoCreateInstance(&kCLSID_ShellBrowserWindow, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&sbw) == S_OK && sbw) {
+    CHECK(CoCreateInstance(&kCLSID_ShellBrowserWindow, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&sbw) == REGDB_E_CLASSNOTREG && !sbw,
+          "ShellBrowserWindow in this process");   /* sweep183 q1440.front.ShellBrowserWindow.INPROC_SERVER */
+    if (CoCreateInstance(&kCLSID_ShellBrowserWindow, NULL, CLSCTX_ALL, &IID_IUnknown, (void **)&sbw) == S_OK && sbw) {
         INewWindowManager *nwm = NULL;
         CHECK(IUnknown_QueryInterface(sbw, &kIID_INewWindowManager, (void **)&nwm) == S_OK && nwm, "ShellBrowserWindow QI INewWindowManager");
         if (nwm) INewWindowManager_Release(nwm);

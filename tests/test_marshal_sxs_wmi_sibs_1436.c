@@ -536,7 +536,9 @@ static void test_wmi_com_hardening(void *unmapped)
 
     /* UnsecuredApartment CreateObjectStub / CreateSinkStub */
     WmiUnsec *ua = NULL;
-    CHECK(CoCreateInstance(&CLSID_UnsecApt_, NULL, CLSCTX_INPROC_SERVER, &IID_WbemUnsecApt_, (void **)&ua) == S_OK && ua,
+    CHECK(CoCreateInstance(&CLSID_UnsecApt_, NULL, CLSCTX_INPROC_SERVER, &IID_WbemUnsecApt_, (void **)&ua) == REGDB_E_CLASSNOTREG && !ua,
+          "UnsecuredApartment in this process");   /* sweep209 q1440.classes.UnsecuredApartment.* */
+    CHECK(CoCreateInstance(&CLSID_UnsecApt_, NULL, CLSCTX_LOCAL_SERVER, &IID_WbemUnsecApt_, (void **)&ua) == S_OK && ua,
           "CoCreateInstance UnsecuredApartment");
     if (ua) {
         IUnknown *st = NULL;
