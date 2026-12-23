@@ -443,7 +443,7 @@ std::vector<Itf> *itfs;
 std::vector<Endpoint> *endpoints;
 std::unordered_map<std::string, Assoc *> *assocs;
 bool listening, stop_requested;
-int active_calls;
+int active_calls, listen_waiters;   /* waiters: threads in RpcServerListen and RpcMgmtWaitServerListen */
 __thread ServerCall *t_call;
 
 bool srv_init_locked(void)
@@ -1507,12 +1507,15 @@ static WINAPI LONG tt_RpcServerListen(unsigned minthreads, unsigned maxcalls, un
     if (!minthreads || !maxcalls || minthreads > maxcalls) return RPC_S_MAX_CALLS_TOO_SMALL_;
     tt::ScopedLock l(srv_lock);
     if (!endpoints || endpoints->empty()) return RPC_S_NO_PROTSEQS_REGISTERED;
-    if (listening) return RPC_S_ALREADY_LISTENING;
+    /* stopped and nobody waits for the end: it listens again (inferred, RPCS-7); with a waiter that one ends it first */
+    if (listening && (!stop_requested || listen_waiters)) return RPC_S_ALREADY_LISTENING;
     listening = true;
     stop_requested = false;
     if (dontwait) return 0;
+    listen_waiters++;
     while (!stop_requested) pthread_cond_wait(&srv_cond, &srv_lock);
     while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    listen_waiters--;
     listening = false;
     stop_requested = false;
     pthread_cond_broadcast(&srv_cond);
@@ -1531,8 +1534,10 @@ static WINAPI LONG tt_RpcMgmtWaitServerListen(void)
 {
     tt::ScopedLock l(srv_lock);
     if (!listening) return RPC_S_NOT_LISTENING;
+    listen_waiters++;
     while (!stop_requested && listening) pthread_cond_wait(&srv_cond, &srv_lock);
     while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
+    listen_waiters--;
     listening = false;
     stop_requested = false;
     pthread_cond_broadcast(&srv_cond);
