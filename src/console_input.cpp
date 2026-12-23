@@ -76,6 +76,15 @@ void drain_wake()
     int fd = get_wake_fd();
     if (fd >= 0) { uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); }
 }
+/* readable while line_rem holds text, so that a reader that waits already comes for it (wake_efd says "events": any waiter
+ * that finds none drains it); made by the first one that waits. qlock held */
+int rem_efd = -1;
+void line_rem_changed()
+{
+    if (rem_efd < 0) return;
+    uint64_t v = 1; ssize_t r;
+    do { r = line_rem.empty() ? read(rem_efd, &v, sizeof v) : write(rem_efd, &v, sizeof v); } while (r < 0 && errno == EINTR);
+}
 /* CONIN$ of a console without a terminal on stdin (redirected stdio: a CI runner, a service, a test harness):
  * conhost's input buffer with no keyboard, fed by WriteConsoleInput. One object for all its handles; a wait on it
  * is satisfied while events are queued (sync.cpp obj_signaled reads cib_events, published under the object lock) */
@@ -423,7 +432,7 @@ void raw_tty_release_locked()
  * qlock held, unlocking qlock across blocking poll/read so concurrent WriteConsoleInput wakes us via wake_efd;
  * only the single thread claiming fd0_busy polls/reads fd 0; false: CancelSynchronousIo ended the wait */
 static bool tty_fg(void) { pid_t fg = tcgetpgrp(0); return fg < 0 || fg == getpgrp(); }
-bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
+bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr, bool text = false)   /* text: wait for line_rem too */
 {
     ensure_winch();
     int wfd = get_wake_fd();
@@ -439,6 +448,8 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     if (!poll_fd0 && !wait_wfd) return true;
     if (poll_fd0) fd0_busy = true;
     if (wait_wfd) waiters++;
+    if (wait_wfd && text && rem_efd < 0) rem_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    const int tfd = wait_wfd && text ? rem_efd : -1;
     bool is_tty = false;
     if (poll_fd0 && !pcon) {
         raw_tty_acquire_locked();
@@ -446,10 +457,11 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     }
     pthread_mutex_unlock(&qlock);
 
-    struct pollfd pf[2];
+    struct pollfd pf[3];
     nfds_t nfds = 0;
     if (poll_fd0) pf[nfds++] = { rfd, POLLIN, 0 };
     if (wait_wfd) pf[nfds++] = { wfd, POLLIN, 0 };
+    if (tfd >= 0) pf[nfds++] = { tfd, POLLIN, 0 };
     tt::SyncIo sio(!had && timeout_ms);
     int pr = sio.poll(pf, nfds, had ? 0 : timeout_ms);
     if (pr < 0 && errno == ECANCELED) {
@@ -535,8 +547,8 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
         *got = 0;
     }
     if (!input_handle(h, remove)) return FALSE;
-    if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!n) return TRUE;
+    if (!got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return TRUE;   /* (with a null buffer too; one that has to be filled is ERROR_NOACCESS: sweep118 296-302) */
     if ((size_t)n > SIZE_MAX / sizeof *buf || !tt_mem_writable(buf, (size_t)n * sizeof *buf)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
@@ -588,7 +600,7 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
     tt::ScopedLock l(qlock);
-    queue.clear(); line_rem.clear(); pending.clear();
+    queue.clear(); line_rem.clear(); line_rem_changed(); pending.clear();
     if (!is_pcon() && !headless() && tty_fg()) tcflush(0, TCIFLUSH);
     publish_locked();
     signal_wake();
@@ -637,7 +649,6 @@ static BOOL write_events(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done,
         if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         *done = 0;
     }
-    if (n && !b) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
     if (!input_handle(h)) return FALSE;
     if (!done) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && ((size_t)n > SIZE_MAX / sizeof *b || !tt_mem_readable(b, (size_t)n * sizeof *b))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -676,75 +687,81 @@ static size_t utf8_cut(const char *s, size_t n)
     return 0;
 }
 namespace {
-/* the characters of queued key-downs (ReadConsole): in line mode collects up to Enter or a
+/* appends to `out` the characters of queued key-downs (ReadConsole): in line mode collects up to Enter or a
  * CONSOLE_READCONSOLE_CONTROL wakeup character (echoing incrementally when ENABLE_ECHO_INPUT is set
  * in ConPTY and saving any excess past `n` in `line_rem`); in raw mode returns available chars up to `n`.
- * false: CancelSynchronousIo. */
-bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask = 0, DWORD init_chars = 0, DWORD *wakeup_state_out = nullptr)
+ * *finished: they are of a finished line, not keys. qlock held (not across waits). false: CancelSynchronousIo. */
+bool read_text_locked(std::vector<WCHAR> &out, DWORD n, bool line, bool *finished, DWORD wakeup_mask, DWORD *wakeup_state)
 {
-    bool pcon = is_pcon();
-    bool echo = pcon && (tt_console_input_mode() & ENABLE_ECHO_INPUT);
-    std::vector<WCHAR> out;
-    if (line && init_chars) out.assign(buf, buf + init_chars);
-    DWORD wakeup_state = 0;
-    bool ok = true;
-    {
-        tt::ScopedLock l(qlock);
-        if (!line_rem.empty()) {   /* (conhost: pending input comes first, in raw mode too) */
+    const bool pcon = is_pcon(), echo = pcon && (tt_console_input_mode() & ENABLE_ECHO_INPUT);
+    const size_t init = out.size();
+    bool done = false, skip_fd0 = !pcon;
+    std::vector<WCHAR> echo_buf;
+    *finished = line;
+    for (;;) {
+        /* conhost: pending input comes first, in raw mode too (looked at after each wait: another reader may have left it) */
+        if (out.size() == init && !line_rem.empty()) {
             size_t take = (size_t)n < line_rem.size() ? (size_t)n : line_rem.size();
             out.assign(line_rem.begin(), line_rem.begin() + take);
             line_rem.erase(line_rem.begin(), line_rem.begin() + take);
-            wakeup_state = 0;
-        } else {
-            bool done = false, skip_fd0 = !pcon;
-            std::vector<WCHAR> echo_buf;
-            for (;;) {
-                while (!done && !queue.empty() && (line || out.size() < n)) {
-                    INPUT_RECORD_ r = queue.front();
-                    queue.pop_front();
-                    if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
-                    WCHAR c = r.Event.Key.uChar.UnicodeChar;
-                    if (line && c < 32 && (wakeup_mask & (1u << c))) {
-                        out.push_back(c);
-                        wakeup_state = r.Event.Key.dwControlKeyState;
-                        done = true;
-                        break;
-                    }
-                    if (line && c == '\r') {
-                        out.push_back('\r');
-                        out.push_back('\n');
-                        if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
-                        wakeup_state = 0;
-                        done = true;
-                        break;
-                    }
-                    out.push_back(c);
-                    if (echo) {
-                        if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
-                        else echo_buf.push_back(c);
-                    }
-                    if (!line && !pcon) done = true;
-                }
-                publish_locked();
-                if (!echo_buf.empty()) {
-                    std::vector<WCHAR> to_echo;
-                    to_echo.swap(echo_buf);
-                    pthread_mutex_unlock(&qlock);
-                    tt_console_pcon_echo(to_echo.data(), to_echo.size());
-                    pthread_mutex_lock(&qlock);
-                }
-                if (!line && pcon && !out.empty()) break;
-                if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
-                if (skip_fd0 && !headless()) break;
-                if (!pump_locked(-1, &skip_fd0)) { ok = false; break; }
-            }
-            if (line && out.size() > n) {
-                line_rem.assign(out.begin() + n, out.end());
-                out.resize(n);
-            }
+            line_rem_changed();
+            *finished = true;
+            return true;
         }
+        while (!done && !queue.empty() && (line || out.size() < n)) {
+            INPUT_RECORD_ r = queue.front();
+            queue.pop_front();
+            if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
+            WCHAR c = r.Event.Key.uChar.UnicodeChar;
+            if (line && c < 32 && (wakeup_mask & (1u << c))) {
+                out.push_back(c);
+                *wakeup_state = r.Event.Key.dwControlKeyState;
+                done = true;
+                break;
+            }
+            if (line && c == '\r') {
+                out.push_back('\r');
+                out.push_back('\n');
+                if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
+                done = true;
+                break;
+            }
+            out.push_back(c);
+            if (echo) {
+                if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
+                else echo_buf.push_back(c);
+            }
+            if (!line && !pcon) done = true;
+        }
+        publish_locked();
+        if (!echo_buf.empty()) {
+            std::vector<WCHAR> to_echo;
+            to_echo.swap(echo_buf);
+            pthread_mutex_unlock(&qlock);
+            tt_console_pcon_echo(to_echo.data(), to_echo.size());
+            pthread_mutex_lock(&qlock);
+        }
+        if (!line && pcon && !out.empty()) break;
+        if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
+        if (skip_fd0 && !headless()) break;
+        if (!pump_locked(-1, &skip_fd0, out.size() == init)) return false;
     }
-    if (wakeup_state_out) *wakeup_state_out = wakeup_state;
+    if (line && out.size() > n) {
+        line_rem.insert(line_rem.begin(), out.begin() + n, out.end());
+        line_rem_changed();
+        out.resize(n);
+    }
+    return true;
+}
+bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask, DWORD init_chars, DWORD *wakeup_state)
+{
+    std::vector<WCHAR> out;
+    if (line && init_chars) out.assign(buf, buf + init_chars);
+    bool ok, finished;
+    {
+        tt::ScopedLock l(qlock);
+        ok = read_text_locked(out, n, line, &finished, wakeup_mask, wakeup_state);
+    }
     if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
     *got = (DWORD)out.size();
     return ok;
@@ -761,53 +778,51 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
     *ok = FALSE;
     if (nread) *nread = 0;
     if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
-    WCHAR w[1024];   /* a character takes a byte at least: never more than n of them */
-    DWORD k = 0;
-    bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
-    if (n && !read_queue(w, n < 1024 ? n : 1024, line, &k)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
-    DWORD cp = tt_console_cp(false), used_w = 0;
-    size_t out_b = 0;
-    char *dst = (char *)buf;
-    while (used_w < k) {
-        DWORD step = (used_w + 1 < k && w[used_w] >= 0xD800 && w[used_w] <= 0xDBFF && w[used_w + 1] >= 0xDC00 && w[used_w + 1] <= 0xDFFF) ? 2 : 1;
-        char mb[8];
-        int ml = tt_utf16_to_mb(cp, w + used_w, (int)step, mb, sizeof mb);
-        if (ml <= 0) { used_w += step; continue; }
-        if (out_b + (size_t)ml > n) {
-            if (is_pcon() && out_b < n) {
+    const bool line = tt_console_input_mode() & ENABLE_LINE_INPUT, pcon = is_pcon();
+    const DWORD cp = tt_console_cp(false);
+    std::string conv;   /* (the program's buffer is written after the lock) */
+    if (n) {
+        std::vector<WCHAR> w;   /* a character takes a byte at least: never more than n of them */
+        size_t used = 0;
+        bool finished; DWORD wakeup;
+        tt::ScopedLock l(qlock);   /* up to the push-back: a second reader never gets what follows it first */
+        if (!read_text_locked(w, n < 1024 ? n : 1024, line, &finished, 0, &wakeup)) { l.unlock(); tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return true; }
+        while (used < w.size()) {
+            size_t step = (used + 1 < w.size() && w[used] >= 0xD800 && w[used] <= 0xDBFF && w[used + 1] >= 0xDC00 && w[used + 1] <= 0xDFFF) ? 2 : 1;
+            char mb[8];
+            int ml = tt_utf16_to_mb(cp, w.data() + used, (int)step, mb, sizeof mb);
+            if (ml > 0 && conv.size() + (size_t)ml > n) {
                 /* Win10/11 conhost DBCS quirk: copies bytes that fit in n without overflowing, reports full DBCS length */
-                memcpy(dst + out_b, mb, n - out_b);
-                out_b += (size_t)ml;
-                used_w += step;
-            } else if (out_b == 0) {
-                memcpy(dst, mb, n);
-                out_b = n;
-                used_w += step;
+                if (pcon ? conv.size() < n : conv.empty()) {
+                    conv.append(mb, (size_t)ml);
+                    if (!pcon) conv.resize(n);
+                    used += step;
+                }
+                break;
             }
-            break;
+            if (ml > 0) conv.append(mb, (size_t)ml);
+            used += step;
         }
-        memcpy(dst + out_b, mb, (size_t)ml);
-        out_b += (size_t)ml;
-        used_w += step;
-    }
-    if (used_w < k) {   /* push uncopied characters back so multi-byte output is never lost or turned into EOF */
-        tt::ScopedLock l(qlock);
-        if (line || !line_rem.empty()) {   /* the tail of a finished line (bug: queued as keys its '\n' ended no line, and the next read hung) */
-            line_rem.insert(line_rem.begin(), w + used_w, w + k);
-        } else {
-            for (DWORD i = k; i > used_w; i--) {
-                INPUT_RECORD_ r = {};
-                r.EventType = KEY_EVENT;
-                r.Event.Key.bKeyDown = TRUE;
-                r.Event.Key.wRepeatCount = 1;
-                r.Event.Key.uChar.UnicodeChar = w[i - 1];
-                queue.push_front(r);
+        if (used < w.size()) {   /* push uncopied characters back so multi-byte output is never lost or turned into EOF */
+            if (finished) {   /* (bug: queued as keys its '\n' ended no line, and the next read hung) */
+                line_rem.insert(line_rem.begin(), w.begin() + (ptrdiff_t)used, w.end());
+                line_rem_changed();
+            } else {
+                for (size_t i = w.size(); i > used; i--) {
+                    INPUT_RECORD_ r = {};
+                    r.EventType = KEY_EVENT;
+                    r.Event.Key.bKeyDown = TRUE;
+                    r.Event.Key.wRepeatCount = 1;
+                    r.Event.Key.uChar.UnicodeChar = w[i - 1];
+                    queue.push_front(r);
+                }
+                publish_locked();
+                signal_wake();
             }
-            publish_locked();
-            signal_wake();
         }
     }
-    if (nread) *nread = (DWORD)out_b;
+    if (n) memcpy(buf, conv.data(), conv.size() < n ? conv.size() : n);
+    if (nread) *nread = (DWORD)conv.size();
     *ok = TRUE;
     return true;
 }
@@ -818,6 +833,7 @@ void tt_console_input_clear(void)
         tt::ScopedLock l(qlock);
         queue.clear();
         line_rem.clear();
+        line_rem_changed();
         pending.clear();
         old = cib_cur;
         cib_cur = nullptr;
@@ -888,7 +904,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     if (!n) return TRUE;
     bool line = (tt_console_input_mode() & ENABLE_LINE_INPUT) != 0;
     DWORD q = 0, wstate = 0;
-    if (!read_queue(buf, n, line, &q, has_ctl ? crc.dwCtrlWakeupMask : 0, has_ctl ? crc.nInitialChars : 0, has_ctl ? &wstate : nullptr)) {
+    if (!read_queue(buf, n, line, &q, has_ctl ? crc.dwCtrlWakeupMask : 0, has_ctl ? crc.nInitialChars : 0, &wstate)) {
         tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
         return FALSE;
     }

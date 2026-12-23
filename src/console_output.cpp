@@ -18,6 +18,7 @@
 #include "nt_io.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
+#include "util/guest_probe.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1117,15 +1118,15 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
 }
 static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *written, void *reserved)
 {
-    if (written) {
-        if (!tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        *written = 0;
+    if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n && (!s || ((size_t)n <= MAX_ANSI_CONVERT / sizeof(WCHAR) && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))))) {
+        tt_set_last_error(ERROR_NOACCESS);   /* a bad buffer, null too, leaves the count as it was (sweep118 304, 306) */
+        return FALSE;
     }
-    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (written) *written = 0;
     WCHAR *copy = nullptr;
     if (n) {
         if ((size_t)n > MAX_ANSI_CONVERT / sizeof(WCHAR)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         copy = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
         if (!copy) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(copy, s, (size_t)n * sizeof(WCHAR));
@@ -1138,13 +1139,10 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
 }
 static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *written, void *reserved)
 {
-    if (written) {
-        if (!tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        *written = 0;
-    }
-    if (!s && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n && (!s || ((size_t)n <= MAX_ANSI_CONVERT && !tt_mem_readable(s, n)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (written) *written = 0;
     if ((size_t)n > MAX_ANSI_CONVERT) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (n && !tt_mem_readable(s, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     AnsiBuf w;
     if (!from_ansi_safe(s, n, &w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD wn = 0;
@@ -1410,7 +1408,7 @@ static WINAPI BOOL tt_WriteConsoleOutputCharacterW(HANDLE h, const WCHAR *s, DWO
     if (!check_count(done)) return FALSE;
     if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    if (n && !s) { tt_set_last_error(12); return FALSE; }
+    if (n && !s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (12 is the null count's: sweep118 308) */
     return write_cells(h, s ? s : (const WCHAR *)u"", nullptr, n, c, done);
 }
 static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWORD n, COORD_ c, DWORD *done)
@@ -1418,7 +1416,7 @@ static WINAPI BOOL tt_WriteConsoleOutputCharacterA(HANDLE h, const char *s, DWOR
     if (!check_count(done)) return FALSE;
     if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    if (n && !s) { tt_set_last_error(12); return FALSE; }
+    if (n && !s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (12 is the null count's: sweep118 308) */
     size_t avail = 0;
     {
         tt::ScopedLock l(lock);
@@ -1441,7 +1439,7 @@ static WINAPI BOOL tt_WriteConsoleOutputAttribute(HANDLE h, const WORD *a, DWORD
     if (!check_count(done)) return FALSE;
     if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *done = 0;
-    if (n && !a) { tt_set_last_error(12); return FALSE; }
+    if (n && !a) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     static const WORD none = 0;
     return write_cells(h, nullptr, a ? a : &none, n, c, done);
 }
@@ -1487,11 +1485,11 @@ static WINAPI BOOL tt_ReadConsoleOutputAttribute(HANDLE h, WORD *a, DWORD n, COO
 /* rectangle transfers between a CHAR_INFO array and the buffer; the region is clipped and returned */
 static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT_ *r, bool write, bool wide)
 {
-    if (!ci || !r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
+    if (!r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
     if (!tt_mem_readable(r, sizeof *r) || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     SMALL_RECT_ want = *r;
     if (want.Right >= want.Left && want.Bottom >= want.Top &&
-        size.X > 0 && size.Y > 0 && at.X >= 0 && at.Y >= 0 && at.X <= size.X && at.Y <= size.Y) {
+        size.X >= 0 && size.Y >= 0 && at.X >= 0 && at.Y >= 0 && at.X <= size.X && at.Y <= size.Y) {
         int max_r = (int)want.Left + ((int)size.X - (int)at.X) - 1;
         int max_b = (int)want.Top + ((int)size.Y - (int)at.Y) - 1;
         if (max_r >= -32768 && max_r < want.Right) want.Right = (short)max_r;
@@ -1522,6 +1520,7 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         return TRUE;   /* nothing to transfer */
     }
     size_t rw = (size_t)(r0 - l0 + 1), rh = (size_t)(b0 - t0 + 1);
+    if (!ci) { tt_raise_av(!write); return FALSE; }   /* kernelbase copies the cells itself (10.0.26100: sweep118 284-294) */
     if (rw == (size_t)size.X) {
         CHAR_INFO_ *base = ci + (size_t)at.Y * size.X + at.X;
         bool ok = write ? tt_mem_readable(base, rw * rh * sizeof(CHAR_INFO_)) : tt_mem_writable(base, rw * rh * sizeof(CHAR_INFO_));

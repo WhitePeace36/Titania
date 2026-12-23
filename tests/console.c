@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <setjmp.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -23,6 +24,17 @@ static int cells_are(HANDLE b, short x, short y, const WCHAR *want)
     DWORD len = (DWORD)wcslen(want);
     return ReadConsoleOutputCharacterW(b, got, len, c, &n) && n == len && !memcmp(got, want, len * 2);
 }
+/* the call raises an access violation */
+static jmp_buf av_jmp;
+static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) longjmp(av_jmp, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define CHECK_RAISES(call) do { \
+    void *veh = AddVectoredExceptionHandler(1, on_av); \
+    if (!setjmp(av_jmp)) { BOOL ok = (call); printf("FAIL line %d: %s = %d (error %lu), no exception\n", __LINE__, #call, ok, GetLastError()); fails++; } \
+    RemoveVectoredExceptionHandler(veh); } while (0)
 static COORD at(short x, short y) { COORD c = { x, y }; return c; }
 static void test_screen_buffer(void)
 {
@@ -127,8 +139,33 @@ static void test_screen_buffer(void)
     CHECK(ReadConsoleOutputW(b, out, at(3, 2), at(0, 0), &r) && out[4].Char.UnicodeChar == 't' && out[4].Attributes == 0x14);
     SMALL_RECT edge = { (short)(W - 2), 14, (short)(W + 2), 14 };
     CHECK(WriteConsoleOutputW(b, rect, at(3, 2), at(0, 0), &edge) && edge.Right == W - 1 && cells_are(b, W - 2, 14, L"pq"));
+    /* no cells: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 284, 285, 288, 289, 292, 293
+     * (console.{WriteConsoleOutputW,WriteConsoleOutputA,ReadConsoleOutputW}.null: C0000005, .null.count_0) */
+    CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r));
+    SMALL_RECT cell = { 0, 0, 0, 0 };
+    CHECK_RAISES(WriteConsoleOutputW(b, NULL, at(1, 1), at(0, 0), &cell));
+    CHECK_RAISES(WriteConsoleOutputA(b, NULL, at(1, 1), at(0, 0), &cell));
+    CHECK_RAISES(ReadConsoleOutputW(b, NULL, at(1, 1), at(0, 0), &cell));
     SetLastError(0);
-    CHECK(!WriteConsoleOutputW(b, NULL, at(3, 2), at(0, 0), &r) && GetLastError() == ERROR_INVALID_ACCESS);
+    CHECK(!WriteConsoleOutputW(b, NULL, at(0, 0), at(0, 0), &cell) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!WriteConsoleOutputA(b, NULL, at(0, 0), at(0, 0), &cell) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!cell.Left && !cell.Top && !cell.Right && !cell.Bottom);
+    SetLastError(0);
+    CHECK(!ReadConsoleOutputW(b, NULL, at(0, 0), at(0, 0), &cell) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CHECK(!cell.Left && !cell.Top && cell.Right == -1 && cell.Bottom == -1);
+    /* no text: sweep118 304, 305, 308, 309, 312, 313; WriteConsoleW leaves the count alone when it fails */
+    n = 0x5555; SetLastError(0);
+    CHECK(!WriteConsoleW(b, NULL, 1, &n, NULL) && GetLastError() == ERROR_NOACCESS && n == 0x5555);
+    CHECK(WriteConsoleW(b, NULL, 0, &n, NULL) && n == 0);
+    n = 0x5555; SetLastError(0);
+    CHECK(!WriteConsoleOutputCharacterW(b, NULL, 1, at(0, 0), &n) && GetLastError() == ERROR_NOACCESS && n == 0);
+    n = 0x5555;
+    CHECK(WriteConsoleOutputCharacterW(b, NULL, 0, at(0, 0), &n) && n == 0);
+    n = 0x5555; SetLastError(0);
+    CHECK(!WriteConsoleOutputAttribute(b, NULL, 1, at(0, 0), &n) && GetLastError() == ERROR_NOACCESS && n == 0);
+    n = 0x5555;
+    CHECK(WriteConsoleOutputAttribute(b, NULL, 0, at(0, 0), &n) && n == 0);
     CHAR_INFO ra[1] = { { { 'Q' }, 7 } };
     SMALL_RECT one = { 0, 13, 0, 13 };
     CHECK(WriteConsoleOutputA(b, ra, at(1, 1), at(0, 0), &one) && cells_are(b, 0, 13, L"Q"));
@@ -282,7 +319,7 @@ int main(int argc, char **argv)
     SetLastError(0);
     CHECK(!ReadConsoleInputW(out, rec, 4, &n) && GetLastError() == ERROR_INVALID_HANDLE);     /* an output handle */
     SetLastError(0);
-    CHECK(!ReadConsoleInputW(in, NULL, 4, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ReadConsoleInputW(in, NULL, 4, &n) && GetLastError() == ERROR_NOACCESS);   /* sweep118 300 (both arches): 0/998 */
     CHECK(ReadConsoleInputW(in, rec, 0, &n) && n == 0);
 
     /* ---- keys typed into the terminal: a, B (Shift), Up (enhanced), F5, Enter ---- */
@@ -325,9 +362,9 @@ int main(int argc, char **argv)
     CHECK(WriteConsoleInputW(in, inj, 4, &n) && n == 4);
     WCHAR line[16]; DWORD got = 0;
     CHECK(ReadConsoleW(in, line, 16, &got, NULL) && got == 4 && !memcmp(line, L"hi\r\n", 8));
-    /* Win11 26100 (kernel32:console:1557): WriteConsoleInputW(in, NULL, 1, &n) fails with ERROR_INVALID_ACCESS (12). */
+    /* Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 276 (console.WriteConsoleInputW.null): 0/998 */
     SetLastError(0);
-    CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_INVALID_ACCESS);
+    CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_NOACCESS);
 
     /* ---- CancelSynchronousIo ends a read that waits for the terminal (nothing more is typed): ReadConsoleW,
        ReadConsoleInputW, ReadFile; the console stays usable ---- */

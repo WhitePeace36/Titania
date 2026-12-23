@@ -206,6 +206,61 @@ static void type(const WCHAR *s)
     for (; s[k] && k < 16; k++) key(&r[k], 0, s[k], TRUE);
     CHECK(WriteConsoleInputW(conin, r, k, &n) && n == k);
 }
+/* a read in a thread of its own, so that one that never ends is a failure and not a hang */
+struct reader { DWORD want, got; char b[16]; BOOL ok; HANDLE t; };
+static DWORD WINAPI read_thread(void *arg) { struct reader *r = arg; r->ok = ReadFile(conin, r->b, r->want, &r->got, NULL); return 0; }
+static void read_start(struct reader *r, DWORD want)
+{
+    memset(r, 0, sizeof *r);
+    r->want = want;
+    r->t = CreateThread(NULL, 0, read_thread, r, 0, NULL);
+}
+static BOOL read_is(struct reader *r, const char *text)
+{
+    BOOL ended = WaitForSingleObject(r->t, 3000) == WAIT_OBJECT_0;
+    if (!ended) { printf("    a read of %lu bytes never ended\n", r->want); CancelSynchronousIo(r->t); WaitForSingleObject(r->t, 3000); }
+    CloseHandle(r->t);
+    if (ended && r->ok && r->got == strlen(text) && !memcmp(r->b, text, r->got)) return TRUE;
+    if (ended) printf("    a read of %lu bytes: ok %d, %lu bytes %02x %02x %02x %02x\n", r->want, r->ok, r->got, r->b[0] & 255, r->b[1] & 255, r->b[2] & 255, r->b[3] & 255);
+    return FALSE;
+}
+static BOOL reads(DWORD want, const char *text) { struct reader r; read_start(&r, want); return read_is(&r, text); }
+#define LINE_MODE (ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT)
+/* what is left of a finished line stays text, whichever read takes it and how much of it fits (UTF-8 input) */
+static void test_line_rest(void)
+{
+    DWORD n = 0;
+    CHECK(SetConsoleMode(conin, LINE_MODE));
+    type(L"\x00E9\x00E9\r");   /* a raw read takes the whole rest and gives a part back: that part ends a line (bug: the last read hung) */
+    CHECK(reads(3, "\xC3\xA9"));
+    CHECK(SetConsoleMode(conin, 0));
+    CHECK(reads(3, "\xC3\xA9\r"));
+    CHECK(GetNumberOfConsoleInputEvents(conin, &n) && n == 0);   /* text, not keys */
+    CHECK(SetConsoleMode(conin, LINE_MODE));
+    CHECK(reads(16, "\n"));
+    CHECK(FlushConsoleInputBuffer(conin));
+
+    type(L"\x00E9\x00E9\x00E9\r");   /* (bug: two events, and a '\n' in front of the next line) */
+    CHECK(reads(2, "\xC3\xA9"));
+    CHECK(SetConsoleMode(conin, 0));
+    CHECK(reads(4, "\xC3\xA9\xC3\xA9"));
+    CHECK(GetNumberOfConsoleInputEvents(conin, &n) && n == 0);
+    CHECK(SetConsoleMode(conin, LINE_MODE));
+    CHECK(reads(16, "\r\n"));
+    type(L"x\r");
+    CHECK(reads(16, "x\r\n"));
+    CHECK(FlushConsoleInputBuffer(conin));
+
+    struct reader a, b;   /* two reads wait: one takes the line, the other what it leaves (bug: nobody woke it) */
+    read_start(&a, 2);
+    read_start(&b, 2);
+    Sleep(200);
+    type(L"\x00E9\x00E9\r");
+    CHECK(read_is(&a, "\xC3\xA9"));
+    CHECK(read_is(&b, "\xC3\xA9"));
+    CHECK(reads(16, "\r\n"));
+    CHECK(FlushConsoleInputBuffer(conin));
+}
 static DWORD WINAPI typist(void *arg) { (void)arg; Sleep(100); type(L"z\r"); return 0; }
 
 static void test_console(void)
@@ -254,6 +309,7 @@ static void test_console(void)
     CHECK(ReadFile(conin, cb, 2, &n, NULL) && n == 2 && !memcmp(cb, "\xC3\xA9", 2));
     CHECK(ReadFile(conin, cb, 3, &n, NULL) && n == 2 && !memcmp(cb, "\r\n", 2));
     CHECK(SetConsoleMode(conin, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT));
+    test_line_rest();
     CHECK(SetConsoleCP(old_cp));
     type(L"b\r");
     CHECK(!ReadFile(conin, (void *)(ULONG_PTR)1, 16, &n, NULL) && GetLastError() == ERROR_NOACCESS);
@@ -272,9 +328,22 @@ static void test_console(void)
           r[2].Event.KeyEvent.uChar.UnicodeChar == 'P' && r[0].Event.KeyEvent.bKeyDown);
     CHECK(SetConsoleMode(conin, mode));
 
+    /* null buffers: Windows Server 2025 10.0.26100.34034, sweep118_win26100_{x64,x86}.tsv 276, 277, 280, 281, 296, 297,
+     * 300, 301 (console.*.null, .null.count_0) */
+    static const char *const calls[] = { "WriteConsoleInputW", "WriteConsoleInputA", "PeekConsoleInputW", "ReadConsoleInputW" };
+    for (int i = 0; i < 4; i++) for (DWORD len = 0; len < 2; len++) {
+        key(&r[0], 'X', 'x', TRUE);
+        CHECK(WriteConsoleInputW(conin, r, 1, &n) && n == 1);
+        n = 0x5555;
+        SetLastError(0xDEAD);
+        BOOL ok = i == 0 ? WriteConsoleInputW(conin, NULL, len, &n) : i == 1 ? WriteConsoleInputA(conin, NULL, len, &n)
+                : i == 2 ? PeekConsoleInputW(conin, NULL, len, &n) : ReadConsoleInputW(conin, NULL, len, &n);
+        DWORD e = GetLastError();
+        if (ok != !len || e != (len ? ERROR_NOACCESS : 0xDEAD) || n) { printf("FAIL line %d: %s(NULL, %lu) = %d, error %lu, count %lu\n", __LINE__, calls[i], len, ok, e, n); fails++; }
+        CHECK(FlushConsoleInputBuffer(conin));
+    }
     SetLastError(0);
-    /* recorded on Win11 26100: Wine console.c:2132, 2174 pass there (998 or 12, never 87) */
-    CHECK(!WriteConsoleInputW(conin, NULL, 1, &n) && GetLastError() == ERROR_INVALID_ACCESS);
+    CHECK(!WriteConsoleInputW(conin, NULL, 1, &n) && GetLastError() == ERROR_NOACCESS);   /* sweep118 276: 0/998 */
     CHECK(!WriteConsoleInputW(conin, (INPUT_RECORD *)(ULONG_PTR)16, 1, &n) && GetLastError() == ERROR_NOACCESS);
     CloseHandle(conin);
 
