@@ -27,6 +27,10 @@
 
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint16_t flags; uint64_t awe_gen; } region;
 static constexpr uint16_t REG_F_WRITE_WATCH = 0x100u;
+static constexpr uint16_t REG_F_SECURED = 0x200u;   /* a DIB section's bits */
+/* Windows refuses to take read or write access from the bits of a live DIB section (sweep131, q1440.dibprot.*: read-only,
+ * no-access and guard; the execute protections are inferred) */
+static bool secured_refuses(uint16_t flags, DWORD prot) { return (flags & REG_F_SECURED) && ((prot & 0x100) || !(prot & 0xCC)); }
 static uint64_t g_awe_region_gen = 1;
 /* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
  * Nodes live at stable addresses until freed onto region_free_head, so erasing a node never
@@ -1944,14 +1948,17 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
 {
     tt_memory_register_flags(base, size, prot, type, alloc_base, 0);
 }
-/* SEC_NO_CHANGE (ntdll_vm.cpp / file_map.cpp): lock page protections on every region of a mapped view */
-void tt_memory_mark_no_change(void *alloc_base)
+static void mark_allocation(void *alloc_base, uint16_t flag)
 {
     mem_lock_enter();
     for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
-        rput(n->r.flags, (uint16_t)(n->r.flags | 1));
+        rput(n->r.flags, (uint16_t)(n->r.flags | flag));
     mem_lock_leave();
 }
+/* SEC_NO_CHANGE (ntdll_vm.cpp / file_map.cpp): lock page protections on every region of a mapped view */
+void tt_memory_mark_no_change(void *alloc_base) { mark_allocation(alloc_base, 1); }
+/* CreateDIBSection (gdi.cpp): readable and writable until the memory is freed or unmapped */
+void tt_memory_mark_secured(void *alloc_base) { mark_allocation(alloc_base, REG_F_SECURED); }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
  * commits them in the section, and every view of it sees them committed: a view mapped later at once, one mapped
  * before at its first touch (tt_vm_fault), VirtualQuery or VirtualProtect. The section's commit state (rsec: a
@@ -3454,6 +3461,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (!is_reset && (n->r.flags & 1) && (n->r.type != 0x40000 /* MEM_MAPPED */ || prot != n->r.alloc_prot)) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
+        if (!is_reset && secured_refuses(n->r.flags, prot)) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }   /* (inferred) */
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
@@ -5000,9 +5008,9 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         else *old = na;
         return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
     }
-    if (n->r.flags & 1) {
+    if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot))) {
         mem_lock_leave();
-        return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE */
+        return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE; for a DIB section's bits inferred */
     }
     if (n->r.type == MEM_PRIVATE && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
         mem_lock_leave();

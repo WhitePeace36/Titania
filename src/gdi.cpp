@@ -1130,6 +1130,7 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     }
     return gdi_add(bm);
 }
+void tt_memory_mark_secured(void *alloc_base);   /* kernel32_vm.cpp */
 static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
 {
     if (!b) return nullptr;
@@ -1158,6 +1159,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
         uint8_t *mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
         if (!mem) { delete b; return nullptr; }
         b->map = mem; b->mem = mem;
+        tt_memory_mark_secured(mem);
         if (src->pitch > 0) { b->top = mem; b->pitch = b->stride; }
         else { b->top = mem + (size_t)b->stride * (size_t)(h - 1); b->pitch = -b->stride; }
         memcpy(b->pal, src->pal, sizeof b->pal); b->ncolors = src->ncolors;
@@ -1380,7 +1382,11 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         size_t view_len = 0;
         if (!tt::checked_add(n, (size_t)delta, &view_len)) { delete b; tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         uint8_t *view = (uint8_t *)mv(section, 2 /* FILE_MAP_WRITE */, 0, base, view_len);
-        if (!view) { delete b; return nullptr; }
+        if (!view) {   /* a read-only mapping: ERROR_INVALID_PARAMETER (sweep131, q1440.dibprot.readonly_mapping.*) */
+            delete b;
+            if (tt_get_last_error() == ERROR_ACCESS_DENIED) tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
         b->view = view;
         mem = view + delta;
     } else {
@@ -1390,6 +1396,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         b->map = mem;
     }
     b->mem = mem;
+    tt_memory_mark_secured(b->map ? b->map : b->view);
     if (d.h < 0) { b->top = mem; b->pitch = b->stride; }
     else { b->top = mem + (size_t)b->stride * (size_t)(b->h - 1); b->pitch = -b->stride; }
     memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;

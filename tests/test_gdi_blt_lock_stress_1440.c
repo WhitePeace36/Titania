@@ -354,48 +354,27 @@ static void test_dib_seh_recovery(void)
     /* Prime g_dc_blt with a normal fast-path BitBlt */
     CHECK(BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY), "SEH prime BitBlt");
 
-    DWORD oldp = 0;
-    /* (a) PAGE_NOACCESS on source DIB */
-    CHECK(VirtualProtect(sbits, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect src PAGE_NOACCESS");
-    g_seh_code = 0;
-    InterlockedExchange(&g_seh_armed, 1);
-    if (setjmp(g_seh_jmp) == 0) {
-        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
-        InterlockedExchange(&g_seh_armed, 0);
+    /* Windows 10.0.26100 refuses the protections and goes on drawing: sweep131_win26100_x64.tsv and _x86.tsv, rows
+     * q1440.dibprot.private.{noaccess,guard}_{all,row_4}.BitBlt.{onto,from}: VirtualProtect=0, BitBlt 1, pages still rw */
+    static const DWORD prots[] = { PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD };
+    for (int k = 0; k < 4; k++) {   /* source and destination DIB, each protection */
+        uint32_t *bits = k & 1 ? dbits : sbits;
+        DWORD oldp = 0;
+        BOOL blt = FALSE;
+        MEMORY_BASIC_INFORMATION mbi = {0};
+        memset(dbits, 0, 64 * 64 * 4);
+        CHECK(!VirtualProtect(bits, 4096, prots[k / 2], &oldp), "VirtualProtect of DIB bits refused");
+        CHECK(VirtualQuery(bits, &mbi, sizeof mbi) && mbi.Protect == PAGE_READWRITE, "DIB bits stay read/write");
+        g_seh_code = 0;
+        InterlockedExchange(&g_seh_armed, 1);
+        if (setjmp(g_seh_jmp) == 0) {
+            blt = BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
+            InterlockedExchange(&g_seh_armed, 0);
+        }
+        CHECK(g_seh_code == 0 && blt == 1, "BitBlt after the refusal");
+        CHECK(!memcmp(dbits, sbits, 64 * 64 * 4), "BitBlt pixels after the refusal");
+        CHECK(VirtualProtect(bits, 4096, PAGE_READWRITE, &oldp) && oldp == PAGE_READWRITE, "PAGE_READWRITE is allowed");
     }
-    CHECK(g_seh_code == EXCEPTION_ACCESS_VIOLATION, "PAGE_NOACCESS src DIB raised ACCESS_VIOLATION");
-    CHECK(VirtualProtect(sbits, 4096, PAGE_READWRITE, &oldp), "restore src PAGE_READWRITE");
-
-    /* (b) PAGE_NOACCESS on dest DIB */
-    CHECK(VirtualProtect(dbits, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect dst PAGE_NOACCESS");
-    g_seh_code = 0;
-    InterlockedExchange(&g_seh_armed, 1);
-    if (setjmp(g_seh_jmp) == 0) {
-        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
-        InterlockedExchange(&g_seh_armed, 0);
-    }
-    CHECK(g_seh_code == EXCEPTION_ACCESS_VIOLATION, "PAGE_NOACCESS dst DIB raised ACCESS_VIOLATION");
-    CHECK(VirtualProtect(dbits, 4096, PAGE_READWRITE, &oldp), "restore dst PAGE_READWRITE");
-
-    /* (c) PAGE_GUARD on dest DIB */
-    CHECK(VirtualProtect(dbits, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect dst PAGE_GUARD");
-    g_seh_code = 0;
-    InterlockedExchange(&g_seh_armed, 1);
-    if (setjmp(g_seh_jmp) == 0) {
-        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
-        InterlockedExchange(&g_seh_armed, 0);
-    }
-    CHECK(g_seh_code == STATUS_GUARD_PAGE_VIOLATION, "PAGE_GUARD dst DIB raised GUARD_PAGE_VIOLATION");
-
-    /* (d) PAGE_GUARD on source DIB */
-    CHECK(VirtualProtect(sbits, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect src PAGE_GUARD");
-    g_seh_code = 0;
-    InterlockedExchange(&g_seh_armed, 1);
-    if (setjmp(g_seh_jmp) == 0) {
-        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
-        InterlockedExchange(&g_seh_armed, 0);
-    }
-    CHECK(g_seh_code == STATUS_GUARD_PAGE_VIOLATION, "PAGE_GUARD src DIB raised GUARD_PAGE_VIOLATION");
 
     /* Verify exclusive gdi_lock() and fast BitBlt both still work cleanly (zero leaked stripe count) */
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(1, 2, 3));
