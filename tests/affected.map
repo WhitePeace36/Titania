@@ -8764,6 +8764,8 @@ src/sync.cpp                   ^test_heap_threads_1440\b
 tests/test_heap_threads_1440.c ^test_heap_threads_1440\b
 src/kernel32_heap.cpp          ^test_heap_big_1440\b
 tests/test_heap_big_1440.c ^test_heap_big_1440\b
+src/process_thread.cpp         ^test_heap_big_1440\b
+src/util/guest_copy.h          ^test_heap_big_1440\b
 src/registry.cpp               ^test_opt_reg_rwlock_1440\b
 tests/test_opt_reg_rwlock_1440.c ^test_opt_reg_rwlock_1440\b
 src/sync.cpp                   ^test_opt_sync_dup_ntq_1440\b

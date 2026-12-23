@@ -45,6 +45,16 @@ static inline bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *do
     if (done) *done = n - rem;
     return ok != 0;
 }
+/* zeros into the program's memory, as tt_poke_copy */
+static inline bool tt_poke_zero(void *dst, size_t n, size_t *done = nullptr)
+{
+    alignas(64) static const uint8_t zeros[4096] = {};
+    size_t at = 0, part = 0;
+    bool ok = true;
+    for (; ok && at < n; at += part) ok = tt_poke_copy((uint8_t *)dst + at, zeros, n - at < sizeof zeros ? n - at : sizeof zeros, &part);
+    if (done) *done = at;
+    return ok;
+}
 /* a copy from the program's memory into ours. dst may be a fresh stack page: its guard page must grow the stack, not count as the
  * program's fault, so touch it first */
 static inline bool tt_peek_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
