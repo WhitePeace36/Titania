@@ -38,7 +38,8 @@ typedef NTSTATUS (WINAPI *nsit_t)(HANDLE, int, void *, ULONG);
 typedef NTSTATUS (WINAPI *nqit_t)(HANDLE, int, void *, ULONG, ULONG *);
 static nqip_t pNtQueryInformationProcess;
 /* the runtime's test hook (src/debugapi.cpp): 0 our descriptor count; as a hostile debuggee: 1 NEWCHILD for a pid,
- * 2 LOAD_DLL whose image is a FIFO at a path, 3 the port unread for a ms, 4 an exception claiming 0xFFFFFFFF parameters */
+ * 2 LOAD_DLL whose image is a FIFO at a path, 3 the port unread for a ms, 4 an exception claiming 0xFFFFFFFF parameters;
+ * 5 a hardware breakpoint set before an event's turn, 6 Dr7 = 0 set while the thread is resumed */
 typedef LONG_PTR (WINAPI *dbgtest_t)(int, ULONG_PTR, const char *);
 static dbgtest_t dbgtest;
 
@@ -171,6 +172,7 @@ static int child_lowattach(DWORD target)
     }
     return 79;
 }
+static int child_drqueue(void) { return dbgtest(5, (ULONG_PTR)self_path, NULL) == 1 ? 6 : 1; }
 static int child_breakfail(void)
 {
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -1020,6 +1022,25 @@ static void test_breakin_fails(void)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
+/* a hardware breakpoint set in all threads at one thread's event stays in a thread whose own event waits for its turn (bug: that
+ * event wrote back the registers from before) */
+static DWORD drqueue_ev(DEBUG_EVENT *ev, void *p)
+{
+    if (ev->dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT && !ev->u.UnloadDll.lpBaseOfDll) ++*(int *)p;
+    return 0;
+}
+static void test_dr_set_before_event(void)
+{
+    PROCESS_INFORMATION pi;
+    int seen = 0;
+    CHECK(start_child("child drqueue", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    DWORD code = debug_loop(&pi, drqueue_ev, &seen);
+    CHECK(seen == 1);
+    CHECK(code == 6);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 /* DBG_REPLY_LATER for a thread the debugger suspended first: the event comes again only after ResumeThread */
 struct rl { DWORD tid; HANDLE th; int seen; };
 static DWORD rl_ev(DEBUG_EVENT *ev, void *p)
@@ -1325,6 +1346,10 @@ static void test_hw_breakpoints(void)
     watched = 7;
     CHECK(data_hits == 2 && watched == 7);
     c.Dr7 = 0;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    /* Dr7 = 0 set while the thread is resumed: nothing is armed, so nothing shows (bug: x64 Dr7 400h, Dr6 FFFF0FF0) */
+    CHECK(dbgtest(6, 0, NULL) == 1);
+    CHECK(GetThreadContext(GetCurrentThread(), &g) && !g.Dr6 && !g.Dr7);
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     /* the trap flag: EXCEPTION_SINGLE_STEP after the next instruction, TF cleared */
 #ifdef _WIN64
@@ -1772,6 +1797,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
         if (!strcmp(argv[2], "lowattach") && argc >= 4) return child_lowattach((DWORD)atoi(argv[3]));
+        if (!strcmp(argv[2], "drqueue")) return child_drqueue();
         if (!strcmp(argv[2], "breakfail")) return child_breakfail();
         if (!strcmp(argv[2], "replylater")) return child_replylater();
         if (!strcmp(argv[2], "freeze")) return child_freeze();
@@ -1789,6 +1815,7 @@ int main(int argc, char **argv)
     test_dbgprint();
     test_hw_breakpoints();
     test_created();
+    test_dr_set_before_event();
     test_open_thread_access();
     test_dbgui();
     if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");

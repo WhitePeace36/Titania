@@ -705,8 +705,8 @@ void capture(CONTEXT *c)
 {
     memset(c, 0, sizeof *c);
     tt_capture_context_self(c);
+    /* (without the flag 10h: a get reads the live ones, and only what a debugger set at this event goes back, send_event) */
     if (tt_thread_has_teb()) tt_dr_get(tt_current(), c);
-    c->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */;
 #ifndef __x86_64__
     ::tt_capture_fp_context32(c);
 #endif
@@ -867,7 +867,7 @@ void tt_dbg_thread_start(tt_thread *t)
     m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
     alignas(16) CONTEXT c;
     tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (only changed debug registers are taken) */
-    tt_dr_get(t, &c);                   /* (set before its start) */
+    c.ContextFlags &= ~0x10u;           /* (as capture()) */
     send_event(&m, &c);
 }
 void tt_dbg_thread_exit(tt_thread *t, DWORD code)
@@ -2869,6 +2869,7 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
 void tt_dr_get(tt_thread *t, CONTEXT *c)
 {
     uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
+    if (!(dr7 & ~DR7_RAN)) dr7 = 0;   /* (0 set while tt_dr_ran added it) */
     c->Dr0 = __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED);
     c->Dr1 = __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED);
     c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
@@ -2940,7 +2941,9 @@ void tt_dr_restore(const CONTEXT *c)
 
 /* test hook (tests/debugapi.c): 0 the number of our descriptors; as a debuggee that does what a hostile one could:
  * 1 NEWCHILD for process a (a socket of ours as its port), 2 LOAD_DLL at base a with path s whose image is a FIFO made
- * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters */
+ * there, 3 the port thread stops reading for a ms, 4 an exception (code a) claiming 0xFFFFFFFF parameters; 5 Dr0 = a, set
+ * between an event's capture and its turn (another thread's event): is it still there after the event?, 6 the Dr7 that a set of 0
+ * leaves when the thread goes on meanwhile (tt_dr_ran) */
 static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
@@ -2978,6 +2981,16 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
         alignas(16) CONTEXT c; capture(&c);
         return send_event(&m, &c);
     }
+    case 5: {
+        dbg_msg m = {}; m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 7;   /* UNLOAD_DLL_DEBUG_EVENT */
+        alignas(16) CONTEXT c, d = {}; capture(&c);
+        d.Dr0 = a; d.Dr7 = 1;
+        tt_dr_set(tt_current(), &d);
+        send_event(&m, &c);
+        tt_dr_get(tt_current(), &d);
+        return d.Dr0 == a && (d.Dr7 & 1);
+    }
+    case 6: __atomic_store_n(&tt_current()->dr7, DR7_RAN, __ATOMIC_RELEASE); return 1;
     }
     return -1;
 }
