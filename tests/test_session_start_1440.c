@@ -69,7 +69,8 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     note("+", argv[0]);
     if (!wcscmp(what, L"fails")) { report(SERVICE_STOPPED, ERROR_ACCESS_DENIED); return; }
-    if (!wcscmp(what, L"slow") || !wcscmp(what, L"hang")) { report(SERVICE_START_PENDING, 0); Sleep(what[0] == 's' ? 250 : 20000); }
+    if (!wcscmp(what, L"slow")) { report(SERVICE_START_PENDING, 0); Sleep(250); }
+    if (!wcscmp(what, L"hang")) { report(SERVICE_START_PENDING, 0); Sleep(1500); TerminateProcess(GetCurrentProcess(), 7); }
     if (!wcscmp(what, L"helper")) run_self(L"sleep", &pi);
     note("=", argv[0]);
     report(SERVICE_RUNNING, 0);
@@ -97,6 +98,7 @@ static BOOL reach(SC_HANDLE h, DWORD state)
 }
 static void depend(void)
 {
+    SERVICE_STATUS st;
     SC_HANDLE a = make(L"TssA", L"run", SERVICE_DEMAND_START, NULL, L"TssB\0TssC\0"), b = make(L"TssB", L"run", SERVICE_DEMAND_START, NULL, NULL),
               c = make(L"TssC", L"run", SERVICE_DEMAND_START, NULL, L"TssD\0"), d = make(L"TssD", L"slow", SERVICE_DEMAND_START, NULL, NULL);
     CHECK(StartServiceW(a, 0, NULL), "the first of a chain");
@@ -131,10 +133,8 @@ static void depend(void)
     CHECK(StartServiceW(s, 0, NULL) && reach(s, SERVICE_RUNNING), "Windows' services");
     CHECK(query(sp).dwCurrentState == SERVICE_RUNNING, "stisvc");
 
-    SC_HANDLE all[] = { a, b, c, d, f, f1, m, g, g1, g2, g3, only, s };
-    SERVICE_STATUS st;
-    for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) if (query(all[i]).dwCurrentState != SERVICE_STOPPED) ControlService(all[i], SERVICE_CONTROL_STOP, &st);
-    for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) { CHECK(reach(all[i], SERVICE_STOPPED), "stop %d", i); CHECK(DeleteService(all[i]), "delete %d", i); CloseServiceHandle(all[i]); }
+    SC_HANDLE all[] = { a, b, c, d, f1, f, m, g, g1, g2, g3, only, s };
+    for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) { if (query(all[i]).dwCurrentState != SERVICE_STOPPED) ControlService(all[i], SERVICE_CONTROL_STOP, &st); CHECK(reach(all[i], SERVICE_STOPPED), "stop %d", i); CHECK(DeleteService(all[i]), "delete %d", i); CloseServiceHandle(all[i]); }
 }
 
 static HANDLE in_callback;

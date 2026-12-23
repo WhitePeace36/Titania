@@ -2778,8 +2778,12 @@ void tt_services_autostart(bool delayed)
     HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);
     for (const std::string &n : scm ? installed() : std::vector<std::string>()) {
         config c;
+        /* no more once services.exe is gone: the session is over, nobody would stop them (bug: a host held up for longer than
+         * hosts_ended waits started the rest) */
+        if (!host_listed(-1)) break;
         if (load_config(n, c) && c.start == 2 && (c.delayed != 0) == delayed) autostart(n, mark, scm);
     }
+    if (!host_listed(-1)) shutdown_installed_services(tt_services_session_alive);   /* the one that it still started */
     if (scm) tt_CloseServiceHandle(scm);
     tt_scm_system = false;
 }
