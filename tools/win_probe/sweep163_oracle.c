@@ -104,5 +104,7 @@ done:
         SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); if (s == 1) deny_write(p, FALSE); DeleteFileW(p);
     }
 }
+#ifndef Q_NO_MAIN       /* sweep167 takes the cookie helpers */
 static const Group groups[] = { { "rostore", grp_rostore, 0, 0, 15000 }, { "delete", grp_delete, 0, 0, 25000 }, { "years_blanks", grp_years, 0, 0, 20000 }, { "years_hyphens", grp_years, 1, 0, 20000 } };
 int main(int argc, char **argv) { (void)main149; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440date"); }
+#endif

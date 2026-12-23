@@ -18,6 +18,7 @@
 #define ACMDM_DRIVER_DETAILS 0x600A
 #define ACMDM_FORMATTAG_DETAILS 0x6019
 #pragma comment(lib, "rpcrt4.lib")
+#pragma comment(lib, "user32.lib")
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "msacm32.lib")
 
