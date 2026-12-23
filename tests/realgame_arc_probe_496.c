@@ -179,7 +179,10 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pOPT(selft, TOKEN_QUERY, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     HANDLE out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPT(badh, TOKEN_QUERY, &out), ST_INVALID_HANDLE);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    /* a 32-bit program finds 0 (Windows 10.0.26100, sweep127 x86: q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_17
+     * NtOpenProcessToken, fail_18 NtOpenThreadToken: h=00000000), a 64-bit one what it had there */
+    HANDLE const failed_out = (HANDLE)(uintptr_t)(sizeof(void *) == 8 ? 0xDEADBEEF : 0);
+    CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPTEx(selft, TOKEN_QUERY, 0, &out), ST_OBJECT_TYPE_MISMATCH);
     CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
@@ -188,7 +191,7 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pOTT(selfp, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, &out), ST_INVALID_HANDLE);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTTEx(selfp, TOKEN_QUERY, TRUE, 0, &out), ST_OBJECT_TYPE_MISMATCH);
     CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
@@ -432,6 +435,8 @@ static void test_group_b_preserved(HMODULE nt)
      * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe. A null buffer is no bad one here:
      * the handle is looked at (sweep130 q1440.qip.class_30.null_handle.buffer_null.returned_good, both architectures) */
     CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_INVALID_HANDLE);
+    /* that golden row: the size field of the 64-byte form is written before the handle is looked at */
+    if (sizeof(void *) == 8) CHECK_EQ(pQIP(badh, 0, (void *)(uintptr_t)0x10, 64, NULL), ST_ACCESS_VIOLATION);
     /* the order for every buffer and return length that is good, null or bad (sweep130 q1440.qip.class_*, 252 rows on each
      * architecture): the return length, the handle, the buffer. Bug: a bad buffer came before the handle. 32-bit: classes
      * 26 and 31 look at the handle before the return length, 31 knows no handle but a process', 30 does not touch the

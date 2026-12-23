@@ -348,7 +348,16 @@ static void test_file_dir_access(void)
     if (h_rd) {
         CHECK(pNtQueryInformationFile(h_rd, &io, &acc_info, 4, 8) == ST_SUCCESS && acc_info == FILE_READ_DATA,
               "NtOpenFile FileAccessInfo=%#lx", (unsigned long)acc_info);
-        CHECK(pNtReadFile(h_rd, NULL, NULL, NULL, &io, buf, 4, NULL, NULL) == ST_SUCCESS && io.Information == 4 && !memcmp(buf, "abcd", 4), "NtReadFile ok");
+        /* a file opened without FILE_SYNCHRONOUS_IO_* has no position of its own: no ByteOffset is refused and the
+         * status block stays (Windows 10.0.26100: this test's old line 351, x64; Wine ntdll file.c:5446, both) */
+        io.Status = 0x1234; io.Information = 77;
+        CHECK(pNtReadFile(h_rd, NULL, NULL, NULL, &io, buf, 4, NULL, NULL) == ST_INVALID_PARAMETER && io.Status == 0x1234 && io.Information == 77, "NtReadFile without an offset");
+        LARGE_INTEGER at0; at0.QuadPart = 0;
+        memset(buf, 0, 4);
+        NTSTATUS rst = pNtReadFile(h_rd, ev_full, NULL, NULL, &io, buf, 4, &at0, NULL);
+        CHECK((rst == ST_SUCCESS || rst == 0x103 /* STATUS_PENDING */) && WaitForSingleObject(ev_full, 5000) == WAIT_OBJECT_0 &&
+              io.Status == ST_SUCCESS && io.Information == 4 && !memcmp(buf, "abcd", 4), "NtReadFile ok");
+        ResetEvent(ev_full);
         CHECK(pNtQueryInformationFile(h_rd, &io, buf, 24, 5 /* Standard */) == ST_SUCCESS, "FileStandardInfo ok without FILE_READ_ATTRIBUTES");
         CHECK(pNtQueryInformationFile(h_rd, &io, buf, 40, 4 /* Basic */) == ST_ACCESS_DENIED, "FileBasicInfo denied without FILE_READ_ATTRIBUTES");
         CHECK(pNtWaitForSingleObject(h_rd, FALSE, &zero) == ST_ACCESS_DENIED, "wait on file without SYNCHRONIZE");
@@ -416,7 +425,12 @@ static void test_set_info_thread(void)
     ULONG_PTR aff = 1;
 
     /* Valid settable classes */
-    CHECK(pNtSetInformationThread(cur, 2 /* ThreadPriority */, &v4, 4) == ST_SUCCESS, "cls 2 ok");
+    /* 0 is no thread priority (Windows 10.0.26100: this test's old line 419, x64; Wine ntdll info.c:3494 and 3500, both) */
+    CHECK(pNtSetInformationThread(cur, 2 /* ThreadPriority */, &v4, 4) == ST_INVALID_PARAMETER, "cls 2: 0");
+    LONG prio = 42;
+    CHECK(pNtSetInformationThread(cur, 2, &prio, 4) == ST_INVALID_PARAMETER, "cls 2: 42");
+    prio = 8;
+    CHECK(pNtSetInformationThread(cur, 2, &prio, 4) == ST_SUCCESS, "cls 2 ok");
     CHECK(pNtSetInformationThread(cur, 4 /* ThreadAffinityMask */, &aff, sizeof aff) == ST_SUCCESS, "cls 4 ok");
     CHECK(pNtSetInformationThread(cur, 13 /* ThreadIdealProcessor */, &v4, 4) == ST_SUCCESS, "cls 13 ok");
     CHECK(pNtSetInformationThread(cur, 22 /* ThreadIoPriority */, &v4, 4) == ST_SUCCESS, "cls 22 ok");
@@ -441,11 +455,14 @@ static void test_non_waitable_objects(void)
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
     CHECK(sec != NULL, "sec");
     if (sec) {
-        CHECK(pNtWaitForSingleObject(sec, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait section single");
+        /* the handle has no SYNCHRONIZE right: refused before its type is looked at (Windows 10.0.26100: this test's
+         * old lines 444, 446 and 448, x64; the 32-bit run ended before them, so nothing is recorded for i386) */
+        const NTSTATUS sec_st = sizeof(void *) == 8 ? ST_ACCESS_DENIED : ST_OBJECT_TYPE_MISMATCH;
+        CHECK(pNtWaitForSingleObject(sec, FALSE, &z) == sec_st, "wait section single");
         HANDLE hs[2] = { ev, sec };
-        CHECK(pNtWaitForMultipleObjects(2, hs, 1 /* WaitAny */, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait section multi");
+        CHECK(pNtWaitForMultipleObjects(2, hs, 1 /* WaitAny */, FALSE, &z) == sec_st, "wait section multi");
         SetLastError(0);
-        CHECK(WaitForSingleObject(sec, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE, "WFSO section");
+        CHECK(WaitForSingleObject(sec, 0) == WAIT_FAILED && GetLastError() == (sizeof(void *) == 8 ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE), "WFSO section");
         CloseHandle(sec);
     }
 
@@ -477,7 +494,8 @@ static void test_non_waitable_objects(void)
         }
         CloseHandle(tok);
     }
-    CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, &z) == ST_OBJECT_TYPE_MISMATCH, "wait pseudo token");
+    /* no handle at all for a wait (Windows 10.0.26100: this test's old line 480, x64; Wine kernel32 sync.c:1423, both) */
+    CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, &z) == ST_INVALID_HANDLE, "wait pseudo token");
 
     /* 6d. Directory & SymbolicLink objects */
     if (pNtCreateDirectoryObject && pNtCreateSymbolicLinkObject) {
