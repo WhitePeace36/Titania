@@ -6,6 +6,7 @@
  *   others that write a file by its name leave one alone that another program keeps to itself (not recorded; as CreateFile)
  * argv: (none)            all of it
  *       bench [N]         N times OpenColorProfile, WritePrivateProfileString, and a database with 100 queries
+ *       pending 1|2|3     an installer over files in use, and what the next start of Windows does; one prefix, in this order
  *       db FILE MODE      child process: has the database open until the event is set
  *       lock FILE         child process: has a byte of the file locked, then exits without unlocking
  *       wait FILE         child process: waits in WritePrivateProfileString */
@@ -482,6 +483,91 @@ static void test_msi_install(void)
     CHECK(!MsiConfigureProductW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT) && reg_is(L""), "uninstallation after msiexec");
 }
 
+/* ---- an installer that meets files in use, with other programs' operations waiting for the next start of Windows: three
+ * runs of this program in one prefix, each the first one there, so that it carries out what the last one left ---- */
+#define PEND L"C:\\heldpending"
+#define NT L"\\??\\"
+static void add_files(const WCHAR *p, const WCHAR *cab)
+{
+    static const WCHAR *const q[] = {
+        L"CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL LOCALIZABLE, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)",
+        L"CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)",
+        L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('u.dat', 'C', 'u.dat', 5, 8192, 1)",
+        L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('w.dat', 'C', 'w.dat', 5, 16384, 2)",
+        L"INSERT INTO `Media` (`DiskId`, `LastSequence`) VALUES (1, 1)",
+        L"INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (2, 2, 'w.cab')",
+        L"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('Fail', 1025, 'Dll', 'CaFail')",
+        L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('RemoveFiles', 3500)",
+        L"INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallFiles', 4000)",
+        L"INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('Fail', 'FAILIT', 4100)",
+    };
+    /* one folder, one file "w.dat", stored */
+    static const BYTE c[] = { 'M','S','C','F', 0,0,0,0, 80,0,0,0, 0,0,0,0, 44,0,0,0, 0,0,0,0, 3,1, 1,0, 1,0, 0,0, 0,0, 0,0,
+        67,0,0,0, 1,0, 0,0,   5,0,0,0, 0,0,0,0, 0,0, 0x21,0x58, 0,0, 0x20,0, 'w','.','d','a','t',0,   0,0,0,0, 5,0, 5,0, 'n','e','w',' ','w' };
+    BYTE b[sizeof c]; MSIHANDLE db = 0;
+    memcpy(b, c, sizeof c);
+    b[8] = sizeof c; b[36] = sizeof c - 13;   /* the size, and where the data block is */
+    CHECK(put(cab, b, sizeof b) && !MsiOpenDatabaseW(p, MSIDBOPEN_TRANSACT, &db), "the package with files");
+    for (int i = 0; i < (int)(sizeof q / sizeof *q); i++) { UINT e = sql(db, q[i]); CHECK(!e, "%u from %ls", e, q[i]); }
+    CHECK(!MsiDatabaseCommit(db), "commit of the package with files");
+    MsiCloseHandle(db);
+}
+/* the strings of the list, also the empty ones; how many */
+static int pending(WCHAR (*s)[MAX_PATH], int max)
+{
+    static WCHAR b[4096]; DWORD n = sizeof b; int k = 0;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", L"PendingFileRenameOperations", RRF_RT_REG_MULTI_SZ | RRF_SUBKEY_WOW6464KEY, NULL, b, &n)) return 0;
+    for (DWORD i = 0; i + 1 < n / 2 && k < max; i += (DWORD)wcslen(b + i) + 1) wcscpy(s[k++], b + i);
+    return k;
+}
+static void test_pending(int run)
+{
+    static const WCHAR msi[] = PEND L"\\from\\p.msi", u[] = PEND L"\\to\\u.dat", w[] = PEND L"\\to\\w.dat", del[] = PEND L"\\del", from[] = PEND L"\\ren", to[] = PEND L"\\ren.to";
+    static WCHAR s[16][MAX_PATH];
+    HANDLE h[2]; UINT r;
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    if (run == 1) {
+        CHECK(CreateDirectoryW(PEND, NULL) && CreateDirectoryW(PEND L"\\from", NULL) && CreateDirectoryW(PEND L"\\to", NULL), "folders");
+        write_package(msi, L"files");
+        add_files(msi, PEND L"\\from\\w.cab");
+        put(PEND L"\\from\\u.dat", "new u", 5);
+        put(u, "old u", 5); put(w, "old w", 5);
+    } else {
+        /* what the last run left has been carried out, in the order it was asked for */
+        CHECK(!there(del) && !there(from) && holds(to, "ren", 3), "run %d: the other program's delete %d and rename %d, %d", run, !there(del), !there(from), holds(to, "ren", 3));
+        CHECK(run == 2 ? holds(u, "old u", 5) && holds(w, "old w", 5) : holds(u, "new u", 5) && holds(w, "new w", 5), "run %d: the installed files", run);
+        WIN32_FIND_DATAW fd; int n = 0; HANDLE d = FindFirstFileW(PEND L"\\to\\*.*", &fd);
+        do n++; while (FindNextFileW(d, &fd));
+        FindClose(d);
+        CHECK(n == 4 /* with . and .. */, "run %d: %d names in the folder of the installation", run, n);
+        CHECK(pending(s, 16) == 0, "run %d: the list is still there", run);
+        CHECK(DeleteFileW(to), "delete");
+    }
+    if (run == 3) {
+        r = MsiConfigureProductExW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT, L"TARGETDIR=" PEND L"\\to");
+        CHECK(!r && !there(u) && !there(w), "uninstallation: %u", r);
+        DeleteFileW(PEND L"\\from\\u.dat"); DeleteFileW(PEND L"\\from\\w.cab"); DeleteFileW(msi);
+        RemoveDirectoryW(PEND L"\\from"); RemoveDirectoryW(PEND L"\\to");
+        CHECK(RemoveDirectoryW(PEND), "something is left in the folder");
+        return;
+    }
+    put(del, "del", 3); put(from, "ren", 3);
+    CHECK(MoveFileExW(del, NULL, MOVEFILE_DELAY_UNTIL_REBOOT) && MoveFileExW(from, to, MOVEFILE_DELAY_UNTIL_REBOOT), "MoveFileEx at the next start");
+    h[0] = CreateFileW(u, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    h[1] = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    /* the first run rolls back after the files, the second goes through */
+    r = MsiInstallProductW(msi, run == 1 ? L"TARGETDIR=" PEND L"\\to REBOOT=ReallySuppress FAILIT=1" : L"TARGETDIR=" PEND L"\\to REBOOT=ReallySuppress");
+    CHECK(r == (run == 1 ? ERROR_INSTALL_FAILURE : ERROR_SUCCESS_REBOOT_REQUIRED), "run %d: installation over files in use: %u", run, r);
+    CHECK(holds(u, "old u", 5) && holds(w, "old w", 5), "run %d: files in use were changed", run);
+    CloseHandle(h[0]); CloseHandle(h[1]);
+    int n = pending(s, 16);
+    CHECK(n >= 4 && !wcscmp(s[0], NT PEND L"\\del") && !s[1][0] && !wcscmp(s[2], NT PEND L"\\ren") && !wcscmp(s[3], NT PEND L"\\ren.to"),
+          "run %d: the other program's entries: %d, \"%ls\" \"%ls\" \"%ls\" \"%ls\"", run, n, s[0], s[1], s[2], s[3]);
+    if (run == 2)
+        CHECK(n == 8 && s[4][0] && !wcscmp(s[5], L"!" NT PEND L"\\to\\u.dat") && s[6][0] && !wcscmp(s[7], L"!" NT PEND L"\\to\\w.dat"),
+              "the installer's entries: %d, \"%ls\" \"%ls\" \"%ls\" \"%ls\"", n, s[4], s[5], s[6], s[7]);
+}
+
 /* ---- other functions that write a file the program names: one that another program keeps to itself stays as it is ---- */
 static void *proc(const char *dll, const char *fn)
 {
@@ -682,6 +768,11 @@ int wmain(int argc, WCHAR **argv)
     if (argc > 3 && !wcscmp(argv[1], L"db")) return child_db(argv[2], _wtoi(argv[3]));
     if (argc > 2 && !wcscmp(argv[1], L"lock")) return child_lock(argv[2]);
     if (argc > 2 && !wcscmp(argv[1], L"wait")) return child_wait(argv[2]);
+    if (argc > 2 && !wcscmp(argv[1], L"pending")) {
+        test_pending(_wtoi(argv[2]));
+        if (!g_fail) printf("TEST_HELD_FILES_1440 PENDING %ls OK\n", argv[2]);
+        return g_fail != 0;
+    }
     swprintf(g_dir, MAX_PATH, L"C:\\heldfiles%lu", (unsigned long)GetCurrentProcessId());
     CHECK(CreateDirectoryW(g_dir, NULL), "folder");
     if (argc > 3 && !wcscmp(argv[1], L"bench")) bench(_wtoi(argv[2]), _wtoi(argv[3]));

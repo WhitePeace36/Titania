@@ -34,6 +34,7 @@
 #include "util/sized_read.h"
 
 extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
+extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);   /* process_env.cpp */
 
 namespace msi {
 
@@ -1409,20 +1410,16 @@ static bool target_in_use(const ustr &path)
     return e == 32 /* ERROR_SHARING_VIOLATION */ || e == 33 /* ERROR_LOCK_VIOLATION */;
 }
 
-static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const ustr &name, DWORD view);
-static void schedule_pending_rename(Package *p, const ustr &src_tmp, const ustr &dst_target)
+/* the next start puts src_tmp in the place of dst_target. The list is other programs' too: a rollback leaves it alone, and
+ * takes src_tmp back (the caller's rb_file). False: not recorded, src_tmp is gone */
+static bool schedule_pending_rename(Package *p, const ustr &src_tmp, const ustr &dst_target)
 {
-    ustr key = u"System\\CurrentControlSet\\Control\\Session Manager";
-    ustr val = u"PendingFileRenameOperations";
-    std::vector<ustr> cur = reg_read_multi_sz(reg_root(2), key, val, REG_VIEW64);
-    cur.push_back(u"\\??\\" + src_tmp);
-    cur.push_back(u"!\\??\\" + dst_target);
-    ustr buf;
-    for (const auto &s : cur) { buf += s; buf.push_back(u'\0'); }
-    buf.push_back(u'\0');
-    MachineWrites mw(true);
-    reg_set(reg_root(2), key, val, 7 /* REG_MULTI_SZ */, buf.data(), (DWORD)(buf.size() * 2), REG_VIEW64);
+    if (!tt_pfr_record_rename(u8(u"\\??\\" + src_tmp).c_str(), u8(u"!\\??\\" + dst_target).c_str())) {
+        unlink(unix_path(src_tmp).c_str());
+        return false;
+    }
     if (!p->reboot) p->reboot = 1;
+    return true;
 }
 
 static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
@@ -1510,9 +1507,10 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
         if (target_in_use(f.target)) {
             ustr tmp = f.target + u".tt-new";
-            if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE))
+            rb_file(tmp);
+            if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(tmp), FALSE) ||
+                !schedule_pending_rename(p, tmp, f.target))
                 return fail(p, u"Could not write the file " + tmp);
-            schedule_pending_rename(p, tmp, f.target);
             p->log("File: %s in use, scheduled pending rename from %s", u8(f.target).c_str(), u8(tmp).c_str());
             continue;
         }
@@ -1700,10 +1698,11 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         if (target_in_use(f0.target)) {
             ustr tmp_w = f0.target + u".tt-new";
             std::string tmp_u = unix_path(tmp_w);
+            rb_file(tmp_w);
             if (tmp_u.empty() || rename(ao.tmp.c_str(), tmp_u.c_str())) { p->log("cannot write %s: %s", tmp_u.c_str(), strerror(errno)); return false; }
             ao.tmp.clear();
             copy_src = tmp_u;
-            schedule_pending_rename(p, tmp_w, f0.target);
+            if (!schedule_pending_rename(p, tmp_w, f0.target)) { p->log("cannot replace %s at the next start", u8(f0.target).c_str()); return false; }
             p->log("File: %s in use, scheduled pending rename from %s", u8(f0.target).c_str(), u8(tmp_w).c_str());
         } else {
             rb_file(f0.target);
