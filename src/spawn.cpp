@@ -1422,7 +1422,9 @@ static void process_finish(tt_object *o, bool from_monitor)
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-    TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
+    if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
+        TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
+    else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
     if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
     pending_rt_ops_clear(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
@@ -2549,6 +2551,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_log("CreateProcess(app=%s, cmd=%s, dir=%s, flags=%#x)\n", a ? a : "(null)", c, d ? d : "(null)", flags);
         free(a); free(c); free(d);
     }
+    /* every failure from here on, whichever return it takes */
+    struct fail_trace {
+        const spawn_opts &o; bool ok = false;
+        ~fail_trace()
+        {
+            if (__builtin_expect(!tt_debug, 1) || ok) return;
+            DWORD e = tt_get_last_error();
+            char *c = o.exe.empty() ? tt_w2u((const WCHAR *)o.cmd.c_str(), -1) : NULL;
+            tt_log("CreateProcess failed: error %u (%s)\n", (unsigned)e, c ? c : o.exe.c_str());
+            free(c);
+            tt_set_last_error(e);
+        }
+    } trace{ opt };
     if (dir) {
         char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
         struct stat st;
@@ -2727,6 +2742,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    trace.ok = true;
     tt_set_last_error(0);
     return TRUE;
 }
