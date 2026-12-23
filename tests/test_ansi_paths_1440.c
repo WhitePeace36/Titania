@@ -8,8 +8,8 @@
  *  - OpenFile, LZOpenFile and GetExpandedName with a folder or name outside the ANSI code page: never the file its best fit names
  *  - device names: the answers of Windows 11 26100 for links, moves, folders, deletes (run4 sweep116 devnames, run6 sweep119
  *    devfile, run17 sweep215 devname: the whole table, run18 sweep222), and no file of that name (DUP-13)
- *  - ReplaceFile: a backup that is one of the two files, however it is written or reached, or a replacement on another volume loses
- *    nothing
+ *  - ReplaceFile: a backup that is one of the two files, however it is written or reached, a replacement on another volume or a step that is
+ *    refused loses nothing (TT_TEST_CLOSED: a folder "closed" the test may not write, with a file "old", and room for others beside it)
  * run_tests.sh runs it under the ANSI code pages 1252, 932, 936 and UTF-8 (TITANIA_LOCALE, TITANIA_ACP), as a user whose name
  * is not ASCII either.
  */
@@ -514,6 +514,40 @@ static void t_replace_itself(void)
     CHECK(!ReplaceFileW(b2, s, NULL, 0, NULL, NULL) && GetLastError() == 3, "the folder of the replaced file is missing: %lu", GetLastError());
     SetCurrentDirectoryW(L"C:\\");
     RemoveDirectoryW(lk);
+}
+
+/* ---- ReplaceFile when the replacement cannot leave its folder, on the same volume: all files stay as they were, the older backup too (ANSI4-2).
+ * "1176: they keep their names" is what Microsoft writes, not recorded. */
+static void t_replace_refused(void)
+{
+    WCHAR D[MAX_PATH - 20], r[MAX_PATH], s[MAX_PATH], b[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"TT_TEST_CLOSED", D, MAX_PATH - 20)) { CHECK(0, "TT_TEST_CLOSED is not set"); return; }
+    swprintf(r, MAX_PATH, L"%ls\\there", D); swprintf(b, MAX_PATH, L"%ls\\bak", D); swprintf(s, MAX_PATH, L"%ls\\closed\\old", D);
+    wcscat(D, L"\\");
+    for (int i = 0; i < 3; i++) {   /* an older backup, a new one, none */
+        put(r, "THERE", 5);
+        if (!i) put(b, "BAK", 3); else DeleteFileW(b);
+        CHECK(holds(s, "OLD") && !MoveFileExW(s, b, MOVEFILE_REPLACE_EXISTING), "the folder is not closed, or old is not there");
+        SetLastError(KEPT);
+        BOOL ok = ReplaceFileW(r, s, i < 2 ? b : NULL, 0, NULL, NULL);
+        CHECK(!ok && GetLastError() == 1176, "the second step refused, %d: %d, error %lu", i, ok, GetLastError());
+        CHECK(holds(r, "THERE") && holds(s, "OLD") && (i ? !there(b) : holds(b, "BAK")), "the second step refused, %d: contents are lost", i);
+        /* no other name is left behind */
+        WIN32_FIND_DATAW fd;
+        WCHAR pat[MAX_PATH];
+        int n = 0;
+        swprintf(pat, MAX_PATH, L"%ls*", D);
+        HANDLE h = FindFirstFileW(pat, &fd);
+        do n++; while (FindNextFileW(h, &fd));
+        FindClose(h);
+        CHECK(n == 4 + !i, "the second step refused, %d: %d names", i, n);
+    }
+    /* the older backup is replaced and nothing else stays (as t_new_names, with one there before) */
+    swprintf(s, MAX_PATH, L"%lsnew", D);
+    put(r, "THERE", 5); put(s, "OLD", 3); put(b, "BAK", 3);
+    CHECK(ReplaceFileW(r, s, b, 0, NULL, NULL) && holds(r, "OLD") && holds(b, "THERE") && !there(s), "over an older backup: %lu", GetLastError());
+    DeleteFileW(r); DeleteFileW(b);
+    CHECK(only(D, L"closed"), "over an older backup: another name is left");
 }
 
 /* ---- a folder outside the ANSI code page whose best fit is the name of another folder: that one stays as it is */
@@ -1088,6 +1122,7 @@ int main(int argc, char **argv)
     t_devices();
     t_new_names();
     t_replace_itself();
+    t_replace_refused();
     t_toolhelp();
     t_pdh_paths();
     t_msdelta();

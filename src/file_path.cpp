@@ -836,6 +836,33 @@ static dev_t folder_dev(const char *p)
     struct stat st;
     return stat(d.empty() ? "." : d.c_str(), &st) ? 0 : st.st_dev;
 }
+/* ReplaceFile: ud becomes ub (may be null), us becomes ud. 0, or the error, and then every file has its name back: an older backup waits under
+ * another name until the second step is done (bug, DATA LOSS: that step was refused, the older backup overwritten and ud gone). */
+static DWORD replace_moves(const char *ud, const char *us, const char *ub)
+{
+    if (!ub) return rename(us, ud) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT : 0;
+    std::string kept;
+    struct stat st;
+    if (!lstat(ub, &st)) {
+        if (S_ISDIR(st.st_mode)) return 1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */;
+        static unsigned seq;
+        const char *sl = strrchr(ub, '/');
+        char leaf[64];
+        do {
+            snprintf(leaf, sizeof leaf, "~tt-bak-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+            kept.assign(ub, sl ? (size_t)(sl - ub) + 1 : 0) += leaf;
+        } while (!lstat(kept.c_str(), &st));
+        /* a second link, so that the backup name is never missing; no links (exFAT): the file itself.
+         * shortcut: on a full disk neither may work, then only the replaced file comes back; RENAME_EXCHANGE needs no room */
+        if (link(ub, kept.c_str()) && rename(ub, kept.c_str())) kept.clear();
+    }
+    DWORD e = rename(ud, ub) ? 1175 : 0;
+    if (!e && rename(us, ud)) e = rename(ub, ud) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT;
+    if (kept.empty()) return e;
+    if (e == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 || (e && rename(kept.c_str(), ub))) tt_log("ReplaceFile: %s left as %s\n", ub, kept.c_str());
+    else unlink(kept.c_str());   /* (after the rename back too: onto a link of the same file it does nothing) */
+    return e;
+}
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
@@ -860,9 +887,11 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if (backup && (e = replace_backup(backup, ud, us, &ub)) != 0) tt_set_last_error(e);
     /* from another volume the second step cannot succeed: before the first one takes the older backup (bug: 1177) */
     else if (ub && folder_dev(us) != folder_dev(ud)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else if (ub && rename(ud, ub) != 0) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
-    else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
-    else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }
+    else {
+        if ((e = replace_moves(ud, us, ub)) != 0) tt_set_last_error(e);
+        else ok = TRUE;
+        tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub);
+    }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
     if (ok) tt_set_last_error(backup ? 203 /* ERROR_ENVVAR_NOT_FOUND, as recorded */ : 0);
