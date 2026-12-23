@@ -12,8 +12,8 @@
  *   log       as sleep, with a reader of the log that is behind: the next frame is long too
  *   gl        Sleep(100) between two SwapBuffers
  *   glwait    a SwapBuffers that waits for eight frames of the compositor
- *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 100 ms,
- *             sleeps for 100 ms, or touches new memory for 100 ms (16384 pages at least)
+ *   d3dbusy, d3dsleep, d3dfaults   Direct3D 11 (DXVK presents on a thread of its own): this thread computes for 150 ms,
+ *             sleeps for 100 ms, or touches new memory for 100 ms (32768 pages at least)
  * It prints how many frames were hitches, and how many differed a lot from the one before, by its own clock ("at least-at most": this clock and Titania's are not read at
  * the same moment), so a machine under load cannot change the verdict; frame_trace_check.sh compares that with the log.
  */
@@ -187,19 +187,19 @@ static DWORD WINAPI fill_log(void *unused)
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), lines, sizeof lines, &n, NULL);
     return 0;
 }
+static HRESULT (WINAPI *dwm_flush)(void);
 static void long_frame(const char *mode)
 {
     if (!strcmp(mode, "log")) CloseHandle(CreateThread(NULL, 0, fill_log, NULL, 0, NULL));
     if (!strcmp(mode, "io")) { overlapped_reads(); return; }
     if (!strcmp(mode, "vblank")) {
-        HRESULT (WINAPI *flush)(void) = (void *)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmFlush");
-        for (double t = now_ms(); now_ms() - t < 110;) if (FAILED(flush())) DIE("DwmFlush");
+        for (double t = now_ms(); now_ms() - t < 110;) if (FAILED(dwm_flush())) DIE("DwmFlush");
         return;
     }
-    if (!strcmp(mode, "d3dbusy")) { for (double t = cpu_ms(); cpu_ms() - t < 100;) {} return; }
+    if (!strcmp(mode, "d3dbusy")) { for (double t = cpu_ms(); cpu_ms() - t < 150;) {} return; }   /* (95 have to be in the line: DXVK presents some ms after the game) */
     if (!strcmp(mode, "d3dfaults")) {
         double t = now_ms();
-        for (int i = 0; i < 64 || now_ms() - t < 100; i++) {   /* (1 MB at a time: no huge page) */
+        for (int i = 0; i < 128 || now_ms() - t < 100; i++) {   /* (1 MB at a time: no huge page) */
             volatile char *p = VirtualAlloc(NULL, 0x100000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             if (!p) DIE("VirtualAlloc");
             for (int k = 0; k < 0x100000; k += 0x1000) p[k] = 1;
@@ -386,6 +386,10 @@ int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "sleep";
     const bool d3d11 = !strncmp(mode, "d3d", 3);
+    if (!strcmp(mode, "vblank")) {   /* (once before the frames: its code may still have to come from the disk, 50 ms on a busy machine) */
+        dwm_flush = (void *)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmFlush");
+        if (!dwm_flush || FAILED(dwm_flush())) DIE("DwmFlush");
+    }
     if (!(d3d11 ? d3d(mode) : !strncmp(mode, "gl", 2) ? gl(!strcmp(mode, "glwait")) : vulkan(mode))) return 0;
     /* the frame after the long one ends for this clock when its lines are written, and Direct3D presents on another thread */
     if (d3d11 || !strcmp(mode, "log")) { printf("FRAME_TRACE OK hitches=%d-%d changes=0-%d\n", d3d11 ? 1 : 2, FRAMES, FRAMES); return 0; }

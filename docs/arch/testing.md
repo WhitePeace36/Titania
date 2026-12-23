@@ -55,9 +55,10 @@ lines took to write (a slow terminal or disk).
 
 With Direct3D (`(Direct3D, window ...)`) DXVK and VKD3D-Proton present on a thread of their own, so the causes and `this
 thread` say nothing about the game's thread: `waited for the game's next frame` is what the line has for everything that
-happened there, and pipelines the game's thread creates are `on other threads`. `all threads` tells such frames apart:
-about as much CPU time as the frame is long is code that computes, thousands of page faults are memory used for the
-first time, little CPU time is a sleep, a wait or I/O.
+happened there, and pipelines the game's thread creates are `on other threads`. What `all threads` can say: little CPU
+time proves a sleep, a wait or I/O, thousands of page faults are memory used for the first time. Much CPU time says
+something only against the game's usual load: with several busy threads it does not tell a thread that computes from one
+that waits (the game's thread slept 100 ms while three workers computed: 294 ms on the CPU).
 
 Ten lines per swapchain and 10 s, a frame longer than all before it in those 10 s always; the summary (`frames: ...
 hitches: ...`) counts all of them. It also has the length that 5 % and 95 % of the frames stay below, and `changes`:
