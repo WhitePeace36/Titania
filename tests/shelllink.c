@@ -153,7 +153,7 @@ static void test_path(void)
     CHECK(IShellLinkW_SetPath(sl, NULL) == E_INVALIDARG);
     CHECK(IShellLinkA_SetPath(sa, NULL) == E_INVALIDARG);
     CHECK(IShellLinkW_SetPath(sl, L"c:\\foo\"bar") == E_INVALIDARG);   /* quotes inside */
-    CHECK(IShellLinkW_SetIDList(sl, NULL) == E_INVALIDARG);
+    CHECK(IShellLinkW_SetIDList(sl, NULL) == S_OK);   /* Windows 11, shelllink:156 */
     CHECK(IShellLinkW_GetIDList(sl, NULL) == E_INVALIDARG);
 
     CHECK(IShellLinkW_SetPath(sl, L"") == S_OK);

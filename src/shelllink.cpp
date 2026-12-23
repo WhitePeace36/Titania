@@ -381,7 +381,7 @@ public:
     }
     HRESULT WINAPI SetIDList(const void *pidl) override
     {
-        if (!pidl) return E_INVALIDARG;
+        if (!pidl) return SetPath((const WCHAR *)u"");   /* no target any more */
         WCHAR b[1024] = { 0 };
         auto p_path = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int);
         auto p_size = TT_BUILTIN_FN("shell32", ILGetSize, UINT, const void *);
