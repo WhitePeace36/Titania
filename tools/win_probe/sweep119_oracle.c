@@ -894,6 +894,205 @@ static void grp_lastclose(int arg)
 }
 #endif
 
+#if PART == 3
+#include <tlhelp32.h>
+/* ==== tests/console.c:131 and tests/wave_969: console calls with buffers that cannot be used ==== */
+static void grp_conbuf(int arg)
+{
+    static const char *const fn[] = { "WriteConsoleOutputW", "WriteConsoleOutputA", "ReadConsoleOutputW", "ReadConsoleOutputA", "ReadConsoleOutputCharacterW", "ReadConsoleOutputCharacterA", "ReadConsoleOutputAttribute",
+        "WriteConsoleW", "WriteConsoleA", "WriteConsoleOutputCharacterW", "WriteConsoleOutputCharacterA", "WriteConsoleOutputAttribute" };
+    static const char *const one[] = { "GetConsoleScreenBufferInfo", "GetConsoleScreenBufferInfoEx", "SetConsoleScreenBufferInfoEx", "GetConsoleCursorInfo", "SetConsoleCursorInfo", "ScrollConsoleScreenBufferW.scroll_rect", "ScrollConsoleScreenBufferW.clip_rect",
+        "ScrollConsoleScreenBufferW.fill", "WriteConsoleOutputW.rect", "ReadConsoleOutputW.rect", "SetConsoleWindowInfo", "GetCurrentConsoleFont", "SetConsoleTitleW", "GetConsoleTitleW" };
+    static const char *const pn[] = { "null", "noaccess", "readonly" };
+    static const COORD size[] = { { 3, 2 }, { 2, 2 }, { 1, 1 } };
+    static const int len[] = { 1, 4, 0 };
+    BYTE *na = NULL, *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    HANDLE b;
+    DWORD old;
+    int f, p, k;
+    (void)arg;
+    con_open();
+    guarded(4096, 4096, &na);
+    for (k = 0; k < 40; k++) ro[k] = (BYTE)(k & 1 ? 0 : 'x');
+    VirtualProtect(ro, 4096, PAGE_READONLY, &old);
+    b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    INFO("setup", "buffer=%d", b != INVALID_HANDLE_VALUE);
+    for (f = 0; f < 12; f++) for (p = 0; p < 3; p++) for (k = 0; k < 3; k++) {
+        void *q = p == 0 ? NULL : p == 1 ? na : ro;
+        COORD at = { 0, 0 };
+        SMALL_RECT r = { 10, 14, 12, 15 };      /* as in tests/console.c */
+        DWORD n = 0x5555;
+        if (k) { r.Left = r.Top = 0; r.Right = (SHORT)(size[k].X - 1); r.Bottom = (SHORT)(size[k].Y - 1); }
+        if (f < 4 ? !CASE("%s.%s.%dx%d", fn[f], pn[p], size[k].X, size[k].Y) : !CASE("%s.%s.%d", fn[f], pn[p], len[k])) continue;
+        switch (f) {
+        case 0: CALL(WriteConsoleOutputW(b, q, size[k], at, &r)); break;
+        case 1: CALL(WriteConsoleOutputA(b, q, size[k], at, &r)); break;
+        case 2: CALL(ReadConsoleOutputW(b, q, size[k], at, &r)); break;
+        case 3: CALL(ReadConsoleOutputA(b, q, size[k], at, &r)); break;
+        case 4: CALL(ReadConsoleOutputCharacterW(b, q, (DWORD)len[k], at, &n)); break;
+        case 5: CALL(ReadConsoleOutputCharacterA(b, q, (DWORD)len[k], at, &n)); break;
+        case 6: CALL(ReadConsoleOutputAttribute(b, q, (DWORD)len[k], at, &n)); break;
+        case 7: CALL(WriteConsoleW(b, q, (DWORD)len[k], &n, NULL)); break;
+        case 8: CALL(WriteConsoleA(b, q, (DWORD)len[k], &n, NULL)); break;
+        case 9: CALL(WriteConsoleOutputCharacterW(b, q, (DWORD)len[k], at, &n)); break;
+        case 10: CALL(WriteConsoleOutputCharacterA(b, q, (DWORD)len[k], at, &n)); break;
+        case 11: CALL(WriteConsoleOutputAttribute(b, q, (DWORD)len[k], at, &n)); break;
+        }
+        if (f < 4) ROW("rect=%d,%d,%d,%d", r.Left, r.Top, r.Right, r.Bottom); else ROW("count=%lX", n);
+    }
+    for (f = 0; f < 14; f++) for (p = 0; p < 2; p++) {
+        void *q = p ? na : NULL;
+        COORD at = { 0, 1 }, sz = { 2, 2 }, zero = { 0, 0 };
+        SMALL_RECT r = { 0, 0, 1, 1 };
+        CHAR_INFO ci[4];
+        memset(ci, 0, sizeof ci); ci[0].Char.UnicodeChar = L' '; ci[0].Attributes = 7;
+        if (!CASE("%s.%s", one[f], pn[p])) continue;
+        switch (f) {
+        case 0: CALL(GetConsoleScreenBufferInfo(b, q)); break;
+        case 1: CALL(GetConsoleScreenBufferInfoEx(b, q)); break;
+        case 2: CALL(SetConsoleScreenBufferInfoEx(b, q)); break;
+        case 3: CALL(GetConsoleCursorInfo(b, q)); break;
+        case 4: CALL(SetConsoleCursorInfo(b, q)); break;
+        case 5: CALL(ScrollConsoleScreenBufferW(b, q, NULL, at, ci)); break;
+        case 6: CALL(ScrollConsoleScreenBufferW(b, &r, q, at, ci)); break;
+        case 7: CALL(ScrollConsoleScreenBufferW(b, &r, NULL, at, q)); break;
+        case 8: CALL(WriteConsoleOutputW(b, ci, sz, zero, q)); break;
+        case 9: CALL(ReadConsoleOutputW(b, ci, sz, zero, q)); break;
+        case 10: CALL(SetConsoleWindowInfo(b, TRUE, q)); break;
+        case 11: CALL(GetCurrentConsoleFont(b, FALSE, q)); break;
+        case 12: CALL(SetConsoleTitleW(q)); break;
+        case 13: CALL(GetConsoleTitleW(q, 40)); break;
+        }
+        ROW(NULL);
+    }
+}
+
+/* ==== tests/procscope_581.c lines 664 to 671 and 747 to 751 in their exact form: what is in the handle afterwards ==== */
+static const char *hstate(HANDLE h, HANDLE before) { return !h ? "zero" : h == before ? "unchanged" : "new"; }
+static void grp_cidexact(int arg)
+{
+    PF(NTS, (WINAPI *op))(HANDLE *, DWORD, OAttr *, HANDLE *) = GET(g_nt, "NtOpenProcess");
+    PF(NTS, (WINAPI *ot))(HANDLE *, DWORD, OAttr *, HANDLE *) = GET(g_nt, "NtOpenThread");
+    DWORD self = GetCurrentProcessId();
+    WCHAR me[MAX_PATH], cmd[MAX_PATH + 40];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    HANDLE nh = NULL, old, cid[2];
+    OAttr oa;
+    int i;
+    (void)arg;
+    memset(&oa, 0, sizeof oa); oa.Length = sizeof oa;
+    if (CASE("664.own_process_and_thread")) {
+        cid[0] = (HANDLE)(ULONG_PTR)self; cid[1] = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+        CALL(op(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, cid));
+        ROWST("handle=%s same_process=%d", hstate(nh, NULL), GetProcessId(nh) == self);
+        if (nh) CloseHandle(nh);
+    } else nh = SENT;
+    old = nh;
+    if (CASE("667.thread_id_7FFFFFFC")) {
+        cid[0] = (HANDLE)(ULONG_PTR)self; cid[1] = (HANDLE)(ULONG_PTR)0x7FFFFFFC;
+        CALL(op(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, cid));
+        ROWST("handle=%s", hstate(nh, old));
+    }
+    if (sizeof(void *) == 8) {
+        if (CASE("670.process_id_upper_bit")) {
+            cid[1] = NULL; cid[0] = (HANDLE)(ULONG_PTR)(self | 1ull << 32);
+            CALL(op(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, cid));
+            ROWST("handle=%s", hstate(nh, old));
+        }
+        if (CASE("672.thread_id_upper_bit")) {
+            cid[1] = (HANDLE)(ULONG_PTR)(GetCurrentThreadId() | 1ull << 32); cid[0] = (HANDLE)(ULONG_PTR)self;
+            CALL(op(&nh, PROCESS_QUERY_LIMITED_INFORMATION, &oa, cid));
+            ROWST("handle=%s", hstate(nh, old));
+        }
+    }
+    GetModuleFileNameW(NULL, me, MAX_PATH);
+    _snwprintf(cmd, MAX_PATH + 40, L"\"%ls\" wait", me);
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    if (!CreateProcessW(me, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) return;
+    for (i = 0; i < 4; i++) {
+        static const char *const n[] = { "747.child_with_its_thread", "751.own_process_with_childs_thread", "752.NtOpenThread.own_process_with_childs_thread", "NtOpenThread.child_with_its_thread" };
+        if (!CASE("%s", n[i])) continue;
+        old = nh;
+        cid[1] = (HANDLE)(ULONG_PTR)pi.dwThreadId;
+        cid[0] = (HANDLE)(ULONG_PTR)(i == 0 || i == 3 ? pi.dwProcessId : self);
+        CALL((i < 2 ? op : ot)(&nh, i < 2 ? PROCESS_QUERY_LIMITED_INFORMATION : THREAD_QUERY_LIMITED_INFORMATION, &oa, cid));
+        ROWST("handle=%s", hstate(nh, old));
+        if (!g_ret && nh && !g_exc) CloseHandle(nh);
+    }
+    TerminateProcess(pi.hProcess, 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
+/* ==== are all process and thread ids multiples of 4 ==== */
+static DWORD WINAPI id_thread(void *p) { (void)p; return 0; }
+static void grp_ids(int arg)
+{
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD, 0);
+    PROCESSENTRY32W pe;
+    THREADENTRY32 te;
+    char log[700] = "";
+    int n = 0, odd = 0, i;
+    (void)arg;
+    pe.dwSize = sizeof pe; te.dwSize = sizeof te;
+    if (Process32FirstW(s, &pe)) do { if (n++ < 50) sprintf(log + strlen(log), "%lu ", pe.th32ProcessID); odd += (pe.th32ProcessID & 3) != 0; } while (Process32NextW(s, &pe));
+    NOTE("processes", "count=%d: %s", n, log);
+    if (CASE("processes")) { g_ret = odd == 0; g_err = SEED; g_exc = 0; ROW("(1: all are multiples of 4) others=%d", odd); }
+    n = odd = 0; log[0] = 0;
+    if (Thread32First(s, &te)) do { if (n++ < 50) sprintf(log + strlen(log), "%lu ", te.th32ThreadID); odd += (te.th32ThreadID & 3) != 0; } while (Thread32Next(s, &te));
+    NOTE("threads", "count=%d: %s", n, log);
+    if (CASE("threads")) { g_ret = odd == 0; g_err = SEED; g_exc = 0; ROW("(1: all are multiples of 4) others=%d", odd); }
+    odd = 0; log[0] = 0;
+    for (i = 0; i < 200; i++) {
+        DWORD id = 1;
+        CloseHandle(CreateThread(NULL, 0, id_thread, NULL, 0, &id));
+        if (i < 50) sprintf(log + strlen(log), "%lu ", id);
+        odd += (id & 3) != 0;
+    }
+    NOTE("new_threads", "%s", log);
+    if (CASE("new_threads")) { g_ret = odd == 0; g_err = SEED; g_exc = 0; ROW("(1: all are multiples of 4) others=%d", odd); }
+    for (i = 1; i < 4; i++) {
+        HANDLE h;
+        if (!CASE("OpenProcess.own_id_plus_%d", i)) continue;
+        CALL(h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId() + (DWORD)i)); g_ret = g_ret != 0;
+        ROW("same_process=%d", h && GetProcessId(h) == GetCurrentProcessId());
+    }
+    for (i = 1; i < 4; i++) {
+        HANDLE h;
+        if (!CASE("OpenThread.own_id_plus_%d", i)) continue;
+        CALL(h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId() + (DWORD)i)); g_ret = g_ret != 0;
+        ROW("same_thread=%d", h && GetThreadId(h) == GetCurrentThreadId());
+    }
+}
+
+/* ==== FSCTL_ENUM_USN_DATA on handles that are no volume ==== */
+static void grp_usn(int arg)
+{
+    static const char *const hn[] = { "file.read", "file.read_write", "file.attributes_only", "folder.read", "root_folder.read", "volume.read", "volume.attributes_only" };
+    static const DWORD ac[] = { GENERIC_READ, GENERIC_READ | GENERIC_WRITE, FILE_READ_ATTRIBUTES, GENERIC_READ, GENERIC_READ, GENERIC_READ, FILE_READ_ATTRIBUTES };
+    static LONGLONG out[8192];
+    WCHAR p[MAX_PATH];
+    int i, ov;
+    (void)arg;
+    for (i = 0; i < 7; i++) for (ov = 0; ov < 2; ov++) {
+        struct { DWORDLONG ref; LONGLONG lo, hi; } m = { 0, 0, 0x7FFFFFFFFFFFFFFFLL };
+        const WCHAR *n = i < 3 ? path_in(p, L"usn.txt") : i == 3 ? path_in(p, L".") : i == 4 ? L"C:\\" : L"\\\\.\\C:";
+        OVERLAPPED o;
+        DWORD got = 0x5555;
+        HANDLE h;
+        if (!CASE("%s.%s", hn[i], ov ? "overlapped" : "plain")) continue;
+        if (i < 3) CloseHandle(CreateFileW(n, GENERIC_WRITE, 7, NULL, OPEN_ALWAYS, 0, NULL));
+        h = CreateFileW(n, ac[i], 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (ov ? FILE_FLAG_OVERLAPPED : 0), NULL);
+        if (h == INVALID_HANDLE_VALUE) { char s[40]; snprintf(s, sizeof s, "open_%lu", GetLastError()); SKIPROW(s); continue; }
+        memset(&o, 0, sizeof o); o.Internal = 0x7777; o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CALL(DeviceIoControl(h, FSCTL_ENUM_USN_DATA, &m, sizeof m, out, sizeof out, &got, ov ? &o : NULL));
+        if (g_ret) got = 1;
+        ROW("bytes=%lX internal=%lX event=%d", got, (DWORD)o.Internal, WaitForSingleObject(o.hEvent, 0) == 0);
+        CloseHandle(o.hEvent); CloseHandle(h);
+    }
+}
+#endif
+
 static const Group groups[] = {
     { "sys_env", grp_env, 0, 0, 5000 },
 #if PART == 1
@@ -906,6 +1105,11 @@ static const Group groups[] = {
     { "times", grp_times, 0, 0, 10000 },
     { "apcarg", grp_apcarg, 0, 0, 5000 },
     { "cid", grp_cid, 0, 0, 5000 },
+#elif PART == 3
+    { "conbuf", grp_conbuf, 0, 0, 10000 },
+    { "cidexact", grp_cidexact, 0, 0, 5000 },
+    { "ids", grp_ids, 0, 0, 5000 },
+    { "usn", grp_usn, 0, 0, 8000 },
 #else
     { "conread", grp_conread, 0, 0, 25000 },
     { "lastclose", grp_lastclose, 0, 0, 30000 },
@@ -914,4 +1118,4 @@ static const Group groups[] = {
 #endif
 };
 
-int main(int argc, char **argv) { return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), PART == 1 ? "q1440sys" : "q1440sys2"); }
+int main(int argc, char **argv) { return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), PART == 1 ? "q1440sys" : PART == 2 ? "q1440sys2" : "q1440sys3"); }
