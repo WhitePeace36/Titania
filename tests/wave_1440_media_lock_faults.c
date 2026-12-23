@@ -649,7 +649,8 @@ static HRESULT WINAPI gcb_qi(ISampleGrabberCB *c, REFIID iid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static HRESULT WINAPI gcb_sample(ISampleGrabberCB *c, double t, IMediaSample *s) { (void)c; (void)t; (void)s; send_once(); return S_OK; }
+static volatile LONG g_samples;
+static HRESULT WINAPI gcb_sample(ISampleGrabberCB *c, double t, IMediaSample *s) { (void)c; (void)t; (void)s; InterlockedIncrement(&g_samples); send_once(); return S_OK; }
 static HRESULT WINAPI gcb_buffer(ISampleGrabberCB *c, double t, BYTE *b, LONG n) { (void)c; (void)t; (void)b; (void)n; return S_OK; }
 static ISampleGrabberCBVtbl g_gcb_vtbl = { gcb_qi, (void *)one_ref, (void *)one_ref, gcb_sample, gcb_buffer };
 static ISampleGrabberCB g_gcb = { &g_gcb_vtbl };
@@ -669,13 +670,12 @@ static HRESULT graph_seek(void *mc)
 static IMediaControl *g_stream_mc;
 static void stop_again(void) { IMediaControl_Stop(g_stream_mc); }
 static void run_again(void) { IMediaControl_Run(g_stream_mc); }
-static void part_stream_thread_window(void)
+/* a graph that plays a wave file through a sample grabber, whose callback calls send_once(); its control: g_stream_mc */
+static IGraphBuilder *open_stream_graph(WCHAR *path, IBaseFilter *grab)
 {
-    static BYTE wav[44 + 176400];
-    WCHAR path[MAX_PATH];
+    static BYTE wav[44 + 20 * 176400];   /* longer than the renderer's queue: samples still come once the graph runs */
     DWORD n;
     IGraphBuilder *g = NULL;
-    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
     ISampleGrabber *sg = NULL;
     AM_MEDIA_TYPE mt = { .majortype = MEDIATYPE_Audio, .subtype = MEDIASUBTYPE_PCM };
     HRESULT hr;
@@ -693,6 +693,15 @@ static void part_stream_thread_window(void)
     CHECK((hr = IGraphBuilder_RenderFile(g, path, NULL)) == S_OK, "RenderFile %#lx", hr);
     CHECK((hr = ISampleGrabber_GetConnectedMediaType(sg, &mt)) == S_OK, "the grabber is not connected: %#lx", hr);
     IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&g_stream_mc);
+    ISampleGrabber_Release(sg);
+    return g;
+}
+static void part_stream_thread_window(void)
+{
+    WCHAR path[MAX_PATH];
+    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
+    IGraphBuilder *g = open_stream_graph(path, grab);
+    HRESULT hr;
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);
     ANSWERED(graph_run_op, g_stream_mc, graph_seek, g_stream_mc);
     IMediaControl_Stop(g_stream_mc);
@@ -709,12 +718,40 @@ static void part_stream_thread_window(void)
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);   /* and the next Run delivers samples again */
     IMediaControl_Stop(g_stream_mc);
     IMediaControl_Release(g_stream_mc);
-    ISampleGrabber_Release(sg);
     IGraphBuilder_Release(g);
     IBaseFilter_Release(grab);
     DeleteFileW(path);
 }
-
+/* Stop of a paused graph while the audio renderer waits for room in its buffer: the sample after the one that Stop ends
+ * does not get in (bug: Stop then waited for that one, for good). On one processor the stream's thread goes on before
+ * the thread in Stop. */
+static void part_stop_full_renderer(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD_PTR was, all;
+    HRESULT hr;
+    BOOL back = TRUE;
+    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
+    IGraphBuilder *g = open_stream_graph(path, grab);
+    GetProcessAffinityMask(GetCurrentProcess(), &was, &all);
+    SetProcessAffinityMask(GetCurrentProcess(), was & (~was + 1));
+    for (int i = 0; i < 10 && back; i++) {
+        const LONG before = g_samples;
+        LONG n = before;
+        IMediaControl_Pause(g_stream_mc);
+        for (int k = 0; k < 150 && (n == before || n != g_samples); k++) { n = g_samples; Sleep(20); }   /* until the buffer is full */
+        CHECK(n != before && n == g_samples, "%ld samples, then %ld: the buffer does not fill up", n - before, g_samples - before);
+        back = other_thread(graph_stop, g_stream_mc, &hr);
+        CHECK(back, "Stop %d hangs while the renderer waits for room", i);
+        if (back) CHECK(hr == S_OK, "Stop %#lx", hr);
+    }
+    SetProcessAffinityMask(GetCurrentProcess(), was);
+    if (!back) return;
+    IMediaControl_Release(g_stream_mc);
+    IGraphBuilder_Release(g);
+    IBaseFilter_Release(grab);
+    DeleteFileW(path);
+}
 /* the sink of the program's graph, told by the allocator notify of a VMR-9 */
 static IMediaEventSink g_sink;
 static HRESULT WINAPI fg_qi(IFilterGraph *g, REFIID iid, void **out)
@@ -2869,7 +2906,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
     P(graph_names), P(run_stop), P(run_stop_pausing), P(run_pause), P(run_stop_inside), P(run_stop_window),
-    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(notify_window),
+    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(notify_window),
     P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
