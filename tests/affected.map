@@ -8895,3 +8895,18 @@ src/xinput.cpp                 ^test_opt_startup_exports_1440\b
 src/crypto.cpp                 ^test_opt_startup_exports_1440\b
 src/ntdll_csr.cpp              ^test_opt_startup_exports_1440\b
 tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b
+
+# Wave 1440: guest memory and callbacks under the media locks
+src/dshow_render.cpp           ^wave_1440_media_lock_faults\b
+src/dshow_source.cpp           ^wave_1440_media_lock_faults\b
+src/dshow_base.cpp             ^wave_1440_media_lock_faults\b
+src/dshow.h                    ^wave_1440_media_lock_faults\b
+src/quartz.cpp                 ^wave_1440_media_lock_faults\b
+src/qedit.cpp                  ^wave_1440_media_lock_faults\b
+src/mfreader.cpp               ^wave_1440_media_lock_faults\b
+src/mfsource.cpp               ^wave_1440_media_lock_faults\b
+src/mfsinks.cpp                ^wave_1440_media_lock_faults\b
+src/rtworkq.cpp                ^wave_1440_media_lock_faults\b
+src/util/unwind_lock.h         ^wave_1440_media_lock_faults\b
+src/util/locked_copy.h         ^wave_1440_media_lock_faults\b
+tests/wave_1440_media_lock_faults.c ^wave_1440_media_lock_faults\b
