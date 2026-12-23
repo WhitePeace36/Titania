@@ -28,7 +28,8 @@ np() { n=$((n+1)); P=$T/prefix$n; mkdir -p "$P"; }
 op() { n=$((n+1)); P=$T/prefix$n; old_prefix "$P"; }
 run() { _h=$1; shift; _e=; while [ "$1" != -- ]; do _e="$_e $1"; shift; done; shift
     (cd "$BT" && env HOME="$_h" TITANIA_PREFIX="$P" $_e "$R" "$@" 2>"$T/err"); }
-start_steam() { "$BIN/steam" 300 & SPID=$!; echo "$SPID" >"$H/.steam/steam.pid"; }
+# (bug: until it is the program, it is a bash that swallows SIGTERM: a kill at once was lost, and wait lasted 300 s)
+start_steam() { "$BIN/steam" 300 & SPID=$!; await '[ "$(cat /proc/$SPID/comm)" = steam ]'; echo "$SPID" >"$H/.steam/steam.pid"; }
 
 # each case has a home directory and a stand-in Steam of its own
 BIN=$T/bin; mkdir -p "$BIN"; command cp -f "$(command -v sleep)" "$BIN/steam"
