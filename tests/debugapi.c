@@ -115,6 +115,14 @@ static int child_attach(void)
     while (WaitForSingleObject(go, 5) == WAIT_TIMEOUT) if (IsDebuggerPresent()) seen = 1;
     return seen | (IsDebuggerPresent() ? 0 : 2);
 }
+static LONG CALLBACK step_veh(EXCEPTION_POINTERS *ep) { return ep->ExceptionRecord->ExceptionCode == EXCEPTION_SINGLE_STEP ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
+/* the program raises the code of a single step itself */
+static int child_raisestep(void)
+{
+    AddVectoredExceptionHandler(1, step_veh);
+    RaiseException(EXCEPTION_SINGLE_STEP, 0, 0, NULL);
+    return 6;
+}
 static int child_sleep(void) { Sleep(1500); return 7; }
 static int child_wideout(void)
 {
@@ -883,6 +891,27 @@ static DWORD debug_loop(PROCESS_INFORMATION *pi, ev_fn fn, void *ctx)
     }
     return code;
 }
+#ifdef _WIN64
+static DWORD raisestep_ev(DEBUG_EVENT *ev, void *p)
+{
+    int *seen = p;
+    if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT) return 0;
+    if (ev->u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) seen[0]++;
+    if (ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Eu) seen[1]++;
+    return ev->u.Exception.ExceptionRecord.ExceptionCode == 0x4000001Fu ? DBG_CONTINUE : 0;
+}
+/* 80000004 that a 32-bit program raises itself keeps its code for a 64-bit debugger; only the processor's becomes 4000001E (row DCR-2, not recorded) */
+static void test_cross_raised_step(void)
+{
+    PROCESS_INFORMATION pi;
+    int seen[2] = { 0 };
+    CHECK(start_other("child raisestep", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    CHECK(debug_loop(&pi, raisestep_ev, seen) == 6);
+    CHECK(seen[0] == 1 && seen[1] == 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+#endif
 static BOOL is_ods(DEBUG_EVENT *ev, const char *want)
 {
     char buf[64] = { 0 };
@@ -1836,6 +1865,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "basic")) return child_basic();
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
+        if (!strcmp(argv[2], "raisestep")) return child_raisestep();
         if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
@@ -1861,7 +1891,12 @@ int main(int argc, char **argv)
     test_dr_set_before_event();
     test_open_thread_access();
     test_dbgui();
-    if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
+    if (find_other()) {
+        test_cross();
+#ifdef _WIN64
+        test_cross_raised_step();
+#endif
+    } else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
     CHECK(!IsDebuggerPresent());
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("DEBUGAPI OK\n");

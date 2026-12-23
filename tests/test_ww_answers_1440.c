@@ -451,6 +451,7 @@ static void WINAPI jumped(void) { TerminateProcess(GetCurrentProcess(), 0x613); 
 static int child(const char *what)
 {
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    if (*what == 'w') { written = 1; return 7; }
     if (*what == 's') {   /* a thread created suspended; "sc": and its context set before it runs */
         HANDLE t = CreateThread(NULL, 0, writer, NULL, CREATE_SUSPENDED, NULL);
         CONTEXT c = { .ContextFlags = CONTEXT_FULL };
@@ -631,6 +632,31 @@ static void test_suspended_thread(const char *what)
     CHECKX(tid != 0, 1); CHECKX(steps, 1); CHECKX(next, EXCEPTION_SINGLE_STEP); CHECKX(code, 7);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
+/* The same for the first thread of a program that its debugger created suspended, the watch set at CREATE_PROCESS (row DCR-3; recorded for a thread
+ * with, and for the process without the SetThreadContext, not for this combination) */
+static void test_suspended_process(BOOL set)
+{
+    cur = set ? "process created suspended, context set" : "process created suspended";
+    PROCESS_INFORMATION pi;
+    DEBUG_EVENT ev;
+    DWORD code = 0;
+    int steps = 0;
+    if (!start("w", DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED, &pi)) return;
+    CONTEXT c = { .ContextFlags = CONTEXT_FULL };
+    if (set) CHECKX(GetThreadContext(pi.hThread, &c) && SetThreadContext(pi.hThread, &c), TRUE);
+    ResumeThread(pi.hThread);
+    for (int n = 0; n < 500 && WaitForDebugEvent(&ev, 10000); n++) {
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+            set_dr(pi.hThread, (ULONG_PTR)&written + ((ULONG_PTR)ev.u.CreateProcessInfo.lpBaseOfImage - (ULONG_PTR)GetModuleHandleA(NULL)), 0, 0, 0xD0001);
+            CloseHandle(ev.u.CreateProcessInfo.hFile);
+        } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) CloseHandle(ev.u.LoadDll.hFile);
+        else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_SINGLE_STEP) steps++;
+        CHECKX(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE), TRUE);
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) { code = ev.u.ExitProcess.dwExitCode; break; }
+    }
+    CHECKX(steps, 1); CHECKX(code, 7);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
 /* What a debugger changes at an event besides the debug registers: the trap flag and the instruction pointer count at events that are no
  * exception, but not at the end of a thread; everything is dropped at a RaiseException that is continued with
  * DBG_EXCEPTION_NOT_HANDLED (p29_sweep282 q1440.change.trap_flag.*, .instruction_pointer.*, p28_sweep277 q1440.event.at_first_chance_exception).
@@ -714,9 +740,27 @@ static void test_change(int i)
 static void test_changes(void)
 {
     test_suspended_thread("s"); test_suspended_thread("sc");
+    test_suspended_process(FALSE); test_suspended_process(TRUE);
     for (size_t i = 0; i < sizeof change / sizeof change[0]; i++)
         if (!X64 || change[i].what != JUMP || (change[i].at != AT_BREAK_1 && change[i].at != AT_STRING)) test_change((int)i);
     cur = "-";
+}
+
+/* The start of a program whose debugger changed the trap flag at CREATE_PROCESS is the usual one: it starts the Task Scheduler, too, when the prefix
+ * has tasks to watch (row DCR-1). dir: the tasksched folder of a prefix of this test's own */
+static const char *sched_dir;
+static void test_scheduler(void)
+{
+    char armed[MAX_PATH], lock[MAX_PATH];
+    snprintf(armed, sizeof armed, "Z:%s\\armed", sched_dir); snprintf(lock, sizeof lock, "Z:%s\\engine.lock", sched_dir);
+    CHECKX(GetFileAttributesA(lock), INVALID_FILE_ATTRIBUTES);   /* (not started by this program: nothing was armed) */
+    HANDLE f = CreateFileA(armed, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECKX(f != INVALID_HANDLE_VALUE, 1);
+    CloseHandle(f);
+    test_change(0);
+    cur = "Task Scheduler";
+    for (int i = 0; i < 200 && GetFileAttributesA(lock) == INVALID_FILE_ATTRIBUTES; i++) Sleep(10);
+    CHECKX(GetFileAttributesA(lock) != INVALID_FILE_ATTRIBUTES, 1);
 }
 
 /* each once, or twice where only the first call was logged; tests/run_tests.sh looks for the lines */
@@ -748,10 +792,11 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } groups[] = {
         { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "log", test_log },
-        { "break", test_break }, { "debugger", test_debugger }, { "changes", test_changes } };
+        { "break", test_break }, { "debugger", test_debugger }, { "changes", test_changes }, { "scheduler", test_scheduler } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argv[2]);
+    if (argc > 2) sched_dir = argv[2];
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++)
         if (argc > 1 && !strcmp(argv[1], groups[i].name)) { groups[i].fn(); ran = 1; }
     if (ran && !fails) printf("WW ANSWERS %s OK\n", argv[1]);

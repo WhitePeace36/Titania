@@ -10030,7 +10030,7 @@ src/seh32.cpp                                ^test_ww_answers_1440 (dr|break|cha
 src/spawn.cpp                                ^test_ww_answers_1440 dr\b
 src/process_thread.cpp                       ^test_ww_answers_1440 dr\b
 src/kernel32_ext.cpp                         ^test_ww_answers_1440 dr\b
-src/process.cpp                              ^test_ww_answers_1440 (dr|debugger|changes)\b
+src/process.cpp                              ^test_ww_answers_1440 (dr|debugger|changes|scheduler)\b
 src/kernel32.cpp                             ^test_ww_answers_1440 (break|debugger)\b
 src/loader.cpp                               ^test_ww_answers_1440 (break|debugger)\b
 src/ntdll_sysinfo.cpp                        ^test_ww_answers_1440 modules\b

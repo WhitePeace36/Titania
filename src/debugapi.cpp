@@ -74,6 +74,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #ifndef __x86_64__
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
 extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *c, const uint8_t *ymmh);
+extern uintptr_t tt_raise_return_pc32;   /* seh32.cpp */
 #endif
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx);   /* seh.cpp, seh32.cpp */
 extern "C" WINAPI void tt_capture_context_self(CONTEXT *c) __attribute__((returns_twice));   /* (event_step goes back to where it was called) */
@@ -146,7 +147,7 @@ namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
 struct dbg_msg {
-    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance; CONTINUE: code the status */
+    uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance, 2: by RaiseException (from a 32-bit program); CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
     uint32_t exc_code, exc_flags, exc_nparams, pad;
     uint64_t exc_rec, exc_addr, exc_info[15];
@@ -910,7 +911,10 @@ bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3
     if (!tt_dbg_on) return false;
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 1; m.flags = first ? 1 : 0;   /* EXCEPTION_DEBUG_EVENT */
-    m.pad = given;   /* (for send_event; the debugger does not look at it) */
+    m.pad = given;   /* (for send_event, and with bit 1 of flags for wait_dbg_obj: no trap of the processor) */
+#if !TT_64
+    if (rec->ExceptionAddress == (void *)__atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) m.flags |= 2;   /* RaiseException */
+#endif
     /* a program's own DBG_PRINTEXCEPTION_C/_WIDE_C is an OUTPUT_DEBUG_STRING_EVENT, as Windows makes of them */
     if (first && rec->ExceptionCode == 0x40010006u && rec->NumberParameters >= 2) {
         if (ods_skip_a && rec->ExceptionInformation[1] == (ULONG_PTR)ods_skip_a) { ods_skip_a = nullptr; return false; }
@@ -1847,8 +1851,8 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 if (m.code == 3 && !t->wow64_mods_queued) {
                     t->wow64_mods_queued = true;
                     append_wow64_host_dll_events(t->pid, m.tid, t->attach_q);
-                } else if (m.code == 1 && m.exc_code == 0x80000004u && !m.exc_nparams) {
-                    m.exc_code = 0x4000001Eu;   /* STATUS_WX86_SINGLE_STEP: trap flag and breakpoints (recorded q1440.wow.*) */
+                } else if (m.code == 1 && m.exc_code == 0x80000004u && !m.pad && !(m.flags & 2)) {
+                    m.exc_code = 0x4000001Eu;   /* STATUS_WX86_SINGLE_STEP: trap flag and breakpoints (recorded q1440.wow.*), not what the program raises */
                 } else if (m.code == 1 && m.exc_code == 0x80000003u && (m.flags & 1) &&
                            !t->is_attach && !t->wow64_init_bp_done) {
                     t->wow64_init_bp_done = true;
