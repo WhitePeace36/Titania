@@ -795,6 +795,26 @@ static bool free_ldap_msg_chain_tracked(LDAPMessage_ *m)
 /* the message that ends a search (everything else is a single message) */
 static bool is_search_result(const MsgData *md) { return md->msgtype != LDAP_RES_SEARCH_ENTRY_ && md->msgtype != LDAP_RES_REFERRAL_; }
 
+struct LdapSession;
+/* A simple bind that can be repeated, so a name and a password, with the connection it is for. No other place keeps these bytes,
+ * bytes_for is the only way to them, and every copy is wiped at its end. (Bug: each place that used them had to look by itself
+ * whether the server was still the same, and one or another did not.) */
+class StoredBind {
+    std::vector<uint8_t> wire;
+    std::string hosts;         /* conn_hosts and sock_gen of that connection */
+    uint64_t gen = 0;
+public:
+    StoredBind() = default;
+    StoredBind(const std::vector<uint8_t> &message, const LdapSession *s);
+    StoredBind(const StoredBind &) = default;
+    StoredBind &operator=(StoredBind o) { wire.swap(o.wire); hosts.swap(o.hosts); gen = o.gen; return *this; }
+    ~StoredBind() { explicit_bzero(wire.data(), wire.size()); }
+    void forget() { *this = StoredBind(); }
+    bool is_for(const std::string &host_list) const { return !wire.empty() && hosts == host_list; }
+    StoredBind again(const LdapSession *s) const;                       /* for the new connection of s; empty: that is to other hosts */
+    const std::vector<uint8_t> *bytes_for(const LdapSession *s) const;  /* null: the connection of s is not the one it is for */
+};
+
 /* a request on its way: the replies that arrived for it */
 struct LdapWaiter {
     pid_t tid = 0;             /* who waits; 0: an asynchronous request, its replies are for ldap_result */
@@ -802,7 +822,8 @@ struct LdapWaiter {
     bool done = false;         /* the result is in got */
     uint64_t gen = 0;          /* the connection it went out on */
     bool named = false;        /* a bind that is not anonymous */
-    std::vector<uint8_t> wire; /* CLDAP: sent again (tries times) when resend_at has come. A simple bind: see bind_wire */
+    StoredBind bind;           /* a simple bind, to be kept once the server has accepted it */
+    std::vector<uint8_t> wire; /* CLDAP: sent again (tries times) when resend_at has come */
     ULONG tries = 0;
     int resend_ms = 0;
     int64_t resend_at = 0;
@@ -834,7 +855,7 @@ struct LdapSession {
     bool handshake = false;    /* and while its handshake runs, none of that thread either (from the certificate callback) */
     std::string host;
     std::string connected_host;
-    std::string conn_hosts;    /* host as it was when the last connection was made: the password in bind_wire is for that one only */
+    std::string conn_hosts;    /* host as it was when the last connection was made */
     char *cached_host_a = nullptr;
     WCHAR *cached_host_w = nullptr;
     ULONG port = LDAP_PORT_DEFAULT;
@@ -853,7 +874,7 @@ struct LdapSession {
     bool dead = false;         /* lost while start_tls was Asked or On: there is no new connection, LDAP_SERVER_DOWN */
     bool bound = false;        /* a bind with a name succeeded */
     bool lost_bind = false;    /* a bound connection was lost: the next one begins with the same bind */
-    std::vector<uint8_t> bind_wire;   /* that bind, a simple one; empty: every request is refused until the program binds */
+    StoredBind stored_bind;    /* that bind, a simple one; none for this host: every request is refused until the program binds */
     bool had_connection = false;
     int sock = -1;
     uint64_t sock_gen = 0;
@@ -883,6 +904,16 @@ struct LdapSession {
     std::string dns_domain;
 };
 
+StoredBind::StoredBind(const std::vector<uint8_t> &message, const LdapSession *s) : wire(message), hosts(s->conn_hosts), gen(s->sock_gen) {}
+StoredBind StoredBind::again(const LdapSession *s) const
+{
+    if (!is_for(s->conn_hosts)) return {};
+    StoredBind b = *this;
+    b.gen = s->sock_gen;
+    return b;
+}
+const std::vector<uint8_t> *StoredBind::bytes_for(const LdapSession *s) const { return is_for(s->conn_hosts) && gen == s->sock_gen ? &wire : nullptr; }
+
 static pthread_mutex_t g_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<LdapSession *> g_sessions;
 
@@ -906,7 +937,7 @@ static void session_close_transport_locked(LdapSession *s)
         s->in.clear();
         s->in_pos = 0;
         s->out.clear();
-        if (s->start_tls >= LdapSession::StartTls::Asked) s->dead = true;
+        if (s->start_tls >= LdapSession::StartTls::Asked) { s->dead = true; s->stored_bind.forget(); }
         if (s->bound) s->lost_bind = true;
         s->bound = false;
         pthread_cond_broadcast(&s->cond);
@@ -1276,10 +1307,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     /* Another thread connects already: its result is for both. (Bug: each made a connection, and all but one were closed again.) */
     bool waited = false;
     while (s->connecting && s->connecting != self && !s->unbound && session_wait_others_locked(s, overall_deadline)) waited = true;
-    if (s->sock < 0 && s->host != s->conn_hosts) s->bind_wire.clear();   /* (accepted by the old host after LDAP_OPT_HOST_NAME) */
     /* (RECORDED: without LDAP_OPT_AUTO_RECONNECT every call gets 81, a bind too, q1440.ldap.lost.bound.*.AUTO_RECONNECT_off.
      * Inferred: ldap_connect still connects, and a SASL bind, which cannot be repeated, has to come from the program) */
-    if (s->unbound || s->dead || (s->lost_bind && s->bind_wire.empty() && (op == Op::Search || op == Op::Other)) ||
+    if (s->unbound || s->dead || (s->lost_bind && !s->stored_bind.is_for(s->host) && (op == Op::Search || op == Op::Other)) ||
         (!s->connected && s->had_connection && !s->auto_reconnect && op != Op::Connect)) {
         ULONG rc = session_down(s);
         set_ldap_err(&s->pub, rc);
@@ -1870,13 +1900,20 @@ static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
             break;
         }
         /* (a message without an id, such as a notice of disconnection, is no answer to StartTLS) */
-        const bool rebind = md->msgtype == LDAP_RES_BIND_ && s->waiting.count(0);   /* (session_rebind_locked) */
-        auto to = s->waiting.find(rebind ? 0 : md->msgid || s->start_tls == LdapSession::StartTls::Asked ? md->msgid : msgid);
+        const ULONG id = md->msgid || s->start_tls == LdapSession::StartTls::Asked ? md->msgid : msgid;
+        /* An answer is one only on the connection its request went out on. (Bug: a yes from another server, with the id of a bind
+         * that was lost with its connection, counted for that bind, and the password went to that server.) */
+        const auto find = [&](ULONG n) {
+            auto it = s->waiting.find(n);
+            return it != s->waiting.end() && it->second.gen != s->sock_gen ? s->waiting.end() : it;
+        };
+        auto to = md->msgtype == LDAP_RES_BIND_ ? find(0) : s->waiting.end();   /* (session_rebind_locked) */
+        if (to == s->waiting.end() && (to = find(id)) == s->waiting.end() && s->waiting.count(id)) { delete md; continue; }
         if (md->msgtype == LDAP_RES_BIND_) {   /* (also one whose call has given up: then it cannot be repeated) */
             const bool known = to != s->waiting.end();
             s->lost_bind = false;
             s->bound = md->result_code == LDAP_SUCCESS && (!known || to->second.named);
-            if (s->bound && known) s->bind_wire = std::move(to->second.wire);
+            if (s->bound && known) s->stored_bind = to->second.bind;
         }
         if (to != s->waiting.end() && !to->second.done) {
             LdapWaiter &w = to->second;
@@ -2077,18 +2114,18 @@ static void session_catch_up_locked(LdapSession *s)
 static ULONG session_rebind_locked(LdapSession *s, int64_t deadline)
 {
     const pid_t self = tt_current()->tid;
-    const std::vector<uint8_t> wire = s->bind_wire;
     s->exclusive = self;
     LdapWaiter &w = s->waiting[0];   /* (under the bind's own id its first answer may still wait for ldap_result) */
     w.tid = self;
     w.named = true;
-    w.wire = wire;
+    w.bind = s->stored_bind.again(s);
     w.gen = s->sock_gen;
-    /* (empty: LDAP_OPT_HOST_NAME was set while the new connection was made) */
-    ULONG rc = wire.empty() ? LDAP_SERVER_DOWN : session_send_all_locked(s, wire.data(), wire.size(), deadline);
+    const std::vector<uint8_t> *wire = w.bind.bytes_for(s);
+    /* (null: LDAP_OPT_HOST_NAME was set while the new connection was made) */
+    ULONG rc = !wire ? LDAP_SERVER_DOWN : session_send_all_locked(s, wire->data(), wire->size(), deadline);
     if (rc == LDAP_SUCCESS) rc = session_wait_reply_locked(s, 0, w.gen, deadline, [&] { return w.done; });
     s->waiting.erase(0);
-    if (rc == LDAP_SUCCESS && !s->bound) { rc = LDAP_SERVER_DOWN; s->bind_wire.clear(); }
+    if (rc == LDAP_SUCCESS && !s->bound) { rc = LDAP_SERVER_DOWN; s->stored_bind.forget(); }
     if (rc != LDAP_SUCCESS) { s->lost_bind = true; session_close_transport_locked(s); }
     session_release_locked(s);
     return rc;
@@ -2121,11 +2158,11 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
             if (!looked && !s->use_udp) session_catch_up_locked(s);
             looked = true;   /* (once: a server may end every connection at once) */
             if (s->sock < 0) {
-                if (!is_bind || !s->lost_bind || s->bind_wire.empty() || s->host != s->conn_hosts || !s->auto_reconnect || s->dead || s->unbound) continue;
+                if (!is_bind || !s->lost_bind || !s->stored_bind.is_for(s->host) || s->host != s->conn_hosts || !s->auto_reconnect || s->dead || s->unbound) continue;
                 /* RECORDED: a bind as the first call behind a lost connection with a simple bind fails, and the session goes on without
                  * a bind (q1440.ldap.lost.bound.bind.AUTO_RECONNECT_default, _on) */
                 s->lost_bind = false;
-                s->bind_wire.clear();
+                s->stored_bind.forget();
                 set_ldap_err(&s->pub, LDAP_UNAVAILABLE);
                 return LDAP_UNAVAILABLE;
             }
@@ -2142,9 +2179,9 @@ static ULONG session_send_request_locked(LdapSession *s, ULONG msgid, const std:
     LdapWaiter &w = s->waiting[msgid];
     w.tid = self;
     if (is_bind) {
-        s->bind_wire.clear();   /* (kept once the server has accepted it) */
+        s->stored_bind.forget();
         w.named = op != Op::Bind;
-        if (op == Op::BindSimple) w.wire = wire;
+        if (op == Op::BindSimple) w.bind = StoredBind(wire, s);
     }
     w.search = op == Op::Search;
     w.gen = s->sock_gen;
@@ -3648,6 +3685,7 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
     {
         tt::ScopedLock l(owned->lock);
         owned->unbound = true;
+        owned->stored_bind.forget();
         if (owned->connected && owned->sock >= 0 && !owned->exclusive && !owned->writer) {
             ULONG msgid = owned->next_msgid++;
             std::vector<uint8_t> empty, wire;
@@ -3891,7 +3929,7 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
         return LDAP_SUCCESS;
     case LDAP_OPT_HOST_NAME_:
         s->host = std::move(str);
-        s->bind_wire.clear();   /* (the password was not meant for that server) */
+        s->stored_bind.forget();   /* (the password was not meant for that server) */
         session_update_host_pub_locked(s.get());
         return LDAP_SUCCESS;
     case LDAP_OPT_ERROR_NUMBER_:        if (!read_u32(tmp)) return LDAP_PARAM_ERROR; set_ldap_err(&s->pub, tmp); return LDAP_SUCCESS;

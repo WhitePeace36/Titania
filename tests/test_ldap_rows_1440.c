@@ -16,10 +16,11 @@ static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
 
 /* ==== the server. What it does with a search or StartTLS depends on g_mode ==== */
-enum { NORMAL, NOTHING, REST_LATER, DRIP, STOPS, REFUSE, GARBAGE, CLOSE, EXTRA, NOREAD, HANG_UP, ENTRIES, RELAY, HALF, CLOSED_INSTEAD, NOTICE, YES_ONLY, BAD_BIND, BIND_LATER };
+enum { NORMAL, NOTHING, REST_LATER, DRIP, STOPS, REFUSE, GARBAGE, CLOSE, EXTRA, NOREAD, HANG_UP, ENTRIES, RELAY, HALF, CLOSED_INSTEAD, NOTICE, YES_ONLY, BAD_BIND, BIND_LATER, OLD_ANSWER };
 static volatile LONG g_mode, g_conns, g_live, g_cut;
 static SOCKET g_last, g_lost;   /* the newest connection; the one that lose() has closed */
 static int g_tls_port;
+static ULONG g_old;   /* the id of an earlier request */
 static USHORT g_port;
 static char g_log[1024];
 static CRITICAL_SECTION g_lk;
@@ -110,13 +111,16 @@ static DWORD WINAPI serve(void *p)
         if (!full(s, m, len)) { free(m); break; }
         int op = m[3], mode = g_mode;
         switch (op) {
-        case 0x60: saw(" c%ld:bind", c); while (g_mode == BIND_LATER) Sleep(5); answer(s, m, 0x61, mode == BAD_BIND ? 49 : 0, 0); break;
+        case 0x60: saw(" c%ld:bind", c); while (g_mode == BIND_LATER) Sleep(5); if (mode != HANG_UP) answer(s, m, 0x61, mode == BAD_BIND ? 49 : 0, 0); break;
         case 0x42: saw(" c%ld:unbind", c); break;
         case 0x63: saw(" c%ld:search", c);
             if (mode == ENTRIES) for (int i = 0; i < 2; i++) { unsigned char e[] = { 0x30, 11, 2, 1, m[2], 0x64, 6, 4, 2, 'o', '=', 0x30, 0 }; send(s, (char *)e, sizeof e, 0); }
             if (mode != NOTHING && mode != HANG_UP) answer(s, m, 0x65, 0, mode);
             break;
-        case 0x6E: saw(" c%ld:compare", c); answer(s, m, 0x6F, 6, 0); break;
+        case 0x6E: saw(" c%ld:compare", c);
+            if (mode == OLD_ANSWER) { const unsigned char id[3] = { 2, 1, (unsigned char)g_old }; answer(s, id, 0x61, 0, 0); }   /* a yes to the bind g_old */
+            else answer(s, m, 0x6F, 6, 0);
+            break;
         case 0x50: saw(" c%ld:abandon", c); break;
         case 0x77: saw(" c%ld:extended", c);
             if (mode == NOTHING || mode == CLOSED_INSTEAD) break;
@@ -137,7 +141,7 @@ static DWORD WINAPI serve(void *p)
         default: saw(" c%ld:op%02X", c, op);
         }
         free(m);
-        if (mode == CLOSE || (mode == HANG_UP && op == 0x63) || (mode == CLOSED_INSTEAD && op == 0x77)) { g_mode = NORMAL; break; }
+        if (mode == CLOSE || (mode == HANG_UP && (op == 0x63 || op == 0x60)) || mode == OLD_ANSWER || (mode == CLOSED_INSTEAD && op == 0x77)) { g_mode = NORMAL; break; }
     }
     if (s != g_lost) closesocket(s);
     InterlockedDecrement(&g_live);
@@ -402,7 +406,6 @@ static DWORD WINAPI waiter(void *p)
     if (g_wait.how == 3) { struct berval v = { BIG, g_big }; g_wait.rc = ldap_compare_ext_sA(g_ld, "cn=x", "cn", NULL, &v, NULL, NULL); }
     return 0;
 }
-static ULONG g_old;
 static DWORD WINAPI unbinder(void *abandon) { return abandon ? ldap_abandon(g_ld, g_old) : ldap_unbind(g_ld); }
 static void unbind_rows(void)
 {
@@ -668,6 +671,24 @@ static void password_rows(void)
     end_session();
     g_lost = 0;
 
+    /* the server closes without an answer to the bind, and the other host sends the answer. (Bug: it counted, and the password went there) */
+    new_session(0);
+    CHECK((c = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "ldap_connect: %lu", c);
+    g_mode = HANG_UP;
+    g_old = ldap_simple_bindA(g_ld, "cn=q", PASSWORD);
+    check_log("a yes from the other host", " c1:bind");
+    for (int i = 0; i < 300 && g_live; i++) Sleep(10);
+    rename_host(g_ld);
+    g_raw_n = 0;
+    g_mode = OLD_ANSWER;
+    c = compare();
+    ULONG then = compare();
+    b = fetch_bind(g_old);
+    CHECK(c == LDAP_SERVER_DOWN && then == LDAP_COMPARE_TRUE && b == 999, "a yes from the other host: compare %lu %lu, the bind %lu", c, then, b);
+    CHECK(!password_seen(), "a yes from the other host: it got the password");
+    check_log("a yes from the other host", " c1:bind c2:compare c3:compare");
+    end_session();
+
     /* the answer to the bind waits for ldap_result while the bind is repeated. (Bug: nothing was sent and every request failed) */
     new_session(0);
     ULONG id = ldap_simple_bindA(g_ld, "cn=q", PASSWORD), c1 = compare();
@@ -822,6 +843,19 @@ static BOOLEAN __cdecl renaming_cert(PLDAP ld, PCCERT_CONTEXT *cert)
     if (g_rename) rename_host(ld);
     return TRUE;
 }
+static ULONG g_inner[2];
+static BOOLEAN __cdecl binding_cert(PLDAP ld, PCCERT_CONTEXT *cert)
+{
+    static BOOL inside;
+    (void)cert;
+    if (inside || g_inner[0] != 0xDEAD) return TRUE;
+    inside = TRUE;
+    rename_host(ld);
+    g_inner[0] = bind_secret();
+    g_inner[1] = ldap_stop_tls_s(ld);
+    inside = FALSE;
+    return TRUE;
+}
 static void two_compares(const char *what, ULONG want)   /* (over TLS that server answers two by two) */
 {
     ULONG rc[2] = { 0, 0 };
@@ -889,6 +923,18 @@ static void tls_rows(void)
         check_log("a lost TLS connection with a bind", renamed ? " c1:tls c2:tls c3:tls" : " c1:tls c2:tls");
         end_session();
     }
+
+    /* the certificate callback of a connection to one host binds at another one and ends that connection: the first host never gets
+     * that bind, the next connection to the other one does. (Bug: it went to the first host) */
+    new_session(1);
+    g_mode = RELAY;
+    g_inner[0] = 0xDEAD;
+    CHECK(ldap_set_optionW(g_ld, LDAP_OPT_SERVER_CERTIFICATE, (void *)binding_cert) == LDAP_SUCCESS, "certificate callback");
+    CHECK((rc = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS && g_inner[0] == LDAP_SUCCESS && g_inner[1], "a bind in the certificate callback: %lu, bind %lu, ldap_stop_tls_s %lu", rc, g_inner[0], g_inner[1]);
+    ULONG c1 = compare(), c2 = compare();
+    CHECK(c1 == LDAP_SERVER_DOWN && c2 == LDAP_COMPARE_TRUE, "after a bind in the certificate callback: compare %lu %lu", c1, c2);
+    check_log("a bind in the certificate callback", " c1:tls c2:tls c3:tls");
+    end_session();
 
     /* a connection made safe by StartTLS is lost: a new one would begin in clear text, so there is none. A second StartTLS is refused
      * on it and also when it is lost (RECORDED: q1440.ldap.StartTLS_then_bind.StartTLS_twice.agreed_both, .lost.StartTLS.StartTLS) */
