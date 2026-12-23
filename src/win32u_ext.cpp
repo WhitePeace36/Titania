@@ -11,6 +11,7 @@
 #include "user.h"
 #include "util/endian.h"
 #include "util/k32_alloc.h"
+#include "util/sent_text.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -3367,28 +3368,16 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
                 memcpy((void *)lparam, &item, sizeof(item));
             return r;
         }
-        UINT len_msg = (msg == 0x0148u) ? 0x0149u /* CB_GETLBTEXTLEN */ : 0x018Au /* LB_GETTEXTLEN */;
-        LRESULT len = send_fn(hwnd, len_msg, wparam, 0);
-        if (len < 0) len = 0;
-        if (len > 65535) len = 65535;
-        size_t csz = ansi ? 1u : 2u;
-        size_t max_chars = (size_t)len + 1u;
-        size_t buf_bytes = max_chars * csz;
-        if (buf_bytes < 2048u) buf_bytes = 2048u;
-        uint8_t *buf = alloc_tmp(buf_bytes);
-        if (!buf) return 0;
-        LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
+        /* the item is asked for its text whatever it said about its length */
+        tt::ItemText t([&](UINT m, WPARAM w, LPARAM l) { LRESULT a = send_fn(hwnd, m, w, l); return m == msg ? a : std::max<LRESULT>(a, 0); },
+                       msg, wparam, !ansi);
+        if (!t.data) return 0;
+        LRESULT r = t.r;
         if (r < 0) return r;
-        size_t n = 0;
-        if (ansi) {
-            while (n < max_chars && buf[n] != 0) n++;
-        } else {
-            const WCHAR *wb = (const WCHAR *)buf;
-            while (n < max_chars && wb[n] != 0) n++;
-        }
-        size_t copy_chars = n < max_chars ? n + 1u : max_chars;
+        size_t csz = ansi ? 1u : 2u;
+        size_t copy_chars = (ansi ? strlen((const char *)t.data) : tt_wcslen((const WCHAR *)t.data)) + 1u;
         if (w32_probe_w((void *)lparam, copy_chars * csz))
-            memcpy((void *)lparam, buf, copy_chars * csz);
+            memcpy((void *)lparam, t.data, copy_chars * csz);
         if (r > (LRESULT)copy_chars) r = (LRESULT)copy_chars;
         return r;
     }

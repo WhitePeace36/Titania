@@ -626,15 +626,12 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
     HWND ctl = pGdi(hDlg, idCtl);
     if (!ctl) return FALSE;
     UINT msg_sel = combo ? 0x0147 /* CB_GETCURSEL */ : 0x0188 /* LB_GETCURSEL */;
-    UINT msg_len = combo ? 0x0149 /* CB_GETLBTEXTLEN */ : 0x018A /* LB_GETTEXTLEN */;
     UINT msg_txt = combo ? 0x0148 /* CB_GETLBTEXT */ : 0x0189 /* LB_GETTEXT */;
     LRESULT idx = pSm(ctl, msg_sel, 0, 0);
     if (idx < 0) return FALSE;
-    LRESULT len = pSm(ctl, msg_len, (WPARAM)idx, 0);
-    if (len < 0 || len > 4096) return FALSE;
-    std::vector<WCHAR> buf((size_t)len + 2, 0);
-    pSm(ctl, msg_txt, (WPARAM)idx, (LPARAM)buf.data());
-    std::u16string s((const char16_t *)buf.data());
+    tt::ItemText t([&](UINT m, WPARAM w, LPARAM l) { return pSm(ctl, m, w, l); }, msg_txt, (WPARAM)idx, true, 4096);
+    if (!t.data) return FALSE;
+    std::u16string s((const char16_t *)t.data);
     if (s.size() >= 2 && s.front() == u'[' && s.back() == u']') {
         std::u16string inner = s.substr(1, s.size() - 2);
         if (inner.size() == 3 && inner[0] == u'-' && inner[2] == u'-') {

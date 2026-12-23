@@ -12,6 +12,7 @@
 #include "ui.h"
 #include "com.h"
 #include "util/k32_alloc.h"
+#include "util/sent_text.h"
 
 void tt_comdlg_set_error(DWORD e);
 
@@ -321,11 +322,8 @@ tt_wstr selected_printer(HWND d, int id)
 {
     LRESULT k = dlg_send(d, id, 0x147, 0, 0);
     if (k < 0) return tt_wstr();
-    LRESULT n = dlg_send(d, id, 0x149 /* CB_GETLBTEXTLEN */, (WPARAM)k, 0);
-    if (n <= 0 || n > 1024) return tt_wstr();
-    std::vector<WCHAR> b((size_t)n + 1);
-    dlg_send(d, id, 0x148 /* CB_GETLBTEXT */, (WPARAM)k, (LPARAM)b.data());
-    return b.data();
+    tt::ItemText t([&](UINT m, WPARAM w, LPARAM l) { return dlg_send(d, id, m, w, l); }, 0x148 /* CB_GETLBTEXT */, (WPARAM)k, true, 1024);
+    return t.data ? tt_wstr((const WCHAR *)t.data) : tt_wstr();
 }
 
 /* ---- the printer properties dialog */

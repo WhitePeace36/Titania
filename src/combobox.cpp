@@ -25,6 +25,7 @@
 #include "user.h"
 #include "controls_ref.h"
 #include "nls.h"
+#include "util/sent_text.h"
 #include <wctype.h>
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -239,17 +240,18 @@ void paint_field_now(Combo *c, int i)
     }
     ReleaseDC_(c->hwnd, dc);
 }
+/* text of the list's item i, in the combo box's kind of characters */
+tt::ItemText item_text(Combo *c, int i)
+{
+    return { [c](UINT m, WPARAM w, LPARAM l) { return send(c->list, m, w, l); }, LB_GETTEXT, (WPARAM)i, c->unicode };
+}
 /* the field's text from the list's selection */
 void sync_text(Combo *c, bool immediate_paint = false)
 {
     int i = cur(c);
     if (!c->edit) {
         if (immediate_paint && i >= 0) {
-            int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
-            if (n >= 0) {
-                void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
-                if (buf) { send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf); free(buf); }
-            }
+            item_text(c, i);   /* only for its messages */
             if (!c->dead) paint_field_now(c, i);
         }
         if (!c->dead) invalidate(c->hwnd);
@@ -263,18 +265,16 @@ void sync_text(Combo *c, bool immediate_paint = false)
         if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
         return;
     }
-    int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
-    if (n < 0) return;
-    void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
-    if (!buf) return;
-    send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
-    if (!c->dead) {
-        bool prev_sync = c->in_sync;
-        c->in_sync = true;
-        send(c->edit, 0x000C, 0, (LPARAM)buf);
-        c->in_sync = prev_sync;
+    {
+        tt::ItemText t = item_text(c, i);
+        if (!t.data) return;
+        if (!c->dead) {
+            bool prev_sync = c->in_sync;
+            c->in_sync = true;
+            send(c->edit, 0x000C, 0, (LPARAM)t.data);
+            c->in_sync = prev_sync;
+        }
     }
-    free(buf);
     if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
 }
 
@@ -559,20 +559,16 @@ void paint(Combo *c)
         } else {
             FillRect_(dc, &f, GetSysColorBrush_(hot ? 13 /* COLOR_HIGHLIGHT */ : 5));
             if (i >= 0) {
-                int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
-                WCHAR *w = nullptr;
-                if (n >= 0) {
-                    if (c->unicode) { if ((w = (WCHAR *)calloc((size_t)n + 1, 2))) send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)w); }
-                    else if (char *a = (char *)calloc((size_t)n + 1, 1)) { send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)a); w = tt_acp2w(a, -1); free(a); }
-                }
-                if (w) {
+                tt::ItemText s = item_text(c, i);
+                WCHAR *a = s.data && !c->unicode ? tt_acp2w((const char *)s.data, -1) : nullptr;
+                if (const WCHAR *w = a ? a : c->unicode ? (const WCHAR *)s.data : nullptr) {
                     HANDLE old = c->font ? SelectObject_(dc, c->font) : nullptr;
                     SetBkMode_(dc, 1 /* TRANSPARENT */);
                     SetTextColor_(dc, GetSysColor_(!enabled ? 17 /* COLOR_GRAYTEXT */ : hot ? 14 /* COLOR_HIGHLIGHTTEXT */ : 8 /* COLOR_WINDOWTEXT */));
                     RECT t = f; t.left += 2;
                     DrawTextW_(dc, w, -1, &t, 0x24 /* DT_SINGLELINE | DT_VCENTER */ | 0x800 /* DT_NOPREFIX */);
                     if (old) SelectObject_(dc, old);
-                    free(w);
+                    free(a);
                 }
             }
             if (hot) DrawFocusRect_(dc, &f);
@@ -586,17 +582,17 @@ LRESULT get_text(Combo *c, WPARAM size, void *buf, bool len_only)
 {
     int i = cur(c);
     if (i < 0) { if (!len_only && buf && size) { if (c->unicode) *(WCHAR *)buf = 0; else *(char *)buf = 0; } return 0; }
-    int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
-    if (len_only || n < 0) return n < 0 ? 0 : n;
-    if (!buf || !size) return 0;
+    if (len_only || !buf || !size) {
+        int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
+        return len_only && n > 0 ? n : 0;
+    }
     size_t cs = c->unicode ? 2 : 1;
-    char *tmp = (char *)calloc((size_t)n + 1, cs);
-    if (!tmp) { memset(buf, 0, cs); return 0; }
-    send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)tmp);
-    size_t k = (size_t)n < size - 1 ? (size_t)n : size - 1;
-    memcpy(buf, tmp, k * cs);
+    tt::ItemText t = item_text(c, i);
+    if (t.len < 0) return 0;
+    if (!t.data) { memset(buf, 0, cs); return 0; }
+    size_t k = (size_t)t.len < size - 1 ? (size_t)t.len : size - 1;
+    memcpy(buf, t.data, k * cs);
     memset((char *)buf + k * cs, 0, cs);
-    free(tmp);
     return (LRESULT)k;
 }
 
@@ -933,8 +929,8 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (c->in_sync) return 0;
                 notify(c, CBN_EDITCHANGE);
                 if (c->dropped) {   /* the list follows what is typed */
-                    int n = (int)send(c->edit, 0x000E, 0, 0);
-                    void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
+                    int n = std::max(0, (int)send(c->edit, 0x000E, 0, 0));
+                    void *buf = calloc((size_t)n + 2, c->unicode ? 2 : 1);   /* one more: it ends even when a subclass fills it */
                     if (!buf) return 0;
                     send(c->edit, 0x000D, (WPARAM)n + 1, (LPARAM)buf);
                     LRESULT i = n ? send(c->list, LB_FINDSTRING, (WPARAM)-1, (LPARAM)buf) : CB_ERR;

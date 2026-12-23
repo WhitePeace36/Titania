@@ -639,17 +639,14 @@ static LRESULT lbtext_run(tt_sent *s)
         else free(v);
         return r;
     }
-    LRESULT len = call_wndproc_from(w, lb ? 0x018A : 0x0149, s->w, 0, true, MAP_SEND);
-    if (len < 0) return len;
-    if ((uint64_t)len > XM_MAX_CHARS) return -1;
-    WCHAR *t = (WCHAR *)calloc((size_t)len + 2, 2);
-    if (!t) return -1;
-    LRESULT r = call_wndproc_from(w, s->msg, s->w, (LPARAM)t, true, MAP_SEND);
-    if (r < 0) { free(t); return r; }
-    size_t k = 0; while (k < (size_t)len + 1 && t[k]) k++;   /* what is really there, within the buffer */
-    if ((uint64_t)r < k) k = (size_t)r;
-    s->xbuf = t; s->arg[0] = k;
-    return r;
+    tt::ItemText t([&](UINT m, WPARAM wp, LPARAM lp) { return call_wndproc_from(w, m, wp, lp, true, MAP_SEND); }, s->msg, s->w, true, XM_MAX_CHARS);
+    if (!t.data) return t.len < 0 ? t.len : -1;
+    if (t.r < 0) return t.r;
+    size_t k = std::min<size_t>(tt_wcslen((const WCHAR *)t.data), (size_t)t.r);   /* what is really there */
+    if (!(s->xbuf = malloc(k * 2 + 1))) return -1;
+    memcpy(s->xbuf, t.data, k * 2);
+    s->arg[0] = k;
+    return t.r;
 }
 /* the answer to another process's SEND / CALL, on the thread that ran it. It never waits for a sender that
  * does not read (M3: a full socket blocked the window's thread for good): the reply then goes to the

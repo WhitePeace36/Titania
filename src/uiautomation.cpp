@@ -28,6 +28,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/sent_text.h"
 extern HWND tt_user_focus_window(void);
 #include <math.h>
 #include <pthread.h>
@@ -972,17 +973,8 @@ BOOL is_window_visible(HWND h)
 }
 BSTR get_window_text_bstr(HWND h)
 {
-    typedef int (WINAPI *len_t)(HWND);
-    typedef int (WINAPI *txt_t)(HWND, WCHAR *, int);
-    static void *s1_, *s2_;
-    auto pLen = (len_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-    auto pTxt = (txt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-    int len = pLen ? pLen(h) : 0;
-    if (len <= 0) return bstr_lit(u"");
-    std::vector<WCHAR> buf((size_t)len + 1, 0);
-    int got = pTxt ? pTxt(h, buf.data(), len + 1) : 0;
-    if (got > len) got = len;
-    return tt_SysAllocStringLen(buf.data(), (UINT)(got > 0 ? got : 0));
+    std::u16string s = tt::window_text(h);
+    return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
 }
 BSTR get_class_name_bstr(HWND h)
 {

@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "user.h"
+#include "util/sent_text.h"
 #include <string>
 #include <vector>
 #include <wctype.h>
@@ -246,11 +247,7 @@ inline std::u16string label_edit_finish(HWND e)
 {
     UI("comctl32", RemoveWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR));
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    UI("user32", GetWindowTextLengthW, int (WINAPI *)(HWND));
-    UI("user32", GetWindowTextW, int (WINAPI *)(HWND, WCHAR *, int));
-    int n = GetWindowTextLengthW_(e);
-    std::u16string s((size_t)(n > 0 ? n : 0), u'\0');
-    if (n > 0) { std::vector<WCHAR> b((size_t)n + 1); GetWindowTextW_(e, b.data(), n + 1); s.assign((const char16_t *)b.data(), (size_t)n); }
+    std::u16string s = tt::window_text(e);
     RemoveWindowSubclass_(e, (void *)label_edit_subclass, 1);
     DestroyWindow_(e);
     return s;
