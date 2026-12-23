@@ -21,7 +21,7 @@
 
 static int fails;
 #define CHECK(c, ...) do { \
-    if (!(c)) { printf("FAIL(%d): " __VA_ARGS__, __LINE__); printf("\n"); fails++; } \
+    if (!(c)) { printf("FAIL(%d): ", __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } \
 } while (0)
 
 static LRESULT CALLBACK wproc(HWND h, UINT m, WPARAM w, LPARAM l)
