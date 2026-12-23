@@ -21,6 +21,7 @@
 #include <time.h>
 #include <limits.h>
 #include <strings.h>
+#include "util/measured_copy.h"
 
 const WORD *tt_crt_pctype(void);   /* msvcrt_str.cpp: the "C" ctype table */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* msvcrt_mbcs.cpp */
@@ -853,7 +854,7 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     size_t len = strlen(s);
     if (!l) {
-        if (n) memcpy(d, s, len < n ? len + 1 : n);
+        if (len < n) tt_copy_measured(d, s, len); else if (n) memcpy(d, s, n);
         return len;
     }
     widened w(s, len);
@@ -865,7 +866,7 @@ static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *loc)
     if (!s || (n && !d) || n > INT_MAX) { crt_einval(); return INT_MAX; }
     const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
     size_t len = tt_wcslen(s);
-    if (!l) { if (len < n) memcpy(d, s, (len + 1) * sizeof(WCHAR)); else if (n) errno = ERANGE; return len; }
+    if (!l) { if (len < n) tt_copy_measured(d, s, len); else if (n) errno = ERANGE; return len; }
     return xfrm(d, n, s, (int)len, l, true);
 }
 static CDECL size_t tt_wcsxfrm(WCHAR *d, const WCHAR *s, size_t n) { return tt__wcsxfrm_l(d, s, n, nullptr); }

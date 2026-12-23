@@ -9692,6 +9692,12 @@ src/util/page_scan.h           ^test_copy_speed_1440\b
 src/msvcrt.cpp                 ^test_copy_speed_1440\b
 src/msvcrt_str.cpp             ^test_copy_speed_1440\b
 tests/test_copy_speed_1440.c   ^test_copy_speed_1440\b
+src/util/measured_copy.h       ^test_copy_speed_1440\b
+src/msvcrt_mbcs.cpp            ^test_copy_speed_1440\b
+src/crt_legacy.cpp             ^test_copy_speed_1440\b
+src/crt_locale.cpp             ^test_copy_speed_1440\b
+src/msvcrt_extra.cpp           ^test_copy_speed_1440\b
+src/msvcrt_cxx.cpp             ^test_copy_speed_1440\b
 src/util/mem_block.h           ^(crt|crtext)\b
 src/ntdll_crt.cpp              ^test_crt_numbers_1440\b
 src/sync.cpp                  ^test_kernel_loader_1440\b

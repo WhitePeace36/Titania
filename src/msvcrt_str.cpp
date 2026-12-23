@@ -2,6 +2,7 @@
 #include "crt_locale.h"
 #include "util/endian.h"
 #include "util/leaf.h"
+#include "util/measured_copy.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
 #include "util/rwlock.h"
@@ -150,7 +151,7 @@ static CDECL char *tt__strdup(const char *s)
     if (!s) return NULL;
     size_t l = strlen(s);
     char *d = (char *)tt_heap_alloc(l + 1, false);
-    if (d) { memcpy(d, s, l); d[l] = 0; }   /* (as in str_copy) */
+    if (d) tt_copy_measured(d, s, l);
     return d;
 }
 /* _strlwr/_strupr: the letters of the locale (a multibyte character whose other case has as many bytes too: full-width
@@ -647,7 +648,7 @@ static int putenv_s_u8(const char *n, const char *v, bool wide, bool raw_narrow 
     size_t nl = strlen(n), vl = strlen(v);
     char *s = (char *)malloc(nl + vl + 2);
     if (!s) { errno = ENOMEM; return ENOMEM; }
-    memcpy(s, n, nl); s[nl] = '='; memcpy(s + nl + 1, v, vl + 1);
+    memcpy(s, n, nl); s[nl] = '='; tt_copy_measured(s + nl + 1, v, vl);
     int r = env_put_u8(s, wide, raw_narrow);
     int e = r ? errno : 0;
     free(s);
@@ -942,7 +943,7 @@ static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; rd16(s);
 static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
-static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) { memcpy(d, s, l * 2); wr16(d + l, 0); } return d; }
+static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) tt_copy_measured(d, s, l); return d; }
 static __thread WCHAR *wcstok_tls;
 static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {

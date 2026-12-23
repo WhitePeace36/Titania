@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include "util/measured_copy.h"
 
 namespace {
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42;
@@ -526,9 +527,9 @@ static CDECL unsigned char *tt__mbsdup(const unsigned char *s)
     if (!s) return nullptr;
     static void *(CDECL *crt_malloc)(size_t);
     if (!crt_malloc) crt_malloc = (void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc");
-    size_t l = strlen((const char *)s) + 1;
-    unsigned char *d = (unsigned char *)crt_malloc(l);   /* the program frees it */
-    if (d) memcpy(d, s, l);
+    size_t l = strlen((const char *)s);
+    unsigned char *d = (unsigned char *)crt_malloc(l + 1);   /* the program frees it */
+    if (d) tt_copy_measured(d, s, l);
     return d;
 }
 /* _mbsncpy: n characters, then NULs (as many as the characters left); _mbsnbcpy: n bytes, a lead byte
@@ -660,18 +661,22 @@ static CDECL unsigned char *tt__mbsncat(unsigned char *d, const unsigned char *s
     *p = 0;
     return d;
 }
-static CDECL unsigned char *tt__mbsnbcat(unsigned char *d, const unsigned char *s, size_t n)
+/* n bytes of s to the end p of d, but never more than most: what _mbsnbcat_s has measured, whatever another thread makes of s */
+static void mbsnbcat_at(unsigned char *d, unsigned char *p, const unsigned char *s, size_t n, size_t most)
 {
-    if (!n) return d;
-    if (!d || !s) return (unsigned char *)fail_null(EINVAL_);
-    unsigned char *p = d + strlen((char *)d);
     /* a lead byte left alone at the end of d is overwritten */
     if (mb_dbcs && p > d && tt__ismbslead(d, p - 1)) p--;
     size_t k = 0;
     bool was_lead = false;
-    while (k < n && s[k]) { was_lead = !was_lead && lead(s[k]); p[k] = s[k]; k++; }
+    while (k < most && s[k]) { was_lead = !was_lead && lead(s[k]); p[k] = s[k]; k++; }
     if (was_lead && k == n) k--;
     p[k] = 0;
+}
+static CDECL unsigned char *tt__mbsnbcat(unsigned char *d, const unsigned char *s, size_t n)
+{
+    if (!n) return d;
+    if (!d || !s) return (unsigned char *)fail_null(EINVAL_);
+    mbsnbcat_at(d, d + strlen((char *)d), s, n, n);
     return d;
 }
 static CDECL unsigned char *tt__mbsncat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsncat(d, s, n); }
@@ -691,7 +696,7 @@ static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned ch
         fail_null(ERANGE_);
         return ERANGE_;
     }
-    tt__mbsnbcat(d, s, n);
+    if (n) mbsnbcat_at(d, d + a, s, n, l);
     return 0;
 }
 static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat_s(d, sz, s, n); }

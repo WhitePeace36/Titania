@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <string>
+#include "util/measured_copy.h"
 
 namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_strerror;
@@ -233,7 +234,7 @@ template <class C> static void make_path_any(C *buf, const C *drive, const C *di
     if (drive && drive[0]) { C d = drive[0]; *p++ = d; *p++ = ':'; }
     if (dir && dir[0]) { size_t len = slen(dir); memmove(p, dir, len * sizeof(C)); p += len; if (p[-1] != '/' && p[-1] != '\\') *p++ = '\\'; }
     if (fname && fname[0]) { size_t len = slen(fname); memmove(p, fname, len * sizeof(C)); p += len; }
-    if (ext && ext[0]) { if (ext[0] != '.') *p++ = '.'; size_t len = slen(ext); memmove(p, ext, (len + 1) * sizeof(C)); }
+    if (ext && ext[0]) { if (ext[0] != '.') *p++ = '.'; tt_copy_measured(p, ext, slen(ext)); }
     else *p = 0;
 }
 static CDECL void tt__makepath(char *b, const char *d, const char *dir, const char *f, const char *e) { make_path_any(b, d, dir, f, e); }
@@ -272,7 +273,7 @@ static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n,
         if (!len || len >= 260) continue;
         if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
         if (len + flen >= 260) continue;
-        memcpy(path + len, file, (flen + 1) * sizeof(WCHAR));
+        tt_copy_measured(path + len, file, flen);
         if (attrs(path) == 0xFFFFFFFF) continue;
         if (len + flen + 1 > n) return fail(ERANGE_);
         memcpy(buf, path, (len + flen + 1) * sizeof(WCHAR));

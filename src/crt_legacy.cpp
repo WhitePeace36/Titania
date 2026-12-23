@@ -19,6 +19,7 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdlib.h>
 #include <string.h>
 #include <unordered_map>
+#include "util/measured_copy.h"
 
 extern "C" unsigned char tt_crt_mbctype[257];
 
@@ -815,18 +816,18 @@ static CDECL size_t tt__msize_dbg(void *user_data, ...)
 static CDECL char *tt__strdup_dbg(const char *str, int block_type, const char *filename, int linenumber)
 {
     if (!str) return nullptr;
-    size_t len = strlen(str) + 1;
-    char *copy = (char *)dbg_malloc_impl(len, block_type, filename, linenumber);
-    if (copy) memcpy(copy, str, len);
+    size_t len = strlen(str);
+    char *copy = (char *)dbg_malloc_impl(len + 1, block_type, filename, linenumber);
+    if (copy) tt_copy_measured(copy, str, len);
     return copy;
 }
 
 static CDECL WCHAR *tt__wcsdup_dbg(const WCHAR *str, int block_type, const char *filename, int linenumber)
 {
     if (!str) return nullptr;
-    size_t len = (tt_wcslen_impl(str) + 1) * sizeof(WCHAR);
-    WCHAR *copy = (WCHAR *)dbg_malloc_impl(len, block_type, filename, linenumber);
-    if (copy) memcpy(copy, str, len);
+    size_t len = tt_wcslen_impl(str);
+    WCHAR *copy = (WCHAR *)dbg_malloc_impl((len + 1) * sizeof(WCHAR), block_type, filename, linenumber);
+    if (copy) tt_copy_measured(copy, str, len);
     return copy;
 }
 

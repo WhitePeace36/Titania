@@ -13,6 +13,7 @@
  * copies an owned string and shares a borrowed one; operator= keeps the vftable.
  */
 #include "titania.h"
+#include "util/measured_copy.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #define MEMBER WINAPI                              /* x64: members are ordinary functions, this in rcx */
@@ -68,9 +69,9 @@ void init_obj(exc_obj *e, int k, const char *name, bool copy)
     e->vptr = vptr(k);
     e->name = name; e->do_free = 0;
     if (copy && name) {
-        size_t n = strlen(name) + 1;
-        char *s = (char *)crt_alloc(n);
-        if (s) { memcpy(s, name, n); e->name = s; e->do_free = 1; }
+        size_t n = strlen(name);
+        char *s = (char *)crt_alloc(n + 1);
+        if (s) { tt_copy_measured(s, name, n); e->name = s; e->do_free = 1; }
         else e->name = nullptr;
     }
 }

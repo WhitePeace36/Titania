@@ -271,10 +271,12 @@ static LONG CALLBACK on_write(EXCEPTION_POINTERS *e)
  * closes the first page, the next look at that one opens it too and moves the end. What a single read copies has an end at once,
  * what is measured first and then copied must bring its own */
 static volatile int looked;
+static BYTE *volatile arming;                  /* a page whose first look closes the source's second one: not before that */
 static LONG CALLBACK on_look(EXCEPTION_POINTERS *e)
 {
     DWORD old;
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !end_at || looked > 1) return EXCEPTION_CONTINUE_SEARCH;
+    if (arming) { VirtualProtect(arming, PAGE, PAGE_READWRITE, &old); arming = NULL; VirtualProtect(S + PAGE, PAGE, PAGE_NOACCESS, &old); return EXCEPTION_CONTINUE_EXECUTION; }
     VirtualProtect(S + PAGE, PAGE, PAGE_READWRITE, &old);
     if (!looked++) VirtualProtect(S, PAGE, PAGE_NOACCESS, &old);
     else { VirtualProtect(S, PAGE, PAGE_READWRITE, &old); set_end('x'); }
@@ -290,8 +292,77 @@ static BYTE *look_begin(int wide, int len)      /* len characters, and 40 more i
     return s;
 }
 static int look_end(void) { DWORD old; end_at = NULL; VirtualProtect(S, 2 * PAGE, PAGE_READWRITE, &old); return looked == 2; }
-static DWORD WINAPI changer(void *arg) { (void)arg; while (!stop) { set_end('x'); set_end(0); } return 0; }
 static int ends(const BYTE *d, int wide, int max) { for (int i = 0; i < max; i++) if (wide ? !((const WCHAR *)d)[i] : !d[i]) return 1; return 0; }
+/* the other functions that measure a text and copy it: 1 the copy has an end and stays in its room, 0 not, -1 no such function */
+static const char *const more_name[] = { "_mbsdup", "_strdup_dbg", "_wcsdup_dbg", "strxfrm", "wcsxfrm", "_putenv_s", "_makepath", "_wmakepath", "_mbsnbcat_s", "exception" };
+static int more_wide(int k) { return k == 2 || k == 4 || k == 7; }
+#ifdef _WIN64
+#define EXCEPTION_CTOR "??0exception@@QEAA@AEBQEBD@Z"
+typedef void *(__cdecl *ctor_t)(void *, const char *const *);
+#else
+#define EXCEPTION_CTOR "??0exception@@QAE@ABQBD@Z"
+typedef void *(__attribute__((thiscall)) *ctor_t)(void *, const char *const *);
+#endif
+static int one_more(int l, int k, char *s, int len)
+{
+    void *f = SYM(l, k == 9 ? EXCEPTION_CTOR : more_name[k]), *d = NULL; int r = -1;
+    size_t (__cdecl *msize)(void *, int) = SYM(l, k == 1 || k == 2 ? "_msize_dbg" : "_msize"); void (__cdecl *release)(void *, int) = SYM(l, k == 1 || k == 2 ? "_free_dbg" : "free");
+    if (!f) return -1;
+    if (k == 0) d = ((void *(__cdecl *)(void *))f)(s);
+    if (k == 1 || k == 2) d = ((void *(__cdecl *)(void *, int, const char *, int))f)(s, 1, NULL, 0);
+    if (k == 3 || k == 4) { ((size_t (__cdecl *)(void *, void *, size_t))f)(D, s, 1000); r = ends(D, k == 4, len + 41); }
+    if (k == 5) {
+        const char *v; size_t n;
+        ((int (__cdecl *)(const char *, const char *))f)("TT_LOOK", s);
+        v = ((const char *(__cdecl *)(const char *))SYM(l, "getenv"))("TT_LOOK"); n = v ? strlen(v) : 0;
+        r = n == (size_t)len || n == (size_t)len + 40;
+    }
+    if (k == 6 || k == 7) { ((void (__cdecl *)(void *, void *, void *, void *, void *))f)(D, NULL, NULL, NULL, s); r = ends(D, k == 7, len + 42); }
+    if (k == 8) { D[0] = 0; ((int (__cdecl *)(void *, size_t, void *, size_t))f)(D, (size_t)len + 1, s, 400); r = ends(D, 0, len + 1); for (int i = len + 1; i < 600; i++) r &= D[i] == 0x7A; }
+    if (k == 9) { void *object[8] = { 0 }; const char *name = s; ((ctor_t)f)(object, &name); d = object[1]; }
+    if (k <= 2 || k == 9) { r = d && ends(d, more_wide(k), (int)(msize(d, 1) >> more_wide(k))); release(d, 1); }
+    return r;
+}
+static void check_more(void)
+{
+    static const int size[] = { 5, 8, 17, 40, 100, 299 };
+    for (int l = 0; l < 2; l++) for (int k = 0; k < 10; k++) {
+        int moved = 0, bad = 0, r = 0;
+        if (k == 5) ((char *(__cdecl *)(int, const char *))SYM(l, "setlocale"))(0, ".utf8");      /* (elsewhere the text is converted first) */
+        for (int i = 0; i < 6 && r >= 0; i++) {
+            memset(D, 0x7A, PAGE);
+            BYTE *s = look_begin(more_wide(k), size[i]);
+            r = one_more(l, k, (char *)s, size[i]);
+            moved += look_end(); bad += !r;
+        }
+        if (k == 5) ((char *(__cdecl *)(int, const char *))SYM(l, "setlocale"))(0, "C");
+        if (r < 0) continue;
+        printf("%s!%s: read twice in %d of 6\n", dll_name[l], more_name[k], moved);
+        CHECK(!bad, "%s!%s: longer between two looks at it, %d of 6 copies have no end or too much", dll_name[l], more_name[k], bad);
+    }
+    /* _wsearchenv looks for the file in the current directory first: the name is watched from when the variable's is read */
+    WCHAR dir[MAX_PATH], file[2 * MAX_PATH], found[MAX_PATH + 300]; DWORD old;
+    GetTempPathW(MAX_PATH, dir); wcscat(dir, L"tt_look"); CreateDirectoryW(dir, NULL);
+    for (int l = 0; l < 2; l++) for (int i = 0; i < 5; i++) {
+        WCHAR *var = (WCHAR *)(D + PAGE);
+        BYTE *s = look_begin(1, size[i]);
+        VirtualProtect(S + PAGE, PAGE, PAGE_READWRITE, &old);
+        wcscpy(file, dir); wcscat(file, L"\\"); wcscat(file, (WCHAR *)s);
+        HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "no file"); CloseHandle(h);
+        ((int (__cdecl *)(const WCHAR *, const WCHAR *))SYM(l, "_wputenv_s"))(L"TT_LOOK", dir);
+        wcscpy(var, L"TT_LOOK"); memset(found, 0, sizeof found);
+        VirtualProtect(var, PAGE, PAGE_NOACCESS, &old); arming = (BYTE *)var;
+        ((void (__cdecl *)(const WCHAR *, const WCHAR *, WCHAR *))SYM(l, "_wsearchenv"))((WCHAR *)s, var, found);
+        CHECK(!arming, "%s!_wsearchenv did not read the variable's name", dll_name[l]);
+        if (arming) { arming = NULL; VirtualProtect(var, PAGE, PAGE_READWRITE, &old); }
+        int moved = look_end();
+        CHECK(!wcscmp(found, file), "%s!_wsearchenv: longer between two looks at it (%d), a file name of %d characters is not found", dll_name[l], moved, size[i]);
+        DeleteFileW(file);
+    }
+    RemoveDirectoryW(dir);
+}
+static DWORD WINAPI changer(void *arg) { (void)arg; while (!stop) { set_end('x'); set_end(0); } return 0; }
 static void test_changing(void)
 {
     static const char *const name[] = { "strcpy", "strcat", "_strdup", "wcscpy", "wcscat", "_wcsdup" };
@@ -329,6 +400,7 @@ static void test_changing(void)
         printf("%s!%s: read twice in %d of 296\n", dll_name[l], name[k], moved);
         CHECK(!none, "%s!%s: longer between two looks at it, %d of 296 copies have no end (first: %d characters)", dll_name[l], name[k], none, first);
     }
+    check_more();
     RemoveVectoredExceptionHandler(h);
     /* a second thread, for 0.2 s in all */
     for (int wide = 0; wide < 2; wide++) {
