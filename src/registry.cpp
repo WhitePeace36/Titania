@@ -27,6 +27,7 @@
 #include "util/reg_name.h"
 #include "util/crc32.h"
 #include "util/display_guid.h"
+#include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "util/host_move.h"
 #include "util/regf.h"
@@ -169,6 +170,8 @@ struct TrackedMap {
     Map m;
     const uint64_t id = next_tracked_map_id();
     uint64_t gen = 0;
+    const T *gone_item = nullptr;        /* the entry whose erase made gen gone_gen (EnumCache) */
+    uint64_t gone_gen = 0;
     uint32_t seq = 0;                    /* the newest Value's */
 
     bool empty() const { return m.empty(); }
@@ -197,14 +200,15 @@ struct TrackedMap {
             if (!made) { v.name = it->second.name; keep(it->second); }
         }
         if (!made) old = std::move(it->second);
-        it->second = std::move(v); gen++;
+        it->second = std::move(v);
+        if (made) gen++;                 /* (else the same entry at the same place) */
         return old;
     }
     std::optional<T> take(const u16 &k)
     {
         auto it = m.find(k);
         if (it == m.end()) return {};
-        gen++; keep(it->second);
+        gone_gen = ++gen; gone_item = &it->second; keep(it->second);
         std::optional<T> old = std::move(it->second);
         m.erase(it); gone();
         return old;
@@ -223,7 +227,7 @@ struct TrackedMap {
         erase(it);
         return 1;
     }
-    auto erase(typename Map::const_iterator it) { gen++; keep(it->second); auto r = m.erase(it); gone(); return r; }
+    auto erase(typename Map::const_iterator it) { gone_gen = ++gen; gone_item = &it->second; keep(it->second); auto r = m.erase(it); gone(); return r; }
     void clear() { if (!m.empty()) { m.clear(); gen++; } gone(); }
     void assign(const TrackedMap &o) { m = o.m; seq = o.seq; hw_name = o.hw_name; hw_more = o.hw_more; gen++; }
 };
@@ -421,6 +425,7 @@ struct Registry {
         off_t log_off = 0;               /* how much of it is in the live tree */
         int log_ro = 0;                  /* errno: why it could be opened for reading only */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
+        ino_t named_ino = 0;             /* the log whose name RegFlushKey has made durable */
         FileId snap;                     /* the snapshot the live tree was built from (settle) */
         uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
@@ -4751,10 +4756,16 @@ struct EnumCache {
         if (b == &a) b = nullptr;
         tt::ScopedLock ecl(mu);
         uint64_t ida = a.id, idb = b ? b->id : 0, ga = a.gen, gb = b ? b->gen : 0;
-        Slot *hit = nullptr, *victim = &slots[0];
+        Slot *hit = nullptr, *victim = &slots[0], *before = nullptr;
         for (auto &s : slots) {
             if (s.ida == ida && s.idb == idb && s.ga == ga && s.gb == gb) { hit = &s; break; }
+            if (!b && s.ida == ida && !s.idb && s.ga + 1 == ga && a.gone_gen == ga) before = &s;
             if (s.stamp < victim->stamp) victim = &s;
+        }
+        /* one entry went: the list without it (bug: a program that deletes value after value had the rest sorted each time) */
+        if (!hit && before) {
+            auto it = std::find(before->items.begin(), before->items.end(), a.gone_item);
+            if (it != before->items.end()) { before->items.erase(it); before->ga = ga; hit = before; }
         }
         if (!hit) {
             /* fast path: probing index 0 without count (e.g. checking if a key is empty) avoids building a vector */
@@ -6954,26 +6965,29 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
     return ok ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 /* the changes are in the log (a loaded hive's in its file) already: make them durable. Nothing is left to write, so a full
- * disk is no failure (recorded: 0 on Windows 11 26100) */
+ * disk is no failure (recorded: 0 on Windows 11 26100). A compaction put new files in the place of the old ones, and the change
+ * may be in them: their names too (bug: after a power failure the old files could be back, without it) */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
     TT_REG_CALL;
-    auto sync_fd = [](int fd) {
-        int r;
-        while ((r = fdatasync(fd)) && errno == EINTR) {}
-        return !r || errno == EINVAL || errno == ENOTSUP ? 0 : errno;   /* (a file system without fsync) */
-    };
     int fd = -1, err = 0;
+    Registry::Hive *h;
+    ino_t unnamed;   /* the log, when its name is not known to be on the disk */
     {
         RegLock l;
         Key *key = key_of(k);
         if (!key) return no_key();
-        int log = reg.hv[key->hive].log_fd;
-        if (log >= 0 && (fd = fcntl(log, F_DUPFD_CLOEXEC, 0)) < 0) err = sync_fd(log);   /* no free descriptor */
+        h = &reg.hv[key->hive]; unnamed = h->log_ino == h->named_ino ? 0 : h->log_ino;
+        if (h->log_fd >= 0 && (fd = fcntl(h->log_fd, F_DUPFD_CLOEXEC, 0)) < 0) err = tt_fd_sync(h->log_fd, true);   /* no free descriptor */
     }
     /* the sync without the registry lock (it can take 10-500 ms): other threads' registry calls go on. A dup, so a
      * compaction meanwhile closing the log cannot make it sync another file */
-    if (fd >= 0) { err = sync_fd(fd); close(fd); }
+    if (fd >= 0) { err = tt_fd_sync(fd, true); close(fd); }
+    if (!err && unnamed) {
+        if ((fd = (int)TEMP_FAILURE_RETRY(open(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC))) < 0) err = errno;
+        else { err = tt_fd_sync(fd, false); close(fd); }
+        if (!err) { RegLock l; h->named_ino = unnamed; }
+    }
     return err ? save_error(err) : ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); return open_key(HKEY_CURRENT_USER, u"", true, out, nullptr, false, sam); }   /* a handle of its own */
