@@ -18,11 +18,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "parts.h"
 
 #define EX_NOREDIR 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */
 #define NO_FRAME   0xDEADBEEFu /* TitaniaWlTestCompose: no GDI frame was ever presented */
 
 static int g_fails;
+static BOOL wl;   /* there is a compositor, and what it shows can be asked */
 #define CHECK(cond, fmt, ...) do { \
     if (!(cond)) { \
         printf("FAIL %s:%d: " fmt " (gle=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)GetLastError()); \
@@ -107,7 +109,7 @@ static LRESULT CALLBACK blank_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static void test_layered(BOOL wl)
+static void test_layered(void)
 {
     HWND h = CreateWindowExW(WS_EX_LAYERED, L"ww1440blank", L"splash", WS_POPUP, 60, 60, 200, 120, NULL, NULL, NULL, NULL);
     CHECK(h != NULL, "layered window");
@@ -272,7 +274,7 @@ static void change_noredir(HWND h, const char *row)
     CHECK(GetWindowLongPtrW(h, GWL_EXSTYLE) == ex, "%s: ex style %#llx, was %#llx", row, (long long)GetWindowLongPtrW(h, GWL_EXSTYLE), (long long)ex);
 }
 #define SHOWS(want, what) do { pump_for(50); if (wl) CHECK(wait_configured(h) && shown_at(h, 20, 20) == (want), "%s, %s: %08lx, want %08lx", row, what, shown_at(h, 20, 20), (DWORD)(want)); } while (0)
-static void test_top_rows(BOOL wl)
+static void test_top_rows(void)
 {
     static const char *const names[] = { "style_set_later", "style_cleared_later", "style_set_while_hidden", "style_cleared_while_hidden" };
     for (int i = 0; i < 4; i++) {
@@ -387,7 +389,7 @@ static HWND make_kid(HWND parent, int i, int x, int y)
     draw_kid(k, i, FIRST);
     return k;
 }
-static void test_child_rows(BOOL wl)
+static void test_child_rows(void)
 {
     for (int i = 0; i < 2 * N_KIDS; i++) {
         int k = i / 2, noredir = i & 1;
@@ -434,7 +436,7 @@ static void test_child_rows(BOOL wl)
     DestroyWindow(h);
 }
 
-static void test_noredir(BOOL wl)
+static void test_noredir(void)
 {
     for (int noredir = 0; noredir < 2; noredir++) {
         DWORD ex = noredir ? EX_NOREDIR : 0;
@@ -459,7 +461,7 @@ static void test_noredir(BOOL wl)
 }
 
 /* a fullscreen window in a display mode of another shape: the bars beside its swapchain are the background, black */
-static void test_fullscreen_bars(BOOL wl)
+static void test_fullscreen_bars(void)
 {
     if (!wl) return;
     DEVMODEW cur = { 0 }, d = { 0 };
@@ -514,7 +516,7 @@ static int kid(HWND plain, HWND noredir)
     }
     return g_fails ? 5 : 0;
 }
-static void test_embedded(BOOL wl)
+static void test_embedded(void)
 {
     HWND host[2];
     HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
@@ -621,16 +623,13 @@ int main(int argc, char **argv)
     p_pace = (pace_t)(void *)GetProcAddress(u32, "TitaniaWlTestPace");
     p_xembed = (xembed_t)(void *)GetProcAddress(u32, "TitaniaXembedTest");
     HWND probe = CreateWindowExW(0, L"ww1440white", L"probe", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
-    BOOL wl = p_compose && decls(probe) >= 0;
+    wl = p_compose && decls(probe) >= 0;
     DestroyWindow(probe);
     if (getenv("WW1440_NEED_WAYLAND")) CHECK(wl, "no compositor or no TITANIA_TEST_HOOKS=1");
 
-    test_layered(wl);
-    test_noredir(wl);
-    test_top_rows(wl);
-    test_child_rows(wl);
-    test_fullscreen_bars(wl);
-    test_embedded(wl);
+    static void (*const cases[])(void) = { test_layered, test_noredir, test_top_rows, test_child_rows, test_fullscreen_bars, test_embedded };
+    if (wl) for (int i = 0; i < 6; i++) cases[i]();   /* one screen: one after the other */
+    else if (!parts(cases, 6, &g_fails)) return g_fails;
     test_create_process_errors();
     if (g_fails) { printf("TEST_WW_LAYERED_NOREDIR_1440 FAILED (%d failures, wayland=%d)\n", g_fails, (int)wl); return 1; }
     printf("TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=%d)\n", (int)wl);
