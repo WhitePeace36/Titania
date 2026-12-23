@@ -2171,7 +2171,7 @@ static DWORD rview_grow_file(int fd, uint64_t want)
     if (fstat(fd, &st)) return tt_errno_to_win(errno);
     if (st.st_size < 0 || (uint64_t)st.st_size >= want) return 0;
     int e = tt_file_grow(fd, (uint64_t)st.st_size, want);
-    return !e ? 0 : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e);
+    return tt_errno_to_win(e);
 }
 /* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the
  * view's protection prot */
@@ -2553,12 +2553,9 @@ static bool beyond_limit(const void *addr, size_t size)
     uintptr_t max = tt_max_app_address();
     return (uintptr_t)addr > max || size > max - (uintptr_t)addr + 1;
 }
-/* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64
- * (ntdll:virtual 319, 330, 1897). Not known for a large-address-aware 32-bit program: as x64, as before. */
-DWORD tt_beyond_limit_error(void)
-{
-    return !TT_64 && tt_max_app_address() < 0x80000000u ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_INVALID_PARAMETER;
-}
+/* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64,
+ * large-address-aware or not */
+DWORD tt_beyond_limit_error(void) { return TT_64 ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */; }
 static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
 {
     if (hint) {
@@ -3369,6 +3366,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). */
     if (addr && beyond_limit(addr, size)) { *err = tt_beyond_limit_error(); return NULL; }
+    /* all of user space from address 0 on, the first 64 KiB included: a conflict (Win11 26100; bug: ERROR_NOT_ENOUGH_MEMORY) */
+    if (!addr && size == tt_max_app_address() + 1) { *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
     /* the first 64 KiB are never user memory (bug: a reserve there rounded to a NULL hint, placed anywhere) */
     if (addr && (uintptr_t)addr < 0x10000) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
@@ -5678,9 +5677,11 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
      * 32-bit program below 2 GiB showed as committed memory); Windows fails with ERROR_INVALID_PARAMETER, which
      * is how programs that walk their address space with VirtualQuery find its end. */
     uintptr_t max = tt_max_app_address();
-    if ((uintptr_t)addr > max && (uintptr_t)addr - max <= 0x10000) {   /* the 64 KiB no-access zone that ends user space: reserved */
-        mbi->BaseAddress = (void *)page; mbi->AllocationBase = (void *)(max + 1); mbi->AllocationProtect = 0x01;
-        mbi->RegionSize = max + 1 + 0x10000 - (uintptr_t)mbi->BaseAddress; mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->Type = MEM_PRIVATE;
+    /* Win11 26100, a 32-bit program below 2 GiB: the rest of the 4 GiB is one reserved region, but the query of its first
+     * page fails (bug: the 64 KiB after the limit were reported as reserved, for every kind of program) */
+    if (!TT_64 && max < 0x80000000u && page > max + 1 && page < 0xFFFF0000u) {
+        mbi->BaseAddress = (void *)page; mbi->AllocationBase = (void *)(max + 1); mbi->AllocationProtect = 0x02;
+        mbi->RegionSize = 0xFFFF0000u - page; mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->Type = MEM_PRIVATE;
         return sizeof *mbi;
     }
     if (beyond_user_space(addr) || !query_maps(addr, mbi, next_reg)) { *err = (ERROR_INVALID_PARAMETER); return 0; }

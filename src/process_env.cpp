@@ -25,7 +25,9 @@ DWORD tt_errno_to_win(int e)
     case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
     case ENOTEMPTY: return ERROR_DIR_NOT_EMPTY;
     case ENAMETOOLONG: return 206;   /* ERROR_FILENAME_EXCED_RANGE (bug: ERROR_GEN_FAILURE, which the CRT reports as EACCES) */
-    case ENOSPC: return 112;  /* ERROR_DISK_FULL */
+    /* EDQUOT: the user's quota; EFBIG: the file system's or the process' file size limit, a full disk to Microsoft's FAT
+     * driver too (fastfat: STATUS_DISK_FULL past 4 GiB). Bug: both were ERROR_GEN_FAILURE */
+    case ENOSPC: case EDQUOT: case EFBIG: return 112;  /* ERROR_DISK_FULL */
     case EISDIR: return ERROR_ACCESS_DENIED;
     case EINVAL: return ERROR_INVALID_PARAMETER;
     case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */

@@ -2260,6 +2260,17 @@ src/kernel32_p3_ext.cpp   ^(stubburn_game_core|wave_875|wave_957)\b
 src/ole32_ext.cpp         ^(stubburn_game_core|p3_com_450|wave_889)\b
 src/shell32_ui.cpp        ^(stubburn_game_core|p3_shell32_444)\b
 tests/audit_vm_seh.c      ^audit_vm_seh\b
+tests/nohuge.sh           ^audit_vm_seh\b
+tests/no_fallocate.py     ^audit_vm_seh\b
+tests/hostsignals.sh      ^hostsignals\b
+src/process.cpp           ^(audit_vm_seh|hostsignals)\b
+src/process_env.cpp       ^audit_vm_seh\b
+src/misc.cpp              ^audit_vm_seh\b
+src/shell_ext.cpp         ^hostsignals\b
+src/shortcuts.cpp         ^hostsignals\b
+src/redist.cpp            ^hostsignals\b
+src/kernel32_vm.cpp       ^(addrspace|vm)\b
+src/ntdll_vm.cpp          ^addrspace\b
 src/kernel32_vm.cpp       ^(audit_vm_seh|seh)\b
 src/ntdll_vm.cpp          ^audit_vm_seh\b
 src/file_map.cpp          ^(addrspace|audit_vm_seh)\b

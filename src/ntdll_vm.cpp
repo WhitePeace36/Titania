@@ -65,6 +65,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
+DWORD tt_file_section_size_error(uint64_t size);   /* file_map.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
@@ -299,6 +300,13 @@ NTSTATUS from_error(DWORD e)
     }
 }
 
+/* a file grown to size through a section: 0, or the status whatever the disk's free space (file_map.cpp) */
+NTSTATUS growth_status(uint64_t size)
+{
+    DWORD e = ::tt_file_section_size_error(size);
+    return e == ERROR_NOT_ENOUGH_MEMORY ? ST_SECTION_TOO_BIG : e ? ST_INVALID_PARAMETER : ST_SUCCESS;
+}
+
 /* A free range of size bytes, aligned, inside [lo, hi]; 0 if none. From the kernel's list of mappings, the
  * one place that knows about every mapping (host libraries, stacks, malloc); read with plain read() and parsed
  * by hand, lowest gap first. That costs a few dozen microseconds per call (it grows with the number of
@@ -452,6 +460,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
+    if (!want && n == tt_max_app_address() + 1) return ST_CONFLICTING_ADDRESSES;   /* (tt_virtual_alloc) */
     if (type == 0x80000 /* MEM_RESET: only the whole pages inside the range (Windows rounds it inward) */) {
         start = (want + 0xFFF) & ~(uintptr_t)0xFFF;
         uintptr_t end = (want + *size) & ~(uintptr_t)0xFFF;
@@ -697,7 +706,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address()) return ST_INVALID_PARAMETER;   /* beyond user space */
     if (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)
-        return TT_64 ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
+        return TT_64 && *size ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;   /* (tt_map_view_raw_from) */
     if (pid) {
         uint64_t rbase = (uint64_t)(uintptr_t)*base;
         uint64_t rsize = (uint64_t)*size;
@@ -957,7 +966,8 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         if (fstat(f->u.file.fd, &st)) return finish(ST_INVALID_HANDLE);
         if (!size && !st.st_size) return finish(ST_MAPPED_FILE_SIZE_ZERO);
         bool writable = prot == 4 || prot == 0x40;
-        if (size > (uint64_t)st.st_size && !writable) return finish(ST_SECTION_TOO_BIG);   /* only a writable section grows its file */
+        if (size > (uint64_t)st.st_size)   /* only a writable section grows its file */
+            if (NTSTATUS big = writable ? growth_status(size) : ST_SECTION_TOO_BIG) return finish(big);
     } else if (!size) return finish(ST_INVALID_PARAMETER_4);
     std::u16string n;
     if (NTSTATUS st = section_object_name(safe_oa, n, false)) return finish(st);
@@ -1028,10 +1038,11 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
         return ST_SECTION_NOT_EXTENDED;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)req_sz) {
+        if (NTSTATUS big = growth_status((uint64_t)req_sz)) { tt_obj_unlock(o.get()); return big; }
         /* the new tail's space allocated at extend time, as Windows does (tt_file_grow) */
         if (int e = tt_file_grow(o->u.mapping.fd, st.st_size < 0 ? 0 : (uint64_t)st.st_size, (uint64_t)req_sz)) {
             tt_obj_unlock(o.get());
-            return e == ENOSPC || e == EFBIG ? (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */ : e == ENOMEM ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
+            return tt_errno_to_win(e) == 112 /* ERROR_DISK_FULL */ ? (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */ : e == ENOMEM ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
         }
     }
     if (o->u.mapping.rsec && !tt_memory_section_extend(o->u.mapping.rsec, (uint64_t)req_sz)) {

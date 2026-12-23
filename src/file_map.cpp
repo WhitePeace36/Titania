@@ -566,6 +566,13 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     else { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
+/* growing a file to size through a section: 0, or the error whatever the disk's free space. Win11 26100, NTFS with 4 KiB
+ * clusters (CreateFileMapping, NtCreateSection): from 16 TiB on more than a file holds, above 16 PiB more than a section
+ * holds (STATUS_SECTION_TOO_BIG in the native calls). Below, a file that does not fit is ERROR_DISK_FULL (tt_file_grow). */
+DWORD tt_file_section_size_error(uint64_t size)
+{
+    return size > 1ull << 54 ? ERROR_NOT_ENOUGH_MEMORY : size >= 1ull << 44 ? ERROR_INVALID_PARAMETER : 0;
+}
 static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access, bool from_cfm = false, DWORD raw_access = 0)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
@@ -684,10 +691,8 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
          * when touched. */
         bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
         if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); free(pn); return NULL; }
-        /* a huge size is too big for a section whatever the disk (Win11 26100 refuses 512 PiB so, kernel32:file 3277);
-         * the 16 PiB here are our choice, Windows' limit is not known. Below it the disk decides, ERROR_DISK_FULL
-         * (tt_file_grow; bug: ERROR_NOT_ENOUGH_MEMORY from 256 TiB on) */
-        if (size > (uint64_t)st.st_size && (!grows || size > (1ULL << 54))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
+        if (size > (uint64_t)st.st_size)
+            if (DWORD e = grows ? tt_file_section_size_error(size) : ERROR_NOT_ENOUGH_MEMORY) { tt_set_last_error(e); free(pn); return NULL; }
         fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
@@ -697,7 +702,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
                 /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
                  * section kept the size, its views past the end of the file took the program down when touched) */
                 close(fd);
-                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
+                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : tt_errno_to_win(e));
                 free(pn);
                 return NULL;
             }
@@ -819,6 +824,7 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
         if (off & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
         if (off >= sec_size || (n && ((uint64_t)n > limit - off))) return fail(ERROR_ACCESS_DENIED);
     }
+    const bool whole = !n;
     if (!n) {
         if (off >= sec_size) return fail(ERROR_ACCESS_DENIED);
         uint64_t rest = sec_size - off;
@@ -826,12 +832,12 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
         n = (SIZE_T)rest;
     }
     if (n > SIZE_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    {
+    {   /* Win11 26100: a view that starts inside and ends beyond: of the whole section (no size given) a conflict on x64 too */
         extern uintptr_t tt_max_app_address(void);
         extern DWORD tt_beyond_limit_error(void);
         uintptr_t max = tt_max_app_address();
         if (addr && (uintptr_t)addr > max) return fail(ERROR_INVALID_PARAMETER);
-        if (addr && n > max - (uintptr_t)addr + 1) return fail(tt_beyond_limit_error());
+        if (addr && n > max - (uintptr_t)addr + 1) return fail(whole ? 487 /* ERROR_INVALID_ADDRESS */ : tt_beyond_limit_error());
     }
     auto file_access_to_wp = [](DWORD a) -> DWORD {
         bool ex = (a & 0x20u /* FILE_MAP_EXECUTE */) != 0;

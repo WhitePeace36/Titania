@@ -118,7 +118,8 @@ static void test_pointers(void)
     FreeLibrary(dll);
 }
 
-/* the limit itself: explicit addresses beyond it, queries beyond it */
+/* the limit itself: explicit addresses beyond it, queries beyond it. The values are Win11 26100.34034's
+ * (sweep111_win26100_{x64,x86}.tsv, q1440.vm.{laa,nolaa}.*; lim is lpMaximumApplicationAddress + 1) */
 static void test_limit(void)
 {
     HANDLE self = GetCurrentProcess();
@@ -129,12 +130,10 @@ static void test_limit(void)
 #ifdef _WIN64
     const DWORD past = ERROR_INVALID_PARAMETER;
 #else
-    /* Win11 26100 WoW64: STATUS_CONFLICTING_ADDRESSES = ERROR_INVALID_ADDRESS, but a view based beyond the limit is
-     * STATUS_INVALID_PARAMETER (ntdll:virtual lines 319, 330, 1888, 1897; ntdll:error line 266). Those runs were not
-     * large-address-aware: for such a program (top) nothing is recorded, its values here are unproven. */
-    const DWORD past = top ? ERROR_INVALID_PARAMETER : ERROR_INVALID_ADDRESS;
-    const NTSTATUS nt_past = top ? (NTSTATUS)0xC00000F0 : (NTSTATUS)0xC0000018, nt_span = top ? (NTSTATUS)0xC00000F2 : (NTSTATUS)0xC0000018,
-                   nt_view = top ? (NTSTATUS)0xC00000F1 : (NTSTATUS)0xC000000D;
+    /* WoW64: STATUS_CONFLICTING_ADDRESSES = ERROR_INVALID_ADDRESS, but a view based beyond the limit is
+     * STATUS_INVALID_PARAMETER; the same for a large-address-aware program (top) */
+    const DWORD past = ERROR_INVALID_ADDRESS;
+    const NTSTATUS nt_past = (NTSTATUS)0xC0000018, nt_span = (NTSTATUS)0xC0000018, nt_view = (NTSTATUS)0xC000000D;
 #endif
     SetLastError(0xdeadbeef);
     CHECK(VirtualAlloc((void *)(max_addr + 1), 0x10000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == past);
@@ -165,7 +164,19 @@ static void test_limit(void)
 #endif
     /* a size no address space holds */
     SetLastError(0xdeadbeef);
-    CHECK(VirtualAlloc(NULL, max_addr, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(VirtualAlloc(NULL, max_addr, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);   /* VirtualAlloc.null.max_app */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, max_addr + 1, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);   /* .null.lim */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, max_addr + 1 - 0xFFFF, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualAlloc(NULL, max_addr + 2, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    b = NULL; n = max_addr + 1;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_NOACCESS) == (NTSTATUS)0xC0000018 && !b);
+    b = NULL; n = max_addr + 1 - 0xFFFF;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_NOACCESS) == (NTSTATUS)0xC0000017 && !b);
+    b = NULL; n = max_addr + 2;
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_NOACCESS) == (NTSTATUS)0xC000000D && !b);
     SetLastError(0xdeadbeef);
     CHECK(VirtualAlloc(NULL, ~(SIZE_T)0, MEM_RESERVE, PAGE_NOACCESS) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
@@ -194,7 +205,15 @@ static void test_limit(void)
     SetLastError(0xdeadbeef);
     CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, beyond) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == past);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == ERROR_INVALID_ADDRESS);   /* MapViewOfFileEx.lim-10000.0 */
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0x20000, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == past);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1)) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    b = (void *)(max_addr + 1 - 0x10000); n = 0;
+    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC0000018);
+    n = 0x20000;
+    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (sizeof(void *) == 8 ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC0000018));
     b = beyond; n = 0;
 #ifdef _WIN64
     CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000000D && b == beyond);   /* Win11 x64: STATUS_INVALID_PARAMETER */
@@ -203,21 +222,22 @@ static void test_limit(void)
 #endif
     CloseHandle(sec);
 
-    /* VirtualQuery: the no-access zone is a reserved region, beyond it there is no address to ask about.
-     * Bug: it answered from the host's mappings up there. */
+    /* VirtualQuery: beyond the limit there is no address to ask about (rows VirtualQuery.lim, .lim+8000, .lim+10000,
+     * .FFFFF000), but for a 32-bit program below 2 GiB the rest of its 4 GiB is one reserved region, from the second page
+     * on (x86 nolaa rows .7FFF0000 to .FFFFF000). Bugs: it answered from the host's mappings up there; then with a
+     * reserved region of 64 KiB. */
     MEMORY_BASIC_INFORMATION mi;
-    memset(&mi, 0x55, sizeof mi);
-    CHECK(VirtualQuery((void *)(max_addr + 1), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)(max_addr + 1) && mi.RegionSize == 0x10000 &&
-          mi.State == MEM_RESERVE && mi.Protect == 0 && mi.AllocationProtect == PAGE_NOACCESS && mi.Type == MEM_PRIVATE && mi.AllocationBase == mi.BaseAddress);
-    CHECK(VirtualQuery((void *)(max_addr + 0x8000), &mi, sizeof mi) == sizeof mi && mi.BaseAddress == (void *)((max_addr + 0x8000) & ~(ULONG_PTR)0xFFF) && mi.RegionSize == 0x10000 - 0x8000 + 0x1000 &&
-          mi.AllocationBase == (void *)(max_addr + 1));
-    if (!top) {
+    const int rest = max_addr < 0x80000000u;
+    const ULONG_PTR ask[] = { max_addr + 1, max_addr + 0x8001, (ULONG_PTR)beyond, (ULONG_PTR)beyond + (top ? 0x8000 : 0x10000000), 0xFFFEF000u, 0xFFFF0000u, ~(ULONG_PTR)0xFFF };
+    for (int i = 0; i < 7; i++) {
+        if (ask[i] <= max_addr) continue;
+        memset(&mi, 0x55, sizeof mi);
         SetLastError(0xdeadbeef);
-        CHECK(VirtualQuery(beyond, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-        SetLastError(0xdeadbeef);
-        CHECK(VirtualQuery(beyond + 0x10000000, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-        SetLastError(0xdeadbeef);
-        CHECK(VirtualQuery((void *)~(ULONG_PTR)0xFFF, &mi, sizeof mi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SIZE_T got = VirtualQuery((void *)ask[i], &mi, sizeof mi);
+        if (rest && i && ask[i] < 0xFFFF0000u)
+            CHECK(got == sizeof mi && (ULONG_PTR)mi.BaseAddress == ask[i] && mi.RegionSize == 0xFFFF0000u - ask[i] && mi.State == MEM_RESERVE && mi.Protect == 0 &&
+                  mi.AllocationProtect == PAGE_READONLY && mi.Type == MEM_PRIVATE && (ULONG_PTR)mi.AllocationBase == max_addr + 1);
+        else CHECK(got == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     }
     /* walking the address space with VirtualQuery ends at the limit and covers it without holes */
     ULONG_PTR a = 0x10000; int regions = 0;

@@ -3123,6 +3123,7 @@ int main(int argc, char **argv)
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
     if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
+    signal(SIGXFSZ, SIG_IGN);   /* a write past RLIMIT_FSIZE fails with an error (bug: it ended the process); host programs get the default back */
     int ai = 1;
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;

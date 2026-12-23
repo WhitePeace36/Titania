@@ -668,6 +668,7 @@ int open_file(const char *file)
         bool program = ends_ci(t, ".exe") || ends_ci(t, ".com") || ends_ci(t, ".bat") || ends_ci(t, ".cmd") || ends_ci(t, ".msi");
         if (!program) {
             const char *argv[] = { "xdg-open", t.c_str(), nullptr };
+            signal(SIGPIPE, SIG_DFL); signal(SIGXFSZ, SIG_DFL);   /* ignored in Titania; host programs expect the default */
             execvp("xdg-open", (char *const *)argv);
             fprintf(stderr, "titania: xdg-open: %s\n", strerror(errno));
             return 2;

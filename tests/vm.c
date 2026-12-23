@@ -1188,12 +1188,15 @@ static void test_host_query(void)
     /* the highest user address: an answer, inside user space */
     CHECK(VirtualQuery(si.lpMaximumApplicationAddress, &mbi, sizeof mbi) == sizeof mbi);
     CHECK((ULONG_PTR)mbi.BaseAddress + mbi.RegionSize - 1 == (ULONG_PTR)si.lpMaximumApplicationAddress);
-    /* above it: the 64 KiB no-access zone that ends user space is reserved, past it ERROR_INVALID_PARAMETER (also at
-     * the top of the address space) */
-    CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_RESERVE &&
-          mbi.BaseAddress == (BYTE *)si.lpMaximumApplicationAddress + 1 && mbi.RegionSize == 0x10000);
+    /* above it: ERROR_INVALID_PARAMETER, from the first page (Win11 26100, sweep111_win26100_x64.tsv
+     * q1440.vm.laa.VirtualQuery.lim; bug: a reserved region of 64 KiB) to the top of the address space */
     SetLastError(0xdeadbeef);
-    CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1 + 0x10000, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    if ((ULONG_PTR)si.lpMaximumApplicationAddress < 0x80000000u)   /* the rest of the 4 GiB (_x86.tsv q1440.vm.nolaa.VirtualQuery.80000000) */
+        CHECK(VirtualQuery((void *)0x80000000u, &mbi, sizeof mbi) == sizeof mbi && mbi.BaseAddress == (void *)0x80000000u && mbi.AllocationBase == (void *)0x7FFF0000 &&
+              mbi.RegionSize == 0x7FFF0000 && mbi.State == MEM_RESERVE && mbi.Protect == 0 && mbi.AllocationProtect == PAGE_READONLY && mbi.Type == MEM_PRIVATE);
+    else CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1 + 0x10000, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(VirtualQuery((void *)~(ULONG_PTR)0, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     /* the runtime's own code (a builtin export): an image, from the start of its file's mappings */

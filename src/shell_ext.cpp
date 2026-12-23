@@ -69,9 +69,9 @@ static bool xdg_open(const std::string &what)
     posix_spawn_file_actions_adddup2(&fa, 1, 2);
     posix_spawn_file_actions_addclosefrom_np(&fa, 3);
     posix_spawnattr_t at; posix_spawnattr_init(&at);
-    sigset_t none, def; sigemptyset(&none); sigemptyset(&def); sigaddset(&def, SIGPIPE);
+    sigset_t none, def; sigemptyset(&none); sigemptyset(&def); sigaddset(&def, SIGPIPE); sigaddset(&def, SIGXFSZ);
     posix_spawnattr_setsigmask(&at, &none);
-    posix_spawnattr_setsigdefault(&at, &def);   /* Titania ignores SIGPIPE; host programs expect the default */
+    posix_spawnattr_setsigdefault(&at, &def);   /* Titania ignores both; host programs expect the default */
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     int r = posix_spawnp(&pid, "xdg-open", &fa, &at, (char *const *)argv, environ);
     posix_spawn_file_actions_destroy(&fa);

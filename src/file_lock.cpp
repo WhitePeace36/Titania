@@ -2,6 +2,7 @@
 #include "file_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
+#include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
 #include <unordered_map>
@@ -270,11 +271,16 @@ bool tt_fd_fill(int fd, size_t size)
  * The free space is checked first, as NTFS does: ext4 grows the file chunk by chunk and fills the disk before its
  * ENOSPC. Linux fallocate, not posix_fallocate: glibc emulates the latter with a pread+pwrite per block (FUSE, NFS);
  * such a file system gets a sparse ftruncate instead, and so does a file marked sparse (FSCTL_SET_SPARSE): NTFS gives
- * it space only where data is written (bug: ENOSPC for a section larger than the free space). */
+ * it space only where data is written (bug: ENOSPC for a section larger than the free space).
+ * No step can shrink the file, which another thread or process may grow at the same time (bug: fstat, then ftruncate cut
+ * off what WriteFile had just added). The space is taken past the end first (FALLOC_FL_KEEP_SIZE), the size follows in
+ * one step with the last byte's block: a failure leaves the size as it was. */
 int tt_file_grow(int fd, uint64_t from, uint64_t to)
 {
     if (to <= from) return 0;
-    if (to > (uint64_t)std::numeric_limits<off_t>::max()) return EFBIG;
+    /* RLIMIT_FSIZE here: with FALLOC_FL_KEEP_SIZE the kernel looks at it only after the space is taken */
+    struct rlimit rl;
+    if (to > (uint64_t)std::numeric_limits<off_t>::max() || (!getrlimit(RLIMIT_FSIZE, &rl) && rl.rlim_cur != RLIM_INFINITY && to > rl.rlim_cur)) return EFBIG;
     extern DWORD tt_fd_dosattrib(int fd);
     const bool sparse = tt_fd_dosattrib(fd) & 0x200 /* FILE_ATTRIBUTE_SPARSE_FILE */;
     struct statfs sf;
@@ -283,14 +289,28 @@ int tt_file_grow(int fd, uint64_t from, uint64_t to)
     if (!sparse && !fstatfs(fd, &sf) && sf.f_blocks && (sf.f_frsize ? sf.f_frsize : sf.f_bsize) &&
         !__builtin_mul_overflow((uint64_t)sf.f_bavail, (uint64_t)sf.f_bsize, &avail) && avail < to - from)
         return ENOSPC;
-    int e = EOPNOTSUPP;
-    if (!sparse) do e = fallocate(fd, 0, (off_t)from, (off_t)(to - from)) ? errno : 0; while (e == EINTR);
-    if (e != EOPNOTSUPP && e != ENOSYS && e != EINVAL) return e;
-    /* (never shrink a file another thread or process has grown past to meanwhile) */
+    auto alloc = [fd](int mode, uint64_t at, uint64_t n) {
+        int r;
+        do r = fallocate(fd, mode, (off_t)at, (off_t)n) ? errno : 0; while (r == EINTR);
+        return r;
+    };
+    auto unsupported = [](int r) { return r == EOPNOTSUPP || r == ENOSYS || r == EINVAL; };
+    int e = 0;
+    if (!sparse) {
+        e = alloc(FALLOC_FL_KEEP_SIZE, from, to - from);
+        if (unsupported(e)) e = alloc(0, from, to - from);   /* (NFS 4.2 has only this one) */
+    }
+    if (!e) e = alloc(0, to - 1, 1);
+    if (!unsupported(e)) return e;
+    /* shortcut: without fallocate a zero is written as the last byte; one another program wrote at just that place since
+     * the fstat is lost. No call of such a file system grows a file without this or the risk of shrinking it. */
     struct stat st;
-    if (!fstat(fd, &st) && st.st_size >= (off_t)to) return 0;
-    do e = ftruncate(fd, (off_t)to) ? errno : 0; while (e == EINTR);
-    return e;
+    if (fstat(fd, &st)) return errno;
+    if (st.st_size >= (off_t)to) return 0;
+    const char zero = 0;
+    ssize_t w;
+    do w = pwrite(fd, &zero, 1, (off_t)(to - 1)); while (w < 0 && errno == EINTR);
+    return w == 1 ? 0 : w ? errno : EIO;
 }
 /* a session page in /dev/shm (also user32's input word): ours only (no link, our uid, no group or other bits) and
  * at least one page long, else NULL: another user's file could otherwise be zeroed (no cross-process

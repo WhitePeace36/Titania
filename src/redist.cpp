@@ -506,6 +506,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
         if (o.own_group) setpgid(0, 0);
         if (o.cwd[0] == '/' && chdir(o.cwd.c_str())) {}
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr);
+        signal(SIGPIPE, SIG_DFL); signal(SIGXFSZ, SIG_DFL);   /* Titania ignores both; curl expects the default */
         dup2(devnull, 0);
         if (o.capture) dup2(pfd[1], 1);
         else if (o.out_fd >= 0) dup2(o.out_fd, 1);
