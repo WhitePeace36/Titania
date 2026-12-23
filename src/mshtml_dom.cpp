@@ -10304,6 +10304,7 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
     bool space = false;            /* white space seen, not written yet */
     bool marker = false;           /* a list item's marker was written last: its text goes beside it */
     uint8_t style = 0;
+    size_t left = kMaxHtml;        /* nodes and characters still read: a program can add text without end */
     auto put = [&](char16_t c) { out.text.push_back(c); out.style.push_back(style); };
     auto end_line = [&](int want) {
         space = false;
@@ -10314,13 +10315,16 @@ HtmlText tt_mshtml_dom_to_text(const std::shared_ptr<DomTree> &tree)
 
     pthread_mutex_lock(&tree->mu_);
     if (tree->root_) stack.push_back({ tree->root_, 0, INLINE, 0, false });
-    while (!stack.empty()) {
+    while (!stack.empty() && left && out.text.size() < kMaxHtml) {
         Frame &f = stack.back();
         style = f.style;
         if (f.next < f.node->children_.size()) {
             DomNode *n = f.node->children_[f.next++];
+            left--;
             if (n->type_ == DOM_NODE_TEXT) {
                 for (char16_t c : n->data_) {
+                    if (!left) break;
+                    left--;
                     if (f.pre && c == u'\n') { put(c); newlines++; marker = false; continue; }
                     if (f.pre && c == u'\t') c = u' ';
                     if (c < 0x20 || (c == u' ' && !f.pre)) { if (!f.pre) space = true; continue; }

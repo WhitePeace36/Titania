@@ -54,18 +54,25 @@ std::string tt_mshtml_encode_html(const std::u16string &html)
     return b.size() == html.size() ? b : "\xEF\xBB\xBF" + b;
 }
 
+/* the logical units of an inch: pixels, but not in a metric mapping mode */
+static int units_per_inch(HDC dc)
+{
+    UI("gdi32", GetMapMode, int (WINAPI *)(HDC));
+    UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
+    static constexpr int kMetric[] = { 254, 2540, 100, 1000, 1440 };   /* MM_LOMETRIC (2) to MM_TWIPS (6) */
+    const int mode = GetMapMode_(dc), n = mode >= 2 && mode <= 6 ? kMetric[mode - 2] : GetDeviceCaps_(dc, 90 /* LOGPIXELSY */);
+    return n > 0 ? n : 96;
+}
+
 /* the page's fonts, selected into a DC whose state is restored at the end */
 struct PageFonts {
     HDC dc;
     int dpi;
     HANDLE font[8] = {};
     int height[8] = {};
-    explicit PageFonts(HDC d) : dc(d)
+    explicit PageFonts(HDC d) : dc(d), dpi(units_per_inch(d))
     {
-        UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
         UI("gdi32", SaveDC, int (WINAPI *)(HDC));
-        dpi = GetDeviceCaps_(dc, 90 /* LOGPIXELSY */);
-        if (dpi <= 0) dpi = 96;
         SaveDC_(dc);
     }
     ~PageFonts()
@@ -166,17 +173,18 @@ void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLa
     SetTextAlign_(dc, 0);
     g.mode(1 /* TRANSPARENT */);
     g.fg(tt_ui::syscolor(8 /* COLOR_WINDOWTEXT */));
+    const int right = rc.right < rc.left ? -1 : 1, down = rc.bottom < rc.top ? -1 : 1;
     auto line = std::upper_bound(l.lines.begin(), l.lines.end(), scroll, [](int at, const HtmlLine &i) { return at < i.y; });
     if (line != l.lines.begin()) --line;   /* the one the top edge cuts */
-    for (; line != l.lines.end() && line->y - scroll < rc.bottom - rc.top; ++line) {
-        int x = rc.left + line->x;
+    for (; line != l.lines.end() && line->y - scroll < (rc.bottom - rc.top) * down; ++line) {
+        int x = rc.left + line->x * right;
         for (size_t i = line->pos, end = i + line->len; i < end;) {
             size_t e = i;
             int w = 0;
             while (e < end && t.style[e] == t.style[i]) w += l.advance[e++];
             fonts.select(t.style[i]);
-            TextOutW_(dc, x, rc.top + line->y - scroll, (LPCWSTR)t.text.data() + i, (int)(e - i));
-            x += w;
+            TextOutW_(dc, x, rc.top + (line->y - scroll) * down, (LPCWSTR)t.text.data() + i, (int)(e - i));
+            x += w * right;
             i = e;
         }
     }
@@ -185,12 +193,28 @@ void tt_mshtml_draw_text(HDC dc, const RECT &rc, const HtmlText &t, const HtmlLa
 HRESULT tt_mshtml_draw_view(DWORD aspect, HDC dc, const void *bounds, const HtmlText &t, int scroll)
 {
     if (aspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006Bu;   /* DV_E_DVASPECT */
+    UI("gdi32", GetObjectType, DWORD (WINAPI *)(HDC));
+    UI("gdi32", LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
     RECT rc;
-    if (!dc || !bounds || !tt_mem_readable(bounds, sizeof rc)) return E_INVALIDARG;
+    if (!bounds || !tt_mem_readable(bounds, sizeof rc)) return E_INVALIDARG;
+    const DWORD type = GetObjectType_(dc);
+    if (type != 3 /* OBJ_DC */ && type != 4 /* OBJ_METADC */ && type != 10 /* OBJ_MEMDC */ && type != 12 /* OBJ_ENHMETADC */)
+        return E_INVALIDARG;   /* inferred, not seen on Windows */
     memcpy(&rc, bounds, sizeof rc);
-    if (tt_ui::rect_empty(rc)) return S_OK;
-    tt_ui::gdi(dc).fill(rc, tt_ui::sysbrush(5 /* COLOR_WINDOW */));
-    tt_mshtml_draw_text(dc, rc, t, tt_mshtml_layout_text(dc, t, rc.right - rc.left), scroll);
+    if (rc.left == rc.right || rc.top == rc.bottom) return S_OK;
+    for (LONG *v : { &rc.left, &rc.top, &rc.right, &rc.bottom }) *v = std::clamp<LONG>(*v, -(1 << 28), 1 << 28);   /* sums of them fit an int */
+    /* the page's top left corner is the bounds' on the device: y may point up. A Windows metafile has no device: as given */
+    POINT p[2] = { { rc.left, rc.top }, { rc.right, rc.bottom } };
+    if (type != 4 && LPtoDP_(dc, p, 2)) {
+        if (p[0].x > p[1].x) std::swap(rc.left, rc.right);
+        if (p[0].y > p[1].y) std::swap(rc.top, rc.bottom);
+    }
+    if (scroll) {   /* it is in the window's pixels */
+        tt_ui::window_dc screen(nullptr, false);
+        scroll = tt_ui::muldiv(scroll, units_per_inch(dc), units_per_inch(screen.dc));
+    }
+    tt_ui::gdi(dc).fill({ std::min(rc.left, rc.right), std::min(rc.top, rc.bottom), std::max(rc.left, rc.right), std::max(rc.top, rc.bottom) }, tt_ui::sysbrush(5 /* COLOR_WINDOW */));
+    tt_mshtml_draw_text(dc, rc, t, tt_mshtml_layout_text(dc, t, std::abs(rc.right - rc.left)), scroll);
     return S_OK;
 }
 

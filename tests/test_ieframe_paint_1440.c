@@ -1,8 +1,8 @@
 /*
  * test_ieframe_paint_1440.c: the WebBrowser control paints its window (Where Winds Meet: NetEase's agreement dialog
  * showed a black rectangle): white where there is nothing, and its page as readable text. No check depends on a font's
- * glyph widths. With an argument (a directory) it writes the pictures there as .bmp files; -framesets, -attributes and
- * -random SEED COUNT run that one part, which the test itself does in processes of their own.
+ * glyph widths. With an argument (a directory) it writes the pictures there as .bmp files; -framesets, -attributes,
+ * -grown and -random SEED COUNT run that one part, which the test itself does in processes of their own.
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -231,6 +231,97 @@ static BOOL navigate(const WCHAR *url)
 #define ZH_GBK  "\xCA\xB9\xD3\xC3\xD0\xAD\xD2\xE9\xA1\xA3"
 #define ZH_WIDE L"\x4F7F\x7528\x534F\x8BAE\x3002"
 
+/* the first (step 1) or last (step -1) row with text, left of a scroll bar */
+static int ink_row(DWORD (*px)[PW], int step)
+{
+    for (int y = step > 0 ? 0 : PH - 1; y >= 0 && y < PH; y += step)
+        for (int x = 0; x < PW / 2; x++) if ((px[y][x] & 0xFFFFFF) != 0xFFFFFF) return y;
+    return -1;
+}
+/* a DC with a picture of the control's size, and the picture */
+static HDC picture_dc(void)
+{
+    BITMAPINFO bi;
+    void *bits = NULL;
+    static HDC dc;
+    if (dc) return dc;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    dc = CreateCompatibleDC(NULL);
+    SelectObject(dc, CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0));
+    return dc;
+}
+static DWORD (*picture(void))[PW]
+{
+    DIBSECTION ds;
+    GdiFlush();
+    GetObjectW(GetCurrentObject(picture_dc(), OBJ_BITMAP), sizeof ds, &ds);
+    return ds.dsBm.bmBits;
+}
+static HRESULT draw_to(IUnknown *from, HDC dc, LONG left, LONG top, LONG right, LONG bottom)
+{
+    IViewObject *vo = NULL;
+    RECTL rc = { left, top, right, bottom };
+    HRESULT hr;
+    IUnknown_QueryInterface(from, &IID_IViewObject, (void **)&vo);
+    if (!vo) return E_NOINTERFACE;
+    hr = IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0);
+    IViewObject_Release(vo);
+    return hr;
+}
+/* IViewObject::Draw into the picture, black before */
+static HRESULT draw_page(IUnknown *from, LONG right, LONG bottom)
+{
+    memset(picture(), 0, sizeof g_px);
+    return draw_to(from, picture_dc(), 0, 0, right, bottom);
+}
+/* bounds whose y points up give the same picture, in the program's units */
+static void draw_view_up(IUnknown *from, const char *what)
+{
+    static DWORD down[PH][PW];
+    HDC dc = picture_dc();
+    int n, all;
+    CHECK(draw_page(from, PW, PH) == S_OK, "Draw, %s", what);
+    memcpy(down, picture(), sizeof down);
+    all = ink(down, 0, PH);
+    CHECK(all > 0 && all < PW * PH / 4, "Draw, %s: %d", what, all);
+
+    SaveDC(dc);
+    SetMapMode(dc, MM_ANISOTROPIC); SetWindowExtEx(dc, 1, 1, NULL); SetViewportExtEx(dc, 1, -1, NULL);
+    CHECK(draw_page(from, PW, -PH) == S_OK && same(picture(), down), "Draw, %s, y points up: %d and %d", what, ink(picture(), 0, PH), all);
+    RestoreDC(dc, -1);
+
+    SaveDC(dc);
+    SetMapMode(dc, MM_LOMETRIC);   /* 2000 x 1200 are 756 x 454 pixels: the whole picture */
+    CHECK(draw_page(from, 2000, -1200) == S_OK, "Draw, %s, MM_LOMETRIC", what);
+    n = ink(picture(), 0, PH);
+    CHECK(n > all / 2 && n < all * 2, "Draw, %s, MM_LOMETRIC: %d and %d", what, n, all);
+    CHECK(abs(ink_row(picture(), 1) - ink_row(down, 1)) <= 4 && abs(ink_row(picture(), -1) - ink_row(down, -1)) <= 12, "Draw, %s, MM_LOMETRIC, lines from %d to %d, not %d to %d",
+          what, ink_row(picture(), 1), ink_row(picture(), -1), ink_row(down, 1), ink_row(down, -1));
+    RestoreDC(dc, -1);
+
+    /* a Windows metafile (its text is ANSI: other glyphs) plays back the same picture whichever way its y points */
+    for (int sign = 1; sign >= -1; sign -= 2) {
+        HDC mdc = CreateMetaFileW(NULL);
+        HMETAFILE mf;
+        SetMapMode(mdc, MM_ANISOTROPIC); SetWindowOrgEx(mdc, 0, 0, NULL); SetWindowExtEx(mdc, PW, PH * sign, NULL);
+        CHECK(draw_to(from, mdc, 0, 0, PW, PH * sign) == S_OK, "Draw, %s, metafile", what);
+        mf = CloseMetaFile(mdc);
+        memset(picture(), 0, sizeof g_px);
+        SaveDC(dc);
+        SetMapMode(dc, MM_ANISOTROPIC); SetViewportExtEx(dc, PW, PH, NULL);
+        PlayMetaFile(dc, mf);
+        RestoreDC(dc, -1);
+        DeleteMetaFile(mf);
+        n = ink(picture(), 0, PH);
+        if (sign > 0) { CHECK(n > 0 && n < PW * PH / 4, "Draw, %s, metafile: %d", what, n); memcpy(down, picture(), sizeof down); }
+        else CHECK(same(picture(), down), "Draw, %s, metafile, y points up: %d and %d", what, n, ink(down, 0, PH));
+    }
+
+    /* the largest bounds: the page's text is far off, its white is not */
+    memset(picture(), 0, sizeof g_px);
+    CHECK(draw_to(from, dc, LONG_MIN, LONG_MIN, LONG_MAX, LONG_MAX) == S_OK && ink(picture(), 0, PH) == 0, "Draw, %s, huge bounds: %d", what, ink(picture(), 0, PH));
+}
 /* IViewObject::Draw gives the picture in g_ref, and an error where it draws nothing */
 static void draw_view(IUnknown *from, const char *what)
 {
@@ -253,7 +344,12 @@ static void draw_view(IUnknown *from, const char *what)
         CHECK(IViewObject_Draw(vo, DVASPECT_ICON, -1, NULL, NULL, NULL, dc, &rc, NULL, NULL, 0) == DV_E_DVASPECT, "Draw, %s, another aspect", what);
         CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, NULL, &rc, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without a DC", what);
         CHECK(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, dc, NULL, NULL, NULL, 0) == E_INVALIDARG, "Draw, %s, without bounds", what);
+        HDC gone = CreateCompatibleDC(NULL);
+        DeleteDC(gone);
+        CHECK(FAILED(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, gone, &rc, NULL, NULL, 0)), "Draw, %s, a deleted DC", what);
+        CHECK(FAILED(IViewObject_Draw(vo, DVASPECT_CONTENT, -1, NULL, NULL, NULL, (HDC)bmp, &rc, NULL, NULL, 0)), "Draw, %s, a bitmap for a DC", what);
     }
+    draw_view_up(from, what);
     SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc);
     if (vo) IViewObject_Release(vo);
 }
@@ -504,6 +600,20 @@ static void test_text(void)
     SendMessageW(g_ctl, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
     CHECK(GetFocus() == g_ctl, "a click takes the focus");
 
+    /* Draw starts where the control is scrolled to, also in units that are not pixels */
+    p = big;
+    for (int i = 0; i < 80; i++) p = wcscpy(p, i == 12 ? L"<br>here" : L"<br>") + (i == 12 ? 8 : 4);
+    wcscpy(p, L"end");
+    show(big, g_px);
+    top = ink_row(g_px, 1);
+    for (int i = 0; i < 8; i++) SendMessageW(g_ctl, WM_VSCROLL, SB_LINEDOWN, 0);
+    grab(g_ctl, g_px);
+    CHECK(ink_row(g_px, 1) < top - 100, "scrolled from row %d to %d", top, ink_row(g_px, 1));
+    CHECK(draw_page((IUnknown *)g_wb, PW, PH) == S_OK && ink_row(picture(), 1) == ink_row(g_px, 1), "Draw, scrolled: row %d, not %d", ink_row(picture(), 1), ink_row(g_px, 1));
+    SetMapMode(picture_dc(), MM_LOMETRIC);
+    CHECK(draw_page((IUnknown *)g_wb, 2000, -1200) == S_OK && abs(ink_row(picture(), 1) - ink_row(g_px, 1)) <= 8, "Draw, scrolled, MM_LOMETRIC: row %d, not %d", ink_row(picture(), 1), ink_row(g_px, 1));
+    SetMapMode(picture_dc(), MM_TEXT);
+
     show(L"<p>short</p>", g_px);
     CHECK(scroll_pos(&si) == 0 && !(GetWindowLongW(g_ctl, GWL_STYLE) & WS_VSCROLL) && ink(g_px, 0, 60) > 0, "a new page starts at its top");
     free(big);
@@ -689,6 +799,7 @@ static void use_page(IHTMLDocument2 *d, const char *page, int n)
     show(w, g_px);
 
     CHECK(load((IUnknown *)d, page, n) == S_OK, "Load, HTMLDocument");
+    CHECK(draw_page((IUnknown *)d, PW, PH) == S_OK, "Draw, HTMLDocument");
     IHTMLDocument2_get_body(d, &body);
     if (body) {
         IHTMLElement_get_innerText(body, &text); SysFreeString(text); text = NULL;
@@ -699,6 +810,7 @@ static void use_page(IHTMLDocument2 *d, const char *page, int n)
     V_VT(v) = VT_BSTR; V_BSTR(v) = SysAllocString(w);
     SafeArrayUnaccessData(sa);
     IHTMLDocument2_write(d, sa); IHTMLDocument2_close(d);
+    CHECK(draw_page((IUnknown *)d, PW, PH) == S_OK, "Draw, written HTMLDocument");
     IHTMLDocument2_get_title(d, &text); SysFreeString(text);
     SafeArrayDestroy(sa);
     free(w);
@@ -766,6 +878,37 @@ static void part_attributes(void)
     CHECK(grown < 64, "the page's attributes took %u MiB", grown);
     free(w);
 }
+/* a document that grew past the size of any page, in many texts and in two: Draw needs no copy of it all */
+static void part_grown(void)
+{
+    enum { ALL = 24 << 20 };
+    WCHAR *w = malloc(ALL * sizeof *w);
+    for (int i = 0; i < ALL; i++) w[i] = i % 8 ? L'x' : L' ';
+    for (int parts = 24; parts; parts = parts == 24 ? 2 : 0) {
+        PROCESS_MEMORY_COUNTERS a = { sizeof a }, b = { sizeof b };
+        IHTMLDocument2 *d = new_document();
+        IHTMLElement *body = NULL;
+        BSTR where = SysAllocString(L"beforeEnd"), text = SysAllocStringLen(w, ALL / parts);
+        if (!d) return;
+        CHECK(load((IUnknown *)d, "<p>one</p>", 10) == S_OK, "Load, HTMLDocument");
+        IHTMLDocument2_get_body(d, &body);
+        CHECK(body != NULL, "body");
+        for (int i = 0; body && i < parts; i++) CHECK(IHTMLElement_insertAdjacentText(body, where, text) == S_OK, "insertAdjacentText");
+        SysFreeString(where); SysFreeString(text);
+        picture();
+        GetProcessMemoryInfo(GetCurrentProcess(), &a, sizeof a);
+        DWORD t = GetTickCount();
+        CHECK(draw_page((IUnknown *)d, PW, PH) == S_OK && ink(picture(), PH / 2, PH) > 0, "Draw of a big document");
+        t = GetTickCount() - t;
+        GetProcessMemoryInfo(GetCurrentProcess(), &b, sizeof b);
+        unsigned grown = (unsigned)((b.PeakWorkingSetSize - a.WorkingSetSize) >> 20);
+        if (g_dump) printf("grown, %d parts: %u MiB, %lu ms\n", parts, grown, (unsigned long)t);
+        CHECK(grown < 64, "Draw of %d million characters in %d parts took %u MiB", ALL >> 20, parts, grown);
+        if (body) IHTMLElement_Release(body);
+        IHTMLDocument2_Release(d);
+    }
+    free(w);
+}
 static void run_part(const char *args)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 64];
@@ -814,7 +957,7 @@ int main(int argc, char **argv)
 
     const char *part = argc > 1 && argv[1][0] == '-' ? argv[1] : NULL;
     if (argc > 1 && !part) g_dump = argv[1];
-    if (part && argc > 4) g_dump = ".";   /* -random SEED COUNT v: print the pages */
+    if (part && argc > 2 && !strcmp(argv[argc - 1], "v")) g_dump = ".";   /* print the pages, the memory */
     OleInitialize(NULL);
     test_class_background();   /* before the control: its own class must still win */
     memset(&wc, 0, sizeof wc);
@@ -845,12 +988,14 @@ int main(int argc, char **argv)
     if (g_doc && part) {
         if (!strcmp(part, "-framesets")) part_framesets();
         else if (!strcmp(part, "-attributes")) part_attributes();
+        else if (!strcmp(part, "-grown")) part_grown();
         else if (!strcmp(part, "-random") && argc > 3) part_random((unsigned)atoi(argv[2]), atoi(argv[3]));
         else CHECK(0, "no such part: %s", part);
         IHTMLDocument2_Release(g_doc);
     } else if (g_doc) {
         run_part("-framesets");
         run_part("-attributes");
+        run_part("-grown");
         run_part("-random 1 200");
         test_text();
         test_navigation();
