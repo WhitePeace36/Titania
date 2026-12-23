@@ -83,7 +83,7 @@ static void grp_mmio(int arg)
 }
 
 /* ---- acmDriverRemove from inside the driver's procedure ---- */
-static HACMDRIVERID g_id; static UINT a_at; static int a_other; static char a_log[300], a_in[80];
+static HACMDRIVERID g_id; static UINT a_at; static int a_other; static char a_log[700], a_in[80];
 static const struct { UINT m; const char *n; } am[] = { { DRV_LOAD, "LOAD" }, { DRV_ENABLE, "ENABLE" }, { DRV_OPEN, "OPEN" }, { ACMDM_DRIVER_DETAILS, "DETAILS" }, { ACMDM_FORMATTAG_DETAILS, "FORMATTAG" }, { ACMDM_DRIVER_NOTIFY, "NOTIFY" }, { DRV_CLOSE, "CLOSE" }, { DRV_DISABLE, "DISABLE" }, { DRV_FREE, "FREE" } };
 static DWORD WINAPI a_thread(void *p) { *(MMRESULT *)p = acmDriverRemove(g_id, 0); return 0; }
 static LRESULT CALLBACK aproc(DWORD_PTR id, HDRVR h, UINT msg, LPARAM l1, LPARAM l2)
@@ -99,7 +99,11 @@ static LRESULT CALLBACK aproc(DWORD_PTR id, HDRVR h, UINT msg, LPARAM l1, LPARAM
     }
     switch (msg) {
     case DRV_LOAD: case DRV_FREE: case DRV_OPEN: case DRV_CLOSE: case DRV_ENABLE: case DRV_DISABLE: return 1;
-    case ACMDM_DRIVER_DETAILS: { ACMDRIVERDETAILSW *d = (void *)l1; DWORD c = d->cbStruct; memset(d, 0, c); d->cbStruct = c; d->fccType = ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC; d->fccComp = ACMDRIVERDETAILS_FCCCOMP_UNDEFINED; d->wMid = 1; d->wPid = 1; d->vdwACM = 0x04000000; d->fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC; d->cFormatTags = 1; return 0; }
+    case ACMDM_DRIVER_DETAILS: { static ACMDRIVERDETAILSW q; ACMDRIVERDETAILSW *d = (void *)l1; DWORD c = d->cbStruct; memset(&q, 0, sizeof q); if (strlen(a_log) < 250) sprintf(a_log + strlen(a_log), "[cbStruct %s]", c == sizeof q ? "right" : c > sizeof q ? "larger" : "smaller"); if (c > sizeof q) c = sizeof q; q.cbStruct = c; q.fccType = ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC; q.fccComp = ACMDRIVERDETAILS_FCCCOMP_UNDEFINED; q.wMid = 1; q.wPid = 1; q.vdwACM = 0x04000000; q.fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC; q.cFormatTags = 1; memcpy(d, &q, c); return 0; }
+    case ACMDM_FORMATTAG_DETAILS: {     /* the one format tag: PCM with one format */
+        static ACMFORMATTAGDETAILSW q; ACMFORMATTAGDETAILSW *d = (void *)l1; DWORD c = d->cbStruct;
+        if (l2 == ACM_FORMATTAGDETAILSF_INDEX ? d->dwFormatTagIndex != 0 : l2 == ACM_FORMATTAGDETAILSF_FORMATTAG ? d->dwFormatTag != WAVE_FORMAT_PCM : d->dwFormatTag != WAVE_FORMAT_UNKNOWN && d->dwFormatTag != WAVE_FORMAT_PCM) return ACMERR_NOTPOSSIBLE;
+        memset(&q, 0, sizeof q); if (c > sizeof q) c = sizeof q; q.cbStruct = c; q.dwFormatTag = WAVE_FORMAT_PCM; q.cbFormatSize = 16; q.fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC; q.cStandardFormats = 1; memcpy(d, &q, c); return 0; }
     }
     return MMSYSERR_NOTSUPPORTED;
 }
@@ -111,6 +115,15 @@ static void grp_acm(int arg)
         a_log[0] = 0; strcpy(a_in, "not called"); a_other = o; a_at = i >= 0 ? am[i].m : 0; g_id = NULL; hd = NULL;
         CALL(acmDriverAddW(&g_id, GetModuleHandleW(NULL), (LPARAM)aproc, 0, ACM_DRIVERADDF_FUNCTION)); strcat(a_log, " |details"); memset(&d, 0, sizeof d); d.cbStruct = sizeof d; rd = acmDriverDetailsW(g_id, &d, 0); strcat(a_log, " |open"); ro = acmDriverOpen(&hd, g_id, 0); strcat(a_log, " |close"); rc = ro ? 7777 : acmDriverClose(hd, 0); strcat(a_log, " |remove"); rr = acmDriverRemove(g_id, 0); strcat(a_log, " |again"); r2 = acmDriverRemove(g_id, 0);
         ROW("(acmDriverAdd) remove_inside=%s details=%u open=%u close=%u remove_afterwards=%u again=%u; messages:%s", a_in, rd, ro, rc, rr, r2, a_log); NEXT_PROCESS();
+    }
+    for (i = 0; i < 4; i++) {       /* one step more each time: which one does the driver not survive? */
+        static const char *const sn[] = { "add", "add_remove", "add_details_remove", "add_open_close_remove" };
+        if (!CASE("steps.%s", sn[i])) continue;
+        a_at = 0; a_log[0] = 0; hd = NULL; CALL(acmDriverAddW(&g_id, GetModuleHandleW(NULL), (LPARAM)aproc, 0, ACM_DRIVERADDF_FUNCTION)); rd = ro = rc = rr = 7777; memset(&d, 0, sizeof d); d.cbStruct = sizeof d;
+        if (i == 2) rd = acmDriverDetailsW(g_id, &d, 0);
+        if (i == 3) { ro = acmDriverOpen(&hd, g_id, 0); if (!ro) rc = acmDriverClose(hd, 0); }
+        if (i) rr = acmDriverRemove(g_id, 0);
+        ROW("(acmDriverAdd) details=%u open=%u close=%u remove=%u (7777: not called) heap_ok=%d messages:%s", rd, ro, rc, rr, HeapValidate(GetProcessHeap(), 0, NULL), a_log); NEXT_PROCESS();
     }
     if (CASE("acmDriverRemove.driver_is_open")) { a_at = 0; a_log[0] = 0; acmDriverAddW(&g_id, GetModuleHandleW(NULL), (LPARAM)aproc, 0, ACM_DRIVERADDF_FUNCTION); acmDriverOpen(&hd, g_id, 0); CALL(acmDriverRemove(g_id, 0)); rc = acmDriverClose(hd, 0); rr = acmDriverRemove(g_id, 0); ROW("close=%u remove_afterwards=%u messages:%s", rc, rr, a_log); NEXT_PROCESS(); }
 }
@@ -199,8 +212,10 @@ static void grp_setk(int arg)
         CALL(SetKernelObjectSecurity(h2, info, d)); ROW("handle_with_ACCESS_SYSTEM_SECURITY=%d", h2 != h); CloseHandle(h2); priv(L"SeSecurityPrivilege", 0); priv(L"SeRestorePrivilege", 0);
     }
 }
+#ifndef Q_NO_MAIN       /* sweep168 takes parts of this file */
 static const Group groups[] = {
     { "rpc", grp_rpc, 0, 0, 25000 }, { "audit", grp_audit, 0, 0, 46000 }, { "as_system", grp_as_system, 0, 0, 20000 }, { "setk", grp_setk, 0, 0, 5000 }, { "odd", grp_odd, 0, 0, 5000 }, { "odd2", grp_odd, 1, 0, 5000 }, { "regcreate", grp_registry, F_REG, 0, 5000 }, { "regset", grp_registry, F_SETR, 0, 5000 },
     { "mmio", grp_mmio, 0, 0, 40000 }, { "acm", grp_acm, 0, 0, 15000 }, { "console", grp_console, 0, 0, 40000 },
 };
 int main(int argc, char **argv) { (void)main164; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440rpc"); }
+#endif
