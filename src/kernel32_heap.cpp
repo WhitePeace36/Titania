@@ -1422,18 +1422,18 @@ static inline void lfh_mag_free(lfh_mag *m) { if (m != &lfh_mag_none) free(m); }
  * that allocates and frees its own blocks. (The slabs are counted by one of 1024 bits each: some may share one) */
 static bool lfh_mag_scattered(lfh_mag *m)
 {
-    uint64_t seen[16] = {};
+    uint32_t seen[32] = {}, slabs = 0;
     uintptr_t last = 0;
     for (uint32_t i = 0; i < m->n; i++) {
         uintptr_t s = (uintptr_t)m->slot[i] >> 16;
         if (s == last) continue;
         last = s;
-        uint32_t b = ((uint32_t)s * 0x9E3779B1u) >> 22;
-        seen[b / 64] |= 1ull << (b % 64);
+        uint32_t b = ((uint32_t)s * 0x9E3779B1u) >> 22, bit = 1u << (b % 32);
+        slabs += !(seen[b / 32] & bit);
+        seen[b / 32] |= bit;
     }
-    m->slabs = 0;
-    for (uint64_t w : seen) m->slabs += (uint32_t)__builtin_popcountll(w);
-    return m->slabs > 2 && m->slabs * 4 > m->n;
+    m->slabs = slabs;
+    return slabs > 2 && slabs * 4 > m->n;
 }
 
 /* Lock-free per-thread cache of one heap's LFH slots (allocated on host heap, zero guest pollution): per class the
@@ -1718,10 +1718,12 @@ static inline void lfh_return_slot_locked(lfh_class *c, void *p, lfh_slab **dead
     s->free_map[i / LFH_MAP_BITS] |= (size_t)1 << (i % LFH_MAP_BITS);
     lfh_unuse_locked(c, s, 1, dead_out);
 }
-/* all slots of a magazine back to their slabs, a few at a time: each is a cache miss under the lock */
+/* all slots of a magazine back to their slabs, a few at a time. Their slabs' counters are fetched before the lock is taken: each
+ * is a cache miss when other threads free blocks of the slab, too, and all who want the lock waited for it */
 static void lfh_return_mag(lfh_class *c, lfh_mag *m, lfh_slab **dead_out)
 {
     while (m->n) {
+        for (uint32_t i = m->n > 32 ? m->n - 32 : 0; i < m->n; i++) __builtin_prefetch(&lfh_slab_of(m->slot[i])->bump, 1);
         pthread_mutex_lock(&c->lock);
         c->nlocks++;
         for (int i = 0; i < 32 && m->n; i++) lfh_return_slot_locked(c, m->slot[--m->n], dead_out);
@@ -1742,7 +1744,7 @@ static void lfh_return_run_locked(lfh_class *c, uint8_t *lo, uint8_t *hi, lfh_sl
     lfh_unuse_locked(c, s, b - a, dead_out);
 }
 /* up to max of the slab's free slots into out, the lowest address last (a magazine is taken from the end). The program can
- * write to the list by mistake: what it cleared there is lost, and what it set is no free slot when a block lives in it */
+ * write to the list by mistake: what it cleared there is lost, and what it set is sorted out by lfh_drop_live */
 static uint32_t lfh_take_free_locked(lfh_slab *s, void **out, uint32_t max)
 {
     uint32_t k = s->bump - s->used, left;
@@ -1752,14 +1754,20 @@ static uint32_t lfh_take_free_locked(lfh_slab *s, void **out, uint32_t max)
         size_t m = s->free_map[w];
         for (; m && left; m &= m - 1) {
             uint32_t i = w * LFH_MAP_BITS + (uint32_t)__builtin_ctzl(m);
-            void *p = lfh_slot_user(s, i);
-            if (__builtin_expect(i < s->bump && !((const size_t *)p)[-1], 1)) out[--left] = p;
+            if (__builtin_expect(i < s->bump, 1)) out[--left] = lfh_slot_user(s, i);
         }
         s->free_map[w] = m;
     }
     s->used += k;
     if (__builtin_expect(left != 0, 0)) memmove(out, out + left, (k - left) * sizeof *out);
     return k - left;
+}
+/* the slots taken that hold no live block (not under the lock: each is a cache miss, which the program would have next) */
+static inline uint32_t lfh_drop_live(void **slot, uint32_t n)
+{
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) if (__builtin_expect(!((const size_t *)slot[i])[-1], 1)) slot[k++] = slot[i];
+    return k;
 }
 /* What the cache holds back to its slabs: all of it, or (slots false) only the runs nobody has used. heap_locked: h->lock
  * is held; compact: lfh_retire_slabs_ctx */
@@ -1931,8 +1939,7 @@ retry:
     }
     void *p = NULL;
     bool clean = false;    /* still as the kernel gave it: zero */
-    if (got) p = slots[got - 1];
-    else if (lfh_slab *s = c->avail_head) {   /* nothing free, so it has never-used ones: they are handed out untouched (XIGNCODE3 reads new blocks) */
+    if (lfh_slab *s = got ? NULL : c->avail_head) {   /* nothing free, so it has never-used ones: they are handed out untouched (XIGNCODE3 reads new blocks) */
         run = s->capacity - s->bump < want ? s->capacity - s->bump : want;
         p = lfh_slot_user(s, s->bump);
         s->bump += run; s->used += run;
@@ -1940,6 +1947,7 @@ retry:
         if (s->used == s->capacity) lfh_avail_remove(c, s);
     }
     pthread_mutex_unlock(&c->lock);
+    if (got && (got = lfh_drop_live(slots, got))) p = slots[got - 1];
     if (p) {
         if (got) { if (slots != &one) tc->mag[ci]->n = got - 1; }
         else if (run > 1) { tc->fresh[ci] = (uint8_t *)p + c->stride; tc->fresh_end[ci] = (uint8_t *)p + (size_t)run * c->stride; }
@@ -2010,7 +2018,7 @@ static WINAPI __attribute__((noinline)) void *lfh_alloc_one(xheap *h, unsigned c
         if (s->used == s->capacity) lfh_avail_remove(c, s);
     }
     pthread_mutex_unlock(&c->lock);
-    return p ? lfh_hand_out(p, n, zero) : lfh_alloc_refill(NULL, h, ci, n, zero);
+    return p && lfh_drop_live(&p, 1) ? lfh_hand_out(p, n, zero) : lfh_alloc_refill(NULL, h, ci, n, zero);
 }
 /* the magazine in use is empty: the second one, then the run of never-used slots, without a lock */
 static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
