@@ -5,7 +5,7 @@
  *   2. WIC decoder frames: CopyPixels with a negative rect is E_INVALIDARG (IWICBitmap keeps the intsafe overflow).
  *   3. IsDomainLegalCookieDomainW (#117): a public suffix ("co.uk") is no cookie domain.
  *   4. WinHTTP: a request takes the session's current timeouts and WebSocket buffer sizes, also when they changed
- *      after WinHttpConnect; RECEIVE_RESPONSE_TIMEOUT has its own value (~0 until set), not the receive timeout.
+ *      after WinHttpConnect; RECEIVE_RESPONSE_TIMEOUT has its own value (90000 until set), not the receive timeout.
  *   5. WinHTTP: WINHTTP_OPTION_(PROXY_)USERNAME/PASSWORD query on every handle (empty: TRUE, size 0); credentials
  *      from WinHttpSetCredentials do not show there.
  *   6. WinHTTP: WINHTTP_QUERY_REQUEST_METHOD answers before WinHttpSendRequest.
@@ -180,14 +180,15 @@ static void test_inherit(void)
     CHECK(qdw(req, WINHTTP_OPTION_SEND_TIMEOUT) == 0xdead);
     CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_TIMEOUT) == 0xdead);
     CHECK(qdw(req, WINHTTP_OPTION_WEB_SOCKET_RECEIVE_BUFFER_SIZE) == 65535);
-    /* RECEIVE_RESPONSE_TIMEOUT: ~0 on every handle until set, settable on session and request only */
-    CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
-    CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
-    CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
+    /* RECEIVE_RESPONSE_TIMEOUT: 90000 on every handle until set, settable on session and request only
+     * (win-26100-q1440 run1/sweep111 q1440.winhttp.2set_on_session.query.{request,connect,session}.response) */
+    CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
+    CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
+    CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
     SetLastError(0xdeadbeef);
     CHECK(!sdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 30000) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
     CHECK(sdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 30000));
-    CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
+    CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);   /* 3response_on_request.query.connect.response */
     CHECK(sdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 48880));
     /* recorded on 10.0.26100: sweep111 q1440.winhttp.4response_on_session and .6value0-3, receive timeout 0xdead */
     CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 0xdead);
@@ -198,6 +199,42 @@ static void test_inherit(void)
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
+}
+
+/* RECEIVE_RESPONSE_TIMEOUT reads the larger of it and the receive timeout, ~0 if either is infinite: win-26100-q1440
+ * run1/sweep111 q1440.winhttp.{1fresh,3response_on_request,5new_request,6value0-3}, run5/sweep118 q1440.timeouts.{a0,a3,a4} */
+static void test_response_timeout(void)
+{
+    HINTERNET ses = WinHttpOpen(L"wave1063", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    HINTERNET con = WinHttpConnect(ses, L"localhost", 80, 0);
+    HINTERNET req = WinHttpOpenRequest(con, NULL, NULL, NULL, NULL, NULL, 0), req2;
+    CHECK(ses && con && req);
+    CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
+    CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
+    CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 90000);
+    CHECK(sdw(req, WINHTTP_OPTION_RECEIVE_TIMEOUT, 57005) && sdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 30000));
+    CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 57005);
+    CHECK(sdw(ses, WINHTTP_OPTION_RECEIVE_TIMEOUT, 57005));
+    static const DWORD v[][2] = { { 48880, 57005 }, { 0, 57005 }, { ~0u, ~0u }, { 90000, 90000 }, { 100000, 100000 } };
+    for (int i = 0; i < 5; i++) {
+        CHECK(sdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, v[i][0]));
+        CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == v[i][1] && qdw(ses, WINHTTP_OPTION_RECEIVE_TIMEOUT) == 57005);
+        if (i) continue;
+        CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 57005);
+        CHECK((req2 = WinHttpOpenRequest(con, NULL, NULL, NULL, NULL, NULL, 0)) && qdw(req2, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 57005);
+        WinHttpCloseHandle(req2);
+    }
+    WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+    for (int t = 0; t >= -1; t--) {
+        ses = WinHttpOpen(L"wave1063", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+        CHECK(ses && WinHttpSetTimeouts(ses, t, t, t, t));
+        con = WinHttpConnect(ses, L"localhost", 80, 0);
+        req = WinHttpOpenRequest(con, NULL, NULL, NULL, NULL, NULL, 0);
+        CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
+        CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
+        CHECK(qdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
+        WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+    }
 }
 
 static void test_cred_options(void)
@@ -324,6 +361,7 @@ int main(void)
     test_wic();
     test_cookie_domain();
     test_inherit();
+    test_response_timeout();
     test_cred_options();
     test_cred_race();
     if (start_server()) {

@@ -85,7 +85,7 @@ struct whandle {
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
     DWORD resolve_ms = 0, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
-    DWORD resp_ms = ~0u;   /* RECEIVE_RESPONSE_TIMEOUT: its own value (~0 until set), not the receive timeout */
+    DWORD resp_ms = 90000;   /* RECEIVE_RESPONSE_TIMEOUT as set; read with resp_timeout() */
     DWORD connect_retries = 5, max_conns = 0xffffffffu, max_conns_1_0 = 0xffffffffu;
     DWORD autologon_policy = 0, max_redirects = 10, max_status_continue = 10;
     DWORD max_resp_hdr = 65536, max_resp_drain = 1048576, reject_userpwd = 0;
@@ -129,6 +129,12 @@ struct whandle {
         pthread_mutex_destroy(&mu);
     }
 };
+/* Win11 (win-26100-q1440 run1/sweep111 q1440.winhttp.*.response, run5/sweep118 q1440.timeouts.*): the larger of the two,
+ * infinite if either is */
+DWORD resp_timeout(const whandle *h)
+{
+    return !h->recv_ms || h->recv_ms == ~0u || h->resp_ms == ~0u ? ~0u : std::max(h->resp_ms, h->recv_ms);
+}
 pthread_rwlock_t hmap_mu = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<uintptr_t, whandle *> *hmap;
 std::atomic<bool> hmap_inited{ false };
@@ -2020,7 +2026,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
         case 4: return dword(tmo_src->connect_retries);
         case 5: return dword(tmo_src->send_ms);
         case 6: return dword(tmo_src->recv_ms);
-        case 7: return dword(tmo_src->resp_ms);
+        case 7: return dword(resp_timeout(tmo_src));
         case 9: return dword(h->kind == K_SESSION ? 1 : h->kind == K_CONNECT ? 2 : h->kind == K_SOCKET ? 4 : 3);
         }
         break;
@@ -2230,8 +2236,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             else if (opt == 4) h->connect_retries = v;
             else if (opt == 5) h->send_ms = v;
             else if (opt == 6) h->recv_ms = v;
-            /* Win11 clamps RECEIVE_RESPONSE_TIMEOUT to at least RECEIVE_TIMEOUT when both are finite */
-            else h->resp_ms = (v != ~0u && h->recv_ms != ~0u && v < h->recv_ms) ? h->recv_ms : v;
+            else h->resp_ms = v;
             break;
         case 31:   /* request-only, like its query */
             if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
