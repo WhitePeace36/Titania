@@ -197,6 +197,9 @@ static LONGLONG a_timer(void)
 static LONGLONG a_callproc(void) { HWND h = window(NULL); g_bm = WM_APP; return CallWindowProcW(wnd, h, WM_APP, 0, 0); }
 static LONGLONG a_create(void) { g_bm = WM_CREATE; return window(NULL) != NULL; }
 static LONGLONG a_nccreate(void) { g_bm = WM_NCCREATE; return window(NULL) != NULL; }
+static HWND to_paint(void) { HWND h = window(NULL); ShowWindow(h, SW_SHOWNA); InvalidateRect(h, NULL, TRUE); g_bm = WM_PAINT; return h; }
+static LONGLONG a_paint(void) { MSG m; to_paint(); return GetMessageW(&m, NULL, WM_PAINT, WM_PAINT) > 0 && DispatchMessageW(&m); }
+static LONGLONG a_update(void) { return UpdateWindow(to_paint()); }
 static LONGLONG a_destroy(void) { HWND h = window(NULL); g_bm = WM_DESTROY; return DestroyWindow(h); }
 static INT_PTR CALLBACK on_dialog(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -351,6 +354,8 @@ static const struct row { const char *name; LONGLONG (*fn)(void); int what, ret,
     { "CreateWindowExW.WM_CREATE", a_create, ENDS, 0, 0, 0, 0 },
     { "CreateWindowExW.WM_NCCREATE", a_nccreate, ENDS, 0, 0, 0, 0 },
     { "DestroyWindow.WM_DESTROY", a_destroy, ENDS, 0, 0, 0, 0 },
+    { "DispatchMessageW.WM_PAINT", a_paint, ENDS, 0, 0, 0, 0 },         /* sweep143, cb2; the next one too */
+    { "UpdateWindow.WM_PAINT", a_update, ENDS, 0, 0, 0, 0 },
     { "DialogBoxIndirectParamW.WM_INITDIALOG", a_dialog, REACHED, 5, 1, 0, 0 },
     { "GetMessageW.WH_GETMESSAGE", a_hook, ENDS, 0, 0, 0, 0 },
     { "EnumPropsExW", a_props, REACHED, 0, 2, 0, 0 },
@@ -538,25 +543,8 @@ static void x_continue(void)
     CHECK(EnumThreadWindows(GetCurrentThreadId(), raise_enum, 0) && g_seen == 2, "%d", g_seen);
     RemoveVectoredExceptionHandler(v);
 }
-/* the exception with a message: not painted, the window asks again; the thread's DPI context is the caller's */
 static void dispatch(void *m) { DispatchMessageW((MSG *)m); }
-static void x_paint(void)
-{
-    HWND h = window(NULL);
-    struct node n = { take, NULL, 0, 0, 0 };
-    MSG m;
-    int i;
-    ShowWindow(h, SW_SHOWNA);
-    g_bm = WM_PAINT; g_kind = 0;
-    for (i = 0; i < 3; i++) {
-        InvalidateRect(h, NULL, TRUE);
-        g_raise = 1;
-        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_REMOVE), "no WM_PAINT %d", i);
-        CHECK(seh_call(dispatch, &m, &n) == 1, "handler %d", i);
-        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_NOREMOVE), "not asked again %d", i);
-    }
-}
-/* a window whose first WM_PAINT is left by a longjmp or by an exception the program catches around its message loop is painted on
+/* WM_PAINT left by a longjmp (an exception out of it ends the program: rows): not painted, the window asks again, and it is painted on
  * every later round (bug WS-14: it counted as "being painted" for good: 1 WM_PAINT in 20 rounds, the window froze) */
 static int g_paints;
 static LRESULT CALLBACK again_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -564,23 +552,34 @@ static LRESULT CALLBACK again_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
     if (m == WM_PAINT && !g_paints++) leave(NULL);
     return DefWindowProcW(h, m, w, l);
 }
-static void x_paint_again(void)
+static void x_paint(void)
 {
-    struct node n = { take, NULL, 0, 0, 0 };
-    for (g_how = 1; g_how >= 0; g_how--) {
-        HWND h = window_of(again_wnd, L"again", NULL);
-        volatile int left = 0, i;
-        MSG m;
-        ShowWindow(h, SW_SHOWNA);
-        for (i = g_paints = 0; i < 20; i++) {
-            InvalidateRect(h, NULL, FALSE);
-            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) if (setjmp(g_out) || seh_call(dispatch, &m, &n)) left++;
-        }
-        CHECK(left == 1 && g_paints == 21, "%s: left %d times, %d WM_PAINT", g_how ? "longjmp" : "exception", left, g_paints);
-        CHECK(!GetUpdateRect(h, NULL, FALSE), "%s: still to be painted", g_how ? "longjmp" : "exception");
-        DestroyWindow(h);
+    HWND h = window_of(again_wnd, L"again", NULL);
+    volatile int i;
+    MSG m;
+    ShowWindow(h, SW_SHOWNA);
+    for (g_how = 1, i = 0; i < 3; i++) {
+        InvalidateRect(h, NULL, TRUE);
+        g_paints = 0;
+        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_REMOVE), "no WM_PAINT %d", i);
+        if (!setjmp(g_out)) { DispatchMessageW(&m); CHECK(0, "no jump %d", i); }
+        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_NOREMOVE), "not asked again %d", i);
     }
 }
+static void x_paint_again(void)
+{
+    HWND h = window_of(again_wnd, L"again", NULL);
+    volatile int left = 0, i;
+    MSG m;
+    ShowWindow(h, SW_SHOWNA);
+    for (g_how = 1, i = g_paints = 0; i < 20; i++) {
+        InvalidateRect(h, NULL, FALSE);
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) if (setjmp(g_out)) left++; else DispatchMessageW(&m);
+    }
+    CHECK(left == 1 && g_paints == 21, "left %d times, %d WM_PAINT", left, g_paints);
+    CHECK(!GetUpdateRect(h, NULL, FALSE), "still to be painted");
+}
+/* the thread's DPI context is the caller's after an exception */
 static void x_dpi(void)
 {
     DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), outer;
@@ -600,6 +599,7 @@ static void x_dpi(void)
 static DWORD WINAPI on_thread(void *f) { R->other_ret = ((LONGLONG (*)(void))f)(); InterlockedExchange(&R->other_back, 1); return 0; }
 static int soon_ms(LONGLONG (*f)(void), DWORD ms) { R->other_back = 0; return !WaitForSingleObject(CreateThread(NULL, 0, on_thread, (void *)f, 0, NULL), ms) && R->other_back; }
 static int soon(LONGLONG (*f)(void)) { return soon_ms(f, 2000); }
+static int back_soon(void) { int i; for (i = 0; i < 1000 && !R->other_back; i++) Sleep(5); return R->other_back; }   /* the thread that soon_ms did not wait for */
 static LRESULT CALLBACK io_proc(LPSTR info, UINT m, LPARAM a, LPARAM b)
 {
     (void)info; (void)a; (void)b;
@@ -1753,7 +1753,7 @@ static void x_close_acm_inside(void)     /* (in a message after acmDriverAdd ret
 }
 /* recorded on Windows 11 (run16 p5_sweep169, q1440.acm.*, x64 = x86): acmDriverRemove during a message of the driver's procedure */
 static UINT g_acm_at;
-static int g_acm_other, g_acm_busy;
+static int g_acm_other, g_acm_waits, g_acm_busy;
 static LONGLONG g_acm_in;
 static char g_acm_log[120];
 static LRESULT CALLBACK acm_row(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
@@ -1764,7 +1764,7 @@ static LRESULT CALLBACK acm_row(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, 
     if (m == g_acm_at) {
         g_acm_at = 0; g_acm = h;
         if (!g_acm_other) g_acm_in = acmDriverRemove(h, 0);
-        else { g_acm_in = -99; if (soon_ms(acm_remove, 300)) g_acm_in = R->other_ret; }
+        else g_acm_in = soon_ms(acm_remove, g_acm_waits ? 300 : 5000) ? R->other_ret : -99;
         strcat(g_acm_log, ")");
     }
     return m == 0x600A ? MMSYSERR_NOERROR : 1;
@@ -1782,7 +1782,7 @@ static void x_acm_remove_rows(void)
         MMRESULT add, ask, open, busy, close, gone, again;
         HACMDRIVERID h = NULL, of = NULL;
         HACMDRIVER had = NULL;
-        g_acm_other = i & 1; g_acm_at = w[i / 2].at; g_acm_in = -77; g_acm_log[0] = 0;
+        g_acm_other = i & 1; g_acm_waits = w[i / 2].in[1] == -99; g_acm_at = w[i / 2].at; g_acm_in = -77; g_acm_log[0] = 0;
         add = acmDriverAddW(&h, GetModuleHandleW(NULL), (LPARAM)acm_row, 0, ACM_DRIVERADDF_FUNCTION);
         d.cbStruct = sizeof d;
         ask = acmDriverDetailsW(h, &d, 0);
@@ -1795,7 +1795,7 @@ static void x_acm_remove_rows(void)
         CHECK(!add && !ask && !open && busy == MMSYSERR_ALLOCATED && !close && g_acm_in == w[i / 2].in[i & 1] && (int)gone == w[i / 2].after[i & 1] && again == MMSYSERR_INVALHANDLE,
               "in %x, %d: %u %u %u, open: %u, %u, inside %ld, acmDriverRemove %u, again %u", w[i / 2].at, i & 1, add, ask, open, busy, close, (long)g_acm_in, gone, again);
         CHECK(!strcmp(g_acm_log, i == 10 ? " 1 2 3 600a 600a 3 4 4 5 4 5 6)" : i == 12 ? " 1 2 3 600a 600a 3 4 4 5 6 4 5 6)" : w[i / 2].log), "in %x, %d:%s", w[i / 2].at, i & 1, g_acm_log);
-        if (g_acm_other && g_acm_in == -99) { Sleep(50); CHECK(R->other_back && R->other_ret == MMSYSERR_INVALHANDLE, "the other thread: back %ld, %ld", R->other_back, (long)R->other_ret); }
+        if (g_acm_other && g_acm_in == -99) { CHECK(back_soon() && R->other_ret == MMSYSERR_INVALHANDLE, "the other thread: back %ld, %ld", R->other_back, (long)R->other_ret); }
     }
 }
 /* longjmp of Microsoft's static C runtime out of a callback: another thread's close goes on (bug, x86: nobody heard of the jump,
@@ -2095,7 +2095,8 @@ static void x_jump_inner(void)
         ValidateRect(g_paint_wnd, NULL);
     }
 }
-/* what a message has to put back, counted in the window procedure: nothing in the window's own DPI context, else one entry; a paint one more */
+/* what a message has to put back, counted in the window procedure: nothing in the window's own DPI context, else one entry; a paint
+ * one more, x86 two: its mark as a call of the kernel's (UpdateWindow.WM_PAINT) is an entry there */
 static DWORD g_entries;
 static LRESULT CALLBACK count_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -2116,7 +2117,7 @@ static void x_entries_built(void)
         if (i == 3) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         m.message = msg[i % 3]; g_entries = 99;
         if (i % 3) DispatchMessageW(&m); else SendMessageW(h, m.message, 0, 0);
-        CHECK(g_entries == (i >= 3) + (i % 3 == 2) && !undo_entries(0), "%lu: %lu entries, %lu afterwards", i, g_entries, undo_entries(0));
+        CHECK(g_entries == (i >= 3) + (i % 3 == 2 ? 1 + (sizeof(void *) == 4) : 0) && !undo_entries(0), "%lu: %lu entries, %lu afterwards", i, g_entries, undo_entries(0));
     }
 }
 /* acmDriverRemove waits for a driver's DRV_OPEN, and then the driver is open (bug: it was removed under the HACMDRIVER) */
@@ -2335,9 +2336,8 @@ static void x_stacks(void)
             if (i && k >= 6) {
                 CHECK(!soon_ms(acm_remove, 50), "%d: acmDriverRemove did not wait for the other stack's call", k);
                 co_go(1);
-                for (int j = 0; j < 100 && !R->other_back; j++) Sleep(5);
-                CHECK(R->other_back && !R->other_ret, "%d: acmDriverRemove afterwards: back %ld, %ld", k, R->other_back, (long)R->other_ret);
-            } else CHECK(soon_ms(acm_remove, 500) && !R->other_ret, "%d: acmDriverRemove %d: back %ld, %ld", k, i, R->other_back, (long)R->other_ret);
+                CHECK(back_soon() && !R->other_ret, "%d: acmDriverRemove afterwards: back %ld, %ld", k, R->other_back, (long)R->other_ret);
+            } else CHECK(soon(acm_remove) && !R->other_ret, "%d: acmDriverRemove %d: back %ld, %ld", k, i, R->other_back, (long)R->other_ret);
         }
         VirtualFree(stack, 0, MEM_RELEASE);
     }
@@ -2556,6 +2556,19 @@ static void x_builtin_tables(void)
     }
 #endif
 }
+/* What Windows 11 26100 answers to these (q1440.*, x64 = x86 but for sweep209, which is x86 alone):
+ * recorded and the same: mmio, bare_mmio, bare_place, jump_mmio_rows, mmio_rows, close_mmio_end (sweep165, 209), close_mmio, mmio_during_rows
+ *   (169: mmio2), winhttp, winhttp_jump, winhttp_rows (169: jump), acm_remove_rows, acm_remove_twice (169: acm), metafile,
+ *   richedit (its EN_CHANGE) (143: cb2_state), iphlpapi (its handler: NotifyIpInterfaceChange).
+ * recorded for the calls they are made of, not for the whole: nested, unwind_raise, fiber, dpi, longjmp_lock (138: SendMessageW.same_thread,
+ *   DispatchMessageW.posted, EnumThreadWindows, SwitchToFiber, LdrEnumerateLoadedModules), new_thread_depths (EnumSystemLocalesEx,
+ *   InitOnceExecuteOnce), kernel_stack_end (EnumDisplayMonitors), stub_stack_end (qsort).
+ * recorded, and not Windows' answer, by decision: a jump out of a window procedure, a hook or another thread's message and an exception
+ *   later (209: Windows ends the program): bare_send, bare_pos, bare_sent, bare_sent_dpi, bare_kinds, jump_sent, jump_create,
+ *   jump_create_api, jump_bounded.
+ * not recorded, but Windows probably ends the program: a longjmp out of WM_PAINT (paint, paint_again), as out of WM_CREATE (143:
+ *   CreateWindowExW.WM_CREATE.longjmp: C000041D).
+ * all others: not recorded. */
 static const struct { const char *name; void (*fn)(void); } more[] = {
     { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
     { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "paint_again", x_paint_again }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },

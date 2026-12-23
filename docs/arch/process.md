@@ -463,12 +463,12 @@ and `__finally` call notes where its host stack began (`dstack_low`), and a stop
 stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
 
 - **The handler is reached**: the default.
-- **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY,
+- **C000041D**: a call Windows' kernel makes (`tt::KernelCallback`): messages the kernel sends (WM_CREATE, WM_DESTROY, WM_PAINT,
   another thread's SendMessage, everything sent with `from` 0), hooks, WinEvents, EnumDisplayMonitors. The unhandled
   filter runs, then the process ends, whatever handlers are further up.
 - **Swallowed**: `tt_seh_guard` around the callback: TimerProc, DllMain, TLS callbacks, EnumResourceTypes/Names/Languages.
-  On x64 it refuses once the walk came through another API (DllMain -> InitOnceExecuteOnce -> raise is unhandled): not
-  recorded on Windows yet, i386 swallows it.
+  On x64 it refuses once the walk came through another API (DllMain -> InitOnceExecuteOnce -> raise is unhandled); Windows
+  swallows it (sweep143, CBK-1), and so does i386.
 
 What a builtin holds across a callback must go back when an exception or a longjmp leaves the frame, where no destructor
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
@@ -482,7 +482,7 @@ only a record tells a jump that stays inside a callback from one that leaves the
 calls RtlUnwind only when fs:0 changed. A jump that leaves fs:0 as it was in the callback leaves it at a record of a call that is
 gone, so the dispatch and RtlUnwind know these records, and what follows them, by their entries, never by reading the stack
 (`undo_entry`), and an entry that goes corrects whatever still names its record (`tt_undo_unlink`). `tt::KernelCallback` is such an
-entry on i386, a guard on x64. The entry of an mmio call has no record: recorded, fs:0 is the program's own after a jump out of an
+entry on i386, a guard on x64; a guard that ends takes only its own stack's with it (`guard_pop`). The entry of an mmio call has no record: recorded, fs:0 is the program's own after a jump out of an
 MMIOPROC and its handler is reached; RtlUnwind leaves such an entry to the next one, the return or `tt_undo_left`. Not Windows'
 answer: after such a jump out of a window procedure, a hook or a message of another thread Windows ends the program at the next exception (20 recorded rows,
 sweep209); here its handler is reached. An unwind that met only such records leaves the locks further up alone. A guard or a dispatcher context counts only while the object on the stack
@@ -493,7 +493,7 @@ playing mark of a DC after an enhanced metafile, a synchronous WinHTTP request's
 first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
 of them frees the object (`acmDriverRemove` refuses inside the driver, except in DRV_DISABLE and DRV_FREE). `mmioClose` waits
 for nobody (recorded): the last call that leaves the file frees it. A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for; a thread that
-TerminateThread or ExitProcess stopped does not run again, so who ended it runs them (`tt_undo_thread_ended`): they must not look
+TerminateThread stopped does not run again, so who ended it runs them (`tt_undo_thread_ended`): they must not look
 at the TEB, the stack or thread-locals of their thread, except its pins. What is counted for another thread is counted and
 listed (`UnwindUndo::held`), and given back and unlisted (`end`), under one lock, so that a thread ended anywhere has both or neither.
 

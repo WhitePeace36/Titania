@@ -14,8 +14,13 @@
  * - at an unwind, a longjmp or the next entry: what lies below the target on that stack; entries of another stack do not end the search.
  * - at the thread's end: every entry of its list made with at_end, on whichever stack: none of them goes on.
  * A program that switches stacks by hand has one list for all of them, and the TEB's bounds tell them apart; with SwitchToFiber each
- * fiber has its own list, which stays with it; else there is one stack. shortcut: on a stack entered without its bounds in the TEB only
- * the return and the thread's end count; a call that goes on on another thread by hand is given back a second time when the first ends. */
+ * fiber has its own list, which stays with it; else there is one stack.
+ * shortcut: what the TEB's bounds do not say stays unknown:
+ * - on a stack entered without its bounds in the TEB only the return and the thread's end count;
+ * - a stack that is a piece of another one's memory (an array in main) counts as part of that one: what returns, is left or is
+ *   made there above the piece ends the calls in progress on it;
+ * - a call that goes on on another thread by hand is given back when the first thread ends, too early, and again when it returns:
+ *   what it was made for may be freed by then (use after free). A list per stack, when a program is found that does it. */
 
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). A jump nobody reports
  * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, the return of the

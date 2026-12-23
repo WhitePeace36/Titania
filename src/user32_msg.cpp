@@ -1767,7 +1767,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_paint(tt_window
     if (w->proc) {
         w->dispatching_paint++;
         tt::UnwindUndo on_unwind((void *)hwnd, [](void *h) { dispatch_paint_done((HWND)h); });
-        r = dispatch_call(w, WM_PAINT, wp, lp, true);
+        { tt::KernelCallback kernel; r = dispatch_call(w, WM_PAINT, wp, lp, true); }
         dispatch_paint_done(hwnd);
     }
     if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
