@@ -5,6 +5,7 @@
  *    HeapDestroy, blocks freed on another thread, more heaps than caches and the end of a thread stay right
  * 2. threads with hundreds of live small blocks do not meet at one lock per size (SCALE-1); a block nobody has had is
  *    zero, a write to a freed block breaks nothing, what threads freed goes back to the system
+ *    The caches cost no memory to speak of: blocks freed in any order, many threads with a block of each size
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -156,6 +157,12 @@ static void test_private(void)
     for (int i = 0; i < 7; i++) CHECK(HeapValidate(hs[i], 0, NULL) && HeapDestroy(hs[i]), "heap %d at the end", i);
 }
 
+static int is_all(const BYTE *p, SIZE_T from, SIZE_T to, BYTE v)
+{
+    for (SIZE_T i = from; i < to; i++) if (p[i] != v) return 0;
+    return 1;
+}
+
 /* ---- 2. many live blocks */
 #define THREADS 8
 #define ROUNDS 20
@@ -242,6 +249,8 @@ static void test_many_live(void)
     struct blocks c = b;
     alloc_n(&c);
     for (int i = 1; i < c.n; i++) if (!c.p[i] || c.p[i] == c.p[i - 1]) { CHECK(0, "block %d after writes to freed ones", i); break; }
+    for (int i = 0; i < c.n; i++) for (int k = 0; k < 16; k++) ((int *)c.p[i])[k] = i;
+    for (int i = 0; i < c.n; i++) for (int k = 0; k < 16; k++) if (((int *)c.p[i])[k] != i) { CHECK(0, "block %d is handed out twice", i); break; }
     CHECK(HeapValidate(h, 0, NULL), "the heap after writes to freed blocks");
     free_n(&c);
 
@@ -284,6 +293,83 @@ static void test_many_heaps(void)
     for (int r = 0; r < 50; r++) for (int i = 0; i < 100; i++) HeapFree(h[i], 0, HeapAlloc(h[i], 0, 64));
     CHECK(before >= 0 && evictions() - before <= 20, "5000 pairs on 100 heaps in turn: %lld caches given up", evictions() - before);
     for (int i = 0; i < 100; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
+}
+
+/* freed in random order: the slabs go back all the same */
+static void test_free_in_disorder(void)
+{
+    static BYTE *p[400000];
+    static const struct { int n; SIZE_T size; } t[] = { { 400000, 48 }, { 80000, 256 }, { 24000, 1000 }, { 6000, 4000 } };
+    HANDLE h = slab_heap(48);
+    unsigned r = 1;
+    int sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int n = t[k].n;
+        for (int i = 0; i < n; i++) p[i] = HeapAlloc(h, 0, t[k].size);
+        for (int i = n - 1; i > 0; i--) {
+            r = r * 1664525 + 1013904223;
+            int j = (int)(((ULONGLONG)r * (i + 1)) >> 32);
+            BYTE *x = p[i]; p[i] = p[j]; p[j] = x;
+        }
+        for (int i = 0; i < n; i++) HeapFree(h, 0, p[i]);
+        int left = regions(h);
+        CHECK(left - sum <= 72, "%d x %d bytes freed in random order: %d regions left", n, (int)t[k].size, left - sum);
+        sum = left;
+    }
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+
+/* the program clears part of a slab's list of free blocks (a stray write): some are lost, none is made up. The list is found
+ * by its contents after every second block was freed; another layout has nothing to clear */
+static void test_stray_write(void)
+{
+    static struct blocks b, more;
+    static BYTE *live[4096];
+    int n = 0, lost = 0;
+    HANDLE h = slab_heap(48);
+    b.heap = more.heap = h; b.size = more.size = 48; b.n = 4096; more.n = 700;
+    alloc_n(&b);
+    BYTE *slab = (BYTE *)((ULONG_PTR)b.p[2000] & ~(ULONG_PTR)0xFFFF);
+    for (int i = 0; i < b.n; i++) {
+        memset(b.p[i], 0xFF, 48);
+        ULONG_PTR off = (ULONG_PTR)b.p[i] - (ULONG_PTR)slab;
+        if (off < 65536 && !(off / 64 & 1)) HeapFree(h, 0, b.p[i]); else live[n++] = b.p[i];
+    }
+    HeapCompact(h, 0);
+    for (int i = 0; i + 16 <= 384 && !lost; i += 4)
+        if (is_all(slab + i, 0, 16, 0x55) || is_all(slab + i, 0, 16, 0xAA)) { memset(slab + i + 4, 0, 8); lost = 1; }
+    alloc_n(&more);
+    for (int i = 0; i < more.n; i++) if (more.p[i]) memset(more.p[i], 0x22, 48);
+    int bad = 0;
+    for (int i = 0; i < n; i++) bad += !is_all(live[i], 0, 48, 0xFF);
+    CHECK(!bad, "%d live blocks overwritten by new ones after a stray write", bad);
+    HeapDestroy(h);
+}
+
+/* threads that have one block of each size */
+static HANDLE g_ready, g_end;
+static DWORD WINAPI one_of_each(void *h)
+{
+    BYTE *p[40];
+    for (int i = 0; i < 40; i++) p[i] = HeapAlloc(h, 0, (i + 1) * 100);
+    ReleaseSemaphore(g_ready, 1, NULL);
+    WaitForSingleObject(g_end, INFINITE);
+    for (int i = 0; i < 40; i++) if (!p[i] || !HeapFree(h, 0, p[i])) InterlockedIncrement(&g_bad);
+    return 0;
+}
+static void test_many_threads(void)
+{
+    enum { COUNT = 200 };
+    static HANDLE t[COUNT];
+    HANDLE h = slab_heap(48);
+    g_ready = CreateSemaphoreA(NULL, 0, COUNT, NULL); g_end = CreateEventA(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; i < COUNT; i++) t[i] = CreateThread(NULL, 64 * 1024, one_of_each, h, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    for (int i = 0; i < COUNT; i++) CHECK(t[i] && WaitForSingleObject(g_ready, 30000) == WAIT_OBJECT_0, "thread %d", i);
+    int need = COUNT * 100 * 40 * 41 / 2 / 65536;
+    CHECK(regions(h) <= 2 * need, "%d threads with a block of 40 sizes: %d regions, the blocks fill %d", COUNT, regions(h), need);
+    SetEvent(g_end);
+    for (int i = 0; i < COUNT; i++) { WaitForSingleObject(t[i], INFINITE); CloseHandle(t[i]); }
+    CHECK(!g_bad && HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
 }
 
 /* HeapLock and HeapWalk while another thread's cache goes back, and while another thread frees */
@@ -383,6 +469,9 @@ int main(void)
     test_private();
     test_many_live();
     test_many_heaps();
+    test_free_in_disorder();
+    test_stray_write();
+    test_many_threads();
     test_walk_beside(0);
     test_walk_beside(1);
     test_locked_and_terminated();
