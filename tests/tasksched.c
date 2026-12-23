@@ -929,7 +929,7 @@ static void test_triggers(void)
      * enabled one (its RandomDelay would start the task a second time), not one alone, not a registration trigger */
     WCHAR off[MAX_PATH];
     GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);
-    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 2 * 10000000ull;
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 4 * 10000000ull;
     ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; FileTimeToSystemTime(&ft, &at);
     marker(L"offalone.txt", off);
     DeleteFileW(off);
