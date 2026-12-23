@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/sig_entry.h"
@@ -1078,7 +1079,6 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
 extern int tt_has_console;         /* kernel32.cpp */
 extern "C" bool tt_debug_signal_dump(int sig);   /* process.cpp */
 bool tt_console_attached(void);
-void tt_console_exit(void);        /* console_tty.cpp */
 namespace {
 pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;

@@ -22,7 +22,8 @@ INPUT = {
     b"lines": [b"one\r", b"two two\r", b"3\rfour\r"],
     b"again": [b"after\r"],
     b"abx": [b"abx"], b"fix": [b"\x7fc\r"], b"eot": [b"\x04", b"\r"], b"eot_wait": [b"\x04", b"\r"], b"ctrl_d": [b"ab\x04c\x04\x7fd\r"], b"wake": [b"ab\x04"], b"yes": [b"yes\r"],
-    b"ready": [], b"cont": [], b"left": [],    # only signs for jobs_case
+    b"late": [b"\x1b[24;80R"], b"own": [b"\x1b[5;7R"],
+    b"ready": [], b"cont": [], b"left": [], b"reading": [],    # only signs for jobs_case
 }
 IN_READ, IN_WAIT = (b"fix", b"ctrl_d", b"wake"), (b"eot_wait",)   # typed when the program reads (fix: and has the text before it), or waits
 MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
@@ -329,6 +330,35 @@ def jobs_case(name, arg):
         check(j.said(b"(no line end)", 2), "the child's read goes on")
         check(j.until(lambda: not cpu(), 2), "the child goes on")
         j.kill()
+    elif name == "gone":                       # it ends, or is killed, and only then its child reads a line, gets a key or waits
+        if arg == "race":                      # the child reads between its last change of the mode and its end
+            os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_TTY_WAIT="400")
+        j = Job(run + ["gone", arg])
+        check(j.said(b"@ready") and j.until(lambda: j.mode() != j.before, 3), "it did not start")
+        if arg == "kill":
+            os.kill(j.pid, signal.SIGKILL)
+        j.sign("end")
+        check(j.until(lambda: j.mode() == j.before if arg == "race" else j.ended(), 3), "it did not end")
+        j.sign("read")
+        check(j.said(b"@reading", 3), "the child does not read")
+        check(j.until(lambda: j.mode() == j.before, 3) if arg == "kill" else not j.until(lambda: j.mode() != j.before, 0.2),
+              "the shell's terminal has " + differ(j.mode(), j.before))
+        check(j.until(j.ended, 3), "it did not end")
+        os.tcsetpgrp(j.tty, os.getpgrp())
+        j.kill()
+    elif name == "echo":                       # a key comes while the cursor position is asked for and a line read shows its text
+        j = Job(run + ["echo", arg], answers=False)
+        check(j.said(b"\x1b[6n", 5), "it did not ask")
+        if arg:
+            j.sign("asked")
+        check(j.said(b"ab", 5), "the line is not shown")
+        os.write(j.fd, b"x")
+        if check(j.said(b"<ab>", 3), "it hangs"):
+            os.write(j.fd, b"y\r")
+            check(j.finish(5) == 0 and b"<xy>" in j.out, "it ended with %s, or the key is gone" % j.code)
+    elif name == "flush":
+        j = Job(run + ["flush"], answers=False)
+        check(j.finish(8) == 0 and b"<^[5;7R>" in j.out, "it ended with %s, or did not get its answer" % j.code)
     elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
         j = Job(run + ["busy"])
         check(j.said(b"@ready"), "it did not start")
@@ -351,9 +381,9 @@ def jobs_case(name, arg):
         check(share < 10, "the other mode is there for %d %% of the time" % share)
         took = []
         for i in range(20):
-            if not check(j.until(lambda: re.search(rb"\[%d (\d+) us\]" % i, j.out), 5), "no look %d" % i):
+            if not check(j.until(lambda: re.search(rb"\[%d (-?\d+) us\]" % i, j.out), 5), "no look %d" % i):
                 break
-            took.append(int(re.search(rb"\[%d (\d+) us\]" % i, j.out)[1]))
+            took.append(int(re.search(rb"\[%d (-?\d+) us\]" % i, j.out)[1]))
             check(j.mode() == j.before, "another mode after look %d" % i)
             j.sign("k%d" % i)
         most = (sorted(took) or [0])[len(took) * 9 // 10]
@@ -361,7 +391,8 @@ def jobs_case(name, arg):
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
         pipe, how, late = arg[:4] == "cat ", arg.replace("cat ", ""), arg[:4] == "late"
-        j = Job((["sh", "-c", '"$@" | cat', "sh"] if pipe else []) + run + ["keys", "" if late else how], answers=not late)
+        alt = arg == "alt"                     # keys that begin as an answer, while one is due
+        j = Job((["sh", "-c", '"$@" | cat', "sh"] if pipe else []) + run + ["keys", "" if late or alt else how], answers=not late and not alt)
         check(j.said(b"go"), "it did not start")
         if late:                               # the terminal's answer comes when the program waits already: it is no key
             check(j.said(b"\x1b[6n"), "it did not ask")
@@ -371,7 +402,7 @@ def jobs_case(name, arg):
             check(j.until(lambda: not held(), 3), "nobody reads the answer")
             time.sleep(0.05)                   # (its wait begins again)
         want = b""
-        for key, shown in ((b"\x7f", b"[8:8]"), (b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"),
+        for key, shown in ((b"\x1b[", b"[db:5b]"), (b"A", b"[41:41]"), (b"\x1b[", b"[db:5b]"), (b"1", b"[31:31]"), (b"b", b"[42:62]"), (b"q", b"[51:71]")) if alt else ((b"\x7f", b"[8:8]"), (b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"),
                            (b"\x15", b"[55:15]"), (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
             want += shown + b"\n"
             if not check(j.until(lambda: waits(j), 3), "the terminal edits before %r" % key):
@@ -379,7 +410,11 @@ def jobs_case(name, arg):
             os.write(j.fd, key)
             if not check(j.until(lambda: j.out.count(shown) == want.count(shown), 3), "no %r" % key):
                 break
-        check(j.finish(8) == 0 and j.text().replace(b"\r\n", b"\n").endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
+        code = j.finish(8)
+        out = j.text().replace(b"\r\n", b"\n")
+        if alt:                                # (Alt+[ is Escape and [ for the console, with an answer due or not: CON-13)
+            out = out.replace(b"[1b:1b]\n[db:5b]\n", b"[db:5b]\n")
+        check(code == 0 and out.endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
     elif name == "kill" and arg == "wait":     # SIGKILL in a wait, which is raw, also after a line: nothing is left that could give the terminal back
         j = Job(run + ["idle", "ct"])
         check(j.said(b"@ready"), "it did not start")
@@ -507,6 +542,7 @@ CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
 CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("query", "pieces"), ("query", "late 0.3"), ("query", "late 2"), ("keys", "late 0.3"), ("keys", "late 2"), ("pager", "m"), ("kill", "line"), ("reattach", ""), ("kill", "wait")]
 CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
+CASES += [("gone", how) for how in ("line", "getch", "wait", "race", "kill")] + [("echo", ""), ("echo", "2"), ("flush", ""), ("keys", "alt")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 
@@ -521,7 +557,9 @@ def jobs():
             return 1 if bad else 0
         return in_shell(body)
 
-    todo = [c for c in CASES if len(sys.argv) == 4 or c[0] == sys.argv[2]]
+    which = sys.argv[2] if len(sys.argv) > 4 else "1/1"   # a name, or K/N: one part of N
+    part = re.fullmatch(r"(\d+)/(\d+)", which)
+    todo = CASES[int(part[1]) - 1::int(part[2])] if part else [c for c in CASES if c[0] == which]
     failed, running, total = 0, 0, len(todo)
     while todo or running:
         while todo and running < 4:

@@ -183,7 +183,7 @@ bool read_line(HANDLE h, ws &line)
     return true;
 }
 
-int64_t mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+int64_t mono_ms() { return (int64_t)(tt_monotonic_100ns() / 10000); }
 /* one key, without Enter, from the console (console_input.cpp), else one byte; false at the end or at `end` (mono_ms, 0: never).
  * (bug: pause and choice on a terminal waited for Enter, and choice for ever) */
 bool read_key(HANDLE h, char16_t *c, int64_t end = 0)

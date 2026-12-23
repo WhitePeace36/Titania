@@ -18,6 +18,7 @@
  * $ORIGIN) comes first; the host's library of the same soname only when there is none.
  */
 #include "titania.h"
+#include "console_session.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
@@ -34,7 +35,6 @@ __attribute__((visibility("hidden"), used)) void *tt_hostlib_resolve(long i);
 }
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp */
 
-void tt_console_exit(void);   /* console_tty.cpp */
 namespace {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void *handles[8];   /* per library, once loaded (gen_hostlibs.py: a handful) */

@@ -18,11 +18,11 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+#include "console_session.h"
 #include "nt_io.h"
 #include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
-extern void tt_console_exit(void);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"

@@ -481,7 +481,8 @@ size_t drop_answers(std::string &s, size_t shown)
     for (size_t before = s.size(), at; (at = tt_tty_answer(s, &x, &y)) != std::string::npos; before = s.size())
         if (at < shown) shown -= before - s.size();
     const size_t e = tt_tty_owes() ? s.rfind("\033[") : std::string::npos;
-    if (e != std::string::npos && s.find_first_not_of("0123456789;", e + 2) == std::string::npos) { answer_rest = s.substr(e); s.erase(e); }
+    /* (only with a digit: Alt+[ is a key of its own; bug: it came with the next one) */
+    if (e != std::string::npos && e + 2 < s.size() && s.find_first_not_of("0123456789;", e + 2) == std::string::npos) { answer_rest = s.substr(e); s.erase(e); }
     return shown < s.size() ? shown : s.size();
 }
 }   /* namespace */
@@ -489,13 +490,14 @@ size_t drop_answers(std::string &s, size_t shown)
  * edits and shows (bug: Backspace was a character of the line, and nothing was shown) */
 void tt_console_input_unread(const char *bytes, size_t n)
 {
-    QueueLock l;
+    tt::ScopedLock l(qlock);                   /* no QueueLock: its end waits for show_lock, whose holder may wait for the caller's lock (bug: deadlock) */
     std::string s(bytes, n);
     const size_t shown = drop_answers(s, n - tt_tty_took(bytes, n, false));
     take_shown(s.data(), shown);
     pending.append(s, shown);
     take_pending(false, false);
     publish_locked();
+    if (wake_due) watch_kick();                /* the watcher wakes them */
 }
 void tt_console_input_signal(void)             /* async-signal-safe */
 {
@@ -876,6 +878,7 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
     QueueLock l;
+    if (tt_tty_owes() && tt_tty_fg()) pump_locked(nullptr, true);   /* an answer that is thrown away has come (bug: the program's own one was taken for it) */
     forget_input();
     if (!is_pcon() && !headless() && tt_tty_fg()) { tcflush(0, TCIFLUSH); tt_tty_took(nullptr, 0, false); }
     publish_locked();

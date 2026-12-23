@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "console_session.h"
 #include "frame_trace.h"
 #include "prefix_tools.h"
 #include "nt_io.h"
@@ -2711,7 +2712,7 @@ static void sigterm_debug_init(void)
         if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
             sa.sa_sigaction = tt_sig_entry<[](int, siginfo_t *, void *) {
-                { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+                tt_console_exit();   /* the terminal's mode */
                 if (!tt_debug_signal_dump(SIGTERM)) {
                     struct sigaction dfl = {};
                     dfl.sa_handler = SIG_DFL;
@@ -3526,7 +3527,7 @@ int main(int argc, char **argv)
             if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
             sleep(1);
             tt_log("TITANIA_ABORT_AFTER: aborting\n");
-            { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+            tt_console_exit();   /* the terminal's mode */
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);
     }

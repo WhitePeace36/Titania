@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "console_session.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/filetime.h"
@@ -124,7 +125,6 @@ extern uint8_t *tt_peb64_shadow;
 extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx);
 #endif
 extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);
-void tt_console_exit(void);   /* console_tty.cpp */
 namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };

@@ -561,6 +561,17 @@ static void look(void)
     INPUT_RECORD r; DWORD n = 9;
     CHECK(WaitForSingleObject(in, 0) == WAIT_TIMEOUT && PeekConsoleInputW(in, &r, 1, &n) && !n && GetNumberOfConsoleInputEvents(in, &n) && !n);
 }
+/* ns that this thread was ready and had no CPU */
+static ULONGLONG queued(HANDLE f)              /* (one read, near to what is measured) */
+{
+    char s[100];
+    ULONGLONG ran, wait;
+    DWORD n;
+    if (!ReadFile(f, s, sizeof s - 1, &n, NULL)) n = 0;
+    s[n] = 0;
+    return sscanf(s, "%llu %llu", &ran, &wait) == 2 ? wait : 0;
+}
+static DWORD WINAPI typed_line(void *a) { (void)a; sign("asked"); type(L"ab\r"); read_line(NULL); return 0; }
 /* ends while a thread of it reads keys */
 static void end(const char *how)
 {
@@ -705,15 +716,23 @@ static int jobs(const char *what, const char *arg)
         say("go\n", "");
         ask("ready");
         for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
+        const HANDLE f = CreateFileA("Z:\\proc\\thread-self\\schedstat", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
         for (int i = 0; i < 20; i++) {         /* how long a look takes at most has the terminal another mode; none after it */
-            LARGE_INTEGER t[2], f;
-            QueryPerformanceFrequency(&f);
+            LARGE_INTEGER t[2], hz;
+            QueryPerformanceFrequency(&hz);
             Sleep(11);                         /* (it changes the mode every 10 ms) */
+            SetFilePointer(f, 0, NULL, FILE_BEGIN);
+            const ULONGLONG q = queued(f);
+            SetFilePointer(f, 0, NULL, FILE_BEGIN);
             QueryPerformanceCounter(&t[0]);
             look();
             QueryPerformanceCounter(&t[1]);
+            const ULONGLONG q2 = queued(f);
+            CHECK(q && q2 >= q);
+            const int others = (int)((q2 - q) / 1000);   /* (another program had the CPU) */
             if (i % 2) look();
-            sprintf(b, "%d %d us", i, (int)((t[1].QuadPart - t[0].QuadPart) * 1000000 / f.QuadPart));
+            sprintf(b, "%d %d us", i, (int)((t[1].QuadPart - t[0].QuadPart) * 1000000 / hz.QuadPart) - others);
             say("[%s]\n", b);
             sprintf(b, "k%d", i);
             sign(b);
@@ -780,6 +799,36 @@ static int jobs(const char *what, const char *arg)
         HANDLE h[2] = { start("jobs read secret"), in };
         CHECK(WaitForMultipleObjects(2, h, FALSE, 700) == WAIT_TIMEOUT);
         say("@left\n", "");
+    } else if (!strcmp(what, "gone")) {        /* ends before its child begins to read: the shell has the terminal then */
+        sprintf(b, "jobs goner %s", arg);
+        start(b);
+        SetConsoleMode(in, LINE);
+        sign("end");
+    } else if (!strcmp(what, "goner")) {
+        ask("ready");
+        sign("read");
+        SetConsoleMode(in, LINE);
+        ask("reading");
+        if (*arg == 'g') _getch();
+        else if (*arg == 'w') WaitForSingleObject(in, 20000);
+        else read_line(NULL);
+    } else if (!strcmp(what, "echo")) {        /* a line read shows its text while the first output asks for the cursor position, or as the first output */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        HANDLE t = *arg ? CreateThread(NULL, 0, typed_line, NULL, 0, NULL) : NULL;
+        if (t) { say("go\n", ""); CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); }
+        else { type(L"ab\r"); read_line(NULL); }
+        read_line(NULL);
+    } else if (!strcmp(what, "flush")) {       /* the terminal's late answer is thrown away: the next one is the program's */
+        SetConsoleMode(in, 0);
+        ask("late");
+        typed();
+        CHECK(FlushConsoleInputBuffer(in));
+        SetConsoleMode(in, 0x200 /* ENABLE_VIRTUAL_TERMINAL_INPUT */);
+        ask("own");
+        for (m = 0; m < 20 && (!m || wb[m - 1] != 'R') && WaitForSingleObject(in, 3000) == WAIT_OBJECT_0; m += n) if (!ReadConsoleW(in, wb + m, 1, &n, NULL)) break;
+        for (n = 0; n < m; n++) b[n] = wb[n] == 0x1B ? '^' : (char)wb[n];
+        b[m] = 0;
+        say("<%s>\n", b);
     } else if (!strcmp(what, "write")) {       /* two processes write lines at once */
         HANDLE h[2] = { start("jobs writer a"), start("jobs writer b") };
         CHECK(WaitForMultipleObjects(2, h, TRUE, 20000) <= 1);
@@ -840,6 +889,7 @@ int main(int argc, char **argv)
     CHECK(in != INVALID_HANDLE_VALUE);
     if (in == INVALID_HANDLE_VALUE) return 1;
     if (argc > 1 && !strcmp(argv[1], "bench")) { only = argc > 2 ? argv[2] : NULL; return bench(); }
+    if (argc > 1 && !strcmp(argv[1], "reads")) goto reads;   /* (two entries of run_tests.sh, each a few seconds; without an argument both) */
     test_pointers();
     test_ansi_records();
     test_ansi_932();
@@ -848,7 +898,7 @@ int main(int argc, char **argv)
     test_split_writes();
     test_waits();
     test_cancel();
-    test_reads();
+    if (argc < 2) reads: test_reads();
     if (!fails) printf("TEST_CONSOLE_INPUT_1440 OK\n");
     return fails != 0;
 }

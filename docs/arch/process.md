@@ -319,7 +319,8 @@ from Windows: Backspace does not take back characters that were typed before suc
 shown by the read that takes it, as conhost does; counters in the shared memory say which bytes the terminal showed
 already, and `TITANIA_TEST_TTY_WAIT` (with `TITANIA_TEST_HOOKS=1`) makes the moment between a change and the count longer.
 The last process puts the user's mode back, and so does the process a job control shell waits for, and `SIGTSTP` before it
-stops. `tt_console_exit()` does it; every way out calls it that this process takes itself: the normal exit, `__fastfail`,
+stops. When that process was the console's first one and has ended, no child of it changes the mode any more: the shell takes
+the terminal back a moment later. `tt_console_exit()` does it; every way out calls it that this process takes itself: the normal exit, `__fastfail`,
 a crash, `abort`, the debugger's end, and the signals of `tt_tty_signals`. A new `_exit` or `SIGKILL` on itself needs that
 call too, in `seh.cpp` as well as in `seh32.cpp`. `SIGKILL` from outside (also `TerminateProcess` from another process)
 runs nothing: after a read of keys or a raw wait, the next change by a process of the console puts the mode back, and

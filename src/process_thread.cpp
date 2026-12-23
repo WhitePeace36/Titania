@@ -1,6 +1,7 @@
 /* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
+#include "console_session.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
@@ -895,7 +896,7 @@ static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */
 static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) */
 {
-    { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+    tt_console_exit();   /* the terminal's mode */
     int sig = __atomic_load_n(&tt_exit_signal, __ATOMIC_ACQUIRE);
     struct sigaction old;
     /* a signal the parent made us ignore (nohup) was never replaced: keep it, the caller's _exit follows */
@@ -989,7 +990,7 @@ static void exit_teardown(int code)
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
-    { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode (console_input.cpp) */
+    tt_console_exit();   /* the terminal's mode (console_input.cpp) */
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
@@ -1398,7 +1399,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
     terminate_thread(t, code);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
-        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+        tt_console_exit();   /* the terminal's mode */
         if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
         for (;;) pause();
     }

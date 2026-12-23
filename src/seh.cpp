@@ -10,6 +10,7 @@
  * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
  */
 #include "titania.h"
+#include "console_session.h"
 #include "frame_trace.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -3630,7 +3631,7 @@ static void reraise_sigabrt(bool force_dfl)
     if (has_prev) {
         sigaction(SIGABRT, &prev, NULL);
     } else {
-        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+        tt_console_exit();   /* the terminal's mode */
         struct sigaction dfl = {};
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
@@ -4414,7 +4415,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         int fd = tt_process::tt_log_fd_cached();
         if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
         if (write(2, msg, sizeof msg - 1) < 0) {}
-        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+        tt_console_exit();   /* the terminal's mode */
         _exit(128 + sig);
     }
     /* the return to the program of a call that was stopped and given a new context (process.cpp, the program's last frame) */
@@ -4669,7 +4670,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
-        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+        tt_console_exit();   /* the terminal's mode */
         _exit((int)0xC0000409);
     }
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) {
@@ -4731,7 +4732,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         }
         if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)code);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
-        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+        tt_console_exit();   /* the terminal's mode */
         _exit((int)code);
     }
     if (tt_syscall_on_stack((uintptr_t)rsp) && (uintptr_t)ff >= 256u) {
@@ -5022,7 +5023,7 @@ static volatile sig_atomic_t fatal_crash_sig;
 static int crash_phase2_busy;
 static void crash_timeout_handler(int, siginfo_t *, void *)
 {
-    { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
+    tt_console_exit();   /* the terminal's mode */
     static const char msg[] = "titania: host crash backtrace timed out, aborting\n";
     int fd = tt_process::tt_log_fd_cached();
     if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}

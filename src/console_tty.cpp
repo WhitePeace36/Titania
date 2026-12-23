@@ -139,10 +139,11 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
 }
 int held() { int n = 0; return ioctl(0, FIONREAD, &n) || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
 bool raw(const struct termios &t) { return !(t.c_lflag & (ICANON | ECHO)); }
-int test_wait_ms;                              /* test hook: bytes come between the change of the mode and the count */
+int test_wait_ms;                              /* test hook: bytes come between the change of the mode and the count; a child reads while its parent ends */
+void test_wait() { if (test_wait_ms) { const struct timespec w = { test_wait_ms / 1000, test_wait_ms % 1000 * 1000000L }; nanosleep(&w, nullptr); } }
 uint32_t count(tt_console_tty *t, bool to_raw, uint32_t before)
 {
-    if (test_wait_ms) { const struct timespec w = { test_wait_ms / 1000, test_wait_ms % 1000 * 1000000L }; nanosleep(&w, nullptr); }
+    test_wait();
     const uint32_t n = (uint32_t)held();
     if (!to_raw) { t->typed = before; t->late = n > before ? n - before : 0; }
     else if (!n || n != t->typed + t->late) t->edited = n;   /* (the same: what was typed in raw mode the last time is still there) */
@@ -162,6 +163,20 @@ bool set_mode(tt_console_tty *t, const struct termios &now, const struct termios
     count(t, raw(m), before);
     return !raw(m) || !two || !tcsetattr(0, TCSANOW, &m);
 }
+/* the user's mode, whatever is claimed; Lock held */
+void give_back(tt_console_shm *s)
+{
+    struct termios now = {};
+    if (s->tty.ours && tt_tty_fg() && !tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
+}
+/* has the job ended for the shell? Its leader did, which was the console's first process: the shell takes the terminal back, a
+ * moment later, and a mode that a child sets until then stays for it (bug: the shell was without echo). over: the leader is on
+ * its way out; without it kill -9 ended the leader, or it had left the console before. Lock held */
+bool job_over(tt_console_shm *s)
+{
+    const uint32_t c = s->tty.creator;
+    return group == (pid_t)c && (s->tty.over || !alive(c));
+}
 /* the mode for what all processes claim now; Lock held. false: not our terminal, or not now */
 bool apply(tt_console_shm *s)
 {
@@ -169,6 +184,7 @@ bool apply(tt_console_shm *s)
     const uint32_t what = claimed(t, 0);
     const bool back = plain(s, what);
     if (back && !t->ours) return true;
+    if (job_over(s)) { give_back(s); return false; }
     struct termios now = {};
     if (!tt_tty_fg() || tcgetattr(0, &now)) return false;
     if (!t->ours) t->user = now;
@@ -178,12 +194,6 @@ bool apply(tt_console_shm *s)
     if (!set_mode(t, now, m)) return false;
     t->ours = !back;
     return true;
-}
-/* the user's mode, whatever is claimed; Lock held */
-void give_back(tt_console_shm *s)
-{
-    struct termios now = {};
-    if (s->tty.ours && tt_tty_fg() && !tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
 }
 void raise_default(int sig)
 {
@@ -239,10 +249,11 @@ void tt_tty_signals(void)
     handle(SIGTSTP, tt_sig_entry<on_stop>);
     handle(SIGCONT, tt_sig_entry<on_continue>);
 }
+static void leave(bool ends);
 /* console_output.cpp, under its lock: the process has the console with this shared memory now (-1: none) */
 void tt_tty_bind(int fd)
 {
-    tt_console_exit();
+    leave(false);
     if (fd < 0) return;
     if (!self) {
         group = getpgrp();
@@ -279,12 +290,7 @@ bool tt_tty_claim(uint32_t what)
 /* Without a line's end the terminal tells what is typed only in raw mode. Between the reads of a script that goes on it stays as
  * it is (its user could not edit the line any more), but for a program that reads keys */
 static bool may_look(tt_console_shm *s) { return __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE) != TT_TTY_LEFT || !(__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & LINE_INPUT); }
-static uint32_t now_ms()
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
-}
+static uint32_t now_ms() { return (uint32_t)(tt_monotonic_100ns() / 10000); }
 /* The terminal is asked for the cursor position (console_output.cpp). Its answer comes as if it was typed, over a slow connection
  * after the asker stopped waiting: whoever reads it takes it out (bug: the program got characters that nobody typed).
  * shortcut: none is expected after 10 s; the first ESC[n;mR until then is taken for it, also if it is a key (Shift+F3 of xterm) */
@@ -335,7 +341,7 @@ bool tt_tty_look(void)
     Lock l(s);
     __atomic_store_n(&t->looked, ms, __ATOMIC_RELAXED);
     struct termios now = {};
-    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || !tt_tty_fg() || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
+    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || job_over(s) || !tt_tty_fg() || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
     struct termios m = now;
     m.c_lflag &= ~(tcflag_t)ICANON;                                      /* (a key typed now is shown as before) */
     const bool mine = !t->ours;
@@ -385,7 +391,7 @@ void tt_tty_mode_changed(void)
 /* the process leaves the console. The last one gives the terminal back, and so does the one that a job control shell waits for:
  * the shell takes the terminal then, whoever still uses it. On every way out of the process, and in
  * FreeConsole. Async-signal-safe */
-void tt_console_exit(void)
+static void leave(bool ends)
 {
     tt_console_shm *s = console();
     if (!s) return;
@@ -400,9 +406,13 @@ void tt_console_exit(void)
         }
         set_claim(&s->tty, l.me, TT_TTY_NONE);
         if (s->tty.creator == l.me) __atomic_store_n(&s->tty.others, TT_TTY_LEFT, __ATOMIC_RELEASE);
-        if (last || (group == self && getpgid(getppid()) != group)) give_back(s);
+        const bool leader = group == self && getpgid(getppid()) != group;
+        if (ends && leader && s->tty.creator == l.me) s->tty.over = 1;
+        if (last || leader) give_back(s);
         else apply(s);
         __atomic_store_n(&bound, false, __ATOMIC_RELEASE);               /* (a thread that still reads changes nothing any more) */
     }
+    if (ends) test_wait();
     errno = e;
 }
+void tt_console_exit(void) { leave(true); }

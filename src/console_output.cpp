@@ -18,6 +18,7 @@
 #include "nt_io.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/mb_tail.h"
 #include <errno.h>
@@ -2015,12 +2016,7 @@ void tt_console_echo(const WCHAR *s, size_t n)
         struct termios m;
         if (!tcgetattr(fd, &m) && (m.c_oflag & OPOST) && (m.c_oflag & ONLCR))   /* the terminal writes the '\r', as for its own echo */
             for (size_t i; (i = t.find("\r\n")) != std::string::npos;) t.erase(i, 1);
-        for (size_t off = 0; off < t.size();) {
-            const ssize_t r = write(fd, t.data() + off, t.size() - off);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) return;
-            off += (size_t)r;
-        }
+        if (!tt_write_all_fd(fd, t.data(), t.size())) return;
         tt_console_raw = true;
         tt_console_written(fd, u, len);
         tt_console_raw = false;
