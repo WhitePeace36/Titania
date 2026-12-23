@@ -4281,6 +4281,7 @@ run "test_tokens_1440 delete (the folder gives DELETE of a file whose own DACL r
 run "test_tokens_1440 create (NtCreateToken and NtCreateTokenEx without SeCreateTokenPrivilege)" "TOKENS create OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe create
 run "test_tokens_1440 ace (AddAccessAllowedAce with damaged lists, as recorded)" "TOKENS ace OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe ace
 run "test_tokens_1440 sd (descriptors with damaged and unreadable parts, as recorded)" "TOKENS sd OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe sd
+run "test_tokens_1440 catalog (a missing catalog and a missing folder)" "TOKENS catalog OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_tokens_1440.exe catalog
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

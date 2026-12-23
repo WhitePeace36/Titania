@@ -10045,4 +10045,5 @@ src/security_sd.cpp            ^test_tokens_1440\b
 src/security_internal.h        ^test_tokens_1440\b
 src/ntdll_sec_ext.cpp          ^test_tokens_1440\b
 src/ntdll_sec_syscalls.cpp     ^test_tokens_1440\b
+src/wintrust_cat.cpp           ^test_tokens_1440\b
 tests/test_tokens_1440.c       ^test_tokens_1440\b
