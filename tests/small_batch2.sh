@@ -29,8 +29,8 @@ if [ "$2" = kmt ]; then
     R=/tmp/titania-$(id -u); mkdir -p -m 700 "$R"
     flock "$R" sleep 20 & H=$!
     sleep 0.2
-    "$T" $E kmt-held >"$P/k.txt" 2>&1 || { cat "$P/k.txt"; fail "a D3DKMT record while its lock is held: exit code $?"; }
-    kill -0 $H 2>/dev/null || { cat "$P/k.txt"; fail "a D3DKMT record waited for the lock of a stopped process"; }
+    "$T" $E kmt-held >"$P/k.txt" 2>&1 || { fail "a D3DKMT record while its lock is held: exit code $?"; cat "$P/k.txt"; }
+    kill -0 $H 2>/dev/null || { fail "a D3DKMT record waited for the lock of a stopped process"; cat "$P/k.txt"; }
     pkill -P $H; wait $H 2>/dev/null
     done_
 fi
@@ -76,7 +76,7 @@ kept >"$P/k2.txt"
 diff "$P/k1.txt" "$P/k2.txt" || fail "new hosts change the prefix (their .pid files are links to the .lock files, which hold the ids)"
 
 rm -f "$M"
-TITANIA_SERVICE=Sb2 "$T" $E query >"$P/q.txt" 2>&1 || { cat "$P/q.txt"; fail "a service's status query: exit code $?"; }
+TITANIA_SERVICE=Sb2 "$T" $E query >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }
 hosts_end
 [ -e "$M" ] || [ -e "$D" ] && fail "auto-start for a service's status query alone"
 done_
