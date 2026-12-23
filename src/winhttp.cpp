@@ -2346,9 +2346,9 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             break;
         case 79:
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
-            if (v != 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            h->revocation = true;
+            if (h->kind != K_REQUEST && h->kind != K_SESSION) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+            if (h->kind == K_SESSION || v > 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* q1440.revoke.*.WinHTTP.option_79_* */
+            if (v) h->revocation = true;
             break;
         case 100:
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
