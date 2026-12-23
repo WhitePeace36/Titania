@@ -1,7 +1,8 @@
 /* Device lists (src/fingerprint.cpp physical_disks, src/devenum.cpp):
  *   test_devices_1440.exe disks R      R: a fake host (TITANIA_FP_ROOT, made empty by the run line, TITANIA_TEST_HOOKS=1).
  *                                      The disks are listed again only when /sys/kernel/uevent_seqnum changes, and what can
- *                                      change without an event is still seen at once. */
+ *                                      change without an event is still seen at once.
+ *   test_devices_1440.exe setup        setupapi: a device's number in its class. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -11,6 +12,9 @@
 #include <devpkey.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+
+/* (not in mingw's header) */
+WINBASEAPI BOOL WINAPI SetupDiSetDevicePropertyW(HDEVINFO, SP_DEVINFO_DATA *, const DEVPROPKEY *, DEVPROPTYPE, const BYTE *, DWORD, DWORD);
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -120,11 +124,75 @@ static void disks(void)
     DRIVE(1, "DEV-B 16384");
 }
 
+/* ---- setupapi */
+DEFINE_GUID(CLS_T, 0x7ee1a440, 0x1440, 0x4d5c, 0x9a, 0x11, 0x54, 0x54, 0x44, 0x45, 0x56, 0x01);
+DEFINE_GUID(CLS_SYSTEM, 0x4d36e97d, 0xe325, 0x11ce, 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18);
+
+/* the number in a device's driver key (CM_REGISTRY_SOFTWARE), made and deleted again */
+static int driver_number(DEVINST dn)
+{
+    BYTE b[600]; ULONG got; HKEY k;
+    LONG (WINAPI *query)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryKey");
+    LONG (WINAPI *del)(HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtDeleteKey");
+    if (CM_Open_DevNode_Key(dn, KEY_READ | DELETE, 0, RegDisposition_OpenAlways, &k, CM_REGISTRY_SOFTWARE)) return -1;
+    int n = -1;
+    if (!query(k, 3 /* KeyNameInformation */, b, sizeof b - 2, &got)) {
+        ULONG l; memcpy(&l, b, 4);
+        *(WCHAR *)(b + 4 + l) = 0;
+        n = _wtoi(wcsrchr((WCHAR *)(b + 4), L'\\') + 1);
+    }
+    del(k);
+    RegCloseKey(k);
+    return n;
+}
+/* the least processor time of one question for that number */
+static ULONG64 question(DEVINST dn)
+{
+    ULONG64 best = ~0ull, a, b; HKEY k;
+    for (int i = 0; i < 30; i++) {
+        QueryThreadCycleTime(GetCurrentThread(), &a);
+        CM_Open_DevNode_Key(dn, KEY_READ, 0, RegDisposition_OpenExisting, &k, CM_REGISTRY_SOFTWARE);
+        QueryThreadCycleTime(GetCurrentThread(), &b);
+        if (b - a < best) best = b - a;
+    }
+    return best;
+}
+static void numbers(void)
+{
+    enum { N = 1000 };
+    static DEVINST dn[N];
+    DEVINST r;
+    WCHAR id[40];
+    CHECK(CM_Locate_DevNodeW(&r, NULL, 0) == CR_SUCCESS, "the root");
+    HDEVINFO s = SetupDiCreateDeviceInfoList(NULL, NULL);
+    SP_DEVINFO_DATA d = { sizeof d };
+    BOOL ok = SetupDiCreateDeviceInfoW(s, L"ROOT\\TTDEV\\FIRST", &CLS_SYSTEM, NULL, NULL, 0, &d);
+    CHECK(ok, "SetupDiCreateDeviceInfo %lx", GetLastError());
+    for (int i = 0; i < N; i++) {
+        swprintf(id, 40, L"ROOT\\TTDEV\\%04d", i);
+        CONFIGRET c = CM_Create_DevNodeW(&dn[i], id, r, CM_CREATE_DEVNODE_NORMAL);
+        CHECK(c == CR_SUCCESS, "device %d: %lu", i, c);
+        if (c) return;
+    }
+    int first = driver_number(dn[0]), last = driver_number(dn[N - 1]);
+    CHECK(first >= 0 && last == first + N - 1, "numbers %d to %d", first, last);
+    ULONG64 one = question(dn[0]), many = question(dn[N - 1]);
+    printf("one question: device 0 %I64u, device %d %I64u cycles\n", one, N - 1, many);
+    CHECK(many < one * 4, "the number is counted again for each question");
+    /* the device before them leaves the class: they move up */
+    ok = SetupDiSetDevicePropertyW(s, &d, &DEVPKEY_Device_ClassGuid, DEVPROP_TYPE_GUID, (BYTE *)&CLS_T, sizeof CLS_T, 0);
+    CHECK(ok, "SetupDiSetDeviceProperty %lx", GetLastError());
+    int now = driver_number(dn[N - 1]);
+    CHECK(now == last - 1 && driver_number(dn[0]) == first - 1, "the last is %d, it was %d", now, last);
+    SetupDiDestroyDeviceInfoList(s);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "disks")) { root = argv[2]; disks(); }
-    else { printf("usage: disks ROOT\n"); return 2; }
+    else if (argc > 1 && !strcmp(argv[1], "setup")) { numbers(); }
+    else { printf("usage: disks ROOT | setup\n"); return 2; }
     printf(fails ? "%d checks failed\n" : "TEST_DEVICES_1440 OK\n", fails);
     return fails != 0;
 }

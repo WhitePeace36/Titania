@@ -202,6 +202,8 @@ struct Node {
     std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
     std::shared_ptr<const UsbDevInfo> usb; /* K_USBDEV discovered via sysfs USB enumeration */
     DWORD devinst = 0;            /* lazy monotonic DEVINST handle (root = 1, located/created >= 2) */
+    int ordinal = 0;              /* class_ordinal's answer, right while ordinal_gen == classes_gen */
+    uint32_t ordinal_gen = 0;
 };
 struct CustomIface {
     int ni;
@@ -336,6 +338,7 @@ void scan_usb_devices(std::vector<UsbDevInfo> &out)
 
 pthread_mutex_t nodes_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Node> nodes;
+uint32_t classes_gen = 1;   /* nodes_lock: raised where a node there is may get another class (class_ordinal) */
 std::vector<CustomIface> custom_ifaces;
 
 const char BT_HID_UUID[] = "{00001124-0000-1000-8000-00805f9b34fb}";
@@ -532,6 +535,7 @@ void sync_nodes(bool force = false)
     bool need_seed = false;
     {
     tt::ScopedLock l(nodes_lock);
+    classes_gen++;
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) { nodes[i].present = false; if (nodes[i].kind == K_USBDEV) nodes[i].usb.reset(); }
     for (int di = 0; di < n; di++) {
@@ -1191,9 +1195,17 @@ tt_display_driver node_driver(const Node &n)
 /* the node's number among the nodes of its setup class: its driver key (...\\Class\\{class}\\NNNN) */
 int class_ordinal(int ni)
 {
+    uint32_t gen;
+    {
+        tt::ScopedLock l(nodes_lock);
+        gen = classes_gen;
+        if (nodes[ni].ordinal_gen == gen) return nodes[ni].ordinal;
+    }
     Info mine; node_info(node_copy(ni), mine);
     int k = 0;
     for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (tt_guid_eq(o.cls, mine.cls)) k++; }
+    tt::ScopedLock l(nodes_lock);
+    nodes[ni].ordinal = k; nodes[ni].ordinal_gen = gen;
     return k;
 }
 void seed_builtin_nodes()
@@ -3678,7 +3690,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 1 /* REG_SZ */, (const BYTE *)w.data(), wn * 2);
                 if (r == 0 && k.pid == 10) {
                     tt::ScopedLock l(nodes_lock);
-                    if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) nodes[ni].custom_cls = g;
+                    if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) { nodes[ni].custom_cls = g; classes_gen++; }
                 }
             } else {
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, reg_sp->reg_type, buf, size);
