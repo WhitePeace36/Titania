@@ -1,6 +1,6 @@
 /* What CloseHandle, CancelIoEx and the end of a thread promise about asynchronous I/O that completes at that very
- * moment: nothing of it is written afterwards, and a closed file is closed (share mode, delete on close), whichever
- * completer still holds the object.
+ * moment: nothing of it is written afterwards, and a closed file is closed (share mode, delete on close, byte-range
+ * locks), whichever completer still holds the object.
  * argv: loops [ring]   8 threads, no hook: LockFileEx and ReadDirectoryChangesW completions, then CloseHandle
  *       rings [ring]   reads from the page cache start one io_uring thread, reads through the ring several
  *       paused [ring]  TITANIA_TEST_IO_PAUSE=20,20 (test hook): each completer pauses 20 ms before it publishes a completion
@@ -35,9 +35,9 @@ static void run_threads(LPTHREAD_START_ROUTINE fn, const char *what)
 }
 
 /* ---- loops ---- */
-static volatile LONG g_shared, g_dir_busy, g_rounds;
+static volatile LONG g_shared, g_locked, g_dir_busy, g_rounds;
 
-/* a waiting LockFileEx is granted, its handle closes: the file is closed */
+/* a waiting LockFileEx is granted, its handle closes: the file is closed and unlocked */
 static DWORD WINAPI lock_thread(LPVOID param)
 {
     char p[MAX_PATH + 16];
@@ -61,7 +61,10 @@ static DWORD WINAPI lock_thread(LPVOID param)
             CHECK(GetLastError() == ERROR_SHARING_VIOLATION, "lock: reopen");
             InterlockedIncrement(&g_shared);
             Sleep(2);
-        } else CloseHandle(f3);
+        } else {
+            if (!LockFile(f3, 0, 0, 16, 0)) InterlockedIncrement(&g_locked);
+            CloseHandle(f3);
+        }
     }
     CloseHandle(ev);
     DeleteFileA(p);
@@ -102,6 +105,7 @@ static void test_loops(void)
 {
     run_threads(lock_thread, "lock");
     CHECK(!g_shared, "lock: %ld of %ld files were still open after CloseHandle", (long)g_shared, (long)g_rounds);
+    CHECK(!g_locked, "lock: %ld of %ld files were still locked after CloseHandle", (long)g_locked, (long)g_rounds);
     run_threads(dir_thread, "dir");
     CHECK(!g_dir_busy, "dir: %ld directories were still open after CloseHandle", (long)g_dir_busy);
 }

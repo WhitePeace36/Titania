@@ -108,6 +108,7 @@ bool tt_pipe_dir_no_slash_has(const tt_object *o)
 }
 
 extern void tt_share_close(tt_object *o);
+extern void tt_flocks_release(tt_object *o);
 extern bool tt_share_delete_pending(tt_object *o, nlink_t nlink);
 extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
 /* releases the share mode and deletes the file of a delete-on-close handle (needs the fd); a second call finds nothing */
@@ -140,6 +141,7 @@ static pthread_rwlock_t &share_use_of(const tt_object *o) { return share_use[((u
  * again could fail with ERROR_SHARING_VIOLATION, and a delete-on-close file still existed). */
 void tt_file_last_close(tt_object *o)
 {
+    if (o->u.file.locks) tt_flocks_release(o);   /* its byte-range locks too (bug: the file opened again was still locked) */
     if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) == 1) { file_cleanup(o); return; }   /* the closing handle's: no other call */
     tt::ScopedWrLock l(share_use_of(o));
     file_cleanup(o);
@@ -180,7 +182,6 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.link == TT_FILE_LINK) tt_reparse_handle_close(o);
         file_cleanup(o);   /* an object that never had a handle */
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
-        extern void tt_flocks_release(tt_object *);
         if (o->u.file.locks) tt_flocks_release(o);
         extern void tt_nt_dir_object_destroyed(tt_object *o);
         tt_nt_dir_object_destroyed(o);
