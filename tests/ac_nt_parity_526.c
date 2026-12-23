@@ -6,7 +6,8 @@
  *     ReadFile / NtReadFile, NtQuery/SetInformationFile, NtQueryDirectoryFile, NtNotifyChangeDirectoryFile,
  *     ReadDirectoryChangesW, NtLockFile, and EVENT_MODIFY_STATE on optional Event handles)
  *  5. NtSetInformationThread unknown / query-only ThreadInformationClass -> STATUS_INVALID_INFO_CLASS (0xC0000003)
- *  6. NtWaitForSingleObject / NtWaitForMultipleObjects / WaitForSingleObject on non-waitable object types & SYNCHRONIZE
+ *  6. NtWaitForSingleObject / NtWaitForMultipleObjects / WaitForSingleObject on non-waitable object types & SYNCHRONIZE;
+ *     a section with SYNCHRONIZE is always signaled, in all 11 wait functions
  *  7. OBJECT_ATTRIBUTES Length / Attributes validation of the Nt create and open calls (topic 579)
  */
 #include <windows.h>
@@ -455,14 +456,36 @@ static void test_non_waitable_objects(void)
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
     CHECK(sec != NULL, "sec");
     if (sec) {
-        /* the handle has no SYNCHRONIZE right: refused before its type is looked at (Windows 10.0.26100: this test's
-         * old lines 444, 446 and 448, x64; the 32-bit run ended before them, so nothing is recorded for i386) */
-        const NTSTATUS sec_st = sizeof(void *) == 8 ? ST_ACCESS_DENIED : ST_OBJECT_TYPE_MISMATCH;
-        CHECK(pNtWaitForSingleObject(sec, FALSE, &z) == sec_st, "wait section single");
+        /* the handle has no SYNCHRONIZE right (Windows 10.0.26100, sweep192 q1440.notwait.CreateFileMappingW.*, both) */
+        CHECK(pNtWaitForSingleObject(sec, FALSE, &z) == ST_ACCESS_DENIED, "wait section single");
         HANDLE hs[2] = { ev, sec };
-        CHECK(pNtWaitForMultipleObjects(2, hs, 1 /* WaitAny */, FALSE, &z) == sec_st, "wait section multi");
+        CHECK(pNtWaitForMultipleObjects(2, hs, 1 /* WaitAny */, FALSE, &z) == ST_ACCESS_DENIED, "wait section multi");
         SetLastError(0);
-        CHECK(WaitForSingleObject(sec, 0) == WAIT_FAILED && GetLastError() == (sizeof(void *) == 8 ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE), "WFSO section");
+        CHECK(WaitForSingleObject(sec, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED, "WFSO section");
+        /* with the right it is always signaled (sweep192 q1440.notwait.section_with_SYNCHRONIZE.*, both) */
+        HANDLE sync = NULL, unset = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(DuplicateHandle(GetCurrentProcess(), sec, GetCurrentProcess(), &sync, SYNCHRONIZE | FILE_MAP_READ, FALSE, 0) && sync && unset, "section with SYNC");
+        NTSTATUS (WINAPI *signal_wait)(HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSignalAndWaitForSingleObject");
+        DWORD (WINAPI *msg_wait)(DWORD, const HANDLE *, BOOL, DWORD, DWORD) = (void *)GetProcAddress(LoadLibraryA("user32.dll"), "MsgWaitForMultipleObjects");
+        CHECK(signal_wait && msg_wait, "exports");
+        const HANDLE first[2] = { sync, ev }, second[2] = { ev, sync }, only[2] = { unset, sync };
+        CHECK(pNtWaitForSingleObject(sync, FALSE, &z) == 0, "NtWaitForSingleObject");
+        CHECK(pNtWaitForMultipleObjects(2, second, 1, FALSE, &z) == 0, "NtWaitForMultipleObjects any, after a set event");
+        CHECK(pNtWaitForMultipleObjects(2, first, 1, FALSE, &z) == 0, "NtWaitForMultipleObjects any, before a set event");
+        CHECK(pNtWaitForMultipleObjects(2, only, 1, FALSE, &z) == 1, "NtWaitForMultipleObjects any, the section ends the wait");
+        CHECK(pNtWaitForMultipleObjects(2, second, 0, FALSE, &z) == 0, "NtWaitForMultipleObjects all");
+        CHECK(signal_wait(unset, sync, FALSE, &z) == 0 && WaitForSingleObject(unset, 0) == 0, "NtSignalAndWaitForSingleObject");
+        ResetEvent(unset);
+        SetLastError(0x1234);
+        CHECK(WaitForSingleObject(sync, 0) == 0, "WaitForSingleObject");
+        CHECK(WaitForSingleObjectEx(sync, 0, TRUE) == 0, "WaitForSingleObjectEx");
+        CHECK(WaitForMultipleObjects(2, second, FALSE, 0) == 0, "WaitForMultipleObjects any");
+        CHECK(WaitForMultipleObjects(2, second, TRUE, 0) == 0, "WaitForMultipleObjects all");
+        CHECK(msg_wait(2, second, FALSE, 0, QS_ALLINPUT) == 0, "MsgWaitForMultipleObjects");
+        CHECK(SignalObjectAndWait(unset, sync, 0, FALSE) == 0 && WaitForSingleObject(unset, 0) == 0, "SignalObjectAndWait");
+        CHECK(GetLastError() == 0x1234, "last error %lu", GetLastError());
+        CloseHandle(unset);
+        CloseHandle(sync);
         CloseHandle(sec);
     }
 

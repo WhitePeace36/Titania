@@ -2649,15 +2649,15 @@ static TT_AI bool handle_has_right(HANDLE h, DWORD right)
     return __builtin_expect(!a || (a & right) != 0, 1);
 }
 /* Waitable NT object types: dispatcher objects (Event, Mutant, Semaphore, Timer, Thread, Process,
- * File/Socket, IoCompletion) plus waitable custom objects (Job, DebugObject, KeyedEvent with
- * ObpDefaultObject, console screen buffer, mailslot, HTTP request queue). Non-waitable types
- * (Key, Section/Mapping, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
+ * File/Socket, IoCompletion), sections (always signaled, as KeyedEvent: ObpDefaultObject) plus waitable
+ * custom objects (Job, DebugObject, KeyedEvent, console screen buffer, mailslot, HTTP request queue).
+ * Non-waitable types (Key, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
  * with STATUS_OBJECT_TYPE_MISMATCH / STATUS_INVALID_HANDLE instead of returning signaled. */
 static TT_AI bool obj_waitable(const tt_object *o)
 {
     constexpr uint32_t mask = (1u << TT_OBJ_FILE) | (1u << TT_OBJ_EVENT) | (1u << TT_OBJ_MUTEX) |
                               (1u << TT_OBJ_SEMAPHORE) | (1u << TT_OBJ_THREAD) | (1u << TT_OBJ_PROCESS) |
-                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET);
+                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET) | (1u << TT_OBJ_MAPPING);
     unsigned t = (unsigned)o->type;
     if (__builtin_expect(t < 32 && ((mask >> t) & 1u), 1)) return true;
     if (t == TT_OBJ_CUSTOM) {

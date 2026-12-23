@@ -9386,3 +9386,5 @@ src/util/fd_sync.h             ^(files|arc_ntremoveio_536)\b
 tests/syncfail.c               ^files\b
 tests/tasksched_peer.py        ^(services|tasksched)\b
 tests/fake_xusb.py             ^xusb\b
+src/sync.cpp               ^ac_nt_parity_526\b
+src/security.cpp           ^realgame_arc_probe_496\b
