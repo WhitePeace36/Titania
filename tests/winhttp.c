@@ -512,8 +512,8 @@ static void async_tests(void)
      * complete synchronously inline (and cap recursion depth <= 5) so the caller's stack buffer is still live
      * when data is copied and when READ_COMPLETE runs. */
     {
-        struct bdo_stack_ctx sc;
-        memset(&sc, 0, sizeof sc);
+        /* one context per request, for good: the callbacks around the last one still unwind after `done` */
+        static struct bdo_stack_ctx sc, sc1;
         sc.done = CreateEventW(NULL, TRUE, FALSE, NULL);
         sc.chunk_cap = 16384;
         HINTERNET ss = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
@@ -528,16 +528,15 @@ static void async_tests(void)
         WinHttpCloseHandle(rr);
 
         /* Also exercise recursion-limit breaking with 1-byte reads on a 64-byte body (mirrors winhttp:notification) */
-        memset(&sc, 0, sizeof sc);
-        sc.done = CreateEventW(NULL, TRUE, FALSE, NULL);
-        sc.chunk_cap = 1;
+        sc1.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        sc1.chunk_cap = 1;
         rr = get(cc, L"GET", L"/big?n=64");
         WinHttpSetStatusCallback(rr, bdo_stack_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
-        CHECK(WinHttpSendRequest(rr, NULL, 0, NULL, 0, 0, (DWORD_PTR)&sc), "bdo 1-byte recursion send");
-        CHECK(WaitForSingleObject(sc.done, 15000) == WAIT_OBJECT_0 && !sc.err && sc.total == 64 && !sc.bad &&
-              sc.inline_reads > 0 && sc.deferred_breaks > 0 && sc.max_depth <= 6,
+        CHECK(WinHttpSendRequest(rr, NULL, 0, NULL, 0, 0, (DWORD_PTR)&sc1), "bdo 1-byte recursion send");
+        CHECK(WaitForSingleObject(sc1.done, 15000) == WAIT_OBJECT_0 && !sc1.err && sc1.total == 64 && !sc1.bad &&
+              sc1.inline_reads > 0 && sc1.deferred_breaks > 0 && sc1.max_depth <= 6,
               "bdo 1-byte recursion: err=%lu total=%lu bad=%lu inline=%lu deferred=%lu max_depth=%lu",
-              sc.err, sc.total, sc.bad, sc.inline_reads, sc.deferred_breaks, sc.max_depth);
+              sc1.err, sc1.total, sc1.bad, sc1.inline_reads, sc1.deferred_breaks, sc1.max_depth);
         WinHttpCloseHandle(rr);
         WinHttpCloseHandle(cc);
         WinHttpCloseHandle(ss);
