@@ -725,7 +725,33 @@ DWORD tt_file_get_attrs_w(const WCHAR *p)
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
- * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
+ * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. u: the host path (st: its stat), 0 or the Win32 error */
+static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
+{
+    if (a == 0x80) a = 0;
+    bool dir = S_ISDIR(st.st_mode);
+    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
+    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
+    bool unlock = !dir && !(st.st_mode & S_IWUSR);
+    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) return tt_errno_to_win(errno);
+    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
+    char v[16];
+    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
+    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
+    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
+    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
+    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) return tt_errno_to_win(errno);
+    if (xe && xe != ENOTSUP && xe != EPERM) return tt_errno_to_win(xe);   /* no xattrs: mode bits only */
+    return 0;
+}
+/* by descriptor: whatever the file is called */
+DWORD tt_fd_attrs_set(int fd, DWORD a)
+{
+    char p[32];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return fstat(fd, &st) ? tt_errno_to_win(errno) : set_host_attrs(p, st, a);
+}
 static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -749,22 +775,10 @@ static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
         }
         if (stat(u, &st)) { tt_set_last_error(name_error(p, tt_path_error(u, errno))); free(u); return FALSE; }
     }
-    if (a == 0x80) a = 0;
-    bool dir = S_ISDIR(st.st_mode);
-    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
-    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
-    bool unlock = !dir && !(st.st_mode & S_IWUSR);
-    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
-    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
-    char v[16];
-    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
-    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
-    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
-    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
-    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    const DWORD e = set_host_attrs(u, st, a);
     free(u);
-    if (xe && xe != ENOTSUP && xe != EPERM) { tt_set_last_error(tt_errno_to_win(xe)); return FALSE; }   /* no xattrs: mode bits only */
-    return TRUE;
+    if (e) tt_set_last_error(e);
+    return !e;
 }
 BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a)
 {

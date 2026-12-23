@@ -2214,13 +2214,8 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 if (tt_handle_name(o.get(), &cur))
                     tt_link_attrs_set(cur.c_str(), nullptr, bi.Attributes & ~0x10u);
             } else {
-                extern bool tt_fd_path(int fd, std::string *out);
-                extern BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a);
-                std::string cur;
-                if (tt_fd_path(o->u.file.fd, &cur)) {
-                    std::u16string wn = win_name(cur);
-                    if (!tt_set_file_attrs_w((const WCHAR *)wn.c_str(), bi.Attributes & ~0x10u)) return io->Status = win32_to_status(tt_get_last_error());
-                }
+                extern DWORD tt_fd_attrs_set(int fd, DWORD a);   /* file_path.cpp (bug: through the file's name, "foo." changed its neighbour "foo") */
+                if (DWORD e = tt_fd_attrs_set(o->u.file.fd, bi.Attributes & ~0x10u)) return io->Status = win32_to_status(e);
             }
         }
         break;
