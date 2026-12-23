@@ -10044,3 +10044,8 @@ src/util/file_sources.h        ^test_start_steam_1440\b
 src/steam.cpp                  ^(test_start_steam_1440|wave_1264_steam_svc_exit)\b
 src/rstrtmgr.cpp               ^(test_start_steam_1440|test_p6b_pfr_rm_fs_1440)\b
 src/unixlib.cpp                ^unixcall\b
+# test_devices_1440: the disk list is kept between device events; driver numbers, setupapi flags
+src/fingerprint.cpp            ^test_devices_1440\b
+src/diskdev.cpp                ^test_devices_1440\b
+src/devenum.cpp                ^test_devices_1440\b
+tests/test_devices_1440.c      ^test_devices_1440\b

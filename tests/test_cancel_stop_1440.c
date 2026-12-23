@@ -779,6 +779,7 @@ static void run_start(void)
 /* after `hooks`: calls that start a thread of the runtime with one of its locks held */
 static void CALLBACK time_cb(UINT i, UINT m, DWORD_PTR u, DWORD_PTR a, DWORD_PTR b) { (void)i; (void)m; (void)u; (void)a; (void)b; }
 static BOOL WINAPI ctrl_cb(DWORD t) { (void)t; return FALSE; }
+static DWORD CALLBACK dev_cb(HCMNOTIFICATION n, void *c, CM_NOTIFY_ACTION a, PCM_NOTIFY_EVENT_DATA e, DWORD l) { (void)n; (void)c; (void)a; (void)e; (void)l; return 0; }
 static void starts(const char *what, BOOL ok)
 {
     CHECK(ok, "%s", what);
@@ -799,6 +800,13 @@ static void run_starts(void)
     timeKillEvent(id);
     starts("timeSetEvent", id != 0);
     starts("SetConsoleCtrlHandler", SetConsoleCtrlHandler(ctrl_cb, TRUE));
+    CM_NOTIFY_FILTER nf = { sizeof nf, CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE };
+    HCMNOTIFICATION note;
+    region(22, 0);   /* the watcher's first start fails: the next registration starts it (bug: never again) */
+    CHECK(CM_Register_Notification(&nf, NULL, dev_cb, &note) == CR_SUCCESS, "CM_Register_Notification, no thread");
+    region(21, 1);   /* (used up by the next thread start) */
+    starts("CM_Register_Notification", CM_Register_Notification(&nf, NULL, dev_cb, &note) == CR_SUCCESS);
+    CHECK(!region(24, 0), "the device watcher is not started again");
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &b) == S_OK, "CreateStreamOnHGlobal");
     starts("CoMarshalInterface", CoMarshalInterface(a, &IID_IStream, (IUnknown *)b, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL) == S_OK);

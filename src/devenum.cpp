@@ -202,6 +202,8 @@ struct Node {
     std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
     std::shared_ptr<const UsbDevInfo> usb; /* K_USBDEV discovered via sysfs USB enumeration */
     DWORD devinst = 0;            /* lazy monotonic DEVINST handle (root = 1, located/created >= 2) */
+    int ordinal = 0;              /* class_ordinal's answer, right while ordinal_gen == classes_gen */
+    uint32_t ordinal_gen = 0;
 };
 struct CustomIface {
     int ni;
@@ -336,6 +338,7 @@ void scan_usb_devices(std::vector<UsbDevInfo> &out)
 
 pthread_mutex_t nodes_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Node> nodes;
+uint32_t classes_gen = 1;   /* nodes_lock: raised where a node there is may get another class (class_ordinal) */
 std::vector<CustomIface> custom_ifaces;
 
 const char BT_HID_UUID[] = "{00001124-0000-1000-8000-00805f9b34fb}";
@@ -532,6 +535,7 @@ void sync_nodes(bool force = false)
     bool need_seed = false;
     {
     tt::ScopedLock l(nodes_lock);
+    classes_gen++;
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) { nodes[i].present = false; if (nodes[i].kind == K_USBDEV) nodes[i].usb.reset(); }
     for (int di = 0; di < n; di++) {
@@ -1191,9 +1195,17 @@ tt_display_driver node_driver(const Node &n)
 /* the node's number among the nodes of its setup class: its driver key (...\\Class\\{class}\\NNNN) */
 int class_ordinal(int ni)
 {
+    uint32_t gen;
+    {
+        tt::ScopedLock l(nodes_lock);
+        gen = classes_gen;
+        if (nodes[ni].ordinal_gen == gen) return nodes[ni].ordinal;
+    }
     Info mine; node_info(node_copy(ni), mine);
     int k = 0;
     for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (tt_guid_eq(o.cls, mine.cls)) k++; }
+    tt::ScopedLock l(nodes_lock);
+    nodes[ni].ordinal = k; nodes[ni].ordinal_gen = gen;
     return k;
 }
 void seed_builtin_nodes()
@@ -2832,7 +2844,8 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     if (!g && !(flags & DIGCF_ALLCLASSES)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if ((flags & 1u /* DIGCF_DEFAULT */) && !(flags & DIGCF_DEVICEINTERFACE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
-    if (flags & ~0x1Fu) { tt_set_last_error(0xE000021Au /* ERROR_INVALID_FILTER_DRIVER / invalid flags */); return INVALID_HANDLE_VALUE; }
+    /* unknown bits are ignored; every bit set and no class: no default interface (Windows 11: run18 sweep261) */
+    if (!g && (flags & 0x1Fu) == 0x1Fu) { tt_set_last_error(0xE000021Au /* ERROR_NO_DEFAULT_DEVICE_INTERFACE */); return INVALID_HANDLE_VALUE; }
     if (g && !tt_mem_readable(g, sizeof(GUID))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (has_enum) {
         if (flags & DIGCF_DEVICEINTERFACE) {
@@ -3678,7 +3691,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 1 /* REG_SZ */, (const BYTE *)w.data(), wn * 2);
                 if (r == 0 && k.pid == 10) {
                     tt::ScopedLock l(nodes_lock);
-                    if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) nodes[ni].custom_cls = g;
+                    if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) { nodes[ni].custom_cls = g; classes_gen++; }
                 }
             } else {
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, reg_sp->reg_type, buf, size);
@@ -4384,9 +4397,11 @@ static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWO
     free(wi);
     return ok;
 }
+/* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY; 40h and 80h: whether Windows refuses them is not recorded */
+constexpr DWORD DI_INSTALLCLASS_FLAGS = 0x038002C8;
 static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD flags, HANDLE queue)
 {
-    if (flags & ~0x018000C8u /* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY */) {
+    if (flags & ~DI_INSTALLCLASS_FLAGS) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
@@ -4451,7 +4466,7 @@ static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD fl
 }
 static WINAPI BOOL tt_SetupDiInstallClassA(HWND hwnd, const char *inf, DWORD flags, HANDLE queue)
 {
-    if (flags & ~0x018000C8u) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags & ~DI_INSTALLCLASS_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *wi = tt_acp2w(inf, -1);
@@ -5648,7 +5663,7 @@ static WINAPI BOOL tt_SetupDiCallClassInstaller(DWORD dif, HANDLE h, SP_DEVINFO_
         if (!load_installer_entry(cs, "CoDeviceInstall", m, fn)) continue;
         COINSTALLER_CTX_ ctx = { FALSE, 0, nullptr };
         DWORD rc = ((coinst_fn)fn)(dif, h, dev, &ctx);
-        if (rc == 0xE000022Eu /* ERROR_DI_POSTPROCESSING_REQUIRED */) {
+        if (rc == 0xE0000226u /* ERROR_DI_POSTPROCESSING_REQUIRED */) {
             cos.push_back({ m, (coinst_fn)fn, ctx, true });
         } else if (rc == 0) {
             if (fl) fl(m);
@@ -7270,7 +7285,7 @@ std::vector<Notif *> notifs;
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
 uintptr_t next_devnotify_id = DEVNOTIFY_ID_BASE;   /* atomic; +4 per registration, eliminates raw-ptr ABA */
 DWORD watcher_tid;            /* atomic */
-bool watcher_started;
+bool watcher_started;         /* atomic */
 pthread_once_t baseline_once = PTHREAD_ONCE_INIT;
 int kick_fd = -1;             /* atomic: written by tt_devenum_kick, read by the watcher */
 
@@ -7808,28 +7823,30 @@ WINAPI DWORD watcher(void *)
     close(in);
     return 0;
 }
-void ensure_watcher_locked()
+/* (called without notif_lock) */
+void ensure_watcher()
 {
-    if (!watcher_started) {
-        watcher_started = true;
-        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        __atomic_store_n(&kick_fd, fd, __ATOMIC_RELEASE);
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        auto pCt = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-        auto pCh = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        HANDLE t = pCt ? pCt(NULL, 0, watcher, NULL, 0, NULL) : NULL;
-        if (t && pCh) pCh(t);
+    if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE)) return;
+    tt_nosuspend_enter();   /* a caller terminated in here would leave the flag without a thread */
+    if (!__atomic_exchange_n(&watcher_started, true, __ATOMIC_ACQ_REL)) {
+        if (__atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE) < 0) __atomic_store_n(&kick_fd, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
+        DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+        HANDLE t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
+        if (t) tt_handle_close(t);
+        else __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);   /* the next call tries again */
     }
+    tt_nosuspend_leave();
 }
 Notif *add_notif(Notif *n)
 {
     /* Run baseline() exactly once before any registration is added or watcher starts so concurrent
      * first callers cannot race and clobber n.notified after watcher begins. */
     pthread_once(&baseline_once, [] { baseline(); });
-    tt::ScopedLock l(notif_lock);
-    notifs.push_back(n);
-    ensure_watcher_locked();
+    {
+        tt::ScopedLock l(notif_lock);
+        notifs.push_back(n);
+    }
+    ensure_watcher();
     return n;
 }
 bool remove_notif(Notif *n)
@@ -8138,8 +8155,7 @@ void tt_devnotify_window_destroyed(HWND hwnd)
 void tt_devnotify_ensure_watcher(void)
 {
     pthread_once(&baseline_once, [] { baseline(); });
-    tt::ScopedLock l(notif_lock);
-    ensure_watcher_locked();
+    ensure_watcher();
 }
 
 /* monitors changed: let the watcher rescan and notify (callable from native threads) */

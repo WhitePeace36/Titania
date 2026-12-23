@@ -125,12 +125,20 @@ static std::string trim(std::string s)
     size_t i = 0; while (i < s.size() && (unsigned char)s[i] <= ' ') i++;
     return s.substr(i);
 }
+/* udev's file about a disk and which version of it was read ("" for none): udev writes it some time after the kernel's event */
+struct udev_file { std::string path, version; };
+static std::string version_of(const std::string &path)
+{
+    struct stat st;
+    if (stat(path.c_str(), &st)) return "";
+    return std::to_string(st.st_ino) + "." + std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+}
 /* The disk's own serial, wherever Linux shows it to a user: NVMe and some SCSI (device/serial), virtio-blk
  * (serial), the SCSI unit serial page (device/vpd_pg80: SATA through libata), udev's database. Without
  * one (a virtual disk): a value from the machine and the disk's model and size, never from its kernel
  * name, which follows the probe order (bug: "disk" + sda/sdb, so two disks swapped serials when they
  * were found in the other order). */
-std::string disk_serial(const std::string &n)
+static std::string disk_serial(const std::string &n, udev_file *udev)
 {
     std::string base = "/sys/block/" + n;
     std::string s = trim(read_line(base + "/device/serial"));
@@ -146,6 +154,7 @@ std::string disk_serial(const std::string &n)
         std::string dev = read_line(base + "/dev");   /* "major:minor" */
         if (!dev.empty()) {
             std::string p = fp_root() + "/run/udev/data/b" + dev;
+            *udev = { p, version_of(p) };
             if (FILE *f = fopen(p.c_str(), "re")) {
                 char line[512];
                 while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_SERIAL_SHORT=", 18)) { s = trim(line + 18); break; }
@@ -157,6 +166,7 @@ std::string disk_serial(const std::string &n)
     if (s.empty()) s = hex(machine_hash(("disk:" + trim(read_line(base + "/device/model")) + ":" + read_line(base + "/size")).c_str()), 16);
     return s;
 }
+std::string disk_serial(const std::string &n) { udev_file u; return disk_serial(n, &u); }
 /* The disk (kernel name) holding the prefix's drive_c: the mount drive_c is on (/proc/self/mountinfo, the longest
  * mount point above it), its source device, through partitions and device-mapper (LUKS, LVM) to the disk */
 static std::string mi_unescape(const std::string &f)
@@ -246,11 +256,43 @@ bool disk_removable(const std::string &n)
     return usb;
 }
 std::string disk_instance(const std::string &n) { return hex(fnv(disk_serial(n), fnv("disk-instance")), 8); }
+static void read_medium(disk &d)
+{
+    std::string base = "/sys/block/" + d.name;
+    d.size = (unsigned long long)atoll(read_line(base + "/size").c_str()) * 512;
+    d.sector = (unsigned)atoi(read_line(base + "/queue/logical_block_size").c_str());
+    if (d.sector < 512 || d.sector > 65536 || (d.sector & (d.sector - 1))) d.sector = 512;
+}
+/* the last list and the kernel's event number it is from: a disk that comes, goes or changes raises that number */
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::string kept_event;
+static std::vector<disk> kept;
+static std::vector<udev_file> kept_udev;
+static bool kept_disks(const std::string &event, std::vector<disk> &out)
+{
+    std::vector<udev_file> udev;
+    {
+        tt::ScopedLock l(kept_lock);
+        if (event.empty() || event != kept_event) return false;
+        out = kept; udev = kept_udev;
+    }
+    for (auto &u : udev) if (version_of(u.path) != u.version) return false;
+    for (auto &d : out) if (d.removable || !d.size) {   /* a size that was 0 changes without an event */
+        disk now = d;
+        read_medium(now);
+        if (now.size != d.size || now.sector != d.sector) return false;
+    }
+    return !out.empty();
+}
 /* The physical disks in PHYSICALDRIVE order (programs read drive 0's serial): the disk drive_c is on, then fixed
  * disks, then removable and USB ones, each by serial (bug: by kernel name, so a USB stick probed as sda became
  * drive 0 and nvme0n1/nvme1n1 could swap between boots). One list for WMI and \\.\PhysicalDriveN. */
 std::vector<disk> physical_disks()
 {
+    const std::string event = read_line("/sys/kernel/uevent_seqnum");   /* (before the list; "" in some sandboxes: nothing is kept) */
+    std::vector<disk> out;
+    if (kept_disks(event, out)) return out;
+    out.clear();
     __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     std::vector<std::string> names;
     if (DIR *d = opendir(host_path("/sys/block").c_str())) {
@@ -263,11 +305,15 @@ std::vector<disk> physical_disks()
         closedir(d);
     }
     std::string sys = system_disk();
-    struct dk { int rank; std::string serial, name; };
+    struct dk { int rank; std::string serial, name; udev_file udev; };
     std::vector<dk> keyed;
-    for (auto &n : names) keyed.push_back({ n == sys ? 0 : disk_removable(n) ? 2 : 1, disk_serial(n), n });
+    for (auto &n : names) {
+        dk k{ n == sys ? 0 : disk_removable(n) ? 2 : 1, "", n, {} };
+        k.serial = disk_serial(n, &k.udev);
+        keyed.push_back(k);
+    }
     std::sort(keyed.begin(), keyed.end(), [](const dk &a, const dk &b) { return a.rank != b.rank ? a.rank < b.rank : a.serial != b.serial ? a.serial < b.serial : a.name < b.name; });
-    std::vector<disk> out;
+    std::vector<udev_file> udev;
     std::vector<std::string> keys, inst;   /* each disk's token and device instance path (sync_disk_table) */
     for (auto &k : keyed) {
         const std::string &n = k.name;
@@ -282,9 +328,8 @@ std::vector<disk> physical_disks()
         if (d.firmware.empty()) d.firmware = trim(read_line(base + "/device/firmware_rev"));
         d.vendor = d.nvme ? "NVMe" : trim(read_line(base + "/device/vendor"));
         if (d.vendor == "ATA") d.vendor.clear();   /* Windows names no vendor for an ATA disk */
-        d.size = (unsigned long long)atoll(read_line(base + "/size").c_str()) * 512;
-        d.sector = (unsigned)atoi(read_line(base + "/queue/logical_block_size").c_str());
-        if (d.sector < 512 || d.sector > 65536 || (d.sector & (d.sector - 1))) d.sector = 512;
+        if (!k.udev.path.empty()) udev.push_back(k.udev);
+        read_medium(d);
         d.removable = read_line(base + "/removable") == "1";
         char *rp = realpath(host_path(base.c_str()).c_str(), nullptr);
         std::string path = rp ? rp : ""; free(rp);
@@ -304,6 +349,10 @@ std::vector<disk> physical_disks()
     bool shared = sync_disk_table(keys, inst, num, arr);
     for (size_t i = 0; i < out.size(); i++) { out[i].number = shared ? num[i] : (int)i; out[i].arrival = shared ? arr[i] : (unsigned)i; }
     std::sort(out.begin(), out.end(), [](const disk &a, const disk &b) { return a.number < b.number; });
+    if (!event.empty() && shared && read_line("/sys/kernel/uevent_seqnum") == event) {   /* (also: descriptors had not run out) */
+        tt::ScopedLock l(kept_lock);
+        kept = out; kept_udev = udev; kept_event = event;
+    }
     return out;
 }
 int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno)
