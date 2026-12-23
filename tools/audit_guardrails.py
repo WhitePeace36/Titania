@@ -184,13 +184,13 @@ recurring across new code:
        Not seen: an entry declared before the member that holds the lock, a pop()
        after the unlock, a std::optional entry, an entry in a base class, entries
        pushed to tt_unwind_locks by hand.
- 43. hot-clock-path:
+ 44. hot-clock-path:
        The clock functions of kernel32.o, x86_64 and i386 (`<obj>32`): those of
        the time stamp counter read it (`rdtsc`), none calls libgcc's 64-bit
        division (`__udivdi3` & co, 40 to 90 instructions each on i386). In
        kuser.o what every clock reads (`tt_kuser_mapped`) shares no cache line
        with what the updater writes at every tick.
- 44. pid-tid-syscall:
+ 45. pid-tid-syscall:
        Flags `getpid()`/`gettid()`/`SYS_gettid` in the window, atom and input
        files, which games call every frame (use `tt_self_pid()` and
        `tt_current()->tid`).
@@ -774,7 +774,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
 
 
 # ---------------------------------------------------------------------------
-# Check 43: the clocks read thousands of times per frame, both arches
+# Check 44: the clocks read thousands of times per frame, both arches
 # ---------------------------------------------------------------------------
 
 CLOCK_TSC_FUNCTIONS = ("tt_qpc_fast_100ns", "tt_QueryPerformanceCounter", "tt_NtQueryPerformanceCounter",
@@ -836,7 +836,7 @@ def check_hot_clock_path(obj_dir: str, allow_missing: bool = False) -> List[Find
 
 
 # ---------------------------------------------------------------------------
-# Check 44: system calls for the process and thread id in per-frame files
+# Check 45: system calls for the process and thread id in per-frame files
 # ---------------------------------------------------------------------------
 
 _PID_FILES_RE = re.compile(r"src/(?:atom|xwindow|user32\w*)\.cpp$")
@@ -5636,10 +5636,10 @@ def run_self_test() -> int:
                 ("Body", 1), ("Outside", 3), ("Call", 4), ("Two", 9), ("Array", 10), ("Aligned", 11), ("Attr", 12), ("Bracket", 13)],
             f"check 41 catches a destructor that gives back while its unwind entry is listed (got {[(f.key, f.line) for f in c41]})",
         )
-        c44 = by_check.get("pid-tid-syscall", [])
+        c45 = by_check.get("pid-tid-syscall", [])
         expect(
-            [f.key for f in c44] == ["bad_owner:getpid", "bad_tid:SYS_gettid"],
-            f"check 44 catches getpid and SYS_gettid in a per-frame file, not tt_self_pid (got {[f.key for f in c44]})",
+            [f.key for f in c45] == ["bad_owner:getpid", "bad_tid:SYS_gettid"],
+            f"check 45 catches getpid and SYS_gettid in a per-frame file, not tt_self_pid (got {[f.key for f in c45]})",
         )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(
@@ -5933,7 +5933,7 @@ def run_self_test() -> int:
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
 
-            # Check 43: one clock with libgcc's division and without rdtsc, one as it should be; the updater's lock on the flag's line
+            # Check 44: one clock with libgcc's division and without rdtsc, one as it should be; the updater's lock on the flag's line
             clk_dir = os.path.join(tmp, "clk")
             os.makedirs(clk_dir, exist_ok=True)
             for name, src in (("kernel32", 'extern "C" unsigned long long __udivdi3(unsigned long long, unsigned long long);\n'
@@ -5946,13 +5946,13 @@ def run_self_test() -> int:
                 _write(clk_dir, name + ".cpp", src)
                 subprocess.run([gcc, "-O2", "-c", os.path.join(clk_dir, name + ".cpp"), "-o", os.path.join(clk_dir, name + ".o")],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            c43 = sorted(f.key for f in check_hot_clock_path(clk_dir, allow_missing=True))
+            c44 = sorted(f.key for f in check_hot_clock_path(clk_dir, allow_missing=True))
             expect(
-                c43 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
-                f"check 43 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c43})",
+                c44 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
+                f"check 44 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c44})",
             )
         else:
-            print("  [SKIP] checks 1 and 43: synthetic ELF test (gcc/objdump unavailable)")
+            print("  [SKIP] checks 1 and 44: synthetic ELF test (gcc/objdump unavailable)")
 
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")

@@ -130,10 +130,15 @@ for a second (it recalibrates in the first frame after every resume). What follo
 - An absolute due time (waitable and pool timers, the timeouts of waits) is reached when the page's
   SystemTime is: `tt_kuser_until_100ns` says how long that takes, `tt_kuser_reach` is the end of a
   wait. The program never reads a time before the one it waited for. Relative ones: CLOCK_MONOTONIC.
+  The kernel's clock shows a tick always about as long after its own time, less than a tick; that is
+  learned, so a wait sleeps once (1.01 times, measured) and ends 1.3 ms after its due time on average:
+  0.5 ms to the tick and here 0.7 ms until it is shown.
 - The time stamp counter as clock: steered every ms by at most 500 ppm. Is it 1 ms ahead all the same,
-  or 1 ms behind twice in a second (once: a short suspend, QPC jumps to the kernel's clock), Linux has
-  given it up as its own clock source or will: QPC runs at half speed until the kernel's clock has
-  caught up, 2 ms, and uses that one from then on, for the rest of the process.
+  or 1 ms behind twice in 5 s (once: a short suspend, QPC jumps to the kernel's clock), its rate is
+  wrong. Ahead, QPC runs at half speed until the kernel's clock has caught up, 2 ms. If Linux still has
+  tsc as its clock source (a time service corrects the system time, which also moves CLOCK_BOOTTIME by
+  up to 8 %), the rate is measured again while the clock goes on; if not, Linux has given the counter
+  up, and so does the process, for good.
 - Code that needs a QPC value *now* reads `tt_qpc_100ns()`; code that needs a deadline or an
   interval reads CLOCK_MONOTONIC and never mixes the two.
 
@@ -143,4 +148,4 @@ time namespace can (the difference keeps its sign in conversions; only the page'
 InterruptTimeBias is clamped to 0) (`TITANIA_TEST_SLOW_CLOCK_US=N`: the bias' clock reads take
 N us, as with hpet; `TITANIA_TEST_NO_TICK_UPDATER=1`: no updater thread; `TITANIA_TEST_TSC_CLOCK=1`:
 QPC and the tick counts from the time stamp counter also where Linux' own clock source is another one,
-whose rate `TitaniaTestCounterRate` then falsifies); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).
+whose rate `TitaniaTestCounterRate` then falsifies, `=2`: and Linux changes its clock source then); `TITANIA_TICK_START_MS` shifts the interrupt time (tick wrap tests).

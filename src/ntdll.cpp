@@ -4263,16 +4263,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         DWORD pid = (DWORD)tt_self_pid(), ppid = 0, status = 0x103;
         if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
-        unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0, vm_anon = 0;
+        unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
         if (int fd = open(ppath, O_RDONLY | O_CLOEXEC); fd >= 0) {
-            static constexpr std::string_view names[] = { "VmPeak:", "VmSize:", "VmHWM:", "VmRSS:", "VmData:", "RssAnon:" };
-            long long kb[6];
-            tt_proc_numbers(fd, names, 6, kb);
+            static constexpr std::string_view names[] = { "VmPeak:", "VmSize:", "VmHWM:", "VmRSS:", "VmData:" };
+            long long kb[5];
+            tt_proc_numbers(fd, names, 5, kb);
             close(fd);
             auto bytes = [&](int i) { return kb[i] > 0 ? (unsigned long long)kb[i] * 1024 : 0ull; };
-            vm_peak = bytes(0); vm_size = bytes(1); vm_hwm = bytes(2); vm_rss = bytes(3); vm_data = bytes(4); vm_anon = bytes(5);
+            vm_peak = bytes(0); vm_size = bytes(1); vm_hwm = bytes(2); vm_rss = bytes(3); vm_data = bytes(4);
         }
         if (pid == (DWORD)tt_self_pid()) {
             uint64_t pool_free = __atomic_load_n(&tt_k32::vm_free_bytes, __ATOMIC_RELAXED);
@@ -4288,8 +4288,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         o.WorkingSetSize = (SIZE_T)(vm_rss ? vm_rss : 4096ull);
         o.PeakWorkingSetSize = (SIZE_T)(vm_hwm ? vm_hwm : o.WorkingSetSize);
         o.PagefileUsage = (SIZE_T)(vm_data ? vm_data : o.WorkingSetSize);
-        extern uint64_t tt_private_peak(bool self, uint64_t now, uint64_t touched, uint64_t ws_peak, uint64_t ws);   /* kernel32_ext.cpp */
-        o.PeakPagefileUsage = (SIZE_T)tt_private_peak(pid == (DWORD)tt_self_pid(), o.PagefileUsage, vm_anon, vm_hwm, vm_rss);   /* (bug: what is in use now) */
+        o.PeakPagefileUsage = o.PagefileUsage;
         o.PrivateUsage = o.PagefileUsage;
         o.PrivateWorkingSetSize = o.WorkingSetSize;
         memcpy(b, &o, len);

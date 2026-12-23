@@ -43,6 +43,7 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/secureboot.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
@@ -93,7 +94,8 @@ static uint64_t tsc_max_bracket = 50000;        /* max (t1 - t0) cycles for an u
 static constexpr uint64_t &tsc_prev_tsc0 = ticking.prev_tsc0, &tsc_prev_boot0_ns = ticking.prev_boot0_ns, &tsc_prev_mul_ns = ticking.prev_mul_ns;
 static constexpr uint32_t &tsc_prev_frac = ticking.prev_frac;
 static int tsc_refine_stage;                    /* 0: uncalibrated, 1..4: 5ms/50ms/250ms/1s, 4+: rolling 4s NTP tracking */
-static bool tsc_unfit;                          /* the counter does not keep time any more: back to the kernel's clock */
+static bool tsc_unfit;                          /* the counter does not keep time: measured again, or given up, once the kernel's clock is reached */
+static bool tsc_test_hold;                      /* tests: every 8th update is interrupted while it writes */
 static uint64_t tsc_jump_ns;                    /* CLOCK_BOOTTIME when the counter was last 1 ms or more behind it */
 
 static bool has_invariant_tsc(void)
@@ -106,18 +108,21 @@ static bool has_invariant_tsc(void)
 }
 static bool clocksource_is_tsc(void)
 {
+    /* (no stdio: the updater asks under update_lock, and a suspended thread may hold the heap's lock) */
     char buf[32] = "";
-    FILE *f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "re");
-    if (!f) return false;
-    bool ok = fgets(buf, sizeof buf, f) != nullptr && (!strcmp(buf, "tsc\n") || !strcmp(buf, "tsc"));
-    fclose(f);
-    return ok;
+    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    if (tt_read_some_fd(fd, buf, sizeof buf - 1) < 0) buf[0] = 0;
+    close(fd);
+    return !strcmp(buf, "tsc\n") || !strcmp(buf, "tsc");
 }
 static bool tsc_clock_allowed(void)
 {
-    /* TITANIA_TEST_TSC_CLOCK=1: tests, on a PC whose Linux has another clocksource (kvm-clock in a virtual machine) */
-    const char *e = getenv("TITANIA_TEST_TSC_CLOCK");
-    return (e && e[0] == '1') || (has_invariant_tsc() && clocksource_is_tsc());
+    /* TITANIA_TEST_TSC_CLOCK=1: tests, on a PC whose Linux has another clocksource (kvm-clock in a virtual machine);
+     * =2: only when it is asked for the first time, Linux changes its clocksource then */
+    static char test = [] { const char *e = getenv("TITANIA_TEST_TSC_CLOCK"); return e ? e[0] : '0'; }();
+    if (test == '2') { test = '3'; return true; }
+    return test == '1' || (test != '3' && has_invariant_tsc() && clocksource_is_tsc());
 }
 static inline uint64_t read_tsc_ordered(void)
 {
@@ -173,7 +178,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
             uint64_t new_mul = dtsc ? (dns << 32) / dtsc : 0, hz = new_mul ? (1000000000ull << 32) / new_mul : 0;
             if (hz >= 100000000ull && hz <= 20000000000ull) {
                 /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
-                bool sane = !tsc_base_mul_ns ||
+                bool sane = !tsc_base_mul_ns || !tsc_refine_stage ||   /* (stage 0 again: the rate was wrong) */
                     (new_mul <= tsc_base_mul_ns + tsc_base_mul_ns / 500 &&
                      tsc_base_mul_ns <= new_mul + tsc_base_mul_ns / 500);
                 if (sane) {
@@ -213,21 +218,33 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
                 ? (boot_ns - pred_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(boot_ns - pred_ns))
                 : -(pred_ns - boot_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(pred_ns - boot_ns));
             /* 1 ms off although it was steered every ms (the two are read within 10 us of each other): ahead, or behind again
-             * within a second, the counter has changed its rate or differs from core to core. (While Linux itself keeps time
-             * with it the two cannot part: Linux has found it unstable and changed its clock source.) Once behind: a suspend
-             * that nobody has noticed yet. Bug: a rate more than 0.2 % off was never corrected, QPC ran away for good */
+             * within 5 s, the rate is wrong. (Once behind: a suspend that nobody has noticed yet.) Bug: one more than 0.2 %
+             * off was never corrected, QPC ran away for good. */
             if (err_ns >= 1000000) {
-                if (tsc_jump_ns && boot_ns - tsc_jump_ns < 1000000000) tsc_unfit = true;
+                if (tsc_jump_ns && boot_ns - tsc_jump_ns < 5000000000) tsc_unfit = true;
                 tsc_jump_ns = boot_ns;
             } else if (err_ns <= -1000000) tsc_unfit = true;
-            if (tsc_unfit && err_ns >= 0) {
-                /* the kernel's clock from now on: it is not behind what was read before */
-                tsc_enabled = false;
-                __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
-                TT_TRACE("the time stamp counter does not keep time, back to the kernel's clock\n");
-                return boot_ns;
+            bool again = false;
+            if (tsc_unfit && err_ns >= 0) {   /* and the kernel's clock is reached: it is not behind what was read before */
+                tsc_unfit = false;
+                again = tsc_clock_allowed();
+                if (again) tsc_refine_stage = 0;   /* Linux still keeps time with the counter, a time service corrects its clock, by up
+                                                    * to 8 %: from here on the rate is measured again, in 5 ms */
+                else {
+                    /* Linux has found it unstable: the kernel's clock from now on. No reader, however long it was
+                     * interrupted after its look at `ready`, takes the old numbers any more */
+                    uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    __atomic_store_n(&tt_qpc_tsc_state.max_dtsc, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
+                    tsc_enabled = false;
+                    TT_TRACE("the time stamp counter does not keep time, back to the kernel's clock\n");
+                    return boot_ns;
+                }
             }
-            if (err_ns >= 1000000) {
+            if (again || err_ns >= 1000000) {
                 /* Forward jump (host suspend/resume): follow CLOCK_BOOTTIME immediately
                  * and re-anchor frequency calibration cleanly. */
                 new_boot0_ns = boot_ns;
@@ -251,6 +268,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (__builtin_expect(tsc_test_hold, 0) && !(s & 14)) usleep(300);
     if (continuous) {
         /* The new rate starts at a TSC read once the odd seq is visible: a reader that still got the old parameters
          * read its TSC before that, so it got at most this anchor's value, which the new parameters start from.
@@ -402,8 +420,16 @@ WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft
     if (t > tt_kuser_system_time()) raise_system_time(t);
     if (tt_kuser_system_time() >= ft) return 0;
     if (!tick || t >= ft) return ft > t ? ft - t : 1;
-    uint64_t at = t + (ft - t + tick - 1) / tick * tick + 500, now = tt_now_ft100();   /* the kernel's tick, and 50 us for it to be served */
-    return at > now ? at - now : 500;
+    /* The kernel's clock goes on in whole ticks and shows one up to a whole tick after its own time, always about as late: every
+     * look narrows that down. 50 us for the tick to be served. Bug: a look every 50 us, 11 for each wait */
+    static uint32_t shown_late;
+    uint64_t now = tt_now_ft100(), off = now > t ? now - t : 0, late = __atomic_load_n(&shown_late, __ATOMIC_RELAXED), least = tick / 3;
+    if (off < 2 * tick && (off < late || off > late + tick)) {   /* (more: interrupted between the two clocks) */
+        late = off < late ? off : off - tick;
+        __atomic_store_n(&shown_late, (uint32_t)late, __ATOMIC_RELAXED);
+    }
+    uint64_t at = t + (ft - t + tick - 1) / tick * tick + late + 500;
+    return at > now + least ? at - now : least;
 }
 /* A wait with the absolute timeout ft is over: until the SystemTime is there. (Longer than a tick or two: the clock was set
  * back meanwhile; the wait ends all the same, its timeout is converted once) */
@@ -616,14 +642,15 @@ void tt_kuser_sync_cpus(int ncpu)
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, tests/test_clocks_1440.c): from now on the time stamp counter runs so many 1/1000 too fast
- * (slow: below 0), as one that Linux finds unstable; 0 when the clocks do not use it */
+ * (slow: below 0), and the updater is interrupted now and then while it writes; FALSE when the clocks do not read it */
 static WINAPI BOOL tt_TitaniaTestCounterRate(LONG permille)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
     tt::ScopedLock l(update_lock);
-    if (!tsc_enabled || !tsc_base_mul_ns) return FALSE;
+    if (!tsc_enabled || !tsc_base_mul_ns || !__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE)) return FALSE;
     tsc_base_mul_ns += (uint64_t)((int64_t)tsc_base_mul_ns / 1000 * permille);
+    tsc_test_hold = permille != 0;
     return TRUE;
 }
 TT_EXPORTS("kernel32", kuser_test, TT_X(TitaniaTestCounterRate))

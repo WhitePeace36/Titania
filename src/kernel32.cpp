@@ -152,6 +152,17 @@ static uint64_t now_filetime(void) { return tt_now_ft100(); }
 #define TT_K32_NOSP __attribute__((no_stack_protector))
 #define TT_K32_AI inline __attribute__((always_inline))
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
+/* The updater writes: until it has. It can be interrupted there (bug: given up after 256 pauses). At most some 10 ms: a forked
+ * process has no updater */
+static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
+{
+    for (int i = 0; i < 20000; i++) {
+        if (!(__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE) & 1)) return true;
+        if (i < 256) __builtin_ia32_pause();
+        else sched_yield();
+    }
+    return false;
+}
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_interrupt_time_precise_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
@@ -180,13 +191,13 @@ static TT_K32_AI uint64_t qpc_fast_100ns(void)
     uint32_t rem;
     if (__builtin_expect(__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED), 1)) {
-        /* an update under way (odd seq: ~100 cycles) is waited out for up to 64 pauses: the slow path's CLOCK_BOOTTIME
-         * differs from the disciplined TSC value by the rate error, so another thread could read less there */
+        /* an update under way (odd seq: ~100 cycles) is waited out: the slow path's CLOCK_BOOTTIME differs from the disciplined
+         * TSC value by up to 1 ms, so another thread could read less there */
         for (int tries = 0; tries < 4; tries++) {
             uint32_t s1 = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_ACQUIRE);
             if (__builtin_expect(s1 & 1, 0)) {
-                for (int i = 0; i < 64 && (__atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED) & 1); i++) __builtin_ia32_pause();
-                continue;
+                if (ms_qpc_updated()) continue;
+                break;
             }
             uint32_t lo, hi;
             __asm__ volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");

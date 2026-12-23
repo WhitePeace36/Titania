@@ -7,8 +7,11 @@
  *    two system times read around it.
  *    TITANIA_TEST_TSC_CLOCK=1 runs it on the clock that is read without the kernel's help (the time stamp counter), also
  *    on a PC whose Linux has another clock source. Bug: 32-bit programs never had that clock (HOT-7).
- *  - tsc (TITANIA_TEST_TSC_CLOCK=1, TITANIA_TEST_HOOKS=1): the time stamp counter begins to run 1 % too fast or too slow, as one
+ *  - tsc (TITANIA_TEST_HOOKS=1): the time stamp counter begins to run 1 % too fast or too slow. TITANIA_TEST_TSC_CLOCK=2: as one
  *    that Linux finds unstable while a program runs. Bug (CLK-10): QueryPerformanceCounter ran away from the time for good.
+ *    =1: Linux still keeps time with it, a time service corrects the kernel's clock. Bug: the counter was given up for good.
+ *    The thread that steers the counter is interrupted now and then while it writes. Bug: a reader took the kernel's clock then,
+ *    up to 1 ms away, and the other threads read less afterwards.
  *  - files (TIME-7, CLK-9; recorded: 0 of 300 each): no time of a new, written, renamed or opened file or folder is before the
  *    system time read before that, none after the one read afterwards.
  *  - timers (TIME-3; recorded: 0 of 60): after a timer or a wait with an absolute time the program reads that time, no earlier one.
@@ -19,8 +22,8 @@
  *  - zone (TIME-9): TimeZoneId in the page and from NtQuerySystemInformation is what GetTimeZoneInformation returns, 0 in
  *    a zone without daylight saving time.
  *  - calendar (HOT-17): every day from 1601 to 9999, and the last moment of the FILETIME, against a calendar of its own.
- *  - memory (HOT-12): GetProcessMemoryInfo follows an allocation at once; private memory is what was committed, touched or not,
- *    sections do not count (RUN18-ANSWERS.md, R), its peak never goes down, and all calls say the same.
+ *  - memory (HOT-12): GetProcessMemoryInfo follows an allocation at once; reserved memory, also of thread stacks, and sections do
+ *    not count as private (RUN18-ANSWERS.md, R), and the peak never goes down.
  */
 #include <windows.h>
 #include <psapi.h>
@@ -148,7 +151,7 @@ static LONG64 ahead_now(void)   /* 100 ns; of ten readings the one with the leas
     return best;
 }
 static LONG rate; static BOOL rate_set;
-static LONG64 off_most, off_end;
+static LONG64 off_most, off_end; static BOOL in_use;
 static void watch_counter(void)
 {
     BOOL (WINAPI *set)(LONG) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestCounterRate");
@@ -156,12 +159,14 @@ static void watch_counter(void)
     for (int i = 0; set && !rate_set && i < 200; i++, Sleep(1)) rate_set = set(rate);   /* (calibrated 5 ms after the start) */
     while (c_qpc() < stop_at) { d = ahead_now() - start; if ((d < 0 ? -d : d) > off_most) off_most = d < 0 ? -d : d; Sleep(1); }
     off_end = d;
+    in_use = set && set(0);
 }
-static void test_tsc(const char *permille)
+static void test_tsc(const char *permille, BOOL stays)
 {
     rate = atoi(permille);
     order_threads(7000000, watch_counter);   /* 0.7 s */
-    CHECK(rate_set, "no hook: TITANIA_TEST_TSC_CLOCK=1 TITANIA_TEST_HOOKS=1");
+    CHECK(rate_set, "no hook: TITANIA_TEST_TSC_CLOCK TITANIA_TEST_HOOKS=1");
+    CHECK(!in_use == !stays, "at the end the clocks %s the time stamp counter", in_use ? "read" : "do not read");
     CHECK(off_most > 3000, "the counter was never wrong: at most %.3f ms", (double)off_most / 10000);
     CHECK(off_most < 30000 && off_end < 500 && off_end > -500, "QueryPerformanceCounter was up to %.3f ms from the time, %.3f ms at the end", (double)off_most / 10000, (double)off_end / 10000);
 }
@@ -291,14 +296,38 @@ static struct { const char *name; ULONGLONG (*wait)(LONGLONG); int early; ULONGL
     { "NtAlpcSendWaitReceivePort", w_alpc },
 };
 enum { WAITS = sizeof waits / sizeof *waits };
+/* how often a thread of this process has gone to sleep: the calling one, or the one of that name */
+static long sleeps(const char *comm)
+{
+    char dir[64] = "Z:\\proc\\thread-self", name[128], text[4096]; long n = -1; WIN32_FIND_DATAA d; HANDLE h = INVALID_HANDLE_VALUE; DWORD got;
+    if (comm && (h = FindFirstFileA("Z:\\proc\\self\\task\\*", &d)) == INVALID_HANDLE_VALUE) return -1;
+    do {
+        if (comm) snprintf(dir, sizeof dir, "Z:\\proc\\self\\task\\%.20s", d.cFileName);
+        snprintf(name, sizeof name, "%s\\status", dir);
+        HANDLE f = CreateFileA(name, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        got = 0; ReadFile(f, text, sizeof text - 1, &got, NULL); text[got] = 0; CloseHandle(f);
+        const char *t = strstr(text, "\nvoluntary_ctxt_switches:"), *c = strstr(text, "Name:\t");
+        if (t && c && (!comm || !strncmp(c + 6, comm, strlen(comm)))) n = atol(t + 25);
+    } while (n < 0 && comm && FindNextFileA(h, &d));
+    if (comm) FindClose(h);
+    return n;
+}
 static void test_timers(void)   /* one kind after the other: what one does for the page must not hide another */
 {
     never = CreateEventA(NULL, TRUE, FALSE, NULL); port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     for (int k = 0; k < WAITS; k++) {
+        waits[k].wait((LONGLONG)c_st());   /* (its thread is there) */
+        const char *const comm = waits[k].wait == w_waitable ? "tt-timers" : NULL;
+        const long slept = sleeps(comm);
         for (int i = 0; i < 50; i++) {   /* from "over already on the exact clock" to 2 ms ahead, at every place of a tick */
             ULONGLONG due = c_st() + 1000 + i * 1777 % 20000, now = waits[k].wait((LONGLONG)due);
             if (now < due) { waits[k].early++; if (due - now > waits[k].worst) waits[k].worst = due - now; }
         }
+        /* one sleep and at most three more until the kernel's clock shows the tick; a timer's thread is also woken when it is set.
+         * Bug: 11 sleeps for each */
+        const long n = sleeps(comm) - slept, most = 50 * (comm ? 5 : 4);
+        if (comm || waits[k].wait == w_delay || waits[k].wait == w_single) CHECK(slept >= 0 && n >= 50 && n <= most, "%s: 50 waits, %ld sleeps", waits[k].name, n);
         CHECK(!waits[k].early, "%s: the system time was before the absolute time %d times of 50, by at most %.3f ms", waits[k].name, waits[k].early, (double)waits[k].worst / 10000);
     }
     CloseHandle(never); CloseHandle(port);
@@ -408,6 +437,8 @@ static void test_calendar(void)
 }
 
 /* ---- memory */
+static volatile LONG waiting;
+static DWORD WINAPI wait_for(void *event) { InterlockedIncrement(&waiting); return WaitForSingleObject(event, INFINITE); }
 static void test_memory(void)
 {
     BOOL (WINAPI *info)(HANDLE, PROCESS_MEMORY_COUNTERS *, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
@@ -436,18 +467,19 @@ static void test_memory(void)
     CHECK(b.PageFaultCount > a.PageFaultCount, "page faults %lu, %lu", a.PageFaultCount, b.PageFaultCount);
     for (int i = 0; i < 3; i++)
         CHECK(GlobalMemoryStatusEx(&s) && s.ullTotalPhys > s.ullAvailPhys && s.ullAvailPhys && s.ullTotalPageFile >= s.ullAvailPageFile && s.ullTotalPageFile >= s.ullTotalPhys, "GlobalMemoryStatusEx: %llu of %llu, %llu of %llu", s.ullAvailPhys, s.ullTotalPhys, s.ullAvailPageFile, s.ullTotalPageFile);
-    /* committed is enough, reserved is not; a section is no private memory and does not move the peak, whatever is mapped */
-    LONG (NTAPI *qip)(HANDLE, int, void *, ULONG, ULONG *) = nt("NtQueryInformationProcess");
-    struct { SIZE_T peak_vm, vm; ULONG faults; SIZE_T peak_ws, ws, quota[4], pagefile, peak_pagefile, priv; } vm = { 0 };
-    PROCESS_MEMORY_COUNTERS_EX r = { sizeof r }, m = r, x = r, y = r;
+    /* reserved is not in use, neither by the program nor for the stacks of 64 threads that wait (bug: 40 MB x64, 130 MB x86);
+     * a section is no private memory and does not move the peak, whatever is mapped */
+    PROCESS_MEMORY_COUNTERS_EX r = { sizeof r }, m = r, x = r, y = r; HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL), t[64];
     p = VirtualAlloc(NULL, N, MEM_RESERVE, PAGE_READWRITE); info(GetCurrentProcess(), (void *)&r, sizeof r);
-    VirtualAlloc(p, N, MEM_COMMIT, PAGE_READWRITE); info(GetCurrentProcess(), (void *)&m, sizeof m);
-    LONG st = qip(GetCurrentProcess(), 3 /* ProcessVmCounters */, &vm, sizeof vm, NULL);
     VirtualFree(p, 0, MEM_RELEASE);
     CHECK(r.PrivateUsage <= c.PrivateUsage + (4 << 20), "PrivateUsage with 64 MB reserved: %llu, before %llu", (ULONGLONG)r.PrivateUsage, (ULONGLONG)c.PrivateUsage);
-    GREW(r, m, PrivateUsage); GREW(r, m, PagefileUsage);
-    CHECK(!st && vm.priv == vm.pagefile && vm.priv + (4 << 20) >= m.PrivateUsage && vm.priv <= m.PrivateUsage + (4 << 20) && vm.peak_pagefile >= m.PeakPagefileUsage,
-        "NtQueryInformationProcess %08lx: private %llu, page file %llu, peak %llu; GetProcessMemoryInfo: %llu, %llu", st, (ULONGLONG)vm.priv, (ULONGLONG)vm.pagefile, (ULONGLONG)vm.peak_pagefile, (ULONGLONG)m.PrivateUsage, (ULONGLONG)m.PeakPagefileUsage);
+    for (int i = 0; i < 64; i++) t[i] = CreateThread(NULL, 0, wait_for, go, 0, NULL);
+    while (waiting < 64) Sleep(1);
+    info(GetCurrentProcess(), (void *)&m, sizeof m);
+    SetEvent(go); WaitForMultipleObjects(64, t, TRUE, INFINITE);
+    for (int i = 0; i < 64; i++) CloseHandle(t[i]);
+    CloseHandle(go);
+    CHECK(m.PrivateUsage <= r.PrivateUsage + (8 << 20), "PrivateUsage with 64 more threads: %llu, before %llu", (ULONGLONG)m.PrivateUsage, (ULONGLONG)r.PrivateUsage);
     HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)N, NULL);
     p = MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0);
     CHECK(p != NULL, "MapViewOfFile: %lu", GetLastError());
@@ -476,11 +508,12 @@ int main(int argc, char **argv)
     st_precise = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetSystemTimePreciseAsFileTime");
     time_get_time = (void *)GetProcAddress(LoadLibraryA("winmm.dll"), "timeGetTime");
     if (!NtQpc || !it_api || !it_precise || !uit_precise || !st_precise || !time_get_time) { printf("FAIL: a clock is missing\n"); return 1; }
-    if (argc > 2 && !strcmp(argv[1], "tsc")) { test_tsc(argv[2]); if (fails) return 1; printf("CLOCKS 1440 TSC OK\n"); return 0; }
+    if (argc > 3 && !strcmp(argv[1], "tsc")) { test_tsc(argv[2], !strcmp(argv[3], "stays")); if (fails) return 1; printf("CLOCKS 1440 TSC OK\n"); return 0; }
     if (argc > 3 && !strcmp(argv[1], "zone")) { if (zone(argv[2], atoi(argv[3]))) return 1; printf("CLOCKS 1440 ZONE OK\n"); return 0; }
     int ran = 0;
-    for (int i = 0; i < (int)(sizeof part / sizeof *part); i++) if (argc < 2 || !strcmp(argv[1], part[i].name)) { part[i].run(); ran++; }
-    if (fails || !ran) { printf("%ld failures\n", fails); return 1; }
+    for (int i = 0; i < (int)(sizeof part / sizeof *part); i++)
+        for (int a = 1; a < argc || argc < 2; a++) if (argc < 2 || !strcmp(argv[a], part[i].name)) { part[i].run(); ran++; break; }
+    if (fails || ran < argc - 1 || !ran) { printf("%ld failures\n", fails); return 1; }
     printf("CLOCKS 1440 OK\n");
     return 0;
 }

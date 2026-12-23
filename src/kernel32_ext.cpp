@@ -2696,19 +2696,12 @@ static DWORD proc_page_faults(pid_t pid)
     }
     return (DWORD)(minflt + majflt);
 }
-/* The most private memory a process ever had. The private memory is VmData, the writable private pages, touched or not, as
- * Windows counts the committed ones (recorded, 26100: reserve 0, commit +64 MB, touch 0, a mapped section 0; still missing:
- * PAGE_NOACCESS pages and the untouched part of a copy view). Linux keeps no peak of it, only one of the working set. This
- * process: never below a value given before (bugs: VmPeak, the address space, 138 TB for every x64 program; then a peak that
- * went down when a section was touched).
- * shortcut: what the working set lost since its peak is taken for private memory, so a touched and unmapped section larger
- * than all private memory counts; a counter in VirtualAlloc/VirtualFree if a program needs it exactly */
-uint64_t tt_private_peak(bool self, uint64_t now, uint64_t touched, uint64_t ws_peak, uint64_t ws)
+/* The peak of a process' private memory; this one's is never below one given before (bug: it went down again when a section
+ * was touched, because the working set was nearer to its own peak then) */
+static uint64_t private_peak(bool self, uint64_t peak)
 {
-    uint64_t peak = touched + (ws_peak > ws ? ws_peak - ws : 0);
-    if (peak < now) peak = now;
-    if (!self) return peak;
     alignas(8) static uint64_t most;
+    if (!self) return peak;
     uint64_t m = __atomic_load_n(&most, __ATOMIC_RELAXED);
     while (peak > m && !__atomic_compare_exchange_n(&most, &m, peak, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     return peak > m ? peak : m;
@@ -2730,12 +2723,14 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     PROCESS_MEMORY_COUNTERS_EX_ m = {};
     m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
     m.PageFaultCount = proc_page_faults(pid);
-    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "VmData:", "RssAnon:" };
+    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "VmSwap:" };
     SIZE_T v[4];
     status_kb_pid(pid, names, v);
     m.WorkingSetSize = v[1]; m.PeakWorkingSetSize = v[0];
-    m.PagefileUsage = m.PrivateUsage = v[2];
-    m.PeakPagefileUsage = (SIZE_T)tt_private_peak(!pid, v[2], v[3], v[0], v[1]);
+    m.PagefileUsage = m.PrivateUsage = v[2] + v[3];
+    /* the working set's peak was one of private memory: files do not come and go like that (bug: VmPeak, the address space:
+     * 138 TB for every x64 program) */
+    m.PeakPagefileUsage = (SIZE_T)private_peak(!pid, m.PagefileUsage + (v[0] > v[1] ? v[0] - v[1] : 0));
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -4672,11 +4667,11 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
             tt_RaiseException(0xC0000005u, 0, 2, ei);
             return FALSE;
         }
-        static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "VmData:", "RssAnon:", "RssShmem:" };
+        static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
         SIZE_T v[5];
         status_kb_pid(pid, names, v);
-        uint64_t priv = v[2], tot = priv + v[4];   /* private, and with the touched shared sections (bug: the address space, 138 TB) */
-        uint64_t peak = tt_private_peak(!pid, priv, v[3], v[0], v[1]);
+        uint64_t priv = (uint64_t)v[2] + v[4], tot = priv + v[3];   /* private, and with the shared sections (bug: the address space, 138 TB) */
+        uint64_t peak = private_peak(!pid, priv + (v[0] > v[1] ? v[0] - v[1] : 0));   /* as GetProcessMemoryInfo's */
         struct sysinfo si;
         uint64_t avail = !sysinfo(&si) ? (uint64_t)si.freeram * (uint64_t)si.mem_unit : (1ull << 30);
         APP_MEMORY_INFORMATION_ ami = { avail, priv, peak, tot };
