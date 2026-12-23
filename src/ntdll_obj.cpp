@@ -1414,11 +1414,10 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     OA oa_copy = {};
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
@@ -1528,6 +1527,10 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     return ret_st;
 }
 
+static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    return tt_wow64_out(nt_NtCreateDirectoryObject(out, access, oa), out, oa);
+}
 static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
                                                     HANDLE shadow_dir, ULONG flags)
 {
@@ -1550,11 +1553,10 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK acc
     return tt_NtCreateDirectoryObject(out, access, oa);
 }
 
-static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
+static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     if (!oa) return ST_ACCESS_VIOLATION;
     if (!target_us || !obj_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
         return target_us ? pst : ST_ACCESS_VIOLATION;
@@ -1661,6 +1663,10 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     memcpy(out, &h, sizeof h);
     /* Win11 26100: NtCreateSymbolicLinkObject with OBJ_OPENIF on an existing symlink returns STATUS_SUCCESS. */
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
+{
+    return tt_wow64_out(nt_NtCreateSymbolicLinkObject(out, access, oa, target_us), out, oa);
 }
 
 static WINAPI NTSTATUS tt_NtMakePermanentObject(HANDLE h)
@@ -2022,7 +2028,6 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2037,7 +2042,7 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
-    NTSTATUS st = nt_NtCreateEvent(out, access, oa, type, initial);
+    NTSTATUS st = tt_wow64_out(nt_NtCreateEvent(out, access, oa, type, initial), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateEvent", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
@@ -2098,7 +2103,6 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
@@ -2112,7 +2116,7 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
 }
 static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
-    NTSTATUS st = nt_NtCreateMutant(out, access, oa, owner);
+    NTSTATUS st = tt_wow64_out(nt_NtCreateMutant(out, access, oa, owner), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateMutant", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
@@ -2199,7 +2203,6 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2214,7 +2217,7 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
 }
 static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
-    NTSTATUS st = nt_NtCreateSemaphore(out, access, oa, init, max);
+    NTSTATUS st = tt_wow64_out(nt_NtCreateSemaphore(out, access, oa, init, max), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSemaphore", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
@@ -2275,7 +2278,6 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_wow64_zero_handle(out, oa);
     if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2290,7 +2292,7 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
-    NTSTATUS st = nt_NtCreateTimer(out, access, oa, type);
+    NTSTATUS st = tt_wow64_out(nt_NtCreateTimer(out, access, oa, type), out, oa);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }

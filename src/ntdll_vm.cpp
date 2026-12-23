@@ -872,7 +872,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     const OA *safe_oa = poa.present ? &poa.local_oa : NULL;
     auto finish = [&](NTSTATUS st) {
         /* shortcut: a name that is taken keeps *out on x86 too (tests/ntdll.c), Windows was not asked for that case yet */
-        if (st < 0 && st != ST_OBJECT_NAME_COLLISION && st != ST_OBJECT_TYPE_MISMATCH) tt_wow64_zero_handle(out, oa);
+        if (st != ST_OBJECT_NAME_COLLISION && st != ST_OBJECT_TYPE_MISMATCH) tt_wow64_out(st, out, oa);
         if (__builtin_expect(tt_debug, 0)) {
             tt_trace_obj_nt(trace_fn, safe_oa, access, out, st, true, ra);
             if (st < 0 && !strcmp(trace_fn, "NtCreateSection") && (!safe_oa || !safe_oa->ObjectName))

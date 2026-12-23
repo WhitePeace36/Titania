@@ -3,21 +3,24 @@
  * Length or an unreadable descriptor ends the call there and keeps *out), then makes the call with a handle of its own
  * and writes that back whatever the result: 0 when it failed. Windows 11 26100: q1440.change.NtCreateEvent.*,
  * q1440.openid.*, tests/wave_1217 and wave_830 on x86. A 64-bit call keeps *out.
- * Call it once *out is known to be writable, before anything else is checked. */
+ * Pass the call's result through it on the way out; a call that succeeds costs one comparison. */
 #include "titania.h"
 
-static inline void tt_wow64_zero_handle(HANDLE *out, const void *oa)
+template <class S> static inline S tt_wow64_out(S st, HANDLE *out, const void *oa)
 {
 #if TT_64
     (void)out; (void)oa;
 #else
+    if (__builtin_expect((int32_t)st >= 0, 1)) return st;
+    NTSTATUS bad = 0;
     if (oa) {
-        tt_oa_raw a; NTSTATUS st = 0;
-        if (!tt_probe_read_val((const tt_oa_raw *)oa, &a, &st) || a.Length != sizeof a) return;
-        if (a.ObjectName && !tt_probe_read_range(a.ObjectName, sizeof(UNICODE_STRING), &st)) return;
-        if (a.SecurityDescriptor && !tt_probe_read_range(a.SecurityDescriptor, 20 /* SECURITY_DESCRIPTOR */, &st)) return;
+        tt_oa_raw a;
+        if (!tt_probe_read_val((const tt_oa_raw *)oa, &a, &bad) || a.Length != sizeof a) return st;
+        if (a.ObjectName && !tt_probe_read_range(a.ObjectName, sizeof(UNICODE_STRING), &bad)) return st;
+        if (a.SecurityDescriptor && !tt_probe_read_range(a.SecurityDescriptor, 20 /* SECURITY_DESCRIPTOR */, &bad)) return st;
     }
     const HANDLE zero = NULL;
-    memcpy(out, &zero, sizeof zero);
+    if (tt_probe_write_range(out, sizeof zero, &bad)) memcpy(out, &zero, sizeof zero);
 #endif
+    return st;
 }

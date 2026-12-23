@@ -1585,11 +1585,10 @@ static NTSTATUS_S tok_check_oa_sd(tt_sa_copy &own, void *&sd)
     sd = own.sd.data();
     return 0;
 }
-static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
+static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_S)pst;
-    tt_wow64_zero_handle(out, oa);
     obj_attrs_ local_oa = {};
     bool has_oa = false;
     int level = 0;
@@ -1635,6 +1634,10 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS_S)0xC000009A;
     default: return (NTSTATUS_S)0xC000000D;
     }
+}
+static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
+{
+    return tt_wow64_out(nt_NtDuplicateToken(src, access, oa, effective, type, out), out, oa);
 }
 /* NtAdjustPrivilegesToken: STATUS_NOT_ALL_ASSIGNED (a success code) when a privilege is not held */
 static WINAPI NTSTATUS_S tt_NtAdjustPrivilegesToken(HANDLE t, BOOLEAN disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
