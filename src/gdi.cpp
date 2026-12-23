@@ -119,12 +119,17 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
     }
     if (late) gdi_late_leave();
 }
+/* Both words are free before anybody is woken. Bug: the readers were woken first and took this thread's CPU while it still had
+ * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
+static __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
+{
+    if (writers == 2u) tt_futex_wake(&g_gdi_mu, 1);
+    if (readers == 2u) tt_futex_wake(&g_gdi_excl, INT_MAX);
+}
 static inline __attribute__((always_inline)) void gdi_release(void)
 {
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_excl, INT_MAX);
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_mu, 1);
+    uint32_t readers = __atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE), writers = __atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE);
+    if (__builtin_expect((readers | writers) > 1u, 0)) gdi_wake(readers, writers);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 void gdi_lock(void)

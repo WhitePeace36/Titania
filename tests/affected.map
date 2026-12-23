@@ -9201,6 +9201,16 @@ tests/test_read_twice_1440.c   ^test_read_twice_1440\b
 tests/test_live_lists_1440.c   ^test_live_lists_1440\b
 tests/live_lists.sh            ^test_live_lists_1440\b
 tests/task_children_unix.cpp   ^task_children\b
+# test_gdi_locks_1440: how long the GDI lock is held, copies of a DIB section onto itself
+src/gdi.cpp                ^test_gdi_locks_1440\b
+src/gdi_dc.cpp             ^test_gdi_locks_1440\b
+src/gdi_blit.cpp           ^test_gdi_locks_1440\b
+src/gdi_misc.cpp           ^test_gdi_locks_1440\b
+src/gdi_internal.h         ^test_gdi_locks_1440\b
+src/gdi_text.cpp           ^test_gdi_locks_1440\b
+src/util/guest_array.h     ^test_gdi_locks_1440\b
+tests/test_gdi_locks_1440.c ^test_gdi_locks_1440\b
+
 # test_gdi_guest_memory_1440: program memory in GDI calls, VirtualProtect refusals in another process
 src/gdi.cpp                 ^test_gdi_guest_memory_1440\b
 src/gdi.h                   ^test_gdi_guest_memory_1440\b
