@@ -1100,7 +1100,8 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     uint32_t frame_seq = 0;
     uint32_t frame_wait_seq = 0;
     bool frame_pending = false;
-    int swap_mon = -1;             /* swap interval 2 and more: the monitor and its vblank count at the last swap */
+    bool no_frames = false;        /* the callback after frame_wait_seq did not come: vblanks are the clock until it does */
+    int swap_mon = -1;             /* swap interval 2 and more, no_frames: the monitor and its vblank count at the last swap */
     uint64_t swap_count = 0;
     bool preconfig_swapped = false;
     int interval = 1;
@@ -2602,13 +2603,13 @@ static void drop_current(void)
     return false;
 }
 
-static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
+static void wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
 {
-    /* at most ~100 ms: an invisible or minimised window gets no frame callbacks */
+    /* at most ~100 ms: an invisible or minimised window gets no frame callbacks, its next swaps go by the vblanks */
     bool have_end = false;
     struct timespec end = {};
     while (__atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == prev_seq) {
-        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(ww)) return false;
+        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(ww)) return;
         long ns;
         if (!have_end) {
             clock_gettime(CLOCK_MONOTONIC, &end);
@@ -2620,13 +2621,12 @@ static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             int64_t diff = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
-            if (diff <= 0) return false;
+            if (diff <= 0) { __atomic_store_n(&s->no_frames, true, __ATOMIC_RELAXED); return; }
             ns = (long)diff;
         }
         struct timespec rel = { ns / 1000000000L, ns % 1000000000L };
         tt_present_wait_syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
     }
-    return true;
 }
 
 /* wglSwapIntervalEXT(n), n >= 2 or <= -2: until the n-th vblank after the last swap. Counted on the monitor's own grid:
@@ -2648,7 +2648,9 @@ static void wait_vblanks(glsurf *s, int mon, uint64_t due, int pace)
 /* gl_lock held, right before a swap with an interval: what the next one waits for */
 static void arm_pacing_locked(glsurf *s, int pace)
 {
-    if (pace >= 2) {
+    /* no_frames: no second callback is asked for while the first is out (a hidden window would collect them for hours) */
+    if (__builtin_expect(s->no_frames, 0)) s->no_frames = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == s->frame_wait_seq;
+    if (pace >= 2 || s->no_frames) {
         int mon = tt_wl_window_monitor(s->ww);
         tt_vblank_info v;
         s->swap_mon = mon < 0 ? 0 : mon;
@@ -2806,7 +2808,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         shown_st = tt_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
     }
     if (shown_st == 0) {
-        s->frame_pending = false;
+        s->frame_pending = s->no_frames = false;
         s->preconfig_swapped = false;
         track_size(s);
         pthread_mutex_unlock(&gl_lock);
@@ -2820,7 +2822,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         return TRUE;
     }
     if (shown_st == 1) {
-        s->frame_pending = false;
+        s->frame_pending = s->no_frames = false;
         if (!s->preconfig_swapped) {
             s->preconfig_swapped = true;
             s->in_swap++;
@@ -2854,7 +2856,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     uint32_t wait_seq = s->frame_wait_seq;
     s->frame_pending = false;
     int pace = interval < 0 ? -std::max(interval, -60) : std::min(interval, 60);
-    bool vblanks = pace >= 2 && s->swap_mon >= 0;
+    bool vblanks = (pace >= 2 || (pace && s->no_frames)) && s->swap_mon >= 0;
     bool need_wait = vblanks || (do_wait && __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
     int ew = 0, eh = 0;
     bool is_dbl = false;
