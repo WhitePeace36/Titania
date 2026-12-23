@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "cc6_ctx.h"
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -380,13 +381,14 @@ static void test_bars(void)
     if (top) DestroyWindow(top);
 }
 
-/* a deleted tool leaves its fields to the next one added with a shorter TTTOOLINFO */
+/* a deleted tool leaves its fields to the next one added with a shorter TTTOOLINFO (sweep 83 cc_bars: common controls 6) */
 static void test_tooltips(void)
 {
+    CHECK(cc6_begin(), "common controls 6");
     HWND owner = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
     HWND tt = CreateWindowW(TOOLTIPS_CLASSW, NULL, WS_POPUP, 0, 0, 0, 0, owner, NULL, NULL, NULL);
     CHECK(owner && tt, "tooltip");
-    if (!owner || !tt) return;
+    if (!owner || !tt) { cc6_end(); return; }
     TTTOOLINFOW ti;
     memset(&ti, 0, sizeof ti);
     ti.cbSize = sizeof ti; ti.hwnd = owner; ti.lpszText = (WCHAR *)L"a";
@@ -408,6 +410,7 @@ static void test_tooltips(void)
     CHECK(SendMessageW(tt, TTM_GETTOOLINFOW, 0, (LPARAM)&ti) && ti.lParam == 0x22, "lParam from the deleted slot %lx", (unsigned long)ti.lParam);
     DestroyWindow(tt);
     DestroyWindow(owner);
+    cc6_end();
 }
 
 /* ------------------------------------------------------------------ list view groups */

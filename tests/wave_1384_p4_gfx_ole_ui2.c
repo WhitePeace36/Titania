@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <ole2.h>
 #include <commctrl.h>
+#include "cc6_ctx.h"
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL line %d: %s (gle=%lu)\n", __LINE__, #c, GetLastError()); fflush(stdout); fails++; } } while (0)
@@ -756,7 +757,11 @@ static void test_comctl32_fixes(void)
 
     /* 2. TaskDialogIndirect re-entrant TDM_NAVIGATE_PAGE across DestroyWindow / SetWindowPos */
     typedef HRESULT (WINAPI *tdi_fn)(const td_cfg_t *, int *, int *, BOOL *);
-    tdi_fn pTdi = (tdi_fn)GetProcAddress(cc, "TaskDialogIndirect");
+    CHECK(GetProcAddress(cc, "TaskDialogIndirect") == NULL);   /* only version 6 has it: the export list of 5.82 on 26100 (q1440 run1) */
+    CHECK(cc6_begin());
+    HMODULE cc6 = LoadLibraryA("comctl32.dll");
+    CHECK(cc6 && cc6 != cc);
+    tdi_fn pTdi = (tdi_fn)GetProcAddress(cc6, "TaskDialogIndirect");
     CHECK(pTdi != NULL);
     if (pTdi) {
         static const td_btn_t btns1[] = { { 101, L"CmdA" }, { 102, L"CmdB" } };
@@ -792,6 +797,7 @@ static void test_comctl32_fixes(void)
         CHECK(pTdi(&cfg1, &btn, NULL, NULL) == S_OK);
         CHECK(g_td_navigated >= 1 && btn == IDOK);
     }
+    cc6_end();
 
     /* 3. Rebar RB_SETPARENT / CCM_SETNOTIFYWINDOW + ComboBoxEx SetParent / CCM_SETNOTIFYWINDOW */
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_COOL_CLASSES | ICC_USEREX_CLASSES };

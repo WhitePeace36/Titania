@@ -16,6 +16,7 @@
 #include <string.h>
 #include <windows.h>
 #include <rpc.h>
+#include "cc6_ctx.h"
 
 static int fails;
 #define CHECK(c, fmt, ...) do { \
@@ -158,8 +159,15 @@ static void test_comctl32_ordinals(void)
     CHECK(p381 == NULL && GetLastError() == ERROR_INVALID_ORDINAL,
           "comctl32 #381 p=%p gle=%lu", p381, GetLastError());
 
-    CHECK(GetProcAddress(cc, "LoadIconMetric") != NULL, "named LoadIconMetric missing");
-    CHECK(GetProcAddress(cc, "LoadIconWithScaleDown") != NULL, "named LoadIconWithScaleDown missing");
+    /* only version 6 has them: the export list of 5.82 on 26100 (q1440 run1) is without them */
+    CHECK(GetProcAddress(cc, "LoadIconMetric") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, "LoadIconMetric in comctl32 5.82");
+    CHECK(GetProcAddress(cc, "LoadIconWithScaleDown") == NULL, "LoadIconWithScaleDown in comctl32 5.82");
+    CHECK(cc6_begin(), "common controls 6");
+    HMODULE cc6 = LoadLibraryA("comctl32.dll");
+    CHECK(cc6 && cc6 != cc, "comctl32 6");
+    CHECK(GetProcAddress(cc6, "LoadIconMetric") != NULL, "named LoadIconMetric missing");
+    CHECK(GetProcAddress(cc6, "LoadIconWithScaleDown") != NULL, "named LoadIconWithScaleDown missing");
+    cc6_end();
 }
 
 static void test_usrmarshal_null(void)
