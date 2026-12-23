@@ -897,11 +897,11 @@ void tt_ws2::signal_event(tt_object *ev)
 bool tt_ws2::selected(const tt_sock *s) { return s->ev || s->hwnd; }
 /* s->m held: arming failed, so what waits for readiness would wait for good: it ends with the error.
  * The caller finishes out (in a finishing span) and pout after unlocking. */
-static inline void qlen_store_wake(uint32_t *qlen, uint32_t *waiting, uint32_t v)
+static inline void qlen_store_wake(tt_sock *s, uint32_t *qlen, uint32_t *waiting, uint32_t v)
 {
     if (v == 0u) {
         __atomic_store_n(qlen, 0u, __ATOMIC_SEQ_CST);
-        qlen_wake(waiting);
+        qlen_wake(s, waiting);
     } else {
         __atomic_store_n(qlen, v, __ATOMIC_RELEASE);
     }
@@ -913,8 +913,8 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
         for (sock_op *op : *q) out.push_back({ op, st });
         q->clear();
     }
-    qlen_store_wake(&s->rq_len, &s->rq_waiting, 0u);
-    qlen_store_wake(&s->wq_len, &s->wq_waiting, 0u);
+    qlen_store_wake(s, &s->rq_len, &s->rq_waiting, 0u);
+    qlen_store_wake(s, &s->wq_len, &s->wq_waiting, 0u);
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1949,7 +1949,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
         if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
             as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
-            qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
+            qlen_store_wake(as, &as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
             pthread_mutex_unlock(&as->m);
             *st = errno_status(err);
             return 1;
@@ -1967,7 +1967,7 @@ static void run_queue(tt_sock *s, std::deque<sock_op *> &q, uint32_t *qlen, uint
         int a = attempt(s, op, &st);
         if (a == 0) break;
         q.pop_front();
-        qlen_store_wake(qlen, waiters, (uint32_t)q.size());
+        qlen_store_wake(s, qlen, waiters, (uint32_t)q.size());
         if (a == 1) out.push_back({ op, st });
     }
 }
@@ -2814,7 +2814,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
                 if (*ait == op) {
                     as->rq.erase(ait);
-                    qlen_store_wake(&as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
+                    qlen_store_wake(as, &as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
                     update_interest(as);
                     found = true;
                     if (!fin) { finishing_begin(); fin = true; }
@@ -2837,8 +2837,8 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
-    qlen_store_wake(&s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
-    qlen_store_wake(&s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
+    qlen_store_wake(s, &s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
+    qlen_store_wake(s, &s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
     if (s->wq.empty()) {
         if (s->snd_shut_pending && !s->snd_buf && o->u.file.fd >= 0) {
             s->snd_shut_pending = false;
@@ -3461,6 +3461,12 @@ void tt_ws2::abort_waiters_locked(tt_sock *s)
     tt::ScopedLock l(s->wm);
     for (sock_waiter *w = s->waiters; w; w = w->next) { __atomic_store_n(&w->aborted, true, __ATOMIC_RELEASE); syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE); }
 }
+/* the waiters for the queue behind this flag look again */
+__attribute__((noinline, cold)) void tt_ws2::queue_kick(tt_sock *s, const uint32_t *waiting)
+{
+    tt::ScopedLock l(s->wm);
+    for (sock_waiter *w = s->waiters; w; w = w->next) if (w->queue == waiting) syscall(SYS_tgkill, getpid(), w->tid, SIG_SOCKWAKE);
+}
 /* registers w to sleep on fd, the caller's (an sref's) descriptor; -1 (errno EINTR) when the socket
  * was closed or moved to another descriptor (TF_REUSE_SOCKET) since: the caller's I/O would go to the
  * old one (bug: it polled the new fd and then received on the old). Uses leaf lock s->wm so select/
@@ -3511,11 +3517,19 @@ static bool udp_err_nothing(tt_sock *s, const pollfd &p, short ev)
     return (p.revents & POLLERR) && !(p.revents & ev) && is_udp(s) && !udp_poll_err(s, p.fd);
 }
 /* alertable: a Winsock call (Windows runs APCs in them); ReadFile/WriteFile on a socket are not */
-bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable)
+bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable, const queue_wait *q)
 {
     int r;
     const sigset_t *open = sockwake_open_mask();
-    sock_waiter w = { nullptr, sockwake_tid, false, s, nullptr, sock_thread() };
+    sock_waiter w = { nullptr, sockwake_tid, false, s, nullptr, sock_thread(), q ? q->waiting : nullptr };
+    /* registered: does the wait for the queue still have a reason (the flag before the look: qlen_wake) */
+    auto queue_over = [&] {
+        if (!q) return false;
+        __atomic_store_n(q->waiting, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(q->len, __ATOMIC_SEQ_CST) && !(q->shut && __atomic_load_n(q->shut, __ATOMIC_SEQ_CST))) return false;
+        waiter_remove(s, &w);
+        return true;
+    };
     if (blocking_hook && !winsock2_caller() && !in_blocking) {
         int64_t now0 = timeout_ns >= 0 ? mono_ns() : 0;
         int64_t end = timeout_ns >= 0 ? (timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns) : 0;
@@ -3526,7 +3540,8 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
             if (cancel_blocking) { errno = EINTR; break; }
             int fd = waiter_add(s, &w, cfd);
             if (fd < 0) break;
-            pollfd p = { fd, ev, 0 };
+            if (queue_over()) { ok = true; break; }
+            pollfd p = { q ? -1 : fd, ev, 0 };
             timespec one = { 0, timeout_ns == 0 ? 0 : 1000000 };
             r = ppoll(&p, 1, &one, open);
             waiter_remove(s, &w);
@@ -3551,7 +3566,8 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         if (sio.cancelled()) { errno = ECANCELED; return false; }
         int fd = waiter_add(s, &w, cfd);
         if (fd < 0) return false;
-        pollfd p = { fd, ev, 0 };
+        if (queue_over()) return true;
+        pollfd p = { q ? -1 : fd, ev, 0 };   /* (none for a queue: its operations take the readiness) */
         timespec ts, *tp = nullptr;
         if (timeout_ns == 0) {
             ts = { 0, 0 };
@@ -3585,11 +3601,28 @@ static int64_t call_end(sref &r, DWORD ms)
     if (ms && !r.until) r.until = mono_ns() + (int64_t)ms * 1000000LL;
     return ms && r.until != INT64_MAX ? r.until : 0;
 }
-bool tt_ws2::wait_fd(sref &r, short ev, DWORD ms, bool alertable)
+bool tt_ws2::wait_fd(sref &r, short ev, DWORD ms, bool alertable, const queue_wait *q)
 {
     int64_t left = -1;
     if (int64_t end = call_end(r, ms); end && (left = end - mono_ns()) <= 0) { errno = ETIMEDOUT; return false; }
-    return wait_fd_ns(r.s, r.fd, ev, left, alertable);
+    return wait_fd_ns(r.s, r.fd, ev, left, alertable, q);
+}
+/* the last close ends a stream receive with WSAECONNABORTED (Win11 26100 sweep162 closesocket_during.recv, _PEEK, _WAITALL, WSARecv,
+ * recvfrom, the AF_UNIX ones), a datagram receive and accept with WSAEINTR */
+static bool last_close(const tt_sock *s) { return s->type == SOCK_STREAM && __atomic_load_n(&s->closed, __ATOMIC_ACQUIRE); }
+/* sleeps until the operations queued before this call are done. 0, or the errno the call ends with */
+int tt_ws2::wait_queue(sref &r, bool read, DWORD ms, bool alertable, bool mind_shut)
+{
+    tt_sock *s = r.s;
+    const queue_wait q = { read ? &s->rq_len : &s->wq_len, read ? &s->rq_waiting : &s->wq_waiting, !mind_shut ? nullptr : read ? &s->rd_shut : &s->wr_shut };
+    int e = 0;
+    while (!e && __atomic_load_n(q.len, __ATOMIC_ACQUIRE)) {
+        if (q.shut && __atomic_load_n(q.shut, __ATOMIC_ACQUIRE)) return ESHUTDOWN;
+        if (!wait_fd(r, 0, ms, alertable, &q)) e = errno;
+    }
+    /* (a closed socket has no queue, and the descriptor is still open for this call: nothing goes to it any more) */
+    if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) return read ? ECONNABORTED : EINTR;
+    return e;
 }
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
 void tt_sock_apc_kick(tt_thread *t)
@@ -3649,46 +3682,12 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
     m->msg_iovlen = iov_cap(m->msg_iovlen);   /* (a stream: a short receive) */
     /* Serialize sync TCP recv behind pending overlapped WSARecv ops so we never steal their stream bytes. */
     if (r.s->type == SOCK_STREAM && !(flags & (MSG_OOB | MSG_PEEK)) && __atomic_load_n(&r.s->rq_len, __ATOMIC_ACQUIRE)) {
-        if (!force_block && r.s->nonblock) {
+        int e = EAGAIN;
+        if (force_block || !r.s->nonblock) { at_once = false; e = may_wait(m) ? wait_queue(r, true, r.s->rcv_ms, alertable) : EFAULT; }
+        if (e) {
             if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-            errno = EAGAIN;
+            errno = e;
             return -1;
-        }
-        at_once = false;
-        if (!may_wait(m)) {
-            if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-            errno = EFAULT;
-            return -1;
-        }
-        int64_t end = call_end(r, r.s->rcv_ms);
-        tt::SyncIo sio(r.s->sync_io);
-        sio.begin();
-        for (;;) {
-            uint32_t cur = __atomic_load_n(&r.s->rq_len, __ATOMIC_ACQUIRE);
-            if (!cur) break;
-            if (__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) {
-                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-                errno = ECONNABORTED; return -1;
-            }
-            if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) {
-                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-                errno = ESHUTDOWN; return -1;
-            }
-            if (sio.cancelled()) {
-                if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-                errno = ECANCELED; return -1;
-            }
-            struct timespec ts = { 0, 5000000 };
-            if (end) {
-                int64_t rem = end - mono_ns();
-                if (rem <= 0) {
-                    if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
-                    errno = ETIMEDOUT; return -1;
-                }
-                if (rem < 5000000LL) ts.tv_nsec = (long)rem;
-            }
-            __atomic_store_n(&r.s->rq_waiting, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&r.s->rq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->rq_waiting, 1u, &ts);
         }
     }
     bool gave_up = false;
@@ -3698,7 +3697,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
         if (!may_wait(m)) { errno = EFAULT; break; }
-        if (!wait_fd(r, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
+        if (!wait_fd(r, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; if (last_close(r.s)) errno = ECONNABORTED; break; }
         at_once = false;
     }
     if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
@@ -3832,9 +3831,6 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     }
     if (r.s->type == SOCK_STREAM && !(flags & MSG_OOB) && !ctl_len &&
         (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE) || __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE))) {
-        int64_t end = call_end(r, r.s->snd_ms);
-        tt::SyncIo sio(r.s->sync_io);
-        sio.begin();
         for (;;) {
             if (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE)) {
                 pthread_mutex_lock(&r.s->m);
@@ -3846,20 +3842,9 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                     continue;
                 }
             }
-            uint32_t wcur = __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE);
-            if (!wcur) break;
+            if (!__atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE)) break;
             if (!force_block && r.s->nonblock) { errno = EAGAIN; return -1; }
-            if (__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) { errno = ECONNABORTED; return -1; }
-            if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { errno = ESHUTDOWN; return -1; }
-            if (sio.cancelled()) { errno = ECANCELED; return -1; }
-            struct timespec ts = { 0, 5000000 };
-            if (end) {
-                int64_t rem = end - mono_ns();
-                if (rem <= 0) { errno = ETIMEDOUT; return -1; }
-                if (rem < 5000000LL) ts.tv_nsec = (long)rem;
-            }
-            __atomic_store_n(&r.s->wq_waiting, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&r.s->wq_len, __ATOMIC_SEQ_CST)) tt_futex_wait(&r.s->wq_waiting, 1u, &ts);
+            if (int e = wait_queue(r, false, r.s->snd_ms, alertable)) { errno = e; return -1; }
         }
     }
     for (;;) {

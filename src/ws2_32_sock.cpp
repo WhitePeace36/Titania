@@ -485,8 +485,8 @@ static void sock_teardown(tt_object *o)
     bool note_armed = s->note_armed; s->note_armed = false;
     __atomic_store_n(&s->rq_len, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s->wq_len, 0u, __ATOMIC_SEQ_CST);
-    qlen_wake(&s->rq_waiting);
-    qlen_wake(&s->wq_waiting);
+    qlen_wake(s, &s->rq_waiting);
+    qlen_wake(s, &s->wq_waiting);
     bool fin = false;
     if (!c.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
@@ -547,7 +547,7 @@ static void sock_teardown(tt_object *o)
                 uint32_t nsz = (uint32_t)ls->rq.size();
                 if (nsz == 0u) {
                     __atomic_store_n(&ls->rq_len, 0u, __ATOMIC_SEQ_CST);
-                    qlen_wake(&ls->rq_waiting);
+                    qlen_wake(ls, &ls->rq_waiting);
                 } else {
                     __atomic_store_n(&ls->rq_len, nsz, __ATOMIC_RELEASE);
                 }
@@ -657,8 +657,8 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
     } else {
         if (shutdown(r.fd, how) && errno != ENOTCONN) return fail();
     }
-    if (how != SHUT_WR) __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_RELEASE);
-    if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
+    if (how != SHUT_WR) { __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_SEQ_CST); qlen_wake(r.s, &r.s->rq_waiting); }
+    if (how != SHUT_RD) { __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST); qlen_wake(r.s, &r.s->wq_waiting); }
     return wsa_ok(0);
 }
 

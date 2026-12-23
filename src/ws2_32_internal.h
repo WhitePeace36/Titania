@@ -209,7 +209,7 @@ struct alignas(64) tt_sock {
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
-    uint32_t rq_waiting = 0, wq_waiting = 0;   /* 1: somebody may sleep here until rq_len/wq_len is 0 (Dekker-paired, qlen_wake) */
+    uint32_t rq_waiting = 0, wq_waiting = 0;   /* 1: somebody may sleep until rq_len/wq_len is 0 or rd_shut/wr_shut is set (Dekker-paired, wait_queue, qlen_wake) */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
      * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
@@ -240,7 +240,7 @@ static const size_t WCM_HDR = sizeof(SIZE_T) + 8;
 #define TF_DISCONNECT 0x01
 #define TF_REUSE_SOCKET 0x02
 enum { UE_RESET = 1, UE_ICMP = 2, UE_LOCAL = 4 };
-struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; sock_waiter *tnext; tt_thread *t; };
+struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; sock_waiter *tnext; tt_thread *t; const uint32_t *queue; };   /* queue: the *_waiting flag it sleeps for (wait_queue) */
 #define SIG_SOCKWAKE SIG_IOWAKE
 #define FIONBIO_W 0x8004667E
 #define FIONREAD_W 0x4004667F
@@ -420,8 +420,10 @@ constexpr size_t TT_IOV_MAX = 1024;
 static inline size_t iov_cap(size_t n) { return n < TT_IOV_MAX ? n : TT_IOV_MAX; }
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
-bool wait_fd(sref &r, short ev, DWORD ms, bool alertable = true);
-bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true);
+struct queue_wait { const uint32_t *len; uint32_t *waiting; const bool *shut; };   /* a wait for a queue of the socket instead of its fd */
+bool wait_fd(sref &r, short ev, DWORD ms, bool alertable = true, const queue_wait *q = nullptr);
+bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true, const queue_wait *q = nullptr);
+int wait_queue(sref &r, bool read, DWORD ms, bool alertable = true, bool mind_shut = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
 /* a call that worked: Windows leaves 0 in WSAGetLastError for these (observed for socket, bind, shutdown, getsockname,
@@ -476,11 +478,12 @@ inline int recv_refused(tt_sock *s, int fd, SOCKET h)
     if (!__atomic_load_n(&s->rd_shut, __ATOMIC_ACQUIRE)) return 0;
     return __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) == ECONNABORTED ? WSAECONNABORTED : WSAESHUTDOWN;
 }
-/* the queue length was set to 0. A flag that the waker takes, not a count: a thread ended in its sleep leaves one useless
- * wake behind, not one for every operation to come. */
-inline void qlen_wake(uint32_t *waiting)
+/* the queue length was set to 0, or the direction was shut down (seq_cst both). A flag that the waker takes, not a count: a
+ * thread ended in its sleep leaves one useless look behind, not one for every operation to come. */
+void queue_kick(tt_sock *s, const uint32_t *waiting);
+inline void qlen_wake(tt_sock *s, uint32_t *waiting)
 {
-    if (__atomic_load_n(waiting, __ATOMIC_SEQ_CST) && __atomic_exchange_n(waiting, 0u, __ATOMIC_SEQ_CST)) tt_futex_wake(waiting, INT32_MAX);
+    if (__builtin_expect(__atomic_load_n(waiting, __ATOMIC_SEQ_CST), 0) && __atomic_exchange_n(waiting, 0u, __ATOMIC_SEQ_CST)) queue_kick(s, waiting);
 }
 inline void note_stream_rst(tt_sock *s, int e)
 {

@@ -185,7 +185,10 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             set_wsa(0);
             return TRUE;
         }
-        if (wq_busy) { usleep(1000); continue; }
+        if (wq_busy) {
+            if (int e = wait_queue(r, false, 0, true, false); e && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) { delete op; errno = e; fail(); return FALSE; }
+            continue;
+        }
         if (!wait_fd(r, POLLOUT, 0)) { delete op; fail(); return FALSE; }
     }
 }
@@ -318,7 +321,8 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
     pthread_mutex_lock(&r.s->m);
     if (r.s->closed) { pthread_mutex_unlock(&r.s->m); set_wsa(WSAENOTSOCK); return FALSE; }
     if (r.s->snd_buf || !r.s->wq.empty()) {
-        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+        qlen_wake(r.s, &r.s->wq_waiting);
         if (ov) {
             sock_op *op = new_op(r.o.get(), ov, nullptr);
             op->kind = OP_XMIT;
