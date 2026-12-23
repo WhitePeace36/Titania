@@ -277,18 +277,19 @@ static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
     return t->f;
 }
 /* Windows writes every digit ("1.5000"), which is the room _gcvt_s asks for, and then closes up over the zeros at the end,
- * which stay behind the terminator (Win11 26100). buf: what "%#.*g" wrote */
-static void gcvt_close_up(char *buf)
+ * which stay behind the terminator (Win11 26100). buf: the len characters "%#.*g" wrote */
+static void gcvt_close_up(char *buf, int len)
 {
-    char *point = strchr(buf, '.');
-    if (!point) return;                                      /* inf, nan */
-    char *tail = strchr(buf, 'e');
-    if (!tail) tail = buf + strlen(buf);
+    char *point = buf, *end = buf + len, *tail = end;
+    while ((*point >= '0' && *point <= '9') || *point == '-') point++;
+    if (*point != '.') return;                               /* inf, nan */
+    for (int i = 4; i <= 5; i++) if (len > i && end[-i] == 'e') tail = end - i;   /* e+10, e+300 */
     char *p = tail;
     while (p[-1] == '0') p--;
     if (p - 1 == point) p--;
     *point = *crt_decimal_point(nullptr);
-    memmove(p, tail, strlen(tail) + 1);
+    while (tail < end) *p++ = *tail++;
+    *p = 0;
 }
 static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
 {
@@ -312,15 +313,14 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
         return ERANGE;
     }
     snprintf(buf, size, "%#.*g", fmt_digits, number);
-    gcvt_close_up(buf);
+    gcvt_close_up(buf, len);
     return 0;
 }
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     if (digits < 0 || digits >= 349) { tt_crt_invalid_parameter(); errno = ERANGE; return nullptr; }
-    sprintf(buf, "%#.*g", digits, number);
-    gcvt_close_up(buf);
+    gcvt_close_up(buf, sprintf(buf, "%#.*g", digits, number));
     return buf;
 }
 

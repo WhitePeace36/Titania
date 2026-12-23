@@ -1248,11 +1248,11 @@ static double math_check2(const char *name, double x, double y, double r, int sa
  * sets its flag, and one of a signalling NaN "invalid": where Windows sets neither, only the bits of x are looked at. */
 static const bool crt_sse41 = __builtin_cpu_supports("sse4.1");
 #define SLOW [[gnu::noinline]]
-#define TT_LEAF __attribute__((no_stack_protector))
+#define TT_NOSP __attribute__((no_stack_protector))
 #define FAST1(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
-    static CDECL TT_LEAF T tt_m_##n(T x) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x); }
+    static CDECL TT_NOSP T tt_m_##n(T x) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x); }
 #define FAST2(n, T, AS, ok, expr) SLOW AS(slow_##n, n) \
-    static CDECL TT_LEAF T tt_m_##n(T x, T y) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x, y); }
+    static CDECL TT_NOSP T tt_m_##n(T x, T y) { return __builtin_expect(ok, 1) ? (expr) : slow_##n(x, y); }
 /* roundsd/roundss; mode: _MM_FROUND_TO_*, with _MM_FROUND_NO_EXC (8) the status flags stay as they are */
 template <int mode> static inline __attribute__((always_inline)) double sse_round(double x) { double r; __asm__("roundsd %2, %1, %0" : "=x"(r) : "x"(x), "i"(mode)); return r; }
 template <int mode> static inline __attribute__((always_inline)) float sse_round(float x) { float r; __asm__("roundss %2, %1, %0" : "=x"(r) : "x"(x), "i"(mode)); return r; }
@@ -1308,7 +1308,7 @@ MS1(floor, double, M1_AS, 9, quiet_nan(x)) MS1(floorf, float, M1F_AS, 9, quiet_n
 FAST1(floor, double, M1_AS, crt_sse41 && x == x, sse_round<1>(x)) FAST1(floorf, float, M1F_AS, crt_sse41 && x == x, sse_round<1>(x))
 FAST1(ceil, double, M1_AS, crt_sse41 && x == x, sse_round<2>(x)) FAST1(ceilf, float, M1F_AS, crt_sse41 && x == x, sse_round<2>(x))
 #endif
-#define UCRT1(n, T, expr) static CDECL TT_LEAF T ucrt_m_##n(T x) { return __builtin_expect(crt_sse41, 1) ? (expr) : slow_##n(x); }
+#define UCRT1(n, T, expr) static CDECL TT_NOSP T ucrt_m_##n(T x) { return __builtin_expect(crt_sse41, 1) ? (expr) : slow_##n(x); }
 UCRT1(floor, double, sse_round<9>(x)) UCRT1(floorf, float, sse_round<9>(x)) UCRT1(ceil, double, sse_round<10>(x)) UCRT1(ceilf, float, sse_round<10>(x))
 FAST1(trunc, double, M1_AS, crt_sse41, sse_round<11>(x)) FAST1(truncf, float, M1F_AS, crt_sse41, sse_round<11>(x))
 FAST1(nearbyint, double, M1_AS, crt_sse41, sse_nearbyint(x)) FAST1(nearbyintf, float, M1F_AS, crt_sse41, sse_nearbyint(x))
@@ -1330,7 +1330,7 @@ FAST1(sqrt, double, ROOT_AS, to_bits(x) <= to_bits(__builtin_inf()), sse_sqrt(x)
 FAST1(sqrt, double, M1_AS, __builtin_isgreaterequal(x, 0.0), sse_sqrt(x)) FAST1(sqrtf, float, M1F_AS, __builtin_isgreaterequal(x, 0.0f), sse_sqrt(x))
 #endif
 FAST1(fabs, double, M1_AS, !bits_nan(x), __builtin_fabs(x)) FAST1(fabsf, float, M1F_AS, !bits_nan(x), __builtin_fabsf(x))
-static CDECL TT_LEAF double ucrt_m_fabs(double x) { return __builtin_fabs(x); }
+static CDECL TT_NOSP double ucrt_m_fabs(double x) { return __builtin_fabs(x); }
 FAST2(copysign, double, M2_AS, x == x, __builtin_copysign(x, y)) FAST2(copysignf, float, M2F_AS, x == x, __builtin_copysignf(x, y))
 /* two zeros of different sign: which one comes back is left to the host's */
 #define PICKS(x, y) (__builtin_islessgreater(x, y) || (x == y && x != 0))

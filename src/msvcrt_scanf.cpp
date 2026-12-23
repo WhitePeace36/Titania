@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include "crt_locale.h"
+#include "crt_x87.h"
 #include <math.h>
 #include <string>
 #include <type_traits>
@@ -108,6 +109,15 @@ void store_int(void *dst, int size, uint64_t v)
     }
 }
 
+/* twice the room for a number's len characters, and its terminator, in big */
+[[gnu::noinline, gnu::cold]] char *grow(std::string &big, const char *num, size_t len)
+{
+    bool first = big.empty();
+    big.resize(2 * len + 1);
+    if (first) memcpy(big.data(), num, len);
+    return big.data();
+}
+
 template <class C, class Src>
 int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, void *loc)
 {
@@ -162,7 +172,8 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if (!suppress) store_int(ap.ptr(), size, in.pos);
             continue;
         }
-        bool flt = type < 0x80 && strchr("eEfFgGaA", type);   /* (a wide format char above 0xFF is no float, bug: truncated) */
+        int low = type | 0x20;                              /* (a wide format char above 0xFF is no float, bug: truncated) */
+        bool flt = low == 'f' || low == 'g' || low == 'e' || low == 'a';
         if ((opt & SCANF_NO_FLOAT) && flt) return assigned;
         /* text conversions */
         if (type == 's' || type == 'c' || type == '[' || type == 'S' || type == 'C') {
@@ -223,14 +234,19 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
         while ((c = in.get()) != EOF_ && is_space(c)) {}
         if (c == EOF_) return at_eof_failure();
         if (!width) width = (size_t)-1;
-        std::string num;
-        auto take = [&](int ch) __attribute__((always_inline)) { num += (char)ch; c = num.size() < width ? in.get() : EOF_; };
-        auto done = [&]() { if (c != EOF_ || num.size() < width) in.unget(c); };
+        char room[128], *num = room; size_t len = 0, last = sizeof room - 1;   /* the characters taken; more than fit there: in big */
+        std::string big;
+        auto take = [&](int ch) __attribute__((always_inline)) {
+            if (__builtin_expect(len == last, 0)) { num = grow(big, num, len); last = big.size() - 1; }
+            num[len++] = (char)ch;
+            c = len < width ? in.get() : EOF_;
+        };
+        auto done = [&]() __attribute__((always_inline)) { if (c != EOF_ || len < width) in.unget(c); };
         if (flt) {
             if (c == '+' || c == '-') take(c);
             int hexf = 0;
-            if (!(opt & SCANF_MSVCRT) && c == '0' && num.size() < width) { take(c); if ((c == 'x' || c == 'X') && num.size() < width) { take(c); hexf = 1; } }
-            bool digits = num.size() && num.back() == '0', whole = true;
+            if (!(opt & SCANF_MSVCRT) && c == '0' && len < width) { take(c); if ((c == 'x' || c == 'X') && len < width) { take(c); hexf = 1; } }
+            bool digits = len && num[len - 1] == '0', whole = true;
             const C *dp;                                         /* what printf writes and strtod reads; narrow it may be several bytes */
             if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
             size_t at = 0, dl = 0;                               /* where num has it: dl characters, '.' for the host's strtod */
@@ -238,13 +254,13 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             if ((c | 0x20) == 'i' || (c | 0x20) == 'n') {        /* "inf", "infinity", "nan": the longest complete one */
                 const char *word = (c | 0x20) == 'i' ? "infinity" : "nan";
                 size_t k = 0;
-                while (word[k] && c != EOF_ && (c | 0x20) == word[k] && num.size() < width) { take(c); k++; }
+                while (word[k] && c != EOF_ && (c | 0x20) == word[k] && len < width) { take(c); k++; }
                 bool ok = word[k] == 0 || (word[0] == 'i' && k == 3);   /* stopped right after "inf" */
                 if (!ok) { if (c == EOF_) return at_eof_failure(); done(); return assigned; }
             } else {
                 while (c != EOF_ && isd(c)) { digits = true; take(c); }
                 if (*dp && c == uch(*dp)) {
-                    at = num.size();
+                    at = len;
                     while (dp[dl] && c == uch(dp[dl])) { take(c); dl++; }
                     whole = !dp[dl];                             /* a part of it ends the number */
                     while (whole && c != EOF_ && isd(c)) { digits = true; take(c); }
@@ -262,16 +278,21 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
             done();
             conversions++;
             if (suppress) continue;
-            if (dl > 1 || (dl && num[at] != '.')) num.replace(at, dl, whole ? "." : "");
+            num[len] = 0;
+            if (dl) { num[at] = '.'; if (dl > 1) memmove(num + at + 1, num + at + dl, len + 1 - at - dl); }
             void *dst = ap.ptr();
-            int saved = errno;
-            if (size == 3 || size == 6) *(double *)dst = strtod(num.c_str(), nullptr);
-            else {   /* rounded once (bug: through double), which msvcrt.dll does with the first 25 digits */
-                size_t seen = 0;
-                if (opt & SCANF_MSVCRT) for (char &d : num) { if (d == 'e' || d == 'E') break; if (d >= '0' && d <= '9' && (seen || d != '0') && ++seen > 25) d = '0'; }
-                *(float *)dst = strtof(num.c_str(), nullptr);
+            int *err = &errno, saved = *err;
+            if (size == 3 || size == 6) {
+                double v;
+                { X87RoundingOfSse mode; v = strtod(num, nullptr); }
+                *(double *)dst = v;
+            } else {   /* rounded once (bug: through double), which msvcrt.dll does with the first 25 digits */
+                size_t seen = 0; float v;
+                if ((opt & SCANF_MSVCRT) && len > 25) for (char *d = num; *d && *d != 'e' && *d != 'E'; d++) if (*d >= '0' && *d <= '9' && (seen || *d != '0') && ++seen > 25) *d = '0';
+                { X87RoundingOfSse mode; v = strtof(num, nullptr); }
+                *(float *)dst = v;
             }
-            errno = saved;
+            *err = saved;
             assigned++;
             continue;
         }
@@ -284,13 +305,13 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt, voi
         }
         bool neg = false;
         if (c == '+' || c == '-') { neg = c == '-'; take(c); }
-        if ((base == 0 || (base == 16 && !(type == 'p' && (opt & SCANF_MSVCRT)))) && c == '0' && num.size() < width) {
+        if ((base == 0 || (base == 16 && !(type == 'p' && (opt & SCANF_MSVCRT)))) && c == '0' && len < width) {
             take(c);
-            if ((c == 'x' || c == 'X') && num.size() < width) { take(c); base = 16; }
+            if ((c == 'x' || c == 'X') && len < width) { take(c); base = 16; }
             else if (base == 0) base = 8;
         }
         if (base == 0) base = 10;
-        bool digits = !num.empty() && (num.back() == '0');
+        bool digits = len && num[len - 1] == '0';
         uint64_t v = 0;
         while (c != EOF_ && digit_val(c) < base) { v = v * (uint64_t)base + (uint64_t)digit_val(c); digits = true; take(c); }
         done();

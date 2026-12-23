@@ -10,6 +10,7 @@
  * needs to be freed. Multibyte text is in the code page of the locale's LC_CTYPE.
  */
 #include "crt_locale.h"
+#include "crt_x87.h"
 #include "nls.h"
 #include "codepage.h"
 #include <string>
@@ -951,9 +952,12 @@ template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std:
     int saved = errno;
     errno = 0;
     T r;
-    if constexpr (sizeof(T) == 4) r = strtof(t.c_str(), nullptr);
-    else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
-    else r = strtold(t.c_str(), nullptr);
+    {
+        X87RoundingOfSse mode;
+        if constexpr (sizeof(T) == 4) r = strtof(t.c_str(), nullptr);
+        else if constexpr (sizeof(T) == 8) r = strtod(t.c_str(), nullptr);
+        else r = strtold(t.c_str(), nullptr);
+    }
     if (keep_errno) errno = saved; else range_errno(r, saved);
     return r;
 }
@@ -1008,7 +1012,8 @@ template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std
     std::string big;
     size_t at = SIZE_MAX, dl = 0;
     while (dp[dl]) dl++;
-    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.') text = (const char *)s;
+    unsigned rounding = X87RoundingOfSse::now();
+    if (sizeof(C) == 1 && dl == 1 && dp[0] == '.' && !rounding) text = (const char *)s;
     else {
         size_t n = c99_span(s, dp, dl, at);
         if (n >= sizeof small) { big.resize(n); text = t = big.data(); }
@@ -1017,7 +1022,8 @@ template <class T, bool keep_errno = false, class C> T c99_strto(const C *s, std
     }
     int saved = errno;
     errno = 0;
-    T r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te);
+    T r;
+    { X87RoundingOfSse mode(rounding); r = sizeof(T) == 4 ? strtof(text, &te) : strtod(text, &te); }
     if (keep_errno) errno = saved; else range_errno(r, saved);
     size_t used = (size_t)(te - text);
     if (end) *end = (C *)s + (used > at ? used + dl - 1 : used);

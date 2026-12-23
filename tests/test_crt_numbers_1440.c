@@ -9,8 +9,8 @@
  *   read     long numbers, how far strtod and wcstod look, scanf's locale and its rounding
  *   recorded what Windows 11 26100 answered where no calculation helps: the locales' signs, scanf's text and errno, the
  *            status flags, _gcvt, msvcirt's streams (win-26100-q1440, run 18, the rows of sweep221 named there)
- *   control  the rounding modes, and denormals while the program has its exceptions unmasked (last: a runtime that raises
- *            one there ends the program)
+ *   control  the rounding modes, the readers' too, and denormals while the program has its exceptions unmasked (last: a
+ *            runtime that raises one there ends the program)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -640,6 +640,19 @@ static void test_read(void)
         CHECK(scan_lw(d, NULL, L"1.5", L"%lf%n", &v, &n) == 1 && v == 1.5 && n == 3, "%s!swscanf(1.5) in C is %g, %d read", dll_name[d], v, n);
         /* just below the middle of two floats, which is the double next to it: rounded once */
         CHECK(scan_l(d, NULL, "1.00000017881393432617187499", "%f", &f) == 1 && bitsf(f) == 0x3f800001, "%s!sscanf(%%f) is %08x", dll_name[d], bitsf(f));
+        /* scanf's numbers of every length around the room it has for them: zeros and 25e-1, 1 and as many zeros as its exponent takes away */
+        for (int k = 0; k < 2; k++) for (int zeros = 1; zeros < 5000; zeros += zeros < 530 ? 1 : 1117) {
+            double got[2] = { -1, -1 }, want = k ? 1 : 2.5; float gotf[2] = { -1, -1 }; int read[4] = { -1, -1, -1, -1 };
+            memset(text, '0', (size_t)zeros + 1);
+            if (k) text[0] = '1';
+            sprintf(text + zeros + k, k ? "e-%d 7" : "25e-1 7", zeros);
+            int length = (int)strcspn(text, " ");
+            for (int i = 0; !i || text[i - 1]; i++) wtext[i] = (BYTE)text[i];
+            scan_l(d, NULL, text, "%lf%n", &got[0], &read[0]); scan_lw(d, NULL, wtext, L"%lf%n", &got[1], &read[1]);
+            scan_l(d, NULL, text, "%f%n", &gotf[0], &read[2]); scan_lw(d, NULL, wtext, L"%f%n", &gotf[1], &read[3]);
+            CHECK(got[0] == want && got[1] == want && gotf[0] == want && gotf[1] == want && read[0] == length && read[1] == length && read[2] == length && read[3] == length,
+                  "%s: scanf of %d characters: %g %g %g %g, %d %d %d %d read, expected %g", dll_name[d], length, got[0], got[1], gotf[0], gotf[1], read[0], read[1], read[2], read[3], want);
+        }
         locale_free(d, l);
     }
     /* the current locale, a stream, and a decimal point of two bytes: whole, and only its first one */
@@ -675,6 +688,34 @@ typedef float (__cdecl *fnf_t)(float);
 #define CALLF(ret, f, x) ((ret (__cdecl *)(uint32_t))(void *)(f))(x)
 #endif
 static void __cdecl on_invalid(const WCHAR *e, const WCHAR *f, const WCHAR *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; }
+/* strtod and scanf round as the program has set it, and leave its control words alone. 32-bit programs always had that; the
+ * host's strtod looks at the x87 word, of which a 64-bit program knows nothing. (Not recorded on Windows: question 300, addition) */
+static unsigned x87_word(void) { unsigned short w; __asm__ volatile("fnstcw %0" : "=m"(w)); return w; }
+static void check_read_modes(void)
+{
+    static const unsigned mode[] = { _RC_NEAR, _RC_DOWN, _RC_UP, _RC_CHOP };
+    static const struct { const char *text; uint64_t v[4]; uint32_t f[4]; } num[] = {
+        { "0.1", { 0x3FB999999999999Aull, 0x3FB9999999999999ull, 0x3FB999999999999Aull, 0x3FB9999999999999ull }, { 0x3DCCCCCD, 0x3DCCCCCC, 0x3DCCCCCD, 0x3DCCCCCC } },
+        { "0.3", { 0x3FD3333333333333ull, 0x3FD3333333333333ull, 0x3FD3333333333334ull, 0x3FD3333333333333ull }, { 0x3E99999A, 0x3E999999, 0x3E99999A, 0x3E999999 } },
+        { "-0.1", { 0xBFB999999999999Aull, 0xBFB999999999999Aull, 0xBFB9999999999999ull, 0xBFB9999999999999ull }, { 0xBDCCCCCD, 0xBDCCCCCD, 0xBDCCCCCC, 0xBDCCCCCC } } };
+    for (int d = 0; d < 2; d++) for (int i = 0; i < 3; i++) for (int m = 0; m < 4; m++) {
+        unsigned (__cdecl *control)(unsigned, unsigned) = SYM(d, "_controlfp");
+        double (__cdecl *to)(const char *, char **) = SYM(d, "strtod"), (__cdecl *wto)(const WCHAR *, WCHAR **) = SYM(d, "wcstod"), (__cdecl *ato)(const char *) = SYM(d, "atof"), (__cdecl *wato)(const WCHAR *) = SYM(d, "_wtof");
+        float (__cdecl *tof)(const char *, char **) = SYM(0, "strtof"), (__cdecl *wtof_)(const WCHAR *, WCHAR **) = SYM(0, "wcstof");
+        const char *t = num[i].text; WCHAR w[8]; volatile double v[6] = { 0 }; volatile float f[4] = { 0 };
+        for (int k = 0; !k || t[k - 1]; k++) w[k] = (BYTE)t[k];
+        control(mode[m], _MCW_RC);
+        unsigned before = control(0, 0), x87 = x87_word();
+        v[0] = to(t, NULL); v[1] = wto(w, NULL); v[2] = ato(t); v[3] = wato(w);
+        f[0] = tof(t, NULL); f[1] = wtof_(w, NULL);
+        scan_l(d, NULL, t, "%lf", (void *)&v[4], NULL); scan_lw(d, NULL, w, L"%lf", (void *)&v[5], NULL); scan_l(d, NULL, t, "%f", (void *)&f[2], NULL); scan_lw(d, NULL, w, L"%f", (void *)&f[3], NULL);
+        unsigned after = control(0, 0), x87_after = x87_word();
+        control(_RC_NEAR, _MCW_RC);
+        CHECK(before == after && x87 == x87_after, "%s, rounding mode %d: control word %x, then %x, x87 %x, then %x", dll_name[d], m, before, after, x87, x87_after);
+        for (int k = 0; k < 6; k++) CHECK(bits(v[k]) == num[i].v[m], "%s, rounding mode %d: reader %d of %s: %016llx, expected %016llx", dll_name[d], m, k, t, (unsigned long long)bits(v[k]), (unsigned long long)num[i].v[m]);
+        for (int k = 0; k < 4; k++) CHECK(bitsf(f[k]) == num[i].f[m], "%s, rounding mode %d: float reader %d of %s: %08x, expected %08x", dll_name[d], m, k, t, bitsf(f[k]), num[i].f[m]);
+    }
+}
 static void test_control(void)
 {
     static const char *const names[] = { "floor", "ceil", "trunc", "round", "nearbyint" };
@@ -733,6 +774,7 @@ static void test_control(void)
             CHECK(!status(), "%s!%s of a denormal: status %x", dll_name[d], longs[k], status());
         }
     }
+    check_read_modes();
     /* denormals, all but "inexact" unmasked: none of these is an underflow */
     printf("denormals with unmasked exceptions\n"); fflush(stdout);
     for (int d = 0; d < 2; d++) for (int neg = 0; neg < 2; neg++) {
@@ -876,7 +918,7 @@ static void check_small(void)
     static const struct { const char *text; uint64_t value; uint32_t f, f_ms; int range, rangef; } num[] = {
         { "1.00000017881393432617187499", 0x3FF0000030000000ull, 0x3F800001, 0x3F800001, 0, 0 }, { "1.0000000596046447753906249", 0x3FF0000010000000ull, 0x3F800000, 0x3F800000, 0, 0 },
         { "1.0000000596046447753906251", 0x3FF0000010000000ull, 0x3F800001, 0x3F800000, 0, 0 }, { "1e300", 0x7E37E43C8800759Cull, 0x7F800000, 0x7F800000, 0, 34 },
-        { "1e400", 0x7FF0000000000000ull, 0x7F800000, 0x7F800000, 34, 34 }, { "1e-60", 0x3380000000000000ull /* not compared */, 0, 0, 0, 34 }, { "1e-400", 0, 0, 0, 34, 34 },
+        { "1e400", 0x7FF0000000000000ull, 0x7F800000, 0x7F800000, 34, 34 }, { "1e-60", 0x3379B604AAACA626ull, 0, 0, 0, 34 }, { "1e-400", 0, 0, 0, 34, 34 },
         { "1e-310", 0x000012688B70E62Bull, 0, 0, 0, 34 }, { "1e39", 0x48078287F49C4A1Dull, 0x7F800000, 0x7F800000, 0, 34 }, { "1e-40", 0x37A16C262777579Cull, 0x000116C2, 0x000116C2, 0, 0 },
         { "1.5", 0x3FF8000000000000ull, 0x3FC00000, 0x3FC00000, 0, 0 } };
     for (int d = 0; d < 2; d++) for (int i = 0; i < 11; i++) {
@@ -894,7 +936,7 @@ static void check_small(void)
         CHECK(e[2] == (num[i].range ? num[i].range : 77) && e[3] == e[2], "%s: errno is %d after strtod and %d after wcstod of %s", dll_name[d], e[2], e[3], t);
         uint32_t want = d ? num[i].f_ms : num[i].f;
         CHECK(bitsf(f[0]) == want && bitsf(f[1]) == want, "%s!sscanf(%%f) of %s is %08x, swscanf's %08x, on Windows %08x", dll_name[d], t, bitsf(f[0]), bitsf(f[1]), want);
-        for (int m = 0; i != 5 && m < 5; m++) CHECK(bits(v[m]) == num[i].value, "%s: reader %d of %s: %016llx, on Windows %016llx", dll_name[d], m, t, (unsigned long long)bits(v[m]), (unsigned long long)num[i].value);
+        for (int m = 0; m < 5; m++) CHECK(bits(v[m]) == num[i].value, "%s: reader %d of %s: %016llx, on Windows %016llx", dll_name[d], m, t, (unsigned long long)bits(v[m]), (unsigned long long)num[i].value);
         if (d || !tof) continue;                                        /* Windows' msvcrt.dll has no strtof */
         *errno_() = 77; f[2] = tof(t, NULL);
         CHECK(bitsf(f[2]) == num[i].f && *errno_() == (num[i].rangef ? num[i].rangef : 77), "ucrtbase!strtof(%s) is %08x, errno %d", t, bitsf(f[2]), *errno_());
@@ -919,6 +961,13 @@ static void check_gcvt_and_streams(void)
             CHECK(size < 9 ? r == 34 && !b[0] && b[1] == 0x55 : !r && !memcmp(b, want, 10), "%s!_gcvt_s with room for %d, %s: %d, %02x %02x", dll_name[d], size, name[d][i], r, (BYTE)b[0], (BYTE)b[1]);
         }
         set(0, "C");
+        /* what closing up must find: the exponent, no zeros, no digits behind the point, no point at all */
+        static const struct { double v; int digits; const char *text; } form[] = { { 1e10, 5, "1e+10" }, { -1.25e-7, 6, "-1.25e-07" }, { 1.5e300, 4, "1.5e+300" }, { 1e100, 1, "1e+100" }, { 12345, 5, "12345" },
+            { 100, 3, "100" }, { -0.001, 3, "-0.001" }, { 0, 4, "0" }, { 1.0 / 3, 6, "0.333333" } };
+        for (int k = 0; k < 9; k++) {
+            char g[40], g_s[40];
+            CHECK(gcvt_(form[k].v, form[k].digits, g) == g && !gcvt_s_(g_s, sizeof g_s, form[k].v, form[k].digits) && !strcmp(g, form[k].text) && !strcmp(g_s, g), "%s!_gcvt(%g, %d) is %s, _gcvt_s's %s", dll_name[d], form[k].v, form[k].digits, g, g_s);
+        }
         if (set_invalid) set_invalid(was);
     }
 #ifdef _WIN64
