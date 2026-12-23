@@ -111,7 +111,8 @@ static __attribute__((noinline, noreturn)) void ms_jump(void) { if (__readfsdwor
 static jmp_buf g_ms_jb;
 static __attribute__((noinline, noreturn)) void ms_jump(void) { longjmp(g_ms_jb, 1); }
 #endif
-static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody reports instead (jump_out), 3: the thread ends, 4: ms_jump (ms_out) */
+static HANDLE g_in_cb, g_go_cb;
+static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody reports instead (jump_out), 3: the thread ends, 4: ms_jump (ms_out), 5: it stays in the callback */
 {
     LONG how;
     count();
@@ -119,6 +120,7 @@ static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody r
     if (how == 2) __builtin_longjmp(g_jb, 1);
     if (how == 3) ExitThread(3);
     if (how == 4) ms_jump();
+    if (how == 5) { SetEvent(g_in_cb); WaitForSingleObject(g_go_cb, INFINITE); return; }
     if (g_kind) *g_bad = 1;
     else RaiseException(CODE, 0, 0, NULL);
     InterlockedIncrement(&R->went_on);
@@ -552,6 +554,31 @@ static void x_paint(void)
         CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_REMOVE), "no WM_PAINT %d", i);
         CHECK(seh_call(dispatch, &m, &n) == 1, "handler %d", i);
         CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_NOREMOVE), "not asked again %d", i);
+    }
+}
+/* a window whose first WM_PAINT is left by a longjmp or by an exception the program catches around its message loop is painted on
+ * every later round (bug WS-14: it counted as "being painted" for good: 1 WM_PAINT in 20 rounds, the window froze) */
+static int g_paints;
+static LRESULT CALLBACK again_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_PAINT && !g_paints++) leave(NULL);
+    return DefWindowProcW(h, m, w, l);
+}
+static void x_paint_again(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    for (g_how = 1; g_how >= 0; g_how--) {
+        HWND h = window_of(again_wnd, L"again", NULL);
+        volatile int left = 0, i;
+        MSG m;
+        ShowWindow(h, SW_SHOWNA);
+        for (i = g_paints = 0; i < 20; i++) {
+            InvalidateRect(h, NULL, FALSE);
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) if (setjmp(g_out) || seh_call(dispatch, &m, &n)) left++;
+        }
+        CHECK(left == 1 && g_paints == 21, "%s: left %d times, %d WM_PAINT", g_how ? "longjmp" : "exception", left, g_paints);
+        CHECK(!GetUpdateRect(h, NULL, FALSE), "%s: still to be painted", g_how ? "longjmp" : "exception");
+        DestroyWindow(h);
     }
 }
 static void x_dpi(void)
@@ -1945,6 +1972,61 @@ static void x_bare_mmio(void)
     g_io = mmioOpenW(NULL, &i, MMIO_READ);
     stale_chain(stale_read);
 }
+/* recorded on Windows 11 x86 (sweep209, q1440.jump.mmio_procedure.*): the outer handler is reached, and right after the jump fs:0 is
+ * the program's own record (bug: it was one of Titania's, of the ended mmioRead) */
+static __attribute__((noinline)) void fault_now(void) { *g_bad = 1; }
+static void jump_mmio(void *p)
+{
+    int k = (int)(LONG_PTR)p;
+#ifdef __i386__
+    DWORD own = __readfsdword(0), now;
+#endif
+    g_raise = 2;
+    CHECK(jump_bare(stale_read), "no jump");
+#ifdef __i386__
+    now = __readfsdword(0);
+    CHECK(now == own, "%d: fs:0 %#lx, the program's own record %#lx", k, now, own);
+#endif
+    if (k == 1) old_stack_gone();
+    if (k == 2) { stale_read(); stale_read(); }
+    if (k == 3) fault_now();
+    do_raise(NULL);
+}
+static void x_jump_mmio_rows(void)
+{
+    MMIOINFO i;
+    int k;
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    for (k = 0; k < 4; k++) {   /* raise_at_once, stack_overwritten_before, the_same_calls_again_before, access_violation */
+        struct node n = { take, NULL, 0, 0, 0 };
+        CHECK(seh_call(jump_mmio, (void *)(LONG_PTR)k, &n) == 1 && n.asked == 1 && n.code == (k == 3 ? STATUS_ACCESS_VIOLATION : CODE), "%d: asked %ld, %#lx", k, n.asked, n.code);
+    }
+}
+/* ... where a gone record was there is { -1, an address on the stack } now, as in the frame of an MSVC C++ function: no record */
+static __attribute__((noinline)) void raise_minus(int odd, ULONG_PTR at)
+{
+    ULONG_PTR volatile b[1000];
+    int i;
+    for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? at : (ULONG_PTR)-1;
+    do_raise(NULL);
+}
+static void place_raise(void *p) { int k = (int)(LONG_PTR)p; g_raise = 2; CHECK(jump_bare(k & 2 ? stale_send : stale_read), "no jump"); raise_minus(k & 1, (ULONG_PTR)&k); }
+static void x_bare_place(void)
+{
+    MMIOINFO i;
+    int k;
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    stale_dpi();
+    for (k = 0; k < 4; k++) {
+        struct node n = { take, NULL, 0, 0, 0 };
+        CHECK(seh_call(place_raise, (void *)(LONG_PTR)(3 - k), &n) == 1 && n.asked == 1 && n.code == CODE, "%d: asked %ld, %#lx", 3 - k, n.asked, n.code);
+    }
+}
+/* These four are not Windows' answer: it ENDS the program there, all 20 recorded rows (sweep209, q1440.jump.window_procedure.*,
+ * hook_WH_CALLWNDPROC.*, message_sent_by_another_thread.*: exit code E0001234 or C0000005, no handler reached). Here the program
+ * goes on, as on Windows with mmio; what they hold on to is that the chain leads to its handler and not into a gone call. */
 static void x_bare_send(void) { stale_dpi(); stale_chain(stale_send); }
 static void x_bare_pos(void) { stale_window(); stale_chain(stale_pos); }
 static void x_bare_sent(void) { stale_window(); stale_chain(stale_sent); }
@@ -2103,6 +2185,182 @@ static void x_acm_open_used(void)
     CHECK(R->other_back && R->other_ret == MMSYSERR_ALLOCATED, "acmDriverRemove while the first DRV_OPEN goes on: back %ld, %ld", R->other_back, (long)R->other_ret);
     SetEvent(g_acm_go);
     CHECK(!WaitForSingleObject(t, 3000) && GetExitCodeThread(t, &c) && !c && !acmDriverRemove(g_acm, 0), "the first acmDriverOpen: %lu", c);
+}
+/* two threads that wait for each other: acmDriverRemove inside the driver's message while another thread's waits for that message
+ * (bug: both waited for good; that a removal in a call of the driver's gives MMSYSERR_ALLOCATED is recorded, q1440.acm.*) */
+static UINT g_twice_at;
+static MMRESULT g_twice;
+static LRESULT CALLBACK acm_twice(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
+{
+    (void)id; (void)a; (void)b;
+    if (m == g_twice_at) { g_twice_at = 0; g_acm = h; CHECK(!soon_ms(acm_remove, 100), "acmDriverRemove during %x: %ld", m, (long)R->other_ret); g_twice = acmDriverRemove(h, 0); }
+    return m == 0x600A ? MMSYSERR_NOERROR : 1;
+}
+static DWORD WINAPI twice_open(void *p) { HACMDRIVER d; (void)p; return acmDriverOpen(&d, g_acm, 0); }
+static DWORD WINAPI twice_ask(void *p) { static ACMDRIVERDETAILSW d; (void)p; d.cbStruct = sizeof d; return acmDriverDetailsW(g_acm, &d, 0); }
+static void x_acm_remove_twice(void)
+{
+    int k, i;
+    for (k = 0; k < 2; k++) {
+        HANDLE t;
+        DWORD c = 99;
+        CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_twice, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+        g_twice = 99; g_twice_at = k ? 0x600A : 3;
+        t = CreateThread(NULL, 0, k ? twice_ask : twice_open, NULL, 0, NULL);
+        CHECK(!WaitForSingleObject(t, 2000) && GetExitCodeThread(t, &c) && !c && g_twice == MMSYSERR_ALLOCATED, "%d: the call %#lx, acmDriverRemove in it %u", k, c, g_twice);
+        for (i = 0; i < 200 && !R->other_back; i++) Sleep(10);
+        CHECK(R->other_back && R->other_ret == (k ? MMSYSERR_NOERROR : MMSYSERR_ALLOCATED), "%d: the other thread's acmDriverRemove: back %ld, %ld", k, R->other_back, (long)R->other_ret);
+    }
+}
+/* the same as thread_ends for a thread that TerminateThread ends in the callback (bug: nothing was given back) */
+static DWORD WINAPI stays_in(void *f) { g_raise = 5; ((void (*)(void))f)(); return 0; }
+static HANDLE staying(void (*f)(void))
+{
+    HANDLE t;
+    if (!g_in_cb) { g_in_cb = CreateEventW(NULL, FALSE, FALSE, NULL); g_go_cb = CreateEventW(NULL, FALSE, FALSE, NULL); }
+    t = CreateThread(NULL, 0, stays_in, (void *)f, 0, NULL);
+    CHECK(!WaitForSingleObject(g_in_cb, 3000), "no callback");
+    return t;
+}
+static void end_it(HANDLE t) { CHECK(TerminateThread(t, 7) && !WaitForSingleObject(t, 3000), "TerminateThread"); CloseHandle(t); }
+static void x_thread_killed(void)
+{
+    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } s;
+    void (*const go[])(void) = { jump_acm, jump_ip, jump_etw };
+    LONGLONG (*const end[])(void) = { acm_remove, ip_cancel, etw_unregister };
+    int i;
+    memset(&s, 0, sizeof s);
+    s.p.Wnode.BufferSize = sizeof s; s.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID; s.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    CHECK(!StartTraceW(&g_sess, L"q98kill", &s.p) && !EventRegister(&g_prov[0], on_enable, NULL, &g_reg), "StartTrace, EventRegister");
+    CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+    for (i = 0; i < 3; i++) {
+        end_it(staying(go[i]));
+        CHECK(soon(end[i]) && !R->other_ret, "%d: back %ld, %ld", i, R->other_back, (long)R->other_ret);
+    }
+    ControlTraceW(g_sess, NULL, &s.p, EVENT_TRACE_CONTROL_STOP);
+}
+/* ... at any place of the call: what it holds is given back once, not never and not twice */
+static HACMDRIVER g_said;
+static DWORD WINAPI says(void *p) { (void)p; for (;;) acmDriverMessage(g_said, 0x4001, 0, 0); }
+static void x_kill_storm(void)
+{
+    DWORD t0 = GetTickCount();
+    int n;
+    for (n = 0; n < 300 && GetTickCount() - t0 < 2000; n++) {
+        HANDLE t;
+        CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION) && !acmDriverOpen(&g_said, g_acm, 0), "acmDriverOpen");
+        t = CreateThread(NULL, 0, says, NULL, 0, NULL);
+        Sleep(1);
+        end_it(t);
+        CHECK(!acmDriverClose(g_said, 0), "acmDriverClose");
+        if (!soon(acm_remove) || R->other_ret) { CHECK(0, "round %d: acmDriverRemove: back %ld, %ld", n, R->other_back, (long)R->other_ret); break; }
+    }
+    CHECK(n >= 50, "only %d rounds", n);
+}
+/* the thread that ends is the one that waits in acmDriverRemove (bug: the driver could not be removed any more) */
+static DWORD WINAPI removes(void *p) { (void)p; return acmDriverRemove(g_acm, 0); }
+static void x_remover_killed(void)
+{
+    HANDLE in, t;
+    CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+    in = staying(jump_acm);
+    t = CreateThread(NULL, 0, removes, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, 100) == WAIT_TIMEOUT, "acmDriverRemove did not wait");
+    end_it(t);
+    SetEvent(g_go_cb);
+    CHECK(!WaitForSingleObject(in, 3000), "acmDriverDetails");
+    CHECK(soon(acm_remove) && !R->other_ret, "acmDriverRemove: back %ld, %ld", R->other_back, (long)R->other_ret);
+}
+/* ---- stacks that the program switches by hand (boost.context, libco): registers, x86 fs:0, and of the TEB's bounds all, none or
+ * only StackBase and StackLimit. A call that returns or is left ends what is below it on its own stack, never what is in progress
+ * on another one (bug: it ended that too: acmDriverRemove waited for good, x86: the program's handler was out of the chain) */
+struct co { void *sp, *base, *limit, *alloc, *seh; };
+static struct co g_co[2];
+static int g_tib;
+#define TEB_AT(o) (*(void *volatile *)((char *)NtCurrentTeb() + (o)))
+#ifdef __i386__
+enum { T_BASE = 4, T_LIMIT = 8, T_ALLOC = 0xE0C, CO_REGS = 4 };
+__attribute__((naked, noinline)) static void co_switch(void **save, void *to) { __asm__("pushl %ebp\n\tpushl %ebx\n\tpushl %esi\n\tpushl %edi\n\tmovl 20(%esp), %eax\n\tmovl 24(%esp), %ecx\n\tmovl %esp, (%eax)\n\tmovl %ecx, %esp\n\tpopl %edi\n\tpopl %esi\n\tpopl %ebx\n\tpopl %ebp\n\tret"); }
+#else
+enum { T_BASE = 8, T_LIMIT = 16, T_ALLOC = 0x1478, CO_REGS = 8 };
+__attribute__((naked, noinline)) static void co_switch(void **save, void *to) { __asm__("pushq %rbp\n\tpushq %rbx\n\tpushq %rsi\n\tpushq %rdi\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n\tmovq %rsp, (%rcx)\n\tmovq %rdx, %rsp\n\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rdi\n\tpopq %rsi\n\tpopq %rbx\n\tpopq %rbp\n\tret"); }
+#endif
+static __attribute__((noinline)) void co_go(int to)   /* 1: to the coroutine, 0: back */
+{
+    struct co *a = &g_co[!to], *b = &g_co[to];
+    a->base = TEB_AT(T_BASE); a->limit = TEB_AT(T_LIMIT); a->alloc = TEB_AT(T_ALLOC);
+    if (g_tib != 1) { TEB_AT(T_BASE) = b->base; TEB_AT(T_LIMIT) = b->limit; }
+    if (!g_tib) TEB_AT(T_ALLOC) = b->alloc;
+#ifdef __i386__
+    a->seh = (void *)__readfsdword(0); __writefsdword(0, (DWORD)b->seh);
+#endif
+    co_switch(&a->sp, b->sp);
+}
+static void *co_make(void (*f)(void), int low)
+{
+    char *s = VirtualAlloc(low ? (void *)0x20000000 : NULL, 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void **t = (void **)(s + 0x3F000) - CO_REGS - (CO_REGS == 8 ? 4 : 2);   /* (the function starts at 16 n - 4 or - 8; fresh pages: the registers are 0) */
+    CHECK(s != NULL, "VirtualAlloc");
+    t[CO_REGS] = (void *)f;
+    g_co[1].sp = t; g_co[1].base = s + 0x40000; g_co[1].limit = g_co[1].alloc = s; g_co[1].seh = (void *)-1;
+    return s;
+}
+static LRESULT CALLBACK co_acm(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
+{
+    (void)id; (void)h; (void)a; (void)b;
+    if (m == 0x4001) co_go(0);
+    if (m == 0x4002) co_go(1);
+    if (m == 0x4003) do_raise(NULL);
+    return m == 0x600A ? MMSYSERR_NOERROR : 1;
+}
+static HACMDRIVER g_co_drv[2];
+static void co_say(void) { acmDriverMessage(g_co_drv[1], 0x4001, 0, 0); for (;;) co_go(0); }
+static void co_say_raise(void *p) { (void)p; acmDriverMessage(g_co_drv[0], 0x4003, 0, 0); }
+static void x_stacks(void)
+{
+    HACMDRIVERID id[2];
+    int k, i;
+    for (k = 0; k < 12; k++) {   /* bounds, where the stack is, how the outer call ends: it returns, an exception leaves it */
+        struct node n = { take, NULL, 0, 0, 0 };
+        void *stack;
+        for (i = 0; i < 2; i++) CHECK(!acmDriverAddW(&id[i], GetModuleHandleW(NULL), (LPARAM)co_acm, 0, ACM_DRIVERADDF_FUNCTION) && !acmDriverOpen(&g_co_drv[i], id[i], 0), "acmDriverOpen");
+        g_tib = k % 3;
+        stack = co_make(co_say, k / 3 % 2);
+        co_go(1);   /* the second driver's message is in progress there */
+        if (k < 6) CHECK(acmDriverMessage(g_co_drv[0], 0x4002, 0, 0) == 1, "acmDriverMessage");
+        else CHECK(seh_call(co_say_raise, NULL, &n) == 1 && n.code == CODE, "%#lx", n.code);
+        for (i = 0; i < 2; i++) {
+            CHECK(!acmDriverClose(g_co_drv[i], 0), "acmDriverClose");
+            g_acm = id[i];
+            if (i && k >= 6) {
+                CHECK(!soon_ms(acm_remove, 50), "%d: acmDriverRemove did not wait for the other stack's call", k);
+                co_go(1);
+                for (int j = 0; j < 100 && !R->other_back; j++) Sleep(5);
+                CHECK(R->other_back && !R->other_ret, "%d: acmDriverRemove afterwards: back %ld, %ld", k, R->other_back, (long)R->other_ret);
+            } else CHECK(soon_ms(acm_remove, 500) && !R->other_ret, "%d: acmDriverRemove %d: back %ld, %ld", k, i, R->other_back, (long)R->other_ret);
+        }
+        VirtualFree(stack, 0, MEM_RELEASE);
+    }
+}
+static int g_co_caught;
+static LRESULT CALLBACK co_wnd(HWND h, UINT m, WPARAM w, LPARAM l) { if (m != WM_APP) return DefWindowProcW(h, m, w, l); co_go((int)w); return 0; }
+static void co_send(void *p) { (void)p; SendMessageW(g_stale, WM_APP, 0, 0); do_raise(NULL); }
+static void co_catch(void) { struct node n = { take, NULL, 0, 0, 0 }; g_co_caught = seh_call(co_send, NULL, &n) && n.code == CODE; for (;;) co_go(0); }
+static void x_stacks_seh(void)   /* (not without bounds in the TEB: an exception on such a stack finds no handler on Windows either) */
+{
+    int k;
+    g_stale = window_of(co_wnd, L"costack", NULL);
+    for (k = 0; k < 4; k++) {
+        void *stack;
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        g_co_caught = 0; g_tib = k & 1 ? 2 : 0;
+        stack = co_make(co_catch, k / 2);
+        co_go(1);
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);   /* (the window procedure over there runs in the window's) */
+        SendMessageW(g_stale, WM_APP, 1, 0);
+        CHECK(g_co_caught, "%d: the coroutine's own handler was not reached", k);
+        VirtualFree(stack, 0, MEM_RELEASE);
+    }
 }
 static void x_close_ip(void)
 {
@@ -2300,14 +2558,15 @@ static void x_builtin_tables(void)
 }
 static const struct { const char *name; void (*fn)(void); } more[] = {
     { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
-    { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
+    { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "paint_again", x_paint_again }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
     { "malloc_spy", x_malloc_spy }, { "richedit", x_richedit }, { "theme", x_theme }, { "winhttp", x_winhttp },
     { "new_thread_depths", x_new_thread_depths }, { "no_walks", x_no_walks }, { "jump_create", x_jump_create }, { "jump_sent", x_jump_sent }, { "two_fibers", x_two_fibers },
     { "jump_create_api", x_jump_create_api }, { "jump_filter", x_jump_filter }, { "jump_finally", x_jump_finally }, { "jump_many", x_jump_many },
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
-    { "bare_mmio", x_bare_mmio }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
+    { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
+    { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
     { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },

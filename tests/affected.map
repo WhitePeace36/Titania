@@ -9324,6 +9324,8 @@ src/cxx_eh64.cpp               ^(callback_exceptions_1440|cxx)\b
 src/util/kernel_callback.h     ^(callback_exceptions_1440|seh|seh32|user32|menu|cxxeh64)\b
 src/util/unwind_undo.h         ^(callback_exceptions_1440|seh|seh32|user32|cxxeh64|winhttp|etw|iphlpapi)\b
 src/seh_host_unwind.cpp        ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
+src/process_thread.cpp         ^(callback_exceptions_1440)\b
+src/util/code_ptr.h            ^(callback_exceptions_1440|winmm)\b
 src/host_walk.h                ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
 src/seh_asm.S                  ^(callback_exceptions_1440)\b
 tests/callback_exceptions_1440.c ^(callback_exceptions_1440)\b

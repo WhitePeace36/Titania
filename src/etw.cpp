@@ -609,14 +609,12 @@ static inline bool reg_valid_fast(ULONGLONG h, uint32_t *out_idx = nullptr, uint
     return true;
 }
 
-/* a callback returned, or an exception left it: EventUnregister waits for this */
-static void callback_done(void *slot_idx)
+/* a callback returned, or an exception or the thread's end left it: EventUnregister waits for this; etw_lock held */
+static void callback_done_locked(ProviderSlot *p)
 {
-    uint32_t idx = (uint32_t)(uintptr_t)slot_idx;
-    tt_pin_drop(&providers[idx]);
-    tt::ScopedLock lock(etw_lock);
-    providers[idx].cb_active--;
-    providers_release_hint_locked(idx);
+    tt_pin_drop(p);
+    p->cb_active--;
+    providers_release_hint_locked((uint32_t)(p - providers));
     pthread_cond_broadcast(&etw_cb_done);
 }
 static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
@@ -626,18 +624,18 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         void *cb = nullptr;
         void *ctx = nullptr;
         bool classic = false;
+        ProviderSlot &p = providers[c.slot_idx];
+        tt::UnwindUndo slot_unwind(nullptr, [](void *slot) { if (slot) { tt::ScopedLock lock(etw_lock); callback_done_locked((ProviderSlot *)slot); } }, true);
         {
             tt::ScopedLock lock(etw_lock);
-            ProviderSlot &p = providers[c.slot_idx];
             if (p.tag != c.slot_tag || !p.callback) continue;
             cb = p.callback;
             ctx = p.context;
             classic = p.classic;
             if (!tt_pin_add(&p)) continue;
             p.cb_active++;
+            slot_unwind.held(&p);
         }
-
-        tt::UnwindUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done, true);
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;
@@ -671,7 +669,9 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             delete outer;
         }
 
-        callback_done((void *)(uintptr_t)c.slot_idx);
+        tt::ScopedLock lock(etw_lock);
+        callback_done_locked(&p);
+        slot_unwind.end();
     }
 }
 

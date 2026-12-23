@@ -1196,22 +1196,20 @@ void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
  * still ran after CancelMibChangeNotify2 returned, with a context the program had freed) */
 void sub_call(mib_sub *s, void *row, int type)
 {
+    static constexpr auto done = [](mib_sub *p) { tt_pin_drop(p); p->running--; pthread_cond_broadcast(&note_cond); };   /* under note_lock */
+    /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
+    tt::UnwindUndo running_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); done((mib_sub *)p); } }, true);
     {
         tt::ScopedLock l(note_lock);
         if (s->cancelled || !tt_pin_add(s)) return;
         s->running++;
+        running_unwind.held(s);
     }
-    auto done = [](void *p) {
-        tt_pin_drop(p);
-        tt::ScopedLock l(note_lock);
-        ((mib_sub *)p)->running--;
-        pthread_cond_broadcast(&note_cond);
-    };
-    /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
-    tt::UnwindUndo running_unwind(s, done, true);
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
     else ((mib_cb)s->cb)(s->ctx, row, type);
+    tt::ScopedLock l(note_lock);
     done(s);
+    running_unwind.end();
 }
 /* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
 void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = nullptr)
@@ -1553,16 +1551,20 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     if (!cb || !out) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
-    if (initial) s->refs++;   /* the initial notification's */
-    { tt::ScopedLock l(note_lock); subs.push_back(s); }
+    tt::UnwindUndo on_unwind(nullptr, [](void *p) { if (p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); } }, true);
+    {
+        tt::ScopedLock l(note_lock);
+        subs.push_back(s);
+        if (initial) { s->refs++; on_unwind.held(s); }   /* the initial notification's */
+    }
     start_monitor();
     *out = (HANDLE)s;
     if (initial) {
         /* Windows delivers MibInitialNotification synchronously on the calling thread before returning. */
-        auto unref = [](void *p) { tt::ScopedLock l(note_lock); sub_unref_locked((mib_sub *)p); };
-        tt::UnwindUndo on_unwind(s, unref, true);
         sub_call(s, nullptr, 3 /* MibInitialNotification */);
-        unref(s);
+        tt::ScopedLock l(note_lock);
+        sub_unref_locked(s);
+        on_unwind.end();
     }
     tt_set_last_error(0);
     return NO_ERROR_;
