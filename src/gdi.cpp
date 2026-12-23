@@ -1081,7 +1081,7 @@ bool tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
     const uint32_t *lut = b->bpp == 16 && !custom16 ? lut16(r565) : nullptr;
     bool custom32 = b->bpp == 32 && b->bitfields && !std_bgra_masks(b->masks);
     if (b->kmt && b->bpp == 32 && !custom32 && w == b->w && opitch == w && b->pitch == (long)w * 4)   /* in one piece */
-        return tt_poke_copy(out, b->top + (long)y * b->pitch, (size_t)w * 4 * (size_t)h);
+        return tt_copy_short(out, b->top + (long)y * b->pitch, (size_t)w * 4 * (size_t)h);
     for (int r = 0; r < h; r++) {
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
         uint32_t *o = out + (long)r * opitch;
