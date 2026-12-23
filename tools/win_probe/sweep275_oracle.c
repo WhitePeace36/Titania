@@ -25,6 +25,7 @@ static DWORD WINAPI h_run(void *p) { DWORD t = GetTickCount(); (void)p;
 static HWND b_old[16], b_w; static int b_n;
 static BOOL CALLBACK b_enum(HWND w, LPARAM l) { WCHAR c[20] = L""; DWORD pid = 0; int i; GetClassNameW(w, c, 20); GetWindowThreadProcessId(w, &pid); if (wcscmp(c, L"#32770") || !IsWindowVisible(w)) return TRUE; for (i = 0; i < b_n; i++) if (b_old[i] == w) return TRUE; if (l) { if (b_n < 16) b_old[b_n++] = w; return TRUE; } if (pid == GetCurrentProcessId()) return TRUE; b_w = w; return FALSE; }
 static BOOL CALLBACK b_child(HWND w, LPARAM l) { WCHAR c[20] = L"", t[100] = L""; DWORD_PTR r = 0; (void)l; GetClassNameW(w, c, 20); if (!SendMessageTimeoutW(w, WM_GETTEXT, 100, (LPARAM)t, SMTO_ABORTIFHUNG, 200, &r)) SAY(" %ls:not_readable_%lu", c, GetLastError()); else { SAY(" %ls:\"", c); say_w(t); SAY("\""); } return TRUE; }
+static ULONG resp;
 static void one(void)       /* runs the prepared call and writes the row */
 {
     HANDLE t; DWORD t0; int seen = 0, back = 0; HWND w = NULL; DWORD shown = 0, gone = 0; b_n = 0; EnumWindows(b_enum, 1); if (b_n) SAY("[%d older box(es) on the screen] ", b_n); h_ret = 0x1440; h_xc = 0; h_t = 0; t = CreateThread(NULL, 0, h_run, NULL, 0, NULL); t0 = GetTickCount();
@@ -32,9 +33,9 @@ static void one(void)       /* runs the prepared call and writes the row */
     (void)shown; if (!seen) SAY("no box; "); if (w) SAY("the box is %s; ", gone ? gone < 500 ? "gone at once" : gone < 1800 ? "gone after its time" : "gone later" : IsWindow(w) ? "still there" : "gone");
     if (back) { if (h_xc) SAY("exception %08lX", h_xc); else SAY("status=%08lX", h_ret); SAY(" came back %s", h_t < 400 ? "at once" : h_t < 1800 ? "after the box's time" : "later"); g_ret = h_ret; }
     else { SAY("not back after 4 s"); if (w) { BOOL k = PostMessageW(w, WM_CLOSE, 0, 0); SAY("; WM_CLOSE posted=%d/%lu", k, k ? 0 : GetLastError()); if (!WaitForSingleObject(t, 800)) { SAY(", then back with status=%08lX", h_ret); back = 1; } } if (!back) { TerminateThread(t, 7); Sleep(700); SAY("; after TerminateThread the box is %s", w && IsWindow(w) ? "still there" : "gone"); } g_ret = 0; }
-    if ((ULONG_PTR)h_resp > 0x10000) SAY(" response=%ld", *h_resp == SEED ? -1L : (long)*h_resp); g_exc = 0; ROWST("%s", o_); NEXT_PROCESS();
+    if (h_resp == &resp) SAY(" response=%ld", *h_resp == SEED ? -1L : (long)*h_resp); g_exc = 0; ROWST("%s", o_); NEXT_PROCESS();
 }
-static WCHAR s_text[64] = L"q1440 text", s_cap[64] = L"q1440 caption"; static Str u_text, u_cap; static ULONG_PTR par[6]; static ULONG resp;
+static WCHAR s_text[64] = L"q1440 text", s_cap[64] = L"q1440 caption"; static Str u_text, u_cap; static ULONG_PTR par[6];
 static void ready(LONG st, ULONG n, ULONG mask, ULONG opt)
 {
     u_text.b = s_text; u_text.n = (USHORT)(2 * wcslen(s_text)); u_text.m = u_text.n + 2; u_cap.b = s_cap; u_cap.n = (USHORT)(2 * wcslen(s_cap)); u_cap.m = u_cap.n + 2; memset(par, 0, sizeof par); par[0] = (ULONG_PTR)&u_text; par[1] = (ULONG_PTR)&u_cap; par[2] = MB_OK | MB_ICONERROR; par[3] = 700; resp = SEED; o_[0] = 0;
@@ -69,5 +70,10 @@ static void grp_no_time(int arg)        /* without a fourth parameter nothing cl
 {
     static const int v[] = { V_LEN_ABOVE_MAX, V_MAX_0, V_LEN_ODD, V_GOOD }; int i, o; (void)arg; for (i = 0; i < 4; i++) for (o = 0; o < 2; o++) if (CASE("50000018h.option_%d.3_parameters.text.%s", o, vn[v[i]])) { ready((LONG)SVCO, 3, 3, (ULONG)o); bend(v[i], 0); one(); }
 }
-static const Group groups[] = { { "strings", grp_strings, 0, 0, 50000 }, { "strings", grp_strings, 1, 0, 20000 }, { "others", grp_others, 0, 0, 40000 }, { "no_time", grp_no_time, 0, 0, 40000 } };
-int main(int argc, char **argv) { (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440harderr"); }
+static void grp_calls(int arg)          /* tests/ntdll.c:5934 to 5949, the calls with C0000001h as they stand there (without the one for a shutdown) */
+{
+    static const struct { const char *n; ULONG np, mask; int par, opt, resp; } c[] = { { "response_NULL", 0, 0, 0, 0, 1 }, { "response_at_the_end_of_the_address_space", 0, 0, 0, 0, 2 }, { "5_parameters_that_are_NULL", 5, 0, 0, 0, 0 }, { "option_9", 0, 0, 0, 9, 0 }, { "1_parameter_that_is_NULL", 1, 0, 0, 0, 0 }, { "1_string_at_100h", 1, 1, 1, 0, 0 }, { "nothing.option_7", 0, 0, 0, 7, 0 }, { "nothing.option_0", 0, 0, 0, 0, 0 }, { "nothing.option_1", 0, 0, 0, 1, 0 } }; int i, m; (void)arg;
+    for (m = 0; m < 2; m++) for (i = 0; i < 9; i++) if (CASE("C0000001h.error_mode_%s.%s", m ? "0" : "FAILCRITICALERRORS", c[i].n)) { SetErrorMode(m ? 0 : SEM_FAILCRITICALERRORS); ready((LONG)0xC0000001, c[i].np, c[i].mask, (ULONG)c[i].opt); par[0] = 0x100; if (!c[i].par) h_par = NULL; if (c[i].resp) h_resp = c[i].resp == 1 ? NULL : (ULONG *)(INT_PTR)-10000; one(); }
+}
+static const Group groups[] = { /* { "strings", grp_strings, 0, 0, 50000 }, { "strings", grp_strings, 1, 0, 20000 }, { "others", grp_others, 0, 0, 40000 }, { "no_time", grp_no_time, 0, 0, 40000 }: push 26 */ { "calls", grp_calls, 0, 0, 80000 } };
+int main(int argc, char **argv) { (void)grp_env; (void)grp_strings; (void)grp_others; (void)grp_no_time; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440harderr"); }
