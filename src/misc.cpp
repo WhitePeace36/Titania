@@ -1451,6 +1451,7 @@ struct MallocSpyGuard {
     static void unwound(void *p) { if (p) { t_in_malloc_spy = false; tt_ole32_unpin_malloc_spy((tt::IUnknown *)p); } }
     ~MallocSpyGuard()
     {
+        on_unwind.end();
         unwound(raw);
     }
 };

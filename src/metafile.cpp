@@ -1914,6 +1914,7 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
 }
 /* GdiIsPlayMetafileDC: a DC counts as played into while a metafile's records go to it */
 static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr) dc->playing += d; }
+static void dc_playing_unwound(void *dc) { dc_playing((HDC)dc, -1); }   /* an exception out of the program's procedure */
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
 static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_dc = true)
 {
@@ -1928,13 +1929,16 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool save_d
     dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
-    for (size_t off = 0; n - off >= 6; ) {
-        uint32_t words = get32(r + off);
-        if (words < 3 || words > (n - off) / 2) break;
-        size_t sz = (size_t)words * 2;
-        if (!fn(h, table.data(), r + off, (int)nobjs, lp)) { ok = FALSE; break; }
-        if (get16(r + off + 4) == 0) break;
-        off += sz;
+    {
+        tt::UnwindUndo playing_unwind(h, dc_playing_unwound);
+        for (size_t off = 0; n - off >= 6; ) {
+            uint32_t words = get32(r + off);
+            if (words < 3 || words > (n - off) / 2) break;
+            size_t sz = (size_t)words * 2;
+            if (!fn(h, table.data(), r + off, (int)nobjs, lp)) { ok = FALSE; break; }
+            if (get16(r + off + 4) == 0) break;
+            off += sz;
+        }
     }
     dc_playing(h, -1);
     if (h && !target_is_wmf) { g.RestoreDC(h, saved); }
@@ -2301,8 +2305,7 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     dc_playing(h, 1);
     BOOL ok = TRUE;
     {
-        /* an exception out of the program's procedure */
-        tt::UnwindUndo playing_unwind(h, [](void *dc) { dc_playing((HDC)dc, -1); }), cur_unwind(pushed ? st.prev : emf_cur, [](void *p) { emf_cur = (emf_play_state *)p; });
+        tt::UnwindUndo playing_unwind(h, dc_playing_unwound), cur_unwind(pushed ? st.prev : emf_cur, [](void *p) { emf_cur = (emf_play_state *)p; });
         for (size_t off = 0; d.size() - off >= 8; ) {
             DWORD sz = get32(&d[off + 4]);
             if (sz < 8 || sz > d.size() - off) break;

@@ -225,7 +225,7 @@ struct re {
     CF def_cf;                     /* SCF_DEFAULT */
     PF def_pf;
     CF ins_cf;                     /* the format typed text gets */
-    DWORD event_mask = 0;
+    DWORD event_mask = 0, change_mask = 0;   /* change_mask: event_mask as the parent's EN_CHANGE handler got it */
     bool auto_url = false;
     bool modified = false;
     long limit = 32767;
@@ -1112,9 +1112,9 @@ void notify_changed(re *e)
     }
     if (e->event_mask & ENM_CHANGE) {
         e->event_mask &= ~(DWORD)ENM_CHANGE;
-        DWORD during = e->event_mask;
+        DWORD during = e->change_mask = e->event_mask;
         {
-            tt::UnwindUndo on_unwind(e, [](void *p) { ((re *)p)->event_mask |= ENM_CHANGE; });
+            tt::UnwindUndo on_unwind(e, [](void *p) { re *e = (re *)p; if (e->event_mask == e->change_mask) e->event_mask |= ENM_CHANGE; });
             notify_cmd(e, EN_CHANGE);
         }
         if (e->dead) return;

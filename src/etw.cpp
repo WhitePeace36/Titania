@@ -661,7 +661,8 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
                                   c.has_filter ? &f : nullptr, ctx);
         } else {
             ActiveClassicCb prev_classic = tls_classic_cb;
-            tt::UnwindUndo classic_unwind(nullptr, [](void *) { tls_classic_cb.active = false; });
+            auto *outer = new (std::nothrow) ActiveClassicCb(prev_classic);   /* (nothing on the stack for the undo) */
+            tt::UnwindUndo classic_unwind(outer, [](void *p) { auto *o = (ActiveClassicCb *)p; tls_classic_cb = o ? *o : ActiveClassicCb{}; delete o; });
             tls_classic_cb.active = true;
             tls_classic_cb.session_handle = c.session_handle;
             tls_classic_cb.flags = c.classic_flags;
@@ -679,6 +680,8 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             ((etw_wmi_request_t)cb)(req, ctx, &len, &w);
 
             tls_classic_cb = prev_classic;
+            classic_unwind.end();
+            delete outer;
         }
 
         tls_active_cb_head = cb_frame.prev;
