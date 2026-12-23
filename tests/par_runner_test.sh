@@ -42,7 +42,7 @@ def states(pid):   # of the threads of pid and of all it started
     except OSError: yield 'ended just now'
 p = subprocess.Popen(sys.argv[2:]); asleep = 0; since = None
 while p.poll() is None:
-    now = time.monotonic(); all_sleep = all(s in 'SZ' for s in states(p.pid))
+    now = time.monotonic(); all_sleep = all(s in 'SZDTt' for s in states(p.pid))
     if all_sleep and since: asleep += now - since
     since = now if all_sleep else None; time.sleep(0.005)
 u = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -51,13 +51,17 @@ EOF
 out=$(python3 -I "$D/asleep.py" "$D/asleep" python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
 rc=$?; read -r n busy <"$D/asleep"
 python3 -I "$D/asleep.py" "$D/asleep-1s" sh -c 'sleep 1 & wait' & python3 -I "$D/asleep.py" "$D/busy-1s" sh -c 'python3 -I -c "import time
-while time.process_time() < 1.1: pass" & wait'; wait
+while time.process_time() < 1.1: pass" & wait' &
+python3 -I "$D/asleep.py" "$D/stopped-1s" sh -c '(sleep 1; kill -CONT $$) & kill -STOP $$; wait' & mkfifo "$D/fifo"   # posix_spawn waits in the kernel (D) for its child
+python3 -I "$D/asleep.py" "$D/kernel-1s" sh -c '(sleep 1; : >"$1") & python3 -I -c "import os, sys; os.posix_spawn(\"/bin/sh\", [\"sh\", \"-c\", \":\"], {}, file_actions=[(os.POSIX_SPAWN_OPEN, 0, sys.argv[1], os.O_RDONLY, 0)]); os.wait()" "$1"' sh "$D/fifo"; wait
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
 ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
 ck "par_run --jobs 4 waits for nothing (all asleep for $n ms, under 200)" '[ "$n" -lt 200 ]'
 ck "par_run --jobs 4 computes for $busy ms, under 1000" '[ "$busy" -lt 1000 ]'
 ck "a wait of 1 s would be seen ($(cat "$D/asleep-1s") ms asleep, busy)" '[ "$(cut -d" " -f1 "$D/asleep-1s")" -gt 800 ]'
+ck "a stop of 1 s would be seen ($(cat "$D/stopped-1s") ms asleep, busy)" '[ "$(cut -d" " -f1 "$D/stopped-1s")" -gt 800 ]'
+ck "a wait of 1 s in the kernel would be seen ($(cat "$D/kernel-1s") ms asleep, busy)" '[ "$(cut -d" " -f1 "$D/kernel-1s")" -gt 800 ]'
 ck "a busy second would be seen ($(cat "$D/busy-1s") ms asleep, busy)" '[ "$(cut -d" " -f2 "$D/busy-1s")" -ge 1000 ]'
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
@@ -440,7 +444,7 @@ def alternatives(p):
     return {x for w in m[1].split('|') + [''] * bool(m[2]) for x in alternatives((q[:m.start()] + w + q[m.end():]).replace('\1', '\\(').replace('\2', '\\)'))}
 all_names = '\n'.join(sorted(names)); nothing = {}
 for glob_, act, n in a.load_map():
-    for p in alternatives(act) if act not in ('FULL', 'NONE') else (): nothing.setdefault(p, []).append(n)
+    for p in alternatives(act.lstrip('+')) if act not in ('FULL', 'NONE') else (): nothing.setdefault(p, []).append(n)
 nothing = {p: ns[:3] for p, ns in nothing.items() if not re.search(p, all_names, re.M)}
 assert not nothing, f'tests/affected.map names tests that no run line has (pattern: lines): {nothing}'
 # a marker that accepts SKIP makes a skip a pass
@@ -463,11 +467,22 @@ bad = [t for t in tests if t + '.exe' not in used and t not in NOT_RUN]
 assert not bad, f'built but never run: {bad}'
 bad = [t for t in NOT_RUN if t not in tests or t + '.exe' in used]
 assert not bad, f'on the not-run list without need: {bad}'
+# bug: a script that no run line uses, and the helper that the scripts source, selected only this self-test (names in two parts: a name
+# spelled out here would select it)
+import contextlib, io, os
+idx = a.Index(); a.Index = lambda: idx
+def selects(f):
+    assert os.path.exists(f), f; sys.argv = ['', '--files', f]; o = io.StringIO()
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()): a.main()
+    return o.getvalue().strip()
+for f in 'ci_smoke.sh', 'crypt32_fixtures.sh', 'san/run_san.sh', 'win_oracle/run_oracle.py':
+    r = selects('tests/' + f); assert r == 'FULL', f'{f}, which no run line uses, selects {r}'
+r = selects('tests/' + 'in_sandbox.sh'); assert 'prefix case' in r and 'parallel test runner' in r, f'in_sandbox.sh selects {r[:200]}'
 print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )
 ck "affected.py parses run and run_serial entries" 'printf "%s\n" "$py_chk" | grep -q "AFFECTED_OK"' || printf '%s\n' "$py_chk"
-for f in tests/par_runner_test.sh tests/registry_[s]ave.sh tests/win_[o]racle/run_oracle.py; do   # (a name spelled out here would select this test by itself)
+for f in tests/par_runner_test.sh tests/registry_[s]ave.sh; do   # (a name spelled out here would select this test by itself)
     ck "affected.py maps $f to parallel test runner" 'python3 -I tests/affected.py --files $f 2>/dev/null | grep -q "parallel test runner"'
 done
 

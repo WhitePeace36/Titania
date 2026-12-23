@@ -3,6 +3,7 @@
 #   FULL    run every test (core files: wins over everything)
 #   NONE    no test (docs, test selection itself)
 #   <ERE>   also the run() tests whose name matches (Python re, on the names as written in run_tests.sh)
+#   +<ERE>  the same for a file of tests/ or gen/, but this line alone does not reach it: without another test it runs FULL
 # A changed file that no line and no automatic rule reaches runs FULL.
 
 # core: every test goes through these
@@ -73,10 +74,10 @@ src/dnsapi.cpp          ^fuzz-regress
 src/cursoricon.cpp      ^fuzz-regress
 src/version.cpp         ^fuzz-regress
 
-# what the self-test of the runner starts or reads: every script of the tests
+# what the self-test of the runner starts or reads: every script of the tests (one that no run line uses still runs FULL)
 gen/corpus.sh           ^parallel test runner\b
-tests/*.sh              ^parallel test runner\b
-tests/win_oracle/run_oracle.py ^parallel test runner\b
+tests/*.sh              +^parallel test runner\b
+tests/win_oracle/run_oracle.py +^parallel test runner\b
 
 # no test sees these
 *.md                    NONE

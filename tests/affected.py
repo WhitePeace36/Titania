@@ -121,7 +121,7 @@ def script_refs(path, seen):
     seen.add(path)
     text = read(path) if path.endswith(('.sh', '.py')) else None
     out = set()
-    for r in REFS.findall(text or ''):
+    for r in REFS.findall(text or '') + ['tests/' + s for s in re.findall(r'^\. "\$\(dirname "\$0"\)/([\w.-]+)"', text or '', re.M)]:
         r = norm_ref(r)
         if r == 'tests/run_tests.sh': continue   # a script that names the runner (in a comment) is not run by it
         out.add(r)
@@ -374,10 +374,10 @@ def main():
         if any(a == 'NONE' for a, _ in acts):
             why.append((f, 'none')); continue
         idx = idx or Index()
-        names, reason = set(), None
+        names, more, reason = set(), set(), None
         for a, _ in acts:
-            rx = re.compile(a)
-            names |= {e['name'] for e in idx.entries if rx.search(e['name'])}
+            rx = re.compile(a.lstrip('+'))
+            (more if a[0] == '+' else names).update(e['name'] for e in idx.entries if rx.search(e['name']))
 
         def src_sel(p, seen):
             if p in seen: return set(), None
@@ -434,6 +434,7 @@ def main():
             why.append((f, 'none (comments)')); continue
         if not names:
             full = full or (f, 'no rule reaches it: add it to tests/affected.map'); why.append((f, 'FULL: unmapped')); continue
+        names |= more
         selected |= names
         why.append((f, sorted(names)))
 
