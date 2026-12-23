@@ -8987,6 +8987,7 @@ src/webservices_channel.cpp      ^(test_ws_tls_duplex_1440|test_ws_channel_end_1
 src/wldap32.cpp                  ^(test_ldap_shared_1440|test_ldap_rows_1440)\b
 src/util/io_threads.h            ^(test_ws_channel_end_1440|test_ldap_shared_1440)\b
 src/util/tls_out.h               ^(test_ws_tls_duplex_1440|test_ldap_shared_1440|test_ldap_rows_1440)\b
+src/util/wipe.h                  ^test_ldap_rows_1440\b
 tests/tls_duplex.py              ^(test_ws_tls_duplex_1440|test_ldap_shared_1440|test_ldap_rows_1440)\b
 tests/test_ws_channel_end_1440.c ^test_ws_channel_end_1440\b
 tests/test_ldap_shared_1440.c    ^test_ldap_shared_1440\b

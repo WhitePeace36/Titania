@@ -140,6 +140,7 @@ static DWORD WINAPI serve(void *p)
             break;
         default: saw(" c%ld:op%02X", c, op);
         }
+        SecureZeroMemory(m, len);   /* (copies()) */
         free(m);
         if (mode == CLOSE || (mode == HANG_UP && (op == 0x63 || op == 0x60)) || mode == OLD_ANSWER || (mode == CLOSED_INSTEAD && op == 0x77)) { g_mode = NORMAL; break; }
     }
@@ -595,20 +596,135 @@ static void reconnect_rows(void)
     end_session();
 }
 
-/* ---- not recorded: a password goes to the host it was given for and to no other. Here that is the same server under another name.
- * (Bug: a bind that was answered after LDAP_OPT_HOST_NAME was set was repeated at the new host.) ---- */
-static void rename_host(LDAP *ld)
+/* ---- a password goes to the host it was given for and to no other: a session that is connected keeps its name (RECORDED:
+ * q1440.ldap_b.name.*, sweep226_oracle.c: 53 and the old name; bind_secret() before it, compare() or a search behind it). Behind a
+ * loss or before the first connection it can be changed (not recorded): then nothing goes to the new host before the next bind. Here
+ * that is the same server under another name. (Bug: a bind that was answered after LDAP_OPT_HOST_NAME was set was repeated at the
+ * new host.) ---- */
+static void rename_host(LDAP *ld, ULONG want)
 {
-    char other[40], *host = other;
+    char other[40], *host = other, *now = NULL;
     sprintf(other, "127.0.0.1:%d", g_port);
-    CHECK(ldap_set_option(ld, LDAP_OPT_HOST_NAME, &host) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+    ULONG rc = ldap_set_option(ld, LDAP_OPT_HOST_NAME, &host), got = ldap_get_option(ld, LDAP_OPT_HOST_NAME, &now);
+    CHECK(rc == want && !got && now && !strcmp(now, want ? "127.0.0.1" : other), "LDAP_OPT_HOST_NAME: %lu, not %lu, and the name is %s", rc, want, now ? now : "gone");
 }
+static void name_rows(void)
+{
+    static const char *const name[] = { "another_address.lost", "another_address.not_lost", "another_address.ldap_connect" };
+    ULONG off = 0, b1, b2, c1, c2;
+    for (int i = 0; i < 3; i++) {
+        new_session(0);
+        b1 = bind_secret();
+        rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
+        if (i == 0) lose();
+        if (i == 2) CHECK((c1 = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "%s: ldap_connect %lu", name[i], c1);
+        c1 = compare(); c2 = compare(); b2 = bind_secret();
+        CHECK(b1 == LDAP_SUCCESS && c1 == LDAP_COMPARE_TRUE && c2 == LDAP_COMPARE_TRUE && b2 == LDAP_SUCCESS, "%s: bind %lu, compare %lu %lu, bind %lu", name[i], b1, c1, c2, b2);
+        check_log(name[i], i ? " c1:bind c1:compare c1:compare c1:bind" : " c1:bind c2:bind c2:compare c2:compare c2:bind");
+        end_session();
+    }
+    for (int reconnects = 1; reconnects >= 0; reconnects--) {   /* another_address.bind_then_search and .AUTO_RECONNECT_off */
+        new_session(0);
+        if (!reconnects) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_AUTO_RECONNECT, &off) == LDAP_SUCCESS, "LDAP_OPT_AUTO_RECONNECT");
+        b1 = ldap_simple_bind_sA(g_ld, "cn=q", "first");
+        rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
+        b2 = bind_secret(); c1 = search(NULL); c2 = search(NULL);
+        CHECK(b1 == LDAP_SUCCESS && b2 == LDAP_SUCCESS && c1 == LDAP_SUCCESS && c2 == LDAP_SUCCESS, "bind_then_search: bind %lu %lu, search %lu %lu", b1, b2, c1, c2);
+        check_log("bind_then_search", " c1:bind c1:bind c1:search c1:search");
+        end_session();
+    }
+}
+
 static ULONG fetch_bind(ULONG id)
 {
     LDAPMessage *res = NULL;
     struct l_timeval t = { 2, 0 };
     ULONG rc = ldap_result(g_ld, id, LDAP_MSG_ALL, &t, &res);
     return rc == LDAP_RES_BIND ? ldap_result2error(g_ld, res, TRUE) : 1000 + rc;
+}
+
+/* ---- a password does not stay in our memory (TL-12): as long as the session may have to repeat the bind there is one copy, and
+ * behind that none. The test's own copies are wiped before it counts (serve(), forget_raw()). ---- */
+#define SECRET(t) t##"a password of more than some bytes, 1440"
+static void forget_raw(void)
+{
+    EnterCriticalSection(&g_lk);
+    SecureZeroMemory(g_raw, sizeof g_raw);
+    g_raw_n = 0;
+    LeaveCriticalSection(&g_lk);
+}
+static BOOL read_at(HANDLE f, ULONGLONG at, void *to, DWORD n, DWORD *got)
+{
+    LARGE_INTEGER to_at = { .QuadPart = (LONGLONG)at };
+    return SetFilePointerEx(f, to_at, NULL, FILE_BEGIN) && ReadFile(f, to, n, got, NULL);
+}
+/* how many are in what this process can write, in one byte or two for each character */
+static int copies(void)
+{
+    static char maps[1 << 20], mem[1 << 20];
+    static const char a[] = SECRET();
+    static const WCHAR w[] = SECRET(L);
+    const ULONGLONG own = (ULONG_PTR)mem;
+    int found = 0, size = 0, looked = 0;
+    DWORD n;
+    HANDLE f = CreateFileW(L"Z:\\proc\\self\\maps", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    forget_raw();
+    while (size < (int)sizeof maps - 1 && ReadFile(f, maps + size, sizeof maps - 1 - size, &n, NULL) && n) size += n;
+    maps[size] = 0;
+    CloseHandle(f);
+    f = CreateFileW(L"Z:\\proc\\self\\mem", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    for (char *line = maps, *end; (end = strchr(line, '\n')); line = end + 1) {
+        char *p;
+        ULONGLONG from = _strtoui64(line, &p, 16), to = _strtoui64(p + 1, &p, 16);
+        if (p[1] != 'r' || p[2] != 'w') continue;
+        looked++;
+        for (; from < to; from += sizeof mem - sizeof w) {   /* (a piece begins with the end of the one before) */
+            if (!read_at(f, from, mem, (DWORD)min(to - from, sizeof mem), &n)) break;
+            for (char *q = mem; n >= sizeof a - 1 && (q = memchr(q, 'a', mem + n - (sizeof a - 1) + 1 - q)); q++) {
+                const DWORD left = (DWORD)(mem + n - q), at = (DWORD)(q - mem);
+                const ULONGLONG where = from + at;
+                if (where >= own && where < own + sizeof mem) continue;
+                if (!memcmp(q, a, sizeof a - 1)) found += at < sizeof mem - sizeof w;
+                else if (left >= sizeof w - 2 && !memcmp(q, w, sizeof w - 2)) found += at < sizeof mem - sizeof w;
+            }
+        }
+    }
+    CloseHandle(f);
+    SecureZeroMemory(mem, sizeof mem);
+    CHECK(looked > 5, "%d pieces of memory", looked);
+    return found;
+}
+static void memory_rows(void)
+{
+    static WCHAR dnw[] = L"cn=q";
+    for (int wide = 0; wide < 2; wide++) {
+        /* its answer is here, ldap_result has not fetched it yet */
+        new_session(0);
+        ULONG id = wide ? ldap_simple_bindW(g_ld, dnw, (WCHAR *)SECRET(L)) : ldap_simple_bindA(g_ld, "cn=q", SECRET()), rc = compare();
+        int before = copies();
+        ULONG b = fetch_bind(id);
+        int after = copies();
+        CHECK(b == LDAP_SUCCESS && rc == LDAP_COMPARE_TRUE && before == 1 && after == 1, "wide %d: bind %lu, compare %lu, the password %d times in memory before ldap_result, %d behind it", wide, b, rc, before, after);
+        end_session();
+        CHECK((after = copies()) == 0, "wide %d: the password %d times in memory behind ldap_unbind", wide, after);
+
+        /* the server refuses it, or closes without an answer: nobody will send it again */
+        for (int lost = 0; lost < 2; lost++) {
+            new_session(0);
+            CHECK((rc = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "ldap_connect: %lu", rc);
+            g_mode = lost ? HANG_UP : BAD_BIND;
+            id = wide ? ldap_simple_bindW(g_ld, dnw, (WCHAR *)SECRET(L)) : ldap_simple_bindA(g_ld, "cn=q", SECRET());
+            check_log("the password in memory", " c1:bind");
+            for (int i = 0; i < 300 && lost && g_live; i++) Sleep(10);
+            g_mode = NORMAL;
+            rc = compare();
+            before = copies();
+            CHECK(rc == LDAP_COMPARE_TRUE && before == 0, "wide %d, lost %d: compare %lu, the password %d times in memory", wide, lost, rc, before);
+            b = fetch_bind(id);
+            CHECK(b == (lost ? 999 : LDAP_INVALID_CREDENTIALS), "wide %d, lost %d: the bind %lu", wide, lost, b);
+            end_session();
+        }
+    }
 }
 static DWORD WINAPI binder(void *rc)
 {
@@ -627,21 +743,20 @@ static void password_rows(void)
             g_mode = BIND_LATER;
             ULONG id = ldap_simple_bindA(g_ld, "cn=q", PASSWORD);
             check_log(name[i], " c1:bind");
-            rename_host(g_ld);
+            rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
             g_mode = NORMAL;
             b = fetch_bind(id);
         } else {
-            rename_host(g_ld);
+            rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
             b = bind_secret();
         }
         lose();
-        g_raw_n = 0;
         c = compare();
-        CHECK(b == LDAP_SUCCESS && c == LDAP_SERVER_DOWN, "%s: bind %lu, compare %lu", name[i], b, c);
-        CHECK(!password_seen(), "%s: the password went to the other host", name[i]);
-        check_log(name[i], " c1:bind");
+        CHECK(b == LDAP_SUCCESS && c == LDAP_COMPARE_TRUE, "%s: bind %lu, compare %lu", name[i], b, c);
+        check_log(name[i], " c1:bind c2:bind c2:compare");
         b = bind_secret(); c = compare();
         CHECK(b == LDAP_SUCCESS && c == LDAP_COMPARE_TRUE, "%s, a new bind: %lu, compare %lu", name[i], b, c);
+        check_log(name[i], " c1:bind c2:bind c2:compare c2:bind c2:compare");
         end_session();
     }
 
@@ -660,14 +775,13 @@ static void password_rows(void)
     t[1] = CreateThread(NULL, 0, binder, &b, 0, NULL);
     WaitForSingleObject(g_wait.in, 2000);
     CHECK(WaitForSingleObject(t[1], 150) == WAIT_TIMEOUT, "the bind does not wait: %lu", b);
-    rename_host(g_ld);
-    g_raw_n = 0;
+    rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
     struct linger now = { 1, 0 };
     setsockopt(g_last, SOL_SOCKET, SO_LINGER, (char *)&now, sizeof now);
     closesocket(g_lost = g_last);
     g_mode = NORMAL;
-    CHECK(WaitForMultipleObjects(2, t, TRUE, 3000) == WAIT_OBJECT_0 && b == LDAP_SERVER_DOWN && g_wait.rc == LDAP_SERVER_DOWN, "renamed while a bind waits: bind %lu, the large request %lu", b, g_wait.rc);
-    CHECK(!password_seen(), "renamed while a bind waits: the password went to the other host");
+    CHECK(WaitForMultipleObjects(2, t, TRUE, 3000) == WAIT_OBJECT_0 && b == LDAP_SUCCESS && g_wait.rc == LDAP_SERVER_DOWN, "renamed while a bind waits: bind %lu, the large request %lu", b, g_wait.rc);
+    check_log("renamed while a bind waits", " c2:bind");
     end_session();
     g_lost = 0;
 
@@ -678,7 +792,7 @@ static void password_rows(void)
     g_old = ldap_simple_bindA(g_ld, "cn=q", PASSWORD);
     check_log("a yes from the other host", " c1:bind");
     for (int i = 0; i < 300 && g_live; i++) Sleep(10);
-    rename_host(g_ld);
+    rename_host(g_ld, LDAP_SUCCESS);
     g_raw_n = 0;
     g_mode = OLD_ANSWER;
     c = compare();
@@ -840,7 +954,7 @@ static BOOL g_rename;
 static BOOLEAN __cdecl renaming_cert(PLDAP ld, PCCERT_CONTEXT *cert)
 {
     (void)cert;
-    if (g_rename) rename_host(ld);
+    if (g_rename) rename_host(ld, LDAP_SUCCESS);
     return TRUE;
 }
 static ULONG g_inner[2];
@@ -850,7 +964,7 @@ static BOOLEAN __cdecl binding_cert(PLDAP ld, PCCERT_CONTEXT *cert)
     (void)cert;
     if (inside || g_inner[0] != 0xDEAD) return TRUE;
     inside = TRUE;
-    rename_host(ld);
+    rename_host(ld, LDAP_SUCCESS);
     g_inner[0] = bind_secret();
     g_inner[1] = ldap_stop_tls_s(ld);
     inside = FALSE;
@@ -1003,8 +1117,8 @@ int main(int argc, char **argv)
         if (part == 3) { starttls_rows(); open_starttls_rows(); }
         if (part == 4) { unbind_rows(); unbind_during_setup_rows(); }
         if (part == 5) udp_rows();
-        if (part == 6) { reconnect_rows(); password_rows(); lost_rows(); }
-        if (part == 7) udp_gone_row();
+        if (part == 6) { reconnect_rows(); name_rows(); password_rows(); lost_rows(); }
+        if (part == 7) { udp_gone_row(); memory_rows(); }
     } else if (argc > 1 && !strcmp(argv[1], "limit")) {
         HANDLE late = CreateThread(NULL, 0, late_yes, NULL, 0, NULL);
         limit_rows();
