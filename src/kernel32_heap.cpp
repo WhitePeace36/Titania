@@ -1007,7 +1007,7 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
 {
     (void)p;
     xh_held taken = xh_enter(h);
-    if (!xh_try_clear_live(c)) {
+    if (((c->size & XH_VBLK) && !xh_vblk_seg(c)->vblk_magic) || !xh_try_clear_live(c)) {   /* (no magic: xh_resize_in_place) */
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
@@ -1158,14 +1158,18 @@ static bool xh_resize_in_place(void *p, size_t n)
         if (new_commit < seg->size) {
             uint8_t *base = xh_seg_base(seg, h);
             if (!xh_span_writable(base + new_commit - XFENCE, sizeof(xchunk))) { xh_leave(h, taken); return false; }
-            if (tt_virtual_free(base + new_commit, seg->size - new_commit, MEM_DECOMMIT) == 0) {
-                seg->size = new_commit;
-                size_t new_csz = new_commit - seg_hdr - XFENCE;
-                xh_set_inuse(c, new_csz, n, h, true);
-                xh_set_fence(xh_fence(seg, h), XH_PINUSE);
-                xh_leave(h, taken);
-                return true;
-            }
+            const size_t old_commit = seg->size;
+            seg->size = new_commit;
+            size_t new_csz = new_commit - seg_hdr - XFENCE;
+            xh_set_inuse(c, new_csz, n, h, true);
+            xh_set_fence(xh_fence(seg, h), XH_PINUSE);
+            /* the pages go when the lock is free (bug: every large allocation of the process waited for them). Another thread that
+             * wrongly frees or resizes the block meanwhile finds none here */
+            __atomic_store_n(&seg->vblk_magic, (size_t)0, __ATOMIC_RELEASE);
+            xh_leave(h, taken);
+            tt_virtual_free(base + new_commit, old_commit - new_commit, MEM_DECOMMIT);
+            __atomic_store_n(&seg->vblk_magic, xheap_magic(p), __ATOMIC_RELEASE);
+            return true;
         }
         xh_set_user_size(p, n);
     } else {
@@ -2377,7 +2381,8 @@ static HANDLE xheap_create(DWORD flags, SIZE_T initial, SIZE_T maximum)
     return (HANDLE)xheap_create_internal(flags, initial, maximum, false);
 }
 static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::vector<void *> *to_free);
-/* (under heaps_lock all the way: lookup + unlink + unmap are atomic so concurrent HeapDestroy cannot double-free) */
+/* (lookup and unlink are one step under heaps_lock: a second HeapDestroy finds nothing. The memory goes after it: bug: every
+ * HeapCreate, HeapDestroy and ending thread waited until the pages of a large heap were freed) */
 static bool xheap_destroy(HANDLE hh)
 {
     if (!hh || ((uintptr_t)hh & 0xFFFF)) return false;
@@ -2394,6 +2399,8 @@ static bool xheap_destroy(HANDLE hh)
     __atomic_store_n(&h->sig, (size_t)0, __ATOMIC_RELEASE);
     if (h->prev_heap) h->prev_heap->next_heap = h->next_heap; else heaps_first = h->next_heap;
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
+    heap_meta_purge_heap(hh, &tag_ptrs_to_free);
+    pthread_mutex_unlock(&heaps_lock);
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     for (xseg *s = h->dead_segs, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     if (h->lfh) {
@@ -2415,9 +2422,7 @@ static bool xheap_destroy(HANDLE hh)
         munmap(h->lfh, lfh_sz);
     }
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
-    heap_meta_purge_heap(hh, &tag_ptrs_to_free);
     if (!h->external_base) tt_virtual_free(h, 0, MEM_RELEASE);   /* caller owns external_base */
-    pthread_mutex_unlock(&heaps_lock);
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     for (lfh_tc_ref &r : lfh_tc_priv)   /* (other threads' caches of it are dropped when they are looked at) */
         if (r.tc && r.tc->heap == h) { lfh_tc_clear(r.tc); r.gen = 0; r.tc->heap = NULL; }

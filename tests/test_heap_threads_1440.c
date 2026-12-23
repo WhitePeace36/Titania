@@ -587,11 +587,68 @@ static void test_unlock_then_destroy(void)
     }
 }
 
-int main(void)
+/* ---- run as "free" with TITANIA_VM_TEST=pause: VirtualFree waits 200 ms before it frees the pages of a large range, beside its
+ * lock. The heap must not hold one of its own meanwhile */
+static struct { HANDLE heap; void *p; int how; } g_large;
+static volatile LONG g_running;
+static volatile ULONGLONG g_since;
+static DWORD WINAPI free_large(void *a)
+{
+    (void)a;
+    ULONGLONG t = g_since = GetTickCount64();
+    InterlockedExchange(&g_running, 1);
+    if (g_large.how == 0) CHECK(HeapReAlloc(g_large.heap, HEAP_REALLOC_IN_PLACE_ONLY, g_large.p, 2 << 20) == g_large.p, "shrink in place");
+    if (g_large.how == 1) CHECK(HeapFree(g_large.heap, 0, g_large.p), "HeapFree");
+    if (g_large.how == 2) CHECK(HeapDestroy(g_large.heap), "HeapDestroy");
+    InterlockedExchange(&g_running, 0);
+    CHECK(GetTickCount64() - t >= 180, "case %d: the pages were freed without the pause: nothing is tested", g_large.how);
+    return 0;
+}
+static void test_large_frees(void)
+{
+    static const char *const what[] = { "shrinks a block of 64 MB", "frees one", "destroys a heap that has one" };
+    for (int how = 0; how < 3; how++) {
+        g_large.how = how;
+        g_large.heap = how == 2 ? HeapCreate(0, 0, 0) : GetProcessHeap();
+        BYTE *p = g_large.p = HeapAlloc(g_large.heap, 0, 64 << 20);
+        CHECK(p != NULL, "64 MB");
+        if (!p) return;
+        memset(p, 7, 64 << 20);
+        int calls = 0;   /* begun when it is certain to be at the pages, and done before it is */
+        HANDLE t = CreateThread(NULL, 0, free_large, NULL, CREATE_SUSPENDED, NULL);
+        g_running = 2;
+        ResumeThread(t);
+        while (g_running) {
+            ULONGLONG at = GetTickCount64();
+            HANDLE h = how == 2 ? HeapCreate(0, 0, 0) : NULL;
+            void *q = HeapAlloc(GetProcessHeap(), 0, 100000);
+            CHECK(q && HeapFree(GetProcessHeap(), 0, q) && (how != 2 || (h && HeapDestroy(h))), "a call beside it");
+            calls += g_running == 1 && at >= g_since + 50;
+        }
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+        CHECK(calls > 0, "while a thread %s, no call of another one is served", what[how]);
+        if (how == 0) {
+            int ok = 1;
+            for (int i = 0; i < 2 << 20; i += 4096) ok &= p[i] == 7;
+            CHECK(ok && HeapSize(GetProcessHeap(), 0, p) == 2 << 20, "the block after it was made smaller");
+            p = HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, p, 8 << 20);
+            CHECK(p && is_all(p, 0, 2 << 20, 7) && is_all(p, 2 << 20, 8 << 20, 0), "the block made larger again");
+            CHECK(HeapFree(GetProcessHeap(), 0, p), "HeapFree");
+        }
+    }
+    CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the process heap");
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
     p_test = (LONGLONG (WINAPI *)(HANDLE, int))(void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaHeapTest");
     CHECK(p_test != NULL, "no TitaniaHeapTest (TITANIA_TEST_HOOKS=1 is not set?)");
+    if (argc > 1 && !strcmp(argv[1], "free")) {
+        test_large_frees();
+        printf(g_fail ? "TEST_HEAP_THREADS_1440 FREE FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 FREE OK\n", g_fail);
+        return g_fail != 0;
+    }
     test_private();
     test_many_live();
     test_many_heaps();
