@@ -5106,7 +5106,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         crash_write_line(fd, buf, p, /*dup_stderr=*/true);
     }
     core_skip_reservations();
-    if (crash_stop_test) syscall(SYS_kill, getpid(), SIGSTOP);
+    if (crash_stop_test) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
     size_t w0 = 0, w1 = 0;
     if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
         if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
@@ -5337,7 +5337,7 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
         tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached());
         core_skip_reservations();   /* (the signal is at its default action now: a fault from here on only ends the process, as the return does) */
         if (fs_store.pc) { tt_sig_segments(ucv); write_fs_store(tt_process::tt_log_fd_cached(), false); }
-        if (crash_stop_test) syscall(SYS_kill, getpid(), SIGSTOP);
+        if (crash_stop_test) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGSTOP);
         return;
     }
     const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
