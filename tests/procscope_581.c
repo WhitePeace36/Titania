@@ -408,7 +408,13 @@ static int check_host(DWORD pid)
         DENIED(SetPriorityClass(p, IDLE_PRIORITY_CLASS));
         DENIED(SetProcessAffinityMask(p, aff));
         DENIED(DuplicateHandle(p, (HANDLE)4, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        DWORD t = GetTickCount();
         DENIED(DebugBreakProcess(p));
+        CHECK(GetTickCount() - t < 2000);   /* (bug: 5 s, it waited for an answer that a host process never gives) */
+        BOOL debugged = TRUE;
+        t = GetTickCount();
+        CHECK(CheckRemoteDebuggerPresent(p, &debugged) && !debugged);
+        CHECK(GetTickCount() - t < 2000);
     }
     for (HANDLE p = NULL, n = NULL; pNtGetNextProcess(p, MAXIMUM_ALLOWED | PROCESS_TERMINATE, 0, 0, &n) == 0; p = n) {   /* (bug: without the right) */
         CHECK(GetProcessId(n) != pid);

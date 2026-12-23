@@ -1218,6 +1218,8 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     set_timeouts(s, (win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000);
     int tries = 0;
     int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
+    /* a host program has no broker and never gets one, and would not be a peer (bug: each request about one took 5 s) */
+    auto host = [pid] { pthread_once(&runtimes_once, runtimes_init); return exe_matches_runtime(pid) == 0; };
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
         if (e == EINTR) continue;
@@ -1227,7 +1229,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
         }
         bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1)) && !tt_proc_stopped(pid);
         int max_tries = (win && (m.flags & 1)) ? 0 : brief ? 100 : (fast && titania_peer == 1) ? 200 : fast ? 20 : titania_peer == 1 ? WAIT_MAX_MS / 10 : 500;
-        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
+        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (e == ENOENT && (win || (!fast && host()))) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
             || ++tries > max_tries || (brief && left_ms() <= 10)) {
             close(s);
             if (transport_err) *transport_err = true;
