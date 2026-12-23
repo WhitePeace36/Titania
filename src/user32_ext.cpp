@@ -280,7 +280,7 @@ bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *l
     if (layers) { pixman_region32_init(layers); layers_below(w, true, 0, layers); }
     return true;
 }
-/* What is drawn into w is lost (gdi_region.cpp place_window_dc) */
+/* What is drawn into w is lost (gdi_region.cpp place_window_dc; xwindow.cpp: what children of other processes draw) */
 bool tt_window_draws_nowhere(tt_window *w)
 {
     for (int d = 0; d < 64 && tt_is_child(w) && !(w->exstyle & WS_EX_LAYERED_); d++) {
@@ -385,6 +385,7 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
         __atomic_or_fetch(&w->ulw_flags, W_F_LATE, __ATOMIC_RELEASE);
     }
     tt_gdi_lock_update_changed(w->hwnd);
+    tt_xembed_relayout();   /* children of other processes: whether what they draw shows */
     tt_layered_compose(w);
 }
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, DWORD flags)
@@ -401,7 +402,7 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
     if (flags & LWA_COLORKEY_) w->lw_key = key;
     __atomic_store_n(&w->lw_flags, (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_)), __ATOMIC_RELEASE);
     __atomic_store_n(&w->lw_state, 1, __ATOMIC_RELEASE);
-    if (first) tt_gdi_lock_update_changed(h);
+    if (first) { tt_gdi_lock_update_changed(h); tt_xembed_relayout(); }
     tt_layered_compose(w);
     if (alpha_only && w->wl && tt_wl_commit_alpha(w->wl)) return TRUE;
     redraw_all(h);
@@ -460,6 +461,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
     w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
     __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
+    if (!drawn) tt_xembed_relayout();
     tt_layered_compose(w);
     /* only moved, or no size before the first picture (recorded, sweep121 q1440.top.UpdateLayeredWindow.first_no_size) */
     if (!src || (!sz && !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & ULW_F_DRAWN))) return TRUE;

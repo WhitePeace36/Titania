@@ -1180,13 +1180,14 @@ static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? 
 /* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test);
  * top NULL, x -1: the cursor shape last given to the compositor; top NULL, x -2: a crafted embed
  * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent); x -5: our
- * broker answers "did you ask" (HB_WINASK) with "no" y ms late */
+ * broker answers "did you ask" (HB_WINASK) with "no" y ms late; x -8: our embedded children read XE_ORIGIN y ms late */
 static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
 {
     if (!test_hooks_on()) return -3;
     if (!top && x == -1) return tt_wl_test_cursor_idc();
     if (!top && x == -2) return out ? tt_xembed_test_raw((HWND)(uintptr_t)out[0], (HWND)(uintptr_t)out[1], y, out) : -3;
     if (!top && x == -5) { extern int tt_hb_test_winask_delay; __atomic_store_n(&tt_hb_test_winask_delay, y, __ATOMIC_RELAXED); return 0; }   /* our HB_WINASK answers y ms late */
+    if (!top && x == -8) { extern int tt_xembed_test_delay; __atomic_store_n(&tt_xembed_test_delay, y, __ATOMIC_RELAXED); return 0; }
     uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
     if (out) memcpy(out, o, sizeof o);
     return r;

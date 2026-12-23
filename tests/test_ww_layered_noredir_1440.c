@@ -9,7 +9,8 @@
  *  4. hidden while the game started and shown again, its round corners were white: the never drawn (white) surface of the
  *     web view's child window, embedded in the UpdateLayeredWindow window, was put on screen when it became visible again.
  * Found with that: another thread could draw over the picture during an UpdateLayeredWindow, or make it draw nothing by
- * resizing; the picture was lost when something asked for a DC while the window was minimized.
+ * resizing; the picture was lost when something asked for a DC while the window was minimized; what a plain child of
+ * another process draws in an UpdateLayeredWindow window showed.
  * Rows named q1440.* are recorded on Windows 11 26100, files sweep121_win26100_{x64,x86}.tsv (the same on both). Those of
  * children come from a program with a Windows 10 manifest: without one Windows creates no layered child, Titania does.
  * INFERRED: combinations of those rows that are not recorded themselves; also, this program having no manifest, the plain
@@ -645,11 +646,19 @@ static void test_embedded(BOOL wl)
 
 /* Children of another process's windows that are hidden and shown again: rows q1440.kids.aware.plain_top.
  * child_of_another_process.plain_child.{GetDC_only,FillRect} and .UpdateLayeredWindow_top.child_of_another_process.
- * layered_child.SetLayeredWindowAttributes (sweep234, x64 and x86 the same) */
-static const struct { int host, rounds; const char *what; long long want; } again_steps[] = {   /* want: pixel, -1: no GDI frame at all */
+ * plain_child.{FillRect,FillRect.attributes_of_the_top,FillRect.attributes_then_style_off_and_on},
+ * .layered_child.SetLayeredWindowAttributes (sweep234, x64 and x86 the same); INFERRED: the two that draw a part */
+static const struct { int host, rounds; const char *what; long long want; } again_steps[] = {   /* want: pixel, -1: no GDI frame at all, 0: a transparent one */
     { 0, 2, "a child that asked for a DC and drew nothing", -1 },
     { 0, 1, "... that has drawn", 0x112233 },
     { 0, 1, "... that draws again after its parent was hidden and shown", 0x445566 },
+    { 1, 2, "a plain child of an UpdateLayeredWindow window that has drawn", -1 },
+    { 1, 1, "... after SetLayeredWindowAttributes on that window", -1 },
+    { 1, 2, "... that draws again", 0x445566 },
+    { 1, 1, "... after the style went off and on", 0x445566 },
+    { 1, 2, "... that draws after UpdateLayeredWindow", 0 },
+    { 1, 1, "... that draws a part before its process heard of SetLayeredWindowAttributes", 0x445566 },
+    { 1, 1, "... that is a layered one of its own after UpdateLayeredWindow and draws a part", 0x112233 },
     { 1, 2, "a layered child of an UpdateLayeredWindow window, set up", 0x112233 },
 };
 #define N_AGAIN (int)(sizeof again_steps / sizeof *again_steps)
@@ -660,14 +669,29 @@ static int kid_again(HWND plain, HWND layered)
     if (!ready || !go) return 2;
     for (int i = 0; i < N_AGAIN; i++) {
         if (i == 0) e = CreateWindowExW(0, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, plain, NULL, NULL, NULL);
-        if (i == 3) e = make_kid(layered, 2, 10, 10);
+        if (i == 3) e = CreateWindowExW(0, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, layered, NULL, NULL, NULL);
+        if (i == 10) { DestroyWindow(e); e = make_kid(layered, 2, 10, 10); }
         if (!e) return 3;
         if (i == 0) ReleaseDC(e, GetDC(e));
-        if (i == 1 || i == 2) fill(e, i == 1 ? FIRST : SECOND);
+        if (i == 1 || i == 3 || i == 7) fill(e, FIRST);
+        if (i == 2 || i == 5) fill(e, SECOND);
+        if (i == 7 || i == 9) { xembed_t x = (xembed_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaXembedTest"); if (x) x(NULL, -8, i == 7 ? 200 : 0, NULL); }   /* for step 8 */
+        if (i == 8) fill_to(e, SECOND, 20);
+        if (i == 9) {
+            SetWindowLongPtrW(e, GWL_EXSTYLE, GetWindowLongPtrW(e, GWL_EXSTYLE) | WS_EX_LAYERED);
+            CHECK(SetLayeredWindowAttributes(e, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes in the child");
+            fill_to(e, FIRST, 20);
+        }
         SetEvent(ready);
         if (!wait_pumping(go, 60000)) return 4;
     }
     return g_fails ? 5 : 0;
+}
+static void style_off_and_on(HWND h)
+{
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
+    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED);
 }
 static void test_embedded_again(BOOL wl)
 {
@@ -695,7 +719,19 @@ static void test_embedded_again(BOOL wl)
             CHECK(out[0] == 1, "%s: %llu embedded children, want 1", again_steps[i].what, out[0]);
             CHECK(want < 0 ? out[1] == 0 : c == want, "%s%s: %llu GDI frames, pixel %06llx, want %06llx", again_steps[i].what, round ? ", shown again" : "", out[1], c & 0xFFFFFF, want & 0xFFFFFF);
         }
+        if (wl && p_xembed && i >= 7 && i <= 9) {
+            long long d = p_xembed(h, -7, 0, out);
+            if (i > 7) CHECK(d == (60 << 16 | 50), "%s: damage %llx, want the whole child", again_steps[i].what, d);
+        }
         if (i == 1) again(h);
+        if (i == 3 || i == 7) CHECK(SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes");
+        if (i == 5 || i == 6 || i == 8) style_off_and_on(h);
+        if (i == 6 || i == 8) CHECK(ulw(h, RGB(0x80, 0x80, 0x80), 200, 120, 0), "UpdateLayeredWindow");
+        if (i == 8 && wl && p_xembed) {   /* the picture covers it first */
+            for (DWORD start = GetTickCount(); (c = p_xembed(h, 20, 20, out)) != 0 && GetTickCount() - start < 10000; ) pump_for(10);
+            CHECK(c == 0, "still pixel %06llx after UpdateLayeredWindow", c & 0xFFFFFF);
+            p_xembed(h, -7, 0, out);
+        }
         SetEvent(go);
     }
     DWORD code = 99;
