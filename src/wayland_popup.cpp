@@ -1878,6 +1878,8 @@ bool tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww)
     if (flushed) flush();
     return vis;
 }
+/* c goes on with another Vulkan surface (tt_vk_keep_child, vulkan.cpp) */
+void tt_wl_child_reuse(struct tt_wl_child *c, struct tt_wl_window *ww, void **display) { *display = wl.display; tt_wl_child_sync(c, ww); }
 void tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww)
 {
     if (!c || !wl.ok) return;

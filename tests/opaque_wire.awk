@@ -6,10 +6,10 @@
 }
 /set_opaque_region\(wl_region/ { r++ }
 /DCOMP OPAQUE OK/ { ok = 1 }
-/DCOMP ALPHA SKIP/ { skip = 1 }
+/DCOMP ALPHA SKIP/ { print; skip = 1 }   # (run's skip=)
 /^FAIL/ { print }
 END {
-    if (skip) { print "OPAQUE WIRE OK (no D3D11 device)"; exit 0 }
+    if (skip) exit 0
     printf "%d buffers, %d with alpha, %d opaque regions\n", n, bad, r
     if (ok && n >= 3 && !bad && r >= regions) { print "OPAQUE WIRE OK"; exit 0 }
     exit 1

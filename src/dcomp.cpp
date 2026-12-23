@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
+void tt_vk_keep_child(HWND h);
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
 constexpr HRESULT DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED = (HRESULT)0x88980801;
@@ -2222,6 +2223,7 @@ bool client_size(Target *t, UINT *cw, UINT *ch)
     *cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); *ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
     return *cw && *ch;
 }
+bool fail_chain;   /* test hook: the next new_chain fails */
 /* A swapchain on t's window, made with dev; NULL: none, now (one that failed is tried again after half a second or at
  * another size: not at every compose). want: for the animator (*latency: its frame-latency waitable object, NULL: none);
  * alpha: see Target::alpha.
@@ -2234,6 +2236,7 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, bool alpha, H
     qi(dev, IID_IDXGIDevice, &dxgi);
     if (dxgi) vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter)(dxgi, &adapter);
     if (adapter) vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent)(adapter, &IID_IDXGIFactory2, &factory);
+    if (__atomic_exchange_n(&fail_chain, false, __ATOMIC_RELAXED)) { rel(factory); factory = NULL; }
     SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
     tt_vk_blend_next(alpha ? t->hwnd : NULL);   /* (DXGI has no alpha mode for a window's swapchain) */
     HRESULT hr = factory ? vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd)(factory, dev, t->hwnd, &d, NULL, NULL, &chain) : E_FAIL;
@@ -2272,7 +2275,8 @@ bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &item
 {
     UINT cw, ch;
     if (!client_size(t, &cw, &ch)) return false;
-    bool alpha = !covers(items, cw, ch), other = t->chain_dev && t->chain_dev != dev;
+    /* (the pipe can outlive chain_dev: a new chain that could not be made) */
+    bool alpha = !covers(items, cw, ch), other = (t->chain_dev && t->chain_dev != dev) || (t->pipe && t->pipe->dev != dev);
     t->covered = alpha ? 0 : t->covered + 1;
     if (t->chain && !other && t->alpha != alpha) {
         if (alpha) t->cover_after = std::min(t->cover_after * 2, 1u << 20);
@@ -2285,6 +2289,7 @@ bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &item
             t->drop_chain(&junk);
             if (other && t->pipe) { junk.pipe = t->pipe; t->pipe = NULL; }
         }
+        tt_vk_keep_child(t->hwnd);   /* (until the new chain is made below) */
         junk.release();
     }
     t->alpha = alpha;
@@ -2296,6 +2301,7 @@ bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &item
     if (!t->chain) {
         HANDLE latency = NULL;
         void *chain = new_chain(t, dev, cw, ch, want, alpha, &latency);
+        tt_vk_keep_child(NULL);
         if (!chain) return false;
         ref(dev);
         void *old_dev = NULL;
@@ -2983,7 +2989,7 @@ void tt_dcomp_window_changed(void) { wake_animator(); }
 
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
  * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often
- * it looked what to do; 8: fairness waits that ran out (2 ms); 9: targets whose swapchain has alpha; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
+ * it looked what to do; 8: fairness waits that ran out (2 ms); 9: targets whose swapchain has alpha; 10: the next swapchain cannot be made; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
 static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
@@ -2999,6 +3005,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
         if (what == 8) return (int64_t)unheard_waits;
         if (what == 9) return std::count_if(targets.begin(), targets.end(), [](Target *t) { return t->chain && t->alpha; });
         if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { old_shot = shot; shot = NULL; } }
+        else if (what == 10) __atomic_store_n(&fail_chain, true, __ATOMIC_RELAXED);
         else if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); }
         else if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
         else ret = (int64_t)(composed | __atomic_load_n(&drawn, __ATOMIC_RELAXED) << 32);

@@ -1061,6 +1061,7 @@ void *tt_wl_child_surface(struct tt_wl_child *c);
 void  tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww);
 bool  tt_wl_child_kill_wsi(struct tt_wl_child *c);
 void  tt_wl_child_destroy(struct tt_wl_child *c);
+void  tt_wl_child_reuse(struct tt_wl_child *c, struct tt_wl_window *ww, void **display);
 void  tt_wl_flush(void);
 
 static inline tt_window *vk_top_level(tt_window *w)
@@ -1144,6 +1145,19 @@ static void *host_gipa_live(VkInstance inst, const char *name)
 
 static void wsi_top_changed(void);
 static void wsi_surface_destroyed(VkSurfaceKHR s);
+/* dcomp.cpp replaces its swapchain on h: if h is a child window, the wl_surface of the old one stays and goes to the
+ * surface this thread makes next there, so that the window keeps its picture until the new swapchain's first frame (bug:
+ * it was gone for up to 100 ms). NULL: done, what nobody took goes. */
+static __thread HWND keep_for;
+static __thread struct tt_wl_child *kept_child;
+void tt_vk_keep_child(HWND h)
+{
+    keep_for = h;
+    if (h || !kept_child) return;
+    tt_wl_child_destroy(kept_child);
+    kept_child = NULL;
+    wsi_top_changed();
+}
 static __attribute__((noinline, cold)) VkResult surface_table_full(VkInstance inst, VkSurfaceKHR *out)
 {
     tt_log("vulkan: more than 256 live surfaces: vkCreateWin32SurfaceKHR refused\n");
@@ -1172,7 +1186,11 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
     struct tt_wl_window *ww = (top && tt_wl_available()) ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
     void *display = NULL;
     bool is_child = w && top && w != top;
-    struct tt_wl_child *child = (ww && is_child) ? tt_wl_child_create_wsi(ww, hwnd, &display) : NULL;
+    struct tt_wl_child *child = NULL;
+    if (ww && is_child) {
+        if (kept_child && hwnd == keep_for) { child = kept_child; kept_child = NULL; tt_wl_child_reuse(child, ww, &display); }
+        else child = tt_wl_child_create_wsi(ww, hwnd, &display);
+    }
     void *wls = is_child ? (child ? tt_wl_child_surface(child) : NULL) : (ww ? tt_wl_vulkan_surface(ww, &display) : NULL);
     VkResult r = VK_ERROR_EXTENSION_NOT_PRESENT;
     if (wls) {
@@ -1597,13 +1615,16 @@ static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurface
     void *wls = NULL;
     struct tt_wl_window *ww = NULL;
     struct tt_wl_child *child = NULL;
+    bool keep = false;
     if (s) {
+        keep = keep_for && !kept_child && surface_hwnd(s) == keep_for;
         wsi_surface_destroyed(s);
         surface_unmap(s, &wls, &ww, &child);
     }
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(i, s, NULL);
     if (child) {
-        tt_wl_child_destroy(child);
+        if (keep && !tt_wl_vulkan_surface_dead(wls)) kept_child = child;
+        else tt_wl_child_destroy(child);
         wsi_top_changed();
     } else if (wls) {
         tt_wl_vulkan_surface_release(ww, wls);

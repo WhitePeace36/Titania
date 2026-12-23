@@ -489,8 +489,10 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   that (Win32 surfaces offer opaque only, also here), so `tt_vk_blend_next` marks the surface DXVK or VKD3D-Proton makes
   inside `CreateSwapChainForHwnd`: a local swapchain becomes `PRE_MULTIPLIED`, one in another process's window gets dmabufs
   of the format with alpha. While something opaque covers the whole window the swapchain is an opaque one, as before (no
-  blending, direct scan-out): changed to alpha at once, back after 30 such frames or at a resize. The alpha mode
-  UNSPECIFIED means IGNORE. (Bug: the round corners of a launcher's web view were black. `tests/test_dcomp_alpha_1440.cpp`)
+  blending, direct scan-out): changed to alpha at once, back after 30 such frames or at a resize. Meanwhile a child
+  window keeps its `wl_surface` and so its picture: `tt_vk_keep_child` hands it from the old Vulkan surface to the new one
+  (also when the animator makes its own swapchain). The alpha mode UNSPECIFIED means IGNORE. (Bug: the round
+  corners of a launcher's web view were black. `tests/test_dcomp_alpha_1440.cpp`)
 - One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting
   or resizing the same target waits for the first present (0.5 s at most, then the presenting thread
   composes for it); `DXGI_PRESENT_DO_NOT_WAIT` gets `DXGI_ERROR_WAS_STILL_DRAWING` instead. Composing

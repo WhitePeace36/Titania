@@ -9,7 +9,8 @@
  *   own DIR | layered DIR    seven children of a green window (layered: of an UpdateLayeredWindow one), composed here
  *   remote DIR               the same children made and composed by a second process, in a layered window
  *   nested DIR               the launcher's windows: the second process has one child there, a third one the children in it
- *   popup DIR                an owned popup without a bitmap of its own over the green window (a web view's menus)
+ *   popup DIR                an owned popup without a bitmap of its own over the green window (a web view's menus),
+ *       which is maximized: the compositor places the popup where it likes
  *   d3d12 DIR                two children composed from D3D12 swapchains
  *   gl DIR                   the opposite mistake: an OpenGL child whose pixels have alpha 0, which Windows ignores
  *       prints DCOMP ALPHA SHOWN, waits for the file DIR/go (the runner takes a compositor screenshot and counts the
@@ -18,6 +19,11 @@
  *       window that had a transparent tree before: the runner checks
  *       the requests to the compositor (buffers without alpha, opaque regions). DCOMP OPAQUE OK.
  *   opaque-remote            the full IGNORE tree in another process's window. DCOMP OPAQUE OK.
+ *   switch                   a child window whose tree goes from opaque to transparent, back, and again, and is then
+ *       animated: it keeps its picture. The runner checks that no surface goes between DCOMP SWITCH BEGIN and END.
+ *       DCOMP SWITCH OK.
+ *   devices                  a tree of a second D3D11 device after the change to a transparent swapchain failed: nothing of
+ *       the first device may be left to draw with (seen in the program's context state). DCOMP DEVICES OK.
  *   bench N [remote]         microseconds per present: a plain swapchain, dcomp opaque, dcomp premultiplied
  */
 #include <stdio.h>
@@ -112,6 +118,13 @@ static Kid kid(HWND parent, int x, int y, int w, int h, DWORD ex)
 }
 static void content(Kid &k, IUnknown *c) { CHECK_HR(k.v->SetContent(c)); CHECK_HR(dc->Commit()); }
 
+typedef long long (WINAPI *hook_t)(int);
+static hook_t test_hook()
+{
+    hook_t h = (hook_t)(void *)GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
+    if (!h || h(0) < 0) { printf("FAIL: no test hook (TITANIA_TEST_HOOKS=1)\n"); ExitProcess(1); }
+    return h;
+}
 /* seven children (the colours are counted by tests/run_tests.sh) */
 static void children(HWND parent, DWORD ex)
 {
@@ -146,9 +159,7 @@ static void children(HWND parent, DWORD ex)
     content(g, s = swapchain(W / 2, H, DXGI_ALPHA_MODE_IGNORE)); present(s, 3, 0xFFC0C0FFu, 0, true);
     pump(300);
     /* which targets have a swapchain with alpha: a, b, d, g; the opaque ones do without (test hook) */
-    typedef long long (WINAPI *hook_t)(int);
-    hook_t hook = (hook_t)(void *)GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
-    if (hook && hook(0) >= 0) CHECK(hook(9) == 4);
+    CHECK(test_hook()(9) == 4);
 }
 static HWND top(const WCHAR *title, int w, int h, HBRUSH br, DWORD ex)
 {
@@ -245,6 +256,71 @@ static bool gl_window(HWND h)
     for (int i = 0; i < 4; i++) { glClearColor(0, 0, 1, 0); glClear(GL_COLOR_BUFFER_BIT); CHECK(SwapBuffers(d)); pump(20); }
     CHECK(wglMakeCurrent(NULL, NULL));
     return true;
+}
+static void switches()
+{
+    hook_t hook = test_hook();
+    Kid k = kid(parent_window(false), 10, 10, W, H, 0);
+    IDXGISwapChain1 *o = swapchain(W, H, DXGI_ALPHA_MODE_IGNORE), *a = swapchain(W, H, DXGI_ALPHA_MODE_PREMULTIPLIED);
+    content(k, o); present(o, 5, 0xFF2040C0u, 0, true); pump(200);
+    CHECK(hook(9) == 0);
+    printf("DCOMP SWITCH BEGIN\n");
+    content(k, a); present(a, 5, 0xFF2040C0u, 0); pump(200);
+    CHECK(hook(9) == 1);
+    content(k, o); present(o, 70, 0xFF2040C0u, 0, true); pump(200);   /* (opaque again after 60 frames: one change before) */
+    CHECK(hook(9) == 0);
+    content(k, a); present(a, 5, 0xFF2040C0u, 0); pump(200);
+    CHECK(hook(9) == 1);
+    /* ... and as the animator takes it over, with a swapchain of its own */
+    printf("DCOMP SWITCH ANIMATOR\n");
+    IDCompositionAnimation *an = NULL;
+    CHECK_HR(dc->CreateAnimation(&an));
+    if (fails) return;
+    CHECK_HR(an->AddCubic(0, 0, 10, 0, 0)); CHECK_HR(an->End(1, 10)); CHECK_HR(k.v->SetOffsetX(an)); CHECK_HR(dc->Commit());
+    pump(700);
+    CHECK(hook(5) == 1 && hook(9) == 1);
+    printf("DCOMP SWITCH END\n");
+}
+static void devices()
+{
+    hook_t hook = test_hook();
+    HWND w = top(L"devices", 300, 200, NULL, 0); pump(100);
+    IDCompositionTarget *t = NULL; IDCompositionVisual2 *root = NULL, *back = NULL, *item = NULL;
+    CHECK_HR(dc->CreateTargetForHwnd(w, TRUE, &t)); CHECK_HR(dc->CreateVisual(&root)); CHECK_HR(dc->CreateVisual(&back)); CHECK_HR(dc->CreateVisual(&item));
+    if (fails) return;
+    CHECK_HR(root->AddVisual(back, FALSE, NULL)); CHECK_HR(root->AddVisual(item, TRUE, back)); CHECK_HR(t->SetRoot(root));
+    D2D_MATRIX_3X2_F half = { { { 0.5f, 0, 0, 0.5f, 40, 40 } } };   /* scaled: drawn, not copied */
+    CHECK_HR(item->SetTransform(half));
+    IDXGISwapChain1 *b = swapchain(300, 200, DXGI_ALPHA_MODE_IGNORE), *i = swapchain(100, 100, DXGI_ALPHA_MODE_IGNORE);
+    CHECK_HR(back->SetContent(b)); CHECK_HR(item->SetContent(i)); CHECK_HR(dc->Commit());
+    hook(3);
+    present(b, 2, 0xFF2040C0u, 0, true); present(i, 2, 0xFFFF0000u, 0, true);
+    CHECK(hook(0x40000000 | 60 << 14 | 60) == 0xFFFF0000ll && hook(9) == 0);
+    /* the window becomes transparent, but there is no swapchain for that */
+    hook(10);
+    CHECK_HR(back->SetContent(NULL)); CHECK_HR(dc->Commit());
+    CHECK(hook(9) == 0);
+    /* the program goes on with another device */
+    ID3D11Device *d1 = dev; ID3D11DeviceContext *c1 = ctx;
+    CHECK_HR(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx));
+    CHECK(dev && dev != d1);
+    if (fails) return;
+    IDXGISwapChain1 *n = swapchain(100, 100, DXGI_ALPHA_MODE_IGNORE);
+    CHECK_HR(item->SetContent(n)); CHECK_HR(dc->Commit());
+    pump(600);   /* (a swapchain that failed is tried again after half a second) */
+    /* (composing leaves the program's state on its context alone: with the first device's objects it saved that one's) */
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    D3D11_VIEWPORT vp = { 1, 2, 33, 44, 0, 1 }, got = {}; UINT nvp = 1; D3D11_PRIMITIVE_TOPOLOGY topo;
+    ctx->RSSetViewports(1, &vp);
+    present(n, 3, 0xFF00FF00u, 0, true);
+    CHECK(hook(9) == 1);
+    ctx->IAGetPrimitiveTopology(&topo); ctx->RSGetViewports(&nvp, &got);
+    if (topo != D3D11_PRIMITIVE_TOPOLOGY_LINELIST || nvp != 1 || memcmp(&vp, &got, sizeof vp))
+        printf("FAIL: the program's state changed: topology %d, viewport %g %g %g %g\n", topo, got.TopLeftX, got.TopLeftY, got.Width, got.Height), fails++;
+    long long in = hook(0x40000000 | 60 << 14 | 60), out = hook(0x40000000 | 20 << 14 | 20);
+    if (in != 0xFF00FF00ll || out != 0) printf("FAIL: pixels %llx %llx, want ff00ff00 0\n", in, out), fails++;
+    hook(4);
+    dev = d1; ctx = c1;
 }
 static bool wait_go(const char *dir)
 {
@@ -359,7 +435,11 @@ int main(int argc, char **argv)
         wait_go(argv[2]);
     } else if (argc > 2 && !strcmp(mode, "popup")) {
         if (!open_devices()) return fails ? 1 : 0;
-        HWND p = parent_window(false); RECT r; GetWindowRect(p, &r);
+        HWND p = parent_window(false); RECT r;
+        ShowWindow(p, SW_MAXIMIZE); pump(300);
+        GetWindowRect(p, &r);
+        CHECK(IsZoomed(p) && r.right - r.left > PW && r.bottom - r.top > PH);
+        InvalidateRect(p, NULL, TRUE); UpdateWindow(p); pump(100);
         Kid k = {};
         k.w = CreateWindowExW(EX_NOREDIR | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"dcompalpha", L"", WS_POPUP, r.left + 100, r.top + 100, W, H, p, NULL, GetModuleHandleW(NULL), NULL);
         CHECK_HR(dc->CreateTargetForHwnd(k.w, TRUE, &k.t)); CHECK_HR(dc->CreateVisual(&k.v));
@@ -409,11 +489,16 @@ int main(int argc, char **argv)
         if (p) end_second(p, stop);
         if (p && !fails) printf("DCOMP OPAQUE OK\n");
         return fails ? 1 : 0;
+    } else if (!strcmp(mode, "switch") || !strcmp(mode, "devices")) {
+        if (!open_devices()) return fails ? 1 : 0;
+        if (!strcmp(mode, "switch")) switches(); else devices();
+        if (!fails) printf(!strcmp(mode, "switch") ? "DCOMP SWITCH OK\n" : "DCOMP DEVICES OK\n");
+        return fails ? 1 : 0;
     } else if (argc > 2 && !strcmp(mode, "bench")) {
         if (argc > 3) { HANDLE stop = NULL, p = second(argv[2], top(L"host", 930, 200, NULL, 0), &stop); end_second(p, stop); }
         else if (open_devices()) { HWND h[3]; for (int i = 0; i < 3; i++) { WCHAR n[8] = L"bench0"; n[5] = (WCHAR)(L'0' + i); h[i] = top(n, 300, 200, NULL, 0); } pump(100); bench(h[0], h[1], h[2], atoi(argv[2])); }
         return fails ? 1 : 0;
-    } else { printf("usage: own|layered|remote|nested|popup|d3d12|gl DIR, opaque, opaque-remote, bench N [remote]\n"); return 2; }
+    } else { printf("usage: own|layered|remote|nested|popup|d3d12|gl DIR, opaque, opaque-remote, switch, devices, bench N [remote]\n"); return 2; }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("DCOMP ALPHA OK\n");
     return 0;
