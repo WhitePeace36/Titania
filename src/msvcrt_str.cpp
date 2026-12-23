@@ -56,8 +56,8 @@ static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
 static CDECL int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l(a, b, NULL); }
 static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l(a, b, n, NULL); }
 /* long blocks go to glibc through functions of their own: only those save xmm6-15 */
-static CDECL __attribute__((noinline)) void crt_memmove_large_ms(void *d, const void *s, size_t n) { memmove(d, s, n); }
-static CDECL __attribute__((noinline)) void crt_memset_large_ms(void *d, int c, size_t n) { memset(d, c, n); }
+TT_BLOCK_LONG void crt_memmove_large_ms(void *d, const void *s, size_t n) { memmove(d, s, n); }
+TT_BLOCK_LONG void crt_memset_large_ms(void *d, int c, size_t n) { memset(d, c, n); }
 TT_BLOCK_INLINE void crt_move(void *d, const void *s, size_t n) { if (__builtin_expect(n > TT_BLOCK_MAX, 0)) crt_memmove_large_ms(d, s, n); else tt_block_move(d, s, n); }
 TT_BLOCK_INLINE void crt_zero(void *d, size_t n) { if (__builtin_expect(n > TT_BLOCK_MAX, 0)) crt_memset_large_ms(d, 0, n); else tt_block_fill(d, 0, n); }
 
@@ -931,7 +931,7 @@ static CDECL TT_SCAN_FN WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n)
     if (!n0) return (WCHAR *)s;
     for (;; s++) {
         /* i386: to start a scan costs as much as a dozen characters, too much where n0 is frequent */
-        if (sizeof(void *) == 4) for (int i = 0; i < 16 && rd16(s) && rd16(s) != n0; i++) s++;
+        if (sizeof(void *) == 4) for (int i = 0; i < 16 && rd16(s) != n0; i++) if (!rd16(s++)) return NULL;
         if (rd16(s) != n0 && !(s = scan_chr(s, n0))) return NULL;
         size_t i = 1;
         while (rd16(n + i) && rd16(s + i) == rd16(n + i)) i++;   /* stops at the end of s: n[i] != 0 there */

@@ -811,8 +811,8 @@ extern int tt_stack_guard_reset(void);
 static CDECL int tt__resetstkoflw(void) { return tt_stack_guard_reset(); }
 
 /* short blocks without a call, long ones through an ms_abi function of its own: only that one saves xmm6-15 for glibc */
-static CDECL __attribute__((noinline)) void *crt_memmove_large(void *d, const void *s, size_t n) { return memmove(d, s, n); }
-static CDECL __attribute__((noinline)) void *crt_memset_large(void *d, int c, size_t n) { return memset(d, c, n); }
+TT_BLOCK_LONG void *crt_memmove_large(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+TT_BLOCK_LONG void *crt_memset_large(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL __attribute__((noinline)) int crt_memcmp_large(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL __attribute__((noinline)) void *crt_memchr_large(const void *s, int c, size_t n) { return (void *)memchr(s, c, n); }
 

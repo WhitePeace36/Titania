@@ -9,6 +9,12 @@
 #include <string.h>
 
 #define TT_BLOCK_INLINE static inline __attribute__((always_inline))
+/* a function that calls glibc for a longer block: apart on x64, where it saves xmm6-15; on i386 it would only be a second frame */
+#ifdef __x86_64__
+#define TT_BLOCK_LONG static CDECL __attribute__((noinline))
+#else
+#define TT_BLOCK_LONG TT_BLOCK_INLINE
+#endif
 enum : size_t { TT_BLOCK_MAX = 256 };   /* from about 350 bytes on glibc's wider registers win, call included (Ryzen 7 5800X) */
 
 TT_BLOCK_INLINE __m128i tt_block_get(const uint8_t *p) { return _mm_loadu_si128((const __m128i *)p); }
