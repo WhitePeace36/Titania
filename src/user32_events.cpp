@@ -488,7 +488,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case 0x000B: {   /* WM_SETREDRAW: FALSE clears WS_VISIBLE without hiding (nothing paints), TRUE sets it again */
         tt_window *w = tt_window_get(h);
         if (!w) return 0;
-        bool was_vis = w->visible;
+        bool was_vis = w->visible, was_off = w->no_redraw;
         w->no_redraw = !wp;
         if (wp) {
             w->visible = true;
@@ -503,6 +503,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
             }
             pthread_mutex_lock(&upd_lock);
             upd_changed(w);
+            if (was_off) wake_painters(w, nullptr);   /* invalidated meanwhile: their threads may have looked already and found nothing to paint */
             pthread_mutex_unlock(&upd_lock);
         } else {
             w->style &= ~WS_VISIBLE;

@@ -643,6 +643,7 @@ void upd_changed(tt_window *w);
 extern pthread_mutex_t upd_lock;
 bool value_char_msg(UINT m);
 std::vector<tt_window *> visible_children(tt_window *w);
+void wake_painters(tt_window *w, const tt_thread *painted, int depth = 0);   /* under upd_lock */
 int w2a_cut(const WCHAR *s, int n, char *out, int cap);
 int wcscmp_ci(const WCHAR *a, const WCHAR *b);
 void wehooks_thread_exit(tt_thread *t);

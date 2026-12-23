@@ -996,7 +996,7 @@ bool tt_user32::ancestor_needs_paint(const tt_window *w)
     return false;
 }
 /* w has painted: windows of other threads below it, whose WM_PAINT waited for that (peek), may go on */
-static __attribute__((noinline, cold)) void wake_painters(tt_window *w, const tt_thread *painted, int depth = 0)
+__attribute__((noinline, cold)) void tt_user32::wake_painters(tt_window *w, const tt_thread *painted, int depth)
 {
     if (depth > 64) return;
     for (tt_window *c : visible_children(w)) {
