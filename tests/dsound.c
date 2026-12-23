@@ -2728,9 +2728,102 @@ static void test_buffer_config(void)
 
 /* ------------------------------------------------------------------ main */
 
-int main(void)
+static IDirectSoundBuffer *busy_make(IDirectSound8 *ds, DWORD flags, DWORD bytes)
+{
+    WAVEFORMATEX w;
+    IDirectSoundBuffer *b = NULL;
+    make_wfx(&w, WAVE_FORMAT_PCM, 48000, 16, 2);
+    CHECK_HR(create_buf(ds, flags | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS | DSBCAPS_GETCURRENTPOSITION2, &w, bytes, &b), DS_OK);
+    return b;
+}
+
+/* An application's effect (tests/wave_833.c has the full check of its interface) whose Process waits for the test: SetFX of
+ * another buffer waits meanwhile, and a thread that is ended or suspended in that wait leaves nothing behind for the next. */
+DEFINE_GUID(CLSID_WaitFx, 0xd500001, 0x1234, 0x5678, 1, 2, 3, 4, 5, 6, 7, 8);
+static HANDLE wfx_in, wfx_go;
+static HRESULT WINAPI wfx_ok(void) { return S_OK; }
+static ULONG WINAPI wfx_ref(void *p) { (void)p; return 2; }
+static HRESULT WINAPI wfx_process(void *p, ULONG n, BYTE *d, LONGLONG t, DWORD f)
+{
+    (void)p; (void)n; (void)d; (void)t; (void)f;
+    SetEvent(wfx_in);
+    WaitForSingleObject(wfx_go, 5000);
+    return S_FALSE;
+}
+static HRESULT WINAPI wfx_qi(void *p, REFIID iid, void **out);
+static HRESULT WINAPI wfx_create(void *p, IUnknown *o, REFIID iid, void **out) { (void)o; return wfx_qi(p, iid, out); }
+/* IMediaObject (the types: any), IMediaObjectInPlace, IClassFactory: one object, never freed */
+static void *const wfx_mo[24] = { [0] = (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, [8] = (void *)wfx_ok, (void *)wfx_ok, [17] = (void *)wfx_ok };
+static void *const wfx_ip[6] = { (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, (void *)wfx_process };
+static void *const wfx_cf[5] = { (void *)wfx_qi, (void *)wfx_ref, (void *)wfx_ref, (void *)wfx_create, (void *)wfx_ok };
+static struct { void *const *mo, *const *ip, *const *cf; } wfx = { wfx_mo, wfx_ip, wfx_cf };
+static HRESULT WINAPI wfx_qi(void *p, REFIID iid, void **out)
+{
+    (void)p;
+    *out = IsEqualGUID(iid, &IID_IMediaObjectInPlace) ? (void *)&wfx.ip : IsEqualGUID(iid, &IID_IClassFactory) ? (void *)&wfx.cf : (void *)&wfx.mo;
+    return S_OK;
+}
+static volatile LONG setfx_done;
+static DWORD WINAPI setfx_thread(void *b8)
+{
+    HRESULT hr = IDirectSoundBuffer8_SetFX((IDirectSoundBuffer8 *)b8, 0, NULL, NULL);
+    InterlockedIncrement(&setfx_done);
+    return hr;
+}
+static void test_setfx_wait(IDirectSound8 *ds)
+{
+    DSEFFECTDESC e = { sizeof e, 0, CLSID_WaitFx, 0, 0 };
+    IDirectSoundBuffer *b[2];
+    IDirectSoundBuffer8 *b8[2] = { NULL, NULL };
+    HANDLE t[3];
+    DWORD cookie, id, r = 0, code;
+    wfx_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    wfx_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK_HR(CoRegisterClassObject(&CLSID_WaitFx, (IUnknown *)&wfx.cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
+    for (int i = 0; i < 2; i++) {
+        if (!(b[i] = busy_make(ds, DSBCAPS_CTRLFX, 48000 * 4))) return;
+        IDirectSoundBuffer_QueryInterface(b[i], &IID_IDirectSoundBuffer8, (void **)&b8[i]);
+    }
+    CHECK_HR(IDirectSoundBuffer8_SetFX(b8[0], 1, &e, &r), DS_OK);
+    CHECK_HR(IDirectSoundBuffer_Play(b[0], 0, 0, DSBPLAY_LOOPING), DS_OK);
+    CHECK(WaitForSingleObject(wfx_in, 2000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, setfx_thread, b8[1], 0, &id);
+    Sleep(50);
+    CHECK(setfx_done == 0);                       /* all three wait for the effect */
+    CHECK(TerminateThread(t[0], 77) && WaitForSingleObject(t[0], 2000) == WAIT_OBJECT_0);
+    CHECK(SuspendThread(t[1]) == 0);
+    SetEvent(wfx_go);
+    CHECK(WaitForSingleObject(t[2], 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t[2], &code) && code == DS_OK);
+    CHECK(setfx_done == 1);
+    for (int i = 0; i < 10; i++) CHECK(WaitForSingleObject(wfx_in, 2000) == WAIT_OBJECT_0);   /* ten passes later the suspended one goes on */
+    CHECK(ResumeThread(t[1]) == 1);
+    CHECK_HR(IDirectSoundBuffer_Stop(b[0]), DS_OK);
+    CHECK(WaitForSingleObject(t[1], 2000) == WAIT_OBJECT_0 && GetExitCodeThread(t[1], &code) && code == DS_OK);
+    for (int i = 0; i < 3; i++) CloseHandle(t[i]);
+    for (int i = 0; i < 2; i++) { IDirectSoundBuffer8_Release(b8[i]); CHECK(IDirectSoundBuffer_Release(b[i]) == 0); }
+    CHECK_HR(CoRevokeClassObject(cookie), S_OK);
+    CloseHandle(wfx_in);
+    CloseHandle(wfx_go);
+}
+
+static int test_busy(void)   /* dsound.exe busy */
+{
+    IDirectSound8 *ds = NULL;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK_HR(DirectSoundCreate8(NULL, &ds, NULL), DS_OK);
+    if (!ds) return 1;
+    CHECK_HR(IDirectSound8_SetCooperativeLevel(ds, GetDesktopWindow(), DSSCL_PRIORITY), DS_OK);
+    test_setfx_wait(ds);
+    CHECK(IDirectSound8_Release(ds) == 0);
+    CoUninitialize();
+    if (!fails) printf("DSOUND BUSY OK\n");
+    return fails;
+}
+
+int main(int argc, char **argv)
 {
     char envbuf[8];
+    if (argc > 1 && !strcmp(argv[1], "busy")) return test_busy();
     devices_mode = GetEnvironmentVariableA("TITANIA_TEST_DEVICES", envbuf, sizeof envbuf) > 0;
     test_implicit_mta();   /* before this thread joins the MTA */
     CoInitializeEx(NULL, COINIT_MULTITHREADED);

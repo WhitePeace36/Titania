@@ -436,8 +436,7 @@ struct Device {
     unsigned npend = 0;
     UINT64 mixed = 0;                /* device frames mixed */
     std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
-    uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs and their buffers' fx/fxdata unlocked */
-    uint32_t fx_waiters = 0;         /* Dekker SEQ_CST waiter count gating fx_inflight futex wake */
+    uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs and their buffers' fx/fxdata unlocked; 2: and SetFX waits for it */
 
     Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }

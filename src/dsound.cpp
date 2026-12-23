@@ -656,8 +656,7 @@ void Device::drop_fx_jobs()
     if (fx_jobs.empty()) return;
     for (FxJob &j : fx_jobs) j.b->iface_down();
     fx_jobs.clear();
-    __atomic_store_n(&fx_inflight, 0u, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&fx_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+    if (__builtin_expect(__atomic_exchange_n(&fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u, 0))
         tt_futex_wake(&fx_inflight, INT32_MAX);
 }
 
@@ -1167,10 +1166,9 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             slots.clear();
             return DSERR_INVALIDCALL;
         }
-        __atomic_add_fetch(&dev->fx_waiters, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&dev->fx_inflight, __ATOMIC_SEQ_CST))
-            tt_futex_wait(&dev->fx_inflight, 1u, NULL);
-        __atomic_sub_fetch(&dev->fx_waiters, 1, __ATOMIC_RELAXED);
+        uint32_t v = 1;   /* (a thread that is ended or stopped in this wait leaves only the mark, which the next wake takes away) */
+        if (__atomic_compare_exchange_n(&dev->fx_inflight, &v, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || v == 2u)
+            tt_futex_wait(&dev->fx_inflight, 2u, NULL);
     }
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         pthread_mutex_unlock(&dev->lock);
