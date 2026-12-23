@@ -72,6 +72,16 @@ static void test_ldr(void)
     CHECK(e && *(int *)(e + L_WHY) == 4, "unload_dll: LoadReason %d want 4", e ? *(int *)(e + L_WHY) : -9);
     CHECK(f && *(int *)(f + L_WHY) == 0, "unload_dep: LoadReason %d want 0", f ? *(int *)(f + L_WHY) : -9);
     if (d) FreeLibrary(d);
+    /* released by its last user and loaded again, a system DLL has the reason of the new load: msi_ca imports both */
+    const char *ca = sizeof(void *) == 8 ? "msi_ca64.dll" : "msi_ca32.dll";
+    static const char *const both[] = { "ole32.dll", "msi.dll" };
+    for (int k = 0; k < 2; k++) for (int i = !k; i < !k + 3; i++) {   /* ole32: LoadLibrary, import, LoadLibrary; msi: the reverse */
+        CHECK(!GetModuleHandleA(both[k]), "%s is still loaded, load %d", both[k], i);
+        HMODULE by = LoadLibraryA(i & 1 ? both[k] : ca);
+        CHECK(by != NULL, "%s, load %d: %lu", both[k], i, GetLastError());
+        ldr_row(both[k], 6, i & 1 ? 4 : 0);
+        CHECK(FreeLibrary(by), "%s, load %d: FreeLibrary", both[k], i);
+    }
 }
 
 /* ---- views ---- */

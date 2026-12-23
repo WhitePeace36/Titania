@@ -6257,10 +6257,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
     bool builtin_only_dll = is_builtin_only(lname);
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
-    auto take = [&](tt_module *m) {
+    auto add_ref = [&](tt_module *m) {
         int prev = m->refcount++;
         ldr_sync_refs(m);
-        if (m->builtin && prev == 0) { builtin_listed(m, true); notify_dll(m, 1); }
+        if (!m->builtin || prev != 0) return;
+        /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
+        if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
+        builtin_listed(m, true);
+        notify_dll(m, 1);
+    };
+    auto take = [&](tt_module *m) {
+        add_ref(m);
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
@@ -6584,7 +6591,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, 
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
-        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; ldr_sync_refs(m); if (prev == 0) { builtin_listed(m, true); notify_dll(m, 1); } }   /* by path: loaded already */
+        if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
