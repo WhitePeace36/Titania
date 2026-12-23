@@ -9001,3 +9001,7 @@ src/shell_fileop.cpp           ^test_small_batch1_1440\b
 tests/test_small_batch1_1440.c ^test_small_batch1_1440\b
 tests/addr_first_change.sh     ^test_small_batch1_1440\b
 tests/title_wire.py            ^test_small_batch1_1440\b
+# test_registry_save_1440 (tests/registry_save.sh): changes that cannot be saved, writers that die, hives shared by processes
+src/registry.cpp               ^test_registry_save_1440\b
+tests/registry_save.sh         ^test_registry_save_1440\b
+tests/test_registry_save_1440.c ^test_registry_save_1440\b

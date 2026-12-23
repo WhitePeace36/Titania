@@ -36,6 +36,7 @@
 #include "nls.h"
 #include "timezones.h"
 #include <algorithm>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -180,14 +181,33 @@ struct TrackedMap {
     }
     void gone() { if (m.empty()) hw_name = hw_more = 0; }
 
-    void set(const u16 &k, T v)
+    std::optional<T> set(const u16 &k, T v)   /* what it replaced (put_back) */
     {
         auto [it, made] = m.try_emplace(k);
+        std::optional<T> old;
         if constexpr (std::is_same_v<T, Value>) {   /* a value keeps its place and the name it was made with */
             v.seq = made ? ++seq : it->second.seq;
             if (!made) { v.name = it->second.name; keep(it->second); }
         }
+        if (!made) old = std::move(it->second);
         it->second = std::move(v); gen++;
+        return old;
+    }
+    std::optional<T> take(const u16 &k)
+    {
+        auto it = m.find(k);
+        if (it == m.end()) return {};
+        gen++; keep(it->second);
+        std::optional<T> old = std::move(it->second);
+        m.erase(it); gone();
+        return old;
+    }
+    /* a change that could not be saved, undone: the entry is what set() or take() returned (none: there was none) */
+    void put_back(const u16 &k, std::optional<T> old)
+    {
+        if (old) m[k] = std::move(*old);
+        else m.erase(k);
+        gen++; gone();
     }
     size_t erase(const u16 &k)
     {
@@ -351,6 +371,19 @@ struct RegRwLock {
     }
 };
 
+const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
+/* which file a path named when it was last read or written (every save makes a new one) */
+struct FileId {
+    dev_t dev = 0; ino_t ino = 0; off_t size = 0; int64_t mtime = 0;
+    bool operator==(const FileId &) const = default;
+};
+FileId file_id(const std::string &path)
+{
+    struct stat st;
+    if (stat(path.c_str(), &st)) return {};
+    return { st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec * INT64_C(1000000000) + st.st_mtim.tv_nsec };
+}
+
 struct Registry {
     RegRwLock lock;
     Key machine, users;
@@ -369,7 +402,8 @@ struct Registry {
     bool loading = false;                /* building a tree from files, applying other processes' changes, seeding volatile keys: nothing logged */
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
      * every write bumps (checking for other processes' changes costs no system call), and at [2]
-     * a futex word bumped with them (RegNotifyChangeKeyValue across processes) */
+     * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
+     * hive's files (settle) */
     uint64_t *gen = nullptr;
     struct Hive {
         uint64_t seen_gen = 0;           /* gen[] when this process last caught up */
@@ -378,6 +412,9 @@ struct Registry {
         dev_t log_dev = 0; ino_t log_ino = 0;
         off_t log_off = 0;               /* how much of it is in the live tree */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
+        FileId snap;                     /* the snapshot the live tree was built from (settle) */
+        int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them */
+        off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
         bool wrote = false;              /* this process appended to the log since the last compaction */
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
@@ -452,7 +489,6 @@ enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_S
 const char op_letters[] = "CSVDXRAKL";   /* a record's first character; a version that does not know one skips the record */
 /* OP_RENAME: val.name is the new name; OP_CLASS: the class; OP_LINK: Key::link is set; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
 struct Op { OpKind kind; bool vol = false; bool mounted = false; u16 path; Value val; uint64_t time = 0; };
-const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
 
 bool is_builtin_user_hive(const Key *k)
 {
@@ -477,11 +513,12 @@ bool key_path(Key *k, int *hive, u16 *path)
 }
 std::string op_text(const Op &op);
 void append_now(int hive, const std::string &rec);
-struct Mount { Key *root; std::string file; bool dirty; bool app = false; };
+struct Mount { Key *root; std::string file; bool dirty = false; bool app = false; FileId id = {}; };
 std::vector<Mount> mounts;
 Mount *mount_of(Key *k);
 void mark_dirty(Key *k);
-void save_mounts(bool wait_inflight = false);
+int save_mounts(bool *saved);
+void refresh_app_hives();
 void record(OpKind kind, Key *k, const Value *v = nullptr)
 {
     mark_dirty(k);   /* a loaded hive's file is written back */
@@ -683,7 +720,7 @@ std::string escape(const u16 &s)
 
 /* parse an escaped string starting after the opening quote (or up to NUL when delim == 0);
  * advances *p past the closing delimiter when present */
-u16 unescape(const char **p, char delim = '"')
+u16 unescape(const char **p, char delim = '"', bool *closed = nullptr)
 {
     std::string out;
     const char *s = *p;
@@ -697,6 +734,7 @@ u16 unescape(const char **p, char delim = '"')
             s++;
         } else out += *s++;
     }
+    if (closed) *closed = delim && *s == delim;
     if (delim && *s == delim) s++;
     *p = s;
     return utf16(out);
@@ -882,11 +920,15 @@ bool parse_op(const char *p, Op &op)
     p = e;
     if (strncmp(p, " \"", 2)) return false;
     p += 2;
-    op.path = unescape(&p);
+    /* a record cut short (a full disk, a killed writer) names another key or value: D "Software for D "Software\\Game" */
+    bool closed;
+    op.path = unescape(&p, '"', &closed);
+    if (!closed) return false;
     if (op.kind == OP_SET || op.kind == OP_DELVAL || op.kind == OP_RENAME || op.kind == OP_CLASS) {
         if (strncmp(p, " \"", 2)) return false;
         p += 2;
-        op.val.name = unescape(&p);
+        op.val.name = unescape(&p, '"', &closed);
+        if (!closed) return false;
     }
     if (op.kind == OP_SET) return *p == '=' && parse_value(p + 1, op.val);
     if (op.kind == OP_SD) { bool dyn; if (*p != ' ' || !parse_sd(p + 1, op.val.data, &dyn)) return false; op.val.type = dyn; }
@@ -899,9 +941,6 @@ void apply(Key *root, const Op &op, bool live)
 {
     Key *k = walk(root, path_of(op.path).c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live, op.mounted);
     if (!k) return;
-    /* another process's write under a hive this one loaded (RegLoadKey): its file gets it too (bug: only this
-     * process's own writes reached the file; one exiting without RegUnLoadKey lost the others') */
-    if (live) mark_dirty(k);
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
@@ -962,11 +1001,12 @@ void apply(Key *root, const Op &op, bool live)
 std::string hive_path(int hive) { return std::string(tt_prefix) + (hive == 0 ? "/system.reg" : "/user.reg"); }
 std::string log_path(int hive) { return hive_path(hive) + ".log"; }
 
-/* read a hive file into root (offline when live == false: touches no globals or watches); its epoch */
-uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr)
+/* read a hive file into root (offline when live == false: touches no globals or watches); its epoch. *err: the errno of a
+ * file that is there but could not be read to its end */
+uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr, int *err = nullptr)
 {
     FILE *f = fopen(path, "re");
-    if (!f) return 0;
+    if (!f) { if (err && errno != ENOENT) *err = errno; return 0; }
     uint64_t epoch = 0;
     Key *cur = nullptr;
     char *buf = nullptr; size_t cap = 0; ssize_t n;
@@ -1028,11 +1068,11 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
         } else if (!strncmp(line, "WINE REGISTRY", 13)) wine = true;
         else if (wine && !strncmp(line, "#time=", 6) && cur) cur->write_time = strtoull(line + 6, nullptr, 16);
     }
+    if (err && !feof(f)) *err = errno ? errno : EIO;
     free(buf);
     fclose(f);
     return epoch;
 }
-uint64_t load_file(Key *root, int hive) { return load_text(root, hive_path(hive).c_str(), false); }
 /* the snapshot's epoch: its header, or (a file Lutris rewrote without it) the meta line under its first key */
 uint64_t file_epoch(int hive)
 {
@@ -1076,12 +1116,13 @@ size_t apply_records(Key *root, const char *buf, size_t len, bool live)
     }
     return done;
 }
-std::string read_from(int fd, off_t off)
+std::string read_from(int fd, off_t off, int *err = nullptr)
 {
     std::string s;
     std::vector<char> b(65536);
     ssize_t n;
     while ((n = pread(fd, b.data(), b.size(), off)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) { s.append(b.data(), (size_t)n); off += n; }
+    if (n < 0 && err) *err = errno;
     return s;
 }
 /* delete the volatile keys of a tree built from a log of an earlier boot */
@@ -1094,24 +1135,29 @@ void prune_volatile(Key *k)
 }
 
 /* a hive as the files describe it: the snapshot, then the log's records if the log belongs to it.
- * Sets fd/dev/ino/off to the log (fd -1: none). Shared or exclusive hive lock held. */
-void load_hive(Key *root, int hive, int *fd, dev_t *dev, ino_t *ino, off_t *off)
+ * Sets fd/dev/ino/off to the log (fd -1: none). Shared or exclusive hive lock held. Returns 0, or the errno of a file that
+ * could not be read: root is not the hive then (bug: no free descriptor was taken for an empty hive, and saved as one). */
+int load_hive(Key *root, int hive, int *fd, dev_t *dev, ino_t *ino, off_t *off)
 {
-    uint64_t epoch = load_file(root, hive);
+    int err = 0;
+    uint64_t epoch = load_text(root, hive_path(hive).c_str(), false, nullptr, nullptr, &err);
     /* titania --check-prefix: read only (a read-only or another user's prefix still has its log applied) */
     *fd = open(log_path(hive).c_str(), (reg.no_seed ? O_RDONLY : O_RDWR | O_APPEND) | O_CLOEXEC);
+    if (*fd < 0 && (errno == EACCES || errno == EROFS)) *fd = open(log_path(hive).c_str(), O_RDONLY | O_CLOEXEC);
     *dev = 0; *ino = 0; *off = 0;
-    if (*fd < 0) return;
+    if (*fd < 0) return err ? err : errno == ENOENT ? 0 : errno;
     struct stat st;
     if (!fstat(*fd, &st)) { *dev = st.st_dev; *ino = st.st_ino; }
-    std::string s = read_from(*fd, 0);
+    std::string s = read_from(*fd, 0, &err);
+    if (err) return err;
     const char *nl = (const char *)memchr(s.data(), '\n', s.size());
     uint64_t le = 0; bool boot = false;
-    if (!nl || !parse_log_header(s.c_str(), &le, &boot)) { *off = (off_t)s.size(); return; }
+    if (!nl || !parse_log_header(s.c_str(), &le, &boot)) { *off = (off_t)s.size(); return 0; }
     size_t head = (size_t)(nl - s.data()) + 1;
-    if (le != epoch) { *off = (off_t)s.size(); return; }   /* left behind by a compaction that crashed: in the snapshot already */
+    if (le != epoch) { *off = (off_t)s.size(); return 0; }   /* left behind by a compaction that crashed: in the snapshot already */
     *off = (off_t)(head + apply_records(root, s.data() + head, s.size() - head, false));
     if (!boot) prune_volatile(root);
+    return 0;
 }
 
 int lock_fd(int hive)
@@ -1253,24 +1299,23 @@ bool same_values(const Key *a, const Key *b)
         if (oa[i]->name != ob[i]->name || oa[i]->type != ob[i]->type || oa[i]->data != ob[i]->data) return false;
     return true;
 }
-void sync(Key *live, Key *fresh)
+void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's volatile keys, which fresh cannot know, stay */
 {
-    bool changed = false;
-    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); changed = true; }
+    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
     live->mounted = fresh->mounted;
-    if (live->cls != fresh->cls) { live->cls = fresh->cls; changed = true; }
-    if (live->link != fresh->link) { live->link = fresh->link; changed = true; }
+    live->cls = fresh->cls;
+    live->link = fresh->link;
     if (live->link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
-    if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); changed = true; }
+    if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
     if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     std::vector<u16> gone;
-    for (auto &c : live->children) if (!fresh->children.count(c.first)) gone.push_back(c.first);
+    for (auto &c : live->children) if (!fresh->children.count(c.first) && !(keep_vol && c.second->vol)) gone.push_back(c.first);
     for (auto &g : gone) {
         auto it = live->children.find(g);
         if (it == live->children.end()) continue;
-        Key *c = it->second; live->children.erase(it); free_tree(c); notify(live, NOTIFY_NAME); changed = true;
+        Key *c = it->second; live->children.erase(it); free_tree(c); notify(live, NOTIFY_NAME);
     }
     for (auto &c : fresh->children) {
         auto it = live->children.find(c.first);
@@ -1279,12 +1324,10 @@ void sync(Key *live, Key *fresh)
             l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive; l->depth = live->depth + 1;
             live->children.set(c.first, l);
             notify(live, NOTIFY_NAME);
-            changed = true;
         } else l = it->second;
-        if (l->name != c.second->name) { l->name = c.second->name; changed = true; }
-        sync(l, c.second);
+        l->name = c.second->name;
+        sync(l, c.second, keep_vol);
     }
-    if (changed) mark_dirty(live);
 }
 Key *hive_root(int hive) { return hive == 0 ? &reg.machine : reg.current_user; }
 void seed_volatile(Key *m);
@@ -1295,10 +1338,19 @@ void reload(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     Key fresh; fresh.name = hive_root(hive)->name; fresh.hive = hive;
+    if (h.log_fd >= 0) close(h.log_fd);
+    h.snap = file_id(hive_path(hive));
+    h.checked_ino = 0;
+    h.load_err = load_hive(&fresh, hive, &h.log_fd, &h.log_dev, &h.log_ino, &h.log_off);
+    if (h.load_err) {   /* the live tree stays as it is; the next write tries again */
+        tt_log("registry: cannot read %s: %s\n", hive_path(hive).c_str(), strerror(h.load_err));
+        if (h.log_fd >= 0) close(h.log_fd);
+        h.log_fd = -1;
+        destroy_children(&fresh);
+        return;
+    }
     bool was = reg.loading;
     reg.loading = true;
-    if (h.log_fd >= 0) close(h.log_fd);
-    load_hive(&fresh, hive, &h.log_fd, &h.log_dev, &h.log_ino, &h.log_off);
     if (hive == 0) seed_volatile(&fresh);
     else seed_volatile_user(&fresh);
     sync(hive_root(hive), &fresh);
@@ -1312,7 +1364,7 @@ void catch_up(int hive, bool force = false)
     /* nobody logged anything since we last caught up (every append and compaction bumps the counter) */
     if (!force && reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
     struct stat st;
-    if (stat(log_path(hive).c_str(), &st)) { if (h.log_fd >= 0) reload(hive); return; }
+    if (stat(log_path(hive).c_str(), &st)) { if (h.log_fd >= 0 || h.load_err) reload(hive); return; }
     if (h.log_fd < 0 || st.st_ino != h.log_ino || st.st_dev != h.log_dev || st.st_size < h.log_off) { reload(hive); return; }
     if (st.st_size == h.log_off) return;
     std::string s = read_from(h.log_fd, h.log_off);
@@ -1330,45 +1382,61 @@ void refresh(int hive)
     hive_lock(hive, false);
     uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
     catch_up(hive);
+    if (!hive) refresh_app_hives();
     if (reg.gen && g > h.seen_gen) h.seen_gen = g;
     hive_unlock(hive, false);
 }
 void refresh_all();
+int ensure_log(int hive);
 
-/* the log file for writing (exclusive lock held): a new one when there is none or the one there
- * belongs to an older snapshot; one of an earlier boot is compacted first (its volatile keys go) */
-void compact(int hive);
-bool ensure_log(int hive)
+/* the start of a write (exclusive lock held): the live tree becomes what the files hold, also when a process was killed before
+ * it could tell the others (bump): between appending its records and the counter, in the middle of a record, or in a compaction
+ * between the new snapshot and its log (bug: the others went on appending to the old log, which no new process reads) */
+void settle(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
+    if (h.log_fd >= 0) h.load_err = 0;
     catch_up(hive);
+    /* (the mark spares every write a stat of the snapshot; it goes when the log is one that new processes read) */
+    if ((!reg.gen || __atomic_load_n(&reg.gen[3 + hive], __ATOMIC_ACQUIRE)) && !h.load_err && !reg.no_seed) {
+        if (!(file_id(hive_path(hive)) == h.snap)) reload(hive);
+        h.checked_ino = 0;
+        if (!h.load_err && !ensure_log(hive) && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
+    }
+    struct stat st;
+    if (h.log_fd < 0 || fstat(h.log_fd, &st) || (st.st_nlink && st.st_size == h.log_off)) return;
+    catch_up(hive, true);
+    /* a record cut short goes: ended by the next writer it would be one with a shorter name or value (bug) */
+    if (h.log_fd >= 0 && !fstat(h.log_fd, &st) && st.st_size > h.log_off && ftruncate(h.log_fd, h.log_off)) h.load_err = errno;
+}
+/* the log file for writing (exclusive lock held, settled): a new one when there is none or the one there
+ * belongs to an older snapshot; one of an earlier boot is compacted first (its volatile keys go). 0 or errno */
+bool compact(int hive);
+int ensure_log(int hive)
+{
+    Registry::Hive &h = reg.hv[hive];
     if (h.log_fd >= 0) {
         char head[96] = ""; uint64_t le = 0; bool boot = false;
         ssize_t n;
         do n = pread(h.log_fd, head, sizeof head - 1, 0); while (n < 0 && errno == EINTR);
         if (n > 0) head[n] = 0;
-        bool hdr_ok = n > 0 && parse_log_header(head, &le, &boot);
-        bool boot_ok = boot || !reg.boot_id[0];
-        if (h.log_ino == h.checked_ino && hdr_ok && boot_ok) return true;
-        if (hdr_ok && le == file_epoch(hive)) {
-            if (!boot_ok) compact(hive);
-            if (h.log_fd >= 0) h.checked_ino = h.log_ino;
-            return h.log_fd >= 0;
+        bool ok = n > 0 && parse_log_header(head, &le, &boot), boot_ok = boot || !reg.boot_id[0];
+        if (h.log_ino == h.checked_ino && ok && boot_ok) return 0;
+        if (ok && le == file_epoch(hive)) {
+            if (boot_ok || compact(hive)) h.checked_ino = h.log_ino;   /* not compacted: tried again */
+            return h.log_fd >= 0 ? 0 : EIO;
         }
     }
     std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(file_epoch(hive)) + " " + reg.boot_id + "\n#\n";
-    if (!tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) {
-        tt_log("registry: cannot write %s\n", log_path(hive).c_str());
-        return false;
-    }
+    if (!tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) return errno;
     if (h.log_fd >= 0) close(h.log_fd);
     h.log_fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
     struct stat st;
-    if (h.log_fd < 0) return false;
-    if (fstat(h.log_fd, &st)) { close(h.log_fd); h.log_fd = -1; return false; }
+    if (h.log_fd < 0) return errno;
+    if (fstat(h.log_fd, &st)) { int e = errno; close(h.log_fd); h.log_fd = -1; return e; }
     h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino;
     bump(hive);
-    return true;
+    return 0;
 }
 bool write_all(int fd, const std::string &s)
 {
@@ -1376,49 +1444,76 @@ bool write_all(int fd, const std::string &s)
     while (done < s.size()) {
         ssize_t n = write(fd, s.data() + done, s.size() - done);
         if (n < 0 && errno == EINTR) continue;
+        if (!n) errno = EIO;
         if (n <= 0) return false;
         done += (size_t)n;
     }
     return true;
 }
-void compact(int hive);
-/* write the records of a change to the log (exclusive lock held, caught up) */
-void flush_pending(int hive)
+/* what a registry call returns when its change could not be saved: 112 is recorded (Windows 11 26100, RegSetValueEx and
+ * RegSaveKeyEx on a full volume), the others are inferred */
+LONG save_error(int e)
+{
+    switch (e) {
+    case ENOSPC: case EDQUOT: case EFBIG: return 112 /* ERROR_DISK_FULL */;
+    case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
+    case EROFS: return 19 /* ERROR_WRITE_PROTECT */;
+    case EACCES: case EPERM: case EBADF /* a log this user may only read */: return ERROR_ACCESS_DENIED;
+    default: return 1016 /* ERROR_REGISTRY_IO_FAILED */;
+    }
+}
+/* write the records of a change to the log and the hives it changed to their files (exclusive lock held, settled): all of
+ * it or, with the error, nothing. The records of a failed change are dropped, never kept for a later try: by then they
+ * could undo what another process wrote. */
+LONG flush_pending(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (h.pending.empty()) return;
     std::string recs; recs.swap(h.pending);
-    if (!ensure_log(hive)) return;
-    struct stat st;
-    if (fstat(h.log_fd, &st)) return;
-    if (st.st_size != h.log_off) {
-        /* a writer died between appending and bumping the counter: take its records; one that died
-         * in the middle of a record left it unterminated, end it so ours start on a line of their own */
-        catch_up(hive, true);
-        if (h.log_fd < 0 || fstat(h.log_fd, &st)) return;
-        if (st.st_size != h.log_off) recs.insert(0, "\n");
+    off_t at = -1;
+    int err = 0;
+    if (!recs.empty()) {
+        err = h.load_err ? h.load_err : ensure_log(hive);
+        if (!err) { at = h.log_off; if (!write_all(h.log_fd, recs)) err = errno; }
     }
-    if (!write_all(h.log_fd, recs)) { tt_log("registry: cannot append to %s: %s\n", log_path(hive).c_str(), strerror(errno)); return; }
-    h.log_off = st.st_size + (off_t)recs.size();
+    bool saved = false;
+    if (!err) err = save_mounts(&saved);
+    if (err) {
+        /* no other process has seen the records: they wait for the lock */
+        if (at >= 0 && ftruncate(h.log_fd, at)) tt_log("registry: cannot cut %s: %s\n", log_path(hive).c_str(), strerror(errno));
+        for (auto &m : mounts) m.dirty = false;
+        tt_log("registry: a change was not saved (%s): %s\n", log_path(hive).c_str(), strerror(err));
+        return save_error(err);
+    }
+    if (at < 0) { if (saved) bump(hive); return ERROR_SUCCESS; }
+    h.log_off = at + (off_t)recs.size();
     h.wrote = true; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
-    if (h.log_off >= COMPACT_AT) compact(hive);
+    /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
+    if (h.log_off >= h.compact_at && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
+    return ERROR_SUCCESS;
 }
 
 /* a registry write: exclusive hive lock, other processes' changes applied first; the change's log
- * records are appended when it ends */
+ * records are appended by commit(). When that fails the program's call fails, and the caller takes the change back in
+ * memory; Titania's own writes (defaults) leave it to the destructor and stay in memory for this process. */
 struct Txn {
     int hive;
+    bool done = false;
     explicit Txn(int h) : hive(h)
     {
         hive_lock(h, true);
-        if (reg.hv[h].ex_depth == 1) catch_up(h);
+        if (reg.hv[h].ex_depth != 1) return;
+        settle(h);
+        if (!h) refresh_app_hives();
     }
+    LONG commit() { done = true; return reg.hv[hive].ex_depth == 1 ? flush_pending(hive) : ERROR_SUCCESS; }
     ~Txn()
     {
-        if (reg.hv[hive].ex_depth == 1) { flush_pending(hive); save_mounts(); }
+        if (!done) commit();
         hive_unlock(hive, true);
     }
+    Txn(const Txn &) = delete;
+    Txn &operator=(const Txn &) = delete;
 };
 void append_now(int hive, const std::string &rec) { Txn t(hive); reg.hv[hive].pending += rec; }
 
@@ -1438,8 +1533,14 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
         volatile_records(c.second, p, out);
     }
 }
-/* rewrite the snapshot with everything in it and start a new log (exclusive lock held) */
-void compact(int hive)
+/* test hook (TITANIA_TEST_HOOKS=1): tests/registry_save.sh kills a process between a compaction's two renames */
+bool test_kill()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *k = getenv("TITANIA_TEST_REG_KILL");
+    return h && h[0] == '1' && k && k[0] == '1';
+}
+/* rewrite the snapshot with everything in it and start a new log (exclusive lock held); false: the files are as before */
+bool compact(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     u16 root_name = hive_root(hive)->name;
@@ -1458,12 +1559,12 @@ void compact(int hive)
 
     Key fresh; fresh.name = root_name; fresh.hive = hive;
     int fd; dev_t dev; ino_t ino; off_t off;
-    load_hive(&fresh, hive, &fd, &dev, &ino, &off);
+    int err = load_hive(&fresh, hive, &fd, &dev, &ino, &off);
     if (fd >= 0) close(fd);
     uint64_t epoch = file_epoch(hive) + 1;
     char *sbuf = nullptr;
     size_t slen = 0;
-    FILE *f = open_memstream(&sbuf, &slen);
+    FILE *f = err ? nullptr : open_memstream(&sbuf, &slen);
     bool ok = f != nullptr;
     if (f) {
         /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
@@ -1481,11 +1582,15 @@ void compact(int hive)
         body += "#\n";   /* changes start after this line */
     }
     destroy_children(&fresh);
-    bool log_ok = false;
+    /* the new log is written before the snapshot is replaced, so that only renames are left then: they need no space */
+    std::string next = lpath + ".new";
     if (ok) {
-        ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
-        if (ok) log_ok = tt_write_file_atomic(lpath.c_str(), body.data(), body.size(), 0644, false);
+        if (reg.gen) __atomic_store_n(&reg.gen[3 + hive], 1, __ATOMIC_RELEASE);
+        ok = tt_write_file_atomic(next.c_str(), body.data(), body.size(), 0644, false) && tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
+        if (!ok) { err = errno; unlink(next.c_str()); }
     }
+    if (ok && test_kill()) raise(SIGKILL);
+    bool log_ok = ok && !rename(next.c_str(), lpath.c_str());
     free(sbuf);
 
     reg_wrlock();
@@ -1495,7 +1600,8 @@ void compact(int hive)
     pthread_mutex_unlock(&h.compact_mu);
     tt_nosuspend_leave();
 
-    if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); return; }
+    if (!ok) { tt_log("registry: cannot write %s: %s\n", path.c_str(), strerror(err)); return false; }
+    h.snap = file_id(path);
     if (log_ok) {
         if (h.log_fd >= 0) close(h.log_fd);
         h.log_fd = open(lpath.c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
@@ -1505,8 +1611,11 @@ void compact(int hive)
         if (h.log_fd >= 0) close(h.log_fd);
         h.log_fd = -1;
     }
+    h.compact_at = (off_t)body.size() + COMPACT_AT;   /* (a loaded hive's keys may fill more than COMPACT_AT) */
     h.wrote = false;
     bump(hive);
+    if (log_ok && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
+    return true;
 }
 
 /* ------------------------------------------------------------------ defaults */
@@ -3989,6 +4098,15 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
             record(OP_SD, k, &v);
             notify(k, NOTIFY_SECURITY);
         }
+        if (LONG e = t.commit()) {   /* not saved: the new keys go again */
+            Key *top = k;
+            while (top->parent != a) top = top->parent;
+            a->children.take(lower(top->name));
+            free_tree(top);
+            notify(a, NOTIFY_NAME);
+            *created = false;
+            return e;
+        }
     }
     *out = k;
     return ERROR_SUCCESS;
@@ -4505,9 +4623,11 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     if (k->deleted) return ERROR_KEY_DELETED;
     if (k->link && (type != REG_LINK || ln != LINK_VALUE)) return ERROR_ACCESS_DENIED;   /* a link holds where it leads, nothing else */
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
+    uint64_t was = k->write_time;
     record(OP_SET, k, &v);
-    k->values.set(ln, std::move(v));
+    std::optional<Value> old = k->values.set(ln, std::move(v));
     touch(k);
+    if (LONG e = t.commit()) { k->values.put_back(ln, std::move(old)); k->write_time = was; return e; }
     notify(k, NOTIFY_LAST_SET);
     return ERROR_SUCCESS;
 }
@@ -4865,7 +4985,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     return copy_out(d, v.type, type, data, dlen, ansi);
 }
 
-void clear_key(Key *k);
+LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill = nullptr);
 /* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide */
 LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
@@ -4886,11 +5006,14 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
     if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
-    if (tree && !(sub && *sub)) { clear_key(k); return ERROR_SUCCESS; }   /* RegDeleteTree(h, NULL): delete contents, keep key */
+    if (tree && !(sub && *sub)) return clear_key(k, *t);   /* RegDeleteTree(h, NULL): delete contents, keep key */
     if (!k->parent || is_builtin_user_hive(k)) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
+    uint64_t was = parent->write_time;
     record(OP_DELKEY, k);
-    parent->children.erase(lower(k->name));
+    u16 name = lower(k->name);
+    auto node = parent->children.take(name);
+    if (LONG e = t->commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
     free_tree(k);
     touch(parent);
     notify(parent, NOTIFY_NAME);
@@ -4952,22 +5075,46 @@ bool copy_into(Key *dst, const Key *src, bool vol, bool copy_sd = false)
     }
     return ok;
 }
-/* delete a key's values and subkeys (a write: Txn held); the HKLM root keeps its closed subkeys */
-void clear_key(Key *k)
+/* a tree change with many parts could not be saved: k's tree as the files have it (open handles keep their keys) */
+void undo_from_files(Key *k)
 {
-    if ((k == &reg.machine && !test_hooks()) || k == &reg.users) {
+    for (Key *a = k; a; a = a->parent)
+        for (auto &m : mounts) if (m.app && m.root == a) { m.id = {}; refresh_app_hives(); return; }
+    reload(k->hive);
+}
+/* delete a key's values and subkeys (a write: Txn held) and save that; the HKLM root keeps its closed subkeys. refill: fills
+ * the emptied key in the same transaction (false: not all of it fitted, ERROR_FILENAME_EXCED_RANGE) */
+LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
+{
+    if (k == &reg.users || (k == &reg.machine && !test_hooks())) {
         for (auto it = k->children.begin(); it != k->children.end();)
             if (closed_child(k, it->second) || is_builtin_user_hive(it->second)) ++it;
             else { record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
         for (auto &v : k->values) record(OP_DELVAL, k, &v.second);
         k->values.clear(); touch(k);
+        bool ok = !refill || refill();
+        LONG e = t.commit();
+        if (e) undo_from_files(k);
         notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
-        return;
+        return e ? e : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
     }
+    Key old;   /* what k held, set aside until the change is saved */
+    auto swap = [&] {
+        std::swap(k->children.m, old.children.m); std::swap(k->values.m, old.values.m);
+        std::swap(k->write_time, old.write_time); std::swap(k->cls, old.cls); std::swap(k->link, old.link);
+        std::swap(k->sd, old.sd); std::swap(k->sd_dyn, old.sd_dyn);
+        k->children.gen++; k->values.gen++;
+    };
+    old.cls = k->cls; old.link = k->link; old.sd = k->sd; old.sd_dyn = k->sd_dyn;
+    swap();
     record(OP_CLEAR, k);
-    for (auto &c : k->children) free_tree(c.second);
-    k->children.clear(); k->values.clear(); touch(k);
+    k->children.gone(); k->values.gone();
+    bool ok = !refill || refill();
+    LONG e = t.commit();
+    if (e) swap();
+    for (auto &c : old.children) free_tree(c.second);
     notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
+    return e ? e : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
 
 /* a Windows file name as a host path (relative names against the current directory) */
@@ -5016,7 +5163,7 @@ bool save_tree(Key *k, const std::string &path, bool keep_vol, DWORD format = TT
 LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
     int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return ERROR_FILE_NOT_FOUND;
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? ERROR_FILE_NOT_FOUND : (LONG)tt_errno_to_win(errno);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4) {
         close(fd);
@@ -5088,148 +5235,78 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
     }
     fclose(f);
     if (got < 18 || memcmp(head, "TITANIA REGISTRY 1", 18) != 0) return 1009 /* ERROR_BADDB */;
-    load_text(root, path.c_str(), false, saw_sd, saw_link);
-    return ERROR_SUCCESS;
+    int err = 0;
+    load_text(root, path.c_str(), false, saw_sd, saw_link, &err);
+    if (err) destroy_children(root);
+    return err ? 1016 /* ERROR_REGISTRY_IO_FAILED */ : ERROR_SUCCESS;
 }
 
-/* ---- loaded hives (RegLoadKey, RegLoadAppKey): a subtree backed by its own file, written back
- * after every change (and at unload). RegLoadKey's keys are part of the registry for every process
- * (volatile there: the file, not the prefix's hive, keeps them); RegLoadAppKey's are private. ---- */
+/* ---- loaded hives (RegLoadKey, RegLoadAppKey): a subtree backed by its own file, written whole with every change, by the
+ * process that makes it and before its call returns (save_mounts, in flush_pending). RegLoadKey's keys below HKLM are part of
+ * the registry for every process (volatile there: the file, not the prefix's hive, keeps them), and any of them may change or
+ * unload them: which file they belong to is in the private volatile key PRIVATE_KEY\\Mounts (bug: only the loading process
+ * knew; after it ended, others' changes were reported as saved and reached no file). RegLoadAppKey's are private to the
+ * processes that load the same file (refresh_app_hives). ---- */
+Key *mount_files(bool create)
+{
+    Key *rt = walk(&reg.machine, PRIVATE_KEY, create);
+    return rt ? child(rt, u"Mounts", create, nullptr, true) : nullptr;
+}
 Mount *mount_of(Key *k)
 {
     for (Key *a = k; a; a = a->parent) for (auto &m : mounts) if (m.root == a) return &m;
-    return nullptr;
+    if (!k->mounted) return nullptr;
+    Key *r = k;   /* loaded by another process */
+    while (r->parent && r->parent->mounted) r = r->parent;
+    std::string file;
+    Key *files = r->parent == &reg.machine ? mount_files(false) : nullptr;
+    if (!files || !get_sz(files, r->name.c_str(), &file)) return nullptr;
+    mounts.erase(std::remove_if(mounts.begin(), mounts.end(), [](const Mount &m) { return m.root->deleted; }), mounts.end());
+    mounts.push_back({ r, file });
+    return &mounts.back();
 }
-void mark_dirty(Key *k) { if (!mounts.empty()) if (Mount *m = mount_of(k)) m->dirty = true; }
-struct MountIoState {
-    pthread_mutex_t io_mu = PTHREAD_MUTEX_INITIALIZER;     /* serializes disk writes for this path off reg.lock */
-    pthread_mutex_t state_mu = PTHREAD_MUTEX_INITIALIZER;  /* leaf lock for gen/inflight/cv, never held across disk I/O */
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    uint64_t want_gen = 0;
-    uint64_t flushed_gen = 0;
-    int inflight = 0;
-    ~MountIoState() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&state_mu); pthread_mutex_destroy(&io_mu); }
-};
-pthread_mutex_t mount_io_map_mu = PTHREAD_MUTEX_INITIALIZER;
-std::map<std::string, std::shared_ptr<MountIoState>> mount_io_map;
-
-std::shared_ptr<MountIoState> mount_io_for(const std::string &path)
-{
-    tt::ScopedLock l(mount_io_map_mu);
-    auto &sp = mount_io_map[path];
-    if (!sp) sp = std::make_shared<MountIoState>();
-    return sp;
-}
-struct PendingMountSave {
-    std::string path;
-    std::vector<uint8_t> buf;
-    std::shared_ptr<MountIoState> io;
-    uint64_t gen = 0;
-};
-bool queue_mount_save(Key *root, const std::string &path, std::vector<PendingMountSave> &saves)
-{
-    PendingMountSave s;
-    s.path = path;
-    if (!serialize_tree(root, true, TT_REGF_FMT_LATEST, s.buf)) {
-        tt_log("registry: cannot write %s\n", path.c_str());
-        return false;
-    }
-    s.io = mount_io_for(path);
-    {
-        tt::ScopedLock sl(s.io->state_mu);
-        s.gen = ++s.io->want_gen;
-        s.io->inflight++;
-    }
-    saves.push_back(std::move(s));
-    return true;
-}
-void flush_mount_saves(const std::vector<PendingMountSave> &saves)
-{
-    for (const auto &s : saves) {
-        if (!s.io) continue;
-        {
-            tt::ScopedLock iol(s.io->io_mu);
-            bool skip = false;
-            {
-                tt::ScopedLock sl(s.io->state_mu);
-                skip = (s.gen <= s.io->flushed_gen);
-            }
-            if (!skip) {
-                if (tt_write_file_atomic(s.path.c_str(), s.buf.data(), s.buf.size(), 0644, true)) {
-                    tt::ScopedLock sl(s.io->state_mu);
-                    if (s.gen > s.io->flushed_gen) s.io->flushed_gen = s.gen;
-                } else {
-                    tt_log("registry: cannot write %s\n", s.path.c_str());
-                }
-            }
-        }
-        {
-            tt::ScopedLock sl(s.io->state_mu);
-            if (--s.io->inflight == 0) pthread_cond_broadcast(&s.io->cv);
-        }
-    }
-}
-bool mount_io_has_inflight(const std::string &path)
-{
-    std::shared_ptr<MountIoState> io;
-    {
-        tt::ScopedLock l(mount_io_map_mu);
-        auto it = mount_io_map.find(path);
-        if (it == mount_io_map.end()) return false;
-        io = it->second;
-    }
-    tt::ScopedLock sl(io->state_mu);
-    return io->inflight > 0;
-}
-void wait_mount_io_idle(const std::string &path)
-{
-    std::shared_ptr<MountIoState> io;
-    {
-        tt::ScopedLock l(mount_io_map_mu);
-        auto it = mount_io_map.find(path);
-        if (it == mount_io_map.end()) return;
-        io = it->second;
-    }
-    tt_nosuspend_enter();
-    pthread_mutex_lock(&io->state_mu);
-    tt_nosuspend_enter();
-    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    while (io->inflight > 0) pthread_cond_wait(&io->cv, &io->state_mu);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    tt_nosuspend_leave();
-    pthread_mutex_unlock(&io->state_mu);
-    tt_nosuspend_leave();
-}
-void save_mounts(bool wait_inflight)
+void mark_dirty(Key *k) { if (k->mounted || !mounts.empty()) if (Mount *m = mount_of(k)) m->dirty = true; }
+/* write the loaded hives this transaction changed to their files; 0 or errno. reg.lock is dropped for the disk writes, the
+ * hive's exclusive lock keeps other writers out. */
+int save_mounts(bool *saved)
 {
     for (;;) {
-        std::vector<PendingMountSave> pending;
-        for (auto &m : mounts) {
-            if (m.dirty && !m.root->deleted) {
-                queue_mount_save(m.root, m.file, pending);
-                m.dirty = false;
-            }
-        }
-        std::vector<std::string> inflight;
-        if (wait_inflight) {
-            for (auto &m : mounts) {
-                if (!m.root->deleted && mount_io_has_inflight(m.file))
-                    inflight.push_back(m.file);
-            }
-        }
-        if (pending.empty() && inflight.empty()) break;
+        auto it = std::find_if(mounts.begin(), mounts.end(), [](const Mount &m) { return m.dirty && !m.root->deleted; });
+        if (it == mounts.end()) return 0;
+        it->dirty = false;
+        std::vector<uint8_t> buf;
+        if (!serialize_tree(it->root, true, TT_REGF_FMT_LATEST, buf)) return errno;
+        Key *root = it->root;
+        if (root->parent == &reg.machine)   /* another process may have called RegReplaceKey */
+            if (Key *files = mount_files(false)) get_sz(files, root->name.c_str(), &it->file);
+        std::string path = it->file;
         /* Keep tt_nosuspend >= 1 while dropping reg.lock so SuspendThread never parks a thread
-         * holding h.ex_owner + flock(LOCK_EX) inside ~Txn(). */
+         * holding h.ex_owner + flock(LOCK_EX). */
         tt_nosuspend_enter();
         reg_unlock();
-        if (!pending.empty()) flush_mount_saves(pending);
-        for (const auto &p : inflight) wait_mount_io_idle(p);
+        int err = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true) ? 0 : errno;
+        FileId id = file_id(path);
         reg_wrlock();
         tt_nosuspend_leave();
-        if (!wait_inflight) break;
+        if (err) return err;
+        for (auto &m : mounts) if (m.root == root) m.id = id;
+        *saved = true;
     }
 }
-void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
+/* another process that has the same application hive loaded saved it: its state, as Windows' processes share one hive (bug: each
+ * kept the tree it had loaded, and its next change, or its last handle's close, wrote that over the other's). HKLM's lock held. */
+void refresh_app_hives()
+{
+    for (auto &m : mounts) {
+        if (!m.app || m.root->deleted) continue;
+        FileId id = file_id(m.file);
+        if (!id.ino || id == m.id) continue;
+        Key fresh;
+        if (!load_tree(m.file, &fresh)) { sync(m.root, &fresh, true); m.id = id; }
+        destroy_children(&fresh);
+    }
+}
+void drain_app_unloads_locked()
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     std::vector<Key *> todo;
@@ -5250,7 +5327,6 @@ void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
         size_t i = 0;
         while (i < mounts.size() && mounts[i].root != r) i++;
         if (i < mounts.size()) {
-            if (!r->deleted) queue_mount_save(r, mounts[i].file, saves);
             mounts.erase(mounts.begin() + (long)i);
             free_tree(r);
         }
@@ -5259,17 +5335,10 @@ void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
 void drain_app_unloads(bool try_only)
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
-    std::vector<PendingMountSave> saves;
-    if (try_only) {
-        if (!reg.lock.trywrlock()) return;
-        drain_app_unloads_locked(saves);
-        reg.lock.wrunlock();
-    } else {
-        reg.lock.wrlock();
-        drain_app_unloads_locked(saves);
-        reg.lock.wrunlock();
-    }
-    if (!saves.empty()) flush_mount_saves(saves);
+    if (!try_only) reg.lock.wrlock();
+    else if (!reg.lock.trywrlock()) return;
+    drain_app_unloads_locked();
+    reg.lock.wrunlock();
 }
 
 LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
@@ -5293,11 +5362,16 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     Key *copy = clone(s);
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     bool ok = true;
+    LONG e = ERROR_SUCCESS;
     {
         Txn t(d->hive);
-        if (!d->deleted) ok = copy_into(d, copy, false);
+        if (!d->deleted) {
+            ok = copy_into(d, copy, false);
+            if ((e = t.commit())) undo_from_files(d);
+        }
     }
     destroy(copy);
+    if (e) return e;
     return d->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
 }
 
@@ -5326,15 +5400,31 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     u16 from = lower(k->name), nl = lower(name);
     if (parent->children.count(nl)) return ERROR_ALREADY_EXISTS;   /* its own name too */
     Value v; v.name = name;
+    uint64_t was = k->write_time;
     record(OP_RENAME, k, &v);
     parent->children.erase(from);
-    k->name = name;
+    std::swap(k->name, name);
     parent->children.set(nl, k);
     touch(k);
+    if (LONG e = t->commit()) {
+        parent->children.erase(nl);
+        std::swap(k->name, name);
+        parent->children.set(from, k);
+        k->write_time = was;
+        return e;
+    }
     notify(parent, NOTIFY_NAME);
     return ERROR_SUCCESS;
 }
 
+/* RegSaveKey(Ex) could not write its file. On a full volume Windows leaves an empty one (recorded, 26100). */
+LONG save_file_error(const std::string &path, int e)
+{
+    if (e == ENOENT || e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+    LONG r = save_error(e);
+    if (r == 112) if (int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); fd >= 0) close(fd);
+    return r == 1016 ? tt_errno_to_win(e) : r;
+}
 LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
 {
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
@@ -5358,8 +5448,7 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
     }
     if (!ser_ok) return ERROR_ACCESS_DENIED;
     bool ok = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
-    int e = errno;
-    return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
+    return ok ? ERROR_SUCCESS : save_file_error(path, errno);
 }
 
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
@@ -5374,7 +5463,6 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
         if (LONG e = need(h, k, KEY_SET)) return e;
     }
     std::string path = host_path(file);
-    wait_mount_io_idle(path);
     Key tree;
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
@@ -5382,21 +5470,21 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     RegLock l;
     Key *k = key_of(h);
     if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
-    bool ok = true;
     {
         Txn t(k->hive);
         if (k == &reg.machine) drop_closed(&tree);
-        if (!k->deleted) {   /* the depth limit before clear_key: a refused restore keeps the key's data */
-            ok = k->depth + tree_depth(&tree) <= REG_MAX_DEPTH;
-            if (ok) { clear_key(k); ok = copy_into(k, &tree, (flags & 1 /* REG_WHOLE_HIVE_VOLATILE */) != 0, true); }
-        }
+        if (k->deleted) r = ERROR_KEY_DELETED;
+        else if (k->depth + tree_depth(&tree) > REG_MAX_DEPTH) r = ERROR_FILENAME_EXCED_RANGE;   /* before clear_key: the key keeps its data */
+        else r = clear_key(k, t, [&] { return copy_into(k, &tree, (flags & 1 /* REG_WHOLE_HIVE_VOLATILE */) != 0, true); });
     }
+    bool ok = !r;
     if (ok && saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (ok && saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     destroy_children(&tree);
-    return k->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
+    return r;
 }
 
+void forget_mount(Key *root) { mounts.erase(std::remove_if(mounts.begin(), mounts.end(), [&](const Mount &m) { return m.root == root; }), mounts.end()); }
 LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
 {
     HANDLE p = predefined(h);
@@ -5405,7 +5493,6 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     for (const char16_t *c = sub; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;   /* a direct subkey */
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string path = host_path(file);
-    wait_mount_io_idle(path);
     Key tree;
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
@@ -5416,12 +5503,22 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
+    mounts.push_back({ root, path });
     copy_into(root, &tree, false, true);
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     destroy_children(&tree);
-    mounts.push_back({ root, path, false });
-    return ERROR_SUCCESS;
+    if (parent == &reg.machine) set_sz(mount_files(true), root->name.c_str(), path);
+    mounts.back().dirty = false;   /* what was read from the file */
+    if ((r = t.commit())) {
+        u16 name = lower(root->name);
+        if (parent == &reg.machine) mount_files(true)->values.take(name);
+        parent->children.take(name);
+        free_tree(root);
+        notify(parent, NOTIFY_NAME);
+        forget_mount(root);
+    }
+    return r;
 }
 
 static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
@@ -5435,7 +5532,6 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         sub = sub_copy.c_str();
     }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
-    std::vector<PendingMountSave> saves;
     {
         RegLock l;
         Key *p = key_of(h);
@@ -5444,9 +5540,8 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         if (closed(p, sub)) return ERROR_ACCESS_DENIED;
         Key *k = sub && *sub ? walk(p, sub, false) : p;
         if (!k) return ERROR_FILE_NOT_FOUND;
-        size_t i = 0;
-        while (i < mounts.size() && mounts[i].root != k) i++;
-        if (i == mounts.size()) return is_builtin_user_hive(k) || k == &reg.machine || k == &reg.users ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
+        Mount *m = mount_of(k);
+        if (!m || m->root != k) return is_builtin_user_hive(k) || k == &reg.machine || k == &reg.users ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
         /* refuse to unload while any live handle references k or its subtree */
         int cap = std::max(64, tt_handle_enum(nullptr, 0, false) + 64);
         std::vector<HANDLE> open_hs((size_t)cap);
@@ -5460,17 +5555,28 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
                 return ERROR_ACCESS_DENIED;
             }
         }
-        queue_mount_save(k, mounts[i].file, saves);
-        mounts.erase(mounts.begin() + (long)i);
-        if (k->parent) {
-            Key *parent = k->parent;
+        /* its file has every change already (save_mounts) */
+        if (Key *parent = k->parent) {
+            u16 name = lower(k->name);
+            Key *files = parent == &reg.machine ? mount_files(false) : nullptr;
+            std::optional<Value> file;
+            Value gone; gone.name = k->name;
+            if (files && (file = files->values.take(name))) record(OP_DELVAL, files, &gone);
+            uint64_t was = parent->write_time;
             record(OP_DELKEY, k);
-            parent->children.erase(lower(k->name));
+            if ((m = mount_of(k))) m->dirty = false;
+            parent->children.take(name);
+            if (LONG e = t.commit()) {
+                parent->children.put_back(name, k);
+                parent->write_time = was;
+                if (files) files->values.put_back(name, std::move(file));
+                return e;
+            }
             notify(parent, NOTIFY_NAME);
         }
+        forget_mount(k);
         free_tree(k);
     }
-    flush_mount_saves(saves);
     return ERROR_SUCCESS;
 }
 LONG unload_key(HANDLE h, const char16_t *sub) { return unload_key_impl(h, sub, nullptr); }
@@ -5492,18 +5598,8 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     RegLock l;
     ensure_loaded();
-    for (;;) {
-        std::vector<PendingMountSave> app_saves;
-        drain_app_unloads_locked(app_saves);
-        bool wait_io = mount_io_has_inflight(path);
-        if (app_saves.empty() && !wait_io) break;
-        tt_nosuspend_enter();
-        reg_unlock();
-        if (!app_saves.empty()) flush_mount_saves(app_saves);
-        if (wait_io) wait_mount_io_idle(path);
-        reg_wrlock();
-        tt_nosuspend_leave();
-    }
+    Txn t(0);   /* other processes' saves of the file wait: two that make a new one would overwrite each other's */
+    drain_app_unloads_locked();
     int view = open_view(sam, NATIVE_VIEW);
     auto compute_grant = [&](Key *k, DWORD *g) -> LONG {
         if (!app_checks()) {
@@ -5525,10 +5621,12 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     }
     Key *root = new Key;
     root->name = u"AppKey";
+    FileId id = file_id(path);
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, root, &saw_sd, &saw_link);
     if (r == ERROR_FILE_NOT_FOUND) {   /* a new hive file */
-        if (!save_tree(root, path, true)) { delete root; return errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED; }
+        if (!save_tree(root, path, true)) { int e = errno; delete root; return e == ENOENT ? ERROR_PATH_NOT_FOUND : save_error(e); }
+        id = file_id(path);
         r = ERROR_SUCCESS;
     }
     if (r) { destroy(root); return r; }
@@ -5536,7 +5634,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     DWORD g = 0;
     if (LONG e = compute_grant(root, &g)) { destroy(root); return e; }
-    mounts.push_back({ root, path, false, true });
+    mounts.push_back({ root, path, false, true, id });
     {
         tt::ScopedLock wl(watches_lock);
         app_refs.push_back({ root, 0 });
@@ -5573,19 +5671,13 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     Key *k = sub && *sub ? walk(p, sub, false) : p;
     if (!k) return ERROR_FILE_NOT_FOUND;
-    Mount *m = nullptr;
-    for (auto &x : mounts) if (x.root == k) m = &x;
-    if (!m) return ERROR_INVALID_PARAMETER;   /* only loaded hives are backed by a file of their own */
-    /* the current file becomes oldfile; newfile is what the key holds when it is loaded next */
+    Txn t(k->hive);
+    if (k->deleted) return ERROR_KEY_DELETED;
+    Mount *m = mount_of(k);
+    if (!m || m->root != k) return ERROR_INVALID_PARAMETER;   /* only loaded hives are backed by a file of their own */
+    /* the current file (every change is in it) becomes oldfile, and the loaded hive goes on in it; newfile is what the key
+     * holds when it is loaded next (bug: a later change, or the unload, wrote the old hive over the new file) */
     std::string mfile = m->file;
-    save_mounts();
-    while (mount_io_has_inflight(mfile)) {
-        tt_nosuspend_enter();
-        reg_unlock();
-        wait_mount_io_idle(mfile);
-        reg_wrlock();
-        tt_nosuspend_leave();
-    }
     struct stat st;
     if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
     int rr = renameat2(AT_FDCWD, mfile.c_str(), AT_FDCWD, op.c_str(), RENAME_NOREPLACE);
@@ -5593,11 +5685,19 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
         if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
         rr = rename(mfile.c_str(), op.c_str());
     }
-    if (rr != 0) return errno == EEXIST ? ERROR_ALREADY_EXISTS : ERROR_ACCESS_DENIED;
-    if (rename(np.c_str(), mfile.c_str())) {
-        rename(op.c_str(), mfile.c_str());   /* restore original hive on rollback */
-        return ERROR_ACCESS_DENIED;
+    if (rr != 0) return errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno);
+    auto back = [&] { if (rename(op.c_str(), mfile.c_str())) tt_log("registry: %s is now %s: %s\n", mfile.c_str(), op.c_str(), strerror(errno)); };
+    if (rename(np.c_str(), mfile.c_str())) { r = tt_errno_to_win(errno); back(); return r; }
+    Key *files = k->parent == &reg.machine ? mount_files(true) : nullptr;
+    std::optional<Value> was;
+    if (files) { was = files->values.take(lower(k->name)); set_sz(files, k->name.c_str(), op); }
+    if ((r = t.commit())) {
+        if (files) files->values.put_back(lower(k->name), std::move(was));
+        if (rename(mfile.c_str(), np.c_str())) tt_log("registry: %s is now %s: %s\n", np.c_str(), mfile.c_str(), strerror(errno));
+        back();
+        return r;
     }
+    if ((m = mount_of(k))) m->file = op;
     return ERROR_SUCCESS;
 }
 
@@ -5751,10 +5851,14 @@ bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const vo
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), data != nullptr);
     if (!k) return !data;   /* nothing to delete */
-    if (data) { set_binary(k, name, data, n); return true; }
+    u16 ln = lower(name);
+    std::optional<Value> old = k->values.take(ln);
     Value gone; gone.name = name;
-    if (k->values.erase(lower(name))) record(OP_DELVAL, k, &gone);
-    return true;
+    if (data) set_binary(k, name, data, n);
+    else if (old) record(OP_DELVAL, k, &gone);
+    if (!t.commit()) return true;
+    k->values.put_back(ln, std::move(old));
+    return false;
 }
 /* deletes every value of the private key <sub> whose name ends with suffix (case-insensitive) */
 void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix)
@@ -5800,17 +5904,20 @@ bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<
     return true;
 }
 /* stored with the key in its hive (shared by the prefix's processes, as Windows keeps it in the hive) */
+static thread_local LONG sd_put_err;   /* why the thread's last tt_key_sd_put failed (RegSetKeySecurity) */
 bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 {
     RegLock l;
     Key *key = key_of(k);
     if (!key) return false;
     Txn t(key->hive);
-    if (key->deleted) return false;
-    key->sd = sd; key->sd_dyn = dyn;
+    if (key->deleted) { sd_put_err = ERROR_KEY_DELETED; return false; }
+    std::vector<BYTE> old = std::exchange(key->sd, sd);
+    bool old_dyn = std::exchange(key->sd_dyn, dyn);
     if (!sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     Value v; v.type = dyn; v.data.assign(sd.begin(), sd.end());
     record(OP_SD, key, &v);
+    if ((sd_put_err = t.commit())) { key->sd = old; key->sd_dyn = old_dyn; return false; }
     notify(key, NOTIFY_SECURITY);
     return true;
 }
@@ -6010,7 +6117,7 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     bool ok = save_tree(merged, path, false);
     int e = errno;
     destroy(merged);
-    return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
+    return ok ? ERROR_SUCCESS : save_file_error(path, e);
 }
 tt_object *tt_key_import(const char *path, uint32_t flags, int view)
 {
@@ -6182,18 +6289,16 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
     return match(kept);
 }
 
-/* before CreateProcess: changes are already in the WAL for the child; only save dirty loaded mounts
- * and compact if a WAL has reached COMPACT_AT (no unconditional fsync + prefix-wide reload storm) */
+/* before CreateProcess: changes are already in the WAL for the child; only compact if a WAL has reached its limit (no
+ * unconditional fsync + prefix-wide reload storm) */
 void tt_registry_flush(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
-    save_mounts(true);
     for (int h = 0; h < 2; h++) {
-        if (!reg.hv[h].pending.empty() || reg.hv[h].log_off >= COMPACT_AT) {
-            Txn t(h);
-            if (reg.hv[h].log_off >= COMPACT_AT && log_has_changes(h)) compact(h);
-        }
+        if (reg.hv[h].log_off < reg.hv[h].compact_at) continue;
+        Txn t(h);
+        if (reg.hv[h].log_off >= reg.hv[h].compact_at && log_has_changes(h) && !compact(h)) reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
     }
 }
 
@@ -6204,8 +6309,6 @@ void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
-    if (!mounts.empty()) refresh_all();   /* other processes' last writes under a loaded hive (apply marks it dirty) */
-    save_mounts(true);
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].wrote && reg.hv[h].log_off < COMPACT_AT) continue;
         /* epoch skip: another process compacted after this one's last append (a new log, not yet large), so this
@@ -6367,22 +6470,28 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
     if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(false);
     return ok ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
-/* the changes are in the log already: make them durable */
+/* the changes are in the log (a loaded hive's in its file) already: make them durable. Nothing is left to write, so a full
+ * disk is no failure (recorded: 0 on Windows 11 26100) */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
     TT_REG_CALL;
-    int fd = -1;
+    auto sync_fd = [](int fd) {
+        int r;
+        while ((r = fdatasync(fd)) && errno == EINTR) {}
+        return !r || errno == EINVAL || errno == ENOTSUP ? 0 : errno;   /* (a file system without fsync) */
+    };
+    int fd = -1, err = 0;
     {
         RegLock l;
         Key *key = key_of(k);
         if (!key) return no_key();
-        if (reg.hv[key->hive].log_fd >= 0) fd = fcntl(reg.hv[key->hive].log_fd, F_DUPFD_CLOEXEC, 0);
-        save_mounts(true);
+        int log = reg.hv[key->hive].log_fd;
+        if (log >= 0 && (fd = fcntl(log, F_DUPFD_CLOEXEC, 0)) < 0) err = sync_fd(log);   /* no free descriptor */
     }
     /* the sync without the registry lock (it can take 10-500 ms): other threads' registry calls go on. A dup, so a
      * compaction meanwhile closing the log cannot make it sync another file */
-    if (fd >= 0) { fdatasync(fd); close(fd); }
-    return ERROR_SUCCESS;
+    if (fd >= 0) { err = sync_fd(fd); close(fd); }
+    return err ? save_error(err) : ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); return open_key(HKEY_CURRENT_USER, u"", true, out, nullptr, false, sam); }   /* a handle of its own */
 /* map a predefined key (HKCR, HKCU, HKLM, HKU, HKCC) to another open key for this process; NULL
@@ -6502,9 +6611,14 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
     Value gone; gone.name = sn.s ? name_of(sn.s) : u16();
-    if (!key->values.erase(lower(gone.name))) return ERROR_FILE_NOT_FOUND;
+    u16 ln = lower(gone.name);
+    std::optional<Value> old = key->values.take(ln);
+    if (!old) return ERROR_FILE_NOT_FOUND;
+    uint64_t was = key->write_time;
     record(OP_DELVAL, key, &gone);
-    touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
+    touch(key);
+    if (LONG e = t.commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
+    notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return tt_RegDeleteValueW(k, (LPCWSTR)sn.s); }
 static WINAPI LONG tt_RegSetKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
@@ -6843,7 +6957,9 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
     if (sd && !sd_ok(sd)) return ERROR_NOACCESS;
     if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
-    return (LONG)tt_key_store(k, what, sd, false);
+    sd_put_err = ERROR_SUCCESS;
+    LONG e = (LONG)tt_key_store(k, what, sd, false);
+    return e ? e : sd_put_err;
 }
 
 /* whole trees and hive files */

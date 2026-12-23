@@ -20,6 +20,16 @@ process exit, are folded into a new snapshot (temp file + rename) with the next 
 epoch is older than its snapshot (a crash between the two renames) is ignored. Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
 records the boot it belongs to, so they are gone after a reboot.
+
+A change that cannot be saved is not reported as saved (`Txn::commit`, `flush_pending`): the records are appended before the
+call returns; when that fails (full disk 112, no access 5, read-only 19, else 1016) the log is cut back to its old length,
+the change is taken back in memory and the call returns the code. On a full volume Windows 11 26100 gives 112 from
+`RegSetValueEx` (application hive) and `RegSaveKeyEx` (which leaves an empty file) and 0 from `RegFlushKey` (recorded); the
+other codes are inferred. There is no delayed write whose failure could come later, except the change of Titania's own
+housekeeping (seeding), which stays in memory. A failed compaction changes nothing: snapshot and log are written as new files,
+then renamed. Before a writer appends (`settle`) it cuts off a record a killed writer left unfinished, and reads the hive
+again and starts a new log when another process's compaction died between its two renames (it leaves its mark in `registry.gen[3 + hive]`); a line whose name is not closed is never applied. A
+hive that cannot be read (`load_err`) is not an empty hive: changes fail until it can be.
 `HKCR` is Windows' merged view of `HKCU\Software\Classes` over `HKLM\Software\Classes`: a key
 opened through it has both halves (either may be missing; a half created later, or re-created, is found; the handle is deleted only when the half it was opened on is); values
 and subkeys are the union with the user's winning, writes go to the user's key when it exists, a
@@ -88,8 +98,11 @@ every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel d
 The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and
 `RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process). Hive files of
 their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
-`NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
-after each change and at unload. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
+`NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive's file is written anew
+(temp file, fsync, rename) by each change, before the call returns, and by nothing else. The files of the hives below `HKLM` are listed in a
+private volatile key (`mount_files`), so every process can change and unload them; an application hive another process
+has changed is read again first (`refresh_app_hives`). Hives loaded below `HKEY_USERS` exist in the loading process only.
+After `RegReplaceKey` the loaded hive goes on in the old file, the new one is what is loaded next. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
 skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
 
 Names compare as `RtlUpcaseUnicodeChar` sees them (`lower`, in memory only: files and log keep the case given). Values are
