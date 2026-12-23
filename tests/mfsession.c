@@ -1613,9 +1613,8 @@ static void test_audio_renderer(void)
     IMFActivate_Release(act);
 }
 
-/* "mfsession.exe resume" under TITANIA_TEST_HOOKS=1 TITANIA_TEST_SUSPEND_OFFSET_MS=0 (the clocks are read from the kernel): 0.6 s
- * after the start of the clip the test says that the host "resumes" now from ten minutes
- * of suspend (user32's hook TitaniaTestSlept), while a session plays the 2 s clip's audio into the audio renderer. QueryPerformanceCounter and
+/* "mfsession.exe resume" under TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000: the host "resumes" from ten minutes
+ * of suspend while a session plays the 2 s clip's audio into the audio renderer. QueryPerformanceCounter and
  * MFGetSystemTime jump by ten minutes; the session's clock is the audio renderer's and does not: the clip
  * plays to its end, taking its 2 s of running time (the unbiased interrupt time measures them: GetTickCount
  * jumps too).
@@ -1669,8 +1668,13 @@ static void test_resume_playback(void)
         CHECK(IMFPresentationClock_GetTimeSource(pc, &ts) == S_OK && ts);
         if (ts) { CHECK(IMFPresentationTimeSource_GetClockCharacteristics(ts, &caps) == S_OK && !(caps & MFCLOCK_CHARACTERISTICS_FLAG_IS_SYSTEM_CLOCK)); IMFPresentationTimeSource_Release(ts); }
     }
-    BOOL (WINAPI *slept)(int) = (void *)GetProcAddress(LoadLibraryA("user32.dll"), "TitaniaTestSlept");
-    CHECK(slept && slept(0));   /* (bug: the resume came 3 s after the process had started, on a busy PC before the clip) */
+    /* start 0.6 s before the resume (3 s after the process started) */
+    FILETIME fc, fe, fk, fu, fnow;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &fc, &fe, &fk, &fu));
+    GetSystemTimeAsFileTime(&fnow);
+    LONGLONG age = (LONGLONG)(((ULONGLONG)fnow.dwHighDateTime << 32 | fnow.dwLowDateTime) - ((ULONGLONG)fc.dwHighDateTime << 32 | fc.dwLowDateTime));
+    CHECK(age < 24000000);   /* the set-up took less than 2.4 s */
+    if (age < 24000000) Sleep((DWORD)((24000000 - age) / 10000));
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     ULONGLONG u0 = unbiased_now();
     LONGLONG off0 = q.QuadPart - (LONGLONG)u0;
@@ -1679,9 +1683,8 @@ static void test_resume_playback(void)
     CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionStarted, 5000) == S_OK);
     ULONGLONG u_started = unbiased_now(), u_jump = 0, u_end = 0;
     LONGLONG t_before = -1, t_after = -1, sys_after = 0, max_step = 0, prev = -1;
-    int ended = 0, back = 0, stopped = 0, asked = 0;
+    int ended = 0, back = 0, stopped = 0;
     while (unbiased_now() - u_started < 80000000) {
-        if (!asked && unbiased_now() - u_started >= 6000000) { asked = 1; CHECK(slept && slept((int)(gap / 10000))); }
         IMFMediaEvent *e = NULL;
         while (IMFMediaEventGenerator_GetEvent((IMFMediaEventGenerator *)s, MF_EVENT_FLAG_NO_WAIT, &e) == S_OK) {
             MediaEventType et = 0; IMFMediaEvent_GetType(e, &et); IMFMediaEvent_Release(e);

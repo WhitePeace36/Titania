@@ -2101,7 +2101,7 @@ if command -v ffmpeg >/dev/null && have_av; then
     run "mfsession playback (FFmpeg: source resolver, media source, decoder/converter MFTs, session into sample grabbers, pause/seek/stop/rate, audio renderer, video renderer)" "MFSESSION MEDIA OK" \
         env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
     run_serial "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
-        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_HOOKS=1 TITANIA_TEST_SUSPEND_OFFSET_MS=0 ../titania mfsession.exe resume
+        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
 else skip "mfsession playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ mfsession
