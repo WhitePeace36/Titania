@@ -429,6 +429,25 @@ static int has_text(const WCHAR *dir, const WCHAR *name, const char *text)
     CloseHandle(h);
     return n == strlen(text) && !memcmp(b, text, n);
 }
+/* answers the boxes that ask whether a file is replaced; how many came up: boxes */
+static struct { int button; volatile LONG stop; int boxes; WCHAR text[200]; } asker;
+static DWORD WINAPI ask_thread(void *arg)
+{
+    (void)arg;
+    while (!asker.stop) {
+        HWND d = FindWindowW(L"#32770", L"Confirm Save As"), b = d ? GetDlgItem(d, asker.button) : NULL;
+        if (b && IsWindowVisible(d)) {
+            asker.boxes++;
+            GetDlgItemTextW(d, 0xFFFF, asker.text, 200);
+            PostMessageW(b, BM_CLICK, 0, 0);
+            for (int i = 0; i < 200 && IsWindow(d); i++) Sleep(10);
+        }
+        Sleep(10);
+    }
+    return 0;
+}
+static HANDLE ask_begin(int button) { memset(&asker, 0, sizeof asker); asker.button = button; return CreateThread(NULL, 0, ask_thread, NULL, 0, NULL); }
+static int ask_end(HANDLE th) { asker.stop = 1; CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0); CloseHandle(th); return asker.boxes; }
 static const WCHAR *show_title;
 static const WCHAR *show_ext;
 static Events *show_events;
@@ -502,6 +521,56 @@ static void test_other_case(void)
         CoTaskMemFree(path);
     }
     show_ext = NULL;
+    IShellItem_Release(folder);
+    CHECK(has_text(dir, L"README.txt", "old") && DeleteFileW(want) && RemoveDirectoryW(dir));
+}
+/* an existing file that the host's dialog has not asked about */
+static void test_replace_question(void)
+{
+    WCHAR dir[MAX_PATH], file[MAX_PATH], want[MAX_PATH], *path = NULL;
+    OPENFILENAMEW o;
+    IShellItem *folder = case_folder(dir, want);
+    HANDLE th;
+    for (int i = 0; i < 2; i++) {
+        /* No: the dialog comes again (and is cancelled then) */
+        th = ask_begin(IDNO);
+        wcscpy(file, names[i].name); init_ofn(&o, file, dir, L"then cancel"); o.lpstrDefExt = names[i].ext; o.Flags |= OFN_OVERWRITEPROMPT;
+        CHECK(!GetSaveFileNameW(&o) && CommDlgExtendedError() == 0 && !wcscmp(file, names[i].name));
+        CHECK(asker.boxes == 1 && !_wcsnicmp(asker.text, L"readme.txt already exists.", 26));
+        show_title = L"then cancel"; show_ext = names[i].ext;
+        CHECK(show(&CLSID_FileSaveDialog, folder, 0, names[i].name, &path) == HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        CHECK(ask_end(th) == 2);
+        CHECK(has_text(dir, L"README.txt", "old"));
+        /* Yes */
+        th = ask_begin(IDYES);
+        init_ofn(&o, file, dir, L"save"); o.lpstrDefExt = names[i].ext; o.Flags |= OFN_OVERWRITEPROMPT;
+        CHECK(GetSaveFileNameW(&o) && !_wcsicmp(file, want));
+        show_title = NULL;
+        CHECK(show(&CLSID_FileSaveDialog, folder, 0, names[i].name, &path) == S_OK && path && !_wcsicmp(path, want));
+        CoTaskMemFree(path);
+        CHECK(ask_end(th) == 2);
+    }
+    show_ext = NULL;
+    /* the program answers for itself */
+    Events e = { { &ev_vtbl }, 1, NULL, 0, FDEOR_ACCEPT, 0 };
+    show_events = &e;
+    th = ask_begin(IDNO);
+    CHECK(show(&CLSID_FileSaveDialog, folder, 0, L"readme.txt", &path) == S_OK && e.overs == 1);
+    CoTaskMemFree(path);
+    e.over = FDEOR_REFUSE; show_title = L"then cancel";
+    CHECK(show(&CLSID_FileSaveDialog, folder, 0, L"readme.txt", &path) == HRESULT_FROM_WIN32(ERROR_CANCELLED) && e.overs == 2);
+    show_events = NULL; show_title = NULL;
+    CHECK(ask_end(th) == 0 && e.refs == 1);
+    /* the exact name: the host's dialog has asked already */
+    th = ask_begin(IDNO);
+    wcscpy(file, L"README.txt"); init_ofn(&o, file, dir, L"save"); o.Flags |= OFN_OVERWRITEPROMPT;
+    CHECK(GetSaveFileNameW(&o) && !_wcsicmp(file, want));
+    /* and a program that does not want the question gets the name */
+    wcscpy(file, L"readme.txt"); init_ofn(&o, file, dir, L"save");
+    CHECK(GetSaveFileNameW(&o) && !_wcsicmp(file, want));
+    CHECK(show(&CLSID_FileSaveDialog, folder, FOS_NOCHANGEDIR, L"readme.txt", &path) == S_OK);
+    CoTaskMemFree(path);
+    CHECK(ask_end(th) == 0);
     IShellItem_Release(folder);
     CHECK(has_text(dir, L"README.txt", "old") && DeleteFileW(want) && RemoveDirectoryW(dir));
 }
@@ -582,7 +651,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     CoInitialize(NULL);
-    if (argc > 1 && !strcmp(argv[1], "dialog")) { test_dialog(); test_colon_folder(); test_other_case(); }
+    if (argc > 1 && !strcmp(argv[1], "dialog")) { test_dialog(); test_colon_folder(); test_other_case(); test_replace_question(); }
     else {
         test_hash();
         test_unadvise();

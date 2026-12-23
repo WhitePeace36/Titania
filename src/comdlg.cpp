@@ -801,7 +801,7 @@ struct OFN {   /* OPENFILENAMEW / OPENFILENAMEA, natural alignment */
     void *pvReserved; DWORD dwReserved, FlagsEx;
 };
 constexpr DWORD OFN_SIZE_400 = offsetof(OFN, pvReserved);
-enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHOOK = 0x20, OFN_ENABLETEMPLATE = 0x40, OFN_ENABLETEMPLATEHANDLE = 0x80, OFN_EXPLORER = 0x80000, OFN_ENABLESIZING = 0x800000 };
+enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHOOK = 0x20, OFN_OVERWRITEPROMPT = 0x2, OFN_ENABLETEMPLATE = 0x40, OFN_ENABLETEMPLATEHANDLE = 0x80, OFN_EXPLORER = 0x80000, OFN_ENABLESIZING = 0x800000 };
 enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, FNERR_BUFFERTOOSMALL = 0x3003, FNERR_INVALIDFILENAME = 0x3002 };
 __thread DWORD dlg_error;
 
@@ -1186,6 +1186,20 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     return TRUE;
 }
 
+/* the host's dialog has asked about the path it returned; the name the program gets can still lead to another existing file
+ * (one in other case, or with the default extension) */
+bool replaces_unasked(const std::string &returned, const std::string &path, const wstr &name)
+{
+    struct stat st;
+    return !(returned == path && stat(path.c_str(), &st) == 0) && exists(name);
+}
+bool confirm_replace(HWND owner, const wstr &name)
+{
+    auto mb = TT_BUILTIN_FN("user32", MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT);
+    return !mb || mb(owner, (name_part(name) + (const WCHAR *)u" already exists.\nDo you want to replace it?").c_str(), (const WCHAR *)u"Confirm Save As",
+                     0x134 /* MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 */) != 7 /* IDNO */;
+}
+
 BOOL file_dialog(OFN *o, bool save, bool wide)
 {
     dlg_error = 0;
@@ -1229,25 +1243,36 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     if (!dir.empty()) req.current_folder = unix_of(tt_win_path_is_prefixed(dir.c_str()) ? dir : full_path(dir.c_str()));
     if (save) req.current_name = to_u(initial.c_str());
 
-    std::vector<std::string> paths;
-    int chosen = -1;
-    int r = tt_portal_choose(req, &paths, &chosen);
-    if (r == TT_PORTAL_CANCELLED) return FALSE;
-    if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
-    if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
-
-    if (save && o->lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
-        int fi = chosen >= 0 ? chosen : req.current_filter;
-        wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
-        if (!ext.empty()) paths[0] += "." + to_u(ext.c_str());
-    }
     std::vector<wstr> files;
     bool verbatim = false;
-    for (auto &p : paths) {
-        files.push_back(tt_win_name_of_host(p));
-        if (files.back().empty()) { dlg_error = FNERR_INVALIDFILENAME; return FALSE; }
-        verbatim |= tt_win_path_is_prefixed(files.back().c_str());
+    int chosen;
+    for (;;) {
+        std::vector<std::string> paths;
+        chosen = -1;
+        int r = tt_portal_choose(req, &paths, &chosen);
+        if (r == TT_PORTAL_CANCELLED) return FALSE;
+        if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
+        const std::string returned = paths[0];
+        if (save && o->lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
+            int fi = chosen >= 0 ? chosen : req.current_filter;
+            wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
+            if (!ext.empty()) paths[0] += "." + to_u(ext.c_str());
+        }
+        files.clear();
+        verbatim = false;
+        for (auto &p : paths) {
+            files.push_back(tt_win_name_of_host(p));
+            if (files.back().empty()) { dlg_error = FNERR_INVALIDFILENAME; return FALSE; }
+            verbatim |= tt_win_path_is_prefixed(files.back().c_str());
+        }
+        if (!save || !(o->Flags & OFN_OVERWRITEPROMPT) || !replaces_unasked(returned, paths[0], files[0]) || confirm_replace(o->hwndOwner, files[0])) break;
+        /* No: the dialog again, as the user left it */
+        size_t slash = returned.rfind('/');
+        req.current_folder = returned.substr(0, slash ? slash : 1);
+        req.current_name = returned.substr(slash + 1);
+        if (chosen >= 0) req.current_filter = chosen;
     }
+    if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
     if (verbatim)   /* several files share the folder's name */
         for (auto &f : files) if (!tt_win_path_is_prefixed(f.c_str())) f.insert(0, (const WCHAR *)u"\\\\?\\");
     /* several files: "dir\0name\0name\0\0" (Explorer style) */
@@ -1776,6 +1801,23 @@ protected:
         return snap;
     }
 
+    /* the program's answer: 0 = the dialog asks, 1 = replace, 2 = do not */
+    int ask_overwrite(const wstr &full)
+    {
+        IShellItem_ *item = nullptr;
+        int answer = 0;
+        if (item_out(full, IID_IShellItem, (void **)&item) != S_OK || !item) return 0;
+        for (auto *ev : snap_events()) {
+            int resp = 0;
+            tt::AppCall app;
+            ev->OnOverwrite(static_cast<IFileDialog_ *>(this), item, &resp);
+            if (answer != 2 && (resp == 1 || resp == 2)) answer = resp;   /* one refusal is enough */
+            ev->Release();
+        }
+        { tt::AppCall app; item->Release(); }
+        return answer;
+    }
+
     static void handle_headless_command(void *ctx, WPARAM wp, LPARAM lp)
     {
         auto *self = static_cast<DialogBase *>(ctx);
@@ -2030,17 +2072,7 @@ protected:
                     st.ok = false;
                     bool refused = false;
                     if (save_ && (options_ & FOS_OVERWRITEPROMPT) && !full.empty() && gfa && gfa(full.c_str()) != 0xFFFFFFFFu) {
-                        IShellItem_ *ov_item = nullptr;
-                        if (item_out(full, IID_IShellItem, (void **)&ov_item) == S_OK && ov_item) {
-                            auto ov_evs = snap_events();
-                            for (auto *ev : ov_evs) {
-                                int resp = 0; /* FDEOR_DEFAULT */
-                                { tt::AppCall app; ev->OnOverwrite(static_cast<IFileDialog_ *>(this), ov_item, &resp); }
-                                if (resp == 2 /* FDEOR_REFUSE */) refused = true;
-                                { tt::AppCall app; ev->Release(); }
-                            }
-                            { tt::AppCall app; ov_item->Release(); }
-                        }
+                        refused = ask_overwrite(full) == 2;
                     }
                     if (!refused && item_filter_ && !full.empty()) {
                         IShellItemFilter *flt = item_filter_;
@@ -2141,6 +2173,7 @@ public:
             }
             if (chosen >= 0) type_index_ = (UINT)chosen + 1;
             else if (!type_index_ && !types_.empty()) type_index_ = 1;
+            const std::string returned = paths[0];
             if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(to_w(paths[0])))) {
                 int fi = (int)type_index_ - 1;
                 wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
@@ -2157,6 +2190,11 @@ public:
             name_ = name_part(results_[0]);
             has_name_ = true;
             folder_ = dir_part(results_[0]);
+            if (save_ && (options_ & (FOS_OVERWRITEPROMPT | FOS_PICKFOLDERS)) == FOS_OVERWRITEPROMPT && replaces_unasked(returned, paths[0], results_[0])) {
+                const wstr full = results_[0];
+                int answer = ask_overwrite(full);
+                if (answer == 2 || (!answer && !confirm_replace(owner, full))) continue;
+            }
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
             bool refused = false;
