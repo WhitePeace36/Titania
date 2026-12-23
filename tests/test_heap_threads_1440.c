@@ -286,6 +286,95 @@ static void test_many_heaps(void)
     for (int i = 0; i < 100; i++) CHECK(HeapDestroy(h[i]), "HeapDestroy %d", i);
 }
 
+/* HeapLock and HeapWalk while another thread's cache goes back, and while another thread frees */
+struct walk { struct blocks b; int mode; };
+static DWORD WINAPI beside_walk(void *a)
+{
+    struct walk *w = a;
+    alloc_n(&w->b);
+    if (w->mode == 0) free_n(&w->b);   /* (what the cache does not hold goes back now, the rest when the thread ends) */
+    SetEvent(g_step[0]);
+    WaitForSingleObject(g_step[1], INFINITE);
+    if (w->mode == 1) free_n(&w->b);
+    return 0;
+}
+static void test_walk_beside(int mode)
+{
+    static struct walk w;
+    HANDLE h = slab_heap(48);
+    PROCESS_HEAP_ENTRY e = { 0 };
+    int entries = 0, done = 0, at = mode ? 100 : 0;   /* the walk stands in the slab of this block then */
+    w.b.heap = h; w.b.size = 16000; w.b.n = mode ? 200 : 4; w.mode = mode;   /* (three to a slab) */
+    HANDLE t = CreateThread(NULL, 0, beside_walk, &w, 0, NULL);
+    WaitForSingleObject(g_step[0], INFINITE);
+    CHECK(HeapLock(h), "HeapLock");
+    while (HeapWalk(h, &e)) {
+        entries++;
+        if (!done && !(e.wFlags & PROCESS_HEAP_REGION) && ((ULONG_PTR)w.b.p[at] ^ (ULONG_PTR)e.lpData) < 65536) {
+            done = entries;
+            SetEvent(g_step[1]);
+            CHECK(WaitForSingleObject(t, 30000) == WAIT_OBJECT_0, "the thread beside HeapLock, mode %d", mode);
+        }
+    }
+    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS && done, "HeapWalk ended with error %lu after %d entries; the other thread ended at %d, mode %d", GetLastError(), entries, done, mode);
+    CHECK(HeapUnlock(h), "HeapUnlock");
+    CloseHandle(t);
+    CHECK(regions(h) <= 1 + 3 + 2, "%d regions after HeapUnlock, mode %d", regions(h), mode);   /* (what this thread's cache and the class keep) */
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+static DWORD WINAPI cached_pair(void *a)
+{
+    struct blocks *b = a;
+    alloc_n(b); free_n(b);
+    SetEvent(g_step[0]);
+    WaitForSingleObject(g_step[1], INFINITE);
+    alloc_n(b); free_n(b);
+    SetEvent(g_step[0]);
+    Sleep(INFINITE);
+    return 0;
+}
+static void test_locked_and_terminated(void)
+{
+    /* HeapLock on the process heap holds up a thread that has blocks of it in its cache */
+    static struct blocks b;
+    b.heap = GetProcessHeap(); b.size = 48; b.n = 256;
+    HANDLE t = CreateThread(NULL, 0, cached_pair, &b, 0, NULL);
+    WaitForSingleObject(g_step[0], INFINITE);
+    CHECK(HeapLock(b.heap), "HeapLock");
+    SetEvent(g_step[1]);
+    CHECK(WaitForSingleObject(g_step[0], 50) == WAIT_TIMEOUT, "HeapLock did not hold up another thread's HeapAlloc");
+    CHECK(HeapUnlock(b.heap), "HeapUnlock");
+    CHECK(WaitForSingleObject(g_step[0], 30000) == WAIT_OBJECT_0, "the thread after HeapUnlock");
+    TerminateThread(t, 0); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(HeapValidate(b.heap, 0, NULL), "the process heap after TerminateThread");
+
+    /* TerminateThread on one with a full cache */
+    HANDLE h = slab_heap(48);
+    b.heap = h;
+    SetEvent(g_step[1]);
+    t = CreateThread(NULL, 0, cached_pair, &b, 0, NULL);
+    WaitForSingleObject(g_step[0], INFINITE); WaitForSingleObject(g_step[0], INFINITE);
+    TerminateThread(t, 0); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    alloc_n(&b);
+    for (int i = 0; i < b.n; i++) CHECK(b.p[i] && HeapValidate(h, 0, b.p[i]), "block %d after TerminateThread", i);
+    free_n(&b);
+    CHECK(HeapValidate(h, 0, NULL), "the heap after TerminateThread");
+
+    /* a thread that ends with a run of blocks nobody used, in a slab that was in use before */
+    struct blocks many = { h, 1000, 2000 }, two = { h, 500, 3 }, zero = { h, 500, 0 };
+    alloc_n(&many);
+    for (int i = 0; i < many.n; i++) memset(many.p[i], 0x55, 1000);
+    free_n(&many);
+    on_thread(alloc_n, &two);
+    CHECK(HeapValidate(h, 0, NULL), "a run given back to a slab used before");
+    for (; zero.n < 200; zero.n++) {
+        zero.p[zero.n] = HeapAlloc(h, HEAP_ZERO_MEMORY, 500);
+        for (int k = 0; k < 500; k++) if (zero.p[zero.n][k]) { CHECK(0, "HEAP_ZERO_MEMORY block %d from a slab used before", zero.n); break; }
+    }
+    free_n(&zero); free_n(&two);
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
@@ -294,6 +383,9 @@ int main(void)
     test_private();
     test_many_live();
     test_many_heaps();
+    test_walk_beside(0);
+    test_walk_beside(1);
+    test_locked_and_terminated();
     if (g_fail) { printf("TEST_HEAP_THREADS_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_THREADS_1440 OK\n");
     return 0;
