@@ -2118,7 +2118,14 @@ run "test_segment_registers_1440 log (TITANIA_DEBUG=1 names the FS base, i386: t
     out=$(TITANIA_DEBUG=1 ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines | head -5; [ $rc = 0 ] || { printf "%s\n" "$out" | tail -20; exit 1; }
     most=$(lines | grep -o "\[titania:[0-9]*\]" | sort | uniq -c | sort -rn | sed -n "1s/ *\([0-9]*\) .*/\1/p"); echo "at most ${most:-no} lines a thread"; [ "${most:-0}" -ge 1 ] && [ "$most" -le 4 ] || exit 1
     out=$(env -u TITANIA_DEBUG ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines; [ $rc = 0 ] && ! lines >/dev/null && echo "SEGMENT LOG CHECKED"'
-[ "$B" = build ] && run "test_segment_registers_1440 window (what sees a store at fs:[0] slows the CPU's fast copy: not in a program that only catches loads, and not for long)" "SEGMENT WINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe window
+run "test_segment_registers_1440 storm (signals from outside while the program writes FS, i386: GS: none makes the host's fault the program's)" "SEGMENT STORM OK" sh -c '
+    env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_segment_registers_1440.exe storm & p=$!
+    n=0; until grep -qE "^SigCgt:.[0-9a-f]{9}[89a-f][0-9a-f]{6}$" /proc/$p/status || [ $n = 100 ]; do sleep 0.05; n=$((n+1)); done
+    while kill -WINCH $p 2>/dev/null; do :; done; wait $p'
+[ "$B" = build ] && run "test_segment_registers_1440 window (what sees a store at fs:[0] slows the CPU's fast copy: not in a program that only catches loads, and not for long; what a later thread sees; a store that may be lost is said once, without TITANIA_DEBUG)" "SEGMENT WINDOW SAID ONCE" sh -c '
+    out=$(env -u TITANIA_DEBUG WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe window 2>&1); rc=$?; printf "%s\n" "$out"
+    [ $rc = 0 ] && printf "%s\n" "$out" | grep -q "SEGMENT WINDOW OK" && [ "$(printf "%s\n" "$out" | grep -c "] a store of the program at fs:\[0\] may have raised no access violation")" = 1 ] && echo "SEGMENT WINDOW SAID ONCE"'
+[ "$B" = build ] && run "test_segment_registers_1440 places (the known stores and the program's debug registers take all four places of the CPU: a store by a new instruction still raises)" "SEGMENT PLACES OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe places
 [ "$B" = build ] && run "test_segment_registers_1440 store log (TITANIA_DEBUG=1 says where the program wrote fs:[0], the instruction's bytes, raised or only repaired, with a watchpoint or not; nothing without it)" "STORE LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '
     ulimit -c 0
     lines() { printf "%s\n" "$out" | grep -E "\] program wrote fs:\[0\] "; }

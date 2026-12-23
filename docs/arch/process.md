@@ -188,9 +188,12 @@ process and its children always see each other.
   for good, and the watchpoint too: while no such instruction is known, for the 3 s after the last new one, and always when there are
   more than three or a store was missed (`tt_fs_site_missed`). The resume flag, which would switch the breakpoint off when the program
   goes on at such a store, is taken away there (`tt_fs_resume`). The program's debug registers come first: the breakpoints give way one
-  by one, and the watchpoint takes the last place when they no longer all fit.
+  by one, and the watchpoint takes the place of one of them when they no longer all fit, or when it is wanted and the CPU's four places
+  are taken (`tt_fs_watch_open`). Where other code is at a remembered address the breakpoint is off until the watchpoint's time is over.
   Only repaired, the exception is lost: a first store without either, and, more than 3 s after the last new instruction, the first store
-  by another one in a later thread.
+  by another one in a later thread (one line in the log, also without `TITANIA_DEBUG`: "a store of the program at fs:[0] may have
+  raised no access violation").
+  Every other signal waits while the fault handler runs: its handler would put the FS base right in between.
   When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
   nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
   where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the

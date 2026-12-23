@@ -2325,8 +2325,8 @@ void tt_seh_init(void)
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
-    sigaddset(&sa.sa_mask, SIG_SUSPEND);
+    sigfillset(&sa.sa_mask);   /* (as in seh.cpp) */
+    for (int s : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS }) sigdelset(&sa.sa_mask, s);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (int s : sigs) sigaction(s, &sa, &prev_actions[s]);
 }

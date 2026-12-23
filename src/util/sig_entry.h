@@ -17,6 +17,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#define SIG_STACKDUMP (SIGRTMIN + 6)   /* a thread logs its stack (seh.cpp); with SI_TIMER: tt_fs_watch_tick */
 /* What a handler needs to find the thread data again, right above the signal stack that thread_bind registers: the kernel names
  * that stack in every signal frame. A signal stack of this size with the mark above it is ours. */
 struct alignas(16) tt_sig_top {
@@ -61,7 +62,8 @@ void tt_fs_site_gone(tt_sig_top *top, uintptr_t pc);
 void tt_fs_site_missed(tt_sig_top *top);
 bool tt_fs_resume(tt_sig_top *top, uintptr_t pc);
 int tt_dr_exec(uintptr_t pc);
-void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal, SIGTRAP with SI_TIMER */
+void tt_fs_lost_note(void);               /* seh.cpp: a line in the log, once */
+void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal (not SIGTRAP: the kernel keeps one waiting and drops a breakpoint's then) */
 extern unsigned tt_fs_watch_ms;
 void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */
 extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */

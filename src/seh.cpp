@@ -4906,7 +4906,6 @@ void tt_fault_exec(void *ucv)
 /* ------------------------------------------------------------------ stack dumps (hang debugging) */
 /* Each Titania thread, on SIG_STACKDUMP, logs its Windows-side stack: module+offset per frame,
  * walked with the same unwinder exceptions use. Host frames (Titania itself) end a walk. */
-#define SIG_STACKDUMP (SIGRTMIN + 6)
 /* a thread interrupted in Titania's own code: walk host frames with their DWARF CFI up to the
  * first PE frame and recover the registers the PE unwinder needs there */
 struct host_walk { CONTEXT *ctx; char *line; int *len; int cap; DWORD64 prev_cfa; bool found; int frames; bool signal_safe; };
@@ -4993,6 +4992,7 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
 {
+    if (si->si_code == SI_TIMER) { if (tt_sig_top *top = tt_sig_top_of(ucv)) tt_fs_watch_tick(top); return; }
     if (tt_signal_foreign(sig, si, ucv)) return;
     unsigned long gs = read_gs_base();
     if (!gs) return;
@@ -5240,6 +5240,16 @@ static __attribute__((noinline, cold)) void note_fs_store(uintptr_t pc, uintptr_
     write_fs_store(tt_process::tt_log_fd_cached(), ++lines == 4);
     errno = e;
 }
+/* The program's store was seen too late for its exception (tt_fs_site_missed): said once, also without debug output */
+__attribute__((noinline, cold)) void tt_fs_lost_note(void)
+{
+    static bool said;
+    if (__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
+    char buf[200];
+    const size_t p = crash_append_str(buf, sizeof buf, 0, "a store of the program at fs:[0] may have raised no access violation: a new instruction in a later thread; from now on they do");
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+}
+static int fs_site_signal;   /* TitaniaSehGuardTest 0x7E570008: this thread gets SIGRTMIN + this while the breakpoint's signal is handled, once */
 /* what the program overwrote at fs:0: whole again */
 __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void *ucv)
 {
@@ -5362,13 +5372,22 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
     tt_sig_top *const top = tt_sig_top_of(ucv);
     const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
     bool lost = tt_sig_segments(ucv);
-    if (__builtin_expect(sig == SIGTRAP && si->si_code == SI_TIMER, 0)) { if (top) tt_fs_watch_tick(top); tt_sig_fs_site(ucv); return; }
     if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
         uintptr_t which;   /* si_perf_data: right after si_addr */
         memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
         if (which == TT_FS_SITE) {
             if (const uintptr_t own = (uintptr_t)tt_dr_exec(pc)) memcpy((char *)&si->si_addr + sizeof(void *), &own, sizeof own);   /* the program's own there comes first */
-            else if (insn_has_prefix(pc, 0x64)) { note_fs_store(pc, 0, 15, FS_AT_SITE); tt_fs_base_set(0); return; }
+            else if (insn_has_prefix(pc, 0x64)) {
+                note_fs_store(pc, 0, 15, FS_AT_SITE);
+                if (const int s = __builtin_expect(fs_site_signal, 0)) {
+                    siginfo_t q = {};
+                    q.si_signo = SIGRTMIN + s; q.si_code = SI_TIMER;
+                    syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIGRTMIN + s, &q);
+                    fs_site_signal = 0;
+                }
+                tt_fs_base_set(0);
+                return;
+            }
             else return tt_fs_site_gone(top, pc);
         }
         if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top)) tt_fs_base_set(0); return; }
@@ -5418,10 +5437,14 @@ void tt_seh_init(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK | SA_RESTART;   /* alt stack: the fault frame is built on the thread stack; restart: tt_fs_watch_tick */
-    sigemptyset(&sa.sa_mask);
-    sigaddset(&sa.sa_mask, SIG_SUSPEND);
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
+    /* Every other signal waits until this handler is through. At its start one would put the thread's register right first, this one would
+     * find nothing to repair and give the host's own fault to the program (bug); at its end one would put the host's FS base back where
+     * the program's store is to run with 0. Not the ones an instruction raises: blocked, they end the process */
+    sigfillset(&sa.sa_mask);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
+    for (int s : sigs) sigdelset(&sa.sa_mask, s);
+    sigdelset(&sa.sa_mask, SIGSYS);
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
 }
 
@@ -5619,6 +5642,12 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
         tt_fs_watch_ms = (unsigned)(uintptr_t)arg;
         return 0;
+    }
+    if (only == 0x7E570008) {   /* fs_site_signal; arg 0: 1 when it was sent */
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        const int left = __atomic_exchange_n(&fs_site_signal, (int)(uintptr_t)arg, __ATOMIC_RELAXED);
+        return !arg && !left;
     }
     if (t.held || (only >= 0x7E570002 && only <= 0x7E570006)) {
         const char *h = getenv("TITANIA_TEST_HOOKS");

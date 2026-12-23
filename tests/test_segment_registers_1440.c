@@ -606,9 +606,11 @@ static void suspended(void)
         t = CreateThread(NULL, 0, raiser, NULL, 0, NULL);
         while (!go) Sleep(0);
         for (end = GetTickCount() + 60; (int)(end - GetTickCount()) > 0 || (stored <= 50 && (int)(end + 5000 - GetTickCount()) > 0); ) {
+            LONG was = stored;
             SuspendThread(t); ResumeThread(t);
+            while (stored == was && (int)(end + 5000 - GetTickCount()) > 0) ;   /* (it runs again, then a moment anywhere in the loop) */
             k = k * 1103515245 + 12345;
-            for (n = (k >> 16) % 60000; n; n--) ;   /* (it gets on in between) */
+            for (n = (k >> 16) % 8000; n; n--) ;
         }
         stop = 1;
         CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7); CloseHandle(t);
@@ -675,11 +677,29 @@ static DWORD WINAPI other_code(void *p)
     printf("other code at the address %.0f ns, elsewhere %.0f ns\n", there, here); CHECK(there < here * 10 + 50);
     memcpy((void *)s.f, was, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
     do_store(&s); check_calls(&s, 1);
+    /* the store comes back after the watchpoint's time (bug: the breakpoint there stayed off, the store was lost) */
+    memcpy((void *)s.f, plain, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    s.f(1); Sleep(900);
+    memcpy((void *)s.f, was, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    do_store(&s); check_calls(&s, 1);
+    return 7;
+}
+/* The race of suspended() without luck: the hook sends the thread this signal while the breakpoint's is handled: it comes right before the store */
+typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
+static guard_t guard;
+static DWORD WINAPI signalled(void *p)
+{
+    struct store s = stores[0];
+    CHECKX(guard(NULL, p, 0x7E570008), 0);
+    do_store(&s); check_calls(&s, 1);
+    CHECKX(guard(NULL, NULL, 0x7E570008), 1);   /* (it was sent) */
     return 7;
 }
 static void known_stores(void)
 {
     HANDLE t;
+    run("SIGRTMIN + 4, a suspension's, before the store", signalled, (void *)4);
+    run("SIGRTMIN + 6, the timer's, before the store", signalled, (void *)6);
     run("once more", resumer, NULL);
     run("one directly behind the other", resumer, (void *)1);
     suspended();
@@ -693,16 +713,53 @@ static void known_stores(void)
     lone = stores[3]; run("the next late store", lone_storer, NULL); check_store(&lone);
     run("other code at the address", other_code, NULL);
 }
+/* The CPU has four places: the program's registers and the breakpoints at the known stores can fill them all, and a caught store at address 0
+ * asks for the watchpoint (bug: it was refused then, for good, and no store by a new instruction raised any more).
+ * p: 0 three registers, a new store; 1 the program's breakpoint at the known store and two registers; 2 one register, a new store */
+static DWORD WINAPI full(void *p)
+{
+    static volatile ULONG_PTR var[3][3];
+    size_t what = (size_t)p;
+    volatile ULONG_PTR *v = var[what];
+    struct store first = null_store, s = stores[what == 0 ? 2 : what == 1 ? 0 : 4];
+    CONTEXT c;
+    int i;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = what == 1 ? (ULONG_PTR)(void *)s.f : (ULONG_PTR)&v[0]; c.Dr1 = (ULONG_PTR)&v[1]; c.Dr2 = (ULONG_PTR)&v[2];
+    c.Dr7 = what == 0 ? 0x09990015 : what == 1 ? 0x09900015 : 0x00090001;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    do_store(&first); check_null_store(&first);
+    for (i = 0; i < 5; i++) { do_store(&s); check_calls(&s, what == 1 ? 2 : 1); }
+    return 7;
+}
+static int places(void)
+{
+    struct store s;
+    make_stores(); s = stores[0];
+    form = "fs.nothing"; step = "places";
+    guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
+    if (no_watchpoint()) { printf("SEGMENT PLACES OK\n"); return 0; }
+    do_store(&null_store); do_store(&s); check_store(&s);   /* one is known */
+    Sleep(500);                                             /* (a new thread has the watchpoint too for this time) */
+    run("one known store, the program's breakpoint there and two registers", full, (void *)1);
+    run("one known store, three registers", full, (void *)0);
+    s = stores[3]; step = "places";
+    do_store(&null_store); do_store(&s); check_store(&s);   /* three */
+    Sleep(500);
+    run("three known stores, one register", full, (void *)2);
+    if (!fails) printf("SEGMENT PLACES OK\n");
+    return fails != 0;
+}
 static int window(void)
 {
     HANDLE t;
-    typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
-    guard_t guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     double before, after;
     int i, blind = no_watchpoint();
     struct store s;
     make_stores(); s = stores[0];
     form = "fs.nothing"; step = "window";
+    guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
     before = copy_ns();
     for (i = 0; i < 50; i++) do_store(&null_load);
@@ -820,6 +877,26 @@ static void rows(void)
 }
 #endif
 
+/* Signals from outside (tests/run_tests.sh) while the program writes FS (x64), GS (i386) and calls: bug: one between the host's fault and its
+ * handler put the register right first, the handler found nothing to repair, and the program got the fault */
+static int storm(void)
+{
+    codefn write = sizeof(void *) == 8 ? CODE(0x8E, 0xE1) : CODE(0x8E, 0xE9);   /* mov fs, ecx; mov gs, ecx */
+    codefn over = sizeof(void *) == 8 ? write : CODE(0x65, 0x89, 0x0D, 0, 0, 0, 0);   /* mov gs:[0], ecx (x64 raises a violation there) */
+    DWORD n, end;
+    int loops = 0;
+    form = "storm";
+    AllocConsole();
+    CHECK(GetNumberOfConsoleInputEvents(CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL), &n));   /* (from here on the runtime handles SIGWINCH) */
+    for (end = GetTickCount() + 1000; (int)(end - GetTickCount()) > 0; loops++) {
+        write(0); SetLastError(5); CHECKX(GetLastError(), 5);
+        write(0); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+        over(0); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+    }
+    printf("%d loops\n", loops);
+    if (!fails) printf("SEGMENT STORM OK\n");
+    return fails != 0;
+}
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -827,13 +904,14 @@ int main(int argc, char **argv)
     code = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     own[0] = own[256] = 0x51AB51AB;
     make_forms();
+    if (argc > 1 && !strcmp(argv[1], "storm")) return storm();
 #ifndef _WIN64
     if (argc > 1) return die(argv[1]);
 #endif
     AddVectoredExceptionHandler(1, veh);
     tls_store = TlsAlloc();
 #ifdef _WIN64
-    if (argc > 1) return (void)argv, window();
+    if (argc > 1) return strcmp(argv[1], "places") ? window() : places();
 #endif
     main_fiber = ConvertThreadToFiber(NULL);
     CHECK(main_fiber);
