@@ -411,8 +411,10 @@ struct Registry {
         int log_fd = -1;                 /* the change log this process follows */
         dev_t log_dev = 0; ino_t log_ino = 0;
         off_t log_off = 0;               /* how much of it is in the live tree */
+        int log_ro = 0;                  /* errno: why it could be opened for reading only */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
         FileId snap;                     /* the snapshot the live tree was built from (settle) */
+        uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
         int lock_err = 0;                /* errno: hive_lock went on without the lock, so nothing may be written */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
@@ -1106,6 +1108,16 @@ int file_epoch(int hive, uint64_t *epoch)
     return err;
 }
 
+/* the same without opening it while it is the file that was read (this process may have no descriptor left) */
+int snapshot_epoch(int hive, uint64_t *epoch)
+{
+    int err = 0;
+    FileId id = file_id(hive_path(hive), &err);
+    if ((err && err != ENOENT) || !(id == reg.hv[hive].snap)) return file_epoch(hive, epoch);
+    *epoch = reg.hv[hive].epoch;
+    return 0;
+}
+
 /* a log header: "TITANIA REGLOG 1 <epoch> <boot id>" */
 bool parse_log_header(const char *s, uint64_t *epoch, bool *this_boot)
 {
@@ -1155,6 +1167,7 @@ struct LogFile {
     int fd = -1;
     dev_t dev = 0; ino_t ino = 0;
     off_t off = 0;           /* how much of it the tree holds */
+    int ro = 0;              /* errno: why it is open for reading only */
     uint64_t epoch = 0;      /* (load_hive: the snapshot's) */
     bool pending = false;    /* it is "<log>.new" */
 };
@@ -1163,7 +1176,8 @@ int read_log(const std::string &path, LogFile &l, std::string &s, bool *header, 
     *header = *boot = false;
     /* titania --check-prefix: read only (a read-only or another user's prefix still has its log applied) */
     l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), (reg.no_seed ? O_RDONLY : O_RDWR | O_APPEND) | O_CLOEXEC));
-    if (l.fd < 0 && (errno == EACCES || errno == EROFS)) l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    l.ro = l.fd < 0 && (errno == EACCES || errno == EROFS) ? errno : 0;
+    if (l.ro) l.fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
     if (l.fd < 0) return errno == ENOENT ? 0 : errno;
     struct stat st;
     int err = fstat(l.fd, &st) ? errno : 0;
@@ -1172,6 +1186,23 @@ int read_log(const std::string &path, LogFile &l, std::string &s, bool *header, 
     *header = s.find('\n') != s.npos && parse_log_header(s.c_str(), &l.epoch, boot);
     l.off = (off_t)s.size();
     return 0;
+}
+/* 0, or why load_hive would fail, without its work: a hive that could not be read is tried again with every call (bug: each
+ * time the whole snapshot was parsed before the log failed, 9 ms) */
+int readable(int hive)
+{
+    uint64_t epoch;
+    int err = file_epoch(hive, &epoch);
+    for (const char *ext : { "", ".new" }) {
+        if (err) break;
+        LogFile l;
+        std::string s;
+        bool header, boot;
+        err = read_log(log_path(hive) + ext, l, s, &header, &boot);
+        if (l.fd >= 0) close(l.fd);
+        if (header && l.epoch == epoch) break;
+    }
+    return err;
 }
 /* a hive as the files describe it: the snapshot, then the log's records if the log belongs to it; one that does not was left
  * behind by a compaction that died between its two renames: its records are in the snapshot, and the log that belongs to
@@ -1230,13 +1261,20 @@ int finish_compaction(int hive)
     return next == snap && rename((path + ".new").c_str(), path.c_str()) ? errno : 0;
 }
 
-int lock_fd(int hive)
+/* the lock file's descriptor, or -1 with errno: why it could not be opened or made. *none: there is no lock file, and this
+ * process cannot make one */
+int lock_fd(int hive, bool *none)
 {
     Registry::Hive &h = reg.hv[hive];
     /* titania --check-prefix creates nothing: flock works on a read-only descriptor */
     std::string path = hive_path(hive) + ".lock";
     if (h.lock_fd < 0 && !reg.no_seed) h.lock_fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
-    if (h.lock_fd < 0 && (reg.no_seed || errno == EACCES || errno == EROFS)) h.lock_fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (h.lock_fd < 0 && (reg.no_seed || errno == EACCES || errno == EROFS)) {
+        int err = reg.no_seed ? ENOENT : errno;
+        h.lock_fd = (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+        *none = h.lock_fd < 0 && errno == ENOENT;
+        if (*none) errno = err;   /* (bug: the first one was lost, and with it the reason a change fails) */
+    }
     return h.lock_fd;
 }
 /* How long a call waits for another process's lock. A holder lets go within milliseconds (a compaction: one fsync); one that
@@ -1246,6 +1284,13 @@ static uint64_t lock_limit()
 {
     static const uint64_t ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *w = getenv("TITANIA_TEST_REG_WAIT"); return h && h[0] == '1' && w ? strtoull(w, nullptr, 10) : 30000; }();
     return ms * 10000;
+}
+/* flock that does not wait; 0 or errno. A file system without flock (some network and FUSE ones): nobody can hold a lock there,
+ * so there is none to wait for or to respect, and the hive is saved without it */
+static int try_flock(int fd, int op)
+{
+    if (!flock(fd, op | LOCK_NB)) return 0;
+    return errno == ENOLCK || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL ? 0 : errno;
 }
 /* flock with a time limit (100 ns), which the call itself has not: polled. 0 or errno */
 static int flock_until(int fd, int op, uint64_t limit)
@@ -1257,7 +1302,7 @@ static int flock_until(int fd, int op, uint64_t limit)
     int err;
     uint64_t end = tt_monotonic_100ns() + limit;
     for (unsigned us = 20;; us = std::min(us * 2, 1000u)) {
-        err = flock(fd, op | LOCK_NB) ? errno : 0;
+        err = try_flock(fd, op);
         if (err == EINTR) continue;
         if (err != EWOULDBLOCK) break;
         if (tt_monotonic_100ns() >= end) { err = ETIMEDOUT; break; }
@@ -1293,11 +1338,14 @@ void hive_lock(int hive, bool exclusive)
         }
         if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; tt_nosuspend_enter(); return; }
         if (!exclusive && h.sh_depth) { h.sh_depth++; tt_nosuspend_enter(); return; }
-        int fd = lock_fd(hive), err = fd < 0 ? errno : 0;
-        if (err == EROFS || (err == ENOENT && reg.no_seed)) err = 0;   /* no lock file, and nobody can be writing */
+        bool none = false;
+        int fd = lock_fd(hive, &none), err = fd < 0 ? errno : 0;
+        /* no lock file: nobody is writing. This process could be the first, if only the directory is not writable (EACCES) */
+        if (none && !(exclusive && err == EACCES)) err = 0;
         if (fd >= 0) {
             int op = exclusive ? LOCK_EX : LOCK_SH;
-            if (flock(fd, op | LOCK_NB) && (err = errno, err == EWOULDBLOCK || err == EINTR)) {
+            err = try_flock(fd, op);
+            if (err == EWOULDBLOCK || err == EINTR) {
                 /* Drop reg.lock across blocking cross-process flock so readers and the other hive never stall.
                  * Hold an extra tt_nosuspend_enter() across the whole flock_busy span so tt_nosuspend >= 2
                  * inside flock_until() (deferred stop rather than freezing while holding flock_busy/hv[0]). */
@@ -1348,7 +1396,7 @@ void hive_unlock(int hive, bool exclusive)
     if (h.ex_depth || h.sh_depth) {
         if (!h.ex_depth && exclusive && h.lock_fd >= 0 && !h.lock_err) {
             int fd = h.lock_fd, err = 0;
-            if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
+            if (try_flock(fd, LOCK_SH)) {
                 tt_nosuspend_enter();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = true;
@@ -1438,7 +1486,7 @@ int open_log(int hive)
     struct stat st;
     if (h.log_fd < 0) return errno;
     if (fstat(h.log_fd, &st)) { int e = errno; close(h.log_fd); h.log_fd = -1; return e; }
-    h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino;
+    h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino; h.log_ro = 0;
     return 0;
 }
 /* the files could not be read: the live tree stays as it is, nothing is written over them, and the next call tries again */
@@ -1460,10 +1508,12 @@ void reload(int hive)
     int err = 0;
     h.snap = file_id(hive_path(hive), &err);
     LogFile l;
-    if (!err || err == ENOENT) err = load_hive(&fresh, hive, l);
+    if (err == ENOENT) err = 0;
+    if (!err && h.load_err) err = readable(hive);
+    if (!err) err = load_hive(&fresh, hive, l);
     if (err) { read_failed(hive, err); destroy_children(&fresh); return; }
     h.load_err = 0;
-    h.log_fd = l.fd; h.log_dev = l.dev; h.log_ino = l.ino; h.log_off = l.off; h.log_new = l.pending;
+    h.log_fd = l.fd; h.log_dev = l.dev; h.log_ino = l.ino; h.log_off = l.off; h.log_ro = l.ro; h.log_new = l.pending; h.epoch = l.epoch;
     bool was = reg.loading;
     reg.loading = true;
     if (hive == 0) seed_volatile(&fresh);
@@ -1471,6 +1521,7 @@ void reload(int hive)
     sync(hive_root(hive), &fresh);
     reg.loading = was;
     destroy_children(&fresh);
+    if (h.lock_err) read_failed(hive, h.lock_err);   /* read in the middle of a change, maybe: once more with the lock */
 }
 /* apply what other processes logged since we last looked (hive lock held) */
 void catch_up(int hive, bool force = false)
@@ -1541,7 +1592,7 @@ void settle(int hive)
         catch_up(hive, true);
     }
     /* a record cut short goes: ended by the next writer it would be one with a shorter name or value (bug) */
-    if (st.st_size > h.log_off && TEMP_FAILURE_RETRY(ftruncate(h.log_fd, h.log_off))) read_failed(hive, errno);
+    if (st.st_size > h.log_off && !h.log_ro && TEMP_FAILURE_RETRY(ftruncate(h.log_fd, h.log_off))) read_failed(hive, errno);
 }
 /* the log file for writing (exclusive lock held, settled): a new one when there is none or the one there
  * belongs to an older snapshot; one of an earlier boot is compacted first (its volatile keys go). 0 or errno */
@@ -1557,12 +1608,12 @@ int ensure_log(int hive)
         head[n] = 0;
         bool ok = n > 0 && parse_log_header(head, &le, &boot), boot_ok = boot || !reg.boot_id[0];
         if (h.log_ino == h.checked_ino && ok && boot_ok) return 0;
-        if (int e = file_epoch(hive, &epoch)) return e;
+        if (int e = snapshot_epoch(hive, &epoch)) return e;
         if (ok && le == epoch) {
             if (boot_ok || compact(hive)) h.checked_ino = h.log_ino;   /* not compacted: tried again */
             return h.log_fd >= 0 ? 0 : EIO;
         }
-    } else if (int e = file_epoch(hive, &epoch)) return e;
+    } else if (int e = snapshot_epoch(hive, &epoch)) return e;
     std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n#\n";
     if (!tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) return errno;
     if (int e = open_log(hive)) return e;
@@ -1589,7 +1640,7 @@ LONG save_error(int e)
     case ENOSPC: case EDQUOT: case EFBIG: return 112 /* ERROR_DISK_FULL */;
     case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
     case EROFS: return 19 /* ERROR_WRITE_PROTECT */;
-    case EACCES: case EPERM: case EBADF /* a log this user may only read */: return ERROR_ACCESS_DENIED;
+    case EACCES: case EPERM: case EBADF /* a lock file this user may only read (NFS) */: return ERROR_ACCESS_DENIED;
     default: return 1016 /* ERROR_REGISTRY_IO_FAILED */;
     }
 }
@@ -1604,6 +1655,7 @@ LONG flush_pending(int hive)
     int err = 0;
     if (!recs.empty()) {
         err = h.lock_err ? h.lock_err : h.load_err ? h.load_err : ensure_log(hive);
+        if (!err) err = h.log_ro;
         if (!err) { at = h.log_off; if (!write_all(h.log_fd, recs)) err = errno; }
     }
     bool saved = false;
@@ -1727,7 +1779,7 @@ bool compact(int hive)
 
     if (!ok) { tt_log("registry: cannot write %s: %s\n", path.c_str(), strerror(err ? err : ENOMEM)); return false; }
     if (!log_err && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
-    h.snap = file_id(path);
+    h.snap = file_id(path); h.epoch = epoch;
     if (!log_err) log_err = open_log(hive);
     h.compact_at = (off_t)body.size() + COMPACT_AT;   /* (a loaded hive's keys may fill more than COMPACT_AT) */
     h.wrote = false;
@@ -3232,7 +3284,6 @@ void ensure_loaded()
         hive_lock(h, false);
         uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[h], __ATOMIC_ACQUIRE) : 0;
         reload(h);
-        if (reg.hv[h].lock_err && !reg.hv[h].load_err) read_failed(h, reg.hv[h].lock_err);   /* read in the middle of a change, maybe: once more with the lock */
         if (reg.gen && !reg.hv[h].load_err) reg.hv[h].seen_gen = g;
         hive_unlock(h, false);
     }

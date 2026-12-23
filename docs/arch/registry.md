@@ -33,19 +33,23 @@ again and finishes the renames when another process's compaction died between it
 hive that cannot be read (`load_err`) is not an empty hive: changes fail until it can be.
 
 An error of a host file operation is never taken for "empty", "old" or "free"; only ENOENT means that there is no file.
-Everywhere: EINTR repeats the call; EACCES gives 5, EROFS 19, a full disk 112, EMFILE, EIO and the rest 1016.
+Everywhere: EINTR repeats the call; EACCES gives 5, EROFS 19, a full disk 112, EMFILE, EIO and the rest 1016. A hive that
+could not be read is tried again with every call, without parsing the snapshot first (`readable`).
 
 | Operation | ENOENT | EACCES | EMFILE, EIO and others |
 |---|---|---|---|
 | snapshot, `<log>.new`: open, stat, read | a new hive; no unfinished compaction | `load_err`: reads answer from memory, changes fail, the next call tries again | the same |
-| log: open, stat, fstat, read | a new log with the snapshot's epoch | opened read-only: read, changes fail | `load_err`; nothing is cut off or replaced |
-| `<hive>.lock`: open, flock | `lock_err` (`--check-prefix`: nobody writes) | opened read-only, which is enough for flock | `lock_err`: nothing is written or taken over without the lock; a first load reads without it, and again as soon as it has it |
+| log: open, stat, fstat, read | a new log with the snapshot's epoch | also EROFS: opened read-only: read, changes fail with 5 or 19 (`log_ro`) | `load_err`; nothing is cut off or replaced |
+| `<hive>.lock`: open, flock | `lock_err` (`--check-prefix`: nobody writes) | also EROFS: opened read-only, which is enough for flock; no lock file: nobody writes, so reads need no lock, and changes fail with the code they have with one | `lock_err`: nothing is written or taken over without the lock; a first load reads without it, and again as soon as it has it |
 | log: append, cut back | - | changes fail | the change fails and is taken back |
 | compaction: write, rename the snapshot | - | the files stay as they were, tried again when the log has grown by another MiB | the same |
 | compaction: rename or open the new log | - | `load_err`; the next writer finishes it | the same |
 | a loaded hive's file: load | 2 (`RegLoadAppKey` makes it) | the load fails | the load fails |
 | a private one's file: read again | written again with the next change | `Mount::err`: changes fail, the next writer tries again | the same |
 | `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write | the same |
+
+A file system without flock (ENOLCK, EOPNOTSUPP, ENOSYS or EINVAL from the call, `try_flock`): nobody can hold a lock there,
+so the hive is saved without one; two programs that write at the same moment are not kept apart.
 
 A lock is waited for at most 30 s (`lock_limit`), 100 ms (a read: not at all) for as long as it stays taken after that.
 Holders let go within milliseconds, a compaction after one fsync; one that holds it this long is stopped (SIGSTOP, a

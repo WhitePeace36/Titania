@@ -2,6 +2,8 @@
  * in force while the file $REGFAULT_ON exists:
  *   o  open/fopen fails with errno        r  pread fails with errno
  *   k  the process is killed right after a write to the file
+ *   f  flock of the file fails with errno
+ *   x  from the first flock of the file on, the process has no free descriptor
  *   p  a rename of the file waits until $REGFAULT_ON is gone ($REGFAULT_ON.hit appears when it starts to) */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -12,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static char op, path[256], on[4096];
@@ -61,6 +65,20 @@ ssize_t write(int fd, const void *b, size_t n)
     ssize_t r = NEXT(write)(fd, b, n);
     if (hit_fd('k', fd)) kill(getpid(), SIGKILL);
     return r;
+}
+int flock(int fd, int how)
+{
+    if (hit_fd('f', fd)) { errno = err; return -1; }
+    if (hit_fd('x', fd)) {
+        struct rlimit l;
+        getrlimit(RLIMIT_NOFILE, &l);
+        if (l.rlim_max > 1024) l.rlim_max = 1024;   /* (fewer to use up) */
+        l.rlim_cur = l.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &l);
+        while (dup(fd) >= 0) {}
+        if (errno != EMFILE) abort();
+    }
+    return NEXT(flock)(fd, how);
 }
 int rename(const char *a, const char *b)
 {

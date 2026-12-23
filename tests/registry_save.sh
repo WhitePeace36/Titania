@@ -64,6 +64,16 @@ if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
     step free
     step small-check "${n:-x}"
     quit 9; quiet
+    # a prefix on a read-only mount: the same with its lock files and without (13: ERROR_WRITE_PROTECT), and nothing stays wrong
+    fulldir=$TITANIA_PREFIX
+    for l in with without; do
+        what="read-only $l lock files"; export TITANIA_PREFIX="$T/ro$l"; cp -a "$fulldir" "$TITANIA_PREFIX"
+        [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
+        mount --bind "$TITANIA_PREFIX" "$TITANIA_PREFIX" && mount -o remount,ro,bind "$TITANIA_PREFIX" || { fail=1; echo "$what: mount"; }
+        serve 9; ask 9 "su New" 13; ask 9 "gu Old" 1; ask 9 "gu New" e0000002; ask 9 "sm New" 13; ask 9 "gm Old" 1; quit 9
+        step base; ! grep 'cannot \(lock\|read\)' "$T/err" || fail=1
+        quiet; umount "$TITANIA_PREFIX"; rm -rf "$TITANIA_PREFIX"
+    done
     # a loaded hive whose file is on the full disk, the prefix is not
     export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx"
     fill
@@ -81,9 +91,13 @@ if unshare -rm sh -c "mount -t tmpfs tt '$T/mnt'" 2>/dev/null; then unshare -rm 
 else full=; echo "SKIPPED: the full disk (no unprivileged user namespaces)"; fi
 # fresh: each case starts from the prepared prefix, whatever the ones before did to theirs
 P="$T/pfx" n=0
+# (Titania's own files, 470 MB, are shared by hard links: /tmp is memory)
 fresh() {
     n=$((n + 1)); export TITANIA_PREFIX="$T/pfx$n"; L="$TITANIA_PREFIX/user.reg.log"
-    flock "$P/system.reg.lock" flock "$P/user.reg.lock" cp -a "$P" "$TITANIA_PREFIX" || fail=1
+    mkdir "$TITANIA_PREFIX"; cp -al "$P/drive_c" "$TITANIA_PREFIX" || fail=1
+    for e in "$P"/* "$P"/.[!.]*; do
+        [ "$e" = "$P/drive_c" ] || [ ! -e "$e" ] || cp -a "$e" "$TITANIA_PREFIX" || fail=1
+    done
 }
 
 mark() { od -An -tu8 -j$1 -N8 "$TITANIA_PREFIX/registry.gen" | tr -d ' '; }   # 24 system.reg's, 32 user.reg's: a compaction is replacing the files
@@ -108,6 +122,15 @@ fresh
 # such a line from an earlier version, already completed
 printf 'D 134000000000000000 "Software\\\\TTSave\n' >>"$L"
 step base
+
+# a prefix this user may not write to: 5, with its lock files and without
+if [ "$(id -u)" != 0 ]; then for l in with without; do
+    what="no write access, $l lock files"; fresh; step set Logged; [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
+    chmod a-w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
+    serve 8; ask 8 "su New" 5; ask 8 "gu Logged" 1; ask 8 "gu New" e0000002; quit 8; step base
+    ! grep 'cannot read' "$T/err" || fail=1
+    chmod u+w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
+done; fi
 
 # a compaction killed between the new snapshot and its log: a process that runs on must not write to the old log
 # ("files": the state it leaves, made by hand; "kill": a process that is killed there)
@@ -145,6 +168,10 @@ while read -r f code status; do
     what="fault $f"; fresh; step set First
     serve 8 $faults REGFAULT=$f; serve 9
     ask 9 "su Logged" 0
+    case $f in o:*)   # the snapshot this process has read already: it need not open it, and nothing is lost
+        : >"$T/on"; ask 8 "su Known" 0; rm "$T/on"; step get Logged; step get Known
+        step grow;;   # a new one, which it has to read
+    esac
     cp "$L" "$T/log"; : >"$T/on"
     ask 8 "su After" $code; ask 8 "nu N" $status
     cmp "$L" "$T/log" || { fail=1; echo "$what: the log was changed"; }
@@ -157,15 +184,38 @@ r:user.reg.log:5 3f8 c000014d
 o:user.reg:30 13 c00000a2
 END
 # tt_errno_to_win: EDQUOT is a full disk, EIO ERROR_IO_DEVICE
-for f in 122:70 5:45d; do
+for f in 122:70:c000007f 5:45d:c0000185; do
+    s=${f##*:} f=${f%:*}
     what="hive file, errno ${f%:*}"; fresh; : >"$T/on"; serve 8 $faults REGFAULT=o:big.dat:${f%:*}
-    ask 8 "Ru Z:$T/f/big.dat" ${f#*:}; rm "$T/on"; quit 8; step base
+    ask 8 "Ru Z:$T/f/big.dat" ${f#*:}; ask 8 "Nt Z:$T/f/big.dat" $s; rm "$T/on"; quit 8; step base
 done
 # an application hive that cannot be read again: what another process saved is not written over
 what="app hive"; fresh; serve 8 $faults REGFAULT=o:apps.dat:5; serve 9
 for i in 8 9; do ask $i "App Z:$T/f/apps.dat" 0; done
 ask 8 "sa One" 0; ask 9 "sa Two" 0; : >"$T/on"
 ask 8 "sa Three" 3f8; rm "$T/on"; ask 8 "sa Four" 0; ask 9 "ga Four" 1; ask 9 "ga Two" 1; ask 9 "ga Three" e0000002; quit 8; quit 9
+# a hive two processes have loaded below HKEY_USERS: each one's changes reach the other, and neither is written over
+what="HKEY_USERS hive"; fresh; cp "$T/f/load.dat" "$T/f/x.dat"; serve 8; serve 9
+for i in 8 9; do ask $i "X Z:$T/f/x.dat" 0; done
+ask 8 "sx One" 0; ask 9 "sx Two" 0; ask 8 "sx Three" 0; ask 9 "dx Sub" 0; ask 8 "dx KeyWithALongNameThatStays" 0; ask 9 "sx Four" 0
+quit 8; quit 9; serve 8; ask 8 "X Z:$T/f/x.dat" 0
+for v in One Two Three Four Old; do ask 8 "gx $v" 1; done
+ask 8 "dx Sub" 2; ask 8 "dx KeyWithALongNameThatStays" 2; quit 8
+# a log that cannot be read while the snapshot can: no query parses the snapshot
+what="queries without the log"; fresh; serve 9; ask 9 "sm First" 0; : >"$T/on"; serve 8 $faults REGFAULT=o:system.reg.log:5
+ask 8 "qm Old" 0; rm "$T/on"; ask 8 "gm Old" 1; ask 8 "gm First" 1; quit 8; quit 9
+# a tree change that fails because another process holds the lock is taken back from files that may be half written: they are
+# read again when the lock is free
+what="undone without the lock"; fresh; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300; ask 8 "su First" 0
+exec 7>>"${L%.log}.lock"; flock 7; mv "$L" "$L.away"
+ask 8 Cu 3f8; mv "$L.away" "$L"; exec 7>&-; ask 8 "gu First" 1; ask 8 "gu Old" 1; ask 8 "gu Big" e0000002; quit 8
+# no free descriptor when another process has compacted
+what="no descriptors"; fresh; serve 8 $faults REGFAULT=x:user.reg.lock; ask 8 "su First" 0; step grow
+: >"$T/on"; ask 8 "su After" 0; step get After; step get First; quit 8; rm "$T/on"
+# a file system without flock (ENOLCK, EOPNOTSUPP, ENOSYS, EINVAL): nobody can hold a lock, the hive is saved without; EIO is no such answer
+what="no flock"; fresh; : >"$T/on"
+for e in 37 95 38 22; do serve 8 $faults REGFAULT=f:.reg.lock:$e; ask 8 "su E$e" 0; ask 8 "sm E$e" 0; quit 8; step get E$e; done
+serve 8 $faults REGFAULT=f:.reg.lock:5; ask 8 "su E5" 3f8; quit 8; rm "$T/on"; step base
 # without the lock nothing is written
 what="no lock"; fresh; : >"$T/on"; serve 8 $faults REGFAULT=o:user.reg.lock:24
 ask 8 "su Unlocked" 3f8; rm "$T/on"; ask 8 "su Locked" 0; ask 8 "gu Unlocked" e0000002; step get Locked; quit 8
@@ -215,4 +265,5 @@ fresh; step load "Z:$T/f"; step write "Z:$T/f"; step unload "Z:$T/f"; step reloa
 fresh; step app-share "Z:$T/f"
 
 [ -z "$full" ] || wait $full || { fail=1; cat "$T/full"; }
+quiet
 [ $fail = 0 ] && echo "REGISTRY SAVE OK"

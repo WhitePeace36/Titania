@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <winternl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -262,12 +263,33 @@ static void serve(void)
     while (fgets(line, sizeof line, stdin)) {
         a[0] = 0;
         if (sscanf(line, "%15s %559[^\r\n]", c, a) < 1) continue;
-        /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, a: the application hive */
-        k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
+        /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, x: as HKU\TTX, a: the application hive */
+        k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : c[1] == 'x' ? open_k(HKEY_USERS, "TTX") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
         if (*c == 's' || *c == 't') r = set_dw(k, a, *c == 's' ? 1 : 2);
         else if (*c == 'n') { WCHAR n[8] = { a[0] }; struct { USHORT l, m; const WCHAR *b; } us = { 2, 4, n }; r = nt_set(k, &us, 0, REG_BINARY, big, 4); }
         else if (*c == 'g') r = (LONG)get_dw(k, a);
         else if (*c == 'v') { HKEY v = 0; r = RegCreateKeyExA(k, "Vol", 0, 0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, 0, &v, 0); if (!r) r = set_dw(v, "V", 1); RegCloseKey(v); }
+        else if (*c == 'd') r = RegDeleteKeyA(k, a);
+        else if (*c == 'q') {   /* 500 queries: 0, or the ms of processor time when it is more than 1 s */
+            FILETIME t, u0, s0, u1, s1;
+            GetProcessTimes(GetCurrentProcess(), &t, &t, &s0, &u0);
+            for (int i = 0; i < 500; i++) has(k, a);
+            GetProcessTimes(GetCurrentProcess(), &t, &t, &s1, &u1);
+            r = (LONG)((u1.dwLowDateTime - u0.dwLowDateTime + (s1.dwLowDateTime - s0.dwLowDateTime)) / 10000);
+            if (r <= 1000) r = 0;
+        }
+        else if (*c == 'N') {   /* NtLoadKey */
+            LONG (WINAPI *nt_load)(OBJECT_ATTRIBUTES *, OBJECT_ATTRIBUTES *);
+            WCHAR f[600] = L"\\??\\"; UNICODE_STRING kn, fn; OBJECT_ATTRIBUTES ko, fo;
+            *(FARPROC *)&nt_load = GetProcAddress(GetModuleHandleA("ntdll"), "NtLoadKey");
+            for (int i = 0; i < 590 && a[i]; i++) f[4 + i] = a[i] == '/' ? '\\' : a[i];
+            kn.Buffer = (WCHAR *)L"\\Registry\\Machine\\TTNt"; kn.Length = lstrlenW(kn.Buffer) * 2; kn.MaximumLength = kn.Length + 2;
+            fn.Buffer = f; fn.Length = lstrlenW(f) * 2; fn.MaximumLength = fn.Length + 2;
+            InitializeObjectAttributes(&ko, &kn, OBJ_CASE_INSENSITIVE, 0, 0); InitializeObjectAttributes(&fo, &fn, OBJ_CASE_INSENSITIVE, 0, 0);
+            r = nt_load(&ko, &fo);
+        }
+        else if (*c == 'C') { HKEY b = open_k(HKEY_CURRENT_USER, "Software\\TTBig"); r = RegCopyTreeA(b, 0, k); RegCloseKey(b); }
+        else if (*c == 'X') r = RegLoadKeyA(HKEY_USERS, "TTX", a);
         else if (*c == 'L') r = RegLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad", a);
         else if (*c == 'R') r = RegRestoreKeyA(k, a, 0);
         else if (*c == 'A') r = RegLoadAppKeyA(a, &app, KEY_ALL_ACCESS, 0, 0);
