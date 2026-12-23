@@ -1,4 +1,4 @@
-/* the files whose exports sweep111_oracle.c dumps: every DLL Titania implements (the names in TT_EXPORTS and src/ordinals.inc) */
+/* the files whose exports sweep111_oracle.c and sweep139_oracle.c dump: every DLL Titania implements (the names in TT_EXPORTS and src/ordinals.inc) */
 static const char *const g_dump_dlls[] = {
     "acledit.dll", "aclui.dll", "activeds.dll", "actxprxy.dll", "adsldp.dll", "adsldpc.dll", "advapi32.dll", "advpack.dll", "amdxc64.dll", "amsi.dll",
     "amstream.dll", "apphelp.dll", "appwiz.cpl", "appxdeploymentclient.dll", "atiadlxx.dll", "atl.dll", "atlthunk.dll", "atmlib.dll", "audioses.dll",
@@ -59,5 +59,7 @@ static const char *const g_dump_dlls[] = {
     "wminet_utils.dll", "wmiutils.dll", "wmp.dll", "wmvcore.dll", "wnaspi32.dll", "wofutil.dll", "wpc.dll", "wpcap.dll", "wpnapps.dll", "ws2_32.dll",
     "wscapi.dll", "wsdapi.dll", "wshom.ocx", "wsnmp32.dll", "wsock32.dll", "wtsapi32.dll", "wuapi.dll", "wuaueng.dll", "xaudio2_8.dll",
     "xaudio2_9.dll", "xaudio2_9redist.dll", "xinput1_1.dll", "xinput1_2.dll", "xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll", "xinputuap.dll",
+    /* question 104 */
+    "kernel.appcore.dll", "clipc.dll", "firewallapi.dll", "ism.dll", "dsrole.dll", "dxva2.dll", "security.dll", "icmp.dll",
     "xmllite.dll", "xolehlp.dll", "xpsprint.dll", "xpssvcs.dll",
 };

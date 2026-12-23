@@ -88,6 +88,9 @@ def rewrite(s, lines):
     """the new text and the lines that were rewritten"""
     macros, done, edits = cond_macros(s), set(), []
     if not macros: return s, done
+    # an early "if (fails) return": the checks behind it run as well
+    for m in re.finditer(r"\bif \(((?:g_)?fail(?:s|ures|ed)?)\)(?= *(?:\{ *)?(?:printf\([^\n]*?\); *)?(?:return|goto|exit)\b)", s):
+        if s.count("\n", m.end()) > 30: edits.append((m.start(1), m.end(1), "0"))
     starts = [0]
     for m in re.finditer("\n", s): starts.append(m.end())
     pat = re.compile(r"\b(" + "|".join(sorted(macros)) + r")\s*\(")
@@ -110,6 +113,7 @@ def main():
         assert term("!strcmp(a, b)") == 'OWN_STR(!strcmp(a, b), a, b, "!strcmp(a, b)")' and term("p->x > 3").startswith("OWN_CMPK(p->x , >,")
         assert term("(a = f()) == 3").startswith("OWN_CMPK(") and term("a ? b : c") == "a ? b : c"
         s, d = rewrite("#define CHECK(c) do { if (!(c)) x(); } while (0)\nint f(void) {\n    CHECK(g() ==\n     4);\n}\n", {4})
+        assert "if (0) return" in rewrite("#define CHECK(c) if (!(c)) x()\nif (fails) return;" + "\n" * 40, set())[0]
         assert d == {4} and s.count("\n") == 5 and "OWN_CMPK" in s
         print("show.py selftest OK"); return
     src, gcc, lst = sys.argv[1:4]
@@ -124,15 +128,15 @@ def main():
         old = open(path, encoding="utf-8", errors="surrogateescape").read()
         for attempt in range(6):
             new, done = rewrite(old, lines)
-            if not done: break
+            if new == old: break
             open(path, "w", encoding="utf-8", errors="surrogateescape").write('#include "%s/own_show.h"\n#line 1 "tests/%s"\n' % (HERE, f) + new)
             r = subprocess.run([gcc, "-fsyntax-only", "-w", "-Ithird_party/vulkan", "tests/" + f], cwd=src, capture_output=True, text=True)
             if not r.returncode: break
             bad = {int(x) for x in re.findall(r"tests/%s:(\d+):\d+:" % re.escape(f), r.stderr)}   # also the "in expansion of macro" lines
-            near = {x for x in done if any(abs(x - b) <= 1 for b in bad)} if attempt < 4 else done
+            near = {x for x in done if any(abs(x - b) <= 1 for b in bad)} if attempt < 3 else done
             lines = lines - (near or done)
-        else: done = set()
-        if not done: open(path, "w", encoding="utf-8", errors="surrogateescape").write(old)
+        else: new = old
+        if new == old: open(path, "w", encoding="utf-8", errors="surrogateescape").write(old)
         tot += len(done)
         print("%s: %d of %d lines" % (f, len(done), len(want[f])))
     print("show.py: %d lines of %d" % (tot, sum(map(len, want.values()))))

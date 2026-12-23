@@ -1374,6 +1374,7 @@ static void grp_openid(int arg)
     SetEvent(stop);
 }
 
+#ifndef PART_139     /* sweep139_oracle.c uses the export dump alone */
 static const Group groups[] = {
     { "sys_env", grp_env, 0, 0, 10000 },
     { "exports", grp_exports, 0, 0, 20000 },
@@ -1406,3 +1407,4 @@ static const Group groups[] = {
 };
 
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, (int)(sizeof groups / sizeof *groups), "q1440sys"); }
+#endif
