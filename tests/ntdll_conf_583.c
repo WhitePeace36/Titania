@@ -382,9 +382,12 @@ static void test_terminate_port(void)
             CHECK((DWORD)(ULONG_PTR)msg.m.Pid == GetCurrentProcessId() && msg.m.TotalLength >= sizeof(PORT_MESSAGE_));
             LONGLONG created = 0; FILETIME nowft; ULARGE_INTEGER now;
             memcpy(&created, &msg.m + 1, sizeof created);
-            GetSystemTimeAsFileTime(&nowft); now.LowPart = nowft.dwLowDateTime; now.HighPart = nowft.dwHighDateTime;
+            GetSystemTimePreciseAsFileTime(&nowft); now.LowPart = nowft.dwLowDateTime; now.HighPart = nowft.dwHighDateTime;
             CHECK(msg.m.DataLength >= sizeof created && created > 0 && (ULONGLONG)created <= now.QuadPart && now.QuadPart - (ULONGLONG)created < 600000000ull,
                   "CreateTime %lld (the thread's creation time)", (long long)created);
+            FILETIME tc, te, tk, tu;
+            CHECK(GetThreadTimes(th, &tc, &te, &tk, &tu) && created == ((LONGLONG)tc.dwHighDateTime << 32 | tc.dwLowDateTime),
+                  "CreateTime %lld, GetThreadTimes %lld", (long long)created, (long long)((LONGLONG)tc.dwHighDateTime << 32 | tc.dwLowDateTime));
         }
     }
     CHECK(connected && died, "connected %d, LPC_CLIENT_DIED %d", connected, died);

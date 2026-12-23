@@ -9043,3 +9043,13 @@ tests/fix_services_1440.sh     ^test_fix_services_1440\b
 src/taskschd_engine.cpp        ^test_fix_services_1440\b
 src/explorer.cpp               ^test_fix_services_1440\b
 src/spawn.cpp                  ^test_fix_services_1440\b
+src/process.cpp                ^test_thread_times_1440\b
+src/process_thread.cpp         ^test_thread_times_1440\b
+src/process_suspend.cpp        ^test_thread_times_1440\b
+src/kernel32_sysinfo.cpp       ^test_thread_times_1440\b
+src/spawn.cpp                  ^test_thread_times_1440\b
+src/proclist.cpp               ^test_thread_times_1440\b
+src/rstrtmgr.cpp               ^test_thread_times_1440\b
+src/thread_times.h             ^test_thread_times_1440\b
+src/thread_times.h             ^(wave_1359_hunt1_win11_nt_psapi|ntdll_conf_583|process|sync)\b
+tests/test_thread_times_1440.c ^test_thread_times_1440\b

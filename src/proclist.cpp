@@ -115,9 +115,7 @@ static void publish_page(const std::string &f)
     tt_handle_count_at(&p->handles);
 }
 
-/* a process's creation time (FILETIME): its start in /proc after the boot's wall-clock time (/proc/stat btime: the same
- * for every process, so a process's entry says the same whoever wrote it; bug: other processes were made "now" at
- * every query, after their own children); without a /proc of the namespace the time it is asked (an entry keeps it) */
+/* the boot's wall-clock time in whole seconds (/proc/stat btime): the same for every process, before every process */
 static uint64_t host_boot_ft(void)
 {
     static const uint64_t boot = [] {
@@ -131,10 +129,16 @@ static uint64_t host_boot_ft(void)
     }();
     return boot;
 }
+/* a process's creation time (FILETIME): as its creator took it (spawn.cpp), else its start in /proc after the boot (bugs:
+ * btime's whole seconds made it up to 1 s early, before a clock read that preceded CreateProcess: sweep119 273; other
+ * processes were made "now" at every query, after their own children); without a /proc of the namespace the time it is
+ * asked (an entry keeps it) */
 static uint64_t creation_time(pid_t pid)
 {
+    extern uint64_t tt_spawn_created_ft(DWORD pid);
+    if (uint64_t c = tt_spawn_created_ft((DWORD)pid)) return c;
     static const long hz = sysconf(_SC_CLK_TCK);
-    uint64_t boot = host_boot_ft();
+    uint64_t boot = tt_boot_filetime_100ns();
     uint64_t start = tt_proc_ours() ? tt_proc_start(pid) : 0;   /* clock ticks since boot, + 2 */
     if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
     return tt_now_ft100();

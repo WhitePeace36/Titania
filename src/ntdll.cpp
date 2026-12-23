@@ -24,6 +24,7 @@
 #include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"
+#include "thread_times.h"
 #include "nt_internal.h"
 #include "util/dos_wild.h"
 #include "fingerprint.h"
@@ -3865,14 +3866,18 @@ static bool self_process(HANDLE h)
     tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
     return r && tt_process_is_self(r.get());
 }
-/* CPU time on clock c in cycles of the reported processor clock (as QueryIdleProcessorCycleTime counts); 0: no clock */
-static uint64_t cpu_cycles(clockid_t c)
+/* CPU time in cycles of the reported processor clock (as QueryIdleProcessorCycleTime counts) */
+static uint64_t ts_cycles(struct timespec ts)
 {
-    struct timespec ts;
-    if (clock_gettime(c, &ts)) return 0;
     uint64_t mhz = tt_fp::cpu_mhz();
     if (!mhz) mhz = 1000;
     return (uint64_t)ts.tv_sec * mhz * 1000000ull + (uint64_t)ts.tv_nsec * mhz / 1000ull;
+}
+/* ... on clock c; 0: no clock */
+static uint64_t cpu_cycles(clockid_t c)
+{
+    struct timespec ts;
+    return clock_gettime(c, &ts) ? 0 : ts_cycles(ts);
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
@@ -5470,9 +5475,15 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
          * its tid (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)); bug: another thread got the TSC, a 3 GHz guess ours */
         uint64_t tsc = __builtin_ia32_rdtsc();
         pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-        uint64_t acc = t == tt_current() ? cpu_cycles(CLOCK_THREAD_CPUTIME_ID)
-                     : tid > 0 && !t->finished ? cpu_cycles((clockid_t)((~(unsigned)tid << 3) | 6u)) : 0;
-        TCTI info = { acc, t->finished ? 0ull : tsc };
+        const bool finished = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+        const tt_thread_end *end = tt_thread_end_of(t);
+        uint64_t acc = 0;
+        if (t == tt_current()) acc = cpu_cycles(CLOCK_THREAD_CPUTIME_ID);
+        else if (finished && end->cpu) {   /* an ended thread keeps its time (bug: 0); both parts were cut to microseconds: never below an earlier answer */
+            uint64_t v = end->kernel + end->user + 20u;
+            acc = ts_cycles({ (time_t)(v / 10000000u), (long)(v % 10000000u) * 100 });
+        } else if (tid > 0) acc = cpu_cycles((clockid_t)((~(unsigned)tid << 3) | 6u));
+        TCTI info = { acc, finished ? 0ull : tsc };
         memcpy(b, &info, sizeof info);
         return ST_SUCCESS;
     }

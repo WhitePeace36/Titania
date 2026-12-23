@@ -7,6 +7,8 @@
 #include "proclist.h"
 #include "nt_hook_call.h"
 #include "nt_io.h"
+#include "thread_times.h"
+#include <sys/resource.h>
 #include <unordered_map>
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
@@ -1306,6 +1308,8 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
          * close and drain its APC queues before signalling the handle so waiters see reserve objects released */
         tt_apc_drain_free(t);
+        static const struct rusage none = {};   /* (it never ran the program's code) */
+        tt_thread_end_stamp(t, &none);
         tt_object *o = t->handle_obj;
         tt_obj_lock(o);
         t->exit_code = code;
@@ -1321,6 +1325,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;
+            if (t == main_thread) { tt_thread_end_stamp(t, nullptr); tt_spawn_main_ending(t, code); }
             teardown = !tt_thread_terminated_at_exit(t, code);
         }
     }

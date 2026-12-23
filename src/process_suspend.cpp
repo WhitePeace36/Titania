@@ -2,6 +2,7 @@
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "process_internal.h"
 #include "util/unwind_lock.h"
+#include "thread_times.h"
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -2599,6 +2600,10 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
     }
     tt_teardown_exit_jmp = nullptr;
+    /* the program's code on it is done. (Bug: the parent heard of it only at the end; a process that ended meanwhile
+     * gave the thread its own exit code.) */
+    tt_thread_end_self(t);
+    tt_spawn_main_ending(t, t->exit_code);
     tt_dbg_thread_teardown(t);
     if (t->dr7) tt_dr_clear(t);
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);

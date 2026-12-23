@@ -27,6 +27,8 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include "nt_due.h"
+#include "thread_times.h"
+#include <sys/resource.h>
 #include "nt_hook_call.h"
 #include "proclist.h"
 #include <unistd.h>
@@ -3319,6 +3321,26 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     }
 }
 
+/* (bug: the exit time was the time of the first GetThreadTimes: sweep119 272, never after a clock read in between) */
+void tt_thread_end_stamp(tt_thread *t, const struct rusage *cpu)
+{
+    tt_thread_end *e = tt_thread_end_of(t);
+    if (e->exit_ft) return;   /* (TerminateThread before its start: it ended then) */
+    if (cpu) {
+        e->kernel = (uint64_t)cpu->ru_stime.tv_sec * 10000000ull + (uint64_t)cpu->ru_stime.tv_usec * 10u;
+        e->user = (uint64_t)cpu->ru_utime.tv_sec * 10000000ull + (uint64_t)cpu->ru_utime.tv_usec * 10u;
+        e->cpu = true;
+    }
+    uint64_t now = tt_now_ft100();   /* (GetSystemTimePreciseAsFileTime's clock) */
+    e->exit_ft = now >= t->create_time ? now : t->create_time;
+}
+void tt_thread_end_self(tt_thread *t)
+{
+    struct rusage ru = {};
+    getrusage(RUSAGE_THREAD, &ru);
+    tt_thread_end_stamp(t, &ru);
+}
+/* t: the calling thread */
 void tt_thread_finished(tt_thread *t)
 {
     tt_proclist_thread_remove((DWORD)t->tid);
@@ -3330,6 +3352,7 @@ void tt_thread_finished(tt_thread *t)
     if (t->reg_watches) tt_reg_thread_exit(t);
     tt_afd_thread_exit(t->serial);
     tt_apc_drain_free(t);
+    if (!tt_thread_end_of(t)->exit_ft) tt_thread_end_self(t);
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
@@ -3377,6 +3400,7 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
+    tt_thread_end_stamp(t, nullptr);
     if (!o) { t->exit_code = code; __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); return own; }
     olock(o);
     t->exit_code = code;

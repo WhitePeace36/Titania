@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "proclist.h"
+#include "thread_times.h"
 #include "module_lookup.h"
 #include <link.h>
 uint8_t *tt_peb;
@@ -1023,6 +1024,7 @@ void tt_thread_object_destroy(tt_object *o)
     if (!t) {   /* a child's primary thread (spawn.cpp): its process object */
         if (o->u.thread.rtoken) { tt_token_release(o->u.thread.rtoken); o->u.thread.rtoken = NULL; }   /* SetThreadToken's */
         if (o->u.thread.end_fd >= 0) close(o->u.thread.end_fd);   /* (never registered: the monitor holds a reference while it is) */
+        { extern void tt_spawn_forget_times(const tt_object *o); tt_spawn_forget_times(o); }
         if (o->u.thread.proc) tt_object_release(o->u.thread.proc);
         o->u.thread.proc = NULL;
         return;
@@ -1120,7 +1122,7 @@ static uint8_t *thread_block_alloc(void)
 /* NULL when out of memory */
 static tt_thread *thread_alloc(void)
 {
-    size_t sz = (sizeof(tt_thread) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
+    size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
     void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
     if (!blk) { tt_heap_free(exp); return NULL; }
@@ -2535,6 +2537,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
          * the listed, never-started thread the region is there to prevent) */
         /* never started: tt_thread_id callers (a snapshot waiting on it with the list lock held, which
          * thread_list_remove needs) stop waiting for its id */
+        tt_thread_end_stamp(t, nullptr);
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
         tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);
         if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);

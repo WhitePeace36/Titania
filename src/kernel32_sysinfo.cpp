@@ -5,9 +5,9 @@
 #include "util/endian.h"
 #include "util/secureboot.h"
 #include "nt_hook_call.h"
+#include "thread_times.h"
 #include <limits.h>
 #include <sys/auxv.h>
-#include <unordered_map>
 
 /* ------------------------------------------------------------------ system information */
 
@@ -822,22 +822,6 @@ static uint64_t boot_to_filetime(uint64_t since_boot)
 {
     return tt_boot_filetime_100ns() + since_boot;
 }
-static pthread_mutex_t thread_exit_ft_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uint64_t, uint64_t> thread_exit_ft_map;
-
-static uint64_t finished_thread_exit_ft(const tt_thread *thr, uint64_t cft)
-{
-    uint64_t key = thr->serial;   /* (not its address and creation time: the next thread can have both, and got the exit time of this one) */
-    tt::ScopedLock lk(thread_exit_ft_lock);
-    auto it = thread_exit_ft_map.find(key);
-    if (it != thread_exit_ft_map.end()) return it->second;
-    if (thread_exit_ft_map.size() >= 4096) thread_exit_ft_map.clear();
-    uint64_t now = tt_now_ft100();   /* (GetSystemTimePreciseAsFileTime's clock: sweep119 269-272) */
-    uint64_t eft = now >= cft ? now : cft;
-    thread_exit_ft_map[key] = eft;
-    return eft;
-}
-
 static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
     DWORD pid;
@@ -882,6 +866,16 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
     put_ft(c, alive ? tt_proclist_create_time_ft(pid) : 0); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
+/* taken as it ended (bug: its CPU times were 0, or those of a new thread with its id); false: it runs */
+static bool ended_thread_times(tt_thread *t, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
+{
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
+    const tt_thread_end *end = tt_thread_end_of(t);
+    uint64_t ut = end->user, kt = end->kernel, start;
+    if (!end->cpu) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)t->tid); proc_stat_times(path, &ut, &kt, &start); }
+    put_ft(c, t->create_time); put_ft(e, end->exit_ft); put_ft(k, kt); put_ft(u, ut);
+    return true;
+}
 static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
     if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -895,34 +889,28 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
-            uint64_t cft = 0, eft = 0, ut = 0, kt = 0, start = 0;
-            DWORD rtid = tt_rthread_tid(o.get());
-            char path[80]; snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)o->u.thread.proc->u.process.pid, (unsigned)rtid);
-            bool alive = rtid && proc_stat_times(path, &ut, &kt, &start);
-            if (alive) {
-                cft = boot_to_filetime(start);
-            } else if (o->u.thread.proc) {
-                extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
-                tt_spawn_get_times(o->u.thread.proc, &cft, &eft, &kt, &ut);
-            }
-            put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
+            extern void tt_rthread_times(tt_object *t, uint64_t ft[4]);   /* spawn.cpp */
+            uint64_t ft[4];
+            tt_rthread_times(o.get(), ft);
+            put_ft(c, ft[0]); put_ft(e, ft[1]); put_ft(k, ft[2]); put_ft(u, ft[3]);
             return TRUE;
         }
         thr = o->u.thread.t;
+        if (ended_thread_times(thr, c, e, k, u)) return TRUE;
         tid = (DWORD)__atomic_load_n(&thr->tid, __ATOMIC_ACQUIRE);
         if (tid == (DWORD)syscall(SYS_gettid)) self = true;
     }
     uint64_t ut = 0, kt = 0, start = 0;
     bool alive = false;
-    if (tid) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid); alive = proc_stat_times(path, &ut, &kt, &start); }
-    else {   /* created, not running yet: created now */
+    if (tid && !(self && thr && thr->create_time)) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid); alive = proc_stat_times(path, &ut, &kt, &start); }
+    if (tid && !alive && !self && ended_thread_times(thr, c, e, k, u)) return TRUE;   /* (it ended just now) */
+    if (!tid) {   /* created, not running yet: created now */
         struct timespec b; clock_gettime(CLOCK_BOOTTIME, &b);
         start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
     }
     if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     uint64_t cft = (thr && thr->create_time) ? thr->create_time : (alive ? boot_to_filetime(start) : 0);
-    uint64_t eft = (!self && thr && __atomic_load_n(&thr->finished, __ATOMIC_ACQUIRE)) ? finished_thread_exit_ft(thr, cft) : 0;
-    put_ft(c, cft); put_ft(e, eft); put_ft(k, kt); put_ft(u, ut);
+    put_ft(c, cft); put_ft(e, 0); put_ft(k, kt); put_ft(u, ut);
     return TRUE;
 }
 typedef struct { ULONGLONG ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; } IO_COUNTERS;

@@ -29,6 +29,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "thread_times.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <errno.h>
 #include <fcntl.h>
@@ -60,6 +61,17 @@ extern char **environ;
 extern char **tt_env;
 extern int tt_env_n;
 extern pthread_mutex_t tt_env_lock;
+
+/* behind the tt_spawn_shared of the page: FILETIMEs and 100 ns, written by whoever knows them. The creation time is
+ * taken once, right before the child starts: /proc has the start in clock ticks only, up to 10 ms early. */
+namespace {
+struct tt_spawn_times { uint64_t created, main_created, main_ended, main_kernel, main_user; };
+static_assert(sizeof(tt_spawn_times) == 40 && sizeof(tt_spawn_shared) % 8 == 0, "tt_spawn_times: one layout for both runtimes");
+tt_spawn_times *spawn_times(tt_spawn_shared *sh)
+{
+    return sh && sh->cmdline_off >= sizeof *sh + sizeof(tt_spawn_times) ? (tt_spawn_times *)(sh + 1) : nullptr;
+}
+}
 
 tt_spawn_shared *tt_spawn_info;
 static size_t spawn_info_mapped;
@@ -125,6 +137,7 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 static void monitor_start(void);
 static void monitor_add(tt_object *o);
 static void monitor_add_thread(tt_object *t);
+void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
 static void pending_rt_ops_clear(pid_t pid);
 static void process_finish(tt_object *o, bool from_monitor);
 bool tt_rthread_ended(tt_object *t, DWORD *code);
@@ -187,15 +200,17 @@ struct proc_times_rec {
 pthread_mutex_t proc_times_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const tt_object *, proc_times_rec> proc_times_map;
 
-bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft)
+bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint64_t *create_ft, DWORD tid = 0 /* one thread */)
 {
     char path[64];
-    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
-    FILE *f = fopen(path, "re");
-    if (!f) return false;
+    if (tid) snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)pid, (unsigned)tid);
+    else snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
     char buf[1024];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
+    ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
     buf[n] = 0;
     const char *p = strrchr(buf, ')');
     if (!p || !p[1]) return false;
@@ -208,7 +223,7 @@ bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint
     if (ut_100ns) *ut_100ns = ut * 10000000ull / (unsigned long long)hz;
     if (kt_100ns) *kt_100ns = st * 10000000ull / (unsigned long long)hz;
     if (create_ft) {
-        uint64_t ft = ::tt_proclist_create_time_ft((DWORD)pid);
+        uint64_t ft = tid ? 0 : ::tt_proclist_create_time_ft((DWORD)pid);
         *create_ft = ft ? ft : (tt_boot_filetime_100ns() + start_ticks * 10000000ull / (unsigned long long)hz);
     }
     return true;
@@ -247,6 +262,13 @@ tt_object *find_process(DWORD pid, bool ended)
     }
     return nullptr;
 }
+}
+/* when CreateProcess made this process or a child of ours that runs (FILETIME), 0: not known */
+uint64_t tt_spawn_created_ft(DWORD pid)
+{
+    tt::Ref o(pid == (DWORD)getpid() ? nullptr : find_process(pid, false));
+    tt_spawn_times *ts = spawn_times(pid == (DWORD)getpid() ? tt_spawn_info : o ? o->u.process.shared : nullptr);
+    return ts ? ts->created : 0;
 }
 bool tt_spawn_is_relative(DWORD pid)
 {
@@ -1145,6 +1167,7 @@ void tt_spawn_main_started(DWORD tid, void *teb)
         tt_self_thr_sd_adopt(tt_current()->serial, (const BYTE *)tt_spawn_info + tt_spawn_info->thr_sd_off, tt_spawn_info->thr_sd_size);
     }
     if (!main_shared()) return;
+    if (tt_spawn_times *ts = spawn_times(tt_spawn_info)) __atomic_store_n(&ts->main_created, tt_current()->create_time, __ATOMIC_RELEASE);
     tt_spawn_info->main_teb = (uint64_t)(uintptr_t)teb;
     __atomic_store_n(&tt_spawn_info->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
     futex(&tt_spawn_info->main_tid, FUTEX_WAKE, INT32_MAX);   /* CreateProcess waits for it */
@@ -1231,15 +1254,24 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
     memcpy(start, sh->ctx, sizeof *start);
     return true;
 }
-/* the thread ended and the process lives on (or is about to end with that code): the parent's handle is signalled */
-void tt_spawn_main_ended(DWORD code)
+/* the thread ends: its code and times (from here on the end of the process does not change them) */
+void tt_spawn_main_ending(tt_thread *t, DWORD code)
 {
     if (!main_shared()) return;
     tt_spawn_shared *sh = tt_spawn_info;
-    if (__atomic_exchange_n(&sh->main_state, TT_MAIN_ENDED, __ATOMIC_ACQ_REL) == TT_MAIN_ENDED) return;
-    sh->main_exit_code = code;   /* (read by the parent once the pipe says so) */
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED) return;
+    if (tt_spawn_times *ts = spawn_times(sh)) {
+        const tt_thread_end *e = tt_thread_end_of(t);
+        ts->main_ended = e->exit_ft; ts->main_kernel = e->kernel; ts->main_user = e->user;
+    }
+    sh->main_exit_code = code;   /* (before the state that makes it valid) */
+    __atomic_store_n(&sh->main_state, TT_MAIN_ENDED, __ATOMIC_RELEASE);
     futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
+}
+/* it ended, as far as anybody can tell, and the process lives on (or is about to end): the parent's handle is signalled */
+void tt_spawn_main_ended(DWORD)
+{
+    if (!main_shared()) return;
     int fd = __atomic_exchange_n(&main_end_fd, -1, __ATOMIC_ACQ_REL);
     if (fd >= 0) { ssize_t r; do { r = write(fd, "e", 1); } while (r < 0 && errno == EINTR); (void)r; close(fd); }
 }
@@ -1278,6 +1310,10 @@ static void jobs_process_exited(tt_object *o, DWORD code);
 static void rthread_signal(tt_object *t, DWORD code)
 {
     tt_obj_lock(t);
+    if (!t->u.thread.ended && t->u.thread.byid) {   /* (a primary thread's end is in the page) */
+        tt::ScopedLock lk(proc_times_lock);
+        proc_times_map[t].exit_ft = tt_now_ft100();
+    }
     if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
     tt_obj_unlock(t);
 }
@@ -1324,12 +1360,7 @@ static void rthread_end_seen(tt_object *t)
         tt_object_release(t);
         return;
     }
-    tt_obj_lock(p);
-    if (!p->u.process.exited) { p->u.process.main_thread = t; tt_obj_unlock(p); return; }   /* the process monitor finishes it */
-    DWORD code = p->u.process.status;
-    tt_obj_unlock(p);
-    rthread_signal(t, code);
-    tt_object_release(t);
+    tt_object_release(t);   /* it ends with its process: process_finish signals it */
 }
 /* Reap and publish a process object's exit once, coordinated between monitor_main and synchronous callers
  * (tt_spawn_sync_exited / tt_object_export) via tt_obj_lock(o) so waitid runs once without losing si_status
@@ -1366,8 +1397,8 @@ static void process_finish(tt_object *o, bool from_monitor)
         tt_object_release(o);
         return;
     }
-    uint64_t stat_ut = 0, stat_kt = 0, stat_cft = 0;
-    bool have_stat = read_pid_stat_times(o->u.process.pid, &stat_ut, &stat_kt, &stat_cft);
+    uint64_t stat_ut = 0, stat_kt = 0;
+    bool have_stat = read_pid_stat_times(o->u.process.pid, &stat_ut, &stat_kt, nullptr);
     siginfo_t si = {};
     struct rusage ru = {};
     int wr;
@@ -1397,7 +1428,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         uint64_t ru_kt = (uint64_t)ru.ru_stime.tv_sec * 10000000ull + (uint64_t)ru.ru_stime.tv_usec * 10ull;
         tt::ScopedLock lk(proc_times_lock);
         proc_times_rec &rec = proc_times_map[o];
-        if (!rec.create_ft) rec.create_ft = have_stat && stat_cft ? stat_cft : exit_ft;
+        if (!rec.create_ft) rec.create_ft = exit_ft;   /* (process_object has it) */
         rec.exit_ft = exit_ft >= rec.create_ft ? exit_ft : rec.create_ft;
         if (have) {
             rec.user_100ns = ru_ut >= stat_ut ? ru_ut : stat_ut;
@@ -1410,26 +1441,30 @@ static void process_finish(tt_object *o, bool from_monitor)
     /* Post job exit completions BEFORE signaling process waiters (Win11: WaitForSingleObject(hProcess)
      * followed by GetQueuedCompletionStatus(..., 0) sees JOB_OBJECT_MSG_EXIT_PROCESS immediately).
      * Keep reaping=true while unlocked so concurrent job_attach_locked / callers synchronize without
-     * violating job_lock -> tt_obj_lock order. Read main_thread only alongside exited=true so
-     * rthread_end_seen() cannot store a new main_thread into an already-cleared slot. */
+     * violating job_lock -> tt_obj_lock order. */
     o->u.process.status = code;
     o->u.process.reaping = true;
+    tt_object *mt = o->u.process.main_thread;
+    o->u.process.main_thread = NULL;
     tt_obj_unlock(o);
     /* before a waiter runs: a program may end at once after its wait, and the line with it */
     if (have && si.si_code != CLD_EXITED)   /* waitid: si_status is WTERMSIG, CLD_DUMPED is WCOREDUMP */
         TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
     else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
     jobs_process_exited(o, code);
+    /* its threads end before it does; the primary one with a code of its own if it ended first */
+    if (mt) {
+        const tt_spawn_shared *sh = o->u.process.shared;
+        rthread_signal(mt, __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : code);
+        tt_object_release(mt);
+    }
     tt_obj_lock(o);
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
     o->u.process.reaping = false;
-    tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
-    o->u.process.main_thread = NULL;
     __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-    if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
     pending_rt_ops_clear(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
@@ -1471,6 +1506,10 @@ static void monitor_add(tt_object *o)
 /* watches the end pipe of a child's primary thread; takes a reference for the monitor */
 static void monitor_add_thread(tt_object *t)
 {
+    if (t->u.thread.byid) {   /* nothing of it is left once it has ended */
+        uint64_t cft = 0, ut = 0, kt = 0;
+        if (read_pid_stat_times(t->u.thread.proc->u.process.pid, &ut, &kt, &cft, t->u.thread.tid)) tt_spawn_note_times(t, cft, kt, ut);
+    }
     __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
     struct epoll_event ev = {}; ev.events = EPOLLIN; ev.data.ptr = t;   /* (EPOLLHUP is always reported) */
     if (epoll_ctl(monitor_epoll, EPOLL_CTL_ADD, t->u.thread.end_fd, &ev)) {
@@ -1498,18 +1537,52 @@ bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, ui
     auto it = proc_times_map.find(o);
     if (it == proc_times_map.end()) {
         if (!exited) return false;
-        uint64_t now = tt_now_ft100();
-        if (create_ft) *create_ft = now;
-        if (exit_ft) *exit_ft = now;
-        if (kernel_100ns) *kernel_100ns = 0;
-        if (user_100ns) *user_100ns = 0;
-        return true;
+        it = proc_times_map.emplace(o, proc_times_rec{ tt_now_ft100(), 0, 0, 0 }).first;
     }
+    if (exited && !it->second.exit_ft) it->second.exit_ft = tt_now_ft100();   /* (nobody saw it end; the same at every query) */
     if (create_ft) *create_ft = it->second.create_ft;
-    if (exit_ft) *exit_ft = exited ? (it->second.exit_ft ? it->second.exit_ft : tt_now_ft100()) : 0;
+    if (exit_ft) *exit_ft = it->second.exit_ft;
     if (kernel_100ns) *kernel_100ns = it->second.kernel_100ns;
     if (user_100ns) *user_100ns = it->second.user_100ns;
     return exited;
+}
+
+/* GetThreadTimes on a thread of another process: created, ended (FILETIME), kernel and user time (100 ns).
+ * shortcut: a thread that ended with its process shows the process's CPU time, and one opened by its id what the last
+ * query saw: take it as it ends when a program looks at that. */
+void tt_rthread_times(tt_object *t, uint64_t ft[4])
+{
+    tt_object *p = t->u.thread.proc;
+    uint64_t pt[4] = {}, cft = 0, ut = 0, kt = 0;
+    bool dead = tt_spawn_get_times(p, &pt[0], &pt[1], &pt[2], &pt[3]);
+    if (!pt[0]) pt[0] = ::tt_proclist_create_time_ft((DWORD)p->u.process.pid);
+    DWORD tid = tt_rthread_tid(t);
+    const bool ended = tt_rthread_ended(t, NULL);
+    const bool live = !dead && tid && read_pid_stat_times(p->u.process.pid, &ut, &kt, &cft, tid);
+    tt_spawn_times rec = {};
+    if (!t->u.thread.byid) {
+        tt_spawn_shared *sh = p->u.process.shared;
+        const tt_spawn_times *ts = spawn_times(sh);
+        if (ts) rec.main_created = __atomic_load_n(&ts->main_created, __ATOMIC_ACQUIRE);
+        if (ts && ended && __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED) rec = *ts;
+    } else {
+        if (live) tt_spawn_note_times(t, cft, kt, ut);
+        tt::ScopedLock lk(proc_times_lock);
+        auto it = proc_times_map.find(t);
+        if (it != proc_times_map.end()) rec = { 0, it->second.create_ft, it->second.exit_ft, it->second.kernel_100ns, it->second.user_100ns };
+    }
+    if (!rec.main_created) rec.main_created = cft;
+    ft[0] = std::max(rec.main_created, pt[0]);   /* (a start from /proc is up to 10 ms early) */
+    ft[1] = !ended ? 0 : rec.main_ended && !(dead && rec.main_ended > pt[1]) ? rec.main_ended : pt[1];
+    ft[1] = ended ? std::max(ft[1], ft[0]) : 0;
+    if (t->u.thread.byid || rec.main_kernel | rec.main_user) { ft[2] = rec.main_kernel; ft[3] = rec.main_user; }
+    else if (live) { ft[2] = kt; ft[3] = ut; }
+    else { ft[2] = pt[2]; ft[3] = pt[3]; }
+}
+void tt_spawn_forget_times(const tt_object *o)
+{
+    tt::ScopedLock lk(proc_times_lock);
+    proc_times_map.erase(o);
 }
 
 void tt_process_object_destroy(tt_object *o)
@@ -1518,10 +1591,7 @@ void tt_process_object_destroy(tt_object *o)
         tt::ScopedLock l(process_objects_lock);
         for (tt_object *&p : process_objects) if (p == o) { p = process_objects.back(); process_objects.pop_back(); break; }
     }
-    {
-        tt::ScopedLock lk(proc_times_lock);
-        proc_times_map.erase(o);
-    }
+    tt_spawn_forget_times(o);
     pending_rt_ops_clear(o->u.process.pid);
     proc_shared_fd_drop(o);
     free(o->u.process.image);
@@ -2174,7 +2244,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
     /* the shared page */
-    uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
+    uint32_t hdr = (sizeof(tt_spawn_shared) + sizeof(tt_spawn_times) + 15) & ~15u;
     uint32_t inh_off = (hdr + (uint32_t)(opt.cmd.size() + 1) * 2 + (uint32_t)opt.envb.size() * 2 + 7) & ~7u;
     uint32_t r2_size = opt.reserved2 && opt.reserved2_size ? opt.reserved2_size : 0;
     uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
@@ -2409,6 +2479,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     DWORD child_il = tok_size ? tt_token_blob_il(tok_blob.data(), tok_size) : 0;
     if (!child_il) child_il = (sh->flags & TT_SPAWN_ELEVATED) ? 12288u : 8192u;
     pthread_mutex_lock(&child_il_lock);
+    const uint64_t created = spawn_times(sh)->created = tt_now_ft100();
     int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
     if (!r) child_il_record_locked(pid, child_il);
     pthread_mutex_unlock(&child_il_lock);
@@ -2445,18 +2516,16 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = opt.ctrl_console;
-    process_object_list(o);
-    monitor_add(o);
+    { tt::ScopedLock lk(proc_times_lock); proc_times_map[o].create_ft = created; }
     /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
      * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
     t->u.thread.proc = o; t->u.thread.end_fd = end_pipe[0]; end_pipe[0] = -1;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the thread object's */
-    if (t->u.thread.end_fd >= 0) monitor_add_thread(t);
-    else {   /* no pipe (out of descriptors): it ends with the process */
-        tt_obj_lock(o);
-        if (!o->u.process.exited) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); o->u.process.main_thread = t; tt_obj_unlock(o); }
-        else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
-    }
+    __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);   /* the process object's, until the process ends (process_finish) */
+    o->u.process.main_thread = t;
+    process_object_list(o);
+    monitor_add(o);
+    if (t->u.thread.end_fd >= 0) monitor_add_thread(t);   /* (no pipe, out of descriptors: it ends with the process) */
     t->u.thread.tid = main_tid_wait(o);
     tt_proclist_register_child(pid, t->u.thread.tid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str(), (sh->flags & TT_SPAWN_SESSION0) != 0,
                                opt.attr_ppid ? opt.attr_ppid : (DWORD)getpid());
@@ -3354,6 +3423,7 @@ BOOL tt_rthread_terminate(tt_object *t, DWORD code)
          * the monitor finds TT_MAIN_ENDED) */
         if (__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_ENDED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             sh->main_exit_code = code;   /* (after the CAS: a thread that ended by itself keeps its code; the monitor reads it after the pipe) */
+            if (tt_spawn_times *ts = spawn_times(sh)) ts->main_ended = tt_now_ft100();
             __atomic_thread_fence(__ATOMIC_RELEASE);
             futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
             if (tt_spawn_claim_exit(sh, code) && p->u.process.pidfd >= 0) pidfd_kill(p->u.process.pidfd, SIGKILL);

@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+extern uint64_t tt_proclist_create_time_ft(DWORD pid);   /* proclist.cpp */
 
 namespace {
 
@@ -264,7 +265,7 @@ static bool read_proc_stat(pid_t pid, ProcStatInfo &info)
     return true;
 }
 
-/* Matches src/kernel32_sysinfo.cpp's boot_to_filetime so GetProcessTimes matches RM_UNIQUE_PROCESS */
+/* a process's start as /proc has it (up to 10 ms before GetProcessTimes' creation time): to tell a pid's next process */
 static RM_FILETIME_ ticks_to_filetime(uint64_t start_ticks)
 {
     long hz = sysconf(_SC_CLK_TCK);
@@ -612,7 +613,9 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
         DiscoveredApp da = {};
         da.info.Process.dwProcessId = (DWORD)pid;
         if (same_alive) {
-            da.info.Process.ProcessStartTime = ticks_to_filetime(psi.start_ticks);
+            /* what GetProcessTimes says of it (bug: another source, up to 1 s apart) */
+            const uint64_t created = tt_proclist_create_time_ft((DWORD)pid);
+            da.info.Process.ProcessStartTime = created ? u64_to_ft(created) : ticks_to_filetime(psi.start_ticks);
             da.is_self = (pid == self_pid);
             da.app_name = tt_process_image_name((DWORD)pid);
             da.exe_unix = proc_exe_unix_path(pid);

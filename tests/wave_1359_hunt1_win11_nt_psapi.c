@@ -298,8 +298,8 @@ static void test_thread_last_and_times(void)
         CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "sleeper thread");
         if (!th) break;
         FILETIME c, e, k, u, now;
+        GetSystemTimePreciseAsFileTime(&now);   /* before the first query: it does not make the time */
         CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(sleeper)");
-        GetSystemTimePreciseAsFileTime(&now);
         CHECK(CompareFileTime(&e, &now) <= 0, "exit time %lu:%lu after the system time %lu:%lu",
               e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
         CloseHandle(th);
@@ -312,9 +312,9 @@ static void test_thread_last_and_times(void)
         CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "short thread");
         if (!th) break;
         FILETIME c, e, k, u, now, tick;
+        GetSystemTimePreciseAsFileTime(&now);   /* before the first query, as above */
         CHECK(GetThreadTimes(th, &c, &e, &k, &u), "GetThreadTimes(short)");
         GetSystemTimeAsFileTime(&tick);
-        GetSystemTimePreciseAsFileTime(&now);
         ahead += CompareFileTime(&e, &tick) > 0;
         CHECK(CompareFileTime(&c, &now) <= 0 && CompareFileTime(&e, &now) <= 0 && CompareFileTime(&e, &c) >= 0,
               "round %d: created %lu, ended %lu, the precise system time is %lu", i, c.dwLowDateTime, e.dwLowDateTime, now.dwLowDateTime);
@@ -335,8 +335,9 @@ static void test_thread_last_and_times(void)
         CHECK(ok, "CreateProcess (%lu)", GetLastError());
         if (!ok) break;
         FILETIME c, e, k, u, now;
-        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetProcessTimes(pi.hProcess, &c, &e, &k, &u), "GetProcessTimes(ended)");
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0, "wait");
         GetSystemTimePreciseAsFileTime(&now);
+        CHECK(GetProcessTimes(pi.hProcess, &c, &e, &k, &u), "GetProcessTimes(ended)");
         CHECK(CompareFileTime(&e, &now) <= 0, "process exit time %lu:%lu after the system time %lu:%lu",
               e.dwHighDateTime, e.dwLowDateTime, now.dwHighDateTime, now.dwLowDateTime);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
