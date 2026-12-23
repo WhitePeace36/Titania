@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
+
 using UINT8  = uint8_t;
 using INT8   = int8_t;
 using UINT16 = uint16_t;
@@ -1124,17 +1126,16 @@ public:
                 if (it != inflight_.end()) {
                     j = it->second;
                     inflight_.erase(it);
-                }
-            }
-            if (j) {
-                {
+                    /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
+                     * finds the request (bug: Close waited for ever) */
                     tt::ScopedLock jl(j->mu);
                     j->hr = res.Result;
                     j->done = true;
                     pthread_cond_signal(&j->cv);
                 }
-                j->release();
             }
+            if (int ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED)) usleep((useconds_t)ms * 1000u);
+            if (j) j->release();
         }
         return S_OK;
     }

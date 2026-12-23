@@ -2077,6 +2077,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
  * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
  * op 24: the delay of op 21 that no CreateThread has taken yet; 0: one sleeps in it, or did.
  * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error.
+ * op 65: from now on DirectStorage's SetRequestResults sleeps arg ms for each result, right after it let go of its queue; 0.
  * op 50: sleeps arg ms with xmm6-15 overwritten (x64: in host code, saved by this function's prologue as any ms_abi
  *       export that calls SysV code does); 0x5A5A5A5A00000000 | arg, a 64-bit result (i386: in edx:eax). */
 extern "C" unsigned tt_susp_ret_probe(void);
@@ -2280,6 +2281,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 52) return masked_calls_test(arg);
     if (op == 56) { struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 }; while (nanosleep(&ts, &ts) && errno == EINTR) { } return 0; }   /* a wait that nobody knows (kuser.cpp) */
     if (op == 55) return host_deep(arg);
+    if (op == 65) { extern int tt_ds_result_pause_ms; __atomic_store_n(&tt_ds_result_pause_ms, (int)arg, __ATOMIC_RELAXED); return 0; }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
