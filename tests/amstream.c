@@ -524,9 +524,9 @@ static void test_async(void)
     IPin_EndOfStream(pin);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "an old end of stream completed the new run");
-    /* fails until Windows 11 has answered whether the event comes without SupportSeeking */
+    /* the event does not come without SupportSeeking (Windows 11 26100, run 17 part R, q1440.eos.event.*.no_SupportSeeking.*) */
     CHECK_HR(IPin_EndOfStream(pin), S_OK);
-    if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
+    if (eos) CHECK(WaitForSingleObject(eos, 200) == WAIT_TIMEOUT, "end-of-stream event without SupportSeeking");
     CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
     /* it comes after a successful SupportSeeking (Wine's amstream.c:7896 to 7945, which pass on 26100) */
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);

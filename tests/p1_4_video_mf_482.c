@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "raises.h"
 
 static int g_failures = 0;
 
@@ -314,11 +315,10 @@ static void test_evr_classes_and_exports(void)
             CHECK(p2(NULL, &T_IID_IDirect3DDevice9, &T_IID_IMFVideoPresenter, NULL) == E_POINTER, "MFCreateVideoPresenter2 NULL out");
         }
         if (ota) {
-            /* C1 regression: evr!MFCreateVideoOTA@8 */
+            /* C1 regression: evr!MFCreateVideoOTA@8. Windows 11 26100 raises for both, both arches (own-tests run, these lines) */
             void *tmp = (void *)0x55;
-            hr = ota(&T_IID_IUnknown, &tmp);
-            CHECK(hr == E_NOTIMPL && tmp == NULL, "MFCreateVideoOTA@8 hr=0x%08lx", (unsigned long)hr);
-            CHECK(ota(&T_IID_IUnknown, NULL) == E_POINTER, "MFCreateVideoOTA@8 NULL out");
+            CHECK(RAISES_AV(ota(&T_IID_IUnknown, &tmp)), "MFCreateVideoOTA@8 raises");
+            CHECK(RAISES_AV(ota(&T_IID_IUnknown, NULL)), "MFCreateVideoOTA@8 NULL out raises");
         }
         if (dreg) CHECK(dreg() == S_OK, "evr!DllRegisterServer");
         if (dunreg) CHECK(dunreg() == S_OK, "evr!DllUnregisterServer");

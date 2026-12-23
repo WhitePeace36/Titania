@@ -1035,7 +1035,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) {
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IActivationFactory) {   /* not agile on Windows */
             *out = static_cast<tt::IActivationFactory *>(this);
             return S_OK;
         }

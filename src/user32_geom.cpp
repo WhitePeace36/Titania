@@ -1143,7 +1143,6 @@ static void async_fg_run(void *arg)
         if (cur_a == h) set_thread_active(w, NULL);
         HWND old_f = bg_focus_swap_queue((DWORD)me->tid, NULL);
         if (w && !w->destroyed) {
-            w->flash_state = 0;
             send_notify(h, WM_NCACTIVATE, FALSE, 0);
             w = tt_window_get(h);
             if (w && !w->destroyed)
@@ -1277,7 +1276,6 @@ retry:
     bool had_prev = (pw && !pw->destroyed);
     bool async_deact_prev = had_prev && nw && !same_q && pw->thread && pw->thread != me && !pw->destroying;
     if (had_prev && !async_deact_prev) {
-        pw->flash_state = 0;
         set_thread_active(pw, NULL);
         if (!pw->destroying || pw->thread != tt_current()) {
             send_notify(prev, WM_NCACTIVATE, FALSE, same_thread ? (LPARAM)nh : 0);
@@ -1403,7 +1401,6 @@ retry:
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     }
-    nw->flash_state = 0;
     send_notify(nh, WM_NCACTIVATE, TRUE, same_thread ? (LPARAM)prev : 0);
     nw = tt_window_get(nh);
     if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
@@ -2173,30 +2170,35 @@ static WINAPI TT_NOSP HWND tt_GetCapture(void)
 /* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
  * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
  * user goes to the window; it cannot be stopped from here (FLASHW_STOP does nothing) and the count and
- * rate are the compositor's. Nothing is asked for the active window. Returns whether the window was
- * drawn active before the call (Windows: the caption state). */
+ * rate are the compositor's. Nothing is asked for the active window.
+ * Returns 0x8000 when the caption was "on" before the call, else 0 (Windows 11, never 1). flash_state: 0 no flashing,
+ * FLASH_OFF or FLASH_ON, with FLASH_HALF after an odd number of calls and FLASH_OVER when the count is used up (the next call
+ * only ends it and returns 0). FLASHW_CAPTION starts as if the caption was on. Not sent: a WM_NCACTIVATE per call. */
+enum : uint8_t { FLASH_OFF = 1, FLASH_ON = 2, FLASH_OVER = 4, FLASH_HALF = 8 };
 struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
-static BOOL flash(HWND h, bool on, bool toggle)
+static BOOL flash(HWND h, DWORD flags, UINT count)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_window *top = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
     bool active = top && active_hwnd == top->hwnd;
-    bool prev = w->flash_state ? (w->flash_state == 2) : active;
-    if (on) {
-        w->flash_state = toggle ? (prev ? 1 : 2) : 2;
-        if (top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
-    } else {
-        w->flash_state = 0;
-    }
-    return prev;
+    if (flags && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
+    uint8_t st = w->flash_state;
+    bool prev = st ? st & FLASH_ON : active || (flags & 1 /* FLASHW_CAPTION */);
+    if (!flags && !count) { w->flash_state = 0; return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
+    if (st & FLASH_OVER) { w->flash_state = 0; return 0; }
+    w->flash_state = (uint8_t)(prev ? FLASH_OFF : FLASH_ON);
+    if (!(st & FLASH_HALF)) w->flash_state |= FLASH_HALF;
+    else if (flags & 8 /* FLASHW_TIMERNOFG's own bit */) w->flash_state = 0;
+    else if (count == 1) w->flash_state |= FLASH_OVER;
+    return prev ? 0x8000 : 0;
 }
-static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert != FALSE, true); }
+static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1); }
 static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
 {
     if (!f || !tt_mem_readable(f, sizeof *f)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return flash(f->hwnd, f->dwFlags != 0, true);
+    return flash(f->hwnd, f->dwFlags, f->uCount);
 }
 /* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
  * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released

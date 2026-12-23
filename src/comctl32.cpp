@@ -1333,6 +1333,7 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (lp) b.fStyle &= ~0x0008u /* RBBS_HIDDEN */;
         else b.fStyle |= 0x0008u;
         if (b.hwndChild && pSw) pSw(b.hwndChild, lp ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+        rebar_layout(h, rs, true, true);   /* the other bands move up (bug: a hidden band kept its row) */
         return TRUE;
     }
     case 0x0407 /* RB_SETPARENT */:

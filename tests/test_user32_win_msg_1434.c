@@ -354,11 +354,44 @@ static void test_geom_rgn_flash_find(HINSTANCE inst)
     CHECK(PeekMessageW(&msg, w, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE),
           "ReleaseCapture should post WM_MOUSEMOVE");
 
-    /* FlashWindow toggles state (active window starts lit: TRUE -> FALSE -> TRUE) */
+    /* FlashWindow(Ex): 0x8000 when the caption was on before the call, else 0. All sequences as recorded on Windows 11 26100
+     * (run 3, sweep112 flash.*, x64 = x86): w active, then w inactive */
+    static const struct { DWORD flags; UINT count; const char *on[2]; } seq[] = {   /* four calls, then FLASHW_STOP twice */
+        { 0, 0, { "111111", "000000" } },  { 0, 3, { "101011", "010100" } },  { 1, 0, { "101011", "101010" } },
+        { 1, 3, { "101011", "101010" } },  { 2, 0, { "101011", "010100" } },  { 2, 3, { "101011", "010100" } },
+        { 3, 0, { "101011", "101010" } },  { 3, 3, { "101011", "101010" } },  { 4, 0, { "101011", "010100" } },
+        { 4, 3, { "101011", "010100" } },  { 7, 0, { "101011", "101010" } },  { 7, 3, { "101011", "101010" } },
+        { 12, 0, { "101011", "010100" } }, { 12, 3, { "101011", "010100" } }, { 15, 0, { "101011", "101000" } },
+        { 15, 3, { "101011", "101000" } }, { 16, 0, { "000011", "000000" } }, { 16, 3, { "000011", "000000" } } };
+    HWND other = NULL;
+    for (int in = 0; in < 2; in++) {
+        if (in) other = CreateWindowExW(0, L"W1434Probe", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 0, 80, 80, NULL, NULL, inst, NULL);
+        CHECK((GetActiveWindow() == w) == !in, "FlashWindow: wrong active window");
+        for (size_t i = 0; i < sizeof seq / sizeof *seq; i++) {
+            char got[7] = "";
+            DWORD err = 0;
+            for (int k = 0; k < 6; k++) {
+                FLASHWINFO fi = { sizeof fi, w, k < 4 ? seq[i].flags : FLASHW_STOP, k < 4 ? seq[i].count : 0, 200 };
+                SetLastError(0xdead);
+                BOOL r = FlashWindowEx(&fi);
+                if (!k) err = GetLastError();
+                got[k] = r == 0x8000 ? '1' : r ? '?' : '0';
+            }
+            CHECK(!strcmp(got, seq[i].on[in]) && err == (seq[i].flags == 16 ? ERROR_INVALID_PARAMETER : 0xdead),
+                  "FlashWindowEx flags %lu count %u inactive %d: %s, error %lu", (unsigned long)seq[i].flags, seq[i].count, in, got, (unsigned long)err);
+        }
+        for (int i = 0; i < 8; i++) {   /* the bits of i: three bInvert arguments */
+            BOOL f0 = FlashWindow(w, i >> 2), f1 = FlashWindow(w, i >> 1 & 1), f2 = FlashWindow(w, i & 1);
+            BOOL first = !in || i >> 2;
+            CHECK(f0 == (first ? 0x8000 : 0) && f1 == (first ? 0 : 0x8000) && f2 == 0, "FlashWindow inverts %d inactive %d: %d,%d,%d", i, in, f0, f1, f2);
+        }
+    }
+    /* a change of the active window does not end it (flash.sequence.inactive.invert_then_activate) */
     BOOL f0 = FlashWindow(w, TRUE);
-    BOOL f1 = FlashWindow(w, TRUE);
-    BOOL f2 = FlashWindow(w, FALSE);
-    CHECK(f0 == TRUE && f1 == FALSE && f2 == TRUE, "FlashWindow state mismatch: %d,%d,%d", f0, f1, f2);
+    SetActiveWindow(w);
+    BOOL f1 = FlashWindow(w, TRUE), f2 = FlashWindow(w, FALSE);
+    CHECK(f0 == 0x8000 && f1 == 0 && f2 == 0, "FlashWindow over an activation: %d,%d,%d", f0, f1, f2);
+    DestroyWindow(other);
 
     /* GetLastActivePopup recursive owner chain */
     HWND o1 = CreateWindowExW(0, L"W1434Probe", L"o1", WS_POPUP | WS_VISIBLE, 0, 0, 80, 80, w, NULL, inst, NULL);

@@ -337,10 +337,12 @@ static WINAPI BOOL tt_DestroyMenu(HMENU h)
     return TRUE;
 }
 /* Where a new item really goes: before the system buttons at the end of a bar (bitmaps HBMMENU_SYSTEM 1 to
- * HBMMENU_MBAR_CLOSE_D 6 stay rightmost on Windows, whatever their ID: Wine user32:menu test_InsertMenu) */
+ * HBMMENU_MBAR_CLOSE_D 6 stay rightmost on Windows, whatever their ID: Wine user32:menu test_InsertMenu); the system
+ * icon only with MF_HELP */
 static size_t insert_at(const menu *m, size_t at)
 {
-    while (at > 0 && (m->items[at - 1].type & 0x4000 /* MF_HELP */) && (INT_PTR)m->items[at - 1].bmp >= 1 && (INT_PTR)m->items[at - 1].bmp <= 7) at--;
+    auto stays_last = [](const auto &i) { INT_PTR b = (INT_PTR)i.bmp; return b >= 1 && b <= 7 && (b != 1 || (i.type & 0x4000 /* MF_HELP */)); };
+    while (at > 0 && stays_last(m->items[at - 1])) at--;
     return at;
 }
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text);   /* below set_info */

@@ -479,6 +479,39 @@ static void test_soap_message(HMODULE hMod) {
     WsFreeMessage(msgOut);
 }
 
+/* a mustUnderstand that does not parse in one header does not hide the next header, nor the value beside it */
+static void test_malformed_must_understand(HMODULE hMod) {
+    static const char env[] =
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:h=\"urn:titania:hdr\"><s:Header>"
+        "<h:A s:mustUnderstand=\"maybe\">1</h:A><h:B s:mustUnderstand=\"1\">2</h:B></s:Header><s:Body/></s:Envelope>";
+    PFN_WsCheckMustUnderstandHeaders pCheckMu = (PFN_WsCheckMustUnderstandHeaders)GetProcAddress(hMod, "WsCheckMustUnderstandHeaders");
+    WS_MESSAGE *msg = NULL;
+    WS_XML_READER *r = NULL;
+    WS_HEAP *heap = NULL;
+    WS_XML_READER_TEXT_ENCODING enc = { { WS_XML_READER_ENCODING_TYPE_TEXT }, WS_CHARSET_AUTO };
+    WS_XML_READER_BUFFER_INPUT in = { { WS_XML_READER_INPUT_TYPE_BUFFER }, (void *)env, sizeof(env) - 1 };
+    CHECK(WsCreateHeap(65536, 0, NULL, 0, &heap, NULL) == S_OK &&
+          WsCreateReader(NULL, 0, &r, NULL) == S_OK && WsSetInput(r, &enc.encoding, &in.input, NULL, 0, NULL) == S_OK &&
+          WsCreateMessage(WS_ENVELOPE_VERSION_SOAP_1_2, WS_ADDRESSING_VERSION_1_0, NULL, 0, &msg, NULL) == S_OK, "two headers: setup");
+    HRESULT hr = WsReadEnvelopeStart(msg, r, NULL, NULL, NULL);
+    CHECK(hr == S_OK, "two headers: WsReadEnvelopeStart %#lx", (unsigned long)hr);
+    hr = pCheckMu(msg, NULL);
+    CHECK(hr == WS_E_INVALID_FORMAT, "the header behind a malformed mustUnderstand is not understood: %#lx", (unsigned long)hr);
+
+    WS_XML_STRING a = WS_XML_STRING_VALUE("A"), b = WS_XML_STRING_VALUE("B"), ns = WS_XML_STRING_VALUE("urn:titania:hdr");
+    WS_ELEMENT_DESCRIPTION da = { &a, &ns, WS_INT32_TYPE, NULL }, db = { &b, &ns, WS_INT32_TYPE, NULL };
+    int v = 0; ULONG attrs = 0x55;
+    hr = WsGetCustomHeader(msg, &da, WS_SINGLETON_HEADER, 0, WS_READ_REQUIRED_VALUE, heap, &v, sizeof(v), &attrs, NULL);
+    CHECK(hr == S_OK && v == 1 && attrs == 0, "header A: %#lx, %d, attributes %#lx", (unsigned long)hr, v, (unsigned long)attrs);
+    CHECK(pCheckMu(msg, NULL) == WS_E_INVALID_FORMAT, "header B is still open");
+    hr = WsGetCustomHeader(msg, &db, WS_SINGLETON_HEADER, 0, WS_READ_REQUIRED_VALUE, heap, &v, sizeof(v), &attrs, NULL);
+    CHECK(hr == S_OK && v == 2 && attrs == WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE, "header B: %#lx, %d, attributes %#lx", (unsigned long)hr, v, (unsigned long)attrs);
+    CHECK(pCheckMu(msg, NULL) == S_OK, "both headers read");
+    WsFreeMessage(msg);
+    WsFreeReader(r);
+    WsFreeHeap(heap);
+}
+
 /* Loopback server thread shared by HTTP, NetTCP, and ServiceProxy tests */
 typedef struct {
     WS_LISTENER *listener;
@@ -1087,6 +1120,7 @@ int main(void) {
     test_datetime_url_and_strings(hMod);
     test_xml_text_binary_and_serialization(hMod);
     test_soap_message(hMod);
+    test_malformed_must_understand(hMod);
     test_loopback_channel_and_proxy(WS_HTTP_CHANNEL_BINDING, L"http://127.0.0.1:%u/calc", 19100);
     test_loopback_channel_and_proxy(WS_TCP_CHANNEL_BINDING, L"net.tcp://127.0.0.1:%u/calc", 19200);
     test_metadata_security_and_async(hMod);

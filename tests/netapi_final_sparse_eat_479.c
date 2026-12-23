@@ -273,7 +273,7 @@ static void test_wkscli_functional(void)
     DWORD (WINAPI *pWkStat)(LPCWSTR, DWORD, DWORD, LPBYTE *) = (void *)GetProcAddress(hWks, "NetWkstaStatisticsGet");
 
     CHECK(pValName(NULL, L"NEWHOST479", NULL, NULL, 1) == 0, "NetValidateName machine");
-    CHECK(pValName(NULL, L"BAD/HOST", NULL, NULL, 1) == ERROR_INVALID_NAME, "NetValidateName invalid");
+    CHECK(pValName(NULL, L"BAD/HOST", NULL, NULL, 1) == 2351u /* NERR_InvalidComputer (26100) */, "NetValidateName invalid");
     CHECK(pValName(NULL, L"host.example.local", NULL, NULL, 5) == 0, "NetValidateName DNS");
     CHECK(pValName(NULL, L"CORP", NULL, NULL, 3) == 1355u /* ERROR_NO_SUCH_DOMAIN */, "NetValidateName domain");
 

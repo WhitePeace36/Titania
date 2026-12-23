@@ -59,6 +59,7 @@ D=$T/dest L=$T/dest/usr/lib/titania
 inst "$D" "$T/deps" install >"$T/inst.log" 2>&1; ck "install with d7vk" '[ $? -eq 0 ] || { cat "$T/inst.log"; false; }'
 ck "d7vk installed with its licence" '[ -f "$L/d7vk/x32/ddraw.dll" ] && [ -f "$L/d7vk/LICENSE" ] && grep -qx /usr/lib/titania/d7vk/x32/ddraw.dll "$L/install-manifest"'
 
+# a 32-bit program is told System32, whatever the folder is (GetModuleFileName, Windows 11 26100, run 17 part X)
 S32=$T/prefix/drive_c/windows/SysWOW64
 M32=$T/prefix/.titania-proton-dlls-32
 dp() { dir=$1; shift; (cd "$dir" && env TITANIA_PROTON=0 "$@" "$L/x86_64/titania" dllpath.exe -p fakedll_marker ddraw.dll 2>&1) | tr -d '\r'; }
@@ -67,17 +68,17 @@ out=$(dp "$B32/tests")
 case $out in *"no Vulkan device"*) HAVE_VK=0; echo "d7vk: no Vulkan device on this host: only the fallback cases" ;; *) HAVE_VK=1 ;; esac
 [ $HAVE_VK = 1 ] && ck "32-bit: Titania's d7vk is ddraw.dll by default (staged in SysWOW64)" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\SysWOW64\\\\ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 1" && [ -f "$S32/ddraw.dll" ] && [ ! -L "$S32/ddraw.dll" ] && grep -q "titania/d7vk/x32/ddraw.dll" "$M32" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" $NOVK)
-ck "no Vulkan device: the builtin, not d7vk" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
+ck "no Vulkan device: the builtin, not d7vk" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_BUNDLED=0)
-ck "TITANIA_BUNDLED=0: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
+ck "TITANIA_BUNDLED=0: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" PROTON_NO_D7VK=1)
-ck "PROTON_NO_D7VK=1: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
+ck "PROTON_NO_D7VK=1: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_PROTON="$T/proton")
 [ $HAVE_VK = 1 ] && ck "Titania's d7vk before Proton's" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\SysWOW64\\\\ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 1" && grep -q "titania/d7vk/x32/ddraw.dll" "$M32" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_BUNDLED=0 TITANIA_PROTON="$T/proton")
 [ $HAVE_VK = 1 ] && ck "TITANIA_BUNDLED=0: Proton's d7vk is the fallback" 'printf "%s" "$out" | grep -qi "LOADED C:\\\\windows\\\\SysWOW64\\\\ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 1" && grep -q "d7vk/i386-windows/ddraw.dll" "$M32" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_PROTON="$T/proton" PROTON_NO_D7VK=1)
-ck "PROTON_NO_D7VK=1: not Proton's d7vk either" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
+ck "PROTON_NO_D7VK=1: not Proton's d7vk either" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
 out=$(dp "$B/tests")
 ck "64-bit: the builtin (no 64-bit d7vk)" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" && printf "%s" "$out" | grep -qx "PROC 0" || { echo "$out"; false; }'
 # the program's own ddraw.dll (cnc-ddraw, a game's wrapper) wins over d7vk

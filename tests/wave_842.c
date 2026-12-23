@@ -408,6 +408,15 @@ static void test_package_costing_and_ui(void)
     CHECKR(MsiDatabaseCommit(hdb), ERROR_SUCCESS);
 
     snprintf(pkgname, sizeof(pkgname), "#%lu", (unsigned long)hdb);
+    CHECKR(MsiOpenPackageA(pkgname, &hpkg), 1620 /* ERROR_INSTALL_PACKAGE_INVALID: no package code and page count (Windows 11 26100) */);
+    MSIHANDLE si = 0;
+    CHECKR(MsiGetSummaryInformationA(hdb, NULL, 3, &si), ERROR_SUCCESS);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, 7 /* PID_TEMPLATE */, VT_LPSTR, 0, NULL, ";1033"), ERROR_SUCCESS);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, 9 /* PID_REVNUMBER */, VT_LPSTR, 0, NULL, "{B1B2B3B4-C1C2-4D1D-8E1E-0102030405FF}"), ERROR_SUCCESS);
+    CHECKR(MsiSummaryInfoSetPropertyA(si, 14 /* PID_PAGECOUNT */, VT_I4, 200, NULL, NULL), ERROR_SUCCESS);
+    CHECKR(MsiSummaryInfoPersist(si), ERROR_SUCCESS);
+    MsiCloseHandle(si);
+    CHECKR(MsiDatabaseCommit(hdb), ERROR_SUCCESS);
     CHECKR(MsiOpenPackageA(pkgname, &hpkg), ERROR_SUCCESS);
 
     /* Before CostInitialize -> ERROR_INVALID_HANDLE_STATE */

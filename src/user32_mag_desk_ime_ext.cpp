@@ -1197,6 +1197,7 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     return res;
 }
 
+static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId);
 static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
 {
     typedef HWND (WINAPI *gdw_t)(void);
@@ -1228,8 +1229,10 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
         return FALSE;
     }
     HANDLE win_desk = nullptr;
+    ULONG_PTR id = 0, target_id = 0;
     if (!is_foreign && w && w->thread && w->thread->tid) {
         win_desk = pGtd((DWORD)w->thread->tid);
+        if (win_desk && win_desk != target_desk) tt_GetDesktopID(win_desk, &id);   /* each thread can have its own handle */
     }
     if (!win_desk) {
         /* Desktop window, foreign window, or exited-owner window sits on the builtin "Default" desktop */
@@ -1241,10 +1244,11 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
         static const WCHAR k_default[] = { 'D','e','f','a','u','l','t', 0 };
         if (pOdw) {
             win_desk = pOdw(k_default, 0, FALSE, 0);
+            tt_GetDesktopID(win_desk, &id);   /* another handle than the thread's of the same desktop: compared by its ID */
             if (win_desk && pCd) pCd(win_desk);
         }
     }
-    if (win_desk != target_desk) {
+    if (win_desk != target_desk && !(id && tt_GetDesktopID(target_desk, &target_id) && id == target_id)) {
         tt_set_last_error(U32_ERR_ACCESS_DENIED);
         return FALSE;
     }

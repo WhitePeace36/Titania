@@ -777,12 +777,10 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
 {
     if (!iid) return E_INVALIDARG;
     if (!tt_mem_writable(iid, sizeof *iid)) return E_POINTER;
-    memset(iid, 0, sizeof *iid);
-    if (extra) {
-        if (!tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
-        *extra = nullptr;
-    }
+    if (extra && !tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
     if (!n || n > 1024u || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
+    memset(iid, 0, sizeof *iid);   /* bad arguments leave both outputs alone */
+    if (extra) *extra = nullptr;
     std::string sig;
     HRESULT hr = elements_sig(loc, n, el, 0, sig);
     if (FAILED_(hr)) return hr;

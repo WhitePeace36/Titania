@@ -429,7 +429,8 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         case 0xF030: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120:   /* SC_RESTORE; the one a compositor focus posted (lParam TT_SC_RESTORE_FOCUS) only while still minimized */
             if (w && (w->style & WS_DISABLED)) return 0;
-            if (lp != TT_SC_RESTORE_FOCUS || (w && w->minimized)) tt_ShowWindow(h, SW_RESTORE);
+            if (lp != TT_SC_RESTORE_FOCUS) tt_ShowWindow(h, SW_RESTORE);
+            else if (w && w->minimized) show_window(h, SW_RESTORE, false, nullptr, false);   /* its WM_ACTIVATEAPP and WM_ACTIVATE are posted behind this message */
             return 0;
         case 0xF010: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, 0, lp); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
         case 0xF000: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, (int)(wp & 0xF), lp); return 0;    /* SC_SIZE + WMSZ_* */

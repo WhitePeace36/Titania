@@ -701,6 +701,10 @@ static bool menu_name_from(const void *name, bool unicode, menu_name *out)
     free(out->w); free(out->a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return false;
 }
+/* GetClassInfoA's menu name */
+static LPCSTR class_menu_a(const tt_class *c) { return (ULONG_PTR)c->menu_w >> 16 ? c->menu_a : (LPCSTR)c->menu_w; }
+/* GCLP_MENUNAME: 0 for the resource ID a class was registered with (menu_a is NULL then), the ID that SetClassLong set later */
+static ULONG_PTR class_menu_long(const tt_class *c, bool unicode) { return !c->menu_a ? 0 : unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a; }
 static void menu_name_free(const menu_name &n) { if ((ULONG_PTR)n.w >> 16) { free(n.w); free(n.a); } }
 static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 {
@@ -899,7 +903,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
-    c->extra = extra; c->menu_w = mn.w; c->menu_a = mn.a;
+    c->extra = extra; c->menu_w = mn.w; c->menu_a = (ULONG_PTR)mn.w >> 16 ? mn.a : nullptr;   /* a resource ID: see class_menu_long */
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);
     return c->atom;
@@ -1038,7 +1042,7 @@ static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *w
     out.hInstance = (c->system || c->global) ? i : c->inst;
     out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
     out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm ? c->icon_sm : c->icon_sm_intern;
-    out.lpszMenuName = (LPCWSTR)c->menu_a; out.lpszClassName = (LPCWSTR)n;
+    out.lpszMenuName = (LPCWSTR)class_menu_a(c); out.lpszClassName = (LPCWSTR)n;
     memcpy(wc, &out, sizeof out);
     return c->atom;
 }
@@ -1050,7 +1054,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     const tt_class *c = find_or_system_class(class_key(n, false, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     HINSTANCE out_inst = (c->system || c->global) ? i : c->inst;
-    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
+    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, class_menu_a(c), (LPCSTR)n };
     memcpy(wcp, &w, sizeof w);
     return c->atom;
 }
@@ -1183,7 +1187,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
     case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
     case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
     case -32: return c->atom;                    /* GCW_ATOM */
-    case -8: { ULONG_PTR mn = unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a; return (mn >> 16) ? mn : 0; }   /* GCLP_MENUNAME: Win10 1803+/Win11 returns NULL for MAKEINTRESOURCE */
+    case -8: return class_menu_long(c, unicode);
     default:
         /* Win11 win32k!_GetClassLongPtr indexes the internal CLS header for every offset in [-34, -1]
          * without setting ERROR_INVALID_INDEX; -27 reads a zero slot, other unaligned/internal slots are non-zero. */
@@ -1276,7 +1280,7 @@ static inline __attribute__((always_inline)) ULONG_PTR get_class_long_fast(HWND 
     case -18: return (ULONG_PTR)c->wnd_extra;
     case -20: return (ULONG_PTR)c->cls_extra;
     case -32: return c->atom;
-    case -8: { ULONG_PTR mn = unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a; return (mn >> 16) ? mn : 0; }
+    case -8: return class_menu_long(c, unicode);
     case -16: if (c->inst) return (ULONG_PTR)c->inst; if (!c->system) return 0; return get_class_long_slow(h, idx, size, unicode);
     default: return get_class_long_slow(h, idx, size, unicode);
     }

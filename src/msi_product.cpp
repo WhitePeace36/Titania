@@ -1938,6 +1938,7 @@ static UINT query_feature_state_ex_impl(const ustr &product, const ustr &sid, in
         if (state) *state = IS_UNKNOWN;
         return E_UNKNOWN_FEATURE;
     }
+    if (st == IS_BADCONFIG) st = IS_ADVERTISED;   /* a component list that is too short: only the functions without Ex say so (Windows 11) */
     if (state) *state = st;
     return ERROR_SUCCESS;
 }

@@ -954,8 +954,13 @@ static void test_msscript(void)
     IQuickActivate *qa = NULL;
     CHECK(sc->lpVtbl->QueryInterface(sc, &IID_IQuickActivate, (void **)&qa) == S_OK && qa, "msscript: QI IQuickActivate");
     if (qa) {
-        /* M6: QuickActivate returns E_NOTIMPL instead of S_OK with uninit QACONTROL */
-        CHECK(IQuickActivate_QuickActivate(qa, NULL, NULL) == E_NOTIMPL, "msscript: M6 QuickActivate -> E_NOTIMPL");
+        /* M6: no S_OK with uninit QACONTROL. NULL for one or both: E_UNEXPECTED (Windows 11 26100, run 17 script.ScriptControl) */
+        QACONTAINER qct = { sizeof qct };
+        QACONTROL qcl = { sizeof qcl };
+        CHECK(IQuickActivate_QuickActivate(qa, NULL, NULL) == E_UNEXPECTED, "msscript: M6 QuickActivate(NULL, NULL)");
+        CHECK(IQuickActivate_QuickActivate(qa, &qct, NULL) == E_UNEXPECTED, "msscript: M6 QuickActivate(container, NULL)");
+        CHECK(IQuickActivate_QuickActivate(qa, NULL, &qcl) == E_UNEXPECTED, "msscript: M6 QuickActivate(NULL, control)");
+        CHECK(IQuickActivate_QuickActivate(qa, &qct, &qcl) == S_OK, "msscript: M6 QuickActivate(empty structures)");
         IQuickActivate_Release(qa);
     }
 

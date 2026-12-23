@@ -749,6 +749,9 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
     if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
     if (SUCCEEDED(hr) && headerAttributes) {
         WsGetHeaderAttributes(message, r, headerAttributes, error);
+        /* an attribute that does not parse has faulted the reader */
+        hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
+        if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
     }
     if (SUCCEEDED(hr)) {
         hr = WsReadElement(r, &hd, readOption, heap ? heap : message->heap, value, valueSize, error);
@@ -913,28 +916,28 @@ HRESULT WINAPI WsCheckMustUnderstandHeaders(WS_MESSAGE *message, WS_ERROR *error
     WS_XML_READER *r = nullptr;
     HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
     if (FAILED(hr)) return hr;
-    hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
-    if (SUCCEEDED(hr)) {
-        const char *aNs = addressing_ns(message->addressingVersion);
-        for (XmlNode *c = root->firstChild; c; c = c->nextSibling) {
-            if (c->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) continue;
-            if (message->understoodHeaders.count(c)) continue;
-            /* Standard WS-Addressing headers (To, Action, etc.) are processed by WWSAPI */
-            if (((aNs[0] && c->nsStr == aNs) ||
-                 (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT && c->nsStr == kWsaNoneNs)) &&
-                (c->localNameStr == "To" || c->localNameStr == "Action" || c->localNameStr == "MessageID" ||
-                 c->localNameStr == "ReplyTo" || c->localNameStr == "RelatesTo" ||
-                 c->localNameStr == "FaultTo" || c->localNameStr == "From"))
-                continue;
-            WS_XML_NODE_POSITION pos{ message->headerBuffer, c };
-            WsSetReaderPosition(r, &pos, nullptr);
-            ULONG attrs = 0;
-            WsGetHeaderAttributes(message, r, &attrs, nullptr);
-            if (attrs & WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE) {
-                WsFreeReader(r);
-                error_set_string_utf8(error, "SOAP mustUnderstand header was not understood.");
-                return WS_E_INVALID_FORMAT;
-            }
+    const char *aNs = addressing_ns(message->addressingVersion);
+    for (XmlNode *c = root->firstChild; c; c = c->nextSibling) {
+        if (c->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) continue;
+        if (message->understoodHeaders.count(c)) continue;
+        /* Standard WS-Addressing headers (To, Action, etc.) are processed by WWSAPI */
+        if (((aNs[0] && c->nsStr == aNs) ||
+             (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT && c->nsStr == kWsaNoneNs)) &&
+            (c->localNameStr == "To" || c->localNameStr == "Action" || c->localNameStr == "MessageID" ||
+             c->localNameStr == "ReplyTo" || c->localNameStr == "RelatesTo" ||
+             c->localNameStr == "FaultTo" || c->localNameStr == "From"))
+            continue;
+        /* once per header: an attribute that does not parse has faulted the reader */
+        hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
+        if (FAILED(hr)) break;
+        WS_XML_NODE_POSITION pos{ message->headerBuffer, c };
+        WsSetReaderPosition(r, &pos, nullptr);
+        ULONG attrs = 0;
+        WsGetHeaderAttributes(message, r, &attrs, nullptr);
+        if (attrs & WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE) {
+            WsFreeReader(r);
+            error_set_string_utf8(error, "SOAP mustUnderstand header was not understood.");
+            return WS_E_INVALID_FORMAT;
         }
     }
     WsFreeReader(r);

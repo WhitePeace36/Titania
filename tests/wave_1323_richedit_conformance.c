@@ -679,7 +679,7 @@ static void test_riched32_editor(HMODULE hmod)
         CHECK(so.len == 13 && memcmp(so.buf, "TestSomeText\r", 13) == 0, "v1 EM_STREAMOUT len=%u", (unsigned)so.len);
     }
 
-    /* 5. EM_GETLINE final line "\r\n" + Win11 cap==1 -> 0 */
+    /* 5. EM_GETLINE final line "\r\n" + Win11 cap==1 -> 0 on x64, 1 on x86 */
     {
         SendMessageA(h, WM_SETTEXT, 0, (LPARAM)"foo bar\r\n\r\r\r\nbar\n");
         char buf[32];
@@ -690,7 +690,7 @@ static void test_riched32_editor(HMODULE hmod)
         memset(buf, 0xBB, sizeof(buf));
         *(WORD *)buf = 1;
         n = SendMessageA(h, EM_GETLINE, 0, (LPARAM)buf);
-        CHECK(n == 0, "v1 EM_GETLINE cap=1 expected 0 (Win11), got %ld", (long)n);
+        CHECK(n == (sizeof(void *) == 8 ? 0 : 1), "v1 EM_GETLINE cap=1 expected 0 (Win11 x64) or 1 (x86), got %ld", (long)n);   /* riched32:editor, editor.c:437 444: fails on x64 only */
     }
 
     /* 6. WM_CHAR('\r') inserts CRLF + EM_GETTEXTEX GT_DEFAULT == GT_USECRLF */

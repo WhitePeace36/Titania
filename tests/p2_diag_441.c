@@ -1043,7 +1043,7 @@ static void test_msi(void)
 
     /* Feature & Component state */
     int fstate = -99;
-    CHECK(pQfEx(prod, NULL, 4, "Core", &fstate) == ERROR_SUCCESS && fstate == 3 /* INSTALLSTATE_LOCAL */, "MsiQueryFeatureStateExA");
+    CHECK(pQfEx(prod, NULL, 4, "Core", &fstate) == ERROR_SUCCESS && fstate == 1 /* INSTALLSTATE_ADVERTISED, for the text "1" (26100, run 16, msi.as_in_the_test.text_1) */, "MsiQueryFeatureStateExA");
     /* MsiUseFeatureEx reports MsiQueryFeatureState: the 1-char UserData value "1" (< 20 chars) is
        INSTALLSTATE_BADCONFIG (Wine msi.c test_MsiQueryFeatureState, 19-char row; 41648048) */
     CHECK(pUseA(prod, "Core", 0, 0) == -6, "MsiUseFeatureExA");
