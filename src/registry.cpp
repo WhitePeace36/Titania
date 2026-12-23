@@ -6681,8 +6681,8 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
     if (!sub || !*sub) { *out = k; return ERROR_SUCCESS; }
     return tt_RegOpenKeyExA(k, sub, 0, 0x02000000, out);
 }
-static bool sa_ok(const void *sa);
-static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp);
+static bool sa_ok(const void *sa) { return !sa || mem_in(sa, TT_64 ? 24 : 12); }   /* (its descriptor: tt_sa_check) */
+static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32 = false);
 /* NtCreateKey, NtOpenKeyEx (ntdll.cpp): RegCreateKeyEx / RegOpenKeyEx; parent_there: a key is not made with its parents; cls == nullptr: open only */
 LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp)
 {
@@ -6707,10 +6707,18 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
     if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
-/* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
-static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
+/* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor. win32: RegCreateKeyEx
+ * itself, which has answers of its own for a descriptor it refuses (sweep165, q1440.regcreate.*) */
+static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32)
 {
-    if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    if (DWORD e = tt_sa_check(sa)) {
+        if (!win32) return (LONG)e;
+        if (e != 1307 /* ERROR_INVALID_OWNER */ && e != 1314 /* ERROR_PRIVILEGE_NOT_HELD */) return ERROR_INVALID_PARAMETER;
+        *out = NULL;
+        if (e == 1314) return ERROR_ACCESS_DENIED;
+        if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
+        return (LONG)e;
+    }
     if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
@@ -6721,9 +6729,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
+{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp); }
+{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
@@ -7191,42 +7199,15 @@ static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *l
     *len = need;
     return ERROR_SUCCESS;
 }
-/* a program's descriptor with the SIDs and ACLs an absolute one points to is readable */
-static bool sd_ok(const void *sd)
-{
-    const BYTE *b = (const BYTE *)sd;
-    if (!mem_in(b, 20)) return false;
-    uint16_t control;
-    memcpy(&control, b + 2, 2);
-    if (control & 0x8000 /* SE_SELF_RELATIVE */) return true;   /* its offsets are checked where it is read */
-    const BYTE *part[4];   /* owner, group, SACL, DACL */
-    if (!mem_in(b + sizeof(void *), sizeof part)) return false;
-    memcpy(part, b + sizeof(void *), sizeof part);
-    for (int i = 0; i < 4; i++) {
-        if (!part[i] || (i >= 2 && !(control & (i == 2 ? 0x10 : 0x4)))) continue;
-        if (!mem_in(part[i], 8)) return false;
-        size_t n = i < 2 ? 8 + 4 * (size_t)part[i][1] : part[i][2] | part[i][3] << 8;
-        if (!mem_in(part[i], n)) return false;
-    }
-    return true;
-}
-/* RegCreateKeyEx's SECURITY_ATTRIBUTES, the same way */
-static bool sa_ok(const void *sa)
-{
-    const void *sd;
-    if (!sa) return true;
-    if (!mem_in(sa, TT_64 ? 24 : 12)) return false;
-    memcpy(&sd, (const char *)sa + sizeof(void *), sizeof sd);
-    return !sd || sd_ok(sd);
-}
 static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 {
     TT_REG_CALL;
     if (!(what & 0xF)) return ERROR_INVALID_PARAMETER;
-    if (sd && !sd_ok(sd)) return ERROR_NOACCESS;
-    if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
+    if (!sd) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
-    return (LONG)tt_key_store(k, what, sd, false);
+    const DWORD e = tt_key_store(k, what, sd, false);
+    /* unreadable, or a bad revision, ACL or SID: all the same here (sweep165, q1440.regset.*) */
+    return e == 998 || e == 1305 || e == 1336 || e == 1337 ? ERROR_INVALID_PARAMETER : (LONG)e;
 }
 
 /* whole trees and hive files */
