@@ -687,7 +687,12 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         if (sent && delivered) *delivered = true;
         if (alarm_left) alarm(alarm_left);
         if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
-        if (w.status != DBG_REPLY_LATER_) return w.status;
+        if (w.status != DBG_REPLY_LATER_) {
+            /* the caller drops ctx, but not the debug registers a debugger set at an event that is no exception (recorded q1440.event.*; an
+             * exception goes on with its context, the loader's breakpoint without) */
+            if (m->code != 1 && ctx && (ctx->ContextFlags & 0x10u)) tt_dr_restore(ctx);
+            return w.status;
+        }
         /* DBG_REPLY_LATER: the others went on and the lock is free; threads waiting with events of their own go first */
         if (__atomic_load_n(&ev_lock_word, __ATOMIC_ACQUIRE) == 2) {
             uint32_t s = __atomic_load_n(&ev_serial, __ATOMIC_ACQUIRE);
@@ -861,7 +866,8 @@ void tt_dbg_thread_start(tt_thread *t)
     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
     m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
     alignas(16) CONTEXT c;
-    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (changes are not taken) */
+    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (only changed debug registers are taken) */
+    tt_dr_get(t, &c);                   /* (set before its start) */
     send_event(&m, &c);
 }
 void tt_dbg_thread_exit(tt_thread *t, DWORD code)
@@ -1004,11 +1010,22 @@ void tt_dbg_process_start(tt_module *main)
     dbg_msg m;
     int img;
     fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)main->entry, &img);
-    alignas(16) CONTEXT c; capture(&c);
+    alignas(16) CONTEXT c, start; capture(&c);
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
     send_event(&m, &c, img);
-    for (const mod_info &i : modules_now(true)) { fill_dll(&m, i, (DWORD)self->tid); capture(&c); send_event(&m, &c, image_fd(i)); }
+    /* After its breakpoint the loader goes on with the context of the thread's start: debug registers that a debugger set after the first DLL
+     * (ntdll), at a later one or at the breakpoint, are gone (recorded q1440.event.at_first_breakpoint, q1440.change.write_A_watch) */
+    capture(&start);
+    bool first = true;
+    for (const mod_info &i : modules_now(true)) {
+        fill_dll(&m, i, (DWORD)self->tid);
+        send_event(&m, &c, image_fd(i));   /* (the first one: the thread has not run since CREATE_PROCESS) */
+        capture(&c);
+        if (first) start = c;
+        first = false;
+    }
     report_breakpoint(true);
+    tt_dr_restore(&start);
 }
 bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
@@ -1017,6 +1034,7 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
     if (d) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         extern void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh);
+        extern void tt_dr_sanitize(CONTEXT *c);
         DWORD f = c->ContextFlags;
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
@@ -1029,9 +1047,9 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
             DWORD sf = f & ~(DWORD)0x40;
             tt_context_copy(d, c, sf);
             d->ContextFlags = all | sf;
-            /* the thread's own at once: most events (the first breakpoint, a DLL, a string) drop their copy (bug: a debugger's hardware
-             * breakpoints were gone with it) */
-            if (sf & 0x10u) tt_dr_set(t, c);
+#ifdef __x86_64__
+            if (sf & 0x10u) tt_dr_sanitize(d);   /* read back at the event as Windows keeps them (recorded) */
+#endif
             if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
     }
@@ -2362,14 +2380,14 @@ asm(".text\n.p2align 4\n"
 extern "C" void WINAPI tt_DbgUserBreakPoint(void);
 extern "C" void WINAPI tt_DbgBreakPoint(void);
 
-extern "C" uintptr_t tt_ntdll_userbp_pc, tt_ntdll_dbgbp_pc;
+extern "C" uintptr_t tt_ntdll_userbp_pc, tt_ntdll_dbgbp_pc, tt_kb_debugbreak_pc;
 bool tt_is_dbg_bp_addr(uintptr_t pc)
 {
     if (pc == (uintptr_t)tt_DbgUserBreakPoint || pc == (uintptr_t)tt_DbgBreakPoint) return true;
     uintptr_t u = __atomic_load_n(&tt_ntdll_userbp_pc, __ATOMIC_ACQUIRE);
     uintptr_t d = __atomic_load_n(&tt_ntdll_dbgbp_pc, __ATOMIC_ACQUIRE);
-    if ((u && pc == u) || (d && pc == d)) return true;
-    return false;
+    uintptr_t k = __atomic_load_n(&tt_kb_debugbreak_pc, __ATOMIC_ACQUIRE);   /* kernelbase's DebugBreak: its int3 is at +2 */
+    return (u && pc == u) || (d && pc == d) || (k && pc == k + 2);
 }
 
 /* Close TEB::DbgSsReserved[1] on thread exit so debug objects never leak and DebugSetProcessKillOnExit fires */
@@ -2779,14 +2797,13 @@ static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. 
     return false;
 }
 /* What Windows keeps of the debug registers of a SetThreadContext: no address above the program's, no reserved Dr7 bits (10..15
- * incl. GD=0x2000). User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. x64, recorded on
- * 26100: Dr6 is not taken over, and with nothing armed all of them are 0 once the thread has run (before that: inferred, only that
- * they do not stay is recorded). (x86, the WOW64 context: the addresses stay.) */
+ * incl. GD=0x2000), no global enable bits (1, 3, 5, 7). x64, recorded on 26100: Dr6 is not taken over, and with nothing left in Dr7
+ * all of them are 0; bits 8 and 9 (300h) count as something. (x86, the WOW64 context: the addresses stay.) */
 static void dr_sanitize(uint64_t dr[4], uint32_t *dr6, uint32_t *dr7)
 {
     const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
-    *dr7 &= ~0xFC00u;
-    const bool armed = *dr7 & 0x55u;
+    *dr7 &= ~0xFCAAu;
+    const bool armed = *dr7 & (TT_64 ? 0x355u : 0x55u);
     *dr6 &= TT_64 || !armed ? 0 : 0xF00Fu;
     if (!armed) *dr7 = 0;
     for (int i = 0; i < 4; i++) if (dr[i] > max_user || (TT_64 && !armed)) dr[i] = 0;
@@ -2800,14 +2817,14 @@ void tt_dr_sanitize(CONTEXT *c)
     c->Dr0 = dr[0]; c->Dr1 = dr[1]; c->Dr2 = dr[2]; c->Dr3 = dr[3]; c->Dr6 = dr6; c->Dr7 = dr7;
 }
 #endif
-/* Bit 10 of the CPU's Dr7 is always set. Windows' x64 GetThreadContext shows it once the thread has run with the value; before that
- * it says what was set (recorded for another process' 32-bit thread, for the own thread inferred). It is kept in tt_thread::dr7. */
-static constexpr uint32_t DR7_RAN = 0x400;
+/* Bit 10 of the CPU's Dr7 is always set. Windows' x64 contexts (GetThreadContext, an exception's) show it once the thread has run with the
+ * value, and both architectures Dr6 as FFFF0FF0; before that they say what was set (recorded). It is kept in tt_thread::dr7. */
+static constexpr uint32_t DR7_RAN = 0x400, DR6_NONE = 0xFFFF0FF0u;
 void tt_dr_ran(tt_thread *t)   /* t goes on */
 {
-    if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & 0x55u) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE)) __atomic_or_fetch(&t->dr7, DR7_RAN, __ATOMIC_ACQ_REL);
 }
-/* after tt_dr_get, for a 64-bit program's GetThreadContext. (Not recorded: the context of an exception) */
+/* after tt_dr_get in a 32-bit process, for a 64-bit program's GetThreadContext */
 void tt_dr_show_ran(const tt_thread *t, CONTEXT *c)
 {
     if ((c->ContextFlags & 0x10u) && (c->Dr7 & 0x55u)) c->Dr7 |= __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) & DR7_RAN;
@@ -2856,9 +2873,9 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
     c->Dr1 = __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED);
     c->Dr2 = __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED);
     c->Dr3 = __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED);
-    if (dr7 & 0x55u) {
-        c->Dr6 = __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
-        c->Dr7 = dr7 & ~DR7_RAN;
+    if (dr7) {   /* (dr_sanitize: 0 with nothing armed) */
+        c->Dr6 = dr7 & DR7_RAN ? DR6_NONE : __atomic_load_n(&t->dr6, __ATOMIC_RELAXED);
+        c->Dr7 = TT_64 ? dr7 : dr7 & ~DR7_RAN;
     } else {
         c->Dr6 = 0; c->Dr7 = 0;
     }
@@ -2881,7 +2898,7 @@ void tt_dr_clear(tt_thread *t)
 void tt_dr_trap(CONTEXT *c, const void *siginfo)
 {
     const siginfo_t *si = (const siginfo_t *)siginfo;
-    uint32_t dr6 = 0xFFFF0FF0u;
+    uint32_t dr6 = DR6_NONE;
     if (si->si_code == 6 /* TRAP_PERF */) {
         uintptr_t data;   /* si_perf_data: right after si_addr */
         memcpy(&data, (const char *)&si->si_addr + sizeof(void *), sizeof data);
@@ -2889,8 +2906,8 @@ void tt_dr_trap(CONTEXT *c, const void *siginfo)
     } else dr6 |= 0x4000;   /* BS */
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
     /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
-     * of a thread without breakpoints reports Dr6 0, no BS (oracle) */
-    if (t) { t->dr6 = (t->dr7 & 0x55u) ? dr6 : 0; tt_dr_get(t, c); }
+     * of a thread without breakpoints reports Dr6 0, no BS (oracle). GetThreadContext does not show the hit (recorded, q1440.hit.*) */
+    if (t) { tt_dr_get(t, c); if (c->Dr7) c->Dr6 = dr6; }
     else {
         c->Dr6 = dr6;
 #ifdef __x86_64__
@@ -2913,16 +2930,11 @@ void tt_dr_restore(const CONTEXT *c)
     if (!tt_thread_has_teb()) return;   /* (the callers test CONTEXT_DEBUG_REGISTERS inline) */
     tt_thread *t = tt_current();
     uint32_t dr7 = __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE);
-    uint32_t want6 = (dr7 & 0x55u) ? ((uint32_t)c->Dr6 & 0xF00Fu) : 0u;
     if ((c->Dr7 & ~(decltype(c->Dr7))DR7_RAN) == (dr7 & ~DR7_RAN) &&
         c->Dr0 == __atomic_load_n(&t->dr[0], __ATOMIC_RELAXED) &&
         c->Dr1 == __atomic_load_n(&t->dr[1], __ATOMIC_RELAXED) &&
         c->Dr2 == __atomic_load_n(&t->dr[2], __ATOMIC_RELAXED) &&
-        c->Dr3 == __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED)) {
-        if (want6 != __atomic_load_n(&t->dr6, __ATOMIC_RELAXED))
-            __atomic_store_n(&t->dr6, want6, __ATOMIC_RELEASE);
-        return;
-    }
+        c->Dr3 == __atomic_load_n(&t->dr[3], __ATOMIC_RELAXED)) return;
     tt_dr_set(t, c);
 }
 

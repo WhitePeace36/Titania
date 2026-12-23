@@ -6755,8 +6755,8 @@ static void test_context_and_ordinals_364(void)
 #endif
 
         /* Self-thread SetThreadContext DR-only. Without this architecture's bit (none, or the other one's) the call
-         * succeeds and applies nothing: the kernel does not validate ContextFlags, each part is applied only when its
-         * full constant is there. (This rests on the kernel's structure, not on a recorded Windows run.) */
+         * succeeds and applies them through GetCurrentThread(): recorded on 26100, x64 and x86, p28_sweep277
+         * q1440.handler.SetThreadContext.0x10_*. (A real handle of the own thread is not recorded: nothing applied, as before) */
         static volatile int dr_target;
         HANDLE self_real = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, GetCurrentThreadId());
         CHECK(self_real != NULL);
@@ -6775,7 +6775,13 @@ static void test_context_and_ordinals_364(void)
                     CHECK(SetThreadContext(who[j], &dr));
                     memset(&seen, 0xff, sizeof seen);
                     seen.ContextFlags = ARCH | 0x10u;
-                    CHECK(GetThreadContext(who[j], &seen) && !seen.Dr0 && !seen.Dr7);   /* nothing applied */
+                    CHECK(GetThreadContext(who[j], &seen));
+                    if (j) CHECK(!seen.Dr0 && !seen.Dr7);   /* nothing applied */
+                    else {
+                        CHECK(seen.Dr0 == (ULONG_PTR)&dr_target && seen.Dr7 == (sizeof(void *) == 8 ? 0x401 : 0x1));
+                        CONTEXT none = { .ContextFlags = ARCH | 0x10u };
+                        CHECK(SetThreadContext(who[j], &none));
+                    }
                 }
         }
         dr.ContextFlags = ARCH | 0x10u;
@@ -6784,7 +6790,7 @@ static void test_context_and_ordinals_364(void)
         memset(&got, 0, sizeof got);
         got.ContextFlags = ARCH | 0x10u;
         CHECK(GetThreadContext(GetCurrentThread(), &got) && got.Dr0 == (ULONG_PTR)&dr_target &&
-              got.Dr7 == (sizeof(void *) == 8 ? 0x401 : 0x1));   /* x64: bit 10, inferred, as debugapi.c test_hw_breakpoints */
+              got.Dr7 == (sizeof(void *) == 8 ? 0x401 : 0x1));   /* x64: bit 10 (recorded: 401, p28_sweep277 own.armed_1) */
         memset(&dr, 0, sizeof dr);
         dr.ContextFlags = ARCH | 0x10u;
         if (self_real) {

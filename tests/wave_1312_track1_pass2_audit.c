@@ -229,8 +229,8 @@ static void test_dr_sanitization(void)
     memset(&c, 0xCC, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(th, &c));
-    /* own-tests run5 on Windows 11 26100: x64 loses Dr1 too (its 0 is inferred: only that it is not kept is
-     * recorded, here and at the next Dr0), x86 (never ran) gives back just what was set */
+    /* recorded on Windows 11 26100, p28_sweep277 q1440.never.nothing_FC00 and .nothing_2: x64 all 0, x86 (never ran)
+     * gives back just what was set */
     const BOOL x64 = sizeof(void *) == 8;
     CHECK(c.Dr0 == (x64 ? 0 : (ULONG_PTR)-0x1000));
     CHECK(c.Dr1 == (x64 ? 0 : (ULONG_PTR)0x12345000u));

@@ -1588,7 +1588,7 @@ extern "C" void tt_KiUserExceptionDispatcher(void);
 #ifdef __x86_64__
 extern "C" void tt_RtlDispatchException(void);
 #endif
-extern "C" { uintptr_t tt_ntdll_userbp_pc; uintptr_t tt_ntdll_dbgbp_pc; }   /* src/debugapi.cpp */
+extern "C" { uintptr_t tt_ntdll_userbp_pc; uintptr_t tt_ntdll_dbgbp_pc; uintptr_t tt_kb_debugbreak_pc; }   /* src/debugapi.cpp */
 #ifdef __x86_64__
 /* ntdll's and win32u's system call stubs (base + LAZY_END, syscall.cpp), once their modules have them */
 static uint8_t *ntdll_stubs, *win32u_stubs;
@@ -1798,6 +1798,7 @@ enum : uint32_t {
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 40,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
+    KB_RAISE_DBGBRK_OFF = 0x20,   /* kernelbase raise page: DebugBreak (2-byte nop; int3; ret) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
     NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
@@ -3088,6 +3089,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (body_rva && !strcmp(en, "GetProcAddress")) { f = body_rva; has_special = true; }   /* kernel32's in-image body */
                 if (body_rva && !strcmp(en, "BaseThreadInitThunk")) { f = body_rva + K32_BODY_BTIT_OFF; has_special = true; }
 #endif
+                if (L.raise && !strcmp(en, "DebugBreak")) { f = L.raise_rva + KB_RAISE_DBGBRK_OFF; has_special = true; }
                 if (ntb_rva) {
                     if (!strcmp(en, "RtlUserThreadStart")) { f = ntb_rva + NT_BODY_UTS_OFF; has_special = true; }
                     else if (!strcmp(en, "KiUserExceptionDispatcher")) { f = ntb_rva + NT_BODY_KUED_OFF; has_special = true; }
@@ -3329,6 +3331,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
         if (L.raise) {
             pdata_add(L.raise_rva, L.raise_rva + 1u);
+            pdata_add(L.raise_rva + KB_RAISE_DBGBRK_OFF, L.raise_rva + KB_RAISE_DBGBRK_OFF + 4u);
             pdata_add(L.raise_rva + KB_RAISE_NTCALL_OFF, L.raise_rva + KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN, L.unwind_rva + 100u);
         }
         if (L.nt_body) {
@@ -4361,12 +4364,15 @@ static void u32_kcb_code(uint8_t *at)
 #endif
     memcpy(at, code, sizeof code);
 }
-/* the code of the page after kernelbase's thunks: where RaiseException raises from, and (KB_RAISE_NTCALL_OFF)
+/* the code of the page after kernelbase's thunks: where RaiseException raises from, DebugBreak, and (KB_RAISE_NTCALL_OFF)
  * kb_ntcall_code. x86-64: raise_rva and iat_rva place its read-only .rdata IAT slots (L.kb_imp_rva + KB_IMP_IAT_OFF). */
 static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, uint32_t ret_ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
     static_assert(KB_RAISE_NTCALL_OFF + KB_NTCALL_LEN <= 0x1000, "kb_ntcall_code fits the raise page");
+    /* DebugBreak: the breakpoint lies at +2, then ret (recorded on 26100, x64 and x86; which two bytes stand before it is not: a nop) */
+    static const uint8_t debug_break[] = { 0x66, 0x90, 0xCC, 0xC3 };
+    memcpy(at + KB_RAISE_DBGBRK_OFF, debug_break, sizeof debug_break);
 #ifdef __x86_64__
     at[0] = 0xC3;   /* ret */
     uint8_t *k = at + KB_RAISE_NTCALL_OFF;
@@ -5157,6 +5163,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
             __atomic_store_n(&tt_kb_nt_call_pc, (void *)(at + KB_RAISE_NTCALL_OFF), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_kb_debugbreak_pc, (uintptr_t)(at + KB_RAISE_DBGBRK_OFF), __ATOMIC_RELEASE);
         }
         if (L.nt_body) {   /* ntdll's in-image entry thunks + .data exports (_fltused, LdrSystemDllInitBlock) */
             uint8_t *at = m->base + L.nt_body_rva;

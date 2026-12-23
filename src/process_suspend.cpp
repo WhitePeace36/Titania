@@ -19,7 +19,6 @@
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
 extern void tt_dr_ran(tt_thread *t);   /* debugapi.cpp */
-extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);
 #ifdef __x86_64__
 extern "C" void tt_ucontext_force_cs64(void *ucv);
 #endif
@@ -2488,10 +2487,7 @@ DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     DWORD err = thread_context_regs(t, c, set, ymm);
     if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
         if (set) tt_dr_set(t, c);
-        else if (TT_64 || !t->suspended) {   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
-            tt_dr_get(t, c);
-            if (TT_64) tt_dr_show_ran(t, c);
-        }
+        else if (TT_64 || !t->suspended) tt_dr_get(t, c);   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
     }
     return err;
 }
@@ -2682,7 +2678,8 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
              * ERROR_NOT_SUPPORTED, and nothing is applied. Segments are accepted and left as they are. The XSTATE
              * part's YMM upper halves go into the frame (x64: the entry loads them on the way out) or, 32-bit, into
              * the registers. */
-            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
+            /* the debug registers alone through the pseudo handle: also without this architecture's bit (recorded, q1440.handler.SetThreadContext) */
+            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : h == (HANDLE)(LONG_PTR)-2 && (f & ~0x00110000u) == 0x10u ? 0x10u : 0;
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
 #ifdef __x86_64__
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
@@ -2749,10 +2746,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
         c->ContextFlags = apply_exception_request_flags(f, 0x10000000u /* CONTEXT_SERVICE_ACTIVE */);
-        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
-            tt_dr_get(t, c);
-            if (TT_64) tt_dr_show_ran(t, c);
-        }
+        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
             if (self) memcpy(ymm->h, self->ymmh, 256);
             else tt_ymmh_save(ymm->h);
