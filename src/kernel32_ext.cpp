@@ -12,6 +12,7 @@
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/host_move.h"
 #include "util/com_alloc.h"
 #include "util/service_profile.h"
 #include "util/acp_cut.h"
@@ -364,7 +365,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (te) { free(t); return set_error_ret(te, FALSE); }
     char *lu = tt_w2u(link, -1);
     DWORD le = !lu ? ERROR_PATH_NOT_FOUND : tt_device_error(lu, TT_DEV_LINK);
-    if (!le) le = tt_ads_resolve_unix(lu, &l, nullptr, nullptr);
+    if (!le) le = tt_new_name_resolve_unix(lu, &l, nullptr, t);
     free(lu);
     if (le) { free(l); free(t); return set_error_ret(le, FALSE); }
     for (size_t n = strlen(l); n > 1 && l[n - 1] == '/'; ) l[--n] = 0;   /* "D\new\" is the name new */
@@ -408,7 +409,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
     /* ("D\NUL\" is a folder's name, no device) */
     DWORD lerr = link_clean.size() == link_n ? tt_device_error(lu, TT_DEV_SYMLINK) : 0;
-    if (!lerr) lerr = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    if (!lerr) lerr = lu ? tt_new_name_resolve_unix(lu, &l) : ERROR_PATH_NOT_FOUND;
     free(lu);
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

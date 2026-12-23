@@ -8,6 +8,7 @@
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
+#include "util/host_move.h"
 #include <list>
 #include <string_view>
 #include <unordered_map>
@@ -1613,9 +1614,9 @@ static bool fd_wine_marked_at(int dfd, const char *n)
 /* file systems without renameat2's flags (FUSE servers without RENAME2: ntfs-3g, libfuse2 ones: EINVAL for every
  * flag; kernel ntfs3: RENAME_NOREPLACE only) still merge (review 220 R-M1). Test hook (TITANIA_TEST_HOOKS=1):
  * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
- * EINVAL), nolink (linkat: EPERM, as without hard links), exdev (the twin's move out of drive_c: EXDEV), noout (every
- * move of the twin itself: EACCES, a merge that cannot finish). */
-enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOLINK = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
+ * EINVAL), noxattr (tt_set_mark: ENOSPC), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin
+ * itself: EACCES, a merge that cannot finish). */
+enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
 static unsigned rename_faults(void)
 {
     static int f = -1;
@@ -1625,7 +1626,7 @@ static unsigned rename_faults(void)
         if (h && !strcmp(h, "1") && e) {
             if (strstr(e, "norename2")) f |= RF_NORENAME2;
             if (strstr(e, "noexchange")) f |= RF_NOEXCHANGE;
-            if (strstr(e, "nolink")) f |= RF_NOLINK;
+            if (strstr(e, "noxattr")) f |= RF_NOXATTR;
             if (strstr(e, "exdev")) f |= RF_EXDEV;
             if (strstr(e, "noout")) f |= RF_NOOUT;
         }
@@ -1635,61 +1636,50 @@ static unsigned rename_faults(void)
 static int rename2(int fd, const char *n, int fd2, const char *n2, unsigned flags)
 {
     if ((rename_faults() & RF_NORENAME2) || ((flags & 2) && (rename_faults() & RF_NOEXCHANGE))) { errno = EINVAL; return -1; }
-    return (int)syscall(SYS_renameat2, fd, n, fd2, n2, flags);
+    int r = renameat2(fd, n, fd2, n2, flags);
+    if (r && (errno == ENOSYS || errno == EOPNOTSUPP)) errno = EINVAL;   /* one answer for "does not know the flag" */
+    return r;
 }
-/* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a file by
- * linkat (EEXIST is atomic) and the unlink of its old name, without hard links too a plain rename after n2 was found
- * absent (as place_new); a directory by a plain rename over an empty directory made for it (rename replaces only an
- * empty directory, so a directory made there meanwhile by another is never replaced). 0, or -1 and errno. */
-static int move_noreplace(int fd, const char *n, int fd2, const char *n2)
+int tt_set_mark(int fd, const char *name)
+{
+    if (rename_faults() & RF_NOXATTR) { errno = ENOSPC; return -1; }
+    return fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
+}
+/* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a plain rename
+ * after n2 was found absent (as place_new). shortcut: what another makes there between the two calls is replaced. The atomic
+ * ways are worse where every program renames through here: a link and an unlink leave open handles with a deleted name, a file
+ * of ours that holds the name is a change nobody made to the watchers of the folder. 0, or -1 and errno. */
+int tt_move_noreplace(int fd, const char *n, int fd2, const char *n2)
 {
     if (!rename2(fd, n, fd2, n2, 1 /* RENAME_NOREPLACE */)) return 0;
-    if (errno != EINVAL && errno != ENOSYS) return -1;
+    if (errno != EINVAL) return -1;
     struct stat st;
-    if (fstatat(fd, n, &st, AT_SYMLINK_NOFOLLOW)) return -1;
-    if (S_ISDIR(st.st_mode)) {
-        if (mkdirat(fd2, n2, 0700)) return -1;   /* EEXIST: taken */
-        if (!renameat(fd, n, fd2, n2)) return 0;
-        int e = errno;
-        unlinkat(fd2, n2, AT_REMOVEDIR);   /* ours, empty (ENOTEMPTY when another filled it: it stays) */
-        errno = e;
-        return -1;
-    }
-    int r = (rename_faults() & RF_NOLINK) ? (errno = EPERM, -1) : linkat(fd, n, fd2, n2, 0);   /* a link is not followed */
-    if (!r) {
-        if (!unlinkat(fd, n, 0)) return 0;
-        int e = errno;
-        unlinkat(fd2, n2, 0);   /* the same file under the new name: the old one stays */
-        errno = e;
-        return -1;
-    }
-    if (errno == EEXIST || errno == ENOENT || errno == ENOSPC || errno == EROFS || errno == EDQUOT) return -1;
     if (!fstatat(fd2, n2, &st, AT_SYMLINK_NOFOLLOW)) { errno = EEXIST; return -1; }
-    if (errno != ENOENT) return -1;
-    return renameat(fd, n, fd2, n2);
+    return errno == ENOENT ? renameat(fd, n, fd2, n2) : -1;
 }
 /* fd/n and fd2/n2 exchange places: RENAME_EXCHANGE, atomic; without it fd2/n2 moves to fd/"<n>.wine" first and then
- * fd/n to fd2/n2, both with move_noreplace (a crash between the two: Wine's file is in the twin, the next merge moves
+ * fd/n to fd2/n2, both with tt_move_noreplace (a crash between the two: Wine's file is in the twin, the next merge moves
  * the twin's in as missing). kept: the name the other file has in fd afterwards. */
-static int exchange(int fd, const std::string &n, int fd2, const char *n2, std::string &kept)
+int tt_exchange(int fd, const std::string &n, int fd2, const char *n2, std::string &kept)
 {
     kept = n;
     if (!rename2(fd, n.c_str(), fd2, n2, 2 /* RENAME_EXCHANGE */)) return 0;
-    if (errno != EINVAL && errno != ENOSYS) return -1;
+    if (errno != EINVAL) return -1;
     struct stat st;
     for (int i = 0; ; i++) {
         kept = n + ".wine" + (i ? "." + std::to_string(i) : "");
         if (fstatat(fd, kept.c_str(), &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) break;
         if (i == 100) return -1;
     }
-    if (move_noreplace(fd2, n2, fd, kept.c_str())) return -1;
-    if (!move_noreplace(fd, n.c_str(), fd2, n2)) return 0;
+    if (tt_move_noreplace(fd2, n2, fd, kept.c_str())) return -1;
+    if (!tt_move_noreplace(fd, n.c_str(), fd2, n2)) return 0;
     int e = errno;
-    move_noreplace(fd, kept.c_str(), fd2, n2);   /* back where it was (when nothing took the name meanwhile) */
+    if (tt_move_noreplace(fd, kept.c_str(), fd2, n2))   /* back where it was (when nothing took the name meanwhile) */
+        tt_log("rename: %s left as %s (%s)\n", n2, kept.c_str(), strerror(errno));
     errno = e;
     return -1;
 }
-/* a name exchange() gave Wine's file in the twin: never moved into Wine's directory */
+/* a name tt_exchange() gave Wine's file in the twin: never moved into Wine's directory */
 static bool wine_kept_name(const std::string &n)
 {
     size_t p = n.rfind(".wine");
@@ -1726,7 +1716,7 @@ static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std
         auto it = have.find(l);
         if (it == have.end()) {   /* Wine's directory lacks it: it moves there under its name */
             if (wine_kept_name(n)) m.left.push_back(rel + n);
-            else if (!move_noreplace(tfd, n.c_str(), kfd, n.c_str())) m.moved++;
+            else if (!tt_move_noreplace(tfd, n.c_str(), kfd, n.c_str())) m.moved++;
             else if (errno != ENOENT) m.left.push_back(rel + n);   /* ENOENT: gone meanwhile */
             continue;
         }
@@ -1763,7 +1753,7 @@ static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std
             }
         }
         std::string kept;
-        if (why && !exchange(tfd, n, kfd, other.c_str(), kept)) {
+        if (why && !tt_exchange(tfd, n, kfd, other.c_str(), kept)) {
             m.swapped++;
             m.left.push_back(rel + kept + " (" + why + ", exchanged for the twin's " + n + ")");
         } else {
@@ -1826,7 +1816,7 @@ static void wow64_twin_merge(const char *prefix)
                 out = base + "/SysWOW64.titania-twin" + (i ? "." + std::to_string(i) : "");
                 int r = (rename_faults() & RF_NOOUT) ? (errno = EACCES, -1)
                       : (rename_faults() & RF_EXDEV) && base == prefix ? (errno = EXDEV, -1)
-                      : move_noreplace(AT_FDCWD, tdir.c_str(), AT_FDCWD, out.c_str());
+                      : tt_move_noreplace(AT_FDCWD, tdir.c_str(), AT_FDCWD, out.c_str());
                 err = r ? errno : 0;
                 if (err != EEXIST) break;
             }
@@ -3146,7 +3136,7 @@ static std::vector<WCHAR> pfr_serialize_pairs(const std::vector<std::pair<std::u
     return out;
 }
 
-static char *pfr_nt_path_to_unix(const std::u16string &s_in)
+static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_name = nullptr, const char *from = nullptr)   /* new_name: it is the new name of the file from */
 {
     std::u16string s = s_in;
     if (s.size() >= 2 && s[0] == u'*' && s[1] == u'1') s.erase(0, 2);   /* Win11 prefix */
@@ -3157,7 +3147,9 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in)
     if (s.empty()) return nullptr;
     char *u8 = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
     if (!u8) return nullptr;
-    char *u = tt_win_to_unix(u8);
+    char *u = nullptr;
+    if (!new_name) u = tt_win_to_unix(u8);
+    else tt_new_name_resolve_unix(u8, &u, new_name, from);   /* (bug, DATA LOSS: "there:x" made the file a stream) */
     free(u8);
     if (!u || !*u || !strcmp(u, "/")) { free(u); return nullptr; }
     if (tt_drive_root_path(u)) { free(u); return nullptr; }
@@ -3199,11 +3191,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bo
     close(sfd);
     if (close(dfd) != 0) ok = false;
     if (!ok) { unlink(tmp.c_str()); return false; }
-    int rr = replace ? rename(tmp.c_str(), udst) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst, RENAME_NOREPLACE);
-    if (rr != 0 && !replace && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
-        struct stat ds;
-        rr = !lstat(udst, &ds) ? (errno = EEXIST, -1) : rename(tmp.c_str(), udst);
-    }
+    int rr = replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst);
     if (rr != 0) { unlink(tmp.c_str()); return false; }
     unlink(usrc);
     return true;
@@ -3278,29 +3266,13 @@ static void pfr_execute_all_locked(void)
         std::u16string dst_str = pr.second;
         bool replace = (!dst_str.empty() && dst_str[0] == u'!');
         if (replace) dst_str.erase(0, 1);
-        char *udst = pfr_nt_path_to_unix(dst_str);
+        std::string name;
+        char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
         if (!udst) { free(usrc); continue; }
-        struct stat ds;
-        bool dst_exists = (lstat(udst, &ds) == 0);
-        bool moved = false;
-        if (dst_exists && ss.st_dev == ds.st_dev && ss.st_ino == ds.st_ino && strcmp(usrc, udst) == 0) {
-            moved = false;
-        } else if (dst_exists && !replace) {
-            moved = false;   /* without '!' prefix, reject overwrite */
-        } else if (dst_exists && S_ISDIR(ds.st_mode) && !S_ISDIR(ss.st_mode)) {
-            moved = false;   /* never replace a directory with a file */
-        } else {
-            int rr = replace ? rename(usrc, udst)
-                             : renameat2(AT_FDCWD, usrc, AT_FDCWD, udst, RENAME_NOREPLACE);
-            if (rr != 0 && !replace && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP))
-                rr = !lstat(udst, &ds) ? (errno = EEXIST, -1) : rename(usrc, udst);
-            if (rr == 0) {
-                moved = true;
-            } else if (errno == EXDEV && S_ISREG(ss.st_mode)) {
-                moved = pfr_copy_replace(usrc, udst, ss.st_mode, replace);
-            }
-        }
+        /* (no share checks: at a restart nobody has the files open) */
+        bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
         if (moved) {
+            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
             tt_ci_cache_invalidate_dir(usrc);
             tt_ci_cache_invalidate_dir(udst);
             tt_shortcuts_changed_unix(usrc);

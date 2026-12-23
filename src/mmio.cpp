@@ -13,7 +13,6 @@
 #include "titania.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
-#include "util/file_save.h"
 #include "util/guest_copy.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1067,38 +1066,11 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     proc_release(ent);
     return r;
 }
-static UINT rename_u8(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
+/* MoveFile knows what is a name for a file, and the way where the host cannot do it in one step (bug, DATA LOSS: "there:x" made the file a stream) */
+static UINT rename_file(const WCHAR *from, const WCHAR *to)
 {
-    (void)info; (void)flags;
-    if (!from || !to) return MMIOERR_FILENOTFOUND;
-    char *a = tt_win_to_unix(from), *b = tt_win_to_unix(to);
-    int r = -1;
-    struct stat held;
-    if (a && !stat(a, &held) && tt_share_check(held.st_dev, held.st_ino, 0x10000 /* DELETE */, 7)) { free(a); a = nullptr; }   /* as MoveFile */
-    if (a && b) {
-        r = renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE);
-        if (r != 0 && (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)) {
-            if (linkat(AT_FDCWD, a, AT_FDCWD, b, 0) == 0) {
-                if (unlink(a) == 0) {
-                    r = 0;
-                } else {
-                    int saved = errno;
-                    unlink(b);
-                    errno = saved;
-                    r = -1;
-                }
-            } else {
-                int le = errno;
-                if (le != EEXIST && le != ENOENT && le != ENOSPC && le != EROFS && le != EDQUOT) {
-                    struct stat st;
-                    if (lstat(b, &st) != 0 && errno == ENOENT)
-                        r = rename(a, b);
-                }
-            }
-        }
-    }
-    free(a); free(b);
-    return r ? MMIOERR_FILENOTFOUND : 0;
+    auto move = TT_BUILTIN_FN("kernel32", MoveFileW, BOOL, LPCWSTR, LPCWSTR);
+    return from && to && move && move(from, to) ? 0 : MMIOERR_FILENOTFOUND;
 }
 static WINAPI UINT tt_mmioRenameW(const WCHAR *from, const WCHAR *to, const MMIOINFO_ *info, DWORD flags)
 {
@@ -1108,9 +1080,7 @@ static WINAPI UINT tt_mmioRenameW(const WCHAR *from, const WCHAR *to, const MMIO
     if (to && !tt_safe_cwcsnlen(to, 32768, &len)) return MMSYSERR_INVALPARAM;
     LRESULT r = rename_proc(from, to, nullptr, nullptr, info, flags);
     if (r != -1) return (UINT)r;
-    if (!from || !to) return MMIOERR_FILENOTFOUND;
-    tt::U8 a(from), b(to);
-    return rename_u8(a.c_str(), b.c_str(), info, flags);
+    return rename_file(from, to);
 }
 static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
 {
@@ -1120,9 +1090,10 @@ static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOIN
     if (to && !tt_safe_cstrnlen(to, 32768, &len)) return MMSYSERR_INVALPARAM;
     LRESULT r = rename_proc(nullptr, nullptr, from ? from : "", to ? to : "", info, flags);
     if (r != -1) return (UINT)r;
-    if (!from || !to) return MMIOERR_FILENOTFOUND;
-    tt::AU a(from), b(to);
-    return rename_u8(a, b, info, flags);
+    WCHAR *a = tt_acp2w(from, -1), *b = tt_acp2w(to, -1);
+    r = rename_file(a, b);
+    free(a); free(b);
+    return (UINT)r;
 }
 
 /* ------------------------------------------------------------------ PlaySound A / sndPlaySound */

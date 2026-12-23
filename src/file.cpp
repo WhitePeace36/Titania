@@ -12,6 +12,7 @@
 #include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/host_move.h"
 #include "util/mb_tail.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
@@ -1124,7 +1125,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
             if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
         }
-        if (is_ads) fsetxattr(fd, "user.titania.ads", "1", 1, 0);   /* ours: DeleteFile of the base takes it (tt_ads_sidecar_ours) */
+        if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
+            tt_set_mark(fd, "user.titania.ads");
+            if (base_up) setxattr(base_up, TT_STREAMS_XATTR, "1", 1, 0);
+        }
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
@@ -3493,7 +3497,7 @@ DWORD tt_file::nt_error(NTSTATUS st)
     return tt_ntstatus_to_dos_error(st);
 }
 /* SetFileInformationByHandle: NtSetInformationFile with the matching class (ntdll.cpp). The rename
- * classes take a DOS path, made absolute here; a bare name renames within the file's directory. */
+ * classes take a DOS path, made absolute here: a relative one starts at the current directory. */
 static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, DWORD size)
 {
     struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
@@ -3518,46 +3522,40 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     static void *s_sif;
     void *nt_sif = tt_ntdll_hooked(&s_sif, "NtSetInformationFile");
     if (nt == 10 || nt == 65) {
-        const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
-        if (size < 2 * P + 4) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        DWORD nl = tt_rd32_le((const uint8_t *)buf + 2 * P);
-        if (nl > size - (2 * P + 4)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-        if (nl & 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        std::u16string name(nl / 2, u'\0');
-        if (nl / 2) memcpy(&name[0], (const uint8_t *)buf + 2 * P + 4, (nl / 2) * 2);
-        HANDLE root = nullptr;
-        memcpy(&root, (const uint8_t *)buf + P, sizeof root);
-        bool bare = name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos && name.find(u':') == std::u16string::npos;
-        if (!root && name.compare(0, 4, u"\\\\?\\") == 0) name = u"\\??\\" + name.substr(4);   /* \\?\C:\x */
-        else if (!root && !bare && name.compare(0, 4, u"\\??\\") != 0) {
-            std::u16string dos = name;
-            WCHAR full[4096];
-            typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-            static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
-            DWORD l = gfp((const WCHAR *)dos.c_str(), 4096, full, NULL);
-            if (!l || l >= 4096) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-            if (l >= 2 && full[0] == '\\' && full[1] == '\\')
-                name = u"\\??\\UNC\\" + std::u16string((const char16_t *)full + 2, l - 2);
-            else
-                name = u"\\??\\" + std::u16string((const char16_t *)full, l);
+        /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4. The name is an ordinary DOS path up to
+         * its NUL, FileNameLength and size do not count (sweep205 rename.*; bug: a length in characters moved the file to half of its
+         * path). Every value is read once: another thread may write there, and the memory may end behind the NUL. */
+        const size_t P = sizeof(void *), at = 2 * P + 4;
+        if (size < at) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        const uint8_t *b = (const uint8_t *)buf;
+        uint32_t flags = 0;
+        void *root = nullptr;
+        uint16_t c = 0;
+        std::u16string name;
+        bool ok = tt_peek_u32(b, &flags) && tt_peek_ptr(b + P, &root);
+        while (ok && name.size() < 0x7FFF && (ok = tt_peek_u16(b + at + name.size() * 2, &c)) && c) name += (char16_t)c;
+        if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        static void *s_d2n;
+        auto d2n = (NTSTATUS (WINAPI *)(const WCHAR *, UNICODE_STRING *, WCHAR **, void *))tt_cached_builtin(&s_d2n, "ntdll", "RtlDosPathNameToNtPathName_U_WithStatus");
+        UNICODE_STRING un = {};
+        const bool stream = name[0] == u':';   /* ":x": the new name of the handle's stream, no path (sweep215 setname.-x) */
+        if (stream) { un.Buffer = (WCHAR *)name.data(); un.Length = (USHORT)(name.size() * 2); }
+        st = name.size() == 0x7FFF ? (NTSTATUS)0xC0000106 /* NAME_TOO_LONG */ : stream ? 0 : d2n((const WCHAR *)name.c_str(), &un, nullptr, nullptr);
+        if (st) { set_file_err(nt_error(st), st); return FALSE; }
+        /* the counted form. The name is absolute now, so NtSetInformationFile refuses a RootDirectory (87), as on Windows */
+        const size_t rsz = at + un.Length + 2;
+        tt::GuestScratch<IO_STATUS_BLOCK_> gio;
+        uint8_t *ri = (uint8_t *)tt_heap_alloc(rsz, true);
+        if (ri) {
+            memcpy(ri, &flags, sizeof flags);
+            memcpy(ri + P, &root, sizeof root);
+            *(DWORD *)(ri + 2 * P) = un.Length;
+            memcpy(ri + at, un.Buffer, un.Length);
         }
-        size_t rsz = 2 * P + 4 + name.size() * 2 + 2;
-        if (nt_sif) {
-            tt::GuestScratch<IO_STATUS_BLOCK_> gio;
-            uint8_t *ri = (uint8_t *)tt_heap_alloc(rsz, true);
-            if (!gio || !ri) { if (ri) tt_heap_free(ri); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            memcpy(ri, buf, 2 * P);
-            *(DWORD *)(ri + 2 * P) = (DWORD)name.size() * 2;
-            memcpy(ri + 2 * P + 4, name.data(), name.size() * 2);
-            st = tt_hooked_nt(nt_sif, h, gio.get(), ri, (ULONG)rsz, nt);
-            tt_heap_free(ri);
-        } else {
-            std::vector<uint8_t> ri(rsz);
-            memcpy(ri.data(), buf, 2 * P);
-            *(DWORD *)(ri.data() + 2 * P) = (DWORD)name.size() * 2;
-            memcpy(ri.data() + 2 * P + 4, name.data(), name.size() * 2);
-            st = tt_nt_set_info_file_internal(h, &io, ri.data(), (ULONG)ri.size(), nt);
-        }
+        if (!stream) tt_heap_free(un.Buffer);
+        if (!gio || !ri) { if (ri) tt_heap_free(ri); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        st = nt_sif ? tt_hooked_nt(nt_sif, h, gio.get(), ri, (ULONG)rsz, nt) : tt_nt_set_info_file_internal(h, gio.get(), ri, (ULONG)rsz, nt);
+        tt_heap_free(ri);
     } else if (nt_sif) {
         tt::GuestScratch<IO_STATUS_BLOCK_> gio;
         if (!gio) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

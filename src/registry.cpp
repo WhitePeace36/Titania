@@ -28,6 +28,7 @@
 #include "util/crc32.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
+#include "util/host_move.h"
 #include "util/regf.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -6019,6 +6020,7 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
 {
     if (!newfile || !*newfile || !oldfile || !*oldfile) return ERROR_INVALID_PARAMETER;
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
+    if (DWORD e = tt_new_name_resolve_unix(tt::U8((const WCHAR *)oldfile).c_str(), nullptr)) return (LONG)e;   /* (bug: the hive became a stream) */
     std::string np = host_path(newfile), op = host_path(oldfile);
     Key tree;
     LONG r = load_tree(np, &tree);
@@ -6040,12 +6042,7 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     if (int e = reg.hv[k->hive].lock_err ? reg.hv[k->hive].lock_err : reg.hv[k->hive].load_err) return save_error(e);
     struct stat st;
     if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    int rr = renameat2(AT_FDCWD, mfile.c_str(), AT_FDCWD, op.c_str(), RENAME_NOREPLACE);
-    if (rr != 0 && (errno == ENOSYS || errno == EINVAL)) {
-        if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-        if (errno == ENOENT) rr = rename(mfile.c_str(), op.c_str());
-    }
-    if (rr != 0) return errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno);
+    if (tt_move_noreplace(AT_FDCWD, mfile.c_str(), AT_FDCWD, op.c_str())) return errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno);
     auto back = [&] { if (rename(op.c_str(), mfile.c_str())) tt_log("registry: %s is now %s: %s\n", mfile.c_str(), op.c_str(), strerror(errno)); };
     if (rename(np.c_str(), mfile.c_str())) { r = tt_errno_to_win(errno); back(); return r; }
     Key *files = k->parent == &reg.machine ? mount_files(true) : nullptr;

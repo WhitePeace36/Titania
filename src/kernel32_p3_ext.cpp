@@ -24,9 +24,11 @@
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
+#include "nls.h"
 #include "util/ascii.h"
 #include "util/completing.h"
 #include "util/guest_probe.h"
+#include "util/host_move.h"
 #include "util/sd_tail.h"
 #include "util/str_conv.h"
 #include "util/win_path.h"
@@ -189,12 +191,14 @@ static bool tx_is_device_or_pipe_path(const std::string &u8)
     return false;
 }
 
-static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_out, std::string &key_out)
+static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_out, std::string &key_out, std::string *new_name = nullptr)   /* new_name: it is a file's new name */
 {
     if (wpath.empty()) return false;
     std::string u8 = tt_u16_to_utf8(wpath);
     if (u8.empty() || tx_is_device_or_pipe_path(u8)) return false;
-    char *u = tt_win_to_unix(u8.c_str());
+    char *u = nullptr;
+    if (!new_name) u = tt_win_to_unix(u8.c_str());
+    else tt_new_name_resolve_unix(u8.c_str(), &u, new_name);
     if (!u || !u[0]) { free(u); return false; }
     std::string p(u);
     free(u);
@@ -204,7 +208,8 @@ static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_
         p = std::string(cwd) + "/" + p;
     }
     unix_out = tx_normalize_abs_unix(p);
-    key_out = to_lower_ascii(unix_out);
+    key_out = tt_name_fold(unix_out.data(), unix_out.size());   /* (bug, DATA LOSS where the host ignores case: ASCII only, the commit deleted what it had placed) */
+    if (new_name) *new_name = unix_out.substr(0, unix_out.rfind('/') + 1) + new_name->substr(new_name->rfind('/') + 1);
     return true;
 }
 
@@ -698,7 +703,7 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
 bool tt_tx_name_taken(const char *unix_path)
 {
     if (!s_tx_new_names.load(std::memory_order_acquire)) return false;
-    std::string key = to_lower_ascii(tx_normalize_abs_unix(unix_path));
+    const std::string p = tx_normalize_abs_unix(unix_path), key = tt_name_fold(p.data(), p.size());
     auto &reg = tt_ktm::ktm_reg();
     tt::ScopedLock lk(reg.mu);
     for (auto &kv : reg.txs) {
@@ -1356,12 +1361,14 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    std::string src_unix, src_key, dst_unix, dst_key;
-    if (tx_resolve_unix_path(wsrc, src_unix, src_key) && tx_resolve_unix_path(wdst, dst_unix, dst_key)) {
+    std::string src_unix, src_key, dst_unix, dst_key, dst_name;
+    if (tx_resolve_unix_path(wsrc, src_unix, src_key) && !tt_is_stream(src_unix.c_str()) && tx_resolve_unix_path(wdst, dst_unix, dst_key, &dst_name)) {   /* streams: refused below, by MoveFile */
+        const bool same = src_key == dst_key;   /* another case of the name */
         for (int attempt = 0; attempt < 4; attempt++) {
             bool src_is_staged = false;
-            std::string src_stage;
+            std::string src_stage, src_name = src_unix;
             uint64_t tx_seq = 0;
+            bool src_noreplace = false;
             bool dst_staged = false, dst_deleted = false;
             {
                 auto &reg = tt_ktm::ktm_reg();
@@ -1373,6 +1380,8 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                     if (sit->second.deleted) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
                     src_is_staged = true;
                     src_stage = sit->second.stage_unix;
+                    if (!sit->second.name_unix.empty()) src_name = sit->second.name_unix;
+                    if (same) src_noreplace = sit->second.noreplace;
                 }
                 auto dit = t->staged_files.find(dst_key);
                 if (dit != t->staged_files.end()) {
@@ -1390,11 +1399,11 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                 if (S_ISDIR(src_st.st_mode))
                     return tt_MoveFileWithProgressW((const WCHAR *)wsrc.c_str(), (const WCHAR *)wdst.c_str(), prog, data, flags);
             }
-            if (src_key == dst_key) return TRUE;
+            if (same && src_name == dst_name) return TRUE;
 
             struct stat dst_st{};
             bool dst_exists = dst_staged || (!dst_deleted && lstat(dst_unix.c_str(), &dst_st) == 0);
-            if (dst_exists && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */)) {
+            if (dst_exists && !same && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */)) {
                 tt_set_last_error(ERROR_ALREADY_EXISTS);
                 return FALSE;
             }
@@ -1463,9 +1472,9 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                         sent.stage_unix.clear();
                         sent.stage_win.clear();
                         sent.deleted = true;
-                        bool noreplace = (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
+                        bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
                         if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
-                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace };
+                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, 0, dst_name };
                     }
                 }
             }
