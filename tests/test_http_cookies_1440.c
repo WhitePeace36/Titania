@@ -300,7 +300,8 @@ static void labels(void)
         }
     }
     /* from here not recorded. A server's cookies: a host without a dot is not above others, a public suffix is one with a
-     * dot behind it too, parts of an address are no domain, and plain http is plain http on this machine too */
+     * dot behind it too, parts of an address are no domain. Recorded: Secure over plain http on this machine is not sent
+     * either (run14/sweep149 q1440.securelo.*) */
     fetch("solo", "/set?s1=1&s2=1;domain=solo", NULL);
     fetch("solo", "/echo", NULL);
     CHECK(has_ck(out, "s1=1") && has_ck(out, "s2=1"), "inet=%d host without a dot: '%s'", inet, out);

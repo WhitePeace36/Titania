@@ -567,7 +567,8 @@ bool tt_http_public_suffix(std::string dom, bool wininet)
 static bool numeric_end(const std::string &dom) { return dom.find_first_not_of("0123456789", dom.rfind('.') + 1) == std::string::npos; }   /* as no name does */
 /* May `host` set a cookie for `domain` (empty: no Domain), *alone: which stays with it as host is a public suffix or has no
  * dot. As recorded (q1440.suffix.*, run10/sweep137 q1440.cookie.localhost.*, .single_label.*): WinINet refuses a Domain that
- * is a suffix even from that very host; a server's for a host without a dot is not recorded and accepted. */
+ * is a suffix even from that very host. A server's for a host without a dot is accepted for both; only WinHTTP takes it
+ * (run14/sweep149 q1440.domain.*.own_label*): left to do for WinINet. */
 static bool domain_ok(const std::string &host, const std::string &domain, bool wininet, bool from_server, bool *alone)
 {
     const bool v6 = host.find(':') != std::string::npos, dot = host.find('.') != std::string::npos;
@@ -611,6 +612,7 @@ static int age_number(std::string_view v, long long *n)
  *   Age (age.*): WinHTTP ignores Max-Age. A server's last whole number wins over Expires, one out of range is none; for
  *   InternetSetCookie the cookie is gone if any Max-Age is not positive or out of range, or Expires is past.
  *   Secure (secure.*): stored over plain http too, which may also replace a Secure cookie; __Host- and __Secure- mean nothing.
+ *   Never sent over plain http, to localhost, *.localhost and 127.0.0.1 neither (run14/sweep149 q1440.securelo.*).
  *   Number (lines.*, perhost.*): none per answer, see jar_set; all of a domain's are sent.
  * What Curl_cookie_add (8.23) and what it calls check besides, which is not recorded:
  *   kept: no name; control bytes anywhere; one bad Domain of several; part of an address; path quotes, "/" for a path that

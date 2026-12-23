@@ -60,6 +60,8 @@ system Wine's i386-windows); skipped without Wine i386 DLLs or when they are str
 - `sh -c` lines: end with the program's exit code (`out=$(...); rc=$?; ...; exit $rc`); `! command` never fails under
   `set -e`, write `if command; then exit 1; fi`.
 - Every program in `TESTS` needs a run line (`tests/par_runner_test.sh` checks this and the rules above).
+- `test_winhttpws_keys_1440` needs a host libcurl before 7.88 or after 8.11: with those between, WebSockets over TLS read
+  and write without the records in memory that the test is about (`src/http.cpp`).
 
 ## Parallel test runner
 `make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
