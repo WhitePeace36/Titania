@@ -8938,3 +8938,12 @@ tests/test_file_saves_1440.c   ^test_file_saves_1440\b
 src/wmvcore.cpp                ^test_file_saves_1440\b
 src/ntdll_rtl_str_ext.cpp      ^test_file_saves_1440\b
 src/msi_db.cpp                 ^test_file_saves_1440\b
+# user32 rows of the win-probe sweeps 69, 91 and 92
+src/user32_window.cpp        ^test_user32_controls_1440\b
+src/user32_events.cpp        ^test_user32_controls_1440\b
+src/user32_geom.cpp          ^test_user32_controls_1440\b
+src/user32_display.cpp       ^test_user32_controls_1440\b
+src/menu.cpp                 ^test_user32_controls_1440\b
+tests/test_user32_controls_1440.c ^test_user32_controls_1440\b
+src/clipboard.cpp            ^(user32_585|test_user32_controls_1440)\b
+tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1384_p4_gfx_ole_ui2)\b

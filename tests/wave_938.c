@@ -87,7 +87,7 @@ static void test_user32_gdi(HWND hwnd)
     CHECK(GetSystemMetrics(52) > 0 && GetSystemMetrics(53) > 0, "SM_CX/CYSMSIZE");
     CHECK(GetSystemMetrics(85) > 0 && GetSystemMetrics(93) > 0, "SM 85/93");
     CHECK(GetSystemMetrics(91) == 0, "SM_MOUSEHORIZONTALWHEELPRESENT");
-    CHECK(GetSystemMetrics(92) == 4, "SM_CXPADDEDBORDER");
+    CHECK(GetSystemMetrics(92) == 0, "SM_CXPADDEDBORDER");   /* 0 below subsystem 6.0, as this program (Win11 26100, sweep136) */
     SetLastError(0x12345);
     CHECK(GetSystemMetrics(97) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "SM 97 invalid");
 

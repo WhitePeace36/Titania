@@ -1060,6 +1060,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         reclaim_abandoned_loader_lock();
         pthread_mutex_lock(&tt_loader_lock);
     }
+    { extern void tt_clip_process_exit(void); tt_clip_process_exit(); }   /* the clipboard it left open */
     { extern void tt_fls_thread_callbacks(tt_thread *t); tt_fls_thread_callbacks(tt_current()); }
     extern void tt_loader_process_detach(void);
     tt_loader_process_detach();

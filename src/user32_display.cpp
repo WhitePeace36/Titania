@@ -1795,7 +1795,8 @@ struct ncm_state {
     bool inited = false;
     int iBorderWidth = 1;
     int iScrollWidth = 17, iScrollHeight = 17;
-    int iCaptionWidth = 22, iCaptionHeight = 22;
+    int iCaptionWidth = 36, iCaptionHeight = 22;   /* the theme's button; the registry and SM_CXMIN have caption_reg_w */
+    int caption_reg_w = 22;
     LOGFONTW lfCaptionFont{};
     int iSmCaptionWidth = 22, iSmCaptionHeight = 22;
     LOGFONTW lfSmCaptionFont{};
@@ -1804,12 +1805,12 @@ struct ncm_state {
     LOGFONTW lfStatusFont{};
     LOGFONTW lfMessageFont{};
     int iPaddedBorderWidth = 0;
-    int caption_ave_w = 0;
+    int caption_ave_w = 7;   /* Segoe UI 9pt on Windows; the font that stands in for it here may be narrower */
     int menu_check_sz = 0;
 };
 static ncm_state spi_ncm;
 static std::string spi_wallpaper;                                       /* SPI_GET/SETDESKWALLPAPER (access_lock) */
-static int spi_mm[4] = { 160, 0, 0, 8 /* ARW_HIDE */ };               /* SPI_GET/SETMINIMIZEDMETRICS (access_lock) */
+static int spi_mm[4] = { 154, 0, 0, 8 /* ARW_HIDE */ };               /* SPI_GET/SETMINIMIZEDMETRICS (access_lock); SM_CXMINIMIZED is 6 more: 160 (Win11 26100) */
 static void ncm_font_metrics(const LOGFONTW *lf, int *out_h, int *out_ext, int *out_ave)
 {
     DWORD saved_err = tt_get_last_error();
@@ -1856,7 +1857,9 @@ static void ncm_ensure_init_locked(void)
     default_logfont(&spi_ncm.lfMenuFont, false);
     default_logfont(&spi_ncm.lfStatusFont, false);
     default_logfont(&spi_ncm.lfMessageFont, false);
+    /* a program marked for a Windows before Vista sees the padding as part of iBorderWidth (Win11 26100: 5 and 0, SM_CXFRAME 8) */
     spi_ncm.iPaddedBorderWidth = padded_border();
+    if (!spi_ncm.iPaddedBorderWidth) spi_ncm.iBorderWidth = 5;
     spi_ncm.inited = true;
 }
 static ncm_state ncm_snapshot(void)
@@ -1904,28 +1907,21 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 11: case 12: return 32;                       /* SM_CXICON */
     case 13: case 14: return 32;                       /* SM_CXCURSOR */
     case 15: return ncm_snapshot().iMenuHeight + 1;    /* SM_CYMENU */
-    case 16: { RECT p = primary_rect(); return (p.right - p.left) - 2 * (ncm_snapshot().iBorderWidth + 3); } /* SM_CXFULLSCREEN */
+    case 16: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXFULLSCREEN: a maximized window's client area */
     case 17: {                                         /* SM_CYFULLSCREEN */
         RECT p = primary_rect();
         ncm_state s = ncm_snapshot();
-        return (p.bottom - p.top) - ((s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3));
+        return (p.bottom - p.top) - (s.iCaptionHeight + 1);
     }
     case 19: return 1;                                 /* SM_MOUSEPRESENT */
     case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
     case 28: case 34: {                                /* SM_CXMIN, SM_CXMINTRACK */
         ncm_state s = ncm_snapshot();
-        int ave = s.caption_ave_w;
-        if (ave <= 0) {
-            ncm_font_metrics(&s.lfCaptionFont, nullptr, nullptr, &ave);
-            pthread_mutex_lock(&access_lock);
-            if (spi_ncm.caption_ave_w == 0) spi_ncm.caption_ave_w = ave;
-            pthread_mutex_unlock(&access_lock);
-        }
-        return 3 * std::max(s.iCaptionWidth, 8) + s.iCaptionHeight + 4 + 4 * ave + 2 * (s.iBorderWidth + 3);
+        return 3 * std::max(s.caption_reg_w, 8) + s.iCaptionHeight + 4 + 4 * s.caption_ave_w + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth);
     }
     case 29: case 35: {                                /* SM_CYMIN, SM_CYMINTRACK */
         ncm_state s = ncm_snapshot();
-        return (s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3);
+        return (s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth);   /* sizing frame with its padding: 39 (Win11 26100) */
     }
     case 30: tt_set_last_error(0); return ncm_snapshot().iCaptionWidth; /* SM_CXSIZE (Win11 clears LastError) */
     case 31: return ncm_snapshot().iCaptionHeight;     /* SM_CYSIZE */
@@ -1948,7 +1944,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
     case 83: return spi_load(spi_focus_border_w);          /* SM_CXFOCUSBORDER */
     case 84: return spi_load(spi_focus_border_h);          /* SM_CYFOCUSBORDER */
-    case 85: return 1;                                 /* internal Win11 metric */
+    case 85: return 4;                                 /* internal Win11 metric */
     case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: {                                /* SM_CXSMICON, SM_CYSMICON */
         if (tt_IsProcessDPIAware()) {
@@ -1957,10 +1953,11 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
         }
         return 16;
     }
-    case 59: { RECT p = primary_rect(); return (p.right - p.left) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4; }   /* SM_CXMAXTRACK */
-    case 60: { RECT p = primary_rect(); return (p.bottom - p.top) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4; }   /* SM_CYMAXTRACK */
-    case 61: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXMAXIMIZED */
-    case 62: { RECT p = primary_rect(); return p.bottom - p.top; }
+    case 59: case 60: case 61: case 62: {              /* SM_CXMAXTRACK, SM_CYMAXTRACK, SM_CXMAXIMIZED, SM_CYMAXIMIZED */
+        RECT p = primary_rect();
+        ncm_state s = ncm_snapshot();
+        return ((i & 1) ? p.right - p.left : p.bottom - p.top) + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth) + (i < 61 ? 4 : 0);
+    }
     case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
     case 76: case 77: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 76 ? v.left : v.top; }
     case 78: case 79: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
@@ -1969,7 +1966,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 82: return 1;                                 /* SM_IMMENABLED */
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
                                                                      * registry value, which is gone; its error stays (oracle) */
-    case 92: return 4;                                 /* SM_CXPADDEDBORDER (Win11 always reports 4) */
+    case 92: return padded_border();                   /* SM_CXPADDEDBORDER */
     case 93: return 1;                                 /* internal Win11 metric */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
@@ -1977,15 +1974,18 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
         return 0;
     }
 }
+/* SM_CXSIZE at another DPI: the theme's 36 is 36.2 cut to a pixel (Win11 26100: 36 at 96, 72 at 192, 377 at 1000 DPI) */
+static int caption_width_for_dpi(int v96, UINT dpi) { return v96 == 36 ? MulDiv_(362, (int)dpi, 960) : MulDiv_(v96, (int)dpi, 96); }
 /* the size metrics at another DPI (Windows scales them from their 96 DPI values): captions and the
  * menu bar keep their 1-pixel line, cursors come in 32/48/64, small icons are even; border/dlgframe/edge do not scale */
 static int metric_for_dpi(int i, int v96, UINT dpi)
 {
     if (dpi == 96) return v96;
     switch (i) {
-    case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 30: case 31:
+    case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 31:
     case 38: case 39: case 52: case 53: case 54: case 55: case 92:
         return MulDiv_(v96, (int)dpi, 96);           /* scroll bars, icons, buttons, menu buttons */
+    case 30: return caption_width_for_dpi(v96, dpi);
     case 32: case 33:                                /* SM_CXFRAME, SM_CYFRAME: scaled iBorderWidth + 3 */
         return MulDiv_(v96 - 3, (int)dpi, 96) + 3;
     case 71: case 72: {                              /* SM_CXMENUCHECK, SM_CYMENUCHECK: from scaled lfMenuFont */
@@ -2241,16 +2241,16 @@ static void ncm_seed_reg_once(const ncm_state &s)
                     wbuf[23] = 0;
                     rsv(hk, name, 0, 1 /* REG_SZ */, (const BYTE *)wbuf, (DWORD)((n + 1) * sizeof(WCHAR)));
                 };
-                seed_twips((const WCHAR *)u"BorderWidth", s.iBorderWidth);
+                seed_twips((const WCHAR *)u"BorderWidth", 1);   /* the user's, whatever this program is marked for */
                 seed_twips((const WCHAR *)u"ScrollWidth", s.iScrollWidth);
                 seed_twips((const WCHAR *)u"ScrollHeight", s.iScrollHeight);
-                seed_twips((const WCHAR *)u"CaptionWidth", s.iCaptionWidth);
+                seed_twips((const WCHAR *)u"CaptionWidth", 22);
                 seed_twips((const WCHAR *)u"CaptionHeight", s.iCaptionHeight);
                 seed_twips((const WCHAR *)u"SmCaptionWidth", s.iSmCaptionWidth);
                 seed_twips((const WCHAR *)u"SmCaptionHeight", s.iSmCaptionHeight);
                 seed_twips((const WCHAR *)u"MenuWidth", s.iMenuWidth);
                 seed_twips((const WCHAR *)u"MenuHeight", s.iMenuHeight);
-                seed_twips((const WCHAR *)u"PaddedBorderWidth", s.iPaddedBorderWidth);
+                seed_twips((const WCHAR *)u"PaddedBorderWidth", 4);
                 rclose(hk);
             }
         }
@@ -2466,7 +2466,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         spi_ncm.iBorderWidth = std::max(1, iv[0]);
         spi_ncm.iScrollWidth = std::max(8, iv[1]);
         spi_ncm.iScrollHeight = std::max(8, iv[2]);
-        spi_ncm.iCaptionWidth = std::max(8, iv[3]);
+        spi_ncm.iCaptionWidth = spi_ncm.caption_reg_w = std::max(8, iv[3]);
         spi_ncm.iCaptionHeight = std::max(iv[4], 2 + cap_h);
         spi_ncm.lfCaptionFont = lfCap;
         spi_ncm.iSmCaptionWidth = std::max(8, sm[0]);
@@ -2833,7 +2833,7 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
         if (!p || !tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
         BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
         sc((int *)(o + 4));                                    /* iBorderWidth */
-        sc((int *)(o + 16));                                   /* iCaptionWidth */
+        *(int *)(o + 16) = caption_width_for_dpi(*(int *)(o + 16), d);
         sc((int *)(o + 408));                                  /* lfMessageFont.lfHeight */
         if (d <= 480) {   /* Win11 DpiServerInfo caps theme-cached metrics at 500% (480 DPI); higher DPIs keep 96-DPI values */
             sc((int *)(o + 8)); sc((int *)(o + 12));           /* iScrollWidth, iScrollHeight */

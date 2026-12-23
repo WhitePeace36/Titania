@@ -1039,12 +1039,12 @@ static void test_live_teb_peb(void)
     /* 6a. padded_border reads live TEB->Peb ImageSubsystemMajorVersion (reflected in AdjustWindowRectEx frame insets) */
     *(ULONG *)(fake_peb + peb_sub_maj_off) = 5;
     RECT r5 = { 0, 0, 100, 100 };
-    CHECK(AdjustWindowRectEx(&r5, WS_OVERLAPPEDWINDOW, FALSE, 0));
+    CHECK(AdjustWindowRectEx(&r5, WS_CAPTION, FALSE, 0));   /* the only frame that differs: 3 and 8 (Win11 26100, sweep136) */
     *(ULONG *)(fake_peb + peb_sub_maj_off) = 6;
     RECT r6 = { 0, 0, 100, 100 };
-    CHECK(AdjustWindowRectEx(&r6, WS_OVERLAPPEDWINDOW, FALSE, 0));
-    CHECK(r5.left - r6.left == 4);
-    CHECK(r6.right - r5.right == 4);
+    CHECK(AdjustWindowRectEx(&r6, WS_CAPTION, FALSE, 0));
+    CHECK(r5.left == -3 && r6.left == -8);
+    CHECK(r5.right == 103 && r6.right == 108);
 
     /* 6b. ShowWindow(SW_SHOWDEFAULT) reads & clears STARTF_USESHOWWINDOW in live TEB->Peb->ProcessParameters */
     *(ULONG *)(fake_pp + pp_winflags_off) = STARTF_USESHOWWINDOW;

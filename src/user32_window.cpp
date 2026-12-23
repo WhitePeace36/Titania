@@ -32,6 +32,21 @@ static pthread_mutex_t implicit_attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, std::pair<DWORD, DWORD>> implicit_attach_map;
 static uint32_t implicit_attach_count = 0;
 
+/* WM_GETMINMAXINFO's default ptMinTrackSize; ins: the frame, with WS_EX_CLIENTEDGE */
+POINT default_min_track(DWORD style, DWORD ex, const RECT &ins)
+{
+    if (!(ex & WS_EX_TOOLWINDOW) && (style & (WS_DLGFRAME | WS_BORDER)))
+        return { tt_GetSystemMetrics(34 /* SM_CXMINTRACK */), tt_GetSystemMetrics(35 /* SM_CYMINTRACK */) };
+    if (style & (WS_THICKFRAME | WS_DLGFRAME | WS_BORDER)) return { ins.right * 2, ins.bottom * 2 };
+    return { 0, 0 };
+}
+/* what a tool window's answer to WM_GETMINMAXINFO is raised to: the message says 16x16, the window becomes 42x39 (Win11 26100) */
+void tool_min_track(DWORD style, DWORD ex, POINT *min)
+{
+    if (!(ex & WS_EX_TOOLWINDOW) || !(style & (WS_DLGFRAME | WS_BORDER))) return;
+    min->x = std::max<LONG>(min->x, 42);
+    min->y = std::max<LONG>(min->y, tt_GetSystemMetrics(35 /* SM_CYMINTRACK */));
+}
 static void implicit_attach_detach(HWND h)
 {
     if (!h || __builtin_expect(__atomic_load_n(&implicit_attach_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
@@ -729,8 +744,6 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     int w_cx = std::max(cs.cx, 0), w_cy = std::max(cs.cy, 0);
     if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
-        DWORD adj_st = norm_style;
-        if ((adj_st & WS_CAPTION) == WS_CAPTION) adj_st &= ~WS_BORDER;
         RECT maxr = mr;
         if (w->parent && tt_is_child(w)) {
             if (tt_window *pw = tt_window_get(w->parent))
@@ -738,26 +751,19 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             else
                 maxr = (RECT){ 0, 0, 0, 0 };
         }
-        RECT ins; frame_insets(adj_st, norm_ex, &ins, tt_is_child(w));
+        RECT ins; frame_insets(norm_style, norm_ex, &ins, tt_is_child(w));
         if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
-        maxr.left -= ins.left; maxr.top -= ins.top; maxr.right += ins.right; maxr.bottom += ins.bottom;
-        LONG min_x = 0, min_y = 0;
-        if (norm_style & (WS_DLGFRAME | WS_BORDER)) {
-            min_x = (norm_ex & WS_EX_TOOLWINDOW) ? 42 : tt_GetSystemMetrics(34 /* SM_CXMINTRACK */);
-            min_y = tt_GetSystemMetrics(35 /* SM_CYMINTRACK */);
-        } else if (norm_style & WS_THICKFRAME) {
-            min_x = ins.left * 2;
-            min_y = ins.top * 2;
-        }
+        maxr.left -= ins.left; maxr.top -= ins.bottom /* without the caption */; maxr.right += ins.right; maxr.bottom += ins.bottom;
         MINMAXINFO mmi = {
             { 0, 0 },
             { maxr.right - maxr.left, maxr.bottom - maxr.top },
             { maxr.left, maxr.top },
-            { min_x, min_y },
+            default_min_track(norm_style, norm_ex, ins),
             { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) }
         };
         call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
         if (!tt_window_get(w->hwnd) || w->destroyed) return NULL;
+        tool_min_track(norm_style, norm_ex, &mmi.ptMinTrackSize);
         if (w_cx > mmi.ptMaxTrackSize.x) w_cx = mmi.ptMaxTrackSize.x;
         if (w_cy > mmi.ptMaxTrackSize.y) w_cy = mmi.ptMaxTrackSize.y;
         if (w_cx < mmi.ptMinTrackSize.x) w_cx = mmi.ptMinTrackSize.x;
@@ -1600,7 +1606,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     bool was_vis = w->visible;
     bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
     if (messages && how != DESTROY_NCCREATE_FAILED && w->visible && !w->destroy_sent) {
-        if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
+        if (tt_is_child(w) && (w->message_only || (w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)))) {
             call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
@@ -1663,23 +1669,26 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
     else {
         HWND desk = tt_GetDesktopWindow();
-        std::vector<std::pair<tt_thread *, HWND>> xdestroy;
+        struct orphan { tt_thread *t; HWND h; bool quiet; };
+        std::vector<orphan> xdestroy;
         pthread_mutex_lock(&win_lock);
         for (tt_window *c = win_first; c; c = c->lnext) {
             if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) || c->thread == w->thread) continue;
             if (c->parent == h) {
                 /* Other-thread children survive parent thread exit as hidden orphaned windows until
                  * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
+                bool quiet = !c->visible && !c->first_child;   /* a hidden one without children sees no message at all (Win11 26100, sweep131).
+                    shortcut: Windows destroys it at once, here it lives until its thread handles messages: when teardown is safe from any thread */
                 c->visible = false;
                 __atomic_and_fetch(&c->style.v, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
                 c->destroy_sent = true;   /* Win11: thread exit sends WM_NCDESTROY (no WM_DESTROY) to cross-thread children */
-                xdestroy.push_back({ c->thread, c->hwnd });
+                xdestroy.push_back({ c->thread, c->hwnd, quiet });
             } else if (top_owner && c->owner == h && (!c->parent || c->parent == desk)) {
-                xdestroy.push_back({ c->thread, c->hwnd });
+                xdestroy.push_back({ c->thread, c->hwnd, false });
             }
         }
         pthread_mutex_unlock(&win_lock);
-        for (auto &o : xdestroy) destroy_on_thread(o.first, o.second);
+        for (auto &o : xdestroy) destroy_on_thread(o.t, o.h, o.quiet);
     }
     w->in_create = false;
     if (how == DESTROY_CALL && !w->destroy_sent)   /* (a creation that failed was never announced; children go with parent) */
@@ -1896,11 +1905,11 @@ static bool compute_max_rect(tt_window *w, RECT *out)
         mmi = (MINMAXINFO){ { 0, 0 }, { pcw + 2 * bx, pch + 2 * bx }, { -bx, -bx }, { 0, 0 }, { 32767, 32767 } };
     } else {
         RECT mr = monitor_rect(window_monitor(w));
-        RECT ins; frame_insets(w->style & ~WS_BORDER, w->exstyle, &ins, false);
+        RECT ins; frame_insets((w->style & WS_CAPTION) == WS_CAPTION ? w->style : w->style & ~WS_BORDER, w->exstyle, &ins, false);
         if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
-        RECT tr = { mr.left - ins.left, mr.top - ins.top, mr.right + ins.right, mr.bottom + ins.bottom };
+        RECT tr = { mr.left - ins.left, mr.top - ins.bottom /* without the caption */, mr.right + ins.right, mr.bottom + ins.bottom };
         mmi = (MINMAXINFO){ { 0, 0 }, { tr.right - tr.left, tr.bottom - tr.top }, { tr.left, tr.top },
-                            { tt_GetSystemMetrics(34), tt_GetSystemMetrics(35) },
+                            default_min_track(w->style, w->exstyle, ins),
                             { tt_GetSystemMetrics(59), tt_GetSystemMetrics(60) } };
     }
     if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
@@ -3064,7 +3073,8 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         if (toplevel) {
             bool a_tm = (a->exstyle & 0x8u) != 0;
             bool tm = false;
-            if (a_tm) {
+            if (a_tm && no_owner_zorder) tm = true;   /* SWP_NOOWNERZORDER: topmost also below the lowest topmost window (Win11 26100) */
+            else if (a_tm) {
                 tt_window *below_a = sibling_step(a, true);
                 if (below_a == w) below_a = sibling_step(below_a, true);
                 tm = below_a && (below_a->exstyle & 0x8u) != 0;

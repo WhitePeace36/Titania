@@ -778,7 +778,7 @@ static LRESULT xc_run(tt_sent *s)
     case XC_SHOWWINDOW: return tt_ShowWindow(s->hwnd, (int)s->w);
     case XC_ENABLE: return tt_EnableWindow(s->hwnd, (BOOL)s->w);
     case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true, (unsigned)xc_setlong_size(s->arg[0]));
-    case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, DESTROY_CALL) : 0; }
+    case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, s->w ? DESTROY_THREAD_END : DESTROY_CALL) : 0; }
     case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
     case XC_SCROLL_SET: case XC_SCROLL_SHOW: case XC_SCROLL_ENABLE:
         return tt_scrollbar_xcall(s->hwnd, (uint32_t)(s->msg - XC_SCROLL_SET + 1), (uint32_t)s->w, (uint32_t)s->l, s->arg[0], s->arg[1]);
@@ -1145,7 +1145,7 @@ bool tt_user32::xc_notify(tt_thread *t, HWND h, UINT op, WPARAM w, LPARAM l, uin
     if (!queue_sent(t, s)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     return true;
 }
-void tt_user32::destroy_on_thread(tt_thread *t, HWND h) { xc_notify(t, h, XC_DESTROY, 0, 0); }
+void tt_user32::destroy_on_thread(tt_thread *t, HWND h, bool quiet) { xc_notify(t, h, XC_DESTROY, quiet, 0); }
 static void xparents_check(void)
 {
     std::vector<std::pair<tt_thread *, HWND>> orphans;

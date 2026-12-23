@@ -475,15 +475,16 @@ static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT ch
         if (first > last) return not_found();
         if (first >= m->items.size()) return not_found();
         size_t end = std::min((size_t)last, m->items.size() - 1);
-        bool checked = false;
+        bool checked = false, found = false;
         for (size_t k = first; k <= end; k++) {
             item &i = m->items[k];
             if (i.type & MF_SEPARATOR_) continue;
+            found = true;
             if (k == check) { i.state |= 8; i.type |= 0x200; /* MFT_RADIOCHECK */ checked = true; }
             else i.state &= ~8u;
         }
         if (checked) return TRUE;
-        return last >= m->items.size() ? not_found() : FALSE;
+        return last >= m->items.size() || !found ? not_found() : FALSE;   /* only separators: none found */
     }
     if (first > last) return not_found();
     /* MF_BYCOMMAND: locate the menu containing first (or any item in [first, last] if first isn't exact) */
@@ -633,8 +634,9 @@ static bool set_info_prep(menu *owner, item *i, const MiiPrep &p)
     if (f & MIIM_CHECKMARKS_) { i->checked = mi->hbmpChecked; i->unchecked = mi->hbmpUnchecked; }
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
-    if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
-    if (i->type & MF_SEPARATOR_) {   /* a separator is grayed and disabled, never radio-checked (Win11 keeps MFT_RIGHTJUSTIFY/MF_HELP) */
+    if (!i->has_text && !(i->type & (MF_OWNERDRAW_ | MF_SEPARATOR_)) && !i->bmp)   /* nothing to show: a separator, as on Windows, */
+        i->type = MF_SEPARATOR_;                                                  /* and nothing else (Win11 26100) */
+    if (i->type & MF_SEPARATOR_) {   /* a separator is grayed and disabled, never radio-checked (one asked for keeps MFT_RIGHTJUSTIFY/MF_HELP) */
         i->type &= ~0x200u;   /* MFT_RADIOCHECK */
         i->state |= 3u;
     }
@@ -670,7 +672,6 @@ static MII flags_info(UINT flags, UINT_PTR id, const WCHAR *text)
     else if (!(flags & MF_SEPARATOR_)) {
         mi.fMask |= MIIM_BITMAP_ | MIIM_STRING_;
         mi.dwTypeData = (LPWSTR)text;
-        if (!text) flags |= MF_SEPARATOR_;
     }
     if (flags & MF_POPUP_) {
         if (get_menu((HMENU)id)) { mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = (HMENU)id; }
@@ -838,8 +839,11 @@ static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
     menu *o = m.get(); int k;
     if (bypos) at = std::min((size_t)pos, at);
     else if (find_item(m.get(), pos, false, &o, &k)) at = (size_t)k;
+    if ((t.fMask & MIIM_STATE_) && (t.fState & 0x1000 /* MFS_DEFAULT */))   /* a menu has one default item (Win11 26100) */
+        for (const item &x : o->items) if (x.state & 0x1000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     item it;
     if (!set_info_prep(o, &it, p)) return FALSE;
+    if ((it.type & 0x2000 /* MFT_RIGHTORDER */) && it.has_text) it.type |= 0x4000 /* MFT_RIGHTJUSTIFY */;   /* only here, not in SetMenuItemInfo (Win11 26100) */
     insert_item(o, at, it);
     return TRUE;
 }

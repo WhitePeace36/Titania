@@ -39,32 +39,37 @@ static void test_frames(void)
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)dos + dos->e_lfanew);
     int pad = nt->OptionalHeader.MajorSubsystemVersion >= 6 ? 4 : 0;
-    CHECKX(GetSystemMetrics(SM_CXPADDEDBORDER), 4);
-    CHECKX(GetSystemMetrics(SM_CXFRAME), 4 + pad);
-    CHECKX(GetSystemMetrics(SM_CYFRAME), 4 + pad);
+    /* Win11 26100 (sweep136 metrics, the same program with subsystem 4.0, 5.1, 5.2, 6.0 and 10.0): before 6.0 the padding is
+     * in SM_CXFRAME and iBorderWidth, and only captioned windows that cannot be sized have a thinner frame */
+    CHECKX(GetSystemMetrics(SM_CXPADDEDBORDER), pad);
+    CHECKX(GetSystemMetrics(SM_CXFRAME), 8 - pad);
+    CHECKX(GetSystemMetrics(SM_CYFRAME), 8 - pad);
     NONCLIENTMETRICSW ncm = { sizeof ncm };
     CHECK(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0));
     CHECKX(ncm.iPaddedBorderWidth, pad);
+    CHECKX(ncm.iBorderWidth, 5 - pad);
 
-    static const struct { DWORD style, ex; int border; } cases[] = {
+    const struct { DWORD style, ex; int border; } cases[] = {
         { WS_POPUP, WS_EX_STATICEDGE, 1 },              /* a lone static edge */
         { WS_POPUP, WS_EX_DLGMODALFRAME, 3 },           /* dialog frame + inner line */
         { WS_POPUP, WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE, 3 },
         { WS_POPUP | WS_DLGFRAME, 0, 3 },
         { WS_POPUP | WS_BORDER, 0, 1 },
         { WS_POPUP, WS_EX_CLIENTEDGE, 2 },
-        { WS_POPUP | WS_THICKFRAME, 0, 3 },
+        { WS_POPUP | WS_THICKFRAME, 0, 7 },
+        { WS_CAPTION, 0, pad ? 8 : 3 },
+        { WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW, 8 },
     };
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         RECT r = { 0, 0, 0, 0 };
         CHECK(AdjustWindowRectEx(&r, cases[i].style, FALSE, cases[i].ex));
-        int want = cases[i].border + ((cases[i].style & WS_THICKFRAME) ? pad : 0);
+        int want = cases[i].border;
         if (r.left != -want || r.right != want) { fprintf(stderr, "FAIL case %u: left %ld right %ld, want %d\n", i, r.left, r.right, want); fails++; }
     }
     RECT r = { 0, 0, 100, 100 };
     CHECK(AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0));
-    CHECKX(r.left, -(4 + pad));
-    CHECKX(r.top, -(4 + pad) - GetSystemMetrics(SM_CYCAPTION));
+    CHECKX(r.left, -8);
+    CHECKX(r.top, -8 - GetSystemMetrics(SM_CYCAPTION));
     /* misuse: no rectangle */
     SetLastError(0xdeadbeef);
     CHECK(!AdjustWindowRectEx(NULL, WS_OVERLAPPEDWINDOW, FALSE, 0));

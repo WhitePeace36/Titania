@@ -1301,7 +1301,8 @@ static void test_comctl32_reentrant_destroy(void)
         if (IsWindow(ip_create)) DestroyWindow(ip_create);
     }
 
-    /* Case C: SysDateTimePick32 re-entrant DestroyWindow during DTM_SETFORMATW (NotifyWinEvent) */
+    /* Case C: DTM_SETFORMATW raises no EVENT_OBJECT_VALUECHANGE, so a hook that would destroy the control never runs (Win11
+     * 26100, sweep131 dtp.DTM_SETFORMATW.out_of_context.destroys: no event, the control lives at once and 100 ms later) */
     HWND dtp = CreateWindowExW(0, DATETIMEPICK_CLASSW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 160, 24, parent, NULL, NULL, NULL);
     CHECK(dtp != NULL, "SIB5A-15 CreateWindowExW(SysDateTimePick32) failed");
     if (dtp) {
@@ -1310,8 +1311,11 @@ static void test_comctl32_reentrant_destroy(void)
                                            dtp_winevent_hook, GetCurrentProcessId(), GetCurrentThreadId(),
                                            WINEVENT_OUTOFCONTEXT);
         SendMessageW(dtp, DTM_SETFORMATW, 0, (LPARAM)L"yyyy-MM-dd");
+        CHECK(wh && g_dtp_destroyed == 0 && IsWindow(dtp), "SIB5A-15 DTM_SETFORMATW raised a value change");
+        MSG dm;
+        for (int i = 0; i < 5; i++) { while (PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&dm); Sleep(20); }
         if (wh) UnhookWinEvent(wh);
-        CHECK(g_dtp_destroyed == 1 && !IsWindow(dtp), "SIB5A-15 DTP re-entrant destroy failed");
+        CHECK(g_dtp_destroyed == 0 && IsWindow(dtp), "SIB5A-15 DTM_SETFORMATW raised a value change later");
         if (IsWindow(dtp)) DestroyWindow(dtp);
     }
 

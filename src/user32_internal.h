@@ -626,7 +626,7 @@ extern bool wl_focus_seen;
 bool xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async);
 void xchild_note(HWND parent, HWND child, bool add);
 bool xc_notify(tt_thread *t, HWND h, UINT op, WPARAM w, LPARAM l, uint64_t a0 = 0, uint64_t a1 = 0);
-void destroy_on_thread(tt_thread *t, HWND h);   /* t destroys its window when it next handles sent messages */
+void destroy_on_thread(tt_thread *t, HWND h, bool quiet = false);   /* t destroys its window when it next handles sent messages; quiet: the window gets none */
 void xchildren_of(HWND parent, std::vector<HWND> &out);
 void *xl_str(const void *s, bool to_uni);
 void xm_answer(tt_sent *s);

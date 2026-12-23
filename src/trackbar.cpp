@@ -103,7 +103,8 @@ void paint_now(HWND h)
 {
     UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
     InvalidateRect_(h, nullptr, FALSE);
-    update_window(h);
+    UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+    if (IsWindowVisible_(h)) update_window(h);   /* nothing is painted in a hidden parent (Win11 26100) */
 }
 void redraw(trackbar *t) { update_thumb(t); invalidate(t->hwnd); }
 /* max first, then min: with an inverted range (lo > hi) Windows leaves the thumb at lo */

@@ -1297,8 +1297,7 @@ static __attribute__((noinline)) void sync_keys_from_input(MSG *m, uint16_t src,
                 if (down) {
                     bool was = (dq->sync_keys[k] & 0x80) != 0;
                     dq->sync_keys[k] |= 0x80;
-                    if (!was && !(m->lParam & 0x40000000) && (k == 0x14 || k == 0x90 || k == 0x91))
-                        dq->sync_keys[k] ^= 1;
+                    if (!was && !(m->lParam & 0x40000000)) dq->sync_keys[k] ^= 1;   /* any key toggles, not only the locks (Win11 26100) */
                 } else {
                     dq->sync_keys[k] &= (uint8_t)~0x80;
                 }

@@ -14,6 +14,8 @@ void tt_scroll_created(HWND h, DWORD style);                    /* scrollbar.cpp
 bool tt_menu_in_mode(void);
 HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child); /* shell_ext.cpp */
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+POINT default_min_track(DWORD style, DWORD ex, const RECT &ins);   /* user32_window.cpp */
+void tool_min_track(DWORD style, DWORD ex, POINT *min);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -560,17 +562,6 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
             WINDOWPOS *pos = (WINDOWPOS *)lp;
             if (!(pos->flags & SWP_NOSIZE) && !w->message_only &&
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
-                LONG min_x = 0, min_y = 0;
-                if (w->style & (WS_DLGFRAME | WS_BORDER)) {
-                    min_x = (w->exstyle & WS_EX_TOOLWINDOW) ? 42 : tt_GetSystemMetrics(34 /* SM_CXMINTRACK */);
-                    min_y = tt_GetSystemMetrics(35 /* SM_CYMINTRACK */);
-                } else if (w->style & WS_THICKFRAME) {
-                    RECT ins; frame_insets(w->style, w->exstyle, &ins, tt_is_child(w));
-                    if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; }
-                    min_x = ins.left * 2; min_y = ins.top * 2;
-                }
-                DWORD adj_st = w->style;
-                if ((adj_st & WS_CAPTION) == WS_CAPTION) adj_st &= ~WS_BORDER;
                 RECT maxr = monitor_rect(window_monitor(w));
                 if (w->parent && tt_is_child(w)) {
                     if (tt_window *pw = tt_window_get(w->parent))
@@ -578,13 +569,15 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                     else
                         maxr = (RECT){ 0, 0, 0, 0 };
                 }
-                RECT max_ins; frame_insets(adj_st, w->exstyle, &max_ins, tt_is_child(w));
+                RECT max_ins; frame_insets(w, &max_ins);
                 if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { max_ins.left += 2; max_ins.top += 2; max_ins.right += 2; max_ins.bottom += 2; }
-                maxr.left -= max_ins.left; maxr.top -= max_ins.top; maxr.right += max_ins.right; maxr.bottom += max_ins.bottom;
-                MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top }, { min_x, min_y },
+                maxr.left -= max_ins.left; maxr.top -= max_ins.bottom /* without the caption */; maxr.right += max_ins.right; maxr.bottom += max_ins.bottom;
+                MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top },
+                                   default_min_track(w->style, w->exstyle, max_ins),
                                    { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
                 if (tt_window *w2 = tt_window_get(h); w2 && !w2->minimized && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
+                    tool_min_track(w2->style, w2->exstyle, &mmi.ptMinTrackSize);
                     if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;
                     if (pos->cy > mmi.ptMaxTrackSize.y) pos->cy = mmi.ptMaxTrackSize.y;
                     if (pos->cx < mmi.ptMinTrackSize.x) pos->cx = mmi.ptMinTrackSize.x;

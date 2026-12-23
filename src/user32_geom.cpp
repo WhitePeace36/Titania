@@ -471,7 +471,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
         return TRUE;
     }
     int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
-    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), pad ? MulDiv_(pad, d, 96) : 0);
+    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
     else if (b >= 4) b += MulDiv_(1, d, 96) + (pad ? MulDiv_(pad, d, 96) : 0) - (1 + pad);   /* a child's sizing border (frame_insets) */
     int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
@@ -2830,9 +2830,6 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         break;
     }
     case GWL_EXSTYLE: {
-        /* WS_EX_NOREDIRECTIONBITMAP is fixed at creation (recorded, sweep121 q1440.top.style_{set,cleared}_later). Not
-         * recorded: a call that changes other bits too; those are taken over as before (realgame_run15_507) */
-        if (((DWORD)v ^ w->exstyle) == 0x00200000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
         struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
@@ -2845,12 +2842,15 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         /* WS_EX_TOPMOST only changes through SetWindowPos: the window keeps its z-band (Win11 26100) */
         RECT ins_before = {}, ins_after = {};
         frame_insets(w->style, cur_o, &ins_before, tt_is_child(w));
-        w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x200008u) | (cur_o & 0x200008u /* WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP */));
+        /* WS_EX_NOREDIRECTIONBITMAP is for creation: a value that would change it fails, and only WS_EX_LAYERED is taken from it */
+        bool nrb = (cur_o ^ ss.styleNew) & 0x200000u;
+        if (nrb) ss.styleNew = (cur_o & ~0x80000u) | (ss.styleNew & 0x80000u);
+        w->exstyle = fix_exstyle(w->style, (ss.styleNew & ~0x8u) | (cur_o & 0x8u /* WS_EX_TOPMOST */));
         frame_insets(w->style, w->exstyle, &ins_after, tt_is_child(w));
         DWORD diff = cur_o ^ w->exstyle;
         bool frame_bits = memcmp(&ins_before, &ins_after, sizeof ins_before) != 0 ||
                           (diff & (0x0200u /* WS_EX_CLIENTEDGE */ | 0x4000u /* WS_EX_LEFTSCROLLBAR */)) != 0;
-        if (frame_bits) {
+        if (frame_bits && w->visible) {   /* a hidden window's client area waits for SWP_FRAMECHANGED (Win11 26100) */
             RECT wr = tt_rect_load(&w->rect);
             WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
@@ -2876,6 +2876,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
             ss.styleNew = w->exstyle;
             send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
         }
+        if (nrb) { eg.e = ERROR_INVALID_PARAMETER; return 0; }
         break;
     }
     case GWLP_USERDATA: w->userdata = v; break;

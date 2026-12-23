@@ -623,15 +623,22 @@ static void test_rawinput_dinput_kbd(void *ro)
     DestroyWindow(w1);
     pump_msgs();
 
-    /* Bug 11: GetKeyboardState syncs dirty sync_keys from key_state without calling GetKeyState first */
+    /* Bug 11: without a window GetKeyboardState shows a key only after GetKeyState asked for it (Win11 26100, sweep131
+     * kbstate.wave_1152.no_window and kbstate.GetKeyState_first.no_window) */
     {
         BYTE ks[256];
         memset(ks, 0, sizeof ks);
         CHECK(SetKeyboardState(ks));
         keybd_event('J', 0, 0, 0);
-        CHECK(GetKeyboardState(ks) && (ks['J'] & 0x80) != 0);
+        CHECK(GetKeyboardState(ks) && ks['J'] == 0);
         keybd_event('J', 0, KEYEVENTF_KEYUP, 0);
         CHECK(GetKeyboardState(ks) && (ks['J'] & 0x80) == 0);
+        keybd_event('J', 0, 0, 0);
+        CHECK(GetKeyState('J') < 0);
+        CHECK(GetKeyboardState(ks) && ks['J'] == 0x80);
+        keybd_event('J', 0, KEYEVENTF_KEYUP, 0);
+        CHECK(GetKeyboardState(ks) && ks['J'] == 0x80);
+        CHECK(GetKeyState('J') >= 0);
     }
 }
 

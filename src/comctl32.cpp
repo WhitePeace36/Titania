@@ -1873,9 +1873,7 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             st->fmt.clear();
             for (size_t i = 0; i < n; i++) st->fmt.push_back((char16_t)(unsigned char)s[i]);
         }
-        typedef void (WINAPI *nwe_t)(DWORD, HWND, LONG, LONG);
-        if (auto pNwe = u32<nwe_t>("NotifyWinEvent")) pNwe(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
-        return TRUE;
+        return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }
     case 0x1032: /* DTM_SETFORMATW */ {
         if (!lp) st->fmt.clear();
@@ -1885,9 +1883,7 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             while (n < 512 && tt_mem_readable(s + n, sizeof(WCHAR)) && s[n]) n++;
             st->fmt.assign((const char16_t *)s, n);
         }
-        typedef void (WINAPI *nwe_t)(DWORD, HWND, LONG, LONG);
-        if (auto pNwe = u32<nwe_t>("NotifyWinEvent")) pNwe(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
-        return TRUE;
+        return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }
     case 0x1006: /* DTM_SETMCCOLOR */ {
         if (wp >= 6) return (LRESULT)~0u;

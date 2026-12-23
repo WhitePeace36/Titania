@@ -78,7 +78,7 @@ static void test_thread_end(void)
     CHECK(thread_destroys == 0);   /* its windows get no messages any more */
     CHECK(!IsMenu(te.menu));
     for (int i = 0; i < 100 && IsWindow(mine); i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
-    CHECK(!IsWindow(mine) && child_destroys == 1);
+    CHECK(!IsWindow(mine) && child_destroys == 0);   /* a hidden child goes without a message (Win11 26100, sweep131 parent.user32_585.child_of_top) */
     CHECK(OpenClipboard(NULL) && CloseClipboard());
     CHECK(UnregisterClassW(L"t585thread", NULL));
     CHECK(reg(L"t585thread", counting, 0, NULL, 0));

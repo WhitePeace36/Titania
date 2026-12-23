@@ -2042,24 +2042,6 @@ static bool is_valid_wnd(HWND h)
     return h && (tt_window_get(h) || u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h));
 }
 static WINAPI BOOL tt_CloseClipboard(void);
-static DWORD clip_fls_idx = 0xFFFFFFFFu;
-static pthread_once_t clip_fls_once = PTHREAD_ONCE_INIT;
-static WINAPI void clip_fls_cleanup(void *)
-{
-    if (__atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == cur_tid())
-        tt_CloseClipboard();
-}
-static void clip_arm_fls_cleanup()
-{
-    pthread_once(&clip_fls_once, []() {
-        auto fa = k32<DWORD (WINAPI *)(void (WINAPI *)(void *))>("FlsAlloc");
-        if (fa) clip_fls_idx = fa(clip_fls_cleanup);
-    });
-    if (clip_fls_idx != 0xFFFFFFFFu) {
-        auto fsv = k32<BOOL (WINAPI *)(DWORD, void *)>("FlsSetValue");
-        if (fsv) fsv(clip_fls_idx, (void *)(uintptr_t)1);
-    }
-}
 static WINAPI BOOL tt_OpenClipboard(HWND h)
 {
     if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
@@ -2154,7 +2136,6 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
     }
     clip_open_tid = me; clip_open_wnd = h;
     pthread_mutex_unlock(&clip_lock);
-    clip_arm_fls_cleanup();
     if (!acquired_shm) {
         shm_update_hdr([&](ShmClipHdr &hdr) {
             hdr.flags |= CLIP_SHM_F_OPEN;
@@ -2218,6 +2199,15 @@ static WINAPI BOOL tt_CloseClipboard(void)
         });
     }
     return TRUE;
+}
+/* ExitProcess on the thread that has the clipboard open: it closes, and a viewer window of this process is told nothing.
+ * Not from an FLS callback: that slot is the program's to see, belongs to a fiber, and runs while the thread still has its windows. */
+void tt_clip_process_exit(void)
+{
+    DWORD o = __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE);
+    if (!o || o != cur_tid()) return;
+    if (tt_window_get(__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE))) in_draw_clipboard = true;
+    tt_CloseClipboard();
 }
 /* a thread ends: the clipboard it left open closes, and it renders no delayed format any more */
 void tt_clip_thread_exit(tt_thread *t)

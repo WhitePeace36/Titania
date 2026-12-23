@@ -1458,12 +1458,13 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
         if ((style & WS_CAPTION) == WS_CAPTION) cap = (exstyle & 0x80 /* WS_EX_TOOLWINDOW */) ? 17 : 23;
     } else {
         if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
-        b = toplevel_border(style, exstyle, 1 /* SM_CXBORDER */, padded_border());
+        b = toplevel_border(style, exstyle, 1 /* SM_CXBORDER */, 4);
     }
     ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
 }
-/* SM_CXPADDEDBORDER: Windows pads frames only for programs marked for Vista or later (subsystem >= 6); older ones see 0
- * there, in NONCLIENTMETRICS and in every frame (SM_CXFRAME 4, not 8) */
+/* SM_CXPADDEDBORDER: a program marked for a Windows before Vista (subsystem < 6) sees 0 there and in NONCLIENTMETRICS, and
+ * the padding in SM_CXFRAME and iBorderWidth. Its sizing frames are as wide as any (8); only its captioned windows that
+ * cannot be sized have the thin frame (3) (Win11 26100) */
 int tt_user32::padded_border()
 {
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
@@ -1478,7 +1479,7 @@ int tt_user32::toplevel_border(DWORD style, DWORD ex, int border, int pad)
     int b = 0;
     if ((ex & (0x20000 /* WS_EX_STATICEDGE */ | 0x1 /* WS_EX_DLGMODALFRAME */)) == 0x20000) b = 1;
     else if ((ex & 0x1) || (style & (WS_THICKFRAME | WS_DLGFRAME))) b = 2;
-    if ((style & WS_THICKFRAME) || (pad && (style & WS_CAPTION) == WS_CAPTION)) b += border + pad;
+    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && padded_border())) b += border + pad;
     if ((style & (WS_BORDER | WS_DLGFRAME)) || (ex & 0x1)) b++;
     return b;
 }
