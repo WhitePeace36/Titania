@@ -1738,16 +1738,15 @@ static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
     if (!src || !tt_mem_readable(src, 8)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    BYTE hdr[8], tmp[68];   /* any revision is copied, so not sid_copy */
+    BYTE hdr[8];   /* any revision is copied, so not sid_copy */
     tt_read_once(hdr, src);
     BYTE cnt = hdr[1];
     DWORD sl = 8u + 4u * cnt;
     if (cnt > 15 || !tt_mem_readable(src, sl) || len < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(dst, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(tmp, src, sl);
-    memcpy(tmp, hdr, 8);
-    memcpy(dst, tmp, sl);
+    memmove(dst, src, sl);   /* dst may overlap src */
+    memcpy(dst, hdr, 8);
     return TRUE;
 }
 static WINAPI DWORD *tt_GetSidSubAuthority(void *s, DWORD i) { tt_set_last_error(0); return (DWORD *)((BYTE *)s + 8 + 4 * i); }
