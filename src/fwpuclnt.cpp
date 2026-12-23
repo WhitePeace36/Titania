@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "com.h"
 #include <stddef.h>
@@ -5445,15 +5446,40 @@ static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *repl
 
 /* ---- Winsock Secure Socket Extensions (hosted by fwpuclnt.dll) ---- */
 
+/* 'c' a connected stream socket, 's' another stream socket, 'd' a datagram socket, 0 no socket (with the error set) */
+static char socket_kind(ULONG_PTR sock)
+{
+    using sockopt_t = int (WINAPI *)(ULONG_PTR, int, int, void *, int *);
+    using peer_t = int (WINAPI *)(ULONG_PTR, void *, int *);
+    static void *opt_slot, *peer_slot;
+    const DWORD before = tt_get_last_error();
+    int type = 0, len = sizeof type;
+    if (((sockopt_t)tt_cached_builtin(&opt_slot, "ws2_32", "getsockopt"))(sock, 0xFFFF /* SOL_SOCKET */, 0x1008 /* SO_TYPE */, &type, &len)) return 0;
+    alignas(8) BYTE peer[128];
+    len = sizeof peer;
+    const char kind = type != 1 /* SOCK_STREAM */ ? 'd' : ((peer_t)tt_cached_builtin(&peer_slot, "ws2_32", "getpeername"))(sock, peer, &len) ? 's' : 'c';
+    tt_set_last_error(before);
+    return kind;
+}
+static int socket_error(DWORD e) { tt_set_last_error(e); return -1; }
+
+/* As Windows 11 26100 without any IPsec policy (q1440.sock.*): the default settings are taken, the traffic stays clear text also with
+ * SOCKET_SETTINGS_GUARANTEE_ENCRYPTION, and WSAQuerySocketSecurity says so (flags 0) */
 static WINAPI int tt_WSASetSocketSecurity(ULONG_PTR sock, const void *secSettings, ULONG secSettingsLen,
                                           void *overlapped, void *completionRoutine)
 {
-    (void)overlapped; (void)completionRoutine;
-    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
-    if (secSettings && secSettingsLen && !tt_mem_readable(secSettings, secSettingsLen)) {
-        tt_set_last_error(10014 /* WSAEFAULT */);
-        return -1;
+    (void)overlapped; (void)completionRoutine;   /* it is finished at once */
+    struct { UINT32 protocol, flags; } settings = {};   /* SOCKET_SECURITY_SETTINGS */
+    if (secSettings) {
+        if (secSettingsLen < sizeof settings) return socket_error(10040 /* WSAEMSGSIZE */);
+        if (!tt_peek_copy(&settings, secSettings, sizeof settings)) return socket_error(10014 /* WSAEFAULT */);
     }
+    const char kind = socket_kind(sock);
+    if (!kind) return -1;
+    if (settings.protocol > 2 /* SOCKET_SECURITY_PROTOCOL_IPSEC2 */ || settings.flags & ~3u) return socket_error(10022 /* WSAEINVAL */);
+    if (kind == 'c') return socket_error(10056 /* WSAEISCONN */);
+    if (settings.protocol) /* IPsec by name, which there is not (docs/UNSUPPORTED.md); the short structure is recorded */
+        return socket_error(secSettingsLen < 88 /* sizeof(SOCKET_SECURITY_SETTINGS_IPSEC) */ ? 10040 : 10045 /* WSAEOPNOTSUPP */);
     return 0;
 }
 
@@ -5470,17 +5496,17 @@ static WINAPI int tt_WSAQuerySocketSecurity(ULONG_PTR sock, const void *tmpl, UL
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
+    if (socket_kind(sock) == 'd') { *infoLen = 0; return socket_error(10040 /* WSAEMSGSIZE */); }   /* (only streams have it) */
     constexpr ULONG MIN_INFO = 24; /* sizeof(SOCKET_SECURITY_QUERY_INFO) == 24 on both x64 and i386 */
     if (!info || *infoLen < MIN_INFO) {
         *infoLen = MIN_INFO;
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return -1;
+        return socket_error(10040 /* WSAEMSGSIZE */);
     }
     if (!tt_mem_writable(info, MIN_INFO)) {
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    memset(info, 0, MIN_INFO);
+    memset(info, 0, MIN_INFO);   /* shortcut: after a set call and connect Windows has protocol 2 here, with flags 0 all the same */
     *infoLen = MIN_INFO;
     return 0;
 }
@@ -5489,12 +5515,13 @@ static WINAPI int tt_WSASetSocketPeerTargetName(ULONG_PTR sock, const void *peer
                                                 void *overlapped, void *completionRoutine)
 {
     (void)overlapped; (void)completionRoutine;
-    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
     if (!peerTargetName || !peerTargetNameLen || !tt_mem_readable(peerTargetName, peerTargetNameLen)) {
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    return 0;
+    const char kind = socket_kind(sock);
+    if (!kind) return -1;
+    return kind == 'd' ? 0 : socket_error(kind == 'c' ? 10056 /* WSAEISCONN */ : 10022 /* WSAEINVAL */);
 }
 
 static WINAPI int tt_WSADeleteSocketPeerTargetName(ULONG_PTR sock, const void *peerAddr, ULONG peerAddrLen,
@@ -5516,8 +5543,7 @@ static WINAPI int tt_WSAImpersonateSocketPeer(ULONG_PTR sock, const void *peerAd
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return -1;
+    return socket_error(10022 /* WSAEINVAL: no secured connection */);
 }
 
 static WINAPI int tt_WSARevertImpersonation(void)
