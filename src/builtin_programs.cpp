@@ -25,14 +25,17 @@
  */
 #include "titania.h"
 #include "builtin_image.h"
+#include "util/boot_id.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/pe_view.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <string.h>
 #include <string>
@@ -1114,6 +1117,65 @@ void tt_builtin_programs_install(const char *prefix)
     if (!ok || rename(p, stamp)) unlink(p);
 }
 
+/* what the images depend on: this runtime's binary and whether ntdll's stubs are the native ones ("": not known) */
+static void images_key(char (&key)[160])
+{
+    extern bool tt_syscall_stubs_native(void);
+    struct stat st;
+    key[0] = 0;
+    if (!stat("/proc/self/exe", &st))
+        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                 (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec,
+                 TT_64 && tt_syscall_stubs_native() ? 1 : 0);
+}
+
+#ifdef __x86_64__
+/* The proof that the image file of a builtin (open as fd, st its fstat from before the comparison) was compared with the
+ * module in memory and has not changed since, so that not every program start reads megabytes again (loader.cpp,
+ * tt_builtin_file_back_base_dlls). store false, before the comparison: 1 there is one, 0 there is none, -1 none, and none
+ * may be stored; store true, after it: the file was the same, remember it.
+ * <prefix>/.titania-images-same has a line of text per DLL, at its place in image_dlls: the runtime, the boot, and the file's
+ * identity, size, mtime and ctime. A program can set mtime back, never ctime; the text is compared whole, so a torn,
+ * damaged or old one is no proof. Only for this boot: after a power loss a file can have its times and not its data. */
+int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store)
+{
+    extern bool tt_syscall_stubs_active(void);
+    enum : size_t { LINE = 512 };
+    size_t at = 0;
+    while (at < std::size(image_dlls) && strcmp(image_dlls[at], lname)) at++;
+    static const std::string now_id = [] {   /* "<runtime> <boot>", empty: no proof possible */
+        char key[160], boot[37];
+        images_key(key);
+        return key[0] && tt_syscall_stubs_active() && tt_boot_id(boot) ? std::string(key) + " " + boot : std::string();
+    }();
+    if (at == std::size(image_dlls) || now_id.empty()) return -1;
+    char want[LINE] = {}, have[LINE], p[4200];
+    snprintf(want, sizeof want, "%s %s %llx:%llx:%llx:%lld.%09ld:%lld.%09ld\n", lname, now_id.c_str(), (unsigned long long)st.st_dev,
+             (unsigned long long)st.st_ino, (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+             (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
+    snprintf(p, sizeof p, "%s/.titania-images-same", tt_prefix);
+    int pf = open(p, (store ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    bool ok = pf >= 0 && (store ? tt_pwrite_all(pf, want, LINE, at * LINE) :
+                                  tt_pread_all(pf, have, LINE, at * LINE) && !memcmp(have, want, LINE));
+    if (pf >= 0) close(pf);
+    if (ok || store) return ok;
+    /* storable only where every change gives a new ctime (FAT has none, a network's or FUSE's may be late), and not for a file
+     * changed in this tick of the kernel's clock (10 ms at most; a second where ctime has only full ones, as an ext4 with small
+     * inodes): a change during the comparison could have the same ctime */
+    struct statfs fs;
+    struct timespec now;
+    if (fstatfs(fd, &fs) || clock_gettime(CLOCK_REALTIME, &now)) return -1;
+    switch ((uint32_t)fs.f_type) {
+    case BTRFS_SUPER_MAGIC: case EXT4_SUPER_MAGIC: case XFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case TMPFS_MAGIC:
+    case OVERLAYFS_SUPER_MAGIC: case 0xCA451A4E /* bcachefs */: case 0x2FC12FC1 /* ZFS */: break;
+    default: return -1;
+    }
+    int64_t age = (int64_t)(now.tv_sec - st.st_ctim.tv_sec) * 1000000000 + (now.tv_nsec - st.st_ctim.tv_nsec);
+    return age >= (st.st_ctim.tv_nsec ? 100000000 : 2000000000) ? 0 : -1;
+}
+#endif
+
 /* The images of the builtins in image_dlls, in system32 (x86: SysWOW64), once per runtime as the stubs (the stamp
  * .titania-images-64/32). After tt_syscall_init: ntdll's file has the system call stubs and every Nt name memory
  * has; without them (0x7FFE1000 taken) nothing is written, a later process does it. */
@@ -1121,14 +1183,9 @@ void tt_builtin_images_install(const char *prefix)
 {
     extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
     extern bool tt_syscall_stubs_active(void);
-    extern bool tt_syscall_stubs_native(void);
     if (TT_64 && !tt_syscall_stubs_active()) return;
-    char p[4096], key[160] = "";
-    struct stat st;
-    if (!stat("/proc/self/exe", &st))
-        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
-                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-                 TT_64 && tt_syscall_stubs_native() ? 1 : 0);
+    char p[4096], key[160];
+    images_key(key);
     char stamp[4200];
     snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", prefix, TT_64 ? 64 : 32);
     if (stamp_matches(stamp, key)) return;

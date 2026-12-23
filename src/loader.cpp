@@ -4494,9 +4494,11 @@ void tt_builtin_file_back_base_dlls(void)
         const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
         const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
         if (iat_lo) memcpy(saved_iat, loc.base + iat_lo, sizeof saved_iat);
+        extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
+        const int proof = tt_builtin_image_proof(n, fd, st, false);   /* 1: compared before, not changed since */
         bool same = true;
         static uint8_t buf[0x10000];   /* main PE thread only, once per process */
-        for (size_t at = LAZY_TEXT_AT; same && at < map_len; at += sizeof buf) {
+        for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
             size_t len = std::min(sizeof buf, map_len - at);
             if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
             if (iat_lo && at < iat_hi && at + len > iat_lo) {
@@ -4517,6 +4519,7 @@ void tt_builtin_file_back_base_dlls(void)
             close(fd);
             continue;
         }
+        if (!proof) tt_builtin_image_proof(n, fd, st, true);
         /* Probe an executable mapping first so a noexec mount cannot leave the module unmapped. */
         void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
         if (probe == MAP_FAILED) { close(fd); continue; }

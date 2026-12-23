@@ -9933,3 +9933,9 @@ src/crypto_cng.inc             ^test_readers_1440\b
 tests/step_count.py            ^test_readers_1440\b
 tests/test_readers_1440.c      ^test_readers_1440\b
 src/monitor_list.h             ^(dwm|dpi|display|test_aion2_hotplug_clamp_1440)\b
+# test_start_files_1440: what a program start reads of the system32 files Titania wrote, and which changes of them it notices
+src/loader.cpp                 ^test_start_files_1440\b
+src/builtin_programs.cpp       ^test_start_files_1440\b
+src/util/boot_id.h             ^test_start_files_1440\b
+tests/test_start_files_1440.c  ^test_start_files_1440\b
+tests/start_files_1440.sh      ^test_start_files_1440\b
