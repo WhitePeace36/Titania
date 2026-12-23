@@ -37,7 +37,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -2195,49 +2194,27 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     return true;
 }
 /* A program of the user's session that has not listed itself yet (it still loads, or is stopped): every such process
- * holds <run dir>/prefix-live.lock shared from its first steps on (process_env.cpp). /proc/locks names the holders; a
- * listed session-0 one is a service's helper and does not count. (Bug: only listed programs counted, so when one needed
- * over 3 s to load after the last one had ended, the session ended under it and its services were stopped:
- * tests/services.c uac-user, "the service that uac-setup started is not running", now and then.) */
+ * holds <run dir>/prefix-live.lock from its first steps on (process_env.cpp); a service's program does not. (Bug: only
+ * listed programs counted, so when one needed over 3 s to load after the last one had ended, the session ended under it and
+ * its services were stopped: tests/services.c uac-user, "the service that uac-setup started is not running", now and then.) */
 extern const char *tt_prefix_run_dir(void);
-extern bool tt_pid_alive(pid_t pid);
-static bool session_starting(const std::set<DWORD> &session0)
+extern bool tt_prefix_live_try(int fd);
+static bool session_starting(void)
 {
     const char *rd = tt_prefix_run_dir();
-    struct stat st;
-    if (!rd || !*rd || stat((std::string(rd) + "/prefix-live.lock").c_str(), &st)) return false;
-    FILE *f = fopen("/proc/locks", "re");
-    if (!f) return false;
-    bool found = false;
-    for (std::string l; !found && read_line(f, l);) {
-        int pid = 0; unsigned maj = 0, min = 0; unsigned long long ino = 0;
-        if (sscanf(l.c_str(), "%*s FLOCK %*s %*s %d %x:%x:%llu", &pid, &maj, &min, &ino) != 4 || ino != st.st_ino ||
-            maj != major(st.st_dev) || min != minor(st.st_dev)) continue;
-        tt_procinfo pi;
-        if (session0.count((DWORD)pid) || !tt_pid_alive(pid)) continue;   /* (a lock can outlive who took it: a forked child has it too) */
-        found = !tt_procinfo_of((DWORD)pid, pi) || pi.session;
-        /* not listed: a program that loads, or what a process of session 0 just started. "pid (name) state parent ..." */
-        std::string s = read_text("/proc/" + std::to_string(pid) + "/stat");
-        size_t p = s.rfind(')');
-        if (found && p != std::string::npos && p + 4 < s.size() && tt_procinfo_of((DWORD)atoi(s.c_str() + p + 4), pi) && !pi.session) found = false;
-    }
-    fclose(f);
-    return found;
+    const int fd = rd && *rd ? open((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
+    if (fd < 0) return false;
+    const bool none = tt_prefix_live_try(fd);
+    if (none) tt_flock_close_ns(fd);
+    else close(fd);
+    return !none;
 }
 /* a program of the user's session runs or starts: what services.exe, the svchost.exe hosts and explorer.exe live for */
-static std::set<DWORD> g_session0;   /* session 0 at the last look (one thread per host asks) */
 bool tt_services_session_alive(void)
 {
     DWORD ex = tt_services_explorer_pid();
-    std::set<DWORD> now;
-    bool runs = false;
-    for (const tt_procinfo &p : tt_proclist()) if (!p.session) now.insert(p.pid); else if (p.pid != (DWORD)getpid() && p.pid != ex) runs = true;
-    /* a process that ends leaves the list before it lets go of the lock (bug: a service that stopped when the session's end
-     * asked it to was a program that starts: the end was called off, and failure actions ran again) */
-    std::set<DWORD> session0 = now;
-    session0.merge(g_session0);
-    g_session0 = std::move(now);
-    return runs || session_starting(session0);
+    for (const tt_procinfo &p : tt_proclist()) if (p.session && p.pid != (DWORD)getpid() && p.pid != ex) return true;
+    return session_starting();
 }
 /* Failure actions (SERVICE_CONFIG_FAILURE_ACTIONS), run by services.exe as by Windows' SCM. A service has failed when its
  * process ends without having reported SERVICE_STOPPED, or, with SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, when it reports

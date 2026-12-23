@@ -1168,6 +1168,15 @@ void tt_spawn_child_init(void)
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
     }
 }
+/* the same early: CreateProcess says that this process is one of session 0 */
+bool tt_spawn_to_session0(void)
+{
+    const char *fd_s = getenv("TITANIA_SPAWN_FD"), *ino_s = fd_s ? strchr(fd_s, ':') : NULL;
+    tt_spawn_shared sh;
+    struct stat st;
+    return ino_s && !fstat(atoi(fd_s), &st) && (unsigned long long)st.st_ino == strtoull(ino_s + 1, NULL, 10) &&
+           tt_pread_all(atoi(fd_s), &sh, sizeof sh, 0) && sh.magic == SPAWN_MAGIC && (sh.flags & TT_SPAWN_SESSION0);
+}
 /* main(), before the setup: the id of the program's main thread for the parent, from the page at its descriptor
  * (tt_spawn_child_init checks and maps it later) */
 void tt_spawn_publish_tid_early(DWORD tid)

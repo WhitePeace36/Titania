@@ -61,6 +61,7 @@ extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);          /* src
 #define LANDLOCK_RESTRICT_SELF_TSYNC (1U << 3)
 #endif
 
+extern bool tt_prefix_live_try(int fd), tt_prefix_live_session0(int fd);   /* process_env.cpp */
 namespace {
 
 static constexpr int MAX_WALK_DEPTH = 128;
@@ -658,7 +659,9 @@ int kill_prefix_impl(const std::string &canon_pfx)
         std::string lockp = std::string(rdir) + "/prefix-live.lock";
         int lfd = open(lockp.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (lfd >= 0) {
-            if (flock(lfd, LOCK_EX | LOCK_NB) != 0) idle = false;
+            idle = tt_prefix_live_try(lfd);
+            if (idle) tt_nosuspend_leave();
+            idle = idle && !tt_prefix_live_session0(lfd);
         }
         cleanup_dead_procs_in(std::string(rdir) + "/procs", my_ns);
         if (idle) {
