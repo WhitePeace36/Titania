@@ -24,6 +24,7 @@
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -3405,13 +3406,16 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             std::vector<uint8_t> frame(out_img_bytes);
             int64_t t_decomp = 0;
             if (dd->hic) {
-                size_t in_probe = eff_bi->biSizeImage ? (size_t)eff_bi->biSizeImage : 1u;
-                if (!tt_mem_readable(lpBits, in_probe)) break;
+                /* the codec works on a copy: no access violation may come under op_mtx */
+                const size_t in_size = eff_bi->biSizeImage;
+                if (in_size > MAX_DIB_BYTES || !tt_mem_readable(lpBits, in_size ? in_size : 1u)) break;
+                std::vector<uint8_t> data(in_size);
+                if (!tt_peek_copy(data.data(), lpBits, in_size)) break;
                 int64_t td0 = monotonic_ms();
                 DWORD ic_flags = 0;
                 if (wFlags & DDF_HURRYUP_) ic_flags |= ICDECOMPRESS_HURRYUP_;
                 if (wFlags & DDF_NOTKEYFRAME_) ic_flags |= ICDECOMPRESS_NOTKEYFRAME_;
-                DWORD dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, lpBits, out_bi, frame.data());
+                DWORD dr = tt_ICDecompress(dd->hic, ic_flags, eff_bi, in_size ? data.data() : lpBits, out_bi, frame.data());
                 t_decomp = monotonic_ms() - td0;
                 if (dr == (DWORD)ICERR_DONTDRAW_) {
                     dd->timing.timeCount++;
@@ -3422,8 +3426,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                 }
                 if (dr != ICERR_OK_) break;
             } else {
-                if (!tt_mem_readable(lpBits, out_img_bytes)) break;
-                memcpy(frame.data(), lpBits, out_img_bytes);
+                if (!tt_peek_copy(frame.data(), lpBits, out_img_bytes)) break;
             }
 
             dd->frame_buf = std::move(frame);
