@@ -342,7 +342,14 @@ struct ElemRef {
 };
 
 class Storage;
-struct Copied { ElemRef src; Storage *by; };   /* by is held */
+struct Copied {
+    ElemRef src;
+    Storage *by;                        /* held */
+    bool streams;                       /* only its streams */
+    const void *thread = nullptr;       /* &asked of the thread in the copy (a new thread can get the address: null as soon as that one is ended) */
+    void in(const void *t) { __atomic_store_n(&thread, t, __ATOMIC_SEQ_CST); }
+    const void *in() const { return __atomic_load_n(&thread, __ATOMIC_SEQ_CST); }
+};
 struct Doc {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -818,19 +825,22 @@ public:
     }
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
-    /* This storage lies in what is just being copied through a program's IStorage (or is it): that copy leads back into its source,
-     * by a way that behind() does not see, a wrapper with its own Stat or a proxy. Refused as Windows does, before anything changes */
+    /* This storage lies in what this thread is just copying through a program's IStorage (or is it): that copy leads back into its
+     * source, by a way that behind() does not see, a wrapper with its own Stat. Refused as Windows does, before anything changes.
+     * (A proxy that arrives on another thread is not told from a program that uses the source there: not refused) */
     bool in_a_copy() const
     {
-        return std::any_of(doc->copying.begin(), doc->copying.end(),
-                           [&](const Copied &c) { return c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
+        return std::any_of(doc->copying.begin(), doc->copying.end(), [&](const Copied &c) {
+            return c.in() == &asked && c.src.valid() &&
+                   (c.streams ? c.by == this : reaches(me.get(), vt, vn, c.src.tree, c.src.node));
+        });
     }
-    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied, or is part of it */
+    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied (by any thread), or is part of it */
     HRESULT destroy_elem(uint32_t n)
     {
         if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
         for (const Copied &c : doc->copying)
-            if (c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return cfb::STG_E_ACCESSDENIED;
+            if (c.in() && c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return cfb::STG_E_ACCESSDENIED;
         return vt->destroy(n);
     }
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
@@ -949,15 +959,15 @@ public:
     }
     /* element src is copied through another implementation of IStorage, without Doc::lock, until copied(c). The
      * implementation is the program's and may leave the copy with an exception (tt_unwind_entry) */
-    Copied *copying(const ElemRef &src)
+    Copied *copying(const ElemRef &src, bool streams = false)
     {
         Lock l(doc);
         hold();
-        return &doc->copying.emplace_back(Copied{ src, this });
+        return &doc->copying.emplace_back(Copied{ src, this, streams });
     }
     static void copied(void *c)
     {
-        if (tt_unwind_ending) return;   /* (the last reference would call the program's ILockBytes) */
+        if (tt_unwind_ending) return static_cast<Copied *>(c)->in(nullptr);   /* (the last reference would call the program's ILockBytes) */
         Storage *s = static_cast<Copied *>(c)->by;
         { Lock l(s->doc); s->doc->copying.remove_if([c](const Copied &x) { return &x == c; }); }
         s->unhold();
@@ -1052,11 +1062,11 @@ public:
                 if (!valid()) return cfb::STG_E_REVERTED;
                 src = child(vn);
             }
-            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at once (in_a_copy);
-             * around it when its class, its state and the elements before are set already) */
-            Copied *c = copying(src);
+            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at once, but not
+             * for a proxy to another thread (in_a_copy); around it when its class, its state and the elements before are set already) */
+            Copied *c = copying(src, no_stg);
             HRESULT hr;
-            { tt_unwind_entry u(c, copied); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); }
+            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); c->in(nullptr); }
             copied(c);
             return hr;
         }
@@ -1096,7 +1106,7 @@ public:
             }
             Copied *c = copying(src);
             HRESULT hr;
-            { tt_unwind_entry u(c, copied); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); }
+            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); c->in(nullptr); }
             if (hr >= 0 && flags == 0) {
                 Lock l(doc);
                 hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
@@ -1217,7 +1227,9 @@ public:
             auto *old = new KeepOld(f);
             tt::CallEntry u(KeepOld::end);   /* (the program's ILockBytes may leave with an exception) */
             u.held(old);
-            u.mark();   /* as the Lock around it: a thread that is ended here finishes the commit first */
+            /* as the Lock around it: a thread that is ended here finishes the commit first. (TerminateThread and ExitProcess wait 250 ms
+             * for it. After ExitProcess nothing goes on: a longer commit can leave old and new mixed in the file) */
+            u.mark();
             if ((hr = f.bk->size(&old->old_size)) >= 0 && (hr = ov->apply()) >= 0) hr = f.flush();
             if (hr < 0) old->put_back();
             KeepOld::end(old);

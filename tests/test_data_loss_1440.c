@@ -201,6 +201,14 @@ static void hidden(int transacted)
         if (x) IStorage_Release(x);
         if (b) IStorage_Release(b);
     }
+    /* without its storages the source does not lead into its own child: copied, as with ole32's own IStorage; onto itself still refused */
+    for (k = 0; k < 4; k++) {
+        IID stg = IID_IStorage; b = op(a, L"child", 0); w.in = k & 2 ? a : b; vtbl.Stat = k & 1 ? w_ownstat : w_stat;
+        h = IStorage_CopyTo(a, 1, &stg, NULL, &w.iface); memset(&sb, 0, sizeof sb); if (b) IStorage_Stat(b, &sb, STATFLAG_NONAME);
+        CHECK(h == (k & 2 ? STG_E_ACCESSDENIED : S_OK), "CopyTo %s without storages, %s, %d = %08lx", k & 2 ? "onto itself" : "into its own child", k & 1 ? "hidden" : "seen", transacted, (unsigned long)h);
+        CHECK(is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", k & 2 ? "-" : "text") && IsEqualGUID(&sb.clsid, k & 2 ? &GUID_NULL : &mark), "CopyTo without storages, %d %d: wrong elements", k, transacted);
+        if (b) { IStorage_DestroyElement(b, L"s"); IStorage_SetClass(b, &GUID_NULL); IStorage_Release(b); }
+    }
     IStorage_Release(a); IStorage_Release(root);
 }
 /* a thread that is ended by TerminateThread. In a Commit(STGC_OVERWRITE) into a file: the file holds a whole version. (The main thread
@@ -212,6 +220,15 @@ static IStorage *g_root, *g_to; static HANDLE g_in;
 static DWORD WINAPI commits(void *p) { (void)p; return IStorage_Commit(g_root, STGC_OVERWRITE); }
 static DWORD WINAPI copies_out(void *p) { (void)p; return IStorage_CopyTo(g_root, 0, NULL, NULL, g_to); }
 static HRESULT WINAPI w_waits(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStream **o) { (void)i; (void)n; (void)m; (void)a; (void)b; *o = NULL; SetEvent(g_in); Sleep(INFINITE); return E_FAIL; }
+/* what is refused in the source of a copy: 1 CreateStream, 2 SetClass, 4 DestroyElement */
+static DWORD WINAPI writes(void *p)
+{
+    IStream *o = NULL; DWORD no = 0; (void)p;
+    if (IStorage_CreateStream(g_root, L"t", STGM_CREATE | RW_EX, 0, 0, &o)) no |= 1; else IStream_Release(o);
+    if (IStorage_SetClass(g_root, &IID_IStorage)) no |= 2;
+    if (IStorage_DestroyElement(g_root, L"t")) no |= 4;
+    return no;
+}
 static void ended(void)
 {
     static disk d = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF }, c = { { &dk_vtbl }, 1, NULL, 0, 0x7FFFFFFF }; static IStorageVtbl vtbl; static wrapped w;
@@ -245,6 +262,18 @@ static void ended(void)
     t = CreateThread(NULL, 0, copies_out, NULL, 0, NULL); WaitForSingleObject(g_in, 5000); IStorage_Release(g_root); i = d.refs;   /* (the copy holds the last reference now) */
     TerminateThread(t, 9); WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(g_in); IStorage_Release(w.in);
     CHECK(d.refs == (LONG)i && i > 1, "thread ended in a copy: it has called the program's ILockBytes (%ld references, before %lu)", d.refs, i);
+
+    /* a copy keeps no other thread from the source, and nobody once its own thread was ended (a new thread can get that one's memory) */
+    r = docfile(); g_root = mk(r, L"A"); put(g_root, L"s", "text"); put(g_root, L"t", "other"); w.in = docfile(); g_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    t = CreateThread(NULL, 0, copies_out, NULL, 0, NULL); CHECK(!WaitForSingleObject(g_in, 5000), "the copy does not wait");
+    code = writes(NULL); CHECK(!code, "refused to another thread during a copy: %lu", code);
+    put(g_root, L"t", "other"); TerminateThread(t, 9); WaitForSingleObject(t, 5000); CloseHandle(t); CloseHandle(g_in);
+    for (k = 0; k < 3; k++) {
+        code = 8; if (k == 2) code = writes(NULL); else { t = CreateThread(NULL, 0, writes, NULL, 0, NULL); WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code); CloseHandle(t); }
+        CHECK(!code, "refused after the copying thread was ended, %d: %lu", k, code);
+    }
+    CHECK(is(g_root, L"s", "text"), "the source has changed"); HR(IStorage_DestroyElement(r, L"A"), S_OK);
+    IStorage_Release(g_root); IStorage_Release(r); IStorage_Release(w.in);
 }
 
 /* the program's IStorage leaves the copy with an exception: the source is free again and the file closes */
