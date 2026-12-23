@@ -1517,6 +1517,17 @@ wayland_tests() {  # compositor-label
         else cannot_run "vkwsi: a second surface's swapchain on screen while the first lives, then the first again (bug 282)" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)"; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania test_covered_paint_1440.exe "Z:$sd" >"$sd/out" 2>&1) & gp=$!
+        for n in painted kept; do
+            shown "MARK $n"; mkdir "$sd/$n.d"; (cd "$sd/$n.d" && weston-screenshooter >/dev/null 2>&1); : >"$sd/$n"
+        done
+        wait $gp || cannot_run "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)" "its program ended with exit code $?"
+        run "test_covered_paint_1440 on screen (GDI paints after the swapchain is gone; its last frame until then)" "^ok" ${NO_VK:+skip="COVERED PAINT SKIP"} \
+            sh -c "cat '$sd/out'; is() { python3 ../../gen/png_colors.py '$sd'/\$1.d/*.png \$2:\$3; }; grep -q 'COVERED PAINT OK' '$sd/out' && is painted 8000ff 120000 && is kept 00ff00 120000 && echo ok"
+        rm -rf "$sd"
+    fi
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
     [ "$B" = build ] && remote_tests
     if have_dll d3d11.dll && have_dll dxgi.dll; then

@@ -1429,6 +1429,7 @@ static bool vulkan_surface_gone_locked(struct tt_wl_window *ww, void *wls)
     } else if (ww->vk_surface == wls) {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
+        ww->vk_stale = true;
         if (ww->wsi_surfaces == 0 && ww->vk_opaque_state == 1) {
             wl_surface_set_opaque_region(ww->vk_surface, NULL);
             ww->vk_opaque_state = -1;
