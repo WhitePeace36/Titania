@@ -9,6 +9,9 @@
  *   own DIR | layered DIR    seven children of a green window (layered: of an UpdateLayeredWindow one), composed here
  *   remote DIR               the same children made and composed by a second process, in a layered window
  *   nested DIR               the launcher's windows: the second process has one child there, a third one the children in it
+ *   again DIR                the same after the launcher's window was minimized, hidden and shown while the game started,
+ *       and resized while hidden: the second process's child never draws, so nothing of it may cover the parent (bug: its
+ *       white, never drawn GDI surface came up below the transparent corners)
  *   popup DIR                an owned popup without a bitmap of its own over the green window (a web view's menus),
  *       which is maximized: the compositor places the popup where it likes
  *   d3d12 DIR                two children composed from D3D12 swapchains
@@ -169,24 +172,43 @@ static HWND top(const WCHAR *title, int w, int h, HBRUSH br, DWORD ex)
     CHECK(r != NULL);
     return r;
 }
+/* UpdateLayeredWindow with a green picture of w x h */
+static void picture(HWND p, int w, int h)
+{
+    BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    unsigned *px = NULL;
+    HDC m = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateDIBSection(m, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    CHECK(px != NULL);
+    if (px) for (int i = 0; i < w * h; i++) px[i] = GREEN;
+    HGDIOBJ old = SelectObject(m, bm);
+    SIZE sz = { w, h }; POINT z = { 0, 0 }; BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    CHECK(UpdateLayeredWindow(p, NULL, NULL, &sz, m, &z, 0, &bf, ULW_ALPHA));
+    SelectObject(m, old); DeleteObject(bm); DeleteDC(m);
+}
 static HWND parent_window(bool layered)
 {
     HWND p = top(L"dcompalphatop", PW, PH, CreateSolidBrush(RGB(0, 255, 0)), layered ? WS_EX_LAYERED : 0);
     if (layered) {
-        BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = PW; bi.bmiHeader.biHeight = -PH; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
-        unsigned *px = NULL;
-        HDC m = CreateCompatibleDC(NULL);
-        HBITMAP bm = CreateDIBSection(m, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
-        CHECK(px != NULL);
-        if (px) for (int i = 0; i < PW * PH; i++) px[i] = GREEN;
-        HGDIOBJ old = SelectObject(m, bm);
-        SIZE sz = { PW, PH }; POINT z = { 0, 0 }; BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        CHECK(UpdateLayeredWindow(p, NULL, NULL, &sz, m, &z, 0, &bf, ULW_ALPHA));
-        SelectObject(m, old); DeleteObject(bm); DeleteDC(m);
+        picture(p, PW, PH);
         ShowWindow(p, SW_SHOWNOACTIVATE);
     } else UpdateWindow(p);
     pump(100);
     return p;
+}
+/* gone while the game starts and back, as the launcher does it (a WPF window draws itself again each time) */
+static void hide_and_show(HWND p)
+{
+    ShowWindow(p, SW_MINIMIZE); pump(50);
+    ShowWindow(p, SW_HIDE); pump(50);
+    ShowWindow(p, SW_RESTORE); picture(p, PW, PH); pump(100);
+    ShowWindow(p, SW_HIDE); pump(50);
+    CHECK(SetWindowPos(p, NULL, 0, 0, PW + 60, PH + 40, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)); picture(p, PW + 60, PH + 40);
+    ShowWindow(p, SW_SHOW); pump(100);
+    ShowWindow(p, SW_HIDE); pump(50);
+    CHECK(SetWindowPos(p, NULL, 0, 0, PW, PH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)); picture(p, PW, PH);
+    ShowWindow(p, SW_SHOW); pump(300);
+    CHECK(IsWindowVisible(p) && !IsIconic(p));
 }
 /* premultiplied and IGNORE swapchains of a D3D12 queue: drawn with clears of rectangles. false: no D3D12 device */
 static bool children12(HWND parent)
@@ -406,6 +428,7 @@ static int run_second(char **argv)
         HWND k = CreateWindowExW(EX_NOREDIR, L"dcompalpha", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, PW, PH, parent, NULL, GetModuleHandleW(NULL), NULL);
         CHECK(k != NULL);
         pump(100);
+        ReleaseDC(k, GetDC(k));   /* as a browser: it asks for a DC (BeginPaint) and draws nothing */
         if (!(third = second("children", k, &stop3))) return fails ? 1 : 77;
     } else if (!open_devices()) return fails ? 1 : 77;
     if (third) {}
@@ -462,9 +485,11 @@ int main(int argc, char **argv)
         if (!children12(parent_window(false))) return fails ? 1 : 0;
         printf("DCOMP ALPHA SHOWN\n");
         wait_go(argv[2]);
-    } else if (argc > 2 && (!strcmp(mode, "remote") || !strcmp(mode, "nested"))) {
-        HANDLE stop = NULL, p = second(!strcmp(mode, "nested") ? "nest" : "children", parent_window(true), &stop);
+    } else if (argc > 2 && (!strcmp(mode, "remote") || !strcmp(mode, "nested") || !strcmp(mode, "again"))) {
+        HWND w = parent_window(true);
+        HANDLE stop = NULL, p = second(strcmp(mode, "remote") ? "nest" : "children", w, &stop);
         if (!p) return fails ? 1 : 0;
+        if (!strcmp(mode, "again")) hide_and_show(w);
         printf("DCOMP ALPHA SHOWN\n");
         wait_go(argv[2]);
         end_second(p, stop);
@@ -498,7 +523,7 @@ int main(int argc, char **argv)
         if (argc > 3) { HANDLE stop = NULL, p = second(argv[2], top(L"host", 930, 200, NULL, 0), &stop); end_second(p, stop); }
         else if (open_devices()) { HWND h[3]; for (int i = 0; i < 3; i++) { WCHAR n[8] = L"bench0"; n[5] = (WCHAR)(L'0' + i); h[i] = top(n, 300, 200, NULL, 0); } pump(100); bench(h[0], h[1], h[2], atoi(argv[2])); }
         return fails ? 1 : 0;
-    } else { printf("usage: own|layered|remote|nested|popup|d3d12|gl DIR, opaque, opaque-remote, switch, devices, bench N [remote]\n"); return 2; }
+    } else { printf("usage: own|layered|remote|nested|again|popup|d3d12|gl DIR, opaque, opaque-remote, switch, devices, bench N [remote]\n"); return 2; }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("DCOMP ALPHA OK\n");
     return 0;

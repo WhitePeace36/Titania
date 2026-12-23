@@ -8920,6 +8920,7 @@ tests/test_winhttpws_keys_1440.c ^test_winhttpws_keys_1440\b
 tests/wss_keys.py              ^test_winhttpws_keys_1440\b
 src/wayland_surface.cpp        ^test_ww_layered_noredir_1440\b
 src/xembed.cpp                 ^test_ww_layered_noredir_1440\b
+src/xwindow.cpp                ^test_ww_layered_noredir_1440\b
 src/user32_ext.cpp             ^test_ww_layered_noredir_1440\b
 src/user32_geom.cpp            ^test_ww_layered_noredir_1440\b
 src/user32_window.cpp          ^test_ww_layered_noredir_1440\b
@@ -9199,6 +9200,10 @@ tests/test_dcomp_alpha_1440.cpp ^test_dcomp_alpha_1440\b
 tests/opaque_wire.awk          ^test_dcomp_alpha_1440\b
 tests/switch_wire.awk          ^test_dcomp_alpha_1440\b
 src/wayland_popup.cpp          ^test_dcomp_alpha_1440\b
+src/xembed.cpp                 ^test_dcomp_alpha_1440\b
+src/xwindow.cpp                ^test_dcomp_alpha_1440\b
+src/gdi_region.cpp             ^test_dcomp_alpha_1440\b
+src/user32_ext.cpp             ^test_dcomp_alpha_1440\b
 src/remote_thread.h            ^remote_threads_1440\b
 src/hbroker.cpp                ^remote_threads_1440\b
 src/process_thread.cpp         ^remote_threads_1440\b
