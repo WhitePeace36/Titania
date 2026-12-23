@@ -268,9 +268,30 @@ static volatile LONG g_tls_seh_ok = 0;
 static volatile LONG g_teardown_armed = 0;
 static volatile LONG g_proc_detach_check = 0;
 
+/* ExitThread in a function whose local a TLS and an FLS value point to: the callbacks read it as the function left it */
+static DWORD g_locals_tls = TLS_OUT_OF_INDEXES;
+static volatile LONG g_locals_ok = 0;
+static void check_locals(const BYTE *p)
+{
+    int bad = 0;
+    for (int i = 0; i < 0x4000; i++) bad += p[i] != 0xA5;
+    if (bad) printf("%d bytes of the locals overwritten\n", bad); else InterlockedIncrement(&g_locals_ok);
+}
+static void WINAPI w1345_locals_fls_cb(void *val) { check_locals((const BYTE *)val); }
+static DWORD WINAPI w1345_locals_worker(void *p)
+{
+    BYTE locals[0x4000];
+    memset(locals, 0xA5, sizeof locals);
+    FlsSetValue((DWORD)(uintptr_t)p, locals);
+    TlsSetValue(g_locals_tls, locals);
+    ExitThread(0x45);
+}
+
 static void WINAPI w1345_tls_cb(PVOID mod, DWORD reason, PVOID res)
 {
     (void)mod; (void)res;
+    if (reason == DLL_THREAD_DETACH && g_locals_tls != TLS_OUT_OF_INDEXES && TlsGetValue(g_locals_tls))
+        check_locals((const BYTE *)TlsGetValue(g_locals_tls));
     if (reason == DLL_THREAD_DETACH && InterlockedCompareExchange(&g_teardown_armed, 1, 1) == 1) {
         InterlockedIncrement(&g_tls_detach_runs);
         if (sp_in_teb_stack(cur_sp_approx()))
@@ -493,6 +514,19 @@ static void test_fix1_arc_raiders(void)
     }
     FlsFree(fls_idx);
     CHECK(g_chain_ok == 1, "FLS callback of a thread that ended on a fiber: stack and handlers ok=%ld want 1", (long)g_chain_ok);
+
+    fls_idx = FlsAlloc(w1345_locals_fls_cb);
+    g_locals_tls = TlsAlloc();
+    HANDLE t5 = CreateThread(NULL, 0, w1345_locals_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
+    CHECK(fls_idx != FLS_OUT_OF_INDEXES && g_locals_tls != TLS_OUT_OF_INDEXES && t5 != NULL, "CreateThread locals worker");
+    if (t5) {
+        DWORD ec = 0;
+        CHECK(WaitForSingleObject(t5, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t5, &ec) && ec == 0x45, "locals worker exit code %#lx want 0x45", (unsigned long)ec);
+        CloseHandle(t5);
+    }
+    TlsFree(g_locals_tls); g_locals_tls = TLS_OUT_OF_INDEXES;
+    FlsFree(fls_idx);
+    CHECK(g_locals_ok == 2, "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: ok=%ld want 2", (long)g_locals_ok);
 
     /* 1d. Fix 1b: UnhandledExceptionFilter recursion guard on off-TEB custom stack */
     unsigned char *cstack = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

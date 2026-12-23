@@ -1733,6 +1733,7 @@ __asm__(".pushsection .text\n.globl tt_call_at_sp\n.hidden tt_call_at_sp\n.type 
         "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
 #endif
 __thread sigjmp_buf *tt_teardown_exit_jmp;
+__thread uintptr_t tt_exit_sp;   /* the stack pointer in ExitThread (process_suspend.cpp), 0: the thread's function returned */
 /* A thread's start routine (and the program's entry point): x86-64 calls it as any call (rsp = 8 mod 16 at its
  * entry, as on Windows). x86 enters it with esp = 4 mod 16, Wine's layout (RtlUserThreadStart aligns to 16 and
  * BaseThreadInitThunk pushes ebp, ebx, its return address twice and the argument; Proton 11's i386 kernel32), not
@@ -1966,14 +1967,17 @@ static void win_stack_free(tt_thread *t)
 #endif
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
  * that its exception handlers count. i386: below thread_trampoline's frame, which lies above TEB.StackBase (bug: the
- * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process) */
+ * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process).
+ * Below the frames that ExitThread left, as on Windows: a TLS or FLS value may point to one of their variables (bug: the
+ * calls ran from init_sp and wrote over them) */
 static void win_stack_call(tt_thread *t, void (*fn)(void *))
 {
 #ifdef __x86_64__
-    if (!t->win_stack) { fn(t); return; }
-    win_stack_restore_teb(t);
+    if (t->win_stack) win_stack_restore_teb(t);
 #endif
-    tt_call_at_sp(fn, t, (t->init_sp - 0x80u) & ~(uintptr_t)15u);
+    uintptr_t sp = t->init_sp;
+    if (tt_exit_sp > *(uintptr_t *)(t->teb + TEB_DeallocationStack) && tt_exit_sp < sp) sp = tt_exit_sp;   /* (not a fiber's stack) */
+    tt_call_at_sp(fn, t, (sp - 0x80u) & ~(uintptr_t)15u);
 }
 
 static void *thread_trampoline(void *p)

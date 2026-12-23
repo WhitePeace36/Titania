@@ -2735,6 +2735,7 @@ struct tt_fiber_park;
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
 extern __thread sigjmp_buf *tt_teardown_exit_jmp;
+extern __thread uintptr_t tt_exit_sp;
 struct main_exit_park_arg { tt_thread *t; DWORD code; };
 static void __attribute__((noreturn)) main_thread_finish_and_park(void *p)
 {
@@ -2829,6 +2830,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
         t->exit_jmp = nullptr;
         if (struct tt_fiber_park *park = tt_fiber_thread_exiting_off_stack(t, (uintptr_t)__builtin_frame_address(0)))
             tt_thread_exit_off_stack(t, code, park, ej);
+        tt_exit_sp = (uintptr_t)__builtin_frame_address(0);
         tt_real_siglongjmp(*(sigjmp_buf *)ej, 1);
     }
     if (sigjmp_buf *td = tt_teardown_exit_jmp) {
