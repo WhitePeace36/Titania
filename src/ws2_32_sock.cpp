@@ -2046,6 +2046,12 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         }
         n = (n > ghosts) ? (n - ghosts) : 0;
         n += extra;
+        /* 0: no datagram, or an empty one. Win11 answers 1 for that, and a loop that reads while there is something would
+         * never read past it. Asked again: the datagram may have come only now, and then 1 would cut it off. */
+        if (pollfd pf = { r.fd, POLLIN | POLLRDHUP, 0 }; !n && r.s->type == SOCK_DGRAM && poll(&pf, 1, 0) > 0 && (pf.revents & (POLLIN | POLLRDHUP)) == POLLIN) {
+            if (ioctl(r.fd, FIONREAD, &n)) return fail();
+            if (!n) n = 1;
+        }
         /* a datagram socket reports no more than the SO_RCVBUF the program set (Win11: 1 for a 155-byte datagram
          * with SO_RCVBUF 1) */
         if (r.s->type == SOCK_DGRAM && n > 0 && emu_find(r.s, 0xFFFF, 0x1002, &rb) && rb > 0 && n > rb) n = rb;
