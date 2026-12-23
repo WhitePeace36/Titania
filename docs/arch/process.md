@@ -306,10 +306,11 @@ line, and the rest of the bytes of a character that did not fit (`mb_rem`).
 **The terminal's mode** (`src/console_tty.cpp`) belongs to all processes of the console. Each one notes in the console's shared
 memory what it does with the terminal (line read, key read, wait), and the mode follows from these notes and `SetConsoleMode`;
 no process restores what it found. A look at the input (`PeekConsoleInput`, a wait with timeout 0) leaves the mode as it was:
-the terminal goes to non-canonical mode only for the moment in which its bytes are counted. Other programs use the terminal
+the terminal goes to non-canonical mode only for the moment in which its bytes are counted, at most every 10 ms. A wait with
+`ENABLE_LINE_INPUT` and `ENABLE_ECHO_INPUT` looks every 50 ms and takes only Ctrl+Z from the terminal's mode. Other programs use the terminal
 as well, so where one runs beside the console (`PROGRAM | less`; a script that goes on when the first process of the console
-has ended while its child lives) only a read changes the mode. A wait there looks every 50 ms, or, after the first process
-ended, sees whole lines only while `ENABLE_LINE_INPUT` is on. What is typed in raw mode is shown by the read that takes it, as conhost does; counters
+has left it, by its end or `FreeConsole`, while its child lives) only a read changes the mode. A wait there looks every 50 ms
+in every mode, or, after the first process left, sees whole lines only while `ENABLE_LINE_INPUT` is on. What is typed in raw mode is shown by the read that takes it, as conhost does; counters
 in the shared memory say which bytes the terminal showed already, and `TITANIA_TEST_TTY_WAIT` (with `TITANIA_TEST_HOOKS=1`)
 makes the moment between a change and the count longer. The last process puts the user's mode back, and so does the process a
 job control shell waits for, and `SIGTSTP` before it stops. `tt_console_exit()` does it; every way out calls it that this

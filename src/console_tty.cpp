@@ -120,10 +120,10 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
     if (what == TT_TTY_WATCH || what >= TT_TTY_KEYS) t->c_cc[VSUSP] = _POSIX_VDISABLE;   /* Ctrl+Z is a character, the end of input */
     /* the terminal edits the line. Not what is typed ahead without echo: whether that is shown is decided by the read that
      * takes it (sweep158 echo.typed_ahead.echo_off_while_typing.*) */
-    if (what == TT_TTY_LINE || (!what && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
+    if (what == TT_TTY_LINE || (what < TT_TTY_ASK && (mode & LINE_INPUT) && (mode & ECHO_INPUT))) {
         t->c_lflag |= ICANON | ECHO;
         t->c_iflag |= ICRNL;
-        t->c_cc[VEOF] = _POSIX_VDISABLE;                                 /* Ctrl+D is a character (sweep165 console.line_read.*) */
+        if (what == TT_TTY_LINE) t->c_cc[VEOF] = _POSIX_VDISABLE;        /* Ctrl+D is a character (sweep165 console.line_read.*) */
         if (!(mode & LINE_INPUT) || !(mode & ECHO_INPUT)) t->c_lflag &= ~(tcflag_t)ECHO;
     } else {                                                             /* canonical input holds keys until Enter */
         t->c_lflag &= ~(tcflag_t)(ICANON | ECHO);
@@ -180,29 +180,6 @@ void give_back(tt_console_shm *s)
 {
     struct termios now = {};
     if (s->tty.ours && tt_tty_fg() && !tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
-}
-/* the process leaves the console. The last one gives the terminal back, and so does the one that a job control shell waits for:
- * the shell takes the terminal then, whoever still uses it */
-void leave(bool ends)
-{
-    tt_console_shm *s = console();
-    if (!s) return;
-    const int e = errno;
-    {
-        Lock l(s);
-        bool last = true;
-        for (uint32_t &p : s->pids) {
-            uint32_t v = l.me;
-            if (__atomic_compare_exchange_n(&p, &v, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) || !v) continue;
-            if (s->tty.ours && last && alive(v)) last = false;
-        }
-        set_claim(&s->tty, l.me, TT_TTY_NONE);
-        if (ends && s->tty.creator == l.me) __atomic_store_n(&s->tty.others, TT_TTY_LEFT, __ATOMIC_RELEASE);
-        if (last || (group == self && getpgid(getppid()) != group)) give_back(s);
-        else apply(s);
-        __atomic_store_n(&bound, false, __ATOMIC_RELEASE);               /* (a thread that still reads changes nothing any more) */
-    }
-    errno = e;
 }
 void raise_default(int sig)
 {
@@ -261,7 +238,7 @@ void tt_tty_signals(void)
 /* console_output.cpp, under its lock: the process has the console with this shared memory now (-1: none) */
 void tt_tty_bind(int fd)
 {
-    leave(false);
+    tt_console_exit();
     if (fd < 0) return;
     if (!self) {
         group = getpgrp();
@@ -297,20 +274,26 @@ bool tt_tty_claim(uint32_t what)
  * it is (its user could not edit the line any more), but for a program that reads keys */
 static bool may_look(tt_console_shm *s) { return __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE) != TT_TTY_LEFT || !(__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & LINE_INPUT); }
 /* Is there something typed that no other process reads, also in a line that is not finished yet? The terminal has its mode again
- * when this returns: other programs use it too (bug: it stayed raw, for the shell after a pager or SIGKILL as well) */
+ * when this returns, and changes it for that at most every 10 ms: other programs use it too (bug: it stayed raw, for the shell
+ * after a pager or SIGKILL as well; in a busy loop a program that started then took the wrong mode for the user's) */
 bool tt_tty_look(void)
 {
     tt_console_shm *s = console();
     if (!s) return false;
-    Lock l(s);
     tt_console_tty *t = &s->tty;
     struct pollfd p = { 0, POLLIN, 0 };
     const bool there = poll(&p, 1, 0) > 0;                               /* (Ctrl+D too, which FIONREAD does not count) */
     if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;         /* closed: the end of the input; it has no foreground */
-    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || !tt_tty_fg()) return false;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint32_t ms = (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+    if (!there && (ms - __atomic_load_n(&t->looked, __ATOMIC_RELAXED) < 10 || !may_look(s))) return false;
+    if (claimed(t, (uint32_t)self) >= TT_TTY_ASK || !tt_tty_fg()) return false;
     if (there) return true;
+    Lock l(s);
+    __atomic_store_n(&t->looked, ms, __ATOMIC_RELAXED);
     struct termios now = {};
-    if (!may_look(s) || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
+    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
     struct termios m = now;
     m.c_lflag &= ~(tcflag_t)ICANON;                                      /* (a key typed now is shown as before) */
     const bool mine = !t->ours;
@@ -319,8 +302,14 @@ bool tt_tty_look(void)
     if (!tcsetattr(0, TCSANOW, &now) && mine) t->ours = 0;
     return n > 0;
 }
-/* other programs use the terminal, and a wait has to look again and again for a line that is not finished */
-bool tt_tty_shared(void) { tt_console_shm *s = console(); return s && __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE) && may_look(s); }
+/* a wait has to look again and again for a line that is not finished: the terminal is not raw */
+bool tt_tty_edits(void)
+{
+    tt_console_shm *s = console();
+    if (!s) return false;
+    if (__atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE)) return may_look(s);
+    return !(~__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & (LINE_INPUT | ECHO_INPUT));
+}
 /* does another process of the console read the terminal? What is typed is for that read */
 bool tt_tty_others(void) { tt_console_shm *s = console(); return s && claimed(&s->tty, (uint32_t)self) >= TT_TTY_ASK; }
 /* n bytes were read (0: all are gone), in the mode for a line or in raw mode. How many of them, at the end, were typed in raw
@@ -351,5 +340,27 @@ void tt_tty_mode_changed(void)
     Lock l(s);
     if (console()) apply(s);
 }
-/* the end of the process, on every way out. Async-signal-safe */
-void tt_console_exit(void) { leave(true); }
+/* the process leaves the console. The last one gives the terminal back, and so does the one that a job control shell waits for:
+ * the shell takes the terminal then, whoever still uses it. On every way out of the process, and in
+ * FreeConsole. Async-signal-safe */
+void tt_console_exit(void)
+{
+    tt_console_shm *s = console();
+    if (!s) return;
+    const int e = errno;
+    {
+        Lock l(s);
+        bool last = true;
+        for (uint32_t &p : s->pids) {
+            uint32_t v = l.me;
+            if (__atomic_compare_exchange_n(&p, &v, 0u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) || !v) continue;
+            if (s->tty.ours && last && alive(v)) last = false;
+        }
+        set_claim(&s->tty, l.me, TT_TTY_NONE);
+        if (s->tty.creator == l.me) __atomic_store_n(&s->tty.others, TT_TTY_LEFT, __ATOMIC_RELEASE);
+        if (last || (group == self && getpgid(getppid()) != group)) give_back(s);
+        else apply(s);
+        __atomic_store_n(&bound, false, __ATOMIC_RELEASE);               /* (a thread that still reads changes nothing any more) */
+    }
+    errno = e;
+}
