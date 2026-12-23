@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
 #include <map>
@@ -135,14 +136,14 @@ using namespace tt_ntdll_propset;
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS                 = 0;
-constexpr NTSTATUS ST_RXACT_STATE_CREATED     = (NTSTATUS)0x4000000A;
+constexpr NTSTATUS ST_RXACT_STATE_CREATED     = (NTSTATUS)0x40000004;
 constexpr NTSTATUS ST_NOT_IMPLEMENTED         = (NTSTATUS)0xC0000002;
 constexpr NTSTATUS ST_ACCESS_VIOLATION        = (NTSTATUS)0xC0000005;
 constexpr NTSTATUS ST_INVALID_HANDLE          = (NTSTATUS)0xC0000008;
 constexpr NTSTATUS ST_INVALID_PARAMETER       = (NTSTATUS)0xC000000D;
 constexpr NTSTATUS ST_NO_MEMORY               = (NTSTATUS)0xC0000017;
 constexpr NTSTATUS ST_BUFFER_TOO_SMALL        = (NTSTATUS)0xC0000023;
-constexpr NTSTATUS ST_RXACT_INVALID_STATE     = (NTSTATUS)0xC000011B;
+constexpr NTSTATUS ST_RXACT_INVALID_STATE     = (NTSTATUS)0xC000011C;
 constexpr NTSTATUS ST_NOT_SUPPORTED           = (NTSTATUS)0xC00000BB;
 
 constexpr ULONG PRSPEC_LPWSTR_ = 0;
@@ -1551,15 +1552,21 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
     HANDLE root_key = snap.RootRegistryKey;
     std::vector<RxactAction> ops;
     RTL_RXACT_LOG_ *old_log = nullptr;
+    bool started = false;
     {
         tt::ScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
-        if (it == g_rxacts.end())
-            return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
-        if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
-        ops.swap(it->second.actions);
-        old_log = it->second.owned_log;
-        g_rxacts.erase(it);
+        if (it == g_rxacts.end() && !(snap.HandlesValid && snap.RXactKey)) return ST_INVALID_PARAMETER;
+        started = it != g_rxacts.end() && it->second.in_tx;
+        if (started) {
+            ops.swap(it->second.actions);
+            old_log = it->second.owned_log;
+            g_rxacts.erase(it);
+        }
+    }
+    if (!started) {   /* Win11 26100 reads the log of a transaction that is not started, a NULL pointer, unchecked */
+        tt_raise_av(false, (const void *)offsetof(RTL_RXACT_LOG_, LogSizeInUse));
+        return ST_ACCESS_VIOLATION;
     }
     if (old_log) tt_heap_free(old_log);
     Context->RXactLog = nullptr;

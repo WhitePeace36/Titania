@@ -151,7 +151,7 @@ static void test_ktmw32(void)
     CHECK(pRollfwd(hTM, &target), "RollforwardTransactionManager");
     CHECK(pGetClk(hTM, &clk) && clk.QuadPart == 42, "Rollforward updated vclock");
     SetLastError(0);
-    CHECK(!pRecTM(hTM) && GetLastError() == 6712, "RecoverTransactionManager volatile -> ERROR_TM_VOLATILE");
+    CHECK(!pRecTM(hTM) && GetLastError() == 6828, "RecoverTransactionManager volatile -> ERROR_TM_VOLATILE");
 
     GUID rmId = { 0x11223344, 0x5566, 0x7788, {1,2,3,4,5,6,7,8} };
     HANDLE hRM = pCreateRM(NULL, &rmId, 0, hTM, (LPWSTR)L"TestRM");

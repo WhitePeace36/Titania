@@ -1496,7 +1496,7 @@ static WINAPI NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR *langs, 
 {
     (void)flags; (void)langs; (void)fallback;
     if (fallback_chars) *fallback_chars = 0;
-    if (attrs) *attrs = 0x1u; /* MUI_LANGUAGE_INSTALLED */
+    if (attrs) *attrs = 0x61u; /* MUI_FULL_LANGUAGE | MUI_LANGUAGE_INSTALLED | MUI_LANGUAGE_LICENSED, as GetUILanguageInfo */
     return ST_SUCCESS;
 }
 

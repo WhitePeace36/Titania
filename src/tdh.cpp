@@ -953,7 +953,7 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
                                               BOOLEAN match_any, ULONG count,
                                               const tdh_payload_filter_predicate *preds, void **out_filter)
 {
-    constexpr ULONG MAX_PAYLOAD_PREDICATES = 4096;
+    constexpr ULONG MAX_PAYLOAD_PREDICATES = 8;
     if (!provider || !desc || !count || count > MAX_PAYLOAD_PREDICATES || !preds || !out_filter)
         return ERROR_INVALID_PARAMETER;
     *out_filter = nullptr;

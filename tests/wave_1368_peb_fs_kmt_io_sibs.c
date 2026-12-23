@@ -192,10 +192,10 @@ static void test_wave4_peb_teb_live(void)
             *teb_m = 2;
             CHECK(pQThr() == 2, "RtlQueryThreadPlaceholderCompatibilityMode reads live TEB");
             CHECK(pSThr(1) == 2 && *teb_m == 1, "RtlSetThreadPlaceholderCompatibilityMode writes live TEB");
-            CHECK(pSThr(9) == (char)-2 && *teb_m == 1, "RtlSetThreadPlaceholderCompatibilityMode rejects invalid mode");
+            CHECK(pSThr(9) == (char)-1 && *teb_m == 1, "RtlSetThreadPlaceholderCompatibilityMode rejects invalid mode");
             *peb_m = 1;
             CHECK(pSProc(2) == 1 && *peb_m == 2, "RtlSetProcessPlaceholderCompatibilityMode writes live PEB");
-            CHECK(pSProc(9) == (char)-2 && *peb_m == 2, "RtlSetProcessPlaceholderCompatibilityMode rejects invalid mode");
+            CHECK(pSProc(9) == (char)-1 && *peb_m == 2, "RtlSetProcessPlaceholderCompatibilityMode rejects invalid mode");
             *teb_m = orig_t;
             *peb_m = orig_p;
         }

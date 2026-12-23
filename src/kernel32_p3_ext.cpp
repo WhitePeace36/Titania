@@ -3720,13 +3720,13 @@ static WINAPI BOOL tt_QueryUmsThreadInformation(void *ctx_ptr, DWORD info_class,
             ok = TRUE;
         }
         break;
-    case 2 /* UmsThreadIsSuspended */:
-    case 3 /* UmsThreadIsTerminated */:
+    case 5 /* UmsThreadIsSuspended */:
+    case 6 /* UmsThreadIsTerminated */:
         if (ret_len) *ret_len = sizeof(BOOLEAN);
         if (!buf || len < sizeof(BOOLEAN) || !tt_probe_write(buf, sizeof(BOOLEAN))) {
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         } else {
-            *(BOOLEAN *)buf = (info_class == 2) ? ctx->suspended : ctx->terminated;
+            *(BOOLEAN *)buf = (info_class == 5) ? ctx->suspended : ctx->terminated;
             ok = TRUE;
         }
         break;

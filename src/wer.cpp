@@ -40,7 +40,7 @@ constexpr DWORD  WER_MAX_PARAM_COUNT_      = 10;
 
 constexpr int WER_REPORT_INVALID_          = 5;
 constexpr int WER_UI_FIRST_                = 1;
-constexpr int WER_UI_MAX_                  = 12;
+constexpr int WER_UI_MAX_                  = 11;
 constexpr int WER_FILE_TYPE_FIRST_         = 1;
 constexpr int WER_FILE_TYPE_MAX_           = 10;
 constexpr int WER_DUMP_TYPE_FIRST_         = 1;

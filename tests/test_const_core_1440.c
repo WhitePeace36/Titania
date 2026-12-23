@@ -133,9 +133,185 @@ static void serialized_store(void)
     IS("SslDeserializeCertificateStore of no store", SslDeserializeCertificateStore(blob, &c) < 0 && !c, 1);
 }
 
+/* ---- numbers ---- */
+#define TREE L"CURRENT_USER\\Software\\ConstCore1440"
+static int g_answer, g_calls;
+static void WINAPI progress(LPWSTR name, DWORD status, PROG_INVOKE_SETTING *setting, PVOID args, BOOL set)
+{
+    (void)name; (void)status; (void)args; (void)set;
+    if (!g_calls++) *(int *)setting = g_answer;
+}
+/* how many of the two subkeys, which have an entry of their own, the tree call changed until the callback gave its answer */
+static int tree_reset(int answer)
+{
+    static WCHAR names[3][64] = { TREE, TREE L"\\a", TREE L"\\b" };
+    DWORD everyone[3] = { 0x101, 0x01000000, 0 }, acl[7] = { 0x1C0002, 1, 0x00140000, 0x000F003F };   /* one entry: Everyone, KEY_ALL_ACCESS */
+    int changed = 0;
+    memcpy(acl + 4, everyone, sizeof everyone);
+    for (int i = 0; i < 3; i++) {
+        HKEY k = NULL;
+        RegCreateKeyExW(HKEY_CURRENT_USER, wcschr(names[i], L'\\') + 1, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+        RegCloseKey(k);
+        IS("SetNamedSecurityInfo", SetNamedSecurityInfoW(names[i], SE_REGISTRY_KEY, 0x80000004, NULL, NULL, (ACL *)acl, NULL), 0);
+    }
+    g_answer = answer;
+    g_calls = 0;
+    IS("TreeResetNamedSecurityInfo", TreeResetNamedSecurityInfoW(names[0], SE_REGISTRY_KEY, 4, NULL, NULL, (ACL *)acl, NULL, FALSE, (FN_PROGRESS)(void *)progress, 2 /* every object */, NULL), 0);
+    for (int i = 1; i < 3; i++) {
+        ACL *a = NULL;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        GetNamedSecurityInfoW(names[i], SE_REGISTRY_KEY, 4, NULL, NULL, &a, NULL, &sd);
+        BOOL own = FALSE;
+        for (int j = 0; a && j < a->AceCount; j++) {
+            ACE_HEADER *e;
+            if (GetAce(a, j, (void **)&e) && !(e->AceFlags & 0x10) && !memcmp((BYTE *)e + 8, everyone, sizeof everyone)) own = TRUE;
+        }
+        changed += !own;
+        LocalFree(sd);
+    }
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\ConstCore1440");
+    return changed;
+}
+static void security(void)
+{
+    IS("ProgressCancelOperation is 4: subkeys changed", tree_reset(4), 1);
+    IS("ProgressRetryOperation is 5: subkeys changed", tree_reset(5), 2);
+
+    DWORD everyone[3] = { 0x101, 0x01000000, 0 }, acl[2] = { 0x80004, 0 };   /* ACL_REVISION_DS, no room for an entry */
+    IS("AddAccessAllowedObjectAce, small ACL", ERR(AddAccessAllowedObjectAce((ACL *)acl, 4, 0, 1, NULL, NULL, everyone)), 1344);
+    IS("AddAccessDeniedObjectAce, small ACL", ERR(AddAccessDeniedObjectAce((ACL *)acl, 4, 0, 1, NULL, NULL, everyone)), 1344);
+}
+static void trusted_domain(void)
+{
+    typedef struct { USHORT len, max; WCHAR *s; } us;
+    FN(LONG, LsaOpenPolicy, "advapi32.dll", void *, void *, DWORD, HANDLE *)
+    FN(LONG, LsaClose, "advapi32.dll", HANDLE)
+    FN(LONG, LsaFreeMemory, "advapi32.dll", void *)
+    FN(LONG, LsaCreateTrustedDomain, "advapi32.dll", HANDLE, void *, DWORD, HANDLE *)
+    FN(LONG, LsaOpenTrustedDomain, "advapi32.dll", HANDLE, PSID, DWORD, HANDLE *)
+    FN(LONG, LsaQueryInfoTrustedDomain, "advapi32.dll", HANDLE, int, void **)
+    FN(LONG, LsaSetInformationTrustedDomain, "advapi32.dll", HANDLE, int, void *)
+    FN(LONG, LsaDeleteTrustedDomain, "advapi32.dll", HANDLE, PSID)
+    DWORD sid[] = { 0x401, 0x05000000, 21, 1440, 1441, 1442 }, posix = 0x10000;
+    static WCHAR name[] = L"const.core";
+    struct { us name; void *sid; } info = { { 20, 22, name }, sid };
+    void *attributes[8] = { 0 }, *buf;
+    HANDLE pol = NULL, h = NULL, e = NULL, w = NULL;
+    IS("LsaOpenPolicy", LsaOpenPolicy(NULL, attributes, 0xF0FFF, &pol), 0);
+    IS("LsaCreateTrustedDomain", LsaCreateTrustedDomain(pol, &info, 0xF007F, &h), 0);
+    IS("LsaOpenTrustedDomain(GENERIC_EXECUTE)", LsaOpenTrustedDomain(pol, sid, 0x20000000, &e), 0);
+    buf = NULL;
+    IS("TRUSTED_EXECUTE has QUERY_CONTROLLERS", LsaQueryInfoTrustedDomain(e, 2, &buf), 0);
+    if (buf) LsaFreeMemory(buf);
+    buf = NULL;
+    IS("TRUSTED_EXECUTE has QUERY_POSIX", LsaQueryInfoTrustedDomain(e, 3, &buf), 0);
+    if (buf) LsaFreeMemory(buf);
+    IS("LsaOpenTrustedDomain(GENERIC_WRITE)", LsaOpenTrustedDomain(pol, sid, 0x40000000, &w), 0);
+    IS("TRUSTED_WRITE has SET_POSIX", LsaSetInformationTrustedDomain(w, 3, &posix), 0);
+    IS("TRUSTED_WRITE has no QUERY_POSIX", LsaQueryInfoTrustedDomain(w, 3, &buf), (LONG)0xC0000022);
+    LsaClose(w); LsaClose(e); LsaClose(h);
+    LsaDeleteTrustedDomain(pol, sid);
+    LsaClose(pol);
+}
+static void ioring(void)
+{
+    typedef struct { DWORD required, advisory; } flags;
+    typedef struct { DWORD kind; union { HANDLE h; UINT32 i; } u; } ref;
+    FN(HRESULT, CreateIoRing, "kernelbase.dll", int, flags, UINT32, UINT32, HANDLE *)
+    FN(HRESULT, BuildIoRingCancelRequest, "kernelbase.dll", HANDLE, ref, UINT_PTR, UINT_PTR)
+    FN(HRESULT, CloseIoRing, "kernelbase.dll", HANDLE)
+    HANDLE r = NULL;
+    IS("CreateIoRing, unknown version", CreateIoRing(9999, (flags){ 0, 0 }, 8, 16, &r), (HRESULT)0x80460003);
+    IS("CreateIoRing, unknown required flag", CreateIoRing(3, (flags){ 0x80, 0 }, 8, 16, &r), (HRESULT)0x80460001);
+    IS("CreateIoRing", CreateIoRing(3, (flags){ 0, 0 }, 8, 16, &r), 0);
+    HRESULT hr = 0;
+    for (int i = 0; i < 100 && !hr; i++) hr = BuildIoRingCancelRequest(r, (ref){ 0, { GetCurrentProcess() } }, 1, 2);
+    IS("a full submission queue", hr, (HRESULT)0x80460002);
+    CloseIoRing(r);
+}
+static void placeholders(void)
+{
+    FN(char, RtlSetThreadPlaceholderCompatibilityMode, "ntdll.dll", char)
+    FN(char, RtlSetProcessPlaceholderCompatibilityMode, "ntdll.dll", char)
+    IS("RtlSetThreadPlaceholderCompatibilityMode(9)", (signed char)RtlSetThreadPlaceholderCompatibilityMode(9), -1);
+    IS("RtlSetProcessPlaceholderCompatibilityMode(9)", (signed char)RtlSetProcessPlaceholderCompatibilityMode(9), -1);
+}
+static void ums(void)
+{
+    if (!GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryUmsThreadInformation")) return;   /* x64 only on Windows */
+    FN(BOOL, CreateUmsThreadContext, "kernel32.dll", void **)
+    FN(BOOL, DeleteUmsThreadContext, "kernel32.dll", void *)
+    FN(BOOL, QueryUmsThreadInformation, "kernel32.dll", void *, int, void *, ULONG, ULONG *)
+    void *ctx = NULL;
+    BYTE b[16] = { 0 };
+    IS("CreateUmsThreadContext", CreateUmsThreadContext(&ctx), TRUE);
+    IS("UmsThreadIsSuspended is 5", QueryUmsThreadInformation(ctx, 5, b, 1, NULL), TRUE);
+    IS("UmsThreadIsTerminated is 6", QueryUmsThreadInformation(ctx, 6, b, 1, NULL), TRUE);
+    IS("UmsThreadPriority (2) cannot be asked", QueryUmsThreadInformation(ctx, 2, b, sizeof b, NULL), FALSE);
+    IS("UmsThreadAffinity (3) cannot be asked", QueryUmsThreadInformation(ctx, 3, b, sizeof b, NULL), FALSE);
+    DeleteUmsThreadContext(ctx);
+}
+static void ui_language(void)
+{
+    FN(LONG, RtlGetUILanguageInfo, "ntdll.dll", ULONG, LPCWSTR, LPWSTR, ULONG *, ULONG *)
+    ULONG a = 0;
+    IS("RtlGetUILanguageInfo", RtlGetUILanguageInfo(8, L"en-US\0", NULL, NULL, &a), 0);
+    IS("MUI_FULL_LANGUAGE and MUI_LANGUAGE_INSTALLED", a & 0x21, 0x21);
+}
+static void rxact(void)
+{
+    FN(LONG, RtlInitializeRXact, "ntdll.dll", HANDLE, BOOLEAN, void **)
+    FN(LONG, RtlStartRXact, "ntdll.dll", void *)
+    FN(LONG, RtlAbortRXact, "ntdll.dll", void *)
+    FN(LONG, RtlApplyRXact, "ntdll.dll", void *)
+    FN(LONG, RtlApplyRXactNoFlush, "ntdll.dll", void *)
+    HKEY k = NULL;
+    void *ctx = NULL;
+    RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ConstCoreRx1440", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL);
+    IS("RtlInitializeRXact of a new key", RtlInitializeRXact(k, FALSE, &ctx), 0x40000004);
+    if (!ctx) return;
+    IS("RtlAbortRXact before the start", RtlAbortRXact(ctx), (LONG)0xC000011C);
+    IS("RtlApplyRXact before the start", RAISES(RtlApplyRXact(ctx)), 0xC0000005);
+    IS("RtlApplyRXactNoFlush before the start", RAISES(RtlApplyRXactNoFlush(ctx)), 0xC0000005);
+    IS("RtlStartRXact", RtlStartRXact(ctx), 0);
+    IS("RtlStartRXact twice", RtlStartRXact(ctx), (LONG)0xC000011C);
+    IS("RtlApplyRXact", RtlApplyRXact(ctx), 0);
+    RegCloseKey(k);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\ConstCoreRx1440");
+}
+static void ktm_tdh_wer(void)
+{
+    FN(HANDLE, CreateTransactionManager, "ktmw32.dll", void *, LPWSTR, ULONG, ULONG)
+    FN(BOOL, RecoverTransactionManager, "ktmw32.dll", HANDLE)
+    HANDLE tm = CreateTransactionManager(NULL, NULL, 1 /* volatile */, 0);
+    IS("RecoverTransactionManager, volatile", ERR(RecoverTransactionManager(tm)), 6828);
+    CloseHandle(tm);
+
+    typedef struct { LPCWSTR field; USHORT op; LPCWSTR value; } predicate;
+    FN(ULONG, TdhCreatePayloadFilter, "tdh.dll", const GUID *, const void *, BOOLEAN, ULONG, const predicate *, void **)
+    FN(ULONG, TdhDeletePayloadFilter, "tdh.dll", void **)
+    static const GUID provider = { 0x14400001, 2, 3, { 4 } };
+    BYTE event[16] = { 1 };
+    predicate p[9];
+    void *filter = NULL;
+    for (int i = 0; i < 9; i++) p[i] = (predicate){ L"F", 0, L"1" };
+    IS("TdhCreatePayloadFilter, 8 predicates", TdhCreatePayloadFilter(&provider, event, TRUE, 8, p, &filter), 0);
+    TdhDeletePayloadFilter(&filter);
+    IS("TdhCreatePayloadFilter, 9 predicates", TdhCreatePayloadFilter(&provider, event, TRUE, 9, p, &filter), 87);
+
+    FN(HRESULT, WerReportCreate, "wer.dll", LPCWSTR, int, const void *, HANDLE *)
+    FN(HRESULT, WerReportSetUIOption, "wer.dll", HANDLE, int, LPCWSTR)
+    FN(HRESULT, WerReportCloseHandle, "wer.dll", HANDLE)
+    HANDLE report = NULL;
+    IS("WerReportCreate", WerReportCreate(L"ConstCore", 1, NULL, &report), 0);
+    IS("WerReportSetUIOption(10)", WerReportSetUIOption(report, 10, L"x"), 0);
+    IS("WerReportSetUIOption(11 = WerUIMax)", WerReportSetUIOption(report, 11, L"x"), (HRESULT)0x80070057);
+    WerReportCloseHandle(report);
+}
 int main(void)
 {
-    void (*const parts[])(void) = { attestation, package_dependencies, trace_buffers, serialized_store };
+    void (*const parts[])(void) = { attestation, package_dependencies, trace_buffers, serialized_store, security, trusted_domain, ioring,
+                                    placeholders, ums, ui_language, rxact, ktm_tdh_wer };
     for (unsigned i = 0; i < sizeof parts / sizeof *parts; i++) { parts[i](); fflush(stdout); }
     puts(g_fail ? "TEST_CONST_CORE_1440 FAILED" : "TEST_CONST_CORE_1440 OK");
     return g_fail != 0;

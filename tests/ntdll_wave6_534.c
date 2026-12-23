@@ -15,7 +15,7 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS                   ((NTSTATUS)0x00000000)
 #endif
-#define STATUS_RXACT_STATE_CREATED       ((NTSTATUS)0x4000000A)
+#define STATUS_RXACT_STATE_CREATED       ((NTSTATUS)0x40000004)
 #define STATUS_NOT_IMPLEMENTED           ((NTSTATUS)0xC0000002)
 #ifndef STATUS_ACCESS_VIOLATION
 #define STATUS_ACCESS_VIOLATION          ((NTSTATUS)0xC0000005)
@@ -29,7 +29,7 @@ typedef LONG NTSTATUS;
 #define STATUS_BUFFER_TOO_SMALL          ((NTSTATUS)0xC0000023)
 #define STATUS_PORT_CONNECTION_REFUSED   ((NTSTATUS)0xC0000041)
 #define STATUS_NOT_SUPPORTED             ((NTSTATUS)0xC00000BB)
-#define STATUS_RXACT_INVALID_STATE       ((NTSTATUS)0xC000011B)
+#define STATUS_RXACT_INVALID_STATE       ((NTSTATUS)0xC000011C)
 #ifndef STATUS_DATATYPE_MISALIGNMENT
 #define STATUS_DATATYPE_MISALIGNMENT     ((NTSTATUS)0x80000002)
 #endif
@@ -920,7 +920,12 @@ static void test_rxact(HMODULE ntdll)
 
     /* State checks when not started */
     CHECK(pAbortRX(ctx) == STATUS_RXACT_INVALID_STATE, "Abort before start");
-    CHECK(pApplyRX(ctx) == STATUS_RXACT_INVALID_STATE, "Apply before start");
+    /* recorded on Win11 26100 (own-tests, test_hunt5_teardown_scale.c:561): it reads the log, a NULL pointer */
+    PVOID vh = AddVectoredExceptionHandler(1, probe_veh);
+    g_probe_caught = 0; g_probe_code = 0;
+    if (setjmp(g_probe_jmp) == 0) pApplyRX(ctx);
+    RemoveVectoredExceptionHandler(vh);
+    CHECK(g_probe_caught == 1 && g_probe_code == (DWORD)STATUS_ACCESS_VIOLATION, "Apply before start");
 
     /* Abort test: queued writes must NOT appear in live registry */
     CHECK(pStartRX(ctx) == STATUS_SUCCESS && ctx->RXactLog != NULL, "RtlStartRXact #1");
