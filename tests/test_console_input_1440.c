@@ -395,7 +395,13 @@ static void test_conio(void)
 
 /* ---- on a terminal ---- */
 static int asks;
-static void ask(const char *name) { asks++; DWORD n; char s[40]; sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
+static void ask(const char *name)
+{
+    DWORD n; char s[40];
+    /* the first output asks the terminal for the cursor position after its text: the test would act on a mark in that mode */
+    if (!asks++ && getenv("SIGNS") && !getenv("TITANIA_TEST_TTY_WAIT")) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "go\n", 3, &n, NULL);
+    sprintf(s, "@%s\n", name); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL);
+}
 static DWORD WINAPI forever(void *a) { (void)a; INPUT_RECORD r; DWORD n; ReadConsoleInputW(in, &r, 1, &n); return 0; }
 static DWORD run(const WCHAR *cmd)
 {
@@ -699,6 +705,19 @@ static int jobs(const char *what, const char *arg)
         say("go\n", "");
         ask("ready");
         for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1000;) look();
+        for (int i = 0; i < 20; i++) {         /* how long a look takes at most has the terminal another mode; none after it */
+            LARGE_INTEGER t[2], f;
+            QueryPerformanceFrequency(&f);
+            Sleep(11);                         /* (it changes the mode every 10 ms) */
+            QueryPerformanceCounter(&t[0]);
+            look();
+            QueryPerformanceCounter(&t[1]);
+            if (i % 2) look();
+            sprintf(b, "%d %d us", i, (int)((t[1].QuadPart - t[0].QuadPart) * 1000000 / f.QuadPart));
+            say("[%s]\n", b);
+            sprintf(b, "k%d", i);
+            sign(b);
+        }
     } else if (!strcmp(what, "keys")) {        /* waits, then reads the key. The wait is its first call, or comes after a line, or after what arg says */
         BOOL wait = TRUE;
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);

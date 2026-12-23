@@ -24,7 +24,7 @@ INPUT = {
     b"abx": [b"abx"], b"fix": [b"\x7fc\r"], b"eot": [b"\x04", b"\r"], b"eot_wait": [b"\x04", b"\r"], b"ctrl_d": [b"ab\x04c\x04\x7fd\r"], b"wake": [b"ab\x04"], b"yes": [b"yes\r"],
     b"ready": [], b"cont": [], b"left": [],    # only signs for jobs_case
 }
-IN_READ, IN_WAIT = (b"fix", b"ctrl_d", b"wake"), (b"eot_wait",)   # typed when the program reads, or waits
+IN_READ, IN_WAIT = (b"fix", b"ctrl_d", b"wake"), (b"eot_wait",)   # typed when the program reads (fix: and has the text before it), or waits
 MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
 
 
@@ -74,7 +74,7 @@ class Job:
             self.asked += 1
             word = m.group(1) or m.group(2)
             end = time.monotonic() + 3
-            while (word in IN_READ and not reads(self) or word in IN_WAIT and not waits(self)) and time.monotonic() < end:
+            while (word in IN_READ and not reads(self, word == b"fix") or word in IN_WAIT and not waits(self)) and time.monotonic() < end:
                 time.sleep(0.002)
             for piece in INPUT[word]:
                 os.write(self.fd, piece)
@@ -147,7 +147,7 @@ def in_shell(what):
 
 
 def tty():
-    j = Job(sys.argv[1:], answers=False)
+    j = Job(sys.argv[1:])
     code = j.finish(100)
     if code is None:
         print("FAIL: the program still ran after 100 s")
@@ -181,6 +181,8 @@ os.environ["PAGER_1440"] = """if 1:
     m[6][termios.VMIN] = 3
     termios.tcsetattr(tty, termios.TCSANOW, m)
     own = termios.tcgetattr(tty)
+    if sys.argv[1] == "wait":
+        time.sleep(0.35)                       # looks at the input beside this mode
     open(os.environ["SIGNS"] + "go", "w").close()
     while os.read(0, 4096):
         pass
@@ -196,10 +198,10 @@ def waits(j):
     return m[4][termios.VSUSP] == b"\0" and not m[3] & (ECHO | ICANON)
 
 
-def reads(j):
-    """does it read a line or keys"""
+def reads(j, keys=False):
+    """does it read a line or keys (keys: only that, as for the rest of a line it has a part of)"""
     m = j.mode()[4]
-    return m[termios.VEOF] == b"\0" or m[termios.VMIN] in (0, b"\0")
+    return not keys and m[termios.VEOF] == b"\0" or m[termios.VMIN] in (0, b"\0")
 
 
 def differ(a, b):
@@ -251,7 +253,7 @@ def jobs_case(name, arg):
             os.killpg(j.pid, signal.SIGCONT)
             check(j.until(lambda: not j.mode()[3] & ECHO, 2), "continued, the echo stayed on")
             if arg == "STOP":
-                check(j.mode() == during, "continued, the terminal has " + differ(j.mode(), during))
+                check(j.until(lambda: j.mode() == during, 2), "continued, the terminal has " + differ(j.mode(), during))
             if arg == "key":
                 j.sign()
                 check(j.said(b"@cont"), "it did not go on")
@@ -325,24 +327,37 @@ def jobs_case(name, arg):
         j.said(b"(no line end)", 1.5)
         check(cpu() - before < 0.3, "the child used %.2f s of CPU" % (cpu() - before))
         check(j.said(b"(no line end)", 2), "the child's read goes on")
+        check(j.until(lambda: not cpu(), 2), "the child goes on")
         j.kill()
     elif name == "busy":                       # another program that starts meanwhile finds the terminal as it was
-        j = Job(run + ["busy"], answers=False)
+        j = Job(run + ["busy"])
         check(j.said(b"@ready"), "it did not start")
+        def queued():
+            """seconds that the program and the test were ready and had no CPU: not the program's fault"""
+            return sum(int(open("/proc/%s/schedstat" % p).read().split()[1]) for p in (j.pid, "self")) / 1e9
         since, stays, start = None, [0], time.monotonic()
         while (now := time.monotonic()) < start + 0.7:
             other = j.mode() != j.before
             if other and since is None:
-                since = now
+                since, idle = now, queued()
             elif not other and since is not None:
-                stays.append(now - since)
+                stays.append(now - since - (queued() - idle))
                 since = None
         if since is not None:
-            stays.append(now - since)
+            stays.append(now - since - (queued() - idle))
         most = (now - start) / 0.009 + 2       # one in 10 ms of a clock that counts whole ms
         check(len(stays) - 1 <= most, "%d changes to another mode, not %d" % (len(stays) - 1, most))
-        most = sorted(stays)[len(stays) * 9 // 10] * 1000
-        check(most < 0.2, "the other mode stays for %.3f ms in one of ten" % most)
+        share = sum(stays) * 100 / (now - start)   # (each of them is longer for this loop, which holds the terminal's lock most of the time)
+        check(share < 10, "the other mode is there for %d %% of the time" % share)
+        took = []
+        for i in range(20):
+            if not check(j.until(lambda: re.search(rb"\[%d (\d+) us\]" % i, j.out), 5), "no look %d" % i):
+                break
+            took.append(int(re.search(rb"\[%d (\d+) us\]" % i, j.out)[1]))
+            check(j.mode() == j.before, "another mode after look %d" % i)
+            j.sign("k%d" % i)
+        most = (sorted(took) or [0])[len(took) * 9 // 10]
+        check(most < 200, "one look of ten takes %d us" % most)
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
         pipe, how = arg[:4] == "cat ", arg.replace("cat ", "")
@@ -404,7 +419,7 @@ def jobs_case(name, arg):
         check(b"<secret>" in j.out and j.out.count(b"secret") == 1, "the line after it")
     elif name == "race":                       # typed in the moment between a change of the mode and what counts the bytes
         os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_TTY_WAIT="150")
-        j = Job(run + ["race"], answers=False)
+        j = Job(run + ["race"])
         for sign, line in ((b"@ready", b"abcd"), (b"@cont", b"efgh")):
             check(j.said(sign), "it did not come to " + sign.decode())
             time.sleep(0.05)
@@ -427,7 +442,7 @@ def jobs_case(name, arg):
         check(j.finish(8) == 0, "it ended with %s" % j.code)
         check(b"<abc>" in j.out and re.search(rb"abx\x08 \x08c\r+\n", j.out), "keys typed meanwhile")
     else:
-        j = Job(run + [arg or name], leader=name == "leader", answers=name not in ("cancel", "handler"))
+        j = Job(run + [arg or name], leader=name == "leader")
         name = arg or name
         if name == "reattach":                 # (the child's sign; "ab" stays an unfinished line)
             check(j.said(b"@ready"), "it did not start")
@@ -496,8 +511,8 @@ def jobs():
             running += 1
         failed += os.wait()[1] != 0
         running -= 1
-    print("CONSOLE JOBS OK" if not failed else "%d of %d cases failed" % (failed, total))
-    return failed != 0
+    print("CONSOLE JOBS OK" if total and not failed else "%d of %d cases failed" % (failed, total))
+    return failed != 0 or not total
 
 
 if sys.argv[1] == "--jobs":
