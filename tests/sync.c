@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "test_hooks.h"
+#include "parts.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (GetLastError %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -3157,30 +3158,38 @@ static void test_qpc_cross_thread_and_flush(void)
     CHECK(both_zero == 0);
 }
 
+static int stress_reps = 1;
+static void stress(void)
+{
+    for (int i = 0; i < stress_reps; i++) {
+        stress_wait_all();
+        stress_handoff();
+        stress_abandon();
+        stress_signal_and_wait();
+        stress_thread_objects();
+        stress_condvars();
+    }
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
     if (argc > 2 && !strcmp(argv[1], "svcns")) return svcns_child(argv[2]);
     if (argc > 3 && !strcmp(argv[1], "svcgc")) return svcgc_child(argv[2], atoi(argv[3]));
-    int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
-    test_events();
+    if (argc > 1) stress_reps = atoi(argv[1]);
+    static const struct part side[] = { PART(test_events), PART(test_semaphores), PART(test_wait_single),
+                                        PART(test_name_ends_with_last_handle), PART(test_timers), PART(test_timer_far_due),
+                                        PART(test_timer_clock_set), PART(test_condvars),
+                                        PART(test_wait_on_address_fifo_and_stress), PART(stress) };
+    if (!parts(side, 10, &fails)) { if (!fails) printf("SYNC OK\n"); return fails; }
     test_mutexes();
-    test_semaphores();
-    test_wait_single();
     test_wait_multiple();
     test_wait_all_dup_semaphore();
     test_wait_all_close_race();
-    test_name_ends_with_last_handle();
     test_terminated_waiter();
     test_terminated_nested_waiter();
     test_signal_and_wait();
     test_apcs();
-    test_timers();
     test_timer_precision();
-    test_timer_far_due();
-    test_timer_clock_set();
-    test_condvars();
-    test_wait_on_address_fifo_and_stress();
     test_condvar_fifo_and_barrier_stress();
     test_topic365_pacing_qpc_locks();
     test_qpc_cross_thread_and_flush();
@@ -3190,14 +3199,6 @@ int main(int argc, char **argv)
     test_rtl_sync();
     test_named_namespaces();
     test_service_namespace(argv[0]);
-    for (int i = 0; i < stress_reps; i++) {
-        stress_wait_all();
-        stress_handoff();
-        stress_abandon();
-        stress_signal_and_wait();
-        stress_thread_objects();
-        stress_condvars();
-    }
     printf("%s\n", fails ? "SYNC FAIL" : "SYNC OK");
     return fails ? 1 : 0;
 }

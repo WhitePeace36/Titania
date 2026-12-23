@@ -1,8 +1,8 @@
 #!/bin/sh
 # tests/sandbox.sh [-w DIR]... COMMAND...: a test in the sandbox AGENTS.md asks for (Z: maps the host's root). Read-only but for
 # each DIR (build* of this source tree, absolute, no spaces); /tmp, /dev/shm and /run/user/<uid> are private and empty; no
-# network, compositor, sound server, session or system bus; what COMMAND leaves behind ends with it. TITANIA_PREFIX is /tmp/pfx.
-# Put `timeout -k 2 SECONDS` in front. Of a worktree only the build directory is writable, so that no test can delete sources:
+# network, compositor, sound server, session or system bus, no core dumps; what COMMAND leaves behind ends with it.
+# TITANIA_PREFIX is /tmp/pfx. Put `timeout -k 2 SECONDS` in front. Of a worktree only the build directory is writable, so that no test can delete sources:
 #   timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh
 # (32-bit: -w "$PWD/build32" env TITANIA_TEST_BUILD=build32 ...). Exit code 125: the sandbox cannot be made.
 # The private directories are mounted with huge=never where the kernel lets a user do that: with huge=always (the default of a
@@ -37,7 +37,7 @@ while [ "$1" = -w ]; do   # (the directory that DIR leads to counts, not its tex
 done
 case $1 in ''|-*) echo "sandbox.sh: no COMMAND: '$1'" >&2; exit 125 ;; esac   # (bwrap would take --bind for its own)
 run=$(sh "$0" --run)
-box() { $x bwrap --ro-bind / / --dev /dev --proc /proc $run $dirs $binds --remount-ro /run $net --unshare-pid --die-with-parent --chdir "$PWD" \
+box() { $x prlimit --core=1: bwrap --ro-bind / / --dev /dev --proc /proc $run $dirs $binds --remount-ro /run $net --unshare-pid --die-with-parent --chdir "$PWD" \
     --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET --unsetenv DISPLAY --unsetenv TT_SANDBOX_DIRS --unsetenv TT_SANDBOX_IDS \
     --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
     --setenv PIPEWIRE_REMOTE titania-no-such-server --setenv TITANIA_VCREDIST 0 --setenv TITANIA_PREFIX /tmp/pfx "$@"; }

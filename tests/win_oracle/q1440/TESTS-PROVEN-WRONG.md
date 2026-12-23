@@ -38,6 +38,7 @@ Data: `runN/<suite>_win26100_<arch>.tsv`, row names without the leading `q1440.`
 | console.c:285 | 87 | 998 | run5 sweep118 console.ReadConsoleInputW.null | wrong |
 | console.c:330 | 12 | 998 | run5 sweep118 console.WriteConsoleInputW.null | wrong |
 | wave_1039_libuv_v1.c:265 | 87 | 998 | run5 sweep118 console.WriteConsoleInputW.null | other: 12 (from the row; the test gave no output within 60 s) |
+| vcredist.sh "physx installed but not in this process's PATH" | PATH = C:\windows\system32;the PhysX directory (a system Path of one entry) | the system Path in a process: C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0 (the message is cut there) | run5 own-tests/classified.tsv wave_1252_path_reg_winrt.c:289 | right; the line now asks for the whole registry Path |
 
 ## addrspace.c
 All rows run1 sweep111 `vm.<nolaa or laa>.`; `lim` = highest application address + 1. The i386 build exists without (addrspace) and with LAA (addrspace_laa). x64 counts as LAA.

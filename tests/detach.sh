@@ -44,8 +44,8 @@ detached() {
 # the job opens pipes of its own for a moment (curl's output while it downloads): an inherited one would stay
 settled() { for _ in 1 2 3 4 5 6 7 8 9 10; do detached "$1" "$2" && return 0; sleep 0.3; done; return 1; }
 
-# a new prefix through a pipe: the pipeline ends with the program, not with the (10 s) install
-export VCFAKE_SLEEP=10000 VCFAKE_EXIT=1603
+# a new prefix through a pipe: the pipeline ends with the program, not with the install (10 s, or until $T/go is there)
+export VCFAKE_SLEEP=10000 VCFAKE_EXIT=1603 VCFAKE_UNTIL="Z:$T/go"
 P=$T/piped
 t0=$(now_ms)
 TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" a 2>&1 | cat >"$T/pipe"
@@ -61,11 +61,12 @@ TITANIA_PREFIX=$P2 "$R" "$B/tests/hello.exe" a >"$T/file" 2>&1
 size=$(wc -c <"$T/file")
 J2=$(job_pid "$P2" wait)
 ck "second job detached" 'settled "$J2" "$P2"'
+: >"$T/go"
 i=0; while [ $i -lt 200 ] && ! { state "$P" failed && state "$P2" failed && [ -z "$(job_pid "$P")$(job_pid "$P2")" ]; }; do sleep 0.2; i=$((i+1)); done
 ck "the jobs finished (failed as asked)" 'state "$P" failed && state "$P2" failed'
 ck "nothing written to the program's output afterwards" '[ "$(wc -c <"$T/file")" -eq "$size" ] && ! grep -q "Visual C++ runtime was not installed" "$T/file" "$T/pipe"'
 ck "the job's status is in the log" 'grep -q "failed: x64 installer failed with exit code 1603" "$P/vcredist.log" && grep -q "background install into" "$P2/vcredist.log"'
-unset VCFAKE_SLEEP VCFAKE_EXIT
+unset VCFAKE_SLEEP VCFAKE_EXIT VCFAKE_UNTIL
 
 # the foreground install stays interactive: progress and result on stderr
 P3=$T/fg
@@ -73,14 +74,14 @@ VCFAKE_EXIT=1603 "$R" --install-vcredist "$P3" >"$T/fgout" 2>&1; rc=$?
 ck "--install-vcredist prints in the foreground" '[ $rc -ne 0 ] && grep -q "x64: using the cached installer" "$T/fgout" &&
     grep -q "was not installed: x64 installer failed with exit code 1603.*retry: titania --install-vcredist $P3" "$T/fgout"'
 
-# ShellExecute on a URL: xdg-open (here a stand-in that takes 5 s and then prints) is detached too
+# ShellExecute on a URL: xdg-open (here a stand-in that takes 5 s, or until $T/xdg.go is there, and then prints) is detached too
 mkdir -p "$T/bin"
 cat >"$T/bin/xdg-open" <<EOF
 #!/bin/sh
 ls -l /proc/\$\$/fd >"$T/xdg.fds" 2>&1
 sed 's/.*) //' /proc/\$\$/stat >"$T/xdg.stat"
 printf '%s\n' "\$1" >"$T/xdg.arg"
-sleep 5
+i=0; while [ \$i -lt 100 ] && [ ! -e "$T/xdg.go" ]; do sleep 0.05; i=\$((i+1)); done
 echo XDG-LATE-OUT; echo XDG-LATE-ERR >&2
 : >"$T/xdg.done"
 EOF
@@ -88,7 +89,7 @@ chmod +x "$T/bin/xdg-open"
 P4=$T/shell
 t0=$(now_ms)
 PATH=$T/bin:$PATH TITANIA_VCREDIST=0 TITANIA_PREFIX=$P4 "$R" "$B/tests/vcredist_fake.exe" /open https://example.invalid/x 2>&1 | cat >"$T/pipe2"
-el=$(($(now_ms) - t0))
+el=$(($(now_ms) - t0)); : >"$T/xdg.go"
 i=0; while [ $i -lt 100 ] && [ ! -e "$T/xdg.done" ]; do sleep 0.1; i=$((i+1)); done
 ck "ShellExecute ran xdg-open" 'grep -q "ShellExecute ok" "$T/pipe2" && grep -qx "https://example.invalid/x" "$T/xdg.arg"'
 ck "pipeline ends with the program, not with xdg-open (took $el ms; xdg-open takes 5 s)" '[ $el -lt 4000 ]'

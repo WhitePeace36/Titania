@@ -45,8 +45,10 @@ done
 for L in k l m; do
     mkdir -p "$T/v$L"
     for i in 1 2 3 4 5 6 7 8; do "$R" "$EXE" guidrace $L "Z:$(printf '%s' "$T/gate$L" | tr / '\\')" >"$T/gr$L$i.txt" 2>&1 & done
-    sleep 3; exec 9>"$TITANIA_PREFIX/system.reg.lock"; flock -x 9
-    ln -sfn "$T/v$L" "$TITANIA_PREFIX/dosdevices/$L:"; : >"$T/gate$L"; sleep 1; flock -u 9; exec 9>&-; wait
+    i=0; until [ "$(ls "$T" | grep -c "^gate$L\.")" -ge 8 ] || [ $i -ge 400 ]; do sleep 0.05; i=$((i+1)); done   # all eight wait at the gate
+    exec 9>"$TITANIA_PREFIX/system.reg.lock"; flock -x 9
+    ln -sfn "$T/v$L" "$TITANIA_PREFIX/dosdevices/$L:"; : >"$T/gate$L"; sleep 1   # (they try the lock again and again: nothing shows that all eight do)
+    flock -u 9; exec 9>&-; wait
     [ "$(grep -h '^guid=' "$T"/gr$L?.txt | tr -d '\r' | sort -u | wc -l)" = 1 ] || { cat "$T"/gr$L?.txt | head -20; fail "racing volume GUID ($L:)"; }
 done
 "$R" "$EXE" guidrace k | tr -d '\r' | grep -qx 'orphans=0' || fail "orphan volume GUIDs"

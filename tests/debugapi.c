@@ -14,6 +14,7 @@
 #include <wchar.h>
 #include <stdlib.h>
 #include <string.h>
+#include "parts.h"
 #include <windows.h>
 #include <winternl.h>
 #include <dbghelp.h>
@@ -1755,6 +1756,8 @@ static void test_dbgui(void)
     pSet(saved);
 }
 
+static void kill_on_exit(void) { test_kill_on_exit(1); }
+static void keep_on_exit(void) { test_kill_on_exit(0); }
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, self_path, sizeof self_path);
@@ -1776,20 +1779,15 @@ int main(int argc, char **argv)
     }
     if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
     setvbuf(stdout, NULL, _IONBF, 0);
+    static const struct part side[] = { PART(test_attach), PART(kill_on_exit), PART(keep_on_exit),
+                                        PART(test_attach_loader_lock), PART(test_hostile), PART(test_low_attach),
+                                        PART(test_breakin_fails), PART(test_reply_later_suspended), PART(test_freeze),
+                                        PART(test_wait_single_step) };
+    if (!parts(side, 10, &fails)) { if (!fails) printf("DEBUGAPI OK\n"); return fails; }
     test_not_debugged();
     test_dbgprint();
     test_hw_breakpoints();
     test_created();
-    test_attach();
-    test_kill_on_exit(1);
-    test_kill_on_exit(0);
-    test_attach_loader_lock();
-    test_hostile();
-    test_low_attach();
-    test_breakin_fails();
-    test_reply_later_suspended();
-    test_freeze();
-    test_wait_single_step();
     test_open_thread_access();
     test_dbgui();
     if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");

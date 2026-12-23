@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "parts.h"
 #include <windows.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -1534,7 +1535,7 @@ static int susp_child(void)
     if (!LockFile(l, 0, 0, 1, 0)) return 2;
     HANDLE t[3];
     for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, susp_reader, NULL, 0, NULL);
-    DWORD until = GetTickCount() + 5000;
+    DWORD until = GetTickCount() + 2500;   /* (twice) */
     for (int i = 0; (LONG)(GetTickCount() - until) < 0; i++) {
         HANDLE x = t[i % 3];
         SuspendThread(x);
@@ -1578,12 +1579,18 @@ static DWORD finish_child(PROCESS_INFORMATION *pi, DWORD ms)   /* the exit code,
     CloseHandle(pi->hThread); CloseHandle(pi->hProcess);
     return code;
 }
-static int test_lock_review_fixes(void)
+static void test_suspended_io(void)
 {
-    int before = rfails;
     PROCESS_INFORMATION pi;
     /* bug: SuspendThread of a thread inside the lock check (a lock held anywhere) hung every other transfer */
     RCHECK(start_child("susp-io", &pi) && finish_child(&pi, 30000) == 0);
+}
+/* 5 s of it, in two entries */
+static void suspended_io_1(void) { test_suspended_io(); }
+static void suspended_io_2(void) { test_suspended_io(); }
+static void test_lock_review_fixes(void)
+{
+    PROCESS_INFORMATION pi;
     /* bug: an unlock dropped the kernel lock over the whole range and re-applied what stays, a shared lock over the
      * handle's own exclusive one downgraded it for a moment: another process could get in between */
     char full[MAX_PATH], args[MAX_PATH + 64];
@@ -1620,7 +1627,6 @@ static int test_lock_review_fixes(void)
     SetLastError(0);
     RCHECK(nul != INVALID_HANDLE_VALUE && !LockFile(nul, 0, 0, 1, 0) && GetLastError() == ERROR_INVALID_FUNCTION);
     CloseHandle(nul);
-    return rfails != before;
 }
 
 static void make_file(const char *p) { HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w; WriteFile(h, "data", 4, &w, NULL); CloseHandle(h); }
@@ -3446,6 +3452,9 @@ static int test_sync_fail(void)
     RCHECK((ULONG)nt_flush(redirected, io) == 0xC000007F);
     return rfails != f0;
 }
+static void lock_cross(void) { test_lock_cross_process(); }
+static void lock_io(void) { test_lock_io_cross_process(); }
+static void file_ids(void) { test_file_ids(); }
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "fartime")) {   /* run_tests.sh: a directory with host-set far times */
@@ -3470,6 +3479,9 @@ int main(int argc, char **argv) {
         printf(r ? "FILES TEMPNAME FAIL\n" : "FILES TEMPNAME OK\n");
         return r;
     }
+    static const struct part side[] = { PART(suspended_io_1), PART(suspended_io_2), PART(test_lock_review_fixes), PART(lock_cross),
+                                        PART(lock_io), PART(file_ids) };
+    if (!parts(side, 6, &rfails)) { if (!rfails) printf("FILES OK\n"); return rfails; }
     char tmp[MAX_PATH]; GetTempPathA(sizeof tmp, tmp); printf("temp=%s\n", tmp);
     CreateDirectoryA("C:\\titania_test", NULL);
     HANDLE h = CreateFileA("C:\\titania_test\\Data.TXT", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -3622,14 +3634,10 @@ int main(int argc, char **argv) {
     }
     int rf = test_locks_attrs_times();
     rf |= test_lock_ranges();
-    rf |= test_lock_cross_process();
     rf |= test_lock_io();
     rf |= test_nt_lock_file();
-    rf |= test_lock_io_cross_process();
-    rf |= test_lock_review_fixes();
     rf |= test_lz();
     rf |= test_more_file_calls();
-    rf |= test_file_ids();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     rf |= test_write_to_end();

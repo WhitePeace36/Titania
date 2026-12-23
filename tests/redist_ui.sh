@@ -219,8 +219,8 @@ ck "the window dies mid-install: the install finishes holding the prefix lock, t
 # a compositor socket that refuses the connection: the window would be headless, nobody would see it; the program's
 # process installs on stderr instead (review 120 M1)
 rm -rf "$C"; urls good.exe; P=$T/nowl; oldp "$P"
-mkdir -m 700 -p "$T/run" && python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$T/run/wayland-dead"
-XDG_RUNTIME_DIR=$T/run WAYLAND_DISPLAY=wayland-dead prog "$P"
+run=$(mktemp -d) && python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$run/wayland-dead"   # (a socket's path has 107 characters at most: not in $T)
+XDG_RUNTIME_DIR=$run WAYLAND_DISPLAY=wayland-dead prog "$P"; rm -rf "$run"
 ck "no compositor behind the socket: the install on stderr, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" && grep -q "no Wayland compositor for the install window" "$T/err" &&
     grep -q "the install window could not be shown (3)" "$T/err" && grep -q "vcruntime140.dll is not in this prefix: installing" "$T/err" || { cat "$T/err"; false; }'
 
