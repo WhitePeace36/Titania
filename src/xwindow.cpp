@@ -1882,6 +1882,13 @@ bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool capture
     if (!t) reapply_cursor();
     return t != NULL;
 }
+/* we set a cursor of our own: true: the compositor still shows a child's (bug: the cache in user32_input.cpp dropped ours) */
+bool tt_xembed_cursor_taken(void)
+{
+    if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED) || !__atomic_load_n(&cursor_by, __ATOMIC_RELAXED)) return false;
+    tt_wl_lock(); bool r = cursor_by != NULL; cursor_by = NULL; tt_wl_unlock();
+    return r;
+}
 void tt_xembed_pointer_left(void)
 {
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return;

@@ -221,7 +221,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
 bool tt_xembed_origin(HWND parent, POINT *origin);
 int tt_xembed_parent_shown(HWND e);        /* E's parent is on screen, as its process said last (XE_PARENT): 1, 0; -1: E is not embedded */
 pid_t tt_xembed_host(HWND e);              /* the process of an embedded E's parent, 0: E is not embedded */
-void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours */
+void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours; -1: P's process showed one of its own */
 void tt_xembed_focus(HWND e, HWND focus, bool on);   /* focus: the window under E that has it */
 void tt_xembed_capture(HWND e, bool on);
 bool tt_xembed_pointer_inside(void);
@@ -267,6 +267,7 @@ bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc
 void tt_xembed_pointer_left(void);
 bool tt_xembed_owns_child(HWND h);        /* h belongs to a process with a child embedded here */
 bool tt_xembed_take_focus(HWND focus);     /* SetFocus in P's process: an embedded child had it (it is told) */
+bool tt_xembed_cursor_taken(void);         /* P's process sets a cursor of its own: an embedded child's showed until now */
 /* P's process: its toplevel top got (true) or lost the compositor's keyboard focus. Losing it: an embedded
  * child under it loses the focus and the capture (remembered). Getting it: the child that had the focus
  * gets it back; returns that window (another process's), NULL: none */

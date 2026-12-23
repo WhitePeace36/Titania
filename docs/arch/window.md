@@ -344,7 +344,8 @@
   embeds (topmost over P's own children, as the subsurface is on top) and forwards mouse messages
   (Wayland's implicit grab while a button is held, or the child's `SetCapture`) as `XE_MOUSE`
   relative to E; E's process hit-tests within E's tree and queues them as hardware input
-  (`WM_NCHITTEST`/`WM_SETCURSOR` run there; the cursor shape comes back as `XE_CURSOR`). Keys go to
+  (`WM_NCHITTEST`/`WM_SETCURSOR` run there, and `DefWindowProc` asks P first, with no time limit, as on Windows; the
+  cursor shape comes back as `XE_CURSOR`, or P's process has set its own). Keys go to
   E's process while a window under E has the focus and P's focus window is that window (`SetFocus`
   there reports `XE_FOCUS`, taken only for a placed, visible E in P's active toplevel with enabled
   ancestors; the child's cursor shape only while the pointer is over E, its capture only while the

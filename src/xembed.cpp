@@ -491,6 +491,7 @@ void tt_xembed_cursor(int idc)
     { tt::ScopedLock l(clients_lock); c = pointer_in; }
     if (!c) return;
     { tt::ScopedLock l(c->lock); if (c->cursor == idc) return; c->cursor = idc; }   /* WM_SETCURSOR sets it on every move */
+    if (idc < 0) return;   /* the parent's process shows one of its own: the next of ours is sent again */
     say(c, XE_CURSOR, (uint32_t)idc);
 }
 void tt_xembed_focus(HWND e, HWND focus, bool on)

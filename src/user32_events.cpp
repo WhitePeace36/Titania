@@ -380,8 +380,11 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_SETCURSOR: {
         /* a child asks its parent first, except over a sizing border */
         short hit = (short)LOWORD_(lp);
-        if (w && (tt_is_child(w)) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */) && tt_window_get(w->parent)
-            && send_message(w->parent, WM_SETCURSOR, wp, lp)) return TRUE;
+        if (w && (tt_is_child(w)) && (hit < 10 /* HTSIZEFIRST */ || hit > 17 /* HTSIZELAST */)
+            && send_message(w->parent, WM_SETCURSOR, wp, lp)) {   /* (no time limit, as Windows; not sent when the parent is gone) */
+            if (!tt_window_get(w->parent)) tt_xembed_cursor(-1);
+            return TRUE;
+        }
         UINT id = 32512;   /* IDC_ARROW */
         switch (hit) {
         case -2: {   /* HTERROR: a press beeps */
@@ -513,7 +516,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_NCACTIVATE: return TRUE;
     case WM_MOUSEACTIVATE_: {
         /* a child lets its parent decide; WS_EX_NOACTIVATE top-levels and caption clicks do not activate */
-        if (w && (tt_is_child(w)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
+        if (w && tt_is_child(w) && w->parent) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
         tt_window *tw = wp ? tt_window_get((HWND)wp) : w;
         if (tw && (tw->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */)) return 3 /* MA_NOACTIVATE */;
         return HIWORD_(lp) == WM_LBUTTONDOWN && LOWORD_(lp) == 2 /* HTCAPTION */ ? 3 /* MA_NOACTIVATE */ : 1 /* MA_ACTIVATE */;
