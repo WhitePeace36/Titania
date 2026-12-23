@@ -78,6 +78,7 @@ static HRESULT WINAPI ob_qi(IUnknown *t, REFIID r, void **o) { (void)r; ((Obj *)
 static ULONG WINAPI ob_addref(IUnknown *t) { ULONG n = ++((Obj *)t)->refs; call("AddRef"); return n; }
 static ULONG WINAPI ob_release(IUnknown *t) { ULONG n = --((Obj *)t)->refs; call("Release"); return n; }
 static IUnknownVtbl ob_vtbl = { ob_qi, ob_addref, ob_release };
+static Obj extra = { &ob_vtbl, 1 };
 static Obj ob[4] = { { &ob_vtbl, 1 }, { &ob_vtbl, 1 }, { &ob_vtbl, 1 }, { &ob_vtbl, 1 } };
 
 /* ------------------------------------------------------------------ SAFEARRAY */
@@ -221,6 +222,13 @@ static void cells(void)
             BSTR t = kind == 0 ? NULL : kind == 1 ? ((BSTR *)arr->pvData)[i] : V_VT(v) == VT_BSTR ? V_BSTR(v) : NULL;
             CHECK(kind == 0 ? ((LONG *)arr->pvData)[i] == n + 1 : t && !wcscmp(t, L"1234" + n));
         }
+        /* and back over the last three: cell by cell from the first (Win11 26100, sweep191: VARIANT; strings inferred, question 229), numbers move */
+        CHECK(SafeArrayCopyData(low, other) == S_OK);
+        for (int i = 0; i < 4; i++) {
+            int n = kind || i < 2 ? 1 : i; VARIANT *v = (VARIANT *)arr->pvData + i;
+            BSTR t = kind == 0 ? NULL : kind == 1 ? ((BSTR *)arr->pvData)[i] : V_VT(v) == VT_BSTR ? V_BSTR(v) : NULL;
+            CHECK(kind == 0 ? ((LONG *)arr->pvData)[i] == n + 1 : t && !wcscmp(t, L"1234" + n));
+        }
         low->pvData = NULL; CHECK(SafeArrayDestroyDescriptor(low) == S_OK);
         other->pvData = NULL;
         CHECK(SafeArrayDestroyDescriptor(other) == S_OK && SafeArrayDestroy(arr) == S_OK);
@@ -347,6 +355,11 @@ static void seen_variants(const char *w)
     for (int i = 0; i < 4; i++) CHECK(i == k ? V_VT(v + i) == VT_EMPTY : V_VT(v + i) == VT_UNKNOWN && V_UNKNOWN(v + i) == (IUnknown *)&ob[i < k ? 3 - i : i]);
     CHECK(arr->cLocks == 1);
 }
+static void put_fifth(const char *w)   /* the second new object's AddRef puts another one into its cell */
+{
+    static Obj *const fifth = &extra; LONG ix = 1;
+    if (!strcmp(w, "AddRef") && asked++ == 1) CHECK(SafeArrayPutElement(arr, &ix, fifth) == S_OK && fifth->refs == 2);
+}
 static void release(void)
 {
     LONG ix = 1; SAFEARRAYBOUND one = { 1, 0 };
@@ -370,6 +383,26 @@ static void release(void)
     CHECK(SafeArrayCopyData(to, arr) == S_OK && asked == 4);
     on_call = NULL;
     CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+    op(9, 1); if (!arr || !(to = SafeArrayCreateVector(VT_UNKNOWN, 0, 4))) return;
+    for (LONG i = 0; i < 4; i++) CHECK(SafeArrayPutElement(to, &i, &ob[3 - i]) == S_OK);
+    extra.refs = 1; asked = 0; on_call = put_fifth;
+    CHECK(SafeArrayCopyData(to, arr) == S_OK && asked == 4);
+    on_call = NULL;
+    for (int i = 0; i < 4; i++) CHECK(((IUnknown **)arr->pvData)[i] == (IUnknown *)&ob[3 - i]);
+    CHECK(SafeArrayDestroy(to) == S_OK && SafeArrayDestroy(arr) == S_OK && extra.refs == 1);
+    for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
+    /* objects in blocks that overlap: down by one, then up by one */
+    SAFEARRAY *low = NULL, *high = NULL; op(9, 1);
+    CHECK(SafeArrayAllocDescriptor(1, &low) == S_OK && SafeArrayAllocDescriptor(1, &high) == S_OK); if (!arr || !low || !high) return;
+    low->fFeatures = high->fFeatures = FADF_UNKNOWN; low->cbElements = high->cbElements = sizeof(IUnknown *); low->rgsabound[0].cElements = high->rgsabound[0].cElements = 3;
+    low->pvData = arr->pvData; high->pvData = (IUnknown **)arr->pvData + 1;
+    CHECK(SafeArrayCopyData(high, low) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(((IUnknown **)arr->pvData)[i] == (IUnknown *)&ob[i < 3 ? i + 1 : 3] && ob[i].refs == (i == 3 ? 3 : i ? 2 : 1));
+    CHECK(SafeArrayCopyData(low, high) == S_OK);
+    for (int i = 0; i < 4; i++) CHECK(((IUnknown **)arr->pvData)[i] == (IUnknown *)&ob[1] && ob[i].refs == (i == 1 ? 5 : 1));
+    low->pvData = high->pvData = NULL;
+    CHECK(SafeArrayDestroyDescriptor(low) == S_OK && SafeArrayDestroyDescriptor(high) == S_OK && SafeArrayDestroy(arr) == S_OK);
     for (int i = 0; i < 4; i++) CHECK(ob[i].refs == 1);
     /* a bad pointer half way: PutElement keeps the old object, CopyData keeps no reference, onto itself it changes nothing */
     IUnknown *wrong = (IUnknown *)(ULONG_PTR)0x12340, **raw;
@@ -449,6 +482,7 @@ static void look_up(const char *w)
         ob[i].refs--;
     }
 }
+static void leave_second(const char *w) { if (asked == 1) leave(w); else asked++; }
 static void leave_third(const char *w) { if (asked == 2) leave(w); else asked++; }
 static DWORD WINAPI destroys(void *all) { if (all) SafeArrayDestroy(arr); else SafeArrayDestroyData(arr); return 1; }
 static void lookup(void)
@@ -488,6 +522,17 @@ static void lookup(void)
         on_call = NULL;
         CHECK(SafeArrayUnlock(from) == S_OK && SafeArrayDestroyDescriptor(from) == S_OK && SafeArrayUnlock(arr) == S_OK && SafeArrayDestroy(arr) == S_OK);
         for (int i = 0; i < 4; i++) { if (ob[i].refs != 1) printf("  object %d: %ld references\n", i, ob[i].refs); CHECK(ob[i].refs == 1); }
+    }
+    /* a descriptor of the program's own memory: the second Release does not come back, the next DestroyData releases the others */
+    for (leave_how = 0; leave_how < 2; leave_how++) {
+        static SAFEARRAY own; own.cDims = 1; own.fFeatures = FADF_UNKNOWN; own.cbElements = sizeof(IUnknown *); own.cLocks = 0; own.pvData = NULL; own.rgsabound[0].cElements = 4;
+        CHECK(SafeArrayAllocData(&own) == S_OK); if (!own.pvData) return;
+        for (int i = 0; i < 4; i++) { ((IUnknown **)own.pvData)[i] = (IUnknown *)&ob[i]; ob[i].refs = 2; }
+        leave_at = "Release"; asked = 0; on_call = leave_second;
+        CHECK(LEFT(SafeArrayDestroyData(&own)) && asked == 2);
+        on_call = NULL;
+        CHECK(own.pvData && SafeArrayDestroyData(&own) == S_OK && !own.pvData);
+        for (int i = 0; i < 4; i++) { if (ob[i].refs != 1) printf("  own descriptor, object %d: %ld references\n", i, ob[i].refs); CHECK(ob[i].refs == 1); }
     }
     RemoveVectoredExceptionHandler(h);
     /* an array that cannot be resized keeps its cells */
@@ -557,7 +602,6 @@ static void leaf_call(const char *w)
     if (leaf_op) CHECK(SafeArrayDestroyData(arr) == S_OK); else CHECK(SafeArrayRedim(arr, &one) == S_OK);
     take_blocks();
 }
-static Obj extra = { &ob_vtbl, 1 };
 static void redim_put(const char *w)
 {
     SAFEARRAYBOUND b = { 4, 0 }; LONG ix = 3;

@@ -1178,7 +1178,7 @@ static bool sa_cells_ok(const SaCells &c)
     size_t bytes = 0;
     return c.pv && c.n && c.cb && c.bytes(&bytes) && tt_mem_writable(c.pv, bytes);
 }
-static void sa_clear_variant(VARIANT *v)
+static inline __attribute__((always_inline)) void sa_clear_variant(VARIANT *v)
 {
     if (v->vt < VT_BSTR) v->vt = VT_EMPTY;   /* a number: what VariantClear does, without the call */
     else if (!vt_calls(v->vt) || (v->vt & VT_ARRAY)) tt_VariantClear(v);   /* in place: the array in it has a mark of its own, and stays when Release does not come back */
@@ -1208,7 +1208,7 @@ static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool emp
             IUnknown *u = ((IUnknown **)c.pv)[i];
             if (!u) continue;
             if (m && m->t) m->t->done = i + 1;   /* first: Release may not come back */
-            if (empty) ((IUnknown **)c.pv)[i] = nullptr;
+            if (empty || (m && !m->t)) ((IUnknown **)c.pv)[i] = nullptr;   /* (the program's own descriptor: nobody counts for it) */
             variant_unk_release_ms(u);
             if (m && !m->own()) return;
         }
@@ -1636,7 +1636,7 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
         IUnknown *u = (IUnknown *)val, *old;
         SaHold hold(psa, true);
         if (hold.full) return E_UNEXPECTED_;
-        if (u && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;   /* before the old one goes */
+        if (u && *(IUnknown **)cell && !tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;   /* before the old one goes */
         /* Win11 26100: the old one's Release while the cell still has it, then the new one goes in, then its AddRef */
         if ((old = *(IUnknown **)cell)) variant_unk_release_ms(old);
         *(IUnknown **)cell = u;
@@ -1737,7 +1737,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
         }
     } else if (src.feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
         for (ULONG64 i = 0; i < n; i++) {
-            IUnknown *u = ((IUnknown **)src.pv)[i], **d = (IUnknown **)dst.pv + i, *old = swap ? *d : nullptr;
+            IUnknown *u = ((IUnknown **)src.pv)[i], **d = (IUnknown **)dst.pv + i, *old;
             if (u) {
                 HRESULT ahr = variant_unk_addref_ms(u);
                 if (ahr < 0) {   /* keep no reference */
@@ -1746,6 +1746,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
                     return ahr;
                 }
             }
+            old = swap ? *d : nullptr;   /* now: AddRef can have put another one there */
             *d = u;
             if (old) variant_unk_release_ms(old);   /* one by one, after the new one's AddRef (Win11 26100) */
         }
