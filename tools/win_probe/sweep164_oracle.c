@@ -11,6 +11,7 @@
 static BYTE everyone[12] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 }, admins[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0 }, system_[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 },
     foreign[28] = { 1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xE9, 3, 0, 0 };
 static BYTE me[80];
+static WCHAR g_regkey[60];
 static BYTE *g_na;               /* a readable page, then one without access */
 static int priv(const WCHAR *name, int on)
 {
@@ -41,21 +42,23 @@ static SECURITY_DESCRIPTOR *make(int k)
     case S_ACL_HALF_HEADER: { ACL *h = (ACL *)(g_na - 4); memcpy(h, a, 4); d->Dacl = h; break; }
     case S_OWNER_HALF: memcpy(g_na - 8, me, 8); d->Owner = g_na - 8; break;
     case S_NOTPRESENT_NA: d->Control = 0; d->Dacl = (ACL *)(g_na + 16); break; case S_NOTPRESENT_BAD: d->Control = 0; a->AclRevision = 9; a->AceCount = 5; break;
-    case S_SELFREL: case S_SELFREL_ODD: { DWORD l = 900; BYTE *q = sr + 1; if (k == S_SELFREL) q = sr + (16 - ((ULONG_PTR)sr & 15)); memset(sr, 0, sizeof sr); { BYTE t[900]; MakeSelfRelativeSD(d, t, &l); if (k == S_SELFREL_ODD) { SECURITY_DESCRIPTOR_RELATIVE *r = (void *)t; memmove(t + r->Dacl + 1, t + r->Dacl, l - r->Dacl); if (r->Owner > r->Dacl) r->Owner++; if (r->Group > r->Dacl) r->Group++; r->Dacl++; q = sr + (16 - ((ULONG_PTR)sr & 15)); } memcpy(q, t, l + 1); } return (SECURITY_DESCRIPTOR *)q; }
+    case S_SELFREL: case S_SELFREL_ODD: { DWORD l = 900; BYTE *q = sr + 1; if (k == S_SELFREL) q = sr + (16 - ((ULONG_PTR)sr & 15)); memset(sr, 0, sizeof sr); { BYTE t[1000]; memset(t, 0, sizeof t); MakeSelfRelativeSD(d, t, &l); if (k == S_SELFREL_ODD) { SECURITY_DESCRIPTOR_RELATIVE *r = (void *)t; memmove(t + r->Dacl + 1, t + r->Dacl, l - r->Dacl); if (r->Owner > r->Dacl) r->Owner++; if (r->Group > r->Dacl) r->Group++; r->Dacl++; q = sr + (16 - ((ULONG_PTR)sr & 15)); } memcpy(q, t, l + 1); } return (SECURITY_DESCRIPTOR *)q; }
     }
     return d;
 }
 static const char *const fnn[] = { "CreatePipe", "CreateEventW", "CreateFileW.CREATE_ALWAYS", "CreateDirectoryW", "CreateNamedPipeW", "CreateFileMappingW", "RegCreateKeyExW", "CreateThread", "SetKernelObjectSecurity.event", "SetFileSecurityW", "RegSetKeySecurity", "SetPrivateObjectSecurity", "MakeSelfRelativeSD", "RtlMakeSelfRelativeSD", "IsValidSecurityDescriptor", "RtlValidSecurityDescriptor", "GetSecurityDescriptorLength", "CreatePrivateObjectSecurity", "NtCreateEvent" };
 enum { F_PIPE, F_EVENT, F_FILE, F_DIR, F_NPIPE, F_MAP, F_REG, F_THREAD, F_SETK, F_SETF, F_SETR, F_SETP, F_MAKE, F_RTLMAKE, F_VALID, F_RTLVALID, F_LEN, F_CREATEP, F_NTEVENT, NFN };
 static DWORD WINAPI nothing(void *p) { (void)p; return 0; }
+static int only_f = -1, only_k = -1;       /* a part of the table, for later suites */
 static void grp_create(int half)
 {
     int f, k; setup();
     for (f = 0; f < NFN; f++) for (k = 0; k < NSD; k++) {
         SECURITY_ATTRIBUTES sa; HANDLE h = SENT, h2 = SENT; WCHAR p[MAX_PATH], nm[40]; DWORD info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION; GENERIC_MAPPING gm = { 1, 2, 4, 7 }; HANDLE tok = NULL; char note[120] = "-"; static BYTE out[4000]; DWORD len = sizeof out; SECURITY_DESCRIPTOR *d; PSECURITY_DESCRIPTOR pd = NULL; int hx = 0;
-        if ((f >= F_SETK) != half) continue;
+        if ((half < 2 && (f >= F_SETK) != half) || (only_f >= 0 && f != only_f) || (only_k >= 0 && k != only_k)) continue;
         if (k == S_NONE && f >= F_SETK && f != F_NTEVENT && f != F_CREATEP) continue;
         if (!CASE("%s.%s", fnn[f], sdn[k])) continue;
+        _snwprintf(g_regkey, 60, L"Software\\q1440sec_%lu_%d_%d", GetTickCount(), f, k);     /* a key with an empty DACL stays behind */
         d = make(k); if (k == S_SACL_PRIV) priv(L"SeSecurityPrivilege", 1); if (k == S_FOREIGN_PRIV) priv(L"SeRestorePrivilege", 1); if ((k >= S_SACL && k <= S_SACL_NULL) || k == S_SACL_NA) info |= SACL_SECURITY_INFORMATION;
         sa.nLength = sizeof sa; sa.lpSecurityDescriptor = d; sa.bInheritHandle = FALSE; _snwprintf(nm, 40, L"s%d_%d", f, k); path_in(p, nm);
         switch (f) {
@@ -65,12 +68,12 @@ static void grp_create(int half)
         case F_DIR: CALL(CreateDirectoryW(p, &sa)); snprintf(note, sizeof note, "exists=%d", GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES); RemoveDirectoryW(p); break;
         case F_NPIPE: _snwprintf(p, MAX_PATH, L"\\\\.\\pipe\\q1440_%lu_%d", GetCurrentProcessId(), k); PCALL(h = CreateNamedPipeW(p, PIPE_ACCESS_DUPLEX, 0, 1, 100, 100, 0, &sa)); goto handle;
         case F_MAP: PCALL(h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL)); goto handle;
-        case F_REG: { HKEY q = (HKEY)SENT; DWORD disp = 77; CALL(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\q1440sec", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, &sa, &q, &disp)); snprintf(note, sizeof note, "key=%s disposition=%lu", q == (HKEY)SENT ? "untouched" : q ? "set" : "NULL", disp); if (!g_exc && !g_ret) { RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\q1440sec"); RegCloseKey(q); } break; }
+        case F_REG: { HKEY q = (HKEY)SENT; DWORD disp = 77; CALL(RegCreateKeyExW(HKEY_CURRENT_USER, g_regkey, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, &sa, &q, &disp)); snprintf(note, sizeof note, "key=%s disposition=%lu", q == (HKEY)SENT ? "untouched" : q ? "set" : "NULL", disp); if (!g_exc && !g_ret) { RegDeleteKeyW(HKEY_CURRENT_USER, g_regkey); RegCloseKey(q); } break; }
         case F_THREAD: PCALL(h = CreateThread(&sa, 0, nothing, NULL, 0, NULL)); if (!g_exc && h) WaitForSingleObject(h, 1000); goto handle;
         handle: g_ret = g_exc ? 0 : h == INVALID_HANDLE_VALUE ? -1 : h != NULL; if (!g_exc && h && h != INVALID_HANDLE_VALUE) { DWORD l = 0; GetKernelObjectSecurity(h, info, NULL, 0, &l); CloseHandle(h); } break;
         case F_SETK: h = CreateEventW(NULL, TRUE, FALSE, NULL); CALL(SetKernelObjectSecurity(h, info, d)); CloseHandle(h); break;
         case F_SETF: h = CreateFileW(p, GENERIC_WRITE | DELETE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL); CALL(SetFileSecurityW(p, info, d)); CloseHandle(h); break;
-        case F_SETR: { HKEY q; RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\q1440sec2", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &q, NULL); CALL(RegSetKeySecurity(q, info, d)); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\q1440sec2"); RegCloseKey(q); break; }
+        case F_SETR: { HKEY q; RegCreateKeyExW(HKEY_CURRENT_USER, g_regkey, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &q, NULL); CALL(RegSetKeySecurity(q, info, d)); RegDeleteKeyW(HKEY_CURRENT_USER, g_regkey); RegCloseKey(q); break; }
         case F_SETP: OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok); CreatePrivateObjectSecurity(NULL, NULL, &pd, FALSE, tok, &gm); CALL(SetPrivateObjectSecurity(info, d, &pd, &gm, tok)); break;
         case F_CREATEP: OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &tok); CALL(CreatePrivateObjectSecurity(NULL, d, &pd, FALSE, tok, &gm)); snprintf(note, sizeof note, "result=%d", pd != NULL); break;
         case F_MAKE: CALL(MakeSelfRelativeSD(d, out, &len)); snprintf(note, sizeof note, "length=%lu", len - ((k == S_NONE) ? 0 : (g_ret ? GetLengthSid(me) * 2 : 0))); break;
