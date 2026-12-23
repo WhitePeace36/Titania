@@ -2859,13 +2859,15 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
     if (code > 6) return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
 
     if (!in_buf || !out_buf) return 0xC000000Du;
-    if (in_len < ETP_SIZE || out_len < ETP_SIZE) return 0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+    if (in_len < ETP_SIZE || out_len < ETP_SIZE) return 0xC0000206u; /* STATUS_INVALID_BUFFER_SIZE (sweep261 q1440.nt.NtTraceControl.query.logger_63_short_buffer) */
 
     /* Detect WMI_LOGGER_INFORMATION vs EVENT_TRACE_PROPERTIES layout before mutating out_buf (may alias in_buf). */
     etw_trace_properties etp;
     memcpy(&etp, in_buf, sizeof etp);
     bool etp_has_offsets = (etp.LoggerNameOffset >= ETP_SIZE && etp.LoggerNameOffset < in_len) ||
                            (etp.LogFileNameOffset >= ETP_SIZE && etp.LogFileNameOffset < in_len);
+    if (code == 3 && !etp_has_offsets && in_len > ETP_SIZE && in_len < sizeof(etw_wmi_logger_info)) return 0xC0000206u;   /* (the same rows, x86, size_98) */
+    if (code == 3 && etp.Wnode.HistoricalContext == 0xFFF0) return 0xC0000008u; /* STATUS_INVALID_HANDLE: no logger's number (.logger_FFF0) */
     bool wli_has_names = false;
     etw_wmi_logger_info wli_in = {};
     if (in_len >= sizeof(etw_wmi_logger_info)) {

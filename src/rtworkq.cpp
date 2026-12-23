@@ -1261,7 +1261,7 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
 HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!queue) return E_INVALIDARG;
+    if (!queue) return E_POINTER;
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
     UserQueue *q = new UserQueue;
@@ -1345,7 +1345,7 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
 HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    if (!result) return E_INVALIDARG;
+    if (!result) return E_POINTER;
     const ULONGLONG k = KEY_SCHEDULED | alloc_timed_seq();
     if (key) *key = k;   /* before anything is made: a bad pointer raises here */
     TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
@@ -1746,7 +1746,7 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
 
 HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
 {
-    if (!events) return E_INVALIDARG;
+    if (!events) return E_POINTER;
     PlatformEvBox *drop = nullptr;
     {
         tt::ScopedLock l(platform_lock_m);

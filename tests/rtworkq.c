@@ -364,7 +364,7 @@ static void test_platform_and_events(void)
     /* Platform events */
     PlatEv pev = { { &pev_vtbl }, 1, 0, 0, 0 };
     CHECK(pRtwqRegisterPlatformEvents(NULL) == E_POINTER);
-    CHECK(pRtwqUnregisterPlatformEvents(NULL) == E_INVALIDARG);
+    CHECK(pRtwqUnregisterPlatformEvents(NULL) == E_POINTER);
     CHECK(pRtwqRegisterPlatformEvents(&pev.iface) == S_OK && pev.ref == 2);
     CHECK(pRtwqStartup() == S_OK);
     CHECK(pev.init_cnt == 1 && pev.shut_start_cnt == 0 && pev.shut_done_cnt == 0);
@@ -449,7 +449,7 @@ static void test_serial_and_shared_queues(void)
 {
     DWORD mq = 0, sq = 0;
     CHECK(pRtwqAllocateSerialWorkQueue(0x9999, &sq) == RTWQ_E_INVALID_WORKQUEUE);
-    CHECK(pRtwqAllocateSerialWorkQueue(WQ_CB_STANDARD, NULL) == E_INVALIDARG);
+    CHECK(pRtwqAllocateSerialWorkQueue(WQ_CB_STANDARD, NULL) == E_POINTER);
 
     CHECK(pRtwqAllocateWorkQueue(RTWQ_MULTITHREADED_WORKQUEUE, &mq) == S_OK && mq);
     CHECK(pRtwqAllocateSerialWorkQueue(mq, &sq) == S_OK && sq && sq != mq);
@@ -564,7 +564,7 @@ static void test_waiting_scheduled_periodic(void)
     /* Schedule + fire */
     RTWQWORKITEM_KEY key = 0;
     ResetEvent(cb.ev);
-    CHECK(pRtwqScheduleWorkItem(NULL, -10, &key) == E_INVALIDARG);
+    CHECK(pRtwqScheduleWorkItem(NULL, -10, &key) == E_POINTER);
     CHECK(pRtwqScheduleWorkItem(ar, -20, &key) == S_OK && key != 0);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == S_OK);
     CHECK(pRtwqCancelWorkItem(key) == RTWQ_E_NOT_FOUND);
