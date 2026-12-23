@@ -65,13 +65,25 @@ struct tt_nls_locale {
     DWORD lcid;                     /* 0x1000 (LOCALE_CUSTOM_UNSPECIFIED) when the name has none */
     bool neutral, invariant, transient;
     char icu[100];                  /* the ICU id the data comes from */
-    char full[100];                 /* with likely script and region, for region data */
+    std::atomic<char *> likely;
+    const char *full() const;       /* with likely script and region, for region data: worked out when asked for (ICU reads a table of 30 million instructions for it) */
     WCHAR name[86];
     std::atomic<WCHAR *> info[INFO_SLOTS];
     std::atomic<WCHAR *> genitive[13];
     std::atomic<int> ncoll;
     struct { DWORD key; UCollator *c; } coll[64];
 };
+const char *tt_nls_locale::full() const
+{
+    if (const char *p = likely.load(std::memory_order_acquire)) return p;
+    char b[100]; UErrorCode e = U_ZERO_ERROR;
+    if (uloc_addLikelySubtags(icu, b, sizeof b, &e) <= 0 || U_FAILURE(e)) snprintf(b, sizeof b, "%s", icu);
+    char *n = strdup(b), *was = nullptr;
+    if (!n) return icu;
+    if (const_cast<tt_nls_locale *>(this)->likely.compare_exchange_strong(was, n)) return n;
+    free(n);
+    return was;
+}
 
 namespace {
 pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -133,8 +145,6 @@ tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool n
     tt_nls_locale *L = new tt_nls_locale();
     L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
     snprintf(L->icu, sizeof L->icu, "%s", icu);
-    UErrorCode e = U_ZERO_ERROR;
-    if (uloc_addLikelySubtags(icu, L->full, sizeof L->full, &e) <= 0 || U_FAILURE(e)) snprintf(L->full, sizeof L->full, "%s", icu);
     /* up to the terminator: the caller's name may be shorter than the field (bug: the whole field was copied, a
      * read past the invariant locale's 1-character name on the stack; make asan) */
     for (size_t i = 0; i + 1 < sizeof L->name / sizeof *L->name && name[i]; i++) L->name[i] = name[i];
@@ -409,8 +419,8 @@ ustr pos_part(const ustr &p) { size_t s = p.find(u';'); return s == ustr::npos ?
 ustr neg_part(const ustr &p) { size_t s = p.find(u';'); return s == ustr::npos ? u"-" + p : p.substr(s + 1); }
 int curr_order(const tt_nls_locale *L, bool neg)
 {
-    ustr p = num_pattern(L->full, UNUM_CURRENCY);
-    if (neg && !strncmp(L->full, "en_Latn_US", 10)) return 0;    /* Windows' en-US keeps "($1.1)" */
+    ustr p = num_pattern(L->full(), UNUM_CURRENCY);
+    if (neg && !strncmp(L->full(), "en_Latn_US", 10)) return 0;    /* Windows' en-US keeps "($1.1)" */
     return neg ? order_index(order_tokens(neg_part(p), 0xA4), curr_neg, 16, 1) : order_index(order_tokens(pos_part(p), 0xA4), curr_pos, 4, 0);
 }
 int pct_order(const tt_nls_locale *L, bool neg)
@@ -517,7 +527,7 @@ const struct { const char *name, *abbr; } abbrevs[] = {
 const char *region_of(const tt_nls_locale *L, char *buf, size_t n)
 {
     UErrorCode e = U_ZERO_ERROR;
-    uloc_getCountry(L->full, buf, (int32_t)n, &e);
+    uloc_getCountry(L->full(), buf, (int32_t)n, &e);
     if (U_FAILURE(e)) buf[0] = 0;
     return buf;
 }
@@ -596,7 +606,7 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     if (L->invariant) if (const char16_t *v = invariant_value(t)) return v;
     /* a transient locale of a language ICU does not know ("xx-XX") formats dates and times like the invariant one (Win11 26100) */
     if (L->transient && (t == 0x1f || t == 0x20 || t == 0x1003 || t == 0x79 || t == 0x1006) && !known_language(L)) return invariant_value(t);
-    const char *icu = L->icu, *full = L->full;
+    const char *icu = L->icu;
     char lang[16], region[16];
     switch (t) {
     case 0x01: return hex4(L->lcid & 0xFFFF);                                    /* ILANGUAGE */
@@ -604,7 +614,7 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     case 0x73: return icu_str(uloc_getDisplayName, icu, icu);                    /* SNATIVEDISPLAYNAME */
     case 0x03: {                                                                 /* SABBREVLANGNAME */
         char n[90]; WCHAR sn[86];
-        tt_utf16_to_utf8(L->neutral && windows_name(L->full, sn, 86) ? sn : L->name, -1, n, sizeof n);
+        tt_utf16_to_utf8(L->neutral && windows_name(L->full(), sn, 86) ? sn : L->name, -1, n, sizeof n);
         for (const auto &a : abbrevs) if (!strcasecmp(a.name, n)) return widen(a.abbr);
         ustr r = upper_ascii(lang_of(L, lang, sizeof lang)).substr(0, 2);
         r += region_of(L, region, sizeof region)[0] ? (char16_t)region[0] : u'X';
@@ -612,15 +622,15 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     }
     case 0x04: return icu_str(uloc_getDisplayLanguage, icu, icu);                /* SNATIVELANGNAME */
     case 0x6f: case 0x1001: return icu_str(uloc_getDisplayLanguage, icu, "en");  /* SLOCALIZED/SENGLISH LANGUAGENAME */
-    case 0x06: case 0x1002: return icu_str(uloc_getDisplayCountry, full, "en");  /* SLOCALIZED/SENGLISH COUNTRYNAME */
-    case 0x08: return icu_str(uloc_getDisplayCountry, full, icu);                /* SNATIVECTRYNAME */
+    case 0x06: case 0x1002: return icu_str(uloc_getDisplayCountry, L->full(), "en");  /* SLOCALIZED/SENGLISH COUNTRYNAME */
+    case 0x08: return icu_str(uloc_getDisplayCountry, L->full(), icu);                /* SNATIVECTRYNAME */
     case 0x05: case 0x0A: case 0x5B: {                                           /* ICOUNTRY / IDEFAULTCOUNTRY / IGEOID */
         int dial = 1;
         LONG geo = tt_geo_of_region(region_of(L, region, sizeof region), &dial);
         if (t == 0x5B) return num(geo ? geo : 39070);
         return num(!strcmp(region, "CA") ? 2 : geo ? dial : 1);   /* Windows' ICOUNTRY for Canada is 2, not its dialing code */
     }
-    case 0x07: return upper_ascii(uloc_getISO3Country(full));                    /* SABBREVCTRYNAME */
+    case 0x07: return upper_ascii(uloc_getISO3Country(L->full()));                    /* SABBREVCTRYNAME */
     case 0x09: return hex4(L->lcid & 0x3FF ? L->lcid & 0xFFFF : 0x409);          /* IDEFAULTLANGUAGE */
     case 0x0B: case 0x1004: case 0x1011: case 0x1012: {                          /* IDEFAULT(ANSI/MAC/EBCDIC)CODEPAGE */
         /* Windows' pairs (codepage.cpp); a Unicode-only locale says CP_ACP / CP_OEMCP / CP_MACCP */
@@ -646,12 +656,12 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
         return num(r);
     }
     case 0x0C: return cached(L, 0x0E) == u"," ? u";" : u",";                     /* SLIST */
-    case 0x0D: { UErrorCode e = U_ZERO_ERROR; return ulocdata_getMeasurementSystem(full, &e) == UMS_US ? u"1" : u"0"; }
-    case 0x100A: { UErrorCode e = U_ZERO_ERROR; int32_t h = 0, w = 0; ulocdata_getPaperSize(full, &h, &w, &e); return h == 279 ? u"1" : u"9"; }
+    case 0x0D: { UErrorCode e = U_ZERO_ERROR; return ulocdata_getMeasurementSystem(L->full(), &e) == UMS_US ? u"1" : u"0"; }
+    case 0x100A: { UErrorCode e = U_ZERO_ERROR; int32_t h = 0, w = 0; ulocdata_getPaperSize(L->full(), &h, &w, &e); return h == 279 ? u"1" : u"9"; }
     case 0x0E: case 0x0F:                                                        /* SDECIMAL / STHOUSAND */
         /* ICU's signs belong to the native digits (U+066B, U+066C), Windows' to ASCII ones; recorded for these two (Win11 26100) */
-        if (!strcmp(full, "ar_Arab_EG")) return t == 0x0E ? u"." : u",";
-        if (!strcmp(full, "fa_Arab_IR")) return t == 0x0E ? u"/" : u",";
+        if (!strcmp(L->full(), "ar_Arab_EG")) return t == 0x0E ? u"." : u",";
+        if (!strcmp(L->full(), "fa_Arab_IR")) return t == 0x0E ? u"/" : u",";
         return num_symbol(icu, UNUM_DECIMAL, t == 0x0E ? UNUM_DECIMAL_SEPARATOR_SYMBOL : UNUM_GROUPING_SEPARATOR_SYMBOL);
     case 0x10: return grouping(icu, UNUM_DECIMAL);
     case 0x11: return u"2";                                                      /* IDIGITS */
@@ -664,12 +674,12 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
         return r;
     }
     case 0x1014: return u"1";                                                    /* IDIGITSUBSTITUTION: none */
-    case 0x14: return num_symbol(full, UNUM_CURRENCY, UNUM_CURRENCY_SYMBOL);
-    case 0x15: return num_symbol(full, UNUM_CURRENCY, UNUM_INTL_CURRENCY_SYMBOL);
-    case 0x16: return num_symbol(full, UNUM_CURRENCY, UNUM_MONETARY_SEPARATOR_SYMBOL);
-    case 0x17: return num_symbol(full, UNUM_CURRENCY, UNUM_MONETARY_GROUPING_SEPARATOR_SYMBOL);
-    case 0x18: return grouping(full, UNUM_CURRENCY);
-    case 0x19: case 0x1A: return num(num_attr(full, UNUM_CURRENCY, UNUM_MAX_FRACTION_DIGITS));
+    case 0x14: return num_symbol(L->full(), UNUM_CURRENCY, UNUM_CURRENCY_SYMBOL);
+    case 0x15: return num_symbol(L->full(), UNUM_CURRENCY, UNUM_INTL_CURRENCY_SYMBOL);
+    case 0x16: return num_symbol(L->full(), UNUM_CURRENCY, UNUM_MONETARY_SEPARATOR_SYMBOL);
+    case 0x17: return num_symbol(L->full(), UNUM_CURRENCY, UNUM_MONETARY_GROUPING_SEPARATOR_SYMBOL);
+    case 0x18: return grouping(L->full(), UNUM_CURRENCY);
+    case 0x19: case 0x1A: return num(num_attr(L->full(), UNUM_CURRENCY, UNUM_MAX_FRACTION_DIGITS));
     case 0x1B: return num(curr_order(L, false));
     case 0x1C: return num(curr_order(L, true));
     case 0x1007: case 0x1008: {                                                  /* SENGCURRNAME / SNATIVECURRNAME */
@@ -741,13 +751,13 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     case 0x7f: return date_symbol(icu, UDAT_AM_PMS, 1).substr(0, 1);
     case 0x1009: return u"1";                                                        /* ICALENDARTYPE: Gregorian */
     case 0x100B: return u"0";
-    case 0x100C: return num((cal_attr(full, UCAL_FIRST_DAY_OF_WEEK) + 5) % 7);      /* 0 = Monday */
-    case 0x100D: { int m = cal_attr(full, UCAL_MINIMAL_DAYS_IN_FIRST_WEEK); return m >= 7 ? u"1" : m >= 4 ? u"2" : u"0"; }
+    case 0x100C: return num((cal_attr(L->full(), UCAL_FIRST_DAY_OF_WEEK) + 5) % 7);      /* 0 = Monday */
+    case 0x100D: { int m = cal_attr(L->full(), UCAL_MINIMAL_DAYS_IN_FIRST_WEEK); return m >= 7 ? u"1" : m >= 4 ? u"2" : u"0"; }
     case 0x100E: case 0x100F: return u"";                                            /* the 13th month */
     case 0x59: return widen(lang_of(L, lang, sizeof lang));
     case 0x67: return widen(uloc_getISO3Language(icu));
     case 0x5a: return widen(region_of(L, region, sizeof region));
-    case 0x68: { ustr r = widen(uloc_getISO3Country(full)); return r; }
+    case 0x68: { ustr r = widen(uloc_getISO3Country(L->full())); return r; }
     case 0x5c: case 0x6e: case 0x7b: return (const char16_t *)L->name;              /* SNAME / SCONSOLEFALLBACKNAME / SSORTLOCALE */
     case 0x6d: {                                                                     /* SPARENT */
         if (L->neutral) return u"";
@@ -755,7 +765,7 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
         size_t d = n.rfind(u'-');
         return d == ustr::npos ? ustr() : n.substr(0, d);
     }
-    case 0x6c: { char s[16]; UErrorCode e = U_ZERO_ERROR; uloc_getScript(full, s, sizeof s, &e); return widen(s) + u";"; }
+    case 0x6c: { char s[16]; UErrorCode e = U_ZERO_ERROR; uloc_getScript(L->full(), s, sizeof s, &e); return widen(s) + u";"; }
     case 0x70: return uloc_isRightToLeft(icu) ? u"1" : u"0";                         /* IREADINGLAYOUT */
     case 0x71: return L->neutral ? u"1" : u"0";                                      /* INEUTRAL */
     case 0x7a: return u"";                                                           /* SOPENTYPELANGUAGETAG */
@@ -896,7 +906,7 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
     if (strchr(ls, '-') || (strlen(ls) == 2)) {
         WCHAR w[100]; widen(ls, w, 100);
         if ((loc = tt_nls_from_name(w)) && !loc->invariant) {
-            if (loc->neutral) { char full[100]; WCHAR n2[86]; if (windows_name(loc->full, n2, 86)) { const tt_nls_locale *s2 = tt_nls_from_name(n2); if (s2) loc = s2; } (void)full; }
+            if (loc->neutral) { char full[100]; WCHAR n2[86]; if (windows_name(loc->full(), n2, 86)) { const tt_nls_locale *s2 = tt_nls_from_name(n2); if (s2) loc = s2; } (void)full; }
             return loc;
         }
     }
@@ -2010,7 +2020,7 @@ static const tt_nls_locale *specific(const tt_nls_locale *l)
         if (ieq(l->name, (const WCHAR *)d.neutral))
             if (const tt_nls_locale *s = tt_nls_from_name((const WCHAR *)d.specific)) return s;
     WCHAR n[86];
-    if (!windows_name(l->full, n, 86)) return l;
+    if (!windows_name(l->full(), n, 86)) return l;
     const tt_nls_locale *s = tt_nls_from_name(n);
     return s ? s : l;
 }
