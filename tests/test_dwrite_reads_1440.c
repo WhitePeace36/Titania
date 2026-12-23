@@ -9,7 +9,9 @@
  *
  * Recorded on Windows 11 10.0.26100 (sweep179): what the AddRef or Release of a drawing effect may do with the layout
  * (q1440.effect.*, "rows", "addref", "gone") and how long names may be (q1440.names.*, "locale"). An object that leaves a
- * call for good leaves a layout that works (inferred: the old runtime crashed or hung).
+ * call for good leaves a layout that works (inferred: the old runtime crashed or hung). What an inline object, a trimming sign
+ * or a font collection that calls the layout back gets, and what the calls then answer (q1440.callback.inline.*, sweep204
+ * q1440.sign.*, q1440.find.*, "asks", "find"); locale names (sweep204, sweep205 q1440.locale.*, "names").
  *
  * No argument: every case but "length" (a run of its own: MALLOC_PERTURB_ would fill its 4 GB). "NAME": one of them. */
 #define COBJMACROS
@@ -248,21 +250,37 @@ static void overhang(int how)
     g_last = 0;
 }
 static void case_overhang(void) { overhang(1); overhang(2); }
+/* A hit test does not ask the sign (q1440.sign.sign.HitTestTextPosition and HitTestPoint: 2 calls, those of the analysis, as for
+ * GetMetrics), the analysis does. What the sign changes in there: the box counts at once (SetMaxWidth_60: "from after"), the
+ * text does not, and not in the next call either (SetFontSize_40: "from before", asked again too), but with the next change */
 static void case_sign(void)
 {
     DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
     const WCHAR *text = L"Wrapping is off in this long line";
     for (int k = 0; k < 2; k++) for (int how = 1; how <= 3; how++) {   /* a hidden character; a point on the sign */
         FLOAT x = 0, y = 0, x2 = 0, y2 = 0; BOOL t = 0, in = 0, t2 = 0, in2 = 0; DWRITE_HIT_TEST_METRICS want, got, next, changed;
-        g_lay = layout(text, 100);
-        CHECK(!IDWriteTextLayout_SetWordWrapping(g_lay, DWRITE_WORD_WRAPPING_NO_WRAP) && !IDWriteTextLayout_SetTrimming(g_lay, &tr, &g_io), "trimming");
+#define NEW(w) CHECK((g_lay = layout(text, w)) && !IDWriteTextLayout_SetWordWrapping(g_lay, DWRITE_WORD_WRAPPING_NO_WRAP) && !IDWriteTextLayout_SetTrimming(g_lay, &tr, &g_io), "trimming")
 #define HIT(x, y, t, in, m) (k ? IDWriteTextLayout_HitTestPoint(g_lay, 95, 5, t, in, m) : IDWriteTextLayout_HitTestTextPosition(g_lay, 30, FALSE, x, y, m))
+#define SAME(want) CHECK(!memcmp(&want, &got, sizeof got) && x == x2 && y == y2 && t == t2 && in == in2, "%d %d: at %u %g..%g, %g high, not %u %g..%g, %g high", k, how, \
+              got.textPosition, got.left, got.width, got.height, want.textPosition, want.left, want.width, want.height)
+        if (how == 1) {   /* what counts then: the text as it is, in the narrower box */
+            NEW(90);
+            CHECK(!HIT(&x, &y, &t, &in, &changed), "%d", k);
+            IDWriteTextLayout_Release(g_lay);
+        }
+        NEW(100);
         CHECK(!HIT(&x, &y, &t, &in, &want) && want.isTrimmed && want.width == 10, "%d: the sign: %d %g", k, want.isTrimmed, want.width);
         g_change = how; g_refs = 0;
-        CHECK(!HIT(&x2, &y2, &t2, &in2, &got) && !g_change && !g_refs, "%d %d: %ld", k, how, g_refs);
-        CHECK(!memcmp(&want, &got, sizeof got) && x == x2 && y == y2 && t == t2 && in == in2, "%d %d: at %u %g..%g, %g high, not %u %g..%g, %g high", k, how,
-              got.textPosition, got.left, got.width, got.height, want.textPosition, want.left, want.width, want.height);
-        if (how < 3) CHECK(!HIT(&x, &y, &t, &in, &next) && next.height > want.height, "%d %d: %g", k, how, next.height);
+        CHECK(!HIT(&x2, &y2, &t2, &in2, &got) && g_change == how && !g_refs, "%d %d: %ld", k, how, g_refs);
+        SAME(want);
+        for (int again = 0; again < (how == 2 ? 1 : 2); again++) {
+            if (!again) CHECK(!IDWriteTextLayout_SetMaxWidth(g_lay, 100), "%d %d", k, how);
+            if (how == 1) CHECK(!HIT(&x2, &y2, &t2, &in2, &got) && !g_change && !memcmp(&got, &changed, sizeof got), "%d: at %u %g, %g high, not %u %g, %g", k, got.textPosition, got.left, got.height, changed.textPosition, changed.left, changed.height);
+            else { CHECK(!HIT(&x2, &y2, &t2, &in2, &got) && !g_change && !g_refs, "%d %d: %ld", k, how, g_refs); SAME(want); }
+        }
+        if (how != 2) CHECK(!IDWriteTextLayout_SetMaxWidth(g_lay, how < 3 ? 90 : 100), "%d %d", k, how);
+        /* (a point on the sign: its own box, as high as ever, at the line's baseline: q1440.sign.sign.HitTestPoint.GetMetrics.SetMaxWidth_60) */
+        if (how < 3) CHECK(!HIT(&x, &y, &t, &in, &next) && (k ? next.height == 10 && next.top > want.top : next.height > want.height), "%d %d: %g, %g high", k, how, next.top, next.height);
         else CHECK(!IDWriteTextLayout_HitTestTextPosition(g_lay, 30, FALSE, &x, &y, &next) && next.left > 50, "%d: not vertical: at %g", k, next.left);
         CHECK(!IDWriteTextLayout_SetMaxWidth(g_lay, how < 3 ? 90 : 100), "%d %d", k, how);
         CHECK(!(how < 3 ? HIT(&x, &y, &t, &in, &changed) : IDWriteTextLayout_HitTestTextPosition(g_lay, 30, FALSE, &x, &y, &changed)) && !memcmp(&next, &changed, sizeof next), "%d %d", k, how);
@@ -290,7 +308,7 @@ static void case_release(void)
 
 /* ---- the AddRef or Release of a drawing effect changes or asks the layout that is at work on its ranges. The numbers are those
  * of Windows 11 (sweep179): q1440.effect.<outer call>.<AddRef or Release>.<what it does>, ten times each length */
-enum { A_NONE, A_SIZE, A_WIDTH, A_METRICS, A_NO_EFFECT, A_ELSEWHERE, A_HIT, A_FAMILY, ACTS };
+enum { A_NONE, A_SIZE, A_WIDTH, A_METRICS, A_NO_EFFECT, A_ELSEWHERE, A_HIT, A_FAMILY, ACTS, A_NO_OBJECT, A_RELEASE };
 static const struct { const char *outer; struct { short width, height, lines, size, effect /* 0 none, 1 given */; } want[ACTS]; } g_rows[] = {
     { "SetDrawingEffect.AddRef",              { { 1379, 184, 1, 160, 1 }, { 3446, 460, 1, 400, 1 }, { 543, 552, 3, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1540, 198, 1, 160, 1 } } },
     { "GetDrawingEffect.AddRef",              { { 1379, 184, 1, 160, 1 }, { 3446, 460, 1, 400, 1 }, { 543, 552, 3, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 0 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1540, 198, 1, 160, 1 } } },
@@ -315,9 +333,11 @@ static void act(void)
     case A_ELSEWHERE: g_nested = IDWriteTextLayout_SetDrawingEffect(g_lay, &g_other, two); break;
     case A_HIT: g_nested = IDWriteTextLayout_HitTestPoint(g_lay, 30, 5, &t, &in, &h); break;
     case A_FAMILY: g_nested = IDWriteTextLayout_SetFontFamilyName(g_lay, L"Courier New", half); break;
+    case A_NO_OBJECT: g_nested = IDWriteTextLayout_SetInlineObject(g_lay, NULL, g_all); break;
+    case A_RELEASE: g_nested = S_OK; IDWriteTextLayout_Release(g_lay); break;
     }
 }
-static int ten(FLOAT f) { return (int)(f * 10 + 0.5f); }
+static int ten(FLOAT f) { return (int)(f * 10 + (f < 0 ? -0.5f : 0.5f)); }
 static void case_rows(void)
 {
     IDWriteTextFormat *was = g_fmt;
@@ -341,6 +361,8 @@ static void case_rows(void)
                   g_rows[k].outer, a, ten(m.width), ten(m.height), m.lineCount);
             CHECK(ten(size) == g_rows[k].want[a].size && e == (g_rows[k].want[a].effect ? &g_fx : NULL), "%s.%d: size %g, effect %p", g_rows[k].outer, a, size, (void *)e);
         } else CHECK(m.width > 100 && m.lineCount == 1, "%s.%d: %g", g_rows[k].outer, a, m.width);
+        /* the box as it was when the analysis began ("max width=5000") */
+        CHECK(m.layoutWidth == (a != A_WIDTH || k >= 3 ? 500 : 60), "%s.%d: layout width %g", g_rows[k].outer, a, m.layoutWidth);
         if (e) IUnknown_Release(e);
         IDWriteTextLayout_Release(g_lay);
         CHECK(g_refs == 1, "%s.%d: %ld references left", g_rows[k].outer, a, g_refs - 1);
@@ -441,6 +463,103 @@ static void case_gone(void)
         CHECK(g_asked == 3 && !own[0].refs && !own[1].refs && !own[2].refs && !g_refs && !g_last, "%d: %ld Releases, %ld %ld %ld %ld", g_act, g_asked, own[0].refs, own[1].refs, own[2].refs, g_refs);
     }
 }
+/* ---- an inline object or a trimming sign (25 x 30, baseline 20, 3 of overhang on each side) that calls the layout from its first
+ * GetMetrics: the nested call succeeds. q1440.callback.inline.<call>.GetMetrics.<what it does> and q1440.sign.sign.*, all
+ * numbers ten times: what the call answers, and the same when it is asked again. A change of the box counts at once, any other
+ * one for neither of them */
+static LONG g_orefs;
+static int g_calls, g_when;   /* act() in the g_when-th GetMetrics or FindFamilyName; -1: in GetOverhangMetrics */
+static ULONG STDMETHODCALLTYPE ob_addref(IDWriteInlineObject *o) { (void)o; return ++g_orefs; }
+static ULONG STDMETHODCALLTYPE ob_release(IDWriteInlineObject *o) { (void)o; return --g_orefs; }
+static HRESULT STDMETHODCALLTYPE ob_metrics(IDWriteInlineObject *o, DWRITE_INLINE_OBJECT_METRICS *m)
+{
+    (void)o;
+    if (++g_calls == g_when) act();
+    m->width = 25; m->height = 30; m->baseline = 20; m->supportsSideways = FALSE;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ob_over(IDWriteInlineObject *o, DWRITE_OVERHANG_METRICS *m)
+{
+    (void)o;
+    if (g_when == -1) { g_when = 0; act(); }
+    m->left = m->top = m->right = m->bottom = 3;
+    return S_OK;
+}
+static IDWriteInlineObjectVtbl ob_vtbl = { (void *)any_qi, ob_addref, ob_release, io_draw, ob_metrics, ob_over, io_brk };
+static IDWriteInlineObject g_ob = { &ob_vtbl };
+enum { ASKS = 8 };
+static const struct { const char *call; struct { const char *same, *width; } want[2]; } g_asks[ASKS] = {
+    { "GetMetrics", { { "width 1540 height 300 lines 1", "width 517 height 852 lines 4" }, { "width 864 height 184 lines 1", "width 597 height 184 lines 1" } } },
+    { "GetOverhangMetrics", { { NULL } } },   /* see ink() */
+    { "HitTestPoint", { { "pos 5 left 391 top 0 width 250 height 300", "pos 4 left 347 top 0 width 44 height 184" }, { "pos 6 left 480 top 0 width 44 height 184", "pos 4 left 347 top -50 width 250 height 300" } } },
+    { "HitTestTextPosition", { { "x 775 y 50 left 775 top 50 width 89 height 184", "x 383 y 234 left 383 top 234 width 89 height 184" }, { "x 614 y 0 left 614 top 0 width 250 height 184", "x 347 y 0 left 347 top 0 width 250 height 184" } } },
+    { "HitTestTextRange", { { "n 3 left 0 width 391 height 300", "n 5 left 0 width 391 height 184" }, { NULL /* 3 ranges, of which only the first is recorded */ } } },
+    { "GetLineMetrics", { { "n 1 height 300 baseline 200", "n 4 height 184 baseline 150" }, { "n 1 height 184 baseline 150", "n 1 height 184 baseline 150" } } },
+    { "GetClusterMetrics", { { "n 19 sum 1539", "n 19 sum 1539" }, { "n 19 sum 1378", "n 19 sum 1378" } } },
+    { "DetermineMinWidth", { { "472", "472" }, { "400", "400" } } },
+};
+static HRESULT ask(int q, char *o)
+{
+    HRESULT hr = E_FAIL; DWRITE_TEXT_METRICS m = { 0 }; DWRITE_OVERHANG_METRICS v = { 0 }; DWRITE_HIT_TEST_METRICS h[8] = { { 0 } }; DWRITE_LINE_METRICS lm[20] = { { 0 } }; DWRITE_CLUSTER_METRICS c[30];
+    FLOAT x = 0, y = 0; BOOL t = 0, in = 0; UINT32 n = 0; int sum = 0;
+    memset(c, 0, sizeof c);
+    switch (q) {
+    case 0: hr = IDWriteTextLayout_GetMetrics(g_lay, &m); sprintf(o, "width %d height %d lines %u", ten(m.widthIncludingTrailingWhitespace), ten(m.height), m.lineCount); break;
+    case 1: hr = IDWriteTextLayout_GetOverhangMetrics(g_lay, &v); sprintf(o, "%d %d %d %d", ten(v.left), ten(v.top), ten(v.right), ten(v.bottom)); break;
+    case 2: hr = IDWriteTextLayout_HitTestPoint(g_lay, 50, 5, &t, &in, h); sprintf(o, "pos %u left %d top %d width %d height %d", h->textPosition, ten(h->left), ten(h->top), ten(h->width), ten(h->height)); break;
+    case 3: hr = IDWriteTextLayout_HitTestTextPosition(g_lay, 8, FALSE, &x, &y, h); sprintf(o, "x %d y %d left %d top %d width %d height %d", ten(x), ten(y), ten(h->left), ten(h->top), ten(h->width), ten(h->height)); break;
+    case 4: hr = IDWriteTextLayout_HitTestTextRange(g_lay, 0, 19, 0, 0, h, 8, &n); sprintf(o, "n %u left %d width %d height %d", n, ten(h->left), ten(h->width), ten(h->height)); break;
+    case 5: hr = IDWriteTextLayout_GetLineMetrics(g_lay, lm, 20, &n); sprintf(o, "n %u height %d baseline %d", n, ten(lm->height), ten(lm->baseline)); break;
+    case 6: hr = IDWriteTextLayout_GetClusterMetrics(g_lay, c, 30, &n); for (UINT32 i = 0; i < 30; i++) sum += ten(c[i].width); sprintf(o, "n %u sum %d", n, sum); break;
+    case 7: hr = IDWriteTextLayout_DetermineMinWidth(g_lay, &x); sprintf(o, "%d", ten(x)); break;
+    }
+    return hr;
+}
+/* the layout of the recordings, kind: 0 with the inline object, 1 with the trimming sign, 2 with the program's collection */
+static void with_object(int kind)
+{
+    static const DWRITE_TEXT_RANGE at = { 5, 1 }; static const DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+    g_when = g_calls = 0;
+    g_lay = layout(L"abcd efgh ijkl mnop", kind ? 90 : 500);
+    if (!kind) CHECK(!IDWriteTextLayout_SetInlineObject(g_lay, &g_ob, at), "inline");
+    if (kind == 1) CHECK(!IDWriteTextLayout_SetWordWrapping(g_lay, DWRITE_WORD_WRAPPING_NO_WRAP) && !IDWriteTextLayout_SetTrimming(g_lay, &tr, &g_ob), "sign");
+}
+static IDWriteTextFormat *format16(IDWriteFontCollection *c)
+{
+    IDWriteTextFormat *was = g_fmt;
+    CHECK(!IDWriteFactory_CreateTextFormat(g_f0, L"Arial", c, 400, 0, 5, 16, L"en-us", &g_fmt), "format");
+    return was;
+}
+/* ---- the inline object, the sign or an effect releases the last reference to the layout in the middle of each of these calls: it
+ * answers as ever, and the layout goes away after it */
+static void case_last(void)
+{
+    IDWriteTextFormat *was = format16(NULL); char want[200], got[200];
+    g_orefs = 1;
+    for (int kind = 0; kind < 2; kind++) for (int q = 0; q < ASKS; q++) for (int when = q == 1 ? -1 : 1; when <= (q == 1 ? 3 : 2); when++) {
+        if (!when) continue;
+        with_object(kind);
+        CHECK(!ask(q, want), "%s", g_asks[q].call);
+        IDWriteTextLayout_Release(g_lay);
+        with_object(kind);
+        g_act = A_RELEASE; g_nested = 0x7FFFFFFF; g_when = when;
+        HRESULT hr = ask(q, got);
+        CHECK(!hr && !g_nested && !strcmp(got, want) && g_orefs == 1, "%d.%s.%d: %#lx %s, not %s, %ld references", kind, g_asks[q].call, when, hr, got, want, g_orefs);
+    }
+    for (int q = 0; q < ASKS; q++) for (int k = 0; k < 2; k++) {
+        DWRITE_TEXT_RANGE r = { 2, 8 };
+        with_object(2);
+        CHECK(!ask(q, want), "%s", g_asks[q].call);
+        g_refs = 1;
+        CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, r), "effect");
+        g_act = A_RELEASE; g_nested = 0x7FFFFFFF;
+        *(k ? &g_last : &g_hook) = 9;
+        HRESULT hr = ask(q, got);
+        CHECK(!hr && !g_nested && !g_hook && !g_last && !strcmp(got, want) && g_refs == 1, "%s.%d: %#lx %s, not %s, %ld references", g_asks[q].call, k, hr, got, want, g_refs);
+        g_hook = g_last = 0;
+    }
+    IDWriteTextFormat_Release(g_fmt); g_fmt = was;
+}
 /* ---- the renderer releases the last reference to the layout that draws: the rest is drawn, the text included */
 static WCHAR g_drawn[64];
 static UINT32 g_ndrawn;
@@ -538,6 +657,7 @@ static UINT32 STDMETHODCALLTYPE co_count(IDWriteFontCollection *c) { (void)c; re
 static HRESULT STDMETHODCALLTYPE co_find(IDWriteFontCollection *c, const WCHAR *n, UINT32 *i, BOOL *ex)
 {
     (void)c;
+    if (++g_calls == g_when) act();
     if (g_change == 2) { g_change = 0; CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 40, g_all), "size"); }
     if (g_change) {
         IDWriteTextLayout2 *l2 = NULL;
@@ -572,6 +692,36 @@ static void case_fallback(void)
         IDWriteTextLayout_Release(g_lay);
     }
     IDWriteFontCollection_Release(g_sys); IDWriteFactory2_Release(f2);
+}
+
+/* ---- the same from FindFamilyName of the program's collection (q1440.find.<call>.FindFamilyName.<what it does>): the nested call
+ * succeeds; the box counts at once, the size for neither the call nor the next one */
+static void case_find(void)
+{
+    static const int acts[] = { A_SIZE, A_METRICS, A_NONE, A_WIDTH, A_HIT };   /* (after the third call only the first two are recorded) */
+    char before[200], after[200], got[200], again[200];
+    CHECK(!IDWriteFactory_GetSystemFontCollection(g_f0, &g_sys, FALSE), "collection");
+    IDWriteTextFormat *was = format16(&g_co);
+    for (int q = 0; q < ASKS; q++) for (int a = 0; a < (q < 3 ? 5 : 2); a++) {
+        g_act = acts[a];
+        with_object(2);
+        CHECK(!ask(q, before), "%s", g_asks[q].call);
+        IDWriteTextLayout_Release(g_lay);
+        with_object(2);
+        act();
+        CHECK(!ask(q, after), "%s", g_asks[q].call);
+        IDWriteTextLayout_Release(g_lay);
+        with_object(2);
+        g_nested = 0x7FFFFFFF; g_when = 1;
+        HRESULT hr = ask(q, got), hr2 = ask(q, again);
+        CHECK(!hr && !hr2 && !g_nested && !strcmp(got, again), "%s.%d: %#lx %#lx, nested %#lx, %s, again %s", g_asks[q].call, acts[a], hr, hr2, g_nested, got, again);
+        if (acts[a] == A_WIDTH && q == 1) CHECK(strcmp(got, before) && strcmp(got, after), "the lines of the new box, measured by the old one: %s", got);   /* "neither" */
+        else CHECK(!strcmp(got, acts[a] == A_WIDTH ? after : before), "%s.%d: %s, not %s", g_asks[q].call, acts[a], got, acts[a] == A_WIDTH ? after : before);
+        IDWriteTextLayout_Release(g_lay);
+    }
+    g_when = 0;
+    IDWriteTextFormat_Release(g_fmt); g_fmt = was;
+    IDWriteFontCollection_Release(g_sys);
 }
 
 /* ---- no text: the line's height is that of the size the analysis began with */
@@ -669,6 +819,7 @@ static void case_locale(void)
     }
     IDWriteTextLayout_Release(l);
 }
+
 
 /* ---- the cluster map: changed by the font face, and by another thread */
 static UINT16 g_map[4];
@@ -886,7 +1037,7 @@ static void case_key(void)
 }
 
 static const struct { const char *name; void (*run)(void); } g_cases[] = {
-    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "draw", case_draw }, { "empty", case_empty },
+    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "last", case_last }, { "find", case_find }, { "draw", case_draw }, { "empty", case_empty },
     { "fallback", case_fallback }, { "format", case_format }, { "length", case_length }, { "locale", case_locale }, { "justified", case_justified }, { "spacing", case_spacing },
     { "woff", case_woff }, { "indices", case_indices }, { "match", case_match }, { "builder", case_builder }, { "file", case_file }, { "path", case_path }, { "key", case_key },
     { "leave", case_leave },   /* the last: a call left half way leaves font faces behind, "file" wants none */

@@ -122,13 +122,24 @@ struct FormatData {
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+struct Laid;
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
  * objects, the trimming sign) and that may call the layout again */
 struct LayoutLock : tt::CallMutex {
-    /* the depth of the call that analyses (0: none): one that a program's object asks for from inside it is refused. If
-     * that object ends the thread or leaves by an exception or longjmp, drop clears it */
-    unsigned analyzing = 0;
+    /* the depth of the call that calls the program in the middle of its work on the analysis (0: none). One from in there that
+     * does the same finds it here, works in an analysis of its own, and puts the first one's back when it ends or is left */
+    unsigned busy = 0;
     bool aborted = false;             /* an analysis was left half way */
+    struct Outer { Outer *next; Laid *laid, **place; uint8_t *dirty; unsigned busy, depth; } *outer = nullptr;
+    Laid *kept = nullptr;             /* the last one's own analysis, until the first one ends */
+    bool pop()   /* the end of a busy call. false: it was the first one */
+    {
+        Outer *o = outer;
+        if (!o || o->depth != depth) { busy = 0; return false; }
+        if (*o->place != o->laid) *o->dirty = 1;
+        *o->place = o->laid; busy = o->busy; outer = o->next;
+        return true;
+    }
 };
 /* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
 struct LockGuard {
@@ -138,7 +149,7 @@ struct LockGuard {
     {
         LayoutLock *x = (LayoutLock *)p;
         if (!x) return;
-        if (x->analyzing == x->depth) { x->analyzing = 0; x->aborted = true; }
+        if (x->busy == x->depth && !x->pop()) x->aborted = true;   /* (what it had stays behind) */
         x->unlock();
     }
     __attribute__((always_inline)) explicit LockGuard(LayoutLock &x) : l(x), entry(drop) { entry.lock(&x, &x); }
@@ -150,7 +161,7 @@ struct LockGuard {
 /* the IDWriteTextFormat methods, for the format and the layout */
 template <class I> struct FormatImpl : I {
     FormatData fd;
-    bool dirty = true;      /* the layout's analysis is out of date */
+    uint8_t dirty = 1;      /* the layout's analysis is out of date; AT_WORK: being made */
     bool relayout = true;   /* its lines are */
     LayoutLock mu;          /* guards fd, the flags and a layout's state */
     HRESULT WINAPI TT_NOSP SetTextAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 3) return E_INVALIDARG; fd.align = a; relayout = true; return S_OK; }
@@ -596,6 +607,7 @@ struct LaidData {
     UINT32 max_level = 0;
     int reading = 0, flow = 0;         /* the format's, when the lines were made */
     AppPtr<IDWriteInlineObject> sign;
+    DWRITE_INLINE_OBJECT_METRICS_ sign_m = {};
     DWRITE_TEXT_METRICS_ tm = {};
     FLOAT height_ws = 0;               /* DWRITE_TEXT_METRICS1 */
 };
@@ -611,10 +623,12 @@ public:
     explicit LaidRef(Laid *p) : p_(p) {}
     LaidRef(const LaidRef &o) : p_(o.p_) { p_->refs.fetch_add(1, std::memory_order_relaxed); }
     LaidRef &operator=(const LaidRef &) = delete;
-    ~LaidRef() { if (p_->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p_; }
+    ~LaidRef() { drop(p_); }
+    static void drop(Laid *p) { if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p; }
     Laid *operator->() const { return p_; }
     Laid *get() const { return p_; }
-    void reset(Laid *p) { Laid *o = p_; p_ = p; if (o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; }
+    Laid **place() { return &p_; }
+    void reset(Laid *p) { Laid *o = p_; p_ = p; drop(o); }
     bool shared() const { return p_->refs.load(std::memory_order_acquire) > 1; }
 };
 
@@ -626,6 +640,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     int mode = 0; FLOAT ppd = 1; DWRITE_MATRIX_ xform = { 1, 0, 0, 1, 0, 0 }; bool has_xform = false;
     std::map<UINT32, Props> spans;
     LaidRef L;                         /* the analysis (under mu) */
+    bool lost = false;                 /* the program changed the text's formatting while it was made: seen with the next change */
 
     ~TextLayout()
     {
@@ -652,7 +667,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
-    __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = true; new (&L) LaidRef(); }
+    __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *piid = tt_refiid_ptr(iid);
@@ -668,6 +683,40 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         fd.auto_axes = axes;
         dirty = true;
         return S_OK;
+    }
+
+    /* A call that reads the analysis: LockGuard, and once it calls the program (enter) a reference to the layout, whose last one
+     * the program may release in there */
+    struct Reading {
+        struct Held { TextLayout *t = nullptr; ~Held() { if (__builtin_expect(t != nullptr, 0)) let_go(t); } } held;   /* released after the lock */
+        LockGuard g;
+        TextLayout &t;
+        __attribute__((always_inline)) explicit Reading(TextLayout &l) : g(l.mu), t(l) {}
+        __attribute__((always_inline)) ~Reading() { if (__builtin_expect(t.mu.busy == t.mu.depth, 0)) { t.leave(); held.t = &t; } }
+    };
+    static __attribute__((noinline, cold)) void WINAPI let_go(TextLayout *t) { t->Release(); }   /* (WINAPI: see analyze_changed) */
+    /* before the first call of the program in the middle of the work on L: from now on L stays as it is for this call, and nested
+     * ones that analyse do so in another one (LayoutLock::busy) */
+    void enter()
+    {
+        if (mu.busy == mu.depth) return;
+        AddRef();
+        if (mu.busy) {
+            L->refs.fetch_add(1, std::memory_order_relaxed);
+            mu.outer = new LayoutLock::Outer{ mu.outer, L.get(), L.place(), &dirty, mu.busy, mu.depth };
+        }
+        mu.busy = mu.depth;
+    }
+    /* its end. The last Release of an object that only a nested call's analysis holds waits for the end of the first call */
+    __attribute__((noinline, cold)) void WINAPI leave()
+    {
+        Laid *mine = L.get();
+        LayoutLock::Outer *o = mu.outer;
+        if (mu.pop()) {
+            delete o;
+            if (mine != L.get()) std::swap(mine, mu.kept);
+        } else mine = std::exchange(mu.kept, nullptr);
+        if (mine) LaidRef::drop(mine);
     }
 
     /* ---------------- ranges */
@@ -863,14 +912,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         r.ul_pos = -m.underlinePosition * s; r.ul_thick = m.underlineThickness * s;
         r.st_pos = -m.strikethroughPosition * s; r.st_thick = m.strikethroughThickness * s;
     }
+    /* what an analysis asks an inline object or the trimming sign: Windows does it twice (q1440.callback.inline.*, q1440.sign.*) */
+    static DWRITE_INLINE_OBJECT_METRICS_ object_metrics(IDWriteInlineObject *o)
+    {
+        DWRITE_INLINE_OBJECT_METRICS_ m = {};
+        HRESULT hr = S_OK;
+        for (int i = 0; i < 2; i++) { tt::CallOut app; hr = o->GetMetrics(&m); }
+        return FAILED(hr) ? DWRITE_INLINE_OBJECT_METRICS_{} : m;
+    }
     HRESULT shape_run(Run &r, IDWriteTextAnalyzer *an)
     {
         const Props &p = L->spans[r.props].p;
         if (p.inl) {
-            DWRITE_INLINE_OBJECT_METRICS_ m = {};
-            HRESULT ihr;
-            { tt::CallOut app; ihr = p.inl->GetMetrics(&m); }
-            if (FAILED(ihr)) m = {};
+            DWRITE_INLINE_OBJECT_METRICS_ m = object_metrics(p.inl.get());
             r.inline_obj = true; r.obj_width = m.width; r.obj_baseline = m.baseline;
             r.ascent = m.baseline; r.descent = m.height - m.baseline;
             return S_OK;
@@ -944,10 +998,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             L->runs.insert(L->runs.begin() + (long)ri + 1, std::move(tail));
         }
     }
-    void relayout_lines()
+    void relayout_lines(FLOAT w, FLOAT h)
     {
         if (L.shared()) L.reset(new Laid(static_cast<const LaidData &>(*L.get())));   /* being drawn: lay out a copy */
+        L->tm.layoutWidth = w; L->tm.layoutHeight = h;
         L->sign = fd.sign;
+        L->sign_m = L->sign && fd.trim.granularity ? object_metrics(L->sign.get()) : DWRITE_INLINE_OBJECT_METRICS_{};   /* it may change the box */
         L->lines.clear();
         for (Cluster &c : L->cl) c.width = c.natural;   /* tabs and justification change widths in place */
         break_lines();
@@ -955,13 +1011,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     /* text and formatting changes redo everything; the box, alignment, wrapping, trimming and line
      * spacing only the lines (runs and clusters are kept) */
-    /* under mu. A call from the program while the analysis runs (an inline object's or the trimming
-     * sign's GetMetrics asking the layout) fails rather than read a half-made analysis; changes made
-     * meanwhile mark it out of date again. The AddRef and Release for the ranges come before that: they may ask the layout
-     * (q1440.effect.GetMetrics.AddRef.GetMetrics). */
-    HRESULT analyze()
+    /* under mu. The program may call the layout from in here, and the nested call analyses by itself (enter). What it changes
+     * counts where the analysis has not come to it yet (the lines are broken after the program was asked), and else with the
+     * next change: the analysis is taken as up to date (q1440.callback.inline.*.SetFontSize_40, asked again: "from before") */
+    enum { AT_WORK = 2 };
+    __attribute__((always_inline)) HRESULT analyze()
     {
-        if (mu.analyzing) return E_NOT_VALID_STATE_;
         settle();
         if (conflict()) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
         return !dirty && !relayout ? S_OK : analyze_changed();
@@ -970,22 +1025,22 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
     __attribute__((noinline)) HRESULT WINAPI analyze_changed()
     {
-        const bool all = dirty;
+        enter();
+        const bool all = dirty || lost;
+        const FLOAT w = maxw, h = maxh;   /* the metrics give the box as it is now, whatever the lines are made for (q1440.effect.GetMetrics.AddRef.SetMaxWidth_60) */
         std::vector<Span> now;
-        if (all) {   /* the program may do anything in here, an analysis of its own too */
+        dirty = AT_WORK;
+        if (all) {
             if (!L.shared()) now.swap(L->spans);
             now.clear();
             copy_ranges(now);
-            settle();
-            if (conflict()) { dirty = true; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
+            if (conflict()) { dirty = 1; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
         }
-        dirty = relayout = false;
-        mu.analyzing = mu.depth;
         HRESULT hr = S_OK;
-        if (all) hr = analyze_all(now);
-        else relayout_lines();
-        mu.analyzing = 0;
-        if (hr) dirty = true;
+        if (all) hr = analyze_all(now, w, h);
+        else relayout_lines(w, h);
+        lost = dirty != AT_WORK;
+        dirty = hr != S_OK; relayout = false;
         return hr;
     }
     /* The ranges with references to their objects, one after the other, each with the values it has before its AddRef: a
@@ -1003,7 +1058,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (!next) break;
         }
     }
-    HRESULT analyze_all(std::vector<Span> &now)
+    HRESULT analyze_all(std::vector<Span> &now, FLOAT w, FLOAT h)
     {
         if (L.shared()) L.reset(new Laid());   /* being drawn: analyse into a new one */
         L->reading = fd.reading; L->flow = fd.flow;
@@ -1191,7 +1246,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
         }
         if (!L->cl.empty()) L->cl.back().can_wrap = true;
-        relayout_lines();
+        relayout_lines(w, h);
         return S_OK;
     }
 
@@ -1358,18 +1413,17 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void text_metrics()
     {
         auto &cl = L->cl;
-        FLOAT sw = 0; bool have_sw = false;   /* the sign's width, asked only when a line is trimmed (an app callback) */
         FLOAT left = 0, width = 0, width_ws = 0; bool first = true;
         for (const Line &l : L->lines) {
             FLOAT content = l.trimmed ? 0 : l.width, lx = l.x;
-            if (l.trimmed) { for (UINT32 k = l.c0; k < l.visible_end; k++) content += cl[k].width; if (l.sign) { if (!have_sw) sw = sign_width(), have_sw = true; content += sw; } }
+            if (l.trimmed) { for (UINT32 k = l.c0; k < l.visible_end; k++) content += cl[k].width; if (l.sign) content += L->sign_m.width; }
             if (rtl_para() && !l.trimmed) lx += l.width_ws - l.width;   /* trailing whitespace is on the left */
             if (first || lx < left) left = lx;
             first = false;
             width = std::max(width, content);
             width_ws = std::max(width_ws, l.trimmed ? content : l.width_ws);
         }
-        L->tm = { left, L->top, width, width_ws, L->height, maxw, maxh, L->max_level + 1, (UINT32)L->lines.size() };
+        L->tm = { left, L->top, width, width_ws, L->height, L->tm.layoutWidth, L->tm.layoutHeight, L->max_level + 1, (UINT32)L->lines.size() };
         L->height_ws = L->height;
         if (vert()) {   /* the lines' box on the page; trailing whitespace runs down the page, not across it */
             DWRITE_TEXT_METRICS_ &tm = L->tm;
@@ -1405,38 +1459,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         to_page(d, nullptr, m.left + m.width, m.top + m.height, &x1, &y1);
         m.left = std::min(x0, x1); m.top = std::min(y0, y1); m.width = fabsf(x1 - x0); m.height = fabsf(y1 - y0);
     }
-    /* While an inline object or the trimming sign is asked, it may change the layout and ask it again: outside an analysis
-     * that makes a new L. The caller still reads this one, so it comes back, and the next call sees to the change. */
-    struct KeepLaid {
-        TextLayout &t; Laid *p;
-        explicit KeepLaid(TextLayout &l) : t(l), p(l.L.get()) { p->refs.fetch_add(1, std::memory_order_relaxed); }
-        ~KeepLaid()
-        {
-            if (__builtin_expect(t.mu.aborted || t.L.get() != p, 0)) bring_back();
-            p->refs.fetch_sub(1, std::memory_order_relaxed);   /* never the last: the layout has one */
-        }
-        /* with this reference still on p: the last Release of an object that only the new L holds may change the layout and
-         * ask it once more, and that must not analyse in p */
-        __attribute__((noinline, cold)) void bring_back()
-        {
-            t.settle();
-            while (t.L.get() != p) { t.dirty = true; p->refs.fetch_add(1, std::memory_order_relaxed); t.L.reset(p); }
-        }
-        KeepLaid(const KeepLaid &) = delete;
-        KeepLaid &operator=(const KeepLaid &) = delete;
-    };
-    /* the trimming sign's width */
-    FLOAT sign_width()
-    {
-        if (!L->sign) return 0;
-        DWRITE_INLINE_OBJECT_METRICS_ m = {};
-        { KeepLaid keep(*this); tt::CallOut app; L->sign->GetMetrics(&m); }
-        return m.width;
-    }
     void trim_line(Line &l, bool more)
     {
         auto &cl = L->cl;
-        FLOAT avail = line_max() - sign_width();
+        FLOAT avail = line_max() - L->sign_m.width;
         UINT32 end = l.c1;
         /* drop trailing whitespace and newlines, then clusters until the rest fits */
         FLOAT w = 0;
@@ -1507,7 +1533,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 k = j;
             }
         /* alignment */
-        FLOAT sw = l.sign ? sign_width() : 0;
+        FLOAT sw = l.sign ? L->sign_m.width : 0;
         FLOAT total = 0;
         for (UINT32 k = l.c0; k < vend; k++) total += cl[k].width;
         FLOAT content = l.trimmed ? total + sw : l.width;
@@ -1571,7 +1597,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         HRESULT hr;
         Laid *held;
         {
-            LockGuard g(mu);
+            Reading g(*this);
             hr = analyze();
             if (hr) return hr;
             held = L.get();
@@ -1762,7 +1788,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
 
     /* ---------------- metrics */
     HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS_ *m, UINT32 max, UINT32 *count) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) { *count = 0; return hr; }   /* Win11 */
@@ -1776,7 +1802,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI GetMetrics(DWRITE_TEXT_METRICS_ *m) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!m) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
@@ -1801,7 +1827,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI GetMetrics(DWRITE_TEXT_METRICS1_ *m) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!m) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
@@ -1848,7 +1874,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS1_ *m, UINT32 max, UINT32 *count) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) { *count = 0; return hr; }   /* Win11 */
@@ -1862,7 +1888,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!m) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
@@ -1877,22 +1903,49 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (!have_ink) { ink_l = x0; ink_t = y0; ink_r = x1; ink_b = y1; have_ink = true; }
             else { ink_l = std::min(ink_l, x0); ink_t = std::min(ink_t, y0); ink_r = std::max(ink_r, x1); ink_b = std::max(ink_b, y1); }
         };
+        /* an object's box and what it says to stick out of that (Win11 26100 ignores its HRESULT: layout.c:1199) */
+        auto add_object = [&](IDWriteInlineObject *o, FLOAT x, FLOAT baseline) {
+            DWRITE_INLINE_OBJECT_METRICS_ om = {}; DWRITE_OVERHANG_METRICS_ oo = {};
+            enter();
+            HRESULT ohr;
+            { tt::CallOut app; ohr = o->GetMetrics(&om); }
+            if (FAILED(ohr)) om = {};
+            { tt::CallOut app; (void)o->GetOverhangMetrics(&oo); }
+            FLOAT y = baseline - om.baseline;
+            add_box(x - oo.left, y - oo.top, x + om.width + oo.right, y + om.height + oo.bottom);
+        };
+        std::vector<DWRITE_GLYPH_METRICS_> gm;
         for (const Line &l : lines) {
             if (l.hidden) continue;
-            FLOAT ly = top_off + l.top;
+            FLOAT base = top_off + l.top + l.baseline;
             for (const Seg &s : l.segs) {
                 const Run &run = runs[s.run];
-                if (run.inline_obj) {
-                    DWRITE_OVERHANG_METRICS_ iom = {};
-                    /* Win11 26100 ignores GetOverhangMetrics' HRESULT (layout.c:1199); iom stays zeroed if untouched */
-                    if (spans[run.props].p.inl) { KeepLaid keep(*this); tt::CallOut app; (void)spans[run.props].p.inl->GetOverhangMetrics(&iom); }
-                    FLOAT iy = ly + l.baseline - run.obj_baseline;
-                    FLOAT ih = run.ascent + run.descent;
-                    add_box(s.x - iom.left, iy - iom.top, s.x + run.obj_width + iom.right, iy + ih + iom.bottom);
-                } else {
-                    add_box(s.x, ly, s.x + s.width, ly + l.height);
+                if (run.inline_obj) { if (spans[run.props].p.inl) add_object(spans[run.props].p.inl.get(), s.x, base); continue; }
+                /* the ink of the text (q1440.callback.inline.GetOverhangMetrics) */
+                UINT32 g0 = L->cl[s.c0].g0, g1 = L->cl[s.c1 - 1].g1;
+                if (g1 <= g0) continue;
+                DWRITE_FONT_METRICS_ fm; HRESULT ghr;
+                gm.assign(g1 - g0, {});
+                enter();
+                { tt::CallOut app; run.face->GetMetrics(&fm); }
+                { tt::CallOut app; ghr = run.face->GetDesignGlyphMetrics(run.glyphs.data() + g0, g1 - g0, gm.data(), FALSE); }
+                if (ghr) continue;
+                FLOAT sc = run.em / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
+                for (UINT32 k = s.c0; k < s.c1; k++) {
+                    const Cluster &c = L->cl[k];
+                    FLOAT x = run.rtl ? c.x + c.width : c.x;
+                    for (UINT32 i = c.g0; i < c.g1; i++) {
+                        const DWRITE_GLYPH_METRICS_ &q = gm[i - g0];
+                        if (run.rtl) x -= run.adv[i];
+                        FLOAT w = ((INT32)q.advanceWidth - q.leftSideBearing - q.rightSideBearing) * sc, h = ((INT32)q.advanceHeight - q.topSideBearing - q.bottomSideBearing) * sc;
+                        FLOAT left = x + (run.rtl ? -run.off[i].advanceOffset : run.off[i].advanceOffset) + q.leftSideBearing * sc;
+                        FLOAT up = base - run.off[i].ascenderOffset - (q.verticalOriginY - q.topSideBearing) * sc;
+                        if (w > 0 && h > 0) add_box(left, up, left + w, up + h);
+                        if (!run.rtl) x += run.adv[i];
+                    }
                 }
             }
+            if (l.sign && L->sign) add_object(L->sign.get(), l.sign_x, base);
         }
         if (have_ink && L->reading < 2) {   /* the box and direction these lines were made for: the objects may have set others */
             *m = { -ink_l, -ink_t, ink_r - tm.layoutWidth, ink_b - tm.layoutHeight };
@@ -1902,7 +1955,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI GetClusterMetrics(DWRITE_CLUSTER_METRICS_ *m, UINT32 max, UINT32 *count) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!count) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) { *count = 0; return hr; }   /* Win11 */
@@ -1919,7 +1972,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI DetermineMinWidth(FLOAT *w) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!w) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
@@ -1956,7 +2009,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             UINT32 v0 = l.visible_end < l.c1 ? l.visible_end : k;
             UINT32 t0 = cl[v0].start;
             UINT32 t1 = cl[l.c1 - 1].start + cl[l.c1 - 1].len;
-            FLOAT sw = l.sign ? sign_width() : 0.0f;
+            FLOAT sw = l.sign ? L->sign_m.width : 0.0f;
             FLOAT sx = l.sign ? l.sign_x : c.x;
             *m = { t0, t1 - t0, sx, top + l.top, sw, l.height, c.level, TRUE, TRUE };
             return;
@@ -1975,7 +2028,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return lo;
     }
     HRESULT WINAPI HitTestTextPosition(UINT32 pos, BOOL trailing, FLOAT *x, FLOAT *y, DWRITE_HIT_TEST_METRICS_ *m) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!x || !y || !m) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
@@ -2014,7 +2067,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI HitTestPoint(FLOAT x, FLOAT y, BOOL *trailing, BOOL *inside, DWRITE_HIT_TEST_METRICS_ *m) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!trailing || !inside || !m) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) { *trailing = *inside = FALSE; *m = {}; return hr; }   /* Win11 */
@@ -2046,12 +2099,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
         }
         bool has_sign_box = l.trimmed && l.sign && l.visible_end < l.c1;
-        FLOAT sw = has_sign_box ? sign_width() : 0.0f;
+        const DWRITE_INLINE_OBJECT_METRICS_ &sm = L->sign_m;
+        FLOAT sw = has_sign_box ? sm.width : 0.0f;
         bool sign_left = has_sign_box && ((cl[l.visible_end].level & 1) != 0);
         auto hit_sign = [&](bool tr, bool ins) -> HRESULT {
             UINT32 t0 = cl[l.visible_end].start;
             UINT32 t1 = cl[l.c1 - 1].start + cl[l.c1 - 1].len;
-            *m = { t0, t1 - t0, l.sign_x, top + l.top, sw, l.height, cl[l.visible_end].level, FALSE, TRUE };
+            *m = { t0, t1 - t0, l.sign_x, top + l.top + l.baseline - sm.baseline, sw, sm.height, cl[l.visible_end].level, FALSE, TRUE };   /* its own box (q1440.sign.sign.HitTestPoint.GetMetrics.SetMaxWidth_60) */
             if (vert()) page_rect(*L.get(), *m);
             *trailing = tr; *inside = ins;
             return S_OK;
@@ -2080,7 +2134,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return S_OK;
     }
     HRESULT WINAPI HitTestTextRange(UINT32 pos, UINT32 n, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count) override
-    { LockGuard g(mu);
+    { Reading g(*this);
         if (!count) return E_INVALIDARG;
         *count = 0;
         HRESULT hr = analyze();
