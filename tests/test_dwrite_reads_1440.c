@@ -645,11 +645,34 @@ static DWRITE_OVERHANG_METRICS over(const WCHAR *text)
     IDWriteTextLayout_Release(l);
     return o;
 }
+/* the glyphs are asked for once for the same lines */
+static IDWriteFontFace *g_drawnface; static int g_glyphcalls;
+static HRESULT (STDMETHODCALLTYPE *g_ownmetrics)(IDWriteFontFace1 *, const UINT16 *, UINT32, DWRITE_GLYPH_METRICS *, BOOL);
+static HRESULT STDMETHODCALLTYPE count_metrics(IDWriteFontFace1 *f, const UINT16 *g, UINT32 n, DWRITE_GLYPH_METRICS *m, BOOL side) { g_glyphcalls++; return g_ownmetrics(f, g, n, m, side); }
+static HRESULT STDMETHODCALLTYPE rd_face(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE m, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e)
+{
+    (void)r; (void)c; (void)x; (void)y; (void)m; (void)d; (void)e;
+    if (!g_drawnface) IDWriteFontFace_AddRef(g_drawnface = run->fontFace);
+    return S_OK;
+}
 static void case_ink(void)
 {
     static const WCHAR *const text[] = { L"Hello\nHi", L"Hello\t", L"Hello\x200E" };
     DWRITE_OVERHANG_METRICS want = over(L"Hello"), got, again, fresh;
     for (int i = 0; i < 3; i++) { got = over(text[i]); CHECK(got.right == want.right && got.left == want.left, "%d: %g %g, not %g %g", i, got.left, got.right, want.left, want.right); }
+
+    IDWriteTextRendererVtbl vt = rd_vtbl; IDWriteTextRenderer rd = { &vt };
+    vt.DrawGlyphRun = rd_face;
+    IDWriteTextLayout *l = layout(L"Hello Hello", 500), *l2 = layout(L"Hello Hello", 40);
+    CHECK(!IDWriteTextLayout_GetOverhangMetrics(l2, &fresh) && !IDWriteTextLayout_Draw(l, NULL, &rd, 0, 0) && g_drawnface, "draw");
+    void *own = *(void **)g_drawnface; IDWriteFontFace1Vtbl *fv = own_vtable(g_drawnface);
+    g_ownmetrics = fv->GetDesignGlyphMetrics; fv->GetDesignGlyphMetrics = count_metrics;
+    CHECK(!IDWriteTextLayout_GetOverhangMetrics(l, &got) && g_glyphcalls, "not asked");
+    g_glyphcalls = 0;
+    CHECK(!IDWriteTextLayout_GetOverhangMetrics(l, &again) && !g_glyphcalls && !memcmp(&got, &again, sizeof got), "asked again: %d calls", g_glyphcalls);
+    CHECK(!IDWriteTextLayout_SetMaxWidth(l, 40) && !IDWriteTextLayout_GetOverhangMetrics(l, &again) && !memcmp(&fresh, &again, sizeof fresh) && again.bottom != got.bottom, "%g, not %g", again.bottom, fresh.bottom);
+    *(void **)g_drawnface = own; free(fv);
+    IDWriteFontFace_Release(g_drawnface); IDWriteTextLayout_Release(l); IDWriteTextLayout_Release(l2);
 }
 /* ---- and it leaves the call for good */
 static DWORD WINAPI leave_thread(void *arg)

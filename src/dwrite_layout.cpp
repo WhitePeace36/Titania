@@ -594,6 +594,14 @@ int combine(int after, int before)
     return DWRITE_BREAK_CAN;
 }
 
+struct Ink {
+    FLOAT l = 0, t = 0, r = 0, b = 0; bool any = false;
+    void add(FLOAT x0, FLOAT y0, FLOAT x1, FLOAT y1)
+    {
+        if (!any) { l = x0; t = y0; r = x1; b = y1; any = true; }
+        else { l = std::min(l, x0); t = std::min(t, y0); r = std::max(r, x1); b = std::max(b, y1); }
+    }
+};
 /* a layout's analysis: what Draw, the metrics and hit testing read. Draw holds a reference and runs
  * without the layout's lock, so the program's renderer (or another thread) may change and re-analyse
  * the layout meanwhile: the analysis is then redone in a new one (copy on write), never in the one
@@ -610,6 +618,7 @@ struct LaidData {
     DWRITE_INLINE_OBJECT_METRICS_ sign_m = {};
     DWRITE_TEXT_METRICS_ tm = {};
     FLOAT height_ws = 0;               /* DWRITE_TEXT_METRICS1 */
+    Ink ink; bool inked = false;       /* the text's, once GetOverhangMetrics has asked the fonts for it */
 };
 struct Laid : LaidData {
     std::atomic<int> refs{1};
@@ -1004,7 +1013,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         L->tm.layoutWidth = w; L->tm.layoutHeight = h;
         L->sign = fd.sign;
         L->sign_m = L->sign && fd.trim.granularity ? object_metrics(L->sign.get()) : DWRITE_INLINE_OBJECT_METRICS_{};   /* it may change the box */
-        L->lines.clear();
+        L->lines.clear(); L->inked = false;
         for (Cluster &c : L->cl) c.width = c.natural;   /* tabs and justification change widths in place */
         break_lines();
         place_lines();
@@ -1891,49 +1900,24 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override
-    { Reading g(*this);
-        if (!m) return E_INVALIDARG;
-        HRESULT hr = analyze();
-        if (hr) return hr;
-        const DWRITE_TEXT_METRICS_ &tm = L->tm;
-        auto &runs = L->runs;
-        auto &lines = L->lines;
-        auto &spans = L->spans;
-        FLOAT top_off = L->top;
-        bool have_ink = false;
-        FLOAT ink_l = 0, ink_t = 0, ink_r = 0, ink_b = 0;
-        auto add_box = [&](FLOAT x0, FLOAT y0, FLOAT x1, FLOAT y1) {
-            if (!have_ink) { ink_l = x0; ink_t = y0; ink_r = x1; ink_b = y1; have_ink = true; }
-            else { ink_l = std::min(ink_l, x0); ink_t = std::min(ink_t, y0); ink_r = std::max(ink_r, x1); ink_b = std::max(ink_b, y1); }
-        };
-        /* an object's box and what it says to stick out of that (Win11 26100 ignores its HRESULT: layout.c:1199) */
-        auto add_object = [&](IDWriteInlineObject *o, FLOAT x, FLOAT baseline) {
-            DWRITE_INLINE_OBJECT_METRICS_ om = {}; DWRITE_OVERHANG_METRICS_ oo = {};
-            enter();
-            HRESULT ohr;
-            { tt::CallOut app; ohr = o->GetMetrics(&om); }
-            if (FAILED(ohr)) om = {};
-            { tt::CallOut app; (void)o->GetOverhangMetrics(&oo); }
-            FLOAT y = baseline - om.baseline;
-            add_box(x - oo.left, y - oo.top, x + om.width + oo.right, y + om.height + oo.bottom);
-        };
+    /* the ink of the text (q1440.callback.inline.GetOverhangMetrics), asked for once for these lines */
+    void ink_text()
+    {
+        Ink ink; bool all = true;
         std::vector<DWRITE_GLYPH_METRICS_> gm;
-        for (const Line &l : lines) {
+        for (const Line &l : L->lines) {
             if (l.hidden) continue;
-            FLOAT base = top_off + l.top + l.baseline;
+            FLOAT base = L->top + l.top + l.baseline;
             for (const Seg &s : l.segs) {
-                const Run &run = runs[s.run];
-                if (run.inline_obj) { if (spans[run.props].p.inl) add_object(spans[run.props].p.inl.get(), s.x, base); continue; }
-                /* the ink of the text (q1440.callback.inline.GetOverhangMetrics) */
+                const Run &run = L->runs[s.run];
                 UINT32 g0 = L->cl[s.c0].g0, g1 = L->cl[s.c1 - 1].g1;
-                if (g1 <= g0 || (run.sa.shapes & 1)) continue;   /* no visual: Draw gives none either (inferred for Windows) */
+                if (run.inline_obj || g1 <= g0 || (run.sa.shapes & 1)) continue;   /* no visual: Draw gives none either (inferred for Windows) */
                 DWRITE_FONT_METRICS_ fm; HRESULT ghr;
                 gm.assign(g1 - g0, {});
                 enter();
                 { tt::CallOut app; run.face->GetMetrics(&fm); }
                 { tt::CallOut app; ghr = run.face->GetDesignGlyphMetrics(run.glyphs.data() + g0, g1 - g0, gm.data(), FALSE); }
-                if (ghr) continue;
+                if (ghr) { all = false; continue; }
                 FLOAT sc = run.em / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
                 for (UINT32 k = s.c0; k < s.c1; k++) {
                     const Cluster &c = L->cl[k];
@@ -1944,15 +1928,48 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         FLOAT w = ((INT32)q.advanceWidth - q.leftSideBearing - q.rightSideBearing) * sc, h = ((INT32)q.advanceHeight - q.topSideBearing - q.bottomSideBearing) * sc;
                         FLOAT left = x + (run.rtl ? -run.off[i].advanceOffset : run.off[i].advanceOffset) + q.leftSideBearing * sc;
                         FLOAT up = base - run.off[i].ascenderOffset - (q.verticalOriginY - q.topSideBearing) * sc;
-                        if (w > 0 && h > 0) add_box(left, up, left + w, up + h);
+                        if (w > 0 && h > 0) ink.add(left, up, left + w, up + h);
                         if (!run.rtl) x += run.adv[i];
                     }
                 }
             }
+        }
+        L->ink = ink; L->inked = all;
+    }
+    HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override
+    { Reading g(*this);
+        if (!m) return E_INVALIDARG;
+        HRESULT hr = analyze();
+        if (hr) return hr;
+        const DWRITE_TEXT_METRICS_ &tm = L->tm;
+        auto &runs = L->runs;
+        auto &lines = L->lines;
+        auto &spans = L->spans;
+        FLOAT top_off = L->top;
+        if (!L->inked && L->reading < 2) ink_text();
+        Ink ink = L->ink;
+        /* an object's box and what it says to stick out of that (Win11 26100 ignores its HRESULT: layout.c:1199) */
+        auto add_object = [&](IDWriteInlineObject *o, FLOAT x, FLOAT baseline) {
+            DWRITE_INLINE_OBJECT_METRICS_ om = {}; DWRITE_OVERHANG_METRICS_ oo = {};
+            enter();
+            HRESULT ohr;
+            { tt::CallOut app; ohr = o->GetMetrics(&om); }
+            if (FAILED(ohr)) om = {};
+            { tt::CallOut app; (void)o->GetOverhangMetrics(&oo); }
+            FLOAT y = baseline - om.baseline;
+            ink.add(x - oo.left, y - oo.top, x + om.width + oo.right, y + om.height + oo.bottom);
+        };
+        for (const Line &l : lines) {
+            if (l.hidden) continue;
+            FLOAT base = top_off + l.top + l.baseline;
+            for (const Seg &s : l.segs) {
+                const Run &run = runs[s.run];
+                if (run.inline_obj && spans[run.props].p.inl) add_object(spans[run.props].p.inl.get(), s.x, base);
+            }
             if (l.sign && L->sign) add_object(L->sign.get(), l.sign_x, base);
         }
-        if (have_ink && L->reading < 2) {   /* the box and direction these lines were made for: the objects may have set others */
-            *m = { -ink_l, -ink_t, ink_r - tm.layoutWidth, ink_b - tm.layoutHeight };
+        if (ink.any && L->reading < 2) {   /* the box and direction these lines were made for: the objects may have set others */
+            *m = { -ink.l, -ink.t, ink.r - tm.layoutWidth, ink.b - tm.layoutHeight };
             return S_OK;
         }
         *m = { -tm.left, -tm.top, tm.left + tm.width - tm.layoutWidth, tm.top + tm.height - tm.layoutHeight };
