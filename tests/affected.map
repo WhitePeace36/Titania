@@ -9152,3 +9152,4 @@ src/console_input.cpp          ^test_segment_registers_1440\b
 src/process_thread.cpp         ^test_segment_registers_1440\b
 src/process.cpp                ^test_segment_registers_1440\b
 tests/test_segment_registers_1440.c ^test_segment_registers_1440\b
+src/util/sig_entry.h           ^hostfault\b

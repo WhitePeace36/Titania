@@ -413,6 +413,7 @@ static int child(const char *mode)
      * lock of the runtime held, on the signal stack, at an address inside the runtime itself. TITANIA_TEST_HOOKS=1. */
     if (!strcmp(mode, "held")) { if (guard_test) guard_test(copy_bad, noaccess + 0x100, 0x7E570001); return 64; }
     if (!strcmp(mode, "core")) { if (guard_test) guard_test(NULL, noaccess + 0x100, 0x7E570003); return 66; }   /* stops before it dies */
+    if (!strcmp(mode, "lost")) { if (guard_test) guard_test(NULL, noaccess + 0x100, 0x7E570004); return 67; }   /* the fault handler faults in itself */
     if (!strcmp(mode, "sigstack")) { if (guard_test) guard_test(NULL, noaccess + 0x100, 0x7E570002); return 65; }
     if (!strcmp(mode, "hostmem")) {   /* the code of the host library a first, handled fault was in */
         AddVectoredExceptionHandler(1, veh);

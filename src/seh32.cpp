@@ -2260,6 +2260,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     bool lost = tt_sig_segments(ucv);
+    if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, (uintptr_t)g[REG_EIP], (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
     /* the host's own access through the GS that the program had changed: again (a fault for another reason comes back) */
     if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && in_host_code((uintptr_t)g[REG_EIP])) { host_segments(g); return; }
     fault_handler(sig, si, ucv);
@@ -2460,9 +2461,10 @@ static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return r
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held || only == 0x7E570002) {
+    if (t.held || only == 0x7E570002 || only == 0x7E570004) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        if (only == 0x7E570004) tt_test_lose_thread_data();
         if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
     }

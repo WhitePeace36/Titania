@@ -33,6 +33,7 @@ extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.
     return v;
 }
 #else
+#include <asm/ldt.h>
 extern "C" __attribute__((visibility("hidden"))) uint16_t tt_host_gs, tt_host_ds, tt_host_es;   /* seh32.cpp */
 extern "C" __attribute__((visibility("hidden"))) uint16_t tt_teb_fs;                            /* process.cpp: the TEB's selector */
 bool tt_thread_has_teb(void);
@@ -74,4 +75,49 @@ template <void (*Handler)(int, siginfo_t *, void *)>
     auto h = Handler;
     __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
     h(sig, si, ucv);
+}
+
+extern "C" char __ehdr_start[], etext[];
+/* A fault handler that faults in itself again and again: this near the end of its signal stack */
+[[gnu::always_inline]] static inline bool tt_sig_stack_low(const void *ucv)
+{
+    return (uintptr_t)__builtin_frame_address(0) - (uintptr_t)((const ucontext_t *)ucv)->uc_stack.ss_sp < 0x2000;
+}
+/* ... writes one line and leaves the signal at its default action, which the return meets. Nothing in it reads thread data. */
+[[gnu::no_stack_protector, gnu::noinline, gnu::cold]] static inline void tt_sig_last_words(int sig, uintptr_t pc, uintptr_t addr, int fd)
+{
+    static char msg[] = "titania: the fault handler faulted in itself: signal 00 at 0x0000000000000000 (titania+0x00000000), address 0x0000000000000000\n";
+    static const char digit[] = "0123456789abcdef";
+    static const uintptr_t dfl[8] = {};   /* the kernel's sigaction: SIG_DFL, no flags, no mask */
+    auto hex = [](char *end, uintptr_t v, int n) __attribute__((always_inline)) { for (; n--; v >>= 4) *--end = digit[v & 15]; };
+    auto sys = [](long nr, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) __attribute__((always_inline)) {
+#ifdef __x86_64__
+        syscall(nr, a, b, c, d);   /* (libc's: Syscall User Dispatch lets it through) */
+#else
+        long r;                    /* (libc's goes through %gs) */
+        __asm__ volatile("int $0x80" : "=a"(r) : "0"(nr), "b"(a), "c"(b), "d"(c), "S"(d) : "memory");
+#endif
+    };
+    sys(SYS_rt_sigaction, (uintptr_t)sig, (uintptr_t)dfl, 0, 8);
+    char *p = msg + sizeof "titania: the fault handler faulted in itself: signal " - 1;
+    p[0] = (char)('0' + sig / 10 % 10); p[1] = (char)('0' + sig % 10);
+    hex(p + sizeof "00 at 0x0000000000000000" - 1, pc, 16);
+    hex(p + sizeof "00 at 0x0000000000000000 (titania+0x00000000" - 1, pc >= (uintptr_t)__ehdr_start && pc < (uintptr_t)etext ? pc - (uintptr_t)__ehdr_start : 0, 8);
+    hex(msg + sizeof msg - 2, addr, 16);
+    sys(SYS_write, (uintptr_t)(fd >= 0 ? fd : 2), (uintptr_t)msg, sizeof msg - 1, 0);
+}
+/* TitaniaSehGuardTest 0x7E570004 (tests/hostfault.c): the thread data out of reach and nothing that finds them again, so that the fault
+ * handler faults in its own first access to them */
+static inline void tt_test_lose_thread_data(void)
+{
+#ifdef __x86_64__
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0 || ss.ss_size != TT_SIG_STACK_SIZE) return;
+    ((tt_sig_top *)(void *)((char *)ss.ss_sp + ss.ss_size))->mark = 0;
+    syscall(SYS_arch_prctl, ARCH_SET_FS, 0ul);
+#else
+    struct user_desc d = {};
+    d.entry_number = tt_host_gs >> 3; d.limit = 0xFFFFF; d.seg_32bit = 1; d.limit_in_pages = 1; d.useable = 1;
+    if (syscall(SYS_set_thread_area, &d) == 0) __asm__ volatile("movw %0, %%gs" : : "rm"(tt_host_gs) : "memory");
+#endif
 }
