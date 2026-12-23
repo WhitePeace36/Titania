@@ -132,6 +132,7 @@ struct store {
     pthread_mutex_t change_lock = PTHREAD_MUTEX_INITIALIZER;
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
+    DWORD load_err = 0;                    /* why something in it could not be read (store_load_error) */
     std::vector<prop> props;               /* CertSetStoreProperty */
     store()
     {
@@ -1004,6 +1005,9 @@ void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::s
 }
 void reg_load(store *s)
 {
+    /* only what is not there may count as missing: a distrust list that cannot be read is not an empty one */
+    DWORD bad = 0;
+    auto failed = [&](DWORD e) { if (e && e != ERROR_FILE_NOT_FOUND && e != 1018 /* ERROR_KEY_DELETED */ && !bad) bad = e; return e != 0; };
     std::vector<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
     if (!s->cert_dir.empty())
         if (DIR *dir = opendir(s->cert_dir.c_str())) {
@@ -1019,31 +1023,35 @@ void reg_load(store *s)
             closedir(dir);
         }
     for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) {
-        HANDLE sub = reg_child(s->hkey, reg_sub(t), false);
-        if (!sub) continue;
+        DWORD e;
+        HANDLE sub = reg_child(s->hkey, reg_sub(t), false, &e);
+        if (failed(e)) continue;
         for (DWORD i = 0;; i++) {
             WCHAR name[256]; DWORD nl = 256;
-            if (api<reg_enum_t>("advapi32", "RegEnumKeyExW")(sub, i, name, &nl, nullptr, nullptr, nullptr, nullptr)) break;
+            e = (DWORD)api<reg_enum_t>("advapi32", "RegEnumKeyExW")(sub, i, name, &nl, nullptr, nullptr, nullptr, nullptr);
+            if (e == 259 /* ERROR_NO_MORE_ITEMS */ || failed(e)) break;
             if (t == CT_CERT && !from_files.empty()) {
                 std::string u = w2u(name);
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
                 if (std::find(from_files.begin(), from_files.end(), u) != from_files.end()) continue;
             }
             HANDLE k = nullptr;
-            if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(sub, name, 0, 0x20019, &k)) continue;
+            if (failed((DWORD)api<reg_open_t>("advapi32", "RegOpenKeyExW")(sub, name, 0, 0x20019, &k))) continue;
             std::vector<WCHAR> vn = u2w("Blob");
             DWORD type = 0, size = 0;
-            if (!api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, nullptr, &size) && size) {
-                std::vector<BYTE> blob(size);
-                if (!api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.data(), &size))
-                    load_element(s, t, blob.data(), size, w2u(name));
-            }
+            std::vector<BYTE> blob;
+            do {   /* again when it grew meanwhile */
+                blob.resize(size);
+                e = (DWORD)api<reg_query_t>("advapi32", "RegQueryValueExW")(k, vn.data(), nullptr, &type, blob.empty() ? nullptr : blob.data(), &size);
+            } while (e == 234 /* ERROR_MORE_DATA */ || (!e && size > blob.size()));
+            if (!failed(e) && size) load_element(s, t, blob.data(), size, w2u(name));
             api<reg_close_t>("advapi32", "RegCloseKey")(k);
         }
         api<reg_close_t>("advapi32", "RegCloseKey")(sub);
     }
+    __atomic_store_n(&s->load_err, bad, __ATOMIC_RELEASE);
 }
-store *reg_store(HANDLE key, DWORD flags, const std::string &cert_dir = std::string())
+store *reg_store(HANDLE key, DWORD flags, DWORD *err, const std::string &cert_dir = std::string())
 {
     store *s = new store();
     s->kind = SK_REG; s->flags = flags; s->readonly = flags & OPEN_READONLY; s->cert_dir = cert_dir;
@@ -1053,7 +1061,7 @@ store *reg_store(HANDLE key, DWORD flags, const std::string &cert_dir = std::str
     LONG r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup);
     bool ro = s->readonly;
     if (r == 5 /* ERROR_ACCESS_DENIED: a store the caller may only read */ && !ro) { ro = true; r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, 0x20019, &dup); }
-    if (r) { store_release(s); return nullptr; }   /* (bug: delete left its address among the live stores) */
+    if (r) { store_release(s); *err = (DWORD)r; return nullptr; }   /* (bug: delete left its address among the live stores) */
     s->hkey = dup;
     s->access = ro ? 0 : 1;   /* CERT_ACCESS_STATE_WRITE_PERSIST_FLAG */
     reg_load(s);
@@ -1375,7 +1383,7 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     /* the machine's store, unelevated: opened for reading (Windows; adding to it then fails with ERROR_ACCESS_DENIED) */
     if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k);
     if (r) { *err = (DWORD)r; return nullptr; }
-    store *s = reg_store(k, flags, loc == LOC_CU && cn == "MY" ? my_cert_dir(!(flags & OPEN_READONLY)) : std::string());
+    store *s = reg_store(k, flags, err, loc == LOC_CU && cn == "MY" ? my_cert_dir(!(flags & OPEN_READONLY)) : std::string());
     api<reg_close_t>("advapi32", "RegCloseKey")(k);
     if (s) {
         s->access |= loc == LOC_LM ? 6 : 2;   /* CERT_ACCESS_STATE_SYSTEM_STORE_FLAG (+ LM_SYSTEM_STORE_FLAG) */
@@ -1402,6 +1410,7 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
     /* writable when the key can be opened so; created unless only existing ones are wanted (off-lock I/O) */
     store *s = physical_store(loc, name, flags & ~OPEN_READONLY, err);
     if (!s) return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
+    if (s->load_err) return s;   /* not shared either: the next open reads it again */
     store *winner = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
@@ -1462,6 +1471,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     auto add = [&](DWORD l, bool primary) {
         store *p = physical_shared(l, name, primary ? flags & ~OPEN_READONLY : (flags | OPEN_EXISTING), &e);
         if (p) { coll_add(coll, p, primary && !(flags & OPEN_READONLY) ? 1 : 0, 0); store_release(p); any = true; }
+        else if (e != ERROR_FILE_NOT_FOUND) coll->load_err = e;
         return p != nullptr;
     };
     bool primary_ok = add(loc, true);
@@ -1483,6 +1493,7 @@ store *system_store(DWORD loc, const std::string &name0, DWORD flags, DWORD *err
     if (name == "Root" && (loc == LOC_CU || loc == LOC_LM)) {
         DWORD e2; store *p = physical_shared(LOC_LM, "AuthRoot", 0, &e2);
         if (p) { coll_add(coll, p, 0, 0); store_release(p); }
+        else if (e2 != ERROR_FILE_NOT_FOUND) coll->load_err = e2;
     }
     (void)any;
     coll->access = (loc == LOC_LM ? 6 : 2) | (coll->sibs.size() && (coll->sibs[0].flags & 1) ? 1 : 0);
@@ -1518,7 +1529,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             tls_trust_changed();
             return nullptr;
         }
-        store *s = reg_store((HANDLE)para, flags);
+        store *s = reg_store((HANDLE)para, flags, err);
         if (!s) *err = ERROR_INVALID_HANDLE;
         return s;
     }
@@ -1699,15 +1710,37 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     if (ctrl < 1 || ctrl > 5) return fail(ERROR_CALL_NOT_IMPLEMENTED);
     store_ref s = as_store(h);
     if (!s) return fail(ERROR_INVALID_HANDLE);
+    if (s->kind == SK_COLLECTION && (ctrl == 1 || ctrl == 3)) {   /* every system store is one */
+        std::vector<store *> subs;
+        { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
+        BOOL ok = TRUE; DWORD err = 0;
+        for (store *sub : subs) {
+            if (!tt_CertControlStore(sub, flags, ctrl, para) && ok) { ok = FALSE; err = tt_get_last_error(); }   /* the others all the same */
+            store_release(sub);
+        }
+        if (!ok) return fail(err);
+        return TRUE;
+    }
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
         if (s->kind == SK_REG) {
             {
                 change_guard g(s.get());
+                size_t old;
+                { tt::ScopedLock l(s->lock); old = s->items.size(); }
+                reg_load(s.get());   /* before the old ones go: no moment in which nothing is distrusted */
                 std::vector<context *> to_free;
-                { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s.get(), to_free); }
+                {
+                    tt::ScopedLock l(s->lock);
+                    for (size_t i = 0; i < old; i++) {
+                        context *c = s->items[i];
+                        cert_idx_erase_locked(s.get(), c);
+                        c->in_store = false;
+                        if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
+                    }
+                    s->items.erase(s->items.begin(), s->items.begin() + (ptrdiff_t)old);
+                }
                 for (context *c : to_free) ctx_free(c);
-                reg_load(s.get());
             }
             trust_changed();
             if (s->tls_trust) tls_trust_changed();
@@ -1720,17 +1753,6 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
             DWORD err = file_save(s.get(), flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */);
             return !err || fail(err);
-        }
-        if (s->kind == SK_COLLECTION) {
-            std::vector<store *> subs;
-            { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
-            BOOL ok = TRUE; DWORD err = 0;
-            for (store *sub : subs) {
-                if (!tt_CertControlStore(sub, flags, ctrl, para) && ok) { ok = FALSE; err = tt_get_last_error(); }   /* the others are saved all the same */
-                store_release(sub);
-            }
-            if (!ok) return fail(err);
-            return TRUE;
         }
         return TRUE;
     default: return fail(ERROR_CALL_NOT_IMPLEMENTED);
@@ -2556,6 +2578,15 @@ void *store_new_memory() { return store_grant_handle(new store()); }
 bool store_add_der(void *s, const BYTE *der, size_t n) { return tt_CertAddEncodedCertificateToStore(s, 1, der, (DWORD)n, ADD_USE_EXISTING, nullptr); }
 void *system_store_open(const char *name) { DWORD e; return store_grant_handle(system_store(LOC_CU, name, OPEN_READONLY, &e)); }
 void *system_store_open_loc(const char *name, bool machine) { DWORD e; return store_grant_handle(system_store(machine ? LOC_LM : LOC_CU, name, OPEN_READONLY, &e)); }
+DWORD store_load_error(void *h)
+{
+    store_ref s = as_store(h);
+    if (!s) return 0;
+    if (s->load_err) return s->load_err;
+    tt::ScopedLock l(s->lock);
+    for (auto &x : s->sibs) if (DWORD e = __atomic_load_n(&x.s->load_err, __ATOMIC_ACQUIRE)) return e;
+    return 0;
+}
 std::vector<const CERT_CONTEXT *> store_certs(void *h)
 {
     std::vector<const CERT_CONTEXT *> v;
@@ -2660,6 +2691,9 @@ struct tls_trust_cache {
 };
 tls_trust_cache &tls_cache() { static tls_trust_cache *c = new tls_trust_cache(); return *c; }
 std::atomic<bool> tls_disallowed_nonempty{ false };
+/* among the disallowed certificates: a Disallowed store could not be read, so every certificate may be in it */
+const std::string TLS_DISTRUST_UNREADABLE;
+std::atomic<bool> tls_distrust_unreadable{ false };
 
 const std::vector<std::string> &ms_windows_root_ders()
 {
@@ -2702,7 +2736,7 @@ void tls_trust_ensure()
     unsigned cur = tls_raw_generation();
     {
         tt::ScopedLock l(tc.lock);
-        if (tc.scan_gen == cur) return;
+        if (tc.scan_gen == cur && !tls_distrust_unreadable.load(std::memory_order_acquire)) return;
     }
     unsigned target = tls_raw_generation();
     std::unordered_set<std::string> dis_set;
@@ -2710,6 +2744,8 @@ void tls_trust_ensure()
     for (DWORD loc : { LOC_CU, LOC_LM, LOC_CU_GP, LOC_LM_GP }) {
         DWORD e = 0;
         store *p = physical_shared(loc, "Disallowed", OPEN_EXISTING, &e);
+        if ((p ? p->load_err : e == ERROR_FILE_NOT_FOUND ? 0 : e) && dis_set.insert(TLS_DISTRUST_UNREADABLE).second)
+            dis_ders.push_back(TLS_DISTRUST_UNREADABLE);
         if (!p) continue;
         std::vector<std::string> tmp;
         collect_store_cert_ders(p, tmp);
@@ -2750,7 +2786,7 @@ void tls_trust_ensure()
     X509_STORE *old_st = nullptr;
     {
         tt::ScopedLock l(tc.lock);
-        if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0) {
+        if (!tc.scan_gen || (int32_t)(target - tc.scan_gen) > 0 || (target == tc.scan_gen && tls_distrust_unreadable.load(std::memory_order_relaxed))) {
             bool changed = !tc.effective_gen || roots != tc.extra_root_ders || dis_ders != tc.disallowed_ders;
             tc.scan_gen = target;
             if (changed) {
@@ -2762,6 +2798,7 @@ void tls_trust_ensure()
                 tc.ossl_store_gen = 0;
                 if (++tc.effective_gen == 0) tc.effective_gen = 1;
                 tls_disallowed_nonempty.store(!tc.disallowed_set.empty(), std::memory_order_release);
+                tls_distrust_unreadable.store(tc.disallowed_set.count(TLS_DISTRUST_UNREADABLE) != 0, std::memory_order_release);
             }
         }
     }
@@ -2769,7 +2806,11 @@ void tls_trust_ensure()
 }
 } // namespace
 
-unsigned tt_tls_trust_generation(void) { return tls_raw_generation(); }
+unsigned tt_tls_trust_generation(void)
+{
+    if (tls_distrust_unreadable.load(std::memory_order_acquire)) tls_trust_changed();   /* nothing is kept: the next use tries to read it again */
+    return tls_raw_generation();
+}
 
 bool tt_tls_has_disallowed(void) { return tls_disallowed_nonempty.load(std::memory_order_acquire); }
 
@@ -2778,7 +2819,7 @@ bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len)
     if (!der || !len || !tls_disallowed_nonempty.load(std::memory_order_acquire)) return false;
     tls_trust_cache &tc = tls_cache();
     tt::ScopedLock l(tc.lock);
-    return tc.disallowed_set.find(std::string((const char *)der, len)) != tc.disallowed_set.end();
+    return tc.disallowed_set.count(TLS_DISTRUST_UNREADABLE) || tc.disallowed_set.count(std::string((const char *)der, len));
 }
 
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed)

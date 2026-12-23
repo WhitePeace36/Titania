@@ -100,6 +100,12 @@ void engine_release(engine *e)
     tt::kill_magic(e->magic);
     delete e;
 }
+/* a root's restrictions and the distrusted certificates must be known, or nothing can be called trusted */
+DWORD engine_load_error(const engine *e)
+{
+    DWORD err = store_load_error(e->disallowed);
+    return err ? err : store_load_error(e->roots);
+}
 engine *default_engines[3];
 pthread_rwlock_t engine_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<void *> *live_engines;
@@ -126,6 +132,7 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
     engine *e = default_engines[id];
     if (!e) {
         e = make_engine(id != 0, nullptr);
+        if (engine_load_error(e)) return e;   /* the caller's alone: the next one reads the stores again */
         e->permanent = true;
         __atomic_store_n(&default_engines[id], e, __ATOMIC_RELEASE);
     }
@@ -1263,6 +1270,11 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     engine *e = get_engine(eng, flags & 8, &err);
     if (!e) {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: get_engine(%p) failed err=%#x\n", eng, (unsigned)err);
+        return fail(err);
+    }
+    if ((err = engine_load_error(e))) {
+        if (__builtin_expect(tt_debug, 0)) TT_TRACE("CertGetCertificateChain: the Root or Disallowed store cannot be read: %u\n", (unsigned)err);
+        engine_release(e);
         return fail(err);
     }
     uint64_t when = time ? ft64(*time) : now_ft();

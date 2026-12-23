@@ -201,7 +201,7 @@ bool ossl_cert_disallowed(void *store)
     unsigned char *p = (unsigned char *)der.data();
     if (ossl.i2d_x509(cert, &p) != n) return false;
     OsslTrust *t = ossl_trust_acquire();
-    bool bad = t && t->disallowed.find(der) != t->disallowed.end();
+    bool bad = t && (t->disallowed.count(der) || t->disallowed.count(std::string()));   /* "": the list could not be read (crypt32.cpp) */
     ossl_trust_release(t);
     return bad;
 }
