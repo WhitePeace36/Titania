@@ -5,6 +5,7 @@
 #include "mshtml_text.h"
 #include "ui.h"
 #include "util/ascii.h"
+#include "util/cjk_break.h"
 #include "util/charset.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -99,21 +100,10 @@ struct PageFonts {
     }
 };
 
-/* a line may end before or after these without a space */
-static bool ideograph(char16_t c)
-{
-    return (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xAC00 && c < 0xE000 /* Hangul, surrogate pairs */) || (c >= 0xF900 && c < 0xFB00) ||
-           (c >= 0xFE30 && c < 0xFE50) || (c >= 0xFF00 && c < 0xFFF0);
-}
 static bool may_break(const std::u16string &t, size_t i)   /* between t[i - 1] and t[i] */
 {
     char16_t a = t[i - 1], b = t[i];
-    if (a == u' ') return true;
-    if (!ideograph(a) && !ideograph(b)) return a == u'-';
-    static constexpr std::u16string_view kNotFirst = u"\u3001\u3002\uFF0C\uFF0E\uFF1A\uFF1B\uFF1F\uFF01\uFF09\u300B\u300D\u300F\u3011\u3015\u3009"
-                                                     u"\u201D\u2019\u2026\u2014\u30FC\u00B7\u00A0\uFF05%),.:;?!]}";
-    static constexpr std::u16string_view kNotLast = u"\uFF08\u300A\u300C\u300E\u3010\u3014\u3008\u201C\u2018\u00A0([{";
-    return !(b >= 0xDC00 && b < 0xE000) && kNotFirst.find(b) == std::u16string_view::npos && kNotLast.find(a) == std::u16string_view::npos;
+    return a == u' ' || tt_cjk_break(a, b) || (a == u'-' && !tt_cjk_char(b));
 }
 
 HtmlLayout tt_mshtml_layout_text(HDC dc, const HtmlText &t, int width)

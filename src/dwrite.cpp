@@ -22,6 +22,7 @@
  */
 #include "dwrite.h"
 #include "util/ascii.h"
+#include "util/east_asian_fonts.h"
 #include "util/filetime.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
@@ -278,6 +279,8 @@ struct CollectionData {
     int find_family(const ws &n) const
     {
         auto it = family_map.find(lower_ascii_ws(n));
+        if (it == family_map.end())   /* an East Asian font by the name in its own language */
+            if (const char *en = tt_ea_english(n)) it = family_map.find(lower_ascii_ws(W(en)));
         return it == family_map.end() ? -1 : it->second;
     }
 };
@@ -326,51 +329,35 @@ void build_system(void)
     FcObjectSetDestroy(os); FcPatternDestroy(pat);
     c->group();
     /* aliases: fontconfig's match for well-known Windows families that are not installed */
-    static const char *const windows_families[] = { "Segoe UI", "Arial", "Times New Roman", "Courier New", "Tahoma", "Verdana", "Calibri",
-        "Cambria", "Consolas", "Georgia", "Trebuchet MS", "Microsoft Sans Serif", "Segoe UI Emoji", "Segoe UI Symbol", "Lucida Console",
-        "Microsoft YaHei", "SimSun", "Malgun Gothic", "Gulim", "Meiryo", "MS Gothic", "MS PGothic", "MS Mincho", "Yu Gothic",
-        "Arabic Typesetting", "David",
-        "Arial Black", "Comic Sans MS", "Impact",
-        "Segoe UI Variable", "Segoe UI Semibold", "Segoe Print", "Palatino Linotype", "Book Antiqua", "Garamond" };
-    static const char *const dw_jp_sans[]  = { "noto sans cjk jp", "noto sans mono cjk jp", "ipaexgothic", "ipagothic", "vl gothic", "takaopgothic", nullptr };
-    static const char *const dw_jp_serif[] = { "noto serif cjk jp", "ipaexmincho", "ipamincho", "takaomincho", "noto sans cjk jp", nullptr };
-    static const char *const dw_sc_sans[]  = { "noto sans cjk sc", "wenquanyi micro hei", "wenquanyi zen hei", nullptr };
-    static const char *const dw_sc_serif[] = { "noto serif cjk sc", "ar pl uming cn", "noto sans cjk sc", nullptr };
-    static const char *const dw_kr_sans[]  = { "noto sans cjk kr", "nanumgothic", "undotum", "baekmuk gulim", nullptr };
-    static const char *const dw_ar[]       = { "noto naskh arabic", "noto sans arabic", "amiri", "dejavu sans", nullptr };
-    static const char *const dw_he[]       = { "noto sans hebrew", "noto serif hebrew", "noto rashi hebrew", "liberation sans", "dejavu sans", nullptr };
-    static const struct { const char *win; const char *lang; const char *const *prefs; } script_aliases[] = {
-        { "MS Gothic", "ja", dw_jp_sans }, { "MS PGothic", "ja", dw_jp_sans },
-        { "Meiryo", "ja", dw_jp_sans }, { "Yu Gothic", "ja", dw_jp_sans }, { "MS Mincho", "ja", dw_jp_serif },
-        { "Microsoft YaHei", "zh-cn", dw_sc_sans }, { "SimSun", "zh-cn", dw_sc_serif },
-        { "Malgun Gothic", "ko", dw_kr_sans }, { "Gulim", "ko", dw_kr_sans },
+    static const char *const dw_ar[] = { "noto naskh arabic", "noto sans arabic", "amiri", "dejavu sans", nullptr };
+    static const char *const dw_he[] = { "noto sans hebrew", "noto serif hebrew", "noto rashi hebrew", "liberation sans", "dejavu sans", nullptr };
+    struct wanted { const char *name, *lang = nullptr; const char *const *hosts = nullptr; };
+    std::vector<wanted> windows_families = { { "Segoe UI" }, { "Arial" }, { "Times New Roman" }, { "Courier New" }, { "Tahoma" }, { "Verdana" }, { "Calibri" },
+        { "Cambria" }, { "Consolas" }, { "Georgia" }, { "Trebuchet MS" }, { "Microsoft Sans Serif" }, { "Segoe UI Emoji" }, { "Segoe UI Symbol" }, { "Lucida Console" },
         { "Arabic Typesetting", "ar", dw_ar }, { "David", "he", dw_he },
-    };
+        { "Arial Black" }, { "Comic Sans MS" }, { "Impact" },
+        { "Segoe UI Variable" }, { "Segoe UI Semibold" }, { "Segoe Print" }, { "Palatino Linotype" }, { "Book Antiqua" }, { "Garamond" } };
+    for (const tt_ea_font &f : tt_ea_fonts) windows_families.push_back({ f.name, f.lang, f.hosts });
+    std::unordered_map<const char *const *, int> stand_ins;   /* hosts -> the family found for them */
     std::unordered_map<std::string, int> installed;   /* ASCII family names, lowercased -> index */
     for (size_t i = 0; i < c->families.size(); i++) {
         std::string n; bool ascii = true;
         for (char16_t ch : c->families[i].name) { if (ch >= 0x80) ascii = false; n += (char)tt_ascii_tolower((uint32_t)(ch & 0x7F)); }
         if (ascii) installed.emplace(n, (int)i);
     }
-    for (const char *wf : windows_families) {
+    for (const wanted &want : windows_families) {
+        const char *const wf = want.name;
         if (c->find_family(W(wf)) >= 0) continue;
         /* Prefer DejaVu Sans for Tahoma (hhea lineGap=0, USE_TYPO_METRICS=0, <=20 OT features) and Segoe UI Symbol (U+25A0..U+27BF coverage). */
         int target = -1;
-        const char *alias_lang = nullptr;
+        const char *const alias_lang = want.lang;
         if (!strcmp(wf, "Tahoma") || !strcmp(wf, "Segoe UI Symbol")) {
             auto it = installed.find("dejavu sans");
             if (it != installed.end()) target = it->second;
         }
-        if (target < 0) {
-            for (const auto &sa : script_aliases) {
-                if (strcmp(wf, sa.win) != 0) continue;
-                alias_lang = sa.lang;
-                for (const char *const *p = sa.prefs; *p; p++) {
-                    auto it = installed.find(*p);
-                    if (it != installed.end()) { target = it->second; break; }
-                }
-                break;
-            }
+        if (want.hosts) {
+            if (auto it = stand_ins.find(want.hosts); it != stand_ins.end()) target = it->second;
+            for (const char *const *p = want.hosts; target < 0 && *p; p++) target = c->find_family(W(*p));
         }
         /* the first installed family of fontconfig's substitution list: what FcFontMatch picks for
          * the family, without scoring every font (30 matches cost ~13 ms of every start) */
@@ -390,6 +377,7 @@ void build_system(void)
             FcPatternDestroy(q);
         }
         if (target < 0) continue;
+        if (want.hosts) stand_ins[want.hosts] = target;
         /* Only alias "Segoe UI Emoji" when the target font actually has an OpenType CPAL color table */
         if (!strcmp(wf, "Segoe UI Emoji")) {
             bool has_cpal = false;
@@ -555,11 +543,22 @@ struct MappedStream final : tt::Com<MappedStream, IDWriteFontFileStream> {
     HRESULT WINAPI GetFileSize(UINT64 *s) override { if (!s) return E_INVALIDARG; *s = size; return S_OK; }
     HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; *t = (UINT64)mtime; return S_OK; }
 };
+/* the host path of a local file by the Windows path in its key: converting that back can fail (a folder "R.E.M." loses its last
+ * dot, a ':' in a name is another path). Under local_stream_cache_lock */
+std::unordered_map<ws, std::string> &local_paths() { static std::unordered_map<ws, std::string> *m = new std::unordered_map<ws, std::string>(); return *m; }
 int64_t file_time(const struct stat &st) { return (int64_t)tt_unix_timespec_to_ft100(st.st_mtim); }
 std::string key_to_unix(const void *key, UINT32 size)
 {
     if (!key || size < 8 + 2) return std::string();
     const WCHAR *p = (const WCHAR *)((const uint8_t *)key + 8);
+    {
+        ws w((size - 8) / 2, 0);
+        memcpy(w.data(), p, w.size() * 2);
+        w.resize(tt_wcslen((const WCHAR *)w.c_str()));
+        tt::ScopedRdLock l(local_stream_cache_lock);
+        auto it = local_paths().find(w);
+        if (it != local_paths().end() && !access(it->second.c_str(), F_OK)) return it->second;
+    }
     char *u = tt_w2u(p, (int)((size - 8) / 2) - 1), *x = tt_win_to_unix(u); free(u);
     std::string r = x ? x : ""; free(x);
     return r;
@@ -868,6 +867,7 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     int64_t t = file_time(st);
     memcpy(f->key.data(), &t, 8);
     memcpy(f->key.data() + 8, wp.c_str(), (wp.size() + 1) * 2);
+    { tt::ScopedWrLock l(local_stream_cache_lock); local_paths()[wp] = unix_path; }
     f->publish();
     return f;
 }

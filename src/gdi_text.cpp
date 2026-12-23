@@ -16,6 +16,10 @@
 #include "util/guest_probe.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/cache_file.h"
+#include "util/cjk_break.h"
+#include "util/east_asian_fonts.h"
+#include "util/fnv1a.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -45,13 +49,11 @@ std::string tt_proton_fonts_dir(void);          /* proton.cpp */
 extern "C" int tt_gdi_lock_depth(void);
 
 namespace {
-FT_Library ft;
 pthread_once_t ft_once = PTHREAD_ONCE_INIT;
 /* Titania's own Liberation fonts (packaging/corelibs.sh: metric-compatible Arial, Times New Roman, Courier New) join
  * fontconfig's (GDI and DirectWrite ask it): the replacements exist without the host's ttf-liberation */
 void ft_init()
 {
-    FT_Init_FreeType(&ft);
     FcInit();
     std::string own = tt_bundled_path("fonts");
     if (own.empty()) return;
@@ -517,15 +519,6 @@ const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *cons
     *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", "Carlito", "Liberation Sans", "DejaVu Sans", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
     *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr },
     *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr },
-    *const cjk_jp_sans[] = { "Noto Sans CJK JP", "Noto Sans Mono CJK JP", "IPAexGothic", "IPAGothic", "VL Gothic", "TakaoPGothic", "Droid Sans Fallback", nullptr },
-    *const cjk_jp_mono[] = { "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "IPAGothic", "IPAexGothic", "VL Gothic", "TakaoGothic", "Droid Sans Fallback", nullptr },
-    *const cjk_jp_serif[] = { "Noto Serif CJK JP", "IPAexMincho", "IPAMincho", "TakaoMincho", "Noto Sans CJK JP", nullptr },
-    *const cjk_sc_sans[] = { "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", nullptr },
-    *const cjk_sc_serif[] = { "Noto Serif CJK SC", "AR PL UMing CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", nullptr },
-    *const cjk_tc_sans[] = { "Noto Sans CJK TC", "Noto Sans CJK HK", "WenQuanYi Micro Hei", "Droid Sans Fallback", nullptr },
-    *const cjk_tc_serif[] = { "Noto Serif CJK TC", "AR PL UMing TW", "Noto Sans CJK TC", "Noto Sans CJK HK", nullptr },
-    *const cjk_kr_sans[] = { "Noto Sans CJK KR", "NanumGothic", "UnDotum", "Baekmuk Gulim", "Droid Sans Fallback", nullptr },
-    *const cjk_kr_serif[] = { "Noto Serif CJK KR", "NanumMyeongjo", "UnBatang", "Baekmuk Batang", "Noto Sans CJK KR", nullptr },
     *const rtl_arabic[] = { "Noto Naskh Arabic", "Noto Sans Arabic", "Amiri", "DejaVu Sans", nullptr },
     *const rtl_hebrew[] = { "Noto Sans Hebrew", "Noto Serif Hebrew", "Noto Rashi Hebrew", "Liberation Sans", "DejaVu Sans", nullptr },
     *const emoji_fam[] = { "Noto Color Emoji", "Twemoji Mozilla", "EmojiOne Color", "Symbola", "DejaVu Sans", nullptr };
@@ -547,17 +540,6 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
 const char *const *script_fallback_family(const std::string &lface)
 {
     const struct { const char *win; const char *const *to; } map[] = {
-        { "ms gothic", cjk_jp_mono }, { "ms pgothic", cjk_jp_sans }, { "ms ui gothic", cjk_jp_sans },
-        { "meiryo", cjk_jp_sans }, { "meiryo ui", cjk_jp_sans },
-        { "yu gothic", cjk_jp_sans }, { "yu gothic ui", cjk_jp_sans }, { "yu gothic medium", cjk_jp_sans },
-        { "ms mincho", cjk_jp_serif }, { "ms pmincho", cjk_jp_serif }, { "yu mincho", cjk_jp_serif },
-        { "microsoft yahei", cjk_sc_sans }, { "microsoft yahei ui", cjk_sc_sans }, { "simhei", cjk_sc_sans }, { "dengxian", cjk_sc_sans },
-        { "simsun", cjk_sc_serif }, { "nsimsun", cjk_sc_serif }, { "fangsong", cjk_sc_serif }, { "kaiti", cjk_sc_serif },
-        { "microsoft jhenghei", cjk_tc_sans }, { "microsoft jhenghei ui", cjk_tc_sans },
-        { "pmingliu", cjk_tc_serif }, { "mingliu", cjk_tc_serif }, { "dfkai-sb", cjk_tc_serif },
-        { "malgun gothic", cjk_kr_sans }, { "gulim", cjk_kr_sans }, { "gulimche", cjk_kr_sans },
-        { "dotum", cjk_kr_sans }, { "dotumche", cjk_kr_sans },
-        { "batang", cjk_kr_serif }, { "batangche", cjk_kr_serif }, { "gungsuh", cjk_kr_serif }, { "gungsuhche", cjk_kr_serif },
         { "arabic typesetting", rtl_arabic }, { "traditional arabic", rtl_arabic }, { "simplified arabic", rtl_arabic },
         { "sakkal majalla", rtl_arabic }, { "andalus", rtl_arabic },
         { "david", rtl_hebrew }, { "miriam", rtl_hebrew }, { "miriam fixed", rtl_hebrew }, { "narkisim", rtl_hebrew },
@@ -565,6 +547,7 @@ const char *const *script_fallback_family(const std::string &lface)
         { "segoe ui emoji", emoji_fam },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
+    for (const tt_ea_font &f : tt_ea_fonts) if (tt_ascii_ieq(lface, f.name)) return f.hosts;
     return nullptr;
 }
 const char *canonical_core_family(const std::string &lface)
@@ -609,6 +592,17 @@ bool installed_family(const std::string &family, bool allow_unlock = false)
         installed_names[l] = found;
     }
     return found;
+}
+/* an East Asian font asked for by the name it has in its own language: the English one ('@' stays), which the lists here and the
+ * answers have; unless there is a font with that very name only. Other names as they are. May drop the GDI lock. */
+std::string english_name(const std::string &name)
+{
+    const size_t at = !name.empty() && name[0] == '@';
+    if (name.size() == at || !(name[at] & 0x80)) return name;
+    const std::string own = name.substr(at);
+    const char *en = tt_ea_english((const char16_t *)tt::U16(own.c_str()).c_str());
+    if (!en || (installed_family(own, true) && !installed_family(en, true))) return name;
+    return (at ? "@" : "") + std::string(en);
 }
 /* the fontconfig family for a (substituted) face name: itself when installed, else its first
  * installed metric-compatible family, else empty (fontconfig's alias rules and the generic family) */
@@ -750,7 +744,7 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
         if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
         if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index, allow_unlock)) return true;
     }
-    std::string req_family = family;
+    std::string req_family = family.substr(!family.empty() && family[0] == '@');   /* the vertical face is in the same file */
     if (!need_char && weight == 0 && !italic) {
         std::string l = lower(req_family);
         auto strip_suffix = [&](const char *suf, int w, bool it) -> bool {
@@ -1142,7 +1136,7 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     ft_file *file = nullptr;
     /* FontSubstitutes apply before matching (MS Shell Dlg -> Microsoft Sans Serif, Helvetica -> Arial) */
     std::string want = substitute(name.c_str(), lf.lfCharSet, nullptr);
-    if (want.empty()) want = name.c_str();
+    want = english_name(want.empty() ? name.c_str() : want);
     bool vertical = !want.empty() && want[0] == '@';
     std::string lwant = lower(want);
     std::string base_want = vertical ? want.substr(1) : want;
@@ -1813,9 +1807,11 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
     memcpy(req_face, font->lf.lfFaceName, sizeof req_face);
     req_face[31] = 0;
     BYTE req_cs = font->lf.lfCharSet;
+    std::string matched_fam = f->main.family;
     LONG req_weight = font->lf.lfWeight, req_height = font->lf.lfHeight;
     BYTE req_pitch = font->lf.lfPitchAndFamily;
-    std::string matched_fam = f->main.family;
+    const std::string asked = tt::U8(req_face).c_str(), english = english_name(asked);
+    if (english != asked) tt_utf8_to_utf16(english.c_str(), -1, req_face, 32);
     /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
      * "MS Shell Dlg", not its substitute), else the matched one (Win11 default fallback: Arial / MS Sans Serif) */
     std::u16string name;
@@ -3068,14 +3064,30 @@ static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const
     if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared)) return -1;
     return text_draw(dc, t.font, t.fc->face, x, y, opts, rc, s, n, 0, adv, pdy ? advy : nullptr, shared);
 }
-/* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*): an unreadable string is the program's
- * access violation, an unreadable rectangle or first spacing fails with last error 0, a spacing array that ends early
- * faults again. Before any buffer of ours, which an exception would leak. */
-static bool text_args(const RECT *&rc, UINT opts, const void *s, size_t bytes, const int *dx, size_t ndx)
+/* the pointers of a text call as Windows 11 takes them (sweep112, gdiptr.*TextOut*; the rectangle: sweep170, eto.*): an unreadable
+ * string is the program's access violation, an unreadable first spacing fails with last error 0, a spacing array that ends early
+ * faults again. A rectangle that is used and cannot be read fails on a DIB section and is an access violation on everything else.
+ * Before any buffer of ours, which an exception would leak. */
+static bool text_args(HDC h, const RECT *&rc, UINT opts, const void *s, size_t n, size_t bytes, const int *dx, size_t ndx)
 {
     if (!tt_mem_readable(s, bytes)) { tt_raise_av(false, s); return false; }
-    if (rc && !(opts & 6 /* ETO_OPAQUE | ETO_CLIPPED */) && !tt_mem_readable(rc, sizeof *rc)) rc = nullptr;   /* not used: Win11 does not mind (wave_1167 on Windows) */
-    if ((rc && !tt_mem_readable(rc, sizeof *rc)) || (dx && ndx && !tt_mem_readable(dx, sizeof *dx))) { tt_set_last_error(0); return false; }
+    if (rc && !tt_mem_readable(rc, sizeof *rc)) {
+        bool dib = false, mf = false, there;
+        {
+            gdi_guard g;
+            const gdi_dc *dc = gdi_get_dc(h);
+            there = dc != nullptr;
+            if (dc) { mf = dc->mf != nullptr; dib = dc->type == G_MEMDC && dc->surface && dc->surface->dib; }
+        }
+        const bool used = (opts & 2 /* ETO_OPAQUE */) || ((opts & 4 /* ETO_CLIPPED */) && (n || mf));
+        if (used && there) {
+            if (!dib || mf) tt_raise_av(false, rc);
+            else if (n) tt_set_last_error(0);
+            return false;
+        }
+        rc = nullptr;
+    }
+    if (dx && ndx && !tt_mem_readable(dx, sizeof *dx)) { tt_set_last_error(0); return false; }
     if (dx && ndx && !tt_mem_readable(dx, ndx * sizeof *dx)) { tt_raise_av(false, dx); return false; }
     return true;
 }
@@ -3084,7 +3096,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     if (pdy && !dx && n > 0) return FALSE;
-    if (!text_args(rc, opts, s, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
+    if (!text_args(h, rc, opts, s, (size_t)n, (size_t)n * sizeof *s, dx, (size_t)n * (pdy ? 2 : 1))) return FALSE;
     tt::guest_array<WCHAR> str((size_t)n); tt::guest_array<int, 2 * max_shared_text> ldx(dx ? (size_t)n * (pdy ? 2 : 1) : 0);
     if (!str.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     RECT lrc = {};
@@ -3337,7 +3349,7 @@ static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc
     if (n > 16u * 1024u * 1024u) return FALSE;
     if (!s && n) return FALSE;
     if (opts & 0x10 /* ETO_GLYPH_INDEX */) return text_done(text_out(h, x, y, opts, rc, (const WCHAR *)s, (int)n, dx), n);
-    if (!text_args(rc, opts, s, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
+    if (!text_args(h, rc, opts, s, n, n, dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u))) return FALSE;
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
@@ -3392,7 +3404,8 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
     SIZE sz; std::vector<int> part((size_t)n); int fit = n;
     if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.data(), &sz)) return 0;
     if (r) {
-        int cnt = r->nGlyphs ? (int)std::min<UINT>((UINT)n, r->nGlyphs) : n;
+        if (!r->nGlyphs) { r->nMaxFit = 0; tt_set_last_error(0); return 0; }   /* no places: nothing is written, whatever arrays there are (sweep144) */
+        int cnt = (int)std::min<UINT>((UINT)n, r->nGlyphs);
         if (maxext) cnt = std::min(cnt, fit);
         for (int i = 0; i < cnt; i++) {
             if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
@@ -3418,10 +3431,10 @@ static bool is_core_font(const std::string &lname)
         "segoe ui symbol", "microsoft sans serif", "ms sans serif", "ms serif", "ms shell dlg", "ms shell dlg 2", "calibri", "cambria",
         "consolas", "georgia", "trebuchet ms", "lucida console", "lucida sans unicode", "comic sans ms", "impact", "palatino linotype",
         "book antiqua", "century gothic", "franklin gothic medium", "garamond", "system", "fixedsys", "terminal", "small fonts",
-        "gulim", "gulimche", "dotum", "dotumche", "batang", "batangche", "gungsuh", "malgun gothic", "ms gothic", "ms pgothic",
-        "ms ui gothic", "ms mincho", "ms pmincho", "meiryo", "meiryo ui", "yu gothic", "simsun", "nsimsun", "simhei",
-        "microsoft yahei", "microsoft jhenghei", "pmingliu", "mingliu", "symbol", "wingdings", "webdings", "marlett" };
+        "symbol", "wingdings", "webdings", "marlett" };
     for (const char *c : core) if (lname == c) return true;
+    const std::string_view base = std::string_view(lname).substr(!lname.empty() && lname[0] == '@');   /* "@MS Gothic": its vertical face */
+    for (const tt_ea_font &f : tt_ea_fonts) if (tt_ascii_ieq(base, f.name)) return true;
     return false;
 }
 
@@ -3429,34 +3442,141 @@ static bool is_core_font(const std::string &lname)
  * fontconfig is listed once, not per call). A face's ENUMLOGFONTEX/NEWTEXTMETRICEX are computed the
  * first time it is enumerated, at the 32 ppem cell Windows reports for TrueType fonts. */
 namespace {
+/* What an enumeration tells of a font, in font units. The font is opened for it once: the next processes, of both architectures,
+ * take the record from the prefix's cache file as long as the font is the same file. */
+struct face_record {
+    uint64_t id; int64_t size, mtime, ctime; uint64_t inode; uint32_t index;   /* the file it was read from (id: path and index) */
+    int32_t upem, asc, desc, line /* hhea ascender to descender and gap */, avg, max_adv;
+    uint32_t usb[4], csb[2];
+    uint16_t selection /* OS/2 fsSelection */; uint8_t pitch, flags;
+    char16_t style[32];
+};
+static_assert(sizeof(face_record) == 160 && offsetof(face_record, upem) == 44, "read by both architectures");
+constexpr uint32_t face_record_version = 1;   /* another one for every change of what the records hold */
+enum { FACE_KNOWN = 1 /* the file was looked at in this process */, FACE_FONT = 2 /* and is a font */, FACE_OS2 = 4, FACE_PS = 8 };
+std::unordered_map<uint64_t, face_record> face_records;
+bool records_loaded, records_new;   /* records_new: the cache file lacks some */
+struct face_ref { std::string path; int index; };
+void (WINAPI *font_read_hook)(void);   /* tests: before a font file is opened */
+
 struct enum_face {
-    std::string style, full, lfull, lfull31, sec_family, lsec_family, path; int index = 0;
+    std::string style, full, lfull, lfull31, path; int index = 0;
+    std::vector<std::string> lother;   /* the family's other names */
+    uint64_t id = 0;   /* in face_records */
     int weight = 400; bool italic = false;
     bool symbol_only = false, is_private = false;
     bool done = false, ok = false;
     ENUMLOGFONTEXW_ elf; NEWTEXTMETRICEXW_ ntm;
+    /* it is found by this name (lower case) besides its family's */
+    bool called(const std::string &l) const { return lfull == l || lfull31 == l || std::find(lother.begin(), lother.end(), l) != lother.end(); }
 };
 struct enum_family { std::string name, lname; std::vector<enum_face> faces; };
-std::vector<enum_family> enum_families;
-std::unordered_map<std::string, std::pair<size_t, size_t>> by_full_any, by_full_nonfam;
-std::unordered_map<std::string, size_t> by_fam31;
+struct enum_list {
+    std::vector<enum_family> families;
+    std::unordered_map<std::string, std::pair<size_t, size_t>> by_full_any, by_full_nonfam;
+    std::unordered_map<std::string, size_t> by_fam31;
+    bool have_arial = false, have_tahoma = false;
+};
+enum_list enums;
 std::unordered_map<std::string, std::vector<enum_face>> core_faces;   /* core Windows names without such a family: the faces realized for them */
 unsigned enum_generation;
 std::unordered_map<std::string, bool> known_names;   /* GetTextFace: is a name a family (lowercase) */
 unsigned known_generation;
 
+uint64_t record_id(const std::string &path, int index) { return tt_fnv1a_64_update(tt_fnv1a_64(path.data(), path.size()), &index, sizeof index); }
+bool record_known(uint64_t id)
+{
+    auto it = face_records.find(id);
+    return it != face_records.end() && (it->second.flags & FACE_KNOWN);
+}
+BYTE family_bits(FT_Face face);
+DWORD codepage_bits(FT_Face face);
+/* r without its font: what tells the file from another one */
+bool record_file(face_record *r, const std::string &path, int index)
+{
+    struct stat st;
+    memset(r, 0, sizeof *r);
+    r->id = record_id(path, index); r->index = (uint32_t)index; r->flags = FACE_KNOWN;
+    if (stat(path.c_str(), &st)) return false;
+    r->size = st.st_size; r->inode = st.st_ino;
+    r->mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    r->ctime = (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
+    return true;
+}
+void record_font(face_record *r, FT_Face face)
+{
+    TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
+    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(face, FT_SFNT_HHEA);
+    bool win = os2 && os2->usWinAscent + os2->usWinDescent;
+    r->upem = face->units_per_EM ? face->units_per_EM : 2048;
+    r->asc = win ? os2->usWinAscent : hh ? hh->Ascender : face->ascender;
+    r->desc = win ? os2->usWinDescent : hh ? -hh->Descender : -face->descender;
+    r->line = hh ? hh->Ascender - hh->Descender + hh->Line_Gap : 0;
+    r->avg = os2 && os2->xAvgCharWidth > 0 ? os2->xAvgCharWidth : r->upem / 2;
+    r->max_adv = hh ? hh->advance_Width_Max : r->upem;
+    r->pitch = (uint8_t)(family_bits(face) | (fixed_pitch(face) ? 0 : 1) | 2 /* TMPF_VECTOR */ | (FT_IS_SFNT(face) ? 4 /* TMPF_TRUETYPE */ : 0));
+    r->csb[0] = codepage_bits(face);
+    FT_ULong len = 0;
+    r->flags = (uint8_t)(FACE_KNOWN | FACE_FONT | (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('C', 'F', 'F', ' '), 0, nullptr, &len) ? 0 : FACE_PS));
+    if (os2) {
+        r->flags |= FACE_OS2; r->selection = os2->fsSelection;
+        r->usb[0] = (uint32_t)os2->ulUnicodeRange1; r->usb[1] = (uint32_t)os2->ulUnicodeRange2;
+        r->usb[2] = (uint32_t)os2->ulUnicodeRange3; r->usb[3] = (uint32_t)os2->ulUnicodeRange4;
+        if (os2->version >= 1) r->csb[1] = (uint32_t)os2->ulCodePageRange2;
+    }
+    std::u16string style;
+    if (sfnt_name_u16(face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style)) style.copy(r->style, 31);
+}
+/* The records of these faces (after this every one is FACE_KNOWN). The GDI lock is dropped while files are read. */
+void read_faces(const std::vector<face_ref> &want)
+{
+    if (!records_loaded) {
+        std::vector<uint8_t> file;
+        { gdi_unlock_scope u; tt_cache_read("fonts", face_record_version, file); }
+        for (size_t at = sizeof(tt_cache_head); !records_loaded && at + sizeof(face_record) <= file.size(); at += sizeof(face_record)) {
+            face_record r;
+            memcpy(&r, file.data() + at, sizeof r);
+            r.flags &= (uint8_t)~FACE_KNOWN; r.style[31] = 0;
+            face_records.emplace(r.id, r);
+        }
+        records_loaded = true;
+    }
+    std::vector<face_record> got(want.size());
+    for (size_t i = 0; i < want.size(); i++) {
+        auto it = face_records.find(record_id(want[i].path, want[i].index));
+        if (it != face_records.end()) got[i] = it->second;
+    }
+    bool opened = false;
+    {
+        gdi_unlock_scope u;
+        FT_Library lib = nullptr;
+        for (size_t i = 0; i < want.size(); i++) {
+            face_record r; FT_Face face;
+            bool there = record_file(&r, want[i].path, want[i].index);
+            if (there && (got[i].flags & FACE_FONT) && !memcmp(&got[i], &r, offsetof(face_record, upem))) { got[i].flags |= FACE_KNOWN; continue; }
+            if (there && (lib || !FT_Init_FreeType(&lib))) {
+                if (font_read_hook) font_read_hook();
+                if (!FT_New_Face(lib, want[i].path.c_str(), want[i].index, &face)) { record_font(&r, face); FT_Done_Face(face); opened = true; }
+            }
+            got[i] = r;
+        }
+        if (lib) FT_Done_FreeType(lib);
+    }
+    for (const face_record &r : got) if (!record_known(r.id)) face_records[r.id] = r;   /* (AddFontResourceEx may have read it meanwhile) */
+    records_new |= opened;
+}
 int style_order(const enum_face &f) { return (f.weight > 550 ? 2 : 0) + (f.italic ? 1 : 0); }
 /* the host's scalable faces, listed from fontconfig once: an AddFontResource changes only the private fonts (an
  * installer adding 100 fonts between enumerations listed every host font 100 times). shortcut: fonts installed on
  * the host while the program runs are not seen, as fontconfig's loaded configuration does not see them either */
-struct host_face { std::string family, style, full, path; int index, weight; bool italic; };
+struct host_face { std::string family, style, full, path; int index, weight; bool italic; std::vector<std::string> own; /* its names in other languages */ };
 std::vector<host_face> list_host_faces()
 {
     std::vector<host_face> list;
     pthread_mutex_lock(&font_io_mu);
     FcPattern *pat = FcPatternCreate();
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, FC_STYLE, FC_STYLELANG, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
     FcFontSet *set = FcFontList(nullptr, pat, os);
     FcObjectSetDestroy(os); FcPatternDestroy(pat);
     for (int i = 0; set && i < set->nfont; i++) {
@@ -3464,18 +3584,26 @@ std::vector<host_face> list_host_faces()
         FcChar8 *fam = nullptr, *style = nullptr, *full = nullptr, *file = nullptr; int index = 0, weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
         if (FcPatternGetString(p, FC_FAMILY, 0, &fam) != FcResultMatch || FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) continue;
         FcPatternGetString(p, FC_STYLE, 0, &style); FcPatternGetString(p, FC_FULLNAME, 0, &full);
-        /* FontConfig puts OpenType Name ID 16 (Preferred Family) at index 0 and Name ID 1 (GDI Family) at index 1.
-         * Windows GDI enumerates by Name ID 1, so prefer index 1 when present. */
-        FcChar8 *fam1 = nullptr;
-        if (FcPatternGetString(p, FC_FAMILY, 1, &fam1) == FcResultMatch && fam1 && *fam1) {
+        /* FontConfig puts OpenType Name ID 16 (Preferred Family) at index 0 and Name ID 1 (GDI Family) behind it. Windows GDI
+         * enumerates by Name ID 1, so prefer the next English name (others are the font's names in its own language). */
+        auto second = [&](const char *names, const char *langs) -> FcChar8 * {
+            FcChar8 *name = nullptr, *lang = nullptr;
+            for (int k = 1; FcPatternGetString(p, names, k, &name) == FcResultMatch; k++)
+                if (FcPatternGetString(p, langs, k, &lang) != FcResultMatch || !strcmp((const char *)lang, "en")) return name && *name ? name : nullptr;
+            return nullptr;
+        };
+        if (FcChar8 *fam1 = second(FC_FAMILY, FC_FAMILYLANG)) {
             fam = fam1;
-            FcChar8 *st1 = nullptr;
-            if (FcPatternGetString(p, FC_STYLE, 1, &st1) == FcResultMatch && st1 && *st1) style = st1;
+            if (FcChar8 *st1 = second(FC_STYLE, FC_STYLELANG)) style = st1;
         }
+        std::vector<std::string> own;   /* its names in other languages */
+        FcChar8 *name = nullptr, *lang = nullptr;
+        for (int k = 0; FcPatternGetString(p, FC_FAMILY, k, &name) == FcResultMatch && FcPatternGetString(p, FC_FAMILYLANG, k, &lang) == FcResultMatch; k++)
+            if (strcmp((const char *)lang, "en")) own.push_back((const char *)name);
         FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
         if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
         std::string st = style ? (const char *)style : "Regular", fn = full ? (const char *)full : st == "Regular" ? (const char *)fam : std::string((const char *)fam) + " " + st;
-        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN });
+        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN, std::move(own) });
     }
     if (set) FcFontSetDestroy(set);
     pthread_mutex_unlock(&font_io_mu);
@@ -3483,6 +3611,19 @@ std::vector<host_face> list_host_faces()
 }
 std::vector<host_face> host_face_cache;
 bool host_face_loaded = false;
+/* after read_faces: the records of the host's fonts for the next process (never those of fonts the program added) */
+void keep_records()
+{
+    if (!records_new) return;
+    records_new = false;
+    std::string all;
+    for (const host_face &h : host_face_cache) {
+        auto it = face_records.find(record_id(h.path, h.index));
+        if (it != face_records.end() && (it->second.flags & FACE_FONT)) all.append((const char *)&it->second, sizeof it->second);
+    }
+    gdi_unlock_scope u;
+    tt_cache_write("fonts", face_record_version, all);
+}
 const std::vector<host_face> &host_faces(bool allow_unlock = false)
 {
     if (!host_face_loaded) {
@@ -3498,21 +3639,21 @@ const std::vector<host_face> &host_faces(bool allow_unlock = false)
     }
     return host_face_cache;
 }
-void build_enum_list(bool allow_unlock = false)
+enum_list make_enum_list(const std::vector<private_font> &added, const std::vector<host_face> &hf)
 {
-    if (enum_generation == font_generation) return;
-    const std::vector<host_face> &hf = host_faces(allow_unlock);
-    if (enum_generation == font_generation) return;
-    enum_generation = font_generation;
-    enum_families.clear(); by_full_any.clear(); by_full_nonfam.clear(); by_fam31.clear(); core_faces.clear();
+    enum_list list;
+    std::vector<enum_family> &enum_families = list.families;
     std::unordered_map<std::string, size_t> by_name;
-    auto add = [&](const std::string &family, const std::string &sec_fam, const std::string &style, const std::string &full, const std::string &path, int index, int weight, bool italic, bool is_priv) {
+    auto add = [&](const std::string &family, const std::vector<std::string> &other, const std::string &style, const std::string &full, const std::string &path, int index, int weight, bool italic, bool is_priv) {
         std::string l = lower_u(family);
         auto it = by_name.find(l);
         if (it == by_name.end()) { it = by_name.emplace(l, enum_families.size()).first; enum_families.push_back({ family, l, {} }); }
         enum_family &fam = enum_families[it->second];
         if (!is_priv) {
-            for (enum_face &f : fam.faces) if (!f.is_private && lower(f.style) == lower(style)) return;   /* the same style twice (.ttf and .otf) */
+            for (enum_face &f : fam.faces) if (!f.is_private && lower(f.style) == lower(style)) {   /* the same style twice (.ttf and .otf): one entry, both files' names */
+                for (const std::string &o : other) f.lother.push_back(lower_u(o));
+                return;
+            }
         }
         enum_face f;
         /* the regular face's full name is the family name, as with Windows' fonts ("Arial", not "Arial
@@ -3522,17 +3663,17 @@ void build_enum_list(bool allow_unlock = false)
         bool regular = !is_priv && (ls == "regular" || ls == "normal" || ls == "book" || ls == "roman" || ls == "standard" || ls.empty());
         f.style = style; f.full = regular ? family : full; f.lfull = lower_u(f.full);
         f.lfull31 = trunc_utf8_wchars(f.lfull, 31);
-        f.sec_family = sec_fam; f.lsec_family = lower_u(sec_fam);
-        f.path = path; f.index = index; f.weight = weight; f.italic = italic; f.is_private = is_priv;
+        for (const std::string &o : other) if (!o.empty()) f.lother.push_back(lower_u(o));
+        f.path = path; f.index = index; f.id = record_id(path, index); f.weight = weight; f.italic = italic; f.is_private = is_priv;
         fam.faces.push_back(f);
     };
-    for (const private_font &p : private_fonts) {
+    for (const private_font &p : added) {
         if (!p.enumerable) continue;
         std::string st = !p.style.empty() ? p.style : (p.weight > 550 ? (p.italic ? "Bold Italic" : "Bold") : (p.italic ? "Italic" : "Regular"));
         std::string fn = !p.full.empty() ? p.full : (st == "Regular" ? p.family : p.family + " " + st);
-        add(p.family, p.sec_family, st, fn, p.path, p.index, p.weight, p.italic, true);
+        add(p.family, { p.sec_family }, st, fn, p.path, p.index, p.weight, p.italic, true);
     }
-    for (const host_face &h : hf) add(h.family, "", h.style, h.full, h.path, h.index, h.weight, h.italic, false);
+    for (const host_face &h : hf) add(h.family, h.own, h.style, h.full, h.path, h.index, h.weight, h.italic, false);
     /* Marlett is a built-in Windows TrueType symbol font (always present in EnumFontFamilies/SYMBOL_CHARSET) */
     if (by_name.find("marlett") == by_name.end()) {
         std::string bp; int bi = 0;
@@ -3542,7 +3683,7 @@ void build_enum_list(bool allow_unlock = false)
         }
         if (bp.empty()) for (const enum_family &fam : enum_families) if (!fam.faces.empty()) { bp = fam.faces[0].path; bi = fam.faces[0].index; break; }
         if (!bp.empty()) {
-            add("Marlett", "", "Regular", "Marlett", bp, bi, 400, false, false);
+            add("Marlett", {}, "Regular", "Marlett", bp, bi, 400, false, false);
             enum_families[by_name["marlett"]].faces[0].symbol_only = true;
         }
     }
@@ -3557,40 +3698,72 @@ void build_enum_list(bool allow_unlock = false)
         if (src_fam) {
             std::vector<enum_face> copy_faces = src_fam->faces;
             for (const enum_face &ef : copy_faces)
-                add("Segoe UI", "", ef.style, ef.style == "Regular" ? "Segoe UI" : ("Segoe UI " + ef.style), ef.path, ef.index, ef.weight, ef.italic, false);
+                add("Segoe UI", {}, ef.style, ef.style == "Regular" ? "Segoe UI" : ("Segoe UI " + ef.style), ef.path, ef.index, ef.weight, ef.italic, false);
         }
     }
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
     for (size_t fi = 0; fi < enum_families.size(); fi++) {
         enum_family &f = enum_families[fi];
+        list.have_arial |= f.lname == "arial"; list.have_tahoma |= f.lname == "tahoma";
         std::string f31 = trunc_utf8_wchars(f.lname, 31);
-        if (f31 != f.lname) by_fam31.emplace(f31, fi);
+        if (f31 != f.lname) list.by_fam31.emplace(f31, fi);
         std::stable_sort(f.faces.begin(), f.faces.end(), [](const enum_face &a, const enum_face &b) { return style_order(a) < style_order(b); });
         for (size_t ei = 0; ei < f.faces.size(); ei++) {
             const std::string &lf = f.faces[ei].lfull;
             const std::string &lf31 = f.faces[ei].lfull31;
-            by_full_any.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
-            if (lf31 != lf) by_full_any.emplace(lf31, std::pair<size_t, size_t>{ fi, ei });
+            list.by_full_any.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
+            if (lf31 != lf) list.by_full_any.emplace(lf31, std::pair<size_t, size_t>{ fi, ei });
             if (f.lname != lf) {
-                by_full_nonfam.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
-                if (lf31 != lf && f.lname != lf31) by_full_nonfam.emplace(lf31, std::pair<size_t, size_t>{ fi, ei });
+                list.by_full_nonfam.emplace(lf, std::pair<size_t, size_t>{ fi, ei });
+                if (lf31 != lf && f.lname != lf31) list.by_full_nonfam.emplace(lf31, std::pair<size_t, size_t>{ fi, ei });
             }
         }
+    }
+    return list;
+}
+/* the list for the fonts there are now; it is made without the GDI lock and appears finished */
+void build_enum_list(bool allow_unlock = false)
+{
+    while (enum_generation != font_generation) {
+        const std::vector<host_face> &hf = host_faces(allow_unlock);   /* (stays as it is once it is there) */
+        const std::vector<private_font> added = private_fonts;
+        const unsigned generation = font_generation;
+        enum_list list;
+        { gdi_unlock_scope u(allow_unlock); list = make_enum_list(added, hf); }
+        if (generation != font_generation || enum_generation == generation) continue;
+        enums = std::move(list); core_faces.clear();
+        enum_generation = generation;
+    }
+}
+/* the records of the faces 'match' picks (first_only: of every family's first one that is a font) */
+template <class F> void read_matching(F match, bool first_only)
+{
+    for (std::vector<face_ref> want;; want.clear()) {
+        build_enum_list(true);
+        for (const enum_family &fam : enums.families)
+            for (const enum_face &e : fam.faces) {
+                if (!match(fam, e)) continue;
+                const bool known = e.done || record_known(e.id);
+                if (!known) want.push_back({ e.path, e.index });
+                if (first_only && (!known || (face_records[e.id].flags & FACE_FONT))) break;
+            }
+        if (want.empty() && !records_new) return;
+        if (want.empty()) keep_records(); else read_faces(want);   /* both drop the lock: look at the list again */
     }
 }
 bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index, bool allow_unlock)
 {
     build_enum_list(allow_unlock);
-    const auto &m = allow_family_match ? by_full_any : by_full_nonfam;
+    const auto &m = allow_family_match ? enums.by_full_any : enums.by_full_nonfam;
     auto it = m.find(l);
     if (it != m.end()) {
-        const enum_face &e = enum_families[it->second.first].faces[it->second.second];
+        const enum_face &e = enums.families[it->second.first].faces[it->second.second];
         *path = e.path; *index = e.index;
         return true;
     }
-    auto it31 = by_fam31.find(l);
-    if (it31 != by_fam31.end() && !enum_families[it31->second].faces.empty()) {
-        const enum_face &e = enum_families[it31->second].faces[0];
+    auto it31 = enums.by_fam31.find(l);
+    if (it31 != enums.by_fam31.end() && !enums.families[it31->second].faces.empty()) {
+        const enum_face &e = enums.families[it31->second].faces[0];
         *path = e.path; *index = e.index;
         return true;
     }
@@ -3617,21 +3790,17 @@ DWORD codepage_bits(FT_Face face)
     for (int i = 0; i < face->num_charmaps; i++) if (face->charmaps[i]->encoding == FT_ENCODING_MS_SYMBOL) return 0x80000000u;
     return FT_Get_Char_Index(face, 'A') ? 1 : 0;
 }
-bool enum_data(enum_face &e, const std::string &family, bool tahoma_installed = true, bool allow_unlock = false, bool core_alias = false)
+/* e.elf and e.ntm from the font's record (read_faces was there) */
+bool enum_data(enum_face &e, const std::string &family, bool core_alias = false)
 {
     if (e.done) return e.ok;
     e.done = true;
-    ft_file *file = open_file(e.path, e.index, nullptr, allow_unlock);
-    if (!file) return false;
-    {
-        tt::ScopedLock fl(file->mu);
-        FT_Face face = file->face;
-        TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
-    TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(face, FT_SFNT_HHEA);
-    long upem = face->units_per_EM ? face->units_per_EM : 2048;
-    bool tahoma_metrics = (lower(family) == "tahoma" && !tahoma_installed);
-    long asc = tahoma_metrics ? muldiv_round(2049, upem, 2048) : (os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinAscent : hh ? hh->Ascender : face->ascender);
-    long desc = tahoma_metrics ? muldiv_round(423, upem, 2048) : (os2 && os2->usWinAscent + os2->usWinDescent ? os2->usWinDescent : hh ? -hh->Descender : -face->descender);
+    const face_record &r = face_records[e.id];
+    if (!(r.flags & FACE_FONT)) return false;
+    long upem = r.upem;
+    bool tahoma_metrics = lower(family) == "tahoma" && !enums.have_tahoma;
+    long asc = tahoma_metrics ? muldiv_round(2049, upem, 2048) : r.asc;
+    long desc = tahoma_metrics ? muldiv_round(423, upem, 2048) : r.desc;
     long cell = std::max(1L, asc + desc);
     memset(&e.elf, 0, sizeof e.elf); memset(&e.ntm, 0, sizeof e.ntm);
     TEXTMETRICW_ &tm = e.ntm.tm;
@@ -3639,54 +3808,32 @@ bool enum_data(enum_face &e, const std::string &family, bool tahoma_installed = 
     auto scale = [&](long v) { return (LONG)muldiv_round(tm.tmHeight, std::max(0L, v), cell); };
     tm.tmAscent = scale(asc); tm.tmDescent = tm.tmHeight - tm.tmAscent;
     tm.tmInternalLeading = scale(cell - upem);
-    tm.tmExternalLeading = (!tahoma_metrics && hh) ? scale(hh->Ascender - hh->Descender + hh->Line_Gap - cell) : 0;
-    tm.tmAveCharWidth = os2 && os2->xAvgCharWidth > 0 ? scale(os2->xAvgCharWidth) : scale(upem / 2);
-    tm.tmMaxCharWidth = hh ? scale(hh->advance_Width_Max) : scale(upem);
+    tm.tmExternalLeading = tahoma_metrics ? 0 : scale(r.line - cell);
+    tm.tmAveCharWidth = scale(r.avg);
+    tm.tmMaxCharWidth = scale(r.max_adv);
     tm.tmWeight = e.weight;
     tm.tmDigitizedAspectX = tm.tmDigitizedAspectY = 96;
     tm.tmFirstChar = 0x1E; tm.tmLastChar = 0xFFFC; tm.tmDefaultChar = 0x1F; tm.tmBreakChar = 0x20;
     tm.tmItalic = e.italic ? 255 : 0;
-    bool fixed = fixed_pitch(face);
-    tm.tmPitchAndFamily = (BYTE)(family_bits(face) | (fixed ? 0 : 1) | 2 /* TMPF_VECTOR */ | (FT_IS_SFNT(face) ? 4 /* TMPF_TRUETYPE */ : 0));
-    FT_ULong len = 0;
-    if (os2) {
-        e.ntm.ntmFlags = ((os2->fsSelection & 0x01) ? 1 /* NTM_ITALIC */ : 0) |
-                         ((os2->fsSelection & 0x20) ? 0x20 /* NTM_BOLD */ : 0);
-        if (!e.ntm.ntmFlags) e.ntm.ntmFlags = 0x40;   /* NTM_REGULAR */
-    } else {
-        e.ntm.ntmFlags = (e.italic ? 1 /* NTM_ITALIC */ : 0) | (e.weight > 550 ? 0x20 /* NTM_BOLD */ : 0);
-        if (!e.ntm.ntmFlags) e.ntm.ntmFlags = 0x40;   /* NTM_REGULAR */
-    }
-    if (!FT_Load_Sfnt_Table(face, FT_MAKE_TAG('C', 'F', 'F', ' '), 0, nullptr, &len)) e.ntm.ntmFlags |= 0x20000;   /* NTM_PS_OPENTYPE */
+    tm.tmPitchAndFamily = r.pitch;
+    bool italic = r.flags & FACE_OS2 ? r.selection & 0x01 : e.italic, bold = r.flags & FACE_OS2 ? r.selection & 0x20 : e.weight > 550;
+    e.ntm.ntmFlags = (italic ? 1 /* NTM_ITALIC */ : 0) | (bold ? 0x20 /* NTM_BOLD */ : 0);
+    if (!e.ntm.ntmFlags) e.ntm.ntmFlags = 0x40;   /* NTM_REGULAR */
+    if (r.flags & FACE_PS) e.ntm.ntmFlags |= 0x20000;   /* NTM_PS_OPENTYPE */
     e.ntm.ntmSizeEM = (UINT)upem; e.ntm.ntmCellHeight = (UINT)cell;
-    e.ntm.ntmAvgWidth = os2 && os2->xAvgCharWidth > 0 ? (UINT)os2->xAvgCharWidth : (UINT)(upem / 2);
-    if (os2) { e.ntm.fsUsb[0] = (DWORD)os2->ulUnicodeRange1; e.ntm.fsUsb[1] = (DWORD)os2->ulUnicodeRange2; e.ntm.fsUsb[2] = (DWORD)os2->ulUnicodeRange3; e.ntm.fsUsb[3] = (DWORD)os2->ulUnicodeRange4; }
-    if (e.symbol_only) {
-        e.ntm.fsCsb[0] = 0x80000000u;
-        e.ntm.fsCsb[1] = 0;
-    } else {
-        e.ntm.fsCsb[0] = codepage_bits(face);
-        if (os2 && os2->version >= 1) e.ntm.fsCsb[1] = (DWORD)os2->ulCodePageRange2;
-    }
+    e.ntm.ntmAvgWidth = (UINT)r.avg;
+    for (int i = 0; i < 4; i++) e.ntm.fsUsb[i] = r.usb[i];
+    e.ntm.fsCsb[0] = e.symbol_only ? 0x80000000u : r.csb[0];
+    e.ntm.fsCsb[1] = e.symbol_only ? 0 : r.csb[1];
     LOGFONTW_ &lf = e.elf.elfLogFont;
     lf.lfHeight = tm.tmHeight; lf.lfWidth = tm.tmAveCharWidth; lf.lfWeight = tm.tmWeight; lf.lfItalic = tm.tmItalic;
     lf.lfOutPrecision = 3 /* OUT_STROKE_PRECIS */; lf.lfClipPrecision = 2 /* CLIP_STROKE_PRECIS */; lf.lfQuality = 1 /* DRAFT_QUALITY */;
     lf.lfPitchAndFamily = (BYTE)((tm.tmPitchAndFamily & 0xF1) + 1);
     tt_utf8_to_utf16(family.c_str(), -1, lf.lfFaceName, 32); lf.lfFaceName[31] = 0;
     tt_utf8_to_utf16(e.full.c_str(), -1, e.elf.elfFullName, 64); e.elf.elfFullName[63] = 0;
-    if ((e.is_private || core_alias) && !e.style.empty()) {
+    if (((e.is_private || core_alias) && !e.style.empty()) || !r.style[0]) {
         tt_utf8_to_utf16(e.style.c_str(), -1, e.elf.elfStyle, 32); e.elf.elfStyle[31] = 0;
-    } else {
-        std::u16string sfnt_style;
-        if (sfnt_name_u16(face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &sfnt_style) && !sfnt_style.empty()) {
-            size_t n = std::min<size_t>(sfnt_style.size(), 31);
-            memcpy(e.elf.elfStyle, sfnt_style.data(), n * 2); e.elf.elfStyle[n] = 0;
-        } else {
-            tt_utf8_to_utf16(e.style.c_str(), -1, e.elf.elfStyle, 32); e.elf.elfStyle[31] = 0;
-        }
-    }
-    }
-    release_file(file);
+    } else memcpy(e.elf.elfStyle, r.style, sizeof r.style);
     return e.ok = true;
 }
 /* the charsets of fsCsb[0] bits and their elfScript names */
@@ -3767,26 +3914,31 @@ bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool ita
         }
     }
     if (!res.ok) {
-        build_enum_list(true);
-        bool have_tahoma = false;
-        for (const enum_family &fam : enum_families) if (fam.lname == "tahoma") { have_tahoma = true; break; }
         int want_w = weight ? weight : 400, best_score = INT_MAX;
-        for (enum_family &fam : enum_families) {
-            for (enum_face &e : fam.faces) {
-                if (e.symbol_only && need_bit != 0x80000000u) continue;
-                if (!enum_data(e, fam.name, have_tahoma) || !(e.ntm.fsCsb[0] & need_bit)) continue;
-                bool is_fixed = !(e.ntm.tm.tmPitchAndFamily & 1);
-                int score = ((!weight && e.weight > 500) ? 20000 : 0) +
-                            (((pitch & 3) == 1 && !is_fixed) || ((pitch & 3) == 2 && is_fixed) ? 10000 : 0) +
-                            (e.italic != italic ? 2000 : 0) + abs(e.weight - want_w);
-                if (score < best_score) {
-                    best_score = score;
-                    res = { true, e.path, e.index };
-                    if (score == 0) break;
+        for (std::vector<face_ref> want;; want.clear()) {   /* a full match ends the search: the unread fonts are read in parts */
+            build_enum_list(true);
+            res = { false, {}, 0 }; best_score = INT_MAX;
+            for (enum_family &fam : enums.families) {
+                for (enum_face &e : fam.faces) {
+                    if (e.symbol_only && need_bit != 0x80000000u) continue;
+                    if (!e.done && !record_known(e.id)) want.push_back({ e.path, e.index });
+                    if (!want.empty() || !enum_data(e, fam.name) || !(e.ntm.fsCsb[0] & need_bit)) continue;
+                    bool is_fixed = !(e.ntm.tm.tmPitchAndFamily & 1);
+                    int score = ((!weight && e.weight > 500) ? 20000 : 0) +
+                                (((pitch & 3) == 1 && !is_fixed) || ((pitch & 3) == 2 && is_fixed) ? 10000 : 0) +
+                                (e.italic != italic ? 2000 : 0) + abs(e.weight - want_w);
+                    if (score < best_score) {
+                        best_score = score;
+                        res = { true, e.path, e.index };
+                        if (score == 0) break;
+                    }
                 }
+                if (best_score == 0 || want.size() >= 64) break;
             }
-            if (best_score == 0) break;
+            if (want.empty()) break;
+            read_faces(want);
         }
+        keep_records();
     }
     if (charset_matches_gen != font_generation) { charset_matches.clear(); charset_matches_gen = font_generation; }
     if (gen == font_generation) {
@@ -3927,7 +4079,11 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     std::vector<enum_entry> out;
     {
         gdi_guard g;
-        build_enum_list(true);
+        filter = lower_u(english_name(filter));
+        auto picked = [&](const enum_family &fam, const enum_face &e) {
+            return filter.empty() || fam.lname == filter || e.called(filter);
+        };
+        read_matching(picked, filter.empty());
         bool matched = false, raster_matched = false;
         /* Check if filter matches one of Windows' built-in 96-DPI raster bitmap fonts */
         if (!filter.empty()) {
@@ -3958,45 +4114,39 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
                 out.push_back(en);
             }
         }
-        bool have_arial = false, have_tahoma = false;
-        for (const enum_family &fam : enum_families) {
-            if (fam.lname == "arial") have_arial = true;
-            if (fam.lname == "tahoma") have_tahoma = true;
-        }
-        for (enum_family &fam : enum_families) {
-            if (filter.empty()) {
-                for (enum_face &e : fam.faces) if (enum_data(e, fam.name, have_tahoma)) { push_charsets(out, e, charset, ex, nullptr); break; }
-                continue;
-            }
-            if (raster_matched) continue;
-            bool whole = fam.lname == filter;
+        for (enum_family &fam : enums.families) {
+            if (raster_matched) break;
             for (enum_face &e : fam.faces) {
-                if (!whole && e.lfull != filter && e.lfull31 != filter && (e.lsec_family.empty() || e.lsec_family != filter)) continue;
+                if (!picked(fam, e)) continue;
                 matched = true;
-                if (enum_data(e, fam.name, have_tahoma)) push_charsets(out, e, charset, ex, nullptr);
+                if (enum_data(e, fam.name)) { push_charsets(out, e, charset, ex, nullptr); if (filter.empty()) break; }
             }
         }
-        auto get_core_faces = [&](const std::string &lkey, const std::string &display_name) -> const std::vector<enum_face> & {
+        auto get_core_faces = [&](const std::string &lkey, const std::string &display_name) -> std::vector<enum_face> {
             auto it = core_faces.find(lkey);
             if (it != core_faces.end()) return it->second;
-            std::vector<enum_face> faces;
+            const unsigned generation = enum_generation;
+            std::vector<enum_face> faces, there;
+            std::vector<face_ref> want_read;
             std::string path; int index = 0; mem_font *mem = nullptr;
             for (int k = 0; k < 4; k++) {
                 bool bold = k & 2, italic = k & 1;
                 if (lkey == "tahoma" && italic) continue;   /* Win11 Tahoma only ships Regular and Bold */
                 if (!find_file(display_name, bold ? 700 : 400, italic, 0, &path, &index, &mem, 0, true) || mem) continue;
-                enum_face e; e.path = path; e.index = index; e.weight = bold ? 700 : 400; e.italic = italic;
+                enum_face e; e.path = path; e.index = index; e.id = record_id(path, index); e.weight = bold ? 700 : 400; e.italic = italic;
                 e.style = bold ? (italic ? "Bold Italic" : "Bold") : (italic ? "Italic" : "Regular"); e.full = display_name;
                 if (k == 2) e.full += " Bold"; else if (k == 1) e.full += " Italic"; else if (k == 3) e.full += " Bold Italic";
                 e.lfull = lower_u(e.full);
-                if (enum_data(e, display_name, have_tahoma, true, true)) faces.push_back(e);
+                if (!record_known(e.id)) want_read.push_back({ e.path, e.index });
+                faces.push_back(e);
             }
-            auto it2 = core_faces.find(lkey);
-            if (it2 != core_faces.end()) return it2->second;
-            return core_faces.emplace(lkey, std::move(faces)).first->second;
+            if (!want_read.empty()) { read_faces(want_read); keep_records(); }
+            for (enum_face &e : faces) if (enum_data(e, display_name, true)) there.push_back(e);
+            if (generation == font_generation && generation == enum_generation) core_faces[lkey] = there;   /* (else fonts came or went meanwhile) */
+            return there;
         };
-        if (filter.empty() && !have_arial) {
-            const auto &af = get_core_faces("arial", "Arial");
+        if (filter.empty() && !enums.have_arial) {
+            const auto af = get_core_faces("arial", "Arial");
             if (!af.empty()) push_charsets(out, af[0], charset, ex, nullptr);
         }
         /* metric-compatible Windows core fonts (Arial, Courier New, Times New Roman, Tahoma, etc.) and
@@ -4030,10 +4180,11 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
                         std::string lsub = lower(sub), orig = name.c_str();
                         int eff_cs = sub_cs >= 0 ? sub_cs : charset;
                         bool sub_matched = false;
-                        for (enum_family &fam : enum_families) {
+                        read_matching([&](const enum_family &fam, const enum_face &) { return fam.lname == lsub; }, false);
+                        for (enum_family &fam : enums.families) {
                             if (fam.lname != lsub) continue;
                             sub_matched = true;
-                            for (enum_face &e : fam.faces) if (enum_data(e, fam.name, have_tahoma)) push_charsets(out, e, eff_cs, ex, &orig);
+                            for (enum_face &e : fam.faces) if (enum_data(e, fam.name)) push_charsets(out, e, eff_cs, ex, &orig);
                         }
                         if (!sub_matched && metric_family(lsub) != nullptr)
                             for (const enum_face &e : get_core_faces(lsub, sub)) push_charsets(out, e, eff_cs, ex, &orig);
@@ -4066,17 +4217,17 @@ void tt_gdi_family_names(std::vector<std::u16string> &out)
         tt_utf8_to_utf16(family, -1, name, 32); name[31] = 0;
         out.emplace_back((const char16_t *)name);
     };
-    for (const enum_family &fam : enum_families) add(fam.name.c_str());
-    if (enum_families.empty()) return;
+    for (const enum_family &fam : enums.families) add(fam.name.c_str());
+    if (enums.families.empty()) return;
     for (const char *name : core) {
         std::string l = lower(name), lsub;
         bool found = false, sub_found = false;
         if (!metric_family(l)) lsub = lower(substitute(name, 1 /* DEFAULT_CHARSET */, nullptr));
-        for (const enum_family &fam : enum_families) {
+        for (const enum_family &fam : enums.families) {
             found |= fam.lname == l;
             sub_found |= fam.lname == lsub;
             if (l != "arial")   /* EnumFontFamiliesEx adds Arial unless a family has that name, whatever a face is called */
-                for (const enum_face &e : fam.faces) found |= e.lfull == l || e.lfull31 == l || e.lsec_family == l;
+                for (const enum_face &e : fam.faces) found |= e.called(l);
         }
         if (!found && (metric_family(l) || metric_family(lsub) || sub_found)) add(name);
     }
@@ -4203,10 +4354,13 @@ static void extract_sfnt_names(FT_Face face, std::string *out_fam, std::string *
     *out_style = !sty.empty() ? trunc_u16_utf8(sty, 31) : (face->style_name ? trunc_utf8_wchars(face->style_name, 31) : "Regular");
     *out_full = !full.empty() ? trunc_u16_utf8(full, 63) : "";
 }
-/* the faces of a file or memory font; 0 when it is no font */
-static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uintptr_t resource, bool priv)
+/* the faces of a file or memory font; 0 when it is no font. Not under the GDI lock: the font is read here */
+static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool priv, uintptr_t *resource)
 {
     pthread_once(&ft_once, ft_init);
+    std::vector<private_font> fonts;
+    std::vector<face_record> records;
+    FT_Library lib;
     std::string load_path = unix_path ? unix_path : "";
     if (!mem && unix_path) {
         int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -4233,19 +4387,21 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uint
             }
         }
     }
-    int added = 0;
+    if (FT_Init_FreeType(&lib)) return 0;
+    if (font_read_hook) font_read_hook();
     for (int i = 0; ; i++) {
         FT_Face f;
-        if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(ft, load_path.c_str(), i, &f)) break;
+        face_record r;
+        if (!mem) record_file(&r, load_path, i);
+        if (mem ? FT_New_Memory_Face(lib, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(lib, load_path.c_str(), i, &f)) break;
         int count = (int)f->num_faces;
         if (f->family_name && FT_IS_SCALABLE(f)) {
             std::string fam, sec_fam, full, sty;
             extract_sfnt_names(f, &fam, &sec_fam, &full, &sty);
-            private_font p = { fam, sec_fam, full, sty, mem ? "" : load_path, mem ? "" : unix_path, i, mem, enumerable, resource, 400, false, priv, false };
+            private_font p = { fam, sec_fam, full, sty, mem ? "" : load_path, mem ? "" : unix_path, i, mem, enumerable, 0, 400, false, priv, false };
             face_style(f, &p.weight, &p.italic);
-            private_fonts.push_back(p);
-            if (mem) mem->refs++;
-            added++;
+            fonts.push_back(p);
+            if (!mem) { record_font(&r, f); records.push_back(r); }
             FT_ULong vlen = 0;
             TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
             bool has_vert = (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('v', 'h', 'e', 'a'), 0, nullptr, &vlen) && vlen > 0) ||
@@ -4257,16 +4413,20 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uint
                 vp.sec_family = sec_fam.empty() ? "" : trunc_utf8_wchars("@" + sec_fam, 31);
                 vp.full = full.empty() ? "" : trunc_utf8_wchars("@" + full, 63);
                 vp.vertical = true;
-                private_fonts.push_back(vp);
-                if (mem) mem->refs++;
-                added++;
+                fonts.push_back(vp);
             }
         }
         FT_Done_Face(f);
         if (i + 1 >= count) break;
     }
-    if (added) font_generation++;
-    return added;
+    FT_Done_FreeType(lib);
+    if (fonts.empty()) return 0;
+    gdi_guard g;
+    *resource = next_resource++;
+    for (const face_record &r : records) face_records[r.id] = r;
+    for (private_font &p : fonts) { p.resource = *resource; if (mem) mem->refs++; private_fonts.push_back(std::move(p)); }
+    font_generation++;
+    return (int)fonts.size();
 }
 static int remove_resource(uintptr_t resource)
 {
@@ -4323,8 +4483,8 @@ static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
     }
     char *u = font_unix_path(name);
     if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
-    gdi_guard g;
-    int r = add_faces(u, nullptr, !(flags & FR_NOT_ENUM_), next_resource++, flags & FR_PRIVATE_);
+    uintptr_t id;
+    int r = add_faces(u, nullptr, !(flags & FR_NOT_ENUM_), flags & FR_PRIVATE_, &id);
     free(u);
     if (!r) tt_set_last_error(ERROR_INVALID_DATA);
     return r;
@@ -4390,16 +4550,9 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
     mem_font *mem = new (std::nothrow) mem_font();
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     mem->data.assign((uint8_t *)data, (uint8_t *)data + size);
-    mem->refs = 1;
-    int added = 0;
     uintptr_t id = 0;
-    {
-        gdi_guard g;
-        id = next_resource++;
-        added = add_faces(nullptr, mem, false, id, true);
-        if (!--mem->refs) delete mem;
-    }
-    if (!added) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    int added = add_faces(nullptr, mem, false, true, &id);   /* (its faces own mem from there on) */
+    if (!added) { delete mem; tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     *count = (DWORD)added;
     return (HANDLE)id;
 }
@@ -4410,6 +4563,15 @@ static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h)
     bool mem = false;
     for (const private_font &p : private_fonts) if (p.resource == (uintptr_t)h && p.mem) mem = true;
     if (!mem || !remove_resource((uintptr_t)h)) return FALSE;
+    return TRUE;
+}
+
+/* test hook (TITANIA_TEST_HOOKS=1): called before a font file is opened for an enumeration or AddFontResourceEx; NULL turns it off */
+static WINAPI BOOL tt_TitaniaFontReadTest(void (WINAPI *fn)(void))
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    font_read_hook = fn;
     return TRUE;
 }
 
@@ -4430,6 +4592,7 @@ static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h)
 #define DT_END_ELLIPSIS 0x8000
 #define DT_MODIFYSTRING 0x10000
 #define DT_WORD_ELLIPSIS 0x40000
+#define DT_NOFULLWIDTHCHARBREAK 0x80000
 #define DT_HIDEPREFIX 0x100000
 #define DT_PREFIXONLY 0x200000
 namespace {
@@ -4483,7 +4646,11 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (n == 0) {
         if (str[0]) return lh;
     }
-    if (params && (!tt_mem_writable(params, sizeof *params) || params->cbSize != sizeof *params)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (params) {
+        if (!tt_mem_readable(params, sizeof params->cbSize)) { tt_raise_av(false, params); return 0; }
+        if (params->cbSize != sizeof *params) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!tt_mem_writable(params, sizeof *params)) { tt_raise_av(true, params); return 0; }
+    }
     size_t slen = 0;
     if (n < 0) {
         if (!tt_safe_wcsnlen(str, 16 * 1024 * 1024, &slen)) { tt_raise_av(false, str); return 0; }
@@ -4521,7 +4688,8 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
             }
             cur += text[i];
         }
-        if (fmt & DT_WORDBREAK) {   /* wrap at spaces (only split inside a word when DT_EDITCONTROL is set) */
+        if (fmt & DT_WORDBREAK) {   /* wrap at spaces and at Chinese, Japanese and Korean characters (only split inside a word when DT_EDITCONTROL is set) */
+            const bool cjk = !(fmt & DT_NOFULLWIDTHCHARBREAK);
             std::vector<std::u16string> wrapped;
             std::vector<size_t> wrapped_end;
             std::vector<size_t> src;
@@ -4549,13 +4717,22 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                     size_t lim = src[(size_t)fit];   /* rest[0, lim) fits; rest[lim] does not */
                     size_t sp = lim + 1;
                     while (sp > 0 && !is_break(rest[sp - 1])) sp--;
-                    if (!sp) {
+                    size_t mid = 0;   /* the last place behind that where the line can end without a space */
+                    for (size_t k = (size_t)fit; cjk && !mid && k && src[k - 1] + 1 > sp; k--)
+                        if (tt_cjk_break(vis[k - 1], vis[k])) mid = src[k - 1] + 1;
+                    if (mid) {
+                        wrapped.emplace_back(rest.substr(0, mid));
+                        wrapped_end.push_back(base + mid);
+                        base += mid;
+                        rest.remove_prefix(mid);
+                    } else if (!sp) {
                         if (!(fmt & 0x2000 /* DT_EDITCONTROL */)) {
                             /* Without DT_EDITCONTROL, keep the overlong word intact until the next break char */
                             size_t nxt = lim;
-                            while (nxt < rest.size() && !is_break(rest[nxt])) nxt++;
+                            auto ends = [&](size_t i) { return cjk && i && ((fmt & DT_NOPREFIX) || rest[i - 1] != u'&') && tt_cjk_break(rest[i - 1], rest[i]); };
+                            while (nxt < rest.size() && !is_break(rest[nxt]) && !ends(nxt)) nxt++;
                             wrapped.emplace_back(rest.substr(0, nxt));
-                            size_t adv = nxt < rest.size() ? nxt + 1 : nxt;
+                            size_t adv = nxt < rest.size() && is_break(rest[nxt]) ? nxt + 1 : nxt;
                             wrapped_end.push_back(adv < rest.size() ? base + adv : line_end[li]);
                             base += adv;
                             rest.remove_prefix(adv);
@@ -4670,7 +4847,7 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     bool modify = wn && fmt & DT_MODIFYSTRING;
     int r = draw_text_ex_w(h, (LPWSTR)w.data(), modify || !wn ? -1 : wn, rc, fmt, params);
     if (modify && r) tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, s, n + 4);
-    return r;
+    return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
 static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
 static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab_format t(fmt); return draw_text_ex_a(h, (LPSTR)s, n, rc, t.fmt, t.params()); }
@@ -4767,7 +4944,7 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(EnumFontFamiliesExW), TT_X(EnumFontFamiliesExA), TT_X(EnumFontFamiliesW), TT_X(EnumFontFamiliesA), TT_X(EnumFontsW), TT_X(EnumFontsA),
     TT_X(AddFontResourceExW), TT_X(AddFontResourceW), TT_X(AddFontResourceA), TT_X(AddFontResourceExA), TT_X(RemoveFontResourceExW),
     TT_X(RemoveFontResourceW), TT_X(RemoveFontResourceA), TT_X(RemoveFontResourceExA), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx),
-    TT_X(GdiRealizationInfo), TT_X(GetFontRealizationInfo), TT_X(GetFontFileInfo), TT_X(GetFontFileData))
+    TT_X(GdiRealizationInfo), TT_X(GetFontRealizationInfo), TT_X(GetFontFileInfo), TT_X(GetFontFileData), TT_X(TitaniaFontReadTest))
 TT_EXPORTS("user32", user32_text,
     TT_X(DrawTextExW), TT_X(DrawTextW), TT_X(DrawTextA), TT_X(DrawTextExA), TT_X(TabbedTextOutW), TT_X(GetTabbedTextExtentW))
 
@@ -4858,9 +5035,9 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
     GCP_RESULTSW_ rw; memcpy(&rw, r, sizeof rw);
     /* at most one glyph per character: a garbage nGlyphs zero-filled gigabytes (or, 0xFFFFFFFF,
      * wrapped to an empty buffer the W call wrote through) */
-    rw.nGlyphs = std::min<UINT>(r->nGlyphs, (UINT)w.size());
+    rw.nGlyphs = r->nGlyphs ? std::min<UINT>(r->nGlyphs, (UINT)w.size()) : (UINT)w.size();   /* (0 is not recorded for this form) */
     std::vector<WCHAR> outw;
-    if (r->lpOutString) { outw.resize(w.size() + 1); /* nGlyphs 0: the W call writes them all */ rw.lpOutString = outw.data(); }
+    if (r->lpOutString) { outw.resize(w.size() + 1); rw.lpOutString = outw.data(); }
     DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
     if (ret) {
         if (r->lpOutString) {
