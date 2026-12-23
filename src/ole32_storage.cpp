@@ -23,8 +23,11 @@
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
+#include <linux/futex.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <algorithm>
 #include <list>
 #include <memory>
@@ -345,7 +348,6 @@ class Storage;
 struct Copied {
     ElemRef src;
     Storage *by;                        /* held */
-    bool streams;                       /* only its streams */
     const void *thread = nullptr;       /* &asked of the thread in the copy (a new thread can get the address: null as soon as that one is ended) */
     void in(const void *t) { __atomic_store_n(&thread, t, __ATOMIC_SEQ_CST); }
     const void *in() const { return __atomic_load_n(&thread, __ATOMIC_SEQ_CST); }
@@ -361,6 +363,7 @@ struct Doc {
                                          * ended in the program's ILockBytes): all is reverted */
     std::vector<ElemRef *> open;        /* opened elements (not roots) */
     std::list<Copied> copying;          /* through a program's IStorage, which may lead back into this file */
+    uint32_t copies_ended = 0;          /* futex (Storage::after_copies) */
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unref()
     {
@@ -826,22 +829,40 @@ public:
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
     /* This storage lies in what this thread is just copying through a program's IStorage (or is it): that copy leads back into its
-     * source, by a way that behind() does not see, a wrapper with its own Stat. Refused as Windows does, before anything changes.
+     * source, by a way that behind() does not see, a wrapper with its own Stat. Refused at the first element, as Windows does.
      * (A proxy that arrives on another thread is not told from a program that uses the source there: not refused) */
     bool in_a_copy() const
     {
-        return std::any_of(doc->copying.begin(), doc->copying.end(), [&](const Copied &c) {
-            return c.in() == &asked && c.src.valid() &&
-                   (c.streams ? c.by == this : reaches(me.get(), vt, vn, c.src.tree, c.src.node));
-        });
+        return std::any_of(doc->copying.begin(), doc->copying.end(),
+                           [&](const Copied &c) { return c.in() == &asked && c.src.valid() && reaches(me.get(), vt, vn, c.src.tree, c.src.node); });
     }
-    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied (by any thread), or is part of it */
+    /* This thread is in another call of a document, in a copy (then in the program's IStorage) or with a lock (in its ILockBytes): it must
+     * not wait for a copy, which may want that lock or be the same one. The innermost entry is the Lock of the caller */
+    static bool in_a_call()
+    {
+        for (unsigned i = 0; i + 1 < tt_unwind_locks.n; i++)
+            if (tt_unwind_locks.e[i].drop == copied || tt_unwind_locks.e[i].drop == doc_drop) return true;
+        return false;
+    }
+    /* an element of this storage is destroyed or replaced: not one that holds what is just being copied, or is part of it. By another thread:
+     * when that copy has ended (after_copies) */
+    static constexpr HRESULT IN_A_COPY = (HRESULT)0x8003FFFF;   /* (never seen outside) */
     HRESULT destroy_elem(uint32_t n)
     {
         if (in_a_copy()) return cfb::STG_E_ACCESSDENIED;
         for (const Copied &c : doc->copying)
-            if (c.in() && c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return cfb::STG_E_ACCESSDENIED;
+            if (c.in() && c.src.valid() && reaches(c.src.in.get(), c.src.tree, c.src.node, vt, n)) return in_a_call() ? cfb::STG_E_ACCESSDENIED : IN_A_COPY;
         return vt->destroy(n);
+    }
+    /* A call that leads to destroy_elem. Windows holds one lock for a whole copy, so the call waits until it has ended (Win11 26100, sweep256
+     * during.*.parent.DestroyElement(source)); here without a lock, so the thread can be ended or suspended, and a copy whose thread was ended counts as ended */
+    template <class F> HRESULT after_copies(F call)
+    {
+        for (;;) {
+            const uint32_t seen = __atomic_load_n(&doc->copies_ended, __ATOMIC_SEQ_CST);
+            if (HRESULT hr = call(); hr != IN_A_COPY) return hr;
+            syscall(SYS_futex, &doc->copies_ended, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+        }
     }
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
      * succeeds, RenameElement(x, L"") of a missing x is FILENOTFOUND); CreateStream(L"") stays INVALIDNAME */
@@ -872,6 +893,10 @@ public:
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
         if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        return after_copies([&] { return create_stream(name, m, out); });
+    }
+    HRESULT create_stream(const WCHAR *name, DWORD m, IStream **out)
+    {
         Lock l(doc);
         HRESULT hr = child_mode(m, false, true);
         if (hr < 0) return hr;
@@ -907,6 +932,10 @@ public:
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
         if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        return after_copies([&] { return create_storage(name, m, out); });
+    }
+    HRESULT create_storage(const WCHAR *name, DWORD m, IStorage **out)
+    {
         Lock l(doc);
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         HRESULT hr = child_mode(m, true, true);
@@ -959,16 +988,23 @@ public:
     }
     /* element src is copied through another implementation of IStorage, without Doc::lock, until copied(c). The
      * implementation is the program's and may leave the copy with an exception (tt_unwind_entry) */
-    Copied *copying(const ElemRef &src, bool streams = false)
+    Copied *copying(const ElemRef &src)
     {
         Lock l(doc);
         hold();
-        return &doc->copying.emplace_back(Copied{ src, this, streams });
+        return &doc->copying.emplace_back(Copied{ src, this });
+    }
+    static void left(Copied *c)   /* the thread is out of the copy: after_copies goes on. In the entry, so a thread that is ended here does it again */
+    {
+        c->in(nullptr);
+        __atomic_add_fetch(&c->by->doc->copies_ended, 1, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, &c->by->doc->copies_ended, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
     }
     static void copied(void *c)
     {
-        if (tt_unwind_ending) return static_cast<Copied *>(c)->in(nullptr);   /* (the last reference would call the program's ILockBytes) */
         Storage *s = static_cast<Copied *>(c)->by;
+        left(static_cast<Copied *>(c));
+        if (tt_unwind_ending) return;   /* (the last reference would call the program's ILockBytes) */
         { Lock l(s->doc); s->doc->copying.remove_if([c](const Copied &x) { return &x == c; }); }
         s->unhold();
     }
@@ -1017,7 +1053,7 @@ public:
         if (!valid() || !d->valid()) return cfb::STG_E_REVERTED;
         if (!can_write(d->mode) || d == this) return cfb::STG_E_ACCESSDENIED;
         if (d->doc != doc) return S_OK;
-        if (!no_stg && reaches(d->me.get(), d->vt, d->vn, vt, vn)) return cfb::STG_E_ACCESSDENIED;
+        const bool inside = reaches(d->me.get(), d->vt, d->vn, vt, vn);
         std::vector<uint32_t> k;
         if (HRESULT hr = vt->kids(vn, k); hr < 0) return hr;
         for (uint32_t c : k) {
@@ -1025,6 +1061,13 @@ public:
             uint32_t x;
             if (vt->info(c, in) < 0 || (in.type == cfb::T_STORAGE ? no_stg : no_stm)) continue;
             if (std::any_of(skip.begin(), skip.end(), [&](const ustr &n) { return !cfb::name_cmp(n, in.name); })) continue;
+            if (inside) {   /* refused at the first element: class and state are there already (Win11 26100, sweep256 inside.*) */
+                cfb::InfoSet s;
+                if (HRESULT hr = vt->info(vn, in); hr < 0) return hr;
+                s.clsid = in.clsid; s.state_bits = in.state; s.state_mask = ~0u;
+                HRESULT hr = d->vt->set_info(d->vn, s);
+                return hr < 0 ? hr : cfb::STG_E_ACCESSDENIED;
+            }
             if (d->vt->find(d->vn, in.name, &x) >= 0 && reaches(me.get(), vt, vn, d->vt, x))
                 return in.type == cfb::T_STORAGE ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
         }
@@ -1062,11 +1105,11 @@ public:
                 if (!valid()) return cfb::STG_E_REVERTED;
                 src = child(vn);
             }
-            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at once, but not
+            /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at the first element, not
              * for a proxy to another thread (in_a_copy); around it when its class, its state and the elements before are set already) */
-            Copied *c = copying(src, no_stg);
+            Copied *c = copying(src);
             HRESULT hr;
-            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); c->in(nullptr); }
+            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); left(c); }
             copied(c);
             return hr;
         }
@@ -1106,7 +1149,7 @@ public:
             }
             Copied *c = copying(src);
             HRESULT hr;
-            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); c->in(nullptr); }
+            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); left(c); }
             if (hr >= 0 && flags == 0) {
                 Lock l(doc);
                 hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
@@ -1278,6 +1321,10 @@ public:
     {
         if (!name) return cfb::STG_E_INVALIDPOINTER;
         if (!elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* before the access check (Win11 26100) */
+        return after_copies([&] { return destroy_element(name); });
+    }
+    HRESULT destroy_element(const WCHAR *name)
+    {
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
@@ -1329,7 +1376,7 @@ public:
         GUID g = *pc;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
-        if (!can_write(mode) || in_a_copy()) return cfb::STG_E_ACCESSDENIED;   /* (the first call of a copy, so nothing is changed) */
+        if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         cfb::InfoSet s;
         s.clsid = (const uint8_t *)&g;
         return vt->set_info(vn, s);

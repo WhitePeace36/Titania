@@ -181,7 +181,7 @@ static void around(int transacted, int foreign)
 }
 
 /* a wrapper that answers Stat itself hides where it leads: into the source of the copy, which then replaced its own streams (golden:
- * the stream is gone). Recorded for storages that can be seen (sweep218, group storage): 80030005, nothing changed */
+ * the stream is gone). Recorded for storages that can be seen (sweep218, group storage): 80030005, no element changed (the class of a child: sweep256) */
 static HRESULT WINAPI w_ownstat(IStorage *i, STATSTG *s, DWORD f) { (void)i; (void)f; memset(s, 0, sizeof *s); s->type = STGTY_STORAGE; return S_OK; }
 static void hidden(int transacted)
 {
@@ -197,17 +197,19 @@ static void hidden(int transacted)
         memset(&st, 0, sizeof st); memset(&sb, 0, sizeof sb); IStorage_Stat(a, &st, STATFLAG_NONAME); if (b) IStorage_Stat(b, &sb, STATFLAG_NONAME);
         CHECK(h == STG_E_ACCESSDENIED, "%s, hidden, %d = %08lx", how[k], transacted, (unsigned long)h);
         x = b ? op(b, L"child", 0) : NULL; if (!x && b) x = op(b, L"new", 0);
-        CHECK(is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", "-") && !x && IsEqualGUID(&st.clsid, &mark) && IsEqualGUID(&sb.clsid, &GUID_NULL), "%s, hidden, %d: the source has changed", how[k], transacted);
+        CHECK(is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", "-") && !x && IsEqualGUID(&st.clsid, &mark) && IsEqualGUID(&sb.clsid, k ? &mark : &GUID_NULL), "%s, hidden, %d: the source has changed", how[k], transacted);
         if (x) IStorage_Release(x);
         if (b) IStorage_Release(b);
     }
-    /* without its storages the source does not lead into its own child: copied, as with ole32's own IStorage; onto itself still refused */
-    for (k = 0; k < 4; k++) {
-        IID stg = IID_IStorage; b = op(a, L"child", 0); w.in = k & 2 ? a : b; vtbl.Stat = k & 1 ? w_ownstat : w_stat;
-        h = IStorage_CopyTo(a, 1, &stg, NULL, &w.iface); memset(&sb, 0, sizeof sb); if (b) IStorage_Stat(b, &sb, STATFLAG_NONAME);
-        CHECK(h == (k & 2 ? STG_E_ACCESSDENIED : S_OK), "CopyTo %s without storages, %s, %d = %08lx", k & 2 ? "onto itself" : "into its own child", k & 1 ? "hidden" : "seen", transacted, (unsigned long)h);
-        CHECK(is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", k & 2 ? "-" : "text") && IsEqualGUID(&sb.clsid, k & 2 ? &GUID_NULL : &mark), "CopyTo without storages, %d %d: wrong elements", k, transacted);
-        if (b) { IStorage_DestroyElement(b, L"s"); IStorage_SetClass(b, &GUID_NULL); IStorage_Release(b); }
+    /* recorded (sweep256, inside.*, 36 rows): refused whatever is left out, at the first element; the class id goes before it */
+    for (k = 0; k < 18; k++) {
+        static const char *const to[] = { "the child", "a wrapper of the child", "a wrapper of the child with its own Stat", "itself", "a wrapper of itself", "a wrapper of itself with its own Stat" }, *const less[] = { "nothing", "storages", "streams" };
+        IID iid = k / 6 == 2 ? IID_IStream : IID_IStorage; int child = k % 6 < 3; b = op(a, L"child", 0); HR(IStorage_SetClass(b, &GUID_NULL), S_OK); w.in = child ? b : a; vtbl.Stat = k % 3 == 2 ? w_ownstat : w_stat;
+        h = IStorage_CopyTo(a, k >= 6, k >= 6 ? &iid : NULL, NULL, k % 3 ? &w.iface : w.in); memset(&st, 0, sizeof st); memset(&sb, 0, sizeof sb); IStorage_Stat(a, &st, STATFLAG_NONAME); IStorage_Stat(b, &sb, STATFLAG_NONAME);
+        x = op(b, L"child", 0); CHECK(h == STG_E_ACCESSDENIED && is(a, L"s", "text") && is(b, L"in", "inner") && is(b, L"s", "-") && !x, "CopyTo into %s without %s, %d = %08lx, or an element was copied", to[k % 6], less[k / 6], transacted, (unsigned long)h);
+        CHECK(IsEqualGUID(&st.clsid, &mark) && IsEqualGUID(&sb.clsid, child ? &mark : &GUID_NULL), "CopyTo into %s without %s, %d: class of the source %lx, of the child %lx", to[k % 6], less[k / 6], transacted, st.clsid.Data1, sb.clsid.Data1);
+        if (x) IStorage_Release(x);
+        IStorage_Release(b);
     }
     IStorage_Release(a); IStorage_Release(root);
 }
@@ -497,11 +499,60 @@ static void full_overwrite(int transacted, int small)
     }
     IStorage_Release(t); IStorage_Release(root); free(d.p); d.p = NULL; free(c.p); c.p = NULL;
 }
+/* A is copied into the program's IStorage, which stops in CreateStream or in Write; meanwhile another thread destroys or replaces A in
+ * its parent. DestroyElement recorded (sweep256, during.*.parent.DestroyElement(source)): it waits until the copy has ended, both give 0
+ * and the copy is whole. CreateStream and CreateStorage in its place: ours, the same. How 3, ours: the copying thread is ended (on
+ * Windows nobody comes back then). The program's object itself, on the copying thread, never waits, not for another copy either */
+typedef struct { wrapped w; IStorage *up, *from; const WCHAR *other; HANDLE in, go; HRESULT own, copy; int place; LONG once; } stops;
+static stops *g_stops; static IStreamVtbl st_vtbl; static HRESULT g_op;
+static void stop_here(stops *s, int place) { if (s->place == place && !InterlockedExchange(&s->once, 1)) { s->own = IStorage_DestroyElement(s->up, s->other); SetEvent(s->in); WaitForSingleObject(s->go, 10000); } }
+static HRESULT WINAPI st_write(IStream *i, const void *b, ULONG n, ULONG *put) { stop_here(g_stops, 1); return sk_vtbl.Write(i, b, n, put); }
+static HRESULT WINAPI w_stops(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStream **o)
+{
+    static sink k; HRESULT h; stop_here((stops *)i, 0); h = w_mkstm(i, n, m, a, b, o); if (h || !((stops *)i)->place) return h;
+    memset(&k, 0, sizeof k); st_vtbl = sk_vtbl; st_vtbl.Write = st_write; k.iface.lpVtbl = &st_vtbl; k.refs = 1; k.in = *o; *o = &k.iface; return h;
+}
+static DWORD WINAPI st_copy(void *p) { stops *s = p; s->copy = IStorage_CopyTo(s->from, 0, NULL, NULL, &s->w.iface); return 0; }
+static HANDLE st_start(stops *s, IStorage *up, IStorage *from, const WCHAR *other, int place)
+{
+    static IStorageVtbl vtbl; HANDLE t; vtbl = w_vtbl; vtbl.CreateStream = w_stops; memset(s, 0, sizeof *s); s->w.iface.lpVtbl = &vtbl; s->w.in = docfile(); s->up = up; s->from = from; s->other = other; s->place = place; s->own = s->copy = 1;
+    s->in = CreateEventW(NULL, TRUE, FALSE, NULL); s->go = CreateEventW(NULL, TRUE, FALSE, NULL); t = CreateThread(NULL, 0, st_copy, s, 0, NULL); CHECK(!WaitForSingleObject(s->in, 5000), "the copy does not come to the program's object, or that waits"); return t;
+}
+static void st_end(stops *s, HANDLE t) { CHECK(!WaitForSingleObject(t, 5000), "the copy does not end"); CloseHandle(t); CloseHandle(s->in); CloseHandle(s->go); IStorage_Release(s->w.in); }
+static DWORD WINAPI st_op(void *p)
+{
+    int how = *(int *)p; IStream *s = NULL; IStorage *n = NULL;
+    g_op = how == 1 ? IStorage_CreateStream(g_root, L"A", STGM_CREATE | RW_EX, 0, 0, &s) : how == 2 ? IStorage_CreateStorage(g_root, L"A", STGM_CREATE | RW_EX, 0, 0, &n) : IStorage_DestroyElement(g_root, L"A");
+    if (s) IStream_Release(s);
+    if (n) IStorage_Release(n);
+    return 0;
+}
+static void meanwhile(int transacted, int place, int how)
+{
+    static const char *const what[] = { "DestroyElement", "CreateStream", "CreateStorage", "DestroyElement, thread ended" }; static stops s; IStorage *a, *c; STATSTG st; HANDLE t, u; HRESULT h; int late;
+    g_root = docfile(); a = mk(g_root, L"A"); put(a, L"s1", "first"); put(a, L"s2", "second"); put(a, L"s3", "third"); c = mk(a, L"c"); IStorage_Release(c); IStorage_Release(a); a = op(g_root, L"A", transacted ? STGM_TRANSACTED : 0);
+    g_stops = &s; g_op = 1; u = st_start(&s, g_root, a, L"A", place); CHECK(s.own == STG_E_ACCESSDENIED, "%s: DestroyElement on the copying thread = %08lx", what[how], (unsigned long)s.own);
+    t = CreateThread(NULL, 0, st_op, &how, 0, NULL); late = WaitForSingleObject(t, 50) == WAIT_TIMEOUT;
+    if (how == 3) TerminateThread(u, 9); else SetEvent(s.go);
+    CHECK(!WaitForSingleObject(t, 5000), "%s: never ends", what[how]); CloseHandle(t);
+    if (how != 3) { WaitForSingleObject(u, 5000); c = op(s.w.in, L"c", 0); CHECK(s.copy == S_OK && is(s.w.in, L"s1", "first") && is(s.w.in, L"s2", "second") && is(s.w.in, L"s3", "third") && c, "%s, %d %d: CopyTo = %08lx, or the copy is not whole", what[how], transacted, place, (unsigned long)s.copy); if (c) IStorage_Release(c); }
+    h = IStorage_Stat(a, &st, STATFLAG_NONAME);
+    CHECK(late && g_op == S_OK && h == STG_E_REVERTED, "%s, %d %d: %s, = %08lx, Stat of the source = %08lx", what[how], transacted, place, late ? "waited" : "did not wait", (unsigned long)g_op, (unsigned long)h);
+    st_end(&s, u); IStorage_Release(a); IStorage_Release(g_root);
+}
+static void two_copies(void)
+{
+    static stops s, o; IStorage *root = docfile(), *a = mk(root, L"A"), *b = mk(root, L"B"); HANDLE t, u; put(a, L"s", "a"); put(b, L"s", "b");
+    u = st_start(&o, root, b, L"B", 0); t = st_start(&s, root, a, L"B", 0); CHECK(s.own == STG_E_ACCESSDENIED, "DestroyElement of what another thread copies, on a copying thread = %08lx", (unsigned long)s.own);
+    SetEvent(s.go); SetEvent(o.go); WaitForSingleObject(t, 5000); WaitForSingleObject(u, 5000); CHECK(!s.copy && !o.copy && is(s.w.in, L"s", "a") && is(o.w.in, L"s", "b"), "two copies = %08lx, %08lx", (unsigned long)s.copy, (unsigned long)o.copy);
+    st_end(&s, t); st_end(&o, u); IStorage_Release(a); IStorage_Release(b); IStorage_Release(root);
+}
 static void storage(void)
 {
     int k; for (k = 0; k < 4; k++) around(k & 1, k >> 1);
     hidden(0); hidden(1);
-    thrown(); ended();
+    thrown(); ended(); for (k = 0; k < 7; k++) meanwhile(k < 4 && k & 1, k < 4 && k >> 1, k < 4 ? 0 : k - 3);
+    two_copies();
     streams(); full_disk(); for (k = 0; k < 4; k++) full_overwrite(k & 1, k >> 1);
     short_move();
 }
