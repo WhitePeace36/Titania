@@ -39,6 +39,7 @@
 using namespace tt_mfattr;
 
 /* private IIDs: Titania's own objects behind interface pointers */
+TT_GUID(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, 0x5ad914d2, 0x9b45, 0x4a8d, 0xa2, 0xc0, 0x81, 0xd1, 0xe5, 0xb, 0xfb, 0x7);
 TT_GUID(IID_TtTopologyNode, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x01);
 TT_GUID(IID_TtTopology, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x02);
 TT_GUID(IID_TtPresentationClock, 0x9a4e1f60, 0x6c52, 0x4d1b, 0x8e, 0x0a, 0x52, 0x31, 0x77, 0x0c, 0x6d, 0x03);
@@ -2831,7 +2832,8 @@ public:
     HRESULT pending_start_status_ = S_OK;
     LONGLONG start_pos_ = 0;
     PROPVARIANT pending_pos_ = {};
-    bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false, source_eop_ = false;
+    bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false, source_eop_ = false, eop_sent_ = false;
+    bool notify_time_ = false;   /* a topology was set: its first start sends MESessionNotifyPresentationTime */
     bool attached_ = false, sinks_clocked_ = false, sinks_listening_ = false;
     bool pending_init_rate_ = false;
     float pending_init_rate_val_ = 1.0f;
@@ -3014,7 +3016,7 @@ public:
         sinks_clocked_ = false;
         sinks_listening_ = false;
         pending_init_rate_ = false;
-        source_eop_ = false;
+        source_eop_ = eop_sent_ = notify_time_ = false;
         tt_mf_ifaces::session_ext_set_topology(ext_, nullptr);
         std::vector<ComRef<IMFMediaSource_>> old_sources;
         std::vector<ComRef<IMFMediaSink_>> old_sinks;
@@ -3449,15 +3451,18 @@ public:
     void check_end()
     {
         if (ended_ || exec_state_ != STARTED || pending_ != P_NONE || branches_.empty()) return;
-        bool any_failed = false;
+        bool over = source_eop_, all_done = true, all_eos = true;
         for (auto &b : branches_) {
-            if (!b.done) return;
-            if (b.failed) any_failed = true;
+            if (b.failed) over = true;
+            if (!b.done) all_done = false;
+            if (!b.source_eos) all_eos = false;
         }
-        if (!source_eop_ && !any_failed) return;
+        if (!over || !(all_done || all_eos)) return;
+        if (!eop_sent_) session_event(MEEndOfPresentation, S_OK);   /* the sources are over, the clock still runs (recorded on Windows 11) */
+        eop_sent_ = true;
+        if (!all_done) return;
         ended_ = true;
-        source_eop_ = false;
-        session_event(MEEndOfPresentation, S_OK);
+        source_eop_ = eop_sent_ = false;
         topology_status(MF_TOPOSTATUS_ENDED);
         clock_->Stop();
         for (const auto &s : sources_) { tt::AppCall app; s.get()->Stop(); }
@@ -3625,6 +3630,7 @@ public:
             if (exec_state_ == STOPPED && pending_ != P_START && pending_ != P_PREROLL) break;   /* from before a Stop */
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
+            check_end();
             if (pending_ == P_SINK_START && pending_count_ <= 0) maybe_emit_session_started();
             break;
         }
@@ -3881,6 +3887,15 @@ public:
         first_start_ = false;
         IMFMediaEvent_ *e;
         static const GUID null = {};
+        if (notify_time_ && status >= 0) {
+            notify_time_ = false;
+            tt_mf_create_media_event(MESessionNotifyPresentationTime, null, S_OK, nullptr, &e);
+            e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME, (UINT64)start_pos_);
+            e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
+            e->SetUINT64(MF_EVENT_START_PRESENTATION_TIME_AT_OUTPUT_, (UINT64)start_pos_);
+            queue_->QueueEvent(e);
+            e->Release();
+        }
         tt_mf_create_media_event(MESessionStarted, null, status, nullptr, &e);
         e->SetUINT64(MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
         queue_->QueueEvent(e);
@@ -4075,7 +4090,7 @@ public:
                 b.reset();
                 b.sink_requests = 0;
             }
-            source_eop_ = false;
+            source_eop_ = eop_sent_ = false;
             first_start_ = true;
             session_event(MESessionStopped, status);
         } else if (p == P_CLOSE) {
@@ -4140,6 +4155,7 @@ public:
                 { tt::ScopedLock lk(lock_); topo_ = t; }
                 tt_mf_ifaces::session_ext_set_topology(ext_, t);
                 hr = build(t);
+                notify_time_ = hr >= 0;
                 if (hr < 0) teardown();
             }
             PROPVARIANT pv; memset(&pv, 0, sizeof pv);
@@ -4242,7 +4258,7 @@ public:
                 session_event(MESessionStarted, S_OK);
                 break;
             }
-            if (has_pos || exec_state_ == STOPPED || first_start_) source_eop_ = false;
+            if (has_pos || exec_state_ == STOPPED || first_start_) source_eop_ = eop_sent_ = false;
             if (seek_) {
                 pending_ = P_SEEK_STOP;
                 pending_count_ = (int)sources_.size();
