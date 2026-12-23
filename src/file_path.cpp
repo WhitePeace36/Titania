@@ -461,7 +461,7 @@ static bool sd_denies_dir_write(const void *sa)
     }
     return true;
 }
-static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
+static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nullptr)   /* made: the new directory */
 {
     tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
     const DWORD refused = own.check(sa);
@@ -512,6 +512,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
     else {
         struct stat nst{};
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
+        if (made) *made = nst;
         tt_ci_cache_invalidate_dir(u);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
         if (refused || sd_denies_dir_write(sa)) chmod(u, 0555);
@@ -520,8 +521,8 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa)
     free(u);
     return r;
 }
-BOOL tt_dir_create_w(const WCHAR *p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
-static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa); }
+BOOL tt_dir_create_w(const WCHAR *p, void *sa, struct stat *made) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa, made); free(a); return r; }
+static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa, nullptr); }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
 
 /* "\\.\" / "\\?\", also written with '/' ("//./nul", "\\?\NUL") */

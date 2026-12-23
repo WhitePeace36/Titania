@@ -9354,3 +9354,7 @@ src/sync.cpp                   ^test_sd_kept_1440\b
 src/process.cpp                ^test_sd_kept_1440\b
 tests/test_sd_kept_1440.c      ^test_sd_kept_1440\b
 src/util/sd_tail.h             ^(wave_1365_sd_dacl_ipc_sibs|wave_1361_xproc_section_sd)\b
+src/file.cpp                   ^test_dir_creator_1440\b
+src/file_path.cpp              ^test_dir_creator_1440\b
+src/ntdll.cpp                  ^test_dir_creator_1440\b
+tests/test_dir_creator_1440.c  ^test_dir_creator_1440\b

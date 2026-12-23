@@ -547,8 +547,9 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
 static inline void set_file_win_err(DWORD err) { set_file_err(err, win32_to_file_ntstatus(err)); }
 
 /* refused (ERROR_PRIVILEGE_NOT_HELD for the creator's SACL): 1: a file that exists is opened, none is made; 2: that is
- * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*) */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0);
+ * refused too, after the errors of its name (sweep190, q1440.exists.CreateFileW.*)
+ * made: a directory this call has just made (NtCreateFile): its descriptor is not asked, a creator gets the access it wants */
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow = false, int refused = 0, const struct stat *made = nullptr);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     return create_file_impl(wpath, acc, share, disp, flags, true);
@@ -564,7 +565,7 @@ static bool local_name_is_file(const char *dn)
 }
 /* nofollow (OBJ_DONT_REPARSE): the last component is opened with O_NOFOLLOW, so a link swapped in after NtCreateFile's
  * check fails the open (STATUS_REPARSE_POINT_ENCOUNTERED) instead of being followed; Titania's own aliases still open */
-static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused)
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc, bool nofollow, int refused, const struct stat *made)
 {
     const bool no_new = refused && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING;
     auto not_made = [&](const char *path) {
@@ -937,7 +938,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     /* SIB-SD-11: enforce user.wine.sd xattr DACL (including real owner defaults & TT_SD_DYNAMIC inheritance) on existing opens. */
-    if (existed && !created_dir && acc) {
+    if (existed && !created_dir && acc && !(made && made->st_ino == st.st_ino && made->st_dev == st.st_dev)) {
         extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
         DWORD sd_g = 0;
         if (DWORD se = tt_file_xattr_access_check(up, S_ISDIR(st.st_mode), acc, &sd_g)) {
@@ -1128,10 +1129,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
 
 /* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
  * existing one ignores it, as on Windows); an invalid descriptor fails before anything is made */
-static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc = true, bool nofollow = false);
-HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow)
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc = true, bool nofollow = false, const struct stat *made = nullptr);
+HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made)
 {
-    return create_file_sa(n, a, s, sa, d, f, strict_trunc, nofollow);
+    return create_file_sa(n, a, s, sa, d, f, strict_trunc, nofollow, made);
 }
 static bool is_console_handle_for_nt_fwd(HANDLE h)
 {
@@ -1214,7 +1215,7 @@ static __attribute__((noinline)) WINAPI HANDLE create_file_via_nt(void *fn, cons
         tt_set_last_error(0);
     return sc->h;
 }
-static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow)
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made)
 {
     int refused = 0;
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
@@ -1223,7 +1224,7 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
             refused = tt_sa_refuses_new(e, sa) ? 1 : 2;
         }
     }
-    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused);
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc, nofollow, refused, made);
     if (__builtin_expect(tt_frame_trace, 0)) tt_frame_count(h == INVALID_HANDLE_VALUE ? TT_CALL_OPEN_FAILED : TT_CALL_OPEN);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();

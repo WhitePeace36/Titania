@@ -925,7 +925,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 }
             }
             else {
-                extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);
+                extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made);
                 std::string w = "\\\\.\\pipe\\" + pipe;
                 struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, NULL, (oac.Attributes & 2) != 0 };
                 DWORD f = (opts & 0x30) ? 0 : 0x40000000 /* FILE_FLAG_OVERLAPPED */;
@@ -934,7 +934,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     DWORD level; memcpy(&level, q + 4, 4);
                     f |= 0x00100000u | (level & 3) << 16 | (q[8] ? 0x00040000u : 0) | (q[9] ? 0x00080000u : 0);
                 }
-                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false, false);
+                h = tt_file_create_sa(w.c_str(), access, share, &sa, 3, f, false, false, nullptr);
                 if (h == (HANDLE)(LONG_PTR)-1) {
                     DWORD e = tt_get_last_error();
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
@@ -1046,9 +1046,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
     }
-    extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow);
+    extern HANDLE tt_file_create_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc, bool nofollow, const struct stat *made);
     extern DWORD tt_file_get_attrs_w(const WCHAR *p);
-    extern BOOL tt_dir_create_w(const WCHAR *p, void *sa);
+    extern BOOL tt_dir_create_w(const WCHAR *p, void *sa, struct stat *made);
     static const DWORD win_disp[6] = { 2 /* SUPERSEDE: CREATE_ALWAYS */, 3 /* OPEN: OPEN_EXISTING */, 1 /* CREATE: CREATE_NEW */,
                                        4 /* OPEN_IF: OPEN_ALWAYS */, 5 /* OVERWRITE: TRUNCATE_EXISTING */, 2 /* OVERWRITE_IF: CREATE_ALWAYS */ };
     /* a device ("\\.\C:", "\\.\PhysicalDrive0", the volume "\\?\Volume{G}" without '\'): exists, its driver (CreateFileW,
@@ -1077,8 +1077,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if (opts & 0x200000) flags |= 0x00200000; /* FILE_OPEN_REPARSE_POINT: FILE_FLAG_OPEN_REPARSE_POINT (a link itself) */
     /* ObjectAttributes' security descriptor: what a new file or directory keeps */
     struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0 };
+    struct stat made = {};
     if ((opts & 0x1) && !exists && (disp == 2 || disp == 3)) {   /* create a directory */
-        if (!tt_dir_create_w((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL)) return io->Status = win32_to_status(tt_get_last_error());
+        if (!tt_dir_create_w((const WCHAR *)path.c_str(), sa.sd ? &sa : NULL, &made)) return io->Status = win32_to_status(tt_get_last_error());
         disp = 1;
         sa.sd = NULL;   /* kept already */
     }
@@ -1092,7 +1093,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     NTSTATUS_ saved_last_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = 0;
     std::string upath = utf8(path);
-    HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false, (oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) != 0);
+    HANDLE h = tt_file_create_sa(upath.c_str(), access, share, (sa.sd || sa.inherit) ? &sa : NULL, win_disp[disp], flags, false, (oac.Attributes & 0x1000 /* OBJ_DONT_REPARSE */) != 0, made.st_ino ? &made : nullptr);
     NTSTATUS_ cf_st = has_teb ? TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) : 0;
     if (has_teb) TEB_FIELD(NTSTATUS_, TT_64 ? 0x1250 : 0xBF4) = saved_last_st;
     if (h == (HANDLE)(LONG_PTR)-1) {
