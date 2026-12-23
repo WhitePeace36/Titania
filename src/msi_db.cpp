@@ -745,6 +745,15 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
             }
         }
     } lg{ this };
+    /* the database to write: may it be written? An old one is not cut here (the commit replaces it whole) */
+    auto claim = [this](const std::string &p) {
+        int fd = ::open(p.c_str(), O_WRONLY | O_CLOEXEC);
+        created_new = fd < 0 && errno == ENOENT;
+        if (created_new) fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        close(fd);
+        return dirty = true;
+    };
     bool in_write = (m != 0 && out_path.empty());
     std::string ik = canonical_db_key(unix_path);
     if (!db_lock_acquire(ik, in_write)) return E_OPEN_FAILED;
@@ -765,10 +774,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         memcpy(clsid, pkg, 16);
         dirty = true;
         if (m == 3) {
-            int fd = ::open(unix_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (fd < 0) return E_OPEN_FAILED;
-            close(fd);
-            created_new = true;
+            if (!claim(unix_path)) return E_OPEN_FAILED;
         }
         lg.ok = true;
         return ERROR_SUCCESS;
@@ -782,10 +788,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         if (stg.fd >= 0 && !fstat(stg.fd, &in_st) && !stat(out_path.c_str(), &out_st) &&
             in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino)
             return E_OPEN_FAILED;
-        int fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0) return E_OPEN_FAILED;
-        close(fd);
-        created_new = true;
+        if (!claim(out_path)) return E_OPEN_FAILED;
     }
     memcpy(clsid, stg.root_clsid(), 16);
     std::map<ustr, uint32_t> tstreams;

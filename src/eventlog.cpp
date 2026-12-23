@@ -735,7 +735,7 @@ static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
     if (!ok) {   /* no half backup, which would also make the next try fail with ERROR_ALREADY_EXISTS */
         static void *s_del;
         ((BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_del, "kernel32", "DeleteFileW"))((const WCHAR *)backup);
-        tt_set_last_error(e == 112 /* ERROR_DISK_FULL */ ? e : 29 /* ERROR_WRITE_FAULT */);
+        tt_set_last_error(e == 112 /* ERROR_DISK_FULL */ ? e : 29 /* ERROR_WRITE_FAULT */);   /* (inferred) */
         return FALSE;
     }
     return TRUE;

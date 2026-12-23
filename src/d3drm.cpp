@@ -2837,7 +2837,7 @@ public:
                 x += (i + 1 < lfs.size()) ? ",\r\n" : ";\r\n";
             }
             x += "}\r\n";
-            return tt_save_file(wpath.c_str(), x.data(), x.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;
+            return tt_save_file(wpath.c_str(), x.data(), x.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;   /* (inferred) */
         }
         HRESULT WINAPI Scale(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->scale_impl(x, y, z); }
         HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
@@ -3983,7 +3983,7 @@ public:
                 }
             }
             text += ";;\r\n }\r\n}\r\n";
-            return tt_save_file(wpath.c_str(), text.data(), text.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;
+            return tt_save_file(wpath.c_str(), text.data(), text.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;   /* (inferred) */
         }
     } i2;
 

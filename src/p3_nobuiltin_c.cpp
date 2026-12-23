@@ -5097,7 +5097,7 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
     }
     DWORD e = tt_save_file(fname.c_str(), wire.data(), wire.size());
-    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;
+    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 
 static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
@@ -5156,7 +5156,7 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
         }
     }
     DWORD e = tt_save_file(fname.c_str(), text.data(), text.size());
-    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;
+    return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 
 /* Registry thunk helpers (all via WINAPI tt_cached_builtin -> zero XMM spills) */

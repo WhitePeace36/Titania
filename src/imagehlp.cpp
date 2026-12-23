@@ -900,7 +900,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
         int e = tt_file_grow(fd, fsize, end);
         if (!e) return true;
         if (ftruncate(fd, (off_t)fsize) != 0) {}
-        tt_set_last_error(tt_errno_to_win(e));
+        tt_set_last_error(tt_errno_to_win(e));   /* (inferred) */
         return false;
     };
 
@@ -2476,7 +2476,7 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
 
     if (DWORD e = tt_save_file(out_win.c_str(), dbg_blob.data(), dbg_blob.size()))
-        return abort_unmod(e == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : e);
+        return abort_unmod(e == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : e);   /* (inferred) */
 
     if (!(Flags & SPLITSYM_SYMBOLPATH_IS_SRC_)) {
         uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);

@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/dib.h"
+#include "util/file_save.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
@@ -1014,6 +1015,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
         if (!unix_path) return AVIERR_FILEOPEN_;
     }
 
+    /* (inferred, as the other AVIERR_FILEOPEN for a file held without sharing) */
+    if (unix_path && tt_save_share_check(unix_path)) { free(unix_path); return AVIERR_FILEOPEN_; }
     MutexGuard lk(&parent_->mutex_);
     if (!pszFileName) {
         if (!parent_->writable_ || parent_->fd_ < 0) return AVIERR_READONLY_;
@@ -1199,7 +1202,7 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
     else if (write) oflags |= O_RDWR;
     else oflags |= O_RDONLY;
 
-    int fd = open(unix_path, oflags, 0666);
+    int fd = write && tt_save_share_check(unix_path) ? -1 : open(unix_path, oflags, 0666);
     if (fd < 0) {
         free(unix_path);
         return AVIERR_FILEOPEN_;
@@ -2046,7 +2049,14 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
             break;
         }
     }
-    if (!audio) return AVIERR_OK_;
+    if (!audio) {
+        if (ftruncate(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
+        if (out_fd == fd_) {
+            file_size_ = 0;
+            dirty_ = false;
+        }
+        return AVIERR_OK_;
+    }
 
     if (out_fd == fd_) {
         HRESULT mhr = materialize_chunks_locked();

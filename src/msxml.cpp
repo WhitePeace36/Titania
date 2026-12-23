@@ -8234,7 +8234,7 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             if (!save_bytes(&crlf)) return E_OUTOFMEMORY;
         }
         DWORD e = tt_save_file(dst.bstrVal, crlf.data(), crlf.size());
-        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* HRESULT_FROM_WIN32 */
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* HRESULT_FROM_WIN32 (inferred) */
     }
     if ((dst.vt == VT_UNKNOWN || dst.vt == VT_DISPATCH) && dst.punkVal) {
         if (!probe_com_slots3(dst.punkVal)) return E_INVALIDARG;

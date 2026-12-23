@@ -2992,7 +2992,7 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
 
     DWORD e = tt_save_file(bstrFileName, buf, got);
     free(buf);
-    return e ? E_FAIL : S_OK;
+    return e ? E_FAIL : S_OK;   /* (inferred) */
 }
 
 static WINAPI HANDLE tt_OleIconToCursor(HANDLE hinstExe, HANDLE hIcon)
@@ -5103,7 +5103,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
 
         if (tt_typelib_disk_path_loaded(file_path.c_str()))
             return (HRESULT)0x80070005; /* E_ACCESSDENIED */
-        return tt_save_file(file_path.c_str(), out.data(), out.size()) ? (HRESULT)0x80028CA2 /* TYPE_E_IOERROR (documented) */ : S_OK;
+        return tt_save_file(file_path.c_str(), out.data(), out.size()) ? (HRESULT)0x80028CA2 /* TYPE_E_IOERROR (documented, inferred) */ : S_OK;
     }
 };
 

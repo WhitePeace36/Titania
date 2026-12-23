@@ -1416,7 +1416,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
                 struct stat st;
                 if (parent.empty() || stat(parent.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
                     err = ERROR_PATH_NOT_FOUND;
-                else if (werr) err = werr;
+                else if (werr) err = werr;   /* (inferred) */
             }
             tt_set_last_error(err);
             return nullptr;
@@ -1469,7 +1469,7 @@ static WINAPI BOOL tt_CloseColorProfile(HANDLE h)
         }
     }
     DWORD e = flush_path.empty() ? 0 : tt_save_file((const WCHAR *)flush_path.c_str(), flush_data.data(), flush_data.size());
-    if (e) tt_set_last_error(e);
+    if (e) tt_set_last_error(e);   /* (inferred) */
     return !e;
 }
 
@@ -1866,7 +1866,7 @@ static WINAPI BOOL tt_InstallColorProfileW(LPCWSTR machine, LPCWSTR profile_name
     std::string dir;
     ensure_color_dir_exists(dir);
     DWORD e = tt_save_file((COLOR_DIR "\\" + basename_win(u.c_str())).c_str(), data.data(), data.size());
-    if (e) tt_set_last_error(e);
+    if (e) tt_set_last_error(e);   /* (inferred) */
     return !e;
 }
 

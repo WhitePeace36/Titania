@@ -1190,7 +1190,7 @@ bool write_file(const std::u16string &file, const bytes &d)
 {
     if (file.empty()) return true;
     DWORD e = tt_save_file((const WCHAR *)file.c_str(), d.data(), d.size());
-    if (e) tt_set_last_error(e);
+    if (e) tt_set_last_error(e);   /* (inferred) */
     return !e;
 }
 bool read_file(const WCHAR *file, bytes *out)

@@ -2369,7 +2369,7 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     std::string updated = update_desktop_ini_encryption(existing, disable);
     std::u16string ini_win = path + u"\\desktop.ini";
     DWORD e = tt_save_file((const WCHAR *)ini_win.c_str(), updated.data(), updated.size());
-    if (e) tt_set_last_error(e);
+    if (e) tt_set_last_error(e);   /* (inferred) */
     return !e;
 }
 

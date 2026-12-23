@@ -24,6 +24,7 @@
 #include "istream.h"
 #include "util/asf_bitrate.h"
 #include "util/com_box.h"
+#include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/unwind_lock.h"
 #include <errno.h>
@@ -3967,6 +3968,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
                 __atomic_store_n(&save_pct_, 100u, __ATOMIC_RELEASE);
                 return S_OK;
             }
+            if (DWORD e = tt_save_share_check(dst_path)) { free(dst_path); ::close(in_fd); return (HRESULT)(0x80070000u | e); }   /* (inferred) */
             int out_fd = ::open(dst_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
             free(dst_path);
             if (out_fd < 0) { ::close(in_fd); return E_FAIL; }

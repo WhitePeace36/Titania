@@ -8937,3 +8937,4 @@ tests/file_saves.sh            ^test_file_saves_1440\b
 tests/test_file_saves_1440.c   ^test_file_saves_1440\b
 src/wmvcore.cpp                ^test_file_saves_1440\b
 src/ntdll_rtl_str_ext.cpp      ^test_file_saves_1440\b
+src/msi_db.cpp                 ^test_file_saves_1440\b

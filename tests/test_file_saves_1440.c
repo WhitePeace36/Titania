@@ -4,7 +4,9 @@
  *                   WinINet cache index shared by processes
  *       full DIR    the same savers on a full disk: DIR is on a small file system of its own (tests/file_saves.sh)
  *       bench       1000 WritePrivateProfileString calls
- *       keys, cache child processes */
+ *       native DIR  another program of this system holds an flock on DIR\held.ini and DIR\held.xml until DIR\release
+ *                   exists; DIR\writeonly.xml may only be written (tests/file_saves.sh)
+ *       keys, cache, docs child processes */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
 #include <initguid.h>
@@ -432,6 +434,10 @@ static void test_full_wm(void)
         fill_disk();
         HRESULT hr = save(a, out);
         free_disk();
+        HANDLE h = CreateFileW(out, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        HRESULT held = save(a, out);
+        CloseHandle(h);
+        CHECK(FAILED(held) && holds(out, OLD, sizeof OLD - 1), "SaveFileAs over a file held without sharing: %#lx", (unsigned long)held);
         CHECK(FAILED(hr) && holds(out, OLD, sizeof OLD - 1), "SaveFileAs on a full disk: %#lx, or the old file is lost", (unsigned long)hr);
         CHECK(save(a, out) == S_OK && holds(out, wav, sizeof wav), "SaveFileAs");
         static BYTE big[60000];
@@ -613,6 +619,8 @@ static void test_ini(void)
     CHECK(holds(ini, big, n), "WritePrivateProfileString with a range of the file locked: content lost");
     DeleteFileW(ini);
 
+    CHECK(!WritePrivateProfileStringW(L"s", L"k", L"v", L"NUL") && GetLastError() == ERROR_INVALID_PARAMETER, "WritePrivateProfileString to NUL");
+
     /* same size, same write time (SetFileTime): still the new value */
     put(ini, "[s]\r\nk=1\r\n", 10);
     FILETIME c, ac, w;
@@ -629,6 +637,151 @@ static void test_ini(void)
     GetPrivateProfileStringW(L"s", L"k", L"", v, 64, ini);
     CHECK(!wcscmp(v, L"2"), "a changed .ini with its old write time: old value %ls", v);
     DeleteFileW(ini);
+}
+
+/* ---- two processes save one file at the same moment: it holds one of the two documents, whole ---- */
+#define DOCS 400
+static WCHAR g_docs[3][100008];
+static void make_docs(void)   /* 0: the file before; 1 differs from it from character 10 on, 2 from 50000 on */
+{
+    for (int d = 0; d < 3; d++) {
+        wcscpy(g_docs[d], L"<r>");
+        for (int i = 3; i < 100000; i++) g_docs[d][i] = d == 1 && i >= 10 ? 'b' : d == 2 && i >= 50000 ? 'c' : 'a';
+        wcscpy(g_docs[d] + 100000, L"</r>");
+    }
+}
+static IXMLDOMDocument *load_doc(int d)
+{
+    IXMLDOMDocument *x = NULL; VARIANT_BOOL ok = 0;
+    BSTR b = SysAllocString(g_docs[d]);
+    CHECK(CoCreateInstance(&CLSID_DOM60, NULL, CLSCTX_INPROC_SERVER, &IID_DOM, (void **)&x) == S_OK && IXMLDOMDocument_loadXML(x, b, &ok) == S_OK && ok, "document %d", d);
+    SysFreeString(b);
+    return x;
+}
+static HRESULT save_doc(IXMLDOMDocument *x, const WCHAR *path)
+{
+    VARIANT v; v.vt = VT_BSTR; v.bstrVal = SysAllocString(path);
+    HRESULT hr = IXMLDOMDocument_save(x, v);
+    SysFreeString(v.bstrVal);
+    return hr;
+}
+static HANDLE doc_event(int d, BOOL go) { WCHAR n[40]; swprintf(n, 40, L"FileSavesDoc%d%d", d, go); return CreateEventW(NULL, FALSE, FALSE, n); }
+static int child_docs(int d, const WCHAR *path)
+{
+    HANDLE go = doc_event(d, TRUE), done = doc_event(d, FALSE);
+    int bad = 0;
+    CoInitialize(NULL); make_docs();
+    IXMLDOMDocument *x = load_doc(d);
+    SetEvent(done);
+    for (int i = 0; i < DOCS; i++) {
+        if (WaitForSingleObject(go, 30000) != WAIT_OBJECT_0) return 2;
+        bad += save_doc(x, path) != S_OK;
+        SetEvent(done);
+    }
+    return bad != 0;
+}
+static void test_docs(void)
+{
+    WCHAR f[MAX_PATH], a[MAX_PATH + 32]; HANDLE pr[2], go[2], done[2]; BYTE *whole[3]; DWORD len[3]; int mixed = 0;
+    swprintf(f, MAX_PATH, L"%ls\\docs.xml", g_dir);
+    make_docs();
+    for (int d = 0; d < 3; d++) {
+        IXMLDOMDocument *x = load_doc(d);
+        CHECK(save_doc(x, f) == S_OK, "document %d", d);
+        whole[d] = slurp(f, &len[d]); IXMLDOMDocument_Release(x);
+    }
+    for (int i = 0; i < 2; i++) {
+        go[i] = doc_event(i + 1, TRUE); done[i] = doc_event(i + 1, FALSE);
+        swprintf(a, MAX_PATH + 32, L"docs %d \"%ls\"", i + 1, f); pr[i] = spawn(a);
+    }
+    CHECK(WaitForMultipleObjects(2, done, TRUE, 30000) == WAIT_OBJECT_0, "the two processes");
+    for (int i = 0; i < DOCS; i++) {
+        put(f, whole[0], len[0]);
+        SetEvent(go[i & 1]); SetEvent(go[!(i & 1)]);
+        if (WaitForMultipleObjects(2, done, TRUE, 30000) != WAIT_OBJECT_0) { CHECK(0, "round %d", i); break; }
+        mixed += !holds(f, whole[1], len[1]) && !holds(f, whole[2], len[2]);
+    }
+    CHECK(!mixed, "two processes saved one file: %d of %d times a mix of both documents", mixed, DOCS);
+    for (int i = 0; i < 2; i++) { finish(pr[i], "docs"); CloseHandle(go[i]); CloseHandle(done[i]); }
+    for (int d = 0; d < 3; d++) free(whole[d]);
+    DeleteFileW(f);
+}
+
+/* ---- a program of this system holds an flock on the files ---- */
+static void test_native(const WCHAR *dir)
+{
+    WCHAR ini[MAX_PATH], xml[MAX_PATH], p[MAX_PATH], v[64]; ULONGLONG t;
+    swprintf(ini, MAX_PATH, L"%ls\\held.ini", dir); swprintf(xml, MAX_PATH, L"%ls\\held.xml", dir);
+    t = GetTickCount64();
+    GetPrivateProfileStringW(L"old", L"keep", L"", v, 64, ini);
+    t = GetTickCount64() - t;
+    CHECK(!wcscmp(v, L"1") && t < 2000, "a read of an .ini another program holds: '%ls' after %lu ms", v, (unsigned long)t);
+    t = GetTickCount64();
+    BOOL ok = gle(WritePrivateProfileStringW(L"old", L"keep", L"2", ini));
+    t = GetTickCount64() - t;
+    CHECK(!ok && g_err == ERROR_SHARING_VIOLATION && t < 4000, "a write to it: %d, error %lu after %lu ms", ok, (unsigned long)g_err, (unsigned long)t);
+    t = GetTickCount64();
+    ok = save_xml(xml);
+    t = GetTickCount64() - t;
+    CHECK(!ok && g_err == 0x80070020 && t < 4000, "a save over such a file: %#lx after %lu ms", (unsigned long)g_err, (unsigned long)t);
+    CHECK(holds(ini, OLD, sizeof OLD - 1) && holds(xml, OLD, sizeof OLD - 1), "files held by another program changed");
+    swprintf(p, MAX_PATH, L"%ls\\release", dir); put(p, "", 0);
+    for (int i = 0; i < 100 && !(ok = WritePrivateProfileStringW(L"old", L"keep", L"2", ini)); i++) Sleep(20);
+    CHECK(ok && save_xml(xml), "saves once the files are free");
+    GetPrivateProfileStringW(L"old", L"keep", L"", v, 64, ini);
+    CHECK(!wcscmp(v, L"2"), "the new value: '%ls'", v);
+    swprintf(p, MAX_PATH, L"%ls\\writeonly.xml", dir);
+    CHECK(save_xml(p), "save over a write-only file: %#lx", (unsigned long)g_err);
+}
+
+/* ---- AVI files and installer databases ---- */
+static void test_avi_msi(void)
+{
+    HRESULT (WINAPI *aopen)(IAVIFile **, LPCWSTR, UINT, const CLSID *) = proc("avifil32", "AVIFileOpenW");
+    WCHAR p[MAX_PATH], q[MAX_PATH]; IAVIFile *f = NULL, *g = NULL; IPersistFile *pf = NULL; DWORD n = 1;
+    AVIFileInit();
+    swprintf(p, MAX_PATH, L"%ls\\src.avi", g_dir); swprintf(q, MAX_PATH, L"%ls\\dst.avi", g_dir);
+    CHECK(avi_make(p, 3, &f) == 0 && f->lpVtbl->QueryInterface(f, &IID_IPersistFile, (void **)&pf) == S_OK && put(q, OLD, sizeof OLD - 1), "AVI source");
+    HANDLE h = CreateFileW(q, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HRESULT hr = IPersistFile_Save(pf, q, FALSE), ho = aopen(&g, q, OF_CREATE | OF_WRITE, NULL);
+    if (g) AVIFileRelease(g);
+    CloseHandle(h);
+    CHECK(FAILED(hr) && FAILED(ho) && holds(q, OLD, sizeof OLD - 1), "AVI Save %#lx and AVIFileOpen OF_CREATE %#lx over a file held without sharing", (unsigned long)hr, (unsigned long)ho);
+    CHECK(IPersistFile_Save(pf, q, FALSE) == S_OK && !holds(q, OLD, sizeof OLD - 1), "AVI Save");
+    IPersistFile_Release(pf); AVIFileRelease(f); DeleteFileW(p); DeleteFileW(q);
+    /* a .wav without an audio stream has nothing to save: nothing of the old file is left */
+    swprintf(p, MAX_PATH, L"%ls\\src.wav", g_dir); swprintf(q, MAX_PATH, L"%ls\\dst.wav", g_dir);
+    put(q, OLD, sizeof OLD - 1); f = NULL; pf = NULL;
+    CHECK(aopen(&f, p, OF_CREATE | OF_WRITE, NULL) == 0 && f->lpVtbl->QueryInterface(f, &IID_IPersistFile, (void **)&pf) == S_OK, "empty .wav");
+    CHECK(IPersistFile_Save(pf, q, FALSE) == S_OK, "Save of an empty .wav");
+    free(slurp(q, &n));
+    CHECK(!n, "Save of an empty .wav left %lu bytes of the old file", (unsigned long)n);
+    IPersistFile_Release(pf); AVIFileRelease(f); AVIFileExit(); DeleteFileW(p); DeleteFileW(q);
+
+    /* a database made over a file, or saved to one, and closed without MsiDatabaseCommit: the file is still there */
+    UINT (WINAPI *mopen)(LPCWSTR, LPCWSTR, DWORD *) = proc("msi", "MsiOpenDatabaseW");
+    UINT (WINAPI *commit)(DWORD) = proc("msi", "MsiDatabaseCommit"), (WINAPI *mclose)(DWORD) = proc("msi", "MsiCloseHandle");
+    DWORD db = 0;
+    swprintf(p, MAX_PATH, L"%ls\\a.msi", g_dir); swprintf(q, MAX_PATH, L"%ls\\b.msi", g_dir);
+    put(p, OLD, sizeof OLD - 1); put(q, OLD, sizeof OLD - 1);
+    CHECK(mopen(p, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db) == 0, "MSIDBOPEN_CREATE over a file");
+    mclose(db);
+    CHECK(holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE without a commit: the old file is lost");
+    CHECK(mopen(p, (LPCWSTR)3, &db) == 0 && commit(db) == 0, "MSIDBOPEN_CREATE and commit");
+    mclose(db);
+    free(slurp(p, &n));
+    CHECK(n > 512, "the committed database has %lu bytes", (unsigned long)n);
+    CHECK(mopen(p, q, &db) == 0, "MsiOpenDatabase with an output database");
+    mclose(db);
+    CHECK(holds(q, OLD, sizeof OLD - 1), "an output database without a commit: the old file is lost");
+    CHECK(mopen(p, q, &db) == 0 && commit(db) == 0, "output database and commit");
+    mclose(db);
+    CHECK(!holds(q, OLD, sizeof OLD - 1), "the committed output database");
+    DeleteFileW(q);
+    CHECK(mopen(q, (LPCWSTR)3, &db) == 0, "MSIDBOPEN_CREATE");
+    mclose(db);
+    CHECK(GetFileAttributesW(q) == INVALID_FILE_ATTRIBUTES, "a new database without a commit stayed");
+    DeleteFileW(p); DeleteFileW(q);
 }
 
 /* ---- the font in a stream and in a property bag ---- */
@@ -817,17 +970,21 @@ int main(void)
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc > 3 && !wcscmp(argv[1], L"keys")) return child_keys(_wtoi(argv[2]), argv[3]);
     if (argc > 2 && !wcscmp(argv[1], L"cache")) return child_cache(argv[2]);
+    if (argc > 3 && !wcscmp(argv[1], L"docs")) return child_docs(_wtoi(argv[2]), argv[3]);
     CoInitialize(NULL);
     swprintf(g_dir, MAX_PATH, L"C:\\filesaves%lu", (unsigned long)GetCurrentProcessId());
     CHECK(CreateDirectoryW(g_dir, NULL), "folder");
     if (argc > 1 && !wcscmp(argv[1], L"bench")) bench();
     else if (argc > 2 && !wcscmp(argv[1], L"full")) { wcscpy(g_full, argv[2]); test_full(); test_full_wm(); }
+    else if (argc > 2 && !wcscmp(argv[1], L"native")) test_native(argv[2]);
     else {
         test_font();
         test_held();
         test_never_short();
         test_profiles();
         test_ini();
+        test_docs();
+        test_avi_msi();
         test_cache();
     }
     RemoveDirectoryW(g_dir);

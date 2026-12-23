@@ -4174,7 +4174,7 @@ std::string fl_escape_field(const ustr &s)
     return out;
 }
 
-/* 0 or the Win32 error */
+/* 0 or the Win32 error (that SetupInitializeFileLog and the others give it is inferred) */
 DWORD fl_save_locked(FileLog *fl)
 {
     if (!fl || fl->query_only || fl->path.empty() || !in_drive_c(fl->path)) return 0;

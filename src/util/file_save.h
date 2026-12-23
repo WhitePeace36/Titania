@@ -4,8 +4,12 @@
  * file plus rename would lose them; Titania's own files use tt_write_file_atomic). The old content is not cut before the
  * new one is written: a full disk leaves the old file, and a program killed meanwhile never leaves an empty one. */
 #include "titania.h"
+#include "flock_ns.h"
 #include <algorithm>
+#include <stdio.h>
 #include <string>
+#include <sys/stat.h>
+#include <time.h>
 
 /* from at on, all of data[0, len); 0 or the Win32 error */
 static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint64_t at)
@@ -22,22 +26,82 @@ static inline DWORD tt_save_tail(HANDLE h, const char *data, uint64_t len, uint6
     }
     return 0;
 }
-/* h (read and write access) holds old_len bytes, the first min(old_len, len) of them in old: afterwards it holds data.
- * 0, or the Win32 error with the old content put back. Only what differs is written, so a line added to a file cannot
- * damage the lines before it. */
+/* h holds old_len bytes, the first min(old_len, len) of them in old (null: h cannot be read): afterwards it holds data.
+ * 0, or the Win32 error with the old content put back. Only what differs is written, what is new past the old end first,
+ * so a full disk is met before an old byte is touched. */
 static inline DWORD tt_save_over(HANDLE h, const char *old, uint64_t old_len, const char *data, uint64_t len)
 {
     static void *s_eof;
     auto set_end = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_eof, "kernel32", "SetEndOfFile");
     uint64_t both = std::min(old_len, len);
-    uint64_t same = (uint64_t)(std::mismatch(old, old + both, data).first - old);
+    uint64_t same = old ? (uint64_t)(std::mismatch(old, old + both, data).first - old) : 0;
     if (same == len && len == old_len) same = 0;   /* nothing new: written all the same, for the write time */
-    DWORD e = tt_save_tail(h, data, len, same);
-    if (!e && (len >= old_len || set_end(h))) return 0;
-    if (!e) e = tt_get_last_error();
-    (void)tt_save_tail(h, old, both, same);   /* (its space is still the file's) */
-    if (old_len < len && !tt_save_tail(h, old, old_len, old_len)) (void)set_end(h);
+    bool touched = false, cut = true;
+    DWORD e = len > old_len ? tt_save_tail(h, data, len, old_len) : 0;
+    if (!e && same < both) { touched = true; e = tt_save_tail(h, data, both, same); }
+    if (!e && (len < old_len || same < both)) e = tt_save_tail(h, data, len, len);   /* (seeks) */
+    if (!e) {
+        if (set_end(h)) return 0;
+        e = tt_get_last_error();
+        cut = false;
+    }
+    DWORD r = !touched ? 0 : old ? tt_save_tail(h, old, both, same) : e;
+    if (len > old_len) {
+        DWORD r2 = tt_save_tail(h, data, old_len, old_len);   /* (seeks) */
+        if (!r2 && !set_end(h) && cut) r2 = tt_get_last_error();
+        if (!r) r = r2;
+    }
+    if (r) fprintf(stderr, "[titania:%d] a file could not be saved (error %u), and its old content could not be put back (error %u)\n",
+                   (int)getpid(), (unsigned)e, (unsigned)r);
     return e;
+}
+/* flock op on fd for at most ms: 0 (held or, on a file or file system without flock, not needed; *locked tells) or
+ * ERROR_SHARING_VIOLATION. Any program may hold one, so there is no waiting for its end. */
+static inline DWORD tt_save_flock(int fd, int op, int ms, bool *locked)
+{
+    struct stat st;
+    *locked = false;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const int64_t end = t.tv_sec * 1000000000ll + t.tv_nsec + ms * 1000000ll;
+    for (long ns = 50000;; ns = std::min(ns * 2, 1000000l)) {
+        if (!tt_flock_lock_ns(fd, op | LOCK_NB)) { *locked = true; return 0; }
+        if (errno != EWOULDBLOCK) return 0;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if (t.tv_sec * 1000000000ll + t.tv_nsec >= end) return 32;   /* ERROR_SHARING_VIOLATION (inferred) */
+        struct timespec nap = { 0, ns };
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        nanosleep(&nap, nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+    }
+}
+/* the file of h kept from other savers (tt_save_file and the .ini functions, in any process) from its read to its last
+ * write. An flock: the program's own LockFile ranges have nothing to do with it. unlock before h closes */
+struct tt_save_lock {
+    tt::Ref file;
+    bool locked = false;
+    int fd() const { return file->u.file.fd; }
+    DWORD lock(HANDLE h)
+    {
+        file = tt::handle(h, TT_OBJ_FILE);
+        return !file || fd() < 0 ? ERROR_INVALID_HANDLE : tt_save_flock(fd(), LOCK_EX, 1000, &locked);
+    }
+    void unlock()
+    {
+        if (locked) tt_flock_unlock_ns(fd());
+        locked = false;
+        file = tt::Ref();
+    }
+    ~tt_save_lock() { unlock(); }
+};
+/* may a file at a host path be opened for writing now, as another handle's share mode has it? 0 or the error; for
+ * savers that open it themselves. shortcut: checked, not kept, use CreateFileW where the race matters */
+extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
+static inline DWORD tt_save_share_check(const char *unix_path)
+{
+    struct stat st;
+    return stat(unix_path, &st) ? 0 : tt_share_check(st.st_dev, st.st_ino, 2 /* FILE_WRITE_DATA */, 7);
 }
 /* the file path (created if missing) holds data; 0 or the Win32 error */
 static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len)
@@ -47,20 +111,30 @@ static inline DWORD tt_save_file(const WCHAR *path, const void *data, size_t len
     auto size = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_cached_builtin(&s_size, "kernel32", "GetFileSizeEx");
     auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&s_read, "kernel32", "ReadFile");
     auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
-    HANDLE h = open(path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 7 /* denies others nothing */, nullptr, 4 /* OPEN_ALWAYS */,
-                    0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    auto open_with = [&](DWORD access) {
+        return open(path, access, 7 /* denies others nothing */, nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    };
+    bool readable = true;
+    HANDLE h = open_with(0xC0000000u /* GENERIC_READ | GENERIC_WRITE */);
+    if (h == INVALID_HANDLE_VALUE && tt_get_last_error() == ERROR_ACCESS_DENIED) {   /* a file that may only be written */
+        readable = false;
+        h = open_with(0x40000000u /* GENERIC_WRITE */);
+    }
     if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
     LONGLONG old_len = 0;
-    DWORD e = size(h, &old_len) ? 0 : tt_get_last_error();
+    tt_save_lock lk;
+    DWORD e = lk.lock(h);
+    if (!e && !size(h, &old_len)) e = tt_get_last_error();
     std::string old;
-    if (!e) old.resize((size_t)std::min<uint64_t>((uint64_t)old_len, len));
+    if (!e && readable) old.resize((size_t)std::min<uint64_t>((uint64_t)old_len, len));
     for (size_t got = 0; !e && got < old.size();) {
         DWORD n = 0;
         if (!read(h, &old[got], (DWORD)std::min<size_t>(old.size() - got, 1u << 30), &n, nullptr)) e = tt_get_last_error();
         else if (!n) { old.resize(got); old_len = (LONGLONG)got; }   /* cut by someone else meanwhile */
         got += n;
     }
-    if (!e) e = tt_save_over(h, old.data(), (uint64_t)old_len, (const char *)data, len);
+    if (!e) e = tt_save_over(h, readable ? old.data() : nullptr, (uint64_t)old_len, (const char *)data, len);
+    lk.unlock();
     close(h);
     return e;
 }

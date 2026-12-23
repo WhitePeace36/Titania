@@ -23,7 +23,6 @@
 #include "nls.h"
 #include "codepage.h"
 #include "util/file_save.h"
-#include "util/flock_ns.h"
 #include "util/rwlock.h"
 #include <sys/stat.h>
 #include <wctype.h>
@@ -178,26 +177,10 @@ typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *h_t)(HANDLE);
 enum { GENERIC_READ_ = 0x80000000u, GENERIC_WRITE_ = 0x40000000u, FILE_SHARE_RW_ = 3, OPEN_ALWAYS_ = 4, FILE_ATTRIBUTE_NORMAL_ = 0x80 };
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-/* a file open for writing; lock() keeps other writers and readers of .ini files, in any process, out until it closes.
- * An flock: the program's own LockFile ranges have nothing to do with it (a file system without flock goes unlocked) */
-struct ini_handle {
+struct ini_handle {   /* a file open for writing, with its lock */
     HANDLE h = INVALID_HANDLE_VALUE;
-    tt::Ref file;
-    bool locked = false;
-    int fd() const { return file->u.file.fd; }
-    bool lock()
-    {
-        file = tt::handle(h, TT_OBJ_FILE);
-        if (!file || fd() < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-        locked = tt_flock_lock_ns(fd(), LOCK_EX) == 0;
-        return true;
-    }
-    ~ini_handle()
-    {
-        if (locked) tt_flock_unlock_ns(fd());
-        file = tt::Ref();
-        if (h != INVALID_HANDLE_VALUE) k32<h_t>("CloseHandle")(h);
-    }
+    tt_save_lock lk;
+    ~ini_handle() { lk.unlock(); if (h != INVALID_HANDLE_VALUE) k32<h_t>("CloseHandle")(h); }
 };
 }
 
@@ -467,7 +450,6 @@ static ws unquote(const ws &v)
     return v;
 }
 
-extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 /* the file for reading: missing, not a file or not readable now (another open denies reading, delete
  * pending) is an empty snapshot. Fresh hits run under ScopedRdLock; misses serialize per file off ini_rwlock. */
 static std::shared_ptr<const ini_file> load_read(const ws &file)
@@ -506,8 +488,9 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     if (!fp) return empty_ini_snap();
     struct stat st2;
     if (fstat(fileno(fp), &st2) || !S_ISREG(st2.st_mode)) { fclose(fp); return empty_ini_snap(); }
-    /* not while a writer is at it (half a file) */
-    bool locked = tt_flock_lock_ns(fileno(fp), LOCK_SH) == 0;
+    /* not while a writer is at it (half a file); but some other program's lock does not stop a read */
+    bool locked;
+    (void)tt_save_flock(fileno(fp), LOCK_SH, 200, &locked);
     if (fstat(fileno(fp), &st2)) st2.st_size = 0;
     std::string data(st2.st_size > 0 ? (size_t)st2.st_size : 0, '\0');
     size_t got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
@@ -530,8 +513,9 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
 static bool load_write_work(const ws &full, ini_handle &fh, ini_file &work, std::string &old)
 {
     struct stat st;
-    if (!open_ini(full, fh) || !fh.lock()) return false;
-    if (fstat(fh.fd(), &st)) { tt_set_last_error(tt_errno_to_win(errno)); return false; }
+    if (!open_ini(full, fh)) return false;
+    if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
+    if (fstat(fh.lk.fd(), &st)) { tt_set_last_error(tt_errno_to_win(errno)); return false; }
     old.assign(st.st_size > 0 ? (size_t)st.st_size : 0, '\0');
     DWORD n = 0;
     if (!old.empty() && !k32<rf_t>("ReadFile")(fh.h, &old[0], (DWORD)old.size(), &n, nullptr)) return false;

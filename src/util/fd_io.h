@@ -162,31 +162,3 @@ static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &
     ::close(fd);
     return true;
 }
-
-/* Open/create a regular file write-only without blocking on FIFOs, verify S_ISREG, and truncate (EINTR-safe). */
-static inline int tt_open_regular_wo(const char *path)
-{
-    if (!path) { errno = EINVAL; return -1; }
-    int fd;
-    do { fd = ::open(path, O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (::fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
-    if (!S_ISREG(st.st_mode)) { ::close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
-    int fr;
-    do { fr = ::ftruncate(fd, 0); } while (fr < 0 && errno == EINTR);
-    if (fr != 0) { int e = errno; ::close(fd); errno = e; return -1; }
-    return fd;
-}
-
-/* Write a regular file without blocking on FIFOs (verifies S_ISREG before truncating). */
-static inline bool tt_write_regular_file(const char *path, const void *data, size_t len)
-{
-    int fd = tt_open_regular_wo(path);
-    if (fd < 0) return false;
-    bool ok = len == 0 || tt_write_all_fd(fd, data, len);
-    int we = errno;
-    int cr = ::close(fd);
-    if (!ok) { errno = we; return false; }
-    return cr == 0;
-}

@@ -18766,7 +18766,7 @@ public:
         }
         x += "}\r\n";
         DWORD e = tt_save_file((const WCHAR *)fp.c_str(), x.data(), x.size());
-        return e ? (HRESULT)(0x80070000u | e) : S_OK;
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* (inferred) */
     }
     HRESULT WINAPI LoadMeshFromXof(IUnknown *xof, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
     {

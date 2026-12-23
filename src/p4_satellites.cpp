@@ -2160,7 +2160,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         stm->Release();
         DWORD e = tt_save_file(wpath.c_str(), bytes.data(), bytes.size());
-        return e ? (HRESULT)(0x80070000u | e) : S_OK;
+        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* (inferred) */
     }
     HRESULT WINAPI GetHandle(HANDLE *phBody) override {
         if (!phBody || !tt_mem_writable(phBody, sizeof(HANDLE))) return E_INVALIDARG;
