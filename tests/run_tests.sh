@@ -4283,7 +4283,8 @@ run "test_fix_services_1440 last (actions and commands at a session's end; what 
 run "test_fix_services_1440 look (a service that stops while services.exe looks at it is not started again)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts look
 run "test_fix_services_1440 look ended (a service that stops while a program looks at it: no error 1067, no other start)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts look2
 run "test_fix_services_1440 up (a program that still loads keeps the session's hosts)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts up
-run_serial "test_fix_services_1440 end (a session's hosts and the Schedule service end at the third look without a program)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts end
+run_serial "test_fix_services_1440 end hosts (a session's hosts end at the third look without a program)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts end-hosts
+run_serial "test_fix_services_1440 end schedule (the Schedule service ends at the third look without a program)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh parts end-sched
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi

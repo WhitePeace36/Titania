@@ -8,9 +8,10 @@ P=$(mktemp -d) || exit 1
 export TITANIA_PREFIX="$P"
 export XDG_RUNTIME_DIR="$P/run"   # sockets and locks of this prefix alone
 D=$P/out; ok=1
-mkdir -m 700 "$D" "$P/services" "$P/run" "$P/tasksched" || exit 1
+case $2 in end-*) old_prefix "$P" hosts ;; esac   # (these measure a session's end, not a new prefix's first start)
+mkdir -p -m 700 "$D" "$P/services" "$P/run" "$P/tasksched" || exit 1
 # a session's hosts look for its programs every 0.1 s, not every second (each host asks for this file once, when it starts), and
-# end at the third look without one as ever. Every second: the parts end, which measures that time, and quiet, the CPU time
+# end at the third look without one as ever. Every second: the parts end-*, which measure that time, and quiet, the CPU time
 export TITANIA_TEST_HOOKS=1; fast=$P/tasksched/test-fast; : > "$fast"
 t() { $T test_fix_services_1440.exe "$1" "Z:$D" || { echo "FAIL: part $1: exit code $?"; ok=0; }; }
 ended() { flock -w 20 "$P/services/svchost.lock" true || { echo "FAIL: the session does not end"; ok=0; }; }
@@ -135,18 +136,21 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             over; h=$(hosts); sleep 1; t down   # (a program starts the hosts that ended again)
             kill $k; wait
             [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a program was loading"; ok=0; } ;;
-        end)    # in real time: the hosts of a session end at the third look after its last program, the looks a
-                # second apart. The Schedule service, which the last program starts, looks 2, 3 and 4 s after its start (bug:
-                # after 2, 4 and 6 s)
-            rm "$fast"; t sched
-            a=$(date +%s%N); K=$(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null | xargs -r grep -lzxF "TITANIA_PREFIX=$P" 2>/dev/null | tr -dc '0-9\n')
-            b=$(sed 's/.*) //' "/proc/$K/stat" | cut -d' ' -f20)   # hundredths of a second since the boot
+        end-hosts)  # in real time: the hosts of a session end at the third look after its last program, the looks a second apart
+            rm "$fast"; t sched; a=$(date +%s%N)
             flock -n "$P/tasksched/engine.lock" true && { echo "FAIL: the Schedule service does not run"; ok=0; }
             for l in "$P/services/explorer.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || { echo "FAIL: $l"; ok=0; }; done; h=$((($(date +%s%N) - a) / 1000000))
+            echo "the hosts end $h ms after the last program"
+            [ $h -ge 1900 ] && [ $h -lt 4000 ] || { echo "FAIL: the hosts end after $h ms, not at the third look (2 to 3 s)"; ok=0; }
+            $T --kill-prefix "$P" ;;
+        end-sched)  # the Schedule service, which the last program starts, looks 2, 3 and 4 s after its start (bug: after 2, 4 and 6 s)
+            rm "$fast"; t sched
+            K=$(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null | xargs -r grep -lzxF "TITANIA_PREFIX=$P" 2>/dev/null | tr -dc '0-9\n')
+            b=$(sed 's/.*) //' "/proc/$K/stat" | cut -d' ' -f20)   # hundredths of a second since the boot
+            flock -n "$P/tasksched/engine.lock" true && { echo "FAIL: the Schedule service does not run"; ok=0; }
             flock -w 20 "$P/tasksched/engine.lock" true; e=$((($(cut -d" " -f1 /proc/uptime | tr -d .) - b) * 10))
-            echo "the hosts end $h ms after the last program, the Schedule service $e ms after its start"
-            [ $h -ge 1900 ] && [ $h -lt 5000 ] || { echo "FAIL: the hosts end after $h ms, not at the third look (2 to 3 s)"; ok=0; }
-            [ $e -ge 3900 ] && [ $e -lt 5900 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
+            echo "the Schedule service ends $e ms after its start"
+            [ $e -ge 3900 ] && [ $e -lt 5000 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
             $T --kill-prefix "$P" ;;
         *) t $part ;;
         esac

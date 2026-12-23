@@ -915,7 +915,7 @@ static void part_old(BOOL second)
 /* services.exe has looked at every state up to now and waits for the next: none of its threads is in a look (500 ms) for 300 ms */
 static void looked(void)
 {
-    WCHAR p[MAX_PATH]; char l[128]; WIN32_FIND_DATAW fd; DWORD pid = process(L"services.exe", NULL); int still = 0;
+    WCHAR p[MAX_PATH]; char l[128]; WIN32_FIND_DATAW fd; DWORD pid = process(L"services.exe", NULL); int still = 0, seen = 0;
     for (int i = 0; i < 1000 && still < 30; i++, still++, Sleep(10)) {
         swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
         HANDLE f = FindFirstFileW(p, &fd);
@@ -923,11 +923,12 @@ static void looked(void)
         do {
             swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\wchan", pid, fd.cFileName);
             FILE *w = fd.cFileName[0] == '.' ? NULL : _wfopen(p, L"r");
-            if (w) { if (fgets(l, sizeof l, w) && strstr(l, "nanosleep")) still = -1; fclose(w); }
+            if (w) { if (fgets(l, sizeof l, w)) { if (strstr(l, "nanosleep")) still = -1; if (strcmp(l, "0")) seen = 1; } fclose(w); }
         } while (FindNextFileW(f, &fd));
         FindClose(f);
     }
     CHECK(still == 30, "services.exe looks on and on");
+    CHECK(seen, "the kernel does not show what the threads of services.exe wait for");
 }
 /* who asks for the state reads TfsLook's file, waits 500 ms (TITANIA_TEST_SCM_LOOK), then asks whether its process lives:
  * by then it has reported SERVICE_STOPPED and ended (bug: a crash, started again and shown with 1067). The script gives that wait
