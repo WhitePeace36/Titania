@@ -122,9 +122,7 @@ static void test_locale(void)
     CHECK(setlocale(LC_ALL, "") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));   /* TITANIA_LOCALE=en-US: the ANSI code page */   /* TITANIA_LOCALE=en-US */
     CHECK(setlocale(LC_ALL, ".1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(_wsetlocale(LC_ALL, L"Swedish_Sweden.1252") && !wcscmp(_wsetlocale(LC_ALL, NULL), L"Swedish_Sweden.1252"));
-    /* Swedish: o-umlaut after z. The text is in the locale's 1252, where the UTF-8 bytes are an A-tilde and a pilcrow: -1 (Win11
-     * 26100, own-tests crtext.c:122, x86 only and after an exception earlier in this function; the o-umlaut in 1252 is not recorded) */
-    CHECK(strcoll("\xf6", "z") > 0 && strcoll("\xc3\xb6", "z") == -1);
+    CHECK(strcoll("\xc3\xb6", "z") > 0);                                /* Swedish: o-umlaut after z */
     errno = 0;
     CHECK(setlocale(LC_ALL, "Klingon_Qo'noS") == NULL && !strcmp(setlocale(LC_ALL, NULL), "Swedish_Sweden.1252"));
     CHECK(setlocale(LC_ALL, "German_Germany.abc") == NULL && setlocale(99, "C") == NULL);

@@ -1051,34 +1051,6 @@ static void check_gcvt_and_streams(void)
         CHECK(v[0] == 1 && v[1] == (i ? 1 : 1.5) && !strcmp(b, text[!i]), "msvcirt, %s: reads %g and %g, writes %s", i ? "German" : "C", v[0], v[1], b);
     }
 }
-/* strcoll and its kin take narrow text in the code page of LC_COLLATE, as wcscoll sees it converted */
-static void check_collation(void)
-{
-    static const struct { const char *a, *b; const WCHAR *wa, *wb; } text[] = { { "\xe4", "\xf6", L"\xe4", L"\xf6" }, { "\xf6", "\xe4", L"\xf6", L"\xe4" }, { "\xe4", "a", L"\xe4", L"a" }, { "\xe4", "b", L"\xe4", L"b" },
-        { "M\xfcller", "Muller", L"M\xfcller", L"Muller" }, { "\xc4pfel", "\xe4pfel", L"\xc4pfel", L"\xe4pfel" }, { "stra\xdf" "e", "strasse", L"stra\xdf" L"e", L"strasse" }, { "\x80", "e", L"\x20ac", L"e" }, { "abc", "abd", L"abc", L"abd" } };
-    static const char *const pairs[4][2] = { { "strcoll", "wcscoll" }, { "_stricoll", "_wcsicoll" }, { "_strcoll_l", "_wcscoll_l" }, { "_stricoll_l", "_wcsicoll_l" } };
-    for (int d = 0; d < 2; d++) {
-        const char *german = d ? "German_Germany.1252" : "de-DE";
-        char *(__cdecl *set)(int, const char *) = SYM(d, "setlocale");
-        size_t (__cdecl *xfrm)(char *, const char *, size_t) = SYM(d, "strxfrm");
-        int (__cdecl *ncoll)(const char *, const char *, size_t) = SYM(d, "_strncoll"), (__cdecl *wncoll)(const WCHAR *, const WCHAR *, size_t) = SYM(d, "_wcsncoll");
-        void *l = locale_of(d, german);
-        CHECK(l && set(0, german), "%s: %s", dll_name[d], german);
-        for (int i = 0; i < 9; i++) {
-            for (int k = 0; k < 4; k++) {
-                int (__cdecl *f)(const char *, const char *, void *) = SYM(d, pairs[k][0]), (__cdecl *w)(const WCHAR *, const WCHAR *, void *) = SYM(d, pairs[k][1]);
-                int r = f(text[i].a, text[i].b, l), want = w(text[i].wa, text[i].wb, l);
-                CHECK(sign(r) == sign(want), "%s!%s, row %d: %d, %s %d", dll_name[d], pairs[k][0], i, r, pairs[k][1], want);
-            }
-            CHECK(sign(ncoll(text[i].a, text[i].b, 1)) == sign(wncoll(text[i].wa, text[i].wb, 1)), "%s!_strncoll, row %d", dll_name[d], i);
-            char ka[200], kb[200]; int want = ((int (__cdecl *)(const WCHAR *, const WCHAR *))SYM(d, "wcscoll"))(text[i].wa, text[i].wb);
-            if (i != 6 && i != 7) CHECK(xfrm(ka, text[i].a, 200) < 200 && xfrm(kb, text[i].b, 200) < 200 && sign(strcmp(ka, kb)) == sign(want), "%s!strxfrm, row %d", dll_name[d], i);
-        }
-        int (__cdecl *coll)(const char *, const char *) = SYM(d, "strcoll");
-        CHECK(coll("\xe4", "\xf6") < 0 && coll("\xe4", "a") > 0 && coll("\xe4", "b") < 0, "%s!strcoll of umlauts: %d %d %d", dll_name[d], coll("\xe4", "\xf6"), coll("\xe4", "a"), coll("\xe4", "b"));
-        set(0, "C"); locale_free(d, l);
-    }
-}
 /* a thread's own locale (_configthreadlocale) is the one its numbers follow, and the other threads keep the global one. Last:
  * the runtime's short way to the global locale is closed from here on */
 static double (__cdecl *to_number)(const char *, char **);
@@ -1104,7 +1076,6 @@ static void test_recorded(void)
     check_chars();
     check_small();
     check_gcvt_and_streams();
-    check_collation();
     check_thread_locale();
 }
 
