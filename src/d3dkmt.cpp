@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "util/sa_copy.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/fd_io.h"
@@ -5162,8 +5163,7 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
         struct KMT_SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
         static_assert(sizeof(KMT_SA_) == (TT_64 ? 24 : 12));
         KMT_SA_ sa_ = { (DWORD)sizeof(KMT_SA_), oa.SecurityDescriptor, (oa.Attributes & 2) ? TRUE : FALSE };
-        if (DWORD se = tt_sa_check(&sa_))
-            return se == 1338 /* ERROR_INVALID_SECURITY_DESCR */ ? (NTSTATUS)0xC0000079 : KMT_STATUS_INVALID_PARAMETER;
+        if (DWORD se = tt_sa_check(&sa_)) return tt_sa_status(se, KMT_STATUS_INVALID_PARAMETER);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, KMT_NT_KIND, &sa_, &init_sd);
     }
 

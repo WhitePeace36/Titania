@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/filetime.h"
@@ -1893,13 +1894,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     if (oa_copy.SD) {
         if (probe_guest && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SD, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), oa_copy.SD, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) {
-            if (se == 1305) return (NTSTATUS)0xC0000058u; /* STATUS_UNKNOWN_REVISION */
-            if (se == 1307) return (NTSTATUS)0xC000005Au; /* STATUS_INVALID_OWNER */
-            if (se == 1336) return (NTSTATUS)0xC0000077u; /* STATUS_INVALID_ACL */
-            if (se == 1338) return (NTSTATUS)0xC0000079u; /* STATUS_INVALID_SECURITY_DESCR */
-            return DBG_ST_BAD_PARAM;
-        }
+        if (DWORD se = tt_sa_check(&sa_)) return tt_sa_status(se, DBG_ST_BAD_PARAM);
         extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DBG_OBJ_KIND, &sa_, &init_sd);
     }

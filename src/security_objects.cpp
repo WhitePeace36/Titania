@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "console_session.h"
 #include "util/base64.h"
+#include "util/sa_copy.h"
 #include <fcntl.h>
 #include <limits.h>
 
@@ -140,33 +141,24 @@ static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *e
 static bool owner_allowed(const void *sid)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
-    if (!t) return true;
+    if (!t) return false;
     sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
     if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
     return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
 }
-/* a SACL of only mandatory labels needs no SeSecurityPrivilege */
+/* a SACL of only mandatory labels needs no SeSecurityPrivilege; an empty or a NULL one does (bug: they did not) */
 static bool sacl_needs_privilege(const ACL_ *sacl)
 {
-    if (!sacl) return false;
+    if (!sacl || !sacl->AceCount) return true;
     const BYTE *p = (const BYTE *)(sacl + 1);
     for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] != 0x11) return true;
     return false;
-}
-/* why sd_copy refused a descriptor; one that cannot be read faults here */
-static DWORD sd_error(const SD_ *sd)
-{
-    if (sd->Revision != 1) return 1305 /* ERROR_UNKNOWN_REVISION */;
-    sd_view v;
-    bool bad_acl;
-    view_sd(sd, (size_t)-1, v, &bad_acl);
-    return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
 }
 /* checks a descriptor a program sets and copies it to v, which is what gets stored; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_snap &v, bool check_priv = true)
 {
     if (!sd) return ERROR_INVALID_SECURITY_DESCR;
-    if (!sd_copy(v, sd)) return sd_error(sd);
+    if (!sd_copy(v, sd)) return v.err;
     if ((what & 1) && !v.part[0]) return ERROR_INVALID_SECURITY_DESCR;
     if ((what & 2) && !v.part[1]) return ERROR_INVALID_SECURITY_DESCR;
     if (check_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
@@ -208,6 +200,7 @@ static DWORD store_sd(int fd, const char *upath, DWORD what, const SD_ *sd, bool
     sd_snap in;
     bool label = (what & 0x10) && !(what & 8);   /* bug: LABEL_SECURITY_INFORMATION was dropped */
     what &= 0xF;
+    if (sd && check_priv && (what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;   /* a file is opened for its SACL before the descriptor is read */
     if (DWORD e = check_set_sd(sd, what, in, check_priv)) return e;
     if (!what && !label) return 0;
     set_parts sp; prepare_parts(in, what, &file_mapping, autoinh, sp);
@@ -373,10 +366,9 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
     }
     return finish_sd(v, what, label, sacl_autoinh);
 }
-/* replaces o->sd with v (self-relative copy), and mirrors into shobj's shared page when shared */
-static void kobj_put(tt_object *o, const sd_view &v, HANDLE pseudo_h = nullptr)
+/* replaces o->sd with b (self-relative), and mirrors into shobj's shared page when shared */
+static void kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullptr)
 {
-    std::vector<BYTE> b = build_sd(v, 0xF);
     if (pseudo_h == (HANDLE)(LONG_PTR)-1 || (o && o->type == TT_OBJ_PROCESS && tt_process_is_self(o))) {
         tt::ScopedLock l(objsd_lock);
         self_proc_sd = std::move(b);
@@ -595,7 +587,7 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
         if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
         v.part[2] = lab.data(); v.ctrl |= 0x10;
     }
-    kobj_put(o, v, pseudo_h);
+    kobj_put(o, build_sd(v, 0xF), pseudo_h);
     return 0;
 }
 /* ---- creation: the SECURITY_ATTRIBUTES of CreateFile, CreateDirectory, CreateEvent & co */
@@ -604,38 +596,45 @@ static const SD_ *sa_sd(const void *sa) { return sa ? ((const SA_ *)sa)->sd : nu
 static DWORD creator_error(const sd_view &v)
 {
     if (v.part[0] && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;
-    if (sacl_needs_privilege((const ACL_ *)v.part[2]) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
+    if ((v.ctrl & 0x10) && sacl_needs_privilege((const ACL_ *)v.part[2]) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     return 0;
 }
-/* the descriptor tt_sa_check passed last on this thread: the object made next gets exactly what was checked, whatever
- * the program's memory holds by then, and it is not copied and checked twice */
-static __thread struct { const SD_ *sd; WORD ctrl, at[4]; BYTE small[sizeof(sd_snap::small)]; } checked;   /* at: 1 + where the part is */
-/* checks the descriptor a creation call got before anything is made; 0 or the error */
+/* checks the descriptor a creation call got before anything is made; 0 or the error (Windows' answers for each
+ * damage: sweep164, q1440.create.*) */
 DWORD tt_sa_check(const void *sa)
 {
     const SD_ *sd = sa_sd(sa);
-    if (!sd) return 0;
-    checked.sd = nullptr;
     sd_snap v;
-    if (!sd_copy(v, sd)) return sd_error(sd);
-    const DWORD e = creator_error(v);
-    if (e || v.used > sizeof v.small) return e;
-    memcpy(checked.small, v.small, v.used);
-    for (int i = 0; i < 4; i++) checked.at[i] = v.part[i] ? (WORD)(v.part[i] - v.small + 1) : 0;
-    checked.ctrl = v.ctrl;
-    checked.sd = sd;
+    return !sd ? 0 : sd_copy(v, sd) ? creator_error(v) : v.err;
+}
+DWORD tt_sa_copy::check(const void *&sa, bool thread)
+{
+    if (!sa) return 0;
+    own = { sizeof own, nullptr, ((const SA_ *)sa)->inherit };
+    if (const SD_ *p = sa_sd(sa)) {
+        sd_snap v;
+        if (!sd_copy(v, p)) return v.err;
+        if (thread && v.part[2] && !((const ACL_ *)v.part[2])->AceCount) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
+        if (DWORD e = creator_error(v)) return e;
+        sd = build_sd(v, 0xF);
+        own.sd = sd.data();
+    }
+    sa = &own;
     return 0;
 }
-/* the descriptor a new object gets, once per tt_sa_check. One that is not kept there (large, or not the last one) is
- * copied and checked again: a copy that no longer passes is left out */
+/* the descriptor a new object gets: a copy, checked again, for after tt_sa_check alone the program can have changed it
+ * (tt_sa_copy: it cannot). One that no longer passes becomes an empty DACL: never the token's default DACL, which
+ * would give access the program did not */
 static bool creation_sd(const void *sa, sd_snap &v)
 {
+    static const ACL_ nobody = { 2, 0, sizeof(ACL_), 0, 0 };
     const SD_ *sd = sa_sd(sa);
     if (!sd) return false;
-    if (checked.sd != sd) return sd_copy(v, sd) && !creator_error(v);
-    checked.sd = nullptr;
-    v.ctrl = checked.ctrl;
-    for (int i = 0; i < 4; i++) v.part[i] = checked.at[i] ? checked.small + checked.at[i] - 1 : nullptr;
+    if (!sd_copy(v, sd) || creator_error(v)) {
+        v.part[0] = v.part[1] = v.part[2] = nullptr;
+        v.part[3] = (const BYTE *)&nobody;
+        v.ctrl = 0x4;
+    }
     return true;
 }
 /* what a new file, directory or key keeps of its creator's descriptor: the owner and group it
@@ -683,38 +682,37 @@ void tt_file_created(HANDLE h, const void *sa)
     file_created(r->u.file.fd, fd_path(r->u.file.fd, fp), r->u.file.is_dir, sa);
 }
 void tt_dir_created(const char *upath, const void *sa) { if (sa_sd(sa) && upath) file_created(-1, upath, true, sa); }
+/* a new kernel object's descriptor: the creator's parts, the token's defaults for the others; empty: all defaults */
+static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_ *map)
+{
+    sd_snap in;
+    set_parts sp;
+    if (!creation_sd(sa, in) || !creation_parts(in, map, false, sp)) return {};
+    sd_view &v = sp.v;
+    sid_buf owner, group;
+    eff_dacl d;
+    if (!v.part[0] || !v.part[1]) {
+        TokRef t((HANDLE)(LONG_PTR)-6);
+        if (!v.part[0]) { owner = token_owner_sid(t.t); v.part[0] = owner.b; }
+        if (!v.part[1]) { { tt::ScopedLock l(t->lock); group = t->group; } v.part[1] = group.b; }
+    }
+    if (!(v.ctrl & 0x4)) { d = default_dacl(map); v.part[3] = d.null ? NULL : d.acl.data(); v.ctrl |= 0x4; }
+    return build_sd(v, 0xF);
+}
 /* Build initial self-relative SD for a newly created kernel object before publishing to shared/namespace state. */
 bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out)
 {
-    sd_snap in;
-    if (!out || !creation_sd(sa, in)) return false;
-    const GENERIC_MAPPING_ *map = kobj_mapping_type(obj_type, custom_kind);
-    set_parts sp;
-    if (!creation_parts(in, map, false, sp)) return false;
-    std::vector<BYTE> cur = kobj_sd(nullptr, map, 0xF, nullptr);
-    sd_view v; view_sd((const SD_ *)cur.data(), cur.size(), v);
-    for (int i = 0; i < 4; i++) {
-        bool has = i == 2 ? (sp.v.ctrl & 0x10) : i == 3 ? (sp.v.ctrl & 0x4) : sp.v.part[i] != NULL;
-        if (has) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
-    }
-    *out = build_sd(v, 0xF);
-    return out->size() >= 20;
+    if (!out) return false;
+    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping_type(obj_type, custom_kind));
+    if (b.empty()) return false;
+    *out = std::move(b);
+    return true;
 }
-/* a new kernel object: the creator's descriptor over the token's defaults */
 void tt_object_created(tt_object *o, const void *sa)
 {
-    sd_snap in;
-    if (!o || !creation_sd(sa, in)) return;
-    const GENERIC_MAPPING_ *map = kobj_mapping(o);
-    set_parts sp;
-    if (!creation_parts(in, map, false, sp)) return;
-    std::vector<BYTE> cur = kobj_sd(nullptr, map, 0xF, nullptr);
-    sd_view v; view_sd((const SD_ *)cur.data(), cur.size(), v);
-    for (int i = 0; i < 4; i++) {
-        bool has = i == 2 ? (sp.v.ctrl & 0x10) : i == 3 ? (sp.v.ctrl & 0x4) : sp.v.part[i] != NULL;
-        if (has) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
-    }
-    kobj_put(o, v);
+    if (!o || !sa_sd(sa)) return;
+    std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping(o));
+    if (!b.empty()) kobj_put(o, std::move(b));
 }
 /* Adopt initial CreateProcess lpProcessAttributes / lpThreadAttributes SDs on child startup. */
 void tt_self_proc_sd_adopt(const BYTE *data, size_t len)
@@ -767,7 +765,7 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
         return 0;
     }
     sd_view v;
-    if (!view_sd((const SD_ *)st.data(), st.size(), v)) return 0;
+    if (!view_sd((const SD_ *)st.data(), st.size(), v)) return ERROR_ACCESS_DENIED;   /* bug: a damaged descriptor allowed everything */
     DWORD granted = 0;
     DWORD e = object_access_tok(v, desired, m, &granted, tok_mode);
     if (!e && granted_out) *granted_out = granted;
@@ -1277,6 +1275,7 @@ static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
     if ((!sd && !h) || (sd && !tt_mem_readable(sd, 20))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     DWORD e = set_handle_sd(h, 6 /* SE_KERNEL_OBJECT */, what, sd, false);
+    if (!sd && e == ERROR_INVALID_SECURITY_DESCR) e = 998;   /* sweep166, q1440.sec.SetKernelObjectSecurity.*.DACL_NULL_descriptor */
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
@@ -1286,16 +1285,11 @@ static NTSTATUS_S win_to_nt(DWORD e)
     switch (e) {
     case 0: return 0;
     case ERROR_INVALID_HANDLE: return (NTSTATUS_S)0xC0000008;
-    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS_S)0xC0000058;   /* STATUS_UNKNOWN_REVISION */
-    case ERROR_INVALID_OWNER: return (NTSTATUS_S)0xC000005A;
     case ERROR_INVALID_PRIMARY_GROUP: return (NTSTATUS_S)0xC000005B;
-    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS_S)0xC0000077;   /* STATUS_INVALID_ACL */
-    case ERROR_PRIVILEGE_NOT_HELD: return (NTSTATUS_S)0xC0000061;
-    case ERROR_INVALID_SECURITY_DESCR: return (NTSTATUS_S)0xC0000079;
     case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS_S)0xC0000023;
     case ERROR_ACCESS_DENIED: return (NTSTATUS_S)0xC0000022;
     case 233 /* ERROR_PIPE_NOT_CONNECTED */: return (NTSTATUS_S)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
-    default: return (NTSTATUS_S)0xC000000D;
+    default: return (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
@@ -1452,9 +1446,10 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
     sd_snap in, cur;
     void *old = obj ? *obj : nullptr;
     if (!old) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
-    if (!sd_copy(cur, (const SD_ *)old)) { sd_error((const SD_ *)old); tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    auto fault = [](const sd_snap &v) { if (v.bad) (void)*(const volatile BYTE *)v.bad; };   /* on Windows this runs in the program and faults there */
+    if (!sd_copy(cur, (const SD_ *)old)) { fault(cur); tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     bool label = (what & 0x10) && !(what & 8);
-    if (DWORD e = check_set_sd(mod, what & 0xF, in)) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = check_set_sd(mod, what & 0xF, in)) { fault(in); tt_set_last_error(e); return FALSE; }
     set_parts sp; prepare_parts(in, what & 0xF, map ? map : object_mapping(nullptr), false, sp);
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { cur.part[i] = sp.v.part[i]; cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     std::vector<BYTE> lab;

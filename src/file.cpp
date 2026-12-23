@@ -11,6 +11,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/sa_copy.h"
 #include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "nt_internal.h"
@@ -3573,13 +3574,15 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
 
 /* ------------------------------------------------------------------ pipes (anonymous) */
 
-static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
+static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, const void *sa, DWORD sz)
 {
     if (!r || !w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(r, sizeof *r) || !tt_mem_writable(w, sizeof *w)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    tt_sa_copy own;   /* both ends get the same descriptor */
+    if (DWORD e = own.check(sa)) { tt_set_last_error(e); return FALSE; }
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     tt_object *ro = file_obj(fds[0], NULL), *wo = file_obj(fds[1], NULL);   /* (a NULL one closed its fd) */
@@ -3604,6 +3607,15 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
         tt_object_release(wo);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
+    }
+    if (sa && own.own.sd) {   /* the write end is an open of the new pipe: its DACL can refuse the caller (sweep164: CreatePipe.DACL_empty -> 5) */
+        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        if (DWORD e = tt_object_access_check(wo, 0x00120196u, false, nullptr)) {
+            tt_handle_close_if(rh, ro);
+            tt_handle_close_if(wh, wo);
+            tt_set_last_error(e);
+            return FALSE;
+        }
     }
     *r = rh; *w = wh;
     tt_handle_set_access(rh, 0x00120189u);

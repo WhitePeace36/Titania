@@ -20,6 +20,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include "util/flock_ns.h"
 #include "util/random.h"
 #include <errno.h>
@@ -1324,12 +1325,7 @@ static NTSTATUS pns_err_nt(DWORD e)
     case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND */
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;         /* STATUS_NO_MEMORY */
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
-    case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
-    case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079;
-    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077;
-    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058;
-    case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005A;
-    default: return (NTSTATUS)0xC000000D;
+    default: return tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
 }
 /* sa: a SECURITY_ATTRIBUTES made of the object attributes (create only); alias: NULL for none. *out on success. */

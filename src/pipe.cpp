@@ -24,6 +24,7 @@
  * Not done: messages larger than the socket buffer (about 200 KiB) on message pipes.
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include "util/ascii.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -5522,15 +5523,10 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
         switch (ce) {
         case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;   /* STATUS_OBJECT_NAME_NOT_FOUND */
         case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
-        case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
-        case 1305: return (NTSTATUS)0xC0000058;
-        case 1307: return (NTSTATUS)0xC000005A;
-        case 1336: return (NTSTATUS)0xC0000077;
-        case 1338: return (NTSTATUS)0xC0000079;
         case ERROR_PIPE_BUSY_: return (NTSTATUS)0xC00000AB;   /* STATUS_INSTANCE_NOT_AVAILABLE */
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_INVALID_NAME_: return (NTSTATUS)0xC0000033;
-        default: return (NTSTATUS)0xC000009A;   /* INSUFFICIENT_RESOURCES */
+        default: return tt_sa_status(ce, (NTSTATUS)0xC000009A);   /* INSUFFICIENT_RESOURCES */
         }
     }
     if (existed_out) *existed_out = (ce == ERROR_ALREADY_EXISTS);

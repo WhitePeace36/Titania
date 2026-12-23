@@ -11,6 +11,7 @@
  * and full handle access-right enforcement.
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include <cstring>
 #include <pthread.h>
 #include <string>
@@ -124,13 +125,7 @@ static WINAPI NTSTATUS tt_NtCreateEventPair(HANDLE *out, DWORD access, const OA_
     if (oa && tt_peek_ptr(&oa->SecurityDescriptor, &sd) && sd) {
         if (!tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof(sa_), sd, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) {
-            if (se == 1305) return (NTSTATUS)0xC0000058; /* STATUS_UNKNOWN_REVISION */
-            if (se == 1307) return (NTSTATUS)0xC000005A; /* STATUS_INVALID_OWNER */
-            if (se == 1336) return (NTSTATUS)0xC0000077; /* STATUS_INVALID_ACL */
-            if (se == 1338) return (NTSTATUS)0xC0000079; /* STATUS_INVALID_SECURITY_DESCR */
-            return ST_INVALID_PARAMETER;
-        }
+        if (DWORD se = tt_sa_check(&sa_)) return tt_sa_status(se, ST_INVALID_PARAMETER);
     }
     extern bool tt_privilege_enabled(DWORD luid);
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))

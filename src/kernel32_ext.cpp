@@ -5049,7 +5049,7 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     const oa_ *oap = NULL;
     if (sa) {
         sec_attr_ *s = (sec_attr_ *)sa;
-        if (s->inherit) { sc->oa.len = sizeof sc->oa; sc->oa.attrs = 2 /* OBJ_INHERIT */; oap = &sc->oa; }
+        if (s->inherit || s->sd) { sc->oa.len = sizeof sc->oa; sc->oa.attrs = s->inherit ? 2 /* OBJ_INHERIT */ : 0; sc->oa.sd = s->sd; oap = &sc->oa; }
     }
     ps_list_ *alp = NULL;
     if (tid) {

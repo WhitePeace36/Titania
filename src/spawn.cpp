@@ -32,6 +32,7 @@
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "thread_times.h"
+#include "util/sa_copy.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <errno.h>
 #include <fcntl.h>
@@ -2636,16 +2637,18 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     memset(pi, 0, sizeof *pi);
     struct sa_probe_ { DWORD n; void *sd; BOOL inh; };
     sa_probe_ pattr_snap = {}, tattr_snap = {};
-    auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap) -> bool {
+    tt_sa_copy pattr_own, tattr_own;
+    const void *proc_sa = pattr ? &pattr_snap : nullptr, *thread_sa = tattr ? &tattr_snap : nullptr;
+    auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap, tt_sa_copy &own, const void *&checked, bool thread) -> bool {
         NTSTATUS pst = (NTSTATUS)0xC0000005;
         if (!tt_probe_read_range(sa, sizeof(sa_probe_), &pst)) { tt_set_last_nt_error(pst); return false; }
         memcpy(&snap, sa, sizeof(sa_probe_));
         if (snap.sd && !job_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
-        if (DWORD se = tt_sa_check(&snap)) { tt_set_last_error(se); return false; }
+        if (DWORD se = own.check(checked, thread)) { tt_set_last_error(se); return false; }
         return true;
     };
-    if (pattr && !probe_and_check_sa(pattr, pattr_snap)) return FALSE;
-    if (tattr && !probe_and_check_sa(tattr, tattr_snap)) return FALSE;
+    if (pattr && !probe_and_check_sa(pattr, pattr_snap, pattr_own, proc_sa, false)) return FALSE;
+    if (tattr && !probe_and_check_sa(tattr, tattr_snap, tattr_own, thread_sa, true)) return FALSE;
     if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
@@ -2836,8 +2839,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             opt.reserved2_size = si->cbReserved2;
         }
     }
-    opt.proc_sa = pattr ? &pattr_snap : nullptr;
-    opt.thread_sa = tattr ? &tattr_snap : nullptr;
+    opt.proc_sa = proc_sa;
+    opt.thread_sa = thread_sa;
     opt.proc_inherit = pattr && pattr_snap.inh != FALSE;
     opt.thread_inherit = tattr && tattr_snap.inh != FALSE;
     PROCESS_INFORMATION_ local_pi = {};
@@ -4052,13 +4055,8 @@ NTSTATUS job_sec_err_nt(DWORD e)
 {
     switch (e) {
     case ERROR_ACCESS_DENIED: return J_ACCESS_DENIED;
-    case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061u;
-    case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079u;
-    case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077u;
-    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058u;
-    case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005Au;
     case ERROR_NOT_ENOUGH_MEMORY: return J_NO_MEMORY;
-    default: return J_INVALID_PARAMETER;
+    default: return tt_sa_status(e, J_INVALID_PARAMETER);
     }
 }
 HANDLE job_handle(tt_object *o, bool inherit, DWORD access, DWORD tracked_override = 0)
@@ -4901,6 +4899,7 @@ DWORD job_error(NTSTATUS st)
     case (NTSTATUS)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */: return 1314;   /* ERROR_PRIVILEGE_NOT_HELD */
     case (NTSTATUS)0xC0000079u /* STATUS_INVALID_SECURITY_DESCR */: return 1338;
     case (NTSTATUS)0xC0000077u /* STATUS_INVALID_ACL */: return 1336;
+    case (NTSTATUS)0xC0000078u /* STATUS_INVALID_SID */: return 1337;
     case (NTSTATUS)0xC0000058u /* STATUS_UNKNOWN_REVISION */: return 1305;
     case (NTSTATUS)0xC000005Au /* STATUS_INVALID_OWNER */: return 1307;
     default: return ERROR_INVALID_PARAMETER;
@@ -5798,8 +5797,10 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
     struct { DWORD n; void *sd; BOOL inh; } proc_sa_box = { sizeof proc_sa_box, proc_oa.present ? proc_oa.local_oa.SecurityDescriptor : nullptr, proc_inherit },
                                              thr_sa_box  = { sizeof thr_sa_box,  thr_oa.present  ? thr_oa.local_oa.SecurityDescriptor  : nullptr, thread_inherit };
-    if (proc_sa_box.sd) { if (DWORD se = tt_sa_check(&proc_sa_box)) return job_sec_err_nt(se); }
-    if (thr_sa_box.sd)  { if (DWORD se = tt_sa_check(&thr_sa_box))  return job_sec_err_nt(se); }
+    tt_sa_copy proc_own, thr_own;
+    const void *proc_sa = proc_sa_box.sd ? &proc_sa_box : nullptr, *thr_sa = thr_sa_box.sd ? &thr_sa_box : nullptr;
+    if (DWORD se = proc_own.check(proc_sa)) return job_sec_err_nt(se);
+    if (DWORD se = thr_own.check(thr_sa, true)) return job_sec_err_nt(se);
 
     /* 3. Validate and read RTL_USER_PROCESS_PARAMETERS (probe MIN_RUPP first so PAGE_GUARD is never swallowed) */
     if (!ProcessParameters) return UP_INVALID_PARAMETER;
@@ -6109,8 +6110,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         opt.std_handles[2] = pp.StandardError;
     }
     opt.from_ntcup = true;
-    opt.proc_sa = proc_sa_box.sd ? &proc_sa_box : nullptr;
-    opt.thread_sa = thr_sa_box.sd ? &thr_sa_box : nullptr;
+    opt.proc_sa = proc_sa;
+    opt.thread_sa = thr_sa;
     opt.inherit_std_handles = std_handle_state != 0;
     if (!pp_runtime.empty()) {
         opt.reserved2 = pp_runtime.data();

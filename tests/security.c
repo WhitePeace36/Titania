@@ -1013,7 +1013,7 @@ static void test_object_security(void)
         sd = sddl_sd("D:(A;;GA;;;WD)");
         CHECK(SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd));
         SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity((HANDLE)0xdead0, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);
-        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_NOACCESS /* recorded: sweep166 */);
         CloseHandle(ev);
         SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
         LocalFree(sd);

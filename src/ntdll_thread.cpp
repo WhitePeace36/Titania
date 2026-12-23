@@ -13,6 +13,7 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include <algorithm>
@@ -149,7 +150,7 @@ void apc3_drop(ULONG_PTR p)
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
                        ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
-                       CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0)
+                       CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0, const void *sa = nullptr /* checked; not for another process's thread */)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     pid_t rpid = 0;
@@ -196,7 +197,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= TEB_STF_SKIP_THREAD_ATTACH;
     if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= TEB_STF_LOADER_WORKER;
     if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= TEB_STF_SKIP_LOADER_INIT;
-    bool need_pre_resume = hide_dbg || teb_bits != 0;
+    bool need_pre_resume = hide_dbg || teb_bits != 0 || sa;
     DWORD local_ct_flags = ct_flags | (need_pre_resume ? 4u /* CREATE_SUSPENDED */ : 0u);
     /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs.
      * Pass NULL for tid when the caller did not ask for CLIENT_ID so CreateThread(..., NULL) does not
@@ -212,6 +213,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (need_pre_resume || teb_out) {
         tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
         if (r && r->u.thread.t) {
+            if (sa) tt_object_created(r.get(), sa);
             if (hide_dbg) __atomic_store_n(&r->u.thread.t->dbg_hidden, true, __ATOMIC_RELEASE);
             if (teb_bits && r->u.thread.t->teb) {
                 uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags);
@@ -255,11 +257,16 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     memcpy(out, &null_h, sizeof null_h);
     if (TT_64 && (flags & ~0x7Fu)) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
     ULONG oa_attrs = 0;
+    struct { DWORD len; const void *sd; BOOL inherit; } sab = { sizeof sab, nullptr, FALSE };
+    const void *sa = nullptr;
+    tt_sa_copy own;
     if (oa) {
         if (probe_oa) {
             tt_oa toa;
             if (NTSTATUS st = capture_oa(oa, toa, true)) return st;
             oa_attrs = toa.Attributes;
+            if ((sab.sd = toa.SecurityDescriptor)) sa = &sab;   /* bug: the thread's descriptor was neither checked nor kept */
+            if (DWORD e = own.check(sa, true)) return tt_sa_status(e, ST_INVALID_PARAMETER);
         } else {
             oa_attrs = oa->Attributes;
         }
@@ -322,7 +329,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     void *teb_val = NULL;
     NTSTATUS st = create_thread(&h, process, start, arg, (flags & 1) != 0, (flags & 4) != 0, flags,
                                 (oa_attrs & 2 /* OBJ_INHERIT */) != 0, true, access, stack, max_stack,
-                                want_cid ? &cid_val : NULL, want_teb ? &teb_val : NULL);
+                                want_cid ? &cid_val : NULL, want_teb ? &teb_val : NULL, 0, sa);
     if (__builtin_expect(tt_debug >= 2, 0))
         TT_TRACE("NtCreateThreadEx(start=%p, arg=%p, flags=%#lx) -> %#lx\n", start, arg, (unsigned long)flags, (unsigned long)st);
     if (st) return st;

@@ -225,6 +225,8 @@ struct sd_view { const BYTE *part[4]; WORD ctrl; };   /* owner, group, SACL, DAC
 /* sd_copy's private copy of a program's descriptor: the parts point into it */
 struct sd_snap : sd_view {
     BYTE rev = 0, sbz1 = 0;
+    DWORD err = 0;            /* why sd_copy refused it: the Win32 error */
+    const BYTE *bad = nullptr;   /* ERROR_NOACCESS: the last byte of what could not be read */
     size_t used = 0;          /* bytes of small, or of big when they do not fit */
     BYTE small[512];
     std::vector<BYTE> big;

@@ -252,21 +252,31 @@ bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st)
 /* probe_sd_read and view_sd in one pass: every part is probed before the first one is judged */
 bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned any)
 {
-    auto readable = [&](const void *p, size_t n) { return st ? tt_probe_read_range(p, n, st) : tt_mem_readable(p, n); };
+    auto refuse = [&](DWORD e) { v.err = e; if (bad_acl) *bad_acl = e == 1336 /* ERROR_INVALID_ACL */; return false; };
+    auto readable = [&](const void *p, size_t n) {
+        if (st ? tt_probe_read_range(p, n, st) : tt_mem_readable(p, n)) return true;
+        v.bad = (const BYTE *)p + n - 1;
+        return refuse(998 /* ERROR_NOACCESS */);
+    };
     if (st) *st = 0;
     if (bad_acl) *bad_acl = false;
+    v.err = 0; v.bad = nullptr;
     if (!readable(sd, 4)) return false;
     DWORD h;
     tt_read_once(h, sd);
     v.rev = (BYTE)h; v.sbz1 = (BYTE)(h >> 8); v.ctrl = (WORD)(h >> 16);
     const bool rel = v.ctrl & 0x8000;   /* SE_SELF_RELATIVE */
-    if (!readable(sd, rel ? 20 : sizeof(SD_)) || v.rev != 1) return false;
+    if (!readable(sd, rel ? 20 : sizeof(SD_))) return false;
+    if (v.rev != 1) return refuse(1305 /* ERROR_UNKNOWN_REVISION */);
     const BYTE *src[4];
     if (rel) {
         DWORD off[4];
         tt_read_once(off, (const BYTE *)sd + 4);
         for (int i = 0; i < 4; i++) {
-            if (off[i] && (off[i] < 20 || (off[i] & 3)) && !(any & SD_ANY_PART)) return false;
+            if (off[i] && !(any & SD_ANY_PART)) {
+                if (off[i] & 3) return refuse(998);   /* Windows' probe wants aligned addresses */
+                if (off[i] < 20) return refuse(1338 /* ERROR_INVALID_SECURITY_DESCR */);
+            }
             src[i] = off[i] ? (const BYTE *)((uintptr_t)sd + off[i]) : nullptr;
         }
     } else tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
@@ -279,7 +289,7 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
         v.part[i] = nullptr;
         len[i] = 0;
         if (!src[i]) continue;
-        if (rel && src[i] < (const BYTE *)sd) { if (st) *st = STATUS_ACCESS_VIOLATION; return false; }   /* wraps around */
+        if (rel && src[i] < (const BYTE *)sd) { if (st) *st = STATUS_ACCESS_VIOLATION; return refuse(998); }   /* wraps around */
         if (!readable(src[i], 8)) return false;
         tt_read_once(head[i], src[i]);
         if (i < 2) {
@@ -289,8 +299,8 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
         if (!readable(src[i], len[i])) return false;
         total += (len[i] + 3) & ~(size_t)3;
     }
-    if (sid_bad) return false;
-    if (acl_bad) { if (bad_acl) *bad_acl = true; return false; }
+    if (sid_bad) return refuse(1337 /* ERROR_INVALID_SID */);
+    if (acl_bad) return refuse(1336);
     v.used = total;
     BYTE *at = v.small;
     if (total > sizeof v.small) { v.big.resize(total); at = v.big.data(); }
@@ -298,7 +308,7 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
         if (!len[i]) continue;
         memcpy(at, src[i], len[i]);
         memcpy(at, head[i], 8);
-        if (i >= 2 && !acl_ok((const ACL_ *)at)) { if (bad_acl) *bad_acl = true; return false; }
+        if (i >= 2 && !acl_ok((const ACL_ *)at)) return refuse(1336);
         v.part[i] = at;
         at += (len[i] + 3) & ~(size_t)3;
     }

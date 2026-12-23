@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "nt_internal.h"
@@ -365,12 +366,7 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
         case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
-        case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058;
-        case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005A;
-        case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
-        case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077;
-        case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079;
-        default: return ST_NO_MEMORY;
+        default: return tt_sa_status(tt_get_last_error(), ST_NO_MEMORY);
         }
     }
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS) {
@@ -436,7 +432,8 @@ static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
             if ((i == 2 && !(ctrl & 0x10)) || (i == 3 && !(ctrl & 0x4))) continue;
             DWORD off = 0;
             memcpy(&off, base + 4 + 4 * i, 4);
-            if (!off || off < 20 || (off & 3)) continue;
+            if (!off || off < 20) continue;
+            if (off & 3) { *pst = (NTSTATUS)0x80000002 /* STATUS_DATATYPE_MISALIGNMENT */; return false; }
             uintptr_t target = (uintptr_t)base + off;
             if (target < (uintptr_t)base) { *pst = ST_ACCESS_VIOLATION; return false; }
             bool ok = i < 2 ? obj_probe_sid((const void *)target, pst) : obj_probe_acl((const void *)target, pst);
@@ -810,16 +807,7 @@ extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *s
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 static NTSTATUS ntobj_sec_err_to_nt(DWORD e)
 {
-    switch (e) {
-    case 0: return 0;
-    case 1305: return (NTSTATUS)0xC0000058;
-    case 1307: return (NTSTATUS)0xC000005A;
-    case 1314: return (NTSTATUS)0xC0000061;
-    case 1336: return (NTSTATUS)0xC0000077;
-    case 1338: return (NTSTATUS)0xC0000079;
-    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
-    default: return ST_INVALID_PARAMETER;
-    }
+    return !e ? 0 : e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : tt_sa_status(e, ST_INVALID_PARAMETER);
 }
 static pthread_rwlock_t dyn_ns_lock = PTHREAD_RWLOCK_INITIALIZER;
 static int dyn_next_id = 100;

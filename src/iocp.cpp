@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+#include "util/sa_copy.h"
 #include "nt_internal.h"
 #include "frame_trace.h"
 #include "nt_due.h"
@@ -2365,7 +2366,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
         std::vector<BYTE> init_sd;
         if (sa.sd) {
             if (DWORD se = tt_sa_check(&sa))
-                return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+                return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
             extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
             tt_sa_build_sd_for_type(TT_OBJ_IOCP, 0, &sa, &init_sd);
         }
@@ -2402,7 +2403,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
     if (sa.sd) {
         if (DWORD se = tt_sa_check(&sa))
-            return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+            return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
     }
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000017;
@@ -2795,7 +2796,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
         std::vector<BYTE> init_sd;
         if (sa.sd) {
             if (DWORD se = tt_sa_check(&sa))
-                return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+                return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
             extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
             tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, TT_WCP_KIND, &sa, &init_sd);
         }
@@ -2830,7 +2831,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa ? oa_copy.SecurityDescriptor : nullptr, (oa && (oa_copy.Attributes & 2)) != 0 };
     if (sa.sd) {
         if (DWORD se = tt_sa_check(&sa))
-            return se == 1314 ? (LONG)0xC0000061 : se == 1338 ? (LONG)0xC0000079 : se == 1336 ? (LONG)0xC0000077 : se == 1305 ? (LONG)0xC0000058 : se == 1307 ? (LONG)0xC000005A : (LONG)0xC000000D;
+            return (LONG)tt_sa_status(se, (NTSTATUS)0xC000000D);
     }
     tt_object *o = tt_wcp_object_new();
     if (!o) return (LONG)0xC0000017;

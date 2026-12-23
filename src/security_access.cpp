@@ -1,5 +1,6 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
+#include "util/sa_copy.h"
 #include "nls.h"
 #include "util/fd_io.h"
 #include <errno.h>
@@ -1554,18 +1555,7 @@ bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16s
 typedef LONG NTSTATUS_S;
 /* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: the source's, else anonymous) */
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
-static NTSTATUS_S tok_sa_err_to_nt(DWORD e)
-{
-    switch (e) {
-    case 0: return 0;
-    case 1305: return (NTSTATUS_S)0xC0000058;
-    case 1307: return (NTSTATUS_S)0xC000005A;
-    case 1314: return (NTSTATUS_S)0xC0000061;
-    case 1336: return (NTSTATUS_S)0xC0000077;
-    case 1338: return (NTSTATUS_S)0xC0000079;
-    default: return (NTSTATUS_S)0xC000000D;
-    }
-}
+static NTSTATUS_S tok_sa_err_to_nt(DWORD e) { return e ? (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D) : 0; }
 static void tok_apply_oa_sd(HANDLE h, void *sd)
 {
     if (!h || !sd) return;

@@ -14,6 +14,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/sa_copy.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -3433,12 +3434,7 @@ static NTSTATUS sync_named_nt(DWORD err)
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;       /* STATUS_ACCESS_DENIED */
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     case ERROR_TOO_MANY_OPEN_FILES: return (NTSTATUS)0xC000011F; /* STATUS_TOO_MANY_OPENED_FILES */
-    case 1305: return (NTSTATUS)0xC0000058;                      /* ERROR_UNKNOWN_REVISION -> STATUS_UNKNOWN_REVISION */
-    case 1307: return (NTSTATUS)0xC000005A;                      /* ERROR_INVALID_OWNER -> STATUS_INVALID_OWNER */
-    case 1314: return (NTSTATUS)0xC0000061;                      /* ERROR_PRIVILEGE_NOT_HELD -> STATUS_PRIVILEGE_NOT_HELD */
-    case 1336: return (NTSTATUS)0xC0000077;                      /* ERROR_INVALID_ACL -> STATUS_INVALID_ACL */
-    case 1338: return (NTSTATUS)0xC0000079;                      /* ERROR_INVALID_SECURITY_DESCR -> STATUS_INVALID_SECURITY_DESCR */
-    default: return (NTSTATUS)0xC000000D;                        /* STATUS_INVALID_PARAMETER */
+    default: return tt_sa_status(err, (NTSTATUS)0xC000000D);     /* STATUS_INVALID_PARAMETER */
     }
 }
 /* a handle that takes o's reference; the handle table full: o released, NULL with STATUS_NO_MEMORY */
@@ -3451,8 +3447,9 @@ static HANDLE sync_handle(tt_object *o, uint8_t flags, DWORD access, bool reserv
 __thread bool tt_nt_create_no_openif;
 static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access, DWORD raw_access)
 {
+    tt_sa_copy own;
+    if (DWORD e = own.check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
-    if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
     if ((raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_object_release(o);
         tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
