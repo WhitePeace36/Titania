@@ -2215,7 +2215,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (w->minimized != was_min)
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-    if (was_min && !w->minimized && !tt_is_child(w) && !no_act &&
+    if (was_min && !w->minimized && !tt_is_child(w) && !no_act && from_api /* else posted by the compositor's focus (bug: WM_ACTIVATE came twice) */ &&
         (restore_active_min || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h)) {
         if (!focus_within(h)) tt_SetFocus(h);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
