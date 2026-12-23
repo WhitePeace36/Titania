@@ -541,9 +541,9 @@ static void test_clock(void)
     CHECK(IMFPresentationClock_GetTimeSource(clock, &got) == S_OK && got == ts);
     if (got) IMFPresentationTimeSource_Release(got);
     CHECK(IMFPresentationClock_GetClockCharacteristics(clock, &caps) == S_OK && (caps & MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ));
-    /* Windows' state table: a first Stop leaves the clock INVALID, Pause needs a running clock */
+    /* Windows' state table: a first Stop makes the clock STOPPED, Pause needs a running clock */
     CHECK(IMFPresentationClock_Stop(clock) == S_OK);
-    CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_INVALID);
+    CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_STOPPED);
     CHECK(IMFPresentationClock_Pause(clock) == MF_E_INVALIDREQUEST);
     CHECK(IMFPresentationClock_Stop(clock) == MF_E_CLOCK_STATE_ALREADY_SET);
     QueryPerformanceCounter(&qa);
@@ -1681,7 +1681,7 @@ static void test_resume_playback(void)
     CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionStarted, 5000) == S_OK);
     ULONGLONG u_started = unbiased_now(), u_jump = 0, u_end = 0;
     LONGLONG t_before = -1, t_after = -1, sys_after = 0, max_step = 0, prev = -1;
-    int ended = 0, back = 0;
+    int ended = 0, back = 0, stopped = 0;
     while (unbiased_now() - u_started < 80000000) {
         IMFMediaEvent *e = NULL;
         while (IMFMediaEventGenerator_GetEvent((IMFMediaEventGenerator *)s, MF_EVENT_FLAG_NO_WAIT, &e) == S_OK) {
@@ -1692,7 +1692,13 @@ static void test_resume_playback(void)
         MFTIME ct = 0, sys = 0;
         ULONGLONG u = unbiased_now();
         QueryPerformanceCounter(&q);
-        if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK) {
+        MFCLOCK_STATE cst = MFCLOCK_STATE_INVALID;
+        /* at the end the session stops its clock (it reads 0 then) and sends MESessionEnded after that: the state, read
+         * after the time, tells a time of the running clock; the end itself is waited for above */
+        if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK &&
+            IMFPresentationClock_GetState(pc, 0, &cst) == S_OK && cst == MFCLOCK_STATE_STOPPED) stopped = 1;
+        else if (pc && cst == MFCLOCK_STATE_RUNNING) {
+            CHECK(!stopped);   /* only the end stops it */
             if (prev >= 0 && ct < prev) back++;
             if (prev >= 0 && ct - prev > max_step) max_step = ct - prev;
             prev = ct;
@@ -1707,6 +1713,7 @@ static void test_resume_playback(void)
     CHECK(ended && u_end > u_jump);
     CHECK(u_end - u_started >= 16000000 && u_end - u_started < 50000000);   /* 2 s of audio, not cut short */
     CHECK(back == 0 && max_step < 5000000);               /* the clock did not leap */
+    CHECK(prev >= 16000000);                              /* and ran to the end of the audio before it was stopped */
     CHECK(t_after >= t_before && t_after - t_before < 5000000);
     QueryPerformanceCounter(&q);
     CHECK(sys_after >= gap && sys_after <= q.QuadPart);   /* its correlated system time is QPC, with the suspended time */
