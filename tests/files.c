@@ -3277,6 +3277,28 @@ static long ntp_reads(void)   /* how many read system calls this process has mad
     RCHECK(p);
     return p ? atol(p + 6) : 0;
 }
+/* argv: files.exe ntpaths-peer PID: a second process of the prefix that has opened a file, until it is stopped or process PID ends */
+static int ntp_peer_child(DWORD pid)
+{
+    HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, pid), ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "ntp1440-peer");
+    HANDLE h = CreateFileW(L"C:\\ntp1440\\f", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (!parent || h == INVALID_HANDLE_VALUE || !CloseHandle(h) || !SetEvent(ready)) return 1;
+    return (int)WaitForSingleObject(parent, INFINITE);
+}
+static HANDLE ntp_peer(void)
+{
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    char exe[MAX_PATH], cmd[MAX_PATH + 40];
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, "ntp1440-peer");
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" ntpaths-peer %lu", exe, GetCurrentProcessId());
+    RCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    HANDLE w[2] = { ready, pi.hProcess };
+    RCHECK(WaitForMultipleObjects(2, w, FALSE, 30000) == WAIT_OBJECT_0);
+    CloseHandle(pi.hThread); CloseHandle(ready);
+    return pi.hProcess;
+}
 static int test_nt_paths(void)
 {
     static const struct { const char *name; void *to; } fn[] = {
@@ -3318,13 +3340,27 @@ static int test_nt_paths(void)
         if (l) CloseHandle(l);
         if (d) CloseHandle(d);
     }
-    /* the same without the hook: a listing reads the attributes of every disk */
-    for (int k = 0; k < 3; k++) {
+    /* the same without the hook: a listing reads the attributes of every disk (1600 reads and more for 100 calls). As soon as the prefix has
+     * a second process, each open of a file reads its share record (share.cpp), so one is kept alive here: the numbers do not depend on when
+     * the prefix's services start. An NT path reads no more than CreateFileW (k == -1) of the same file, and both no more than that one
+     * record for each open and 10 for everything else (3 were counted: the counter's own file) */
+    HANDLE peer = ntp_peer();
+    long win32 = 0;
+    for (int k = -1; k < 3; k++) {
         long before = ntp_reads(), added;
-        for (int i = 0; i < 100; i++) if (k < 2 ? ntp(k ? 4 : 0, k ? L"\\??\\C:" : L"\\??\\C:\\ntp1440\\f") : !QueryDosDeviceW(L"C:", out, 512)) rfails++;
+        for (int i = 0; i < 100; i++) {
+            if (k < 0) {
+                HANDLE h = CreateFileW(L"C:\\ntp1440\\f", FILE_READ_ATTRIBUTES | SYNCHRONIZE, 7, NULL, OPEN_EXISTING, 0, NULL);
+                if (h == INVALID_HANDLE_VALUE || !CloseHandle(h)) rfails++;
+            } else if (k < 2 ? ntp(k ? 4 : 0, k ? L"\\??\\C:" : L"\\??\\C:\\ntp1440\\f") : !QueryDosDeviceW(L"C:", out, 512)) rfails++;
+        }
         added = ntp_reads() - before;
-        if (added >= 100) { printf("FAIL %d: 100 calls read %ld times\n", k, added); rfails++; }
+        if (k < 0) win32 = added;
+        if (added >= (k < 1 ? 111 : 100) || (!k && added > win32)) { printf("FAIL %d: 100 calls read %ld times, CreateFileW %ld\n", k, added, win32); rfails++; }
     }
+    RCHECK(WaitForSingleObject(peer, 0) == WAIT_TIMEOUT);   /* it was there all the time */
+    RCHECK(TerminateProcess(peer, 0) && WaitForSingleObject(peer, 30000) == WAIT_OBJECT_0);
+    CloseHandle(peer);
     /* a volume GUID this process did not use yet: the drives are the system's, whatever the program's registry says */
     swprintf(out, 512, L"%lsntp1440\\f", vol);
     for (int i = 0; i < 4; i++) ntp_guid(i == 0 ? "plain" : i == 1 ? "override" : i == 2 ? "denied" : "call", out, "\\Device\\HarddiskVolume1");
@@ -3388,6 +3424,7 @@ int main(int argc, char **argv) {
         printf(r ? "FILES FARTIME FAIL\n" : "FILES FARTIME OK\n");
         return r;
     }
+    if (argc > 2 && !strcmp(argv[1], "ntpaths-peer")) return ntp_peer_child(strtoul(argv[2], NULL, 10));
     if (argc > 4 && !strcmp(argv[1], "ntpaths-guid")) return ntp_guid_child(argv[2], argv[3], argv[4]);
     if (argc > 1 && !strcmp(argv[1], "ntpaths")) {
         int r = test_nt_paths();
