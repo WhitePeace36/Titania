@@ -1,7 +1,7 @@
 # Titania Master Execution Roadmap
 
 > **Source of truth** for Titania's phased roadmap toward complete Windows 11 (`10.0.26100`) user-mode compatibility on Linux (pure Wayland + PipeWire).  
-> Updated **2026-12-22** (HEAD `9c14151bd`, Phases 1–6 & 7.1/7.2/7.4/7.5 Done — Phase 7.3 Hunt-7 Ready & Holding for Go-Ahead).
+> Updated **2026-12-23** (HEAD `9c14151bd`, Phases 1–6 & 7.1/7.2/7.4/7.5 Done — Storm & Optimization Wave Active, Phase 7.3 Hunt-7 Follows Directly After).
 
 ---
 
@@ -106,7 +106,7 @@
      - Fix, independently review, and pin every verified finding with dual-arch regression tests.
    - **Dedicated Post-Hunt-7 Sibling Scan Phase:**
      - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
-4. **Performance Storm Benchmark & Optimization Suite + Packaging / Prefix Tooling:** *(Packaging/Prefix/Landlock DONE @ `8c9264c29`; Storm Benchmarks & Optimization Active/Pending Go-Ahead Alongside Hunt-7)*
+4. **Performance Storm Benchmark & Optimization Suite + Packaging / Prefix Tooling:** *(Packaging/Prefix/Landlock DONE @ `8c9264c29`; Storm Benchmarks & Optimization Active, Hunt-7 Follows Directly After)*
    - **Multi-Threaded Performance Storm Benchmarks (`tests/perf_storm_*`):** 1T + 8T/16T throughput & p50/p99 latency benchmarks (run both normally and under `TITANIA_DEBUG=1`) hammering every real game/engine/protector hot path — SEH/VEH (`INT3`, `PAGE_GUARD`, `PAGE_NOACCESS`, `NtContinue`, `RtlLookupFunctionEntry`), VM (`VirtualProtect`/`VirtualQuery`/`VirtualAlloc`), sync/handles (`NtWaitForSingleObject`/`MultipleObjects`, Event/Mutex/Semaphore, SRWLock/CS, IOCP, `DuplicateHandle`/`CloseHandle`), loader/introspection (`GetModuleHandle`/`GetProcAddress`/`LdrFindEntryForAddress`/`NtQuerySystemInformation`), User32 (`PeekMessage`/`SendMessage`/`GetWindowLongPtr`/`SetWindowPos`/`GetRawInputData`/timers), heap/CRT/file/registry/Winsock/direct-syscalls/COM/GDI/DWrite — profile every slow or poorly-scaling storm, optimize bottlenecks, and keep benchmarks in-tree to prevent regressions.
    - End-to-end profiling on real CPU-bound games (1% lows, micro-stutter, cold-start latency, memory footprint).
    - Steam Compatibility Tool (`toolmanifest.vdf`), desktop `.lnk` integration, CoW `reflink` prefix clone/reset (with automatic copy fallback on non-reflink filesystems), `--kill-prefix` (clean daemon shutdown), and optional `Z:` / Landlock prefix containment.
