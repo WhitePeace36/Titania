@@ -892,6 +892,12 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     if (!existed && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) {
+        extern bool tt_tx_name_taken(const char *unix_path);   /* kernel32_p3_ext.cpp */
+        if (tt_tx_name_taken(up)) {
+            free(up);
+            set_file_err(6800 /* ERROR_TRANSACTIONAL_CONFLICT */, (NTSTATUS)0xC0190001);
+            return INVALID_HANDLE_VALUE;
+        }
         size_t ulen = strlen(up);
         while (ulen > 1 && up[ulen - 1] == '/') ulen--;
         std::string trimmed(up, ulen);

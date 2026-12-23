@@ -301,8 +301,8 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n);
 void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock, bool superior_only = false);
 
 /* Apply or discard staged TxF files stolen from tx_state outside reg.mu.
- * Apply: 0, or the errno of the first file that cannot take its place. Then t is active again with what is left of staged
- * (that file and every deletion): the program can commit again or roll back. */
+ * Apply: 0, or the errno of a file that cannot take or leave its place. Then every file is again what it was before, and t
+ * is active with all of staged: the program can commit again or roll back. */
 int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStagedFile> &staged);
 void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged);
 

@@ -203,6 +203,8 @@ static bool tx_resolve_unix_path(const std::u16string &wpath, std::string &unix_
     return true;
 }
 
+static std::atomic<bool> s_tx_new_names{false};   /* tt_tx_name_taken */
+
 static uint64_t tx_stage_nonce()
 {
     static std::atomic<uint64_t> nonce{0};
@@ -670,6 +672,23 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
 
 } // namespace
 
+/* A name that MoveFileTransacted without MOVEFILE_REPLACE_EXISTING or CREATE_NEW gives a file is taken from then on: CreateFile
+ * outside of the transaction cannot make one there (win26100 own-tests test_hunt6_sibs_batch3_1438:288, 300).
+ * shortcut: only the transactions of this process; where another program makes the file the commit fails */
+bool tt_tx_name_taken(const char *unix_path)
+{
+    if (!s_tx_new_names.load(std::memory_order_acquire)) return false;
+    std::string key = to_lower_ascii(tx_normalize_abs_unix(unix_path));
+    auto &reg = tt_ktm::ktm_reg();
+    tt::ScopedLock lk(reg.mu);
+    for (auto &kv : reg.txs) {
+        auto *t = (tt_ktm::tx_state *)kv.second->u.custom.data;
+        auto it = t->staged_files.find(key);
+        if (t->state == 0 && it != t->staged_files.end() && it->second.noreplace && !it->second.deleted) return true;
+    }
+    return false;
+}
+
 DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
@@ -1086,6 +1105,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     if (it != t->staged_files.end())
                         old_stage = std::move(it->second.stage_unix);
                     bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
+                    if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
                     t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace };
                 }
             }
@@ -1397,6 +1417,7 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                         sent.stage_win.clear();
                         sent.deleted = true;
                         bool noreplace = (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
+                        if (noreplace) s_tx_new_names.store(true, std::memory_order_release);
                         t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace };
                     }
                 }
