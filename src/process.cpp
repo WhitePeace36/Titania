@@ -1878,12 +1878,12 @@ template <typename F> static void tt_libc_resolve(F &fn, const char *name)
 {
     __atomic_store_n(&fn, (F)dlsym(RTLD_NEXT, name), __ATOMIC_RELAXED);   /* racing threads store the same value */
 }
-static void touch_stack(void);
+static void touch_stack(int pages);
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
-    touch_stack();   /* (below) */
+    touch_stack(1);   /* (below) */
     return real_fork();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
@@ -1963,7 +1963,16 @@ extern "C" __attribute__((visibility("default"))) int *__errno_location(void) no
  * is no fault but EFAULT (bug: isatty said that a console is none).
  * pthread_kill is hidden, for the runtime only: libc has two versions of it, and Steam's libraries ask the old one whether a
  * thread has ended (ESRCH; the new one answers 0). A function here has no version and would answer both. */
-static __attribute__((noinline)) void touch_stack(void) { (void)*(volatile char *)((char *)__builtin_frame_address(0) - 4096); }   /* (read: behind a small stack of a coroutine lies foreign memory) */
+static __attribute__((noinline)) void touch_stack(int pages)
+{
+    for (char *at = (char *)__builtin_frame_address(0); pages--; ) {
+        at -= 4096;
+        (void)*(volatile char *)at;   /* (read: behind a small stack of a coroutine lies foreign memory) */
+        /* a stack in the program's .bss: its pages are read-only until the first write (bug: that was glibc's, and the process ended).
+         * Changes no byte, and memory that cannot be written stays as it is */
+        tt_touch_write_byte(at);
+    }
+}
 #define TT_BLOCKED_CALLS(X) \
     X(int, pthread_create, (pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg), (th, at, fn, arg), noexcept) \
     X(int, pthread_cancel, (pthread_t th), (th), ) \
@@ -2002,7 +2011,7 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 #undef X
 }
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(); return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
 TT_BLOCKED_CALLS(X)
 #undef X
 #define X(name) \
@@ -2010,7 +2019,7 @@ TT_BLOCKED_CALLS(X)
     { \
         sigset_t most; \
         if (!next_##name) load_blocked_calls(); \
-        touch_stack(); \
+        touch_stack(1); \
         if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; } \
         return next_##name(how, set, old); \
     }
