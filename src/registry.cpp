@@ -29,6 +29,7 @@
 #include "util/display_guid.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
+#include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/host_move.h"
 #include "util/regf.h"
@@ -415,7 +416,9 @@ struct Registry {
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
      * every write bumps (checking for other processes' changes costs no system call), and at [2]
      * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
-     * hive's files (settle); [7 + hive]: whose turn it is to get the hive's lock (flock_until) */
+     * hive's files (settle); [7 + hive]: whose turn it is to get the hive's lock (flock_until);
+     * [5 + hive]: odd while a process compacts the hive, another number each time (read_beside); [9 + hive]: the snapshot the
+     * last compaction wrote (stamp) */
     uint64_t *gen = nullptr;
     bool gen_shut = false;               /* registry.gen could not be opened for now (map_gen): other processes may have it */
     struct Hive {
@@ -505,7 +508,8 @@ void touch(Key *k) { k->write_time = now_ft(); }
  * first applies what the others appended, so all processes end up with the log's order (no lost
  * updates; the last writer wins). When the log has grown (and at exit) a process compacts it: a new
  * snapshot (tmp + rename) and a new, empty log, both carrying the next epoch, so a log that a crash
- * left behind next to a newer snapshot is ignored. Volatile keys live only in the log, which records
+ * left behind next to a newer snapshot is ignored. The new log says which log it follows and how long that was (Before), so a
+ * process that has the old one only reads what it had not seen of it, not the whole hive (follow). Volatile keys live only in the log, which records
  * the boot it belongs to: after a reboot they are gone. ---- */
 enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS, OP_LINK };
 const char op_letters[] = "CSVDXRAKL";   /* a record's first character; a version that does not know one skips the record */
@@ -1197,10 +1201,31 @@ struct LogFile {
     int ro = 0;              /* errno: why it is open for reading only */
     uint64_t epoch = 0;      /* (load_hive: the snapshot's) */
     bool pending = false;    /* it is "<log>.new" */
+    bool boot = false;       /* it is of this boot */
     off_t base = 0;          /* where its changes start, after the volatile keys a compaction put there */
 };
 /* where a log's changes start: after the "#" line */
 off_t log_base(const std::string &s) { size_t p = s.find("\n#\n"); return p == s.npos ? 0 : (off_t)p + 3; }
+/* the files a compaction made the new ones from: the second line of the new log (an older version skips it as an unknown record) */
+struct Before { uint64_t epoch = 0; ino_t log = 0; off_t end = 0; FileId snap; };
+/* tells a snapshot that a compaction wrote from one that somebody else put or changed there since */
+static_assert(sizeof(FileId) == 32);   /* (no padding, and the same in 32-bit processes) */
+uint64_t stamp(const FileId &f) { return tt_fnv1a_64(&f, sizeof f); }
+std::string before_text(const Before &b)
+{
+    char s[256];
+    snprintf(s, sizeof s, "#after %llu %llu %lld %llu %llu %lld %lld\n", (unsigned long long)b.epoch, (unsigned long long)b.log, (long long)b.end,
+             (unsigned long long)b.snap.dev, (unsigned long long)b.snap.ino, (long long)b.snap.size, (long long)b.snap.mtime);
+    return s;
+}
+bool parse_before(const std::string &log, Before *b)
+{
+    unsigned long long e, l, d, i; long long n, s, m;
+    size_t nl = log.find('\n');
+    if (nl == log.npos || sscanf(log.c_str() + nl, "\n#after %llu %llu %lld %llu %llu %lld %lld\n", &e, &l, &n, &d, &i, &s, &m) != 7) return false;
+    *b = { e, (ino_t)l, (off_t)n, { (dev_t)d, (ino_t)i, (off_t)s, (int64_t)m } };
+    return true;
+}
 int read_log(const std::string &path, LogFile &l, std::string &s, bool *header, bool *boot)
 {
     *header = *boot = false;
@@ -1261,7 +1286,7 @@ int load_hive(Key *root, int hive, LogFile &l)
     }
     l.epoch = epoch;
     if (!header) return 0;
-    l.base = log_base(s);
+    l.boot = boot; l.base = log_base(s);
     size_t head = s.find('\n') + 1;
     l.off = (off_t)(head + apply_records(root, s.data() + head, s.size() - head, false));
     if (!boot && reg.boot_id[0]) prune_volatile(root);   /* (an unknown boot id is no other boot) */
@@ -1607,6 +1632,39 @@ void map_gen()
     }
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
 }
+/* another process compacted what this one follows (hive lock held): the log it had until then is read to its end through the
+ * descriptor that is still open (nobody writes to it any more), then the changes in the new one (bug: the whole hive was parsed
+ * again, 4 to 20 ms with every registry call of this process waiting). false: they are not the next files after this process's,
+ * or somebody else (Lutris) wrote one of the snapshots: reload */
+bool follow(int hive)
+{
+    Registry::Hive &h = reg.hv[hive];
+    if (h.log_fd < 0 || !reg.gen) return false;
+    LogFile l;
+    std::string s;
+    Before b;
+    bool header, boot, done = false;
+    int err = read_log(log_path(hive), l, s, &header, &boot);
+    off_t base = log_base(s);
+    FileId snap = file_id(hive_path(hive));
+    if (!err && header && boot && base && parse_before(s, &b) && b.epoch == h.epoch && l.epoch == h.epoch + 1 && b.log == h.log_ino && b.snap == h.snap &&
+        b.end >= h.log_off && __atomic_load_n(&reg.gen[9 + hive], __ATOMIC_ACQUIRE) == stamp(snap)) {
+        std::string rest = read_from(h.log_fd, h.log_off, &err);
+        if (!err && h.log_off + (off_t)rest.size() == b.end) {
+            bool was = reg.loading;
+            reg.loading = true;
+            done = apply_records(hive_root(hive), rest.data(), rest.size(), true) == rest.size();
+            if (done) l.off = base + (off_t)apply_records(hive_root(hive), s.data() + base, s.size() - (size_t)base, true);
+            reg.loading = was;
+        }
+    }
+    if (!done) { if (l.fd >= 0) close(l.fd); return false; }
+    close(h.log_fd);
+    h.log_fd = l.fd; h.log_dev = l.dev; h.log_ino = l.ino; h.log_off = l.off; h.log_ro = l.ro; h.log_new = false; h.checked_ino = 0;
+    h.snap = snap; h.epoch = l.epoch;
+    set_limit(h, base);
+    return true;
+}
 /* apply what other processes logged since we last looked (hive lock held) */
 void catch_up(int hive, bool force = false)
 {
@@ -1621,7 +1679,7 @@ void catch_up(int hive, bool force = false)
         else if (h.log_fd >= 0) reload(hive);
         return;
     }
-    if (h.log_fd < 0 || st.st_ino != h.log_ino || st.st_dev != h.log_dev || st.st_size < h.log_off) { reload(hive); return; }
+    if (h.log_fd < 0 || st.st_ino != h.log_ino || st.st_dev != h.log_dev || st.st_size < h.log_off) { if (!follow(hive)) reload(hive); return; }
     if (st.st_size == h.log_off) return;
     int err = 0;
     std::string s = read_from(h.log_fd, h.log_off, &err);
@@ -1631,12 +1689,34 @@ void catch_up(int hive, bool force = false)
     h.log_off += (off_t)apply_records(hive_root(hive), s.data(), s.size(), true);
     reg.loading = was;
 }
+/* another process compacts, with the hive's lock (it reads all, writes and syncs: 10 to 500 ms). The log has every change until
+ * then and nobody writes to it meanwhile: a read takes the changes from there and does not wait */
+bool read_beside(int hive)
+{
+    Registry::Hive &h = reg.hv[hive];
+    if (!reg.gen || h.load_err || h.log_fd < 0) return false;
+    const uint64_t c = __atomic_load_n(&reg.gen[5 + hive], __ATOMIC_ACQUIRE), g = __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE);
+    struct stat st;
+    if (!(c & 1) || stat(log_path(hive).c_str(), &st) || st.st_ino != h.log_ino || st.st_dev != h.log_dev) return false;
+    int err = 0;
+    std::string s = read_from(h.log_fd, h.log_off, &err);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (err || h.log_off + (off_t)s.size() != st.st_size || __atomic_load_n(&reg.gen[5 + hive], __ATOMIC_ACQUIRE) != c) return false;
+    bool was = reg.loading;
+    reg.loading = true;
+    h.log_off += (off_t)apply_records(hive_root(hive), s.data(), s.size(), true);
+    reg.loading = was;
+    h.seen_gen = g;
+    refresh_private_hives(hive);
+    return true;
+}
 /* another process changed a hive: apply its changes. One atomic load when nothing changed. */
 void refresh(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     if (reg.gen && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
     if (h.ex_depth || h.compacting) return;   /* a write/compaction caught up when it started, and nobody else writes now */
+    if (read_beside(hive)) return;
     hive_lock(hive, false);
     if (!h.lock_err) {
         uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
@@ -1656,6 +1736,8 @@ void settle(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     catch_up(hive);
+    /* (left by a compaction that was killed: read_beside must not take this write for one) */
+    if (reg.gen && (__atomic_load_n(&reg.gen[5 + hive], __ATOMIC_RELAXED) & 1)) __atomic_add_fetch(&reg.gen[5 + hive], 1, __ATOMIC_SEQ_CST);
     /* (the mark spares every write a stat of the snapshot; it goes when the log is one that new processes read) */
     if ((!reg.gen || h.log_new || __atomic_load_n(&reg.gen[3 + hive], __ATOMIC_ACQUIRE)) && !h.load_err && !reg.no_seed) {
         int err = finish_compaction(hive);
@@ -1828,9 +1910,12 @@ bool compact(int hive)
     h.compacting = true;
     pthread_mutex_unlock(&h.compact_mu);
     reg_unlock();
+    const uint64_t number = reg.gen ? (__atomic_load_n(&reg.gen[5 + hive], __ATOMIC_RELAXED) | 1) + 2 : 0;
+    if (number) __atomic_store_n(&reg.gen[5 + hive], number, __ATOMIC_SEQ_CST);
 
     Key fresh; fresh.name = root_name; fresh.hive = hive;
     LogFile l;
+    const FileId snap = file_id(path);
     int err = load_hive(&fresh, hive, l);
     if (l.fd >= 0) close(l.fd);
     uint64_t epoch = l.epoch + 1;
@@ -1850,6 +1935,7 @@ bool compact(int hive)
     std::string body;
     if (ok) {
         body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + boot_id + "\n";
+        if (l.boot && file_id(path) == snap) body += before_text({ l.epoch, l.ino, l.off, snap });
         volatile_records(&fresh, u16(), body);
         body += "#\n";   /* changes start after this line */
     }
@@ -1863,6 +1949,7 @@ bool compact(int hive)
     }
     int log_err = ok && rename(next.c_str(), lpath.c_str()) ? errno : 0;
     free(sbuf);
+    if (number) __atomic_store_n(&reg.gen[5 + hive], number + 1, __ATOMIC_SEQ_CST);
 
     reg_wrlock();
     pthread_mutex_lock(&h.compact_mu);
@@ -1874,6 +1961,7 @@ bool compact(int hive)
     if (!ok) { tt_log("registry: cannot write %s: %s\n", path.c_str(), strerror(err ? err : ENOMEM)); return false; }
     if (!log_err && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
     h.snap = file_id(path); h.epoch = epoch;
+    if (reg.gen) __atomic_store_n(&reg.gen[9 + hive], stamp(h.snap), __ATOMIC_RELEASE);
     if (!log_err) log_err = open_log(hive);
     set_limit(h, (off_t)body.size());   /* (a loaded hive's keys may fill more than COMPACT_AT) */
     h.wrote = false;

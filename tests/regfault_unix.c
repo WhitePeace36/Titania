@@ -2,6 +2,7 @@
  * in force while the file $REGFAULT_ON exists:
  *   o  open/fopen fails with errno        r  pread fails with errno
  *   k  the process is killed right after a write to the file
+ *   s  fsync and fdatasync of the file fail with errno
  *   f  flock of the file fails with errno
  *   n  as on NFS: no exclusive flock of the file through a descriptor open for reading only (EBADF)
  *   x  from the first flock of the file on, the process has no free descriptor
@@ -24,7 +25,7 @@ static int err;
 __attribute__((constructor)) static void init(void)
 {
     const char *f = getenv("REGFAULT"), *o = getenv("REGFAULT_ON");
-    if (!f || !o || sscanf(f, "%c:%255[^:]:%d", &op, path, &err) < 2 || (strchr("orf", op) && err <= 0)) abort();   /* a fault that cannot happen would pass */
+    if (!f || !o || sscanf(f, "%c:%255[^:]:%d", &op, path, &err) < 2 || (strchr("orfs", op) && err <= 0)) abort();   /* a fault that cannot happen would pass */
     snprintf(on, sizeof on, "%s", o);
     unsetenv("LD_PRELOAD");   /* this process only, not the services it starts */
 }
@@ -67,6 +68,8 @@ ssize_t write(int fd, const void *b, size_t n)
     if (hit_fd('k', fd)) kill(getpid(), SIGKILL);
     return r;
 }
+int fsync(int fd) { if (hit_fd('s', fd)) { errno = err; return -1; } return NEXT(fsync)(fd); }
+int fdatasync(int fd) { if (hit_fd('s', fd)) { errno = err; return -1; } return NEXT(fdatasync)(fd); }
 int flock(int fd, int how)
 {
     if (hit_fd('f', fd)) { errno = err; return -1; }
