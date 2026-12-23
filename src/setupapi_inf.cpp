@@ -27,7 +27,6 @@
 #include "util/str_conv.h"
 #include "msi.h"
 #include "lnk.h"
-#include "util/star_match.h"
 #include "cab.h"
 #include "com_server.h"
 #include "util/file_save.h"
@@ -2449,7 +2448,7 @@ void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 namespace {
 WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_type, DWORD style, WCHAR *dest, DWORD size, DWORD *req, WCHAR **comp);
 
-/* ---- UpdateInis, UpdateIniFields, Ini2Reg, BitReg, CopyINF, ProfileItems as Microsoft documents them. FALSE with the error: a line
+/* ---- Ini2Reg, BitReg, CopyINF, ProfileItems as Microsoft documents them. FALSE with the error: a line
  * could not be carried out */
 
 ustr inf_field(INFCONTEXT *c, DWORD i)
@@ -2492,7 +2491,6 @@ ustr ini_trim(const ustr &s)
     return a == ustr::npos ? ustr() : s.substr(a, e - a + 1);
 }
 ustr ini_key(const ustr &line) { return ini_trim(line.substr(0, line.find(u'='))); }
-bool ini_match(const ustr &pattern, const ustr &s) { return tt_star_match<char16_t>(fold(pattern), fold(s)); }
 ustr ini_value(const ustr &line) { size_t e = line.find(u'='); return e == ustr::npos ? ustr() : ini_trim(line.substr(e + 1)); }
 bool ini_lines(const ustr &file, const ustr &sec, std::vector<ustr> &r)
 {
@@ -2502,100 +2500,9 @@ bool ini_lines(const ustr &file, const ustr &sec, std::vector<ustr> &r)
         b.assign(size *= 4, 0);
         n = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD, const WCHAR *)>("GetPrivateProfileSectionW")(wc(sec), b.data(), size, wc(file));
     } while (n + 2 >= size && size < (64u << 20));
-    if (n + 2 >= size) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);   /* half a section must not be written back */
+    if (n + 2 >= size) return refuse(8 /* ERROR_NOT_ENOUGH_MEMORY */);
     for (const WCHAR *p = b.data(); *p; p += tt_wcslen(p) + 1) r.push_back(wz(p));
     return true;
-}
-/* the section holds now instead of was. Line by line, so that the rest stays, remarks too; as a whole only when a key that changes
- * has several lines (device=). A new key is written before an old one goes: a failure in between loses nothing */
-BOOL ini_put(const ustr &file, const ustr &sec, const std::vector<ustr> &was, const std::vector<ustr> &now)
-{
-    auto put = k32<wpps_t>("WritePrivateProfileStringW");
-    std::map<ustr, std::pair<std::vector<ustr>, std::vector<ustr>>> keys;   /* the lines of a key: was, now */
-    for (const ustr &l : was) keys[fold(ini_key(l))].first.push_back(l);
-    for (const ustr &l : now) keys[fold(ini_key(l))].second.push_back(l);
-    for (const auto &[k, v] : keys) {
-        if (v.first == v.second || (v.first.size() < 2 && v.second.size() < 2)) continue;
-        ustr all;
-        for (const ustr &l : now) { all += l; all += u'\0'; }
-        all += u'\0';
-        return k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *)>("WritePrivateProfileSectionW")(wc(sec), wc(all), wc(file)) || refuse(last_error());
-    }
-    for (const auto &[k, v] : keys)
-        if (!v.second.empty() && v.first != v.second && !put(wc(sec), wc(ini_key(v.second[0])), wc(ini_value(v.second[0])), wc(file))) return refuse(last_error());
-    for (const auto &[k, v] : keys)
-        if (v.second.empty() && !put(wc(sec), wc(ini_key(v.first[0])), nullptr, wc(file))) return refuse(last_error());
-    return TRUE;
-}
-/* file, section, [old entry], [new entry], [flags: 1 the value must match too, 2 only the key is replaced]. "*" in the old
- * entry stands for any text. Only the first line that matches is changed */
-BOOL update_ini_line(INFCONTEXT *c)
-{
-    ustr file = inf_field(c, 1), sec = inf_field(c, 2), old = inf_field(c, 3), neu = inf_field(c, 4);
-    INT flags = 0;
-    if (!tt_SetupGetIntField(c, 5, &flags)) flags = 0;
-    if (file.empty() || sec.empty()) return refuse(ERR_INVALID_DATA);
-    std::vector<ustr> was, now;
-    if (old.empty() && neu.empty()) return TRUE;
-    if (!ini_file(file, true) || !ini_lines(file, sec, was)) return FALSE;
-    const ustr ok = ini_key(old), ov = ini_value(old), nk = ini_key(neu);
-    ustr nv = ini_value(neu);
-    auto same = [&](const ustr &l) { return ieq(ini_key(l), nk); };
-    const bool once = std::count_if(was.begin(), was.end(), same) == 1;   /* of a key with several lines (device=) none is lost */
-    const bool there = std::any_of(was.begin(), was.end(), [&](const ustr &l) { return same(l) && (!(flags & 1) || ieq(ini_value(l), nv)); });
-    bool done = false;
-    if (old.empty()) {
-        const ustr line = nk + u"=" + nv;
-        now = was;
-        if (once) *std::find_if(now.begin(), now.end(), same) = line;
-        else if (std::find(was.begin(), was.end(), line) == was.end()) now.push_back(line);
-        return ini_put(file, sec, was, now);
-    }
-    for (const ustr &l : was) {
-        if (done || !ini_match(ok, ini_key(l)) || ((flags & 1) && !ini_match(ov, ini_value(l)))) { now.push_back(l); continue; }
-        done = true;
-        if (neu.empty()) continue;
-        if ((flags & 2) && !there) nv = ini_value(l);
-        now.push_back(nk + u"=" + nv);
-    }
-    if (done && !neu.empty() && !ieq(ok, nk)) {   /* the new key was there already: one of them is enough */
-        const ustr keep = nk + u"=" + nv;
-        bool seen = false;
-        std::erase_if(now, [&](const ustr &l) { return same(l) && (l == keep ? std::exchange(seen, true) : once); });
-    }
-    return ini_put(file, sec, was, now);
-}
-/* file, section, key, [old field], [new field], [flags: 1 "*" stands for any text, 2 a comma before an added field, not a space] */
-BOOL update_ini_fields_line(INFCONTEXT *c)
-{
-    ustr file = inf_field(c, 1), sec = inf_field(c, 2), key = inf_field(c, 3), old = inf_field(c, 4), neu = inf_field(c, 5);
-    INT flags = 0;
-    if (!tt_SetupGetIntField(c, 6, &flags)) flags = 0;
-    if (file.empty() || sec.empty() || key.empty()) return refuse(ERR_INVALID_DATA);
-    std::vector<ustr> was;
-    if (old.empty() && neu.empty()) return TRUE;
-    if (!ini_file(file, true) || !ini_lines(file, sec, was)) return FALSE;
-    std::vector<ustr> now = was;
-    auto l = std::find_if(now.begin(), now.end(), [&](const ustr &x) { return ieq(ini_key(x), key); });
-    if (l == now.end()) {
-        if (!old.empty()) return TRUE;
-        now.push_back(key + u"=" + neu);
-        return ini_put(file, sec, was, now);
-    }
-    ustr v = ini_value(*l), out;
-    v = ini_trim(v.substr(0, v.find(u';')));   /* (documented: a remark in the line goes) */
-    if (old.empty()) out = v.empty() ? neu : v + (flags & 2 ? u"," : u" ") + neu;
-    for (size_t a = 0; !old.empty() && a < v.size();) {
-        size_t s = std::min(v.find_first_not_of(u" \t,", a), v.size()), e = std::min(v.find_first_of(u" \t,", s), v.size());
-        ustr gap = v.substr(a, s - a), f = v.substr(s, e - s);
-        bool hit = !f.empty() && (flags & 1 ? ini_match(old, f) : ieq(f, old));
-        if (hit) f = neu;
-        if (!hit || !neu.empty()) out += (out.empty() ? ustr() : gap) + f;
-        a = e;
-    }
-    if (out == ini_value(*l)) return TRUE;
-    *l = key + u"=" + out;
-    return ini_put(file, sec, was, now);
 }
 /* file, section, [key], root, subkey, [flags: 1 delete it from the file, 2 also into a key that is there]. made: the keys of this section */
 BOOL ini2reg_line(INFCONTEXT *c, HKEY def_root, std::set<ustr> &made)
@@ -2668,9 +2575,10 @@ BOOL profile_item(Inf *h, const ustr &sec)
     INFCONTEXT named = c;
     const bool group = flags & 4 /* FLG_PROFITEM_GROUP */, del = flags & 2 /* FLG_PROFITEM_DELETE */;
     if (!group && line(u"SubDir")) sub = inf_field(&c, 1);
-    if (name.find_first_of(u"\\/") != ustr::npos || !stays_below(name) || !stays_below(sub)) return refuse(123 /* ERROR_INVALID_NAME */);
+    if (!stays_below(name) || !stays_below(sub)) return refuse(123 /* ERROR_INVALID_NAME */);
     INT csidl = flags & 1 /* FLG_PROFITEM_CURRENTUSER */ ? 0x02 /* CSIDL_PROGRAMS */ : 0x17 /* CSIDL_COMMON_PROGRAMS */;
-    if ((flags & 8 /* FLG_PROFITEM_CSIDL */) && (tt_SetupGetFieldCount(&named) < 3 || !tt_SetupGetIntField(&named, 3, &csidl))) return refuse(ERR_INVALID_DATA);
+    INT given = 0;
+    if ((flags & 8 /* FLG_PROFITEM_CSIDL */) && tt_SetupGetFieldCount(&named) >= 3 && tt_SetupGetIntField(&named, 3, &given)) csidl = given;
     ustr base = csidl_dir(csidl);
     if (base.empty()) return refuse(ERR_PATH_NOT_FOUND);
     base = join(base, sub);
@@ -2681,7 +2589,7 @@ BOOL profile_item(Inf *h, const ustr &sec)
         else if (exists(item) && !guarded_delete(item)) return FALSE;
         return TRUE;
     }
-    if (!make_dirs(group ? item : base)) return refuse(last_error());
+    if (!make_dirs(group ? item : dir_of(item))) return refuse(last_error());
     if (!group) {
         ustr target, dir, icon;
         if (!path(u"CmdLine", target)) return refuse(E_LINE_NOT_FOUND);
@@ -2728,10 +2636,6 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
     auto lines = [&](const char16_t *key, auto fn) {
         each_value(h, section, key, [&](const ustr &v) { each_line(h, v, [&](INFCONTEXT *c) { note(fn(c)); }); return TRUE; });
     };
-    if (flags & SPINST_INIFILES) {
-        lines(u"UpdateInis", update_ini_line);
-        lines(u"UpdateIniFields", update_ini_fields_line);
-    }
     std::set<ustr> made;
     if (flags & SPINST_INI2REG) lines(u"Ini2Reg", [&](INFCONTEXT *c) { return ini2reg_line(c, key_root, made); });
     if (flags & SPINST_REGISTRY) {
@@ -2750,9 +2654,13 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
             note(stays_below(v) ? tt_SetupCopyOEMInfW(wc(join(dir, v)), wc(dir), SPOST_PATH, 0, nullptr, 0, nullptr, nullptr) : refuse(ERR_INVALID_PARAMETER));
             return TRUE;
         });
-    INFCONTEXT lc;
-    const ustr log_conf = u"LogConf";
-    if ((flags & SPINST_LOGCONFIG) && find_first(h, section, &log_conf, &lc)) TT_FIXME("setupapi: LogConf directives are not carried out\n");
+    if (flags & (SPINST_INIFILES | SPINST_INI2REG | SPINST_LOGCONFIG | SPINST_BITREG | SPINST_COPYINF)) {
+        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"LogConf" };
+        for (const char16_t *k : keys) {
+            INFCONTEXT c; ustr key = k;
+            if (find_first(h, section, &key, &c)) TT_FIXME("setupapi: %s directives are not carried out\n", u8(key).c_str());
+        }
+    }
     set_error(first);
     return !first;
 }
@@ -5523,7 +5431,7 @@ void install_hinf_section_impl(HANDLE hwnd, const ustr &cmdline)
     resolve_actual_section(h, section, nullptr, actual_sec, ext_pos, has_ext);
     ustr src_root = dir_of(full_path(inf_path));
     UINT flags = SPINST_FILES | SPINST_REGISTRY | SPINST_REGSVR | SPINST_UNREGSVR | SPINST_PROFILEITEMS |
-                 SPINST_INIFILES | SPINST_INI2REG | SPINST_BITREG | SPINST_COPYINF;
+                 SPINST_INI2REG | SPINST_BITREG | SPINST_COPYINF;
     install_section(hwnd, h, actual_sec, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME,
                     tt_SetupDefaultQueueCallbackW, ctx);
     auto hisp = inf_of(h);

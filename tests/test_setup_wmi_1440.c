@@ -1,4 +1,4 @@
-/* Wave 1440: INF sections that were reported as done and were not (UpdateInis, UpdateIniFields, Ini2Reg, BitReg, CopyINF, the
+/* Wave 1440: INF sections that were reported as done and were not (Ini2Reg, BitReg, CopyINF, the
  * shortcuts of ProfileItems, SetupVerifyInfFile), the 32- and 64-bit half of the registry in INF files and in WMI's StdRegProv,
  * WMI's Win32_Bus, CPAcquireContext of dssenh.dll and the flags of a file queue. What is expected is Microsoft's documentation of
  * the directives; "recorded" is Windows 11 26100 (win-26100-q1440: RUN4 for SetupVerifyInfFile, RUN16 C, RUN17 D). */
@@ -56,46 +56,13 @@ static const char *ini(const char *sec, const char *key)
 }
 #define INI(sec, key, want) do { const char *g_ = ini(sec, key); if (strcmp(g_, want)) { printf("FAIL line %d: [%s] %s is \"%s\", not \"%s\"\n", __LINE__, sec, key, g_, want); fails++; } } while (0)
 
-static void update_inis(void)
+static void install_hinf(void)
 {
-    char b[4096]; DWORD n = 0; HANDLE h;
-    text(T "\\a.ini", "[S]\r\n; stays\r\nk1=old\r\nk2=two\r\nren=val\r\nboth=1\r\nother=2\r\n[D]\r\ndevice=a.386\r\ndevice=b.386\r\ndevice=*mouse\r\nswap=1\r\n"
-                      "[F]\r\npath=one,two three ; remark\r\nlist=abc xyz x\r\nstar=a* ab\r\n");
-    CHECK(install(HEAD "[I]\nUpdateInis=U,U2\nUpdateIniFields=L\n"
-        "[U]\n%24%\\w1440setup\\a.ini,S,,\"new=1\"\n"
-        "%24%\\w1440setup\\a.ini,S,\"k1=anything\",\"k1=fresh\"\n"          /* 0: only the key must match */
-        "%24%\\w1440setup\\a.ini,S,\"k2\"\n"                                /* no new entry: deleted */
-        "%24%\\w1440setup\\a.ini,S,\"nokey=1\",\"never=1\"\n"
-        "%24%\\w1440setup\\a.ini,S,\"both=9\",\"never=1\",1\n"              /* 1: the value too */
-        "%24%\\w1440setup\\a.ini,S,\"ren=\",\"renamed=no\",2\n"             /* 2: a new key, the old value */
-        "%24%\\w1440setup\\a.ini,D,\"device=b.386\",,1\n%24%\\w1440setup\\a.ini,D,,\"device=c.386\"\n"   /* a key with several lines: one more */
-        "%24%\\w1440setup\\a.ini,D,\"swap=1\",\"device=d.386\"\n"   /* and no line of it lost */
-        "[U2]\n%24%\\w1440setup\\a.ini,S,\"both=*\",\"other=3\",3\n"        /* 3: other=3 is not there: other gets the old value */
-        "%24%\\w1440setup\\a.ini,New,,\"a=b=c\"\n"
-        "[L]\n%24%\\w1440setup\\a.ini,F,path,two,TWO\n%24%\\w1440setup\\a.ini,F,path,,four,2\n%24%\\w1440setup\\a.ini,F,path,one\n"
-        "%24%\\w1440setup\\a.ini,F,list,x*,,1\n%24%\\w1440setup\\a.ini,F,star,a*,b\n", SPINST_INIFILES));
-    INI("S", "new", "1"); INI("S", "k1", "fresh"); INI("S", "k2", "-"); INI("S", "never", "-"); INI("S", "ren", "-");
-    INI("S", "renamed", "val"); INI("S", "both", "-"); INI("S", "other", "1"); INI("New", "a", "b=c");
-    INI("F", "path", "TWO three,four"); INI("F", "list", "abc"); INI("F", "star", "b ab");
-    n = GetPrivateProfileSectionA("D", b, sizeof b, T "\\a.ini");
-    CHECK(n == 53 && !memcmp(b, "device=a.386\0device=*mouse\0device=d.386\0device=c.386\0", 54));
-    h = CreateFileA(T "\\a.ini", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-    CHECK(ReadFile(h, b, sizeof b - 1, &n, NULL)); CloseHandle(h); b[n] = 0;
-    CHECK(strstr(b, "; stays"));
-    /* a name alone is in the Windows directory, as for WritePrivateProfileString */
-    CHECK(install(HEAD "[I]\nUpdateInis=U\n[U]\nw1440s.ini,S,,\"a=1\"\n", SPINST_INIFILES) && there("C:\\windows\\w1440s.ini"));
-    /* outside the prefix's drive: refused, as for the files of an INF */
-    CHECK(!install(HEAD "[I]\nUpdateInis=U\n[U]\nZ:\\tmp\\w1440.ini,S,,\"a=1\"\n", SPINST_INIFILES) && GetLastError() == ERROR_ACCESS_DENIED);
-    CHECK(!there("Z:\\tmp\\w1440.ini"));
-    /* a flag that is not given: nothing is done */
-    CHECK(install(HEAD "[I]\nUpdateInis=U\n[U]\n%24%\\w1440setup\\a.ini,S,,\"new=2\"\n", SPINST_REGISTRY));
-    INI("S", "new", "1");
+    BYTE v[8]; DWORD n = sizeof v;
     /* InstallHinfSection does all of it */
-    text(T "\\hinf.inf", HEAD "[I]\nUpdateInis=U\nAddReg=A\nBitReg=B\n[U]\n%24%\\w1440setup\\a.ini,S,,\"hinf=1\"\n"
+    text(T "\\hinf.inf", HEAD "[I]\nAddReg=A\nBitReg=B\n"
          "[A]\nHKCU," KEY "\\hinf,v,1,00,00\n[B]\nHKCU," KEY "\\hinf,v,1,0x02,1\n");
     InstallHinfSectionA(NULL, NULL, "I 128 " T "\\hinf.inf", 0);
-    INI("S", "hinf", "1");
-    BYTE v[8]; n = sizeof v;
     CHECK(!RegGetValueA(HKEY_CURRENT_USER, KEY "\\hinf", "v", RRF_RT_REG_BINARY, NULL, v, &n) && n == 2 && v[0] == 0 && v[1] == 2);
 }
 
@@ -105,32 +72,13 @@ static void after_a_failure(void)
 {
     HKEY k; BYTE v[4]; DWORD n = sizeof v;
     text(T "\\a.ini", "[S]\r\nk=1\r\n");
-    CHECK(!install(HEAD "[I]\nUpdateInis=U\nIni2Reg=R\nAddReg=A\nBitReg=B\n[U]\nZ:\\tmp\\w1440.ini,S,,\"a=1\"\n%24%\\w1440setup\\a.ini,S,,\"after=1\"\n"
+    CHECK(!install(HEAD "[I]\nIni2Reg=R\nAddReg=A\nBitReg=B\n"
         "[R]\n%24%\\w1440setup\\a.ini,S,k,HKNO," KEY "\\after\n%24%\\w1440setup\\a.ini,S,k,HKCU," KEY "\\after2\n"
-        "[A]\nHKCU," KEY "\\after,v,,yes\nHKCU," KEY "\\after,b,1,00\n[B]\nHKCU," KEY "\\after,b,1,1,9\nHKCU," KEY "\\after,b,1,4,0\n",
-        SPINST_INIFILES | SPINST_INI2REG | SPINST_REGISTRY | SPINST_BITREG) && GetLastError() == ERROR_ACCESS_DENIED);
-    INI("S", "after", "1");
+        "[A]\nHKCU," KEY "\\after,v,,yes\nHKCU," KEY "\\after,b,1,00\n[B]\nHKCU," KEY "\\after,none,1,1,0\nHKCU," KEY "\\after,b,1,4,0\n",
+        SPINST_INI2REG | SPINST_REGISTRY | SPINST_BITREG) && GetLastError() == ERROR_INVALID_DATA);
     CHECK(!strcmp(reg(HKEY_CURRENT_USER, KEY "\\after2", "k", 0), "1") && !strcmp(reg(HKEY_CURRENT_USER, KEY "\\after", "v", 0), "yes"));
     CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, KEY "\\after", 0, KEY_READ, &k) && !RegQueryValueExA(k, "b", NULL, NULL, v, &n) && v[0] == 4); RegCloseKey(k);
 }
-/* what a line does not name stays: other lines of a key with several, remarks, blank lines */
-static void nothing_lost(void)
-{
-    static const char rem[] = "[Rem]\r\n; first\r\n\r\ndevice=a\r\ndevice=b\r\n; mid\r\nk=2\r\n";
-    char b[1000]; DWORD n; HANDLE h;
-    text(T "\\a.ini", "[E]\r\ndevice=a.386\r\ndevice=b.386\r\ndevice=c.386\r\n[E2]\r\ndevice=a.386\r\ndevice=b.386\r\ndevice=c.386\r\n"
-                      "[Rem]\r\n; first\r\n\r\ndevice=a\r\ndevice=b\r\n; mid\r\nk=1\r\n");
-    CHECK(install(HEAD "[I]\nUpdateInis=U\n[U]\n%24%\\w1440setup\\a.ini,E,\"device=a.386\",\"device=n.386\"\n"
-        "%24%\\w1440setup\\a.ini,E2,\"device=a.386\"\n%24%\\w1440setup\\a.ini,Rem,\"k=1\",\"k=2\"\n", SPINST_INIFILES));
-    n = GetPrivateProfileSectionA("E", b, sizeof b, T "\\a.ini");
-    CHECK(n == 39 && !memcmp(b, "device=n.386\0device=b.386\0device=c.386\0", 40));
-    n = GetPrivateProfileSectionA("E2", b, sizeof b, T "\\a.ini");
-    CHECK(n == 26 && !memcmp(b, "device=b.386\0device=c.386\0", 27));
-    h = CreateFileA(T "\\a.ini", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-    CHECK(ReadFile(h, b, sizeof b - 1, &n, NULL)); CloseHandle(h); b[n] = 0;
-    CHECK(strstr(b, rem));
-}
-
 static const char *reg(HKEY root, const char *key, const char *name, DWORD view)
 {
     static char b[200]; DWORD n = sizeof b, t = 0; HKEY k;
@@ -246,6 +194,12 @@ static void profile_items(void)
     CHECK(install(HEAD "[I]\nProfileItems=P\n[P]\nName=W1440 menu,8,0x0b\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
     SHGetFolderPathW(NULL, CSIDL_STARTMENU, NULL, 0, w); wcscat(w, L"\\W1440 menu.lnk");
     CHECK(GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES);
+    /* flag 8 without a folder: the usual one; a name with a folder in it: the folder is made, for a group and for a link */
+    CHECK(install(HEAD "[I]\nProfileItems=P\n[P]\nName=W1440 eight,9\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
+    snprintf(lnk, sizeof lnk, "%s\\W1440 eight.lnk", prog); CHECK(there(lnk));
+    CHECK(install(HEAD "[I]\nProfileItems=G,P\n[G]\nName=\"W1440A\\Inner\",5\n[P]\nName=\"W1440B\\Game\",1\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
+    snprintf(lnk, sizeof lnk, "%s\\W1440A\\Inner", prog); CHECK(there(lnk));
+    snprintf(lnk, sizeof lnk, "%s\\W1440B\\Game.lnk", prog); CHECK(there(lnk));
     /* a name never leads out of the start menu */
     CHECK(!install(HEAD "[I]\nProfileItems=P\n[P]\nName=\"..\\w1440evil\",1\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
     CHECK(!install(HEAD "[I]\nProfileItems=P\n[P]\nName=w1440evil,1\nSubDir=\"..\\..\"\nCmdLine=24,w1440setup,prog.exe\n", SPINST_PROFILEITEMS));
@@ -435,7 +389,7 @@ int main(void)
     need_own_prefix();
     CoInitialize(NULL);
     CreateDirectoryA(T, NULL);
-    update_inis(); after_a_failure(); nothing_lost(); ini2reg(); bitreg(); copyinf(); profile_items(); verify_inf(); queue_flags(); nul_in_inf();
+    install_hinf(); after_a_failure(); ini2reg(); bitreg(); copyinf(); profile_items(); verify_inf(); queue_flags(); nul_in_inf();
     views(); wmi_views(); win32_bus();
     dss();
     if (!fails) printf("TEST_SETUP_WMI_1440 OK\n");
