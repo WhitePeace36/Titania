@@ -1,0 +1,831 @@
+/* Exceptions that leave a callback of the program (wave 1440, question 98).
+ *   rows   one child process per row recorded on Windows 11 26100 (tools/win_probe/sweep138_oracle.c, x64 and x86 are equal):
+ *          the callback raises E0001234 or writes to address 0x10, with and without a handler around the API call. The rows
+ *          say whether that handler is reached, the process ends (exit code), or the API swallows the exception; how often
+ *          vectored handlers and the unhandled filter ran; and whether the same API works afterwards on another thread and
+ *          on the same one. Not here: CryptMsgUpdate (crypt32's own tests).
+ *   more   both phases and __finally order, longjmp, nested calls, exceptions during an unwind, stack overflow, fibers, and
+ *          the state builtins keep across a callback.
+ * callback_exceptions_1440.exe [rows|more|NAME] */
+#define COBJMACROS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <mmsystem.h>
+#include <mmreg.h>
+#include <msacm.h>
+#include <objbase.h>
+#include <wincrypt.h>
+#include <winhttp.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SEED 0xDEADBEEFu
+#define CODE 0xE0001234u
+#define GET(dll, name) ((void *)GetProcAddress(LoadLibraryW(dll), name))
+
+/* ==== __try/__except/__finally without the compiler's help: the same test for both arches ==== */
+struct node {
+    int (*filter)(struct node *, EXCEPTION_RECORD *);   /* 1: take it */
+    void (*finally)(struct node *);
+    char tag;
+    volatile LONG asked;
+    volatile DWORD code;
+};
+#ifdef __x86_64__
+int seh_call(void (*fn)(void *), void *arg, struct node *n);   /* 1: the handler ran */
+extern char seh_call_land[];
+__asm__(
+    ".text\n.globl seh_call\n.def seh_call; .scl 2; .type 32; .endef\n.seh_proc seh_call\nseh_call:\n"
+    "\tsubq $56, %rsp\n\t.seh_stackalloc 56\n\t.seh_endprologue\n\t.seh_handler seh_call_handler, @except, @unwind\n"
+    "\tmovq %r8, 32(%rsp)\n\tmovq %rcx, %rax\n\tmovq %rdx, %rcx\n\tcall *%rax\n\txorl %eax, %eax\n"
+    ".globl seh_call_land\nseh_call_land:\n\taddq $56, %rsp\n\tretq\n.seh_endproc\n");
+__attribute__((used)) EXCEPTION_DISPOSITION seh_call_handler(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    struct node *n = *(struct node **)((char *)frame + 32);
+    if (r->ExceptionFlags & 0x66) { if (n->finally && !(r->ExceptionFlags & 0x20)) n->finally(n); return ExceptionContinueSearch; }
+    if (!n->filter || !n->filter(n, r)) return ExceptionContinueSearch;
+    n->code = r->ExceptionCode;
+    RtlUnwindEx(frame, seh_call_land, r, (void *)1, c, d->HistoryTable);
+    return ExceptionContinueSearch;
+}
+#else
+struct frame { struct frame *prev; void *handler; struct node *n; jmp_buf jb; };
+static EXCEPTION_DISPOSITION __cdecl seh_call_handler(EXCEPTION_RECORD *r, struct frame *f, CONTEXT *c, void *d)
+{
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 6) { if (f->n->finally) f->n->finally(f->n); return ExceptionContinueSearch; }
+    if (!f->n->filter || !f->n->filter(f->n, r)) return ExceptionContinueSearch;
+    f->n->code = r->ExceptionCode;
+    RtlUnwind(f, NULL, r, 0);
+    longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int seh_call(void (*fn)(void *), void *arg, struct node *n)
+{
+    volatile int caught = 0;
+    volatile struct frame f;
+    f.prev = (struct frame *)__readfsdword(0); f.handler = seh_call_handler; f.n = n;
+    __writefsdword(0, (DWORD)&f);
+    if (!setjmp(*(jmp_buf *)&f.jb)) fn(arg); else caught = 1;
+    __writefsdword(0, (DWORD)f.prev);
+    return caught;
+}
+#endif
+static int take(struct node *n, EXCEPTION_RECORD *r) { (void)r; InterlockedIncrement(&n->asked); return 1; }
+
+/* ==== what the process of one case writes down ==== */
+typedef struct { volatile DWORD code; volatile LONG n; } Seen;
+typedef struct {
+    volatile LONG stage, calls, went_on, handler, owner_handler, back, other_back, same_back, other_calls, same_calls, fails;
+    volatile LONGLONG ret, other_ret, same_ret;
+    volatile DWORD err;
+    Seen veh, uef;
+} Res;
+static Res *R;
+static int g_kind, g_try;
+static volatile LONG g_raise, g_n;
+static WCHAR g_dll[MAX_PATH];
+static int *volatile g_bad = (int *)(ULONG_PTR)0x10;
+
+static void see(Seen *s, DWORD c) { s->code = c; InterlockedIncrement(&s->n); }
+static LONG CALLBACK on_veh(EXCEPTION_POINTERS *ep) { if (ep->ExceptionRecord->ExceptionCode >> 30 > 1) see(&R->veh, ep->ExceptionRecord->ExceptionCode); return EXCEPTION_CONTINUE_SEARCH; }
+static LONG WINAPI on_unhandled(EXCEPTION_POINTERS *ep) { see(&R->uef, ep->ExceptionRecord->ExceptionCode); return EXCEPTION_CONTINUE_SEARCH; }
+
+/* the body of every callback: the first one of the process raises */
+static void count(void) { InterlockedIncrement(R->stage == 1 ? &R->calls : &g_n); }
+static __attribute__((noinline)) void boom(void)
+{
+    count();
+    if (!InterlockedExchange(&g_raise, 0)) return;
+    if (g_kind) *g_bad = 1;
+    else RaiseException(CODE, 0, 0, NULL);
+    InterlockedIncrement(&R->went_on);
+}
+
+/* ==== the recorded APIs ==== */
+static UINT g_bm;                   /* the message whose handler raises */
+static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == g_bm) { boom(); return m == WM_CREATE ? 0 : 77; }
+    return DefWindowProcW(h, m, w, l);
+}
+static HWND window_of(WNDPROC p, const WCHAR *cls, HWND parent)
+{
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = p; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+    return CreateWindowExW(0, cls, cls, parent ? WS_CHILD : WS_POPUP, 0, 0, 20, 20, parent, NULL, wc.hInstance, NULL);
+}
+static HWND window(HWND parent) { return window_of(wnd, L"q98", parent); }
+static BOOL CALLBACK on_window(HWND h, LPARAM l) { (void)h; boom(); return ++*(int *)l < 2; }
+static LONGLONG a_enum_windows(void) { int n = 0; window(NULL); window(NULL); return EnumWindows(on_window, (LPARAM)&n); }
+static LONGLONG a_enum_thread(void) { int n = 0; window(NULL); window(NULL); return EnumThreadWindows(GetCurrentThreadId(), on_window, (LPARAM)&n); }
+static LONGLONG a_enum_child(void) { int n = 0; HWND p = window(NULL); window(p); window(p); return EnumChildWindows(p, on_window, (LPARAM)&n); }
+static LONGLONG a_send(void) { HWND h = window(NULL); g_bm = WM_APP; return SendMessageW(h, WM_APP, 0, 0); }
+static HWND g_other;
+static void pump(void *a) { MSG m; (void)a; while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m); }
+static DWORD WINAPI owner(void *ev)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    g_other = window(NULL);
+    SetEvent(ev);
+    if (!g_try) pump(NULL);
+    else if (seh_call(pump, NULL, &n)) { R->owner_handler = 1; pump(NULL); }
+    return 0;
+}
+static LONGLONG a_send_other(void)
+{
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    DWORD id;
+    LONGLONG r;
+    g_bm = WM_APP;
+    CloseHandle(CreateThread(NULL, 0, owner, ev, 0, &id));
+    WaitForSingleObject(ev, 3000);
+    r = SendMessageW(g_other, WM_APP, 0, 0);
+    PostThreadMessageW(id, WM_QUIT, 0, 0);
+    return r;
+}
+static LONGLONG a_dispatch(void)
+{
+    HWND h = window(NULL);
+    MSG m;
+    g_bm = WM_APP;
+    PostMessageW(h, WM_APP, 0, 0);
+    GetMessageW(&m, h, WM_APP, WM_APP);
+    return DispatchMessageW(&m);
+}
+static void CALLBACK on_timer(HWND h, UINT m, UINT_PTR id, DWORD t) { (void)h; (void)m; (void)id; (void)t; boom(); }
+static LONGLONG a_timer(void)
+{
+    MSG m;
+    UINT_PTR t = SetTimer(NULL, 0, 10, on_timer);
+    LONGLONG r;
+    DWORD e;
+    GetMessageW(&m, NULL, WM_TIMER, WM_TIMER);
+    SetLastError(SEED);
+    r = DispatchMessageW(&m);
+    e = GetLastError();
+    KillTimer(NULL, t);
+    SetLastError(e);
+    return r;
+}
+static LONGLONG a_callproc(void) { HWND h = window(NULL); g_bm = WM_APP; return CallWindowProcW(wnd, h, WM_APP, 0, 0); }
+static LONGLONG a_create(void) { g_bm = WM_CREATE; return window(NULL) != NULL; }
+static LONGLONG a_nccreate(void) { g_bm = WM_NCCREATE; return window(NULL) != NULL; }
+static LONGLONG a_destroy(void) { HWND h = window(NULL); g_bm = WM_DESTROY; return DestroyWindow(h); }
+static INT_PTR CALLBACK on_dialog(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    (void)w; (void)l;
+    if (m == WM_INITDIALOG) { PostMessageW(h, WM_APP, 0, 0); boom(); return TRUE; }
+    if (m == WM_APP) EndDialog(h, 5);
+    return FALSE;
+}
+static LONGLONG a_dialog(void)
+{
+    static DWORD t[16];
+    memset(t, 0, sizeof t);
+    ((DLGTEMPLATE *)t)->style = WS_POPUP; ((DLGTEMPLATE *)t)->cx = 40; ((DLGTEMPLATE *)t)->cy = 20;
+    return DialogBoxIndirectParamW(GetModuleHandleW(NULL), (DLGTEMPLATE *)t, NULL, on_dialog, 0);
+}
+static LRESULT CALLBACK on_hook(int c, WPARAM w, LPARAM l) { boom(); return CallNextHookEx(NULL, c, w, l); }
+static LONGLONG a_hook(void)
+{
+    MSG m;
+    HHOOK k = SetWindowsHookExW(WH_GETMESSAGE, on_hook, NULL, GetCurrentThreadId());
+    LONGLONG r;
+    PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0);
+    r = GetMessageW(&m, NULL, 0, 0);
+    UnhookWindowsHookEx(k);
+    return r;
+}
+static BOOL CALLBACK on_prop(HWND h, LPWSTR s, HANDLE d, ULONG_PTR l) { (void)h; (void)s; (void)d; boom(); return ++*(int *)l < 2; }
+static LONGLONG a_props(void) { int n = 0; HWND h = window(NULL); SetPropW(h, L"q98a", h); SetPropW(h, L"q98b", h); return EnumPropsExW(h, on_prop, (LPARAM)&n); }
+static BOOL CALLBACK on_monitor(HMONITOR m, HDC d, RECT *r, LPARAM l) { (void)m; (void)d; (void)r; boom(); return ++*(int *)l < 2; }
+static LONGLONG a_monitors(void) { int n = 0; return EnumDisplayMonitors(NULL, NULL, on_monitor, (LPARAM)&n); }
+static BOOL CALLBACK on_gray(HDC d, LPARAM l, int n) { (void)l; (void)n; boom(); return Rectangle(d, 0, 0, 5, 5); }
+static LONGLONG a_gray(void) { HDC d = CreateCompatibleDC(NULL); SelectObject(d, CreateBitmap(32, 32, 1, 32, NULL)); return GrayStringW(d, NULL, on_gray, 1, 1, 0, 0, 20, 20); }
+static int CALLBACK on_font(const LOGFONTW *f, const TEXTMETRICW *t, DWORD k, LPARAM l) { (void)f; (void)t; (void)k; boom(); return ++*(int *)l < 2; }
+static LONGLONG a_fonts(void) { int n = 0; LOGFONTW f; memset(&f, 0, sizeof f); f.lfCharSet = DEFAULT_CHARSET; return EnumFontFamiliesExW(CreateCompatibleDC(NULL), &f, on_font, (LPARAM)&n, 0); }
+static void CALLBACK on_dda(int x, int y, LPARAM l) { (void)x; (void)y; (void)l; boom(); }
+static LONGLONG a_dda(void) { return LineDDA(0, 0, 3, 0, on_dda, 0); }
+static BOOL CALLBACK on_locale(LPWSTR s, DWORD f, LPARAM l) { (void)s; (void)f; boom(); return ++*(int *)l < 2; }
+static LONGLONG a_locales(void) { int n = 0; return EnumSystemLocalesEx(on_locale, 0, (LPARAM)&n, NULL); }
+static BOOL CALLBACK on_type(HMODULE m, LPWSTR t, LONG_PTR l) { (void)m; (void)t; (void)l; boom(); return TRUE; }
+static LONGLONG a_types(void) { HMODULE m = LoadLibraryW(L"shell32.dll"); SetLastError(SEED); return EnumResourceTypesW(m, on_type, 0); }
+static BOOL CALLBACK on_name(HMODULE m, LPCWSTR t, LPWSTR s, LONG_PTR l) { (void)m; (void)t; (void)s; (void)l; boom(); return TRUE; }
+static LONGLONG a_names(void) { HMODULE m = LoadLibraryW(L"shell32.dll"); SetLastError(SEED); return EnumResourceNamesW(m, (LPCWSTR)MAKEINTRESOURCEW(16), on_name, 0); }
+static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;                /* one object for all calls of the process */
+static BOOL CALLBACK on_once(PINIT_ONCE o, void *p, void **c) { (void)o; (void)p; (void)c; boom(); return TRUE; }
+static LONGLONG a_once(void) { return InitOnceExecuteOnce(&g_once, on_once, NULL, NULL); }
+static LONGLONG a_rtl_once(void) { LONG (NTAPI *f)(INIT_ONCE *, void *, void *, void **) = GET(L"ntdll", "RtlRunOnceExecuteOnce"); return f(&g_once, (void *)on_once, NULL, NULL); }
+static void NTAPI on_module(void *e, void *c, BOOLEAN *stop) { (void)e; boom(); if (++*(int *)c > 1) *stop = TRUE; }
+static LONGLONG a_modules(void) { int n = 0; LONG (NTAPI *f)(ULONG, void *, void *) = GET(L"ntdll", "LdrEnumerateLoadedModules"); return f(0, (void *)on_module, &n); }
+static void CALLBACK on_apc(ULONG_PTR p) { (void)p; boom(); }
+static LONGLONG a_apc(void) { QueueUserAPC(on_apc, GetCurrentThread(), 0); return SleepEx(0, TRUE); }
+static LONGLONG a_apc_wait(void) { HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL); QueueUserAPC(on_apc, GetCurrentThread(), 0); return WaitForSingleObjectEx(e, 100, TRUE); }
+static void CALLBACK on_fiber(void *back) { boom(); SwitchToFiber(back); }
+static LONGLONG a_fiber(void) { void *me = ConvertThreadToFiber(NULL), *f = CreateFiber(0, on_fiber, me); SwitchToFiber(f); return 1; }
+static int __cdecl on_compare(const void *a, const void *b) { boom(); return *(const int *)a - *(const int *)b; }
+static LONGLONG sort_in(const WCHAR *dll) { int v[4] = { 4, 2, 3, 1 }; void (__cdecl *f)(void *, size_t, size_t, void *) = GET(dll, "qsort"); f(v, 4, sizeof *v, (void *)on_compare); return v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3]; }
+static LONGLONG find_in(const WCHAR *dll) { int v[4] = { 1, 2, 3, 4 }, k = 3, *p; int *(__cdecl *f)(const void *, const void *, size_t, size_t, void *) = GET(dll, "bsearch"); p = f(&k, v, 4, sizeof *v, (void *)on_compare); return p ? *p : 0; }
+static LONGLONG a_sort1(void) { return sort_in(L"msvcrt.dll"); }
+static LONGLONG a_sort2(void) { return sort_in(L"ucrtbase.dll"); }
+static LONGLONG a_sort3(void) { return sort_in(L"ntdll.dll"); }
+static LONGLONG a_find1(void) { return find_in(L"msvcrt.dll"); }
+static LONGLONG a_find2(void) { return find_in(L"ucrtbase.dll"); }
+static LONGLONG a_find3(void) { return find_in(L"ntdll.dll"); }
+static BOOL WINAPI on_store(const void *s, DWORD f, CERT_SYSTEM_STORE_INFO *i, void *r, void *a) { (void)s; (void)f; (void)i; (void)r; boom(); return ++*(int *)a < 2; }
+static LONGLONG a_stores(void) { int n = 0; return CertEnumSystemStore(CERT_SYSTEM_STORE_CURRENT_USER, NULL, &n, on_store); }
+static BOOL WINAPI on_oid(PCCRYPT_OID_INFO i, void *a) { (void)i; boom(); return ++*(int *)a < 2; }
+static LONGLONG a_oids(void) { int n = 0; return CryptEnumOIDInfo(0, 0, &n, on_oid); }
+/* an own IStream */
+static int g_com;                   /* 1 Write, 2 QueryInterface, 3 Read raise */
+static HRESULT STDMETHODCALLTYPE s_qi(IStream *t, const IID *i, void **o)
+{
+    if (g_com == 2) boom();
+    if (!IsEqualIID(i, &IID_IUnknown) && !IsEqualIID(i, &IID_IStream) && !IsEqualIID(i, &IID_ISequentialStream)) { *o = NULL; return E_NOINTERFACE; }
+    *o = t;
+    return S_OK;
+}
+static ULONG STDMETHODCALLTYPE s_ref(IStream *t) { (void)t; return 2; }
+static HRESULT STDMETHODCALLTYPE s_read(IStream *t, void *p, ULONG n, ULONG *g) { (void)t; (void)p; (void)n; if (g_com == 3) boom(); if (g) *g = 0; return S_FALSE; }
+static HRESULT STDMETHODCALLTYPE s_write(IStream *t, const void *p, ULONG n, ULONG *g) { (void)t; (void)p; if (g_com == 1) boom(); if (g) *g = n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_seek(IStream *t, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n) { (void)t; (void)d; (void)o; if (n) n->QuadPart = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_size(IStream *t, ULARGE_INTEGER n) { (void)t; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_copy(IStream *t, IStream *o, ULARGE_INTEGER n, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)t; (void)o; (void)n; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE s_commit(IStream *t, DWORD f) { (void)t; (void)f; return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_revert(IStream *t) { (void)t; return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_lock(IStream *t, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD k) { (void)t; (void)a; (void)b; (void)k; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE s_stat(IStream *t, STATSTG *s, DWORD f) { (void)t; (void)f; memset(s, 0, sizeof *s); return S_OK; }
+static HRESULT STDMETHODCALLTYPE s_clone(IStream *t, IStream **o) { (void)t; *o = NULL; return E_NOTIMPL; }
+static IStreamVtbl g_vt = { (void *)s_qi, s_ref, s_ref, s_read, s_write, s_seek, s_size, s_copy, s_commit, s_revert, s_lock, s_lock, s_stat, s_clone };
+static IStream g_st = { &g_vt };
+static LONGLONG a_copyto(void)
+{
+    static BYTE data[16];
+    IStream *s = NULL;
+    ULARGE_INTEGER n;
+    LARGE_INTEGER z;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    g_com = 1; z.QuadPart = 0; n.QuadPart = 16;
+    CreateStreamOnHGlobal(NULL, TRUE, &s);
+    IStream_Write(s, data, 16, NULL); IStream_Seek(s, z, 0, NULL);
+    return IStream_CopyTo(s, &g_st, n, NULL, NULL);
+}
+static LONGLONG a_marshal(void) { IStream *s = NULL; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); g_com = 2; return CoMarshalInterThreadInterfaceInStream(&IID_IUnknown, (IUnknown *)&g_st, &s); }
+static LONGLONG a_unmarshal(void) { IUnknown *u = NULL; CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); g_com = 3; return CoGetInterfaceAndReleaseStream(&g_st, &IID_IUnknown, (void **)&u); }
+/* DllMain and a TLS callback: a copy of this file, made a DLL. No C runtime in here. */
+static void in_dll(WCHAR who)
+{
+    WCHAR e[8];
+    if (GetEnvironmentVariableW(L"Q98", e, 8) != 2 || e[0] != who) return;
+    SetEnvironmentVariableW(L"Q98N", L"1");
+    if (e[1] == L'0') RaiseException(CODE, 0, 0, NULL);
+    else if (e[1] == L'1') *g_bad = 1;
+}
+static BOOL WINAPI q98_dllmain(HINSTANCE h, DWORD why, void *p) { (void)h; (void)p; if (why == DLL_PROCESS_ATTACH) in_dll(L'M'); return TRUE; }
+static void NTAPI q98_on_tls(void *h, DWORD why, void *p) { (void)h; (void)p; if (why == DLL_PROCESS_ATTACH) in_dll(L'T'); }
+__attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK q98_tls_cb = q98_on_tls;
+static LONGLONG load(WCHAR who)
+{
+    WCHAR e[3] = { who, L'2', 0 }, n[4];
+    HMODULE m;
+    DWORD er;
+    if (InterlockedExchange(&g_raise, 0)) e[1] = g_kind ? L'1' : L'0';
+    SetEnvironmentVariableW(L"Q98", e); SetEnvironmentVariableW(L"Q98N", NULL);
+    SetLastError(SEED);
+    m = LoadLibraryW(g_dll);
+    er = GetLastError();
+    if (GetEnvironmentVariableW(L"Q98N", n, 4)) count();
+    if (m) FreeLibrary(m);
+    SetLastError(er);
+    return m != NULL;
+}
+static LONGLONG a_dllmain(void) { return load(L'M'); }
+static LONGLONG a_tls(void) { return load(L'T'); }
+
+enum { REACHED,                  /* the program's handler; without one the unhandled filter and the exception as exit code */
+       ENDS,                     /* the unhandled filter once, exit code C000041D, with and without a handler */
+       SWALLOWED,                /* the API returns; no filter, no handler */
+       NEVER_BACK,               /* REACHED, but the same object never works again: it stays "in progress" */
+       OWN_STACK };              /* a fiber has no frame below it: the handler around SwitchToFiber is not reached */
+enum { ANY = -1, SAME = 1 };     /* err: ANY not compared; SAME: the exception's code, ERROR_NOACCESS for the access violation */
+/* ret/calls: of the call afterwards, on another thread and on the same one; ANY: not compared (depends on the machine) */
+static const struct row { const char *name; LONGLONG (*fn)(void); int what, ret, calls, first_ret, first_err; } rows[] = {
+    { "EnumWindows", a_enum_windows, REACHED, 0, 2, 0, 0 },
+    { "EnumThreadWindows", a_enum_thread, REACHED, 0, 2, 0, 0 },
+    { "EnumChildWindows", a_enum_child, REACHED, 0, 2, 0, 0 },
+    { "SendMessageW.same_thread", a_send, REACHED, 77, 1, 0, 0 },
+    { "SendMessageW.other_thread", a_send_other, ENDS, 0, 0, 0, 0 },
+    { "DispatchMessageW.posted", a_dispatch, REACHED, 77, 1, 0, 0 },
+    { "DispatchMessageW.TimerProc", a_timer, SWALLOWED, 0, 1, 0, 1400 },
+    { "CallWindowProcW", a_callproc, REACHED, 77, 1, 0, 0 },
+    { "CreateWindowExW.WM_CREATE", a_create, ENDS, 0, 0, 0, 0 },
+    { "CreateWindowExW.WM_NCCREATE", a_nccreate, ENDS, 0, 0, 0, 0 },
+    { "DestroyWindow.WM_DESTROY", a_destroy, ENDS, 0, 0, 0, 0 },
+    { "DialogBoxIndirectParamW.WM_INITDIALOG", a_dialog, REACHED, 5, 1, 0, 0 },
+    { "GetMessageW.WH_GETMESSAGE", a_hook, ENDS, 0, 0, 0, 0 },
+    { "EnumPropsExW", a_props, REACHED, 0, 2, 0, 0 },
+    { "EnumDisplayMonitors", a_monitors, ENDS, 0, 0, 0, 0 },
+    { "GrayStringW", a_gray, REACHED, 1, 1, 0, 0 },       /* on Windows the call on another thread blocks: not required here */
+    { "EnumFontFamiliesExW", a_fonts, REACHED, 0, 2, 0, 0 },
+    { "LineDDA", a_dda, REACHED, 1, 3, 0, 0 },
+    { "EnumSystemLocalesEx", a_locales, REACHED, 1, 2, 0, 0 },
+    { "EnumResourceTypesW", a_types, SWALLOWED, 1, ANY, 0, SAME },
+    { "EnumResourceNamesW", a_names, SWALLOWED, 1, ANY, 0, SAME },
+    { "InitOnceExecuteOnce", a_once, NEVER_BACK, 0, 0, 0, 0 },
+    { "RtlRunOnceExecuteOnce", a_rtl_once, NEVER_BACK, 0, 0, 0, 0 },
+    { "LdrEnumerateLoadedModules", a_modules, REACHED, 0, 2, 0, 0 },
+    { "SleepEx.apc", a_apc, REACHED, 192, 1, 0, 0 },
+    { "WaitForSingleObjectEx.apc", a_apc_wait, REACHED, 192, 1, 0, 0 },
+    { "SwitchToFiber", a_fiber, OWN_STACK, 0, 0, 0, 0 },
+    { "qsort.msvcrt", a_sort1, REACHED, 1234, 6, 0, 0 },
+    { "qsort.ucrtbase", a_sort2, REACHED, 1234, 6, 0, 0 },
+    { "qsort.ntdll", a_sort3, REACHED, 1234, 6, 0, 0 },
+    { "bsearch.msvcrt", a_find1, REACHED, 3, 2, 0, 0 },
+    { "bsearch.ucrtbase", a_find2, REACHED, 3, 2, 0, 0 },
+    { "bsearch.ntdll", a_find3, REACHED, 3, 2, 0, 0 },
+    { "CertEnumSystemStore", a_stores, REACHED, 0, 2, 0, 0 },
+    { "CryptEnumOIDInfo", a_oids, REACHED, 0, 2, 0, 0 },
+    { "IStream_CopyTo.Write", a_copyto, REACHED, 0, 1, 0, 0 },
+    { "CoMarshalInterThreadInterfaceInStream.QueryInterface", a_marshal, REACHED, 0, ANY, 0, 0 },
+    { "CoGetInterfaceAndReleaseStream.Read", a_unmarshal, REACHED, (int)0x8003001E, 1, 0, 0 },
+    { "LoadLibraryW.DllMain", a_dllmain, SWALLOWED, 1, 1, 0, 1114 },
+    { "LoadLibraryW.tls_callback", a_tls, SWALLOWED, 1, 1, 1, (int)SEED },
+};
+enum { NROWS = sizeof rows / sizeof *rows, BATCH = 8 };
+
+static LONGLONG (*g_fn)(void);
+static DWORD WINAPI on_other(void *p) { (void)p; R->other_ret = g_fn(); InterlockedExchange(&R->other_back, 1); return 0; }
+static void first_call(void *p) { (void)p; SetLastError(SEED); R->ret = g_fn(); R->err = GetLastError(); R->back = 1; }
+static void run_row(int i, int kind, int with_try)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    HANDLE t;
+    g_kind = kind; g_try = with_try;
+    g_fn = rows[i].fn;
+    SetUnhandledExceptionFilter(on_unhandled);
+    g_raise = 1;
+    R->stage = 1;
+    if (g_try) R->handler = seh_call(first_call, NULL, &n);
+    else first_call(NULL);
+    g_raise = 0;
+    R->stage = 2;
+    t = CreateThread(NULL, 0, on_other, NULL, 0, NULL);
+    WaitForSingleObject(t, rows[i].what == NEVER_BACK ? 200 : 3000);
+    R->other_calls = InterlockedExchange(&g_n, 0);
+    R->stage = 3;
+    if (rows[i].what != NEVER_BACK) {
+        R->same_ret = g_fn(); R->same_back = 1;
+        R->same_calls = InterlockedExchange(&g_n, 0);
+        R->stage = 4;
+    }
+}
+
+/* ==== more: what the rows do not say ==== */
+#define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); R->fails++; } } while (0)
+static char g_log[64];
+static void note(char c) { size_t n = strlen(g_log); if (n + 1 < sizeof g_log) g_log[n] = c; }
+static void note_node(struct node *n) { note(n->tag); }
+static int take_noted(struct node *n, EXCEPTION_RECORD *r) { note('f'); return take(n, r); }
+static void do_raise(void *p) { RaiseException(p ? (DWORD)(ULONG_PTR)p : CODE, 0, 0, NULL); }
+static jmp_buf g_out;
+static int g_how;                   /* 0 raise, 1 longjmp */
+static void leave(void *p) { (void)p; if (g_how) longjmp(g_out, 1); do_raise(NULL); }
+static LRESULT CALLBACK nest_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    struct node n = { NULL, note_node, 'w', 0, 0 };
+    if (m == WM_APP) { seh_call(leave, NULL, &n); return 1; }
+    return DefWindowProcW(h, m, w, l);
+}
+static void send_app(void *h) { SendMessageW((HWND)h, WM_APP, 0, 0); }
+static int g_inner, g_seen;
+static int ours(HWND h) { WCHAR c[8]; return GetClassNameW(h, c, 8) && (!wcscmp(c, L"nest") || !wcscmp(c, L"q98")); }   /* not the input method's window */
+static BOOL CALLBACK nest_enum(HWND h, LPARAM l)
+{
+    struct node n = { NULL, note_node, 'e', 0, 0 }, in = { take, NULL, 0, 0, 0 };
+    (void)l;
+    if (!ours(h)) return TRUE;
+    g_seen++;
+    if (g_inner) CHECK(seh_call(send_app, h, &in) == 1 && in.code == CODE, "code %#lx", in.code);
+    else seh_call(send_app, h, &n);
+    return TRUE;
+}
+static void enum_thread(void *cb) { EnumThreadWindows(GetCurrentThreadId(), (WNDENUMPROC)cb, 0); }
+/* a window procedure inside an enumeration's callback: the filter first, then the __finally blocks from the inside out */
+static void x_nested(void)
+{
+    struct node n = { take_noted, NULL, 0, 0, 0 };
+    window_of(nest_wnd, L"nest", NULL); window_of(nest_wnd, L"nest", NULL);
+    CHECK(seh_call(enum_thread, nest_enum, &n) == 1 && n.code == CODE && n.asked == 1 && !strcmp(g_log, "fwe"), "'%s' asked %ld", g_log, n.asked);
+    CHECK(g_seen == 1, "%d", g_seen);
+    /* a handler in the outer callback: the enumeration goes on */
+    g_inner = 1; g_seen = 0; g_log[0] = 0;
+    memset(g_log, 0, sizeof g_log);
+    enum_thread(nest_enum);
+    CHECK(g_seen == 2 && !strcmp(g_log, "ww"), "seen %d '%s'", g_seen, g_log);
+}
+static void x_longjmp(void)
+{
+    volatile int back = 0;
+    window_of(nest_wnd, L"nest", NULL); window_of(nest_wnd, L"nest", NULL);
+    g_how = 1;
+    if (!setjmp(g_out)) enum_thread(nest_enum); else back = 1;
+    CHECK(back && g_seen == 1 && !strcmp(g_log, "we"), "back %d seen %d '%s'", back, g_seen, g_log);
+    g_seen = 0; g_inner = 0;
+    if (!setjmp(g_out)) enum_thread(nest_enum); else back = 2;
+    CHECK(back == 2 && g_seen == 1, "back %d seen %d", back, g_seen);
+}
+static void NTAPI jump_module(void *e, void *c, BOOLEAN *stop) { (void)e; (void)c; (void)stop; longjmp(g_out, 1); }
+/* a longjmp gives the loader's lock back, too */
+static void x_longjmp_lock(void)
+{
+    LONG (NTAPI *f)(ULONG, void *, void *) = GET(L"ntdll", "LdrEnumerateLoadedModules");
+    volatile int back = 0;
+    HANDLE t;
+    if (!setjmp(g_out)) f(0, (void *)jump_module, NULL); else back = 1;
+    g_fn = a_modules;
+    t = CreateThread(NULL, 0, on_other, NULL, 0, NULL);
+    CHECK(back && !WaitForSingleObject(t, 3000) && R->other_back, "back %d", back);
+}
+/* exceptions during the unwind: one that stays inside the __finally, one that leaves it and replaces the first */
+static volatile LONG g_fin;
+static BOOL CALLBACK quiet_enum(HWND h, LPARAM l) { (void)h; (void)l; return TRUE; }
+static void raising_finally(struct node *n)
+{
+    struct node in = { take, NULL, 0, 0, 0 };
+    note(n->tag);
+    CHECK(seh_call(do_raise, (void *)(ULONG_PTR)0xE0000002u, &in) == 1 && in.code == 0xE0000002u, "code %#lx", in.code);
+    CHECK(seh_call(enum_thread, quiet_enum, &in) == 0, "a call in __finally");
+    if (InterlockedExchange(&g_fin, 0)) RaiseException(0xE0000003u, 0, 0, NULL);   /* once: a collided unwind may ask this frame again (x64) */
+}
+static BOOL CALLBACK finally_enum(HWND h, LPARAM l) { struct node n = { NULL, raising_finally, 'x', 0, 0 }; (void)h; (void)l; seh_call(do_raise, NULL, &n); return TRUE; }
+static void x_unwind_raise(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    window(NULL);
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && n.code == CODE && !strcmp(g_log, "x"), "code %#lx '%s'", n.code, g_log);
+    g_fin = 1;
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && n.code == 0xE0000003u, "code %#lx", n.code);
+    CHECK(seh_call(enum_thread, quiet_enum, &n) == 0, "afterwards");
+}
+static __attribute__((noinline)) int deep(volatile char *p) { volatile char b[2000]; b[0] = *p; if (!b[0]) return 0; return deep(b) + b[0]; }
+static BOOL CALLBACK deep_enum(HWND h, LPARAM l) { char c = 1; (void)h; (void)l; return deep(&c); }
+static DWORD WINAPI overflow_thread(void *p)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    (void)p;
+    window(NULL);
+    CHECK(seh_call(enum_thread, deep_enum, &n) == 1 && n.code == STATUS_STACK_OVERFLOW, "code %#lx", n.code);
+    CHECK(seh_call(enum_thread, quiet_enum, &n) == 0, "afterwards");
+    return 0;
+}
+static void x_stack_overflow(void) { HANDLE t = CreateThread(NULL, 0, overflow_thread, NULL, 0, NULL); CHECK(!WaitForSingleObject(t, 4000), "hangs"); }
+static void CALLBACK guarded_fiber(void *back)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && n.code == CODE, "code %#lx", n.code);
+    SwitchToFiber(back);
+}
+static void switch_to(void *f) { SwitchToFiber(f); }
+static void x_fiber(void)
+{
+    void *me = ConvertThreadToFiber(NULL);
+    struct node n = { take, NULL, 0, 0, 0 };
+    window(NULL);
+    CHECK(seh_call(switch_to, CreateFiber(0, guarded_fiber, me), &n) == 0 && !n.asked, "the switch's handler");
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && n.code == CODE, "code %#lx", n.code);
+}
+static LONG CALLBACK veh_continue(EXCEPTION_POINTERS *ep) { return ep->ExceptionRecord->ExceptionCode == CODE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
+static BOOL CALLBACK raise_enum(HWND h, LPARAM l) { (void)l; if (ours(h)) { do_raise(NULL); g_seen++; } return TRUE; }
+static void x_continue(void)
+{
+    void *v = AddVectoredExceptionHandler(1, veh_continue);
+    window(NULL); window(NULL);
+    CHECK(EnumThreadWindows(GetCurrentThreadId(), raise_enum, 0) && g_seen == 2, "%d", g_seen);
+    RemoveVectoredExceptionHandler(v);
+}
+/* the exception with a message: not painted, the window asks again; the thread's DPI context is the caller's */
+static void dispatch(void *m) { DispatchMessageW((MSG *)m); }
+static void x_paint(void)
+{
+    HWND h = window(NULL);
+    struct node n = { take, NULL, 0, 0, 0 };
+    MSG m;
+    int i;
+    ShowWindow(h, SW_SHOWNA);
+    g_bm = WM_PAINT; g_kind = 0;
+    for (i = 0; i < 3; i++) {
+        InvalidateRect(h, NULL, TRUE);
+        g_raise = 1;
+        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_REMOVE), "no WM_PAINT %d", i);
+        CHECK(seh_call(dispatch, &m, &n) == 1, "handler %d", i);
+        CHECK(PeekMessageW(&m, h, WM_PAINT, WM_PAINT, PM_NOREMOVE), "not asked again %d", i);
+    }
+}
+static void x_dpi(void)
+{
+    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), outer;
+    HWND h = window(NULL);
+    struct node n = { take, NULL, 0, 0, 0 };
+    MSG m = { 0 };
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+    outer = GetThreadDpiAwarenessContext();
+    g_bm = WM_APP; g_raise = 1; m.hwnd = h; m.message = WM_APP;
+    CHECK(seh_call(send_app, h, &n) == 1 && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), outer), "SendMessage: %p, not %p", GetThreadDpiAwarenessContext(), outer);
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+    g_raise = 1;
+    CHECK(seh_call(dispatch, &m, &n) == 1 && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), outer), "DispatchMessage: %p, not %p", GetThreadDpiAwarenessContext(), outer);
+    SetThreadDpiAwarenessContext(before);
+}
+/* ---- handles whose close waits for the calls in progress ---- */
+static DWORD WINAPI on_thread(void *f) { R->other_ret = ((LONGLONG (*)(void))f)(); InterlockedExchange(&R->other_back, 1); return 0; }
+static int soon(LONGLONG (*f)(void)) { R->other_back = 0; return !WaitForSingleObject(CreateThread(NULL, 0, on_thread, (void *)f, 0, NULL), 2000) && R->other_back; }
+static LRESULT CALLBACK io_proc(LPSTR info, UINT m, LPARAM a, LPARAM b)
+{
+    (void)info; (void)a; (void)b;
+    if (m == MMIOM_READ) { boom(); return 0; }
+    return m == MMIOM_SEEK ? 0 : MMSYSERR_NOERROR;
+}
+static HMMIO g_io;
+static void io_read(void *p) { mmioRead(g_io, p, 4); }
+static LONGLONG io_close(void) { return mmioClose(g_io, 0); }
+static void x_mmio(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    MMIOINFO i;
+    char b[4];
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    CHECK(g_io, "mmioOpen: %u", i.wErrorRet);
+    g_raise = 1;
+    CHECK(seh_call(io_read, b, &n) == 1, "handler");
+    CHECK(soon(io_close) && !R->other_ret, "mmioClose: back %ld, %ld", R->other_back, (long)R->other_ret);
+}
+static LRESULT CALLBACK acm_proc(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b) { (void)id; (void)h; (void)a; (void)b; if (m == 0x600A /* ACMDM_DRIVER_DETAILS */) { boom(); return MMSYSERR_NOERROR; } return 1; }
+static HACMDRIVERID g_acm;
+static void acm_ask(void *p) { acmDriverDetailsW(g_acm, p, 0); }
+static LONGLONG acm_remove(void) { return acmDriverRemove(g_acm, 0); }
+static void x_acm(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    static ACMDRIVERDETAILSW d;
+    MMRESULT r;
+    d.cbStruct = sizeof d;
+    r = acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION);
+    CHECK(!r, "acmDriverAdd: %u", r);
+    if (r) return;
+    g_raise = 1;
+    if (seh_call(acm_ask, &d, &n)) CHECK(soon(acm_remove) && !R->other_ret, "acmDriverRemove: back %ld, %ld", R->other_back, (long)R->other_ret);
+    else CHECK(0, "handler");
+}
+static HANDLE g_note;
+static void WINAPI on_ip(void *ctx, void *row, int type) { (void)ctx; (void)row; if (type == 3) boom(); }
+static void ip_notify(void *p) { DWORD (WINAPI *f)(USHORT, void *, void *, BOOLEAN, HANDLE *) = GET(L"iphlpapi", "NotifyIpInterfaceChange"); (void)p; f(AF_UNSPEC, (void *)on_ip, NULL, TRUE, &g_note); }
+static LONGLONG ip_cancel(void) { DWORD (WINAPI *f)(HANDLE) = GET(L"iphlpapi", "CancelMibChangeNotify2"); return f(g_note); }
+static void x_iphlpapi(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    g_raise = 1;
+    CHECK(seh_call(ip_notify, NULL, &n) == 1, "handler");
+    if (g_note) CHECK(soon(ip_cancel) && !R->other_ret, "CancelMibChangeNotify2: back %ld, %ld", R->other_back, (long)R->other_ret);
+}
+/* ---- "in a callback" marks ---- */
+typedef struct { IMallocSpyVtbl *v; } Spy;
+static HRESULT STDMETHODCALLTYPE spy_qi(IMallocSpy *t, const IID *i, void **o) { (void)i; *o = t; return S_OK; }
+static ULONG STDMETHODCALLTYPE spy_ref(IMallocSpy *t) { (void)t; return 2; }
+static SIZE_T STDMETHODCALLTYPE spy_pre_alloc(IMallocSpy *t, SIZE_T n) { (void)t; boom(); return n; }
+static void *STDMETHODCALLTYPE spy_post_alloc(IMallocSpy *t, void *p) { (void)t; return p; }
+static void *STDMETHODCALLTYPE spy_pre_free(IMallocSpy *t, void *p, BOOL f) { (void)t; (void)f; return p; }
+static void STDMETHODCALLTYPE spy_post_free(IMallocSpy *t, BOOL f) { (void)t; (void)f; }
+static void alloc_one(void *p) { *(void **)p = CoTaskMemAlloc(16); }
+static void x_malloc_spy(void)
+{
+    static IMallocSpyVtbl v;
+    static Spy spy = { &v };
+    struct node n = { take, NULL, 0, 0, 0 };
+    void *p = NULL;
+    HRESULT hr;
+    v.QueryInterface = (void *)spy_qi; v.AddRef = spy_ref; v.Release = spy_ref; v.PreAlloc = spy_pre_alloc; v.PostAlloc = spy_post_alloc;
+    v.PreFree = spy_pre_free; v.PostFree = spy_post_free;
+    CoInitialize(NULL);
+    CHECK(!(hr = CoRegisterMallocSpy((IMallocSpy *)&spy)), "%#lx", hr);
+    g_raise = 1;
+    CHECK(seh_call(alloc_one, &p, &n) == 1 && !p, "handler");
+    g_n = 0;
+    alloc_one(&p);
+    CHECK(p && g_n == 1, "the spy is not asked again: %p %ld", p, g_n);
+    CoTaskMemFree(p);
+    CHECK(!(hr = CoRevokeMallocSpy()), "CoRevokeMallocSpy: %#lx", hr);
+}
+static LRESULT CALLBACK parent_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if ((m == WM_NOTIFY && ((NMHDR *)l)->code == 0x702 /* EN_SELCHANGE */) || (m == WM_COMMAND && HIWORD(w) == EN_CHANGE) || m == WM_PRINTCLIENT) { boom(); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+struct msg { HWND h; UINT m; WPARAM w; LPARAM l; };
+static void send_msg(void *p) { struct msg *m = p; SendMessageW(m->h, m->m, m->w, m->l); }
+static void x_richedit(void)
+{
+    HWND p = window_of(parent_wnd, L"parent", NULL), h;
+    struct node n = { take, NULL, 0, 0, 0 };
+    struct msg sel = { 0, EM_SETSEL, 1, 2 }, text = { 0, EM_REPLACESEL, 0, (LPARAM)L"x" };
+    LoadLibraryW(L"riched20.dll");
+    h = CreateWindowExW(0, L"RichEdit20W", L"abcdef", WS_CHILD | WS_VISIBLE, 0, 0, 100, 40, p, NULL, NULL, NULL);
+    CHECK(h, "RichEdit20W: %lu", GetLastError());
+    sel.h = text.h = h;
+    SendMessageW(h, WM_USER + 69 /* EM_SETEVENTMASK */, 0, 0x80001 /* ENM_SELCHANGE | ENM_CHANGE */);
+    g_raise = 1;
+    CHECK(seh_call(send_msg, &sel, &n) == 1, "EN_SELCHANGE: handler");
+    g_n = 0; sel.w = 3; sel.l = 4;
+    send_msg(&sel);
+    CHECK(g_n == 1, "EN_SELCHANGE not sent again: %ld", g_n);
+    SendMessageW(h, WM_USER + 69, 0, 1 /* ENM_CHANGE */);
+    g_raise = 1;
+    CHECK(seh_call(send_msg, &text, &n) == 1, "EN_CHANGE: handler");
+    g_n = 0;
+    send_msg(&text);
+    CHECK(g_n == 1, "EN_CHANGE not sent again: %ld", g_n);
+}
+static HWND g_child;
+static void theme_back(void *dc) { HRESULT (WINAPI *f)(HWND, HDC, const RECT *) = GET(L"uxtheme", "DrawThemeParentBackground"); f(g_child, (HDC)dc, NULL); }
+static void x_theme(void)
+{
+    HWND p = window_of(parent_wnd, L"parent", NULL);
+    HDC dc = CreateCompatibleDC(NULL);
+    struct node n = { take, NULL, 0, 0, 0 };
+    g_child = window(p);
+    g_raise = 1;
+    CHECK(seh_call(theme_back, dc, &n) == 1, "handler");
+    g_n = 0;
+    theme_back(dc);
+    CHECK(g_n == 1, "WM_PRINTCLIENT not sent again: %ld", g_n);
+}
+/* ---- WinHTTP: data already there is reported on the calling thread; the request's worker must be free again ---- */
+static DWORD WINAPI http_server(void *p)
+{
+    static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+    char b[2000];
+    SOCKET s = accept((SOCKET)p, NULL, NULL);
+    recv(s, b, sizeof b, 0);
+    send(s, reply, sizeof reply - 1, 0);
+    recv(s, b, sizeof b, 0);
+    return 0;
+}
+static HANDLE g_step;
+static DWORD g_main;
+static void CALLBACK on_http(HINTERNET h, DWORD_PTR ctx, DWORD st, void *info, DWORD n)
+{
+    (void)h; (void)ctx; (void)info; (void)n;
+    if (st == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE && GetCurrentThreadId() == g_main) boom();
+    if (st & (WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS)) SetEvent(g_step);
+}
+static void http_query(void *r) { WinHttpQueryDataAvailable(r, NULL); }
+static void x_winhttp(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    struct sockaddr_in a;
+    int len = sizeof a;
+    WSADATA wd;
+    SOCKET l;
+    HINTERNET s, c, r;
+    static char data[16];
+    WSAStartup(0x202, &wd);
+    l = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(l, (struct sockaddr *)&a, sizeof a); listen(l, 1); getsockname(l, (struct sockaddr *)&a, &len);
+    CreateThread(NULL, 0, http_server, (void *)l, 0, NULL);
+    g_step = CreateEventW(NULL, FALSE, FALSE, NULL); g_main = GetCurrentThreadId();
+    s = WinHttpOpen(L"q98", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    WinHttpSetStatusCallback(s, on_http, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+    c = WinHttpConnect(s, L"127.0.0.1", ntohs(a.sin_port), 0);
+    r = WinHttpOpenRequest(c, L"GET", L"/", NULL, NULL, NULL, 0);
+    WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 1);
+    CHECK(!WaitForSingleObject(g_step, 3000), "send");
+    WinHttpReceiveResponse(r, NULL);
+    CHECK(!WaitForSingleObject(g_step, 3000), "receive");
+    Sleep(100);
+    g_raise = 1;
+    CHECK(seh_call(http_query, r, &n) == 1, "handler");
+    ResetEvent(g_step);
+    WinHttpReadData(r, data, 10, NULL);
+    CHECK(!WaitForSingleObject(g_step, 3000) && !memcmp(data, "0123456789", 10), "WinHttpReadData: '%.10s'", data);
+    CHECK(WinHttpCloseHandle(r), "%lu", GetLastError());
+}
+/* ---- inferred from the recorded rows, no row of its own ---- */
+static BOOL CALLBACK on_lang(HMODULE m, LPCWSTR t, LPCWSTR s, WORD l, LONG_PTR p) { (void)m; (void)t; (void)s; (void)l; (void)p; boom(); return TRUE; }
+static void x_inferred_languages(void)      /* as EnumResourceTypes and EnumResourceNames */
+{
+    BOOL r;
+    g_raise = 1;
+    SetLastError(SEED);
+    r = EnumResourceLanguagesW(LoadLibraryW(L"shell32.dll"), (LPCWSTR)MAKEINTRESOURCEW(16), (LPCWSTR)MAKEINTRESOURCEW(1), on_lang, 0);
+    CHECK(!r && GetLastError() == CODE, "%d %#lx", r, GetLastError());
+}
+
+static const struct { const char *name; void (*fn)(void); } more[] = {
+    { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
+    { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
+    { "malloc_spy", x_malloc_spy }, { "richedit", x_richedit }, { "theme", x_theme }, { "winhttp", x_winhttp }, { "inferred_languages", x_inferred_languages },
+};
+enum { NMORE = sizeof more / sizeof *more };
+
+/* ==== the parent ==== */
+static int fails;
+#define BAD(...) do { printf("FAIL %s: ", name); printf(__VA_ARGS__); printf("\n"); fails++; } while (0)
+static void check_row(const struct row *w, int kind, int with_try, const char *name, const char *end, const Res *r)
+{
+    DWORD code = kind ? 0xC0000005u : CODE;
+    int dies = w->what == ENDS || w->what == OWN_STACK || (w->what != SWALLOWED && !with_try);
+    char want[16];
+    sprintf(want, "%08lX", !dies ? 0 : w->what == ENDS ? 0xC000041Du : code);
+    if (strcmp(end, want)) BAD("exit code %s, not %s", end, want);
+    if (r->calls != 1 || r->went_on) BAD("%ld callbacks, %ld went on", r->calls, r->went_on);
+    if (r->veh.n != 1 || r->veh.code != code) BAD("the vectored handler ran %ld times (%08lX)", r->veh.n, r->veh.code);
+    if (r->uef.n != dies || (dies && r->uef.code != code)) BAD("the unhandled filter ran %ld times (%08lX)", r->uef.n, r->uef.code);
+    if (r->owner_handler) BAD("the handler of the window's thread was reached");
+    if (r->handler != (!dies && w->what != SWALLOWED)) BAD("handler reached: %ld", r->handler);
+    if (dies) { if (r->stage != 1) BAD("went on to step %ld", r->stage); return; }
+    if (r->back != (w->what == SWALLOWED)) BAD("the call came back: %ld", r->back);
+    if (w->what == SWALLOWED) {
+        DWORD err = w->first_err == SAME ? kind ? ERROR_NOACCESS : CODE : (DWORD)w->first_err;
+        if (r->ret != w->first_ret || r->err != err) BAD("returned %ld/%lu, not %d/%lu", (long)r->ret, r->err, w->first_ret, err);
+    }
+    if (w->what == NEVER_BACK) { if (r->other_back) BAD("the interrupted object works again"); return; }
+    if (!r->other_back || !r->same_back) { BAD("again: other thread back %ld, same thread back %ld", r->other_back, r->same_back); return; }
+    if ((int)r->other_ret != w->ret || (int)r->same_ret != w->ret) BAD("again: returned %ld and %ld, not %d", (long)r->other_ret, (long)r->same_ret, w->ret);
+    if (w->calls == ANY ? r->other_calls < 1 || r->same_calls < 1 : r->other_calls != w->calls || r->same_calls != w->calls)
+        BAD("again: %ld and %ld callbacks, not %d", r->other_calls, r->same_calls, w->calls);
+}
+/* a copy of this file as a DLL whose entry point is q98_dllmain */
+static void make_dll(const WCHAR *exe)
+{
+    HANDLE h;
+    DWORD off = 0, n, rva = (DWORD)((BYTE *)q98_dllmain - (BYTE *)GetModuleHandleW(NULL));
+    WORD ch = 0;
+    CopyFileW(exe, g_dll, FALSE);
+    h = CreateFileW(g_dll, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetFilePointer(h, 0x3C, NULL, FILE_BEGIN); ReadFile(h, &off, 4, &n, NULL);
+    SetFilePointer(h, (LONG)off + 22, NULL, FILE_BEGIN); ReadFile(h, &ch, 2, &n, NULL);
+    ch |= IMAGE_FILE_DLL;
+    SetFilePointer(h, (LONG)off + 22, NULL, FILE_BEGIN); WriteFile(h, &ch, 2, &n, NULL);
+    SetFilePointer(h, (LONG)off + 40, NULL, FILE_BEGIN); WriteFile(h, &rva, 4, &n, NULL);
+    CloseHandle(h);
+}
+int main(int argc, char **argv)
+{
+    const char *only = argc == 2 ? argv[1] : "";
+    int do_rows = !*only || !strcmp(only, "rows"), do_more = !*only || !strcmp(only, "more"), ran = 0, c = 0, n, i;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE map[BATCH], pr[BATCH];
+    Res *res[BATCH];
+    int id[BATCH];
+    WCHAR exe[MAX_PATH], cmd[3 * MAX_PATH];
+    GetTempPathW(MAX_PATH - 20, g_dll); lstrcatW(g_dll, L"q98_1440.dll");
+    if (argc == 4) {   /* sub CASE MAPPING */
+        i = atoi(argv[2]);
+        R = MapViewOfFile((HANDLE)(ULONG_PTR)strtoull(argv[3], NULL, 10), FILE_MAP_ALL_ACCESS, 0, 0, sizeof *R);
+        AddVectoredExceptionHandler(1, on_veh);
+        if (i < NROWS * 4) run_row(i / 4, i & 1, !(i & 2));
+        else { more[i - NROWS * 4].fn(); R->stage = 4; }
+        fflush(stdout);
+        ExitProcess(0);
+    }
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    make_dll(exe);
+    for (i = 0; i < BATCH; i++) { map[i] = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Res), NULL); res[i] = MapViewOfFile(map[i], FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Res)); }
+    while (c < NROWS * 4 + NMORE) {
+        DWORD t0 = GetTickCount();
+        for (n = 0; n < BATCH && c < NROWS * 4 + NMORE; c++) {
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            if (!(c < NROWS * 4 ? do_rows : do_more) && strcmp(only, c < NROWS * 4 ? rows[c / 4].name : more[c - NROWS * 4].name)) continue;
+            memset(res[n], 0, sizeof(Res)); memset(&si, 0, sizeof si); si.cb = sizeof si;
+            id[n] = c; pr[n] = NULL;
+            _snwprintf(cmd, sizeof cmd / sizeof *cmd, L"\"%ls\" sub %d %llu", exe, c, (unsigned long long)(ULONG_PTR)map[n]);
+            if (CreateProcessW(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); pr[n] = pi.hProcess; }
+            n++;
+        }
+        for (i = 0; i < n; i++) {
+            char end[24], name[120];
+            DWORD code = 0, gone = GetTickCount() - t0;
+            ran++;
+            if (id[i] < NROWS * 4) sprintf(name, "%s.%s.%s", rows[id[i] / 4].name, id[i] & 1 ? "access_violation" : "raise", id[i] & 2 ? "no_try" : "try");
+            else sprintf(name, "%s", more[id[i] - NROWS * 4].name);
+            if (WaitForSingleObject(pr[i], gone < 15000 ? 15000 - gone : 0)) { TerminateProcess(pr[i], 0xDEAD); WaitForSingleObject(pr[i], 3000); strcpy(end, "TIMEOUT"); }
+            else { GetExitCodeProcess(pr[i], &code); sprintf(end, "%08lX", code); }
+            CloseHandle(pr[i]);
+            if (id[i] < NROWS * 4) check_row(&rows[id[i] / 4], id[i] & 1, !(id[i] & 2), name, end, res[i]);
+            else if (strcmp(end, "00000000") || res[i]->stage != 4 || res[i]->fails) BAD("exit code %s, step %ld, %ld failed checks", end, res[i]->stage, res[i]->fails);
+        }
+        fflush(stdout);
+    }
+    DeleteFileW(g_dll);
+    if (!ran) { printf("no such case: %s\n", only); return 2; }
+    printf("%d cases, %d failures\n", ran, fails);
+    if (!fails) printf("CALLBACK_EXCEPTIONS_1440 OK\n");
+    return fails != 0;
+}
