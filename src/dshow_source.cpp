@@ -775,8 +775,8 @@ public:
     void remove_outputs()
     {
         for (auto *o : outs_) {
-            IPin_ *peer = o->peer_;
-            if (peer) { peer->AddRef(); peer->Disconnect(); o->Disconnect(); peer->Release(); }
+            IPin_ *peer = nullptr;
+            if (o->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); o->Disconnect(); peer->Release(); }
             o->reset();
             dead_.push_back(o);   /* the application may still hold the pin */
         }
