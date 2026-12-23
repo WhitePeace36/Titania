@@ -2,6 +2,7 @@
 # tests/console_type.sh COMMAND [MARK TEXT]...: COMMAND on a pseudo-terminal (script(1)), its last argument a shared directory;
 # TEXT (printf escapes) is typed once COMMAND has made the file MARK there, then "typed" is made. The keyboard stays open until
 # COMMAND ends.
+. "$(dirname "$0")/in_sandbox.sh"
 cmd=$1; shift
 D=$(mktemp -d) || exit 1; trap 'rm -rf "$D"' EXIT; mkfifo "$D/keys" || exit 1
 (exec >"$D/keys"
