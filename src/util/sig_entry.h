@@ -26,6 +26,7 @@ struct alignas(16) tt_sig_top {
     int watch;         /* x64: the watchpoint at fs:0 (debugapi.cpp), its descriptor + 1; below 0: refused, -errno */
     int timer;         /* ... and what ends it */
     int again;         /* ... unless there was a reason for it in the meantime */
+    int site[3];       /* x64: the breakpoints at tt_fs_site[], descriptor + 1 */
 };
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
@@ -41,18 +42,21 @@ static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
  * variable reads it there ("mov %fs:0, %rax", errno too). The program can overwrite it, "mov fs:[0], rax" being a store at its
  * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). */
 void tt_sig_tcb_back(tt_sig_top *top, const void *ucv);   /* seh.cpp, seh32.cpp */
+void tt_sig_dtv(tt_sig_top *top);   /* debugapi.cpp: the word between them, which libc changes too */
 [[gnu::always_inline]] static inline void tt_sig_tcb(tt_sig_top *top, const void *ucv)
 {
     const uintptr_t *tcb = (const uintptr_t *)top->base;
-    if (__builtin_expect(tcb[0] == top->base && tcb[2] == top->base, 1)) top->dtv = tcb[1];
-    else tt_sig_tcb_back(top, ucv);
+    if (__builtin_expect(tcb[0] != top->base || tcb[2] != top->base, 0)) tt_sig_tcb_back(top, ucv);
+    else if (__builtin_expect(tcb[1] != top->dtv, 0)) tt_sig_dtv(top);
 }
 
 #ifdef __x86_64__
 #include <asm/prctl.h>
 extern bool tt_fs_stored;   /* seh.cpp: a thread of this program has stored at fs:0 */
-enum { TT_FS_WATCH = 5 };   /* the SIGTRAP of its watchpoint (Dr0-3 are 1 to 4) */
+enum { TT_FS_WATCH = 5, TT_FS_SITE = 6 };   /* the SIGTRAP of its watchpoint, of a breakpoint at a known store (Dr0-3 are 1 to 4) */
 void tt_fs_watch_open(tt_sig_top *top);   /* debugapi.cpp; for the calling thread, async-signal-safe */
+void tt_fs_watch_start(tt_sig_top *top);  /* ... that starts, tt_fs_stored being set */
+void tt_fs_site_add(tt_sig_top *top, uintptr_t pc);   /* ... that stored at fs:0 with the instruction at pc */
 void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal, SIGTRAP with SI_TIMER */
 extern unsigned tt_fs_watch_ms;
 void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */

@@ -395,6 +395,9 @@ static struct store stores[] = {
     { .name = "xchg fs:[rdx], rcx", .arg = 0xABCD, .at = 2, .len = 4 }, { .name = "xchg fs:[rdx], ecx", .arg = 0xABCD, .at = 2, .len = 3 },
     { .name = "push rcx; pop fs:[0]", .arg = 0x77, .at = 1, .len = 8, .pop = 8 }, { .name = "movups fs:[rcx], xmm0", .arg = 0, .at = 3, .len = 4 },
     { .name = "and fs:[rcx], rcx", .arg = 0, .len = 4 }, { .name = "inc qword fs:[rcx]", .arg = 0, .len = 4 },
+    /* a prefix in front of fs:, as MASM writes them */
+    { .name = "lock and fs:[rcx], rcx (F0 64)", .arg = 0, .len = 5 }, { .name = "movdqa fs:[rcx], xmm0 (66 64)", .arg = 0, .at = 4, .len = 5 },
+    { .name = "xchg fs:[rdx], cx (66 64)", .arg = 0x1111222233334444ull, .at = 2, .len = 4 }, { .name = "push cx; pop word fs:[0] (66 64)", .arg = 0x77, .at = 2, .len = 9, .pop = 2 },
 };
 enum { NSTORES = sizeof stores / sizeof *stores };
 static struct store null_load = { .name = "mov eax, [0]", .len = 2 }, null_store = { .name = "mov [0], eax", .len = 2 };
@@ -408,6 +411,8 @@ static void make_stores(void)
         CODE(0x33, 0xD2, 0x64, 0x48, 0x87, 0x0A), CODE(0x33, 0xD2, 0x64, 0x87, 0x0A),
         CODE(0x51, 0x64, 0x8F, 0x04, 0x25, 0, 0, 0, 0), CODE(0x0F, 0x57, 0xC0, 0x64, 0x0F, 0x11, 0x01),
         CODE(0x64, 0x48, 0x21, 0x09), CODE(0x64, 0x48, 0xFF, 0x01),
+        CODE(0xF0, 0x64, 0x48, 0x21, 0x09), CODE(0x66, 0x0F, 0xEF, 0xC0, 0x66, 0x64, 0x0F, 0x7F, 0x01),
+        CODE(0x33, 0xD2, 0x66, 0x64, 0x87, 0x0A), CODE(0x66, 0x51, 0x66, 0x64, 0x8F, 0x04, 0x25, 0, 0, 0, 0),
     };
     int i;
     for (i = 0; i < NSTORES; i++) stores[i].f = f[i];
@@ -451,6 +456,16 @@ static DWORD WINAPI storer(void *p)
 }
 static struct store lone;
 static DWORD WINAPI lone_storer(void *p) { struct store l = null_load; (void)p; do_store(&lone); GetFileAttributesW(L"C:\\q1440\\none"); do_store(&l); return l.calls == 1 ? 7 : 8; }
+/* 16 bytes at fs:[0]: the word behind the pointer is the host's too (its table of thread-local storage), here the first thing a thread does.
+ * p: zeros, else ones. The load reads the host's data, not {0, 0} as on Windows (docs/arch/process.md) */
+static codefn load_8, wide[2];
+static DWORD WINAPI wide_storer(void *p)
+{
+    ULONG_PTR (*word)(void) = (ULONG_PTR (*)(void))(void *)load_8, before = word();
+    struct store s = { .f = wide[p != NULL], .arg = 0, .at = 4, .len = 4 }, l = null_load;
+    do_store(&s); do_store(&l);
+    return word() == before && l.calls == 1 ? 7 : 8;
+}
 static void store_0(void)
 {
     static struct form none = { "fs.nothing", NULL, 0 };
@@ -479,6 +494,12 @@ static void store_0(void)
     step = "stores, five threads";
     for (i = 0; i < 5; i++) t[i] = CreateThread(NULL, 0, storer, (void *)(ULONG_PTR)(i & 1), 0, NULL);
     for (i = 0; i < 5; i++) { CHECKX(WaitForSingleObject(t[i], 20000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[i], &x)); if (!blind) CHECKX(x, 0); CloseHandle(t[i]); }
+    step = "store, 16 bytes";
+    load_8 = CODE(0x64, 0x48, 0x8B, 0x04, 0x25, 8, 0, 0, 0); wide[0] = CODE(0x66, 0x0F, 0xEF, 0xC0, 0x64, 0x0F, 0x11, 0x01); wide[1] = CODE(0x66, 0x0F, 0x76, 0xC0, 0x64, 0x0F, 0x11, 0x01);
+    for (i = 0; i < 2; i++) {
+        t[0] = CreateThread(NULL, 0, wide_storer, (void *)(ULONG_PTR)i, 0, NULL);
+        CHECKX(WaitForSingleObject(t[0], 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[0], &x)); CHECKX(x, 7); CloseHandle(t[0]);
+    }
     /* a load reads the host's data instead of raising {0, 0} (docs/arch/process.md); nothing may break */
     step = "load";
     { struct store l = { .f = CODE(0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0), .len = 9 }; do_store(&l); }
@@ -534,8 +555,11 @@ static double copy_ns(void)
     }
     return best * 1e9 / (double)f.QuadPart / 200;
 }
+/* the instruction being known, a new thread is as fast as any and still gets its violation */
+static DWORD WINAPI new_thread(void *p) { *(double *)p = copy_ns(); do_store(&lone); return 7; }
 static int window(void)
 {
+    HANDLE t;
     typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
     guard_t guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     double before, after;
@@ -549,6 +573,11 @@ static int window(void)
     after = copy_ns();
     printf("4 KB: %.0f ns, after caught loads %.0f ns", before, after); CHECK(after < before * 5);
     for (i = 0; i < 9; i++) { do_store(&null_store); check_null_store(&null_store); do_store(&s); if (!blind) check_store(&s); Sleep(100); }   /* longer than the time: it stays */
+    lone = stores[0];
+    t = CreateThread(NULL, 0, new_thread, &after, 0, NULL);
+    CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CloseHandle(t);
+    printf(", a new thread %.0f ns", after); CHECK(after < before * 5);
+    if (!blind) check_store(&lone);
     Sleep(1000);
     after = copy_ns();
     printf(", after the time %.0f ns\n", after); CHECK(after < before * 5);

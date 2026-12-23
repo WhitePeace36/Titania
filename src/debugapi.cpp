@@ -42,6 +42,7 @@
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
+#include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 struct SD_;
@@ -2568,11 +2569,14 @@ static pthread_mutex_t dr_lock = PTHREAD_MUTEX_INITIALIZER;
 /* The program's store at fs:0 (sig_entry.h) is seen by a fifth breakpoint of the runtime's, reported directly behind the store,
  * before any host code runs. Dr0-3 are the program's: when it needs all four, this one gives way.
  * While it is there the thread is slow: "rep movsb" 30 times (the CPU's fast copy is off), a caught violation 1.6 us, a thread switch
- * 0.5 us. So only a thread has it that stored at address 0 and caught that, or that starts in a program which has stored at fs:0
- * before; and it goes when tt_fs_watch_ms pass without either. */
+ * 0.5 us. So only a thread has it that stored at address 0 and caught that, and it goes when tt_fs_watch_ms pass without another one.
+ * What it finds is remembered: a breakpoint at the instruction itself is hit before the store and costs the thread switch only. All
+ * later threads start with those; with the watchpoint too only while no such instruction is known or when there are more of them. */
 #ifdef __x86_64__
-unsigned tt_fs_watch_ms = 10000;
-static bool fs_watch_shut(tt_sig_top *top)   /* true: it was open */
+unsigned tt_fs_watch_ms = 3000;
+static uintptr_t fs_site[sizeof tt_sig_top::site / sizeof(int)];
+static bool fs_site_more;
+static bool fs_data_shut(tt_sig_top *top)   /* true: it was open */
 {
     int old = __atomic_load_n(&top->watch, __ATOMIC_ACQUIRE);
     const int timer = top->timer;   /* (read before: the thread may open the next one right after the exchange) */
@@ -2581,10 +2585,41 @@ static bool fs_watch_shut(tt_sig_top *top)   /* true: it was open */
     close(old - 1);
     return true;
 }
+static bool fs_watch_shut(tt_sig_top *top)   /* that and the breakpoints at the known stores */
+{
+    bool any = fs_data_shut(top);
+    for (int &s : top->site) if (int old = __atomic_exchange_n(&s, 0, __ATOMIC_ACQ_REL)) { close(old - 1); any = true; }
+    return any;
+}
+static void fs_sites_open(tt_sig_top *top)
+{
+    const int e = errno;
+    for (unsigned i = 0; i < sizeof fs_site / sizeof *fs_site; i++) {
+        const uintptr_t pc = __atomic_load_n(&fs_site[i], __ATOMIC_ACQUIRE);
+        if (!pc) break;
+        if (__atomic_load_n(&top->site[i], __ATOMIC_RELAXED)) continue;
+        if (int fd = dr_open(0, pc, 0, 0, TT_FS_SITE - 1); fd >= 0) __atomic_store_n(&top->site[i], fd + 1, __ATOMIC_RELEASE);
+    }
+    errno = e;
+}
+void tt_fs_site_add(tt_sig_top *top, uintptr_t pc)
+{
+    for (uintptr_t &s : fs_site) {
+        uintptr_t is = 0;
+        if (__atomic_compare_exchange_n(&s, &is, pc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || is == pc) return fs_sites_open(top);
+    }
+    __atomic_store_n(&fs_site_more, true, __ATOMIC_RELAXED);
+    top->again = 1;   /* (no breakpoint for this one: the watchpoint is still needed) */
+}
+void tt_fs_watch_start(tt_sig_top *top)
+{
+    fs_sites_open(top);
+    if (!__atomic_load_n(&fs_site[0], __ATOMIC_ACQUIRE) || __atomic_load_n(&fs_site_more, __ATOMIC_RELAXED)) tt_fs_watch_open(top);
+}
 void tt_fs_watch_open(tt_sig_top *top)
 {
-    top->again = 1;
-    if (__atomic_load_n(&top->watch, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&top->watch, __ATOMIC_RELAXED)) { top->again = 1; return; }
+    top->again = 0;
     const int e = errno;
     int fd = dr_open(0, top->base, 1, 2 /* 8 bytes */, TT_FS_WATCH - 1);
     if (fd >= 0) {
@@ -2601,7 +2636,7 @@ void tt_fs_watch_open(tt_sig_top *top)
 void tt_fs_watch_tick(tt_sig_top *top)
 {
     const int e = errno;
-    if (!top->again) fs_watch_shut(top);
+    if (!top->again) fs_data_shut(top);
     top->again = 0;
     errno = e;
 }
@@ -2611,6 +2646,16 @@ void tt_fs_watch_end(tt_sig_top *top)
     fs_watch_shut(top);
 }
 #endif
+/* The word between the two pointers, libc's table of the thread-local storage of libraries: the program's store may have reached it, or
+ * libc has made a longer one since a handler last looked. That one has its length in front. */
+void tt_sig_dtv(tt_sig_top *top)
+{
+    const int e = errno;
+    uintptr_t *tcb = (uintptr_t *)top->base, n = 0;
+    if (tt_seh_safe_read(tcb[1] - 2 * sizeof(void *), &n, sizeof n) && n && n < 0x100000) top->dtv = tcb[1];
+    else tcb[1] = top->dtv;
+    errno = e;
+}
 static tt_sig_top *sig_top_of_thread(tt_thread *t)   /* null: it has none yet, or no more */
 {
     uint8_t *teb = TT_64 ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : NULL;

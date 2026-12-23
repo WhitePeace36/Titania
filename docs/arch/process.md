@@ -182,8 +182,11 @@ process and its children always see each other.
   `xchg` or `pop` changed, and lets it run again with the base 0: the CPU raises the access violation Windows raises, {1, 0}
   (recorded: q1440.segmem.*). While a thread has the watchpoint, "rep movsb" is 30 times slower on it
   (4 KB: 65 ns, then 1900 ns; Ryzen 5800X), a caught violation takes 1.6 us more, a thread switch 0.5 us. So only a thread gets it that
-  has stored at address 0 and caught that (`fs:[0]` is the same address), or that starts or stores in a program which has stored
-  at `fs:[0]` before, and it goes away after 10 s without such a store (`tt_fs_watch_ms`). A thread's first store without either is only repaired.
+  has stored at address 0 and caught that (`fs:[0]` is the same address), and it goes away after 3 s without another such store
+  (`tt_fs_watch_ms`). The instruction it finds is remembered, three at most: a breakpoint there (`tt_fs_site_add`) is hit before the
+  store, so nothing has to be taken back, and costs only the 0.5 us at a thread switch. Threads that start later have those breakpoints
+  for good, and the watchpoint too only while no such instruction is known or when there are more than three.
+  Only repaired: a first store without either, and in a later thread a store by an instruction that is not known yet.
   When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
   nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
   where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the

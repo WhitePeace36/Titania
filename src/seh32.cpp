@@ -2283,7 +2283,7 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     uintptr_t *tcb = (uintptr_t *)top->base;
     const uintptr_t was = tcb[0];
     tcb[0] = tcb[2] = top->base;
-    if (!tcb[1]) tcb[1] = top->dtv;
+    tt_sig_dtv(top);   /* (a store of 8 bytes) */
     if (__builtin_expect(tt_debug, 0)) log_gs((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_EIP], "program wrote gs:[0] some time before, only repaired, watchpoint no, value 0x", was);
 }
 /* the way in from the kernel (util/sig_entry.h) */
