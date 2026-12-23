@@ -12,6 +12,6 @@
     getaddrinfo; gmtime; localtime_r;
     /* glibc's functions that block every signal for a moment, those that block signals, and those that give the kernel a
      * buffer in their own frame (process.cpp touch_stack: the program's stack must grow) */
-    fork; pthread_create; thrd_create; pthread_cancel; pthread_kill; posix_spawn; posix_spawnp; popen; system;
+    fork; pthread_create; thrd_create; pthread_cancel; posix_spawn; posix_spawnp; popen; system;
     pthread_sigmask; sigprocmask; isatty; tcgetattr; tcsetattr;
 };

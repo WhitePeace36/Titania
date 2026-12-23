@@ -177,7 +177,8 @@ process and its children always see each other.
   (process.cpp `touch_stack`, `src/unixlib.dynlist`): it touches the next page before the call, takes SIGSEGV out of the
   masks of `pthread_sigmask`/`sigprocmask`, and `thread_bind` makes a thread's random state on the host's stack. The SIGSYS
   handler, which builds the exception for `int 0x80`, leaves SIGSEGV open for the same reason. A new function of glibc
-  that blocks signals belongs into the list. The kernel's own writes to a local buffer are safe (the
+  that blocks signals belongs into the list, but not one of which libc has two versions with different answers: `pthread_kill` is
+  hidden, the runtime's only (Steam's libraries ask the old one whether a thread has ended). The kernel's own writes to a local buffer are safe (the
   `call` of the system call's wrapper pushes its return address below the buffer first, which grows the stack), except in
   the glibc functions with the system call in their own frame, which got EFAULT: `isatty`, `tcgetattr`, `tcsetattr`.
 - **Segment registers the program writes** (`src/util/sig_entry.h`): the host's thread data are behind `%fs` (x64)

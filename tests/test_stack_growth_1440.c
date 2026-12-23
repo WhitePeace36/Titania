@@ -147,7 +147,7 @@ static void test_int80(void) { }
 /* ---- the host functions, through TitaniaRegionTest(52, which) */
 static LONGLONG (WINAPI *hook)(int, DWORD);
 static DWORD host_call(int which) { return (DWORD)hook(52, (DWORD)which); }
-enum { CANCEL = 6, TARGET = 100 };
+enum { CANCEL = 6, TARGET = 100, LIBC_KILL = 101 };
 static DWORD host_call_at(int which, SIZE_T depth, BOOL from_end)
 {
     if (which == CANCEL) CHECK(!hook(52, TARGET), "no thread to cancel");
@@ -193,6 +193,9 @@ int main(int argc, char **argv)
     CHECK(hook, "run with TITANIA_TEST_HOOKS=1");
     HANDLE t[CALLS];
     for (int f = 0; hook && f < CALLS; f++) t[f] = CreateThread(NULL, 0, test_host_function, (void *)(SIZE_T)f, 0, NULL);
+    /* Steam's libraries ask pthread_kill(thread, 0) whether a thread still runs, of the version that says no when it has
+     * ended: a function of the runtime in front of it has no versions, and answered as the new one does */
+    CHECK(!hook || !hook(52, LIBC_KILL), "the host's libraries do not get libc's pthread_kill");
     test_write();
     test_int80();
     CHECK(!hook || WaitForMultipleObjects(CALLS, t, TRUE, 30000) == WAIT_OBJECT_0, "the host functions");

@@ -2115,6 +2115,7 @@ static __attribute__((noinline)) LONG masked_calls_test(DWORD which)
     case 13: return isatty(tty) != 1;
     case 14: return tcgetattr(tty, &t);
     case 15: return tcgetattr(tty, &t) || tcsetattr(tty, TCSANOW, &t);
+    case 101: return dlsym(RTLD_DEFAULT, "pthread_kill") != dlsym(RTLD_NEXT, "pthread_kill");   /* what the host's libraries get is libc's own */
     case 100: return pthread_create(&target, nullptr, [](void *) -> void * { for (;;) pause(); }, nullptr);   /* for 6 */
     }
     return -1;

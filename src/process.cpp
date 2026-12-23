@@ -1841,8 +1841,10 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
  * of the host libraries (src/unixlib.dynlist) come here first, and the next page is touched while the fault can still
  * grow the stack, or be the program's STATUS_STACK_OVERFLOW. glibc needs less than 1.4 KB of it (system).
  * The second group gives the kernel a buffer in its own small frame, with nothing below it touched: a guard page there
- * is no fault but EFAULT (bug: isatty said that a console is none). */
-static __attribute__((noinline)) void touch_stack(void) { volatile char page[4096]; page[0] = 0; (void)page[0]; }
+ * is no fault but EFAULT (bug: isatty said that a console is none).
+ * pthread_kill is hidden, for the runtime only: libc has two versions of it, and Steam's libraries ask the old one whether a
+ * thread has ended (ESRCH; the new one answers 0). A function here has no version and would answer both. */
+static __attribute__((noinline)) void touch_stack(void) { (void)*(volatile char *)((char *)__builtin_frame_address(0) - 4096); }   /* (read: behind a small stack of a coroutine lies foreign memory) */
 #define TT_BLOCKED_CALLS(X) \
     X(int, pthread_create, (pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg), (th, at, fn, arg), noexcept) \
     X(int, pthread_cancel, (pthread_t th), (th), ) \
@@ -1851,7 +1853,7 @@ static __attribute__((noinline)) void touch_stack(void) { volatile char page[409
     X(FILE *, popen, (const char *command, const char *mode), (command, mode), ) \
     X(int, system, (const char *command), (command), ) \
     X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), ) \
-    X(int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
+    X(__attribute__((visibility("hidden"))) int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
     TT_FORK_CALL(X) \
     X(int, isatty, (int fd), (fd), noexcept) \
     X(int, tcgetattr, (int fd, struct termios *t), (fd, t), noexcept) \
@@ -1881,7 +1883,7 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 #undef X
 }
 #define X(ret, name, params, args, ex) \
-    extern "C" __attribute__((visibility("default"))) ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(); return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(); return next_##name args; }
 TT_BLOCKED_CALLS(X)
 #undef X
 #define X(name) \
