@@ -28,6 +28,4 @@
 | `text-input-unstable-v3` | IME composition (imm32, `WM_IME_*`) | no | committed text only through the keyboard; no composition |
 | `kde_output_order_v1` | primary monitor (KDE only, see [window.md](window.md#kde-specific-code)) | no | first advertised output is primary |
 
-Verified in this repository against headless Weston 13 (the test suite). The compositor
-support matrix for KWin, Mutter and wlroots is part of the audit requested in
-`docs/ANALYSIS_PROMPT.md`, section E.
+The test suite runs on headless Weston. There is no recorded comparison of KWin, Mutter and wlroots yet.

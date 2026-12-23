@@ -10,7 +10,7 @@ It is written in a C++20 subset (no exceptions or RTTI across the Windows ABI); 
 reasoning is in [LANGUAGE.md](../LANGUAGE.md).
 
 ## Files
-Read the file of the subsystem you change (see `AGENTS.md` and `docs/arch/`):
+This is the entry point of the documentation. Read the file of the subsystem you change:
 [process.md](process.md) (TEB/PEB, threads, address space, ms_abi/SysV bridging, SEH),
 [loader.md](loader.md), [sync.md](sync.md) (kernel objects, clocks),
 [window.md](window.md) (user32 on Wayland, KDE-specific code), [wayland.md](wayland.md) (protocols),
@@ -20,6 +20,15 @@ Read the file of the subsystem you change (see `AGENTS.md` and `docs/arch/`):
 COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identity.md) (machine identity),
 [sanitizers.md](sanitizers.md) (fuzzing, ASan/UBSan builds);
 [status.md](status.md) (what works, what is missing), [testing.md](testing.md) (test rules in detail, GPU runs).
+
+The other files in `docs/`:
+[ROADMAP.md](../ROADMAP.md) (open work, in order), [UNSUPPORTED.md](../UNSUPPORTED.md) (what will never be implemented),
+[LANGUAGE.md](../LANGUAGE.md) (the C++ subset), [HELPERS.md](../HELPERS.md) (the shared helpers in `src/util/`),
+[BENCHMARKS.md](../BENCHMARKS.md) (measurements and what was learned), [CONFORMANCE.md](../CONFORMANCE.md) (Wine's tests, comparison with
+Windows 11; `conformance/` has the untested exports of each DLL), [missing/](../missing/README.md) (every missing export and class,
+generated), [IMPORT_GAPS.md](../IMPORT_GAPS.md) (what real programs import), [COMPAT.md](../COMPAT.md) (runs of real programs, WebView2),
+[STEAM.md](../STEAM.md) (Titania as a Steam compatibility tool, Lutris), [ANTICHEAT.md](../ANTICHEAT.md) (the vendors' own Proton
+modules), [KERNEL_BOUNDARY.md](../KERNEL_BOUNDARY.md) (why drivers cannot run, and what replaces them).
 
 ## Goals and non-goals
 
@@ -40,7 +49,7 @@ COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identit
 
 ## Performance design
 
-Measured on a 2-vCPU VM (see `tests/bench.c`; VM noise is ±20%):
+Measured in November and December 2026 in a VM (`tests/bench.c`; noise is ±20%; dates and machine: [BENCHMARKS.md](../BENCHMARKS.md)):
 
 | Operation | Titania |
 |---|---|
@@ -75,12 +84,8 @@ Design choices that matter more than microbenchmarks:
   parallel (3-4x the throughput of a blocking read on a cold file at queue depth 32); cached
   reads still complete at once (RWF_NOWAIT).
 
-Roadmap items with expected impact: io_uring for pipes and sockets (today a thread per pending
-operation), TSC-based
-`QueryPerformanceCounter` (~8 ns), per-device Vulkan dispatch ([graphics.md](graphics.md)), and a game-tuned heap
-behind `HeapAlloc`.
+Possible improvements that were measured but not made: [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## Status
-What works and what is missing: [status.md](status.md). Open compatibility work:
-[WINE_PARITY.md](../WINE_PARITY.md) ("Next"), [COMPAT.md](../COMPAT.md),
-[IMPORT_GAPS.md](../IMPORT_GAPS.md). A commit that finishes a roadmap item updates status.md.
+What works and what is missing: [status.md](status.md). Open work: [ROADMAP.md](../ROADMAP.md). A commit that finishes a
+roadmap item removes it there and updates status.md.
