@@ -350,12 +350,15 @@ static void (WINAPI *break_fn(int i))(void)
     return i == 4 ? own_int3 : i == 5 ? raise_bp : (void *)GetProcAddress(GetModuleHandleA(dll[i]), fn[i]);
 }
 static const char *const break_name[] = { "kernel32 DebugBreak", "kernelbase DebugBreak", "DbgBreakPoint", "DbgUserBreakPoint", "the program's int3", "RaiseException(80000003)" };
-static int hits, at_int3, in_system;
+static int hits, at_int3, in_system, one_param;
+static BYTE *bp_at;
 static LONG bp_seen(EXCEPTION_RECORD *r, CONTEXT *c)
 {
     if (r->ExceptionCode != EXCEPTION_BREAKPOINT) return 0;
     HMODULE m = NULL;
     hits++;
+    bp_at = r->ExceptionAddress;
+    one_param = r->NumberParameters == 1 && !r->ExceptionInformation[0];
     at_int3 = *(BYTE *)r->ExceptionAddress == 0xCC && c->PCREG == (ULONG_PTR)r->ExceptionAddress;
     in_system = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, r->ExceptionAddress, &m) && m != GetModuleHandleA(NULL);
     if (at_int3) c->PCREG++;
@@ -406,11 +409,25 @@ static void test_break(void)
         DWORD code = 0;
         cur = break_name[i];
         for (int frame = 0; frame < 2; frame++) {
-            hits = at_int3 = in_system = 0;
+            hits = at_int3 = in_system = one_param = 0;
             void *h = frame ? NULL : AddVectoredExceptionHandler(1, bp_veh);
             if (frame) guarded(fn); else fn();
             if (h) RemoveVectoredExceptionHandler(h);
-            CHECKX(hits, 1); CHECKX(at_int3, i != 5); CHECKX(in_system, i != 4);
+            CHECKX(hits, 1); CHECKX(at_int3, i != 5); CHECKX(in_system, i != 4); CHECKX(one_param, i != 5);
+            /* where the breakpoint lies: p28_sweep278 and p29_sweep278 q1440.brk.vectored_handler.*, x64 and x86 */
+            if (i < 2) { CHECKX(bp_at, (BYTE *)break_fn(1) + 2); CHECKX(memcmp(bp_at, "\xCC\xC3\xCC\xCC\xCC\xCC\xCC\xCC", 8), 0); }
+            else if (i < 4) CHECKX(bp_at, fn);
+        }
+        if (i < 2) {   /* its own breakpoint: ntdll's overwritten with ret does not matter (p29_sweep278) */
+            BYTE *nt = (BYTE *)break_fn(2);
+            DWORD old;
+            CHECKX(VirtualProtect(nt, 1, PAGE_EXECUTE_READWRITE, &old), TRUE);
+            nt[0] = 0xC3;
+            hits = 0;
+            guarded(fn);
+            CHECKX(hits, 1);
+            nt[0] = 0xCC;
+            VirtualProtect(nt, 1, old, &old);
         }
         char n[2] = { (char)('0' + i), 0 };
         if (!start(n, 0, &pi)) continue;
