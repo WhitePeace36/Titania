@@ -63,6 +63,15 @@ HANDLE open_parent(HANDLE root, const ws &rest, DWORD sam, ws &leaf)
 }
 bool is_root(HANDLE h) { return (uintptr_t)h >= 0x80000000 && (uintptr_t)h <= 0x80000006; }
 } // namespace
+LONG delete_tree(HANDLE p, const ws &name, DWORD sam)
+{
+    if (!sam || !is_root(p)) return RegDeleteTreeW_()(p, W(name));
+    HANDLE k;
+    if (LONG r = RegOpenKeyExW_()(p, W(name), 0, K_ALL | sam, &k)) return r;
+    LONG r = RegDeleteTreeW_()(k, nullptr);
+    RegCloseKey_()(k);
+    return r ? r : RegDeleteKeyExW_()(p, W(name), sam, 0);
+}
 
 HANDLE parse_root(const ws &path, bool short_ok, ws *full, ws *rest)
 {
@@ -184,7 +193,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                RegDeleteTreeW_()(p, W(leaf));
+                delete_tree(p, leaf, opt.sam);
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }

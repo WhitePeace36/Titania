@@ -2022,6 +2022,7 @@ par_group ""
 run "builtinprog (builtin system32\\netsh.exe: advfirewall rules in the registry, profiles, the firewall context, http urlacl, winsock, interface)" "NETSH OK" ../titania builtinprog.exe
 run "regedit (builtin regedit.exe: /s import of REGEDIT4 and Version 5.00 files, deletions, hex types, /e and /a export round trip)" "REGEDIT OK" ../titania regedit.exe
 run "regexe (builtin reg.exe: add/query/delete/copy/import/export, output, exit codes, /reg:32)" "REG OK" ../titania regexe.exe
+run "regexe views (reg delete and reg import /reg:32 and /reg:64 of a key directly below a root leave the other view's key)" "REG VIEWS OK" sh -c 'P=$(mktemp -d) || exit 1; TITANIA_STRICT=1 TITANIA_PREFIX="$P" ../titania regexe.exe views; r=$?; rm -rf "$P"; exit $r'
 par_group shfileop
 run "cmdexe (builtin cmd.exe: cmd /c, batch files, expansion, if/for/goto/call, redirection, pipes, PATHEXT, .bat through CreateProcess)" "CMD OK" ../titania cmdexe.exe
 par_group ""

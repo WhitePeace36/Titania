@@ -21,8 +21,40 @@ static DWORD get(const char *sub, const char *name, void *buf, DWORD *size, REGS
     return r ? 0xFFFF : t;
 }
 
-int main(void)
+/* a key directly below a root, in one view: the other view's key of that name stays (its own prefix: HKLM\Software) */
+static int views(void)
 {
+    static const char *const keys[] = { "HKCR\\Media Type", "HKCR\\CLSID", "HKLM\\Software" }, *const full[] = { "HKEY_CLASSES_ROOT\\Media Type", "HKEY_CLASSES_ROOT\\CLSID", "HKEY_LOCAL_MACHINE\\Software" };
+    char a[512], file[MAX_PATH], text[512];
+    GetTempPathA(sizeof file - 16, file); strcat(file, "regviews.reg");
+    for (int import = 0; import < 2; import++) for (int i = 0; i < 3; i++) for (int v = 0; v < 2; v++) {
+        const int gone = v ? 64 : 32, kept = v ? 32 : 64;
+        if (i == 2 && v) continue;   /* the 64-bit Software holds the 32-bit one */
+        for (int w = 32; w <= 64; w += 32) {
+            snprintf(a, sizeof a, "add \"%s\\TitaniaView\\sub\" /v V /d %d /f /reg:%d", keys[i], w, w);
+            CHECK(reg(a) == 0);
+        }
+        if (import) {
+            snprintf(text, sizeof text, "REGEDIT4\r\n\r\n[-%s]\r\n", full[i]);
+            write_file(file, text, strlen(text));
+            snprintf(a, sizeof a, "import \"%s\" /reg:%d", file, gone);
+        } else snprintf(a, sizeof a, "delete \"%s\" /f /reg:%d", keys[i], gone);
+        printf("%s\n", a);
+        CHECK(reg(a) == 0);
+        snprintf(a, sizeof a, "query \"%s\\TitaniaView\" /reg:%d", keys[i], gone);
+        CHECK(reg(a) == 1);
+        snprintf(a, sizeof a, "query \"%s\\TitaniaView\\sub\" /v V /reg:%d", keys[i], kept);
+        snprintf(text, sizeof text, "    V    REG_SZ    %d\r\n", kept);
+        CHECK(reg(a) == 0 && strstr(out, text));
+    }
+    DeleteFileA(file);
+    if (!fails) printf("REG VIEWS OK\n");
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "views")) return views();
     char tmp[MAX_PATH], file[MAX_PATH], args[1024], buf[4096];
     DWORD l, d;
     GetTempPathA(sizeof tmp, tmp);

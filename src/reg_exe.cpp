@@ -387,7 +387,7 @@ int reg_delete(const std::vector<ws> &a)
         size_t bs = key.rest.find_last_of(u'\\');
         HANDLE p = key.root;
         if (bs != ws::npos && RegOpenKeyExW_()(key.root, W(key.rest.substr(0, bs)), 0, K_ALL | sam, &p)) return not_found();
-        LONG r = RegDeleteTreeW_()(p, W(bs == ws::npos ? key.rest : key.rest.substr(bs + 1)));
+        LONG r = delete_tree(p, bs == ws::npos ? key.rest : key.rest.substr(bs + 1), sam);
         if (p != key.root) RegCloseKey_()(p);
         if (r) { err(u"ERROR: Access is denied.\n"); return 1; }
         return done();
