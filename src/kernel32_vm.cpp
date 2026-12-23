@@ -1169,8 +1169,10 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     /* A guard page that the program put on its own committed stack: no exception either, StackLimit goes there (recorded:
      * q1440.own.*, q1440.wave_1366.*; bug: STATUS_GUARD_PAGE_VIOLATION). Above the stack pointer Windows sets the guard
      * pages below it as well, on live frames, and the next pushes take all of it down. The host's system calls do not get
-     * through those (a ReadFile into such a buffer was cut short): here it goes to the stack pointer's page at once. */
-    const bool live = sp >= lo && sp < page;
+     * through those (a ReadFile into such a buffer was cut short): here it goes to the stack pointer's page at once.
+     * Not when that page is not stack yet: a large frame that touches its upper part first (bug: StackLimit below reserved pages). */
+    region_node *at_sp = sp >= lo && sp < page ? region_find((void *)sp) : nullptr;
+    const bool live = at_sp && at_sp->r.state == MEM_COMMIT && !(at_sp->r.prot & 0x100);
     if (live) {
         page = sp & ~(uintptr_t)0xFFF; next = page - 0x1000;
         if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) return 1;
