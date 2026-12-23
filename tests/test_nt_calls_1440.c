@@ -44,8 +44,15 @@ static void unlock(void)
     printf("unlock: %d instructions, not locked %d\n", n, n2);
     CHECK(n > 0 && n < 5000 && n2 > 0 && n2 < 5000, "%d and %d instructions", n, n2);
     CHECK(p[0] == 1 && p[0x1000] == 2, "contents");
-    /* without access it stays locked */
-    { DWORD old; CHECK(VirtualLock(p, 0x1000) && VirtualProtect(p, 0x1000, PAGE_READONLY, &old) && VirtualUnlock(p, 0x1000), "gle %lu", GetLastError()); }
+    /* a locked page is found whatever its protection (NOACCESS and GUARD: not recorded on Windows) */
+    {
+        static const DWORD prot[] = { PAGE_READONLY, PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD };
+        for (int i = 0; i < 3; i++) {
+            DWORD old;
+            CHECK(VirtualLock(p, 0x1000) && VirtualProtect(p, 0x1000, prot[i], &old) && VirtualUnlock(p, 0x1000), "%lX: gle %lu", prot[i], GetLastError());
+            CHECK(VirtualProtect(p, 0x1000, PAGE_READWRITE, &old) && old == prot[i], "%lX: %lX", prot[i], old);
+        }
+    }
     v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
     v[0] = 7;
     CHECK(!VirtualUnlock(v, 0x1000) && GetLastError() == ERROR_NOT_LOCKED, "gle %lu", GetLastError());
