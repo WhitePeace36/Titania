@@ -10276,3 +10276,16 @@ src/com_runtime.cpp            ^test_com_classes_1440\b
 src/shell_ext.cpp              ^test_com_classes_1440\b
 src/util/sent_text.h           ^test_com_classes_1440\b
 tests/test_com_classes_1440.c  ^test_com_classes_1440\b
+# Wave 1440 (time zones)
+src/kernel32.cpp               ^test_zones_1440\b
+src/kuser.cpp                  ^test_zones_1440\b
+src/msvcrt_time.cpp            ^test_zones_1440\b
+src/util/time64.h              ^(test_zones_1440|tasksched)\b
+src/registry.cpp               ^test_zones_1440\b
+src/ntdll.cpp                  ^test_zones_1440\b
+src/rtl.cpp                    ^test_zones_1440\b
+src/nls.cpp                    ^test_zones_1440\b
+src/kernelbase_p3_ext.cpp      ^test_zones_1440\b
+src/kernelbase_nls_ext.cpp     ^test_zones_1440\b
+tests/test_zones_1440.c        ^test_zones_1440\b
+tests/zones_1440.sh            ^test_zones_1440 (set|follow)\b

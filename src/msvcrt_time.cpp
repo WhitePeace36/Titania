@@ -4,6 +4,7 @@
 #include "util/filetime.h"
 #include "util/muldiv64.h"
 #include "util/rwlock.h"
+#include "util/time64.h"
 
 /* ------------------------------------------------------------------ time */
 
@@ -81,7 +82,7 @@ static void tz_read_locked(void)
     char *e = we ? tt_w2u(we, -1) : nullptr;
     free(we);
     if (e && *e) {
-        crt_tz_env = true;
+        __atomic_store_n(&crt_tz_env, true, __ATOMIC_RELAXED);
         snprintf(crt_tzname0, sizeof crt_tzname0, "%.3s", e);
         const char *p = e + strnlen(e, 3);            /* Windows steps over 3 characters even past a shorter string's end */
         char minus = *p;
@@ -104,7 +105,7 @@ static void tz_read_locked(void)
         static gtzi_t gtzi;
         if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
         crt_tzi z;
-        crt_tz_env = false;
+        __atomic_store_n(&crt_tz_env, false, __ATOMIC_RELAXED);
         if (gtzi && gtzi(&z) != 0xFFFFFFFF) {
             crt_timezone = z.Bias * 60;
             if (z.StandardDate.wMonth) crt_timezone += z.StandardBias * 60;
@@ -126,8 +127,12 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
     if (__builtin_expect(!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE), 0)) {
         tt::ScopedWrLock wl(crt_tz_lock);
         if (!__atomic_load_n(&crt_tz_ready, __ATOMIC_RELAXED)) {
+            extern uint32_t tt_zone_changes;   /* kernel32.cpp */
+            const uint32_t changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
             tz_read_locked();
-            __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_SEQ_CST);
+            /* changed meanwhile: the next conversion reads it again (bug: the old names stayed) */
+            if (__atomic_load_n(&tt_zone_changes, __ATOMIC_SEQ_CST) != changes && !crt_tz_env) __atomic_store_n(&crt_tz_ready, 0, __ATOMIC_RELEASE);
         }
     }
     tt::ScopedRdLock rl(crt_tz_lock);
@@ -165,9 +170,8 @@ static void tm_from_ms(const ms_tm *m, struct tm *h, bool local, char tz_buf[64]
     } else h->tm_zone = "UTC";
 }
 /* Times are __time64_t internally. 32-bit Linux has a 32-bit time_t here, so the calendar is
- * computed directly (days from 1970-01-01, proleptic Gregorian) and the host only answers "what is
- * the UTC offset and is it summer time" -- for times past 2038 at the same date and weekday in an
- * equivalent year the host can represent. */
+ * computed directly (days from 1970-01-01, proleptic Gregorian) and tt_local_offset only answers "what is
+ * the UTC offset and is it summer time". */
 static int64_t days_from_civil(int64_t y, int m /* 1-12 */, int d)
 {
     return tt_days_from_civil(y, m, d);
@@ -189,20 +193,10 @@ static void gm_breakdown(int64_t t, ms_tm *o)
 /* the host's UTC offset (seconds east) and summer-time flag at UTC time t */
 static int host_offset(int64_t t, int *isdst)
 {
-    time_t ht = (time_t)t;
-    if ((int64_t)ht != t) {   /* past the host's time_t: the same moment of an equivalent year in range */
-        ms_tm u; gm_breakdown(t, &u);
-        int64_t y = u.tm_year + 1900;
-        int64_t jan1 = (days_from_civil(y, 1, 1) % 7 + 11) % 7;
-        int64_t ey = 2012;
-        for (int64_t c = 2009; c <= 2036; c++)
-            if (is_leap(c) == is_leap(y) && (days_from_civil(c, 1, 1) % 7 + 11) % 7 == jan1) ey = c;
-        ht = (time_t)(t + (days_from_civil(ey, 1, 1) - days_from_civil(y, 1, 1)) * 86400);
-    }
-    struct tm h;
-    if (!localtime_r(&ht, &h)) { *isdst = 0; return 0; }
-    *isdst = h.tm_isdst > 0;
-    return (int)h.tm_gmtoff;
+    bool daylight;
+    int off = tt_local_offset(t, &daylight);
+    *isdst = daylight;
+    return off;
 }
 /* day of the year (0-based) of the week-th Sunday of mon (week 5: the last) */
 static int64_t nth_sunday_yday(int64_t y, int mon, int week)
@@ -232,8 +226,7 @@ static bool tz_us_isindst(const ms_tm *tb, int32_t dstbias)
 }
 static bool local_breakdown(int64_t t, ms_tm *o)
 {
-    tz_snap s = tz_snapshot();
-    if (s.env) {
+    if (!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE) || __atomic_load_n(&crt_tz_env, __ATOMIC_RELAXED)) if (tz_snap s = tz_snapshot(); s.env) {
         gm_breakdown(t - s.timezone, o);
         if (s.daylight && tz_us_isindst(o, s.dstbias)) { gm_breakdown(t - s.timezone - s.dstbias, o); o->tm_isdst = 1; }
         return true;
@@ -266,6 +259,12 @@ extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
         __atomic_store_n(&ftime_dst_cache, v, __ATOMIC_RELAXED);
     }
     *dst = (int16_t)(v & 1);
+}
+/* kernel32.cpp: the zone changed. Without a TZ of the program's own the next conversion reads it anew */
+void tt_crt_zone_changed(void)
+{
+    if (!__atomic_load_n(&crt_tz_env, __ATOMIC_RELAXED)) __atomic_store_n(&crt_tz_ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ftime_dst_cache, 0, __ATOMIC_RELAXED);
 }
 static __thread ms_tm tm_buf;
 ms_tm *tt_crt::crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)

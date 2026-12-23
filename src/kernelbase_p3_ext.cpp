@@ -66,6 +66,7 @@ void tt_awe_on_virtual_free(void *base, size_t size);
 /* Exported to src/kernel32_sysinfo.cpp / src/kernel32.cpp: getter hooks for M1 state continuity. */
 void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
 bool tt_get_tz_override(void *tzi_out);
+extern bool tt_tz_is_set;   /* kernel32.cpp: g_tz_has_override, read without the lock */
 extern void tt_clear_dtz_override(void);
 extern bool tt_systemtime_to_ticks(const WORD *f, int64_t *t);
 extern bool tt_tz_utc_ticks_to_local_for_year(const void *tz_in, int64_t u, int year, WORD *local_out);
@@ -515,14 +516,7 @@ static WINAPI BOOL tt_SetTimeZoneInformation(const TIME_ZONE_INFORMATION_K32 *tz
         return FALSE;
     }
     TIME_ZONE_INFORMATION_K32 copy = *tzi;
-    copy.StandardName[31] = 0;
-    copy.DaylightName[31] = 0;
-    {
-        tt::ScopedLock lk(g_tz_override_lock);
-        g_tz_override = copy;
-        g_tz_has_override = true;
-    }
-    tt_clear_dtz_override();
+    tt_zone_set(1, &copy);
     return TRUE;
 }
 
@@ -3035,6 +3029,13 @@ void tt_set_tz_override(const void *tzi_in)
     tt::ScopedLock lk(g_tz_override_lock);
     g_tz_override = copy;
     g_tz_has_override = true;
+    __atomic_store_n(&tt_tz_is_set, true, __ATOMIC_RELEASE);
+}
+void tt_clear_tz_override(void)
+{
+    tt::ScopedLock lk(g_tz_override_lock);
+    g_tz_has_override = false;
+    __atomic_store_n(&tt_tz_is_set, false, __ATOMIC_RELEASE);
 }
 
 /* kernelbase-only exports (listed in src/kernelbase_only.inc; CopyMemoryNonTemporal is owned by Topic 452) */

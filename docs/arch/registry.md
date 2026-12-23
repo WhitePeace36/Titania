@@ -96,6 +96,9 @@ table hash and tzdata version, `SECURITY\Runtime` `TimeZonesTable`), and rewrite
 from the tzdata of now with kernel32's scan (the same rules as the generator), so the key and GetTimeZoneInformation
 agree after a tzdata update without a rebuild; a zone without a Windows ID gets no `Time Zones` key. EnumDynamicTimeZoneInformation and other zones' rules for
 GetTimeZoneInformationForYear / ...EffectiveYears read these keys (src/timezones.cpp). The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
+A zone that a program sets (`SetTimeZoneInformation`, `SetDynamicTimeZoneInformation`) is that of every program in the prefix until the PC starts
+again; the PC's own zone stays. It lies behind the counters in `registry.gen`'s page (`tt_zone_page`, `src/timezones.h`): the clock thread of each
+process sees the change at its next tick and empties every cache of the zone together (`tt_tz_invalidate_cache`), so `GetLocalTime` pays nothing for it.
 
 ## WOW64 views
 

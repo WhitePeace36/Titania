@@ -23,6 +23,7 @@
 #include "util/dir_sort.h"
 #include "util/host_move.h"
 #include "util/clock_sync.h"
+#include "util/time64.h"
 #include "util/proc_numbers.h"
 #include "util/str_conv.h"
 #include "util/win_path.h"
@@ -3234,7 +3235,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
          * program read after it) */
         int64_t cur = (int64_t)tt_kuser_system_time(), boot = (int64_t)tt_boot_filetime_100ns_at((uint64_t)cur);
         if (boot > cur) boot = cur;
-        /* Lock-free seqlock TZ bias cache keyed by whole second: avoids hammering glibc's global
+        /* Lock-free seqlock TZ bias cache keyed by whole second and change of the zone: avoids hammering glibc's global
          * tzset_lock on every poll while staying exact across DST transitions. */
         struct alignas(64) TzBiasCache {
             uint32_t seq;
@@ -3244,7 +3245,9 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             pthread_mutex_t lock;
         };
         static TzBiasCache tz_cache = { 0, 1u, INT64_MIN, 0, PTHREAD_MUTEX_INITIALIZER };
-        int64_t sec = tt_ft100_to_unix_timespec((uint64_t)cur).tv_sec;
+        extern uint32_t tt_zone_changes;   /* kernel32.cpp */
+        const int64_t now_sec = tt_ft100_to_unix_sec((uint64_t)cur);
+        const int64_t sec = now_sec + ((int64_t)__atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE) << 40);
         int64_t tz_bias = 0;
         uint32_t tz_id = 1u;
         bool hit = false;
@@ -3256,8 +3259,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (__builtin_expect(__atomic_load_n(&tz_cache.seq, __ATOMIC_RELAXED) == s1, 1)) hit = true;
         }
         if (__builtin_expect(!hit, 0)) {
-            time_t tsec = (time_t)sec; struct tm lt; localtime_r(&tsec, &lt);
-            tz_bias = -(int64_t)lt.tm_gmtoff * 10000000LL;
+            tz_bias = -(int64_t)tt_local_offset(now_sec) * 10000000LL;
             extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
             tz_id = tt_tz_id_now();
             if (pthread_mutex_trylock(&tz_cache.lock) == 0) {

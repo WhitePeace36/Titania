@@ -2950,7 +2950,18 @@ TT_EXPORTS("kernel32", nls_calendar,
 int tt_nls_tz_key(WCHAR *buf, int n)
 {
     UChar iana[128], win[128]; UErrorCode e = U_ZERO_ERROR;
-    int32_t il = ucal_getDefaultTimeZone(iana, 128, &e);
+    /* ICU keeps the default zone from its first call on. It is told of a new one, once: to find the host's takes 4 ms where
+     * /etc/localtime is a copy (all zone files are compared with it) */
+    extern uint32_t tt_zone_changes;   /* kernel32.cpp */
+    static uint32_t told;
+    const uint32_t changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
+    int32_t il;
+    if (__atomic_load_n(&told, __ATOMIC_ACQUIRE) != changes) {
+        il = ucal_getHostTimeZone(iana, 128, &e);
+        if (U_FAILURE(e) || il <= 0 || il >= 128) return 0;
+        ucal_setDefaultTimeZone(iana, &e);
+        if (U_SUCCESS(e)) __atomic_store_n(&told, changes, __ATOMIC_RELEASE);
+    } else il = ucal_getDefaultTimeZone(iana, 128, &e);
     if (U_FAILURE(e) || il <= 0) return 0;
     int32_t wl = ucal_getWindowsTimeZoneID(iana, il, win, 128, &e);
     if (U_FAILURE(e) || wl <= 0 || wl >= n) return 0;

@@ -12,6 +12,18 @@ static inline unsigned tt_tzres_id(size_t i, int which) { return TT_TZRES_FIRST 
 extern const char *const tt_tz_tzdata;                       /* the build host's tzdata version the table has ("2026f") */
 enum { TT_TZ_FIRST = 2000, TT_TZ_LAST = 2037 };              /* the years the keys hold (gen/gen_timezones.py FIRST, LAST) */
 
+/* A zone that a program set (SetTimeZoneInformation, SetDynamicTimeZoneInformation) is that of every program in the prefix, the
+ * PC's own stays as it is. It lies in the second half of registry.gen's page, which 32- and 64-bit processes map: changes counts
+ * up with each one, the newest is slot[changes & 1]. The writer (one at a time: flock) fills the other slot first, so one that
+ * is killed leaves nothing half-written. shortcut: until the PC starts again (boot), Windows keeps it for good: it has a
+ * control panel to set it back */
+struct tt_set_zone { uint32_t kind, boot; uint8_t zone[432]; };   /* kind 0: the PC's zone, 1: a TIME_ZONE_INFORMATION, 2: a DYNAMIC_ one */
+struct tt_zone_page { uint32_t changes, unused; tt_set_zone slot[2]; };
+enum { TT_ZONE_PAGE_AT = 2048 };
+static_assert(sizeof(tt_set_zone) == 440 && sizeof(tt_zone_page) == 888 && alignof(tt_zone_page) == 4, "the same in 32- and 64-bit processes");
+tt_zone_page *tt_reg_zone_page(void);                        /* registry.cpp; nullptr: no such page (yet) */
+void tt_zone_set(uint32_t kind, const void *zone);           /* kernel32.cpp: for all programs of the prefix, at once for this one */
+
 /* a zone's rules for a year from its registry key (Dynamic DST, clamped to FirstEntry..LastEntry, else TZI) as
  * REG_TZI_FORMAT, with its Std and Dlt names (32 WCHARs each); false: no such key */
 bool tt_tz_registry_year(const WCHAR *key, int year, uint8_t tzi[44], WCHAR std_name[32], WCHAR dlt_name[32]);

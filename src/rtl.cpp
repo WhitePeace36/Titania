@@ -10,6 +10,7 @@
 #include "util/crc32.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
+#include "util/time64.h"
 #include "module_lookup.h"
 #include "proc_page.h"
 #include "com.h"
@@ -1284,8 +1285,7 @@ static WINAPI BOOL tt_DosDateTimeToFileTime(WORD date, WORD time_, FILETIME *ft)
 static WINAPI BOOL tt_LocalFileTimeToFileTime(const FILETIME *in, FILETIME *out)
 {
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
-    set_ft(out, ft64(in) - (uint64_t)((int64_t)tm.tm_gmtoff * (int64_t)TICKS_PER_SEC));
+    set_ft(out, ft64(in) - (uint64_t)((int64_t)tt_local_offset(time(nullptr)) * (int64_t)TICKS_PER_SEC));
     return TRUE;
 }
 
