@@ -875,6 +875,9 @@ struct kmt_fence_map {
     ~kmt_fence_map() { if (p) munmap(p, KMT_FS_SIZE); if (fd >= 0) close(fd); }
 };
 static void kmt_fence_watch_kick(void);
+static inline uint32_t kmt_my_pid(void);
+static inline uint64_t kmt_my_start(void);
+static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start);
 
 struct kmt_sync_obj {
     alignas(8) UINT64 fence_value = 0; /* process-local fences: FenceValueCPUVirtualAddress */
@@ -898,7 +901,7 @@ struct kmt_sync_obj {
     ~kmt_sync_obj()
     {
         if (sem_fd >= 0) close(sem_fd);
-        if (!global_file.empty()) unlink(global_file.c_str());
+        if (!global_file.empty()) kmt_gsync_unlink(global_file.c_str(), kmt_my_pid(), kmt_my_start());
         if (global_handle) kmt_reg_unpublish_global(global_handle);
         if (shm) {   /* our reference first: then the kicked watcher drops its own and the page goes */
             shm.reset();
@@ -1722,6 +1725,36 @@ struct kmt_gsync_rec {
     uint32_t type;
     uint32_t pad;
 };
+
+/* The .kmt_gsync_<handle> files of all the user's prefixes lie in one directory; they appear and go under its lock */
+static int kmt_gsync_open_dir(void)
+{
+    char dir[64];
+    return kmt_gsync_dir(dir, sizeof dir) ? open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+}
+static bool kmt_gsync_read(const char *path, kmt_gsync_rec *rec)
+{
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    struct stat st = {};
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_size == (off_t)sizeof *rec && tt_read_all_fd(fd, rec, sizeof *rec);
+    close(fd);
+    return ok && rec->magic == 0x544B5359u && rec->pid != 0;
+}
+static bool kmt_gsync_publish(const char *tmp, const char *path)
+{
+    tt::ScopedFlockFd lk(kmt_gsync_open_dir());
+    return lk.fd() >= 0 && !lk.lock(LOCK_EX) && !rename(tmp, path);
+}
+/* removes the record of that process, never one that another process has put there since (bug: whatever had the name) */
+static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start)
+{
+    tt::ScopedFlockFd lk(kmt_gsync_open_dir());
+    kmt_gsync_rec rec = {};
+    if (lk.fd() >= 0 && !lk.lock(LOCK_EX) && kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
+}
 
 static inline bool is_kmt_global(UINT h) { return (h & 0xC0000000u) != 0 && (h & 0x3Fu) == 2u; }
 
@@ -3477,7 +3510,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
             do { fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600); }
             while (fd < 0 && errno == EINTR);
             if (fd >= 0) {
-                kmt_gsync_rec rec = { 0x544B5359u, (uint32_t)getpid(), kmt_my_start(), d.Info.Type, 0u };
+                kmt_gsync_rec rec = { 0x544B5359u, kmt_my_pid(), kmt_my_start(), d.Info.Type, 0u };
                 const uint8_t *bp = (const uint8_t *)&rec;
                 size_t rem = sizeof rec;
                 while (rem > 0) {
@@ -3486,7 +3519,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
                     bp += wr; rem -= (size_t)wr;
                 }
                 close(fd);
-                if (rem == 0 && rename(tmp, path) == 0) obj->global_file = path;
+                if (rem == 0 && kmt_gsync_publish(tmp, path)) obj->global_file = path;
                 else unlink(tmp);
             }
         }
@@ -3614,36 +3647,14 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
         if (kmt_gsync_dir(dir, sizeof dir)) {
             char path[128];
             snprintf(path, sizeof path, "%s/.kmt_gsync_%08x", dir, d.hSharedHandle);
-            int fd;
-            do { fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); }
-            while (fd < 0 && errno == EINTR);
-            if (fd >= 0) {
-                struct stat fst = {};
-                bool reg_ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) &&
-                               fst.st_uid == getuid() && fst.st_size == (off_t)sizeof(kmt_gsync_rec));
-                kmt_gsync_rec rec = {};
-                size_t rem = sizeof rec;
-                if (reg_ok) {
-                    uint8_t *bp = (uint8_t *)&rec;
-                    while (rem > 0) {
-                        ssize_t rd = read(fd, bp, rem);
-                        if (rd < 0) { if (errno == EINTR) continue; break; }
-                        if (rd == 0) break;
-                        bp += rd; rem -= (size_t)rd;
-                    }
-                }
-                close(fd);
-                if (reg_ok && rem == 0 && rec.magic == 0x544B5359u && rec.pid != 0 &&
-                    rec.type >= KMT_SYNC_MUTEX && rec.type <= KMT_SYNC_PERIODIC_MONITORED_FENCE) {
-                    if (tt_proc_alive((pid_t)rec.pid, rec.proc_start)) {
-                        obj = std::make_shared<kmt_sync_obj>();
-                        obj->type = rec.type;
-                        obj->shared = true;
-                        obj->global_handle = d.hSharedHandle;
-                    } else {
-                        unlink(path);
-                    }
-                }
+            kmt_gsync_rec rec = {};
+            if (kmt_gsync_read(path, &rec) && rec.type >= KMT_SYNC_MUTEX && rec.type <= KMT_SYNC_PERIODIC_MONITORED_FENCE) {
+                if (tt_proc_alive((pid_t)rec.pid, rec.proc_start)) {
+                    obj = std::make_shared<kmt_sync_obj>();
+                    obj->type = rec.type;
+                    obj->shared = true;
+                    obj->global_handle = d.hSharedHandle;
+                } else kmt_gsync_unlink(path, rec.pid, rec.proc_start);
             }
         }
     }
