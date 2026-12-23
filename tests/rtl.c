@@ -2084,11 +2084,8 @@ static void test_builtin_export_dir(void)
             if (!am || !hm || !afn || afn != hfn) printf("%s %s: module %p host %p, address %p host's %p\n",
                 apiset_cases[i].apiset, apiset_cases[i].sym, am, hm, afn, hfn);
             CHECK(am && hm && afn && afn == hfn);
-            /* 32-bit user32 replaces its forward to ntdll by the function itself (Windows 10.0.26100: this test's old line
-             * 2086, x86: not in ntdll; Wine user32 class.c:1033) */
-            HMODULE home = sizeof(void *) == 4 && hsym != apiset_cases[i].sym ? am : hm;
             CHECK(afn && VirtualQuery(afn, &mbi, sizeof mbi) == sizeof mbi &&
-                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == home && mbi.Protect == PAGE_EXECUTE_READ);
+                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == hm && mbi.Protect == PAGE_EXECUTE_READ);
             if (am) FreeLibrary(am);
         }
     }
