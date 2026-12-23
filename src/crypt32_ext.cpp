@@ -669,6 +669,9 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                     }
                 }
                 if (!usage_ok) continue;
+                /* An expired list is not taken without CERT_VERIFY_NO_TIME_CHECK_FLAG. The documentation names no code for it:
+                 * it counts as no usable list, 80092028 (not recorded on 26100). */
+                if (!(flags & 4) && ft64(ci->NextUpdate) && now_ft() > ft64(ci->NextUpdate)) continue;
                 /* Search CTL entries for subject identifier */
                 if (ci->cCTLEntry > 0 && !ci->rgCTLEntry) continue;
                 /* The signer comes before the subject (recorded on 26100). With CERT_VERIFY_TRUSTED_SIGNERS_FLAG only the

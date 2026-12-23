@@ -3427,7 +3427,7 @@ static void test_ctl_usage(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter, CMSG_SIGNE
 {
     const DWORD ENC = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
     enum { LISTED, OTHER, CHANGED };            /* subjects: inter, leaf, the hash in the list that was changed after signing */
-    enum { NONE = -1, LIST, EMPTY, BAD_LIST, SIGNER, STRANGER, STORES };
+    enum { NONE = -1, LIST, EMPTY, BAD_LIST, EXPIRED, SIGNER, STRANGER, STORES };
     static const struct { DWORD type; int subject, usage, store, flags, signers; DWORD err; } row[] = {
         /* recorded on Windows 11 26100, x64 = x86 (sweep265, q1440.ctl) */
         { 2, LISTED, 0, LIST, 0, NONE, 0 },
@@ -3449,6 +3449,9 @@ static void test_ctl_usage(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter, CMSG_SIGNE
         /* the signature does not fit the list */
         { 1, CHANGED, 0, BAD_LIST, 0, NONE, 0x8009202B },
         { 1, CHANGED, 0, BAD_LIST, 2, SIGNER, 0x8009202B },
+        /* NextUpdate is over (W19-59b): not taken without CERT_VERIFY_NO_TIME_CHECK_FLAG; the code is not recorded */
+        { 2, LISTED, 0, EXPIRED, 0, NONE, 0x80092028 },
+        { 2, LISTED, 0, EXPIRED, 4 /* CERT_VERIFY_NO_TIME_CHECK_FLAG */, NONE, 0 },
     };
     BYTE hash[3][20]; DWORD n = 20;
     CHECK(CertGetCertificateContextProperty(inter, CERT_SHA1_HASH_PROP_ID, hash[LISTED], &n) && CertGetCertificateContextProperty(leaf, CERT_SHA1_HASH_PROP_ID, hash[OTHER], &n));
@@ -3469,6 +3472,10 @@ static void test_ctl_usage(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter, CMSG_SIGNE
     CHECK(CertAddEncodedCTLToStore(st[LIST], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
     for (DWORD i = 0; i + 20 <= ml; i++) if (memeq(msg + i, hash[LISTED], 20)) { memcpy(msg + i, hash[CHANGED], 20); break; }
     CHECK(CertAddEncodedCTLToStore(st[BAD_LIST], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
+    SYSTEMTIME from = { 2024, 1, 1, 1 }, to = { 2024, 2, 4, 1 };
+    SystemTimeToFileTime(&from, &ci.ThisUpdate); SystemTimeToFileTime(&to, &ci.NextUpdate);
+    ml = sizeof msg;
+    CHECK(CryptMsgEncodeAndSignCTL(ENC, &ci, &sei, 0, msg, &ml) && CertAddEncodedCTLToStore(st[EXPIRED], ENC, msg, ml, CERT_STORE_ADD_ALWAYS, NULL));
     CHECK(CertAddCertificateContextToStore(st[SIGNER], leaf, CERT_STORE_ADD_ALWAYS, NULL) && CertAddCertificateContextToStore(st[STRANGER], inter, CERT_STORE_ADD_ALWAYS, NULL));
     for (unsigned i = 0; i < sizeof row / sizeof *row; i++) {
         PCCTL_CONTEXT list = NULL; PCCERT_CONTEXT signer = NULL;
