@@ -2553,7 +2553,7 @@ struct nc_prot_desc {
 struct nc_stream {
     DWORD magic = NC_STREAM_MAGIC;
     std::atomic<LONG> refs { 1 };
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
+    tt::CallMutex lock;   /* obj_lock */
     bool protect = false;
     bool finalized = false;
     std::string rule;
@@ -2562,7 +2562,6 @@ struct nc_stream {
     std::vector<BYTE> accum;
     ~nc_stream() {
         if (!accum.empty()) OPENSSL_cleanse(accum.data(), accum.size());
-        pthread_mutex_destroy(&lock);
     }
 };
 struct nc_key_prot {

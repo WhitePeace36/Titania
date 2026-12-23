@@ -1791,6 +1791,20 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     return r;
 }
+WINAPI bool tt::CallMutex::wait()
+{
+    while (state.exchange(2, std::memory_order_acquire)) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        bool stop = tt_stop_due();
+        if (!stop) tt_futex_wait((uint32_t *)&state, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (stop) return false;
+    }
+    owner.store((uintptr_t)&tt_unwind_locks, std::memory_order_relaxed);
+    depth = 1;
+    return true;
+}
+WINAPI void tt::CallMutex::wake(void *state) { tt_futex_wake((uint32_t *)state, 1); }
 /* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes
  * (titania.h redirects pthread_cond_wait/timedwait/signal/broadcast). The wait releases the mutex through the
  * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the

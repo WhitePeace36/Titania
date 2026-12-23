@@ -117,16 +117,16 @@ template <class T> struct ref {
     explicit operator bool() const { return p != nullptr; }
     T *get() const { return p; }
 };
-/* The lock of one key, hash or stream (NULL: none), held while the program's memory is read and written: a recursive mutex
+/* The lock of one key, hash or stream (NULL: none), held while the program's memory is read and written: a tt::CallMutex
  * is no no-suspend region, so a buffer that goes away under a call is the program's access violation, and leaving the call
  * that way gives back the lock and the caller's reference. A thread that is ended in a call finishes it (tt::CallEntry).
  * Order when a call needs both: the key, then the hash. */
 template <class T> struct obj_lock {
-    pthread_mutex_t *m;
+    tt::CallMutex *m;
     tt::CallEntry entry;
     __attribute__((always_inline)) explicit obj_lock(T *p)
         : m(p ? &p->lock : nullptr), entry([](void *v) { if (T *o = (T *)v) { tt::unlock_held(&o->lock); if (!tt_unwind_ending) obj_put(o); } }) { entry.lock(m, p); }
-    ~obj_lock() { entry.unlock(m); }
+    __attribute__((always_inline)) ~obj_lock() { entry.unlock(m); }
     obj_lock(const obj_lock &) = delete;
 };
 
@@ -440,9 +440,9 @@ struct cng_hash : cng_obj, pooled<cng_hash> {
     EVP_MAC_CTX *mac = nullptr;                /* AES-CMAC / AES-GMAC */
     unsigned char iv[16]; ULONG ivlen = 0;     /* AES-GMAC nonce (BCRYPT_INITIALIZATION_VECTOR) */
     bool mac_started = false;
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock: everything that changes */
+    tt::CallMutex lock;   /* obj_lock: everything that changes */
     std::atomic<bool> spent { false };         /* BCryptDeriveKeyCapi used it up: only BCryptDestroyHash works */
-    ~cng_hash() { if (mac) EVP_MAC_CTX_free(mac); OPENSSL_cleanse(k0.data(), k0.size()); OPENSSL_cleanse(iv, sizeof iv); pthread_mutex_destroy(&lock); }
+    ~cng_hash() { if (mac) EVP_MAC_CTX_free(mac); OPENSSL_cleanse(k0.data(), k0.size()); OPENSSL_cleanse(iv, sizeof iv); }
     unsigned size() const { return d->hash_len; }
     bool start();
 };

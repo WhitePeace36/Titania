@@ -151,7 +151,7 @@ struct ssl_key : ssl_obj {
     }
 };
 struct ssl_hash : ssl_obj {
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
+    tt::CallMutex lock;   /* obj_lock */
     DWORD protocol = 0x0303;
     DWORD suite = 0xC02F;
     const EVP_MD *md = nullptr;
@@ -161,7 +161,6 @@ struct ssl_hash : ssl_obj {
     ~ssl_hash() {
         if (ctx) EVP_MD_CTX_free(ctx);
         if (md5_ctx) EVP_MD_CTX_free(md5_ctx);
-        pthread_mutex_destroy(&lock);
     }
 };
 

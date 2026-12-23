@@ -99,53 +99,10 @@ struct FormatData {
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
- * objects, the trimming sign) and that may call the layout again; not a pthread mutex, so an uncontended
- * lock is one compare-and-swap and the getters cost what they did */
-__thread char lock_token;   /* its address names the thread */
-struct LayoutLock;
-static bool WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l);
-static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l);
-struct LayoutLock {
-    std::atomic<uint32_t> state{0};   /* 0 free, 1 held, 2 held with waiters (futex word) */
-    std::atomic<uintptr_t> owner{0};
-    unsigned depth = 0;
+ * objects, the trimming sign) and that may call the layout again */
+struct LayoutLock : tt::CallMutex {
     bool aborted = false;             /* a call was left half way (the thread ended, an exception of the program's object) */
-    __attribute__((always_inline)) bool try_lock()
-    {
-        uintptr_t self = (uintptr_t)&lock_token;
-        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return true; }
-        uint32_t c = 0;
-        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0)) return false;
-        owner.store(self, std::memory_order_relaxed);
-        depth = 1;
-        return true;
-    }
-    __attribute__((always_inline)) void unlock()
-    {
-        if (__builtin_expect(--depth != 0, 0)) return;
-        owner.store(0, std::memory_order_relaxed);
-        if (__builtin_expect(state.exchange(0, std::memory_order_release) == 2, 0))
-            layout_unlock_slow(this);
-    }
 };
-/* false: a stop came before the wait, and is due first (as tt_mutex_lock_blocked) */
-static bool WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l)
-{
-    while (l->state.exchange(2, std::memory_order_acquire)) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        bool stop = tt_stop_due();
-        if (!stop) tt_futex_wait((uint32_t *)&l->state, 2, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-        if (stop) return false;
-    }
-    l->owner.store((uintptr_t)&lock_token, std::memory_order_relaxed);
-    l->depth = 1;
-    return true;
-}
-static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l)
-{
-    tt_futex_wake((uint32_t *)&l->state, 1);
-}
 /* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
 struct LockGuard {
     LayoutLock &l;
@@ -157,17 +114,8 @@ struct LockGuard {
         if (x->depth == 1 && tt::entry_marked()) x->aborted = true;
         x->unlock();
     }
-    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x) : l(x), entry(drop)
-    {
-        {
-            tt::NoStop s;
-            if (__builtin_expect(l.try_lock(), 1)) { entry.held(&x); entry.mark(); return; }
-        }
-        tt::may_end();
-        for (bool got = false; !got; ) { tt::NoStop s; if ((got = layout_lock_slow(&l))) entry.held(&x); }
-        entry.mark();
-    }
-    __attribute__((always_inline)) ~LockGuard() { tt::NoStop s; l.unlock(); entry.pop(); }
+    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x) : l(x), entry(drop) { entry.lock(&x, &x); }
+    __attribute__((always_inline)) ~LockGuard() { entry.unlock(&l); }
     LockGuard(const LockGuard &) = delete;
     LockGuard &operator=(const LockGuard &) = delete;
 };

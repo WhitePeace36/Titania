@@ -58,7 +58,7 @@ struct cng_key : cng_obj, pooled<cng_key> {
     ULONG eff_bits = 0;                        /* RC2 effective key length */
     std::vector<unsigned char> key;            /* the secret; KDF keys: the key derivation input */
     unsigned char vec[16] = {};                /* CBC/CFB chaining vector */
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
+    tt::CallMutex lock;   /* obj_lock */
     EVP_CIPHER_CTX *ctx[2] = {};               /* decrypt, encrypt: the key schedule for ctx_slot */
     int ctx_slot[2] = { -1, -1 };
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
@@ -71,7 +71,6 @@ struct cng_key : cng_obj, pooled<cng_key> {
         for (auto *c : chains) delete c;
         OPENSSL_cleanse(key.data(), key.size()); OPENSSL_cleanse(prk.data(), prk.size()); OPENSSL_cleanse(vec, sizeof vec);
         OPENSSL_cleanse(S, sizeof S);
-        pthread_mutex_destroy(&lock);
         obj_put(alg);
     }
     ULONG block() const { return d->block; }

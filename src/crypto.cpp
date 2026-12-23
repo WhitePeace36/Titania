@@ -277,7 +277,7 @@ struct capi_key : capi_obj {
     bool dh_agreed = false;                     /* DH agreed secret waiting for KP_ALGID */
     std::vector<unsigned char> client_random, server_random, master_secret;
     DWORD schannel_enc_alg = 0, schannel_enc_bits = 0, schannel_mac_alg = 0, schannel_mac_bits = 0;
-    mutable pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
+    mutable tt::CallMutex lock;   /* obj_lock */
     uint64_t prov_id = 0;
     capi_key() { magic = CAPI_KEY_MAGIC; }
     ~capi_key() {
@@ -289,7 +289,6 @@ struct capi_key : capi_obj {
         if (!master_secret.empty()) OPENSSL_cleanse(master_secret.data(), master_secret.size());
         OPENSSL_cleanse(S, sizeof S);
         if (pk) EVP_PKEY_free(pk);
-        pthread_mutex_destroy(&lock);
     }
     capi_key *clone() const {
         capi_key *n = new (std::nothrow) capi_key();
@@ -336,7 +335,7 @@ struct capi_hash : capi_obj {
     hasher h;
     bool started = false;
     DWORD hmac_algid = 0;
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock: all but algid, prov, prov_id */
+    tt::CallMutex lock;   /* obj_lock: all but algid, prov, prov_id */
     capi_prov *prov = nullptr;      /* holds an internal refs++ on prov (never handles++) */
     uint64_t prov_id = 0;
     capi_hash() { magic = CAPI_HASH_MAGIC; }
@@ -363,7 +362,6 @@ capi_hash::~capi_hash()
     if (!tls_key_block.empty()) OPENSSL_cleanse(tls_key_block.data(), tls_key_block.size());
     delete mac_key;
     OPENSSL_cleanse(mac_buf, sizeof mac_buf);
-    pthread_mutex_destroy(&lock);
     capi_put(prov);
 }
 /* the live CryptoAPI objects: 64 cache-line-aligned rwlock shards keyed by pointer hash so
