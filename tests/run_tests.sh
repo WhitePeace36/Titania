@@ -4250,6 +4250,7 @@ run "test_list_bars_1440 (PERF-10: the scroll bar of a list box, list view and t
 run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current, as recorded on Windows)" "GL PICTURE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe current
 run "test_dll_headers_1440 ldr (the loader's entry of a system DLL: OriginalBase is its address, LoadCount 6 or -1, LoadReason 0 for what another module imports)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe ldr
 run "test_dll_headers_1440 views (image views of a loaded system DLL, of its file and its KnownDlls section: STATUS_IMAGE_NOT_AT_BASE, the module's header and code, AllocationProtect)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe views
+run "test_dll_headers_1440 headers (a system DLL's headers, the same in memory and on disk: a valid relocation directory, stack and heap sizes, the checksum)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe headers
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

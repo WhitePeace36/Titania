@@ -10015,4 +10015,5 @@ src/loader_internal.h          ^test_dll_headers_1440 ldr\b
 src/file_map.cpp               ^test_dll_headers_1440 views\b
 src/ntdll_vm.cpp               ^test_dll_headers_1440 views\b
 src/kernel32_vm.cpp            ^test_dll_headers_1440 views\b
+src/builtin_image.h            ^test_dll_headers_1440 headers\b
 tests/test_dll_headers_1440.c  ^test_dll_headers_1440\b

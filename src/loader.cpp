@@ -1570,6 +1570,7 @@ struct builtin_layout {
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
     uint32_t reloc_rva, reloc_span;
+    uint32_t no_fixups_rva;   /* no_fixups_block, in an image without a .reloc section */
     uint32_t data_rva, table_rva, table_span;
 };
 /* table: function pointers the thunks jump through (base + layout.table_rva) */
@@ -1798,6 +1799,8 @@ enum : uint32_t {
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
+    NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
+    RDATA_TAIL          = 16u + (TT_64 ? NT_UNWIND_RESERVE : 0u),   /* the end of .rdata: the UNWIND_INFO records, no_fixups_block */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
     SH_IMP_RESERVE      = 128u,   /* shell32 .rdata tail reserved for user32.dll!WaitForInputIdle import dir + IAT */
     SH_IMP_IAT_OFF      = 0x00u,  /* IMAGE_THUNK_DATA[2] (DIR_IAT) */
@@ -2716,7 +2719,7 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     else munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
     const size_t imp_res = !strcmp(lname, "shell32") ? SH_IMP_RESERVE : EMPTY_IMP_RESERVE;
-    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + imp_res;
+    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + RDATA_TAIL + imp_res;
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
 #ifdef __x86_64__
     /* Reserve 2 extra 32-byte slots at thunk_end: shared in-image dispatcher (-64) and DllMain stub (-32). */
@@ -2779,17 +2782,25 @@ static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t cal
     return tt::x64_thunk_slot(base + target, target, (int64_t)call_rva + 5, slot_out);
 }
 #endif
+/* The relocation directory of an image that needs no fix-up (x86-64: everything is RIP-relative and .data's pointers are
+ * the loader's; an image of resources): one block for the page page_rva with two IMAGE_REL_BASED_ABSOLUTE entries, the
+ * padding a linker writes. DYNAMIC_BASE without a directory says the image cannot move; on Windows every system DLL has one. */
+static void no_fixups_block(uint8_t out[NO_FIXUPS_LEN], uint32_t page_rva)
+{
+    const uint32_t block[3] = { page_rva, NO_FIXUPS_LEN, 0 };
+    memcpy(out, block, sizeof block);
+}
 static inline uint32_t rdata_empty_imp_rva(const builtin_layout &L)
 {
     return (L.dir && !L.nt_body && !L.kb_imp_rva && !L.sh_imp_rva)
-         ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - EMPTY_IMP_RESERVE) : 0u;
+         ? (L.dir_end - RDATA_TAIL - EMPTY_IMP_RESERVE) : 0u;
 }
 static inline uint32_t rdata_export_end(const builtin_layout &L)
 {
     if (L.kb_imp_rva) return L.kb_imp_rva;
     if (L.sh_imp_rva) return L.sh_imp_rva;
     if (uint32_t imp = rdata_empty_imp_rva(L)) return imp;
-    return TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end;
+    return L.dir_end - RDATA_TAIL;
 }
 /* Fill .rdata export directory (at L.dir_rva), .text export thunks (at L.thunk_rva), x64 .pdata (at L.pdata_rva),
  * i386 .reloc (at L.reloc_rva), and .data function table (at L.table_rva). Any output buffer may be null (for
@@ -3331,6 +3342,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
+        if (L.no_fixups_rva) {
+            uint8_t block[NO_FIXUPS_LEN];
+            no_fixups_block(block, L.dir_rva);
+            if (dir) memcpy(dir + (L.no_fixups_rva - at), block, sizeof block);
+            if (disk_sum) pe_sum_at(sum, L.no_fixups_rva, block, sizeof block);
+        }
         if (L.sh_imp_rva) {
             if (dir) sh_import_dir_fill(dir + (L.sh_imp_rva - at), L.sh_imp_rva, !sentinel_table);
             if (disk_sum) {
@@ -3807,6 +3824,8 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
     if (L.reloc_span != 0) {
         L.reloc_rva = (uint32_t)L.size;
         L.size += L.reloc_span;
+    } else {
+        L.no_fixups_rva = L.dir_end - 16u;
     }
     L.data_rva = (uint32_t)L.size;
     L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
@@ -3871,9 +3890,9 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.text_end = (uint32_t)L.size;
     L.dir_rva = L.text_end;
     L.dir_end = L.dir_rva + dir_span;
-    L.unwind_rva = TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : 0u;
+    L.unwind_rva = TT_64 ? (L.dir_end - RDATA_TAIL) : 0u;
     L.kb_imp_rva = (TT_64 && L.raise) ? (L.dir_end - 0x2000u) : 0u;
-    L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - SH_IMP_RESERVE) : 0u;
+    L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - RDATA_TAIL - SH_IMP_RESERVE) : 0u;
     L.size = L.dir_end;
     if (pdata_span) {
         L.pdata_rva = (uint32_t)L.size;
@@ -3890,6 +3909,12 @@ static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::ve
     builtin_layout L = layout_of(lname, dir_slot, 0, keep);
     if (!is_apiset_name(lname)) {
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
+        if (!L.dir && !rsrc.empty()) {   /* no .rdata: no_fixups_block follows the resources */
+            const size_t at = (rsrc.size() + 3) & ~(size_t)3;
+            rsrc.resize(at + NO_FIXUPS_LEN);
+            no_fixups_block(rsrc.data() + at, L.rsrc_rva);
+            L.no_fixups_rva = L.rsrc_rva + (uint32_t)at;
+        }
         layout_rsrc(L, (uint32_t)rsrc.size());
     }
     return L;
@@ -4331,7 +4356,14 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.SectionAlignment = 0x1000;
     /* both part of the file recognition, see image_nt_off */
     nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
+    /* what the DLLs of Windows 26100 say (sweep274); a loader reads an EXE's only */
+    nt->OptionalHeader.SizeOfStackReserve = 0x40000; nt->OptionalHeader.SizeOfStackCommit = 0x1000;
+    nt->OptionalHeader.SizeOfHeapReserve = 0x100000; nt->OptionalHeader.SizeOfHeapCommit = 0x1000;
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+    if (L.no_fixups_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].VirtualAddress = L.no_fixups_rva;
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size = NO_FIXUPS_LEN;
+    }
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {
         IMAGE_SECTION_HEADER &h = sec[nt->FileHeader.NumberOfSections++];
@@ -4341,7 +4373,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     };
     if (L.rsrc_size) {
         nt->OptionalHeader.DataDirectory[DIR_RESOURCE].VirtualAddress = L.rsrc_rva;
-        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.rsrc_size;
+        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.dir || !L.no_fixups_rva ? L.rsrc_size : L.no_fixups_rva - L.rsrc_rva;
     }
     if (!L.dir) {   /* a header page, and a DLL's .rsrc */
         if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
