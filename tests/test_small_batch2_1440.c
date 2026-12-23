@@ -595,11 +595,14 @@ static int kmt_held(void)
     o.hSharedHandle = s.Info.SharedHandle;
     st = kmt("D3DKMTOpenSynchronizationObject")(&o);
     CHECK((ULONG)st == 0xC000000D, "the destroyed object is opened: %#lx", (unsigned long)st);
-    /* a dead process's record: without the lock it stays, a new one may take its name right now */
-    kmt_write(path, 1);
-    st = kmt("D3DKMTOpenSynchronizationObject")(&o);
-    CHECK((ULONG)st == 0xC000000D, "a dead process's object is opened: %#lx", (unsigned long)st);
-    CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "removed a record of another process without the lock");
+    /* a dead process's record: without the lock it stays, a new one may take its name right now (also one that had this
+     * process's id before it) */
+    for (int own = 0; own < 2; own++) {
+        kmt_write(path, own ? GetCurrentProcessId() : 1);
+        st = kmt("D3DKMTOpenSynchronizationObject")(&o);
+        CHECK((ULONG)st == 0xC000000D, "a dead process's object is opened: %#lx (%d)", (unsigned long)st, own);
+        CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "removed a record of another process without the lock (%d)", own);
+    }
     DeleteFileW(path);
     printf("held %lu ms\n", GetTickCount() - t0);
     return fails != 0;
