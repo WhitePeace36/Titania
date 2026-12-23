@@ -1641,6 +1641,8 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         if (next != 5 /* ProgressCancelOperation */ && next != 6 /* ProgressRetryOperation */) setting = next;
         return next;
     };
+    /* (a key deleted between its opening and its change: ERROR_INVALID_HANDLE, src/security_objects.cpp key_store_handle) */
+    auto vanished = [&](DWORD e) { return tt_reg_gone((LONG)e) || (obj_type == 1 ? e == ERR_PATH_NOT_FOUND_ : e == 6 /* ERROR_INVALID_HANDLE */); };
     struct Object { std::u16string name; DWORD err, list_err; std::vector<std::u16string> in; size_t next; };
     std::vector<Object> path;   /* from the root to the object at work */
     /* changes the object and lists what is in it; false: deleted before its turn, nothing is left to change */
@@ -1654,7 +1656,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         const bool is_key = obj_type == 4 && parse_named_reg_key_u16(o.name, hive, sub);
         LONG kerr = is_key ? ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) : 0;
         o.err = apply_one(o.name, is_root);
-        if (!is_root && (tt_reg_gone((LONG)o.err) || (obj_type == 1 && o.err == ERR_PATH_NOT_FOUND_))) { if (hk) rclose(hk); return false; }
+        if (!is_root && vanished(o.err)) { if (hk) rclose(hk); return false; }
         if (is_key) {
             std::vector<std::u16string> names;
             if (kerr && (is_root || action != 1 /* TREE_SEC_INFO_SET */)) kerr = ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008, &hk);
@@ -1693,7 +1695,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         int next = call(o.name, o.err ? o.err : o.list_err, o.err == 0);
         if (next == 5) return o.err;
         if (next == 6) o.err = apply_one(o.name, path.size() == 1);
-        if (o.err && !first_err && !(path.size() > 1 && tt_reg_gone((LONG)o.err))) first_err = o.err;
+        if (o.err && !first_err && !(path.size() > 1 && vanished(o.err))) first_err = o.err;
         path.pop_back();
     }
     return first_err;
