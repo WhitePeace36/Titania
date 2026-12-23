@@ -24,6 +24,7 @@
 #include <new>
 #include "com.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -339,7 +340,10 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
-    if (ctx & CLSCTX_LOCAL_SERVER) orpc::prepare_apartment();   /* activations from other processes run in this apartment */
+    if (ctx & CLSCTX_LOCAL_SERVER) {
+        orpc::prepare_apartment();   /* activations from other processes run in this apartment */
+        tt_rpc_server_start();
+    }
     if (publish) orpc::publish_class(*clsid, true);
     *cookie = k;
     return S_OK;

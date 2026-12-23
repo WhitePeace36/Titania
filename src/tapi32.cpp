@@ -13,6 +13,7 @@
  *     returns across all line/phone operations.
  */
 #include "titania.h"
+#include "rpc_server_flag.h"
 #include <atomic>
 #include <ctype.h>
 #include <pthread.h>
@@ -724,6 +725,7 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
         st.line_apps[h] = { api_ver, opts, ev, app_name };
         st.line_ever_inited.store(true, std::memory_order_release);
     }
+    tt_rpc_server_start();
     *ph_app = h;
     *p_num_devs = 0;
     if (p_api_ver) *p_api_ver = api_ver;
@@ -779,6 +781,7 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
         st.phone_apps[h] = { api_ver, opts, ev, app_name };
         st.phone_ever_inited.store(true, std::memory_order_release);
     }
+    tt_rpc_server_start();
     *ph_app = h;
     *p_num_devs = 0;
     if (p_api_ver) *p_api_ver = api_ver;

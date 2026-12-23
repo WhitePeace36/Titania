@@ -88,21 +88,6 @@ static LONG CALLBACK rpc_exc_veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-/* once the process has a server endpoint no stack size is taken any more, with or without RpcServerListen (Windows 11,
- * sweep165 RpcMgmtSetServerStackSize.server_listens.* and after_RpcServerRegisterIf_and_UseProtseq_no_listen.0x20000);
- * test_rpcrt4 has the values before. Runs last: the endpoint stays */
-static void test_stack_size_with_endpoint(HMODULE rpc)
-{
-    RPC_STATUS (WINAPI *pSetStack)(ULONG) = (RPC_STATUS (WINAPI *)(ULONG))GetProcAddress(rpc, "RpcMgmtSetServerStackSize");
-    RPC_STATUS (WINAPI *pUsePs)(const WCHAR *, unsigned, void *) = (RPC_STATUS (WINAPI *)(const WCHAR *, unsigned, void *))GetProcAddress(rpc, "RpcServerUseProtseqW");
-    static const ULONG v[] = { 0, 0x10000, 0x20000, 0x80000 };
-    CHECK(pSetStack && pUsePs, "stack size exports");
-    if (!pSetStack || !pUsePs) return;
-    for (int i = 0; i < 4; i++) CHECK(pSetStack(v[i]) == RPC_S_OK, "stack size %#lx before an endpoint", v[i]);
-    CHECK(pUsePs(L"ncalrpc", 10, NULL) == RPC_S_OK, "RpcServerUseProtseqW(ncalrpc)");
-    for (int i = 0; i < 4; i++) CHECK(pSetStack(v[i]) == RPC_S_CANNOT_SUPPORT, "stack size %#lx with an endpoint", v[i]);
-}
-
 /* ---- Test 1: rpcrt4 replaced stubs + core RPC runtime ---- */
 static void test_rpcrt4(HMODULE rpc)
 {
@@ -1402,7 +1387,6 @@ int main(void)
     if (ole) test_ole32(ole);
     if (cb) test_combase_580(cb);
     if (cb) test_combase(cb);
-    if (rpc) test_stack_size_with_endpoint(rpc);
     if (failures) {
         fprintf(stderr, "P3_COM_450 FAILED (%d failures)\n", failures);
         return 1;

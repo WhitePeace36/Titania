@@ -15,6 +15,7 @@
 #include "istream.h"
 #include "oleauto.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include "ndr.h"
 #include "com_server.h"
 #include "util/guest_probe.h"
@@ -3012,6 +3013,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     }
     m->Release();
     probe->Release();
+    if (hr >= 0) tt_rpc_server_start();
     return hr;
 }
 static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)

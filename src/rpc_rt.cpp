@@ -23,6 +23,7 @@
 #include "util/fnv1a.h"
 #include "util/url_pct.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -623,6 +624,8 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (ps == PS_NONE) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     std::string ep = ep_in ? *ep_in : std::string();
     if (ep_in && !endpoint_valid(ps, ep)) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    /* recorded for a\b/c (sweep169 rpc2.after_UseProtseqEpW_ncalrpc_bad_endpoint); inferred that the backslash is what counts */
+    if (ep_in && ps == PS_LRPC && ep.find('\\') != std::string::npos) return RPC_S_INVALID_ENDPOINT_FORMAT;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
             tt::ScopedLock l(srv_lock);
@@ -670,6 +673,7 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
     fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
     endpoints->push_back({ ps, PROTSEQ_NAME[ps], ep, path, fd });
+    tt_rpc_server_start();
     return 0;
 }
 
@@ -1829,11 +1833,6 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
 LONG tt_rpc_server_is_valid_binding(void *h)
 {
     return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING;
-}
-bool tt_rpc_server_has_endpoint(void)
-{
-    tt::ScopedLock l(srv_lock);
-    return endpoints && !endpoints->empty();
 }
 LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep)
 {

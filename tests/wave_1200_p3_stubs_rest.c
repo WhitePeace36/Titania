@@ -566,11 +566,6 @@ static void test_win11_const_pins(void)
     fn_sfp_ver pSfpVer = (fn_sfp_ver)GPA(sfc, "SfpVerifyFile");
     fn_wdbg pWdbg = (fn_wdbg)GPA(dbg, "dbghelp");
 
-    /* 1764 below needs a server endpoint (Windows 11, sweep165 RpcMgmtSetServerStackSize.*). On Windows a part
-     * before this one must have made it (which one is not recorded); in Titania none does, so the test does */
-    typedef LONG (WINAPI *fn_rpc_ps)(WCHAR *, unsigned, void *);
-    fn_rpc_ps pUsePs = (fn_rpc_ps)GPA(rpc, "RpcServerUseProtseqW");
-    CHECK(pUsePs && pUsePs((WCHAR *)L"ncalrpc", 10, NULL) == 0, "RpcServerUseProtseqW(ncalrpc)");
     SetLastError(0x55AA55AAu);
     CHECK(pNdErr && pNdErr(0, NULL, 0) == 14u && GetLastError() == 0x55AA55AAu, "NDdeGetErrorStringA Win11 parity");
     CHECK(pNdAdd && pNdAdd(NULL, 0, NULL, NULL, 0) == 14u && GetLastError() == 0x55AA55AAu, "NDdeShareAddA Win11 parity");
