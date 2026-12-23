@@ -1001,7 +1001,10 @@ static void test_abort_ends_silent_handshake(void) {
     BOOL timeouts = FALSE;
     WS_CHANNEL_PROPERTY prop = { WS_CHANNEL_PROPERTY_ENABLE_TIMEOUTS, &timeouts, sizeof(timeouts) };
     WS_CHANNEL *ch = NULL;
-    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &prop, 1, NULL, &ch, NULL) == S_OK, "WsCreateChannel (no timeouts)");
+    struct { WS_SECURITY_BINDING binding; void *credential; } ssl = { { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE: MinGW's enum counts from 0 */ } };
+    WS_SECURITY_BINDING *bindings[] = { &ssl.binding };
+    WS_SECURITY_DESCRIPTION https = { bindings, 1 };   /* (without it Windows takes no https address) */
+    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &prop, 1, &https, &ch, NULL) == S_OK, "WsCreateChannel (no timeouts)");
     WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
     CHECK(ch && WsOpenChannel(ch, &ep, NULL, NULL) == S_OK, "WsOpenChannel https");
     if (ch) {

@@ -1513,6 +1513,8 @@ static const char *http_content_type_for(WS_ENVELOPE_VERSION env, WS_ENCODING en
 struct ChannelSecurity {
     bool bound = false;           /* it has a binding: a client's channel, never one for WsAcceptChannel */
     bool ssl = false;             /* only over https */
+    bool missing = false;         /* it asks for something that is not there yet: does not open */
+    bool malformed = false;       /* (of a refused one) a service proxy refuses it at once, the others in WsCall */
     ULONG certIgnore = 0;         /* WS_CERT_FAILURE_*: 1 name, 2 date, 4 root, 8 usage, 16 revocation */
     ULONG tlsOff = 0;             /* WS_SECURE_PROTOCOL_*: 1 SSL 2, 2 SSL 3, 4 TLS 1.0, 8 1.1, 16 1.2 */
     WS_PROTECTION_LEVEL level = WS_PROTECTION_LEVEL_NONE;
@@ -1530,87 +1532,93 @@ template <typename P> static bool security_ulong(const P &p, ULONG *v) {
 }
 
 /* Everything in a security description is either done or refused: no channel comes up without a protection that the program
- * asked for. The codes are INFERRED (Windows question 268): E_INVALIDARG for what the documentation rules out and what is
- * unknown, WS_E_NOT_SUPPORTED for what is missing here. */
+ * asked for. S_OK or E_INVALIDARG as Windows 11 26100 says it (question 268, run 18 part AC); what is missing here is refused
+ * when the channel is opened, with WS_E_NOT_SUPPORTED. */
 static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BINDING channel, bool server, ChannelSecurity *out) {
     if (!desc) return S_OK;
+    out->malformed = true;
     WS_SECURITY_DESCRIPTION d;
-    if (!read_once(desc, &d)) return E_INVALIDARG;
-    HRESULT hr = S_OK;
-    ULONG seen = 0, v = 0;
+    if (!read_once(desc, &d) || !d.securityBindingCount) return E_INVALIDARG;
+    bool bad = false;
+    ULONG seen = 0, authTargets = 0, v = 0;
     for (ULONG i = 0; i < d.securityBindingCount; ++i) {
         WS_SECURITY_BINDING *at = nullptr;
         WS_SECURITY_BINDING b;
         if (!read_once(d.securityBindings + i, &at) || !read_once(at, &b)) return E_INVALIDARG;
-        bool fits = false;
-        switch (b.bindingType) {
-            case WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE:
-            case WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE: fits = channel == WS_HTTP_CHANNEL_BINDING; break;
-            case WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_TCP_CHANNEL_BINDING; break;
-            case WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE: fits = channel == WS_NAMEDPIPE_CHANNEL_BINDING; break;
-            default:
-                fits = b.bindingType && b.bindingType < WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE &&
-                       channel != WS_UDP_CHANNEL_BINDING && channel != WS_CUSTOM_CHANNEL_BINDING;
-        }
-        if (!fits || (seen & (1u << b.bindingType))) return E_INVALIDARG;
+        const bool ssl = b.bindingType == WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, auth = b.bindingType == WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE;
+        const bool sspi = b.bindingType == WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
+        if (!b.bindingType || b.bindingType > WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE ||
+            (b.bindingType == WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE && channel != WS_NAMEDPIPE_CHANNEL_BINDING))
+            return E_INVALIDARG;
+        bad |= ssl || auth ? channel != WS_HTTP_CHANNEL_BINDING : sspi ? channel != WS_TCP_CHANNEL_BINDING :
+               channel == WS_UDP_CHANNEL_BINDING || channel == WS_CUSTOM_CHANNEL_BINDING;
+        bad |= !auth && (seen >> b.bindingType & 1);
         seen |= 1u << b.bindingType;
-        const bool ssl = b.bindingType == WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
-        /* shortcut: a client does not log on with its HTTP header binding; it gets the server's 401 as an error */
-        if (server || !(ssl || b.bindingType == WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE)) { hr = WS_E_NOT_SUPPORTED; continue; }
-        WS_CERT_CREDENTIAL *credential = nullptr;   /* (WS_HTTP_HEADER_AUTH_SECURITY_BINDING has the same layout) */
-        if (!read_once(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &credential) || (!ssl && !credential)) return E_INVALIDARG;
-        if (ssl && credential) hr = WS_E_NOT_SUPPORTED;
-        out->ssl |= ssl;
         out->bound = true;
+        out->ssl |= ssl;
+        /* shortcut: a client does not log on with its HTTP header binding; it gets the server's 401 as an error */
+        if (server || !(ssl || auth)) out->missing = true;
+        if (ssl || auth || sspi) {   /* (all three have this layout) */
+            WS_CERT_CREDENTIAL *credential = nullptr;
+            if (!read_once(&((const WS_SSL_TRANSPORT_SECURITY_BINDING *)at)->localCertCredential, &credential)) return E_INVALIDARG;
+            if (ssl) out->missing |= credential != nullptr;
+            else bad |= server ? auth && credential : !credential;   /* (it is a client's) */
+        } else if (server && b.bindingType == WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE) {
+            void *validator = nullptr;
+            if (!read_once(&((const WS_USERNAME_MESSAGE_SECURITY_BINDING *)at)->passwordValidator, &validator)) return E_INVALIDARG;
+            bad |= !validator;
+        }
+        ULONG scheme = 16 /* WS_HTTP_HEADER_AUTH_SCHEME_NEGOTIATE */, target = 1 /* ..._TARGET_SERVICE */;   /* the defaults */
         for (ULONG k = 0; k < b.propertyCount; ++k) {
             WS_SECURITY_BINDING_PROPERTY p;
-            if (!read_once(b.properties + k, &p)) return E_INVALIDARG;
-            if (!ssl) {   /* a client names one scheme and one target; realms and domain are a server's */
-                const bool scheme = p.id == WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME;
-                if ((!scheme && p.id != WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET) || !security_ulong(p, &v) ||
-                    !v || (v & (v - 1)) || v > (scheme ? 32u : 2u))
-                    return E_INVALIDARG;
+            if (!read_once(b.properties + k, &p) || !p.id || p.id > WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT) return E_INVALIDARG;
+            if (server || !(ssl || auth)) continue;
+            if (auth) {   /* (realms and the domain are a server's) */
+                bad |= p.id == WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME ? !security_ulong(p, &scheme) :
+                       p.id != WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET || !security_ulong(p, &target);
                 continue;
             }
             switch (p.id) {
-                case WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE:
-                    if (!security_ulong(p, &out->certIgnore) || out->certIgnore > 31) return E_INVALIDARG;
+                case WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE: bad |= !security_ulong(p, &out->certIgnore) || out->certIgnore > 31; break;
+                case WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS:   /* any bits; and with all of them off, all are on */
+                    bad |= !security_ulong(p, &out->tlsOff);
+                    if ((out->tlsOff & 31) == 31) out->tlsOff = 0;
                     break;
-                case WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS:
-                    if (!security_ulong(p, &out->tlsOff) || out->tlsOff > 31) return E_INVALIDARG;
-                    break;
-                case WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT:
-                case WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK:   /* (none is made) */
-                    if (!security_ulong(p, &v)) return E_INVALIDARG;
-                    if (p.id == WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT && v) hr = WS_E_NOT_SUPPORTED;
-                    break;
-                case WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT: hr = WS_E_NOT_SUPPORTED; break;
-                default: return E_INVALIDARG;
+                case WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK: bad |= !security_ulong(p, &v); break;   /* (none is made) */
+                case WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT: out->missing = true; break;
+                default: bad = true;   /* (a client certificate is a server's to require) */
             }
+        }
+        if (auth && !server) {   /* a server may be offered any schemes, PASSPORT (32) only alone; a proxy gets exactly one, not NONE (1) */
+            const bool one = !(scheme & (scheme - 1)) && scheme != 1 && scheme != 32;
+            bad |= !scheme || scheme > 32 || (target != 1 && (target != 2 || !one)) || (authTargets & target);
+            authTargets |= target;
         }
     }
     constexpr ULONG kTransport = 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE | 1u << WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE |
                                  1u << WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
-    const bool transport = seen & kTransport, ssl = seen & 1u << WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE;
+    const bool transport = seen & kTransport;
     if (transport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
     bool unprotected = false;   /* the program says so itself */
+    const ULONG last = server ? WS_SECURITY_PROPERTY_SERVICE_IDENTITIES : WS_SECURITY_PROPERTY_SECURITY_HEADER_VERSION;
     for (ULONG i = 0; i < d.propertyCount; ++i) {
         WS_SECURITY_PROPERTY p;
-        if (!read_once(d.properties + i, &p) || p.id < WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL || p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES)
-            return E_INVALIDARG;
-        if (p.id == WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL) {
-            if (!security_ulong(p, &v) || v < WS_PROTECTION_LEVEL_NONE || v > WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT) return E_INVALIDARG;
-            if (ssl ? v != WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT : !transport && v != WS_PROTECTION_LEVEL_NONE) return E_INVALIDARG;
+        if (!read_once(d.properties + i, &p) || !p.id || (ULONG)p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES) return E_INVALIDARG;
+        bad |= (ULONG)p.id > last;
+        if (p.id == WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL) {   /* SSL has only the highest, no transport security only the lowest */
+            if (!security_ulong(p, &v) || v < WS_PROTECTION_LEVEL_NONE || v > WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT ||
+                (transport ? out->ssl && v != WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT : v != WS_PROTECTION_LEVEL_NONE)) { bad = true; continue; }
             out->level = (WS_PROTECTION_LEVEL)v;
             unprotected = v == WS_PROTECTION_LEVEL_NONE;
         } else if (p.id == WS_SECURITY_PROPERTY_EXTENDED_PROTECTION_POLICY) {
-            if (!security_ulong(p, &v)) return E_INVALIDARG;
-            if (server && v == WS_EXTENDED_PROTECTION_POLICY_ALWAYS) hr = WS_E_NOT_SUPPORTED;
+            bad |= !security_ulong(p, &v);
+            out->missing |= v == WS_EXTENDED_PROTECTION_POLICY_ALWAYS;
         }   /* the others say how messages are secured, or change no protection */
     }
-    /* documented: header authentication without SSL only for a program that asks for no protection in so many words */
-    if (!server && !transport && (seen & 1u << WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE) && !unprotected) return E_INVALIDARG;
-    return hr;
+    /* header authentication without SSL only for a program that asks for no protection in so many words; a user name needs SSL or SSPI */
+    if (!transport && ((seen >> WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE & 1 && !unprotected) || seen >> WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE & 1)) bad = true;
+    out->malformed = false;
+    return bad ? E_INVALIDARG : S_OK;
 }
 
 /* =========================================================================
@@ -1717,6 +1725,7 @@ struct WS_LISTENER {
     WS_CALLBACK_MODEL asyncCallbackModel = WS_SHORT_CALLBACK;
     ULONG connectTimeout = 30000;
     ULONG closeTimeout = 30000;
+    ChannelSecurity security;
     BOOL isMulticast = FALSE;
     BOOL multicastLoopback = FALSE;
     ULONG toHeaderMatchOpts = 0;
@@ -2019,7 +2028,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
     bool validPair = false;
     switch (channelBinding) {
         case WS_HTTP_CHANNEL_BINDING:
-            validPair = (channelType == WS_CHANNEL_TYPE_REQUEST || channelType == WS_CHANNEL_TYPE_REPLY);
+            validPair = channelType == WS_CHANNEL_TYPE_REQUEST;   /* (a server's comes from WsCreateChannelForListener) */
             break;
         case WS_TCP_CHANNEL_BINDING:
         case WS_NAMEDPIPE_CHANNEL_BINDING:
@@ -2225,26 +2234,25 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
     return hr;
 }
 
+/* a failed check of the server's certificate: its WS_CERT_FAILURE_*, and what the call that connects says. Recorded is the
+ * unknown root (question 268), the other codes are those of the documentation */
+struct CertFailure { ULONG ignore; HRESULT hr; };
+static CertFailure cert_failure(long error) {
+    switch (error) {
+        case X509_V_ERR_HOSTNAME_MISMATCH: case X509_V_ERR_IP_ADDRESS_MISMATCH: return { 1, (HRESULT)0x800B010F /* CERT_E_CN_NO_MATCH */ };
+        case X509_V_ERR_CERT_NOT_YET_VALID: case X509_V_ERR_CERT_HAS_EXPIRED: return { 2, (HRESULT)0x800B0101 /* CERT_E_EXPIRED */ };
+        case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+        case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+        case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: case X509_V_ERR_CERT_UNTRUSTED: return { 4, (HRESULT)0x800B0109 /* CERT_E_UNTRUSTEDROOT */ };
+        case X509_V_ERR_INVALID_PURPOSE: return { 8, (HRESULT)0x800B0110 /* CERT_E_WRONG_USAGE */ };
+    }
+    return { 0, WS_E_SECURITY_VERIFICATION_FAILURE };
+}
+
 static int ws_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
 {
-    if (!ok) {
-        auto *ssl = (SSL *)X509_STORE_CTX_get_ex_data(xctx, SSL_get_ex_data_X509_STORE_CTX_idx());
-        const auto *ch = (const WS_CHANNEL *)(ssl ? SSL_get_app_data(ssl) : nullptr);
-        ULONG failure = 0;   /* WS_CERT_FAILURE_* */
-        switch (X509_STORE_CTX_get_error(xctx)) {
-            case X509_V_ERR_HOSTNAME_MISMATCH: case X509_V_ERR_IP_ADDRESS_MISMATCH: failure = 1; break;
-            case X509_V_ERR_CERT_NOT_YET_VALID: case X509_V_ERR_CERT_HAS_EXPIRED: failure = 2; break;
-            case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
-            case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
-            case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE: case X509_V_ERR_CERT_UNTRUSTED: failure = 4; break;
-            case X509_V_ERR_INVALID_PURPOSE: failure = 8; break;
-        }
-        if (!ch || !(ch->security.certIgnore & failure)) return 0;
-        X509_STORE_CTX_set_error(xctx, X509_V_OK);
-    }
-    if (!tt_tls_has_disallowed()) return 1;
     X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
-    if (cert) {
+    if (cert && tt_tls_has_disallowed()) {   /* (first: one of these is no unknown root, and nothing makes it pass) */
         unsigned char *der = nullptr;
         int n = i2d_X509(cert, &der);
         bool bad = n > 0 && tt_tls_is_disallowed_der(der, (size_t)n);
@@ -2254,6 +2262,11 @@ static int ws_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
             return 0;
         }
     }
+    if (ok) return 1;
+    auto *ssl = (SSL *)X509_STORE_CTX_get_ex_data(xctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    const auto *ch = (const WS_CHANNEL *)(ssl ? SSL_get_app_data(ssl) : nullptr);
+    if (!ch || !(ch->security.certIgnore & cert_failure(X509_STORE_CTX_get_error(xctx)).ignore)) return 0;
+    X509_STORE_CTX_set_error(xctx, X509_V_OK);
     return 1;
 }
 
@@ -2320,8 +2333,9 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         }
         SSL_set_fd(ssl, fd);
         if (!ssl_connect_nb(fd, ssl, timeout) || !tt_tls_out_init(ssl)) {
+            const HRESULT hr = cert_failure(SSL_get_verify_result(ssl)).hr;
             cleanup_local();
-            return WS_E_SECURITY_VERIFICATION_FAILURE;
+            return hr;
         }
     }
 
@@ -2382,13 +2396,16 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_HTTP_SCHEME_TYPE && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE)
             return WS_E_INVALID_ENDPOINT_URL;
-        if (channel->security.ssl && channel->scheme != WS_URL_HTTPS_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;   /* INFERRED (question 268) */
+        if (channel->security.ssl != (channel->scheme == WS_URL_HTTPS_SCHEME_TYPE)) return WS_E_INVALID_ENDPOINT_URL;
+        if (channel->security.missing) return WS_E_NOT_SUPPORTED;
         /* HTTP connects lazily per request (or keeps socket open); validate host/port */
         channel->state = WS_CHANNEL_STATE_OPEN;
         return S_OK;
     }
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
         if (channel->scheme != WS_URL_NETTCP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
+        /* shortcut: no SSPI over net.tcp. Windows, too, refuses it for an address without an identity, with E_INVALIDARG */
+        if (channel->security.missing) return endpointAddress->identity ? WS_E_NOT_SUPPORTED : E_INVALIDARG;
         hr = channel_tcp_connect_and_preamble(channel, error);
         if (SUCCEEDED(hr)) channel->state = WS_CHANNEL_STATE_OPEN;
         return hr;
@@ -3182,6 +3199,8 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
     if (!probe_write_t(listener)) return E_INVALIDARG;
     *listener = nullptr;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
+    if ((channelBinding == WS_HTTP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_REPLY) ||
+        (channelBinding == WS_TCP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_DUPLEX_SESSION)) return E_INVALIDARG;
 
     WS_LISTENER *l = new (std::nothrow) WS_LISTENER();
     if (!l) return E_OUTOFMEMORY;
@@ -3192,8 +3211,7 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
         return E_OUTOFMEMORY;
     }
     HRESULT hr = apply_listener_properties(l, properties, propertyCount, true);
-    ChannelSecurity none;   /* (a listener's bindings are all refused) */
-    if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &none);
+    if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &l->security);
     if (FAILED(hr)) { delete l; return hr; }
     if (channelBinding == WS_CUSTOM_CHANNEL_BINDING && l->customCbs.createListenerCallback) {
         hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
@@ -3297,11 +3315,13 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     listener->bindPort = u->port;
     listener->bindPath = u->path.length > 0 ? utf16_to_utf8(u->path.chars, u->path.length) : "/";
     WsFreeHeap(tmp);
-    /* (bug: an https listener served its clients in clear text; the code is INFERRED, question 268) */
-    if ((listener->channelBinding == WS_HTTP_CHANNEL_BINDING && listener->scheme != WS_URL_HTTP_SCHEME_TYPE) ||
-        (listener->channelBinding == WS_TCP_CHANNEL_BINDING && listener->scheme != WS_URL_NETTCP_SCHEME_TYPE) ||
+    /* (bug: an https listener served its clients in clear text) */
+    if (listener->channelBinding == WS_HTTP_CHANNEL_BINDING && listener->scheme != (listener->security.ssl ? WS_URL_HTTPS_SCHEME_TYPE : WS_URL_HTTP_SCHEME_TYPE))
+        return E_INVALIDARG;
+    if ((listener->channelBinding == WS_TCP_CHANNEL_BINDING && listener->scheme != WS_URL_NETTCP_SCHEME_TYPE) ||
         (listener->channelBinding == WS_UDP_CHANNEL_BINDING && listener->scheme != WS_URL_SOAPUDP_SCHEME_TYPE))
         return WS_E_INVALID_ENDPOINT_URL;
+    if (listener->security.missing) return WS_E_NOT_SUPPORTED;   /* shortcut: a listener has no transport security yet */
 
     bool isUdp = (listener->channelBinding == WS_UDP_CHANNEL_BINDING);
     std::string cleanBindHost = strip_ipv6_brackets(listener->bindHost);
@@ -3445,7 +3465,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
                                const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_listener(listener) || !valid_channel(channel)) return E_INVALIDARG;
     if (channel->state != WS_CHANNEL_STATE_CREATED) return WS_E_INVALID_OPERATION;
-    if (channel->security.bound) return E_INVALIDARG;   /* WsCreateChannel made it, for a client (INFERRED, question 268) */
+    if (channel->security.bound) return E_INVALIDARG;   /* WsCreateChannel made it, for a client */
 
     if (listener->isCustom && listener->customCbs.acceptChannelCallback && listener->customInstance) {
         if (listener->state != WS_LISTENER_STATE_OPEN) return WS_E_INVALID_OPERATION;
@@ -3555,6 +3575,7 @@ struct WS_SERVICE_PROXY {
     ULONG maxPendingCalls = 16;
     ULONG maxCloseTimeout = 30000;
     WORD faultLangId = 0x0409;
+    HRESULT badSecurity = S_OK, badAddress = S_OK;   /* what WsCall says about an http proxy: only there does Windows make its channel */
     std::unordered_set<ULONG> abandonedCalls;
 
     ~WS_SERVICE_PROXY() {
@@ -3613,6 +3634,11 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
     WS_SERVICE_PROXY *p = new (std::nothrow) WS_SERVICE_PROXY();
     if (!p) return E_OUTOFMEMORY;
     HRESULT hr = apply_proxy_properties(p, proxyProperties, proxyPropertyCount);
+    if (channelBinding == WS_HTTP_CHANNEL_BINDING) {
+        ChannelSecurity s;
+        p->badSecurity = read_security(securityDescription, channelBinding, false, &s);
+        if (FAILED(p->badSecurity) && !s.malformed) securityDescription = nullptr;
+    }
     if (SUCCEEDED(hr)) {
         hr = WsCreateChannel(channelType, channelBinding, channelProperties, channelPropertyCount,
                              securityDescription, &p->channel, error);
@@ -3667,6 +3693,11 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
         out->count = a.count + b.count;
         return S_OK;
     };
+    if ((ULONG)type > WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE) return E_INVALIDARG;
+    /* Windows takes only the exact sizes (in pointers, for both arches) */
+    static constexpr BYTE kTempl[] = { 2, 7, 7, 10, 12, 10, 2, 7, 12, 10, 16, 14, 16, 14 }, kPolicy[] = { 2, 6, 6, 8, 9, 9, 2, 6, 9, 9, 14, 14, 14, 14 };
+    if (templ && (templSize != kTempl[type] * sizeof(void *) || !probe_read(templ, templSize))) return E_INVALIDARG;
+    if (policy && (policySize != kPolicy[type] * sizeof(void *) || !probe_read(policy, policySize))) return E_INVALIDARG;
     ULONG bindings[2];
     size_t n = 0;
     switch (type) {
@@ -3676,16 +3707,14 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
             if (type == WS_HTTP_SSL_BINDING_TEMPLATE_TYPE) break;
             [[fallthrough]];
         case WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE: bindings[n++] = WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE; break;
-        default:   /* (bug: went on without the security of the template) */
-            return type > WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE ? E_INVALIDARG : WS_E_NOT_SUPPORTED;
+        case WS_TCP_SSPI_BINDING_TEMPLATE_TYPE: bindings[n++] = WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE; break;
+        default: return WS_E_NOT_SUPPORTED;   /* (bug: went on without the security of the template) */
     }
     const size_t head = (n ? 2 : 1) * sizeof(Props), step = sizeof(Props) + sizeof(void *);
-    if (policy && (policySize < head + n * sizeof(Props) || !probe_read(policy, policySize))) return E_INVALIDARG;
-    if (templ && (templSize < head + n * step || !probe_read(templ, templSize))) return E_INVALIDARG;
     HRESULT hr = join(0, 0, (Props *)channelProps);
     if (FAILED(hr) || !n) return hr;
 
-    /* (WS_HTTP_HEADER_AUTH_SECURITY_BINDING has the same layout: the binding and a credential) */
+    /* (WS_HTTP_HEADER_AUTH_ and WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING have the same layout: the binding and a credential) */
     struct Desc { WS_SECURITY_DESCRIPTION d; WS_SECURITY_BINDING *list[2]; WS_SSL_TRANSPORT_SECURITY_BINDING b[2]; };
     auto *desc = (Desc *)heap_alloc_zero(heap, sizeof(Desc));
     if (!desc) return WS_E_QUOTA_EXCEEDED;
@@ -3712,11 +3741,7 @@ HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
                                                 WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
     if (!probe_write_t(serviceProxy)) return E_INVALIDARG;
     *serviceProxy = nullptr;
-    if ((ULONG)templateType > (ULONG)WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE)
-        return E_INVALIDARG;
-    if (!templateDescription || templateDescriptionSize < sizeof(WS_HTTP_POLICY_DESCRIPTION) ||
-        !probe_read(templateDescription, templateDescriptionSize))
-        return E_INVALIDARG;
+    if (!templateDescription) return E_INVALIDARG;
     WS_HEAP *tmp = nullptr;
     WS_CHANNEL_PROPERTIES chProps{};
     const WS_SECURITY_DESCRIPTION *security = nullptr;
@@ -3739,6 +3764,11 @@ HRESULT WINAPI WsOpenServiceProxy(WS_SERVICE_PROXY *serviceProxy, const WS_ENDPO
     if (!valid_proxy(serviceProxy)) return E_INVALIDARG;
     if (serviceProxy->state != WS_SERVICE_PROXY_STATE_CREATED) return WS_E_INVALID_OPERATION;
     HRESULT hr = WsOpenChannel(serviceProxy->channel, address, asyncContext, error);
+    const WS_CHANNEL *ch = serviceProxy->channel;
+    const bool otherScheme = hr == WS_E_INVALID_ENDPOINT_URL && ch->binding == WS_HTTP_CHANNEL_BINDING &&
+                             ch->scheme == (ch->security.ssl ? WS_URL_HTTP_SCHEME_TYPE : WS_URL_HTTPS_SCHEME_TYPE);
+    serviceProxy->badAddress = otherScheme ? hr : S_OK;
+    if (otherScheme) hr = S_OK;
     if (SUCCEEDED(hr)) serviceProxy->state = WS_SERVICE_PROXY_STATE_OPEN;
     return hr;
 }
@@ -3844,6 +3874,9 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
         return E_INVALIDARG;
     if (operation->outputMessageDescription && !probe_read_t(operation->outputMessageDescription))
         return E_INVALIDARG;
+
+    if (FAILED(serviceProxy->badSecurity)) return serviceProxy->badSecurity;
+    if (FAILED(serviceProxy->badAddress)) return serviceProxy->badAddress;
 
     WS_MESSAGE *reqMsg = nullptr, *repMsg = nullptr;
     HRESULT hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &reqMsg, error);

@@ -1,7 +1,8 @@
 /*
  * Wave 1440, CLR-2: webservices.dll and the WS_SECURITY_DESCRIPTION. Channels, service proxies, listeners and the binding
  * templates did not read it: they came up, sent the message in clear text and reported success. A protection that was asked
- * for is there, or a call fails. (The error codes are inferred: win-26100-q1440 question 268.)
+ * for is there, or a call fails. What Windows 11 26100 says to a description is recorded (win-26100-q1440, RUN18-ANSWERS.md part
+ * AC, sweep230 and sweep231); what is inferred is marked so. WS_E_NOT_SUPPORTED marks what Titania cannot do yet.
  * usage: test_ws_security_1440                                 all that needs no TLS server
  *        test_ws_security_1440 TLS13PORT TLS12PORT CERT.pem   SSL over https (tests/tls_duplex.py)
  */
@@ -19,6 +20,8 @@ static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
 
 #define UNVERIFIED ((HRESULT)0x803D000A)      /* WS_E_SECURITY_VERIFICATION_FAILURE */
+#define UNKNOWN_ROOT ((HRESULT)0x800B0109)    /* CERT_E_UNTRUSTEDROOT */
+#define WRONG_NAME ((HRESULT)0x800B010F)      /* CERT_E_CN_NO_MATCH (documented, not recorded) */
 #define NOT_SUPPORTED ((HRESULT)0x803D0017)   /* WS_E_NOT_SUPPORTED */
 #define BAD_URL ((HRESULT)0x803D0020)         /* WS_E_INVALID_ENDPOINT_URL */
 /* WS_SECURITY_BINDING_TYPE as Microsoft's header has it: MinGW's counts from 0, so its names must not be used */
@@ -31,6 +34,8 @@ typedef struct { ULONG type; } CREDENTIAL;
 typedef struct { ULONG type; WS_STRING user, password, domain; } WINDOWS_CREDENTIAL;
 typedef struct { ULONG type; WS_STRING user, password; } USER_CREDENTIAL;
 typedef struct { WS_SECURITY_BINDING binding; void *credential; } TRANSPORT_BINDING;       /* SSL, TCP_SSPI, NAMEDPIPE_SSPI, HTTP_HEADER_AUTH */
+typedef struct { WS_ENDPOINT_ADDRESS address; ULONG channelBinding, channelType; const WS_SECURITY_DESCRIPTION *securityDescription; const void *contract; void *authorizationCallback;
+                 const void *properties; ULONG propertyCount; WS_CHANNEL_PROPERTIES channelProperties; } SERVICE_ENDPOINT;
 typedef struct { WS_SECURITY_BINDING binding; ULONG usage; void *credential, *validator, *state; } MESSAGE_BINDING;   /* USERNAME; begins like the others */
 
 static ULONG level_none = LEVEL_NONE;
@@ -51,6 +56,26 @@ static HRESULT send_secret(WS_CHANNEL *ch)
     HRESULT hr = WsCreateMessageForChannel(ch, NULL, 0, &m, NULL);
     if (hr == S_OK) hr = WsSendMessage(ch, m, &d_req, WS_WRITE_REQUIRED_POINTER, &p, sizeof p, NULL, NULL);
     if (m) WsFreeMessage(m);
+    return hr;
+}
+
+typedef struct { WCHAR *text; } REQ;
+typedef struct { INT32 n; } REP;
+static HRESULT call_secret(WS_SERVICE_PROXY *px, INT32 *got)
+{
+    static WS_FIELD_DESCRIPTION f_in = { WS_TEXT_FIELD_MAPPING, NULL, NULL, WS_WSZ_TYPE }, f_out = { WS_TEXT_FIELD_MAPPING, NULL, NULL, WS_INT32_TYPE };
+    static WS_FIELD_DESCRIPTION *l_in[] = { &f_in }, *l_out[] = { &f_out };
+    static WS_STRUCT_DESCRIPTION s_in = { sizeof(REQ), TYPE_ALIGNMENT(REQ), l_in, 1, &loc_req, &ns_t }, s_out = { sizeof(REP), TYPE_ALIGNMENT(REP), l_out, 1, &loc_rep, &ns_t };
+    static WS_ELEMENT_DESCRIPTION e_in = { &loc_req, &ns_t, WS_STRUCT_TYPE, &s_in }, e_out = { &loc_rep, &ns_t, WS_STRUCT_TYPE, &s_out };
+    static WS_MESSAGE_DESCRIPTION m_in = { &act_req, &e_in }, m_out = { &act_rep, &e_out };
+    static WS_PARAMETER_DESCRIPTION params[] = { { WS_PARAMETER_TYPE_NORMAL, 0, 0xffff }, { WS_PARAMETER_TYPE_NORMAL, 0xffff, 0 } };
+    static const WS_OPERATION_DESCRIPTION op = { 1, &m_in, &m_out, 0, 0, 2, params };
+    WCHAR *text = secret;
+    const void *args[2] = { &text, &got };
+    WS_HEAP *heap = NULL;
+    WsCreateHeap(65536, 0, NULL, 0, &heap, NULL);
+    HRESULT hr = WsCall(px, &op, args, heap, NULL, 0, NULL, NULL);
+    WsFreeHeap(heap);
     return hr;
 }
 
@@ -123,12 +148,12 @@ static HRESULT tell_plain(WS_CHANNEL_BINDING b, const WS_SECURITY_DESCRIPTION *s
     if (ch) { WsCloseChannel(ch, NULL, NULL); WsFreeChannel(ch); }
     return hr;
 }
-static void refused(const char *what, WS_CHANNEL_BINDING b, WS_SECURITY_BINDING *b1, WS_SECURITY_BINDING *b2, WS_SECURITY_PROPERTY *pr, ULONG npr)
+static void refused(HRESULT want, const char *what, WS_CHANNEL_BINDING b, WS_SECURITY_BINDING *b1, WS_SECURITY_BINDING *b2, WS_SECURITY_PROPERTY *pr, ULONG npr)
 {
     WS_SECURITY_BINDING *list[2] = { b1, b2 };
     WS_SECURITY_DESCRIPTION sd = { list, (b1 != NULL) + (b2 != NULL), pr, npr };
     HRESULT hr = tell_plain(b, &sd);
-    CHECK(FAILED(hr) && !on_wire(SECRET) && !on_wire("hunter2"), "%s: %#lx, the message %s", what, (unsigned long)hr,
+    CHECK(hr == want && !on_wire(SECRET) && !on_wire("hunter2"), "%s: %#lx, the message %s", what, (unsigned long)hr,
           on_wire(SECRET) ? "went out in clear text" : "did not go out");
     WS_SERVICE_PROXY *px = NULL;
     HRESULT hp = WsCreateServiceProxy(type_of(b), b, &sd, NULL, 0, NULL, 0, &px, NULL);
@@ -136,9 +161,11 @@ static void refused(const char *what, WS_CHANNEL_BINDING b, WS_SECURITY_BINDING 
         WCHAR url[64];
         int n = swprintf(url, 64, L"%hs://127.0.0.1:%u/", b == WS_TCP_CHANNEL_BINDING ? "net.tcp" : "http", plain_port);
         WS_ENDPOINT_ADDRESS ep = { { (ULONG)n, url }, NULL, NULL, NULL };
+        INT32 got = 0;
         hp = WsOpenServiceProxy(px, &ep, NULL, NULL);
+        if (hp == S_OK) hp = call_secret(px, &got);
     }
-    CHECK(FAILED(hp), "%s: a service proxy opens without the protection (%#lx)", what, (unsigned long)hp);
+    CHECK(hp == want && !on_wire(SECRET) && !on_wire("hunter2"), "%s: a service proxy works without the protection (%#lx)", what, (unsigned long)hp);
     if (px) { WsCloseServiceProxy(px, NULL, NULL); WsFreeServiceProxy(px); }
 }
 
@@ -156,33 +183,34 @@ static void clear_text(void)
     CHECK(tell_plain(WS_HTTP_CHANNEL_BINDING, NULL) == S_OK && on_wire(SECRET), "http without security");
     CHECK(tell_plain(WS_TCP_CHANNEL_BINDING, NULL) == S_OK && on_wire(SECRET), "net.tcp without security");
     WS_SECURITY_DESCRIPTION none = { NULL, 0, NULL, 0 };
-    CHECK(tell_plain(WS_HTTP_CHANNEL_BINDING, &none) == S_OK && on_wire(SECRET), "http with an empty description");
+    CHECK(tell_plain(WS_HTTP_CHANNEL_BINDING, &none) == E_INVALIDARG && !wired, "http with an empty description");
+    CHECK(tell_plain(WS_TCP_CHANNEL_BINDING, &none) == E_INVALIDARG && !wired, "net.tcp with an empty description");
 
-    refused("net.tcp with SSPI", WS_TCP_CHANNEL_BINDING, &sspi.binding, NULL, NULL, 0);
-    refused("net.tcp with SSPI and a user", WS_TCP_CHANNEL_BINDING, &sspi_user.binding, NULL, &encrypt, 1);
-    refused("net.tcp with SSPI, signed", WS_TCP_CHANNEL_BINDING, &sspi_user.binding, NULL, &only_sign, 1);
-    refused("http with SSL", WS_HTTP_CHANNEL_BINDING, &ssl.binding, NULL, NULL, 0);
-    refused("http with a protection level alone", WS_HTTP_CHANNEL_BINDING, NULL, NULL, &encrypt, 1);
-    refused("net.tcp with a protection level alone", WS_TCP_CHANNEL_BINDING, NULL, NULL, &only_sign, 1);
-    refused("net.tcp with SSL", WS_TCP_CHANNEL_BINDING, &ssl.binding, NULL, NULL, 0);
-    refused("http with SSPI", WS_HTTP_CHANNEL_BINDING, &sspi.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "net.tcp with SSPI", WS_TCP_CHANNEL_BINDING, &sspi.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "net.tcp with SSPI and a user", WS_TCP_CHANNEL_BINDING, &sspi_user.binding, NULL, &encrypt, 1);
+    refused(E_INVALIDARG, "net.tcp with SSPI, signed", WS_TCP_CHANNEL_BINDING, &sspi_user.binding, NULL, &only_sign, 1);
+    refused(BAD_URL, "http with SSL", WS_HTTP_CHANNEL_BINDING, &ssl.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "http with a protection level alone", WS_HTTP_CHANNEL_BINDING, NULL, NULL, &encrypt, 1);
+    refused(E_INVALIDARG, "net.tcp with a protection level alone", WS_TCP_CHANNEL_BINDING, NULL, NULL, &only_sign, 1);
+    refused(E_INVALIDARG, "net.tcp with SSL", WS_TCP_CHANNEL_BINDING, &ssl.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "http with SSPI", WS_HTTP_CHANNEL_BINDING, &sspi.binding, NULL, NULL, 0);
     for (ULONG t = USERNAME_BINDING; t <= PIPE_BINDING; t++) {
         MESSAGE_BINDING m = { { t, NULL, 0 }, 1 /* WS_SUPPORTING_MESSAGE_SECURITY_USAGE */, t == USERNAME_BINDING ? (void *)&user : NULL, NULL, NULL };
         char what[64];
         sprintf(what, "http with message binding %lu", t);
-        refused(what, WS_HTTP_CHANNEL_BINDING, &m.binding, NULL, NULL, 0);
+        refused(t == PIPE_BINDING || t == USERNAME_BINDING ? E_INVALIDARG : NOT_SUPPORTED, what, WS_HTTP_CHANNEL_BINDING, &m.binding, NULL, NULL, 0);
         sprintf(what, "net.tcp with message binding %lu", t);
-        refused(what, WS_TCP_CHANNEL_BINDING, &m.binding, NULL, NULL, 0);
+        refused(E_INVALIDARG, what, WS_TCP_CHANNEL_BINDING, &m.binding, NULL, NULL, 0);
     }
     WS_SECURITY_PROPERTY unknown = { 99, &level, sizeof level };
-    refused("an unknown security property", WS_HTTP_CHANNEL_BINDING, NULL, NULL, &unknown, 1);
+    refused(E_INVALIDARG, "an unknown security property", WS_HTTP_CHANNEL_BINDING, NULL, NULL, &unknown, 1);
     TRANSPORT_BINDING auth = { { HEADER_BINDING, NULL, 0 }, &win };
-    refused("http with SSL and header authentication", WS_HTTP_CHANNEL_BINDING, &ssl.binding, &auth.binding, NULL, 0);
-    refused("the same binding twice", WS_HTTP_CHANNEL_BINDING, &auth.binding, &auth.binding, &unprotected, 1);
-    refused("header authentication, nothing said about protection", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, NULL, 0);
-    refused("binding type 0", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 0, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
-    refused("header authentication and a protection level", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, &encrypt, 1);
-    refused("an unknown binding", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 77, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
+    refused(BAD_URL, "http with SSL and header authentication", WS_HTTP_CHANNEL_BINDING, &ssl.binding, &auth.binding, NULL, 0);
+    refused(E_INVALIDARG, "the same binding twice", WS_HTTP_CHANNEL_BINDING, &auth.binding, &auth.binding, &unprotected, 1);
+    refused(E_INVALIDARG, "header authentication, nothing said about protection", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "binding type 0", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 0, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
+    refused(E_INVALIDARG, "header authentication and a protection level", WS_HTTP_CHANNEL_BINDING, &auth.binding, NULL, &encrypt, 1);
+    refused(E_INVALIDARG, "an unknown binding", WS_HTTP_CHANNEL_BINDING, &(TRANSPORT_BINDING){ { 77, NULL, 0 }, NULL }.binding, NULL, NULL, 0);
 }
 
 /* what the SSL binding's properties may say */
@@ -190,9 +218,9 @@ static void values(void)
 {
     static const struct { ULONG id, v; HRESULT hr; } t[] = {
         { WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE, 31, S_OK }, { WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE, 32, E_INVALIDARG },
-        { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 31, S_OK }, { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 64, E_INVALIDARG },
-        { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 0xFFFFFFFF, E_INVALIDARG },
-        { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, FALSE, S_OK }, { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, TRUE, NOT_SUPPORTED },
+        { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 31, S_OK }, { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 64, S_OK },
+        { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, 0xFFFFFFFF, S_OK },
+        { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, FALSE, E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_REQUIRE_SSL_CLIENT_CERT, TRUE, E_INVALIDARG },
         { WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT, 0, NOT_SUPPORTED }, { 99, 0, E_INVALIDARG },
         { 0, 0, E_INVALIDARG }, { 24, 0, E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, 2, E_INVALIDARG } };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
@@ -202,7 +230,8 @@ static void values(void)
         WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
         WS_CHANNEL *ch = NULL;
         HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
-        CHECK(hr == t[i].hr, "SSL with property %lu = %#lx: %#lx", t[i].id, t[i].v, (unsigned long)hr);
+        CHECK(hr == (t[i].hr == NOT_SUPPORTED ? S_OK : t[i].hr), "SSL with property %lu = %#lx: %#lx", t[i].id, t[i].v, (unsigned long)hr);
+        if (ch) CHECK((hr = open_url(ch, "https", "127.0.0.1", plain_port, "/")) == t[i].hr, "SSL with property %lu = %#lx opens: %#lx", t[i].id, t[i].v, (unsigned long)hr);
         if (ch) WsFreeChannel(ch);
     }
 }
@@ -229,15 +258,21 @@ static void reopened(void)
 static void header_authentication(void)
 {
     enum { SCHEME = WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, TARGET = WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET };
-    static const struct { ULONG id, v, size; BOOL no_user, no_level; HRESULT hr; } props[] = {
+    /* target: also this HTTP_HEADER_AUTH_TARGET (1 the service, 2 the proxy) */
+    static const struct { ULONG id, v, size; BOOL no_user, no_level; HRESULT hr; ULONG target; } props[] = {
         { SCHEME, 2 /* BASIC */, 4, .hr = S_OK }, { 99, 0, 4, .hr = E_INVALIDARG }, { SCHEME, 2, 4, .no_user = TRUE, .hr = E_INVALIDARG },
-        { SCHEME, 2, 4, .no_level = TRUE, .hr = E_INVALIDARG }, { SCHEME, 0, 4, .hr = E_INVALIDARG }, { SCHEME, 2 | 4, 4, .hr = E_INVALIDARG },
+        { SCHEME, 2, 4, .no_level = TRUE, .hr = E_INVALIDARG }, { SCHEME, 0, 4, .hr = E_INVALIDARG }, { SCHEME, 2 | 4, 4, .hr = S_OK },
         { SCHEME, 0xDEAD0000, 4, .hr = E_INVALIDARG }, { SCHEME, 2, 0, .hr = E_INVALIDARG }, { TARGET, 1 /* SERVICE */, 4, .hr = S_OK }, { TARGET, 4, 4, .hr = E_INVALIDARG },
         { 0, 0, 4, .hr = E_INVALIDARG }, { 24, 0, 4, .hr = E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_WINDOWS_INTEGRATED_AUTH_PACKAGE, 1, 4, .hr = E_INVALIDARG },
-        { WS_SECURITY_BINDING_PROPERTY_ALLOWED_IMPERSONATION_LEVEL, 1, 4, .hr = E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_BASIC_REALM, 1, 4, .hr = E_INVALIDARG } };
+        { WS_SECURITY_BINDING_PROPERTY_ALLOWED_IMPERSONATION_LEVEL, 1, 4, .hr = E_INVALIDARG }, { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_BASIC_REALM, 1, 4, .hr = E_INVALIDARG },
+        /* any of NONE 1, BASIC 2, DIGEST 4, NTLM 8, NEGOTIATE 16 together, PASSPORT 32 alone; a proxy gets one scheme and never NONE */
+        { SCHEME, 1, 4, .hr = S_OK }, { SCHEME, 8 | 16, 4, .hr = S_OK }, { SCHEME, 1 | 8 | 16, 4, .hr = S_OK }, { SCHEME, 31, 4, .hr = S_OK }, { SCHEME, 32, 4, .hr = S_OK },
+        { SCHEME, 32 | 2, 4, .hr = E_INVALIDARG }, { SCHEME, 64, 4, .hr = E_INVALIDARG }, { SCHEME, 2 | 4, 4, .hr = S_OK, .target = 1 },
+        { TARGET, 2, 4, .hr = S_OK }, { SCHEME, 2, 4, .hr = S_OK, .target = 2 }, { SCHEME, 16, 4, .hr = S_OK, .target = 2 }, { SCHEME, 1, 4, .hr = E_INVALIDARG, .target = 2 },
+        { SCHEME, 2 | 4, 4, .hr = E_INVALIDARG, .target = 2 }, { SCHEME, 1 | 2, 4, .hr = E_INVALIDARG, .target = 2 }, { SCHEME, 32, 4, .hr = E_INVALIDARG, .target = 2 } };
     for (unsigned i = 0; i < sizeof props / sizeof *props; i++) {
-        WS_SECURITY_BINDING_PROPERTY pr = { props[i].id, props[i].size ? (void *)&props[i].v : NULL, props[i].size };
-        TRANSPORT_BINDING auth = { { HEADER_BINDING, &pr, 1 }, props[i].no_user ? NULL : &some_user };
+        WS_SECURITY_BINDING_PROPERTY pr[2] = { { props[i].id, props[i].size ? (void *)&props[i].v : NULL, props[i].size }, { TARGET, (void *)&props[i].target, sizeof(ULONG) } };
+        TRANSPORT_BINDING auth = { { HEADER_BINDING, pr, props[i].target ? 2 : 1 }, props[i].no_user ? NULL : &some_user };
         WS_SECURITY_BINDING *list[1] = { &auth.binding };
         WS_SECURITY_DESCRIPTION sd = { list, 1, &unprotected, !props[i].no_level };
         const WS_MESSAGE_DESCRIPTION *d[1] = { &d_rep };
@@ -246,7 +281,7 @@ static void header_authentication(void)
         ULONG level = 0;
         int v = 0;
         HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
-        CHECK(hr == props[i].hr, "header authentication, row %u, property %lu = %#lx: %#lx", i, props[i].id, props[i].v, (unsigned long)hr);
+        CHECK(hr == props[i].hr, "header authentication, row %u, property %lu = %#lx, target %lu: %#lx", i, props[i].id, props[i].v, props[i].target, (unsigned long)hr);
         if (!ch) continue;
         CHECK(WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_PROTECTION_LEVEL, &level, sizeof level, NULL) == S_OK && level == LEVEL_NONE, "its protection level is %lu", level);
         wired = 0;
@@ -260,41 +295,172 @@ static void header_authentication(void)
     }
 }
 
-/* the templates that wsutil writes: { channel, security, { properties, credential }... } */
+/* one header authentication for the service and one for the proxy; the channel's settings that a client may give */
+static void descriptions(void)
+{
+    ULONG proxy = 2, v = 1;
+    WS_SECURITY_BINDING_PROPERTY to_proxy = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET, &proxy, sizeof proxy };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, NULL, 0 }, NULL }, service = { { HEADER_BINDING, NULL, 0 }, &some_user }, at_proxy = { { HEADER_BINDING, &to_proxy, 1 }, &some_user };
+    WS_SECURITY_BINDING *s = &ssl.binding, *a = &service.binding, *p = &at_proxy.binding;
+    WS_SECURITY_PROPERTY one = { 0, &v, sizeof v };
+    const struct { WS_SECURITY_BINDING *list[3]; ULONG id, v; HRESULT hr; ULONG level; } t[] = {
+        { { s, a, p }, 0, 0, S_OK, LEVEL_ENCRYPT }, { { s, p, a }, 0, 0, S_OK, LEVEL_ENCRYPT }, { { a, p }, 1, LEVEL_NONE, S_OK, LEVEL_NONE },
+        { { s, p, p }, 0, 0, E_INVALIDARG }, { { s, a, a }, 0, 0, E_INVALIDARG }, { { p }, 0, 0, E_INVALIDARG },
+        /* SSL has one level */
+        { { s }, 1, LEVEL_NONE, E_INVALIDARG }, { { s }, 1, LEVEL_SIGN, E_INVALIDARG }, { { s }, 1, LEVEL_ENCRYPT, S_OK, LEVEL_ENCRYPT },
+        { { s }, 1, 0, E_INVALIDARG }, { { s }, 1, 4, E_INVALIDARG }, { { s, a }, 1, LEVEL_NONE, E_INVALIDARG }, { { s, a }, 1, LEVEL_ENCRYPT, S_OK, LEVEL_ENCRYPT },
+        { { s }, 7 /* TIMESTAMP_USAGE */, 1, S_OK, LEVEL_ENCRYPT }, { { s }, 9 /* SECURITY_HEADER_VERSION */, 1, S_OK, LEVEL_ENCRYPT },
+        /* extended protection is a server's */
+        { { s, a }, 10, 1, E_INVALIDARG }, { { s, a }, 11, 1, E_INVALIDARG }, { { s, a }, 12, 1, E_INVALIDARG }, { { s }, 13, 1, E_INVALIDARG } };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        WS_SECURITY_DESCRIPTION sd = { (WS_SECURITY_BINDING **)t[i].list, 1 + (t[i].list[1] != NULL) + (t[i].list[2] != NULL), &one, t[i].id != 0 };
+        WS_CHANNEL *ch = NULL;
+        ULONG level = 0;
+        one.id = t[i].id;
+        v = t[i].v;
+        HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
+        if (ch) WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_PROTECTION_LEVEL, &level, sizeof level, NULL);
+        CHECK(hr == t[i].hr && level == t[i].level, "description %u: %#lx, protection level %lu", i, (unsigned long)hr, level);
+        if (ch) WsFreeChannel(ch);
+    }
+}
+
+/* what Windows says to each description, sweep230: of WsCreateChannel, or then of WsOpenChannel; and which ones a service proxy
+ * refuses at once. The rest WsCall refuses for http: before it Windows has made no channel */
+static void recorded(void)
+{
+    enum { U = 0x100, SSL = SSL_BINDING, SSPI = SSPI_BINDING, HEAD = HEADER_BINDING | U, NAME = USERNAME_BINDING | U };
+    enum { E = 1, B };   /* E_INVALIDARG of WsCreateChannel, WS_E_INVALID_ENDPOINT_URL of WsOpenChannel */
+    static const struct { const char *what; ULONG b1, b2, level_id, level, id, v; BOOL at_once; char http, https, tcp; } t[] = {
+        { "empty", .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "SSPI", SSPI, .http = E, .https = E, .tcp = E }, { "SSPI, level 1", SSPI, 0, 1, 1, .http = E, .https = E, .tcp = E },
+        { "SSPI, level 2", SSPI, 0, 1, 2, .http = E, .https = E, .tcp = E }, { "SSPI, level 3", SSPI, 0, 1, 3, .http = E, .https = E, .tcp = E },
+        { "SSPI, a user", SSPI | U, .http = E, .https = E }, { "NAMEDPIPE_SSPI", PIPE_BINDING, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "level 1 alone", 0, 0, 1, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E }, { "level 2 alone", 0, 0, 1, 2, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "level 3 alone", 0, 0, 1, 3, .at_once = TRUE, .http = E, .https = E, .tcp = E }, { "security property 0", 0, 0, 0, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "security property 13", 0, 0, 13, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E }, { "security property 99", 0, 0, 99, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "USERNAME", NAME, .http = E, .https = E, .tcp = E }, { "HEADER_AUTH", HEAD, .http = E, .https = E, .tcp = E }, { "SSL", SSL, .http = B, .tcp = E },
+        { "type 0", 0x200, .at_once = TRUE, .http = E, .https = E, .tcp = E }, { "type 10", 10, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "HEADER_AUTH, Basic", HEAD, 0, 0, 0, 6, 2, .http = E, .https = E, .tcp = E }, { "SSL, level 1", SSL, 0, 1, 1, .http = E, .https = E, .tcp = E },
+        { "SSL, level 2", SSL, 0, 1, 2, .http = E, .https = E, .tcp = E }, { "SSL, level 3", SSL, 0, 1, 3, .http = B, .tcp = E }, { "SSL, property 2", SSL, 0, 0, 0, 2, 1, .http = E, .https = E, .tcp = E },
+        { "SSL, property 24", SSL, 0, 0, 0, 24, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E }, { "SSL, property 99", SSL, 0, 0, 0, 99, 1, .at_once = TRUE, .http = E, .https = E, .tcp = E },
+        { "SSL, ignore 32", SSL, 0, 0, 0, 20, 32, .http = E, .https = E, .tcp = E }, { "SSL, ignore all bits", SSL, 0, 0, 0, 20, 0xFFFFFFFF, .http = E, .https = E, .tcp = E },
+        { "SSL, ignore 31", SSL, 0, 0, 0, 20, 31, .http = B, .tcp = E }, { "SSL, disallow 31", SSL, 0, 0, 0, 22, 31, .http = B, .tcp = E }, { "SSL, disallow 32", SSL, 0, 0, 0, 22, 32, .http = B, .tcp = E },
+        { "SSL, disallow 64", SSL, 0, 0, 0, 22, 64, .http = B, .tcp = E }, { "SSL, disallow all bits", SSL, 0, 0, 0, 22, 0xFFFFFFFF, .http = B, .tcp = E },
+        { "SSL twice", SSL, SSL, .http = E, .https = E, .tcp = E }, { "HEADER_AUTH twice", HEAD, HEAD, .http = E, .https = E, .tcp = E }, { "SSL and HEADER_AUTH", SSL, HEAD, .http = B, .tcp = E },
+        { "SSL and HEADER_AUTH, level 3", SSL, HEAD, 1, 3, .http = B, .tcp = E }, { "HEADER_AUTH, level 1", HEAD, 0, 1, 1, .https = B, .tcp = E },
+        { "HEADER_AUTH, level 2", HEAD, 0, 1, 2, .http = E, .https = E, .tcp = E }, { "HEADER_AUTH, level 3", HEAD, 0, 1, 3, .http = E, .https = E, .tcp = E },
+        { "HEADER_AUTH, no credential", HEADER_BINDING, .http = E, .https = E, .tcp = E }, { "HEADER_AUTH, property 2", HEAD, 0, 0, 0, 2, 1, .http = E, .https = E, .tcp = E },
+        { "HEADER_AUTH, property 5", HEAD, 0, 0, 0, 5, 3, .http = E, .https = E, .tcp = E }, { "SSL and USERNAME", SSL, NAME, .http = B, .https = 'T' /* works on Windows */, .tcp = E },
+        { "none" /* (last: no description at all) */, .https = B } };
+    static const char *const schemes[] = { "http", "https", "net.tcp" };
+    wired = 0;
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) for (int at = 0; at < 3; at++) {
+        WS_SECURITY_BINDING_PROPERTY pr = { t[i].id, (void *)&t[i].v, sizeof(ULONG) };
+        WS_SECURITY_PROPERTY lv = { t[i].level_id, (void *)&t[i].level, sizeof(ULONG) };
+        USER_CREDENTIAL user = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2") };
+        TRANSPORT_BINDING b[2] = { { { t[i].b1 & 0xFF, &pr, t[i].id != 0 }, t[i].b1 & U ? &some_user : NULL }, { { t[i].b2 & 0xFF, NULL, 0 }, t[i].b2 & U ? &some_user : NULL } };
+        MESSAGE_BINDING m = { { USERNAME_BINDING, NULL, 0 }, 1, &user, NULL, NULL };
+        WS_SECURITY_BINDING *list[2] = { t[i].b1 == NAME ? &m.binding : &b[0].binding, t[i].b2 == NAME ? &m.binding : &b[1].binding };
+        WS_SECURITY_DESCRIPTION sd = { list, (t[i].b1 != 0) + (t[i].b2 != 0), &lv, t[i].level != 0 }, *psd = i + 1 < sizeof t / sizeof *t ? &sd : NULL;
+        WS_CHANNEL_BINDING cb = at == 2 ? WS_TCP_CHANNEL_BINDING : WS_HTTP_CHANNEL_BINDING;
+        const char want = at == 0 ? t[i].http : at == 1 ? t[i].https : t[i].tcp;
+        const BOOL sspi_user = at == 2 && t[i].b1 == (SSPI | U);
+        const HRESULT create = want == E ? E_INVALIDARG : S_OK, open = sspi_user ? E_INVALIDARG : want == B ? BAD_URL : want == 'T' ? NOT_SUPPORTED : S_OK;
+        WS_CHANNEL *ch = NULL;
+        WS_SERVICE_PROXY *px = NULL;
+        ULONG level = 0;
+        HRESULT hr = WsCreateChannel(type_of(cb), cb, NULL, 0, psd, &ch, NULL);
+        CHECK(hr == create, "%s, %s: WsCreateChannel %#lx", schemes[at], t[i].what, (unsigned long)hr);
+        if (ch) {
+            CHECK(WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_PROTECTION_LEVEL, &level, sizeof level, NULL) == S_OK && level == (t[i].b1 == SSL || sspi_user ? LEVEL_ENCRYPT : LEVEL_NONE),
+                  "%s, %s: protection level %lu", schemes[at], t[i].what, level);
+            hr = open_url(ch, schemes[at], "127.0.0.1", plain_port, "/");
+            CHECK(hr == open, "%s, %s: WsOpenChannel %#lx", schemes[at], t[i].what, (unsigned long)hr);
+            WsCloseChannel(ch, NULL, NULL);
+            WsFreeChannel(ch);
+        }
+        const BOOL later = at < 2 && !t[i].at_once;   /* WsCall is the first to refuse */
+        hr = WsCreateServiceProxy(type_of(cb), cb, psd, NULL, 0, NULL, 0, &px, NULL);
+        CHECK(hr == (later ? S_OK : create), "%s, %s: WsCreateServiceProxy %#lx", schemes[at], t[i].what, (unsigned long)hr);
+        if (!px) continue;
+        WCHAR url[64];
+        int n = swprintf(url, 64, L"%hs://127.0.0.1:%u/", schemes[at], plain_port);
+        WS_ENDPOINT_ADDRESS ep = { { (ULONG)n, url }, NULL, NULL, NULL };
+        INT32 got = 0;
+        hr = WsOpenServiceProxy(px, &ep, NULL, NULL);
+        CHECK(hr == (want == 'T' || !later ? open : S_OK), "%s, %s: WsOpenServiceProxy %#lx", schemes[at], t[i].what, (unsigned long)hr);
+        if (later && (want == E || want == B)) CHECK((hr = call_secret(px, &got)) == (want == E ? create : open), "%s, %s: WsCall %#lx", schemes[at], t[i].what, (unsigned long)hr);
+        WsCloseServiceProxy(px, NULL, NULL);
+        WsFreeServiceProxy(px);
+    }
+    CHECK(!on_wire(SECRET) && !on_wire("hunter2"), "something went out in clear text");
+
+    /* an address with an identity: there Windows would go on, here SSPI is missing */
+    TRANSPORT_BINDING sspi = { { SSPI_BINDING, NULL, 0 }, &some_user };
+    WS_SECURITY_BINDING *list[1] = { &sspi.binding };
+    WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
+    WS_CHANNEL *ch = NULL;
+    WCHAR url[64];
+    struct { WS_ENDPOINT_IDENTITY identity; WS_STRING spn; } spn = { { WS_SPN_ENDPOINT_IDENTITY_TYPE }, WS_STRING_VALUE(L"host/server") };
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)swprintf(url, 64, L"net.tcp://127.0.0.1:%u/", plain_port), url }, NULL, NULL, &spn.identity };
+    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
+    if (hr == S_OK) hr = WsOpenChannel(ch, &ep, NULL, NULL);
+    CHECK(ch && hr == NOT_SUPPORTED, "SSPI to a server with an SPN: %#lx", (unsigned long)hr);
+    if (ch) WsFreeChannel(ch);
+}
+
+/* the sizes of the templates and descriptions that wsutil writes, in pointers: Windows takes no others (2601 pairs tried) */
+static const BYTE templ_size[] = { 2, 7, 7, 10, 12, 10, 2, 7, 12, 10, 16, 14, 16, 14 }, policy_size[] = { 2, 6, 6, 8, 9, 9, 2, 6, 9, 9, 14, 14, 14, 14 };
+static BOOL is_tcp(int type) { return type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11; }
+
+/* { channel, security, { properties, credential }... } */
 static void templates(void)
 {
     struct part { void *properties; ULONG count; void *credential[3]; };
     struct { WS_CHANNEL_PROPERTIES channel; WS_SECURITY_PROPERTIES security; struct part b[3]; } t, d;
     WS_SERVICE_PROXY *px;
-    for (int type = 0; type < 14; type++) {
+    for (int type = 0; type < 15; type++) for (int with_user = 0; with_user < 2; with_user++) {
         memset(&t, 0, sizeof t);
         memset(&d, 0, sizeof d);
         px = NULL;
-        if (type == WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE || type == WS_HTTP_SSL_HEADER_AUTH_BINDING_TEMPLATE_TYPE) {
-            struct { WS_SECURITY_BINDING_PROPERTIES p; void *credential; } *b = (void *)t.b;
-            b[type == WS_HTTP_SSL_HEADER_AUTH_BINDING_TEMPLATE_TYPE].credential = &some_user;
-            if (type == WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE) t.security = (WS_SECURITY_PROPERTIES){ &unprotected, 1 };
+        const WS_CHANNEL_TYPE ct = is_tcp(type) ? WS_CHANNEL_TYPE_DUPLEX_SESSION : WS_CHANNEL_TYPE_REQUEST;
+        struct { WS_SECURITY_BINDING_PROPERTIES p; void *credential; } *b = (void *)t.b;
+        if (with_user) {
+            if (type == 2 || type == 7) b[0].credential = &some_user;
+            if (type == 3) b[1].credential = &some_user;
+            if (type == 2) t.security = (WS_SECURITY_PROPERTIES){ &unprotected, 1 };
         }
-        HRESULT hr = WsCreateServiceProxyFromTemplate(type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11 ? WS_CHANNEL_TYPE_DUPLEX_SESSION : WS_CHANNEL_TYPE_REQUEST,
-                                                      NULL, 0, type, &t, sizeof t, &d, sizeof d, &px, NULL);
-        BOOL is_tcp = type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11;
-        BOOL is_plain = type == WS_HTTP_BINDING_TEMPLATE_TYPE || type == WS_HTTP_HEADER_AUTH_BINDING_TEMPLATE_TYPE || type == WS_TCP_BINDING_TEMPLATE_TYPE;
+        const ULONG sz = type < 14 ? templ_size[type] * sizeof(void *) : 16, dsz = type < 14 ? policy_size[type] * sizeof(void *) : 16;
+        if (!with_user) for (int k = 0; k < 6; k++) {
+            static const int off[][2] = { { 4, 0 }, { -4, 0 }, { 0, 4 }, { 0, -4 }, { 4, 4 }, { 0, 0 } };
+            HRESULT hr = WsCreateServiceProxyFromTemplate(ct, NULL, 0, type, &t, k == 5 ? 0 : sz + off[k][0], &d, k == 5 ? 0 : dsz + off[k][1], &px, NULL);
+            CHECK(hr == E_INVALIDARG && !px, "template %d with sizes %+d %+d, row %d: %#lx", type, off[k][0], off[k][1], k, (unsigned long)hr);
+        }
+        HRESULT hr = WsCreateServiceProxyFromTemplate(ct, NULL, 0, type, &t, sz, &d, dsz, &px, NULL);
         if (hr == S_OK) {
             WCHAR url[64];
-            int n = swprintf(url, 64, L"%hs://127.0.0.1:%u/", is_tcp ? "net.tcp" : "http", plain_port);
+            int n = swprintf(url, 64, L"%hs://127.0.0.1:%u/", is_tcp(type) ? "net.tcp" : "http", plain_port);
             WS_ENDPOINT_ADDRESS ep = { { (ULONG)n, url }, NULL, NULL, NULL };
             hr = WsOpenServiceProxy(px, &ep, NULL, NULL);
         }
-        CHECK(hr == (is_plain ? S_OK : type == 1 || type == 3 ? BAD_URL : NOT_SUPPORTED), "template %d to a server without protection: %#lx", type, (unsigned long)hr);
+        INT32 got = 0;
+        const BOOL plain = type == 0 || type == 6 || (type == 2 && with_user);
+        if (hr == S_OK && !plain) hr = call_secret(px, &got);
+        /* (what has a binding for messages is refused at once, Windows would take it with a credential) */
+        CHECK(hr == (plain ? S_OK : type == 1 || (type == 3 && with_user) ? BAD_URL : type == 2 || type == 3 || type == 7 || type == 14 ? E_INVALIDARG : NOT_SUPPORTED),
+              "template %d, credentials %d, to a server without protection: %#lx", type, with_user, (unsigned long)hr);
         if (px) { WsCloseServiceProxy(px, NULL, NULL); WsFreeServiceProxy(px); }
     }
 }
 
 /* one message to the TLS server with the binding's properties; S_OK: it arrived whole and was answered */
-static BOOL with_auth;   /* header authentication beside SSL */
+static BOOL with_auth;   /* header authentication beside SSL: Basic or Negotiate */
 static HRESULT tell_tls(int port, const char *host, WS_SECURITY_BINDING_PROPERTY *pr, ULONG npr, ULONG *level)
 {
-    TRANSPORT_BINDING ssl = { { SSL_BINDING, pr, npr }, NULL }, auth = { { HEADER_BINDING, NULL, 0 }, &some_user };
+    ULONG schemes = 2 | 16;
+    WS_SECURITY_BINDING_PROPERTY scheme = { WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME, &schemes, sizeof schemes };
+    TRANSPORT_BINDING ssl = { { SSL_BINDING, pr, npr }, NULL }, auth = { { HEADER_BINDING, &scheme, 1 }, &some_user };
     WS_SECURITY_BINDING *list[2] = { &ssl.binding, &auth.binding };
     WS_SECURITY_DESCRIPTION sd = { list, with_auth ? 2 : 1, NULL, 0 };
     const WS_MESSAGE_DESCRIPTION *d[1] = { &d_rep };
@@ -307,6 +473,7 @@ static HRESULT tell_tls(int port, const char *host, WS_SECURITY_BINDING_PROPERTY
     memset(&ssl, 0xCC, sizeof ssl);   /* (the program may free its description now) */
     if (level) CHECK(WsGetChannelProperty(ch, WS_CHANNEL_PROPERTY_PROTECTION_LEVEL, level, sizeof *level, NULL) == S_OK, "protection level");
     hr = open_url(ch, "https", host, port, "/duplex/1/0");
+    CHECK(hr == S_OK, "WsOpenChannel with SSL %#lx", (unsigned long)hr);   /* (it connects in WsSendMessage) */
     if (hr == S_OK) hr = send_secret(ch);
     if (hr == S_OK) hr = WsCreateMessageForChannel(ch, NULL, 0, &m, NULL);
     if (hr == S_OK) hr = WsReceiveMessage(ch, m, d, 1, WS_RECEIVE_REQUIRED_MESSAGE, WS_READ_REQUIRED_VALUE, NULL, &v, sizeof v, NULL, NULL, NULL);
@@ -317,24 +484,14 @@ static HRESULT tell_tls(int port, const char *host, WS_SECURITY_BINDING_PROPERTY
     return hr;
 }
 /* one call through a proxy from the templates for SSL (1) and SSL with header authentication (3) */
-typedef struct { WCHAR *text; } REQ;
-typedef struct { INT32 n; } REP;
 static HRESULT call_tls(int type, int port, WS_SECURITY_BINDING_PROPERTY *pr, BOOL in_policy)
 {
-    static WS_FIELD_DESCRIPTION f_in = { WS_TEXT_FIELD_MAPPING, NULL, NULL, WS_WSZ_TYPE }, f_out = { WS_TEXT_FIELD_MAPPING, NULL, NULL, WS_INT32_TYPE };
-    static WS_FIELD_DESCRIPTION *l_in[] = { &f_in }, *l_out[] = { &f_out };
-    static WS_STRUCT_DESCRIPTION s_in = { sizeof(REQ), TYPE_ALIGNMENT(REQ), l_in, 1, &loc_req, &ns_t }, s_out = { sizeof(REP), TYPE_ALIGNMENT(REP), l_out, 1, &loc_rep, &ns_t };
-    static WS_ELEMENT_DESCRIPTION e_in = { &loc_req, &ns_t, WS_STRUCT_TYPE, &s_in }, e_out = { &loc_rep, &ns_t, WS_STRUCT_TYPE, &s_out };
-    static WS_MESSAGE_DESCRIPTION m_in = { &act_req, &e_in }, m_out = { &act_rep, &e_out };
-    static WS_PARAMETER_DESCRIPTION params[] = { { WS_PARAMETER_TYPE_NORMAL, 0, 0xffff }, { WS_PARAMETER_TYPE_NORMAL, 0xffff, 0 } };
-    static const WS_OPERATION_DESCRIPTION op = { 1, &m_in, &m_out, 0, 0, 2, params };
     struct { WS_CHANNEL_PROPERTIES channel; WS_SECURITY_PROPERTIES security; struct { WS_SECURITY_BINDING_PROPERTIES p; void *credential; } b[2]; } t = { 0 };
     struct { WS_CHANNEL_PROPERTIES channel; WS_SECURITY_PROPERTIES security; WS_SECURITY_BINDING_PROPERTIES b[2]; } d = { 0 };
     if (type == 3) t.b[1].credential = &some_user;
     if (pr && in_policy) { d.b[0].properties = pr; d.b[0].propertyCount = 1; }
     if (pr && !in_policy) { t.b[0].p.properties = pr; t.b[0].p.propertyCount = 1; }
     WS_SERVICE_PROXY *px = NULL;
-    WS_HEAP *heap = NULL;
     HRESULT hr = WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE_REQUEST, NULL, 0, type, &t, type == 1 ? offsetof(__typeof__(t), b[1]) : sizeof t,
                                                   &d, type == 1 ? offsetof(__typeof__(d), b[1]) : sizeof d, &px, NULL);
     CHECK(hr == S_OK, "a proxy from template %d: %#lx", type, (unsigned long)hr);
@@ -343,15 +500,11 @@ static HRESULT call_tls(int type, int port, WS_SECURITY_BINDING_PROPERTY *pr, BO
     int n = swprintf(url, 64, L"https://127.0.0.1:%d/duplex/1/0", port);
     WS_ENDPOINT_ADDRESS ep = { { (ULONG)n, url }, NULL, NULL, NULL };
     CHECK((hr = WsOpenServiceProxy(px, &ep, NULL, NULL)) == S_OK, "open the proxy of template %d: %#lx", type, (unsigned long)hr);
-    WCHAR *text = secret;
-    INT32 got = -1, *out = &got;
-    const void *args[2] = { &text, &out };
-    WsCreateHeap(65536, 0, NULL, 0, &heap, NULL);
-    hr = WsCall(px, &op, args, heap, NULL, 0, NULL, NULL);
+    INT32 got = -1;
+    hr = call_secret(px, &got);
     CHECK(hr != S_OK || got == 1, "template %d: %d messages arrived whole", type, got);
     WsCloseServiceProxy(px, NULL, NULL);
     WsFreeServiceProxy(px);
-    WsFreeHeap(heap);
     return hr;
 }
 
@@ -361,24 +514,24 @@ static void tls(int p13, int p12, const char *pem_file)
     WS_SECURITY_BINDING_PROPERTY ignore = { WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE, &v, sizeof v };
     WS_SECURITY_BINDING_PROPERTY off = { WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS, &v, sizeof v };
     HRESULT hr;
-    CHECK((hr = tell_tls(p13, "127.0.0.1", NULL, 0, &level)) == UNVERIFIED && level == LEVEL_ENCRYPT, "unknown root: %#lx, level %lu", (unsigned long)hr, level);
+    CHECK((hr = tell_tls(p13, "127.0.0.1", NULL, 0, &level)) == UNKNOWN_ROOT && level == LEVEL_ENCRYPT, "unknown root: %#lx, level %lu", (unsigned long)hr, level);
     v = CERT_UNKNOWN_ROOT;
     CHECK((hr = tell_tls(p13, "127.0.0.1", &ignore, 1, NULL)) == S_OK, "unknown root, ignored: %#lx", (unsigned long)hr);
-    CHECK((hr = tell_tls(p13, "localhost", &ignore, 1, NULL)) == UNVERIFIED, "unknown root, ignored, but a wrong name: %#lx", (unsigned long)hr);
+    CHECK((hr = tell_tls(p13, "localhost", &ignore, 1, NULL)) == WRONG_NAME, "unknown root, ignored, but a wrong name: %#lx", (unsigned long)hr);
     v = CERT_UNKNOWN_ROOT | CERT_WRONG_NAME;
     CHECK((hr = tell_tls(p13, "localhost", &ignore, 1, NULL)) == S_OK, "unknown root and wrong name, both ignored: %#lx", (unsigned long)hr);
     for (int type = 1; type <= 3; type += 2) {
         v = CERT_UNKNOWN_ROOT;
-        CHECK((hr = call_tls(type, p13, NULL, FALSE)) == UNVERIFIED, "template %d, unknown root: %#lx", type, (unsigned long)hr);
+        CHECK((hr = call_tls(type, p13, NULL, FALSE)) == UNKNOWN_ROOT, "template %d, unknown root: %#lx", type, (unsigned long)hr);
         CHECK((hr = call_tls(type, p13, &ignore, FALSE)) == S_OK, "template %d, unknown root, ignored: %#lx", type, (unsigned long)hr);
         CHECK((hr = call_tls(type, p13, &ignore, TRUE)) == S_OK, "template %d, unknown root, ignored in the policy: %#lx", type, (unsigned long)hr);
     }
     with_auth = TRUE;
-    CHECK((hr = tell_tls(p13, "127.0.0.1", NULL, 0, NULL)) == UNVERIFIED, "SSL and header authentication, unknown root: %#lx", (unsigned long)hr);
+    CHECK((hr = tell_tls(p13, "127.0.0.1", NULL, 0, NULL)) == UNKNOWN_ROOT, "SSL and header authentication, unknown root: %#lx", (unsigned long)hr);
     CHECK((hr = tell_tls(p13, "127.0.0.1", &ignore, 1, &level)) == S_OK && level == LEVEL_ENCRYPT, "SSL and header authentication: %#lx, level %lu", (unsigned long)hr, level);
     with_auth = FALSE;
     v = CERT_WRONG_NAME | CERT_WRONG_DATE;
-    CHECK((hr = tell_tls(p13, "127.0.0.1", &ignore, 1, NULL)) == UNVERIFIED, "unknown root, others ignored: %#lx", (unsigned long)hr);
+    CHECK((hr = tell_tls(p13, "127.0.0.1", &ignore, 1, NULL)) == UNKNOWN_ROOT, "unknown root, others ignored: %#lx", (unsigned long)hr);
 
     char pem[4096]; BYTE der[4096]; DWORD got = 0, len = sizeof der;
     HANDLE f = CreateFileA(pem_file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -390,10 +543,14 @@ static void tls(int p13, int p12, const char *pem_file)
           CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, len, CERT_STORE_ADD_REPLACE_EXISTING, &added), "trust the server");
     CHECK((hr = tell_tls(p13, "127.0.0.1", NULL, 0, NULL)) == S_OK, "trusted: %#lx", (unsigned long)hr);
     CHECK((hr = tell_tls(p12, "127.0.0.1", NULL, 0, NULL)) == S_OK, "trusted, TLS 1.2: %#lx", (unsigned long)hr);
-    CHECK((hr = tell_tls(p13, "localhost", NULL, 0, NULL)) == UNVERIFIED, "trusted, wrong name: %#lx", (unsigned long)hr);
+    CHECK((hr = tell_tls(p13, "localhost", NULL, 0, NULL)) == WRONG_NAME, "trusted, wrong name: %#lx", (unsigned long)hr);
     v = NO_TLS_1_2;
-    CHECK(FAILED(hr = tell_tls(p12, "127.0.0.1", &off, 1, NULL)), "TLS 1.2 although it is not allowed: %#lx", (unsigned long)hr);
+    CHECK((hr = tell_tls(p12, "127.0.0.1", &off, 1, NULL)) == UNVERIFIED, "TLS 1.2 although it is not allowed: %#lx", (unsigned long)hr);
     CHECK((hr = tell_tls(p13, "127.0.0.1", &off, 1, NULL)) == S_OK, "TLS 1.3 without TLS 1.2: %#lx", (unsigned long)hr);
+    for (int i = 0; i < 2; i++) {   /* with every version disallowed Windows connects as if none were */
+        v = i ? 0xFFFFFFFF : 31;
+        CHECK((hr = tell_tls(p12, "127.0.0.1", &off, 1, NULL)) == S_OK, "TLS 1.2, %#lx not allowed: %#lx", v, (unsigned long)hr);
+    }
     if (added) CertDeleteCertificateFromStore(added);
     CertCloseStore(root, 0);
 }
@@ -426,7 +583,7 @@ static HRESULT serves_plain(const WS_SECURITY_DESCRIPTION *sd)
     HRESULT hr = WsCreateListener(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, NULL, 0, sd, &l, NULL);
     if (hr != S_OK) return hr;
     WS_STRING u = url_of(text, "net.tcp", port);
-    CHECK((hr = WsOpenListener(l, &u, NULL, NULL)) == S_OK, "WsOpenListener %#lx", (unsigned long)hr);
+    if ((hr = WsOpenListener(l, &u, NULL, NULL)) != S_OK) { WsFreeListener(l); return hr; }
     HANDLE t = CreateThread(NULL, 0, plain_sender, (void *)(INT_PTR)port, 0, NULL);
     hr = WsCreateChannelForListener(l, NULL, 0, &ch, NULL);
     if (hr == S_OK) hr = WsAcceptChannel(l, ch, NULL, NULL);
@@ -443,69 +600,85 @@ static HRESULT serves_plain(const WS_SECURITY_DESCRIPTION *sd)
     if (heap) WsFreeHeap(heap);
     return hr;
 }
+/* sweep231: of WsCreateListener or WsCreateServiceHost, or then of WsOpenListener or WsOpenServiceHost */
+static struct { HRESULT (WINAPI *create)(void **, USHORT, const void *, ULONG, void **, WS_ERROR *), (WINAPI *open)(void *, const void *, WS_ERROR *),
+                        (WINAPI *close)(void *, const void *, WS_ERROR *); void (WINAPI *release)(void *); } host;
 static void listeners(void)
 {
-    TRANSPORT_BINDING ssl = { { SSL_BINDING, NULL, 0 }, NULL }, sspi = { { SSPI_BINDING, NULL, 0 }, NULL };
-    WS_SECURITY_BINDING *l_ssl[1] = { &ssl.binding }, *l_sspi[1] = { &sspi.binding };
-    WS_SECURITY_DESCRIPTION sd_ssl = { l_ssl, 1, NULL, 0 }, sd_sspi = { l_sspi, 1, NULL, 0 };
-    WS_LISTENER *l = NULL;
-    WCHAR text[64];
     HRESULT hr = serves_plain(NULL);
     CHECK(hr == S_OK, "a listener without security: %#lx", (unsigned long)hr);
-    CHECK(FAILED(hr = serves_plain(&sd_sspi)), "a listener with SSPI serves a client without: %#lx", (unsigned long)hr);
 
-    for (int i = 0; i < 2; i++) {
-        hr = WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd_ssl, &l, NULL);
-        CHECK(hr == NOT_SUPPORTED && !l, "a listener with %s: %#lx", i ? "header authentication" : "SSL", (unsigned long)hr);
-        if (l) { WsFreeListener(l); l = NULL; }
-        ssl.binding.bindingType = HEADER_BINDING;
+    enum { NONE, SSL, SSPI, HEAD, NAME, SSL_HEAD, SSL_NAME, LEVEL, PIPE, SSPI_LEVEL, EMPTY };
+    static const char *const names[] = { "NULL", "SSL", "SSPI", "HEADER_AUTH", "USERNAME", "SSL and HEADER_AUTH", "SSL and USERNAME", "level 3 alone", "NAMEDPIPE_SSPI", "SSPI, level 3", "empty" };
+    static const struct { const char *scheme; WS_CHANNEL_BINDING cb; int d; HRESULT create, open; } t[] = {
+        { "http", WS_HTTP_CHANNEL_BINDING, NONE, S_OK, S_OK }, { "https", WS_HTTP_CHANNEL_BINDING, NONE, S_OK, E_INVALIDARG }, { "http", WS_HTTP_CHANNEL_BINDING, SSL, S_OK, E_INVALIDARG },
+        { "https", WS_HTTP_CHANNEL_BINDING, SSL, S_OK, NOT_SUPPORTED /* works on Windows */ }, { "http", WS_HTTP_CHANNEL_BINDING, HEAD, E_INVALIDARG }, { "https", WS_HTTP_CHANNEL_BINDING, HEAD, E_INVALIDARG },
+        { "https", WS_HTTP_CHANNEL_BINDING, SSL_HEAD, E_INVALIDARG }, { "http", WS_HTTP_CHANNEL_BINDING, NAME, E_INVALIDARG }, { "https", WS_HTTP_CHANNEL_BINDING, SSL_NAME, E_INVALIDARG },
+        { "http", WS_HTTP_CHANNEL_BINDING, LEVEL, E_INVALIDARG }, { "http", WS_HTTP_CHANNEL_BINDING, SSPI, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, NONE, S_OK, S_OK },
+        { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI, S_OK, NOT_SUPPORTED /* works on Windows */ }, { "net.tcp", WS_TCP_CHANNEL_BINDING, SSPI_LEVEL, S_OK, NOT_SUPPORTED /* the same */ },
+        { "net.tcp", WS_TCP_CHANNEL_BINDING, LEVEL, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, SSL, E_INVALIDARG }, { "net.tcp", WS_TCP_CHANNEL_BINDING, PIPE, E_INVALIDARG },
+        { "http", WS_TCP_CHANNEL_BINDING, NONE, S_OK, BAD_URL }, { "net.tcp", WS_HTTP_CHANNEL_BINDING, NONE, S_OK, E_INVALIDARG }, { "net.pipe", WS_TCP_CHANNEL_BINDING, NONE, S_OK, BAD_URL },
+        { "http", WS_HTTP_CHANNEL_BINDING, EMPTY, E_INVALIDARG } /* (inferred: the client's) */ };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        ULONG three = LEVEL_ENCRYPT;
+        const int d = t[i].d;
+        WS_SECURITY_PROPERTY lv = { WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL, &three, sizeof three };
+        USER_CREDENTIAL user = { 1, WS_STRING_VALUE(L"user"), WS_STRING_VALUE(L"hunter2") };
+        MESSAGE_BINDING name = { { USERNAME_BINDING, NULL, 0 }, 1, &user, NULL, NULL };
+        TRANSPORT_BINDING one = { { d == SSL || d == SSL_HEAD || d == SSL_NAME ? SSL_BINDING : d == HEAD ? HEADER_BINDING : d == PIPE ? PIPE_BINDING : SSPI_BINDING, NULL, 0 }, d == HEAD ? &some_user : NULL };
+        TRANSPORT_BINDING head = { { HEADER_BINDING, NULL, 0 }, &some_user };
+        WS_SECURITY_BINDING *list[2] = { d == NAME ? &name.binding : &one.binding, d == SSL_NAME ? &name.binding : &head.binding };
+        WS_SECURITY_DESCRIPTION sd = { list, d == LEVEL || d == EMPTY ? 0 : d == SSL_HEAD || d == SSL_NAME ? 2 : 1, &lv, d == LEVEL || d == SSPI_LEVEL };
+        const WS_CHANNEL_TYPE ct = t[i].cb == WS_HTTP_CHANNEL_BINDING ? WS_CHANNEL_TYPE_REPLY : WS_CHANNEL_TYPE_DUPLEX_SESSION;
+        WCHAR text[64];
+        WS_LISTENER *l = NULL;
+        hr = WsCreateListener(ct, t[i].cb, NULL, 0, d ? &sd : NULL, &l, NULL);
+        CHECK(hr == t[i].create, "a listener with %s at %s: WsCreateListener %#lx", names[d], t[i].scheme, (unsigned long)hr);
+        if (l) {
+            WS_STRING u = url_of(text, t[i].scheme, free_port());
+            CHECK((hr = WsOpenListener(l, &u, NULL, NULL)) == t[i].open, "a listener with %s at %s: WsOpenListener %#lx", names[d], t[i].scheme, (unsigned long)hr);
+            if (hr == S_OK) WsCloseListener(l, NULL, NULL);
+            WsFreeListener(l);
+        }
+        SERVICE_ENDPOINT ep = { .address.url = url_of(text, t[i].scheme, free_port()), .channelBinding = t[i].cb, .channelType = ct, .securityDescription = d ? &sd : NULL };
+        void *pep = &ep, *h = NULL;
+        hr = host.create(&pep, 1, NULL, 0, &h, NULL);
+        CHECK(hr == t[i].create, "a host with %s at %s: WsCreateServiceHost %#lx", names[d], t[i].scheme, (unsigned long)hr);
+        if (!h) continue;
+        CHECK((hr = host.open(h, NULL, NULL)) == t[i].open, "a host with %s at %s: WsOpenServiceHost %#lx", names[d], t[i].scheme, (unsigned long)hr);
+        if (hr == S_OK) host.close(h, NULL, NULL);
+        host.release(h);
     }
-    /* an https address: it served plain HTTP there */
-    CHECK(WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL) == S_OK, "a listener without security");
-    WS_STRING u = url_of(text, "https", free_port());
-    CHECK((hr = WsOpenListener(l, &u, NULL, NULL)) == BAD_URL, "a plain listener at an https address: %#lx", (unsigned long)hr);
-    if (l) { WsCloseListener(l, NULL, NULL); WsFreeListener(l); }
 }
 
-/* a channel that WsCreateChannel made with a binding does not take a client of a listener without one */
-static DWORD WINAPI plain_poster(void *p)
-{
-    WS_CHANNEL *ch = NULL;
-    if (WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL) == S_OK &&
-        open_url(ch, "http", "127.0.0.1", (int)(INT_PTR)p, "/") == S_OK) send_secret(ch);
-    if (ch) { WsCloseChannel(ch, NULL, NULL); WsFreeChannel(ch); }
-    return 0;
-}
+/* the server's channels come only from WsCreateChannelForListener; and a client's channel with a binding takes no client of a
+ * listener without one (inferred) */
 static void accepted(void)
 {
-    static const ULONG types[] = { SSL_BINDING, HEADER_BINDING };
-    for (int i = 0; i < 2; i++) {
-        TRANSPORT_BINDING b = { { types[i], NULL, 0 }, i ? &some_user : NULL };
+    static const ULONG types[] = { 0, SSL_BINDING, HEADER_BINDING };
+    WS_LISTENER *l = NULL;
+    WCHAR text[64];
+    WS_STRING u = url_of(text, "http", free_port());
+    HRESULT hr = WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL);
+    CHECK(hr == S_OK && (hr = WsOpenListener(l, &u, NULL, NULL)) == S_OK, "an http listener: %#lx", (unsigned long)hr);
+    for (int i = 0; i < 3; i++) {
+        TRANSPORT_BINDING b = { { types[i], NULL, 0 }, i == 2 ? &some_user : NULL };
         WS_SECURITY_BINDING *list[1] = { &b.binding };
-        WS_SECURITY_DESCRIPTION sd = { list, 1, &unprotected, i };
-        WS_LISTENER *l = NULL;
+        WS_SECURITY_DESCRIPTION sd = { list, 1, &unprotected, i == 2 };
         WS_CHANNEL *ch = NULL;
-        WCHAR text[64];
-        int port = free_port();
-        WS_STRING u = url_of(text, "http", port);
-        HRESULT hr = WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL);
-        CHECK(hr == S_OK && (hr = WsOpenListener(l, &u, NULL, NULL)) == S_OK, "an http listener: %#lx", (unsigned long)hr);
-        hr = WsCreateChannel(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
-        CHECK(hr == S_OK, "a server's channel with binding %lu: %#lx", types[i], (unsigned long)hr);
-        if (hr == S_OK) {
-            HANDLE t = CreateThread(NULL, 0, plain_poster, (void *)(INT_PTR)port, 0, NULL);
-            for (int k = 0; k < 2; k++) {   /* also after a reset */
-                CHECK((hr = WsAcceptChannel(l, ch, NULL, NULL)) == E_INVALIDARG, "round %d, a channel with binding %lu takes a plain client: %#lx", k, types[i], (unsigned long)hr);
-                CHECK((hr = WsResetChannel(ch, NULL)) == S_OK, "reset: %#lx", (unsigned long)hr);
-            }
-            WaitForSingleObject(t, 10000);
-            CloseHandle(t);
-            WsCloseChannel(ch, NULL, NULL);
-            WsFreeChannel(ch);
+        hr = WsCreateChannel(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, i ? &sd : NULL, &ch, NULL);
+        CHECK(hr == E_INVALIDARG && !ch, "WsCreateChannel for a server, binding %lu: %#lx", types[i], (unsigned long)hr);
+        if (!i) continue;
+        hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &ch, NULL);
+        CHECK(hr == S_OK, "a client's channel with binding %lu: %#lx", types[i], (unsigned long)hr);
+        for (int k = 0; ch && k < 2; k++) {   /* also after a reset */
+            CHECK((hr = WsAcceptChannel(l, ch, NULL, NULL)) == E_INVALIDARG, "round %d, a channel with binding %lu takes a plain client: %#lx", k, types[i], (unsigned long)hr);
+            CHECK((hr = WsResetChannel(ch, NULL)) == S_OK, "reset: %#lx", (unsigned long)hr);
         }
-        WsCloseListener(l, NULL, NULL);
-        WsFreeListener(l);
+        if (ch) WsFreeChannel(ch);
     }
+    WsCloseListener(l, NULL, NULL);
+    WsFreeListener(l);
 }
 
 /* an endpoint from a binding template keeps the template's security, and the host refuses it */
@@ -514,20 +687,28 @@ static void endpoints(void)
     HMODULE m = GetModuleHandleA("webservices");
     HRESULT (WINAPI *endpoint)(WS_CHANNEL_TYPE, const void *, ULONG, const WS_STRING *, const void *, void *, WS_HEAP *, ULONG, void *, ULONG, const void *, ULONG, void **,
                                WS_ERROR *) = (void *)GetProcAddress(m, "WsCreateServiceEndpointFromTemplate");
-    HRESULT (WINAPI *create)(void **, USHORT, const void *, ULONG, void **, WS_ERROR *) = (void *)GetProcAddress(m, "WsCreateServiceHost");
-    void (WINAPI *release)(void *) = (void *)GetProcAddress(m, "WsFreeServiceHost");
     void *room[16] = { 0 };
     WCHAR text[64];
     WS_HEAP *heap = NULL;
     WsCreateHeap(65536, 0, NULL, 0, &heap, NULL);
-    for (int type = 0; type < 14; type++) {
-        BOOL is_tcp = type >= WS_TCP_BINDING_TEMPLATE_TYPE && type != 10 && type != 11, is_plain = type == WS_HTTP_BINDING_TEMPLATE_TYPE || type == WS_TCP_BINDING_TEMPLATE_TYPE;
-        WS_STRING u = url_of(text, is_tcp ? "net.tcp" : "http", free_port());
+    for (int type = 0; type < 15; type++) for (int other = 0; other < 2; other++) {   /* other: the other binding's channel type */
         void *ep = NULL, *h = NULL;
-        HRESULT hr = endpoint(is_tcp ? WS_CHANNEL_TYPE_DUPLEX_SESSION : WS_CHANNEL_TYPE_REPLY, NULL, 0, &u, NULL, NULL, heap, type, room, sizeof room, room, sizeof room, &ep, NULL);
-        if (hr == S_OK) hr = create(&ep, 1, NULL, 0, &h, NULL);
-        CHECK(hr == (is_plain ? S_OK : NOT_SUPPORTED), "a host with an endpoint of template %d: %#lx", type, (unsigned long)hr);
-        if (h) release(h);
+        const char *scheme = is_tcp(type) ? "net.tcp" : type == 1 || type == 3 ? "https" : "http";
+        const WS_CHANNEL_TYPE ct = is_tcp(type) != other ? WS_CHANNEL_TYPE_DUPLEX_SESSION : WS_CHANNEL_TYPE_REPLY;
+        const ULONG sz = type < 14 ? templ_size[type] * sizeof(void *) : 16, dsz = type < 14 ? policy_size[type] * sizeof(void *) : 16;
+        WS_STRING u = url_of(text, scheme, free_port());
+        HRESULT hr = endpoint(ct, NULL, 0, &u, NULL, NULL, heap, type, room, sz + 4, room, dsz, &ep, NULL);
+        CHECK(hr == E_INVALIDARG, "an endpoint of template %d with a wrong size: %#lx", type, (unsigned long)hr);
+        hr = endpoint(ct, NULL, 0, &u, NULL, NULL, heap, type, room, sz, room, dsz, &ep, NULL);
+        const BOOL messages = type == 4 || type == 5 || (type > 7 && type < 14);   /* refused at once; Windows says E_INVALIDARG in WsCreateServiceHost: no validator */
+        CHECK(hr == (messages ? NOT_SUPPORTED : type == 14 ? E_INVALIDARG : S_OK), "an endpoint of template %d: %#lx", type, (unsigned long)hr);
+        if (hr != S_OK) continue;
+        hr = host.create(&ep, 1, NULL, 0, &h, NULL);
+        CHECK(hr == (other || type == 2 ? E_INVALIDARG : S_OK), "a host with an endpoint of template %d, channel type %u: %#lx", type, (unsigned)ct, (unsigned long)hr);
+        if (!h) continue;
+        CHECK((hr = host.open(h, NULL, NULL)) == (type == 0 || type == 6 ? S_OK : NOT_SUPPORTED /* works on Windows */), "it opens: template %d, %#lx", type, (unsigned long)hr);
+        if (hr == S_OK) host.close(h, NULL, NULL);
+        host.release(h);
     }
     WsFreeHeap(heap);
 }
@@ -542,9 +723,16 @@ int main(int argc, char **argv)
     if (argc > 3) {
         tls(atoi(argv[1]), atoi(argv[2]), argv[3]);
     } else {
+        HMODULE m = GetModuleHandleA("webservices");
+        host.create = (void *)GetProcAddress(m, "WsCreateServiceHost");
+        host.open = (void *)GetProcAddress(m, "WsOpenServiceHost");
+        host.close = (void *)GetProcAddress(m, "WsCloseServiceHost");
+        host.release = (void *)GetProcAddress(m, "WsFreeServiceHost");
         clear_text();
+        recorded();
         values();
         header_authentication();
+        descriptions();
         reopened();
         templates();
         endpoints();

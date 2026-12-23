@@ -84,7 +84,10 @@ static WS_CHANNEL *open_channel(int port, const char *scheme, const char *path, 
     WS_CHANNEL_PROPERTY pr[] = { { WS_CHANNEL_PROPERTY_SEND_TIMEOUT, &send_ms, sizeof send_ms },
                                  { WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT, &recv_ms, sizeof recv_ms } };
     WS_CHANNEL *ch = NULL;
-    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, pr, 2, NULL, &ch, NULL);
+    struct { WS_SECURITY_BINDING binding; void *credential; } ssl = { { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE: MinGW's enum counts from 0 */ } };
+    WS_SECURITY_BINDING *bindings[] = { &ssl.binding };
+    WS_SECURITY_DESCRIPTION https = { bindings, 1 };   /* (without it Windows takes no https address) */
+    HRESULT hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, pr, 2, strcmp(scheme, "https") ? NULL : &https, &ch, NULL);
     if (hr == S_OK) hr = WsOpenChannel(ch, &ep, NULL, NULL);
     CHECK(hr == S_OK, "open %s hr=%#lx", path, (unsigned long)hr);
     return hr == S_OK ? ch : NULL;
