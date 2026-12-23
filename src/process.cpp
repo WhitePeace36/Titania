@@ -2089,10 +2089,12 @@ static void *thread_trampoline(void *p)
     if (t->win_stack) prog_sb = (uintptr_t)t->win_stack + t->win_stack_size;
 #endif
     t->init_sp = stack_entry_sp(prog_sb);
-    thread_bind(t, prog_sb);
 #ifndef __x86_64__
-    if ((void *)prog_sb == __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE)) first_frames_build(t, prog_sb);
+    /* before the thread has an id: from then on another thread may set its context and write to this stack (bug: a return
+     * address pushed there was cleared again) */
+    first_frames_build(t, prog_sb);
 #endif
+    thread_bind(t, prog_sb);
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
@@ -3013,6 +3015,9 @@ static void *win_main_thread(void *p)
     alignas(16) static CONTEXT start_ctx;   /* (not on this stack: thread_start_at pushes below the new stack pointer) */
     const uintptr_t init_sp = t->init_sp;
     bool ctx_set = false;
+#ifndef __x86_64__
+    first_frames_build(t, prog_sb);   /* (before the parent sees the stack pointer: it may write there) */
+#endif
     if (tt_spawn_info) {
         /* test hook (TITANIA_TEST_HOOKS=1): TT_TEST_START_DELAY_MS in the environment holds the start this long before the
          * start wait (the thread id is out already), so a parent's call sees a child that has not started yet */
@@ -3029,9 +3034,6 @@ static void *win_main_thread(void *p)
         }
     }
     tt_suspended_peb_restore();
-#ifndef __x86_64__
-    first_frames_build(t, prog_sb);
-#endif
     tt_call_at_sp([](void *p) {
         tt_module *m = (tt_module *)p;
         /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
