@@ -14,6 +14,7 @@
 #include "xwindow.h"
 #include "frame_trace.h"
 #include "util/drm_ioctl.h"
+#include "util/io_threads.h"
 #include "util/poll_eintr.h"
 #include <algorithm>
 #include <atomic>
@@ -5034,7 +5035,8 @@ struct rtiming {
     bool presented;
 };
 struct rswap {
-    std::atomic<int> refs{1};
+    tt_io_threads users;       /* vk_lock: the threads in a call on it (rswap_ref); rswap_retire waits for them */
+    bool destroying = false;   /* vk_lock */
     VkDevice dev = VK_NULL_HANDLE;
     VkSwapchainKHR shadow = VK_NULL_HANDLE; dev_ref d; int sock = -1; HWND hwnd = NULL;
     uint32_t w = 0, h = 0; VkFormat format = VK_FORMAT_UNDEFINED;
@@ -5061,9 +5063,8 @@ struct rswap {
     /* present-wait & VK_EXT_present_timing state (protected by mu; never held across poll/driver calls) */
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0) */
-    bool polling = false;   /* one thread at a time sleeps in poll(r->sock, timeout) */
-    bool destroying = false;   /* vkDestroySwapchainKHR waits for refs to drop to 1 */
+    bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0); it cannot be terminated meanwhile */
+    tt_io_threads polling;  /* one thread at a time sleeps in poll(r->sock, timeout) */
     uint64_t completed_present_id = 0;
     uint32_t refresh_ns = 0;
     uint32_t timing_queue_cap = 0;
@@ -5096,26 +5097,37 @@ const char *const remote_exts[] = { "VK_KHR_external_memory_fd", "VK_EXT_externa
                                     "VK_KHR_image_format_list", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd" };
 
 void rswap_free(rswap *r, VkDevice dev);
+pthread_cond_t rswap_idle = PTHREAD_COND_INITIALIZER;   /* with vk_lock: the last user of a retired swapchain has left */
+pid_t rswap_tid(void) { return tt_thread_has_teb() ? tt_current()->tid : 0; }   /* 0 (a thread of ours): never counts as ended */
 void rswap_unref(rswap *r)
 {
-    if (!r) return;
-    int rem;
+    tt::ScopedLock l(vk_lock);
+    r->users.leave(rswap_tid());
+    if (r->destroying && r->users.idle()) pthread_cond_broadcast(&rswap_idle);
+}
+/* r is in rswaps no more: ends the waits in it and returns when no call is left (bug: a count of the calls waited for good
+ * for a thread that TerminateThread had ended in vkAcquireNextImageKHR or vkQueuePresentKHR) */
+void rswap_retire(rswap *r)
+{
     {
         tt::ScopedLock l(r->mu);
-        rem = r->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (rem == 1 && r->destroying) pthread_cond_broadcast(&r->cv);
+        r->lost = true;
+        if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);   /* wakes any poll()er without closing/reusing the fd */
+        pthread_cond_broadcast(&r->cv);
     }
-    if (rem == 0) rswap_free(r, r->dev);
+    tt::ScopedLock l(vk_lock);
+    r->destroying = true;
+    r->users.wait_out(&rswap_idle, &vk_lock);
 }
 struct rswap_ref {
     rswap *p = NULL;
     rswap_ref() = default;
     explicit rswap_ref(rswap *x) : p(x) {}
-    ~rswap_ref() { rswap_unref(p); }
+    ~rswap_ref() { if (p) rswap_unref(p); }
     rswap_ref(const rswap_ref &) = delete;
     rswap_ref &operator=(const rswap_ref &) = delete;
     rswap_ref(rswap_ref &&o) noexcept : p(o.p) { o.p = NULL; }
-    rswap_ref &operator=(rswap_ref &&o) noexcept { if (this != &o) { rswap_unref(p); p = o.p; o.p = NULL; } return *this; }
+    rswap_ref &operator=(rswap_ref &&o) noexcept { if (this != &o) { if (p) rswap_unref(p); p = o.p; o.p = NULL; } return *this; }
     rswap *operator->() const { return p; }
     rswap *get() const { return p; }
     explicit operator bool() const { return p != NULL; }
@@ -5137,7 +5149,7 @@ rswap_ref rswap_of(VkSwapchainKHR s, VkDevice dev = VK_NULL_HANDLE)
     tt::ScopedLock l(vk_lock);
     for (rswap *r : rswaps) {
         if (r->shadow == s && (!dev || !r->dev || r->dev == dev)) {
-            r->refs.fetch_add(1, std::memory_order_relaxed);
+            r->users.tids.push_back(rswap_tid());
             return rswap_ref(r);
         }
     }
@@ -5379,6 +5391,7 @@ timespec mono_deadline(uint64_t add_ns)
  * threads (acquire + vkWaitForPresentKHR) never race tt_xp_recv on the same socket. */
 bool drain_nonblock(rswap *r, bool *got_any = NULL)
 {
+    vk_nosuspend ns;   /* a thread terminated with r->reading set would stop the others for good */
     if (got_any) *got_any = false;
     {
         tt::ScopedLock l(r->mu);
@@ -5476,14 +5489,11 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
         if (stop_if_free) {
             for (const rimage &i : r->images) if (i.free_) return true;
         }
-        if (r->polling || r->reading) {
-            if (timeout_ms < 0) pthread_cond_wait(&r->cv, &r->mu);
-            else {
-                timespec ts = mono_deadline((uint64_t)timeout_ms * 1000000ull);
-                pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
-            }
+        r->polling.drop_ended([](pid_t) {});
+        if (!r->polling.idle() || r->reading) {
+            tt_cond_wait_look(&r->cv, &r->mu, timeout_ms < 0 ? -1 : (int64_t)clock_ns(CLOCK_MONOTONIC) + timeout_ms * 1000000ll);
         } else {
-            r->polling = true;
+            r->polling.tids.push_back(rswap_tid());
             do_poll = true;
         }
     }
@@ -5492,7 +5502,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
         tt_poll_eintr(&p, 1, timeout_ms);
         bool ok = drain_nonblock(r);
         tt::ScopedLock l(r->mu);
-        r->polling = false;
+        r->polling.leave(rswap_tid());
         pthread_cond_broadcast(&r->cv);
         return ok && !r->lost;
     }
@@ -5666,19 +5676,11 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
     }
     if (!r) { if (dev != VK_NULL_HANDLE) wsi_destroy_swapchain(dev, s); return; }
     if (r->dev == VK_NULL_HANDLE) r->dev = dev;
-    {
-        tt::ScopedLock l(r->mu);
-        r->lost = true;
-        r->destroying = true;
-        if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);   /* wakes any poll()er without closing/reusing the fd */
-        pthread_cond_broadcast(&r->cv);
-        while (r->refs.load(std::memory_order_acquire) > 1)
-            pthread_cond_wait(&r->cv, &r->mu);
-    }
+    rswap_retire(r);
     if (dev != VK_NULL_HANDLE && (!r->d || !r->d->destroyed.load(std::memory_order_acquire))) {
         if (auto fn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(dev, s, NULL); }
     }
-    rswap_unref(r);
+    rswap_free(r, r->dev);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
 {
@@ -6228,14 +6230,15 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
             tt::ScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             if (r->completed_present_id >= id) return VK_SUCCESS;
-            if (r->polling || r->reading) {
+            r->polling.drop_ended([](pid_t) {});
+            if (!r->polling.idle() || r->reading) {
                 uint64_t wait_ns = rem_ns < 50000000ull ? rem_ns : 50000000ull;
                 timespec ts = mono_deadline(wait_ns);
                 pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
                 if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
                 if (r->completed_present_id >= id) return VK_SUCCESS;
             } else {
-                r->polling = true;
+                r->polling.tids.push_back(rswap_tid());
                 do_poll = true;
             }
         }
@@ -6245,7 +6248,7 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
             bool ok = drain_nonblock(r);
             {
                 tt::ScopedLock l(r->mu);
-                r->polling = false;
+                r->polling.leave(rswap_tid());
                 pthread_cond_broadcast(&r->cv);
                 if (!ok || r->lost) return VK_ERROR_SURFACE_LOST_KHR;
                 if (r->completed_present_id >= id) return VK_SUCCESS;
@@ -6657,16 +6660,8 @@ static void remote_device_destroyed(VkDevice dev)
             __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
     }
     for (rswap *r : gone_swaps) {
-        {
-            tt::ScopedLock l(r->mu);
-            r->lost = true;
-            r->destroying = true;
-            if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);
-            pthread_cond_broadcast(&r->cv);
-            while (r->refs.load(std::memory_order_acquire) > 1)
-                pthread_cond_wait(&r->cv, &r->mu);
-        }
-        rswap_unref(r);
+        rswap_retire(r);
+        rswap_free(r, r->dev);
     }
     dev_unref(gone);
 }
@@ -6703,6 +6698,9 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
  *           scan-out ones << 16, 1 << 24 if the scan-out ones were refused, 1 << 25 if it worked,
  *           1 << 26 if with every modifier both sides take.
  *   what 4: the messages a swapchain gets from the owner (drain), wrong and late ones included.
+ *   what 8: a swapchain whose owner is the test (LOCK-5); `hwnd` is a number: 0 makes it, 1 the calling thread
+ *           acquires its one image (no time limit; the VkResult), 2 the owner gives the image back, 3 destroys it,
+ *           4 the calls in it | the threads that poll << 8.
  *   what 5: a presenter that makes the owner of `hwnd` answer for ever and never reads: 1 if the
  *           owner gave the channel up, 0 if it kept queueing. */
 int tt_xp_test(HWND hwnd, int what)
@@ -7049,7 +7047,8 @@ int tt_xp_test(HWND hwnd, int what)
             pthread_create(&tw1, NULL, wfn, &w1);
             pthread_create(&tw2, NULL, wfn, &w2);
             /* wait until both waiters hold rswap_ref and have entered remote_wait_present */
-            for (int spin = 0; spin < 2000 && s->refs.load(std::memory_order_acquire) < 3; spin++) {
+            auto calls = [s] { tt::ScopedLock l(vk_lock); return s->users.tids.size(); };
+            for (int spin = 0; spin < 2000 && calls() < 2; spin++) {
                 timespec ts = { 0, 500000L }; nanosleep(&ts, NULL);
             }
             timespec ts = { 0, 1000000L }; nanosleep(&ts, NULL);
@@ -7064,6 +7063,29 @@ int tt_xp_test(HWND hwnd, int what)
                 return 0;
         }
         return 1;
+    }
+    if (what == 8) {
+        static rswap *s;
+        static int owner;
+        VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
+        switch ((uintptr_t)hwnd) {
+        case 0: {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+            s = new rswap();
+            s->shadow = (VkSwapchainKHR)(uintptr_t)s; s->sock = sv[0]; owner = sv[1];
+            s->d = dev_ref(new dev_rec());
+            s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
+            tt::ScopedLock l(vk_lock);
+            rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+            return 0;
+        }
+        case 1: { uint32_t idx = 9; VkResult res = tt_vk_special_vkAcquireNextImageKHR(VK_NULL_HANDLE, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx); return res ? (int)res : (int)idx; }
+        case 2: { tt_xp_msg m = {}; m.op = XP_RELEASE; return tt_xp_send(owner, &m, sizeof m, -1) ? 0 : -1; }
+        case 3: tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL); close(owner); return 0;
+        case 4: { int n; { tt::ScopedLock l(vk_lock); n = (int)s->users.tids.size(); } tt::ScopedLock l(s->mu); return n | (int)s->polling.tids.size() << 8; }
+        }
+        return -1;
     }
     int drm = sync_drm(), r = 0;
     if (what == 1) {

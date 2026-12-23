@@ -9580,3 +9580,6 @@ src/wayland_surface.cpp        ^test_covered_paint_1440\b
 src/wayland_popup.cpp          ^test_covered_paint_1440\b
 src/vulkan.cpp                 ^test_covered_paint_1440\b
 tests/test_covered_paint_1440.c ^test_covered_paint_1440\b
+src/vulkan.cpp            ^test_rswap_ended_1440\b
+src/util/io_threads.h     ^test_rswap_ended_1440\b
+tests/test_rswap_ended_1440.c ^test_rswap_ended_1440\b
