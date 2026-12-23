@@ -3588,6 +3588,7 @@ static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec
         dbg_ff.legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
         dbg_ff.xstate = { 0, 25 };
         tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+        { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }   /* (NtRaiseException: the CONTEXT names its own) */
         if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, true, false)) {
             alignas(16) uint8_t dbg_ymmh_buf[256];
             NTSTATUS xst = 0;

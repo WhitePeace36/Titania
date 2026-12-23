@@ -172,7 +172,14 @@ static int child_lowattach(DWORD target)
     }
     return 79;
 }
-static int child_drqueue(void) { return dbgtest(5, (ULONG_PTR)self_path, NULL) == 1 ? 6 : 1; }
+static int child_drqueue(void)
+{
+    if (dbgtest(5, (ULONG_PTR)self_path, NULL) != 1) return 1;
+    if (dbgtest(7, (ULONG_PTR)self_path + 8, NULL) != 1) return 2;    /* the same for an exception (row WWF-2) */
+    if (dbgtest(8, (ULONG_PTR)self_path + 16, NULL) != 1) return 3;   /* set from outside after the debugger let the thread go */
+    if (dbgtest(8, (ULONG_PTR)self_path + 24, NULL) != 1) return 4;   /* the same, and the debugger answers DBG_REPLY_LATER first */
+    return 6;
+}
 static int child_breakfail(void)
 {
     LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
@@ -758,7 +765,7 @@ static void test_cross(void)
     BOOL wow = FALSE;
     CHECK(IsWow64Process(pi.hProcess, &wow) && wow);
     DEBUG_EVENT ev;
-    int n = 0, bps = 0, ods = 0;
+    int n = 0, bps = 0, ods = 0, wx86_bps = 0, wx86_steps = 0;
     BOOL exited = FALSE, created = FALSE, k32 = FALSE;
     while (!exited && n++ < 400) {
         BOOL got = WaitForDebugEvent(&ev, 10000);
@@ -798,11 +805,27 @@ static void test_cross(void)
                 CHECK(th && Wow64GetThreadContext(th, &c));
                 CHECK(c.Eip == (DWORD)(ULONG_PTR)r->ExceptionAddress + 1 && (c.Eax & 0xFFFF) == 0x1111);
                 c.Eax = 0x2222;
+                c.ContextFlags |= WOW64_CONTEXT_DEBUG_REGISTERS;
+                c.Dr0 = (c.Esp - 4) & ~3u; c.Dr1 = c.Dr2 = c.Dr3 = c.Dr6 = 0; c.Dr7 = 0xD0001;   /* and a write watch where the next call puts its return address */
                 CHECK(Wow64SetThreadContext(th, &c));
                 if (th) CloseHandle(th);
             } else if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {
                 CHECK(k32);   /* the initial breakpoint: after the static imports */
-            } else if (r->ExceptionCode != EXCEPTION_SINGLE_STEP) status = DBG_EXCEPTION_NOT_HANDLED;
+                CHECK((ULONG_PTR)r->ExceptionAddress > 0xFFFFFFFFu);   /* in the 64-bit ntdll (p29_sweep282 q1440.wow.*) */
+            } else if (r->ExceptionCode == 0x4000001Fu || r->ExceptionCode == 0x4000001Eu) {
+                /* then the 32-bit ntdll's, where the trap flag is set: that step and the hit above are STATUS_WX86_SINGLE_STEP */
+                HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
+                WOW64_CONTEXT c = { 0 };
+                c.ContextFlags = WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_DEBUG_REGISTERS;
+                CHECK(th && Wow64GetThreadContext(th, &c));
+                CHECK((ULONG_PTR)r->ExceptionAddress <= 0xFFFFFFFFu && r->NumberParameters == (r->ExceptionCode == 0x4000001Fu));
+                CHECK(c.Eip == (DWORD)(ULONG_PTR)r->ExceptionAddress + (r->ExceptionCode == 0x4000001Fu));
+                CHECK(c.Dr6 == (r->ExceptionCode == 0x4000001Eu && wx86_steps ? 0xFFFF0FF1u : 0));
+                if (r->ExceptionCode == 0x4000001Fu) { wx86_bps++; c.ContextFlags = WOW64_CONTEXT_CONTROL; c.EFlags |= 0x100; }
+                else { wx86_steps++; c.Dr7 = 0; }
+                CHECK(Wow64SetThreadContext(th, &c));
+                if (th) CloseHandle(th);
+            } else status = DBG_EXCEPTION_NOT_HANDLED;
             break;
         }
         case OUTPUT_DEBUG_STRING_EVENT: {
@@ -820,6 +843,7 @@ static void test_cross(void)
         CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
     }
     CHECK(created && exited && bps == 2 && ods == 5);
+    CHECK(wx86_bps == 1 && wx86_steps == 2);
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
@@ -1026,8 +1050,21 @@ static void test_breakin_fails(void)
  * event wrote back the registers from before) */
 static DWORD drqueue_ev(DEBUG_EVENT *ev, void *p)
 {
-    if (ev->dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT && !ev->u.UnloadDll.lpBaseOfDll) ++*(int *)p;
-    return 0;
+    int *seen = p;
+    if (ev->dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT && !ev->u.UnloadDll.lpBaseOfDll) ++*seen;
+    if (!is_ods(ev, "late")) return 0;
+    if (++*seen > 3) {   /* it comes again: not with what was set here before, but with what was set since */
+        CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS };
+        HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+        CHECK(GetThreadContext(t, &c) && (c.Dr0 & 0xFFF) != 0x123 && c.Dr0 && (c.Dr7 & 1));
+        CloseHandle(t);
+        return DBG_CONTINUE;
+    }
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS, .Dr0 = 0x10123, .Dr7 = 1 };
+    HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, ev->dwThreadId);
+    CHECK(SetThreadContext(t, &c));
+    CloseHandle(t);
+    return *seen == 3 ? DBG_REPLY_LATER : DBG_CONTINUE;
 }
 static void test_dr_set_before_event(void)
 {
@@ -1036,7 +1073,7 @@ static void test_dr_set_before_event(void)
     CHECK(start_child("child drqueue", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
     if (!pi.hProcess) return;
     DWORD code = debug_loop(&pi, drqueue_ev, &seen);
-    CHECK(seen == 1);
+    CHECK(seen == 4);   /* the DLL's, a string, a string twice */
     CHECK(code == 6);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
@@ -1298,8 +1335,13 @@ static LONG CALLBACK hw_veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     if ((c->Dr6 & 1) && (void *)PC(*c) == hw_target) { hw_hits++; c->EFlags |= 0x10000; return EXCEPTION_CONTINUE_EXECUTION; }   /* RF: run it once */
     if (c->Dr6 & 2) { data_hits++; return EXCEPTION_CONTINUE_EXECUTION; }
-    /* the trap flag with no breakpoint armed: Windows reports the debug registers 0 (no BS; oracle p7.exc.tf_single_step) */
-    if (!(c->Dr7 & 0xFF)) { tf_hits++; CHECK(!(c->EFlags & 0x100) && c->Dr6 == 0); return EXCEPTION_CONTINUE_EXECUTION; }
+    /* the trap flag with no breakpoint armed: Windows reports the debug registers 0 (no BS; oracle p7.exc.tf_single_step). x86, once they were
+     * set: FFFE4FF0 (this very line on 26100, own-tests run5; FFFF4FF0 in p28_sweep277 q1440.hit.*: bit 16 is the processor's) */
+    if (!(c->Dr7 & 0xFF)) {
+        tf_hits++;
+        CHECK(!(c->EFlags & 0x100) && (sizeof(void *) == 8 ? c->Dr6 == 0 : (c->Dr6 | 0x10000) == 0xFFFF4FF0u && c->Dr7 == 0x100));
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static int __attribute__((noinline)) hw_fn(int x) { __asm__ volatile(""); return x + 1; }
@@ -1349,7 +1391,8 @@ static void test_hw_breakpoints(void)
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     /* Dr7 = 0 set while the thread is resumed: nothing is armed, so nothing shows (bug: x64 Dr7 400h, Dr6 FFFF0FF0) */
     CHECK(dbgtest(6, 0, NULL) == 1);
-    CHECK(GetThreadContext(GetCurrentThread(), &g) && !g.Dr6 && !g.Dr7);
+    /* x86, once the registers were set: Dr7 100h, Dr6 FFFF0FF0 (p28_sweep277 q1440.own.set_by_itself.nothing_0) */
+    CHECK(GetThreadContext(GetCurrentThread(), &g) && g.Dr6 == (sizeof(void *) == 8 ? 0 : 0xFFFF0FF0u) && g.Dr7 == (sizeof(void *) == 8 ? 0 : 0x100));
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     /* the trap flag: EXCEPTION_SINGLE_STEP after the next instruction, TF cleared */
 #ifdef _WIN64

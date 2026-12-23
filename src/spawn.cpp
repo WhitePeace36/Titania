@@ -3220,6 +3220,7 @@ void tt_spawn_resume_process(HANDLE h)
     }
 }
 #ifdef __x86_64__
+extern void tt_dr_sanitize(CONTEXT *c);   /* debugapi.cpp */
 namespace {
 struct WOW64_FLOATING_SAVE_AREA_ {
     DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
@@ -3304,11 +3305,13 @@ static void narrow_amd64_to_wow64(WOW64_CONTEXT_ *dst, const CONTEXT &src)
     DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
     dst->ContextFlags = wow64_set_flags_from_amd64(f);
     if (parts & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
-        dst->Dr0 = src.Dr0 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr0;
-        dst->Dr1 = src.Dr1 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr1;
-        dst->Dr2 = src.Dr2 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr2;
-        dst->Dr3 = src.Dr3 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr3;
-        dst->Dr6 = (DWORD)src.Dr6; dst->Dr7 = (DWORD)src.Dr7;
+        alignas(16) CONTEXT s = src;
+        tt_dr_sanitize(&s);   /* as of a 64-bit thread: nothing armed is 0 (recorded q1440.wow.SetThreadContext.*.nothing_0, .nothing_FC00) */
+        dst->Dr0 = s.Dr0 > 0x7FFEFFFFull ? 0u : (DWORD)s.Dr0;
+        dst->Dr1 = s.Dr1 > 0x7FFEFFFFull ? 0u : (DWORD)s.Dr1;
+        dst->Dr2 = s.Dr2 > 0x7FFEFFFFull ? 0u : (DWORD)s.Dr2;
+        dst->Dr3 = s.Dr3 > 0x7FFEFFFFull ? 0u : (DWORD)s.Dr3;
+        dst->Dr6 = (DWORD)s.Dr6; dst->Dr7 = (DWORD)s.Dr7;
     }
     if (parts & 0x01u) {   /* CONTEXT_CONTROL */
         dst->SegCs = 0x23u;
