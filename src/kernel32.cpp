@@ -1166,7 +1166,17 @@ static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
     memcpy(p, &v, sizeof v);
     return TRUE;
 }
-static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
+/* Jumps to the int3 in ntdll's image (loader.cpp: tt_ntdll_dbgbp_pc): the exception's address lies in a system DLL and the next frame is
+ * the program's. (Bug: an int3 of this code, "fatal signal 5 in host code": no handler and no debugger saw it) */
+asm(".text\n.p2align 4\n.globl tt_DebugBreak\n.hidden tt_DebugBreak\n.type tt_DebugBreak, @function\ntt_DebugBreak:\n"
+#ifdef __x86_64__
+    "movq tt_ntdll_dbgbp_pc(%rip), %rax\ntestq %rax, %rax\njz tt_DbgBreakPoint\njmp *%rax\n"
+#else
+    "call 1f\n1: popl %eax\naddl $_GLOBAL_OFFSET_TABLE_+(.-1b), %eax\n"
+    "movl tt_ntdll_dbgbp_pc@GOTOFF(%eax), %eax\ntestl %eax, %eax\njz tt_DbgBreakPoint\njmp *%eax\n"
+#endif
+    ".size tt_DebugBreak, . - tt_DebugBreak\n");
+extern "C" void WINAPI tt_DebugBreak(void);
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */

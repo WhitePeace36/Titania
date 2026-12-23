@@ -1,5 +1,6 @@
 /* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, W19-67, WW6-1, WW6-3 of the bug list).
- * One group per run: dr, modules, harderr, idle, version; log: what TITANIA_DEBUG=2 shall say. "RUN18 CE" is the recording of the module list and of the message box,
+ * One group per run: dr, modules, harderr, idle, version; log: what TITANIA_DEBUG=2 shall say;
+ * break, debugger: rows WWA-2 and WWA-1 (what Windows documents, not recorded). "RUN18 CE" is the recording of the module list and of the message box,
  * "own-tests" what Windows said to the lines of the tests named there. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -348,6 +349,134 @@ static void test_version(void)
     }
 }
 
+/* ---- breakpoints the system's DLLs raise in the program's name (WWA-2), and a debugger's hardware breakpoints (WWA-1) ---- */
+#ifdef _WIN64
+#define PCREG Rip
+#else
+#define PCREG Eip
+#endif
+static void WINAPI own_int3(void) { __asm__ volatile("int3"); }
+static void WINAPI raise_bp(void) { RaiseException(EXCEPTION_BREAKPOINT, 0, 0, NULL); }
+static void (WINAPI *break_fn(int i))(void)
+{
+    static const char *const dll[] = { "kernel32", "kernelbase", "ntdll", "ntdll" }, *const fn[] = { "DebugBreak", "DebugBreak", "DbgBreakPoint", "DbgUserBreakPoint" };
+    return i == 4 ? own_int3 : i == 5 ? raise_bp : (void *)GetProcAddress(GetModuleHandleA(dll[i]), fn[i]);
+}
+static const char *const break_name[] = { "kernel32 DebugBreak", "kernelbase DebugBreak", "DbgBreakPoint", "DbgUserBreakPoint", "the program's int3", "RaiseException(80000003)" };
+static int hits, at_int3, in_system;
+static LONG bp_seen(EXCEPTION_RECORD *r, CONTEXT *c)
+{
+    if (r->ExceptionCode != EXCEPTION_BREAKPOINT) return 0;
+    HMODULE m = NULL;
+    hits++;
+    at_int3 = *(BYTE *)r->ExceptionAddress == 0xCC && c->PCREG == (ULONG_PTR)r->ExceptionAddress;
+    in_system = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, r->ExceptionAddress, &m) && m != GetModuleHandleA(NULL);
+    if (at_int3) c->PCREG++;
+    return 1;
+}
+static LONG CALLBACK bp_veh(EXCEPTION_POINTERS *ep) { return bp_seen(ep->ExceptionRecord, ep->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH; }
+int bp_frame(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, void *disp)   /* a frame's handler */
+{
+    (void)frame; (void)disp;
+    return !(r->ExceptionFlags & 0x66) && bp_seen(r, c) ? 0 /* ExceptionContinueExecution */ : 1;
+}
+void guarded(void (WINAPI *fn)(void));   /* calls fn below a frame whose handler is bp_frame */
+#ifdef _WIN64
+__asm__(".text\n.globl guarded\n.def guarded; .scl 2; .type 32; .endef\n.seh_proc guarded\nguarded:\n\tsubq $40, %rsp\n.seh_stackalloc 40\n.seh_endprologue\n"
+        "\tcall *%rcx\n\tnop\n\taddq $40, %rsp\n\tret\n.seh_handler bp_frame, @except\n.seh_endproc\n");
+#else
+__asm__(".text\n.globl _guarded\n_guarded:\n\tpushl $_bp_frame\n\tpushl %fs:0\n\tmovl %esp, %fs:0\n\tcall *12(%esp)\n\tpopl %fs:0\n\taddl $4, %esp\n\tret\n");
+#endif
+static volatile int went;
+static void __attribute__((noinline)) hw_1(void) { went++; }
+static void __attribute__((noinline)) hw_2(void) { went += 2; }
+static int child(const char *what)
+{
+    SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    if (*what != 'd') { break_fn(atoi(what))(); return 1; }   /* no handler: the process ends */
+    hw_1();
+    OutputDebugStringA("ww");
+    hw_2();
+    break_fn(0)();
+    return went == 3 ? 7 : 1;
+}
+static HANDLE start(const char *what, DWORD flags, PROCESS_INFORMATION *pi)
+{
+    char exe[MAX_PATH], cmd[MAX_PATH + 40];
+    STARTUPINFOA si = { .cb = sizeof si };
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" child %s", exe, what);
+    memset(pi, 0, sizeof *pi);
+    CHECKX(CreateProcessA(exe, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, pi), TRUE);
+    return pi->hProcess;
+}
+static void test_break(void)
+{
+    for (int i = 0; i < 6; i++) {
+        void (WINAPI *fn)(void) = break_fn(i);
+        PROCESS_INFORMATION pi;
+        DWORD code = 0;
+        cur = break_name[i];
+        for (int frame = 0; frame < 2; frame++) {
+            hits = at_int3 = in_system = 0;
+            void *h = frame ? NULL : AddVectoredExceptionHandler(1, bp_veh);
+            if (frame) guarded(fn); else fn();
+            if (h) RemoveVectoredExceptionHandler(h);
+            CHECKX(hits, 1); CHECKX(at_int3, i != 5); CHECKX(in_system, i != 4);
+        }
+        char n[2] = { (char)('0' + i), 0 };
+        if (!start(n, 0, &pi)) continue;
+        CHECKX(WaitForSingleObject(pi.hProcess, 10000), WAIT_OBJECT_0);
+        CHECKX(GetExitCodeProcess(pi.hProcess, &code), TRUE); CHECKX(code, 0x80000003u);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    cur = "-";
+}
+static void set_bp(HANDLE t, int i, ULONG_PTR addr)
+{
+    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS };
+    CHECKX(GetThreadContext(t, &c), TRUE);
+    if (i) c.Dr1 = addr; else c.Dr0 = addr;
+    c.Dr7 |= (ULONG_PTR)1 << (2 * i);
+    CHECKX(SetThreadContext(t, &c), TRUE);
+}
+static void test_debugger(void)
+{
+    PROCESS_INFORMATION pi;
+    DEBUG_EVENT ev;
+    ULONG_PTR f[2] = { (ULONG_PTR)hw_1, (ULONG_PTR)hw_2 };
+    int bps = 0, steps = 0;
+    DWORD code = 0;
+    if (!start("d", DEBUG_ONLY_THIS_PROCESS, &pi)) return;
+    for (int n = 0; n < 500 && WaitForDebugEvent(&ev, 10000); n++) {
+        DWORD go = DBG_CONTINUE;
+        if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+            for (int i = 0; i < 2; i++) f[i] += (ULONG_PTR)ev.u.CreateProcessInfo.lpBaseOfImage - (ULONG_PTR)GetModuleHandleA(NULL);
+            CloseHandle(ev.u.CreateProcessInfo.hFile);
+        } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) CloseHandle(ev.u.LoadDll.hFile);
+        else if (ev.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT) { cur = "set at a string's event"; set_bp(pi.hThread, 1, f[1]); }
+        else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+            const EXCEPTION_RECORD *r = &ev.u.Exception.ExceptionRecord;
+            CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
+            CHECKX(GetThreadContext(pi.hThread, &c), TRUE);
+            if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {   /* 1: the initial one; 2: DebugBreak */
+                CHECKX(c.PCREG, (ULONG_PTR)r->ExceptionAddress + 1);
+                if (!bps++) { cur = "set at the first breakpoint"; set_bp(pi.hThread, 0, f[0]); }
+            } else if (r->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+                CHECKX((ULONG_PTR)r->ExceptionAddress, f[steps & 1]); steps++;
+                c.EFlags |= 0x10000;   /* RF: go on over it */
+                CHECKX(SetThreadContext(pi.hThread, &c), TRUE);
+            } else go = DBG_EXCEPTION_NOT_HANDLED;
+        }
+        CHECKX(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, go), TRUE);
+        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) { code = ev.u.ExitProcess.dwExitCode; break; }
+    }
+    cur = "with a debugger";
+    CHECKX(bps, 2); CHECKX(steps, 2); CHECKX(code, 7);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    cur = "-";
+}
+
 /* each once, or twice where only the first call was logged; tests/run_tests.sh looks for the lines */
 static void test_log(void)
 {
@@ -376,9 +505,11 @@ static void test_log(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*fn)(void); } groups[] = {
-        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version }, { "log", test_log } };
+        { "dr", test_dr }, { "modules", test_modules }, { "harderr", test_harderr }, { "idle", test_idle }, { "version", test_version }, { "log", test_log },
+        { "break", test_break }, { "debugger", test_debugger } };
     int ran = 0;
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 2 && !strcmp(argv[1], "child")) return child(argv[2]);
     for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++)
         if (argc > 1 && !strcmp(argv[1], groups[i].name)) { groups[i].fn(); ran = 1; }
     if (ran && !fails) printf("WW ANSWERS %s OK\n", argv[1]);
