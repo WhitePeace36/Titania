@@ -18,6 +18,7 @@
 #include "util/idn.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -30,6 +31,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <ctype.h>
 #include <deque>
 #include <list>
+#include <memory>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -633,8 +635,8 @@ struct SecBufSnap {
 bool snap_bufdesc(SecBufferDesc *d, SecBufSnap &s, bool need_write, bool allow_empty = false)
 {
     s = {};
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return false;
-    SecBufferDesc hd = *d;
+    SecBufferDesc hd;
+    if (!d || !tt_peek_copy(&hd, d, sizeof hd)) return false;
     if (hd.cBuffers > 64) return false;
     if (!hd.cBuffers) {
         if (!allow_empty) return false;
@@ -644,8 +646,8 @@ bool snap_bufdesc(SecBufferDesc *d, SecBufSnap &s, bool need_write, bool allow_e
     }
     if (!hd.pBuffers) return false;
     size_t bytes = (size_t)hd.cBuffers * sizeof(SecBuffer);
-    if (need_write ? !tt_mem_writable(hd.pBuffers, bytes) : !tt_mem_readable(hd.pBuffers, bytes)) return false;
-    memcpy(s.bufs, hd.pBuffers, bytes);
+    if (need_write && !tt_mem_writable(hd.pBuffers, bytes)) return false;
+    if (!tt_peek_copy(s.bufs, hd.pBuffers, bytes)) return false;
     s.version = hd.ulVersion;
     s.guest = hd.pBuffers;
     s.count = hd.cBuffers;
@@ -655,6 +657,27 @@ int snap_find(const SecBufSnap &s, ULONG type)
 {
     for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == type) return (int)i;
     return -1;
+}
+/* A context's lock (sch_ctx::lock) is a no-suspend region, where an access violation in the program's memory ends the
+ * process: a probe before the access does not help, another thread can free the buffer in between. So nothing under it
+ * touches that memory directly: messages are copied in before and out after it, the handshake uses the copies below. */
+/* the handshake bytes the program passed; false: too long or not readable */
+bool copy_token(const SecBuffer *t, std::vector<uint8_t> &v)
+{
+    if (!t || !t->pvBuffer || t->cbBuffer > (16u << 20) || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
+    v.resize(t->cbBuffer);
+    return tt_peek_copy(v.data(), t->pvBuffer, v.size());
+}
+/* what OpenSSL wants to send, still in the BIO: a buffer that is too small gets it with the next call */
+std::vector<uint8_t> peek_out(BIO *wb)
+{
+    char *p = nullptr;
+    long n = BIO_get_mem_data(wb, &p);
+    return n > 0 ? std::vector<uint8_t>((uint8_t *)p, (uint8_t *)p + n) : std::vector<uint8_t>();
+}
+void put_buf(SecBuffer *g, ULONG type, size_t cb)
+{
+    if (tt_poke(&g->BufferType, type)) tt_poke(&g->cbBuffer, (ULONG)cb);
 }
 SecBuffer *find(SecBufferDesc *d, ULONG type)
 {
@@ -1649,20 +1672,19 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     bool has_in = snap_bufdesc(in, in_s, false);
     int tin_i = has_in ? snap_find(in_s, SECBUFFER_TOKEN) : -1;
     const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
+    std::vector<uint8_t> tok;
+    bool tok_ok = copy_token(tin, tok);
     if (is_new) {
         if (!cr || !cr->ssl_ctx) return SEC_E_INVALID_HANDLE;
         if (!(cr->cred_use & 1u /* SECPKG_CRED_INBOUND */)) return SEC_E_NO_CREDENTIALS;
         if (!newctx) return SEC_E_INVALID_HANDLE;
         if (!tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
         if (!tin || !tin->cbBuffer) return SEC_E_INCOMPLETE_MESSAGE;
-        if (!tin->pvBuffer || tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
-            return SEC_E_INVALID_TOKEN;
+        if (!tok_ok) return SEC_E_INVALID_TOKEN;
         if (!cr->is_dtls) {
             size_t need = 0;
-            if (!complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need)) {
-                if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
-                    in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
-                }
+            if (!complete_records(tok.data(), tok.size(), &need)) {
+                if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
                 return SEC_E_INCOMPLETE_MESSAGE;
             }
         }
@@ -1711,21 +1733,18 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     } else {
         size_t used = 0;
         if (tin && tin->cbBuffer) {
-            if (!tin->pvBuffer || tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
-                return SEC_E_INVALID_TOKEN;
+            if (!tok_ok) return SEC_E_INVALID_TOKEN;
             if (c->is_dtls) {
-                BIO_write(c->rb, tin->pvBuffer, (int)tin->cbBuffer);
+                BIO_write(c->rb, tok.data(), (int)tok.size());
             } else {
                 size_t need = 0;
-                used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+                used = complete_records(tok.data(), tok.size(), &need);
                 if (!used) {
-                    if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
-                        in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
-                    }
+                    if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
                     return SEC_E_INCOMPLETE_MESSAGE;
                 }
-                BIO_write(c->rb, tin->pvBuffer, (int)used);
-                extra = tin->cbBuffer - used;
+                BIO_write(c->rb, tok.data(), (int)used);
+                extra = tok.size() - used;
             }
         }
         ERR_clear_error();
@@ -1748,7 +1767,8 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
             st = (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) ? SEC_I_CONTINUE_NEEDED : SEC_E_ILLEGAL_MESSAGE;
         }
     }
-    size_t pending = BIO_ctrl_pending(c->wb);
+    const std::vector<uint8_t> flight = peek_out(c->wb);
+    size_t pending = flight.size();
     SecBufSnap out_s;
     bool has_out = snap_bufdesc(out, out_s, false);
     int tout_i = has_out ? snap_find(out_s, SECBUFFER_TOKEN) : -1;
@@ -1763,7 +1783,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         }
-        if (tout_was_empty) gtout->BufferType = SECBUFFER_TOKEN;
+        if (tout_was_empty) tt_poke(&gtout->BufferType, (ULONG)SECBUFFER_TOKEN);
         const SecBuffer st_out = out_s.bufs[tout_i];
         if (req & ISC_REQ_ALLOCATE_MEMORY) {
             if (pending) {
@@ -1772,20 +1792,22 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
                     c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
                     return SEC_E_INSUFFICIENT_MEMORY;
                 }
-                int n = BIO_read(c->wb, apv, (int)pending);
-                gtout->pvBuffer = apv;
-                gtout->cbBuffer = n > 0 ? (ULONG)n : 0;
-            } else { gtout->pvBuffer = nullptr; gtout->cbBuffer = 0; }
+                memcpy(apv, flight.data(), pending);
+                BIO_reset(c->wb);
+                tt_poke(&gtout->pvBuffer, apv);
+            } else tt_poke(&gtout->pvBuffer, (void *)nullptr);
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
         } else if (pending > st_out.cbBuffer) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
-            gtout->cbBuffer = (ULONG)pending;
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
             return SEC_E_INSUFFICIENT_MEMORY;
-        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending))) {
+        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending) ||
+                               !tt_poke_copy(st_out.pvBuffer, flight.data(), pending))) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         } else {
-            int n = pending ? BIO_read(c->wb, st_out.pvBuffer, (int)pending) : 0;
-            gtout->cbBuffer = n > 0 ? (ULONG)n : 0;
+            if (pending) BIO_reset(c->wb);
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
         }
     }
     if (BIO_ctrl_pending(c->wb) == 0) {
@@ -1793,12 +1815,8 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra && in_s.count > 1 && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
-        in_s.guest[1].BufferType = SECBUFFER_EXTRA;
-        in_s.guest[1].cbBuffer = (ULONG)extra;
-    }
-    if (attr && tt_mem_writable(attr, sizeof *attr))
-        *attr = (req & 0x0009C5FFu) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u);
+    if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);
+    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
     return st;
 }
 
@@ -1972,9 +1990,50 @@ static bool ntlm_compute_cipher_mac(const uint8_t key[32], uint32_t counter, ULO
     return ok;
 }
 
+/* the DATA buffers of a message in our memory, for the time under the context's lock: load() points s at the copies,
+ * store() writes them back to the program */
+struct ntlm_data {
+    std::unique_ptr<uint8_t[]> mem;
+    void *app[64];
+    static bool copied(const SecBuffer &b) { return btype(b) == SECBUFFER_DATA && !(b.BufferType & 0x80000000u) && b.cbBuffer; }
+    bool load(SecBufSnap &s)
+    {
+        size_t total = 0;
+        for (ULONG i = 0; i < s.count; i++)
+            if (copied(s.bufs[i]) && (s.bufs[i].cbBuffer > 64u * 1024u * 1024u || !s.bufs[i].pvBuffer ||
+                                      !tt::checked_add(total, (size_t)s.bufs[i].cbBuffer, &total))) return false;
+        if (!total) return true;
+        mem.reset(new (std::nothrow) uint8_t[total]);
+        if (!mem) return false;
+        uint8_t *at = mem.get();
+        for (ULONG i = 0; i < s.count; i++) {
+            SecBuffer &b = s.bufs[i];
+            if (!copied(b)) continue;
+            if (!tt_peek_copy(at, b.pvBuffer, b.cbBuffer)) return false;
+            app[i] = b.pvBuffer;
+            b.pvBuffer = at;
+            at += b.cbBuffer;
+        }
+        return true;
+    }
+    bool store(const SecBufSnap &s) const
+    {
+        bool ok = true;
+        for (ULONG i = 0; i < s.count; i++) {
+            const SecBuffer &b = s.bufs[i];
+            if (copied(b) && !(b.BufferType & 0x10000000u)) ok = tt_poke_copy(app[i], b.pvBuffer, b.cbBuffer) && ok;
+        }
+        return ok;
+    }
+};
+
 SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
-    if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;   /* (fixed from here on) */
+    }
     SecBufSnap s;
     if (!snap_bufdesc(d, s, false)) return SEC_E_INVALID_TOKEN;
     int ti = snap_find(s, SECBUFFER_TOKEN);
@@ -1986,11 +2045,18 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     SecBufferDesc sd{ 0, s.count, s.bufs };
     if (!validate_ntlm_data_bufs(&sd, nullptr)) return SEC_E_INVALID_TOKEN;
     (void)qop;
+    ntlm_data data;
+    if (!data.load(s)) return SEC_E_INVALID_TOKEN;
+    uint8_t sig[NTLM_TRAILER_SIZE];
+    auto finish = [&]() -> SECURITY_STATUS {
+        return data.store(s) && tt_poke_copy(tok.pvBuffer, sig, sizeof sig) && tt_poke(&s.guest[ti].cbBuffer, NTLM_TRAILER_SIZE)
+             ? SEC_E_OK : SEC_E_INVALID_TOKEN;
+    };
+    tt::ScopedLock l(c->lock);
     if (c->ntlm_remote) {   /* sealed when SEAL was negotiated, else only signed */
-        uint8_t sig[16];
         SECURITY_STATUS st = nlmp_sign(c, &sd, (c->ntlm_flags & 0x20u) != 0, sig);
-        if (st == SEC_E_OK) { memcpy(tok.pvBuffer, sig, sizeof sig); s.guest[ti].cbBuffer = NTLM_TRAILER_SIZE; }
-        return st;
+        l.unlock();
+        return st == SEC_E_OK ? finish() : st;
     }
     uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
@@ -2013,19 +2079,22 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
     uint8_t mac[32] = {};
     if (ok) ok = ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac);
     if (!ok) { explicit_bzero(mac, sizeof mac); return SEC_E_INVALID_TOKEN; }
-    uint8_t *dst = (uint8_t *)tok.pvBuffer;
-    wr_le32(dst, 1u /* NTLMSSP_MESSAGE_SIGNATURE Version = 1 */);
-    memcpy(dst + 4, mac, 8);
-    wr_le32(dst + 12, counter);
+    l.unlock();
+    wr_le32(sig, 1u /* NTLMSSP_MESSAGE_SIGNATURE Version = 1 */);
+    memcpy(sig + 4, mac, 8);
+    wr_le32(sig + 12, counter);
     explicit_bzero(mac, sizeof mac);
-    s.guest[ti].cbBuffer = NTLM_TRAILER_SIZE;
-    return SEC_E_OK;
+    return finish();
 }
 
 SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQOP)
 {
     (void)pfQOP;
-    if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        if (!(c->ntlm_flags & 0x30u)) return SEC_E_UNSUPPORTED_FUNCTION;   /* (fixed from here on) */
+    }
     SecBufSnap s;
     if (!snap_bufdesc(d, s, false)) return SEC_E_INVALID_TOKEN;
     int ti = snap_find(s, SECBUFFER_TOKEN);
@@ -2033,14 +2102,20 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     const SecBuffer tok = s.bufs[ti];
     if (!tok.pvBuffer) return SEC_E_INVALID_TOKEN;
     if (tok.cbBuffer != NTLM_TRAILER_SIZE) return SEC_E_MESSAGE_ALTERED;
-    if (!tt_mem_readable(tok.pvBuffer, NTLM_TRAILER_SIZE)) return SEC_E_INVALID_TOKEN;
     uint8_t src[NTLM_TRAILER_SIZE];
-    memcpy(src, tok.pvBuffer, sizeof src);
+    if (!tt_peek_copy(src, tok.pvBuffer, sizeof src)) return SEC_E_INVALID_TOKEN;
     if (rd_le32(src) != 1u) return SEC_E_MESSAGE_ALTERED;
     uint32_t counter = rd_le32(src + 12);
     SecBufferDesc sd{ 0, s.count, s.bufs };
     if (!validate_ntlm_data_bufs(&sd, nullptr)) return SEC_E_INVALID_TOKEN;
-    if (c->ntlm_remote) return nlmp_verify(c, &sd, (c->ntlm_flags & 0x20u) != 0, src);
+    ntlm_data data;
+    if (!data.load(s)) return SEC_E_INVALID_TOKEN;
+    tt::ScopedLock l(c->lock);
+    if (c->ntlm_remote) {
+        SECURITY_STATUS st = nlmp_verify(c, &sd, (c->ntlm_flags & 0x20u) != 0, src);
+        l.unlock();
+        return data.store(s) ? st : SEC_E_INVALID_TOKEN;
+    }
     const char *dir = c->ntlm_server ? "C" : "S";
     uint8_t mac[32] = {};
     if (!ntlm_compute_cipher_mac(c->sign_key, counter, seq, dir, &sd, mac)) {
@@ -2066,7 +2141,9 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     }
     if (ok) ok = EVP_DecryptFinal_ex(dc, nullptr, &outl) == 1;
     EVP_CIPHER_CTX_free(dc);
-    return ok ? SEC_E_OK : SEC_E_MESSAGE_ALTERED;
+    l.unlock();
+    if (!ok) return SEC_E_MESSAGE_ALTERED;
+    return data.store(s) ? SEC_E_OK : SEC_E_INVALID_TOKEN;
 }
 
 /* handshake (and shutdown) tokens */
@@ -2168,8 +2245,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         c = ctx_ref(nc);
         TT_TRACE("Schannel: handshake with %s\n", target.c_str());
     }
-    tt::ScopedLock l(c->lock);
-
     SecBufSnap out_s;
     bool has_out = snap_bufdesc(out, out_s, false);
     int alert_i = has_out ? snap_find(out_s, SECBUFFER_ALERT) : -1;
@@ -2183,6 +2258,9 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     bool has_in = snap_bufdesc(in, in_s, false);
     int tin_i = has_in ? snap_find(in_s, SECBUFFER_TOKEN) : -1;
     const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
+    std::vector<uint8_t> tok;
+    bool tok_ok = copy_token(tin, tok);
+    tt::ScopedLock l(c->lock);
     size_t extra = 0;
     SECURITY_STATUS st = SEC_E_OK;
     if (c->pending_out) {
@@ -2202,21 +2280,18 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         } else {
             size_t used = 0;
             if (tin && tin->cbBuffer && tin->pvBuffer && !c->alert_pending) {
-                if (tin->cbBuffer > (16u << 20) || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
-                    return SEC_E_INVALID_TOKEN;
+                if (!tok_ok) return SEC_E_INVALID_TOKEN;
                 if (c->is_dtls) {
-                    BIO_write(c->rb, tin->pvBuffer, (int)tin->cbBuffer);
+                    BIO_write(c->rb, tok.data(), (int)tok.size());
                 } else {
                     size_t need;
-                    used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+                    used = complete_records(tok.data(), tok.size(), &need);
                     if (!used) {
-                        if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {
-                            in_s.guest[1].BufferType = SECBUFFER_MISSING; in_s.guest[1].cbBuffer = (ULONG)need;
-                        }
+                        if (in_s.count > 1 && btype(in_s.bufs[1]) == SECBUFFER_EMPTY) put_buf(&in_s.guest[1], SECBUFFER_MISSING, need);
                         return SEC_E_INCOMPLETE_MESSAGE;
                     }
-                    BIO_write(c->rb, tin->pvBuffer, (int)used);
-                    extra = tin->cbBuffer - used;
+                    BIO_write(c->rb, tok.data(), (int)used);
+                    extra = tok.size() - used;
                 }
             }
             if (c->alert_pending) {
@@ -2261,12 +2336,10 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             }
         }
     }
-    if (!is_new && newctx && newctx != ctx) {
-        if (!tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_PARAMETER;
-        *newctx = c->handle;
-    }
+    if (!is_new && newctx && newctx != ctx && !tt_poke_copy(newctx, &c->handle, sizeof c->handle)) return SEC_E_INVALID_PARAMETER;
     /* output token: what OpenSSL wants to send (also an alert after a failure) */
-    size_t pending = BIO_ctrl_pending(c->wb);
+    const std::vector<uint8_t> flight = peek_out(c->wb);
+    size_t pending = flight.size();
     int tout_i = has_out ? snap_find(out_s, SECBUFFER_TOKEN) : -1;
     bool tout_was_empty = false;
     if (tout_i < 0 && has_out) {
@@ -2279,10 +2352,8 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         }
-        if (tout_was_empty) gtout->BufferType = SECBUFFER_TOKEN;
+        if (tout_was_empty) tt_poke(&gtout->BufferType, (ULONG)SECBUFFER_TOKEN);
         const SecBuffer st_out = out_s.bufs[tout_i];
-        void *written_pv = nullptr;
-        ULONG written_cb = 0;
         if ((req & ISC_REQ_ALLOCATE_MEMORY) || (is_new && !st_out.pvBuffer && st_out.cbBuffer >= pending)) {
             if (pending) {
                 void *apv = out_alloc(pending);
@@ -2290,52 +2361,44 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                     c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
                     return SEC_E_INSUFFICIENT_MEMORY;
                 }
-                int n = BIO_read(c->wb, apv, (int)pending);
-                written_pv = apv;
-                written_cb = n > 0 ? (ULONG)n : 0;
-                gtout->pvBuffer = written_pv;
-                gtout->cbBuffer = written_cb;
-            } else {
-                gtout->pvBuffer = nullptr;
-                gtout->cbBuffer = 0;
-            }
+                memcpy(apv, flight.data(), pending);
+                BIO_reset(c->wb);
+                tt_poke(&gtout->pvBuffer, apv);
+            } else tt_poke(&gtout->pvBuffer, (void *)nullptr);
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
         } else if (pending > st_out.cbBuffer) {
             bool zero_cap = (st_out.cbBuffer == 0);
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
-            gtout->cbBuffer = (ULONG)pending;
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
             return zero_cap ? SEC_E_INSUFFICIENT_MEMORY : SEC_E_BUFFER_TOO_SMALL;
-        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending))) {
+        } else if (pending && (!st_out.pvBuffer || !tt_mem_writable(st_out.pvBuffer, pending) ||
+                               !tt_poke_copy(st_out.pvBuffer, flight.data(), pending))) {
             c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
             return SEC_E_INVALID_TOKEN;
         } else {
-            int n = pending ? BIO_read(c->wb, st_out.pvBuffer, (int)pending) : 0;
-            written_pv = st_out.pvBuffer;
-            written_cb = n > 0 ? (ULONG)n : 0;
-            gtout->cbBuffer = written_cb;
+            if (pending) BIO_reset(c->wb);
+            tt_poke(&gtout->cbBuffer, (ULONG)pending);
         }
-        if (c->is_dtls && !c->dtls_started && written_cb > 0 && written_pv) {
-            c->dtls_hello.assign((const uint8_t *)written_pv, (const uint8_t *)written_pv + written_cb);
+        if (c->is_dtls && !c->dtls_started && pending) {
+            c->dtls_hello = flight;
             c->dtls_retrans_seq = c->dtls_hello.size() > 10 ? c->dtls_hello[10] : 0;
             c->dtls_started = true;
         }
     }
     if (alert_i >= 0 && tt_mem_writable(&out_s.guest[alert_i], sizeof(SecBuffer))) {
-        out_s.guest[alert_i].cbBuffer = 0;
-        if (req & ISC_REQ_ALLOCATE_MEMORY) out_s.guest[alert_i].pvBuffer = nullptr;
+        tt_poke(&out_s.guest[alert_i].cbBuffer, (ULONG)0);
+        if (req & ISC_REQ_ALLOCATE_MEMORY) tt_poke(&out_s.guest[alert_i].pvBuffer, (void *)nullptr);
     }
     if (BIO_ctrl_pending(c->wb) == 0) {
         c->pending_out = false; c->pending_st = SEC_E_OK; c->pending_extra = 0;
     } else {
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
-    if (extra && in_s.count > 1 && tt_mem_writable(&in_s.guest[1], sizeof(SecBuffer))) {   /* bytes past the handshake: the program passes them to DecryptMessage */
-        in_s.guest[1].BufferType = SECBUFFER_EXTRA;
-        in_s.guest[1].cbBuffer = (ULONG)extra;
-    }
+    if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);   /* bytes past the handshake: the program passes them to DecryptMessage */
     /* the ISC_RET_* bits mirror the ISC_REQ_* bits Schannel honours (clients compare them) */
-    if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = (req & 0x0009C5FFu) | 0x8000u /* STREAM */ | (c->is_dtls ? ISC_REQ_DATAGRAM : 0u);
-    if (expiry && tt_mem_writable(expiry, sizeof *expiry))
-        *expiry = (c->is_dtls && is_new) ? 0ll : 0x7FFFFFFFFFFFFFFFll;
+    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x8000u /* STREAM */ | (c->is_dtls ? ISC_REQ_DATAGRAM : 0u)));
+    const int64_t forever = (c->is_dtls && is_new) ? 0ll : 0x7FFFFFFFFFFFFFFFll;
+    if (expiry) tt_poke_copy(expiry, &forever, sizeof forever);
     if (st == SEC_E_OK && c->done && !c->closed) {
         const SSL_CIPHER *ci = SSL_get_current_cipher(c->ssl);
         TT_TRACE("Schannel: %s connected, %s %s\n", c->target.c_str(), SSL_get_version(c->ssl), ci ? SSL_CIPHER_get_name(ci) : "?");
@@ -2347,10 +2410,14 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, co
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
-    tt::ScopedLock l(c->lock);
-    if (!c->done) return SEC_E_INVALID_HANDLE;
     if (c->ntlm) return ntlm_encrypt(c.get(), qop, d, seq);
-    if (c->manual) accept_peer(c.get());
+    ULONG hdr, trl;
+    {
+        tt::ScopedLock l(c->lock);
+        if (!c->done) return SEC_E_INVALID_HANDLE;
+        if (c->manual) accept_peer(c.get());
+        record_overhead(c->ssl, &hdr, &trl);
+    }
     SecBufSnap local_s;
     const SecBufSnap *sp = pre_snap;
     if (sp) {
@@ -2367,40 +2434,44 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, co
     if (hi < 0 || di < 0 || ti < 0) return SEC_E_INVALID_TOKEN;
     const SecBuffer hb = s.bufs[hi], db = s.bufs[di], tb = s.bufs[ti];
     if (!hb.pvBuffer || !tb.pvBuffer || (db.cbBuffer && !db.pvBuffer)) return SEC_E_INVALID_TOKEN;
-    ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
     if (db.cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
     if (hb.cbBuffer < hdr || tb.cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
     if (db.cbBuffer == 0) {
-        s.guest[hi].cbBuffer = 0;
-        s.guest[ti].cbBuffer = 0;
+        tt_poke(&s.guest[hi].cbBuffer, (ULONG)0);
+        tt_poke(&s.guest[ti].cbBuffer, (ULONG)0);
         return SEC_E_OK;
     }
     if (!tt_mem_writable(hb.pvBuffer, hdr) || !tt_mem_writable(tb.pvBuffer, trl) ||
         !tt_mem_writable(db.pvBuffer, db.cbBuffer))
         return SEC_E_INVALID_TOKEN;
-    ERR_clear_error();
-    int r = SSL_write(c->ssl, db.pvBuffer, (int)db.cbBuffer);
-    if (r <= 0) {
-        int e = SSL_get_error(c->ssl, r);
-        char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-        tt_log("Schannel: EncryptMessage: ssl_err=%d %s\n", e, buf);
-        return SEC_E_INTERNAL_ERROR;
+    uint8_t rec[16384 + 512];   /* the plaintext, then the record */
+    if (!tt_peek_copy(rec, db.pvBuffer, db.cbBuffer)) return SEC_E_INVALID_TOKEN;
+    ULONG actual_trl;
+    {
+        tt::ScopedLock l(c->lock);
+        /* the answer to a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) goes out through InitializeSecurityContext, and
+         * before any record made with the new key (bug: it was thrown away here, which ended the connection) */
+        if (BIO_ctrl_pending(c->wb)) return SEC_E_INTERNAL_ERROR;
+        ERR_clear_error();
+        int r = SSL_write(c->ssl, rec, (int)db.cbBuffer);
+        if (r <= 0) {
+            int e = SSL_get_error(c->ssl, r);
+            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+            tt_log("Schannel: EncryptMessage: ssl_err=%d %s\n", e, buf);
+            return SEC_E_INTERNAL_ERROR;
+        }
+        size_t n = BIO_ctrl_pending(c->wb);
+        if (n < (size_t)hdr + db.cbBuffer || n - hdr - db.cbBuffer > tb.cbBuffer || n > sizeof rec) {
+            BIO_reset(c->wb);
+            tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
+            return SEC_E_INTERNAL_ERROR;
+        }
+        actual_trl = (ULONG)(n - hdr - db.cbBuffer);
+        BIO_read(c->wb, rec, (int)n);
     }
-    size_t n = BIO_ctrl_pending(c->wb);
-    if (n < (size_t)hdr + db.cbBuffer || n - hdr - db.cbBuffer > tb.cbBuffer) {
-        BIO_reset(c->wb);
-        tt_log("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
-        return SEC_E_INTERNAL_ERROR;
-    }
-    ULONG actual_trl = (ULONG)(n - hdr - db.cbBuffer);
-    if (actual_trl > trl && !tt_mem_writable(tb.pvBuffer, actual_trl)) {
-        BIO_reset(c->wb);
+    if (!tt_poke_copy(tb.pvBuffer, rec + hdr + db.cbBuffer, actual_trl) || !tt_poke_copy(db.pvBuffer, rec + hdr, db.cbBuffer) ||
+        !tt_poke_copy(hb.pvBuffer, rec, hdr) || !tt_poke(&s.guest[hi].cbBuffer, hdr) || !tt_poke(&s.guest[ti].cbBuffer, actual_trl))
         return SEC_E_INVALID_TOKEN;
-    }
-    BIO_read(c->wb, hb.pvBuffer, (int)hdr); s.guest[hi].cbBuffer = hdr;
-    if (db.cbBuffer) BIO_read(c->wb, db.pvBuffer, (int)db.cbBuffer);
-    if (actual_trl) BIO_read(c->wb, tb.pvBuffer, (int)actual_trl);
-    s.guest[ti].cbBuffer = actual_trl;
     return SEC_E_OK;
 }
 
@@ -2408,11 +2479,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop, c
 {
     ctx_ref c = get_ctx(h);
     if (!c || !d) return SEC_E_INVALID_HANDLE;
-    tt::ScopedLock l(c->lock);
-    if (c->ntlm) {
-        if (!c->done) return SEC_E_INVALID_HANDLE;
-        return ntlm_decrypt(c.get(), d, seq, qop);
-    }
+    if (c->ntlm) return ntlm_decrypt(c.get(), d, seq, qop);
     SecBufSnap local_s;
     const SecBufSnap *sp = pre_snap;
     if (sp) {
@@ -2428,46 +2495,50 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop, c
     uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
     size_t total = s.bufs[di].cbBuffer, need;
     if (total > 64u * 1024u * 1024u || (total && !tt_mem_readable(p, total))) return SEC_E_INVALID_TOKEN;
-    size_t len = first_record(p, total, &need, c->is_dtls);
+    uint8_t rec[16384 + 2048 + 13];   /* the record (the longest TLS allows), then its plaintext */
+    if (!tt_peek_copy(rec, p, std::min<size_t>(total, 13))) return SEC_E_INVALID_TOKEN;
+    size_t len = first_record(rec, total, &need, c->is_dtls);
     if (!len) {
-        for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == SECBUFFER_EMPTY) { s.guest[i].BufferType = SECBUFFER_MISSING; s.guest[i].cbBuffer = (ULONG)need; break; }
+        for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == SECBUFFER_EMPTY) { put_buf(&s.guest[i], SECBUFFER_MISSING, need); break; }
         return SEC_E_INCOMPLETE_MESSAGE;
     }
     if (s.count < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
     if (!tt_mem_writable(p, len)) return SEC_E_INVALID_TOKEN;
-    if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
-    BIO_write(c->rb, p, (int)len);
-    uint8_t plain[16384 + 256];
+    std::vector<uint8_t> oversize(len > sizeof rec ? len : 0);   /* OpenSSL refuses it, after it has seen it */
+    uint8_t *wire = oversize.empty() ? rec : oversize.data();
+    if (!tt_peek_copy(wire, p, len)) return SEC_E_INVALID_TOKEN;
     size_t got = 0;
     SECURITY_STATUS st = SEC_E_OK;
-    for (;;) {
-        ERR_clear_error();
-        int r = SSL_read(c->ssl, plain + got, (int)(sizeof plain - got));
-        if (r > 0) { got += (size_t)r; continue; }
-        int e = SSL_get_error(c->ssl, r);
-        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
-        if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
-        char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-        tt_log("Schannel: DecryptMessage: ssl_err=%d %s\n", e, buf);
-        return SEC_E_DECRYPT_FAILURE;
+    {
+        tt::ScopedLock l(c->lock);
+        if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
+        BIO_write(c->rb, wire, (int)len);
+        for (;;) {
+            ERR_clear_error();
+            int r = SSL_read(c->ssl, rec + got, (int)(sizeof rec - got));
+            if (r > 0) { got += (size_t)r; continue; }
+            int e = SSL_get_error(c->ssl, r);
+            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
+            if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
+            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+            tt_log("Schannel: DecryptMessage: ssl_err=%d %s\n", e, buf);
+            return SEC_E_DECRYPT_FAILURE;
+        }
+        /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
+         * instead of dropping c->wb (which would desynchronize traffic keys). */
+        if (st == SEC_E_OK && SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+            size_t wr = 0;
+            (void)SSL_write_ex(c->ssl, "", 0, &wr);
+        }
+        if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
     }
-    /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
-     * instead of dropping c->wb (which would desynchronize traffic keys). */
-    if (st == SEC_E_OK && SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
-        size_t wr = 0;
-        (void)SSL_write_ex(c->ssl, "", 0, &wr);
-    }
-    if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
     /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
     ULONG hdr = c->is_dtls ? 13u : 5u;
     if (got > len - hdr) got = len - hdr;
-    memmove(p + hdr, plain, got);
-    SecBuffer *b = s.guest;
-    b[0].BufferType = SECBUFFER_STREAM_HEADER; b[0].pvBuffer = p; b[0].cbBuffer = hdr;
-    b[1].BufferType = SECBUFFER_DATA; b[1].pvBuffer = p + hdr; b[1].cbBuffer = (ULONG)got;
-    b[2].BufferType = SECBUFFER_STREAM_TRAILER; b[2].pvBuffer = p + hdr + got; b[2].cbBuffer = (ULONG)(len - hdr - got);
-    if (total > len) { b[3].BufferType = SECBUFFER_EXTRA; b[3].pvBuffer = p + len; b[3].cbBuffer = (ULONG)(total - len); }
-    else { b[3].BufferType = SECBUFFER_EMPTY; b[3].pvBuffer = nullptr; b[3].cbBuffer = 0; }
+    const SecBuffer b[4] = { { hdr, SECBUFFER_STREAM_HEADER, p }, { (ULONG)got, SECBUFFER_DATA, p + hdr },
+                             { (ULONG)(len - hdr - got), SECBUFFER_STREAM_TRAILER, p + hdr + got },
+                             { (ULONG)(total - len), (ULONG)(total > len ? SECBUFFER_EXTRA : SECBUFFER_EMPTY), total > len ? p + len : nullptr } };
+    if (!tt_poke_copy(p + hdr, rec, got) || !tt_poke_copy(s.guest, b, sizeof b)) return SEC_E_INVALID_TOKEN;
     return st;
 }
 
@@ -3283,6 +3354,8 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     if (!tt_mem_writable(gt, sizeof(SecBuffer)) || !tt_mem_writable(tb.pvBuffer, sig_sz))
         return SEC_E_INVALID_TOKEN;
     SecBufferDesc sd = { 0, s.count, s.bufs };
+    ntlm_data data;
+    const bool have = data.load(s);
     uint8_t mac[32] = {}, nsig[NTLM_SIG_SIZE] = {};
     bool dummy_ntlm = false;
     {
@@ -3290,6 +3363,8 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
         if (c->ntlm && !(c->ntlm_flags & 0x30u)) {
             dummy_ntlm = true;
+        } else if (!have) {
+            return SEC_E_INVALID_TOKEN;
         } else if (c->ntlm_remote) {
             SECURITY_STATUS st = nlmp_sign(c.get(), &sd, false, nsig);
             if (st != SEC_E_OK) return st;
@@ -3330,16 +3405,18 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     if (!tb.pvBuffer) return SEC_E_INVALID_TOKEN;
     ULONG sig_sz = c->ntlm ? NTLM_SIG_SIZE : SSPI_SIG_SIZE;
     if (tb.cbBuffer != sig_sz) return SEC_E_MESSAGE_ALTERED;
-    if (!tt_mem_readable(tb.pvBuffer, sig_sz)) return SEC_E_INVALID_TOKEN;
     uint8_t src[SSPI_SIG_SIZE] = {};
-    memcpy(src, tb.pvBuffer, sig_sz);
+    if (!tt_peek_copy(src, tb.pvBuffer, sig_sz)) return SEC_E_INVALID_TOKEN;
     SecBufferDesc sd = { 0, s.count, s.bufs };
+    ntlm_data data;
+    const bool have = data.load(s);
     if (c->ntlm) {
         uint8_t expected[NTLM_SIG_SIZE] = {};
         wr_le32(expected, 1u);
         {
             tt::ScopedLock l(c->lock);
             if (!c->done) return SEC_E_INVALID_HANDLE;
+            if (!have && (c->ntlm_flags & 0x30u)) return SEC_E_INVALID_TOKEN;
             if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), &sd, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
@@ -3359,7 +3436,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     uint8_t mac[32] = {};
     {
         tt::ScopedLock l(c->lock);
-        if (!compute_sspi_mac(c->sign_key, seq, qop, &sd, mac)) {
+        if (!have || !compute_sspi_mac(c->sign_key, seq, qop, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }
@@ -3446,6 +3523,8 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
     if (fFlags & 0x4 /* SECPKG_CONTEXT_EXPORT_TO_KERNEL */) return SEC_E_UNSUPPORTED_FUNCTION;
     if (c->ntlm) return SEC_E_UNSUPPORTED_FUNCTION;
 
+    uint8_t *blob = nullptr;
+    size_t total = 0;
     {
         tt::ScopedLock l(c->lock);
         std::vector<uint8_t> sess_der;
@@ -3460,13 +3539,13 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
             SSL_SESSION_free(s);
         }
         if (c->target.size() > 4096) { wipe_der(); return SEC_E_INTERNAL_ERROR; }
-        size_t total = sizeof(ExportedCtxHdr);
+        total = sizeof(ExportedCtxHdr);
         if (!tt::checked_add(total, c->target.size(), &total) || !tt::checked_add(total, sess_der.size(), &total)) {
             wipe_der();
             return SEC_E_INSUFFICIENT_MEMORY;
         }
 
-        uint8_t *blob = (uint8_t *)out_alloc(total);
+        blob = (uint8_t *)out_alloc(total);
         if (!blob) { wipe_der(); return SEC_E_INSUFFICIENT_MEMORY; }
         ExportedCtxHdr hdr = {};
         memcpy(hdr.magic, "TTEX", 4);
@@ -3483,9 +3562,9 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         if (!c->target.empty()) { memcpy(blob + off, c->target.data(), c->target.size()); off += c->target.size(); }
         if (!sess_der.empty()) { memcpy(blob + off, sess_der.data(), sess_der.size()); off += sess_der.size(); }
         wipe_der();
-        pPackedContext->pvBuffer = blob;
-        pPackedContext->cbBuffer = (ULONG)total;
     }
+    pPackedContext->pvBuffer = blob;
+    pPackedContext->cbBuffer = (ULONG)total;
 
     if (fFlags & 0x2 /* SECPKG_CONTEXT_EXPORT_DELETE_OLD */)
         tt_DeleteSecurityContext(h);

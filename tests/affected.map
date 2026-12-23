@@ -8968,3 +8968,6 @@ tests/dirwatch_ext.py          ^Directory change notifications\b
 src/webservices_channel.cpp      ^test_ws_tls_duplex_1440\b
 tests/tls_duplex.py              ^test_ws_tls_duplex_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
+src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
+tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b
+src/util/guest_copy.h            ^(test_schannel_fault_1440)\b

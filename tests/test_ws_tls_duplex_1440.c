@@ -6,6 +6,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <wincrypt.h>
+#define SECURITY_WIN32
+#include <security.h>
+#include <schannel.h>
 #include <webservices.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,6 +207,102 @@ static void coalesced(void)
     closesocket(l);
 }
 
+/* secur32: a message encrypted between DecryptMessage's SEC_I_RENEGOTIATE for a KeyUpdate and the InitializeSecurityContext
+ * that sends the answer (another thread's, say) threw the answer away: the connection was dead */
+static SOCKET g_s;
+static CtxtHandle g_ctx;
+static BOOL seal_send(const char *what, SECURITY_STATUS *st)
+{
+    SecPkgContext_StreamSizes sz;
+    char buf[1024];
+    QueryContextAttributesW(&g_ctx, SECPKG_ATTR_STREAM_SIZES, &sz);
+    int n = (int)strlen(what);
+    memcpy(buf + sz.cbHeader, what, n);
+    SecBuffer b[4] = { { sz.cbHeader, SECBUFFER_STREAM_HEADER, buf }, { n, SECBUFFER_DATA, buf + sz.cbHeader },
+                       { sz.cbTrailer, SECBUFFER_STREAM_TRAILER, buf + sz.cbHeader + n }, { 0, SECBUFFER_EMPTY, NULL } };
+    SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+    *st = EncryptMessage(&g_ctx, 0, &d, 0);
+    return *st == SEC_E_OK && send(g_s, buf, b[0].cbBuffer + n + b[2].cbBuffer, 0) > 0;
+}
+static SECURITY_STATUS step(CredHandle *cred, BOOL first, BYTE *in, DWORD *n)   /* one InitializeSecurityContext; what is left stays in in[] */
+{
+    SecBuffer ib[2] = { { *n, *n ? SECBUFFER_TOKEN : SECBUFFER_EMPTY, *n ? in : NULL }, { 0, SECBUFFER_EMPTY, NULL } }, ob = { 0, SECBUFFER_TOKEN, NULL };
+    SecBufferDesc di = { SECBUFFER_VERSION, 2, ib }, dn = { SECBUFFER_VERSION, 1, &ob };
+    ULONG attr;
+    TimeStamp ts;
+    SECURITY_STATUS st = InitializeSecurityContextW(cred, first ? NULL : &g_ctx, (WCHAR *)L"127.0.0.1",
+                                                    ISC_REQ_STREAM | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_CONFIDENTIALITY, 0, 0, first ? NULL : &di, 0, &g_ctx, &dn, &attr, &ts);
+    if (st == SEC_E_INCOMPLETE_MESSAGE) return st;
+    if (ob.cbBuffer) { send(g_s, ob.pvBuffer, ob.cbBuffer, 0); FreeContextBuffer(ob.pvBuffer); }
+    DWORD extra = ib[1].BufferType == SECBUFFER_EXTRA ? ib[1].cbBuffer : 0;
+    memmove(in, in + *n - extra, extra);
+    *n = extra;
+    return st;
+}
+static void key_update(int port)
+{
+    static const char req[] = "POST /duplex/2/8 HTTP/1.1\r\nContent-Length: 10\r\n\r\n<Q>a</Req>";
+    static BYTE in[70000];
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((USHORT)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    SCHANNEL_CRED sc = { .dwVersion = SCHANNEL_CRED_VERSION, .grbitEnabledProtocols = 0x2000 /* SP_PROT_TLS1_3_CLIENT */,
+                         .dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS };
+    CredHandle cred;
+    TimeStamp ts;
+    DWORD n = 0, tmo = 5000;
+    int updates = 0, r;
+    BOOL ended = FALSE;
+    static char text[70000];
+    size_t tl = 0;
+    g_s = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(g_s, SOL_SOCKET, SO_RCVTIMEO, (char *)&tmo, sizeof tmo);
+    CHECK(!connect(g_s, (struct sockaddr *)&a, sizeof a), "connect");
+    SECURITY_STATUS st = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, &ts), e;
+    CHECK(st == SEC_E_OK, "credentials %#lx", (unsigned long)st);
+    st = step(&cred, TRUE, in, &n);
+    while (st == SEC_I_CONTINUE_NEEDED || st == SEC_E_INCOMPLETE_MESSAGE) {
+        if (!n || st == SEC_E_INCOMPLETE_MESSAGE) {
+            if ((r = recv(g_s, (char *)in + n, 16384, 0)) <= 0) break;
+            n += r;
+        }
+        st = step(&cred, FALSE, in, &n);
+    }
+    CHECK(st == SEC_E_OK, "TLS 1.3 handshake %#lx", (unsigned long)st);
+    if (st != SEC_E_OK) return;
+    CHECK(seal_send(req, &e), "first request %#lx", (unsigned long)e);
+    while (!ended) {
+        SecBuffer b[4] = { { n, SECBUFFER_DATA, in } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+        st = n ? DecryptMessage(&g_ctx, &d, 0, NULL) : SEC_E_INCOMPLETE_MESSAGE;
+        if (st == SEC_E_INCOMPLETE_MESSAGE) {
+            if ((r = recv(g_s, (char *)in + n, 16384, 0)) <= 0) break;
+            n += r;
+            continue;
+        }
+        if (st != SEC_E_OK && st != SEC_I_RENEGOTIATE) break;
+        DWORD extra = 0;
+        for (int i = 0; i < 4; i++) {
+            if (b[i].BufferType == SECBUFFER_DATA && b[i].cbBuffer && tl + b[i].cbBuffer < sizeof text) { memcpy(text + tl, b[i].pvBuffer, b[i].cbBuffer); tl += b[i].cbBuffer; }
+            if (b[i].BufferType == SECBUFFER_EXTRA) extra = b[i].cbBuffer;
+        }
+        memmove(in, in + n - extra, extra);
+        n = extra;
+        text[tl] = 0;
+        if (st == SEC_I_RENEGOTIATE) {
+            DWORD none = 0;
+            if (!updates++) seal_send(req, &e);   /* (the server is told of two requests: this one must not go out) */
+            CHECK(e != SEC_E_OK || updates > 1, "a message overtook the answer to a KeyUpdate");
+            SECURITY_STATUS s2 = step(&cred, FALSE, in, &none);
+            CHECK(s2 == SEC_E_OK, "InitializeSecurityContext after a KeyUpdate %#lx", (unsigned long)s2);
+            if (updates == 2) CHECK(seal_send(req, &e), "second request %#lx", (unsigned long)e);
+        }
+        ended = updates >= 2 && strstr(text, ">2</Rep>") && strstr(strstr(text, ">7</Rep>") ? strstr(text, ">7</Rep>") : "", ">2</Rep>");
+    }
+    CHECK(updates == 2 && ended, "after %d KeyUpdates: the server did not confirm the second request, %#lx", updates, (unsigned long)st);
+    DeleteSecurityContext(&g_ctx);
+    FreeCredentialsHandle(&cred);
+    closesocket(g_s);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) return 2;
@@ -232,6 +331,7 @@ int main(int argc, char **argv)
         blocked(p13, 1);
         half_sent(p13);
         coalesced();
+        key_update(p13);
     }
     CertCloseStore(root, 0);
     if (!g_fail) printf("test_ws_tls_duplex_1440: all OK\n");
