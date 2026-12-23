@@ -577,7 +577,13 @@ int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
  * and an explicit broadcast destination still needs it (bcast_denied; Wine sock.c test_broadcast). */
 int tt_ws2::sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n)
 {
-    if (s->family != AF_INET || s->type != SOCK_DGRAM) return host_connect(fd, a, n);
+    if (s->family != AF_INET || s->type != SOCK_DGRAM) {
+        int rc = host_connect(fd, a, n);
+        /* a full AF_UNIX backlog fails at once, blocking or not (Win11 26100 sweep115: WSAENOBUFS). EAGAIN would tell the
+         * program WSAEWOULDBLOCK, a connect under way, although nothing is (TCP: the host ran out of something) */
+        if (rc < 0 && errno == EAGAIN && s->type == SOCK_STREAM) errno = ENOBUFS;
+        return rc;
+    }
     tt::ScopedLock l(s->m);
     auto host_bc = [fd](int on) { setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on); };
     if (s->so_broadcast || s->connected_bcast) host_bc(0);
@@ -2304,6 +2310,11 @@ static bool stream_require_connected(tt_sock *s, int fd)
     }
     return st == ST_CONNECTED;
 }
+/* a send with tolen bytes of address has somewhere to go */
+bool tt_ws2::send_connected(tt_sock *s, int fd, socklen_t tolen)
+{
+    return s->type == SOCK_STREAM ? stream_require_connected(s, fd) : tolen || __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == ST_CONNECTED;
+}
 /* Fast zero-allocation overlapped send: attempts an inline non-blocking sendmsg on stack iovecs when
  * s->wq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->wq is non-empty.
  * For SOCK_DGRAM with empty wq, sends outside s->m (caller's sref pins fd) so concurrent UDP
@@ -2313,7 +2324,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                            WSAOV *ov, void *cb, DWORD *bytes, bool cb_ex)
 {
     if (!bufs_ok(bufs, n, s)) {
-        if (!stream_require_connected(s, s->o->u.file.fd)) set_wsa(WSAENOTCONN);   /* checked before the array (Win11 26100) */
+        if (!send_connected(s, s->o->u.file.fd, tolen)) set_wsa(WSAENOTCONN);   /* checked before the array (Win11 26100) */
         return SOCKET_ERROR;
     }
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }

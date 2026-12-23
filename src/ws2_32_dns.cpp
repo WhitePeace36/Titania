@@ -538,16 +538,20 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
     if (flags & 0x10) f |= NI_DGRAM;
     f |= NI_NUMERICSERV;
-    bool want_h = host && hl, want_s = serv && sl;
+    bool want_s = serv && sl;
     bool db_serv = want_s && !(flags & 0x08);   /* a service name comes from Windows' services database below, not the host's */
-    char h[NI_MAXHOST], sv[NI_MAXSERV];
-    if (want_h || !db_serv)
-        if (int r = getnameinfo((sockaddr *)&ss, n, want_h ? h : nullptr, want_h ? sizeof h : 0, db_serv || !want_s ? nullptr : sv, db_serv || !want_s ? 0 : sizeof sv, f)) { int e = eai_to_wsa(r); set_wsa(e); return e; }
+    char sv[NI_MAXSERV];
+    if ((host && hl) || !db_serv)
+        if (int r = getnameinfo((sockaddr *)&ss, n, host, hl, db_serv || !want_s ? nullptr : sv, db_serv || !want_s ? 0 : sizeof sv, f)) { int e = eai_to_wsa(r); set_wsa(e); return e; }
     if (db_serv)
         if (int e = serv_port_name(((sockaddr_in *)&ss)->sin_port, flags & 0x10, sv, sizeof sv)) { set_wsa(e); return e; }   /* (sin6_port: same offset) */
-    /* a text that does not fit: ERROR_INSUFFICIENT_BUFFER, and the buffer holds its first characters without a NUL (Win11 26100) */
-    auto put = [](char *out, DWORD cap, const char *s) { size_t len = strlen(s) + 1; memcpy(out, s, std::min<size_t>(len, cap)); return len <= cap; };
-    if ((want_h && !put(host, hl, h)) || (want_s && !put(serv, sl, sv))) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
+    if (want_s) {
+        /* a service that does not fit: ERROR_INSUFFICIENT_BUFFER, and the buffer holds its first characters without a NUL
+         * (Win11 26100; a short host buffer is not recorded and fails as before) */
+        size_t len = strlen(sv) + 1;
+        memcpy(serv, sv, std::min<size_t>(len, sl));
+        if (len > sl) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
+    }
     set_wsa(0);   /* Windows clears it on success (bug: an earlier call's error stayed) */
     return 0;
 }
@@ -975,7 +979,7 @@ static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
 /* WSAAsyncGetXByY: the lookup runs on a native thread; the result is copied into the caller's
  * buffer and wMsg posted with wParam = the task handle, lParam = WSAMAKEASYNCREPLY(size, error)
  * (WSAENOBUFS: the size needed, nothing copied). The buffer is only looked at then: a bad one still gives a task
- * handle (Win11 26100, whose worker faults on it; here WSAEFAULT arrives). After a successful WSACancelAsyncRequest neither
+ * handle (Win11 26100, whose worker then crashes the program; here the task ends with WSAEFAULT instead). After a successful WSACancelAsyncRequest neither
  * happens. */
 namespace {
 struct async_req {

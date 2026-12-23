@@ -1456,15 +1456,15 @@ static void select_large_and_timeval(void)
     tv.tv_sec = 0; tv.tv_usec = 100000;
     r = select(0, NULL, (fd_set *)&ws, NULL, &tv);
     CHECK(r == N && ws.fd_count == N && __WSAFDIsSet(socks[79], (fd_set *)&ws) != 0);
-    /* a negative timeval is no infinite wait: negative seconds are over at once without an error (Win11 26100,
-     * test_opt_ws2_select_1440:143), negative microseconds alone fail with WSAEINVAL */
+    /* a negative timeval is no infinite wait: { -1, 0 } is over at once without an error (Win11 26100,
+     * test_opt_ws2_select_1440:143), the others fail with WSAEINVAL */
     static const struct timeval bad_tvs[] = {
         { -1, 0 }, { 0, -1 }, { -1, -1 }, { INT_MIN, 0 }, { 0, INT_MIN }, { -5, 500000 }
     };
     for (unsigned i = 0; i < sizeof bad_tvs / sizeof *bad_tvs; i++) {
         fd_set r1; FD_ZERO(&r1); FD_SET(socks[1], &r1);
         struct timeval btv = bad_tvs[i];
-        if (btv.tv_sec < 0) { DWORD t = GetTickCount(); CHECK(select(0, &r1, NULL, NULL, &btv) == 0 && !r1.fd_count && GetTickCount() - t < 1000); }
+        if (i == 0) { DWORD t = GetTickCount(); CHECK(select(0, &r1, NULL, NULL, &btv) == 0 && !r1.fd_count && GetTickCount() - t < 1000); }
         else EXPECT_ERR(select(0, &r1, NULL, NULL, &btv), WSAEINVAL);
     }
     /* huge positive timeval must not overflow 32-bit ms into negative/infinite or WSAEINVAL */

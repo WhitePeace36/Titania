@@ -3631,6 +3631,7 @@ src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow
 src/ws2_32_ext.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|.Device.Afd|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1150_go_afunix_acceptex)\b
 src/ws2_32_ws1.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_sock.cpp       ^wave_1150_go_afunix_acceptex\b
 src/file.cpp              ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_path.cpp         ^(files|wave_1136_llvm_openssl_curl_parity|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_reparse.cpp      ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
