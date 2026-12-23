@@ -1887,6 +1887,50 @@ static void x_acm_remove_open(void)
     close = acmDriverClose(had, 0);
     CHECK(!id && of == h && !close && !acmDriverRemove(h, 0), "acmDriverID %u, acmDriverClose %u", id, close);
 }
+/* ... from the moment DRV_OPEN returned, also while another DRV_OPEN goes on; and inside the waited-for call the driver answers
+ * (bug: MMSYSERR_INVALHANDLE until acmDriverRemove gave up, and the DRV_CLOSE of an acmDriverClose got lost) */
+static HANDLE g_acm_inside, g_acm_go;
+static __thread int t_acm_first, t_acm_second;
+static LONG g_acm_closes;
+static MMRESULT g_acm_nested;
+static LRESULT CALLBACK acm_two_opens(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
+{
+    static ACMDRIVERDETAILSW d;
+    (void)a; (void)b;
+    if (m == 3 && t_acm_first) { SetEvent(g_acm_inside); WaitForSingleObject(g_acm_go, 5000); }
+    if (m == 3 && t_acm_second) {
+        CHECK(!soon_ms(acm_remove, 100), "acmDriverRemove during DRV_OPEN: %ld", (long)R->other_ret);
+        d.cbStruct = sizeof d;
+        g_acm_nested = acmDriverDetailsW(h, &d, 0);
+    }
+    if (m == 4 && id == 7) InterlockedIncrement(&g_acm_closes);
+    return m == 0x600A ? MMSYSERR_NOERROR : m == 0x4001 ? 77 : m == 3 && t_acm_second ? 7 : 1;
+}
+static DWORD WINAPI acm_first_open(void *p) { HACMDRIVER d = NULL; MMRESULT r; (void)p; t_acm_first = 1; r = acmDriverOpen(&d, g_acm, 0); return r ? r : acmDriverClose(d, 0); }
+static void x_acm_open_used(void)
+{
+    HACMDRIVER had = NULL;
+    HANDLE t;
+    MMRESULT open, close;
+    LRESULT said;
+    LONG closes;
+    DWORD c = 99;
+    int i;
+    g_acm_inside = CreateEventW(NULL, FALSE, FALSE, NULL); g_acm_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_two_opens, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+    t = CreateThread(NULL, 0, acm_first_open, NULL, 0, NULL);
+    CHECK(!WaitForSingleObject(g_acm_inside, 3000), "the first DRV_OPEN");
+    t_acm_second = 1;
+    open = acmDriverOpen(&had, g_acm, 0);
+    said = acmDriverMessage(had, 0x4001, 0, 0);
+    close = acmDriverClose(had, 0);
+    closes = g_acm_closes;
+    CHECK(!open && !g_acm_nested && said == 77 && !close && closes == 1, "acmDriverOpen %u, acmDriverDetails inside %u, acmDriverMessage %ld, acmDriverClose %u with %ld DRV_CLOSE", open, g_acm_nested, (long)said, close, closes);
+    for (i = 0; i < 200 && !R->other_back; i++) Sleep(10);
+    CHECK(R->other_back && R->other_ret == MMSYSERR_ALLOCATED, "acmDriverRemove while the first DRV_OPEN goes on: back %ld, %ld", R->other_back, (long)R->other_ret);
+    SetEvent(g_acm_go);
+    CHECK(!WaitForSingleObject(t, 3000) && GetExitCodeThread(t, &c) && !c && !acmDriverRemove(g_acm, 0), "the first acmDriverOpen: %lu", c);
+}
 static void x_close_ip(void)
 {
     g_raise = 2;
@@ -2089,7 +2133,9 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "jump_create_api", x_jump_create_api }, { "jump_filter", x_jump_filter }, { "jump_finally", x_jump_finally }, { "jump_many", x_jump_many },
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
-    { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
+    { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
+    
+    { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },
