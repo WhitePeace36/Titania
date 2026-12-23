@@ -231,6 +231,7 @@ static int open_file(std::u16string want, OFSTRUCT_ *ofs, UINT mode)
         if (mode & OF_PARSE) {
             ofs->cBytes = sizeof *ofs; ofs->fFixedDisk = 1; ofs->nErrCode = 0;
             strcpy(ofs->szPathName, path);
+            tt_set_last_error(0);
             return 0;
         }
         strcpy(ofs->szPathName, path);

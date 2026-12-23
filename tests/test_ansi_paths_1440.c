@@ -7,8 +7,9 @@
  *  - LZOpenFile turns to the packed name only when the plain one is not there, and never to make it (DUP-10, ANSI3-3; run17 sweep215 lzopen)
  *  - OpenFile, LZOpenFile and GetExpandedName with a folder or name outside the ANSI code page: never the file its best fit names
  *  - device names: the answers of Windows 11 26100 for links, moves, folders, deletes (run4 sweep116 devnames, run6 sweep119
- *    devfile, run17 sweep215 devname: the whole table), and no file of that name (DUP-13)
- *  - ReplaceFile: a backup that is one of the two files, however it is written, or a replacement on another volume loses nothing
+ *    devfile, run17 sweep215 devname: the whole table, run18 sweep222), and no file of that name (DUP-13)
+ *  - ReplaceFile: a backup that is one of the two files, however it is written or reached, or a replacement on another volume loses
+ *    nothing
  * run_tests.sh runs it under the ANSI code pages 1252, 932, 936 and UTF-8 (TITANIA_LOCALE, TITANIA_ACP), as a user whose name
  * is not ASCII either.
  */
@@ -240,6 +241,14 @@ static void t_lz_table(void)
         CHECK(packed && !(gone && !plain) ? holds(x_, "PACKED") : !there(x_), "%s, mode %x: lzx.tx_ afterwards", t[i / 6].what, m);
         DeleteFileW(x); DeleteFileW(x_);
     }
+    /* OF_PARSE only names x.txt, and the last error is 0 (run18 sweep222 lzopenw.*.OF_PARSE) */
+    for (int i = 0; i < 3; i++) {
+        OFSTRUCT of;
+        memset(&of, 0x55, sizeof of);
+        SetLastError(77);
+        int h = i == 0 ? OpenFile("C:\\lzx.txt", &of, OF_PARSE) : i == 1 ? LZOpenFileA("C:\\lzx.txt", &of, OF_PARSE) : LZOpenFileW((WCHAR *)x, &of, OF_PARSE);
+        CHECK(h == 0 && GetLastError() == 0 && of.nErrCode == 0 && of.cBytes == sizeof of && !strcmp((char *)of.szPathName, A(x)), "OF_PARSE, %d: %d, error %lu", i, h, GetLastError());
+    }
 }
 
 /* ---- DUP-13: a device's name never becomes a file */
@@ -255,13 +264,15 @@ static int listed(const WCHAR *folder, const WCHAR *file)
     FindClose(h);
     return hit;
 }
-enum { LINK, SYMLINK, SHMKDIR, BACKUP, DEL, RMDIR, FROM, ONTO, MKDIR, ATTRS };
+enum { LINK, SYMLINK, SHMKDIR, BACKUP, DEL, RMDIR, FROM, ONTO, MKDIR, ATTRS, QUERY, DELAY_ONTO, DELAY_FROM, GONE, NOWHERE };
 #define KEPT 77             /* the last error from before */
 #define ANY 0xFFFFFFFF      /* not recorded on Windows: no error code is expected */
 static void t_devices(void)
 {
     static const char *const what[] = { "CreateHardLinkW", "CreateSymbolicLinkW", "SHCreateDirectoryExW", "ReplaceFileW (backup)", "DeleteFileW",
-        "RemoveDirectoryW", "MoveFileExW from", "MoveFileExW onto", "CreateDirectoryW", "SetFileAttributesW" };
+        "RemoveDirectoryW", "MoveFileExW from", "MoveFileExW onto", "CreateDirectoryW", "SetFileAttributesW",
+        "GetFileAttributesExW", "MoveFileExW DELAY_UNTIL_REBOOT onto", "MoveFileExW DELAY_UNTIL_REBOOT from D\\NUL onto", "MoveFileExW to NULL from missing",
+        "MoveFileExW to NULL from" };
     /* names with a '\' in front: in the folder, where only nul is a device; the others alone, from the current folder */
     static const struct { BYTE call; const WCHAR *n; BOOL ok; DWORD err; BOOL made; } t[] = {
         { LINK, L"\\NUL", 0, 17 }, { LINK, L"nul", 0, 17 }, { LINK, L"con", 0, 87 }, { LINK, L"aux", 0, 2 }, { LINK, L"com1", 0, 2 },
@@ -279,10 +290,23 @@ static void t_devices(void)
         { MKDIR, L"\\nul", 1, KEPT }, { MKDIR, L"nul", 1, KEPT }, { MKDIR, L"conin$", 1, KEPT }, { MKDIR, L"con", 0, 267 }, { MKDIR, L"aux", 0, 267 },
         { MKDIR, L"com1", 0, 267 }, { MKDIR, L"lpt1", 0, 267 }, { MKDIR, L"\\con", 1, KEPT, 1 }, { MKDIR, L"nul.txt", 1, KEPT, 1 },
         { ATTRS, L"\\nul", 0, 1 },
+        /* run18 sweep222 win32.*, move.*, crt.*.rename.to.D-missing-nul */
+        { ATTRS, L"nul", 0, 1 }, { ATTRS, L"con", 0, 87 }, { ATTRS, L"conin$", 0, 1 }, { ATTRS, L"conout$", 0, 1 }, { ATTRS, L"prn", 0, 2 },
+        { ATTRS, L"aux", 0, 2 }, { ATTRS, L"com7", 0, 2 }, { ATTRS, L"\\con", 0, 2 }, { ATTRS, L"\\missing\\nul", 0, 3 },
+        { QUERY, L"nul", 0, 87 }, { QUERY, L"\\nul", 0, 87 }, { QUERY, L"con", 0, 87 }, { QUERY, L"conin$", 0, 1 }, { QUERY, L"conout$", 0, 1 },
+        { QUERY, L"prn", 0, 2 }, { QUERY, L"aux", 0, 2 }, { QUERY, L"com7", 0, 2 }, { QUERY, L"\\con", 0, 2 }, { QUERY, L"\\missing\\nul", 0, 3 },
+        { DEL, L"conout$", 0, 5 }, { DEL, L"prn", 0, 2 }, { DEL, L"com7", 0, 2 }, { DEL, L"\\missing\\nul", 0, 3 },
+        { RMDIR, L"conin$", 0, 5 }, { RMDIR, L"conout$", 0, 5 }, { RMDIR, L"prn", 0, 2 }, { RMDIR, L"com7", 0, 2 }, { RMDIR, L"\\missing\\nul", 0, 3 },
+        { FROM, L"conin$", 0, 5 }, { FROM, L"conout$", 0, 5 }, { FROM, L"prn", 0, 2 }, { FROM, L"com7", 0, 2 }, { FROM, L"\\missing\\nul", 0, 3 }, { FROM, L"\\missing\\con", 0, 3 }, { FROM, L"\\missing\\nul.txt", 0, 3 },
+        { ONTO, L"\\missing\\nul", 0, 183 }, { ONTO, L"com7", 0, 183 }, { ONTO, L"conout$", 0, 183 },
+        { DELAY_ONTO, L"\\nul", 0, 183 }, { DELAY_ONTO, L"nul", 0, 183 }, { DELAY_ONTO, L"com7", 0, 183 },
+        { DELAY_FROM, L"\\nul", 0, 183 }, { DELAY_FROM, L"nul", 0, 183 }, { DELAY_FROM, L"com7", 0, 183 }, { DELAY_FROM, L"\\new", 0, 87 },
+        { GONE, L"\\gone", 0, 2 }, { NOWHERE, L"other", 0, 3, 1 }, { NOWHERE, L"\\nul", 0, 87 },
     };
-    WCHAR r[MAX_PATH], s[MAX_PATH], sub[MAX_PATH], other[MAX_PATH], moved[MAX_PATH], d[MAX_PATH];
+    WCHAR r[MAX_PATH], s[MAX_PATH], sub[MAX_PATH], other[MAX_PATH], moved[MAX_PATH], d[MAX_PATH], nul[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA fa = { 0 };
     wcscpy(r, in_dir(L"replaced")); wcscpy(s, in_dir(L"replacement"));
-    wcscpy(sub, in_dir(L"dev\\")); wcscpy(other, in_dir(L"dev\\other")); wcscpy(moved, in_dir(L"dev\\moved"));
+    wcscpy(sub, in_dir(L"dev\\")); wcscpy(other, in_dir(L"dev\\other")); wcscpy(moved, in_dir(L"dev\\moved")); wcscpy(nul, in_dir(L"dev\\nul"));
     CHECK(CreateDirectoryW(sub, NULL) && SetCurrentDirectoryW(sub), "a folder: %lu", GetLastError());
     put(r, "old", 3); put(s, "newer", 5);
     for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
@@ -302,6 +326,10 @@ static void t_devices(void)
         case ONTO: ok = MoveFileExW(other, d, MOVEFILE_REPLACE_EXISTING); break;
         case MKDIR: ok = CreateDirectoryW(d, NULL); break;
         case ATTRS: ok = SetFileAttributesW(d, FILE_ATTRIBUTE_HIDDEN); break;
+        case QUERY: ok = GetFileAttributesExW(d, GetFileExInfoStandard, &fa); break;
+        case DELAY_ONTO: ok = MoveFileExW(other, d, MOVEFILE_DELAY_UNTIL_REBOOT); break;
+        case DELAY_FROM: ok = MoveFileExW(nul, d, MOVEFILE_DELAY_UNTIL_REBOOT); break;
+        case GONE: case NOWHERE: ok = MoveFileExW(d, NULL, 0); break;
         }
         DWORD e = GetLastError();
         CHECK(!ok == !t[i].ok && (e == t[i].err || (t[i].err == ANY && (e != KEPT || t[i].call == SHMKDIR))), "%s %ls: %d, error %lu, not %d, %lu", what[t[i].call], t[i].n ? n : L"itself", ok, e, t[i].ok, t[i].err);
@@ -326,7 +354,6 @@ static void t_devices(void)
         CHECK(!ReplaceFileW(i ? r : moved, i ? moved : s, d, 0, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND, "ReplaceFileW, %s missing, backup NUL: %lu", i ? "replacement" : "replaced file", GetLastError());
     }
     SetCurrentDirectoryW(L"C:\\");
-    WIN32_FILE_ATTRIBUTE_DATA fa = { 0 };
     CHECK(GetFileAttributesExW(r, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == 3 && there(s), "ReplaceFileW moved files and failed");
 }
 
@@ -417,21 +444,23 @@ static void t_new_names(void)
     SetCurrentDirectoryW(L"C:\\");
 }
 /* ---- ReplaceFile loses no contents: the backup is one of the two files under any spelling (RH-20, ANSI3-1), or a file is on another volume
- * (ANSI3-2). Recorded: 1176 for the replaced file itself, 1175 for a stream name (run2 sweep113 link, run17 sweep215 names), 1176 and 1175 for
- * the other volume; 1175 for the replacement as its own backup and 1176 for the other spellings follow from them. */
+ * (ANSI3-2), or the backup is what a link leads to that stands for one of the files (ANSI4-1). Recorded: every spelling and the backups that are
+ * another link (run18 sweep222 backup), 1176 and 1175 for the other volume (run2 sweep113). The codes for ANSI4-1 follow from them. */
 static void t_replace_itself(void)
 {
     static const WCHAR far_file[] = L"Z:\\dev\\shm\\tt_ansi_paths_far";
-    WCHAR D[MAX_PATH], lk[MAX_PATH], r[MAX_PATH], s[MAX_PATH], b[MAX_PATH], full[2][MAX_PATH], link[2][MAX_PATH], b2[MAX_PATH];
+    WCHAR D[MAX_PATH], lk[MAX_PATH], r[MAX_PATH], s[MAX_PATH], b[MAX_PATH], full[4][MAX_PATH], link[2][MAX_PATH], b2[MAX_PATH], t2[MAX_PATH];
     wcscpy(D, in_dir(L"itself\\")); wcscpy(lk, in_dir(L"itself_link"));
     CHECK(CreateDirectoryW(D, NULL) && SetCurrentDirectoryW(D) && CreateSymbolicLinkW(lk, L"itself", 3), "folders: %lu", GetLastError());
     for (int i = 0; i < 2; i++) {
         swprintf(full[i], MAX_PATH, L"%ls%ls", D, i ? L"old" : L"there");
+        swprintf(full[2 + i], MAX_PATH, L"\\\\?\\%ls", full[i]);
         swprintf(link[i], MAX_PATH, L"%ls\\%ls", lk, i ? L"old" : L"there");
     }
     wcscpy(r, full[0]); wcscpy(s, full[1]);
     const struct { const WCHAR *backup; DWORD err; } t[] = {
         { L"there", 1176 }, { L"THERE", 1176 }, { L".\\there", 1176 }, { full[0], 1176 }, { link[0], 1176 }, { L"there::$DATA", 1175 }, { L"there:x", 1175 },
+        { L"there ", 1176 }, { full[2], 1176 }, { L"old ", 1175 }, { full[3], 1175 },
         { L"old", 1175 }, { L"OLD", 1175 }, { L".\\old", 1175 }, { full[1], 1175 }, { link[1], 1175 }, { L"old::$DATA", 1175 }, { L"old:x", 1175 },
     };
     for (int i = 0; i < (int)(sizeof t / sizeof *t); i++) {
@@ -441,11 +470,35 @@ static void t_replace_itself(void)
         CHECK(!ok && GetLastError() == t[i].err, "backup %ls: %d, error %lu, not %lu", t[i].backup, ok, GetLastError(), t[i].err);
         CHECK(holds(r, "THERE") && holds(s, "OLD") && only(D, NULL), "backup %ls: contents are lost", t[i].backup);
     }
-    /* another link of the replaced file is another name: the backup */
-    put(r, "THERE", 5); put(s, "OLD", 3);
+    /* another link of the replaced file, then of the replacement, is another name: the backup */
     swprintf(b, MAX_PATH, L"%lsother", D);
-    CHECK(CreateHardLinkW(b, r, NULL), "CreateHardLinkW: %lu", GetLastError());
-    CHECK(ReplaceFileW(r, s, b, 0, NULL, NULL) && holds(r, "OLD") && holds(b, "THERE") && !there(s), "backup is another link: %lu", GetLastError());
+    for (int i = 0; i < 4; i++) {
+        const WCHAR *of = i & 1 ? s : r;
+        put(r, "THERE", 5); put(s, "OLD", 3);
+        DeleteFileW(b);
+        CHECK(i & 2 ? CreateSymbolicLinkW(b, of, 2) : CreateHardLinkW(b, of, NULL), "link %d: %lu", i, GetLastError());
+        CHECK(ReplaceFileW(r, s, b, 0, NULL, NULL) && holds(r, "OLD") && holds(b, "THERE") && !there(s) && only(D, L"other"), "backup is another link, %d: %lu", i, GetLastError());
+    }
+    DeleteFileW(b);
+    /* one of the two files is a link, and the backup is what it leads to; then a link on the way there. "other" holds the contents */
+    wcscpy(b2, in_dir(L"via")); swprintf(t2, MAX_PATH, L"%lsother", D);
+    for (int i = 0; i < 4; i++) {
+        const WCHAR *l = i & 1 ? s : r;
+        DeleteFileW(r); DeleteFileW(s); DeleteFileW(b2);
+        put(r, "THERE", 5); put(s, "OLD", 3);
+        DeleteFileW(l);
+        put(t2, i & 1 ? "OLD" : "THERE", i & 1 ? 3 : 5);
+        CHECK(CreateSymbolicLinkW(b2, t2, 2) && CreateSymbolicLinkW(l, i & 2 ? b2 : t2, 2), "links: %lu", GetLastError());
+        SetLastError(KEPT);
+        BOOL ok = ReplaceFileW(r, s, i & 2 ? b2 : t2, 0, NULL, NULL);
+        CHECK(!ok && GetLastError() == (i & 1 ? 1175 : 1176), "backup is behind the link %ls: %d, error %lu", i & 1 ? L"old" : L"there", ok, GetLastError());
+        CHECK(holds(r, "THERE") && holds(s, "OLD") && holds(t2, i & 1 ? "OLD" : "THERE") && holds(b2, i & 1 ? "OLD" : "THERE") && only(D, L"other"), "backup is behind the link %ls: contents are lost", i & 1 ? L"old" : L"there");
+    }
+    DeleteFileW(r); DeleteFileW(s); DeleteFileW(b2); DeleteFileW(t2);
+    /* an empty backup name (not recorded, the answer stays as it was) */
+    put(r, "THERE", 5); put(s, "OLD", 3);
+    SetLastError(KEPT);
+    CHECK(!ReplaceFileW(r, s, L"", 0, NULL, NULL) && GetLastError() == 3 && holds(r, "THERE") && holds(s, "OLD"), "an empty backup name: %lu", GetLastError());
     /* the replacement, then the backup on another volume; the older backup stays */
     put(r, "THERE", 5); put(b, "BAK", 3); put(far_file, "FAR", 3);
     SetLastError(KEPT);

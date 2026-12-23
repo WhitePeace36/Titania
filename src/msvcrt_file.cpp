@@ -1,5 +1,6 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "util/dos_device.h"
 #include "util/filetime.h"
 #include <sys/xattr.h>
 
@@ -43,14 +44,14 @@ static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w 
  * ERROR_PATH_NOT_FOUND. The read-only attribute: no write bit, or READONLY in user.DOSATTRIB (read only for mode 2 on a
  * writable file). A directory only has to exist: the UCRT's rule; VC6-era msvcrt.dll failed mode 2 on a directory with
  * the READONLY attribute, which on Windows only marks a customised folder (deliberately not copied). A symlink is
- * followed (a dangling one is missing). A device ("NUL"): msvcrt.dll says it exists, the UCRT EINVAL (GetFileAttributesEx
- * refuses it; Windows 11 26100, run6 sweep119 devfile). */
+ * followed (a dangling one is missing). A device ("NUL"): msvcrt.dll says it exists, the UCRT gives the error of
+ * GetFileAttributesEx (Windows 11 26100, run18 sweep222 crt). */
 static int u8_access(const char *p, int m, bool ucrt)
 {
     if (!p) return crt_null();
     int saved = errno;
     char dev[8];
-    if (int k = tt_path_device(p, dev)) return k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(ERROR_PATH_NOT_FOUND) : ucrt ? crt_dosmaperr(ERROR_INVALID_PARAMETER) : 0;
+    if (int k = tt_path_device(p, dev)) return ucrt || k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(tt_device_error(p, TT_DEV_QUERY)) : 0;
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (!u || stat(u, &st)) {
