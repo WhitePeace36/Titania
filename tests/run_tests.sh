@@ -3957,7 +3957,8 @@ run "test_fix_services_1440 sessions (no CPU time after start, stop, crash, dele
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi
-run "test_disk_full_1440 lock (an ESE database belongs to one process, also after saves, until it detaches it or is killed; read-only copies; a create without RENAME_NOREPLACE)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh lock excl
+run "test_disk_full_1440 lock (an ESE database belongs to one process, also after saves, until it detaches it or is killed; read-only copies)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh lock
+run "test_disk_full_1440 excl (JetCreateDatabase without RENAME_NOREPLACE and without links, two threads that attach at once, a database on an SMB share)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh excl
 run "test_disk_full_1440 sets (property sets in a stream without room, IPropertyStore::SetValue, PropStgNameToFmtId)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh sets
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_disk_full_1440 full (every Jet call that saves, IPropertySetStorage::Create and a stream that grows on a full disk: an error, the old file stays, the next save has everything)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh full

@@ -1,7 +1,7 @@
 /* What cannot be saved is reported and leaves the old content (tests/disk_full.sh):
  *   lock DIR       an ESE database belongs to one process: a second one gets JET_errFileAccessDenied, also after saves (which put a
  *                  new file there), until the first detaches it or is killed; read-only copies side by side
- *   excl DIR       JetCreateDatabase where renameat2 has no RENAME_NOREPLACE (norename.so)
+ *   excl DIR       with norename.so: JetCreateDatabase without RENAME_NOREPLACE, two threads that attach at once, an SMB share
  *   sets           property sets in a stream with too little room, IPropertyStore::SetValue; PropStgNameToFmtId as recorded
  *   full DIR       ESE databases and property sets in DIR, a file system of 1 MB
  *   drivers DIR    SetupCopyOEMInf with catroot and DriverStore\FileRepository on file systems of 256 KB */
@@ -191,14 +191,22 @@ static void test_lock(void)
     CHECK(others() == 0, "files left behind");
 }
 
+static DWORD WINAPI attach_too(void *p) { return (DWORD)op(*(J *)p, 'a'); }
 static void test_excl(void)
 {
-    J inst, ses = 0; ULONG d = 0;
+    J inst, ses = 0, ses2 = 0; ULONG d = 0; HANDLE h; DWORD r = 99; LONG e; WCHAR below[MAX_PATH];
     DeleteFileW(db); inst = start(L"tdf_x", &ses);
     IS(JetCreateDatabaseW(ses, db, NULL, &d, 0), 0); table(ses, d, TRUE);
     IS(JetTerm(inst), 0); inst = start(L"tdf_y", &ses);
     IS(JetCreateDatabaseW(ses, db, NULL, &d, 0), -1201 /* JET_errDatabaseDuplicate */); IS(op(ses, 'a'), 0); IS(rows(ses), 0);
-    IS(JetTerm(inst), 0); CHECK(others() == 0, "files left behind");
+    IS(op(ses, 'i'), 0); IS(op(ses, 'i'), 0); IS(rows(ses), 2); IS(op(ses, 'd'), 0);
+    wsprintfW(below, L"%s\\x.edb", db); IS(JetAttachDatabaseW(ses, below, 0), NOTFOUND);   /* below a file */
+    /* two threads of one instance at once: one attaches it, the other one finds it attached */
+    IS(JetBeginSessionW(inst, &ses2, NULL, NULL), 0);
+    h = CreateThread(NULL, 0, attach_too, &ses2, 0, NULL); e = op(ses, 'a');
+    CHECK(WaitForSingleObject(h, 20000) == WAIT_OBJECT_0, "the other thread hangs"); GetExitCodeThread(h, &r); CloseHandle(h);
+    CHECK((e == 0 && r == 1007) || (e == 1007 && r == 0), "attached at once: %ld and %ld", e, (LONG)r);
+    IS(rows(ses2), 2); IS(JetTerm(inst), 0); CHECK(others() == 0, "files left behind");
 }
 
 /* ================================================================== full: a real file system without room */
@@ -243,7 +251,8 @@ static void full_ese(void)
     fill(f); free(was); was = content(db, &n); IS(op(ses, 'i'), FULL); IS(JetTerm(inst), FULL);
     is = content(db, &m); CHECK(n == m && !memcmp(was, is, n), "JetTerm: the old file has changed (%lu, now %lu bytes)", n, m); free(is); free(was);
     DeleteFileW(f);
-    inst = start(L"tdf_g", &ses); IS(op(ses, 'a'), 0); IS(rows(ses), 3); IS(JetTerm(inst), 0); DeleteFileW(db);
+    inst = start(L"tdf_g", &ses); IS(op(ses, 'a'), 0); IS(rows(ses), 3);
+    IS(op(ses, 'd'), 0); IS(JetTerm(inst), 0); DeleteFileW(db);
 }
 /* a stream that would outgrow the mini stream (4096 bytes) keeps what it has */
 static void full_stream(void)

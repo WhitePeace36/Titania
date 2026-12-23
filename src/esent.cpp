@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -543,9 +544,18 @@ static LONG jet_err_from_errno(int e)
 
 static LONG keep_err(LONG a, LONG b) { return a < 0 ? a : b; }
 
+static bool on_smb(int fd)
+{
+    struct statfs s;
+    return !fstatfs(fd, &s) && ((uint32_t)s.f_type == 0xFF534D42u || (uint32_t)s.f_type == 0xFE534D42u);
+}
+static int open_null() { return open("/dev/null", O_RDWR | O_CLOEXEC); }
+
 /* A database belongs to one process at a time (its rows are kept in memory, a save writes the whole file): an flock on
  * the file itself, which goes with the process. LOCK_SH: attached for reading only. JET_errFileAccessDenied: another
- * instance has it, here or in another process. A file system without flock: fd is open, nothing is locked. */
+ * instance has it, here or in another process. A file system without flock: fd is open, nothing is locked.
+ * On an SMB share a lock keeps this process from reading the file as well, and an open file cannot be replaced: there fd
+ * is /dev/null, nothing is locked. */
 [[nodiscard]] static LONG db_file_lock(const std::string &path, int op, int &fd)
 {
     for (int tries = 0;; tries++) {
@@ -553,7 +563,12 @@ static LONG keep_err(LONG a, LONG b) { return a < 0 ? a : b; }
         while (fd < 0 && errno == EINTR);
         if (fd < 0 && errno != ENOENT && op != LOCK_SH)   /* (a write-protected file can be locked too) */
             fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-        if (fd < 0) return errno == ENOENT ? JET_errFileNotFound : jet_err_from_errno(errno);
+        if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? JET_errFileNotFound : jet_err_from_errno(errno);
+        if (on_smb(fd)) {
+            close(fd);
+            fd = open_null();
+            return fd < 0 ? jet_err_from_errno(errno) : JET_errSuccess;
+        }
         if (tt_flock_eintr_blocked(fd, op | LOCK_NB) && errno == EWOULDBLOCK) {
             close(fd);
             fd = -1;
@@ -612,8 +627,13 @@ static void db_io_release(const std::shared_ptr<DbIoState> &io)
         else err = n < 0 ? errno : EIO;
     }
     if (!err && fdatasync(fd) != 0) err = errno;
-    if (held) flock(fd, LOCK_EX | LOCK_NB);   /* before others can see it by its name */
-    else if (close(fd) != 0 && !err) err = errno;
+    if (held && !on_smb(fd)) {
+        (void)tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);   /* before others can see it by its name */
+    } else {
+        if (close(fd) != 0 && !err) err = errno;
+        fd = held ? open_null() : -1;
+        if (held && fd < 0 && !err) err = errno;
+    }
     if (!err) {
         if (excl) {
             if (renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0) {
@@ -730,13 +750,12 @@ struct PendingDbSave {
     }
     if (db->io) {
         tt::ScopedLock sl(db->io->state_mu);
-        if (db->io->saving.under_way || db->io->save_gen > db->io->flushed_gen)
-            waits.push_back(db->io);
+        if (db->io->saving.under_way) waits.push_back(db->io);   /* (a save that failed has set db->dirty) */
     }
     return JET_errSuccess;
 }
 
-/* Perform durable disk I/O off g_ese_lock under per-unix_path io_lock (never nests with g_ese_lock). */
+/* Perform durable disk I/O off g_ese_lock under per-unix_path io_lock (io_lock is never taken inside g_ese_lock). */
 [[nodiscard]] LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
 {
     LONG first_err = JET_errSuccess;
@@ -1640,33 +1659,30 @@ static WINAPI LONG tt_JetAttachDatabase2W(ULONG_PTR sesid, const WCHAR *szFilena
     db->attached = true;
     db->read_only = (grbit & JET_bitDbReadOnly_) != 0;
     db->io = io;
-    LONG err = JET_errSuccess;
-    {
-        tt::ScopedLock io_lk(io->io_lock);
-        if (io->held >= 0) {
-            err = JET_errDatabaseSharingViolation;   /* attached in this process */
-        } else {
-            err = db_file_lock(unix_path, db->read_only ? LOCK_SH : LOCK_EX, io->held);
-            if (err == JET_errSuccess) err = load_database_from_disk(unix_path, *db);
-            if (err != JET_errSuccess) db_file_unlock(io->held);
-            io->owner = inst_h;
-            io->shared = db->read_only;
+    tt::ScopedLock io_lk(io->io_lock);   /* until the database is in the list: another thread finds both or neither */
+    bool taken = io->held >= 0;          /* attached in this process */
+    if (!taken) {
+        LONG err = db_file_lock(unix_path, db->read_only ? LOCK_SH : LOCK_EX, io->held);
+        if (err == JET_errSuccess) err = load_database_from_disk(unix_path, *db);
+        if (err != JET_errSuccess) {
+            db_file_unlock(io->held);
+            return err;
         }
+        io->owner = inst_h;
+        io->shared = db->read_only;
     }
-    if (err != JET_errSuccess && err != JET_errDatabaseSharingViolation) return err;
-
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = nullptr;
         EseSession *ses = find_session(sesid, &inst);
-        if (err != JET_errSuccess)   /* by this instance: another thread was faster */
-            return ses && inst->databases.count(key) ? JET_wrnDatabaseAttached : err;
+        if (taken)   /* by this instance: another thread was faster */
+            return ses && inst->databases.count(key) ? JET_wrnDatabaseAttached : JET_errDatabaseSharingViolation;
         if (ses) {
             inst->databases[key] = db;
             return JET_errSuccess;
         }
     }
-    db_io_release(io);   /* the session ended meanwhile */
+    db_file_unlock(io->held);   /* the session ended meanwhile */
     return JET_errInvalidSesid;
 }
 
