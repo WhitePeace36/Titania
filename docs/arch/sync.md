@@ -129,10 +129,12 @@ for a second (it recalibrates in the first frame after every resume). What follo
   The CRTs' `time()`, and msvcrt.dll's `_ftime`, read the page too; the UCRT's `_ftime` is exact.
 - An absolute due time (waitable and pool timers, the timeouts of waits) is reached when the page's
   SystemTime is: `tt_kuser_until_100ns` says how long that takes, `tt_kuser_reach` is the end of a
-  wait. The program never reads a time before the one it waited for. Relative ones: CLOCK_MONOTONIC.
-  The kernel's clock shows a tick always about as long after its own time, less than a tick; that is
-  learned, so a wait sleeps once (1.01 times, measured) and ends 1.3 ms after its due time on average:
-  0.5 ms to the tick and here 0.7 ms until it is shown.
+  wait. The program never reads a time before the one it waited for, and no file it makes then is older
+  (Windows, sweep260: 0 of 1800 and 0 of 200). Relative ones: CLOCK_MONOTONIC.
+  The wait ends exactly, before the kernel's tick shows that time, so the page's SystemTime goes up to the
+  due time by hand, and `files_reach` makes Linux (6.13 and newer) stamp files from there on, 5 us for
+  each wait. On older kernels the wait lasts until the tick is shown, 1.3 ms on average; how long after
+  its own time that is, is learned, so the wait looks for it once and not every 50 us.
 - The time stamp counter as clock: steered every ms by at most 500 ppm. Is it 1 ms ahead all the same,
   or 1 ms behind twice in 5 s (once: a short suspend, QPC jumps to the kernel's clock), its rate is
   wrong. Ahead, QPC runs at half speed until the kernel's clock has caught up, 2 ms. If Linux still has

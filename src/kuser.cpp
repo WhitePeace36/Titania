@@ -411,19 +411,31 @@ static void raise_system_time(uint64_t t)
 /* t, the stamp of a file, is after the page's SystemTime (util/file_stamp.h). One after the exact time was set by hand, or
  * by another computer: not ours to follow */
 __attribute__((noinline, cold)) void tt_kuser_stamp_ahead(uint64_t t) { if (t <= tt_now_ft100()) raise_system_time(t); }
+/* No file made from now on is older than ft, a time that is over: Linux (6.13 and newer) stamps none before the last exact
+ * stamp it gave, and gives an exact one when the last was looked at and is of the same tick. false: it does not */
+static bool files_reach(uint64_t ft)
+{
+    static const int fd = memfd_create("titania-stamp", MFD_CLOEXEC);
+    struct stat s;
+    for (int i = 0; i < 4 && !fchmod(fd, 0600) && !fstat(fd, &s); i++) if (tt_unix_timespec_to_ft100(s.st_ctim) >= ft) return true;
+    return false;
+}
 /* How long (100 ns) until the SystemTime a program reads is at the absolute due time ft; 0: it is. Windows signals a timer
  * and ends a wait in the tick that reaches the due time, so the program never reads an earlier one afterwards (recorded: 0 of
- * 60). Bug: the exact clock decided, and the page was up to a few ms behind it. */
+ * 1800), and no file is older (0 of 200). Bugs: the exact clock decided, and the page was up to a few ms behind it; then every
+ * wait took until the kernel's next tick was shown, 1.3 ms, now only where files would be older. */
 WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft)
 {
-    uint64_t t = filetime_now(), tick = tick_100ns();
-    if (t > tt_kuser_system_time()) raise_system_time(t);
+    uint64_t now = tt_now_ft100(), t = filetime_now(), tick = tick_100ns();
+    if (now < ft) return ft - now;
+    if (tt_kuser_system_time() >= ft) return 0;
+    raise_system_time(t < ft && files_reach(ft) ? ft : t);
     if (tt_kuser_system_time() >= ft) return 0;
     if (!tick || t >= ft) return ft > t ? ft - t : 1;
     /* The kernel's clock goes on in whole ticks and shows one up to a whole tick after its own time, always about as late: every
      * look narrows that down. 50 us for the tick to be served. Bug: a look every 50 us, 11 for each wait */
     static uint32_t shown_late;
-    uint64_t now = tt_now_ft100(), off = now > t ? now - t : 0, late = __atomic_load_n(&shown_late, __ATOMIC_RELAXED), least = tick / 3;
+    uint64_t off = now > t ? now - t : 0, late = __atomic_load_n(&shown_late, __ATOMIC_RELAXED), least = tick / 3;
     if (off < 2 * tick && (off < late || off > late + tick)) {   /* (more: interrupted between the two clocks) */
         late = off < late ? off : off - tick;
         __atomic_store_n(&shown_late, (uint32_t)late, __ATOMIC_RELAXED);
