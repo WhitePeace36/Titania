@@ -70,7 +70,12 @@ if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
         what="read-only $l lock files"; export TITANIA_PREFIX="$T/ro$l"; cp -a "$fulldir" "$TITANIA_PREFIX"
         [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
         mount --bind "$TITANIA_PREFIX" "$TITANIA_PREFIX" && mount -o remount,ro,bind "$TITANIA_PREFIX" || { fail=1; echo "$what: mount"; }
-        serve 9; ask 9 "su New" 13; ask 9 "gu Old" 1; ask 9 "gu New" e0000002; ask 9 "sm New" 13; ask 9 "gm Old" 1; quit 9
+        serve 9; ask 9 "su New" 13; ask 9 "gu Old" 1; ask 9 "gu New" e0000002; ask 9 "sm New" 13; ask 9 "gm Old" 1
+        ask 9 Fu 0; ask 9 "du Sub" 13; ask 9 "Su Z:$4/f/saved.dat" 0; ask 9 Wu 0; step base
+        # writable again while the process runs: its changes are saved, reach the others, and theirs reach its watch
+        mount -o remount,rw,bind "$TITANIA_PREFIX"; ask 9 "su Later" 0; ask 9 "sm Later" 0; ask 9 "wu" 0; step get Later
+        serve 8; ask 8 "gm Later" 1; ask 9 "su Newer" 0; ask 8 "gu Newer" 1
+        ask 9 Wu 0; tell 9 wu; sleep 0.5; ask 8 "su Other" 0; expect 9 wu 0; quit 8; quit 9
         step base; ! grep 'cannot \(lock\|read\)' "$T/err" || fail=1
         quiet; umount "$TITANIA_PREFIX"; rm -rf "$TITANIA_PREFIX"
     done
@@ -95,8 +100,8 @@ P="$T/pfx" n=0
 fresh() {
     n=$((n + 1)); export TITANIA_PREFIX="$T/pfx$n"; L="$TITANIA_PREFIX/user.reg.log"
     mkdir "$TITANIA_PREFIX"; cp -al "$P/drive_c" "$TITANIA_PREFIX" || fail=1
-    for e in "$P"/* "$P"/.[!.]*; do
-        [ "$e" = "$P/drive_c" ] || [ ! -e "$e" ] || cp -a "$e" "$TITANIA_PREFIX" || fail=1
+    for p in "$P"/* "$P"/.[!.]*; do
+        [ "$p" = "$P/drive_c" ] || [ ! -e "$p" ] || cp -a "$p" "$TITANIA_PREFIX" || fail=1
     done
 }
 
@@ -127,9 +132,14 @@ step base
 if [ "$(id -u)" != 0 ]; then for l in with without; do
     what="no write access, $l lock files"; fresh; step set Logged; [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
     chmod a-w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
-    serve 8; ask 8 "su New" 5; ask 8 "gu Logged" 1; ask 8 "gu New" e0000002; quit 8; step base
+    serve 8; ask 8 "su New" 5; ask 8 "gu Logged" 1; ask 8 "gu New" e0000002; ask 8 "sm New" 5
+    ask 8 Fu 0; ask 8 "du Sub" 5; ask 8 "Su Z:$T/f/saved.dat" 0; step base
     ! grep 'cannot read' "$T/err" || fail=1
+    : >"$T/on"; serve 9 $faults REGFAULT=n:.reg.lock; ask 9 "gu Logged" 1
     chmod u+w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
+    # writable again while the processes run (9: with NFS's locks)
+    ask 8 "su Later" 0; ask 8 "sm Later" 0; ask 9 "su Nfs" 0; ask 9 "sm Nfs" 0; ask 8 "gm Nfs" 1; quit 8; quit 9; rm "$T/on"
+    step get Later; step get Nfs; step base
 done; fi
 
 # a compaction killed between the new snapshot and its log: a process that runs on must not write to the old log
@@ -202,8 +212,11 @@ quit 8; quit 9; serve 8; ask 8 "X Z:$T/f/x.dat" 0
 for v in One Two Three Four Old; do ask 8 "gx $v" 1; done
 ask 8 "dx Sub" 2; ask 8 "dx KeyWithALongNameThatStays" 2; quit 8
 # a log that cannot be read while the snapshot can: no query parses the snapshot
+rchar() { sed -n 's/^rchar: //p' /proc/$1/io; }
 what="queries without the log"; fresh; serve 9; ask 9 "sm First" 0; : >"$T/on"; serve 8 $faults REGFAULT=o:system.reg.log:5
-ask 8 "qm Old" 0; rm "$T/on"; ask 8 "gm Old" 1; ask 8 "gm First" 1; quit 8; quit 9
+was=$(rchar $pid8); ask 8 "qm Old" 0; now=$(rchar $pid8); size=$(stat -c %s "$TITANIA_PREFIX/system.reg")
+[ $((now - was)) -lt $((50 * size)) ] || { fail=1; echo "$what: 500 queries read $((now - was)) bytes, the snapshot has $size"; }
+rm "$T/on"; ask 8 "gm Old" 1; ask 8 "gm First" 1; quit 8; quit 9
 # a tree change that fails because another process holds the lock is taken back from files that may be half written: they are
 # read again when the lock is free
 what="undone without the lock"; fresh; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300; ask 8 "su First" 0
@@ -216,6 +229,14 @@ what="no descriptors"; fresh; serve 8 $faults REGFAULT=x:user.reg.lock; ask 8 "s
 what="no flock"; fresh; : >"$T/on"
 for e in 37 95 38 22; do serve 8 $faults REGFAULT=f:.reg.lock:$e; ask 8 "su E$e" 0; ask 8 "sm E$e" 0; quit 8; step get E$e; done
 serve 8 $faults REGFAULT=f:.reg.lock:5; ask 8 "su E5" 3f8; quit 8; rm "$T/on"; step base
+# nor is one of these four while another process holds the lock, or after this one had it
+for e in 37 22; do
+    what="flock fails while held, errno $e"; fresh; serve 9; serve 8 $faults REGFAULT=f:user.reg.lock:$e TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=5000
+    exec 7>>"${L%.log}.lock"; flock 7; cp "$L" "$T/log"
+    tell 8 "su Held"; sleep 0.5; : >"$T/on"; expect 8 "su Held" 3f8; ask 8 "su After" 3f8
+    cmp "$L" "$T/log" || { fail=1; echo "$what: the log was changed"; }
+    exec 7>&-; rm "$T/on"; ask 8 "su Free" 0; ask 9 "gu Free" 1; ask 9 "gu Held" e0000002; quit 8; quit 9
+done
 # without the lock nothing is written
 what="no lock"; fresh; : >"$T/on"; serve 8 $faults REGFAULT=o:user.reg.lock:24
 ask 8 "su Unlocked" 3f8; rm "$T/on"; ask 8 "su Locked" 0; ask 8 "gu Unlocked" e0000002; step get Locked; quit 8

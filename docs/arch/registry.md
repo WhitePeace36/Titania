@@ -39,17 +39,18 @@ could not be read is tried again with every call, without parsing the snapshot f
 | Operation | ENOENT | EACCES | EMFILE, EIO and others |
 |---|---|---|---|
 | snapshot, `<log>.new`: open, stat, read | a new hive; no unfinished compaction | `load_err`: reads answer from memory, changes fail, the next call tries again | the same |
-| log: open, stat, fstat, read | a new log with the snapshot's epoch | also EROFS: opened read-only: read, changes fail with 5 or 19 (`log_ro`) | `load_err`; nothing is cut off or replaced |
-| `<hive>.lock`: open, flock | `lock_err` (`--check-prefix`: nobody writes) | also EROFS: opened read-only, which is enough for flock; no lock file: nobody writes, so reads need no lock, and changes fail with the code they have with one | `lock_err`: nothing is written or taken over without the lock; a first load reads without it, and again as soon as it has it |
+| log: open, stat, fstat, read | a new log with the snapshot's epoch | also EROFS: opened read-only: read, changes fail with 5 or 19 (`log_ro`), and each one tries again to open it for writing | `load_err`; nothing is cut off or replaced |
+| `<hive>.lock`: open, flock | `lock_err` (`--check-prefix`: nobody writes) | also EROFS: opened read-only, which is enough for flock; no lock file: nobody writes, so reads need no lock, and changes fail with the code they have with one. EBADF from flock (NFS: no exclusive lock through a read-only descriptor): opened again | `lock_err`: nothing is written or taken over without the lock; a first load reads without it, and again as soon as it has it |
 | log: append, cut back | - | changes fail | the change fails and is taken back |
 | compaction: write, rename the snapshot | - | the files stay as they were, tried again when the log has grown by another MiB | the same |
 | compaction: rename or open the new log | - | `load_err`; the next writer finishes it | the same |
 | a loaded hive's file: load | 2 (`RegLoadAppKey` makes it) | the load fails | the load fails |
 | a private one's file: read again | written again with the next change | `Mount::err`: changes fail, the next writer tries again | the same |
-| `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write | the same |
+| `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write. Each call tries again (`map_gen`) | the same |
 
 A file system without flock (ENOLCK, EOPNOTSUPP, ENOSYS or EINVAL from the call, `try_flock`): nobody can hold a lock there,
-so the hive is saved without one; two programs that write at the same moment are not kept apart.
+so the hive is saved without one; two programs that write at the same moment are not kept apart. Once flock has worked for a
+hive or found it locked (`flock_works`), these are errors like any other.
 
 A lock is waited for at most 30 s (`lock_limit`), 100 ms (a read: not at all) for as long as it stays taken after that.
 Holders let go within milliseconds, a compaction after one fsync; one that holds it this long is stopped (SIGSTOP, a

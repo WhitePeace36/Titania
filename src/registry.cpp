@@ -103,6 +103,7 @@ std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type);   /* pdh
 bool tt_audio_ensure_mmdevices_registry();   /* audio.cpp: the audio endpoint store, once per process */
 bool tt_devenum_ensure_pnp_registry();       /* devenum.cpp: on-demand PnP Enum\* seeding, once per process */
 
+static void start_watcher();
 namespace {
 #define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
 
@@ -417,6 +418,7 @@ struct Registry {
         uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
         int lock_err = 0;                /* errno: hive_lock went on without the lock, so nothing may be written */
+        bool flock_works = false;        /* the file system has flock: it has been taken, or found held */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
         bool wrote = false;              /* this process appended to the log since the last compaction */
@@ -1287,13 +1289,15 @@ static uint64_t lock_limit()
 }
 /* flock that does not wait; 0 or errno. A file system without flock (some network and FUSE ones): nobody can hold a lock there,
  * so there is none to wait for or to respect, and the hive is saved without it */
-static int try_flock(int fd, int op)
+static int try_flock(Registry::Hive &h, int fd, int op)
 {
-    if (!flock(fd, op | LOCK_NB)) return 0;
+    if (!flock(fd, op | LOCK_NB)) { h.flock_works = true; return 0; }
+    if (errno == EWOULDBLOCK) h.flock_works = true;
+    if (h.flock_works) return errno;   /* (bug: ENOLCK while waiting for a held lock was "no flock here") */
     return errno == ENOLCK || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL ? 0 : errno;
 }
 /* flock with a time limit (100 ns), which the call itself has not: polled. 0 or errno */
-static int flock_until(int fd, int op, uint64_t limit)
+static int flock_until(Registry::Hive &h, int fd, int op, uint64_t limit)
 {
     /* Called with reg.lock dropped; keep nested nosuspend_enter around tt_ns_blocked++ so any
      * outer lock held by a caller still defers stop in suspend_handler instead of freezing under it. */
@@ -1302,7 +1306,7 @@ static int flock_until(int fd, int op, uint64_t limit)
     int err;
     uint64_t end = tt_monotonic_100ns() + limit;
     for (unsigned us = 20;; us = std::min(us * 2, 1000u)) {
-        err = try_flock(fd, op);
+        err = try_flock(h, fd, op);
         if (err == EINTR) continue;
         if (err != EWOULDBLOCK) break;
         if (tt_monotonic_100ns() >= end) { err = ETIMEDOUT; break; }
@@ -1344,7 +1348,12 @@ void hive_lock(int hive, bool exclusive)
         if (none && !(exclusive && err == EACCES)) err = 0;
         if (fd >= 0) {
             int op = exclusive ? LOCK_EX : LOCK_SH;
-            err = try_flock(fd, op);
+            err = try_flock(h, fd, op);
+            if (err == EBADF) {   /* NFS: no exclusive lock through a read-only descriptor; the file may be writable by now */
+                close(fd); h.lock_fd = -1;
+                fd = lock_fd(hive, &none);
+                err = fd < 0 ? errno : try_flock(h, fd, op);
+            }
             if (err == EWOULDBLOCK || err == EINTR) {
                 /* Drop reg.lock across blocking cross-process flock so readers and the other hive never stall.
                  * Hold an extra tt_nosuspend_enter() across the whole flock_busy span so tt_nosuspend >= 2
@@ -1355,7 +1364,7 @@ void hive_lock(int hive, bool exclusive)
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
                 /* once timed out, the next calls do not wait as long again */
-                err = flock_until(fd, op, h.lock_err != ETIMEDOUT ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
+                err = flock_until(h, fd, op, h.lock_err != ETIMEDOUT ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;
@@ -1396,13 +1405,13 @@ void hive_unlock(int hive, bool exclusive)
     if (h.ex_depth || h.sh_depth) {
         if (!h.ex_depth && exclusive && h.lock_fd >= 0 && !h.lock_err) {
             int fd = h.lock_fd, err = 0;
-            if (try_flock(fd, LOCK_SH)) {
+            if (try_flock(h, fd, LOCK_SH)) {
                 tt_nosuspend_enter();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = true;
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
-                err = flock_until(fd, LOCK_SH, lock_limit());
+                err = flock_until(h, fd, LOCK_SH, lock_limit());
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;
@@ -1523,10 +1532,23 @@ void reload(int hive)
     destroy_children(&fresh);
     if (h.lock_err) read_failed(hive, h.lock_err);   /* read in the middle of a change, maybe: once more with the lock */
 }
+/* registry.gen, when it can be opened (tried again with each call until then: the prefix may become writable) */
+void map_gen()
+{
+    int fd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    void *m = tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (m == MAP_FAILED) return;
+    for (auto &h : reg.hv) h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
+    __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
+}
 /* apply what other processes logged since we last looked (hive lock held) */
 void catch_up(int hive, bool force = false)
 {
     Registry::Hive &h = reg.hv[hive];
+    if (!reg.gen && !reg.no_seed) map_gen();
     if (h.load_err) { reload(hive); return; }
     /* nobody logged anything since we last caught up (every append and compaction bumps the counter) */
     if (!force && reg.gen && h.log_fd >= 0 && __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) == h.seen_gen) return;
@@ -1584,6 +1606,12 @@ void settle(int hive)
         }
     }
     struct stat st;
+    if (h.log_ro && !h.load_err) {   /* the log was read-only when it was opened: is it still? (bug: the answer of then was kept) */
+        int fd = (int)TEMP_FAILURE_RETRY(open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC));
+        if (fd < 0) h.log_ro = errno;
+        else if (!fstat(fd, &st) && st.st_ino == h.log_ino && st.st_dev == h.log_dev) { close(h.log_fd); h.log_fd = fd; h.log_ro = 0; }
+        else close(fd);
+    }
     for (bool again = false;; again = true) {
         if (h.load_err || h.log_fd < 0) return;
         if (fstat(h.log_fd, &st)) { read_failed(hive, errno); return; }
@@ -3268,14 +3296,7 @@ void ensure_loaded()
         fclose(b);
     }
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
-    int gfd = reg.no_seed ? -1 : open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (gfd >= 0) {
-        if (tt_fd_fill(gfd, 4096)) {
-            void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gfd, 0);
-            if (m != MAP_FAILED) __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
-        }
-        close(gfd);
-    }
+    if (!reg.no_seed) map_gen();
     reg.loading = true;
     seed_volatile(&reg.machine);
     seed_volatile_user(reg.current_user);
@@ -5608,12 +5629,9 @@ LONG save_file_error(const std::string &path, int e)
     if (r == 112) if (int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); fd >= 0) close(fd);
     return r == 1016 ? tt_errno_to_win(e) : r;
 }
-LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
+/* the key as a hive file's bytes; path: the file they are for, which must not be there */
+LONG key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> &buf, const char *path = nullptr)
 {
-    if (!file || !*file) return ERROR_INVALID_PARAMETER;
-    std::string path = host_path(file);
-    if (path.empty()) return ERROR_PATH_NOT_FOUND;
-    std::vector<uint8_t> buf;
     bool ser_ok = false;
     {
         RegLock l;
@@ -5621,7 +5639,7 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
         if (!k) return ERROR_INVALID_HANDLE;
         if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
         struct stat st;
-        if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;   /* (any other error: the write below meets it too) */
+        if (path && !stat(path, &st)) return ERROR_ALREADY_EXISTS;   /* (any other error: the write below meets it too) */
         /* HKLM as a whole: without its closed subkeys (set aside for serialization under reg.lock) */
         std::vector<std::pair<u16, Key *>> aside;
         for (auto it = k->children.begin(); it != k->children.end();)
@@ -5629,7 +5647,15 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
         ser_ok = serialize_tree(k, false, format, buf);
         for (auto &c : aside) k->children.set(c.first, c.second);
     }
-    if (!ser_ok) return ERROR_ACCESS_DENIED;
+    return ser_ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+}
+LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
+{
+    if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    std::string path = host_path(file);
+    if (path.empty()) return ERROR_PATH_NOT_FOUND;
+    std::vector<uint8_t> buf;
+    if (LONG e = key_bytes(h, format, buf, path.c_str())) return e;
     bool ok = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
     return ok ? ERROR_SUCCESS : save_file_error(path, errno);
 }
@@ -6172,6 +6198,12 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
     return ERROR_SUCCESS;
 }
 /* NtQueryMultipleValueKey: several values at once, none changing in between */
+/* NtSaveKey(Ex) (src/ntdll.cpp) */
+LONG tt_reg_key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> *out)
+{
+    TT_REG_CALL;
+    return key_bytes(h, format, *out);
+}
 LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data)
 {
     TT_REG_CALL;

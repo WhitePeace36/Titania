@@ -8053,7 +8053,7 @@ static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, O
     FN(rrk, "advapi32", RegReplaceKeyW, LONG (WINAPI *RegReplaceKeyW_t)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *));
     return reg_status(rrk(k, NULL, (const WCHAR *)np.c_str(), (const WCHAR *)op.c_str()));
 }
-/* NtSaveKey/NtRestoreKey work on an open file: through a temporary hive file */
+/* NtRestoreKey works on an open file: through a temporary hive file */
 static std::u16string temp_hive(void)
 {
     FN(gtp, "kernel32", GetTempPathW, DWORD (WINAPI *GetTempPathW_t)(DWORD, WCHAR *));
@@ -8075,20 +8075,14 @@ static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
     if (NTSTATUS_ st = key_ref(k)) return st;
     tt::Ref fref;
     if (NTSTATUS_ st = tt_nt_ref(file, TT_OBJ_FILE, fref)) return st;
-    FN(rske, "advapi32", RegSaveKeyExW, LONG (WINAPI *RegSaveKeyExW_t)(HANDLE, const WCHAR *, void *, DWORD));
-    FN(cf, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-    FN(df, "kernel32", DeleteFileW, BOOL (WINAPI *DeleteFileW_t)(const WCHAR *));
-    std::u16string tmp = temp_hive();
-    if (tmp.empty()) return ST_UNSUCCESSFUL;
-    df((const WCHAR *)tmp.c_str());
-    NTSTATUS_ st = reg_status(rske(k, (const WCHAR *)tmp.c_str(), NULL, format));
-    if (!st) {
-        HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x80000000 /* GENERIC_READ */, 1, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
-        if (h == (HANDLE)(LONG_PTR)-1) st = ST_UNSUCCESSFUL;
-        else { st = copy_file_data(h, file); tt_handle_close(h); }
-    }
-    df((const WCHAR *)tmp.c_str());
-    return st;
+    /* (bug: through a file in the prefix's temp folder, so not on a full or read-only prefix) */
+    extern LONG tt_reg_key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> *out);   /* registry.cpp */
+    std::vector<uint8_t> b;
+    if (LONG e = tt_reg_key_bytes(k, format, &b)) return reg_status(e);
+    FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
+    DWORD put;
+    if (!wf(file, b.data(), (DWORD)b.size(), &put, NULL)) return win32_to_status(tt_get_last_error());
+    return put == b.size() ? ST_SUCCESS : (NTSTATUS_)0xC000007F /* STATUS_DISK_FULL */;
 }
 static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file) { return save_key_impl(k, file, 2 /* REG_LATEST_FORMAT */); }
 static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return save_key_impl(k, file, format); }

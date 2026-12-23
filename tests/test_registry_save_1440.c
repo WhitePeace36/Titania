@@ -257,7 +257,7 @@ static void app_share(const char *dir)
 /* carries out the commands on its standard input, one per line, answering "<command> <result>"; ends without a compaction */
 static void serve(void)
 {
-    char line[600], c[16], a[560]; HKEY k, app = 0; LONG r;
+    char line[600], c[16], a[560]; HKEY k, app = 0, watched = 0; HANDLE ev = 0; LONG r;
     privileges();
     puts("ready"); fflush(stdout);
     while (fgets(line, sizeof line, stdin)) {
@@ -270,6 +270,15 @@ static void serve(void)
         else if (*c == 'g') r = (LONG)get_dw(k, a);
         else if (*c == 'v') { HKEY v = 0; r = RegCreateKeyExA(k, "Vol", 0, 0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, 0, &v, 0); if (!r) r = set_dw(v, "V", 1); RegCloseKey(v); }
         else if (*c == 'd') r = RegDeleteKeyA(k, a);
+        else if (*c == 'F') r = RegFlushKey(k);
+        else if (*c == 'S') {   /* NtSaveKey */
+            LONG (WINAPI *nt_save)(HANDLE, HANDLE);
+            HANDLE f = CreateFileA(a, GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+            *(FARPROC *)&nt_save = GetProcAddress(GetModuleHandleA("ntdll"), "NtSaveKey");
+            r = nt_save(k, f); CloseHandle(f);
+        }
+        else if (*c == 'W') { ev = CreateEventA(0, 1, 0, 0); watched = open_k(HKEY_CURRENT_USER, KEY); r = RegNotifyChangeKeyValue(watched, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE); }
+        else if (*c == 'w') r = (LONG)WaitForSingleObject(ev, 15000);   /* another process's change, without a registry call of this one */
         else if (*c == 'q') {   /* 500 queries: 0, or the ms of processor time when it is more than 1 s */
             FILETIME t, u0, s0, u1, s1;
             GetProcessTimes(GetCurrentProcess(), &t, &t, &s0, &u0);
