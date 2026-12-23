@@ -805,13 +805,14 @@ typedef BOOL (WINAPI *name_enum_w)(WCHAR *, LPARAM);
 static BOOL enum_user_objects(bool desktop, int winsta_obj, name_enum_w cb, LPARAM lp)
 {
     ensure_user_objects_init();
-    BOOL ret = TRUE;
+    BOOL ret = !desktop;   /* a window station without desktops: FALSE, the last error untouched (own-tests export_parity:542, 546) */
     for (int i = 0; i < 128; i++) {
         user_object o;
         { tt::ScopedRdLock l(user_objects_lock); o = user_objects[i]; }
         if (!o.used || o.desktop != desktop) continue;
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
+        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WCHAR *w = tt_u2w(o.name, -1); ret = cb(w, lp); free(w);
         if (!ret) return FALSE;
     }
@@ -829,20 +830,20 @@ static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp)
         if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         ws_obj = uh->obj;
     }
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_user_objects(true, ws_obj, cb, lp);
 }
 typedef BOOL (WINAPI *name_enum_a)(char *, LPARAM);
 static BOOL enum_user_objects_a(bool desktop, int winsta_obj, name_enum_a cb, LPARAM lp)
 {
     ensure_user_objects_init();
-    BOOL ret = TRUE;
+    BOOL ret = !desktop;   /* a window station without desktops: FALSE, the last error untouched (own-tests export_parity:542, 546) */
     for (int i = 0; i < 128; i++) {
         user_object o;
         { tt::ScopedRdLock l(user_objects_lock); o = user_objects[i]; }
         if (!o.used || o.desktop != desktop) continue;
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
+        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WCHAR *w = tt_u2w(o.name, -1);
         char *a = w ? tt_w2acp(w, -1) : NULL;
         free(w);
@@ -869,7 +870,6 @@ static WINAPI BOOL tt_EnumDesktopsA(HANDLE ws, name_enum_a cb, LPARAM lp)
         if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         ws_obj = uh->obj;
     }
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_user_objects_a(true, ws_obj, cb, lp);
 }
 /* UOI_FLAGS 1, UOI_NAME 2, UOI_TYPE 3, UOI_USER_SID 4, UOI_HEAPSIZE 5, UOI_IO 6 */
