@@ -1934,6 +1934,13 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
         tt_wl_unlock();
         return n;
     }
+    if (x == -6) {   /* how many embedded children of top take pointer input now */
+        int64_t n = 0;
+        tt_wl_lock();
+        for (embed *e : embeds) if (!e->dead && e->top == top && e->input) n++;
+        tt_wl_unlock();
+        return n;
+    }
     if (x == -3) {   /* how many embedded children of top are not on its current surface (review 104b M4) */
         tt_window *tw = tt_window_get(top);
         int n = 0;

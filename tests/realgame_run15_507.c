@@ -366,7 +366,7 @@ static void test_part_b_xembed_clickthrough(void)
     /* Step 3: enabled + exstyle=0 -> must route click to embedded child */
     SetEvent(ev_step);
     CHECK(wait_event_pumping(ev_ready, 15000));
-    pump_for(50);
+    for (int i = 0; i < 500 && xt(host, -6, 0, NULL) != 1; i++) pump_for(10);   /* until this process routes input to it */
     click_screen(o.x + 60, o.y + 60);
     LRESULT kc = 0;
     for (int i = 0; i < 150; i++) {
@@ -380,7 +380,7 @@ static void test_part_b_xembed_clickthrough(void)
     /* Step 4: disabled dynamically via EnableWindow(FALSE) -> must pass through again (no stale hover/grab) */
     SetEvent(ev_step);
     CHECK(wait_event_pumping(ev_ready, 15000));
-    pump_for(50);
+    for (int i = 0; i < 500 && xt(host, -6, 0, NULL) != 0; i++) pump_for(10);
     click_screen(o.x + 60, o.y + 60);
     for (int i = 0; i < 100 && g_under_clicks < 3; i++) pump_for(10);
     CHECK(g_under_clicks == 3);

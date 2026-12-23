@@ -413,6 +413,15 @@ static void test_child_rows(BOOL wl)
         }
         DestroyWindow(h);
     }
+    /* a child's first picture covers only a part: the parent shows beside it (it became black). INFERRED from
+     * q1440.top.UpdateLayeredWindow.first_partial_dirty */
+    HWND p = top_window(0, TRUE), k;
+    fill(p, RGB(0x80, 0x80, 0x80));
+    k = CreateWindowExW(WS_EX_LAYERED, L"ww1440blank", L"partial", WS_CHILD | WS_VISIBLE, 10, 10, 100, 80, p, NULL, NULL, NULL);
+    CHECK(k && ulw(k, FIRST, 100, 80, 20), "first picture of a child, a part");
+    pump_for(50);
+    if (wl) CHECK(wait_configured(p) && shown_at(p, 20, 20) == P_FIRST && shown_at(p, 80, 70) == 0xFF808080u, "child's partial first picture: %08lx inside, %08lx outside", shown_at(p, 20, 20), shown_at(p, 80, 70));
+    DestroyWindow(p);
     /* the same for a layered window that becomes a child after it was set up (INFERRED) */
     HWND h = top_window(EX_NOREDIR, TRUE), c = top_window(WS_EX_LAYERED, FALSE);
     CHECK(SetLayeredWindowAttributes(c, 0, 255, LWA_ALPHA), "SetLayeredWindowAttributes");

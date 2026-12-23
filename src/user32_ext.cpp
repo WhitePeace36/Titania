@@ -472,8 +472,9 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     w->ulw_drawing = false;
     if (!wdc) return FALSE;
     /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
-     * the dirty rectangle or a smaller source, added white to everything below the window) */
-    if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
+     * the dirty rectangle or a smaller source, added white to everything below the window). Not a child's: its pixels
+     * live in the parent's surface (bug: a black block over the parent) */
+    if (!(__atomic_fetch_or(&w->ulw_flags, ULW_F_DRAWN, __ATOMIC_ACQ_REL) & ULW_F_DRAWN) && w->ulw_pixel_alpha && !tt_is_child(w)) ((BOOL (WINAPI *)(HDC, int, int, int, int, DWORD))tt_builtin_lookup("gdi32", "PatBlt"))(wdc, 0, 0, cx, cy, 0x42 /* BLACKNESS */);
     BOOL r = ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(wdc, d.left, d.top, d.right - d.left, d.bottom - d.top, src,
                                                           (spt ? spt->x : 0) + d.left, (spt ? spt->y : 0) + d.top, 0x00CC0020 /* SRCCOPY */);
     u32<rdc_t>("ReleaseDC")(h, wdc);   /* presents */
