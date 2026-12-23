@@ -52,6 +52,7 @@
 #include <vector>
 #include "util/fnv1a.h"
 #include "util/driver_diag.h"
+#include "util/known_wait.h"
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_NAME_ 123
@@ -2362,6 +2363,7 @@ int tt_services_main(void)
         return 1;
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
+    extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
     dir_watch w;
     failure_watch services(a.st_mtim);
     bool here = true;
@@ -2955,7 +2957,9 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     /* control requests until the service reports SERVICE_STOPPED */
     while (!__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         pollfd p[2] = { { ls, POLLIN, 0 }, { r->stop_fd, POLLIN, 0 } };
-        if (tt_poll_eintr(p, 2, r->stop_fd < 0 ? 200 : -1) <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
+        int n;
+        { tt_known_wait known; n = tt_poll_eintr(p, 2, r->stop_fd < 0 ? 200 : -1); }
+        if (n <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
         if (p[0].revents & ~POLLIN) { unlink(a.sun_path); ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
         if (p[1].revents & ~POLLIN) __atomic_store_n(&r->stop_fd, -1, __ATOMIC_RELAXED);   /* the same: not ours to write to */
         if (ls < 0 || !(p[0].revents & POLLIN)) continue;

@@ -3036,6 +3036,7 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
 static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
 extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
 static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n);
+extern bool tt_kuser_page(void);   /* kuser.cpp */
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
@@ -3061,6 +3062,9 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
         tt_set_last_nt_error((NTSTATUS)0x8000000D);
         return FALSE;
     }
+    /* KUSER_SHARED_DATA is one page for all processes on Windows. Here it is ours that is read: a service host's has no
+     * running clock (kuser.cpp tt_kuser_stop) */
+    if (pid && (uintptr_t)addr >= 0x7FFE0000u && (uintptr_t)addr + n <= 0x7FFE1000u && tt_kuser_page() && still_there(pidfd)) pid = 0;
     bool self = !pid;
     if (self) {
         /* Win11 MmCopyVirtualMemory validates the entire source range before copying: a span crossing

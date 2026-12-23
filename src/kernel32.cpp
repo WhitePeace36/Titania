@@ -152,8 +152,6 @@ static uint64_t now_filetime(void) { return tt_now_ft100(); }
 #define TT_K32_AI inline __attribute__((always_inline))
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_qpc_100ns_slow(void) { return tt_boottime_100ns(); }
 static WINAPI __attribute__((noinline, cold)) uint64_t ms_now_filetime_slow(void) { return now_filetime(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_tick_100ns(void) { return tt_interrupt_time_precise_100ns(); }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_unbiased_100ns(void) { return tt_unbiased_interrupt_time_precise_100ns(); }
 
 /* Per-thread monotonic QPC floor: guarantees zero single-thread regressions across fast/slow
  * fallback transitions or inter-core TSC skew at zero cross-core cache-line cost. */
@@ -220,7 +218,7 @@ static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)((qpc_fast_
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {
     if (__builtin_expect(!ft, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft)
@@ -231,18 +229,18 @@ static WINAPI TT_K32_NOSP void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft)
 }
 /* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock): with the
  * suspended time; the unbiased one without it (InterruptTime - InterruptTimeBias), on CLOCK_MONOTONIC */
-static WINAPI TT_K32_NOSP void tt_QueryInterruptTime(ULONGLONG *t) { if (__builtin_expect(!t, 0)) return; *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
+static WINAPI TT_K32_NOSP void tt_QueryInterruptTime(ULONGLONG *t) { if (__builtin_expect(!t, 0)) return; *t = tt_kuser_interrupt_time(); }
 static WINAPI TT_K32_NOSP BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : ms_unbiased_100ns();
+    *t = tt_kuser_unbiased_time();
     return TRUE;
 }
 static WINAPI TT_K32_NOSP NTSTATUS tt_NtQuerySystemTime(LONGLONG *t)
 {
     NTSTATUS pst = STATUS_ACCESS_VIOLATION;
     if (__builtin_expect(!tt_probe_write_range(t, sizeof(LONGLONG), &pst), 0)) return pst;
-    LONGLONG v = (LONGLONG)(__builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow());
+    LONGLONG v = (LONGLONG)(tt_kuser_system_time());
     memcpy(t, &v, sizeof v);
     return 0;
 }
@@ -300,13 +298,13 @@ static TT_K32_AI int64_t local_gmtoff_100ns(uint64_t utc_ticks)
 static WINAPI TT_K32_NOSP void tt_GetSystemTime(SYSTEMTIME *st)
 {
     if (__builtin_expect(!st, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     ticks_to_systemtime_inline((int64_t)t, (WORD *)st);
 }
 static WINAPI TT_K32_NOSP void tt_GetLocalTime(SYSTEMTIME *st)
 {
     if (__builtin_expect(!st, 0)) return;
-    uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t t = tt_kuser_system_time();
     int64_t lt = (int64_t)t + local_gmtoff_100ns(t);
     if (__builtin_expect(lt < 0, 0)) lt = 0;
     ticks_to_systemtime_inline(lt, (WORD *)st);
@@ -351,7 +349,7 @@ static WINAPI TT_K32_NOSP BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FIL
 static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
 {
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    uint64_t now = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
+    uint64_t now = tt_kuser_system_time();
     uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) + local_gmtoff_100ns(now);
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
     return TRUE;

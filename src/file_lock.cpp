@@ -2,6 +2,8 @@
 #include "file_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
+#include "frame_trace.h"
+#include "util/known_wait.h"
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
@@ -128,7 +130,7 @@ static void fl_wait(tt_flocks *l)   /* flocks_m held (caller holds a ref on l), 
     uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
     l->waiters++;
     fl_unlock();
-    syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
+    tt_wait_syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
     fl_lock();
     l->waiters--;
 }
@@ -138,7 +140,7 @@ static void fl_pause(tt_flocks *l)   /* poll, waking early on cancel/unlock: onl
     l->waiters++;
     fl_unlock();
     struct timespec ts = { 0, 5000000 };   /* 5 ms */
-    syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, &ts, NULL, 0);
+    tt_wait_syscall(SYS_futex, &l->wait_gen, FUTEX_WAIT_PRIVATE, g, &ts, NULL, 0);
     fl_lock();
     l->waiters--;
 }
@@ -198,7 +200,7 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
     int e;
     for (;;) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0;
+        { tt_known_wait known; e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         if (e != EBADF || busy.l_type == F_RDLCK) break;
         busy.l_type = F_RDLCK;   /* a read-only private descriptor (kset) */

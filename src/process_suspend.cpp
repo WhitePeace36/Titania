@@ -4,6 +4,7 @@
 #include "util/unwind_lock.h"
 #include "thread_times.h"
 #include "util/sig_entry.h"
+#include "util/known_wait.h"
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
@@ -1744,6 +1745,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     t->susp_ymm = 0;
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
+        /* (moved out of a wait: the clock runs for it, kuser.cpp) */
+        if (UC_PC(ucv) != old_pc && __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST)) tt_kuser_woke();
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
@@ -1825,8 +1828,8 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     pthread_mutex_unlock(m);
     /* the futex knows MONOTONIC and REALTIME only: any other clock is taken as REALTIME (callers pass these two) */
     int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (clock == CLOCK_MONOTONIC ? 0 : FUTEX_CLOCK_REALTIME);
-    long r = syscall(SYS_futex, &w[0], op, seq, abs, NULL, 0xFFFFFFFFu);
-    int e = r < 0 ? errno : 0;
+    int e;
+    { tt_known_wait known; e = syscall(SYS_futex, &w[0], op, seq, abs, NULL, 0xFFFFFFFFu) < 0 ? errno : 0; }
     __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
@@ -2260,6 +2263,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         return 1;
     }
     if (op == 52) return masked_calls_test(arg);
+    if (op == 55) { struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 }; while (nanosleep(&ts, &ts) && errno == EINTR) { } return 0; }   /* a wait that nobody knows (kuser.cpp) */
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */

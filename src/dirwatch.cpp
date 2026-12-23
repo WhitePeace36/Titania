@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "nls.h"
+#include "frame_trace.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1305,7 +1306,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (discard) { close(discard->ino); delete discard; }
     complete_all_unlocked(comps);
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
-    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+    while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) tt_wait_syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
     if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = sbytes;
     return TRUE;
@@ -1408,7 +1409,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         return ST_PENDING_;
     }
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE))
-        syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+        tt_wait_syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     if (tt_mem_writable(iosb, sizeof(NT_IOSB_))) {
         tt_ov_store(iosb, (DWORD)sstatus, sbytes);
         tt_ov_wake_if_needed(iosb);

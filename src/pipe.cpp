@@ -59,6 +59,7 @@ extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.
 #include <unordered_map>
 #include <vector>
 #include "util/fnv1a.h"
+#include "frame_trace.h"
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
 extern void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
@@ -4234,7 +4235,7 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
         uint64_t left = timeout == INFINITE ? 100 : timeout - waited;
         if (left > 100) left = 100;   /* a server that died does not wake anyone: look again */
         struct timespec ts = { (time_t)(left / 1000), (long)(left % 1000) * 1000000 };
-        syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+        tt_wait_syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
     }
     ns_release(n);
     if (pipe_dbg_budget(ok ? 0 : tt_get_last_error())) {

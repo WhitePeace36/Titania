@@ -80,6 +80,26 @@ unbiased interrupt time has not, and `InterruptTime - InterruptTimeBias` equals 
 loop that spans a suspend sees one long frame from every clock, as on Windows. Wine reads
 CLOCK_MONOTONIC(_RAW) for all of them and leaves InterruptTimeBias at 0.
 
+**The page's clock while a program pauses.** The updater ticks every millisecond. It slows down only
+while *every* thread of the program is in a wait that the clock knows and the process used less than
+0.1 ms of CPU in 15.6 ms; it then ticks at the timer resolution of that program: 15.625 ms, or what it
+asked for with `timeBeginPeriod`/`NtSetTimerResolution` (with `timeBeginPeriod(1)` a waiting program
+therefore still wakes 1000 times a second, as on Windows). A program does not see the slow clock (on
+Windows InterruptTime and SystemTime are at most 2 ms old): a known wait that ends, a new thread and
+the first call that reads the page bring it up to date and return to 1 ms ticks.
+
+A *known* wait stands inside a `tt_known_wait` (`src/util/known_wait.h`), which `tt_wait_syscall`, the
+condition waits (`tt_cond_clockwait`) and `SyncIo::poll` contain: a mark in the thread's TEB block, two
+plain stores around the system call. The barrier between "mark cleared, then the flag read" in the
+thread and "flag written, then the marks read" in the updater is the updater's (`membarrier`), so a wait
+costs the thread neither an atomic operation nor a system call. A thread in any other wait (a driver's
+fence, DNS, a plain lock), and one that is suspended while it runs, keeps the clock at 1 ms: a new
+blocking call that nobody marks costs wake-ups and never gives a late time. Mark a wait in which
+threads of idle programs sit. The service
+hosts (`services.exe`, the shared `svchost.exe`, the session's `explorer.exe`) run none of the
+program's code and have no updater (`tt_kuser_stop`); `ReadProcessMemory` of another process' page
+reads the caller's own, which is the same page on Windows.
+
 **QPC and the host's CLOCK_MONOTONIC.** The compositor (`wp_presentation` feedback,
 commit-timing targets), the Vulkan drivers (`VK_KHR_calibrated_timestamps`,
 `VK_EXT_present_timing`), futex and `clock_nanosleep` deadlines all count on CLOCK_MONOTONIC.

@@ -410,7 +410,7 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 {
     hdr.PerfTimeStamp = (LONGLONG)tt_qpc_fast_100ns();
     hdr.PerfFreq = 10000000LL;
-    hdr.PerfTime100NSec = (LONGLONG)(tt_kuser_mapped ? tt_kuser_system_time() : tt_now_ft100());
+    hdr.PerfTime100NSec = (LONGLONG)tt_kuser_system_time();
     struct timespec ts = tt_ft100_to_unix_timespec((uint64_t)hdr.PerfTime100NSec);
     struct tm tm_utc = {};
     if (gmtime_r(&ts.tv_sec, &tm_utc)) {
