@@ -1201,6 +1201,9 @@ static int guidrace(char l, const char *gate)
     WCHAR root[4] = { (WCHAR)l, ':', '\\', 0 }, wn[64]; char name[64];
     if (gate) {   /* the registry loaded, then all eight meet the new drive together */
         HKEY g; if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_QUERY_VALUE, &g)) RegCloseKey(g);
+        char here[MAX_PATH];   /* tells the script that this one waits at the gate */
+        snprintf(here, sizeof here, "%s.%lu", gate, GetCurrentProcessId());
+        CloseHandle(CreateFileA(here, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
         for (int i = 0; i < 30000 && GetFileAttributesA(gate) == INVALID_FILE_ATTRIBUTES; i++) Sleep(1);
     }
     if (!GetVolumeNameForVolumeMountPointW(root, wn, 64)) { printf("GetVolumeNameForVolumeMountPoint %lu\n", GetLastError()); return 1; }
