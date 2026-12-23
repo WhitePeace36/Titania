@@ -29,6 +29,7 @@
 #include "util/display_guid.h"
 #include "util/fd_sync.h"
 #include "util/filetime.h"
+#include "util/guid.h"
 #include "util/host_move.h"
 #include "util/regf.h"
 #include "util/sa_copy.h"
@@ -382,7 +383,7 @@ struct RegRwLock {
     }
 };
 
-const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
+const off_t COMPACT_AT = 1 << 20;   /* a log this large, and as large as the snapshot, is folded into it */
 /* which file a path named when it was last read or written (every save makes a new one) */
 struct FileId {
     dev_t dev = 0; ino_t ino = 0; off_t size = 0; int64_t mtime = 0;
@@ -435,6 +436,7 @@ struct Registry {
         bool flock_works = false;        /* the file system has flock: it has been taken, or found held */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
+        off_t big = 0;                   /* the largest record since then whose value was not deleted: eight more fit (full) */
         bool wrote = false;              /* this process appended to the log since the last compaction */
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
@@ -552,6 +554,7 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
     else if (kind == OP_DELKEY && k->parent) k->parent->write_time = op.time;
     int hive;
     if (!key_path(k, &hive, &op.path)) return;
+    if (kind == OP_DELKEY || kind == OP_CLEAR) reg.hv[hive].big = 0;
     if (v) op.val = *v;
     if (reg.hv[hive].ex_depth) reg.hv[hive].pending += op_text(op);
     else append_now(hive, op_text(op));   /* a write outside a Txn: locks and appends by itself */
@@ -778,6 +781,13 @@ std::string wine_escape(const u16 &str)
     }
     return out;
 }
+void add_hex(std::string &s, const std::vector<uint8_t> &d)
+{
+    static const char hx[] = "0123456789abcdef";
+    size_t at = s.size();
+    s.resize(at + 2 * d.size());
+    for (uint8_t b : d) { s[at++] = hx[b >> 4]; s[at++] = hx[b & 15]; }
+}
 /* a value's data as in the hive file. wine (snapshots): Wine's syntax for strings, which Lutris' parser reads
  * (lutris/util/wine/registry.py get_subkey: "..." and dword: only; it rewrites user.reg before every launch):
  * "..." REG_SZ, str(2):"..." REG_EXPAND_SZ, str(7):"..." REG_MULTI_SZ. Else (log records) Titania's sz:"...",
@@ -795,7 +805,7 @@ std::string value_text(const Value &val, bool wine = false)
     if (val.type == REG_DWORD && val.data.size() == 4) { snprintf(b, sizeof b, "dword:%08x", *(const uint32_t *)val.data.data()); return b; }
     snprintf(b, sizeof b, "hex(%x):", val.type);
     std::string s = b;
-    for (uint8_t c : val.data) { snprintf(b, sizeof b, "%02x", c); s += b; }
+    add_hex(s, val.data);
     return s;
 }
 /* a string in Wine's .reg syntax after its opening quote (\\, \", \n & co., \ooo octal, \xhhhh a UTF-16 unit) */
@@ -860,7 +870,9 @@ bool parse_value(const char *p, Value &v)
         const char *h = strchr(p, ':');
         if (!h) return false;
         v.data.clear();
-        for (h++; h[0];) {
+        v.data.reserve(strlen(++h) / 2);
+        while (h[0]) {
+            if (int a = tt_hex_val((uint8_t)h[0]), b = tt_hex_val((uint8_t)h[1]); a >= 0 && b >= 0) { v.data.push_back((uint8_t)(a << 4 | b)); h += 2; continue; }
             if (*h == ',' || *h == ' ') { h++; continue; }   /* Wine's "01,02" */
             if (!h[1]) break;
             char b[3] = { h[0], h[1], 0 }; v.data.push_back((uint8_t)strtoul(b, nullptr, 16)); h += 2;
@@ -875,8 +887,7 @@ std::string sd_text(const std::vector<uint8_t> &sd, bool dyn)
 {
     std::string r = dyn ? "1 " : "0 ";
     if (sd.empty()) return r + "-";
-    static const char hx[] = "0123456789abcdef";
-    for (uint8_t b : sd) { r += hx[b >> 4]; r += hx[b & 15]; }
+    add_hex(r, sd);
     return r;
 }
 bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
@@ -1186,7 +1197,10 @@ struct LogFile {
     int ro = 0;              /* errno: why it is open for reading only */
     uint64_t epoch = 0;      /* (load_hive: the snapshot's) */
     bool pending = false;    /* it is "<log>.new" */
+    off_t base = 0;          /* where its changes start, after the volatile keys a compaction put there */
 };
+/* where a log's changes start: after the "#" line */
+off_t log_base(const std::string &s) { size_t p = s.find("\n#\n"); return p == s.npos ? 0 : (off_t)p + 3; }
 int read_log(const std::string &path, LogFile &l, std::string &s, bool *header, bool *boot)
 {
     *header = *boot = false;
@@ -1247,6 +1261,7 @@ int load_hive(Key *root, int hive, LogFile &l)
     }
     l.epoch = epoch;
     if (!header) return 0;
+    l.base = log_base(s);
     size_t head = s.find('\n') + 1;
     l.off = (off_t)(head + apply_records(root, s.data() + head, s.size() - head, false));
     if (!boot && reg.boot_id[0]) prune_volatile(root);   /* (an unknown boot id is no other boot) */
@@ -1541,6 +1556,11 @@ void read_failed(int hive, int err)
     h.load_err = err;
     h.seen_gen = ~UINT64_C(0);   /* (no other counter value: every call sees a change to take over) */
 }
+/* the log size of the next compaction: the snapshot's own size at least, or a large hive is written again and again */
+void set_limit(Registry::Hive &h, off_t base) { h.compact_at = base + std::max(COMPACT_AT, h.snap.size); h.big = 0; }
+/* one record can be larger than the limit: eight as large as that one have room (up to 32 MB), or each write of a large value
+ * wrote the whole hive too, and waited for the disk */
+bool full(const Registry::Hive &h) { return h.log_off >= std::max(h.compact_at, std::min(8 * h.big, 32 * COMPACT_AT)); }
 /* take the files' state as the live tree (another process compacted, or first load) */
 void reload(int hive)
 {
@@ -1558,6 +1578,7 @@ void reload(int hive)
     if (err) { read_failed(hive, err); destroy_children(&fresh); return; }
     h.load_err = 0;
     h.log_fd = l.fd; h.log_dev = l.dev; h.log_ino = l.ino; h.log_off = l.off; h.log_ro = l.ro; h.log_new = l.pending; h.epoch = l.epoch;
+    set_limit(h, l.base);
     bool was = reg.loading;
     reg.loading = true;
     if (hive == 0) seed_volatile(&fresh);
@@ -1741,8 +1762,9 @@ LONG flush_pending(int hive)
     h.log_off = at + (off_t)recs.size();
     h.wrote = true; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
+    h.big = std::max(h.big, (off_t)recs.size());
     /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
-    if (h.log_off >= h.compact_at && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
+    if (full(h) && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
     return ERROR_SUCCESS;
 }
 
@@ -1853,7 +1875,7 @@ bool compact(int hive)
     if (!log_err && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
     h.snap = file_id(path); h.epoch = epoch;
     if (!log_err) log_err = open_log(hive);
-    h.compact_at = (off_t)body.size() + COMPACT_AT;   /* (a loaded hive's keys may fill more than COMPACT_AT) */
+    set_limit(h, (off_t)body.size());   /* (a loaded hive's keys may fill more than COMPACT_AT) */
     h.wrote = false;
     bump(hive);
     if (log_err) read_failed(hive, log_err);   /* the next write finishes it (settle) */
@@ -6774,9 +6796,9 @@ void tt_registry_flush(void)
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
     for (int h = 0; h < 2; h++) {
-        if (reg.hv[h].log_off < reg.hv[h].compact_at) continue;
+        if (!full(reg.hv[h])) continue;
         Txn t(h);
-        if (reg.hv[h].log_off >= reg.hv[h].compact_at && log_has_changes(h) && !compact(h)) reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
+        if (full(reg.hv[h]) && log_has_changes(h) && !compact(h)) reg.hv[h].compact_at = reg.hv[h].log_off + COMPACT_AT;
     }
 }
 
@@ -7118,6 +7140,7 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     if (!old) return ERROR_FILE_NOT_FOUND;
     uint64_t was = key->write_time;
     record(OP_DELVAL, key, &gone);
+    if (off_t &big = reg.hv[key->hive].big; 3 * (off_t)old->data.size() >= big / 2) big = 0;   /* the log holds nothing large any more */
     touch(key);
     if (LONG e = (key->hive == 0 && tm ? *tm : t).commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
     notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
