@@ -6,13 +6,15 @@
  *   others that write a file by its name leave one alone that another program keeps to itself (not recorded; as CreateFile)
  * argv: (none)            all of it
  *       bench [N]         N times OpenColorProfile, WritePrivateProfileString, and a database with 100 queries
- *       pending 1|2|3     an installer over files in use, and what the next start of Windows does; one prefix, in this order
+ *       pending 1|2|3|4   an installer over files in use, and what the next start of Windows does; one prefix, in this order
  *       db FILE MODE      child process: has the database open until the event is set
  *       lock FILE         child process: has a byte of the file locked, then exits without unlocking
+ *       commit DIR 0|1    child process: commits (0: MsiDatabaseCommit, 1: MsiSummaryInfoPersist) until it is killed
  *       wait FILE         child process: waits in WritePrivateProfileString */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <icm.h>
+#include <mfidl.h>
 #include <msi.h>
 #include <msiquery.h>
 #include <stdio.h>
@@ -59,6 +61,12 @@ static LONGLONG size_of(const WCHAR *p)
     return GetFileAttributesExW(p, GetFileExInfoStandard, &a) ? (LONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow : -1;
 }
 static BOOL there(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+static void *proc(const char *dll, const char *fn)
+{
+    void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn);
+    if (!p) { printf("no %s!%s\n", dll, fn); exit(3); }
+    return p;
+}
 static HANDLE spawn(const WCHAR *args)
 {
     WCHAR c[2 * MAX_PATH + 80]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
@@ -289,7 +297,10 @@ static void test_msi_open(void)
         MsiCloseHandle(db);
         BOOL same = holds(f, old, n);
         int o = has(f, L"Old"), ne = has(f, L"New"), direct = i < 3;
-        CHECK(!e1 && !e2 && same == (direct && k < 2) && o == (direct ? 1 : k == 2 ? 0 : -1) && ne == (k == 2 ? 1 : direct ? 0 : -1),
+        /* on purpose not as recorded, where the direct modes damage what has no commit (win26100 DIRECT.table: New is lost;
+         * CREATEDIRECT.nothing_done and .table: a file that MsiOpenDatabase refuses): everything is kept */
+        int keeps = i == 2 || i == 4;
+        CHECK(!e1 && !e2 && same == (direct && k < (keeps ? 1 : 2)) && o == (direct ? 1 : k == 2 || keeps ? 0 : -1) && ne == (k == 2 || (k && keeps) ? 1 : direct || keeps ? 0 : -1),
               "msi.existing_file.%s.%s: table %u, commit %u, bytes_as_before %d, has_Old %d, has_New %d", mode[i], w[k], e1, e2, same, o, ne);
         free(old);
         DeleteFileW(f);
@@ -315,6 +326,7 @@ static void test_msi_held(void)
         int o = has(f, L"Old"), n = has(f, L"New");
         CHECK(!r && !e1 && !e2 && he == (k == 1 || k == 2 ? 32u : 0u) && o == (i < 3) && n == 1,
               "msi.commit.%s.%s: %u, open %u, table %u, holder's_open %lu, has_Old %d, has_New %d", mode[i], w[k], e2, r, e1, (unsigned long)he, o, n);
+        CHECK(!(GetFileAttributesW(f) & FILE_ATTRIBUTE_READONLY) == (k != 3), "the attributes of the file after a commit: %#lx", (unsigned long)GetFileAttributesW(f));
         SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
     }
     for (int i = 0; i < 5; i++) for (int k = 0; k < 4; k++) {
@@ -346,6 +358,177 @@ static void test_msi_held(void)
         CHECK(DeleteFileW(f), "the database of a process that ended without closing it");
     }
     CloseHandle(up); CloseHandle(go);
+}
+/* what is left open after MsiCloseHandle of the database holds its file, or not (win26100 sweep175 q1440.left.*) */
+static void test_msi_left(void)
+{
+    static const char *const w[] = { "nothing", "view", "view_not_executed", "view_half_fetched", "record", "summary_reading", "summary_changing", "summary_of_the_file_itself", "database_still_open" };
+    WCHAR f[MAX_PATH];
+    in_dir(f, L"l.msi");
+    for (int m = 0; m < 3; m++) for (int k = 0; k < 9; k++) {
+        MSIHANDLE db = 0, x = 0, r = 0, q = 0;
+        new_db(f, L"Old");
+        CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db) && !sql(db, L"INSERT INTO `Old` (`A`, `B`) VALUES (1, 'one')") && !sql(db, L"INSERT INTO `Old` (`A`, `B`) VALUES (2, 'two')") &&
+              !MsiDatabaseCommit(db) && !MsiCloseHandle(db) && !MsiOpenDatabaseW(f, MODE(m), &db), "%s", mode[m]);
+        UINT e = 0;
+        if (k >= 1 && k <= 4) { e = MsiDatabaseOpenViewW(db, L"SELECT * FROM `Old`", &x); if (k != 2) MsiViewExecute(x, 0); if (k >= 3) MsiViewFetch(x, &r); if (k == 4) { MsiCloseHandle(x); x = r; r = 0; } }
+        if (k == 5) e = MsiGetSummaryInformationW(db, NULL, 0, &x);
+        if (k == 6) { e = MsiGetSummaryInformationW(db, NULL, 3, &x); if (!e) MsiSummaryInfoSetPropertyW(x, 4, VT_LPSTR, 0, NULL, L"me"); }
+        if (k == 7) { MsiCloseHandle(db); db = 0; e = MsiGetSummaryInformationW(0, f, m ? 3 : 0, &x); }
+        UINT c = db && k != 8 ? MsiCloseHandle(db) : 0;
+        int held = (k >= 1 && k <= 3) || k == 8 || (m && k >= 6);
+        DWORD a[] = { opens(f, GENERIC_READ, 1), opens(f, GENERIC_READ, 7), opens(f, GENERIC_READ, 0), opens(f, GENERIC_WRITE, 7) };
+        CHECK(!e && !c && a[0] == (held && m ? 32u : 0u) && a[1] == 0 && a[2] == (held ? 32u : 0u) && a[3] == (held ? 32u : 0u),
+              "left.%s.%s: %u, close %u, read/1 %lu, read/7 %lu, read/0 %lu, write/7 %lu", mode[m], w[k], e, c, (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2], (unsigned long)a[3]);
+        if (k == 1 || k == 3) { CHECK(!MsiViewFetch(x, &q), "left.%s.%s: MsiViewFetch", mode[m], w[k]); MsiCloseHandle(q); }
+        if (!m && k == 6) CHECK(MsiSummaryInfoPersist(x), "MsiSummaryInfoPersist to a database that is open to read");
+        SetLastError(0);
+        BOOL gone = DeleteFileW(f);
+        CHECK(gone == !held && (gone || GetLastError() == 32), "left.%s.%s: DeleteFileW %d, %lu", mode[m], w[k], gone, (unsigned long)GetLastError());
+        if (x) MsiCloseHandle(x);
+        if (r) MsiCloseHandle(r);
+        if (k == 8) MsiCloseHandle(db);
+        CHECK(gone || DeleteFileW(f), "left.%s.%s: DeleteFileW after the last handle: %lu", mode[m], w[k], (unsigned long)GetLastError());
+    }
+}
+/* DIRECT without a commit: a row that is added, changed or deleted stays (win26100 sweep63 fuzz.msi_db.073-075, 096).
+ * A package's own database takes nothing. A summary handle that only reads holds no file */
+static int count(const WCHAR *f, const WCHAR *q)
+{
+    MSIHANDLE db = 0, v = 0, r = 0; int n = 0;
+    CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db) && !MsiDatabaseOpenViewW(db, q, &v) && !MsiViewExecute(v, 0), "%ls", q);
+    for (; !MsiViewFetch(v, &r); n++) MsiCloseHandle(r);
+    MsiCloseHandle(v); MsiCloseHandle(db);
+    return n;
+}
+static void test_msi_direct(void)
+{
+    static const struct { const WCHAR *q, *then; int n; } c[] = {
+        { L"INSERT INTO `Old` (`A`, `B`) VALUES (5, 'five')", L"SELECT * FROM `Old` WHERE `A` = 5", 1 },
+        { L"INSERT INTO `Old` (`A`, `B`) VALUES (4, 'four')", L"SELECT * FROM `Old`", 2 },
+        { L"DELETE FROM `Old` WHERE `A` = 4", L"SELECT * FROM `Old`", 1 },
+        { L"UPDATE `Old` SET `B` = 'six' WHERE `A` = 5", L"SELECT * FROM `Old` WHERE `B` = 'six'", 1 },
+    };
+    WCHAR f[MAX_PATH], s[64]; MSIHANDLE db = 0, si = 0; DWORD n = 64; UINT t = 0; INT i; FILETIME ft;
+    in_dir(f, L"a.msi");
+    new_db(f, L"Old");
+    for (int k = 0; k < (int)(sizeof c / sizeof *c); k++) for (int m = 1; m < 3; m++) {   /* first in TRANSACT: nothing stays */
+        int before = count(f, c[k].then);
+        CHECK(!MsiOpenDatabaseW(f, MODE(m), &db) && !sql(db, c[k].q) && !MsiCloseHandle(db), "%s: %ls", mode[m], c[k].q);
+        int after = count(f, c[k].then);
+        CHECK(after == (m == 2 ? c[k].n : before), "%s without a commit: %ls: %d rows", mode[m], c[k].q, after);
+    }
+    /* a file with two names keeps both, and what is not read yet is still there after a commit */
+    WCHAR g[MAX_PATH];
+    CHECK(CreateHardLinkW(in_dir(g, L"b.msi"), f, NULL) && !MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db) && !table(db, L"New") && !MsiDatabaseCommit(db) &&
+          !sql(db, L"INSERT INTO `New` (`A`, `B`) VALUES (1, 'one')") && !MsiDatabaseCommit(db) && !MsiCloseHandle(db), "commits to a file with two names");
+    CHECK(count(g, L"SELECT * FROM `New`") == 1 && count(g, L"SELECT * FROM `Old` WHERE `B` = 'six'") == 1 && DeleteFileW(g), "the other name after commits");
+    CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db) && !MsiGetSummaryInformationW(db, NULL, 1, &si) && !MsiSummaryInfoSetPropertyW(si, 2, VT_LPSTR, 0, NULL, L"title") &&
+          !MsiSummaryInfoPersist(si) && !MsiDatabaseCommit(db), "a title");
+    MsiCloseHandle(si); MsiCloseHandle(db);
+    CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db) && !MsiGetSummaryInformationW(db, NULL, 0, &si), "a summary to read");
+    MsiCloseHandle(db);
+    CHECK(opens(f, GENERIC_WRITE, 0) == 0 && DeleteFileW(f), "the summary holds the file of a closed database");
+    CHECK(!MsiSummaryInfoGetPropertyW(si, 2, &t, &i, &ft, s, &n) && t == VT_LPSTR && !wcscmp(s, L"title"), "the summary after that: \"%ls\"", s);
+    MsiCloseHandle(si);
+}
+/* a program killed (SIGKILL) while it commits: one whole generation is there, the last one or the one before. k0.msi: a row
+ * whose text and stream have one letter; k1.msi: a summary with a long text of one letter */
+#define LETTERS (16 << 20)
+static int child_commits(const WCHAR *dir, int what)
+{
+    WCHAR f[MAX_PATH], big[2][MAX_PATH]; MSIHANDLE db = 0, v = 0, r = MsiCreateRecord(2), si = 0; char *b = malloc(LETTERS + 1); BOOL new;
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp"); ULONGLONG t0 = GetTickCount64();
+    wcscpy(g_dir, dir);
+    in_dir(big[0], L"a.bin"); in_dir(big[1], L"b.bin");
+    new = !there(in_dir(f, what ? L"k1.msi" : L"k0.msi"));
+    if (new) {
+        CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_CREATE, &db) && !sql(db, L"CREATE TABLE `G` (`K` SHORT NOT NULL, `N` CHAR(8), `D` OBJECT PRIMARY KEY `K`)") && !MsiDatabaseCommit(db), "new database");
+        MsiCloseHandle(db);
+    }
+    if (what) CHECK(!MsiGetSummaryInformationW(0, f, 1, &si), "summary");
+    else {
+        for (int k = 0; k < 2; k++) { memset(b, 'a' + k, LETTERS); CHECK(put(big[k], b, LETTERS), "stream"); }
+        CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_TRANSACT, &db) && (!new || !sql(db, L"INSERT INTO `G` (`K`, `N`) VALUES (1, '')")) &&
+              !MsiDatabaseOpenViewW(db, L"UPDATE `G` SET `N` = ?, `D` = ? WHERE `K` = 1", &v), "database");
+    }
+    for (int k = 0; !g_fail && GetTickCount64() - t0 < 10000; k++) {
+        if (what) {
+            memset(b, 'a' + k % 2, LETTERS); b[LETTERS] = 0;
+            CHECK(!MsiSummaryInfoSetPropertyA(si, 6, VT_LPSTR, 0, NULL, b) && !MsiSummaryInfoPersist(si), "MsiSummaryInfoPersist %d", k);
+        } else CHECK(!MsiRecordSetStringA(r, 1, k % 2 ? "b" : "a") && !MsiRecordSetStreamW(r, 2, big[k % 2]) && !MsiViewExecute(v, r) && !MsiViewClose(v) && !MsiDatabaseCommit(db), "commit %d", k);
+        if (k == 1) SetEvent(up);
+    }
+    return 1;
+}
+static void test_msi_killed(void)
+{
+    WCHAR f[MAX_PATH], a[MAX_PATH + 16]; char t[8], *b = malloc(LETTERS + 1); DWORD n, got; UINT type; INT i; FILETIME ft;
+    HANDLE up = CreateEventW(NULL, FALSE, FALSE, L"HeldFilesUp");
+    for (int k = 0; k < 6; k++) {
+        MSIHANDLE db = 0, v = 0, r = 0, si = 0; OVERLAPPED o[2] = { 0 }; char c[2] = "";
+        swprintf(a, MAX_PATH + 16, L"commit \"%ls\" %d", g_dir, k % 2);
+        HANDLE pr = spawn(a);
+        CHECK(WaitForSingleObject(up, 30000) == WAIT_OBJECT_0, "the committing process");
+        HANDLE h = CreateFileW(in_dir(f, k % 2 ? L"k1.msi" : L"k0.msi"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE, "the file during commits");
+        /* killed as soon as the file holds two letters, or at some moment */
+        o[0].Offset = LETTERS / 8; o[1].Offset = LETTERS / 8 * 7;
+        ULONGLONG end = GetTickCount64() + 60 + 7 * k;
+        do for (int j = 0; j < 2; j++) ReadFile(h, &c[j], 1, &n, &o[j]); while (c[0] == c[1] && GetTickCount64() < end);
+        CHECK(TerminateProcess(pr, 9) && WaitForSingleObject(pr, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pr, &n) && n == 9, "killed: %lu", (unsigned long)n);
+        CloseHandle(pr); CloseHandle(h);
+        memset(b, 0, LETTERS + 1); memset(t, 0, sizeof t);
+        n = sizeof t; got = LETTERS + 1; type = 0;
+        if (k % 2) {
+            CHECK(has(f, L"G") == 1 && !MsiGetSummaryInformationW(0, f, 0, &si) && !MsiSummaryInfoGetPropertyA(si, 6, &type, &i, &ft, b, &got) && type == VT_LPSTR, "the summary after a kill");
+            MsiCloseHandle(si);
+        } else {
+            CHECK(!MsiOpenDatabaseW(f, MSIDBOPEN_READONLY, &db) && !MsiDatabaseOpenViewW(db, L"SELECT `N`, `D` FROM `G`", &v) && !MsiViewExecute(v, 0) && !MsiViewFetch(v, &r) &&
+                  !MsiRecordGetStringA(r, 1, t, &n) && !MsiRecordReadStream(r, 2, b, &got) && t[0] == b[0], "the database after a kill: '%s'", t);
+            MsiCloseHandle(r); MsiCloseHandle(v); MsiCloseHandle(db);
+        }
+        CHECK(got == LETTERS && !memcmp(b, b + 1, LETTERS - 1), "%s after a kill: %lu bytes, '%c' to '%c'", k % 2 ? "the summary" : "the database", (unsigned long)got, b[0], b[LETTERS - 1]);
+    }
+    free(b); CloseHandle(up);
+    /* a killed program leaves its unfinished new file */
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(in_dir(a, L"*"), &fd);
+    do if (wcsstr(fd.cFileName, L".tt-tmp.")) DeleteFileW(in_dir(f, fd.cFileName)); while (FindNextFileW(h, &fd));
+    FindClose(h);
+    DeleteFileW(in_dir(f, L"k0.msi")); DeleteFileW(in_dir(f, L"k1.msi")); DeleteFileW(in_dir(f, L"a.bin")); DeleteFileW(in_dir(f, L"b.bin"));
+}
+/* a commit that fails says so and loses nothing: something else has the place of the new file meanwhile */
+static void test_ktm(void)
+{
+    HANDLE (WINAPI *create)(void *, void *, DWORD, DWORD, DWORD, DWORD, LPWSTR) = proc("ktmw32", "CreateTransaction");
+    BOOL (WINAPI *commit)(HANDLE) = proc("ktmw32", "CommitTransaction"), (WINAPI *rollback)(HANDLE) = proc("ktmw32", "RollbackTransaction");
+    LONG (WINAPI *nt_commit)(HANDLE, BOOLEAN) = proc("ntdll", "NtCommitTransaction"), (WINAPI *en_commit)(HANDLE, LARGE_INTEGER *) = proc("ntdll", "NtCommitEnlistment");
+    LONG (WINAPI *new_tm)(HANDLE *, DWORD, void *, void *, ULONG, ULONG) = proc("ntdll", "NtCreateTransactionManager");
+    LONG (WINAPI *new_rm)(HANDLE *, DWORD, HANDLE, void *, void *, ULONG, void *) = proc("ntdll", "NtCreateResourceManager");
+    LONG (WINAPI *enlist)(HANDLE *, DWORD, HANDLE, HANDLE, void *, ULONG, ULONG, void *) = proc("ntdll", "NtCreateEnlistment");
+    HANDLE (WINAPI *open)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE, HANDLE, void *, void *) = proc("kernel32", "CreateFileTransactedW");
+    BOOL (WINAPI *del)(LPCWSTR, HANDLE) = proc("kernel32", "DeleteFileTransactedW");
+    WCHAR f[MAX_PATH], g[MAX_PATH]; DWORD w;
+    in_dir(f, L"tx.dat"); in_dir(g, L"gone.dat");
+    HANDLE tm = NULL, rm = NULL, en = NULL;
+    CHECK(new_tm(&tm, 0x1F003F, NULL, NULL, 1 /* TRANSACTION_MANAGER_VOLATILE */, 0) >= 0 && new_rm(&rm, 0x1F007F, tm, NULL, NULL, 1 /* RESOURCE_MANAGER_VOLATILE */, NULL) >= 0, "managers");
+    for (int i = 0; i < 4; i++) {   /* committed at the second attempt, by the other functions too (3: by its superior enlistment); or rolled back (2) */
+        put(g, "g", 1);
+        HANDLE t = create(NULL, NULL, 0, 0, 0, 0, NULL), h = open(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL, t, NULL, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "staged", 6, &w, NULL) && CloseHandle(h) && del(g, t), "a new file and a deletion in a transaction");
+        CHECK(CreateDirectoryW(f, NULL), "a folder in its place");
+        SetLastError(0);
+        if (i == 3) CHECK(enlist(&en, 0x1F001F, rm, t, NULL, 1 /* ENLISTMENT_SUPERIOR */, 0xFF, NULL) >= 0, "enlistment");
+        BOOL ok = i == 3 ? en_commit(en, NULL) >= 0 : i == 1 ? nt_commit(t, TRUE) >= 0 : commit(t);
+        CHECK(!ok && (i & 1 || GetLastError() == ERROR_ACCESS_DENIED), "a commit that cannot place its file: %d", ok);
+        CHECK(there(g), "the deletion of a failed commit");
+        CHECK(RemoveDirectoryW(f), "the folder goes");
+        if (i == 2) CHECK(rollback(t) && !there(f) && there(g), "RollbackTransaction after a failed commit");
+        else CHECK((i == 3 ? en_commit(en, NULL) >= 0 : i ? nt_commit(t, TRUE) >= 0 : commit(t)) && holds(f, "staged", 6) && !there(g), "the second commit: the file %d", there(f));
+        CloseHandle(t);
+        DeleteFileW(f); DeleteFileW(g);
+    }
+    CloseHandle(en); CloseHandle(rm); CloseHandle(tm);
 }
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)
@@ -483,7 +666,7 @@ static void test_msi_install(void)
     CHECK(!MsiConfigureProductW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT) && reg_is(L""), "uninstallation after msiexec");
 }
 
-/* ---- an installer that meets files in use, with other programs' operations waiting for the next start of Windows: three
+/* ---- an installer that meets files in use, with other programs' operations waiting for the next start of Windows: four
  * runs of this program in one prefix, each the first one there, so that it carries out what the last one left ---- */
 #define PEND L"C:\\heldpending"
 #define NT L"\\??\\"
@@ -520,6 +703,25 @@ static int pending(WCHAR (*s)[MAX_PATH], int max)
     for (DWORD i = 0; i + 1 < n / 2 && k < max; i += (DWORD)wcslen(b + i) + 1) wcscpy(s[k++], b + i);
     return k;
 }
+static int names(const WCHAR *all)   /* in a folder, . and .. too */
+{
+    WIN32_FIND_DATAW fd; int n = 0; HANDLE d = FindFirstFileW(all, &fd);
+    if (d == INVALID_HANDLE_VALUE) return 0;
+    do n++; while (FindNextFileW(d, &fd));
+    FindClose(d);
+    return n;
+}
+#define TARGET L"TARGETDIR=" PEND L"\\to"
+/* old files that are in use, and an installation over them: its files wait for the next start */
+static void install_in_use(const WCHAR *msi, const WCHAR *u, const WCHAR *w)
+{
+    CreateDirectoryW(PEND L"\\to", NULL);   /* (an uninstallation removes it) */
+    CHECK(put(u, "old u", 5) && put(w, "old w", 5), "old files");
+    HANDLE h = CreateFileW(u, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL), k = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    UINT r = MsiInstallProductW(msi, TARGET L" REBOOT=ReallySuppress");
+    CloseHandle(h); CloseHandle(k);
+    CHECK(r == ERROR_SUCCESS_REBOOT_REQUIRED && holds(u, "old u", 5) && holds(w, "old w", 5) && names(PEND L"\\to\\*.*") == 6, "installation over files in use: %u, %d names", r, names(PEND L"\\to\\*.*"));
+}
 static void test_pending(int run)
 {
     static const WCHAR msi[] = PEND L"\\from\\p.msi", u[] = PEND L"\\to\\u.dat", w[] = PEND L"\\to\\w.dat", del[] = PEND L"\\del", from[] = PEND L"\\ren", to[] = PEND L"\\ren.to";
@@ -534,18 +736,34 @@ static void test_pending(int run)
         put(u, "old u", 5); put(w, "old w", 5);
     } else {
         /* what the last run left has been carried out, in the order it was asked for */
-        CHECK(!there(del) && !there(from) && holds(to, "ren", 3), "run %d: the other program's delete %d and rename %d, %d", run, !there(del), !there(from), holds(to, "ren", 3));
-        CHECK(run == 2 ? holds(u, "old u", 5) && holds(w, "old w", 5) : holds(u, "new u", 5) && holds(w, "new w", 5), "run %d: the installed files", run);
-        WIN32_FIND_DATAW fd; int n = 0; HANDLE d = FindFirstFileW(PEND L"\\to\\*.*", &fd);
-        do n++; while (FindNextFileW(d, &fd));
-        FindClose(d);
-        CHECK(n == 4 /* with . and .. */, "run %d: %d names in the folder of the installation", run, n);
+        if (run < 4) CHECK(!there(del) && !there(from) && holds(to, "ren", 3), "run %d: the other program's delete %d and rename %d, %d", run, !there(del), !there(from), holds(to, "ren", 3));
+        CHECK(run == 2 ? holds(u, "old u", 5) && holds(w, "old w", 5) : run == 3 ? holds(u, "new u", 5) && holds(w, "new w", 5) : holds(u, "NEW U", 5) && holds(w, "NEW W", 5),
+              "run %d: the installed files", run);
+        int n = names(PEND L"\\to\\*.*");
+        CHECK(n == 4, "run %d: %d names in the folder of the installation", run, n);
         CHECK(pending(s, 16) == 0, "run %d: the list is still there", run);
-        CHECK(DeleteFileW(to), "delete");
+        CHECK(DeleteFileW(to) == (run < 4), "delete");
+    }
+    if (run >= 3) {
+        r = MsiConfigureProductExW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT, TARGET);
+        CHECK(!r && !there(u) && !there(w), "uninstallation: %u", r);
     }
     if (run == 3) {
-        r = MsiConfigureProductExW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT, L"TARGETDIR=" PEND L"\\to");
-        CHECK(!r && !there(u) && !there(w), "uninstallation: %u", r);
+        /* what waits for the next start goes with its product: nothing is there to come back */
+        install_in_use(msi, u, w);
+        r = MsiConfigureProductExW(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT, TARGET);
+        CHECK(!r && names(PEND L"\\to\\*.*") <= 2, "uninstallation before the next start: %u, %d names left", r, names(PEND L"\\to\\*.*"));
+        /* and it does not replace a newer file that was installed since: run 4 looks */
+        install_in_use(msi, u, w);
+        DWORD n; BYTE *cab = slurp(PEND L"\\from\\w.cab", &n);
+        memcpy(cab + n - 5, "NEW W", 5);
+        CHECK(put(PEND L"\\from\\w.cab", cab, n) && put(PEND L"\\from\\u.dat", "NEW U", 5), "newer files");
+        free(cab);
+        r = MsiInstallProductW(msi, L"REINSTALL=ALL REINSTALLMODE=amus " TARGET);
+        CHECK(!r && holds(u, "NEW U", 5) && holds(w, "NEW W", 5) && names(PEND L"\\to\\*.*") == 4, "newer files over free ones: %u, %d names", r, names(PEND L"\\to\\*.*"));
+        return;
+    }
+    if (run == 4) {
         DeleteFileW(PEND L"\\from\\u.dat"); DeleteFileW(PEND L"\\from\\w.cab"); DeleteFileW(msi);
         RemoveDirectoryW(PEND L"\\from"); RemoveDirectoryW(PEND L"\\to");
         CHECK(RemoveDirectoryW(PEND), "something is left in the folder");
@@ -556,7 +774,7 @@ static void test_pending(int run)
     h[0] = CreateFileW(u, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     h[1] = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     /* the first run rolls back after the files, the second goes through */
-    r = MsiInstallProductW(msi, run == 1 ? L"TARGETDIR=" PEND L"\\to REBOOT=ReallySuppress FAILIT=1" : L"TARGETDIR=" PEND L"\\to REBOOT=ReallySuppress");
+    r = MsiInstallProductW(msi, run == 1 ? TARGET L" REBOOT=ReallySuppress FAILIT=1" : TARGET L" REBOOT=ReallySuppress");
     CHECK(r == (run == 1 ? ERROR_INSTALL_FAILURE : ERROR_SUCCESS_REBOOT_REQUIRED), "run %d: installation over files in use: %u", run, r);
     CHECK(holds(u, "old u", 5) && holds(w, "old w", 5), "run %d: files in use were changed", run);
     CloseHandle(h[0]); CloseHandle(h[1]);
@@ -569,12 +787,6 @@ static void test_pending(int run)
 }
 
 /* ---- other functions that write a file the program names: one that another program keeps to itself stays as it is ---- */
-static void *proc(const char *dll, const char *fn)
-{
-    void *p = (void *)GetProcAddress(LoadLibraryA(dll), fn);
-    if (!p) { printf("no %s!%s\n", dll, fn); exit(3); }
-    return p;
-}
 static BOOL save_extract(const WCHAR *f)
 {
     HRESULT (WINAPI *extract)(LPCWSTR, LPCWSTR, DWORD, LPCWSTR, LPVOID, DWORD) = proc("advpack", "ExtractFilesW");
@@ -591,6 +803,19 @@ static BOOL mf_create(const WCHAR *f, DWORD m)
     if (FAILED(create(2 /* MF_ACCESSMODE_WRITE */, m, 0, f, &s))) return FALSE;
     s->lpVtbl->Release(s);
     return TRUE;
+}
+/* sweep176: what = 0 READ, 1 READ.ALLOW_WRITE_SHARING, 2 WRITE, 3 WRITE.ALLOW_WRITE_SHARING, 4 READWRITE, 5 CreateObjectFromURL.BYTESTREAM */
+static IUnknown *mf_open(int what, const WCHAR *f, HRESULT *hr)
+{
+    HRESULT (WINAPI *create)(DWORD, DWORD, DWORD, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
+    HRESULT (WINAPI *resolver)(IMFSourceResolver **) = proc("mfplat", "MFCreateSourceResolver");
+    IUnknown *u = NULL; IMFSourceResolver *sr = NULL; MF_OBJECT_TYPE t;
+    if (what < 5) { *hr = create(what < 2 ? 1 : what < 4 ? 2 : 3, 0, what == 1 || what == 3 ? MF_FILEFLAGS_ALLOW_WRITE_SHARING : 0, f, &u); return u; }
+    *hr = resolver(&sr);
+    if (*hr) return NULL;
+    *hr = sr->lpVtbl->CreateObjectFromURL(sr, f, MF_RESOLUTION_BYTESTREAM, NULL, &t, &u);
+    sr->lpVtbl->Release(sr);
+    return u;
 }
 static BOOL save_mf_reset(const WCHAR *f) { return mf_create(f, 2 /* MF_OPENMODE_RESET_IF_EXIST */); }
 static BOOL save_mf_delete(const WCHAR *f) { return mf_create(f, 4 /* MF_OPENMODE_DELETE_IF_EXIST */); }
@@ -652,7 +877,8 @@ static void test_siblings(void)
         CHECK(c[i].save(f) && !holds(f, OLD, sizeof OLD - 1), "%s once the file is free", c[i].what);
         DeleteFileW(f);
     }
-    /* resources of a file that another program opened after BeginUpdateResource */
+    /* resources of a file that something else has open (win26100 sweep175 q1440.res.EndUpdateResourceW.*, without
+     * .LoadLibraryEx_IMAGE_RESOURCE, 5 there: Titania's loader does not keep others from such a file yet) */
     WCHAR dll[MAX_PATH]; DWORD n;
     wcscpy(dll, g_self);
     wcscpy(wcsrchr(dll, L'\\') + 1, L"msi_ca64.dll");
@@ -667,27 +893,83 @@ static void test_siblings(void)
         if (held) CloseHandle(h);
         CHECK(ok == !held && holds(f, old, n) == held, "EndUpdateResource, held %d: %d", held, ok);
     }
-    free(old); DeleteFileW(f);
+    static const struct { const char *n; DWORD acc, share; int before, after; } rs[] = {   /* the error of EndUpdateResource; -1: no BeginUpdateResource */
+        { "nobody", 0, 0, 0, 0 }, { "read_share_all", GENERIC_READ, 7, 110, 110 }, { "read_share_read_write", GENERIC_READ, 3, 110, 110 }, { "read_share_read_delete", GENERIC_READ, 5, 110, 110 },
+        { "read_share_read", GENERIC_READ, 1, 110, 110 }, { "read_share_0", GENERIC_READ, 0, -1, 110 }, { "write_share_all", GENERIC_READ | GENERIC_WRITE, 7, -1, 110 }, { "write_share_read", GENERIC_READ | GENERIC_WRITE, 1, -1, 110 },
+        { "LoadLibraryEx_DATAFILE", 1, 0, 0, 0 }, { "mapped_view", 3, 0, 0, 0 }, { "read_only_attribute", 4, 0, -1, 5 }, { "deleted", 5, 0, 0, 110 } };
+    for (int k = 0; k < 12; k++) for (int late = 0; late < 2; late++) for (int drop = 0; drop < 2; drop++) {
+        if ((drop && k != 0 && k != 4) || (k == 11 && !late)) continue;
+        HANDLE h = NULL, u = NULL; HMODULE m = NULL; void *view = NULL;
+        CHECK(CopyFileW(dll, f, FALSE), "copy of a DLL"); SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL);
+        if (late) u = BeginUpdateResourceW(f, FALSE);
+        if (rs[k].acc > 5) { h = CreateFileW(f, rs[k].acc, rs[k].share, NULL, OPEN_EXISTING, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE, "%s", rs[k].n); }
+        if (rs[k].acc == 1) CHECK((m = LoadLibraryExW(f, NULL, LOAD_LIBRARY_AS_DATAFILE)) != NULL, "%s", rs[k].n);
+        if (rs[k].acc == 3) {
+            HANDLE q = CreateFileW(f, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL), map = CreateFileMappingW(q, NULL, PAGE_READONLY, 0, 0, NULL);
+            CHECK((view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0)) != NULL, "%s", rs[k].n); CloseHandle(map); CloseHandle(q);
+        }
+        if (rs[k].acc == 4) SetFileAttributesW(f, FILE_ATTRIBUTE_READONLY);
+        if (rs[k].acc == 5) CHECK(DeleteFileW(f), "%s", rs[k].n);
+        if (!late) u = BeginUpdateResourceW(f, FALSE);
+        int want = drop ? 0 : late ? rs[k].after : rs[k].before;
+        BOOL up = u && UpdateResourceW(u, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(7), 0, (void *)OLD, sizeof OLD);
+        SetLastError(0);
+        BOOL ok = u && EndUpdateResourceW(u, drop);
+        int e = u ? ok ? 0 : (int)GetLastError() : -1;
+        CHECK(up == (u != NULL) && e == want, "EndUpdateResourceW%s.%s.held_%s: %d, not %d", drop ? "_discard" : "", rs[k].n, late ? "after_Begin" : "before_Begin", e, want);
+        if (h) CloseHandle(h);
+        if (m) FreeLibrary(m);
+        if (view) UnmapViewOfFile(view);
+        CHECK(k == 11 ? !there(f) : holds(f, old, n) == (drop || want), "EndUpdateResourceW%s.%s.held_%s: bytes as before", drop ? "_discard" : "", rs[k].n, late ? "after_Begin" : "before_Begin");
+        SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL); DeleteFileW(f);
+    }
+    free(old);
     /* a byte stream keeps its file as Windows does (it passes mfplat:mfplat, mfplat.c:3436-3492) */
     HRESULT (WINAPI *create)(DWORD, DWORD, DWORD, LPCWSTR, IUnknown **) = proc("mfplat", "MFCreateFile");
     IUnknown *s1 = NULL, *s2 = NULL;
     const HRESULT held32 = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
     in_dir(f, L"s.bin"); put(f, OLD, sizeof OLD - 1);
-    CHECK(create(1, 0, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 0 && opens(f, GENERIC_WRITE, 7) == 32, "a stream that reads: others may read");
+    CHECK(create(1, 0, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 0 && opens(f, GENERIC_WRITE, 0) == 32, "a stream that reads: others may read");
     HRESULT h1 = create(1, 0, 0, f, &s2);
     if (h1 == S_OK) s2->lpVtbl->Release(s2);
     HRESULT h2 = create(2, 0, 0, f, &s2), h3 = create(3, 0, 0, f, &s2);
     CHECK(h1 == S_OK && h2 == held32 && h3 == held32, "MFCreateFile again, to read %#lx, to write %#lx, both %#lx", (unsigned long)h1, (unsigned long)h2, (unsigned long)h3);
     CHECK(DeleteFileW(f), "DeleteFile while a stream reads");
     s1->lpVtbl->Release(s1);
-    CHECK(create(2, 1 /* MF_OPENMODE_FAIL_IF_EXIST */, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 32, "a stream that writes: others may not read");
-    h1 = create(1, 0, 0, f, &s2); h2 = create(2, 0, 1 /* MF_FILEFLAGS_ALLOW_WRITE_SHARING */, f, &s2);
+    CHECK(create(2, 1 /* MF_OPENMODE_FAIL_IF_EXIST */, 0, f, &s1) == S_OK && opens(f, GENERIC_READ, 7) == 0 && opens(f, GENERIC_READ, 1) == 32, "a stream that writes: others may read if they share writing");
+    h1 = create(1, 0, 0, f, &s2); h2 = create(2, 0, MF_FILEFLAGS_ALLOW_WRITE_SHARING, f, &s2);
     CHECK(h1 == held32 && h2 == held32, "MFCreateFile again, to read %#lx, to write %#lx", (unsigned long)h1, (unsigned long)h2);
     s1->lpVtbl->Release(s1);
     CHECK(create(1, 0, 0, f, &s1) == S_OK, "MFCreateFile once the stream is gone");
     s1->lpVtbl->Release(s1);
     swprintf(g, MAX_PATH, L"file://%ls", f);
     CHECK(FAILED(create(1, 0, 0, g, &s1)), "MFCreateFile of a file: URL");
+    /* win26100 sweep176 q1440.mf.*: per holder the last digit of the error; then what others can do */
+    static const struct { const char *n, *held, *others; } mf[] = {
+        { "MFCreateFile.READ", "0002222200220", "0002222200" }, { "MFCreateFile.READ.ALLOW_WRITE_SHARING", "0002000200000", "0002222200" },
+        { "MFCreateFile.WRITE", "0022222222225", "2002222200" }, { "MFCreateFile.WRITE.ALLOW_WRITE_SHARING", "0022002222225", "2002222200" },
+        { "MFCreateFile.READWRITE", "0022222222225", "2002222200" }, { "CreateObjectFromURL.BYTESTREAM", "0002000200000", "0002222200" } };
+    static const struct { const char *n; DWORD acc, share; } mh[] = { { "nobody", 0, 0 }, { "read_share_all", GENERIC_READ, 7 }, { "read_share_read", GENERIC_READ, 1 }, { "read_share_0", GENERIC_READ, 0 },
+        { "write_share_all", GENERIC_WRITE, 7 }, { "write_share_read_write", GENERIC_WRITE, 3 }, { "write_share_read", GENERIC_WRITE, 1 }, { "write_share_0", GENERIC_WRITE, 0 },
+        { "MFCreateFile_READ", 1, 0 }, { "MFCreateFile_READ_ALLOW", 1, 1 }, { "MFCreateFile_WRITE", 1, 2 }, { "MFCreateFile_WRITE_ALLOW", 1, 3 }, { "read_only_file", 2, 0 } };
+    static const struct { DWORD acc, share; } mo[] = { { GENERIC_READ, 1 }, { GENERIC_READ, 3 }, { GENERIC_READ, 7 }, { GENERIC_READ, 0 }, { GENERIC_WRITE, 1 }, { GENERIC_WRITE, 2 }, { GENERIC_WRITE, 3 }, { GENERIC_WRITE, 7 }, { DELETE, 7 }, { DELETE, 3 } };
+    for (int k = 0; k < 6; k++) for (int i = 0; i < 13; i++) {
+        HANDLE q = INVALID_HANDLE_VALUE; IUnknown *o = NULL; HRESULT oh = 0, hr = 0;
+        if (mh[i].acc > 2) { q = CreateFileW(f, mh[i].acc, mh[i].share, NULL, OPEN_EXISTING, 0, NULL); CHECK(q != INVALID_HANDLE_VALUE, "%s", mh[i].n); }
+        else if (mh[i].acc == 1) { o = mf_open((int)mh[i].share, f, &oh); CHECK(!oh, "%s: %#lx", mh[i].n, (unsigned long)oh); }
+        else if (mh[i].acc == 2) SetFileAttributesW(f, FILE_ATTRIBUTE_READONLY);
+        IUnknown *u = mf_open(k, f, &hr);
+        HRESULT want = mf[k].held[i] == '0' ? S_OK : mf[k].held[i] == '2' ? held32 : E_ACCESSDENIED;
+        CHECK(hr == want, "%s.file_held_by_%s: %#lx, not %#lx", mf[k].n, mh[i].n, (unsigned long)hr, (unsigned long)want);
+        for (int j = 0; !i && u && j < 10; j++) {
+            DWORD e = opens(f, mo[j].acc, mo[j].share);
+            CHECK(e == (mf[k].others[j] == '2' ? 32u : 0u), "%s: others while it is open: %#lx/%lu: %lu", mf[k].n, (unsigned long)mo[j].acc, (unsigned long)mo[j].share, (unsigned long)e);
+        }
+        if (u) u->lpVtbl->Release(u);
+        if (o) o->lpVtbl->Release(o);
+        if (q != INVALID_HANDLE_VALUE) CloseHandle(q);
+        SetFileAttributesW(f, FILE_ATTRIBUTE_NORMAL);
+    }
     DeleteFileW(f);
     /* a held file keeps its name */
     UINT (WINAPI *ren)(LPCWSTR, LPCWSTR, void *, DWORD) = proc("winmm", "mmioRenameW");
@@ -767,6 +1049,7 @@ int wmain(int argc, WCHAR **argv)
     GetModuleFileNameW(NULL, g_self, MAX_PATH);
     if (argc > 3 && !wcscmp(argv[1], L"db")) return child_db(argv[2], _wtoi(argv[3]));
     if (argc > 2 && !wcscmp(argv[1], L"lock")) return child_lock(argv[2]);
+    if (argc > 3 && !wcscmp(argv[1], L"commit")) return child_commits(argv[2], _wtoi(argv[3]));
     if (argc > 2 && !wcscmp(argv[1], L"wait")) return child_wait(argv[2]);
     if (argc > 2 && !wcscmp(argv[1], L"pending")) {
         test_pending(_wtoi(argv[2]));
@@ -781,9 +1064,13 @@ int wmain(int argc, WCHAR **argv)
         test_ini();
         test_msi_open();
         test_msi_held();
+        test_msi_left();
+        test_msi_direct();
+        test_msi_killed();
         test_msi_savers();
         test_msi_install();
         test_siblings();
+        test_ktm();
     }
     if (!RemoveDirectoryW(g_dir)) {
         WCHAR all[MAX_PATH]; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(in_dir(all, L"*"), &fd);

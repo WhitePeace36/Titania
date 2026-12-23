@@ -9263,4 +9263,9 @@ tests/msi_ca.c                 ^test_held_files_1440\b
 src/msi_db.cpp                 ^(test_file_saves_1440|wave_1331_msi_closure_conformance|test_p7_win11_fuzz_parity_1440)\b
 src/p2_inst_ext.cpp            ^wave_1341_media_patch_closure\b
 src/msi_rollback.cpp           ^test_held_files_1440\b
+src/util/xattr_copy.h          ^test_held_files_1440\b
+src/msi_patch.cpp              ^test_held_files_1440\b
+src/ktm.cpp                    ^test_held_files_1440\b
+src/ktm_internal.h             ^test_held_files_1440\b
+src/ntdll_ktm_syscalls.cpp     ^test_held_files_1440\b
 src/process_env.cpp            ^test_held_files_1440 pending
