@@ -917,13 +917,9 @@ template <class T> void range_errno(T r, int saved)
  * number for the host parser to out, returns the characters read (0: no number). */
 template <class C> size_t ms_number(const C *s, void *loc, std::string &out)
 {
-    const char *dp = crt_decimal_point(loc);
-    size_t dl = strlen(dp);
-    WCHAR wdp = *crt_decimal_point_w(loc);
-    auto point = [&](const C *p) -> size_t {
-        if constexpr (sizeof(C) == 1) return dl && !strncmp(p, dp, dl) ? dl : 0;
-        else return wdp && *p == wdp ? 1 : 0;
-    };
+    const C *dp;
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    auto point = [&](const C *p) { size_t i = 0; while (dp[i] && p[i] == dp[i]) i++; return dp[i] ? 0 : i; };
     auto digit = [](C c) { return c >= '0' && c <= '9'; };
     const C *p = s;
     while (*p == ' ' || (*p >= 9 && *p <= 13)) p++;

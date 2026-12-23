@@ -690,8 +690,8 @@ static void test_control(void)
         }
 #endif
 #ifdef _WIN64
-        /* nearbyint and nearbyintf of a denormal leave no trace, as the C standard has it (not recorded on Windows: question
-         * 274; Titania's nearbyint left "denormal", nearbyintf nothing) */
+        /* nearbyint of a denormal leaves no trace, as nearbyintf always did here. The C standard exempts it from "inexact"
+         * alone, not from the denormal flag; not recorded on Windows (question 274) */
         { fn_t f = SYM(d, "nearbyint"); fnf_t ff = SYM(d, "nearbyintf");
           if (f && ff) { clear(); f(dbl(1)); unsigned s = status(); clear(); ff(flt(1)); CHECK(!s && !status(), "%s!nearbyint of a denormal: status %x, nearbyintf %x", dll_name[d], s, status()); } }
 #endif

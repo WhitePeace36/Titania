@@ -920,8 +920,10 @@ TT_SCAN_INLINE int wcsnicmp_any(const WCHAR *a, const WCHAR *b, size_t n)
 {
     size_t i = scan_cmp(a, b, n);
     if (i == n) return 0;
-    WCHAR x = ascii_lower(rd16(a + i)), y = ascii_lower(rd16(b + i));
-    return x == y && x ? wcsnicmp_fold(a + i, b + i, n - i) : (int)x - (int)y;
+    WCHAR x = rd16(a + i), y = rd16(b + i);
+    if (x == y) return 0;                                   /* the end of both */
+    x = ascii_lower(x), y = ascii_lower(y);
+    return x == y ? wcsnicmp_fold(a + i, b + i, n - i) : (int)x - (int)y;
 }
 CDECL TT_SCAN_FN int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { return wcsnicmp_any(a, b, SIZE_MAX); }
 CDECL TT_SCAN_FN int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
