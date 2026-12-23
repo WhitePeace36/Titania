@@ -62,11 +62,14 @@ static int child(const char *map_name, int race)
     void *fn = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateProcess");
     if (!fn) return 5;
     if (race) {
-        BYTE *bad = (BYTE *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);   /* freed: unmapped */
-        if (!bad || !VirtualFree(bad, 0, MEM_RELEASE) || !AddVectoredExceptionHandler(1, race_veh)) return 6;
+        /* reserved and never freed (bug: a freed range, which the new thread's own memory could take: no fault came, and the
+         * loop below never ended) */
+        BYTE *bad = (BYTE *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+        if (!bad || !AddVectoredExceptionHandler(1, race_veh)) return 6;
         HANDLE t = CreateThread(NULL, 0, race_thread, bad, 0, NULL);
         if (!t) return 7;
-        while (InterlockedCompareExchange(&race_faults, 0, 0) < 16) Sleep(1);
+        for (ULONGLONG end = GetTickCount64() + 20000; InterlockedCompareExchange(&race_faults, 0, 0) < 16; Sleep(1))
+            if (GetTickCount64() > end) return 8;
     }
     void *top = base + MAP_SIZE - 64;
 #ifdef _WIN64

@@ -346,7 +346,7 @@ SELF_CTX_ENTRY tt_NtSetContextThread, tt_nt_set_context_entry
 SELF_CTX_ENTRY tt_GetThreadContext, tt_get_thread_context_entry
 SELF_CTX_ENTRY tt_SetThreadContext, tt_set_thread_context_entry
 
-/* Save all 16 caller GP regs before any C++ prologue into CONTEXT at 0x30(%rsp); keeps %rcx, %rdx intact,
+/* Save all 16 caller GP and XMM regs and MXCSR before any C++ prologue into CONTEXT at 0x30(%rsp); keeps %rcx, %rdx intact,
  * passes &CONTEXT in %r8 and caller %rbp in %r9 (ms_abi). */
 .macro NT_CONT_PROLOGUE
     .cfi_startproc
@@ -371,6 +371,23 @@ SELF_CTX_ENTRY tt_SetThreadContext, tt_set_thread_context_entry
     movq %r13, 0x30+0xe0(%rsp)
     movq %r14, 0x30+0xe8(%rsp)
     movq %r15, 0x30+0xf0(%rsp)
+    stmxcsr 0x30+0x34(%rsp)
+    movaps %xmm0, 0x30+0x1a0(%rsp)
+    movaps %xmm1, 0x30+0x1b0(%rsp)
+    movaps %xmm2, 0x30+0x1c0(%rsp)
+    movaps %xmm3, 0x30+0x1d0(%rsp)
+    movaps %xmm4, 0x30+0x1e0(%rsp)
+    movaps %xmm5, 0x30+0x1f0(%rsp)
+    movaps %xmm6, 0x30+0x200(%rsp)
+    movaps %xmm7, 0x30+0x210(%rsp)
+    movaps %xmm8, 0x30+0x220(%rsp)
+    movaps %xmm9, 0x30+0x230(%rsp)
+    movaps %xmm10, 0x30+0x240(%rsp)
+    movaps %xmm11, 0x30+0x250(%rsp)
+    movaps %xmm12, 0x30+0x260(%rsp)
+    movaps %xmm13, 0x30+0x270(%rsp)
+    movaps %xmm14, 0x30+0x280(%rsp)
+    movaps %xmm15, 0x30+0x290(%rsp)
     movq (%rbp), %rax
     movq %rax, 0x30+0xa0(%rsp)
     leaq 16(%rbp), %rax
@@ -402,6 +419,22 @@ tt_NtContinueEx:
     popq %rbp
     .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
+
+/* void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec): tt_rtl_restore_context_c(ctx, rec, live). live, the
+ * registers at this entry, only for a context without CONTEXT_FLOATING_POINT (0x100008): it keeps the program's. */
+    .globl tt_RtlRestoreContext
+    .type tt_RtlRestoreContext, @function
+tt_RtlRestoreContext:
+    .cfi_startproc
+    movl 0x30(%rcx), %eax
+    notl %eax
+    xorl %r8d, %r8d
+    testl $0x100008, %eax
+    jz tt_rtl_restore_context_c
+    .cfi_endproc
+    NT_CONT_PROLOGUE
+    call tt_rtl_restore_context_c
     .cfi_endproc
 
 /* void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
@@ -1320,8 +1353,8 @@ tt_capture_context_self:
     ret $4
 
 /* void WINAPI RtlCaptureContext(CONTEXT *): Windows' i386 one reports the caller's caller through the caller's EBP
- * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), stores 16-bit live segment selectors (preserving upper
- * 16 bits of each Seg* field), and leaves EFLAGS alone. */
+ * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), stores 16-bit segment selectors (preserving upper 16 bits
+ * of each Seg* field; bug: FS and GS were the host's 0x6b and 0x63), and leaves EFLAGS alone. */
     .globl tt_RtlCaptureContext
     .type tt_RtlCaptureContext, @function
 tt_RtlCaptureContext:
@@ -1342,8 +1375,8 @@ tt_RtlCaptureContext:
     movw %ss, 0xc8(%eax)
     movw %ds, 0x98(%eax)
     movw %es, 0x94(%eax)
-    movw %fs, 0x90(%eax)
-    movw %gs, 0x8c(%eax)
+    movw $0x53, 0x90(%eax)             /* Windows' TEB and data selectors, as SAVE32's */
+    movw $0x2b, 0x8c(%eax)
     movl 0(%ebp), %ecx;  movl %ecx, 0xb4(%eax)
     movl 4(%ebp), %ecx;  movl %ecx, 0xb8(%eax)
     leal 8(%ebp), %ecx;  movl %ecx, 0xc4(%eax)
@@ -1447,8 +1480,9 @@ tt_restore_context32:
  * tt_xstate_raise: up to 0x460) and the saved ebp at CTX-4 (tt_raise_exception_impl32) */
 #define CTX 0x470
 
-/* Snapshot caller GP regs before any C++ prologue for NtContinue/NtContinueEx (stdcall 2 args = ret $8). */
-.macro NT_CONT32_BODY target
+/* Snapshot caller GP and XMM regs and MXCSR before any C++ prologue for NtContinue/NtContinueEx (stdcall 2 args =
+ * ret $8), NtSetContextThread and SetThreadContext (the same), and RtlRestoreContext (cdecl). */
+.macro NT_CONT32_BODY target, pop=8
     pushl %ebp
     movl %esp, %ebp
     andl $-16, %esp
@@ -1459,6 +1493,15 @@ tt_restore_context32:
     movl %edx, 0xa8(%esp)
     movl %ecx, 0xac(%esp)
     movl %eax, 0xb0(%esp)
+    stmxcsr 0xe4(%esp)
+    movups %xmm0, 0x16c(%esp)
+    movups %xmm1, 0x17c(%esp)
+    movups %xmm2, 0x18c(%esp)
+    movups %xmm3, 0x19c(%esp)
+    movups %xmm4, 0x1ac(%esp)
+    movups %xmm5, 0x1bc(%esp)
+    movups %xmm6, 0x1cc(%esp)
+    movups %xmm7, 0x1dc(%esp)
     movl (%ebp), %eax
     movl %eax, 0xb4(%esp)
     movl 4(%ebp), %eax
@@ -1467,13 +1510,13 @@ tt_restore_context32:
     movl %eax, 0xc4(%esp)
     movl %esp, %edx
     subl $4, %esp                      /* 16-byte align before 3 pushes (12 bytes) */
-    pushl %edx                         /* const CONTEXT *caller_gp */
-    pushl 12(%ebp)                     /* alert / arg */
-    pushl 8(%ebp)                      /* ctx */
+    pushl %edx                         /* const CONTEXT *caller */
+    pushl 12(%ebp)                     /* alert / arg / rec; ctx */
+    pushl 8(%ebp)                      /* ctx; thread handle */
     call \target
     movl %ebp, %esp
     popl %ebp
-    ret $8
+    ret $\pop
 .endm
 
     .globl tt_NtContinue
@@ -1486,6 +1529,23 @@ tt_NtContinue:
     .type tt_NtContinueEx, @function
 tt_NtContinueEx:
     NT_CONT32_BODY tt_nt_continue_ex_c
+
+    .globl tt_RtlRestoreContext
+    .type tt_RtlRestoreContext, @function
+tt_RtlRestoreContext:
+    NT_CONT32_BODY tt_rtl_restore_context_c, 0
+
+    .globl tt_NtSetContextThread
+    .hidden tt_NtSetContextThread
+    .type tt_NtSetContextThread, @function
+tt_NtSetContextThread:
+    NT_CONT32_BODY tt_nt_set_context_c
+
+    .globl tt_SetThreadContext
+    .hidden tt_SetThreadContext
+    .type tt_SetThreadContext, @function
+tt_SetThreadContext:
+    NT_CONT32_BODY tt_set_thread_context_c
 
 /* void WINAPI RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException

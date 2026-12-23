@@ -598,6 +598,22 @@ static void test_fls_validation_reuse_exit(void)
     CHECK(WaitForSingleObject(mth, 5000) == WAIT_OBJECT_0, "fls_multipass_worker hung");
     CloseHandle(mth);
     CHECK(InterlockedCompareExchange(&g_fls_pass1_hits, 0, 0) == 1, "FLS pass1 destructor did not run");
+    /* one pass, upwards: a value set in a lower slot is not seen any more, one in a higher slot is
+     * (q1440.fls.callback_sets_other_slot.other_slot_lower.return, .other_slot_higher.return) */
+    CHECK(g_fls_pass2_slot < slot1, "FlsAlloc gives the lowest free slot: %lu, %lu", g_fls_pass2_slot, slot1);
+    CHECK(InterlockedCompareExchange(&g_fls_pass2_hits, 0, 0) == 0, "FLS callback of a lower slot ran on thread exit");
+    FlsFree(slot1);
+    DWORD high = FlsAlloc(fls_pass2_cb), low = g_fls_pass2_slot;
+    FlsFree(low);
+    slot1 = FlsAlloc(fls_pass1_cb);
+    g_fls_pass2_slot = high;
+    CHECK(slot1 == low && high > slot1, "slots: %lu, %lu", slot1, high);
+    InterlockedExchange(&g_fls_pass1_hits, 0);
+    InterlockedExchange(&g_fls_pass2_hits, 0);
+    mth = CreateThread(NULL, 0, fls_multipass_worker, (void *)(uintptr_t)slot1, 0, NULL);
+    CHECK(WaitForSingleObject(mth, 5000) == WAIT_OBJECT_0, "fls_multipass_worker (higher slot) hung");
+    CloseHandle(mth);
+    CHECK(InterlockedCompareExchange(&g_fls_pass1_hits, 0, 0) == 1, "FLS pass1 destructor did not run (higher slot)");
     CHECK(InterlockedCompareExchange(&g_fls_pass2_hits, 0, 0) == 1, "FLS pass2 destructor did not run on thread exit");
     FlsFree(slot1);
     FlsFree(g_fls_pass2_slot);

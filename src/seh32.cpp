@@ -752,13 +752,14 @@ static const uint8_t *xstate_ymm_restore32(const CONTEXT *c, uint8_t *out, NTSTA
     if (k == XstateYmmKind::InitState) { memset(out, 0, 256); return out; }
     return nullptr;
 }
-/* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c */
-static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr, const CONTEXT *live_gp = nullptr)
+/* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c; live: the program's
+ * registers at the call's entry (seh_asm.S) for what the context does not carry, its general ones only with live_gp */
+static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr, const CONTEXT *live = nullptr, bool live_gp = false)
 {
     CONTEXT &sc = *sc_p;
     if (live_gp && (sc.ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) {
-        sc.Eax = live_gp->Eax; sc.Ecx = live_gp->Ecx; sc.Edx = live_gp->Edx;
-        sc.Ebx = live_gp->Ebx; sc.Esi = live_gp->Esi; sc.Edi = live_gp->Edi;
+        sc.Eax = live->Eax; sc.Ecx = live->Ecx; sc.Edx = live->Edx;
+        sc.Ebx = live->Ebx; sc.Esi = live->Esi; sc.Edi = live->Edi;
     }
     alignas(16) uint8_t ymmh_buf[256];
     NTSTATUS xst = 0;
@@ -778,7 +779,10 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const
     if (has_ext || has_fp) {
         alignas(16) uint8_t fx[512] = {};
         if (has_ext) memcpy(fx, sc.ExtendedRegisters, 512);
-        else __asm__ volatile("fxsave %0" : "=m"(fx));
+        else {
+            __asm__ volatile("fxsave %0" : "=m"(fx));
+            if (live) { memcpy(fx + 24, live->ExtendedRegisters + 24, 4); memcpy(fx + 160, live->ExtendedRegisters + 160, 128); }
+        }
         if (has_fp) {
             bool use_fpu = !has_ext
                 || (orig_fp ? memcmp(&sc.FloatSave, orig_fp, sizeof *orig_fp) != 0 : float_save_nonempty(&sc.FloatSave));
@@ -788,15 +792,19 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc_p, const
         mxcsr &= host_mxcsr_mask;
         memcpy(fx + 24, &mxcsr, 4);
         __asm__ volatile("fxrstor %0" : : "m"(fx));
+    } else if (live) {   /* (bug: the XMM registers as the runtime's own code had left them; no fxsave and fxrstor: 100 ns) */
+        __asm__ volatile("ldmxcsr 24(%0)\n movups 160(%0), %%xmm0\n movups 176(%0), %%xmm1\n movups 192(%0), %%xmm2\n movups 208(%0), %%xmm3\n"
+                         "movups 224(%0), %%xmm4\n movups 240(%0), %%xmm5\n movups 256(%0), %%xmm6\n movups 272(%0), %%xmm7"
+                         : : "r"(live->ExtendedRegisters) : "memory");
     }
     if (ymmh) tt_ymmh_load(ymmh);   /* last: no host code after it (the fxrstor above kept them) */
     if (sc.EFlags & 0x10100u) tt_restore_context32_iret(&sc);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(&sc);
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr, const CONTEXT *live_gp = nullptr)
+static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr)
 {
     alignas(16) CONTEXT sc = *c;
-    restore_context_local(&sc, c, orig_fp, xs, ymmh_pre, live_gp);
+    restore_context_local(&sc, c, orig_fp, xs, ymmh_pre);
 }
 extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *c, const uint8_t *ymmh)
 {
@@ -2401,7 +2409,7 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx,
            (unsigned)ctx->Edx, (unsigned)ctx->Ebx, got, hex);
 }
-static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller_gp)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, bool live_gp = true)
 {
     NTSTATUS pst = 0;
     alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE memcpy/APCs (no libc vzeroupper yet) */
@@ -2414,15 +2422,15 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     else if (deliver_apc) tt_run_apcs();
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont32_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue32(&local_ctx);
-    restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, ymmh, caller_gp);
+    restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, ymmh, caller, live_gp);
 }
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);
-extern "C" NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller_gp)
+extern "C" NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    return nt_continue_impl(ctx, alert != 0, false, caller_gp);
+    return nt_continue_impl(ctx, alert != 0, false, caller);
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -2430,7 +2438,7 @@ struct KCONTINUE_ARGUMENT_ {
     ULONGLONG Reserved[2];
 };
 static_assert(sizeof(KCONTINUE_ARGUMENT_) == 24, "KCONTINUE_ARGUMENT ABI size");
-extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller_gp)
+extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
@@ -2447,14 +2455,15 @@ extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *
     } else {
         test_alert = (ULONG_PTR)arg != 0;
     }
-    return nt_continue_impl(ctx, test_alert, deliver_apc, caller_gp);
+    return nt_continue_impl(ctx, test_alert, deliver_apc, caller);
 }
-extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec);   /* seh_asm.S */
+extern "C" void tt_rtl_restore_context_c(CONTEXT *ctx, EXCEPTION_RECORD *rec, const CONTEXT *caller)
 {
     (void)rec;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return;
-    (void)nt_continue_impl(ctx, false, false, nullptr);
+    (void)nt_continue_impl(ctx, false, false, caller, false);
 }
 
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)

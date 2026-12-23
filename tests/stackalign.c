@@ -424,12 +424,15 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
         void *p_unwind = (void *)GetProcAddress(nt, "RtlUnwind");
         if (p_unwind) {
             NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
-            EXCEPTION_REGISTRATION_RECORD stop = { tib->ExceptionList, (PEXCEPTION_ROUTINE)unwind_cb };
-            EXCEPTION_REGISTRATION_RECORD top = { &stop, (PEXCEPTION_ROUTINE)unwind_cb };
-            tib->ExceptionList = &top;
+            /* one struct: the inner record lies below the outer one, as a chain does (two variables: the compiler chose, and
+             * the unwind to a frame below the head is C0000029 on Windows too: q1440.run.stackalign, x86) */
+            struct { EXCEPTION_REGISTRATION_RECORD top, stop; } ch;
+            ch.stop.Next = tib->ExceptionList; ch.stop.Handler = (PEXCEPTION_ROUTINE)unwind_cb;
+            ch.top.Next = &ch.stop; ch.top.Handler = (PEXCEPTION_ROUTINE)unwind_cb;
+            tib->ExceptionList = &ch.top;
             cb_ok = 0;
-            CHECK(CALL(mod, p_unwind, P(&stop), 0, 0, 0x1234) == 0x1234 && cb_ok == 1 && tib->ExceptionList == &stop);
-            tib->ExceptionList = stop.Next;
+            CHECK(CALL(mod, p_unwind, P(&ch.stop), 0, 0, 0x1234) == 0x1234 && cb_ok == 1 && tib->ExceptionList == &ch.stop);
+            tib->ExceptionList = ch.stop.Next;
         }
 #endif
     }

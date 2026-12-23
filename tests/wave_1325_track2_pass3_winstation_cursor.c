@@ -176,6 +176,7 @@ static void test_p3_probes_imm_gdi_cp(void)
 }
 
 static BOOL CALLBACK enum_cb_val(LPSTR name, LPARAM lp) { (void)name; return (BOOL)lp; }
+static BOOL CALLBACK enum_cb_count(LPSTR name, LPARAM lp) { (void)name; ++*(int *)lp; return TRUE; }
 
 static void test_winstation_om(void)
 {
@@ -287,7 +288,8 @@ static void test_winstation_om(void)
     HWINSTA ws_b = CreateWindowStationA("w1325_ws_b", 0, WINSTA_ALL_ACCESS, NULL);
     CHECK(ws_b != NULL, "create ws_b");
     int count_b = 0;
-    CHECK(EnumDesktopsA(ws_b, enum_cb_val, (LPARAM)0) == TRUE, "ws_b must not inherit desk_a (count=%d)", count_b);
+    /* no desktops: FALSE and no callback (own-tests wave_1325:290 and export_parity:542, x64 and x86) */
+    CHECK(EnumDesktopsA(ws_b, enum_cb_count, (LPARAM)&count_b) == FALSE && count_b == 0, "ws_b must not inherit desk_a (count=%d)", count_b);
     SetLastError(0xdeadbeef);
     CHECK(!SwitchDesktop(desk_a) && GetLastError() == ERROR_ACCESS_DENIED, "SwitchDesktop(desk_a) still denied");
     CHECK(CloseDesktop(desk_a) && CloseWindowStation(ws_b), "close desk_a & ws_b");

@@ -12,10 +12,19 @@
 #include <aclapi.h>
 #include <ddeml.h>
 #include <sddl.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 
 static int fails;
+static jmp_buf av_jmp;
+static ULONG_PTR av_info[2];
+static LONG CALLBACK av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    av_info[0] = ep->ExceptionRecord->ExceptionInformation[0]; av_info[1] = ep->ExceptionRecord->ExceptionInformation[1];
+    longjmp(av_jmp, 1);
+}
 #define CHECK(c) do { \
     if (!(c)) { printf("FAIL %s:%d: %s (err=%lu)\n", __FILE__, __LINE__, #c, GetLastError()); fails++; } \
 } while (0)
@@ -134,7 +143,16 @@ static void test_cross_dll_forwarders(void)
         PROCESSOR_NUMBER pn = { 0xFFFF, 0xFF, 0xFF };
         pProcEx(&pn);
         CHECK(pn.Group == 0 && pn.Reserved == 0);
-        pProcEx(NULL); /* NULL must not crash */
+        /* an address that cannot be written: x64 raises a write access violation, x86 returns (q1440.procnum.*.null, .100) */
+        void *veh = AddVectoredExceptionHandler(1, av_veh);
+        for (ULONG_PTR a = 0; a <= 0x100; a += 0x100) {
+            volatile int raised = 0;
+            av_info[0] = av_info[1] = 99;
+            if (!setjmp(av_jmp)) pProcEx((PROCESSOR_NUMBER *)a); else raised = 1;
+            CHECK(raised == (sizeof(void *) == 8));
+            CHECK(!raised || (av_info[0] == 1 && av_info[1] == a));
+        }
+        RemoveVectoredExceptionHandler(veh);
     }
     if (pAddVch && pRemVch) {
         void *h = pAddVch(1, dummy_vch);
@@ -516,7 +534,9 @@ static void test_aw_user32(void)
     HWINSTA ws = CreateWindowStationA(ws_name, 0, WINSTA_ALL_ACCESS, NULL);
     CHECK(ws != NULL);
     HWINSTA ws2 = OpenWindowStationA(ws_name, FALSE, WINSTA_ALL_ACCESS);
-    CHECK(ws2 == ws);
+    CHECK(ws2 && ws2 != ws);   /* the same station through a handle of its own (own-tests export_parity:519, x64 and x86) */
+    char ws2_name[64] = { 0 };
+    CHECK(GetUserObjectInformationA(ws2, UOI_NAME, ws2_name, sizeof ws2_name, NULL) && !strcmp(ws2_name, ws_name) && CloseWindowStation(ws2));
     SetLastError(0);
     CHECK(OpenWindowStationA("NoSuchWinSta_304", FALSE, WINSTA_ALL_ACCESS) == NULL &&
           GetLastError() == ERROR_FILE_NOT_FOUND);
@@ -539,11 +559,16 @@ static void test_aw_user32(void)
     CHECK(!EnumWindowStationsA(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     struct enum_ctx dc = { 0, 0, 0, 0, "Default", dk_name };
-    CHECK(EnumDesktopsA(ws, enum_cb_a, (LPARAM)&dc) && dc.found_default && dc.found_custom);
+    /* CreateDesktop makes the desktop in the process's window station, so `ws` has none: FALSE, no callback, last error kept
+     * (own-tests export_parity:542, 544, 546, x64 and x86) */
+    HWINSTA own = GetProcessWindowStation();
+    CHECK(EnumDesktopsA(own, enum_cb_a, (LPARAM)&dc) && dc.found_default && dc.found_custom);
     dc.count = 0; dc.stop_after = 1;
-    CHECK(!EnumDesktopsA(ws, enum_cb_a, (LPARAM)&dc) && dc.count == 1);
+    CHECK(!EnumDesktopsA(own, enum_cb_a, (LPARAM)&dc) && dc.count == 1);
+    dc.count = 0; dc.stop_after = 0;
     SetLastError(0);
-    CHECK(!EnumDesktopsA(ws, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!EnumDesktopsA(ws, enum_cb_a, (LPARAM)&dc) && dc.count == 0 && GetLastError() == 0);
+    CHECK(!EnumDesktopsA(ws, NULL, 0) && GetLastError() == 0);
     SetLastError(0);
     CHECK(!EnumDesktopsA((HANDLE)(uintptr_t)0x1234, enum_cb_a, (LPARAM)&dc) &&
           GetLastError() == ERROR_INVALID_HANDLE);

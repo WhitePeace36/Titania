@@ -5670,6 +5670,7 @@ src/taskschd_engine.cpp   ^wave_1340_siblings_async_locks_xproc\b
 # wave_1345: x64 t->win_stack live-game regressions (ARC Raiders teardown SEH + off-TEB UEF, AoE3DE mem_lock stack growth)
 tests/wave_1345_winstack_livegame_regressions.c ^wave_1345_winstack_livegame_regressions\b
 src/process.cpp           ^wave_1345_winstack_livegame_regressions\b
+src/process_suspend.cpp   ^wave_1345_winstack_livegame_regressions\b
 src/process_thread.cpp    ^wave_1345_winstack_livegame_regressions\b
 src/seh.cpp               ^wave_1345_winstack_livegame_regressions\b
 src/seh32.cpp             ^wave_1345_winstack_livegame_regressions\b
@@ -6998,6 +6999,8 @@ src/seh.cpp                    ^test_hunt5_vm_sync\b
 src/cursoricon.cpp             ^test_hunt5_vm_sync\b
 src/debugapi.cpp               ^test_hunt5_vm_sync\b
 src/kernel32_ext.cpp           ^test_hunt5_vm_sync\b
+src/kernel32_ext.cpp           ^export_parity\b
+src/user32_misc.cpp            ^export_parity\b
 src/kernel32_sysinfo.cpp       ^test_hunt5_vm_sync\b
 src/kernel32.cpp               ^test_hunt5_vm_sync\b
 src/process_thread.cpp         ^test_hunt5_vm_sync\b
@@ -9296,3 +9299,10 @@ src/seh.cpp                    ^test_main_stack_1440\b
 src/seh32.cpp                  ^test_main_stack_1440\b
 tests/test_main_stack_1440.c   ^test_main_stack_1440\b
 tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b
+src/seh.cpp                    ^(test_context_flags_1440|wave_916|wave_905)\b
+src/seh32.cpp                  ^test_context_flags_1440\b
+src/seh_asm.S                  ^(test_context_flags_1440|wave_916|wave_905)\b
+src/process_suspend.cpp        ^test_context_flags_1440\b
+src/misc.cpp                   ^test_context_flags_1440\b
+src/ntdll_thread.cpp           ^test_context_flags_1440\b
+tests/test_context_flags_1440.c ^test_context_flags_1440\b

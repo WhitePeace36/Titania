@@ -46,7 +46,8 @@ struct tt_fiber {
     void *ntb_frame;              /* x64: its tt_ntb_frame while not running (nt_hook_call.h) */
     tt_ntb_host_frame *ntb_host_rec; /* x64: its tt_ntb_host_rec while not running */
 #endif
-    void *stack_base, *stack_limit, *dealloc;
+    void *stack_base, *stack_limit, *dealloc;   /* the TEB's, taken at each switch: the program may have changed them */
+    uint8_t *mem;                 /* the stack CreateFiber made, alloc_size bytes */
     void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
     ULONG guaranteed;             /* and its SetThreadStackGuarantee */
     DWORD flags;                  /* FIBER_FLAG_FLOAT_SWITCH (1) */
@@ -524,8 +525,8 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
         tt_conv_stack *e = (tt_conv_stack *)calloc(1, sizeof *e);
         if (e) {
             e->borrower_serial = t->serial;
-            e->dealloc = f->dealloc;
-            e->stack_base = f->stack_base;
+            e->dealloc = f->mem;
+            e->stack_base = f->mem + f->alloc_size;
             e->alloc_size = f->alloc_size;
             pthread_mutex_lock(&conv_fiber_lock);
             conv_stacks.push_back(e);
@@ -576,7 +577,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->flags = flags; f->magic = FIBER_MAGIC;
     fiber_init_fx(f->fx);
-    f->dealloc = mem; f->alloc_size = size;
+    f->dealloc = f->mem = mem; f->alloc_size = size;
     f->stack_limit = mem + TT_FIBER_GUARD; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
@@ -609,20 +610,10 @@ static WINAPI void tt_SwitchToFiber(void *target)
     /* at the end of the stack: the overflow comes now, while the TEB still describes the stack we are on (bug: a push
      * of tt_fiber_switch that reached the guard found the other fiber's bounds there: a fatal host fault) */
     (void)*((volatile char *)__builtin_frame_address(0) - 1024);
-    from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
-    from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     from->fls = tt_fls_swap(to->fls);
     to->fls = NULL;
     from->actctx = tt_actctx_fiber_switch(to->actctx);
-    TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
-    TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
     tt_thread *t = tt_current();
-    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
-    from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
-    t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
-    from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
-    TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
-    TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
     from->seh_state = tt_seh_fiber_swap(to->seh_state);
     to->seh_state = NULL;
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
@@ -681,6 +672,18 @@ static WINAPI void tt_SwitchToFiber(void *target)
         pthread_mutex_unlock(&conv_fiber_lock);
     }
 #endif
+    /* the stack last, after every call but tt_fiber_switch itself (bug: tt_seh_fiber_swap, whose frame is larger than what
+     * was touched above, reached the guard with the other fiber's bounds in the TEB: a fatal host fault) */
+    from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
+    from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
+    TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
+    t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
+    from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
+    t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
+    from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
+    TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
+    TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
     tt_fiber_switch(&from->rsp, to->rsp, (from->flags & 1u) ? from->fx : nullptr, (to->flags & 1u) ? to->fx : nullptr);
 #ifdef __x86_64__
     tt_thread *resumed = tt_current();
@@ -716,8 +719,8 @@ extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo)
 {
     if (!(__atomic_load_n((const uint16_t *)(t->teb + TEB_SameTebFlags), __ATOMIC_ACQUIRE) & TEB_STF_HAS_FIBER_DATA)) return false;
     tt_fiber *f = *(tt_fiber **)(t->teb + TEB_FiberData);
-    size_t dealloc, size;
-    return f && tt_peek_word((const size_t *)&f->dealloc, &dealloc) && dealloc == lo && tt_peek_word(&f->alloc_size, &size) && size;
+    size_t mem, size;
+    return f && tt_peek_word((const size_t *)&f->mem, &mem) && mem == lo && tt_peek_word(&f->alloc_size, &size) && size;
 }
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static WINAPI void tt_DeleteFiber(void *fiber)
@@ -734,7 +737,6 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     void **fls = f->fls;
     f->fls = nullptr;
     if (fls) tt_fls_destroy(fls);   /* FLS callbacks run for the deleted fiber's values */
-    tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0)) {
         pthread_mutex_lock(&conv_fiber_lock);
@@ -752,7 +754,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     }
 #endif
     tt_fiber_park *park = nullptr;
-    void *unmap_addr = f->alloc_size ? f->dealloc : nullptr;
+    void *unmap_addr = f->alloc_size ? f->mem : nullptr;   /* (bug: f->dealloc, what the TEB named last) */
     size_t unmap_size = f->alloc_size;
     if (!f->alloc_size) {
         pthread_mutex_lock(&conv_fiber_lock);
@@ -773,6 +775,9 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (f->cxx_eh_state) tt_cxx_eh_fiber_free(f->cxx_eh_state);
 #endif
     if (f->actctx) tt_actctx_fiber_free(f->actctx);
+    /* SetThreadContexts pending on its stack (process.cpp) */
+    if (unmap_size) tt_pe_stack_gone(unmap_addr, (uint8_t *)unmap_addr + unmap_size);
+    else tt_pe_stack_gone(f->stack_limit, f->stack_base);
     if (unmap_size) munmap(unmap_addr, unmap_size);
     free(f);
     if (park) fiber_park_wake(park);

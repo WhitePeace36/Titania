@@ -241,17 +241,19 @@ static void test_proc_number_and_duphandle(void)
         g_exc_code = 0;
         g_exc_use_jmp = 0;
         GetCurrentProcessorNumberEx(gp);
-        CHECK(g_exc_code == STATUS_GUARD_PAGE_VIOLATION, "GetCurrentProcessorNumberEx(guard) exc=%#lx", (unsigned long)g_exc_code);
+        /* x86 drops the system call's status: no exception in any of the three cases (own-tests, x86: this check, the
+         * NULL one and the straddling one all saw 0; q1440.procnum.GetCurrentProcessorNumberEx.null) */
+        CHECK(g_exc_code == (sizeof(void *) == 8 ? STATUS_GUARD_PAGE_VIOLATION : 0), "GetCurrentProcessorNumberEx(guard) exc=%#lx", (unsigned long)g_exc_code);
         CHECK(gp->Group == 0 && gp->Reserved == 0, "GetCurrentProcessorNumberEx wrote Group=%u Reserved=%u", gp->Group, gp->Reserved);
 
-        /* GetCurrentProcessorNumberEx(NULL) raises STATUS_ACCESS_VIOLATION */
+        /* GetCurrentProcessorNumberEx(NULL) raises STATUS_ACCESS_VIOLATION (x64) */
         g_exc_code = 0;
         g_exc_use_jmp = 1;
         if (!setjmp(g_exc_jmp)) {
             GetCurrentProcessorNumberEx(NULL);
         }
         g_exc_use_jmp = 0;
-        CHECK(g_exc_code == STATUS_ACCESS_VIOLATION, "GetCurrentProcessorNumberEx(NULL) exc=%#lx", (unsigned long)g_exc_code);
+        CHECK(g_exc_code == (sizeof(void *) == 8 ? STATUS_ACCESS_VIOLATION : 0), "GetCurrentProcessorNumberEx(NULL) exc=%#lx", (unsigned long)g_exc_code);
 
         /* Straddling PAGE_GUARD + PAGE_NOACCESS at base+0xFFE: delivers GUARD then AV without fatal host fault */
         uint8_t *strad = (uint8_t *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -266,7 +268,8 @@ static void test_proc_number_and_duphandle(void)
                 GetCurrentProcessorNumberEx((PROCESSOR_NUMBER *)(strad + 0xFFE));
             }
             g_exc_use_jmp = 0;
-            CHECK(g_exc_seq_n == 2 &&
+            CHECK(sizeof(void *) == 4 ? g_exc_seq_n == 0 :
+                  g_exc_seq_n == 2 &&
                   g_exc_seq[0] == STATUS_GUARD_PAGE_VIOLATION &&
                   g_exc_seq[1] == STATUS_ACCESS_VIOLATION,
                   "straddle exc seq n=%d [0]=%#lx [1]=%#lx", g_exc_seq_n, (unsigned long)g_exc_seq[0], (unsigned long)g_exc_seq[1]);
