@@ -1283,6 +1283,7 @@ public:
                 { tt::AppCall app; lhr = ib->Lock(&sp, nullptr, &slen); }
                 if (lhr >= 0 && sp) {
                     if (slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
+                        in_copy.reserve((size_t)slen + TT_OVERREAD);   /* sws_scale reads behind the frame */
                         in_copy.assign(sp, sp + slen);
                     }
                     { tt::AppCall app; ib->Unlock(); }

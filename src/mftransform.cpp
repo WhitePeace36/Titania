@@ -222,6 +222,7 @@ static bool custom_yuv_unpack(CustomYuvKind k, const BYTE *src, size_t src_len, 
     AVPixelFormat inter = custom_yuv_inter(k);
     int isz = av.av_image_get_buffer_size(inter, w, h, 1);
     if (isz <= 0) return false;
+    dst->reserve((size_t)isz + TT_OVERREAD);
     dst->assign((size_t)isz, 0);
     av.av_image_fill_arrays(f->data, f->linesize, dst->data(), inter, w, h, 1);
     f->format = inter; f->width = w; f->height = h;
@@ -505,7 +506,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     UINT32 in_sample_size_ = 0, out_sample_size_ = 0;
     TtAvOut conv_;
     CustomYuvKind custom_out_ = CY_NONE;
-    std::vector<uint8_t> custom_in_buf_;
+    std::vector<uint8_t> custom_in_buf_, src_copy_;
     AVCodecContext *dec_ = nullptr;
     AVFrame *frame_ = nullptr;                       /* persistent reusable frame */
     AVFrame *hw_tmp_ = nullptr;                      /* staging frame for VA-API / Vulkan Video download */
@@ -772,7 +773,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 BYTE *p = nullptr; DWORD len = 0, max_len = 0;
                 if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
                 size_t avail = (len == 0 && is_videoproc()) ? max_len : len;
-                bool ok = custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
+                /* lock_ is held here and below: a fault would end the process, so memory that is not readable fails instead */
+                bool ok = tt_mem_readable(p, avail) && custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
                 b->Unlock();
                 b->Release();
                 return ok;
@@ -803,6 +805,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     if (pitch_ok && (!bcap || need2d <= bcap)) {
                         *locked2d = b2;
                         b->Release();
+                        if (!(scan0 = tt_av_guard_2d(pix, f->width, f->height, scan0, pitch, src_copy_))) return false;
                         memset(f->data, 0, sizeof f->data);
                         memset(f->linesize, 0, sizeof f->linesize);
                         f->data[0] = scan0;
@@ -826,7 +829,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             BYTE *p = nullptr; DWORD len = 0, max_len = 0;
             if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
             *locked = b;
-            av.av_image_fill_arrays(f->data, f->linesize, p, pix, f->width, f->height, 1);
+            DWORD need = (DWORD)av.av_image_get_buffer_size(pix, f->width, f->height, 1);
+            if (need > len && !(is_videoproc() && len == 0 && need <= max_len)) return false;
+            if (!tt_mem_readable(p, need)) return false;
+            av.av_image_fill_arrays(f->data, f->linesize, tt_overread_guard(p, need, src_copy_), pix, f->width, f->height, 1);
             UINT32 stride = 0;
             bool has_stride = in_->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && stride != 0;
             bool flip_in = (has_stride && (int32_t)stride < 0) || (is_videoproc() && !has_stride && is_rgb_subtype(sub));
@@ -835,8 +841,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 f->linesize[0] = -f->linesize[0];
             }
             if (swap) { uint8_t *x = f->data[1]; f->data[1] = f->data[2]; f->data[2] = x; }
-            DWORD need = (DWORD)av.av_image_get_buffer_size(pix, f->width, f->height, 1);
-            return need <= len || (is_videoproc() && len == 0 && need <= max_len);
+            return true;
         }
         BYTE *p = nullptr; DWORD len = 0;
         if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return false; }
@@ -851,6 +856,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         av.av_channel_layout_default(&f->ch_layout, (int)ch);
         /* FFmpeg reads nb_samples whole frames of f->format; an align that disagrees would over-read */
         if (!align || align != (uint64_t)av.av_get_bytes_per_sample((AVSampleFormat)f->format) * ch) return false;
+        if (!tt_mem_readable(p, len)) return false;
         f->nb_samples = (int)(len / align);
         f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
         return true;
@@ -960,6 +966,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         BYTE *p = nullptr; DWORD len = 0;
         bool sent = false;
         if (b->Lock(&p, nullptr, &len) >= 0) {
+            if (!tt_mem_readable(p, len)) mp3_pos_ = len;   /* dropped */
             if (mp3_pos_ < len) {
                 size_t pos = mp3_pos_;
                 size_t chunk = len - pos;
@@ -1005,7 +1012,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         bool sent = false;
         if (b->Lock(&p, nullptr, &len) >= 0) {
             AVPacket *pkt = ensure_pkt();
-            if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
+            if (!tt_mem_readable(p, len)) sent = true;   /* dropped */
+            else if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
                 if (len) memcpy(pkt->data, p, len);
                 LONGLONG ts = 0, dur = 0;
                 pkt->pts = raw_->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
@@ -2629,7 +2637,8 @@ public:
                                 }
                             } else {
                                 AVPacket *pkt = ensure_pkt();
-                                if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
+                                if (!tt_mem_readable(p, len)) hr = E_INVALIDARG;
+                                else if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
                                 else {
                                     memcpy(pkt->data, p, len);
                                     LONGLONG ts, dur;

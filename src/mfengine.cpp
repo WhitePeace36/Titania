@@ -26,6 +26,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/guest_probe.h"
+#include "util/overread.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -701,6 +702,7 @@ public:
             if (spare_.empty()) b = new FrameBuf;
             else { b = spare_.back(); spare_.pop_back(); }
         }
+        b->px.reserve(need + TT_OVERREAD);   /* sws_scale reads behind the frame */
         b->px.assign(p, p + need);   /* outside the lock */
         b->w = w; b->h = h; b->nv12 = nv12; b->refs = 1;
         tt::ScopedLock l(frame_lock_);
@@ -1754,6 +1756,7 @@ public:
             !tt::checked_mul(px_n, (size_t)4, &img_bytes) ||
             img_bytes > kMaxFrameBytes)
             return E_INVALIDARG;
+        img_.reserve(img_bytes + TT_OVERREAD);   /* to_texture scales from it */
         img_.resize(img_bytes);
         uint32_t *px = (uint32_t *)img_.data();
         long long vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
@@ -1962,7 +1965,7 @@ public:
                             int inl[4] = { (int)f->w, (int)f->w, 0, 0 };
                             uint8_t *outp[4] = { img2_.data(), img2_.data() + px_n, nullptr, nullptr };
                             int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
-                            av.sws_scale(c, in, inl, 0, sh, outp, outl);
+                            tt_av_scale(c, in, inl, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, outp, outl);
                             if (mirror) {
                                 for (UINT y = 0; y < d.Height; y++) {
                                     uint8_t *yrow = img2_.data() + (size_t)y * d.Width;
@@ -2017,7 +2020,7 @@ public:
                 int inl[4] = { (int)d.Width * 4, 0, 0, 0 };
                 uint8_t *outp[4] = { img2_.data(), img2_.data() + px_n, nullptr, nullptr };
                 int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
-                av.sws_scale(c, in, inl, 0, (int)d.Height, outp, outl);
+                tt_av_scale(c, in, inl, (int)d.Height, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, outp, outl);
                 pic.swap(img2_);
                 pitch = d.Width;
 #else
@@ -2069,6 +2072,13 @@ public:
             dxgi = dxgi_ != nullptr;
         }
         if (!surface) return E_POINTER;
+        /* the program's rectangles, read here: under xfer_lock_ a bad pointer would end the process */
+        MFVideoNormalizedRect_ src_c;
+        RECT dst_c;
+        MFARGB_ border_c;
+        if (src) { src_c = *src; src = &src_c; }
+        if (dst) { dst_c = *dst; dst = &dst_c; }
+        if (border) { border_c = *border; border = &border_c; }
         void *tex = nullptr;
         if (surface->QueryInterface(IID_ID3D11Texture2D, &tex) >= 0) {
             HRESULT hr = to_texture(tex, src, dst, border);

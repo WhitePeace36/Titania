@@ -541,6 +541,7 @@ struct Stream {
     int64_t last_dts = AV_NOPTS_VALUE;     /* PASS into a file: the muxer needs increasing DTS */
     bool resync = false;                   /* a tick or discontinuity: audio restarts at the next sample's time */
     TtAvOut conv;                   /* CONVERT */
+    std::vector<uint8_t> src_copy;  /* tt_av_guard_2d */
     MF_SINK_WRITER_STATISTICS_ stats = {};
     DWORD queued = 0;               /* samples waiting for the worker */
     /* media sink */
@@ -1093,6 +1094,8 @@ public:
             scan0 = p; pitch = stride;
             if (s->in_stride < 0 && s->in_pix != AV_PIX_FMT_NV12 && s->in_pix != AV_PIX_FMT_YUV420P) { scan0 = p + (size_t)stride * (s->in_h - 1); pitch = -stride; }
         }
+        scan0 = tt_av_guard_2d(s->in_pix, s->in_w, s->in_h, scan0, pitch, s->src_copy);
+        if (!scan0) { if (locked2d) b2->Unlock2D(); else b->Unlock(); if (b2) b2->Release(); return E_INVALIDARG; }
         uint8_t *data[4]; int lines[4];
         fill_planes(s->in_pix, s->in_swap, scan0, pitch, s->in_h, data, lines);
         AVFrame *f = av.av_frame_alloc();

@@ -8784,3 +8784,13 @@ tests/test_io_teardown_1440.c                 ^test_io_teardown_1440\b
 src/iocp.cpp                                  ^test_nt_openif_race_1440\b
 src/sync.cpp                                  ^test_nt_openif_race_1440\b
 tests/test_nt_openif_race_1440.c              ^test_nt_openif_race_1440\b
+src/mfav.cpp                   ^test_media_overread_1440\b
+src/mf_ffmpeg.h                ^test_media_overread_1440\b
+src/mftransform.cpp            ^test_media_overread_1440\b
+src/mfwriter.cpp               ^test_media_overread_1440\b
+src/mf_video_classes.cpp       ^test_media_overread_1440\b
+src/mfengine.cpp               ^test_media_overread_1440\b
+src/dshow_classes.cpp          ^test_media_overread_1440\b
+src/util/overread.h            ^test_media_overread_1440\b
+tests/wave_1351_media_tls_p5_siblings.c ^test_media_overread_1440\b
+tests/test_media_overread_1440.c ^test_media_overread_1440\b

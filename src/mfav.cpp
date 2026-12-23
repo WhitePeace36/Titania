@@ -847,6 +847,47 @@ HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, I
     return S_OK;
 }
 
+void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines[4], int src_h,
+                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4])
+{
+    /* The SIMD writers of 8-bit planes store 16 bytes at a time and are exact only in the last two rows: they spill
+     * into what follows a narrow row, a border, or (bottom-up) the row above. Packed formats are written exactly. */
+    bool planes = dst[1] || pix == AV_PIX_FMT_GRAY8;
+    if (!planes || (dst_lines[0] == dw && dw >= 64 && pix != AV_PIX_FMT_YUV410P /* chroma rows end 4 lines early */)) {
+        av.sws_scale(c, src, src_lines, 0, src_h, dst, dst_lines);
+        return;
+    }
+    int row[4] = {}, lines[4] = {}, rows[4] = {};
+    av.av_image_fill_linesizes(row, pix, dw);
+    int vs = pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P ? 2 : pix == AV_PIX_FMT_YUV410P ? 4 : 1;
+    size_t off[4] = {}, size = 0;
+    for (int i = 0; i < 4 && dst[i]; i++) {
+        lines[i] = (row[i] + 16 + 63) & ~63;
+        rows[i] = i ? (dh + vs - 1) / vs : dh;
+        off[i] = size;
+        size += (size_t)lines[i] * (size_t)rows[i];
+    }
+    std::vector<uint8_t> img(size);
+    uint8_t *tmp[4] = {};
+    for (int i = 0; i < 4 && dst[i]; i++) tmp[i] = img.data() + off[i];
+    av.sws_scale(c, src, src_lines, 0, src_h, tmp, lines);
+    for (int i = 0; i < 4 && dst[i]; i++)
+        for (int y = 0; y < rows[i]; y++)
+            memcpy(dst[i] + (ptrdiff_t)y * dst_lines[i], tmp[i] + (size_t)y * (size_t)lines[i], (size_t)row[i]);
+}
+BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep)
+{
+    int row[4] = {};
+    av.av_image_fill_linesizes(row, pix, w);
+    size_t line = (size_t)(pitch < 0 ? -(ptrdiff_t)pitch : (ptrdiff_t)pitch), ch = (size_t)(h + 1) / 2;
+    /* up to the last row's last pixel: the rest of that line need not exist */
+    size_t n = pix == AV_PIX_FMT_NV12 ? line * ((size_t)h + ch - 1) + (size_t)row[1]
+             : pix == AV_PIX_FMT_YUV420P ? line * (size_t)h + line / 2 * (2 * ch - 1) + (size_t)row[1]
+             : line * (size_t)(h - 1) + (size_t)row[0];
+    ptrdiff_t top = pitch < 0 ? (ptrdiff_t)line * (h - 1) : 0;   /* bottom-up: scan0 is the last row in memory */
+    if (!tt_mem_readable(scan0 - top, n)) return nullptr;
+    return (BYTE *)tt_overread_guard(scan0 - top, n, keep) + top;
+}
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out)
 {
     *out = nullptr;
@@ -956,7 +997,7 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
                 }
             }
         }
-        av.sws_scale(o.sws, src_planes, src_lines, 0, sh, planes, lines);
+        tt_av_scale(o.sws, src_planes, src_lines, sh, o.pix, dw, dh, planes, lines);
         b->Unlock();
         b->SetCurrentLength((DWORD)size);
         IMFSample_ *smp = nullptr;

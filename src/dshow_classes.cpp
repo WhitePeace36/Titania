@@ -4804,7 +4804,7 @@ public:
             mpeg_vbuf_.resize((size_t)sz);
             uint8_t *pl[4] = {}; int ln[4] = {};
             av.av_image_fill_arrays(pl, ln, mpeg_vbuf_.data(), AV_PIX_FMT_YUV411P, dw, dh, 1);
-            av.sws_scale(mpeg_sws_, f->data, f->linesize, 0, f->height, pl, ln);
+            tt_av_scale(mpeg_sws_, f->data, f->linesize, f->height, dfmt, dw, dh, pl, ln);
             size_t row_b = (size_t)((dw + 7) / 8) * 12u;
             out->assign(row_b * (size_t)dh, 0);
             for (int y = 0; y < dh; ++y) {
@@ -4843,7 +4843,7 @@ public:
             av.av_image_fill_arrays(pl, ln, out->data(), dfmt, dw, dh, 1);
             if (swap_uv) { uint8_t *t = pl[1]; pl[1] = pl[2]; pl[2] = t; }
         }
-        av.sws_scale(mpeg_sws_, f->data, f->linesize, 0, f->height, pl, ln);
+        tt_av_scale(mpeg_sws_, f->data, f->linesize, f->height, dfmt, dw, dh, pl, ln);
         return true;
     }
 #else
@@ -5493,6 +5493,8 @@ public:
             }
             WORD blk = (WORD)(out_ch * (out_bits / 8));
             std::vector<uint8_t> pcm_out;
+            std::vector<uint8_t> in(src_p, src_p + src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            src_p = in.data();
             {
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(cid)) {
@@ -5596,6 +5598,10 @@ public:
             if (s->GetPointer(&src_p) < 0 || !src_p) return E_FAIL;
             bool is_seq_end = (src_len == 4 && src_p[0] == 0x00 && src_p[1] == 0x00 && src_p[2] == 0x01 && src_p[3] == 0xb7);
             std::vector<std::vector<uint8_t>> frames;
+            std::vector<uint8_t> in;
+            in.reserve((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE);
+            in.assign(src_p, src_p + src_len);   /* a bad sample faults here, not under mpeg_mu_ */
+            in.resize((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
             {
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(AV_CODEC_ID_MPEG1VIDEO)) {
@@ -5605,9 +5611,7 @@ public:
                 if (is_seq_end) {
                     av.avcodec_send_packet(mpeg_ctx_, nullptr);
                 } else {
-                    mpeg_pad_.assign(src_p, src_p + src_len);
-                    mpeg_pad_.resize((size_t)src_len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-                    mpeg_pkt_->data = mpeg_pad_.data();
+                    mpeg_pkt_->data = in.data();
                     mpeg_pkt_->size = (int)src_len;
                     av.avcodec_send_packet(mpeg_ctx_, mpeg_pkt_);
                 }

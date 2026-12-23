@@ -10,6 +10,7 @@
 #include "mf.h"
 #ifdef TT_HAVE_FFMPEG
 #include "ffmpeg_libs.h"
+#include "util/overread.h"
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -117,6 +118,13 @@ struct TtAvOut {
 HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full);
 /* the decoded frame (timestamps in `tb`) as a sample of the output type */
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out);
+/* sws_scale of a whole frame into a `dw` x `dh` image of `pix` that touches only the image's own bytes. The source
+ * must be readable TT_OVERREAD bytes past its end (FFmpeg's frames are; the program's memory: util/overread.h) */
+void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines[4], int src_h,
+                 AVPixelFormat pix, int dw, int dh, uint8_t *const dst[4], const int dst_lines[4]);
+/* tt_overread_guard for an image locked at `scan0`/`pitch` (4:2:0 chroma follows the luma): the new scan0, nullptr
+ * when the image is not readable */
+BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep);
 LONGLONG tt_av_to_100ns(int64_t t, AVRational tb);
 /* uncompressed video without FFmpeg's rawvideo decoder (Titania's bundled FFmpeg has none): the
  * pixel format of an AVI BI_RGB (16/24/32-bit) or YUV FourCC stream (AV_PIX_FMT_NONE: not one), and a
