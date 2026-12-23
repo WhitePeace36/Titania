@@ -1830,6 +1830,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     size_t bits_bytes = 0;
     bool sized = tt::checked_mul((size_t)d.stride, (size_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h), &bits_bytes);
+    sized = sized && tt_mem_readable((const uint8_t *)packed + d.info_size, bits_bytes);   /* before a buffer of any size */
     std::vector<uint8_t> bits(sized ? bits_bytes : 0);   /* the pixels are at most 256 MB */
     if (!sized || !tt_peek_copy(bits.data(), (const uint8_t *)packed + d.info_size, bits_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);

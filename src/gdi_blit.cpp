@@ -1156,13 +1156,13 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
     ULONG per = mode == 2 ? 3 : 2, nidx = ngrad * per;   /* ngrad <= 2^28: no overflow */
     /* both arrays are read once: a racing program thread must not turn a checked index into one past the vertices */
     tt::guest_array<ULONG, 64> idx_copy(nidx);
-    if (!idx_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!idx_copy.p) { tt_set_last_error(tt_mem_readable(grad, (size_t)nidx * sizeof(ULONG)) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!idx_copy.read(grad, nidx)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const ULONG *idx = idx_copy.p;
     for (ULONG i = 0; i < nidx; i++) if (idx[i] >= nvert) return FALSE;
     if ((size_t)nvert > SIZE_MAX / sizeof(TRIVERTEX_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::guest_array<TRIVERTEX_, 64> vert_copy(nvert);
-    if (!vert_copy.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!vert_copy.p) { tt_set_last_error(tt_mem_readable(vert, (size_t)nvert * sizeof(TRIVERTEX_)) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!vert_copy.read(vert, nvert)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     vert = vert_copy.p;
     if (dc->mf) {

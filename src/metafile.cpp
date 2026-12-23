@@ -88,11 +88,26 @@ void end(gdi_mf *m, size_t start)
     else { n /= 2; memcpy(&m->d[start], &n, 4); if (n > m->maxrec) m->maxrec = n; }
     m->nrec++;
 }
-/* n bytes of the program's memory at the end of d: false when they cannot be read (all under the GDI lock) */
+/* room in d for n bytes more and a record's padding: a vector that finds no memory ends the process.
+ * shortcut: another thread can take the memory between free and reserve; an allocator that can fail, once that is seen */
+bool room(bytes &d, size_t n)
+{
+    const size_t want = d.size() + n + 4;
+    if (want <= d.capacity()) return true;
+    for (size_t cap : { std::max(want, 2 * d.capacity()), want }) {
+        void *volatile p = malloc(cap);   /* volatile: GCC removes a malloc that is only freed */
+        if (p) { free(p); d.reserve(cap); return true; }
+    }
+    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return false;
+}
+/* n bytes of the program's memory at the end of d, zeros for NULL: false when they cannot be read or do not fit (all under the GDI
+ * lock). n is what the program says: nothing is allocated before that much can be read */
 bool put_guest(bytes &d, const void *p, size_t n)
 {
     uint8_t part[4096];
-    if (d.capacity() - d.size() < n) d.reserve(std::max(d.size() + n, 2 * d.capacity()));
+    if ((p && !tt_mem_readable(p, n)) || !room(d, n)) return false;
+    if (!p) { d.insert(d.end(), n, 0); return true; }
     for (size_t at = 0, c; at < n; at += c) {
         c = std::min(n - at, sizeof part);
         if (!tt_peek_copy(part, (const uint8_t *)p + at, c)) return false;
@@ -658,8 +673,7 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
-    if (!bits) m->d.insert(m->d.end(), nbits, 0);
-    else if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
+    if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
     end(m, s);
     if (m->emf && !dc->path.open) {
         G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
@@ -713,8 +727,7 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
         put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
-    if (!bits) m->d.insert(m->d.end(), nbits, 0);
-    else if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
+    if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
     end(m, s);
     grow(dc, x, y); grow(dc, x + (int)w - 1, y + (int)h - 1);
     return true;
@@ -1456,7 +1469,7 @@ static WINAPI UINT tt_GetEnhMetaFileBits(HGDIOBJ h, UINT n, BYTE *out) { return 
 static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 {
     bytes d;   /* checked is what is kept: another thread can change the program's */
-    if (!p || n < 18 || n > (256u << 20) || !tt_mem_readable(p, n) || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 18 || n > (256u << 20) || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (n & 1) return nullptr;   /* Win11: odd byte size fails without modifying LastError */
     if (!valid_wmf(d.data(), n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     uint32_t words = n / 2;
@@ -1466,7 +1479,7 @@ static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
 {
     bytes d;
-    if (!p || n < 88 || n > (256u << 20) || !tt_mem_readable(p, n) || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!p || n < 88 || n > (256u << 20) || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
     return add_mf(G_ENHMETAFILE, std::move(d));
 }
@@ -2367,7 +2380,7 @@ static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, c
 {
     bytes own;
     METAFILEPICT_ pict;
-    if (!bits || n < 18 || n > (256u << 20) || !tt_mem_readable(bits, n) || !put_guest(own, bits, n) ||
+    if (!bits || n < 18 || n > (256u << 20) || !put_guest(own, bits, n) ||
         (mfp && !tt_peek_copy(&pict, mfp, sizeof pict)) || !valid_wmf(own.data(), n)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;

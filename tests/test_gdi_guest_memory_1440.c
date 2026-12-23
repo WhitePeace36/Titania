@@ -562,7 +562,7 @@ static void part_protect(void)
     BOOL (WINAPI *unmap2)(HANDLE, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "UnmapViewOfFile2");
     ANSWER(0, ERROR_INVALID_PARAMETER, unmap2(pi.hProcess, bits, 0));
     ANSWER(0, ERROR_INVALID_ADDRESS, unmap2(pi.hProcess, (void *)0x10000, 0));
-    ANSWER(0, ERROR_INVALID_PARAMETER, unmap2(pi.hProcess, bits, 0x100));   /* inferred: as for our own process */
+    ANSWER(0, ERROR_INVALID_PARAMETER, unmap2(GetCurrentProcess(), bits, 0x100));   /* recorded for our own process only */
     /* and a view that can go */
     PVOID (WINAPI *map2)(HANDLE, HANDLE, ULONG64, PVOID, SIZE_T, ULONG, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "MapViewOfFileNuma2");
     void *view = map2(m, pi.hProcess, 0, NULL, 0, 0, PAGE_READWRITE, NUMA_NO_PREFERRED_NODE);
@@ -601,6 +601,45 @@ static void part_metafile(void)
         if (t == OBJ_METADC || t == OBJ_METAFILE) CHECK(DeleteMetaFile((HMETAFILE)h));
         if (t == OBJ_ENHMETAFILE) CHECK(DeleteEnhMetaFile((HENHMETAFILE)h));
     }
+}
+
+/* ---- a picture whose header claims 256 MB, with bits that cannot be read (or none): refused, and nothing of that size is allocated
+ * before, which ended a 32-bit process whose address space is full */
+static void part_huge(void)
+{
+    void *full[64]; HBITMAP above[64]; int nf = 0, na = 0;
+    BITMAPINFO bi = info32(8000, 8000);
+    BITMAPINFOHEADER *packed = (BITMAPINFOHEADER *)(bad - sizeof *packed);
+    *packed = bi.bmiHeader;
+    HDC emf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL), wmf = CreateMetaFileW(NULL);
+    CHECK(emf && wmf);
+#ifndef _WIN64
+    while (nf < 64 && (full[nf] = VirtualAlloc(NULL, 64 << 20, MEM_RESERVE, PAGE_READWRITE))) nf++;
+    while (na < 64 && (above[na] = CreateBitmap(4000, 4000, 1, 32, NULL))) na++;   /* the part above 2 GB, which only GDI itself gets */
+    CHECK(nf < 64 && na < 64);
+#endif
+    HDC dcs[] = { emf, wmf };
+    for (int k = 0; k < 2; k++) {
+        ANSWER(0, KEPT, StretchDIBits(dcs[k], 0, 0, 8, 8, 0, 0, 8, 8, bad, &bi, DIB_RGB_COLORS, SRCCOPY));
+        ANSWER(0, KEPT, SetDIBitsToDevice(dcs[k], 0, 0, 8000, 8000, 0, 0, 0, 8000, bad, &bi, DIB_RGB_COLORS));
+#ifndef _WIN64   /* NULL bits: a record with zeros, for which there is no room here (the error is inferred) */
+        ANSWER(0, ERROR_NOT_ENOUGH_MEMORY, StretchDIBits(dcs[k], 0, 0, 8, 8, 0, 0, 8, 8, NULL, &bi, DIB_RGB_COLORS, SRCCOPY));
+#endif
+    }
+    ANSWER(0, ERROR_INVALID_PARAMETER, (UINT_PTR)CreateDIBPatternBrushPt(packed, DIB_RGB_COLORS));
+    BOOL (WINAPI *gradient)(HDC, TRIVERTEX *, ULONG, void *, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "GdiGradientFill");
+    GRADIENT_RECT gr = { 0, 1 };
+    ANSWER(0, ERROR_INVALID_PARAMETER, gradient(emf, (TRIVERTEX *)bad, 2, bad, 0x6000000, GRADIENT_FILL_RECT_H));
+    ANSWER(0, ERROR_INVALID_PARAMETER, gradient(emf, (TRIVERTEX *)bad, 0x6000000, &gr, 1, GRADIENT_FILL_RECT_H));
+    while (na) DeleteObject(above[--na]);
+    while (nf) VirtualFree(full[--nf], 0, MEM_RELEASE);
+    /* no record of all that */
+    HENHMETAFILE he = CloseEnhMetaFile(emf);
+    HMETAFILE hw = CloseMetaFile(wmf);
+    ENHMETAHEADER eh = { 0 };
+    CHECK(he && GetEnhMetaFileHeader(he, sizeof eh, &eh) && eh.nRecords == 2);
+    CHECK(hw && GetMetaFileBitsEx(hw, 0, NULL) == 24);
+    DeleteEnhMetaFile(he); DeleteMetaFile(hw);
 }
 
 /* ---- a program scrolls its own DIB section: the source is the destination, some pixels or lines on (inferred: the result is that of
@@ -666,7 +705,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "pictures", part_pictures }, { "rects", part_rects }, { "arrays", part_arrays }, { "text", part_text }, { "race", part_race },
-        { "reserve", part_reserve }, { "kmt", part_kmt }, { "rop2", part_rop2 }, { "protect", part_protect }, { "metafile", part_metafile }, { "overlap", part_overlap } };
+        { "reserve", part_reserve }, { "kmt", part_kmt }, { "rop2", part_rop2 }, { "protect", part_protect }, { "metafile", part_metafile }, { "huge", part_huge }, { "overlap", part_overlap } };
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
     DWORD o;
