@@ -2858,7 +2858,7 @@ int clock_monitor()
     int mon = tt_wl_focus_monitor();
     return mon < 0 && tt_wl_monitor_count() > 0 ? 0 : mon;
 }
-/* the refresh of the output of this process's focus window (the first one without), 60 Hz without outputs
+/* the refresh of the output of this process's focus window (without the focus: tt_wl_focus_monitor), 60 Hz without outputs
  * (review 107 L8); times in QPC units */
 HRESULT core_stats(FrameStats *s)
 {

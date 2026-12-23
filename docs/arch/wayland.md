@@ -31,3 +31,7 @@
 Verified in this repository against headless Weston 13 (the test suite). The compositor
 support matrix for KWin, Mutter and wlroots is part of the audit requested in
 `docs/ANALYSIS_PROMPT.md`, section E.
+
+The monitors: the outputs' events are collected under `tt_wl_lock` and `mon_publish` (`src/wayland.cpp`) makes them the
+current list with one store. Readers (`tt_wl_monitor`, `tt_wl_monitor_count`) load it without a lock; an answer made of
+several looks goes through `tt_one_monitor_list` (`src/monitor_list.h`), so it is never a mix of two lists.

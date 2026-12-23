@@ -209,3 +209,6 @@ bwrap --ro-bind / / --dev /dev --dev-bind /dev/dri /dev/dri --proc /proc --tmpfs
 ## Benchmarks
 `docs/BENCHMARKS.md` has the Titania-vs-Wine method and numbers; re-measure after changing hot
 paths. Benchmarks need nice 0 (`sudo renice -n 0 -p $$` on the test VM) and alternated runs.
+
+Costs that must not depend on the load of the PC are counted, not timed: `tests/step_count.py` runs a program with ptrace and
+gives it the number of instructions and of locked writes between two marks (`tests/test_readers_1440.c`).

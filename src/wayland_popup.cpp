@@ -497,7 +497,7 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = { la
  * Returns false if the rect is outside output bounds or no usable output exists. */
 static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_out, int *mon_out, int *lx_out, int *ly_out, int *lw_out, int *lh_out)
 {
-    if (!ww || !ww->win || wl.nmonitors <= 0) return false;
+    if (!ww || !ww->win) return false;
     RECT sr;
     tt_window_surface_rect(ww->win, &sr);
     int rw = sr.right - sr.left, rh = sr.bottom - sr.top;
@@ -506,9 +506,9 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
     int best = -1;
     int64_t best_area = 0;
     bool pt_in_any = false;
-    for (int i = 0; i < wl.nmonitors; i++) {
-        tt_monitor *m = wl.monitors[i];
-        if (!m || !m->output || m->logical_w <= 0 || m->logical_h <= 0) continue;
+    for (int i = 0; i < tt_wl_monitor_count(); i++) {
+        tt_monitor *m = tt_wl_monitor(i);
+        if (!m->output || m->logical_w <= 0 || m->logical_h <= 0) continue;
         RECT mr = tt_user_monitor_rect(i);
         if (sr.left >= mr.left && sr.left < mr.right && sr.top >= mr.top && sr.top < mr.bottom) {
             pt_in_any = true;
@@ -523,7 +523,7 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
         }
     }
     if (best < 0 || (!pt_in_any && best_area <= 0)) return false;
-    tt_monitor *m = wl.monitors[best];
+    tt_monitor *m = tt_wl_monitor(best);
     RECT mr = tt_user_monitor_rect(best);
     int mr_w = mr.right - mr.left, mr_h = mr.bottom - mr.top;
     if (mr_w <= 0 || mr_h <= 0) return false;

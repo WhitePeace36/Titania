@@ -28,28 +28,31 @@ struct cng_obj {
     std::atomic<LONG> refs { 1 };              /* the handle's reference + one per call using the object */
     bool immortal = false;                     /* pseudo-handle objects: no reference counting */
 };
-/* type-stable memory: a destroyed object's memory goes back to its type's free list, never to malloc */
-template <class T> struct cng_pool {
-    static pthread_mutex_t lock;
-    static void *free_list;
-};
-template <class T> pthread_mutex_t cng_pool<T>::lock = PTHREAD_MUTEX_INITIALIZER;
-template <class T> void *cng_pool<T>::free_list = nullptr;
+/* type-stable memory: a destroyed object's memory goes back to its type's free lists, never to malloc. One list for each
+ * processor (16 at most), so threads that open and close objects do not wait for each other. A block goes back to the list
+ * it was made for: objects made on one thread and destroyed on another do not pile up. */
+struct alignas(64) cng_list { pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; void *head = nullptr; };
+struct cng_tail { void *next; cng_list *home; };   /* behind the object: the magic at its start stays cleared */
 template <class T> struct pooled {
+    static inline cng_list lists[16];
+    static cng_tail *tail(void *p, size_t n) { return (cng_tail *)((char *)p + n); }
     static void *operator new(size_t n)
     {
+        cng_list &l = lists[(unsigned)sched_getcpu() % 16];
         {
-            tt::ScopedLock l(cng_pool<T>::lock);
-            if (void *p = cng_pool<T>::free_list) { cng_pool<T>::free_list = *(void **)((char *)p + n - sizeof(void *)); return p; }
+            tt::ScopedLock lk(l.lock);
+            if (void *p = l.head) { l.head = tail(p, n)->next; return p; }
         }
-        return ::operator new(n);
+        void *p = ::operator new(n + sizeof(cng_tail));
+        tail(p, n)->home = &l;
+        return p;
     }
     static void operator delete(void *p, size_t n)
     {
-        /* the link lives at the end of the block: the magic at the start stays cleared */
-        tt::ScopedLock l(cng_pool<T>::lock);
-        *(void **)((char *)p + n - sizeof(void *)) = cng_pool<T>::free_list;
-        cng_pool<T>::free_list = p;
+        cng_tail *t = tail(p, n);
+        tt::ScopedLock lk(t->home->lock);
+        t->next = t->home->head;
+        t->home->head = p;
     }
 };
 /* handles below 64 KiB are never objects: the pseudo-handles (BCRYPT_*_ALG_HANDLE, small values

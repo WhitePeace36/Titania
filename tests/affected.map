@@ -9921,3 +9921,15 @@ tests/test_covered_paint_1440.c ^test_covered_paint_1440\b
 src/vulkan.cpp            ^test_rswap_ended_1440\b
 src/util/io_threads.h     ^test_rswap_ended_1440\b
 tests/test_rswap_ended_1440.c ^test_rswap_ended_1440\b
+src/wayland.cpp                ^test_readers_1440\b
+src/monitor_list.h             ^test_readers_1440\b
+src/wayland_popup.cpp          ^test_readers_1440\b
+src/user32.cpp                 ^test_readers_1440\b
+src/user32_display.cpp         ^test_readers_1440\b
+src/user32_misc.cpp            ^test_readers_1440\b
+src/kernelbase_p3_ext.cpp      ^test_readers_1440\b
+src/loader.cpp                 ^test_readers_1440\b
+src/crypto_cng.inc             ^test_readers_1440\b
+tests/step_count.py            ^test_readers_1440\b
+tests/test_readers_1440.c      ^test_readers_1440\b
+src/monitor_list.h             ^(dwm|dpi|display|test_aion2_hotplug_clamp_1440)\b

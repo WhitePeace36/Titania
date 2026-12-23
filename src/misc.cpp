@@ -1986,8 +1986,8 @@ extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: shared mo
 static WINAPI DWORD tt_winmm_timeGetTime(void) { return (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }   /* exact same clock base as QPC / kernel32 timeGetTime / GetTickCount */
 
 static WINAPI LONG tt_DwmIsCompositionEnabled(BOOL *e) { if (!e) return E_INVALIDARG; *e = TRUE; return S_OK; }
-/* the monitor whose vblanks are "the composition" for this process: the one its focus window is
- * on, else the primary. DwmFlush and DwmGetCompositionTimingInfo agree on it: a program that
+/* the monitor whose vblanks are "the composition" for this process: the one its focus window is on, without the focus the one
+ * of the window that had it last or of the first one shown, else the primary. DwmFlush and DwmGetCompositionTimingInfo agree on it: a program that
  * predicts the next DwmFlush from qpcVBlank + qpcRefreshPeriod gets the grid it then waits on. */
 static int dwm_monitor(void)
 {
