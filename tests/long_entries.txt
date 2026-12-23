@@ -50,14 +50,6 @@ skeleton
 sxs
 test_audio_lock_faults_1440
 test_distrust_unreadable_1440
-test_fix_services_1440
-test_fix_services_1440 early
-test_fix_services_1440 last
-test_fix_services_1440 look
-test_fix_services_1440 old
-test_fix_services_1440 on a full disk
-test_fix_services_1440 quiet
-test_fix_services_1440 up
 test_ieframe_paint_1440
 test_ldap_shared_1440
 test_opt_gdiplus_font_text_1440

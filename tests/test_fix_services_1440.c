@@ -47,6 +47,7 @@ static void limit(DWORD ms) { CloseHandle(CreateThread(NULL, 0, watchdog, (void 
 static SERVICE_STATUS_HANDLE sh;
 static HANDLE stop_ev;
 static const WCHAR *what;
+static BOOL starts(const WCHAR *name, int n);
 static void report(DWORD state, DWORD exit)
 {
     SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
@@ -213,7 +214,7 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     }
     if (!wcscmp(what, L"helperstop")) { report(SERVICE_STOPPED, 0); return; }
     if (wcscmp(what, L"look") || run < 2) WaitForSingleObject(stop_ev, INFINITE);
-    if (!wcscmp(what, L"look")) Sleep(run < 2 ? 100 : 1000);   /* the second time it stops on its own */
+    if (!wcscmp(what, L"look")) { if (run >= 2) starts(L"looking", 1); Sleep(run < 2 ? 100 : 200); }   /* the second time it stops on its own */
     report(SERVICE_STOPPED, 0);
 }
 
@@ -727,7 +728,7 @@ static void part_held(const WCHAR *mode)
     HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, query(h).dwProcessId);
     LONG (WINAPI *suspend)(HANDLE) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtSuspendProcess");
     CHECK(p && !suspend(p), "suspend");
-    SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"200");
+    SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"50");
     for (int i = 0; i < 12; i++) { SERVICE_STATUS s; FAILS(ControlService(h, SERVICE_CONTROL_INTERROGATE, &s), ERROR_SERVICE_REQUEST_TIMEOUT); }
     /* one time limit for the whole request: the full queue moves on after 0.6 s, then the answer does not come
      * (bug: connect, send and answer had the time each, 1.6 s here) */
@@ -810,9 +811,11 @@ static DWORD process(const WCHAR *exe, DWORD *parent)
     return r;
 }
 /* a busy loop uses the whole second; the session check and the reading here take a few ms */
+static unsigned measured = ~0u;   /* bit n: the nth call measures */
 static void quiet(const char *after)
 {
-    static DWORD sp;
+    static DWORD sp; static int nth;
+    if (!(measured >> nth++ & 1)) return;
     if (!sp) { sp = process(L"services.exe", NULL); CHECK(sp, "services.exe"); }
     Sleep(300);
     static cpu_times ta, tb;
@@ -869,6 +872,7 @@ static void part_quiet(BOOL second)
     HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, query(c).dwProcessId);
     CHECK(p && TerminateProcess(p, 3) && reach(c, SERVICE_STOPPED), "kill");
     quiet("a crash, the service watched");
+    if (measured == 7) return;
     /* the state file is gone before services.exe looks: it stands still from the stop to the delete */
     CHECK(StartServiceW(d, 0, NULL) && reach(d, SERVICE_RUNNING), "start");
     fence();   /* (services.exe has seen it running) */
@@ -908,27 +912,51 @@ static void part_old(BOOL second)
     set_actions(ahead, INFINITE, NULL, 1, &a);
     CHECK(ChangeServiceConfig2W(ahead, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fl), "flag");
 }
-/* who asks for the state reads TfsLook's file, waits 500 ms (TITANIA_TEST_SCM_LOOK), then asks whether its process lives:
- * by then it has reported SERVICE_STOPPED and ended (bug: a crash, started again and shown with 1067) */
-static void part_look(void)
+/* services.exe has looked at every state up to now and waits for the next: none of its threads is in a look (500 ms) for 300 ms */
+static void looked(void)
 {
-    SC_HANDLE h = make(L"TfsLook", L"look");
-    SC_ACTION a = { SC_ACTION_RESTART, 0 };
-    SERVICE_STATUS s;
+    WCHAR p[MAX_PATH]; char l[128]; WIN32_FIND_DATAW fd; DWORD pid = process(L"services.exe", NULL); int still = 0;
+    for (int i = 0; i < 1000 && still < 30; i++, still++, Sleep(10)) {
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+        HANDLE f = FindFirstFileW(p, &fd);
+        CHECK(f != INVALID_HANDLE_VALUE, "services.exe");
+        do {
+            swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\wchan", pid, fd.cFileName);
+            FILE *w = fd.cFileName[0] == '.' ? NULL : _wfopen(p, L"r");
+            if (w) { if (fgets(l, sizeof l, w) && strstr(l, "nanosleep")) still = -1; fclose(w); }
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    CHECK(still == 30, "services.exe looks on and on");
+}
+/* who asks for the state reads TfsLook's file, waits 500 ms (TITANIA_TEST_SCM_LOOK), then asks whether its process lives:
+ * by then it has reported SERVICE_STOPPED and ended (bug: a crash, started again and shown with 1067). The script gives that wait
+ * to services.exe, and to the program that shows the state (step 2) */
+static void part_look(const WCHAR *step)
+{
+    SC_HANDLE h; SC_ACTION a = { SC_ACTION_RESTART, 0 };
+    if (!wcscmp(step, L"2")) {
+        BOOL ran = FALSE, ended = FALSE;
+        CHECK((h = OpenServiceW(scm, L"TfsLook", SERVICE_QUERY_STATUS)) != NULL, "open");
+        log_line(L"looking", "looking");   /* (the service stops now) */
+        for (int i = 0; i < 20 && !ended; i++) {
+            SERVICE_STATUS_PROCESS q = query(h);
+            CHECK(!q.dwWin32ExitCode, "state %lu, exit code %lu", q.dwCurrentState, q.dwWin32ExitCode);
+            ran = ran || q.dwCurrentState == SERVICE_RUNNING; ended = q.dwCurrentState == SERVICE_STOPPED;
+        }
+        CHECK(ended, "not stopped");
+        printf("it was seen running: %d\n", ran);
+        return;
+    }
+    if (!wcscmp(step, L"-count")) { fence(); CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 2, "%d starts, not 2", log_lines(L"TfsLook", NULL, 0, NULL)); return; }
+    h = make(L"TfsLook", L"look");
     set_actions(h, INFINITE, NULL, 1, &a);
     CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
-    Sleep(2500);   /* services.exe has looked at every state up to now and waits for the next */
-    CHECK(ControlService(h, SERVICE_CONTROL_STOP, &s) && reach(h, SERVICE_STOPPED), "stop");
+    if (!*step) looked();
+    stop(h);
+    if (*step) { CHECK(StartServiceW(h, 0, NULL), "start"); return; }
     fence();
     CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 1, "%d starts after a clean stop, not 1", log_lines(L"TfsLook", NULL, 0, NULL));
-    CHECK(StartServiceW(h, 0, NULL), "start");
-    for (int i = 0; i < 20; i++) {
-        SERVICE_STATUS_PROCESS q = query(h);
-        CHECK(!q.dwWin32ExitCode, "state %lu, exit code %lu", q.dwCurrentState, q.dwWin32ExitCode);
-        if (q.dwCurrentState == SERVICE_STOPPED) break;
-    }
-    fence();
-    CHECK(log_lines(L"TfsLook", NULL, 0, NULL) == 2, "%d starts, not 2", log_lines(L"TfsLook", NULL, 0, NULL));
 }
 /* the script stops services.exe and explorer.exe as soon as they exist, before their first steps, and lets them go on
  * when "go" is logged */
@@ -1107,16 +1135,14 @@ static void grown(const WCHAR *cmdline, const WCHAR *find)
     CHECK(wcsstr(wide, find), "%ls: no %ls in %lu bytes: %.300s", cmdline, find, len, got);
     free(wide); CloseHandle(r); CloseServiceHandle(h);
 }
-static void part_list(void)
+/* second: the programs that list services (net, sc, tasklist) */
+static void part_list(BOOL second)
 {
     static WCHAR all[256][256], n[256][256], name[64];
-    if (GetEnvironmentVariableW(L"TITANIA_TEST_SCM_LOOK", name, 64)) {
-        SC_HANDLE h = make(L"TfsLook", L"run");
-        CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    if (second) {
         grown(L"net.exe start", L"TfsLook");
         grown(L"sc.exe query", L"SERVICE_NAME: TfsLook");
         grown(L"tasklist.exe /svc", L"TfsLook");
-        wmi_grown();
         return;
     }
     for (int i = 0; i < 24; i++) { swprintf(name, 64, L"TfsList%02d", i); grouped(name); }
@@ -1143,8 +1169,7 @@ static void was(const WCHAR *log, const char *want)
 {
     char l[8192] = "";
     BOOL ran = starts(log, 1);
-    Sleep(50);   /* (the line's end) */
-    log_lines(log, NULL, 0, l);
+    for (int i = 0; i < 500 && (log_lines(log, NULL, 0, l), !strchr(l, '\n')); i++) Sleep(10);   /* (the line's end) */
     l[strcspn(l, "\r\n")] = 0;
     printf("%ls: %s\n", log, l);
     CHECK(ran && strstr(l, want), "%ls: %s, not %s", log, l, want);
@@ -1190,8 +1215,7 @@ static void part_parent(void)
         CHECK(!i || CreateProcessAsUserW(i == 1 ? user : low, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "a parent");
         swprintf(log, 32, L"parent%d", i);
         CHECK(starts(log, 1), "%ls", log);
-        Sleep(50);
-        log_lines(log, NULL, 0, pid);
+        for (int k = 0; k < 500 && (log_lines(log, NULL, 0, pid), !strchr(pid, '\n')); k++) Sleep(10);   /* (the line's end) */
         p = OpenProcess(PROCESS_CREATE_PROCESS | PROCESS_TERMINATE, FALSE, atoi(pid));
         swprintf(log, 32, L"by-parent%d", i);
         CHECK(p && start_where(log, p, NULL), "%ls", log);
@@ -1368,19 +1392,28 @@ int main(void)
     else if (!wcscmp(argv[1], L"race")) part_race();
     else if (!wcscmp(argv[1], L"actions")) part_actions();
     else if (!wcscmp(argv[1], L"wait")) part_wait();
-    else if (!wcsncmp(argv[1], L"quiet", 5)) part_quiet(argv[1][5] != 0);
+    else if (!wcsncmp(argv[1], L"quiet", 5)) {   /* quiet-<mask>: which of the five are measured; quiet2: after them, in the next session */
+        if (argv[1][5] == '-') measured = _wtoi(argv[1] + 6);
+        part_quiet(argv[1][5] == '2');
+    }
     else if (!wcsncmp(argv[1], L"old", 3)) part_old(argv[1][3] != 0);
     else if (!wcscmp(argv[1], L"early")) part_early();
     else if (!wcscmp(argv[1], L"last")) part_last();
-    else if (!wcscmp(argv[1], L"look")) part_look();
-    else if (!wcscmp(argv[1], L"list")) part_list();
+    else if (!wcsncmp(argv[1], L"look", 4)) part_look(argv[1] + 4);
+    else if (!wcsncmp(argv[1], L"list", 4)) part_list(argv[1][4] != 0);
+    else if (!wcscmp(argv[1], L"wmi")) wmi_grown();
+    else if (!wcsncmp(argv[1], L"stay-", 5)) {   /* stay-[service]: starts it, and keeps the session until the script says "over" */
+        SC_HANDLE h = argv[1][5] ? make(argv[1] + 5, L"run") : NULL;
+        CHECK(!argv[1][5] || (h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING)), "start");
+        log_line(L"stays", "here");
+        CHECK(starts(L"over", 1), "over");
+    }
     else if (!wcscmp(argv[1], L"parent")) part_parent();
     else if (!wcscmp(argv[1], L"tasks")) part_tasks();
     else if (!wcscmp(argv[1], L"stays")) part_stays();
     else if (!wcsncmp(argv[1], L"undo", 4)) part_undo(argv[1][4] - L'0');
     else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
     else if (!wcscmp(argv[1], L"sched")) { SC_HANDLE h = OpenServiceW(scm, L"Schedule", SERVICE_START); CHECK(h && StartServiceW(h, 0, NULL), "start"); }
-    else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
     else if (!wcscmp(argv[1], L"down")) {
         SC_HANDLE h = OpenServiceW(scm, L"TfsUp", SERVICE_ALL_ACCESS);
         CHECK(h && query(h).dwCurrentState == SERVICE_RUNNING, "the service was stopped while this program was loading: state %lu", query(h).dwCurrentState);
