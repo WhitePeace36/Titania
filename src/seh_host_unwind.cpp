@@ -291,8 +291,8 @@ __thread tt_pin_list tt_pins;
 static void free_at_thread_end()
 {
     static thread_local struct at_end { ~at_end() {
-        while (tt_undos.n) if (auto e = tt_undos.e[--tt_undos.n]; e.at_end) e.undo(e.obj);   /* the thread ended in a callback */
-        free(tt_undos.e); tt_undos = {}; free(tt_pins.e); tt_pins = {};
+        while (tt_undos.top != tt_undos.e) if (auto e = *--tt_undos.top; e.at_end) e.undo(e.obj);   /* the thread ended in a callback */
+        tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
     } } at_end;
     (void)&at_end;
 }
@@ -307,36 +307,63 @@ static void undo_left(uintptr_t sp, uintptr_t self)
     uintptr_t lo = *(const uintptr_t *)(teb + TEB_DeallocationStack), hi = *(const uintptr_t *)(teb + TEB_StackBase);
     if (sp < lo || sp >= hi) return;
     uintptr_t live = sp;
-    for (unsigned i = tt_undos.n; i--;) {
-        if (i >= tt_undos.n) continue;   /* (an undo ended more) */
+    for (unsigned i = tt_undos.n(); i--;) {
+        if (i >= tt_undos.n()) continue;   /* (an undo ended more) */
         tt_undo_list::entry e = tt_undos.e[i];
         if (e.frame < lo || e.frame >= hi) continue;   /* another fiber's */
         if (e.frame > live) { live = e.frame; continue; }
         if (e.frame == live && !(self && e.self == self)) continue;
-        memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n - i - 1) * sizeof e);
-        tt_undos.n--;
+        memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n() - i - 1) * sizeof e);
+        tt_undos.top--;
 #if !TT_64
-        /* a jump that left fs:0 at the record of the call it left (__builtin_longjmp) */
-        if (uintptr_t head = tt_undo_chain(); e.next && (e.frame == live ? head == e.self : head <= e.self)) tt_undo_chain_set(e.next);
+        tt_undo_unlink(&e, e.frame != live);
 #endif
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         e.undo(e.obj);
     }
 }
 extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_left_slow(uintptr_t sp) { undo_left(sp, 0); }
-extern "C" WINAPI __attribute__((noinline, cold)) bool tt_undo_grow(uintptr_t frame, uintptr_t self)
+/* no list yet, but calls in progress whose entries were lost: ~UnwindUndo looks at the last one */
+extern "C" void tt_undo_ready(void)
+{
+    static tt_undo_list::entry stop;
+    if (!tt_undos.e) tt_undos.top = tt_undos.limit = tt_undos.e = &stop + 1;
+}
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_back(uintptr_t self, bool pop)
+{
+    unsigned i = tt_undos.n();
+    while (i && tt_undos.e[i - 1].self != self) i--;
+    if (!i) return;   /* (there was no memory for it) */
+    const bool newer = tt_undos.n() > i;
+    while (tt_undos.n() > i) {
+        tt_undo_list::entry e = *--tt_undos.top;
+#if !TT_64
+        tt_undo_unlink(&e, true);
+#endif
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        e.undo(e.obj);
+    }
+    if (!pop) return;
+    tt_undo_list::entry e = *--tt_undos.top;
+    if (newer && e.value) e.undo(e.obj);
+}
+extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_grow(uintptr_t frame, uintptr_t self)
 {
     undo_left(frame, self);
-    if (tt_undos.n < tt_undos.cap) return true;
+    const unsigned n = tt_undos.n();
+    if (n < tt_undos.cap) return tt_undos.top;
     free_at_thread_end();
     unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
-    void *e = realloc(tt_undos.e, cap * sizeof *tt_undos.e);
-    if (!e) { tt_log("no memory: an exception out of this callback leaves the state of its call behind\n"); return false; }
-    tt_undos.e = (tt_undo_list::entry *)e;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    tt_undos.cap = cap;
-    tt_undos.room = 24;
-    return true;
+    auto *e = (tt_undo_list::entry *)realloc(tt_undos.cap ? tt_undos.e - 1 : nullptr, (cap + 1) * sizeof *tt_undos.e);
+    if (!e) {
+        tt_log("no memory: an exception out of this callback leaves the state of its call behind\n");
+        tt_undo_ready();
+        return nullptr;
+    }
+    *e++ = {};
+    e[-1].frame = UINTPTR_MAX;
+    tt_undos = { e + n, e + 24, e, cap };
+    return tt_undos.top;
 }
 extern "C" bool tt_pin_grow(void)
 {

@@ -6,32 +6,38 @@
 #include "titania.h"
 #include <algorithm>
 #include <type_traits>
+#include <stdlib.h>
 
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). A jump nobody reports
- * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, or the next
+ * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, the return of the
+ * call around it (bug: that threw them away: a close waited for good), or the next
  * entry (bug: only a list that got long, so a call read what the jump had left): those of a frame below the new one, and the
- * one an earlier call made with the same object (self) of the same frame. seq: entries can go from the
- * middle, so a call knows its own by a number, not by the place. */
+ * one an earlier call made with the same object (self) of the same frame. */
 struct tt_undo_list {
-    unsigned n, room, cap;   /* room: without a look for what jumps left */
-    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; unsigned seq; bool at_end;
+    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; bool at_end, value;
 #if !TT_64
-        uintptr_t next;   /* fs:0 before self's registration record; 0: it has none */
+        uintptr_t next;   /* what follows self's registration record in the chain; 0: it is not in the chain */
 #endif
-    } *e;
+    } *top, *limit, *e;   /* e: the outermost, behind a stop whose frame is above all; top: behind the innermost; from limit on tt_undo_grow has a look */
+    unsigned cap;
+    unsigned n() const { return (unsigned)(top - e); }
+    void drop() { if (cap) free(e - 1); }
 };
-extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp; outermost first */
-extern "C" WINAPI __attribute__((visibility("hidden"))) bool tt_undo_grow(uintptr_t frame, uintptr_t self);
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp */
+extern "C" WINAPI __attribute__((visibility("hidden"))) tt_undo_list::entry *tt_undo_grow(uintptr_t frame, uintptr_t self);   /* the place for the entry; NULL: no memory */
+extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_back(uintptr_t self, bool pop);
 extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_left_slow(uintptr_t sp);
 /* Ends what jumps out of callbacks left on this stack, below the function that asks: for one that waits until calls into
  * the program are over (bug: it waited for its own thread's), or that refuses while one is in progress (bug: it refused
  * from then on). Not under a lock that an undo takes. */
 static inline __attribute__((always_inline)) void tt_undo_left(void)
 {
-    if (__builtin_expect(tt_undos.n != 0, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
+    if (__builtin_expect(tt_undos.top != tt_undos.e, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
 }
 #if !TT_64
 extern "C" __attribute__((cdecl, visibility("hidden"))) int tt_undo_record_handler(void *, void *, void *, void *);   /* seh32.cpp */
+/* e came off the list and its call is over: whatever still names its record names what follows it. below: so is all below the record */
+extern "C" __attribute__((visibility("hidden"))) void tt_undo_unlink(const tt_undo_list::entry *e, bool below);
 static inline __attribute__((always_inline)) uintptr_t tt_undo_chain(void) { uintptr_t p; __asm__ volatile("movl %%fs:0, %0" : "=r"(p)); return p; }
 static inline __attribute__((always_inline)) void tt_undo_chain_set(uintptr_t p) { __asm__ volatile("movl %0, %%fs:0" : : "r"(p) : "memory"); }
 #endif
@@ -65,17 +71,15 @@ class UnwindUndo {
      * on the stack, is there. First member: the entry's self is its address. x64 has no need: longjmp names its target. */
     uintptr_t rec_[3];
 #endif
-    unsigned at;
+    static void nothing(void *) {}
 public:
     /* Declare it before the change it undoes: older entries can run here, which put back what they know. So a value
      * that is to be put back comes from a function: it reads (and keeps) the value once they ran (bug: read before, the
      * value a jump had left behind came back for good). at_end: the thread may end in the call, somebody waits for this. */
     template <class Obj> __attribute__((always_inline)) UnwindUndo(Obj get, void (*undo)(void *), bool at_end = false)
     {
-        unsigned n = tt_undos.n;
-        at = n ? tt_undos.e[n - 1].seq + 1 : 0;
-        bool room = __builtin_expect(n < tt_undos.room && (!n || tt_undos.e[n - 1].frame > (uintptr_t)__builtin_frame_address(0)), 1) ||
-                    tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
+        tt_undo_list::entry *t = tt_undos.top;
+        if (__builtin_expect(t >= tt_undos.limit || t[-1].frame <= (uintptr_t)__builtin_frame_address(0), 0)) t = tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
         void *obj;
         if constexpr (std::is_invocable_v<Obj &>) obj = get(); else obj = get;
 #if !TT_64
@@ -84,14 +88,14 @@ public:
         if (__builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
         rec_[0] = next;
 #endif
-        if (room) {
-            n = tt_undos.n;
-            tt_undos.e[n] = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at, at_end
+        if (__builtin_expect(t != nullptr, 1)) {
+            *t = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at_end, std::is_invocable_v<Obj &>
 #if !TT_64
-                              , next
+                   , next
 #endif
             };
-            tt_undos.n = n + 1;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_undos.top = t + 1;
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
 #if !TT_64
@@ -101,17 +105,21 @@ public:
     /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
     void end()
     {
-        for (unsigned i = tt_undos.n; i-- && tt_undos.e[i].seq >= at;)
-            if (tt_undos.e[i].seq == at) tt_undos.e[i].undo = [](void *) {};   /* (entries made after it stay) */
+        for (auto *t = tt_undos.top; t-- != tt_undos.e;)
+            if (t->self == (uintptr_t)this) { t->undo = nothing; break; }   /* (entries made after it stay) */
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
+    /* The program returned: what jumps inside the callback left is put back now, not after the builtin's own put-back. Only
+     * where the order matters: the destructor does it too, and then puts a value (made with a function) back once more. */
+    void back() { if (__builtin_expect(tt_undos.top[-1].self != (uintptr_t)this, 0)) tt_undo_back((uintptr_t)this, false); }
     __attribute__((always_inline)) ~UnwindUndo()
     {
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
 #if !TT_64
         if (rec_[0]) tt_undo_chain_set(rec_[0]);
 #endif
-        while (tt_undos.n && tt_undos.e[tt_undos.n - 1].seq >= at) tt_undos.n--;
+        if (tt_undo_list::entry *t = tt_undos.top - 1; __builtin_expect(t->self == (uintptr_t)this, 1)) tt_undos.top = t;
+        else tt_undo_back((uintptr_t)this, true);
     }
     UnwindUndo(const UnwindUndo &) = delete;
     UnwindUndo &operator=(const UnwindUndo &) = delete;
@@ -123,9 +131,12 @@ template <class Locks, class Left> static inline void tt_unwind_entries_drop(Loc
 {
     for (;;) {
         uintptr_t lock_frame = locks.n ? locks.e[locks.n - 1].frame & ~(uintptr_t)1 : 0;   /* (bit 0 is a mark of tt::CallLock) */
-        bool lock = locks.n && left(lock_frame, sp), undo = tt_undos.n && left(tt_undos.e[tt_undos.n - 1].frame, sp);
-        if (undo && !(lock && lock_frame < tt_undos.e[tt_undos.n - 1].frame)) {
-            auto e = tt_undos.e[--tt_undos.n];
+        bool lock = locks.n && left(lock_frame, sp), undo = tt_undos.top != tt_undos.e && left(tt_undos.top[-1].frame, sp);
+        if (undo && !(lock && lock_frame < tt_undos.top[-1].frame)) {
+            auto e = *--tt_undos.top;
+#if !TT_64
+            tt_undo_unlink(&e, false);
+#endif
             e.undo(e.obj);
         } else if (lock) {
             auto e = locks.e[--locks.n];

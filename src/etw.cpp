@@ -665,6 +665,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
                       : WMI_REQ_ENABLE_EVENTS;
             ((etw_wmi_request_t)cb)(req, ctx, &len, &w);
 
+            classic_unwind.back();
             tls_classic_cb = prev_classic;
             classic_unwind.end();
             delete outer;

@@ -574,7 +574,7 @@ static inline __attribute__((always_inline)) LRESULT call_proc_in_ctx(tt_window 
 {
     uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
     uint32_t ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
-    if (__builtin_expect(ctx != saved || (saved && tt_undos.n), 0)) return call_proc_in_other_ctx(h, m, wp, lp, p, ctx);
+    if (__builtin_expect(ctx != saved || (saved && tt_undos.top != tt_undos.e), 0)) return call_proc_in_other_ctx(h, m, wp, lp, p, ctx);
     LRESULT r = p(h, m, wp, lp);
     thread_dpi_ctx = saved;
     return r;

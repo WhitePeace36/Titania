@@ -1601,6 +1601,7 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         if (r == WAIT_TIMEOUT && timer_cut) continue;
         break;
     }
+    on_unwind.back();
     if (mw_mask) __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     mw_mask = saved_mask; mw_available = saved_avail;
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);

@@ -77,7 +77,7 @@ static void __attribute__((noreturn)) longjmp_direct(void *buf, int v)
     size_t saved_rsp = 0;
     if ((t->sock_pins || (t->sio & 3)) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp))
         tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
-    if ((tt_unwind_locks.n || tt_undos.n) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
+    if ((tt_unwind_locks.n || tt_undos.top != tt_undos.e) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
     tt_longjmp_raw(buf, v);
 }
 /* longjmp (ctx: its caller's context). A buffer with a Frame (setjmp's second argument) unwinds to it, as Windows:
@@ -2680,6 +2680,7 @@ template <class L> static inline void tt_list_swap(L &a, L &b)
 }
 struct seh_fiber_slot : seh_fiber_state { uintptr_t dstack_low[MAX_NEST]; guard_list guards; tt_undo_list undos; };
 static __thread bool fiber_no_memory;   /* for the next switch: tests/callback_exceptions_1440.c */
+extern "C" void tt_undo_ready(void);   /* seh_host_unwind.cpp */
 extern "C" void *tt_seh_fiber_swap(void *to_raw)
 {
     seh_fiber_state cur = {};
@@ -2720,7 +2721,8 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         tt_list_swap(guards, slot->guards);
     }
     guards.n = 0;
-    tt_undos.n = 0;   /* no memory: they are lost with it (bug: they stayed, in the other fiber's list) */
+    tt_undos.top = tt_undos.e;
+    tt_undo_ready();   /* no memory: they are lost with it (bug: they stayed, in the other fiber's list) */
     ddepth = 0;
     nt_continue_apc_ctx = nullptr;
     host_fault_ctx = host_fault_resume = nullptr;
@@ -2731,7 +2733,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     top_filter_unhandled = false;
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { free(((seh_fiber_slot *)raw)->undos.e); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { ((seh_fiber_slot *)raw)->undos.drop(); free(raw); }
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */
@@ -5795,7 +5797,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
         if (!arg) return host_walks;
         const char *h = arg == (void *)2 ? getenv("TITANIA_TEST_HOOKS") : NULL;
         if (h && !strcmp(h, "1")) fiber_no_memory = true;
-        return tt_undos.n;
+        return tt_undos.n();
     }
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (only == 0x7E570007) {   /* the time a watchpoint at fs:0 stays, arg in ms (tests/test_segment_registers_1440.c) */

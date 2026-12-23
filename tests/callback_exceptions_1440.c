@@ -1864,6 +1864,155 @@ static void x_jump_within(void)
     for (k = 0; k < 3; k++) CHECK(mmioRead(io, b, 4) == 4, "mmioRead %d", k);
     CHECK(!mmioClose(io, 0) && mmioClose(io, 0) == MMSYSERR_INVALHANDLE, "mmioClose");
 }
+/* a jump that nobody reports and that leaves fs:0 as it was in the callback (32-bit MinGW programs whose C++ exceptions are such
+ * jumps): the next exceptions still find the program's handlers (bug, x86: they followed what was left of the ended call) */
+static __attribute__((noinline)) int jump_bare(void (*f)(void)) { if (!__builtin_setjmp(g_jb)) { f(); return 0; } return 1; }
+static HWND g_stale;
+static LRESULT CALLBACK stale_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_APP || m == WM_WINDOWPOSCHANGING) boom();
+    return DefWindowProcW(h, m, w, l);
+}
+static void stale_send(void) { SendMessageW(g_stale, WM_APP, 0, 0); }
+static void stale_pos(void) { static int n; SetWindowPos(g_stale, NULL, 0, 0, 50 + ++n, 60, SWP_NOZORDER | SWP_NOACTIVATE); }
+static void stale_pos_arg(void *p) { (void)p; stale_pos(); }
+static DWORD WINAPI stale_sender(void *h) { DWORD_PTR r; SendMessageTimeoutW((HWND)h, WM_APP, 0, 0, SMTO_NORMAL, 3000, &r); return 0; }
+static void sent_to(HWND h)
+{
+    HANDLE t = CreateThread(NULL, 0, stale_sender, h, 0, NULL);
+    MSG m;
+    while (MsgWaitForMultipleObjects(1, &t, FALSE, 3000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) PeekMessageW(&m, NULL, WM_USER, WM_USER, PM_REMOVE);
+}
+static void stale_sent(void) { sent_to(g_stale); }
+static void stale_read(void) { char b[4]; mmioRead(g_io, b, 4); }
+enum { AFTER_TRASH = 1, AFTER_CALLS = 2, AFTER_OWN = 4, AFTER_DEEP = 8, AFTER_JUMP = 16, AFTER_FRAMES = 32, AFTER_ALL = 64 };   /* what the program does between the jump and the exception */
+struct stale { void (*f)(void); int after; };
+static void stale_own(struct node *n) { (void)n; g_within++; }
+static __attribute__((noinline)) void raise_deep(void) { volatile char b[4000]; size_t i; for (i = 0; i < sizeof b; i++) b[i] = 0; do_raise(NULL); }
+/* ... where the gone record was there are saved frame pointers and return addresses now */
+static int __cdecl no_handler(void) { CHECK(0, "a return address was called as a handler"); ExitProcess(0xBAD); }
+static __attribute__((noinline)) void raise_framed(int odd)
+{
+    ULONG_PTR volatile b[1000];
+    int i;
+    for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? (ULONG_PTR)no_handler : i < 990 ? (ULONG_PTR)&b[i + 8] : 0;
+    do_raise(NULL);
+}
+static void stale_then(void *p)
+{
+    struct stale *s = p;
+    if (s->after & AFTER_FRAMES) raise_framed(!!(s->after & AFTER_CALLS));
+    if (s->after & AFTER_DEEP) raise_deep();
+    if (s->after & AFTER_CALLS) { s->f(); s->f(); }
+    do_raise(NULL);
+}
+static void stale_raise(void *p)
+{
+    struct stale *s = p;
+    struct node own = { NULL, stale_own, 0, 0, 0 }, mine = { take, NULL, 0, 0, 0 };
+    g_raise = 2;
+    CHECK(jump_bare(s->f), "no jump");
+    if (s->after & AFTER_JUMP) { g_raise = 2; CHECK(jump_bare(s->f), "no jump"); }
+    if (s->after & AFTER_TRASH) old_stack_gone();
+    if (s->after & AFTER_CALLS) { s->f(); s->f(); }
+    g_within = 0;
+    if (s->after & AFTER_OWN) {   /* a handler of its own that is made after the jump takes one, a second one lets it pass */
+        CHECK(seh_call(stale_then, s, &mine) == 1 && mine.code == CODE, "own handler: %#lx", mine.code);
+        seh_call(stale_then, s, &own);
+    } else stale_then(s);
+    CHECK(0, "went on");
+}
+static void stale_chain(void (*f)(void))
+{
+    struct stale s = { f, 0 };
+#ifdef __i386__
+    DWORD list = __readfsdword(0);
+#endif
+    for (; s.after < AFTER_ALL; s.after++) {
+        struct node n = { take, NULL, 0, 0, 0 };
+        CHECK(seh_call(stale_raise, &s, &n) == 1 && n.asked == 1 && n.code == CODE && g_within == !!(s.after & AFTER_OWN), "%d: asked %ld, %#lx, __finally %d", s.after, n.asked, n.code, g_within);
+#ifdef __i386__
+        CHECK(__readfsdword(0) == list, "%d: fs:0 %#lx, not %#lx", s.after, __readfsdword(0), list);
+#endif
+    }
+}
+static void stale_window(void) { g_stale = window_of(stale_wnd, L"stale", NULL); }
+static void stale_dpi(void) { stale_window(); SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
+static void x_bare_mmio(void)
+{
+    MMIOINFO i;
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    stale_chain(stale_read);
+}
+static void x_bare_send(void) { stale_dpi(); stale_chain(stale_send); }
+static void x_bare_pos(void) { stale_window(); stale_chain(stale_pos); }
+static void x_bare_sent(void) { stale_window(); stale_chain(stale_sent); }
+static void x_bare_sent_dpi(void) { stale_dpi(); stale_chain(stale_sent); }
+/* ... and an exception in a later callback, of the kernel's kind or not, is judged by that call, not by the one that is gone */
+static void x_bare_kinds(void)
+{
+    MMIOINFO i;
+    int k;
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    stale_window();
+    for (k = 0; k < 4; k++) {
+        struct node n = { take, NULL, 0, 0, 0 };
+        char b[4];
+        g_raise = 2; CHECK(jump_bare(stale_pos), "no jump");
+        if (k & 1) old_stack_gone();
+        g_raise = 1;
+        if (k & 2) CHECK(seh_call(send_app, g_stale, &n) == 1 && n.code == CODE, "SendMessage: %#lx", n.code);
+        else CHECK(seh_call(io_read, b, &n) == 1 && n.code == CODE, "mmioRead: %#lx", n.code);
+    }
+    g_raise = 2; CHECK(jump_bare(stale_read), "no jump");
+    SetUnhandledExceptionFilter(unhandled_ends);
+    g_raise = 1;
+    { struct node n = { take, NULL, 0, 0, 0 }; seh_call(stale_pos_arg, NULL, &n); }
+    CHECK(0, "the program's handler was reached or SetWindowPos went on");
+}
+/* a jump that nobody reports out of a callback inside another one, which then returns: what the inner call held is put back all the
+ * same (bug: the outer call threw it away: acmDriverRemove refused from then on, the window was never painted again, the thread
+ * was left in the wrong DPI context, InSendMessage named a message that was gone) */
+static void (*g_inner_go)(void);
+static int g_inner_jumps;
+static void jump_inner(void) { g_raise = 2; g_inner_jumps += jump_bare(g_inner_go); }
+static LRESULT CALLBACK io_inner(LPSTR info, UINT m, LPARAM a, LPARAM b) { (void)info; (void)a; if (m == MMIOM_READ) jump_inner(); return m == MMIOM_READ ? b : 0; }
+static LRESULT CALLBACK wnd_inner(HWND h, UINT m, WPARAM w, LPARAM l) { if (m != WM_APP) return DefWindowProcW(h, m, w, l); jump_inner(); return 5; }
+static HWND g_inner_wnd, g_paint_wnd;
+static void inner_paint(void) { MSG m = { 0 }; m.hwnd = g_paint_wnd; m.message = WM_PAINT; DispatchMessageW(&m); }
+static void x_jump_inner(void)
+{
+    static void (*const inner[])(void) = { jump_acm, inner_paint, stale_send, stale_sent };
+    DPI_AWARENESS_CONTEXT ctx;
+    MMIOINFO i;
+    MMRESULT r;
+    MSG m;
+    int k, o;
+    memset(&i, 0, sizeof i); i.pIOProc = io_inner;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    stale_window();
+    g_paint_wnd = window(NULL);
+    ShowWindow(g_paint_wnd, SW_SHOWNA);
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    g_inner_wnd = window_of(wnd_inner, L"inner", NULL);
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+    ctx = GetThreadDpiAwarenessContext();
+    for (o = 0; o < 3; o++) for (k = 0; k < 4; k++) {   /* in mmioRead, in a sent message, in another thread's */
+        CHECK(!acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION), "acmDriverAdd");
+        g_inner_go = inner[k]; g_inner_jumps = 0; g_bm = WM_PAINT;
+        InvalidateRect(g_paint_wnd, NULL, TRUE);
+        if (o == 0) stale_read(); else if (o == 1) SendMessageW(g_inner_wnd, WM_APP, 0, 0); else sent_to(g_inner_wnd);
+        g_bm = 0;
+        CHECK(g_inner_jumps == 1, "%d in %d: %d jumps", k, o, g_inner_jumps);
+        CHECK(!(r = acmDriverRemove(g_acm, 0)), "%d in %d: acmDriverRemove %u", k, o, r);
+        CHECK(PeekMessageW(&m, g_paint_wnd, WM_PAINT, WM_PAINT, PM_NOREMOVE), "%d in %d: no WM_PAINT", k, o);
+        CHECK(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), ctx), "%d in %d: DPI context %p, not %p", k, o, GetThreadDpiAwarenessContext(), ctx);
+        CHECK(!InSendMessageEx(NULL), "%d in %d: InSendMessageEx %#lx", k, o, InSendMessageEx(NULL));
+        ValidateRect(g_paint_wnd, NULL);
+    }
+}
 /* what a message has to put back, counted in the window procedure: nothing in the window's own DPI context, else one entry; a paint one more */
 static DWORD g_entries;
 static LRESULT CALLBACK count_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -2158,7 +2307,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
-     { "entries_built", x_entries_built },
+    { "bare_mmio", x_bare_mmio }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
     { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },

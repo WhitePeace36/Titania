@@ -474,10 +474,13 @@ What a builtin holds across a callback must go back when an exception or a longj
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
 guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
 nobody reports (`__builtin_longjmp`) leaves entries behind. The thread's next unwind past their frames runs the undo
-entries, and so does the next entry, inside its constructor: give it a function that reads the value to put back, and make
+entries, and so do the return of the call around them (`~UnwindUndo`, `UnwindUndo::back`) and the next entry, inside its constructor: give it a function that reads the value to put back, and make
 the entry before the change. On i386 each entry pushes a registration record too: longjmp unwinds to the fs:0 of its setjmp, so
 only a record tells a jump that stays inside a callback from one that leaves the call, and longjmp of Microsoft's static C runtime
-calls RtlUnwind only when fs:0 changed. An unwind that met only such records leaves the locks further up alone. A guard or a dispatcher context counts only while the object on the stack
+calls RtlUnwind only when fs:0 changed. A jump that leaves fs:0 as it was in the callback leaves it at a record of a call that is
+gone, so the dispatch and RtlUnwind know these records, and what follows them, by their entries, never by reading the stack
+(`undo_entry`), and an entry that goes corrects whatever still names its record (`tt_undo_unlink`). `tt::KernelCallback` is such an
+entry on i386, a guard on x64. An unwind that met only such records leaves the locks further up alone. A guard or a dispatcher context counts only while the object on the stack
 still names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
 Look at the recorded rows before you put something back: Windows leaves some state behind (RichEdit's ENM_CHANGE mask, the
 playing mark of a DC after an enhanced metafile, a synchronous WinHTTP request's reference). A close that waits until such calls are over (`acmDriverRemove`,
