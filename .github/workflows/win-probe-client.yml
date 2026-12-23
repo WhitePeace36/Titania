@@ -1,0 +1,49 @@
+name: win-probe-client
+# The programs that win-probe built for this commit, once more on a Windows 11 client (ARM64 machine, x64 and x86 emulated).
+# tools/win_probe/client.txt names the suites. The rows go beside the others: client_SUITE_ARCH.tsv.
+on:
+  push:
+    branches: ['win-probe/core-oracle']
+    paths: ['tools/win_probe/client.txt']
+permissions:
+  contents: write
+jobs:
+  client:
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          git init -q r && cd r
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.autocrlf false
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "$GITHUB_SHA"
+          suites=$(git show FETCH_HEAD:tools/win_probe/client.txt)
+          ok=0
+          for i in $(seq 75); do
+            git fetch -q --depth=1 origin win-probe-results
+            if git log -1 --format=%s FETCH_HEAD | grep -q "$GITHUB_SHA"; then ok=1; break; fi
+            sleep 20
+          done
+          [ $ok = 1 ] || { echo "no results of this commit"; exit 1; }
+          mkdir -p ../out ../bin
+          git archive FETCH_HEAD bin | tar -x -C ..
+          for s in $suites; do for a in x64 x86; do for n in 1 2; do
+            timeout -k 5 95 "../bin/$s/$a/${s}_oracle.exe" > "../out/client${n}_${s}_${a}.tsv" 2> /dev/null; echo "$s $a round $n rc=$?"
+          done; done; done
+          for i in 1 2 3 4 5; do
+            git fetch -q --depth=1 origin win-probe-results
+            base=$(git rev-parse FETCH_HEAD)
+            export GIT_INDEX_FILE="$PWD/.git/probe.index"
+            rm -f "$GIT_INDEX_FILE"; git read-tree "$base"
+            for f in ../out/*.tsv; do git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$f"),$(basename "$f")"; done
+            c=$(git commit-tree "$(git write-tree)" -m "win-oracle results (latest: ${GITHUB_SHA} on ${GITHUB_REF_NAME}, with client rows)")
+            git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$c:refs/heads/win-probe-results" && exit 0
+            sleep $((i * 5))
+          done
+          exit 1
