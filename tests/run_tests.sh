@@ -4172,6 +4172,13 @@ run "test_fix_services_1440 up (a program that still loads keeps the session's h
 if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi
+run "test_disk_full_1440 lock (an ESE database belongs to one process, also after saves, until it detaches it or is killed; read-only copies)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh lock
+run "test_disk_full_1440 excl (JetCreateDatabase without RENAME_NOREPLACE and without links, two threads that attach at once, a database on an SMB share)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh excl
+run "test_disk_full_1440 sets (property sets in a stream without room, IPropertyStore::SetValue, PropStgNameToFmtId)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh sets
+if bwrap --dev-bind / / true 2>/dev/null; then
+    run "test_disk_full_1440 full (every Jet call that saves, IPropertySetStorage::Create and a stream that grows on a full disk: an error, the old file stays, the next save has everything)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh full
+    run "test_disk_full_1440 drivers (SetupCopyOEMInf and DriverStoreAddDriverPackage without room for the catalog, the package or its driver: ERROR_DISK_FULL and nothing left)" "DISK FULL 1440 OK" sh ../../tests/disk_full.sh drivers
+else skip "test_disk_full_1440 full, drivers" "bwrap is missing or cannot make a namespace here"; fi
 run "test_thread_times_1440 (creation, exit and processor times and exit codes of ended threads, more than 4096 of them, of processes, their primary threads and threads opened by id)" "TEST_THREAD_TIMES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_times_1440.exe
 run "test_thread_times_1440 kept (a primary thread stopped by TerminateThread or ExitProcess on its way out keeps its exit code; TITANIA_TEST_IO_PAUSE hook)" "TEST_THREAD_TIMES_1440 KEPT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,2000 ../titania test_thread_times_1440.exe kept
 # lists read while another process or thread changes them; what is there all the time must be in every list exactly once

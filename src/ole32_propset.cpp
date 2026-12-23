@@ -781,7 +781,7 @@ public:
     ~PropStg()
     {
         /* a non-simple set keeps only committed changes: Release drops the rest (Win11 26100) */
-        if (dirty && writable() && !holder) save();
+        if (dirty && writable() && !holder) (void)save();   /* Release has no error to give: who wants to know calls Commit */
         clear();
         stm->Release();
         if (holder) holder->Release();
@@ -926,7 +926,8 @@ public:
         o.put32(0, (uint32_t)o.b.size());
         return o.b;
     }
-    HRESULT save()
+    /* a full disk is met before the old set in the stream is written over, and gets it back */
+    [[nodiscard]] HRESULT save()
     {
         std::vector<Section> secs = others;
         Section me; me.fmtid = fmtid; me.raw = build_section();
@@ -949,16 +950,36 @@ public:
         for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
         if (!stm || !tt_probe_com_iface(stm, 13, true)) return E_POINTER;
         HRESULT hr;
-        ULONG w = 0;
         {
             tt::CallOut app;
+            STATSTG st = {};
+            std::vector<uint8_t> was;
+            ULONG got = 0;
+            bool grow = stm->Stat(&st, STATFLAG_NONAME) >= 0 && st.cbSize < o.b.size();
             hr = stm->Seek(0, 0, nullptr);
-            if (hr >= 0) hr = stm->Write(o.b.data(), (ULONG)o.b.size(), &w);
-            if (hr >= 0) hr = stm->SetSize(o.b.size());
-            if (hr >= 0) stm->Commit(0);
+            if (hr >= 0 && grow) {
+                was.resize((size_t)st.cbSize);
+                if (was.size() && (stm->Read(was.data(), (ULONG)was.size(), &got) < 0 || got > was.size())) got = 0;
+                hr = stm->SetSize(o.b.size());
+                if (hr >= 0) hr = stm->Seek(0, 0, nullptr);
+            }
+            if (hr >= 0) hr = put(o.b.data(), o.b.size());
+            if (hr >= 0 && !grow) hr = stm->SetSize(o.b.size());
+            if (hr < 0 && grow && got == was.size() && stm->SetSize(was.size()) >= 0 && stm->Seek(0, 0, nullptr) >= 0)
+                (void)put(was.data(), was.size());
+            if (hr >= 0) {
+                HRESULT c = stm->Commit(0);
+                if (c < 0 && c != E_NOTIMPL) hr = c;
+            }
         }
         if (hr >= 0) dirty = false;
         return hr;
+    }
+    HRESULT put(const uint8_t *p, size_t n)
+    {
+        ULONG w = 0;
+        HRESULT hr = n ? stm->Write(p, (ULONG)n, &w) : S_OK;
+        return hr >= 0 && w < n ? cfb::STG_E_MEDIUMFULL : hr;
     }
     HRESULT changed()
     {
@@ -1321,8 +1342,8 @@ public:
     }
 };
 
-/* a new, empty property set in `stm` */
-PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, bool keep_others)
+/* a new, empty property set in `stm`; nullptr and *hr when it cannot be saved there */
+PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, bool keep_others, HRESULT *hr)
 {
     PropStg *p = new PropStg(stm, holder, fmtid, flags, mode);
     if (clsid) p->clsid = *clsid;
@@ -1334,8 +1355,13 @@ PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *
         PropStg probe(stm, nullptr, fmtid, 0, STGM_READ);
         if (probe.load() >= 0) { p->others = std::move(probe.others); p->index = p->others.size(); p->clsid = probe.clsid; }
         probe.others.clear();
+        if (fmtid == FMTID_DocSummaryInformation_) {
+            /* the document summary section goes first */
+            p->index = 0;
+            for (size_t i = 0; i < p->others.size(); i++) if (p->others[i].fmtid == FMTID_DocSummaryInformation_) { p->others.erase(p->others.begin() + (ptrdiff_t)i); break; }
+        }
     }
-    p->save();
+    if ((*hr = p->save()) < 0) { p->Release(); return nullptr; }
     return p;
 }
 
@@ -1404,8 +1430,9 @@ public:
             IStream *s = nullptr;
             static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
             hr = sub->CreateStream(contents, sm | STGM_CREATE, 0, 0, &s);
-            if (hr >= 0) { *out = new_set(s, sub, fmtid, clsid, flags, mode, false); s->Release(); }
+            if (hr >= 0) { *out = new_set(s, sub, fmtid, clsid, flags, mode, false, &hr); s->Release(); }
             sub->Release();
+            if (hr < 0) stg->DestroyElement((const WCHAR *)name.c_str());
             return hr < 0 ? hr : S_OK;
         }
         IStream *s = nullptr;
@@ -1420,16 +1447,11 @@ public:
             } else if (hr == cfb::STG_E_ACCESSDENIED) return hr;   /* the other set of the stream is open (Win11 26100) */
         }
         if (!s && (hr = stg->CreateStream((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &s)) < 0) return hr;
-        PropStg *p = keep ? new_set(s, nullptr, fmtid, clsid, flags, mode, true) : new_set(s, nullptr, fmtid, clsid, flags, mode, false);
-        if (keep && fmtid == FMTID_DocSummaryInformation_) {
-            /* the document summary section goes first */
-            p->index = 0;
-            for (size_t i = 0; i < p->others.size(); i++) if (p->others[i].fmtid == FMTID_DocSummaryInformation_) { p->others.erase(p->others.begin() + (ptrdiff_t)i); break; }
-            p->save();
-        }
+        PropStg *p = new_set(s, nullptr, fmtid, clsid, flags, mode, keep, &hr);
         s->Release();
+        if (!p && !keep) stg->DestroyElement((const WCHAR *)name.c_str());   /* no set that is not one */
         *out = p;
-        return S_OK;
+        return p ? S_OK : hr;
     }
     HRESULT WINAPI Open(const GUID *pfmtid, DWORD mode, IPropertyStorage_ **out) override
     {
@@ -1579,10 +1601,10 @@ static WINAPI HRESULT tt_StgCreatePropStg(tt::IUnknown *unk, const GUID *fmtid, 
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, true, &s, &h);
     if (hr < 0) return hr;
-    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, *fmtid, clsid, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false));
+    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, *fmtid, clsid, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr));
     s->Release();
     if (h) h->Release();
-    return S_OK;
+    return *out ? S_OK : hr;
 }
 
 static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
@@ -1615,7 +1637,8 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
 {
     if (!fmtid) return E_INVALIDARG;
     if (!name) return cfb::STG_E_INVALIDNAME;
-    return name_fmtid(wz(name), fmtid);
+    if (name_fmtid(wz(name), fmtid) < 0) memset(fmtid, 0, sizeof *fmtid);   /* any other name: S_OK too (Win11 26100) */
+    return S_OK;
 }
 
 /* Pure scalar VARTYPEs that own no heap/COM/array resources and copy/clear with plain stores. */

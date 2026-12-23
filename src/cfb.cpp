@@ -501,8 +501,11 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
         std::vector<uint8_t> tmp((size_t)keep);
         if ((hr = io(idx, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
         if ((hr = resize(idx, 0, 0, 0)) < 0) return hr;
-        if ((hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep)) < 0) return hr;
-        return io(idx, 0, tmp.data(), tmp.size(), true);
+        hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep);
+        if (hr >= 0) hr = io(idx, 0, tmp.data(), tmp.size(), true);
+        /* no room: back into the mini sectors that were just freed */
+        if (hr < 0 && old < n && resize(idx, 0, 0, 0) >= 0 && resize(idx, old, 0, 0) >= 0) (void)io(idx, 0, tmp.data(), tmp.size(), true);
+        return hr;
     }
     bool mini = old ? omini : nmini;
     uint64_t unit = mini ? 64 : ss;

@@ -1170,8 +1170,12 @@ static void test_fmtid_names(void)
     CHECK(IsEqualGUID(&f, &IID_IPropertySetStorage));
     CHECK_HR(PropStgNameToFmtId(L"\005DOCUMENTSUMMARYINFORMATION", &f), S_OK);
     CHECK(IsEqualGUID(&f, &FMTID_DocSummaryInformation));
-    CHECK_HR(PropStgNameToFmtId(L"\005SummaryInfo", &f), STG_E_INVALIDNAME);
-    CHECK_HR(PropStgNameToFmtId(L"\0050jaaaaaaAaaaaadaAaaaaa!aGc", &f), STG_E_INVALIDNAME);
+    memset(&f, 0xcc, sizeof f);
+    CHECK_HR(PropStgNameToFmtId(L"\005SummaryInfo", &f), S_OK);   /* recorded on Windows 11 26100, with GUID_NULL */
+    CHECK(IsEqualGUID(&f, &GUID_NULL));
+    memset(&f, 0xcc, sizeof f);
+    CHECK_HR(PropStgNameToFmtId(L"\0050jaaaaaaAaaaaadaAaaaaa!aGc", &f), S_OK);   /* recorded on Windows 11 26100, with GUID_NULL */
+    CHECK(IsEqualGUID(&f, &GUID_NULL));
 }
 
 static void test_propsets(void)

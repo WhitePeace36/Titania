@@ -2780,7 +2780,7 @@ static pthread_mutex_t g_driver_store_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_oem_orig_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, ustr> g_oem_orig_inf;
 static WORD current_sys_arch();
-static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out);
+[[nodiscard]] static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out);
 
 static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
 {
@@ -2805,7 +2805,7 @@ static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
 
 /* %windir%\inf\oem<n>.inf: an identical file already there is reused, else the first free number;
  * the catalog the INF names goes to catroot under the same name (caller holds g_driver_store_mu) */
-static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store)
+[[nodiscard]] static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store)
 {
     if (media_type > SPOST_URL) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (src_in.empty()) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
@@ -2818,9 +2818,11 @@ static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD styl
     }
     /* Validate CatalogFile presence if named in [Version] (Windows fails with ERROR_NO_CATALOG_FOR_OEM_INF). */
     ustr cat_src_path;
+    bool is_inf = false;
     {
         void *h = open_inf(src, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
         if (h != (void *)-1) {
+            is_inf = true;
             INFCONTEXT c;
             ustr key = u"CatalogFile";
             WCHAR b[MAX_PATH_] = {};
@@ -2875,16 +2877,30 @@ static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD styl
         g_oem_orig_inf[u8(fold(base_of(dest)))] = base_of(src);
     }
     /* the catalog */
+    DWORD e = 0;
+    ustr cat;
     if (!cat_src_path.empty()) {
         ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
-        if (make_dirs(cr)) {
-            ustr dn = base_of(dest);
-            k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src_path), wc(cr + u"\\" + dn.substr(0, dn.size() - 4) + u".cat"), FALSE);
-        }
+        ustr dn = base_of(dest);
+        cat = cr + u"\\" + dn.substr(0, dn.size() - 4) + u".cat";
+        if (!make_dirs(cr) || !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src_path), wc(cat), FALSE))
+            e = last_error() ? last_error() : ERR_ACCESS_DENIED;
     }
-    if (stage_driver_store) {
+    if (!e && stage_driver_store) {
         ustr staged_dummy;
-        driver_store_add_locked(src, current_sys_arch(), false, staged_dummy);
+        LONG hr = driver_store_add_locked(src, current_sys_arch(), false, staged_dummy);
+        if (is_inf) e = (DWORD)hr & 0xFFFFu;
+    }
+    if (e) {   /* no driver without its catalog or files */
+        for (const ustr &f : { cat, dest }) {   /* (copies of read-only files are read-only) */
+            if (f.empty()) continue;
+            k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW")(wc(f), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+            guarded_delete(f);
+        }
+        tt::ScopedLock lk(g_oem_orig_mu);
+        g_oem_orig_inf.erase(u8(fold(base_of(dest))));
+        set_error(e);
+        return FALSE;
     }
     if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
     set_error(0);
@@ -4180,7 +4196,7 @@ std::string fl_escape_field(const ustr &s)
 }
 
 /* 0 or the Win32 error (that SetupInitializeFileLog and the others give it is inferred) */
-DWORD fl_save_locked(FileLog *fl)
+[[nodiscard]] DWORD fl_save_locked(FileLog *fl)
 {
     if (!fl || fl->query_only || fl->path.empty() || !in_drive_c(fl->path)) return 0;
     make_dirs(dir_of(fl->path));
@@ -6849,16 +6865,17 @@ WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, v
     return 0;
 }
 
-static bool extract_one_from_cab(const ustr &cab_path, const ustr &want_name, const ustr &dst_file)
+/* 0 (also when it is not in there) or the Win32 error of what could not be written */
+[[nodiscard]] static DWORD extract_one_from_cab(const ustr &cab_path, const ustr &want_name, const ustr &dst_file)
 {
     char *u = tt_win_to_unix(u8(cab_path).c_str());
     int fd = u ? open(u, O_RDONLY | O_CLOEXEC) : -1;
     free(u);
-    if (fd < 0) return false;
+    if (fd < 0) return 0;
     tt_cab cab;
     tt_cab_from_fd(cab, fd);
-    if (!cab.open()) { close(fd); return false; }
-    bool ok = false;
+    if (!cab.open()) { close(fd); return 0; }
+    DWORD err = 0;
     ustr want_base = fold(base_of(want_name));
     for (size_t i = 0; i < cab.files.size(); i++) {
         ustr fn = msi::u16(cab.files[i].name.c_str());
@@ -6870,16 +6887,18 @@ static bool extract_one_from_cab(const ustr &cab_path, const ustr &want_name, co
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             auto wf = k32<wf_t>("WriteFile");
             HANDLE hf = k32<cf_t>("CreateFileW")(wc(dst_file), 0x40000000u, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-            if (hf != (HANDLE)-1) {
+            if (hf == (HANDLE)-1) {
+                err = last_error() ? last_error() : ERR_ACCESS_DENIED;
+            } else {
                 std::vector<bool> want(cab.files.size(), false);
                 want[i] = true;
-                bool write_ok = true;
                 bool got = cab.extract([&](size_t, const uint8_t *p, size_t n, bool) -> bool {
                     while (n > 0) {
                         DWORD chunk = n > 0x7fffffffu ? 0x7fffffffu : (DWORD)n;
                         DWORD wr = 0;
-                        if (!wf(hf, p, chunk, &wr, nullptr) || wr != chunk) {
-                            write_ok = false;
+                        BOOL put = wf(hf, p, chunk, &wr, nullptr);
+                        if (!put || wr != chunk) {
+                            err = !put && last_error() ? last_error() : 112 /* ERROR_DISK_FULL */;
                             return false;
                         }
                         p += chunk;
@@ -6888,17 +6907,17 @@ static bool extract_one_from_cab(const ustr &cab_path, const ustr &want_name, co
                     return true;
                 }, want);
                 k32<ch_t>("CloseHandle")(hf);
-                ok = got && write_ok;
-                if (!ok) guarded_delete(dst_file);
+                if (!got || err) guarded_delete(dst_file);
             }
             break;
         }
     }
     close(fd);
-    return ok;
+    return err;
 }
 
-static void stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ustr &pdir, WORD arch)
+/* 0 or the Win32 error; a file the package does not have is none */
+[[nodiscard]] static DWORD stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ustr &pdir, WORD arch)
 {
     ustr arch_tok = (arch == 9) ? u"ntamd64" : (arch == 0) ? u"ntx86" : (arch == 12) ? u"ntarm64" : u"nt";
     auto field_w = [&](INFCONTEXT *c, DWORD idx) -> ustr {
@@ -6965,7 +6984,7 @@ static void stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ust
         src_files.push_back(f);
     };
     auto inf_obj = inf_of(h);
-    if (!inf_obj) return;
+    if (!inf_obj) return 0;
     for (const ustr &sec : inst_secs) {
         each_value(inf_obj.get(), sec, u"CopyFiles", [&](const ustr &v) -> BOOL {
             if (v[0] == u'@') { add_src(v.substr(1)); return TRUE; }
@@ -7004,15 +7023,17 @@ static void stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ust
         if (!file_sub.empty()) rel = rel.empty() ? file_sub : join(rel, file_sub);
         ustr s_full = rel.empty() ? join(src_dir, sf) : join(join(src_dir, rel), sf);
         ustr d_full = rel.empty() ? join(pdir, sf) : join(join(pdir, rel), sf);
+        if (exists(d_full)) continue;   /* the catalog is copied already, and may be read-only */
         if (exists(s_full)) {
-            make_dirs(dir_of(d_full));
-            k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(s_full), wc(d_full), FALSE);
+            if (!make_dirs(dir_of(d_full)) || !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(s_full), wc(d_full), FALSE))
+                return last_error() ? last_error() : ERR_ACCESS_DENIED;
         } else if (disk_tag.size() > 4 && ieq(disk_tag.substr(disk_tag.size() - 4), u".cab") && safe_rel(disk_tag)) {
             ustr cab_p = rel.empty() ? join(src_dir, disk_tag) : join(join(src_dir, rel), disk_tag);
             if (!exists(cab_p)) cab_p = join(src_dir, disk_tag);
-            if (exists(cab_p)) extract_one_from_cab(cab_p, sf, d_full);
+            if (exists(cab_p)) if (DWORD e = extract_one_from_cab(cab_p, sf, d_full)) return e;
         }
     }
+    return 0;
 }
 
 static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out)
@@ -7036,8 +7057,10 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
         if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE)) {
             DWORD e = last_error();
             tt_SetupCloseInfFile(h);
+            remove_tree_under_repo(pdir);
             return HR_FROM_W32(e);
         }
+        DWORD e = 0;
         /* Copy companion catalog if named in [Version] CatalogFile */
         INFCONTEXT c;
         ustr key = u"CatalogFile";
@@ -7046,17 +7069,23 @@ static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oe
             ustr cat_base = base_of(wz(b));
             if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
                 ustr cat_src = join(dir_of(src), wz(b));
-                if (exists(cat_src))
-                    k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE);
+                if (exists(cat_src) && !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE))
+                    e = last_error() ? last_error() : ERR_ACCESS_DENIED;
             }
         }
-        stage_driver_store_copyfiles(h, dir_of(src), pdir, arch);
+        if (!e) e = stage_driver_store_copyfiles(h, dir_of(src), pdir, arch);
+        if (e) {   /* half a package would count as staged from now on */
+            tt_SetupCloseInfFile(h);
+            remove_tree_under_repo(pdir);
+            return HR_FROM_W32(e);
+        }
     }
     tt_SetupCloseInfFile(h);
 
     if (publish_oem) {
         ustr oem_dest;
-        copy_oem_inf_locked(src, SPOST_NONE, 0, oem_dest, false);
+        if (!copy_oem_inf_locked(src, SPOST_NONE, 0, oem_dest, false) && last_error() != 0xE000022Fu /* a package without its catalog: only staged */)
+            return HR_FROM_W32(last_error());
     }
     dst_out = dst;
     return 0;

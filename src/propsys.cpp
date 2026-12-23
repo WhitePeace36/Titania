@@ -4304,7 +4304,11 @@ public:
         PV v = read_pv(pv);
         if (v.vt == VT_EMPTY) { tt::AppCall app; hr = pstg->DeleteMultiple(1, &spec); }
         else { tt::AppCall app; hr = pstg->WriteMultiple(1, &spec, pv, 2); }
-        if (hr >= 0) { tt::AppCall app; pstg->Commit(0); }
+        if (hr >= 0) {
+            tt::AppCall app;
+            HRESULT saved = pstg->Commit(0);
+            if (saved < 0) hr = saved;
+        }
         release_safe(pstg);
         return hr;
     }
