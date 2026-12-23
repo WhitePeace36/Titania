@@ -9107,7 +9107,13 @@ tests/test_ldap_shared_1440.c    ^test_ldap_shared_1440\b
 tests/test_ldap_rows_1440.c      ^test_ldap_rows_1440\b
 tests/test_ws_rows_1440.c        ^test_ws_rows_1440\b
 tests/test_ws_tls_duplex_1440.c  ^test_ws_tls_duplex_1440\b
-src/schannel.cpp                 ^(test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
+src/schannel.cpp                 ^(test_tls_1440|test_schannel_fault_1440|test_ws_tls_duplex_1440)\b
+tests/test_tls_1440.c            ^test_tls_1440\b
+src/crypt_chain.cpp              ^test_tls_1440\b
+src/cryptnet.cpp                 ^test_tls_1440\b
+src/util/guest_raise.h           ^(test_tls_1440|test_schannel_fault_1440)\b
+src/util/tls_certs.h             ^test_tls_1440\b
+tests/revocation_server.py       ^test_tls_1440\b
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b
 tests/test_log_silent_1440.c     ^test_log_silent_1440\b
 src/loader_image.cpp             ^test_log_silent_1440\b

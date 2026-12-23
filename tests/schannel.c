@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "raises.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -271,24 +272,24 @@ int main(int argc, char **argv)
         memcpy(rbuf, "\x17\x03\x03", 3);
         CHECK(DecryptMessage(&ctx, &d, 0, NULL) == SEC_E_INCOMPLETE_MESSAGE && b[1].BufferType == SECBUFFER_MISSING && b[1].cbBuffer == 2, "incomplete header");
 
-        /* M3 regression: cBuffers > 0 with pBuffers == NULL, and NULL pvBuffer in EncryptMessage / ISC */
+        /* M3 regression: cBuffers > 0 with pBuffers == NULL, and NULL pvBuffer in EncryptMessage / ISC (raises and codes: this test on Windows 11 26100, q1440 own-tests) */
         SecBufferDesc null_bufs = { SECBUFFER_VERSION, 2, NULL };
         CHECK(ApplyControlToken(&ctx, &null_bufs) == SEC_E_INVALID_TOKEN, "ApplyControlToken NULL pBuffers");
-        CHECK(EncryptMessage(&ctx, 0, &null_bufs, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL pBuffers");
-        CHECK(DecryptMessage(&ctx, &null_bufs, 0, NULL) == SEC_E_INVALID_TOKEN, "DecryptMessage NULL pBuffers");
+        CHECK(RAISES_AV(EncryptMessage(&ctx, 0, &null_bufs, 0)), "EncryptMessage NULL pBuffers");
+        CHECK(RAISES_AV(DecryptMessage(&ctx, &null_bufs, 0, NULL)), "DecryptMessage NULL pBuffers");
         DWORD tmp_attr = 0;
         CHECK(InitializeSecurityContextA(&cred, &ctx, (SEC_CHAR *)"localhost", ISC_REQ_STREAM, 0, 0, &null_bufs, 0, NULL, &null_bufs, &tmp_attr, NULL) == SEC_E_OK, "ISC NULL pBuffers");
 
         char enc_hdr[64], enc_dat[16] = "hi", enc_trl[64];
         SecBuffer eb_null_hdr[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, NULL }, { 2, SECBUFFER_DATA, enc_dat }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, enc_trl } };
         SecBufferDesc ed_null_hdr = { SECBUFFER_VERSION, 3, eb_null_hdr };
-        CHECK(EncryptMessage(&ctx, 0, &ed_null_hdr, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL hdr pvBuffer");
+        CHECK(EncryptMessage(&ctx, 0, &ed_null_hdr, 0) == (SECURITY_STATUS)0x80090329 /* SEC_E_ENCRYPT_FAILURE */, "EncryptMessage NULL hdr pvBuffer");
         SecBuffer eb_null_trl[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, enc_hdr }, { 2, SECBUFFER_DATA, enc_dat }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, NULL } };
         SecBufferDesc ed_null_trl = { SECBUFFER_VERSION, 3, eb_null_trl };
-        CHECK(EncryptMessage(&ctx, 0, &ed_null_trl, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL trl pvBuffer");
+        CHECK(EncryptMessage(&ctx, 0, &ed_null_trl, 0) == (SECURITY_STATUS)0x80090329, "EncryptMessage NULL trl pvBuffer");
         SecBuffer eb_null_dat[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, enc_hdr }, { 2, SECBUFFER_DATA, NULL }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, enc_trl } };
         SecBufferDesc ed_null_dat = { SECBUFFER_VERSION, 3, eb_null_dat };
-        CHECK(EncryptMessage(&ctx, 0, &ed_null_dat, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL data pvBuffer");
+        CHECK(RAISES_AV(EncryptMessage(&ctx, 0, &ed_null_dat, 0)), "EncryptMessage NULL data pvBuffer");
 
         /* Audit High #8: 0-byte EncryptMessage succeeds cleanly with 0 header/trailer bytes */
         {

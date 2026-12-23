@@ -208,7 +208,7 @@ static void test_ntlm(void)
         CHECK(st == SEC_E_OK, "ASC2 st=0x%lx", (unsigned long)st);
         SecPkgContext_Sizes z = { 0 };
         CHECK(QueryContextAttributesW(&sx, SECPKG_ATTR_SIZES, &z) == SEC_E_OK && z.cbMaxToken == 2888 && z.cbMaxSignature == 16 &&
-              z.cbBlockSize == 1 && z.cbSecurityTrailer == 16, "server SIZES blk=%lu", z.cbBlockSize);
+              z.cbBlockSize == 0 /* no SEAL (this line on Win11 26100) */ && z.cbSecurityTrailer == 16, "server SIZES blk=%lu", z.cbBlockSize);
         memset(&z, 0, sizeof z);
         CHECK(QueryContextAttributesW(&cx, SECPKG_ATTR_SIZES, &z) == SEC_E_OK && z.cbBlockSize == 0, "client SIZES blk=%lu", z.cbBlockSize);
         DeleteSecurityContext(&sx);

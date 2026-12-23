@@ -18,7 +18,8 @@
 #include "util/idn.h"
 #include "util/endian.h"
 #include "util/filetime.h"
-#include "util/guest_copy.h"
+#include "util/guest_raise.h"
+#include "util/tls_certs.h"
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -46,6 +47,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+DWORD tt_tls_revocation(const std::vector<std::string> &ders, DWORD chain_flags, bool no_list_ok, bool offline_ok);   /* src/crypt_chain.cpp */
 
 typedef LONG SECURITY_STATUS;
 #define SEC_E_OK                   0
@@ -70,6 +72,7 @@ typedef LONG SECURITY_STATUS;
 #define SEC_E_ILLEGAL_MESSAGE      ((LONG)0x80090326)
 #define SEC_E_CERT_UNKNOWN         ((LONG)0x80090327)
 #define SEC_E_CERT_EXPIRED         ((LONG)0x80090328)
+#define SEC_E_ENCRYPT_FAILURE      ((LONG)0x80090329)
 #define SEC_E_DECRYPT_FAILURE      ((LONG)0x80090330)
 #define SEC_E_ALGORITHM_MISMATCH   ((LONG)0x80090331)
 #define SEC_E_INVALID_PARAMETER    ((LONG)0x8009035D)
@@ -91,6 +94,12 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 #define ISC_RET_ALLOCATED_MEMORY     0x00000100
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
 #define SCH_CRED_DISABLE_RECONNECTS     0x00000080
+#define SCH_CRED_REVOCATION_CHECK_END_CERT           0x00000100
+#define SCH_CRED_REVOCATION_CHECK_CHAIN              0x00000200
+#define SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT 0x00000400
+#define SCH_CRED_IGNORE_NO_REVOCATION_CHECK          0x00000800
+#define SCH_CRED_IGNORE_REVOCATION_OFFLINE           0x00001000
+constexpr DWORD SCH_REVOCATION = 0x700, SCH_REVOCATION_HOW = 0x1F00;   /* the three that ask for the check; with the two above */
 #define SP_PROT_SSL3_SERVER   0x00000010
 #define SP_PROT_SSL3_CLIENT   0x00000020
 #define SP_PROT_TLS1_0_SERVER 0x00000040
@@ -125,8 +134,10 @@ struct sch_cred {
     EVP_PKEY *pkey = nullptr;
     unsigned raw_gen = 0, eff_gen = 0;
     bool manual = false, no_reconnect = false;
+    DWORD revocation = 0;                /* SCH_CRED_REVOCATION_* and what to ignore; 0: no check */
+    std::string ciphers, suites;         /* what is left of ours when the program forbids some; empty: all */
     int min_ver = 0, max_ver = 0;
-    bool ntlm = false, has_auth_id = false, is_server = false, is_dtls = false;
+    bool ntlm = false, has_auth_id = false, is_server = false, is_dtls = false, nego = false;
     ULONG cred_use = 0;
     DWORD enabled_protocols = 0;
     std::string user_name;
@@ -146,8 +157,12 @@ struct sch_ctx {
     unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, closed = false, tried_resume = false;
     bool pending_out = false;
+    DWORD revocation = 0;                /* as in sch_cred */
+    bool revocation_known = false;       /* the lists were asked, off the lock: */
+    SECURITY_STATUS revocation_st = SEC_E_OK;
+    int kind() const { return manual ? 1 : (int)revocation; }   /* sessions of connections that were checked differently stay apart */
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
-    bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, is_dtls = false, dtls_started = false;
+    bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, nego = false, is_dtls = false, dtls_started = false;
     bool alert_pending = false;
     uint8_t alert_level = 0, alert_desc = 0;
     uint8_t ntlm_stage = 0;
@@ -202,13 +217,13 @@ static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
 
 static void free_chain(STACK_OF(X509) *chain) { if (chain) sk_X509_pop_free(chain, X509_free); }
 
-static std::string sess_key(const std::string &target, int min_ver, int max_ver, bool manual)
+static std::string sess_key(const std::string &target, int min_ver, int max_ver, int kind)
 {
     std::string k;
     k.reserve(target.size() + 24);
     for (unsigned char ch : target) k.push_back((char)tt_ascii_tolower(ch));
     char suf[24];
-    snprintf(suf, sizeof suf, "|%x|%x|%d", min_ver, max_ver, manual ? 1 : 0);
+    snprintf(suf, sizeof suf, "|%x|%x|%x", min_ver, max_ver, kind);
     k += suf;
     return k;
 }
@@ -265,7 +280,7 @@ static int on_new_session(SSL *ssl, SSL_SESSION *sess)
         c->pending_sess = sess; c->pending_chain = chain;
         return 1;
     }
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), sess, chain, c->trust_gen);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), sess, chain, c->trust_gen);
     return 1;   /* cache took ownership of sess */
 }
 
@@ -275,21 +290,21 @@ static void accept_peer(sch_ctx *c)
     if (c->accepted) return;
     c->accepted = true;
     if (!c->pending_sess) return;
-    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), c->pending_sess, c->pending_chain, c->trust_gen);
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->kind()), c->pending_sess, c->pending_chain, c->trust_gen);
     c->pending_sess = nullptr; c->pending_chain = nullptr;
 }
 
 /* returns a session reference (and in *chain a chain reference, or null) the caller owns */
-static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual, unsigned trust_gen, STACK_OF(X509) **chain)
+static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, int kind, unsigned trust_gen, STACK_OF(X509) **chain)
 {
     *chain = nullptr;
-    std::string key = sess_key(target, min_ver, max_ver, manual);
+    std::string key = sess_key(target, min_ver, max_ver, kind);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return nullptr;
     SSL_SESSION *s = it->second->sess;
     long to = SSL_SESSION_get_timeout(s);
-    if ((!manual && it->second->trust_gen != trust_gen) ||
+    if ((kind != 1 && it->second->trust_gen != trust_gen) ||
         !SSL_SESSION_is_resumable(s) || (to > 0 && sch_mono_sec() - it->second->stored_mono_s >= (int64_t)to)) {
         SSL_SESSION_free(s);
         free_chain(it->second->chain);
@@ -310,9 +325,9 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     return s;
 }
 
-static void sess_cache_evict(const std::string &target, int min_ver, int max_ver, bool manual)
+static void sess_cache_evict(const std::string &target, int min_ver, int max_ver, int kind)
 {
-    std::string key = sess_key(target, min_ver, max_ver, manual);
+    std::string key = sess_key(target, min_ver, max_ver, kind);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return;
@@ -353,8 +368,7 @@ static void sess_cache_clear(const std::string &target)
 static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
 {
     if (!ok) return 0;
-    if (!tt_tls_has_disallowed()) return 1;
-    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    X509 *cert = tt_tls_has_disallowed() ? X509_STORE_CTX_get_current_cert(xctx) : nullptr;
     if (cert) {
         unsigned char *der = nullptr;
         int n = i2d_X509(cert, &der);
@@ -365,7 +379,26 @@ static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
             return 0;
         }
     }
+    if (X509_STORE_CTX_get_error_depth(xctx)) return 1;
+    /* the server's own certificate comes last, all else is good. The lists are downloaded without the context's lock: the handshake
+     * stops here (SSL_ERROR_WANT_RETRY_VERIFY) and initialize goes on with it when their answer is there */
+    SSL *ssl = (SSL *)X509_STORE_CTX_get_ex_data(xctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    const sch_ctx *c = ssl && ssl_ex_idx >= 0 ? (sch_ctx *)SSL_get_ex_data(ssl, ssl_ex_idx) : nullptr;
+    if (!c || !c->revocation) return 1;
+    if (!c->revocation_known) SSL_set_retry_verify(ssl);
+    else if (c->revocation_st) {
+        X509_STORE_CTX_set_error(xctx, c->revocation_st == (LONG)0x80092010 /* CRYPT_E_REVOKED */ ? X509_V_ERR_CERT_REVOKED : X509_V_ERR_UNABLE_TO_GET_CRL);
+        return 0;
+    }
     return 1;
+}
+
+/* what the lists say about the server's chain, as the program's flags ask for it. For a context whose lock is not held */
+static SECURITY_STATUS ask_revocation(const std::vector<std::string> &ders, DWORD how)
+{
+    /* several at once: the one that covers the most. They are CERT_CHAIN_REVOCATION_CHECK_*, 20 bits lower */
+    const DWORD which = how & SCH_CRED_REVOCATION_CHECK_CHAIN ? SCH_CRED_REVOCATION_CHECK_CHAIN : how & SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT ? SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT : SCH_CRED_REVOCATION_CHECK_END_CERT;
+    return (SECURITY_STATUS)tt_tls_revocation(ders, which << 20, how & SCH_CRED_IGNORE_NO_REVOCATION_CHECK, how & SCH_CRED_IGNORE_REVOCATION_OFFLINE);
 }
 
 static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_gen, unsigned *out_eff_gen, bool is_dtls = false)
@@ -1013,6 +1046,72 @@ static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred,
     return SEC_E_OK;
 }
 
+/* The ciphers a program forbids: the strengths of SCHANNEL_CRED, the names of TLS_PARAMETERS::pDisabledCrypto. What the documentation
+ * leaves open changes nothing: palgSupportedAlgs, entries with bit lengths, key exchanges, signatures, hashes (SNU-6) */
+struct cipher_limits {
+    DWORD min_bits = 0, max_bits = 0;   /* 0: the system's own */
+    bool no_aes = false, no_gcm = false, no_cbc = false, no_chacha = false;   /* no_gcm, no_cbc: with AES */
+    bool any() const { return min_bits || max_bits || no_aes || no_gcm || no_cbc || no_chacha; }
+    bool allows(const SSL_CIPHER *ci) const
+    {
+        const DWORD bits = (DWORD)SSL_CIPHER_get_bits(ci, nullptr);
+        const int nid = SSL_CIPHER_get_cipher_nid(ci);
+        /* (-1: also those without encryption; ours all have it) */
+        return !(min_bits && min_bits != ~0u && bits < min_bits) && !(max_bits && bits > max_bits) &&
+               !(no_aes && strstr(SSL_CIPHER_get_name(ci), "AES")) && !(no_cbc && (nid == NID_aes_128_cbc || nid == NID_aes_256_cbc)) &&
+               !(no_gcm && (nid == NID_aes_128_gcm || nid == NID_aes_256_gcm)) && !(no_chacha && nid == NID_chacha20_poly1305);
+    }
+};
+void read_disabled(const void *list, DWORD n, cipher_limits &out)
+{
+    struct Name { USHORT len, cap; const WCHAR *str; };
+    struct Crypto { int usage; Name alg; DWORD nmodes; const Name *modes; DWORD min_bits, max_bits; };
+    static_assert(sizeof(Crypto) == (TT_64 ? 48 : 28), "CRYPTO_SETTINGS ABI");
+    auto is = [](const Name &m, const char16_t *want) {
+        WCHAR w[32];
+        const size_t len = std::char_traits<char16_t>::length(want);
+        return m.len == len * 2 && len <= 32 && tt_peek_copy(w, m.str, m.len) && !memcmp(w, want, m.len);
+    };
+    for (DWORD i = 0; i < n && i < 16 /* SCH_CRED_MAX_SUPPORTED_CRYPTO_SETTINGS */; i++) {
+        Crypto cs;
+        if (!tt_peek_copy(&cs, (const uint8_t *)list + i * sizeof cs, sizeof cs)) return;
+        if (cs.usage != 2 /* TlsParametersCngAlgUsageCipher */ || cs.min_bits || cs.max_bits) continue;
+        if (is(cs.alg, u"CHACHA20_POLY1305")) out.no_chacha = true;
+        if (!is(cs.alg, u"AES")) continue;
+        if (!cs.nmodes) out.no_aes = true;
+        for (DWORD k = 0; k < cs.nmodes && k < 16 /* SCH_CRED_MAX_SUPPORTED_CHAINING_MODES */; k++) {
+            Name m;
+            if (!tt_peek_copy(&m, cs.modes + k, sizeof m)) break;
+            if (is(m, u"ChainingModeGCM")) out.no_gcm = true;
+            if (is(m, u"ChainingModeCBC")) out.no_cbc = true;
+        }
+    }
+}
+/* nothing left: Windows' answer is not recorded, the list stays whole */
+void allowed_ciphers(sch_cred *c, const cipher_limits &limits)
+{
+    std::string ciphers, suites;   /* up to TLS 1.2; TLS 1.3 */
+    STACK_OF(SSL_CIPHER) *all = SSL_CTX_get_ciphers(c->ssl_ctx);
+    bool fewer = false;
+    for (int i = 0; i < sk_SSL_CIPHER_num(all); i++) {
+        const SSL_CIPHER *ci = sk_SSL_CIPHER_value(all, i);
+        if (!limits.allows(ci)) { fewer = true; continue; }
+        std::string &to = SSL_CIPHER_get_protocol_id(ci) >> 8 == 0x13 ? suites : ciphers;
+        if (!to.empty()) to += ':';
+        to += SSL_CIPHER_get_name(ci);
+    }
+    if (!fewer || ciphers.empty() || (c->min_ver == TLS1_3_VERSION && suites.empty())) return;
+    c->ciphers = std::move(ciphers); c->suites = std::move(suites);
+    c->no_reconnect = true;   /* a session kept from a connection with other ciphers does not fit */
+}
+void use_ciphers(SSL *ssl, const sch_cred *cr)
+{
+    if (cr->ciphers.empty()) return;
+    SSL_set_cipher_list(ssl, cr->ciphers.c_str());
+    if (!cr->suites.empty()) SSL_set_ciphersuites(ssl, cr->suites.c_str());
+    else if (cr->max_ver == TLS1_3_VERSION) SSL_set_max_proto_version(ssl, TLS1_2_VERSION);
+}
+
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
     if (is_kerberos(package) || is_ntlm(package) || is_negotiate(package)) {
@@ -1025,6 +1124,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         sch_cred *c = new (std::nothrow) sch_cred{};
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
         c->ntlm = allow_inbound;
+        c->nego = is_negotiate(package);
         c->cred_use = use & 3u;
         if (auth && parse_winnt_auth_id(auth, &c->user_name)) {
             c->has_auth_id = true;
@@ -1043,6 +1143,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     DWORD flags = 0, protocols = 0, cCreds = 0;
     const void *paCred = nullptr;
     bool is_v5 = false;
+    cipher_limits limits;
     if (auth) {
         if (!tt_mem_readable(auth, sizeof(DWORD))) return SEC_E_UNKNOWN_CREDENTIALS;
         DWORD ver = 0;
@@ -1058,6 +1159,8 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
             memcpy(&cCreds, p + 4, sizeof cCreds);
             memcpy(&paCred, p + 8, sizeof paCred);
             memcpy(&protocols, p + off_prot, sizeof protocols);
+            memcpy(&limits.min_bits, p + off_prot + 4, sizeof limits.min_bits);
+            memcpy(&limits.max_bits, p + off_prot + 8, sizeof limits.max_bits);
             memcpy(&flags, p + off_prot + 16, sizeof flags);
         } else if (ver == 5 /* SCH_CREDENTIALS_VERSION */) {
             struct TlsParams {
@@ -1103,6 +1206,9 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
                         : (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT));
                 protocols = tls_mask & ~disabled;
                 if (!protocols) return SEC_E_ALGORITHM_MISMATCH;
+                /* shortcut: several sets are one per application protocol, which is not known yet; read them when a program uses that */
+                TlsParams tp{};
+                if (sc5.cTlsParameters == 1 && tt_peek_copy(&tp, sc5.pTlsParameters, sizeof tp)) read_disabled(tp.pDisabledCrypto, tp.cDisabledCrypto, limits);
             }
         } else {
             return SEC_E_UNKNOWN_CREDENTIALS;
@@ -1136,6 +1242,9 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->enabled_protocols = protocols;
     c->manual = (flags & SCH_CRED_MANUAL_CRED_VALIDATION) != 0;
     c->no_reconnect = (flags & SCH_CRED_DISABLE_RECONNECTS) != 0;
+    /* no check with SCH_CRED_REVOCATION_CHECK_CACHE_ONLY or SCH_CRED_CACHE_ONLY_URL_RETRIEVAL: they forbid the download, and what Windows
+     * answers without a list in its cache is not recorded (TLSB-3) */
+    if ((flags & SCH_REVOCATION) && !(flags & 0xC000)) c->revocation = flags & SCH_REVOCATION_HOW;
     c->min_ver = TLS1_2_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
@@ -1206,6 +1315,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->raw_gen, &c->eff_gen);
     }
     if (!c->ssl_ctx) { cred_destroy(c); return SEC_E_INTERNAL_ERROR; }
+    if (limits.any()) allowed_ciphers(c, limits);
     SecHandle nh{};
     if (!cred_table.insert(c, &nh)) { cred_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
     *out = nh;
@@ -1424,26 +1534,27 @@ SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *
     return SEC_E_OK;
 }
 
-static ULONG ntlm_client_attr(ULONG req, ULONG flags, bool stage1, bool mutual)
+static ULONG ntlm_client_attr(ULONG req, ULONG flags, bool stage1, bool mutual, bool nego)
 {
     ULONG ret = req & (ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */);
     if (stage1) {
+        if (nego) return ret | 0x1000 /* INTERMEDIATE_RETURN; nothing of what was asked (Win11 26100, q1440.ntlm.Negotiate.*) */;
         ret |= req & (4 | 8 | 0x10 | 0x10000);
         if (req & 0x10 /* CONFIDENTIALITY */) ret |= 0x10000 /* INTEGRITY */;
         return ret;
     }
-    if (mutual) ret |= 2u /* ISC_RET_MUTUAL_AUTH */;
+    if (nego) ret |= 0x1000;
+    if (mutual || nego) ret |= 2u /* ISC_RET_MUTUAL_AUTH */;
     if (flags & 0x10 /* NTLMSSP_NEGOTIATE_SIGN */) ret |= 0x10000 | 8 | 4;
     if (flags & 0x20 /* NTLMSSP_NEGOTIATE_SEAL */) ret |= 0x10 | 0x10000 | 8 | 4;
     return ret;
 }
 
-/* Win11 26100: a CHALLENGE answering a NEGOTIATE that offers neither signing nor sealing reports what the server
- * asked for (replay, sequence, confidentiality, integrity); otherwise what the client's flags give */
+/* Win11 26100 (q1440.ntlm.*): a CHALLENGE reports what the server asked for beside what the client's flags give */
 static ULONG ntlm_server_attr(ULONG req, ULONG flags, bool stage1)
 {
     ULONG ret = req & ((stage1 ? ISC_REQ_ALLOCATE_MEMORY : 0u) | 0x800 /* CONNECTION */);
-    if (stage1 && !(flags & 0x30 /* SIGN | SEAL */)) ret |= req & (4 | 8 | 0x10 | 0x20000 /* ASC_REQ_INTEGRITY */);
+    if (stage1) ret |= req & (4 | 8 | 0x10 | 0x20000 /* ASC_REQ_INTEGRITY */);
     if (flags & 0x10 /* NTLMSSP_NEGOTIATE_SIGN */) ret |= (stage1 ? 0u : 0x20000u /* ASC_RET_INTEGRITY */) | 8 | 4;
     if (flags & 0x20 /* NTLMSSP_NEGOTIATE_SEAL */) ret |= 0x10 | (stage1 ? 0u : 0x20000u) | 8 | 4;
     return ret;
@@ -1461,7 +1572,10 @@ static SECURITY_STATUS ntlm_client_remote(sch_ctx *c, ULONG req, const uint8_t *
     if (neg & 1u /* UNICODE */) neg &= ~2u /* OEM */;   /* [MS-NLMP] 3.1.5.1.2: only one character set */
     /* Windows' default NtlmMinClientSec asks for 128-bit keys; signing and sealing are only done with extended
      * session security (NTLMv1-style CRC32 signatures are not implemented) */
-    if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) return SEC_E_UNSUPPORTED_FUNCTION;
+    if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) {
+        if (req & 0x1001Cu /* INTEGRITY, CONFIDENTIALITY, REPLAY, SEQUENCE */) return SEC_E_UNSUPPORTED_FUNCTION;
+        neg &= ~0x30u;   /* SIGN is always offered; a program that did not ask for it still signs in to an old server */
+    }
     const uint8_t *ti = nullptr;
     size_t tilen = 0;
     if (neg & 0x00800000u) {
@@ -1557,10 +1671,9 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         if (!cr || !(cr->cred_use & 2u /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
         if (!newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
         struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
-            { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088207u, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
+            { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088297u /* SIGN and LM_KEY always (Win11 26100) */, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
         static_assert(sizeof m == 40);
-        if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
-        if (req & 0x10) m.flags |= 0x20;   /* SEAL */
+        if (req & 0x10 /* CONFIDENTIALITY */) m.flags |= 0x20;   /* SEAL */
         sch_ctx *nc = new (std::nothrow) sch_ctx;
         if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
         SECURITY_STATUS st = ntlm_write_out_token(out, req, &m, sizeof m);
@@ -1568,6 +1681,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         nc->ntlm = true;
         nc->ntlm_mutual = (req & 2u /* ISC_REQ_MUTUAL_AUTH */) != 0;
         nc->has_auth_id = cr->has_auth_id;
+        nc->nego = cr->nego;
         if (cr->has_nt_hash) {
             /* NTOWFv2 = HMAC_MD5(NT hash, UNICODE(Uppercase(User)) || UNICODE(UserDom)) */
             std::u16string up = cr->nt_user;
@@ -1584,7 +1698,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         if (!ctx_table.insert(nc, &nh)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
         *newctx = nh;
         if (attr && tt_mem_writable(attr, sizeof *attr))
-            *attr = ntlm_client_attr(req, m.flags, true, nc->ntlm_mutual);
+            *attr = ntlm_client_attr(req, m.flags, true, nc->ntlm_mutual, nc->nego);
         return SEC_I_CONTINUE_NEEDED;
     }
     uint32_t ntlm_flags = 0;
@@ -1616,7 +1730,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         st = ntlm_client_remote(c.get(), req, tok, tlen, ntlm_flags, out, &neg);
         if (st != SEC_E_OK) return st;
         if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) *newctx = c->handle;
-        if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = ntlm_client_attr(req, neg, false, ntlm_mutual);
+        if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = ntlm_client_attr(req, neg, false, ntlm_mutual, c->nego);
         return SEC_E_OK;
     }
 
@@ -1661,7 +1775,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         *newctx = c->handle;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
-        *attr = ntlm_client_attr(req, neg_flags, false, ntlm_mutual);
+        *attr = ntlm_client_attr(req, neg_flags, false, ntlm_mutual, c->nego);
     return SEC_E_OK;
 }
 
@@ -1711,6 +1825,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_accept_state(nc->ssl);
+        use_ciphers(nc->ssl, cr);
         if (nc->is_dtls) SSL_set_mtu(nc->ssl, 1200);
         if (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */)
             SSL_set_verify(nc->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
@@ -1816,7 +1931,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
     if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);
-    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
+    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FDu /* never MUTUAL_AUTH (Win11 26100, q1440.mutual.*) */) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
     return st;
 }
 
@@ -2053,12 +2168,12 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
              ? SEC_E_OK : SEC_E_INVALID_TOKEN;
     };
     tt::ScopedLock l(c->lock);
-    if (c->ntlm_remote) {   /* sealed when SEAL was negotiated, else only signed */
-        SECURITY_STATUS st = nlmp_sign(c, &sd, (c->ntlm_flags & 0x20u) != 0, sig);
+    if (c->ntlm_remote) {   /* sealed also when only SIGN was negotiated (Win11 26100, q1440.ntlm.*.client_INTEGRITY.*) */
+        SECURITY_STATUS st = nlmp_sign(c, &sd, true, sig);
         l.unlock();
         return st == SEC_E_OK ? finish() : st;
     }
-    uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
+    const uint32_t counter = c->ntlm_counter++;   /* from 0, one count with MakeSignature (Win11 26100) */
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
     const char *dir = c->ntlm_server ? "S" : "C";
@@ -2112,7 +2227,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     if (!data.load(s)) return SEC_E_INVALID_TOKEN;
     tt::ScopedLock l(c->lock);
     if (c->ntlm_remote) {
-        SECURITY_STATUS st = nlmp_verify(c, &sd, (c->ntlm_flags & 0x20u) != 0, src);
+        SECURITY_STATUS st = nlmp_verify(c, &sd, true, src);
         l.unlock();
         return data.store(s) ? st : SEC_E_INVALID_TOKEN;
     }
@@ -2153,6 +2268,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     if (c && c->ntlm) return ntlm_client_init(nullptr, c, ctx, req, in, newctx, out, attr);
     bool is_new = !c;
     if (is_new) {
+        if (ctx && !tt_mem_readable(ctx, sizeof *ctx)) return SEC_E_INVALID_HANDLE;   /* (sweep142 ...phContext.noaccess) */
         cred_ref cr = get_cred(cred);
         if (!cr) return SEC_E_INVALID_HANDLE;
         if (cr->ntlm) return ntlm_client_init(cr.get(), c, ctx, req, in, newctx, out, attr);
@@ -2175,6 +2291,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         nc->min_ver = cr->min_ver; nc->max_ver = cr->max_ver;
         nc->is_dtls = cr->is_dtls;
         nc->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
+        if (!nc->manual) nc->revocation = cr->revocation;
         nc->no_reconnect = cr->no_reconnect || (cr->cert != nullptr);
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
@@ -2201,6 +2318,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         SSL_set_bio(nc->ssl, nc->rb, nc->wb);
         SSL_set_connect_state(nc->ssl);
+        use_ciphers(nc->ssl, cr.get());
         if (cr->cert && cr->pkey &&
             (SSL_use_certificate(nc->ssl, cr->cert) != 1 || SSL_use_PrivateKey(nc->ssl, cr->pkey) != 1)) {
             SSL_free(nc->ssl);
@@ -2231,7 +2349,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         }
         if (!nc->is_dtls && !nc->no_reconnect && !target.empty()) {
             STACK_OF(X509) *chain = nullptr;
-            if (SSL_SESSION *cached = sess_cache_get(target, nc->min_ver, nc->max_ver, nc->manual, nc->trust_gen, &chain)) {
+            if (SSL_SESSION *cached = sess_cache_get(target, nc->min_ver, nc->max_ver, nc->kind(), nc->trust_gen, &chain)) {
                 if (SSL_set_session(nc->ssl, cached) == 1) { nc->tried_resume = true; nc->resume_chain = chain; chain = nullptr; }
                 SSL_SESSION_free(cached);
             }
@@ -2306,7 +2424,18 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 st = SEC_E_OK;
             } else {
                 ERR_clear_error();
-                int r = SSL_do_handshake(c->ssl);
+                int r = SSL_do_handshake(c->ssl), e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
+                if (e == SSL_ERROR_WANT_RETRY_VERIFY) {   /* schannel_verify_cb: the lists may take 15 s, nobody waits for the lock meanwhile */
+                    const std::vector<std::string> ders = tt_tls_sent_certs(c->ssl);
+                    pthread_mutex_unlock(&c->lock);
+                    const SECURITY_STATUS rst = ask_revocation(ders, c->revocation);
+                    pthread_mutex_lock(&c->lock);
+                    c->revocation_st = rst;
+                    c->revocation_known = true;
+                    ERR_clear_error();
+                    r = SSL_do_handshake(c->ssl);
+                    e = r == 1 ? SSL_ERROR_NONE : SSL_get_error(c->ssl, r);
+                }
                 if (r == 1) {
                     st = SEC_E_OK;
                     c->done = true;
@@ -2322,12 +2451,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                         memcpy(c->sign_key, exported, sizeof c->sign_key);
                     explicit_bzero(exported, sizeof exported);
                 } else {
-                    int e = SSL_get_error(c->ssl, r);
                     if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
                     else {
-                        if (c->tried_resume) { sess_cache_evict(c->target, c->min_ver, c->max_ver, c->manual); c->tried_resume = false; }
+                        if (c->tried_resume) { sess_cache_evict(c->target, c->min_ver, c->max_ver, c->kind()); c->tried_resume = false; }
                         long vr = SSL_get_verify_result(c->ssl);
-                        st = verify_error(c->ssl);
+                        st = c->revocation_st ? c->revocation_st : verify_error(c->ssl);
                         char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
                         tt_log("Schannel: handshake with %s failed -> %#x: %s (verify %ld: %s)\n",
                                c->target.c_str(), (unsigned)st, buf, vr, X509_verify_cert_error_string(vr));
@@ -2412,138 +2540,162 @@ __attribute__((noinline, cold)) void trace_ssl_error(const char *api, int e)
     ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
     tt_log("Schannel: %s: ssl_err=%d %s\n", api, e, buf);
 }
-SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, const SecBufSnap *pre_snap = nullptr)
+/* EncryptMessage and DecryptMessage on a TLS context raise in the program for memory of it that is not there (Windows 11 26100,
+ * sweep142 q1440.sspi_msg_tls12.*, tls13.*), so no lock and nothing that needs a destructor is held while they touch it: they have the
+ * context only inside the noinline functions below. */
+struct tls_look { ULONG hdr, trl; bool dtls; };
+/* false: no TLS context, or (sealing) not connected yet */
+__attribute__((noinline)) bool tls_ready(const SecHandle &h, bool seal, tls_look *t)
 {
-    ctx_ref c = get_ctx(h);
+    ctx_ref c(ctx_table.get(h));
+    if (!c || c->ntlm) return false;
+    t->dtls = c->is_dtls;
+    if (!seal) return true;
+    tt::ScopedLock l(c->lock);
+    if (!c->done) return false;
+    if (c->manual) accept_peer(c.get());
+    record_overhead(c->ssl, &t->hdr, &t->trl);
+    return true;
+}
+/* the plaintext at the start of rec becomes the record */
+__attribute__((noinline)) SECURITY_STATUS tls_seal(const SecHandle &h, uint8_t *rec, size_t cap, ULONG hdr, ULONG len, ULONG trl_cap, ULONG *trl)
+{
+    ctx_ref c(ctx_table.get(h));
     if (!c) return SEC_E_INVALID_HANDLE;
-    if (c->ntlm) return ntlm_encrypt(c.get(), qop, d, seq);
-    ULONG hdr, trl;
-    {
-        tt::ScopedLock l(c->lock);
-        if (!c->done) return SEC_E_INVALID_HANDLE;
-        if (c->manual) accept_peer(c.get());
-        record_overhead(c->ssl, &hdr, &trl);
+    tt::ScopedLock l(c->lock);
+    /* the answer to a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) goes out through InitializeSecurityContext, and
+     * before any record made with the new key (bug: it was thrown away here, which ended the connection). INFERRED, not
+     * measured: that a call before it is refused, and with this code; Windows question 99. */
+    if (BIO_ctrl_pending(c->wb)) return SEC_E_INTERNAL_ERROR;
+    ERR_clear_error();
+    int r = SSL_write(c->ssl, rec, (int)len);
+    if (r <= 0) {
+        if (__builtin_expect(tt_debug, 0)) trace_ssl_error("EncryptMessage", SSL_get_error(c->ssl, r));
+        return SEC_E_INTERNAL_ERROR;
     }
-    SecBufSnap local_s;
-    const SecBufSnap *sp = pre_snap;
-    if (sp) {
-        if (!sp->count || !sp->guest || !tt_mem_writable(sp->guest, (size_t)sp->count * sizeof(SecBuffer)))
-            return SEC_E_INVALID_TOKEN;
-    } else {
-        if (!snap_bufdesc(d, local_s, true)) return SEC_E_INVALID_TOKEN;
-        sp = &local_s;
+    size_t n = BIO_ctrl_pending(c->wb);
+    if (n < (size_t)hdr + len || n - hdr - len > trl_cap || n > cap) {
+        BIO_reset(c->wb);
+        TT_TRACE("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, len, trl_cap);
+        return SEC_E_INTERNAL_ERROR;
     }
-    const SecBufSnap &s = *sp;
+    *trl = (ULONG)(n - hdr - len);
+    BIO_read(c->wb, rec, (int)n);
+    return SEC_E_OK;
+}
+/* the record at the start of rec becomes its plaintext (*got bytes) */
+__attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *rec, size_t len, size_t cap, size_t *got)
+{
+    ctx_ref c(ctx_table.get(h));
+    if (!c) return SEC_E_INVALID_HANDLE;
+    tt::ScopedLock l(c->lock);
+    if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
+    BIO_write(c->rb, rec, (int)len);
+    SECURITY_STATUS st = SEC_E_OK;
+    for (;;) {
+        ERR_clear_error();
+        int r = SSL_read(c->ssl, rec + *got, (int)(cap - *got));
+        if (r > 0) { *got += (size_t)r; continue; }
+        int e = SSL_get_error(c->ssl, r);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
+        if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
+        if (__builtin_expect(tt_debug, 0)) trace_ssl_error("DecryptMessage", e);
+        return SEC_E_DECRYPT_FAILURE;
+    }
+    /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
+     * instead of dropping c->wb (which would desynchronize traffic keys). */
+    if (st == SEC_E_OK && SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+        size_t wr = 0;
+        (void)SSL_write_ex(c->ssl, "", 0, &wr);
+    }
+    if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
+    return st;
+}
+/* a copy of the message's description, as snap_bufdesc makes it; one that cannot be read raises */
+bool read_bufdesc(SecBufferDesc *d, SecBufSnap &s)
+{
+    SecBufferDesc hd;
+    tt_guest_read(&hd, d, sizeof hd);
+    if (!hd.cBuffers || hd.cBuffers > 64) return false;
+    tt_guest_read(s.bufs, hd.pBuffers, (size_t)hd.cBuffers * sizeof(SecBuffer));
+    s.version = hd.ulVersion; s.guest = hd.pBuffers; s.count = hd.cBuffers;
+    return true;
+}
+SECURITY_STATUS tls_encrypt(const SecHandle &h, SecBufferDesc *d, const tls_look &t)
+{
+    SecBufSnap s;
+    if (!read_bufdesc(d, s)) return SEC_E_INVALID_TOKEN;
     int hi = snap_find(s, SECBUFFER_STREAM_HEADER);
     int di = snap_find(s, SECBUFFER_DATA);
     int ti = snap_find(s, SECBUFFER_STREAM_TRAILER);
     if (hi < 0 || di < 0 || ti < 0) return SEC_E_INVALID_TOKEN;
     const SecBuffer hb = s.bufs[hi], db = s.bufs[di], tb = s.bufs[ti];
-    if (!hb.pvBuffer || !tb.pvBuffer || (db.cbBuffer && !db.pvBuffer)) return SEC_E_INVALID_TOKEN;
+    /* recorded: a null header or trailer raises with its exact size (below), a larger one is ENCRYPT_FAILURE (own-tests schannel.c:285, 288) */
+    for (int i = 0; i < 2; i++) {
+        const SecBuffer &b = i ? tb : hb;
+        const ULONG need = i ? t.trl : t.hdr;
+        if (!b.pvBuffer && (b.cbBuffer != need || !db.cbBuffer)) return b.cbBuffer > need && db.cbBuffer ? SEC_E_ENCRYPT_FAILURE : SEC_E_INVALID_TOKEN;
+    }
     if (db.cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
-    if (hb.cbBuffer < hdr || tb.cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
-    if (db.cbBuffer == 0) {
-        tt_poke(&s.guest[hi].cbBuffer, (ULONG)0);
-        tt_poke(&s.guest[ti].cbBuffer, (ULONG)0);
-        return SEC_E_OK;
-    }
-    if (!tt_mem_writable(hb.pvBuffer, hdr) || !tt_mem_writable(tb.pvBuffer, trl) ||
-        !tt_mem_writable(db.pvBuffer, db.cbBuffer))
-        return SEC_E_INVALID_TOKEN;
+    if (hb.cbBuffer < t.hdr || tb.cbBuffer < t.trl) return SEC_E_BUFFER_TOO_SMALL;
     uint8_t rec[16384 + 512];   /* the plaintext, then the record */
-    if (!tt_peek_copy(rec, db.pvBuffer, db.cbBuffer)) return SEC_E_INVALID_TOKEN;
-    ULONG actual_trl;
-    {
-        tt::ScopedLock l(c->lock);
-        /* the answer to a KeyUpdate (DecryptMessage said SEC_I_RENEGOTIATE) goes out through InitializeSecurityContext, and
-         * before any record made with the new key (bug: it was thrown away here, which ended the connection). INFERRED, not
-         * measured: that a call before it is refused, and with this code; Windows question 99. */
-        if (BIO_ctrl_pending(c->wb)) return SEC_E_INTERNAL_ERROR;
-        ERR_clear_error();
-        int r = SSL_write(c->ssl, rec, (int)db.cbBuffer);
-        if (r <= 0) {
-            if (__builtin_expect(tt_debug, 0)) trace_ssl_error("EncryptMessage", SSL_get_error(c->ssl, r));
-            return SEC_E_INTERNAL_ERROR;
-        }
-        size_t n = BIO_ctrl_pending(c->wb);
-        if (n < (size_t)hdr + db.cbBuffer || n - hdr - db.cbBuffer > tb.cbBuffer || n > sizeof rec) {
-            BIO_reset(c->wb);
-            TT_TRACE("Schannel: record layout %zu incompatible with hdr=%u data=%u trl_cap=%u\n", n, hdr, db.cbBuffer, tb.cbBuffer);
-            return SEC_E_INTERNAL_ERROR;
-        }
-        actual_trl = (ULONG)(n - hdr - db.cbBuffer);
-        BIO_read(c->wb, rec, (int)n);
+    ULONG hdr = 0, trl = 0;
+    if (db.cbBuffer) {
+        /* data that cannot be read raises before the message counts, the peer reads the next one; what cannot be written raises after it */
+        hdr = t.hdr;
+        tt_guest_read(rec, db.pvBuffer, db.cbBuffer);
+        if (SECURITY_STATUS st = tls_seal(h, rec, sizeof rec, hdr, db.cbBuffer, tb.cbBuffer, &trl)) return st;
+        tt_guest_write(hb.pvBuffer, rec, hdr);
+        tt_guest_write(db.pvBuffer, rec + hdr, db.cbBuffer);
+        tt_guest_write(tb.pvBuffer, rec + hdr + db.cbBuffer, trl);
     }
-    if (!tt_poke_copy(tb.pvBuffer, rec + hdr + db.cbBuffer, actual_trl) || !tt_poke_copy(db.pvBuffer, rec + hdr, db.cbBuffer) ||
-        !tt_poke_copy(hb.pvBuffer, rec, hdr) || !tt_poke(&s.guest[hi].cbBuffer, hdr) || !tt_poke(&s.guest[ti].cbBuffer, actual_trl))
-        return SEC_E_INVALID_TOKEN;
+    tt_guest_write(&s.guest[hi].cbBuffer, &hdr, sizeof hdr);
+    tt_guest_write(&s.guest[ti].cbBuffer, &trl, sizeof trl);
     return SEC_E_OK;
 }
-
-SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop, const SecBufSnap *pre_snap = nullptr)
+SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, bool dtls)
 {
-    ctx_ref c = get_ctx(h);
-    if (!c || !d) return SEC_E_INVALID_HANDLE;
-    if (c->ntlm) return ntlm_decrypt(c.get(), d, seq, qop);
-    SecBufSnap local_s;
-    const SecBufSnap *sp = pre_snap;
-    if (sp) {
-        if (!sp->count || !sp->guest || !tt_mem_writable(sp->guest, (size_t)sp->count * sizeof(SecBuffer)))
-            return SEC_E_INVALID_TOKEN;
-    } else {
-        if (!snap_bufdesc(d, local_s, true)) return SEC_E_INVALID_TOKEN;
-        sp = &local_s;
-    }
-    const SecBufSnap &s = *sp;
+    SecBufSnap s;
+    if (!read_bufdesc(d, s)) return SEC_E_INVALID_TOKEN;
     int di = snap_find(s, SECBUFFER_DATA);
-    if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;
+    if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;   /* (recorded: null data raises only in EncryptMessage) */
     uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
     size_t total = s.bufs[di].cbBuffer, need;
-    if (total > 64u * 1024u * 1024u || (total && !tt_mem_readable(p, total))) return SEC_E_INVALID_TOKEN;
+    if (total > 64u * 1024u * 1024u) return SEC_E_INVALID_TOKEN;
     uint8_t rec[16384 + 2048 + 13];   /* the record (the longest TLS allows), then its plaintext */
-    if (!tt_peek_copy(rec, p, std::min<size_t>(total, 13))) return SEC_E_INVALID_TOKEN;
-    size_t len = first_record(rec, total, &need, c->is_dtls);
+    tt_guest_read(rec, p, std::min<size_t>(total, 13));
+    size_t len = first_record(rec, total, &need, dtls);
     if (!len) {
         for (ULONG i = 0; i < s.count; i++) if (btype(s.bufs[i]) == SECBUFFER_EMPTY) { put_buf(&s.guest[i], SECBUFFER_MISSING, need); break; }
         return SEC_E_INCOMPLETE_MESSAGE;
     }
     if (s.count < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
-    if (!tt_mem_writable(p, len)) return SEC_E_INVALID_TOKEN;
-    std::vector<uint8_t> oversize(len > sizeof rec ? len : 0);   /* OpenSSL refuses it, after it has seen it */
-    uint8_t *wire = oversize.empty() ? rec : oversize.data();
-    if (!tt_peek_copy(wire, p, len)) return SEC_E_INVALID_TOKEN;
+    const size_t wire = std::min(len, sizeof rec);   /* OpenSSL refuses a longer record by its header */
+    tt_guest_read(rec, p, wire);
+    tt_guest_touch(p, len);   /* before the record counts: recorded, the next message cannot be read then */
     size_t got = 0;
-    SECURITY_STATUS st = SEC_E_OK;
-    {
-        tt::ScopedLock l(c->lock);
-        if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
-        BIO_write(c->rb, wire, (int)len);
-        for (;;) {
-            ERR_clear_error();
-            int r = SSL_read(c->ssl, rec + got, (int)(sizeof rec - got));
-            if (r > 0) { got += (size_t)r; continue; }
-            int e = SSL_get_error(c->ssl, r);
-            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;   /* the record is used up */
-            if (e == SSL_ERROR_ZERO_RETURN) { st = SEC_I_CONTEXT_EXPIRED; break; }   /* close_notify */
-            if (__builtin_expect(tt_debug, 0)) trace_ssl_error("DecryptMessage", e);
-            return SEC_E_DECRYPT_FAILURE;
-        }
-        /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
-         * instead of dropping c->wb (which would desynchronize traffic keys). */
-        if (st == SEC_E_OK && SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
-            size_t wr = 0;
-            (void)SSL_write_ex(c->ssl, "", 0, &wr);
-        }
-        if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
-    }
+    SECURITY_STATUS st = tls_open(h, rec, wire, sizeof rec, &got);
+    if (st < 0) return st;
     /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
-    ULONG hdr = c->is_dtls ? 13u : 5u;
+    const ULONG hdr = dtls ? 13u : 5u;
     if (got > len - hdr) got = len - hdr;
     const SecBuffer b[4] = { { hdr, SECBUFFER_STREAM_HEADER, p }, { (ULONG)got, SECBUFFER_DATA, p + hdr },
                              { (ULONG)(len - hdr - got), SECBUFFER_STREAM_TRAILER, p + hdr + got },
                              { (ULONG)(total - len), (ULONG)(total > len ? SECBUFFER_EXTRA : SECBUFFER_EMPTY), total > len ? p + len : nullptr } };
-    if (!tt_poke_copy(p + hdr, rec, got) || !tt_poke_copy(s.guest, b, sizeof b)) return SEC_E_INVALID_TOKEN;
+    tt_guest_write(p + hdr, rec, got);
+    tt_guest_write(s.guest, b, sizeof b);   /* recorded: the record has counted when the array turns out to be read-only */
     return st;
+}
+/* a message for a context that is no (connected) TLS one: error codes, nothing raises */
+__attribute__((noinline)) SECURITY_STATUS other_message(SecHandle h, bool seal, ULONG qop, SecBufferDesc *d, ULONG seq, ULONG *pfQOP)
+{
+    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
+    ctx_ref c = get_ctx(&h);
+    if (!c) return SEC_E_INVALID_HANDLE;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
+    if (!c->ntlm) return SEC_E_INVALID_HANDLE;
+    return seal ? ntlm_encrypt(c.get(), qop, d, seq) : ntlm_decrypt(c.get(), d, seq, pfQOP);
 }
 
 /* SECPKG_ATTR_REMOTE_CERT_CONTEXT: the leaf as a crypt32 context; its store holds the server's chain */
@@ -2604,11 +2756,13 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
     bool is_ntlm = false, is_done = false, is_server = false;
+    ULONG ntlm_flags = 0;
     {
         tt::ScopedLock l(c->lock);
         is_ntlm = c->ntlm;
         is_done = c->done;
         is_server = c->ntlm_server;
+        ntlm_flags = c->ntlm_flags;
     }
     auto dup_str = [&](const char *s) -> void * {
         size_t len = strlen(s) + 1;
@@ -2627,8 +2781,15 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         if (!is_done) return SEC_E_INVALID_HANDLE;
         if (attr == 0 /* SECPKG_ATTR_SIZES */) {
             if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
-            ULONG s[4] = { 2888, NTLM_SIG_SIZE, is_server ? 1u : 0u /* cbBlockSize: 1 on the server's side (Win11 26100) */, NTLM_TRAILER_SIZE };
+            ULONG s[4] = { 2888, NTLM_SIG_SIZE, ntlm_flags & 0x20u ? 1u : 0u /* cbBlockSize: 1 with SEAL, on both sides (Win11 26100) */, NTLM_TRAILER_SIZE };
             memcpy(buf, s, sizeof s);
+            return SEC_E_OK;
+        }
+        if (attr == 14 /* SECPKG_ATTR_FLAGS */) {
+            if (!tt_mem_writable(buf, sizeof(ULONG))) return SEC_E_INVALID_PARAMETER;
+            /* (own logon: MUTUAL_AUTH too; the server cannot tell that yet, W19-78) */
+            ULONG f = ntlm_flags & 0x30u ? (is_server ? 0x2000Cu : c->has_auth_id ? 0x1000Cu : 0x1000Eu) | (ntlm_flags & 0x20u ? 0x10u : 0u) : 0u;
+            memcpy(buf, &f, sizeof f);
             return SEC_E_OK;
         }
         if (attr == 5 /* SECPKG_ATTR_KEY_INFO */) {
@@ -3166,10 +3327,36 @@ static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const 
     }
     return st;
 }
+/* What Windows 11 26100 raises for, with all three packages alike (sweep142 q1440.sspi_*.InitializeSecurityContextW.*), before anything
+ * has happened. A handle that is not good is an error code and comes first. The rest is not recorded and stays with initialize. */
+__attribute__((noinline)) static bool good_handle(SecHandle *cred, SecHandle *ctx) { return ctx ? (bool)get_ctx(ctx) : (bool)get_cred(cred); }
+template <class C> static void handshake_args(SecHandle *cred, SecHandle *ctx, const C *target, ULONG req, SecBufferDesc *in, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
+{
+    if (!good_handle(cred, ctx)) return;
+    SecBufferDesc hd;
+    SecBufSnap s;
+    if (!ctx && target) tt_guest_need_str(target);
+    if (in) {
+        tt_guest_read(&hd, in, sizeof hd);
+        if (ctx && hd.pBuffers && read_bufdesc(in, s))
+            if (int i = snap_find(s, SECBUFFER_TOKEN); i >= 0 && s.bufs[i].pvBuffer && s.bufs[i].cbBuffer) tt_guest_need(s.bufs[i].pvBuffer, s.bufs[i].cbBuffer);
+    }
+    if (out) {
+        tt_guest_read(&hd, out, sizeof hd);
+        if (hd.pBuffers && read_bufdesc(out, s)) {
+            tt_guest_touch(s.guest, (size_t)s.count * sizeof(SecBuffer));
+            /* (its first byte: the token's size is not known yet) */
+            if (int i = snap_find(s, SECBUFFER_TOKEN); i >= 0 && s.bufs[i].pvBuffer && s.bufs[i].cbBuffer && !(req & ISC_REQ_ALLOCATE_MEMORY)) tt_guest_touch(s.bufs[i].pvBuffer, 1);
+        }
+    }
+    if (nctx) tt_guest_touch(nctx, sizeof *nctx);
+    tt_guest_touch(attr, sizeof *attr);   /* (also null) */
+    if (expiry) tt_guest_touch(expiry, sizeof *expiry);
+}
 static WINAPI SECURITY_STATUS tt_InitializeSecurityContextW(SecHandle *cred, SecHandle *ctx, const WCHAR *target, ULONG req, ULONG r1, ULONG rep, SecBufferDesc *in, ULONG r2, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
-{ (void)r1; (void)rep; (void)r2; if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, u8(target), req, in, nctx, out, attr, expiry); }
+{ (void)r1; (void)rep; (void)r2; handshake_args(cred, ctx, target, req, in, nctx, out, attr, expiry); if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, u8(target), req, in, nctx, out, attr, expiry); }
 static WINAPI SECURITY_STATUS tt_InitializeSecurityContextA(SecHandle *cred, SecHandle *ctx, const char *target, ULONG req, ULONG r1, ULONG rep, SecBufferDesc *in, ULONG r2, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
-{ (void)r1; (void)rep; (void)r2; if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, target ? target : "", req, in, nctx, out, attr, expiry); }
+{ (void)r1; (void)rep; (void)r2; handshake_args(cred, ctx, target, req, in, nctx, out, attr, expiry); if (expiry && tt_mem_writable(expiry, sizeof *expiry)) *expiry = 0x7FFFFFFFFFFFFFFFll; return traced_initialize(cred, ctx, target ? target : "", req, in, nctx, out, attr, expiry); }
 static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandle *ctx, SecBufferDesc *in, ULONG req, ULONG rep, SecHandle *nctx, SecBufferDesc *out, ULONG *attr, int64_t *expiry)
 {
     (void)rep;
@@ -3257,29 +3444,24 @@ static __attribute__((noinline, cold)) void trace_bufs(const char *what, SecBuff
 }
 static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
-    if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
-    SecBufSnap s;
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
-    if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
-    if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
-    SECURITY_STATUS st = encrypt(h, qop, d, seq, &s);
+    SecHandle hc;
+    if (!h || !tt_peek_copy(&hc, h, sizeof hc)) return SEC_E_INVALID_HANDLE;
+    tls_look t;
+    SECURITY_STATUS st = tls_ready(hc, true, &t) ? tls_encrypt(hc, d, t) : other_message(hc, true, qop, d, seq, nullptr);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("EncryptMessage", d, st);
     return st;
 }
 static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
 {
-    if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
-    ctx_ref c = get_ctx(h);
-    if (!c) return SEC_E_INVALID_HANDLE;
-    if (qop) {
-        if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
-        if (!c->ntlm) *qop = 0;
-    }
-    SecBufSnap s;
-    if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
+    SecHandle hc;
+    if (!h || !tt_peek_copy(&hc, h, sizeof hc)) return SEC_E_INVALID_HANDLE;
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage in", d, 0);
-    SECURITY_STATUS st = decrypt(h, d, seq, qop, &s);
+    tls_look t;
+    SECURITY_STATUS st;
+    if (tls_ready(hc, false, &t)) {
+        if (qop) tt_poke(qop, (ULONG)0);   /* one that cannot be written is no error (recorded) */
+        st = tls_decrypt(hc, d, t.dtls);
+    } else st = other_message(hc, false, 0, d, seq, qop);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage", d, st);
     return st;
 }
@@ -3363,6 +3545,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     const bool have = data.load(s);
     uint8_t mac[32] = {}, nsig[NTLM_SIG_SIZE] = {};
     bool dummy_ntlm = false;
+    uint32_t number = 0;   /* a message of a context of this process: EncryptMessage's count */
     {
         tt::ScopedLock l(c->lock);
         if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
@@ -3373,7 +3556,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         } else if (c->ntlm_remote) {
             SECURITY_STATUS st = nlmp_sign(c.get(), &sd, false, nsig);
             if (st != SEC_E_OK) return st;
-        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? 0 : fQOP, &sd, mac)) {
+        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? number = c->ntlm_counter++ : fQOP, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }
@@ -3386,7 +3569,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
             memcpy(dst, nsig, NTLM_SIG_SIZE);
         } else if (!dummy_ntlm) {
             memcpy(dst + 4, mac, 8);
-            wr_le32(dst + 12, seq);
+            wr_le32(dst + 12, number);
         }
     } else {
         wr_le32(dst, fQOP);
@@ -3425,12 +3608,12 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
             if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), &sd, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
-                if (!compute_sspi_mac(c->sign_key, seq, 0, &sd, mac)) {
+                if (!compute_sspi_mac(c->sign_key, seq, rd_le32(src + 12), &sd, mac)) {
                     explicit_bzero(mac, sizeof mac);
                     return SEC_E_INVALID_TOKEN;
                 }
                 memcpy(expected + 4, mac, 8);
-                wr_le32(expected + 12, seq);
+                memcpy(expected + 12, src + 12, 4);   /* (part of the checksum) */
                 explicit_bzero(mac, sizeof mac);
             }
         }
@@ -3509,7 +3692,7 @@ struct ExportedCtxHdr {
     uint32_t version;   /* 1 */
     int32_t min_ver;
     int32_t max_ver;
-    uint32_t flags;     /* bit 0: manual, bit 1: no_reconnect */
+    uint32_t flags;     /* bit 0: manual, bit 1: no_reconnect, SCH_REVOCATION_HOW */
     uint32_t target_len;
     uint32_t sess_len;
     uint8_t sign_key[32];
@@ -3557,7 +3740,7 @@ static WINAPI SECURITY_STATUS tt_ExportSecurityContext(SecHandle *h, ULONG fFlag
         hdr.version = 1;
         hdr.min_ver = c->min_ver;
         hdr.max_ver = c->max_ver;
-        hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u);
+        hdr.flags = (c->manual ? 1u : 0u) | (c->no_reconnect ? 2u : 0u) | c->revocation;
         hdr.target_len = (uint32_t)c->target.size();
         hdr.sess_len = (uint32_t)sess_der.size();
         memcpy(hdr.sign_key, c->sign_key, sizeof hdr.sign_key);
@@ -3611,6 +3794,7 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     c->max_ver = hdr.max_ver;
     c->manual = (hdr.flags & 1u) != 0;
     c->no_reconnect = (hdr.flags & 2u) != 0;
+    c->revocation = hdr.flags & SCH_REVOCATION_HOW;
     c->trust_gen = eff_gen;
     if (hdr.target_len) c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
     memcpy(c->sign_key, hdr.sign_key, sizeof c->sign_key);

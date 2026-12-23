@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "raises.h"
 
 #ifndef STATUS_INVALID_HANDLE
 #define STATUS_INVALID_HANDLE    ((NTSTATUS)0xC0000008L)
@@ -517,7 +518,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                   "%s DecryptMessage len=%lu st=0x%lx got=%lu", label, (unsigned long)mlen, (unsigned long)st, (unsigned long)db[1].cbBuffer);
         }
 
-        /* Bad / read-only guest buffer probes on EncryptMessage and DecryptMessage */
+        /* Bad / read-only buffers of EncryptMessage and DecryptMessage raise (Win11 26100, sweep142 q1440.sspi_msg_tls12.*.noaccess, .readonly) */
         if (cli_prot == SP_PROT_TLS1_2_CLIENT) {
             void *unmap = alloc_noaccess_page();
             BYTE scratch[512];
@@ -526,8 +527,8 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
 
             /* Unmapped pBuffers */
             SecBufferDesc bad_desc = { SECBUFFER_VERSION, 4, (PSecBuffer)unmap };
-            CHECK(EncryptMessage(&cctx, 0, &bad_desc, 0) == SEC_E_INVALID_TOKEN, "Encrypt unmap pBuffers");
-            CHECK(DecryptMessage(&sctx, &bad_desc, 0, NULL) == SEC_E_INVALID_TOKEN, "Decrypt unmap pBuffers");
+            CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &bad_desc, 0)), "Encrypt unmap pBuffers");
+            CHECK(RAISES_AV(DecryptMessage(&sctx, &bad_desc, 0, NULL)), "Decrypt unmap pBuffers");
 
             /* Unmapped / RO pvBuffers in EncryptMessage */
             SecBuffer eb1[4] = {
@@ -537,7 +538,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                 { 0, SECBUFFER_EMPTY, NULL }
             };
             SecBufferDesc ed1 = { SECBUFFER_VERSION, 4, eb1 };
-            CHECK(EncryptMessage(&cctx, 0, &ed1, 0) == SEC_E_INVALID_TOKEN, "Encrypt unmap hdr");
+            CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &ed1, 0)), "Encrypt unmap hdr");
 
             SecBuffer eb2[4] = {
                 { sz.cbHeader, SECBUFFER_STREAM_HEADER, scratch },
@@ -546,7 +547,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                 { 0, SECBUFFER_EMPTY, NULL }
             };
             SecBufferDesc ed2 = { SECBUFFER_VERSION, 4, eb2 };
-            CHECK(EncryptMessage(&cctx, 0, &ed2, 0) == SEC_E_INVALID_TOKEN, "Encrypt ro data");
+            CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &ed2, 0)), "Encrypt ro data");
 
             SecBuffer eb3[4] = {
                 { sz.cbHeader, SECBUFFER_STREAM_HEADER, scratch },
@@ -555,7 +556,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                 { 0, SECBUFFER_EMPTY, NULL }
             };
             SecBufferDesc ed3 = { SECBUFFER_VERSION, 4, eb3 };
-            CHECK(EncryptMessage(&cctx, 0, &ed3, 0) == SEC_E_INVALID_TOKEN, "Encrypt ro trailer");
+            CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &ed3, 0)), "Encrypt ro trailer");
 
             /* Read-only SecBuffer array itself */
             SecBuffer eb_ro_init[4] = {
@@ -566,7 +567,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
             };
             SecBuffer *eb_ro = (SecBuffer *)alloc_ro_page(eb_ro_init, sizeof(eb_ro_init));
             SecBufferDesc ed_ro = { SECBUFFER_VERSION, 4, eb_ro };
-            CHECK(EncryptMessage(&cctx, 0, &ed_ro, 0) == SEC_E_INVALID_TOKEN, "Encrypt ro pBuffers");
+            CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &ed_ro, 0)), "Encrypt ro pBuffers");
 
             /* DecryptMessage with unmapped data buffer, and read-only buffer containing a complete TLS record header */
             SecBuffer db1[4] = {
@@ -574,7 +575,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                 { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }
             };
             SecBufferDesc dd1 = { SECBUFFER_VERSION, 4, db1 };
-            CHECK(DecryptMessage(&sctx, &dd1, 0, NULL) == SEC_E_INVALID_TOKEN, "Decrypt unmap data");
+            CHECK(RAISES_AV(DecryptMessage(&sctx, &dd1, 0, NULL)), "Decrypt unmap data");
 
             BYTE fake_rec[64];
             memset(fake_rec, 0, sizeof(fake_rec));
@@ -585,7 +586,7 @@ static void test_schannel_cbc_and_probes(PCCERT_CONTEXT cert, DWORD cli_prot, DW
                 { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }
             };
             SecBufferDesc dd2 = { SECBUFFER_VERSION, 4, db2 };
-            CHECK(DecryptMessage(&sctx, &dd2, 0, NULL) == SEC_E_INVALID_TOKEN, "Decrypt ro record");
+            CHECK(RAISES_AV(DecryptMessage(&sctx, &dd2, 0, NULL)), "Decrypt ro record");
 
             if (ro_rec) VirtualFree(ro_rec, 0, MEM_RELEASE);
             if (eb_ro) VirtualFree(eb_ro, 0, MEM_RELEASE);

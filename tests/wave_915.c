@@ -219,7 +219,7 @@ static void test_ntlm_sspi(void)
     /* QueryContextAttributes: SIZES, KEY_INFO, SESSION_KEY, NEGOTIATION_INFO */
     SecPkgContext_Sizes sz = {0};
     CHECK(QueryContextAttributesA(&cctx, SECPKG_ATTR_SIZES, &sz) == SEC_E_OK &&
-          sz.cbMaxSignature == 16 && sz.cbSecurityTrailer == 16 && sz.cbBlockSize == 0,
+          sz.cbMaxSignature == 16 && sz.cbSecurityTrailer == 16 && sz.cbBlockSize == 1 /* with SEAL (this line on Win11 26100) */,
           "NTLM SIZES: sig=%lu trl=%lu blk=%lu", sz.cbMaxSignature, sz.cbSecurityTrailer, sz.cbBlockSize);
 
     SecPkgContext_KeyInfoA ki = {0};
