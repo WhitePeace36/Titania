@@ -967,18 +967,14 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
     if (!tr.ptstrName) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
         NTSTATUS pst = 0;
-        if (!probe_sid_read(tr.ptstrName, &pst) || !sid_valid(tr.ptstrName)) return false;
-        memcpy(out.b, tr.ptstrName, sid_len(tr.ptstrName));
-        return true;
+        return sid_copy(out, tr.ptstrName, &pst);
     }
     if (tr.TrusteeForm == 3 /* TRUSTEE_IS_OBJECTS_AND_SID */) {
         if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_SID_S_))) return false;
         OBJECTS_AND_SID_S_ os = {};
         memcpy(&os, tr.ptstrName, sizeof os);
         NTSTATUS pst = 0;
-        if (!os.pSid || !probe_sid_read(os.pSid, &pst) || !sid_valid(os.pSid)) return false;
-        memcpy(out.b, os.pSid, sid_len(os.pSid));
-        return true;
+        return sid_copy(out, os.pSid, &pst);
     }
     const C *name = nullptr;
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {
@@ -1112,15 +1108,10 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
         }
     }
     NTSTATUS pst = 0;
-    if (!acl || !probe_acl_read(acl, &pst))
-        return acl ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_;
-    WORD acl_sz = 0;
-    memcpy(&acl_sz, reinterpret_cast<const BYTE *>(acl) + 2, 2);
-    if (acl_sz < sizeof(ACL_)) return ERR_INVALID_ACL_;
-    std::vector<BYTE> acl_snap(acl_sz);
-    memcpy(acl_snap.data(), acl, acl_sz);
+    if (!acl) return ERR_INVALID_PARAMETER_;
+    std::vector<BYTE> acl_snap;
+    if (!acl_copy(acl_snap, acl, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_ACL_;
     const ACL_ *sacl = reinterpret_cast<const ACL_ *>(acl_snap.data());
-    if (!acl_ok(sacl)) return ERR_INVALID_ACL_;
 
     WORD ace_cnt = sacl->AceCount;
     if (ace_cnt > 0) {
@@ -1566,12 +1557,11 @@ static DWORD convert_sd_to_access_impl(const SD_ *sd,
         (group_out && !tt_mem_writable(group_out, sizeof(void *))))
         return ERR_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst))
-        return sd ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_;
-    sd_view v = {};
+    if (!sd) return ERR_INVALID_PARAMETER_;
+    sd_snap v;
     bool bad_acl = false;
-    if (!view_sd(sd, (size_t)-1, v, &bad_acl))
-        return bad_acl ? ERR_INVALID_ACL_ : ERR_INVALID_SECURITY_DESCR_;
+    if (!sd_copy(v, sd, &pst, &bad_acl))
+        return pst ? ntstatus_to_win32_sec(pst) : bad_acl ? ERR_INVALID_ACL_ : ERR_INVALID_SECURITY_DESCR_;
 
     auto sid_to_str_alloc = [](const BYTE *sid) -> C * {
         if (!sid || !sid_valid(sid)) return nullptr;
@@ -2442,10 +2432,10 @@ static WINAPI DWORD tt_GetMangledSiteSid(const void *sid, ULONG cch_buf, WCHAR *
 {
     SaveLastError sle;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst))
-        return sid ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_;
-    if (!sid_valid(sid)) return ERR_INVALID_SID_;
-    char *s = sid_string(sid);
+    if (!sid) return ERR_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return pst ? ntstatus_to_win32_sec(pst) : ERR_INVALID_SID_;
+    char *s = sid_string(sb.b);
     if (!s) return ERR_INVALID_SID_;
     std::string mangled(s);
     free(s);

@@ -1116,11 +1116,8 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     if (sec_info == 0 || !sd_in) return ST_INVALID_PARAMETER_;
 
     NTSTATUS pst = 0;
-    if (!probe_sd_read((const SD_ *)sd_in, &pst)) return (LONG)pst;
-    sd_view incoming{};
-    bool bad_acl = false;
-    if (!view_sd((const SD_ *)sd_in, (size_t)-1, incoming, &bad_acl))
-        return ST_INVALID_SECURITY_DESCR_;
+    sd_snap incoming;
+    if (!sd_copy(incoming, (const SD_ *)sd_in, &pst)) return pst ? (LONG)pst : ST_INVALID_SECURITY_DESCR_;
 
     std::vector<BYTE> cur;
     DWORD granted = 0;
@@ -1391,10 +1388,8 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
             if (!read_lsa_us_val(r.ForestTrustData.TopLevelName, s.tln, false, &st)) return st;
         } else if (r.ForestTrustType == 2) {
             if (r.ForestTrustData.DomainInfo.Sid) {
-                if (!probe_sid_read(r.ForestTrustData.DomainInfo.Sid, &pst)) return (LONG)pst;
-                if (!sid_valid(r.ForestTrustData.DomainInfo.Sid)) return ST_INVALID_PARAMETER_;
-                s.dom_sid_len = sid_len(r.ForestTrustData.DomainInfo.Sid);
-                memcpy(s.dom_sid.b, r.ForestTrustData.DomainInfo.Sid, s.dom_sid_len);
+                if (!sid_copy(s.dom_sid, r.ForestTrustData.DomainInfo.Sid, &pst)) return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
+                s.dom_sid_len = sid_len(s.dom_sid.b);
             }
             if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.DnsName, s.dns_name, true, &st)) return st;
             if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.NetbiosName, s.netbios_name, true, &st)) return st;
@@ -1512,10 +1507,8 @@ static WINAPI LONG tt_LsaQueryCAPs(void **cap_ids, ULONG cap_id_count, void **ca
             void *sp = nullptr;
             memcpy(&sp, cap_ids + i, sizeof(sp));
             if (!sp) return ST_INVALID_PARAMETER_;
-            if (!probe_sid_read(sp, &pst)) return (LONG)pst;
-            if (!sid_valid(sp)) return ST_INVALID_PARAMETER_;
             sid_buf sb{};
-            memcpy(sb.b, sp, sid_len(sp));
+            if (!sid_copy(sb, sp, &pst)) return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
             filter_sids.push_back(sb);
         }
     }
@@ -1619,8 +1612,8 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         if (!read_lsa_us_val(in.DomainName, dom, false, &st)) return st;
         if (!read_lsa_us_val(in.AccountName, acct, true, &st)) return st;
         if (!in.Sid) return ST_INVALID_PARAMETER_;
-        if (!probe_sid_read(in.Sid, &pst)) return (LONG)pst;
-        if (!sid_valid(in.Sid)) return ST_INVALID_PARAMETER_;
+        sid_name_mapping nm{};
+        if (!sid_copy(nm.sid, in.Sid, &pst)) return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
 
         std::u16string dl = to_lower_u16(dom), al = to_lower_u16(acct);
         DWORD err_code = 0; /* Success */
@@ -1631,17 +1624,15 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
                     err_code = 2; /* LsaSidNameMappingOperation_NameCollision */
                     break;
                 }
-                if (sid_eq(m.sid.b, in.Sid)) {
+                if (sid_eq(m.sid.b, nm.sid.b)) {
                     err_code = 3; /* LsaSidNameMappingOperation_SidCollision */
                     break;
                 }
             }
             if (err_code == 0) {
-                sid_name_mapping nm{};
                 nm.domain_lower = std::move(dl);
                 nm.account_lower = std::move(al);
-                nm.sid_len = sid_len(in.Sid);
-                memcpy(nm.sid.b, in.Sid, nm.sid_len);
+                nm.sid_len = sid_len(nm.sid.b);
                 nm.flags = in.Flags;
                 g_sid_name_maps.push_back(std::move(nm));
             }
@@ -1699,13 +1690,11 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
             if (!read_lsa_us_val(item.DomainName, dom, false, &st)) return st;
             if (!read_lsa_us_val(item.AccountName, acct, true, &st)) return st;
             if (!item.Sid) return ST_INVALID_PARAMETER_;
-            if (!probe_sid_read(item.Sid, &pst)) return (LONG)pst;
-            if (!sid_valid(item.Sid)) return ST_INVALID_PARAMETER_;
             sid_name_mapping nm{};
+            if (!sid_copy(nm.sid, item.Sid, &pst)) return pst ? (LONG)pst : ST_INVALID_PARAMETER_;
             nm.domain_lower = to_lower_u16(dom);
             nm.account_lower = to_lower_u16(acct);
-            nm.sid_len = sid_len(item.Sid);
-            memcpy(nm.sid.b, item.Sid, nm.sid_len);
+            nm.sid_len = sid_len(nm.sid.b);
             nm.flags = item.Flags;
             batch.push_back(std::move(nm));
         }
@@ -2462,8 +2451,8 @@ static DWORD probe_cert_hash_list(const void *hashes)
         memcpy(&h, hp, sizeof(h));
         if (h.pUserSid) {
             NTSTATUS pst = 0;
-            if (!probe_sid_read(h.pUserSid, &pst)) return ERR_NOACCESS_;
-            if (!sid_valid(h.pUserSid)) return ERR_INVALID_PARAMETER_;
+            sid_buf sb;
+            if (!sid_copy(sb, h.pUserSid, &pst)) return pst ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_;
         }
         if (!h.pHash) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(h.pHash, sizeof(EFS_HASH_BLOB_))) return ERR_NOACCESS_;
@@ -2535,9 +2524,7 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
     sid_buf sb = user_sid();
     if (c.pUserSid) {
         NTSTATUS pst = 0;
-        if (!probe_sid_read(c.pUserSid, &pst)) return ERR_NOACCESS_;
-        if (!sid_valid(c.pUserSid)) return ERR_INVALID_PARAMETER_;
-        memcpy(sb.b, c.pUserSid, sid_len(c.pUserSid));
+        if (!sid_copy(sb, c.pUserSid, &pst)) return pst ? ERR_NOACCESS_ : ERR_INVALID_PARAMETER_;
     }
 
     std::vector<BYTE> blob(cb.cbData);
