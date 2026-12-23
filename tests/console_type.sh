@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/console_type.sh COMMAND [MARK TEXT]...: COMMAND on a pseudo-terminal (script(1)), its last argument a shared directory;
+# console_type.sh COMMAND [MARK TEXT]...: COMMAND on a pseudo-terminal (script(1)), its last argument a shared directory;
 # TEXT (printf escapes) is typed once COMMAND has made the file MARK there, then "typed" is made. The keyboard stays open until
 # COMMAND ends.
 . "$(dirname "$0")/in_sandbox.sh"
