@@ -4,6 +4,7 @@
 #include "nls.h"
 #include "nt_io.h"   /* tt_poke */
 #include "util/ascii.h"
+#include "util/crc32.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
@@ -1655,8 +1656,9 @@ static bool fd_wine_marked_at(int dfd, const char *n)
  * flag; kernel ntfs3: RENAME_NOREPLACE only) still merge (review 220 R-M1). Test hook (TITANIA_TEST_HOOKS=1):
  * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
  * EINVAL), noxattr (tt_set_mark: ENOSPC), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin
- * itself: EACCES, a merge that cannot finish). */
-enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
+ * itself: EACCES, a merge that cannot finish), nocopy (tt_set_mark works, but main_to_stream's new file takes no other
+ * attribute: EACCES), pfrkill (the start is killed right after the second pending rename). */
+enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16, RF_NOCOPY = 32, RF_PFRKILL = 64 };
 static unsigned rename_faults(void)
 {
     static int f = -1;
@@ -1669,6 +1671,8 @@ static unsigned rename_faults(void)
             if (strstr(e, "noxattr")) f |= RF_NOXATTR;
             if (strstr(e, "exdev")) f |= RF_EXDEV;
             if (strstr(e, "noout")) f |= RF_NOOUT;
+            if (strstr(e, "nocopy")) f |= RF_NOCOPY;
+            if (strstr(e, "pfrkill")) f |= RF_PFRKILL;
         }
     }
     return (unsigned)f;
@@ -1683,7 +1687,11 @@ static int rename2(int fd, const char *n, int fd2, const char *n2, unsigned flag
 int tt_set_mark(int fd, const char *name)
 {
     if (rename_faults() & RF_NOXATTR) { errno = ENOSPC; return -1; }
-    return fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
+    const bool nocopy = rename_faults() & RF_NOCOPY;
+    if (nocopy) fchmod(fd, 0600);
+    const int r = fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
+    if (nocopy && !strcmp(name, "user.titania.left")) fchmod(fd, 0400);
+    return r;
 }
 /* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a plain rename
  * after n2 was found absent (as place_new). shortcut: what another makes there between the two calls is replaced. The atomic
@@ -3237,89 +3245,114 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bo
     return true;
 }
 
+static void pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
+{
+    char *usrc = pfr_nt_path_to_unix(pr.first);
+    if (!usrc) return;
+    struct stat ss, ds;
+    if (lstat(usrc, &ss) != 0) { free(usrc); return; }
+    if (pr.second.empty()) {
+        int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
+        if (r == 0) {
+            tt_ci_cache_invalidate_dir(usrc);
+            tt_shortcuts_changed_unix(usrc);
+        }
+        free(usrc);
+        return;
+    }
+    std::u16string dst_str = pr.second;
+    bool replace = (!dst_str.empty() && dst_str[0] == u'!');
+    if (replace) dst_str.erase(0, 1);
+    std::string name;
+    char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
+    if (!udst) { free(usrc); return; }
+    /* (as tt_share_rename) */
+    const bool old_streams = replace && !lstat(udst, &ds) && S_ISREG(ds.st_mode) && ds.st_nlink == 1 &&
+                             !(ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) && tt_has_streams(udst);
+    /* (no share checks: at a restart nobody has the files open) */
+    bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
+    if (moved) {
+        if (old_streams) tt_streams_unlink(udst);   /* (bug: the new file had them) */
+        if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
+        tt_ci_cache_invalidate_dir(usrc);
+        tt_ci_cache_invalidate_dir(udst);
+        tt_shortcuts_changed_unix(usrc);
+        tt_shortcuts_changed_unix(udst);
+    }
+    free(udst);
+    free(usrc);
+}
+
 static void pfr_execute_all_locked(void)
 {
     tt_reg_system reg_sys_;
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *delv_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     auto reg_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto reg_delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!reg_open || !reg_query || !reg_delv || !reg_close) return;
+    if (!reg_open || !reg_query || !reg_setv || !reg_delv || !reg_close) return;
 
     DWORD saved_gle = tt_get_last_error();
     static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
     static const char16_t val_names[2][32] = { u"PendingFileRenameOperations", u"PendingFileRenameOperations2" };
+    /* How far a list is done: the number of its first entries and their checksum (another list does not match). A start that is
+     * killed goes on from there. An entry that was done but not counted is done twice, which changes nothing; a whole list is not
+     * (a -> b, c -> a: the new a would go to b). shortcut: killed between the removal of the two values, the same list queued
+     * again would count as done. */
+    static const char16_t done_name[] = u"TitaniaPendingRenamesDone";
 
-    /* Snapshot and clear both values atomically under pfr_reg_mu + pfr-reg.lock so concurrent
-     * writers (e.g. an internal service host) cannot have newly queued entries wiped. */
-    std::vector<std::pair<std::u16string, std::u16string>> all_pairs;
-    {
-        tt::ScopedLock sl(pfr_reg_mu);
-        tt::ScopedFlockFd fl;
-        const char *rdir = tt_prefix_run_dir();
-        if (rdir && *rdir) {
-            char lp[PATH_MAX];
-            if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
-                int lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-                if (lfd >= 0) { fl.reset(lfd); fl.lock(LOCK_EX); }
-            }
-        }
-        HANDLE hk = nullptr;
-        if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
-                     0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) == 0 && hk) {
-            for (int vi = 0; vi < 2; vi++) {
-                DWORD type = 0, cb = 0;
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb) != 0 ||
-                    type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR) || cb > (16u << 20))
-                    continue;
-                std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
-                DWORD got = cb;
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7)
-                    continue;   /* not read: it stays for the next start */
-                auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
-                all_pairs.insert(all_pairs.end(), std::make_move_iterator(pairs.begin()),
-                                 std::make_move_iterator(pairs.end()));
-                reg_delv(hk, (const WCHAR *)val_names[vi]);
-            }
-            reg_close(hk);
+    /* Held until the values are gone, so that nothing a concurrent writer (e.g. an internal service host) queues is
+     * deleted with them (bug: they were deleted first, a start killed during the renames lost the rest) */
+    tt::ScopedLock sl(pfr_reg_mu);
+    tt::ScopedFlockFd fl;
+    const char *rdir = tt_prefix_run_dir();
+    if (rdir && *rdir) {
+        char lp[PATH_MAX];
+        if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
+            int lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (lfd >= 0) { fl.reset(lfd); fl.lock(LOCK_EX); }
         }
     }
-
-    for (const auto &pr : all_pairs) {
-        char *usrc = pfr_nt_path_to_unix(pr.first);
-        if (!usrc) continue;
-        struct stat ss;
-        if (lstat(usrc, &ss) != 0) { free(usrc); continue; }
-        if (pr.second.empty()) {
-            int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
-            if (r == 0) {
-                tt_ci_cache_invalidate_dir(usrc);
-                tt_shortcuts_changed_unix(usrc);
+    HANDLE hk = nullptr;
+    if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
+                 0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) == 0 && hk) {
+        bool any = false;
+        for (int vi = 0; vi < 2; vi++) {
+            DWORD type = 0, cb = 0;
+            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb) != 0 ||
+                type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR))
+                continue;
+            std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);
+            DWORD got = cb;
+            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7)
+                continue;   /* not read: it stays for the next start */
+            const auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+            struct { uint32_t n, crc; } done = {}, now = {};
+            got = sizeof done;
+            if (reg_query(hk, (const WCHAR *)done_name, nullptr, &type, (BYTE *)&done, &got) != 0 || got != sizeof done) done.n = 0;
+            auto count = [&](const std::pair<std::u16string, std::u16string> &pr) {
+                for (const std::u16string *t : { &pr.first, &pr.second }) now.crc = tt_crc32_update(now.crc, t->c_str(), (t->size() + 1) * sizeof(char16_t));
+                now.n++;
+            };
+            while (now.n < done.n && now.n < pairs.size()) count(pairs[now.n]);
+            if (now.n != done.n || now.crc != done.crc) now = {};
+            while (now.n < pairs.size()) {
+                pfr_execute(pairs[now.n]);
+                if (now.n == 1 && (rename_faults() & RF_PFRKILL)) kill(getpid(), SIGKILL);
+                count(pairs[now.n]);
+                reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
             }
-            free(usrc);
-            continue;
+            reg_delv(hk, (const WCHAR *)val_names[vi]);
+            any = true;
         }
-        std::u16string dst_str = pr.second;
-        bool replace = (!dst_str.empty() && dst_str[0] == u'!');
-        if (replace) dst_str.erase(0, 1);
-        std::string name;
-        char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
-        if (!udst) { free(usrc); continue; }
-        /* (no share checks: at a restart nobody has the files open) */
-        bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
-        if (moved) {
-            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
-            tt_ci_cache_invalidate_dir(usrc);
-            tt_ci_cache_invalidate_dir(udst);
-            tt_shortcuts_changed_unix(usrc);
-            tt_shortcuts_changed_unix(udst);
-        }
-        free(udst);
-        free(usrc);
+        if (any) reg_delv(hk, (const WCHAR *)done_name);
+        reg_close(hk);
     }
     tt_set_last_error(saved_gle);
 }
@@ -3379,7 +3412,7 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     LONG q = reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb);
     bool readable = !q || q == ERROR_FILE_NOT_FOUND;
     if (!q && type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR)) {
-        std::vector<BYTE> raw(std::min(cb, 16u << 20) + sizeof(WCHAR), 0);
+        std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);   /* (bug: with more than 16 MB every later call failed) */
         DWORD got = (DWORD)(raw.size() - sizeof(WCHAR));
         readable = !reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) && type == 7;
         if (readable) pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
