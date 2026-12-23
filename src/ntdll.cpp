@@ -8080,9 +8080,17 @@ static NTSTATUS_ save_key_impl(HANDLE k, HANDLE file, ULONG format)
     std::vector<uint8_t> b;
     if (LONG e = tt_reg_key_bytes(k, format, &b)) return reg_status(e);
     FN(wf, "kernel32", WriteFile, BOOL (WINAPI *WriteFile_t)(HANDLE, const void *, DWORD, DWORD *, void *));
+    FN(sfp, "kernel32", SetFilePointerEx, BOOL (WINAPI *SetFilePointerEx_t)(HANDLE, LONGLONG, LONGLONG *, DWORD));
+    FN(eof, "kernel32", SetEndOfFile, BOOL (WINAPI *SetEndOfFile_t)(HANDLE));
     DWORD put;
-    if (!wf(file, b.data(), (DWORD)b.size(), &put, NULL)) return win32_to_status(tt_get_last_error());
-    return put == b.size() ? ST_SUCCESS : (NTSTATUS_)0xC000007F /* STATUS_DISK_FULL */;
+    LONGLONG at = 0, end = 0;
+    bool seeks = sfp(file, 0, &at, 1 /* FILE_CURRENT */);
+    bool ok = wf(file, b.data(), (DWORD)b.size(), &put, NULL);
+    if (ok && put == b.size()) return ST_SUCCESS;
+    LONG e = ok ? 112 /* ERROR_DISK_FULL */ : (LONG)tt_get_last_error();
+    /* a part that was written looks like a hive: it goes */
+    if (seeks && sfp(file, 0, &end, 1) && end > at && sfp(file, at, NULL, 0 /* FILE_BEGIN */)) eof(file);
+    return reg_status(e);
 }
 static WINAPI NTSTATUS_ tt_NtSaveKey(HANDLE k, HANDLE file) { return save_key_impl(k, file, 2 /* REG_LATEST_FORMAT */); }
 static WINAPI NTSTATUS_ tt_NtSaveKeyEx(HANDLE k, HANDLE file, ULONG format) { if (format < 1 || format > 4 || format == 3) return ST_INVALID_PARAMETER; return save_key_impl(k, file, format); }

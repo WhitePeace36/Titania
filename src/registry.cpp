@@ -406,6 +406,7 @@ struct Registry {
      * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
      * hive's files (settle) */
     uint64_t *gen = nullptr;
+    bool gen_shut = false;               /* registry.gen could not be opened: other processes may have it */
     struct Hive {
         uint64_t seen_gen = 0;           /* gen[] when this process last caught up */
         int lock_fd = -1, ex_depth = 0, sh_depth = 0;
@@ -1344,8 +1345,8 @@ void hive_lock(int hive, bool exclusive)
         if (!exclusive && h.sh_depth) { h.sh_depth++; tt_nosuspend_enter(); return; }
         bool none = false;
         int fd = lock_fd(hive, &none), err = fd < 0 ? errno : 0;
-        /* no lock file: nobody is writing. This process could be the first, if only the directory is not writable (EACCES) */
-        if (none && !(exclusive && err == EACCES)) err = 0;
+        /* no lock file: nobody is writing. A change fails with the reason there can be none: the files could be writable nevertheless */
+        if (none && !exclusive) err = 0;
         if (fd >= 0) {
             int op = exclusive ? LOCK_EX : LOCK_SH;
             err = try_flock(h, fd, op);
@@ -1373,7 +1374,7 @@ void hive_lock(int hive, bool exclusive)
                 tt_nosuspend_leave();
             }
         }
-        if (err && err != h.lock_err) tt_log("registry: cannot lock %s: %s\n", hive_path(hive).c_str(), strerror(err));
+        if (err && err != h.lock_err && !none) tt_log("registry: cannot lock %s: %s\n", hive_path(hive).c_str(), strerror(err));
         h.lock_err = err;
         if (exclusive) {
             pthread_mutex_lock(&h.compact_mu);
@@ -1536,12 +1537,17 @@ void reload(int hive)
 void map_gen()
 {
     int fd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    reg.gen_shut = fd < 0;
     if (fd < 0) return;
     void *m = tt_fd_fill(fd, 4096) ? mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     close(fd);
     if (m == MAP_FAILED) return;
-    for (auto &h : reg.hv) h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
     __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
+    if (reg.loaded) { bump(0); bump(1); }   /* this process's changes until now */
+    for (auto &h : reg.hv) {
+        h.seen_gen = ~UINT64_C(0);   /* what the counters stand for has not been looked at yet */
+        h.log_new = true;            /* nor whether a compaction died that left no mark (settle) */
+    }
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) start_watcher();
 }
 /* apply what other processes logged since we last looked (hive lock held) */
@@ -1749,6 +1755,8 @@ bool compact(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     if (h.lock_err || h.load_err) return false;
+    if (!reg.gen && reg.gen_shut) return false;   /* dying between the renames it could leave no mark for those that have registry.gen */
+    if (h.log_ro && access(tt_prefix, W_OK)) return false;   /* (each refused change would try) */
     u16 root_name = hive_root(hive)->name;
     std::string path = hive_path(hive);
     std::string lpath = log_path(hive);
@@ -6197,13 +6205,13 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
     if (stored_name) *stored_name = v->name;
     return ERROR_SUCCESS;
 }
-/* NtQueryMultipleValueKey: several values at once, none changing in between */
 /* NtSaveKey(Ex) (src/ntdll.cpp) */
 LONG tt_reg_key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> *out)
 {
     TT_REG_CALL;
     return key_bytes(h, format, *out);
 }
+/* NtQueryMultipleValueKey: several values at once, none changing in between */
 LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data)
 {
     TT_REG_CALL;

@@ -60,7 +60,10 @@ if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
     step tiny; still_full tiny
     step kept
     [ "$app" = "$(cksum <"$4/f/app.dat")" ] || { fail=1; echo "a failed save changed the application hive"; }
-    rm "$4/fill" "$4/f/new.dat"
+    # NtSaveKey with room for a part of the hive: the code, and no part of it stays
+    truncate -s -65536 "$4/fill"; ask 9 "Sb Z:$4/f/nt.dat" c000007f
+    [ -e "$4/f/nt.dat" ] && [ ! -s "$4/f/nt.dat" ] || { fail=1; echo "NtSaveKey on a full disk left $(stat -c %s "$4/f/nt.dat") bytes"; }
+    rm "$4/fill" "$4/f/new.dat" "$4/f/nt.dat"
     step free
     step small-check "${n:-x}"
     quit 9; quiet
@@ -71,7 +74,12 @@ if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
         [ $l = with ] || rm "$TITANIA_PREFIX"/*.reg.lock
         mount --bind "$TITANIA_PREFIX" "$TITANIA_PREFIX" && mount -o remount,ro,bind "$TITANIA_PREFIX" || { fail=1; echo "$what: mount"; }
         serve 9; ask 9 "su New" 13; ask 9 "gu Old" 1; ask 9 "gu New" e0000002; ask 9 "sm New" 13; ask 9 "gm Old" 1
-        ask 9 Fu 0; ask 9 "du Sub" 13; ask 9 "Su Z:$4/f/saved.dat" 0; ask 9 Wu 0; step base
+        ask 9 Fu 0; ask 9 "du Sub" 13; ask 9 "Su Z:$4/f/saved.dat" 0; ask 9 Wu 0
+        step base; ! grep 'cannot \(lock\|read\)' "$T/err" || fail=1
+        if [ $l = without ]; then   # no lock file can be made: a log that is writable all the same is not written without
+            f="$TITANIA_PREFIX/user.reg.log"; mount --bind "$f" "$f" && mount -o remount,rw,bind "$f" || { fail=1; echo "$what: mount"; }
+            serve 8; ask 8 "su Unlocked" 13; quit 8; umount -l "$f"
+        fi
         # writable again while the process runs: its changes are saved, reach the others, and theirs reach its watch
         mount -o remount,rw,bind "$TITANIA_PREFIX"; ask 9 "su Later" 0; ask 9 "sm Later" 0; ask 9 "wu" 0; step get Later
         serve 8; ask 8 "gm Later" 1; ask 9 "su Newer" 0; ask 8 "gu Newer" 1
@@ -105,6 +113,7 @@ fresh() {
     done
 }
 
+rchar() { sed -n 's/^rchar: //p' /proc/$1/io; }
 mark() { od -An -tu8 -j$1 -N8 "$TITANIA_PREFIX/registry.gen" | tr -d ' '; }   # 24 system.reg's, 32 user.reg's: a compaction is replacing the files
 # compacting u|m: a process ($grow) in a compaction, held between its two renames for as long as $T/on exists. It has the lock:
 # until it is killed no other one, a service that starts for instance, can finish the compaction and clear the mark
@@ -134,13 +143,22 @@ if [ "$(id -u)" != 0 ]; then for l in with without; do
     chmod a-w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
     serve 8; ask 8 "su New" 5; ask 8 "gu Logged" 1; ask 8 "gu New" e0000002; ask 8 "sm New" 5
     ask 8 Fu 0; ask 8 "du Sub" 5; ask 8 "Su Z:$T/f/saved.dat" 0; step base
-    ! grep 'cannot read' "$T/err" || fail=1
+    ! grep 'cannot \(lock\|read\)' "$T/err" || fail=1
     : >"$T/on"; serve 9 $faults REGFAULT=n:.reg.lock; ask 9 "gu Logged" 1
     chmod u+w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
     # writable again while the processes run (9: with NFS's locks)
     ask 8 "su Later" 0; ask 8 "sm Later" 0; ask 9 "su Nfs" 0; ask 9 "sm Nfs" 0; ask 8 "gm Nfs" 1; quit 8; quit 9; rm "$T/on"
     step get Later; step get Nfs; step base
-done; fi
+done
+# its log is of an earlier boot: a refused change does not try the compaction that is due
+what="no write access, old log"; fresh; step set Logged; S="$TITANIA_PREFIX/system.reg"
+sed -i '1s/^\(TITANIA REGLOG 1 [0-9]*\) .*/\1 00000000-0000-0000-0000-000000000000/' "$S.log"
+chmod a-w "$TITANIA_PREFIX" "$TITANIA_PREFIX"/*.reg*
+serve 8; ask 8 "sm New" 5; was=$(rchar $pid8); for i in $(seq 20); do ask 8 "sm New$i" 5; done; now=$(rchar $pid8)
+[ $((now - was)) -lt $((5 * $(stat -c %s "$S"))) ] || { fail=1; echo "$what: 20 refused changes read $((now - was)) bytes"; }
+chmod u+w "$TITANIA_PREFIX"; ask 8 "sm Folder" 0   # (it is enough that a new log can be made)
+chmod u+w "$TITANIA_PREFIX"/*.reg*; ask 8 "sm Later" 0; quit 8; serve 8; ask 8 "gm Folder" 1; ask 8 "gm Later" 1; ask 8 "gm Old" 1; quit 8
+fi
 
 # a compaction killed between the new snapshot and its log: a process that runs on must not write to the old log
 # ("files": the state it leaves, made by hand; "kill": a process that is killed there)
@@ -164,6 +182,18 @@ for how in files kill; do
     step get After; step base; [ $how = files ] || step get Before   # (the file made by hand lacks it)
     [ "$(mark 32)" = 0 ] || { fail=1; echo "$how: the mark of the dead compaction stays"; }
 done
+
+# a process that could not open registry.gen at first. Its changes until then reach the others' watches once it can; a compaction
+# that died without a mark is found and finished; it compacts nothing itself, for it could leave no mark
+what="registry.gen comes late"; fresh; U="$TITANIA_PREFIX/user.reg"; epoch() { sed -n 's/^TITANIA REGISTRY 1 //p' "$U"; }
+: >"$T/on"; e=$(epoch); env $faults REGFAULT=o:registry.gen:24 "$R" "$EXE" grow u >/dev/null 2>&1
+[ "$(epoch)" = "$e" ] || { fail=1; echo "$what: a compaction without a mark"; }
+serve 8 $faults REGFAULT=o:registry.gen:24; serve 9
+ask 9 Wu 0; ask 8 "su Early" 0; tell 9 wu; sleep 0.5; rm "$T/on"; ask 8 "gu Old" 1; expect 9 wu 0; ask 9 "gu Early" 1; quit 8; quit 9
+fresh; U="$TITANIA_PREFIX/user.reg"; : >"$T/on"; serve 8 $faults REGFAULT=o:registry.gen:24; ask 8 "su Before" 0; e=$(epoch)
+sed "1s/^TITANIA REGLOG 1 $e /TITANIA REGLOG 1 $((e + 1)) /" "$L" >"$L.new"
+sed "s/^TITANIA REGISTRY 1 $e\$/TITANIA REGISTRY 1 $((e + 1))/; s/^#titania-epoch=$e\$/#titania-epoch=$((e + 1))/" "$U" >"$U.n" && mv "$U.n" "$U"
+rm "$T/on"; ask 8 "su After" 0; step get After; step get Before; step base; quit 8
 
 # a log that cannot be read is not replaced by a new one (as root it can always be read)
 if [ "$(id -u)" != 0 ]; then
@@ -212,7 +242,6 @@ quit 8; quit 9; serve 8; ask 8 "X Z:$T/f/x.dat" 0
 for v in One Two Three Four Old; do ask 8 "gx $v" 1; done
 ask 8 "dx Sub" 2; ask 8 "dx KeyWithALongNameThatStays" 2; quit 8
 # a log that cannot be read while the snapshot can: no query parses the snapshot
-rchar() { sed -n 's/^rchar: //p' /proc/$1/io; }
 what="queries without the log"; fresh; serve 9; ask 9 "sm First" 0; : >"$T/on"; serve 8 $faults REGFAULT=o:system.reg.log:5
 was=$(rchar $pid8); ask 8 "qm Old" 0; now=$(rchar $pid8); size=$(stat -c %s "$TITANIA_PREFIX/system.reg")
 [ $((now - was)) -lt $((50 * size)) ] || { fail=1; echo "$what: 500 queries read $((now - was)) bytes, the snapshot has $size"; }

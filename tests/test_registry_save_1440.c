@@ -263,8 +263,8 @@ static void serve(void)
     while (fgets(line, sizeof line, stdin)) {
         a[0] = 0;
         if (sscanf(line, "%15s %559[^\r\n]", c, a) < 1) continue;
-        /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, x: as HKU\TTX, a: the application hive */
-        k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : c[1] == 'x' ? open_k(HKEY_USERS, "TTX") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
+        /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, x: as HKU\TTX, b: HKCU's big key, a: the application hive */
+        k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : c[1] == 'x' ? open_k(HKEY_USERS, "TTX") : c[1] == 'b' ? open_k(HKEY_CURRENT_USER, "Software\\TTBig") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
         if (*c == 's' || *c == 't') r = set_dw(k, a, *c == 's' ? 1 : 2);
         else if (*c == 'n') { WCHAR n[8] = { a[0] }; struct { USHORT l, m; const WCHAR *b; } us = { 2, 4, n }; r = nt_set(k, &us, 0, REG_BINARY, big, 4); }
         else if (*c == 'g') r = (LONG)get_dw(k, a);
