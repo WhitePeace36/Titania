@@ -455,6 +455,7 @@ int main(int argc, char **argv)
     if (!a) { printf("COMLOCAL FAILED (no server)\n"); return 1; }
     LONG v = 0, pid = 0, tid = 0;
     CHECK_HR(ITestAuto_Add(a, 2, 40, &v), S_OK); CHECK(v == 42);
+    CHECK_HR(CoAllowSetForegroundWindow((IUnknown *)a, NULL), S_OK);   /* the proxy of another process's object */
     CHECK_HR(ITestAuto_get_Pid(a, &pid), S_OK); CHECK(pid && (DWORD)pid != GetCurrentProcessId());
     CHECK_HR(ITestAuto_Thread(a, &tid), S_OK); CHECK(tid && (DWORD)tid != GetCurrentThreadId());
     BSTR s1 = SysAllocString(L"out-of-"), s2 = SysAllocString(L"process"), r = NULL;

@@ -13,6 +13,7 @@
 #include "istream.h"
 #include "shell32_ns.h"
 #include "lnk.h"
+#include "orpc.h"
 #include "fingerprint.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -2341,11 +2342,11 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
         ft->Release();
         return hr;
     }
-    /* a proxy has IForegroundTransfer on Windows; Titania's (the only objects with IClientSecurity) have not, and
-     * their server needs no permission */
-    static const GUID IID_IClientSecurity_ = { 0x0000013D, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-    tt::IUnknown *proxy = nullptr;
-    if (unk->QueryInterface(IID_IClientSecurity_, (void **)&proxy) >= 0 && proxy) { proxy->Release(); return 0; }
+    /* a proxy has IForegroundTransfer on Windows; Titania's proxies and own objects have not, and need no permission */
+    DWORD pid;
+    uint64_t oid;
+    void *vtbl = nullptr, *qi = nullptr;
+    if (orpc::is_proxy(unk, &pid, &oid) || (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi))) return 0;
     return hr < 0 ? hr : E_INVALIDARG_;
 }
 /* RoGetAgileReference: wraps an interface pointer for cross-apartment resolution via real COM marshaling. */
