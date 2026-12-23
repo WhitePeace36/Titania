@@ -9446,3 +9446,17 @@ src/wmi.cpp                   ^test_reg_lists_1440\b
 src/registry.cpp              ^test_reg_lists_1440\b
 src/shlwapi_reg.cpp           ^test_reg_lists_1440\b
 tests/test_reg_lists_1440.c   ^test_reg_lists_1440\b
+# test_small_batch2_1440 (and tests/small_batch2.sh: the boot's auto-start services); --check-exports also checks the table gen/sort_peek_table.py sorts
+src/orpc_types.cpp             ^test_small_batch2_1440\b
+src/taskschd*.cpp              ^test_small_batch2_1440\b
+src/taskschd.h                 ^test_small_batch2_1440\b
+src/util/time64.h              ^test_small_batch2_1440\b
+src/mfsource.cpp               ^test_small_batch2_1440\b
+src/powrprof.cpp               ^test_small_batch2_1440\b
+src/d3dkmt.cpp                 ^test_small_batch2_1440\b
+src/quartz.cpp                 ^test_small_batch2_1440\b
+src/opengl.cpp                 ^test_small_batch2_1440\b
+gen/sort_peek_table.py         ^test_small_batch2_1440\b
+tests/small_batch2.sh          ^test_small_batch2_1440\b
+tests/test_small_batch2_1440.c ^test_small_batch2_1440\b
+src/util/time64.h              ^(tasksched|wave_1151_fuzz_parsers_3|com_task_wmi_619)\b
