@@ -459,7 +459,7 @@ chain passes it). So the program's handler around the API call is reached, `__fi
 way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
 cost (a CFI walk) is the exception's. An exception that ends below the next API pays none either: every handler, filter
 and `__finally` call notes where its host stack began (`dstack_low`), and a stop there needs no walk (test:
-`TitaniaSehGuardTest(NULL, NULL, 0x7E570004)` counts them). A walk may touch a new stack page: the fault handler grows the
+`TitaniaSehGuardTest(NULL, NULL, 0x7E570005)` counts them). A walk may touch a new stack page: the fault handler grows the
 stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
 
 - **The handler is reached**: the default.
@@ -474,14 +474,17 @@ What a builtin holds across a callback must go back when an exception or a longj
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
 guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
 nobody reports (`__builtin_longjmp`) leaves entries behind. The thread's next unwind past their frames runs the undo
-entries, and so does a list that gets long, inside the constructor of a new entry: give it a function that reads the value
-to put back, and make the entry before the change. A guard or a dispatcher context counts only while the object on the stack
+entries, and so does the next entry, inside its constructor: give it a function that reads the value to put back, and make
+the entry before the change. What another thread waits for is a `tt::SharedUndo`: on i386 it pushes a registration record,
+because longjmp of Microsoft's static C runtime calls RtlUnwind only when fs:0 changed since setjmp. An unwind that met only
+such records undoes their calls and nothing further up: the frame it lands in is not known. A guard or a dispatcher context counts only while the object on the stack
 still names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
 Look at the recorded rows before you put something back: Windows leaves some state behind (RichEdit's ENM_CHANGE mask, the
-playing mark of a DC). A close that waits until such calls are over (`mmioClose`, `acmDriverRemove`,
+playing mark of a DC, a synchronous WinHTTP request's reference). A close that waits until such calls are over (`acmDriverRemove`,
 `CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand), and a call that refuses while one is in progress,
 first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
-of them frees the object (`acmDriverRemove` refuses inside the driver). A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for.
+of them frees the object (`acmDriverRemove` refuses inside the driver, except in DRV_DISABLE and DRV_FREE). `mmioClose` waits
+for nobody (recorded): the last call that leaves the file frees it. A thread that ends in the call runs only the entries made with `at_end`, the ones others wait for.
 
 Near the end of the stack the search uses up the last pages itself, and the fault handler makes the overflow pending: the
 return address into the program becomes a page that cannot be executed. Whoever reads return addresses (unwinders, stack
