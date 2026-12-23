@@ -55,9 +55,9 @@ __asm__(".pushsection .text\n.globl tt_peek_word\n.type tt_peek_word,@function\n
 static inline __attribute__((always_inline)) bool peek_inline(const size_t *a, size_t *out)
 {
     size_t v;
-    __asm__ goto("1: mov (%1), %0\n"
+    __asm__ goto("1: mov %1, %0\n"
                  ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=r"(v) : "r"(a) : "memory" : fault);
+                 : "=r"(v) : "m"(*a) : "memory" : fault);
 #ifdef __SANITIZE_THREAD__
     v = __atomic_load_n(a, __ATOMIC_ACQUIRE);
 #endif
@@ -1444,6 +1444,7 @@ static bool lfh_mag_scattered(lfh_mag *m)
  * thread fill all 64 classes), and up to 768 or 96 KiB when it uses the class much. All caches of a thread together grow by
  * at most LFH_TC_GROW from there. */
 struct lfh_tcache {
+    void **top[LFH_NCLASSES], **end[LFH_NCLASSES];   /* the magazine in use: behind its last slot, and its cap (lfh_tc_use; a lock may have filled it beyond that) */
     lfh_mag *mag[LFH_NCLASSES], *spare[LFH_NCLASSES];
     uint8_t *fresh[LFH_NCLASSES], *fresh_end[LFH_NCLASSES];
     uint16_t want[LFH_NCLASSES];   /* how many slots it takes at once: 0 before its first block of the class, then 1, 2, 4 ... */
@@ -1451,6 +1452,23 @@ struct lfh_tcache {
     unsigned trim_at;
     xheap *heap;
 };
+/* m is the class's magazine in use. The word before its first slot is NULL: that is how lfh_tc_pop finds it empty */
+static inline void lfh_tc_use(lfh_tcache *tc, unsigned ci, lfh_mag *m)
+{
+    static_assert(offsetof(lfh_mag, slot) == offsetof(lfh_mag, next) + sizeof m->next);
+    if (m->next) m->next = NULL;   /* (lfh_mag_none is all threads': not written) */
+    tc->mag[ci] = m;
+    tc->top[ci] = m->slot + m->n;
+    tc->end[ci] = m->slot + m->cap;
+}
+/* the magazine in use with its n, which is not kept up to date; lfh_tc_use after a change to it */
+static inline lfh_mag *lfh_tc_mag(lfh_tcache *tc, unsigned ci)
+{
+    lfh_mag *m = tc->mag[ci];
+    uint32_t n = (uint32_t)(tc->top[ci] - m->slot);
+    if (m->n != n) m->n = n;
+    return m;
+}
 static const unsigned LFH_TC_PRIV = 4;
 static const uint32_t LFH_TC_GROW = 1u << 20;
 static __thread lfh_tcache *lfh_tc_p;                   /* the process heap's */
@@ -1486,7 +1504,7 @@ static void lfh_tc_clear(lfh_tcache *tc)
     for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) {
         lfh_mag_free(tc->mag[ci]);
         if (tc->spare[ci] != tc->mag[ci]) lfh_mag_free(tc->spare[ci]);
-        tc->mag[ci] = tc->spare[ci] = &lfh_mag_none;
+        lfh_tc_use(tc, ci, tc->spare[ci] = &lfh_mag_none);
         tc->fresh[ci] = tc->fresh_end[ci] = NULL;
         lfh_tc_want(tc, ci, 0);
     }
@@ -1528,7 +1546,7 @@ static lfh_tcache *lfh_tc_new(void)
 {
     lfh_tcache *tc = (lfh_tcache *)calloc(1, sizeof *tc);
     if (!tc) return NULL;
-    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) tc->mag[ci] = tc->spare[ci] = &lfh_mag_none;
+    for (unsigned ci = 0; ci < LFH_NCLASSES; ci++) lfh_tc_use(tc, ci, tc->spare[ci] = &lfh_mag_none);
     pthread_once(&lfh_tc_once, lfh_tc_key_init);
     pthread_setspecific(lfh_tc_key, tc);   /* (any value: lfh_tc_thread_end takes all of the thread's caches) */
     return tc;
@@ -1784,7 +1802,9 @@ static void lfh_tc_flush(xheap *h, lfh_tcache *tc, bool slots, bool heap_locked,
             tc->fresh[ci] = tc->fresh_end[ci] = NULL;
         }
         if (slots) {
-            lfh_return_mag(c, tc->mag[ci], &dead);
+            lfh_mag *m = lfh_tc_mag(tc, ci);
+            lfh_return_mag(c, m, &dead);
+            lfh_tc_use(tc, ci, m);
             lfh_return_mag(c, tc->spare[ci], &dead);
         }
     }
@@ -1831,10 +1851,11 @@ static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
     if (!ci && __atomic_load_n(&h->lfh->npool, __ATOMIC_RELAXED) > LFH_POOL_MIN) lfh_unmap_slabs(lfh_pool_slabs(h->lfh, NULL));   /* (when no slab empties any more) */
     if (ci == but) return;
     lfh_class *c = &h->lfh->cls[ci];
-    lfh_mag *m = tc->mag[ci], *sp = tc->spare[ci];
+    lfh_mag *m = lfh_tc_mag(tc, ci), *sp = tc->spare[ci];
     lfh_slab *dead = NULL;
     if (m->n + sp->n && m->n + sp->n == tc->trim_n[ci]) {
         lfh_return_mag(c, m, &dead);
+        lfh_tc_use(tc, ci, m);
         lfh_return_mag(c, sp, &dead);
         if (tc->want[ci] > lfh_mag_min(ci)) lfh_tc_want(tc, ci, lfh_mag_min(ci));
     }
@@ -1906,7 +1927,7 @@ static WINAPI __attribute__((noinline, cold)) void *lfh_alloc_refill(lfh_tcache 
         lfh_tc_grow(tc, ci);
         want = tc->want[ci];
         if (want > 1 && tc->mag[ci]->room != lfh_tc_magcap(tc, ci) && !(want >= lfh_mag_min(ci) && __atomic_load_n(&c->depot, __ATOMIC_RELAXED)))
-            if (lfh_mag *m = lfh_mag_new(lfh_tc_magcap(tc, ci), ci)) { lfh_mag_free(tc->mag[ci]); tc->mag[ci] = m; }
+            if (lfh_mag *m = lfh_mag_new(lfh_tc_magcap(tc, ci), ci)) { lfh_mag_free(tc->mag[ci]); lfh_tc_use(tc, ci, m); }
         if (want > 1 && tc->mag[ci]->room >= want) { room = want; slots = tc->mag[ci]->slot; }
     }
 retry:
@@ -1924,8 +1945,9 @@ retry:
         pthread_mutex_unlock(&c->lock);
         lfh_mag_free(tc->mag[ci]);
         m->cap = lfh_mag_min(ci);
-        tc->mag[ci] = m;
-        return lfh_hand_out(m->slot[--m->n], n, zero);
+        void *p = m->slot[--m->n];
+        lfh_tc_use(tc, ci, m);
+        return lfh_hand_out(p, n, zero);
     }
     if (!c->avail_head && c->empty_spare) {
         lfh_avail_push(c, c->empty_spare);
@@ -1949,7 +1971,7 @@ retry:
     pthread_mutex_unlock(&c->lock);
     if (got && (got = lfh_drop_live(slots, got))) p = slots[got - 1];
     if (p) {
-        if (got) { if (slots != &one) tc->mag[ci]->n = got - 1; }
+        if (got) { if (slots != &one) tc->top[ci] = slots + got - 1; }
         else if (run > 1) { tc->fresh[ci] = (uint8_t *)p + c->stride; tc->fresh_end[ci] = (uint8_t *)p + (size_t)run * c->stride; }
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         if (tc) lfh_trim(h, tc, ci);
@@ -2024,13 +2046,15 @@ static WINAPI __attribute__((noinline)) void *lfh_alloc_one(xheap *h, unsigned c
 static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
 {
     if (tc) {
-        lfh_mag *m = tc->spare[ci], *e = tc->mag[ci];
+        lfh_mag *m = tc->spare[ci], *e = lfh_tc_mag(tc, ci);
         if (e->cap > 16) e->cap = lfh_mag_min(ci);   /* what is freed next may be from anywhere */
         if (m->n) {
+            void *p = m->slot[--m->n];
             tc->spare[ci] = e;
-            tc->mag[ci] = m;
-            return lfh_hand_out(m->slot[--m->n], n, zero);
+            lfh_tc_use(tc, ci, m);
+            return lfh_hand_out(p, n, zero);
         }
+        lfh_tc_use(tc, ci, e);
         uint8_t *p = tc->fresh[ci];
         if (p != tc->fresh_end[ci]) {
             tc->fresh[ci] = p + lfh_recip_tbl.e[ci].stride;
@@ -2040,30 +2064,41 @@ static WINAPI TT_NOSP __attribute__((noinline)) void *lfh_alloc_slow(lfh_tcache 
     return lfh_alloc_refill(tc, h, ci, n, zero);
 }
 
-static TT_AI void *lfh_alloc_from(lfh_tcache *tc, xheap *h, size_t n, bool zero)
+/* the block's magic word (the caller has seen it there) goes: of two frees of it only one gets here */
+static TT_AI bool lfh_claim(void *p) { return __builtin_expect(__atomic_exchange_n(&((size_t *)p)[-1], (size_t)0, __ATOMIC_ACQ_REL) != 0, 1); }
+/* a slot from the magazine in use (NULL: it is empty), and a freed block into it (false: it is full, or the block is no live one) */
+static TT_AI void *lfh_tc_pop(lfh_tcache *tc, unsigned ci)
 {
-    unsigned ci = lfh_class_of(n);
-    if (__builtin_expect(tc != NULL, 1)) {
-        lfh_mag *m = tc->mag[ci];
-        uint32_t k = m->n;
-        if (__builtin_expect(k != 0, 1)) {
-            void *p = m->slot[k - 1];
-            m->n = k - 1;
-            return lfh_hand_out(p, n, zero);
-        }
-    }
+    void **t = tc->top[ci] - 1, *p = *t;
+    if (__builtin_expect(p != NULL, 1)) tc->top[ci] = t;
+    return p;
+}
+static TT_AI bool lfh_tc_push(lfh_tcache *tc, unsigned ci, void *p)
+{
+    void **t = tc->top[ci];   /* (loaded before the locked instruction, which nothing behind it can pass) */
+    if (__builtin_expect(t >= tc->end[ci], 0) || !lfh_claim(p)) return false;
+    *t = p;
+    tc->top[ci] = t + 1;
+    return true;
+}
+static TT_AI void *lfh_alloc_from(lfh_tcache *tc, xheap *h, unsigned ci, size_t n, bool zero)
+{
+    if (__builtin_expect(tc != NULL, 1))
+        if (void *p = lfh_tc_pop(tc, ci)) return lfh_hand_out(p, n, zero);
     return lfh_alloc_slow(tc, h, ci, n, zero);
 }
 /* (another thread's HeapLock does not hold a private heap's slots, as on Windows: wave_1330) */
 static WINAPI __attribute__((noinline)) void *lfh_alloc_private(xheap *h, size_t n, bool zero)
 {
+    const unsigned ci = lfh_class_of(n);
     lfh_tcache *tc = lfh_tc_private(h);
-    return __builtin_expect(tc != NULL, 1) ? lfh_alloc_from(tc, h, n, zero) : lfh_alloc_one(h, lfh_class_of(n), n, zero);
+    return __builtin_expect(tc != NULL, 1) ? lfh_alloc_from(tc, h, ci, n, zero) : lfh_alloc_one(h, ci, n, zero);
 }
 /* ph: the process heap */
 static TT_AI void *lfh_alloc_process(xheap *ph, size_t n, bool zero)
 {
-    return lfh_alloc_from(__builtin_expect(!__atomic_load_n(&ph->owner, __ATOMIC_ACQUIRE), 1) ? lfh_tc_p : NULL, ph, n, zero);
+    const unsigned ci = lfh_class_of(n);   /* (before the cache is loaded: i386 has no register to keep both) */
+    return lfh_alloc_from(__builtin_expect(!__atomic_load_n(&ph->owner, __ATOMIC_ACQUIRE), 1) ? lfh_tc_p : NULL, ph, ci, n, zero);
 }
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
@@ -2075,7 +2110,7 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
     int heap_locked = 0;   /* xh_held */
     lfh_slab *dead = NULL;
     if (claimed && tc) {
-        lfh_mag *m = tc->mag[ci], *e = tc->spare[ci];
+        lfh_mag *m = lfh_tc_mag(tc, ci), *e = tc->spare[ci];
         const uint32_t room = m->room;
         if (m->n && lfh_mag_scattered(m)) {
             lfh_return_mag(c, m, &dead);
@@ -2083,6 +2118,7 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
         } else if (m->n && m->n == m->cap && m->n < room) {
             m->cap = 2 * m->n < room ? 2 * m->n : room;
             m->slot[m->n++] = p;
+            lfh_tc_use(tc, ci, m);
             return 0;
         } else {   /* it is full (or as a lock filled it), or none: the second one is next */
             if (e->n) {
@@ -2095,9 +2131,10 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
                 if (lfh_mag *b = lfh_mag_new(r, ci)) { lfh_mag_free(e); e = b; }
             if (e->room) e->cap = lfh_mag_min(ci);
             tc->spare[ci] = m;
-            tc->mag[ci] = m = e;
+            m = e;
         }
         if (m->room) { m->slot[m->n++] = p; p = NULL; }
+        lfh_tc_use(tc, ci, m);
         lfh_trim(h, tc, ci);
         if (dead) lfh_retire_slabs_ctx(h, dead, false, false);
         if (!p) return 0;
@@ -2112,13 +2149,10 @@ retry:
         goto retry;
     }
     c->nlocks++;
-    if (!claimed) {
-        size_t exp = heap_magic(p);
-        if (!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            pthread_mutex_unlock(&c->lock);
-            if (heap_locked) xh_leave(h, (xh_held)heap_locked);
-            return ERROR_INVALID_PARAMETER;
-        }
+    if (!claimed && !lfh_claim(p)) {
+        pthread_mutex_unlock(&c->lock);
+        if (heap_locked) xh_leave(h, (xh_held)heap_locked);
+        return ERROR_INVALID_PARAMETER;
     }
     lfh_return_slot_locked(c, p, &dead);
     pthread_mutex_unlock(&c->lock);
@@ -2132,19 +2166,8 @@ retry:
 
 static TT_AI DWORD lfh_free_to(lfh_tcache *tc, xheap *h, void *p, unsigned ci)
 {
-    size_t exp = heap_magic(p);
-    if (__builtin_expect(!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 0))
-        return ERROR_INVALID_PARAMETER;
-    if (__builtin_expect(tc != NULL, 1)) {
-        lfh_mag *m = tc->mag[ci];
-        uint32_t k = m->n;
-        if (__builtin_expect(k < m->cap, 1)) {
-            m->slot[k] = p;
-            m->n = k + 1;
-            return 0;
-        }
-    }
-    return lfh_free_slow(tc, h, p, ci, true);
+    if (__builtin_expect(tc && lfh_tc_push(tc, ci, p), 1)) return 0;
+    return lfh_claim(p) ? lfh_free_slow(tc, h, p, ci, true) : ERROR_INVALID_PARAMETER;
 }
 static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to(lfh_tc_private(h), h, p, ci); }
 static TT_AI DWORD lfh_free(void *p, lfh_slab *s)
@@ -2583,10 +2606,10 @@ static TT_AI bool lfh_valid_slot(const void *p, lfh_slab **out_slab)
     uintptr_t start = (uintptr_t)s + LFH_SLAB_HDR + LFH_SLOT_HDR;
     if ((uintptr_t)p < start) return false;
     uint32_t off = (uint32_t)((uintptr_t)p - start);
-    uint32_t ci = s->cls, stride = s->stride, cap = s->capacity;
+    uint32_t ci = s->cls, stride = s->stride;
     if (__builtin_expect(ci >= LFH_NCLASSES || stride != lfh_recip_tbl.e[ci].stride, 0)) return false;
     uint32_t q = (uint32_t)(((uint64_t)off * lfh_recip_tbl.e[ci].recip) >> 32);
-    if (q * stride != off || q >= cap) return false;
+    if (q * stride != off || q >= s->capacity) return false;
     if (out_slab) *out_slab = s;
     return true;
 }
