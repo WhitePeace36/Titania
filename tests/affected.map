@@ -9290,3 +9290,10 @@ src/process_suspend.cpp        ^test_stack_growth_1440\b
 src/unixlib.dynlist            ^test_stack_growth_1440\b
 src/kernel32_vm.cpp            ^test_stack_growth_1440\b
 tests/test_stack_growth_1440.c ^test_stack_growth_1440\b
+src/seh.cpp                    ^(test_context_flags_1440|wave_916|wave_905)\b
+src/seh32.cpp                  ^test_context_flags_1440\b
+src/seh_asm.S                  ^(test_context_flags_1440|wave_916|wave_905)\b
+src/process_suspend.cpp        ^test_context_flags_1440\b
+src/misc.cpp                   ^test_context_flags_1440\b
+src/ntdll_thread.cpp           ^test_context_flags_1440\b
+tests/test_context_flags_1440.c ^test_context_flags_1440\b

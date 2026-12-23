@@ -1301,11 +1301,14 @@ struct tt_jump_buffer {
     M128A Xmm[10];
 };
 static DWORD host_mxcsr_mask = 0xFFBFu;   /* CPU's MXCSR_MASK from fxsave in tt_seh_init (default SSE2 safe mask) */
-static void sanitize_fp_state(CONTEXT *c)
+/* live: the program's XMM registers and MXCSR at the call's entry (seh_asm.S), for a context without
+ * CONTEXT_FLOATING_POINT (bug: XMM6-15 as the runtime's own code had left them) */
+static void sanitize_fp_state(CONTEXT *c, const CONTEXT *live)
 {
     if ((c->ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT) {
         alignas(16) uint8_t fx[512] = {};
         __asm__ volatile("fxsave %0" : "=m"(fx));
+        if (live) { memcpy(fx + 24, &live->MxCsr, 4); memcpy(fx + 160, live->FltSave.XmmRegisters, 256); }
         memcpy(&c->FltSave, fx, sizeof fx);
         uint32_t m = 0; memcpy(&m, fx + 24, 4);
         c->MxCsr = m & host_mxcsr_mask;
@@ -1328,21 +1331,20 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, 
 /* ymmh: the YMM upper halves to load (tt_xstate_ymm_in), NULL: they stay as they are */
 /* Restore from an already-validated, 16-byte-aligned private local CONTEXT (`sc`), avoiding a second
  * 1,232-byte memcpy on NtContinue while keeping `orig_ctx` for longjmp writeback and LdrInitializeThunk checks. */
-static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT *orig_ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live_gp = nullptr)
+static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT *orig_ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false)
 {
     CONTEXT &safe_ctx = *sc;
     CONTEXT *ctx = orig_ctx;
     bool is_longjmp = rec && rec->ExceptionCode == STATUS_LONGJUMP_ && rec->NumberParameters >= 1 && rec->ExceptionInformation[0];
     if (!is_longjmp && live_gp && (safe_ctx.ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) {
-        safe_ctx.Rax = live_gp->Rax; safe_ctx.Rcx = live_gp->Rcx; safe_ctx.Rdx = live_gp->Rdx; safe_ctx.Rbx = live_gp->Rbx;
-        safe_ctx.Rbp = live_gp->Rbp; safe_ctx.Rsi = live_gp->Rsi; safe_ctx.Rdi = live_gp->Rdi;
-        safe_ctx.R8  = live_gp->R8;  safe_ctx.R9  = live_gp->R9;  safe_ctx.R10 = live_gp->R10; safe_ctx.R11 = live_gp->R11;
-        safe_ctx.R12 = live_gp->R12; safe_ctx.R13 = live_gp->R13; safe_ctx.R14 = live_gp->R14; safe_ctx.R15 = live_gp->R15;
+        safe_ctx.Rax = live->Rax; safe_ctx.Rcx = live->Rcx; safe_ctx.Rdx = live->Rdx; safe_ctx.Rbx = live->Rbx;
+        safe_ctx.Rbp = live->Rbp; safe_ctx.Rsi = live->Rsi; safe_ctx.Rdi = live->Rdi;
+        safe_ctx.R8  = live->R8;  safe_ctx.R9  = live->R9;  safe_ctx.R10 = live->R10; safe_ctx.R11 = live->R11;
+        safe_ctx.R12 = live->R12; safe_ctx.R13 = live->R13; safe_ctx.R14 = live->R14; safe_ctx.R15 = live->R15;
     }
     if (is_longjmp) {
         const tt_jump_buffer *jb = (const tt_jump_buffer *)(uintptr_t)rec->ExceptionInformation[0];
         if (jb) {
-            sanitize_fp_state(&safe_ctx);
             ctx->Rbx = safe_ctx.Rbx = jb->Rbx; ctx->Rsp = safe_ctx.Rsp = jb->Rsp; ctx->Rbp = safe_ctx.Rbp = jb->Rbp;
             ctx->Rsi = safe_ctx.Rsi = jb->Rsi; ctx->Rdi = safe_ctx.Rdi = jb->Rdi;
             ctx->R12 = safe_ctx.R12 = jb->R12; ctx->R13 = safe_ctx.R13 = jb->R13;
@@ -1355,8 +1357,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
             memcpy(&safe_ctx.FltSave.XmmRegisters[6], jb->Xmm, sizeof jb->Xmm);
             safe_ctx.FltSave.ControlWord = jb->FpCsr;
             safe_ctx.MxCsr = jb->MxCsr;
-            safe_ctx.FltSave.MxCsr = jb->MxCsr;
-            safe_ctx.ContextFlags |= CONTEXT_FLOATING_POINT;
+            safe_ctx.FltSave.MxCsr = jb->MxCsr;   /* loaded only with CONTEXT_FLOATING_POINT, as on Windows */
         }
     }
     tt_seh_frames_left((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
@@ -1410,7 +1411,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
         dispatch_exception(&av, &safe_ctx, false, false, NULL);
         tt_exit_process((int)STATUS_ACCESS_VIOLATION);
     }
-    sanitize_fp_state(&safe_ctx);
+    sanitize_fp_state(&safe_ctx, live);
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
@@ -1421,11 +1422,11 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
      * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
     tt_restore_context_iret(&safe_ctx, step_at_rip && (safe_ctx.EFlags & 0x100));
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live_gp = nullptr)
+static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false)
 {
     alignas(16) CONTEXT safe_ctx;
     memcpy(&safe_ctx, ctx, sizeof safe_ctx);
-    restore_context_local(&safe_ctx, ctx, rec, step_at_rip, ymmh, live_gp);
+    restore_context_local(&safe_ctx, ctx, rec, step_at_rip, ymmh, live, live_gp);
 }
 /* Classify a CONTEXT's XSTATE AVX payload matching ctx_xstate() validation:
  *  - Active:    valid CONTEXT_XSTATE covering AVX with Mask.AVX == 1 (out populated)
@@ -1466,13 +1467,13 @@ static const uint8_t *xstate_ymm_restore(const CONTEXT *c, uint8_t *out, NTSTATU
 }
 /* a CONTEXT_XSTATE context's YMM upper halves (the XSTATE behind its CONTEXT_EX) go back with it;
  * when XSTATE does not cover AVX (or is invalid), restore the caller's live YMM captured before any glibc vzeroupper. */
-extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+extern "C" WINAPI void __attribute__((noreturn)) tt_rtl_restore_context_c(CONTEXT *ctx, EXCEPTION_RECORD *rec, const CONTEXT *live)
 {
     alignas(16) uint8_t ymmh[256];
     NTSTATUS st = 0;
     const uint8_t *y = xstate_ymm_restore(ctx, ymmh, &st);
     if (!y) y = tt_xstate_raise_ymmh(ymmh);
-    restore_context(ctx, rec, false, y);
+    restore_context(ctx, rec, false, y, live);
 }
 extern "C" void __attribute__((noreturn)) tt_restore_context_ymm(CONTEXT *ctx, const uint8_t *ymmh)
 {
@@ -5432,7 +5433,7 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *
            (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
            (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx, got, hex);
 }
-static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller_gp, uintptr_t cur_sp)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
     alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE 1,232B memcpy/APCs (no libc vzeroupper yet) */
@@ -5442,7 +5443,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
-        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(&local_ctx, resume, sizeof local_ctx); ymmh = NULL; caller_gp = nullptr; }
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(&local_ctx, resume, sizeof local_ctx); ymmh = NULL; caller = nullptr; }
     }
     CONTEXT *prev_apc_ctx = nt_continue_apc_ctx;
     nt_continue_apc_ctx = &local_ctx;
@@ -5451,14 +5452,14 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     nt_continue_apc_ctx = prev_apc_ctx;
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue(&local_ctx);
-    restore_context_local(&local_ctx, &local_ctx, NULL, false, ymmh, caller_gp);
+    restore_context_local(&local_ctx, &local_ctx, NULL, false, ymmh, caller, caller != nullptr);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);
-extern "C" WINAPI NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller_gp, uintptr_t cur_sp)
+extern "C" WINAPI NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    return nt_continue_impl(ctx, alert != 0, false, caller_gp, cur_sp);
+    return nt_continue_impl(ctx, alert != 0, false, caller, cur_sp);
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -5466,7 +5467,7 @@ struct KCONTINUE_ARGUMENT_ {
     ULONGLONG Reserved[2];
 };
 static_assert(sizeof(KCONTINUE_ARGUMENT_) == 24, "KCONTINUE_ARGUMENT ABI size");
-extern "C" WINAPI NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller_gp, uintptr_t cur_sp)
+extern "C" WINAPI NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller, uintptr_t cur_sp)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
@@ -5483,7 +5484,7 @@ extern "C" WINAPI NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CO
     } else {
         test_alert = (ULONG_PTR)arg != 0;
     }
-    return nt_continue_impl(ctx, test_alert, deliver_apc, caller_gp, cur_sp);
+    return nt_continue_impl(ctx, test_alert, deliver_apc, caller, cur_sp);
 }
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {

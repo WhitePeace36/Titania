@@ -2621,7 +2621,8 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
 }
 }
 #else
-[[gnu::noinline]] bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out)
+/* caller: the program's registers at the call's entry (seh_asm.S), for the parts c does not carry */
+[[gnu::noinline]] bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out, const CONTEXT *caller)
 {
     bool is_self = (h == (HANDLE)(LONG_PTR)-2);
     if (!is_self) {
@@ -2675,6 +2676,11 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
     applied = 1;
     extern void tt_capture_fp_context32(CONTEXT *ctx);
     tt_capture_fp_context32(&cur);
+    /* (bug: EBX, ESI, EDI and the XMM registers as the runtime's own code had left them) */
+    cur.Ebx = caller->Ebx; cur.Esi = caller->Esi; cur.Edi = caller->Edi; cur.Ecx = caller->Ecx; cur.Edx = caller->Edx;
+    cur.Eax = 0;   /* STATUS_SUCCESS */
+    memcpy(cur.ExtendedRegisters + 24, caller->ExtendedRegisters + 24, 4);
+    memcpy(cur.ExtendedRegisters + 160, caller->ExtendedRegisters + 160, 128);
     cur.ContextFlags = CONTEXT_ARCH | 0x2Fu;
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
     tt_context_copy(&cur, c, eff_regs | (parts & 4u) | CONTEXT_ARCH);
@@ -2687,10 +2693,11 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
     return true;
 }
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c) { return get_thread_context(h, c, NULL); }
-static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
+extern "C" WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c);   /* seh_asm.S */
+extern "C" __attribute__((visibility("hidden"))) BOOL tt_set_thread_context_c(HANDLE h, const CONTEXT *c, const CONTEXT *caller)
 {
     NTSTATUS st = 0;
-    if (tt_i386_set_self_context(h, c, &st)) {
+    if (tt_i386_set_self_context(h, c, &st, caller)) {
         BOOL ok = st == 0;
         if (!ok) tt_set_last_nt_error(st);
         if (__builtin_expect(tt_debug >= 2, 0) && ok) trace_thread_context("SetThreadContext", h, c, ok);
