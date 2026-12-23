@@ -145,11 +145,13 @@ typedef struct HostileFillLB {
     ILockBytes *empty_lb;
     void *non_lb_target;
     int bad_qi_calls;
+    int qi_calls;
 } HostileFillLB;
 
 static HRESULT STDMETHODCALLTYPE hflb_qi(IUnknown *This, REFIID riid, void **ppv)
 {
     HostileFillLB *self = (HostileFillLB *)This;
+    self->qi_calls++;
     if (IsEqualIID(riid, &IID_ILockBytes)) {
         ILockBytes_AddRef(self->empty_lb);
         *ppv = self->empty_lb;
@@ -178,38 +180,23 @@ static void test_ole32_filllockbytes(void)
     IUnknown *real_flb = NULL;
     HRESULT hr = pGetFlb(lb, (void **)&real_flb);
     check(hr == (HRESULT)0x800300FEu && real_flb == NULL, "StgGetIFillLockBytesOnILockBytes is not implemented (Windows 11, ole_wave1:917)");
-    /* the real object comes from a file */
-    typedef HRESULT (WINAPI *on_file_t)(const WCHAR *, void **);
-    on_file_t pOnFile = (on_file_t)(void *)GetProcAddress(ole32, "StgGetIFillLockBytesOnFile");
-    WCHAR fill[MAX_PATH];
-    GetTempPathW(MAX_PATH - 40, fill);
-    lstrcatW(fill, L"hostile_qi_b_fill.bin");
-    DeleteFileW(fill);
-    hr = pOnFile ? pOnFile(fill, (void **)&real_flb) : E_FAIL;
-    check(hr == S_OK && real_flb != NULL, "StgGetIFillLockBytesOnFile ok");
-    if (!real_flb) return;
 
-    IStorage *stg = NULL;
+    /* StgOpenAsyncDocfileOnIFillLockBytes is not implemented either and asks the object for nothing (Windows 11, sweep206 fill.*).
+     * There is no real object: what the call above left */
+    IStorage *stg = (IStorage *)(ULONG_PTR)0xDEADBEEF;
     hr = pOpenAsync(real_flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
-    check(hr == (HRESULT)0x8000000Au /* E_PENDING */ && stg == NULL, "StgOpenAsyncDocfileOnIFillLockBytes real returns E_PENDING");
+    check(hr == (HRESULT)0x800300FEu && stg == (IStorage *)(ULONG_PTR)0xDEADBEEF, "StgOpenAsyncDocfileOnIFillLockBytes NULL_object");
 
-    /* Vector A: hostile QI returning &g_fake_guest */
-    HostileFillLB h1 = { &g_hflb_vtbl, 1, lb, &g_fake_guest, 0 };
-    hr = pOpenAsync((IUnknown *)&h1, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
-    check(FAILED(hr) && hr != (HRESULT)0x8000000Au && h1.bad_qi_calls == 0,
-          "StgOpenAsyncDocfileOnIFillLockBytes hostile(fake) does not call private QI");
-
-    /* Vector B: hostile QI returning real_flb WITHOUT AddRef */
-    ULONG rc_before = peek_refcount(real_flb);
-    HostileFillLB h2 = { &g_hflb_vtbl, 1, lb, real_flb, 0 };
-    hr = pOpenAsync((IUnknown *)&h2, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
-    ULONG rc_after = peek_refcount(real_flb);
-    check(FAILED(hr) && hr != (HRESULT)0x8000000Au && h2.bad_qi_calls == 0,
-          "StgOpenAsyncDocfileOnIFillLockBytes hostile(real) does not call private QI");
-    check(rc_before == rc_after, "StgOpenAsyncDocfileOnIFillLockBytes preserves real_flb refcount");
-
-    IUnknown_Release(real_flb);
-    DeleteFileW(fill);
+    /* object_says_S_OK_to_everything. Vector A: hostile QI returning &g_fake_guest, vector B: returning a real object WITHOUT AddRef */
+    void *target[] = { &g_fake_guest, lb };
+    for (int i = 0; i < 2; i++) {
+        ULONG rc_before = peek_refcount((IUnknown *)lb);
+        HostileFillLB h = { &g_hflb_vtbl, 1, lb, target[i], 0, 0 };
+        hr = pOpenAsync((IUnknown *)&h, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg);
+        check(hr == (HRESULT)0x800300FEu && stg == (IStorage *)(ULONG_PTR)0xDEADBEEF, "StgOpenAsyncDocfileOnIFillLockBytes hostile: refused, out untouched");
+        check(h.bad_qi_calls == 0 && h.qi_calls == 0 && h.refs == 1, "StgOpenAsyncDocfileOnIFillLockBytes hostile does not call QI");
+        check(peek_refcount((IUnknown *)lb) == rc_before, "StgOpenAsyncDocfileOnIFillLockBytes preserves the real object's refcount");
+    }
     ILockBytes_Release(lb);
 }
 

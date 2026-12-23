@@ -624,23 +624,6 @@ static void rl_open(void)
     rs_open_app();
     CHECK(fill && fill(&g_mylb, &f) == (HRESULT)0x800300FE && f == (void *)1, "rounds: IFillLockBytes");
 }
-/* the array on a file is Titania's own, and FillAppend has locks of its own */
-static IFillLockBytes *g_fill;
-static WCHAR g_fill_file[MAX_PATH];
-static void rfl_open(void)
-{
-    HRESULT (WINAPI *fill)(const WCHAR *, IFillLockBytes **) = (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "StgGetIFillLockBytesOnFile");
-    CHECK(GetTempPathW(MAX_PATH - 32, g_fill_file) && lstrcatW(g_fill_file, L"term_locks_fill.dat"), "rounds: temp path");
-    CHECK(fill && !fill(g_fill_file, &g_fill), "rounds: IFillLockBytes on a file");
-}
-static HRESULT rfl_work(int i)
-{
-    BYTE b[64]; ULONG n = 0;
-    memset(b, i, sizeof b);
-    HRESULT hr = IFillLockBytes_FillAppend(g_fill, b, sizeof b, &n);
-    return hr ? hr : n == sizeof b ? S_OK : E_FAIL;
-}
-static void rfl_close(void) { IFillLockBytes_Release(g_fill); CHECK(DeleteFileW(g_fill_file), "rounds: the filled file"); }
 static HRESULT rh_work(int i)
 {
     BYTE b[600], d[32];
@@ -662,7 +645,7 @@ static void rc_close(void) { CryptDestroyHash(g_h); CryptDestroyKey(g_k); CryptR
 static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; HRESULT (*crowd)(int); } rounds[] = {
     { "ILockBytes", rs_open_app, rs_work, rs_close, 300, 1 }, { "storage", rs_open_own, rs_work, rs_close, 200 }, { "property set", rp_open, rp_work, rp_close, 200 },
     { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 },
-    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "getters", rk_open, rk_work, rk_close, 100, 2 }, { "ILockBytes, suspended", rl_open, rs_work, rs_close, 600, 3 }, { "FillFile", rfl_open, rfl_work, rfl_close, 600, 2 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
+    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "getters", rk_open, rk_work, rk_close, 100, 2 }, { "ILockBytes, suspended", rl_open, rs_work, rs_close, 600, 3 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
     { "busy storage", rs_open_own, rs_work, rs_close, 100, 0, rs_work }, { "busy ILockBytes", rs_open_app, rs_work, rs_close, 100, 1, rs_work }, { "busy property set", rp_open, rp_work, rp_close, 100, 0, rp_work },
     { "busy GDI+", rg_open, rg_work, rg_close, 100, 0, rg_work }, { "busy BCrypt", cng_open, rh_work, rh_close, 150, 0, rh_work }, { "busy CryptoAPI", capi_open, rc_work, rc_close, 150, 0, rc_work } };
 static volatile HRESULT g_hr;
