@@ -24,6 +24,7 @@
 #include "module_lookup.h"
 #include "proclist.h"
 #include "remote_thread.h"
+#include "proc_page.h"
 #include "nt_io.h"
 #include "thread_times.h"
 #include "nt_internal.h"
@@ -3725,44 +3726,30 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     int r = tt_spawn_query(h, pid, ppid, status);
     return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
 }
-static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics: another process sets them, below) */
-static ULONG proc_throttle[2];                                     /* PROCESS_POWER_THROTTLING_STATE ControlMask, StateMask */
-static pthread_mutex_t proc_throttle_lock = PTHREAD_MUTEX_INITIALIZER;   /* (the two together) */
+static ULONG proc_break_on_term, proc_leap_flags, proc_ws_watch_enabled;   /* (atomics) */
 static bool self_process(HANDLE h);
 /* Process settings another process sets or reads (NtSet/NtQueryInformationProcess, SetPriorityClass & co. on its handle)
- * run in that process, through its handle broker (hbroker.cpp TT_VM_PINFO): the value is kept where the process itself
- * reads it, as on Windows (bug: another process's hints were accepted and dropped, a query read the default; its affinity,
- * priority boost, I/O priority and working-set limits were ACCESS_DENIED). The caller checks its handle's rights, its
- * privileges and the value; this side checks the value again (any process of the user can send one) and runs on the
- * broker's thread, which has no TEB: no last error, no token. d (24 bytes, one layout for both runtimes): 39 ULONG;
+ * are kept where the process itself reads them, as on Windows (bug: another process's hints were accepted and dropped, a
+ * query read the default; its affinity, priority boost, I/O priority and working-set limits were ACCESS_DENIED): most on
+ * the page it shares (proc_page.h), read and set there without its help. The affinity mask and the instrumentation
+ * callback change its threads: they, and all of them for a process whose page is not to be had, run here in that process,
+ * through its handle broker (hbroker.cpp TT_VM_PINFO). The caller checks its handle's rights, its privileges and the
+ * value; this side checks the value again (any process of the user can send one) and runs on the broker's thread, which
+ * has no TEB: no last error, no token. d (24 bytes, one layout for both runtimes): 39 ULONG;
  * 77 ULONG ControlMask, StateMask; 97 ULONG Flags; 18 DWORD priority class (Win32 value); 21 uint64 process mask (a
- * query: also the system mask); 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
+ * query: also the system mask); 5 LONG base priority; 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
  * (the working-set limits) */
 LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
 {
-    extern LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il);
-    extern LONG tt_ws_serve(bool set, uint8_t *d);
+    extern LONG tt_process_affinity_serve(bool set, uint8_t *d);
     ULONG v[2]; memcpy(v, d, 8);
     switch (cls) {
-    case 39:
-        if (!set) { v[0] = __atomic_load_n(&proc_page_priority, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
-        if (v[0] > 5) return ST_INVALID_PARAMETER;
-        __atomic_store_n(&proc_page_priority, v[0], __ATOMIC_RELAXED);
-        return ST_SUCCESS;
-    case 77:
-        if (set && ((v[0] & ~5u) || (v[1] & ~v[0]))) return ST_INVALID_PARAMETER;
-        pthread_mutex_lock(&proc_throttle_lock);
-        if (set) { proc_throttle[0] = v[0]; proc_throttle[1] = v[1]; } else { v[0] = proc_throttle[0]; v[1] = proc_throttle[1]; }
-        pthread_mutex_unlock(&proc_throttle_lock);
-        memcpy(d, v, 8);
-        return ST_SUCCESS;
     case 97:
         if (!set) { v[0] = __atomic_load_n(&proc_leap_flags, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
         if (v[0] & ~1u) return ST_INVALID_PARAMETER;
         __atomic_store_n(&proc_leap_flags, v[0], __ATOMIC_RELAXED);
         return ST_SUCCESS;
-    case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d, il);
-    case 1: return tt_ws_serve(set, d);
+    case 21: return tt_process_affinity_serve(set, d);
     case 40: {   /* ProcessInstrumentationCallback: uint64 the callback (an address in this process), 0 none; set only */
         extern LONG tt_instr_set(void *cb);
         if (!set) return ST_INVALID_INFO_CLASS;
@@ -3771,7 +3758,7 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
         return tt_instr_set((void *)(uintptr_t)cb);
     }
     }
-    return ST_INVALID_INFO_CLASS;
+    return tt_proc_page_info(tt_proc_page_self(), set, cls, d, il);
 }
 /* the caller's side: h names another process (its rights checked); *reached false: it did not answer (not a Titania
  * process, stopped, of a higher integrity level). A set on a process that has ended succeeds and changes nothing (review
@@ -3789,6 +3776,12 @@ LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *re
         if (!set || e == ERROR_INVALID_HANDLE || !tt_spawn_ended(h)) return ST_ACCESS_DENIED;   /* (closed meanwhile) */
         *reached = true;
         return ended;
+    }
+    if (cls != 21 && cls != 40) {
+        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);   /* (it keeps the page mapped) */
+        tt_proc_page *p = o ? tt_proc_page_of(o.get(), pid) : NULL;
+        if (tt_spawn_ended(h)) { *reached = set; return set ? ended : ST_ACCESS_DENIED; }   /* (meanwhile: perhaps another process's page) */
+        if (p) { *reached = true; return tt_proc_page_info(p, set, cls, d, tt_process_il()); }
     }
     LONG st = tt_hbroker_pinfo(pid, set, cls, d, reached);
     if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ended; }   /* (it ended meanwhile) */
@@ -4176,6 +4169,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 if (peb >= 0x1000u && tt_process_is_32bit(h) > 0) peb -= 0x1000u;
 #endif
                 o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)peb;
+                uint8_t d[24] = {}; bool reached; o.BasePriority = 8;   /* (bug: ours) */
+                if (!tt_process_info_remote(h, false, 5, d, &reached) && reached) memcpy(&o.BasePriority, d, 4);
             }
         }
         if (len == (TT_64 ? 64u : 32u)) {
@@ -4954,9 +4949,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 5: {   /* ProcessBasePriority: 1..31; realtime band (>= 16) requires SeIncreaseBasePriorityPrivilege */
         LONG bp = 0; memcpy(&bp, buf, 4);
         if (bp >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        extern void tt_process_set_base_priority(LONG bp);
-        if (self_process(h)) tt_process_set_base_priority(bp);
-        return ST_SUCCESS;
+        return set_hint(h, 5, &bp, 4);   /* (bug: another process's was dropped) */
     }
     case 9: {   /* ProcessAccessToken: PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread; } */
         HANDLE tok = NULL; memcpy(&tok, buf, sizeof tok);

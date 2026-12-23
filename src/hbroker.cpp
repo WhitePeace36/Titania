@@ -1753,16 +1753,16 @@ LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached
 __thread bool tt_hb_vm_noanswer;
 const uint64_t *tt_hbroker_vm_gen(pid_t pid)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.flags = 4u /* fast connect */; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
     DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
     void *p = MAP_FAILED;
-    /* only the sealed page tt_vm_gen_fd makes (F_SEAL_SEAL|SHRINK|GROW, a page long): it cannot shrink under the map (SIGBUS) */
+    /* only the sealed page tt_proc_page_make makes (F_SEAL_SEAL|SHRINK|GROW, a page long): it cannot shrink under the map (SIGBUS) */
     struct stat st;
     if (!err && fd >= 0 && (fcntl(fd, 1034 /* F_GET_SEALS */) & 7) == 7 && !fstat(fd, &st) && st.st_size >= 4096)
-        p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fd >= 0) close(fd);
     return p == MAP_FAILED ? NULL : (const uint64_t *)p;
 }

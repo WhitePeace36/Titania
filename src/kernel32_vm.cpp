@@ -9,6 +9,7 @@
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
 #include "module_lookup.h"
+#include "proc_page.h"
 #include <algorithm>
 #include <link.h>
 #include <sys/prctl.h>
@@ -97,7 +98,7 @@ template <class F> static bool vm_read(F &&f)
 }
 static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
 /* the VM generation other processes see (WriteProcessMemory's cache of our writable ranges, kernel32_ext.cpp): a shared
- * page made when a process first asks (tt_vm_gen_fd, through the broker), bumped after every change that may take
+ * page (proc_page.h) counted from when a process first asks (tt_vm_gen_fd, through the broker), bumped after every change that may take
  * access away (VirtualFree, VirtualProtect, a commit over committed pages, an unmap) */
 static uint64_t *vm_gen_page;   /* atomic */
 static int vm_gen_memfd = -1;
@@ -455,24 +456,36 @@ static void non_elf_remember(uint64_t dev, uint64_t ino)
     }
     elf_lock_leave();
 }
-int tt_vm_gen_fd(void)
+tt_proc_page *tt_proc_page_ptr;
+tt_proc_page *tt_proc_page_make(void)
 {
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
+    static tt_proc_page own;   /* no descriptor or memory left: the settings are this process's alone, others ask its broker */
     pthread_mutex_lock(&l);
-    if (vm_gen_memfd < 0) {
-        int fd = (int)syscall(SYS_memfd_create, "titania-vmgen", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
+    tt_proc_page *pg = __atomic_load_n(&tt_proc_page_ptr, __ATOMIC_ACQUIRE);
+    if (!pg) {
+        int fd = (int)syscall(SYS_memfd_create, "titania-proc", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
         void *p = MAP_FAILED;
         if (fd >= 0 && tt_fd_fill(fd, 4096)) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p != MAP_FAILED) {
             fcntl(fd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL */);
             tt_vm_hide_range(p, 4096);
-            __atomic_store_n(&vm_gen_page, (uint64_t *)p, __ATOMIC_RELEASE);
             vm_gen_memfd = fd;
-        } else if (fd >= 0) close(fd);
+            pg = (tt_proc_page *)p;
+        } else { if (fd >= 0) close(fd); pg = &own; }
+        pg->prio_class = 0x20; pg->base_prio = 8; pg->prio_gen = 1; pg->page_prio = 5; pg->io_prio = 2;
+        pg->ws = 50 | 345ull << 32; pg->ws_flags = 0x2 | 0x8;   /* 200 KiB, 1380 KiB, both limits soft */
+        pg->version = TT_PROC_PAGE_VERSION;
+        __atomic_store_n(&tt_proc_page_ptr, pg, __ATOMIC_RELEASE);
     }
-    int r = vm_gen_memfd;
     pthread_mutex_unlock(&l);
-    return r;
+    return pg;
+}
+int tt_vm_gen_fd(void)
+{
+    tt_proc_page *p = tt_proc_page_self();
+    if (vm_gen_memfd >= 0) __atomic_store_n(&vm_gen_page, &p->vm_gen, __ATOMIC_RELEASE);   /* (counted from here on) */
+    return vm_gen_memfd;
 }
 
 static bool region_in_fault;   /* (mem_lock) fault handler (tt_vm_fault / rview_fault): pre-reserved slack, never realloc */
@@ -990,6 +1003,7 @@ static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
     n++;
     rput(nws_evict, n);
     __atomic_store_n(&vm_ws_evicted, n, __ATOMIC_RELEASE);
+    vm_changed();   /* (another process that cached "nothing to read there" asks again: only we can fill it) */
     return true;
 }
 bool tt_vm_page_ws_evicted(const void *va)

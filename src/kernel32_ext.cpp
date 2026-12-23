@@ -19,6 +19,7 @@
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "module_lookup.h"
+#include "proc_page.h"
 #include "fingerprint.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -3162,12 +3163,12 @@ static size_t remote_writable(pid_t pid, uintptr_t a, size_t n, bool *noanswer, 
 struct tt_wpm_cache {
     pthread_mutex_t lock;
     int memfd;                 /* -1: not open */
-    const uint64_t *gen;       /* the target's generation page, NULL: none (an older runtime: no ranges kept) */
-    bool gen_asked;
+    const uint64_t *gen;       /* the target's shared page (proc_page.h, the generation first), NULL: not known (no ranges kept) */
+    DWORD gen_il;              /* our integrity level when we got it */
     uint64_t at_gen;
     struct { uintptr_t lo, hi; } r[8];
     int nr, next;
-    uintptr_t none_lo, none_hi;   /* not committed there at generation none_gen: reads fail without asking (remote_touch) */
+    uintptr_t none_lo, none_hi;   /* nothing to read there at generation none_gen: reads fail without asking (remote_touch) */
     uint64_t none_gen;
 };
 void tt_wpm_cache_free(tt_wpm_cache *c)
@@ -3191,7 +3192,19 @@ static tt_wpm_cache *wpm_cache(tt_object *o)
 }
 static void wpm_cache_gen(tt_wpm_cache *c, pid_t pid)   /* (c->lock) */
 {
-    if (!c->gen_asked) { c->gen_asked = true; c->gen = tt_hbroker_vm_gen(pid); if (c->gen) c->at_gen = __atomic_load_n(c->gen, __ATOMIC_ACQUIRE); }
+    if (c->gen || tt_proc_stopped(pid)) return;
+    c->gen = tt_hbroker_vm_gen(pid);
+    if (c->gen) { c->at_gen = __atomic_load_n(c->gen, __ATOMIC_ACQUIRE); c->gen_il = tt_process_il(); }
+}
+tt_proc_page *tt_proc_page_of(tt_object *o, int pid)
+{
+    tt_wpm_cache *c = wpm_cache(o);
+    if (!c) return NULL;
+    tt::ScopedLock l(c->lock);
+    wpm_cache_gen(c, pid);
+    if (c->gen && tt_process_il() < c->gen_il) return NULL;   /* (we lowered ourselves since: its broker decides) */
+    tt_proc_page *p = (tt_proc_page *)(uintptr_t)c->gen;
+    return p && p->version == TT_PROC_PAGE_VERSION ? p : NULL;
 }
 /* A read of [a, a + n) in process pid failed at a: memory that Titania only fills or opens when the process touches it (a
  * builtin DLL's export directory, a page that was PAGE_NOACCESS) is there on Windows. true: it is now, read again. */
@@ -3213,10 +3226,10 @@ static bool remote_touch(HANDLE p, pid_t pid, uintptr_t a, size_t n)
         v = {}; v.base = 1ull << 32; v.size = 0 - v.base;   /* a 32-bit process: nothing there, ever */
     }
     if (touched) return true;
-    if (v.state != 0x1000 /* MEM_COMMIT */) {
-        tt::ScopedLock l(c->lock);
-        c->none_lo = (uintptr_t)v.base; c->none_hi = v.base + v.size > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)(v.base + v.size); c->none_gen = g;
-    }
+    tt::ScopedLock l(c->lock);
+    /* committed, but not to be read (PAGE_GUARD, PAGE_NOACCESS): the pages asked for; else the whole region */
+    if (v.state == 0x1000 /* MEM_COMMIT */) { v.base = a & ~(uintptr_t)0xFFF; v.size = (((uint64_t)a + n + 0xFFF) & ~0xFFFull) - v.base; }
+    c->none_lo = (uintptr_t)v.base; c->none_hi = v.base + v.size > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)(v.base + v.size); c->none_gen = g;
     return false;
 }
 extern bool tt_vm_guard_consume(const void *addr);   /* kernel32.cpp */
