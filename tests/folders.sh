@@ -39,13 +39,23 @@ for part; do
         chmod 444 "$d/a"; chmod 555 "$d"
         "$T" "$X" stuck "$(win "$d")" "$(win "$O")" || fail=1
         chmod 755 "$d";;
-    keeps)
-        mkdir "$O/ro"; printf old >"$O/ro/a"; chmod 555 "$O/ro"
-        printf linux >"$O/n:s"; ln -s /dev/null "$O/null"
+    keeps|keepslink)
+        o=$O/$part; to=$(win "$o"); mkdir -p "$o/ro"
+        if [ $part = keepslink ]; then   # the same through a link of the prefix
+            mkdir -p "$TITANIA_PREFIX/drive_c"; ln -s "$o" "$TITANIA_PREFIX/drive_c/ttlink-$$"; to="C:\\ttlink-$$"
+        fi
+        printf old >"$o/ro/a"; chmod 555 "$o/ro"
+        printf linux >"$o/n:s"; ln -s /dev/null "$o/null"
         printf data >"$d/m"; printf kept >"$d/m:s"; mark user.titania.ads "$d/m:s"
-        "$T" "$X" keeps "$(win "$d")" "$(win "$O")" || fail=1
-        linux "$O/n:s"
-        chmod 755 "$O/ro"; rm -rf "$O/ro" "$O/n:s" "$O/null";;
+        "$T" "$X" keeps "$(win "$d")" "$to" || fail=1
+        linux "$o/n:s"
+        chmod 755 "$o/ro"; rm -rf "$o"; rm -f "$TITANIA_PREFIX/drive_c/ttlink-$$";;
+    drivelink)   # a prefix of its own whose drive_c is a link: its files are the prefix's, those of a folder linked in it are not
+        mkdir -p "$D/pfx" "$O/drv/w"; ln -s "$O/drv" "$D/pfx/drive_c"; ln -s "$d" "$O/drv/doc"
+        for f in "$O/drv/w/d" "$d/d"; do printf old >"$f"; printf linux >"$f:2024"; done
+        TITANIA_PREFIX=$D/pfx "$T" "$X" drivelink 'C:\w' 'C:\doc' || fail=1
+        [ ! -e "$O/drv/w/d:2024" ] || { echo "FAIL: DeleteFile left the stream in the linked drive_c"; fail=1; }
+        linux "$d/d:2024"; rm -rf "$O/drv";;
     unread)
         for f in a b; do printf data >"$d/$f"; printf kept >"$d/$f:s"; done
         mark user.titania.ads "$d/a:s" "$d/b:s"; mark user.titania.streams "$d/a"

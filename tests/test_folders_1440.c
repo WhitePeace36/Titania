@@ -260,6 +260,12 @@ static void host_link(void)
     CHECK(MoveFileExA(at("new"), at("m"), MOVEFILE_REPLACE_EXISTING), "%lu", GLE);
     HOLDS(at("m"), "new"); HOLDS(at("m:2024"), "linux");
 }
+/* FOL-32: folders.sh looks what became of "d:2024" in both folders */
+static void drive_link(void)
+{
+    CHECK(DeleteFileA(at("d")), "%lu", GLE);
+    CHECK(DeleteFileA(in(O, "d")), "%lu", GLE);
+}
 /* FOL-8: a source that nobody can delete (folders.sh: its folder is not writable) keeps its attributes. The answer is not recorded (FOL-9) */
 static void move_stuck(void)
 {
@@ -475,6 +481,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "unread")) move_unread();
     else if (!strcmp(argv[1], "dropbox")) move_dropbox();
     else if (!strcmp(argv[1], "hostlink")) host_link();
+    else if (!strcmp(argv[1], "drivelink")) drive_link();
     else return 2;
     if (g_fail) { printf("%s: %d failed\n", argv[1], g_fail); return 1; }
     printf("part %s ok\n", argv[1]);

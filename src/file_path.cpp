@@ -1141,10 +1141,10 @@ static_assert(offsetof(copy2_message, v) == 16 + 2 * sizeof(void *) && sizeof(co
  * A copy leaves out others that cannot be made too; not in a move, which deletes the source (bug, DATA LOSS) */
 static int new_stream(const char *path, bool move, DWORD *err)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0 && errno == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) { *err = (move ? errno != EINVAL && errno != ENOTSUP : errno == ENOSPC || errno == EDQUOT || errno == EIO || errno == ENAMETOOLONG) ? tt_errno_to_win(errno) : 0; return -1; }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;   /* (tt_ads_sidecar_ours changes errno: bug, DATA LOSS) */
+    if (fd < 0 && e == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), e = errno;
+    if (fd < 0) { *err = (move ? e != EINVAL && e != ENOTSUP : e == ENOSPC || e == EDQUOT || e == EIO || e == ENAMETOOLONG) ? tt_errno_to_win(e) : 0; return -1; }
     if (tt_set_mark(fd, "user.titania.ads")) *err = tt_errno_to_win(errno);
     if (!*err && tt_ads_sidecar_ours(path)) return fd;
     close(fd); unlink(path);
