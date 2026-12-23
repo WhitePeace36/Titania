@@ -5798,7 +5798,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
                                              thr_sa_box  = { sizeof thr_sa_box,  thr_oa.present  ? thr_oa.local_oa.SecurityDescriptor  : nullptr, thread_inherit };
     tt_sa_copy proc_own, thr_own;
     const void *proc_sa = proc_sa_box.sd ? &proc_sa_box : nullptr, *thr_sa = thr_sa_box.sd ? &thr_sa_box : nullptr;
-    if (DWORD se = proc_own.check(proc_sa)) return job_sec_err_nt(se);
+    if (DWORD se = proc_own.check(proc_sa, true)) return job_sec_err_nt(se);
     if (DWORD se = thr_own.check(thr_sa, true)) return job_sec_err_nt(se);
 
     /* 3. Validate and read RTL_USER_PROCESS_PARAMETERS (probe MIN_RUPP first so PAGE_GUARD is never swallowed) */

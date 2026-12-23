@@ -1574,6 +1574,16 @@ static void tok_apply_oa_sd(HANDLE h, void *sd)
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, sd, FALSE };
     tt_object_created(r.get(), &sa);
 }
+/* checks the descriptor of a new token's attributes and leaves sd at the copy in own (an empty SACL as DuplicateTokenEx) */
+static NTSTATUS_S tok_check_oa_sd(tt_sa_copy &own, void *&sd)
+{
+    if (!sd) return 0;
+    struct { DWORD len; void *sd; BOOL inh; } box = { sizeof box, sd, FALSE };
+    const void *sa = &box;
+    if (DWORD e = own.check(sa, true)) return tok_sa_err_to_nt(e);
+    sd = own.sd.data();
+    return 0;
+}
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
     NTSTATUS pst = 0;
@@ -1604,10 +1614,8 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
     }
     /* the new token is an object created with these attributes (ObCreateObject), after the source handle */
     if (has_oa && !tt_oa_header_ok(local_oa.Length, local_oa.attrs)) return (NTSTATUS_S)0xC000000D;
-    if (has_oa && local_oa.sd) {
-        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, local_oa.sd, FALSE };
-        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
-    }
+    tt_sa_copy own;
+    if (NTSTATUS_S st = tok_check_oa_sd(own, local_oa.sd)) return st;
     if (type == 1 && !(has_oa && local_oa.qos)) level = 2;   /* a primary token: the level does not apply */
     HANDLE h_out = NULL;
     DWORD e = duplicate_token(src, access, level, type, effective, &h_out);
@@ -1941,10 +1949,8 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
     if (!sid_valid(pkg_sid)) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
-    if (oa && oa_copy.sd) {
-        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.sd, FALSE };
-        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
-    }
+    tt_sa_copy own;
+    if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
 
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2030,10 +2036,8 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     sid_buf pg_sid;
     if (!sid_copy(pg_sid, pg_sid_p, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;
     if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
-    if (oa && oa_copy.sd) {
-        struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.sd, FALSE };
-        if (DWORD se = tt_sa_check(&sa)) return tok_sa_err_to_nt(se);
-    }
+    tt_sa_copy own;
+    if (NTSTATUS_S st = tok_check_oa_sd(own, oa_copy.sd)) return st;
 
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */

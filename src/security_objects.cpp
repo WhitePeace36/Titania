@@ -614,7 +614,9 @@ DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl)
     if (const SD_ *p = sa_sd(sa)) {
         sd_snap v;
         if (!sd_copy(v, p)) return v.err;
-        if (empty_sacl && v.part[2] && !((const ACL_ *)v.part[2])->AceCount && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
+        const bool empty = v.part[2] && !((const ACL_ *)v.part[2])->AceCount;
+        sacl = (v.ctrl & 0x10) && !empty && sacl_needs_privilege((const ACL_ *)v.part[2]);
+        if (empty_sacl && empty && !priv_enabled(8)) { v.part[2] = nullptr; v.ctrl &= ~part_ctrl[2]; }
         if (DWORD e = creator_error(v)) return e;
         sd = build_sd(v, 0xF);
         own.sd = sd.data();
