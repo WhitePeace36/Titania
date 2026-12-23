@@ -58,7 +58,6 @@ TT_GUID(CODECAPI_AVEncMPVDefaultBPictureCount, 0x8d390aac, 0xdc5c, 0x4200, 0xb5,
 TT_GUID(CODECAPI_AVLowLatencyMode, 0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
 
 constexpr DWORD ALL_STREAMS = 0xFFFFFFFE, MEDIASINK = 0xFFFFFFFF;
-enum : DWORD { MEDIASINK_FIXED_STREAMS = 1 };
 enum : DWORD { MF_ACCESSMODE_READWRITE = 3, MF_OPENMODE_DELETE_IF_EXIST = 4 };
 
 /* mfreadwrite.h / mfidl.h layouts; the callbacks are the application's (outside anonymous namespaces) */
@@ -715,16 +714,16 @@ public:
     HRESULT open_sink(IMFMediaSink_ *sink)
     {
         sink_ = sink; sink->AddRef();
-        DWORD caps = 0, n = 0;
-        sink->GetCharacteristics(&caps);
-        if (!(caps & MEDIASINK_FIXED_STREAMS)) return S_OK;
-        sink->GetStreamSinkCount(&n);   /* fixed streams are the writer's streams, in order */
+        DWORD n = 0;
+        sink->GetStreamSinkCount(&n);   /* the streams the sink has are the writer's first ones, also if it takes more */
         for (DWORD i = 0; i < n; i++) {
             IMFStreamSink_ *ss = nullptr;
             if (sink->GetStreamSinkByIndex(i, &ss) < 0) continue;
             Stream *s = new (std::nothrow) Stream;
             if (!s) { ss->Release(); return E_OUTOFMEMORY; }
             s->sink = ss;
+            DWORD id = 0;
+            if (ss->GetIdentifier(&id) >= 0 && id + 1 > next_stream_id_) next_stream_id_ = id + 1;
             IMFMediaTypeHandler_ *h = nullptr;
             if (ss->GetMediaTypeHandler(&h) >= 0) {   /* the current type, else the first it takes */
                 if (h->GetCurrentMediaType(&s->target) < 0 && h->GetMediaTypeByIndex(0, &s->target) >= 0 && s->target)
@@ -735,7 +734,6 @@ public:
             s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && tt_guid_eq(major, MFMediaType_Video);
             streams_.push_back(s);
         }
-        next_stream_id_ = (DWORD)streams_.size() + 1;
         return S_OK;
     }
 
