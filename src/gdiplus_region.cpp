@@ -156,7 +156,7 @@ void gp::polys_to_bands(const std::vector<Poly> &polys, bool winding, const INT 
             wind += winding ? xs[i].second : 1;
             if (winding ? wind == 0 : !(wind & 1)) continue;
             double a = std::max(xs[i].first, (double)win[0]), b = std::min(xs[i + 1].first, (double)win[2]);
-            INT pa = (INT)ceil(a), pb = (INT)ceil(b);
+            INT pa = ceil_i(a), pb = ceil_i(b);
             if (pa >= pb) continue;
             if (!row.empty() && row.back() >= pa) row.back() = std::max(row.back(), pb);   /* touching spans merge */
             else { row.push_back(pa); row.push_back(pb); }

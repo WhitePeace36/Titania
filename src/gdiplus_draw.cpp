@@ -746,11 +746,11 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
                 if (a >= b) continue;
                 any = true;
                 if (!aa) {
-                    INT pa = (INT)ceilf(a - 0.5f), pb = (INT)ceilf(b - 0.5f);
+                    INT pa = ceil_i(a - 0.5f), pb = ceil_i(b - 0.5f);
                     for (INT px = std::max(pa, x0); px < std::min(pb, x1); px++) cov[px - x0] = 1;
                     continue;
                 }
-                INT sa = (INT)ceilf(a * 8.0f), sb = (INT)ceilf(b * 8.0f);
+                INT sa = ceil_i(a * 8.0f), sb = ceil_i(b * 8.0f);
                 if (sa >= sb) continue;
                 INT ia = sa >> 3, ib = sb >> 3;
                 REAL hstep = wsub * 0.125f;

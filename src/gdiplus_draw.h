@@ -291,6 +291,8 @@ struct GraphicsLock {
 
 /* an already rounded float as INT the way Windows' cvtss2si does: NaN and out-of-range give INT_MIN (never UB) */
 inline INT to_int(double v) { return v >= -2147483648.0 && v < 2147483648.0 ? (INT)v : INT_MIN; }
+/* ceil of a value in INT's range without the call into libm (i386: x87, a third of the time of an anti-aliased fill) */
+template <class F> inline INT ceil_i(F v) { INT i = (INT)v; return i + ((F)i < v); }
 
 GpMatrix device_matrix(const GpGraphics *g);
 REAL centre_shift(const GpGraphics *g);
