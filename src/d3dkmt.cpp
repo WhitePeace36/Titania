@@ -1726,7 +1726,10 @@ struct kmt_gsync_rec {
     uint32_t pad;
 };
 
-/* The .kmt_gsync_<handle> files of all the user's prefixes lie in one directory; they appear and go under its lock */
+/* The .kmt_gsync_<handle> files of all the user's prefixes lie in one directory; they appear and go under its lock. A
+ * process stopped while it holds the lock does not hold up the others for long: a record is then published without it,
+ * and one to be removed stays for the next look at it, when its process is dead */
+constexpr unsigned KMT_GSYNC_LOCK_MS = 100;
 static int kmt_gsync_open_dir(void)
 {
     char dir[64];
@@ -1746,14 +1749,15 @@ static bool kmt_gsync_read(const char *path, kmt_gsync_rec *rec)
 static bool kmt_gsync_publish(const char *tmp, const char *path)
 {
     tt::ScopedFlockFd lk(kmt_gsync_open_dir());
-    return lk.fd() >= 0 && !lk.lock(LOCK_EX) && !rename(tmp, path);
+    lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS);
+    return !rename(tmp, path);
 }
 /* removes the record of that process, never one that another process has put there since (bug: whatever had the name) */
 static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start)
 {
     tt::ScopedFlockFd lk(kmt_gsync_open_dir());
     kmt_gsync_rec rec = {};
-    if (lk.fd() >= 0 && !lk.lock(LOCK_EX) && kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
+    if (!lk.lock_for(LOCK_EX, KMT_GSYNC_LOCK_MS) && kmt_gsync_read(path, &rec) && rec.pid == pid && rec.proc_start == start) unlink(path);
 }
 
 static inline bool is_kmt_global(UINT h) { return (h & 0xC0000000u) != 0 && (h & 0x3Fu) == 2u; }
