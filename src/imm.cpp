@@ -346,6 +346,7 @@ HWND ic_hwnd_of(imc *c)
 bool active_ime_is_unicode(void *hkl = nullptr);
 BOOL notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value);
 void update_ui_himc_locked(DWORD tid, void *himc);
+void sync_ui_himc(DWORD tid);
 void sync_ime_ui_window(DWORD tid, void *hkl);
 
 std::string to_acp(const std::u16string &s)
@@ -735,6 +736,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
             tt::ScopedLock l(imm_lock);
             update_ui_himc_locked(hwnd_tid(new_focus), c.get());
         }
+        sync_ui_himc(hwnd_tid(new_focus));
         if (c && !thread_disabled(hwnd_tid(new_focus)) && !thread_disabled(current_tid())) {
             tt_ImmSetActiveContext(new_focus, c.get(), TRUE);
             report_cursor(new_focus);
@@ -925,6 +927,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         if (focus_changed) update_ui_himc_locked(hwnd_tid(f), focus_new);
         imm_sync_hwnd_state_locked();
     }
+    if (focus_changed) sync_ui_himc(hwnd_tid(f));
     if (focus_changed && notify) {
         if (focus_old) tt_ImmSetActiveContext(f, focus_old, FALSE);
         else send_notify(f, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
@@ -966,6 +969,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
             tt::ScopedLock l(imm_lock);
             update_ui_himc_locked(wtid, c);
         }
+        sync_ui_himc(wtid);
         if (old) tt_ImmSetActiveContext(h, old, FALSE);
         else send_notify(h, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
         if (c) {
@@ -1801,15 +1805,31 @@ BOOL notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value)
     return fn ? fn(himc, action, index, value) : FALSE;
 }
 
+/* the input context the thread's IME user interface window works on; then sync_ui_himc(tid) without imm_lock */
 void update_ui_himc_locked(DWORD tid, void *himc)
 {
     auto it = ime_windows.find(tid);
-    if (it == ime_windows.end()) return;
-    it->second.ui_himc = himc;
-    HWND ui = it->second.ui_wnd;
-    if (ui && tt_window_get(ui)) {
+    if (it != ime_windows.end()) it->second.ui_himc = himc;
+}
+/* Not under imm_lock: for a window of another thread SetWindowLongPtrW takes win_lock, and user32 asks for imm_lock under
+ * win_lock (tt_imm_is_ime_window; bug: both threads waited for each other for good). */
+void sync_ui_himc(DWORD tid)
+{
+    HWND last_ui = nullptr;
+    void *last = nullptr;
+    for (;;) {   /* once more if it changed meanwhile: of two threads' calls the later change stays */
+        HWND ui = nullptr;
+        void *himc = nullptr;
+        {
+            tt::ScopedLock l(imm_lock);
+            auto it = ime_windows.find(tid);
+            if (it != ime_windows.end()) { ui = it->second.ui_wnd; himc = it->second.ui_himc; }
+        }
+        if (!ui || (ui == last_ui && himc == last) || !tt_window_get(ui)) return;
         auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
-        if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)himc);
+        if (!swl) return;
+        swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)himc);
+        last_ui = ui; last = himc;
     }
 }
 
