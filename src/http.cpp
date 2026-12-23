@@ -986,7 +986,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;
-            r->headers_done = true; r->sent = true;
+            r->headers_done = true; r->sent = true; r->cut_short = true;
             pthread_cond_broadcast(&r->cv);
             pthread_mutex_unlock(&r->mu);
             return 0;
@@ -1013,8 +1013,15 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
             bool from_https = eff ? !strncasecmp(eff, "https:", 6) : x->seen_https;
             if (from_https && !r->https_to_http && !strncasecmp(loc.c_str(), "http:", 5)) {
-                r->err = TT_HTTP_HTTPS_TO_HTTP;
-                r->errtext = "HTTPS to HTTP redirect blocked";
+                if (r->refused_is_answer) {
+                    /* shortcut: without its body, which libcurl does not hand out once it wants to follow */
+                    if (eff) r->effective_url = eff;
+                    r->headers_done = true; r->sent = true; r->cut_short = true;
+                    pthread_cond_broadcast(&r->cv);
+                } else {
+                    r->err = TT_HTTP_HTTPS_TO_HTTP;
+                    r->errtext = "HTTPS to HTTP redirect blocked";
+                }
                 pthread_mutex_unlock(&r->mu);
                 return 0;
             }
@@ -1219,7 +1226,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
-    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && (r->auth & 0x10000000u) && r->status == 401 && r->headers_done) return TT_HTTP_OK;
+    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && r->cut_short) return TT_HTTP_OK;
     if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
@@ -1891,7 +1898,7 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = r->cut_short = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
     chunk_track().reset(r);

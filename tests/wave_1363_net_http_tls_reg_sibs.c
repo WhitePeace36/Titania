@@ -34,6 +34,7 @@ BOOL WINAPI WinHttpSetOption(HINTERNET, DWORD, LPVOID, DWORD);
 BOOL WINAPI WinHttpSendRequest(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
 BOOL WINAPI WinHttpWriteData(HINTERNET, LPCVOID, DWORD, LPDWORD);
 BOOL WINAPI WinHttpReceiveResponse(HINTERNET, LPVOID);
+BOOL WINAPI WinHttpQueryHeaders(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
 BOOL WINAPI WinHttpQueryDataAvailable(HINTERNET, LPDWORD);
 BOOL WINAPI WinHttpReadData(HINTERNET, LPVOID, DWORD, LPDWORD);
 BOOL WINAPI WinHttpCloseHandle(HINTERNET);
@@ -185,6 +186,7 @@ static int recv_http_req(SOCKET s, char *buf, int cap, char *method, char *path,
     return 1;
 }
 
+static volatile LONG g_downgraded;   /* requests that came in clear text after an https one */
 static DWORD WINAPI http_server_thread(void *arg)
 {
     SOCKET ls = (SOCKET)(ULONG_PTR)arg;
@@ -206,6 +208,7 @@ static DWORD WINAPI http_server_thread(void *arg)
                     "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:%u/downgrade\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     (unsigned)g_tls_port);
             } else if (strcmp(path, "/downgraded") == 0) {
+                InterlockedIncrement(&g_downgraded);
                 rlen = snprintf(resp, sizeof(resp),
                     "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nDOWNGRADED");
             } else if (strcmp(path, "/redir303") == 0) {
@@ -411,10 +414,14 @@ static void test_http_redirects_and_cookies(void)
         HINTERNET hr = HttpOpenRequestA(hc, "GET", "/downgrade", NULL, NULL, NULL, INTERNET_FLAG_SECURE, 0);
         DWORD sf = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         InternetSetOptionA(hr, INTERNET_OPTION_SECURITY_FLAGS, &sf, sizeof(sf));
+        SetLastError(0);
         BOOL ok = HttpSendRequestA(hr, NULL, 0, NULL, 0);
         DWORD err = GetLastError();
-        CHECK(!ok && err == ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR,
-              "WinINet default blocks HTTPS->HTTP downgrade (ok=%d err=%lu want %u)", ok, err, ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR);
+        /* Windows 11 26100: ok=1 err=0 (own-tests/classified.tsv:20849); the status and that nothing goes out are inferred */
+        DWORD status = 0, cb = sizeof status;
+        HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &cb, NULL);
+        CHECK(ok && err == 0 && status == 302 && g_downgraded == 0,
+              "WinINet default does not follow the HTTPS->HTTP downgrade (ok=%d err=%lu status=%lu, %ld requests in clear text)", ok, err, status, g_downgraded);
         InternetCloseHandle(hr);
 
         /* With INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP (0x8000) it succeeds */
@@ -460,10 +467,15 @@ static void test_http_redirects_and_cookies(void)
         HINTERNET wr = WinHttpOpenRequest(wc, L"GET", L"/to-https", NULL, NULL, NULL, 0);
         DWORD sf = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         WinHttpSetOption(wr, WINHTTP_OPTION_SECURITY_FLAGS, &sf, sizeof(sf));
+        InterlockedExchange(&g_downgraded, 0);
+        SetLastError(0);
         BOOL ok = WinHttpSendRequest(wr, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(wr, NULL);
         DWORD err = GetLastError();
-        CHECK(!ok && err == ERROR_WINHTTP_REDIRECT_FAILED,
-              "WinHTTP DISALLOW_HTTPS_TO_HTTP blocks http->https->http chain (ok=%d err=%lu)", ok, err);
+        /* Windows 11 26100: ok=1 err=0 (own-tests/classified.tsv:20851); the status and that nothing goes out are inferred */
+        DWORD status = 0, cb = sizeof status;
+        WinHttpQueryHeaders(wr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, NULL, &status, &cb, NULL);
+        CHECK(ok && err == 0 && status == 302 && g_downgraded == 0,
+              "WinHTTP DISALLOW_HTTPS_TO_HTTP stops the http->https->http chain (ok=%d err=%lu status=%lu, %ld requests in clear text)", ok, err, status, g_downgraded);
         WinHttpCloseHandle(wr);
 
         /* With REDIRECT_POLICY_ALWAYS (2), http -> https -> http succeeds */

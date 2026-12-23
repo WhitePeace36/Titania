@@ -3,7 +3,7 @@
  * included, in clear text, although Option(EnableHttpsToHttpRedirects) is FALSE by default ("all redirects are followed,
  * except those that transfer from a secure URL to a non-secure URL").
  * usage: test_winhttprequest_redirect_1440 HTTPSPORT   (tests/http_server.py --tls)
- * What Send gives for a refused one is inferred (win-26100-q1440 question 268): the error of WinHttpReceiveResponse.
+ * On Windows 11 26100 a refused one is no error, the redirect itself is the answer (q1440.whr.redirect.https_to_http.*).
  */
 #define COBJMACROS
 #include <winsock2.h>
@@ -68,7 +68,7 @@ static HRESULT get(const WCHAR *url, int redirects, int to_http, LONG *status)
 int main(int argc, char **argv)
 {
     static const struct { int redirects, to_http; HRESULT hr; LONG status, requests; } t[] = {
-        { -1, -1, HRESULT_FROM_WIN32(12156) /* ERROR_WINHTTP_REDIRECT_FAILED */, 0, 0 }, { -1, 0, HRESULT_FROM_WIN32(12156), 0, 0 }, { 1, -1, HRESULT_FROM_WIN32(12156), 0, 0 },
+        { -1, -1, S_OK, 302, 0 }, { -1, 0, S_OK, 302, 0 }, { 1, -1, S_OK, 302, 0 },
         { -1, 1, S_OK, 200, 1 }, { 1, 1, S_OK, 200, 1 }, { 0, -1, S_OK, 302, 0 }, { 0, 1, S_OK, 302, 0 } };
     if (argc < 2) return 2;
     WSADATA wd;
@@ -87,6 +87,26 @@ int main(int argc, char **argv)
         hr = get(url, t[i].redirects, t[i].to_http, &status);
         CHECK(hr == t[i].hr && status == t[i].status && requests == t[i].requests && secrets == t[i].requests,
               "https to http, options 6 = %d, 12 = %d: %#lx, status %ld, %ld requests in clear text, %ld with the password", t[i].redirects, t[i].to_http, hr, status, requests, secrets);
+    }
+    /* InternetOpenUrl, and so urlmon and every download, still fails: nobody takes the empty answer for the document */
+    {
+        HMODULE wi = LoadLibraryA("wininet.dll");
+        HANDLE (WINAPI *open_session)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) = (void *)GetProcAddress(wi, "InternetOpenW");
+        HANDLE (WINAPI *open_url)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetOpenUrlW");
+        BOOL (WINAPI *set)(HANDLE, DWORD, void *, DWORD) = (void *)GetProcAddress(wi, "InternetSetOptionW"), (WINAPI *shut)(HANDLE) = (void *)GetProcAddress(wi, "InternetCloseHandle");
+        static const struct { DWORD flags, error; LONG requests; } o[] = { { 0, 12040 /* ERROR_INTERNET_HTTPS_TO_HTTP_ON_REDIR */, 0 }, { 0x8000 /* IGNORE_REDIRECT_TO_HTTP */, 0, 1 } };
+        for (unsigned i = 0; i < sizeof o / sizeof *o; i++) {
+            DWORD ignore = 0x3300;
+            HANDLE s1 = open_session(L"clr14", 1 /* DIRECT */, NULL, NULL, 0);
+            CHECK(s1 && set(s1, 31 /* INTERNET_OPTION_SECURITY_FLAGS */, &ignore, sizeof ignore), "session: error %lu", GetLastError());
+            requests = 0;
+            SetLastError(0);
+            HANDLE u = open_url(s1, url, NULL, 0, 0x80000000 /* RELOAD */ | o[i].flags, 0);
+            DWORD error = u ? 0 : GetLastError();
+            CHECK(!u == !!o[i].error && error == o[i].error && requests == o[i].requests, "InternetOpenUrl, flags %#lx: %p, error %lu, %ld requests in clear text", o[i].flags, u, error, requests);
+            if (u) shut(u);
+            shut(s1);
+        }
     }
     /* the others are followed as before */
     swprintf(url, 128, L"https://127.0.0.1:%hs/redirect", argv[1]);

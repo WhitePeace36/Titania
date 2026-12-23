@@ -59,6 +59,7 @@ struct tt_http_req {
     unsigned auth = 0, proxy_auth = 0;                        /* WINHTTP_AUTH_SCHEME_* the credentials answer; 0: any (WinINet) */
     tt_http_share *share = nullptr;
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = false;
+    bool refused_is_answer = false;                           /* !https_to_http: the refused redirect is the answer, else TT_HTTP_HTTPS_TO_HTTP */
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
@@ -77,6 +78,7 @@ struct tt_http_req {
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
     bool upload_eof = false;                                  /* chunked_upload: WinHttpReceiveResponse signaled end of request body */
+    bool cut_short = false;                                   /* this answer is the last although libcurl would go on: it is stopped */
     bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
                                 in-flight request blocked up to 1 s) */

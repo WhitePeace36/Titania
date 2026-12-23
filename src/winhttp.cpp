@@ -1165,6 +1165,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
+    r->refused_is_answer = true;
     r->max_redirects = (long)h->max_redirects;
     r->secure_protocols = s ? s->secure_protocols : h->secure_protocols;
     r->cookies = !(h->disabled & 1);
