@@ -1208,6 +1208,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (!L->cl.empty()) L->cl.back().can_wrap = combine(L->cl.back().can_wrap ? DWRITE_BREAK_CAN : DWRITE_BREAK_MAY_NOT, before) != DWRITE_BREAK_MAY_NOT;
                 bool all_ws = r.len > 0;
                 for (UINT32 k = r.start; k < r.start + r.len; k++) if (!a.breaks[k].isWhitespace) { all_ws = false; break; }
+                /* (text after it has a say: "e" of "efgh" as an object is one word with the rest, q1440.callback.inline.DetermineMinWidth) */
+                UINT32 next = r.start + r.len;
+                if (next < n && !L->spans[L->runs[ri + 1].props].p.inl) after = combine(after, a.breaks[next].breakConditionBefore);
                 Cluster c = { r.start, r.len, ri, 0, 0, r.obj_width, r.obj_width, after != DWRITE_BREAK_MAY_NOT, all_ws, false, false, (r.level & 1) != 0, r.level };
                 L->cl.push_back(c);
                 continue;
@@ -1360,6 +1363,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (rtl_para()) { *right = bearing(first, cl[first].g0, false); *left = bearing(last, cl[last].g1 - 1, true); }
         else { *left = bearing(first, cl[first].g0, true); *right = bearing(last, cl[last].g1 - 1, false); }
     }
+    FLOAT line_gap(FLOAT gap) const { return fd.gap_usage == 1 /* DWRITE_FONT_LINE_GAP_USAGE_DISABLED */ ? 0 : gap; }
     void measure_lines()
     {
         auto &runs = L->runs;
@@ -1389,18 +1393,18 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             for (UINT32 k = l.c0; k < l.c1; k++) { l.width_ws += cl[k].width; if (!cl[k].ws && !cl[k].newline) content_end = k + 1; }
             for (UINT32 k = l.c0; k < content_end; k++) l.width += cl[k].width;
             /* height */
-            FLOAT asc = 0, desc = 0, gap = 0;
-            for (UINT32 k = l.c0; k < l.c1; k++) { const Run &r = runs[cl[k].run]; asc = std::max(asc, r.ascent); desc = std::max(desc, r.descent); gap = std::max(gap, r.gap); }
+            FLOAT asc = 0, desc = 0, base = 0, gap = 0;   /* base: ascent and line gap, of the font that needs most (an object has no gap) */
+            for (UINT32 k = l.c0; k < l.c1; k++) { const Run &r = runs[cl[k].run]; asc = std::max(asc, r.ascent); desc = std::max(desc, r.descent); base = std::max(base, r.ascent + line_gap(r.gap)); }
             if (l.c0 == l.c1) {
                 if (!cl.empty() && l.c0 == cl.size()) { const Run &r = runs[cl.back().run]; asc = r.ascent; desc = r.descent; gap = r.gap; }
                 else empty_line_metrics(&asc, &desc, &gap);
+                base = asc + line_gap(gap);
             }
-            if (fd.gap_usage == 1 /* DWRITE_FONT_LINE_GAP_USAGE_DISABLED */) gap = 0;
             if (fd.spacing_method == 1) { l.height = fd.spacing; l.baseline = fd.baseline; }
             else if (fd.spacing_method == 2) {   /* leadingBefore: the share of the added leading that goes above the line */
-                l.height = (asc + desc + gap) * fd.spacing;
-                l.baseline = (asc + gap) * fd.baseline + (l.height - (asc + desc + gap)) * fd.leading_before;
-            } else { l.height = asc + desc + gap; l.baseline = asc + gap; }
+                l.height = (base + desc) * fd.spacing;
+                l.baseline = base * fd.baseline + (l.height - (base + desc)) * fd.leading_before;
+            } else { l.height = base + desc; l.baseline = base; }
             l.lead_before = l.baseline - asc; l.lead_after = l.height - l.baseline - desc;
             l.top = y;
             y += l.height;
@@ -2020,6 +2024,10 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             return;
         }
         *m = { c.start, c.len, c.x, top + l.top, c.visible ? c.width : 0, l.height, c.level, TRUE, !c.visible };
+        if (!fd.spacing_method) {   /* as high as its font: something else may make the line higher (q1440.callback.inline.HitTestTextPosition) */
+            FLOAT up = run.ascent + line_gap(run.gap);
+            m->top += l.baseline - up; m->height = up + run.descent;
+        }
     }
     UINT32 cluster_of(UINT32 pos) const
     {

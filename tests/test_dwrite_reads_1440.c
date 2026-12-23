@@ -515,6 +515,32 @@ static HRESULT ask(int q, char *o)
     }
     return hr;
 }
+/* GetOverhangMetrics of the layouts below. Recorded with Arial: "-6 30 -3467 -1670", in the narrow box "30 -36 -4538 -1150"; with the
+ * sign "-6 80 -6 -1720" and "-6 80 -273 -1720". The font that stands for it here has its widths, but not its outlines, so the ink
+ * of the letters at the edges comes from the font (Arial's: a begins 74 units in, d is 1466 high, p 407 deep) */
+static DWRITE_GLYPH_METRICS letter(WCHAR c)
+{
+    UINT32 cp = c; UINT16 g = 0; DWRITE_GLYPH_METRICS m = { 0 };
+    CHECK(!IDWriteFontFace_GetGlyphIndices(g_face, &cp, 1, &g) && !IDWriteFontFace_GetDesignGlyphMetrics(g_face, &g, 1, &m, FALSE), "glyph");
+    return m;
+}
+static void ink(int kind, BOOL narrow, char *o)
+{
+    DWRITE_FONT_METRICS f; IDWriteFontFace_GetMetrics(g_face, &f);
+    const FLOAT u = 16.0f / f.designUnitsPerEm, base = (f.ascent + f.lineGap) * u, line = base + f.descent * u;
+    const WCHAR *row = kind ? narrow ? L"abcd" : L"abcd efg" : narrow ? L"fgh" : L"abcd fgh ijkl mnop";   /* that reaches furthest, and the object */
+    DWRITE_GLYPH_METRICS a = letter('a'), b = letter('b'), d = letter('d'), p = letter('p'), last = letter(row[lstrlenW(row) - 1]);
+    FLOAT left = -a.leftSideBearing * u, top = 3, right = 25, bottom = 33;
+    for (int i = 0; row[i]; i++) right += letter(row[i]).advanceWidth * u;
+    right += kind ? 3 - 90 : -last.rightSideBearing * u - 500;
+    if (kind) { top = 3 - (base - 20); bottom = base - 20 + 33; }
+    else if (narrow) {
+        INT32 hb = b.verticalOriginY - b.topSideBearing, hd = d.verticalOriginY - d.topSideBearing;
+        left = 3; top = (hb > hd ? hb : hd) * u - base;
+        bottom = 2 * line + 30 + base + ((INT32)p.advanceHeight - p.bottomSideBearing - p.verticalOriginY) * u;
+    }
+    sprintf(o, "%d %d %d %d", ten(left), ten(top), ten(right), ten(bottom - 200));
+}
 /* the layout of the recordings, kind: 0 with the inline object, 1 with the trimming sign, 2 with the program's collection */
 static void with_object(int kind)
 {
@@ -529,6 +555,25 @@ static IDWriteTextFormat *format16(IDWriteFontCollection *c)
     IDWriteTextFormat *was = g_fmt;
     CHECK(!IDWriteFactory_CreateTextFormat(g_f0, L"Arial", c, 400, 0, 5, 16, L"en-us", &g_fmt), "format");
     return was;
+}
+static void case_asks(void)
+{
+    static const int acts[] = { A_NONE, A_SIZE, A_WIDTH, A_METRICS, A_NO_EFFECT, A_HIT, A_NO_OBJECT };
+    IDWriteTextFormat *was = format16(NULL); char got[200], again[200], edges[200];
+    g_orefs = 1;
+    for (int kind = 0; kind < 2; kind++) for (int q = 0; q < ASKS; q++) for (int a = 0; a < 7 - kind; a++) {
+        const char *want = acts[a] == A_WIDTH ? g_asks[q].want[kind].width : g_asks[q].want[kind].same;
+        if (q == 1) ink(kind, acts[a] == A_WIDTH, edges), want = edges;
+        with_object(kind);
+        g_act = acts[a]; g_nested = 0x7FFFFFFF; g_when = 1;
+        HRESULT hr = ask(q, got); int calls = g_calls;
+        CHECK(!hr && !g_nested && (acts[a] || calls == (q == 1 ? 3 : 2)), "%d.%s.%d: %#lx, nested %#lx, %d calls", kind, g_asks[q].call, acts[a], hr, g_nested, calls);
+        hr = ask(q, again);
+        CHECK(!hr && !strcmp(got, again) && (!want || !strcmp(got, want)), "%d.%s.%d: %#lx, %s, again %s, not %s", kind, g_asks[q].call, acts[a], hr, got, again, want ? want : "");
+        IDWriteTextLayout_Release(g_lay);
+        CHECK(g_orefs == 1, "%d.%s.%d: %ld references", kind, g_asks[q].call, acts[a], g_orefs);
+    }
+    IDWriteTextFormat_Release(g_fmt); g_fmt = was;
 }
 /* ---- the inline object, the sign or an effect releases the last reference to the layout in the middle of each of these calls: it
  * answers as ever, and the layout goes away after it */
@@ -1037,7 +1082,7 @@ static void case_key(void)
 }
 
 static const struct { const char *name; void (*run)(void); } g_cases[] = {
-    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "last", case_last }, { "find", case_find }, { "draw", case_draw }, { "empty", case_empty },
+    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "asks", case_asks }, { "last", case_last }, { "find", case_find }, { "draw", case_draw }, { "empty", case_empty },
     { "fallback", case_fallback }, { "format", case_format }, { "length", case_length }, { "locale", case_locale }, { "justified", case_justified }, { "spacing", case_spacing },
     { "woff", case_woff }, { "indices", case_indices }, { "match", case_match }, { "builder", case_builder }, { "file", case_file }, { "path", case_path }, { "key", case_key },
     { "leave", case_leave },   /* the last: a call left half way leaves font faces behind, "file" wants none */
