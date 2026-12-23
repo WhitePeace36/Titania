@@ -129,6 +129,9 @@ process and its children always see each other.
     the window. Where it does not (the kernel's bottom-up layout: `setarch -L`, `vm.legacy_va_layout=1`;
     valgrind, qemu-user: their address space ends below the window) every reservation is given back and
     the process runs in the legacy layout, with one log line;
+  - Freeing 4 MB or more (`VirtualFree`, `UnmapViewOfFile`, `DiscardVirtualMemory`; `vm_away`): under the memory lock the pages are
+    only moved out of the range (`mremap` with `MREMAP_DONTUNMAP`, microseconds), the kernel frees them after it. Other
+    threads' `VirtualAlloc` & co. do not wait for that (64 MB: 0.1 ms instead of 2 to 9 ms).
   - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
     `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses
     (`vm.max_map_count`), anonymous memory is dropped and closed in place instead; a range for which that

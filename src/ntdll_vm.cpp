@@ -1565,6 +1565,8 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
         if (next <= p) break;
         p = next;
     }
+    extern bool tt_vm_any_locked;   /* kernel32_vm.cpp */
+    __atomic_store_n(&tt_vm_any_locked, true, __ATOMIC_RELAXED);
     if (mlock((void *)a, e - a)) return errno == ENOMEM || errno == EPERM || errno == EAGAIN ? ST_WORKING_SET_QUOTA : ST_INVALID_PARAMETER;
     extern bool tt_ws_watch_enabled;
     extern void tt_ws_watch_record_range(void *pc, void *base, size_t pages);

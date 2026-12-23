@@ -9132,6 +9132,9 @@ src/seh.cpp                    ^test_frame_trace_1440\b
 src/seh32.cpp                  ^test_frame_trace_1440\b
 tests/test_trace_budget_1440.c ^test_trace_budget_1440\b
 src/vblank.cpp                 ^test_frame_trace_1440\b
+tests/test_vm_free_unlocked_1440.c ^test_vm_free_unlocked_1440\b
+src/kernel32_vm.cpp            ^test_vm_free_unlocked_1440\b
+src/ntdll_vm.cpp               ^test_vm_free_unlocked_1440\b
 src/iocp.cpp                   ^test_frame_trace_1440\b
 src/ntdll_obj.cpp              ^test_frame_trace_1440\b
 src/process.cpp                ^test_frame_trace_1440\b

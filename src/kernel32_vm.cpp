@@ -2755,6 +2755,71 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
     }
     return cand && (uintptr_t)cand->r.base + cand->r.size > lo;
 }
+/* The pages of a large range, taken out of it under mem_lock and freed after that. Bug: freeing 64 MB takes the kernel
+ * milliseconds, and every VirtualAlloc, VirtualFree, VirtualProtect and guard-page fault of the process waited for it (up to
+ * 9 ms, 18 ms for a view of 256 MB: a stutter). mremap moves the page tables elsewhere in microseconds and leaves the range
+ * mapped and empty, so nothing else changes under the lock and nobody sees anything unfinished after it. (In those
+ * microseconds a late access of another thread reads zeros; a late write is dropped with the range.) */
+struct vm_away {
+    static constexpr size_t LARGE = 4u << 20, TABLE = 2u << 20;   /* below LARGE, freeing takes hardly longer than moving */
+    struct { void *at; size_t size; } part[16];
+    int n = 0;
+    vm_away() = default;
+    vm_away(const vm_away &) = delete;
+    ~vm_away() { if (__builtin_expect(n != 0, 0)) drop(); }   /* (declared before mem_lock is taken) */
+    void take(uint8_t *a, size_t size) { if (__builtin_expect(size >= LARGE, 0)) take_committed(a, a + size); }   /* mem_lock held */
+    __attribute__((noinline, cold)) void take_committed(uint8_t *a, uint8_t *e)
+    {
+        for (region_node *k = region_first_ending_above(a); k && k->r.base < e; k = region_next(k)) {
+            uint8_t *lo = std::max(k->r.base, a), *hi = std::min(k->r.base + k->r.size, e);
+            if (k->r.state == MEM_COMMIT && lo < hi && (size_t)(hi - lo) >= LARGE) take_mapped(lo, (size_t)(hi - lo));
+        }
+    }
+    __attribute__((noinline, cold)) void take_mapped(void *a, size_t size)
+    {
+        /* a free place, aligned like the range (whole page tables move then). Only a hint: MREMAP_FIXED that fails can leave a
+         * hole, which another thread's mapping may fill */
+        void *room = mmap(NULL, size + TABLE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (room == MAP_FAILED) return;
+        munmap(room, size + TABLE);
+        int had = n;
+        move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
+        if (!had && n) tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
+    }
+private:
+    void move(uintptr_t a, uintptr_t to, size_t size)
+    {
+        if (n == (int)std::size(part)) return;
+        long p = syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
+        if (p != -1) { part[n++] = { (void *)p, size }; return; }
+        if (size < LARGE) return;   /* what stays is freed under the lock, as is everything on a kernel without this */
+        size_t half = (size / 2 + TABLE - 1) & ~(TABLE - 1);   /* several mappings: piece by piece */
+        move(a, to, half);
+        move(a + half, to + half, size - half);
+    }
+    __attribute__((noinline, cold)) void drop()
+    {
+        static const bool pause = [] { const char *m = getenv("TITANIA_VM_TEST"); return m && !strcmp(m, "pause"); }();
+        if (pause) { timespec ts = { 0, 200000000 }; nanosleep(&ts, NULL); }   /* (tests: what others can do meanwhile) */
+        for (int i = 0; i < n; i++) {
+            /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
+             * 6.17 it lets them in between two steps) */
+            for (size_t o = 0; o < part[i].size; o += TABLE) madvise((char *)part[i].at + o, std::min(TABLE, part[i].size - o), MADV_DONTNEED);
+            munmap(part[i].at, part[i].size);
+        }
+        tt_nosuspend_leave();
+    }
+};
+/* a fresh reservation over private memory [a, a + size), mem_lock held */
+static bool map_afresh_locked(uint8_t *a, size_t size, vm_away &away)
+{
+    away.take(a, size);
+    if (mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED) return true;
+    if (!away.n) return false;
+    mprotect(a, size, PROT_NONE);   /* (the contents are gone already) */
+    madvise(a, size, MADV_DONTNEED);
+    return true;
+}
 /* Release a page-aligned subrange [a, a+sz) already erased from the region tree.
  * Outside the fast paths, processes each 64 KiB unit individually so straddling a pool boundary never munmaps inside a pool,
  * and only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit.
@@ -2888,7 +2953,9 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 void tt_vm_unmap(void *addr, size_t size)
 {
     vm_change changed_;   /* (when it returns) */
+    vm_away away;
     mem_lock_enter();
+    if (size >= vm_away::LARGE) away.take_mapped(addr, (size + 0xFFF) & ~(size_t)0xFFF);
     vm_unmap_locked(addr, (size + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
 }
@@ -2896,8 +2963,10 @@ void tt_vm_unmap(void *addr, size_t size)
 void tt_memory_unregister_unmap(void *base, size_t size)
 {
     vm_change changed_;   /* (when it returns) */
+    vm_away away;
     mem_lock_enter();
     uint8_t *ab = (uint8_t *)base;
+    away.take(ab, (size + 0xFFF) & ~(size_t)0xFFF);
     vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
@@ -2918,6 +2987,7 @@ void tt_memory_unregister_unmap(void *base, size_t size)
 bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *is_image_out)
 {
     if (!p) return false;
+    vm_away away;
     mem_lock_enter();
     region_node *hit = region_find(p);
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & (4 | 8)) ||
@@ -2946,6 +3016,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         mem_lock_leave();
         return false;
     }
+    if (!is_image) away.take(ab, total);
     vm_mapped_view_remove(ab);
     rsec *dead = rviews_drop_locked(ab);
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
@@ -3014,6 +3085,7 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
 NTSTATUS tt_vm_unmap_view_preserve(const void *p)
 {
     vm_change changed_;   /* (when it returns) */
+    vm_away away;
     mem_lock_enter();
     region_node *hit = p ? region_find(p) : NULL;
     if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE)) { mem_lock_leave(); return (NTSTATUS)0xC0000019; }
@@ -3022,6 +3094,7 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
     size_t total = 0;
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n))
         if ((size_t)(n->r.base + n->r.size - ab) > total) total = (size_t)(n->r.base + n->r.size - ab);
+    if (DWORD ap = hit->r.alloc_prot & 0xFF; ap != 0x08 && ap != 0x80) away.take(ab, total);   /* (the view may stay: not its private copies) */
     if (mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
         mem_lock_leave();
         return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
@@ -3308,6 +3381,7 @@ static bool reset_writable(const region &r)
     DWORD p = r.prot & 0x1FF;   /* (PAGE_GUARD included: such a page is not writable yet) */
     return r.state == MEM_COMMIT && r.type == MEM_PRIVATE && (p == 0x04 || p == 0x40);
 }
+bool tt_vm_any_locked;   /* the program has called VirtualLock */
 static uint64_t vm_unmap_gen;   /* bumped under mem_lock on MEM_RELEASE / MEM_DECOMMIT */
 
 /* MEM_RESET: like Windows the kernel takes the pages only when it needs memory (MADV_FREE; a write cancels that).
@@ -3657,6 +3731,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
     if (!valid_type) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     if ((type & (MEM_PRESERVE_PH | MEM_COALESCE_PH)) && !size) return (NTSTATUS)0xC00000F1;   /* STATUS_INVALID_PARAMETER_3 */
     if (!addr) return (NTSTATUS)0xC00000A0;   /* STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS */
+    vm_away away;
     mem_lock_enter();
     uint8_t *a_pg = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     region_node *n = region_find(a_pg);
@@ -3697,9 +3772,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
                 if ((size_t)(e - ab) > total) total = (size_t)(e - ab);
             }
             if (a_pg != ab || sz != total) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
-            if (mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
-                mem_lock_leave(); return (NTSTATUS)0xC0000017;
-            }
+            if (!map_afresh_locked(ab, total, away)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }
             if (n->r.flags & REG_F_WRITE_WATCH) {
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
@@ -3736,6 +3809,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
         auto release_whole_locked = [&]() {
             bool had_commit = false;
             uint16_t rflags = 0;
+            away.take(ab, total);
             for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                 region_node *nxt = region_next(k);
                 if (k->r.state == MEM_COMMIT) had_commit = true;
@@ -3800,6 +3874,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
                 if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
                 bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
                 uint8_t *end = a_pg + sz;
+                away.take(a_pg, sz);
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
                     uint8_t *kb = k->r.base, *ke = kb + k->r.size;
@@ -3845,10 +3920,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
             mem_lock_leave();
             return hits_other ? (NTSTATUS)0xC000000D : (NTSTATUS)0xC000001A;
         }
-        if (mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
-            mem_lock_leave();
-            return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
-        }
+        if (!map_afresh_locked(a, size, away)) { mem_lock_leave(); return (NTSTATUS)0xC0000017; }   /* STATUS_NO_MEMORY */
         if (n->r.flags & REG_F_WRITE_WATCH) {
             extern void tt_write_watch_rearm(void *addr, size_t size);
             tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
@@ -5978,6 +6050,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         DWORD b = p & 0xFF;
         return b == 0x04 /* PAGE_READWRITE */ || b == 0x40 /* PAGE_EXECUTE_READWRITE */;
     };
+    vm_away away;
     mem_lock_enter();
     bool used_host = false;
     uintptr_t first_host = end;
@@ -6070,6 +6143,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         }
     }
     DWORD err = 0;
+    if (discard && !used_host && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED)) away.take((uint8_t *)addr, size);   /* (taking would undo a VirtualLock) */
     if (discard && madvise(addr, size, MADV_DONTNEED) != 0) {
         /* Linux returns EINVAL for mlock'd (VirtualLock) pages without discarding — benign for Windows
          * DiscardVirtualMemory, whereas ENOMEM means part of the range is unmapped. */
