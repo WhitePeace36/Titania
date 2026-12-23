@@ -408,7 +408,7 @@ static void leave(bool ends)
         }
         set_claim(&s->tty, l.me, TT_TTY_NONE);
         if (s->tty.creator == l.me) __atomic_store_n(&s->tty.others, TT_TTY_LEFT, __ATOMIC_RELEASE);
-        const bool leader = group == self && getpgid(getppid()) != group;
+        const bool leader = s->tty.over != 2 && group == self && getpgid(getppid()) != group;
         if (ends && leader && s->tty.creator == l.me && !s->tty.over) s->tty.over = 1;
         if (last || leader) give_back(s);
         else apply(s);

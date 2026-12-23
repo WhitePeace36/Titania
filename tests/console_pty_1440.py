@@ -330,7 +330,7 @@ def jobs_case(name, arg):
         check(j.said(b"(no line end)", 2), "the child's read goes on")
         check(j.until(lambda: not cpu(), 2), "the child goes on")
         j.kill()
-    elif name == "gone" and arg == "pipe":     # PROGRAM | cat: the shell waits for cat too, so the program's child still has the terminal
+    elif name == "gone" and arg[:4] == "pipe": # PROGRAM | cat: the shell waits for cat too, so the program's child still has the terminal
         j = Job(["bash", "-c", 'set -m; "$@" | cat', "bash"] + run + ["gone", "getch"])
         check(j.said(b"@ready"), "it did not start")
         leader = os.tcgetpgrp(j.tty)
@@ -340,11 +340,10 @@ def jobs_case(name, arg):
             except OSError:
                 return True
         check(leader != j.pid and not ended(), "it is no job of its own")
-        j.sign("end")
-        check(j.until(ended, 3), "it did not end")
-        j.sign("read")
-        check(j.said(b"@reading", 3), "the child does not read")
-        check(j.until(lambda: not j.mode()[3] & (ECHO | ICANON), 3), "the child's _getch has echo and lines")
+        for step in ("read", "end") if arg == "pipe reads" else ("end", "read"):
+            j.sign(step)
+            check(j.until(ended, 3) if step == "end" else j.said(b"@reading", 3), "it did not " + step)
+            check(b"@reading" not in j.out or j.until(lambda: not j.mode()[3] & (ECHO | ICANON), 3), "the child's _getch has echo and lines after " + step)
         os.write(j.fd, b"k")
         check(j.finish(3) == 0 and b"k" not in j.out.split(b"@reading")[-1], "it ended with %s, or the key is shown" % j.code)
     elif name == "gone":                       # it ends, or is killed, and only then its child reads a line, gets a key or waits
@@ -559,7 +558,7 @@ CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
 CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("query", "pieces"), ("query", "late 0.3"), ("query", "late 2"), ("keys", "late 0.3"), ("keys", "late 2"), ("pager", "m"), ("kill", "line"), ("reattach", ""), ("kill", "wait")]
 CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
-CASES += [("gone", how) for how in ("line", "getch", "wait", "race", "kill", "pipe")] + [("echo", ""), ("echo", "2"), ("flush", ""), ("keys", "alt")]
+CASES += [("gone", how) for how in ("line", "getch", "wait", "race", "kill", "pipe", "pipe reads")] + [("echo", ""), ("echo", "2"), ("flush", ""), ("keys", "alt")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 
