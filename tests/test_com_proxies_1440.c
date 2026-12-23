@@ -6,6 +6,8 @@
  *   end      CoUninitialize releases every object marshalled in its apartment, and no object of another one
  *   discon   CoDisconnectObject by another apartment than the object's returns 0 and changes nothing (W19-79; Windows
  *            10.0.26100: sweep269 discon.*)
+ *   class_object  a class object of an STA that the MTA fetched: CoDisconnectObject and CoRevokeClassObject in that STA do
+ *            disconnect it (COMP-7)
  *   agg      an aggregated AVIFile or WAVFile counts its interfaces on the outer object (LOGIC-10)
  */
 #define COBJMACROS
@@ -254,6 +256,50 @@ static void discon(DWORD owner, DWORD client)
     apt_end(&o);
 }
 
+/* ------------------------------------------------------------------ class_object */
+
+static const CLSID clsid_of_obj = { 0x1440c0b7, 0x5a11, 0x4e02, { 0x9c, 0x31, 0x52, 0x6b, 0x0d, 0x77, 0x14, 0x40 } };
+static DWORD cookie;
+static void c_register(void) { OK(CoRegisterClassObject(&clsid_of_obj, (IUnknown *)&obj.iface, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &cookie)); }
+static void c_revoke(void) { OK(CoRevokeClassObject(cookie)); }
+static void c_get(void)
+{
+    cf = NULL;
+    OK(CoGetClassObject(&clsid_of_obj, CLSCTX_LOCAL_SERVER, NULL, &IID_IClassFactory, (void **)&cf));
+    CHECK(cf && cf != &obj.iface, "%p", (void *)cf);
+}
+static void c_gone(void)
+{
+    IUnknown *u = (IUnknown *)1;
+    LONG calls = obj.calls;
+    if (!cf) return;
+    HRESULT hr = IClassFactory_CreateInstance(cf, NULL, &IID_IUnknown, (void **)&u);
+    CHECK(FAILED(hr) && hr != E_NOINTERFACE && !u && obj.calls == calls, "%#lx, %ld calls", hr, obj.calls - calls);
+    IClassFactory_Release(cf);
+}
+static void class_object(void)
+{
+    Apt o, c;
+    memset(&obj, 0, sizeof obj);
+    obj.iface.lpVtbl = &o_vtbl;
+    obj.refs = 1;
+    apt_start(&o, COINIT_APARTMENTTHREADED);
+    apt_start(&c, COINIT_MULTITHREADED);
+    for (int revoke = 0; revoke < 2; revoke++) {
+        apt_do(&o, c_register);
+        LONG refs = obj.refs;
+        apt_do(&c, c_get);
+        CHECK(obj.refs > refs, "%ld references, %ld before", obj.refs, refs);
+        apt_do(&o, revoke ? c_revoke : d_disconnect);
+        CHECK(obj.refs == (revoke ? 1 : refs), "%s: %ld references, %ld when registered", revoke ? "revoke" : "disconnect", obj.refs, refs);
+        apt_do(&c, c_gone);
+        if (!revoke) apt_do(&o, c_revoke);
+        CHECK(obj.refs == 1, "%ld references at the end", obj.refs);
+    }
+    apt_end(&c);
+    apt_end(&o);
+}
+
 /* ------------------------------------------------------------------ agg */
 
 static const IID kIID_IAVIFile = { 0x00020020, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
@@ -302,6 +348,7 @@ int main(int argc, char **argv)
         discon(COINIT_APARTMENTTHREADED, COINIT_APARTMENTTHREADED);
         discon(COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED);
         discon(COINIT_MULTITHREADED, COINIT_APARTMENTTHREADED);
+        class_object();
         agg(0x00020000, "AVIFile", FALSE);
         agg(0x00020003, "WAVFile", TRUE);
     }

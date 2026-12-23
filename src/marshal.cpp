@@ -1898,7 +1898,8 @@ void disconnect(tt::IUnknown *identity)
         tt::ScopedLock l(table_lock);
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
-            if (!sm || sm->apt != apt) break;
+            /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
+            if (!sm || (sm->apt != apt && sm->apt != kSyntheticHostStaApt)) break;
             if (stub_has_other_pinner_locked(sm)) {
                 tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
