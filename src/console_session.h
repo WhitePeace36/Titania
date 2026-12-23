@@ -2,6 +2,7 @@
 #include "titania.h"
 #include <stdint.h>
 #include <termios.h>
+#include <string>
 
 /* Shared-memory console session + ConDrv custom object kinds.
  * Shared via memfd across inherited CUI children, AttachConsole(pid), and DuplicateHandle. */
@@ -30,6 +31,7 @@ struct tt_console_tty {
     uint32_t creator;          /* pid: the console's first process, which the shell waits for */
     uint32_t others;           /* atomic: TT_TTY_ALONE... */
     uint32_t looked;           /* atomic: CLOCK_MONOTONIC ms, the last look that changed the mode for a moment */
+    uint32_t owed, asked;      /* atomic: answers to ESC[6n that did not come yet, and the time of the last question */
 };
 /* the strongest one sets the mode. WATCH waits for input and leaves it there, WATCH_KEYS too, in a program that
  * asked for keys; ASK waits for the terminal's own answer: none up to it reads a program's input */
@@ -83,6 +85,9 @@ void tt_tty_signals(void);
 bool tt_tty_claim(uint32_t what);
 bool tt_tty_others(void);
 bool tt_tty_look(void);
+void tt_tty_asked(void);
+bool tt_tty_owes(void);
+size_t tt_tty_answer(std::string &s, int *x, int *y);
 bool tt_tty_edits(bool keys);
 size_t tt_tty_took(const char *bytes, size_t n, bool line);
 void tt_tty_mode_changed(void);

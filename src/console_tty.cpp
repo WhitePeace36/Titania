@@ -279,6 +279,44 @@ bool tt_tty_claim(uint32_t what)
 /* Without a line's end the terminal tells what is typed only in raw mode. Between the reads of a script that goes on it stays as
  * it is (its user could not edit the line any more), but for a program that reads keys */
 static bool may_look(tt_console_shm *s) { return __atomic_load_n(&s->tty.others, __ATOMIC_ACQUIRE) != TT_TTY_LEFT || !(__atomic_load_n(&s->in_mode, __ATOMIC_ACQUIRE) & LINE_INPUT); }
+static uint32_t now_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+}
+/* The terminal is asked for the cursor position (console_output.cpp). Its answer comes as if it was typed, over a slow connection
+ * after the asker stopped waiting: whoever reads it takes it out (bug: the program got characters that nobody typed).
+ * shortcut: none is expected after 10 s; the first ESC[n;mR until then is taken for it, also if it is a key (Shift+F3 of xterm) */
+void tt_tty_asked(void)
+{
+    tt_console_shm *s = console();
+    if (!s) return;
+    if (!tt_tty_owes()) __atomic_store_n(&s->tty.owed, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->tty.asked, now_ms(), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->tty.owed, 1u, __ATOMIC_RELEASE);
+}
+bool tt_tty_owes(void)
+{
+    tt_console_shm *s = console();
+    return s && __atomic_load_n(&s->tty.owed, __ATOMIC_ACQUIRE) && now_ms() - __atomic_load_n(&s->tty.asked, __ATOMIC_RELAXED) < 10000 && isatty(0);   /* (a file on stdin has none) */
+}
+/* takes one answer out of s and tells where it was (npos: none is in it) */
+size_t tt_tty_answer(std::string &s, int *x, int *y)
+{
+    tt_console_shm *c = console();
+    if (!c || !tt_tty_owes()) return std::string::npos;
+    for (size_t e = s.find("\033["); e != std::string::npos; e = s.find("\033[", e + 2)) {   /* (a key can be a sequence too) */
+        int row = 0, col = 0, len = 0;
+        if (sscanf(s.c_str() + e, "\033[%d;%dR%n", &row, &col, &len) != 2 || !len || row <= 0 || col <= 0) continue;
+        *x = col - 1; *y = row - 1;
+        s.erase(e, (size_t)len);
+        uint32_t *owed = &c->tty.owed, v = __atomic_load_n(owed, __ATOMIC_RELAXED);
+        while (v && !__atomic_compare_exchange_n(owed, &v, v - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        return e;
+    }
+    return std::string::npos;
+}
 /* Is there something typed that no other process reads, also in a line that is not finished yet? The terminal has its mode again
  * when this returns, and changes it for that at most every 10 ms: other programs use it too (bug: it stayed raw, for the shell
  * after a pager or SIGKILL as well; in a busy loop a program that started then took the wrong mode for the user's) */
@@ -290,9 +328,7 @@ bool tt_tty_look(void)
     struct pollfd p = { 0, POLLIN, 0 };
     const bool there = poll(&p, 1, 0) > 0;                               /* (Ctrl+D too, which FIONREAD does not count) */
     if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;         /* closed: the end of the input; it has no foreground */
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const uint32_t ms = (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+    const uint32_t ms = now_ms();
     if (!there && (ms - __atomic_load_n(&t->looked, __ATOMIC_RELAXED) < 10 || !may_look(s))) return false;
     if (claimed(t, (uint32_t)self) >= TT_TTY_ASK || !tt_tty_fg()) return false;
     if (there) return true;

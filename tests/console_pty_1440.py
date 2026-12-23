@@ -360,9 +360,16 @@ def jobs_case(name, arg):
         check(most < 200, "one look of ten takes %d us" % most)
         check(j.finish(8) == 0, "it ended with %s" % j.code)
     elif name == "keys":                       # typed in the wait of a program that reads keys: each one once, and no echo
-        pipe, how = arg[:4] == "cat ", arg.replace("cat ", "")
-        j = Job((["sh", "-c", '"$@" | cat', "sh"] if pipe else []) + run + ["keys", how])
+        pipe, how, late = arg[:4] == "cat ", arg.replace("cat ", ""), arg[:4] == "late"
+        j = Job((["sh", "-c", '"$@" | cat', "sh"] if pipe else []) + run + ["keys", "" if late else how], answers=not late)
         check(j.said(b"go"), "it did not start")
+        if late:                               # the terminal's answer comes when the program waits already: it is no key
+            check(j.said(b"\x1b[6n"), "it did not ask")
+            time.sleep(float(arg[5:]))
+            os.write(j.fd, b"\x1b[24;80R")
+            held = lambda: fcntl.ioctl(j.tty, termios.FIONREAD, b"\0" * 4) != b"\0" * 4
+            check(j.until(lambda: not held(), 3), "nobody reads the answer")
+            time.sleep(0.05)                   # (its wait begins again)
         want = b""
         for key, shown in ((b"\x7f", b"[8:8]"), (b"a", b"[41:61]"), (b"\x7f", b"[8:8]"), (b"b", b"[42:62]"), (b"\x04", b"[44:4]"),
                            (b"\x15", b"[55:15]"), (b"\x17", b"[57:17]"), (b"\x13", b"[53:13]"), (b"\x1b[A", b"[26:0]"), (b"q", b"[51:71]")):
@@ -427,6 +434,17 @@ def jobs_case(name, arg):
         check(j.finish(8) == 0, "it ended with %s" % j.code)
         for line in (b"abcd", b"efgh"):
             check(b"<%s>" % line in j.out and j.out.count(line) == 2, "%s: %d times" % (line.decode(), j.out.count(line) - 1))
+    elif name == "query" and arg[:4] == "late":   # the terminal's answer comes when the program reads a line: nobody typed it
+        j = Job(run + ["query"], answers=False)
+        check(j.said(b"\x1b[6n"), "it did not ask")
+        time.sleep(float(arg[5:]))
+        for piece in (b"\x1b[24;80R",) if arg == "late 2" else (b"x\x1b[24;", b"80R"):
+            os.write(j.fd, piece)
+            time.sleep(0.03)
+        os.write(j.fd, b"abz\x7fc\r")
+        want = b"abc" if arg == "late 2" else b"xabc"
+        check(j.finish(8) == 0 and b"<%s>" % want in j.out, "it ended with %s, or the answer is in the line" % j.code)
+        check(b"80R" not in j.out, "the answer is on the terminal")
     elif name == "query" and arg:              # a key that is a sequence itself, before the terminal's answer
         j = Job(run + ["query"], answers=False)
         check(j.said(b"\x1b[6n"), "it did not ask")
@@ -487,7 +505,7 @@ CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch
 CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
 CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
 CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
-CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("query", "pieces"), ("pager", "m"), ("kill", "line"), ("reattach", ""), ("kill", "wait")]
+CASES += [("script", "d"), ("left", "f"), ("orphan", ""), ("busy", ""), ("keys", ""), ("keys", "look"), ("keys", "text"), ("keys", "line"), ("less", "write"), ("less", "wait"), ("query", "arrow"), ("query", "pieces"), ("query", "late 0.3"), ("query", "late 2"), ("keys", "late 0.3"), ("keys", "late 2"), ("pager", "m"), ("kill", "line"), ("reattach", ""), ("kill", "wait")]
 CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "read", "getch")]   # behind a pipe a wait waits for keys once the program asked for them
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 

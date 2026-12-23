@@ -510,20 +510,15 @@ bool query_cursor(int fd, int *x, int *y)
     ssize_t wr;
     do { wr = write(fd, "\033[6n", 4); } while (wr < 0 && errno == EINTR);
     if (wr == 4) {
+        tt_tty_asked();                        /* (this claim keeps the other readers away until here) */
         std::string got;
-        for (int tries = 0; tries < 20 && !ok; tries++) {
+        for (int tries = 0; tries < 20 && tt_tty_owes(); tries++) {   /* an earlier question can be open too: the last answer counts */
             if (tt_poll_fd_eintr(0, POLLIN, 10) <= 0) continue;
             char buf[64];
             ssize_t n;
             do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
             if (n > 0) got.append(buf, (size_t)n);
-            /* a key can be a sequence too (bug: an arrow key before the answer took all up to its R along) */
-            for (size_t e = got.find("\033["); e != std::string::npos && !ok; e = got.find("\033[", e + 2)) {
-                int row = 0, col = 0, len = 0;
-                if (sscanf(got.c_str() + e, "\033[%d;%dR%n", &row, &col, &len) != 2 || !len || row <= 0 || col <= 0) continue;
-                *x = col - 1; *y = row - 1; ok = true;
-                got.erase(e, (size_t)len);
-            }
+            while (tt_tty_answer(got, x, y) != std::string::npos) ok = !tt_tty_owes();
         }
         if (!got.empty()) tt_console_input_unread(got.data(), got.size());   /* keys typed meanwhile */
     }

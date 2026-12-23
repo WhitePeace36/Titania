@@ -466,15 +466,34 @@ void take_shown(const char *b, size_t n)
     else parse_pending(true);
     for (size_t i = at; i < queue.size(); i++) queue[i].pad = SHOWN;
 }
+std::string answer_rest;                       /* the beginning of an answer, whose rest did not come yet */
+/* takes late answers of the terminal out of what came (tt_tty_asked). shown: the bytes at the beginning that the terminal edited
+ * and echoed; the number of them that is left. qlock held */
+size_t drop_answers(std::string &s, size_t shown)
+{
+    if (s.empty()) return 0;
+    if (!answer_rest.empty()) {
+        s.insert(0, answer_rest);
+        if (shown) shown += answer_rest.size();
+        answer_rest.clear();
+    }
+    int x, y;
+    for (size_t before = s.size(), at; (at = tt_tty_answer(s, &x, &y)) != std::string::npos; before = s.size())
+        if (at < shown) shown -= before - s.size();
+    const size_t e = tt_tty_owes() ? s.rfind("\033[") : std::string::npos;
+    if (e != std::string::npos && s.find_first_not_of("0123456789;", e + 2) == std::string::npos) { answer_rest = s.substr(e); s.erase(e); }
+    return shown < s.size() ? shown : s.size();
+}
 }   /* namespace */
 /* console_output.cpp: what was typed while it asked for the cursor position. It read that in raw mode: keys, which a line read
  * edits and shows (bug: Backspace was a character of the line, and nothing was shown) */
 void tt_console_input_unread(const char *bytes, size_t n)
 {
     QueueLock l;
-    const size_t shown = n - tt_tty_took(bytes, n, false);
-    take_shown(bytes, shown);
-    pending.append(bytes + shown, n - shown);
+    std::string s(bytes, n);
+    const size_t shown = drop_answers(s, n - tt_tty_took(bytes, n, false));
+    take_shown(s.data(), shown);
+    pending.append(s, shown);
     take_pending(false, false);
     publish_locked();
 }
@@ -553,19 +572,19 @@ bool input_there(int fd) { return polled(fd) & POLLIN; }
 /* Moves what the terminal has to the queue. A read r waits for it, or for r->efd; without r it is only a look. Called and
  * returns with qlock held, not across the wait; only the one thread that claims fd0_busy reads fd 0. false:
  * CancelSynchronousIo or CancelIoEx ended the wait */
-bool pump_locked(Read *r)
+bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so already */
 {
     const int wake = get_wake_fd();
     ensure_winch();
-    if (!r) reads_keys = true;
-    /* the rest of a line whose beginning is here already: the terminal cannot edit that any more (bug: Backspace was lost) */
-    const bool line = r && r->line && line_cur.empty();
+    /* the rest of a line whose beginning is here already: the terminal cannot edit that any more (bug: Backspace was lost). While an
+     * answer is due the console edits too: the terminal would show the answer as typed */
+    const bool line = r && r->line && line_cur.empty() && !tt_tty_owes();
     window_event_if_resized();
     take_pending(line, true);
     if (r && !queue.empty()) return true;
     const bool pcon = is_pcon(), drive = !fd0_busy;
     const int rfd = pcon ? tt_pcon_in_fd() : 0;
-    if (!r && !pcon && !headless() && !(drive && tt_tty_look())) return true;   /* (most looks find nothing) */
+    if (!r && !pcon && !headless() && !(drive && (there || tt_tty_look()))) return true;   /* (most looks find nothing) */
     /* a background process leaves the keys to the shell; a read of text stops it (SIGTTIN), as any program's */
     const bool fg = pcon || headless() || !r || tt_tty_fg() || (polled(0) & GONE);
     const bool term = drive && !(r && r->ended) && (pcon || (!headless() && (fg || r->text)));
@@ -612,6 +631,7 @@ bool pump_locked(Read *r)
     pthread_mutex_lock(&qlock);
     if (r) efd_drain(r->efd);
     if (r && drive && pr > 0 && (pf[nfds - 1].revents & POLLIN)) efd_drain(wake);
+    if (!pcon) shown = drop_answers(chunk, shown);
     if (line) pending.append(chunk, 0, shown);
     else { take_shown(chunk.data(), shown); pending.append(chunk, shown); }
     if (term) __atomic_store_n(&ready, 0u, __ATOMIC_SEQ_CST);
@@ -628,6 +648,7 @@ bool pump_locked(Read *r)
         }
         pthread_mutex_lock(&qlock);
         if (n > 0) pending.append(buf, (size_t)n);
+        if (n > 0 && !pcon) drop_answers(pending, 0);
     }
     if (!cancelled) take_pending(line, true);
     if (line && shown < chunk.size()) { pending.append(chunk, shown); take_pending(false, true); }
@@ -670,6 +691,10 @@ bool look_for_wait()
     const bool pcon = is_pcon();
     if (queue.empty() && (!fd0_busy || fd0_watch) && !headless()) {
         there = pcon ? input_there(tt_pcon_in_fd()) : tt_tty_look();
+        if (there && !pcon && !fd0_busy && !(polled(0) & GONE) && tt_tty_owes() && !tt_tty_others()) {   /* perhaps only the answer: this once it is read here */
+            pump_locked(nullptr, true);
+            there = false;
+        }
     }
     __atomic_store_n(&ready, (uint32_t)there, __ATOMIC_SEQ_CST);
     return there || !queue.empty();
@@ -707,7 +732,7 @@ void *watch_main(void *)
         {
             QueueLock l;
             theirs = pf[1].revents && !(pf[1].revents & GONE) && tt_tty_others();
-            if (pf[1].revents && !theirs) {
+            if (pf[1].revents && !theirs && ((pf[1].revents & GONE) || is_pcon() || !tt_tty_owes())) {   /* (else look_for_wait reads it) */
                 __atomic_store_n(&ready, 1u, __ATOMIC_SEQ_CST);
                 wake_due = true;
             }
@@ -811,6 +836,7 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
                 r.obj = obj;
                 if (read_wait(r, &err) && !out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
             } else {
+                reads_keys = true;
                 pump_locked(nullptr);
                 take_events(out, n, false, ansi);
             }
@@ -833,6 +859,7 @@ static WINAPI BOOL tt_GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
     DWORD cnt = 0;
     {
         QueueLock l;
+        reads_keys = true;
         pump_locked(nullptr);
         publish_locked();
         cnt = (DWORD)queue.size();
@@ -1162,6 +1189,7 @@ int64_t tt_console_getch(bool wide, bool look)
     if (headless() && queue.empty() && ansi_rem.empty()) return -2;
     auto has_key = [](const INPUT_RECORD_ &r) { return r.EventType == KEY_EVENT && r.Event.Key.bKeyDown && (r.Event.Key.uChar.UnicodeChar || key_codes(r.Event.Key)); };
     if (look) {
+        reads_keys = true;
         pump_locked(nullptr);
         publish_locked();
         return std::any_of(queue.begin(), queue.end(), has_key) || std::any_of(ansi_rem.begin(), ansi_rem.end(), has_key);
