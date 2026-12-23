@@ -527,6 +527,7 @@ static void test_async(void)
     /* fails until Windows 11 has answered whether the event comes without SupportSeeking */
     CHECK_HR(IPin_EndOfStream(pin), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
+    CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
     /* it comes after a successful SupportSeeking (Wine's amstream.c:7896 to 7945, which pass on 26100) */
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
     CHECK_HR(IAMMultiMediaStream_GetFilter(mm, &filter), S_OK);
