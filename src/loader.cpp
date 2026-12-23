@@ -3494,6 +3494,17 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay)
         }
     }
 }
+/* test hook: the first thread that finds two images with the same bits writes 1 to *image_gate and waits for the 2 (10 s) */
+static volatile LONG *image_gate;
+static WINAPI BOOL tt_TitaniaImageGate(volatile LONG *gate) { __atomic_store_n(&image_gate, gate, __ATOMIC_RELEASE); return TRUE; }
+TT_EXPORTS("kernel32", loader_image_gate, TT_X(TitaniaImageGate))
+static void image_gate_wait(void)
+{
+    volatile LONG *gate = __atomic_exchange_n(&image_gate, nullptr, __ATOMIC_ACQ_REL);
+    if (!gate) return;
+    __atomic_store_n(gate, 1, __ATOMIC_RELEASE);
+    for (int ms = 0; ms < 10000 && __atomic_load_n(gate, __ATOMIC_ACQUIRE) != 2; ms++) usleep(1000);
+}
 /* [addr, addr + len) touches a directory/thunk/pdata/reloc/table page not built yet: build it (true: the caller may
  * retry the access). Runs in the fault handler of a thread that read the directory: no locks, the export tables are
  * fixed. The builder cannot be suspended halfway (SuspendThread waits for it); another thread that reads meanwhile
@@ -3510,15 +3521,19 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
     /* VirtualProtect and VirtualQuery ask for every address of a program, and the program's own memory lies between the
      * builtins: one look tells which image is there, however many are loaded (bug: each was compared, 45 instructions a DLL).
-     * Whoever comes first after a load enters it here; two at once enter the same. */
+     * Whoever comes first after a load enters it here; two at once enter the same. An entry stays for good: another thread
+     * may be reading that image while a second one with the same bits comes in. */
     static uint16_t image_at[0x10000];   /* by bits 16 to 31 of the address: the image's place in lazy_dirs + 1 */
     static int entered;
     static bool ambiguous;   /* (x64) two images with the same bits: all are compared */
     for (int i = __atomic_load_n(&entered, __ATOMIC_ACQUIRE); i < n; i++) {
         uintptr_t base = (uintptr_t)lazy_dirs[i].base, last = (base + lazy_dirs[i].layout.size - 1) >> 16;
         for (uintptr_t g = base >> 16; g <= last; g++) {
-            int was = __atomic_exchange_n(&image_at[g & 0xFFFF], (uint16_t)(i + 1), __ATOMIC_RELAXED);
-            if (was && was != i + 1) __atomic_store_n(&ambiguous, true, __ATOMIC_RELAXED);
+            uint16_t was = 0;
+            if (!__atomic_compare_exchange_n(&image_at[g & 0xFFFF], &was, (uint16_t)(i + 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && was != i + 1) {
+                image_gate_wait();
+                __atomic_store_n(&ambiguous, true, __ATOMIC_RELAXED);
+            }
         }
         __atomic_store_n(&entered, i + 1, __ATOMIC_RELEASE);
     }
@@ -3536,7 +3551,8 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     };
     bool hit = false;
     uintptr_t g = a >> 16, last = (e - 1) >> 16;
-    if (__builtin_expect(last - g > 0xFFFF || __atomic_load_n(&ambiguous, __ATOMIC_RELAXED), 0)) {
+    /* a large range: comparing every image costs less than a look at each 64 KB */
+    if (__builtin_expect(last - g > 10u * n || __atomic_load_n(&ambiguous, __ATOMIC_RELAXED), 0)) {
         for (int i = 0; i < n; i++) hit |= build(lazy_dirs[i]);
         return hit;
     }

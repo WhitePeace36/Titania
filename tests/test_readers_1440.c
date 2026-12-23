@@ -2,7 +2,8 @@
  * What only reads shared data writes nothing that other threads read, and does not get slower with what is loaded.
  * tests/step_count.py runs the program and counts the instructions of a call and the locked ones, so no result depends on
  * the load of the PC.
- *   lazydir  VirtualQuery and VirtualProtect cost the same with 40 more DLLs loaded (VM-LAZYDIR-1)
+ *   lazydir  VirtualQuery and VirtualProtect cost the same with 40 more DLLs loaded (VM-LAZYDIR-1), and 64 MB cost no look at
+ *            each 64 KB; 64-bit: two DLLs exactly 4 GB apart, the older one is read while the newer one is entered
  *   monitor  GetSystemMetrics and GetMonitorInfo take no lock (SCALE-9)
  *   change   monitors that come, change and go: every answer is the old list or the new one (user32!TitaniaWlTestHotplug)
  *   locale   GetLocaleInfo takes no lock before SetLocaleInfo was used, and sees what it set (SCALE-8)
@@ -33,9 +34,84 @@ static int steps(void (*fn)(void))
 
 /* ------------------------------------------------------------------ lazydir */
 
-static BYTE *page;
+static BYTE *page, *big;
+enum { BIG = 0x4000000 };
+static void do_protect_big(void) { DWORD old; CHECK(VirtualProtect(big, BIG, PAGE_READWRITE, &old) && old == PAGE_READWRITE, "gle %lu", GetLastError()); }
 static void do_query(void) { MEMORY_BASIC_INFORMATION mbi; CHECK(VirtualQuery(page, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT, "gle %lu", GetLastError()); }
 static void do_protect(void) { DWORD old; CHECK(VirtualProtect(page, 4096, PAGE_READWRITE, &old) && old == PAGE_READWRITE, "gle %lu", GetLastError()); }
+
+static IMAGE_NT_HEADERS *headers(BYTE *b) { return (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew); }
+/* the export directories nobody has read yet are built by the reading all the same: by a query first, and by a plain read */
+static void check_directories(const char *const *dll, int n)
+{
+    for (int i = 0; i < n; i++) {
+        BYTE *b = (BYTE *)GetModuleHandleA(dll[i]);
+        if (!b) continue;
+        IMAGE_DATA_DIRECTORY *dd = &headers(b)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dd->VirtualAddress) continue;
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+        MEMORY_BASIC_INFORMATION mbi;
+        if (i & 1) CHECK(VirtualQuery(ed, &mbi, sizeof mbi) && mbi.Protect == PAGE_READONLY, "%s: protection %#lx", dll[i], mbi.Protect);
+        CHECK(ed->NumberOfNames && ed->NumberOfFunctions, "%s: %lu names", dll[i], ed->NumberOfNames);
+        const char *name = (const char *)b + ((DWORD *)(b + ed->AddressOfNames))[0];
+        WORD o = ((WORD *)(b + ed->AddressOfNameOrdinals))[0];
+        void *fn = b + ((DWORD *)(b + ed->AddressOfFunctions))[o];
+        if ((BYTE *)fn >= (BYTE *)ed && (BYTE *)fn < (BYTE *)ed + dd->Size) continue;   /* (a forwarder) */
+        CHECK(fn == (void *)GetProcAddress((HMODULE)b, name), "%s!%s: %p, GetProcAddress %p", dll[i], name, fn, (void *)GetProcAddress((HMODULE)b, name));
+    }
+}
+/* A DLL goes below the last one: with every free place from there down to `from` taken it ends at `from` or below */
+static void fill(BYTE *from, SIZE_T n)   /* n: 64 KB times a power of 2 */
+{
+    if (VirtualAlloc(from, n, MEM_RESERVE, PAGE_NOACCESS)) return;
+    if (n <= 0x10000) return;   /* taken already */
+    fill(from, n / 2);
+    fill(from + n / 2, n / 2);
+}
+
+#ifdef _WIN64
+/* Two DLLs 4 GB apart have the same bits 16 to 31, by which tt_lazy_export_dir finds an address's DLL. kernel32!TitaniaImageGate
+ * (TITANIA_TEST_HOOKS=1) holds the thread that notices it: the first read of the older DLL must work in that moment too. */
+static volatile LONG gate;   /* 1: a thread is held, 2: it goes on */
+static const char *const apart[] = { "mscms", "esent", "rasapi32", "credui" };   /* the older one, the newer one, and two more */
+static DWORD WINAPI load_newer(void *arg)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    BYTE *b = (BYTE *)LoadLibraryA(apart[1]);
+    (void)arg;
+    CHECK(b && VirtualQuery(b + IMAGE_FIRST_SECTION(headers(b))->VirtualAddress, &mbi, sizeof mbi), "gle %lu", GetLastError());
+    return 0;
+}
+static LONG CALLBACK not_there(EXCEPTION_POINTERS *x)
+{
+    CHECK(0, "exception %#lx at the first read of a DLL while another one is entered", x->ExceptionRecord->ExceptionCode);
+    ExitProcess(1);
+}
+static void test_apart(void)
+{
+    BOOL (WINAPI *set_gate)(volatile LONG *) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaImageGate");
+    CHECK(set_gate, "no TitaniaImageGate (TITANIA_TEST_HOOKS=1)");
+    CHECK(!GetModuleHandleA(apart[0]) && !GetModuleHandleA(apart[1]), "loaded already");
+    BYTE *old = (BYTE *)LoadLibraryA(apart[0]), *end = old + ((headers(old)->OptionalHeader.SizeOfImage + 0xFFFF) & ~0xFFFFu) - 0x100000000;
+    for (BYTE *at = end; at < old; at += 0x1000000) fill(at, 0x1000000);
+    if (set_gate) set_gate(&gate);
+    HANDLE t = CreateThread(NULL, 0, load_newer, NULL, 0, NULL);
+    while (!gate && WaitForSingleObject(t, 1) == WAIT_TIMEOUT) {}
+    CHECK(gate == 1, "the DLLs do not meet");
+    void *veh = AddVectoredExceptionHandler(1, not_there);
+    volatile BYTE first = old[IMAGE_FIRST_SECTION(headers(old))->VirtualAddress];
+    (void)first;
+    RemoveVectoredExceptionHandler(veh);
+    gate = 2;
+    CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0, "gle %lu", GetLastError());
+    BYTE *newer = (BYTE *)GetModuleHandleA(apart[1]);
+    printf("lazydir: %s %p, %s %p\n", apart[0], old, apart[1], newer);
+    /* the first place they share is the older one's first, which was read above */
+    CHECK(newer + ((headers(newer)->OptionalHeader.SizeOfImage + 0xFFFF) & ~0xFFFFu) == end && newer <= old - 0x100000000, "%s ends elsewhere than at %p", apart[1], end);
+    for (int i = 2; i < ARRAYSIZE(apart); i++) CHECK(LoadLibraryA(apart[i]), "%s: gle %lu", apart[i], GetLastError());
+    check_directories(apart, ARRAYSIZE(apart));
+}
+#endif
 
 static void test_lazydir(void)
 {
@@ -56,8 +132,17 @@ static void test_lazydir(void)
     for (BYTE *at = hi - 0x10000; at > lo && !page; at -= 0x10000) page = VirtualAlloc(at, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(page, "no room between %p and %p", lo, hi);
     if (!page) return;
-    int q = steps(do_query), p = steps(do_protect);
-    for (int i = 6; i < ARRAYSIZE(more); i++) loaded += !GetModuleHandleA(more[i]) && LoadLibraryA(more[i]);
+    /* 64 MB of the program between them: where there is no room, right below, and then the next DLL comes below that */
+    for (BYTE *at = hi - BIG; at > lo - 0x10000000 && !big; at -= 0x10000) big = VirtualAlloc(at, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(big, "no room for 64 MB below %p", hi);
+    if (big && big < lo) for (BYTE *at = big + BIG; at < lo; at += 0x100000) fill(at, 0x100000);
+    loaded += !!LoadLibraryA(more[6]);
+    BYTE *next = (BYTE *)GetModuleHandleA(more[6]);
+    CHECK(big < hi && (big > lo || big > next), "%p is not between %p, %p and %p", big, next, lo, hi);
+    int q = steps(do_query), p = steps(do_protect), b = steps(do_protect_big);
+    printf("lazydir: VirtualProtect of 64 MB %d instructions, of a page %d\n", b, p);
+    CHECK(b - p < 3000, "%d: a look at each 64 KB of the range", b - p);
+    for (int i = 7; i < ARRAYSIZE(more); i++) loaded += !GetModuleHandleA(more[i]) && LoadLibraryA(more[i]);
     int q2 = steps(do_query), p2 = steps(do_protect);
     printf("lazydir: %d more DLLs: VirtualQuery %d -> %d instructions, VirtualProtect %d -> %d\n", loaded, q, q2, p, p2);
     CHECK(loaded >= 20, "%d DLLs", loaded);
@@ -65,23 +150,11 @@ static void test_lazydir(void)
     /* (a few more levels of a search tree are no fault; looking at every DLL took 45 each) */
     CHECK(q2 - q < 4 * loaded, "%d instructions for each DLL", (q2 - q) / loaded);
     CHECK(p2 - p < 4 * loaded, "%d instructions for each DLL", (p2 - p) / loaded);
-    /* the export directories nobody has read yet are built by the reading all the same: by a query first, and by a plain read */
-    for (int i = 0; i < ARRAYSIZE(more); i++) {
-        BYTE *b = (BYTE *)GetModuleHandleA(more[i]);
-        if (!b) continue;
-        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
-        IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        if (!dd->VirtualAddress) continue;
-        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
-        MEMORY_BASIC_INFORMATION mbi;
-        if (i & 1) CHECK(VirtualQuery(ed, &mbi, sizeof mbi) && mbi.Protect == PAGE_READONLY, "%s: protection %#lx", more[i], mbi.Protect);
-        CHECK(ed->NumberOfNames && ed->NumberOfFunctions, "%s: %lu names", more[i], ed->NumberOfNames);
-        const char *name = (const char *)b + ((DWORD *)(b + ed->AddressOfNames))[0];
-        WORD o = ((WORD *)(b + ed->AddressOfNameOrdinals))[0];
-        void *fn = b + ((DWORD *)(b + ed->AddressOfFunctions))[o];
-        if ((BYTE *)fn >= (BYTE *)ed && (BYTE *)fn < (BYTE *)ed + dd->Size) continue;   /* (a forwarder) */
-        CHECK(fn == (void *)GetProcAddress((HMODULE)b, name), "%s!%s: %p, GetProcAddress %p", more[i], name, fn, (void *)GetProcAddress((HMODULE)b, name));
-    }
+    check_directories(more, ARRAYSIZE(more));
+#ifdef _WIN64
+    test_apart();
+#endif
+    VirtualFree(big, 0, MEM_RELEASE);
     VirtualFree(page, 0, MEM_RELEASE);
 }
 
@@ -225,6 +298,14 @@ static void do_open(void)
     BCRYPT_ALG_HANDLE a = NULL;
     CHECK(!BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, NULL, 0) && a && !BCryptCloseAlgorithmProvider(a, 0), "%p", a);
 }
+/* the number of the processor this thread is on, which the free list goes by: from the processor itself, because the bits of an
+ * affinity mask are the processors this process may use, counted from 0 */
+static unsigned cpu(void)
+{
+    unsigned lo, hi, c;
+    __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(c));
+    return c & 0xFFF;
+}
 static HANDLE counted, leave;
 static DWORD WINAPI open_thread(void *arg)
 {
@@ -241,23 +322,28 @@ static DWORD WINAPI open_thread(void *arg)
 }
 static void test_cng(void)
 {
-    DWORD_PTR mine = 0, all = 0, one, two;
+    DWORD_PTR mine = 0, all = 0, one, two = 0;
     GetProcessAffinityMask(GetCurrentProcess(), &mine, &all);
-    one = mine & -mine; two = (mine ^ one) & -(mine ^ one);
-    CHECK(two, "one processor only: nothing to compare");
+    one = mine & -mine;
+    CHECK(SetThreadAffinityMask(GetCurrentThread(), one), "gle %lu", GetLastError());
+    unsigned first = cpu();
+    for (DWORD_PTR bit = one << 1; bit && !two; bit <<= 1)   /* 16 lists: 0 and 16 have the same one */
+        if ((mine & bit) && SetThreadAffinityMask(GetCurrentThread(), bit) && cpu() % 16 != first % 16) two = bit;
+    SetThreadAffinityMask(GetCurrentThread(), mine);
     HANDLE t[2];
     counted = CreateEventW(NULL, FALSE, FALSE, NULL);
     leave = CreateEventW(NULL, TRUE, FALSE, NULL);
     for (int i = 0; i < 2; i++) {
-        t[i] = CreateThread(NULL, 0, open_thread, (void *)(i ? two : one), 0, NULL);
+        t[i] = CreateThread(NULL, 0, open_thread, (void *)(i && two ? two : one), 0, NULL);
         CHECK(WaitForSingleObject(counted, 20000) == WAIT_OBJECT_0, "gle %lu", GetLastError());
     }
     SetEvent(leave);
     CHECK(WaitForMultipleObjects(2, t, TRUE, 20000) == WAIT_OBJECT_0, "gle %lu", GetLastError());
     int same = -1;
     __asm__ volatile("int3; jmp 1f; .ascii \"SAME\"; 1:" : "=a"(same) : "c"(8) : "memory");
-    printf("cng: every BCryptOpenAlgorithmProvider and Close writes to %d places with a lock\n", same);
-    CHECK(same == 0, "%d", same);
+    printf("cng: every BCryptOpenAlgorithmProvider and Close writes to %d places with a lock, on %s\n", same, two ? "two processors" : "one processor");
+    /* where every processor has the same list (one processor, or 0 and 16) its lock is the one thing they share */
+    CHECK(same == !two, "%d", same);
 }
 
 /* ------------------------------------------------------------------ speed */
