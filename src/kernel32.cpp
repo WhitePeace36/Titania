@@ -21,6 +21,7 @@
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/time64.h"
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
@@ -396,31 +397,22 @@ typedef struct { TIME_ZONE_INFORMATION tz; WCHAR TimeZoneKeyName[128]; BOOLEAN D
  * the names are the Windows zone's ("W. Europe Standard Time", from ICU's IANA-to-Windows map). */
 int tt_nls_tz_key(WCHAR *buf, int n);
 static bool wcs_eq(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
-static long gmtoff_at(time_t t) { struct tm tm; localtime_r(&t, &tm); return tm.tm_gmtoff; }
+static long gmtoff_at(int64_t t) { struct tm tm; return tt_localtime64(t, &tm) ? tm.tm_gmtoff : 0; }
 /* the first second in (a, b] whose offset differs from a's */
-static time_t offset_change(time_t a, time_t b)
+static int64_t offset_change(int64_t a, int64_t b)
 {
     long o = gmtoff_at(a);
-    while (b - a > 1) { time_t m = a + (b - a) / 2; if (gmtoff_at(m) == o) a = m; else b = m; }
+    while (b - a > 1) { int64_t m = a + (b - a) / 2; if (gmtoff_at(m) == o) a = m; else b = m; }
     return b;
 }
-static void rule_date(time_t utc, long off_before, SYSTEMTIME *st)
+static void rule_date(int64_t utc, long off_before, SYSTEMTIME *st)
 {
-    time_t l = utc + off_before; struct tm tm; gmtime_r(&l, &tm);
-    WORD ms = 0;
-    if (tm.tm_hour == 0 && tm.tm_min == 0 && tm.tm_sec == 0 && !(tm.tm_mon == 0 && tm.tm_mday == 1)) {
-        /* Win11: midnight transitions on non-Jan-1 days are encoded as 23:59:59.999 of the prior day. */
-        l -= 1;
-        gmtime_r(&l, &tm);
-        ms = 999;
-    }
-    static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int y = tm.tm_year + 1900, dim = mdays[tm.tm_mon] + (tm.tm_mon == 1 && ((y % 4 == 0 && y % 100) || y % 400 == 0));
-    memset(st, 0, sizeof *st);
-    st->wMonth = (WORD)(tm.tm_mon + 1); st->wDayOfWeek = (WORD)tm.tm_wday;
-    st->wDay = (WORD)(tm.tm_mday + 7 > dim ? 5 : (tm.tm_mday - 1) / 7 + 1);
-    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec;
-    st->wMilliseconds = ms;
+    int64_t l = (utc + off_before + TT_FT_EPOCH_SEC) * 10000000;
+    ticks_to_systemtime_inline(l, (WORD *)st);
+    /* Win11: midnight transitions on non-Jan-1 days are encoded as 23:59:59.999 of the prior day. */
+    if (!st->wHour && !st->wMinute && !st->wSecond && !(st->wMonth == 1 && st->wDay == 1)) ticks_to_systemtime_inline(l - 10000, (WORD *)st);
+    st->wDay = (WORD)(st->wDay + 7 > tt_days_in_month(st->wYear, st->wMonth) ? 5 : (st->wDay - 1) / 7 + 1);
+    st->wYear = 0;
 }
 static void copy_name(WCHAR *dst, const WCHAR *src) { size_t n = tt_wcslen(src); if (n > 31) n = 31; memcpy(dst, src, n * 2); dst[n] = 0; }
 static uint32_t zone_gen = 1;   /* counts what can have changed the zone of localtime_r */
@@ -428,20 +420,18 @@ static uint32_t zone_gen = 1;   /* counts what can have changed the zone of loca
  * the segments bi to bj */
 struct year_offsets {
     enum { MAXSEG = 32 };
-    long off[MAXSEG]; time_t beg[MAXSEG + 1];
+    long off[MAXSEG]; int64_t beg[MAXSEG + 1];   /* (not time_t: bug, a 32-bit program had no daylight saving time after 2037) */
     int bi, bj;
 };
 static void scan_year(int year, year_offsets *y)
 {
     enum { MAXSEG = year_offsets::MAXSEG };
-    long *off = y->off; time_t *beg = y->beg;
-    struct tm jan = {}; jan.tm_year = year - 1900; jan.tm_mday = 1;
-    struct tm dec = jan; dec.tm_year++;
-    time_t start = timegm(&jan), end = timegm(&dec);
+    long *off = y->off; int64_t *beg = y->beg;
+    const int64_t start = tt_days_from_civil(year, 1, 1) * 86400, end = tt_days_from_civil(year + 1, 1, 1) * 86400;
     int n = 1;
     off[0] = gmtoff_at(start); beg[0] = start;
-    for (time_t t = start; t < end && n < MAXSEG; ) {       /* day steps; DST periods are never shorter than a day */
-        time_t nx = t + 86400 < end ? t + 86400 : end - 1;
+    for (int64_t t = start; t < end && n < MAXSEG; ) {      /* day steps; DST periods are never shorter than a day */
+        int64_t nx = t + 86400 < end ? t + 86400 : end - 1;
         if (gmtoff_at(nx) != off[n - 1]) {
             t = offset_change(t, nx);                       /* on from the change: two changes may share a day */
             off[n] = gmtoff_at(t); beg[n++] = t;
@@ -451,7 +441,7 @@ static void scan_year(int year, year_offsets *y)
     }
     beg[n] = end;
     /* Windows holds two offsets a year: with more (Samoa 2011) the longest run with at most two stands for the year */
-    int bi = 0, bj = 0; time_t best = 0;
+    int bi = 0, bj = 0; int64_t best = 0;
     for (int i = 0; i < n; i++) {
         long a = off[i], b = off[i];
         for (int j = i; j < n; j++) {
@@ -477,7 +467,7 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
     __atomic_add_fetch(&zone_gen, 1, __ATOMIC_RELEASE);
     memset(tz, 0, sizeof *tz);
     year_offsets y; scan_year(year, &y);
-    const long *off = y.off; const time_t *beg = y.beg; const int bi = y.bi, bj = y.bj;
+    const long *off = y.off; const int64_t *beg = y.beg; const int bi = y.bi, bj = y.bj;
     const DWORD id = year_zone_id(y, time(NULL));
     long first = off[bi], std_off = first, dst_off = first;
     int std_first = 0, std_last = 0, dst_first = 0, dst_last = 0;   /* the changes to each offset (0: none) */
@@ -509,7 +499,7 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
         return id;
     }
     SYSTEMTIME jan1 = {}; jan1.wMonth = 1; jan1.wDay = 1;                /* one change (a new offset): Windows' 1 January form */
-    struct tm j1; gmtime_r(&beg[0], &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
+    jan1.wDayOfWeek = (WORD)(((beg[0] / 86400 + 4) % 7 + 7) % 7);   /* 1970-01-01: Thursday */
     if (bj - bi == 1) {
         /* Single transition in the year (e.g. permanent offset change): new offset is Bias,
          * transition is StandardDate, DaylightDate is Jan 1, DaylightBias = -(old - new). */
