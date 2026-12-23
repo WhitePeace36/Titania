@@ -1152,7 +1152,7 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
         std::vector<uint8_t> img;
         if (!wow64 || !TT_64) tt_builtin_image_file(lname.c_str(), img);
         else minimal_pe32_image(img);
-        int fd = memfd_create("knowndll", MFD_CLOEXEC);
+        int fd = memfd_create(dll.c_str(), MFD_CLOEXEC);   /* the name tells map_image_view the module */
         if (fd < 0) return ST_NO_MEMORY;
         size_t off = 0;
         while (off < img.size()) {

@@ -4249,6 +4249,7 @@ run "wave_1440_control_callbacks (Wave 1440: list, combo box, toolbar, list view
 run "test_list_bars_1440 (PERF-10: the scroll bar of a list box, list view and tree view is drawn when its thumb, arrows or place changed, not for every item, and always shows what a repaint shows)" "test_list_bars_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_list_bars_1440.exe
 run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current, as recorded on Windows)" "GL PICTURE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe current
 run "test_dll_headers_1440 ldr (the loader's entry of a system DLL: OriginalBase is its address, LoadCount 6 or -1, LoadReason 0 for what another module imports)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe ldr
+run "test_dll_headers_1440 views (image views of a loaded system DLL, of its file and its KnownDlls section: STATUS_IMAGE_NOT_AT_BASE, the module's header and code, AllocationProtect)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe views
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
