@@ -41,6 +41,7 @@
 
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
+extern uint32_t tt_drive_lists;   /* file_path.cpp */
 namespace tt_fp {
 
 static const std::string &fp_root()
@@ -248,19 +249,26 @@ std::string disk_instance(const std::string &n) { return hex(fnv(disk_serial(n),
  * drive 0 and nvme0n1/nvme1n1 could swap between boots). One list for WMI and \\.\PhysicalDriveN. */
 std::vector<disk> physical_disks()
 {
+    __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
     std::vector<std::string> names;
-    if (DIR *d = opendir(host_path("/sys/block").c_str())) { while (dirent *e = readdir(d)) names.push_back(e->d_name); closedir(d); }
+    if (DIR *d = opendir(host_path("/sys/block").c_str())) {
+        while (dirent *e = readdir(d)) {
+            const char *n = e->d_name;   /* first: what is no disk need not be asked for its serial */
+            if (n[0] == '.' || !strncmp(n, "loop", 4) || !strncmp(n, "ram", 3) || !strncmp(n, "zram", 4) || !strncmp(n, "dm", 2) ||
+                !strncmp(n, "sr", 2) || !strncmp(n, "md", 2) || !strncmp(n, "nbd", 3)) continue;
+            names.push_back(n);
+        }
+        closedir(d);
+    }
     std::string sys = system_disk();
     struct dk { int rank; std::string serial, name; };
     std::vector<dk> keyed;
-    for (auto &n : names) keyed.push_back({ n == sys ? 0 : disk_removable(n) ? 2 : 1, n[0] == '.' ? n : disk_serial(n), n });
+    for (auto &n : names) keyed.push_back({ n == sys ? 0 : disk_removable(n) ? 2 : 1, disk_serial(n), n });
     std::sort(keyed.begin(), keyed.end(), [](const dk &a, const dk &b) { return a.rank != b.rank ? a.rank < b.rank : a.serial != b.serial ? a.serial < b.serial : a.name < b.name; });
     std::vector<disk> out;
     std::vector<std::string> keys, inst;   /* each disk's token and device instance path (sync_disk_table) */
     for (auto &k : keyed) {
         const std::string &n = k.name;
-        if (n[0] == '.' || !n.compare(0, 4, "loop") || !n.compare(0, 3, "ram") || !n.compare(0, 4, "zram") || !n.compare(0, 2, "dm") ||
-            !n.compare(0, 2, "sr") || !n.compare(0, 2, "md") || !n.compare(0, 3, "nbd")) continue;
         std::string base = "/sys/block/" + n;
         disk d;
         d.model = read_line(base + "/device/model");
@@ -867,11 +875,13 @@ char volume_letter(const std::string &guid)
     std::string want = guid;
     for (auto &c : want) c = (char)tolower((unsigned char)c);
     if (!want.empty() && want[0] != '{') want = "{" + want + "}";
+    bool known[26];
+    {   /* the registry only for a GUID no known drive has */
+        tt::ScopedLock lk(guid_lock);
+        for (int i = 0; i < 26; i++) { if (guid_cache[i] == want && !want.empty()) return (char)('A' + i); known[i] = !guid_cache[i].empty(); }
+    }
     for (char l = 'A'; l <= 'Z'; l++) {
-        {
-            tt::ScopedLock lk(guid_lock);
-            if (!guid_cache[l - 'A'].empty()) { if (guid_cache[l - 'A'] == want) return l; continue; }
-        }
+        if (known[l - 'A']) continue;
         std::string data = md_get(dos_name(l));   /* only drives that have one: never creates */
         if (!data.empty() && guid_of_data(data) == want) return l;
     }

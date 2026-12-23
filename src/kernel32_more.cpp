@@ -36,6 +36,7 @@
 #include <vector>
 #include <new>
 
+namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
 namespace {
 constexpr DWORD ERROR_NO_MORE_FILES_ = 18, ERROR_FILENAME_EXCED_RANGE_ = 206, ERROR_MORE_DATA_ = 234, ERROR_INVALID_NAME_ = 123,
     ERROR_FILE_NOT_FOUND_ = 2, ERROR_PATH_NOT_FOUND_ = 3, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_INVALID_PARAMETER_ = 87,
@@ -202,20 +203,30 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *ou
 }
 /* DOS device names: the classic devices, every drive, PhysicalDriveN for each disk (diskdev.cpp) and Volume{G} for each
  * drive's volume GUID, as Windows lists them (bug, review 136 X4: only C:, Z: and the classic devices) */
-static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
+static std::vector<std::pair<std::string, std::string>> dos_devices(const char *want)   /* DOS name, NT target; want: this one only */
 {
     static const struct { const char *dos, *nt; } devs[] = {
         { "NUL", "\\Device\\Null" }, { "CON", "\\Device\\ConDrv\\Console" }, { "PIPE", "\\Device\\NamedPipe" }, { "MAILSLOT", "\\Device\\MailSlot" },
     };
-    std::vector<std::pair<std::string, std::string>> all;   /* DOS name, NT target */
-    std::string dr = drives();
+    std::vector<std::pair<std::string, std::string>> all;
+    std::string dr;
+    if (!want) dr = drives();
+    else {   /* the one drive the name can stand for */
+        char l = ((want[0] | 0x20) >= 'a' && (want[0] | 0x20) <= 'z') && want[1] == ':' && !want[2] ? (char)(want[0] & ~0x20) :
+                 !strncasecmp(want, "Volume{", 7) ? tt_fp::volume_letter(want + 6) : 0;
+        if (l && tt_file::drive_present(l - 'A')) dr = l;
+    }
     for (char d : dr) all.push_back({ std::string(1, d) + ":", nt_volume(d) });
     for (auto &d : devs) all.push_back({ d.dos, d.nt });
-    for (auto &dk : tt_fp::physical_disks()) {
+    if (!want || !strncasecmp(want, "PhysicalDrive", 13)) for (auto &dk : tt_fp::physical_disks()) {
         std::string i = std::to_string(dk.number);
         all.push_back({ "PhysicalDrive" + i, "\\Device\\Harddisk" + i + "\\DR" + i });
     }
     for (char d : dr) { std::string g = tt_fp::volume_guid(d); if (!g.empty()) all.push_back({ "Volume" + g, nt_volume(d) }); }
+    return all;
+}
+static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
+{
     std::string list;
     extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
@@ -227,11 +238,12 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {
             for (const auto &t : custom) { list += t; list.push_back(0); }
         }
-        for (auto &d : all) if (!strcasecmp(u.c_str(), d.first.c_str())) { list += d.second; list.push_back(0); break; }
+        for (auto &d : dos_devices(u.c_str())) if (!strcasecmp(u.c_str(), d.first.c_str())) { list += d.second; list.push_back(0); break; }
         if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return 0; }
     } else {
         std::vector<std::string> custom;
         tt_query_custom_dos_devices(nullptr, custom);
+        auto all = dos_devices(nullptr);
         for (auto &d : all) { list += d.first; list.push_back(0); }
         for (const auto &cn : custom) {
             bool dup = false;

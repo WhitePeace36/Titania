@@ -3160,11 +3160,134 @@ static int test_far_times(const char *dir)
     }
     return rfails != f0;
 }
+/* NT paths: a name is looked up without a listing of all drives and disks (bug: NtCreateFile of "\\??\\C:\\..." made about 100 system
+ * calls for one), and drives and links that come and go while the program runs count at once. */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } NTP_US;
+typedef struct { ULONG Length; HANDLE RootDirectory; NTP_US *ObjectName; ULONG Attributes; void *sd, *qos; } NTP_OA;
+typedef struct { ULONG_PTR Status, Information; } NTP_IO;
+static LONG (WINAPI *ntp_open_file)(HANDLE *, ACCESS_MASK, NTP_OA *, NTP_IO *, ULONG, ULONG);
+static LONG (WINAPI *ntp_create_file)(HANDLE *, ACCESS_MASK, NTP_OA *, NTP_IO *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+static LONG (WINAPI *ntp_query_attr)(NTP_OA *, void *);
+static LONG (WINAPI *ntp_query_full)(NTP_OA *, void *);
+static LONG (WINAPI *ntp_open_link)(HANDLE *, ACCESS_MASK, NTP_OA *);
+static LONG (WINAPI *ntp_create_link)(HANDLE *, ACCESS_MASK, NTP_OA *, NTP_US *);
+static LONG (WINAPI *ntp_create_dir)(HANDLE *, ACCESS_MASK, NTP_OA *);
+static DWORD (WINAPI *ntp_lists)(void);
+static DWORD ntp(int how, const WCHAR *name)   /* 0 NtOpenFile, 1 NtCreateFile, 2, 3 the attributes, 4 the link object */
+{
+    NTP_US us = { (USHORT)(2 * lstrlenW(name)), (USHORT)(2 * lstrlenW(name)), (WCHAR *)name };
+    NTP_OA oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+    NTP_IO io;
+    LARGE_INTEGER info[8];
+    HANDLE h = NULL;
+    LONG st = how == 0 ? ntp_open_file(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, 7, 0x20) :
+              how == 1 ? ntp_create_file(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, NULL, 0, 7, 1, 0x20, NULL, 0) :
+              how == 2 ? ntp_query_attr(&oa, info) : how == 3 ? ntp_query_full(&oa, info) : ntp_open_link(&h, 1, &oa);
+    if (h) CloseHandle(h);
+    return (DWORD)st;
+}
+static HANDLE ntp_link(const WCHAR *name, const WCHAR *target)   /* target NULL: a directory */
+{
+    NTP_US us = { (USHORT)(2 * lstrlenW(name)), (USHORT)(2 * lstrlenW(name)), (WCHAR *)name }, tg = { 0, 0, NULL };
+    NTP_OA oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+    HANDLE h = NULL;
+    if (target) { tg.Length = tg.MaximumLength = (USHORT)(2 * lstrlenW(target)); tg.Buffer = (WCHAR *)target; }
+    LONG st = target ? ntp_create_link(&h, 0xF0001, &oa, &tg) : ntp_create_dir(&h, 0xF000F, &oa);
+    if (st || !h) { printf("FAIL %ls: %lx\n", name, st); rfails++; }
+    return h;
+}
+static int test_nt_paths(void)
+{
+    static const struct { const char *name; void *to; } fn[] = {
+        { "NtOpenFile", &ntp_open_file }, { "NtCreateFile", &ntp_create_file }, { "NtQueryAttributesFile", &ntp_query_attr }, { "NtQueryFullAttributesFile", &ntp_query_full },
+        { "NtOpenSymbolicLinkObject", &ntp_open_link }, { "NtCreateSymbolicLinkObject", &ntp_create_link }, { "NtCreateDirectoryObject", &ntp_create_dir } };
+    enum { NONAME = 0xC0000034, NOPATH = 0xC000003A, BADTYPE = 0xC0000024, BADNAME = 0xC0000033 };
+    WCHAR vol[64], volf[128], out[512];
+    for (int i = 0; i < 7; i++) *(FARPROC *)fn[i].to = GetProcAddress(GetModuleHandleA("ntdll.dll"), fn[i].name);
+    ntp_lists = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestDriveLists");
+    CreateDirectoryA("C:\\ntp1440", NULL);
+    CloseHandle(CreateFileA("C:\\ntp1440\\f", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL));
+    RCHECK(GetVolumeNameForVolumeMountPointW(L"C:\\", vol, 64));
+    wsprintfW(volf, L"\\??\\%sntp1440\\f", vol + 4);
+    const struct { const WCHAR *name; DWORD st, link; } r[] = {
+        { L"\\??\\C:\\ntp1440\\f", 0, 1 }, { L"\\DosDevices\\C:\\ntp1440\\f", 0, 1 }, { L"\\GLOBAL??\\C:\\ntp1440\\f", 0, 1 },
+        { L"\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\ntp1440\\f", 0, 1 }, { L"\\Device\\HarddiskVolume1\\ntp1440\\f", 0, 1 }, { volf, 0, 1 },
+        { L"\\??\\C:\\ntp1440\\none", NONAME, 1 }, { L"\\??\\C:\\none1440\\f", NOPATH, 1 }, { L"\\SystemRoot\\system32", 0, 1 }, { L"\\??\\Q:\\f", NOPATH, 1 },
+        { L"\\??\\none1440", NONAME, 1 }, { L"\\??\\none1440\\f", NOPATH, 1 }, { L"\\Device\\none1440", NONAME, 1 }, { L"\\??\\C:", 1, 0 }, { L"\\??\\PIPE", 1, 0 }, { L"\\GLOBAL??\\C:", 1, 0 },
+        { L"\\??\\Q:", 1, NONAME }, { L"\\??", BADTYPE, 1 }, { L"\\Device", BADTYPE, 1 }, { L"\\Device\\", BADNAME, 1 }, { L"\\??\\GLOBALROOT\\Device", BADTYPE, 1 }, { L"\\BaseNamedObjects", BADTYPE, 1 } };
+    for (int pass = 0; pass < 2; pass++) {   /* the second one with a link and a directory of the program's own beside the names */
+        HANDLE l = pass ? ntp_link(L"\\??\\ntp1440l", L"\\??\\C:\\ntp1440") : NULL, d = pass ? ntp_link(L"\\??\\ntp1440d", NULL) : NULL;
+        for (int i = 0; i < (int)(sizeof r / sizeof *r); i++) {
+            DWORD before = ntp_lists ? ntp_lists() : 0;
+            for (int how = 0; how < 4 && r[i].st != 1; how++) {
+                DWORD st = ntp(how, r[i].name);
+                if (st != r[i].st) { printf("FAIL %ls, %d, %d: %lx, not %lx\n", r[i].name, pass, how, st, r[i].st); rfails++; }
+            }
+            if (r[i].link != 1 && ntp(4, r[i].name) != r[i].link) { printf("FAIL link %ls, %d: %lx\n", r[i].name, pass, ntp(4, r[i].name)); rfails++; }
+            if (ntp_lists && ntp_lists() != before) { printf("FAIL %ls, %d: %lu listings\n", r[i].name, pass, ntp_lists() - before); rfails++; }
+        }
+        DWORD before = ntp_lists ? ntp_lists() : 0;
+        RCHECK(QueryDosDeviceW(L"c:", out, 512) && !lstrcmpW(out, L"\\Device\\HarddiskVolume1"));
+        RCHECK(QueryDosDeviceW(L"nul", out, 512) && !lstrcmpW(out, L"\\Device\\Null"));
+        RCHECK(QueryDosDeviceW((volf[48] = 0, volf + 4), out, 512) && !lstrcmpW(out, L"\\Device\\HarddiskVolume1"));
+        volf[48] = '\\';
+        SetLastError(0);
+        RCHECK(!QueryDosDeviceW(L"none1440", out, 512) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        RCHECK(ntp_lists && ntp_lists() == before);
+        if (l) CloseHandle(l);
+        if (d) CloseHandle(d);
+    }
+    /* links of the program's own: a new name, a drive letter without a drive, in a directory, from \DosDevices */
+    RCHECK(ntp(0, L"\\??\\ntp1440l\\f") == NOPATH && ntp(0, L"\\??\\Q:\\f") == NOPATH);
+    HANDLE a = ntp_link(L"\\??\\ntp1440l", L"\\??\\C:\\ntp1440"), b = ntp_link(L"\\??\\Q:", L"\\Device\\HarddiskVolume1\\ntp1440"), c = ntp_link(L"\\??\\ntp1440d", NULL);
+    HANDLE d = ntp_link(L"\\??\\ntp1440d\\l", L"\\??\\ntp1440l");
+    for (int how = 0; how < 4; how++) {
+        RCHECK(ntp(how, L"\\??\\ntp1440l\\f") == 0);
+        RCHECK(ntp(how, L"\\DosDevices\\NTP1440L\\none") == NONAME);
+        RCHECK(ntp(how, L"\\??\\Q:\\f") == 0);
+        RCHECK(ntp(how, L"\\??\\ntp1440d\\l\\f") == 0);
+        RCHECK(ntp(how, L"\\??\\ntp1440d") == BADTYPE);
+    }
+    RCHECK(ntp(4, L"\\??\\Q:") == 0);
+    CloseHandle(d); CloseHandle(c); CloseHandle(b); CloseHandle(a);
+    RCHECK(ntp(0, L"\\??\\ntp1440l\\f") == NOPATH && ntp(0, L"\\??\\Q:\\f") == NOPATH && ntp(0, L"\\??\\ntp1440d\\l\\f") == NOPATH && ntp(4, L"\\??\\Q:") == NONAME);
+    /* DefineDosDevice (subst) */
+    RCHECK(DefineDosDeviceW(0, L"R:", L"C:\\ntp1440"));
+    RCHECK(ntp(0, L"\\??\\R:\\f") == 0 && ntp(3, L"\\??\\R:\\none") == NONAME);
+    RCHECK(QueryDosDeviceW(L"R:", out, 512) && !lstrcmpW(out, L"\\??\\C:\\ntp1440"));
+    RCHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"R:", NULL));
+    SetLastError(0);
+    RCHECK(ntp(0, L"\\??\\R:\\f") == NOPATH && !QueryDosDeviceW(L"R:", out, 512) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a drive that is plugged in and taken out: the prefix's link to its directory */
+    char *(CDECL *unix_name)(const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
+    char *u = unix_name ? unix_name(L"C:\\") : NULL, *e = u ? strstr(u, "/drive_c") : NULL;
+    RCHECK(e);
+    if (e) {
+        WCHAR link[600];
+        *e = 0;
+        swprintf(link, 600, L"\\\\?\\unix%hs\\dosdevices\\s:", u);
+        for (WCHAR *c = link; *c; c++) if (*c == '/') *c = '\\';
+        RCHECK(!(GetLogicalDrives() & 1 << 18) && ntp(0, L"\\??\\S:\\f") == NOPATH);
+        RCHECK(CreateSymbolicLinkW(link, L"..\\drive_c\\ntp1440", 3));
+        RCHECK((GetLogicalDrives() & 1 << 18) && GetDriveTypeW(L"S:\\") == DRIVE_FIXED);
+        RCHECK(ntp(0, L"\\??\\S:\\f") == 0 && ntp(1, L"\\Device\\HarddiskVolume21\\f") == 0 && ntp(4, L"\\??\\S:") == 0);
+        RCHECK(QueryDosDeviceW(L"S:", out, 512) && !lstrcmpW(out, L"\\Device\\HarddiskVolume21"));
+        RCHECK(MoveFileW(link, L"C:\\ntp1440\\out") && RemoveDirectoryA("C:\\ntp1440\\out"));
+        RCHECK(!(GetLogicalDrives() & 1 << 18) && ntp(0, L"\\??\\S:\\f") == NOPATH && ntp(4, L"\\??\\S:") == NONAME && !QueryDosDeviceW(L"S:", out, 512));
+    }
+    DeleteFileA("C:\\ntp1440\\f"); RemoveDirectoryA("C:\\ntp1440");
+    return rfails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 2 && !strcmp(argv[1], "fartime")) {   /* run_tests.sh: a directory with host-set far times */
         int r = test_far_times(argv[2]);
         printf(r ? "FILES FARTIME FAIL\n" : "FILES FARTIME OK\n");
+        return r;
+    }
+    if (argc > 1 && !strcmp(argv[1], "ntpaths")) {
+        int r = test_nt_paths();
+        printf(r ? "FILES NTPATHS FAIL\n" : "FILES NTPATHS OK\n");
         return r;
     }
     if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */

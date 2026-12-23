@@ -686,7 +686,7 @@ static std::u16string u16_utf8_unescape(const std::string &s, size_t skip)
     free(w);
     return out;
 }
-static bool u16_eq(const std::u16string &a, const std::u16string &b, bool ci)
+static bool u16_eq(std::u16string_view a, std::u16string_view b, bool ci)
 {
     if (a.size() != b.size()) return false;
     if (!ci) return memcmp(a.data(), b.data(), a.size() * 2) == 0;
@@ -944,12 +944,40 @@ static void symlink_destroy(void *p)
     }
 }
 
-static std::vector<ns_entry> dir_entries(int dir)
+namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
+/* a name with this ASCII prefix, any case */
+static bool u16_has_prefix(const std::u16string &s, const char *p)
+{
+    size_t i = 0;
+    while (p[i] && i < s.size() && s[i] < 0x80 && tolower(s[i]) == tolower(p[i])) i++;
+    return !p[i];
+}
+/* the drive a \?? or \Device name can stand for: "C:", "Volume{GUID}", "HarddiskVolume1"; 0: none, or it is not there */
+static char drive_of_name(const std::u16string &n)
+{
+    char l = 0;
+    if (n.size() == 2 && n[1] == u':' && ((n[0] | 0x20) >= u'a' && (n[0] | 0x20) <= u'z')) l = (char)(n[0] & ~0x20);
+    else if (n.size() == 44 && u16_has_prefix(n, "Volume{")) {
+        std::string g;
+        for (size_t i = 6; i < n.size(); i++) g += n[i] < 0x80 ? (char)n[i] : '?';
+        l = tt_fp::volume_letter(g);
+    } else if (n.size() > 14 && u16_has_prefix(n, "HarddiskVolume")) l = tt_fp::nt_volume_letter(n.data() + 14, n.size() - 14);
+    return l && tt_file::drive_present(l - 'A') ? l : 0;
+}
+/* want: the caller looks for this name only: the others may be left out, and the drives and disks are not listed for a
+ * name that none of them can have (bug: about 100 system calls for each NtCreateFile of "\??\C:\...") */
+static std::vector<ns_entry> dir_entries(int dir, const std::u16string *want = nullptr)
 {
     std::vector<ns_entry> out;
-    auto add_dir = [&](const char16_t *n, int sub) { out.push_back({ n, u"Directory", {}, sub }); };
-    auto add_link = [&](std::u16string n, std::u16string t) { out.push_back({ std::move(n), u"SymbolicLink", std::move(t), -99, -1, true }); };
-    auto add_dev = [&](std::u16string n) { out.push_back({ std::move(n), u"Device", {}, -99 }); };
+    auto wanted = [&](std::u16string_view n) { return !want || u16_eq(n, *want, true); };
+    auto add_dir = [&](const char16_t *n, int sub) { if (wanted(n)) out.push_back({ n, u"Directory", {}, sub }); };
+    auto add_link = [&](std::u16string_view n, std::u16string_view t) { if (wanted(n)) out.push_back({ std::u16string(n), u"SymbolicLink", std::u16string(t), -99, -1, true }); };
+    auto add_dev = [&](std::u16string_view n) { if (wanted(n)) out.push_back({ std::u16string(n), u"Device", {}, -99 }); };
+    auto drives = [&] {
+        if (!want) return logical_drives();
+        char d = drive_of_name(*want);
+        return d ? std::string(1, d) : std::string();
+    };
     switch (dir) {
     case DIR_ROOT:
         add_dir(u"BaseNamedObjects", DIR_BNO_GLOBAL);
@@ -989,7 +1017,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         break;
     case DIR_DOSDEVICES:
     case DIR_GLOBAL_DOSDEVICES: {
-        std::string dr = logical_drives();
+        std::string dr = drives();
         for (char d : dr) add_link(u16_ascii(std::string(1, d) + ":"), u16_ascii(tt_fp::nt_volume(d)));
         add_link(u"Global", u"\\GLOBAL??");
         add_link(u"GLOBALROOT", u"");
@@ -1000,7 +1028,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_link(u"CONOUT$", u"\\Device\\ConDrv\\CurrentOut");
         add_link(u"PIPE", u"\\Device\\NamedPipe");
         add_link(u"MAILSLOT", u"\\Device\\MailSlot");
-        for (auto &dk : tt_fp::physical_disks()) {
+        if (!want || u16_has_prefix(*want, "PhysicalDrive")) for (auto &dk : tt_fp::physical_disks()) {
             std::string i = std::to_string(dk.number);
             add_link(u16_ascii("PhysicalDrive" + i), u16_ascii("\\Device\\Harddisk" + i + "\\DR" + i));
         }
@@ -1015,7 +1043,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dev(u"ConDrv");
         add_dev(u"DeviceApi");
         std::vector<std::string> seen;
-        for (char d : logical_drives()) {
+        for (char d : drives()) {
             std::string v = tt_fp::nt_volume(d);
             if (v.size() > 8 && !v.compare(0, 8, "\\Device\\")) {
                 std::string leaf = v.substr(8);
@@ -1097,7 +1125,7 @@ static std::vector<ns_entry> dir_entries(int dir)
     {
         tt::ScopedRdLock l(dyn_ns_lock);
         for (const auto &n : dyn_ns_nodes()) {
-            if (n.parent_dir != dir) continue;
+            if (n.parent_dir != dir || !wanted(n.name)) continue;
             if (n.is_dir)
                 out.push_back({ n.name, u"Directory", {}, n.id, -1 });
             else
@@ -1154,7 +1182,7 @@ static NTSTATUS walk_namespace_raw(int start_dir, const std::u16string &path, bo
         if (end == pos) return ST_OBJECT_NAME_INVALID;   /* double backslash */
         std::u16string comp = path.substr(pos, end - pos);
         bool trailing_slash = (!last && slash + 1 == len);
-        auto ents = dir_entries(cur);
+        auto ents = dir_entries(cur, &comp);
         const ns_entry *hit = nullptr;
         for (const auto &e : ents) if (u16_eq(e.name, comp, ci)) { hit = &e; break; }
         if (!hit) return last ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
@@ -1226,6 +1254,15 @@ static bool dyn_ns_name_collides(int parent_id, const std::u16string &leaf, bool
     return false;
 }
 
+/* a name in \??, \GLOBAL?? or \Device that only a device can have, if anything has it: no link or directory the program made */
+static bool names_device(int dir, const std::u16string &name, bool ci)
+{
+    if (dir != DIR_DEVICE && dir != DIR_DOSDEVICES && dir != DIR_GLOBAL_DOSDEVICES) return false;
+    if (dir != DIR_DEVICE && (u16_eq(name, u"Global", ci) || u16_eq(name, u"GLOBALROOT", ci))) return false;
+    tt::ScopedRdLock l(dyn_ns_lock);
+    for (const auto &n : dyn_ns_nodes()) if (n.parent_dir == dir && u16_eq(n.name, name, ci)) return false;
+    return true;
+}
 /* Resolve dynamic NT symbolic links (created via NtCreateSymbolicLinkObject) in an absolute NT path.
  * Returns true if the path was rewritten or ended on an object-manager Directory (setting *is_dir_out / *trailing_dir_out). */
 bool tt_nt_resolve_symlinks(std::u16string &nt_path, bool ci, bool *is_dir_out, bool *trailing_dir_out)
@@ -1249,7 +1286,8 @@ bool tt_nt_resolve_symlinks(std::u16string &nt_path, bool ci, bool *is_dir_out, 
             if (end == pos) return changed;
             std::u16string comp = nt_path.substr(pos, end - pos);
             bool trailing = (!last && slash + 1 == len);
-            auto ents = dir_entries(cur);
+            if (names_device(cur, comp, ci)) return changed;
+            auto ents = dir_entries(cur, &comp);
             const ns_entry *hit = nullptr;
             for (const auto &e : ents) if (u16_eq(e.name, comp, ci)) { hit = &e; break; }
             if (!hit) return changed;
@@ -1431,7 +1469,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     DWORD granted_acc = map_dir_access(access) | (access & 0x01000000u);
     if (named) {
         /* Check static entries first */
-        auto existing = dir_entries(parent_dir);
+        auto existing = dir_entries(parent_dir, &leaf);
         for (const auto &e : existing) {
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue; /* handled under dyn_ns_lock below */
             if (u16_eq(e.name, leaf, ci)) {
@@ -1561,7 +1599,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     int dyn_link_id = -1;
     DWORD granted_acc = map_symlink_access(access) | (access & 0x01000000u);
     if (named) {
-        auto existing = dir_entries(parent_dir);
+        auto existing = dir_entries(parent_dir, &leaf);
         for (const auto &e : existing) {
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue;
             if (u16_eq(e.name, leaf, ci)) {

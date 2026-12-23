@@ -1457,6 +1457,8 @@ src/file.cpp              ^ntdll_file_hooks\b
 src/file.cpp              ^(files|process|wave_906)\b
 src/file_map.cpp          ^(files|vm|wave_906)\b
 src/file_path.cpp         ^(files|wave_906)\b
+src/ntdll_obj.cpp         ^files\b
+src/fingerprint.cpp       ^files\b
 src/kernel32_more.cpp     ^(files|kernelext|wave_906)\b
 src/kernel32_p3_ext.cpp   ^(files|p3_kernel_453|wave_906)\b
 src/kernel32_ext.cpp      ^(kernelext|process|xproc_vm_mapped_name_511|wave_897|wave_906)\b

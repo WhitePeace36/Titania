@@ -301,6 +301,26 @@ static void fn_fs_open_read(int tid, int start, int count, void *vctx)
     if (bad) CHECK(0, "fs_open_read mismatch count=%d", bad);
 }
 
+/* NtOpenFile of "\\??\\C:\\...", as the CRT-less loaders and anti-cheats open files */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } nt_us_t;
+typedef struct { ULONG Length; HANDLE RootDirectory; nt_us_t *ObjectName; ULONG Attributes; void *sd, *qos; } nt_oa_t;
+static LONG (WINAPI *nt_open_file)(HANDLE *, ACCESS_MASK, nt_oa_t *, ULONG_PTR *, ULONG, ULONG);
+static void fn_fs_nt_open(int tid, int start, int count, void *vctx)
+{
+    fs_ctx_t *c = (fs_ctx_t *)vctx;
+    int bad = 0;
+    for (int i = 0; i < count; i++) {
+        WCHAR name[MAX_PATH + 4];
+        int n = swprintf(name, MAX_PATH + 4, L"\\??\\%ls", c->exact[(start + i + tid * 23) % FS_NUM_FILES]);
+        nt_us_t us = { (USHORT)(n * 2), (USHORT)(n * 2), name };
+        nt_oa_t oa = { sizeof oa, NULL, &us, 0x40, NULL, NULL };
+        ULONG_PTR io[2];
+        HANDLE h = NULL;
+        if (nt_open_file(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, io, 7, 0x60) || !CloseHandle(h)) bad++;
+    }
+    if (bad) CHECK(0, "fs_nt_open mismatch count=%d", bad);
+}
+
 /* ================================================================ 6. reg_open_query */
 #define REG_TEST_SUBKEY L"Software\\TitaniaStorm1440\\Level1\\Level2"
 #define REG_TEST_DWORD  0x1440CAFEu
@@ -679,6 +699,9 @@ int main(void)
             run_storm("fs_stat",      8, 2500, 3, 1, fn_fs_stat,      fs);
             run_storm("fs_open_read", 1, 1800, 1, 1, fn_fs_open_read, fs);
             run_storm("fs_open_read", 8, 1000, 1, 1, fn_fs_open_read, fs);
+            *(FARPROC *)&nt_open_file = GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenFile");
+            run_storm("fs_nt_open",   1, 1800, 1, 1, fn_fs_nt_open,   fs);
+            run_storm("fs_nt_open",   8, 1000, 1, 1, fn_fs_nt_open,   fs);
 
             for (int i = 0; i < FS_NUM_FILES; i++)
                 DeleteFileW(fs->exact[i]);

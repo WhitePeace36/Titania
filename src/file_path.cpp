@@ -1476,12 +1476,23 @@ bool tt_file::drive_present(int i)
     snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, 'a' + i);
     return !stat(link, &st) && S_ISDIR(st.st_mode);
 }
+uint32_t tt_drive_lists;   /* atomic: how often the drives or the disks (fingerprint.cpp) were listed, for the hook below */
 static WINAPI DWORD tt_GetLogicalDrives(void)
 {
-    DWORD m = 0;
-    for (int i = 0; i < 26; i++) if (drive_present(i)) m |= 1u << i;
+    /* the links there are, not a look at each of 24 names */
+    DWORD m = 0, links = 0;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/dosdevices", tt_prefix);
+    __atomic_fetch_add(&tt_drive_lists, 1, __ATOMIC_RELAXED);
+    if (DIR *d = opendir(dir)) {
+        while (dirent *e = readdir(d)) if (e->d_name[0] >= 'a' && e->d_name[0] <= 'z' && e->d_name[1] == ':' && !e->d_name[2]) links |= 1u << (e->d_name[0] - 'a');
+        closedir(d);
+    } else if (errno != ENOENT) links = ~0u;
+    for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
     return m;
 }
+/* the test hook (TITANIA_TEST_HOOKS=1, files.exe ntpaths) */
+static WINAPI DWORD tt_TitaniaTestDriveLists(void) { return __atomic_load_n(&tt_drive_lists, __ATOMIC_RELAXED); }
 /* the type of the volume a host directory is on: network file systems are DRIVE_REMOTE, optical ones
  * DRIVE_CDROM, a file system on a block device the kernel marks removable (USB sticks, SD cards)
  * DRIVE_REMOVABLE, anything else DRIVE_FIXED (tmpfs too: Windows has no RAM disks by default; file systems
@@ -2757,7 +2768,7 @@ TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(Rem
     TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryA), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
     TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection), TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA), TT_X(FindFirstStreamW),
-    TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
+    TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(TitaniaTestDriveLists), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
     TT_X(GetVolumeInformationW), TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA),
     TT_X(FindNextFileW), TT_X(FindClose), TT_X(CreateFileMappingA), TT_X(OpenFileMappingA))
 /* shell32 forwards disk free space queries to kernel32!GetDiskFreeSpaceEx on Windows */
