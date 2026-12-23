@@ -774,18 +774,20 @@ class AviFileImpl final : public IAVIFile_ {
                 *out = parent_->outer_ ? static_cast<tt::IUnknown *>(this) : static_cast<IAVIFile_ *>(parent_);
                 return S_OK;
             }
+            /* (the other interfaces count on the outer object when there is one) */
+            if (parent_->outer_ && !tt::com_outer_slot_ok(parent_->outer_, 1)) return E_FAIL;
             if (*piid == IID_IAVIFile_) {
-                AddRef();
+                parent_->AddRef();
                 *out = static_cast<IAVIFile_ *>(parent_);
                 return S_OK;
             }
             if (*piid == IID_IPersist_ || *piid == IID_IPersistFile_ || *piid == IID_IAVIPersistFile_) {
-                AddRef();
+                parent_->AddRef();
                 *out = static_cast<IAVIPersistFile_ *>(&parent_->persist_);
                 return S_OK;
             }
             if (parent_->is_wav_ && *piid == IID_IAVIStream_) {
-                AddRef();
+                parent_->AddRef();
                 *out = static_cast<IAVIStream_ *>(&parent_->wav_stream_);
                 return S_OK;
             }

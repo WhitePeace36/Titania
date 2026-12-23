@@ -712,9 +712,10 @@ static void test_ole32_psfactory_and_combase_avifile(void)
             hr = IUnknown_QueryInterface(inner, &kIID_IAVIFile, (void **)&af);
             CHECK(hr == S_OK && af != NULL, "AviFile QI(IAVIFile) hr=%#lx", (unsigned long)hr);
             if (af) {
-                /* AviFileImpl::InnerUnk keeps inner AddRef on QI, so test delegation/faults on `af` without inner_for_qi. */
-                exercise_delegating_iface("AviFileImpl", &outer, af, NULL, NULL);
-                IUnknown_Release(inner); /* matches inner AddRef from InnerUnk::QI */
+                CHECK(outer.refs == 2, "AviFile: %ld references of the outer object with IAVIFile", outer.refs);
+                exercise_delegating_iface("AviFileImpl", &outer, af, inner, &kIID_IAVIFile);
+                IUnknown_Release(af);
+                CHECK(outer.refs == 1, "AviFile: %ld references of the outer object after Release", outer.refs);
             }
             IUnknown_Release(inner);
         }
