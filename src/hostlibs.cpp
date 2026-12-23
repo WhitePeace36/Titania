@@ -34,6 +34,7 @@ __attribute__((visibility("hidden"), used)) void *tt_hostlib_resolve(long i);
 }
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp */
 
+void tt_console_exit(void);   /* console_tty.cpp */
 namespace {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void *handles[8];   /* per library, once loaded (gen_hostlibs.py: a handful) */
@@ -44,6 +45,7 @@ void *handles[8];   /* per library, once loaded (gen_hostlibs.py: a handful) */
     int n = snprintf(msg, sizeof msg, "titania: cannot load %s (%s), needed for %s\n", what, why ? why : "?", sym);
     if (n > 0) { ssize_t r = write(2, msg, (size_t)n < sizeof msg ? (size_t)n : sizeof msg - 1); (void)r; }
     tt_log("%s", msg);
+    tt_console_exit();   /* the terminal's mode */
     _exit(127);
 }
 

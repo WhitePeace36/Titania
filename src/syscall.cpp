@@ -1686,6 +1686,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
         memset(&d, 0, sizeof d);
         d.sa_handler = SIG_DFL;
         real_sigaction(SIGSYS, &d, NULL);
+        { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
         raise(SIGSYS);
         return;
     }

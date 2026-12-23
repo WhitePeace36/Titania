@@ -3526,6 +3526,7 @@ int main(int argc, char **argv)
             if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
             sleep(1);
             tt_log("TITANIA_ABORT_AFTER: aborting\n");
+            { extern void tt_console_exit(void); tt_console_exit(); }   /* the terminal's mode */
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);
     }

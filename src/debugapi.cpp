@@ -124,6 +124,7 @@ extern uint8_t *tt_peb64_shadow;
 extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx);
 #endif
 extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);
+void tt_console_exit(void);   /* console_tty.cpp */
 namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
@@ -319,6 +320,7 @@ void hangup(void)
     if (kill_on_exit && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
         TT_TRACE("debugger gone: process ends\n");
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, STATUS_DEBUGGER_INACTIVE_);
+        tt_console_exit();   /* the terminal's mode */
         kill(getpid(), SIGKILL);
         for (;;) pause();
     }

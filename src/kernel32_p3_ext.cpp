@@ -22,6 +22,7 @@
 #include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
+extern void tt_console_exit(void);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
 #include "util/guest_probe.h"
@@ -3836,6 +3837,7 @@ static WINAPI void tt_FatalExit(int exit_code)
 {
     fprintf(stderr, "FatalExit(%d)\n", exit_code);
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_code);
+    tt_console_exit();   /* the terminal's mode */
     _exit(exit_code);
 }
 
