@@ -1042,6 +1042,8 @@ HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
             if (i > 0) reasonText.push_back(u' ');
             reasonText += error->strings[i];
         }
+    } else if (faultDisclosure == WS_MINIMAL_FAULT_DISCLOSURE) {   /* the error code is not for the client (sweep242: q1440.raw_http.*, raw_tcp.*) */
+        reasonText = u"The server was unable to process the request due to an internal error.";
     } else {
         char buf[128];
         snprintf(buf, sizeof(buf), "An error occurred processing the request (0x%08x).",

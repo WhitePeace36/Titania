@@ -123,21 +123,24 @@ static void winhttprequest(void)
     }
 }
 
-/* CLR-11: a webservices https channel asks unless WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK is TRUE */
+/* CLR-11: a webservices https channel asks unless WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK is TRUE. A list that cannot
+ * be had is no failure (q1440.revoke.*.webservices.nothing_set), unless the program itself says what to ignore and leaves it out (.ignore_8) */
 static void channels(void)
 {
-    enum { FAILURES_TO_IGNORE = 20, NO_CHECK = 21, OFFLINE_OK = 16 };   /* (not in the MinGW header) */
+    enum { FAILURES_TO_IGNORE = 20, NO_CHECK = 21, WRONG_USAGE_OK = 8, OFFLINE_OK = 16, NOT_SET = 99 };   /* (not in the MinGW header) */
 #define FAILURE ((HRESULT)0x803D000A) /* WS_E_SECURITY_VERIFICATION_FAILURE */
     static const struct { int server; ULONG no_check, ignore; HRESULT hr; } t[] = {
         { GOOD, 0, 0, S_OK }, { REVOKED, 0, 0, FAILURE }, { REVOKED, 0, OFFLINE_OK, FAILURE }, { REVOKED, 1, 0, S_OK }, { NONE, 0, 0, S_OK },
-        { OFFLINE, 0, 0, CRYPT_E_REVOCATION_OFFLINE }, { OFFLINE, 0, OFFLINE_OK, S_OK }, { OFFLINE, 1, 0, S_OK } };
+        { OFFLINE, 0, 0, CRYPT_E_REVOCATION_OFFLINE } /* INFERRED (question 322) */, { OFFLINE, 0, OFFLINE_OK, S_OK }, { OFFLINE, 1, 0, S_OK },
+        { GOOD, 0, NOT_SET, S_OK }, { REVOKED, 0, NOT_SET, FAILURE }, { NONE, 0, NOT_SET, S_OK }, { OFFLINE, 0, NOT_SET, S_OK }, { OFFLINE, 0, WRONG_USAGE_OK, CRYPT_E_REVOCATION_OFFLINE },
+        { NONE, 0, WRONG_USAGE_OK, S_OK }, { CHAIN, 0, WRONG_USAGE_OK, CRYPT_E_REVOCATION_OFFLINE } };
     static WS_XML_STRING action = WS_XML_STRING_VALUE("urn:titania:Req"), name = WS_XML_STRING_VALUE("Req"), ns = WS_XML_STRING_VALUE("urn:titania:tls");
     static WS_ELEMENT_DESCRIPTION body = { &name, &ns, WS_INT32_TYPE, NULL };
     static WS_MESSAGE_DESCRIPTION d = { &action, &body };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
         ULONG ignore = t[i].ignore, no_check = t[i].no_check;
-        WS_SECURITY_BINDING_PROPERTY pr[2] = { { FAILURES_TO_IGNORE, &ignore, sizeof ignore }, { NO_CHECK, &no_check, sizeof no_check } };
-        struct { WS_SECURITY_BINDING binding; void *credential; } ssl = { { 1 /* SSL; MinGW's names count from 0 */, pr, 2 }, NULL };
+        WS_SECURITY_BINDING_PROPERTY pr[2] = { { NO_CHECK, &no_check, sizeof no_check }, { FAILURES_TO_IGNORE, &ignore, sizeof ignore } };
+        struct { WS_SECURITY_BINDING binding; void *credential; } ssl = { { 1 /* SSL; MinGW's names count from 0 */, pr, ignore == NOT_SET ? 1 : 2 }, NULL };
         WS_SECURITY_BINDING *list[1] = { &ssl.binding };
         WS_SECURITY_DESCRIPTION sd = { list, 1, NULL, 0 };
         WS_CHANNEL *ch = NULL;

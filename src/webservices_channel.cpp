@@ -1518,7 +1518,7 @@ struct ChannelSecurity {
     bool missing = false;         /* it asks for something that is not there yet: does not open */
     bool noRevocation = false;    /* DISABLE_CERT_REVOCATION_CHECK */
     bool malformed = false;       /* (of a refused one) a service proxy refuses it at once, the others in WsCall */
-    ULONG certIgnore = 0;         /* WS_CERT_FAILURE_*: 1 name, 2 date, 4 root, 8 usage, 16 revocation */
+    ULONG certIgnore = 16;        /* WS_CERT_FAILURE_*: 1 name, 2 date, 4 root, 8 usage, 16 a revocation list that cannot be had */
     ULONG tlsOff = 0;             /* WS_SECURE_PROTOCOL_*: 1 SSL 2, 2 SSL 3, 4 TLS 1.0, 8 1.1, 16 1.2 */
     WS_PROTECTION_LEVEL level = WS_PROTECTION_LEVEL_NONE;
 };
@@ -2273,9 +2273,8 @@ static int ws_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
     return 1;
 }
 
-/* documented: the lists are asked unless the program turns that off, and one that cannot be had is a failure it may ignore.
- * INFERRED (question 286): a certificate that names no list is accepted, as by the programs that use it on their own servers;
- * the code for a revoked one */
+/* The lists are asked unless the program turns that off. One that cannot be had is a failure only for a program that says itself what
+ * to ignore and leaves it out (q1440.revoke.*.webservices.*). INFERRED (question 286): the code for a revoked certificate */
 static HRESULT ws_tls_revocation(SSL *ssl, bool offlineOk) {
     std::vector<std::string> ders;
     STACK_OF(X509) *sent = SSL_get_peer_cert_chain(ssl);   /* its own first */
@@ -2286,7 +2285,7 @@ static HRESULT ws_tls_revocation(SSL *ssl, bool offlineOk) {
     }
     const DWORD e = tt_tls_revocation(ders);
     return e == 0x80092010u /* CRYPT_E_REVOKED */ ? WS_E_SECURITY_VERIFICATION_FAILURE :
-           e == 0x80092013u /* CRYPT_E_REVOCATION_OFFLINE */ && !offlineOk ? (HRESULT)e : S_OK;
+           e == 0x80092013u /* CRYPT_E_REVOCATION_OFFLINE */ && offlineOk ? S_OK : (HRESULT)e;
 }
 
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
@@ -3058,6 +3057,12 @@ HRESULT WINAPI WsSendFaultMessageForError(WS_CHANNEL *channel, WS_MESSAGE *reply
     if (FAILED(hr)) return hr;
 
     const char *sNs = envelope_ns(replyMessage->envelopeVersion);
+    if (replyMessage->envelopeVersion == WS_ENVELOPE_VERSION_SOAP_1_1 && fault.code && xml_str_eq_lit(&fault.code->value.ns, kSoap12Ns)) {
+        WS_XML_STRING &name = fault.code->value.localName;   /* SOAP 1.1 has other names in a namespace of its own */
+        if (xml_str_eq_lit(&name, "Receiver")) name = { 6, (BYTE *)"Server", nullptr, 0 };
+        else if (xml_str_eq_lit(&name, "Sender")) name = { 6, (BYTE *)"Client", nullptr, 0 };
+        fault.code->value.ns = { (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+    }
     static const BYTE kFault[] = "Fault";
     WS_XML_STRING faultLoc{ 5, (BYTE *)kFault, nullptr, 0 };
     WS_XML_STRING faultNs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };

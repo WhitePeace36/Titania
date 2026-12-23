@@ -798,7 +798,31 @@ static void token(void)
     WsFreeChannel(ch);
 }
 /* CLR-8: a service host never asked its authorizationCallback. Windows asks for every message, before the method, and only S_OK with TRUE
- * lets it through; the others get a fault (q1440.accept.*) */
+ * lets it through; the others get a fault, over SOAP 1.1 exactly this one (sweep242: q1440.raw_http.S_OK_and_FALSE, .E_FAIL) */
+#define NS11 "http://schemas.xmlsoap.org/soap/envelope/"
+#define INTERNAL_ERROR "The server was unable to process the request due to an internal error."
+static void refusal(int port, BOOL soap11)
+{
+    static const char want[] = "<s:Envelope xmlns:s=\"" NS11 "\"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring xml:lang=\"en-US\">" INTERNAL_ERROR "</faultstring></s:Fault></s:Body></s:Envelope>";
+    const char *body = soap11 ? "<s:Envelope xmlns:s=\"" NS11 "\"><s:Body><Req xmlns=\"urn:titania\"/></s:Body></s:Envelope>" :
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Header/><s:Body/></s:Envelope>";
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    DWORD wait = 5000;
+    char text[4097] = "", *at = text, *start;
+    int r;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&wait, sizeof wait);
+    CHECK(!connect(s, (struct sockaddr *)&a, sizeof a), "connect: %d", WSAGetLastError());
+    sprintf(text, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: %s; charset=utf-8\r\nSOAPAction: \"\"\r\nContent-Length: %d\r\n\r\n%s", soap11 ? "text/xml" : "application/soap+xml", (int)strlen(body), body);
+    send(s, text, (int)strlen(text), 0);
+    *text = 0;
+    while (at < text + 4096 && (r = recv(s, at, (int)(text + 4096 - at), 0)) > 0) { at += r; *at = 0; if (strstr(text, "Envelope>")) break; }
+    closesocket(s);
+    start = strstr(text, "\r\n\r\n");
+    CHECK(!strncmp(text, "HTTP/1.1 500 Internal Server Error\r\n", 36) && start && !strstr(text, "80070005"), "refused, SOAP 1.%d: '%s'", soap11 ? 1 : 2, text);
+    if (soap11) CHECK(start && !strcmp(start + 4, want) && strstr(text, "\r\nContent-Type: text/xml; charset=utf-8\r\n") && strstr(text, "\r\nContent-Length: 258\r\n"), "the fault is '%s'", text);
+    else CHECK(strstr(text, "s:Receiver<") && strstr(text, ">" INTERNAL_ERROR "<"), "the fault is '%s'", text);
+}
 static volatile LONG served, asked;
 static HRESULT answer_hr;
 static BOOL answer;
@@ -826,9 +850,13 @@ static void authorization(void)
     static const struct { const void *description; void *handler; const void *methods; } contract = { NULL, serve, NULL };
     static const struct { HRESULT hr; BOOL ok; } t[] = { { S_OK, TRUE }, { S_OK, FALSE }, { S_OK, 7 /* untouched */ }, { S_FALSE, FALSE }, { E_FAIL, FALSE }, { E_FAIL, TRUE } };
     WCHAR text[64];
-    for (int i = 0; i < 7; i++) {   /* 6: no callback */
+    WS_ENVELOPE_VERSION envelope = WS_ENVELOPE_VERSION_SOAP_1_1;
+    WS_ADDRESSING_VERSION addressing = WS_ADDRESSING_VERSION_TRANSPORT;
+    WS_CHANNEL_PROPERTY old[2] = { { WS_CHANNEL_PROPERTY_ENVELOPE_VERSION, &envelope, sizeof envelope }, { WS_CHANNEL_PROPERTY_ADDRESSING_VERSION, &addressing, sizeof addressing } };
+    for (int soap11 = 0; soap11 < 2; soap11++) for (int i = 0; i < 7; i++) {   /* 6: no callback */
         const BOOL lets = i == 0 || i == 6;
-        SERVICE_ENDPOINT e = { .address.url = url_of(text, "http", free_port()), .channelBinding = WS_HTTP_CHANNEL_BINDING, .channelType = WS_CHANNEL_TYPE_REPLY,
+        const int port = free_port();
+        SERVICE_ENDPOINT e = { .address.url = url_of(text, "http", port), .channelProperties = { old, soap11 ? 2 : 0 }, .channelBinding = WS_HTTP_CHANNEL_BINDING, .channelType = WS_CHANNEL_TYPE_REPLY,
                                .contract = &contract, .authorizationCallback = i < 6 ? authorize : NULL };
         void *list[1] = { &e }, *h = NULL;
         WS_SERVICE_PROXY *px = NULL;
@@ -838,12 +866,13 @@ static void authorization(void)
         if (i < 6) { answer_hr = t[i].hr; answer = t[i].ok; }
         CHECK((hr = host.create(list, 1, NULL, 0, &h, NULL)) == S_OK && (hr = host.open(h, NULL, NULL)) == S_OK, "service host %#lx", (unsigned long)hr);
         if (!h) continue;
-        CHECK(WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, NULL, 0, &px, NULL) == S_OK && WsOpenServiceProxy(px, &e.address, NULL, NULL) == S_OK, "proxy");
+        CHECK(WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, old, soap11 ? 2 : 0, &px, NULL) == S_OK && WsOpenServiceProxy(px, &e.address, NULL, NULL) == S_OK, "proxy");
         hr = call_secret(px, &got);
         CHECK(hr == (lets ? S_OK : (HRESULT)0x803D0013 /* WS_E_ENDPOINT_FAULT_RECEIVED */) && served == lets && asked == (i < 6) && got == (lets ? 7 : 0),
-              "authorization, row %d: WsCall %#lx, answer %d, asked %ld times before the method, served %ld", i, (unsigned long)hr, got, asked, served);
+              "authorization, SOAP 1.%d, row %d: WsCall %#lx, answer %d, asked %ld times before the method, served %ld", soap11 ? 1 : 2, i, (unsigned long)hr, got, asked, served);
         WsCloseServiceProxy(px, NULL, NULL);
         WsFreeServiceProxy(px);
+        if (i == 1 || i == 4) refusal(port, soap11);
         host.close(h, NULL, NULL);
         host.release(h);
     }
