@@ -3822,7 +3822,8 @@ NTSTATUS tt_vm_target_nt_any(HANDLE p, DWORD need, pid_t *pid) { return vm_targe
 extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
 {
-    return tt_ntstatus_to_dos_error(tt_vm_target_nt(p, need, pid));
+    NTSTATUS st = tt_vm_target_nt(p, need, pid);
+    return st ? tt_ntstatus_to_dos_error(st) : 0;
 }
 NTSTATUS tt_vm_status(DWORD err, int op)
 {
@@ -4457,7 +4458,10 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     uintptr_t d = (uintptr_t)dst, lo = (uintptr_t)a;
     if ((prot & 0x100 /* PAGE_GUARD */) && d < lo + len && d + n > lo) return;
     NTSTATUS st = 0;
-    if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
+    if (!tt_probe_write_range(dst, n, &st)) return;
+    if (n == 4) memcpy(dst, src, 4);        /* (these two without a call) */
+    else if (n == 8) memcpy(dst, src, 8);
+    else memcpy(dst, src, n);
 }
 /* Minimal x86/x64 instruction length & branch decoder for TITANIA_DEBUG trace_vp_exec jump chains.
  * shortcut: covers common ALU/MOV/LEA/CMP/TEST/PUSH/POP/NOP/SSE/JMP/JCC/CALL/RET opcodes; stops cleanly on VEX/x87/exotic ops. */
