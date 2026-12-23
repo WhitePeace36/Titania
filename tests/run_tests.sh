@@ -4276,6 +4276,21 @@ run "test_ww_answers_1440 log (TITANIA_DEBUG=2 says the debug registers that are
     out=$(env -u TITANIA_DEBUG ../titania test_ww_answers_1440.exe log 2>&1) && [ "$(count "$all")" = 0 ] && echo "WW LOG CHECKED"'
 run "test_ww_answers_1440 break (DebugBreak of kernel32 and kernelbase, DbgBreakPoint, DbgUserBreakPoint, the program's int3, RaiseException(80000003): a vectored handler, a frame's handler, none: the process ends with 80000003)" "WW ANSWERS break OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe break"
 run "test_ww_answers_1440 debugger (hardware breakpoints a debugger sets at CREATE_PROCESS, the first DLL, a string, a new thread and DebugBreak hit; set at a later DLL or the first breakpoint they are gone)" "WW ANSWERS debugger OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe debugger"
+run "test_script_speed_1440 dates (JScript: local times within a day of a clock change in Vienna, New York and Sydney are the hour that was given: TIME-5)" "SCRIPT DATES CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    for z in Europe/Vienna America/New_York Australia/Sydney; do TZ=$z ../titania test_script_speed_1440.exe dates ${z#*/} || exit 1; done; echo "SCRIPT DATES CHECKED"'
+run "test_script_speed_1440 text (PERF-9: eval, Execute, ExecuteGlobal and new Function read each text as what it is, errors keep line and column, the splits kept have a limit; Array.shift and ReDim Preserve with holes, objects, smaller and fixed arrays)" "SCRIPT SPEED text OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_speed_1440.exe text
+run "test_script_speed_1440 values (CONST-122, CONST-123, RT2-5: MK_E_NEEDGENERIC, fdexPropCanCall, the script control raises C0000005 for a NULL extent)" "SCRIPT SPEED values OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_script_speed_1440.exe values
+run "test_script_speed_1440 speed (PERF-9: instructions for one turn of a JScript and a VBScript loop, for 200 Array.shift and ReDim Preserve per element)" "SCRIPT SPEED COUNTED" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    count() { python3 -I ../../tests/count_instructions.py ../titania test_script_speed_1440.exe turns $1 $2 2>&1 | tr -d "\r"; }
+    each() {   # WHAT FROM TO LIMIT
+        a=$(count $1 $2) b=$(count $1 $3)
+        case $a in *SKIP:*) echo "$a" | grep SKIP:; exit 0 ;; *"turns OK"*) ;; *) echo "$a"; exit 1 ;; esac
+        n=$(( (${b##*INSTRUCTIONS } - ${a##*INSTRUCTIONS }) / ($3 - $2) )) || exit 1
+        echo "$1: $n instructions, limit $4"; [ $n -gt 0 ] && [ $n -lt $4 ] || exit 1
+    }
+    count js 0 >/dev/null   # (the first start makes the prefix)
+    each js 0 1000 60000; each vbs 0 1000 60000; each shift 1000 4000 100000; each redim 1000 4000 2000   # were 81000, 142000, 585000 and 56000, on i386 more
+    echo "SCRIPT SPEED COUNTED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
