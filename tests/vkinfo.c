@@ -746,8 +746,9 @@ int main(int argc, char **argv) {
     if (resume_mode) {
         if (!resume_ran) printf("resume: no device with calibrated timestamps, nothing tested\n");
         printf("%s\n", !fails ? "VKINFO RESUME OK" : "VKINFO RESUME FAIL");
-        return 0;
+        return fails != 0;
     }
-    printf("%s\n", win32 && !wl && nd > 0 && !fails ? "VKINFO OK" : "VKINFO FAIL");
-    return 0;
+    int ok = win32 && !wl && nd > 0 && !fails;
+    printf("%s\n", ok ? "VKINFO OK" : "VKINFO FAIL");
+    return !ok;
 }

@@ -168,6 +168,11 @@ assert not short, f'picked with a name no run line has: {short}'
 assert not (bad := re.findall(r'\n *run\w* "(?:[^"\\]|\\.)*" "[^"]*SKIP[^"]*"', txt)), f'marker accepts SKIP: {bad}'
 # `! command` as a statement never fails under set -e
 assert not (bad := re.findall(r'\n *! (?!.*(?:&&|\|\|)).*', txt)), f'"! command" never fails under set -e: {bad}'
+# a program that prints its FAIL verdict and ends with 0 (bug: files, vkinfo)
+import glob
+for f in glob.glob('tests/*.c') + glob.glob('tests/*.cpp'):
+    bad = re.findall(r'printf\([^\n]*\? "[^"\n]* OK[^"\n]*" : "[^"\n]*FAIL[^"\n]*"\);\s*return 0;', a.read(f))
+    assert not bad, f'{f}: prints FAIL, returns 0: {bad}'
 # every test program is started by the runner or a script it runs (bug: ntdll_file_hooks was built and never run)
 NOT_RUN = {'bench': 'benchmark: numbers, no verdict', 'mtbench': 'benchmark', 'iobench': 'benchmark'}
 code = '\n'.join(l for l in txt.split('\n') if not l.lstrip().startswith('#'))

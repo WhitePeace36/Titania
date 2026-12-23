@@ -3473,6 +3473,7 @@ int main(int argc, char **argv) {
         rf |= rfails;
     }
     rf |= sfails;
-    printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
-    return 0;
+    int ok = strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf;
+    printf("%s\n", ok ? "FILES OK" : "FILES FAIL");
+    return !ok;
 }

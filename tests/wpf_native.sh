@@ -60,4 +60,4 @@ probe() {   # mode: the probe's checks, its exit status and whether it ended by 
 probe ""
 probe software
 [ -n "$KEEP" ] || rm -rf "${P:?}"
-[ $fails -eq 0 ] && echo "WPF NATIVE OK" || echo "WPF NATIVE FAILED ($fails)"
+[ $fails -eq 0 ] && echo "WPF NATIVE OK" || { echo "WPF NATIVE FAILED ($fails)"; exit 1; }
