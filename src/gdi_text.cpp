@@ -17,6 +17,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/cache_file.h"
+#include "util/east_asian_fonts.h"
 #include "util/fnv1a.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -517,15 +518,6 @@ const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *cons
     *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", "Carlito", "Liberation Sans", "DejaVu Sans", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
     *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr },
     *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr },
-    *const cjk_jp_sans[] = { "Noto Sans CJK JP", "Noto Sans Mono CJK JP", "IPAexGothic", "IPAGothic", "VL Gothic", "TakaoPGothic", "Droid Sans Fallback", nullptr },
-    *const cjk_jp_mono[] = { "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "IPAGothic", "IPAexGothic", "VL Gothic", "TakaoGothic", "Droid Sans Fallback", nullptr },
-    *const cjk_jp_serif[] = { "Noto Serif CJK JP", "IPAexMincho", "IPAMincho", "TakaoMincho", "Noto Sans CJK JP", nullptr },
-    *const cjk_sc_sans[] = { "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", nullptr },
-    *const cjk_sc_serif[] = { "Noto Serif CJK SC", "AR PL UMing CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", nullptr },
-    *const cjk_tc_sans[] = { "Noto Sans CJK TC", "Noto Sans CJK HK", "WenQuanYi Micro Hei", "Droid Sans Fallback", nullptr },
-    *const cjk_tc_serif[] = { "Noto Serif CJK TC", "AR PL UMing TW", "Noto Sans CJK TC", "Noto Sans CJK HK", nullptr },
-    *const cjk_kr_sans[] = { "Noto Sans CJK KR", "NanumGothic", "UnDotum", "Baekmuk Gulim", "Droid Sans Fallback", nullptr },
-    *const cjk_kr_serif[] = { "Noto Serif CJK KR", "NanumMyeongjo", "UnBatang", "Baekmuk Batang", "Noto Sans CJK KR", nullptr },
     *const rtl_arabic[] = { "Noto Naskh Arabic", "Noto Sans Arabic", "Amiri", "DejaVu Sans", nullptr },
     *const rtl_hebrew[] = { "Noto Sans Hebrew", "Noto Serif Hebrew", "Noto Rashi Hebrew", "Liberation Sans", "DejaVu Sans", nullptr },
     *const emoji_fam[] = { "Noto Color Emoji", "Twemoji Mozilla", "EmojiOne Color", "Symbola", "DejaVu Sans", nullptr };
@@ -547,17 +539,6 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
 const char *const *script_fallback_family(const std::string &lface)
 {
     const struct { const char *win; const char *const *to; } map[] = {
-        { "ms gothic", cjk_jp_mono }, { "ms pgothic", cjk_jp_sans }, { "ms ui gothic", cjk_jp_sans },
-        { "meiryo", cjk_jp_sans }, { "meiryo ui", cjk_jp_sans },
-        { "yu gothic", cjk_jp_sans }, { "yu gothic ui", cjk_jp_sans }, { "yu gothic medium", cjk_jp_sans },
-        { "ms mincho", cjk_jp_serif }, { "ms pmincho", cjk_jp_serif }, { "yu mincho", cjk_jp_serif },
-        { "microsoft yahei", cjk_sc_sans }, { "microsoft yahei ui", cjk_sc_sans }, { "simhei", cjk_sc_sans }, { "dengxian", cjk_sc_sans },
-        { "simsun", cjk_sc_serif }, { "nsimsun", cjk_sc_serif }, { "fangsong", cjk_sc_serif }, { "kaiti", cjk_sc_serif },
-        { "microsoft jhenghei", cjk_tc_sans }, { "microsoft jhenghei ui", cjk_tc_sans },
-        { "pmingliu", cjk_tc_serif }, { "mingliu", cjk_tc_serif }, { "dfkai-sb", cjk_tc_serif },
-        { "malgun gothic", cjk_kr_sans }, { "gulim", cjk_kr_sans }, { "gulimche", cjk_kr_sans },
-        { "dotum", cjk_kr_sans }, { "dotumche", cjk_kr_sans },
-        { "batang", cjk_kr_serif }, { "batangche", cjk_kr_serif }, { "gungsuh", cjk_kr_serif }, { "gungsuhche", cjk_kr_serif },
         { "arabic typesetting", rtl_arabic }, { "traditional arabic", rtl_arabic }, { "simplified arabic", rtl_arabic },
         { "sakkal majalla", rtl_arabic }, { "andalus", rtl_arabic },
         { "david", rtl_hebrew }, { "miriam", rtl_hebrew }, { "miriam fixed", rtl_hebrew }, { "narkisim", rtl_hebrew },
@@ -565,6 +546,7 @@ const char *const *script_fallback_family(const std::string &lface)
         { "segoe ui emoji", emoji_fam },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
+    for (const tt_ea_font &f : tt_ea_fonts) if (tt_ascii_ieq(lface, f.name)) return f.hosts;
     return nullptr;
 }
 const char *canonical_core_family(const std::string &lface)
@@ -609,6 +591,17 @@ bool installed_family(const std::string &family, bool allow_unlock = false)
         installed_names[l] = found;
     }
     return found;
+}
+/* an East Asian font asked for by the name it has in its own language: the English one ('@' stays), which the lists here and the
+ * answers have; unless there is a font with that very name only. Other names as they are. May drop the GDI lock. */
+std::string english_name(const std::string &name)
+{
+    const size_t at = !name.empty() && name[0] == '@';
+    if (name.size() == at || !(name[at] & 0x80)) return name;
+    const std::string own = name.substr(at);
+    const char *en = tt_ea_english((const char16_t *)tt::U16(own.c_str()).c_str());
+    if (!en || (installed_family(own, true) && !installed_family(en, true))) return name;
+    return (at ? "@" : "") + std::string(en);
 }
 /* the fontconfig family for a (substituted) face name: itself when installed, else its first
  * installed metric-compatible family, else empty (fontconfig's alias rules and the generic family) */
@@ -1142,7 +1135,7 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     ft_file *file = nullptr;
     /* FontSubstitutes apply before matching (MS Shell Dlg -> Microsoft Sans Serif, Helvetica -> Arial) */
     std::string want = substitute(name.c_str(), lf.lfCharSet, nullptr);
-    if (want.empty()) want = name.c_str();
+    want = english_name(want.empty() ? name.c_str() : want);
     bool vertical = !want.empty() && want[0] == '@';
     std::string lwant = lower(want);
     std::string base_want = vertical ? want.substr(1) : want;
@@ -1813,9 +1806,11 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
     memcpy(req_face, font->lf.lfFaceName, sizeof req_face);
     req_face[31] = 0;
     BYTE req_cs = font->lf.lfCharSet;
+    std::string matched_fam = f->main.family;
     LONG req_weight = font->lf.lfWeight, req_height = font->lf.lfHeight;
     BYTE req_pitch = font->lf.lfPitchAndFamily;
-    std::string matched_fam = f->main.family;
+    const std::string asked = tt::U8(req_face).c_str(), english = english_name(asked);
+    if (english != asked) tt_utf8_to_utf16(english.c_str(), -1, req_face, 32);
     /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
      * "MS Shell Dlg", not its substitute), else the matched one (Win11 default fallback: Arial / MS Sans Serif) */
     std::u16string name;
@@ -3418,10 +3413,10 @@ static bool is_core_font(const std::string &lname)
         "segoe ui symbol", "microsoft sans serif", "ms sans serif", "ms serif", "ms shell dlg", "ms shell dlg 2", "calibri", "cambria",
         "consolas", "georgia", "trebuchet ms", "lucida console", "lucida sans unicode", "comic sans ms", "impact", "palatino linotype",
         "book antiqua", "century gothic", "franklin gothic medium", "garamond", "system", "fixedsys", "terminal", "small fonts",
-        "gulim", "gulimche", "dotum", "dotumche", "batang", "batangche", "gungsuh", "malgun gothic", "ms gothic", "ms pgothic",
-        "ms ui gothic", "ms mincho", "ms pmincho", "meiryo", "meiryo ui", "yu gothic", "simsun", "nsimsun", "simhei",
-        "microsoft yahei", "microsoft jhenghei", "pmingliu", "mingliu", "symbol", "wingdings", "webdings", "marlett" };
+        "symbol", "wingdings", "webdings", "marlett" };
     for (const char *c : core) if (lname == c) return true;
+    const std::string_view base = std::string_view(lname).substr(!lname.empty() && lname[0] == '@');   /* "@MS Gothic": its vertical face */
+    for (const tt_ea_font &f : tt_ea_fonts) if (tt_ascii_ieq(base, f.name)) return true;
     return false;
 }
 
@@ -3560,7 +3555,7 @@ std::vector<host_face> list_host_faces()
     pthread_mutex_lock(&font_io_mu);
     FcPattern *pat = FcPatternCreate();
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, FC_STYLE, FC_STYLELANG, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
     FcFontSet *set = FcFontList(nullptr, pat, os);
     FcObjectSetDestroy(os); FcPatternDestroy(pat);
     for (int i = 0; set && i < set->nfont; i++) {
@@ -3568,13 +3563,17 @@ std::vector<host_face> list_host_faces()
         FcChar8 *fam = nullptr, *style = nullptr, *full = nullptr, *file = nullptr; int index = 0, weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
         if (FcPatternGetString(p, FC_FAMILY, 0, &fam) != FcResultMatch || FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) continue;
         FcPatternGetString(p, FC_STYLE, 0, &style); FcPatternGetString(p, FC_FULLNAME, 0, &full);
-        /* FontConfig puts OpenType Name ID 16 (Preferred Family) at index 0 and Name ID 1 (GDI Family) at index 1.
-         * Windows GDI enumerates by Name ID 1, so prefer index 1 when present. */
-        FcChar8 *fam1 = nullptr;
-        if (FcPatternGetString(p, FC_FAMILY, 1, &fam1) == FcResultMatch && fam1 && *fam1) {
+        /* FontConfig puts OpenType Name ID 16 (Preferred Family) at index 0 and Name ID 1 (GDI Family) behind it. Windows GDI
+         * enumerates by Name ID 1, so prefer the next English name (others are the font's names in its own language). */
+        auto second = [&](const char *names, const char *langs) -> FcChar8 * {
+            FcChar8 *name = nullptr, *lang = nullptr;
+            for (int k = 1; FcPatternGetString(p, names, k, &name) == FcResultMatch; k++)
+                if (FcPatternGetString(p, langs, k, &lang) != FcResultMatch || !strcmp((const char *)lang, "en")) return name && *name ? name : nullptr;
+            return nullptr;
+        };
+        if (FcChar8 *fam1 = second(FC_FAMILY, FC_FAMILYLANG)) {
             fam = fam1;
-            FcChar8 *st1 = nullptr;
-            if (FcPatternGetString(p, FC_STYLE, 1, &st1) == FcResultMatch && st1 && *st1) style = st1;
+            if (FcChar8 *st1 = second(FC_STYLE, FC_STYLELANG)) style = st1;
         }
         FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
         if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
@@ -4052,6 +4051,7 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     std::vector<enum_entry> out;
     {
         gdi_guard g;
+        filter = lower_u(english_name(filter));
         auto picked = [&](const enum_family &fam, const enum_face &e) {
             return filter.empty() || fam.lname == filter || e.lfull == filter || e.lfull31 == filter || (!e.lsec_family.empty() && e.lsec_family == filter);
         };

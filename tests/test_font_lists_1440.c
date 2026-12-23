@@ -287,6 +287,88 @@ static void part_lock(const char *which)
     CHECK(finish(start("child-lock %s \"%s\\added.ttf\"", which, dir)) > 0);
 }
 
+/* ------------------------------------------------------------------ East Asian names, host paths (recorded: lang.*) */
+static const struct { const WCHAR *own, *english, *host; } ea[] = {
+    { L"\uFF2D\uFF33 \u30B4\u30B7\u30C3\u30AF", L"MS Gothic", L"Noto Sans CJK JP" }, { L"\uFF2D\uFF33 \uFF30\u30B4\u30B7\u30C3\u30AF", L"MS PGothic", L"Noto Sans CJK JP" },
+    { L"\u30E1\u30A4\u30EA\u30AA", L"Meiryo", L"Noto Sans CJK JP" }, { L"\u6E38\u30B4\u30B7\u30C3\u30AF", L"Yu Gothic", L"Noto Sans CJK JP" },
+    { L"\uFF2D\uFF33 \u660E\u671D", L"MS Mincho", L"MS Mincho" /* installed */ }, { L"\u6E38\u660E\u671D", L"Yu Mincho", L"Noto Sans CJK JP" },
+    { L"\u5B8B\u4F53", L"SimSun", L"Noto Sans CJK SC" }, { L"\u9ED1\u4F53", L"SimHei", L"Noto Sans CJK SC" }, { L"\u5FAE\u8F6F\u96C5\u9ED1", L"Microsoft YaHei", L"Noto Sans CJK SC" },
+    { L"\u6977\u4F53", L"KaiTi", L"Noto Sans CJK SC" }, { L"\u4EFF\u5B8B", L"FangSong", L"Noto Sans CJK SC" },
+    { L"\u65B0\u7D30\u660E\u9AD4", L"PMingLiU", L"Noto Sans CJK TC" }, { L"\u5FAE\u8EDF\u6B63\u9ED1\u9AD4", L"Microsoft JhengHei", L"Noto Sans CJK TC" },
+    { L"\u6A19\u6977\u9AD4", L"DFKai-SB", L"Noto Sans CJK TC" },
+    { L"\uB9D1\uC740 \uACE0\uB515", L"Malgun Gothic", L"Noto Sans CJK KR" }, { L"\uAD74\uB9BC", L"Gulim", L"Noto Sans CJK KR" }, { L"\uB3CB\uC6C0", L"Dotum", L"Noto Sans CJK KR" },
+    { L"\uBC14\uD0D5", L"Batang", L"Noto Sans CJK KR" },
+};
+#define EA (int)(sizeof ea / sizeof *ea)
+/* the first family name in the file of the font that 'face' gives (GetFontData); text: GetTextFaceW */
+static void font_of(const WCHAR *face, WCHAR *family, WCHAR *text)
+{
+    HDC dc = CreateCompatibleDC(NULL); HFONT f = face_font(face, DEFAULT_CHARSET); LOGFONTW lf;
+    SelectObject(dc, f);
+    BYTE t[1024] = { 0 }; int n;
+    CHECK(GetFontData(dc, 0x656D616E /* name */, 0, t, sizeof t) != GDI_ERROR && be16(t + 6 + 6) == 1);
+    const BYTE *s = t + be16(t + 4) + be16(t + 6 + 10);
+    for (n = 0; n < be16(t + 6 + 8) / 2 && n < 31; n++) family[n] = be16(s + 2 * n);
+    family[n] = 0;
+    CHECK(GetTextFaceW(dc, 32, text) > 0);
+    CHECK(GetObjectW(f, sizeof lf, &lf) && !lstrcmpW(lf.lfFaceName, face));   /* the name that was asked for */
+    DeleteDC(dc); DeleteObject(f);
+}
+static const char *shown(const WCHAR *s)   /* a name as \\uXXXX */
+{
+    static char b[6][32 * 6 + 1]; static int k;
+    char *o = b[k = (k + 1) % 6], *p = o;
+    for (; *s && p < o + 31 * 6; s++) p += *s < 0x80 ? sprintf(p, "%c", *s) : sprintf(p, "\\u%04X", *s);
+    *p = 0;
+    return o;
+}
+#define NAMES(face, fam, text) do { WCHAR a_[32], b_[32]; font_of(face, a_, b_); if (lstrcmpW(a_, fam) || lstrcmpW(b_, text)) { InterlockedIncrement(&fails); \
+    printf("FAIL line %d: %s: font %s, shown as %s, not %s, %s\n", __LINE__, shown(face), shown(a_), shown(b_), shown(fam), shown(text)); } } while (0)
+static DWORD child_names(int argc, char **argv)
+{
+    WCHAR w[MAX_PATH];
+    for (int i = 0; i < EA; i++) { NAMES(ea[i].own, ea[i].host, ea[i].english); NAMES(ea[i].english, ea[i].host, ea[i].english); }
+    NAMES(L"@\uFF2D\uFF33 \u30B4\u30B7\u30C3\u30AF", L"Noto Sans CJK JP", L"@MS Gothic");   /* inferred */
+    { WCHAR a[32], b[32]; font_of(L"\u534E\u6587\u5F69\u4E91", a, b); CHECK(!lstrcmpW(b, L"Arial")); }   /* a font that is not installed */
+    /* an installed font is listed by its English name, asked for by either */
+    CHECK(enumerate(L"\uFF2D\uFF33 \u660E\u671D") > 0 && height_of(L"MS Mincho") > 0 && height_of(L"\uFF2D\uFF33 \u660E\u671D") == -1);
+    CHECK(enumerate(L"MS Mincho") > 0 && height_of(L"MS Mincho") > 0);
+    CHECK(enumerate(NULL) > 0 && height_of(L"MS Mincho") > 0 && height_of(L"\uFF2D\uFF33 \u660E\u671D") == -1);
+    /* a program's font with nothing but the Chinese name is found by it (inferred) */
+    MultiByteToWideChar(CP_ACP, 0, argv[0], -1, w, MAX_PATH);
+    CHECK(AddFontResourceExW(w, FR_PRIVATE, NULL) == 1);
+    NAMES(L"\u9ED1\u4F53", L"\u9ED1\u4F53", L"\u9ED1\u4F53");
+    CHECK(RemoveFontResourceExW(w, FR_PRIVATE, NULL));
+    NAMES(L"\u9ED1\u4F53", L"Noto Sans CJK SC", L"SimHei");
+
+    /* DirectWrite */
+    IDWriteFactory3 *dw = NULL; IDWriteFontCollection *c = NULL; IDWriteFontSet *set = NULL, *m = NULL;
+    CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory3, (IUnknown **)&dw) == S_OK);
+    CHECK(IDWriteFactory_GetSystemFontCollection((IDWriteFactory *)dw, &c, FALSE) == S_OK);
+    for (int i = 0; i < EA; i++) {
+        UINT32 x = 1, y = 2; BOOL there = FALSE;
+        CHECK(IDWriteFontCollection_FindFamilyName(c, ea[i].english, &x, &there) == S_OK && there);
+        there = FALSE;
+        CHECK(IDWriteFontCollection_FindFamilyName(c, ea[i].own, &y, &there) == S_OK && there && x == y);
+    }
+    CHECK(IDWriteFactory3_GetSystemFontSet(dw, &set) == S_OK);
+    CHECK(IDWriteFontSet_GetMatchingFonts_(set, L"\uFF2D\uFF33 \u660E\u671D", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &m) == S_OK && m &&
+          IDWriteFontSet_GetFontCount(m) == 1);
+    if (m) IDWriteFontSet_Release(m);
+    IDWriteFontSet_Release(set);
+    IDWriteFontCollection_Release(c); IDWriteFactory_Release((IDWriteFactory *)dw);
+    return 0;
+}
+static void part_names(void)
+{
+    fonts_dir();
+    font("fonts\\jp.ttf", L"Noto Sans CJK JP", 0, NULL, 0); font("fonts\\sc.ttf", L"Noto Sans CJK SC", 0, NULL, 0);
+    font("fonts\\tc.ttf", L"Noto Sans CJK TC", 0, NULL, 0); font("fonts\\kr.ttf", L"Noto Sans CJK KR", 0, NULL, 0);
+    font("fonts\\mincho.ttf", L"MS Mincho", 0x411, L"\uFF2D\uFF33 \u660E\u671D", 0);
+    font("own.ttf", NULL, 0x804, L"\u9ED1\u4F53", 0);
+    finish(start("child-names \"%s\\own.ttf\"", dir));
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -294,7 +376,7 @@ int main(int argc, char **argv)
     read_hook = (void *)GetProcAddress(GetModuleHandleA("gdi32.dll"), "TitaniaFontReadTest");
     if (argc > 1 && !strncmp(argv[1], "child-", 6)) {
         if (!read_hook && strcmp(argv[1], "child-names")) { printf("FAIL: no TitaniaFontReadTest (TITANIA_TEST_HOOKS=1 is missing)\n"); return FAILED_CHILD; }
-        DWORD n = !strcmp(argv[1], "child-list") ? child_list(argc - 2, argv + 2) : !strcmp(argv[1], "child-lock") ? child_lock(argc - 2, argv + 2) : 0;
+        DWORD n = !strcmp(argv[1], "child-list") ? child_list(argc - 2, argv + 2) : !strcmp(argv[1], "child-lock") ? child_lock(argc - 2, argv + 2) : child_names(argc - 2, argv + 2);
         if (read_hook) read_hook(NULL);
         return (int)(fails ? n | FAILED_CHILD : n);
     }
@@ -302,6 +384,7 @@ int main(int argc, char **argv)
     PART("enum", part_lock("enum"));
     PART("charset", part_lock("charset"));
     PART("cache", part_cache());
+    PART("names", part_names());
     if (fails) { printf("TEST_FONT_LISTS_1440: %ld failures\n", fails); return 1; }
     printf("TEST_FONT_LISTS_1440 OK\n");
     return 0;

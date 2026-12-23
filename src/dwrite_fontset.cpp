@@ -5,6 +5,7 @@
  */
 #include "dwrite.h"
 #include "util/ascii.h"
+#include "util/east_asian_fonts.h"
 #include "util/filetime.h"
 #include "util/read_once.h"
 #include <sys/stat.h>
@@ -498,7 +499,8 @@ struct FontSetEntry {
             for (const auto &kv : props[(size_t)pid])
                 if (ieq(kv.second, family)) return true;
         }
-        return false;
+        const char *en = tt_ea_english(family);   /* an East Asian font by the name in its own language */
+        return en && matches_family(ws(en, en + strlen(en)));
     }
 
     ws first_prop(int pid) const
