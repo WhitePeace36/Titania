@@ -169,6 +169,9 @@ extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp:
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
 static WINAPI __attribute__((noinline, cold)) bool proc_num_fault_ms(void *p, NTSTATUS st)
 {
+    /* x86 asks the system and drops its status: no exception, nothing written (q1440.procnum.*.null and .100, own-tests
+     * test_hunt5_vm_sync:244/269 for a guard page). A read-only page is not recorded there: it raises as before */
+    if (!TT_64 && (st != (NTSTATUS)0xC0000005 || !tt_mem_readable(p, sizeof(PROCESSOR_NUMBER_)))) return false;
     for (;;) {
         uintptr_t base = (uintptr_t)p;
         uintptr_t fa = base && tt_peek_fault_addr >= base && tt_peek_fault_addr < base + sizeof(PROCESSOR_NUMBER_)
