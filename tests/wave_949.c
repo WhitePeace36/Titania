@@ -54,6 +54,8 @@ static DWORD WINAPI pipe_blocking_reader(LPVOID arg)
     return 0;
 }
 
+static DWORD WINAPI pipe_disconnector(LPVOID srv) { return DisconnectNamedPipe((HANDLE)srv); }
+
 static volatile LONG g_churn_stop = 0;
 static DWORD WINAPI fd_churn_worker(LPVOID arg)
 {
@@ -123,8 +125,15 @@ static void test_pipe_disconnect_race(void)
         while (!InterlockedCompareExchange(&ctx.ready, 0, 0)) Sleep(0);
         if (iter & 1) Sleep(1); /* let reader block inside poll/recv */
 
-        BOOL disc = DisconnectNamedPipe(srv);
-        CHECK(disc, "iter %d DisconnectNamedPipe failed err=%lu", iter, (unsigned long)GetLastError());
+        /* On a synchronous handle DisconnectNamedPipe waits for a ReadFile that waits (Win11 26100, sweep116:
+         * q1440.broken.read.named_byte.blocking.DisconnectNamedPipe close_waits=1 ends=0; until 2026-12-23 it ended the read
+         * here): it runs in a thread and the client's data lets both go on. */
+        HANDLE dt = CreateThread(NULL, 0, pipe_disconnector, srv, 0, NULL);
+        DWORD sent = 0, disc = 0;
+        if (iter & 1) Sleep(1);
+        WriteFile(cli, "PING", 4, &sent, NULL);   /* (fails when the disconnect came before the read) */
+        CHECK(dt && WaitForSingleObject(dt, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(dt, &disc) && disc, "iter %d DisconnectNamedPipe failed or hung", iter);
+        if (dt) CloseHandle(dt);
 
         DWORD w = WaitForSingleObject(rd, 5000);
         CHECK(w == WAIT_OBJECT_0, "iter %d reader hung on DisconnectNamedPipe (wait=%lu)", iter, (unsigned long)w);

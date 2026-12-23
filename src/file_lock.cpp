@@ -1,6 +1,7 @@
 /* file_lock.cpp: byte-range locks (LockFile/LockFileEx, NtLockFile), the session hint page (split from file.cpp) */
 #include "file_internal.h"
 #include "nt_io.h"
+#include <optional>
 #include "nt_hook_call.h"
 #include "frame_trace.h"
 #include "util/known_wait.h"
@@ -949,6 +950,8 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     int hint_retries = 0;
     sync_lk_wait sw = { l, o.get(), tt_issuer(), false, {} };
     bool sw_listed = false;
+    std::optional<tt_sio_on> on;   /* a synchronous handle: the last CloseHandle waits for this call (iocp.cpp sio_close_wait) */
+    bool close_waits = false;
     auto sw_unlist_locked = [&]() {
         if (!sw_listed) return;
         sw_listed = false;
@@ -958,16 +961,15 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     };
     for (;;) {
         /* no handle left: the close may have come before the wait was listed, and a lock taken now could stay for good
-         * (tt_file_last_close released them).
-         * (On a synchronous handle Windows' CloseHandle waits for the call; until it does here, ERROR_OPERATION_ABORTED.) */
-        if (sw.cancelled || l->dead || __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
+         * (tt_file_last_close released them) */
+        if (sw.cancelled || l->dead || (!close_waits && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0)) {
             fl_wait_end(l, sw.kw, off, len, 1);
             sw_unlist_locked();
             fl_unlock();
             if (ov_started) {
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
-            }
+            } else if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120, __ATOMIC_SEQ_CST);   /* (RUN14 of win-26100-q1440: CancelSynchronousIo) */
             tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
             return FALSE;
         }
@@ -1034,6 +1036,11 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             }
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
+        }
+        if (!on) {
+            on.emplace(o.get());
+            close_waits = on->t && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) > 0;
+            if (!close_waits) continue;   /* (no handle left: ends above) */
         }
         if (r == 1) fl_wait(l);                             /* a handle of this process holds it */
         else fl_wait_other(l, o.get(), sw.kw, busy, excl);

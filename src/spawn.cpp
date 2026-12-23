@@ -410,6 +410,7 @@ static bool fd2_unbundle(int sock, int *fd0, int *fd1)
     *fd0 = fds[0]; *fd1 = fds[1];
     return true;
 }
+constexpr uint8_t TT_PORT_ELSEWHERE = 0x80u;   /* tt_object::port_flags (iocp.cpp): another process has a handle to the file object too */
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -419,7 +420,7 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
     int src = -1;
     switch (o->type) {
     case TT_OBJ_FILE: {
-        uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u;
+        uint8_t pf = __atomic_fetch_or(&o->port_flags, TT_PORT_ELSEWHERE, __ATOMIC_ACQ_REL) & 3u;
         e->flags = (o->u.file.overlapped ? 1 : 0) | (o->u.file.append ? 2 : 0) | ((uint32_t)pf << 22);
         e->a = o->u.file.access;
         extern bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags);
@@ -696,7 +697,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             if (o) {
                 o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
                 uint8_t pf = (uint8_t)((e->flags >> 22) & 3u);
-                if (pf) __atomic_or_fetch(&o->port_flags, pf, __ATOMIC_RELEASE);
+                __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE);
             }
             break;
         }
@@ -711,7 +712,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o->u.file.fd = fd;
         o->u.file.access = e->pad ? (e->pad & ~0x00800000u) : (DWORD)e->a;
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
-        { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); if (pf) __atomic_or_fetch(&o->port_flags, pf, __ATOMIC_RELEASE); }
+        { uint8_t pf = (uint8_t)((e->flags >> 22) & 3u); __atomic_or_fetch(&o->port_flags, (uint8_t)(pf | TT_PORT_ELSEWHERE), __ATOMIC_RELEASE); }
         o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
         o->u.file.is_dir = (e->flags & (1u << 18)) != 0;
         o->u.file.unbuffered = (e->flags & (1u << 19)) != 0;
@@ -1770,6 +1771,7 @@ int fd_of(HANDLE h)
     if (o->type != TT_OBJ_FILE) return -1;
     if (o->u.file.pipe) tt_pipe_shared(o.get());   /* the child's standard handle shares the socket */
     if (o->u.file.sock) tt_sock_mark_shared(o.get());
+    __atomic_or_fetch(&o->port_flags, TT_PORT_ELSEWHERE, __ATOMIC_ACQ_REL);
     return o->u.file.fd;
 }
 ws env_block_of_parent()

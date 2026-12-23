@@ -34,6 +34,7 @@
 #include "hid.h"
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
+#include "util/sleep_flag.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -42,6 +43,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <time.h>
@@ -176,6 +178,7 @@ enum { FD_KIND_SHIFT = 5, FD_KIND_MASK = 3u << FD_KIND_SHIFT,
        FD_KIND_SOCK = 1u << FD_KIND_SHIFT, FD_KIND_OTHER = 2u << FD_KIND_SHIFT,
        FD_NONBLOCK_SET = 0x80u };
 constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
+constexpr uint8_t TT_PORT_ELSEWHERE = 0x80u;   /* bit 7: spawn.cpp: another process has, or had, a handle to the file object too */
 constexpr uint8_t TT_PORT_IO_SHARED_CLOSE = 0x40u;   /* bit 6: last handle in this process closed while another process holds a pipe dup */
 static inline bool fd_is_socket(tt_object *o, int fd)
 {
@@ -875,6 +878,7 @@ extern uint64_t tt_pipe_read_pend_begin(tt_object *o, DWORD n);
 extern void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t gen);
 extern bool tt_pipe_has_xpw(tt_object *o);
 extern bool tt_pipe_xpw_write_busy(tt_object *o);
+extern bool tt_pipe_xpw_wait(tt_object *o, int cancel_fd);
 extern int tt_pipe_xpw_defer_write(tt_object *o, void *ovp, const void *buf, DWORD n, DWORD *err_out = nullptr);
 struct PipePeerSync { tt_object *peer; uint32_t seq; };
 extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
@@ -935,24 +939,25 @@ void inflight_end(pending *p)
 uint32_t cancel_left, cancel_seq, cancel_waiters;   /* cancel_waiters: a flag, each waiter sets it, a waker clears it */
 }
 uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? __atomic_load_n(&p->lock, __ATOMIC_ACQUIRE) >> 1 : 0; }   /* TitaniaTestWaitQueued */
-/* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
+/* TITANIA_TEST_IO_PAUSE=<ms>,... + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
  * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
  * for the ring or a thread of its own pause before they are waited for, and the last CloseHandle before it releases what the file holds;
- * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp) */
+ * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp); pipe.cpp: 4: a blocking write
+ * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens */
 void tt_test_io_pause(int when)
 {
-    struct pause { int ms[4]; };
+    struct pause { int ms[7]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4], &r.ms[5], &r.ms[6]);
         return r;
     }();
     if (__builtin_expect(p.ms[when] > 0, 0)) usleep((useconds_t)p.ms[when] * 1000u);
 }
 void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
 {
-    if (!__atomic_load_n(&cancel_waiters, __ATOMIC_SEQ_CST) || !__atomic_exchange_n(&cancel_waiters, 0u, __ATOMIC_SEQ_CST)) return;
+    if (!tt_sleep_flag_take(&cancel_waiters)) return;
     __atomic_add_fetch(&cancel_seq, 1u, __ATOMIC_SEQ_CST);
     syscall(SYS_futex, &cancel_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
 }
@@ -1158,10 +1163,7 @@ void *worker(void *arg)
         bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
         if (pipe_end && p->write && tt_pipe_xpw_write_busy(p->o)) {
             /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
-            struct pollfd cpf = { p->cancel, POLLIN, 0 };
-            int cpr = poll(&cpf, 1, 5);
-            if (cpr < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
-            if (cpr > 0 && cpf.revents) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
+            if (tt_pipe_xpw_wait(p->o, p->cancel)) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
             continue;
         }
         struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { p->cancel, POLLIN, 0 } };
@@ -1173,6 +1175,7 @@ void *worker(void *arg)
         if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
         if (pf[0].revents & POLLERR) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
     }
+    if (status == ST_PIPE_CLOSING) status = ST_PIPE_BROKEN;   /* it pended (q1440.broken.write.*.overlapped.other_end_closed: C000014B) */
     {
         tt::ScopedLock l(pend_lock);
         p->finishing = true;
@@ -1561,7 +1564,7 @@ static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool dra
     uint64_t start = tt_monotonic_100ns();
     for (;;) {
         uint32_t seq = __atomic_load_n(&cancel_seq, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&cancel_waiters, 1u, __ATOMIC_SEQ_CST);   /* (after seq is read: whoever clears it moves seq) */
+        tt_sleep_flag_set(&cancel_waiters);   /* (after seq is read: whoever clears it moves seq) */
         if (!cancel_busy(o, ov, only)) break;
         if (uint64_t t = tt_monotonic_100ns() - start; t >= 1000000 &&
             !(drain && t < 5 * 60 * 10000000ull && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && tt_uring_cancel_busy(o, ov, only, true))) break;
@@ -1570,6 +1573,8 @@ static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool dra
     }
 }
 static bool sio_cancel_on(tt_object *o);
+static tt_sio_on *sio_on_head;
+static void sio_close_wait(tt_object *o);
 static void sio_on_thread_gone(tt_thread *t);
 /* what Windows has a file object for (a console's buffers too) */
 static bool cancelable(const tt_object *o) { return o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET || tt_http_queue_is(o) || tt_console_is_object(o); }
@@ -1611,6 +1616,7 @@ extern void tt_file_last_close(tt_object *o);
  * A synchronous ReadDirectoryChangesW ends too (Windows' CloseHandle would wait for it: see tt_dirwatch_cancel). */
 void tt_io_last_close(tt_object *o)
 {
+    if (__atomic_load_n(&sio_on_head, __ATOMIC_SEQ_CST) && o->type == TT_OBJ_FILE && !o->u.file.overlapped) sio_close_wait(o);
     bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
     bool shared_pipe = pipe && tt_pipe_is_shared(o);
     __atomic_or_fetch(&o->port_flags, (uint8_t)(TT_PORT_IO_CLOSED | (shared_pipe ? TT_PORT_IO_SHARED_CLOSE : 0u)), __ATOMIC_SEQ_CST);
@@ -1870,6 +1876,7 @@ ssize_t tt::SyncIo::write(int fd, const void *buf, size_t n, uint8_t *hint)
 {
     bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
     size_t done = 0;
+    bool waited = false;
     for (;;) {
         ssize_t r;
         if (nowait) { iovec v = { (char *)buf + done, n - done }; r = pwritev2(fd, &v, 1, -1, RWF_NOWAIT); }
@@ -1884,7 +1891,11 @@ ssize_t tt::SyncIo::write(int fd, const void *buf, size_t n, uint8_t *hint)
         if ((errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS) && nowait) {
             nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue;
         }
+        /* the reader has gone during the write: ECONNRESET, nothing counts as written (Win11 26100:
+         * q1440.broken.write.CreatePipe.sync.other_end_closed: 0/109 transferred=0; bug: TRUE for the part before) */
+        if (errno == EPIPE && (done || waited)) { errno = ECONNRESET; return -1; }
         if (errno != EAGAIN || !nowait || !fd_blocks(fd)) return done ? (ssize_t)done : -1;
+        waited = true;
         pollfd pf = { fd, POLLOUT, 0 };
         if (poll(&pf, 1, -1) < 0) return errno == ECANCELED || !done ? -1 : (ssize_t)done;   /* cancelled after a part: aborted (the part stays written) */
     }
@@ -1903,7 +1914,43 @@ static bool sio_cancel(tt_thread *t, void *iosb)
 }
 /* the synchronous transfers that may block (tt_sio_on, nt_io.h); a handful at a time */
 static pthread_mutex_t sio_on_lock = PTHREAD_MUTEX_INITIALIZER;
-static tt_sio_on *sio_on_head;
+static uint32_t sio_out_seq, sio_out_waiters;   /* the threads that wait until such a transfer is over (futex, sleep_flag.h) */
+static void sio_out_wake()
+{
+    if (!tt_sleep_flag_take(&sio_out_waiters)) return;
+    __atomic_add_fetch(&sio_out_seq, 1u, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, &sio_out_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+}
+/* until no other thread is inside a synchronous transfer on o. No lock is held in the sleep. */
+void tt_sio_wait_out(tt_object *o)
+{
+    if (!tt_thread_has_teb()) return;
+    while (!tt_process_exiting) {
+        uint32_t seq = __atomic_load_n(&sio_out_seq, __ATOMIC_SEQ_CST);
+        tt_sleep_flag_set(&sio_out_waiters);
+        bool in = false;
+        {
+            tt::ScopedLock l(sio_on_lock);
+            for (tt_sio_on *w = sio_on_head; w && !in; w = w->next) in = w->o == o && w->t != tt_current();
+        }
+        if (!in) return;
+        syscall(SYS_futex, &sio_out_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+    }
+}
+/* The last handle of a synchronous file object: Windows' CloseHandle waits for the object's lock, which a ReadFile, WriteFile,
+ * ConnectNamedPipe or LockFileEx in another thread holds, and does not disturb the call (Win11 26100: sweep116
+ * q1440.broken.*.own_handle_closed close_waits=1 ends=0; bug: it came back at once and the call failed, or never ended).
+ * Only for what is recorded: pipes and byte-range locks. Not when another process has the file object too: there this is
+ * not the last handle. */
+static void sio_close_wait(tt_object *o)
+{
+    if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_ELSEWHERE) return;
+    if (o->u.file.pipe ? tt_pipe_is_shared(o) : !__atomic_load_n(&o->u.file.locks, __ATOMIC_ACQUIRE)) {
+        struct stat st;
+        if (o->u.file.pipe || o->u.file.fd <= 2 || fstat(o->u.file.fd, &st) || !S_ISFIFO(st.st_mode)) return;
+    }
+    tt_sio_wait_out(o);
+}
 tt_sio_on::tt_sio_on(tt_object *obj) : o(obj), t(obj && tt_thread_has_teb() ? tt_current() : nullptr), prev(nullptr), next(nullptr)
 {
     if (!t) return;
@@ -1915,20 +1962,26 @@ tt_sio_on::tt_sio_on(tt_object *obj) : o(obj), t(obj && tt_thread_has_teb() ? tt
 tt_sio_on::~tt_sio_on()
 {
     if (!t) return;
-    tt::ScopedLock l(sio_on_lock);
-    if (prev) prev->next = next; else sio_on_head = next;
-    if (next) next->prev = prev;
+    {
+        tt::ScopedLock l(sio_on_lock);
+        if (prev) prev->next = next; else sio_on_head = next;
+        if (next) next->prev = prev;
+    }
+    sio_out_wake();
 }
 /* a terminated thread's transfer: its stack goes, and with it the entry (bug: CancelIoEx said that it ended the read) */
 static void sio_on_thread_gone(tt_thread *t)
 {
     if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(sio_on_lock);
-    for (tt_sio_on *w = sio_on_head; w; w = w->next) {
-        if (w->t != t) continue;
-        if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
-        if (w->next) w->next->prev = w->prev;
+    {
+        tt::ScopedLock l(sio_on_lock);
+        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+            if (w->t != t) continue;
+            if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
+            if (w->next) w->next->prev = w->prev;
+        }
     }
+    sio_out_wake();
 }
 /* under the lock the waiter is still inside its transfer (its tt::SyncIo, if marked, is this one) */
 static bool sio_cancel_on(tt_object *o)
