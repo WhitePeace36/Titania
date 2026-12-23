@@ -685,42 +685,28 @@ static void test_item9_eventpair_debugobj(void)
 
     set_priv(L"SeSecurityPrivilege", FALSE);
 
-    /* EventPair: ACCESS_SYSTEM_SECURITY gated */
+    /* NtCreateEventPair makes nothing on Windows 11 26100: 0xc0000002 with ACCESS_SYSTEM_SECURITY and with a name (own-tests, both lines) */
     HANDLE h = NULL;
     OA oa;
     init_oa(&oa, NULL, 0, NULL, NULL);
-    CHECK(pCreateEP(&h, ACCESS_SYSTEM_SECURITY | SYNCHRONIZE, &oa) == ST_PRIVILEGE_NOT_HELD && !h,
+    CHECK(pCreateEP(&h, ACCESS_SYSTEM_SECURITY | SYNCHRONIZE, &oa) == (NTSTATUS)0xC0000002 && !h,
           "NtCreateEventPair(ACCESS_SYSTEM_SECURITY) without priv");
 
-    /* Named EventPair with restrictive DACL (SYNCHRONIZE | READ_CONTROL only, no DELETE) */
     WCHAR ep_name[64];
     _snwprintf(ep_name, 64, L"\\BaseNamedObjects\\W1381_EP_%lu", (unsigned long)GetCurrentProcessId());
     USTR us_ep; init_ustr(&us_ep, ep_name);
     PSECURITY_DESCRIPTOR ep_sd = make_sd_with_mask(SYNCHRONIZE | READ_CONTROL);
     init_oa(&oa, &us_ep, 0, NULL, ep_sd);
     NTSTATUS st = pCreateEP(&h, STANDARD_RIGHTS_ALL | SYNCHRONIZE, &oa);
-    CHECK(st == ST_OK && h != NULL, "NtCreateEventPair named st=%#lx", (unsigned long)st);
-    if (h) {
-        OA oa_if; init_oa(&oa_if, &us_ep, OBJ_OPENIF_, NULL, NULL);
-        HANDLE h2 = NULL;
-        CHECK(pCreateEP(&h2, DELETE, &oa_if) == ST_ACCESS_DENIED && !h2,
-              "NtCreateEventPair(OBJ_OPENIF, DELETE) should fail DACL");
-        st = pCreateEP(&h2, MAXIMUM_ALLOWED, &oa_if);
-        CHECK(st == ST_OBJECT_NAME_EXISTS && h2 != NULL, "NtCreateEventPair(OBJ_OPENIF, MAX) st=%#lx", (unsigned long)st);
-        if (h2) {
-            ACCESS_MASK ga = get_granted_access(h2);
-            CHECK((ga & SYNCHRONIZE) != 0 && (ga & DELETE) == 0, "EventPair OBJ_OPENIF MAX ga=%#lx", (unsigned long)ga);
-            CloseHandle(h2);
-        }
-        if (set_priv(L"SeSecurityPrivilege", TRUE)) {
-            HANDLE h3 = NULL;
-            st = pOpenEP(&h3, ACCESS_SYSTEM_SECURITY | SYNCHRONIZE, &oa_if);
-            CHECK(st == ST_OK && h3 != NULL && (get_granted_access(h3) & ACCESS_SYSTEM_SECURITY) != 0,
-                  "NtOpenEventPair(ACCESS_SYSTEM_SECURITY) st=%#lx ga=%#lx", (unsigned long)st, h3 ? (unsigned long)get_granted_access(h3) : 0ul);
-            if (h3) CloseHandle(h3);
-            set_priv(L"SeSecurityPrivilege", FALSE);
-        }
-        CloseHandle(h);
+    CHECK(st == (NTSTATUS)0xC0000002 && h == NULL, "NtCreateEventPair named st=%#lx", (unsigned long)st);
+    OA oa_if; init_oa(&oa_if, &us_ep, OBJ_OPENIF_, NULL, NULL);
+    CHECK(pCreateEP(&h, DELETE, &oa_if) == (NTSTATUS)0xC0000002 && !h, "NtCreateEventPair(OBJ_OPENIF, DELETE)");
+    CHECK(pCreateEP(&h, MAXIMUM_ALLOWED, &oa_if) == (NTSTATUS)0xC0000002 && !h, "NtCreateEventPair(OBJ_OPENIF, MAX)");
+    /* so there is nothing to open, with the privilege too (C0000034 is Titania's answer, not recorded) */
+    CHECK(pOpenEP(&h, SYNCHRONIZE, &oa_if) == (NTSTATUS)0xC0000034 && !h, "NtOpenEventPair");
+    if (set_priv(L"SeSecurityPrivilege", TRUE)) {
+        CHECK(pOpenEP(&h, ACCESS_SYSTEM_SECURITY | SYNCHRONIZE, &oa_if) == (NTSTATUS)0xC0000034 && !h, "NtOpenEventPair(ACCESS_SYSTEM_SECURITY)");
+        set_priv(L"SeSecurityPrivilege", FALSE);
     }
     LocalFree(ep_sd);
 

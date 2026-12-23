@@ -4592,6 +4592,7 @@ run "test_script_speed_1440 speed (PERF-9: instructions for one turn of a JScrip
     count js 0 >/dev/null   # (the first start makes the prefix)
     each js 0 1000 60000; each vbs 0 1000 60000; each shift 1000 4000 100000; each redim 1000 4000 2000   # were 81000, 142000, 585000 and 56000, on i386 more
     echo "SCRIPT SPEED COUNTED"'
+run "test_nt_calls_1440 (VirtualUnlock without reading a list of all memory, instructions counted; new objects in a directory with an empty DACL, a link over a directory, NtCreateEventPair and EnableThreadProfiling with a bad pointer, as recorded on Windows)" "TEST_NT_CALLS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_nt_calls_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

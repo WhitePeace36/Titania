@@ -5,7 +5,6 @@
  * The answers are those of Windows 11 26100 on a computer without a counter driver, as recorded for both.
  * Not recorded, kept as it was: a handle that never was a profiling handle (6), NULL as the buffer of a read (87), and the
  * use of a handle by another thread or after its thread has ended (works).
- * Recorded, but still different here: Enable raises for every bad output pointer, not only for NULL (998).
  */
 #include "titania.h"
 #include "thread_times.h"
@@ -117,7 +116,6 @@ uint32_t prof_switches(const tt_thread *t, uint32_t before)
 
 WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 counters, HANDLE *out)
 {
-    if (out && !tt_probe_write(out, sizeof *out)) return ST_ACCESS_VIOLATION;
     if (flags & ~1u) return ST_INVALID_PARAMETER_2;
     if (counters & ~0xFFFFull) return ST_INVALID_PARAMETER_3;
     tt_thread *me = tt_current();
@@ -149,7 +147,7 @@ WINAPI NTSTATUS tt_RtlEnableThreadProfiling(HANDLE thread, ULONG flags, ULONG64 
         __atomic_store_n(&s->on, true, __ATOMIC_RELEASE);   /* (from here on a read counts, also one with an old handle of the same value) */
     }
     tt_object_release(o);
-    /* Windows writes the handle last: with NULL the call raises, and the thread stays profiled (recorded) */
+    /* Windows writes the handle last: with NULL or another bad pointer the call raises (recorded), and the thread stays profiled (recorded for NULL) */
     if (tt_poke(out, h)) return 0;
     tt_raise_av(true, out);
     return ST_ACCESS_VIOLATION;

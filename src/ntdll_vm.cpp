@@ -65,6 +65,7 @@ extern HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name);   /*
 extern bool tt_unmap_view_local(const void *p, bool exact_base);              /* file_map.cpp */
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
+NTSTATUS tt_nt_new_object_name(const void *oa, DWORD access, std::u16string &out);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
@@ -849,11 +850,11 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
 
 /* ================================================================== sections */
 
-static NTSTATUS section_object_name(const OA *oa, std::u16string &out, bool need_name)
+static NTSTATUS section_object_name(const OA *oa, DWORD access, std::u16string &out, bool need_name)
 {
     if (oa && oa->RootDirectory && is_pseudo_handle(oa->RootDirectory, true))
         return ST_OBJECT_TYPE_MISMATCH;
-    return tt_nt_object_name(oa, out, need_name);
+    return need_name ? tt_nt_object_name(oa, out, true) : tt_nt_new_object_name(oa, access, out);
 }
 static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
                                HANDLE file, const EXT_PARAM *params, ULONG count, const char *trace_fn, const void *ra)
@@ -907,7 +908,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         if (fstat(f->u.file.fd, &ist) == 0 && ist.st_size == 0) return finish(ST_INVALID_FILE_FOR_SECTION);
         if (max && max_val < 0) return finish(ST_SECTION_TOO_BIG);
         std::u16string in;
-        if (NTSTATUS st = section_object_name(safe_oa, in, false)) return finish(st);
+        if (NTSTATUS st = section_object_name(safe_oa, access, in, false)) return finish(st);
         KeepLastError keep;
         SA isa = { sizeof isa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
@@ -982,7 +983,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             if (NTSTATUS big = writable ? growth_status(size) : ST_SECTION_TOO_BIG) return finish(big);
     } else if (!size) return finish(ST_INVALID_PARAMETER_4);
     std::u16string n;
-    if (NTSTATUS st = section_object_name(safe_oa, n, false)) return finish(st);
+    if (NTSTATUS st = section_object_name(safe_oa, access, n, false)) return finish(st);
     KeepLastError keep;
     SA sa = { sizeof sa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
     HANDLE h;
@@ -1186,7 +1187,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
         return finish(open_known_dll_section(out, access, kinherit, kdll, kwow64));
     }
     std::u16string n;
-    if (NTSTATUS st = section_object_name(safe_oa, n, true)) return finish(st);
+    if (NTSTATUS st = section_object_name(safe_oa, access, n, true)) return finish(st);
     KeepLastError keep;
     HANDLE h = tt_open_section_nt(access, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
     if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);   /* another type's name (review 244 L3) */
@@ -1577,6 +1578,8 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     }
     extern bool tt_vm_any_locked;   /* kernel32_vm.cpp */
     __atomic_store_n(&tt_vm_any_locked, true, __ATOMIC_RELAXED);
+    extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
+    tt_vm_ws_materialize((void *)a, e - a);   /* pages out of the working set (PAGE_NOACCESS and back) have no access on the host: mlock would fail */
     if (mlock((void *)a, e - a)) return errno == ENOMEM || errno == EPERM || errno == EAGAIN ? ST_WORKING_SET_QUOTA : ST_INVALID_PARAMETER;
     extern bool tt_ws_watch_enabled;
     extern void tt_ws_watch_record_range(void *pc, void *base, size_t pages);
@@ -1608,20 +1611,9 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
     uintptr_t e = page_up((uint64_t)b0 + sz);
     if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
-    /* only locked pages unlock: ask the kernel whether the mapping holding the range is locked
-     * (VM_LOCKED in /proc/self/smaps) */
-    bool locked = false;
-    FILE *f = fopen("/proc/self/smaps", "re");
-    if (f) {
-        char line[512]; bool in = false;
-        while (fgets(line, sizeof line, f)) {
-            unsigned long s0, s1;
-            if (sscanf(line, "%lx-%lx ", &s0, &s1) == 2 && strchr(line, '-') && line[0] != ' ') { in = a >= s0 && a < s1; continue; }
-            if (in && !strncmp(line, "VmFlags:", 8)) { locked = strstr(line + 8, " lo") != NULL; break; }   /* VM_LOCKED */
-        }
-        fclose(f);
-    }
-    if (!locked) return ST_NOT_LOCKED;
+    /* Only locked pages unlock, the first one decides. The kernel is asked, so memory that was freed and mapped again does not
+     * count as locked: msync refuses a locked page with EBUSY, and with MS_ASYNC does nothing to another one. */
+    if (!msync((void *)a, 4096, MS_ASYNC | MS_INVALIDATE) || errno != EBUSY) return ST_NOT_LOCKED;
     munlock((void *)a, e - a);
     void *ab = (void *)a; SIZE_T len = e - a;
     memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);

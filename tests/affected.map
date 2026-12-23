@@ -10317,3 +10317,9 @@ src/p2_web_script_classes.cpp                ^test_script_speed_1440\b
 src/util/lru_map.h                           ^test_script_speed_1440 text\b
 tests/count_instructions.py                  ^test_script_speed_1440 speed\b
 tests/test_script_speed_1440.c               ^test_script_speed_1440\b
+src/ntdll_vm.cpp                             ^test_nt_calls_1440\b
+tests/step_count.py                          ^test_nt_calls_1440\b
+src/ntdll_obj.cpp                            ^test_nt_calls_1440\b
+src/ntdll_eventpair.cpp                      ^test_nt_calls_1440\b
+src/thread_profiling.cpp                     ^test_nt_calls_1440\b
+tests/test_nt_calls_1440.c                   ^test_nt_calls_1440\b

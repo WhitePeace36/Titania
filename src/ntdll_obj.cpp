@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "nt_due.h"
 #include "util/traced.h"
+#include "util/endian.h"
 #include "util/wow64_out.h"
 #include "nt_internal.h"
 #include "display.h"
@@ -231,7 +232,7 @@ static bool session_exists(int dir) { return dir <= 1; }
  * tt_pns_translate). Inside either directory "Global\" links to \BaseNamedObjects and "Local\" to the directory
  * itself. Bug (review 265 H1): every directory was the session's one, so NtOpenMutant("\BaseNamedObjects\x") opened
  * the session's "x" where Windows fails with STATUS_OBJECT_NAME_NOT_FOUND. */
-NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr)
+NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_out = nullptr, int *parent = nullptr)
 {
     out.clear();
     if (oa_out) memset(oa_out, 0, sizeof *oa_out);
@@ -352,6 +353,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         if (!out[i]) { out[i] = 0xFFFF; out.insert(++i, 1, (char16_t)1); }
         else if (out[i] == 0xFFFF) out.insert(++i, 1, (char16_t)0xFFFF);
     if (ci) ci_resolve_named(out, from);
+    if (parent) *parent = at;
     return ST_SUCCESS;
 }
 struct NoOpenIfGuard {
@@ -748,6 +750,17 @@ static void ci_resolve_named(std::u16string &out, size_t from)
     free(u8);
 }
 
+static bool named_exists(const std::u16string &name)
+{
+    tt::U8 u8((const WCHAR *)name.c_str(), (int)name.size());
+    DWORD err = 0;
+    char *pn = tt_pns_translate(u8, &err);
+    tt_object *o = err ? nullptr : tt_named_lookup(pn ? pn : u8.c_str());
+    free(pn);
+    if (o) tt_object_release(o);
+    return o != nullptr;
+}
+
 struct ns_entry {
     std::u16string name;
     std::u16string type;     /* "Directory", "SymbolicLink", "Device", "Event", ... */
@@ -787,7 +800,6 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == 0x4E544442) return u"DebugObject";
         if (custom_kind == TT_WCP_KIND) return u"WaitCompletionPacket";
         if (custom_kind == 0x4C504343 || custom_kind == 0x4C50434D || custom_kind == 0x4C504357) return u"ALPC Port";
-        if (custom_kind == 0x45565052) return u"EventPair";
         if (custom_kind == 0x50524F46) return u"Profile";
         if (custom_kind == 0x53455353) return u"Session";
         if (custom_kind == 0x50414354) return u"ActivityReference";
@@ -913,6 +925,39 @@ struct dir_obj {
     pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<const std::vector<ns_entry>> snap;
 };
+/* A directory the program made with a DACL without entries: nothing new can be put into it (sweep264
+ * out.*.denied.in_a_directory_with_an_empty_DACL, all by full path).
+ * shortcut: a DACL with entries that leave out DIRECTORY_CREATE_OBJECT, and a directory given as RootDirectory, refuse nothing;
+ * Windows is not recorded there */
+static bool dir_refuses_all(int id)
+{
+    if (id < 100) return false;
+    tt::ScopedRdLock l(dyn_ns_lock);
+    for (const auto &n : dyn_ns_nodes()) {
+        if (!n.is_dir || n.id != id) continue;
+        const size_t len = n.sd.size();
+        if (len < 20 || !(tt_rd16_le(n.sd.data() + 2) & 4 /* SE_DACL_PRESENT */)) return false;
+        const size_t dacl = tt_rd32_le(n.sd.data() + 16);
+        return dacl >= 20 && dacl + 8 <= len && !tt_rd16_le(n.sd.data() + dacl + 4);
+    }
+    return false;
+}
+/* object_name() for a call that makes the object if there is none of that name. A descriptor, OBJ_PERMANENT and
+ * ACCESS_SYSTEM_SECURITY have errors of their own, which come first: such a call is not refused here (with a descriptor or a
+ * privilege that is good Windows is not recorded) */
+static NTSTATUS new_object_name(const OA *oa, ACCESS_MASK access, std::u16string &out, OA *oa_out)
+{
+    if (!oa) return ST_SUCCESS;
+    int parent = -1;
+    if (NTSTATUS st = object_name(oa, out, false, oa_out, &parent)) return st;
+    if (oa_out->SecurityDescriptor || (oa_out->Attributes & 0x10 /* OBJ_PERMANENT */) || (access & 0x01000000u)) return ST_SUCCESS;
+    return dir_refuses_all(parent) && !oa_out->RootDirectory && !named_exists(out) ? ST_ACCESS_DENIED : ST_SUCCESS;
+}
+NTSTATUS tt_nt_new_object_name(const void *oa, ACCESS_MASK access, std::u16string &out)
+{
+    OA oa_copy;
+    return new_object_name((const OA *)oa, access, out, &oa_copy);
+}
 static int dir_of(const tt_object *o) { return ((const dir_obj *)o->u.custom.data)->id; }
 static void dir_destroy(void *p)
 {
@@ -1486,6 +1531,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         if (dir_id < 0) {
             std::vector<BYTE> ex_sd;
             bool need_check = false;
+            const bool denied = !oa_copy.RootDirectory && dir_refuses_all(parent_dir);
             {
                 tt::ScopedWrLock l(dyn_ns_lock);
                 auto &v = dyn_ns_nodes();
@@ -1504,6 +1550,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 }
                 if (dir_id < 0) {
                     if (refused) return ntobj_sec_err_to_nt(refused);
+                    if (denied) return ST_ACCESS_DENIED;
                     dir_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1, init_sd });
                 }
@@ -1616,9 +1663,9 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         for (const auto &e : existing) {
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue;
             if (u16_eq(e.name, leaf, ci)) {
-                if (e.subdir == -99 && !e.is_link()) return ST_OBJECT_TYPE_MISMATCH;   /* as NtCreateDirectoryObject */
-                if (!open_if) return ST_OBJECT_NAME_COLLISION;
+                /* another type, a directory too, comes first (sweep264 out.NtCreateSymbolicLinkObject.name_is_a_directory) */
                 if (!e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
+                if (!open_if) return ST_OBJECT_NAME_COLLISION;
                 if (!access) return ST_ACCESS_DENIED;
                 final_target = e.target;
                 existed = true;
@@ -1628,13 +1675,14 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         if (!existed) {
             std::vector<BYTE> ex_sd;
             bool need_check = false;
+            const bool denied = !oa_copy.RootDirectory && dir_refuses_all(parent_dir);
             {
                 tt::ScopedWrLock l(dyn_ns_lock);
                 auto &v = dyn_ns_nodes();
                 for (auto &n : v) {
                     if (n.parent_dir == parent_dir && u16_eq(n.name, leaf, ci)) {
-                        if (!open_if) return ST_OBJECT_NAME_COLLISION;
                         if (n.is_dir) return ST_OBJECT_TYPE_MISMATCH;
+                        if (!open_if) return ST_OBJECT_NAME_COLLISION;
                         if (!access) return ST_ACCESS_DENIED;
                         final_target = n.target;
                         dyn_link_id = n.id;
@@ -1647,6 +1695,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                 }
                 if (!existed) {
                     if (refused) return ntobj_sec_err_to_nt(refused);
+                    if (denied) return ST_ACCESS_DENIED;
                     dyn_link_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1, init_sd });
                 }
@@ -2049,7 +2098,7 @@ TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA 
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, false, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2119,7 +2168,7 @@ TRACED_WORK NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, false, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2216,7 +2265,7 @@ TRACED_WORK NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, false, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2287,7 +2336,7 @@ TRACED_WORK NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA 
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, false, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -2765,7 +2814,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (flags) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     std::u16string n; OA oa_copy = {};
-    NTSTATUS st = object_name(oa, n, false, &oa_copy);
+    NTSTATUS st = new_object_name(oa, access, n, &oa_copy);
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
