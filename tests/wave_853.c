@@ -229,7 +229,8 @@ static void test_com(void)
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
     /* CoTaskMemRealloc(sp2, 0) is a Free for the spy (Windows 11, wave_853:228: three) */
-    CHECK(spy.pre_realloc == 3 && spy.post_realloc == 3);
+    CHECK(spy.pre_realloc == 3);
+    CHECK(spy.post_realloc == 3);   /* not recorded: Titania's PostRealloc follows every PreRealloc */
     CHECK(spy.pre_free >= 3 && spy.post_free >= 3);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);

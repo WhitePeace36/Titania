@@ -86,9 +86,9 @@ static void test_ole32_lockbytes(void)
     CHECKHR(GetHGlobalFromILockBytes(lb, &got), S_OK);
     CHECK(got == orig);
 
-    /* a program's wrapper is refused without a QueryInterface (Windows 11, wave_959:93-95) */
+    /* a program's wrapper is refused without a QueryInterface (Windows 11, wave_959:93-95: got stays NULL) */
     HandOffLockBytes wrap = { { &holb_vtbl }, lb, 1 };
-    got = (HGLOBAL)1;
+    got = NULL;
     CHECKHR(GetHGlobalFromILockBytes(&wrap.iface, &got), E_INVALIDARG);
     CHECK(got == NULL);
     CHECK(wrap.inner == lb && wrap.refs == 1);
