@@ -9573,3 +9573,9 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+# test_start_files_1440: what a program start reads of the system32 files Titania wrote, and which changes of them it notices
+src/loader.cpp                 ^test_start_files_1440\b
+src/builtin_programs.cpp       ^test_start_files_1440\b
+src/util/boot_id.h             ^test_start_files_1440\b
+tests/test_start_files_1440.c  ^test_start_files_1440\b
+tests/start_files_1440.sh      ^test_start_files_1440\b
