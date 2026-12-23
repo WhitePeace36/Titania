@@ -100,5 +100,7 @@ static DWORD WINAPI use_auth(void *p)
     h_close(); return 0;
 }
 static void grp_auth(int arg) { static const char *const an[] = { "S_OK_and_FALSE", "S_OK_and_TRUE", "E_FAIL", "E_FAIL_and_TRUE", "S_FALSE_and_FALSE", "no_callback", "S_OK_untouched" }; (void)arg; start(); for (f_tcp = 0; f_tcp < 2; f_tcp++) for (f_how = 0; f_how < 2; f_how++) for (a_mode = 0; a_mode < 7; a_mode++) if (CASE("%s.%s.%s", f_tcp ? "net.tcp" : "http", f_how ? "raw_client" : "WsCall_twice", an[a_mode])) { x_reset(); in_thread(use_auth, 6000); x_row(); } }
+#ifndef Q231_PART
 static const Group groups[] = { { "wslisten", grp_listen, 0, 0, 35000 }, { "tmpl", grp_tmpl, 0, 0, 25000 }, { "tmpl2", grp_tmpl, 1, 0, 15000 }, { "accept", grp_accept, 0, 0, 15000 }, { "auth", grp_auth, 0, 0, 40000 } };
 int main(int argc, char **argv) { (void)main_150; (void)grp_ldap; (void)grp_ws2; (void)one_case; (void)grp_client; (void)grp_enums; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440wshost"); }
+#endif

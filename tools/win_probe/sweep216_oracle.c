@@ -88,11 +88,11 @@ static DWORD WINAPI reader(void *v)     /* kind 0 never reads, 1: 64 KB every 10
 static void grp_sendlimit(int arg)
 {
     static const char *const on[] = { "send", "WSASend", "TransmitFile", "WriteFile" }, *const rn[] = { "nobody_reads", "slow_reader", "reader_stops_after_300_ms", "reader_starts_after_400_ms", "very_slow_reader" }; static const DWORD lim[] = { 200, 0, 1000 };
-    static char *big; int o_, r_, l_, i; HANDLE f; WCHAR fn[MAX_PATH]; DWORD n; WSADATA wd; (void)arg; WSAStartup(MAKEWORD(2, 2), &wd);
+    static char *big; int o_, r_, l_, i; HANDLE f; WCHAR fn[MAX_PATH]; DWORD n; WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);   /* arg 1: WriteFile with a reader only; without one it never comes back on Windows */
     big = VirtualAlloc(NULL, BIG, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); for (i = 0; i < BIG; i++) big[i] = (char)pat(i);
     path_in(fn, L"big"); f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); WriteFile(f, big, BIG, &n, NULL);
     for (l_ = 0; l_ < 3; l_++) for (o_ = 0; o_ < 4; o_++) for (r_ = 0; r_ < 5; r_++) {
-        SOCKET s, p; Reader rd; HANDLE t; DWORD t0, el, sent = 0x1440; char o[900] = ""; LONGLONG ret; int e, x, one_byte, se, bufsize = 65536; if (l_ == 1 && r_ != 1 && r_ != 3) continue; if (l_ == 2 && (o_ > 2 || o_ == 1 || r_ < 2)) continue;
+        SOCKET s, p; Reader rd; HANDLE t; DWORD t0, el, sent = 0x1440; char o[900] = ""; LONGLONG ret; int e, x, one_byte, se, bufsize = 65536; if (l_ == 1 && r_ != 1 && r_ != 3) continue; if (l_ == 2 && (o_ > 2 || o_ == 1 || r_ < 2)) continue; if (arg && (o_ != 3 || !r_ || r_ == 2)) continue;
         if (!CASE("%s.%s.SO_SNDTIMEO_%lu", on[o_], rn[r_], lim[l_])) continue;
         if (!pair(TCP, o_ == 3 ? 0 : WSA_FLAG_OVERLAPPED, &s, &p)) { SKIPROW("no_pair"); continue; }
         setsockopt(p, SOL_SOCKET, SO_RCVBUF, (char *)&bufsize, 4); if (lim[l_]) limit(s, SO_SNDTIMEO, lim[l_]); memset(&rd, 0, sizeof rd); rd.s = p; rd.kind = r_; rd.wrong_at = -1; t = CreateThread(NULL, 0, reader, &rd, 0, NULL);
@@ -198,7 +198,7 @@ static const Group groups[] = {
     { "net_env", grp_env, 0, 0, 5000 }, { "line206", grp_line206, 0, 0, 5000 }, { "filesock", grp_filesock, 0, 0, 20000 }, { "badpage_tcp", grp_badpage, TCP, 0, 20000 }, { "badpage_udp", grp_badpage, UDP, 0, 20000 }, { "badpage_unix", grp_badpage, UNIX, 0, 20000 },
     { "waitall", grp_waitall, 0, 0, 25000 }, { "watch", grp_watch, 0, 0, 10000 }, { "partial", grp_partial, 0, 0, 12000 },
 };
-static const Group groups_b[] = { { "sendlimit", grp_sendlimit, 0, 0, 80000 } };
+static const Group groups_b[] = { { "sendlimit2", grp_sendlimit, 1, 0, 40000 } };
 #ifndef HALF
 #define HALF 0
 #endif

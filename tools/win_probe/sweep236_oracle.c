@@ -55,5 +55,7 @@ static void grp_whr(int arg)
     if (CASE("protocols.put_after_Open")) do { VARIANT a[4]; WCHAR u[80]; NEWCASE DOES("Option4", put_opt(d, 4, vi(0x3300))); _snwprintf(u, 80, L"https://127.0.0.1:%d/x", m_ports[1]); a[0] = vs(L"GET"); a[1] = vs(u); a[2] = vb(0); DOES("Open", inv(d, L"Open", DISPATCH_METHOD, NULL, 3, a)); DOES("put_2000", put_opt(d, 9, vi(0x2000))); get_opt(d, 9, "Option9_now"); DOES("Send", inv(d, L"Send", DISPATCH_METHOD, NULL, 0, NULL)); send_it(d, "https", m_ports[1], "plain"); IDispatch_Release(d); r_row(); } while (0);
     for (i = 0; i < 4; i++) if (CASE("certificate.Option4_%X", i == 0 ? 0 : i == 1 ? 0x100 : i == 2 ? 0x1000 : 0x3300)) { NEWCASE if (i) DOES("Option4", put_opt(d, 4, vi(i == 1 ? 0x100 : i == 2 ? 0x1000 : 0x3300))); get_opt(d, 4, "Option4_now"); send_it(d, "https", m_ports[1], "plain"); IDispatch_Release(d); r_row(); }
 }
+#ifndef Q236_PART
 static const Group groups[] = { { "whr", grp_whr, 0, 0, 80000 } };
 int main(int argc, char **argv) { (void)main_150; (void)grp_ldap; (void)grp_ws2; (void)one_case; (void)y_cert; (void)grp_doc; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440whr"); }
+#endif

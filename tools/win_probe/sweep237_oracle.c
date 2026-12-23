@@ -34,5 +34,7 @@ static void grp_after(int arg)
     for (v = 0; v < 10; v++) for (i = 0; i < 2; i++) { WCHAR p[MAX_PATH * 2], q[MAX_PATH * 2]; HANDLE h; LONGLONG r; DWORD e, x; char o[700]; if (!CASE("directory_to_%s.%s", i ? "--INDEX" : "-x", va[v].n)) continue; fresh(1, 0); in_D(p, L"sub"); CreateDirectoryW(p, NULL); SetCurrentDirectoryW(g_E); h = CreateFileW(p, DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL); if (h == INVALID_HANDLE_VALUE) { SKIPROW("no_handle"); continue; }
         set_name(h, v, i ? L"::$INDEX_ALLOCATION" : L":x", NULL); r = g_ret; e = g_err; x = g_exc; { const char *nn = name_of(h); CloseHandle(h); state(o, sizeof o, 0); in_D(q, L"sub:x"); snprintf(o + strlen(o), sizeof o - strlen(o), "sub-x=%s", text_of(q)); g_ret = r; g_err = va[v].nt ? SEED : e; g_exc = x; (va[v].nt ? ROWST : ROW)("name_after=%s; %s", nn, o); } }
 }
+#ifndef Q237_PART
 static const Group groups[] = { { "from", grp_from, 0, 0, 25000 }, { "colon", grp_colon, 0, 0, 30000 }, { "after", grp_after, 0, 0, 20000 } };
 int main(int argc, char **argv) { (void)guarded; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440names2"); }
+#endif

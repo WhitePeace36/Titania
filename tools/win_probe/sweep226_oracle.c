@@ -23,7 +23,7 @@ static DWORD WINAPI zconn(void *p)
 {
     ZStart *st = p; Srv *v = st->v; Conn c; char no[8]; BOOL nd = TRUE; BYTE h[2], x[4]; int e = 1; static const char oid[] = "1.3.6.1.4.1.1466.20037";
     sprintf(no, "%s%ld", st->b ? "B" : "", InterlockedIncrement(&z_conns[st->b])); memset(&c, 0, sizeof c); c.s = st->s; v->last = st->s; setsockopt(c.s, IPPROTO_TCP, TCP_NODELAY, (char *)&nd, sizeof nd); ynote(v, " %s:connected", no);
-    if (v->ldaps) { e = tls_on(&c); ynote(v, " %s:%s", no, e ? "tls" : "tls_fails"); if (!e) { closesocket(c.s); return 0; } }
+    if (v->ldaps) { char f0 = 0; if (recv(c.s, &f0, 1, MSG_PEEK) > 0 && f0 != 0x16) ynote(v, " %s:first_byte_%02X", no, (BYTE)f0); e = tls_on(&c); ynote(v, " %s:%s", no, e ? "tls" : "tls_fails"); if (!e) { closesocket(c.s); return 0; } }
 again:
     for (;;) {
         DWORD len, i, k; int idn; BYTE *m, op, *q; const char *how = c.tls ? "" : "(clear)";
@@ -95,6 +95,10 @@ static void z_byhand(Case_ *c)
 {
     PF(ULONG, (__cdecl *f))(LDAP *, PWCHAR, struct berval *, PLDAPControlW *, PLDAPControlW *, PWCHAR *, struct berval **) = GET(GetModuleHandleW(L"wldap32.dll"), "ldap_extended_operation_sW"); PWCHAR ro = NULL; struct berval *rdt = NULL, empty = { 0, (char *)"" }; ULONG g = 99; y_open(c, 0); if (c->a) STEP("bind", y_bind(c, L"first")); if (!f) { say(c, " no_export"); return; } STEP("ldap_extended_operation_s(StartTLS)", f(c->ld, (PWCHAR)L"1.3.6.1.4.1.1466.20037", c->b == 2 ? &empty : NULL, NULL, NULL, &ro, &rdt)); say(c, " answer_name=%s data=%s", ro ? "there" : "NULL", rdt ? "there" : "NULL"); ldap_get_optionW(c->ld, LDAP_OPT_SSL, &g); say(c, " LDAP_OPT_SSL=%lu", g); y_after(c, c->b == 2 ? 1 : c->b == 1 ? 2 : 1);
 }
+/* ldap_connect, then a bind with EXTERNAL, the end of the connection, a compare: is the bind repeated? */
+static void z_connected(Case_ *c) { y_open(c, 0); y_auto(c, c->a); STEP("ldap_connect", ldap_connect(c->ld, NULL)); STEP("bind_EXTERNAL", y_external(c)); z_lose(c); y_after(c, 0); }
+/* the name is set before there was a connection, or after a StartTLS that found no server (a: 1) */
+static void z_early(Case_ *c) { WCHAR *n = L"127.0.0.2", *g = NULL; y_open(c, 0); if (c->a) { STEP("StartTLS_while_nobody_listens", y_tls(c)); } z_listen(&c->v, 1); STEP("set_LDAP_OPT_HOST_NAME", ldap_set_optionW(c->ld, LDAP_OPT_HOST_NAME, &n)); ldap_get_optionW(c->ld, LDAP_OPT_HOST_NAME, &g); if (g) say(c, " name_now=%ls", g); y_after(c, 1); }
 static Case_ zcases[] = {
 #define S(n, a, w) { "stop." n ".server_does_not_answer", z_stop, a, 0 + w }, { "stop." n ".server_answers_and_stays", z_stop, a, 10 + w }, { "stop." n ".server_answers_and_closes", z_stop, a, 20 + w }
     S("StartTLS.compare", 0, 0), S("StartTLS.bind", 0, 1), S("StartTLS.StartTLS", 0, 2), S("StartTLS.LDAP_OPT_SSL", 0, 3), S("StartTLS.unbind", 0, 4), S("StartTLS.search", 0, 6), S("StartTLS.search_bind_search", 0, 7), S("LDAPS.compare", 1, 0), S("LDAPS.bind", 1, 1), S("LDAPS.StartTLS", 1, 2), S("LDAPS.LDAP_OPT_SSL", 1, 3), S("LDAPS.unbind", 1, 4),
@@ -111,6 +115,7 @@ static Case_ zcases[] = {
     { "name_during_a_bind.answered", z_during, 0, 1 }, { "name_during_a_bind.answered.AUTO_RECONNECT_on", z_during, 1, 1 }, { "name_during_a_bind.connection_ends", z_during, 0, 2 }, { "name_during_a_bind.connection_ends.AUTO_RECONNECT_on", z_during, 1, 2 }, { "name_during_a_bind.connection_ends.AUTO_RECONNECT_off", z_during, 2, 2 },
     { "notice.stays_open.then_bind", z_note, 1, 1 }, { "notice.stays_open.then_compare", z_note, 1, 0 }, { "notice.stays_open.then_StartTLS", z_note, 1, 2 }, { "notice.closes.then_bind", z_note, 2, 1 }, { "notice.closes.then_compare", z_note, 2, 0 }, { "notice.closes.then_StartTLS", z_note, 2, 2 }, { "notice.stays_open.bound.then_compare", z_note, 1, 10 }, { "notice.closes.bound.then_compare", z_note, 2, 10 },
     { "cldap.StartTLS", z_datagram, 0, 0 }, { "cldap.LDAP_OPT_SSL_on", z_datagram, 1, 0 }, { "cldap.bind", z_datagram, 2, 0 }, { "cldap.search_only", z_datagram, 3, 0 },
+    { "connected.bind_EXTERNAL.lost.compare", z_connected, 0, 0 }, { "connected.bind_EXTERNAL.lost.compare.AUTO_RECONNECT_off", z_connected, 2, 0 }, { "never_connected.set_LDAP_OPT_HOST_NAME", z_early, 0, 0 }, { "never_connected.set_LDAP_OPT_HOST_NAME.after_a_StartTLS_without_a_server", z_early, 1, 9 },
     { "beside.unbind_while_StartTLS_waits", z_beside, 0, 0 }, { "beside.unbind_while_StartTLS_waits.bound", z_beside, 0, 1 }, { "beside.abandon_while_StartTLS_waits", z_beside, 1, 0 }, { "beside.abandon_while_StartTLS_waits.bound", z_beside, 1, 1 },
     { "by_hand.StartTLS_then_bind", z_byhand, 0, 0 }, { "by_hand.StartTLS_then_StartTLS", z_byhand, 0, 1 }, { "by_hand.empty_data.StartTLS_then_bind", z_byhand, 0, 2 }, { "by_hand.bound.StartTLS_then_bind", z_byhand, 1, 0 },
 };
@@ -118,15 +123,17 @@ enum { NZ = sizeof zcases / sizeof *zcases };
 static int z_case(int i)
 {
     int cert; DWORD t0, n; char out[2600]; Case_ *c = &zcases[i]; Srv *v = &c->v; start(); cert = y_cert(); LoadLibraryW(L"wldap32.dll");
-    if (c->f == z_nobody) { SOCKET s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a; int al = sizeof a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(s, (struct sockaddr *)&a, sizeof a); getsockname(s, (struct sockaddr *)&a, &al); v->port = ntohs(a.sin_port); closesocket(s); } else z_listen(v, 0);
-    CloseHandle(CreateThread(NULL, 0, y_run, c, 0, NULL)); for (t0 = GetTickCount(); GetTickCount() - t0 < 24000 && !c->done;) Sleep(50); Sleep(300);
+    if (c->f == z_nobody || c->b == 9) { SOCKET s = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a; int al = sizeof a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(s, (struct sockaddr *)&a, sizeof a); getsockname(s, (struct sockaddr *)&a, &al); v->port = ntohs(a.sin_port); closesocket(s); } else z_listen(v, 0);
+    CloseHandle(CreateThread(NULL, 0, y_run, c, 0, NULL)); for (t0 = GetTickCount(); GetTickCount() - t0 < 21000 && !c->done;) Sleep(50); Sleep(300);
     snprintf(out, sizeof out, "%ld\t%08lX\t%s%s%s; the server (connection:request):%s\n", (long)c->done, c->exc, cert ? "" : " NO_CERTIFICATE", c->o, c->done ? "" : "(not back)", v->log); WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), out, (DWORD)strlen(out), &n, NULL); TerminateProcess(GetCurrentProcess(), 0); return 0;
 }
+/* push 20: what the time cut off in run 19 */
+static int z_in(int i, int part) { static const char *const p[] = { "mute.", "name_during", "notice.", "cldap.", "connected.", "never_", "beside.", "by_hand.", "stop.LDAPS.compare.server_answers_and_closes", "stop.LDAPS.bind.server_answers_and_closes" }; int k; if (part < 2) return (i >= NZ / 2) == part; for (k = 0; k < 10; k++) if (!strncmp(zcases[i].n, p[k], strlen(p[k]))) return 1; return 0; }
 static void grp_z(int part)
 {
-    static HANDLE rp[NZ], pr[NZ]; int i, from = part ? NZ / 2 : 0, to = part ? NZ : NZ / 2; WCHAR me[MAX_PATH], cmd[MAX_PATH + 40]; GetModuleFileNameW(NULL, me, MAX_PATH);
-    for (i = from; i < to; i++) { SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; HANDLE w = NULL; STARTUPINFOW si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si; CreatePipe(&rp[i], &w, &sa, 8192); SetHandleInformation(rp[i], HANDLE_FLAG_INHERIT, 0); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = w; si.hStdError = GetStdHandle(STD_ERROR_HANDLE); _snwprintf(cmd, MAX_PATH + 40, L"\"%ls\" ldapcase %d", me, i); if (CreateProcessW(me, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { pr[i] = pi.hProcess; CloseHandle(pi.hThread); } CloseHandle(w); }
-    for (i = from; i < to; i++) { char b[2800], *e, *t = NULL; DWORD n = 0, code = 0; if (pr[i] && WaitForSingleObject(pr[i], 32000)) TerminateProcess(pr[i], 0xDEAD); if (!CASE("%s", zcases[i].n)) continue; if (pr[i]) { WaitForSingleObject(pr[i], 1000); GetExitCodeProcess(pr[i], &code); } if (!PeekNamedPipe(rp[i], NULL, 0, NULL, &n, NULL) || !n || !ReadFile(rp[i], b, sizeof b - 1, &n, NULL)) n = 0; b[n] = 0; if ((e = strchr(b, '\n'))) *e = 0; g_ret = atoi(b); g_err = SEED; g_exc = 0; if ((e = strchr(b, '\t'))) { g_exc = strtoul(e + 1, NULL, 16); t = strchr(e + 1, '\t'); } if (t) ROW("(1: every call came back)%s", t + 1); else ROW("no line from the case's process, code=%08lX", code); }
+    static HANDLE rp[NZ], pr[NZ]; int i; WCHAR me[MAX_PATH], cmd[MAX_PATH + 40]; GetModuleFileNameW(NULL, me, MAX_PATH);
+    for (i = 0; i < NZ; i++) { SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; HANDLE w = NULL; STARTUPINFOW si; PROCESS_INFORMATION pi; if (!z_in(i, part)) continue; Sleep(120); memset(&si, 0, sizeof si); si.cb = sizeof si; CreatePipe(&rp[i], &w, &sa, 8192); SetHandleInformation(rp[i], HANDLE_FLAG_INHERIT, 0); si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = w; si.hStdError = GetStdHandle(STD_ERROR_HANDLE); _snwprintf(cmd, MAX_PATH + 40, L"\"%ls\" ldapcase %d", me, i); if (CreateProcessW(me, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { pr[i] = pi.hProcess; CloseHandle(pi.hThread); } CloseHandle(w); }
+    for (i = 0; i < NZ; i++) { char b[2800], *e, *t = NULL; DWORD n = 0, code = 0; if (!z_in(i, part)) continue; if (pr[i] && WaitForSingleObject(pr[i], 32000)) TerminateProcess(pr[i], 0xDEAD); if (!CASE("%s", zcases[i].n)) continue; if (pr[i]) { WaitForSingleObject(pr[i], 1000); GetExitCodeProcess(pr[i], &code); } if (!PeekNamedPipe(rp[i], NULL, 0, NULL, &n, NULL) || !n || !ReadFile(rp[i], b, sizeof b - 1, &n, NULL)) n = 0; b[n] = 0; if ((e = strchr(b, '\n'))) *e = 0; g_ret = atoi(b); g_err = SEED; g_exc = 0; if ((e = strchr(b, '\t'))) { g_exc = strtoul(e + 1, NULL, 16); t = strchr(e + 1, '\t'); } if (t) ROW("(1: every call came back)%s", t + 1); else ROW("no line from the case's process, code=%08lX", code); }
 }
-static const Group groups[] = { { "ldap3_env", grp_env, 0, 0, 5000 }, { "ldap_a", grp_z, 0, 0, 40000 }, { "ldap_b", grp_z, 1, 0, 40000 } };
-int main(int argc, char **argv) { (void)main_150; if (argc == 3 && !strcmp(argv[1], "ldapcase")) return z_case(atoi(argv[2])); return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440ldap3"); }
+static const Group groups[] = { { "ldap_c", grp_z, 2, 0, 60000 } };
+int main(int argc, char **argv) { (void)main_150; (void)grp_env; if (argc == 3 && !strcmp(argv[1], "ldapcase")) return z_case(atoi(argv[2])); return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440ldap3"); }
