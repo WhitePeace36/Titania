@@ -9062,3 +9062,23 @@ src/rstrtmgr.cpp               ^test_thread_times_1440\b
 src/thread_times.h             ^test_thread_times_1440\b
 src/thread_times.h             ^(wave_1359_hunt1_win11_nt_psapi|ntdll_conf_583|process|sync)\b
 tests/test_thread_times_1440.c ^test_thread_times_1440\b
+# lists read while others change them (scan-lists-by-index LI-2, LI-4)
+src/iphlpapi.cpp               ^(iphlpapi|test_live_lists_1440)\b
+src/snmp_net_ext.cpp           ^test_live_lists_1440\b
+src/nsi.cpp                    ^test_live_lists_1440\b
+src/kernel32_ext.cpp           ^test_live_lists_1440\b
+src/dbghelp.cpp                ^test_live_lists_1440\b
+src/steam.cpp                  ^(steambridge|task_children)\b
+src/shlwapi.cpp                ^test_live_lists_1440 values\b
+src/shlwapi_reg.cpp            ^test_live_lists_1440 values\b
+src/shreg.cpp                  ^test_live_lists_1440 values\b
+src/resutils.cpp               ^test_live_lists_1440 values\b
+src/setupapi_inf.cpp           ^test_live_lists_1440 values\b
+src/hlink.cpp                  ^test_live_lists_1440 values\b
+src/util/proc_table.h          ^test_live_lists_1440\b
+src/util/ldr_walk.h            ^test_live_lists_1440 modules\b
+src/util/sized_read.h          ^test_live_lists_1440 values\b
+src/util/task_children.h       ^(steambridge|task_children)\b
+tests/test_live_lists_1440.c   ^test_live_lists_1440\b
+tests/live_lists.sh            ^test_live_lists_1440\b
+tests/task_children_unix.cpp   ^task_children\b

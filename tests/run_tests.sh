@@ -3718,6 +3718,13 @@ if bwrap --dev-bind / / true 2>/dev/null; then
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi
 run "test_thread_times_1440 (creation, exit and processor times and exit codes of ended threads, more than 4096 of them, of processes, their primary threads and threads opened by id)" "TEST_THREAD_TIMES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_times_1440.exe
 run "test_thread_times_1440 kept (a primary thread stopped by TerminateThread or ExitProcess on its way out keeps its exit code; TITANIA_TEST_IO_PAUSE hook)" "TEST_THREAD_TIMES_1440 KEPT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,2000 ../titania test_thread_times_1440.exe kept
+# lists read while another process or thread changes them; what is there all the time must be in every list exactly once
+run "test_live_lists_1440 tables (TCP/UDP tables while another process opens and closes sockets, owners of new sockets)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_live_lists_1440.exe tables
+run "test_live_lists_1440 tables without sock_diag (refused by a seccomp filter: read from /proc)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/live_lists.sh nodiag ../titania test_live_lists_1440.exe
+run "test_live_lists_1440 modules (Toolhelp, psapi, dbghelp on a process whose module list changes, is broken or relinked)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_live_lists_1440.exe modules
+run "test_live_lists_1440 values (registry values that grow between the size call and the data call)" "TEST_LIVE_LISTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_live_lists_1440.exe values
+run "test_live_lists_1440 routes (routes and neighbours while ip changes them, in a network namespace)" "TEST_LIVE_LISTS_1440 OK" skip="^SKIP: " env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/live_lists.sh routes ../titania test_live_lists_1440.exe
+run "task_children (the launcher's list of threads and children while threads end)" "TASK_CHILDREN OK" ./task_children
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
