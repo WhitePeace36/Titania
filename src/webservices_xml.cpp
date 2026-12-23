@@ -5608,6 +5608,17 @@ HRESULT xml_read_fault_internal(WS_XML_READER *reader, WS_ENVELOPE_VERSION envVe
     return fault->code ? S_OK : WS_E_INVALID_FORMAT;
 }
 
+/* xml:lang of a reason, whose element has just been started; its text is checked too */
+static HRESULT write_fault_lang(WS_XML_WRITER *writer, const WS_FAULT_REASON &reason, WS_ERROR *error) {
+    static const char kXmlNs[] = "http://www.w3.org/XML/1998/namespace";
+    WS_XML_STRING prefix{ 3, (BYTE *)"xml", nullptr, 0 }, name{ 4, (BYTE *)"lang", nullptr, 0 }, ns{ sizeof(kXmlNs) - 1, (BYTE *)kXmlNs, nullptr, 0 };
+    if (!probe_ws_string(&reason.lang) || !probe_ws_string(&reason.text)) return E_INVALIDARG;
+    if (!reason.lang.length) return S_OK;
+    HRESULT hr = WsWriteStartAttribute(writer, &prefix, &name, &ns, FALSE, error);
+    if (SUCCEEDED(hr)) hr = WsWriteChars(writer, reason.lang.chars, reason.lang.length, error);
+    return SUCCEEDED(hr) ? WsWriteEndAttribute(writer, error) : hr;
+}
+
 HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envVer,
                                  const WS_FAULT *fault, WS_ERROR *error) {
     WS_FAULT own;
@@ -5648,7 +5659,8 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
         if (SUCCEEDED(hr)) hr = WsWriteStartElement(writer, nullptr, &fsWs, &emptyNs, error);
         if (SUCCEEDED(hr) && fault->reasonCount > 0 && fault->reasons) {
             const WS_FAULT_REASON r = fault->reasons[0];
-            hr = WsWriteChars(writer, r.text.chars, r.text.length, error);
+            hr = write_fault_lang(writer, r, error);
+            if (SUCCEEDED(hr)) hr = WsWriteChars(writer, r.text.chars, r.text.length, error);
         }
         if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
         if (SUCCEEDED(hr) && fault->actor.length > 0) {
@@ -5662,8 +5674,6 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
 
     static const BYTE kCode[] = "Code", kValue[] = "Value", kSub[] = "Subcode";
     static const BYTE kReason[] = "Reason", kText[] = "Text", kNode[] = "Node", kRole[] = "Role";
-    static const BYTE kXmlPfx[] = "xml", kLang[] = "lang";
-    static const BYTE kXmlNs[] = "http://www.w3.org/XML/1998/namespace";
     WS_XML_STRING codeWs{ 4, (BYTE *)kCode, nullptr, 0 };
     WS_XML_STRING valWs{ 5, (BYTE *)kValue, nullptr, 0 };
     WS_XML_STRING subWs{ 7, (BYTE *)kSub, nullptr, 0 };
@@ -5671,9 +5681,6 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
     WS_XML_STRING txtWs{ 4, (BYTE *)kText, nullptr, 0 };
     WS_XML_STRING nodeWs{ 4, (BYTE *)kNode, nullptr, 0 };
     WS_XML_STRING roleWs{ 4, (BYTE *)kRole, nullptr, 0 };
-    WS_XML_STRING xmlPfxWs{ 3, (BYTE *)kXmlPfx, nullptr, 0 };
-    WS_XML_STRING langWs{ 4, (BYTE *)kLang, nullptr, 0 };
-    WS_XML_STRING xmlNsWs{ sizeof(kXmlNs) - 1, (BYTE *)kXmlNs, nullptr, 0 };
 
     HRESULT hr = WsWriteStartElement(writer, &pfxS, &codeWs, &sNs, error);
     if (SUCCEEDED(hr) && fault->code) {
@@ -5694,13 +5701,8 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
         hr = WsWriteStartElement(writer, &pfxS, &rsnWs, &sNs, error);
         for (ULONG i = 0; SUCCEEDED(hr) && i < fault->reasonCount && fault->reasons; ++i) {
             const WS_FAULT_REASON r = fault->reasons[i];
-            if (!probe_ws_string(&r.lang) || !probe_ws_string(&r.text)) return E_INVALIDARG;
             hr = WsWriteStartElement(writer, &pfxS, &txtWs, &sNs, error);
-            if (SUCCEEDED(hr) && r.lang.length > 0) {
-                hr = WsWriteStartAttribute(writer, &xmlPfxWs, &langWs, &xmlNsWs, FALSE, error);
-                if (SUCCEEDED(hr)) hr = WsWriteChars(writer, r.lang.chars, r.lang.length, error);
-                if (SUCCEEDED(hr)) hr = WsWriteEndAttribute(writer, error);
-            }
+            if (SUCCEEDED(hr)) hr = write_fault_lang(writer, r, error);
             if (SUCCEEDED(hr)) hr = WsWriteChars(writer, r.text.chars, r.text.length, error);
             if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, error);
         }

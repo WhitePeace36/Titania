@@ -29,7 +29,8 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line);   /* one co
 
 /* why a transfer failed; each API maps these to its own error numbers */
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
-                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_HTTPS_TO_HTTP, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
+                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_HTTPS_TO_HTTP, TT_HTTP_CANCELLED, TT_HTTP_OTHER,
+                   TT_HTTP_CERT_REVOKED, TT_HTTP_CERT_REV_UNKNOWN };
 
 /* single certificate checks a request may skip (ServerXMLHTTP's SXH_SERVER_CERT_IGNORE_*, WinHTTP's
  * SECURITY_FLAG_IGNORE_*); CA, date and usage need libcurl on OpenSSL, else they stay checked */
@@ -59,6 +60,7 @@ struct tt_http_req {
     unsigned auth = 0, proxy_auth = 0;                        /* WINHTTP_AUTH_SCHEME_* the credentials answer; 0: any (WinINet) */
     tt_http_share *share = nullptr;
     bool follow = true, verify = true, cookies = true, decompress = false, https_to_http = false;
+    bool refused_is_answer = false;                           /* !https_to_http: the refused redirect is the answer, else TT_HTTP_HTTPS_TO_HTTP */
     unsigned ignore_cert = 0;                                 /* with verify: TT_CERT_IGNORE_* checks skipped */
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
@@ -68,6 +70,8 @@ struct tt_http_req {
     DWORD secure_protocols = 0;                               /* WINHTTP_FLAG_SECURE_PROTOCOL_* (0: default) */
     size_t max_resp_hdr = 1u << 20;                           /* cap on raw response header bytes (1 MiB default) */
     bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
+    bool check_revocation = false;                            /* no request to an https server whose certificates may be revoked */
+    bool revocation_offline_ok = false;                       /* ... but a list that cannot be fetched is no reason */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
 
     /* transfer state, under mu */
@@ -77,6 +81,7 @@ struct tt_http_req {
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
     bool upload_eof = false;                                  /* chunked_upload: WinHttpReceiveResponse signaled end of request body */
+    bool cut_short = false;                                   /* this answer is the last although libcurl would go on: it is stopped */
     bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
                                 in-flight request blocked up to 1 s) */

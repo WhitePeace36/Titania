@@ -4,11 +4,13 @@
  * enumerators, FwpmGetAppIdFromFileName0, and FwpmFreeMemory0.
  *
  * All WFP state is maintained strictly in-process (never touches Linux host firewall / netfilter).
+ * Titania refuses block filters and IPsec protection with an error, because it does neither: docs/UNSUPPORTED.md.
  * Every structure returned to callers is packed into a single flat arena allocation so one
  * FwpmFreeMemory0() releases the entire deep graph cleanly and safely.
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "com.h"
 #include <stddef.h>
@@ -49,8 +51,6 @@ constexpr DWORD FWP_E_TXN_IN_PROGRESS_            = 0x8032000Eu;
 constexpr DWORD FWP_E_INCOMPATIBLE_TXN_           = 0x80320011u;
 constexpr DWORD FWP_E_LIFETIME_MISMATCH_          = 0x80320016u;
 constexpr DWORD FWP_E_BUILTIN_OBJECT_             = 0x80320017u;
-constexpr DWORD FWP_E_TRAFFIC_MISMATCH_           = 0x8032001Au;
-constexpr DWORD FWP_E_INCOMPATIBLE_SA_STATE_      = 0x8032001Bu;
 constexpr DWORD FWP_E_NULL_POINTER_               = 0x8032001Cu;
 constexpr DWORD FWP_E_INVALID_ENUMERATOR_         = 0x8032001Du;
 constexpr DWORD FWP_E_INVALID_FLAGS_              = 0x8032001Eu;
@@ -1803,66 +1803,6 @@ struct ProviderContextRec {
     HANDLE owner_session = nullptr;
 };
 
-struct IpsecTunnelRec {
-    GUID tunnel_key = {};
-    bool has_mm_policy = false;
-    GUID mm_policy_key = {};
-    std::vector<GUID> filter_keys;
-    UINT32 flags = 0;
-    HANDLE owner_session = nullptr;
-};
-
-struct SaItemRec {
-    UINT32 spi = 0;
-    UINT32 transform_type = 0;
-    bool has_info = false;
-    IPSEC_AUTH_TRANSFORM_ID0_W auth_id = {};
-    bool has_auth_mod = false;
-    GUID auth_mod = {};
-    std::vector<uint8_t> auth_key;
-    IPSEC_CIPHER_TRANSFORM_ID0_W cipher_id = {};
-    bool has_cipher_mod = false;
-    GUID cipher_mod = {};
-    std::vector<uint8_t> cipher_key;
-};
-
-struct SaIdRec {
-    bool has_mm_target = false, has_em_target = false;
-    std::u16string mm_target, em_target;
-    std::vector<IPSEC_TOKEN0_W> tokens;
-    UINT64 explicit_credentials = 0;
-    UINT64 logon_id = 0;
-};
-
-struct SaBundleRec {
-    UINT32 flags = 0;
-    IPSEC_SA_LIFETIME0_W lifetime = {};
-    UINT32 idle_timeout_seconds = 0;
-    UINT32 nd_allow_clear_timeout_seconds = 0;
-    bool has_ipsec_id = false;
-    SaIdRec ipsec_id;
-    UINT32 nap_context = 0;
-    UINT32 qm_sa_id = 0;
-    std::vector<SaItemRec> sas;
-    bool has_key_module_state = false;
-    GUID key_module_key = {};
-    std::vector<uint8_t> key_module_blob;
-    UINT32 ip_version = FWP_IP_VERSION_V4_;
-    UINT32 peer_v4_private_addr = 0;
-    UINT64 mm_sa_id = 0;
-    UINT32 pfs_group = 0;
-};
-
-struct SaContextRec {
-    UINT64 sa_context_id = 0;
-    IPSEC_TRAFFIC0_W outbound_traffic = {};
-    UINT64 inbound_filter_id = 0;
-    bool has_inbound = false;
-    SaBundleRec inbound_bundle;
-    bool has_outbound = false;
-    SaBundleRec outbound_bundle;
-};
-
 /* ---- Change Subscriptions ---- */
 enum SubKind {
     SUB_CALLOUT,
@@ -1942,7 +1882,6 @@ struct DbSnapshot {
     std::vector<CalloutRec> callouts;
     std::vector<FilterRec> filters;
     std::vector<ProviderContextRec> provider_contexts;
-    std::vector<IpsecTunnelRec> ipsec_tunnels;
 };
 
 enum EnumKind {
@@ -1970,7 +1909,6 @@ struct EnumRec {
     std::vector<CalloutRec> callouts;
     std::vector<SessionRec> sessions;
     std::vector<ProviderContextRec> provider_contexts;
-    std::vector<SaContextRec> sa_contexts;
 };
 
 bool matches_subscription(const SubscriptionRec &sub, const PendingChange &ch)
@@ -2046,7 +1984,6 @@ struct FwpEngine {
     uint64_t next_filter_id = 1;
     UINT32 next_callout_id = 1;
     uint64_t next_provider_context_id = 1;
-    uint64_t next_sa_context_id = 1;
     uint64_t guid_seq = 1;
     UINT32 engine_options[FWPM_ENGINE_OPTION_MAX_] = {};
     SecurityDescRec engine_sd = default_security_desc();
@@ -2062,9 +1999,6 @@ struct FwpEngine {
     std::unordered_map<HANDLE, std::shared_ptr<SubscriptionRec>> subs;
     DbSnapshot db;
     std::vector<LayerRec> layers;
-    std::vector<SaContextRec> sa_contexts;
-    UINT32 total_sas_added = 0;
-    UINT32 total_sas_deleted = 0;
 
     ~FwpEngine() { pthread_cond_destroy(&sub_cv); pthread_mutex_destroy(&lock); }
 
@@ -2845,8 +2779,9 @@ void write_provider_context(ArenaWriter &aw, const ProviderContextRec &r, FWPM_P
     }
 }
 
-/* ---- IPsec SA Bundle / SA Context deep-copy & marshalling ---- */
-DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
+/* ---- IPsec SA Bundle ---- */
+/* what is wrong with the bundle itself; nothing of it is kept, no association can exist */
+DWORD check_sa_bundle(const IPSEC_SA_BUNDLE0_W *src_ptr)
 {
     IPSEC_SA_BUNDLE0_W b = {};
     if (DWORD e = probe_read_struct(src_ptr, b)) return e;
@@ -2855,18 +2790,6 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
     if (b.numSAs > 0 && !b.saList) return FWP_E_NULL_POINTER_;
     if (b.numSAs > 64) return FWP_E_INVALID_PARAMETER_;
 
-    rec = SaBundleRec{};
-    rec.flags = b.flags;
-    rec.lifetime = b.lifetime;
-    rec.idle_timeout_seconds = b.idleTimeoutSeconds;
-    rec.nd_allow_clear_timeout_seconds = b.ndAllowClearTimeoutSeconds;
-    rec.nap_context = b.napContext;
-    rec.qm_sa_id = b.qmSaId;
-    rec.ip_version = b.ipVersion;
-    rec.peer_v4_private_addr = b.peerV4PrivateAddress;
-    rec.mm_sa_id = b.mmSaId;
-    rec.pfs_group = b.pfsGroup;
-
     size_t payload = 0;
     auto add_payload = [&](size_t n) -> bool {
         size_t next = 0;
@@ -2874,279 +2797,69 @@ DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
         payload = next;
         return true;
     };
+    auto name = [&](const WCHAR *w) -> DWORD {
+        std::u16string text;
+        DWORD err = 0;
+        if (!w) return 0;
+        if (!probe_read_wstr(w, text, err)) return err;
+        return add_payload((text.size() + 1) * sizeof(WCHAR)) ? 0 : FWP_E_INVALID_PARAMETER_;
+    };
+    auto blob = [&](const auto &k) -> DWORD {
+        std::vector<uint8_t> bytes;
+        return add_payload(k.size) ? probe_read_bytes(k.data, k.size, bytes) : FWP_E_INVALID_PARAMETER_;
+    };
+    auto transform = [&](const GUID *module, const auto &k) -> DWORD {
+        GUID g = {};
+        if (module) if (DWORD e = probe_read_struct(module, g)) return e;
+        return blob(k);
+    };
 
     if (b.ipsecId) {
         IPSEC_ID0_W id = {};
         if (DWORD e = probe_read_struct(b.ipsecId, id)) return e;
-        DWORD err = 0;
-        if (id.mmTargetName) {
-            if (!probe_read_wstr(id.mmTargetName, rec.ipsec_id.mm_target, err)) return err;
-            if (!add_payload((rec.ipsec_id.mm_target.size() + 1) * sizeof(WCHAR))) return FWP_E_INVALID_PARAMETER_;
-            rec.ipsec_id.has_mm_target = true;
-        }
-        if (id.emTargetName) {
-            if (!probe_read_wstr(id.emTargetName, rec.ipsec_id.em_target, err)) return err;
-            if (!add_payload((rec.ipsec_id.em_target.size() + 1) * sizeof(WCHAR))) return FWP_E_INVALID_PARAMETER_;
-            rec.ipsec_id.has_em_target = true;
-        }
+        if (DWORD e = name(id.mmTargetName)) return e;
+        if (DWORD e = name(id.emTargetName)) return e;
         if (id.numTokens > 0 && !id.tokens) return FWP_E_NULL_POINTER_;
         if (id.numTokens > 64) return FWP_E_INVALID_PARAMETER_;
-        if (id.numTokens > 0) {
-            size_t tbytes = 0;
-            if (__builtin_mul_overflow((size_t)id.numTokens, sizeof(IPSEC_TOKEN0_W), &tbytes))
-                return FWP_E_INVALID_PARAMETER_;
-            if (!add_payload(tbytes)) return FWP_E_INVALID_PARAMETER_;
-            if (!tt_mem_readable(id.tokens, tbytes)) return FWP_E_INVALID_PARAMETER_;
-            rec.ipsec_id.tokens.resize(id.numTokens);
-            memcpy(rec.ipsec_id.tokens.data(), id.tokens, tbytes);
-        }
-        rec.ipsec_id.explicit_credentials = id.explicitCredentials;
-        rec.ipsec_id.logon_id = id.logonId;
-        rec.has_ipsec_id = true;
+        size_t tbytes = id.numTokens * sizeof(IPSEC_TOKEN0_W);
+        if (tbytes && (!add_payload(tbytes) || !tt_mem_readable(id.tokens, tbytes))) return FWP_E_INVALID_PARAMETER_;
     }
-
     if (b.keyModuleState) {
         IPSEC_KEYMODULE_STATE0_W kms = {};
         if (DWORD e = probe_read_struct(b.keyModuleState, kms)) return e;
-        if (!add_payload(kms.stateBlob.size)) return FWP_E_INVALID_PARAMETER_;
-        if (DWORD e = probe_read_bytes(kms.stateBlob.data, kms.stateBlob.size, rec.key_module_blob)) return e;
-        rec.key_module_key = kms.keyModuleKey;
-        rec.has_key_module_state = true;
+        if (DWORD e = blob(kms.stateBlob)) return e;
     }
-
-    if (b.numSAs > 0) {
-        size_t sbytes = 0;
-        if (__builtin_mul_overflow((size_t)b.numSAs, sizeof(IPSEC_SA0_W), &sbytes)) return FWP_E_INVALID_PARAMETER_;
-        if (!tt_mem_readable(b.saList, sbytes)) return FWP_E_INVALID_PARAMETER_;
-        rec.sas.reserve(b.numSAs);
-        for (UINT32 i = 0; i < b.numSAs; i++) {
-            IPSEC_SA0_W sa = {};
-            memcpy(&sa, b.saList + i, sizeof sa);
-            SaItemRec item;
-            item.spi = sa.spi;
-            item.transform_type = sa.saTransformType;
-            switch (sa.saTransformType) {
-            case IPSEC_TRANSFORM_AH_:
-            case IPSEC_TRANSFORM_ESP_AUTH_:
-            case IPSEC_TRANSFORM_ESP_AUTH_FW_:
-                if (sa.ahInformation) {
-                    IPSEC_SA_AUTH_INFORMATION0_W ai = {};
-                    if (DWORD e = probe_read_struct(sa.ahInformation, ai)) return e;
-                    item.auth_id = ai.authTransform.authTransformId;
-                    if (ai.authTransform.cryptoModuleId) {
-                        if (DWORD e = probe_read_struct(ai.authTransform.cryptoModuleId, item.auth_mod)) return e;
-                        item.has_auth_mod = true;
-                    }
-                    if (!add_payload(ai.authKey.size)) return FWP_E_INVALID_PARAMETER_;
-                    if (DWORD e = probe_read_bytes(ai.authKey.data, ai.authKey.size, item.auth_key)) return e;
-                    item.has_info = true;
-                }
-                break;
-            case IPSEC_TRANSFORM_ESP_CIPHER_:
-                if (sa.espCipherInformation) {
-                    IPSEC_SA_CIPHER_INFORMATION0_W ci = {};
-                    if (DWORD e = probe_read_struct(sa.espCipherInformation, ci)) return e;
-                    item.cipher_id = ci.cipherTransform.cipherTransformId;
-                    if (ci.cipherTransform.cryptoModuleId) {
-                        if (DWORD e = probe_read_struct(ci.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
-                        item.has_cipher_mod = true;
-                    }
-                    if (!add_payload(ci.cipherKey.size)) return FWP_E_INVALID_PARAMETER_;
-                    if (DWORD e = probe_read_bytes(ci.cipherKey.data, ci.cipherKey.size, item.cipher_key)) return e;
-                    item.has_info = true;
-                }
-                break;
-            case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_:
-                if (sa.espAuthAndCipherInformation) {
-                    IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W aci = {};
-                    if (DWORD e = probe_read_struct(sa.espAuthAndCipherInformation, aci)) return e;
-                    item.cipher_id = aci.saCipherInformation.cipherTransform.cipherTransformId;
-                    if (aci.saCipherInformation.cipherTransform.cryptoModuleId) {
-                        if (DWORD e = probe_read_struct(aci.saCipherInformation.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
-                        item.has_cipher_mod = true;
-                    }
-                    if (!add_payload(aci.saCipherInformation.cipherKey.size)) return FWP_E_INVALID_PARAMETER_;
-                    if (DWORD e = probe_read_bytes(aci.saCipherInformation.cipherKey.data, aci.saCipherInformation.cipherKey.size, item.cipher_key))
-                        return e;
-                    item.auth_id = aci.saAuthInformation.authTransform.authTransformId;
-                    if (aci.saAuthInformation.authTransform.cryptoModuleId) {
-                        if (DWORD e = probe_read_struct(aci.saAuthInformation.authTransform.cryptoModuleId, item.auth_mod)) return e;
-                        item.has_auth_mod = true;
-                    }
-                    if (!add_payload(aci.saAuthInformation.authKey.size)) return FWP_E_INVALID_PARAMETER_;
-                    if (DWORD e = probe_read_bytes(aci.saAuthInformation.authKey.data, aci.saAuthInformation.authKey.size, item.auth_key))
-                        return e;
-                    item.has_info = true;
-                }
-                break;
-            default:
-                return FWP_E_INVALID_PARAMETER_;
-            }
-            rec.sas.push_back(std::move(item));
+    if (b.numSAs && !tt_mem_readable(b.saList, b.numSAs * sizeof(IPSEC_SA0_W))) return FWP_E_INVALID_PARAMETER_;
+    for (UINT32 i = 0; i < b.numSAs; i++) {
+        IPSEC_SA0_W sa = {};
+        memcpy(&sa, b.saList + i, sizeof sa);
+        IPSEC_SA_AUTH_INFORMATION0_W ai = {};
+        IPSEC_SA_CIPHER_INFORMATION0_W ci = {};
+        switch (sa.saTransformType) {
+        case IPSEC_TRANSFORM_AH_:
+        case IPSEC_TRANSFORM_ESP_AUTH_:
+        case IPSEC_TRANSFORM_ESP_AUTH_FW_:
+            if (!sa.ahInformation) break;
+            if (DWORD e = probe_read_struct(sa.ahInformation, ai)) return e;
+            if (DWORD e = transform(ai.authTransform.cryptoModuleId, ai.authKey)) return e;
+            break;
+        case IPSEC_TRANSFORM_ESP_CIPHER_:
+            if (!sa.espCipherInformation) break;
+            if (DWORD e = probe_read_struct(sa.espCipherInformation, ci)) return e;
+            if (DWORD e = transform(ci.cipherTransform.cryptoModuleId, ci.cipherKey)) return e;
+            break;
+        case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_: {
+            if (!sa.espAuthAndCipherInformation) break;
+            IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W aci = {};
+            if (DWORD e = probe_read_struct(sa.espAuthAndCipherInformation, aci)) return e;
+            if (DWORD e = transform(aci.saCipherInformation.cipherTransform.cryptoModuleId, aci.saCipherInformation.cipherKey)) return e;
+            if (DWORD e = transform(aci.saAuthInformation.authTransform.cryptoModuleId, aci.saAuthInformation.authKey)) return e;
+            break;
+        }
+        default: return FWP_E_INVALID_PARAMETER_;
         }
     }
     return 0;
-}
-
-void write_sa_bundle(ArenaWriter &aw, const SaBundleRec &r, IPSEC_SA_BUNDLE0_W *out)
-{
-    if (out) {
-        memset(out, 0, sizeof *out);
-        out->flags = r.flags;
-        out->lifetime = r.lifetime;
-        out->idleTimeoutSeconds = r.idle_timeout_seconds;
-        out->ndAllowClearTimeoutSeconds = r.nd_allow_clear_timeout_seconds;
-        out->napContext = r.nap_context;
-        out->qmSaId = r.qm_sa_id;
-        out->numSAs = (UINT32)r.sas.size();
-        out->ipVersion = r.ip_version;
-        out->peerV4PrivateAddress = r.peer_v4_private_addr;
-        out->mmSaId = r.mm_sa_id;
-        out->pfsGroup = r.pfs_group;
-    }
-    if (r.has_ipsec_id) {
-        IPSEC_ID0_W *id = (IPSEC_ID0_W *)aw.alloc(sizeof *id, 8);
-        WCHAR *mm = aw.put_str(r.ipsec_id.has_mm_target, r.ipsec_id.mm_target);
-        WCHAR *em = aw.put_str(r.ipsec_id.has_em_target, r.ipsec_id.em_target);
-        IPSEC_TOKEN0_W *toks = r.ipsec_id.tokens.empty() ? nullptr : aw.alloc_arr<IPSEC_TOKEN0_W>(r.ipsec_id.tokens.size());
-        if (toks && !r.ipsec_id.tokens.empty())
-            memcpy(toks, r.ipsec_id.tokens.data(), r.ipsec_id.tokens.size() * sizeof(IPSEC_TOKEN0_W));
-        if (id) {
-            id->mmTargetName = mm;
-            id->emTargetName = em;
-            id->numTokens = (UINT32)r.ipsec_id.tokens.size();
-            id->tokens = toks;
-            id->explicitCredentials = r.ipsec_id.explicit_credentials;
-            id->logonId = r.ipsec_id.logon_id;
-        }
-        if (out) out->ipsecId = id;
-    }
-    if (r.has_key_module_state) {
-        IPSEC_KEYMODULE_STATE0_W *kms = (IPSEC_KEYMODULE_STATE0_W *)aw.alloc(sizeof *kms, 8);
-        UINT8 *sb = aw.put_bytes(r.key_module_blob);
-        if (kms) {
-            kms->keyModuleKey = r.key_module_key;
-            kms->stateBlob.size = (UINT32)r.key_module_blob.size();
-            kms->stateBlob.data = sb;
-        }
-        if (out) out->keyModuleState = kms;
-    }
-    if (!r.sas.empty()) {
-        IPSEC_SA0_W *arr = aw.alloc_arr<IPSEC_SA0_W>(r.sas.size());
-        for (size_t i = 0; i < r.sas.size(); i++) {
-            const auto &it = r.sas[i];
-            if (arr) { memset(&arr[i], 0, sizeof arr[i]); arr[i].spi = it.spi; arr[i].saTransformType = it.transform_type; }
-            if (!it.has_info) continue;
-            switch (it.transform_type) {
-            case IPSEC_TRANSFORM_AH_:
-            case IPSEC_TRANSFORM_ESP_AUTH_:
-            case IPSEC_TRANSFORM_ESP_AUTH_FW_: {
-                IPSEC_SA_AUTH_INFORMATION0_W *ai = (IPSEC_SA_AUTH_INFORMATION0_W *)aw.alloc(sizeof *ai, 8);
-                GUID *am = aw.put_guid(it.has_auth_mod, it.auth_mod);
-                UINT8 *ak = aw.put_bytes(it.auth_key);
-                if (ai) {
-                    ai->authTransform.authTransformId = it.auth_id;
-                    ai->authTransform.cryptoModuleId = am;
-                    ai->authKey.size = (UINT32)it.auth_key.size();
-                    ai->authKey.data = ak;
-                }
-                if (arr) arr[i].ahInformation = ai;
-                break;
-            }
-            case IPSEC_TRANSFORM_ESP_CIPHER_: {
-                IPSEC_SA_CIPHER_INFORMATION0_W *ci = (IPSEC_SA_CIPHER_INFORMATION0_W *)aw.alloc(sizeof *ci, 8);
-                GUID *cm = aw.put_guid(it.has_cipher_mod, it.cipher_mod);
-                UINT8 *ck = aw.put_bytes(it.cipher_key);
-                if (ci) {
-                    ci->cipherTransform.cipherTransformId = it.cipher_id;
-                    ci->cipherTransform.cryptoModuleId = cm;
-                    ci->cipherKey.size = (UINT32)it.cipher_key.size();
-                    ci->cipherKey.data = ck;
-                }
-                if (arr) arr[i].espCipherInformation = ci;
-                break;
-            }
-            case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_: {
-                IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W *aci = (IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W *)aw.alloc(sizeof *aci, 8);
-                GUID *cm = aw.put_guid(it.has_cipher_mod, it.cipher_mod);
-                UINT8 *ck = aw.put_bytes(it.cipher_key);
-                GUID *am = aw.put_guid(it.has_auth_mod, it.auth_mod);
-                UINT8 *ak = aw.put_bytes(it.auth_key);
-                if (aci) {
-                    aci->saCipherInformation.cipherTransform.cipherTransformId = it.cipher_id;
-                    aci->saCipherInformation.cipherTransform.cryptoModuleId = cm;
-                    aci->saCipherInformation.cipherKey.size = (UINT32)it.cipher_key.size();
-                    aci->saCipherInformation.cipherKey.data = ck;
-                    aci->saAuthInformation.authTransform.authTransformId = it.auth_id;
-                    aci->saAuthInformation.authTransform.cryptoModuleId = am;
-                    aci->saAuthInformation.authKey.size = (UINT32)it.auth_key.size();
-                    aci->saAuthInformation.authKey.data = ak;
-                }
-                if (arr) arr[i].espAuthAndCipherInformation = aci;
-                break;
-            }
-            default: break;
-            }
-        }
-        if (out) out->saList = arr;
-    }
-}
-
-void write_sa_context(ArenaWriter &aw, const SaContextRec &r, IPSEC_SA_CONTEXT0_W *out)
-{
-    if (out) { memset(out, 0, sizeof *out); out->saContextId = r.sa_context_id; }
-    if (r.has_inbound) {
-        IPSEC_SA_DETAILS0_W *d = (IPSEC_SA_DETAILS0_W *)aw.alloc(sizeof *d, 8);
-        if (d) {
-            memset(d, 0, sizeof *d);
-            d->ipVersion = r.outbound_traffic.ipVersion;
-            d->saDirection = FWP_DIRECTION_INBOUND_;
-            d->traffic = r.outbound_traffic;
-            if (r.inbound_filter_id && r.outbound_traffic.trafficType == IPSEC_TRAFFIC_TYPE_TRANSPORT_)
-                d->traffic.ipsecFilterId = r.inbound_filter_id;
-        }
-        write_sa_bundle(aw, r.inbound_bundle, d ? &d->saBundle : nullptr);
-        if (out) out->inboundSa = d;
-    }
-    if (r.has_outbound) {
-        IPSEC_SA_DETAILS0_W *d = (IPSEC_SA_DETAILS0_W *)aw.alloc(sizeof *d, 8);
-        if (d) {
-            memset(d, 0, sizeof *d);
-            d->ipVersion = r.outbound_traffic.ipVersion;
-            d->saDirection = FWP_DIRECTION_OUTBOUND_;
-            d->traffic = r.outbound_traffic;
-        }
-        write_sa_bundle(aw, r.outbound_bundle, d ? &d->saBundle : nullptr);
-        if (out) out->outboundSa = d;
-    }
-}
-
-bool sa_addr_matches_subnet(UINT32 ipVersion, UINT32 v4, const UINT8 v6[16], const ValueRec &sub)
-{
-    if (sub.type == FWP_EMPTY_) return true;
-    if (sub.type == FWP_UINT32_) return ipVersion == FWP_IP_VERSION_V4_ && v4 == (UINT32)sub.scalar;
-    if (sub.type == FWP_V4_ADDR_MASK_ && sub.bytes.size() == sizeof(FWP_V4_ADDR_AND_MASK_W)) {
-        if (ipVersion != FWP_IP_VERSION_V4_) return false;
-        FWP_V4_ADDR_AND_MASK_W m = {};
-        memcpy(&m, sub.bytes.data(), sizeof m);
-        return (v4 & m.mask) == (m.addr & m.mask);
-    }
-    if (sub.type == FWP_BYTE_ARRAY16_TYPE_ && sub.bytes.size() == 16)
-        return ipVersion == FWP_IP_VERSION_V6_ && memcmp(v6, sub.bytes.data(), 16) == 0;
-    if (sub.type == FWP_V6_ADDR_MASK_ && sub.bytes.size() == sizeof(FWP_V6_ADDR_AND_MASK_W)) {
-        if (ipVersion != FWP_IP_VERSION_V6_) return false;
-        FWP_V6_ADDR_AND_MASK_W m = {};
-        memcpy(&m, sub.bytes.data(), sizeof m);
-        UINT8 full = m.prefixLength / 8;
-        UINT8 rem = m.prefixLength % 8;
-        if (full > 0 && memcmp(v6, m.addr, full) != 0) return false;
-        if (rem > 0) {
-            UINT8 mask = (UINT8)(0xFFu << (8 - rem));
-            if ((v6[full] & mask) != (m.addr[full] & mask)) return false;
-        }
-        return true;
-    }
-    return false;
 }
 
 /* ---- Subscription callback dispatch, drain, and marshalling ---- */
@@ -3476,12 +3189,6 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
          * (collect_notifs_locked does not register active_tids, so draining cannot AB-BA deadlock). */
         if (is_dynamic) {
             auto collect_and_erase = [&](DbSnapshot &db, bool notify) {
-                auto erase_tunnels = [&](auto &vec) {
-                    vec.erase(std::remove_if(vec.begin(), vec.end(),
-                              [engineHandle](const auto &x) { return x.owner_session == engineHandle; }),
-                              vec.end());
-                };
-                erase_tunnels(db.ipsec_tunnels);
                 auto erase_with_notif = [&](auto &vec, auto mk_change) {
                     auto it = std::remove_if(vec.begin(), vec.end(),
                         [&](const auto &x) {
@@ -4081,11 +3788,18 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
             if (!lifetime_ok(pc->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
         if (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) {
-            for (const auto &c : db.callouts)
-                if (c.key == rec.action_guid && !lifetime_ok(c.owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+            const CalloutRec *co = nullptr;
+            for (const auto &c : db.callouts) if (c.key == rec.action_guid) { co = &c; break; }
+            if (!co) return FWP_E_CALLOUT_NOT_FOUND_;   /* (q1440.action.*) */
+            if (!lifetime_ok(co->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        /* never a promise that is not kept (see the top). A callout that no driver has registered with the filter engine blocks too
+         * (documented), and here none ever is; not one that only inspects, or when the filter has PERMIT_IF_CALLOUT_UNREGISTERED */
+        if (rec.action_type == FWP_ACTION_BLOCK_ ||
+            ((rec.action_type == FWP_ACTION_CALLOUT_TERMINATING_ || rec.action_type == FWP_ACTION_CALLOUT_UNKNOWN_) && !(rec.flags & 0x10u)))
+            return ERROR_NOT_SUPPORTED;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;
         PendingChange ch = make_filter_change(FWPM_CHANGE_ADD_, rec);
@@ -4804,9 +4518,6 @@ static WINAPI DWORD tt_FwpmProviderContextDeleteById0(HANDLE engineHandle, UINT6
         bool found = false;
         for (auto it = db.provider_contexts.begin(); it != db.provider_contexts.end(); ++it) {
             if (it->provider_context_id == id) {
-                for (const auto &t : db.ipsec_tunnels)
-                    if (t.tunnel_key == it->key || (t.has_mm_policy && t.mm_policy_key == it->key))
-                        return FWP_E_IN_USE_;
                 for (const auto &f : db.filters)
                     if ((f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) && f.provider_context_key == it->key)
                         return FWP_E_IN_USE_;
@@ -4834,9 +4545,6 @@ static WINAPI DWORD tt_FwpmProviderContextDeleteByKey0(HANDLE engineHandle, cons
         SessionRec *s = nullptr;
         if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
         DbSnapshot &db = eng.write_db_locked(engineHandle);
-        for (const auto &t : db.ipsec_tunnels)
-            if (t.tunnel_key == k || (t.has_mm_policy && t.mm_policy_key == k))
-                return FWP_E_IN_USE_;
         for (const auto &f : db.filters)
             if ((f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) && f.provider_context_key == k)
                 return FWP_E_IN_USE_;
@@ -5194,170 +4902,54 @@ static WINAPI DWORD tt_FwpmIPsecTunnelAdd0(HANDLE engineHandle, UINT32 flags,
             return FWP_E_PROVIDER_CONTEXT_MISMATCH_;
     }
 
-    std::vector<ConditionRec> conds;
     if (numFilterConditions > 0) {
         size_t cbytes = 0;
         if (__builtin_mul_overflow((size_t)numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
             return FWP_E_INVALID_PARAMETER_;
         if (!tt_mem_readable(filterConditions, cbytes)) return FWP_E_INVALID_PARAMETER_;
         size_t payload = 0;
-        conds.reserve(numFilterConditions);
         for (UINT32 i = 0; i < numFilterConditions; i++) {
             FWPM_FILTER_CONDITION0_W fc = {};
             memcpy(&fc, filterConditions + i, sizeof fc);
             if (fc.matchType >= 13u) return FWP_E_INVALID_PARAMETER_;
-            ConditionRec cr;
-            cr.field_key = fc.fieldKey;
-            cr.match_type = fc.matchType;
+            ValueRec value;
             DWORD err = 0;
-            if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
-            payload += value_payload(cr.value);
+            if (!copy_cond_value_in(fc.conditionValue, value, err)) return err;
+            payload += value_payload(value);
             if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
-            conds.push_back(std::move(cr));
         }
     }
 
-    std::vector<DispatchedNotif> notifs;
-    {
-        FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
-        SessionRec *s = nullptr;
-        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-        bool is_dyn = (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
-        if (is_dyn && (tunnel_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
-        if (is_dyn && has_mm && (mm_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
-        HANDLE owner = is_dyn ? engineHandle : nullptr;
-        tunnel_pc.owner_session = owner;
-        if (has_mm) mm_pc.owner_session = owner;
-
-        DbSnapshot &db = eng.write_db_locked(engineHandle);
-        if (tunnel_pc.has_provider) {
-            const ProviderRec *p = find_provider(db, tunnel_pc.provider_key);
-            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
-            if (!lifetime_ok(p->owner_session, owner)) return FWP_E_LIFETIME_MISMATCH_;
-        }
-        if (has_mm && mm_pc.has_provider) {
-            const ProviderRec *p = find_provider(db, mm_pc.provider_key);
-            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
-            if (!lifetime_ok(p->owner_session, owner)) return FWP_E_LIFETIME_MISMATCH_;
-        }
-        if (is_zero_guid(tunnel_pc.key)) tunnel_pc.key = gen_guid(eng.guid_seq++);
-        if (find_provider_context(db, tunnel_pc.key)) return FWP_E_ALREADY_EXISTS_;
-        for (const auto &t : db.ipsec_tunnels) if (t.tunnel_key == tunnel_pc.key) return FWP_E_ALREADY_EXISTS_;
-        if (has_mm) {
-            if (is_zero_guid(mm_pc.key)) mm_pc.key = gen_guid(eng.guid_seq++);
-            if (mm_pc.key == tunnel_pc.key || find_provider_context(db, mm_pc.key)) return FWP_E_ALREADY_EXISTS_;
-        }
-
-        /* Create associated tunnel filter referencing tunnel_pc */
-        FilterRec tf;
-        tf.key = gen_guid(eng.guid_seq++);
-        tf.has_name = true;
-        tf.name = tunnel_pc.name;
-        tf.has_desc = tunnel_pc.has_desc;
-        tf.desc = tunnel_pc.desc;
-        tf.flags = FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_ |
-                   ((tunnel_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_) ? FWPM_FILTER_FLAG_PERSISTENT_ : 0u);
-        tf.has_provider = tunnel_pc.has_provider;
-        tf.provider_key = tunnel_pc.provider_key;
-        tf.layer_key = (tunnel_pc.tunnel_policy.endpoints.ipVersion == FWP_IP_VERSION_V6_)
-                       ? FWPM_LAYER_OUTBOUND_TRANSPORT_V6_GUID : FWPM_LAYER_OUTBOUND_IPPACKET_V4_GUID;
-        tf.sublayer_key = FWPM_SUBLAYER_UNIVERSAL_GUID;
-        tf.weight.type = FWP_EMPTY_;
-        tf.effective_weight = 0x0800000000000000ULL;
-        tf.conditions = std::move(conds);
-        tf.action_type = FWP_ACTION_PERMIT_;
-        tf.provider_context_key = tunnel_pc.key;
-        tf.filter_id = eng.next_filter_id++;
-        tf.sd = tunnel_pc.sd;
-        tf.owner_session = owner;
-
-        IpsecTunnelRec trec;
-        trec.tunnel_key = tunnel_pc.key;
-        trec.flags = flags;
-        trec.owner_session = owner;
-        trec.filter_keys.push_back(tf.key);
-
-        if (has_mm) {
-            mm_pc.provider_context_id = eng.next_provider_context_id++;
-            trec.has_mm_policy = true;
-            trec.mm_policy_key = mm_pc.key;
-            PendingChange ch_mm = make_pc_change(FWPM_CHANGE_ADD_, mm_pc);
-            db.provider_contexts.push_back(std::move(mm_pc));
-            eng.record_change_locked(engineHandle, ch_mm, notifs);
-        }
-        tunnel_pc.provider_context_id = eng.next_provider_context_id++;
-        PendingChange ch_tp = make_pc_change(FWPM_CHANGE_ADD_, tunnel_pc);
-        db.provider_contexts.push_back(std::move(tunnel_pc));
-        eng.record_change_locked(engineHandle, ch_tp, notifs);
-
-        PendingChange ch_f = make_filter_change(FWPM_CHANGE_ADD_, tf);
-        db.filters.push_back(std::move(tf));
-        eng.record_change_locked(engineHandle, ch_f, notifs);
-
-        db.ipsec_tunnels.push_back(std::move(trec));
+    FwpEngine &eng = engine();
+    tt::ScopedLock g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    bool is_dyn = (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
+    if (is_dyn && (tunnel_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
+    if (is_dyn && has_mm && (mm_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
+    HANDLE owner = is_dyn ? engineHandle : nullptr;
+    const DbSnapshot &db = eng.read_db_locked(engineHandle);
+    for (const ProviderContextRec *pc : { &tunnel_pc, &mm_pc }) {
+        if (!pc->has_provider) continue;
+        const ProviderRec *p = find_provider(db, pc->provider_key);
+        if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+        if (!lifetime_ok(p->owner_session, owner)) return FWP_E_LIFETIME_MISMATCH_;
     }
-    dispatch_notifs(notifs);
-    return 0;
+    if (find_provider_context(db, tunnel_pc.key)) return FWP_E_ALREADY_EXISTS_;
+    if (has_mm && (find_provider_context(db, mm_pc.key) || (mm_pc.key == tunnel_pc.key && !is_zero_guid(mm_pc.key))))
+        return FWP_E_ALREADY_EXISTS_;
+    return ERROR_NOT_SUPPORTED;
 }
 
 static WINAPI DWORD tt_FwpmIPsecTunnelDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
     GUID k = {};
     if (DWORD e = probe_read_struct(key, k)) return e;
-    std::vector<DispatchedNotif> notifs;
-    {
-        FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
-        SessionRec *s = nullptr;
-        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-        DbSnapshot &db = eng.write_db_locked(engineHandle);
-        auto tit = db.ipsec_tunnels.end();
-        for (auto it = db.ipsec_tunnels.begin(); it != db.ipsec_tunnels.end(); ++it) {
-            if (it->tunnel_key == k) { tit = it; break; }
-        }
-        if (tit == db.ipsec_tunnels.end()) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
-
-        /* Ensure no external filter outside this tunnel's own filters still references its provider contexts */
-        auto is_own_filter = [&](const GUID &fk) {
-            for (const auto &own : tit->filter_keys) if (own == fk) return true;
-            return false;
-        };
-        for (const auto &f : db.filters) {
-            if (!(f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) || is_own_filter(f.key)) continue;
-            if (f.provider_context_key == tit->tunnel_key ||
-                (tit->has_mm_policy && f.provider_context_key == tit->mm_policy_key))
-                return FWP_E_IN_USE_;
-        }
-
-        IpsecTunnelRec removed = std::move(*tit);
-        db.ipsec_tunnels.erase(tit);
-
-        for (const auto &fk : removed.filter_keys) {
-            for (auto fit = db.filters.begin(); fit != db.filters.end(); ++fit) {
-                if (fit->key == fk) {
-                    PendingChange ch = make_filter_change(FWPM_CHANGE_DELETE_, *fit);
-                    db.filters.erase(fit);
-                    eng.record_change_locked(engineHandle, ch, notifs);
-                    break;
-                }
-            }
-        }
-        auto erase_pc = [&](const GUID &pk) {
-            for (auto pit = db.provider_contexts.begin(); pit != db.provider_contexts.end(); ++pit) {
-                if (pit->key == pk) {
-                    PendingChange ch = make_pc_change(FWPM_CHANGE_DELETE_, *pit);
-                    db.provider_contexts.erase(pit);
-                    eng.record_change_locked(engineHandle, ch, notifs);
-                    break;
-                }
-            }
-        };
-        erase_pc(removed.tunnel_key);
-        if (removed.has_mm_policy) erase_pc(removed.mm_policy_key);
-    }
-    dispatch_notifs(notifs);
-    return 0;
+    FwpEngine &eng = engine();
+    tt::ScopedLock g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    return FWP_E_NOT_FOUND_;   /* (q1440.ipsec.FwpmIPsecTunnelDeleteByKey0.unknown) */
 }
 
 /* ---- FwpsOpenToken0 ---- */
@@ -5414,26 +5006,16 @@ static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DW
     return r;
 }
 
-/* ---- IPsec Statistics & SA Contexts ---- */
+/* ---- IPsec Statistics & SA Contexts: none can exist ---- */
 static WINAPI DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS0_W *ipsecStatistics)
 {
     if (DWORD e = probe_write_out(ipsecStatistics)) return e;
-    IPSEC_STATISTICS0_W st = {};
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
-        UINT32 active_sas = 0;
-        for (const auto &ctx : eng.sa_contexts) {
-            if (ctx.has_inbound) active_sas += ctx.inbound_bundle.sas.empty() ? 1u : (UINT32)ctx.inbound_bundle.sas.size();
-            if (ctx.has_outbound) active_sas += ctx.outbound_bundle.sas.empty() ? 1u : (UINT32)ctx.outbound_bundle.sas.size();
-        }
-        st.aggregateSaStatistics.activeSas = active_sas;
-        st.aggregateSaStatistics.totalSasAdded = eng.total_sas_added;
-        st.aggregateSaStatistics.totalSasDeleted = eng.total_sas_deleted;
-        st.aggregateSaStatistics.activeTunnels = (UINT32)eng.read_db_locked(engineHandle).ipsec_tunnels.size();
     }
-    memcpy(ipsecStatistics, &st, sizeof st);
+    memset(ipsecStatistics, 0, sizeof *ipsecStatistics);
     return 0;
 }
 
@@ -5447,92 +5029,39 @@ static WINAPI DWORD tt_IPsecSaContextCreate0(HANDLE engineHandle, const IPSEC_TR
     if (tr.ipVersion != FWP_IP_VERSION_V4_ && tr.ipVersion != FWP_IP_VERSION_V6_) return FWP_E_INVALID_PARAMETER_;
     if (tr.trafficType >= IPSEC_TRAFFIC_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
 
-    UINT64 assigned_id = 0;
-    UINT64 assigned_fid = 0;
-    {
-        FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
-        SessionRec *s = eng.find_session_locked(engineHandle);
-        if (!s) return FwpEngine::invalid_engine_err(engineHandle);
-        if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
-        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
-        SaContextRec rec;
-        rec.sa_context_id = eng.next_sa_context_id++;
-        rec.outbound_traffic = tr;
-        rec.inbound_filter_id = eng.next_filter_id++;
-        assigned_id = rec.sa_context_id;
-        assigned_fid = rec.inbound_filter_id;
-        eng.sa_contexts.push_back(std::move(rec));
-    }
-    memcpy(id, &assigned_id, sizeof assigned_id);
-    if (inboundFilterId) memcpy(inboundFilterId, &assigned_fid, sizeof assigned_fid);
-    return 0;
-}
-
-static WINAPI DWORD tt_IPsecSaContextAddInbound0(HANDLE engineHandle, UINT64 id, const IPSEC_SA_BUNDLE0_W *inboundBundle)
-{
-    SaBundleRec bundle;
-    if (DWORD e = copy_sa_bundle_in(inboundBundle, bundle)) return e;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FwpEngine::invalid_engine_err(engineHandle);
     if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
-    for (auto &ctx : eng.sa_contexts) {
-        if (ctx.sa_context_id == id) {
-            if (ctx.outbound_traffic.ipVersion != bundle.ip_version) return FWP_E_TRAFFIC_MISMATCH_;
-            if (ctx.has_inbound) return FWP_E_INCOMPATIBLE_SA_STATE_;
-            UINT32 cnt = bundle.sas.empty() ? 1u : (UINT32)bundle.sas.size();
-            ctx.inbound_bundle = std::move(bundle);
-            ctx.has_inbound = true;
-            eng.total_sas_added += cnt;
-            return 0;
-        }
-    }
-    return FWP_E_NOT_FOUND_;
+    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
+    return ERROR_NOT_SUPPORTED;
+}
+
+/* IPsecSaContextCreate0 refuses, so every id is unknown */
+static DWORD unknown_sa_context(HANDLE engineHandle)
+{
+    FwpEngine &eng = engine();
+    tt::ScopedLock g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
+    return s->in_txn ? FWP_E_TXN_IN_PROGRESS_ : FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IPsecSaContextAddInbound0(HANDLE engineHandle, UINT64, const IPSEC_SA_BUNDLE0_W *inboundBundle)
+{
+    if (DWORD e = check_sa_bundle(inboundBundle)) return e;
+    return unknown_sa_context(engineHandle);
 }
 
 static WINAPI DWORD tt_IPsecSaContextAddOutbound0(HANDLE engineHandle, UINT64 id, const IPSEC_SA_BUNDLE0_W *outboundBundle)
 {
-    SaBundleRec bundle;
-    if (DWORD e = copy_sa_bundle_in(outboundBundle, bundle)) return e;
-    FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
-    if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
-    for (auto &ctx : eng.sa_contexts) {
-        if (ctx.sa_context_id == id) {
-            if (ctx.outbound_traffic.ipVersion != bundle.ip_version) return FWP_E_TRAFFIC_MISMATCH_;
-            if (ctx.has_outbound) return FWP_E_INCOMPATIBLE_SA_STATE_;
-            UINT32 cnt = bundle.sas.empty() ? 1u : (UINT32)bundle.sas.size();
-            ctx.outbound_bundle = std::move(bundle);
-            ctx.has_outbound = true;
-            eng.total_sas_added += cnt;
-            return 0;
-        }
-    }
-    return FWP_E_NOT_FOUND_;
+    return tt_IPsecSaContextAddInbound0(engineHandle, id, outboundBundle);
 }
 
-static WINAPI DWORD tt_IPsecSaContextDeleteById0(HANDLE engineHandle, UINT64 id)
+static WINAPI DWORD tt_IPsecSaContextDeleteById0(HANDLE engineHandle, UINT64)
 {
-    FwpEngine &eng = engine();
-    tt::ScopedLock g(eng.lock);
-    SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FwpEngine::invalid_engine_err(engineHandle);
-    if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
-    for (auto it = eng.sa_contexts.begin(); it != eng.sa_contexts.end(); ++it) {
-        if (it->sa_context_id == id) {
-            UINT32 cnt = 0;
-            if (it->has_inbound) cnt += it->inbound_bundle.sas.empty() ? 1u : (UINT32)it->inbound_bundle.sas.size();
-            if (it->has_outbound) cnt += it->outbound_bundle.sas.empty() ? 1u : (UINT32)it->outbound_bundle.sas.size();
-            eng.total_sas_deleted += cnt;
-            eng.sa_contexts.erase(it);
-            return 0;
-        }
-    }
-    return FWP_E_NOT_FOUND_;
+    return unknown_sa_context(engineHandle);
 }
 
 static WINAPI DWORD tt_IPsecSaContextCreateEnumHandle0(HANDLE engineHandle,
@@ -5554,14 +5083,7 @@ static WINAPI DWORD tt_IPsecSaContextCreateEnumHandle0(HANDLE engineHandle,
         };
         if (!valid_sub(local_sub.type) || !valid_sub(remote_sub.type)) return FWP_E_INVALID_PARAMETER_;
     }
-    return create_enum(engineHandle, ENUM_IPSEC_SA_CONTEXT, enumHandle, [&](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
-        for (const auto &ctx : eng.sa_contexts) {
-            const auto &tr = ctx.outbound_traffic;
-            if (!sa_addr_matches_subnet(tr.ipVersion, tr.localV4Address, tr.localV6Address, local_sub)) continue;
-            if (!sa_addr_matches_subnet(tr.ipVersion, tr.remoteV4Address, tr.remoteV6Address, remote_sub)) continue;
-            er.sa_contexts.push_back(ctx);
-        }
-    });
+    return create_enum(engineHandle, ENUM_IPSEC_SA_CONTEXT, enumHandle, [](FwpEngine &, const DbSnapshot &, EnumRec &) {});
 }
 
 static WINAPI DWORD tt_IPsecSaContextEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -5571,14 +5093,7 @@ static WINAPI DWORD tt_IPsecSaContextEnum0(HANDLE engineHandle, HANDLE enumHandl
     if (DWORD e = probe_write_out(numEntriesReturned)) return e;
     return generic_enum_next(engineHandle, enumHandle, ENUM_IPSEC_SA_CONTEXT, numEntriesRequested,
         (void ***)entries, numEntriesReturned,
-        [](EnumRec &er, UINT32 req, void ***out, UINT32 *got) -> DWORD {
-            size_t rem = er.sa_contexts.size() - er.pos;
-            size_t n = std::min<size_t>(req, rem);
-            if (!n) return 0;
-            DWORD err = marshal_enum_batch(er.sa_contexts, er.pos, n, (IPSEC_SA_CONTEXT0_W ***)out, write_sa_context);
-            if (!err) { er.pos += n; *got = (UINT32)n; }
-            return err;
-        });
+        [](EnumRec &, UINT32, void ***, UINT32 *) -> DWORD { return 0; });
 }
 
 static WINAPI DWORD tt_IPsecSaContextDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
@@ -5591,41 +5106,22 @@ static WINAPI DWORD tt_IPsecSaContextExpire0(HANDLE engineHandle, UINT64 id)
     return tt_IPsecSaContextDeleteById0(engineHandle, id);
 }
 
-static WINAPI DWORD tt_IPsecSaContextGetById0(HANDLE engineHandle, UINT64 id, IPSEC_SA_CONTEXT0_W **saContext)
+static WINAPI DWORD tt_IPsecSaContextGetById0(HANDLE engineHandle, UINT64, IPSEC_SA_CONTEXT0_W **saContext)
 {
     if (DWORD e = probe_write_out(saContext)) return e;
     *saContext = nullptr;
-    SaContextRec found;
-    bool ok = false;
-    {
-        FwpEngine &eng = engine();
-        tt::ScopedLock g(eng.lock);
-        if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
-        for (const auto &ctx : eng.sa_contexts) {
-            if (ctx.sa_context_id == id) { found = ctx; ok = true; break; }
-        }
-    }
-    if (!ok) return FWP_E_NOT_FOUND_;
-    return marshal_single(found, saContext, write_sa_context);
+    FwpEngine &eng = engine();
+    tt::ScopedLock g(eng.lock);
+    return eng.find_session_locked(engineHandle) ? FWP_E_NOT_FOUND_ : FwpEngine::invalid_engine_err(engineHandle);
 }
 
-static WINAPI DWORD tt_IPsecSaContextGetSpi0(HANDLE engineHandle, UINT64 id, const void *getSpi, UINT32 *inboundSpi)
+static WINAPI DWORD tt_IPsecSaContextGetSpi0(HANDLE engineHandle, UINT64, const void *getSpi, UINT32 *inboundSpi)
 {
     if (!getSpi || !tt_mem_readable(getSpi, sizeof(UINT32) * 4)) return FWP_E_INVALID_PARAMETER_;
     if (DWORD e = probe_write_out(inboundSpi)) return e;
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
-    for (const auto &ctx : eng.sa_contexts) {
-        if (ctx.sa_context_id == id) {
-            static std::atomic<UINT32> spi_seq{ 0x1000u };
-            UINT32 spi = spi_seq.fetch_add(1, std::memory_order_relaxed);
-            if (spi < 256u) spi = 256u;
-            *inboundSpi = spi;
-            return 0;
-        }
-    }
-    return FWP_E_NOT_FOUND_;
+    return eng.find_session_locked(engineHandle) ? FWP_E_NOT_FOUND_ : FwpEngine::invalid_engine_err(engineHandle);
 }
 
 static WINAPI DWORD tt_IPsecSaCreateEnumHandle0(HANDLE engineHandle, const void *enumTemplate, HANDLE *enumHandle)
@@ -5682,7 +5178,7 @@ static WINAPI DWORD tt_IPsecKeyModuleAdd0(HANDLE engineHandle, const void *keyMo
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
-    return 0;
+    return ERROR_NOT_SUPPORTED;
 }
 
 static WINAPI DWORD tt_IPsecKeyModuleDelete0(HANDLE engineHandle, const void *keyModuleId)
@@ -5700,7 +5196,7 @@ static WINAPI DWORD tt_IPsecKeyModuleCompleteAcquire0(HANDLE engineHandle, UINT6
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
-    return 0;
+    return ERROR_NOT_SUPPORTED;
 }
 
 /* ---- IKEEXT APIs ---- */
@@ -5955,15 +5451,40 @@ static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *repl
 
 /* ---- Winsock Secure Socket Extensions (hosted by fwpuclnt.dll) ---- */
 
+/* 'c' a connected stream socket, 's' another stream socket, 'd' a datagram socket, 0 no socket (with the error set) */
+static char socket_kind(ULONG_PTR sock)
+{
+    using sockopt_t = int (WINAPI *)(ULONG_PTR, int, int, void *, int *);
+    using peer_t = int (WINAPI *)(ULONG_PTR, void *, int *);
+    static void *opt_slot, *peer_slot;
+    const DWORD before = tt_get_last_error();
+    int type = 0, len = sizeof type;
+    if (((sockopt_t)tt_cached_builtin(&opt_slot, "ws2_32", "getsockopt"))(sock, 0xFFFF /* SOL_SOCKET */, 0x1008 /* SO_TYPE */, &type, &len)) return 0;
+    alignas(8) BYTE peer[128];
+    len = sizeof peer;
+    const char kind = type != 1 /* SOCK_STREAM */ ? 'd' : ((peer_t)tt_cached_builtin(&peer_slot, "ws2_32", "getpeername"))(sock, peer, &len) ? 's' : 'c';
+    tt_set_last_error(before);
+    return kind;
+}
+static int socket_error(DWORD e) { tt_set_last_error(e); return -1; }
+
+/* As Windows 11 26100 without any IPsec policy (q1440.sock.*): the default settings are taken, the traffic stays clear text also with
+ * SOCKET_SETTINGS_GUARANTEE_ENCRYPTION, and WSAQuerySocketSecurity says so (flags 0) */
 static WINAPI int tt_WSASetSocketSecurity(ULONG_PTR sock, const void *secSettings, ULONG secSettingsLen,
                                           void *overlapped, void *completionRoutine)
 {
-    (void)overlapped; (void)completionRoutine;
-    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
-    if (secSettings && secSettingsLen && !tt_mem_readable(secSettings, secSettingsLen)) {
-        tt_set_last_error(10014 /* WSAEFAULT */);
-        return -1;
+    (void)overlapped; (void)completionRoutine;   /* it is finished at once */
+    struct { UINT32 protocol, flags; } settings = {};   /* SOCKET_SECURITY_SETTINGS */
+    if (secSettings) {
+        if (secSettingsLen < sizeof settings) return socket_error(10040 /* WSAEMSGSIZE */);
+        if (!tt_peek_copy(&settings, secSettings, sizeof settings)) return socket_error(10014 /* WSAEFAULT */);
     }
+    const char kind = socket_kind(sock);
+    if (!kind) return -1;
+    if (settings.protocol > 2 /* SOCKET_SECURITY_PROTOCOL_IPSEC2 */ || settings.flags & ~3u) return socket_error(10022 /* WSAEINVAL */);
+    if (kind == 'c') return socket_error(10056 /* WSAEISCONN */);
+    if (settings.protocol) /* IPsec by name, which there is not (docs/UNSUPPORTED.md); the short structure is recorded */
+        return socket_error(secSettingsLen < 88 /* sizeof(SOCKET_SECURITY_SETTINGS_IPSEC) */ ? 10040 : 10045 /* WSAEOPNOTSUPP */);
     return 0;
 }
 
@@ -5980,17 +5501,17 @@ static WINAPI int tt_WSAQuerySocketSecurity(ULONG_PTR sock, const void *tmpl, UL
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
+    if (socket_kind(sock) == 'd') { *infoLen = 0; return socket_error(10040 /* WSAEMSGSIZE */); }   /* (only streams have it) */
     constexpr ULONG MIN_INFO = 24; /* sizeof(SOCKET_SECURITY_QUERY_INFO) == 24 on both x64 and i386 */
     if (!info || *infoLen < MIN_INFO) {
         *infoLen = MIN_INFO;
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return -1;
+        return socket_error(10040 /* WSAEMSGSIZE */);
     }
     if (!tt_mem_writable(info, MIN_INFO)) {
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    memset(info, 0, MIN_INFO);
+    memset(info, 0, MIN_INFO);   /* shortcut: after a set call and connect Windows has protocol 2 here, with flags 0 all the same */
     *infoLen = MIN_INFO;
     return 0;
 }
@@ -5999,12 +5520,13 @@ static WINAPI int tt_WSASetSocketPeerTargetName(ULONG_PTR sock, const void *peer
                                                 void *overlapped, void *completionRoutine)
 {
     (void)overlapped; (void)completionRoutine;
-    if (sock == (ULONG_PTR)-1) { tt_set_last_error(10038 /* WSAENOTSOCK */); return -1; }
     if (!peerTargetName || !peerTargetNameLen || !tt_mem_readable(peerTargetName, peerTargetNameLen)) {
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    return 0;
+    const char kind = socket_kind(sock);
+    if (!kind) return -1;
+    return kind == 'd' ? 0 : socket_error(kind == 'c' ? 10056 /* WSAEISCONN */ : 10022 /* WSAEINVAL */);
 }
 
 static WINAPI int tt_WSADeleteSocketPeerTargetName(ULONG_PTR sock, const void *peerAddr, ULONG peerAddrLen,
@@ -6026,8 +5548,7 @@ static WINAPI int tt_WSAImpersonateSocketPeer(ULONG_PTR sock, const void *peerAd
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
-    return -1;
+    return socket_error(10022 /* WSAEINVAL: no secured connection */);
 }
 
 static WINAPI int tt_WSARevertImpersonation(void)
@@ -6146,7 +5667,7 @@ static WINAPI DWORD tt_WfpGetV4TransportSaSelectors(void *a1, void *a2, void *a3
     FwpEngine &eng = engine();
     tt::ScopedLock g(eng.lock);
     if (!eng.find_session_locked((HANDLE)a1)) return FWP_E_INVALID_PARAMETER_;
-    return eng.sa_contexts.empty() ? FWP_E_NOT_FOUND_ : 0u;
+    return FWP_E_NOT_FOUND_;
 }
 
 static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
@@ -6297,23 +5818,34 @@ static WINAPI DWORD tt_FwpmFilterCreatePreciseEnumHandle(HANDLE eng, const void 
 static WINAPI DWORD tt_FwpmGetSidFromOnlineId0(const WCHAR *id, void **sid)
 { (void)id; if (!sid || !tt_mem_writable(sid, sizeof *sid)) return FWP_E_NULL_POINTER_; *sid = nullptr; return FWP_E_NOT_FOUND_; }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelAddConditions0(HANDLE eng, UINT64 id, UINT32 a3, const void *a4, UINT32 a5, const void *a6)
-{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelAddInterfaceToCompartment0(HANDLE eng, UINT32 comp, UINT64 *luid)
-{ (void)comp; (void)luid; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)comp; (void)luid; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelGetInterfaceForCompartment0(HANDLE eng, UINT32 comp, UINT64 *luid)
 { (void)comp; if (luid && tt_mem_writable(luid, sizeof *luid)) *luid = 0; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelRemoveConditions0(HANDLE eng, UINT64 id, UINT32 a3, const void *a4, UINT32 a5, const void *a6)
 { (void)id; (void)a3; (void)a4; (void)a5; (void)a6; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_FwpmIPsecS2STunnelRemoveInterfaceFromCompartment0(HANDLE eng, UINT32 comp)
 { (void)comp; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
-static WINAPI DWORD tt_FwpmIPsecTunnelAdd1(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
-{ (void)key; return tt_FwpmIPsecTunnelAdd0(eng, flags, (const FWPM_PROVIDER_CONTEXT0_W *)mm, (const FWPM_PROVIDER_CONTEXT0_W *)qm, n, (const FWPM_FILTER_CONDITION0_W *)conds, sd); }
+/* the later versions have another policy layout behind the same provider context, so only the common part is checked */
+static WINAPI DWORD tt_FwpmIPsecTunnelAdd1(HANDLE eng, UINT32, const void *, const void *qm, UINT32 n, const void *conds, const GUID *, void *)
+{
+    FWPM_PROVIDER_CONTEXT0_W pc = {};
+    if (n && !conds) return FWP_E_NULL_POINTER_;
+    if (DWORD e = probe_read_struct((const FWPM_PROVIDER_CONTEXT0_W *)qm, pc)) return e;
+    if (!pc.displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
+    FwpEngine &e = engine();
+    tt::ScopedLock g(e.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = e.check_writable_locked(eng, &s)) return werr;
+    return ERROR_NOT_SUPPORTED;
+}
 static WINAPI DWORD tt_FwpmIPsecTunnelAdd2(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
 { return tt_FwpmIPsecTunnelAdd1(eng, flags, mm, qm, n, conds, key, sd); }
 static WINAPI DWORD tt_FwpmIPsecTunnelAdd3(HANDLE eng, UINT32 flags, const void *mm, const void *qm, UINT32 n, const void *conds, const GUID *key, void *sd)
 { return tt_FwpmIPsecTunnelAdd1(eng, flags, mm, qm, n, conds, key, sd); }
 static WINAPI DWORD tt_FwpmIPsecTunnelAddConditions0(HANDLE eng, UINT64 id, UINT32 n, const void *conds)
-{ (void)id; (void)n; (void)conds; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)id; (void)n; (void)conds; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 
 /* ---- 3. FwpmNetEvent* / ProviderContext1..3 / SystemPorts / vSwitch (35) ---- */
 static WINAPI DWORD tt_FwpmNetEventCreateEnumHandleEx(HANDLE eng, const void *tmpl, UINT32 flags, HANDLE *eh)
@@ -6469,41 +6001,24 @@ static WINAPI DWORD tt_IPsecGetStatistics1(HANDLE eng, void *stats)
 {
     constexpr size_t IPSEC_STATISTICS1_SZ = 216;
     if (!stats || !tt_mem_writable(stats, IPSEC_STATISTICS1_SZ)) return FWP_E_NULL_POINTER_;
-    BYTE buf[IPSEC_STATISTICS1_SZ] = {};
-    {
-        FwpEngine &e = engine();
-        tt::ScopedLock g(e.lock);
-        if (!e.find_session_locked(eng)) return FwpEngine::invalid_engine_err(eng);
-        UINT32 active_sas = 0;
-        for (const auto &ctx : e.sa_contexts) {
-            if (ctx.has_inbound) active_sas += ctx.inbound_bundle.sas.empty() ? 1u : (UINT32)ctx.inbound_bundle.sas.size();
-            if (ctx.has_outbound) active_sas += ctx.outbound_bundle.sas.empty() ? 1u : (UINT32)ctx.outbound_bundle.sas.size();
-        }
-        /* IPSEC_AGGREGATE_SA_STATISTICS1 begins at offset 0 of IPSEC_STATISTICS1. */
-        IPSEC_AGGREGATE_SA_STATISTICS0_W agg = {};
-        agg.activeSas = active_sas;
-        agg.totalSasAdded = e.total_sas_added;
-        agg.totalSasDeleted = e.total_sas_deleted;
-        agg.activeTunnels = (UINT32)e.read_db_locked(eng).ipsec_tunnels.size();
-        memcpy(buf, &agg, sizeof agg);
-    }
-    memcpy(stats, buf, IPSEC_STATISTICS1_SZ);
+    if (!wfp_has_session(eng)) return FwpEngine::invalid_engine_err(eng);
+    memset(stats, 0, IPSEC_STATISTICS1_SZ);
     return 0;
 }
 static WINAPI DWORD tt_IPsecKeyDictationCheck0(HANDLE eng, const void *a2, const void *a3, UINT32 *a4)
 { (void)a2; (void)a3; if (a4 && tt_mem_writable(a4, sizeof *a4)) *a4 = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagerAddAndRegister0(HANDLE eng, const void *km, void *sd, HANDLE *out)
-{ (void)km; (void)sd; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(10); return 0; }
+{ (void)km; (void)sd; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagerGetSecurityInfoByKey0(HANDLE eng, const GUID *key, UINT32 si, void **so, void **sg, void **dacl, void **sacl, void **sd)
 { (void)key; return tt_FwpmEngineGetSecurityInfo0(eng, si, so, sg, dacl, sacl, sd); }
 static WINAPI DWORD tt_IPsecKeyManagerSetSecurityInfoByKey0(HANDLE eng, const GUID *key, UINT32 si, void *so, void *sg, void *dacl, void *sacl)
 { (void)key; (void)si; (void)so; (void)sg; (void)dacl; (void)sacl; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagerUnregisterAndDelete0(HANDLE eng, HANDLE km)
-{ if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(km, 10) ? 0 : ERROR_INVALID_HANDLE; }
+{ (void)km; return wfp_has_session(eng) ? ERROR_INVALID_HANDLE : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyManagersGet0(HANDLE eng, void ***entries, UINT32 *num)
 { if (!entries || !tt_mem_writable(entries, sizeof *entries) || !num || !tt_mem_writable(num, sizeof *num)) return FWP_E_NULL_POINTER_; *entries = nullptr; *num = 0; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyModuleUpdateAcquire0(HANDLE eng, UINT64 id, const void *a3, UINT32 a4)
-{ (void)id; (void)a3; (void)a4; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)id; (void)a3; (void)a4; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecKeyNotification0(HANDLE eng, const void *a2, const void *a3)
 { (void)a2; (void)a3; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
 
@@ -6515,8 +6030,8 @@ static WINAPI DWORD tt_IPsecSaContextAddOutbound1(HANDLE eng, UINT64 id, const v
 { return tt_IPsecSaContextAddOutbound0(eng, id, (const IPSEC_SA_BUNDLE0_W *)bundle); }
 static WINAPI DWORD tt_IPsecSaContextAddOutboundAndTrackConnection(HANDLE eng, UINT64 id, const void *bundle, UINT32 a4, void *a5, void *a6)
 { (void)a4; (void)a5; (void)a6; return tt_IPsecSaContextAddOutbound0(eng, id, (const IPSEC_SA_BUNDLE0_W *)bundle); }
-static WINAPI DWORD tt_IPsecSaContextCreate1(HANDLE eng, const void *tr, UINT64 *in_flt, UINT32 flags, UINT64 *id)
-{ (void)flags; return tt_IPsecSaContextCreate0(eng, (const IPSEC_TRAFFIC0_W *)tr, in_flt, id); }
+static WINAPI DWORD tt_IPsecSaContextCreate1(HANDLE eng, const void *tr, const void *virtual_if, UINT64 *in_flt, UINT64 *id)
+{ if (virtual_if && !tt_mem_readable(virtual_if, 2 * sizeof(UINT64))) return FWP_E_INVALID_PARAMETER_; return tt_IPsecSaContextCreate0(eng, (const IPSEC_TRAFFIC0_W *)tr, in_flt, id); }
 static WINAPI DWORD tt_IPsecSaContextEnum1(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 {
     (void)req;
@@ -6541,7 +6056,7 @@ static WINAPI DWORD tt_IPsecSaContextGetById1(HANDLE eng, UINT64 id, void **out)
 static WINAPI DWORD tt_IPsecSaContextGetSpi1(HANDLE eng, UINT64 id, const void *get_spi, UINT32 *spi)
 { return tt_IPsecSaContextGetSpi0(eng, id, get_spi, spi); }
 static WINAPI DWORD tt_IPsecSaContextSetSpi0(HANDLE eng, UINT64 id, const void *get_spi, UINT32 spi)
-{ (void)id; (void)get_spi; (void)spi; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)id; (void)get_spi; (void)spi; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecSaContextSubscribe0(HANDLE eng, const void *sub, void *cb, void *ctx, HANDLE *out)
 { (void)sub; (void)cb; (void)ctx; if (!out || !tt_mem_writable(out, sizeof *out)) return FWP_E_NULL_POINTER_; *out = nullptr; if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); *out = wfp_ext_alloc(11); return 0; }
 static WINAPI DWORD tt_IPsecSaContextSubscriptionsGet0(HANDLE eng, void ***entries, UINT32 *num)
@@ -6549,7 +6064,7 @@ static WINAPI DWORD tt_IPsecSaContextSubscriptionsGet0(HANDLE eng, void ***entri
 static WINAPI DWORD tt_IPsecSaContextUnsubscribe0(HANDLE eng, HANDLE sub)
 { if (!wfp_has_session(eng)) return wfp_ext_session_err(eng); return wfp_ext_free(sub, 11) ? 0 : ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_IPsecSaContextUpdate0(HANDLE eng, UINT64 id, const void *params)
-{ (void)id; (void)params; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)id; (void)params; return wfp_has_session(eng) ? FWP_E_NOT_FOUND_ : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IPsecSaEnum1(HANDLE eng, HANDLE eh, UINT32 req, void ***entries, UINT32 *num)
 { return tt_IPsecSaEnum0(eng, eh, req, entries, num); }
 
@@ -6570,9 +6085,9 @@ static WINAPI DWORD tt_IkeextSaGetById1(HANDLE eng, UINT64 id, const GUID *sa_ct
 static WINAPI DWORD tt_IkeextSaGetById2(HANDLE eng, UINT64 id, const GUID *sa_ctx, void **out)
 { (void)sa_ctx; return tt_IkeextSaGetById0(eng, id, out); }
 static WINAPI DWORD tt_IkeextSaUpdateAdditionalAddressesByTunnelId0(HANDLE eng, UINT64 tid, UINT32 flags, const void *addrs, void *r5)
-{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 static WINAPI DWORD tt_IkeextSaUpdatePreferredAddressesByTunnelId0(HANDLE eng, UINT64 tid, UINT32 flags, const void *addrs, void *r5)
-{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? 0 : wfp_ext_session_err(eng); }
+{ (void)tid; (void)flags; (void)addrs; (void)r5; return wfp_has_session(eng) ? ERROR_NOT_SUPPORTED : wfp_ext_session_err(eng); }
 
 /* ---- 6. NamespaceCallout / WfpDP / WfpRIO* (18) ---- */
 static WINAPI DWORD tt_NamespaceCallout(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return 0; }

@@ -323,6 +323,9 @@ str new_guid()
 
 const char *const NO_MATCH = "No rules match the specified criteria.\n\n";
 
+/* what would block traffic: nothing here does, so nothing is stored (docs/UNSUPPORTED.md) */
+int refuse_block() { say("\nThe request is not supported.\n\n"); return 1; }
+
 int rule_add(const Args &a)
 {
     if (!a.bare.empty()) { usage_error(); return 1; }
@@ -337,6 +340,7 @@ int rule_add(const Args &a)
     Rule r;
     if (!apply_fields(r, a, true)) return 1;
     if (r.name.empty() || ieq(r.name, "all")) { say("\nThe rule name \"all\" is reserved and cannot be used.\n\n"); return 1; }
+    if (r.action == "Block") return refuse_block();
     HANDLE k = reg_open(RULES_KEY, true);
     if (!k) { say("An error occurred while attempting to contact the Windows Defender Firewall service. Make sure that the service is running and try your request again.\n\n"); return 1; }
     reg_set_sz(k, new_guid(), rule_to_string(r));
@@ -366,19 +370,19 @@ int rule_set(const std::vector<str> &args, size_t from)
     while (nw < args.size() && !ieq(args[nw], "new")) nw++;
     Args filter = parse(args, from, nw), changes = parse(args, nw < args.size() ? nw + 1 : nw, args.size());
     if (!filter.get("name") || nw >= args.size() || changes.kv.empty() || !filter.bare.empty() || !changes.bare.empty()) { usage_error(); return 1; }
-    std::vector<Rule> rules = load_rules();
-    HANDLE k = reg_open(RULES_KEY, true);
-    int updated = 0;
-    for (auto &r : rules) {
+    std::vector<Rule> updated;
+    for (auto &r : load_rules()) {
         if (!matches(r, filter)) continue;
         Rule c = r;
-        if (!apply_fields(c, changes, false)) { reg_close(k); return 1; }
-        reg_set_sz(k, r.id, rule_to_string(c));
-        updated++;
+        if (!apply_fields(c, changes, false)) return 1;
+        if (ieq(c.action, "Block") && (!ieq(r.action, "Block") || (c.active && !r.active))) return refuse_block();
+        updated.push_back(c);
     }
+    if (updated.empty()) { say(str("\n") + NO_MATCH); return 1; }
+    HANDLE k = reg_open(RULES_KEY, true);
+    for (auto &c : updated) reg_set_sz(k, c.id, rule_to_string(c));
     reg_close(k);
-    if (!updated) { say(str("\n") + NO_MATCH); return 1; }
-    say("\nUpdated " + std::to_string(updated) + " rule(s).\nOk.\n\n");
+    say("\nUpdated " + std::to_string(updated.size()) + " rule(s).\nOk.\n\n");
     return 0;
 }
 
@@ -465,6 +469,8 @@ int advfirewall_set(const std::vector<str> &a, size_t i)
         say("Ok.\n\n");
         return 0;
     }
+    if (i + 2 < a.size() && word(a[i + 1], "firewallpolicy") && (lower(a[i + 2]).find("blockoutbound") != str::npos || lower(a[i + 2]).find("blockinboundalways") != str::npos))
+        return refuse_block();
     /* firewallpolicy, logging, settings: accepted (nothing to enforce) */
     if (i + 2 < a.size() && (word(a[i + 1], "firewallpolicy") || word(a[i + 1], "logging") || word(a[i + 1], "settings"))) { say("Ok.\n\n"); return 0; }
     usage_error();
@@ -550,6 +556,9 @@ int legacy_firewall(const std::vector<str> &a, size_t i)
     if (set && word(a[i + 1], "opmode")) {
         str mode; if (const str *v = p.get("mode")) mode = *v; else if (!p.bare.empty()) mode = p.bare[0];
         if (!ieq(mode, "enable") && !ieq(mode, "disable")) { usage_error(); return 1; }
+        const str *ex = p.get("exceptions");
+        if (!ex && p.bare.size() > 1) ex = &p.bare[1];
+        if (ex && ieq(*ex, "disable")) return refuse_block();
         for (auto &pf : PROFILES) { HANDLE k = reg_open((str(POLICY_KEY) + "\\" + pf.key).c_str(), true); reg_set_dword(k, "EnableFirewall", ieq(mode, "enable")); reg_close(k); }
         deprecated_notice();
         say("Ok.\n\n");

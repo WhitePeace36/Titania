@@ -12,6 +12,7 @@
 #include "util/filetime.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
+DWORD tt_tls_revocation(const std::vector<std::string> &ders);   /* src/crypt_chain.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <arpa/inet.h>
@@ -986,7 +987,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;
-            r->headers_done = true; r->sent = true;
+            r->headers_done = true; r->sent = true; r->cut_short = true;
             pthread_cond_broadcast(&r->cv);
             pthread_mutex_unlock(&r->mu);
             return 0;
@@ -1013,8 +1014,15 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
             bool from_https = eff ? !strncasecmp(eff, "https:", 6) : x->seen_https;
             if (from_https && !r->https_to_http && !strncasecmp(loc.c_str(), "http:", 5)) {
-                r->err = TT_HTTP_HTTPS_TO_HTTP;
-                r->errtext = "HTTPS to HTTP redirect blocked";
+                if (r->refused_is_answer) {
+                    /* shortcut: without its body, which libcurl does not hand out once it wants to follow */
+                    if (eff) r->effective_url = eff;
+                    r->headers_done = true; r->sent = true; r->cut_short = true;
+                    pthread_cond_broadcast(&r->cv);
+                } else {
+                    r->err = TT_HTTP_HTTPS_TO_HTTP;
+                    r->errtext = "HTTPS to HTTP redirect blocked";
+                }
                 pthread_mutex_unlock(&r->mu);
                 return 0;
             }
@@ -1197,11 +1205,22 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
     curl_tlssessioninfo *ti = nullptr;   /* internals: the connection's SSL, null on plain http */
     if (r->websocket)   /* for tt_ws_take: no longer to be had after the transfer */
         cu.easy_setopt(x->h, CURLOPT_PRIVATE, cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->backend == CURLSSLBACKEND_OPENSSL ? ti->internals : nullptr);
-    if (r->want_tls && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
+    if ((r->want_tls || r->check_revocation) && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
         /* shortcut: other TLS backends (GnuTLS, ...) report no peer; add theirs (gnutls_certificate_get_peers) when such a libcurl matters */
         if (ti->backend == CURLSSLBACKEND_OPENSSL && ossl_ready_peer()) ossl_peer(ti->internals, t);
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
+    }
+    /* shortcut: asked again for every request on a kept connection (a chain, the list from the disk cache); once per connection when that shows */
+    if (r->check_revocation && ((ti && ti->internals) || (eff && !strncasecmp(eff, "https:", 6)))) {
+        DWORD e = tt_tls_revocation(t.certs);
+        if (e && !(r->revocation_offline_ok && e == 0x80092013u /* CRYPT_E_REVOCATION_OFFLINE */)) {
+            pthread_mutex_lock(&r->mu);
+            r->err = e == 0x80092010u /* CRYPT_E_REVOKED */ ? TT_HTTP_CERT_REVOKED : TT_HTTP_CERT_REV_UNKNOWN;
+            r->errtext = e == 0x80092010u ? "certificate revoked" : "revocation of the certificate unknown";
+            pthread_mutex_unlock(&r->mu);
+            return 1 /* CURL_PREREQFUNC_ABORT */;
+        }
     }
     pthread_mutex_lock(&r->mu);
     r->conn_info = std::move(ci);
@@ -1219,7 +1238,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
-    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && (r->auth & 0x10000000u) && r->status == 401 && r->headers_done) return TT_HTTP_OK;
+    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && r->cut_short) return TT_HTTP_OK;
     if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
@@ -1287,7 +1306,16 @@ EasyPool &easy_pool() { static EasyPool *p = new EasyPool; return *p; }
 unsigned ossl_sync_trust()
 {
     unsigned raw = tt_tls_trust_generation();
-    if (!ossl_ready()) return raw;
+    if (!ossl_ready()) {
+        /* another TLS library: it cannot be told what Windows disallows, so the transfer needs to know whether there is anything */
+        static std::atomic<unsigned> seen{ ~0u };
+        if (seen.exchange(raw) != raw) {
+            std::vector<std::string> roots, disallowed;
+            tt_tls_get_trust_ders(roots, disallowed);
+            ossl_trust_has_disallowed.store(!disallowed.empty(), std::memory_order_release);
+        }
+        return raw;
+    }
     if (ossl_trust_raw_gen.load(std::memory_order_acquire) == raw) {
         unsigned eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
         if (eff) return eff;
@@ -1398,7 +1426,9 @@ CURLcode perform(tt_http_req *r, CURL *h, tt_http_share_box *b)
 long curl_auth(unsigned s)
 {
     s &= 0x1Fu;
-    if (!s) return (long)CURLAUTH_ANY;
+    /* any but Negotiate: libcurl would prefer it and take the host's Kerberos ticket, never this name and password, so that they were
+     * lost where Basic or NTLM is offered beside it. shortcut: Windows does NTLM inside Negotiate; when Titania's secur32 does it here */
+    if (!s) return (long)(CURLAUTH_ANY & ~CURLAUTH_NEGOTIATE);
     return (long)(((s & 1) ? CURLAUTH_BASIC : 0) | ((s & 2) ? CURLAUTH_NTLM : 0) | ((s & 8) ? CURLAUTH_DIGEST : 0) |
                   ((s & 0x10) ? CURLAUTH_NEGOTIATE : 0));   /* Passport alone: CURLAUTH_NONE, nothing is sent */
 }
@@ -1545,18 +1575,18 @@ void transfer_one(tt_http_req *r)
     if (!has_ua && !r->agent.empty()) cu.easy_setopt(h, CURLOPT_USERAGENT, r->agent.c_str());
     cu.easy_setopt(h, CURLOPT_FOLLOWLOCATION, r->follow ? 1L : 0L);
     cu.easy_setopt(h, CURLOPT_MAXREDIRS, r->max_redirects >= 0 ? r->max_redirects : 30L);   /* WinINet/WinHTTP's limits are 10-30 */
-    if (r->secure_protocols) {
-        long min_v = 0, max_v = 0;
-        DWORD sp = r->secure_protocols;
-        if (sp & 0x0080u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_0; max_v = CURL_SSLVERSION_MAX_TLSv1_0; }
-        if (sp & 0x0200u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_1; max_v = CURL_SSLVERSION_MAX_TLSv1_1; }
-        if (sp & 0x0800u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_2; max_v = CURL_SSLVERSION_MAX_TLSv1_2; }
-        if (sp & 0x2000u) { if (!min_v) min_v = CURL_SSLVERSION_TLSv1_3; max_v = CURL_SSLVERSION_MAX_TLSv1_3; }
-        if (min_v) cu.easy_setopt(h, CURLOPT_SSLVERSION, min_v | max_v);
-    }
+    if (const DWORD sp = r->secure_protocols)
+        /* SSL 2 to TLS 1.1 are off in Windows 11: a list of nothing else fails before anything is sent (q1440.whr.protocols.*), here
+         * by a highest version below the lowest */
+        cu.easy_setopt(h, CURLOPT_SSLVERSION, (long)(sp & 0x0800u ? CURL_SSLVERSION_TLSv1_2 : CURL_SSLVERSION_TLSv1_3) |
+                                              (long)(sp & 0x2000u ? CURL_SSLVERSION_MAX_TLSv1_3 : CURL_SSLVERSION_MAX_TLSv1_2));
     cu.easy_setopt(h, CURLOPT_POSTREDIR, 0L);    /* 301/302 turn POST into GET, like browsers and WinINet */
     /* redirects stay on http(s); https -> http downgrade on any hop is blocked in on_header / on_prereq */
     cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    if (r->verify && !ossl_ready() && ossl_trust_has_disallowed.load(std::memory_order_acquire)) {   /* no https rather than one that takes what is disallowed */
+        cu.easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http");
+        cu.easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http");
+    }
     if (!r->verify) { cu.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L); cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L); }
     else {
         if (r->ignore_cert & TT_CERT_IGNORE_CN) cu.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
@@ -1891,7 +1921,7 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = r->cut_short = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
     chunk_track().reset(r);

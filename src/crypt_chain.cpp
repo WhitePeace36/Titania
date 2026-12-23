@@ -1798,6 +1798,34 @@ static WINAPI BOOL tt_CertVerifyRevocation(DWORD enc, DWORD type, DWORD n, void 
     store_close(ca); store_close(root);
     return ok;
 }
+/* a TLS server's certificates (as it sent them, its own first), the root not asked: 0, or the CRYPT_E_* of one that is revoked,
+ * else of the first whose list cannot be had. One that names no list counts as good: WinHTTP and webservices.dll accept it
+ * (q1440.revoke.no_list.*; Schannel does not). For any thread that holds no lock.
+ * shortcut: it may wait for the CA's server (15 s) and a cancelled request waits with it; hand the cancel down when that matters */
+DWORD tt_tls_revocation(const std::vector<std::string> &ders)
+{
+    ::tt_ensure_thread();
+    const CERT_CONTEXT *leaf = ders.empty() ? nullptr : cert_create((const BYTE *)ders[0].data(), ders[0].size());
+    if (!leaf) return E_NO_REVOCATION_CHECK;
+    void *sent = store_new_memory();
+    for (size_t i = 1; i < ders.size(); i++) store_add_der(sent, (const BYTE *)ders[i].data(), ders[i].size());
+    CHAIN_PARA para{};
+    para.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
+    const CHAIN *ch = nullptr;
+    DWORD res = 0;
+    if (!tt_CertGetCertificateChain(nullptr, leaf, nullptr, sent, &para, 0x40000000 /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */, nullptr, &ch) || !ch)
+        res = E_NO_REVOCATION_CHECK;
+    else {
+        const SIMPLE *s = ch->rgpChain[0];
+        for (DWORD i = 0; i < s->cElement && res != E_REVOKED; i++)
+            if (const REV_INFO *ri = s->rgpElement[i]->pRevocationInfo; ri && ri->dwRevocationResult != E_NO_REVOCATION_CHECK && (!res || ri->dwRevocationResult == E_REVOKED))
+                res = ri->dwRevocationResult;
+        tt_CertFreeCertificateChain(ch);
+    }
+    cert_free(leaf);
+    store_close(sent);
+    return res;
+}
 
 TT_EXPORTS("crypt32", crypt32_chain, TT_X(I_CertChainEngineIsDisallowedCertificate),
     TT_X(CertCreateCertificateChainEngine), TT_X(CertFreeCertificateChainEngine), TT_X(CertResyncCertificateChainEngine),

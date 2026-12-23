@@ -139,8 +139,9 @@ static void test_hnetcfg(void)
             BSTR sn = SysAllocString(L"TestSvc"), ap = SysAllocString(L"C:\\test.exe");
             VARIANT_BOOL restr = VARIANT_TRUE;
             CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_FALSE);
-            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_TRUE, VARIANT_FALSE) == S_OK);
-            CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_TRUE);
+            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_TRUE, VARIANT_FALSE) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
+            CHECK(INetFwServiceRestriction_ServiceRestricted(sr, sn, ap, &restr) == S_OK && restr == VARIANT_FALSE);
+            CHECK(INetFwServiceRestriction_RestrictService(sr, sn, ap, VARIANT_FALSE, VARIANT_FALSE) == S_OK);
             SysFreeString(sn); SysFreeString(ap);
             INetFwServiceRestriction_Release(sr);
         }
@@ -158,8 +159,8 @@ static void test_hnetcfg(void)
         CHECK(INetFwPolicy2_get_FirewallEnabled(p2, NET_FW_PROFILE2_PUBLIC, &en) == S_OK && en == VARIANT_TRUE);
 
         NET_FW_MODIFY_STATE ms = NET_FW_MODIFY_STATE_GP_OVERRIDE;
-        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_TRUE) == S_OK);
-        CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_INBOUND_BLOCKED);
+        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_TRUE) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
+        CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_OK);
         CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_PRIVATE, VARIANT_FALSE) == S_OK);
         CHECK(INetFwPolicy2_get_LocalPolicyModifyState(p2, &ms) == S_OK && ms == NET_FW_MODIFY_STATE_OK);
 
@@ -856,7 +857,7 @@ static void test_fwpuclnt(void)
     FWPM_FILTER0 tfilt = { 0 };
     tfilt.displayData.name = (wchar_t *)L"TxnFilter";
     tfilt.layerKey = kLayerConnectV4;
-    tfilt.action.type = FWP_ACTION_BLOCK;
+    tfilt.action.type = FWP_ACTION_PERMIT;
     UINT64 tfid = 0;
     CHECK(p_FwpmFilterAdd0(eng, &tfilt, NULL, &tfid) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
     CHECK(p_FwpmTransactionCommit0(eng) == ERROR_SUCCESS);
@@ -996,6 +997,13 @@ static void hnetcfg_seed_registry(void)
         L"v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|Profile=Public|LPort=80|LPort=443|"
         L"LA4=10.0.0.1|LA6=fe80::1|IFType=Lan|IFType=Wireless|Name=Titania346Netsh|Desc=netsh rule|Edge=TRUE|";
     set_rule_value(L"!346c_netsh", netsh_rule, sizeof netsh_rule);
+    /* block rules as an earlier Titania stored them: one in force, one switched off that is in a group with an allow rule */
+    static const WCHAR stored[] = L"v2.30|Action=Block|Active=TRUE|Dir=In|Protocol=6|LPort=34603|Name=Titania1440Stored|";
+    static const WCHAR grouped[] = L"v2.30|Action=Block|Active=FALSE|Dir=In|Protocol=6|LPort=34604|Name=Titania1440Grouped|EmbedCtxt=Titania1440Group|";
+    static const WCHAR beside[] = L"v2.30|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=34605|Name=Titania1440Beside|EmbedCtxt=Titania1440Group|";
+    set_rule_value(L"!1440a", stored, sizeof stored);
+    set_rule_value(L"!1440b", grouped, sizeof grouped);
+    set_rule_value(L"!1440c", beside, sizeof beside);
 }
 
 /* A program's own INetFwRule (review 346 L3: its values are checked like FwRule's setters check them) */
@@ -1079,6 +1087,110 @@ static int variant_is_bstr_pair(const VARIANT *v, const WCHAR *a, const WCHAR *b
         SafeArrayUnaccessData(v->parray);
     }
     return ok;
+}
+
+/* Nothing blocks traffic (docs/UNSUPPORTED.md), so whatever would is refused and changes nothing; allow rules keep working, and
+ * the block rules that an earlier version stored can be read, renamed, switched off and removed */
+static void hnetcfg_blocks_nothing(INetFwPolicy2 *p2, INetFwRules *rules, INetFwMgr *mgr)
+{
+    const HRESULT refused = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), missing = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    BSTR name = SysAllocString(L"Titania1440Rule"), text = SysAllocString(L"a description"), group = SysAllocString(L"Titania1440Group");
+    BSTR stored = SysAllocString(L"Titania1440Grouped"), beside = SysAllocString(L"Titania1440Beside");
+    INetFwRule *r = NULL, *live = NULL;
+    NET_FW_ACTION act = NET_FW_ACTION_MAX;
+    VARIANT_BOOL on = VARIANT_TRUE;
+    LONG before = 0, after = 0;
+
+    /* a rule object of the program's own may say block, the list does not take it, whether it is switched on or not */
+    CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&r) == S_OK && r);
+    CHECK(INetFwRule_put_Name(r, name) == S_OK && INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRule_get_Action(r, &act) == S_OK && act == NET_FW_ACTION_BLOCK);
+    INetFwRules_get_Count(rules, &before);
+    for (int i = 0; i < 2; i++) {
+        CHECK(INetFwRule_put_Enabled(r, i ? VARIANT_TRUE : VARIANT_FALSE) == S_OK);
+        CHECK(INetFwRules_Add(rules, r) == refused);
+        CHECK(INetFwRules_Item(rules, name, &live) == missing && !live);
+    }
+    INetFwRules_get_Count(rules, &after);
+    CHECK(after == before);
+    /* as an allow rule it is taken, and then it cannot be turned into a block rule or be replaced by one */
+    CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_ALLOW) == S_OK && INetFwRules_Add(rules, r) == S_OK);
+    CHECK(INetFwRules_Item(rules, name, &live) == S_OK && live);
+    if (live) {
+        CHECK(INetFwRule_put_Action(live, NET_FW_ACTION_BLOCK) == refused && INetFwRule_get_Action(live, &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+        CHECK(INetFwRule_put_Action(live, NET_FW_ACTION_ALLOW) == S_OK && INetFwRule_put_Enabled(live, VARIANT_FALSE) == S_OK && INetFwRule_put_Enabled(live, VARIANT_TRUE) == S_OK);
+        CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRules_Add(rules, r) == refused);
+        CHECK(INetFwRule_get_Action(live, &act) == S_OK && act == NET_FW_ACTION_ALLOW && INetFwRule_get_Enabled(live, &on) == S_OK && on == VARIANT_TRUE);
+        INetFwRule_Release(live); live = NULL;
+    }
+    CHECK(INetFwRules_Remove(rules, name) == S_OK && INetFwRules_Item(rules, name, &live) == missing);
+    INetFwRule_Release(r);
+
+    /* the services' own rules */
+    INetFwServiceRestriction *sr = NULL;
+    INetFwRules *own = NULL;
+    CHECK(INetFwPolicy2_get_ServiceRestriction(p2, &sr) == S_OK && sr && INetFwServiceRestriction_get_Rules(sr, &own) == S_OK && own);
+    CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&r) == S_OK && r);
+    CHECK(INetFwRule_put_Name(r, name) == S_OK && INetFwRule_put_Action(r, NET_FW_ACTION_BLOCK) == S_OK && INetFwRules_Add(own, r) == refused);
+    CHECK(INetFwRule_put_Action(r, NET_FW_ACTION_ALLOW) == S_OK && INetFwRules_Add(own, r) == S_OK && INetFwRules_Remove(own, name) == S_OK);
+    INetFwRule_Release(r);
+    INetFwRules_Release(own);
+    INetFwServiceRestriction_Release(sr);
+
+    /* a stored block rule that is switched off stays off, by itself and with its group; the rest of it can change */
+    CHECK(INetFwRules_Item(rules, stored, &live) == S_OK && live);
+    if (live) {
+        CHECK(INetFwRule_put_Enabled(live, VARIANT_TRUE) == refused && INetFwRule_get_Enabled(live, &on) == S_OK && on == VARIANT_FALSE);
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_TRUE) == refused);
+        CHECK(INetFwRules_Item(rules, beside, &r) == S_OK && INetFwRule_get_Enabled(r, &on) == S_OK && on == VARIANT_FALSE);   /* none of the group changed */
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_FALSE) == S_OK);
+        CHECK(INetFwRule_put_Description(live, text) == S_OK && INetFwRule_put_Action(live, NET_FW_ACTION_BLOCK) == S_OK);
+        CHECK(INetFwRules_Remove(rules, stored) == S_OK);
+        CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, group, VARIANT_TRUE) == S_OK && INetFwRule_get_Enabled(r, &on) == S_OK && on == VARIANT_TRUE);
+        INetFwRule_Release(r);
+        INetFwRule_Release(live); live = NULL;
+    }
+    CHECK(INetFwRules_Remove(rules, beside) == S_OK);
+
+    /* the profiles: what is in force can be set again, nothing can start to block; and the whole call is refused */
+    static const NET_FW_PROFILE_TYPE2 one[] = { NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC };
+    CHECK(INetFwPolicy2_RestoreLocalFirewallDefaults(p2) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_BLOCK) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_BLOCK) == refused);
+    CHECK(INetFwPolicy2_get_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+    CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, NET_FW_PROFILE2_ALL, NET_FW_ACTION_ALLOW) == S_OK);
+    CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, NET_FW_PROFILE2_ALL, VARIANT_FALSE) == S_OK);
+    for (int i = 0; i < 3; i++) {
+        CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, one[i], NET_FW_ACTION_BLOCK) == refused);
+        CHECK(INetFwPolicy2_get_DefaultOutboundAction(p2, one[i], &act) == S_OK && act == NET_FW_ACTION_ALLOW);
+        CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, one[i], VARIANT_TRUE) == refused);
+        CHECK(INetFwPolicy2_get_BlockAllInboundTraffic(p2, one[i], &on) == S_OK && on == VARIANT_FALSE);
+    }
+    CHECK(INetFwPolicy2_put_DefaultOutboundAction(p2, 0, NET_FW_ACTION_BLOCK) == E_INVALIDARG);   /* a wrong argument comes first */
+    CHECK(INetFwPolicy2_put_BlockAllInboundTraffic(p2, 0, VARIANT_TRUE) == E_INVALIDARG);
+    CHECK(INetFwPolicy2_RestoreLocalFirewallDefaults(p2) == S_OK);
+    CHECK(INetFwPolicy2_get_DefaultInboundAction(p2, NET_FW_PROFILE2_PUBLIC, &act) == S_OK && act == NET_FW_ACTION_BLOCK);
+
+    /* the oldest interface */
+    INetFwPolicy *policy = NULL;
+    INetFwProfile *profile = NULL;
+    CHECK(INetFwMgr_get_LocalPolicy(mgr, &policy) == S_OK && INetFwPolicy_get_CurrentProfile(policy, &profile) == S_OK && profile);
+    if (profile) {
+        CHECK(INetFwProfile_put_ExceptionsNotAllowed(profile, VARIANT_TRUE) == refused);
+        CHECK(INetFwProfile_get_ExceptionsNotAllowed(profile, &on) == S_OK && on == VARIANT_FALSE);
+        CHECK(INetFwProfile_put_ExceptionsNotAllowed(profile, VARIANT_FALSE) == S_OK);
+        INetFwOpenPorts *open = NULL;
+        INetFwOpenPort *port = NULL;
+        CHECK(CoCreateInstance(&CLSID_NetFwOpenPort, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwOpenPort, (void **)&port) == S_OK && port);
+        CHECK(INetFwOpenPort_put_Name(port, name) == S_OK && INetFwOpenPort_put_Port(port, 34606) == S_OK && INetFwOpenPort_put_Protocol(port, NET_FW_IP_PROTOCOL_TCP) == S_OK);
+        CHECK(INetFwProfile_get_GloballyOpenPorts(profile, &open) == S_OK && INetFwOpenPorts_Add(open, port) == S_OK && INetFwOpenPorts_Remove(open, 34606, NET_FW_IP_PROTOCOL_TCP) == S_OK);
+        INetFwOpenPort_Release(port);
+        INetFwOpenPorts_Release(open);
+        INetFwProfile_Release(profile);
+    }
+    if (policy) INetFwPolicy_Release(policy);
+    SysFreeString(name); SysFreeString(text); SysFreeString(group); SysFreeString(stored); SysFreeString(beside);
 }
 
 static void test_hnetcfg_review346(void)
@@ -1331,18 +1443,19 @@ static void test_hnetcfg_review346(void)
             SysFreeString(cn);
         }
 
-        /* L1: an explicit block rule wins over allow rules; with no rule the default inbound action decides */
+        /* L1: an explicit block rule (one stored earlier, nobody can add one) wins over allow rules; with no rule the default inbound action decides */
         INetFwMgr *mgr = NULL;
         CHECK(CoCreateInstance(&CLSID_NetFwMgr, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwMgr, (void **)&mgr) == S_OK && mgr);
         if (mgr) {
-            BSTR an = SysAllocString(L"Titania346Allow"), bn = SysAllocString(L"Titania346Block"), port = SysAllocString(L"34601");
+            BSTR an = SysAllocString(L"Titania346Allow"), bn = SysAllocString(L"Titania346Block"), port = SysAllocString(L"34601"), stored = SysAllocString(L"Titania1440Stored");
+            BSTR ports = SysAllocString(L"34601,34603");
             INetFwRule *ar = NULL, *br = NULL;
             CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&ar);
             CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&br);
             CHECK(ar && br);
             if (ar && br) {
                 INetFwRule_put_Name(ar, an); INetFwRule_put_Protocol(ar, NET_FW_IP_PROTOCOL_TCP);
-                INetFwRule_put_LocalPorts(ar, port); INetFwRule_put_Enabled(ar, VARIANT_TRUE);
+                INetFwRule_put_LocalPorts(ar, ports); INetFwRule_put_Enabled(ar, VARIANT_TRUE);
                 INetFwRule_put_Action(ar, NET_FW_ACTION_ALLOW);
                 INetFwRule_put_Name(br, bn); INetFwRule_put_Protocol(br, NET_FW_IP_PROTOCOL_TCP);
                 INetFwRule_put_LocalPorts(br, port); INetFwRule_put_Enabled(br, VARIANT_TRUE);
@@ -1352,9 +1465,14 @@ static void test_hnetcfg_review346(void)
                 CHECK(INetFwRules_Add(rules, ar) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
-                CHECK(INetFwRules_Add(rules, br) == S_OK);
+                CHECK(INetFwRules_Add(rules, br) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34603, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_FALSE);
+                CHECK(INetFwRules_Remove(rules, stored) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34603, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
                 CHECK(INetFwRules_Remove(rules, an) == S_OK);
                 CHECK(INetFwRules_Remove(rules, bn) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
@@ -1362,11 +1480,12 @@ static void test_hnetcfg_review346(void)
                 CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_ALLOW) == S_OK);
                 CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
                 CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
-                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_BLOCK) == S_OK);
+                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_BLOCK) == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));   /* (docs/UNSUPPORTED.md) */
             }
             if (ar) INetFwRule_Release(ar);
             if (br) INetFwRule_Release(br);
-            SysFreeString(an); SysFreeString(bn); SysFreeString(port);
+            SysFreeString(an); SysFreeString(bn); SysFreeString(port); SysFreeString(stored); SysFreeString(ports);
+            hnetcfg_blocks_nothing(p2, rules, mgr);
             INetFwMgr_Release(mgr);
         }
     }
@@ -1636,6 +1755,265 @@ static void test_fwpuclnt_review346(void)
     FreeLibrary(mod);
 }
 
+/* CLR-17: a deliberate difference from Windows, which answers 0 and blocks. Titania does not block, so it refuses the filter
+ * once all of Windows' own checks have passed, and keeps nothing of it. */
+static void test_fwpuclnt_block_1440(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+#define LOAD_FWP(fn) __typeof__(fn) *p_##fn = (__typeof__(fn) *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+    LOAD_FWP(FwpmEngineOpen0);
+    LOAD_FWP(FwpmEngineClose0);
+    LOAD_FWP(FwpmFreeMemory0);
+    LOAD_FWP(FwpmTransactionBegin0);
+    LOAD_FWP(FwpmTransactionCommit0);
+    LOAD_FWP(FwpmTransactionAbort0);
+    LOAD_FWP(FwpmFilterAdd0);
+    LOAD_FWP(FwpmFilterGetByKey0);
+    LOAD_FWP(FwpmFilterDeleteByKey0);
+    LOAD_FWP(FwpmFilterCreateEnumHandle0);
+    LOAD_FWP(FwpmFilterEnum0);
+    LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+    LOAD_FWP(FwpmCalloutAdd0);
+    LOAD_FWP(FwpmCalloutDeleteByKey0);
+#undef LOAD_FWP
+    static const GUID kLayer = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } };
+    static const GUID kBlock = { 0x14400001, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 1 } }, kPermit = { 0x14400002, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 2 } };
+    static const GUID kNone = { 0x14400003, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 3 } };
+    HANDLE e = NULL, en = NULL;
+    FWPM_FILTER0 f = { 0 }, *out = NULL, **list = NULL;
+    UINT64 id = 0x1234;
+    UINT32 before = 0, n = 0;
+#define FILTERS(count) do { count = 0; CHECK(p_FwpmFilterCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS && \
+        p_FwpmFilterEnum0(e, en, 1000, &list, &count) == ERROR_SUCCESS); p_FwpmFreeMemory0((void **)&list); \
+        CHECK(p_FwpmFilterDestroyEnumHandle0(e, en) == ERROR_SUCCESS); } while (0)
+#define REFUSED() do { id = 0x1234; CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_NOT_SUPPORTED && id == 0x1234); \
+        CHECK(p_FwpmFilterGetByKey0(e, &kBlock, &out) == (DWORD)FWP_E_FILTER_NOT_FOUND && !out); } while (0)
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &e) == ERROR_SUCCESS && e);
+    FILTERS(before);
+    f.filterKey = kBlock;
+    f.displayData.name = (wchar_t *)L"Block1440";
+    f.layerKey = kLayer;
+    f.action.type = FWP_ACTION_BLOCK;
+    REFUSED();
+    f.flags = 1 /* FWPM_FILTER_FLAG_PERSISTENT */;
+    REFUSED();
+    f.flags = 2 /* FWPM_FILTER_FLAG_BOOTTIME */;
+    REFUSED();
+    f.flags = 0;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, NULL) == ERROR_NOT_SUPPORTED);
+
+    /* Windows' own answers come first */
+    CHECK(p_FwpmFilterAdd0(NULL, &f, NULL, &id) != ERROR_NOT_SUPPORTED);
+    f.displayData.name = NULL;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_NULL_DISPLAY_NAME);
+    f.displayData.name = (wchar_t *)L"Block1440";
+    f.weight.type = FWP_UINT8; f.weight.uint8 = 16;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_INVALID_WEIGHT);
+    f.weight.uint8 = 15;
+    REFUSED();
+    f.subLayerKey = kNone;
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_SUBLAYER_NOT_FOUND);
+    memset(&f.subLayerKey, 0, sizeof f.subLayerKey);
+    CHECK(p_FwpmTransactionBegin0(e, 1 /* FWPM_TXN_READ_ONLY */) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmTransactionAbort0(e) == ERROR_SUCCESS);
+
+    /* the kill switch of a VPN program: permit what the tunnel needs, block the rest; the refusal lets it undo everything */
+    for (int commit = 0; commit < 2; commit++) {
+        CHECK(p_FwpmTransactionBegin0(e, 0) == ERROR_SUCCESS);
+        f.filterKey = kPermit;
+        f.action.type = FWP_ACTION_PERMIT;
+        CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_SUCCESS && id != 0x1234);
+        f.action.type = FWP_ACTION_BLOCK;
+        CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_ALREADY_EXISTS);
+        f.filterKey = kBlock;
+        REFUSED();
+        CHECK((commit ? p_FwpmTransactionCommit0(e) : p_FwpmTransactionAbort0(e)) == ERROR_SUCCESS);
+        CHECK(p_FwpmFilterGetByKey0(e, &kPermit, &out) == (commit ? ERROR_SUCCESS : (DWORD)FWP_E_FILTER_NOT_FOUND));
+        p_FwpmFreeMemory0((void **)&out);
+        CHECK(p_FwpmFilterGetByKey0(e, &kBlock, &out) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+        FILTERS(n);
+        CHECK(n == before + commit);
+    }
+    CHECK(p_FwpmFilterDeleteByKey0(e, &kPermit) == ERROR_SUCCESS);
+
+    /* a callout that no driver registered blocks on Windows, unless it only inspects; one that was never added is no callout
+     * (recorded: q1440.action.*), and that is said first */
+    FWPM_CALLOUT0 co = { .calloutKey = kNone, .displayData.name = (wchar_t *)L"Callout1440", .applicableLayer = kLayer };
+    static const UINT32 callout_actions[] = { 0x5003 /* CALLOUT_TERMINATING */, 0x4005 /* CALLOUT_UNKNOWN */, 0x6004 /* CALLOUT_INSPECTION */ };
+    f.action.calloutKey = kNone;
+    for (int added = 0; added < 2; added++) {
+        if (added) CHECK(p_FwpmCalloutAdd0(e, &co, NULL, NULL) == ERROR_SUCCESS);
+        for (int i = 0; i < 3; i++) {
+            f.action.type = callout_actions[i];
+            id = 0x1234;
+            if (added && i < 2) REFUSED();
+            else if (added) CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == ERROR_SUCCESS && id != 0x1234);
+            else CHECK(p_FwpmFilterAdd0(e, &f, NULL, &id) == (DWORD)FWP_E_CALLOUT_NOT_FOUND && id == 0x1234);
+            FILTERS(n);
+            CHECK(n == before + (added && i == 2));
+        }
+    }
+    CHECK(p_FwpmFilterDeleteByKey0(e, &kBlock) == ERROR_SUCCESS);
+    CHECK(p_FwpmCalloutDeleteByKey0(e, &kNone) == ERROR_SUCCESS);
+    CHECK(p_FwpmEngineClose0(e) == ERROR_SUCCESS);
+#undef FILTERS
+#undef REFUSED
+    FreeLibrary(mod);
+}
+
+/* CLR-17: the same for IPsec. Titania does not encrypt, so nothing that asks for a tunnel, an association or its keys may
+ * answer 0 as it does on Windows (docs/UNSUPPORTED.md); lists stay empty. */
+static void test_fwpuclnt_ipsec_1440(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+#define LOAD_FWP(fn) __typeof__(fn) *p_##fn = (__typeof__(fn) *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+#define LOAD(fn, ...) DWORD (WINAPI *p_##fn)(__VA_ARGS__) = (void *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+    LOAD_FWP(FwpmEngineOpen0);
+    LOAD_FWP(FwpmEngineClose0);
+    LOAD_FWP(FwpmFreeMemory0);
+    LOAD_FWP(FwpmTransactionBegin0);
+    LOAD_FWP(FwpmTransactionCommit0);
+    LOAD_FWP(FwpmTransactionAbort0);
+    LOAD_FWP(FwpmProviderContextGetByKey0);
+    LOAD_FWP(FwpmFilterCreateEnumHandle0);
+    LOAD_FWP(FwpmFilterEnum0);
+    LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+    LOAD_FWP(IPsecSaContextCreate0);
+    LOAD_FWP(IPsecSaContextCreate1);
+    LOAD_FWP(IPsecSaContextAddInbound0);
+    LOAD_FWP(IPsecSaContextAddInbound1);
+    LOAD_FWP(IPsecSaContextAddOutbound0);
+    LOAD_FWP(IPsecSaContextAddOutbound1);
+    LOAD_FWP(IPsecSaContextSetSpi0);
+    LOAD_FWP(IPsecSaContextCreateEnumHandle0);
+    LOAD_FWP(IPsecSaContextEnum1);
+    LOAD_FWP(IPsecSaContextDestroyEnumHandle0);
+    LOAD_FWP(IPsecGetStatistics0);
+    LOAD_FWP(IPsecGetStatistics1);
+    LOAD(FwpmIPsecTunnelAdd0, HANDLE, UINT32, const void *, const void *, UINT32, const void *, void *);
+    LOAD(FwpmIPsecTunnelAdd1, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAdd2, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAdd3, HANDLE, UINT32, const void *, const void *, UINT32, const void *, const GUID *, void *);
+    LOAD(FwpmIPsecTunnelAddConditions0, HANDLE, UINT64, UINT32, const void *);
+    LOAD(FwpmIPsecS2STunnelAddConditions0, HANDLE, UINT64, UINT32, const void *, UINT32, const void *);
+    LOAD(FwpmIPsecS2STunnelAddInterfaceToCompartment0, HANDLE, UINT32, UINT64 *);
+    LOAD(IPsecSaContextUpdate0, HANDLE, UINT64, const void *);
+    LOAD(IPsecKeyManagerAddAndRegister0, HANDLE, const void *, const void *, HANDLE *);
+    LOAD(IPsecKeyManagersGet0, HANDLE, void ***, UINT32 *);
+    LOAD(IPsecKeyModuleAdd0, HANDLE, const void *, void *);
+    LOAD(IPsecKeyModuleUpdateAcquire0, HANDLE, UINT64, const void *, UINT32);
+    LOAD(IPsecKeyModuleCompleteAcquire0, HANDLE, UINT64, const void *);
+    LOAD(IkeextSaUpdateAdditionalAddressesByTunnelId0, HANDLE, UINT64, UINT32, const void *, void *);
+    LOAD(IkeextSaUpdatePreferredAddressesByTunnelId0, HANDLE, UINT64, UINT32, const void *, void *);
+#undef LOAD
+#undef LOAD_FWP
+    static const GUID kTunnel = { 0x14400004, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 4 } }, kMain = { 0x14400005, 0, 0, { 0x14, 0x40, 0, 0, 0, 0, 0, 5 } };
+    static const GUID kRemotePort = { 0xc35a604d, 0xd22b, 0x4e1a, { 0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b } };
+    HANDLE e = NULL, en = NULL, key = (HANDLE)0x55;
+    FWPM_FILTER0 **filters = NULL;
+    FWPM_PROVIDER_CONTEXT0 *stored = NULL;
+    UINT32 before = 0, after = 0, n = 77;
+    UINT64 id = 0x1234, fid = 0x5678;
+#define FILTERS(count) do { CHECK(p_FwpmFilterCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS && \
+        p_FwpmFilterEnum0(e, en, 1000, &filters, &count) == ERROR_SUCCESS); p_FwpmFreeMemory0((void **)&filters); \
+        CHECK(p_FwpmFilterDestroyEnumHandle0(e, en) == ERROR_SUCCESS); } while (0)
+#define NOTHING() do { CHECK(p_FwpmProviderContextGetByKey0(e, &kTunnel, &stored) == (DWORD)FWP_E_PROVIDER_CONTEXT_NOT_FOUND && !stored); \
+        CHECK(p_FwpmProviderContextGetByKey0(e, &kMain, &stored) == (DWORD)FWP_E_PROVIDER_CONTEXT_NOT_FOUND && !stored); \
+        FILTERS(after); CHECK(after == before); } while (0)
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &e) == ERROR_SUCCESS && e);
+    FILTERS(before);
+
+    /* tunnels */
+    IPSEC_TUNNEL_POLICY0 p0 = { .tunnelEndpoints = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 }, .saIdleTimeout = { 300, 60 } };
+    IPSEC_TUNNEL_POLICY1 p1 = { .tunnelEndpoints = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 }, .saIdleTimeout = { 300, 60 } };
+    IKEEXT_POLICY0 mp = { .softExpirationTime = 3600 };
+    FWPM_PROVIDER_CONTEXT0 t0 = { .providerContextKey = kTunnel, .displayData.name = (wchar_t *)L"Tunnel1440", .type = FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT };
+    FWPM_PROVIDER_CONTEXT0 mm = { .providerContextKey = kMain, .displayData.name = (wchar_t *)L"Main1440", .type = FWPM_IPSEC_IKE_MM_CONTEXT };
+    FWPM_PROVIDER_CONTEXT1 t1 = { .providerContextKey = kTunnel, .displayData.name = (wchar_t *)L"Tunnel1440", .type = FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT };
+    FWPM_FILTER_CONDITION0 port = { .fieldKey = kRemotePort, .matchType = FWP_MATCH_EQUAL, .conditionValue = { .type = FWP_UINT16, .uint16 = 443 } };
+    t0.ikeQmTunnelPolicy = &p0;
+    mm.ikeMmPolicy = &mp;
+    t1.ikeV2QmTunnelPolicy = &p1;
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &t0, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 1 /* FWPM_TUNNEL_FLAG_POINT_TO_POINT */, &mm, &t0, 1, &port, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecTunnelAdd2(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecTunnelAdd3(e, 0, NULL, &t1, 1, &port, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmTransactionBegin0(e, 0) == ERROR_SUCCESS);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, &mm, &t0, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmTransactionCommit0(e) == ERROR_SUCCESS);
+    NOTHING();
+    CHECK(p_FwpmIPsecTunnelAddConditions0(e, 1, 1, &port) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecS2STunnelAddConditions0(e, 1, 1, &port, 0, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_FwpmIPsecS2STunnelAddInterfaceToCompartment0(e, 1, &id) == ERROR_NOT_SUPPORTED && id == 0x1234);
+
+    /* Windows' own answers come first */
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, NULL, 0, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, NULL, 0, NULL, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 1, NULL, NULL, NULL) == (DWORD)FWP_E_NULL_POINTER);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &mm, 0, NULL, NULL) == (DWORD)FWP_E_PROVIDER_CONTEXT_MISMATCH);
+    CHECK(p_FwpmTransactionBegin0(e, 1 /* FWPM_TXN_READ_ONLY */) == ERROR_SUCCESS);
+    CHECK(p_FwpmIPsecTunnelAdd0(e, 0, NULL, &t0, 0, NULL, NULL) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmIPsecTunnelAdd1(e, 0, NULL, &t1, 0, NULL, NULL, NULL) == (DWORD)FWP_E_INCOMPATIBLE_TXN);
+    CHECK(p_FwpmTransactionAbort0(e) == ERROR_SUCCESS);
+
+    /* associations: none is made, so every id is unknown */
+    IPSEC_TRAFFIC0 tr0 = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 };
+    IPSEC_TRAFFIC1 tr1 = { .ipVersion = FWP_IP_VERSION_V4, .localV4Address = 0x0A000001, .remoteV4Address = 0x0A000002 };
+    IPSEC_VIRTUAL_IF_TUNNEL_INFO0 vif = { 11, 12 };
+    IPSEC_SA_BUNDLE0 b0 = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_SA_BUNDLE1 b1 = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_GETSPI1 spi = { .ipVersion = FWP_IP_VERSION_V4 };
+    IPSEC_SA_CONTEXT1 values = { .saContextId = 1 };
+    CHECK(p_IPsecSaContextCreate0(e, &tr0, &fid, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && fid == 0x5678);
+    CHECK(p_IPsecSaContextCreate1(e, &tr1, NULL, &fid, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && fid == 0x5678);
+    CHECK(p_IPsecSaContextCreate1(e, &tr1, &vif, NULL, &id) == ERROR_NOT_SUPPORTED && id == 0x1234 && vif.virtualIfTunnelId == 11 && vif.trafficSelectorId == 12);
+    for (id = 0; id < 3; id++) {
+        CHECK(p_IPsecSaContextAddInbound0(e, id, &b0) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddInbound1(e, id, &b1) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddOutbound0(e, id, &b0) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextAddOutbound1(e, id, &b1) == (DWORD)FWP_E_NOT_FOUND);
+        CHECK(p_IPsecSaContextSetSpi0(e, id, &spi, 0x1000) == (DWORD)FWP_E_NOT_FOUND);
+    }
+    CHECK(p_IPsecSaContextUpdate0(e, 1 /* IPSEC_SA_DETAILS_UPDATE_TRAFFIC */, &values) == (DWORD)FWP_E_NOT_FOUND);
+    IPSEC_SA_CONTEXT1 **contexts = (IPSEC_SA_CONTEXT1 **)&n;
+    CHECK(p_IPsecSaContextCreateEnumHandle0(e, NULL, &en) == ERROR_SUCCESS);
+    CHECK(p_IPsecSaContextEnum1(e, en, 10, &contexts, &n) == ERROR_SUCCESS && !contexts && !n);
+    CHECK(p_IPsecSaContextDestroyEnumHandle0(e, en) == ERROR_SUCCESS);
+    IPSEC_STATISTICS0 s0, zero0 = { 0 };
+    IPSEC_STATISTICS1 s1, zero1;
+    memset(&s0, 0x55, sizeof s0);
+    memset(&s1, 0x55, sizeof s1);
+    memset(&zero1, 0, sizeof zero1);
+    CHECK(p_IPsecGetStatistics0(e, &s0) == ERROR_SUCCESS && !memcmp(&s0, &zero0, sizeof s0));
+    CHECK(p_IPsecGetStatistics1(e, &s1) == ERROR_SUCCESS && !memcmp(&s1, &zero1, sizeof s1));
+
+    /* keys and who hands them out */
+    struct { GUID key; FWPM_DISPLAY_DATA0 name; UINT32 flags, timeout; } manager = { kMain, { (wchar_t *)L"Keys1440", NULL }, 1, 0 };
+    void *callbacks[8] = { 0 }, **managers = (void **)&n;
+    CHECK(p_IPsecKeyManagerAddAndRegister0(e, &manager, callbacks, &key) == ERROR_NOT_SUPPORTED && key == (HANDLE)0x55);
+    n = 77;
+    CHECK(p_IPsecKeyManagersGet0(e, &managers, &n) == ERROR_SUCCESS && !managers && !n);
+    CHECK(p_IPsecKeyModuleAdd0(e, &manager, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IPsecKeyModuleUpdateAcquire0(e, 1, NULL, 0) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IPsecKeyModuleCompleteAcquire0(e, 1, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IkeextSaUpdateAdditionalAddressesByTunnelId0(e, 1, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    CHECK(p_IkeextSaUpdatePreferredAddressesByTunnelId0(e, 1, 0, NULL, NULL) == ERROR_NOT_SUPPORTED);
+    NOTHING();
+    CHECK(p_FwpmEngineClose0(e) == ERROR_SUCCESS);
+#undef NOTHING
+#undef FILTERS
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
@@ -1812,6 +2190,8 @@ int main(void)
     test_fwpuclnt();
     test_hnetcfg_review346();
     test_fwpuclnt_review346();
+    test_fwpuclnt_block_1440();
+    test_fwpuclnt_ipsec_1440();
 
     if (!fails) printf("QWAVE OK\n");
     return fails;

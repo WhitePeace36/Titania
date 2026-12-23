@@ -6485,8 +6485,7 @@ static WINAPI DWORD tt_DnsSetInterfaceSettings(DnsGuid_ guid, const void *s)
     static void *slot;
     auto fn = (fn_t)tt_cached_builtin(&slot, "iphlpapi", "SetInterfaceDnsSettings");
     if (fn) return fn(guid, s);
-    if (!s || !tt_mem_readable(s, 16)) return ERROR_INVALID_PARAMETER;
-    return 0;
+    return ERROR_ACCESS_DENIED;
 }
 static WINAPI void tt_DnsFreeCustomServers(DWORD *cnt, void **servers)
 {

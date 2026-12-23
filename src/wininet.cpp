@@ -563,7 +563,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
     DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
-    r->https_to_http = ((h->flags | sec_f) & 0x00008000u /* INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP */) != 0;
+    r->https_to_http = true;   /* Windows 11 follows it also without INTERNET_FLAG_IGNORE_REDIRECT_TO_HTTP (q1440.wininet.*.https_to_http.*) */
     tt_http_apply_sec_flags(r, sec_f | (h->flags & 0x00003000u));
     r->decompress = h->decoding;
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms;

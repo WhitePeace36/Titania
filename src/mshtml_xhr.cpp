@@ -708,7 +708,7 @@ struct AsyncFetchJob {
     void (*cb)(bool ok, std::string body, void *ctx) = nullptr;
     void (*cancel)(void *ctx) = nullptr;
     void *ctx = nullptr;
-    bool ok = false;
+    bool picture = false, ok = false;
     std::string body;
 };
 
@@ -748,12 +748,10 @@ static void *async_fetch_worker(void *arg)
     req.recv_ms = 10000;
     req.follow = true;
     if (tt_http_start(&req) && tt_http_wait_headers(&req)) {
-        long st = tt_http_status(&req);
-        std::string data;
-        if (st >= 200 && st < 400 && read_http_body_all(&req, data) >= 0) {
-            j->ok = true;
-            j->body = std::move(data);
-        }
+        std::string sniff, type;
+        const bool forbidden = j->picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
+            tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
+        j->ok = !forbidden && read_http_body_all(&req, j->body) >= 0;
     }
     auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j, async_fetch_cancel };
     if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
@@ -763,7 +761,7 @@ static void *async_fetch_worker(void *arg)
     return nullptr;
 }
 
-void tt_mshtml_fetch_url_async(const std::u16string &url,
+void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
                                void (*cb)(bool ok, std::string body, void *ctx), void *ctx,
                                void (*cancel)(void *))
 {
@@ -774,6 +772,7 @@ void tt_mshtml_fetch_url_async(const std::u16string &url,
     if (!j) { cb(false, {}, ctx); return; }
     j->hwnd = w;
     j->url_utf8 = tt_u16_to_utf8(url);
+    j->picture = picture;
     j->cb = cb;
     j->cancel = cancel;
     j->ctx = ctx;

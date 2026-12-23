@@ -66,6 +66,7 @@ static int asked_for(const WCHAR *path, PCCERT_CONTEXT *ca)
     return atoi(buf);
 }
 
+static BOOL finished;   /* the last picture was complete */
 /* gives a new <img> or <link> the address and waits for its event: 1 load, -1 error, 0 none in 10 s */
 static int fetch(IHTMLDocument2 *doc, BOOL link, const WCHAR *path)
 {
@@ -93,7 +94,15 @@ static int fetch(IHTMLDocument2 *doc, BOOL link, const WCHAR *path)
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     }
     CHECK(load.hits + error.hits == 1, "%ls: %d load, %d error", path, load.hits, error.hits);
-    if (im) IHTMLImgElement_Release(im);
+    if (im) {
+        VARIANT_BOOL complete = 7;
+        BSTR state = NULL;
+        CHECK(IHTMLImgElement_get_complete(im, &complete) == S_OK && IHTMLImgElement_get_readyState(im, &state) == S_OK && state, "complete, readyState");
+        finished = complete == VARIANT_TRUE;
+        CHECK(state && !wcscmp(state, finished ? L"complete" : L"uninitialized") && (finished || !complete), "%ls: complete %d, readyState %ls", path, complete, state);
+        SysFreeString(state);
+        IHTMLImgElement_Release(im);
+    }
     if (li) IHTMLLinkElement_Release(li);
     IHTMLElement_Release(el);
     SysFreeString(tag); SysFreeString(src); SysFreeString(rel);
@@ -124,6 +133,19 @@ int main(int argc, char **argv)
     CHECK(ev == 1 && n == 1, "picture, trusted CA: event %d (1: load), %d requests (1)", ev, n);
     ev = fetch(doc, TRUE, L"/pinned-css2"); n = asked_for(L"/pinned-css2", NULL);
     CHECK(ev == 1 && n == 1, "style sheet, trusted CA: event %d (1: load), %d requests (1)", ev, n);
+    /* CLR-7: what the server sends decides about a picture, not the status or the type (Windows 11 26100, q1440.doc11.img.* and .link.*) */
+    static const struct { const WCHAR *path; int event, link; } made[] = {
+        { L"200/image-gif/picture", 1 }, { L"404/image-gif/picture", 1 }, { L"200/text-plain/picture", 1 }, { L"200/image-png/picture", 1 }, { L"200/text-html/picture", 1 }, { L"200/-/picture", 1 },
+        { L"200/text-plain/picture/nosniff", -1 }, { L"200/text-html/text", -1 }, { L"404/text-html/text", -1 }, { L"200/image-gif/broken", -1 }, { L"200/image-gif/empty", -1 },
+        { L"200/image-gif/picture/nosniff", 1 },   /* (not recorded, and the next four neither) */
+        { L"200/image-svg+xml/drawing1", 1 }, { L"200/image-svg+xml/drawing2", 1 }, { L"200/image-svg+xml/drawing3", 1 }, { L"200/text-html/page", -1 },
+        { L"200/text-css/empty", 1, 1 }, { L"404/text-css/text", 1, 1 }, { L"200/text-html/text", 1, 1 }, { L"200/text-plain/text/nosniff", 1, 1 } };
+    for (unsigned i = 0; i < sizeof made / sizeof *made; i++) {
+        WCHAR path[100];
+        swprintf(path, 100, L"/pinned-made/%ls", made[i].path);
+        ev = fetch(doc, made[i].link, path);
+        CHECK(ev == made[i].event && (made[i].link || finished == (ev == 1)), "%ls %ls: event %d (1: load, -1: error), complete %d", made[i].link ? L"style sheet" : L"picture", made[i].path, ev, finished);
+    }
     CHECK(added && CertDeleteCertificateFromStore(added), "CA out of Root");
     CertCloseStore(root, 0);
     if (ca) CertFreeCertificateContext(ca);

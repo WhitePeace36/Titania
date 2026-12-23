@@ -328,7 +328,10 @@ static void test_webservices_channel(void)
             listen(ls, 2) == 0 && getsockname(ls, (struct sockaddr *)&sa, &slen) == 0) {
             USHORT hport = ntohs(sa.sin_port);
             void *ch = NULL;
-            hr = pCreate(0x08 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, &prop, 1, NULL, &ch, NULL);
+            static struct { ULONG type; void *properties; ULONG count; void *credential; } ssl = { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE */ };
+            static void *bindings[] = { &ssl };
+            static const struct { void *bindings; ULONG count; void *properties; ULONG property_count; } https = { bindings, 1 };   /* (without it Windows takes no https address) */
+            hr = pCreate(0x08 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, &prop, 1, &https, &ch, NULL);
             CHECK(hr == S_OK && ch, "WsCreateChannel HTTP hr=0x%08lx", (unsigned long)hr);
             if (ch) {
                 WCHAR url[64];

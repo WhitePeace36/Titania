@@ -1150,6 +1150,11 @@ struct IWinHttpRequest_ : IDispatch {
     virtual HRESULT WINAPI SetAutoLogonPolicy(LONG policy) = 0;
 };
 
+static void WINAPI on_secure_failure(HANDLE, DWORD_PTR ctx, DWORD status, void *info, DWORD)
+{
+    if (status == 0x10000 /* WINHTTP_CALLBACK_STATUS_SECURE_FAILURE */ && ctx) *(DWORD *)ctx = *(const DWORD *)info;
+}
+
 struct WinHttpUrlComponentsW_ {
     DWORD dwStructSize;
     WCHAR *lpszScheme;
@@ -1180,12 +1185,12 @@ enum : DWORD {
     WH_QUERY_RAW_HEADERS_CRLF = 22,
     WH_QUERY_CUSTOM         = 65535,
     WH_QUERY_FLAG_NUMBER    = 0x20000000,
-    WH_AUTH_TARGET_SERVER   = 0,
-    WH_AUTH_TARGET_PROXY    = 1,
-    WH_AUTH_SCHEME_BASIC    = 1,
     WH_OPT_SECURITY_FLAGS   = 31,
+    WH_OPT_ENABLE_FEATURE   = 79,
+    WH_OPT_SECURE_PROTOCOLS = 84,
     WH_OPT_REDIRECT_POLICY  = 88,
     WH_OPT_REDIRECT_NEVER   = 0,
+    WH_OPT_REDIRECT_NOT_TO_HTTP = 1,
     WH_OPT_REDIRECT_ALWAYS  = 2,
 };
 
@@ -1270,7 +1275,8 @@ class WinHttpRequestObj final : public IWinHttpRequest_ {
     bool enable_redirects_ = true;
     bool escape_disable_ = false;
     bool escape_disable_query_ = false;
-    LONG secure_protocols_ = 0x0A80; /* TLS 1.0/1.1/1.2 */
+    LONG secure_protocols_ = 0;
+    bool protocols_set_ = false;     /* by the program: only then WinHTTP's own default (TLS 1.2, 1.3) gives way */
     bool enable_tracing_ = false;
     bool revert_impersonation_ = false;
     bool https_to_http_redirects_ = false;
@@ -1795,8 +1801,8 @@ public:
         /* Snapshot request parameters under lock and transition ST_OPENED/ST_DONE -> ST_SENT */
         std::u16string method, url, ua, proxy_srv, bypass, c_user, c_pass;
         std::vector<std::pair<std::u16string, std::u16string>> hdrs;
-        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0;
-        bool has_c = false, redir = true;
+        LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0, protocols = 0;
+        bool has_c = false, redir = true, redir_to_http = false, revocation = false;
         uint32_t my_gen = 0;
         State prev_state = ST_OPENED;
         {
@@ -1816,7 +1822,10 @@ public:
             r_to = resolve_to_; c_to = connect_to_; s_to = send_to_; rv_to = recv_to_;
             c_user = cred_user_; c_pass = cred_pass_; c_flags = cred_flags_; has_c = has_creds_;
             ssl_ign = ssl_ignore_flags_;
+            if (protocols_set_) protocols = secure_protocols_;
             redir = enable_redirects_;
+            redir_to_http = https_to_http_redirects_;
+            revocation = enable_crl_check_;
         }
 
         /* Scope guard: restore prev_state on any error return so state_ never wedges at ST_SENT */
@@ -1851,8 +1860,8 @@ public:
         auto wh_req   = api_fn<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD)>("winhttp", "WinHttpOpenRequest");
         auto wh_to    = api_fn<BOOL (WINAPI *)(HANDLE, INT, INT, INT, INT)>("winhttp", "WinHttpSetTimeouts");
         auto wh_addh  = api_fn<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>("winhttp", "WinHttpAddRequestHeaders");
-        auto wh_cred  = api_fn<BOOL (WINAPI *)(HANDLE, DWORD, DWORD, const WCHAR *, const WCHAR *, void *)>("winhttp", "WinHttpSetCredentials");
         auto wh_setopt= api_fn<BOOL (WINAPI *)(HANDLE, DWORD, const void *, DWORD)>("winhttp", "WinHttpSetOption");
+        auto wh_setcb = api_fn<void *(WINAPI *)(HANDLE, void (WINAPI *)(HANDLE, DWORD_PTR, DWORD, void *, DWORD), DWORD, DWORD_PTR)>("winhttp", "WinHttpSetStatusCallback");
         auto wh_send  = api_fn<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR)>("winhttp", "WinHttpSendRequest");
         auto wh_recv  = api_fn<BOOL (WINAPI *)(HANDLE, void *)>("winhttp", "WinHttpReceiveResponse");
         auto wh_qhdr  = api_fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR *, void *, DWORD *, DWORD *)>("winhttp", "WinHttpQueryHeaders");
@@ -1896,6 +1905,13 @@ public:
             return (HRESULT)(0x80070000u | (e & 0xFFFFu));
         }
         if (wh_to) wh_to(hs, (INT)r_to, (INT)c_to, (INT)s_to, (INT)rv_to);
+        DWORD insecure = 0;   /* WINHTTP_CALLBACK_STATUS_FLAG_* */
+        if (wh_setcb) wh_setcb(hs, on_secure_failure, 0x10000 /* WINHTTP_CALLBACK_FLAG_SECURE_FAILURE */, 0);
+        if (DWORD sp = (DWORD)protocols; sp && wh_setopt && !wh_setopt(hs, WH_OPT_SECURE_PROTOCOLS, &sp, sizeof sp)) {
+            DWORD e = get_le ? get_le() : 87;
+            close_handles(hs, nullptr, nullptr);
+            return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+        }
 
         HANDLE hc = wh_conn(hs, host_buf.data(), uc.nPort, 0);
         if (!hc) {
@@ -1918,12 +1934,14 @@ public:
                 DWORD sf = (DWORD)ssl_ign;
                 wh_setopt(hrq, WH_OPT_SECURITY_FLAGS, &sf, sizeof(sf));
             }
-            DWORD rp = redir ? WH_OPT_REDIRECT_ALWAYS : WH_OPT_REDIRECT_NEVER;
+            DWORD rp = !redir ? WH_OPT_REDIRECT_NEVER : redir_to_http ? WH_OPT_REDIRECT_ALWAYS : WH_OPT_REDIRECT_NOT_TO_HTTP;
             wh_setopt(hrq, WH_OPT_REDIRECT_POLICY, &rp, sizeof(rp));
+            if (DWORD on = 1 /* WINHTTP_ENABLE_SSL_REVOCATION */; revocation) wh_setopt(hrq, WH_OPT_ENABLE_FEATURE, &on, sizeof on);
         }
-        if (has_c && wh_cred) {
-            DWORD target = (c_flags == 1) ? WH_AUTH_TARGET_PROXY : WH_AUTH_TARGET_SERVER;
-            wh_cred(hrq, target, WH_AUTH_SCHEME_BASIC, (const WCHAR *)c_user.c_str(), (const WCHAR *)c_pass.c_str(), nullptr);
+        if (has_c && wh_setopt) {   /* no scheme named: nothing is sent before a 401 or 407, and then the best one that it offers */
+            const DWORD opt = c_flags == 1 /* FOR_PROXY */ ? 0x1002 /* WINHTTP_OPTION_PROXY_USERNAME */ : 0x1000 /* WINHTTP_OPTION_USERNAME */;
+            wh_setopt(hrq, opt, c_user.c_str(), (DWORD)c_user.size());
+            wh_setopt(hrq, opt + 1 /* ..._PASSWORD */, c_pass.c_str(), (DWORD)c_pass.size());
         }
         if (wh_addh) {
             for (const auto &kv : hdrs) {
@@ -1953,10 +1971,12 @@ public:
 
         BOOL ok = wh_send(hrq, nullptr, 0,
                           req_body.empty() ? nullptr : req_body.data(),
-                          (DWORD)req_body.size(), (DWORD)req_body.size(), 0);
+                          (DWORD)req_body.size(), (DWORD)req_body.size(), (DWORD_PTR)&insecure);
         if (ok) ok = wh_recv(hrq, nullptr);
         if (!ok) {
             DWORD e = get_le ? get_le() : 12002;
+            if (e == 12175 /* ERROR_WINHTTP_SECURE_FAILURE */ && insecure)   /* 12157 and 12045 are recorded (q1440.whr.*) */
+                e = insecure & 0x4 /* CERT_REVOKED */ ? 12170 : insecure & 0x1 /* CERT_REV_FAILED */ ? 12057 : insecure & 0x8 /* INVALID_CA */ ? 12045 : 12157 /* CHANNEL_ERROR */;
             return (HRESULT)(0x80070000u | (e & 0xFFFFu));
         }
 
@@ -2153,8 +2173,7 @@ public:
             value->vt = VT_BOOL; value->boolVal = escape_disable_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
         case WH_REQOPT_UrlEscapeDisableQuery:
             value->vt = VT_BOOL; value->boolVal = escape_disable_query_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
-        case WH_REQOPT_SecureProtocols:
-            value->vt = VT_I4; value->lVal = secure_protocols_; return S_OK;
+        case WH_REQOPT_SecureProtocols: return E_INVALIDARG;   /* write-only: also after a put (q1440.whr.protocols.*) */
         case WH_REQOPT_EnableTracing:
             value->vt = VT_BOOL; value->boolVal = enable_tracing_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;
         case WH_REQOPT_RevertImpersonationOverSsl:
@@ -2199,6 +2218,8 @@ public:
             if ((lv & ~0x3300) != 0) return E_INVALIDARG;
             break;
         case WH_REQOPT_SecureProtocols:
+            if (variant_to_long(value, &lv) < 0 || (lv & ~0x2AA8) /* SSL 2 to TLS 1.3, the client bits */) return E_INVALIDARG;
+            break;
         case WH_REQOPT_MaxAutomaticRedirects:
         case WH_REQOPT_MaxResponseHeaderSize:
         case WH_REQOPT_MaxResponseDrainSize:
@@ -2226,7 +2247,7 @@ public:
         case WH_REQOPT_SelectCertificate: client_cert_ = std::move(s); break;
         case WH_REQOPT_URLCodePage: url_codepage_ = lv; break;
         case WH_REQOPT_SslErrorIgnoreFlags: ssl_ignore_flags_ = lv; break;
-        case WH_REQOPT_SecureProtocols: secure_protocols_ = lv; break;
+        case WH_REQOPT_SecureProtocols: secure_protocols_ = lv; protocols_set_ = true; break;
         case WH_REQOPT_MaxAutomaticRedirects: max_redirects_ = lv; break;
         case WH_REQOPT_MaxResponseHeaderSize: max_resp_header_sz_ = lv; break;
         case WH_REQOPT_MaxResponseDrainSize: max_resp_drain_sz_ = lv; break;

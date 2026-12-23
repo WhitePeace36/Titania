@@ -33,6 +33,9 @@
 #define DISPID_UNKNOWN            ((DISPID)-1)
 #define HRESULT_WIN32_(e)         ((HRESULT)(0x80070000u | ((DWORD)(e) & 0xFFFFu)))
 #define HR_FILE_NOT_FOUND         HRESULT_WIN32_(2)
+/* Nothing here blocks traffic, so no call may say that it does: what would block is refused with this (docs/UNSUPPORTED.md).
+ * Block rules that an earlier version stored can still be read, changed in other ways and removed. */
+#define HR_NOT_SUPPORTED          HRESULT_WIN32_(50)
 
 namespace hnetcfg {
 
@@ -1352,8 +1355,15 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
             {
                 tt::ScopedLock g(st.lock);
                 if (RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) {
+                    const NET_FW_ACTION action = r->action;
+                    const bool enabled = r->enabled;
                     HRESULT hr = fn(*r);
                     if (hr < 0) return hr;
+                    if (r->action == NET_FW_ACTION_BLOCK && (action != NET_FW_ACTION_BLOCK || (r->enabled && !enabled))) {
+                        r->action = action;
+                        r->enabled = enabled;
+                        return HR_NOT_SUPPORTED;
+                    }
                     live = true;
                     reg_id = r->reg_id;
                 }
@@ -1769,6 +1779,7 @@ public:
         RuleData rd;
         HRESULT hr = read_rule_from_com(rule, rd);
         if (hr < 0) return hr;
+        if (rd.action == NET_FW_ACTION_BLOCK) return HR_NOT_SUPPORTED;
         FwState &st = fw_state();
         st.ensure_loaded();
         RuleData displaced;   /* a replaced rule, released after the lock */
@@ -1879,17 +1890,18 @@ public:
                                    VARIANT_BOOL serviceSidRestricted) override
     {
         if (!serviceName || !*serviceName || !appName || !*appName) return E_INVALIDARG;
+        if (restrictService != VARIANT_FALSE) return HR_NOT_SUPPORTED;
         std::u16string svc = bstr_to_u16(serviceName), app = bstr_to_u16(appName);
         FwState &st = fw_state();
         tt::ScopedLock g(st.lock);
         for (auto &e : st.restricted_services) {
             if (ieq_u16(e.service_name, svc) && ieq_u16(e.app_name, app)) {
-                e.restricted = (restrictService != VARIANT_FALSE);
+                e.restricted = false;
                 e.sid_restricted = (serviceSidRestricted != VARIANT_FALSE);
                 return S_OK;
             }
         }
-        st.restricted_services.push_back({ svc, app, restrictService != VARIANT_FALSE, serviceSidRestricted != VARIANT_FALSE });
+        st.restricted_services.push_back({ svc, app, false, serviceSidRestricted != VARIANT_FALSE });
         return S_OK;
     }
     HRESULT WINAPI ServiceRestricted(BSTR serviceName, BSTR appName, VARIANT_BOOL *serviceRestricted) override
@@ -1928,16 +1940,23 @@ template <class T, class Fn> HRESULT get_profile(int idx, T *out, Fn &&fn)
     *out = locked(st.lock, [&] { return fn((const ProfileData &)st.profiles[idx]); });
     return S_OK;
 }
-template <class Fn> HRESULT set_profiles(int mask, Fn &&fn)
+template <class Fn, class Refuse> HRESULT set_profiles(int mask, Fn &&fn, Refuse &&refuse)
 {
     FwState &st = fw_state();
     st.ensure_loaded();
     {
         tt::ScopedLock g(st.lock);
+        for (int i = 0; i < 3; i++) if (mask & (1 << i) && refuse(st.profiles[i])) return HR_NOT_SUPPORTED;
         for (int i = 0; i < 3; i++) if (mask & (1 << i)) fn(st.profiles[i]);
     }
     st.persist_profiles(mask);
     return S_OK;
+}
+template <class Fn> HRESULT set_profiles(int mask, Fn &&fn) { return set_profiles(mask, fn, [](const ProfileData &) { return false; }); }
+/* a setting with a value that blocks traffic: that is refused for a profile that does not have it already */
+template <class T> HRESULT set_profiles_may_block(int mask, T ProfileData::*m, T v, T blocks)
+{
+    return set_profiles(mask, [=](ProfileData &p) { p.*m = v; }, [=](const ProfileData &p) { return v == blocks && p.*m != blocks; });
 }
 
 /* ---- FwPolicy2 ---- */
@@ -2005,7 +2024,8 @@ public:
     }
     HRESULT WINAPI put_BlockAllInboundTraffic(NET_FW_PROFILE_TYPE2 pt, VARIANT_BOOL block) override
     {
-        return set2(pt, [&](ProfileData &p) { p.block_all_inbound = (block != VARIANT_FALSE); });
+        if (!valid_profile2_mask(pt)) return E_INVALIDARG;
+        return set_profiles_may_block(normalize_profile2_mask(pt), &ProfileData::block_all_inbound, block != VARIANT_FALSE, true);
     }
     HRESULT WINAPI get_NotificationsDisabled(NET_FW_PROFILE_TYPE2 pt, VARIANT_BOOL *disabled) override
     {
@@ -2051,8 +2071,11 @@ public:
         std::vector<std::u16string> changed;
         {
             tt::ScopedLock g(st.lock);
+            const auto in_group = [&](const RuleData &r) { return r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask); };
+            if (enable != VARIANT_FALSE)
+                for (const auto &r : st.main_rules) if (r.action == NET_FW_ACTION_BLOCK && !r.enabled && in_group(r)) return HR_NOT_SUPPORTED;
             for (auto &r : st.main_rules) {
-                if (r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask)) {
+                if (in_group(r)) {
                     r.enabled = (enable != VARIANT_FALSE);
                     changed.push_back(r.reg_id);
                 }
@@ -2097,7 +2120,8 @@ public:
     HRESULT WINAPI put_DefaultInboundAction(NET_FW_PROFILE_TYPE2 pt, NET_FW_ACTION action) override
     {
         if (action != NET_FW_ACTION_BLOCK && action != NET_FW_ACTION_ALLOW) return E_INVALIDARG;
-        return set2(pt, [&](ProfileData &p) { p.default_inbound = action; });
+        if (!valid_profile2_mask(pt)) return E_INVALIDARG;
+        return set_profiles_may_block(normalize_profile2_mask(pt), &ProfileData::default_inbound, action, NET_FW_ACTION_BLOCK);
     }
     HRESULT WINAPI get_DefaultOutboundAction(NET_FW_PROFILE_TYPE2 pt, NET_FW_ACTION *action) override
     {
@@ -2106,7 +2130,8 @@ public:
     HRESULT WINAPI put_DefaultOutboundAction(NET_FW_PROFILE_TYPE2 pt, NET_FW_ACTION action) override
     {
         if (action != NET_FW_ACTION_BLOCK && action != NET_FW_ACTION_ALLOW) return E_INVALIDARG;
-        return set2(pt, [&](ProfileData &p) { p.default_outbound = action; });
+        if (!valid_profile2_mask(pt)) return E_INVALIDARG;
+        return set_profiles_may_block(normalize_profile2_mask(pt), &ProfileData::default_outbound, action, NET_FW_ACTION_BLOCK);
     }
     HRESULT WINAPI get_IsRuleGroupCurrentlyEnabled(BSTR group, VARIANT_BOOL *enabled) override
     {
@@ -2724,7 +2749,7 @@ public:
     }
     HRESULT WINAPI put_ExceptionsNotAllowed(VARIANT_BOOL v) override
     {
-        return set([&](ProfileData &p) { p.block_all_inbound = (v != VARIANT_FALSE); });
+        return set_profiles_may_block(1 << prof_idx_, &ProfileData::block_all_inbound, v != VARIANT_FALSE, true);
     }
     HRESULT WINAPI get_NotificationsDisabled(VARIANT_BOOL *v) override
     {

@@ -5068,18 +5068,18 @@ static void test_fwpuclnt_428(void)
     mmPc.ikeMmPolicy = &mmPol;
 
     CHECK(p_FwpmIPsecTunnelAdd0(eng, 0x80, &mmPc, &tunPc, 0, NULL, NULL) == 0x8032001Eu, "TunnelAdd bad flags -> INVALID_FLAGS");
-    CHECK(p_FwpmIPsecTunnelAdd0(eng, 1, &mmPc, &tunPc, 0, NULL, NULL) == 0, "FwpmIPsecTunnelAdd0");
-    CHECK(p_FwpmProviderContextGetByKey0(eng, &kTunKey, &pcOut) == 0 && pcOut && pcOut->type == 2 &&
-          pcOut->ikeQmTunnelPolicy && pcOut->ikeQmTunnelPolicy->tunnelEndpoints.remoteV4Address == 0x0A000002u,
-          "Tunnel stored as provider context");
+    /* Titania does not encrypt, so it refuses (docs/UNSUPPORTED.md): the user's decision, not a recording. Windows answers 0. */
+    CHECK(p_FwpmIPsecTunnelAdd0(eng, 1, &mmPc, &tunPc, 0, NULL, NULL) == ERROR_NOT_SUPPORTED, "FwpmIPsecTunnelAdd0 refuses");
+    CHECK(p_FwpmProviderContextGetByKey0(eng, &kTunKey, &pcOut) == 0x80320006u && !pcOut, "no tunnel policy is stored");
+    CHECK(p_FwpmProviderContextGetByKey0(eng, &kMmKey, &pcOut) == 0x80320006u && !pcOut, "no main mode policy is stored");
     p_FwpmFreeMemory0((void **)&pcOut);
 
     T428_IPSEC_STATS0 stats;
     memset(&stats, 0xCC, sizeof stats);
     CHECK(p_IPsecGetStatistics0(eng, NULL) == 0x8032001Cu, "IPsecGetStatistics0 NULL -> NULL_POINTER");
-    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 1, "IPsecGetStatistics0 activeTunnels == 1");
-    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0, "FwpmIPsecTunnelDeleteByKey0");
-    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320006u, "TunnelDelete double -> PROVIDER_CONTEXT_NOT_FOUND");
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 0, "IPsecGetStatistics0 activeTunnels == 0");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320008u /* recorded: sweep246 */, "FwpmIPsecTunnelDeleteByKey0 finds no tunnel");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320008u, "TunnelDelete double -> NOT_FOUND");
     CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 0, "IPsecGetStatistics0 activeTunnels == 0 after delete");
 
     /* ---- 7. FwpsOpenToken0 ---- */
@@ -5110,7 +5110,9 @@ static void test_fwpuclnt_428(void)
         CloseHandle(ptok);
     }
 
-    /* ---- 8. IPsec SA Contexts CRUD + Enum + Statistics ---- */
+    /* ---- 8. IPsec SA Contexts CRUD + Enum + Statistics ----
+     * Titania does not encrypt, so it refuses (docs/UNSUPPORTED.md): the user's decision, not a recording. Windows answers 0
+     * and knows the associations after that. */
     T428_IPSEC_TRAFFIC0 tr1, tr2;
     memset(&tr1, 0, sizeof tr1);
     tr1.ipVersion = 0; /* V4 */
@@ -5124,8 +5126,8 @@ static void test_fwpuclnt_428(void)
     UINT64 saId1 = 0, saId2 = 0, inFid1 = 0;
     CHECK(p_IPsecSaContextCreate0(eng, NULL, &inFid1, &saId1) == 0x8032001Cu, "SaContextCreate NULL traffic -> NULL_POINTER");
     CHECK(p_IPsecSaContextCreate0(eng, &tr1, &inFid1, NULL) == 0x8032001Cu, "SaContextCreate NULL id -> NULL_POINTER");
-    CHECK(p_IPsecSaContextCreate0(eng, &tr1, &inFid1, &saId1) == 0 && saId1 > 0 && inFid1 > 0, "IPsecSaContextCreate0 #1");
-    CHECK(p_IPsecSaContextCreate0(eng, &tr2, NULL, &saId2) == 0 && saId2 > saId1, "IPsecSaContextCreate0 #2");
+    CHECK(p_IPsecSaContextCreate0(eng, &tr1, &inFid1, &saId1) == ERROR_NOT_SUPPORTED && !saId1 && !inFid1, "IPsecSaContextCreate0 #1 refuses");
+    CHECK(p_IPsecSaContextCreate0(eng, &tr2, NULL, &saId2) == ERROR_NOT_SUPPORTED && !saId2, "IPsecSaContextCreate0 #2 refuses");
 
     /* Dynamic session cannot create SA context */
     HANDLE engDyn = NULL;
@@ -5167,41 +5169,25 @@ static void test_fwpuclnt_428(void)
     CHECK(p_IPsecSaContextAddInbound0(eng, saId1, NULL) == 0x8032001Cu, "AddInbound NULL -> NULL_POINTER");
     CHECK(p_IPsecSaContextAddInbound0(eng, 999999ULL, &bun) == 0x80320008u, "AddInbound missing id -> NOT_FOUND");
     bun.ipVersion = 1; /* V6 mismatch */
-    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x8032001Au, "AddInbound V6 on V4 -> TRAFFIC_MISMATCH");
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x80320008u, "AddInbound V6 on V4 -> NOT_FOUND");
     bun.ipVersion = 0;
-    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0, "IPsecSaContextAddInbound0");
-    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x8032001Bu, "AddInbound duplicate -> INCOMPATIBLE_SA_STATE");
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x80320008u, "IPsecSaContextAddInbound0 -> NOT_FOUND");
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x80320008u, "AddInbound again -> NOT_FOUND");
     bun.saList = &saOut;
-    CHECK(p_IPsecSaContextAddOutbound0(eng, saId1, &bun) == 0, "IPsecSaContextAddOutbound0");
+    CHECK(p_IPsecSaContextAddOutbound0(eng, saId1, &bun) == 0x80320008u, "IPsecSaContextAddOutbound0 -> NOT_FOUND");
 
-    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 2 && stats.totalSasAdded >= 2,
-          "IPsecGetStatistics0 activeSas==2 totalSasAdded>=2 (active=%u added=%u)", stats.activeSas, stats.totalSasAdded);
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 0 && stats.totalSasAdded == 0,
+          "IPsecGetStatistics0 activeSas==0 totalSasAdded==0 (active=%u added=%u)", stats.activeSas, stats.totalSasAdded);
 
     /* Enumerate SA contexts (paged 1-by-1 and filtered by remoteSubNet) */
     HANDLE hSaEnum = NULL;
     CHECK(p_IPsecSaContextCreateEnumHandle0(eng, NULL, &hSaEnum) == 0 && hSaEnum, "IPsecSaContextCreateEnumHandle0 NULL");
     if (hSaEnum) {
-        UINT32 total = 0, got = 0;
-        T428_IPSEC_SA_CONTEXT0 **batch = NULL;
-        while (p_IPsecSaContextEnum0(eng, hSaEnum, 1, &batch, &got) == 0 && got > 0) {
-            total += got;
-            if (batch[0]->saContextId == saId1) {
-                CHECK(batch[0]->inboundSa && batch[0]->inboundSa->saDirection == 1 &&
-                      batch[0]->inboundSa->traffic.localV4Address == 0xC0A80101u &&
-                      batch[0]->inboundSa->traffic.remoteV4Address == 0xC0A80102u &&
-                      batch[0]->inboundSa->saBundle.numSAs == 1 &&
-                      batch[0]->inboundSa->saBundle.saList[0].spi == 0x11223344u &&
-                      batch[0]->inboundSa->saBundle.ipsecId &&
-                      wcscmp(batch[0]->inboundSa->saBundle.ipsecId->mmTargetName, L"peer.local") == 0,
-                      "SA Context #1 inboundSa deep round-trip");
-                CHECK(batch[0]->outboundSa && batch[0]->outboundSa->saDirection == 0 &&
-                      batch[0]->outboundSa->traffic.remoteV4Address == 0xC0A80102u &&
-                      batch[0]->outboundSa->saBundle.saList[0].spi == 0x55667788u,
-                      "SA Context #1 outboundSa deep round-trip");
-            }
-            p_FwpmFreeMemory0((void **)&batch);
+        for (int page = 1; page <= 2; page++) {
+            UINT32 got = 77;
+            T428_IPSEC_SA_CONTEXT0 **batch = (T428_IPSEC_SA_CONTEXT0 **)&got;
+            CHECK(p_IPsecSaContextEnum0(eng, hSaEnum, 1, &batch, &got) == 0 && got == 0 && !batch, "IPsecSaContextEnum0 page %d is empty (got=%u)", page, got);
         }
-        CHECK(total == 2, "IPsecSaContextEnum0 paged got 2 (got=%u)", total);
         CHECK(p_IPsecSaContextDestroyEnumHandle0(eng, hSaEnum) == 0, "IPsecSaContextDestroyEnumHandle0");
     }
 
@@ -5213,17 +5199,16 @@ static void test_fwpuclnt_428(void)
     CHECK(p_IPsecSaContextCreateEnumHandle0(eng, &saTmpl, &hSaEnum) == 0 && hSaEnum, "IPsecSaContextCreateEnumHandle0 subnet");
     if (hSaEnum) {
         T428_IPSEC_SA_CONTEXT0 **batch = NULL; UINT32 got = 0;
-        CHECK(p_IPsecSaContextEnum0(eng, hSaEnum, 10, &batch, &got) == 0 && got == 1 && batch &&
-              batch[0]->saContextId == saId1, "IPsecSaContextEnum0 subnet filter matched only saId1");
+        CHECK(p_IPsecSaContextEnum0(eng, hSaEnum, 10, &batch, &got) == 0 && got == 0 && !batch, "IPsecSaContextEnum0 subnet filter matched nothing");
         p_FwpmFreeMemory0((void **)&batch);
         p_IPsecSaContextDestroyEnumHandle0(eng, hSaEnum);
     }
 
-    CHECK(p_IPsecSaContextDeleteById0(eng, saId1) == 0, "IPsecSaContextDeleteById0 #1");
+    CHECK(p_IPsecSaContextDeleteById0(eng, saId1) == 0x80320008u, "IPsecSaContextDeleteById0 #1 -> NOT_FOUND");
     CHECK(p_IPsecSaContextDeleteById0(eng, saId1) == 0x80320008u, "IPsecSaContextDeleteById0 double -> NOT_FOUND");
-    CHECK(p_IPsecSaContextDeleteById0(eng, saId2) == 0, "IPsecSaContextDeleteById0 #2");
-    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 0 && stats.totalSasDeleted >= 2,
-          "IPsecGetStatistics0 activeSas==0 totalSasDeleted>=2");
+    CHECK(p_IPsecSaContextDeleteById0(eng, saId2) == 0x80320008u, "IPsecSaContextDeleteById0 #2 -> NOT_FOUND");
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 0 && stats.totalSasDeleted == 0,
+          "IPsecGetStatistics0 activeSas==0 totalSasDeleted==0");
 
     /* Review regressions: dynamic session SetOption rejected, keyword 0x20 accepted, LayerSetSecurityInfo in txn rejected */
     {

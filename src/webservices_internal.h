@@ -1291,6 +1291,42 @@ struct WS_HTTP_SSL_BINDING_TEMPLATE {
     WS_SSL_TRANSPORT_SECURITY_BINDING_TEMPLATE sslTransportSecurityBinding;
 };
 
+enum WS_SECURITY_BINDING_TYPE : uint32_t {   /* (from 1, as in Microsoft's header; MinGW's counts from 0) */
+    WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE            = 1,
+    WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE       = 2,
+    WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE         = 3,
+    WS_USERNAME_MESSAGE_SECURITY_BINDING_TYPE         = 4,
+    WS_KERBEROS_APREQ_MESSAGE_SECURITY_BINDING_TYPE   = 5,
+    WS_XML_TOKEN_MESSAGE_SECURITY_BINDING_TYPE        = 6,
+    WS_SAML_MESSAGE_SECURITY_BINDING_TYPE             = 7,
+    WS_SECURITY_CONTEXT_MESSAGE_SECURITY_BINDING_TYPE = 8,
+    WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE = 9,
+};
+
+struct WS_SSL_TRANSPORT_SECURITY_BINDING {
+    WS_SECURITY_BINDING binding;
+    WS_CERT_CREDENTIAL *localCertCredential;
+};
+
+struct WS_USERNAME_MESSAGE_SECURITY_BINDING {
+    WS_SECURITY_BINDING binding;
+    ULONG bindingUsage;
+    void *clientCredential, *passwordValidator, *passwordValidatorCallbackState;
+};
+
+enum : ULONG {   /* WS_SECURITY_PROPERTY_ID and WS_SECURITY_BINDING_PROPERTY_ID, those that are read */
+    WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL            = 1,
+    WS_SECURITY_PROPERTY_EXTENDED_PROTECTION_POLICY            = 10,
+    WS_SECURITY_PROPERTY_SERVICE_IDENTITIES                    = 12,   /* (the last) */
+    WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_SCHEME       = 6,    /* 1 none, 2 basic, 4 digest, 8 NTLM, 16 negotiate, 32 passport */
+    WS_SECURITY_BINDING_PROPERTY_HTTP_HEADER_AUTH_TARGET       = 7,    /* 1 service, 2 proxy */
+    WS_SECURITY_BINDING_PROPERTY_CERT_FAILURES_TO_IGNORE       = 20,
+    WS_SECURITY_BINDING_PROPERTY_DISABLE_CERT_REVOCATION_CHECK = 21,
+    WS_SECURITY_BINDING_PROPERTY_DISALLOWED_SECURE_PROTOCOLS   = 22,
+    WS_SECURITY_BINDING_PROPERTY_CERTIFICATE_VALIDATION_CALLBACK_CONTEXT = 23,
+    WS_EXTENDED_PROTECTION_POLICY_ALWAYS                       = 3,
+};
+
 struct WS_HTTP_POLICY_DESCRIPTION {
     WS_CHANNEL_PROPERTIES channelProperties;
 };
@@ -1568,11 +1604,18 @@ struct WS_POLICY_PROPERTY {
     ULONG valueSize;
 };
 
+struct WS_SECURITY_CONSTRAINTS {
+    void *securityPropertyConstraints;
+    ULONG securityPropertyConstraintCount;
+    void **securityBindingConstraints;
+    ULONG securityBindingConstraintCount;
+};
+
 struct WS_POLICY_CONSTRAINTS {
     WS_CHANNEL_BINDING channelBinding;
     void *channelPropertyConstraints;
     ULONG channelPropertyConstraintCount;
-    void *securityConstraints;
+    const WS_SECURITY_CONSTRAINTS *securityConstraints;
     void *policyExtensions;
     ULONG policyExtensionCount;
 };

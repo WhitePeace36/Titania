@@ -547,9 +547,12 @@ static void connecting(BOOL calls)
     WCHAR url[64];
     swprintf(url, 64, L"https://127.0.0.1:%u/", ntohs(sa.sin_port));   /* a server that answers no handshake */
     WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
+    struct { WS_SECURITY_BINDING binding; void *credential; } ssl = { { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE: MinGW's enum counts from 0 */ } };
+    WS_SECURITY_BINDING *bindings[] = { &ssl.binding };
+    WS_SECURITY_DESCRIPTION https = { bindings, 1 };   /* (without it Windows takes no https address) */
     HRESULT hr, hr2;
-    if (calls) hr = WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, NULL, 0, NULL, 0, (WS_SERVICE_PROXY **)&ch, NULL), hr2 = WsOpenServiceProxy((WS_SERVICE_PROXY *)ch, &ep, NULL, NULL);
-    else hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
+    if (calls) hr = WsCreateServiceProxy(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &https, NULL, 0, NULL, 0, (WS_SERVICE_PROXY **)&ch, NULL), hr2 = WsOpenServiceProxy((WS_SERVICE_PROXY *)ch, &ep, NULL, NULL);
+    else hr = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &https, &ch, NULL), hr2 = WsOpenChannel(ch, &ep, NULL, NULL);
     CHECK(hr == S_OK && hr2 == S_OK, "WsOpenChannel %08lx %08lx", hr, hr2);
     start(&j[0], calls ? CALL : SEND, NULL, ch);
     SOCKET s = accept(srv, NULL, NULL);

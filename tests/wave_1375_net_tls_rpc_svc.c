@@ -428,7 +428,10 @@ static void test_wldap32_and_webservices_tls(PCCERT_CONTEXT cert)
                     if (dis) CertAddCertificateContextToStore(dis, cert, CERT_STORE_ADD_REPLACE_EXISTING, &dis_added);
                 }
                 void *ch = NULL, *msg = NULL;
-                HRESULT hr = p_create(16 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, NULL, 0, NULL, &ch, NULL);
+                static struct { ULONG type; void *properties; ULONG count; void *credential; } ssl = { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE */ };
+                static void *bindings[] = { &ssl };
+                static const struct { void *bindings; ULONG count; void *properties; ULONG property_count; } https = { bindings, 1 };   /* (without it Windows takes no https address) */
+                HRESULT hr = p_create(8 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, NULL, 0, &https, &ch, NULL);
                 CHECK(hr == S_OK && ch != NULL, "WsCreateChannel(step %d) failed: 0x%08lx", step, (unsigned long)hr);
                 if (ch) {
                     hr = p_open(ch, &addr, NULL, NULL);
@@ -438,8 +441,8 @@ static void test_wldap32_and_webservices_tls(PCCERT_CONTEXT cert)
                         hr = p_wms(ch, msg, NULL, NULL);
                         if (hr == S_OK) hr = p_wme(ch, msg, NULL, NULL);
                         if (step == 0)
-                            CHECK(hr == (HRESULT)0x803D000AL /* WS_E_SECURITY_VERIFICATION_FAILURE */,
-                                  "webservices #18 untrusted expected 0x803D000A, got 0x%08lx", (unsigned long)hr);
+                            CHECK(hr == (HRESULT)0x800B0109L /* CERT_E_UNTRUSTEDROOT: Windows 11 26100, q1440.client.channel.https.SSL */,
+                                  "webservices #18 untrusted expected 0x800B0109, got 0x%08lx", (unsigned long)hr);
                         else if (step == 1)
                             CHECK(hr == S_OK, "webservices #18 trusted ROOT expected S_OK, got 0x%08lx", (unsigned long)hr);
                         else

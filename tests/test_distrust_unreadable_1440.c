@@ -177,7 +177,10 @@ static HRESULT webservices_client(void)   /* (no header for it in every mingw) *
     void *ch = NULL, *msg = NULL;
     memset(&to, 0, sizeof to);
     to.url.length = (ULONG)wsprintfW(url, L"https://127.0.0.1:%u/", port); to.url.chars = url;
-    HRESULT hr = WsCreateChannel(16 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, NULL, 0, NULL, &ch, NULL);
+    static struct { ULONG type; void *properties; ULONG count; void *credential; } ssl = { 1 /* WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE */ };
+    static void *bindings[] = { &ssl };
+    static const struct { void *bindings; ULONG count; void *properties; ULONG property_count; } https = { bindings, 1 };   /* (without it Windows takes no https address) */
+    HRESULT hr = WsCreateChannel(8 /* WS_CHANNEL_TYPE_REQUEST */, 0 /* WS_HTTP_CHANNEL_BINDING */, NULL, 0, &https, &ch, NULL);
     if (hr == S_OK) hr = WsOpenChannel(ch, &to, NULL, NULL);
     if (hr == S_OK) hr = WsCreateMessageForChannel(ch, NULL, 0, &msg, NULL);
     if (hr == S_OK) hr = WsInitializeMessage(msg, 0 /* WS_BLANK_MESSAGE */, NULL, NULL);
@@ -561,7 +564,7 @@ static void tls(int line, BOOL trusted)
     DWORD plain = winhttp_client(0);
     ULONG ldap = ldap_client();
     HRESULT ws = webservices_client();
-    if (trusted ? st || plain || ldap || ws : st != SEC_E_UNTRUSTED_ROOT || plain != ERROR_WINHTTP_SECURE_FAILURE || !ldap || ws != (HRESULT)0x803D000A) {
+    if (trusted ? st || plain || ldap || ws : st != SEC_E_UNTRUSTED_ROOT || plain != ERROR_WINHTTP_SECURE_FAILURE || !ldap || ws != (HRESULT)0x800B0109 /* CERT_E_UNTRUSTEDROOT: Windows 11 26100, q1440.client.channel.https.SSL */) {
         printf("FAIL line %d: TLS, %strusted expected: schannel %#lx, WinHTTP %lu, ldap %#lx, webservices %#lx\n", line, trusted ? "" : "not ", st, plain, ldap, ws);
         fails++;
     }
