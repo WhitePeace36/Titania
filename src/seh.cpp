@@ -51,7 +51,7 @@
 extern "C" {
 extern WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern WINAPI void __attribute__((noreturn)) tt_restore_context_asm(CONTEXT *, EXCEPTION_RECORD *);
-extern void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *, bool step_at_rip);
+extern void tt_restore_context_iret(CONTEXT *, bool step_at_rip);   /* returns: tt_pe_new */
 WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
 extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
@@ -64,12 +64,18 @@ extern void __attribute__((noreturn)) tt_fastfail_dispatch(EXCEPTION_RECORD *rec
 void *tt_instr_kued = (void *)tt_KiUserExceptionDispatcher;   /* loader.cpp: ntdll's in-image KiUserExceptionDispatcher thunk */
 extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callback, NULL: none */
 extern CDECL int tt__setjmp(void *, void *);
-extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
+extern CDECL void tt_longjmp_raw(void *, int);   /* returns: tt_pe_new */
 extern void tt___chkstk(void);
 extern char tt___chkstk_p1[], tt___chkstk_p2[], tt___chkstk_p3[];
 extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_end[];
 }
 static void unwind_locks_drop(uintptr_t sp);
+extern "C" void tt_seh_frames_left(uintptr_t sp);
+/* A SetThreadContext made while this thread was inside a raise, an unwind or a longjmp (process_suspend.cpp tt_pe_new) counts from
+ * here on: the call is left for it. */
+extern "C" WINAPI void tt_pe_look(void);   /* (WINAPI: called from tt_eh_call and tt_veh_enter, whose callers keep rsi, rdi, xmm6-15) */
+extern __thread uint8_t tt_pe_new;
+static inline void pe_look(void) { if (__builtin_expect(tt_pe_new, 0)) tt_pe_look(); }
 static bool stack_ok(DWORD64 frame);
 extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCEPTION_RECORD *rec, void *retval, CONTEXT *ctx_param, void *history, CONTEXT *captured);
 extern "C" CDECL void tt_longjmp(void *, int);   /* seh_asm.S: the export, which passes its caller's context to tt_longjmp_c */
@@ -82,7 +88,8 @@ static void __attribute__((noreturn)) longjmp_direct(void *buf, int v)
     if ((t->sock_pins || (t->sio & 3)) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp))
         tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
     if ((tt_unwind_locks.n || tt_undos.top != tt_undos.e) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
-    tt_longjmp_raw(buf, v);
+    if (buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) tt_seh_frames_left(saved_rsp);   /* a running top-level filter call is left */
+    for (;;) { pe_look(); tt_longjmp_raw(buf, v); }
 }
 /* longjmp (ctx: its caller's context). A buffer with a Frame (setjmp's second argument) unwinds to it, as Windows:
  * the __finally blocks and C++ destructors of the frames it leaves run, restore_context loads the buffer (bug: they
@@ -771,9 +778,12 @@ static inline bool peek_u64(const void *a, DWORD64 *out)
 }
 extern "C" uintptr_t tt_stack_overflow_magic(void), tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 extern "C" __attribute__((visibility("hidden"))) uintptr_t tt_so_magic;
+extern "C" __attribute__((visibility("hidden"))) char tt_pe_ret_tramp[];
+extern "C" uintptr_t tt_pe_real_return(uintptr_t slot);   /* process_suspend.cpp: a SetThreadContext pending at slot */
 static inline __attribute__((always_inline)) uintptr_t real_return(uintptr_t ret, uintptr_t slot)   /* the same, for walks */
 {
-    return __builtin_expect(ret == __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED), 0) ? tt_real_return(ret, slot) : ret;
+    if (__builtin_expect(ret == __atomic_load_n(&tt_so_magic, __ATOMIC_RELAXED), 0)) ret = tt_real_return(ret, slot);
+    return __builtin_expect(ret == (uintptr_t)tt_pe_ret_tramp, 0) ? tt_pe_real_return(slot) : ret;
 }
 static inline __attribute__((always_inline)) bool peek_ret(DWORD64 slot, DWORD64 *ret)   /* a return address */
 {
@@ -1264,10 +1274,17 @@ static inline uintptr_t *dstack_push(CONTEXT *c)   /* for tt_eh_call */
 /* fn(a, b, c, d); *low: the stack pointer of the call */
 extern "C" WINAPI void *tt_eh_call(void *a, void *b, void *c, void *d, void *fn, uintptr_t *low);
 extern "C" const char tt_eh_call_ret[], tt_cxx_call_funclet_ret[];
+extern "C" WINAPI LONG tt_veh_enter(const void *a, const void *b, uintptr_t c, const void *fn);
+/* (the arguments wait in their home space) */
+#define TT_PE_LOOK "movq %rcx, 8(%rsp)\n    movq %rdx, 16(%rsp)\n    movq %r8, 24(%rsp)\n    movq %r9, 32(%rsp)\n" \
+        "    subq $0x28, %rsp\n    .cfi_adjust_cfa_offset 0x28\n    call tt_pe_look\n    addq $0x28, %rsp\n    .cfi_adjust_cfa_offset -0x28\n" \
+        "    movq 8(%rsp), %rcx\n    movq 16(%rsp), %rdx\n    movq 24(%rsp), %r8\n    movq 32(%rsp), %r9\n"
 __asm__(".pushsection .text\n"
         ".globl tt_eh_call, tt_eh_call_ret\n.hidden tt_eh_call, tt_eh_call_ret\n.type tt_eh_call,@function\n"
         "tt_eh_call:\n"
         "    .cfi_startproc\n"
+        "    cmpb $0, %fs:tt_pe_new@tpoff\n"
+        "    jne 1f\n"
         "    movq 0x28(%rsp), %rax\n"
         "    movq 0x30(%rsp), %r10\n"
         "    subq $0x28, %rsp\n"
@@ -1278,9 +1295,31 @@ __asm__(".pushsection .text\n"
         "    addq $0x28, %rsp\n"
         "    .cfi_adjust_cfa_offset -0x28\n"
         "    ret\n"
+        "1:  " TT_PE_LOOK
+        "    jmp tt_eh_call\n"
         "    .cfi_endproc\n"
         ".size tt_eh_call, .-tt_eh_call\n"
+        /* rcx, rdx, r8: the arguments of the vectored handler or its caller in ntdll (r9) */
+        ".globl tt_veh_enter, tt_veh_enter_end\n.hidden tt_veh_enter, tt_veh_enter_end\n.type tt_veh_enter,@function\n"
+        "tt_veh_enter:\n"
+        "    .cfi_startproc\n"
+        "    cmpb $0, %fs:tt_pe_new@tpoff\n"
+        "    jne 1f\n"
+        "    jmp *%r9\n"
+        "tt_veh_enter_end:\n"
+        "1:  " TT_PE_LOOK
+        "    jmp tt_veh_enter\n"
+        "    .cfi_endproc\n"
+        ".size tt_veh_enter, .-tt_veh_enter\n"
         ".popsection\n");
+/* pc: between the last look at tt_pe_new and the program */
+extern "C" bool tt_seh_leaving(uintptr_t pc)
+{
+    extern const char iret0[] __asm__("tt_restore_context_iret"), iret1[] __asm__("tt_restore_context_iret_end"), jump0[] __asm__("tt_longjmp_raw"),
+        jump1[] __asm__("tt_longjmp_raw_end"), call0[] __asm__("tt_eh_call"), veh0[] __asm__("tt_veh_enter"), veh1[] __asm__("tt_veh_enter_end");
+    auto in = [pc](const char *a, const char *b) { return pc - (uintptr_t)a < (uintptr_t)(b - a); };
+    return in(iret0, iret1) || in(call0, tt_eh_call_ret) || in(veh0, veh1) || in(jump0, jump1);
+}
 /* for a language handler of Titania's (ret: its return address, sp: the stack pointer there): what its own calls into the
  * program store. Called by another handler of the program, that one's frame is in between: nothing, unless that frame has no
  * handler a walk would have to ask (__GSHandlerCheck_SEH; bug: /GS code paid for a DWARF walk per exception). */
@@ -1494,17 +1533,37 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
     if (__builtin_expect(tt_fs_stored, 0) && (safe_ctx.EFlags & 0x10000) && tt_fs_resume(nullptr, (uintptr_t)safe_ctx.Rip)) safe_ctx.EFlags &= ~0x10000u;
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
+    for (;;) {
+    pe_look();
     /* last before the asm, no host code after it: its fxrstor sets the lower halves and keeps these */
     if (ymmh) tt_ymmh_load(ymmh);
     /* M-1: always restore via iretq on the current stack so 0 bytes below safe_ctx.Rsp are ever written
      * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
     tt_restore_context_iret(&safe_ctx, step_at_rip && (safe_ctx.EFlags & 0x100));
+    }
 }
 static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh, const CONTEXT *live = nullptr, bool live_gp = false)
 {
     alignas(16) CONTEXT safe_ctx;
     memcpy(&safe_ctx, ctx, sizeof safe_ctx);
     restore_context_local(&safe_ctx, ctx, rec, step_at_rip, ymmh, live, live_gp);
+}
+extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm);   /* process_suspend.cpp */
+static bool on_this_stack(uintptr_t a);
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
+{
+    alignas(16) CONTEXT set;
+    alignas(16) uint8_t ymmh[256];
+    bool ymm = false;
+    uintptr_t slot = tt_pe_take(&set, ymmh, &ymm);
+    if (!slot) return;
+    /* everything below the call's return is left, wherever the new stack pointer lies */
+    tt_nosuspend = tt_ns_blocked = 0;
+    while (ddepth > 0 && on_this_stack((uintptr_t)dstack_ctx(ddepth - 1)) && (uintptr_t)dstack_ctx(ddepth - 1) < slot) ddepth--;
+    tt_seh_frames_left(slot);
+    tt_exc_bt_trim(slot, tt_stack_low(tt_teb()), *(uintptr_t *)(tt_teb() + TEB_StackBase));
+    set.ContextFlags = CONTEXT_FULL;   /* (the debug registers are the thread's already) */
+    restore_context(&set, NULL, false, ymm ? ymmh : NULL);
 }
 /* Classify a CONTEXT's XSTATE AVX payload matching ctx_xstate() validation:
  *  - Active:    valid CONTEXT_XSTATE covering AVX with Mask.AVX == 1 (out populated)
@@ -2305,7 +2364,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
                 if (veh_trace_has_budget(exc_code, &veh_pre_rare_n, &veh_pre_gen_n))
                     trace_veh_pre(rec, ctx, (const void *)fn);
             }
-            if (((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
+            if (((tramp && kued_ret_slot) ? tt_veh_enter((const void *)fn, &ep, kued_ret_slot, (const void *)tramp) : tt_veh_enter(&ep, NULL, 0, (const void *)fn)) == -1) r = -1;
         }
         tt_unix_call_unpause(ucall_slot);
         if (__builtin_expect(r == -1 && dbg_eligible && fn && veh_trace_has_budget(exc_code, &veh_cont_rare_n, &veh_cont_gen_n), 0))
@@ -2437,6 +2496,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
+    pe_look();
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) {
         tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -3264,6 +3324,7 @@ static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD f
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+    pe_look();   /* (before the walk through host frames) */
     real_rip(ctx);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(code, ctx, &caller) ? &caller : NULL;
     tt_xstate_raise(ctx, ymmh);   /* no debug registers: Win11 x64 hands a raise's context over without them */
@@ -3298,6 +3359,7 @@ static __attribute__((noinline)) WINAPI void rtl_raise(EXCEPTION_RECORD *rec, CO
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
+    pe_look();
     real_rip(ctx);
     CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(rec->ExceptionCode, ctx, &caller) ? &caller : NULL;
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
@@ -3609,6 +3671,7 @@ static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec
     tt_xstate_fault(&ff.ctx, ff.xs, ymmh);
     kued_dbg_done_rec = &ff.rec;
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    pe_look();
     tt_jump_kued(kued, &ff.ctx, ff.ctx.R12);
 }
 
@@ -3711,7 +3774,6 @@ extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
 extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
-extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
 extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot);

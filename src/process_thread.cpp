@@ -206,12 +206,9 @@ static void apply_host_threads_unlocked(const cpu_set_t *startup, bool had, cons
     closedir(d);
 }
 static tt_thread *thread_of(HANDLE h, tt::Ref &ref) { return thread_from_handle(h, ref); }
-static bool is_current_process(HANDLE h)
-{
-    if (h == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    return o && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) == (DWORD)getpid();
-}
+extern DWORD tt_spawn_pid(HANDLE h);
+/* whatever the handle's rights (bug: by GetProcessId, which needs a query right) */
+static bool is_current_process(HANDLE h) { return h == (HANDLE)(LONG_PTR)-1 || tt_spawn_pid(h) == (DWORD)getpid(); }
 /* another process's setting (ntdll.cpp tt_process_info_remote: through its handle broker); its Win32 error */
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 /* Windows kernelbase!SetPriorityClass extracts the first matching priority class bit, ignoring extra bits */

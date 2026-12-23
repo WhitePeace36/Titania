@@ -1315,7 +1315,8 @@ static bool process_handle(HANDLE h)
  * pages to the standby list on Windows, so nothing observable is left out. Another process's are kept there
  * (proc_page.h; PROCESS_SET_QUOTA to set them, as on Windows); one that does not answer:
  * ERROR_ACCESS_DENIED to set, the defaults. */
-static bool other_process(HANDLE h) { return h != (HANDLE)(LONG_PTR)-1 && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) != (DWORD)getpid(); }
+extern DWORD tt_spawn_pid(HANDLE h);
+static bool other_process(HANDLE h) { return h != (HANDLE)(LONG_PTR)-1 && tt_spawn_pid(h) != (DWORD)getpid(); }
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *mx, DWORD *flags)
 {

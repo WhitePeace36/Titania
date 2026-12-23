@@ -395,6 +395,9 @@ static bool at_syscall(void *uc, uintptr_t *caller)
 #endif
     return true;
 }
+#ifdef __x86_64__
+extern "C" bool tt_seh_leaving(uintptr_t pc);   /* seh.cpp */
+#endif
 /* true: do not stop here, the suspender asks again */
 static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
 static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
@@ -402,6 +405,9 @@ static bool pc_no_stop(void *uc)
 {
     const nostop_tab *ns = nostop_snapshot();
     uintptr_t pc = UC_PC(uc), caller;
+#ifdef __x86_64__
+    if (tt_seh_leaving(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
+#endif
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
      * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
@@ -690,6 +696,7 @@ static void stop_signal(pid_t tid, bool force, bool self)
  * thread really is, the return address, not that page. (A sampling profiler or a garbage collector that looks
  * the program counter up would find no module there.) true: the saved context was changed. */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 #ifdef __x86_64__
 #define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
 #define CTX_PC(c) ((c)->Rip)
@@ -1027,6 +1034,12 @@ struct alignas(16) pe_ctx16 { CONTEXT c; };
 struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
+/* The thread armed a record since it last looked. A raise, an unwind and a longjmp leave the call without a return to its slot:
+ * seh.cpp looks before its steps into the program, and in tt_seh_leaving's instructions no thread is stopped. Without a look: the
+ * catch blocks and destructors that cxx_eh64.cpp starts (tt_cxx_call_funclet). (Bug: a
+ * context set while the thread was inside a raise was never applied, or the search for a handler read the trampoline as a return
+ * address and the program ended.) */
+__thread uint8_t tt_pe_new;
 static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
 /* the record pending at slot (which holds tt_pe_ret_tramp), or -1 */
 static int pe_rec_at(const uintptr_t *slot)
@@ -1126,6 +1139,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
+    ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
     if (!tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
@@ -1162,8 +1176,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
         _Unwind_Backtrace(pe_frame, w);
         uintptr_t s = (uintptr_t)w->slot;
         if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
-            if (w->pend) ok = *w->slot == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
-            else ok = *w->slot == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
+            const uintptr_t held = tt_real_return(*w->slot, s);
+            if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
+            else ok = held == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
 #ifndef __x86_64__
             if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
 #endif
@@ -1358,6 +1373,7 @@ static void pe_arm(tt_thread *t, void *uc)
             memcpy(&r->set.c, sctx, sizeof r->set.c);
             if (t->susp_ymm & 2) { memcpy(r->ymmh, t->susp_ymmh, 256); r->ymm = 1; }
             __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
+            tt_pe_new = 1;
         }
         return;
     }
@@ -1370,14 +1386,48 @@ static void pe_arm(tt_thread *t, void *uc)
         susp_fatal_log(msg, sizeof msg - 1);
         return;
     }
-    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = *slot;
+    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
     if (r->ymm) memcpy(r->ymmh, t->susp_ymmh, 256);
-    *slot = (uintptr_t)tt_pe_ret_tramp;
+    /* (behind a pending overflow: the return raises that one with the new context, seh.cpp) */
+    if (*slot == tt_stack_overflow_magic() && t->so_slot == (void **)slot) t->so_ret = (void *)tt_pe_ret_tramp;
+    else *slot = (uintptr_t)tt_pe_ret_tramp;
     __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
+    tt_pe_new = 1;
 }
+#ifdef __x86_64__
+/* what tt_pe_ret_tramp, read at slot, stands for */
+extern "C" uintptr_t tt_pe_real_return(uintptr_t slot)
+{
+    int i = pe_rec_at((const uintptr_t *)slot);
+    return i < 0 ? (uintptr_t)tt_pe_ret_tramp : pe_recs[i].ra;
+}
+/* The context pending at the return of the call this thread is in, which will not come: into *c (ymmh: *ymm). The slot; 0: none */
+extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
+{
+    tt_pe_new = 0;
+    pe_walk w = {};
+    w.started = true;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    if (sigsetjmp(jb, 0) == 0) { tt_unwind_guard = &jb; _Unwind_Backtrace(pe_frame, &w); }   /* (the mask: seh.cpp host_raise_caller) */
+    tt_unwind_guard = outer;
+    int i = w.pend ? pe_rec_at(w.slot) : -1;
+    if (i < 0) return 0;
+    pe_rec *r = &pe_recs[i];
+    uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+    /* (the view stands for a thread inside the call: with its program counter left as shown, the call goes on. Bug: it ended there) */
+    if (CTX_PC(&r->set.c) == CTX_PC(&r->shown.c)) return 0;
+    if (!pe_rec_take(r, v, 1)) return 0;
+    memcpy(c, &r->set.c, sizeof *c);
+    if ((*ymm = r->ymm)) memcpy(ymmh, r->ymmh, 256);
+    *w.slot = r->orig_slot;   /* (the program may go on below it) */
+    __atomic_store_n(&r->state, v & ~3u, __ATOMIC_RELEASE);
+    return (uintptr_t)w.slot;
+}
+#endif
 /* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
  * The pending context goes into the signal frame. false: none is pending for this return. */
 extern "C" bool tt_pe_ret_apply(void *uc)
@@ -1714,8 +1764,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
         if (term_take(t, ucv, pe ? &pw : NULL)) return;   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) break;   /* (resumed: nobody waits for its stop) */
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
-        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
     uintptr_t old_pc = UC_PC(ucv), old_sp = UC_SP(ucv);
@@ -1739,8 +1789,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     t->susp_ymm = 0;
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
-        /* (moved out of a wait: the clock runs for it, kuser.cpp) */
-        if (UC_PC(ucv) != old_pc && __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST)) tt_kuser_woke();
+        /* (moved out of a wait: the clock runs for it, kuser.cpp. Bug: not when its mark was cleared already and the clock did not run yet) */
+        if (UC_PC(ucv) != old_pc) { __atomic_exchange_n(tt_wait_mark(t), 0, __ATOMIC_SEQ_CST); tt_kuser_woke(); }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
@@ -1976,7 +2026,7 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
     }
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
-    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
+    if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST)) futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
     return true;
 }
 /* signal: the stop signal for another thread; false if it is gone */
@@ -2280,6 +2330,21 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 52) return masked_calls_test(arg);
     if (op == 56) { struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 }; while (nanosleep(&ts, &ts) && errno == EINTR) { } return 0; }   /* a wait that nobody knows (kuser.cpp) */
     if (op == 55) return host_deep(arg);
+    if (op == 57 || op == 58) {   /* 57, the start of a thread: a wait until the clock is slow, then for up to 5 s the gap between "no wait any more" and tt_kuser_woke. 58: a wait until it is there */
+        static uint32_t gap;
+        if (op == 58 && arg) return tt_kuser_mapped;
+        uint32_t *mark = tt_wait_mark(tt_current());
+        struct timespec nap = { 0, 10000000 }, most = { 3, 0 };   /* (rare looks: the clock slows down for a program that pauses) */
+        __atomic_store_n(mark, 1, __ATOMIC_SEQ_CST);
+        if (op == 57) for (int i = 0; i < 300 && tt_kuser_mapped; i++) nanosleep(&nap, NULL);
+        else futex_op(&gap, FUTEX_WAIT_PRIVATE, 0, &most);
+        __atomic_store_n(mark, 0, __ATOMIC_SEQ_CST);
+        if (op == 58) return __atomic_exchange_n(&gap, 0, __ATOMIC_ACQUIRE) && !tt_kuser_mapped;
+        __atomic_store_n(&gap, 1, __ATOMIC_RELEASE);
+        futex_op(&gap, FUTEX_WAKE_PRIVATE, 1, NULL);
+        for (uint64_t end = tt_monotonic_100ns() + 50000000; tt_monotonic_100ns() < end; ) __builtin_ia32_pause();
+        return 0;
+    }
     if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
     if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
     if (op == 10) return __atomic_load_n(&tt_current()->susp_ctx, __ATOMIC_ACQUIRE) ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
@@ -2937,6 +3002,7 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
     extern DWORD tt_spawn_pid(HANDLE h);
     if (h == (HANDLE)(LONG_PTR)-1) return tt_cached_pid();
     DWORD pid = tt_spawn_pid(h);
+    if (pid && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return pid;
 }
