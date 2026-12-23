@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/endian.h"
+#include "util/read_once.h"
 #include <string>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -221,6 +222,16 @@ static const char SD_XATTR[] = "user.wine.sd";
 struct sd_view;
 /* the parts of a descriptor; a self-relative blob of `len` bytes is checked to stay inside it */
 struct sd_view { const BYTE *part[4]; WORD ctrl; };   /* owner, group, SACL, DACL */
+/* sd_copy's private copy of a program's descriptor: the parts point into it */
+struct sd_snap : sd_view {
+    BYTE rev = 0, sbz1 = 0;
+    size_t used = 0;          /* bytes of small, or of big when they do not fit */
+    BYTE small[512];
+    std::vector<BYTE> big;
+    sd_snap() : sd_view{} {}
+    sd_snap(const sd_snap &) = delete;
+    sd_snap &operator=(const sd_snap &) = delete;
+};
 static const WORD part_ctrl[4] = { 0x0001, 0x0002, 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x2000, 0x0004 | 0x0008 | 0x0100 | 0x0400 | 0x1000 };
 static const GENERIC_MAPPING_ file_mapping = { 0x120089, 0x120116, 0x1200A0, 0x1F01FF };
 static const GENERIC_MAPPING_ key_mapping = { 0x20019, 0x20006, 0x20019, 0xF003F };
@@ -234,8 +245,10 @@ namespace tt_sec {
 sid_buf account_domain_sid(void);
 size_t ace_sid_at(const BYTE *ace);
 void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid);
-BYTE *acl_end(ACL_ *acl);
-bool acl_ok(const ACL_ *acl);
+BYTE *acl_end(ACL_ *acl, ACL_ *hdr);   /* probes the ACL; *hdr: the header it went by */
+BYTE *acl_end(ACL_ *acl, const ACL_ &h);
+bool acl_ok(const ACL_ *acl, ACL_ h);
+static inline bool acl_ok(const ACL_ *acl) { ACL_ h; tt_read_once(h, acl); return acl_ok(acl, h); }
 extern __thread bool acl_overflow;
 BYTE acl_rev(const ACL_ *a);
 BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
@@ -261,7 +274,8 @@ uint32_t machine_part(int i);
 std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2);
 sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
 DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
-DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);
+DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);   /* a blob of Titania's own */
+DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);
@@ -282,10 +296,23 @@ static inline bool sid_readable_valid(const void *s)
 {
     return s && tt_mem_readable(s, 8) && sid_valid(s) && tt_mem_readable(s, sid_len(s));
 }
-static inline bool acl_readable_ok(const ACL_ *a)
+static inline bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr)   /* hdr: the header it was checked with */
 {
-    return a && tt_mem_readable(a, sizeof(ACL_)) && a->AclSize >= sizeof(ACL_) && tt_mem_readable(a, a->AclSize) && acl_ok(a);
+    ACL_ h;
+    if (!a || !tt_mem_readable(a, sizeof h)) return false;
+    tt_read_once(h, a);
+    if (hdr) *hdr = h;
+    return h.AclSize >= sizeof h && tt_mem_readable(a, h.AclSize) && acl_ok(a, h);
 }
+/* A second thread of the program can change a SID, ACL or descriptor between a check and its use, so each length is
+ * read once: check, use and store these copies, never the original. False: not readable (*st says why) or not valid
+ * (*st 0). Without st they take Titania's own memory too, which on i386 can lie above the program's addresses. */
+bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st = nullptr);
+bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st = nullptr);
+/* SD_ANY_SID: the owner and group with any revision and up to 255 sub-authorities. SD_ANY_PART: ACLs without their
+ * SE_*_PRESENT bit and parts at odd offsets too (what the Rtl functions look at) */
+enum { SD_ANY_SID = 1, SD_ANY_PART = 2 };
+bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl = nullptr, unsigned any = 0);
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);
@@ -304,7 +331,7 @@ void token_ref(token *t);
 bool token_type_imp(const token *t);
 void token_unref(token *t);
 sid_buf user_sid(void);
-bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr, bool check_sids = true);
+bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr, bool check_sids = true);   /* Titania's own memory; a program's: sd_copy */
 sid_buf wk_sid(const wk &w);
 DWORD write_sd(int fd, const char *upath, const sd_view &v, bool dyn);
 sid_buf none_group_sid(void);
