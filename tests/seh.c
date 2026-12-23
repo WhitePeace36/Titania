@@ -1702,7 +1702,7 @@ static int seh_context_parity_364(void)
         h5_seen_flags = 0; h5_seen_dr0 = h5_seen_dr1 = h5_seen_dr7 = 0; h5_mode = 1;
         __try { poke((volatile int *)0x10, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { }
         if ((h5_seen_flags & CONTEXT_DEBUG_REGISTERS) != CONTEXT_DEBUG_REGISTERS ||
-            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 || 
+            h5_seen_dr0 != (DWORD64)(ULONG_PTR)&h5_var0 || h5_seen_dr1 != (DWORD64)(ULONG_PTR)&h5_var1 ||
             h5_seen_dr7 != 0x405 || h5_seen_dr6 != 0xFFFF0FF0) {   /* recorded on 26100 for exactly this, p29_sweep282 (seh.c:1706): 405, not the 5 that stood here */
             printf("H5(a) AV FAIL: flags=%#lx dr0=%#llx dr1=%#llx dr7=%#llx\n",
                    h5_seen_flags, (unsigned long long)h5_seen_dr0, (unsigned long long)h5_seen_dr1, (unsigned long long)h5_seen_dr7);

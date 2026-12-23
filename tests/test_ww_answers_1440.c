@@ -468,7 +468,8 @@ static void test_debugger_case(int at)
     PROCESS_INFORMATION pi;
     DEBUG_EVENT ev;
     ULONG_PTR f = at == AT_THREAD ? (ULONG_PTR)hw_2 : (ULONG_PTR)hw_1;
-    const DWORD ran = X64 ? 0x401 : 1;
+    const int two = at == AT_THREAD;   /* there with Dr1, and Dr0 armed too for a function this thread does not run */
+    const DWORD arm = two ? 5 : 1, ran = arm | (X64 ? 0x400 : 0);
     int bps = 0, dlls = 0, steps = 0, is_set = 0;
     DWORD code = 0;
     HANDLE t = NULL;
@@ -499,7 +500,7 @@ static void test_debugger_case(int at)
             } else if (r->ExceptionCode == EXCEPTION_SINGLE_STEP) {
                 CHECKX((ULONG_PTR)r->ExceptionAddress, f); steps++;
                 CONTEXT h = get_dr(t);
-                CHECKX(h.Dr0, f); CHECKX(h.Dr6, 0xFFFF0FF1); CHECKX(h.Dr7, ran);
+                CHECKX(two ? h.Dr1 : h.Dr0, f); CHECKX(h.Dr6, two ? 0xFFFF0FF2 : 0xFFFF0FF1); CHECKX(h.Dr7, ran);
                 c.EFlags |= 0x10000;   /* RF: go on over it */
                 CHECKX(SetThreadContext(t, &c), TRUE);
             } else go = DBG_EXCEPTION_NOT_HANDLED;
@@ -512,9 +513,10 @@ static void test_debugger_case(int at)
         }
         if (here == at) {
             is_set = 1;
-            set_dr(t, f, 0, 0, 1);
+            const ULONG_PTR other = f - (ULONG_PTR)hw_2 + (ULONG_PTR)hw_1;
+            set_dr(t, two ? other : f, two ? f : 0, 0, arm);
             CONTEXT c = get_dr(t);
-            CHECKX(c.Dr0, f); CHECKX(c.Dr1 | c.Dr2 | c.Dr3 | c.Dr6, 0); CHECKX(c.Dr7, 1);
+            CHECKX(c.Dr0, two ? other : f); CHECKX(c.Dr1, two ? f : 0); CHECKX(c.Dr2 | c.Dr3 | c.Dr6, 0); CHECKX(c.Dr7, arm);
         }
         CHECKX(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, go), TRUE);
         if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) { code = ev.u.ExitProcess.dwExitCode; break; }
