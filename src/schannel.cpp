@@ -137,7 +137,7 @@ struct sch_cred {
     DWORD revocation = 0;                /* SCH_CRED_REVOCATION_* and what to ignore; 0: no check */
     std::string ciphers, suites;         /* what is left of ours when the program forbids some; empty: all */
     int min_ver = 0, max_ver = 0;
-    bool ntlm = false, has_auth_id = false, is_server = false, is_dtls = false;
+    bool ntlm = false, has_auth_id = false, is_server = false, is_dtls = false, nego = false;
     ULONG cred_use = 0;
     DWORD enabled_protocols = 0;
     std::string user_name;
@@ -162,7 +162,7 @@ struct sch_ctx {
     SECURITY_STATUS revocation_st = SEC_E_OK;
     int kind() const { return manual ? 1 : (int)revocation; }   /* sessions of connections that were checked differently stay apart */
     bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
-    bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, is_dtls = false, dtls_started = false;
+    bool ntlm = false, ntlm_server = false, ntlm_mutual = false, has_auth_id = false, nego = false, is_dtls = false, dtls_started = false;
     bool alert_pending = false;
     uint8_t alert_level = 0, alert_desc = 0;
     uint8_t ntlm_stage = 0;
@@ -1058,6 +1058,7 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         sch_cred *c = new (std::nothrow) sch_cred{};
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
         c->ntlm = allow_inbound;
+        c->nego = is_negotiate(package);
         c->cred_use = use & 3u;
         if (auth && parse_winnt_auth_id(auth, &c->user_name)) {
             c->has_auth_id = true;
@@ -1458,26 +1459,27 @@ SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *
     return SEC_E_OK;
 }
 
-static ULONG ntlm_client_attr(ULONG req, ULONG flags, bool stage1, bool mutual)
+static ULONG ntlm_client_attr(ULONG req, ULONG flags, bool stage1, bool mutual, bool nego)
 {
     ULONG ret = req & (ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */);
     if (stage1) {
+        if (nego) return ret | 0x1000 /* INTERMEDIATE_RETURN; nothing of what was asked (Win11 26100, q1440.ntlm.Negotiate.*) */;
         ret |= req & (4 | 8 | 0x10 | 0x10000);
         if (req & 0x10 /* CONFIDENTIALITY */) ret |= 0x10000 /* INTEGRITY */;
         return ret;
     }
-    if (mutual) ret |= 2u /* ISC_RET_MUTUAL_AUTH */;
+    if (nego) ret |= 0x1000;
+    if (mutual || nego) ret |= 2u /* ISC_RET_MUTUAL_AUTH */;
     if (flags & 0x10 /* NTLMSSP_NEGOTIATE_SIGN */) ret |= 0x10000 | 8 | 4;
     if (flags & 0x20 /* NTLMSSP_NEGOTIATE_SEAL */) ret |= 0x10 | 0x10000 | 8 | 4;
     return ret;
 }
 
-/* Win11 26100: a CHALLENGE answering a NEGOTIATE that offers neither signing nor sealing reports what the server
- * asked for (replay, sequence, confidentiality, integrity); otherwise what the client's flags give */
+/* Win11 26100 (q1440.ntlm.*): a CHALLENGE reports what the server asked for beside what the client's flags give */
 static ULONG ntlm_server_attr(ULONG req, ULONG flags, bool stage1)
 {
     ULONG ret = req & ((stage1 ? ISC_REQ_ALLOCATE_MEMORY : 0u) | 0x800 /* CONNECTION */);
-    if (stage1 && !(flags & 0x30 /* SIGN | SEAL */)) ret |= req & (4 | 8 | 0x10 | 0x20000 /* ASC_REQ_INTEGRITY */);
+    if (stage1) ret |= req & (4 | 8 | 0x10 | 0x20000 /* ASC_REQ_INTEGRITY */);
     if (flags & 0x10 /* NTLMSSP_NEGOTIATE_SIGN */) ret |= (stage1 ? 0u : 0x20000u /* ASC_RET_INTEGRITY */) | 8 | 4;
     if (flags & 0x20 /* NTLMSSP_NEGOTIATE_SEAL */) ret |= 0x10 | (stage1 ? 0u : 0x20000u) | 8 | 4;
     return ret;
@@ -1495,7 +1497,10 @@ static SECURITY_STATUS ntlm_client_remote(sch_ctx *c, ULONG req, const uint8_t *
     if (neg & 1u /* UNICODE */) neg &= ~2u /* OEM */;   /* [MS-NLMP] 3.1.5.1.2: only one character set */
     /* Windows' default NtlmMinClientSec asks for 128-bit keys; signing and sealing are only done with extended
      * session security (NTLMv1-style CRC32 signatures are not implemented) */
-    if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) return SEC_E_UNSUPPORTED_FUNCTION;
+    if ((neg & 0x30u /* SIGN | SEAL */) && (neg & 0x20080000u) != 0x20080000u) {
+        if (req & 0x1001Cu /* INTEGRITY, CONFIDENTIALITY, REPLAY, SEQUENCE */) return SEC_E_UNSUPPORTED_FUNCTION;
+        neg &= ~0x30u;   /* SIGN is always offered; a program that did not ask for it still signs in to an old server */
+    }
     const uint8_t *ti = nullptr;
     size_t tilen = 0;
     if (neg & 0x00800000u) {
@@ -1591,10 +1596,9 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         if (!cr || !(cr->cred_use & 2u /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
         if (!newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
         struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
-            { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088207u, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
+            { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088297u /* SIGN and LM_KEY always (Win11 26100) */, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
         static_assert(sizeof m == 40);
-        if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
-        if (req & 0x10) m.flags |= 0x20;   /* SEAL */
+        if (req & 0x10 /* CONFIDENTIALITY */) m.flags |= 0x20;   /* SEAL */
         sch_ctx *nc = new (std::nothrow) sch_ctx;
         if (!nc) return SEC_E_INSUFFICIENT_MEMORY;
         SECURITY_STATUS st = ntlm_write_out_token(out, req, &m, sizeof m);
@@ -1602,6 +1606,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         nc->ntlm = true;
         nc->ntlm_mutual = (req & 2u /* ISC_REQ_MUTUAL_AUTH */) != 0;
         nc->has_auth_id = cr->has_auth_id;
+        nc->nego = cr->nego;
         if (cr->has_nt_hash) {
             /* NTOWFv2 = HMAC_MD5(NT hash, UNICODE(Uppercase(User)) || UNICODE(UserDom)) */
             std::u16string up = cr->nt_user;
@@ -1618,7 +1623,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         if (!ctx_table.insert(nc, &nh)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
         *newctx = nh;
         if (attr && tt_mem_writable(attr, sizeof *attr))
-            *attr = ntlm_client_attr(req, m.flags, true, nc->ntlm_mutual);
+            *attr = ntlm_client_attr(req, m.flags, true, nc->ntlm_mutual, nc->nego);
         return SEC_I_CONTINUE_NEEDED;
     }
     uint32_t ntlm_flags = 0;
@@ -1650,7 +1655,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         st = ntlm_client_remote(c.get(), req, tok, tlen, ntlm_flags, out, &neg);
         if (st != SEC_E_OK) return st;
         if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) *newctx = c->handle;
-        if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = ntlm_client_attr(req, neg, false, ntlm_mutual);
+        if (attr && tt_mem_writable(attr, sizeof *attr)) *attr = ntlm_client_attr(req, neg, false, ntlm_mutual, c->nego);
         return SEC_E_OK;
     }
 
@@ -1695,7 +1700,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         *newctx = c->handle;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
-        *attr = ntlm_client_attr(req, neg_flags, false, ntlm_mutual);
+        *attr = ntlm_client_attr(req, neg_flags, false, ntlm_mutual, c->nego);
     return SEC_E_OK;
 }
 
@@ -1850,7 +1855,7 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, ctx_ref &c, SecHandle *ct
         c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
     }
     if (extra && in_s.count > 1) put_buf(&in_s.guest[1], SECBUFFER_EXTRA, extra);
-    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FFu) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
+    if (attr) tt_poke(attr, (ULONG)((req & 0x0009C5FDu /* never MUTUAL_AUTH (Win11 26100, q1440.mutual.*) */) | 0x10000u /* ASC_RET_STREAM */ | (c->is_dtls ? 0x00000400u /* ASC_RET_DATAGRAM */ : 0u)));
     return st;
 }
 
@@ -2087,12 +2092,12 @@ SECURITY_STATUS ntlm_encrypt(sch_ctx *c, ULONG qop, SecBufferDesc *d, ULONG seq)
              ? SEC_E_OK : SEC_E_INVALID_TOKEN;
     };
     tt::ScopedLock l(c->lock);
-    if (c->ntlm_remote) {   /* sealed when SEAL was negotiated, else only signed */
-        SECURITY_STATUS st = nlmp_sign(c, &sd, (c->ntlm_flags & 0x20u) != 0, sig);
+    if (c->ntlm_remote) {   /* sealed also when only SIGN was negotiated (Win11 26100, q1440.ntlm.*.client_INTEGRITY.*) */
+        SECURITY_STATUS st = nlmp_sign(c, &sd, true, sig);
         l.unlock();
         return st == SEC_E_OK ? finish() : st;
     }
-    uint32_t counter = __atomic_add_fetch(&c->ntlm_counter, 1u, __ATOMIC_RELAXED);
+    const uint32_t counter = c->ntlm_counter++;   /* from 0, one count with MakeSignature (Win11 26100) */
     uint8_t iv_full[32] = {}, c_le[4], s_le[4];
     wr_le32(c_le, counter); wr_le32(s_le, seq);
     const char *dir = c->ntlm_server ? "S" : "C";
@@ -2146,7 +2151,7 @@ SECURITY_STATUS ntlm_decrypt(sch_ctx *c, SecBufferDesc *d, ULONG seq, ULONG *pfQ
     if (!data.load(s)) return SEC_E_INVALID_TOKEN;
     tt::ScopedLock l(c->lock);
     if (c->ntlm_remote) {
-        SECURITY_STATUS st = nlmp_verify(c, &sd, (c->ntlm_flags & 0x20u) != 0, src);
+        SECURITY_STATUS st = nlmp_verify(c, &sd, true, src);
         l.unlock();
         return data.store(s) ? st : SEC_E_INVALID_TOKEN;
     }
@@ -2674,11 +2679,13 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
     bool is_ntlm = false, is_done = false, is_server = false;
+    ULONG ntlm_flags = 0;
     {
         tt::ScopedLock l(c->lock);
         is_ntlm = c->ntlm;
         is_done = c->done;
         is_server = c->ntlm_server;
+        ntlm_flags = c->ntlm_flags;
     }
     auto dup_str = [&](const char *s) -> void * {
         size_t len = strlen(s) + 1;
@@ -2697,8 +2704,15 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
         if (!is_done) return SEC_E_INVALID_HANDLE;
         if (attr == 0 /* SECPKG_ATTR_SIZES */) {
             if (!tt_mem_writable(buf, 16)) return SEC_E_INVALID_PARAMETER;
-            ULONG s[4] = { 2888, NTLM_SIG_SIZE, is_server ? 1u : 0u /* cbBlockSize: 1 on the server's side (Win11 26100) */, NTLM_TRAILER_SIZE };
+            ULONG s[4] = { 2888, NTLM_SIG_SIZE, ntlm_flags & 0x20u ? 1u : 0u /* cbBlockSize: 1 with SEAL, on both sides (Win11 26100) */, NTLM_TRAILER_SIZE };
             memcpy(buf, s, sizeof s);
+            return SEC_E_OK;
+        }
+        if (attr == 14 /* SECPKG_ATTR_FLAGS */) {
+            if (!tt_mem_writable(buf, sizeof(ULONG))) return SEC_E_INVALID_PARAMETER;
+            /* (own logon: MUTUAL_AUTH too; the server cannot tell that yet, W19-78) */
+            ULONG f = ntlm_flags & 0x30u ? (is_server ? 0x2000Cu : c->has_auth_id ? 0x1000Cu : 0x1000Eu) | (ntlm_flags & 0x20u ? 0x10u : 0u) : 0u;
+            memcpy(buf, &f, sizeof f);
             return SEC_E_OK;
         }
         if (attr == 5 /* SECPKG_ATTR_KEY_INFO */) {
@@ -3454,6 +3468,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
     const bool have = data.load(s);
     uint8_t mac[32] = {}, nsig[NTLM_SIG_SIZE] = {};
     bool dummy_ntlm = false;
+    uint32_t number = 0;   /* a message of a context of this process: EncryptMessage's count */
     {
         tt::ScopedLock l(c->lock);
         if (c->ntlm && !c->done) return SEC_E_INVALID_HANDLE;
@@ -3464,7 +3479,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         } else if (c->ntlm_remote) {
             SECURITY_STATUS st = nlmp_sign(c.get(), &sd, false, nsig);
             if (st != SEC_E_OK) return st;
-        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? 0 : fQOP, &sd, mac)) {
+        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? number = c->ntlm_counter++ : fQOP, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }
@@ -3477,7 +3492,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
             memcpy(dst, nsig, NTLM_SIG_SIZE);
         } else if (!dummy_ntlm) {
             memcpy(dst + 4, mac, 8);
-            wr_le32(dst + 12, seq);
+            wr_le32(dst + 12, number);
         }
     } else {
         wr_le32(dst, fQOP);
@@ -3516,12 +3531,12 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
             if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), &sd, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
-                if (!compute_sspi_mac(c->sign_key, seq, 0, &sd, mac)) {
+                if (!compute_sspi_mac(c->sign_key, seq, rd_le32(src + 12), &sd, mac)) {
                     explicit_bzero(mac, sizeof mac);
                     return SEC_E_INVALID_TOKEN;
                 }
                 memcpy(expected + 4, mac, 8);
-                wr_le32(expected + 12, seq);
+                memcpy(expected + 12, src + 12, 4);   /* (part of the checksum) */
                 explicit_bzero(mac, sizeof mac);
             }
         }
