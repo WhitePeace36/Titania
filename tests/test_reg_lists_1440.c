@@ -799,6 +799,98 @@ static void link_rows(void)
     CHECK(!RegOpenKeyExW(LM, L"SAM\\", 0, KEY_READ, &k)); RegCloseKey(k); CHECK(RegOpenKeyExW(LM, L"SAM\\SAM\\", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
 }
 
+/* ------------------------------------------------------------------ walks that open each subkey by its name */
+
+/* below k, a counted name: made with the value v, or opened */
+static HANDLE nt_key(HANDLE k, const WCHAR *name, int chars, int make_it, DWORD v)
+{
+    LONG (WINAPI *create)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, ULONG, UNICODE_STRING *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtCreateKey");
+    LONG (WINAPI *open)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtOpenKey");
+    UNICODE_STRING s = { (USHORT)(chars * 2), (USHORT)(chars * 2), (WCHAR *)name }; OBJECT_ATTRIBUTES oa; HANDLE h = NULL; InitializeObjectAttributes(&oa, &s, OBJ_CASE_INSENSITIVE, k, NULL);
+    if ((make_it ? create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL) : open(&h, KEY_ALL_ACCESS, &oa)) < 0) return NULL;
+    if (make_it) CHECK(!RegSetValueExW((HKEY)h, L"v", 0, REG_DWORD, (BYTE *)&v, 4));
+    return h;
+}
+/* the subkeys of k by their counted names (NUL is @, \1 is ?) with the value v: a7(b7) */
+static void counted_tree(HANDLE k, char *o)
+{
+    WCHAR name[80]; DWORD n;
+    for (DWORD i = 0; n = 80, !RegEnumKeyExW((HKEY)k, i, name, &n, NULL, NULL, NULL, NULL); i++) {
+        DWORD v = 0, size = 4, len; HANDLE c = nt_key(k, name, (int)n, 0, 0);
+        if (i) strcat(o, ",");
+        for (DWORD j = 0; j < n; j++) strncat(o, name[j] ? name[j] == 1 ? "?" : (char *)&name[j] : "@", 1);
+        if (!c) { strcat(o, "GONE"); continue; }
+        RegQueryValueExW((HKEY)c, L"v", NULL, NULL, (BYTE *)&v, &size); sprintf(o + strlen(o), "%lu(", v); len = (DWORD)strlen(o); counted_tree(c, o);
+        if (strlen(o) == len) o[len - 1] = 0; else strcat(o, ")");
+        CloseHandle(c);
+    }
+}
+/* out in one line: | for an end of line */
+static void one_line(char *t, int cap) { int m = 0; for (const char *p = out; *p && m < cap - 1; p++) if (*p != '\r') t[m++] = *p == '\n' ? '|' : *p; t[m] = 0; }
+#define WALK L"Software\\W1440\\walk"
+#define PK "HKEY_CURRENT_USER\\Software\\W1440\\walk\\P"
+/* Win11 26100, q1440.nul.*: these functions and programs open "a<NUL>b" as "a". "<NUL>x" would be the key itself: there Windows' programs end with
+ * a stack overflow; here the walk goes on with the hidden key, and a .reg file, which cannot name it, leaves it out */
+static void counted_rows(void)
+{
+#define V7 "|    v    REG_DWORD    0x7||"
+#define QP "|" PK V7
+#define XP "[" PK "]|\"v\"=dword:00000007||"
+#define X(k) "[" PK "\\" k "]|\"v\"=dword:00000007||"
+#define DONE "The operation completed successfully.|"
+#define NOT_THERE "ERROR: The system was unable to find the specified registry key or value.|"
+    static const struct { const WCHAR *name; int chars, in; DWORD v; } keys[] = { { L"a", 1, 1 | 8 | 16, 7 }, { L"z", 1, 1 | 64, 7 }, { L"z\\c", 3, 1, 7 }, { L"\0x", 2, 32 | 64, 8 }, { L"\0x\\c", 4, 32, 9 }, { L"\1", 1, 64, 7 }, { L"0", 1, 64, 7 },
+        { L"a\0b", 3, 2 | 4 | 8, 7 }, { L"a\0b\\c", 5, 4, 7 }, { L"a\0", 2, 16, 7 } };   /* in: bits of rows */
+    static const struct { const char *row, *src; DWORD sh; const char *sh_copy, *query; DWORD reg; const char *reg_copy, *text; } rows[] = {
+        { "ordinary_names", "a7,z7(c7)", 0, "a7,z7(c7)", QP PK "\\a" V7 PK "\\z" V7 PK "\\z\\c" V7, 0, "a7,z7(c7)", XP X("a") X("z") X("z\\c") },
+        { "NUL_in_the_middle", "a@b7", 2, "a0", QP PK "\\a|", 1, "", XP },
+        { "NUL_in_the_middle.with_a_subkey", "a@b7(c7)", 2, "a0", QP PK "\\a|", 1, "", XP },
+        { "NUL_in_the_middle.beside_the_short_name", "a7,a@b7", 0, "a7", QP PK "\\a" V7 PK "\\a" V7, 0, "a7", XP X("a") X("a") },
+        { "NUL_last.beside_the_short_name", "a7,a@7", 0, "a7", QP PK "\\a" V7 PK "\\a" V7, 0, "a7", XP X("a") X("a") },
+        { "NUL_first", "@x8(c9)", 0, "@x8(c9)", QP PK "\\|    v    REG_DWORD    0x8||" PK "\\\\c|    v    REG_DWORD    0x9||", 0, "@x8(c9)", XP },
+        { "NUL_first.between_others", "@x8,?7,07,z7", 0, "@x8,?7,07,z7", QP PK "\\|    v    REG_DWORD    0x8||" PK "\\\1" V7 PK "\\0" V7 PK "\\z" V7, 0, "@x8,?7,07,z7", XP X("\1") X("0") X("z") } };
+    for (int i = 0; i < 7; i++) {
+        char src[200] = "", sh[200] = "", copy[200] = "", query[1000], reg[1000], text[2][1000]; DWORD qc, rc, xc; HKEY p, d; HANDLE c;
+        RegDeleteTreeW(CU, WALK); put_dword(CU, WALK L"\\P", L"v", 7); p = make(CU, WALK L"\\P");
+        for (int j = 0; j < 10; j++) if (keys[j].in >> i & 1) { CHECK(c = nt_key(p, keys[j].name, keys[j].chars, 1, keys[j].v)); CloseHandle(c); }
+        d = make(CU, WALK L"\\S"); const DWORD r = SHCopyKeyW(CU, WALK L"\\P", d, 0); counted_tree(d, sh); RegCloseKey(d);
+        qc = end(start(L"reg query HKCU\\" WALK L"\\P /s")); one_line(query, 1000);
+        rc = end(start(L"reg copy HKCU\\" WALK L"\\P HKCU\\" WALK L"\\C /s /f")); one_line(reg, 1000); d = make(CU, WALK L"\\C"); counted_tree(d, copy); RegCloseKey(d);
+        for (int j = 0; j < 2; j++) {
+            DeleteFileW(L"C:\\windows\\temp\\w1440n.reg"); xc = end(start(j ? L"C:\\windows\\regedit.exe /s /e C:\\windows\\temp\\w1440n.reg " L"HKEY_CURRENT_USER\\" WALK L"\\P" : L"reg export HKCU\\" WALK L"\\P C:\\windows\\temp\\w1440n.reg /y"));
+            text[j][0] = 0; if (!xc && load(L"C:\\windows\\temp\\w1440n.reg")) one_line(text[j], 1000);
+            const char *body = strchr(text[j], '['); if (!body || strcmp(body, rows[i].text)) { printf("FAIL nul.%s.%s: %lu, %s\n", j ? "regedit_e" : "reg_export", rows[i].row, xc, text[j]); fails++; }
+        }
+        counted_tree(p, src); RegCloseKey(p); CHECK(!strcmp(src, rows[i].src));
+        if (r != rows[i].sh || strcmp(sh, rows[i].sh_copy)) { printf("FAIL nul.SHCopyKeyW.%s: %lu, %s\n", rows[i].row, r, sh); fails++; }
+        if (qc || strcmp(query, rows[i].query)) { printf("FAIL nul.reg_query_s.%s: %lu, %.700s\n", rows[i].row, qc, query); fails++; }
+        if (rc != rows[i].reg || strcmp(copy, rows[i].reg_copy) || strcmp(reg, rc ? NOT_THERE : DONE)) { printf("FAIL nul.reg_copy_s.%s: %lu, %s, %s\n", rows[i].row, rc, copy, reg); fails++; }
+        CHECK(end(start(L"reg query HKCU\\" WALK L"\\P /s /v v")) == 0); int found = 0; for (const char *q = out; (q = strstr(q, "REG_DWORD")); q++) found++;
+        CHECK(found == (i == 0 ? 4 : i == 6 ? 5 : i > 2 ? 3 : 1));
+    }
+    /* SHDeleteKey ends too, and nothing of the key stays */
+    HANDLE c; HKEY p = make(CU, WALK L"\\Q"); CHECK(c = nt_key(p, L"\0x", 2, 1, 1)); CloseHandle(c); RegCloseKey(p); CHECK(!SHDeleteKeyW(CU, WALK L"\\Q")); CHECK(!there(WALK L"\\Q"));
+    RegDeleteTreeW(CU, WALK);
+}
+/* a link that leads back into the tree: Windows never ends (reg_query_s.link_to_the_tree_itself: stopped after 4 s), this does */
+static void cycle_rows(void)
+{
+#define ROUND L"HKLM\\" DEL L"\\t"
+#define RO "HKEY_LOCAL_MACHINE\\SYSTEM\\W1440del\\t"
+#define VX "|    v    REG_SZ    x||"
+    for (int two = 0; two < 2; two++) {
+        char is[600], t[1000]; DWORD code;
+        put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
+        put_link(LM, DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\t"); if (two) put_link(LM, DEL L"\\t\\n", L"\\Registry\\Machine\\" DEL L"\\t");
+        code = end(start(L"reg query " ROUND L" /s")); one_line(t, 1000);
+        if (code || strcmp(t, two ? "|" RO VX RO "\\a||" RO "\\a\\x" VX RO "\\m|" RO "\\n|" RO "\\z" VX : "|" RO VX RO "\\a||" RO "\\a\\x" VX RO "\\m|" RO "\\z" VX)) { printf("FAIL round.reg_query_s %d: %lu, %.900s\n", two, code, t); fails++; }
+        CHECK(!end(start(L"reg query " ROUND L" /s /v v"))); one_line(t, 1000); CHECK(!strcmp(t, "|" RO VX RO "\\a\\x" VX RO "\\z" VX "End of search: 3 match(es) found.|"));
+        CHECK(!end(start(L"reg export " ROUND L" C:\\windows\\temp\\w1440n.reg /y"))); CHECK(load(L"C:\\windows\\temp\\w1440n.reg")); one_line(t, 1000);
+        const char *body = strchr(t, '['); if (!body || strcmp(body, "[" RO "]|\"v\"=\"x\"||[" RO "\\a]||[" RO "\\a\\x]|\"v\"=\"x\"||[" RO "\\z]|\"v\"=\"x\"||")) { printf("FAIL round.reg_export: %s\n", t); fails++; }
+        is[0] = 0; tree(LM, DEL L"\\t", is); CHECK(!strcmp(is, two ? "1v{ a=0v{ x=1v{}} m=LINK n=LINK z=1v{}}" : "1v{ a=0v{ x=1v{}} m=LINK z=1v{}}"));
+        RegDeleteTreeW(LM, DEL);
+    }
+}
 static void delete_va(void) { CHECK(!RegDeleteKeyW(CU, BASE L"\\va")); }
 #define KEY "HKCU\\Software\\W1440\\"
 #define T(s) L"C:\\windows\\temp\\w1440" s
@@ -1602,7 +1694,7 @@ static int env_check(void)
 int main(int argc, char **argv)
 {
     need_own_prefix();
-    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "msi", msi }, { "crypt", crypt },
+    static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "counted", counted_rows }, { "cycles", cycle_rows }, { "msi", msi }, { "crypt", crypt },
         { "media", media }, { "com", com }, { "wmi", wmi }, { "eventlog", eventlog }, { "rights", rights }, { "firewall", firewall }, { "packages", packages } };
     WCHAR self[MAX_PATH], line[MAX_PATH + 20]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
     setvbuf(stdout, NULL, _IONBF, 0);

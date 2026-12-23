@@ -9602,6 +9602,7 @@ src/reg_exe.cpp               ^test_reg_lists_1440\b
 src/regedit.cpp               ^test_reg_lists_1440\b
 src/urlmon.cpp                ^test_reg_lists_1440\b
 src/util/reg_list.h           ^test_reg_lists_1440\b
+src/util/reg_walk.h           ^test_reg_lists_1440\b
 src/atl.cpp                   ^test_reg_lists_1440\b
 src/p2_web_script_classes.cpp ^test_reg_lists_1440\b
 src/p3_nobuiltin_c.cpp        ^test_reg_lists_1440\b

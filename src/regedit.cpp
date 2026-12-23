@@ -13,7 +13,7 @@
  * Without arguments Windows opens the editor window, which Titania does not have: a message and exit code 1.
  */
 #include "cli_internal.h"
-#include "util/reg_list.h"
+#include "util/reg_walk.h"
 #include <string.h>
 
 namespace cli {
@@ -333,8 +333,9 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
     t += NL;
 }
 
-/* 0 or why k cannot be read; a key below it that may not be opened is left out silently (Win11 26100) */
-LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
+/* 0 or why k cannot be read; a key below it that may not be opened is left out silently (Win11 26100), and so is one that Windows does not
+ * come back from: whose name begins with a NUL (the line would name this key), or a link back to a key that this is in */
+LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam, const tt_reg_level &at)
 {
     std::vector<tt_reg_item> values;
     std::vector<ws> subs;
@@ -346,8 +347,9 @@ LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
     t += NL;
     for (const ws &s : subs) {
         HANDLE c;
-        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
-        export_key(t, c, path + u"\\" + s, unicode, sam);
+        if (!s[0] || RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
+        const tt_reg_level below(c, &at);
+        if (!below.again()) export_key(t, c, path + u"\\" + s.c_str(), unicode, sam, below);
         RegCloseKey_()(c);
     }
     return 0;
@@ -359,7 +361,7 @@ LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
     text = unicode ? ws(u"Windows Registry Editor Version 5.00") : ws(u"REGEDIT4");
     text += NL; text += NL;
     if (key.empty()) {
-        for (auto &x : roots) export_key(text, (HANDLE)x.h, x.full, unicode, sam);
+        for (auto &x : roots) export_key(text, (HANDLE)x.h, x.full, unicode, sam, tt_reg_level((HANDLE)x.h));
         return 0;
     }
     ws full, rest;
@@ -367,7 +369,7 @@ LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
     if (!root) return 2 /* ERROR_FILE_NOT_FOUND */;
     HANDLE k = root;
     if (!rest.empty()) if (LONG r = RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k)) return r;
-    LONG r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
+    LONG r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam, tt_reg_level(k));
     if (k != root) RegCloseKey_()(k);
     return r;
 }

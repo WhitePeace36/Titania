@@ -12,7 +12,7 @@
  * restore, load, unload, compare and flags are not implemented: they print an error and exit 1.
  */
 #include "cli_internal.h"
-#include "util/reg_list.h"
+#include "util/reg_walk.h"
 #include <string.h>
 
 namespace cli {
@@ -146,8 +146,9 @@ bool is_link(HANDLE k, const ws &s, DWORD sam)
     RegCloseKey_()(c);
     return link;
 }
-/* 0 or why k cannot be read; a key below it that may not be opened, or a link that leads nowhere: its name only (Win11 26100) */
-LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
+/* 0 or why k cannot be read; a key below it that may not be opened, whose name is cut at a NUL, or a link that leads nowhere: its name only
+ * (Win11 26100). A link back to a key that this is in as well: Windows never ends there */
+LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam, const tt_reg_level &at)
 {
     std::vector<tt_reg_item> vs;
     std::vector<ws> subs;
@@ -157,20 +158,23 @@ LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
     if (!vs.empty() || nested) out(path + u"\n");
     for (const tt_reg_item &v : vs) print_value(v.name, v.type, v.data);
     if (!vs.empty() || nested) out(u"\n");
-    for (const ws &s : subs) {
-        if (!recurse) { out(path + u"\\" + s + u"\n"); continue; }
+    for (const ws &name : subs) {
+        const ws s = tt_reg_walk_name(name), p = path + u"\\" + name.c_str();
+        if (!recurse) { out(p + u"\n"); continue; }
         HANDLE c;
         if ((r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c))) {
-            if (!tt_reg_gone(r) || is_link(k, s, sam)) out(path + u"\\" + s + u"\n\n");
+            if (!tt_reg_gone(r) || s != name || is_link(k, s, sam)) out(p + u"\n");
             continue;
         }
-        query_all(c, path + u"\\" + s, true, true, sam);
+        const tt_reg_level below(c, &at);
+        if (below.again()) out(p + u"\n");
+        else query_all(c, p, true, true, sam, below);
         RegCloseKey_()(c);
     }
     return 0;
 }
 
-unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWORD sam)
+unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWORD sam, const tt_reg_level &at)
 {
     unsigned found = 0;
     DWORD type; std::vector<BYTE> d;
@@ -185,8 +189,9 @@ unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWO
     tt_reg_list_keys(k, subs);
     for (const ws &s : subs) {
         HANDLE c;
-        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
-        found += query_value(c, path + u"\\" + s, name, true, sam);
+        if (RegOpenKeyExW_()(k, W(tt_reg_walk_name(s)), 0, K_READ | sam, &c)) continue;
+        const tt_reg_level below(c, &at);
+        if (!below.again()) found += query_value(c, path + u"\\" + s.c_str(), name, true, sam, below);
         RegCloseKey_()(c);
     }
     return found;
@@ -217,11 +222,11 @@ int reg_query(const std::vector<ws> &a)
     out(u"\n");
     int rc = 0;
     if (have_v || ve) {
-        unsigned n = query_value(k, key.display(), have_v ? &name : nullptr, recurse, sam);
+        unsigned n = query_value(k, key.display(), have_v ? &name : nullptr, recurse, sam, tt_reg_level(k));
         if (recurse) out(u"End of search: " + num(n) + u" match(es) found.\n");
         else if (!n && have_v && !name.empty()) rc = not_found();
         else if (!n) { out(key.display() + u"\n    (Default)    REG_SZ    (value not set)\n\n"); }
-    } else if (LONG r = query_all(k, key.display(), recurse, false, sam); r && !tt_reg_gone(r)) rc = denied();
+    } else if (LONG r = query_all(k, key.display(), recurse, false, sam, tt_reg_level(k)); r && !tt_reg_gone(r)) rc = denied();
     if (k != key.root) RegCloseKey_()(k);
     return rc;
 }
@@ -406,7 +411,7 @@ int reg_delete(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- copy, import, export */
 
-/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written */
+/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written. */
 bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why)
 {
     std::vector<tt_reg_item> vs;
@@ -419,10 +424,11 @@ bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool 
         if (!force && get_value(to, &v.name, t, d) && !ask(u"Value " + (v.name.empty() ? ws(u"(Default)") : v.name) + u" exists, overwrite(Yes/No)?")) { canceled_any = true; continue; }
         if (RegSetValueExW_()(to, W(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) ok = false;
     }
-    for (const ws &s : subs) {
+    for (const ws &name : subs) {
+        const ws s = tt_reg_walk_name(name);
         HANDLE c, dst;
         if (LONG r = RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) {
-            if (tt_reg_gone(r) && !is_link(from, s, sam)) continue;   /* deleted just now */
+            if (tt_reg_gone(r) && s == name && !is_link(from, s, sam)) continue;   /* deleted just now */
             why = ok ? r : 0;
             return false;   /* the copy ends here (Win11 26100, q1440.regdel.reg_copy.*) */
         }
