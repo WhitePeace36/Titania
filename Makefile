@@ -137,10 +137,11 @@ else ifeq ($(ARCH)$(shell pkg-config --exists $(FFMPEG) && echo y),i386y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell pkg-config --cflags $(FFMPEG))
 endif
 # objects rebuild when the bundled headers/libraries change or the build switches between them and the host's (either
-# way): the stamp records the active mode and is rewritten only when it differs, so unchanged builds stay no-ops
+# way): the stamp records the active mode and is made again only when it differs, so unchanged builds stay no-ops, for
+# make -n too (with FORCE always there, make -n took every object for outdated: 1 s and a list of 700 compiles)
 DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)
-$(BUILD)/.deps-mode: FORCE | $(BUILD)
-	@printf '%s\n' '$(DEPS_MODE)' | cmp -s - $@ || printf '%s\n' '$(DEPS_MODE)' > $@
+$(BUILD)/.deps-mode: $(if $(subst x$(DEPS_MODE)x,,x$(file <$(BUILD)/.deps-mode)x),FORCE) | $(BUILD)
+	@printf '%s\n' '$(DEPS_MODE)' > $@
 FORCE:
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/arch/wayland.md)
