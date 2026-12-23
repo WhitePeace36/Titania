@@ -151,6 +151,7 @@ static void sched_del(IRegisteredTask *t, const WCHAR *name)
 #define DAY(y, m, d) ((SYSTEMTIME){ y, m, 0, d, 0, 0, 0, 0 })
 #define DAILY(start, more) L"<CalendarTrigger><StartBoundary>" start L"</StartBoundary>" more L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>"
 /* the runs of one trigger; to: may be NULL; -1: no answer */
+#define NO_MORE_RUNS ((HRESULT)0x00041304)   /* SCHED_S_TASK_NO_MORE_RUNS */
 static int sched_runs(const WCHAR *trigger, SYSTEMTIME from, const SYSTEMTIME *to, DWORD want, SYSTEMTIME *first, HRESULT *ret)
 {
     IRegisteredTask *t = sched_reg(L"\\SB2", trigger);
@@ -224,7 +225,7 @@ static void part_sched(void)
     CHECK(n == 0, "a task of 2040 runs before 2030: %d", n);
     /* no end is no end (bug: it was January 2038) */
     n = sched_runs(DAILY(L"2040-03-01T10:00:00", L""), DAY(2040, 3, 1), NULL, 3, &r, &hr);
-    CHECK(n == 3 && hr == S_OK && r.wYear == 2040, "%d runs, %#lx, %u", n, (unsigned long)hr, r.wYear);
+    CHECK(n == 3 && hr == S_FALSE && r.wYear == 2040, "%d runs, %#lx, %u", n, (unsigned long)hr, r.wYear);
     /* a start far away, or longer ago than 50 years, is one */
     n = sched_runs(DAILY(L"2031-06-01T10:00:00", L""), DAY(2027, 1, 1), NULL, 1, &r, NULL);
     CHECK(n == 1 && r.wYear == 2031 && r.wMonth == 6 && r.wDay == 1, "%d runs, %u-%u-%u", n, r.wYear, r.wMonth, r.wDay);
@@ -243,16 +244,54 @@ static void part_sched(void)
     CHECK(n == 2, "a StartBoundary with blanks: %d runs", n);
     n = sched_runs(DAILY(L"2027-01-01T10:00:00", L"<Enabled> false </Enabled>"), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 0, "a disabled trigger with blanks: %d runs", n);
-    /* impossible dates roll over: what Windows does with them is not recorded */
-    static const struct { SYSTEMTIME bad; WORD month, day; int until; } roll[] = {   /* the first run from it on; the runs until it */
-        { DAY(2027, 13, 1), 1, 1, 365 }, { DAY(2027, 0, 1), 1, 1, 0 }, { DAY(2027, 2, 30), 3, 2, 60 }, { DAY(2027, 1, 0), 1, 1, 0 }, { DAY(1600, 1, 1), 1, 1, 0 },
-        { { 2027, 1, 0, 1, 24, 0, 0, 0 }, 1, 2, 1 }, { { 2027, 1, 0, 1, 0, 600, 0, 0 }, 1, 1, 1 } };
+    /* the probe sweep156 on Windows 26100 (x64 and x86), rows runs.GetRunTimes.<name>: a daily task at 12:00 */
+    static const struct { const char *name; SYSTEMTIME from, to; int no_end, null_start; DWORD want; HRESULT hr; DWORD n; WORD day; } win[] = {
+        { "normal", DAY(2030, 3, 1), { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, S_OK, 3, 1 },
+        { "start_is_a_run", { 2030, 3, 0, 1, 12, 0, 0, 0 }, { 2030, 3, 0, 3, 11, 0, 0, 0 }, 0, 0, 0, S_OK, 1, 2 },
+        { "start_1_s_after_a_run", { 2030, 3, 0, 1, 12, 0, 1, 0 }, { 2030, 3, 0, 3, 11, 0, 0, 0 }, 0, 0, 0, S_OK, 1, 2 },
+        { "end_is_a_run", { 2030, 3, 0, 1, 13, 0, 0, 0 }, { 2030, 3, 0, 3, 12, 0, 0, 0 }, 0, 0, 0, S_OK, 2, 2 },
+        { "start_month_13", DAY(2030, 13, 1), { 2031, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, E_INVALIDARG, 0, 0 },
+        { "start_30_February", DAY(2030, 2, 30), { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, E_INVALIDARG, 0, 0 },
+        { "start_24:00", { 2030, 3, 0, 1, 24, 0, 0, 0 }, { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, E_INVALIDARG, 0, 0 },
+        { "end_month_13", DAY(2030, 3, 1), { 2030, 13, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, E_INVALIDARG, 0, 0 },
+        { "end_30_February", DAY(2030, 2, 27), DAY(2030, 2, 30), 0, 0, 0, E_INVALIDARG, 0, 0 },
+        { "end_before_start", DAY(2030, 3, 3), DAY(2030, 3, 1), 0, 0, 0, NO_MORE_RUNS, 0, 0 },
+        { "no_end.count_0", DAY(2030, 3, 1), { 0 }, 1, 0, 0, S_FALSE, 4062, 1 },
+        { "no_end.count_3", DAY(2030, 3, 1), { 0 }, 1, 0, 3, S_FALSE, 3, 1 },
+        { "end.count_1", DAY(2030, 3, 1), { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 1, S_FALSE, 1, 1 },
+        { "end.count_0.10_years", DAY(2030, 3, 1), DAY(2040, 3, 1), 0, 0, 0, S_OK, 3653, 1 },
+        { "null_start", { 0 }, { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 1, 3, S_FALSE, 3, 0 },
+        { "zero_start", { 0 }, { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 3, S_FALSE, 3, 0 },
+        { "weekday_wrong", { 2030, 3, 6, 1, 0, 0, 0, 0 }, { 2030, 3, 6, 3, 23, 0, 0, 0 }, 0, 0, 0, S_OK, 3, 1 },
+    };
+    IRegisteredTask *wt = sched_reg(L"\\SB2W", DAILY(L"2026-01-01T12:00:00", L""));
+    for (int i = 0; wt && i < (int)ARRAYSIZE(win); i++) {
+        SYSTEMTIME *times = NULL, a = win[i].from, e = win[i].to, now, late;
+        DWORD c = win[i].want;
+        FILETIME f, g;
+        ULONGLONG t0, t1;
+        GetLocalTime(&now);
+        hr = IRegisteredTask_GetRunTimes(wt, win[i].null_start ? NULL : &a, win[i].no_end ? NULL : &e, &c, &times);
+        CHECK(hr == win[i].hr && c == win[i].n && !times == !win[i].n, "%s: %#lx, %lu runs, array %p", win[i].name, (unsigned long)hr, c, (void *)times);
+        if (hr >= 0 && times && c == win[i].n) {
+            if (win[i].day) CHECK(times[0].wYear == 2030 && times[0].wMonth == 3 && times[0].wDay == win[i].day && times[0].wHour == 12, "%s: the first is %u-%u-%u %u", win[i].name, times[0].wYear, times[0].wMonth, times[0].wDay, times[0].wHour);
+            else {   /* from now on: the first within a day (and an hour, as the clocks go back) */
+                late = times[0];
+                SystemTimeToFileTime(&now, &f); SystemTimeToFileTime(&late, &g);
+                t0 = f.dwLowDateTime | (ULONGLONG)f.dwHighDateTime << 32; t1 = g.dwLowDateTime | (ULONGLONG)g.dwHighDateTime << 32;
+                CHECK(late.wHour == 12 && t1 + 10000000 > t0 && t1 - t0 <= 25 * 36000000000ull, "%s: the first is %u-%u-%u %u", win[i].name, late.wYear, late.wMonth, late.wDay, late.wHour);
+            }
+            CoTaskMemFree(times);
+        }
+    }
+    sched_del(wt, L"\\SB2W");
+    /* the other impossible ones (not recorded one by one: month and day 0, a year before 1601, 600 minutes) */
+    static const SYSTEMTIME bad[] = { DAY(2027, 13, 1), DAY(2027, 0, 1), DAY(2027, 2, 30), DAY(2027, 1, 0), DAY(1600, 1, 1), { 2027, 1, 0, 1, 24, 0, 0, 0 }, { 2027, 1, 0, 1, 0, 600, 0, 0 } };
     for (int i = 0; i < 7; i++) {
-        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), roll[i].bad, NULL, 2, &r, &hr);
-        CHECK(n == 2 && hr == S_OK && r.wYear == (i ? 2027 : 2028) && r.wMonth == roll[i].month && r.wDay == roll[i].day && r.wHour == 10,
-              "start %d: %d runs, %#lx, %u-%u-%u", i, n, (unsigned long)hr, r.wYear, r.wMonth, r.wDay);
-        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), DAY(2027, 1, 1), &roll[i].bad, 500, &r, &hr);
-        CHECK(n == roll[i].until && hr == S_FALSE, "end %d: %d runs, %#lx", i, n, (unsigned long)hr);
+        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), bad[i], NULL, 2, &r, &hr);
+        CHECK(n == -1 && hr == E_INVALIDARG, "start %d: %d runs, %#lx", i, n, (unsigned long)hr);
+        n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), DAY(2027, 1, 1), &bad[i], 500, &r, &hr);
+        CHECK(n == -1 && hr == E_INVALIDARG, "end %d: %d runs, %#lx", i, n, (unsigned long)hr);
     }
     /* a time that comes twice, whatever time was converted before it */
     TIME_ZONE_INFORMATION tz;
@@ -262,7 +301,7 @@ static void part_sched(void)
             CHECK(n == 1 + i, "2:30 as the clocks go back: %d runs", n);
         }
     } else printf("sched: no hour that comes twice\n");
-    /* no end and no count: 100,000 runs at most, each as it is alone */
+    /* no end and no count: 4062 runs at most, each as it is alone */
     static const WCHAR *const all[] = { DAILY(L"2027-01-01T02:30:00", L""),
         L"<TimeTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><Repetition><Interval>PT1H</Interval></Repetition></TimeTrigger>",
         L"<CalendarTrigger><StartBoundary>2027-01-01T10:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>31</Day></DaysOfMonth></ScheduleByMonth></CalendarTrigger>"
@@ -276,13 +315,13 @@ static void part_sched(void)
         t0 = GetTickCount() - t0;
         for (size_t k = 0; times && k < cnt * sizeof *times; k++) sum = (sum ^ ((BYTE *)times)[k]) * 16777619u;
         printf("sched: %lu runs in %lu ms, sum %08x\n", cnt, t0, sum);
-        CHECK(hr == S_OK && cnt == 100000, "%d: %#lx, %lu runs", i, (unsigned long)hr, cnt);
-        for (DWORD k = 1; hr == S_OK && k < cnt; k += k < 400 ? 1 : 9973) {
+        CHECK(hr == S_FALSE && cnt == 4062, "%d: %#lx, %lu runs", i, (unsigned long)hr, cnt);
+        for (DWORD k = 1; hr == S_FALSE && k < cnt; k += k < 400 ? 1 : 97) {
             SYSTEMTIME *one = NULL, a = times[k - 1];
-            DWORD c = 2;
+            DWORD c = 1;
             if (i == 1 && a.wHour < 4) continue;   /* (the hour that comes twice in autumn has one name) */
             HRESULT h = IRegisteredTask_GetRunTimes(t, &a, NULL, &c, &one);
-            int ok = h == S_OK && c == 2 && !memcmp(&one[1], &times[k], sizeof *one);
+            int ok = h == S_FALSE && c == 1 && !memcmp(one, &times[k], sizeof *one);
             CHECK(ok, "%d, run %lu: %u-%u-%u %u", i, k, times[k].wYear, times[k].wMonth, times[k].wDay, times[k].wHour);
             if (h >= 0) CoTaskMemFree(one);
             if (!ok) break;
@@ -300,9 +339,9 @@ static void part_sched(void)
         SYSTEMTIME a = DAY(2099, 6, 1), e = DAY(2099, 6, 5);
         n = rpc_runs(L"\\SB2N", &a, &e, 10, &hr);
         CHECK(n == 4 && hr == S_OK, "RPC: %d runs, %#lx", n, (unsigned long)hr);
-        n = rpc_runs(L"\\SB2N", &a, &roll[2].bad, 10, &hr);
+        n = rpc_runs(L"\\SB2N", &a, &bad[2], 10, &hr);
         CHECK(n == 0 && hr == E_INVALIDARG, "RPC, bad end: %d runs, %#lx", n, (unsigned long)hr);
-        n = rpc_runs(L"\\SB2N", &roll[0].bad, &e, 10, &hr);
+        n = rpc_runs(L"\\SB2N", &bad[0], &e, 10, &hr);
         CHECK(n == 0 && hr == E_INVALIDARG, "RPC, bad start: %d runs, %#lx", n, (unsigned long)hr);
     }
     sched_del(t, L"\\SB2N");
@@ -454,6 +493,11 @@ static int kmt_held(void)
     LONG st = kmt("D3DKMTCreateSynchronizationObject2")(&s);
     CHECK(!st && kmt_path(s.Info.SharedHandle, path), "Create %#lx", (unsigned long)st);
     CHECK(!kmt("D3DKMTDestroySynchronizationObject")(&s.hSyncObject), "Destroy");
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES, "%ls is still there", path);
+    KMT_OPENSYNC o = { 0 };
+    o.hSharedHandle = s.Info.SharedHandle;
+    st = kmt("D3DKMTOpenSynchronizationObject")(&o);
+    CHECK((ULONG)st == 0xC000000D, "the destroyed object is opened: %#lx", (unsigned long)st);
     printf("held %lu ms\n", GetTickCount() - t0);
     return fails != 0;
 }
