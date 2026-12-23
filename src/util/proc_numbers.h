@@ -1,0 +1,54 @@
+#pragma once
+/* Numbers out of /proc files that programs ask for every frame (meminfo, self/status, self/statm). */
+#include "titania.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <string_view>
+#include <unistd.h>
+
+/* A file of /proc that stays open: opening and closing it costs a third of a read. *kept: a static, 0 at first. The file of
+ * /proc/self is the process's that opened it, so a forked child opens its own. -1: no descriptor */
+static inline int tt_proc_kept_fd(uint64_t *kept, const char *path)
+{
+    uint64_t k = __atomic_load_n(kept, __ATOMIC_ACQUIRE);   /* pid << 32 | descriptor */
+    DWORD pid = tt_self_pid();
+    if (__builtin_expect((DWORD)(k >> 32) == pid, 1)) return (int)(uint32_t)k;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (__atomic_compare_exchange_n(kept, &k, (uint64_t)pid << 32 | (uint32_t)fd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fd;
+    close(fd);   /* another thread was first */
+    return (int)(uint32_t)k;
+}
+
+/* The numbers of n lines "Name:   123 kB" of the open file fd, read from its start; the names with their colon, in the
+ * file's order (then the rest of it is not looked at). A missing one: -1 */
+static inline void tt_proc_numbers(int fd, const std::string_view *names, int n, long long *v)
+{
+    for (int i = 0; i < n; i++) v[i] = -1;
+    if (fd < 0) return;
+    char buf[4096]; size_t have = 0; off_t off = 0; int left = n;
+    for (bool eof = false; left && !eof; ) {
+        ssize_t r = pread(fd, buf + have, sizeof buf - 1 - have, off);   /* room for an added '\n' */
+        if (r < 0 && errno == EINTR) continue;
+        if (r > 0) { have += (size_t)r; off += r; }
+        else { if (!have) return; buf[have++] = '\n'; eof = true; }   /* a last line without its newline */
+        char *s = buf, *e;
+        while (left && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
+            for (int i = 0; i < n; i++) {
+                const size_t l = names[i].size();
+                if (v[i] >= 0 || *s != names[i][0] || (size_t)(e - s) < l || s[l - 1] != ':' || memcmp(s, names[i].data(), l)) continue;
+                const char *d = s + l;
+                while (*d == ' ' || *d == '\t') d++;
+                long long x = 0;
+                for (; *d >= '0' && *d <= '9'; d++) x = x * 10 + (*d - '0');
+                v[i] = x; left--;
+                break;
+            }
+            s = e + 1;
+        }
+        have = (size_t)(buf + have - s);   /* a line in two parts */
+        if (have >= sizeof buf - 1) return;   /* one line longer than the buffer: no such file */
+        memmove(buf, s, have);
+    }
+}
