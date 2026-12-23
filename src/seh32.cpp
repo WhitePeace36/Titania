@@ -24,6 +24,7 @@
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
+#include "util/after_call.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -955,7 +956,8 @@ static bool undo_program(const void *f)
         if (!frame_ok((EXCEPTION_REGISTRATION_RECORD *)f) || !tt_peek_ptr(f, &next) || !tt_peek_ptr((void **)f + 1, &handler) ||
             ((uintptr_t)handler >= stack_low() && (uintptr_t)handler < *(uintptr_t *)(tt_teb() + TEB_StackBase)) || !tt_code_executable(handler)) return false;
         if (next == REG_END) return true;
-        for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return true;
+        /* (a saved ebp may point at the place of another gone record: then a return address follows it, no handler) */
+        for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return !tt_after_call((uintptr_t)handler);
         if ((uintptr_t)next <= (uintptr_t)f) return false;
         f = next;
     }

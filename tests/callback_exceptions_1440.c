@@ -1914,23 +1914,30 @@ static void sent_to(HWND h)
 }
 static void stale_sent(void) { sent_to(g_stale); }
 static void stale_read(void) { char b[4]; mmioRead(g_io, b, 4); }
-enum { AFTER_TRASH = 1, AFTER_CALLS = 2, AFTER_OWN = 4, AFTER_DEEP = 8, AFTER_JUMP = 16, AFTER_FRAMES = 32, AFTER_ALL = 64 };   /* what the program does between the jump and the exception */
+enum { AFTER_TRASH = 1, AFTER_CALLS = 2, AFTER_OWN = 4, AFTER_DEEP = 8, AFTER_JUMP = 16, AFTER_FRAMES = 32, AFTER_TIGHT = 64, AFTER_ALL = 128 };   /* what the program does between the jump and the exception */
 struct stale { void (*f)(void); int after; };
 static void stale_own(struct node *n) { (void)n; g_within++; }
 static __attribute__((noinline)) void raise_deep(void) { volatile char b[4000]; size_t i; for (i = 0; i < sizeof b; i++) b[i] = 0; do_raise(NULL); }
-/* ... where the gone record was there are saved frame pointers and return addresses now */
-static int __cdecl no_handler(void) { CHECK(0, "a return address was called as a handler"); ExitProcess(0xBAD); }
-static __attribute__((noinline)) void raise_framed(int odd)
+/* ... where the gone record was there are saved frame pointers and return addresses now; step 2: one of them points to the place of
+ * another gone record (bug, x86: then they counted as a record of the program. It depended on how a message arrived) */
+__attribute__((used)) int __cdecl no_handler_c(void) { CHECK(0, "a return address was called as a handler"); ExitProcess(0xBAD); }
+extern char no_handler[];   /* behind a call */
+#ifdef __i386__
+__asm__(".text\n\tcall _no_handler_c\n_no_handler:\n\tcall _no_handler_c\n\tnop\n");
+#else
+__asm__(".text\n\tcall no_handler_c\nno_handler:\n\tcall no_handler_c\n\tnop\n");
+#endif
+static __attribute__((noinline)) void raise_framed(int odd, int step)
 {
     ULONG_PTR volatile b[1000];
     int i;
-    for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? (ULONG_PTR)no_handler : i < 990 ? (ULONG_PTR)&b[i + 8] : 0;
+    for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? (ULONG_PTR)no_handler : i < 990 ? (ULONG_PTR)&b[i + step] : 0;
     do_raise(NULL);
 }
 static void stale_then(void *p)
 {
     struct stale *s = p;
-    if (s->after & AFTER_FRAMES) raise_framed(!!(s->after & AFTER_CALLS));
+    if (s->after & AFTER_FRAMES) raise_framed(!!(s->after & AFTER_CALLS), s->after & AFTER_TIGHT ? 2 : 8);
     if (s->after & AFTER_DEEP) raise_deep();
     if (s->after & AFTER_CALLS) { s->f(); s->f(); }
     do_raise(NULL);
@@ -1959,6 +1966,7 @@ static void stale_chain(void (*f)(void))
 #endif
     for (; s.after < AFTER_ALL; s.after++) {
         struct node n = { take, NULL, 0, 0, 0 };
+        if ((s.after & (AFTER_TIGHT | AFTER_FRAMES)) == AFTER_TIGHT) continue;
         CHECK(seh_call(stale_raise, &s, &n) == 1 && n.asked == 1 && n.code == CODE && g_within == !!(s.after & AFTER_OWN), "%d: asked %ld, %#lx, __finally %d", s.after, n.asked, n.code, g_within);
 #ifdef __i386__
         CHECK(__readfsdword(0) == list, "%d: fs:0 %#lx, not %#lx", s.after, __readfsdword(0), list);
@@ -2312,14 +2320,19 @@ static __attribute__((noinline)) void co_go(int to)   /* 1: to the coroutine, 0:
 #endif
     co_switch(&a->sp, b->sp);
 }
-static void *co_make(void (*f)(void), int low)
+static void *co_make_on(char *s, void (*f)(void))
 {
-    char *s = VirtualAlloc(low ? (void *)0x20000000 : NULL, 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    void **t = (void **)(s + 0x3F000) - CO_REGS - (CO_REGS == 8 ? 4 : 2);   /* (the function starts at 16 n - 4 or - 8; fresh pages: the registers are 0) */
-    CHECK(s != NULL, "VirtualAlloc");
+    void **t = (void **)(s + 0x3F000) - CO_REGS - (CO_REGS == 8 ? 4 : 2);   /* (the function starts at 16 n - 4 or - 8) */
+    memset(t, 0, CO_REGS * sizeof *t);
     t[CO_REGS] = (void *)f;
     g_co[1].sp = t; g_co[1].base = s + 0x40000; g_co[1].limit = g_co[1].alloc = s; g_co[1].seh = (void *)-1;
     return s;
+}
+static void *co_make(void (*f)(void), int low)
+{
+    char *s = VirtualAlloc(low ? (void *)0x20000000 : NULL, 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(s != NULL, "VirtualAlloc");
+    return co_make_on(s, f);
 }
 static LRESULT CALLBACK co_acm(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
 {
@@ -2427,6 +2440,16 @@ static void x_stacks_given_up(void)
     g_co_caught = 0; g_co[1] = waits;
     co_go(1);
     CHECK(R->veh.n == 2 && g_co_caught, "the one that waited: %ld exceptions, %d", R->veh.n, g_co_caught);
+    /* stacks used again and again: the entries of the calls that were there before go (bug: the list grew for ever, and each exception
+     * looked through all of it) */
+    g_co_late = 1;
+    for (i = 0; i < 1000; i++) { co_make_on(gone[158 + i % 2], co_dispatch); co_go(1); }
+#ifdef __x86_64__
+    {
+        DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest");
+        CHECK(!hooked(test) || test(NULL, (void *)4, 0x7E57000A) <= 256, "%lu entries", test(NULL, (void *)4, 0x7E57000A));
+    }
+#endif
     for (i = 100; i < 160; i++) VirtualFree(gone[i], 0, MEM_RELEASE);
     VirtualFree(stack, 0, MEM_RELEASE);
 }
@@ -2686,19 +2709,19 @@ static DWORD WINAPI end_thread(void *p)
     CHECK(r == want && g_finally_ran == 1 && (want == 2 || n.code == CODE), "%#lx bytes left, case %d: %d, %#lx, __finally %d", (long)e->left, want == 2 ? 2 : e->fn == end_rtl, r, n.code, g_finally_ran);
     return 0;
 }
-static void x_stub_stack_end(void)
+static void stub_stack_end(void (*fn)(void *))
 {
-    static void (*const fns[])(void *) = { end_sort, end_rtl, end_jump };
     struct end_case e;
-    int k;
     g_rtl_raise = GET(L"ntdll", "RtlRaiseException");
-    for (k = 0; k < 3; k++)
-        for (e.fn = fns[k], e.left = 0x7F00; e.left < LAST_STUB_LEFT; e.left = NEXT_LEFT(e.left + 0x10)) {
-            HANDLE t = CreateThread(NULL, 0x100000, end_thread, &e, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-            CHECK(!WaitForSingleObject(t, 3000), "%#lx hangs", (long)e.left);
-            CloseHandle(t);
-        }
+    for (e.fn = fn, e.left = 0x7F00; e.left < LAST_STUB_LEFT; e.left = NEXT_LEFT(e.left + 0x10)) {
+        HANDLE t = CreateThread(NULL, 0x100000, end_thread, &e, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(!WaitForSingleObject(t, 3000), "%#lx hangs", (long)e.left);
+        CloseHandle(t);
+    }
 }
+static void x_stub_stack_end(void) { stub_stack_end(end_sort); }
+static void x_stub_stack_end_rtl(void) { stub_stack_end(end_rtl); }
+static void x_stub_stack_end_jump(void) { stub_stack_end(end_jump); }
 /* ---- the function table of a module is found on the first look and on every later one, also once it was let go and loaded again ---- */
 static void x_builtin_tables(void)
 {
@@ -2737,7 +2760,7 @@ static void x_builtin_tables(void)
  *   CreateWindowExW.WM_CREATE.longjmp: C000041D).
  * all others: not recorded. */
 static const struct { const char *name; void (*fn)(void); } more[] = {
-    { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
+    { "stub_stack_end_rtl", x_stub_stack_end_rtl }, { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
     { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "paint_again", x_paint_again }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
     { "malloc_spy", x_malloc_spy }, { "richedit", x_richedit }, { "theme", x_theme }, { "winhttp", x_winhttp },
     { "new_thread_depths", x_new_thread_depths }, { "no_walks", x_no_walks }, { "jump_create", x_jump_create }, { "jump_sent", x_jump_sent }, { "two_fibers", x_two_fibers },
@@ -2745,7 +2768,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
-    { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
+    { "stub_stack_end_jump", x_stub_stack_end_jump }, { "bare_mmio", x_bare_mmio }, { "jump_mmio_rows", x_jump_mmio_rows }, { "bare_place", x_bare_place }, { "bare_send", x_bare_send }, { "bare_pos", x_bare_pos }, { "bare_sent", x_bare_sent }, { "bare_sent_dpi", x_bare_sent_dpi }, { "bare_kinds", x_bare_kinds }, { "entries_built", x_entries_built }, { "jump_inner", x_jump_inner },
     { "stacks", x_stacks }, { "stacks_seh", x_stacks_seh }, { "stacks_timer", x_stacks_timer }, { "stacks_given_up", x_stacks_given_up }, { "stacks_kernel", x_stacks_kernel }, { "exception_list", x_exception_list }, { "acm_remove_twice", x_acm_remove_twice }, { "thread_killed", x_thread_killed }, { "kill_storm", x_kill_storm }, { "remover_killed", x_remover_killed },
     { "thread_ends", x_thread_ends }, { "main_ends", x_main_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
@@ -2799,7 +2822,11 @@ static void make_dll(const WCHAR *exe)
 int main(int argc, char **argv)
 {
     const char *only = argc == 2 ? argv[1] : "";
-    int do_rows = !*only || !strcmp(only, "rows"), do_threads = !*only || !strcmp(only, "rows_thread"), do_more = !*only || !strcmp(only, "more"), ran = 0, c = 0, n, i;
+    const char last = *only ? only[strlen(only) - 1] : 0;
+    const int part = last >= '1' && last <= '3' ? last - '0' : 0;   /* rows1, rows2, rows_thread1, rows_thread2: a half; more1 to more3: a third */
+    const size_t len = strlen(only) - !!part;
+#define ALL_OF(s) (!*only || (len == sizeof s - 1 && !strncmp(only, s, len)))
+    int do_rows = ALL_OF("rows"), do_threads = ALL_OF("rows_thread"), do_more = ALL_OF("more"), ran = 0, c = 0, n, i;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE map[BATCH], pr[BATCH];
     Res *res[BATCH];
@@ -2824,7 +2851,7 @@ int main(int argc, char **argv)
         for (n = 0; n < BATCH && c < NROWS * 8 + NMORE; c++) {
             STARTUPINFOW si;
             PROCESS_INFORMATION pi;
-            if (!(c >= NROWS * 8 ? do_more : c & 4 ? do_threads : do_rows) && strcmp(only, c < NROWS * 8 ? rows[c / 8].name : more[c - NROWS * 8].name)) continue;
+            if (!(c >= NROWS * 8 ? do_more && (!part || (c - NROWS * 8) * 3 / NMORE == part - 1) : (c & 4 ? do_threads : do_rows) && (!part || c / 8 * 2 / NROWS == part - 1)) && strcmp(only, c < NROWS * 8 ? rows[c / 8].name : more[c - NROWS * 8].name)) continue;
             memset(res[n], 0, sizeof(Res)); memset(&si, 0, sizeof si); si.cb = sizeof si;
             id[n] = c; pr[n] = NULL;
             _snwprintf(cmd, sizeof cmd / sizeof *cmd, L"\"%ls\" sub %d %llu", exe, c, (unsigned long long)(ULONG_PTR)map[n]);
