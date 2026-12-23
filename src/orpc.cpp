@@ -28,6 +28,7 @@
 #include "ndr.h"
 #include "util/com_alloc.h"
 #include "util/flock_ns.h"
+#include "util/io_threads.h"
 #include "util/random.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -70,19 +71,29 @@ bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD by
 /* ------------------------------------------------------------------ the prefix's runtime directory
  * Shared by out-of-process COM (com/) and the process list (procs/, proclist.cpp). */
 
-/* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
+static uid_t my_uid(void) { static const uid_t uid = getuid(); return uid; }
+/* a directory that only we can change: no symlink, ours, 0700 (made so when missing). All of that is looked at every time;
+ * only what lstat does not tell (a read-only file system) is remembered for a directory that was found usable: the callers
+ * ask for each named object */
 bool tt_private_dir(const char *d)
 {
-    if (mkdir(d, 0700) && errno != EEXIST) return false;
+    static uint64_t usable[8];
+    static unsigned next;
     struct stat st;
-    return !lstat(d, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700 && !access(d, W_OK | X_OK);
+    if (lstat(d, &st) && ((mkdir(d, 0700) && errno != EEXIST) || lstat(d, &st))) return false;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != my_uid() || (st.st_mode & 0777) != 0700) return false;
+    const uint64_t id = ((uint64_t)st.st_dev << 40) ^ (uint64_t)st.st_ino;
+    for (uint64_t &u : usable) if (__atomic_load_n(&u, __ATOMIC_RELAXED) == id) return true;
+    if (access(d, W_OK | X_OK)) return false;
+    __atomic_store_n(&usable[__atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % 8], id, __ATOMIC_RELAXED);
+    return true;
 }
 /* a directory others may not rename our entries out of: ours or root's, and sticky when others may write to it
  * (review 103 R5) */
 bool tt_safe_parent_dir(const char *d)
 {
     struct stat st;
-    return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == getuid() || st.st_uid == 0) &&
+    return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == my_uid() || st.st_uid == 0) &&
            (!(st.st_mode & 022) || (st.st_mode & S_ISVTX));
 }
 /* The fallback without XDG_RUNTIME_DIR: /tmp/<name>-<uid>, when it is a private directory of ours. Always /tmp, as the
@@ -479,7 +490,7 @@ struct Export {
     int32_t holds;                   /* calls and QueryInterfaces in flight (each also counts in total) */
     bool disconnected, released;     /* its apartment ended: out of the maps; its interfaces were released */
 };
-struct ExpPinner { Export *e; pthread_t tid; };
+struct ExpPinner { Export *e; pthread_t thread; pid_t tid; };   /* tid 0: a host thread, which nobody terminates */
 pthread_mutex_t exp_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t exp_cv = PTHREAD_COND_INITIALIZER;
 std::vector<ExpPinner> exp_pinners;
@@ -487,12 +498,12 @@ std::unordered_map<uint64_t, Export *> *exports;
 std::unordered_map<tt::IUnknown *, uint64_t> *by_identity;
 uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) does not find another process's object */
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
-void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self }); }
+void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
 void unpin_export(Export *e, pthread_t self)
 {
     tt::ScopedLock l(exp_lock);
     for (size_t i = 0; i < exp_pinners.size(); i++) {
-        if (exp_pinners[i].e == e && pthread_equal(exp_pinners[i].tid, self)) {
+        if (exp_pinners[i].e == e && pthread_equal(exp_pinners[i].thread, self)) {
             exp_pinners[i] = exp_pinners.back();
             exp_pinners.pop_back();
             break;
@@ -2038,11 +2049,18 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         tt_utf8_to_utf16(e, -1, cmd, 64);
         explorer = true;
     }
+    /* Windows waits two minutes for CoRegisterClassObject: here for another client's launch, and then as long for a server of
+     * our own (bug: that one had only what the wait for the lock had left).
+     * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_COM_LAUNCH_MS=ms) */
+    static const unsigned COM_LAUNCH_MS = 120000;
+    static const unsigned limit_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_COM_LAUNCH_MS"); return h && h[0] == '1' && n ? (unsigned)atoi(n) : COM_LAUNCH_MS; }();
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
     tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
-    if (lfk.fd() >= 0) lfk.lock(LOCK_EX);
+    const bool busy = lfk.fd() >= 0 && lfk.lock_for(LOCK_EX, limit_ms) && errno == EWOULDBLOCK;
     if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
+    if (busy) { TT_TRACE("COM: another client still starts the server of {%08x-...}\n", clsid.d1); return CO_E_SERVER_EXEC_FAILURE_; }
+    const uint64_t end = tt_monotonic_100ns() + (uint64_t)limit_ms * 10000u;
     size_t n = tt_wcslen(cmd);
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
@@ -2073,7 +2091,7 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         }
         std::string mine = cp + "." + std::to_string(pi.pid);
         bool exited = false;
-        for (int ms = 0; ms < 120000;) {   /* Windows waits two minutes for CoRegisterClassObject */
+        for (int ms = 0; tt_monotonic_100ns() < end;) {
             if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
             if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); exited = true; break; }
             ms += ms < 100 ? 1 : 10;
@@ -2152,11 +2170,15 @@ void orpc::apartment_ended(long apt)
             tt::ScopedLock l(exp_lock);
             for (;;) {
                 bool wait_pin = false;
-                for (const ExpPinner &p : exp_pinners) {
-                    if (p.e == e && !pthread_equal(p.tid, self)) { wait_pin = true; break; }
+                for (size_t i = 0; i < exp_pinners.size();) {
+                    const ExpPinner &p = exp_pinners[i];
+                    const bool other = p.e == e && !pthread_equal(p.thread, self);
+                    if (other && tt_thread_tid_stopped(p.tid, false)) { exp_pinners.erase(exp_pinners.begin() + (ptrdiff_t)i); continue; }   /* terminated in AddRef */
+                    wait_pin |= other;
+                    i++;
                 }
                 if (!wait_pin) break;
-                pthread_cond_wait(&exp_cv, &exp_lock);
+                tt_cond_wait_look(&exp_cv, &exp_lock);
             }
             for (ExportItf *x : e->itfs) {
                 if (x->extconn && e->identity) { drop_ec.push_back({ e->identity, x->iid }); x->extconn = false; }

@@ -445,8 +445,18 @@ bool valid_svc_filename(const std::string &n)
         if (ch == '/' || ch == '\\' || ch == '\0') return false;
     return true;
 }
-/* (no directory where its files' paths cannot fit: a prefix path too long gets nothing made in it) */
-std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; if (d.size() + sizeof "/svchost-99.lock" <= PATH_MAX) mkdir(d.c_str(), 0755); return d; }
+std::string dir(void) { return std::string(tt_prefix) + "/services"; }
+/* open_fd(), which makes a file in dir() or watches it, once more when the directory was not there: it is made only then (bug:
+ * at each path that was put together, 17 times per start of a program).
+ * (no directory where its files' paths cannot fit: a prefix path too long gets nothing made in it) */
+template <class F> int in_dir(F open_fd)
+{
+    int fd = open_fd();
+    if (fd >= 0 || errno != ENOENT) return fd;
+    const std::string d = dir();
+    if (d.size() + sizeof "/svchost-99.lock" > PATH_MAX || (mkdir(d.c_str(), 0755) && errno != EEXIST)) { errno = ENOENT; return -1; }
+    return open_fd();
+}
 /* .std: what ChangeServiceConfig2 changed of a standard service */
 std::string conf_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + (find_builtin(n) >= 0 ? ".std" : ".conf") : std::string(); }
 std::string state_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".state" : std::string(); }
@@ -457,7 +467,7 @@ std::string sd_path(const std::string &n) { return valid_svc_filename(n) ? dir()
 DWORD write_atomic(const std::string &path, const std::string &data)
 {
     if (path.empty()) return ERROR_INVALID_NAME_;
-    return tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false) ? 0 : tt_errno_to_win(errno);
+    return in_dir([&] { return tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false) ? 0 : -1; }) ? tt_errno_to_win(errno) : 0;
 }
 /* test hooks from the Windows environment: TITANIA_TEST_SCM_TAG, the tag ControlService sends (tests/services.c peer), and
  * TITANIA_TEST_SCM_TIMEOUT, the ms for 30 s in answer_ms */
@@ -479,7 +489,7 @@ struct db_lock {
     bool ok;
     db_lock()
     {
-        int fd = open((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        int fd = in_dir([] { return open((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
         f.reset(fd);
         ok = fd >= 0 && !f.lock_for(LOCK_EX, (unsigned)std::min(answer_ms(), 5000));
         if (!ok) tt_set_last_error(errno == EWOULDBLOCK ? ERROR_SERVICE_DATABASE_LOCKED : tt_errno_to_win(errno));
@@ -637,7 +647,7 @@ struct dir_watch {
     int fd;
     dir_watch() : fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
     {
-        if (fd >= 0 && inotify_add_watch(fd, dir().c_str(), IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE) < 0) { close(fd); fd = -1; }
+        if (fd >= 0 && in_dir([this] { return inotify_add_watch(fd, dir().c_str(), IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE); }) < 0) { close(fd); fd = -1; }
     }
     ~dir_watch() { if (fd >= 0) close(fd); }
     dir_watch(const dir_watch &) = delete;
@@ -1743,7 +1753,7 @@ static bool keep_env(const char *e)
 /* dir()/name opened for flock, at fd 10 or above (never a child's 0-4), close-on-exec; -1 */
 static int open_lock(const std::string &name)
 {
-    int fd = open((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = in_dir([&] { return open((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
     return fd;
 }
@@ -1947,7 +1957,7 @@ DWORD tt_services_explorer_pid(void) { return tt_prefix && *tt_prefix ? listed("
  * versions replace it with a new one, never a link */
 static void list_host(const std::string &name, pid_t child)
 {
-    const int fd = open((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    const int fd = in_dir([&] { return open((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644); });
     if (fd < 0) return;
     char e[64];
     const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));

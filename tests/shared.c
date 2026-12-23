@@ -31,10 +31,10 @@ static int xa_a(const char *pfx, BOOL spawn_b)
     HANDLE e = CreateEventA(NULL, FALSE, FALSE, ne); if (!e || GetLastError()) return 200;
     HANDLE m = CreateMutexA(NULL, TRUE, nm); if (!m || GetLastError()) return 201;
     HANDLE s = CreateSemaphoreA(NULL, 0, 3, ns); if (!s || GetLastError()) return 202;
-    HANDLE r = CreateEventA(NULL, FALSE, FALSE, nr); if (!r || GetLastError()) return 203;
     HANDLE x = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, nx); if (!x || GetLastError()) return 204;
     char *v = (char *)MapViewOfFile(x, FILE_MAP_ALL_ACCESS, 0, 0, 0); if (!v) return 205;
     strcpy(v, "from A");
+    HANDLE r = CreateEventA(NULL, FALSE, FALSE, nr); if (!r || GetLastError()) return 203;   /* last: B takes it for the sign that all the others are there */
     DWORD ph = 0;
     if (spawn_b) { char args[100]; snprintf(args, sizeof args, "xa b %s", *pfx ? pfx : "-"); ph = run(args, FALSE, NULL, 0); if (ph == 0xDEAD) return 206; }
     int rc = 0;
