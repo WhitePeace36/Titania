@@ -24,7 +24,8 @@ static volatile LONG fails;
 /* ---- server: a thread per connection, keep-alive unless the path is /close; /stall never sends its whole body.
  * /echo answers with the request's cookies, /ck?<cookie> too and sets that cookie; /rel?<cookie> sets it and redirects
  * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1; /loop redirects to itself;
- * /held?<cookie> is /ck, but signals held_in and answers only after held_go ---- */
+ * /held?<cookie> is /ck, but signals held_in and answers only after held_go; /long sets a cookie of LONG_CK bytes ---- */
+#define LONG_CK 4500
 typedef struct { SOCKET lst; USHORT port, peer; volatile LONG stop, open, accepted, cookies; } server_t;
 typedef struct { server_t *sv; SOCKET s; } conn_t;
 static HANDLE held_in, held_go;
@@ -32,7 +33,7 @@ static HANDLE held_in, held_go;
 static DWORD WINAPI conn_proc(LPVOID p)
 {
     conn_t c = *(conn_t *)p;
-    char req[4096], resp[4096 + 256];
+    char req[16384], resp[sizeof req + 256];
     int have = 0, r;
     free(p);
     while (have < (int)sizeof(req) - 1 && (r = recv(c.s, req + have, (int)sizeof(req) - 1 - have, 0)) > 0) {
@@ -43,7 +44,7 @@ static DWORD WINAPI conn_proc(LPVOID p)
             char *path = strchr(req + 11, '/');
             memmove(req + 4, path, strlen(path) + 1);
         }
-        char set[128] = "", to[64] = "";
+        char set[512] = "", to[64] = "";
         const char *ck = strstr(req, "\r\nCookie: ");
         BOOL hop = !strncmp(req, "GET /hop?", 9), rel = !strncmp(req, "GET /rel?", 9), held = !strncmp(req, "GET /held?", 10);
         if (held) {
@@ -67,6 +68,14 @@ static DWORD WINAPI conn_proc(LPVOID p)
             static const char again[] = "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n";
             have = 0;
             if (send(c.s, again, sizeof again - 1, 0) != sizeof again - 1) break;
+            continue;
+        }
+        if (!strncmp(req, "GET /long ", 10)) {
+            int n = sprintf(resp, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: big=");
+            memset(resp + n, 'x', LONG_CK);
+            n += LONG_CK + sprintf(resp + n + LONG_CK, "\r\n\r\n");
+            have = 0;
+            if (send(c.s, resp, n, 0) != n) break;
             continue;
         }
         BOOL cl = !strncmp(req, "GET /close ", 11);
@@ -138,7 +147,7 @@ static BOOL (WINAPI *i_close)(HINTERNET);
 static BOOL (WINAPI *i_set_cookie)(LPCSTR, LPCSTR, LPCSTR);
 static BOOL (WINAPI *i_get_cookie)(LPCSTR, LPCSTR, LPSTR, LPDWORD);
 
-typedef struct { HINTERNET ses, con; USHORT port; BOOL inet, mix; int count; } client_t;
+typedef struct { HINTERNET ses, con; USHORT port; BOOL inet, mix, own; int count; } client_t;   /* own: fetch sends its own Cookie header */
 
 static void get(const client_t *c, BOOL cl)
 {
@@ -189,14 +198,14 @@ static void fetch(const client_t *c, const char *host, USHORT port, const char *
     BOOL ok;
     if (c->inet) {
         sprintf(url, "http://%s:%u%s", host, ntohs(port), path);
-        ok = (r = i_open_url(c->ses, url, NULL, 0, 0x84000000, 0)) != NULL;
+        ok = (r = i_open_url(c->ses, url, c->own ? "Cookie: mine=1" : NULL, c->own ? (DWORD)-1 : 0, 0x84000000, 0)) != NULL;
         while (ok && got < cap - 1 && i_read(r, out + got, cap - 1 - got, &n) && n) got += n;
         if (r) i_close(r);
     } else {
         swprintf(wh, 32, L"%hs", host); swprintf(wp, 128, L"%hs", path);
         con = WinHttpConnect(c->ses, wh, ntohs(port), 0);
         r = con ? WinHttpOpenRequest(con, L"GET", wp, NULL, NULL, NULL, 0) : NULL;
-        ok = r && WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL);
+        ok = r && WinHttpSendRequest(r, c->own ? L"Cookie: mine=1" : NULL, c->own ? (DWORD)-1 : 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL);
         while (ok && got < cap - 1 && WinHttpReadData(r, out + got, cap - 1 - got, &n) && n) got += n;
         if (r) WinHttpCloseHandle(r);
         if (con) WinHttpCloseHandle(con);
@@ -256,6 +265,7 @@ static void release(held_t *h)
     CloseHandle(h->t);
 }
 /* Bug: a Set-Cookie also wrote back the other cookies of that name, as they were before the request went out */
+#define PAST "expires=Thu,+01+Jan+1970+00:00:01+GMT"   /* deletes in both libraries */
 static void stale_cookies(const client_t *c, server_t *sv)
 {
     static const char *ip = "127.0.0.1";
@@ -273,14 +283,28 @@ static void stale_cookies(const client_t *c, server_t *sv)
     /* b: deleted meanwhile on another path */
     fetch(c, ip, sv->port, "/ck?Sb=old2;path=/echo/b2", out, sizeof out);
     hold(&h, c, ip, sv->port, "/held?Sb=one;path=/echo/b1");
-    fetch(c, ip, sv->port, "/ck?Sb=;path=/echo/b2;max-age=0", out, sizeof out);
+    fetch(c, ip, sv->port, "/ck?Sb=;path=/echo/b2;" PAST, out, sizeof out);
     release(&h);
     fetch(c, ip, sv->port, "/echo/b2/x", out, sizeof out);
     CHECK(!count_ck(out, "Sb="), "case b: a deleted cookie is back: '%s'", out);
     /* c: renewed meanwhile, and the request's own copy expires before the answer (real expiry, whole seconds) */
-    fetch(c, ip, sv->port, "/ck?Sc=old2;path=/echo/c2;max-age=1", out, sizeof out);
+    char soon[128], later[128];
+    if (c->inet) {
+        strcpy(soon, "/ck?Sc=old2;path=/echo/c2;max-age=1");
+        strcpy(later, "/ck?Sc=new2;path=/echo/c2;max-age=1000");
+    } else {   /* WinHTTP ignores max-age: the same as dates */
+        SYSTEMTIME t;
+        ULARGE_INTEGER u;
+        GetSystemTimeAsFileTime((FILETIME *)&u);
+        u.QuadPart += 10000000;
+        FileTimeToSystemTime((FILETIME *)&u, &t);
+        static const char mon[][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        sprintf(soon, "/ck?Sc=old2;path=/echo/c2;expires=%02u+%s+%u+%02u:%02u:%02u+GMT", t.wDay, mon[t.wMonth - 1], t.wYear, t.wHour, t.wMinute, t.wSecond);
+        strcpy(later, "/ck?Sc=new2;path=/echo/c2;expires=Fri,+01+Jan+2100+00:00:01+GMT");
+    }
+    fetch(c, ip, sv->port, soon, out, sizeof out);
     hold(&h, c, ip, sv->port, "/held?Sc=one;path=/echo/c1");
-    fetch(c, ip, sv->port, "/ck?Sc=new2;path=/echo/c2;max-age=1000", out, sizeof out);
+    fetch(c, ip, sv->port, later, out, sizeof out);
     Sleep(2200);
     release(&h);
     fetch(c, ip, sv->port, "/echo/c2/x", out, sizeof out);
@@ -293,22 +317,39 @@ static void stale_cookies(const client_t *c, server_t *sv)
         release(&h);
         CHECK(i_get_cookie("http://127.0.0.1/echo/d2/x", NULL, out, &n) && has_ck(out, "Sd=new2") && count_ck(out, "Sd=") == 1, "case d: the program's cookie: '%s'", out);
     }
-    /* deleted by an answer whose request went out before the session had the cookie */
-    static const char *const gone[] = { "max-age=0", "max-age=-1", "expires=Thu,+01+Jan+1970+00:00:01+GMT" };
-    for (int i = 0; i < 3; i++) {
-        char path[128];
-        sprintf(path, "/held?La=;path=/;%s", gone[i]);
-        hold(&h, c, ip, sv->port, path);
-        fetch(c, ip, sv->port, "/ck?La=new;path=/", out, sizeof out);
-        release(&h);
-        fetch(c, ip, sv->port, "/echo", out, sizeof out);
-        CHECK(!count_ck(out, "La="), "%s: a newer cookie outlives its deletion: '%s'", gone[i], out);
-        fetch(c, ip, sv->port, "/ck?La=;path=/;max-age=0", out, sizeof out);
-    }
+    /* the order of the answers counts, not of the requests; WinHTTP ignores max-age, so there the "deletion" sets
+     * (win-26100-q1440 run5/sweep118, q1440.cookies.parallel.{WinINet,WinHTTP}.*). A negative max-age was not asked. */
+    static const char *const gone[] = { PAST, "max-age=0", "max-age=-1" };
+    for (int i = 0; i < (c->inet ? 3 : 2); i++)
+        for (int before = 0; before < 2; before++) {
+            int stays = i && !c->inet;
+            char del[128], held[136];
+            sprintf(del, "/ck?La=;path=/;%s", gone[i]);
+            sprintf(held, "/held?%s", del + 4);
+            /* delete_late.set_early */
+            if (before) fetch(c, ip, sv->port, "/ck?La=old;path=/", out, sizeof out);
+            hold(&h, c, ip, sv->port, held);
+            fetch(c, ip, sv->port, "/ck?La=new;path=/", out, sizeof out);
+            fetch(c, ip, sv->port, "/echo", out, sizeof out);
+            CHECK(has_ck(out, "La=new"), "%s, before=%d: set early: '%s'", gone[i], before, out);
+            release(&h);
+            fetch(c, ip, sv->port, "/echo", out, sizeof out);
+            CHECK(count_ck(out, "La=") == stays, "%s, before=%d: deleted late: '%s'", gone[i], before, out);
+            /* set_late.delete_early */
+            fetch(c, ip, sv->port, before ? "/ck?La=old;path=/" : "/ck?La=;path=/;" PAST, out, sizeof out);
+            hold(&h, c, ip, sv->port, "/held?La=new;path=/");
+            fetch(c, ip, sv->port, del, out, sizeof out);
+            fetch(c, ip, sv->port, "/echo", out, sizeof out);
+            CHECK(count_ck(out, "La=") == stays, "%s, before=%d: deleted early: '%s'", gone[i], before, out);
+            release(&h);
+            fetch(c, ip, sv->port, "/echo", out, sizeof out);
+            CHECK(has_ck(out, "La=new") && count_ck(out, "La=") == 1, "%s, before=%d: set late: '%s'", gone[i], before, out);
+            fetch(c, ip, sv->port, "/ck?La=;path=/;" PAST, out, sizeof out);
+        }
     /* the same value again: the last answer wins over a deletion in between */
     fetch(c, ip, sv->port, "/ck?Se=1;path=/echo", out, sizeof out);
     hold(&h, c, ip, sv->port, "/held?Se=1;path=/echo");
-    fetch(c, ip, sv->port, "/ck?Se=;path=/echo;max-age=0", out, sizeof out);
+    fetch(c, ip, sv->port, "/ck?Se=;path=/echo;" PAST, out, sizeof out);
     release(&h);
     fetch(c, ip, sv->port, "/echo", out, sizeof out);
     CHECK(has_ck(out, "Se=1"), "same value set again: '%s'", out);
@@ -330,31 +371,104 @@ static void cookie_domains(BOOL inet, server_t *sv)
     fetch(&c, "WWW.t1440.test", http, "/echo", out, sizeof out);
     CHECK(has_ck(out, "all=1") && has_ck(out, "own=1") && !count_ck(out, "sec="), "same host sent '%s'", out);
     fetch(&c, "a.www.t1440.test", http, "/echo", out, sizeof out);
-    CHECK(has_ck(out, "all=1") && !count_ck(out, "own="), "subdomain sent '%s'", out);
+    CHECK(has_ck(out, "all=1") && has_ck(out, "own=1"), "subdomain sent '%s'", out);   /* q1440.cookies.domain.*.header.no_attribute */
     fetch(&c, "t1440.test", http, "/echo", out, sizeof out);
     CHECK(has_ck(out, "all=1") && !count_ck(out, "own="), "parent domain sent '%s'", out);
     fetch(&c, "xt1440.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "all=") && !count_ck(out, "own="), "other domain sent '%s'", out);
-    fetch(&c, "a.t1440.test", http, "/ck?all=;domain=t1440.test;max-age=0&bad=1;domain=other.test", out, sizeof out);
+    fetch(&c, "a.t1440.test", http, "/ck?all=;domain=t1440.test;" PAST "&bad=1;domain=other.test", out, sizeof out);
     fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "all=") && has_ck(out, "own=1"), "deleted by a sibling host, sent '%s'", out);
-    /* a host-only and a domain cookie of one name: the held answer changes the first, another one the second */
+    /* a cookie of the host and one of the parent domain, same name: the held answer changes the first, another one the second */
     held_t h;
     fetch(&c, "www.t1440.test", http, "/ck?v=h1&v=d1;domain=t1440.test", out, sizeof out);
     hold(&h, &c, "www.t1440.test", http, "/held?v=h2");
     fetch(&c, "www.t1440.test", http, "/ck?v=d2;domain=t1440.test", out, sizeof out);
     release(&h);
     fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
-    CHECK(has_ck(out, "v=h2") && has_ck(out, "v=d2") && count_ck(out, "v=") == 2, "host-only and domain cookie: '%s'", out);
-    /* deleting a host-only cookie the held request did not know leaves the domain cookie of that name */
+    CHECK(has_ck(out, "v=h2") && has_ck(out, "v=d2") && count_ck(out, "v=") == 2, "host and parent domain cookie: '%s'", out);
+    /* deleting the host's cookie, which the held request did not know, leaves the parent domain's of that name */
     fetch(&c, "www.t1440.test", http, "/ck?u=dom;domain=t1440.test", out, sizeof out);
-    hold(&h, &c, "www.t1440.test", http, "/held?u=;max-age=0");
+    hold(&h, &c, "www.t1440.test", http, "/held?u=;" PAST);
     fetch(&c, "www.t1440.test", http, "/ck?u=host", out, sizeof out);
     release(&h);
     fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
-    CHECK(has_ck(out, "u=dom") && count_ck(out, "u=") == 1, "host-only cookie deleted, domain cookie kept: '%s'", out);
+    CHECK(has_ck(out, "u=dom") && count_ck(out, "u=") == 1, "host cookie deleted, parent domain cookie kept: '%s'", out);
+    /* Bug: the host got both the old and the new cookie, if one answer was to a request with the program's own Cookie
+     * header and the other was not */
+    c.own = TRUE;
+    fetch(&c, "www.t1440.test", http, "/ck?m=one", out, sizeof out);
+    CHECK(has_ck(out, "mine=1"), "own Cookie header: '%s'", out);
+    fetch(&c, "www.t1440.test", http, "/rel?r=1", out, sizeof out);
+    CHECK(has_ck(out, "mine=1") && has_ck(out, "m=one") && has_ck(out, "r=1"), "own Cookie header after a redirect: '%s'", out);
+    c.own = FALSE;
+    fetch(&c, "a.www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "m=one") && has_ck(out, "r=1"), "subdomain after an own-header request: '%s'", out);
+    fetch(&c, "www.t1440.test", http, "/ck?m=two", out, sizeof out);
+    fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "m=two") && count_ck(out, "m=") == 1, "cookie replaced: '%s'", out);
+    c.own = TRUE;
+    fetch(&c, "www.t1440.test", http, "/ck?m=;" PAST "&n=1;domain=t1440.test", out, sizeof out);
+    hold(&h, &c, "www.t1440.test", http, "/held?r=;" PAST);
+    fetch(&c, "www.t1440.test", http, "/ck?r=2", out, sizeof out);
+    release(&h);
+    fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "mine=1") && !count_ck(out, "m=") && !count_ck(out, "r="), "deleted by own-header requests: '%s'", out);
+    fetch(&c, "a.www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "n=1"), "domain cookie from an own-header request: '%s'", out);
+    /* longer than libcurl's limit for a cookie: such requests keep it all the same, in place of the short one */
+    static char big[16384];
+    fetch(&c, "long.t1440.test", http, "/ck?big=short", big, sizeof big);
+    fetch(&c, "long.t1440.test", http, "/long", big, sizeof big);
+    c.own = FALSE;
+    fetch(&c, "long.t1440.test", http, "/echo", big, sizeof big);
+    const char *b = strstr(big, "big=");
+    CHECK(count_ck(big, "big=") == 1 && b && strspn(b + 4, "x") == LONG_CK, "long cookie of %d bytes, %d of that name", b ? (int)strspn(b + 4, "x") : -1, count_ck(big, "big="));
     fetch(&c, "other.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "bad="), "cookie set for another domain '%s'", out);
+    /* the Domain forms, set on www.x<i>.test: sent to www, a.www, the domain, b (run5/sweep118 q1440.cookies.domain.*.header.*,
+     * and .InternetSetCookie.data_only.*) */
+    static const struct { const char *attr; int sent[2][4]; BOOL ok; } form[] = {   /* sent: WinHTTP, WinINet; %d is <i> */
+        { "", { { 1, 1, 0, 0 }, { 1, 1, 0, 0 } }, 1 },
+        { ";domain=www.x%d.test", { { 1, 1, 0, 0 }, { 1, 1, 0, 0 } }, 1 },
+        { ";domain=.www.x%d.test", { { 1, 1, 0, 0 }, { 1, 1, 0, 0 } }, 1 },
+        { ";domain=x%d.test", { { 1, 1, 1, 1 }, { 1, 1, 1, 1 } }, 1 },
+        { ";domain=.x%d.test", { { 1, 1, 1, 1 }, { 1, 1, 1, 1 } }, 1 },
+        { ";domain=a.www.x%d.test", { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } }, 0 },
+        { ";domain=", { { 1, 1, 0, 0 }, { 0, 0, 0, 0 } }, 0 },
+        { ";path=/", { { 1, 1, 0, 0 }, { 1, 1, 0, 0 } }, 1 },
+    };
+    static const char *const sub[] = { "www.", "a.www.", "", "b." };
+    for (int api = 0; api <= inet; api++)
+        for (int own = 0; own < 2 - api; own++)
+            for (int i = 0; i < 8; i++) {
+                int dom = i + 10 * own + 20 * api;
+                char attr[64], path[96], host[64];
+                sprintf(attr, form[i].attr, dom);
+                sprintf(host, "www.x%d.test", dom);
+                if (api) {
+                    sprintf(path, "http://%s/", host);
+                    char data[80];
+                    sprintf(data, "f=1%s", attr);
+                    SetLastError(0);
+                    BOOL ok = i_set_cookie(path, NULL, data);
+                    CHECK(ok == form[i].ok && (ok || GetLastError() == ERROR_INVALID_PARAMETER), "InternetSetCookie '%s': %d gle=%lu", data, ok, GetLastError());
+                } else {
+                    sprintf(path, "/ck?f=1%s", attr);
+                    c.own = own;
+                    fetch(&c, host, http, path, out, sizeof out);
+                    c.own = FALSE;
+                }
+                for (int k = 0; k < 4; k++) {
+                    sprintf(host, "%sx%d.test", sub[k], dom);
+                    fetch(&c, host, http, "/echo", out, sizeof out);
+                    CHECK(count_ck(out, "f=") == form[i].sent[inet][k], "'f=1%s' api=%d own=%d on %s: '%s'", attr, api, own, host, out);
+                }
+            }
+    /* what libcurl did for a server's cookies stays: a host without a dot, also named in Domain; __Host-; no Secure over http */
+    fetch(&c, "intranet", http, "/ck?i1=1&i2=1;domain=intranet&i3=1;secure", out, sizeof out);
+    fetch(&c, "intranet", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "i1=1") && has_ck(out, "i2=1") && !count_ck(out, "i3="), "host without a dot: '%s'", out);
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
 }
 
@@ -389,12 +503,12 @@ static void cookies(BOOL inet, server_t *sv, server_t *sv2)
     fetch(&c, "localhost", sv2->port, "/echo", out, sizeof out);
     CHECK(has_ck(out, "r=2") && has_ck(out, "h=name"), "after the redirect '%s'", out);
     /* a 302 that deletes a cookie: gone on the next hop and in the next request */
-    fetch(&c, "localhost", sv->port, "/rel?r=;max-age=0", out, sizeof out);
+    fetch(&c, "localhost", sv->port, "/rel?r=;" PAST, out, sizeof out);
     CHECK(!count_ck(out, "r=") && has_ck(out, "h=name"), "deleting redirect sent '%s'", out);
     fetch(&c, "localhost", sv->port, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "r=") && has_ck(out, "h=name"), "after deleting '%s'", out);
     /* one response sets a cookie and deletes it again */
-    fetch(&c, "localhost", sv->port, "/ck?q=1&q=;max-age=0", out, sizeof out);
+    fetch(&c, "localhost", sv->port, "/ck?q=1&q=;" PAST, out, sizeof out);
     fetch(&c, "localhost", sv->port, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "q=") && has_ck(out, "h=name"), "set and deleted in one response '%s'", out);
     /* Path */
@@ -403,6 +517,18 @@ static void cookies(BOOL inet, server_t *sv, server_t *sv2)
     CHECK(!count_ck(out, "p="), "cookie of another path sent '%s'", out);
     fetch(&c, "127.0.0.1", sv->port, "/echo/sub/x", out, sizeof out);
     CHECK(has_ck(out, "p=1") && has_ck(out, "h=ip"), "cookie of this path not sent '%s'", out);
+
+    /* The host as libcurl writes it; Secure and __Host- cookies from this machine are kept */
+    fetch(&c, "127.1", sv->port, "/ck?sh=1;" "expires=Fri,+01+Jan+2100+00:00:01+GMT", out, sizeof out);
+    fetch(&c, "127.0.0.1", sv->port, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "sh=1"), "set on 127.1, sent to 127.0.0.1: '%s'", out);
+    fetch(&c, "127.1", sv->port, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "sh=1"), "set on 127.1, sent to 127.1: '%s'", out);
+    fetch(&c, "127.0.0.1", sv->port, "/ck?sc=1;secure;path=/&__Host-k=1;secure;path=/", out, sizeof out);
+    if (inet) {
+        DWORD n = sizeof out;
+        CHECK(i_get_cookie("https://127.0.0.1/", NULL, out, &n) && has_ck(out, "sc=1") && has_ck(out, "__Host-k=1"), "Secure cookies: '%s'", out);
+    }
 
     stale_cookies(&c, sv);
 
