@@ -4248,6 +4248,8 @@ run "test_font_lists_1440 (Wave 1440: installed fonts are read without the GDI l
 run "wave_1440_control_callbacks (Wave 1440: list, combo box, toolbar, list view, tree view, tab, status bar, pager, ComboBoxEx and image list code that calls the program in the middle: other text lengths than announced, deleted items and buttons, texts without an end)" "wave_1440_control_callbacks OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c 'MALLOC_PERTURB_=164 ../titania wave_1440_control_callbacks.exe -huge && ../titania wave_1440_control_callbacks.exe huge'
 run "test_list_bars_1440 (PERF-10: the scroll bar of a list box, list view and tree view is drawn when its thumb, arrows or place changed, not for every item, and always shows what a repaint shows)" "test_list_bars_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_list_bars_1440.exe
 run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current, as recorded on Windows)" "GL PICTURE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania test_gl_picture_1440.exe current
+# (process_start_1440.sh: each group in a prefix of its own)
+run "test_process_start_1440 steps (PERF-8: the first thread's heap does not grow 4 KB at a time: less than 200 mprotect calls in a start)" "PROCESS START 1440 OK" skip="^SKIP: " sh ../../tests/process_start_1440.sh ../titania steps
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

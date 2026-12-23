@@ -3122,6 +3122,27 @@ static void *win_main_thread(void *p)
     __builtin_unreachable();
 }
 
+/* glibc makes the heap of a thread bigger page by page: a system call each, in which no other thread can have a page fault (bug: 630 of
+ * them at every start, 250 more for the first text). But a thread's first malloc makes it as big as the block, and how far it ever
+ * reached stays writable. Nobody writes to the blocks, so they take no memory. The thread's first malloc is here. */
+static void host_heap_ahead(void)
+{
+    void *(*volatile const take)(size_t) = malloc;   /* (the compiler leaves out a malloc whose block is only freed) */
+#if TT_64
+    constexpr size_t AHEAD = 6u << 20;
+    void *p = take(AHEAD);
+    if (p) madvise((void *)(((uintptr_t)p + 4095) & ~(uintptr_t)4095), AHEAD - 4096, MADV_NOHUGEPAGE);   /* 2 MB at the first touch */
+    free(p);
+#else
+    constexpr size_t BLOCK = 480u << 10;   /* a heap is 1 MB here: one block fills the first, two each of the next three */
+    void *first = take(1000u << 10), *b[6];
+    free(take(BLOCK + 8192));   /* a mapping of its own: from here on smaller blocks are none; the start's own tables have that effect, too */
+    for (void *&p : b) p = take(BLOCK);
+    b[5] = realloc(b[5], 16);   /* stays: libc unmaps empty heaps */
+    free(first);
+    for (int i = 0; i < 5; i++) free(b[i]);
+#endif
+}
 static uint32_t main_go;
 static void *win_main_thread_early(void *p)
 {
@@ -3129,6 +3150,7 @@ static void *win_main_thread_early(void *p)
     host_thread_top = (uintptr_t)pthread_self() - (uintptr_t)__builtin_frame_address(0);   /* (before any thread is bound) */
     __atomic_store_n(&main_early_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     tt_futex_wake((uint32_t *)&main_early_tid, 1);
+    host_heap_ahead();
     while (!__atomic_load_n(&main_go, __ATOMIC_ACQUIRE)) tt_futex_wait(&main_go, 0, NULL);
     /* what the setup gave the original thread (PROTON_CPU_TOPOLOGY's CPUs) */
     cpu_set_t cs;

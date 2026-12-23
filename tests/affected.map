@@ -10008,3 +10008,10 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# test_process_start_1440: the start of a process and the host calls below it
+src/process.cpp                ^test_process_start_1440\b
+src/util/host_stat.h           ^test_process_start_1440 late\b
+src/file.cpp                   ^test_process_start_1440 late\b
+src/unixlib.dynlist            ^test_process_start_1440 calls\b
+tests/test_process_start_1440.c  ^test_process_start_1440\b
+tests/process_start_1440.sh    ^test_process_start_1440\b
