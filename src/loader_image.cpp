@@ -7,6 +7,9 @@
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 
 /* ------------------------------------------------------------------ PE mapping */
+/* why a file is no module. The program itself: always. A DLL: with TITANIA_DEBUG, as its caller gets the error code and may try the
+ * same file again and again */
+#define IMAGE_LOG(...) do { if (__builtin_expect(tt_debug || !tt_main_module, 0)) tt_log(__VA_ARGS__); } while (0)
 
 bool tt_loader::export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd)
 {
@@ -107,7 +110,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(file + sec_off);
     for (int i = 0; i < fh->NumberOfSections; i++) {
         if ((size_t)sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData) > size) {
-            tt_log("%s: section %d lies outside the image\n", path, i);
+            IMAGE_LOG("%s: section %d lies outside the image\n", path, i);
             return NULL;
         }
         if (sec[i].VirtualAddress < new_hdr_end) return NULL;
@@ -130,7 +133,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     const uint8_t *cor = oh->NumberOfRvaAndSizes > 14 && clr.VirtualAddress && clr.Size >= 72 ? rva_to_file(clr.VirtualAddress) : NULL;
     DWORD cor_flags = cor ? tt_pe_rd32(cor + 16) : 0;
     if ((cor_flags & 1) ? (cor_flags & 2) : code) {            /* ILONLY without 32BITREQUIRED, or no code at all */
-        tt_log("%s: 32-bit image with native code or x86 requirement (COR flags %#x)\n", path, cor_flags);
+        IMAGE_LOG("%s: 32-bit image with native code or x86 requirement (COR flags %#x)\n", path, cor_flags);
         return NULL;
     }
     if (new_hdr_end > size) return NULL;
@@ -471,7 +474,7 @@ static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
     const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
-        if ((uint64_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return 0; }
+        if ((uint64_t)s[i].VirtualAddress + vs > size) { IMAGE_LOG("%s: section %d lies outside the image\n", path, i); return 0; }
     }
     return size;
 }
@@ -580,7 +583,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     }
 #endif
     if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) {
-        tt_log("%s: a %s image (machine %#x) cannot be loaded into a %s process\n", path,
+        IMAGE_LOG("%s: a %s image (machine %#x) cannot be loaded into a %s process\n", path,
                nt->FileHeader.Machine == 0x14C ? "32-bit" : nt->FileHeader.Machine == 0x8664 ? "64-bit" : "foreign",
                nt->FileHeader.Machine, TT_64 ? "64-bit" : "32-bit");
         return bad();
@@ -594,7 +597,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         /* Windows refuses only images marked RELOCS_STRIPPED; one without that flag and without fixups
          * (forwarder-only DLLs such as python3.dll) has nothing to patch and maps anywhere */
         if (nt->FileHeader.Characteristics & 1 /* RELOCS_STRIPPED */) {
-            tt_log("%s: preferred base %#llx unavailable and image has no relocations\n", path, (unsigned long long)oh->ImageBase);
+            IMAGE_LOG("%s: preferred base %#llx unavailable and image has no relocations\n", path, (unsigned long long)oh->ImageBase);
             return bad();
         }
         /* on the 64 KiB allocation granularity, from the top of the address space: where Windows relocates images */
@@ -625,7 +628,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     }
     map_headers_from_file(fd, file, base, hdr_len, sec, nt->FileHeader.NumberOfSections);
     if (!pe_headers_intact(base, size, file)) {
-        tt_log("%s: a section overwrites the headers\n", path);
+        IMAGE_LOG("%s: a section overwrites the headers\n", path);
         tt_vm_unmap(base, size);
         return bad();
     }
@@ -633,14 +636,14 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
      * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
     int64_t delta = (int64_t)((uint64_t)(uintptr_t)base - (uint64_t)oh->ImageBase);   /* wraps: an ImageBase past INT64_MAX (found by pe_fuzz) */
     if (delta && (!apply_relocations(base, size, pe_dir(base, DIR_BASERELOC), (INT_PTR)delta) || !pe_headers_intact(base, size, file))) {
-        tt_log("%s: relocations outside the image\n", path);
+        IMAGE_LOG("%s: relocations outside the image\n", path);
         tt_vm_unmap(base, size);
         return bad();
     }
     if (delta) ((IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
     {   /* a builtin's system32 file under another name: its thunks' table from its directory (loader.cpp, review 216 M2) */
         if (tt_builtin_image_view_fill(base, size) < 0) {
-            tt_log("%s: a system DLL file of another runtime\n", path);
+            IMAGE_LOG("%s: a system DLL file of another runtime\n", path);
             tt_vm_unmap(base, size);
             return bad();
         }

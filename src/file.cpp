@@ -2509,8 +2509,9 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     }
     return st;
 }
-static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(int fd, ULONG len, ULONG_PTR info, NTSTATUS st, const void *ra)
+static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(const tt_object *o, ULONG len, ULONG_PTR info, NTSTATUS st, const void *ra)
 {
+    int fd = o->type == TT_OBJ_FILE ? o->u.file.fd : -1;
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned cnt[64];
     if (!tt_trace_budget(&cnt[(unsigned)st % 64], "NtReadFile")) return;
@@ -2559,7 +2560,6 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
         }
     }
     if (has_off && off_val < 0 && off_val != -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
-    int rfd = (fobj->type == TT_OBJ_FILE) ? fobj->u.file.fd : -1;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, false, &zs)) return zs;
@@ -2569,7 +2569,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
             ULONG_PTR ainfo = 0;
             if (ast != (NTSTATUS)0x103 && tt_probe_read_range(&io->Information, sizeof ainfo, &pst))
                 memcpy(&ainfo, &io->Information, sizeof ainfo);
-            trace_large_nt_read(rfd, len, ainfo, ast, __builtin_return_address(0));
+            trace_large_nt_read(fobj.get(), len, ainfo, ast, __builtin_return_address(0));
         }
         return ast;
     }
@@ -2589,7 +2589,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
         tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
     }
     if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || st != 0), 0))
-        trace_large_nt_read(rfd, len, (ULONG_PTR)done, st, __builtin_return_address(0));
+        trace_large_nt_read(fobj.get(), len, (ULONG_PTR)done, st, __builtin_return_address(0));
     return st;
 }
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))

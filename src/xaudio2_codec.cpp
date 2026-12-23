@@ -63,6 +63,13 @@ struct tt_xa_codec {
 static inline void put_le16(uint8_t *p, unsigned v) { tt_wr16_le(p, (uint16_t)v); }
 static inline void put_le32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 
+/* a format that cannot be decoded is named once; a game may try it again for every sound */
+static bool log_format(WORD tag)   /* 0x161, 0x162, 0x166 */
+{
+    static unsigned said;
+    unsigned bit = 1u << (tag & 31);
+    return tt_debug || !(__atomic_fetch_or(&said, bit, __ATOMIC_RELAXED) & bit);
+}
 tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
                               const BYTE *extra, unsigned extra_len)
 {
@@ -70,7 +77,7 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
     if (!xav.ok) return nullptr;
     AVCodecID id = tag == 0x161 ? AV_CODEC_ID_WMAV2 : tag == 0x162 ? AV_CODEC_ID_WMAPRO : AV_CODEC_ID_XMA2;
     const AVCodec *codec = xav.avcodec_find_decoder(id);
-    if (!codec) { tt_log("xaudio2: this FFmpeg has no decoder for format 0x%x\n", tag); return nullptr; }
+    if (!codec) { if (log_format(tag)) tt_log("xaudio2: this FFmpeg has no decoder for format 0x%x\n", tag); return nullptr; }
     tt_xa_codec *c = new (std::nothrow) tt_xa_codec();
     if (!c) return nullptr;
     c->ch = ch;
@@ -104,7 +111,7 @@ tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned blo
     c->pkt = xav.av_packet_alloc();
     c->frm = xav.av_frame_alloc();
     if (xav.avcodec_open2(x, codec, nullptr) < 0 || !c->pkt || !c->frm) {
-        tt_log("xaudio2: FFmpeg cannot decode this format 0x%x (%u ch, %u Hz, block %u)\n", tag, ch, rate, block);
+        if (log_format(tag)) tt_log("xaudio2: FFmpeg cannot decode this format 0x%x (%u ch, %u Hz, block %u)\n", tag, ch, rate, block);
         tt_xa_codec_close(c);
         return nullptr;
     }

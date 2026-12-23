@@ -89,10 +89,10 @@ bool animator_switch(Target *t)
         dev = t->chain_dev; ref(dev);
         t->presenting = t->by_animator = t->switching = true;
     }
-    int64_t t0 = (int64_t)tt_qpc_100ns();
+    int64_t t0 = tt_debug ? (int64_t)tt_qpc_100ns() : 0;
     tt_vk_keep_child(t->hwnd);
     for (int i = 0; i < 3; i++) rel(o[i]);
-    int64_t t1 = (int64_t)tt_qpc_100ns();
+    int64_t t1 = tt_debug ? (int64_t)tt_qpc_100ns() : 0;
     HANDLE latency;
     void *chain = new_chain(t, dev, cw, ch, true, t->alpha, &latency);   /* (else the next compose tries, in the context) */
     tt_vk_keep_child(NULL);

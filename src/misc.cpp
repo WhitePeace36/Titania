@@ -2082,17 +2082,18 @@ static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
     if (!m || !tt_mem_readable(m, 16)) return E_INVALIDARG;
     return S_OK;
 }
-/* MMCSS scheduling state of the process's DWM client: record per-process atomic MMCSS state for API parity
- * without mutating host Linux thread priorities/scheduling (left to the host scheduler). */
-static int32_t g_dwm_mmcss_enabled = 0;
-static uint32_t g_dwm_mmcss_transitions = 0;
+/* MMCSS scheduling of the process's DWM client: host Linux thread priorities/scheduling stay as they are (left to the
+ * host scheduler), and Windows has no call that reads the state back: it is kept for the log only. */
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL fEnableMMCSS)
 {
-    int32_t want = fEnableMMCSS ? 1 : 0;
-    int32_t prev = __atomic_exchange_n(&g_dwm_mmcss_enabled, want, __ATOMIC_ACQ_REL);
-    if (prev != want) {
-        uint32_t n = __atomic_add_fetch(&g_dwm_mmcss_transitions, 1, __ATOMIC_RELAXED);
-        TT_TRACE("DwmEnableMMCSS(%d): state %d -> %d (transitions=%u)\n", (int)fEnableMMCSS, (int)prev, (int)want, n);
+    if (__builtin_expect(tt_debug, 0)) {
+        static int32_t enabled;
+        static uint32_t transitions;
+        int32_t want = fEnableMMCSS ? 1 : 0;
+        int32_t prev = __atomic_exchange_n(&enabled, want, __ATOMIC_ACQ_REL);
+        if (prev != want)
+            TT_TRACE("DwmEnableMMCSS(%d): state %d -> %d (transitions=%u)\n", (int)fEnableMMCSS, (int)prev, (int)want,
+                     __atomic_add_fetch(&transitions, 1, __ATOMIC_RELAXED));
     }
     return S_OK;
 }

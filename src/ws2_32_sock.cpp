@@ -1125,28 +1125,32 @@ static __attribute__((noinline, cold)) void trace_data(const char *what, SOCKET 
     out[o] = 0;
     TT_TRACE("%s(%p) %ld: %s\n", what, (void *)h, n, out);
 }
-static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
+/* send, recv and WSASendTo: `traced` is a constant, so the way without logging keeps nothing for the lines (the test comes first) */
+static inline __attribute__((always_inline)) int send_work(SOCKET h, const char *b, int len, int flags, const bool traced)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
-    if (__builtin_expect(tt_debug >= 2, 0)) {
+    if (traced) {
         static unsigned send_n[64];
         int e = errno;
         if (::tt_trace_budget(&send_n[k < 0 ? (unsigned)e % 64 : 0], "winsock send"))
             TT_TRACE("send(%p fd %d, %d) -> %zd%s%s\n", (void *)h, r.fd, len, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
+        trace_data("send", h, b, (long)k);
         errno = e;
     }
-    if (__builtin_expect(tt_debug >= 3, 0)) trace_data("send", h, b, (long)k);
     return k < 0 ? fail() : wsa_ok((int)k);
 }
+static TT_COLD_FN int traced_send(SOCKET h, const char *b, int len, int flags) { return send_work(h, b, len, flags, true); }
+static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_send(h, b, len, flags) : send_work(h, b, len, flags, false); }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
 /* The count of a receive with MSG_WAITALL that ends before the buffer is full. When SO_RCVTIMEO ended it, bytes that were already
  * there when it began to wait count only if more came afterwards (late); they are gone in any case (Win11 26100 x64 and x86:
  * sweep216 waitall.*). */
 static size_t waitall_count(const sref &r, size_t got, bool late) { return errno == ETIMEDOUT && r.until && !late ? 0 : got; }
-WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
+static inline __attribute__((always_inline)) int recv_work(SOCKET h, char *b, int len, int flags, const bool traced)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (len < 0) {
@@ -1164,7 +1168,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags));
-        if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
+        if (traced && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
             static unsigned recv_n[64];
             int e = errno;
             if (::tt_trace_budget(&recv_n[k < 0 ? (unsigned)e % 64 : 0], "winsock recv"))
@@ -1173,13 +1177,16 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         }
         if (k < 0) { if (!got) return fail(); got = waitall_count(r, got, late); break; }
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
-        if (__builtin_expect(tt_debug >= 3, 0)) trace_data("recv", h, b + got, (long)k);
+        if (traced) trace_data("recv", h, b + got, (long)k);
         got += (size_t)k;
         if (!(flags & 8) || (flags & 3) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
         late = r.until != 0;
     }
     return wsa_ok((int)got);
 }
+static TT_COLD_FN int traced_recv(SOCKET h, char *b, int len, int flags) { return recv_work(h, b, len, flags, true); }
+WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_recv(h, b, len, flags) : recv_work(h, b, len, flags, false); }
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -2552,7 +2559,7 @@ static __attribute__((noinline, cold)) void trace_wsa_send(SOCKET h, int fd, DWO
     errno = e;
 }
 
-static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
+static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb, const bool dbg_send)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if ((!ov && !sent) || (sent && !user_writable(sent, sizeof *sent))) return fault();
@@ -2564,8 +2571,7 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
     size_t dbg_total = 0;
     uint8_t dbg_head[8] = {};
     size_t dbg_head_n = 0;
-    bool dbg_send = __builtin_expect(tt_debug >= 2, 0) && __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) <= 200;
-    if (__builtin_expect(dbg_send, 0) && bufs && n && n <= 1024) {
+    if (dbg_send && bufs && n && n <= 1024) {
         size_t bufs_sz = (size_t)n * sizeof(WSABUF);
         if (user_readable(bufs, bufs_sz)) {
             bool head_ok = (r.s->type == SOCK_STREAM);
@@ -2608,6 +2614,10 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
     if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
     return wsa_ok(0);
 }
+static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
+{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, __atomic_load_n(&wsa_send_trace_n, __ATOMIC_RELAXED) <= 200); }
+static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
+{ return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false); }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
 { return tt_WSASendTo(h, bufs, n, sent, flags, nullptr, 0, ov, cb); }
 static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb)

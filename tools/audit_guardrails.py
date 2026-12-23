@@ -203,6 +203,13 @@ recurring across new code:
        Flags `getpid()`/`gettid()`/`SYS_gettid` in the window, atom and input
        files, which games call every frame (use `tt_self_pid()` and
        `tt_current()->tid`).
+ 46. log-only-work:
+       Flags a local whose first value costs something on every call (a call, a counter, a
+       cleared array) although only log lines read it, the arguments of TT_TRACE or code behind
+       tt_debug, tt_trace_syscalls, tt_syscall_record, tt_frame_trace or tt_trace_gate: logging
+       that is off costs nothing. Work it out behind the switch.
+       Not seen: arguments that the compiler keeps over a call for the line behind it (test
+       the switch first, src/util/traced.h), sums kept in a struct, a switch of its own.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -444,6 +451,13 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified Windows/Wine parity: CreateAsyncBindCtx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
     ("com-outparam-stale-on-fail", "src/comdlg.cpp", "DialogBase::GetResult:si"):
         "Verified Windows/Wine parity: IFileDialog::GetResult leaves *ppsi untouched on E_UNEXPECTED before Show (comdlg32 itemdlg.c:616,620)",
+    # Check 46: the call does what the function is for, only its result is just logged
+    ("log-only-work", "src/loader.cpp", "manual_builtin_resolve:r"):
+        "builtin_view_fill resolves the slot (fn); only its return value is for the log",
+    ("log-only-work", "src/services.cpp", "failure_watch::act:ok"):
+        "start_service restarts the service; only whether it worked is for the log",
+    ("log-only-work", "src/opengl.cpp", "create_ctx:err"):
+        "eglGetError is asked only after a failure, before eglBindAPI replaces the error",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
@@ -4788,6 +4802,263 @@ def check_loader_lock_hazard(files: Sequence[Tuple[str, str]], cache: "CodeCache
 
 
 # ---------------------------------------------------------------------------
+# Check 46: Work that is done only for a log
+# ---------------------------------------------------------------------------
+
+_LOG_SWITCHES = frozenset(("tt_debug", "tt_trace_syscalls", "tt_syscall_record", "tt_frame_trace", "tt_trace_gate"))
+_LOG_WORDS = ("TT_TRACE", *_LOG_SWITCHES)
+_LOG_ATOM_RE = re.compile(r"^(\w+)\s*(?:(?:>=|>)\s*\d+|!=\s*0)?$")
+_LOG_OFF_RE = re.compile(r"^(\w+)\s*(?:<=?\s*\d+|==\s*0)$")
+_LOG_DECL_RE = re.compile(
+    r"(?<=[;{}])\s*((?:const\s+|struct\s+|volatile\s+)*(?!(?:return|else|delete|goto|case|using|typedef|throw|new|if|for|while|switch|do|static|extern|break|continue)\b)"
+    r"[A-Za-z_][\w:]*(?:<[^;{}()=]*>)?(?:\s+(?:const|long|int|char))*(?:\s*[*&]+\s*(?:const\s+)?|\s+))(?=\w+\s*[=\[({])")
+# cheap, or a type name: no work to speak of. dlerror: also clears the error of the call before
+_LOG_NO_WORK_RE = re.compile(
+    r"^(?:sizeof|alignof|decltype|defined|if|while|for|switch|return|__builtin_\w+|__atomic_load_n|load|min|max|get|c_str|data|dlerror|"
+    r"u?int(?:\d+_t|ptr_t)?|s?size_t|char|long|short|unsigned|float|double|bool|[A-Z][A-Z0-9_]*)$")
+_LOG_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(?:<[\w:*&, ]*>\s*)?\(")
+_LOG_PROTO_RE = re.compile(r"^\s*(?!(?:return|else|co_return|throw|delete|new|case|goto)\b)[A-Za-z_][\w:\s*&<>,]*[\s*&]$")
+# trace_xxx(), traced_xxx(), log_xxx(), cold: called while logging only
+_LOG_TRACER_RE = re.compile(r"\bcold\b.*?\b(?:traced?|log)_\w+\s*\(", re.DOTALL)
+
+
+def _split_top(text: str, op: str) -> List[str]:
+    """Split an expression at a two-character operator outside all brackets."""
+    out, depth, last, i = [], 0, 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(op, i):
+            out.append(text[last:i])
+            i += 2
+            last = i
+            continue
+        i += 1
+    out.append(text[last:])
+    return out
+
+
+def _log_unwrap(expr: str) -> str:
+    """Take the parentheses and __builtin_expect around an expression away."""
+    while True:
+        expr = expr.strip()
+        m = re.match(r"__builtin_expect\s*\(", expr)
+        if m and _extract_balanced_parens(expr, m.end() - 1) == len(expr):
+            expr = _split_top_level_args(expr[m.end():-1])[0]
+        elif expr.startswith("(") and _extract_balanced_parens(expr, 0) == len(expr):
+            expr = expr[1:-1]
+        else:
+            return expr
+
+
+def _log_on(expr: str, aliases: Set[str]) -> bool:
+    """True if the expression can only be true while logging."""
+    expr = _log_unwrap(expr)
+    parts = _split_top(expr, "||")
+    if len(parts) > 1:
+        return all(_log_on(p, aliases) for p in parts)
+    parts = _split_top(expr, "&&")
+    if len(parts) > 1:
+        return any(_log_on(p, aliases) for p in parts)
+    m = _LOG_ATOM_RE.match(expr)
+    return bool(m) and (m.group(1) in _LOG_SWITCHES or m.group(1) in aliases)
+
+
+def _log_off(expr: str, aliases: Set[str]) -> bool:
+    """True if the expression is always true without logging (what follows `if (...) return;` runs only while logging)."""
+    expr = _log_unwrap(expr)
+    parts = _split_top(expr, "||")
+    if len(parts) > 1:
+        return any(_log_off(p, aliases) for p in parts)
+    parts = _split_top(expr, "&&")
+    if len(parts) > 1:
+        return all(_log_off(p, aliases) for p in parts)
+    if expr.startswith("!"):
+        return _log_on(expr[1:], aliases)
+    m = _LOG_OFF_RE.match(expr)
+    return bool(m) and m.group(1) in _LOG_SWITCHES
+
+
+def _stmt_end(text: str, pos: int) -> int:
+    """The index right after the statement that starts at pos."""
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos < n and text[pos] == "{":
+        return _extract_balanced_braces(text, pos)
+    m = re.compile(r"(if|for|while|switch)\s*(?:constexpr\s*)?\(").match(text, pos)
+    if m:
+        end = _stmt_end(text, _extract_balanced_parens(text, m.end() - 1))
+        e = re.compile(r"\s*else\b").match(text, end) if m.group(1) == "if" else None
+        return _stmt_end(text, e.end()) if e else end
+    depth = 0
+    while pos < n:
+        ch = text[pos]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return pos
+        elif ch == ";" and depth == 0:
+            return pos + 1
+        pos += 1
+    return n
+
+
+def _block_end(text: str, pos: int) -> int:
+    """The index of the brace that closes the block around pos."""
+    depth = 0
+    for m in _BRACE_RE.finditer(text, pos):
+        depth += 1 if m.group(0) == "{" else -1
+        if depth < 0:
+            return m.start()
+    return len(text)
+
+
+class _LogRegions:
+    """The parts of one function that run only while logging."""
+
+    def __init__(self, body: str, macros: Set[str]):
+        self.body = body
+        self.aliases: Set[str] = set()
+        for m in re.finditer(r"\bbool\s+(\w+)\s*=\s*([^;]*);", body):
+            if _log_on(m.group(2), self.aliases):
+                self.aliases.add(m.group(1))
+        spans: List[Tuple[int, int]] = []
+        for m in re.finditer(r"\b(\w+)\s*\(", body):
+            word, open_p = m.group(1), m.end() - 1
+            if word in macros:
+                spans.append((open_p, _extract_balanced_parens(body, open_p)))
+            elif word == "if":
+                end_p = _extract_balanced_parens(body, open_p)
+                cond = body[open_p + 1:end_p - 1]
+                end = _stmt_end(body, end_p)
+                if _log_on(cond, self.aliases):
+                    spans.append((open_p + 1 + self._from(cond), end))
+                elif _log_off(cond, self.aliases) and re.match(r"[\s{]*(?:return|continue|break|goto)\b", body[end_p:end]):
+                    spans.append((end, _block_end(body, end)))
+        words = "|".join(sorted(_LOG_SWITCHES | self.aliases))
+        for m in re.finditer(r"\b(?:%s)\b(?:\s*(?:>=|>|!=)\s*\d+)?[\s)]*(?:,\s*[01]\s*\)[\s)]*)?\?" % words, body):
+            i, depth = m.end(), 0
+            while i < len(body) and not (depth == 0 and (body[i] == ";" or (body[i] == ":" and body[i + 1:i + 2] != ":" and body[i - 1] != ":"))):
+                depth += (body[i] in "([{") - (body[i] in ")]}")
+                if depth < 0:
+                    break
+                i += 1
+            spans.append((m.end(), i))
+        self.spans = spans
+
+    def _from(self, cond: str) -> int:
+        """Where a condition starts to be asked only while logging: behind its first part about a switch."""
+        inner = _log_unwrap(cond)
+        at = max(0, cond.find(inner))
+        if len(_split_top(inner, "||")) > 1:
+            return at
+        for p in _split_top(inner, "&&"):
+            at += len(p) + 2
+            if _log_on(p, self.aliases):
+                return min(at, len(cond))
+        return at
+
+    def has(self, pos: int) -> bool:
+        return any(a <= pos < b for a, b in self.spans)
+
+
+def _log_works(expr: str) -> bool:
+    if expr.lstrip().startswith("["):
+        return False   # a lambda: does nothing until it is called
+    return any(not _LOG_NO_WORK_RE.match(m.group(1)) for m in _LOG_CALL_RE.finditer(expr))
+
+
+def check_log_only_work(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    """A local whose first value costs something (a call, a counter, a cleared array) and that only log lines read."""
+    findings: List[Finding] = []
+    macros_of: Dict[str, Set[str]] = {}
+    regions: Dict[Tuple[str, int], _LogRegions] = {}
+
+    def macros(rel: str) -> Set[str]:
+        if rel not in macros_of:
+            names = {"TT_TRACE"}
+            for m in re.finditer(r"#\s*define\s+(\w+)\([^)\n]*\)((?:[^\n]*\\\n)*[^\n]*)", cache.stripped_no_strings(rel)):
+                if "TT_TRACE(" in m.group(2) or re.match(r"\s*(?:do\s*\{\s*)?if\s*\((?:__builtin_expect\()?tt_debug\b(?!\s*\|\|)", m.group(2)):
+                    names.add(m.group(1))
+            macros_of[rel] = names
+        return macros_of[rel]
+
+    def regions_of(rel: str, fn: _FuncDef) -> _LogRegions:
+        key = (rel, fn.body_start)
+        if key not in regions:
+            regions[key] = _LogRegions(cache.stripped_no_strings(rel)[fn.body_start:fn.body_end], macros(rel))
+        return regions[key]
+
+    def only_logs(name: str, seen: Set[str]) -> bool:
+        """Is every use of this function in a log region, or in a function for which that is true?"""
+        if name in seen:
+            return True
+        seen.add(name)
+        found = False
+        word = re.compile(r"\b%s\b" % re.escape(name))
+        for rel, _ in files:
+            if name not in cache.raw(rel):
+                continue
+            code = cache.stripped_no_strings(rel)
+            for m in word.finditer(code):
+                line = code[max(code.rfind(c, 0, m.start()) for c in ";{}\n") + 1:m.start()]
+                after = code[m.end():m.end() + 1]
+                if after == "(" and _LOG_PROTO_RE.match(re.sub(r"__attribute__\s*\(\(.*?\)\)|extern\s+\S+", " ", line)) and "=" not in line:
+                    continue   # the definition or a declaration
+                fn = next((f for f in cache.functions(rel) if f.body_start < m.start() < f.body_end), None)
+                if fn is None:
+                    if code.rfind("#", 0, m.start()) > code.rfind("\n", 0, m.start()):
+                        continue   # a macro: its uses are looked at where they are
+                    return False   # a table, an export
+                at = m.start() - fn.body_start
+                if not regions_of(rel, fn).has(at) and not re.search(r"\bTT_TRACED\s*\(\s*[\w:]+\s*,\s*$", code[:m.start()][-120:]) and not only_logs(fn.name, seen):
+                    return False
+                found = True
+        return found
+
+    for rel, _ in files:
+        if not any(w in cache.raw(rel) for w in _LOG_WORDS):
+            continue
+        code = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = code[fn.body_start:fn.body_end]
+            if not any(w in body for w in _LOG_WORDS) or _LOG_TRACER_RE.search(fn.hdr):
+                continue
+            log = regions_of(rel, fn)
+            hits: List[Tuple[str, int]] = []
+            for dm in _LOG_DECL_RE.finditer(body):
+                if log.has(dm.end()):
+                    continue
+                end = _stmt_end(body, dm.end())
+                scope = _block_end(body, end)
+                for decl in _split_top_level_args(body[dm.end():end - 1]):
+                    m = re.match(r"[*&\s]*(\w+)\s*(\[[^\]]*\])?\s*(?:=\s*)?(.*)$", decl, re.DOTALL)
+                    if not m or not m.group(3):
+                        continue
+                    name, init = m.group(1), m.group(3).strip()
+                    if not (m.group(2) and re.match(r'(?:\{[\s0]*\}|"\s*")$', init)) and not (_log_works(init) and not _log_on(init, log.aliases)):
+                        continue
+                    if re.match(r".*?\?", init, re.DOTALL) and _log_on(init.split("?", 1)[0], log.aliases):
+                        continue   # tt_debug ? work() : 0
+                    uses = [u.start() for u in re.finditer(r"(?<![\w.])(?<!->)(?<!::)%s\b" % re.escape(name), body[end:scope])]
+                    if uses and all(log.has(end + u) for u in uses):
+                        hits.append((name, dm.start()))
+            if hits and not only_logs(fn.name, set()):
+                for name, at in hits:
+                    line = _line_no(code, fn.body_start + at + len(body[at:]) - len(body[at:].lstrip()))
+                    findings.append(Finding(
+                        check="log-only-work", path=rel, line=line, key=f"{_qualify_func_name(code, fn)}:{name}",
+                        message=f"in `{fn.name}`: `{name}` is worked out on every call, but only log lines read it: move it behind the switch"))
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
@@ -4902,6 +5173,7 @@ def run_audit(
     all_findings.extend(check_signal_handler_unsafe_call(files, cache))
     all_findings.extend(check_static_com_global_dtor(files, cache))
     all_findings.extend(check_loader_lock_hazard(files, cache))
+    all_findings.extend(check_log_only_work(files, cache))
 
     if apply_baseline:
         extra = load_baseline_file(root)
@@ -5308,6 +5580,23 @@ def run_self_test() -> int:
                'static void good_loader_drop_lock(HANDLE h) {\n'
                '    { tt::ScopedLock l(tt_loader_lock); }\n'
                '    WaitForSingleObject(h, 100);\n'
+               '}\n'
+               'static __attribute__((noinline, cold)) void trace_good46(int st) { char c[96] = ""; TT_TRACE("%s %d", c, st); }\n'
+               'static void good46_helper(int n) { char *s = dup_name(n); TT_TRACE("%s", s); free(s); }\n'
+               'static int good_c46(object *o, int n) {\n'
+               '    int used = count_of(o);\n'
+               '    uint64_t t0 = tt_debug ? clock_now() : 0;\n'
+               '    bool dbg = __builtin_expect(tt_debug >= 2, 0) && ready(o);\n'
+               '    int plain = n, len = (int)sizeof(object);\n'
+               '    if (dbg) { char b[80] = ""; fmt_name(o, b); TT_TRACE("%s %d", b, len); }\n'
+               '    if (__builtin_expect(tt_debug && n, 0)) good46_helper(plain);\n'
+               '    TT_TRACE("took %d", (int)(clock_now() - t0));\n'
+               '    return used;\n'
+               '}\n'
+               'static void good_c46_early(object *o) {\n'
+               '    if (!__builtin_expect(tt_debug, 0) || !o) return;\n'
+               '    char *s = dup_name(o->n);\n'
+               '    TT_TRACE("%s", s);\n'
                '}\n'
                'TT_EXPORTS("user32", good_c33_u32, { "wsprintfA", (void *)good_varargs_export })\n'
                'TT_EXPORTS("msvcrt", good_c33_crt, { "crt_only_export", (void *)crt_only_export })\n')
@@ -5771,6 +6060,15 @@ def run_self_test() -> int:
                '    LoadLibraryA(dll);\n'
                '    pthread_mutex_unlock(&tt_loader_lock);\n'
                '}\n'
+               'static int bad_c46(object *o, int st) {\n'
+               '    char head[8] = {};\n'
+               '    unsigned n = __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED);\n'
+               '    tt::Malloc<char> path(o->file ? path_dup(o) : nullptr);\n'
+               '    size_t files = o->files.size(), kept = o->files.size();\n'
+               '    if (tt_debug >= 2 && st) { fmt_head(head); tt_log("%s %u", head, n); }\n'
+               '    TT_TRACE("%s: %zu", path.get(), files);\n'
+               '    return st + (int)kept;\n'
+               '}\n'
                'TT_EXPORTS("kernel32", bad_c33_tab, TT_X(MissingWinapiExport))\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False, allow_missing_targets=True)
@@ -6045,6 +6343,11 @@ def run_self_test() -> int:
                 "bad_loader_recurse:LoadLibraryA",
             },
             f"check 39 catches WaitForSingleObject (paren + braced ScopedLock) and LoadLibraryA under tt_loader_lock (got {sorted(c39_keys)})",
+        )
+        c46_keys = {f.key for f in by_check.get("log-only-work", [])}
+        expect(
+            c46_keys == {"bad_c46:head", "bad_c46:n", "bad_c46:path", "bad_c46:files"},
+            f"check 46 catches a cleared array, a counter, a copied string and a size that only log lines read (got {sorted(c46_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)

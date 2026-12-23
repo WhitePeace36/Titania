@@ -685,7 +685,7 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     else if (code == FSCTL_GET) *st = get_reparse(o, inl, out, outl, ret);
     else if (code == FSCTL_SET) *st = set_reparse(o, eff_acc, copy.data(), inl);
     else *st = delete_reparse(o, eff_acc, copy.data(), inl);
-    if (*st) {
+    if (__builtin_expect(tt_debug, 0) && *st) {
         tt::Malloc<char> fp(o->type == TT_OBJ_FILE ? tt_file_path_dup(o) : nullptr);
         TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, fp ? fp.get() : "?", (unsigned)*st);
     }

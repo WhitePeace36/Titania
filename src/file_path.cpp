@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <new>
 #include "util/dos_device.h"
+#include "util/traced.h"
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
@@ -2562,7 +2563,7 @@ static tt_object *find_open(const char *wpat)
         extern bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out);   /* file_reparse.cpp */
         if (NTSTATUS st; ud && tt_reparse_bad_target_status(ud, &st) && st == (NTSTATUS)0xC0000033)
             err = 123 /* ERROR_INVALID_NAME: a junction whose target is no NT path (sweep130 reparse.junction_target.*) */;
-        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+        if (__builtin_expect(tt_syscall_record, 0) && (tt_debug >= 2 || tt_trace_syscalls)) {
             static uint32_t fff_n;
             if (__atomic_fetch_add(&fff_n, 1, __ATOMIC_RELAXED) < 2000)
                 tt_log("FindFirstFile(%s -> %s) opendir failed: %u\n", wpat, ud ? ud : "(null)", (unsigned)err);
@@ -2625,7 +2626,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     tt::Ref o(find_open(u8pat));
     if (!o) return INVALID_HANDLE_VALUE;
     if (!find_next(o.get(), name, sizeof name, &st, fm)) {
-        if (__builtin_expect(tt_debug >= 2 || tt_trace_syscalls, 0)) {
+        if (__builtin_expect(tt_syscall_record, 0) && (tt_debug >= 2 || tt_trace_syscalls)) {
             static uint32_t fff_e;
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < 2000)
                 tt_log("FindFirstFileA(%s) no match (dir=%s pat=%s)\n", (const char *)u8pat, o->u.find.dirpath ? o->u.find.dirpath : "(null)", o->u.find.pattern ? o->u.find.pattern : "(null)");
@@ -2677,11 +2678,9 @@ static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *c
     }
     if (!find_next(o.get(), name, sizeof name, &st, fm)) {
         DWORD err = find_none_error(o.get());
-        if (__builtin_expect(tt_debug >= 1, 0)) {
+        if (__builtin_expect(tt_syscall_record, 0)) {
             extern WINAPI void tt_diag_note_activity(const char *kind, const char *path, DWORD access, DWORD disp, uint32_t status);
-            tt_diag_note_activity("find-err", u8pat.c_str(), 0, 0, (uint32_t)err);
-        }
-        if (__builtin_expect(tt_debug >= 1 || tt_trace_syscalls, 0)) {
+            if (tt_debug >= 1) tt_diag_note_activity("find-err", u8pat.c_str(), 0, 0, (uint32_t)err);
             static uint32_t fff_e;
             uint32_t cap = (tt_debug >= 2 || tt_trace_syscalls) ? 2000u : 256u;
             if (__atomic_fetch_add(&fff_e, 1, __ATOMIC_RELAXED) < cap)

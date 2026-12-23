@@ -40,7 +40,7 @@ SPECIAL = {
     "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
     "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkCreateDevice", "vkDestroyDevice",
-    "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceVersion", "vkWaitSemaphores",
+    "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceVersion",
     # the QPC time domain (vulkan.cpp)
     "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
     "vkGetCalibratedTimestampsKHR", "vkGetCalibratedTimestampsEXT",
