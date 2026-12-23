@@ -222,4 +222,3 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out);
 void *tt_rpc_current_call_handle(void);
 LONG tt_rpc_server_inq_if_ids(void **vec_out);
 LONG tt_rpc_server_is_valid_binding(void *h);
-LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep);

@@ -34,7 +34,8 @@ described, and a refused message frees exactly what its unmarshalling made. A de
 factory (IDispatch of a dual interface) is the proxy manager's own proxy for it: the DLL proxy's base slots
 forward there, the stub has no base stub. Plain RPC (`src/rpc_rt.cpp`): ncalrpc and ncacn_np endpoints are
 Unix sockets in `com/rpc/` (peers checked like the handle broker's), a per-prefix endpoint mapper
-(`ep-*` files), context handles per client association with rundown when its last connection closes. STA objects are
+(`ep-*` files), context handles per client association with rundown when its last connection closes. An endpoint's
+security descriptor (`sd-*` file) is asked with the client thread's token at every new connection. STA objects are
 called on their thread through the apartment's `OleMainThreadWndClass` window, and a thread waiting for
 its own call runs incoming ones (callbacks). Class objects registered for `CLSCTX_LOCAL_SERVER` are
 published as `com/class-{CLSID}.<pid>`; activation asks the latest publisher or starts `LocalServer32`

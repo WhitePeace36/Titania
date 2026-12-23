@@ -10026,3 +10026,8 @@ src/uring.cpp                   ^test_stream_reads_1440\b
 src/iocp.cpp                    ^test_stream_reads_1440\b
 src/file.cpp                    ^test_stream_reads_1440\b
 tests/test_stream_reads_1440.c  ^test_stream_reads_1440\b
+src/rpc_rt.cpp                 ^test_rpc_security_1440\b
+src/rpcrt4_ext.cpp             ^test_rpc_security_1440\b
+tests/test_rpc_security_1440.c ^test_rpc_security_1440\b
+src/security_objects.cpp       ^test_rpc_security_1440\b
+src/security_access.cpp        ^test_rpc_security_1440\b

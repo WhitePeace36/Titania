@@ -822,20 +822,17 @@ static WINAPI LONG tt_RpcServerRegisterAuthInfoW(const WCHAR *princ, ULONG authn
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpExA(const char *ps, unsigned max_calls, const char *ep, void *sd, void *policy)
 {
-    (void)max_calls; (void)sd;
     if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    LONG st = tt_rpc_use_protseq_ep(ps, ep);
+    LONG st = api<LONG (WINAPI *)(const char *, unsigned, const char *, void *)>("rpcrt4", "RpcServerUseProtseqEpA")(ps, max_calls, ep, sd);
     if (st == 1703 /* RPC_S_PROTSEQ_NOT_SUPPORTED */) tt_set_last_error(0);
     return st;
 }
 static WINAPI LONG tt_RpcServerUseProtseqEpExW(const WCHAR *ps, unsigned max_calls, const WCHAR *ep, void *sd, void *policy)
 {
-    (void)max_calls; (void)sd;
     if (policy && (!tt_mem_readable(policy, 12) || *(const unsigned *)policy != 12u)) return 1734 /* RPC_S_INVALID_BOUND */;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    std::string ps_u8 = rpc_from_w(ps), ep_u8 = rpc_from_w(ep);
-    LONG st = tt_rpc_use_protseq_ep(ps_u8.c_str(), ep ? ep_u8.c_str() : nullptr);
+    LONG st = api<LONG (WINAPI *)(const WCHAR *, unsigned, const WCHAR *, void *)>("rpcrt4", "RpcServerUseProtseqEpW")(ps, max_calls, ep, sd);
     if (st == 1703 /* RPC_S_PROTSEQ_NOT_SUPPORTED */) tt_set_last_error(0);
     return st;
 }

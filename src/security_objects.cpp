@@ -5,6 +5,7 @@
 #include "ktm_internal.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
+#include "util/token_serial.h"
 #include <fcntl.h>
 #include <limits.h>
 
@@ -138,10 +139,21 @@ static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *e
     }
     return finish_sd(v, what, nullptr);
 }
+/* LocalSystem: a service or its child (session 0; their tokens name the user), while the thread does not impersonate and unless
+ * the process was started with a restricted or lowered token.
+ * shortcut: LocalService and NetworkService services count too; their tokens would have to know the account */
+bool tt_caller_is_system_service(void)
+{
+    if (!tt_session0 || tt_impersonation_serial()) return false;
+    token *t = process_token();
+    tt::ScopedLock l(t->lock);
+    return !t->nrestrict && !t->deny_only && (t->il < 0 || t->il >= 12288);
+}
 /* is the owner one a token may give an object: its user, a group it holds with SE_GROUP_OWNER
- * (Administrators, enabled), or anyone with SeRestorePrivilege enabled */
+ * (Administrators, enabled), SYSTEM for LocalSystem, or anyone with SeRestorePrivilege enabled */
 static bool owner_allowed(const void *sid)
 {
+    if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
     sid_buf u = user_sid(), ba = make_sid(5, { 32, 544 });
