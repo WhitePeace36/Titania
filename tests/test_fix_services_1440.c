@@ -293,7 +293,10 @@ static void part_config(BOOL second)
      * name is not (display_name_is_a_service_name: 0/1078); service_name_is_a_display_name: 1 */
     CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs shown"), "display name");
     FAILS(CreateServiceW(scm, L"TfsDup", L"TFScfg", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_DUPLICATE_SERVICE_NAME);
+    SetLastError(0xdeadbeef);
     SC_HANDLE dup = CreateServiceW(scm, L"TfsDup", L"tfs SHOWN", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL);
+    DWORD le = GetLastError();
+    CHECK(le == 0, "last error %lu after CreateServiceW (the rows: 0)", le);   /* (bug: 203, of a test hook that was not set) */
     CHECK(dup && !wcscmp(display(dup), L"tfs SHOWN"), "another service's display name");
     CHECK(make(L"Tfs shown", L"run"), "a display name as the service's name");
     SC_HANDLE o = make(L"TfsOther", L"run");
@@ -301,6 +304,10 @@ static void part_config(BOOL second)
     CHECK(!wcscmp(display(o), L"TfsOther"), "unchanged");
     CHECK(ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"tfs shown 2") &&
           ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"tfs shown 2") && !wcscmp(display(h), L"tfs shown 2"), "changed to another service's display name");
+    SetLastError(0xdeadbeef);
+    CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"tfs shown 2"), "the same again");
+    le = GetLastError();
+    CHECK(le == 0xdeadbeef, "last error %lu after ChangeServiceConfigW (the row: kept)", le);   /* (bug: 203) */
 
     /* run9 sweep130 q1440.service.PAUSED.1421: SetServiceStatus(PAUSED, exit 5, specific 6, checkpoint 1421, hint 778) reads back 0, 0, 0, 0 */
     SC_HANDLE pa = make(L"TfsPaused", L"paused");

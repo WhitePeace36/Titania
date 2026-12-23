@@ -462,7 +462,9 @@ DWORD write_atomic(const std::string &path, const std::string &data)
  * TITANIA_TEST_SCM_TIMEOUT, the ms for 30 s in answer_ms */
 bool test_env(const char *name, char (&v)[8])
 {
+    const DWORD err = tt_get_last_error();   /* (bug: 203 after every successful CreateService and ChangeServiceConfig) */
     DWORD n = k32<DWORD (WINAPI *)(const char *, char *, DWORD)>("GetEnvironmentVariableA")(name, v, sizeof v);
+    tt_set_last_error(err);
     return n && n < sizeof v;
 }
 /* how long a service process has for an answer or its start: Windows' 30 s */
@@ -1284,7 +1286,9 @@ static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *
     if (!n || !p) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
     if (tag) *tag = 0;
     config c; c.name = w8(n); c.display = w8(d); c.type = t; c.start = s; c.error = e; c.binary = w8(p); c.group = w8(g); c.deps = multi_sz(dep); c.account = w8(u);
-    return create_service(scm, c, a);
+    HANDLE h = create_service(scm, c, a);
+    if (h) tt_set_last_error(0);   /* run9/sweep130 q1440.service.CreateServiceW.*; CreateServiceA is not recorded */
+    return h;
 }
 static WINAPI HANDLE tt_CreateServiceA(HANDLE scm, const char *n, const char *d, DWORD a, DWORD t, DWORD s, DWORD e, const char *p, const char *g, DWORD *tag, const char *dep, const char *u, const char *pw)
 {
