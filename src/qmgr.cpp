@@ -44,6 +44,8 @@ static constexpr HRESULT BG_E_INSUFFICIENT_RANGE_SUPPORT_     = (HRESULT)0x80200
 static constexpr HRESULT BG_S_PARTIAL_COMPLETE_               = 0x00200017;
 static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
 static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x8020002B;
+static constexpr HRESULT BG_E_OVERLAPPING_RANGES_             = (HRESULT)0x8020002C;
+static constexpr HRESULT BG_E_TOO_MANY_RANGES_IN_FILE_        = (HRESULT)0x80200052;
 static constexpr HRESULT BG_E_HTTP_ERROR_0_                   = (HRESULT)0x80190000;   /* + the status */
 static constexpr uint64_t BG_SIZE_UNKNOWN_                   = ~(uint64_t)0;
 static constexpr uint64_t BG_LENGTH_TO_EOF_                  = ~(uint64_t)0;
@@ -671,14 +673,17 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI AddFile(LPCWSTR RemoteUrl, LPCWSTR LocalName) override
+    HRESULT WINAPI AddFile(LPCWSTR RemoteUrl, LPCWSTR LocalName) override { return add_file(RemoteUrl, LocalName, {}); }
+    HRESULT add_file(LPCWSTR RemoteUrl, LPCWSTR LocalName, std::vector<BG_FILE_RANGE_> ranges)
     {
         std::u16string r, loc;
         if (!probe_u16(RemoteUrl, r) || r.empty() || !probe_u16(LocalName, loc) || !full_path(loc))
             return E_INVALIDARG;
+        if (!ranges.empty() && !is_http(r)) return E_INVALIDARG;   /* since BITS 3.0 only the web servers' protocols have ranges */
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
         auto f = std::make_shared<FileData>();
+        f->ranges = std::move(ranges);
         f->remote_url = std::move(r);
         f->local_name = std::move(loc);
         data_->files.push_back(std::move(f));
@@ -1078,9 +1083,22 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI AddFileWithRanges(LPCWSTR RemoteUrl, LPCWSTR LocalName, DWORD, BG_FILE_RANGE_ *) override
+    HRESULT WINAPI AddFileWithRanges(LPCWSTR RemoteUrl, LPCWSTR LocalName, DWORD RangeCount, BG_FILE_RANGE_ *Ranges) override
     {
-        return AddFile(RemoteUrl, LocalName);
+        if (data_->type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return E_NOTIMPL;
+        size_t bytes = 0;
+        if (!RangeCount || !Ranges || !tt::checked_mul((size_t)RangeCount, sizeof(*Ranges), &bytes) || !tt_mem_readable(Ranges, bytes))
+            return E_INVALIDARG;
+        if (RangeCount > 500) return BG_E_TOO_MANY_RANGES_IN_FILE_;
+        std::vector<BG_FILE_RANGE_> ranges(Ranges, Ranges + RangeCount);
+        for (const auto &r : ranges)
+            if (!r.Length || r.InitialOffset == BG_LENGTH_TO_EOF_ || (r.Length != BG_LENGTH_TO_EOF_ && r.Length > ~r.InitialOffset))
+                return BG_E_INVALID_RANGE_;
+        std::vector<BG_FILE_RANGE_> sorted = ranges;
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.InitialOffset < b.InitialOffset; });
+        for (size_t i = 1; i < sorted.size(); i++)
+            if (sorted[i - 1].Length > sorted[i].InitialOffset - sorted[i - 1].InitialOffset) return BG_E_OVERLAPPING_RANGES_;
+        return add_file(RemoteUrl, LocalName, std::move(ranges));
     }
     HRESULT WINAPI SetFileACLFlags(DWORD Flags) override
     {

@@ -3,6 +3,7 @@
  * documentation of the methods named. Bugs, all in src/qmgr.cpp:
  *   download     a job with http URLs always ended in BG_JOB_STATE_ERROR; nothing was downloaded, no error told, no callback
  *   full         (run on a "full disk", TITANIA_IO_URING=wfail) the job says so and leaves no file
+ *   ranges       AddFileWithRanges ignored the ranges and fetched the whole file, with success
  */
 #define COBJMACROS
 #define INITGUID
@@ -404,6 +405,54 @@ static void test_download(void)
     CHECK(WaitForSingleObject(slow_waits, 3000) == WAIT_OBJECT_0, "/slow last");
 }
 
+static void test_ranges(void)
+{
+    IBackgroundCopyJob3 *j = new_job();
+    BG_FILE_RANGE r[3] = { { 1000, 100 }, { 299900, BG_LENGTH_TO_EOF }, { 500, 7 } };
+    char want[207];
+    WCHAR src[MAX_PATH], file_url[MAX_PATH + 8];
+    BG_JOB_PROGRESS pr;
+    HRESULT hr;
+    memcpy(want, data[0] + 1000, 100); memcpy(want + 100, data[0] + 299900, 100); memcpy(want + 200, data[0] + 500, 7);
+
+    /* a local file has no ranges since BITS 3.0; it was copied whole, with success */
+    swprintf(src, MAX_PATH, L"%ls\\src", dir);
+    CloseHandle(CreateFileW(src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    swprintf(file_url, MAX_PATH + 8, L"file://%ls", src);
+    hr = IBackgroundCopyJob3_AddFileWithRanges(j, file_url, dst, 1, r);
+    CHECK(hr == E_INVALIDARG, "ranges of a local file %#lx", hr);
+    DeleteFileW(src);
+
+    static const struct { BG_FILE_RANGE r[2]; DWORD n; HRESULT hr; } bad[] = {
+        { { { 0, 0 } }, 0, E_INVALIDARG }, { { { 5, 0 } }, 1, BG_E_INVALID_RANGE }, { { { BG_LENGTH_TO_EOF, 1 } }, 1, BG_E_INVALID_RANGE },
+        { { { BG_LENGTH_TO_EOF - 5, 10 } }, 1, BG_E_INVALID_RANGE }, { { { 10, 5 }, { 0, 11 } }, 2, BG_E_OVERLAPPING_RANGES },
+        { { { 10, 5 }, { 10, 5 } }, 2, BG_E_OVERLAPPING_RANGES }, { { { 0, BG_LENGTH_TO_EOF }, { 10, 5 } }, 2, BG_E_OVERLAPPING_RANGES } };
+    for (int i = 0; i < (int)ARRAYSIZE(bad); i++) {
+        hr = IBackgroundCopyJob3_AddFileWithRanges(j, url("/f"), dst, bad[i].n, (BG_FILE_RANGE *)bad[i].r);
+        CHECK(hr == bad[i].hr, "bad ranges %d: %#lx", i, hr);
+    }
+
+    hr = IBackgroundCopyJob3_AddFileWithRanges(j, url("/f"), dst, 3, r);
+    CHECK(hr == S_OK, "AddFileWithRanges %#lx", hr);
+    IBackgroundCopyJob3_Resume(j);
+    wait_for(j, BG_JOB_STATE_TRANSFERRED);
+    IBackgroundCopyJob3_GetProgress(j, &pr);
+    CHECK(pr.BytesTotal == 207 && pr.BytesTransferred == 207, "progress %llu", pr.BytesTotal);
+    CHECK(IBackgroundCopyJob3_Complete(j) == S_OK && holds(dst, want, 207), "the ranges one after the other");
+    DeleteFileW(dst);
+    IBackgroundCopyJob3_Release(j);
+
+    j = new_job();
+    IBackgroundCopyJob3_AddFileWithRanges(j, url("/norange"), dst, 3, r);
+    fails_with(j, BG_E_INSUFFICIENT_RANGE_SUPPORT, BG_ERROR_CONTEXT_REMOTE_FILE);
+    BG_FILE_RANGE out[2] = { { SIZE - 5, 10 }, { SIZE, 1 } };
+    for (int i = 0; i < 2; i++) {
+        j = new_job();
+        IBackgroundCopyJob3_AddFileWithRanges(j, url("/f"), dst, 1, out + i);
+        fails_with(j, BG_E_INVALID_RANGE, BG_ERROR_CONTEXT_REMOTE_FILE);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -429,6 +478,7 @@ int main(int argc, char **argv)
     if (hr == S_OK) {
         if (!strcmp(what, "download")) test_download();
         else if (!strcmp(what, "full")) fails_with(file_job("/f"), HRESULT_FROM_WIN32(ERROR_DISK_FULL), BG_ERROR_CONTEXT_LOCAL_FILE);
+        else if (!strcmp(what, "ranges")) test_ranges();
         else CHECK(0, "which test?");
         IBackgroundCopyManager_Release(mgr);
     }
