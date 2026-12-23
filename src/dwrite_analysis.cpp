@@ -744,10 +744,14 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     if (!si || (len && (!clusters || !out_clusters))) return E_INVALIDARG;
     if (glyph_count && (!glyphs || !advances || !justified_advances || !justified_offsets || !props || !out_glyphs || !out_advances || !out_offsets))
         return E_INVALIDARG;
-    if (len && !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
     if (glyph_count > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph positions */
-    std::vector<UINT16> map(clusters, clusters + len);   /* the program's font face, called below, may change its map */
-    if (!clusters_ok(map.data(), len, glyph_count)) return E_INVALIDARG;
+    std::vector<UINT16> map;   /* the program's font face, called below, may change its own: each entry is read once */
+    for (UINT32 i = 0; i < len; i++) {
+        UINT16 c;
+        tt_read_once(c, clusters + i);
+        if (c >= glyph_count || (i && c < map[i - 1])) return E_INVALIDARG;
+        map.push_back(c);
+    }
     /* kashidas for the stretched joins of connected scripts, when the font has one */
     UINT16 kashida = 0;
     double width = 0;
