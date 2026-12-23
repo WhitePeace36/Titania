@@ -1725,19 +1725,22 @@ static WINAPI BOOL tt_AccessCheckAndAuditAlarmW(const WCHAR *subsys, void *handl
         return FALSE;
     }
     *gen_on_close = FALSE;
+    /* recorded: q1440.check.AccessCheckAndAuditAlarm* (sweep164), q1440.as_system.* (sweep165) */
+    if (!TT_64 && sd && !tt_mem_readable(sd, sizeof(SD_))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* WOW64 */
+    if (!TokRef((HANDLE)(LONG_PTR)-5)) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
+    sd_snap v;
+    if (!sd || !sd_copy(v, sd)) { tt_set_last_error(sd ? v.err : ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     *granted = 0;
     *status = FALSE;
-    NTSTATUS pst = 0;
-    sd_snap v;
-    const bool sd_ok = sd_copy(v, sd, &pst);
-    if ((!sd_ok && pst) || !mapping || !tt_mem_readable(mapping, sizeof(*mapping))) {
+    if (!mapping || !tt_mem_readable(mapping, sizeof(*mapping))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     GENERIC_MAPPING_ gm{};
     memcpy(&gm, mapping, sizeof gm);
     DWORD g = 0;
-    DWORD err = sd_ok ? object_access_tok(v, desired, &gm, &g, -6) : ERR_ACCESS_DENIED_;
+    DWORD err = object_access_tok(v, desired, &gm, &g, -6, false /* generic rights in an ACE grant nothing, as in AccessCheck */);
     if (err == 0) {
         *granted = g;
         *status = TRUE;

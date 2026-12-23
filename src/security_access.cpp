@@ -304,7 +304,7 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
  * process primary), -5 (thread imp only: no-op if not impersonating), or -4 (process primary only: TEB-free,
  * safe on hbroker thread). Returns 0 with *granted, else ERROR_ACCESS_DENIED or ERROR_PRIVILEGE_NOT_HELD. */
 namespace tt_sec {
-DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode)
+DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode, bool map_ace)
 {
     *granted = 0;
     TokRef t((HANDLE)(LONG_PTR)tok_mode);
@@ -319,7 +319,7 @@ DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_
     }
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
-    access_check(sd, t.t, want, map, NULL, NULL, 0, r, true);   /* (as nt_access_check: token_priv_enabled locks) */
+    access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace);   /* (as nt_access_check: token_priv_enabled locks) */
     if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;
