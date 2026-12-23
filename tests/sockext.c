@@ -390,7 +390,7 @@ static void transmit_file(void)
     CHECK(pTransmitFile(c, f, 0, 0, NULL, &tb, 0));
     CHECK(recv_all(s, got, sizeof data + 10) == (int)sizeof data + 10);
     CHECK(!memcmp(got, "head:", 5) && !memcmp(got + 5, data, sizeof data) && !memcmp(got + 5 + sizeof data, ":tail", 5));
-    CHECK(SetFilePointer(f, 0, NULL, FILE_CURRENT) == sizeof data);   /* the file pointer moved past it */
+    CHECK(SetFilePointer(f, 0, NULL, FILE_CURRENT) == 0);   /* the file pointer stays (Win11 26100, sockext:393) */
     /* a byte count, from the file pointer */
     SetFilePointer(f, 100, NULL, FILE_BEGIN);
     CHECK(pTransmitFile(c, f, 50, 0, NULL, NULL, 0));
@@ -724,8 +724,8 @@ static void socket_options(void)
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
     len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, &len) == 0 && v == 0);
-    v = IP_PMTUDISC_DONT;
-    CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == 0);
+    v = IP_PMTUDISC_DONT;   /* refused once IP_DONTFRAGMENT was set (Win11 26100, wave_1279:157) */
+    CHECK(setsockopt(u, IPPROTO_IP, IP_MTU_DISCOVER, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     len = sizeof v;
     CHECK(getsockopt(u, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &len) == 0 && v == 0);
     v = 9;

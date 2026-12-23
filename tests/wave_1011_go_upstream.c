@@ -180,10 +180,10 @@ static void test_wsasend_many(void)
               have == sizeof data && !memcmp(got, data, sizeof data) ? "ok" : "differs");
         closesocket(a); closesocket(b);
     }
-    /* misuse: no buffer array */
+    /* misuse: no buffer array, on an unconnected socket: that is checked first (Win11 26100, wave_1011:186) */
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     DWORD n = 0;
-    CHECK(WSASend(s, NULL, NBUF, &n, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSASend(NULL, %d): %d", NBUF, WSAGetLastError());
+    CHECK(WSASend(s, NULL, NBUF, &n, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN, "WSASend(NULL, %d): %d", NBUF, WSAGetLastError());
     closesocket(s);
 }
 

@@ -480,6 +480,57 @@ static void test_ws2_guardpage_safety(void)
     VirtualFree(ro, 0, MEM_RELEASE);
 }
 
+/* a full AF_UNIX backlog fails a connect at once with WSAENOBUFS, blocking or not (Win11 26100, sweep115
+ * backlog.unix.listen_1; bug: WSAEWOULDBLOCK, then select's except and SO_ERROR 0, which looks connected) */
+static void test_afunix_full_backlog(const WCHAR *base)
+{
+    enum { MAX_C = 64 };
+    SOCKADDR_UN_ sa = { 0 }, none = { 0 };
+    SOCKET ls = socket(AF_UNIX, SOCK_STREAM, 0), c[MAX_C], x;
+    WCHAR pathw[MAX_PATH + 64];
+    sa.sun_family = none.sun_family = AF_UNIX;
+    swprintf(pathw, MAX_PATH + 64, L"%ls\\bl.sock", base);
+    CHECK(WideCharToMultiByte(CP_UTF8, 0, pathw, -1, sa.sun_path, sizeof sa.sun_path, NULL, NULL) > 0, "backlog: path");
+    CHECK(!bind(ls, (struct sockaddr *)&sa, sizeof sa) && !listen(ls, 1), "backlog: listen (%d)", WSAGetLastError());
+    int n = 0, rc = 0, err = 0; u_long nb = 1;
+    while (n < MAX_C && !rc) {
+        c[n] = socket(AF_UNIX, SOCK_STREAM, 0);
+        ioctlsocket(c[n], FIONBIO, &nb);
+        rc = connect(c[n], (struct sockaddr *)&sa, sizeof sa); err = WSAGetLastError();
+        n++;
+    }
+    CHECK(n == 6 /* listen(1) holds 5 */ && rc == SOCKET_ERROR && err == WSAENOBUFS, "backlog: non-blocking connect %d: rc %d err %d", n, rc, err);
+    fd_set wr, ex; FD_ZERO(&wr); FD_ZERO(&ex); FD_SET(c[n - 1], &wr); FD_SET(c[n - 1], &ex);
+    struct timeval tv = { 1, 0 };
+    int r = select(0, NULL, &wr, &ex, &tv);
+    CHECK(r == 1 && !wr.fd_count && ex.fd_count == 1, "backlog: select %d write %u except %u", r, wr.fd_count, ex.fd_count);
+    int so = -1, sl = sizeof so;
+    CHECK(!getsockopt(c[n - 1], SOL_SOCKET, SO_ERROR, (char *)&so, &sl) && so == 0, "backlog: SO_ERROR %d", so);
+
+    x = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(x, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS, "backlog: blocking connect err %d", WSAGetLastError());
+    closesocket(x);
+
+    GUID g = WSAID_CONNECTEX; LPFN_CONNECTEX pConnectEx = NULL; DWORD cb = 0;
+    x = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(!WSAIoctl(x, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &pConnectEx, sizeof pConnectEx, &cb, NULL, NULL), "backlog: get ConnectEx");
+    CHECK(!bind(x, (struct sockaddr *)&none, sizeof none), "backlog: bind for ConnectEx (%d)", WSAGetLastError());
+    OVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (pConnectEx) {
+        BOOL ok = pConnectEx(x, (struct sockaddr *)&sa, sizeof sa, NULL, 0, NULL, &ov); err = WSAGetLastError();
+        CHECK(!ok && err == WSAENOBUFS, "backlog: ConnectEx %d err %d", ok, err);
+    }
+    closesocket(x); CloseHandle(ov.hEvent);
+
+    /* room again: the next connect succeeds */
+    SOCKET a = accept(ls, NULL, NULL);
+    x = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(a != INVALID_SOCKET && !connect(x, (struct sockaddr *)&sa, sizeof sa), "backlog: connect after accept (%d)", WSAGetLastError());
+    closesocket(a); closesocket(x); closesocket(ls);
+    while (n) closesocket(c[--n]);
+    DeleteFileW(pathw);
+}
+
 int main(void)
 {
     WSADATA wd;
@@ -489,6 +540,7 @@ int main(void)
     make_base_dir(base, MAX_PATH + 64);
 
     test_afunix_acceptex(base);
+    test_afunix_full_backlog(base);
     test_pipe_dir_getfileinfo();
     test_trailing_slash_junction_open_reparse(base);
     test_fsctl_question_prefix_symlink(base);

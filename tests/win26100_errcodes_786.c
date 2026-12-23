@@ -140,7 +140,7 @@ static void test_ws2_32(void)
               "recv(unconnected) err=%d", WSAGetLastError());
         CHECK(send(s, "x", 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN,
               "send(unconnected) err=%d", WSAGetLastError());
-        CHECK(shutdown(s, 99) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
+        CHECK(shutdown(s, 99) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN,   /* the connection first (Win11 26100, :143) */
               "shutdown(bad how) err=%d", WSAGetLastError());
         CHECK(setsockopt(s, SOL_SOCKET, 0x7FFF, (const char *)&opt, sizeof(opt)) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT,
               "setsockopt(bad opt) err=%d", WSAGetLastError());

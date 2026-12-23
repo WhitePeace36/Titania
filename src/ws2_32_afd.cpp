@@ -378,7 +378,12 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         tt_object *so = tt_handle_get((HANDLE)x.socket, TT_OBJ_FILE);
         e[i].o = so;
         tt_sock *s = so ? so->u.file.sock ? so->u.file.sock : adopt(so) : nullptr;
-        if (!s || !s->type || s->closed) { free_poll(p); return (NTSTATUS)0xC0000008; }   /* STATUS_INVALID_HANDLE */
+        if (!s || !s->type || s->closed) {
+            free_poll(p);
+            tt::Ref any;
+            NTSTATUS st = so ? 0 : tt_nt_ref((HANDLE)x.socket, TT_OBJ_FILE, any);   /* another type of handle: STATUS_OBJECT_TYPE_MISMATCH (Win11 26100) */
+            return st ? st : (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+        }
         pthread_mutex_lock(&s->m);
         int f_raw = afd_flags(s, &e[i].status);
         pthread_mutex_unlock(&s->m);

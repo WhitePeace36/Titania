@@ -9,7 +9,7 @@
  *     WSAEMSGSIZE; x64 gets the stream's first bytes, WOW64 (i386) only headers that fit whole
  *   - WSARecvMsg on a stream socket WSAEINVAL; WSASendMsg MSG_OOB on UDP sends the datagram
  *   - WSAPoll: INVALID_SOCKET among valid entries gets POLLNVAL and is not counted
- *   - TCP IP_TOS reads back as set (also the ECN bits); default SO_SNDBUF TCP 0x20000, UDP 0x10000
+ *   - TCP IP_TOS reads back as set (also the ECN bits); default SO_SNDBUF TCP and UDP 0x20000 (Win11 26100, :255)
  *   - a fresh sender's IPv6 hop limit is Windows' 128
  */
 #define _WIN32_WINNT 0x0A00
@@ -252,7 +252,7 @@ static void sockopts(void)
     int v = 0, len = sizeof v;
     CHECK(!getsockopt(t, SOL_SOCKET, SO_SNDBUF, (char *)&v, &len) && v == 0x20000 && len == 4, "TCP SO_SNDBUF default %#x", v);
     v = 0; len = sizeof v;
-    CHECK(!getsockopt(u, SOL_SOCKET, SO_SNDBUF, (char *)&v, &len) && v == 0x10000, "UDP SO_SNDBUF default %#x", v);
+    CHECK(!getsockopt(u, SOL_SOCKET, SO_SNDBUF, (char *)&v, &len) && v == 0x20000, "UDP SO_SNDBUF default %#x", v);
     len = 2;
     CHECK(getsockopt(t, SOL_SOCKET, SO_SNDBUF, (char *)&v, &len) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "short SO_SNDBUF");
     /* the live row: a one-byte IP_TOS 1 (an ECN bit, which Linux keeps to itself on TCP) reads back, into 2 bytes, as one byte 1 */

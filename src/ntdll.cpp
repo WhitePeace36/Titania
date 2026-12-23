@@ -2059,7 +2059,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     if (cls == 30) {   /* FileCompletionInformation { port, key }: what CreateIoCompletionPort does. Only a success writes io */
         struct { HANDLE port; ULONG_PTR key; } ci;
         memcpy(&ci, buf, sizeof ci);
-        if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
+        if ((o->type == TT_OBJ_FILE && !o->u.file.overlapped) || __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;   /* one that has a port, before the port is looked at (Win11 26100) */
         tt::Ref port;
         if (NTSTATUS_ st = tt_nt_ref(ci.port, TT_OBJ_IOCP, port)) return st;
         if (!file_access_ok(ci.port, 0x2u /* IO_COMPLETION_MODIFY_STATE */)) return ST_ACCESS_DENIED;

@@ -3633,6 +3633,7 @@ src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow
 src/ws2_32_ext.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|.Device.Afd|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1150_go_afunix_acceptex)\b
 src/ws2_32_ws1.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
+src/ws2_32_sock.cpp       ^wave_1150_go_afunix_acceptex\b
 src/file.cpp              ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_path.cpp         ^(files|wave_1136_llvm_openssl_curl_parity|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
 src/file_reparse.cpp      ^(files|wave_1032_reparse_symlink_junction|wave_1143_go_stdlib_os_root|wave_1150_go_afunix_acceptex)\b
@@ -8843,6 +8844,14 @@ src/ws2_32.cpp                 ^test_opt_ws2_select_1440\b
 src/ws2_32_sock.cpp            ^test_opt_ws2_select_1440\b
 src/ws2_32_internal.h          ^test_opt_ws2_select_1440\b
 tests/test_opt_ws2_select_1440.c ^test_opt_ws2_select_1440\b
+# test_sockets_1440: waits behind queued calls, the order of overlapped calls, recorded answers
+src/ws2_32.cpp                 ^test_sockets_1440\b
+src/ws2_32_sock.cpp            ^test_sockets_1440\b
+src/ws2_32_ext.cpp             ^test_sockets_1440\b
+src/ws2_32_internal.h          ^test_sockets_1440\b
+src/ws2_32_dns.cpp             ^test_sockets_1440\b
+src/ws2_32_ws1.cpp             ^test_sockets_1440\b
+tests/test_sockets_1440.c      ^test_sockets_1440\b
 # test_net_state_1440 (tests/net_state_wakes.sh): what a socket still knows after a call that ended early
 src/ws2_32.cpp                 ^(test_net_state_1440|net_state_wakes)\b
 src/ws2_32_sock.cpp            ^(test_net_state_1440|net_state_wakes)\b

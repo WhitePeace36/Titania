@@ -85,7 +85,7 @@ static void test_sockopts_and_bind(void)
     CHECK(setsockopt(t, SOL_SOCKET, SO_ERROR, (const char *)&ev, sizeof ev) == 0);
     int got = 0;
     CHECK(getsockopt(t, SOL_SOCKET, SO_ERROR, (char *)&got, &sz) == 0 && got == 12345);
-    CHECK(getsockopt(t, SOL_SOCKET, SO_ERROR, (char *)&got, &sz) == 0 && got == 0);
+    CHECK(getsockopt(t, SOL_SOCKET, SO_ERROR, (char *)&got, &sz) == 0 && got == 12345);   /* reading does not clear it (Win11 26100, wave_841:88) */
     int st = SOCK_STREAM;
     CHECK(setsockopt(u, SOL_SOCKET, SO_TYPE, (const char *)&st, sizeof st) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     CHECK(setsockopt(t, SOL_SOCKET, SO_TYPE, (const char *)&st, sizeof st) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);

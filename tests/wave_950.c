@@ -62,9 +62,9 @@ static void test_winsock(BYTE *rw, BYTE *ro, BYTE *na)
     CHECK(WSASend(cli, straddle, 200, &sent, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSASend sync straddle >1024B");
     CHECK(WSASend(cli, straddle, 200, &sent, 0, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSASend ov straddle >1024B");
 
-    /* 32-bit n*sizeof(WSABUF) overflow candidate (0x20000001 * 8 == 8 mod 2^32) */
-    CHECK(WSASend(cli, &good_buf, 0x20000001u, &sent, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS, "WSASend sync ovf n");
-    CHECK(WSASend(cli, &good_buf, 0x20000001u, &sent, 0, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENOBUFS, "WSASend ov ovf n");
+    /* 32-bit n*sizeof(WSABUF) overflow candidate (0x20000001 * 8 == 8 mod 2^32): WSAEINVAL (Win11 26100, wave_950:66/67) */
+    CHECK(WSASend(cli, &good_buf, 0x20000001u, &sent, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "WSASend sync ovf n");
+    CHECK(WSASend(cli, &good_buf, 0x20000001u, &sent, 0, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "WSASend ov ovf n");
 
     /* Read-only lpNumberOfBytesSent on sync & overlapped */
     CHECK(WSASend(cli, &good_buf, 1, (DWORD *)ro, 0, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "WSASend sync RO sent");

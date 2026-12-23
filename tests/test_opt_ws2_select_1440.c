@@ -140,7 +140,7 @@ static void test_select_timeout(void)
     FD_ZERO(&r); FD_SET(s, &r);
     tv.tv_sec = -1; tv.tv_usec = 0;
     WSASetLastError(0);
-    CHECK(select(0, &r, NULL, NULL, &tv) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "negative timeout");
+    CHECK(select(0, &r, NULL, NULL, &tv) == 0 && WSAGetLastError() == 0 && !r.fd_count, "negative timeout");   /* (Win11 26100 sweep162 select.idle_socket.{-1,0}) */
     DWORD ms = 150; char b;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char *)&ms, sizeof ms);
     for (int i = 0; i < 2; i++) {

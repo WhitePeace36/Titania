@@ -306,8 +306,8 @@ int main(void) {
         for (int i = 0; i < 4; i++) CHECK(sendto(u2, big, sizeof big, 0, (struct sockaddr *)&ua, sizeof ua) == sizeof big, "datagram %d larger than SO_SNDBUF is sent", i);
         setsockopt(u1, SOL_SOCKET, SO_RCVTIMEO, (char *)&to, sizeof to);
         for (int i = 0; i < 4; i++) CHECK(recv(u1, big, sizeof big, 0) == sizeof big, "datagram %d larger than SO_RCVBUF arrives", i);
-        v = 0; CHECK(!getsockopt(u2, SOL_SOCKET, SO_RCVBUF, (char *)&v, &vl) && v == 65536, "SO_RCVBUF never set: Windows' default (%d)", v);
-        v = 0; CHECK(!getsockopt(u1, SOL_SOCKET, SO_SNDBUF, (char *)&v, &vl) && v == 65536, "SO_SNDBUF never set: Windows' default (%d)", v);
+        v = 0; CHECK(!getsockopt(u2, SOL_SOCKET, SO_RCVBUF, (char *)&v, &vl) && v == 131072 /* Win11 26100 */, "SO_RCVBUF never set: Windows' default (%d)", v);
+        v = 0; CHECK(!getsockopt(u1, SOL_SOCKET, SO_SNDBUF, (char *)&v, &vl) && v == 131072 /* Win11 26100 */, "SO_SNDBUF never set: Windows' default (%d)", v);
         closesocket(u1); closesocket(u2);
 
         /* a bracketed literal with a scope id; a service name only UDP has, asked for without type or protocol */

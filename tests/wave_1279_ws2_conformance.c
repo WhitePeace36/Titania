@@ -153,10 +153,10 @@ static void test_byte_bool_and_mtu(void)
         WSASetLastError(0);
         CHECK(setsockopt(socks[i], IPPROTO_IP, 71, (const char *)&mtu, sizeof(mtu)) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
               "set mtu 0 %d: err=%d", i, WSAGetLastError());
-        int m2 = 2;
-        CHECK(setsockopt(socks[i], IPPROTO_IP, 71, (const char *)&m2, sizeof(m2)) == 0, "set mtu 2 %d", i);
+        int m2 = 2;   /* refused too once IP_DONTFRAGMENT was set, and it still reads 0 (Win11 26100, wave_1279:157/159) */
+        CHECK(setsockopt(socks[i], IPPROTO_IP, 71, (const char *)&m2, sizeof(m2)) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL, "set mtu 2 %d", i);
         mtu = -1; sz = sizeof(int);
-        CHECK(getsockopt(socks[i], IPPROTO_IP, 71, (char *)&mtu, &sz) == 0 && mtu == 2, "get mtu 2 %d: got %d", i, mtu);
+        CHECK(getsockopt(socks[i], IPPROTO_IP, 71, (char *)&mtu, &sz) == 0 && mtu == 0, "get mtu 2 %d: got %d", i, mtu);
     }
 
     closesocket(u6);

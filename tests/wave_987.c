@@ -408,17 +408,26 @@ static void test_wsa_async_get(void)
     char *volatile bad = (char *)1;
     DWORD ip4 = htonl(INADDR_LOOPBACK);
 
-    /* Bad output buffers with buflen > 0 fail synchronously with WSAEFAULT */
-    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", bad, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByName bad buf");
-    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByName RO buf");
-    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", NULL, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByName NULL buf len>0");
+    /* A bad output buffer still gives a task handle (Win11 26100, wave_987:412-421: its worker then faults); here
+     * every task ends with WSAEFAULT */
+    int faults = 0;
+    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", bad, 256) != NULL, "AsyncHostByName bad buf");
+    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", ro, 256) != NULL, "AsyncHostByName RO buf");
+    CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, "localhost", NULL, 256) != NULL, "AsyncHostByName NULL buf len>0");
     CHECK(WSAAsyncGetHostByName(hwnd, WM_DNS_DONE, bad, ro, 0) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByName bad name");
-    CHECK(WSAAsyncGetHostByAddr(hwnd, WM_DNS_DONE, (const char *)&ip4, 4, AF_INET, ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByAddr RO buf");
+    CHECK(WSAAsyncGetHostByAddr(hwnd, WM_DNS_DONE, (const char *)&ip4, 4, AF_INET, ro, 256) != NULL, "AsyncHostByAddr RO buf");
     CHECK(WSAAsyncGetHostByAddr(hwnd, WM_DNS_DONE, bad, 4, AF_INET, NULL, 0) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncHostByAddr bad addr");
-    CHECK(WSAAsyncGetServByName(hwnd, WM_DNS_DONE, "http", "tcp", ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncServByName RO buf");
-    CHECK(WSAAsyncGetServByPort(hwnd, WM_DNS_DONE, htons(80), "tcp", ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncServByPort RO buf");
-    CHECK(WSAAsyncGetProtoByName(hwnd, WM_DNS_DONE, "tcp", ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncProtoByName RO buf");
-    CHECK(WSAAsyncGetProtoByNumber(hwnd, WM_DNS_DONE, 6, ro, 256) == NULL && WSAGetLastError() == WSAEFAULT, "AsyncProtoByNumber RO buf");
+    CHECK(WSAAsyncGetServByName(hwnd, WM_DNS_DONE, "http", "tcp", ro, 256) != NULL, "AsyncServByName RO buf");
+    CHECK(WSAAsyncGetServByPort(hwnd, WM_DNS_DONE, htons(80), "tcp", ro, 256) != NULL, "AsyncServByPort RO buf");
+    CHECK(WSAAsyncGetProtoByName(hwnd, WM_DNS_DONE, "tcp", ro, 256) != NULL, "AsyncProtoByName RO buf");
+    CHECK(WSAAsyncGetProtoByNumber(hwnd, WM_DNS_DONE, 6, ro, 256) != NULL, "AsyncProtoByNumber RO buf");
+    for (int i = 0; i < 8; i++) {
+        dns_got = 0;
+        MSG msg;
+        for (int k = 0; k < 600 && !PeekMessageA(&msg, hwnd, WM_DNS_DONE, WM_DNS_DONE, PM_REMOVE); k++) { msg.message = 0; Sleep(5); }
+        faults += msg.message == WM_DNS_DONE && WSAGETASYNCERROR(msg.lParam) == WSAEFAULT;
+    }
+    CHECK(faults == 8, "bad buffers: %d of 8 tasks end with WSAEFAULT", faults);
     VirtualFree(ro, 0, MEM_RELEASE);
 
     /* NULL buf with buflen == 0 still starts async request and posts WSAENOBUFS */

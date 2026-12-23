@@ -109,16 +109,21 @@ static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD 
     int r = tt_getnameinfo(sa, salen, host ? h : nullptr, host ? (DWORD)sizeof h : 0, serv ? sv : nullptr, serv ? (DWORD)sizeof sv : 0, flags);
     if (r) return r;
     int hneed = 0, sneed = 0;
-    if (host && hl) {
+    if (host) {   /* a short host buffer: WSAEFAULT, untouched; a short service buffer: its first characters without a NUL (Win11 26100 sweep162 names) */
         hneed = tt_utf8_to_utf16(h, -1, nullptr, 0);
         if (hneed <= 0 || (DWORD)hneed > hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
     if (serv && sl) {
         sneed = tt_utf8_to_utf16(sv, -1, nullptr, 0);
-        if (sneed <= 0 || (DWORD)sneed > sl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+        if (sneed <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
     if (hneed && tt_utf8_to_utf16(h, -1, host, hneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (sneed && tt_utf8_to_utf16(sv, -1, serv, sneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (sneed) {
+        WCHAR w[NI_MAXSERV];
+        if (tt_utf8_to_utf16(sv, -1, w, NI_MAXSERV) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+        memcpy(serv, w, std::min<size_t>(sneed, sl) * sizeof(WCHAR));
+        if ((DWORD)sneed > sl) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
+    }
     return 0;
 }
 
@@ -1369,7 +1374,7 @@ static WINAPI int tt_WSAGetServiceClassNameByClassIdA(WS_GUID *id, char *name, D
 static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide)
 {
     if (!prov || !id || !len) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (not_started()) return SOCKET_ERROR;
+    if (not_started()) { if (!buf && wide) set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* (Win11 26100; the A form is not recorded) */
     if (!user_readable(prov, sizeof *prov) || !user_readable(id, sizeof *id) || !user_writable(len, sizeof *len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!tt_guid_eq(prov, &ns_dns_provider) && !tt_guid_eq(prov, &ns_nla_provider)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     DWORD nl = 0;
