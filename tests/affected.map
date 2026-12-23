@@ -9181,3 +9181,4 @@ src/shlwapi_stream.cpp         ^test_data_loss_1440 storage\b
 src/util/stream_copy.h         ^test_data_loss_1440 storage\b
 tests/test_data_loss_1440.c    ^test_data_loss_1440\b
 tests/own_prefix.h             ^test_data_loss_1440\b
+src/atl.cpp                    ^test_data_loss_1440 atl\b

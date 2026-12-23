@@ -429,6 +429,22 @@ LONG atl_reg_set(HANDLE h, const WCHAR *name, DWORD type, const void *data, DWOR
     auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegSetValueExW");
     return fn ? fn(h, name, 0, type, (const BYTE *)data, cb) : ERROR_CALL_NOT_IMPLEMENTED;
 }
+/* a key without subkeys; one that has some stays */
+LONG atl_reg_del_key(HANDLE root, const WCHAR *sub)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteKeyW");
+    return fn ? fn(root, sub) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+/* the keys everybody shares: ForceRemove and Delete succeed and leave them (ATL's list) */
+bool atl_shared_key(const std::string &name)
+{
+    std::string u = upper_ascii(name);
+    for (const char *k : { "APPID", "CLSID", "COMPONENT CATEGORIES", "FILETYPE", "INTERFACE", "HARDWARE", "MIME", "SAM", "SECURITY", "SYSTEM", "SOFTWARE", "TYPELIB" })
+        if (u == k) return true;
+    return false;
+}
 LONG atl_reg_del_val(HANDLE h, const WCHAR *name)
 {
     typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
@@ -562,6 +578,10 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             return S_OK;
         }
 
+        /* ForceRemove and Delete take the name of one key: with '' and '\' the parent itself would go, with a path or a NUL
+         * (scripts in files and resources; the registry functions end the name there) some other key */
+        static bool one_key(const std::string &n) { return !n.empty() && n.find('\\') == n.npos && n.find('\0') == n.npos; }
+
         HRESULT parse_block(HANDLE parent_key, int depth = 0)
         {
             if (depth > 64) return DISP_E_EXCEPTION_;
@@ -576,8 +596,8 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 else if (ut == "VAL") { is_val = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
                 else if (ut == "DELETE") {
                     std::string del_key;
-                    if (!read_token(del_key)) return DISP_E_EXCEPTION_;
-                    if (parent_key) {
+                    if (!read_token(del_key) || !do_register || !one_key(del_key)) return DISP_E_EXCEPTION_;   /* (only when registering) */
+                    if (parent_key && !atl_shared_key(del_key)) {
                         WCHAR *wk = tt_a2w(del_key.c_str(), -1, 65001);
                         if (wk) { atl_reg_del_tree(parent_key, wk); free(wk); }
                     }
@@ -592,6 +612,12 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                     continue;
                 }
 
+                /* unregistering deletes the named key: '' and '\' name the parent */
+                bool to_delete = parent_key && !do_register && !no_remove;
+                if (parent_key && ((force_remove && !one_key(tok)) ||
+                                   (to_delete && (tok.find_first_not_of('\\') == tok.npos || tok.find('\0') != tok.npos))))
+                    return DISP_E_EXCEPTION_;
+
                 /* Key name */
                 HANDLE sub = nullptr;
                 bool close_sub = false;
@@ -601,7 +627,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                     if (!sub) { free(wkey); return DISP_E_EXCEPTION_; }
                 } else {
                     if (do_register) {
-                        if (force_remove && wkey) atl_reg_del_tree(parent_key, wkey);
+                        if (force_remove && wkey && !atl_shared_key(tok)) atl_reg_del_tree(parent_key, wkey);
                         if (wkey && atl_reg_create(parent_key, wkey, &sub) == ERROR_SUCCESS)
                             close_sub = true;
                     } else {
@@ -635,9 +661,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 }
 
                 if (close_sub) atl_reg_close(sub);
-                if (!do_register && parent_key && !no_remove && wkey) {
-                    atl_reg_del_tree(parent_key, wkey);
-                }
+                if (to_delete && wkey) atl_reg_del_key(parent_key, wkey);   /* what the script does not name below it stays */
                 free(wkey);
             }
             return S_OK;

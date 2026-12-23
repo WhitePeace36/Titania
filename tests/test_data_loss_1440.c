@@ -1,6 +1,7 @@
 /* Calls after which the user's data was gone (Wave 1440).
  *   storage  a copy whose target lies around its source, on it or behind it in the same stream; a commit on a full disk
- * One part: its name as argument; none: all. */
+ *   atl      the ATL registrar: ForceRemove, NoRemove, Delete and unregistering with an empty name, CLSID, a backslash
+ * One part: its name as argument; none: all. Windows' answers: sweep195 and sweep196 (10.0.26100, x64 and x86 alike). */
 #define COBJMACROS
 #include "own_prefix.h"
 #include <objbase.h>
@@ -265,9 +266,94 @@ static void storage(void)
     streams(); full_disk();
 }
 
+/* ================================================================== registry: which of these keys are there? */
+static void keys_make(const WCHAR *base, const WCHAR *const *names, int n)
+{
+    WCHAR p[300]; HKEY k; int i;
+    for (i = 0; i < n; i++) {
+        _snwprintf(p, 300, L"%ls%ls", base, names[i]);
+        CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, p, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) && !RegSetValueExW(k, NULL, 0, REG_SZ, (const BYTE *)L"mine", 10), "cannot make %ls", p);
+        RegCloseKey(k);
+    }
+}
+/* one digit for each: 1 there with its value, 0 not */
+static const char *keys_look(const WCHAR *base, const WCHAR *const *names, int n)
+{
+    static char r[16]; WCHAR p[300], v[8]; HKEY k; int i; DWORD cb;
+    for (i = 0; i < n; i++) {
+        _snwprintf(p, 300, L"%ls%ls", base, names[i]); r[i] = '0'; cb = sizeof v; v[0] = 0;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, p, 0, KEY_READ, &k)) continue;
+        if (!RegQueryValueExW(k, NULL, NULL, NULL, (BYTE *)v, &cb) && !wcscmp(v, L"mine")) r[i] = '1';
+        RegCloseKey(k);
+    }
+    r[n] = 0; return r;
+}
+
+/* ================================================================== atl */
+#define EXC 0x80020009
+typedef HRESULT (WINAPI *run_t)(void *, const WCHAR *);
+static void atl(void)
+{
+    static const GUID cls = { 0x44EC053A, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } }, iid = { 0x44EC053B, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } };
+    static const WCHAR *const names[] = { L"q1440x", L"q1440x\\c", L"Software\\q1440x\\c", L"CLSID\\{00001440-0000-0000-0000-000000000000}\\c", L"TypeLib\\{00001440-0000-0000-0000-000000000000}\\c" };
+    /* P is an empty replacement. "ours": Windows crashes, runs out of stack or deletes what it can until a key refuses; here nothing goes */
+    static const struct { const WCHAR *s; HRESULT reg; const char *after_reg; HRESULT unreg; const char *after_unreg; } c[] = {
+        { L"ForceRemove 'q1440x' { }", 0, "00111", 0, "11111" },            /* emptied and made again; stays, for the script does not name c */
+        { L"NoRemove 'q1440x' { }", 0, "11111", 0, "11111" },
+        { L"Delete 'q1440x'", 0, "00111", EXC, "11111" },
+        { L"ForceRemove 'q1440x\\' { }", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove 'Software\\q1440x' { }", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove '\\' { }", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove 'CLSID\\' { }", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove CLSID { }", 0, "11111", 0, "11111" },
+        { L"ForceRemove clsid { }", 0, "11111", 0, "11111" },
+        { L"Delete CLSID", 0, "11111", EXC, "11111" },
+        { L"NoRemove '%P%' { }", 0, "11111", 0, "11111" },                  /* unregister: ours */
+        { L"ForceRemove '%P%' { }", EXC, "11111", EXC, "11111" },           /* ours, to the end */
+        { L"ForceRemove '%P%'", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove '%P%' = s 'x' { CLSID = s 'x' }", EXC, "11111", EXC, "11111" },
+        { L"Delete '%P%'", EXC, "11111", EXC, "11111" },
+        { L"Delete '\\'", EXC, "11111", EXC, "11111" },
+        { L"'%P%'", 0, "11111", EXC, "11111" },
+        { L"NoRemove Software { ForceRemove '%P%' { } }", EXC, "11111", EXC, "11111" },
+        { L"ForceRemove Software { }", 0, "11111", 0, "11111" },
+        { L"ForceRemove TypeLib { }", 0, "11111", 0, "11111" },
+        { L"Delete TypeLib", 0, "11111", EXC, "11111" },
+        { L"Software { q1440new { val a = s 'b' } }", 0, "11111", 0, "11111" },   /* a forgotten NoRemove */
+        { L"Software { q1440x { c } }", 0, "11111", 0, "11011" },           /* what the script names goes, as before */
+    };
+    void *r = NULL; int i, u, root; HRESULT h; const char *have;
+    HR(CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid, &r), S_OK);
+    if (!r) return;
+    void **vt = *(void ***)r;
+    HR(((HRESULT (WINAPI *)(void *, const WCHAR *, const WCHAR *))vt[3])(r, L"P", L""), S_OK);   /* AddReplacement */
+    for (root = 0; root < 2; root++) for (i = 0; i < (int)(sizeof c / sizeof *c); i++) for (u = 0; u < 2; u++) {
+        const WCHAR *base = root ? L"Software\\Classes\\" : L""; WCHAR s[300]; const char *want = u ? c[i].after_unreg : c[i].after_reg; HRESULT hw = u ? c[i].unreg : c[i].reg;
+        keys_make(base, names, 5);
+        _snwprintf(s, 300, L"%ls { %ls }", root ? L"HKCR" : L"HKCU", c[i].s);
+        h = ((run_t)vt[u ? 10 : 9])(r, s);   /* StringUnregister : StringRegister */
+        have = keys_look(base, names, 5);
+        CHECK(h == hw && !strcmp(have, want), "%s %ls = %08lx, keys %s; want %08lx, %s", u ? "Unregister" : "Register", s, (unsigned long)h, have, (unsigned long)hw, want);
+    }
+    /* a script in a file can have a NUL in a name; the registry functions end the name there */
+    static const char nul[][64] = { "HKCU { ForceRemove '\0' { } }", "HKCU { ForceRemove 'q1440x\0y' { } }", "HKCU { Delete 'q1440x\0y' }", "HKCU { '\0' }" };
+    WCHAR rgs[MAX_PATH]; GetTempPathW(MAX_PATH - 16, rgs); wcscat(rgs, L"q1440.rgs");
+    for (i = 0; i < 4; i++) for (u = 0; u < 2; u++) {
+        FILE *f = _wfopen(rgs, L"wb");
+        CHECK(f && fwrite(nul[i], 1, 48, f) == 48, "cannot write %ls", rgs);   /* (NULs at the end are white space) */
+        if (f) fclose(f);
+        keys_make(L"", names, 5);
+        h = ((run_t)vt[u ? 8 : 7])(r, rgs);   /* FileUnregister : FileRegister */
+        have = keys_look(L"", names, 5);
+        CHECK((h == (HRESULT)EXC || (i == 3 && !u)) && !strcmp(have, "11111"), "%s, NUL script %d: %08lx, keys %s", u ? "FileUnregister" : "FileRegister", i, (unsigned long)h, have);
+    }
+    DeleteFileW(rgs);
+    ((ULONG (WINAPI *)(void *))vt[2])(r);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage } };
+    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl } };
     unsigned i;
     need_own_prefix();
     CoInitialize(NULL);
