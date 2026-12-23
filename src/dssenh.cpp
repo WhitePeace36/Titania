@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "crypt_int.h"
+#include "util/unwind_lock.h"
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
@@ -435,7 +436,7 @@ struct DssKey {
 };
 
 struct DssHash {
-    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* no no-suspend region: CPHashData reads the program's memory under it */
     uint64_t prov_id = 0;
     DWORD algid = 0;
     DWORD hmac_algid = CALG_SHA1_;
@@ -1982,7 +1983,7 @@ static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *p
     auto h = lookup_hash(p->id, hHash);
     if (!h) return FALSE;
     if (dwDataLen > 0 && (!pbData || !tt_mem_readable(pbData, dwDataLen))) return fail(ERROR_INVALID_PARAMETER);
-    tt::ScopedLock hlk(h->mtx);
+    tt::UnwindLock hlk(h->mtx);
     if (h->finished) return fail(NTE_BAD_HASH_STATE_);
     if (dwDataLen == 0) return TRUE;
     if (h->is_hmac) {

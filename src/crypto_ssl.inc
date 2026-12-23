@@ -151,7 +151,7 @@ struct ssl_key : ssl_obj {
     }
 };
 struct ssl_hash : ssl_obj {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
     DWORD protocol = 0x0303;
     DWORD suite = 0xC02F;
     const EVP_MD *md = nullptr;
@@ -186,6 +186,7 @@ void ssl_put(ssl_obj *o)
     else if (m == SSL_KEY_MAGIC) delete (ssl_key *)o;
     else if (m == SSL_HASH_MAGIC) delete (ssl_hash *)o;
 }
+void obj_put(ssl_hash *h) { ssl_put(h); }   /* for obj_lock */
 template <class T> T *ssl_get(ULONG_PTR h, DWORD magic)
 {
     auto &st = ssl_state();
@@ -653,7 +654,7 @@ static WINAPI LONG tt_SslHashHandshake(ULONG_PTR h_prov, ULONG_PTR h_hash, BYTE 
     if (!h) return NTE_INVALID_HANDLE__;
     LONG rc = 0;
     {
-        tt::ScopedLock lk(h->lock);
+        obj_lock lk(h);
         if (cb_in > 0 && EVP_DigestUpdate(h->ctx, pb_in, cb_in) != 1) rc = NTE_FAIL__;
     }
     ssl_put(h);

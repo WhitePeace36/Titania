@@ -79,7 +79,8 @@ struct cng_akey : cng_obj, pooled<cng_akey> {
     std::string alg;                           /* the provider's name (AlgorithmName) */
     int kind = AK_NONE, bits = 0;              /* bits: RSA/DH/DSA modulus, ECC field size */
     int curve = -1;                            /* ECC: index into curves */
-    bool generic = false, finalized = false, priv = false;
+    bool generic = false, priv = false;
+    std::atomic<bool> finalized { false };     /* set last: the readers of pk take no lock */
     EVP_PKEY *pk = nullptr;
     EVP_PKEY *params = nullptr;                /* DH/DSA domain parameters set before BCryptFinalizeKeyPair */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* finalizing and the properties set before it */
@@ -527,7 +528,7 @@ static NTSTATUS_ finalize_pair(cng_akey *k)
     }
     ERR_clear_error();
     if (!k->pk) return ST_INTERNAL_ERROR;
-    k->finalized = k->priv = true;
+    k->priv = true; k->finalized = true;
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptFinalizeKeyPair(void *key, ULONG flags)
@@ -1095,9 +1096,7 @@ static WINAPI NTSTATUS_ tt_BCryptImportKey(void *alg, void *import_key, const WC
         if (cbin < 20) return ST_INVALID_PARAMETER;
         memcpy(hdr, in, 20);
         if (hdr[0] != 0x4b505454 || hdr[1] != 1 || hdr[2] >= N_ALGS || &cng_algs[hdr[2]] != a->d || hdr[4] != cbin - 20) return ST_INVALID_PARAMETER;
-        NTSTATUS_ st = generate_sym(a, out, obj, cbobj, in + 20, hdr[4], flags);
-        if (!st && hdr[3] <= MODE_GCM && (a->d->modes & MB(hdr[3]))) ((cng_key *)*out)->mode = (int)hdr[3];
-        return st;
+        return generate_sym(a, out, obj, cbobj, in + 20, hdr[4], flags, hdr[3] <= MODE_GCM && (a->d->modes & MB(hdr[3])) ? (int)hdr[3] : -1);
     }
     if (blob_is(type, "Rfc3565KeyWrapBlob")) {
         if (!wk) return ST_INVALID_PARAMETER;
@@ -1115,7 +1114,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateKey(void *key, void **out, BYTE *obj, 
     if (ref<cng_key> k{ key_get(key) }) {
         if (!out || !tt_mem_writable(out, sizeof *out)) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
         if (obj && cbobj < k->d->object_len) return ST_BUFFER_TOO_SMALL;
-        key_lock l(k.get());
+        obj_lock l(k.get());
         cng_key *n = sym_key_new(k->alg, k->key.data(), (ULONG)k->key.size());
         n->mode = k->mode; n->msg_block = k->msg_block; n->eff_bits = k->eff_bits; memcpy(n->vec, k->vec, sizeof n->vec);
         n->hkdf_hash = k->hkdf_hash; n->hkdf_final = k->hkdf_final; n->prk = k->prk;
@@ -1344,7 +1343,7 @@ static WINAPI NTSTATUS_ tt_BCryptKeyDerivation(void *key, void *params, BYTE *ou
     ref<cng_key> k(key_get(key));
     NTSTATUS_ st;
     if (!k || k->d->cls != CLS_KDF) st = ST_INVALID_HANDLE;
-    else { key_lock l(k.get()); st = key_derivation(k.get(), (const bc_buffer_desc *)params, out, cb, res, flags); }
+    else { obj_lock l(k.get()); st = key_derivation(k.get(), (const bc_buffer_desc *)params, out, cb, res, flags); }
     if (__builtin_expect(tt_debug, 0)) TT_TRACE("BCryptKeyDerivation(%s, %u) -> %#x\n", k ? k->d->name : "?", cb, (unsigned)st);
     return st;
 }
@@ -1366,13 +1365,14 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKeyCapi(void *hash, void *target, BYTE *o
     if (!out || !cb || flags || !tt_mem_writable(out, cb)) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
     ref<cng_hash> h(hash_get(hash));
     if (!h) return ST_INVALID_HANDLE;
-    if (h->hmac || h->mac || h->d->hash > H_SHA512) return ST_INVALID_PARAMETER;
+    if (h->hmac || h->d->hash > H_SHA512) return ST_INVALID_PARAMETER;
     ref<cng_alg> held(target && !small_handle(target) ? alg_get(target) : nullptr);
     cng_alg *t = !target ? nullptr : small_handle(target) ? pseudo_alg((uintptr_t)target) : held.get();
     if (target && (!t || t->d->cls != CLS_CIPHER)) return ST_INVALID_HANDLE;
     unsigned hl = h->size();
     if (cb > 2 * hl) return ST_INVALID_PARAMETER;
     unsigned char hv[64];
+    obj_lock l(h.get());
     if (h->done) return ST_INVALID_HANDLE;   /* a finished single-use hash has no value left */
     if (!h->dg.final(hv)) return ST_INTERNAL_ERROR;
     h->done = h->spent = true;   /* Windows: the handle is good for nothing but BCryptDestroyHash now */

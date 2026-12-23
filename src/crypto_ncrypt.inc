@@ -53,7 +53,8 @@ struct nc_key : nc_obj {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* properties, finalizing */
     std::string alg;                /* the algorithm the key was made with: "RSA", "ECDSA_P256", "ECDH" (generic), "DH", "DSA" ... */
     std::string name;               /* empty: ephemeral */
-    bool machine = false, finalized = false;
+    bool machine = false;
+    std::atomic<bool> finalized { false };
     DWORD export_policy = 0, usage = NC_USAGE_ALL, keyspec = 0;
     cng_akey *k = nullptr;          /* published bcrypt key object; unfinalized until NCryptFinalizeKey */
     bool has_hwnd = false; ULONG_PTR hwnd = 0;
@@ -2552,7 +2553,7 @@ struct nc_prot_desc {
 struct nc_stream {
     DWORD magic = NC_STREAM_MAGIC;
     std::atomic<LONG> refs { 1 };
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* obj_lock */
     bool protect = false;
     bool finalized = false;
     std::string rule;
@@ -2594,6 +2595,7 @@ template <class T> void dng_put(T *o)
     tt::kill_magic(o->magic);
     delete o;
 }
+void obj_put(nc_stream *s) { dng_put(s); }
 template <class T> bool dng_close(void *h, DWORD magic)
 {
     T *o = nullptr;
@@ -2917,7 +2919,7 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
     void *cb_ctx = nullptr;
     bool invoke = false;
     {
-        tt::ScopedLock lk(s->lock);
+        obj_lock lk(s);
         if (s->finalized) {
             rc = NTE_BAD_KEY_STATE___;
         } else {
