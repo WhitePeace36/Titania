@@ -877,6 +877,12 @@ int tt_wl_focus_monitor(void)
     if (!tt_wl_available()) return -1;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.keyboard_focus;
+    /* without the focus: the window that had it last, else the first that is shown (bug: monitor 0, so a program on a
+     * 144 Hz monitor went on at the 60 Hz of the first one as soon as the user clicked into another program) */
+    static const struct tt_wl_window *last;   /* compared only */
+    if (ww) last = ww;
+    else for (struct tt_wl_window *w : wl.toplevels)
+        if (w->shown && w->out_last && (!ww || w == last)) ww = w;
     int i = ww ? mon_index(ww->out_last) : -1;
     if (i < 0 && ww && ww->fullscreen && ww->win) i = ww->win->fs_monitor;
     tt_wl_unlock();

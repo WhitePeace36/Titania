@@ -16,7 +16,8 @@
  *
  * Headless and multi also change the output's mode under the running counter and inject feedback
  * no vblank can have (future timestamps, absurd periods, non-vsync presents only): cRefresh never
- * decreases. multi: DwmFlush and DwmGetCompositionTimingInfo follow the focus window's output.
+ * decreases. multi: DwmFlush and DwmGetCompositionTimingInfo follow the focus window's output, also after
+ * another program (dwm.exe front) has taken the focus.
  *
  * Error values: Wine's dwmapi tests (run against Windows) and the documented D3DKMT behaviour. */
 #define _WIN32_WINNT 0x0A00
@@ -1137,6 +1138,38 @@ static void test_resume(int wayland)
     }
 }
 
+/* the composition is DISPLAY2's (144 Hz injected there, 100 Hz on DISPLAY1) */
+static void check_paced_by_display2(const char *when)
+{
+    LONGLONG out[6], in[4];
+    DWM_TIMING_INFO t;
+    in[0] = qpc() * 100 - 1000; in[1] = 10000000; in[2] = 0; in[3] = 1;
+    CHECK(p_hook(0, in, out) && out[0] == 10000000);
+    in[0] = qpc() * 100 - 1000; in[1] = 6944444;
+    CHECK(p_hook(1, in, out) && out[0] == 6944444);
+    CHECK(timing(&t) && t.qpcRefreshPeriod == 69444 && t.rateRefresh.uiNumerator == 144);
+    CHECK(on_grid((LONGLONG)t.qpcVBlank, out[1] / 100, 69444));
+    DwmFlush();
+    LONGLONG st = qpc();
+    for (int i = 0; i < 12; i++) CHECK(DwmFlush() == S_OK);
+    LONGLONG el = qpc() - st;
+    printf("12 DwmFlush %s: %.2f ms\n", when, el / 1e4);
+    CHECK(el >= 11 * 69444 && el < 12 * 100000 * 3 / 4);
+}
+/* dwm.exe front: another program, whose window comes to the front on DISPLAY1 for at most 10 s */
+static int front(void)
+{
+    WNDCLASSA wc = { 0 };
+    MSG msg;
+    wc.lpfnWndProc = paint_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "dwmfront";
+    RegisterClassA(&wc);
+    HWND h = CreateWindowA("dwmfront", "front", WS_POPUP | WS_VISIBLE, 50, 50, 300, 200, NULL, NULL, NULL, NULL);
+    SetForegroundWindow(h);
+    for (LONGLONG end = qpc() + 100000000; qpc() < end; Sleep(10))
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+    return 0;
+}
+
 /* DwmFlush and DwmGetCompositionTimingInfo describe one monitor: the focus window's.
  * Bug: the timing info was always monitor 0's while DwmFlush waited on the focus window's
  * monitor: with focus on the other output, qpcVBlank + qpcRefreshPeriod predicted another grid
@@ -1180,18 +1213,24 @@ static void test_dwm_monitor_multi(void)
         CHECK(o.VidPnSourceId == 1);
         Sleep(300);   /* the compositor's feedback for the paints above has come */
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-        in[0] = qpc() * 100 - 1000; in[1] = 10000000; in[2] = 0; in[3] = 1;
-        CHECK(p_hook(0, in, out) && out[0] == 10000000);
-        in[0] = qpc() * 100 - 1000; in[1] = 6944444;
-        CHECK(p_hook(1, in, out) && out[0] == 6944444);
-        CHECK(timing(&t) && t.qpcRefreshPeriod == 69444 && t.rateRefresh.uiNumerator == 144);
-        CHECK(on_grid((LONGLONG)t.qpcVBlank, out[1] / 100, 69444));
-        DwmFlush();
-        LONGLONG st = qpc();
-        for (int i = 0; i < 12; i++) CHECK(DwmFlush() == S_OK);
-        LONGLONG el = qpc() - st;
-        printf("12 DwmFlush with focus on DISPLAY2: %.2f ms\n", el / 1e4);
-        CHECK(el >= 11 * 69444 && el < 12 * 100000 * 3 / 4);
+        check_paced_by_display2("with focus on DISPLAY2");
+        /* the user goes to another program: the window stays where it is, and so does its pace (bug: DISPLAY1's) */
+        STARTUPINFOA si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        char cmd[] = "dwm.exe front";
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        end = qpc() + 80000000;
+        while (qpc() < end && GetForegroundWindow() == h) {
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+            Sleep(10);
+        }
+        CHECK(GetForegroundWindow() != h);
+        Sleep(100);
+        CHECK(p_hook(HOOK_DWM_MONITOR, NULL, out) && out[0] == 1);
+        check_paced_by_display2("with another program in front");
+        TerminateProcess(pi.hProcess, 0);
+        CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
     DestroyWindow(h);
     /* the focus window gone: the primary again */
@@ -1213,6 +1252,7 @@ int main(int argc, char **argv)
         if (!fails) printf("DWM RESUME OK\n");
         return fails;
     }
+    if (argc > 1 && !strcmp(argv[1], "front")) return front();
     if (argc > 1 && !strcmp(argv[1], "multi")) {
         int n = GetSystemMetrics(SM_CMONITORS);
         CHECK(n >= 2);
