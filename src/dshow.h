@@ -554,6 +554,7 @@ struct Win32 {
     HWND (WINAPI *SetFocus)(HWND);
     int (WINAPI *ShowCursor)(BOOL);
     int (WINAPI *StretchDIBits)(HDC, int, int, int, int, int, int, int, int, const void *, const BITMAPINFO_ *, UINT, DWORD);
+    int (WINAPI *SetStretchBltMode)(HDC, int);
     BOOL (WINAPI *PatBlt)(HDC, int, int, int, int, DWORD);
     HBRUSH (WINAPI *CreateSolidBrush)(DWORD);
     void *(WINAPI *SelectObject)(HDC, void *);

@@ -154,7 +154,7 @@ static void w32_init()
     U(SetWindowLongPtrW); U(GetWindowLongPtrW); U(SetWindowPos); U(GetWindowRect); U(GetClientRect); U(MapWindowPoints);
     U(SetWindowTextW); U(GetWindowTextW); U(InvalidateRect); U(BeginPaint); U(EndPaint); U(GetDC); U(ReleaseDC); U(GetSystemMetrics);
     U(SetForegroundWindow); U(SetFocus); U(ShowCursor);
-    G(StretchDIBits); G(PatBlt); G(CreateSolidBrush); G(SelectObject); G(DeleteObject);
+    G(StretchDIBits); G(SetStretchBltMode); G(PatBlt); G(CreateSolidBrush); G(SelectObject); G(DeleteObject);
     w32.timeGetTime = (decltype(w32.timeGetTime))tt_builtin_lookup("winmm", "timeGetTime");
 #ifndef __x86_64__
     /* 32-bit user32 exports SetWindowLongW/GetWindowLongW only */

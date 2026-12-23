@@ -2218,6 +2218,7 @@ struct Gdi {
     int (WINAPI *ReleaseDC)(HWND, HDC);
     BOOL (WINAPI *GetClientRect)(HWND, RECT *);
     int (WINAPI *StretchDIBits)(HDC, int, int, int, int, int, int, int, int, const void *, const BITMAPINFO_ *, UINT, DWORD);
+    int (WINAPI *SetStretchBltMode)(HDC, int);
     BOOL (WINAPI *IsWindow)(HWND);
     BOOL (WINAPI *PatBlt)(HDC, int, int, int, int, DWORD);
     void load()
@@ -2227,6 +2228,7 @@ struct Gdi {
         GetClientRect = (decltype(GetClientRect))tt_builtin_lookup("user32", "GetClientRect");
         IsWindow = (decltype(IsWindow))tt_builtin_lookup("user32", "IsWindow");
         StretchDIBits = (decltype(StretchDIBits))tt_builtin_lookup("gdi32", "StretchDIBits");
+        SetStretchBltMode = (decltype(SetStretchBltMode))tt_builtin_lookup("gdi32", "SetStretchBltMode");
         PatBlt = (decltype(PatBlt))tt_builtin_lookup("gdi32", "PatBlt");
     }
 };
@@ -2336,7 +2338,9 @@ public:
         }
         BITMAPINFO_ bi = {};
         bi.h.biSize = sizeof bi.h; bi.h.biWidth = (LONG)w_; bi.h.biHeight = -(LONG)h_; bi.h.biPlanes = 1; bi.h.biBitCount = 32;
+        int old_mode = gdi_.SetStretchBltMode(dc, 3 /* COLORONCOLOR: the DC's own mode makes a smaller picture darker */);
         gdi_.StretchDIBits(dc, x, y, ww, hh, sx, sy, sw, sh, frame_.data(), &bi, 0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */);
+        gdi_.SetStretchBltMode(dc, old_mode);
         gdi_.ReleaseDC(hwnd_, dc);
     }
     HRESULT service(const GUID &service, const GUID &iid, void **out) override;

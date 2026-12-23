@@ -1810,7 +1810,8 @@ public:
                 }
             }
         }
-        if ((kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) && total64 <= 256ull * 1024ull * 1024ull) {
+        if (kind_ == KIND_VR && bpp == 4 && fw == b->biWidth && fh == rows) fill_raw_.clear();   /* GetCurrentImage takes frame_ */
+        else if ((kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) && total64 <= 256ull * 1024ull * 1024ull) {
             fill_raw_.assign(p, p + (size_t)total64);
             next_raw_sub_ = sub;
             next_raw_stride_ = stride;
@@ -1912,7 +1913,10 @@ public:
         }
         BITMAPINFO_ bi = {};
         bi.h.biSize = sizeof bi.h; bi.h.biWidth = w_; bi.h.biHeight = -h_; bi.h.biPlanes = 1; bi.h.biBitCount = 32;
+        /* as Microsoft's base classes: the DC's own mode ANDs the lines it leaves out (a darker picture, 5 times the work) */
+        int old_mode = w32.SetStretchBltMode(dc, 3 /* COLORONCOLOR */);
         w32.StretchDIBits(dc, x, y, ww, hh, sx, sy, sw, sh, frame_.data(), &bi, 0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */);
+        w32.SetStretchBltMode(dc, old_mode);
     }
     void fill(HDC dc, int x, int y, int w, int h)
     {
@@ -3387,12 +3391,19 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
         size_t need = sizeof(BITMAPINFOHEADER_) + raw_sz;
         if (!image) { *size = (LONG)need; return S_OK; }
         if (st != State_Paused) return (HRESULT)0x80040225 /* VFW_E_NOT_PAUSED */;
-        if (r->raw_frame_.empty()) return E_UNEXPECTED;
+        const bool whole = r->raw_frame_.empty() && bpp == 4;   /* 32 bpp and not cropped: only frame_ is kept, top-down */
+        if (whole ? r->frame_.empty() : r->raw_frame_.empty()) return E_UNEXPECTED;
         if (*size < 0 || (size_t)*size < need) return E_OUTOFMEMORY;
         if (!tt_mem_writable(image, need)) return E_POINTER;
         memcpy(image, &r->raw_bih_, sizeof(BITMAPINFOHEADER_));
-        size_t copy_sz = std::min(raw_sz, r->raw_frame_.size());
-        if (copy_sz) memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_), r->raw_frame_.data(), copy_sz);
+        size_t copy_sz = std::min(raw_sz, whole ? r->frame_.size() : r->raw_frame_.size());
+        if (whole) {
+            const size_t line = (size_t)r->w_ * 4;
+            for (size_t at = 0; at < copy_sz; at += line) {
+                size_t src = r->raw_bih_.biHeight > 0 ? r->frame_.size() - line - at : at;
+                memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_) + at, r->frame_.data() + src, std::min(line, copy_sz - at));
+            }
+        } else if (copy_sz) memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_), r->raw_frame_.data(), copy_sz);
         if (copy_sz < raw_sz) memset((BYTE *)image + sizeof(BITMAPINFOHEADER_) + copy_sz, 0, raw_sz - copy_sz);
         *size = (LONG)need;
         return S_OK;
