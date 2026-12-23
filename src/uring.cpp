@@ -125,11 +125,11 @@ void erase_pending_locked(op *x)
     pending.erase(x->id);
     if ((*x->link = x->next)) x->next->link = x->link;
 }
-/* f(request) for those of the object (NULL: of all), until it returns true */
+/* f(request) for those in the object's list, which may hold others too (NULL: for all), until it returns true */
 template <typename F> bool any_pending_locked(const tt_object *o, F f)
 {
     if (!o) { for (auto &kv : pending) if (f(kv.second)) return true; return false; }
-    for (op *x = *obj_list(o); x; x = x->next) if (x->o == o && f(x)) return true;
+    for (op *x = *obj_list(o); x; x = x->next) if (f(x)) return true;
     return false;
 }
 void uring_inflight_begin(op *x)
@@ -774,7 +774,7 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
 {
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::ScopedLock l(pending_lock);
-    if (any_pending_locked(o, [&](op *x) { return (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); }))
+    if (any_pending_locked(o, [&](op *x) { return (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); }))
         return true;
     for (ring &R : rings)
         if (tt_object *fo = __atomic_load_n(&R.fin_o, __ATOMIC_SEQ_CST); fo && (!o || fo == o) && (!ov || R.fin_ov == ov) && (!only || R.fin_issuer == only->serial) && (!files || R.fin_file))
@@ -790,7 +790,7 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     {
         tt::ScopedLock l(pending_lock);
         any_pending_locked(o, [&](op *x) {
-            if ((!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+            if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                 __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
                 ids.push_back({ x->r, x->id });
@@ -804,3 +804,21 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     }
     return !ids.empty();
 }
+
+/* test hook (TITANIA_TEST_HOOKS=1): how many requests of the file are under way, and how many a CancelIoEx of it goes through
+ * (*visited); -1 without the hook or for a bad handle */
+static WINAPI int tt_TitaniaTestFileRequests(HANDLE h, DWORD *visited)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    if (!visited || !e || e[0] != '1' || !o) return -1;
+    int own = 0;
+    DWORD all = 0;
+    {
+        tt::ScopedLock l(pending_lock);
+        any_pending_locked(o.get(), [&](op *x) { all++; own += x->o == o.get(); return false; });
+    }
+    *visited = all;
+    return own;
+}
+TT_EXPORTS("kernel32", uring_testhooks, TT_X(TitaniaTestFileRequests))

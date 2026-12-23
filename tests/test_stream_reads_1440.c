@@ -2,7 +2,8 @@
  * argv: disk FILE   FILE (52 MB) is not in the page cache: a 4 MB read returns before anything of it was fetched from the disk,
  *                   and nothing is written to the buffer after CancelIoEx + result, CloseHandle or the end of the thread
  *       tmpfs       (working directory on tmpfs, which has no RWF_NOWAIT) an overlapped read is one read system call
- *       cancel A B  (two FIFOs, whose reads wait in io_uring) CancelIoEx of one file does not go through the requests of others; it finds exactly those it should
+ *       cancel A B  (two FIFOs, whose reads wait in io_uring; TITANIA_TEST_HOOKS=1) CancelIoEx of one file does not go through the
+ *                   requests of others; it finds exactly those it should
  *       refused     TITANIA_IO_URING=refuse (test hook: io_uring takes no request), TITANIA_TEST_IO_PAUSE=0,0,100: a thread
  *                   terminated during such a request leaves no OVERLAPPED pending
  *       full        TITANIA_IO_URING=always and a file size limit of 1 or 2 TB (ulimit -f): the write fails with ERROR_DISK_FULL
@@ -135,40 +136,43 @@ static void test_tmpfs(void)
     CloseHandle(h); CloseHandle(ov.hEvent);
 }
 
+/* how many requests of the file are under way, and how many a cancel goes through */
+static int requests(HANDLE h, DWORD *visited)
+{
+    static int (WINAPI *f)(HANDLE, DWORD *);
+    if (!f) f = (int (WINAPI *)(HANDLE, DWORD *))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestFileRequests");
+    int n = f ? f(h, visited) : -1;
+    CHECK(n >= 0, "TitaniaTestFileRequests (hooks off?)");
+    return n;
+}
+
 /* ---- cancel ---- */
 #define K 1000
 static OVERLAPPED g_ov[2][K];
 static BYTE g_buf[2][K][16];
-static double quickest_cancel(HANDLE h)
-{
-    LARGE_INTEGER a, b, f;
-    LONGLONG best = MAXLONGLONG;
-    QueryPerformanceFrequency(&f);
-    for (int i = 0; i < 500; i++) {
-        QueryPerformanceCounter(&a);
-        BOOL r = CancelIoEx(h, NULL);
-        QueryPerformanceCounter(&b);
-        CHECK(!r && GetLastError() == ERROR_NOT_FOUND, "CancelIoEx without a request = %d", r);
-        if (b.QuadPart - a.QuadPart < best) best = b.QuadPart - a.QuadPart;
-    }
-    return (double)best * 1e6 / (double)f.QuadPart;
-}
 static int count_status(int p, ULONG_PTR st)
 {
     int c = 0;
     for (int i = 0; i < K; i++) c += status_of(&g_ov[p][i]) == st;
     return c;
 }
+/* CancelIoEx and CloseHandle wait 100 ms at most for the last of them */
+static BOOL wait_status(int p, ULONG_PTR st, int want)
+{
+    for (int i = 0; i < 500 && count_status(p, st) != want; i++) Sleep(10);
+    return count_status(p, st) == want;
+}
 static void test_cancel(char **fifo)
 {
     char tmp[MAX_PATH], name[MAX_PATH];
-    HANDLE s[2];
-    DWORD n = 0;
+    HANDLE s[2], f[4];
+    DWORD n = 0, visited = 0, least = MAXDWORD;
     GetTempPathA(sizeof tmp, tmp);
-    GetTempFileNameA(tmp, "srd", 0, name);
-    HANDLE f = CreateFileA(name, GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
-    CHECK(f != INVALID_HANDLE_VALUE, "open");
-    double alone = quickest_cancel(f);
+    for (int i = 0; i < 4; i++) {
+        GetTempFileNameA(tmp, "srd", 0, name);
+        f[i] = CreateFileA(name, GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(f[i] != INVALID_HANDLE_VALUE, "open");
+    }
     for (int p = 0; p < 2; p++) {
         s[p] = CreateFileA(fifo[p], GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
         CHECK(s[p] != INVALID_HANDLE_VALUE, "open %s", fifo[p]);
@@ -177,23 +181,27 @@ static void test_cancel(char **fifo)
             CHECK(!r && GetLastError() == ERROR_IO_PENDING, "FIFO %d, read %d = %d", p, i, r);
         }
     }
-    double among = quickest_cancel(f);
-    printf("cancel: %.1f us, with %d requests of other files %.1f us\n", alone, 2 * K, among);
-    /* the quickest of 500: goes through 2000 requests or does not, however busy the PC is */
-    CHECK(among < alone + 2.0, "CancelIoEx of a file takes %.1f us instead of %.1f with requests of other files", among, alone);
-    CHECK(CancelIoEx(s[0], &g_ov[0][123]) && status_of(&g_ov[0][123]) == 0xC0000120, "one request, status %lx", (DWORD)status_of(&g_ov[0][123]));
+    for (int p = 0; p < 2; p++) CHECK(requests(s[p], &visited) == K && visited >= K, "FIFO %d: %lu requests", p, visited);
+    for (int i = 0; i < 4; i++) {   /* four: one may share its list with a FIFO */
+        CHECK(!CancelIoEx(f[i], NULL) && GetLastError() == ERROR_NOT_FOUND, "CancelIoEx without a request");
+        CHECK(requests(f[i], &visited) == 0, "a file without requests");
+        if (visited < least) least = visited;
+    }
+    printf("cancel: a file without requests goes through %lu of %d\n", least, 2 * K);
+    CHECK(least == 0, "CancelIoEx goes through %lu requests of other files", least);
+    CHECK(CancelIoEx(s[0], &g_ov[0][123]) && wait_status(0, 0xC0000120, 1) && status_of(&g_ov[0][123]) == 0xC0000120, "one request, status %lx", (DWORD)status_of(&g_ov[0][123]));
     CHECK(!CancelIoEx(s[0], &g_ov[0][123]) && GetLastError() == ERROR_NOT_FOUND, "the same again");
     CHECK(!CancelIoEx(s[1], &g_ov[0][124]) && GetLastError() == ERROR_NOT_FOUND, "a request of the other FIFO");
     CHECK(count_status(0, PENDING) == K - 1 && count_status(1, PENDING) == K, "others were cancelled too");
     CHECK(CancelIoEx(s[0], NULL), "all of a FIFO");
-    CHECK(count_status(0, 0xC0000120) == K && count_status(1, PENDING) == K, "all of a FIFO: %d cancelled, %d of the other left", count_status(0, 0xC0000120), count_status(1, PENDING));
+    CHECK(wait_status(0, 0xC0000120, K) && count_status(1, PENDING) == K, "all of a FIFO: %d cancelled, %d of the other left", count_status(0, 0xC0000120), count_status(1, PENDING));
     OVERLAPPED w = { 0 };
     CHECK((WriteFile(s[1], "0123456789abcdef", 16, NULL, &w) || GetLastError() == ERROR_IO_PENDING) && GetOverlappedResult(s[1], &w, &n, TRUE) && n == 16, "write");
-    for (int i = 0; i < 500 && !count_status(1, 0); i++) Sleep(10);
-    CHECK(count_status(1, 0) == 1 && count_status(1, PENDING) == K - 1, "one read of the other FIFO ends");
+    CHECK(wait_status(1, 0, 1) && count_status(1, PENDING) == K - 1, "one read of the other FIFO ends");
     CloseHandle(s[1]);
-    CHECK(count_status(1, PENDING) == 0, "%d requests left after CloseHandle", count_status(1, PENDING));
-    CloseHandle(s[0]); CloseHandle(f);
+    CHECK(wait_status(1, PENDING, 0), "%d requests left after CloseHandle", count_status(1, PENDING));
+    CloseHandle(s[0]);
+    for (int i = 0; i < 4; i++) CloseHandle(f[i]);
 }
 
 /* ---- refused ---- */
@@ -218,14 +226,15 @@ static void test_refused(void)
     CHECK(g_h != INVALID_HANDLE_VALUE, "open");
     for (int stop = 0; stop < 2; stop++) {
         memset(&g_refused, 0, sizeof g_refused);
+        ULONGLONG t0 = GetTickCount64();
         HANDLE t = CreateThread(NULL, 0, refused_read, NULL, 0, NULL);
-        if (stop) {
-            while (status_of(&g_refused) != PENDING && WaitForSingleObject(t, 0) != WAIT_OBJECT_0) Sleep(1);   /* it is listed right after that, and pauses */
-            Sleep(20);
-            CHECK(status_of(&g_refused) == PENDING, "the request is not under way (hooks off?)");
-            CHECK(TerminateThread(t, 7), "TerminateThread");
+        if (stop) {   /* from the moment it is listed on; the thread pauses there, but need not be caught in it: any moment will do */
+            DWORD visited;
+            while (!requests(g_h, &visited) && WaitForSingleObject(t, 0) != WAIT_OBJECT_0) Sleep(1);
+            CHECK(TerminateThread(t, 7) || WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "TerminateThread");
         }
         CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "the thread");
+        if (!stop) CHECK(GetTickCount64() - t0 >= 80, "no pause (hooks off?)");
         if (!stop) CHECK(!g_r && g_err == ERROR_NOT_ENOUGH_MEMORY, "ReadFile = %d, error %lu", g_r, g_err);
         CHECK(status_of(&g_refused) == 0xC000009A, "%s: the request's status is %lx", stop ? "terminated" : "refused", (DWORD)status_of(&g_refused));
         CloseHandle(t);
