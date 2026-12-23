@@ -847,12 +847,12 @@ static void test_stopped_realloc(void)
 {
     g_handle = GlobalAlloc(GMEM_MOVEABLE, 64 << 20);
     CHECK(g_handle != NULL, "GlobalAlloc");
-    memset(GlobalLock(g_handle), 7, 64 << 20);
+    BYTE *p = GlobalLock(g_handle);
+    memset(p, 7, 64 << 20);
     GlobalUnlock(g_handle);
     g_running = 0;
     HANDLE t = CreateThread(NULL, 0, realloc_handle, NULL, 0, NULL);
-    while (!g_running) SwitchToThread();
-    Sleep(50);
+    while (HeapValidate(GetProcessHeap(), 0, p) && (g_running || WaitForSingleObject(t, 0) == WAIT_TIMEOUT)) SwitchToThread();   /* (no block while its pages are given back) */
     CHECK(g_running == 1, "GlobalReAlloc was over before the thread was stopped: nothing is tested");
     CHECK(SuspendThread(t) == 0, "SuspendThread");
     HANDLE u = CreateThread(NULL, 0, use_handle, NULL, 0, NULL);

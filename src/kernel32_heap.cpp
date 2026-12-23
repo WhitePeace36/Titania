@@ -229,8 +229,6 @@ struct xheap {
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     DWORD flags;
     bool fixed;
-    bool nocache;                      /* small chunks go back without the thread's cache: a heap of fixed size, or while it shrinks */
-    bool shrinking;                    /* xh_shrink */
     bool is_process;
     bool external_base;                /* caller supplied HeapBase: do not VirtualFree on destroy */
     bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
@@ -242,10 +240,7 @@ struct xheap {
     commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     unsigned nfast;                    /* chunks in the fast lists */
-    unsigned nlive;                    /* chunks that are neither there nor free: blocks, and what threads keep */
-    size_t fast_bytes;                 /* the size of those in the fast lists */
-    unsigned nlocks;                   /* times a call took the lock (TitaniaHeapTest) */
-    unsigned waits;                    /* times one had to wait for it, up to XTB_WAITS */
+    unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     uint64_t map[XMAPW];
     xchunk *bins[XNBINS];
@@ -530,7 +525,6 @@ static __attribute__((noinline, cold)) xh_held xh_enter_held(xheap *h, pthread_t
         pthread_mutex_unlock(&h->inner);
     }
     xh_wait(h);
-    h->nlocks++;
     return XH_LOCK;
 }
 /* the heap's lock (under HeapLock by this thread: the inner one); xh_leave releases what was taken */
@@ -538,7 +532,6 @@ static inline xh_held xh_enter(xheap *h)
 {
     if (pthread_t o = __atomic_load_n(&h->owner, __ATOMIC_RELAXED)) return xh_enter_held(h, o);
     if (__builtin_expect(pthread_mutex_trylock(&h->lock), 0)) xh_wait(h);
-    h->nlocks++;
     return XH_LOCK;
 }
 static __attribute__((noinline, cold)) void lfh_free_slabs(lfh_slab *dead);
@@ -802,8 +795,9 @@ static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + XALIGN - 1) &
  * its neighbours cannot merge with, and blocks of a program with one thread grow in place more often without it */
 static const size_t XTB_MIN = 0x4000, XTB_BYTES = (size_t)1 << 20;
 static const unsigned XTB_N = 4;
+static const unsigned XTB_THREADS = TT_64 ? 64 : 16;   /* that many threads at most, each until it ends: idle ones keep it all */
 struct xtb_chunk { xchunk *c; xheap *h; size_t sz; unsigned gen; };
-struct xh_tcache { xheap *h; unsigned gen, misses, total; xchunk *bin[XTC_CLASSES]; uint8_t n[XTC_CLASSES]; unsigned nbig; size_t big_bytes; xtb_chunk big[XTB_N]; };
+struct xh_tcache { xheap *h; unsigned gen, misses, total; xchunk *bin[XTC_CLASSES]; uint8_t n[XTC_CLASSES]; unsigned nbig; size_t big_bytes; xtb_chunk big[XTB_N]; bool keeps; uint64_t serial; };
 static __thread xh_tcache *xtc_p;   /* (allocated on first use: static TLS is tight) */
 static pthread_key_t xtc_key;
 static pthread_once_t xtc_once = PTHREAD_ONCE_INIT;
@@ -823,9 +817,41 @@ static void xh_give(xheap *h, xchunk *head, xchunk *tail)
 static xtb_chunk xtb_remove(xh_tcache *t, unsigned i)
 {
     xtb_chunk b = t->big[i];
+    tt_nosuspend_enter();   /* (tt_heap_thread_gone reads the list of a thread that was ended anywhere) */
     memmove(&t->big[i], &t->big[i + 1], (--t->nbig - i) * sizeof b);
     t->big_bytes -= b.sz;
+    tt_nosuspend_leave();
     return b;
+}
+static pthread_mutex_t xtb_lock = PTHREAD_MUTEX_INITIALIZER;
+static xh_tcache *xtb_keepers[XTB_THREADS];
+static unsigned xtb_nkeepers;
+static __attribute__((noinline, cold)) bool xtb_join(xh_tcache *t)
+{
+    if (__atomic_load_n(&xtb_nkeepers, __ATOMIC_RELAXED) == XTB_THREADS) return false;
+    pthread_mutex_lock(&xtb_lock);
+    if (xtb_nkeepers < XTB_THREADS) {
+        t->serial = tt_issuer();
+        t->keeps = true;
+        xtb_keepers[xtb_nkeepers] = t;
+        __atomic_store_n(&xtb_nkeepers, xtb_nkeepers + 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&xtb_lock);
+    return t->keeps;
+}
+/* the entry of a cache, or of the thread with this serial; NULL: it has none */
+static xh_tcache *xtb_leave(const xh_tcache *t, uint64_t serial)
+{
+    xh_tcache *found = NULL;
+    pthread_mutex_lock(&xtb_lock);
+    for (unsigned i = 0; i < xtb_nkeepers && !found; i++)
+        if (t ? xtb_keepers[i] == t : xtb_keepers[i]->serial == serial) {
+            found = xtb_keepers[i];
+            xtb_keepers[i] = xtb_keepers[xtb_nkeepers - 1];
+            __atomic_store_n(&xtb_nkeepers, xtb_nkeepers - 1, __ATOMIC_RELAXED);
+        }
+    pthread_mutex_unlock(&xtb_lock);
+    return found;
 }
 /* one of the larger chunks back to its heap, if that is still there */
 static void xtb_give(const xtb_chunk &b)
@@ -833,6 +859,11 @@ static void xtb_give(const xtb_chunk &b)
     pthread_mutex_lock(&heaps_lock);
     if (xheap *h = xheap_lookup((HANDLE)b.h); h && h->gen == b.gen) xh_give(h, b.c, b.c);
     pthread_mutex_unlock(&heaps_lock);
+}
+/* TerminateThread ended the thread: it does not run any more, or it is the caller */
+void tt_heap_thread_gone(uint64_t serial)
+{
+    if (xh_tcache *t = serial ? xtb_leave(NULL, serial) : NULL) while (t->nbig) xtb_give(xtb_remove(t, 0));
 }
 static void xtc_flush(xh_tcache *t)
 {
@@ -852,7 +883,7 @@ static void xtc_flush(xh_tcache *t)
     memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n);
     t->total = 0;
 }
-static void xtc_thread_end(void *v) { xh_tcache *t = (xh_tcache *)v; xtc_flush(t); while (t->nbig) xtb_give(xtb_remove(t, 0)); xtc_p = NULL; free(t); }
+static void xtc_thread_end(void *v) { xh_tcache *t = (xh_tcache *)v; xtc_flush(t); if (t->keeps) xtb_leave(t, 0); while (t->nbig) xtb_give(xtb_remove(t, 0)); xtc_p = NULL; free(t); }
 static void xtc_key_init(void) { pthread_key_create(&xtc_key, xtc_thread_end); }
 static xh_tcache *xtc_make(void)
 {
@@ -876,25 +907,6 @@ __attribute__((noinline)) static xh_tcache *xtc_switch(xheap *h)
 }
 static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t->h == h && t->gen == h->gen ? t : NULL; }
 
-/* a chunk that was in use, into the fast lists or the bins (lock held) */
-static inline void xh_put(xheap *h, xchunk *c, bool fast = true)
-{
-    size_t sz = xh_csize(c);
-    h->nlive--;
-    if (fast && sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; h->fast_bytes += sz; }
-    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
-}
-/* the small chunks of h that this thread has, back into it (lock held) */
-static void xtc_drain(xheap *h)
-{
-    xh_tcache *t = xtc_for(h);
-    if (!t || !t->total) return;
-    for (int i = 0; i < XTC_CLASSES; i++) {
-        for (xchunk *c = t->bin[i], *n; c; c = n) { n = xh_fast_next(c); xh_put(h, c); }
-        t->bin[i] = NULL; t->n[i] = 0;
-    }
-    t->total = 0;
-}
 /* the chunks thread caches gave back, into the fast lists (or the bins, from 1 KiB) (lock held) */
 __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
@@ -902,7 +914,9 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
     for (xchunk *n; c; c = n) {
         if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_fast_next(c);
-        xh_put(h, c);
+        size_t sz = xh_csize(c);
+        if (sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
+        else { xh_clear_inuse_for_release(c); xh_release(h, c); }
     }
 }
 static void xh_consolidate(xheap *h);
@@ -922,19 +936,22 @@ static __attribute__((noinline)) xchunk *xtb_take(xheap *h, size_t need, size_t 
 /* a larger chunk that is freed into this thread's cache; -1: not that one, else the error of the free */
 static __attribute__((noinline)) int xtb_put(xheap *h, xchunk *c, size_t sz)
 {
-    if (__atomic_load_n(&h->waits, __ATOMIC_RELAXED) < XTB_WAITS || sz > XFIXED_MAX || (c->size & XH_VBLK) || h->fixed || (h->flags & (HEAP_GROWABLE_ | 1)) != HEAP_GROWABLE_ || __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return -1;
+    if (sz > XFIXED_MAX || (c->size & XH_VBLK) || h->fixed || (h->flags & (HEAP_GROWABLE_ | 1)) != HEAP_GROWABLE_ || __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return -1;
     xh_tcache *t = xtc_p;
     if (!t && !(t = xtc_make())) return -1;
+    if (!t->keeps && !xtb_join(t)) return -1;
     if (!xh_try_clear_live(c)) return ERROR_INVALID_PARAMETER;
     while (t->nbig == XTB_N || t->big_bytes + sz > XTB_BYTES) {
         xtb_chunk b = xtb_remove(t, 0);
         if (b.h != h || b.gen != h->gen) { xtb_give(b); continue; }
         xh_held taken = xh_enter(h);
-        xh_put(h, b.c);
+        xh_clear_inuse_for_release(b.c); xh_release(h, b.c);
         xh_leave(h, taken);
     }
+    tt_nosuspend_enter();
     t->big[t->nbig++] = { c, h, sz, h->gen };
     t->big_bytes += sz;
+    tt_nosuspend_leave();
     return 0;
 }
 /* the ones of h that this thread has, back into the bins (lock held): whether there were any */
@@ -944,7 +961,8 @@ static bool xtb_drain(xheap *h)
     bool any = false;
     for (unsigned i = t ? t->nbig : 0; i--; )
         if (t->big[i].h == h && t->big[i].gen == h->gen) {
-            xh_put(h, xtb_remove(t, i).c);
+            xchunk *c = xtb_remove(t, i).c;
+            xh_clear_inuse_for_release(c); xh_release(h, c);
             any = true;
         }
     return any;
@@ -956,11 +974,9 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     xh_held taken = xh_enter(h);
     xchunk *c = NULL;
     bool fresh = false;
-    h->nlive++;
-    if (__builtin_expect(h->shrinking, 0)) { h->shrinking = false; __atomic_store_n(&h->nocache, h->fixed, __ATOMIC_RELAXED); }
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--; h->fast_bytes -= xh_csize(c);
+        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--;
         xh_revive(c, n);
         xh_leave(h, taken);
         if (fresh_out) *fresh_out = false;
@@ -990,14 +1006,14 @@ search:
         if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
         if (!c) { c = xh_grow(h, need, &fresh); from_bin = XNBINS; }
     }
-    if (!c) { h->nlive--; xh_leave(h, taken); return NULL; }
+    if (!c) { xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
             h->bins[from_bin] = NULL;
             h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
         }
         c = xh_grow(h, need, &fresh);
-        if (!c || !xh_unlink(h, c)) { h->nlive--; xh_leave(h, taken); return NULL; }
+        if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
     size_t csz = xh_csize(c);
@@ -1021,7 +1037,7 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero, size_t room = 0)
         t->bin[need >> XSHIFT] = xh_fast_next(c); t->n[need >> XSHIFT]--; t->total--;
         p = (uint8_t *)c + XHDR;
         xh_revive(c, n);
-    } else if (need >= XTB_MIN && need <= XFIXED_MAX && (c = xtb_take(h, need, n))) {
+    } else if (need >= XTB_MIN && need <= XFIXED_MAX && __atomic_load_n(&h->waits, __ATOMIC_RELAXED) >= XTB_WAITS && (c = xtb_take(h, need, n))) {
         p = (uint8_t *)c + XHDR;
     } else {
         if (!(c = xh_take(h, need, n, &fresh, room))) return NULL;
@@ -1109,20 +1125,7 @@ static void xh_consolidate(xheap *h)
             n = xh_fast_next(c); h->nfast--; xh_clear_inuse_for_release(c); xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
-    h->nfast = 0; h->fast_bytes = 0;
-}
-/* After a free (lock held). More than 1 MiB in the fast lists goes into the bins, so that segments that are empty go back (bug: all
- * that a program had freed stayed). From then on until the next allocation nothing stays in this thread's cache, and it happens
- * again when more chunks are in the lists than in use: the last few would keep a segment each */
-static const size_t XFAST_KEEP = (size_t)1 << 20;
-static __attribute__((noinline, cold)) void xh_shrink(xheap *h)
-{
-    if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
-    if (h->fast_bytes <= XFAST_KEEP && h->nfast <= h->nlive) return;
-    xtc_drain(h);
-    xh_consolidate(h);
-    h->shrinking = h->seg0.next && (h->seg0.next != h->spare || h->seg0.next->next);
-    __atomic_store_n(&h->nocache, h->fixed || h->shrinking, __ATOMIC_RELAXED);
+    h->nfast = 0;
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
@@ -1132,8 +1135,9 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
-    xh_put(h, c, !(h->flags & 1));
-    if (__builtin_expect(h->shrinking || h->fast_bytes > XFAST_KEEP, 0)) xh_shrink(h);
+    size_t sz = xh_csize(c);
+    if (sz < XFAST_MAX && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
+    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
     xh_leave(h, taken);
     return 0;
 }
@@ -1213,14 +1217,14 @@ static inline DWORD xh_free(void *p)
     if (__builtin_expect(!h, 0)) return ERROR_INVALID_PARAMETER;
     size_t sz = xh_csize(c);
     xh_tcache *t;
-    if (sz < XALIGN * XTC_CLASSES && !__atomic_load_n(&h->nocache, __ATOMIC_RELAXED) && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
+    if (sz < XALIGN * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
         && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[sz >> XSHIFT] < xtc_cap(sz)) {
         if (__builtin_expect(!xh_try_clear_live(c), 0))
             return ERROR_INVALID_PARAMETER;
         xh_fast_next(c) = t->bin[sz >> XSHIFT]; t->bin[sz >> XSHIFT] = c; t->n[sz >> XSHIFT]++; t->total++; t->misses = 0;
         return 0;
     }
-    if (sz >= XTB_MIN)
+    if (sz >= XTB_MIN && __atomic_load_n(&h->waits, __ATOMIC_RELAXED) >= XTB_WAITS)
         if (int e = xtb_put(h, c, sz); e >= 0) return (DWORD)e;
     return xh_free_locked(h, c, p);
 }
@@ -1273,7 +1277,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
             size_t k = xh_csize(nx) >> XSHIFT;
             if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
-                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_put(h, nx, false); break; }
+                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
             if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
             if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->nfast || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
@@ -2551,7 +2555,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     /* Windows RtlCreateHeap strips HEAP_TAIL_CHECKING_ENABLED (0x20), HEAP_FREE_CHECKING_ENABLED (0x40),
      * and HEAP_SHARED (0x04000000) unless enabled by NtGlobalFlag. */
     h->flags = (flags & ~0x04000060u) | dbg_flags;
-    h->fixed = h->nocache = maximum != 0 && !ext_base;
+    h->fixed = maximum != 0 && !ext_base;
     h->is_process = is_process;
     h->external_base = ext_base != nullptr;
     h->commit_routine = commit_fn;
@@ -3603,7 +3607,17 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
     bool is_lfh = false;
     if (!local.lpData) {
         /* Drain calling thread's xheap cache directly under h->lock so freshly freed blocks coalesce cleanly. */
-        xtc_drain(h);
+        if (xh_tcache *t = xtc_for(h); t && t->total) {
+            for (int i = 0; i < XTC_CLASSES; i++) {
+                for (xchunk *c = t->bin[i], *n; c; c = n) {
+                    n = xh_fast_next(c);
+                    xh_clear_inuse_for_release(c);
+                    xh_release(h, c);
+                }
+                t->bin[i] = NULL; t->n[i] = 0;
+            }
+            t->total = 0;
+        }
         xtb_drain(h);
         if (lfh_tcache *tc = lfh_tc_have(h)) lfh_tc_flush(h, tc, false, true);   /* its never-used slots are no blocks */
         xh_consolidate(h);
@@ -4473,6 +4487,17 @@ static bool mem_probe_fault(const void *p, size_t n, bool write, NTSTATUS *st_ou
  * it cannot grow in place). Size 0 with LMEM_MOVEABLE discards an unlocked block.
  * A fixed block without LMEM_MOVEABLE is resized in place only (ERROR_NOT_ENOUGH_MEMORY when it
  * cannot grow in place, leaving the original block intact); with LMEM_MOVEABLE it may relocate. */
+static NTSTATUS mem_fault_status(void) { return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION; }
+/* heap_zero_grown inside the no-suspend region of tt_LocalReAlloc: false and the fault, when the program protected a page */
+static bool mem_zero_grown(void *p, size_t old, size_t n, NTSTATUS *st, const void **addr)
+{
+    size_t done = 0;
+    tt_peek_fault_vm = 0;
+    if (n <= old || tt_poke_zero((uint8_t *)p + old, heap_written_end(p, old, n) - old, &done)) return true;
+    *st = mem_fault_status();
+    *addr = (const uint8_t *)p + old + done;
+    return false;
+}
 static void *mem_block_realloc(void *p, size_t n, bool zero, bool in_place)
 {
     bool z = zero || tt_proton_heap_zero;
@@ -4525,7 +4550,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 tt_peek_fault_vm = 0;
                 heap_kind k = heap_classify(old);
                 if (k == HEAP_NOACCESS) {
-                    fault_st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+                    fault_st = mem_fault_status();
                     fault_addr = (const size_t *)old - 1;
                 } else if (k == HEAP_BAD) {
                     err = ERROR_INVALID_HANDLE;
@@ -4538,14 +4563,15 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         bool can_inplace = in_place ? (n <= s->cap)
                                                     : (n <= s->cap && !(s->cap > 256 && n * 4 < s->cap));
                         if (can_inplace) {
-                            if (!mem_probe_fault((const size_t *)old - 2, sizeof(size_t), true, &fault_st, &fault_addr) ||
-                                (z && n > old_sz && !mem_probe_fault((const uint8_t *)old + old_sz, n - old_sz, true, &fault_st, &fault_addr))) {
+                            if (!mem_probe_fault((const size_t *)old - 2, sizeof(size_t), true, &fault_st, &fault_addr)) {
                                 fault_write = true;
                             } else {
-                                heap_user_info_detach_inline(old);
-                                ((size_t *)old)[-2] = n;
-                                if (z) heap_zero_grown(old, old_sz, n);
-                                resized_in_place = true;
+                                heap_user_info_detach_inline(old);   /* (it reads what the zeros go over) */
+                                if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
+                                    fault_write = true;
+                                } else if (!tt_poke((size_t *)old - 2, n)) {
+                                    fault_st = mem_fault_status(); fault_addr = (const size_t *)old - 2; fault_write = true;
+                                } else resized_in_place = true;
                             }
                         } else if (in_place) {
                             err = ERROR_NOT_ENOUGH_MEMORY;
@@ -4569,13 +4595,10 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         if (!hdr_ok) {
                             fault_write = true;
                         } else if (heap_resize_in_place(old, n, !in_place)) {
-                            if (z && n > old_sz && !mem_probe_fault((const uint8_t *)old + old_sz, heap_written_end(old, old_sz, n) - old_sz, true, &fault_st, &fault_addr)) {
+                            if (z && !mem_zero_grown(old, old_sz, n, &fault_st, &fault_addr)) {
                                 fault_write = true;
                                 tt_heap_resize_in_place(old, old_sz);
-                            } else {
-                                if (z) heap_zero_grown(old, old_sz, n);
-                                resized_in_place = true;
-                            }
+                            } else resized_in_place = true;
                         } else if (in_place) {
                             err = ERROR_NOT_ENOUGH_MEMORY;
                         } else {
@@ -4602,7 +4625,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         size_t done = 0;
                         tt_peek_fault_vm = 0;
                         if (!tt_poke_copy(np, old, cp, &done)) {
-                            fault_st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+                            fault_st = mem_fault_status();
                             fault_addr = (const uint8_t *)old + done;
                             tt_heap_free(np); np = NULL;
                         } else if (z) heap_zero_grown(np, old_sz, n);
@@ -4864,8 +4887,8 @@ bool tt_global_owned_size(const void *p, size_t *n)
 
 /* test hook (TITANIA_TEST_HOOKS=1, test_heap_threads_1440.exe). 0: how often calls took a lock on the heap's small blocks
  * since it was made, 1: how often a thread gave up its cache of a private heap for another heap, 2: how often one looked
- * whether the heaps of its caches are still there (both from the first question on), 3: how often calls took the
- * heap's lock, 4: how often one had to wait for it (counted up to 64) */
+ * whether the heaps of its caches are still there (both from the first question on), 3: how many
+ * larger chunks this thread keeps, 4: how often one had to wait for it (counted up to 64) */
 static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
 {
     xheap *x = xheap_lookup(h);
@@ -4873,7 +4896,8 @@ static WINAPI LONGLONG tt_TitaniaHeapTest(HANDLE h, int op)
     if (op == 1 || op == 2) lfh_tc_counts = true;
     if (op == 1 || op == 2) return __atomic_load_n(op == 1 ? &lfh_tc_evictions : &lfh_tc_looks, __ATOMIC_RELAXED);
     if (!x || (op && op != 3 && op != 4)) return -1;
-    if (op) return __atomic_load_n(op == 3 ? &x->nlocks : &x->waits, __ATOMIC_RELAXED);
+    if (op == 3) return xtc_p ? xtc_p->nbig : 0;
+    if (op == 4) return __atomic_load_n(&x->waits, __ATOMIC_RELAXED);
     if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE))
         for (lfh_class &c : lfh->cls) { pthread_mutex_lock(&c.lock); n += c.nlocks; pthread_mutex_unlock(&c.lock); }
     return n;
