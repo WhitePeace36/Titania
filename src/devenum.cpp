@@ -7282,7 +7282,7 @@ std::vector<Notif *> notifs;
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
 uintptr_t next_devnotify_id = DEVNOTIFY_ID_BASE;   /* atomic; +4 per registration, eliminates raw-ptr ABA */
 DWORD watcher_tid;            /* atomic */
-bool watcher_started;
+bool watcher_started;         /* atomic */
 pthread_once_t baseline_once = PTHREAD_ONCE_INIT;
 int kick_fd = -1;             /* atomic: written by tt_devenum_kick, read by the watcher */
 
@@ -7820,28 +7820,30 @@ WINAPI DWORD watcher(void *)
     close(in);
     return 0;
 }
-void ensure_watcher_locked()
+/* (called without notif_lock) */
+void ensure_watcher()
 {
-    if (!watcher_started) {
-        watcher_started = true;
-        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        __atomic_store_n(&kick_fd, fd, __ATOMIC_RELEASE);
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        auto pCt = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-        auto pCh = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        HANDLE t = pCt ? pCt(NULL, 0, watcher, NULL, 0, NULL) : NULL;
-        if (t && pCh) pCh(t);
+    if (__atomic_load_n(&watcher_started, __ATOMIC_ACQUIRE)) return;
+    tt_nosuspend_enter();   /* a caller terminated in here would leave the flag without a thread */
+    if (!__atomic_exchange_n(&watcher_started, true, __ATOMIC_ACQ_REL)) {
+        if (__atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE) < 0) __atomic_store_n(&kick_fd, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
+        DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+        HANDLE t = tt_thread_create_internal(0, watcher, nullptr, 0, nullptr, &err);
+        if (t) tt_handle_close(t);
+        else __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);   /* the next call tries again */
     }
+    tt_nosuspend_leave();
 }
 Notif *add_notif(Notif *n)
 {
     /* Run baseline() exactly once before any registration is added or watcher starts so concurrent
      * first callers cannot race and clobber n.notified after watcher begins. */
     pthread_once(&baseline_once, [] { baseline(); });
-    tt::ScopedLock l(notif_lock);
-    notifs.push_back(n);
-    ensure_watcher_locked();
+    {
+        tt::ScopedLock l(notif_lock);
+        notifs.push_back(n);
+    }
+    ensure_watcher();
     return n;
 }
 bool remove_notif(Notif *n)
@@ -8150,8 +8152,7 @@ void tt_devnotify_window_destroyed(HWND hwnd)
 void tt_devnotify_ensure_watcher(void)
 {
     pthread_once(&baseline_once, [] { baseline(); });
-    tt::ScopedLock l(notif_lock);
-    ensure_watcher_locked();
+    ensure_watcher();
 }
 
 /* monitors changed: let the watcher rescan and notify (callable from native threads) */
