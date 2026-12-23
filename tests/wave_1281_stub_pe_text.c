@@ -153,6 +153,10 @@ static void check_stub_pe(const WCHAR *path, int expect_pe64, int expect_dll, WO
             }
         }
 
+        if (fh->NumberOfSections == 2)   /* the headers' own numbers fit each other */
+            CHECK(size_of_image == ((sec[1].VirtualAddress + sec[1].Misc.VirtualSize + 0xFFFu) & ~0xFFFu),
+                  "%ls SizeOfImage=%#lx, sections end at %#lx", path, (unsigned long)size_of_image,
+                  (unsigned long)(sec[1].VirtualAddress + sec[1].Misc.VirtualSize));
         CHECK(size_of_image >= 0x3000 && (size_of_image & 0xFFFu) == 0,
               "%ls SizeOfImage=%#lx invalid", path, (unsigned long)size_of_image);
         CHECK(subsys == expect_subsys, "%ls Subsystem=%u want %u", path, subsys, expect_subsys);
@@ -196,8 +200,9 @@ static void check_stub_pe(const WCHAR *path, int expect_pe64, int expect_dll, WO
     }
 }
 
-static void read_disk_pe_meta(const WCHAR *path, ULONG *checksum, ULONG *timestamp)
+static void read_disk_pe_meta(const WCHAR *path, ULONG *checksum, ULONG *timestamp, ULONG *image_size)
 {
+    *image_size = 0;
     *checksum = 0;
     *timestamp = 0;
     HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -210,10 +215,43 @@ static void read_disk_pe_meta(const WCHAR *path, ULONG *checksum, ULONG *timesta
         if (lfa >= 0x40 && lfa + 0x60 <= rd && memcmp(hdr + lfa, "PE\0\0", 4) == 0) {
             *timestamp = *(const DWORD *)(hdr + lfa + 8);
             *checksum  = *(const DWORD *)(hdr + lfa + 24 + 64);
+            *image_size = *(const DWORD *)(hdr + lfa + 24 + 56);
         }
     }
     CloseHandle(hf);
 }
+
+/* dwFileType of the version resource, 0: none */
+static DWORD disk_file_type(const WCHAR *path)
+{
+    DWORD hnd = 0, type = 0, vsz = pGetFileVersionInfoSizeW(path, &hnd);
+    void *vbuf = vsz ? malloc(vsz) : NULL;
+    VS_FIXEDFILEINFO *ffi = NULL;
+    UINT len = 0;
+    if (vbuf && pGetFileVersionInfoW(path, 0, vsz, vbuf) && pVerQueryValueW(vbuf, L"\\", (void **)&ffi, &len) && len >= sizeof *ffi)
+        type = ffi->dwFileType;
+    free(vbuf);
+    return type;
+}
+
+/* The paths as Windows 11 26100 spells them in class 77 (own-tests run5, x64-0.json and x86-0.json, the output of the
+ * TimeDateStamp check of this file, which names every module) */
+static const char *const win_paths[] = {
+    "\\SystemRoot\\system32\\ntoskrnl.exe", "\\SystemRoot\\system32\\hal.dll", "\\SystemRoot\\system32\\kd.dll",
+    "\\SystemRoot\\System32\\drivers\\CLFS.SYS", "\\SystemRoot\\system32\\CI.dll", "\\SystemRoot\\System32\\drivers\\cng.sys",
+    "\\SystemRoot\\System32\\drivers\\ksecdd.sys", "\\SystemRoot\\system32\\drivers\\Wdf01000.sys",
+    "\\SystemRoot\\System32\\drivers\\ACPI.sys", "\\SystemRoot\\System32\\drivers\\pci.sys",
+    "\\SystemRoot\\System32\\drivers\\volmgr.sys", "\\SystemRoot\\System32\\drivers\\mountmgr.sys",
+    "\\SystemRoot\\System32\\drivers\\partmgr.sys", "\\SystemRoot\\System32\\drivers\\CLASSPNP.SYS",
+    "\\SystemRoot\\System32\\drivers\\disk.sys", "\\SystemRoot\\System32\\Drivers\\Ntfs.sys",
+    "\\SystemRoot\\System32\\Drivers\\Null.SYS", "\\SystemRoot\\System32\\drivers\\condrv.sys",
+    "\\SystemRoot\\System32\\Drivers\\Npfs.SYS", "\\SystemRoot\\System32\\Drivers\\Msfs.SYS",
+    "\\SystemRoot\\System32\\Drivers\\mup.sys", "\\SystemRoot\\System32\\drivers\\FLTMGR.SYS",
+    "\\SystemRoot\\system32\\DRIVERS\\NDIS.SYS", "\\SystemRoot\\System32\\drivers\\tcpip.sys",
+    "\\SystemRoot\\system32\\drivers\\nsiproxy.sys", "\\SystemRoot\\system32\\drivers\\afd.sys",
+    "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys", "\\SystemRoot\\System32\\win32k.sys",
+    "\\SystemRoot\\System32\\win32kbase.sys", "\\SystemRoot\\System32\\win32kfull.sys",
+};
 
 static void test_sysinfo_ex_parity(void)
 {
@@ -248,7 +286,15 @@ static void test_sysinfo_ex_parity(void)
                       "mod[%lu] cls=77 ImageBase mismatch", (unsigned long)idx);
             }
             CHECK(ex->ImageChecksum != 0, "cls=77[%lu] %s ImageChecksum is 0", (unsigned long)idx, ex->BaseInfo.FullPathName);
-            CHECK(ex->TimeDateStamp != 0, "cls=77[%lu] %s TimeDateStamp is 0", (unsigned long)idx, ex->BaseInfo.FullPathName);
+            /* Windows 11 26100 gives 0 for every module (own-tests run5, classified.tsv wave_1281_stub_pe_text.c:251 and :267) */
+            CHECK(ex->TimeDateStamp == 0, "cls=77[%lu] %s TimeDateStamp=%#lx want 0",
+                  (unsigned long)idx, ex->BaseInfo.FullPathName, (unsigned long)ex->TimeDateStamp);
+            int spelled = 0;
+            for (size_t k = 0; k < sizeof win_paths / sizeof win_paths[0]; k++) spelled |= !strcmp(win_paths[k], ex->BaseInfo.FullPathName);
+            CHECK(spelled, "cls=77[%lu] '%s' is not how Windows spells it", (unsigned long)idx, ex->BaseInfo.FullPathName);
+            if (idx < m11->NumberOfModules)
+                CHECK(!strcmp(m11->Modules[idx].FullPathName, ex->BaseInfo.FullPathName), "mod[%lu] cls=11 '%s' != cls=77 '%s'",
+                      (unsigned long)idx, m11->Modules[idx].FullPathName, ex->BaseInfo.FullPathName);
 
             if (_strnicmp(ex->BaseInfo.FullPathName, "\\SystemRoot\\", 12) == 0) {
                 const char *rel = ex->BaseInfo.FullPathName + 12;
@@ -259,13 +305,18 @@ static void test_sysinfo_ex_parity(void)
                 else
 #endif
                     swprintf(wpath, MAX_PATH, L"C:\\Windows\\%hs", rel);
-                ULONG dsum = 0, dts = 0;
-                read_disk_pe_meta(wpath, &dsum, &dts);
+                ULONG dsum = 0, dts = 0, dsize = 0;
+                read_disk_pe_meta(wpath, &dsum, &dts, &dsize);
+                CHECK(dsize != 0 && ex->BaseInfo.ImageSize == dsize && idx < m11->NumberOfModules && m11->Modules[idx].ImageSize == dsize,
+                      "mod[%lu] %ls ImageSize=%#lx != SizeOfImage on disk=%#lx",
+                      (unsigned long)idx, wpath, (unsigned long)ex->BaseInfo.ImageSize, (unsigned long)dsize);
+                if (!_stricmp(rel + strlen(rel) - 4, ".sys"))
+                    CHECK(disk_file_type(wpath) == VFT_DRV, "%ls dwFileType=%lu want 3 (VFT_DRV)", wpath, (unsigned long)disk_file_type(wpath));
                 CHECK(dsum != 0 && ex->ImageChecksum == dsum,
                       "cls=77[%lu] %ls ImageChecksum=%#lx != disk=%#lx",
                       (unsigned long)idx, wpath, (unsigned long)ex->ImageChecksum, (unsigned long)dsum);
-                CHECK(dts != 0 && ex->TimeDateStamp == dts,
-                      "cls=77[%lu] %ls TimeDateStamp=%#lx != disk=%#lx",
+                CHECK(dts != 0 && ex->TimeDateStamp == 0,
+                      "cls=77[%lu] %ls TimeDateStamp=%#lx want 0, disk=%#lx want not 0",
                       (unsigned long)idx, wpath, (unsigned long)ex->TimeDateStamp, (unsigned long)dts);
             }
             off += nxt;
