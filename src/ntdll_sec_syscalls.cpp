@@ -540,13 +540,9 @@ bool sid_read_checked(const void *p, std::vector<BYTE> &out, NTSTATUS *pst)
 {
     out.clear();
     if (!p) { if (pst) *pst = (NTSTATUS)ST_INVALID_SID_S; return false; }
-    if (!probe_sid_read(p, pst)) return false;
-    BYTE hdr[8];
-    memcpy(hdr, p, 8);
-    if (hdr[0] != 1 || hdr[1] > 15) { if (pst) *pst = (NTSTATUS)ST_INVALID_SID_S; return false; }
-    size_t len = 8u + (size_t)hdr[1] * 4u;
-    out.resize(len);
-    memcpy(out.data(), p, len);
+    sid_buf sb;
+    if (!sid_copy(sb, p, pst)) { if (pst && !*pst) *pst = (NTSTATUS)ST_INVALID_SID_S; return false; }
+    out.assign(sb.b, sb.b + sid_len(sb.b));
     return true;
 }
 
