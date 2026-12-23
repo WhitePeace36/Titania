@@ -2,16 +2,18 @@
 # The Steam compatibility tool (packaging/steam): make steam-tool's directory, its .vdf files, the
 # `proton` entry point's verbs and environment (with a stand-in runtime that reports what it got),
 # install/uninstall into a scratch compatibilitytools.d, and a real program run through the tool.
-# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steam_tool.sh [build-dir]. Prints STEAM TOOL OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steam_tool.sh [build-dir [CASE...]] (no case: all).
+# Prints STEAM TOOL OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-B=${1:-build}
+CASES="package names entry prefixes environment waits installs make_install real"
+B=${1:-build}; [ $# = 0 ] || shift
 case $B in /*) ;; *) B=$PWD/$B ;; esac
-T=$(mktemp -d) || exit 1
-trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d "$B/steam-tool-test.XXXXXX") || exit 1   # (beside the runtimes: their copies are clones there, in /tmp 1.6 GB of memory)
+trap 'rm_prefixes "$B/titania" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
-export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST=0
+export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST=0 DEPS_STANDIN=$T/deps PARTIAL=$T/partial
 unset TITANIA_SHORTCUTS TITANIA_PREFIX TITANIA_LOG PROTON_LOG UMU_ID PROTON_DISABLE_LSTEAMCLIENT STEAM_RUNTIME SteamAppId SteamGameId STEAM_COMPAT_SHADER_PATH DXVK_SHADER_CACHE_PATH DXVK_STATE_CACHE_PATH VKD3D_SHADER_CACHE_PATH MESA_SHADER_CACHE_MAX_SIZE __GL_SHADER_DISK_CACHE_SKIP_CLEANUP __GL_SHADER_DISK_CACHE_SIZE __GL_SHADER_DISK_CACHE_PATH
 mkdir -p "$HOME"
 B32=${B%/build}/build32
@@ -20,7 +22,7 @@ B32=${B%/build}/build32
 for f in "$B/titania" "$B32/titania"; do
     [ -f "$f" ] && readelf -d "$f" | grep -qE 'NEEDED.*\[lib(xkbcommon|ssl|crypto)\.so' && export ALLOW_PARTIAL=1
 done
-st() { BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
+st() { BUILD=$B BUILD32=$B32 DEPS=$DEPS_STANDIN VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 
 # stand-ins for make deps
 for f in dxvk/x64/d3d11.dll dxvk/x32/d3d11.dll vkd3d-proton/x64/d3d12.dll vkd3d-proton/x86/d3d12.dll dxvk-nvapi/x64/nvapi64.dll dxvk-nvapi/x32/nvapi.dll dxvk-nvapi/LICENSE; do
@@ -37,30 +39,7 @@ for f in vkd3d/x64/VERSION vkd3d/x86/VERSION vkd3d/x64/.stamp ffmpeg/x86_64/VERS
 done
 mkdir -p "$T/partial" && command cp -a "$T/deps/dxvk" "$T/deps/vkd3d-proton" "$T/partial/"
 
-st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
-P=$T/out/Titania-9.9-test
-ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "$P/compatibilitytool.vdf" ] && [ -f "$P/toolmanifest.vdf" ] &&
-    [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
-    [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
 same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %d:%i "$1")" = "$(stat -c %d:%i "$2")" ]; }
-ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
-[ -x "$B32/titania" ] && ck "i386/wine-preloader is a hard link of the stripped 32-bit runtime (32-bit EOS bootstrapper)" 'same "$P/titania/i386/titania" "$P/titania/i386/wine-preloader"'
-[ -x "$B32/titania" ] && ck "i386/wine64-preloader is a hard link of the stripped 64-bit runtime (a 32-bit EOS bootstrapper's 64-bit game)" 'same "$P/titania/x86_64/titania" "$P/titania/i386/wine64-preloader"'
-ck "dxvk-nvapi packaged with its licence" '[ -f "$P/titania/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$P/titania/dxvk-nvapi/x32/nvapi.dll" ] && [ -f "$P/titania/dxvk-nvapi/LICENSE" ]'
-ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
-ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
-ck "vkd3d, 64-bit FFmpeg, lib, fonts, lsteamclient, licences and VERSIONS packaged, no build stamps" '[ -f "$P/titania/vkd3d/x64/VERSION" ] &&
-    [ -f "$P/titania/vkd3d/x86/VERSION" ] && [ ! -e "$P/titania/vkd3d/x64/.stamp" ] && [ -f "$P/titania/ffmpeg/x86_64/COPYING.GPLv2" ] &&
-    [ -f "$P/titania/lib/x86_64/standin.so" ] && [ -f "$P/titania/lib/i386/standin.so" ] && [ -f "$P/titania/lib/LICENSE.icu" ] &&
-    [ -f "$P/titania/fonts/LICENSE" ] && [ -f "$P/titania/lsteamclient/x86_64-windows/standin.dll" ] && [ -f "$P/titania/LICENSE.openssl" ] &&
-    [ "$(cat "$P/VERSIONS")" = "DXVK test" ]'
-ck "build-time parts of deps/ not packaged (static OpenSSL, headers)" '[ ! -e "$P/titania/openssl" ] && [ ! -e "$P/titania/include" ]'
-ck "deps/ without all components refused (ALLOW_PARTIAL=1 needed)" '! BUILD=$B DEPS=$T/partial ALLOW_PARTIAL=0 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" 2>"$T/part.err" &&
-    grep -q "lacks vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts lsteamclient/LICENSE: run make deps" "$T/part.err" &&
-    [ ! -e "$T/part/Titania-9.9-part" ] && [ ! -e "$T/part/.Titania-9.9-part.tmp" ]'
-ck "ALLOW_PARTIAL=1 packages a partial deps/" 'BUILD=$B DEPS=$T/partial ALLOW_PARTIAL=1 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" >/dev/null 2>&1 &&
-    [ -f "$T/part/Titania-9.9-part/titania/dxvk/x64/d3d11.dll" ] && [ ! -e "$T/part/Titania-9.9-part/titania/fonts" ]'
-if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
 
 # .vdf syntax: KeyValues text (quoted tokens, braces, // comments), balanced, and the keys Steam reads
 vdf_ok() {   # file: prints key=value pairs as path/key=value, fails on a syntax error
@@ -80,6 +59,39 @@ vdf_ok() {   # file: prints key=value pairs as path/key=value, fails on a syntax
         if (key == "") key = substr(t, 2); else { p = ""; for (i = 1; i <= d; i++) p = p path[i] "/"; print p key "=" substr(t, 2); key = "" } } }
     END { if (bad || d != 0 || key != "") exit 1 }' "$1"
 }
+
+# pack: the package $P of the real runtimes. small: one of small stand-ins
+pack() {
+st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
+P=$T/out/Titania-9.9-test
+}
+
+small() {
+# The packages below are made of small stand-ins for the runtimes (which are 100 to 800 MB): they check names, files, links and refusals
+SB=$T/small/build SB32=$T/small/build32; mkdir -p "$SB" "$SB32"
+for f in "$SB/titania" "$SB/ntdll.so" "$SB32/titania" "$SB32/ntdll.so"; do command cp "$(command -v sleep)" "$f"; done
+ck "a package of the stand-ins" 'BUILD=$SB BUILD32=$SB32 DEPS=$DEPS_STANDIN VERSION=9.9-test sh packaging/steam/build.sh build "$T/small/steam" >"$T/build.log" 2>&1 || { cat "$T/build.log"; false; }'
+SMALL=$T/small/steam
+}
+
+package() {
+pack
+ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "$P/compatibilitytool.vdf" ] && [ -f "$P/toolmanifest.vdf" ] &&
+    [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
+    [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
+ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
+[ -x "$B32/titania" ] && ck "i386/wine-preloader is a hard link of the stripped 32-bit runtime (32-bit EOS bootstrapper)" 'same "$P/titania/i386/titania" "$P/titania/i386/wine-preloader"'
+[ -x "$B32/titania" ] && ck "i386/wine64-preloader is a hard link of the stripped 64-bit runtime (a 32-bit EOS bootstrapper's 64-bit game)" 'same "$P/titania/x86_64/titania" "$P/titania/i386/wine64-preloader"'
+ck "dxvk-nvapi packaged with its licence" '[ -f "$P/titania/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$P/titania/dxvk-nvapi/x32/nvapi.dll" ] && [ -f "$P/titania/dxvk-nvapi/LICENSE" ]'
+ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
+ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
+ck "vkd3d, 64-bit FFmpeg, lib, fonts, lsteamclient, licences and VERSIONS packaged, no build stamps" '[ -f "$P/titania/vkd3d/x64/VERSION" ] &&
+    [ -f "$P/titania/vkd3d/x86/VERSION" ] && [ ! -e "$P/titania/vkd3d/x64/.stamp" ] && [ -f "$P/titania/ffmpeg/x86_64/COPYING.GPLv2" ] &&
+    [ -f "$P/titania/lib/x86_64/standin.so" ] && [ -f "$P/titania/lib/i386/standin.so" ] && [ -f "$P/titania/lib/LICENSE.icu" ] &&
+    [ -f "$P/titania/fonts/LICENSE" ] && [ -f "$P/titania/lsteamclient/x86_64-windows/standin.dll" ] && [ -f "$P/titania/LICENSE.openssl" ] &&
+    [ "$(cat "$P/VERSIONS")" = "DXVK test" ]'
+ck "build-time parts of deps/ not packaged (static OpenSSL, headers)" '[ ! -e "$P/titania/openssl" ] && [ ! -e "$P/titania/include" ]'
+if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
 ck "compatibilitytool.vdf parses" 'vdf_ok "$P/compatibilitytool.vdf" >"$T/ct"'
 ck "compatibilitytool.vdf: internal name, install_path ., display name, windows->linux" '
     grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/install_path=." "$T/ct" &&
@@ -92,40 +104,53 @@ ck "toolmanifest.vdf: /proton %verb%, layer proton, no runtime requirement (nati
     grep -qx "manifest/compatmanager_layer_name=proton" "$T/tm" && ! grep -q require_tool_appid "$T/tm"'
 printf '"a"\n{\n "b" "c"\n' >"$T/bad.vdf"
 ck "vdf checker rejects an unbalanced file" '! vdf_ok "$T/bad.vdf" >/dev/null'
+}
 
+names() {
+small
+ck "deps/ without all components refused (ALLOW_PARTIAL=1 needed)" '! BUILD=$SB DEPS=$PARTIAL ALLOW_PARTIAL=0 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" 2>"$T/part.err" &&
+    grep -q "lacks vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts lsteamclient/LICENSE: run make deps" "$T/part.err" &&
+    [ ! -e "$T/part/Titania-9.9-part" ] && [ ! -e "$T/part/.Titania-9.9-part.tmp" ]'
+ck "ALLOW_PARTIAL=1 packages a partial deps/" 'BUILD=$SB DEPS=$PARTIAL ALLOW_PARTIAL=1 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" >/dev/null 2>&1 &&
+    [ -f "$T/part/Titania-9.9-part/titania/dxvk/x64/d3d11.dll" ] && [ ! -e "$T/part/Titania-9.9-part/titania/fonts" ]'
 # bad names and versions are refused before anything is written
-ck "VERSION with a slash refused" '! BUILD=$B VERSION=a/b sh packaging/steam/build.sh build "$T/out" 2>/dev/null && [ ! -e "$T/out/Titania-a" ]'
-ck "DISPLAY_NAME with a quote refused" '! BUILD=$B VERSION=1 DISPLAY_NAME="x\"y" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
-ck "DISPLAY_NAME with a newline refused" '! BUILD=$B VERSION=1 DISPLAY_NAME="$(printf "a\nb")" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
+ck "VERSION with a slash refused" '! BUILD=$SB VERSION=a/b sh packaging/steam/build.sh build "$T/out" 2>/dev/null && [ ! -e "$T/out/Titania-a" ]'
+ck "DISPLAY_NAME with a quote refused" '! BUILD=$SB VERSION=1 DISPLAY_NAME="x\"y" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
+ck "DISPLAY_NAME with a newline refused" '! BUILD=$SB VERSION=1 DISPLAY_NAME="$(printf "a\nb")" sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
 # bug (review F8): DISPLAY_NAME went through sed, where & and | are special
-ck "DISPLAY_NAME with & and | written literally" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-amp DISPLAY_NAME="A & B | C" sh packaging/steam/build.sh build "$T/amp" >/dev/null 2>&1 &&
+ck "DISPLAY_NAME with & and | written literally" 'BUILD=$SB BUILD32=$SB32 DEPS=$DEPS_STANDIN VERSION=9.9-amp DISPLAY_NAME="A & B | C" sh packaging/steam/build.sh build "$T/amp" >/dev/null 2>&1 &&
     vdf_ok "$T/amp/Titania-9.9-amp/compatibilitytool.vdf" | grep -qx "compatibilitytools/compat_tools/Titania-9.9-amp/display_name=A & B | C"'
 # bug (review F9): a relative $0 with CDPATH set made cd print the directory into $top / $tool
 # maintainer request: Steam's menu showed only "Titania" for every installed Titania-<version> directory
-ck "display name carries version and commit (VERSION x-g<hex>)" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=1.2.3-gabc1234 sh packaging/steam/build.sh build "$T/ver" >/dev/null 2>&1 &&
+ck "display name carries version and commit (VERSION x-g<hex>)" 'BUILD=$SB BUILD32=$SB32 DEPS=$DEPS_STANDIN VERSION=1.2.3-gabc1234 sh packaging/steam/build.sh build "$T/ver" >/dev/null 2>&1 &&
     vdf_ok "$T/ver/Titania-1.2.3-gabc1234/compatibilitytool.vdf" | grep -qx "compatibilitytools/compat_tools/Titania-1.2.3-gabc1234/display_name=Titania 1.2.3 (gabc1234)"'
-ck "default VERSION: display name matches the tool directory" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps sh packaging/steam/build.sh build "$T/def" >/dev/null 2>&1 &&
+ck "default VERSION: display name matches the tool directory" 'BUILD=$SB BUILD32=$SB32 DEPS=$DEPS_STANDIN sh packaging/steam/build.sh build "$T/def" >/dev/null 2>&1 &&
     d=$(ls "$T/def") && v=${d#Titania-} && case $v in *-g*) want="Titania ${v%-g*} (g${v##*-g})" ;; *) want="Titania $v" ;; esac &&
     vdf_ok "$T/def/$d/compatibilitytool.vdf" | grep -qxF "compatibilitytools/compat_tools/$d/display_name=$want"'
-ck "build.sh with CDPATH and a relative path" '(CDPATH=$PWD BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-cdp sh packaging/steam/build.sh build "$T/cdp" >/dev/null 2>&1) && [ -x "$T/cdp/Titania-9.9-cdp/proton" ]'
+ck "build.sh with CDPATH and a relative path" '(CDPATH=$PWD BUILD=$SB BUILD32=$SB32 DEPS=$DEPS_STANDIN VERSION=9.9-cdp sh packaging/steam/build.sh build "$T/cdp" >/dev/null 2>&1) && [ -x "$T/cdp/Titania-9.9-cdp/proton" ]'
 ck "missing runtime refused" '! BUILD=$T/nothing VERSION=1 sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
+}
 
 # ---- the entry point, with a stand-in runtime that writes its arguments and environment ----
+fake() { small
 F=$T/fake
-command cp -a "$P" "$F"
+command cp -a "$T/small/steam/Titania-9.9-test" "$F"
 cat >"$F/titania/x86_64/titania" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = --native-path ] && exit 2   # as an older runtime: the script's own case-insensitive walk
 out=${FAKE_OUT:?}
 { for a in "$@"; do printf 'arg=%s\n' "$a"; done; env | grep -E '^(TITANIA_|TITANIA32=|PROTON_|LD_LIBRARY_PATH=|PATH=|SteamAppId=|STEAM_COMPAT_|DXVK_|VKD3D_|MESA_|__GL_)' ; } >"$out"
-[ -n "${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
+while [ -n "${FAKE_UNTIL:-}" ] && [ ! -e "$FAKE_UNTIL" ] && [ -d "${FAKE_UNTIL%/*}" ]; do sleep 0.02; done
 exit 7
 EOF
 chmod 755 "$F/titania/x86_64/titania"
 C=$T/compatdata/123
 mkdir -p "$C"
 px() { env STEAM_COMPAT_DATA_PATH="$C" SteamAppId=123 SteamGameId=123 FAKE_OUT=$T/o "$@"; }
+}
 
+entry() {
+fake
 px sh "$F/proton" waitforexitandrun "/games/My Game/game.exe" -arg "two words"; rc=$?
 ck "waitforexitandrun runs the program, exit code passed through" '[ $rc -eq 7 ]'
 ck "Steam waitforexitandrun launches via --builtin steam with program and arguments unchanged after --" '[ "$(grep ^arg= "$T/o" | tr "\n" "|")" = "arg=--builtin|arg=steam|arg=--|arg=/games/My Game/game.exe|arg=-arg|arg=two words|" ]'
@@ -190,6 +215,9 @@ mkdir -p "$C/pfx/drive_c/windows/system32" && : >"$C/pfx/drive_c/windows/system3
 px sh "$F/proton" run 'C:\Windows\System32\TOOL.exe'
 ck "run: Windows-cased path resolved to the prefix's case (script walk)" 'grep -qx "arg=$C/pfx/drive_c/windows/system32/tool.exe" "$T/o"'
 ck "getnativepath: case resolved up to the first missing component" '[ "$(px sh "$F/proton" getnativepath "C:\\WINDOWS\\New Dir\\a")" = "$C/pfx/drive_c/windows/New Dir/a" ]'
+mkdir "$C/pfx/drive_c/many" && (cd "$C/pfx/drive_c/many" && seq -f "File%g.TXT" 3000 | xargs touch); _t=$(date +%s%N)
+ck "getnativepath: a name in a folder of 3000 files (bug: two programs were started for each)" '[ "$(px sh "$F/proton" getnativepath "C:\\many\\fILE2999.txt")" = "$C/pfx/drive_c/many/File2999.TXT" ] &&
+    [ $(( ($(date +%s%N) - _t) / 1000000 )) -lt 2000 ]'
 ck "getnativepath: C: alone" '[ "$(px sh "$F/proton" getnativepath "C:")" = "$C/pfx/drive_c" ]'
 # bug (review F9): CDPATH with a relative $0
 ck "proton with CDPATH and a relative path" '(cd "$T" && CDPATH=$T px sh fake/proton run /x.exe) ; [ $? -eq 7 ]'
@@ -203,7 +231,10 @@ done
 ck "no STEAM_COMPAT_DATA_PATH: fails like Proton" '! env -u STEAM_COMPAT_DATA_PATH FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>/dev/null'
 mkdir -p "$T/broken" && command cp -f "$F/proton" "$T/broken/proton"
 ck "tool directory without the runtime fails" '! px sh "$T/broken/proton" run /x.exe 2>/dev/null'
+}
 
+prefixes() {
+fake
 # an earlier Wine/Proton prefix in pfx is not touched: Titania uses titania-pfx
 W=$T/compatdata/456
 mkdir -p "$W/pfx/drive_c" && printf 'WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n' >"$W/pfx/system.reg"
@@ -219,7 +250,10 @@ env STEAM_COMPAT_DATA_PATH="$V" FAKE_OUT=$T/o sh "$F/proton" run /x.exe 2>"$T/e"
 ck "Titania pfx converted by Proton: warning, titania-pfx" 'grep -qx "TITANIA_PREFIX=$V/titania-pfx" "$T/o" && grep -q "warning: .*converted by Proton" "$T/e" && grep -q "Steam Cloud" "$T/e"'
 px env TITANIA_PREFIX=$T/own sh "$F/proton" run /x.exe
 ck "TITANIA_PREFIX wins" 'grep -qx "TITANIA_PREFIX=$T/own" "$T/o"'
+}
 
+environment() {
+fake
 # Steam outside a container: the host's libraries, not the scout runtime's
 px env STEAM_RUNTIME=$T/steam-runtime LD_LIBRARY_PATH=/scout/lib SYSTEM_LD_LIBRARY_PATH=/host/lib SYSTEM_PATH=/host/bin:/usr/bin sh "$F/proton" run /x.exe
 ck "STEAM_RUNTIME: LD_LIBRARY_PATH and PATH from SYSTEM_*" 'grep -qx "LD_LIBRARY_PATH=/host/lib" "$T/o" && grep -qx "PATH=/host/bin:/usr/bin" "$T/o"'
@@ -250,33 +284,38 @@ ck "PROTON_LOG=1: TITANIA_LOG is steam-<appid>.log in PROTON_LOG_DIR" 'grep -qx 
 ck "PROTON_LOG=1: header written" 'grep -q "^SteamGameId: 123" "$T/logs/steam-123.log"'
 px env PROTON_LOG=0 sh "$F/proton" run /x.exe
 ck "PROTON_LOG=0: no log" '! grep -q "^TITANIA_LOG=" "$T/o"'
+}
 
 # waitforexitandrun waits for a program an earlier verb started; run does not
+waits() { fake
 if command -v flock >/dev/null 2>&1; then
-    px env FAKE_SLEEP=2 FAKE_OUT=$T/o1 sh "$F/proton" run /first.exe & first=$!
-    sleep 0.5
+    px env FAKE_UNTIL=$T/end1 FAKE_OUT=$T/o1 sh "$F/proton" run /first.exe & first=$!
+    await '[ -s "$T/o1" ]'
     t0=$(date +%s%N)
-    px env FAKE_OUT=$T/o2 sh "$F/proton" run /second.exe
+    px env FAKE_OUT=$T/o2 timeout 10 sh "$F/proton" run /second.exe; rc=$?
     t1=$(date +%s%N)
-    px env FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe 2>"$T/e"
-    t2=$(date +%s%N)
-    wait $first
-    ck "run starts while another program runs" '[ $(( (t1 - t0) / 1000000 )) -lt 1200 ]'
-    ck "waitforexitandrun waits for it, logged" '[ $(( (t2 - t0) / 1000000 )) -ge 1200 ] && grep -qx "arg=/third.exe" "$T/o3" && grep -q "waiting for the earlier programs" "$T/e"'
+    ck "run starts while another program runs" '[ $(( (t1 - t0) / 1000000 )) -lt 1200 ] && [ $rc = 7 ] && kill -0 $first'
+    px env FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe 2>"$T/e" & third=$!
+    await 'grep -q "waiting for the earlier programs" "$T/e"'
+    sleep 0.3; [ -e "$T/o3" ]; early=$?   # (nothing to wait for: it must not start)
+    touch "$T/end1"; wait $third; wait $first
+    ck "waitforexitandrun waits for it, logged" '[ $early = 1 ] && grep -qx "arg=/third.exe" "$T/o3" && grep -q "waiting for the earlier programs" "$T/e"'
     # bug (review F5): a leftover program of the prefix blocked every later launch forever, silently
-    px env FAKE_SLEEP=4 FAKE_OUT=$T/o1 sh "$F/proton" run /first.exe & first=$!
-    sleep 0.5
+    rm "$T/o1"; px env FAKE_UNTIL=$T/end2 FAKE_OUT=$T/o1 sh "$F/proton" run /first.exe & first=$!
+    await '[ -s "$T/o1" ]'
     t0=$(date +%s%N)
     px env TITANIA_STEAM_WAIT=1 FAKE_OUT=$T/o3 sh "$F/proton" waitforexitandrun /third.exe 2>"$T/e"; rc=$?
     t2=$(date +%s%N)
-    wait $first
+    touch "$T/end2"; wait $first
     ck "waitforexitandrun gives up after TITANIA_STEAM_WAIT, logged, runs" '[ $rc -eq 7 ] && [ $(( (t2 - t0) / 1000000 )) -lt 3000 ] && grep -q "starting anyway" "$T/e" && grep -qx "arg=/third.exe" "$T/o3"'
 fi
+}
 
 # ---- install / uninstall into a scratch compatibilitytools.d ----
+installs() { small
 TD=$T/steam/compatibilitytools.d
 mkdir -p "$TD/Other-Tool" && echo keep >"$TD/Other-Tool/file"
-BUILD=$T/out-build; mkdir -p "$BUILD" && command cp -a "$T/out" "$BUILD/steam"
+BUILD=$T/out-build; mkdir -p "$BUILD" && command cp -a "$SMALL" "$BUILD/steam"
 it() { BUILD=$T/out-build VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 ck "install" 'it install "$TD" >/dev/null && [ -x "$TD/Titania-9.9-test/proton" ] && [ -x "$TD/Titania-9.9-test/titania/x86_64/titania" ]'
 ck "install keeps wine64-preloader a hard link" 'same "$TD/Titania-9.9-test/titania/x86_64/titania" "$TD/Titania-9.9-test/titania/x86_64/wine64-preloader"'
@@ -292,12 +331,15 @@ ck "uninstall: relative tools dir refused (review F7)" '! it uninstall rel/dir 2
 SP="$T/My Steam/compatibilitytools.d"
 ck "tools dir with a space (review F7)" 'it install "$SP" >/dev/null && [ -x "$SP/Titania-9.9-test/proton" ] && it uninstall "$SP" >/dev/null && [ ! -e "$SP/Titania-9.9-test" ]'
 # older installs (review F8): kept and named unless STEAM_TOOL_REPLACE=1; never a directory without the marker
-O=$T/older; mkdir -p "$O" && command cp -a "$T/out/Titania-9.9-test" "$O/Titania-9.8-old" && mkdir -p "$O/Titania-foreign" && echo x >"$O/Titania-foreign/f"
+O=$T/older; mkdir -p "$O" && command cp -a "$SMALL/Titania-9.9-test" "$O/Titania-9.8-old" && mkdir -p "$O/Titania-foreign" && echo x >"$O/Titania-foreign/f"
 ck "install names an older Titania tool, keeps it" 'it install "$O" 2>"$T/e" >/dev/null && [ -d "$O/Titania-9.8-old" ] && grep -q "Titania-9.8-old" "$T/e" && ! grep -q foreign "$T/e"'
 ck "STEAM_TOOL_REPLACE=1 removes the older one, not a foreign Titania-* directory" 'STEAM_TOOL_REPLACE=1 it install "$O" >/dev/null 2>&1 && [ ! -e "$O/Titania-9.8-old" ] && [ -f "$O/Titania-foreign/f" ] && [ -x "$O/Titania-9.9-test/proton" ]'
 ck "uninstall removes only the tool" 'it uninstall "$TD" >/dev/null && [ ! -e "$TD/Titania-9.9-test" ] && [ "$(cat "$TD/Other-Tool/file")" = keep ]'
 ck "uninstall of a missing tool fails" '! it uninstall "$TD" 2>/dev/null'
 
+}
+
+make_install() {
 # make steam-tool-install from a tree where make steam-tool was not run (it said "not built" before);
 # only with an up-to-date build/ (no compiling here), the tools dir in scratch. The stand-in deps/ go to build.sh alone: as DEPS of make
 # they are another way to compile (STOOL-1: the whole runtime again, into build/). -o: a stamp that make writes each time is no change
@@ -305,7 +347,7 @@ KEEP="-o build/.deps-mode"
 if [ "$B" = "$PWD/build" ] && make -q $KEEP runtime 2>/dev/null; then
     MV=9.9-make MT=$T/make-tools
     rm -rf "build/steam/Titania-$MV"
-    mk() { make $KEEP "$@" steam-tool-install VERSION=$MV STEAM_ENV="BUILD=build BUILD32=build32 DEPS=$T/deps" STEAM_TOOLS_DIR="$MT"; }
+    mk() { STRIP=0 make $KEEP "$@" steam-tool-install VERSION=$MV STEAM_ENV="BUILD=build BUILD32=build32 DEPS=$DEPS_STANDIN" STEAM_TOOLS_DIR="$MT"; }
     _t=$(stat -c %Y build/titania build/.deps-mode)
     # asked first: a call that would compile is not made
     mk -n >"$T/make.n"; _c=$(grep -c -e " -c " -e " -o build" "$T/make.n"); : >"$T/make.log"; rc=1
@@ -324,7 +366,10 @@ else
     echo "skip: make steam-tool-install (build/ not up to date or not the default build dir)"
 fi
 
+}
+
 # ---- a real program through the packaged runtime (console only: no display needed) ----
+real() { pack
 if [ -f "$B/tests/hello.exe" ]; then
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/789" SteamAppId=789 sh "$P/proton" waitforexitandrun "$B/tests/hello.exe" "a b" c 2>"$T/err"); rc=$?
     ck "hello.exe through the tool: exit code 7, arguments" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=a b" && printf "%s\n" "$out" | grep -q "arg\[2\]=c" || { echo "rc=$rc"; cat "$T/err"; }'
@@ -332,10 +377,13 @@ if [ -f "$B/tests/hello.exe" ]; then
     case $out in *"user=steamuser profile=C:\\users\\steamuser"*) okuser=1 ;; *) okuser=0; printf "%s\n" "$out" | grep user= ;; esac
     ck "hello.exe: Windows user steamuser, profile under drive_c/users/steamuser (review F1)" '[ $okuser = 1 ] && [ -d "$T/compatdata/789/pfx/drive_c/users/steamuser" ]'
     ck "getnativepath through the runtime: case resolved" '[ "$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/789" sh "$P/proton" getnativepath "C:\\WINDOWS\\SYSTEM32\\..\\System32\\Nope")" = "$T/compatdata/789/pfx/drive_c/windows/system32/Nope" ]'
+    alone "$T/compatdata/791/pfx"
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/791" TITANIA_USERNAME=../evil sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
     ck "invalid TITANIA_USERNAME ignored with a warning, nothing outside users/" 'grep -q "TITANIA_USERNAME .* ignored" "$T/err" && ! printf "%s\n" "$out" | grep -q "user=../evil" && [ ! -e "$T/compatdata/791/pfx/drive_c/evil" ]'
+    alone "$T/compatdata/792/pfx"
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/792" TITANIA_USERNAME=abcdefghij0123456789x sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
     ck "TITANIA_USERNAME longer than 20 ignored" 'grep -q "ignored" "$T/err" && ! printf "%s\n" "$out" | grep -q "user=abcdefghij0123456789x"'
+    alone "$T/compatdata/793/pfx"
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/793" TITANIA_USERNAME=Ab.c_d-0123456789xyz sh "$P/proton" run "$B/tests/hello.exe" 2>"$T/err")
     ck "TITANIA_USERNAME of 20 characters taken" 'printf "%s\n" "$out" | grep -q "^user=Ab.c_d-0123456789xyz " && [ -d "$T/compatdata/793/pfx/drive_c/users/Ab.c_d-0123456789xyz" ]'
 fi
@@ -343,6 +391,8 @@ if [ -f "$B32/tests/hello.exe" ] && [ -x "$P/titania/i386/titania" ]; then
     out=$(env STEAM_COMPAT_DATA_PATH="$T/compatdata/790" sh "$P/proton" waitforexitandrun "$B32/tests/hello.exe" x 2>"$T/err"); rc=$?
     ck "32-bit hello.exe through the tool's 64-bit entry" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=x" || { echo "rc=$rc"; cat "$T/err"; }'
 fi
+}
 
+cases "$@"
 [ $fails -eq 0 ] && echo "STEAM TOOL OK"
 exit $fails

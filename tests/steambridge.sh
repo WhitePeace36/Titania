@@ -5,15 +5,16 @@
 # gets HKCU\Software\Valve\Steam(\ActiveProcess) and C:\Program Files (x86)\Steam\steamclient*.dll; "pid" is the
 # running Steam client and follows a Steam restart, 0 when Steam does not run or the pid file is stale/garbage;
 # nothing for other programs, without a Steam installation or with PROTON_DISABLE_LSTEAMCLIENT=1.
-# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steambridge.sh [build-dir]. Prints STEAMBRIDGE SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steambridge.sh [build-dir [CASE...]] (no case: all). Prints
+# STEAMBRIDGE SH OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-B=${1:-build}
+CASES="game host marks restart badpid nothing compat links kept nols proton parent stages xproc"
+B=${1:-build}; [ $# = 0 ] || shift
 BT=$(cd "$B" && pwd)/tests
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/steambridge-test.XXXXXX") || exit 1
-SPID=
-trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; rm_prefixes "$R" "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0; n=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto
@@ -21,105 +22,139 @@ unset TITANIA_DLL_PATH SteamAppId SteamGameId SteamOverlayGameId STEAM_COMPAT_AP
 # headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
 WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 SC=steamclient64.dll; [ -f "$BT/$SC" ] || SC=steamclient.dll
-# run HOME [VAR=value...] -- program args...: in prefix $P, from the tests directory. np: next fresh prefix (or $PFX)
-np() { n=$((n+1)); P=${PFX:-$T/prefix$n}; mkdir -p "$P"; }
+# run HOME [VAR=value...] -- program args...: in prefix $P, from the tests directory. np: next fresh prefix, its programs run beside the
+# service hosts, as a game does for the user; op: one that was there before, without them (what src/steam.cpp writes needs no service)
+np() { n=$((n+1)); P=$T/prefix$n; mkdir -p "$P"; }
+op() { n=$((n+1)); P=$T/prefix$n; old_prefix "$P"; }
 run() { _h=$1; shift; _e=; while [ "$1" != -- ]; do _e="$_e $1"; shift; done; shift
     (cd "$BT" && env HOME="$_h" TITANIA_PREFIX="$P" $_e "$R" "$@" 2>"$T/err"); }
-start_steam() { "$T/bin/steam" 300 & SPID=$!; echo "$SPID" >"$H/.steam/steam.pid"; }
+start_steam() { "$BIN/steam" 300 & SPID=$!; echo "$SPID" >"$H/.steam/steam.pid"; }
 
-mkdir -p "$T/bin"; command cp -f "$(command -v sleep)" "$T/bin/steam"
+# each case has a home directory and a stand-in Steam of its own
+BIN=$T/bin; mkdir -p "$BIN"; command cp -f "$(command -v sleep)" "$BIN/steam"
+steam_home() {
 H=$T/home; mkdir -p "$H/.local/share/Steam/legacycompat" "$H/.steam"
 for f in steamclient.dll steamclient64.dll GameOverlayRenderer.dll GameOverlayRenderer64.dll; do command cp -f "$BT/$SC" "$H/.local/share/Steam/legacycompat/$f"; done
 command cp -f "$BT/steambridge.exe" "$H/.local/share/Steam/legacycompat/SteamService.exe"
+mkdir -p "$T/nosteam"
+trap '[ -z "$SPID" ] || kill $SPID 2>/dev/null' EXIT
 start_steam
+}
 
+game() { steam_home
 # 1. a game Steam started: the keys, Steam's pid, the client DLL loads through them, steam.exe and HKLM InstallPath
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
 ck "SteamAppId: ActiveProcess names the running Steam, HKLM InstallPath, steam.exe" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && cmp -s "$H/.local/share/Steam/legacycompat/steamclient64.dll" "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll"'
+}
+
+host() { steam_home
 # the Steam client is a process to the game: it can be asked, and nothing the game does reaches it (topic 581)
 np; out=$(run "$H" SteamAppId=4000 -- procscope_581.exe host "$SPID")
 ck "the game sees Steam as a process and cannot change it" 'printf "%s" "$out" | grep -q "^HOST OK" && kill -0 $SPID && [ "$(sed -n "s/^State:[^A-Z]*\([A-Z]\).*/\1/p" /proc/$SPID/status)" = S ]'
+}
+
+marks() { steam_home
 for v in SteamGameId SteamOverlayGameId STEAM_COMPAT_APP_ID; do
-    np; out=$(run "$H" $v=4000 -- steambridge.exe set "$SPID" exe)
+    op; out=$(run "$H" $v=4000 -- steambridge.exe set "$SPID" exe)
     ck "$v marks a Steam game too" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 done
 # 2. steam_appid.txt beside the program (a game started outside Steam, as the Steamworks SDK allows)
 mkdir -p "$T/game"; command cp -f "$BT/steambridge.exe" "$T/game/"; echo 4000 >"$T/game/steam_appid.txt"
-out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$T/pgame" "$R" "$T/game/steambridge.exe" set "$SPID" exe 2>"$T/err")
+op; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" "$R" "$T/game/steambridge.exe" set "$SPID" exe 2>"$T/err")
 ck "steam_appid.txt beside the program" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+restart() { steam_home
 # 3. same prefix, Steam restarted (new pid): the stale pid is replaced (our steam.exe link is not mistaken for a
 #    Windows Steam install); dangling DLL and steam.exe links are replaced
-PFX=$T/pkeep
-np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
 kill $SPID; wait $SPID 2>/dev/null; start_steam
-rm -f "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" "$PFX/drive_c/Program Files (x86)/Steam/steam.exe"
-ln -s "$T/gone/steamclient64.dll" "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll"
-ln -s "$T/gone/SteamService.exe" "$PFX/drive_c/Program Files (x86)/Steam/steam.exe"
-np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
-ck "a restarted Steam's new pid; dangling DLL and steam.exe links are renewed" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$PFX/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$PFX/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ -f "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$PFX/drive_c/Program Files (x86)/Steam/steamclient64.dll" ]'
+rm -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" "$P/drive_c/Program Files (x86)/Steam/steam.exe"
+ln -s "$T/gone/steamclient64.dll" "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll"
+ln -s "$T/gone/SteamService.exe" "$P/drive_c/Program Files (x86)/Steam/steam.exe"
+out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+ck "a restarted Steam's new pid; dangling DLL and steam.exe links are renewed" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ]'
 # 4. Steam not running: pid 0 (what Windows Steam leaves at exit), also over a stored live pid
-kill $SPID; wait $SPID 2>/dev/null; DEAD=$SPID; SPID=
-np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
+kill $SPID; wait $SPID 2>/dev/null; SPID=
+out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
 ck "steam.pid names a process that ended: pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-unset PFX
+}
+
+badpid() { steam_home
+kill $SPID; wait $SPID 2>/dev/null; DEAD=$SPID; SPID=
 sh -c 'sleep 300' & OTHER=$!; echo "$OTHER" >"$H/.steam/steam.pid"
-np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
+op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
 ck "steam.pid names a live process that is not Steam (a recycled pid): pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 kill $OTHER; wait $OTHER 2>/dev/null
 for bad in "" "abc" "12x" "-5" "1" "99999999999999999999" "$DEAD
 $DEAD"; do
     printf '%s' "$bad" >"$H/.steam/steam.pid"
-    np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
+    op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
     ck "steam.pid \"$bad\": pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 done
 rm -f "$H/.steam/steam.pid"; mkfifo "$H/.steam/steam.pid"
-np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
+op; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set 0)
 ck "steam.pid is a FIFO: not read (no hang), pid 0" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-rm -f "$H/.steam/steam.pid"
+}
+
+nothing() { steam_home
 # 5. nothing for: a program that is not a Steam game, no Steam installation, PROTON_DISABLE_LSTEAMCLIENT=1
-start_steam
-np; out=$(run "$H" -- steambridge.exe none)
+op; out=$(run "$H" -- steambridge.exe none)
 ck "not a Steam game: nothing" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-np; out=$(run "$H" SteamAppId= -- steambridge.exe none)
+op; out=$(run "$H" SteamAppId= -- steambridge.exe none)
 ck "an empty SteamAppId is not a Steam game" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-mkdir -p "$T/nosteam"
-np; out=$(run "$T/nosteam" SteamAppId=4000 -- steambridge.exe none)
+op; out=$(run "$T/nosteam" SteamAppId=4000 -- steambridge.exe none)
 ck "no Steam installation: nothing" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-np; out=$(run "$H" SteamAppId=4000 PROTON_DISABLE_LSTEAMCLIENT=1 -- steambridge.exe none)
+op; out=$(run "$H" SteamAppId=4000 PROTON_DISABLE_LSTEAMCLIENT=1 -- steambridge.exe none)
 ck "PROTON_DISABLE_LSTEAMCLIENT=1: nothing" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+compat() { steam_home
 # 6. STEAM_COMPAT_CLIENT_INSTALL_PATH (Steam's compat-tool launch) names the installation (also without SteamAppId,
 #    as when Steam runs legacycompat/iscriptevaluator.exe)
-np; out=$(run "$T/nosteam" SteamAppId=4000 STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
+op; out=$(run "$T/nosteam" SteamAppId=4000 STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
 ck "STEAM_COMPAT_CLIENT_INSTALL_PATH" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient.dll" ] && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
-np; out=$(run "$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
+op; out=$(run "$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$H/.local/share/Steam" -- steambridge.exe set 0 exe)
 ck "STEAM_COMPAT_CLIENT_INSTALL_PATH alone (install script helper)" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
-np; out=$(run "$H" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/nosteam" -- steambridge.exe none)
+op; out=$(run "$H" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/nosteam" -- steambridge.exe none)
 ck "bogus STEAM_COMPAT_CLIENT_INSTALL_PATH without SteamAppId: nothing" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+links() { steam_home
 # 7. re-check N1: links in the prefix are not followed: nothing is created or removed outside it
-np; mkdir -p "$P/drive_c" "$T/outside"; ln -s "$T/outside" "$P/drive_c/Program Files (x86)"
+np; alone "$P"; mkdir -p "$P/drive_c" "$T/outside"; ln -s "$T/outside" "$P/drive_c/Program Files (x86)"
 out=$(run "$H" SteamAppId=4000 -- steambridge.exe none)
 ck "\"Program Files (x86)\" a link out of the prefix: nothing created there" '[ -z "$(ls -A "$T/outside")" ]'
-np; mkdir -p "$P/drive_c/Program Files (x86)" "$T/outside2"; ln -s "$T/outside2" "$P/drive_c/Program Files (x86)/Steam"; ln -s "$T/gone" "$T/outside2/steamclient64.dll"
+np; alone "$P"; mkdir -p "$P/drive_c/Program Files (x86)" "$T/outside2"; ln -s "$T/outside2" "$P/drive_c/Program Files (x86)/Steam"; ln -s "$T/gone" "$T/outside2/steamclient64.dll"
 out=$(run "$H" SteamAppId=4000 -- steambridge.exe none)
 ck "\"Steam\" a link out of the prefix: nothing created or removed there" '[ "$(ls -A "$T/outside2")" = steamclient64.dll ] && [ -L "$T/outside2/steamclient64.dll" ]'
+}
+
+kept() { steam_home
 # 8. re-check N2/M3: a Windows Steam client (or a migrated Proton prefix's copied steam.exe) keeps SteamExe, HKLM
 #    InstallPath and its regular steam.exe, but still gets the client DLL links and the ActiveProcess pid; a SteamExe that names nothing does not
-np; mkdir -p "$P/drive_c/Steam2"; echo x >"$P/drive_c/Steam2/steam.exe"
+op; mkdir -p "$P/drive_c/Steam2"; echo x >"$P/drive_c/Steam2/steam.exe"
 out=$(run "$H" -- steambridge.exe preset 'C:\Steam2\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe kept "$SPID" 'C:\Steam2\steam.exe')
 ck "a Windows Steam in the prefix keeps SteamExe/InstallPath, still gets client DLLs and the pid" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -f "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ ! -e "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
-np; mkdir -p "$P/drive_c/Program Files (x86)/Steam"; printf 'user-steam' >"$P/drive_c/Program Files (x86)/Steam/steam.exe"
+op; mkdir -p "$P/drive_c/Program Files (x86)/Steam"; printf 'user-steam' >"$P/drive_c/Program Files (x86)/Steam/steam.exe"
 out=$(run "$H" -- steambridge.exe preset 'C:\Program Files (x86)\Steam\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe kept "$SPID" 'C:\Program Files (x86)\Steam\steam.exe')
 ck "a regular C:\\Program Files (x86)\\Steam\\steam.exe is never overwritten" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ "$(cat "$P/drive_c/Program Files (x86)/Steam/steam.exe")" = user-steam ]'
-np; out=$(run "$H" -- steambridge.exe preset 'C:\Nowhere\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+op; out=$(run "$H" -- steambridge.exe preset 'C:\Nowhere\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
 ck "a SteamExe naming no file is replaced" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+nols() { steam_home
 # 9. re-check N3 + Topic 523 (x86-64: the stand-in imports tier0_s64.dll and ttnosuch.dll): without lsteamclient the
 #    client is not redirected, tier0_s64.dll is NOT rewritten to ntdll.dll stubs, and its load fails cleanly on tier0_s64.dll
 if [ "$SC" = steamclient64.dll ]; then
     mkdir -p "$T/nols"; command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/nols/"
-    np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
+    op; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
     ck "an unredirected Windows Steam client does not rewrite tier0_s64.dll to ntdll stubs" \
         'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err" && grep -q "cannot load dependency tier0_s64.dll" "$T/err" && ! grep -q "tier0_s64.dll!Plat_DebugString unresolved" "$T/err"'
 fi
+}
+
+proton() { steam_home
 # 10. Topic 523: Proton discovery via STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf (preferring a Proton that
 #     ships lsteamclient.dll over a newer one without it), plus LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR on steamclient(64).dll
 ARCH_WINE=x86_64-windows; ARCH_UNIX=x86_64-unix; [ "$SC" = steamclient.dll ] && { ARCH_WINE=i386-windows; ARCH_UNIX=i386-unix; }
@@ -150,6 +185,9 @@ EOF
 np; out=$(cd "$T/alone523" && env -u TITANIA_PROTON HOME="$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/sc523" TITANIA_PREFIX="$P" "$R" "$T/alone523/steambridge.exe" load-dll-dir "$SC" 2>"$T/err")
 ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf + lsteamclient preference + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)" \
     'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+parent() { steam_home
 # 11. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
 #     (timeout: steam.exe never waits for the service hosts, which run while it does; it ended with the game)
 np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 timeout 60 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
@@ -157,6 +195,9 @@ ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, Active
 # After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
 out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
 ck "--builtin steam clears ActiveProcess\\pid to 0 on exit" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+stages() { steam_home
 # 12. Wave 643: multi-stage --builtin steam launcher (PR_SET_CHILD_SUBREAPER) keeps steam.exe alive
 #     and ActiveProcess\pid valid while a detached grandchild outlives the bootstrapper, then clears pid on exit
 np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 timeout 60 "$R" --builtin steam -- "$BT/steambridge.exe" spawn-grandchild 42 'C:\gc_ok.txt' 2>"$T/err"); rc=$?
@@ -164,6 +205,9 @@ ck "--builtin steam multi-stage: stays alive + keeps ActiveProcess\\pid for deta
     '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "^GRANDCHILD OK$" "$P/drive_c/gc_ok.txt"'
 out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
 ck "--builtin steam multi-stage: ActiveProcess\\pid cleared to 0 after grandchild exits" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+xproc() { steam_home
 # 13. Wave 643: cross-process lazy tt_steam_presented_pid allows OpenProcess(ActiveProcess\pid) from a
 #     process without Steam env vars in the same prefix, while rejecting arbitrary host PIDs
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
@@ -172,4 +216,7 @@ sleep 300 & OTHER=$!
 out=$(run "$H" -- steambridge.exe xproc-open "$SPID" "$OTHER")
 kill $OTHER 2>/dev/null; wait $OTHER 2>/dev/null
 ck "cross-process OpenProcess(ActiveProcess\\pid) without Steam env succeeds and rejects host PIDs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+}
+
+cases "$@"
 [ $fails -eq 0 ] && echo "STEAMBRIDGE SH OK"

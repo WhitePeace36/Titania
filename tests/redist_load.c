@@ -20,6 +20,8 @@ static DWORD WINAPI lock_loader(void *name)
     InterlockedExchange(&a_done, m ? 1 : 2);
     return 0;
 }
+/* the stand-in installers (VCFAKE_UNTIL, tests/redist_ui.sh) end now: what had to happen while they run has happened */
+static void go(void) { CloseHandle(CreateFileA("C:\\go.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); }
 static DWORD WINAPI lock_other(void *p) { (void)p; return 7; }
 static int lock_probe(const char *name)
 {
@@ -33,6 +35,7 @@ static int lock_probe(const char *name)
     HMODULE v = LoadLibraryA("version.dll");
     DWORD other_ms = GetTickCount() - t0;
     int a_running = !InterlockedCompareExchange(&a_done, 0, 0);   /* still waiting for the install */
+    go();
     WaitForSingleObject(a, 120000);
     printf("OTHER %lu ms (thread %lu, version.dll %s), %s %s after %lu ms\n", other_ms, code, v ? "loaded" : "failed", name,
            a_done == 1 ? "loaded" : "failed", a_ms);
@@ -65,7 +68,8 @@ static int two_probe(const char *name, const char *fn, BOOL late)
         WaitForSingleObject(t[2], 120000);
         ms = GetTickCount() - t0;
         GetExitCodeThread(t[2], &r[2]);
-    }
+    } else WaitForMultipleObjects(2, t, FALSE, 120000);
+    go();
     WaitForMultipleObjects(2, t, TRUE, 120000);
     for (int i = 0; i < 2; i++) GetExitCodeThread(t[i], &r[i]);
     if (late) printf("LATE %lu %lu %lu %s\n", r[0], r[1], r[2], ms < 500 ? "fast" : "slow");

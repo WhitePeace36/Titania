@@ -25,7 +25,7 @@
  *                         writes EdgeUpdate\Clients\{F3017226-...} (pv 150.0.1234.56) and ClientState\{...} (EBWebView) in the
  *                         32-bit registry view, as the runtime's setup does. WV2FAKE_NOKEYS=1: exit 0 without them.
  * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does, unless VCFAKE_NOLOG=1). VCFAKE_SLEEP=<ms>: take
- * that long first, or until the file VCFAKE_UNTIL is there (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
+ * that long first (WV2FAKE_SLEEP: the WebView2 bootstrapper), or until the file VCFAKE_UNTIL is there (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
  * (C:\<id>fake_<arch>.txt for the others).
  * `vcredist_fake.exe /open URL` instead: ShellExecute(URL) and exit (tests/detach.sh: the desktop handler it starts
  * must not keep the program's pipes). */
@@ -176,10 +176,10 @@ static int webview2(const char *base, int argc, char **argv)
     return 0;
 }
 
-static void held(void)
+static void held(const char *var)   /* VCFAKE_SLEEP, or WV2FAKE_SLEEP */
 {
     char ev[16];
-    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) {
+    if (GetEnvironmentVariableA(var, ev, sizeof ev)) {
         DWORD ms = (DWORD)atoi(ev), t0 = GetTickCount();
         char until[MAX_PATH] = "";
         if (!GetEnvironmentVariableA("VCFAKE_UNTIL", until, sizeof until)) Sleep(ms);
@@ -198,10 +198,9 @@ int main(int argc, char **argv)
     const char *base = strrchr(self, '\\') ? strrchr(self, '\\') + 1 : self;
     if (!_strnicmp(base, "webview2-standalone", 19)) return webview2(base, argc, argv);
     if (!_strnicmp(base, "MicrosoftEdgeWebview2Setup", 26)) {   /* a program's own WebView2 bootstrapper: slow (WV2FAKE_SLEEP ms) */
-        char ev[16];
         FILE *f = fopen("C:\\webview2boot.txt", "a");   /* it runs now (tests/redist_webview2.sh waits for this) */
         if (f) fclose(f);
-        if (GetEnvironmentVariableA("WV2FAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
+        held("WV2FAKE_SLEEP");
         return webview2(base, argc, argv);
     }
     if (!_strnicmp(base, "directx_Jun2010_redist", 22) || !_stricmp(base, "DXSETUP.exe")) {
@@ -209,7 +208,7 @@ int main(int argc, char **argv)
         char ev[16];
         for (int i = 1; i < argc; i++) { strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " "); }
         if ((f = fopen("C:\\directxfake.txt", "a"))) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
-        held();
+        held("VCFAKE_SLEEP");
         if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
         if (_stricmp(base, "DXSETUP.exe")) {   /* the archive: /Q /T:<dir> /C */
             const char *dir = NULL;
@@ -287,7 +286,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(logp, "a");
     if (f) { fprintf(f, "%s\n", cl); fclose(f); }
     char ev[16];
-    held();
+    held("VCFAKE_SLEEP");
     if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {
         /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits); VCFAKE_NOLOG=1: none, as a
          * Burn that fails before it opens its log */
