@@ -779,7 +779,7 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
         for (const auto &p : hlps) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
     }
 
-    if (tt_save_file((const WCHAR *)file_name.c_str(), out.data(), out.size()))
+    if (tt_save_replace(upath.c_str(), out.data(), out.size()))
         return LP_ERR_WRITE_FAULT;
     return LP_ERR_SUCCESS;
 }

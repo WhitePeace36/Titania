@@ -164,6 +164,47 @@ static void test_mspatcha(void)
     CHECK(GetLastError() == ERROR_SHARING_VIOLATION);
     CloseHandle(ho);
     CHECK(pApply(f_patch, f_old, f_out, 0) == TRUE);
+    /* what the file to write may be (win26100 sweep176 q1440.patch.ApplyPatchToFileW.*); on purpose not as recorded: where Windows
+     * leaves an empty file behind (held_read_share_read_write with a wrong old file, same_file_as_the_old_one), it stays as it was */
+    enum { NO_FILE, FILE_, READ_ONLY, READ_ONLY_HIDDEN, HELD_ALL, HELD_READ, HELD_READ_WRITE, HELD_0, FOLDER, NO_FOLDER, SAME, SAME_READ_ONLY };
+    static const DWORD err[2][12] = { { 0, 0, 5, 5, 0, 32, 0, 32, 5, 3, 32, 5 }, { 0xC00E4104, 0xC00E4104, 5, 5, 0xC00E4104, 32, 32, 32, 5, 3, 32, 5 } }, share[] = { 7, 1, 3, 0 };
+    WCHAR dir[MAX_PATH];
+    wcscpy(dir, tmp);
+    dir[wcslen(dir) - 1] = 0;   /* without the backslash */
+    for (int w = 0; w < 2; w++) for (int i = 0; i < 12; i++) {
+        const uint8_t *old = w ? (const uint8_t *)"ABCDEFGX" : old_data;
+        const WCHAR *to = i == FOLDER ? dir : i == NO_FOLDER ? f_bad : i >= SAME ? f_old : f_out;
+        HANDLE h = NULL;
+        DeleteFileW(f_out);
+        write_bin(f_old, old, 8);
+        if (i >= FILE_ && i <= HELD_0) write_bin(f_out, (const uint8_t *)"before", 6);
+        DWORD at = i == READ_ONLY || i == SAME_READ_ONLY ? FILE_ATTRIBUTE_READONLY : i == READ_ONLY_HIDDEN ? FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN : FILE_ATTRIBUTE_ARCHIVE;
+        if (at != FILE_ATTRIBUTE_ARCHIVE) CHECK(SetFileAttributesW(to, at));
+        if (i >= HELD_ALL && i <= HELD_0) CHECK((h = CreateFileW(f_out, GENERIC_READ, share[i - HELD_ALL], NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE);
+        SetLastError(0);
+        BOOL ok = pApply(f_patch, f_old, to, 0);
+        DWORD e = GetLastError(), left = GetFileAttributesW(f_out);
+        if (h) { CloseHandle(h); left = GetFileAttributesW(f_out); }
+        BOOL rows = ok == !err[w][i] && e == err[w][i];
+        uint8_t got[16] = { 0 }; DWORD rd = 0;
+        if (i <= HELD_0) {
+            BOOL gone = err[w][i] == 0xC00E4104;
+            rows = rows && left == (gone ? INVALID_FILE_ATTRIBUTES : at);
+            if (!gone) {
+                ho = CreateFileW(f_out, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+                rows = rows && ReadFile(ho, got, sizeof got, &rd, NULL) && (ok ? rd == 8 && !memcmp(got, new_data, 8) : rd == 6 && !memcmp(got, "before", 6));
+                CloseHandle(ho);
+            }
+        }
+        ho = CreateFileW(f_old, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        rows = rows && ReadFile(ho, got, sizeof got, &rd, NULL) && rd == 8 && !memcmp(got, old, 8);
+        CloseHandle(ho);
+        if (!rows) printf("patch %d, new file %d: %d, error %lu, attributes %lx\n", w, i, ok, (unsigned long)e, (unsigned long)left);
+        CHECK(rows);
+        SetFileAttributesW(f_out, FILE_ATTRIBUTE_NORMAL); SetFileAttributesW(f_old, FILE_ATTRIBUTE_NORMAL);
+    }
+    write_bin(f_old, old_data, 8);
+    CHECK(pApply(f_patch, f_old, f_out, 0) == TRUE);
 
     /* Missing output directory -> ERROR_PATH_NOT_FOUND */
     SetLastError(0);

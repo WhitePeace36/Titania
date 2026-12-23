@@ -4908,7 +4908,7 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
 
     std::string blob;
     for (const auto &ln : out) { blob += ln; blob += "\r\n"; }
-    if (tt_save_file((const WCHAR *)fname.c_str(), blob.data(), blob.size())) {
+    if (tt_save_replace(unix_path.get(), blob.data(), blob.size())) {
         tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
         inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to write file DSN");
         return FALSE;

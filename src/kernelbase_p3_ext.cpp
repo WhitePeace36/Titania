@@ -1672,6 +1672,11 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
+    /* not beside someone who writes or shares no reading, and no read-only file (win26100 sweep175
+     * q1440.res.EndUpdateResourceW.*.held_before_Begin; the errors are not recorded) */
+    DWORD busy = tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 5 /* FILE_SHARE_READ | FILE_SHARE_DELETE */);
+    if (!busy && !(st.st_mode & S_IWUSR)) busy = ERROR_ACCESS_DENIED;
+    if (busy) { close(fd); tt_set_last_error(busy); return nullptr; }
     auto *ctx = new (std::nothrow) ResUpdateCtx();
     if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     ctx->unix_path = path;
@@ -2028,7 +2033,12 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         wr32(&pe[(size_t)L.opt_off + 56], (uint32_t)new_img_sz);
     }
 
-    if (DWORD e = tt_save_share_check(ctx->unix_path.c_str())) {   /* another program keeps the file to itself (inferred) */
+    /* no other handle may have the file open, whatever it shares; a running image and a read-only file are left alone (win26100
+     * sweep175 q1440.res.EndUpdateResourceW.*). shortcut: checked, not kept, use CreateFileW where the race matters */
+    struct stat now{};
+    DWORD e = stat(ctx->unix_path.c_str(), &now) || tt_share_check(now.st_dev, now.st_ino, 1 /* FILE_READ_DATA */, 0) ? 110u /* ERROR_OPEN_FAILED */
+            : !(now.st_mode & S_IWUSR) || tt_share_check(now.st_dev, now.st_ino, 2 /* FILE_WRITE_DATA */, 7) ? (DWORD)ERROR_ACCESS_DENIED : 0;
+    if (e) {
         delete ctx;
         tt_set_last_error(e);
         return FALSE;
