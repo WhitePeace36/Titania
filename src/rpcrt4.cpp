@@ -181,8 +181,12 @@ ULONG tt_rpc_get_server_stack_size(void)
     ULONG n = __atomic_load_n(&g_rpc_server_stack_size, __ATOMIC_ACQUIRE);
     return n > (16u << 20) ? (16u << 20) : n;
 }
+bool tt_rpc_server_has_endpoint(void);   /* src/rpc_rt.cpp */
 static WINAPI LONG tt_RpcMgmtSetServerStackSize(ULONG n)
 {
+    /* any value is taken until RpcServerUseProtseq* has made an endpoint, then none (Windows 11, sweep165
+     * RpcMgmtSetServerStackSize.first_rpc_call_of_the_process / server_listens / ..._UseProtseq_no_listen) */
+    if (tt_rpc_server_has_endpoint()) return 1764;   /* RPC_S_CANNOT_SUPPORT */
     __atomic_store_n(&g_rpc_server_stack_size, n ? n : 256u << 10, __ATOMIC_RELEASE);
     return 0;
 }

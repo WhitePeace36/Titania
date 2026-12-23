@@ -1830,6 +1830,11 @@ LONG tt_rpc_server_is_valid_binding(void *h)
 {
     return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING;
 }
+bool tt_rpc_server_has_endpoint(void)
+{
+    tt::ScopedLock l(srv_lock);
+    return endpoints && !endpoints->empty();
+}
 LONG tt_rpc_use_protseq_ep(const char *ps, const char *ep)
 {
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
