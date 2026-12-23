@@ -9121,7 +9121,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
     static HRESULT read_src_wstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, void *pSrc, DWORD dwFlags, std::u16string *out)
     {
         out->clear();
-        bool nts = (dwFlags & 1u /* DBDATACONVERT_LENGTHFROMNTS */) != 0;
+        bool nts = (dwFlags & 2u /* DBDATACONVERT_LENGTHFROMNTS */) != 0;
         if (wSrcType == 8 /* BSTR */) {
             if (!pSrc || !tt_mem_readable(pSrc, sizeof(BSTR))) return E_INVALIDARG;
             BSTR sb = nullptr; memcpy(&sb, pSrc, sizeof(BSTR));
@@ -9540,7 +9540,7 @@ public:
         if (wSrcType == 129 /* DBTYPE_STR */) {
             if (!pSrc) return E_INVALIDARG;
             size_t len = cbSrcLength;
-            if ((dwFlags & 1u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
+            if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
                 if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
             } else {
                 if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
@@ -9848,7 +9848,7 @@ public:
             if (wSrcType == 129 /* STR -> STR preserves embedded NULs */) {
                 if (!pSrc) return E_INVALIDARG;
                 size_t len = 0;
-                if ((dwFlags & 1u) || cbSrcLength == 0) {
+                if ((dwFlags & 2u) /* DBDATACONVERT_LENGTHFROMNTS */ || cbSrcLength == 0) {
                     if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
                 } else {
                     len = cbSrcLength;
@@ -16322,7 +16322,7 @@ public:
     DWORD WINAPI GetActions() override
     {
         if (cancel_ && __atomic_load_n(cancel_.get(), __ATOMIC_ACQUIRE))
-            return 2u; /* SPVES_ABORT */
+            return 1u; /* SPVES_ABORT */
         pthread_mutex_lock(&mu_);
         DWORD a = actions_;
         pthread_mutex_unlock(&mu_);
