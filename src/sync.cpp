@@ -14,6 +14,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/sa_copy.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -304,7 +305,8 @@ static void object_destroy(tt_object *o)
     if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
     else if (__atomic_load_n(&o->port_flags, __ATOMIC_RELAXED) & TT_PORT_RETIRED /* FileReplaceCompletionInformation took ports off it (iocp.cpp) */) tt_iocp_file_gone(o);
     if (o->sh) tt_shobj_destroy(o);
-    free(o->sd);
+    extern void tt_object_sd_free(void *sd);
+    if (o->sd) tt_object_sd_free(o->sd);
     free(o->name);
     object_recycle(o);
 }
@@ -2647,15 +2649,15 @@ static TT_AI bool handle_has_right(HANDLE h, DWORD right)
     return __builtin_expect(!a || (a & right) != 0, 1);
 }
 /* Waitable NT object types: dispatcher objects (Event, Mutant, Semaphore, Timer, Thread, Process,
- * File/Socket, IoCompletion) plus waitable custom objects (Job, DebugObject, KeyedEvent with
- * ObpDefaultObject, console screen buffer, mailslot, HTTP request queue). Non-waitable types
- * (Key, Section/Mapping, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
+ * File/Socket, IoCompletion), sections (always signaled, as KeyedEvent: ObpDefaultObject) plus waitable
+ * custom objects (Job, DebugObject, KeyedEvent, console screen buffer, mailslot, HTTP request queue).
+ * Non-waitable types (Key, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
  * with STATUS_OBJECT_TYPE_MISMATCH / STATUS_INVALID_HANDLE instead of returning signaled. */
 static TT_AI bool obj_waitable(const tt_object *o)
 {
     constexpr uint32_t mask = (1u << TT_OBJ_FILE) | (1u << TT_OBJ_EVENT) | (1u << TT_OBJ_MUTEX) |
                               (1u << TT_OBJ_SEMAPHORE) | (1u << TT_OBJ_THREAD) | (1u << TT_OBJ_PROCESS) |
-                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET);
+                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET) | (1u << TT_OBJ_MAPPING);
     unsigned t = (unsigned)o->type;
     if (__builtin_expect(t < 32 && ((mask >> t) & 1u), 1)) return true;
     if (t == TT_OBJ_CUSTOM) {
@@ -3102,6 +3104,8 @@ static __attribute__((cold)) tt_sleep_ring *sleep_ring_get_or_alloc(void)
 
 static WINAPI __attribute__((noinline, cold)) void trace_sleep_caller(const void *ra, DWORD ms)
 {
+    if (!ms && tt_frame_trace) tt_frame_zero_sleep();
+    if (tt_debug < 1) return;
     const void *pc = tt_sud_unwrap_caller(ra);
     if (!pc || tt_code_is_titania(pc)) return;
     tt_sleep_ring *r = sleep_ring_get_or_alloc();
@@ -3166,13 +3170,13 @@ static __attribute__((always_inline)) inline DWORD sleep_ex_body(DWORD ms, BOOL 
 }
 static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (__builtin_expect(tt_debug >= 1, 0))
+    if (__builtin_expect(tt_trace_gate, 0))
         trace_sleep_caller(__builtin_return_address(0), ms);
     return sleep_ex_body(ms, alertable);
 }
 static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
 {
-    if (__builtin_expect(tt_debug >= 1, 0))
+    if (__builtin_expect(tt_trace_gate, 0))
         trace_sleep_caller(__builtin_return_address(0), ms);
     sleep_ex_body(ms, FALSE);
 }
@@ -3427,18 +3431,14 @@ static NTSTATUS sync_named_nt(DWORD err)
 {
     switch (err) {
     case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;      /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case 1450: return (NTSTATUS)0xC000009A;                      /* ERROR_NO_SYSTEM_RESOURCES -> STATUS_INSUFFICIENT_RESOURCES */
     case ERROR_PATH_NOT_FOUND: return (NTSTATUS)0xC000003A;      /* STATUS_OBJECT_PATH_NOT_FOUND */
     case ERROR_INVALID_NAME: return (NTSTATUS)0xC0000033;        /* STATUS_OBJECT_NAME_INVALID */
     case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000024;      /* STATUS_OBJECT_TYPE_MISMATCH */
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;       /* STATUS_ACCESS_DENIED */
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     case ERROR_TOO_MANY_OPEN_FILES: return (NTSTATUS)0xC000011F; /* STATUS_TOO_MANY_OPENED_FILES */
-    case 1305: return (NTSTATUS)0xC0000058;                      /* ERROR_UNKNOWN_REVISION -> STATUS_UNKNOWN_REVISION */
-    case 1307: return (NTSTATUS)0xC000005A;                      /* ERROR_INVALID_OWNER -> STATUS_INVALID_OWNER */
-    case 1314: return (NTSTATUS)0xC0000061;                      /* ERROR_PRIVILEGE_NOT_HELD -> STATUS_PRIVILEGE_NOT_HELD */
-    case 1336: return (NTSTATUS)0xC0000077;                      /* ERROR_INVALID_ACL -> STATUS_INVALID_ACL */
-    case 1338: return (NTSTATUS)0xC0000079;                      /* ERROR_INVALID_SECURITY_DESCR -> STATUS_INVALID_SECURITY_DESCR */
-    default: return (NTSTATUS)0xC000000D;                        /* STATUS_INVALID_PARAMETER */
+    default: return tt_sa_status(err, (NTSTATUS)0xC000000D);     /* STATUS_INVALID_PARAMETER */
     }
 }
 /* a handle that takes o's reference; the handle table full: o released, NULL with STATUS_NO_MEMORY */
@@ -3451,8 +3451,10 @@ static HANDLE sync_handle(tt_object *o, uint8_t flags, DWORD access, bool reserv
 __thread bool tt_nt_create_no_openif;
 static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access, DWORD raw_access)
 {
+    tt_sa_copy own;
+    const DWORD refused = own.check(sa);
+    if (refused && !(name && *name && tt_sa_refuses_new(refused, sa))) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(refused)); return NULL; }
     uint8_t flags = tt_sa_inherit(sa) ? 1 : 0;
-    if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
     if ((raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_object_release(o);
         tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
@@ -3487,9 +3489,9 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
         return h;
     }
     bool existed = false; DWORD err = 0;
-    tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err, sa);
+    tt_object *sh = tt_shobj_named(type, name, o, !refused, &existed, &err, sa);
     tt_object_release(o);
-    if (!sh) { tt_set_last_nt_error(sync_named_nt(err)); return NULL; }
+    if (!sh) { tt_set_last_nt_error(sync_named_nt(refused && err == ERROR_FILE_NOT_FOUND ? refused : err)); return NULL; }
     if (type == TT_OBJ_TIMER && !existed) sh->u.timer.is_ir_timer = is_ir;
     DWORD eff = tracked_access | (raw_access & 0x01000000u);
     if (existed) {
@@ -5514,8 +5516,8 @@ struct alignas(64) addr_bucket {
 };
 static addr_bucket addr_buckets[1024];
 static addr_bucket cv_buckets[1024];
-/* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); NULL: no
- * wait of this file */
+/* what the calling thread sleeps for on `word`, for the frame trace (the wait block is linked until the wait is over); "": time, or a
+ * wake that has no block (Sleep, a completion port, a keyed event); NULL: no wait of this kind */
 __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
@@ -5527,7 +5529,7 @@ __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
     }
     const tt_wait_q *q = (const tt_wait_q *)block;
     if (__atomic_load_n(&me->msg_waiting, __ATOMIC_RELAXED)) return "a message";
-    if (!q || !q->count) return "time";
+    if (!q || !q->count) return "";
     if (q->count > 1) return "one of several objects";
     switch (q->objs[0]->type) {
     case TT_OBJ_EVENT: return "an event";

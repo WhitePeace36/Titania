@@ -959,6 +959,12 @@ static bool same_entry(const char *src, const char *dst)
     struct stat x, y;
     return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
+/* two host paths, both there, are one name of one file (ReplaceFile). A file with one link has one name, whatever leads to it. */
+bool tt_same_entry(const char *a, const char *b)
+{
+    struct stat x, y;
+    return !lstat(a, &x) && !lstat(b, &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino && (x.st_nlink == 1 || same_entry(a, b));
+}
 extern "C" bool tt_any_open_file_under(const char *dir_unix);
 extern "C" void tt_dirwatch_flush(bool now);
 std::string tt_dirwatch_replacing(const char *dst);

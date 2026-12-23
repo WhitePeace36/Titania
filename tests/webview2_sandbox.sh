@@ -11,7 +11,8 @@
 #     age), installed into a scratch prefix (about 90 s; the runner, tests/run_tests.sh, wants the prefix)
 #   - the SDK's x64 WebView2Loader.dll in TITANIA_TEST_WEBVIEW2_LOADER
 # and bwrap, a compositor (WAYLAND_DISPLAY) and DXVK in TITANIA_DLL_PATH. SKIP without them.
-# tests/webview2_sandbox.sh <build-dir>; prints WEBVIEW2 SANDBOX OK.
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/webview2_sandbox.sh <build-dir>; prints WEBVIEW2 SANDBOX OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
@@ -24,7 +25,7 @@ command -v bwrap >/dev/null && bwrap --dev-bind / / --unshare-net true 2>/dev/nu
 NONET="bwrap --dev-bind / / --unshare-net --die-with-parent"
 T=$(mktemp -d "$(cd "$B" && pwd)/webview2-sandbox.XXXXXX") || exit 1
 # (the browser's last children may still be closing their files when the host exits: a second try)
-trap '[ -n "$KEEP" ] || rm -rf "$T" 2>/dev/null || { sleep 3; rm -rf "$T"; }' EXIT
+trap 'rm_prefixes "$R" "$T" 2>/dev/null || { sleep 3; rm -rf "$T"; }' EXIT
 installed() { [ -n "$(ls -d "$1/drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application/"*/msedgewebview2.exe 2>/dev/null)" ]; }
 P=${TITANIA_TEST_WEBVIEW2_PREFIX:-}
 if [ -z "$P" ] || ! installed "$P"; then

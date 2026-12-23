@@ -626,8 +626,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     tt_nosuspend_leave();
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
-        tt_cancel_finishing(false);
         uring_inflight_end(x);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
@@ -648,7 +648,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
 /* A request on a non-seekable fd (pipe, device, a listening socket) that is not ready yet: a
  * one-shot IORING_OP_POLL_ADD instead of a thread per operation. When the fd is ready the reaper
  * calls ready(), which transfers (non-blocking) and returns false if another reader got there
- * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. */
+ * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. The OVERLAPPED says
+ * STATUS_PENDING already. */
 bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                    bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
                    uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr)
@@ -662,7 +663,6 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (issuer_override) x->issuer = issuer_override;
     x->issuer_th = issuer_th ? issuer_th : (issuer_override ? nullptr : tt_current_or_null());
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr = SUBMIT_OK;
     bool closed = false;
     tt_nosuspend_enter();   /* listed, but not submitted: CloseHandle would wait for a thread stopped in between */
@@ -699,8 +699,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
-        tt_cancel_finishing(false);
         uring_inflight_end(x);
+        tt_cancel_finishing(false);
         tt_object_release(o); delete x;
         return true;
     }

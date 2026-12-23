@@ -555,6 +555,10 @@ static void test_sink_factories_and_rw_factory(void)
             hr = mp4f->lpVtbl->CreateMediaSink(mp4f, bs, h264, NULL, &sink);
             CHECK(SUCCEEDED(hr) && sink != NULL, "MFMPEG4SinkClassFactory::CreateMediaSink hr=0x%08lx", (unsigned long)hr);
             if (sink) { IMFMediaSink_Shutdown(sink); IMFMediaSink_Release(sink); }
+            sink = NULL;
+            hr = mp4f->lpVtbl->CreateMediaSink(mp4f, bs, NULL, NULL, &sink);   /* no types: AddStreamSink brings them */
+            CHECK(SUCCEEDED(hr) && sink != NULL, "MFMPEG4SinkClassFactory::CreateMediaSink without types hr=0x%08lx", (unsigned long)hr);
+            if (sink) { IMFMediaSink_Shutdown(sink); IMFMediaSink_Release(sink); }
             mp4f->lpVtbl->Release(mp4f);
         }
 

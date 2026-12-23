@@ -16,20 +16,30 @@ static int failures = 0;
     } \
 } while (0)
 
-/* ---- 1. GDI Stock Object 20 (OBJ_BITMAP) vs 21 (OBJ_COLORSPACE) ---- */
+/* ---- 1. GDI Stock Object 20 (OBJ_COLORSPACE) vs 21 (OBJ_BITMAP): rows q1440.misc.GetStockObject.20 and .21 of sweep144,
+ * wave_1305_edit_gdi_conformance.c:27 to 31 and wave_980.c:58 of the own tests on 26100 ---- */
 static void test_gdi_stock_objects(void)
 {
     HGDIOBJ h20 = GetStockObject(20);
     HGDIOBJ h21 = GetStockObject(21);
     BITMAP bm;
     memset(&bm, 0, sizeof(bm));
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP ddb = CreateBitmap(4, 4, 1, 32, NULL);
     CHECK(h20 != NULL, "GetStockObject(20) returned NULL");
-    CHECK(GetObjectType(h20) == OBJ_BITMAP, "stock[20] type=%lu expected OBJ_BITMAP(%d)",
-          (unsigned long)GetObjectType(h20), OBJ_BITMAP);
-    CHECK(GetObjectW(h20, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth == 1 && bm.bmHeight == 1,
-          "stock[20] bitmap dims %ldx%ld", (long)bm.bmWidth, (long)bm.bmHeight);
-    CHECK(h21 != NULL && GetObjectType(h21) != OBJ_BITMAP,
-          "stock[21] h=%p type=%lu", h21, (unsigned long)GetObjectType(h21));
+    CHECK(GetObjectType(h20) == OBJ_COLORSPACE, "stock[20] type=%lu expected OBJ_COLORSPACE(%d)",
+          (unsigned long)GetObjectType(h20), OBJ_COLORSPACE);
+    SetLastError(0);
+    CHECK(GetObjectW(h20, sizeof(bm), &bm) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "GetObject of stock[20]: error %lu", GetLastError());
+    CHECK(h21 != NULL && GetObjectType(h21) == OBJ_BITMAP, "stock[21] h=%p type=%lu", h21, (unsigned long)GetObjectType(h21));
+    CHECK(GetObjectW(h21, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth == 1 && bm.bmHeight == 1,
+          "stock[21] bitmap dims %ldx%ld", (long)bm.bmWidth, (long)bm.bmHeight);
+    CHECK(GetCurrentObject(dc, OBJ_BITMAP) == h21, "a new memory DC's bitmap is %p, stock[21] %p", GetCurrentObject(dc, OBJ_BITMAP), h21);
+    /* the type in a handle: 5 for bitmaps (0x0085000F, 0x12050944), 9 for the colour space (gdi32:gdiobj, line 467) */
+    CHECK(((ULONG_PTR)h20 >> 16 & 0xFF) == 0x89 && ((ULONG_PTR)h21 >> 16 & 0xFF) == 0x85 && ((ULONG_PTR)ddb >> 16 & 0xFF) == 0x05,
+          "handles: stock[20] %p, stock[21] %p, a bitmap %p", h20, h21, ddb);
+    DeleteObject(ddb);
+    DeleteDC(dc);
 }
 
 /* ---- 2. GDI ANTIALIASED_QUALITY 16-level gamma ramp parity (gdi32:dib) ---- */

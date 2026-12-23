@@ -24,10 +24,13 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/reg_name.h"
 #include "util/crc32.h"
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "util/regf.h"
+#include "util/sa_copy.h"
+#include "util/sd_tail.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -38,6 +41,7 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <set>
 #include <map>
 #include <memory>
 #include <optional>
@@ -81,6 +85,7 @@ using u16 = std::u16string;
 #define REG_OPTION_BACKUP_RESTORE 4
 #define REG_OPTION_OPEN_LINK 8
 #define OPT_NO_PARENTS 0x10000   /* NtCreateKey: the key's parent has to be there */
+#define OPT_NO_NEW 0x20000       /* the creator's descriptor is refused: only a key that exists is opened */
 
 #define HKEY_CLASSES_ROOT ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKEY_CURRENT_USER ((HANDLE)(ULONG_PTR)0x80000001)
@@ -419,6 +424,7 @@ struct Registry {
         uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
         int lock_err = 0;                /* errno: hive_lock went on without the lock, so nothing may be written */
+        uint64_t stuck_gen = 0;          /* gen[] when the wait that timed out began */
         bool flock_works = false;        /* the file system has flock: it has been taken, or found held */
         bool log_new = false;            /* the log followed is still named "<log>.new" (finish_compaction) */
         off_t compact_at = COMPACT_AT;   /* the log size of the next compaction (later after one that failed) */
@@ -1364,8 +1370,12 @@ void hive_lock(int hive, bool exclusive)
                 h.flock_busy = true;
                 pthread_mutex_unlock(&h.compact_mu);
                 reg_unlock();
-                /* once timed out, the next calls do not wait as long again */
-                err = flock_until(h, fd, op, h.lock_err != ETIMEDOUT ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
+                /* once timed out, the next calls do not wait as long again, until somebody has written: then the lock is not stuck any
+                 * more (bug: a read at the moment of another program's write missed the newest changes) */
+                const uint64_t g = reg.gen ? __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) : 0;
+                const bool stuck = h.lock_err == ETIMEDOUT && g == h.stuck_gen;
+                h.stuck_gen = g;
+                err = flock_until(h, fd, op, !stuck ? lock_limit() : exclusive ? 1000000 /* 100 ms */ : 0);
                 reg_wrlock();
                 pthread_mutex_lock(&h.compact_mu);
                 h.flock_busy = false;
@@ -2747,7 +2757,7 @@ void seed_defaults()
     /* Titania's own data: HKLM\SECURITY\Runtime, which programs cannot open (find_key). A prefix from before kept it in
      * HKLM\Software\Titania, where any program could read it: moved (bug: a program saw a "Titania" key) */
     Key *tk = walk(m, PRIVATE_KEY, true);
-    walk(m, u"SAM", true);   /* listed under HKLM as on Windows, closed like SECURITY */
+    walk(m, u"SAM\\SAM", true);   /* both listed as on Windows, SAM\SAM closed like SECURITY (sam_root) */
     if (Key *old = walk(m, u"Software\\Titania", false)) {
         Key *sw = old->parent;
         merge_missing(tk, old);   /* values already moved win (an older Titania may have made the old key again) */
@@ -3387,7 +3397,7 @@ const int NATIVE_VIEW = 64;
  *   (by any process) is found on the next call, as on Windows: key_births says when to look.
  * - A new key goes to the hive where the deepest existing part of its path is, HKLM on a tie
  *   (kernelbase's best ancestor); an unelevated process is denied HKLM there, as on Windows (access checks).
- * - Delete removes the user's key first, then (a second delete) the machine's.
+ * - Delete removes the user's key or value first, then (a second delete) the machine's; RegDeleteTree both of every subkey.
  * - With HKCR overridden (RegOverridePredefKey) the override is a plain key. */
 struct Cr { bool on = false; Key *user = nullptr, *mach = nullptr; };
 
@@ -4059,6 +4069,15 @@ bool test_hooks()
     return v;
 }
 bool closed(Key *p, const char16_t *sub) { return in_security(p, sub) && !test_hooks(); }
+/* HKLM\SAM itself: opened and listed as on Windows, where only SAM\SAM is the system's (Win11 26100: reg query, export) */
+bool sam_root(Key *p, const char16_t *sub)
+{
+    while (sub && *sub == u'\\') sub++;
+    if (!sub || !*sub) return p && p->parent == &reg.machine && comp_is({ p->name.data(), p->name.size() }, "SAM");
+    size_t n = std::char_traits<char16_t>::length(sub);
+    while (sub[n - 1] == u'\\') n--;
+    return p == &reg.machine && comp_is({ sub, n }, "SAM");
+}
 /* the HKLM root's closed subkeys (SECURITY, SAM) in a tree going into or out of HKLM as a whole: left out */
 bool closed_child(const Key *root, const Key *c) { return root == &reg.machine && !test_hooks() && in_security(const_cast<Key *>(c), nullptr); }
 void drop_closed(Key *tree)
@@ -4152,7 +4171,7 @@ void make_top()
 const char16_t LINK_VALUE[] = u"symboliclinkvalue";
 LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &bufs, Key **found_out = nullptr)
 {
-    if (closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+    if (closed(*p, *sub) && !sam_root(*p, *sub)) return ERROR_ACCESS_DENIED;
     bool moved = false;   /* another path than the one checked above */
     for (int hops = 0;; hops++) {
         auto next = [&](const char16_t *&s) {
@@ -4180,7 +4199,7 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
             }
         }
         resolve(*p, *sub, view, p, sub, bufs.view);
-        if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+        if (moved && closed(*p, *sub) && !sam_root(*p, *sub)) return ERROR_ACCESS_DENIED;
         if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return ERROR_SUCCESS;
         Key *k = *p;
         const char16_t *s = *sub ? *sub : u"";
@@ -4282,6 +4301,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
     if (enforce && app_checks())
         if (a != p0 || !ph || is_predefined(ph) || need(ph, a, KEY_CREATE_SUB))
             if (LONG e = need_key(a, KEY_CREATE_SUB)) return e;
+    if (opt & OPT_NO_NEW) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) {
@@ -5186,9 +5206,73 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     return copy_out(d, v.type, type, data, dlen, ansi);
 }
 
+LONG refused(Key *k);
+void undo_from_files(Key *k);
 LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill = nullptr);
-/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide */
-LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
+/* the walk of RegDeleteTree, reg delete and SHDeleteKey opens each key below for this. A link is not entered, on purpose: Windows
+ * goes through it and destroys what it leads to, also outside the tree (and with a loop never ends: Win11 26100,
+ * q1440.regdel.*.link_*); here the link goes and its target stays, as no program can depend on the loss. Only a
+ * named key that is a link is followed, as there */
+const DWORD WALK_ = DELETE_ | KEY_ENUM | KEY_QUERY;
+bool stays(Key *k) { return closed_child(k->parent, k) || is_builtin_user_hive(k) || need_key(k, k->link ? DELETE_ : WALK_); }
+/* nothing below k (neither HKLM nor HKEY_USERS) refuses */
+bool free_below(Key *k)
+{
+    if (k->link || !app_checks()) return true;
+    bool plain = false;   /* subkeys without a descriptor of their own all have the same rights (but AppDataLow): checked once */
+    for (auto &c : k->children) {
+        const bool own = !c.second->sd.empty() || c.second->link || c.first == u"appdatalow";
+        if ((own || !plain) && stays(c.second)) return false;
+        plain |= !own;
+        if (!c.second->children.empty() && !free_below(c.second)) return false;
+    }
+    return true;
+}
+/* deletes the subkeys of k and, for a key of HKEY_CLASSES_ROOT in both parts (k is the user's), of mach, in the order of the
+ * merged view. A key that refuses stays, with the keys above it and their values. again (RegDeleteTree): lists anew after every
+ * delete, so a subkey in both parts goes in both, and ends at the first that refuses; else every name is deleted once: the
+ * user's key, and the machine's under it is only emptied. some: a key was deleted (Win11 26100, q1440.hkcr.*, *.refused_subkey).
+ * round: the named key was a link to this one. Where the walk comes to a link that leads here again, Windows goes round until its
+ * stack or memory ends: what comes after it stays (*_of_the_link.link_to_the_parent, .link_to_the_tree_itself) */
+LONG delete_below(Key *k, Key *mach, bool again, bool *some, Key *round = nullptr)
+{
+    std::set<u16> names;
+    for (Key *p : { k, mach }) if (p) for (auto &c : p->children) names.insert(c.first);
+    auto get = [](Key *p, const u16 &n) -> Key * { if (!p) return nullptr; auto it = p->children.find(n); return it == p->children.end() ? nullptr : it->second; };
+    LONG err = 0;
+    bool gone[2] = {};
+    for (const u16 &n : names) {
+        for (;;) {
+            Key *u = get(k, n), *m = get(mach, n), *c = u ? u : m;
+            LONG e = 0;
+            if (stays(c)) err = ERROR_ACCESS_DENIED;
+            else if (round && c->link && sub_key(c, 64, u"") == round) err = ERROR_NOT_ENOUGH_MEMORY;
+            else if (!c->link && ((u && m) || round || !free_below(c)) && (e = delete_below(c, u && m && !m->link ? m : nullptr, again, some, round))) err = e;
+            else {
+                Key *from = u ? k : mach;
+                record(OP_DELKEY, c); from->children.erase(n); free_tree(c);
+                gone[!u] = *some = true;
+                if (again && u && m) continue;
+            }
+            break;
+        }
+        if (err && (again || err == ERROR_NOT_ENOUGH_MEMORY)) break;
+    }
+    for (int i = 0; i < 2; i++) if (gone[i]) { touch(i ? mach : k); notify(i ? mach : k, NOTIFY_NAME); }
+    return err;
+}
+bool named_link(Key *p, const Cr &cr, int view, const char16_t *sub)   /* the key sub names is itself a link */
+{
+    if (!sub || !*sub || !__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return false;
+    for (Key *from : { cr.on ? cr.user : p, cr.on ? cr.mach : nullptr }) {
+        Key *k = nullptr; bool made;
+        if (from && !find_key(from, sub, view, false, REG_OPTION_OPEN_LINK, &k, &made) && k->link) return true;
+    }
+    return false;
+}
+/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some and keep:
+ * tt_reg_delete_listable; one: tt_reg_delete_tree */
+LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr, bool one = false, bool keep = false)
 {
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     RegLock l;
@@ -5199,7 +5283,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     if (!p) return no_key();
     if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     /* HKCR: the user's key if there is one, else the machine's */
-    std::optional<Txn> t;
+    std::optional<Txn> tm, t;
+    if (tree && cr.on) { tm.emplace(0); cr_recheck(cr, 0); }   /* both parts change */
     Key *k;
     if (LONG r = locked_sub(p, cr, open_view(sam, view), sub, t, &k)) return r;
     /* the key deleted needs DELETE (RegDeleteTree: and enumerating it); RegDeleteTree(h, NULL) empties h */
@@ -5207,14 +5292,38 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
     if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
-    if (tree && !(sub && *sub)) return clear_key(k, *t);   /* RegDeleteTree(h, NULL): delete contents, keep key */
+    const bool named = sub && *sub && !keep;
+    if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
+    if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
+    Txn &w = t ? *t : *tm;
+    if (tree && (k->parent || some)) {
+        Key *m = !one && cr.on && k->hive == 1 && k != classes_of(1) ? counterpart(k, 0) : nullptr;
+        /* the machine's part is what the name asked for (or the handle) leads to there: with a link in either part that is another
+         * key than the one at k's place, and neither is touched */
+        if (m && (m->link || m != (!cr.mach || !sub || !*sub ? cr.mach : sub_key(cr.mach, open_view(sam, view), sub)))) m = nullptr;
+        bool any = false;
+        Key *round = named_link(p, cr, open_view(sam, view), sub) ? k : nullptr;
+        if (m || round || (some && !named) || !free_below(k)) {
+            /* the walk is saved before anything else changes: what is undone after it knows only its own keys */
+            if (LONG e = refused(k)) return e;
+            if (m) if (LONG e = refused(m)) return e;
+            LONG r = delete_below(k, m, !some, some ? some : &any, round), e = w.commit();
+            if (e) undo_from_files(k);
+            if (m) if (LONG f = tm->commit()) { undo_from_files(m); if (!e) e = f; }
+            if (e) { if (some) *some = false; return e; }   /* (k and m may be other keys now) */
+            if (r) return r;
+        }
+        if (some && !named) return ERROR_SUCCESS;
+        if (m && !named && !m->values.empty()) { if (LONG r = need_key(m, KEY_SET)) return r; if (LONG r = clear_key(m, *tm)) return r; }
+    }
+    if (tree && !named) return clear_key(k, w);   /* RegDeleteTree(h, NULL): delete contents, keep key */
     if (!k->parent || is_builtin_user_hive(k)) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     uint64_t was = parent->write_time;
     record(OP_DELKEY, k);
     u16 name = lower(k->name);
     auto node = parent->children.take(name);
-    if (LONG e = t->commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
+    if (LONG e = w.commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
     free_tree(k);
     touch(parent);
     notify(parent, NOTIFY_NAME);
@@ -5223,16 +5332,28 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
+LONG tt_reg_delete_tree(HANDLE h, std::u16string_view sub, DWORD sam)
+{
+    if (!tt_reg_names_a_key(sub)) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
+    TT_REG_CALL;
+    return delete_key(h, u16(sub).c_str(), true, sam, nullptr, true);
+}
+LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {
 
 /* ------------------------------------------------------------------ whole trees */
 
-/* a private copy of a subtree */
-Key *clone(const Key *src)
+/* a private copy of a subtree. stop (RegCopyTree): it ends at the first link or subkey that refuses, and that is the answer of
+ * the call, with what came before it copied (Win11 26100, q1440.regdel.RegCopyTreeW.*) */
+Key *clone(const Key *src, LONG *stop = nullptr)
 {
     Key *k = new Key;
     k->name = src->name; k->cls = src->cls; k->link = src->link; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
-    for (auto &c : src->children) { Key *d = clone(c.second); d->parent = k; k->children.set(c.first, d); }
+    for (auto &c : src->children) {
+        if (stop && !*stop) *stop = c.second->link ? ERROR_INVALID_PARAMETER : need_key(c.second, KEY_QUERY | KEY_ENUM);
+        if (stop && *stop) break;
+        Key *d = clone(c.second, stop); d->parent = k; k->children.set(c.first, d);
+    }
     return k;
 }
 void destroy(Key *k) { destroy_children(k); delete k; }
@@ -5583,7 +5704,8 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     for (Key *a = d->parent; a; a = a->parent)
         if (a == s) return ERROR_INVALID_PARAMETER;   /* strict descendant cycle (Win26100: self returns ERROR_SUCCESS) */
     if (!s->cls.empty()) return ERROR_INVALID_PARAMETER;   /* Win11 26100 refuses a source key with a class, copying nothing */
-    Key *copy = clone(s);
+    LONG stop = 0;
+    Key *copy = clone(s, s == &reg.machine ? nullptr : &stop);   /* (HKLM: without its closed subkeys) */
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     bool ok = true;
     LONG e = ERROR_SUCCESS;
@@ -5596,7 +5718,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     }
     destroy(copy);
     if (e) return e;
-    return d->deleted ? ERROR_KEY_DELETED : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
+    return d->deleted ? ERROR_KEY_DELETED : !ok ? ERROR_FILENAME_EXCED_RANGE : stop;
 }
 
 LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
@@ -5669,15 +5791,19 @@ LONG key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> &buf, const char *pa
     }
     return ser_ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
-LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
+LONG save_key(HANDLE h, const char16_t *file, const void *sa, DWORD format = TT_REGF_FMT_LATEST)
 {
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    tt_sa_copy own;   /* (read twice, what no longer passed became a DACL that allows nobody) */
+    if (DWORD e = own.check(sa)) return (LONG)e;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     std::vector<uint8_t> buf;
     if (LONG e = key_bytes(h, format, buf, path.c_str())) return e;
-    bool ok = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
-    return ok ? ERROR_SUCCESS : save_file_error(path, errno);
+    if (!tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true)) return save_file_error(path, errno);
+    DWORD e = tt_sd_path_created(-1, path.c_str(), false, sa);   /* the saved keys are as protected as the caller says */
+    if (e) unlink(path.c_str());
+    return (LONG)e;
 }
 
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
@@ -6200,6 +6326,32 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 }
 #include "util/reg_list.h"
 /* (what is allocated under the lock is a copy of what the key holds in memory anyway) */
+/* errno: the lock could not be had to take over what others changed. lock_err alone may be left from a change that failed: with nothing
+ * to take over nobody tries the lock again (bug: every list of HKLM was an error from then on) */
+static int behind(int hive)
+{
+    const Registry::Hive &h = reg.hv[hive];
+    return !reg.gen || __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE) != h.seen_gen ? __atomic_load_n(&h.lock_err, __ATOMIC_RELAXED) : 0;
+}
+/* a list of a hive (or a loaded one) whose files could not be read is an error: the tree in memory is empty or has the defaults only.
+ * (refused() is for writers: it may change `mounts`, and here is only the read lock) */
+static LONG unread(Key *k)
+{
+    int e = reg.hv[k->hive].load_err;
+    for (Key *a = k; a; a = a->parent) for (const Mount &m : mounts) if (m.root == a && a->parent != &reg.machine) e = m.err;
+    if (int l = behind(k->hive)) e = l;
+    return e ? save_error(e) : ERROR_SUCCESS;
+}
+static LONG unread(Key *k, const Cr &cr)
+{
+    if (LONG e = unread(k)) return e;
+    return cr.on && cr.mach && cr.mach != k ? unread(cr.mach) : ERROR_SUCCESS;
+}
+bool tt_reg_unread(void)
+{
+    for (int i = 0; i < 2; i++) if (behind(i) || __atomic_load_n(&reg.hv[i].load_err, __ATOMIC_RELAXED)) return true;
+    return false;
+}
 LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
 {
     names.clear();
@@ -6210,6 +6362,7 @@ LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
     Key *k = key_of_ro(l, h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
     if (is_predefined(h)) if (LONG e = need(h, k, KEY_ENUM)) return e;
+    if (LONG e = unread(k, cr)) return e;
     const TrackedMap<Key *> *mach = cr.on && cr.mach ? &cr.mach->children : nullptr;
     for (size_t i = 0; Key *const *c = merged_at(k->children, mach, i); i++) names.push_back((*c)->name);
     return ERROR_SUCCESS;
@@ -6218,12 +6371,20 @@ LONG tt_reg_list_values(HANDLE h, std::vector<tt_reg_item> &items)
 {
     items.clear();
     TT_REG_CALL;
-    if (is_performance(h)) return performance_key(h, 50 /* ERROR_NOT_SUPPORTED */);
+    if (is_performance(h)) {   /* NT perflib's two values (enum_value) */
+        for (const char16_t *n : { u"Global", u"Costly" }) {
+            DWORD t = 0;
+            std::vector<BYTE> d = tt_perf_key_value(n, &t);
+            items.push_back({ n, t, std::move(d) });
+        }
+        return ERROR_SUCCESS;
+    }
     RegRdLock l;
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
     if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (LONG e = unread(k, cr)) return e;
     const TrackedMap<Value> *mach = cr.on && cr.mach ? &cr.mach->values : nullptr;
     for (size_t i = 0; const Value *v = merged_at(k->values, mach, i); i++) items.push_back({ v->name, v->type, v->data });
     return ERROR_SUCCESS;
@@ -6681,8 +6842,8 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
     if (!sub || !*sub) { *out = k; return ERROR_SUCCESS; }
     return tt_RegOpenKeyExA(k, sub, 0, 0x02000000, out);
 }
-static bool sa_ok(const void *sa);
-static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp);
+static bool sa_ok(const void *sa) { return !sa || mem_in(sa, TT_64 ? 24 : 12); }   /* (its descriptor: tt_sa_check) */
+static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32 = false);
 /* NtCreateKey, NtOpenKeyEx (ntdll.cpp): RegCreateKeyEx / RegOpenKeyEx; parent_there: a key is not made with its parents; cls == nullptr: open only */
 LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp)
 {
@@ -6707,23 +6868,39 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
     if (reg_needs_write_refresh()) { l.upgrade(); refresh_all(); }
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
-/* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
-static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
+static WINAPI LONG tt_RegCloseKey(HANDLE k);
+/* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor. win32: RegCreateKeyEx
+ * itself, which has answers of its own for a descriptor it refuses (sweep165, q1440.regcreate.*) */
+static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, bool win32)
 {
-    if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    const DWORD e = tt_sa_check(sa);
+    const bool denied = e == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ && !tt_sa_refuses_new(e, sa);   /* also a key that exists (sweep190, q1440.exists.*) */
+    if (e == 1314) opt |= OPT_NO_NEW;
+    else if (e) {
+        if (!win32) return (LONG)e;
+        if (e != 1307 /* ERROR_INVALID_OWNER */) return ERROR_INVALID_PARAMETER;
+        *out = NULL;
+        if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
+        return (LONG)e;
+    }
     if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
-    LONG r = open_key(k, sub, true, out, disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
+    LONG r = open_key(k, sub, true, out, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
+    if (denied && !r) { tt_RegCloseKey(*out); *out = NULL; return ERROR_ACCESS_DENIED; }
+    if (win32 && r == 1314 && e) {
+        if (denied) return ERROR_ACCESS_DENIED;
+        if (disp) *disp = 2;
+    }
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
+{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp); }
+{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp, true); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
@@ -6875,18 +7052,23 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     Str sn(n); TT_REG_CALL_ARGS(sn.ok);
     RegLock l;
-    Key *key = key_of(k, nullptr, nullptr, false, KEY_SET); if (!key) return no_key();
+    Cr cr;
+    Key *key = key_of(k, nullptr, &cr, false, KEY_SET); if (!key) return no_key();
     if (LONG e = need(k, key, KEY_SET)) return e;
+    std::optional<Txn> tm;
+    if (cr.on && key->hive == 1) { tm.emplace(0); cr_recheck(cr, 0); }
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
     Value gone; gone.name = sn.s ? name_of(sn.s) : u16();
-    u16 ln = lower(gone.name);
+    const u16 ln = lower(gone.name);
+    /* HKEY_CLASSES_ROOT: the machine's value when the user has none of that name (Win11 26100, q1440.hkcr.*_m0.both) */
+    if (tm && cr.mach && !key->values.count(ln) && cr.mach->values.count(ln)) { key = cr.mach; if (LONG e = need_key(key, KEY_SET)) return e; }
     std::optional<Value> old = key->values.take(ln);
     if (!old) return ERROR_FILE_NOT_FOUND;
     uint64_t was = key->write_time;
     record(OP_DELVAL, key, &gone);
     touch(key);
-    if (LONG e = t.commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
+    if (LONG e = (key->hive == 0 && tm ? *tm : t).commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
     notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return tt_RegDeleteValueW(k, (LPCWSTR)sn.s); }
@@ -7191,55 +7373,28 @@ static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *l
     *len = need;
     return ERROR_SUCCESS;
 }
-/* a program's descriptor with the SIDs and ACLs an absolute one points to is readable */
-static bool sd_ok(const void *sd)
-{
-    const BYTE *b = (const BYTE *)sd;
-    if (!mem_in(b, 20)) return false;
-    uint16_t control;
-    memcpy(&control, b + 2, 2);
-    if (control & 0x8000 /* SE_SELF_RELATIVE */) return true;   /* its offsets are checked where it is read */
-    const BYTE *part[4];   /* owner, group, SACL, DACL */
-    if (!mem_in(b + sizeof(void *), sizeof part)) return false;
-    memcpy(part, b + sizeof(void *), sizeof part);
-    for (int i = 0; i < 4; i++) {
-        if (!part[i] || (i >= 2 && !(control & (i == 2 ? 0x10 : 0x4)))) continue;
-        if (!mem_in(part[i], 8)) return false;
-        size_t n = i < 2 ? 8 + 4 * (size_t)part[i][1] : part[i][2] | part[i][3] << 8;
-        if (!mem_in(part[i], n)) return false;
-    }
-    return true;
-}
-/* RegCreateKeyEx's SECURITY_ATTRIBUTES, the same way */
-static bool sa_ok(const void *sa)
-{
-    const void *sd;
-    if (!sa) return true;
-    if (!mem_in(sa, TT_64 ? 24 : 12)) return false;
-    memcpy(&sd, (const char *)sa + sizeof(void *), sizeof sd);
-    return !sd || sd_ok(sd);
-}
 static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 {
     TT_REG_CALL;
     if (!(what & 0xF)) return ERROR_INVALID_PARAMETER;
-    if (sd && !sd_ok(sd)) return ERROR_NOACCESS;
-    if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
+    if (!sd) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
-    return (LONG)tt_key_store(k, what, sd, false);
+    const DWORD e = tt_key_store(k, what, sd, false);
+    /* unreadable, or a bad revision, ACL or SID: all the same here (sweep165, q1440.regset.*) */
+    return e == 998 || e == 1305 || e == 1336 || e == 1337 ? ERROR_INVALID_PARAMETER : (LONG)e;
 }
 
 /* whole trees and hive files */
 static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
-static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
-static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
+static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa); }
+static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags)
-{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
+{ Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags)
-{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
+{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, sa, flags); }
 static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }

@@ -749,15 +749,13 @@ public:
     ElemRef child(uint32_t n) { ElemRef r; r.in = me; r.tree = vt; r.node = n; r.gen = vt->gen(n); return r; }
 
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
-     * succeeds, RenameElement(x, L"") of a missing x is FILENOTFOUND); CreateStream(L"") stays INVALIDNAME */
+     * and CreateStream(L"") succeed, RenameElement(x, L"") of a missing x is FILENOTFOUND) */
     static bool elem_name_ok(const ustr &n) { return n.empty() || cfb::name_valid(n); }
     HRESULT create_elem(const WCHAR *name, DWORD m, uint8_t type, uint32_t *out)
     {
         ustr nm = wstr(name);
         if (!elem_name_ok(nm)) return cfb::STG_E_INVALIDNAME;
         bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
-        /* a stream needs a name, but a read-only parent denies first (Win11 26100) */
-        if (nm.empty() && type == cfb::T_STREAM) return ro ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_INVALIDNAME;
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
@@ -766,6 +764,7 @@ public:
                 return (ro && type != cfb::T_STORAGE) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
             }
             if (ro) return type == cfb::T_STORAGE ? cfb::STG_E_FILEALREADYEXISTS : cfb::STG_E_ACCESSDENIED;
+            if (nm.empty() && type == cfb::T_STREAM) return cfb::STG_E_FILEALREADYEXISTS;   /* STGM_CREATE replaces no unnamed one */
             if ((hr = vt->destroy(n)) < 0) return hr;
         } else if (ro) return cfb::STG_E_ACCESSDENIED;
         return vt->create(vn, nm, type, out);
@@ -791,7 +790,7 @@ public:
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
         if (!out) return cfb::STG_E_INVALIDPOINTER;
         *out = nullptr;
-        if (!name || !cfb::name_valid(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
+        if (!name || !elem_name_ok(wstr(name))) return cfb::STG_E_INVALIDNAME;   /* Win11: before the mode */
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
         HRESULT hr = child_mode(m, false, false);
@@ -937,13 +936,12 @@ public:
         if (flags > 1) return cfb::STG_E_INVALIDFLAG;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
         ustr nm = wstr(name), nn = wstr(newname);
-        if (!cfb::name_valid(nn)) return cfb::STG_E_INVALIDNAME;
+        if (!elem_name_ok(nn)) return cfb::STG_E_INVALIDNAME;   /* L"" is one (Windows 11, sweep166 MoveElementTo_with_it.empty) */
         tt::ComPtr<Storage> d = as_ours(dst);
         if (!d) {
             void *dvt = nullptr;
             void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
-            if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
-                return cfb::STG_E_INVALIDPOINTER;
+            bool bad = !tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own);
             /* another implementation: copy through its interface without holding Doc::lock */
             Pin pin(this);
             std::shared_ptr<Scope> sc;
@@ -957,6 +955,7 @@ public:
                 if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
                 sc = me; t = vt; n_gen = vt->gen(n);
             }
+            if (bad) return cfb::STG_E_INVALIDPOINTER;   /* after the source, which may not be there */
             HRESULT hr = copy_one_foreign(sc, t, n, n_gen, in, dst, (const WCHAR *)nn.c_str(), 0, flags == 1);
             if (hr >= 0 && flags == 0) {
                 Lock l(doc);
@@ -1119,8 +1118,8 @@ public:
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n, x;
-        /* Win11 26100 checks the destination first: an open one is denied, an existing one exists */
-        if (vt->find(vn, nt, &x) >= 0) return doc->is_open(vt, x) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_FILEALREADYEXISTS;
+        /* Win11 26100 checks the destination first: one that exists is denied, open or not */
+        if (vt->find(vn, nt, &x) >= 0) return cfb::STG_E_ACCESSDENIED;
         if (vt->find(vn, wstr(from), &n) < 0) return cfb::STG_E_FILENOTFOUND;
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
         return vt->rename(n, nt);
@@ -1465,7 +1464,15 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
     if (hr < 0) return hr;
     if (exclude && !(mode & STGM_TRANSACTED) && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
     bool write = can_write(mode) && !(mode & STGM_PRIORITY);
-    HANDLE h = open_file(name, write, file_share(mode), 3 /* OPEN_EXISTING */, &hr);
+    HANDLE h;
+    if ((mode & (3 | 0x70 | STGM_PRIORITY)) == STGM_SHARE_EXCLUSIVE) {
+        /* an exclusive reader needs the file to itself, also beside readers that hold no byte-range locks. Opened twice
+         * because plain readers may come later (CreateFile, StgIsStorageFile: ole32:storage32), which share 0 would stop.
+         * The gap: a deny-write reader that opens between the two is not noticed, both then read */
+        if (!(h = open_file(name, false, 0, 3 /* OPEN_EXISTING */, &hr))) return hr;
+        FileBacking unopened(h);
+    }
+    h = open_file(name, write, file_share(mode), 3 /* OPEN_EXISTING */, &hr);
     if (!h) return hr;
     FileBacking *fb = new FileBacking(h);
     if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }

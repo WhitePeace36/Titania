@@ -39,6 +39,7 @@
 #include <string.h>
 #include <strings.h>
 #include "util/random.h"
+#include "rpc_server_flag.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1001,6 +1002,7 @@ template <typename C> static DWORD enum_devices(rasdevinfo<C> *d, DWORD *cb, DWO
     };
     constexpr DWORD kCount = (DWORD)(sizeof(kDevs) / sizeof(kDevs[0]));
     if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
+    tt_rpc_server_start();   /* also when the buffer is too small */
     DWORD in_cb = *cb;
     if (d) {
         if (!readable(d, sizeof(DWORD))) return ERROR_INVALID_SIZE;

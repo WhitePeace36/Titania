@@ -453,7 +453,8 @@ static void test_rpcrt4(void)
     SetLastError(SENTINEL);
     CHECK(pCancel && pCancel((HANDLE)(uintptr_t)0xDEAD) == ERROR_ACCESS_DENIED && GetLastError() == ERROR_INVALID_HANDLE,
           "RpcCancelThread(bogus)");
-    CHECK(pStack && pStack(0x10000) == 1764 /* RPC_S_CANNOT_SUPPORT */, "RpcMgmtSetServerStackSize");
+    /* no server endpoint yet (Windows 11, wave_869:437 and sweep165 RpcMgmtSetServerStackSize.first_rpc_call_of_the_process.0x10000) */
+    CHECK(pStack && pStack(0x10000) == 0, "RpcMgmtSetServerStackSize");
     CHECK(pStrFree && pStrFree(NULL) == 87, "RpcStringFreeA(NULL)");
     CHECK(pComp && pComp(NULL, NULL, NULL, NULL, NULL, NULL) == 0, "RpcStringBindingComposeA(out=NULL)");
     GUID g;

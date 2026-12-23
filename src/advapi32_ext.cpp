@@ -5,6 +5,7 @@
 #include "security_internal.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
 #include <algorithm>
@@ -301,18 +302,14 @@ static bool resolve_trustee_sid_w(const TRUSTEE_W_E *t, sid_buf &out)
     if (!tr.ptstrName) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
         NTSTATUS pst = 0;
-        if (!probe_sid_read(tr.ptstrName, &pst) || !sid_valid(tr.ptstrName)) return false;
-        memcpy(out.b, tr.ptstrName, sid_len(tr.ptstrName));
-        return true;
+        return sid_copy(out, tr.ptstrName, &pst);
     }
     if (tr.TrusteeForm == 3 /* TRUSTEE_IS_OBJECTS_AND_SID */) {
         if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_SID_))) return false;
         OBJECTS_AND_SID_ os{};
         memcpy(&os, tr.ptstrName, sizeof os);
         NTSTATUS pst = 0;
-        if (!os.pSid || !probe_sid_read(os.pSid, &pst) || !sid_valid(os.pSid)) return false;
-        memcpy(out.b, os.pSid, sid_len(os.pSid));
-        return true;
+        return sid_copy(out, os.pSid, &pst);
     }
     const WCHAR *name = nullptr;
     if (tr.TrusteeForm == 1 /* TRUSTEE_IS_NAME */) {
@@ -716,7 +713,7 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
         return FALSE;
     }
     ACL_ hdr;
-    memcpy(&hdr, acl, sizeof(hdr));
+    tt_read_once(hdr, acl);
     if (hdr.AclSize < sizeof(ACL_)) return TRUE;
     if (!tt_mem_readable(acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
@@ -728,7 +725,7 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         WORD sz = 0;
-        memcpy(&sz, p + 2, 2);
+        tt_read_once(sz, p + 2);
         if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         p += sz;
     }
@@ -747,7 +744,7 @@ static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD 
         return FALSE;
     }
     ACL_ hdr;
-    memcpy(&hdr, acl, sizeof(hdr));
+    tt_read_once(hdr, acl);
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) ||
         !tt_mem_writable(acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
@@ -757,7 +754,7 @@ static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD 
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         WORD sz = 0;
-        memcpy(&sz, p + 2, 2);
+        tt_read_once(sz, p + 2);
         if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         p += sz;
     }
@@ -773,29 +770,20 @@ static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD 
 
 static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                            const GUID_EXT_ *obj_type, const GUID_EXT_ *inherit_type,
-                           const void *sid, BYTE ace_type)
+                           const void *sid, BYTE ace_type, DWORD audit = 0)
 {
-    if (!sid || !tt_mem_readable(sid, 8)) {
-        tt_set_last_error(ERR_INVALID_SID_);
-        return FALSE;
-    }
-    BYTE sid_hdr[8];
-    memcpy(sid_hdr, sid, 8);
-    if (sid_hdr[0] != 1 || sid_hdr[1] > 15) {
-        tt_set_last_error(ERR_INVALID_SID_);
-        return FALSE;
-    }
-    DWORD slen = 8u + 4u * (DWORD)sid_hdr[1];
-    if (!tt_mem_readable(sid, slen)) {
-        tt_set_last_error(ERR_INVALID_SID_);
-        return FALSE;
-    }
+    NTSTATUS pst = 0;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
+    if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    flags |= audit;
+    const DWORD slen = sid_len(sb.b);
     if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) {
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
     ACL_ hdr;
-    memcpy(&hdr, acl, sizeof(hdr));
+    tt_read_once(hdr, acl);
     if (hdr.AclRevision < 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
     if (hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_) || !tt_mem_writable(acl, hdr.AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
@@ -810,7 +798,7 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (p + 4 > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         WORD sz = 0;
-        memcpy(&sz, p + 2, 2);
+        tt_read_once(sz, p + 2);
         if (sz < 4 || p + sz > end) { tt_set_last_error(ERROR_INVALID_ACL); return FALSE; }
         p += sz;
     }
@@ -835,7 +823,7 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
     BYTE *cur = p + 12;
     if (obj_type)     { memcpy(cur, obj_type, 16); cur += 16; }
     if (inherit_type) { memcpy(cur, inherit_type, 16); cur += 16; }
-    memcpy(cur, sid, slen);
+    memcpy(cur, sb.b, slen);
 
     acl->AceCount = (WORD)(hdr.AceCount + 1u);
     return TRUE;
@@ -844,18 +832,12 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
 static WINAPI BOOL tt_AddAccessAllowedObjectAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                                                 GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid)
 {
-    NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
-    if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     return add_object_ace(acl, rev, flags, access, obj_type, inherit_type, sid, 5 /* ACCESS_ALLOWED_OBJECT_ACE_TYPE */);
 }
 
 static WINAPI BOOL tt_AddAccessDeniedObjectAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                                                GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid)
 {
-    NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
-    if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     return add_object_ace(acl, rev, flags, access, obj_type, inherit_type, sid, 6 /* ACCESS_DENIED_OBJECT_ACE_TYPE */);
 }
 
@@ -863,13 +845,8 @@ static WINAPI BOOL tt_AddAuditAccessObjectAce(ACL_ *acl, DWORD rev, DWORD flags,
                                               GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid,
                                               BOOL audit_success, BOOL audit_failure)
 {
-    NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
-    if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    DWORD f = flags;
-    if (audit_success) f |= 0x40u;
-    if (audit_failure) f |= 0x80u;
-    return add_object_ace(acl, rev, f, access, obj_type, inherit_type, sid, 7 /* SYSTEM_AUDIT_OBJECT_ACE_TYPE */);
+    return add_object_ace(acl, rev, flags, access, obj_type, inherit_type, sid, 7 /* SYSTEM_AUDIT_OBJECT_ACE_TYPE */,
+                          (audit_success ? 0x40u : 0u) | (audit_failure ? 0x80u : 0u));
 }
 
 static WINAPI BOOL tt_AdjustTokenGroups(HANDLE tok, BOOL reset, void *new_state, DWORD buflen, void *prev, DWORD *retlen)
@@ -894,8 +871,8 @@ static WINAPI BOOL tt_IsTokenRestricted(HANDLE tok)
 static WINAPI BOOL tt_EqualDomainSid(void *sid1, void *sid2, BOOL *equal)
 {
     NTSTATUS pst = 0;
-    if (!sid1 || !sid2 || !probe_sid_read(sid1, &pst) || !probe_sid_read(sid2, &pst) ||
-        !sid_valid(sid1) || !sid_valid(sid2)) {
+    sid_buf s1, s2;
+    if (!sid_copy(s1, sid1, &pst) || !sid_copy(s2, sid2, &pst)) {
         tt_set_last_error(ERR_INVALID_SID_);
         return FALSE;
     }
@@ -930,7 +907,7 @@ static WINAPI BOOL tt_EqualDomainSid(void *sid1, void *sid2, BOOL *equal)
         return false;
     };
     sid_buf d1{}, d2{};
-    if (!get_dom(sid1, d1) || !get_dom(sid2, d2)) {
+    if (!get_dom(s1.b, d1) || !get_dom(s2.b, d2)) {
         tt_set_last_error(ERR_NON_DOMAIN_SID_);
         return FALSE;
     }
@@ -950,7 +927,10 @@ static WINAPI BOOL tt_ConvertToAutoInheritPrivateObjectSecurity(SD_ *parent, SD_
     }
     *out = nullptr;
     NTSTATUS pst = 0;
-    if (!current || !probe_sd_read(current, &pst)) {
+    sd_snap cur_v;
+    bool bad_acl = false;
+    const bool cur_ok = sd_copy(cur_v, current, &pst, &bad_acl);
+    if (!cur_ok && pst) {
         tt_set_last_error(ERROR_INVALID_SECURITY_DESCR);
         return FALSE;
     }
@@ -958,16 +938,14 @@ static WINAPI BOOL tt_ConvertToAutoInheritPrivateObjectSecurity(SD_ *parent, SD_
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    sd_view cur_v{};
-    bool bad_acl = false;
-    if (!view_sd(current, (size_t)-1, cur_v, &bad_acl)) {
+    if (!cur_ok) {
         tt_set_last_error(bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR);
         return FALSE;
     }
-    sd_view par_v{};
+    sd_snap par_v;
     bool has_parent = false;
     if (parent) {
-        if (!probe_sd_read(parent, &pst) || !view_sd(parent, (size_t)-1, par_v, &bad_acl)) {
+        if (!sd_copy(par_v, parent, &pst, &bad_acl)) {
             tt_set_last_error(bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR);
             return FALSE;
         }
@@ -1210,7 +1188,9 @@ static DWORD audited_perms_from_acl_sid(const ACL_ *acl, const sid_buf &tsid, DW
     *fail_m = 0;
     if (!acl) return ERR_SUCCESS_;
     NTSTATUS pst = 0;
-    if (!probe_acl_read(acl, &pst) || !acl_ok(acl)) return ERROR_INVALID_ACL;
+    std::vector<BYTE> own;
+    if (!acl_copy(own, acl, &pst)) return ERROR_INVALID_ACL;
+    acl = (const ACL_ *)own.data();
     sid_buf everyone = make_sid(1, { 0 });
     const BYTE *p = (const BYTE *)acl + sizeof(ACL_);
     for (WORD i = 0; i < acl->AceCount; i++) {
@@ -1285,10 +1265,9 @@ template <class T, class EA> static DWORD lookup_sd_parts_impl(T **owner, T **gr
         (slist && !tt_mem_writable(slist, sizeof(void *))))
         return ERR_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst)) return ERR_INVALID_PARAMETER_;
-    sd_view v{};
+    sd_snap v;
     bool bad_acl = false;
-    if (!view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+    if (!sd_copy(v, sd, &pst, &bad_acl)) return pst ? ERR_INVALID_PARAMETER_ : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
 
     T *ow = nullptr, *gr = nullptr;
     ULONG ac = 0, sc = 0;
@@ -1603,13 +1582,10 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
     auto snsi = api<snsi_t>("advapi32", "SetNamedSecurityInfoW");
     auto gnsi = api<gnsi_t>("advapi32", "GetNamedSecurityInfoW");
     auto ropen = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto renum = api<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("advapi32", "RegEnumKeyExW");
     auto rclose = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     if (!snsi) return ERR_CALL_NOT_IMPLEMENTED_;
 
     std::vector<BYTE> empty_acl = make_acl({}, 0, 2);
-    std::vector<std::u16string> work;
-    work.push_back(std::u16string((const char16_t *)root_name, nlen));
     DWORD first_err = ERR_SUCCESS_;
     int setting = pis;
 
@@ -1655,62 +1631,72 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         return snsi((WCHAR *)cur.c_str(), obj_type, child_info, owner, group, child_dacl, child_sacl);
     };
 
-    for (size_t idx = 0; idx < work.size(); idx++) {
-        std::u16string cur = work[idx];
-        DWORD err = apply_one(cur, idx == 0);
-        if (progress && (setting == 2 /* ProgressInvokeEveryObject */ ||
-                         (setting == 3 /* ProgressInvokeOnError */ && err != 0))) {
-            int next_set = setting;
-            progress((WCHAR *)cur.c_str(), err, &next_set, args, err == 0 ? TRUE : FALSE);
-            if (next_set == 5 /* ProgressCancelOperation */) return err ? err : ERR_SUCCESS_;
-            if (next_set == 6 /* ProgressRetryOperation */) {
-                err = apply_one(cur, idx == 0);
-            } else {
-                setting = next_set;
-            }
-        }
-        if (err && !first_err) first_err = err;
-
-        /* Enqueue immediate children (cap total work to 4096 to prevent runaway). */
-        if (obj_type == 1 && work.size() < 4096) {
-            tt::U8 u8((const WCHAR *)cur.c_str());
+    /* The order and the calls of Win11 26100 (sweep156 tree rows): an object is called for after everything in it, the root
+     * last; each but the first of its parent also before it is changed (status 0, not set). An object whose list is refused gets
+     * the change and status 5, what is in it is left alone, and that is no error of the whole call. */
+    auto call = [&](const std::u16string &cur, DWORD status, BOOL set) {
+        if (!progress || !(setting == 2 /* ProgressInvokeEveryObject */ || (setting == 3 /* ProgressInvokeOnError */ && status))) return 0;
+        int next = setting;
+        progress((WCHAR *)cur.c_str(), status, &next, args, set);
+        if (next != 5 /* ProgressCancelOperation */ && next != 6 /* ProgressRetryOperation */) setting = next;
+        return next;
+    };
+    /* (a key deleted between its opening and its change: ERROR_INVALID_HANDLE, src/security_objects.cpp key_store_handle) */
+    auto vanished = [&](DWORD e) { return tt_reg_gone((LONG)e) || (obj_type == 1 ? e == ERR_PATH_NOT_FOUND_ : e == 6 /* ERROR_INVALID_HANDLE */); };
+    struct Object { std::u16string name; DWORD err, list_err; std::vector<std::u16string> in; size_t next; };
+    std::vector<Object> path;   /* from the root to the object at work */
+    /* changes the object and lists what is in it; false: deleted before its turn, nothing is left to change */
+    auto enter = [&](std::u16string cur) {
+        const bool is_root = path.empty();
+        Object o = { std::move(cur), 0, 0, {}, 0 };
+        /* opened before the change, which may take the right to list the subkeys away; listed after it, so that a subkey
+         * made meanwhile has the new rights by inheritance or is in the list */
+        HANDLE hk = nullptr, hive = nullptr;
+        std::u16string sub;
+        const bool is_key = obj_type == 4 && parse_named_reg_key_u16(o.name, hive, sub);
+        LONG kerr = is_key ? ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) : 0;
+        o.err = apply_one(o.name, is_root);
+        if (!is_root && vanished(o.err)) { if (hk) rclose(hk); return false; }
+        if (is_key) {
+            std::vector<std::u16string> names;
+            if (kerr && (is_root || action != 1 /* TREE_SEC_INFO_SET */)) kerr = ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008, &hk);
+            if (!kerr) kerr = tt_reg_list_keys(hk, names);
+            if (!tt_reg_gone(kerr)) o.list_err = (DWORD)kerr;
+            for (const auto &n : names) o.in.push_back(o.name + (o.name.back() == u'\\' ? u"" : u"\\") + n);
+            if (hk) rclose(hk);
+        } else if (obj_type == 1) {
+            tt::U8 u8((const WCHAR *)o.name.c_str());
             char *upath = tt_win_to_unix(u8.c_str());
-            if (upath) {
-                struct stat st{};
-                if (lstat(upath, &st) == 0 && S_ISDIR(st.st_mode)) {
-                    if (DIR *d = opendir(upath)) {
-                        while (struct dirent *de = readdir(d)) {
-                            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-                            if (work.size() >= 4096) break;
-                            std::u16string child = cur;
-                            if (!child.empty() && child.back() != u'\\' && child.back() != u'/') child.push_back(u'\\');
-                            child += tt_utf8_to_u16(de->d_name);
-                            work.push_back(std::move(child));
-                        }
-                        closedir(d);
+            struct stat st{};
+            if (upath && lstat(upath, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (DIR *d = opendir(upath)) {
+                    while (struct dirent *de = readdir(d)) {
+                        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                        o.in.push_back(o.name + (o.name.back() == u'\\' || o.name.back() == u'/' ? u"" : u"\\") + tt_utf8_to_u16(de->d_name));
                     }
-                }
-                free(upath);
+                    closedir(d);
+                } else if (errno != ENOENT) o.list_err = tt_errno_to_win(errno);
             }
-        } else if (obj_type == 4 && work.size() < 4096 && ropen && renum && rclose) {
-            HANDLE hive = nullptr;
-            std::u16string sub;
-            if (parse_named_reg_key_u16(cur, hive, sub)) {
-                HANDLE hk = nullptr;
-                if (ropen(hive, (const WCHAR *)sub.c_str(), 0, 0x0008 /* KEY_ENUMERATE_SUB_KEYS */, &hk) == 0 && hk) {
-                    for (DWORD k = 0; work.size() < 4096; k++) {
-                        WCHAR subname[260] = {};
-                        DWORD slen = 260;
-                        if (renum(hk, k, subname, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-                        std::u16string child = cur;
-                        if (!child.empty() && child.back() != u'\\') child.push_back(u'\\');
-                        child.append((const char16_t *)subname, slen);
-                        work.push_back(std::move(child));
-                    }
-                    rclose(hk);
-                }
-            }
+            free(upath);
         }
+        path.push_back(std::move(o));
+        return true;
+    };
+    enter(std::u16string((const char16_t *)root_name, nlen));
+    while (!path.empty()) {
+        Object &o = path.back();
+        if (o.next < o.in.size()) {
+            const bool first = !o.next;
+            std::u16string cur = std::move(o.in[o.next++]);
+            if (!first && call(cur, 0, FALSE) == 5) return first_err;
+            enter(std::move(cur));   /* (o is no longer valid) */
+            continue;
+        }
+        int next = call(o.name, o.err ? o.err : o.list_err, o.err == 0);
+        if (next == 5) return o.err;
+        if (next == 6) o.err = apply_one(o.name, path.size() == 1);
+        if (o.err && !first_err && !(path.size() > 1 && vanished(o.err))) first_err = o.err;
+        path.pop_back();
     }
     return first_err;
 }
@@ -1747,17 +1733,22 @@ static WINAPI BOOL tt_AccessCheckAndAuditAlarmW(const WCHAR *subsys, void *handl
         return FALSE;
     }
     *gen_on_close = FALSE;
+    /* recorded: q1440.check.AccessCheckAndAuditAlarm* (sweep164), q1440.as_system.* (sweep165) */
+    if (!TT_64 && sd && !tt_mem_readable(sd, sizeof(SD_))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* WOW64 */
+    if (!TokRef((HANDLE)(LONG_PTR)-5)) { tt_set_last_error(1309 /* ERROR_NO_IMPERSONATION_TOKEN */); return FALSE; }
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
+    sd_snap v;
+    if (!sd || !sd_copy(v, sd)) { tt_set_last_error(sd ? v.err : ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     *granted = 0;
     *status = FALSE;
-    NTSTATUS pst = 0;
-    if (!sd || !probe_sd_read(sd, &pst) || !mapping || !tt_mem_readable(mapping, sizeof(*mapping))) {
+    if (!mapping || !tt_mem_readable(mapping, sizeof(*mapping))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     GENERIC_MAPPING_ gm{};
     memcpy(&gm, mapping, sizeof gm);
     DWORD g = 0;
-    DWORD err = object_access(sd, desired, &gm, &g);
+    DWORD err = object_access_tok(v, desired, &gm, &g, -6, false /* generic rights in an ACE grant nothing, as in AccessCheck */);
     if (err == 0) {
         *granted = g;
         *status = TRUE;
@@ -2314,24 +2305,22 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
     ULONG mapped_cnt = 0;
 
     for (ULONG i = 0; i < count; i++) {
-        void *s = sids[i];
         NTSTATUS pst = 0;
-        if (!s || !probe_sid_read(s, &pst) || !sid_valid(s)) return ST_INVALID_PARAMETER_;
+        sid_buf sb;
+        if (!sid_copy(sb, sids[i], &pst)) return ST_INVALID_PARAMETER_;
         WCHAR nbuf[128] = {}, dbuf[128] = {};
         DWORD nl = 128, dl = 128;
         int use = 0;
-        if (lasw(nullptr, s, nbuf, &nl, dbuf, &dl, &use)) {
+        if (lasw(nullptr, sb.b, nbuf, &nl, dbuf, &dl, &use)) {
             items[i].mapped = true;
             items[i].use = use;
             items[i].name.assign((const char16_t *)nbuf, nl);
-            sid_buf sb{};
-            memcpy(sb.b, s, sid_len(s));
             DWORD rid = 0;
             domain_sid_of(sb, items[i].dsid, rid);
             items[i].dname.assign((const char16_t *)dbuf, dl);
             mapped_cnt++;
         } else {
-            char *ss = sid_string(s);
+            char *ss = sid_string(sb.b);
             if (ss) { items[i].name = tt_utf8_to_u16(ss); free(ss); }
         }
     }
@@ -2744,27 +2733,25 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
 }
 
 /* ---- LsaEnumerateAccounts / LsaEnumerateAccountsWithUserRight ---- */
-static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *filter_right)
+static LONG enumerate_lsa_right_accounts(const std::u16string *filter_right, std::vector<sid_buf> &out)
 {
-    std::vector<sid_buf> out;
     tt_reg_system reg_sys_;
     auto ropen = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto renum = api<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("advapi32", "RegEnumKeyExW");
     auto rclose = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
     auto s2s = api<BOOL (WINAPI *)(const WCHAR *, void **)>("advapi32", "ConvertStringSidToSidW");
-    if (!ropen || !renum || !rclose || !s2s) return out;
+    if (!ropen || !rclose || !s2s) return ST_SUCCESS_;
 
     HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
     HANDLE hk = nullptr;
     const char16_t *base = u"SYSTEM\\CurrentControlSet\\Control\\Lsa\\AccountRights";
-    if (ropen(hklm, (const WCHAR *)base, 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk) return out;
+    std::vector<std::u16string> subs;
+    LONG err = ropen(hklm, (const WCHAR *)base, 0, 0x20019 /* KEY_READ */, &hk);
+    if (!err) { err = tt_reg_list_keys(hk, subs); rclose(hk); }
+    if (err) return tt_reg_gone(err) ? ST_SUCCESS_ : ST_ACCESS_DENIED_;
     std::u16string want = filter_right ? to_lower_u16(*filter_right) : std::u16string();
 
-    for (DWORD i = 0;; i++) {
-        WCHAR sub[256] = {};
-        DWORD slen = 256;
-        if (renum(hk, i, sub, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        std::u16string full = std::u16string(base) + u"\\" + std::u16string((const char16_t *)sub, slen);
+    for (const auto &sub : subs) {
+        std::u16string full = std::u16string(base) + u"\\" + sub;
         std::vector<std::u16string> rights;
         if (!lsa_read_rights_for_sid(full, rights) || rights.empty()) continue;
         if (filter_right) {
@@ -2773,7 +2760,7 @@ static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *f
             if (!match) continue;
         }
         void *psid = nullptr;
-        if (s2s(sub, &psid) && psid) {
+        if (s2s((const WCHAR *)sub.c_str(), &psid) && psid) {
             if (sid_valid(psid)) {
                 sid_buf sb{};
                 memcpy(sb.b, psid, sid_len(psid));
@@ -2782,8 +2769,7 @@ static std::vector<sid_buf> enumerate_lsa_right_accounts(const std::u16string *f
             tt_heap_free(psid);
         }
     }
-    rclose(hk);
-    return out;
+    return ST_SUCCESS_;
 }
 
 static LONG pack_lsa_enum_sids(const std::vector<sid_buf> &sids, void **buf_out, ULONG *count_out)
@@ -2819,7 +2805,9 @@ static WINAPI LONG tt_LsaEnumerateAccounts(HANDLE pol, ULONG *ctx, void **buf_ou
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     if (*ctx != 0) return ST_NO_MORE_ENTRIES_;
-    std::vector<sid_buf> sids = enumerate_lsa_right_accounts(nullptr);
+    std::vector<sid_buf> sids;
+    st = enumerate_lsa_right_accounts(nullptr, sids);
+    if (st) return st;
     if (sids.empty()) return ST_NO_MORE_ENTRIES_;
     LONG r = pack_lsa_enum_sids(sids, buf_out, count_out);
     if (r == ST_SUCCESS_) *ctx = (ULONG)sids.size();
@@ -2840,7 +2828,9 @@ static WINAPI LONG tt_LsaEnumerateAccountsWithUserRight(HANDLE pol, LSA_US_ *rig
     if (right) {
         if (!read_lsa_us(right, rname, false, &st)) return st;
     }
-    std::vector<sid_buf> sids = enumerate_lsa_right_accounts(right ? &rname : nullptr);
+    std::vector<sid_buf> sids;
+    st = enumerate_lsa_right_accounts(right ? &rname : nullptr, sids);
+    if (st) return st;
     return pack_lsa_enum_sids(sids, buf_out, count_out);
 }
 
@@ -2873,19 +2863,20 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     if (!read_lsa_us_val(ti.FlatName, flat, true, &st)) return st;
     if (name.size() > 32766 || flat.size() > 32766) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!ti.Sid || !probe_sid_read(ti.Sid, &pst) || !sid_valid(ti.Sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, ti.Sid, &pst)) return ST_INVALID_PARAMETER_;
 
     tt::ScopedLock lk(lsa_ext_lock);
     std::u16string nl = to_lower_u16(name);
     for (const auto &tdp : g_trusted_domains) {
-        if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, ti.Sid))
+        if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
     auto td = std::make_shared<lsa_trusted_domain>();
     td->name = std::move(name);
     td->flat_name = flat.empty() ? td->name : std::move(flat);
-    td->sid_size = sid_len(ti.Sid);
-    memcpy(td->sid.b, ti.Sid, td->sid_size);
+    td->sid_size = sid_len(sb.b);
+    td->sid = sb;
     td->trust_direction = ti.TrustDirection;
     td->trust_type = ti.TrustType;
     td->trust_attributes = ti.TrustAttributes;
@@ -2903,12 +2894,13 @@ static WINAPI LONG tt_LsaDeleteTrustedDomain(HANDLE pol, void *sid)
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
     std::u16string erase_name;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
-            if (sid_eq(g_trusted_domains[i]->sid.b, sid)) {
+            if (sid_eq(g_trusted_domains[i]->sid.b, sb.b)) {
                 erase_name = to_lower_u16(g_trusted_domains[i]->name);
                 g_trusted_domains.erase(g_trusted_domains.begin() + (long)i);
                 break;
@@ -3189,13 +3181,14 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
     lsa_trusted_domain snap{};
     bool found = false;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (const auto &tdp : g_trusted_domains) {
-            if (sid_eq(tdp->sid.b, sid)) { snap = *tdp; found = true; break; }
+            if (sid_eq(tdp->sid.b, sb.b)) { snap = *tdp; found = true; break; }
         }
     }
     return found ? query_td_info(snap, info_class, buf_out) : ST_OBJECT_NAME_NOT_FOUND_;
@@ -3231,10 +3224,11 @@ static WINAPI LONG tt_LsaSetTrustedDomainInformation(HANDLE pol, void *sid, int 
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
     tt::ScopedLock lk(lsa_ext_lock);
     for (auto &tdp : g_trusted_domains) {
-        if (sid_eq(tdp->sid.b, sid)) return set_td_info(*tdp, info_class, buf);
+        if (sid_eq(tdp->sid.b, sb.b)) return set_td_info(*tdp, info_class, buf);
     }
     return ST_OBJECT_NAME_NOT_FOUND_;
 }
@@ -3410,12 +3404,9 @@ static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, v
     if (buf_ok) {
         if ((info_class == 3 || info_class == 4) && bufsz <= 65536u) {
             str_val.assign((const char16_t *)buf, bufsz / sizeof(WCHAR));
-        } else if (info_class == 10 && bufsz >= 8 && sid_valid(buf)) {
-            owner_len = sid_len(buf);
-            if (owner_len <= bufsz) {
-                memcpy(owner_sid.b, buf, owner_len);
-                owner_ok = true;
-            }
+        } else if (info_class == 10 && bufsz >= 8 && sid_copy(owner_sid, buf)) {
+            owner_len = sid_len(owner_sid.b);
+            owner_ok = owner_len <= bufsz;
         }
     }
 
@@ -3943,19 +3934,20 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     if (st) return st;
     if (name.empty() || name.size() > 32766) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
 
     tt::ScopedLock lk(lsa_ext_lock);
     std::u16string nl = to_lower_u16(name);
     for (const auto &tdp : g_trusted_domains) {
-        if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sid))
+        if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sb.b))
             return ST_OBJECT_NAME_COLLISION_;
     }
     auto td = std::make_shared<lsa_trusted_domain>();
     td->name = name;
     td->flat_name = name;
-    td->sid_size = sid_len(sid);
-    memcpy(td->sid.b, sid, td->sid_size);
+    td->sid_size = sid_len(sb.b);
+    td->sid = sb;
     td->trust_direction = 2; /* TRUST_DIRECTION_OUTBOUND */
     td->trust_type = 1;      /* TRUST_TYPE_DOWNLEVEL */
     auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access(access) };
@@ -3974,11 +3966,12 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     NTSTATUS pst = 0;
-    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+    sid_buf sb;
+    if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
 
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
-        if (sid_eq(tdp->sid.b, sid)) {
+        if (sid_eq(tdp->sid.b, sb.b)) {
             auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access(access) };
             if (!hobj) return ST_NO_MEMORY_;
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);

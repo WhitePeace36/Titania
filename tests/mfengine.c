@@ -1680,7 +1680,19 @@ typedef struct MockLookup {
     IMFTopologyServiceLookup iface;
     LONG refs;
     IMFTransform *mixer;
+    IUnknown *events;   /* the host's IMediaEventSink */
 } MockLookup;
+static const GUID kIID_IMediaEventSink = { 0x56a868a2, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+typedef struct { void **vtbl; LONG refs; } MockEvents;
+static HRESULT WINAPI me_qi(MockEvents *e, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &kIID_IMediaEventSink)) { InterlockedIncrement(&e->refs); *out = e; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI me_addref(MockEvents *e) { return InterlockedIncrement(&e->refs); }
+static ULONG WINAPI me_release(MockEvents *e) { return InterlockedDecrement(&e->refs); }
+static HRESULT WINAPI me_notify(MockEvents *e, LONG code, LONG_PTR a, LONG_PTR b) { (void)e; (void)code; (void)a; (void)b; return S_OK; }
+static void *me_vtbl[4] = { me_qi, me_addref, me_release, me_notify };
 static HRESULT WINAPI ml_qi(IMFTopologyServiceLookup *i, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFTopologyServiceLookup)) {
@@ -1698,11 +1710,49 @@ static HRESULT WINAPI ml_lookup(IMFTopologyServiceLookup *i, MF_SERVICE_LOOKUP_T
         objs[0] = m->mixer; *n = 1;
         return S_OK;
     }
+    if (IsEqualGUID(svc, &MR_VIDEO_RENDER_SERVICE) && IsEqualGUID(iid, &kIID_IMediaEventSink) && m->events && *n >= 1) {
+        IUnknown_AddRef(m->events);
+        objs[0] = m->events; *n = 1;
+        return S_OK;
+    }
     *n = 0;
     return MF_E_UNSUPPORTED_SERVICE;
 }
 static IMFTopologyServiceLookupVtbl ml_vtbl = { ml_qi, ml_addref, ml_release, ml_lookup };
 
+/* a host whose lookup has no IMediaEventSink: InitServicePointers fails with the lookup's error, and the presenter stays
+ * unconnected (recorded on Windows 11 26100: the mixer has an input type, no output type) */
+static void test_evr_unconnected(IMFTopologyServiceLookupClient *lc, MockLookup *lookup, IMFVideoPresenter *pres, IMFTransform *mixer)
+{
+    CHECKHR(IMFTopologyServiceLookupClient_InitServicePointers(lc, &lookup->iface), MF_E_UNSUPPORTED_SERVICE);
+    CHECK(lookup->refs == 1);
+    CHECKHR(IMFVideoPresenter_ProcessMessage(pres, MFVP_MESSAGE_INVALIDATEMEDIATYPE, 0), MF_E_INVALIDREQUEST);
+    IMFVideoMediaType *vmt = NULL;
+    CHECKHR(IMFVideoPresenter_GetCurrentMediaType(pres, &vmt), MF_E_NOT_INITIALIZED);
+    CHECK(!vmt);
+    IMFVideoDisplayControl *dc = NULL;
+    CHECKHR(IMFVideoPresenter_QueryInterface(pres, &IID_IMFVideoDisplayControl, (void **)&dc), S_OK);
+    if (dc) {
+        SIZE nat = { 7, 7 }, ar = { 7, 7 };
+        CHECKHR(IMFVideoDisplayControl_GetNativeVideoSize(dc, &nat, &ar), S_OK);
+        CHECK(!nat.cx && !nat.cy && !ar.cx && !ar.cy);
+        IMFVideoDisplayControl_Release(dc);
+    }
+    IMFSample *s = NULL;
+    IMFMediaBuffer *b = NULL;
+    CHECKHR(MFCreateSample(&s), S_OK);
+    CHECKHR(MFCreateMemoryBuffer(16, &b), S_OK);
+    IMFMediaBuffer_SetCurrentLength(b, 16);
+    IMFSample_AddBuffer(s, b);
+    CHECKHR(IMFTransform_ProcessInput(mixer, 0, s, 0), MF_E_TRANSFORM_TYPE_NOT_SET);
+    MFT_OUTPUT_DATA_BUFFER odb = { 0, s, 0, NULL };
+    DWORD status = 0;
+    LONGLONG ts = 0;
+    CHECKHR(IMFTransform_ProcessOutput(mixer, 0, 1, &odb, &status), E_NOINTERFACE);   /* a sample without a Direct3D surface */
+    CHECKHR(IMFSample_GetSampleTime(s, &ts), MF_E_NO_SAMPLE_TIMESTAMP);
+    IMFMediaBuffer_Release(b);
+    IMFSample_Release(s);
+}
 static void test_evr_and_video_format(void)
 {
     HMODULE mfplat = GetModuleHandleA("mfplat.dll");
@@ -1743,7 +1793,7 @@ static void test_evr_and_video_format(void)
     CHECK(vf.videoInfo.TransferMatrix == MFVideoTransferMatrix_BT709 && vf.videoInfo.NominalRange == MFNominalRange_16_235);
     CHECKHR(pInitVF_evr(&vf, MFStdVideoFormat_PAL), S_OK);
     CHECK(vf.videoInfo.dwWidth == 720 && vf.videoInfo.dwHeight == 576 && vf.videoInfo.FramesPerSecond.Numerator == 25);
-    CHECK(vf.videoInfo.ColorPrimaries == MFVideoPrimaries_BT470_2_SysBG && vf.videoInfo.TransferMatrix == MFVideoTransferMatrix_BT601);
+    CHECK(vf.videoInfo.ColorPrimaries == MFVideoPrimaries_EBU3213 && vf.videoInfo.TransferMatrix == MFVideoTransferMatrix_BT601);
     CHECKHR(pInitVF_mf(&vf, MFStdVideoFormat_ATSC_HD1080i), S_OK);
     CHECK(vf.videoInfo.dwWidth == 1920 && vf.videoInfo.dwHeight == 1080);
 
@@ -1824,22 +1874,29 @@ static void test_evr_and_video_format(void)
     }
     CHECK(surf.refs == 1);
 
-    /* Non-surface IUnknown fails cleanly */
-    MockLookup non_surf = { { &ml_vtbl }, 1, NULL };
-    samp = (IMFSample *)1;
-    CHECKHR(pSampleSurf((IUnknown *)&non_surf, &samp), E_NOINTERFACE);
-    CHECK(!samp && non_surf.refs == 1);
+    /* any object is taken; the buffer's IMFGetService asks it for the interface */
+    MockLookup non_surf = { { &ml_vtbl }, 1, NULL, NULL };
+    samp = NULL;
+    CHECKHR(pSampleSurf((IUnknown *)&non_surf, &samp), S_OK);
+    CHECK(samp != NULL);
+    if (samp) {
+        DWORD cnt = 0;
+        CHECKHR(IMFSample_GetBufferCount(samp, &cnt), S_OK);
+        CHECK(cnt == 1 && non_surf.refs > 1);
+        IMFSample_Release(samp);
+    }
+    CHECK(non_surf.refs == 1);
 
     /* MFCreateVideoMixer / Presenter / MixerAndPresenter validation & interfaces */
     IMFTransform *mixer = NULL;
     IMFVideoPresenter *pres = NULL;
     CHECKHR(pCreateMixer(NULL, &IID_IDirect3DDevice9, &IID_IMFTransform, NULL), E_POINTER);
-    CHECKHR(pCreateMixer((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFTransform, (void **)&mixer), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreateMixer((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFTransform, (void **)&mixer), E_NOINTERFACE);
     CHECKHR(pCreateMixer(NULL, &IID_IUnknown, &IID_IMFTransform, (void **)&mixer), E_INVALIDARG);
     CHECKHR(pCreateMixer(NULL, &IID_IDirect3DDevice9, &IID_ID3D12Device, (void **)&mixer), E_NOINTERFACE);
-    CHECKHR(pCreatePres((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFVideoPresenter, (void **)&pres), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreatePres((IUnknown *)&non_surf, &IID_IDirect3DDevice9, &IID_IMFVideoPresenter, (void **)&pres), E_NOINTERFACE);
     CHECKHR(pCreatePres(NULL, &IID_IUnknown, &IID_IMFVideoPresenter, (void **)&pres), E_INVALIDARG);
-    CHECKHR(pCreateBoth((IUnknown *)&non_surf, NULL, &IID_IMFTransform, (void **)&mixer, &IID_IMFVideoPresenter, (void **)&pres), CLASS_E_NOAGGREGATION);
+    CHECKHR(pCreateBoth((IUnknown *)&non_surf, NULL, &IID_IMFTransform, (void **)&mixer, &IID_IMFVideoPresenter, (void **)&pres), E_NOINTERFACE);
     CHECKHR(pCreateBoth(NULL, NULL, &IID_IMFTransform, (void **)&mixer, &IID_ID3D12Device, (void **)&pres), E_NOINTERFACE);
     CHECK(!mixer && !pres);
 
@@ -1869,7 +1926,8 @@ static void test_evr_and_video_format(void)
         DWORD z = 99, prefs = 0;
         MFVideoNormalizedRect rc = { 0.25f, 0.25f, 0.75f, 0.75f }, rc_out = { 0 };
         CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 0, &z), S_OK); CHECK(z == 0);
-        CHECKHR(IMFVideoMixerControl2_SetStreamZOrder(mc, 0, 1), E_INVALIDARG);
+        CHECKHR(IMFVideoMixerControl2_SetStreamZOrder(mc, 0, 1), MF_E_INVALIDREQUEST);
+        CHECKHR(IMFVideoMixerControl2_SetStreamZOrder(mc, 0, 3), E_INVALIDARG);   /* no such place with 3 streams */
         /* L2 regression: deleting intermediate stream 1 compacts stream 2 z-order to 1 so stream 3 gets unique z=2 */
         CHECKHR(IMFTransform_DeleteInputStream(mixer, 1), S_OK);
         CHECKHR(IMFVideoMixerControl2_GetStreamZOrder(mc, 2, &z), S_OK); CHECK(z == 1);
@@ -1888,9 +1946,8 @@ static void test_evr_and_video_format(void)
         IMFVideoPositionMapper *pm = NULL;
         float xin = 0.0f, yin = 0.0f;
         CHECKHR(IMFTransform_QueryInterface(mixer, &IID_IMFVideoPositionMapper, (void **)&pm), S_OK);
-        CHECKHR(IMFVideoPositionMapper_MapOutputCoordinateToInputStream(pm, 0.5f, 0.5f, 0, 0, &xin, &yin), S_OK);
-        CHECK(fabsf(xin - 0.5f) < 0.001f && fabsf(yin - 0.5f) < 0.001f);
-        IMFVideoPositionMapper_Release(pm);
+        CHECKHR(IMFVideoPositionMapper_MapOutputCoordinateToInputStream(pm, 0.5f, 0.5f, 0, 0, &xin, &yin), MF_E_TRANSFORM_TYPE_NOT_SET);
+        CHECK(xin == 0.0f && yin == 0.0f);   /* mapped below, once the types are set */
 
         CHECKHR(IMFTransform_DeleteInputStream(mixer, 0), MF_E_INVALIDSTREAMNUMBER);
         CHECKHR(IMFTransform_DeleteInputStream(mixer, 1), S_OK);
@@ -1921,10 +1978,16 @@ static void test_evr_and_video_format(void)
         IMFMediaType_Release(mt);
 
         IMFTopologyServiceLookupClient *lc = NULL;
-        MockLookup lookup = { { &ml_vtbl }, 1, mixer };
+        MockLookup lookup = { { &ml_vtbl }, 1, mixer, NULL };
         CHECKHR(IMFVideoPresenter_QueryInterface(pres, &IID_IMFTopologyServiceLookupClient, (void **)&lc), S_OK);
+        test_evr_unconnected(lc, &lookup, pres, mixer);
+        MockEvents events = { me_vtbl, 1 };
+        lookup.events = (IUnknown *)&events;
         CHECKHR(IMFTopologyServiceLookupClient_InitServicePointers(lc, &lookup.iface), S_OK);
         CHECKHR(IMFVideoPresenter_ProcessMessage(pres, MFVP_MESSAGE_INVALIDATEMEDIATYPE, 0), S_OK);
+        CHECKHR(IMFVideoPositionMapper_MapOutputCoordinateToInputStream(pm, 0.5f, 0.5f, 0, 0, &xin, &yin), S_OK);
+        CHECK(fabsf(xin - 0.5f) < 0.001f && fabsf(yin - 0.5f) < 0.001f);
+        IMFVideoPositionMapper_Release(pm);
 
         IMFVideoMediaType *cur_vmt = NULL;
         CHECKHR(IMFVideoPresenter_GetCurrentMediaType(pres, &cur_vmt), S_OK);
@@ -1979,6 +2042,7 @@ static void test_evr_and_video_format(void)
         IMFTopologyServiceLookupClient_Release(lc);
         IMFVideoPresenter_Release(pres);
         IMFTransform_Release(mixer);
+        CHECK(events.refs == 1 && lookup.refs == 1);
     }
     FreeLibrary(evr);
 }

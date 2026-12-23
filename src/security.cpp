@@ -15,6 +15,8 @@
 #include "util/sid.h"
 #include "proclist.h"
 #include "util/random.h"
+#include "util/sa_copy.h"
+#include "util/token_serial.h"
 #include <unordered_map>
 #include <time.h>
 #include <new>
@@ -164,14 +166,20 @@ sid_buf wk_sid(const wk &w)
     for (int i = 0; i < w.n; i++) memcpy(s.b + 8 + 4 * i, &w.subs[i], 4);
     return s;
 }
-bool sid_eq(const void *a, const void *b) { return sid_valid(a) && sid_valid(b) && sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a)); }
+bool sid_eq(const void *a, const void *b)
+{
+    WORD ha, hb;   /* revision and count */
+    if (!a || !b) return false;
+    tt_read_once(ha, a); tt_read_once(hb, b);
+    return ha == hb && (BYTE)ha == 1 && ha <= 0x0FFF && !memcmp(a, b, 8 + 4 * (size_t)(ha >> 8));
+}
 
 /* Shared zero-syscall variable-length SID/ACL/SECURITY_DESCRIPTOR read probes (tt_probe_read_range). */
 bool probe_sid_read(const void *sid, NTSTATUS *status)
 {
     if (!tt_probe_read_range(sid, 8, status)) return false;
     BYTE hdr[2];
-    memcpy(hdr, sid, 2);
+    tt_read_once(hdr, sid);
     if (hdr[0] != 1 || hdr[1] > 15) return true;   /* sid_valid() rejects as invalid descriptor/SID */
     return tt_probe_read_range(sid, 8 + 4 * (size_t)hdr[1], status);
 }
@@ -179,7 +187,7 @@ bool probe_acl_read(const void *acl, NTSTATUS *status)
 {
     if (!tt_probe_read_range(acl, sizeof(ACL_), status)) return false;
     WORD sz = 0;
-    memcpy(&sz, (const BYTE *)acl + 2, 2);
+    tt_read_once(sz, (const BYTE *)acl + 2);
     if (sz < sizeof(ACL_)) return true;            /* acl_ok() rejects as invalid ACL */
     return tt_probe_read_range(acl, sz, status);
 }
@@ -188,7 +196,7 @@ bool probe_sd_read(const SD_ *sd, NTSTATUS *status)
     if (!tt_probe_read_range(sd, 4, status)) return false;
     BYTE rev = 0; WORD ctrl = 0;
     memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
+    tt_read_once(ctrl, (const BYTE *)sd + 2);
     if (ctrl & 0x8000 /* SE_SELF_RELATIVE */) {
         if (!tt_probe_read_range(sd, 20, status)) return false;
         if (rev != 1) return true;
@@ -210,11 +218,102 @@ bool probe_sd_read(const SD_ *sd, NTSTATUS *status)
     if (!tt_probe_read_range(sd, sizeof(SD_), status)) return false;
     if (rev != 1) return true;
     SD_ hdr;
-    memcpy(&hdr, sd, sizeof hdr);
+    tt_read_once(hdr, sd);
     if (hdr.Owner && !probe_sid_read(hdr.Owner, status)) return false;
     if (hdr.Group && !probe_sid_read(hdr.Group, status)) return false;
     if ((ctrl & 0x10) && hdr.Sacl && !probe_acl_read(hdr.Sacl, status)) return false;
     if ((ctrl & 0x4) && hdr.Dacl && !probe_acl_read(hdr.Dacl, status)) return false;
+    return true;
+}
+bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st)
+{
+    auto readable = [&](size_t n) { return st ? tt_probe_read_range(sid, n, st) : tt_mem_readable(sid, n); };
+    if (st) *st = 0;
+    if (!readable(8)) return false;
+    WORD h;
+    tt_read_once(h, sid);
+    const BYTE n = (BYTE)(h >> 8);
+    if ((BYTE)h != 1 || n > 15) return false;
+    if (!readable(8 + 4 * (size_t)n)) return false;
+    memcpy(out.b, sid, 8 + 4 * (size_t)n);
+    out.b[0] = 1; out.b[1] = n;
+    return true;
+}
+bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st)
+{
+    auto readable = [&](size_t n) { return st ? tt_probe_read_range(acl, n, st) : tt_mem_readable(acl, n); };
+    if (st) *st = 0;
+    ACL_ h;
+    if (!readable(sizeof h)) return false;
+    tt_read_once(h, acl);
+    if (h.AclSize < sizeof h || !readable(h.AclSize)) return false;
+    out.assign((const BYTE *)acl, (const BYTE *)acl + h.AclSize);
+    memcpy(out.data(), &h, sizeof h);
+    return acl_ok((const ACL_ *)out.data(), h);
+}
+/* probe_sd_read and view_sd in one pass: every part is probed before the first one is judged */
+bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned any)
+{
+    auto refuse = [&](DWORD e) { v.err = e; if (bad_acl) *bad_acl = e == 1336 /* ERROR_INVALID_ACL */; return false; };
+    auto readable = [&](const void *p, size_t n) {
+        if (st ? tt_probe_read_range(p, n, st) : tt_mem_readable(p, n)) return true;
+        v.bad = (const BYTE *)p + n - 1;
+        return refuse(998 /* ERROR_NOACCESS */);
+    };
+    if (st) *st = 0;
+    if (bad_acl) *bad_acl = false;
+    v.err = 0; v.bad = nullptr;
+    if (!readable(sd, 4)) return false;
+    DWORD h;
+    tt_read_once(h, sd);
+    v.rev = (BYTE)h; v.sbz1 = (BYTE)(h >> 8); v.ctrl = (WORD)(h >> 16);
+    const bool rel = v.ctrl & 0x8000;   /* SE_SELF_RELATIVE */
+    if (!readable(sd, rel ? 20 : sizeof(SD_))) return false;
+    if (v.rev != 1) return refuse(1305 /* ERROR_UNKNOWN_REVISION */);
+    const BYTE *src[4];
+    if (rel) {
+        DWORD off[4];
+        tt_read_once(off, (const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (off[i] && !(any & SD_ANY_PART)) {
+                if (off[i] & 3) return refuse(998);   /* Windows' probe wants aligned addresses */
+                if (off[i] < 20) return refuse(1338 /* ERROR_INVALID_SECURITY_DESCR */);
+            }
+            src[i] = off[i] ? (const BYTE *)((uintptr_t)sd + off[i]) : nullptr;
+        }
+    } else tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+    if (!(v.ctrl & 0x10) && !(any & SD_ANY_PART)) src[2] = nullptr;
+    if (!(v.ctrl & 0x4) && !(any & SD_ANY_PART)) src[3] = nullptr;
+    BYTE head[4][8];
+    size_t len[4], total = 0;
+    bool sid_bad = false, acl_bad = false;
+    for (int i = 0; i < 4; i++) {
+        v.part[i] = nullptr;
+        len[i] = 0;
+        if (!src[i]) continue;
+        if (rel && src[i] < (const BYTE *)sd) { if (st) *st = STATUS_ACCESS_VIOLATION; return refuse(998); }   /* wraps around */
+        if (!readable(src[i], 8)) return false;
+        tt_read_once(head[i], src[i]);
+        if (i < 2) {
+            if (!(any & SD_ANY_SID) && (head[i][0] != 1 || head[i][1] > 15)) { sid_bad = true; continue; }
+            len[i] = 8 + 4 * (size_t)head[i][1];
+        } else if ((len[i] = tt_rd16_le(head[i] + 2)) < 8) { acl_bad = true; continue; }
+        if (!readable(src[i], len[i])) return false;
+        total += (len[i] + 3) & ~(size_t)3;
+    }
+    if (sid_bad) return refuse(1337 /* ERROR_INVALID_SID */);
+    if (acl_bad) return refuse(1336);
+    v.used = total;
+    BYTE *at = v.small;
+    if (total > sizeof v.small) { v.big.resize(total); at = v.big.data(); }
+    for (int i = 0; i < 4; i++) {
+        if (!len[i]) continue;
+        memcpy(at, src[i], len[i]);
+        memcpy(at, head[i], 8);
+        if (i >= 2 && !acl_ok((const ACL_ *)at)) return refuse(1336);
+        v.part[i] = at;
+        at += (len[i] + 3) & ~(size_t)3;
+    }
     return true;
 }
 
@@ -259,11 +358,14 @@ DWORD imp_kind(int level) { return (2u << 8) | (DWORD)level; }
 /* LUIDs for token ids and NtAllocateLocallyUniqueId (shared monotonic 64-bit counter) */
 static uint64_t next_luid64(void) { static uint64_t n = 0x100000ull; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
 uint32_t next_luid(void) { return (uint32_t)next_luid64(); }
+static uint64_t next_serial(void) { static uint64_t n; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+/* after a change, under t->lock: a new ModifiedId, as Windows, and a new serial */
+void token_changed(token *t) { t->modified = { next_luid(), 0 }; __atomic_store_n(&t->serial, next_serial(), __ATOMIC_RELEASE); }
 token *token_new(DWORD kind)
 {
     token *t = new token();
     t->refs = 1; t->kind = kind; t->il = -1;
-    t->id = { next_luid(), 0 }; t->modified = t->id;
+    t->id = { next_luid(), 0 }; t->modified = t->id; t->serial = next_serial();
     pthread_mutex_init(&t->lock, NULL);
     return t;
 }
@@ -329,6 +431,17 @@ token *thread_token(tt_thread *t)   /* + a reference, or NULL */
     if (k) token_ref(k);
     return k;
 }
+} // namespace tt_sec
+uint64_t tt_impersonation_serial(void)
+{
+    if (!tt_thread_has_teb() || tt_as_process) return 0;
+    void *const *slot = &tt_current()->imp_token;
+    if (!__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return 0;
+    tt::ScopedLock l(imp_lock);   /* another thread may take the token away (SetThreadToken) */
+    const token *k = (const token *)*slot;
+    return k ? __atomic_load_n(&k->serial, __ATOMIC_ACQUIRE) : 0;
+}
+namespace tt_sec {
 void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */
 {
     if (!t) { token_unref(k); return; }
@@ -358,9 +471,9 @@ DWORD token_access(DWORD a)
 }
 DWORD token_open_check(DWORD access)
 {
+    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;   /* before the privilege (sweep192 OpenProcessToken.own_process.impossible_access) */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;
     if ((access & 0x001FFFFFu) & ~0x001F01FFu) return ERROR_ACCESS_DENIED;
     if (!token_access(access) && !(access & 0x01000000u)) return ERROR_ACCESS_DENIED;
     return 0;
@@ -581,6 +694,7 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if constexpr (!TT_64) *t = NULL;   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
     token *tk = process_token();
     bool owned = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -605,9 +719,10 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
-    *t = token_handle(tk, access);
+    HANDLE h = token_handle(tk, access);
     if (owned) token_unref(tk);
-    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    *t = h;
     return TRUE;
 }
 /* the tt_thread a thread handle names (-2: the calling thread) */
@@ -630,7 +745,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
 {
     (void)self;
     if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    *t = NULL;
+    if constexpr (!TT_64) *t = NULL;   /* as OpenProcessToken */
     tt::Ref href; tt_thread *thr = thread_of(th, href);
     tt::Ref rref; tt_object *rthr = !thr ? remote_thread(th, rref) : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -646,9 +761,10 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
     if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
-    *t = token_handle(k, access);
+    HANDLE h = token_handle(k, access);
     token_unref(k);
-    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+    *t = h;
     return TRUE;
 }
 /* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled
@@ -682,9 +798,10 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
     token_unref(n);
     return *out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
-static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
+static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, const void *sa, int level, int type, HANDLE *out)
 {
-    DWORD e = tt_sa_check(sa);
+    tt_sa_copy own;
+    DWORD e = own.check(sa, true);
     if (!e && !out) e = ERROR_INVALID_PARAMETER;
     if (!e && type != 1 && type != 2) e = ERROR_INVALID_PARAMETER;
     if (!e) e = duplicate_token(src, access, level, type, false, out);
@@ -1201,13 +1318,13 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (len < sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!info || !tt_mem_readable(info, sizeof(void *))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         void *p = nullptr;
-        memcpy(&p, info, sizeof p);
+        tt_read_once(p, info);
         if (cls == 6) {
             std::vector<BYTE> *nd = nullptr;
             if (p) {
                 if (!tt_mem_readable(p, sizeof(ACL_))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
                 WORD asz = 0;
-                memcpy(&asz, (const BYTE *)p + 2, 2);
+                tt_read_once(asz, (const BYTE *)p + 2);
                 if (asz < sizeof(ACL_)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
                 if (!tt_mem_readable(p, asz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
                 nd = new (std::nothrow) std::vector<BYTE>((const BYTE *)p, (const BYTE *)p + asz);
@@ -1224,12 +1341,13 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
             tt::ScopedLock l(tk->lock);
             delete tk->dacl;
             tk->dacl = nd;
+            token_changed(tk.t);
             return TRUE;
         }
         if (!p) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
         if (!tt_mem_readable(p, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         BYTE shdr[8];
-        memcpy(shdr, p, 8);
+        tt_read_once(shdr, p);
         if (!sid_valid(shdr)) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
         DWORD sl = sid_len(shdr);
         if (!tt_mem_readable(p, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -1247,6 +1365,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
             bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << admin_idx));
             if (!sid_eq(local_sid.b, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
             tk->owner_admins = admins;
+            token_changed(tk.t);
             return TRUE;
         }
         group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(local_sid.b, u.b);
@@ -1254,17 +1373,18 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (!ok) { tt_set_last_error(ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
         tt::ScopedLock l(tk->lock);
         tk->group = local_sid;
+        token_changed(tk.t);
         return TRUE;
     }
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL { { PSID, Attributes } } */
         if (len < 2 * sizeof(void *)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!info || !tt_mem_readable(info, 2 * sizeof(void *))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         const BYTE *sid = nullptr;
-        memcpy(&sid, info, sizeof sid);
+        tt_read_once(sid, info);
         if (!sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_mem_readable(sid, 8)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         BYTE shdr[8];
-        memcpy(shdr, sid, 8);
+        tt_read_once(shdr, sid);
         /* a mandatory label SID: S-1-16-<rid> (bug: any SID was accepted and the level never changed) */
         if (!sid_valid(shdr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD sl = sid_len(shdr);
@@ -1283,6 +1403,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt::ScopedLock l(tk->lock);
         if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
+        token_changed(tk.t);
         if (rid < 12288) tt_sec_limited = true;   /* (the process's token, or one a thread may use) */
         return TRUE;
     }
@@ -1322,10 +1443,8 @@ static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
     if (t && !token_type_imp(k)) { tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_); return FALSE; }
     if (!is || !sid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS pst = 0;
-    if (!probe_sid_read(sid, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    sid_buf local_sid = {};
-    memcpy(local_sid.b, sid, sid_len(sid));
+    sid_buf local_sid;
+    if (!sid_copy(local_sid, sid, &pst)) { tt_set_last_error(pst ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER); return FALSE; }
     bool member = false;
     {
         tt::ScopedLock l(k->lock);
@@ -1461,7 +1580,7 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
     if (!disable_all && state) {
         DWORD nstate = 0;
         if (count_override >= 0) nstate = (DWORD)count_override;
-        else memcpy(&nstate, state, 4);
+        else tt_read_once(nstate, state);
         for (DWORD k = 0; k < nstate; k++) {
             DWORD ent[3];
             memcpy(ent, state + 1 + 3 * (size_t)k, sizeof ent);
@@ -1511,8 +1630,8 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
         if (!too_small) {
             int n = 0;
             for (int i = 0; i < t->nprivs; i++) if (!removed[i]) { t->p[n].luid = t->p[i].luid; t->p[n].attrs = newattrs[i]; n++; }
-            if (changed) t->modified = { next_luid(), 0 };
             t->nprivs = n;
+            if (changed) token_changed(t);
         }
     }
     if (prev) {
@@ -1529,7 +1648,7 @@ static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DW
     if (!disable_all && state) {
         if (!tt_mem_readable(state, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         DWORD count = 0;
-        memcpy(&count, state, sizeof count);
+        tt_read_once(count, state);
         if (count > ((size_t)-1 - 4u) / 12u || !tt_mem_readable(state, 4u + (size_t)count * 12u)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
@@ -1562,8 +1681,8 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
         return FALSE;
     }
     DWORD count = 0, ctrl = 0;
-    memcpy(&count, set, 4);
-    memcpy(&ctrl, set + 1, 4);
+    tt_read_once(count, set);
+    tt_read_once(ctrl, set + 1);
     if (count > ((size_t)-1 - 8u) / 12u || (count && !tt_mem_writable(set, 8u + (size_t)count * 12u))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
@@ -1575,9 +1694,9 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
     for (DWORD i = 0; i < count; i++) {
         size_t off = 2u + 3u * (size_t)i;
         DWORD lo = 0, hi = 0, attrs = 0;
-        memcpy(&lo, set + off, 4);
-        memcpy(&hi, set + off + 1, 4);
-        memcpy(&attrs, set + off + 2, 4);
+        tt_read_once(lo, set + off);
+        tt_read_once(hi, set + off + 1);
+        tt_read_once(attrs, set + off + 2);
         bool on = !hi && token_priv_enabled(k.t, lo);
         if (on) { any = true; attrs |= 0x80000000u; memcpy(set + off + 2, &attrs, 4); }
         else every = false;
@@ -1622,7 +1741,7 @@ static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
     BYTE ha[8], hb[8];
-    memcpy(ha, a, 8); memcpy(hb, b, 8);
+    tt_read_once(ha, a); tt_read_once(hb, b);
     if (ha[0] != hb[0] || ha[1] != hb[1] || ha[1] > 15) return FALSE;
     DWORD len = 8u + 4u * ha[1];
     if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
@@ -1633,7 +1752,7 @@ static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
     tt_set_last_error(0);
     if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
     BYTE ha[8], hb[8];
-    memcpy(ha, a, 8); memcpy(hb, b, 8);
+    tt_read_once(ha, a); tt_read_once(hb, b);
     BYTE cnt = ha[1];
     if (ha[0] != hb[0] || cnt != hb[1] || cnt > 15) return FALSE;
     DWORD len = 8u + 4u * cnt;
@@ -1643,14 +1762,15 @@ static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
     if (!src || !tt_mem_readable(src, 8)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    BYTE hdr[8];
-    memcpy(hdr, src, 8);
+    BYTE hdr[8];   /* any revision is copied, so not sid_copy */
+    tt_read_once(hdr, src);
     BYTE cnt = hdr[1];
     DWORD sl = 8u + 4u * cnt;
     if (cnt > 15 || !tt_mem_readable(src, sl) || len < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(dst, sl)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(dst, src, sl);
+    memmove(dst, src, sl);   /* dst may overlap src */
+    memcpy(dst, hdr, 8);
     return TRUE;
 }
 static WINAPI DWORD *tt_GetSidSubAuthority(void *s, DWORD i) { tt_set_last_error(0); return (DWORD *)((BYTE *)s + 8 + 4 * i); }
@@ -1658,7 +1778,9 @@ static WINAPI BYTE *tt_GetSidSubAuthorityCount(void *s) { tt_set_last_error(0); 
 static WINAPI void *tt_GetSidIdentifierAuthority(void *s) { tt_set_last_error(0); return (BYTE *)s + 2; }
 static WINAPI BOOL tt_IsWellKnownSid(const void *s, int type)
 {
-    if (!sid_readable_valid(s)) return FALSE;
+    sid_buf sb;
+    if (!sid_copy(sb, s)) return FALSE;
+    s = sb.b;
     if (type == 21 /* WinLogonIdsSid: S-1-5-5-X-Y */) { const BYTE *b = (const BYTE *)s; DWORD r0; return b[1] == 3 && !memcmp(b + 2, "\0\0\0\0\0\5", 6) && (memcpy(&r0, b + 8, 4), r0 == 5); }
     for (const wk &w : known) if (w.type == type) { sid_buf b = wk_sid(w); return sid_eq(s, b.b); }
     return FALSE;
@@ -1692,7 +1814,7 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
     if (domain) {
         if (!tt_mem_readable(domain, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BYTE hdr[8];
-        memcpy(hdr, domain, 8);
+        tt_read_once(hdr, domain);
         if (hdr[0] != 1 || hdr[1] > 15) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD dl = 8u + 4u * hdr[1];
         if (!tt_mem_readable(domain, dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1729,9 +1851,10 @@ char *tt_sec::sid_string(const void *s)
 static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    sid_buf sb;
+    if (!sid_copy(sb, s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    char *a = sid_string(s); size_t n = strlen(a);
+    char *a = sid_string(sb.b); size_t n = strlen(a);
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
     if (!w) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)a[i];
@@ -1742,9 +1865,10 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    sid_buf sb;
+    if (!sid_copy(sb, s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    char *a = sid_string(s); size_t n = strlen(a);
+    char *a = sid_string(sb.b); size_t n = strlen(a);
     char *r = (char *)tt_local_alloc(n + 1, false);
     if (!r) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(r, a, n + 1); free(a);
@@ -1935,15 +2059,9 @@ static NTSTATUS_S probe_token_groups(const void *tg, std::vector<sid_buf> &out)
     out.reserve(count);
     for (DWORD i = 0; i < count; i++) {
         sid_attr_ sa = {};
-        memcpy(&sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_), sizeof sa);
-        if (!tt_probe_read_range(sa.sid, 8, &pst)) return (NTSTATUS_S)pst;
-        BYTE hdr[8];
-        memcpy(hdr, sa.sid, 8);
-        if (hdr[0] != 1 || hdr[1] > 15) return (NTSTATUS_S)0xC0000078;   /* STATUS_INVALID_SID */
-        size_t slen = 8u + (size_t)hdr[1] * 4u;
-        if (!tt_probe_read_range(sa.sid, slen, &pst)) return (NTSTATUS_S)pst;
-        sid_buf b = {};
-        memcpy(b.b, sa.sid, slen);
+        tt_read_once(sa, (const BYTE *)tg + offsetof(tok_groups_, groups) + (size_t)i * sizeof(sid_attr_));
+        sid_buf b;
+        if (!sid_copy(b, sa.sid, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;   /* STATUS_INVALID_SID */
         out.push_back(b);
     }
     return 0;
@@ -2053,7 +2171,7 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     if (!acl) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
     if (!tt_probe_write_range(acl, sizeof(ACL_), &pst)) return (NTSTATUS_S)pst;
     ACL_ hdr = {};
-    memcpy(&hdr, acl, sizeof hdr);
+    tt_read_once(hdr, acl);
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4)
         return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
     if (hdr.AclSize < sizeof(ACL_)) return (NTSTATUS_S)0xC0000077; /* STATUS_INVALID_ACL */
@@ -2062,7 +2180,7 @@ static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWO
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - e) < 4u) return (NTSTATUS_S)0xC0000077;
         WORD sz = 0;
-        memcpy(&sz, e + 2, 2);
+        tt_read_once(sz, e + 2);
         if (sz < 4u || (size_t)(lim - e) < sz) return (NTSTATUS_S)0xC0000077;
         e += sz;
     }

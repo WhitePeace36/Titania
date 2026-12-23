@@ -1,6 +1,7 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "process_internal.h"
+#include "util/call_site.h"
 #include "util/unwind_lock.h"
 #include "thread_times.h"
 #include "util/sig_entry.h"
@@ -375,12 +376,12 @@ static bool at_syscall(void *uc, uintptr_t *caller)
     if (!syscall_insn(pc) && !(before && syscall_insn(pc - 2))) return false;
     *caller = (uintptr_t)pc;
 #ifndef __x86_64__
-    /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
+    /* __kernel_vsyscall */
     if (!in_ranges(ns->r, ns->n, (uintptr_t)pc)) {
         const uint8_t *after = syscall_insn(pc) ? pc + 2 : pc;
         if (syscall_insn(after)) after += 2;   /* sysenter followed by the int $0x80 its restart uses */
         const uintptr_t *sp = (const uintptr_t *)UC_SP(uc);
-        int ret = *after == 0xC3 ? 0 : 3;
+        const int ret = tt::vsyscall_pushed(*after);
         *caller = sp[ret];
         /* libc's helper for calls with six arguments (mmap2 among them): "push %ebx; push %edi; push %ebp; ...; call
          * *%gs:0x10; pop %ebp; pop %edi; pop %ebx; ret": the code that made the call is one frame up. (Found by
@@ -576,20 +577,6 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* where the frame below keeps this address */
     return _URC_END_OF_STACK;
 }
-/* is there a call instruction right in front of ra (so that ra is a return address)? "call rel32", or one of
- * the "call *r/m" forms (FF /2): the length its ModRM byte gives must end exactly at ra */
-static bool call_before(const uint8_t *ra)
-{
-    if (ra[-5] == 0xE8) return true;
-    for (int n = 2; n <= 7; n++) {
-        if (ra[-n] != 0xFF || (ra[-n + 1] >> 3 & 7) != 2) continue;
-        int mod = ra[-n + 1] >> 6, rm = ra[-n + 1] & 7, len = 2;
-        if (mod != 3 && rm == 4) { len++; if (mod == 0 && n >= 3 && (ra[-n + 2] & 7) == 5) len += 4; }   /* SIB (base-less: disp32) */
-        if (mod == 1) len++; else if (mod == 2 || (mod == 0 && rm == 5)) len += 4;
-        if (len == n) return true;
-    }
-    return false;
-}
 /* The walk for a thread that holds a dynamic-linker lock (dl: ldso_lock_held): the place to stop is the return
  * from the call that took it, dlopen or dl_iterate_phdr, into its caller. Frames are walked from the interrupted
  * one (a constructor of the library being loaded, a dl_iterate_phdr callback) to the first run of libc and ld.so
@@ -665,7 +652,7 @@ static void suspend_at_return(void *uc, bool dl)
             w.fn = d.libc_only ? d.fn : 1;   /* (1: dlopen's or dl_iterate_phdr's return, no table for these) */
             if (!w.sigframe && w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
                 && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(ns->r, ns->n, w.ra)
-                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
+                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && tt::call_before((const uint8_t *)w.ra))
                 state = 2;
         } else if (pc_inside_libc(pc)) {
             _Unwind_Backtrace(ret_frame, &w);
@@ -675,7 +662,7 @@ static void suspend_at_return(void *uc, bool dl)
              * is some word of the caller's.) */
             if (!w.sigframe && w.slot && w.fn && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
                 && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(ns->r, ns->n, w.ra)
-                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
+                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && tt::call_before((const uint8_t *)w.ra))
                 state = 2;
         }
     }
@@ -1174,7 +1161,7 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
         uintptr_t s = (uintptr_t)w->slot;
         if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
             if (w->pend) ok = *w->slot == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
-            else ok = *w->slot == w->ra && w->ra > 16 && call_before((const uint8_t *)w->ra);
+            else ok = *w->slot == w->ra && w->ra > 16 && tt::call_before((const uint8_t *)w->ra);
 #ifndef __x86_64__
             if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
 #endif
@@ -1580,7 +1567,7 @@ static bool in_finishing_call(void *ucv, const pe_walk *pw)
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
         const uintptr_t *p = (const uintptr_t *)((sp + sizeof *p - 1) & ~(sizeof *p - 1));
-        while ((uintptr_t)p < f && !(*p > 0xFFFF && tt_pe_code_addr(*p) && call_before((const uint8_t *)*p))) p++;
+        while ((uintptr_t)p < f && !(*p > 0xFFFF && tt_pe_code_addr(*p) && tt::call_before((const uint8_t *)*p))) p++;
         program = (uintptr_t)p < f;
     }
     tt_unwind_guard = outer;
@@ -2066,6 +2053,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
  *       SuspendThread signal must already find it bound); 0.
  * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0.
  * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
+ * op 24: the delay of op 21 that no CreateThread has taken yet; 0: one sleeps in it, or did.
  * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error.
  * op 50: sleeps arg ms with xmm6-15 overwritten (x64: in host code, saved by this function's prologue as any ms_abi
  *       export that calls SysV code does); 0x5A5A5A5A00000000 | arg, a 64-bit result (i386: in edx:eax). */
@@ -2278,6 +2266,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    if (op == 24) return __atomic_load_n(&create_delay_ms, __ATOMIC_ACQUIRE);
     /* op 30: a broker thread call on the main thread of process arg (suspend, then resume): 0 or the Win32 error */
     if (op == 30) {
         DWORD out = 0, e = tt_hbroker_thread_op((pid_t)arg, TT_MT_SUSPEND, 0, NULL, &out);

@@ -47,6 +47,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with hits_lock:
                 n = hits.get(query[2:] if query.startswith("p=") else "", 0)
             self.reply(200, str(n).encode(), [("Content-Type", "text/plain")])
+        elif path.startswith("/pinned-img"):   # a 1x1 picture
+            self.reply(200, bytes.fromhex("47494638396101000100800000000000ffffff2c00000000010001000002024401003b"), [("Content-Type", "image/gif")])
+        elif path.startswith("/pinned-css"):
+            self.reply(200, b"p { color: red }", [("Content-Type", "text/css")])
         elif path.startswith("/pinned") or path == "/sync-pinned":   # counted requests (pinning tests)
             self.reply(200, b"pinned", [("Content-Type", "text/plain")])
         elif path == "/hello":

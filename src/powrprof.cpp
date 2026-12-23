@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -395,7 +396,7 @@ struct PwrExtState {
     GUID active_overlay = {};
     GUID ac_power_mode = GUID_BALANCED;
     GUID dc_power_mode = GUID_BALANCED;
-    std::map<GUID, GUID, GuidLess> custom_schemes; /* custom GUID -> base GUID */
+    std::map<GUID, GUID, GuidLess> custom_schemes; /* custom GUID -> the built-in scheme it comes from */
     std::map<std::pair<GUID, GUID>, PwrSettingMeta, GuidPairLess> meta; /* (sub, setting) */
     std::map<PwrSchemeKey, PwrTextMeta> text_meta; /* (scheme, sub, setting) */
     std::map<PwrSchemeKey, DWORD> custom_ac, custom_dc;
@@ -423,15 +424,8 @@ static DWORD pwr_copy_out(const std::vector<BYTE> &src, BYTE *buf, DWORD *size)
 int scheme_index_locked(const GUID *scheme)
 {
     GUID cur = scheme ? *scheme : g_active_scheme_guid;
-    for (int hop = 0; hop < 8; ++hop) {
-        if (guid_eq(cur, GUID_BALANCED))    return 0;
-        if (guid_eq(cur, GUID_HIGH_PERF))   return 1;
-        if (guid_eq(cur, GUID_POWER_SAVER)) return 2;
-        auto it = pwr_ext().custom_schemes.find(cur);
-        if (it == pwr_ext().custom_schemes.end()) return -1;
-        cur = it->second;
-    }
-    return 0;
+    if (auto it = pwr_ext().custom_schemes.find(cur); it != pwr_ext().custom_schemes.end()) cur = it->second;
+    return guid_eq(cur, GUID_BALANCED) ? 0 : guid_eq(cur, GUID_HIGH_PERF) ? 1 : guid_eq(cur, GUID_POWER_SAVER) ? 2 : -1;
 }
 
 DWORD lookup_setting_locked(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, bool ac, DWORD *out)
@@ -1329,27 +1323,47 @@ static WINAPI DWORD tt_PowerDeleteScheme(HANDLE root, const GUID *scheme)
     if (root || !scheme || !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pwr_lock);
     if (guid_eq(*scheme, g_active_scheme_guid)) return ERROR_INVALID_PARAMETER;
-    if (pwr_ext().custom_schemes.erase(*scheme) > 0) return ERROR_SUCCESS;
-    return ERROR_FILE_NOT_FOUND;
+    if (!pwr_ext().custom_schemes.erase(*scheme)) return ERROR_FILE_NOT_FOUND;
+    auto of = [&](const auto &kv) { return guid_eq(kv.first.scheme, *scheme); };
+    std::erase_if(pwr_ext().custom_ac, of); std::erase_if(pwr_ext().custom_dc, of); std::erase_if(pwr_ext().text_meta, of);
+    return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID **dst_out)
 {
     if (root || !src || !tt_mem_readable(src, sizeof(GUID)) || !dst_out || !tt_mem_writable(dst_out, sizeof(GUID *)))
         return ERROR_INVALID_PARAMETER;
-    GUID dst{};
+    const GUID from = *src;
+    GUID dst{}, *made = nullptr;
     if (*dst_out && tt_mem_readable(*dst_out, sizeof(GUID))) {
         dst = **dst_out;
     } else {
         auto pCg = (HRESULT (WINAPI *)(GUID *))tt_builtin_lookup("ole32", "CoCreateGuid");
         if (pCg) pCg(&dst);
-        else { static std::atomic<DWORD> seq{1}; dst = *src; DWORD d1 = seq.fetch_add(1u, std::memory_order_relaxed); DWORD cur = 0; memcpy(&cur, &dst, 4); cur ^= d1; memcpy(&dst, &cur, 4); }
-        GUID *alloc = (GUID *)tt_local_alloc(sizeof(GUID), false);
-        if (!alloc) return ERROR_NOT_ENOUGH_MEMORY;
-        *alloc = dst;
-        *dst_out = alloc;
+        else { static std::atomic<DWORD> seq{1}; dst = from; DWORD d1 = seq.fetch_add(1u, std::memory_order_relaxed); DWORD cur = 0; memcpy(&cur, &dst, 4); cur ^= d1; memcpy(&dst, &cur, 4); }
+        if (!(made = (GUID *)tt_local_alloc(sizeof(GUID), false))) return ERROR_NOT_ENOUGH_MEMORY;
+        *made = dst;
     }
-    tt::ScopedLock lk(g_pwr_lock);
-    pwr_ext().custom_schemes[dst] = *src;
+    DWORD err = ERROR_SUCCESS;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        /* a scheme of its own: it names the built-in one it comes from, not its source. Bug: chains, in which a cycle (A from
+         * B, B from A again) or a ninth copy was "Balanced", and a copy was lost with its source */
+        int si = scheme_index_locked(&from);
+        if (si < 0) err = ERROR_FILE_NOT_FOUND;
+        else if (scheme_index_locked(&dst) >= 0) err = ERROR_ALREADY_EXISTS;   /* (PowerDuplicateScheme's page) */
+        else {
+            auto &x = pwr_ext();
+            x.custom_schemes[dst] = si == 0 ? GUID_BALANCED : si == 1 ? GUID_HIGH_PERF : GUID_POWER_SAVER;
+            auto copy = [&](auto &m) {
+                auto of = m;
+                for (auto &kv : of) if (guid_eq(kv.first.scheme, from)) m[{ dst, kv.first.sub, kv.first.setting }] = kv.second;
+            };
+            copy(x.custom_ac); copy(x.custom_dc); copy(x.text_meta);
+        }
+    }
+    if (err != ERROR_FILE_NOT_FOUND) tt_set_last_error(err ? ERROR_INVALID_PARAMETER : 0);   /* (Windows 26100, sweep156 runs.PowerDuplicateScheme) */
+    if (err) { tt_LocalFree(made); return err; }
+    if (made) *dst_out = made;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerImportPowerScheme(HANDLE root, const WCHAR *path, GUID **dst_out)

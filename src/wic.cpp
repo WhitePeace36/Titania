@@ -197,6 +197,7 @@ public:
         case FILEMAP: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
         case MEM:
             if (!buf) return E_INVALIDARG;
+            if ((uint64_t)pos + n > UINT32_MAX) return WIC_E_OVERFLOW;
             if (pos > size || n > size - pos) return STG_E_MEDIUMFULL_;
             memcpy(mem + pos, buf, n); pos += n;
             if (done) *done = n;

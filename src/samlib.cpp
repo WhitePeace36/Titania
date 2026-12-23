@@ -2530,17 +2530,12 @@ static WINAPI NTSTATUS tt_SamSetSecurityObject(HANDLE ObjectHandle, DWORD Securi
                                                void *SecurityDescriptor)
 {
     if (!SecurityDescriptor) return ST_INVALID_SECURITY_DESCR;
-    NTSTATUS probe_st = ST_SUCCESS;
-    if (!tt_sec::probe_sd_read((const SD_ *)SecurityDescriptor, &probe_st))
-        return probe_st ? probe_st : ST_INVALID_SECURITY_DESCR;
-    sd_view v{};
-    if (!tt_sec::view_sd((const SD_ *)SecurityDescriptor, 65536, v))
-        return ST_INVALID_SECURITY_DESCR;
     /* Snapshot guest SD into host memory BEFORE taking st.mu so no guest deref runs under lock. */
-    std::vector<BYTE> in_blob = tt_sec::build_sd(v, 0xFu);
-    sd_view in{};
-    if (in_blob.empty() || !tt_sec::view_sd((const SD_ *)in_blob.data(), in_blob.size(), in))
-        return ST_INVALID_SECURITY_DESCR;
+    NTSTATUS probe_st = ST_SUCCESS;
+    sd_snap in;
+    if (!tt_sec::sd_copy(in, (const SD_ *)SecurityDescriptor, &probe_st))
+        return probe_st ? probe_st : ST_INVALID_SECURITY_DESCR;
+    if (!(in.ctrl & 0x8000u) || in.used > 65536u - 20u) return ST_INVALID_SECURITY_DESCR;   /* self-relative, 64 KB at most */
 
     DWORD what = SecurityInformation ? (SecurityInformation & 0x1Fu) : 0x7u;
     auto &st = sam_state();

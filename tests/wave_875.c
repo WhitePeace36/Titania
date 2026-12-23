@@ -115,10 +115,11 @@ static void test_ole32(void *unmapped)
     fn_CoReleaseServerProcess pRel = (fn_CoReleaseServerProcess)GetProcAddress(ole, "CoReleaseServerProcess");
     fn_CoAddRefServerProcess pAdd = (fn_CoAddRefServerProcess)GetProcAddress(ole, "CoAddRefServerProcess");
     if (pRel && pAdd) {
+        /* no apartment yet: a release counts nothing, an addref does (Windows 11, wave_875:119/121) */
         ULONG r = pRel();
-        CHK(r == 0xFFFFFFFFu, "CoReleaseServerProcess below 0 = 0x%lx", (unsigned long)r);
+        CHK(r == 0u, "CoReleaseServerProcess without COM = 0x%lx", (unsigned long)r);
         ULONG a = pAdd();
-        CHK(a == 0u, "CoAddRefServerProcess restore = 0x%lx", (unsigned long)a);
+        CHK(a == 1u, "CoAddRefServerProcess without COM = 0x%lx", (unsigned long)a);
     }
 
     fn_CreateClassMoniker pClsMon = (fn_CreateClassMoniker)GetProcAddress(ole, "CreateClassMoniker");
@@ -151,9 +152,9 @@ static void test_ole32(void *unmapped)
         MQI_T mqi = { &iid_unk, NULL, 0 };
         CHK(pCCFA(&clsid_dummy, NULL, 0x80000000u /* CLSCTX_PS_DLL */, NULL, 1, &mqi) == (HRESULT)0x800401F0,
             "CoCreateInstanceFromApp CLSCTX_PS_DLL");
-        CHK(pCCFA(&clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == (HRESULT)0x80070057,
+        CHK(pCCFA(&clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == (HRESULT)0x800401F0,   /* Windows 11, wave_875:154/156 */
             "CoCreateInstanceFromApp bad ctx");
-        CHK(pCCFA(&clsid_dummy, NULL, 1, NULL, 0x40000001u, &mqi) == (HRESULT)0x80070057,
+        CHK(pCCFA(&clsid_dummy, NULL, 1, NULL, 0x40000001u, &mqi) == (HRESULT)0x800401F0,
             "CoCreateInstanceFromApp count overflow");
     }
 

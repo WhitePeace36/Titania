@@ -1013,7 +1013,7 @@ static void test_object_security(void)
         sd = sddl_sd("D:(A;;GA;;;WD)");
         CHECK(SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd));
         SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity((HANDLE)0xdead0, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);
-        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_NOACCESS /* recorded: sweep166 */);
         CloseHandle(ev);
         SetLastError(0xdeadbeef); CHECK(!SetKernelObjectSecurity(ev, DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
         LocalFree(sd);
@@ -1134,6 +1134,7 @@ static DWORD WINAPI imp_thread(void *arg)
 }
 static void test_impersonation(void)
 {
+    HANDLE const failed_out = (HANDLE)(ULONG_PTR)(sizeof(void *) == 8 ? 0x1234 : 0);   /* (sweep192 q1440.token.OpenThreadToken.own_thread) */
     HANDLE t = (HANDLE)0x1234, proc, imp, imp2, prim;
     char me[128];
     BYTE buf[256]; DWORD l;
@@ -1142,7 +1143,7 @@ static void test_impersonation(void)
     CHECK(tok_dword(proc, TokenType) == TokenPrimary);
     SetLastError(0xdeadbeef); CHECK(!GetTokenInformation(proc, TokenImpersonationLevel, buf, sizeof buf, &l) && GetLastError() == ERROR_INVALID_PARAMETER);
     /* not impersonating */
-    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN && t == NULL);
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN && t == failed_out);
     SetLastError(0xdeadbeef); CHECK(!GetTokenInformation((HANDLE)(LONG_PTR)-5 /* GetCurrentThreadToken */, TokenType, buf, sizeof buf, &l) && GetLastError() == ERROR_NO_TOKEN);
     CHECK(tok_dword((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, TokenType) == TokenPrimary);
     /* ImpersonateSelf: the thread gets an impersonation token of the user */
@@ -2658,22 +2659,23 @@ static void test_audit_acl_fixes(void)
         pslen = sizeof ps; granted = 0xdead; status = TRUE;
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
-              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+              GetLastError() == ERROR_INVALID_ACL);   /* recorded: sweep164, q1440.check.AccessCheck.impersonating.DACL_AceSize_0 */
         /* OOB AceSize */
         *(WORD *)(bad + 8 + 2) = 128;
         CHECK(!IsValidAcl(a));
         pslen = sizeof ps;
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
-              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
-        /* 2b. N2: GetAce, GetAclInformation, AddAccessAllowedAce reject malformed AceSize==0 / OOB ACL safely */
+              GetLastError() == ERROR_INVALID_ACL);   /* recorded: sweep182, q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_64 */
+        /* 2b. N2: GetAce and GetAclInformation take a malformed AceSize==0 / OOB ACL as it is, AddAccessAllowedAce rejects it, all safely */
         void *acep = NULL;
         ACL_SIZE_INFORMATION asi;
         *(WORD *)(bad + 8 + 2) = 0;
         SetLastError(0xdeadbeef);
-        CHECK(!GetAce(a, 0, &acep) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetAce(a, 0, &acep) && acep == bad + 8 && GetLastError() == 0xdeadbeef);   /* recorded: sweep182, q1440.ace.GetAce.AceSize_0 */
         SetLastError(0xdeadbeef);
-        CHECK(!GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == 0xdeadbeef &&
+              asi.AceCount == 1 && asi.AclBytesInUse == 8 && asi.AclBytesFree == sizeof bad - 8);   /* q1440.ace.GetAclInformation.AceSize_0 */
         SetLastError(0xdeadbeef);
         CHECK(!AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd) && GetLastError() == ERROR_INVALID_PARAMETER);
     }

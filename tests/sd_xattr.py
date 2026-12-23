@@ -10,7 +10,9 @@ security_descriptor { DWORD control, owner_len, group_len, sacl_len, dacl_len },
 """
 import os
 import struct
+import subprocess
 import sys
+if subprocess.call(['sh', '-c', '. "$1"', __file__, os.path.dirname(os.path.abspath(__file__)) + '/in_sandbox.sh']): sys.exit(2)
 
 XATTR = 'user.wine.sd'
 
@@ -105,7 +107,6 @@ if __name__ == '__main__':
     elif sys.argv[1] == 'check':
         sys.exit(0 if check(sys.argv[2]) else 1)
     else:
-        import subprocess
         d = os.path.join(os.environ['TITANIA_PREFIX'], 'drive_c', 'titania_sdx')
         prep(d)
         r = subprocess.run(['../titania', 'security.exe', '--sdxattr', 'C:\\titania_sdx'], env=dict(os.environ, TITANIA_STRICT='1'),

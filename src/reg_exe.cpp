@@ -12,6 +12,7 @@
  * restore, load, unload, compare and flags are not implemented: they print an error and exit 1.
  */
 #include "cli_internal.h"
+#include "util/reg_list.h"
 #include <string.h>
 
 namespace cli {
@@ -25,6 +26,9 @@ int syntax(const ws &extra = ws())
     return 1;
 }
 int not_found() { err(u"ERROR: The system was unable to find the specified registry key or value.\n"); return 1; }
+int denied() { err(u"ERROR: Access is denied.\n"); return 1; }
+/* why a key named on the command line was not opened */
+int not_opened(LONG r) { return r == 5 /* ERROR_ACCESS_DENIED */ ? denied() : not_found(); }
 int done() { out(u"The operation completed successfully.\n"); return 0; }
 
 /* a question ending in "(Yes/No)?" on the console: true for yes; the end of input is no */
@@ -132,50 +136,38 @@ bool get_value(HANDLE k, const ws *name, DWORD &type, std::vector<BYTE> &d)
     }
 }
 
-std::vector<ws> subkeys(HANDLE k)
-{
-    std::vector<ws> r;
-    std::vector<WCHAR> n(16384);
-    for (DWORD i = 0;; i++) {
-        DWORD l = (DWORD)n.size();
-        if (RegEnumKeyExW_()(k, i, n.data(), &l, nullptr, nullptr, nullptr, nullptr)) break;
-        r.emplace_back((const char16_t *)n.data(), l);
-    }
-    return r;
-}
-
-struct Val { ws name; DWORD type; std::vector<BYTE> data; };
-std::vector<Val> values(HANDLE k)
-{
-    std::vector<Val> r;
-    std::vector<WCHAR> n(16384);
-    std::vector<BYTE> d(4096);
-    for (DWORD i = 0;; ) {
-        DWORD nl = (DWORD)n.size(), dl = (DWORD)d.size(), t = 0;
-        LONG e = RegEnumValueW_()(k, i, n.data(), &nl, nullptr, &t, d.data(), &dl);
-        if (e == 234) { d.resize(dl > d.size() ? dl : d.size() * 2); continue; }
-        if (e) break;
-        r.push_back({ ws((const char16_t *)n.data(), nl), t, std::vector<BYTE>(d.begin(), d.begin() + dl) });
-        i++;
-    }
-    return r;
-}
-
 /* ---------------------------------------------------------------- query */
 
-void query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
+bool is_link(HANDLE k, const ws &s, DWORD sam)
 {
-    std::vector<Val> vs = values(k);
+    HANDLE c; DWORD t; std::vector<BYTE> d; const ws name = u"SymbolicLinkValue";
+    if (RegOpenKeyExW_()(k, W(s), 8 /* REG_OPTION_OPEN_LINK */, K_READ | sam, &c)) return false;
+    const bool link = get_value(c, &name, t, d) && t == 6 /* REG_LINK */;
+    RegCloseKey_()(c);
+    return link;
+}
+/* 0 or why k cannot be read; a key below it that may not be opened, or a link that leads nowhere: its name only (Win11 26100) */
+LONG query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
+{
+    std::vector<tt_reg_item> vs;
+    std::vector<ws> subs;
+    LONG r = tt_reg_list_values(k, vs);
+    if (!r) r = tt_reg_list_keys(k, subs);
+    if (r) return r;
     if (!vs.empty() || nested) out(path + u"\n");
-    for (const Val &v : vs) print_value(v.name, v.type, v.data);
+    for (const tt_reg_item &v : vs) print_value(v.name, v.type, v.data);
     if (!vs.empty() || nested) out(u"\n");
-    for (const ws &s : subkeys(k)) {
+    for (const ws &s : subs) {
         if (!recurse) { out(path + u"\\" + s + u"\n"); continue; }
         HANDLE c;
-        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
+        if ((r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c))) {
+            if (!tt_reg_gone(r) || is_link(k, s, sam)) out(path + u"\\" + s + u"\n\n");
+            continue;
+        }
         query_all(c, path + u"\\" + s, true, true, sam);
         RegCloseKey_()(c);
     }
+    return 0;
 }
 
 unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWORD sam)
@@ -189,7 +181,9 @@ unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWO
         found++;
     }
     if (!recurse) return found;
-    for (const ws &s : subkeys(k)) {
+    std::vector<ws> subs;
+    tt_reg_list_keys(k, subs);
+    for (const ws &s : subs) {
         HANDLE c;
         if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
         found += query_value(c, path + u"\\" + s, name, true, sam);
@@ -219,7 +213,7 @@ int reg_query(const std::vector<ws> &a)
     }
     if (bad || (have_v && ve)) return syntax();
     HANDLE k = key.root;
-    if (!key.rest.empty() && RegOpenKeyExW_()(key.root, W(key.rest), 0, K_READ | sam, &k)) return not_found();
+    if (!key.rest.empty()) if (LONG r = RegOpenKeyExW_()(key.root, W(key.rest), 0, K_READ | sam, &k)) return not_opened(r);
     out(u"\n");
     int rc = 0;
     if (have_v || ve) {
@@ -227,7 +221,7 @@ int reg_query(const std::vector<ws> &a)
         if (recurse) out(u"End of search: " + num(n) + u" match(es) found.\n");
         else if (!n && have_v && !name.empty()) rc = not_found();
         else if (!n) { out(key.display() + u"\n    (Default)    REG_SZ    (value not set)\n\n"); }
-    } else query_all(k, key.display(), recurse, false, sam);
+    } else if (LONG r = query_all(k, key.display(), recurse, false, sam); r && !tt_reg_gone(r)) rc = denied();
     if (k != key.root) RegCloseKey_()(k);
     return rc;
 }
@@ -379,7 +373,7 @@ int reg_delete(const std::vector<ws> &a)
     if (bad || have_v + ve + va > 1) return syntax();
     if (key.rest.empty() && !(have_v || ve || va)) return bad_key();   /* a root key is never deleted */
     HANDLE k;
-    if (RegOpenKeyExW_()(key.root, W(key.rest), 0, K_ALL | sam, &k)) return not_found();
+    if (LONG r = RegOpenKeyExW_()(key.root, W(key.rest), 0, K_ALL | sam, &k)) return not_opened(r);
     int rc = 0;
     if (!(have_v || ve || va)) {
         RegCloseKey_()(k);
@@ -387,14 +381,19 @@ int reg_delete(const std::vector<ws> &a)
         size_t bs = key.rest.find_last_of(u'\\');
         HANDLE p = key.root;
         if (bs != ws::npos && RegOpenKeyExW_()(key.root, W(key.rest.substr(0, bs)), 0, K_ALL | sam, &p)) return not_found();
-        LONG r = delete_tree(p, bs == ws::npos ? key.rest : key.rest.substr(bs + 1), sam);
+        bool some;
+        LONG r = tt_reg_delete_listable(p, bs == ws::npos ? key.rest.c_str() : key.rest.c_str() + bs + 1, sam, &some);
         if (p != key.root) RegCloseKey_()(p);
-        if (r) { err(u"ERROR: Access is denied.\n"); return 1; }
-        return done();
+        if (r && some) { err(u"ERROR: Delete request is partially completed.\n"); return 1; }
+        return !r || tt_reg_gone(r) ? done() : denied();
     }
     if (va) {
         if (!force && !ask(u"Delete all values under the registry key " + key.display() + u" (Yes/No)?")) rc = -1;
-        else for (const Val &v : values(k)) RegDeleteValueW_()(k, W(v.name));
+        else {
+            std::vector<tt_reg_item> vs;
+            tt_reg_list_values(k, vs);
+            for (const tt_reg_item &v : vs) RegDeleteValueW_()(k, W(v.name));
+        }
     } else {
         DWORD t; std::vector<BYTE> d;
         if (!get_value(k, &name, t, d)) { RegCloseKey_()(k); return not_found(); }
@@ -407,21 +406,32 @@ int reg_delete(const std::vector<ws> &a)
 
 /* ---------------------------------------------------------------- copy, import, export */
 
-bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any)
+/* false: something is missing; why: the error that ended the copy, 0: a key or value could not be written */
+bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any, LONG &why)
 {
+    std::vector<tt_reg_item> vs;
+    std::vector<ws> subs;
+    tt_reg_list_values(from, vs);
+    if (recurse) tt_reg_list_keys(from, subs);
     bool ok = true;
-    for (const Val &v : values(from)) {
+    for (const tt_reg_item &v : vs) {
         DWORD t; std::vector<BYTE> d;
         if (!force && get_value(to, &v.name, t, d) && !ask(u"Value " + (v.name.empty() ? ws(u"(Default)") : v.name) + u" exists, overwrite(Yes/No)?")) { canceled_any = true; continue; }
         if (RegSetValueExW_()(to, W(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) ok = false;
     }
-    if (!recurse) return ok;
-    for (const ws &s : subkeys(from)) {
+    for (const ws &s : subs) {
         HANDLE c, dst;
-        if (RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) { ok = false; continue; }
+        if (LONG r = RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) {
+            if (tt_reg_gone(r) && !is_link(from, s, sam)) continue;   /* deleted just now */
+            why = ok ? r : 0;
+            return false;   /* the copy ends here (Win11 26100, q1440.regdel.reg_copy.*) */
+        }
         if (RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) { ok = false; RegCloseKey_()(c); continue; }
-        ok &= copy_key(c, dst, true, force, sam, canceled_any);
+        bool all = copy_key(c, dst, true, force, sam, canceled_any, why);
         RegCloseKey_()(dst); RegCloseKey_()(c);
+        /* ... but behind a link only what is there (refused_key_outside_behind_the_link) */
+        if (!all && !(why && is_link(from, s, sam))) return false;
+        why = 0;
     }
     return ok;
 }
@@ -446,13 +456,13 @@ int reg_copy(const std::vector<ws> &a)
                                                    ieq(dst.rest.substr(0, src.rest.size()), src.rest)));
     if (src.root == dst.root && (ieq(src.rest, dst.rest) || inside)) { err(u"ERROR: The source and destination keys cannot be the same.\n"); return 1; }
     HANDLE from, to;
-    if (RegOpenKeyExW_()(src.root, W(src.rest), 0, K_READ | sam, &from)) return not_found();
+    if (LONG r = RegOpenKeyExW_()(src.root, W(src.rest), 0, K_READ | sam, &from)) return not_opened(r);
     if (RegCreateKeyExW_()(dst.root, W(dst.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &to, nullptr)) { RegCloseKey_()(from); err(u"ERROR: Access is denied.\n"); return 1; }
     bool cancel = false;
-    bool ok = copy_key(from, to, recurse, force, sam, cancel);
+    LONG why = 0;
+    bool ok = copy_key(from, to, recurse, force, sam, cancel, why);
     RegCloseKey_()(to); RegCloseKey_()(from);
-    if (!ok) { err(u"ERROR: Access is denied.\n"); return 1; }
-    return done();
+    return ok ? done() : not_opened(why ? why : 5);
 }
 
 int reg_import_cmd(const std::vector<ws> &a)
@@ -484,7 +494,7 @@ int reg_export_cmd(const std::vector<ws> &a)
     }
     if (bad) return syntax();
     ws text;
-    if (!reg_export(key.display(), true, sam, text)) return not_found();
+    if (LONG r = reg_export(key.display(), true, sam, text)) return not_opened(r);
     HANDLE f = CreateFileW_()(W(a[3]), 0x80000000, 3, nullptr, 3, 0, nullptr);
     if (f != (HANDLE)(LONG_PTR)-1) {
         CloseHandle_()(f);

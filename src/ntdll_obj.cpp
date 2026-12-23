@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "nt_internal.h"
@@ -365,12 +366,8 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
         case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
-        case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058;
-        case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005A;
-        case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
-        case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077;
-        case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079;
-        default: return ST_NO_MEMORY;
+        case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS)0xC000009A;
+        default: return tt_sa_status(tt_get_last_error(), ST_NO_MEMORY);
         }
     }
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS) {
@@ -436,7 +433,8 @@ static bool obj_probe_sd(const void *sd, NTSTATUS *pst)
             if ((i == 2 && !(ctrl & 0x10)) || (i == 3 && !(ctrl & 0x4))) continue;
             DWORD off = 0;
             memcpy(&off, base + 4 + 4 * i, 4);
-            if (!off || off < 20 || (off & 3)) continue;
+            if (!off || off < 20) continue;
+            if (off & 3) { *pst = (NTSTATUS)0x80000002 /* STATUS_DATATYPE_MISALIGNMENT */; return false; }
             uintptr_t target = (uintptr_t)base + off;
             if (target < (uintptr_t)base) { *pst = ST_ACCESS_VIOLATION; return false; }
             bool ok = i < 2 ? obj_probe_sid((const void *)target, pst) : obj_probe_acl((const void *)target, pst);
@@ -810,16 +808,7 @@ extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *s
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 static NTSTATUS ntobj_sec_err_to_nt(DWORD e)
 {
-    switch (e) {
-    case 0: return 0;
-    case 1305: return (NTSTATUS)0xC0000058;
-    case 1307: return (NTSTATUS)0xC000005A;
-    case 1314: return (NTSTATUS)0xC0000061;
-    case 1336: return (NTSTATUS)0xC0000077;
-    case 1338: return (NTSTATUS)0xC0000079;
-    case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
-    default: return ST_INVALID_PARAMETER;
-    }
+    return !e ? 0 : e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : tt_sa_status(e, ST_INVALID_PARAMETER);
 }
 static pthread_rwlock_t dyn_ns_lock = PTHREAD_RWLOCK_INITIALIZER;
 static int dyn_next_id = 100;
@@ -1457,9 +1446,11 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
     std::vector<BYTE> init_sd;
+    DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, DIR_KIND, &sa_, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -1503,6 +1494,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
                     }
                 }
                 if (dir_id < 0) {
+                    if (refused) return ntobj_sec_err_to_nt(refused);
                     dir_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1, init_sd });
                 }
@@ -1587,9 +1579,11 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
     std::vector<BYTE> init_sd;
+    DWORD refused = 0;
     if (oa_copy.SecurityDescriptor) {
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(named && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
         tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, SYMLINK_KIND, &sa_, &init_sd);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
@@ -1633,6 +1627,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
                     }
                 }
                 if (!existed) {
+                    if (refused) return ntobj_sec_err_to_nt(refused);
                     dyn_link_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1, init_sd });
                 }
@@ -2757,10 +2752,12 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     if (st) return st;
     if (oa && (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) && !tt_privilege_enabled(16 /* SeCreatePermanentPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    DWORD refused = 0;
     if (oa && oa_copy.SecurityDescriptor) {
         if (!obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
         struct { DWORD len; void *sd; BOOL inh; } sa_ = { sizeof sa_, oa_copy.SecurityDescriptor, FALSE };
-        if (DWORD se = tt_sa_check(&sa_)) return ntobj_sec_err_to_nt(se);
+        refused = tt_sa_check(&sa_);
+        if (refused && !(!n.empty() && tt_sa_refuses_new(refused, &sa_))) return ntobj_sec_err_to_nt(refused);
     }
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -2783,7 +2780,9 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
-        if (tt_object *ex = tt_named_insert(o)) {
+        tt_object *ex = refused ? tt_named_lookup(name) : tt_named_insert(o);
+        if (refused && !ex) { tt_object_release(o); return ntobj_sec_err_to_nt(refused); }
+        if (ex) {
             tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
             if (!keyed) { tt_object_release(ex); return ST_OBJECT_TYPE_MISMATCH; }

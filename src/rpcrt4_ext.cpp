@@ -357,7 +357,8 @@ static WINAPI LONG tt_RpcBindingInqAuthInfoExA(void *h, char **princ, ULONG *lev
     if (st) return st;
     if (qos && (qos_ver < 1 || qos_ver > 5)) return RPC_S_INVALID_ARG;
     if (princ) {
-        *princ = rpc_dup_a(s.princ);
+        tt::UA a(s.princ);
+        *princ = a ? rpc_dup_a(a.c_str()) : nullptr;
         if (!*princ) return RPC_S_OUT_OF_MEMORY_;
     }
     if (level) *level = s.level;
@@ -793,18 +794,15 @@ static WINAPI LONG tt_RpcServerInqDefaultPrincNameA(ULONG authn_svc, char **prin
 {
     if (authn_svc != 9 && authn_svc != 10 && authn_svc != 16) return RPC_S_UNKNOWN_AUTHN_SERVICE;   /* negotiate, NTLM, Kerberos */
     if (!princ || !tt_mem_writable(princ, sizeof(void *))) return RPC_S_INVALID_ARG;
-    *princ = rpc_dup_a(rpc_from_w(tt_rpc_account_name()).c_str());
+    tt::A8 a(tt_rpc_account_name());
+    *princ = a ? rpc_dup_a(a.c_str()) : nullptr;
     return *princ ? RPC_S_OK_LOCAL : RPC_S_OUT_OF_MEMORY_;
 }
 static WINAPI LONG tt_RpcServerInqDefaultPrincNameW(ULONG authn_svc, WCHAR **princ)
 {
     if (authn_svc != 9 && authn_svc != 10 && authn_svc != 16) return RPC_S_UNKNOWN_AUTHN_SERVICE;
     if (!princ || !tt_mem_writable(princ, sizeof(void *))) return RPC_S_INVALID_ARG;
-    char *a = nullptr;
-    LONG st = tt_RpcServerInqDefaultPrincNameA(authn_svc, &a);
-    if (st) return st;
-    *princ = rpc_dup_w(a);
-    tt_heap_free(a);
+    *princ = rpc_dup_w(rpc_from_w(tt_rpc_account_name()));
     return *princ ? RPC_S_OK_LOCAL : RPC_S_OUT_OF_MEMORY_;
 }
 static WINAPI LONG tt_RpcServerRegisterAuthInfoA(const char *princ, ULONG authn_svc, void *get_key_fn, void *arg)
@@ -1781,7 +1779,9 @@ static WINAPI LONG tt_RpcServerUseProtseqIfA(char *protseq, unsigned int max_cal
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd)
 {
-    (void)if_spec;
+    /* the endpoint comes from the interface; without one: Windows 11, sweep169 rpc2.after_UseProtseqIfW_no_endpoint */
+    auto *spec = (const RPC_INTERFACE_ *)if_spec;
+    if (spec && tt_mem_readable(spec, sizeof *spec) && !spec->RpcProtseqEndpointCount) return 1703;   /* RPC_S_INVALID_RPC_PROTSEQ */
     return tt_RpcServerUseProtseqExW(protseq, max_calls, sd, nullptr);
 }
 static WINAPI LONG tt_RpcServerUseProtseqIfExA(char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)

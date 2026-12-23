@@ -91,6 +91,7 @@ DEFINE_GUID(T_IID_IWMWriterSink,          0x96406be4, 0x2b2b, 0x11d3, 0xb3, 0x6b
 #define T_DMUS_E_UNKNOWNDOWNLOAD         ((HRESULT)0x8878112D)
 #define T_DMUS_E_NOSYNTHSINK             ((HRESULT)0x8878112E)
 #define T_DMUS_E_SYNTHNOTCONFIGURED      ((HRESULT)0x88781131)
+#define T_DMUS_E_DSOUND_NOT_SET          ((HRESULT)0x88781139)
 #define T_DMUS_E_NOT_FOUND               ((HRESULT)0x88781161)
 #define T_DMUS_E_TYPE_UNSUPPORTED        ((HRESULT)0x88781164)
 #define T_DMUS_S_LAST_TOOL               ((HRESULT)0x08781211)
@@ -127,6 +128,8 @@ typedef struct T_IDirectMusic8Vtbl {
     HRESULT (WINAPI *EnumPort)(void *, DWORD, void *);
     HRESULT (WINAPI *CreateMusicBuffer)(void *, void *, void **, IUnknown *);
     HRESULT (WINAPI *CreatePort)(void *, REFCLSID, void *, IUnknown **, IUnknown *);
+    void *slots_6_to_10[5];   /* EnumMasterClock, GetMasterClock, SetMasterClock, Activate, GetDefaultPort */
+    HRESULT (WINAPI *SetDirectSound)(void *, void *, HWND);
 } T_IDirectMusic8Vtbl;
 typedef struct { T_IDirectMusic8Vtbl *lpVtbl; } T_IDirectMusic8;
 
@@ -243,6 +246,9 @@ static void test_dmusic_port_download(void)
 
     IUnknown *port = NULL;
     DWORD port_params[9] = { 36, 0, 0, 0, 0, 0, 0, 0, 0 }; /* DMUS_PORTPARAMS8 */
+    CHECK_HR(dm->lpVtbl->CreatePort(dm, &T_CLSID_DirectMusicSynth, port_params, &port, NULL), T_DMUS_E_DSOUND_NOT_SET, "CreatePort before SetDirectSound");
+    CHECK(!port, "no port before SetDirectSound");
+    CHECK_HR(dm->lpVtbl->SetDirectSound(dm, NULL, NULL), S_OK, "SetDirectSound");
     CHECK_HR(dm->lpVtbl->CreatePort(dm, &T_CLSID_DirectMusicSynth, port_params, &port, NULL), S_OK, "CreatePort");
     if (!port) { dm->lpVtbl->Release(dm); return; }
 

@@ -6,6 +6,7 @@
 
 #include "titania.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -1712,6 +1713,27 @@ inline bool probe_xml_string(const WS_XML_STRING *s) {
     if (!probe_read_t(s)) return false;
     if (s->length == 0) return true;
     return probe_read(s->bytes, s->length);
+}
+
+/* The program's structures can change at any moment, from another thread or inside one of its callbacks: one copy is taken,
+ * that copy is checked, and only that copy is used. */
+template <typename T>
+inline bool ws_take(const T *p, T *out) {
+    return p && tt_peek_copy(out, p, sizeof(T));
+}
+
+/* What entry i of a list of pointers points to (the list was probed) */
+template <typename T>
+inline bool ws_take_at(T *const *list, size_t i, T *out) {
+    T *p = nullptr;
+    return ws_take(list + i, &p) && ws_take(p, out);
+}
+
+/* On success s points to the copy, and its characters were probed */
+inline bool take_xml_string(const WS_XML_STRING *&s, WS_XML_STRING &copy) {
+    if (!ws_take(s, &copy) || !probe_read(copy.bytes, copy.length)) return false;
+    s = &copy;
+    return true;
 }
 
 /* ---- Internal Magic tags for object validation ---- */

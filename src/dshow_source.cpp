@@ -889,7 +889,7 @@ public:
         for (auto *o : act) o->deliver_begin_flush();
         stop_streaming();
         for (auto *o : act) o->deliver_end_flush();
-        start_streaming();
+        if (state_ != State_Stopped) start_streaming();   /* a message handled in the join can have stopped the filter */
     }
 };
 

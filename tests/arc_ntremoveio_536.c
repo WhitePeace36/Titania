@@ -106,6 +106,40 @@ static NtRemoveIoCompletion_t make_raw_rmiocp_stub(BYTE *rwx, uint32_t ssn)
     return (NtRemoveIoCompletion_t)(void *)rwx;
 }
 
+/* The order of NtQueryIoCompletion's checks, every pair of a bad buffer and a bad return length (sweep130
+ * q1440.iocp.NtQueryIoCompletion.<handle>.info_*.length_*.returned_*, the same on both architectures): the length,
+ * the buffer (aligned to 4), the return length (at any address), the handle; a refused call writes nothing.
+ * Bug: the return length came before the buffer and had to be aligned. */
+static void test_query_order(NtQueryIoCompletion_t pQry, HANDLE port, HANDLE badh, HANDLE ev)
+{
+    enum { GOOD, NUL, NINE, MISALIGNED, UNMAPPED, READONLY, GUARD, KINDS };
+    static const NTSTATUS_ buf_st[KINDS] = { 0, ST_ACCESS_VIOLATION, ST_DATATYPE_MISALIGN, ST_DATATYPE_MISALIGN, ST_ACCESS_VIOLATION, ST_ACCESS_VIOLATION, ST_GUARD_PAGE };
+    static const NTSTATUS_ ret_st[KINDS] = { 0, 0, ST_ACCESS_VIOLATION, 0, ST_ACCESS_VIOLATION, ST_ACCESS_VIOLATION, ST_GUARD_PAGE };
+    const struct { HANDLE h; NTSTATUS_ st; } handles[] = { { port, ST_SUCCESS }, { badh, ST_INVALID_HANDLE }, { ev, ST_OBJECT_TYPE_MISMATCH } };
+    static const ULONG lens[] = { 4, 0, 8 };
+    BYTE *m = (BYTE *)VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(m != NULL, "VirtualAlloc for the order test");
+    if (!m) return;
+    DWORD old;
+    memset(m + 0x1000, 0x55, 16);
+    VirtualProtect(m + 0x1000, 0x1000, PAGE_READONLY, &old);
+    for (int hi = 0; hi < 3; hi++) for (int b = 0; b < KINDS; b++) for (int r = 0; r < KINDS; r++) for (int l = 0; l < 3; l++) {
+        void *const at[2][KINDS] = {
+            { m, NULL, (void *)(uintptr_t)0x9, m + 0x101, (void *)(uintptr_t)0x10, m + 0x1000, m + 0x2000 },
+            { m + 0x200, NULL, (void *)(uintptr_t)0x9, m + 0x301, (void *)(uintptr_t)0x10, m + 0x1000, m + 0x2000 } };
+        memset(m, 0x55, 0x1000);
+        VirtualProtect(m + 0x2000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old);
+        NTSTATUS_ want = l ? ST_INFO_LENGTH_MISMATCH : buf_st[b] ? buf_st[b] : ret_st[r] ? ret_st[r] : handles[hi].st;
+        NTSTATUS_ st = pQry(handles[hi].h, 0, at[0][b], lens[l], (ULONG *)at[1][r]);
+        ULONG depth, ret;
+        memcpy(&depth, m, 4); memcpy(&ret, m + (r == MISALIGNED ? 0x301 : 0x200), 4);
+        CHECK(st == want, "handle %d buffer %d returned %d length %lu: %#lx, want %#lx", hi, b, r, lens[l], (unsigned long)st, (unsigned long)want);
+        CHECK(depth == (want ? 0x55555555 : 1), "handle %d buffer %d returned %d length %lu: depth %#lx", hi, b, r, lens[l], depth);
+        CHECK(ret == (want || (r != GOOD && r != MISALIGNED) ? 0x55555555 : 4), "handle %d buffer %d returned %d length %lu: ret %#lx", hi, b, r, lens[l], ret);
+    }
+    VirtualFree(m, 0, MEM_RELEASE);
+}
+
 /* Part 1 & 2 & 3: IOCP handle-before-probe + exact Embark probe + alignment & guard page */
 static void test_iocp_handle_before_probe_and_align(HMODULE nt)
 {
@@ -159,9 +193,14 @@ static void test_iocp_handle_before_probe_and_align(HMODULE nt)
     CHECK_EQ(pRmEx(badh,  (FIOCI_ *)(uintptr_t)0x9, 1, NULL, bad_to, FALSE), ST_INVALID_HANDLE);
 
     CHECK_EQ(pQry(selfp, 99, NULL, 0, NULL), ST_INVALID_INFO_CLASS);
-    CHECK_EQ(pQry(selfp, 0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQry(ev,    0, NULL, 4, (ULONG *)(uintptr_t)0x100), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQry(badh,  0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9), ST_INVALID_HANDLE);
+    /* NtQueryIoCompletion: the buffer, then the return length, then the handle (Windows 10.0.26100, sweep130
+     * q1440.iocp.NtQueryIoCompletion.*, 442 rows on each architecture) */
+    CHECK_EQ(pQry(selfp, 0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9), ST_DATATYPE_MISALIGN);
+    CHECK_EQ(pQry(ev,    0, NULL, 4, (ULONG *)(uintptr_t)0x100), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQry(badh,  0, (void *)(uintptr_t)0x9, 4, (ULONG *)(uintptr_t)0x9), ST_DATATYPE_MISALIGN);
+    CHECK_EQ(pQry(selfp, 0, &depth, 4, &rlen), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pQry(ev,    0, &depth, 4, &rlen), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pQry(badh,  0, &depth, 4, &rlen), ST_INVALID_HANDLE);
 
     /* 3. Valid IOCP handle: alignment, NULL, PAGE_GUARD, 4-byte-aligned success */
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
@@ -224,14 +263,17 @@ static void test_iocp_handle_before_probe_and_align(HMODULE nt)
             /* NtQueryIoCompletion alignment, guard, size query & valid query (depth should still be 1) */
             CHECK_EQ(pQry(iocp, 0, (void *)(uintptr_t)0x9, 4, &rlen), ST_DATATYPE_MISALIGN);
             CHECK_EQ(pQry(iocp, 0, pg + 1, 4, &rlen), ST_DATATYPE_MISALIGN);
-            CHECK_EQ(pQry(iocp, 0, &depth, 4, (ULONG *)(pg + 1)), ST_DATATYPE_MISALIGN);
+            depth = 99; memset(pg, 0x55, 8);
+            CHECK_EQ(pQry(iocp, 0, &depth, 4, (ULONG *)(pg + 1)), ST_SUCCESS);   /* ...info_good.length_4.returned_1001 */
+            CHECK(depth == 1 && !memcmp(pg, "\x55\4\0\0\0\x55\x55\x55", 8), "a misaligned return length is written");
             CHECK_EQ(pQry(iocp, 0, NULL, 4, &rlen), ST_ACCESS_VIOLATION);
             CHECK(VirtualProtect(pg + 0x1000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect guard 3");
             CHECK_EQ(pQry(iocp, 0, pg + 0x1001, 4, &rlen), ST_DATATYPE_MISALIGN);
             CHECK_EQ(pQry(iocp, 0, pg + 0x1000, 4, &rlen), ST_GUARD_PAGE);
-            rlen = 0;
+            rlen = 0x5555;
             CHECK_EQ(pQry(iocp, 0, NULL, 0, &rlen), ST_INFO_LENGTH_MISMATCH);
-            CHECK(rlen == 4, "NtQueryIoCompletion size query rlen=%lu", (unsigned long)rlen);
+            CHECK(rlen == 0x5555, "a wrong length leaves the return length alone, rlen=%#lx", (unsigned long)rlen);   /* ...info_null.length_0 */
+            test_query_order(pQry, iocp, badh, ev);
             depth = 99; rlen = 0;
             CHECK_EQ(pQry(iocp, 0, &depth, sizeof depth, &rlen), ST_SUCCESS);
             CHECK(depth == 1 && rlen == 4, "NtQueryIoCompletion depth=%lu rlen=%lu", (unsigned long)depth, (unsigned long)rlen);
@@ -394,8 +436,15 @@ static void test_iosb_and_large_integer_alignment(HMODULE nt)
         CHECK_EQ(pQVIF(fh, mis_io1, fbuf, 8, 4), ST_DATATYPE_MISALIGN);
         CHECK_EQ(pQVIF(fh, io4,     fbuf, 8, 4), ST_SUCCESS);
 
-        CHECK_EQ(pFlush(fh, mis_io), ST_DATATYPE_MISALIGN);
-        CHECK_EQ(pFlush(fh, mis_io1), ST_DATATYPE_MISALIGN);
+        /* NtFlushBuffersFile takes a status block at any address (sweep130 q1440.iocp.NtFlushBuffersFile.file.iosb_9,
+         * iosb_1001, iosb_mod4_2, iosb_null, iosb_10; Wine ntdll file.c:5797) */
+        CHECK_EQ(pFlush(fh, mis_io), ST_ACCESS_VIOLATION);
+        memset(pg, 0x55, 0x40);
+        CHECK_EQ(pFlush(fh, mis_io1), ST_SUCCESS);
+        IOSB_ got_flush; memcpy(&got_flush, mis_io1, sizeof got_flush);
+        CHECK(got_flush.Status == 0 && got_flush.Information == 0, "the misaligned status block is written");
+        CHECK_EQ(pFlush(fh, NULL), ST_INVALID_PARAMETER);
+        CHECK_EQ(pFlush(fh, (IOSB_ *)(uintptr_t)0x10), ST_ACCESS_VIOLATION);
         CHECK_EQ(pFlush(fh, io4), ST_SUCCESS);
 
         CHECK_EQ(pLock(fh, NULL, NULL, NULL, mis_io, &off0, &len4, 0, TRUE, TRUE), ST_DATATYPE_MISALIGN);

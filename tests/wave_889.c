@@ -193,7 +193,7 @@ static void test_com_parity(void)
 
     /* Uninitialized phase */
     MQI_ mqi = { &k_iid_unk, NULL, 0 };
-    CHK(pCCFA(&k_clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == E_INVALIDARG, "CCFA bad ctx uninit");
+    CHK(pCCFA(&k_clsid_dummy, NULL, 0x7F55AA55u, NULL, 1, &mqi) == (HRESULT)0x800401F0u, "CCFA bad ctx uninit");   /* Windows 11, wave_889:196 */
     CHK(pCCFA(&k_clsid_dummy, NULL, 0x80000000u, NULL, 1, &mqi) == (HRESULT)0x800401F0u, "CCFA PS_DLL uninit");
     CHK(pSet(&obj) == S_OK && obj.addref_cnt == 0 && obj.rel_cnt == 0, "CoSetState uninit no-op");
 

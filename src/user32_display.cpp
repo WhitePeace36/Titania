@@ -1671,7 +1671,7 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     /* Scale factor from window logical coords -> physical monitor pixels (exact integer ratio when known) */
     int num = 1, den = 1;
     double sf = 1.0;
-    if (waware != 2u) {
+    if (waware != 2u || !proc_dpi_aware()) {
         if (wdpi && mdpi && mdpi != wdpi) { num = (int)mdpi; den = (int)wdpi; }
         else if (!proc_dpi_aware() && m->scale120 > 120u) { num = (int)m->scale120; den = 120; }
         else if (!proc_dpi_aware() && m->scale > 1.0) { sf = m->scale; }

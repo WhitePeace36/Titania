@@ -40,6 +40,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
+#include "orpc.h"
 #include "com_server.h"
 #include "winrt.h"
 #include "oleauto.h"
@@ -7332,7 +7333,7 @@ public:
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
         if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IWebBrowser_ ||
-            id == IID_IWebBrowserApp_ || id == IID_IWebBrowser2_) {
+            id == IID_IWebBrowserApp_ || id == IID_IWebBrowser2_ || id == orpc::IID_TitaniaInprocProxy /* Explorer's on Windows */) {
             AddRef(); *ppv = static_cast<IWebBrowser2_ *>(this); return S_OK;
         }
         if (id == IID_INewWindowManager) {
@@ -11062,6 +11063,7 @@ public:
 
 class ApplicationActivationManagerImpl final : public IApplicationActivationManager {
     LONG refs_ = 1;
+    const bool server_;   /* made for CLSCTX_LOCAL_SERVER alone (src/com_runtime.cpp) */
 
     static HRESULT launch_target(const std::u16string &exe, const std::u16string &args, DWORD *pid_out)
     {
@@ -11095,12 +11097,13 @@ class ApplicationActivationManagerImpl final : public IApplicationActivationMana
     }
 
 public:
+    explicit ApplicationActivationManagerImpl(bool server = false) : server_(server) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IApplicationActivationManager) {
+        if (id == IID_IUnknown || id == IID_IApplicationActivationManager || (server_ && id == orpc::IID_TitaniaInprocProxy)) {
             AddRef(); *ppv = static_cast<IApplicationActivationManager *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -15230,13 +15233,13 @@ public:
  * Factory templates
  * ============================================================================ */
 
-template <class T>
+template <class T, auto... Args>
 HRESULT create_com_obj(const GUID &riid, void **ppv)
 {
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID id;
     if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
-    auto *obj = new (std::nothrow) T();
+    auto *obj = new (std::nothrow) T(Args...);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(id, ppv);
     obj->Release();
@@ -15331,6 +15334,7 @@ TT_COM_CLASS(ShellUIHelper,                      CLSID_ShellUIHelper_,          
 TT_COM_CLASS(ActiveDesktop,                      CLSID_ActiveDesktop_,                      create_com_obj<ActiveDesktopImpl>)
 TT_COM_CLASS(ApplicationAssociationRegistration, CLSID_ApplicationAssociationRegistration_, create_com_obj<AppAssocRegImpl>)
 TT_COM_CLASS(ApplicationActivationManager,       CLSID_ApplicationActivationManager_,       create_com_obj<ApplicationActivationManagerImpl>)
+TT_COM_CLASS(ApplicationActivationManagerServer, orpc::CLSID_TitaniaServerAam,              (create_com_obj<ApplicationActivationManagerImpl, true>))
 TT_COM_CLASS(QueryCancelAutoPlay,                CLSID_QueryCancelAutoPlay_,                create_com_obj<QueryCancelAutoPlayImpl>)
 TT_COM_CLASS(TxtPreviewHandler,                  CLSID_TxtPreviewHandler_,                  create_com_obj<TxtPreviewHandlerImpl>)
 TT_COM_CLASS(ApplicationDestinations,            CLSID_ApplicationDestinations_,            create_com_obj<AppDestinationsImpl>)

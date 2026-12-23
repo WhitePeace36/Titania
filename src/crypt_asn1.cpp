@@ -2428,8 +2428,10 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (len) *len = 0;
         return fail(ERROR_FILE_NOT_FOUND);
     }
-    if (!n) { if (len) *len = 0; return fail(E_ASN1_EOD); }
-    if (!d || !tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }   /* NULL with a length: AV, as Windows */
+    /* NULL with a length is no data, except for the types "to be signed" (2; 3 and 4 inferred): Windows reads them itself
+     * first, to look for a signed blob */
+    if (!n || (!d && !(cd->id >= 2 && cd->id <= 4))) { if (len) *len = 0; return fail(E_ASN1_EOD); }
+    if (!d || !tt_mem_readable(d, n)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
     size_t need = 0; DWORD err = 0;
     if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) {
         if (tt_debug) {

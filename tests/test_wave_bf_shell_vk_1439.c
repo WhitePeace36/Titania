@@ -1102,8 +1102,10 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
                     snprintf(args, sizeof args, "child_vk mem_name_expect_fail %s x", name_lo);
                     CHECK(run_child(exe, args) == 0, "child xproc closed named NT rejected");
 
-                    /* 1b. Cross-process deny-all SD on named Vulkan export (pAttributes) */
-                    {
+                    /* 1b. Cross-process deny-all SD on named Vulkan export (pAttributes); 1: a descriptor that is refused
+                     * (its ACL is invalid), 2: attributes that cannot be read. Bug: both exported a handle without any
+                     * descriptor, which every process could open */
+                    for (int refused = 0; refused < 3; refused++) {
                         char deny_name[64], deny_nt[96];
                         snprintf(deny_name, sizeof deny_name, "wave_bf_1439_vkdeny_%lu", (unsigned long)pid);
                         snprintf(deny_nt, sizeof deny_nt, "\\BaseNamedObjects\\%s", deny_name);
@@ -1113,6 +1115,7 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
                         BYTE acl_buf[128];
                         build_empty_dacl_sd(&sd, (ACL *)acl_buf, sizeof acl_buf);
                         SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+                        if (refused == 1) ((ACL *)acl_buf)->AclRevision = 9;
 
                         VkBuffer dbuf = VK_NULL_HANDLE;
                         CHECK(vkCreateBuffer(dev, &bci, NULL, &dbuf) == VK_SUCCESS, "parent buf deny SD");
@@ -1121,7 +1124,7 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
                         uint32_t dmt = find_mem_type(vkGetPhysicalDeviceMemoryProperties, pd, dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                         VkMemoryDedicatedAllocateInfo dded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, VK_NULL_HANDLE, dbuf };
                         VkExportMemoryWin32HandleInfoKHR dewh = {
-                            VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dded, &sa, GENERIC_ALL, wdeny
+                            VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dded, refused == 2 ? (SECURITY_ATTRIBUTES *)VirtualAlloc(NULL, 1, MEM_RESERVE, PAGE_NOACCESS) : &sa, GENERIC_ALL, wdeny
                         };
                         VkExportMemoryAllocateInfo demai = {
                             VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dewh, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
@@ -1136,9 +1139,9 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
                         CHECK(vkGetMemoryWin32HandleKHR(dev, &dghi, &h_deny) == VK_SUCCESS && h_deny != NULL, "parent export deny SD");
 
                         snprintf(args, sizeof args, "child_vk mem_name_expect_fail %s x", deny_name);
-                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan named import rejected");
+                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan named import rejected (%d)", refused);
                         snprintf(args, sizeof args, "child_rev sd_deny %s x", deny_name);
-                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan OpenNtHandleFromName rejected");
+                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan OpenNtHandleFromName rejected (%d)", refused);
 
                         CloseHandle(h_deny);
                         vkFreeMemory(dev, dmem, NULL);

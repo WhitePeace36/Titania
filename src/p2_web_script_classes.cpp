@@ -21,12 +21,14 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/disp_result.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
+#include "util/reg_list.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
@@ -999,8 +1001,15 @@ static HRESULT std_get_type_info(ITypeInfo **ppti)
     return E_NOTIMPL;
 }
 
+/* The arguments an Invoke method works on: one copy of the program's DISPPARAMS, which it can change at any time (cArgs is
+ * checked, sizes a vector and is the bound of a loop). One that cannot be read stays p, for the method's own error. */
+static void disp_snapshot(DISPPARAMS *&p, DISPPARAMS &copy)
+{
+    if (p && tt_mem_readable(p, sizeof copy)) { copy = *p; p = &copy; }
+}
+using tt::DispResult;
 /* Shared IDispatch::Invoke argument validation & result helpers */
-static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *p, UINT min_args, VARIANT *res)
+static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *&p, DISPPARAMS &copy, UINT min_args, VARIANT *res)
 {
     static constexpr GUID kNullGuid = {};
     const GUID *pr = tt_refiid_ptr(riid);
@@ -1010,6 +1019,7 @@ static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *p, UINT min_ar
     if (memcmp(&g, &kNullGuid, sizeof(GUID)) != 0) return (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
     if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
     if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+    disp_snapshot(p, copy);
     if (p->cNamedArgs > p->cArgs) return E_INVALIDARG;
     if (p->cArgs > 0) {
         size_t vb = 0;
@@ -1640,6 +1650,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         if (p->cArgs > 0) {
             size_t ab = 0;
@@ -1763,7 +1775,7 @@ public:
     HRESULT WINAPI get_Item(VARIANT *Key, VARIANT *pRetItem) override
     {
         if (!pRetItem || !tt_mem_writable(pRetItem, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(pRetItem);
+        DispResult result(pRetItem);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) return hr;
@@ -1964,7 +1976,7 @@ public:
     HRESULT WINAPI get_HashVal(VARIANT *Key, VARIANT *HashVal) override
     {
         if (!HashVal || !tt_mem_writable(HashVal, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(HashVal);
+        DispResult result(HashVal);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
         if (hr < 0) {
@@ -2130,7 +2142,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0x2710: { LONG v = 0; return disp_set_i4(res, v, get_Line(&v)); }
@@ -2674,6 +2686,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr;
@@ -2880,7 +2894,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -2990,6 +3004,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr; HRESULT hr = (this->*fn)(&b);
@@ -3181,7 +3197,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -3269,7 +3285,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -3601,6 +3617,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr; HRESULT hr = (this->*fn)(&b);
@@ -3822,6 +3840,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         if (p->cArgs > 0) {
             size_t ab = 0;
@@ -4441,6 +4461,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (id != 0) return DISP_E_MEMBERNOTFOUND;
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 2 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
         size_t ab = 0;
@@ -4789,7 +4811,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:
@@ -4941,7 +4963,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 1: { LONG v = 0; hr = get_Status(&v); return disp_set_i4(res, v, hr); }
@@ -5107,7 +5129,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         auto rw_bstr = [&](HRESULT (WINAPI WshShortcutObj::*getf)(BSTR *), HRESULT (WINAPI WshShortcutObj::*putf)(BSTR)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {
@@ -5408,6 +5430,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         if (p->cArgs > 0) {
             size_t ab = 0;
@@ -6061,6 +6085,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr;
@@ -6432,7 +6458,10 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *, UINT *) override
     {
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        DISPPARAMS one;
+        disp_snapshot(pdp, one);
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Item */) {
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
@@ -6534,7 +6563,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, UINT *puArgErr) override
     {
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Value */) {
             BSTR b = nullptr; HRESULT hr = get_Value(&b);
             if (hr >= 0 && pvarRes) { pvarRes->vt = VT_BSTR; pvarRes->bstrVal = b; }
@@ -6630,7 +6660,10 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *, UINT *) override
     {
-        if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+        DISPPARAMS one;
+        disp_snapshot(pdp, one);
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (id == 0 /* Item */) {
             if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
@@ -6906,6 +6939,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
         if (p->cArgs > 0) {
             size_t ab = 0;
@@ -9741,10 +9776,10 @@ public:
     HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                             VARIANT *pvarRes, EXCEPINFO *pei, IServiceProvider_ *pspCaller) override
     {
-        if (pvarRes) {
-            if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(pvarRes);
-        }
+        DISPPARAMS one;
+        disp_snapshot(pdp, one);
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        DispResult result(pvarRes);
         if (is_closed() && !(wFlags == DISPATCH_PROPERTYGET_ && id != 0 && !is_vbs())) return E_UNEXPECTED_;
         if (!is_vbs() && (wFlags & 0x4000u /* DISPATCH_CONSTRUCT */) && (wFlags & ~0x4000u)) return E_INVALIDARG;
 
@@ -9831,11 +9866,9 @@ public:
                         }
                         for (UINT k = start_rev; k > end_rev; k--) {
                             VARIANT v; tt_VariantInit(&v);
-                            const VARIANT *src_v = &pdp->rgvarg[k - 1];
-                            if (!is_vbs() && src_v->vt == (VT_BYREF | VT_VARIANT) && src_v->pvarVal &&
-                                tt_mem_readable(src_v->pvarVal, sizeof(VARIANT)))
-                                src_v = src_v->pvarVal;
-                            tt_VariantCopy(&v, src_v);
+                            const VARIANT src_v = pdp->rgvarg[k - 1];
+                            tt_VariantCopy(&v, !is_vbs() && src_v.vt == (VT_BYREF | VT_VARIANT) && src_v.pvarVal &&
+                                               tt_mem_readable(src_v.pvarVal, sizeof(VARIANT)) ? src_v.pvarVal : &src_v);
                             if (!is_vbs()) script_js_normalize_var(&v);
                             args.push_back(v);
                         }
@@ -10092,10 +10125,9 @@ public:
                                     tt_mem_readable(use_dp->rgvarg, abytes)) {
                                     for (UINT k = use_dp->cArgs; k > 0; k--) {
                                         VARIANT v; tt_VariantInit(&v);
-                                        const VARIANT *sv = &use_dp->rgvarg[k - 1];
-                                        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && tt_mem_readable(sv->pvarVal, sizeof(VARIANT)))
-                                            sv = sv->pvarVal;
-                                        tt_VariantCopy(&v, sv);
+                                        const VARIANT sv = use_dp->rgvarg[k - 1];
+                                        tt_VariantCopy(&v, sv.vt == (VT_BYREF | VT_VARIANT) && sv.pvarVal &&
+                                                           tt_mem_readable(sv.pvarVal, sizeof(VARIANT)) ? sv.pvarVal : &sv);
                                         script_js_normalize_var(&v);
                                         fwd_args.push_back(v);
                                     }
@@ -25111,7 +25143,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD wFlags, DISPPARAMS *pdp,
                                       VARIANT *pvarRes, EXCEPINFO *, UINT *) override
                 {
-                    if (pvarRes) { if (!tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvarRes); }
+                    DISPPARAMS one;
+                    disp_snapshot(pdp, one);
+                    if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+                    DispResult result(pvarRes);
                     if (!st_) return E_UNEXPECTED_;
                     bool is_put = (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) != 0;
                     auto get_arg = [&](UINT idx, VARIANT *dst) -> bool {
@@ -27954,6 +27989,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         if (id == 0) {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
@@ -28631,7 +28668,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
@@ -29070,7 +29107,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -30540,6 +30577,8 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        DISPPARAMS one;
+        disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         bool is_put = (flags & DISPATCH_PROPERTYPUT_) != 0;
         auto get_arg0_u16 = [&](std::u16string &out) -> HRESULT {
@@ -31472,7 +31511,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 1: {
@@ -31833,7 +31872,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
         {
-            HRESULT hr = disp_validate_params(riid, p, 0, res);
+            DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
             if (hr < 0) return hr;
             switch (id) {
             case 1: return abort();
@@ -33648,7 +33687,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
         HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
         HRESULT WINAPI putref_documentLocator(IUnknown *) override { return S_OK; }
@@ -33720,7 +33759,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
         HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
         HRESULT WINAPI startDTD(BSTR *name, BSTR *pub, BSTR *sys) override
@@ -33759,7 +33798,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
         HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
         HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) override
@@ -33808,7 +33847,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
         HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
         HRESULT WINAPI notationDecl(BSTR *name, BSTR *pub, BSTR *sys) override
@@ -33854,7 +33893,7 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
         HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
         HRESULT WINAPI error(IUnknown *, BSTR *, LONG) override { return S_OK; }
@@ -34544,7 +34583,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         auto rw_bool = [&](HRESULT (WINAPI MXWriterObj::*getf)(VARIANT_BOOL *), HRESULT (WINAPI MXWriterObj::*putf)(VARIANT_BOOL)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {
@@ -34728,7 +34767,7 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
         {
-            HRESULT hr = disp_validate_params(riid, p, 0, res);
+            DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
             if (hr < 0) return hr;
             switch (id) {
             case 1:
@@ -36420,7 +36459,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
     }
 };
@@ -36477,7 +36516,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        DISPPARAMS one; HRESULT hr = disp_validate_params(riid, p, one, 0, res);
         if (hr < 0) return hr;
         auto rw_bstr = [&](HRESULT (WINAPI ScriptletTypeLibObj::*getf)(BSTR *), HRESULT (WINAPI ScriptletTypeLibObj::*putf)(BSTR)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {
@@ -37138,6 +37177,8 @@ public:
     HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                             VARIANT *pvarRes, EXCEPINFO *pei, IServiceProvider_ *pspCaller) override
     {
+        DISPPARAMS one;
+        disp_snapshot(pdp, one);
         if (id < 1 || (size_t)id > members_.size()) return DISP_E_MEMBERNOTFOUND;
         size_t idx = (size_t)(id - 1);
         const WscMember &m = members_[idx];
@@ -37380,14 +37421,7 @@ static bool scrobj_reg_set_default(const std::u16string &subkey, const std::u16s
     return r == 0;
 }
 
-static void scrobj_reg_delete_tree(const std::u16string &subkey)
-{
-    auto del_t = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *)>("advapi32", "RegDeleteTreeW");
-    auto del_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *)>("advapi32", "RegDeleteKeyW");
-    void *hkcr = (void *)(intptr_t)(LONG)0x80000000;
-    if (del_t) del_t(hkcr, reinterpret_cast<const WCHAR *>(subkey.c_str()));
-    if (del_k) del_k(hkcr, reinterpret_cast<const WCHAR *>(subkey.c_str()));
-}
+static void scrobj_reg_delete_tree(const std::u16string &subkey) { tt_reg_delete_tree((HANDLE)(intptr_t)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, subkey); }
 
 static bool wsc_is_valid_braced_guid(const std::string &s)
 {

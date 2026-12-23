@@ -1357,9 +1357,11 @@ RECT tt_user32::monitor_rect(int i)
 {
     uint32_t ctx = current_dpi_ctx_pub();
     UINT awareness = ctx & 0xfu;
-    if (awareness == 2u) return monitor_phys_rect(i);
+    /* a thread or a manifest that says per-monitor in a process whose windows are in logical units: those units too (bug:
+     * a screen of 2560x1440 at 96 DPI on a 1280x720 desktop, so a full screen window twice its size) */
+    if (awareness == 2u && proc_dpi_aware()) return monitor_phys_rect(i);
     UINT mdpi = monitor_dpi_pub(i);
-    UINT cdpi = awareness == 1u ? ((ctx >> 8) & 0x1ffu ? (ctx >> 8) & 0x1ffu : system_dpi_pub()) : 96u;
+    UINT cdpi = awareness == 2u ? mdpi : awareness == 1u ? ((ctx >> 8) & 0x1ffu ? (ctx >> 8) & 0x1ffu : system_dpi_pub()) : 96u;
     if (proc_dpi_aware()) {
         RECT pr = monitor_phys_rect(i);
         if (mdpi && cdpi && mdpi != cdpi) {

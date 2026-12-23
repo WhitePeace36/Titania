@@ -385,17 +385,57 @@ out:
 }
 
 /* the stream pin driven by this thread: a peer the stream only stores, samples handed straight to Receive */
+static ULONG WINAPI fake_seek_ref(IMediaSeeking *t) { (void)t; return 1; }
+static HRESULT WINAPI fake_seek_duration(IMediaSeeking *t, LONGLONG *d) { (void)t; *d = 10000000; return S_OK; }
+static HRESULT WINAPI fake_seek_qi(IMediaSeeking *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI fake_seek_format(IMediaSeeking *t, const GUID *f) { (void)t; return IsEqualGUID(f, &TIME_FORMAT_MEDIA_TIME) ? S_OK : S_FALSE; }
+static HRESULT WINAPI fake_seek_set_format(IMediaSeeking *t, const GUID *f) { (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI fake_seek_caps(IMediaSeeking *t, DWORD *c) { (void)t; *c = 0; return S_OK; }
+static HRESULT WINAPI fake_seek_position(IMediaSeeking *t, LONGLONG *p) { (void)t; *p = 0; return S_OK; }
+static HRESULT WINAPI fake_seek_positions(IMediaSeeking *t, LONGLONG *c, DWORD cf, LONGLONG *s, DWORD sf) { (void)t; (void)c; (void)cf; (void)s; (void)sf; return S_OK; }
+static HRESULT WINAPI fake_seek_get_rate(IMediaSeeking *t, double *r) { (void)t; *r = 1; return S_OK; }
+static HRESULT WINAPI fake_seek_preroll(IMediaSeeking *t, LONGLONG *p) { (void)t; *p = 0; return S_OK; }
+static HRESULT WINAPI fake_seek_check_caps(IMediaSeeking *t, DWORD *c) { (void)t; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI fake_seek_preferred(IMediaSeeking *t, GUID *f) { (void)t; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI fake_seek_convert(IMediaSeeking *t, LONGLONG *to, const GUID *tf, LONGLONG from, const GUID *ff) { (void)t; (void)to; (void)tf; (void)from; (void)ff; return E_NOTIMPL; }
+static HRESULT WINAPI fake_seek_get_positions(IMediaSeeking *t, LONGLONG *c, LONGLONG *s) { (void)t; (void)c; (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI fake_seek_set_rate(IMediaSeeking *t, double r) { (void)t; (void)r; return E_NOTIMPL; }
+static IMediaSeekingVtbl fake_seek_vtbl = { .QueryInterface = fake_seek_qi, .AddRef = fake_seek_ref, .Release = fake_seek_ref,
+                                            .GetCapabilities = fake_seek_caps, .IsFormatSupported = fake_seek_format,
+                                            .IsUsingTimeFormat = fake_seek_format, .SetTimeFormat = fake_seek_set_format,
+                                            .GetDuration = fake_seek_duration, .GetStopPosition = fake_seek_duration,
+                                            .GetCurrentPosition = fake_seek_position, .SetPositions = fake_seek_positions,
+                                            .GetRate = fake_seek_get_rate, .GetPreroll = fake_seek_preroll,
+                                            .CheckCapabilities = fake_seek_check_caps, .QueryPreferredFormat = fake_seek_preferred,
+                                            .ConvertTimeFormat = fake_seek_convert, .GetPositions = fake_seek_get_positions,
+                                            .GetAvailable = fake_seek_get_positions, .SetRate = fake_seek_set_rate };
+static IMediaSeeking fake_seek = { &fake_seek_vtbl };
 static HRESULT WINAPI fake_pin_qi(IPin *t, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IPin)) { *out = t; return S_OK; }
+    if (IsEqualIID(iid, &IID_IMediaSeeking)) { *out = &fake_seek; return S_OK; }
     *out = NULL;
     return E_NOINTERFACE;
 }
 static ULONG WINAPI fake_pin_ref(IPin *t) { (void)t; return 1; }
 static HRESULT WINAPI fake_pin_disconnect(IPin *t) { (void)t; return S_OK; }
 static HRESULT WINAPI fake_pin_query_accept(IPin *t, const AM_MEDIA_TYPE *mt) { (void)t; (void)mt; return S_OK; }
+static HRESULT WINAPI fake_pin_connect(IPin *t, IPin *p, const AM_MEDIA_TYPE *mt) { (void)t; (void)p; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI fake_pin_connected(IPin *t, IPin **p) { (void)t; *p = NULL; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI fake_pin_type(IPin *t, AM_MEDIA_TYPE *mt) { (void)t; memset(mt, 0, sizeof *mt); return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI fake_pin_info(IPin *t, PIN_INFO *i) { (void)t; memset(i, 0, sizeof *i); i->dir = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI fake_pin_direction(IPin *t, PIN_DIRECTION *d) { (void)t; *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI fake_pin_id(IPin *t, LPWSTR *id) { (void)t; *id = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fake_pin_types(IPin *t, IEnumMediaTypes **e) { (void)t; *e = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fake_pin_inside(IPin *t, IPin **p, ULONG *n) { (void)t; (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI fake_pin_event(IPin *t) { (void)t; return E_UNEXPECTED; }
+static HRESULT WINAPI fake_pin_segment(IPin *t, REFERENCE_TIME s, REFERENCE_TIME e, double r) { (void)t; (void)s; (void)e; (void)r; return E_UNEXPECTED; }
 static IPinVtbl fake_pin_vtbl = { .QueryInterface = fake_pin_qi, .AddRef = fake_pin_ref, .Release = fake_pin_ref,
-                                  .Disconnect = fake_pin_disconnect, .QueryAccept = fake_pin_query_accept };   /* the rest is never called */
+                                  .Disconnect = fake_pin_disconnect, .QueryAccept = fake_pin_query_accept, .Connect = fake_pin_connect,
+                                  .ReceiveConnection = fake_pin_connect, .ConnectedTo = fake_pin_connected, .ConnectionMediaType = fake_pin_type,
+                                  .QueryPinInfo = fake_pin_info, .QueryDirection = fake_pin_direction, .QueryId = fake_pin_id,
+                                  .EnumMediaTypes = fake_pin_types, .QueryInternalConnections = fake_pin_inside, .EndOfStream = fake_pin_event,
+                                  .BeginFlush = fake_pin_event, .EndFlush = fake_pin_event, .NewSegment = fake_pin_segment };
 static IPin fake_pin = { &fake_pin_vtbl };
 
 static void test_async(void)
@@ -408,6 +448,7 @@ static void test_async(void)
     IMemInputPin *mem = NULL;
     IMemAllocator *alloc = NULL;
     IMediaSample *media = NULL;
+    IMediaStreamFilter *filter = NULL;
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), eos = NULL;
     VIDEOINFOHEADER vih;
     AM_MEDIA_TYPE mt;
@@ -443,8 +484,9 @@ static void test_async(void)
     if (!media) goto out;
     CHECK_HR(IMediaSample_SetActualDataLength(media, req.cbBuffer), S_OK);
 
-    /* a stopped renderer refuses samples */
-    CHECK_HR(IMemInputPin_Receive(mem, media), VFW_E_WRONG_STATE);
+    /* a stopped stream takes samples and drops them (Wine's amstream.c:6349, which passes on 26100) */
+    CHECK_HR(IMemInputPin_Receive(mem, media), S_OK);
+    CHECK_HR(IDirectDrawStreamSample_CompletionStatus(sample, 0, 0), S_OK);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
 
     /* an event makes the update asynchronous; it is set when a frame lands */
@@ -482,11 +524,22 @@ static void test_async(void)
     IPin_EndOfStream(pin);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "an old end of stream completed the new run");
+    /* fails until Windows 11 has answered whether the event comes without SupportSeeking */
+    CHECK_HR(IPin_EndOfStream(pin), S_OK);
+    if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
+    CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
+    /* it comes after a successful SupportSeeking (Wine's amstream.c:7896 to 7945, which pass on 26100) */
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
+    CHECK_HR(IAMMultiMediaStream_GetFilter(mm, &filter), S_OK);
+    if (filter) CHECK_HR(IMediaStreamFilter_SupportSeeking(filter, TRUE), S_OK);
+    CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_RUN), S_OK);
+    if (eos) CHECK(WaitForSingleObject(eos, 0) == WAIT_TIMEOUT, "an old end of stream completed the third run");
     CHECK_HR(IPin_EndOfStream(pin), S_OK);
     if (eos) CHECK(WaitForSingleObject(eos, 2000) == WAIT_OBJECT_0, "end-of-stream event not signalled");
     CHECK_HR(IDirectDrawStreamSample_Update(sample, 0, NULL, NULL, 0), MS_S_ENDOFSTREAM);
     CHECK_HR(IAMMultiMediaStream_SetState(mm, STREAMSTATE_STOP), S_OK);
 out:
+    if (filter) IMediaStreamFilter_Release(filter);
     if (media) IMediaSample_Release(media);
     if (alloc) { IMemAllocator_Decommit(alloc); IMemAllocator_Release(alloc); }
     if (sample) IDirectDrawStreamSample_Release(sample);
@@ -496,6 +549,50 @@ out:
     if (ms) IMediaStream_Release(ms);
     IAMMultiMediaStream_Release(mm);
     if (ev) CloseHandle(ev);
+}
+
+/* A stream of the program that takes an interface of the object it leaves and gives it back, while the last Release of
+ * that object is what makes it leave (bug: the multimedia stream and its filter were deleted twice). */
+typedef struct { IAMMediaStream s; IUnknown *mm, *filter; int left_mm, left_filter; } OwnStream;
+static void own_join(IUnknown **at, void *obj, int *left)
+{
+    IUnknown *was = *at, *u = NULL;
+    *at = obj;
+    if (obj) return;
+    ++*left;
+    if (was && IUnknown_QueryInterface(was, &IID_IUnknown, (void **)&u) == S_OK) IUnknown_Release(u);
+}
+static HRESULT WINAPI own_qi(IAMMediaStream *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMediaStream) || IsEqualIID(iid, &IID_IAMMediaStream)) { *out = t; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI own_ref(IAMMediaStream *t) { (void)t; return 1; }
+static HRESULT WINAPI own_mm(IAMMediaStream *t, IMultiMediaStream **mm) { (void)t; *mm = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_information(IAMMediaStream *t, MSPID *id, STREAM_TYPE *type) { (void)t; if (id) *id = T_CLSID_Bogus; if (type) *type = STREAMTYPE_READ; return S_OK; }
+static HRESULT WINAPI own_same(IAMMediaStream *t, IMediaStream *s, DWORD f) { (void)t; (void)s; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI own_sample(IAMMediaStream *t, DWORD f, IStreamSample **s) { (void)t; (void)f; *s = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_shared(IAMMediaStream *t, IStreamSample *e, DWORD f, IStreamSample **s) { (void)t; (void)e; (void)f; *s = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI own_end(IAMMediaStream *t, DWORD f) { (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI own_init(IAMMediaStream *t, IUnknown *o, DWORD f, REFMSPID id, const STREAM_TYPE type) { (void)t; (void)o; (void)f; (void)id; (void)type; return S_OK; }
+static HRESULT WINAPI own_state(IAMMediaStream *t, FILTER_STATE s) { (void)t; (void)s; return S_OK; }
+static HRESULT WINAPI own_join_mm(IAMMediaStream *t, IAMMultiMediaStream *mm) { OwnStream *s = (OwnStream *)t; own_join(&s->mm, mm, &s->left_mm); return S_OK; }
+static HRESULT WINAPI own_join_filter(IAMMediaStream *t, IMediaStreamFilter *f) { OwnStream *s = (OwnStream *)t; own_join(&s->filter, f, &s->left_filter); return S_OK; }
+static HRESULT WINAPI own_join_graph(IAMMediaStream *t, IFilterGraph *g) { (void)t; (void)g; return S_OK; }
+static IAMMediaStreamVtbl own_vtbl = { own_qi, own_ref, own_ref, own_mm, own_information, own_same, own_sample, own_shared, own_end, own_init,
+                                       own_state, own_join_mm, own_join_filter, own_join_graph };
+static void test_last_release(void)
+{
+    IAMMultiMediaStream *mm = NULL;
+    OwnStream s = { .s = { &own_vtbl } };
+    CHECK_HR(CoCreateInstance(&CLSID_AMMultiMediaStream, NULL, CLSCTX_INPROC_SERVER, &IID_IAMMultiMediaStream, (void **)&mm), S_OK);
+    if (!mm) return;
+    CHECK_HR(IAMMultiMediaStream_Initialize(mm, STREAMTYPE_READ, 0, NULL), S_OK);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, (IUnknown *)&s.s, &T_CLSID_Bogus, 0, NULL), S_OK);
+    CHECK(s.mm && s.filter, "the stream did not join");
+    CHECK(IAMMultiMediaStream_Release(mm) == 0, "the last Release");
+    CHECK(s.left_mm == 1 && s.left_filter == 1, "the stream was told to leave %d and %d times", s.left_mm, s.left_filter);
 }
 
 int main(void)
@@ -514,6 +611,7 @@ int main(void)
     test_wav(wav);
     test_avi(avi);
     test_async();
+    test_last_release();
 
     DeleteFileW(wav);
     DeleteFileW(avi);

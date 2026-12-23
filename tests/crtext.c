@@ -112,7 +112,10 @@ static void test_locale(void)
     /* other spellings */
     CHECK(setlocale(LC_ALL, "de-DE") && !strcmp(setlocale(LC_ALL, NULL), "de-DE") && ___lc_codepage_func() == 1252 && MB_CUR_MAX == 1);   /* its ANSI code page (bug: UTF-8) */
     CHECK(setlocale(LC_ALL, "de-DE.utf8") && ___lc_codepage_func() == CP_UTF8 && MB_CUR_MAX == 4);
-    CHECK(setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "fr-FR.1252"));
+    /* a tag with a code page other than UTF-8 is refused, and the locale stays (Win11 26100: this very line on x86, own-tests
+     * crtext.c:115; sweep221 point.localeconv.ucrtbase.fa-IR.1256 on both) */
+    CHECK(!setlocale(LC_ALL, "fr-FR.1252") && !strcmp(setlocale(LC_ALL, NULL), "de-DE.utf8"));
+    CHECK(setlocale(LC_ALL, "French_France.1252") && !strcmp(setlocale(LC_ALL, NULL), "French_France.1252"));
     CHECK(setlocale(LC_ALL, "english_united states.1252") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(setlocale(LC_ALL, "american") && !strcmp(setlocale(LC_ALL, NULL), "English_United States.1252"));
     CHECK(setlocale(LC_ALL, "deu_deu") && !strcmp(setlocale(LC_ALL, NULL), "German_Germany.1252"));
@@ -3073,7 +3076,19 @@ static void test_heap_fs(const char *self)
         *err() = 0; CHECK(acc(NULL, 0) == -1 && *err() == EINVAL);
         *err() = 0; CHECK(wacc(NULL, 0) == -1 && *err() == EINVAL);
         CHECK(acc("C:\\", 0) == 0 && acc("C:\\", 6) == 0 && acc("C:\\windows\\", 2) == 0 && acc("e\\", 2) == 0);   /* drive root, trailing '\\' */
-        CHECK(acc("NUL", 0) == 0 && acc("nul", 6) == 0 && wacc(L"C:\\windows\\temp\\NUL", 2) == 0);           /* a device */
+        if (!pass) CHECK(acc("NUL", 0) == 0 && acc("nul", 6) == 0 && wacc(L"C:\\windows\\temp\\NUL", 2) == 0);           /* a device */
+        else for (int i = 0; i < 3; i++) {   /* the UCRT refuses it (Windows 11 26100, run18 sweep222 crt.ucrtbase._access(0).NUL, ._access(6).nul, ._waccess(2).D-nul) */
+            *err() = 0; *doserr() = 0;
+            CHECK((i == 0 ? acc("NUL", 0) : i == 1 ? acc("nul", 6) : wacc(L"C:\\windows\\temp\\NUL", 2)) == -1 && *err() == EINVAL && *doserr() == ERROR_INVALID_PARAMETER);
+        }
+        /* the other devices, alone (the same recording, crt.{msvcrt,ucrtbase}._access(0,2,4,6).{con,conin,conout,com7}) */
+        for (int i = 0; i < 4 * 4; i++) {
+            static const struct { const char *name; int err; unsigned long win; } dev[] = {
+                { "con", EINVAL, ERROR_INVALID_PARAMETER }, { "conin$", EINVAL, ERROR_INVALID_FUNCTION }, { "conout$", EINVAL, ERROR_INVALID_FUNCTION }, { "com7", ENOENT, ERROR_FILE_NOT_FOUND } };
+            *err() = 0; *doserr() = 0;
+            int r = acc(dev[i / 4].name, i % 4 * 2);
+            CHECK(pass ? r == -1 && *err() == dev[i / 4].err && *doserr() == dev[i / 4].win : r == 0 && *err() == 0 && *doserr() == 0);
+        }
         *err() = 0; CHECK(acc("nodir\\nul", 0) == -1 && *err() == ENOENT);                         /* a device in a missing directory */
         CHECK(wacc(L"a.tmp", 6) == 0 && wacc(L"e", 0) == 0);
         /* the directory's READONLY attribute: mode 2 still passes (the UCRT's rule, for both) */
@@ -3089,7 +3104,7 @@ static void test_heap_fs(const char *self)
         *err() = 0; *doserr() = 0; CHECK(rmf("e") == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED);
         *err() = 0; *doserr() = 0; CHECK(rmf("missing.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
         *err() = 0; CHECK(rmf("nodir\\x.tmp") == -1 && *err() == ENOENT);
-        *err() = 0; CHECK(rmf("NUL") == -1 && *err() == EACCES);
+        *err() = 0; *doserr() = 0; CHECK(rmf("NUL") == -1 && *err() == EINVAL && *doserr() == ERROR_INVALID_PARAMETER);   /* run18 sweep222 crt.{msvcrt,ucrtbase}.remove.NUL */
         *err() = 0; CHECK(rmf(NULL) == -1 && *err() == EINVAL && wrmf(NULL) == -1 && unl(NULL) == -1 && wunl(NULL) == -1);
         put_file("held.tmp", "H");
         HANDLE hh = CreateFileA("held.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);

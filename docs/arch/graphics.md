@@ -434,9 +434,17 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
 - Vulkan (`gen/gen_vulkan32.py`, `src/vulkan32.h`): MSVC aligns 64-bit members to 8 bytes and the
   Linux i386 ABI to 4, so 172 structures differ. The generator lays out every structure of the
   vendored headers for both ABIs and emits member programs (copy, inline struct, struct array with
-  its count member, array of struct pointers, pNext); an interpreter converts parameters in and
-  outputs back per call, using an arena. Thunks are stdcall (VKAPI_CALL on x86). Array lengths come
-  from the naming convention (`stageCount`/`pStages`, or the count directly before the pointer).
+  its count member, array of struct pointers, pNext, gap); an interpreter converts parameters in and
+  outputs back per call, using an arena. Neighbouring members with the same shift are one copy, and
+  the generator proves that a program writes every host byte exactly once: nothing is cleared beforehand.
+  Both compilers prove its layouts: generated asserts on every structure's size and offsets, for the
+  driver's side in `vulkan.o` and for the program's side (mingw) in `test_vk32_layout_1440`.
+  The structures of nearly every call of a frame (`VK32_HOT`: descriptor writes and heaps, push data,
+  barriers, rendering, submits, copies) have the same steps written out by the compiler. Counts are
+  read once: that of an array inside a structure from the copy, and for one that comes by pointer the
+  driver gets a copy whose answer goes back to the program. Thunks are stdcall (VKAPI_CALL on x86).
+  Array lengths come from the naming convention (`stageCount`/`pStages`, or the count directly before the
+  pointer); an array whose count the generator does not find stops the build.
   Unions whose arms differ between the ABIs are converted through the arm their discriminator
   selects (`TAGGED_UNIONS`: acceleration-structure geometry, descriptor buffer/heap data and mappings,
   device-generated commands, cluster acceleration structures); the generator fails the build on an

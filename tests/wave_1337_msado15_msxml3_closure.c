@@ -806,7 +806,7 @@ static void test_msxml3_closure(void)
         VariantClear(&sp);
         sp.vt = VT_BSTR; sp.bstrVal = SysAllocString(L"foo:c='urn:c'");
         CHECK(IXMLDOMDocument2_setProperty(doc6, pname, sp) == E_FAIL);
-        CHECK(IXMLDOMDocument2_getProperty(doc6, pname, &gp) == S_OK && gp.vt == VT_BSTR && beq(gp.bstrVal, L"xmlns:a='urn:a'"));
+        CHECK(IXMLDOMDocument2_getProperty(doc6, pname, &gp) == S_OK && gp.vt == VT_BSTR && beq(gp.bstrVal, L"foo:c='urn:c'"));   /* Windows 11, wave_1337:809 */
         VariantClear(&sp); VariantClear(&gp); SysFreeString(pname);
 
         IXMLDOMDocument2_Release(doc6);

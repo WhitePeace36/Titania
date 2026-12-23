@@ -19,6 +19,7 @@
 #include "hid.h"
 #include "com.h"
 #include "nt_io.h"
+#include "util/completing.h"
 #include "util/steam_input_filter.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1521,7 +1522,7 @@ struct tt_hidh {
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
     bool dead, stop;
-    uint32_t in_flight = 0, drain_waiters = 0;
+    tt_completing completing;
     int stop_fd;
     pthread_t th;
     bool th_started;
@@ -1551,9 +1552,7 @@ static void hid_finish_pend(tt_object *o, const tt_hidh::pend &p, DWORD st, DWOR
 static void hid_drain_in_flight(tt_hidh *h)
 {
     pthread_mutex_lock(&h->m);
-    h->drain_waiters++;
-    while (h->in_flight > 0) pthread_cond_wait(&h->c, &h->m);
-    h->drain_waiters--;
+    h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
 }
 /* the reader thread (native: no TEB, no Windows calls besides overlapped completion) */
@@ -1579,14 +1578,14 @@ static void *reader(void *arg)
         if (!h->pending.empty()) {
             tt_hidh::pend p = h->pending.front();
             h->pending.pop_front();
-            h->in_flight++;
+            h->completing.begin();
             pthread_mutex_unlock(&h->m);
             if (tt_poke_copy(p.buf, buf.data(), L))
                 hid_finish_pend(h->obj, p, 0, L);
             else
                 hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
             pthread_mutex_lock(&h->m);
-            if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+            h->completing.end(&h->c);
             pthread_mutex_unlock(&h->m);
             continue;
         }
@@ -1601,13 +1600,13 @@ static void *reader(void *arg)
     std::deque<tt_hidh::pend> left;
     left.swap(h->pending);
     bool stopping = h->stop;
-    if (!left.empty()) h->in_flight++;
+    if (!left.empty()) h->completing.begin();
     pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
     if (!left.empty()) {
         for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
         pthread_mutex_lock(&h->m);
-        if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+        h->completing.end(&h->c);
         pthread_mutex_unlock(&h->m);
     }
     return NULL;
@@ -1818,17 +1817,15 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     for (size_t i = 0; i < h->pending.size(); )
         if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
         else i++;
-    if (!hit.empty()) h->in_flight++;
+    if (!hit.empty()) h->completing.begin();
     if (syncs && !ov)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     if (any) pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) hid_finish_pend(o, p, ST_CANCELLED, 0);
     pthread_mutex_lock(&h->m);
-    if (!hit.empty() && --h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
-    h->drain_waiters++;
-    while (h->in_flight > 0) pthread_cond_wait(&h->c, &h->m);
-    h->drain_waiters--;
+    if (!hit.empty()) h->completing.end(&h->c);
+    h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
     return any || !hit.empty();
 }
@@ -1867,9 +1864,9 @@ void tt_hid_thread_gone(uint64_t thread)
                 if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
             if (!h->obj->port) {
                 for (size_t i = 0; i < h->pending.size(); )
-                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); h->in_flight++; }
+                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); h->completing.begin(); }
                     else i++;
-                if (h->in_flight > 0 && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
+                if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
         }
@@ -1878,7 +1875,7 @@ void tt_hid_thread_gone(uint64_t thread)
         hid_finish_pend(p.first, p.second, ST_CANCELLED, 0);
         tt_hidh *h = p.first->u.file.hid;
         pthread_mutex_lock(&h->m);
-        if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&h->c);
+        h->completing.end(&h->c);
         pthread_mutex_unlock(&h->m);
         tt_object_release(p.first);
     }

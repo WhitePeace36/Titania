@@ -1737,10 +1737,22 @@ static int open_lock(const std::string &name)
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
     return fd;
 }
+/* now, by the state files' clock (failure_watch): the time a file of theirs gets, which then has its old one again (a start
+ * alone changes nothing in the prefix). Empty: the file keeps the time (i386 after January 2038 cannot read it) */
+static std::string state_clock(int fd)
+{
+    struct stat old, st;
+    const bool known = !fstat(fd, &old);
+    (void)futimens(fd, nullptr);
+    if (!known || fstat(fd, &st)) return "";
+    const timespec ts[2] = { { 0, UTIME_OMIT }, old.st_mtim };
+    (void)futimens(fd, ts);
+    return std::to_string(st.st_mtim.tv_sec) + "." + std::to_string(st.st_mtim.tv_nsec);
+}
 /* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
  * session, the prefix's default environment, stdio on /dev/null, fd3 at 3, fd4 (if >= 0: a shared host's svchost.lock)
  * at 4. 0 or the posix_spawn error; *unix_exe: the program's Linux path (malloc'd) */
-static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe)
+static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, int fd4, pid_t *pid, char **unix_exe, bool boot = false)
 {
     std::vector<std::string> words;
     for (size_t i = 0, e; i < strlen(host_cmd); i = e + 1) {
@@ -1790,6 +1802,8 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     if (svc && *svc) ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     ev.push_back("TITANIA_SERVICES_ENV=1");   /* its children's, too (proton.cpp) */
+    if (boot) ev.push_back("TITANIA_BOOT_SERVICES=1");
+    if (svc && !strcmp(svc, "services")) ev.push_back("TITANIA_SESSION_START=" + state_clock(fd3));
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
     for (auto &x : ev) envp.push_back(x.data());
@@ -1906,13 +1920,34 @@ static const host_groups &shared_hosts()
 }
 static const char SERVICES_EXE[] = "C:\\windows\\system32\\services.exe";
 static const char EXPLORER_EXE[] = "C:\\windows\\explorer.exe";
-DWORD tt_services_explorer_pid(void)
+/* the host <name>.pid names, if that process lives (0: none, gone, or a line that is not whole) */
+static DWORD listed(const std::string &name)
 {
-    if (!tt_prefix || !*tt_prefix) return 0;
-    std::string t = read_text(dir() + "/explorer.pid");
+    char b[64];
     unsigned long pid = 0; unsigned long long start = 0;
-    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
-    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+    FILE *f = fopen((dir() + "/" + name + ".pid").c_str(), "re");
+    if (!f) return 0;
+    const bool whole = fgets(b, sizeof b, f) && strchr(b, '\n') && sscanf(b, "%lu %llu", &pid, &start) == 2;
+    fclose(f);
+    return whole && pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+}
+DWORD tt_services_explorer_pid(void) { return tt_prefix && *tt_prefix ? listed("explorer") : 0; }
+/* "pid start" of a host into <name>.pid: in place, one write of a fixed width, the file's time stays. Bug: each start of a
+ * host made a new file, so a prefix changed whenever a program came after the last hosts' end. A regular file: older
+ * versions replace it with a new one, never a link */
+static void list_host(const std::string &name, pid_t child)
+{
+    const int fd = open((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    char e[64];
+    const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+    struct stat st;
+    const bool timed = !fstat(fd, &st);
+    if (tt_pwrite_all(fd, e, (size_t)n, 0) && timed) {
+        const timespec ts[2] = { { 0, UTIME_OMIT }, st.st_mtim };
+        (void)futimens(fd, ts);
+    }
+    close(fd);
 }
 static void start_explorer_host(void)
 {
@@ -1927,9 +1962,7 @@ static void start_explorer_host(void)
             int r = spawn_service_host(EXPLORER_EXE, nullptr, fd, all, &child, &exe);
             close(all);
             if (!r) {
-                char e[64];
-                snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-                write_atomic(dir() + "/explorer.pid", e);
+                list_host("explorer", child);
                 tt::U16 cmd(EXPLORER_EXE);
                 tt_proclist_register_child(child, 0, exe, cmd.c_str(), false, 0);
                 free(exe);
@@ -1952,14 +1985,8 @@ static std::string host_name(int g)
     k += 4;
     return std::string(k, strcspn(k, " "));
 }
-/* the host the pid file names, if that process lives (0: none, gone, or not yet written) */
-static DWORD host_listed(int g)
-{
-    std::string t = read_text(dir() + "/" + host_file(g, ".pid"));
-    unsigned long pid = 0; unsigned long long start = 0;
-    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
-    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
-}
+static DWORD host_listed(int g) { return listed(host_file(g, "")); }
+static bool autostart_installed(void);
 /* starts host g with its lock fd (held); 0: not started (*failed: no program to run) */
 static DWORD start_host(int g, int fd, bool *failed)
 {
@@ -1969,17 +1996,18 @@ static DWORD start_host(int g, int fd, bool *failed)
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
     flock(all, LOCK_SH | LOCK_NB);
-    if (g < 0) (void)futimens(fd, nullptr);   /* services.lock's time: this session's start, by the state files' clock (failure_watch) */
     pid_t child; char *exe = nullptr;
-    int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe);
+    /* the boot's first program asks the netsvcs host for the auto-start services (taskschd_engine.cpp). Decided here, before
+     * the program's code: the host comes up later, maybe after a short program's end, when nothing writes to the prefix */
+    extern bool tt_boot_services_due(bool any);
+    bool boot = g >= 0 && !tt_service_name && !tt_session0 && host_name(g) == "netsvcs" && tt_boot_services_due(autostart_installed());
+    int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe, boot);
     close(all);   /* (the host's descriptor keeps it) */
     if (r) { tt_log("cannot start the service host %s (%s)\n", hc, strerror(r)); *failed = true; return 0; }
     tt::U16 cmd(hc);
     tt_proclist_register_child(child, 0, exe, cmd.c_str(), true, parent);   /* listed before anybody knows its id */
     free(exe);
-    char e[64];
-    snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
-    write_atomic(dir() + "/" + host_file(g, ".pid"), e);
+    list_host(host_file(g, ""), child);
     reap_later(child);
     return (DWORD)child;
 }
@@ -2212,7 +2240,7 @@ struct failure_watch {
     struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0; uint64_t last = 0, due = 0; sc_action act = {}; };
     struct job { std::string name, command; DWORD type; };
     std::map<std::string, service> all;
-    struct timespec since;   /* when this session's services.exe was started (start_host) */
+    struct timespec since;   /* when this session's services.exe was started (state_clock) */
     bool blind = false;      /* a running service without a pidfd (no descriptor left): scan once a second */
     static inline std::atomic<int> busy{ 0 };   /* actions that run now */
     explicit failure_watch(const struct timespec &t) : since(t) {}
@@ -2348,6 +2376,26 @@ struct failure_watch {
         return r;
     }
 };
+extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
+static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
+extern bool tt_sched_process_there(void) __attribute__((weak));
+extern bool tt_sched_test_hook(const char *file) __attribute__((weak));
+static bool test_hook(const char *file) { return tt_sched_test_hook && tt_sched_test_hook(file); }
+/* Once no installed service runs any more: waits for the svchost.exe children, the Schedule service's too, 10 s at most (one
+ * can hang, and a long task does not hold the session open). False: a program of the session came. Bug: each counted its own three
+ * seconds, so services.exe could end before a child that was held up or still started the boot's services */
+static bool hosts_ended(unsigned look)
+{
+    const uint64_t end = now_ms() + (test_hook("test-short-limit") ? 1000 : 10000);
+    for (int gone = 0;;) {
+        bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends; one of another container on the prefix counts too: up to 10 s longer) */
+        for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
+        gone = runs && now_ms() < end ? 0 : gone + 1;
+        if (tt_services_session_alive()) return false;
+        if (gone == 2) return true;   /* (seen twice: never at the same moment as the last one) */
+        usleep(look * 200);
+    }
+}
 /* services.exe (builtin program, as host_pid starts it): the session-0 process the service hosts are children of (Titania's
  * SCM itself is a library in every process). It holds services.lock (fd 3) and svchost.lock shared (fd 4), runs the
  * services' failure actions and ends with the session, as the hosts do (tt_svchost_main): 3 s after the last
@@ -2362,17 +2410,21 @@ int tt_services_main(void)
         return 1;
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
+    struct timespec since = a.st_mtim;
+    if (const char *s = getenv("TITANIA_SESSION_START")) { long long sec; long ns; if (sscanf(s, "%lld.%ld", &sec, &ns) == 2) since = { (time_t)sec, ns }; }
+    unsetenv("TITANIA_SESSION_START"); tt_env_set("TITANIA_SESSION_START", nullptr);
     dir_watch w;
-    failure_watch services(a.st_mtim);
+    failure_watch services(since);
     bool here = true;
+    const unsigned look = test_hook("test-fast") ? 100 : 1000;
     do {
-        uint64_t next = now_ms() + 1000;
+        uint64_t next = now_ms() + look;
         bool changed = true;
         for (int idle = 0; idle < 3;) {   /* (the session is asked for once a second) */
             if (changed) services.scan();
             uint64_t now = now_ms();
             if (now >= next) {
-                next = now + 1000;
+                next = now + look;
                 here = tt_services_session_alive();
                 idle = here || services.busy ? 0 : idle + 1;
                 changed = services.blind;
@@ -2383,7 +2435,9 @@ int tt_services_main(void)
              * crashed at every start kept the session open, and was started again, for as long as it liked) */
             changed = w.wait(services.fds(), here ? services.run_due(ms) : ms);
         }
-    } while (!shutdown_installed_services(tt_services_session_alive));
+        /* (the services before the hosts: one that asks for a status starts an ended host again; and after them: a host that
+         * was held up can still have started the boot's) */
+    } while (!shutdown_installed_services(tt_services_session_alive) || !hosts_ended(look) || !shutdown_installed_services(tt_services_session_alive));
     return 0;
 }
 /* Process start (process.cpp, before any DllMain or entry point): Windows' always-running services are up before any
@@ -2400,8 +2454,6 @@ void tt_services_process_start(void)
     for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
     start_explorer_host();
 }
-extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
-static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
 static bool host_running(int b) { return !strcasecmp(builtins[b].name, "Schedule") && sched_running(); }
 static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 {
@@ -2667,6 +2719,11 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
     }
     m = ok ? AS_RUNNING : AS_FAILED;
     return ok;
+}
+static bool autostart_installed(void)
+{
+    for (const std::string &n : installed()) if (config c; load_config(n, c) && c.start == 2 && !c.delayed) return true;
+    return false;
 }
 /* the auto-start services (delayed: the DelayedAutoStart ones); called by the session's shared svchost.exe */
 void tt_services_autostart(bool delayed)

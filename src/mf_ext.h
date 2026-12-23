@@ -2,7 +2,7 @@
  * Private glue between src/mf_ext.cpp (the rest of mfplat.dll and mf.dll: serialization, PropVariant and
  * format helpers, transcode profiles and sink activates, network helpers, credential cache, proxy
  * locator, PMP, the aggregate source) and src/mf_ext_asf.cpp (the ASF content info, profile, stream
- * config, splitter, multiplexer, indexer, stream selector and media sinks).
+ * config, splitter, multiplexer, indexer, stream selector and media sinks); the archive sinks of src/mfsinks.cpp.
  */
 #pragma once
 #include "mf_attr.h"
@@ -29,6 +29,10 @@ constexpr HRESULT MF_E_TRANSCODE_NO_CONTAINERTYPE_ = (HRESULT)0xC00DA410,
 
 /* a builtin export by name (nullptr when the builtin is missing) */
 inline void *tt_mfx_fn(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
+enum ArchiveKind { ARCHIVE_MPEG4, ARCHIVE_FMPEG4, ARCHIVE_3GP, ARCHIVE_MP3, ARCHIVE_AC3, ARCHIVE_ADTS, ARCHIVE_WAVE };
+/* an MPEG-4, fragmented MPEG-4 or 3GP sink; types_required: the mf.dll exports refuse a call without a type, a mux sink and
+ * the sink class factory start without streams (AddStreamSink) */
+HRESULT tt_mfx_create_av_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, bool types_required, IMFMediaSink_ **out);
 /* an empty in-memory IPropertyStore (propsys PSCreateMemoryPropertyStore) */
 HRESULT tt_mfx_create_property_store(IPropertyStore_mfx **out);
 

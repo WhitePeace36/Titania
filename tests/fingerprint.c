@@ -596,7 +596,16 @@ static void api(void)
         CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "SAM", KEY_WOW64_64KEY, 0) == ERROR_ACCESS_DENIED);
         CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY", L"Mine") == ERROR_ACCESS_DENIED);
         CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY\\Runtime", L"Mine") == ERROR_ACCESS_DENIED);
-        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
+        /* SAM itself is open, SAM\SAM is the system's (Win11 26100, sweep156 rows tool.export.HKLM_SAM and tool.query_s.HKLM_SAM) */
+        CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM", 0, KEY_READ, &k));
+        {
+            HKEY in; char name[16]; DWORD nl = sizeof name;
+            CHECK(!RegEnumKeyExA(k, 0, name, &nl, NULL, NULL, NULL, NULL) && !strcmp(name, "SAM"));
+            CHECK(RegOpenKeyExA(k, "SAM", 0, KEY_READ, &in) == ERROR_ACCESS_DENIED);
+            CHECK(RegDeleteTreeA(k, "SAM") == ERROR_ACCESS_DENIED); CHECK(RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SAM") == ERROR_ACCESS_DENIED);
+        }
+        RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM\\SAM", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
         CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Mine", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);   /* nothing renamed */
         /* the whole of HKLM copied: without them */
         CHECK(!RegCopyTreeW(HKEY_LOCAL_MACHINE, NULL, dst));
@@ -609,13 +618,15 @@ static void api(void)
         /* ... or saved */
         char file[MAX_PATH], line[512]; GetTempPathA(MAX_PATH, file); strcat(file, "tt-hklm.hiv"); DeleteFileA(file);
         CHECK(!RegSaveKeyA(HKEY_LOCAL_MACHINE, file, NULL));
-        FILE *f = fopen(file, "r"); int closed = 0, hw = 0;
-        CHECK(f != NULL);
-        while (f && fgets(line, sizeof line, f)) {
-            closed += !_strnicmp(line, "[SECURITY", 9) || !_strnicmp(line, "[SAM", 4);
-            hw += !_strnicmp(line, "[SOFTWARE", 9);
-        }
+        FILE *f = fopen(file, "rb"); int closed = 0, hw = 0;
+        CHECK(f != NULL && fread(line, 1, 4, f) == 4 && !memcmp(line, "regf", 4));   /* a hive (Win11 26100, q1440.save.NtSaveKey.normal) */
         if (f) fclose(f);
+        CHECK(!RegLoadAppKeyA(file, &k, KEY_READ, 0, 0));
+        for (DWORD i = 0, n; n = sizeof line, !RegEnumKeyExA(k, i, line, &n, NULL, NULL, NULL, NULL); i++) {
+            closed += !_strnicmp(line, "SECURITY", 8) || !_strnicmp(line, "SAM", 3);
+            hw += !_stricmp(line, "SOFTWARE");
+        }
+        RegCloseKey(k);
         CHECK(!closed && hw);
         DeleteFileA(file);
     }
@@ -1240,7 +1251,12 @@ static int ownaddr(void)
     ULONG l = 0; GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &l);
     IP_ADAPTER_ADDRESSES *ab = malloc(l ? l : 1);
     if (ab && GetAdaptersAddresses(AF_UNSPEC, 0, NULL, ab, &l) == NO_ERROR)
-        for (IP_ADAPTER_ADDRESSES *x = ab; x; x = x->Next) { char n[128]; w2a(x->FriendlyName, n, sizeof n); printf("oper.%s=%d\n", n, (int)x->OperStatus); }
+        for (IP_ADAPTER_ADDRESSES *x = ab; x; x = x->Next) {
+            char n[128]; w2a(x->FriendlyName, n, sizeof n); printf("oper.%s=%d\n", n, (int)x->OperStatus);
+            for (IP_ADAPTER_UNICAST_ADDRESS *u = x->FirstUnicastAddress; u; u = u->Next)
+                if (u->Address.lpSockaddr->sa_family == AF_INET)
+                    printf("oper.%s=%d\n", inet_ntop(AF_INET, &((struct sockaddr_in *)u->Address.lpSockaddr)->sin_addr, a, sizeof a), (int)x->OperStatus);
+        }
     free(ab);
     WSACleanup();
     return 0;

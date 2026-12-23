@@ -488,23 +488,28 @@ static void test_crypt_acquire_context(void)
     CHECK(!CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_FULL, 0) && GetLastError() == (DWORD)NTE_BAD_KEYSET,
           "default container without optional should fail NTE_BAD_KEYSET (got 0x%08lx)", (unsigned long)GetLastError());
 
+    /* the flag is for smart card providers (Windows 10.0.26100: this test's old lines 492 and 506, both) */
     p = 0;
-    CHECK(CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && p != 0,
-          "CryptAcquireContextW(CRYPT_DEFAULT_CONTAINER_OPTIONAL) failed err=0x%08lx", (unsigned long)GetLastError());
+    SetLastError(0);
+    CHECK(!CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && !p && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+          "CryptAcquireContextW(CRYPT_DEFAULT_CONTAINER_OPTIONAL) err=0x%08lx", (unsigned long)GetLastError());
+    CHECK(CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT) && p != 0,
+          "CryptAcquireContextW(CRYPT_VERIFYCONTEXT) failed err=0x%08lx", (unsigned long)GetLastError());
     if (p) {
         BYTE rnd[16] = { 0 }, zero[16] = { 0 };
         CHECK(CryptGenRandom(p, sizeof rnd, rnd) && memcmp(rnd, zero, sizeof rnd) != 0,
-              "CryptGenRandom on optional-default prov failed");
+              "CryptGenRandom failed");
         HCRYPTHASH h = 0;
         /* SHA-1: the PROV_RSA_FULL providers have no SHA-256 (Wine rsaenh.c test_hmac_info; Titania since eb94eac9) */
-        CHECK(CryptCreateHash(p, CALG_SHA1, 0, 0, &h) && h, "CryptCreateHash on optional-default prov failed");
+        CHECK(CryptCreateHash(p, CALG_SHA1, 0, 0, &h) && h, "CryptCreateHash failed");
         if (h) CryptDestroyHash(h);
         CHECK(CryptReleaseContext(p, 0), "CryptReleaseContext failed");
     }
 
     p = 0;
-    CHECK(CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_AES, CRYPT_DEFAULT_CONTAINER_OPTIONAL | CRYPT_SILENT) && p != 0,
-          "CryptAcquireContextA(CRYPT_DEFAULT_CONTAINER_OPTIONAL) failed err=0x%08lx", (unsigned long)GetLastError());
+    SetLastError(0);
+    CHECK(!CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_AES, CRYPT_DEFAULT_CONTAINER_OPTIONAL | CRYPT_SILENT) && !p && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+          "CryptAcquireContextA(CRYPT_DEFAULT_CONTAINER_OPTIONAL) err=0x%08lx", (unsigned long)GetLastError());
     if (p) CryptReleaseContext(p, 0);
 
     /* 2. PROV_RSA_SIG (2), PROV_DSS (3), PROV_DSS_DH (13), PROV_DH_SCHANNEL (18) */
@@ -538,8 +543,10 @@ static void test_crypt_acquire_context(void)
 
         /* Explicit provider name + CRYPT_DEFAULT_CONTAINER_OPTIONAL */
         p = 0;
-        CHECK(CryptAcquireContextW(&p, NULL, cases[i].name, cases[i].type, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && p != 0,
-              "CryptAcquireContextW(type=%lu, explicit, DEFAULT_CONTAINER_OPTIONAL) failed err=0x%08lx",
+        /* NTE_KEYSET_NOT_DEF for type 2, NTE_BAD_FLAGS for the others (Windows 10.0.26100: this test's old line 541, both) */
+        CHECK(!CryptAcquireContextW(&p, NULL, cases[i].name, cases[i].type, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && !p &&
+              GetLastError() == (cases[i].type == 2 ? 0x80090019 : 0x80090009),
+              "CryptAcquireContextW(type=%lu, explicit, DEFAULT_CONTAINER_OPTIONAL) err=0x%08lx",
               (unsigned long)cases[i].type, (unsigned long)GetLastError());
         if (p) CryptReleaseContext(p, 0);
     }

@@ -1180,8 +1180,8 @@ bool ctrl_start_locked(void)
     tt_console_attached();   /* tt_has_console is known before a signal can go to the handlers */
     if (pipe2(ctrl_pipe, O_CLOEXEC)) { ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
     fcntl(ctrl_pipe[1], F_SETFL, O_NONBLOCK);   /* the signal handler must never block */
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_service_thread, nullptr, 0, nullptr);
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    HANDLE h = tt_thread_create_internal(0, ctrl_service_thread, nullptr, 0, nullptr, &err);
     if (!h) { close(ctrl_pipe[0]); close(ctrl_pipe[1]); ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
     tt_handle_close(h);
     __atomic_store_n(&ctrl_ready, 1, __ATOMIC_RELEASE);

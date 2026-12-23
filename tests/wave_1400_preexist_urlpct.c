@@ -80,7 +80,8 @@ static void test_preexist_win11_parity(void)
         CHECK(pUnlock(0, c2) == 0 && pUnlock(0, c1) == 0, "LIFO unlock");
     }
 
-    /* proton:189 — NtOpenProcess leaves *ProcessHandle untouched on STATUS_INVALID_CID */
+    /* proton:189 — NtOpenProcess leaves *ProcessHandle untouched on STATUS_INVALID_CID; WoW64 writes a zero (Win11 26100,
+     * q1440.openid.NtOpenProcess.wrong_pid_own_tid) */
     NTSTATUS (WINAPI *pOpenProc)(HANDLE *, DWORD, const MY_OA *, const MY_CID *) = (void *)GetProcAddress(nt, "NtOpenProcess");
     CHECK(pOpenProc != NULL, "NtOpenProcess export missing");
     if (pOpenProc) {
@@ -88,8 +89,8 @@ static void test_preexist_win11_parity(void)
         MY_OA oa = { sizeof oa };
         MY_CID cid = { (HANDLE)(ULONG_PTR)0x7ffffff0, NULL };
         CHECK(pOpenProc(&hp, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == (NTSTATUS)0xC000000B &&
-              hp == (HANDLE)(ULONG_PTR)0x1234,
-              "NtOpenProcess modified *out on failure: hp=%p", hp);
+              hp == (HANDLE)(ULONG_PTR)(sizeof(void *) == 8 ? 0x1234 : 0),
+              "NtOpenProcess *out on failure: hp=%p", hp);
     }
 
     /* wave_1032:440 — FSCTL_GET_REPARSE_POINT 27B -> INSUFFICIENT_BUFFER, 28B -> MORE_DATA */

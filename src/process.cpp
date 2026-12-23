@@ -16,6 +16,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
+#include "util/reg_list.h"
 #include "proclist.h"
 #include "thread_times.h"
 #include "module_lookup.h"
@@ -303,7 +304,15 @@ char *tt_w2u(const WCHAR *w, int len)
     int wl = len < 0 ? (int)tt_wcslen(w) : len;
     int n = tt_utf16_to_utf8(w, wl, NULL, 0);
     char *s = ((char*)malloc(n + 1));
-    tt_utf16_to_utf8(w, wl, s, n);
+    if (__builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {   /* another thread changes the program's string since the count: from a copy */
+        free(s);
+        WCHAR *c = (WCHAR *)malloc((size_t)wl * 2 + 2);
+        for (int i = 0; i < wl; i++) c[i] = ((const volatile WCHAR *)w)[i];   /* (memcpy can go by bytes: a half of each of two characters, a 0 even) */
+        n = tt_utf16_to_utf8(c, wl, NULL, 0);
+        s = (char *)calloc(n + 1, 1);
+        tt_utf16_to_utf8(c, wl, s, n);
+        free(c);
+    }
     s[n] = 0;
     return s;
 }
@@ -314,7 +323,15 @@ WCHAR *tt_u2w(const char *s, int len)
     int sl = len < 0 ? (int)strlen(s) : len;
     int n = tt_utf8_to_utf16(s, sl, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    tt_utf8_to_utf16(s, sl, w, n);
+    if (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+        free(w);
+        char *c = (char *)malloc((size_t)sl + 1);
+        memcpy(c, s, (size_t)sl);
+        n = tt_utf8_to_utf16(c, sl, NULL, 0);
+        w = (WCHAR *)calloc(n + 1, 2);
+        tt_utf8_to_utf16(c, sl, w, n);
+        free(c);
+    }
     w[n] = 0;
     return w;
 }
@@ -548,12 +565,10 @@ bool tt_registry_environment(bool path_only)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     auto open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto enumv = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!open || !enumv || !close) return false;
+    if (!open || !close) return false;
     DWORD saved = tt_get_last_error();
     struct var { std::string name, value; };
     std::vector<var> vars;   /* the registry's block: HKLM's, overlaid by HKCU's */
@@ -581,31 +596,26 @@ bool tt_registry_environment(bool path_only)
     };
     const int nkeys = tt_service_name ? 1 : 2;   /* a service: the system environment, no user's (review 162 M4) */
     std::string sys_path, user_path;
-    std::vector<WCHAR> name(16384), data(4096);
+    std::vector<tt_reg_item> values;
     for (int k = 0; k < nkeys; k++) {
         HANDLE h;
         if (open((HANDLE)keys[k].root, (const WCHAR *)keys[k].path, 0, 0x20019 /* KEY_READ */, &h)) continue;
         std::vector<std::pair<std::string, std::string>> expand_later;
-        for (DWORD i = 0; i < 100000; i++) {
-            DWORD nl = (DWORD)name.size(), dl = (DWORD)(data.size() * 2 - 2), type = 0;
-            LONG r = enumv(h, i, name.data(), &nl, nullptr, &type, (BYTE *)data.data(), &dl);
-            if (r == 234 /* ERROR_MORE_DATA */) {
-                if (data.size() < 32768) { data.resize(32768); i--; }
-                continue;   /* longer than an environment variable can be: this one only */
-            }
-            if (r) break;   /* ERROR_NO_MORE_ITEMS */
-            if ((type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */) || !nl) continue;
-            name[std::min<size_t>(nl, name.size() - 1)] = 0;
-            data[std::min<size_t>(dl / 2, data.size() - 1)] = 0;
-            char *n8 = tt_w2u(name.data(), -1), *v8 = tt_w2u(data.data(), -1);
+        tt_reg_list_values(h, values);
+        close(h);
+        for (auto &i : values) {
+            if ((i.type != 1 /* REG_SZ */ && i.type != 2 /* REG_EXPAND_SZ */) || i.name.empty()) continue;
+            if (i.data.size() > 65534) continue;   /* longer than an environment variable can be */
+            i.data.resize(i.data.size() / 2 * 2);
+            i.data.resize(i.data.size() + 2);   /* a terminator, also after an odd number of bytes */
+            char *n8 = tt_w2u((const WCHAR *)i.name.c_str(), -1), *v8 = tt_w2u((const WCHAR *)i.data.data(), -1);
             if (!strchr(n8, '=')) {
-                if (type == 1) {
+                if (i.type == 1) {
                     if (var *v = find(n8)) v->value = v8; else vars.push_back({ n8, v8 });
                 } else expand_later.push_back({ n8, v8 });
             }
             free(n8); free(v8);
         }
-        close(h);
         for (auto &x : expand_later) {
             std::string v = expand(x.second);
             if (var *o = find(x.first)) o->value = v; else vars.push_back({ x.first, v });
@@ -1030,6 +1040,7 @@ void tt_thread_unref(tt_thread *t)
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
     extern void tt_thread_boost_erase(uint64_t serial);
     tt_thread_boost_erase(t->serial);
+    { extern void tt_thread_sd_erase(uint64_t serial); tt_thread_sd_erase(t->serial); }
     pe_thread_gone(t);
     tt_apc_drain_free(t);
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
@@ -1965,6 +1976,7 @@ static inline void reset_win_fpu(void)
 }
 
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
+#ifdef __x86_64__
 static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)
 {
     extern SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
@@ -1983,9 +1995,6 @@ static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallbac
 }
 static void win_stack_restore_teb(tt_thread *t)
 {
-#ifndef __x86_64__
-    *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
-#endif
     uint8_t *lo = (uint8_t *)tt_win_stack_of(t)->base;
     uint8_t *sb = lo + tt_win_stack_of(t)->size;
     uint8_t *sl = *(uint8_t **)(t->teb + TEB_StackLimit);
@@ -2088,6 +2097,9 @@ static uint8_t *end_stack_enter(tt_thread *t)
     if (win_stack_alloc(&lo, END_STACK_SIZE, 0x10000u, 0)) return nullptr;
     uint8_t *base = (uint8_t *)lo + END_STACK_SIZE;
     teb_set_stack(t, lo, base - 0x10000u, base);
+#ifndef __x86_64__
+    first_frames_build(t, (uintptr_t)base);
+#endif
     return (uint8_t *)lo;
 }
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
@@ -2122,10 +2134,16 @@ static void *thread_trampoline(void *p)
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
     void *const orig_dealloc = *(void **)(t->teb + TEB_DeallocationStack);
+#ifndef __x86_64__
+    void *const orig_chain = *(void **)(t->teb + TEB_ExceptionList);   /* first_frames_build's records */
+#endif
     /* the TEB describes the thread's own stack again */
     auto own_teb = [&] {
-        if (tt_win_stack_of(t)->base) { win_stack_restore_teb(t); return; }
-        teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
+        if (tt_win_stack_of(t)->base) win_stack_restore_teb(t);
+        else teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
+#ifndef __x86_64__
+        *(void **)(t->teb + TEB_ExceptionList) = orig_chain;
+#endif
     };
     uintptr_t end_sp = t->init_sp;   /* where the program's code runs at the thread's end (win_stack_call); 0: end_stack_enter */
     uint32_t st;
@@ -2291,7 +2309,7 @@ static void *thread_trampoline(void *p)
     t->exit_code = code;
     {
         uint8_t *const volatile end_stack = end_sp ? nullptr : end_stack_enter(t);
-        if (!end_sp) end_sp = end_stack ? (uintptr_t)end_stack + END_STACK_SIZE : t->init_sp;
+        if (!end_sp) end_sp = end_stack ? stack_entry_sp((uintptr_t)end_stack + END_STACK_SIZE) : t->init_sp;
         sigjmp_buf td_jb;
         tt_teardown_exit_jmp = &td_jb;
         if (!sigsetjmp(td_jb, 0)) {

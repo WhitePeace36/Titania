@@ -528,7 +528,17 @@ WCHAR *tt_a2w(const char *s, int len, unsigned cp)
     if (n < 0 || (size_t)n > (SIZE_MAX / 2) - 1) return nullptr;
     WCHAR *w = (WCHAR *)malloc(((size_t)n + 1) * 2);
     if (!w) return nullptr;
-    if (n) tt_mb_to_utf16(cp, s, sl, w, n);
+    /* another count than before: another thread changes the program's string. From a copy then, one state and one length */
+    if (n && __builtin_expect(tt_mb_to_utf16(cp, s, sl, w, n) != n, 0)) {
+        free(w); w = nullptr;
+        char *c = (char *)malloc((size_t)sl + 1);
+        if (!c) return nullptr;
+        memcpy(c, s, (size_t)sl);
+        n = tt_mb_to_utf16(cp, c, sl, nullptr, 0);
+        if (n >= 0 && (w = (WCHAR *)calloc((size_t)n + 1, 2)) && n) tt_mb_to_utf16(cp, c, sl, w, n);
+        free(c);
+        if (!w) return nullptr;
+    }
     w[n] = 0;
     return w;
 }
@@ -540,7 +550,16 @@ char *tt_w2a(const WCHAR *w, int len, unsigned cp)
     if (n < 0) return nullptr;
     char *s = (char *)malloc((size_t)n + 1);
     if (!s) return nullptr;
-    if (n) tt_utf16_to_mb(cp, w, wl, s, n);
+    if (n && __builtin_expect(tt_utf16_to_mb(cp, w, wl, s, n) != n, 0)) {   /* as in tt_a2w */
+        free(s); s = nullptr;
+        WCHAR *c = (WCHAR *)malloc(((size_t)wl + 1) * 2);
+        if (!c) return nullptr;
+        for (int i = 0; i < wl; i++) c[i] = ((const volatile WCHAR *)w)[i];   /* (memcpy can go by bytes: a half of each of two characters, a 0 even) */
+        n = tt_utf16_to_mb(cp, c, wl, nullptr, 0);
+        if (n >= 0 && (s = (char *)calloc((size_t)n + 1, 1)) && n) tt_utf16_to_mb(cp, c, wl, s, n);
+        free(c);
+        if (!s) return nullptr;
+    }
     s[n] = 0;
     return s;
 }

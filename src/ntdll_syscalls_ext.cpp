@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/guid.h"
+#include "util/sd_tail.h"
 #include "util/secureboot.h"
 #include "util/driver_diag.h"
 #include "util/str_conv.h"
@@ -506,9 +507,11 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     std::u16string name;
     bool has_name = false;
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
-    if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
+    std::vector<BYTE> sd;
+    if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, KIND_PORT_CONN, &sd))) return st;
 
     auto ch = std::make_shared<PortChannel>();
+    ch->sd = std::move(sd);
     ch->is_alpc = is_alpc;
     ch->is_conn_port = true;
     ch->is_waitable = is_waitable;
@@ -531,12 +534,20 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     return ST_OK;
 }
 
-std::shared_ptr<PortChannel> lookup_named_port(const std::u16string &name)
+/* the port to connect to; its descriptor must give the caller PORT_CONNECT */
+NTSTATUS lookup_named_port(const std::u16string &name, std::shared_ptr<PortChannel> &out)
 {
-    tt::ScopedLock l(g_port_reg_lock);
-    auto it = g_port_registry.find(fold_ci(name));
-    if (it == g_port_registry.end()) return nullptr;
-    return it->second.lock();
+    {
+        tt::ScopedLock l(g_port_reg_lock);
+        auto it = g_port_registry.find(fold_ci(name));
+        if (it != g_port_registry.end()) out = it->second.lock();
+    }
+    if (!out) return ST_OBJECT_NAME_NOT_FOUND;
+    pthread_mutex_lock(&out->mu);
+    std::vector<BYTE> sd = out->sd;
+    pthread_mutex_unlock(&out->mu);
+    DWORD granted = 0;
+    return !sd.empty() && tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, KIND_PORT_CONN, PORT_CONNECT, &granted) ? ST_ACCESS_DENIED : ST_OK;
 }
 
 NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ *client_oa,
@@ -573,8 +584,8 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             TT_TRACE("NtAlpcConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
         }
     };
-    auto srv = lookup_named_port(name);
-    if (!srv) { trace_port_fail(ST_OBJECT_NAME_NOT_FOUND); return ST_OBJECT_NAME_NOT_FOUND; }
+    std::shared_ptr<PortChannel> srv;
+    if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
 
     auto client_ch = std::make_shared<PortChannel>();
     client_ch->is_alpc = true;
@@ -649,6 +660,22 @@ using tt_alpc::copy_port_msg_out;
 using tt_alpc::create_port_common;
 using tt_alpc::lookup_named_port;
 
+/* security_objects.cpp: a connection port's descriptor */
+void tt_port_get_sd(const tt_object *o, std::vector<BYTE> *out)
+{
+    auto *ch = ((tt_alpc::PortHandleData *)o->u.custom.data)->ch.get();
+    pthread_mutex_lock(&ch->mu);
+    *out = ch->sd;
+    pthread_mutex_unlock(&ch->mu);
+}
+void tt_port_set_sd(tt_object *o, const std::vector<BYTE> &sd)
+{
+    auto *ch = ((tt_alpc::PortHandleData *)o->u.custom.data)->ch.get();
+    pthread_mutex_lock(&ch->mu);
+    ch->sd = sd;
+    pthread_mutex_unlock(&ch->mu);
+}
+
 /* ---- LPC syscalls ---- */
 static WINAPI NTSTATUS tt_NtCreatePort(HANDLE *out, const OA_ *oa, ULONG max_conn_info, ULONG max_msg_len, ULONG *reserved)
 {
@@ -684,8 +711,8 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
             TT_TRACE("NtConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
         }
     };
-    auto srv = lookup_named_port(name);
-    if (!srv) { trace_lpc_fail(ST_OBJECT_NAME_NOT_FOUND); return ST_OBJECT_NAME_NOT_FOUND; }
+    std::shared_ptr<PortChannel> srv;
+    if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
 
     auto client_ch = std::make_shared<PortChannel>();
     client_ch->server = srv;
@@ -1555,9 +1582,9 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     if (!has_name) return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
     if (!access) return ST_ACCESS_DENIED;
 
-    extern NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
+    extern NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs, const void *sd,
                                           void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout);
-    return tt_mailslot_create_nt(out, access, name, oa_copy.Attributes, iosb, options, quota, max_msg_size, to);
+    return tt_mailslot_create_nt(out, access, name, oa_copy.Attributes, oa_copy.SecurityDescriptor, iosb, options, quota, max_msg_size, to);
 }
 
 static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFile(HANDLE h, HANDLE event, void *apc, void *apc_ctx,

@@ -40,7 +40,7 @@ template <class T> T checked(T r, T x)
                  static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(c(p.in(x))), x); }
 #define L1(n) static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(n(p.in(x))), x); }
 F1(acosh, acosh) F1(asinh, asinh) F1(atanh, atanh) F1(expm1, expm1) F1(log1p, log1p) F1(erf, erf) F1(erfc, erfc)
-F1(tgamma, tgamma) F1(lgamma, lgamma) F1(logb, logb) F1(nearbyint, nearbyint)
+F1(tgamma, tgamma) F1(lgamma, lgamma) F1(logb, logb)
 L1(acos) L1(asin) L1(atan) L1(cbrt) L1(ceil) L1(cos) L1(cosh) L1(exp) L1(exp2) L1(fabs) L1(floor) L1(log) L1(log10)
 L1(log2) L1(rint) L1(round) L1(sin) L1(sinh) L1(sqrt) L1(tan) L1(tanh) L1(trunc)
 static CDECL double tt_atan2l(double y, double x) { X87LibmPrecision p; return p.out(atan2(p.in(y), p.in(x))); }
@@ -643,7 +643,7 @@ TT_EXPORTS("ucrtbase", ucrt_c99_complex,
 TT_EXPORTS("ucrtbase", ucrt_c99_math,
     TT_X(acoshf), TT_X(acoshl), TT_X(asinhf), TT_X(asinhl), TT_X(atanhf), TT_X(atanhl), TT_X(expm1f), TT_X(expm1l),
     TT_X(log1pf), TT_X(log1pl), TT_X(erff), TT_X(erfl), TT_X(erfcf), TT_X(erfcl), TT_X(tgammaf), TT_X(tgammal),
-    TT_X(lgammaf), TT_X(lgammal), TT_X(logbf), TT_X(logbl), TT_X(nearbyintf), TT_X(nearbyintl),
+    TT_X(lgammaf), TT_X(lgammal), TT_X(logbf), TT_X(logbl),
     TT_X(acosl), TT_X(asinl), TT_X(atanl), TT_X(cbrtl), TT_X(ceill), TT_X(cosl), TT_X(coshl), TT_X(expl), TT_X(exp2l),
     TT_X(fabsl), TT_X(floorl), TT_X(logl), TT_X(log10l), TT_X(log2l), TT_X(rintl), TT_X(roundl), TT_X(sinl), TT_X(sinhl),
     TT_X(sqrtl), TT_X(tanl), TT_X(tanhl), TT_X(truncl), TT_X(atan2l), TT_X(copysignl), TT_X(fdiml), TT_X(fdimf), TT_X(fmal),

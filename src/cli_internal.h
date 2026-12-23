@@ -42,7 +42,6 @@ CLI_API(advapi32, RegCloseKey, LONG, (HANDLE))
 CLI_API(advapi32, RegQueryValueExW, LONG, (HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *))
 CLI_API(advapi32, RegSetValueExW, LONG, (HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD))
 CLI_API(advapi32, RegDeleteValueW, LONG, (HANDLE, const WCHAR *))
-CLI_API(advapi32, RegDeleteTreeW, LONG, (HANDLE, const WCHAR *))
 CLI_API(advapi32, RegEnumKeyExW, LONG, (HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *))
 CLI_API(advapi32, RegEnumValueW, LONG, (HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *))
 CLI_API(user32, MessageBoxW, int, (HANDLE, const WCHAR *, const WCHAR *, UINT))
@@ -134,9 +133,6 @@ bool read_text_file(const ws &path, ws &text, bool *unicode = nullptr, UINT cp =
 /* the root of a key path ("HKLM", "HKEY_LOCAL_MACHINE"; short forms only when short_ok), its full name in *full and
  * the rest of the path in *rest (no leading backslash); null for an unknown root */
 HANDLE parse_root(const ws &path, bool short_ok, ws *full, ws *rest);
-/* RegDeleteTree for the key name below p, in the view of sam (KEY_WOW64_*KEY). An opened p has its view; a root key
- * has none, and RegDeleteTree takes no flag */
-LONG delete_tree(HANDLE p, const ws &name, DWORD sam);
 
 /* ---- .reg files (regedit /s and /e, reg import and export) ---- */
 
@@ -149,8 +145,9 @@ struct RegImport {
 bool reg_import(const ws &text, RegImport &opt);
 
 /* the .reg text of key (a full name such as "HKEY_CURRENT_USER\Software\x"; empty: the whole registry) with its
- * subkeys; unicode: "Windows Registry Editor Version 5.00" (else REGEDIT4, ANSI). False when the key does not exist */
-bool reg_export(const ws &key, bool unicode, DWORD sam, ws &text);
+ * subkeys, without those that may not be opened (Windows); unicode: "Windows Registry Editor Version 5.00" (else
+ * REGEDIT4, ANSI). 0 or why the key itself cannot be read */
+LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text);
 /* writes text to path: UTF-16LE with a BOM (unicode) or the ANSI code page */
 bool write_text_file(const ws &path, const ws &text, bool unicode);
 

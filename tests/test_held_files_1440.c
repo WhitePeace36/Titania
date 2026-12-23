@@ -704,12 +704,13 @@ static void test_stages(void)
     static const char *const ways[] = { "FileDispositionInfo", "FileDispositionInfoEx 1", "FileDispositionInfoEx 3", "FileDispositionInfoEx 9",
                                         "NtSetInformationFile", "ReOpenFile", "OpenFileById", "FileRenameInfo",
                                         "FileDispositionInfoEx 9, then FALSE", "NtOpenFile of the handle", "NtDeleteFile of the handle",
-                                        "ReOpenFile, then FileDispositionInfoEx 8 on the first handle" };
+                                        "ReOpenFile, then FileDispositionInfoEx 8 on the first handle",
+                                        "NtDeleteFile of the handle, then FileDispositionInfoEx 8", "FileRenameInfo, then FileDispositionInfoEx 8 on another handle" };
     static const DWORD ex[] = { 0, 1 /* DELETE */, 3 /* and POSIX_SEMANTICS */, 9 /* and ON_CLOSE */ };
     LONG (WINAPI *nt_set)(HANDLE, void *, void *, ULONG, int) = proc("ntdll", "NtSetInformationFile");
     LONG (WINAPI *nt_open)(HANDLE *, DWORD, void *, void *, ULONG, ULONG) = proc("ntdll", "NtOpenFile"), (WINAPI *nt_delete)(void *) = proc("ntdll", "NtDeleteFile");
     BOOLEAN yes = TRUE, no = FALSE;
-    DWORD keep = 8 /* ON_CLOSE without DELETE */;
+    DWORD keep = 8 /* ON_CLOSE without DELETE */;   /* rows 3, 8, 11-13: Ex 8/9 on a handle without DELETE_ON_CLOSE is not recorded, question 231 */
     in_dir(f[2], L"c.dat");
     for (int i = 0; i < (int)ARRAYSIZE(ways); i++) {
         BOOL ok = FALSE; HANDLE k = INVALID_HANDLE_VALUE; void *io[2]; BY_HANDLE_FILE_INFORMATION bi; FILE_ID_DESCRIPTOR id = { sizeof id };
@@ -724,8 +725,14 @@ static void test_stages(void)
         else if (i == 10) ok = !nt_delete(&self);
         else if (i == 11) {
             k = ReOpenFile(h, DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE);
-            SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &keep, sizeof keep);
-            ok = k != INVALID_HANDLE_VALUE && CloseHandle(k);
+            ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &keep, sizeof keep);
+            ok = ok && k != INVALID_HANDLE_VALUE && CloseHandle(k);
+        }
+        else if (i == 12) ok = !nt_delete(&self) && SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &keep, sizeof keep);
+        else if (i == 13) {
+            to.r.FileNameLength = (DWORD)(wcslen(f[2]) * sizeof(WCHAR)); wcscpy(to.r.FileName, f[2]);
+            ok = (k = ReOpenFile(h, DELETE, 7, 0)) != INVALID_HANDLE_VALUE && SetFileInformationByHandle(h, FileRenameInfo, &to, sizeof to)
+                 && SetFileInformationByHandle(k, (FILE_INFO_BY_HANDLE_CLASS)21, &keep, sizeof keep) && CloseHandle(k);
         }
         else if (i < 4) ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */, (void *)&ex[i], sizeof ex[i]);
         else if (i == 4) ok = !nt_set(h, io, &yes, sizeof yes, 13 /* FileDispositionInformation */);
@@ -741,7 +748,7 @@ static void test_stages(void)
         CHECK(ok && CloseHandle(h), "%s", ways[i]);
         CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "another file");
         ok = commit(t);
-        CHECK(ok && !there(f[0]) && holds(f[1], "NEW", 3) && there(f[2]) == (i == 7), "%s, then a commit: %d, there %d, the other one %d, the new name %d",
+        CHECK(ok && !there(f[0]) && holds(f[1], "NEW", 3) && there(f[2]) == (i == 7 || i == 13), "%s, then a commit: %d, there %d, the other one %d, the new name %d",
               ways[i], ok, there(f[0]), there(f[1]), there(f[2]));
         CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]); DeleteFileW(f[2]);
     }
@@ -765,6 +772,15 @@ static void test_stages(void)
     CHECK((h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd)) != INVALID_HANDLE_VALUE && FindClose(h) && DeleteFileW(in_dir(x, fd.cFileName)), "the staged file deleted");
     CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "another file");
     CHECK(!commit(t) && !there(f[0]) && !there(f[1]), "a commit without a file that was kept with FileDispositionInfoEx 8: the other one %d", there(f[1]));
+    rollback(t); CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
+    /* or a second handle deleted the file at its close, and the first one keeps it */
+    t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+    CHECK((h = open(f[0], GENERIC_WRITE | DELETE, 7, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE, "a file");
+    HANDLE second = ReOpenFile(h, DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE);
+    CHECK(second != INVALID_HANDLE_VALUE && CloseHandle(second) && SetFileInformationByHandle(h, FileDispositionInfo, &no, sizeof no) && CloseHandle(h), "deleted by the second handle, kept by the first");
+    CHECK((h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd)) != INVALID_HANDLE_VALUE && FindClose(h) && DeleteFileW(in_dir(x, fd.cFileName)), "the staged file deleted");
+    CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "another file");
+    CHECK(!commit(t) && !there(f[0]) && !there(f[1]), "a commit without a file that the first handle kept: the other one %d", there(f[1]));
     rollback(t); CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
 }
 /* exports and transforms over a file another program has open (each is a save) */

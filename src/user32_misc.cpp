@@ -3,6 +3,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "security_internal.h"
+#include "util/sa_copy.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
@@ -335,10 +336,9 @@ static DWORD user_obj_init_sd(const SD_ *in_sd, bool desktop, std::vector<BYTE> 
     out->clear();
     if (!in_sd) return 0;
     NTSTATUS pst = 0;
-    if (!probe_sd_read(in_sd, &pst)) return ERROR_NOACCESS;
-    sd_view in = {};
+    sd_snap in;
     bool bad_acl = false;
-    if (!view_sd(in_sd, (size_t)-1, in, &bad_acl)) return bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+    if (!sd_copy(in, in_sd, &pst, &bad_acl)) return pst ? ERROR_NOACCESS : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
     DWORD what = 0;
     if (in.part[0]) what |= 1;
     if (in.part[1]) what |= 2;
@@ -346,6 +346,8 @@ static DWORD user_obj_init_sd(const SD_ *in_sd, bool desktop, std::vector<BYTE> 
     if (in.ctrl & 0x04) what |= 4;
     if (!what) return 0;
     std::vector<BYTE> in_blob = build_sd(in, 0xF);
+    const SA_ own = { sizeof own, (SD_ *)in_blob.data(), FALSE };   /* the owner and SACL of this copy, not of the one checked before */
+    if (DWORD e = tt_sa_check(&own)) return e;
     return user_obj_merge_sd_blob(*out, desktop, what, in_blob);
 }
 static DWORD user_obj_check_access(const std::vector<BYTE> &stored, bool desktop, DWORD desired, DWORD default_mapped, DWORD *granted_out)
@@ -367,8 +369,10 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
 {
     ensure_user_objects_init();
     const SD_ *sa_sd = nullptr;
+    DWORD refused = 0;
     if (sa) {
-        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+        refused = tt_sa_check(sa);
+        if (refused && !tt_sa_refuses_new(refused, sa)) { tt_set_last_error(refused); return NULL; }
         NTSTATUS pst = 0;
         SA_ sa_v = {};
         if (!tt_probe_read_val((const SA_ *)sa, &sa_v, &pst)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
@@ -406,7 +410,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     }
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::vector<BYTE> init_sd;
-    if (create && sa_sd) {
+    if (create && sa_sd && !refused) {
         if (DWORD e = user_obj_init_sd(sa_sd, desktop, &init_sd)) {
             free(n);
             tt_set_last_error(e);
@@ -436,6 +440,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
         }
         if (!user_objects[i].used && free_obj < 0) free_obj = i;
     }
+    if (refused) { free(n); tt_set_last_error(refused); return NULL; }
     if (!create || free_obj < 0) { free(n); tt_set_last_error(create ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : 2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
     snprintf(user_objects[free_obj].name, sizeof user_objects[free_obj].name, "%s", n);
     user_objects[free_obj].desktop = desktop;
@@ -449,6 +454,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped | (access & 0x01000000u));
     if (!h) { user_objects[free_obj].used = false; user_object_sds[free_obj].clear(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (desktop && free_obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
+    if (!desktop) tt_set_last_error(0);   /* sweep182, q1440.sacl.CreateWindowStationW.*; CreateDesktopW keeps it */
     return h;
 }
 }
@@ -1101,16 +1107,14 @@ static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd)
     if (!what) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_read_val(what, &w, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!sd) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
-    if (!probe_sd_read((const SD_ *)sd, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::vector<BYTE> in_blob;
     DWORD sd_err = 0;
     {
-        sd_view in = {};
+        sd_snap in;
         bool bad_acl = false;
-        if (!view_sd((const SD_ *)sd, (size_t)-1, in, &bad_acl))
-            sd_err = bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
-        else
-            in_blob = build_sd(in, 0xF);
+        if (sd_copy(in, (const SD_ *)sd, &pst, &bad_acl)) in_blob = build_sd(in, 0xF);
+        else if (pst) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        else sd_err = bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
     }
     tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);

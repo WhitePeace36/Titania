@@ -43,6 +43,7 @@
 #include "hid.h"
 #include "nt_io.h"
 #include "joystick.h"
+#include "util/completing.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,7 +81,7 @@ struct tt_xusbh {
     std::vector<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous wait (on its caller's stack) */
     std::vector<sync *> syncs;
-    uint32_t in_flight = 0, drain_waiters = 0;
+    tt_completing completing;
 };
 
 namespace {
@@ -211,7 +212,7 @@ void *worker(void *)
                 if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT)) { i++; continue; }
                 if (!tt_object_try_ref(h->obj)) { i++; continue; }
                 h->pending.erase(h->pending.begin() + (long)i);
-                h->in_flight++;
+                h->completing.begin();
                 ReadyItem item = { h->obj, h, p, ok ? 0u : ST_NOT_CONNECTED, 0u, {} };
                 if (ok) {
                     item.n = fill_state(item.data, p.ver, s);
@@ -229,7 +230,7 @@ void *worker(void *)
             }
             complete(item.obj, item.p, cst, cn);
             pthread_mutex_lock(&xs.lock);
-            if (--item.h->in_flight == 0 && item.h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
+            item.h->completing.end(&xs.drain_cond);
             pthread_mutex_unlock(&xs.lock);
             tt_object_release(item.obj);
         }
@@ -530,7 +531,7 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
         for (size_t i = 0; i < h->pending.size(); )
             if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
             else i++;
-        if (!hit.empty()) h->in_flight++;
+        if (!hit.empty()) h->completing.begin();
         if (syncs && !ov)
             for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     }
@@ -538,10 +539,8 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     if (any) wake_all();
     {
         tt::ScopedLock l(xs.lock);
-        if (!hit.empty() && --h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
-        h->drain_waiters++;
-        while (h->in_flight > 0) pthread_cond_wait(&xs.drain_cond, &xs.lock);
-        h->drain_waiters--;
+        if (!hit.empty()) h->completing.end(&xs.drain_cond);
+        h->completing.wait(&xs.drain_cond, &xs.lock);
     }
     return any || !hit.empty();
 }
@@ -585,9 +584,9 @@ void tt_xusb_thread_gone(uint64_t thread)
                 if (!tt_object_try_ref(h->obj)) { i++; continue; }
                 hit.push_back({ h->obj, h->pending[i] });
                 h->pending.erase(h->pending.begin() + (long)i);
-                h->in_flight++;
+                h->completing.begin();
             }
-            if (h->in_flight > 0 && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
+            if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
         }
     }
     for (auto &p : hit) {
@@ -595,7 +594,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         tt_xusbh *h = p.first->u.file.xusb;
         {
             tt::ScopedLock l(xs.lock);
-            if (--h->in_flight == 0 && h->drain_waiters > 0) pthread_cond_broadcast(&xs.drain_cond);
+            h->completing.end(&xs.drain_cond);
         }
         tt_object_release(p.first);
     }
@@ -603,9 +602,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         tt_xusbh *h = o->u.file.xusb;
         {
             tt::ScopedLock l(xs.lock);
-            h->drain_waiters++;
-            while (h->in_flight > 0) pthread_cond_wait(&xs.drain_cond, &xs.lock);
-            h->drain_waiters--;
+            h->completing.wait(&xs.drain_cond, &xs.lock);
         }
         tt_object_release(o);
     }

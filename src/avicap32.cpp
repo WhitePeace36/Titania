@@ -842,10 +842,10 @@ static HWND WINAPI tt_capCreateCaptureWindowA(LPCSTR lpszWindowName, DWORD dwSty
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        int wlen = tt_utf8_to_utf16(lpszWindowName, (int)len, nullptr, 0);
+        int wlen = tt_acp_to_utf16(lpszWindowName, (int)len, nullptr, 0);
         if (wlen < 0) return nullptr;
         title.resize((size_t)wlen);
-        if (wlen > 0) tt_utf8_to_utf16(lpszWindowName, (int)len, (WCHAR *)title.data(), wlen);
+        if (wlen > 0) tt_acp_to_utf16(lpszWindowName, (int)len, (WCHAR *)title.data(), wlen);
         title_ptr = (const WCHAR *)title.c_str();
     }
     return tt_capCreateCaptureWindowW(title_ptr, dwStyle, x, y, nWidth, nHeight, hwndParent, nID);

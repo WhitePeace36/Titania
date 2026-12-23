@@ -1170,6 +1170,27 @@ static void test_archive_sinks_media(void)
         IStream_Release(stm);
     }
 
+    /* the MPEG-4 sink also takes new streams: they follow the ones it has, under a number that is free */
+    {
+        IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;
+        DWORD i = 7, n = 0;
+        CreateStreamOnHGlobal(NULL, TRUE, &stm);
+        CHECK(onstream(stm, &bs) == S_OK && bs);
+        CHECK(pMPEG4(bs, NULL, aac, &sink) == S_OK && sink);
+        if (sink) {
+            CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+            if (w) {
+                CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK && i == 1);
+                CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 2);
+                IMFSinkWriter_Release(w);
+            }
+            IMFMediaSink_Shutdown(sink);
+            IMFMediaSink_Release(sink);
+        }
+        IMFByteStream_Release(bs);
+        IStream_Release(stm);
+    }
+
     /* 2. MFCreateFMPEG4MediaSink (fragmented MP4 with moof atom) */
     {
         IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = NULL; IMFSinkWriter *w = NULL;

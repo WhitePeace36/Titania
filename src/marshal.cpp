@@ -15,17 +15,21 @@
 #include "istream.h"
 #include "oleauto.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include "ndr.h"
 #include "com_server.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
+#include "util/com_identity.h"
+#include "util/disp_result.h"
 #include <deque>
 #include <memory>
 #include <new>
 #include <pthread.h>
 #include <string>
 #include "util/random.h"
+#include "util/io_threads.h"
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -122,7 +126,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDBProperties_m) {
+        if (*p == IID_IUnknown || *p == IID_IDBProperties_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDBProperties_m *>(this);
             return S_OK;
@@ -173,7 +177,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDispatch_m || *p == IID_IDispatchEx_m) {
+        if (*p == IID_IUnknown || *p == IID_IDispatch_m || *p == IID_IDispatchEx_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDispatchEx_m *>(this);
             return S_OK;
@@ -208,7 +212,7 @@ public:
         if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_POINTER;
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
-        if (pvarRes) tt_VariantInit(pvarRes);
+        tt::DispResult result(pvarRes);
         if (pei) memset(pei, 0, sizeof(*pei));
 
         DISPPARAMS local_dp = {};
@@ -321,7 +325,7 @@ public:
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IDataObject_m) {
+        if (*p == IID_IUnknown || *p == IID_IDataObject_m || *p == orpc::IID_TitaniaInprocProxy) {
             AddRef();
             *out = static_cast<IDataObject_m *>(this);
             return S_OK;
@@ -411,14 +415,6 @@ struct RemoteData { DWORD magic; orpc::ObjRef ref; };
 constexpr size_t kRemoteWireBytes = (sizeof(RemoteData) + 1) & ~size_t(1);
 bool cross_process(DWORD ctx) { return ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX; }
 
-tt::IUnknown *identity_of(tt::IUnknown *u)
-{
-    tt::IUnknown *id = nullptr;
-    if (u->QueryInterface(IID_IUnknown, (void **)&id) < 0) return nullptr;
-    id->Release();   /* only compared */
-    return id;
-}
-
 bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
 /* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007) */
@@ -479,7 +475,7 @@ struct StubMgr {
     bool has_ec = false;
     bool disconnected = false;
     LONG cpp_refs = 1;
-    std::vector<pthread_t> pinners;
+    tt_io_threads pinners;            /* threads in a call of the identity: it is not released meanwhile */
     std::vector<StubIface> ifaces;    /* cached QI'd pointers owned by the stub until disconnected */
     std::vector<GUID> ps_created_iids; /* IIDs for which custom IPSFactoryBuffer::CreateStub was already called */
     void addref_cpp() { __atomic_add_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL); }
@@ -686,24 +682,17 @@ static bool stub_add_strong(StubMgr *sm)
     return true;
 }
 
-static bool stub_has_other_pinner_locked(const StubMgr *sm)
+/* (wait with tt_cond_wait_look: a thread that TerminateThread ended in its call never unpins) */
+static bool stub_has_other_pinner_locked(StubMgr *sm)
 {
-    pthread_t self = pthread_self();
-    for (pthread_t t : sm->pinners) {
-        if (!pthread_equal(t, self)) return true;
-    }
+    sm->pinners.drop_ended([](pid_t) {});
+    pid_t self = tt_current()->tid;
+    for (pid_t t : sm->pinners.tids) if (t != self) return true;
     return false;
 }
 static void stub_unpin_locked(StubMgr *sm)
 {
-    pthread_t self = pthread_self();
-    for (size_t i = 0; i < sm->pinners.size(); i++) {
-        if (pthread_equal(sm->pinners[i], self)) {
-            sm->pinners[i] = sm->pinners.back();
-            sm->pinners.pop_back();
-            break;
-        }
-    }
+    sm->pinners.leave(tt_current()->tid);
     pthread_cond_broadcast(&table_cv);
 }
 
@@ -727,7 +716,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes)
                                (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
                 if (!destroy) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    pthread_cond_wait(&table_cv, &table_lock);
+                    tt_cond_wait_look(&table_cv, &table_lock);
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -752,7 +741,7 @@ static void stub_release_weak(StubMgr *sm)
             for (;;) {
                 if (sm->disconnected || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    pthread_cond_wait(&table_cv, &table_lock);
+                    tt_cond_wait_look(&table_cv, &table_lock);
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -775,7 +764,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
         if (sm->disconnected || !sm->identity) return nullptr;
         id = sm->identity;
         vtbl = sm->orig_vtbl;
-        sm->pinners.push_back(pthread_self());
+        sm->pinners.enter();
     }
     tt::IUnknown *ret = nullptr;
     if (valid_vtbl_match(id, vtbl)) {
@@ -805,7 +794,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         else {
             for (const auto &it : sm->ifaces) if (it.iid == iid) { cached = it.ptr; break; }
         }
-        sm->pinners.push_back(pthread_self());
+        sm->pinners.enter();
     }
     if (cached) {
         HRESULT hr = RPC_E_DISCONNECTED_M;
@@ -866,7 +855,7 @@ HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_
     if (!obj || !valid_com_iface_ptr(obj)) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;
-    tt::IUnknown *id = identity_of(obj);
+    tt::IUnknown *id = tt::com_identity(obj);
     if (!id) return E_INVALIDARG;
     if (lock) {
         StubMgr *sm = stub_get_or_create(id, apt);
@@ -983,7 +972,12 @@ public:
         if (o) o->AddRef();
     }
     ~StdMarshal() { if (object_) object_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMarshal_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IMarshal_ });
+        /* what CoAllowSetForegroundWindow gives for it (Windows 11, sweep169 marshaler_of_the_standard) */
+        return hr == E_NOINTERFACE && *tt_refiid_ptr(iid) == orpc::IID_TitaniaInprocProxy ? E_INVALIDARG : hr;
+    }
     HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
     {
         if (!clsid) return E_POINTER;
@@ -1032,7 +1026,7 @@ public:
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
-        tt::IUnknown *id = identity_of(itf);
+        tt::IUnknown *id = tt::com_identity(itf);
         /* Check IStdMarshalInfo for OBJREF_HANDLER */
         GUID handler_clsid{};
         bool has_handler = false;
@@ -1205,7 +1199,7 @@ public:
                 sm = stub_find_by_oid_locked(std_ref.oid);
                 if (sm) {
                     sm->addref_cpp();
-                    sm->pinners.push_back(pthread_self());
+                    sm->pinners.enter();
                     pinned = true;
                 }
             } else {
@@ -1730,7 +1724,7 @@ struct InprocProxyManager {
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         GUID local_iid = *p;
-        if (local_iid == IID_IUnknown) { *out = &unk; addref(); return S_OK; }
+        if (local_iid == IID_IUnknown || local_iid == orpc::IID_TitaniaInprocProxy) { *out = &unk; addref(); return S_OK; }
         long cur = tt_com_apartment();
         if (dst_apt >= 0 && cur != dst_apt) return RPC_E_WRONG_THREAD_M;
         if (local_iid == IID_IRemUnknown_m || local_iid == IID_IRemUnknown2_m) return E_NOINTERFACE;
@@ -1924,16 +1918,11 @@ void disconnect(tt::IUnknown *identity)
     StubTeardown td;
     {
         tt::ScopedLock l(table_lock);
-        pthread_t self = pthread_self();
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
             if (!sm) break;
-            bool other_pinned = false;
-            for (pthread_t t : sm->pinners) {
-                if (!pthread_equal(t, self)) { other_pinned = true; break; }
-            }
-            if (other_pinned) {
-                pthread_cond_wait(&table_cv, &table_lock);
+            if (stub_has_other_pinner_locked(sm)) {
+                tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
             }
             uint64_t oid = sm->oid;
@@ -1988,7 +1977,7 @@ void tt_marshal_revoke_apartment(long apt)
             if (stub_has_other_pinner_locked(target)) {
                 target->addref_cpp();
                 waited_refs.push_back(target);
-                pthread_cond_wait(&table_cv, &table_lock);
+                tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
             }
             int rem = target->ext_strong_refs;
@@ -2010,7 +1999,7 @@ void tt_marshal_revoke_apartment(long apt)
 namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
 {
-    if (object_) if (tt::IUnknown *id = identity_of(object_)) disconnect(id);
+    if (object_) if (tt::IUnknown *id = tt::com_identity(object_)) disconnect(id);
     return S_OK;
 }
 
@@ -3012,6 +3001,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     }
     m->Release();
     probe->Release();
+    if (hr >= 0) tt_rpc_server_start();
     return hr;
 }
 static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)
@@ -3089,7 +3079,7 @@ static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
     if (!valid_com_iface_ptr(unk)) return E_INVALIDARG;
     IMarshal_ *m = nullptr;
     if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
-    if (tt::IUnknown *id = identity_of(unk)) disconnect(id);
+    if (tt::IUnknown *id = tt::com_identity(unk)) disconnect(id);
     return S_OK;
 }
 static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, tt::IUnknown *unk, IStream_ **out)

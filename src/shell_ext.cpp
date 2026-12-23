@@ -13,6 +13,7 @@
 #include "istream.h"
 #include "shell32_ns.h"
 #include "lnk.h"
+#include "orpc.h"
 #include "fingerprint.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -2331,6 +2332,8 @@ struct IForegroundTransfer_ : tt::IUnknown {
     virtual HRESULT WINAPI AllowForegroundTransfer(void *reserved) = 0;
 };
 static const GUID IID_IForegroundTransfer_ = { 0x00000145, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+tt::IUnknown *tt_ndr_proxy_outer(void *itf);   /* src/rpcproxy.cpp */
+bool tt_com_was_elevated(tt::IUnknown *unk);   /* src/misc.cpp */
 static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
 {
     if (!unk || r != nullptr) return E_INVALIDARG_;
@@ -2341,11 +2344,18 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
         ft->Release();
         return hr;
     }
-    tt::IUnknown *u = nullptr;
-    hr = unk->QueryInterface(IID_IUnknown_s, (void **)&u);
-    if (hr >= 0 && u) {
-        u->Release();
-        return 0;
+    /* only a proxy has IForegroundTransfer on Windows (sweep166 CoAllowSetForegroundWindow.*: ShellWindows S_OK, objects of
+     * the system in this process E_NOINTERFACE); Titania's proxies have not, and need no permission. Not told apart: an
+     * object of another apartment that Titania hands out as it is, where Windows has a proxy (E_NOINTERFACE). */
+    DWORD pid;
+    uint64_t oid;
+    if (orpc::is_proxy(unk, &pid, &oid) || tt_ndr_proxy_outer(unk) || tt_com_was_elevated(unk)) return 0;
+    void *vtbl = nullptr, *qi = nullptr;
+    tt::IUnknown *proxy = nullptr;
+    if (tt_peek_ptr(unk, &vtbl) && tt_peek_ptr(vtbl, &qi) && tt_code_is_titania(qi)) {   /* of a program only the owner of an aggregate is asked */
+        HRESULT ph = unk->QueryInterface(orpc::IID_TitaniaInprocProxy, (void **)&proxy);
+        if (ph >= 0 && proxy) { proxy->Release(); return 0; }
+        if (ph == E_INVALIDARG_) return ph;   /* the standard marshaler, BITS, WIA */
     }
     return hr < 0 ? hr : E_INVALIDARG_;
 }

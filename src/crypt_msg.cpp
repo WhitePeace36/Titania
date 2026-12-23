@@ -1998,8 +1998,8 @@ bool map_handle(HANDLE h, FileView &out, size_t max)
 namespace {
 constexpr DWORD WVT_MAGIC = 0x54535657;
 /* All dynamic arrays inside pd (pahStores, pasSigners, pasCertChain, pasCounterSigners, pasProvPrivData)
- * are allocated with calloc/realloc/free so WintrustLoadFunctionPointers' wt_add_* callbacks can safely
- * grow them via realloc without heap corruption.
+ * are process heap memory, as from pfnAlloc: the program grows them with WintrustLoadFunctionPointers' pfnAdd*
+ * functions (wt_append) and may free or replace them itself.
  * pd MUST stay at offset 0 followed immediately by pSigState/pSigSettings (Win8+ CRYPT_PROVIDER_DATA tail)
  * because Windows callers cast hWVTStateData directly to CRYPT_PROVIDER_DATA *. */
 struct WINTRUST_SIGNATURE_SETTINGS_ {
@@ -2055,11 +2055,11 @@ void free_prov_sgnrs(PROV_SGNR *sgnrs, DWORD count)
             for (DWORD j = 0; j < sgnrs[i].csCertChain; j++) {
                 if (sgnrs[i].pasCertChain[j].pCert) cert_free(sgnrs[i].pasCertChain[j].pCert);
             }
-            free(sgnrs[i].pasCertChain);
+            tt_heap_free(sgnrs[i].pasCertChain);
         }
         free_prov_sgnrs(sgnrs[i].pasCounterSigners, sgnrs[i].csCounterSigners);
     }
-    free(sgnrs);
+    tt_heap_free(sgnrs);
 }
 void wvt_destroy(wvt_state *s)
 {
@@ -2068,9 +2068,9 @@ void wvt_destroy(wvt_state *s)
         for (DWORD i = 0; i < s->pd.chStores; i++) {
             if (s->pd.pahStores[i]) store_close(s->pd.pahStores[i]);
         }
-        free(s->pd.pahStores);
+        tt_heap_free(s->pd.pahStores);
     }
-    free(s->pd.pasProvPrivData);
+    tt_heap_free(s->pd.pasProvPrivData);
     if (s->chain) ((void (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(s->chain);
     if (s->primary_msg && s->primary_msg != s->msg) msg_close(s->primary_msg);
     for (void *sm : s->secondary_msgs) if (sm && sm != s->msg) msg_close(sm);
@@ -2138,7 +2138,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
         s->pd.hMsg = m;
         void *store = msg_cert_store(m);
         if (store) {
-            void **stores = (void **)calloc(1, sizeof(void *));
+            void **stores = (void **)tt_heap_alloc(sizeof(void *), true);
             if (stores) {
                 stores[0] = store;
                 s->pd.chStores = 1;
@@ -2153,7 +2153,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
             s->signer_info.resize(l);
             msg_get_param(m, 6, 0, s->signer_info.data(), &l);
             SIGNER_INFO *si = (SIGNER_INFO *)s->signer_info.data();
-            PROV_SGNR *sgnr = (PROV_SGNR *)calloc(1, sizeof(PROV_SGNR));
+            PROV_SGNR *sgnr = (PROV_SGNR *)tt_heap_alloc(sizeof(PROV_SGNR), true);
             if (sgnr) {
                 sgnr->cbStruct = sizeof *sgnr;
                 sgnr->psSigner = si;
@@ -2182,7 +2182,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                         const CC *cc = (const CC *)chain;
                         DWORD ncerts = cc->n ? cc->sc[0]->n : 0;
                         if (ncerts) {
-                            PROV_CERT *certs = (PROV_CERT *)calloc(ncerts, sizeof(PROV_CERT));
+                            PROV_CERT *certs = (PROV_CERT *)tt_heap_alloc(ncerts * sizeof(PROV_CERT), true);
                             if (certs) {
                                 typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
                                 auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
@@ -2270,7 +2270,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
     s->pd.dwSubjectChoice = 5 /* WTD_CHOICE_CERT */;
     s->pd.sftSystemTime = ft_of(now_ft());
     if (extra_store) {
-        void **stores = (void **)calloc(1, sizeof(void *));
+        void **stores = (void **)tt_heap_alloc(sizeof(void *), true);
         if (stores) {
             stores[0] = extra_store;
             s->pd.chStores = 1;
@@ -2281,7 +2281,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
         }
     }
     if (cert) {
-        PROV_SGNR *sgnr = (PROV_SGNR *)calloc(1, sizeof(PROV_SGNR));
+        PROV_SGNR *sgnr = (PROV_SGNR *)tt_heap_alloc(sizeof(PROV_SGNR), true);
         if (sgnr) {
             sgnr->cbStruct = sizeof *sgnr;
             sgnr->sftVerifyAsOf = ts ? ft_of(ts) : s->pd.sftSystemTime;
@@ -2300,7 +2300,7 @@ wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_s
                 const CC *cc = (const CC *)chain;
                 DWORD ncerts = cc->n ? cc->sc[0]->n : 0;
                 if (ncerts) {
-                    PROV_CERT *certs = (PROV_CERT *)calloc(ncerts, sizeof(PROV_CERT));
+                    PROV_CERT *certs = (PROV_CERT *)tt_heap_alloc(ncerts * sizeof(PROV_CERT), true);
                     if (certs) {
                         typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
                         auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");

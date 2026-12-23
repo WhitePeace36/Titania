@@ -7,7 +7,7 @@
  * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player. A thread that
  * TerminateThread ends inside the program's object runs no Release and leaves nothing that others wait for.
  *
- * "wave_1440_media_lock_faults.exe <part>" runs one part only.
+ * "wave_1440_media_lock_faults.exe <part>" runs one part only, "directshow" and "mediafoundation" one half.
  */
 #define COBJMACROS
 #define INITGUID
@@ -25,6 +25,7 @@
 #include <mfreadwrite.h>
 #include <mfplay.h>
 #include <mfmediaengine.h>
+#pragma GCC diagnostic error "-Wunused-function"   /* a part that is missing in g_parts */
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
@@ -156,13 +157,14 @@ static IPinVtbl g_pin_vtbl = {
 static IPin g_pin = { &g_pin_vtbl };
 
 /* a media sample with the buffer `data` */
-typedef struct { IMediaSample s; BYTE *data; LONG len; BOOL raise_pointer; LONG pointer_calls; BOOL send; } Sample;
+typedef struct { IMediaSample s; BYTE *data; LONG len; BOOL raise_pointer; LONG pointer_calls; BOOL send; HANDLE entered, until; } Sample;   /* `until`: GetPointer sets `entered` and waits for it */
 static HRESULT WINAPI smp_pointer(IMediaSample *s, BYTE **p)
 {
     Sample *m = (Sample *)s;
     InterlockedIncrement(&m->pointer_calls);
     if (m->raise_pointer) *(volatile BYTE *)g_bad = 1;
     if (m->send) send_once();
+    if (m->until) { SetEvent(m->entered); WaitForSingleObject(m->until, 5000); }
     *p = m->data;
     return S_OK;
 }
@@ -463,6 +465,57 @@ static void part_render_window(void)
     IPin_Release(in);
     IBaseFilter_Release(f);
 }
+/* Stop inside Stop: while a Stop waits for the sample that is being rendered it answers a message, whose handler stops and
+ * pauses the renderer. The outer Stop still keeps samples out (bug: the inner one let the next in, and the outer waited for it). */
+static Sample g_first, g_second;
+static IBaseFilter *g_renderer;
+static void *g_second_arg[2];
+static HANDLE g_second_thread;
+static DWORD WINAPI receive_main(void *p) { return (DWORD)receive(p); }
+static HRESULT send_only(void *p) { (void)p; send_once(); return S_OK; }
+static void stop_and_pause(void)
+{
+    SetEvent(g_first.until);
+    IBaseFilter_Stop(g_renderer);
+    IBaseFilter_Pause(g_renderer);
+    g_second_thread = CreateThread(NULL, 0, receive_main, g_second_arg, 0, NULL);
+    HANDLE any[2] = { g_second.entered, g_second_thread };
+    CHECK(WaitForMultipleObjects(2, any, FALSE, 3000) != WAIT_TIMEOUT, "Receive hangs");
+}
+static void part_stop_inside_stop(void)
+{
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
+    AM_MEDIA_TYPE mt = { .majortype = MEDIATYPE_Audio, .subtype = MEDIASUBTYPE_PCM, .bFixedSizeSamples = TRUE, .lSampleSize = 4,
+                         .formattype = FORMAT_WaveFormatEx, .cbFormat = sizeof wf, .pbFormat = (BYTE *)&wf };
+    static BYTE data[W * H * 4];
+    IBaseFilter *f = g_renderer = make_filter(&CLSID_AudioRender);
+    IPin *in = first_pin(f);
+    IMemInputPin *mem = NULL;
+    FILTER_STATE st = -1;
+    HRESULT hr;
+    CHECK((hr = IPin_ReceiveConnection(in, &g_pin, &mt)) == S_OK, "ReceiveConnection %#lx", hr);
+    IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mem);
+    g_first = g_second = (Sample){ .s = { &g_smp_vtbl }, .data = data, .len = sizeof data };
+    g_first.entered = CreateEventW(NULL, TRUE, FALSE, NULL); g_first.until = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_second.entered = CreateEventW(NULL, TRUE, FALSE, NULL); g_second.until = CreateEventW(NULL, TRUE, FALSE, NULL);
+    void *arg[2] = { mem, &g_first };
+    g_second_arg[0] = mem; g_second_arg[1] = &g_second;
+    IBaseFilter_Pause(f);
+    HANDLE first = CreateThread(NULL, 0, receive_main, arg, 0, NULL);
+    CHECK(WaitForSingleObject(g_first.entered, 3000) == WAIT_OBJECT_0, "the sample is not rendered");
+    g_on_message = stop_and_pause;
+    if (answered(send_only, NULL, stop_filter, f, "Stop with a Stop inside", &hr)) CHECK(hr == S_OK, "Stop %#lx", hr);
+    CHECK(!g_second.pointer_calls, "a sample gets in while Stop waits");
+    SetEvent(g_second.until);
+    HANDLE both[2] = { first, g_second_thread };
+    CHECK(WaitForMultipleObjects(2, both, TRUE, 3000) == WAIT_OBJECT_0, "Receive hangs");
+    CHECK((hr = IBaseFilter_GetState(f, 3000, &st)) == S_OK && st == State_Stopped, "GetState %#lx, state %d", hr, st);
+    CloseHandle(first); CloseHandle(g_second_thread);
+    CloseHandle(g_first.entered); CloseHandle(g_first.until); CloseHandle(g_second.entered); CloseHandle(g_second.until);
+    IMemInputPin_Release(mem);
+    IPin_Release(in);
+    IBaseFilter_Release(f);
+}
 static void part_paused_state_window(void)
 {
     static BYTE data[W * H * 4];
@@ -649,17 +702,29 @@ static HRESULT WINAPI gcb_qi(ISampleGrabberCB *c, REFIID iid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static HRESULT WINAPI gcb_sample(ISampleGrabberCB *c, double t, IMediaSample *s) { (void)c; (void)t; (void)s; send_once(); return S_OK; }
+static volatile LONG g_samples;
+static HRESULT WINAPI gcb_sample(ISampleGrabberCB *c, double t, IMediaSample *s) { (void)c; (void)t; (void)s; InterlockedIncrement(&g_samples); send_once(); return S_OK; }
 static HRESULT WINAPI gcb_buffer(ISampleGrabberCB *c, double t, BYTE *b, LONG n) { (void)c; (void)t; (void)b; (void)n; return S_OK; }
 static ISampleGrabberCBVtbl g_gcb_vtbl = { gcb_qi, (void *)one_ref, (void *)one_ref, gcb_sample, gcb_buffer };
 static ISampleGrabberCB g_gcb = { &g_gcb_vtbl };
 static void make_wave(BYTE *b, DWORD total);
 static HRESULT graph_run_op(void *mc) { HRESULT hr = IMediaControl_Run((IMediaControl *)mc); return hr; }
+/* the message comes from the first sample after the filters have started: a seek then pauses the graph and runs it again */
+static HRESULT graph_running_op(void *mc)
+{
+    OAFilterState st;
+    InterlockedExchange(&g_send, 0);
+    IMediaControl_Run((IMediaControl *)mc);
+    HRESULT hr = IMediaControl_GetState((IMediaControl *)mc, 3000, &st);
+    InterlockedExchange(&g_send, 1);
+    return hr;
+}
 static HRESULT graph_stop(void *mc) { return IMediaControl_Stop((IMediaControl *)mc); }
+static LONGLONG g_seek_to = 100000;
 static HRESULT graph_seek(void *mc)
 {
     IMediaSeeking *ms = NULL;
-    LONGLONG pos = 100000;
+    LONGLONG pos = g_seek_to;
     IMediaControl_QueryInterface((IMediaControl *)mc, &IID_IMediaSeeking, (void **)&ms);
     HRESULT hr = IMediaSeeking_SetPositions(ms, &pos, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning);
     IMediaSeeking_Release(ms);
@@ -668,13 +733,15 @@ static HRESULT graph_seek(void *mc)
 static IMediaControl *g_stream_mc;
 static void stop_again(void) { IMediaControl_Stop(g_stream_mc); }
 static void run_again(void) { IMediaControl_Run(g_stream_mc); }
-static void part_stream_thread_window(void)
+static DWORD WINAPI pause_op(void *mc) { return (DWORD)IMediaControl_Pause((IMediaControl *)mc); }
+static HANDLE g_pauser;
+static void pause_elsewhere(void) { g_pauser = CreateThread(NULL, 0, pause_op, g_stream_mc, 0, NULL); WaitForSingleObject(g_pauser, 100); }
+/* a graph that plays a wave file through a sample grabber, whose callback calls send_once(); its control: g_stream_mc */
+static IGraphBuilder *open_stream_graph(WCHAR *path, IBaseFilter *grab)
 {
-    static BYTE wav[44 + 176400];
-    WCHAR path[MAX_PATH];
+    static BYTE wav[44 + 20 * 176400];   /* longer than the renderer's queue: samples still come once the graph runs */
     DWORD n;
     IGraphBuilder *g = NULL;
-    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
     ISampleGrabber *sg = NULL;
     AM_MEDIA_TYPE mt = { .majortype = MEDIATYPE_Audio, .subtype = MEDIASUBTYPE_PCM };
     HRESULT hr;
@@ -692,6 +759,15 @@ static void part_stream_thread_window(void)
     CHECK((hr = IGraphBuilder_RenderFile(g, path, NULL)) == S_OK, "RenderFile %#lx", hr);
     CHECK((hr = ISampleGrabber_GetConnectedMediaType(sg, &mt)) == S_OK, "the grabber is not connected: %#lx", hr);
     IGraphBuilder_QueryInterface(g, &IID_IMediaControl, (void **)&g_stream_mc);
+    ISampleGrabber_Release(sg);
+    return g;
+}
+static void part_stream_thread_window(void)
+{
+    WCHAR path[MAX_PATH];
+    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
+    IGraphBuilder *g = open_stream_graph(path, grab);
+    HRESULT hr;
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);
     ANSWERED(graph_run_op, g_stream_mc, graph_seek, g_stream_mc);
     IMediaControl_Stop(g_stream_mc);
@@ -700,12 +776,96 @@ static void part_stream_thread_window(void)
     g_on_message = run_again;
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);
     IMediaControl_Stop(g_stream_mc);
+    g_on_message = stop_again;   /* the seek does not start the graph again */
+    g_seek_to = 200000;
+    ANSWERED(graph_run_op, g_stream_mc, graph_seek, g_stream_mc);
+    OAFilterState st = -1;
+    CHECK((hr = IMediaControl_GetState(g_stream_mc, 1000, &st)) == S_OK && st == State_Stopped, "Stop during a seek: GetState %#lx, state %ld", hr, st);
+    ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);   /* and the next Run delivers samples again */
+    IMediaControl_Stop(g_stream_mc);
+    g_on_message = pause_elsewhere;   /* a third thread's Pause during the seek comes after it (bug: it was lost) */
+    g_seek_to = 300000;
+    ANSWERED(graph_running_op, g_stream_mc, graph_seek, g_stream_mc);
+    CHECK(WaitForSingleObject(g_pauser, 3000) == WAIT_OBJECT_0, "Pause on another thread hangs");
+    CloseHandle(g_pauser);
+    CHECK((hr = IMediaControl_GetState(g_stream_mc, 1000, &st)) == S_OK && st == State_Paused, "Pause during a seek: GetState %#lx, state %ld", hr, st);
+    IMediaControl_Stop(g_stream_mc);
     IMediaControl_Release(g_stream_mc);
-    ISampleGrabber_Release(sg);
     IGraphBuilder_Release(g);
     IBaseFilter_Release(grab);
     DeleteFileW(path);
 }
+/* Stop of a paused graph while the audio renderer waits for room in its buffer: the sample after the one that Stop ends
+ * does not get in (bug: Stop then waited for that one, for good). On one processor the stream's thread goes on before
+ * the thread in Stop. */
+static void part_stop_full_renderer(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD_PTR was, all;
+    HRESULT hr;
+    BOOL back = TRUE;
+    IBaseFilter *grab = make_filter(&CLSID_SampleGrabber);
+    IGraphBuilder *g = open_stream_graph(path, grab);
+    GetProcessAffinityMask(GetCurrentProcess(), &was, &all);
+    SetProcessAffinityMask(GetCurrentProcess(), was & (~was + 1));
+    for (int i = 0; i < 10 && back; i++) {
+        const LONG before = g_samples;
+        LONG n = before;
+        IMediaControl_Pause(g_stream_mc);
+        for (int k = 0; k < 150 && (n == before || n != g_samples); k++) { n = g_samples; Sleep(20); }   /* until the buffer is full */
+        CHECK(n != before && n == g_samples, "%ld samples, then %ld: the buffer does not fill up", n - before, g_samples - before);
+        back = other_thread(graph_stop, g_stream_mc, &hr);
+        CHECK(back, "Stop %d hangs while the renderer waits for room", i);
+        if (back) CHECK(hr == S_OK, "Stop %#lx", hr);
+    }
+    SetProcessAffinityMask(GetCurrentProcess(), was);
+    if (!back) return;
+    IMediaControl_Release(g_stream_mc);
+    IGraphBuilder_Release(g);
+    IBaseFilter_Release(grab);
+    DeleteFileW(path);
+}
+/* the handler of a message in SetPositions and SetRate releases the graph: it goes when the call is over */
+static IGraphBuilder *g_last_graph;
+static IMediaSeeking *g_last_seek;
+static IBaseFilter *g_last_grab;
+static BOOL in_graph(IBaseFilter *f)
+{
+    FILTER_INFO i = { .pGraph = NULL };
+    IBaseFilter_QueryFilterInfo(f, &i);
+    if (i.pGraph) IFilterGraph_Release(i.pGraph);
+    return i.pGraph != NULL;
+}
+static void release_graph(void)
+{
+    IMediaSeeking_Release(g_last_seek);
+    IMediaControl_Release(g_stream_mc);
+    IGraphBuilder_Release(g_last_graph);
+    CHECK(in_graph(g_last_grab), "the graph is gone while a call to it goes on");
+}
+static HRESULT last_seek(void *to) { return IMediaSeeking_SetPositions(g_last_seek, (LONGLONG *)to, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning); }
+static HRESULT last_rate(void *rate) { return IMediaSeeking_SetRate(g_last_seek, *(double *)rate); }
+static void part_seek_last_release(void)
+{
+    for (int rate = 0; rate < 2; rate++) {
+        WCHAR path[MAX_PATH];
+        LONGLONG to = 100000;
+        double twice = 2.0;
+        HRESULT hr = E_FAIL;
+        g_last_grab = make_filter(&CLSID_SampleGrabber);
+        g_last_graph = open_stream_graph(path, g_last_grab);
+        IGraphBuilder_QueryInterface(g_last_graph, &IID_IMediaSeeking, (void **)&g_last_seek);
+        g_on_message = release_graph;
+        if (answered(graph_running_op, g_stream_mc, rate ? last_rate : last_seek, rate ? (void *)&twice : (void *)&to, rate ? "SetRate" : "SetPositions", &hr)) {
+            CHECK(hr == S_OK, "%s: %#lx", rate ? "SetRate" : "SetPositions", hr);
+            for (int i = 0; i < 100 && in_graph(g_last_grab); i++) Sleep(10);
+            CHECK(!in_graph(g_last_grab), "the graph lives after its last Release");
+        }
+        IBaseFilter_Release(g_last_grab);
+        DeleteFileW(path);
+    }
+}
+
 
 /* the sink of the program's graph, told by the allocator notify of a VMR-9 */
 static IMediaEventSink g_sink;
@@ -742,6 +902,7 @@ static void part_notify_window(void)
 /* ---- Run against Pause and Stop ---- */
 typedef struct {
     IBaseFilter f;
+    IMediaSeeking seek;            /* with `seeks` only */
     volatile LONG state;           /* what the last call asked for */
     volatile LONG cueing;          /* GetState: VFW_S_STATE_INTERMEDIATE */
     volatile LONG runs;
@@ -752,22 +913,50 @@ typedef struct {
     HWND send_in_run;              /* Run sends a message to this window */
     volatile LONG answered;
     volatile LONG busy, overlaps;  /* Run called while another Run of this filter goes on */
+    REFERENCE_TIME start;          /* of the Run that was over last */
+    BOOL seeks;
+    HANDLE *cue_for;               /* once, in the query for IAMFilterMiscFlags or in SetPositions: cued, and a wait of 200 ms for these two events */
+    BOOL started_in;               /* one of them came */
+    HANDLE in_pause, pause_until;  /* Pause sets the first and waits for the second, not longer than pause_ms */
+    DWORD pause_ms;
     IFilterGraph *graph;
+    BOOL asks;                     /* Stop and JoinFilterGraph(NULL) take an interface of the graph and give it back */
+    int left;                      /* calls of JoinFilterGraph(NULL) */
     WCHAR name[32];
 } Filter;
+static void ask_graph(const Filter *m, IFilterGraph *g)
+{
+    IMediaControl *mc = NULL;
+    if (m->asks && g && IFilterGraph_QueryInterface(g, &IID_IMediaControl, (void **)&mc) == S_OK) IMediaControl_Release(mc);
+}
+static void cue_now(Filter *m)
+{
+    HANDLE *runs = InterlockedExchangePointer((void **)&m->cue_for, NULL);
+    if (!runs) return;
+    InterlockedExchange(&m->cueing, 0);
+    m->started_in = WaitForMultipleObjects(2, runs, FALSE, 200) != WAIT_TIMEOUT;
+}
 static HRESULT WINAPI fl_qi(IBaseFilter *f, REFIID iid, void **out)
 {
+    Filter *m = (Filter *)f;
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IPersist) || IsEqualGUID(iid, &IID_IMediaFilter) || IsEqualGUID(iid, &IID_IBaseFilter)) { *out = f; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IMediaSeeking) && m->seeks) { *out = &m->seek; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IAMFilterMiscFlags) && !m->seeks) cue_now(m);
     *out = NULL;
     return E_NOINTERFACE;
 }
 static HRESULT WINAPI fl_clsid(IBaseFilter *f, CLSID *c) { (void)f; memset(c, 1, sizeof *c); return S_OK; }
-static HRESULT WINAPI fl_stop(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Stopped); return S_OK; }
-static HRESULT WINAPI fl_pause(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Paused); return ((Filter *)f)->cueing ? S_FALSE : S_OK; }
+static HRESULT WINAPI fl_stop(IBaseFilter *f) { InterlockedExchange(&((Filter *)f)->state, State_Stopped); ask_graph((Filter *)f, ((Filter *)f)->graph); return S_OK; }
+static HRESULT WINAPI fl_pause(IBaseFilter *f)
+{
+    Filter *m = (Filter *)f;
+    if (m->in_pause) { SetEvent(m->in_pause); WaitForSingleObject(m->pause_until, m->pause_ms); }
+    InterlockedExchange(&m->state, State_Paused);
+    return m->cueing ? S_FALSE : S_OK;
+}
 static HRESULT WINAPI fl_run(IBaseFilter *f, REFERENCE_TIME t)
 {
     Filter *m = (Filter *)f;
-    (void)t;
     if (InterlockedIncrement(&m->busy) > 1) InterlockedIncrement(&m->overlaps);
     InterlockedIncrement(&m->runs);
     SetEvent(m->in_run);
@@ -778,6 +967,7 @@ static HRESULT WINAPI fl_run(IBaseFilter *f, REFERENCE_TIME t)
         if (m->stopped) { SetEvent(m->stopped); Sleep(100); }
     }
     InterlockedExchange(&m->state, State_Running);
+    m->start = t;
     InterlockedDecrement(&m->busy);
     return S_OK;
 }
@@ -799,10 +989,38 @@ static HRESULT WINAPI fl_info(IBaseFilter *f, FILTER_INFO *i)
     if (i->pGraph) IFilterGraph_AddRef(i->pGraph);
     return S_OK;
 }
-static HRESULT WINAPI fl_join(IBaseFilter *f, IFilterGraph *g, LPCWSTR n) { ((Filter *)f)->graph = g; lstrcpynW(((Filter *)f)->name, n ? n : L"", 32); return S_OK; }
+static HRESULT WINAPI fl_join(IBaseFilter *f, IFilterGraph *g, LPCWSTR n)
+{
+    Filter *m = (Filter *)f;
+    IFilterGraph *was = m->graph;
+    m->graph = g;
+    lstrcpynW(m->name, n ? n : L"", 32);
+    if (!g) { m->left++; ask_graph(m, was); }
+    return S_OK;
+}
 static HRESULT WINAPI fl_vendor(IBaseFilter *f, LPWSTR *v) { (void)f; (void)v; return E_NOTIMPL; }
 static IBaseFilterVtbl g_fl_vtbl = { fl_qi, (void *)one_ref, (void *)one_ref, fl_clsid, fl_stop, fl_pause, fl_run, fl_state,
                                      fl_setclock, fl_getclock, fl_pins, fl_find, fl_info, fl_join, fl_vendor };
+
+/* the seeking interface of a filter with `seeks`: after SetPositions it cues again */
+static HRESULT WINAPI fs_qi(IMediaSeeking *s, REFIID iid, void **out) { return fl_qi(&CONTAINING_RECORD(s, Filter, seek)->f, iid, out); }
+static HRESULT WINAPI fs_caps(IMediaSeeking *s, DWORD *c) { (void)s; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI fs_format(IMediaSeeking *s, const GUID *f) { (void)s; return IsEqualGUID(f, &TIME_FORMAT_MEDIA_TIME) ? S_OK : S_FALSE; }
+static HRESULT WINAPI fs_get_format(IMediaSeeking *s, GUID *f) { (void)s; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+static HRESULT WINAPI fs_time(IMediaSeeking *s, LONGLONG *t) { (void)s; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI fs_convert(IMediaSeeking *s, LONGLONG *to, const GUID *tf, LONGLONG from, const GUID *ff) { (void)s; (void)to; (void)tf; (void)from; (void)ff; return E_NOTIMPL; }
+static HRESULT WINAPI fs_set(IMediaSeeking *s, LONGLONG *c, DWORD cf, LONGLONG *e, DWORD ef)
+{
+    Filter *m = CONTAINING_RECORD(s, Filter, seek);
+    (void)c; (void)cf; (void)e; (void)ef;
+    if (m->cue_for) { cue_now(m); InterlockedExchange(&m->cueing, 1); }
+    return S_OK;
+}
+static HRESULT WINAPI fs_get(IMediaSeeking *s, LONGLONG *a, LONGLONG *b) { (void)s; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI fs_set_rate(IMediaSeeking *s, double r) { (void)s; (void)r; return S_OK; }
+static HRESULT WINAPI fs_rate(IMediaSeeking *s, double *r) { (void)s; *r = 1; return S_OK; }
+static IMediaSeekingVtbl g_fs_vtbl = { fs_qi, (void *)one_ref, (void *)one_ref, fs_caps, fs_caps, fs_format, fs_get_format, fs_get_format, fs_format,
+                                       fs_format, fs_time, fs_time, fs_time, fs_convert, fs_set, fs_get, fs_get, fs_set_rate, fs_rate, fs_time };
 
 typedef struct { IGraphBuilder *g; IMediaControl *mc; Filter f[2]; } RunTest;
 static void run_test_open(RunTest *t)
@@ -812,6 +1030,7 @@ static void run_test_open(RunTest *t)
     IGraphBuilder_QueryInterface(t->g, &IID_IMediaControl, (void **)&t->mc);
     for (int i = 0; i < 2; i++) {
         t->f[i].f.lpVtbl = &g_fl_vtbl;
+        t->f[i].seek.lpVtbl = &g_fs_vtbl;
         t->f[i].in_run = CreateEventW(NULL, FALSE, FALSE, NULL);
         CHECK(IGraphBuilder_AddFilter(t->g, &t->f[i].f, i ? L"b" : L"a") == S_OK, "AddFilter");
     }
@@ -840,6 +1059,7 @@ static void both_in(RunTest *t, LONG want, const char *what)
     CHECK(t->f[0].state == want && t->f[1].state == want, "%s: the filters are in state %ld and %ld, not %ld", what, t->f[0].state, t->f[1].state, want);
 }
 static HRESULT run_and_stop(void *p) { (void)p; return IMediaControl_Stop((IMediaControl *)p); }
+static DWORD WINAPI run_op(void *mc) { return (DWORD)IMediaControl_Run((IMediaControl *)mc); }
 
 static void part_run_stop(void)
 {
@@ -861,6 +1081,76 @@ static void part_run_stop(void)
     CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "the second Run: %ld and %ld runs", t.f[0].runs, t.f[1].runs);
     run_test_close(&t);
 }
+/* another thread's Stop while Run is still pausing the filters comes after that Run (Windows holds the graph's lock) */
+static void part_run_stop_pausing(void)
+{
+    for (int stuck = 0; stuck < 2; stuck++) {
+        RunTest t;
+        OAFilterState st = -1;
+        HANDLE e[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        run_test_open(&t);
+        t.f[0].in_pause = t.f[1].in_pause = e[0];
+        t.f[0].pause_until = t.f[1].pause_until = e[1];
+        t.f[0].pause_ms = t.f[1].pause_ms = stuck ? 3000 : 50;
+        HANDLE h = CreateThread(NULL, 0, run_op, t.mc, 0, NULL);
+        CHECK(WaitForSingleObject(e[0], 3000) == WAIT_OBJECT_0, "Run did not pause a filter");
+        DWORD t0 = GetTickCount();
+        CHECK(IMediaControl_Stop(t.mc) == S_OK, "Stop");
+        /* Titania's own promise: a filter that waits for this very thread does not hold Stop for ever */
+        CHECK(GetTickCount() - t0 < 2500, "Stop took %lu ms", GetTickCount() - t0);
+        SetEvent(e[1]);
+        CHECK(WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "Run hangs");
+        both_in(&t, State_Stopped, stuck ? "Stop while Run waits in a filter's Pause for the thread that stops" : "Stop while Run pauses the filters");
+        CHECK(IMediaControl_GetState(t.mc, 0, &st) == S_OK && st == State_Stopped, "graph state %ld", st);
+        t.f[0].in_pause = t.f[1].in_pause = NULL;
+        run_test_close(&t);
+        for (int i = 0; i < 2; i++) CloseHandle(e[i]);
+        CloseHandle(h);
+    }
+}
+
+/* and Run while another thread pauses the filters comes after that Pause (bug: it was lost) */
+static void part_pause_run_pausing(void)
+{
+    for (int filter = 0; filter < 2; filter++) {
+        RunTest t;
+        IMediaFilter *mf = NULL;
+        OAFilterState st = -1;
+        HRESULT hr;
+        HANDLE e[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        run_test_open(&t);
+        IGraphBuilder_QueryInterface(t.g, &IID_IMediaFilter, (void **)&mf);
+        CHECK((hr = IMediaControl_Run(t.mc)) == S_OK, "Run %#lx", hr);
+        t.f[0].in_pause = t.f[1].in_pause = e[0];
+        t.f[0].pause_until = t.f[1].pause_until = e[1];
+        t.f[0].pause_ms = t.f[1].pause_ms = 50;
+        HANDLE h = CreateThread(NULL, 0, pause_op, t.mc, 0, NULL);
+        CHECK(WaitForSingleObject(e[0], 3000) == WAIT_OBJECT_0, "Pause did not pause a filter");
+        CHECK((hr = filter ? IMediaFilter_Run(mf, 5) : IMediaControl_Run(t.mc)) == S_OK, "Run during Pause %#lx", hr);
+        CHECK(WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "Pause hangs");
+        both_in(&t, State_Running, filter ? "IMediaFilter::Run during Pause" : "Run during Pause");
+        CHECK(IMediaControl_GetState(t.mc, 0, &st) == S_OK && st == State_Running, "graph state %ld", st);
+        t.f[0].in_pause = t.f[1].in_pause = NULL;
+        IMediaFilter_Release(mf);
+        run_test_close(&t);
+        for (int i = 0; i < 2; i++) CloseHandle(e[i]);
+        CloseHandle(h);
+    }
+}
+/* the filters ask the graph for an interface while its last Release stops and leaves them (bug: it was deleted twice) */
+static void part_graph_last_release(void)
+{
+    RunTest t;
+    run_test_open(&t);
+    t.f[0].asks = t.f[1].asks = TRUE;
+    CHECK(IMediaControl_Run(t.mc) == S_OK, "Run");
+    IMediaControl_Release(t.mc);
+    CHECK(IGraphBuilder_Release(t.g) == 0, "the last Release");
+    CHECK(t.f[0].left == 1 && t.f[1].left == 1, "JoinFilterGraph(NULL) was called %d and %d times", t.f[0].left, t.f[1].left);
+    CHECK(t.f[0].state == State_Stopped && t.f[1].state == State_Stopped, "the filters are in state %ld and %ld", t.f[0].state, t.f[1].state);
+    for (int i = 0; i < 2; i++) CloseHandle(t.f[i].in_run);
+}
+
 static void part_run_pause(void)
 {
     RunTest t;
@@ -965,6 +1255,16 @@ static void part_run_state_reenter(void)
     state_window(INFINITE, msg_state, State_Running, "GetState");
     state_window(INFINITE, msg_release, State_Running, "Release");
 }
+/* the graph is gone when GetState is back, whichever thread had its last reference (bug: sometimes it went later). On one
+ * processor the thread in GetState can go on before the one that ran the filters. */
+static void part_run_release_now(void)
+{
+    DWORD_PTR was, all;
+    GetProcessAffinityMask(GetCurrentProcess(), &was, &all);
+    SetProcessAffinityMask(GetCurrentProcess(), was & (~was + 1));
+    for (int i = 0; i < 80 && !g_fail; i++) state_window(INFINITE, msg_release, State_Running, "Release, again");
+    SetProcessAffinityMask(GetCurrentProcess(), was);
+}
 /* the same Release in the program's own message loop */
 static HRESULT run_and_dispatch(void *p)
 {
@@ -1010,6 +1310,53 @@ static void part_filter_run_order(void)
     both_in(&t, State_Running, "the new Run");
     CloseHandle(t.f[0].stopped);
     IMediaFilter_Release(mf);
+    run_test_close(&t);
+}
+
+/* IMediaFilter::Run while the filters still cue after Run, and they are ready in the middle of it: they run once, with the new
+ * start time (bug: the thread that waits for the cueing told the same filter to run at the same time) */
+static void part_filter_run_cueing(void)
+{
+    RunTest t;
+    IMediaFilter *mf = NULL;
+    HRESULT hr;
+    run_test_open(&t);
+    HANDLE runs[2] = { t.f[0].in_run, t.f[1].in_run };
+    IGraphBuilder_QueryInterface(t.g, &IID_IMediaFilter, (void **)&mf);
+    t.f[0].cueing = 1;
+    CHECK((hr = IMediaControl_Run(t.mc)) == S_FALSE, "Run while cueing: %#lx", hr);
+    t.f[0].run_ms = t.f[1].run_ms = 100;
+    t.f[0].cue_for = runs;
+    CHECK((hr = IMediaFilter_Run(mf, 5)) == S_OK, "Run %#lx", hr);
+    CHECK(!t.f[0].cue_for, "the filter was not asked for IAMFilterMiscFlags");
+    both_in(&t, State_Running, "IMediaFilter::Run while the filters cue");
+    CHECK(!t.f[0].overlaps && !t.f[1].overlaps, "Run was called while the filter was in the Run before (%ld, %ld)", t.f[0].overlaps, t.f[1].overlaps);
+    CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "%ld and %ld runs", t.f[0].runs, t.f[1].runs);
+    CHECK(t.f[0].start == 5 && t.f[1].start == 5, "the filters run from %lld and %lld", (long long)t.f[0].start, (long long)t.f[1].start);
+    IMediaFilter_Release(mf);
+    run_test_close(&t);
+}
+/* a seek while the filters still cue after Run: they start after it, once they have cued again (bug: in the middle of it) */
+static void part_seek_cueing(void)
+{
+    RunTest t;
+    IMediaSeeking *ms = NULL;
+    LONGLONG to = 100000;
+    HRESULT hr;
+    run_test_open(&t);
+    HANDLE runs[2] = { t.f[0].in_run, t.f[1].in_run };
+    IGraphBuilder_QueryInterface(t.g, &IID_IMediaSeeking, (void **)&ms);
+    t.f[0].seeks = TRUE;
+    t.f[0].cueing = 1;
+    CHECK((hr = IMediaControl_Run(t.mc)) == S_FALSE, "Run while cueing: %#lx", hr);
+    t.f[0].cue_for = runs;
+    CHECK((hr = IMediaSeeking_SetPositions(ms, &to, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning)) == S_OK, "SetPositions %#lx", hr);
+    CHECK(!t.f[0].cue_for && !t.f[0].started_in, "the filters start in the middle of the seek");
+    CHECK(WaitForMultipleObjects(2, runs, FALSE, 100) == WAIT_TIMEOUT && !t.f[0].runs && !t.f[1].runs, "the filters start while they cue after the seek");
+    t.f[0].cueing = 0;
+    CHECK(WaitForMultipleObjects(2, runs, TRUE, 3000) == WAIT_OBJECT_0, "the filters do not start after the seek");
+    CHECK(t.f[0].runs == 1 && t.f[1].runs == 1, "%ld and %ld runs", t.f[0].runs, t.f[1].runs);
+    IMediaSeeking_Release(ms);
     run_test_close(&t);
 }
 
@@ -2810,34 +3157,46 @@ static void part_audio_late_marker(void)
     audio_close();
 }
 
-static const struct { const char *name; void (*fn)(void); } g_parts[] = {
-#define P(x) { #x, part_##x }
-    P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
-    P(graph_names), P(run_stop), P(run_pause), P(run_stop_inside), P(run_stop_window),
-    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(notify_window),
-    P(run_state_window), P(run_state_reenter), P(run_release_loop), P(filter_run_order),
-    P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
-    P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
-    P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
-    P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises), P(ended),
-    P(mfplay_window), P(mfplay_sta), P(mfplay_modal), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late), P(audio_readers), P(audio_late_marker),
+/* The parts, each in one half. "wave_1440_media_lock_faults.exe directshow" and "... mediafoundation" run one half each, for two
+ * run lines side by side; without an argument all of them run. */
+enum { DIRECTSHOW = 1, MEDIAFOUNDATION = 2 };
+static const struct { const char *name; void (*fn)(void); int half; } g_parts[] = {
+#define DS(x) { #x, part_##x, DIRECTSHOW }
+#define MF(x) { #x, part_##x, MEDIAFOUNDATION }
+    DS(filter), DS(vmr_config), DS(vmr_size), DS(vmr_position), DS(evr), DS(video_samples), DS(audio_samples), DS(grabber), DS(async_reader),
+    DS(graph_names), DS(run_stop), DS(run_stop_pausing), DS(pause_run_pausing), DS(graph_last_release), DS(run_pause), DS(run_stop_inside), DS(run_stop_window),
+    DS(render_window), DS(stop_inside_stop), DS(paused_state_window), DS(eos_clock_raises), DS(render_file), DS(event_window), DS(stream_thread_window), DS(stop_full_renderer), DS(seek_last_release), DS(notify_window),
+    DS(run_state_window), DS(run_state_reenter), DS(run_release_now), DS(run_release_loop), DS(filter_run_order), DS(filter_run_cueing), DS(seek_cueing),
+    MF(queue_alloc), MF(queue_serial), MF(queue_shared), MF(queue_mmcss), MF(queue_timer), MF(queue_periodic), MF(queue_leaks), MF(queue_window),
+    MF(stream_raises), MF(file_stream), MF(reader), MF(source_raises), MF(grabber_sink_raises), MF(sink_events), MF(sink_events_reenter), MF(file_sink_raises),
+    MF(reader_raises), MF(source_pause_raises), MF(source_stop_raises), MF(source_position), MF(source_window), MF(resolver_window), MF(grabber_sink_window), MF(file_sink_leaks), MF(file_sink_window),
+    MF(sink_last_release), MF(clock_last_release), MF(audio_start_order), MF(audio_gap), MF(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
+    MF(ended), MF(mfplay_window), MF(mfplay_sta), MF(mfplay_modal), MF(engine_window), MF(engine_last_release), MF(event_queue_window), DS(render_small), MF(mf_render_small), MF(audio_rate), MF(audio_late), MF(audio_readers), MF(audio_late_marker),
 };
 
 int main(int argc, char **argv)
 {
     HRESULT hr;
+    const char *only = argc > 1 ? argv[1] : NULL;
+    const int half = only && !strcmp(only, "directshow") ? DIRECTSHOW : only && !strcmp(only, "mediafoundation") ? MEDIAFOUNDATION : 0;
+    if (half) only = NULL;
+    for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {   /* a part in neither half would be lost, one in both (or twice in the table) runs twice */
+        int halves = g_parts[i].half;
+        for (size_t k = 0; k < i; k++) if (!strcmp(g_parts[k].name, g_parts[i].name)) halves = DIRECTSHOW | MEDIAFOUNDATION;
+        if (halves != DIRECTSHOW && halves != MEDIAFOUNDATION) { g_fail++; printf("FAIL: part %s is in %s\n", g_parts[i].name, halves ? "both halves" : "neither half"); }
+    }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-    CHECK(hr == S_OK, "MFStartup %#lx", hr);
+    if (half != DIRECTSHOW || hr != S_OK) CHECK(hr == S_OK, "MFStartup %#lx", hr);   /* counted in one half */
     g_bad = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     AddVectoredExceptionHandler(1, on_fault);
     g_sending = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {
-        if (argc > 1 && strcmp(argv[1], g_parts[i].name)) continue;
+        if ((only && strcmp(only, g_parts[i].name)) || (half && !(g_parts[i].half & half))) continue;
         g_part = g_parts[i].name;
         g_parts[i].fn();
     }
-    CHECK(*g_part, "no part '%s'", argc > 1 ? argv[1] : "");
+    if (half != MEDIAFOUNDATION || !*g_part) CHECK(*g_part, "no part '%s'", only ? only : "");
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (!g_fail) printf("wave_1440_media_lock_faults OK\n");
     fflush(stdout);

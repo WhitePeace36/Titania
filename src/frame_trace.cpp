@@ -8,19 +8,32 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "module_lookup.h"
+#include "seh_diag.h"
+#include "util/call_site.h"
+#include "util/fd_io.h"
+#include "util/own_symbols.h"
 #include "util/str_conv.h"
 #include <algorithm>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <link.h>
 #include <linux/futex.h>
+#include <linux/perf_event.h>
+#include <semaphore.h>
 #include <setjmp.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <unwind.h>
+#include <vector>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -29,7 +42,16 @@ void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, 
 long (*tt_wait_syscall)(long nr, ...) = syscall, (*tt_present_wait_syscall)(long nr, ...) = syscall, (*tt_wake_syscall)(long nr, ...) = syscall;
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
 void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
+bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);   /* process_thread.cpp: terminated (it stays parked) or gone */
 extern __thread sigjmp_buf *tt_unwind_guard;   /* process_suspend.cpp: a fault in a walk over the stack comes back here */
+extern "C" {
+extern char __executable_start[], etext[];
+#ifdef __x86_64__
+/* syscall.cpp makes a host library's own system call again in here; the thread's pointer is right above the address it goes on at */
+extern char tt_sud_host_entry[], tt_sud_host_entry_end[];
+extern __attribute__((visibility("hidden"))) __thread uintptr_t *tt_sud_sp __attribute__((tls_model("local-exec")));
+#endif
+}
 
 namespace {
 constexpr uint64_t MS = 1000000, PERIOD = 10000 * MS;
@@ -54,7 +76,7 @@ struct chain {
     uint32_t frame_calls[TT_CALLS];   /* the counters at its start */
     uint64_t watched;   /* the frame (its `last`) whose threads the watcher has looked at */
     char line[1300], more[200], summary[1300];   /* of the frame that has just ended, until all swapchains of its present are done */
-    uint64_t line_from;
+    uint64_t line_from;   /* the frame of `line`, until its threads have been read */
     /* the current period */
     uint64_t start, longest, hitch_ns, hitch_longest;
     uint32_t n, hitches, changes, tenths[STEPS];   /* frames by length in 0.1 ms, the last step: all longer ones */
@@ -67,16 +89,25 @@ pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 chain chains[CHAINS];
 __thread uint32_t my_tid;
 __thread bool presents;   /* this thread has presented a frame: its waits are looked at */
-/* each thread's last wait of LONG_WAIT or more, by thread ID (two IDs with one slot: the later wait stays) */
+__thread uint8_t nth_wait;   /* (in the padding: a thread has no more thread-local data for it) */
+/* each thread's last waits of LONG_WAIT or more, by thread ID (two IDs may share a slot). Four, because a thread that has handed
+ * its work on may have waited again before the frame ends */
 struct alignas(64) waited { uint32_t tid, by; uint64_t from, to; const char *what; const void *at; };   /* by: who ended it; at: the program's call */
-waited waits[SLOTS];
+waited waits[SLOTS][4];
 uint64_t wakers[SLOTS];   /* by futex word: the word's low half, and the thread that woke it last */
 /* the CPU time of every thread when a frame became late. A thread of its own reads it, once for a late frame: 200 threads take
  * 0.2 ms, which neither the game nor the presenting thread shall pay in each frame */
 struct used { uint32_t tid; uint64_t ns; };
-struct { uint64_t frame, at; unsigned n; used t[THREADS]; } late;
+struct { uint64_t frame, at, read[2]; unsigned n; used t[THREADS]; } late;   /* read: see read_bytes */
 used at_end[THREADS];   /* the same at the end of the frame */
-pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end */
+/* Where a thread that computes in a late frame is: from then on the kernel notes its program counter after each ms on the CPU.
+ * That runs nothing in the thread and sends it no signal. The watcher alone fills and empties the slots; a full ring takes no more */
+constexpr uint64_t SAMPLE_FOR = 1000 * MS;   /* of one frame: what the rings hold, and the end for a program that does not present any more */
+constexpr uint64_t LEAST = 3 * MS, SOME = 50000;   /* the CPU time (samples) and the bytes read that a line is written about */
+constexpr size_t PAGE = 4096, RING = 4 * PAGE;
+struct sampled { uint32_t tid, zero_sleeps; int fd; perf_event_mmap_page *ring; uint64_t from, to; } samples[48];   /* to: 0 while it goes on */
+int refused = -1;   /* why the kernel does not let us (errno); -1: not known yet */
+pthread_mutex_t late_mu = PTHREAD_MUTEX_INITIALIZER;   /* late, at_end, samples */
 
 uint64_t now(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 uint32_t tid(void) { if (!my_tid) my_tid = (uint32_t)syscall(SYS_gettid); return my_tid; }
@@ -204,26 +235,378 @@ unsigned read_clocks(used (&out)[THREADS])
     if (d) closedir(d);
     return n;
 }
+/* what each of a's threads has used since b was read (both lists have the threads in the order in which they were made) */
+void since(used *a, unsigned n, const used *b, unsigned m)
+{
+    for (unsigned i = 0, hint = 0; i < n; i++)
+        for (unsigned k = 0; k < m; k++, hint++) {
+            if (hint >= m) hint = 0;
+            if (b[hint].tid == a[i].tid) { a[i].ns -= std::min(a[i].ns, b[hint].ns); break; }
+        }
+}
+/* how much the process has read so far: with read calls, and from the disk (a mapped file's pages are only in there) */
+void read_bytes(uint64_t (&b)[2])
+{
+    char line[64];
+    b[0] = b[1] = 0;
+    FILE *f = fopen("/proc/self/io", "re");
+    while (f && fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "rchar: ", 7)) b[0] = strtoull(line + 7, NULL, 10);
+        if (!strncmp(line, "read_bytes: ", 12)) b[1] = strtoull(line + 12, NULL, 10);
+    }
+    if (f) fclose(f);
+}
+/* TITANIA_FRAME_TEST (tests) */
+bool testing(const char *what)
+{
+    static const char *const how = getenv("TITANIA_FRAME_TEST");
+    return how && !strcmp(how, what);
+}
+int open_samples(uint32_t id, bool off)   /* id 0: this thread */
+{
+    if (testing("refuse")) { errno = EACCES; return -1; }
+    perf_event_attr a = {};
+    a.type = PERF_TYPE_SOFTWARE; a.size = sizeof a; a.config = PERF_COUNT_SW_TASK_CLOCK;
+    a.sample_period = MS; a.sample_type = PERF_SAMPLE_IP;
+    a.exclude_kernel = a.exclude_hv = 1;   /* (asks for no right that a program does not have) */
+    a.disabled = off;
+    return (int)syscall(SYS_perf_event_open, &a, id, -1, -1, PERF_FLAG_FD_CLOEXEC);
+}
+void forget_samples(void)
+{
+    for (sampled &s : samples) {
+        sampled old;
+        { tt::ScopedLock l(late_mu); old = s; s = {}; }
+        if (!old.ring) continue;
+        munmap(old.ring, PAGE + RING);
+        close(old.fd);
+    }
+}
+/* samples each thread that was on the CPU in the time since the last look, the busiest first: who holds the frame up is not known
+ * before its end, and can change in it */
+used seen[THREADS];
+unsigned n_seen;
+uint64_t seen_at;
+void sample_busy(void)
+{
+    static used all[THREADS], busy[THREADS];
+    const uint64_t t = now(), span = t - seen_at;
+    const unsigned n = read_clocks(all);
+    memcpy(busy, all, n * sizeof *all);
+    since(busy, n, seen, n_seen);
+    for (sampled &s : samples) {
+        if (s.ring) continue;
+        used *top = nullptr;
+        for (used *u = busy; u < busy + n; u++)
+            if (u->ns * 20 >= span && (!top || u->ns > top->ns) && u->tid != tid() &&
+                std::none_of(std::begin(samples), std::end(samples), [u](const sampled &x) { return x.tid == u->tid; })) top = u;
+        if (!top) break;
+        sampled fresh = { top->tid, 0, open_samples(top->tid, false), nullptr, now(), 0 };
+        top->ns = 0;
+        if (fresh.fd < 0) continue;   /* (it has ended) */
+        void *ring = mmap(NULL, PAGE + RING, PROT_READ | PROT_WRITE, MAP_SHARED, fresh.fd, 0);
+        if (ring == MAP_FAILED) { close(fresh.fd); continue; }
+        fresh.ring = (perf_event_mmap_page *)ring;
+        tt::ScopedLock l(late_mu);
+        s = fresh;
+    }
+    memcpy(seen, all, n * sizeof *all);
+    n_seen = n;
+    seen_at = t;
+}
+/* The present that runs (one at a time: a second thread's is not watched), and what one that takes LONG_WAIT or more waits for:
+ * the kernel's function, the library that called it (the program counter: that is sure), and the libraries that called, from the
+ * return addresses on its stack: each once, at its innermost place, up to the present itself. Those are "perhaps": what a call
+ * that is over left there looks the same, also right above the stack pointer. A layer, the driver and the kernel are told apart
+ * that way. */
+struct { uint32_t tid; uintptr_t frame, again; uint64_t from; } presenting;   /* again: where its tt_sud_sp is */
+struct { uint64_t from; char text[1152]; } stuck;   /* late_mu */
+bool begin_present(uint64_t from, const void *frame)
+{
+    uint32_t none = 0;
+    if (!__atomic_compare_exchange_n(&presenting.tid, &none, tid(), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    __atomic_store_n(&presenting.frame, (uintptr_t)frame, __ATOMIC_RELAXED);
+#ifdef __x86_64__
+    __atomic_store_n(&presenting.again, (uintptr_t)&tt_sud_sp, __ATOMIC_RELAXED);
+#endif
+    __atomic_store_n(&presenting.from, from, __ATOMIC_RELEASE);
+    return true;
+}
+void end_present(bool mine)
+{
+    if (!mine) return;
+    __atomic_store_n(&presenting.from, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&presenting.tid, 0, __ATOMIC_RELEASE);
+}
+/* a thread that was terminated in its present does not end it. true: that was so */
+bool end_for_dead(uint32_t id, uint64_t from)
+{
+    if (!tt_thread_tid_stopped((pid_t)id, false)) return false;
+    if (__atomic_compare_exchange_n(&presenting.from, &from, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))   /* (else it did, and ended after that) */
+        __atomic_store_n(&presenting.tid, 0, __ATOMIC_RELEASE);
+    return true;
+}
+/* the host library at this address; its name, without the path. (Read with care: a dlclose on another thread frees both) */
+bool library(uintptr_t a, dl_find_object *lib) { return !tt_code_is_titania((void *)a) && !_dl_find_object((void *)a, lib); }
+const char *library_name(const dl_find_object &lib, char (&path)[1024])
+{
+    uintptr_t at;
+    if (!tt_seh_safe_read((uintptr_t)&lib.dlfo_link_map->l_name, &at, sizeof at) || !tt_seh_safe_cstr(at, path, sizeof path)) return "?";
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+bool look(uint32_t id, uintptr_t frame, uintptr_t again, uint64_t from)   /* false: it did not sleep, look again */
+{
+    static uintptr_t stack[8192];
+    char path[64], in[64] = "", regs[256] = "", text[sizeof stuck.text];
+    auto get = [&](const char *what, char *out, int size) {
+        snprintf(path, sizeof path, "/proc/self/task/%u/%s", id, what);
+        if (FILE *f = fopen(path, "re")) { if (!fgets(out, size, f)) out[0] = 0; fclose(f); }
+        out[strcspn(out, "\n")] = 0;
+    };
+    get("wchan", in, sizeof in);         /* "0": not asleep */
+    get("syscall", regs, sizeof regs);   /* "202 0x.. (6 arguments) sp pc", "-1 sp pc" (a page fault) or "running" */
+    const double at = (double)(now() - from) / MS;
+    char *pc = strrchr(regs, ' ');
+    if (!pc) snprintf(text, sizeof text, "  %.1f ms into the present: running", at);
+    else {
+        *pc = 0;
+        const char *sp = strrchr(regs, ' ');
+        const uintptr_t top = sp ? (uintptr_t)strtoull(sp, NULL, 16) : 0;
+        uintptr_t ip = (uintptr_t)strtoull(pc + 1, NULL, 16);
+        size_t words = frame > top ? (frame - top) / sizeof *stack : 0;
+        bool whole = words && words <= std::size(stack);   /* the list reaches the present */
+        words = std::min(words, std::size(stack));
+        if (words && !tt_seh_safe_read(top, stack, words * sizeof *stack)) { words = 0; whole = false; }
+        int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
+        const link_map *passed[16];
+        unsigned have = 0, printed = 0;   /* (at most 80 bytes each) */
+        dl_find_object lib;
+        char file[1024];
+        auto calls = [&](uintptr_t a) { uint8_t b[7]; return tt_seh_safe_read(a - 7, b, 7) && tt::call_before(b + 7); };
+        auto put = [&](const char *before, uintptr_t a) {
+            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", before, library_name(lib, file), (unsigned long)(a - (uintptr_t)lib.dlfo_map_start));
+            passed[have++] = lib.dlfo_link_map;
+            printed++;
+        };
+#ifdef __x86_64__
+        if (uintptr_t sud; ip >= (uintptr_t)tt_sud_host_entry && ip < (uintptr_t)tt_sud_host_entry_end && tt_seh_safe_read(again, &sud, sizeof sud))
+            tt_seh_safe_read(sud - sizeof ip, &ip, sizeof ip);
+#else
+        if (uint8_t after; library(ip, &lib) && !strncmp(library_name(lib, file), "linux-", 6) && tt_seh_safe_read(ip, &after, 1)) {
+            const size_t caller = (size_t)tt::vsyscall_pushed(after);
+            if (caller < words && calls(stack[caller])) ip = stack[caller];
+        }
+#endif
+        if (library(ip, &lib)) put(" from ", ip);
+        else n += snprintf(text + n, sizeof text - (size_t)n, " from %s", tt_code_is_titania((void *)ip) ? "titania" : "?");
+        for (size_t i = 0; i < words; i++) {
+            if (!library(stack[i], &lib) || std::find(passed, passed + have, lib.dlfo_link_map) != passed + have || !calls(stack[i])) continue;
+            const char *name = library_name(lib, file);
+            if (have < std::size(passed) && (!strncmp(name, "libc.so", 7) || !strncmp(name, "linux-", 6))) { passed[have++] = lib.dlfo_link_map; continue; }   /* (libc waits for others; the vDSO calls nothing) */
+            if (printed == 12 || have == std::size(passed)) { whole = false; break; }
+            put(", perhaps ", stack[i]);
+        }
+        snprintf(text + n, sizeof text - (size_t)n, ", %s", whole ? "titania" : "...");
+    }
+    if (__atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE) == from) {   /* (else it is over: this was something else) */
+        tt::ScopedLock l(late_mu);
+        stuck.from = from;
+        memcpy(stuck.text, text, sizeof text);
+    }
+    return pc && strcmp(in, "0");
+}
+/* what the late part of the frame [frame, end) was spent on, copied out of the rings */
+struct late_part {
+    uint64_t frame, end;
+    uint32_t tid, zero_sleeps;   /* the busiest thread; 0: nobody computed */
+    char name[160];
+    bool in_chain, sampled, gaps;   /* gaps: the kernel left samples out (its limit per second, a full ring) */
+    uint64_t from, to, cpu;   /* when it was looked at, and how long it was on the CPU in there */
+    std::vector<uintptr_t> pc;   /* one for each ms of that outside the kernel */
+    uint64_t read[2];
+    late_part *next;
+};
+/* Lines to write, oldest first (late_mu). A thread of its own does it: finding the names takes ms, in which the presenting thread
+ * goes on and the watcher does not miss the next late frame */
+late_part *to_write;
+sem_t written;   /* posted for each */
+void copy_samples(const sampled &s, late_part &b)
+{
+    if (s.from >= b.end) return;   /* (found when it was over) */
+    if (!tt_read_all_fd(s.fd, &b.cpu, sizeof b.cpu) || b.cpu < LEAST) return;
+    b.from = s.from;
+    b.to = s.to ? s.to : b.end;
+    b.zero_sleeps = __atomic_load_n(&s.zero_sleeps, __ATOMIC_RELAXED);
+    const char *data = (const char *)s.ring + PAGE;
+    const uint64_t end = std::min<uint64_t>(__atomic_load_n(&s.ring->data_head, __ATOMIC_ACQUIRE), RING);
+    struct { perf_event_header h; uint64_t pc; } e;
+    b.pc.reserve(end / sizeof e);
+    for (uint64_t at = 0; at + sizeof e <= end; at += e.h.size) {
+        memcpy(&e, data + at, sizeof e);
+        if (e.h.size < sizeof e.h) break;
+        if (e.h.type == PERF_RECORD_SAMPLE) b.pc.push_back((uintptr_t)e.pc);
+        else b.gaps = true;
+    }
+    b.gaps |= end + sizeof e > RING;
+    b.sampled = true;
+}
+__attribute__((format(printf, 4, 5))) void append(char *out, size_t size, size_t &n, const char *format, ...)
+{
+    va_list v;
+    va_start(v, format);
+    if (n < size) n += (size_t)vsnprintf(out + n, size - n, format, v);
+    va_end(v);
+}
+/* "82968 "Logic" from 14.1 to 60.1 ms into the frame of 60.1 ms (44.8 ms on the CPU) was in: game.exe 71 % (+0x3e0e600 40 %, ...), Titania 9 %
+ * (tt_HeapAlloc 6 %), kernel 8 %; SleepEx(0) 0 x; the process read 12.3 MB, 8.1 MB from the disk". Of a program's module the
+ * three places with the most samples are named, by block of 512 bytes, about the size of a function; of Titania the functions */
+__attribute__((noinline)) void put_late_part(char *out, size_t size, late_part &b)
+{
+    constexpr uintptr_t BLOCK = 0x200;
+    struct group { char name[64]; uintptr_t start; size_t first, n; } g[24];   /* first: of its samples */
+    struct place { uintptr_t at; size_t n; };
+    const size_t all = std::max<size_t>(b.pc.size(), (size_t)((b.cpu + MS / 2) / MS));
+    size_t n = 0, groups = 0, others = 0;
+    out[0] = 0;
+    auto percent = [all](size_t part) { return (unsigned)((part * 100 + all / 2) / all); };
+    if (b.tid && __atomic_load_n(&refused, __ATOMIC_RELAXED) <= 0) {
+        append(out, size, n, "%s", b.name);
+        if (!b.in_chain) append(out, size, n, " (not in the chain above)");
+        if (!b.sampled) append(out, size, n, " computed most, but there are too few samples of it");
+    }
+    if (b.sampled) {
+        std::sort(b.pc.begin(), b.pc.end());
+        for (size_t i = 0; i < b.pc.size();) {
+            const uintptr_t pc = b.pc[i];
+            uintptr_t end = pc + 1;
+            group x = { "code in no module", 0, i, 0 };   /* (made at run time: by the program, or by Titania) */
+            dl_find_object lib;
+            char text[1024];
+            if (tt_code_is_titania((void *)pc)) { strcpy(x.name, "Titania"); x.start = (uintptr_t)__executable_start; end = (uintptr_t)etext; }
+            else if (const tt::module_loc m = tt::locate_module_by_addr((void *)pc); m.found) { snprintf(x.name, sizeof x.name, "%s%.50s", m.builtin ? "Titania's " : "", m.name); x.start = (uintptr_t)m.base; end = x.start + m.size; }
+            else if (library(pc, &lib)) { snprintf(x.name, sizeof x.name, "%.50s", library_name(lib, text)); end = (uintptr_t)lib.dlfo_map_end; }
+            const size_t to = std::max(i + 1, (size_t)(std::lower_bound(b.pc.begin(), b.pc.end(), end) - b.pc.begin()));
+            x.n = to - i;
+            i = to;
+            group *same = x.start ? g + groups : std::find_if(g, g + groups, [&](const group &y) { return !strcmp(x.name, y.name); });
+            if (same < g + groups) same->n += x.n;
+            else if (groups < std::size(g) - 1) g[groups++] = x;
+            else others += x.n;
+        }
+        if (all > b.pc.size()) {
+            g[groups++] = { "kernel", 0, 0, all - b.pc.size() };
+            if (b.gaps) strcpy(g[groups - 1].name, "kernel, or not sampled");
+        }
+        std::sort(g, g + groups, [](const group &x, const group &y) { return x.n > y.n; });
+        append(out, size, n, " from %.1f to %.1f ms into the frame of %.1f ms (%.1f ms on the CPU) was in: ",
+               (double)(b.from - b.frame) / MS, (double)(b.to - b.frame) / MS, (double)(b.end - b.frame) / MS, (double)b.cpu / MS);
+        const char *sep = "";
+        for (size_t i = 0; i < groups; i++) {
+            const group &x = g[i];
+            if (i >= 8 || (i && !percent(x.n))) { others += x.n; continue; }
+            append(out, size, n, "%s%s %u %%", sep, x.name, percent(x.n));
+            sep = ", ";
+            if (!x.start) continue;   /* (a driver's or the kernel's places say nothing without its file) */
+            const uintptr_t *pc = b.pc.data() + x.first;
+            const char *open = " (";
+            tt::own_function f[3];
+            const size_t functions = x.start == (uintptr_t)__executable_start ? tt::own_functions(pc, x.n, f, std::size(f)) : 0;
+            for (size_t k = 0; k < functions && percent(f[k].count) > 1; k++, open = ", ") append(out, size, n, "%s%s %u %%", open, f[k].name, percent(f[k].count));
+            if (!functions) {
+                place top[4] = {};   /* (the last one is for the sort) */
+                for (size_t k = 0; k < x.n;) {
+                    place p = { (pc[k] - x.start) & ~(BLOCK - 1), 0 };
+                    for (; k < x.n && pc[k] - x.start - p.at < BLOCK; k++) p.n++;
+                    top[3] = p;
+                    std::stable_sort(top, top + 4, [](const place &u, const place &v) { return u.n > v.n; });
+                }
+                for (size_t k = 0; k < 3 && percent(top[k].n) > 1; k++, open = ", ") append(out, size, n, "%s+%#lx %u %%", open, (unsigned long)top[k].at, percent(top[k].n));
+            }
+            if (open[0] == ',') append(out, size, n, ")");
+        }
+        if (percent(others)) append(out, size, n, "%sothers %u %%", sep, percent(others));
+        append(out, size, n, "; SleepEx(0) %u x", b.zero_sleeps);
+    }
+    if (b.read[0] + b.read[1] >= SOME) append(out, size, n, "%sthe process read %.1f MB, %.1f MB from the disk", n ? "; " : "", (double)b.read[0] / 1e6, (double)b.read[1] / 1e6);
+}
+/* all there are; when it returns, no other thread is in the middle of one either */
+void write_late_parts(void)
+{
+    static pthread_mutex_t writing = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock l(writing);
+    for (;;) {
+        late_part *b;
+        {
+            tt::ScopedLock k(late_mu);
+            if (!(b = to_write)) return;
+            to_write = b->next;
+        }
+        char line[1000];
+        if (testing("slow")) usleep(300000);
+        put_late_part(line, sizeof line, *b);
+        if (line[0]) tt_log("  %s\n", line);
+        delete b;
+    }
+}
+void *write_lines_later(void *)
+{
+    /* asks for the right to sample; not the watcher, because the first one of a system waits for all CPUs, several ms and more under
+     * load. It stays open, so that no other one does */
+    __atomic_store_n(&refused, open_samples(0, true) < 0 ? errno : 0, __ATOMIC_RELEASE);
+    for (;;) {
+        while (sem_wait(&written) && errno == EINTR) {}
+        write_late_parts();
+    }
+    return nullptr;
+}
 void *watch(void *)
 {
+    uint64_t looked = 0, look_again = 0;
     for (;;) {
-        uint64_t t = now(), next = UINT64_MAX, frame = 0;
+        uint64_t t = now(), next = t + LATE_MIN, frame = 0;
+        if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE)) {
+            const uint32_t id = __atomic_load_n(&presenting.tid, __ATOMIC_RELAXED);
+            if (p + LONG_WAIT > t) next = std::min(next, p + LONG_WAIT);
+            else if (end_for_dead(id, p) || p == looked) {}
+            else if (look(id, __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), __atomic_load_n(&presenting.again, __ATOMIC_RELAXED), p)) looked = p;
+            else next = std::min(next, t + MS);
+        }
+        bool over = true;   /* the late frame, and what is written about it */
         {
             tt::ScopedLock l(mu);
             for (chain &c : chains) {
+                if (late.frame && (c.last == late.frame || c.line_from == late.frame)) over = false;
                 if (!c.key || c.frames < WARM_UP || c.watched == c.last) continue;
                 uint64_t due = c.last + std::max(LATE_MIN, median(c.usual, c.frames) * 1500);
-                if (due <= t) c.watched = frame = c.last;
-                else next = std::min(next, due);
+                if (due > t) { next = std::min(next, due); continue; }
+                c.watched = c.last;
+                if (c.last != late.frame) frame = c.last;   /* (else another swapchain of the same presents) */
             }
         }
         if (frame) {
-            tt::ScopedLock l(late_mu);
-            late.n = read_clocks(late.t);
-            late.at = now();
+            forget_samples();
+            uint64_t read[2];
+            n_seen = read_clocks(seen);
+            seen_at = now();
+            read_bytes(read);
+            look_again = __atomic_load_n(&refused, __ATOMIC_ACQUIRE) ? 0 : seen_at + MS;   /* (who is busy now, not who was in the frame so far) */
+            tt::ScopedLock l(late_mu);   /* (only now: the presenting thread may be waiting for it) */
+            memcpy(late.t, seen, n_seen * sizeof *seen);
+            memcpy(late.read, read, sizeof read);
+            late.n = n_seen;
+            late.at = seen_at;
             late.frame = frame;
         } else {
-            if (next == UINT64_MAX) next = t + LATE_MIN;   /* (nothing new yet) */
+            if (over) {
+                if (late.frame) forget_samples();
+                __atomic_store_n(&late.frame, 0, __ATOMIC_RELAXED);
+                look_again = 0;
+            } else if (look_again && t >= late.at + SAMPLE_FOR) {
+                for (sampled &s : samples) if (s.ring && !ioctl(s.fd, PERF_EVENT_IOC_DISABLE, 0)) __atomic_store_n(&s.to, now(), __ATOMIC_RELAXED);
+                look_again = 0;
+            } else if (look_again && t >= look_again) { sample_busy(); look_again = now() + LATE_MIN; }
+            if (look_again) next = std::min(next, look_again);
             timespec ts = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
         }
@@ -239,17 +622,28 @@ void start_watch(void)
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 64 << 10);
+    sem_init(&written, 0, 0);
     pthread_create(&t, &a, watch, nullptr);   /* (without it the lines have no CPU times) */
+    pthread_create(&t, &a, write_lines_later, nullptr);
     pthread_attr_destroy(&a);
 }
-bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)   /* the last long one, if it ended in [from, to] */
+/* the longest one that ended in [from, to]. Only its part in there counts, and is what *out has: before that it held nobody up */
+bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)
 {
-    const waited &w = waits[id % SLOTS];
-    if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) return false;
-    *out = w;
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&w.tid, __ATOMIC_RELAXED) == id && w.to == out->to && out->to > from && out->to <= to;
+    bool has = false;
+    for (const waited &w : waits[id % SLOTS]) {
+        if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) continue;
+        waited v = w;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&w.tid, __ATOMIC_RELAXED) != id || w.to != v.to || v.to > to) continue;
+        v.from = std::max(v.from, from);
+        if (v.to < v.from + LONG_WAIT || (has && v.to - v.from <= out->to - out->from)) continue;
+        *out = v;
+        has = true;
+    }
+    return has;
 }
+bool gone(uint32_t id) { return syscall(SYS_tgkill, getpid(), id, 0) == -1 && errno == ESRCH; }
 /* `5 "Render thread"`: the name the program gave it (asked for as a program would), or Linux's */
 int put_name(char *out, size_t size, uint32_t id)
 {
@@ -281,10 +675,10 @@ int put_wait(char *out, size_t size, const waited &w)
     if (w.at) tt_code_name(w.at, at, sizeof at);
     return snprintf(out, size, "waited %.1f ms for %s%s%s", (double)(w.to - w.from) / MS, w.what, at[0] ? " at " : "", at);
 }
-/* What the threads did in the frame [from, to) that `who` presented: who woke the presenting thread from its last long wait,
+/* What the threads did in the frame [from, to) that `who` presented: who woke the presenting thread from its longest wait,
  * who woke that one, and so on, back to the thread that held the frame up; and the CPU time since the frame became late, of
  * those and of the three busiest */
-void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to)
+void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t to, late_part &busiest)
 {
     struct { uint32_t tid; bool has; waited w; uint64_t cpu; } t[8] = {};
     unsigned chained = 0, all;
@@ -300,25 +694,36 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
     {
         tt::ScopedLock l(late_mu);
         if (late.frame == from) {
-            unsigned n = read_clocks(at_end), hint = 0;
+            unsigned n = read_clocks(at_end);
             span = now() - late.at;
+            read_bytes(busiest.read);
+            for (int i = 0; i < 2; i++) busiest.read[i] -= std::min(busiest.read[i], late.read[i]);
+            since(at_end, n, late.t, late.n);
             used top[3] = {};
             for (unsigned i = 0; i < n; i++) {
-                used &u = at_end[i];   /* (both lists have the threads in the order in which they were made) */
-                for (unsigned k = 0; k < late.n; k++, hint++) {
-                    if (hint >= late.n) hint = 0;
-                    if (late.t[hint].tid == u.tid) { u.ns -= std::min(u.ns, late.t[hint].ns); break; }
-                }
+                used &u = at_end[i];
                 bool listed = false;
                 for (unsigned k = 0; k < chained; k++) if (t[k].tid == u.tid) { t[k].cpu = u.ns; listed = true; }
                 if (listed || u.ns * 10 < span) continue;
                 for (used &b : top) if (u.ns > b.ns) std::swap(b, u);
             }
             for (const used &b : top) if (b.tid) { t[all].tid = b.tid; t[all].cpu = b.ns; t[all].has = wait_of(b.tid, from, to, &t[all].w); all++; }
+            /* the one of the chain that computed, unless that was nothing to speak of: then the busiest of all */
+            unsigned most = 0;
+            for (unsigned i = 0; i < all; i++) if (t[i].cpu > t[most].cpu && (i < chained || t[most].cpu * 4 < span)) most = i;
+            if (t[most].cpu >= LEAST) {
+                busiest.tid = t[most].tid;
+                busiest.in_chain = most < chained;
+                for (const sampled &s : samples) if (s.ring && s.tid == busiest.tid) copy_samples(s, busiest);
+            }
         }
     }
+    /* what is kept free for an entry. Bug: 200, and with thread IDs of 7 digits it wrote behind the end */
+    constexpr size_t ENTRY = 256, NAME = 63;   /* the longest name of a thread and of a module */
+    static_assert(sizeof ", woken by 4194304 \"\", which waited 1000000.0 ms for one of several objects at +0x12345678" + 2 * NAME <= ENTRY &&
+                  sizeof ", 4194304 \"\" 1000000.0 ms (waited 1000000.0 ms for one of several objects at +0x12345678)" + 2 * NAME <= ENTRY);
     size_t n = 0;
-    auto room = [&] { return n + 200 < size; };
+    auto room = [&] { return n + ENTRY < size; };
     for (unsigned i = 0; i < chained && room(); i++) {
         n += (size_t)snprintf(out + n, size - n, i ? ", woken by " : "thread ");
         n += (size_t)put_name(out + n, size - n, t[i].tid);
@@ -328,14 +733,29 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
     if (!span) return;
     n += (size_t)snprintf(out + n, size - n, "; on the CPU in the last %.1f ms:", (double)span / MS);
     for (unsigned i = 0; i < all && room(); i++) {
+        if (std::any_of(t, t + i, [&](const auto &x) { return x.tid == t[i].tid; })) continue;   /* (the chain came back to it) */
         n += (size_t)snprintf(out + n, size - n, i ? ", " : " ");
         n += (size_t)put_name(out + n, size - n, t[i].tid);
-        n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);
+        n += t[i].cpu || !gone(t[i].tid) ? (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS) : (size_t)snprintf(out + n, size - n, " (ended)");
         if (i < chained || !t[i].has) continue;
         n += (size_t)snprintf(out + n, size - n, " (");
         n += (size_t)put_wait(out + n, size - n, t[i].w);
         n += (size_t)snprintf(out + n, size - n, ")");
     }
+}
+
+/* once: there will be no such lines, and what can be done about it */
+void say_refused(void)
+{
+    static bool said;
+    const int e = __atomic_load_n(&refused, __ATOMIC_RELAXED);
+    if (e <= 0 || __atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
+    int level = 0;
+    if (FILE *f = fopen("/proc/sys/kernel/perf_event_paranoid", "re")) { if (fscanf(f, "%d", &level) != 1) level = 0; fclose(f); }
+    char why[160];
+    if (level > 2) snprintf(why, sizeof why, "kernel.perf_event_paranoid is %d; \"sudo sysctl kernel.perf_event_paranoid=2\" allows it until the PC is restarted", level);
+    else strcpy(why, "a sandbox or container forbids it, or this kernel is built without it");
+    tt_log("  where a busy thread was is not known: the kernel refuses perf_event_open (%s): %s\n", strerror(e), why);
 }
 
 /* the present that began at `from` and returned at t ended a frame of this swapchain; vk: the caller of the Vulkan one.
@@ -415,10 +835,10 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
 }
 /* the lines of the frames that this thread's present ended at t, once all its swapchains are done: writing them belongs to the
  * next frame of each (bug: with two swapchains in one present the first one's lines counted twice for the second) */
-void write_lines(uint64_t t)
+void write_lines(uint64_t t, uint64_t present)
 {
     for (chain &c : chains) {
-        char line[1300], more[200], summary[1300], threads[1500];
+        char line[1300], more[200], summary[1300], threads[1500], in[sizeof stuck.text] = "";
         uint32_t who = tid();
         uint64_t from;
         {
@@ -430,9 +850,29 @@ void write_lines(uint64_t t)
         }
         if (line[0]) {
             threads[0] = 0;
-            put_threads(threads, sizeof threads, who, from, t);   /* (first: a slow log must not delay it) */
+            late_part *busiest = new late_part {};
+            busiest->frame = from; busiest->end = t;
+            put_threads(threads, sizeof threads, who, from, t, *busiest);   /* (first: a slow log must not delay it) */
+            { tt::ScopedLock l(mu); c.line_from = 0; }
+            if (busiest->tid) put_name(busiest->name, sizeof busiest->name, busiest->tid);
+            {
+                tt::ScopedLock l(late_mu);
+                if (stuck.from == present) memcpy(in, stuck.text, sizeof in);
+            }
             tt_log("%s", line);
             tt_log("  in that frame: %s%s\n", threads, more);
+            if (in[0]) tt_log("%s\n", in);
+            say_refused();
+            if (!busiest->tid && busiest->read[0] + busiest->read[1] < SOME) delete busiest;
+            else {
+                {
+                    tt::ScopedLock l(late_mu);
+                    late_part **last = &to_write;
+                    while (*last) last = &(*last)->next;
+                    *last = busiest;
+                }
+                sem_post(&written);
+            }
         }
         if (summary[0]) tt_log("%s\n", summary);
     }
@@ -442,6 +882,7 @@ void destroyed(uint64_t key)
 {
     char summary[1300];
     summary[0] = 0;
+    write_late_parts();   /* (the program may end now) */
     {
         tt::ScopedLock l(mu);
         chain *c = key ? find(key) : nullptr;
@@ -479,7 +920,7 @@ __attribute__((noinline)) void note_wait(const void *word, const char *what, uin
     }
     uint64_t by = __atomic_load_n(&wakers[(uintptr_t)word / 4 % SLOTS], __ATOMIC_RELAXED);
     uint32_t id = tid();
-    waited &w = waits[id % SLOTS];
+    waited &w = waits[id % SLOTS][nth_wait++ % std::size(waits[0])];
     __atomic_store_n(&w.tid, 0, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     w.by = woken && (uint32_t)(by >> 32) == (uint32_t)(uintptr_t)word ? (uint32_t)by : 0;
@@ -495,6 +936,7 @@ template <int cause> long timed_wait(long nr, long a, long op, long v, long ts, 
     if (presents) spend(cause, from);
     if (to - from >= LONG_WAIT) {
         const char *what = cause == TT_FRAME_PRESENT ? "the compositor" : tt_waited_for((const void *)a);
+        if (what && !what[0]) what = r >= 0 ? "a wake" : e == ETIMEDOUT ? "time" : "time or a wake";   /* (a signal ended it) */
         /* 2: a lock with waiters; a bit set: an SRW lock's readers or writers */
         if (!what) what = nr == SYS_futex && (v == 2 || ((op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET && (uint32_t)v3 != FUTEX_BITSET_MATCH_ANY)) ? "a lock" : "I/O or a vblank";
         note_wait((const void *)a, what, from, to, r == 0, __builtin_frame_address(0));
@@ -542,6 +984,14 @@ TIMED(vkWaitForPresentKHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, uint64
 TIMED(vkWaitForPresent2KHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi), (d, s, wi))
 TIMED(vkAllocateMemory, TT_FRAME_MEMORY, (VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out), (d, ai, a, out))
 
+/* TITANIA_FRAME_TEST (tests): "busy": a present computes for 10 ms before it waits; "own": it calls a host library that waits.
+ * "refuse": the kernel does not let us sample; "slow": writing a line takes 300 ms */
+void test_present(void)
+{
+    if (testing("busy")) for (uint64_t t = now(); now() - t < 10 * MS;) {}
+    if (testing("own")) if (auto wait = (void (*)(void))dlsym(RTLD_DEFAULT, "frame_trace_own_wait")) wait();
+}
+
 VkResult (WINAPI *plain_vkQueuePresentKHR)(VkQueue q, const VkPresentInfoKHR *pi);
 WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
@@ -552,12 +1002,15 @@ WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
     uint32_t n = pi && tt_probe_read_val(pi, &info, &st) ? std::min<uint32_t>(info.swapchainCount, 8) : 0;
     if (n && tt_probe_read_range(info.pSwapchains, n * sizeof *sc, &st)) memcpy(sc, info.pSwapchains, n * sizeof *sc);
     else n = 0;
+    const bool mine = begin_present(from, __builtin_frame_address(0));
+    test_present();
     VkResult r = plain_vkQueuePresentKHR(q, pi);
+    end_present(mine);
     if (r < 0) return r;
     const uint64_t t = now();
     bool lines = false;
     for (uint32_t i = 0; i < n; i++) lines |= presented((uint64_t)sc[i], from, t, __builtin_return_address(0));
-    if (lines) write_lines(t);
+    if (lines) write_lines(t, from);
     return r;
 }
 void (WINAPI *plain_vkDestroySwapchainKHR)(VkDevice d, VkSwapchainKHR s, const VkAllocationCallbacks *a);
@@ -575,9 +1028,11 @@ unsigned (*plain_eglSwapBuffers)(void *dpy, void *surf);
 unsigned timed_eglSwapBuffers(void *dpy, void *surf)
 {
     uint64_t from = now();
+    const bool mine = begin_present(from, __builtin_frame_address(0));
     unsigned ok = plain_eglSwapBuffers(dpy, surf);
+    end_present(mine);
     const uint64_t t = now();
-    if (ok && presented((uint64_t)(uintptr_t)surf, from, t, nullptr)) write_lines(t);
+    if (ok && presented((uint64_t)(uintptr_t)surf, from, t, nullptr)) write_lines(t, from);
     return ok;
 }
 
@@ -598,6 +1053,11 @@ template <size_t N> void *swapped(const swap (&swaps)[N], const char *name, void
 }
 
 __attribute__((noinline, cold)) void tt_frame_count(tt_frame_call what) { __atomic_fetch_add(&call_counts[what].n, 1, __ATOMIC_RELAXED); }
+__attribute__((noinline, cold)) void tt_frame_zero_sleep(void)
+{
+    const uint32_t id = tid();
+    for (sampled &s : samples) if (__atomic_load_n(&s.tid, __ATOMIC_RELAXED) == id) __atomic_fetch_add(&s.zero_sleeps, 1, __ATOMIC_RELAXED);
+}
 void *tt_frame_vk(const char *name, void *fn) { return swapped(vk_swaps, name, fn); }
 void *tt_frame_gl(const char *name, void *fn) { return swapped(gl_swaps, name, fn); }
 void tt_frame_trace_init(void)

@@ -243,7 +243,8 @@ template <class C> HRESULT path_from_url(const C *url, std::basic_string<C> &res
  * The engine works on UTF-16. The A exports widen each byte to one code unit and narrow the result
  * back (bytes_to_w/w_to_bytes), so they are byte-exact: an ANSI escape is one "%XX" per byte, which
  * with Titania's UTF-8 ANSI code page is the UTF-8 percent-encoding, and a byte that is not valid
- * UTF-8 survives unchanged (a round trip through the code page would replace it). */
+ * UTF-8 survives unchanged (a round trip through the code page would replace it). UrlEscapeA alone goes
+ * through the code page, as on Windows. */
 enum : DWORD {
     F_ESCAPE_PERCENT = 0x1000, F_ESCAPE_SEGMENT_ONLY = 0x2000, F_FILE_USE_PATHURL = 0x10000, F_AS_UTF8 = 0x40000,
     F_ESCAPE_ASCII_URI_COMPONENT = 0x80000, F_UNESCAPE_INPLACE = 0x100000, F_DONT_ESCAPE_EXTRA_INFO = 0x2000000,
@@ -819,7 +820,15 @@ template <class C> static BOOL url_is(const C *u, int what)
     case URLIS_NOHISTORY_: return s >= 0 && ((opaque(s) && s != S_MAILTO) || s == S_RES);
     case URLIS_FILEURL_: return s == S_FILE;
     case URLIS_APPLIABLE_: return FALSE;   /* Win11 26100 kernelbase!UrlIs returns FALSE for URLIS_APPLIABLE */
-    case URLIS_DIRECTORY_: { size_t n = slen(u); return n && is_slash(u[n - 1]); }
+    case URLIS_DIRECTORY_: {
+        size_t n = slen(u);
+        if (n && is_slash(u[n - 1])) return TRUE;
+        if (!has_host(s) || s == S_FILE) return FALSE;
+        const C *h = schr(u, ':') + 1;   /* a host alone is the site's root folder */
+        if (!is_slash(h[0]) || !is_slash(h[1])) return FALSE;
+        for (h += 2; *h; h++) if (is_slash(*h) || *h == '?' || *h == '#') return FALSE;
+        return TRUE;
+    }
     case URLIS_HASQUERY_: return schr(u, '?') != nullptr;
     }
     return FALSE;
@@ -944,8 +953,8 @@ static WINAPI HRESULT tt_UrlEscapeA(const char *url, char *out, DWORD *len, DWOR
     if (*len > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (flags & F_AS_UTF8) return E_NOTIMPL;   /* W only */
     wstr r;
-    escape_into(bytes_to_w(url).c_str(), flags, r);
-    return copy_out(w_to_bytes(r), out, len);
+    escape_into(to_w(url).c_str(), flags, r);   /* through the code page: 0x80 is U+20AC and stays (not "%80") */
+    return copy_out(to_a(r.c_str()), out, len);
 }
 /* UrlUnescape: URL_UNESCAPE_INPLACE writes over the input and ignores out and len */
 template <class C> static HRESULT url_unescape(C *url, C *out, DWORD *len, DWORD flags, bool utf8)

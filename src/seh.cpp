@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/call_site.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
@@ -2407,23 +2408,12 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     tt_exit_process((int)rec->ExceptionCode);
 }
 
-/* a return address: the instruction before v is a call (E8 rel32, or FF /2 with any operand form) */
+/* a return address: the instruction before v is a call */
 static bool after_call(DWORD64 v)
 {
     uint8_t b[8];   /* b[j]: the byte at v - 8 + j */
     for (int j = 0; j < 8; j += 2) { uint16_t w; if (!tt_peek_u16((const void *)(v - 8 + j), &w)) return false; memcpy(b + j, &w, 2); }
-    if (b[3] == 0xE8) return true;
-    for (int k = 2; k <= 7; k++) {   /* FF at v - k, ModRM after it */
-        uint8_t m = b[9 - k];
-        int mod = m >> 6, rm = m & 7, len;
-        if (b[8 - k] != 0xFF || ((m >> 3) & 7) != 2) continue;
-        if (rm == 4 && mod != 3 && k < 3) continue;   /* a SIB byte would be at v */
-        if (mod == 3) len = 2;
-        else if (mod == 0) len = rm == 5 ? 6 : rm == 4 ? ((b[10 - k] & 7) == 5 ? 7 : 3) : 2;
-        else len = (mod == 1 ? 3 : 6) + (rm == 4);
-        if (len == k) return true;
-    }
-    return false;
+    return tt::call_before(b + 8);
 }
 /* the guard that takes an exception whose phase-1 walk reached host code at rsp, at dispatcher nesting level: only the
  * innermost guard of this stack set at that nesting whose call is below it, when its filter accepts, the host frames

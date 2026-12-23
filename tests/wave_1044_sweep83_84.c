@@ -268,11 +268,12 @@ static void test_storage(void)
         if (lb) ILockBytes_Release(lb);
         return;
     }
-    /* renaming a missing element to "" is FILENOTFOUND; an empty name: a storage yes, a stream no */
+    /* renaming a missing element to "" is FILENOTFOUND; an empty name is a name: the stream is refused
+     * because the storage has it (Windows 11, wave_1044:274) */
     CHECK(IStorage_RenameElement(stg, L"nope", L"") == STG_E_FILENOTFOUND, "RenameElement(missing, '')");
     CHECK(IStorage_CreateStorage(stg, L"", RW_EX | STGM_CREATE, 0, 0, &sub) == S_OK && sub, "CreateStorage('')");
     if (sub) IStorage_Release(sub);
-    CHECK(IStorage_CreateStream(stg, L"", RW_EX | STGM_CREATE, 0, 0, &st) == STG_E_INVALIDNAME, "CreateStream('')");
+    CHECK(IStorage_CreateStream(stg, L"", RW_EX | STGM_CREATE, 0, 0, &st) == STG_E_FILEALREADYEXISTS, "CreateStream('')");
 
     IPropertySetStorage *pss = NULL;
     IPropertyStorage *ps = NULL;

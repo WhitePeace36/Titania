@@ -184,6 +184,15 @@ recurring across new code:
        Not seen: an entry declared before the member that holds the lock, a pop()
        after the unlock, a std::optional entry, an entry in a base class, entries
        pushed to tt_unwind_locks by hand.
+ 42. vk32-rep-string-op:
+       Disassembles the i386 `vulkan.o` (`<obj>32/`) and flags `rep movs`/`rep stos` in the
+       32-bit Vulkan converter (`vk32_*`): 30 cycles for a member of 4 bytes, and an
+       instruction count sees one instruction.
+ 43. test-hook-number-twice:
+       Flags a number of a test hook (`tt_Titania*`, `if (op == 52) return ...;`) that is
+       asked for again after the branch that has already returned for it: two branches of
+       work took the same free number, and the second meaning is never reached.
+       (Twice in a `switch` does not compile.)
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -330,7 +339,64 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetRawInputBuffer",
         "tt_GetRawInputData",
     ),
+    "msvcrt.o": (
+        "tt_memcmp",
+        "tt_memchr",
+        "tt_m_floor",
+        "tt_m_floorf",
+        "tt_m_ceil",
+        "tt_m_ceilf",
+        "tt_m_trunc",
+        "tt_m_truncf",
+        "tt_m_round",
+        "tt_m_roundf",
+        "tt_m_nearbyint",
+        "tt_m_nearbyintf",
+        "tt_m_rint",
+        "tt_m_rintf",
+        "ucrt_m_floor",
+        "ucrt_m_floorf",
+        "ucrt_m_ceil",
+        "ucrt_m_ceilf",
+        "ucrt_m_fabs",
+        "tt_m_sqrt",
+        "tt_m_sqrtf",
+        "tt_m_fabs",
+        "tt_m_fabsf",
+        "tt_m_copysign",
+        "tt_m_copysignf",
+        "tt_m_fmin",
+        "tt_m_fminf",
+        "tt_m_fmax",
+        "tt_m_fmaxf",
+    ),
+    "msvcrt_str.o": (
+        "tt_strlen",
+        "tt_strnlen",
+        "tt_strchr",
+        "tt_strrchr",
+        "tt_strcmp",
+        "tt_strncmp",
+        "tt_crt_wcslen",
+        "tt_wcsnlen",
+        "tt_wcscmp",
+        "tt_wcsncmp",
+        "tt_wcschr",
+        "tt_wcsrchr",
+        "tt__wcsicmp",
+        "tt__wcsnicmp",
+        "ucrt_strncmp",
+    ),
 }
+
+# Of these, the ones that must look at 16 bytes at a time (util/page_scan.h): their code has a pmovmskb. One character
+# per step cost 4 to 5 times the instructions (HOT-5).
+VECTOR_ENFORCED: Dict[str, Tuple[str, ...]] = {
+    "msvcrt.o": ("tt_memcmp", "tt_memchr"),
+    "msvcrt_str.o": XMM_ENFORCED["msvcrt_str.o"],
+}
+# check 1 goes through XMM_ENFORCED: a name that is only here would pass unseen
+assert all(set(names) <= set(XMM_ENFORCED.get(obj, ())) for obj, names in VECTOR_ENFORCED.items()), "VECTOR_ENFORCED has names XMM_ENFORCED does not"
 
 # Known pending hot-path symbols that currently spill XMM6-15 or emit a stack
 # canary on main. Reported under --strict; move each symbol into XMM_ENFORCED
@@ -635,14 +701,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             continue
         disassembled_objs += 1
 
-        # Parse .text functions -> (xmm_spill_count, has_stack_chk)
+        # Parse .text functions -> (xmm_spill_count, has_stack_chk, has_pmovmskb)
         # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
-        sym_stats: Dict[str, Tuple[int, bool]] = {}
-        cold_sym_stats: Dict[str, Tuple[int, bool]] = {}
+        sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
+        cold_sym_stats: Dict[str, Tuple[int, bool, bool]] = {}
         cur_sym: Optional[str] = None
         cur_sec = ""
         spills = 0
         has_chk = False
+        has_vec = False
 
         def _flush():
             if cur_sym is None or cur_sym.startswith(".L"):
@@ -653,13 +720,13 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = sym_stats.get(canon)
-                sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
             elif cur_sec == ".text.unlikely" or cur_sec.startswith(".text.unlikely."):
                 if ".cold" in cur_sym or ".part" in cur_sym:
                     return
                 canon = _canonical_sym_name(cur_sym)
                 prev = cold_sym_stats.get(canon)
-                cold_sym_stats[canon] = (spills, has_chk) if prev is None else (max(prev[0], spills), prev[1] or has_chk)
+                cold_sym_stats[canon] = (spills, has_chk, has_vec) if prev is None else (max(prev[0], spills), prev[1] or has_chk, prev[2] and has_vec)
 
         for line in proc.stdout.splitlines():
             if line.startswith("Disassembly of section "):
@@ -673,6 +740,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 cur_sym = m.group(1)
                 spills = 0
                 has_chk = False
+                has_vec = False
                 continue
             if cur_sym is None:
                 continue
@@ -680,9 +748,11 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 spills += 1
             if "__stack_chk_fail" in line:
                 has_chk = True
+            if "pmovmskb" in line:
+                has_vec = True
         _flush()
 
-        def _lookup(target: str) -> Optional[Tuple[int, bool]]:
+        def _lookup(target: str) -> Optional[Tuple[int, bool, bool]]:
             for tbl in (sym_stats, cold_sym_stats):
                 if target in tbl:
                     return tbl[target]
@@ -707,7 +777,15 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                         message=f"enforced hot symbol `{sym}` not found in `{rel_obj}` (renamed, moved, or cloned?)",
                     ))
                 continue
-            n_spills, chk = st
+            n_spills, chk, vec = st
+            if not vec and sym in VECTOR_ENFORCED.get(obj_name, ()):
+                findings.append(Finding(
+                    check="xmm-spills-and-canary",
+                    path=rel_obj,
+                    line=0,
+                    key=f"{obj_name}:{sym}:vector",
+                    message=f"hot WINAPI symbol `{sym}` goes one character at a time (no pmovmskb)",
+                ))
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -731,7 +809,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 if not allow_missing:
                     notes.append(f"xmm-spills-and-canary: pending baseline symbol `{obj_name}:{sym}` not found in `{rel_obj}` (moved or renamed?)")
                 continue
-            n_spills, chk = st
+            n_spills, chk, _ = st
             if n_spills > 0 or chk:
                 parts = []
                 if n_spills > 0:
@@ -759,6 +837,41 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             message=f"--obj `{obj_dir}` contained 0 valid x86_64 .o files to inspect",
         ))
     return findings, notes
+
+
+# ---------------------------------------------------------------------------
+# Check 42: string instructions in the 32-bit Vulkan converter
+# ---------------------------------------------------------------------------
+
+# the functions that convert; every other `vk32_*` function is looked at too
+VK32_CONVERTERS = ("vk32_in_d", "vk32_conv_in", "vk32_conv_out", "vk32_conv_to_win")
+_REP_RE = re.compile(r"\brep[nz]* (?:movs|stos)")
+
+
+def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
+    check = "vk32-rep-string-op"
+    path = os.path.join(os.path.normpath(obj_dir) + "32", "vulkan.o")
+    objdump = shutil.which("objdump")
+    if not os.path.isfile(path) or not objdump:
+        return [], [f"{check}: skipped, no {path if objdump else 'objdump'}"]
+    proc = subprocess.run([objdump, "-d", "-C", "--no-show-raw-insn", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", env=dict(os.environ, LC_ALL="C"), check=False)
+    if proc.returncode != 0:
+        return [Finding(check, path, 0, "objdump-failed", f"objdump failed on {path}: {proc.stderr.strip()}")], []
+    found: Dict[str, int] = {}
+    sym = ""
+    for line in proc.stdout.splitlines():
+        m = _OBJ_HDR_RE.match(line)
+        if m:   # a local label (.L12) does not end the function
+            if not m.group(1).startswith(".L"):
+                sym = _canonical_sym_name(m.group(1))
+                if sym.startswith("vk32_"):
+                    found.setdefault(sym, 0)
+        elif sym in found and _REP_RE.search(line):
+            found[sym] += 1
+    out = [Finding(check, path, 0, f"{f}:missing", f"`{f}` not found in `{path}` (renamed or inlined?)") for f in VK32_CONVERTERS if f not in found]
+    out += [Finding(check, path, 0, f, f"`{f}` has {n} `rep movs`/`rep stos` (use vk32_copy/vk32_clear)") for f, n in sorted(found.items()) if n]
+    return out, []
 
 
 # ---------------------------------------------------------------------------
@@ -1576,6 +1689,65 @@ def check_unwind_entry_outlives_undo(files: Sequence[Tuple[str, str]], cache: "C
 # ---------------------------------------------------------------------------
 
 _ANON_NS_RE = re.compile(r"\bnamespace\s*\{")
+_HOOK_IF_RE = re.compile(r"\bif\s*\(")
+
+
+def check_test_hook_number_twice(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    """A merge keeps both sides' `if (op == N) return ...;`: it compiles, and the later one is dead."""
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if "tt_Titania" not in cache.raw(rel):
+            continue
+        code = cache.stripped_no_strings(rel)
+        for fm in re.finditer(r"\btt_Titania\w+(?=\s*\()", code):
+            sig = _extract_balanced_parens(code, code.index("(", fm.end()))
+            bm = re.compile(r"\s*\{").match(code, sig)
+            if not bm:   # a declaration, a call or an export row
+                continue
+            end = _extract_balanced_braces(code, bm.end() - 1)
+            for param in re.findall(r"\b(?:int|UINT|DWORD|ULONG|LONG|unsigned)\s+(\w+)\s*(?=[,)])", code[fm.end():sig]):
+                number = re.compile(r"\b" + param + r"\s*==\s*(0[xX][0-9a-fA-F]+|\d+)")
+                taken: Dict[int, int] = {}   # number -> line of the branch that returns for it
+                pos = bm.end()
+                while True:
+                    im = _HOOK_IF_RE.search(code, pos, end)
+                    upto = im.start() if im else end
+                    for nm in number.finditer(code, pos, upto):   # (in no condition of its own: `d = op == 1 ? a : b`)
+                        _hook_number_again(findings, rel, code, fm.group(0), nm, taken)
+                    if not im:
+                        break
+                    stop = _extract_balanced_parens(code, im.end() - 1)
+                    asked = list(number.finditer(code, im.end(), stop))
+                    for nm in asked:
+                        _hook_number_again(findings, rel, code, fm.group(0), nm, taken)
+                    body = re.compile(r"\s*(\{)?").match(code, stop)
+                    if body.group(1):
+                        after = _extract_balanced_braces(code, body.end() - 1)
+                        returns = re.search(r"\breturn\b[^;]*;\s*\}$", code[body.end() - 1:after])
+                    else:
+                        after = code.index(";", stop) + 1
+                        returns = re.match(r"return\b", code[body.end():])
+                    if asked and returns and "&&" not in code[im.end():stop]:
+                        for nm in asked:
+                            taken.setdefault(int(nm.group(1), 0), _line_no(code, nm.start()))
+                        pos = after
+                    else:
+                        pos = stop
+    return findings
+
+
+def _hook_number_again(findings: List[Finding], rel: str, code: str, func: str, nm: re.Match, taken: Dict[int, int]) -> None:
+    n = int(nm.group(1), 0)
+    if n in taken:
+        findings.append(Finding(
+            check="test-hook-number-twice",
+            path=rel,
+            line=_line_no(code, nm.start()),
+            key=f"{func}:{n:#x}" if n > 0xFFFF else f"{func}:{n}",
+            message=f"`{func}` has returned for number {nm.group(1)} at line {taken[n]}: this one is never reached, take a free number",
+        ))
+
+
 _ANON_CLASS_RE = re.compile(
     r"\b(?:struct|class)\s+(?:(?:(?:alignas|__attribute__)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\[\[[^\]]*\]\])\s*)*"
     r"([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*([^{;]*))?\{")
@@ -4583,6 +4755,9 @@ def run_audit(
         xmm_findings, xmm_notes = check_xmm_and_canary(obj_dir, explicit_obj)
         all_findings.extend(xmm_findings)
         notes.extend(xmm_notes)
+        rep_findings, rep_notes = check_vk32_rep(obj_dir)
+        all_findings.extend(rep_findings)
+        notes.extend(rep_notes)
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -4594,6 +4769,7 @@ def run_audit(
     all_findings.extend(check_no_win_linux_sched(files, cache))
     all_findings.extend(check_curl_thread_share(files, cache))
     all_findings.extend(check_unwind_entry_outlives_undo(files, cache))
+    all_findings.extend(check_test_hook_number_twice(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
     all_findings.extend(check_refguid_null_ub(files, cache))
     all_findings.extend(check_fake_ok_null_out(files, cache))
@@ -5110,6 +5286,26 @@ def run_self_test() -> int:
                'struct alignas(16) Aligned { tt_unwind_entry e; ~Aligned() { leave(1); } };\n'
                'class __attribute__((aligned(16))) Attr final { tt_unwind_entry e; ~Attr() { leave(1); } };\n'
                'struct [[gnu::packed]] Bracket { tt_unwind_entry e; ~Bracket() { leave(1); } };\n')
+        # Check 43 violations (tt_TitaniaGoodTest has every number once)
+        _write(bad_root, "src/bad_hook_number.cpp",
+               'static WINAPI LONGLONG tt_TitaniaBadTest(int op, DWORD arg)\n{\n'
+               '    if (op == 4 || op == 5) { DWORD n = op == 4 ? arg : 0; return n; }\n'
+               '    if (op == 17 && arg <= 1) return 0;\n'
+               '    if (op == 17) return 1;\n'
+               '    if (op == 52) return one(arg);\n'
+               '    if (op == 6) { two(arg); }\n'
+               '    if (op == 0x34) return two(arg);\n'
+               '    if (arg) { if (op == 5) return 2; }\n'
+               '    return op == 6 ? 3 : -1;\n}\n'
+               'static WINAPI DWORD tt_TitaniaBadGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)\n{\n'
+               '    if (only == 0x7E570008) return away(arg);\n'
+               '    if (only >= 0x7E570002) { t.held = only == 0x7E570008; return 0; }\n'
+               '    return 0;\n}\n'
+               'WINAPI int tt_TitaniaGoodTest(int op);\n'
+               'static WINAPI int tt_TitaniaGoodTest(int op)\n{\n'
+               '    if (op == 1) { if (!ready) return -1; return 1; }\n'
+               '    if (op == 2) return tt_TitaniaGoodTest(1);\n'
+               '    return -1;\n}\n')
         # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
         _write(bad_root, "src/process_thread.cpp",
                'static void bad_prio(int tid) {\n'
@@ -5530,6 +5726,12 @@ def run_self_test() -> int:
                 ("Body", 1), ("Outside", 3), ("Call", 4), ("Two", 9), ("Array", 10), ("Aligned", 11), ("Attr", 12), ("Bracket", 13)],
             f"check 41 catches a destructor that gives back while its unwind entry is listed (got {[(f.key, f.line) for f in c41]})",
         )
+        c43 = by_check.get("test-hook-number-twice", [])
+        expect(
+            [(f.key, f.line) for f in c43] == [
+                ("tt_TitaniaBadTest:52", 8), ("tt_TitaniaBadTest:5", 9), ("tt_TitaniaBadGuardTest:0x7e570008", 15)],
+            f"check 43 catches a test hook number that stands for two things (got {[(f.key, f.line) for f in c43]})",
+        )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(
             len(c10) == 4
@@ -5821,8 +6023,49 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
+            # The same for the vector rule: tt_memcmp looks at 16 bytes at a time, tt_memchr at one.
+            vec_dir = os.path.join(tmp, "obj_vec")
+            os.makedirs(vec_dir, exist_ok=True)
+            src_c = os.path.join(tmp, "syn_vec.cpp")
+            with open(src_c, "w", encoding="utf-8") as f:
+                f.write(
+                    '#include <emmintrin.h>\n'
+                    'extern "C" __attribute__((ms_abi)) int tt_memcmp(const void *a, const void *b, unsigned long long) {\n'
+                    '    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)a), _mm_loadu_si128((const __m128i *)b)));\n'
+                    '}\n'
+                    'extern "C" __attribute__((ms_abi)) const char *tt_memchr(const char *p, int c, unsigned long long n) {\n'
+                    '    for (; n; n--, p++) if (*p == (char)c) return p;\n'
+                    '    return 0;\n'
+                    '}\n'
+                )
+            p = subprocess.run(
+                [gcc, "-O2", "-c", src_c, "-o", os.path.join(vec_dir, "msvcrt.o")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            if p.returncode == 0:
+                vec_f, _ = check_xmm_and_canary(vec_dir, explicit_obj=True, allow_missing=True)
+                expect(
+                    [x.key for x in vec_f] == ["msvcrt.o:tt_memchr:vector"],
+                    f"check 1 catches a VECTOR_ENFORCED symbol without pmovmskb (got: {[x.key for x in vec_f]})",
+                )
+            else:
+                print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
         else:
             print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
+
+        # 3b. Check 42: string instructions in the i386 converter, also behind a local label, and only there
+        as32 = shutil.which("as")
+        if as32 and shutil.which("objdump"):
+            os.makedirs(os.path.join(tmp, "obj32"), exist_ok=True)
+            src_s = os.path.join(tmp, "syn_vk32.s")
+            _write(tmp, "syn_vk32.s", "vk32_in_d:\n ret\nvk32_conv_in:\n nop\n.Llater:\n rep movsb\n ret\n"
+                   "vk32_conv_out:\n rep stosl\n ret\nother:\n rep movsl\n ret\n")
+            p = subprocess.run([as32, "--32", "--keep-locals", src_s, "-o", os.path.join(tmp, "obj32", "vulkan.o")],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            keys = [f.key for f in check_vk32_rep(os.path.join(tmp, "obj"))[0]] if p.returncode == 0 else [p.stderr.strip()]
+            expect(keys == ["vk32_conv_to_win:missing", "vk32_conv_in", "vk32_conv_out"], f"check 42 finds rep movs/stos in vk32_* and a missing converter (got: {keys})")
+        else:
+            print("  [SKIP] check 42 (as/objdump unavailable)")
 
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")

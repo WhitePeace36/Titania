@@ -746,11 +746,11 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
                 if (a >= b) continue;
                 any = true;
                 if (!aa) {
-                    INT pa = (INT)ceilf(a - 0.5f), pb = (INT)ceilf(b - 0.5f);
+                    INT pa = ceil_i(a - 0.5f), pb = ceil_i(b - 0.5f);
                     for (INT px = std::max(pa, x0); px < std::min(pb, x1); px++) cov[px - x0] = 1;
                     continue;
                 }
-                INT sa = (INT)ceilf(a * 8.0f), sb = (INT)ceilf(b * 8.0f);
+                INT sa = ceil_i(a * 8.0f), sb = ceil_i(b * 8.0f);
                 if (sa >= sb) continue;
                 INT ia = sa >> 3, ib = sb >> 3;
                 REAL hstep = wsub * 0.125f;
@@ -2840,8 +2840,8 @@ static WINAPI GpStatus tt_GdipCreateFontFromLogfontA(HDC hdc, const LOGFONTA_ *l
     if (!hdc || !lf || !out) return InvalidParameter;
     LOGFONTW_ w;
     memcpy(&w, lf, offsetof(LOGFONTA_, lfFaceName));
-    for (int i = 0; i < 32; i++) w.lfFaceName[i] = (WCHAR)(unsigned char)lf->lfFaceName[i];
-    w.lfFaceName[31] = 0;
+    int n = tt_acp_to_utf16(lf->lfFaceName, (int)strnlen(lf->lfFaceName, 31), w.lfFaceName, 31);
+    w.lfFaceName[n > 0 ? n : 0] = 0;
     return tt_GdipCreateFontFromLogfontW(hdc, &w, out);
 }
 static WINAPI GpStatus tt_GdipCreateFontFromDC(HDC hdc, GpFont **out)

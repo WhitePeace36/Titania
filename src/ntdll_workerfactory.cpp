@@ -9,6 +9,7 @@
  * min/max/pending/waiting/total worker counts, pause/shutdown state, and access rights.
  */
 #include "titania.h"
+#include "util/sd_tail.h"
 #include "nt_due.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -205,6 +206,9 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
         if (proc_ref->u.process.pid) target_pid = (DWORD)proc_ref->u.process.pid;
     }
 
+    std::vector<BYTE> sd;
+    if (oa) if (NTSTATUS st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, WF_OBJ_KIND, &sd)) return st;
+
     worker_factory_obj *wf = new (std::nothrow) worker_factory_obj();
     if (!wf) return ST_NO_MEMORY;
     wf->iocp = iocp_ref.release();
@@ -223,6 +227,7 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     o->u.custom.kind = WF_OBJ_KIND;
     o->u.custom.data = wf;
     o->u.custom.destroy = wf_destroy;
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
 
     HANDLE h = tt_handle_alloc_access(o, map_wf_access(desired_access));
     if (!h) {

@@ -3041,6 +3041,7 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
     o->u.custom.kind = DCOMP_SURFACE_HANDLE_KIND;
     o->u.custom.data = st;
     o->u.custom.destroy = [](void *p) { delete (DcompSurfaceHandleState *)p; };
+    if (securityAttributes) tt_object_created(o, securityAttributes);   /* (its descriptor) */
     HANDLE h = tt_handle_alloc_sa(o, securityAttributes);
     if (!h) { tt_object_release(o); return E_OUTOFMEMORY; }
     *surfaceHandle = h;

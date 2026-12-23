@@ -9,7 +9,8 @@ both layouts from the vendored headers and emits:
 
   - vk32_structs[]: per struct its Windows/host sizes, sType and a member program
     (COPY n bytes, INLINE struct x count, PTR to struct array with a count member, PPTR to an array
-    of struct pointers, PNEXT chain), interpreted by src/vulkan32.h at run time;
+    of struct pointers, PNEXT chain, THUNK a pointer the thunk converts, ZERO a gap), interpreted by src/vulkan32.h at run time. Neighbours
+    with the same shift are one COPY; check_entries proves that every host byte is written once;
   - one stdcall thunk per command (Windows' VKAPI_CALL on x86) that converts struct parameters
     in, calls the host function (or the hand-written special), and converts outputs back.
 
@@ -22,6 +23,7 @@ usage: gen_vulkan32.py vulkan_core.h out.inc
 import os
 import re
 import sys
+from collections import namedtuple
 
 SPECIAL = {
     "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkCreateInstance", "vkDestroyInstance",
@@ -61,6 +63,10 @@ COUNT_EXCEPTIONS = {
     ("VkIndirectExecutionSetShaderInfoEXT", "pSetLayoutInfos"): "shaderCount",
     ("VkSubpassDescription2", "pResolveAttachments"): "colorAttachmentCount",
 }
+# pointers to one structure although a count precedes them: an array whose count is not found stops the build
+ONE = {("vkCmdDrawIndirectByteCount2EXT", "pCounterInfo"), ("vkGetAccelerationStructureBuildSizesKHR", "pSizeInfo"), ("vkGetDeviceFaultInfoEXT", "pFaultInfo")}
+# arrays whose count is in another parameter: the thunk converts them (kind VK32_THUNK)
+BY_THUNK = {("VkDeviceFaultInfoEXT", "pAddressInfos")}
 # discriminated unions whose arms differ in Win/Linux i386 layout or reach converting structs:
 # (parent_struct, union_member): (discriminator_member, [(enum_name, union_arm_member), ...])
 TAGGED_UNIONS = {
@@ -126,6 +132,11 @@ TAGGED_UNIONS = {
         ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_GET_CLUSTER_TEMPLATE_INDICES_NV", "pTriangleClusters"),
     ]),
 }
+# members src/vulkan32.h decides about by their offset: never joined with neighbours
+OWN_ENTRY = {
+    ("VkWriteDescriptorSet", "pBufferInfo"), ("VkWriteDescriptorSet", "pTexelBufferView"),
+    ("VkGraphicsPipelineCreateInfo", "stageCount"),
+}
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}
 BLOCKING = {
@@ -157,6 +168,43 @@ class Struct:
         self.name, self.union, self.members = name, union, members   # members: (type, ptr, name, dims, const, bits)
         self.layout = {}
         self.sidx = -1
+
+# one step of a member program; n: bytes (INLINE: elements), hbytes: host bytes it writes, own: never joined
+Entry = namedtuple("Entry", "kind woff hoff n cwoff choff aux hbytes own name")
+
+def join_entries(members, hsize):
+    """One COPY for neighbours with the same shift, and a ZERO for each alignment gap of the host's layout."""
+    out, end = [], 0
+    for e in members + [Entry("END", 0, hsize, 0, -1, -1, 0, 0, True, "")]:
+        if e.hoff > end: out.append(Entry("VK32_ZERO", 0, end, e.hoff - end, -1, -1, 0, e.hoff - end, True, "gap"))
+        p = out[-1] if out else e
+        if p.kind == e.kind == "VK32_COPY" and not p.own and not e.own and (p.woff + p.n, p.hoff + p.n) == (e.woff, e.hoff):
+            out[-1] = p._replace(n=p.n + e.n, hbytes=p.n + e.n, name=p.name.split("..")[0] + ".." + e.name)
+        elif e.kind != "END": out.append(e)
+        end = e.hoff + e.hbytes
+    return out
+
+def check_entries(struct, members, prog, hsize, wsize):
+    """prog writes every host byte exactly once, each with what its member says (gaps: zero), and a count or
+    discriminator before the entry that reads it there: src/vulkan32.h clears nothing beforehand."""
+    def written(entries):
+        m = {}
+        for e in entries:
+            if e.choff >= 0 and not all(isinstance(m.get(e.choff + b), int) for b in range(4)):
+                raise RuntimeError(f"gen_vulkan32: {struct}.{e.name} reads host offset {e.choff} before it is copied")
+            for b in range(e.hbytes):
+                if e.hoff + b in m: raise RuntimeError(f"gen_vulkan32: {struct}: host byte {e.hoff + b} is written twice")
+                m[e.hoff + b] = e.woff + b if e.kind in ("VK32_COPY", "VK32_BYTES") else "zero" if e.kind == "VK32_ZERO" else (e, b)
+        return m
+    want, got = written(members), written(prog)
+    if set(got) != set(range(hsize)): raise RuntimeError(f"gen_vulkan32: {struct}: host bytes {sorted(set(got) ^ set(range(hsize)))} are missing or outside")
+    for b in got:
+        if got[b] != want.get(b, "zero"): raise RuntimeError(f"gen_vulkan32: {struct}: host byte {b} gets {got[b]}, not {want.get(b, 'zero')}")
+    if hsize % 4 or wsize % 4: raise RuntimeError(f"gen_vulkan32: {struct}: {wsize} and {hsize} bytes are no whole 4-byte steps")
+    for e in prog:
+        if e.kind in ("VK32_COPY", "VK32_UNION") and e.n % 4: raise RuntimeError(f"gen_vulkan32: {struct}.{e.name}: {e.n} bytes are no whole 4-byte steps")
+    for e in members:
+        if e.own and e not in prog: raise RuntimeError(f"gen_vulkan32: {struct}.{e.name} lost its own entry")
 
 def main():
     core = sys.argv[1]
@@ -360,6 +408,7 @@ def main():
             else:
                 if awo[1] != aho[1]:
                     raise RuntimeError(f"gen_vulkan32: size mismatch on raw union arm {uname}.{arm_name}: win={awo[1]} host={aho[1]}")
+                if awo[1] % 4: raise RuntimeError(f"gen_vulkan32: raw union arm {uname}.{arm_name}: {awo[1]} bytes are no whole 4-byte steps")
                 union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_COPY, {awo[1]}, 0 }},   /* {parent}.{umem}.{arm_name} */")
             arm_pos += 1
         for midx, (abase, aptr, aname, adims, aconst, abits) in enumerate(ust.members):
@@ -369,23 +418,33 @@ def main():
         unions_code.append(f"    {{ {first_arm}, {arm_pos - first_arm} }},   /* {parent}.{umem} ({uname}) */")
         union_idx[(parent, umem)] = (uidx, dinfo[3][0], dinfo[4][0])
 
+    def proof(abi):
+        """the compiler compares every layout above with its own; a bit field has no offsetof, its neighbours and the size tell"""
+        for n, st in ok.items():
+            size, _, offs = st.layout[abi]
+            same = [f"sizeof({n}) == {size}"] + [f"offsetof({n}, {m[2]}) == {at[0]}" for m, at in zip(st.members, offs) if m[5] is None]
+            yield f'{"_Static_assert" if abi == "win" else "static_assert"}({" && ".join(same)}, "gen_vulkan32.py lays out {n} differently");'
     o = ["/* generated by gen/gen_vulkan32.py - do not edit */"]
+    o.append("#ifdef _WIN32   /* tests/test_vk32_layout_1440.c: the layouts of the program's side */")
+    o.extend(proof("win"))
+    o.append("#else")
+    o.extend(proof("host"))
     o.append("#define VKT_WINAPI __attribute__((stdcall))")
     o.append("static void *tt_vk_dev_dispatch(void *handle, int idx);")
-    o.append("static const vk32_union_arm vk32_union_arms[] = {")
+    o.append("static constexpr vk32_union_arm vk32_union_arms[] = {")
     o.extend(union_arms_code)
     o.append("    { 0, 0, 0, 0 }")
     o.append("};")
-    o.append("static const vk32_union vk32_unions[] = {")
+    o.append("static constexpr vk32_union vk32_unions[] = {")
     o.extend(unions_code)
     o.append("    { 0, 0 }")
     o.append("};")
     # member programs
-    o.append("static const vk32_member vk32_members[] = {")
-    starts, pos = {}, 0
+    o.append("static constexpr vk32_member vk32_members[] = {")
+    progs, pos, no_count = {}, 0, []
     for n in conv:
         st = ok[n]
-        starts[n] = pos
+        members = []
         w, h = st.layout["win"], st.layout["host"]
         prev_counts = []   # (name, win off, host off) of uint32_t *Count members so far
         prev_name, prev_count = None, None   # the previous member, and the count a pointer before took
@@ -409,35 +468,44 @@ def main():
             took = None
             cnt = 1
             for x in dims: cnt *= x
+            def entry(kind, num=4, cw=-1, ch=-1, aux=0):
+                members.append(Entry(kind, wo[0], ho[0], num, cw, ch, aux, ho[1], (n, name) in OWN_ENTRY, name))
             if name == "pNext" and ptr == 1:
-                o.append(f"    {{ VK32_PNEXT, {wo[0]}, {ho[0]}, 4, -1, -1, 0 }},   /* {n}.{name} */"); pos += 1
+                entry("VK32_PNEXT")
             elif (n, name) in union_idx:
                 uidx, dwo, dho = union_idx[(n, name)]
-                o.append(f"    {{ VK32_UNION, {wo[0]}, {ho[0]}, 0, {dwo}, {dho}, {uidx} }},   /* {n}.{name} ({t}) */"); pos += 1
+                entry("VK32_UNION", ho[1], dwo, dho, uidx)
+            elif (n, name) in BY_THUNK:
+                entry("VK32_THUNK")
             elif ptr == 1 and t in ok and needs[t]:
                 took = count_for(name)
                 cw, ch = (took[1], took[2]) if took else (-1, -1)
-                kind = "VK32_PTR" if const else "VK32_OUTPTR"
-                o.append(f"    {{ {kind}, {wo[0]}, {ho[0]}, 4, {cw}, {ch}, {ok[t].sidx} }},   /* {n}.{name} */"); pos += 1
+                entry("VK32_PTR" if const else "VK32_OUTPTR", 4, cw, ch, ok[t].sidx)
             elif ptr == 2 and t in ok and needs[t]:
                 took = count_for(name)
                 cw, ch = (took[1], took[2]) if took else (-1, -1)
-                o.append(f"    {{ VK32_PPTR, {wo[0]}, {ho[0]}, 4, {cw}, {ch}, {ok[t].sidx} }},   /* {n}.{name} */"); pos += 1
+                entry("VK32_PPTR", 4, cw, ch, ok[t].sidx)
             elif not ptr and t in ok and needs[t]:
-                o.append(f"    {{ VK32_INLINE, {wo[0]}, {ho[0]}, {cnt}, -1, -1, {ok[t].sidx} }},   /* {n}.{name} */"); pos += 1
+                entry("VK32_INLINE", cnt, aux=ok[t].sidx)
             else:
-                o.append(f"    {{ VK32_COPY, {wo[0]}, {ho[0]}, {min(wo[1], ho[1])}, -1, -1, 0 }},   /* {n}.{name} */"); pos += 1
+                if wo[1] != ho[1]: raise RuntimeError(f"gen_vulkan32: {n}.{name} is copied but its size differs")
+                entry("VK32_COPY" if ho[1] % 4 == 0 else "VK32_BYTES", ho[1])
             if not ptr and not dims and t == "uint32_t" and name.endswith("Count") and not name.startswith("max"): prev_counts.append((name, wo[0], ho[0]))   # maxFooCount is a limit
+            if ptr and not took and t in ok and needs[t] and name.endswith("s") and (n, name) not in BY_THUNK: no_count.append(f"{n}.{name}")
             prev_count = took if (ptr and took) else (prev_count if ptr and prev_count and prev_name and prev_name.startswith('p') else None)
             prev_name = name
+        prog = join_entries(members, h[0])
+        check_entries(n, members, prog, h[0], w[0])
+        progs[n] = (pos, len(prog))
+        pos += len(prog)
+        for e in prog: o.append(f"    {{ {e.kind}, {e.woff}, {e.hoff}, {e.n}, {e.cwoff}, {e.choff}, {e.aux} }},   /* {n}.{e.name} */")
     o.append("    { 0, 0, 0, 0, 0, 0, 0 }")
     o.append("};")
-    o.append("static const vk32_struct vk32_structs[] = {")
+    o.append("static constexpr vk32_struct vk32_structs[] = {")
     for n in conv:
         st = ok[n]
-        nm = sum(1 for i in range(len(st.members)) if st.layout["win"][2][i] is not None)
         stv = stype_of(st)
-        o.append(f'    {{ "{n}", {st.layout["win"][0]}, {st.layout["host"][0]}, {stv if stv else "(VkStructureType)-1"}, {starts[n]}, {nm} }},')
+        o.append(f'    {{ "{n}", {st.layout["win"][0]}, {st.layout["host"][0]}, {stv if stv else -1}, {progs[n][0]}, {progs[n][1]} }},')
     o.append("};")
     o.append(f"#define VK32_NSTRUCTS {len(conv)}")
     for n in conv: o.append(f"#define VK32_S_{n} {ok[n].sidx}")
@@ -477,25 +545,39 @@ def main():
         if name in SPECIAL:
             o.append(f"static VKT_WINAPI {ret} tt_vk_special_{name}({decl});")
             target = f"tt_vk_special_{name}"
-        pre, post, call = [], [], []
+        pre, post, call, counts = [], [], [], []
+        def count_of(k):
+            """the count parameter args[k], None if it is none. A count by pointer belongs to the program, where another thread
+            may write it any time: it is read once, the driver gets a copy of its own, and the program its answer."""
+            p, an, alloc, t, ptr, const = args[k]
+            if not re.search("Counts?$", an) or t != "uint32_t" or ptr > 1 or const: return None
+            if not ptr: return an
+            if an not in counts:
+                counts.append(an)
+                pre.append(f"    uint32_t n_{an} = {an} ? *{an} : 0;")
+                call[k] = f"{an} ? &n_{an} : NULL"
+            return f"n_{an}"
         for i, (p, an, alloc, t, ptr, const) in enumerate(args):
             if alloc: call.append("NULL"); continue
             if t in converting_unions:
                 raise RuntimeError(f"gen_vulkan32: converting union {t} passed directly to command {name}")
             if ptr == 1 and t in ok and needs[t] and name != "vkSetHdrMetadataEXT":
-                cnt = "1"
-                if i > 0:
-                    pp = args[i - 1]
-                    if pp[1].endswith("Count") and pp[3] == "uint32_t" and pp[4] == 0: cnt = pp[1]
-                    elif pp[1].endswith("Count") and pp[3] == "uint32_t" and pp[4] == 1: cnt = f"({pp[1]} ? *{pp[1]} : 0)"
-                    elif i > 1 and args[i - 2][1].endswith("Count") and args[i - 2][3] == "uint32_t" and args[i - 2][4] == 0 and pp[4] == 1 and (pp[3] in ok or pp[3].startswith("Vk")):
-                        cnt = args[i - 2][1]   # two arrays sharing one count
+                cnt = count_of(i - 1) if i > 0 else None
+                if not cnt and i > 1 and args[i - 1][4] == 1 and (args[i - 1][3] in ok or args[i - 1][3].startswith("Vk")):
+                    cnt = count_of(i - 2)   # two arrays sharing one count
+                if not cnt and any("Count" in a[1] or a[3] == "uint32_t" and a[4] and not a[5] for a in args[:i]) and (name, an) not in ONE: no_count.append(f"{name}.{an}")
+                cnt = cnt or "1"
                 pre.append(f"    void *h{i} = vk32_in(ar, {ok[t].sidx}, {an}, {cnt});")
                 call.append(f"({p.rsplit(an, 1)[0].strip()})h{i}")
                 if not const:
                     post.append(f"    vk32_out({ok[t].sidx}, {an}, h{i}, {cnt});")
             else:
                 call.append(an)
+        if name == "vkGetDeviceFaultInfoEXT":
+            aidx, infos = ok[resolve("VkDeviceFaultAddressInfoEXT")].sidx, "((VkDeviceFaultInfoEXT *)h2)->pAddressInfos"
+            n = "((VkDeviceFaultCountsEXT *)h1)->addressInfoCount"
+            pre.append(f"    if (h1 && h2) {infos} = (VkDeviceFaultAddressInfoEXT *)vk32_in(ar, {aidx}, {infos}, {n});")
+            post.append(f"    if (h1 && h2) vk32_out({aidx}, pFaultInfo->pAddressInfos, {infos}, {n});")
         guard = name not in BLOCKING and name not in SPECIAL_SELF_NS
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
@@ -539,8 +621,9 @@ def main():
         if ret == "void": o.append(f"    {target}({', '.join(call)});")
         else: o.append(f"    {ret} r = {target}({', '.join(call)});")
         if guard: o.append("    tt_nosuspend_leave();")
+        for an in counts: o.append(f"    if ({an}) *{an} = n_{an};")
         if name == "vkCreateGraphicsPipelines":
-            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const char *)pCreateInfos, createInfoCount, pPipelines);")
+            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const VkGraphicsPipelineCreateInfo *)h3, createInfoCount, pPipelines);")
         if post:
             if ret == "VkResult":
                 o.append("    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {")
@@ -551,6 +634,7 @@ def main():
         o.append("    " + free_ar.format(r="r"))
         if ret != "void": o.append("    return r;")
         o.append("}")
+    if no_count: raise RuntimeError(f"gen_vulkan32: no count found for {', '.join(no_count)}: see COUNT_EXCEPTIONS, ONE and BY_THUNK")
     o.append("")
     o.append("typedef struct { const char *name; void *thunk; void **real; void *disp; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
     o.append("static const tt_vk_func tt_vk_funcs[] = {")
@@ -561,6 +645,7 @@ def main():
         o.append(f'    {{ "{name}", (void *)tt_vk_{name}, (void **)&tt_real_{name}, {disp}, {level}, {has_dd} }},')
     o.append("};")
     o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
+    o.append("#endif")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")
     print(f"gen_vulkan32: {len(cmds)} commands ({nconv} converting), {len(conv)} converted structs "
           f"({sum(1 for n in conv if differs[n])} with different layouts), {len(unions_code)} tagged unions ({arm_pos} arms), "

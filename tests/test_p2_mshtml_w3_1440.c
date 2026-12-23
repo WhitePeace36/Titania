@@ -127,6 +127,15 @@ static void test_css_style_cascade(void)
     CHECK(doc != NULL, "style doc created");
     if (!doc) return;
 
+    IHTMLStyleSheetsCollection *sheets = NULL;
+    CHECK(IHTMLDocument2_get_styleSheets(doc, &sheets) == S_OK && sheets, "get_styleSheets S_OK");
+    if (sheets) {
+        VARIANT v; v.vt = VT_I4; v.lVal = 0;
+        CHECK(IHTMLStyleSheetsCollection_item(sheets, &v, &v) == S_OK && v.vt == VT_DISPATCH, "styleSheets.item: the result is the index");
+        VariantClear(&v);
+        IHTMLStyleSheetsCollection_Release(sheets);
+    }
+
     IHTMLElement *target = get_elem_by_id(doc, L"target");
     IHTMLElement *child = get_elem_by_id(doc, L"child");
     CHECK(target != NULL && child != NULL, "style target & child found");
@@ -671,6 +680,9 @@ static void test_dom_frames_doc_and_advise(void)
                   "missing frame item -> DISP_E_MEMBERNOTFOUND");
             VariantClear(&idx);
 
+            idx.vt = VT_I4; idx.lVal = 0;
+            CHECK(IHTMLFramesCollection2_item(frames, &idx, &idx) == S_OK && idx.vt == VT_DISPATCH, "frames.item: the result is the index");
+            VariantClear(&idx);
             idx.vt = VT_I4; idx.lVal = 0;
             CHECK(IHTMLFramesCollection2_item(frames, &idx, &res) == S_OK && res.vt == VT_DISPATCH && res.pdispVal,
                   "frame item(0) S_OK");

@@ -123,6 +123,8 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
+            *subprocess.run(["sh", os.path.join(HERE, "..", "sandbox.sh"), "--run", titania_bin], check=True, capture_output=True, text=True).stdout.split(),
+            "--unshare-net",
             "--bind", tmph, tmph,
             "--chdir", tmph,
             "--setenv", "HOME", tmph,

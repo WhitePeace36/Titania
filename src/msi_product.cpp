@@ -16,6 +16,7 @@
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/reg_list.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -42,20 +43,13 @@ typedef LONG (WINAPI *close_t)(HKEY_);
 static LONG close_key(HKEY_ h) { return api<close_t>("advapi32", "RegCloseKey")(h); }
 
 __thread int machine_writes;
-/* tt_reg_system (titania.h) for a per-machine package's action only (msi.h) */
-struct SysWrite {
-    bool on = machine_writes != 0;
-    SysWrite() { if (on) tt_reg_sys++; }
-    ~SysWrite() { if (on) tt_reg_sys--; }
-    SysWrite(const SysWrite &) = delete;
-    SysWrite &operator=(const SysWrite &) = delete;
-};
 
 bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
-    if (size == (DWORD)-1) rb_reg_key(root, key, view); else rb_reg_value(root, key, name, view);   /* rollback (msi_rollback.cpp) */
+    if (size == (DWORD)-1) rb_reg_key(root, key, view);   /* rollback (msi_rollback.cpp) */
+    else if (!rb_reg_value(root, key, name, view)) return false;
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
     LONG e = 0;
     if (size != (DWORD)-1)
@@ -65,20 +59,20 @@ bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const vo
 }
 bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, DWORD view) { return reg_set(root, key, name, 1, v.c_str(), (DWORD)(v.size() + 1) * 2, view); }
 bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view) { return reg_set(root, key, name, 4, &v, 4, view); }
-bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view)
+bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view, LONG *err)
 {
+    SysWrite sys_;
     v.clear();
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
-    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    DWORD type = 0, size = 0;
-    LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    DWORD type = 0;
     std::vector<uint8_t> d;
-    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
-    close_key(h);
+    if (!e) { e = tt_reg_nt_query_value(h, name.c_str(), &type, &d, nullptr); close_key(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
     if (e) return false;
-    if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = itos(x); return true; }
-    v.assign((const char16_t *)d.data(), size / 2);
+    if (type == 4 && d.size() >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = itos(x); return true; }
+    v.resize(d.size() / 2);
+    memcpy(v.data(), d.data(), v.size() * 2);
     while (!v.empty() && !v.back()) v.pop_back();
     return true;
 }
@@ -96,28 +90,32 @@ bool installer_policy_on(const ustr &name)
 }
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
 {
+    SysWrite sys_;
     HKEY_ h = nullptr;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
     close_key(h);
     return true;
 }
-/* the key in that view (RegDeleteTree has none: a handle of the root has it), by name in one call: what refuses to go, the user's
- * own hive below HKEY_USERS, is not emptied (bug) */
+/* the key in that view, by name in one call: what refuses to go is not emptied */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
     if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
-    rb_reg_tree(root, key, view);
-    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));
-    close_key(h);
+    /* a class: the user's when there is one, else the machine's, never both, and the rollback keeps that one only */
+    if (root == reg_root(0)) {
+        const ustr cls = u"Software\\Classes\\" + key;
+        LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(reg_root(1), wc(cls), 0, 0x20019 | view, &h);
+        if (!e) close_key(h);
+        return reg_delete_tree(reg_root(tt_reg_gone(e) ? 2 : 1), cls, view);
+    }
+    if (rb_reg_tree(root, key, view)) tt_reg_delete_tree(root, key, view);
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
-    rb_reg_value(root, key, name, view);
+    if (!rb_reg_value(root, key, name, view)) return;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));
     close_key(h);
@@ -127,33 +125,38 @@ void reg_delete_key(HKEY_ root, const ustr &key, DWORD view)
     SysWrite sys_;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD)>("advapi32", "RegDeleteKeyExW")(root, wc(key), view, 0);
 }
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view)
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view, LONG *err)
 {
+    SysWrite sys_;
     std::vector<ustr> out;
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
-    typedef LONG (WINAPI *ek_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    for (DWORD i = 0;; i++) {
-        WCHAR b[512]; DWORD n = 512;
-        if (api<ek_t>("advapi32", "RegEnumKeyExW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        out.push_back(ustr((const char16_t *)b, n));
-    }
-    close_key(h);
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    if (!e) { e = tt_reg_list_keys(h, out); close_key(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
     return out;
 }
-std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view)
+std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view, LONG *err)
 {
+    SysWrite sys_;
     std::vector<ustr> out;
+    std::vector<tt_reg_item> items;
     HKEY_ h = nullptr;
-    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return out;
-    typedef LONG (WINAPI *ev_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    for (DWORD i = 0;; i++) {
-        WCHAR b[512]; DWORD n = 512;
-        if (api<ev_t>("advapi32", "RegEnumValueW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        out.push_back(ustr((const char16_t *)b, n));
-    }
-    close_key(h);
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    if (!e) { e = tt_reg_list_values(h, items); close_key(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
+    for (auto &i : items) out.push_back(std::move(i.name));
     return out;
+}
+bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view)
+{
+    SysWrite sys_;
+    HKEY_ h = nullptr;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h)) return false;
+    DWORD keys = 1, values = 1;
+    typedef LONG (WINAPI *info_t)(HKEY_, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *);
+    LONG e = api<info_t>("advapi32", "RegQueryInfoKeyW")(h, nullptr, nullptr, nullptr, &keys, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
+    close_key(h);
+    return !e && !keys && !values && !tt_reg_unread();
 }
 
 /* ------------------------------------------------------------------ GUIDs */
@@ -576,8 +579,11 @@ int component_client_count(const ustr &comp, const ustr &except)
 {
     ustr sc = squash_guid(comp), se = squash_guid(except);
     int n = 0;
-    for (bool m : { true, false })
-        for (auto &v : reg_values(userdata_root(), userdata(m) + u"Components\\" + sc)) if (!ieq(v, se)) n++;
+    for (bool m : { true, false }) {
+        LONG unreadable;
+        for (auto &v : reg_values(userdata_root(), userdata(m) + u"Components\\" + sc, REG_VIEW64, &unreadable)) if (!ieq(v, se)) n++;
+        if (unreadable) n++;   /* others may use it: the shared files stay */
+    }
     return n;
 }
 void register_component(Package *p, const Comp &c, const ustr &keypath, bool add)
@@ -590,7 +596,7 @@ void register_component(Package *p, const Comp &c, const ustr &keypath, bool add
     if (add) reg_set_str(userdata_root(), key, sp, keypath);
     else {
         reg_delete_value(userdata_root(), key, sp);
-        if (reg_values(userdata_root(), key).empty()) reg_delete_tree(userdata_root(), key);
+        if (reg_key_empty(userdata_root(), key)) reg_delete_tree(userdata_root(), key);
     }
 }
 static int query_feature_in_ctx(const ustr &sq, const ustr &sid, int ctx, const ustr &feature, bool *found_out = nullptr)
@@ -1047,8 +1053,10 @@ void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &on
         if (!go) { keep.push_back(sp); continue; }
         reg_delete_value(root, pk, sp);
         reg_delete_tree(hklm, ud + u"\\" + sp);
-        bool used = false;
-        for (auto &k : reg_subkeys(hklm, userdata(m) + u"Products"))
+        LONG unreadable;
+        std::vector<ustr> others = reg_subkeys(hklm, userdata(m) + u"Products", REG_VIEW64, &unreadable);
+        bool used = unreadable != 0;
+        for (auto &k : others)
             if (!ieq(k, sq) && reg_key_exists(hklm, userdata(m) + u"Products\\" + k + u"\\Patches\\" + sp)) used = true;
         if (used) continue;
         ustr local;
@@ -1086,9 +1094,9 @@ void unregister_product(Package *p)
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
     if (!uc.empty()) {
         reg_delete_value(root, upgrade_key(m) + uc, sq);
-        if (reg_values(root, upgrade_key(m) + uc).empty()) reg_delete_tree(root, upgrade_key(m) + uc);
+        if (reg_key_empty(root, upgrade_key(m) + uc)) reg_delete_tree(root, upgrade_key(m) + uc);
         reg_delete_value(hklm, INSTALLER_UPGRADE + uc, sq);
-        if (reg_values(hklm, INSTALLER_UPGRADE + uc).empty()) reg_delete_tree(hklm, INSTALLER_UPGRADE + uc);
+        if (reg_key_empty(hklm, INSTALLER_UPGRADE + uc)) reg_delete_tree(hklm, INSTALLER_UPGRADE + uc);
     }
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
     if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
@@ -2700,14 +2708,19 @@ static std::vector<std::pair<DWORD, ustr>> sl_read_numbered(HKEY_ root, const us
     return out;
 }
 
-static void sl_write_numbered(HKEY_ root, const ustr &subkey, const std::vector<ustr> &items)
+/* items: what sl_read_numbered gave, changed. If that could not be read, the old entries stay */
+static UINT sl_write_numbered(HKEY_ root, const ustr &subkey, const std::vector<ustr> &items)
 {
-    for (const ustr &vname : reg_values(root, subkey)) {
+    LONG unreadable;
+    std::vector<ustr> old = reg_values(root, subkey, REG_VIEW64, &unreadable);
+    if (unreadable) return ERROR_ACCESS_DENIED;
+    for (const ustr &vname : old) {
         int n = 0;
         if (stoi_strict(vname, n) && n > 0) reg_delete_value(root, subkey, vname);
     }
     for (size_t i = 0; i < items.size(); i++)
         reg_set_str(root, subkey, itos((long long)(i + 1)), items[i]);
+    return ERROR_SUCCESS;
 }
 
 static UINT sl_add_source_impl(const ustr &code, const ustr &sid, int ctx, DWORD opts, const ustr &src, DWORD idx)
@@ -2729,8 +2742,7 @@ static UINT sl_add_source_impl(const ustr &code, const ustr &sid, int ctx, DWORD
     }
     if (idx == 0 || idx > list.size()) list.push_back(norm);
     else list.insert(list.begin() + (ptrdiff_t)(idx - 1), norm);
-    sl_write_numbered(root, sub, list);
-    return ERROR_SUCCESS;
+    return sl_write_numbered(root, sub, list);
 }
 
 static WINAPI UINT tt_MsiSourceListAddSourceExW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, const WCHAR *src, DWORD idx)
@@ -2763,8 +2775,7 @@ static UINT sl_add_source_legacy(const ustr &code, const ustr &user, DWORD reser
     list.reserve(cur.size() + 1);
     for (auto &kv : cur) if (!ieq(kv.second, norm)) list.push_back(kv.second);
     list.push_back(norm);
-    sl_write_numbered(root, sub, list);
-    return ERROR_SUCCESS;
+    return sl_write_numbered(root, sub, list);
 }
 static WINAPI UINT tt_MsiSourceListAddSourceW(const WCHAR *code, const WCHAR *user, DWORD r, const WCHAR *src)
 {
@@ -3017,8 +3028,7 @@ static UINT sl_clear_source_impl(const ustr &code, const ustr &sid, int ctx, DWO
     for (auto &kv : cur) {
         if (!ieq(kv.second, norm) && !ieq(kv.second, src)) kept.push_back(kv.second);
     }
-    sl_write_numbered(root, sub, kept);
-    return ERROR_SUCCESS;
+    return sl_write_numbered(root, sub, kept);
 }
 static WINAPI UINT tt_MsiSourceListClearSourceW(const WCHAR *code, const WCHAR *sid, int ctx, DWORD opts, const WCHAR *src)
 {

@@ -20,7 +20,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "util/guest_probe.h"
-#include "mf_attr.h"
+#include "mf_ext.h"
 #include "com_server.h"
 #include <ctype.h>
 #include <pthread.h>
@@ -505,11 +505,7 @@ public:
             fn_t fn = (fn_t)tt_builtin_lookup("mf", "MFCreateMP3MediaSink");
             return fn ? fn(bs, out) : E_NOTIMPL;
         }
-        if (kind_ == SINK_MPEG4) {
-            typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaType_ *, IMFMediaSink_ **);
-            fn_t fn = (fn_t)tt_builtin_lookup("mf", "MFCreateMPEG4MediaSink");
-            return fn ? fn(bs, video, audio, out) : E_NOTIMPL;
-        }
+        if (kind_ == SINK_MPEG4) return tt_mfx_create_av_sink(ARCHIVE_MPEG4, bs, video, audio, false, out);
         if (kind_ == SINK_WAVE) {
             typedef HRESULT (WINAPI *fn_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaSink_ **);
             fn_t fn = (fn_t)tt_builtin_lookup("mfsrcsnk", "MFCreateWAVEMediaSink");

@@ -1284,6 +1284,8 @@ int tt_check_exports(void)
             }
         }
     }
+    extern bool tt_peek_table_ok(void);   /* kernel32_heap.cpp */
+    if (!tt_peek_table_ok()) { printf("tt_peek_table is not in address order (gen/sort_peek_table.py did not run)\n"); return 1; }
     /* A name several tables export: a DLL gets its own function, else its group host's, else the one of the first table
      * of the group, else (a DLL of another group) none. msvcrt's group and ntdll have rules of their own. */
     size_t other = 0;

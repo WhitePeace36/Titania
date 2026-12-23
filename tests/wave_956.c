@@ -225,12 +225,16 @@ static void test_registry(void)
     CHECK(pCK((HKEY)(uintptr_t)0xdeadbeefu, L"x", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, &disp) == ERROR_INVALID_HANDLE && disp == 0xDEADBEEFu,
           "bad hkey disp=0x%lx", (unsigned long)disp);
 
-    /* RegCreateKeyExW with sam=0 must fail with ERROR_ACCESS_DENIED without creating a phantom key */
+    /* RegCreateKeyExW with sam=0 creates the key and gives a handle that may do nothing (Win11 26100,
+     * q1440.regsam.RegCreateKeyExW.new.sam_0) */
     hk = NULL; disp = 0xDEADBEEFu;
-    CHECK(pCK(hr, L"phantom_sam0", 0, NULL, 0, 0, NULL, &hk, &disp) == ERROR_ACCESS_DENIED &&
-          hk == NULL && disp == 0xDEADBEEFu, "create sam0");
-    CHECK(pOK(hr, L"phantom_sam0", 0, KEY_READ, &hk) == ERROR_FILE_NOT_FOUND && hk == NULL,
-          "phantom_sam0 must not exist");
+    CHECK(pCK(hr, L"phantom_sam0", 0, NULL, 0, 0, NULL, &hk, &disp) == 0 &&
+          hk != NULL && disp == REG_CREATED_NEW_KEY, "create sam0");
+    CHECK(pSV(hk, L"v", 0, REG_DWORD, (const BYTE *)&disp, 4) == ERROR_ACCESS_DENIED, "no access through the sam0 handle");
+    pClose(hk); hk = NULL;
+    CHECK(pOK(hr, L"phantom_sam0", 0, KEY_READ, &hk) == 0 && hk != NULL, "phantom_sam0 exists");
+    pClose(hk);
+    CHECK(pDK(hr, L"phantom_sam0", 0, 0) == 0, "delete phantom_sam0");
 
     /* RegOpenKeyExW sam=0 & ACCESS_SYSTEM_SECURITY -> ERROR_ACCESS_DENIED */
     hk = NULL;

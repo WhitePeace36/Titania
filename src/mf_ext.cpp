@@ -1965,27 +1965,26 @@ HRESULT read_targets(IMFTranscodeProfile_ *profile, TranscodeTargets *t)
 /* the archive sink of `container` on `bs` */
 HRESULT create_container_sink(const TranscodeTargets &t, IMFByteStream_ *bs, IMFMediaSink_ **out)
 {
-    typedef HRESULT (WINAPI *av_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaType_ *, IMFMediaSink_ **);
     typedef HRESULT (WINAPI *a_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaSink_ **);
     typedef HRESULT (WINAPI *mp3_t)(IMFByteStream_ *, IMFMediaSink_ **);
-    struct AvSink { GUID container; const char *dll, *fn; int kind; /* 0: av, 1: audio, 2: mp3 */ };
+    struct AvSink { GUID container; ArchiveKind kind; const char *dll, *fn; /* the audio sinks */ };
     static const AvSink sinks[] = {
-        { { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } }, "mf", "MFCreateMPEG4MediaSink", 0 },
-        { { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } }, "mf", "MFCreateFMPEG4MediaSink", 0 },
-        { { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } }, "mf", "MFCreate3GPMediaSink", 0 },
-        { { 0x6d8d91c3, 0x8c91, 0x4ed1, { 0x87, 0x42, 0x8c, 0x34, 0x7d, 0x5b, 0x44, 0xd0 } }, "mf", "MFCreateAC3MediaSink", 1 },
-        { { 0x132fd27d, 0x0f02, 0x43de, { 0xa3, 0x01, 0x38, 0xfb, 0xbb, 0xb3, 0x83, 0x4e } }, "mf", "MFCreateADTSMediaSink", 1 },
-        { { 0x64c3453c, 0x0f26, 0x4741, { 0xbe, 0x63, 0x87, 0xbd, 0xf8, 0xbb, 0x93, 0x5b } }, "mfsrcsnk", "MFCreateWAVEMediaSink", 1 },
-        { { 0xe438b912, 0x83f1, 0x4de6, { 0x9e, 0x3a, 0x9f, 0xfb, 0xc6, 0xdd, 0x24, 0xd1 } }, "mf", "MFCreateMP3MediaSink", 2 },
+        { { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } }, ARCHIVE_MPEG4, nullptr, nullptr },
+        { { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } }, ARCHIVE_FMPEG4, nullptr, nullptr },
+        { { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } }, ARCHIVE_3GP, nullptr, nullptr },
+        { { 0x6d8d91c3, 0x8c91, 0x4ed1, { 0x87, 0x42, 0x8c, 0x34, 0x7d, 0x5b, 0x44, 0xd0 } }, ARCHIVE_AC3, "mf", "MFCreateAC3MediaSink" },
+        { { 0x132fd27d, 0x0f02, 0x43de, { 0xa3, 0x01, 0x38, 0xfb, 0xbb, 0xb3, 0x83, 0x4e } }, ARCHIVE_ADTS, "mf", "MFCreateADTSMediaSink" },
+        { { 0x64c3453c, 0x0f26, 0x4741, { 0xbe, 0x63, 0x87, 0xbd, 0xf8, 0xbb, 0x93, 0x5b } }, ARCHIVE_WAVE, "mfsrcsnk", "MFCreateWAVEMediaSink" },
+        { { 0xe438b912, 0x83f1, 0x4de6, { 0x9e, 0x3a, 0x9f, 0xfb, 0xc6, 0xdd, 0x24, 0xd1 } }, ARCHIVE_MP3, "mf", "MFCreateMP3MediaSink" },
     };
     if (t.is_asf()) return tt_mfx_create_asf_sink_for_types(bs, t.video, t.audio, out);
     for (const AvSink &s : sinks) {
         if (!guid_eq(s.container, t.container)) continue;
+        if (!s.fn) return tt_mfx_create_av_sink(s.kind, bs, t.video, t.audio, false, out);
         void *fn = tt_mfx_fn(s.dll, s.fn);
         if (!fn) return E_FAIL;
-        if (s.kind == 0) return ((av_t)fn)(bs, t.video, t.audio, out);
         if (t.video) return MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS_;   /* an audio-only container */
-        return s.kind == 1 ? ((a_t)fn)(bs, t.audio, out) : ((mp3_t)fn)(bs, out);
+        return s.kind == ARCHIVE_MP3 ? ((mp3_t)fn)(bs, out) : ((a_t)fn)(bs, t.audio, out);
     }
     return MF_E_TRANSCODE_NO_CONTAINERTYPE_;
 }

@@ -40,7 +40,6 @@ extern unsigned crt_abort_flags;   /* _set_abort_behavior (msvcrt_file.cpp) */
 namespace tt_crt {
 int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */
 /* defined in one file of the msvcrt.cpp group and used by the others */
-bool crt_device(const char *p);
 /* errno at the CRT boundary: Windows' values (ENOTEMPTY 41, ENAMETOOLONG 38, EILSEQ 42, ...), never the host's */
 int crt_host_errno(int host);                 /* msvcrt.cpp: a host errno as the Windows CRT's */
 int crt_dosmaperr(DWORD win);                 /* msvcrt_io.cpp: _doserrno = win, errno = _dosmaperr(win); returns -1 */
@@ -97,6 +96,7 @@ CDECL char *u8_getcwd(char *b, int n);
 CDECL int u8_putenv(const char *s);
 CDECL int u8_putenv_s(const char *n, const char *v);
 CDECL int ucrt_atoi(const char *s);
+CDECL int ucrt_strncmp(const char *a, const char *b, size_t n);
 CDECL ULONG ucrt_strtoul(const char *s, char **e, int b);
 CDECL ULONG ucrt_strtoul_l(const char *s, char **e, int b, void *);
 CDECL uint64_t ucrt_strtoull(const char *s, char **e, int b);

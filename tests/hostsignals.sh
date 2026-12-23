@@ -1,10 +1,11 @@
 #!/bin/sh
 # Host programs Titania starts have the default SIGPIPE and SIGXFSZ, which Titania itself ignores (src/process.cpp): the
 # desktop handler of ShellExecute (src/shell_ext.cpp) and of titania --open (src/shortcuts.cpp), curl (src/redist.cpp).
-# Stand-ins on PATH write down /proc/self/status. Usage: tests/hostsignals.sh BUILD-DIR (absolute). Prints HOSTSIGNALS OK.
+# Stand-ins on PATH write down /proc/self/status. Usage: sh tests/sandbox.sh -w "$PWD/build" sh tests/hostsignals.sh BUILD-DIR (absolute). Prints HOSTSIGNALS OK.
+. "$(dirname "$0")/in_sandbox.sh"
 B=$1
 T=$(mktemp -d) || exit 1
-trap 'rm -rf "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT   # (a Titania that is just ending may still write to the prefix)
+trap 'rm_prefixes "$B/titania" "$T" 2>/dev/null || { sleep 1; rm -rf "$T"; }' EXIT   # (a Titania that is just ending may still write to the prefix)
 trap 'exit 1' HUP INT TERM   # (without it a test that is stopped leaves the directory)
 mkdir -p "$T/bin" "$T/work"
 for p in xdg-open curl; do

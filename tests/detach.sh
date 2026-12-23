@@ -5,7 +5,8 @@
 # Bug: both inherited stdout/stderr, so `titania app.exe | cat` lasted until they ended and their
 # output came after the shell prompt. The install uses tests/vcredist_fake.c (slow, then failing:
 # VCFAKE_SLEEP, VCFAKE_EXIT) signed by tests/authenticode_sign.py; xdg-open is a stand-in on PATH.
-# Run from the repository root: tests/detach.sh [build-dir]. Prints DETACH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/detach.sh [build-dir]. Prints DETACH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
@@ -15,7 +16,7 @@ cleanup() {   # a job still running from a failed check: only titania processes 
     for p in $(pgrep -f -- "--vcredist-job $T/" 2>/dev/null); do
         [ "$(cat /proc/$p/comm 2>/dev/null)" = titania ] && tr '\0' ' ' </proc/$p/cmdline | grep -q -- "--vcredist-job $T/" && kill "$p"
     done
-    [ -n "$KEEP" ] || rm -rf "$T"
+    rm_prefixes "$R" "$T"
 }
 trap cleanup EXIT
 fails=0

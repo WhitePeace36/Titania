@@ -20,6 +20,7 @@
 #include "util/unwind_lock.h"
 #include "com.h"
 #include "com_server.h"
+#include "orpc.h"
 #include "oleauto.h"
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
@@ -27,11 +28,15 @@
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
+#include "util/as_process.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/reg_list.h"
+#include "util/token_serial.h"
 #include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
 #include <map>
 #include <memory>
 #include <new>
@@ -561,6 +566,7 @@ TT_GUID(IID_IMediaTypeClassBag_, 0x79EAC9F9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0
 
 constexpr HRESULT E_FAIL_ = (HRESULT)0x80004005;
 constexpr HRESULT E_INVALIDARG_ = (HRESULT)0x80070057;
+constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 constexpr HRESULT E_OUTOFMEMORY_ = (HRESULT)0x8007000E;
 constexpr HRESULT HRESULT_INSUF_BUF_ = (HRESULT)0x8007007A;
 constexpr HRESULT HRESULT_MOD_NOT_FOUND_ = (HRESULT)0x8007007E;
@@ -940,11 +946,10 @@ bool is_ascii_hex(char16_t c) { return tt_hex_val(c) >= 0; }
 
 std::string ascii_lower(const WCHAR *s, size_t n)
 {
-    std::string out;
-    out.reserve(n);
+    std::string out(n, '?');
     for (size_t i = 0; i < n; i++) {
         uint32_t c = tt_ascii_tolower((uint16_t)s[i]);
-        out.push_back(c < 128u ? (char)c : '?');
+        if (c < 128u) out[i] = (char)c;
     }
     return out;
 }
@@ -3660,6 +3665,7 @@ static bool win11_default_zone_policy(DWORD zone, DWORD action, DWORD *out_pol)
 
 static void ensure_ie_zones_reg_once()
 {
+    tt::AsProcess self;
     auto fn_create = (pRegCreateKeyExW_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
     auto fn_query  = (pRegQueryValueExW_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     auto fn_set    = (pRegSetValueExW_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
@@ -3761,9 +3767,6 @@ static bool is_known_zonemap_scheme(const std::string &scheme)
            scheme == "file" || scheme == "gopher" || scheme == "*";
 }
 
-using pRegEnumKeyExW_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-using pRegEnumValueW_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-
 struct ZoneMapDomainEntry {
     std::unordered_map<std::string, DWORD> schemes;
     std::unordered_map<std::string, std::unordered_map<std::string, DWORD>> subs;
@@ -3773,58 +3776,92 @@ static pthread_mutex_t g_zonemap_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_zonemap_loaded = false;
 static uint64_t g_ns_generation = 0;
 static auto &g_zonemap_cache = *new std::array<std::unordered_map<std::string, ZoneMapDomainEntry>, 2>();
+static bool g_zonemap_refused = false;      /* a key of it could not be read ... */
+static uint64_t g_zonemap_refused_gen = 0;  /* ... when the registry was at this change (tt_reg_generation) */
 
-static void load_zonemap_values(pRegEnumValueW_t fn_enum_val, HANDLE hk, std::unordered_map<std::string, DWORD> &dst)
+/* 0 or why the key cannot be read */
+static LONG load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD> &dst)
 {
-    for (DWORD i = 0; ; i++) {
-        WCHAR vname[256];
-        DWORD vlen = 256, ty = 0, val = 0, cb = sizeof(DWORD);
-        LONG r = fn_enum_val(hk, i, vname, &vlen, nullptr, &ty, (BYTE *)&val, &cb);
-        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
-        if (r == 0 && ty == 4 /* REG_DWORD */ && cb == sizeof(DWORD) && vlen > 0)
-            dst[ascii_lower(vname, vlen)] = val;
+    std::vector<tt_reg_item> items;
+    LONG err = tt_reg_list_values(hk, items);
+    for (const auto &it : items) {
+        DWORD val;
+        if (it.type != 4 /* REG_DWORD */ || it.data.size() != sizeof val || it.name.empty()) continue;
+        memcpy(&val, it.data.data(), sizeof val);
+        dst[ascii_lower((const WCHAR *)it.name.c_str(), it.name.size())] = val;
     }
+    return err;
 }
 
+/* What the caller may do with the Internet Settings decides what the security manager answers (Win11 26100, q1440.zone.*):
+ * ZONES_NO_MAP    ZoneMap may not be read and written (its rights, a restricted token, Low integrity): nothing of it applies, and
+ *                 localhost is Internet
+ * ZONES_NO_ZONES  Zones may not be read: a mapped host is E_UNEXPECTED, and no zone has a policy
+ * ZONES_NOTHING   neither (an anonymous token, identification level): the same, and other hosts have no zone and no security id */
+enum ZonesAccess { ZONES_ALL, ZONES_NO_MAP, ZONES_NO_ZONES, ZONES_NOTHING };
+static ZonesAccess g_zones_access = ZONES_ALL;   /* the process's; under g_zonemap_mu */
+static ZonesAccess zones_access()   /* the calling thread's */
+{
+    auto refused = [](const char16_t *key, DWORD access) {
+        HANDLE k = nullptr;
+        LONG err = ((pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))(HKEY_CU_UM, (const WCHAR *)key, 0, access, &k);
+        if (!err) ((pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
+        /* only a key that is not there refuses nobody, also when that is because the registry cannot be read (not tt_reg_gone; bug: no
+         * host had a zone) */
+        return err && err != 2 /* ERROR_FILE_NOT_FOUND */ && err != 1018 /* ERROR_KEY_DELETED */;
+    };
+#define TT_IE_SETTINGS u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+    if (refused(TT_IE_SETTINGS, KEY_READ_UM)) return ZONES_NOTHING;
+    if (refused(TT_IE_SETTINGS u"\\ZoneMap", KEY_READ_UM | KEY_WRITE_UM)) return ZONES_NO_MAP;
+    return refused(TT_IE_SETTINGS u"\\Zones", KEY_READ_UM) ? ZONES_NO_ZONES : ZONES_ALL;
+}
+
+/* ... of a thread that impersonates: its last answer, while the token and the registry are the same */
+static ZonesAccess impersonated_zones_access()
+{
+    static thread_local struct { uint64_t token, gen; ZonesAccess access; } last;
+    const uint64_t token = tt_impersonation_serial(), gen = tt_reg_generation();   /* before the reading */
+    if (!token || last.token != token || last.gen != gen) last = { token, gen, zones_access() };
+    return last.access;
+}
+
+/* The zone map of the process, whomever the calling thread impersonates. A key that is there but cannot be read counts as
+ * not there (Win11 26100); the map is read again once the registry has changed. */
 static void ensure_zonemap_cache_loaded_locked()
 {
-    if (g_zonemap_loaded) return;
+    if (g_zonemap_loaded && (!g_zonemap_refused || g_zonemap_refused_gen == tt_reg_generation())) return;
+    tt::AsProcess self;
     g_zonemap_loaded = true;
-    g_zonemap_cache[0].clear();
-    g_zonemap_cache[1].clear();
+    g_zonemap_refused = false;
+    g_zonemap_refused_gen = tt_reg_generation();   /* before the reading */
     auto fn_open     = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto fn_enum_key = (pRegEnumKeyExW_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    auto fn_enum_val = (pRegEnumValueW_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto fn_close    = (pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!fn_open || !fn_enum_key || !fn_enum_val || !fn_close) return;
+    g_zones_access = zones_access();
+    if (g_zones_access != ZONES_ALL) g_zonemap_refused = true;
+    auto ok = [](LONG err) { if (err && !tt_reg_gone(err)) g_zonemap_refused = true; return !err; };
 
     const HANDLE roots[2] = { HKEY_CU_UM, HKEY_LM_UM };
     const char16_t *kDomPath = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains";
     for (int ri = 0; ri < 2; ri++) {
+        g_zonemap_cache[ri].clear();
         HANDLE hdoms = nullptr;
-        if (fn_open(roots[ri], (const WCHAR *)kDomPath, 0, KEY_READ_UM, &hdoms) != 0 || !hdoms) continue;
-        for (DWORD di = 0; ; di++) {
-            WCHAR dname[256];
-            DWORD dlen = 256;
-            if (fn_enum_key(hdoms, di, dname, &dlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-            if (dlen == 0) continue;
+        std::vector<std::u16string> domains, subs;
+        if (!ok(fn_open(roots[ri], (const WCHAR *)kDomPath, 0, KEY_READ_UM, &hdoms))) continue;
+        ok(tt_reg_list_keys(hdoms, domains));
+        for (const auto &dname : domains) {
             HANDLE hd = nullptr;
-            if (fn_open(hdoms, dname, 0, KEY_READ_UM, &hd) != 0 || !hd) continue;
+            if (!ok(fn_open(hdoms, (const WCHAR *)dname.c_str(), 0, KEY_READ_UM, &hd))) continue;
             ZoneMapDomainEntry entry;
-            load_zonemap_values(fn_enum_val, hd, entry.schemes);
-            for (DWORD si = 0; ; si++) {
-                WCHAR sname[256];
-                DWORD slen = 256;
-                if (fn_enum_key(hd, si, sname, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-                if (slen == 0) continue;
+            ok(load_zonemap_values(hd, entry.schemes));
+            ok(tt_reg_list_keys(hd, subs));
+            for (const auto &sname : subs) {
                 HANDLE hs = nullptr;
-                if (fn_open(hd, sname, 0, KEY_READ_UM, &hs) != 0 || !hs) continue;
-                auto &smap = entry.subs[ascii_lower(sname, slen)];
-                load_zonemap_values(fn_enum_val, hs, smap);
+                if (!ok(fn_open(hd, (const WCHAR *)sname.c_str(), 0, KEY_READ_UM, &hs))) continue;
+                ok(load_zonemap_values(hs, entry.subs[ascii_lower((const WCHAR *)sname.c_str(), sname.size())]));
                 fn_close(hs);
             }
             fn_close(hd);
-            g_zonemap_cache[ri][ascii_lower(dname, dlen)] = std::move(entry);
+            g_zonemap_cache[ri][ascii_lower((const WCHAR *)dname.c_str(), dname.size())] = std::move(entry);
         }
         fn_close(hdoms);
     }
@@ -3848,13 +3885,26 @@ static bool lookup_scheme_in_map(const std::unordered_map<std::string, DWORD> &m
     return false;
 }
 
-static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::string &host, DWORD *out_zone)
+static bool impersonates() { return tt_thread_has_teb() && __builtin_expect(__atomic_load_n(&tt_current()->imp_token, __ATOMIC_ACQUIRE) != nullptr, 0); }
+static ZonesAccess caller_zones_access()
+{
+    ensure_ie_zones_reg();
+    if (impersonates()) return impersonated_zones_access();
+    tt::ScopedLock l(g_zonemap_mu);
+    ensure_zonemap_cache_loaded_locked();
+    return g_zones_access;
+}
+
+static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::string &host, DWORD *out_zone, ZonesAccess *access)
 {
     if (host.empty() || !is_known_zonemap_scheme(scheme)) return false;
     ensure_ie_zones_reg();
+    const bool imp = impersonates();
+    if (imp) *access = impersonated_zones_access();
     pthread_mutex_lock(&g_zonemap_mu);
     ensure_zonemap_cache_loaded_locked();
-    for (int ri = 0; ri < 2; ri++) {
+    if (!imp) *access = g_zones_access;
+    for (int ri = *access == ZONES_NO_MAP; ri < 2; ri++) {
         const auto &doms = g_zonemap_cache[ri];
         if (doms.empty()) continue;
 
@@ -3867,7 +3917,6 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
 
         /* 2. Split host = sub + "." + dom */
         for (size_t pos = host.find('.'); pos != std::string::npos; pos = host.find('.', pos + 1)) {
-            std::string sub = host.substr(0, pos);
             std::string dom = host.substr(pos + 1);
             if (dom.empty()) continue;
             auto it_dom = doms.find(dom);
@@ -3875,7 +3924,9 @@ static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::stri
             const ZoneMapDomainEntry &entry = it_dom->second;
 
             /* 2a. Exact subdomain subkey */
-            auto it_sub = entry.subs.find(sub);
+            std::string sub;
+            if (!entry.subs.empty()) sub.assign(host, 0, pos);
+            auto it_sub = sub.empty() ? entry.subs.end() : entry.subs.find(sub);
             if (it_sub != entry.subs.end() && lookup_scheme_in_map(it_sub->second, scheme, out_zone)) {
                 pthread_mutex_unlock(&g_zonemap_mu);
                 return true;
@@ -3936,8 +3987,24 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
         return false;
     }
 
+    static DWORD zone_for(ZonesAccess access, bool mapped, const std::string &scheme, DWORD z, bool *refused)
+    {
+        if (__builtin_expect(access == ZONES_ALL, 1)) return z;
+        if (access == ZONES_NO_MAP) return !mapped && z == URLZONE_INTRANET_ && scheme != "file" ? (DWORD)URLZONE_INTERNET_ : z;
+        if (mapped && refused) *refused = true;
+        return mapped || access == ZONES_NOTHING ? (DWORD)URLZONE_INVALID_ : z;
+    }
+
+    /* why the caller gets no security id (ZonesAccess); refused, z: from compute_zone_and_secid */
+    static HRESULT secid_refused(bool refused, DWORD z)
+    {
+        if (caller_zones_access() == ZONES_NOTHING) return z == URLZONE_INVALID_ ? E_INVALIDARG_ : E_UNEXPECTED_;
+        return refused ? E_UNEXPECTED_ : S_OK;
+    }
+
+    /* *refused: the caller may not read the zone the host is mapped to */
     bool compute_zone_and_secid(const std::u16string &raw_url, bool is_ex2, DWORD *out_zone,
-                                std::string *out_secid, bool *secid_valid, const WCHAR *domain_override)
+                                std::string *out_secid, bool *secid_valid, const WCHAR *domain_override, bool *refused = nullptr)
     {
         if (secid_valid) *secid_valid = false;
         std::u16string resolved;
@@ -4018,8 +4085,9 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
                 pthread_mutex_lock(&lock_);
                 bool mapped = match_mapping_locked(scheme, host, &z);
                 pthread_mutex_unlock(&lock_);
-                if (!mapped) reg_lookup_zonemap_domain(scheme, host, &z);
-                *out_zone = z;
+                ZonesAccess access = ZONES_ALL;
+                if (!mapped) mapped = reg_lookup_zonemap_domain(scheme, host, &z, &access);
+                *out_zone = zone_for(access, mapped, scheme, z, refused);
                 if (!host.empty()) {
                     if (out_secid) *out_secid = "*:" + host;
                     if (secid_valid) *secid_valid = true;
@@ -4035,8 +4103,9 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
         pthread_mutex_lock(&lock_);
         bool mapped = match_mapping_locked(scheme, host, &z);
         pthread_mutex_unlock(&lock_);
-        if (!mapped) reg_lookup_zonemap_domain(scheme, host, &z);
-        *out_zone = z;
+        ZonesAccess access = ZONES_ALL;
+        if (!mapped) mapped = reg_lookup_zonemap_domain(scheme, host, &z, &access);
+        *out_zone = zone_for(access, mapped, scheme, z, refused);
 
         if (out_secid || secid_valid) {
             std::string id;
@@ -4107,13 +4176,10 @@ public:
         if (!pdwZone || !tt_mem_writable(pdwZone, sizeof(DWORD))) return E_POINTER;
         DWORD z = URLZONE_INVALID_;
         std::u16string url_s;
-        if (!pwszUrl || !read_guest_wstr(pwszUrl, url_s)) { memcpy(pdwZone, &z, sizeof z); return E_INVALIDARG_; }
-        if (!compute_zone_and_secid(url_s, false, &z, nullptr, nullptr, nullptr)) {
-            memcpy(pdwZone, &z, sizeof z);
-            return E_INVALIDARG_;
-        }
+        bool refused = false;
+        HRESULT hr = pwszUrl && read_guest_wstr(pwszUrl, url_s) && compute_zone_and_secid(url_s, false, &z, nullptr, nullptr, nullptr, &refused) ? S_OK : E_INVALIDARG_;
         memcpy(pdwZone, &z, sizeof z);
-        return S_OK;
+        return refused ? E_UNEXPECTED_ : hr;
     }
     HRESULT WINAPI GetSecurityId(const WCHAR *pwszUrl, BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
     {
@@ -4123,9 +4189,10 @@ public:
         if (!read_guest_wstr(pwszUrl, url_s)) return E_INVALIDARG_;
         std::string id;
         DWORD z = URLZONE_INVALID_;
-        bool ok_id = false;
-        if (!compute_zone_and_secid(url_s, false, &z, &id, &ok_id, (const WCHAR *)dwReserved) || !ok_id)
+        bool ok_id = false, refused = false;
+        if (!compute_zone_and_secid(url_s, false, &z, &id, &ok_id, (const WCHAR *)dwReserved, &refused) || !ok_id)
             return E_INVALIDARG_;
+        if (HRESULT hr = secid_refused(refused, z)) return hr;
         DWORD need = (DWORD)id.size() + 4;
         DWORD cap = 0;
         memcpy(&cap, pcbSecurityId, sizeof cap);
@@ -4144,8 +4211,13 @@ public:
         if (cbPolicy >= sizeof(DWORD) && !tt_mem_writable(pPolicy, sizeof(DWORD))) return E_POINTER;
         DWORD z = URLZONE_INTERNET_;
         HRESULT hr = MapUrlToZone(pwszUrl, &z, 0);
+        DWORD policy = URLPOLICY_DISALLOW_;
+        if ((hr >= 0 || hr == E_UNEXPECTED_) && caller_zones_access() >= ZONES_NO_ZONES) {
+            if (cbPolicy >= sizeof(DWORD)) memcpy(pPolicy, &policy, sizeof policy);
+            return hr < 0 ? hr : E_INVALIDARG_;
+        }
         if (hr < 0) return hr;
-        DWORD policy = URLPOLICY_ALLOW_;
+        policy = URLPOLICY_ALLOW_;
         if (!reg_read_zone_policy(z, dwAction, 0 /* URLZONEREG_DEFAULT */, &policy))
             return E_FAIL_;
         if (cbPolicy >= sizeof(DWORD)) memcpy(pPolicy, &policy, sizeof policy);
@@ -4236,13 +4308,13 @@ public:
         if (!iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, url) &&
             !iuri_get_str(pUri, Uri_PROPERTY_DISPLAY_URI_, url))
             iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, url);
-        if (!compute_zone_and_secid(url, true, &z, nullptr, nullptr, nullptr)) {
-            memcpy(pdwZone, &z, sizeof z);
-            return E_INVALIDARG_;
-        }
+        bool refused = false, ok = compute_zone_and_secid(url, true, &z, nullptr, nullptr, nullptr, &refused);
         memcpy(pdwZone, &z, sizeof z);
-        if (ppwszMappedUrl) *ppwszMappedUrl = tt_co_wcsdup_alloc((const WCHAR *)url.c_str());
-        return S_OK;
+        if (!ok) return E_INVALIDARG_;
+        /* no mapped URL, and this flag with every zone (Win11 26100, q1440.zone.MapUrlToZoneEx2.*) */
+        const DWORD found = 0x80000000;
+        if (pdwOutFlags && z != URLZONE_INVALID_) memcpy(pdwOutFlags, &found, sizeof found);
+        return refused ? E_UNEXPECTED_ : S_OK;
     }
     HRESULT WINAPI ProcessUrlActionEx2(IUri_ *pUri, DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy,
                                        BYTE *pContext, DWORD cbContext, DWORD dwFlags, ULONG_PTR dwReserved, DWORD *pdwOutFlags) override
@@ -4264,9 +4336,10 @@ public:
             iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, url);
         std::string id;
         DWORD z = URLZONE_INVALID_;
-        bool ok_id = false;
-        if (!compute_zone_and_secid(url, true, &z, &id, &ok_id, (const WCHAR *)dwReserved) || !ok_id)
+        bool ok_id = false, refused = false;
+        if (!compute_zone_and_secid(url, true, &z, &id, &ok_id, (const WCHAR *)dwReserved, &refused) || !ok_id)
             return E_INVALIDARG_;
+        if (HRESULT hr = secid_refused(refused, z)) return hr;
         DWORD need = (DWORD)id.size() + 4;
         DWORD cap = 0;
         memcpy(&cap, pcbSecurityId, sizeof cap);
@@ -12938,7 +13011,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
-        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_) {
+        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ || *piid == orpc::IID_TitaniaInprocProxy) {
             *out = static_cast<IBindStatusCallback_ *>(this);
             AddRef();
             return S_OK;

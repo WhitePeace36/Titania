@@ -23,6 +23,7 @@
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
+#include "util/time64.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -81,7 +82,16 @@ int engine_connect(void)
     if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
     return fd;
 }
-bool engine_running(void) { int fd = engine_connect(); if (fd < 0) return false; close(fd); return true; }
+/* does it serve? Never waits (bug: connect() waits for good once the queue of a scheduler that hangs is full) */
+bool engine_running(void)
+{
+    sockaddr_un a; socklen_t l;
+    int fd = engine_addr(&a, &l) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) : -1;
+    if (fd < 0) return false;
+    bool runs = !connect(fd, (sockaddr *)&a, l) ? tt_hb_peer_ok(fd) : errno == EAGAIN;   /* (EAGAIN: the queue is full) */
+    close(fd);
+    return runs;
+}
 int64_t mono_ms(void)
 {
     struct timespec ts;
@@ -89,7 +99,7 @@ int64_t mono_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 /* relative delays, limits and the idle exit: a wall-clock step (NTP, suspend, the user) neither fires nor holds them */
-time_t mono_s(void) { return (time_t)(mono_ms() / 1000); }
+int64_t mono_s(void) { return mono_ms() / 1000; }
 bool read_line(int fd, std::string *out, int timeout_ms)
 {
     out->clear();
@@ -123,6 +133,24 @@ constexpr const char *PROTO_TAG = "tts2";
 } // namespace
 
 bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
+/* tests only: TITANIA_TEST_HOOKS=1 and the file tasksched/<file>. test-fast: a second of the looks for the session's end is
+ * a tenth of one; test-short-limit: services.exe waits 1 s for its hosts, not 10 */
+bool tt_sched_test_hook(const char *file)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    return h && !strcmp(h, "1") && !access((state_dir(nullptr) + "/" + file).c_str(), F_OK);
+}
+/* is the scheduler's process there, from before it serves until it has ended? Never waits, whatever it does */
+bool tt_sched_process_there(void)
+{
+    char b[4200];
+    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
+    int fd = open(b, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
+    close(fd);
+    return held;
+}
 bool tt_sched_ensure_rpc(void)                             /* rpc_rt.cpp: demand-start Schedule on RPC lookup */
 {
     if (tt_service_name && !strcasecmp(tt_service_name, "Schedule")) return false;
@@ -170,7 +198,7 @@ struct Inst {
     Node *task = nullptr;      /* the definition it started with */
     size_t action = 0;
     HANDLE proc = nullptr; DWORD pid = 0;
-    time_t start = 0; int64_t limit = 0;   /* start: the wall time shown; the limit runs on mono_start */
+    int64_t start = 0, limit = 0;   /* start: the wall time shown; the limit runs on mono_start */
     int64_t mono_start = 0;
     HRESULT result = 0;
     bool stopping = false;
@@ -178,8 +206,8 @@ struct Inst {
 };
 /* delay: per trigger, the RandomDelay drawn at its last start (-1: none yet); its repetitions follow that start.
  * xml: the definition, to keep the delays and the delayed firings of a task that reload() finds unchanged */
-struct Watch { std::string path, xml; Node *task; std::vector<time_t> next, delay; };
-struct Pending { std::string path; time_t due; bool timed; };   /* due: mono_s(); timed: a time trigger's RandomDelay */
+struct Watch { std::string path, xml; Node *task; std::vector<int64_t> next, delay; };
+struct Pending { std::string path; int64_t due; bool timed; };   /* due: mono_s(); timed: a time trigger's RandomDelay */
 
 int listen_fd = -1;
 int start_lock_fd = -1;
@@ -188,7 +216,7 @@ std::vector<Inst *> running;
 std::vector<std::pair<std::string, std::vector<std::string>>> queued;
 std::vector<Watch> watched;
 std::vector<Pending> pending;   /* registration, logon, boot and (RandomDelay) time triggers waiting for their delay */
-time_t last_tick;
+int64_t last_tick;
 
 std::string new_guid(void)
 {
@@ -408,7 +436,7 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
 }
 
 /* the time-based triggers of every enabled task, with the next time each fires after `base` */
-void reload(time_t base)
+void reload(int64_t base)
 {
     std::vector<Watch> old;
     old.swap(watched);
@@ -418,11 +446,11 @@ void reload(time_t base)
         Watch w; w.path = t.first; w.task = t.second;
         Node *tr = find(w.task, "Triggers");
         if (!setting(w.task, "Enabled", true) || !tr) { node_unref(w.task); continue; }
-        time_t b = base;
+        int64_t b = base;
         /* StartWhenAvailable: a run missed while no session was there is made up now */
         if (setting(w.task, "StartWhenAvailable", false)) {   /* (M6: never run: since its registration) */
             TaskState s = load_state(w.path);
-            time_t since = s.last_run ? s.last_run : s.registered;
+            int64_t since = s.last_run ? s.last_run : s.registered;
             if (since && since < b) b = since;
         }
         for (Node *k : tr->kids) w.next.push_back(next_fire(k, b));
@@ -451,39 +479,39 @@ void reload(time_t base)
  * repetitions keep it, as on Windows: the delay moves the start), so that the updaters of many machines (and of one
  * launcher's tasks) do not all start in the same second. The test hooks (TITANIA_TEST_HOOKS=1) pick the whole delay,
  * so a test sees a fixed one. */
-time_t random_delay(Node *k)
+int64_t random_delay(Node *k)
 {
     int64_t d = 0;
     if (!has(k, "RandomDelay") || !parse_duration(text(k, "RandomDelay"), &d) || d <= 0) return 0;
     if (d > 366 * 86400) d = 366 * 86400;
     const char *h = getenv("TITANIA_TEST_HOOKS");
-    if (h && !strcmp(h, "1")) return (time_t)d;
+    if (h && !strcmp(h, "1")) return d;
     uint64_t r = 0;
     if (!tt_getrandom_full(&r, sizeof r))
         r = (uint64_t)time(nullptr) * 2654435761u;
-    return (time_t)(r % (uint64_t)(d + 1));
+    return (int64_t)(r % (uint64_t)(d + 1));
 }
-void fire_due(time_t now)
+void fire_due(int64_t now)
 {
     for (Watch &w : watched) {
         Node *tr = find(w.task, "Triggers");
         bool due = false;
         for (size_t i = 0; tr && i < tr->kids.size() && i < w.next.size(); i++)
-            if (w.next[i] && w.next[i] <= now) {
+            if (w.next[i] <= now) {
                 Node *k = tr->kids[i];
-                time_t x = w.next[i];
+                int64_t x = w.next[i];
                 w.next[i] = next_fire(k, now);
                 /* a new draw at a start (not a repetition) or when none was drawn yet (bug, review 180 L1: every repetition
                  * drew its own, so the intervals jittered and firings piled up out of order) */
                 if (w.delay[i] < 0 || next_fire(k, x - 1, true) == x) w.delay[i] = random_delay(k);
-                if (time_t d = w.delay[i]) {
+                if (int64_t d = w.delay[i]) {
                     TT_TRACE("task %s: time trigger, random delay %llds\n", w.path.c_str(), (long long)d);
                     pending.push_back(Pending{ w.path, mono_s() + (x + d - now), true });   /* x <= now: what is left of it */
                 } else due = true;
             }
         if (due) { TT_TRACE("task %s: time trigger\n", w.path.c_str()); start_task(w.path, {}, BY_TRIGGER, 0, nullptr); }
     }
-    time_t mono = mono_s();
+    int64_t mono = mono_s();
     for (size_t i = 0; i < pending.size();) {
         if (pending[i].due > mono) { i++; continue; }
         std::string p = pending[i].path;
@@ -516,7 +544,7 @@ void add_event_triggers(int type, const std::string &only)
             if (has(k, "Delay")) parse_duration(text(k, "Delay"), &d);
             if (delay < 0 || d < delay) delay = d;
         }
-        if (delay >= 0) pending.push_back(Pending{ t.first, mono_s() + (time_t)delay, false });
+        if (delay >= 0) pending.push_back(Pending{ t.first, mono_s() + delay, false });
         node_unref(t.second);
     }
 }
@@ -778,12 +806,11 @@ bool rpc_valid_sddl(const std::string &sd)
     if (raw) fn<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(raw);
     return true;
 }
-void time_to_systime(time_t t, SYSTEMTIME_ *out)
+void time_to_systime(int64_t t, SYSTEMTIME_ *out)
 {
     memset(out, 0, sizeof *out);
-    if (t <= 0) return;
     struct tm tm = {};
-    if (!localtime_r(&t, &tm)) return;
+    if (!tt_localtime64(t, &tm)) return;
     out->wYear = (WORD)(tm.tm_year + 1900);
     out->wMonth = (WORD)(tm.tm_mon + 1);
     out->wDayOfWeek = (WORD)tm.tm_wday;
@@ -791,20 +818,6 @@ void time_to_systime(time_t t, SYSTEMTIME_ *out)
     out->wHour = (WORD)tm.tm_hour;
     out->wMinute = (WORD)tm.tm_min;
     out->wSecond = (WORD)tm.tm_sec;
-}
-time_t systime_to_time(const SYSTEMTIME_ &st)
-{
-    if (st.wYear < 1970 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1 || st.wDay > 31) return 0;
-    struct tm tm = {};
-    tm.tm_year = (int)st.wYear - 1900;
-    tm.tm_mon = (int)st.wMonth - 1;
-    tm.tm_mday = (int)st.wDay;
-    tm.tm_hour = (int)st.wHour;
-    tm.tm_min = (int)st.wMinute;
-    tm.tm_sec = (int)st.wSecond;
-    tm.tm_isdst = -1;
-    time_t t = mktime(&tm);
-    return t > 0 ? t : 0;
 }
 bool parse_guid_str(const std::string &s, GUID *g)
 {
@@ -1567,23 +1580,21 @@ WINAPI void rpc_SchRpcScheduledRuntimes(RPC_MESSAGE_ *msg)
         if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
         else {
             Node *t = nullptr;
-            hr = load_task(h, &t);
+            int64_t cur = time(nullptr), lim = TS_NEVER;
+            /* bug: a date that does not exist was 0: no limit as the end, 1970 as the start */
+            if ((start_ref && !parse_systime(&st_start.wYear, &cur)) || (end_ref && !parse_systime(&st_end.wYear, &lim))) hr = E_INVALIDARG;
+            else hr = load_task(h, &t);
             if (hr == S_OK) {
-                time_t cur = start_ref ? systime_to_time(st_start) : time(nullptr);
-                time_t lim = end_ref ? systime_to_time(st_end) : 0;
                 uint32_t cap = std::min(n_req ? n_req : 64u, 256u);
                 if (Node *tr = find(t, "Triggers")) {
                     while (times.size() < cap) {
-                        time_t best = 0;
-                        for (Node *k : tr->kids) {
-                            time_t nx = next_fire(k, cur);
-                            if (nx && (!lim || nx <= lim) && (!best || nx < best)) best = nx;
-                        }
-                        if (!best) break;
+                        int64_t best = TS_NEVER;
+                        for (Node *k : tr->kids) best = std::min(best, next_fire(k, cur));
+                        if (best == TS_NEVER || best > lim) break;
                         SYSTEMTIME_ out_st;
                         time_to_systime(best, &out_st);
                         times.push_back(out_st);
-                        cur = best + 1;
+                        cur = best;
                     }
                 }
                 node_unref(t);
@@ -1618,7 +1629,7 @@ WINAPI void rpc_SchRpcGetLastRunInfo(RPC_MESSAGE_ *msg)
         if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
         else {
             TaskState st = load_state(join_path(parts));
-            time_to_systime(st.last_run, &last_st);
+            if (st.last_run) time_to_systime(st.last_run, &last_st);
             last_rc = (DWORD)st.result;
         }
     }
@@ -1827,15 +1838,16 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         if (first_logon()) add_event_triggers(TT_LOGON, "");
     }
     int idle = 0;
-    time_t last_check = 0;
+    int64_t last_check = 0;
+    const int look = tt_sched_test_hook("test-fast") ? 100 : 1000;
     while (!stop_requested) {
-        time_t now = time(nullptr), mono = mono_s();
+        int64_t now = time(nullptr), mono = mono_s();
         /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
-        time_t wake = now + 2;
-        for (Watch &w : watched) for (time_t x : w.next) if (x && x < wake) wake = x;
+        int64_t wake = now + 2;
+        for (Watch &w : watched) for (int64_t x : w.next) wake = std::min(wake, x);
         for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
-        int ms = running.empty() ? (int)std::max<time_t>(0, wake - now) * 1000 : 100;
-        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2000));
+        int ms = running.empty() ? (int)std::max<int64_t>(0, wake - now) * 1000 : 100;
+        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2 * look));
         if (pr > 0) {
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
@@ -1846,8 +1858,8 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         reap();
         fire_due(now);
         last_tick = now;
-        if (mono_s() - last_check >= 1) {
-            last_check = mono_s();
+        if (mono_ms() - last_check >= look) {
+            last_check = mono_ms();
             idle = session_alive() || !running.empty() || !pending.empty() || !queued.empty() ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over */
         }
@@ -1857,11 +1869,25 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     close(listen_fd);
     listen_fd = -1;
     { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }   /* (still ours: the engine lock is held until exit) */
+    for (int i = 0; i < 1000 && tt_sched_test_hook("test-late-end"); i++) usleep(10000);   /* (until the test removes it) */
     sched_rpc_stop();
     TT_TRACE("Schedule: stopped\n");
     set_status(1 /* STOPPED */, 0);
 }
+bool autostart_off(void)
+{
+    const char *e = getenv("TITANIA_NO_AUTOSTART_SERVICES");
+    return !tt_prefix || (e && *e && strcmp(e, "0"));
+}
 } // namespace
+
+/* the auto-start services of this host boot are still to be started; from now on they are not */
+bool tt_boot_services_due(bool any)
+{
+    if (autostart_off()) return false;
+    if (!any) first_since("autostart-booted", boot_id());
+    return any;
+}
 
 /* svchost.exe (builtin program): the service host of the standard services Titania runs as processes, started by
  * tt_service_demand_start (services.cpp): a top-level runtime process, its start lock at TITANIA_SERVICE_LOCKFD */
@@ -1883,15 +1909,20 @@ int tt_svchost_main(void)
         /* the boot's auto-start services (services.cpp), once per host boot as Windows' SCM (not at every session: a
          * service the user stopped or that stopped itself, an updater, stays stopped), as soon as a program runs (not
          * for a service's status query alone); DelayedAutoStart ones 120 s into a session, once per boot as well */
-        const char *off_env = getenv("TITANIA_NO_AUTOSTART_SERVICES");
-        bool off = !tt_prefix || (off_env && *off_env && strcmp(off_env, "0")) || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
+        bool off = autostart_off() || strcmp(tt_service_name, "netsvcs"), booted = off, delayed = off;
+        /* asked by the program that started it (tt_boot_services_due), which may have ended by now. Bug: it left them to a
+         * later program, or to none. A host that a service started looks for a program itself */
+        bool asked = getenv("TITANIA_BOOT_SERVICES");
+        unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
+        if (tt_sched_test_hook("test-late-host")) sleep(1);
+        const unsigned look = tt_sched_test_hook("test-fast") ? 100 : 1000;
         for (int idle = 0, up = 0;; up++) {
             bool alive = session_alive();
-            if (!booted && program_runs()) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
+            if (!booted && (asked || program_runs())) { booted = true; if (first_since("autostart-booted", boot_id())) tt_services_autostart(false); }
             if (alive && !delayed && up >= 120) { delayed = true; if (first_since("autostart-delayed", boot_id())) tt_services_autostart(true); }
             idle = alive ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over (no further second holding the locks) */
-            sleep(1);
+            usleep(look * 1000);
         }
         return 0;
     }
@@ -1900,7 +1931,12 @@ int tt_svchost_main(void)
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
     /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
     int lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB)) return 1;
+    if (lk < 0) return 1;
+    /* (again for 2 s: tt_sched_process_there holds it for a moment, an earlier scheduler until it has ended; bug: no start) */
+    for (int64_t end = mono_ms() + 2000; flock(lk, LOCK_EX | LOCK_NB);) {
+        if ((errno != EWOULDBLOCK && errno != EINTR) || mono_ms() >= end) return 1;
+        usleep(2000);
+    }
     sockaddr_un a; socklen_t l;
     if (!engine_addr(&a, &l)) { tt_log("Schedule: no private runtime directory: the Task Scheduler cannot run\n"); return 1; }
     unlink(a.sun_path);
@@ -1933,13 +1969,7 @@ void tt_sched_process_start(void)
     char b[4200];
     snprintf(b, sizeof b, "%s/tasksched/armed", tt_prefix);
     if (access(b, F_OK)) return;
-    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
-    int fd = open(b, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
-        close(fd);
-        if (held) return;
-    }
+    if (tt_sched_process_there()) return;
     tt_service_demand_start("Schedule", { "logon" }, engine_running, false);
 }
 
@@ -2205,10 +2235,10 @@ std::string status_of(const std::string &path, Node *t)
 }
 std::string next_run(Node *t)
 {
-    time_t best = 0, now = time(nullptr);
-    if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) { time_t x = next_fire(k, now); if (x && (!best || x < best)) best = x; }
-    if (!best) return "N/A";
-    struct tm tm; localtime_r(&best, &tm);
+    int64_t best = TS_NEVER, now = time(nullptr);
+    if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) best = std::min(best, next_fire(k, now));
+    struct tm tm;
+    if (best == TS_NEVER || !tt_localtime64(best, &tm)) return "N/A";
     char b[40]; strftime(b, sizeof b, "%m/%d/%Y %I:%M:%S %p", &tm);
     return b;
 }

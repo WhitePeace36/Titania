@@ -2134,42 +2134,55 @@ void tt_process::peb_env_sync(void)
     env_free_evict(evict);
 }
 
+/* The strings of the program's block ("NAME=value\0...\0\0") in UTF-8, of equal names the last; *end is the closing 0. Another
+ * thread may change the block meanwhile, so there is one pass, and only our copies of the strings are looked into. A string
+ * without a '=' after its first character is left out, with strict ERROR_INVALID_PARAMETER. */
+static DWORD env_block_read(const WCHAR *env, bool strict, char ***out, int *out_n, const WCHAR **end)
+{
+    int n = 0, room = 64;
+    char **arr = (char **)malloc((size_t)room * sizeof(char *));
+    DWORD err = arr ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    while (!err) {
+        const size_t len = tt_wcslen(env);
+        char *e = tt_w2u(env, (int)len);
+        if (!e) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
+        if (!*e) { free(e); break; }
+        env += len + 1;
+        char *eq = strchr(e + 1, '=');
+        if (!eq) {
+            free(e);
+            if (strict) err = ERROR_INVALID_PARAMETER;
+            continue;
+        }
+        size_t nl = (size_t)(eq - e);
+        int i = 0;
+        while (i < n && (strncasecmp(arr[i], e, nl) || arr[i][nl] != '=')) i++;
+        if (i < n) { free(arr[i]); arr[i] = e; continue; }
+        if (n + 1 == room) {
+            char **more = (char **)realloc(arr, (size_t)(room *= 2) * sizeof(char *));
+            if (!more) { free(e); err = ERROR_NOT_ENOUGH_MEMORY; break; }
+            arr = more;
+        }
+        arr[n++] = e;
+    }
+    if (err) {
+        for (int i = 0; i < n; i++) free(arr[i]);
+        free(arr);
+        return err;
+    }
+    arr[n] = NULL;
+    *out = arr; *out_n = n; *end = env;
+    return 0;
+}
+
 /* Adopt caller-provided environment block directly as PEB->ProcessParameters->Environment (RtlSetCurrentEnvironment). */
 bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
 {
-    int n_in = 0;
-    size_t env_chars = 0;
-    const WCHAR *scan = env;
-    if (*scan) {
-        while (*scan) {
-            size_t l = tt_wcslen(scan);
-            scan += l + 1;
-            n_in++;
-        }
-        env_chars = (size_t)(scan - env) + 1;
-    } else {
-        env_chars = 2;
-    }
-    char **next = (char **)calloc((size_t)n_in + 1, sizeof(char *));
-    if (!next) return false;
+    char **next = NULL;
     int next_n = 0;
-    for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
-        char *e = tt_w2u(p, -1);
-        if (!e) {
-            for (int i = 0; i < next_n; i++) free(next[i]);
-            free(next);
-            return false;
-        }
-        char *eq = e[0] ? strchr(e + 1, '=') : NULL;
-        if (!eq) { free(e); continue; }
-        size_t nl = (size_t)(eq - e);
-        int dup = -1;
-        for (int i = 0; i < next_n; i++)
-            if (!strncasecmp(next[i], e, nl) && next[i][nl] == '=') { dup = i; break; }
-        if (dup >= 0) { free(next[dup]); next[dup] = e; }
-        else next[next_n++] = e;
-    }
-    next[next_n] = NULL;
+    const WCHAR *end = NULL;
+    if (env_block_read(env, false, &next, &next_n, &end)) return false;
+    const size_t env_chars = std::max<size_t>((size_t)(end - env) + 1, 2);
 
     size_t hsz = tt_heap_size(env);
     SIZE_T env_sz = hsz != (size_t)-1 ? (SIZE_T)hsz : (SIZE_T)(env_chars * sizeof(WCHAR));
@@ -2860,34 +2873,10 @@ static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
 {
     if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int n_in = 0;
-    for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
-        const WCHAR *q = p + 1;
-        while (*q && *q != '=') q++;
-        if (!*q) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        n_in++;
-    }
-    char **next = (char **)calloc((size_t)n_in + 1, sizeof(char *));
-    if (!next) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    char **next = NULL;
     int next_n = 0;
-    for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
-        char *e = tt_w2u(p, -1);
-        char *eq = e ? strchr(e + 1, '=') : NULL;
-        if (!e || !eq) {
-            free(e);
-            for (int i = 0; i < next_n; i++) free(next[i]);
-            free(next);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        size_t nl = (size_t)(eq - e);
-        int dup = -1;
-        for (int i = 0; i < next_n; i++)
-            if (!strncasecmp(next[i], e, nl) && next[i][nl] == '=') { dup = i; break; }
-        if (dup >= 0) { free(next[dup]); next[dup] = e; }
-        else next[next_n++] = e;
-    }
-    next[next_n] = NULL;
+    const WCHAR *end = NULL;
+    if (DWORD err = env_block_read(env, true, &next, &next_n, &end)) { tt_set_last_error(err); return FALSE; }
     char **old = NULL;
     int old_n = 0;
     void *evict = NULL;
@@ -2909,8 +2898,10 @@ static WINAPI BOOL tt_SetEnvironmentStringsA(LPSTR env)
 {
     if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<WCHAR> wblock;
-    for (const char *p = env; *p; p += strlen(p) + 1) {
-        WCHAR *w = tt_acp2w(p, -1);
+    for (const char *p = env; *p; ) {
+        const std::string e(p);   /* read once, as above */
+        p += e.size() + 1;
+        WCHAR *w = tt_acp2w(e.c_str(), (int)e.size());
         if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         size_t n = tt_wcslen(w);
         wblock.insert(wblock.end(), w, w + n + 1);
@@ -3002,9 +2993,12 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD 
 static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
 {
     WCHAR *ws = src ? tt_a2w(src, -1, tt_acp) : NULL;
-    DWORD nw = expand_env(ws, NULL, 0);
-    WCHAR *wd = (WCHAR *)calloc(nw, sizeof(WCHAR));
-    if (wd) expand_env(ws, wd, nw);
+    WCHAR *wd = NULL;
+    for (DWORD nw = expand_env(ws, NULL, 0), got; ; nw = got) {   /* again when a variable got longer in between */
+        free(wd);
+        wd = (WCHAR *)calloc(nw, sizeof(WCHAR));
+        if (!wd || (got = expand_env(ws, wd, nw)) <= nw) break;
+    }
     free(ws);
     char *a = wd ? tt_w2a(wd, -1, tt_acp) : NULL;
     free(wd);

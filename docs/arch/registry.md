@@ -59,7 +59,15 @@ debugger, a frozen cgroup). The call then fails or answers from memory as above.
 opened through it has both halves (either may be missing; a half created later, or re-created, is found; the handle is deleted only when the half it was opened on is); values
 and subkeys are the union with the user's winning, writes go to the user's key when it exists, a
 new key goes where the deepest existing part of its path is (HKLM on a tie), a delete takes the
-user's key first. `HKCU` is `HKU\.Default`; sign-extended predefined
+user's key or value first and the machine's when the user has none; RegDeleteTree lists anew after each delete, so of the subkeys
+both parts go, while `reg delete` and SHDeleteKey delete each name once and only empty the machine's (`delete_below`; Windows 11
+26100, rows `q1440.hkcr.*`). A subkey that refuses stays with the keys above it; RegDeleteTree ends there, the other two go on
+(`*.refused_subkey`). Deliberately not as on Windows: a registry link inside a deleted tree is deleted and never entered. Windows
+follows it and destroys what it leads to, also outside the named key, and with a loop RegDeleteTree fails with 8 and reg.exe and
+SHDeleteKey crash (`q1440.regdel.*.link_*`). Here the target is the user's data and stays; no program can depend on losing it. A named key that is itself a link is followed, as
+on Windows; when it leads to a key that it is in, the walk ends at the first link that leads there again (8), and what comes after
+it stays, as recorded (`*_of_the_link.*`).
+`HKCU` is `HKU\.Default`; sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
 
 Defaults (`seed_defaults`, every start; written only where missing): the identity values, Windows NT\CurrentVersion,
@@ -133,7 +141,7 @@ skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its o
 Names compare as `RtlUpcaseUnicodeChar` sees them (`lower`, in memory only: files and log keep the case given). Values are
 listed, and written to the files, in the order they were made in (`Value::seq`). A link (`REG_OPTION_CREATE_LINK`) is a
 `#link` line (an `L` record); `locate` follows it on every path a program gives, checks each step against the closed keys
-(SECURITY, SAM) and stops after 32. `\REGISTRY` (`top_key`) can be opened and listed only.
+(SECURITY and all below SAM) and stops after 32. `\REGISTRY` (`top_key`) can be opened and listed only.
 
 Program pointers: an unreadable or unwritable one is `ERROR_NOACCESS`. Nothing of the program is touched unguarded
 while the registry lock (and, in a write, the hive's flock) is held: names and data are read before it (`Str`,

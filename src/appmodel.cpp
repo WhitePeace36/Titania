@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 #include <openssl/sha.h>
 #include <string>
 #include <vector>
@@ -170,7 +171,6 @@ const char16_t packages_key[] =
 
 typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 #define HKLM_ ((HANDLE)(ULONG_PTR)(LONG_PTR)(LONG)0x80000002)
 
@@ -304,22 +304,22 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
     size_t name_len = (size_t)(us - fam);
     std::vector<std::u16string> found;
     auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto en = (RegEnumKeyExW_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
     auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE key;
-    if (open && en && close && open(HKLM_, (const WCHAR *)packages_key, 0, 0x20019 /* KEY_READ */, &key) == ERROR_SUCCESS) {
-        WCHAR k[256];
-        for (DWORD i = 0;; i++) {
-            DWORD n = 256;
-            if (en(key, i, k, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+    if (open && close) {
+        std::vector<std::u16string> all;
+        /* (a key that may not be read: no packages; Windows' answer is not recorded) */
+        if (!open(HKLM_, (const WCHAR *)packages_key, 0, 0x20019 /* KEY_READ */, &key)) { tt_reg_list_keys(key, all); close(key); }
+        for (const auto &full : all) {
+            const WCHAR *k = (const WCHAR *)full.c_str();
+            size_t n = full.size();
             if (!valid_full_name(k) || n <= name_len || k[name_len] != '_') continue;
             bool same = true;
             for (size_t j = 0; j < name_len && same; j++) same = (k[j] | 0x20) == (fam[j] | 0x20);
             const WCHAR *pid = k + n - PUBLISHERID_LEN;
             for (size_t j = 0; j < PUBLISHERID_LEN && same; j++) same = (pid[j] | 0x20) == (us[1 + j] | 0x20);
-            if (same) found.emplace_back((const char16_t *)k, n);
+            if (same) found.push_back(full);
         }
-        close(key);
     }
     UINT32 chars = 0;
     for (auto &s : found) chars += (UINT32)s.size() + 1;

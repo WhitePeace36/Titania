@@ -6,9 +6,11 @@
 # exception_ptr, threads/mutexes/condition variables, locales and iostreams, experimental filesystem)
 # tests/msvceh64.cpp (C++ EH and RTTI across vcruntime140) and tests/cxxeh64.cpp (FH3 and FH4 tables). The installers are downloaded once
 # into ~/.cache/titania/redist (reruns reuse them); without network and cache this prints a SKIP line.
-# Run from the repository root: tests/vcredist_native.sh [build-dir]. Prints VCREDIST NATIVE OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/vcredist_native.sh [build-dir]. Prints VCREDIST NATIVE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
+[ -d "$B" ] || { echo "VCREDIST NATIVE FAIL: no build directory $B"; exit 1; }   # (bug: rm -rf got a folder of /)
 R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/vcredist-prefix
 rm -rf "${P:?}"

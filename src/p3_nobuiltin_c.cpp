@@ -14,6 +14,7 @@
 #include "util/guid.h"
 #include "util/file_save.h"
 #include "util/str_conv.h"
+#include "util/reg_list.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -5096,7 +5097,7 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
     }
-    DWORD e = tt_save_file(fname.c_str(), wire.data(), wire.size());
+    DWORD e = tt_save_file(tt::AU(fname.c_str()), wire.data(), wire.size());
     return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 
@@ -5107,7 +5108,7 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
     if (!pFileName) return NMERR_INVALID_PARAMETER_;
     std::string fname;
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
-    char *upath = tt_win_to_unix(fname.c_str());
+    char *upath = tt_win_to_unix(tt::AU(fname.c_str()));
     if (!upath) return NMERR_FILE_NOT_FOUND_;
     int fd = open(upath, O_RDONLY | O_CLOEXEC);
     free(upath);
@@ -5155,7 +5156,7 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
             }
         }
     }
-    DWORD e = tt_save_file(fname.c_str(), text.data(), text.size());
+    DWORD e = tt_save_file(tt::AU(fname.c_str()), text.data(), text.size());
     return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 
@@ -5164,7 +5165,6 @@ typedef LONG (WINAPI *pfn_RegCreateKeyExA)(HKEY, const char *, DWORD, char *, DW
 typedef LONG (WINAPI *pfn_RegOpenKeyExA)(HKEY, const char *, DWORD, DWORD, HKEY *);
 typedef LONG (WINAPI *pfn_RegSetValueExA)(HKEY, const char *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *pfn_RegQueryValueExA)(HKEY, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
-typedef LONG (WINAPI *pfn_RegDeleteTreeA)(HKEY, const char *);
 typedef LONG (WINAPI *pfn_RegDeleteKeyA)(HKEY, const char *);
 typedef LONG (WINAPI *pfn_RegCloseKey)(HKEY);
 
@@ -5686,13 +5686,11 @@ static WINAPI LONG tt_recursiveDeleteKey(HKEY hKeyParent, const char *lpszKeyChi
     if (!hKeyParent || !lpszKeyChild) return 87L; /* ERROR_INVALID_PARAMETER */
     std::string sub;
     if (!read_guest_astr(lpszKeyChild, &sub) || sub.empty()) return 87L;
-    static void *s_deltree = nullptr, *s_delkey = nullptr;
-    auto fn_deltree = (pfn_RegDeleteTreeA)tt_cached_builtin(&s_deltree, "advapi32", "RegDeleteTreeA");
+    std::u16string wide;
+    if (!tt_acp_to_u16(sub.c_str(), sub.size(), wide)) return 87L;
+    if (!tt_reg_delete_tree(hKeyParent, wide)) return 0;
+    static void *s_delkey = nullptr;
     auto fn_delkey  = (pfn_RegDeleteKeyA)tt_cached_builtin(&s_delkey, "advapi32", "RegDeleteKeyA");
-    if (fn_deltree) {
-        LONG rc = fn_deltree(hKeyParent, sub.c_str());
-        if (rc == 0) return 0;
-    }
     return fn_delkey ? fn_delkey(hKeyParent, sub.c_str()) : 2L;
 }
 

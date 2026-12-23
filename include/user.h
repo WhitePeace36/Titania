@@ -108,7 +108,7 @@ typedef struct tt_window {
     /* layered windows (user32_ext.cpp): lw_state 0 not set up, 1 SetLayeredWindowAttributes (lw_*), 2 UpdateLayeredWindow
      * (ulw_*: constant alpha, colour key, ULW_ flags, per-pixel alpha); wrgn: SetWindowRgn, window coordinates */
     uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
-    bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
+    bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: not used any more, to go with the next change here */
     bool frame_dirty;                    /* SetWindowLong changed client rect before next SetWindowPos delivered WM_SIZE */
     bool need_size;                      /* an overlapped window's creation WM_SIZE/WM_MOVE wait for its first ShowWindow */
     bool custom_frame;                   /* WM_NCCALCSIZE stripped/reduced the standard non-client frame (custom chrome -> Wayland CSD) */

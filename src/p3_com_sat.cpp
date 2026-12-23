@@ -4412,6 +4412,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     {
         ULONG tbl = (tk >> 24) & 0xFFu;
         ULONG rid = tk & 0x00FFFFFFu;
+        if (tk == 1u) return TRUE;   /* GetModuleFromScope's token, also in a new scope (no tables) */
         if (tbl == 0x70u) return (meta.us_heap && rid < meta.us_size) ? TRUE : FALSE;
         if (tbl < romd_ecma::kNumTables) return (rid >= 1 && rid <= meta.rows[tbl]) ? TRUE : FALSE;
         return FALSE;

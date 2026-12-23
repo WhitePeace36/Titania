@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -541,9 +542,9 @@ static void test_clock(void)
     CHECK(IMFPresentationClock_GetTimeSource(clock, &got) == S_OK && got == ts);
     if (got) IMFPresentationTimeSource_Release(got);
     CHECK(IMFPresentationClock_GetClockCharacteristics(clock, &caps) == S_OK && (caps & MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ));
-    /* Windows' state table: a first Stop leaves the clock INVALID, Pause needs a running clock */
+    /* Windows' state table: a first Stop makes the clock STOPPED, Pause needs a running clock */
     CHECK(IMFPresentationClock_Stop(clock) == S_OK);
-    CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_INVALID);
+    CHECK(IMFPresentationClock_GetState(clock, 0, &state) == S_OK && state == MFCLOCK_STATE_STOPPED);
     CHECK(IMFPresentationClock_Pause(clock) == MF_E_INVALIDREQUEST);
     CHECK(IMFPresentationClock_Stop(clock) == MF_E_CLOCK_STATE_ALREADY_SET);
     QueryPerformanceCounter(&qa);
@@ -1407,8 +1408,9 @@ static void play_into_grabbers(const WCHAR *file, BYTE r, BYTE g_, BYTE b, doubl
     if (!(f > hz * 0.95 && f < hz * 1.05)) printf("  %ls: tone %.1f Hz (%d frames at %u Hz)\n", file, f, ga.pcm_frames, rate);
     CHECK(gv.starts >= 1 && gv.clocks >= 1 && gv.stops >= 1);
     CHECK(IMFMediaSession_Close(s) == S_OK && wait_event((IMFMediaEventGenerator *)s, MESessionClosed, 5000, NULL) == S_OK);
-    CHECK(gv.shutdowns == 1 && ga.shutdowns == 1);   /* Close shuts the activated sinks down */
+    CHECK(gv.shutdowns == 0 && ga.shutdowns == 0);   /* Close leaves the activated sinks alone, Shutdown shuts them down (row msclose.*, 26100) */
     IMFMediaSession_Shutdown(s);
+    CHECK(gv.shutdowns == 1 && ga.shutdowns == 1);
     IMFMediaSession_Release(s);
     IMFMediaSource_Shutdown(src);
     IMFMediaSource_Release(src);
@@ -1681,7 +1683,7 @@ static void test_resume_playback(void)
     CHECK(wait_event_unbiased((IMFMediaEventGenerator *)s, MESessionStarted, 5000) == S_OK);
     ULONGLONG u_started = unbiased_now(), u_jump = 0, u_end = 0;
     LONGLONG t_before = -1, t_after = -1, sys_after = 0, max_step = 0, prev = -1;
-    int ended = 0, back = 0;
+    int ended = 0, back = 0, stopped = 0;
     while (unbiased_now() - u_started < 80000000) {
         IMFMediaEvent *e = NULL;
         while (IMFMediaEventGenerator_GetEvent((IMFMediaEventGenerator *)s, MF_EVENT_FLAG_NO_WAIT, &e) == S_OK) {
@@ -1692,7 +1694,14 @@ static void test_resume_playback(void)
         MFTIME ct = 0, sys = 0;
         ULONGLONG u = unbiased_now();
         QueryPerformanceCounter(&q);
+        MFCLOCK_STATE cst = MFCLOCK_STATE_INVALID;
+        /* at the end the session stops its clock (it reads 0 then) and sends MESessionEnded after that: the state, read
+         * after the time, tells a time of the running clock; the end itself is waited for above */
         if (pc && IMFPresentationClock_GetCorrelatedTime(pc, 0, &ct, &sys) == S_OK) {
+            HRESULT chr = IMFPresentationClock_GetState(pc, 0, &cst);
+            if (chr == S_OK && cst == MFCLOCK_STATE_STOPPED) { stopped = 1; Sleep(2); continue; }
+            CHECK(chr == S_OK && cst == MFCLOCK_STATE_RUNNING);
+            CHECK(!stopped);   /* only the end stops it */
             if (prev >= 0 && ct < prev) back++;
             if (prev >= 0 && ct - prev > max_step) max_step = ct - prev;
             prev = ct;
@@ -1707,6 +1716,7 @@ static void test_resume_playback(void)
     CHECK(ended && u_end > u_jump);
     CHECK(u_end - u_started >= 16000000 && u_end - u_started < 50000000);   /* 2 s of audio, not cut short */
     CHECK(back == 0 && max_step < 5000000);               /* the clock did not leap */
+    CHECK(prev >= 16000000);                              /* and ran to the end of the audio before it was stopped */
     CHECK(t_after >= t_before && t_after - t_before < 5000000);
     QueryPerformanceCounter(&q);
     CHECK(sys_after >= gap && sys_after <= q.QuadPart);   /* its correlated system time is QPC, with the suspended time */
@@ -3051,6 +3061,23 @@ static HRESULT WINAPI rsc_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
 }
 static IMFAsyncCallbackVtbl rsc_vtbl = { rsc_qi, rsc_addref, rsc_release, rsc_params, rsc_invoke };
 
+/* an access violation on this thread, caught */
+static __thread volatile LONG av_armed;
+static __thread jmp_buf av_jmp;
+static LONG CALLBACK on_av(PEXCEPTION_POINTERS ep)
+{
+    if (av_armed && ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) { av_armed = 0; longjmp(av_jmp, 1); }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define RAISES(call) do { \
+    void *veh_ = AddVectoredExceptionHandler(1, on_av); \
+    volatile int raised_ = 1; \
+    av_armed = 1; \
+    if (!setjmp(av_jmp)) { (void)(call); av_armed = 0; raised_ = 0; } \
+    RemoveVectoredExceptionHandler(veh_); \
+    if (!raised_) { printf("FAIL line %d: no access violation: %s\n", __LINE__, #call); fails++; } \
+} while (0)
+
 static void test_archive_sinks_basic(void)
 {
     HMODULE hmf = GetModuleHandleA("mf.dll");
@@ -3086,23 +3113,58 @@ static void test_archive_sinks_basic(void)
 
     /* invalid argument checks */
     CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
-    CHECK(pMPEG4(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    /* 26100, rows mp4sink.*.NULL_stream, .no_type, .a_wrong_type: a refused MPEG-4 sink leaves the output as it was, an audio sink sets it to NULL */
+    CHECK(pMPEG4(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     sink = (IMFMediaSink *)1;
-    /* no streams is a sink without streams (Wine mf.c test_mpeg4_media_sink; E_INVALIDARG was broken()) */
-    CHECK(pMPEG4(bs, NULL, NULL, &sink) == S_OK && sink);
+    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
     if (sink && sink != (IMFMediaSink *)1) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Release(sink); }
     sink = (IMFMediaSink *)1;
-    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+    CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && sink == (IMFMediaSink *)1);
     CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
-    CHECK(p3GP(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(p3GP(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     CHECK(pMP3(bs, NULL) == E_POINTER);
-    CHECK(pMP3(NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    RAISES(pMP3(NULL, &sink));
+    CHECK(!sink);
     CHECK(pAC3(bs, ac3, NULL) == E_POINTER);
-    CHECK(pAC3(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pAC3(bs, NULL, &sink) == E_POINTER && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pAC3(NULL, NULL, &sink) == E_POINTER && !sink);
+    sink = (IMFMediaSink *)1;
     CHECK(pAC3(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
     CHECK(pADTS(bs, aac, NULL) == E_POINTER);
+    sink = (IMFMediaSink *)1;
     CHECK(pADTS(bs, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(pADTS(NULL, NULL, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
     CHECK(pADTS(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
+
+    /* MFCreateMuxSink without a type (its attributes are optional) makes the MPEG-4 sinks that the exports above refuse; AddStreamSink brings the types */
+    {
+        typedef HRESULT (WINAPI *mux_sink_t)(GUID, IMFAttributes *, IMFByteStream *, IMFMediaSink **);
+        static const GUID container[] = {
+            { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } },   /* MPEG4 */
+            { 0x9ba876f1, 0x419f, 0x4b77, { 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04 } },   /* FMPEG4 */
+            { 0x34c50167, 0x4472, 0x4f34, { 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d } } }; /* 3GP */
+        mux_sink_t pMux = (mux_sink_t)(void *)GetProcAddress(hmf, "MFCreateMuxSink");
+        CHECK(pMux != NULL);
+        for (int i = 0; pMux && i < 3; i++) {
+            IMFStreamSink *ss = NULL;
+            DWORD n = 9;
+            sink = NULL;
+            CHECK(pMux(container[i], NULL, bs, &sink) == S_OK && sink);
+            if (!sink) continue;
+            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 0);
+            if (i == 0) CHECK(IMFMediaSink_AddStreamSink(sink, 1, h264, &ss) == S_OK && ss);
+            if (ss) IMFStreamSink_Release(ss);
+            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+            CHECK(IMFMediaSink_Release(sink) == 0);
+        }
+        sink = NULL;
+    }
 
     /* MPEG4 (video + audio) */
     CHECK(pMPEG4(bs, h264, aac, &sink) == S_OK && sink);

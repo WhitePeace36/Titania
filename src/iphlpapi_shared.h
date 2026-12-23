@@ -59,6 +59,8 @@ inline bool is_container_if(const std::string &n)
            !n.compare(0, 3, "cni") || !n.compare(0, 7, "flannel") ||
            !n.compare(0, 4, "cali") || !n.compare(0, 6, "podman");
 }
+/* an adapter of the host's /sys in a sandbox with a network of its own: GetAdaptersAddresses does not have it */
+bool is_foreign_if(const std::string &n);
 inline uint64_t speed_bps_of(const std::string &speed_mbps)
 {
     long v = speed_mbps.empty() ? 0 : atol(speed_mbps.c_str());

@@ -16,6 +16,7 @@
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 #include "util/sid.h"
 #include "fingerprint.h"
 
@@ -627,7 +628,6 @@ static const char16_t kPackagesKey[] =
 
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 
 static bool reg_get_installed_path(const std::u16string &full, std::u16string &path_out, DWORD *origin_out = nullptr)
@@ -686,94 +686,57 @@ static bool reg_get_installed_path(const std::u16string &full, std::u16string &p
     return true;
 }
 
-static void reg_enum_installed_packages_by_family(const std::u16string &fam_name,
+/* the subkeys of a key of HKLM; 0 (also when the key is not there) or why it cannot be read */
+static LONG reg_list_hklm(const std::u16string &sub, std::vector<std::u16string> &names)
+{
+    SaveLastError save_le;
+    tt_reg_system reg_sys_;
+    static void *s_open = nullptr, *s_close = nullptr;
+    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
+    if (!pOpen || !pClose) return ERROR_SUCCESS;
+
+    size_t sub_bytes = (sub.size() + 1) * sizeof(WCHAR);
+    size_t off_h     = (sub_bytes + 7u) & ~7u;
+    GuestScratch gs(off_h + 16u);
+    if (!gs) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    HANDLE *g_h = (HANDLE *)(gs.ptr + off_h);
+    memcpy(gs.ptr, sub.c_str(), sub_bytes);
+    LONG err = pOpen(HKLM_KB2, (const WCHAR *)gs.ptr, 0, 0x20019u /* KEY_READ */, g_h);
+    if (!err) {
+        err = tt_reg_list_keys(*g_h, names);
+        pClose(*g_h);
+    }
+    return tt_reg_gone(err) ? ERROR_SUCCESS : err;
+}
+
+static LONG reg_enum_installed_packages_by_family(const std::u16string &fam_name,
                                                   const std::u16string &fam_pid,
                                                   std::vector<std::u16string> &out)
 {
-    out.clear();
-    SaveLastError save_le;
-    tt_reg_system reg_sys_;
-    static void *s_open = nullptr, *s_enum = nullptr, *s_close = nullptr;
-    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
-    auto pEnum  = (RegEnumKeyExW_t)tt_cached_builtin(&s_enum, "advapi32", "RegEnumKeyExW");
-    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
-    if (!pOpen || !pEnum || !pClose) return;
-
-    size_t key_bytes = sizeof(kPackagesKey);
-    size_t off_h   = (key_bytes + 7u) & ~7u;
-    size_t off_len = off_h + 16u;
-    size_t off_buf = off_len + 16u;
-    GuestScratch gs(off_buf + 512u);
-    if (!gs) return;
-
-    WCHAR *g_key  = (WCHAR *)gs.ptr;
-    HANDLE *g_h   = (HANDLE *)(gs.ptr + off_h);
-    DWORD *g_len  = (DWORD *)(gs.ptr + off_len);
-    WCHAR *g_name = (WCHAR *)(gs.ptr + off_buf);
-
-    memcpy(g_key, kPackagesKey, key_bytes);
-    if (pOpen(HKLM_KB2, g_key, 0, 0x20019u /* KEY_READ */, g_h) != ERROR_SUCCESS) return;
-    HANDLE hkey = *g_h;
-
-    for (DWORD idx = 0;; idx++) {
-        *g_len = 256u;
-        LONG er = pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr);
-        if (er == 234 /* ERROR_MORE_DATA */) continue;
-        if (er != ERROR_SUCCESS) break;
-        std::u16string full((const char16_t *)g_name, *g_len);
+    std::vector<std::u16string> all;
+    LONG err = reg_list_hklm(kPackagesKey, all);
+    for (auto &full : all) {
         ParsedFullName pf;
-        if (!parse_full_name(full, pf)) continue;
-        if (eq_ascii_ci(pf.name, fam_name) && eq_ascii_ci(pf.publisher_id, fam_pid)) {
+        if (parse_full_name(full, pf) && eq_ascii_ci(pf.name, fam_name) && eq_ascii_ci(pf.publisher_id, fam_pid))
             out.push_back(std::move(full));
-        }
     }
-    pClose(hkey);
+    return err;
 }
 
-static void reg_enum_package_apps(const std::u16string &full, const std::u16string &family,
+static LONG reg_enum_package_apps(const std::u16string &full, const std::u16string &family,
                                   std::vector<std::u16string> &aumids)
 {
-    aumids.clear();
-    SaveLastError save_le;
-    tt_reg_system reg_sys_;
-    static void *s_open = nullptr, *s_enum = nullptr, *s_close = nullptr;
-    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
-    auto pEnum  = (RegEnumKeyExW_t)tt_cached_builtin(&s_enum, "advapi32", "RegEnumKeyExW");
-    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
-    if (!pOpen || !pEnum || !pClose) return;
-
-    std::u16string sub = kPackagesKey;
-    sub += u'\\';
-    sub += full;
-    sub += u"\\Applications";
-    size_t sub_bytes = (sub.size() + 1) * sizeof(WCHAR);
-    size_t off_h   = (sub_bytes + 7u) & ~7u;
-    size_t off_len = off_h + 16u;
-    size_t off_buf = off_len + 16u;
-    GuestScratch gs(off_buf + 512u);
-    if (!gs) return;
-
-    WCHAR *g_sub  = (WCHAR *)gs.ptr;
-    HANDLE *g_h   = (HANDLE *)(gs.ptr + off_h);
-    DWORD *g_len  = (DWORD *)(gs.ptr + off_len);
-    WCHAR *g_name = (WCHAR *)(gs.ptr + off_buf);
-    memcpy(g_sub, sub.c_str(), sub_bytes);
-
-    if (pOpen(HKLM_KB2, g_sub, 0, 0x20019u /* KEY_READ */, g_h) != ERROR_SUCCESS) return;
-    HANDLE hkey = *g_h;
-    for (DWORD idx = 0;; idx++) {
-        *g_len = 256u;
-        LONG er = pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr);
-        if (er == 234 /* ERROR_MORE_DATA */) continue;
-        if (er != ERROR_SUCCESS) break;
-        std::u16string entry((const char16_t *)g_name, *g_len);
+    std::vector<std::u16string> all;
+    LONG err = reg_list_hklm(std::u16string(kPackagesKey) + u'\\' + full + u"\\Applications", all);
+    for (auto &entry : all) {
         if (entry.find(u'!') != std::u16string::npos) {
             aumids.push_back(std::move(entry));
         } else if (validate_praid(entry)) {
             aumids.push_back(family + u"!" + entry);
         }
     }
-    pClose(hkey);
+    return err;
 }
 
 /* ============================================================================
@@ -1056,7 +1019,7 @@ static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT3
         return ERROR_INVALID_PARAMETER;
 
     std::vector<std::u16string> aumids;
-    reg_enum_package_apps(snap.full_name, snap.parsed.family_name(), aumids);
+    if (LONG err = reg_enum_package_apps(snap.full_name, snap.parsed.family_name(), aumids)) return err;
     if (aumids.empty()) {
         *bufferLength = 0;
         if (count) *count = 0;
@@ -1116,7 +1079,7 @@ static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName
     if (!parse_family_name(fam, fam_name, fam_pid)) return ERROR_INVALID_PARAMETER;
 
     std::vector<std::u16string> found;
-    reg_enum_installed_packages_by_family(fam_name, fam_pid, found);
+    if (LONG e = reg_enum_installed_packages_by_family(fam_name, fam_pid, found)) return e;
 
     size_t total_chars = 0;
     for (const auto &s : found) {

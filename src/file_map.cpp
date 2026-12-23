@@ -1,6 +1,7 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
 #include "module_lookup.h"
+#include "util/sa_copy.h"
 #include "util/pe_view.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
@@ -413,7 +414,6 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
     if (track_file || s.hold >= 0 || (prot & 0x1000000u)) file_map_track(o, s.fd, prot);
-    if (!s.existed && sa) tt_object_created(o, sa);
     o->name = name; tt_named_register(o);
     return o;
 }
@@ -522,7 +522,7 @@ static DWORD prot_to_section_access(DWORD prot)
     if (page == 0x20u || page == 0x40u || page == 0x80u) r |= 0x8u; /* SECTION_MAP_EXECUTE */
     return r | TT_ACCESS_TRACKED_;
 }
-static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access, bool from_cfm, DWORD raw_access)
+static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access, bool from_cfm, DWORD raw_access, DWORD refused)
 {
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
@@ -546,7 +546,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
         return h;
     }
     tt_named_sec s; DWORD err = 0;
-    if (!tt_named_section_open(nm, file_fd, size, prot, true, &s, &err, sa)) { free(pn); tt_set_last_error(err); return NULL; }
+    if (!tt_named_section_open(nm, file_fd, size, prot, !refused, &s, &err, sa)) { free(pn); tt_set_last_error(refused && err == ERROR_FILE_NOT_FOUND ? refused : err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm), sa, file_fd >= 0);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : (access | (raw_access & 0x01000000u));
@@ -575,7 +575,8 @@ DWORD tt_file_section_size_error(uint64_t size)
 }
 static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access, bool from_cfm = false, DWORD raw_access = 0)
 {
-    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    const DWORD refused = tt_sa_check(sa);   /* not 0 below: only a section that exists is opened */
+    if (refused && !(name && *name && tt_sa_refuses_new(refused, sa))) { tt_set_last_error(refused); return NULL; }
     if (((access | raw_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return NULL;
@@ -622,7 +623,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             DWORD err = 0;
             char *pn = tt_pns_translate(name, &err);
             if (err) { close(ifd); tt_set_last_error(err); return NULL; }
-            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : img_aligned, prot, sa, access, from_cfm, raw_access);
+            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : img_aligned, prot, sa, access, from_cfm, raw_access, refused);
             close(ifd);
             return h;
         }
@@ -651,7 +652,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE && !(prot & S_RESERVE)) prot |= S_COMMIT;   /* kept for a MEM_RESERVE view's VirtualQuery */
     if (file != INVALID_HANDLE_VALUE) prot &= ~(DWORD)S_RESERVE;
-    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm, raw_access);   /* shared with other processes */
+    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm, raw_access, refused);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         unsigned mfd_flags = MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL);
@@ -696,7 +697,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
-        else if (size > (uint64_t)st.st_size) {
+        else if (size > (uint64_t)st.st_size && !refused) {
             /* the new tail's space allocated, as Windows does (tt_file_grow; a full disk: ERROR_DISK_FULL) */
             if (int e = tt_file_grow(fd, (uint64_t)st.st_size, size)) {
                 /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
@@ -709,7 +710,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         }
     }
     if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */
-        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access, from_cfm, raw_access);
+        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access, from_cfm, raw_access, refused);
         close(fd);
         return h;
     }

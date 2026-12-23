@@ -31,6 +31,7 @@
 #include "hid.h"
 #include "fingerprint.h"
 #include "display.h"
+#include "iphlpapi_shared.h"
 #include "joystick.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
@@ -490,6 +491,7 @@ void sync_nodes(bool force = false)
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
         }
         sync_in_progress = true;
+        tt_nosuspend_enter();   /* (bug: a thread terminated in the scan left every later device query waiting for it) */
     }
     /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
@@ -671,6 +673,7 @@ void sync_nodes(bool force = false)
         __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
         sync_in_progress = false;
         pthread_cond_broadcast(&sync_cv);
+        tt_nosuspend_leave();
     }
 }
 static DWORD next_devinst_handle = 2;
@@ -2095,6 +2098,7 @@ std::string tt_devenum_disk_id(const std::string &vendor, const std::string &mod
  * its child: device/..) or USB device's, the pci.ids names, the Linux driver as its service */
 bool tt_devenum_nic(const std::string &ifname, tt_devenum_nic_info &out)
 {
+    if (tt_net::is_foreign_if(ifname)) return false;
     std::string base = "/sys/class/net/" + ifname;
     char *rp = realpath(tt_fp::host_path((base + "/device").c_str()).c_str(), nullptr);
     if (!rp) return false;

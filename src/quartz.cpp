@@ -481,13 +481,17 @@ public:
     bool worker_ref_ = false;             /* and holds a reference of the graph (Release) */
     unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
-    std::vector<pthread_t> starters_;     /* the threads in start_filters() */
+    struct Changer { pthread_t thread; bool start; };
+    std::vector<Changer> changers_;       /* the threads in start_filters() (`start`) and those with a Changing */
+    unsigned late_stops_ = 0;             /* Stops of threads that are not in changers_ */
     HANDLE async_thread_ = nullptr;
     pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for async_cond_ and the members above from run_pending_ on */
     pthread_cond_t async_cond_ = PTHREAD_COND_INITIALIZER;   /* with async_lock_ (non-recursive) */
     pthread_t async_tid_{};
     bool async_tid_set_ = false;
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
+    REFERENCE_TIME told_ = INT64_MIN;   /* the latest stream time GetCurrentPosition gave since start_ */
+    bool settled_ = false;           /* pause_stream_ is the position already: the state follows once every filter has paused or stopped */
     REFERENCE_TIME resume_pos_ = -1; /* where the next start begins (after Stop) */
     LONGLONG seg_start_ = 0;         /* media time of stream time 0 */
     LONGLONG cached_stop_ = 0;       /* last valid GetStopPosition for completed graphs */
@@ -536,7 +540,7 @@ public:
         {
             tt::ScopedLock al(async_lock_);
             if (!worker_ref_ && worker_starting_) { worker_ref_ = true; inner_addref(); }
-            worker = worker_ref_;
+            worker = worker_ref_ && worker_starting_;   /* else it is giving the reference back */
         }
         const ULONG r = inner_release();
         return r && worker ? r - 1 : r;
@@ -554,9 +558,10 @@ public:
     }
     ~Graph()
     {
+        inner_addref();   /* a filter's AddRef and Release on the graph from here on do not reach 0 again (bug: it was deleted twice) */
         HANDLE t;
         cancel_run(State_Stopped);
-        wait_starts(true);
+        wait_starts();
         {
             tt::ScopedLock l(lock_);
             {
@@ -1822,12 +1827,14 @@ public:
     }
     void set_state(FILTER_STATE s)
     {
+        settled_ = false;
         __atomic_store_n(&state_, s, __ATOMIC_RELEASE);
         if (s != State_Running) {
             tt::ScopedLock el(ev_lock_);
             pthread_cond_broadcast(&ev_cond_);
         }
     }
+    bool stopped() { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE) == State_Stopped; }
     bool is_run_pending() { tt::ScopedLock al(async_lock_); return run_pending_; }
     /* running with the filters started (not waiting for them to cue) */
     bool running_now() { return state_ == State_Running && !is_run_pending(); }
@@ -1849,9 +1856,23 @@ public:
         if (resume_pos_ >= 0) { seg_start_ = resume_pos_; resume_pos_ = -1; }
         pause_stream_ = 0;
     }
+    /* the position stops here, at `clk`'s time (pinned; the graph ran since `st`). Bug: until every filter had paused or
+     * stopped it ran on for other threads, then stepped back */
+    void settle(ComBoxQ *clk, REFERENCE_TIME st)
+    {
+        REFERENCE_TIME t = now_100ns();
+        static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
+        clk->unpin();
+        tt::ScopedLock l(lock_);
+        pause_stream_ = std::max(t - st, told_);
+        settled_ = true;
+    }
     HRESULT pause()
     {
         Pin pin(this);
+        Changing here(this);   /* before the state is looked at (bug: a Pause during another thread's seek or Run was lost) */
+        unsigned stops;
+        { tt::ScopedLock al(async_lock_); stops = late_stops_; }
         bool from_stopped = false;
         ComBoxQ *clk = nullptr;
         REFERENCE_TIME st = 0;
@@ -1866,15 +1887,7 @@ public:
             }
             cancel_run(State_Paused);
         }
-        wait_starts(true);
-        { tt::ScopedLock l(lock_); from_stopped = state_ == State_Stopped; }   /* a message handled there can have stopped the graph */
-        if (clk) {
-            REFERENCE_TIME t = now_100ns();
-            static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
-            clk->unpin();
-            tt::ScopedLock l(lock_);
-            pause_stream_ = t - st;
-        }
+        if (clk) settle(clk, st);
         if (from_stopped) prepare_from_stopped();
         reset_completion();
         HRESULT ret = S_OK;
@@ -1882,10 +1895,13 @@ public:
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) {
                 HRESULT hr = b->f->Pause();
-                if (hr < 0) { stop_filters(); return hr; }
+                if (hr < 0) { stop_filters(); tt::ScopedLock l(lock_); settled_ = false; return hr; }
                 if (hr == S_FALSE) ret = S_FALSE;
             }
         }
+        bool late;   /* stopped by another thread, which waits for this one or did not wait any longer */
+        { tt::ScopedLock al(async_lock_); late = stops != late_stops_ && want_ == State_Stopped; }
+        if (late) { stop_filters(); return ret; }
         tt::ScopedLock l(lock_);
         set_state(State_Paused);
         return ret;
@@ -1926,39 +1942,69 @@ public:
         const bool ran = state_ == State_Running && !run_pending_;
         want_ = want;
         run_pending_ = false;
-        if (!starting_here_locked()) run_gen_++;
+        if (!changing_here_locked(true)) run_gen_++;
+        if (want == State_Stopped && !changing_here_locked()) late_stops_++;
         pthread_cond_broadcast(&async_cond_);   /* get_state waits for the pending run to end */
         return ran;
     }
     /* Waits until no other thread is telling a filter to run, so that this call comes after it. Windows holds the
      * graph's lock across both. The wait ends after a second, for a filter whose Run waits for this very thread:
-     * start_filters() then stops or pauses that filter itself. `cancel`: for Pause and Stop, after cancel_run(); a Run
-     * from a message handled in the wait is cancelled too. */
-    void wait_starts(bool cancel)
+     * start_filters() then stops that filter itself. For Stop, after cancel_run(); a Run from a message handled in the
+     * wait is cancelled too. */
+    void wait_starts()
     {
         const REFERENCE_TIME deadline = now_100ns() + 10000000;
         tt::ScopedLock al(async_lock_);
         const FILTER_STATE want = want_;
-        while (starting_elsewhere_locked() && now_100ns() < deadline) {
+        while (changing_elsewhere_locked() && now_100ns() < deadline) {
             tt::cond_wait_answering(&async_cond_, &async_lock_);
-            if (cancel) { want_ = want; run_pending_ = false; run_gen_++; }
+            want_ = want;
+            run_pending_ = false;
+            run_gen_++;
         }
     }
-    /* called from a filter's Run (async_lock_ held) */
-    bool starting_here_locked()
+    /* called from a filter's Run (`start`) or from any change of state on this thread (async_lock_ held) */
+    bool changing_here_locked(bool start = false)
     {
-        for (pthread_t t : starters_) if (pthread_equal(t, pthread_self())) return true;
+        for (const Changer &c : changers_) if (pthread_equal(c.thread, pthread_self()) && (c.start || !start)) return true;
         return false;
     }
-    /* another thread is in the middle of a start (async_lock_ held) */
-    bool starting_elsewhere_locked() { return !starters_.empty() && !starting_here_locked(); }
-    static void start_over(void *self)
+    /* another thread is in the middle of a change, or the worker still has the graph's reference from one (async_lock_ held;
+     * bug: GetState came back first, and the graph lived on for a moment after its last Release) */
+    bool changing_elsewhere_locked()
+    {
+        if (worker_ref_ && !(async_tid_set_ && pthread_equal(pthread_self(), async_tid_))) return true;
+        return !changers_.empty() && !changing_here_locked();
+    }
+    /* This thread changes the filters' state or is about to, and the calls of other threads wait for it. Windows holds the graph's lock over the whole of Run, Pause and a seek (bug: Stop on another thread
+     * saw the state from before or in between, did nothing, and the graph ran on after it). */
+    struct Changing {
+        Graph *g;
+        tt::CallEntry entry;   /* listed and taken off under the lock: an ended thread stops where that is unlocked */
+        __attribute__((always_inline)) explicit Changing(Graph *graph, bool on = true)
+            : g(on ? graph : nullptr), entry(change_over) { if (g) g->change_begin(entry); }
+        ~Changing() { if (!g) return; tt::ScopedLock al(g->async_lock_); g->change_over_locked(); entry.pop(); }
+    };
+    void change_begin(tt::CallEntry &entry)
+    {
+        const REFERENCE_TIME deadline = now_100ns() + 10000000;
+        tt::ScopedLock al(async_lock_);
+        while (changing_elsewhere_locked() && now_100ns() < deadline) tt::cond_wait_answering(&async_cond_, &async_lock_);
+        changers_.push_back({ pthread_self(), false });
+        entry.held(this);
+    }
+    void change_over_locked()
+    {
+        for (size_t i = changers_.size(); i--;)
+            if (pthread_equal(changers_[i].thread, pthread_self())) { changers_.erase(changers_.begin() + (long)i); break; }
+        pthread_cond_broadcast(&async_cond_);
+    }
+    static void change_over(void *self)
     {
         Graph *g = static_cast<Graph *>(self);
+        if (!g) return;
         tt::ScopedLock al(g->async_lock_);
-        for (size_t i = g->starters_.size(); i--;)
-            if (pthread_equal(g->starters_[i], pthread_self())) { g->starters_.erase(g->starters_.begin() + (long)i); break; }
-        pthread_cond_broadcast(&g->async_cond_);
+        g->change_over_locked();
     }
     /* cancelled while `f` was told to run: it follows the call that cancelled the start. False: not cancelled. */
     bool start_cancelled(unsigned gen, IBaseFilter_ *f)
@@ -1977,17 +2023,21 @@ public:
      * new_run(): a Pause or Stop after it wins */
     HRESULT start_filters(REFERENCE_TIME start, unsigned gen)
     {
+        tt::CallEntry entry(change_over);   /* as Changing's */
         {
             tt::ScopedLock l(lock_);
             tt::ScopedLock al(async_lock_);
             if (gen != run_gen_) return S_OK;
             run_pending_ = false;
             start_ = start;
-            starters_.push_back(pthread_self());
+            told_ = INT64_MIN;
+            changers_.push_back({ pthread_self(), true });
+            entry.held(this);
         }
-        HRESULT hr;
-        { tt_unwind_entry u(this, start_over); hr = run_filters(start, gen); }
-        start_over(this);
+        HRESULT hr = run_filters(start, gen);
+        tt::ScopedLock al(async_lock_);
+        change_over_locked();
+        entry.pop();
         return hr;
     }
     HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
@@ -2047,22 +2097,31 @@ public:
             /* GetState can block until a renderer gets its sample: not under the graph lock */
             std::vector<IBaseFilter_ *> fs;
             for (auto *b : boxes) fs.push_back(b->f);
-            bool cued = all_cued(fs, 10);
-            for (auto *b : boxes) b->unpin();
+            bool cued = all_cued(fs, 10), ref = false;
             if (cued) {
-                {
-                    tt::ScopedLock al(g->async_lock_);
-                    g->worker_starting_ = true;
-                }
-                g->start_filters(g->default_start(), gen);
-                bool ref;
-                {
+                /* after another thread's seek or IMediaFilter::Run (bug: in the middle of it, so a filter was told to run
+                 * twice at once); after a seek the filters cue again */
+                Changing here(g);
+                cued = all_cued(fs, 0);
+                if (cued) {
+                    {
+                        tt::ScopedLock al(g->async_lock_);
+                        g->worker_starting_ = true;
+                    }
+                    g->start_filters(g->default_start(), gen);
                     tt::ScopedLock al(g->async_lock_);
                     ref = g->worker_ref_;
-                    g->worker_starting_ = g->worker_ref_ = false;
+                    g->worker_starting_ = false;
                 }
-                if (ref && !g->inner_release()) return;   /* the graph is gone */
-            } else {
+            }
+            for (auto *b : boxes) b->unpin();
+            if (ref) {
+                if (!g->inner_release()) return;   /* the graph is gone */
+                tt::ScopedLock al(g->async_lock_);
+                g->worker_ref_ = false;
+                pthread_cond_broadcast(&g->async_cond_);
+            }
+            if (!cued) {
                 tt::ScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
                     cond_wait_ms(&g->async_cond_, &g->async_lock_, 10);
@@ -2085,13 +2144,23 @@ public:
         }
         return S_FALSE;
     }
+    /* A Run has nothing to do, also in the handler of a message from a filter's Run. Not while another thread pauses
+     * the graph: this Run comes after that Pause (bug: it was lost). */
+    bool runs_already()
+    {
+        tt::ScopedLock l(lock_);
+        tt::ScopedLock al(async_lock_);
+        return state_ == State_Running && want_ == State_Running;
+    }
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
     HRESULT run()
     {
         Pin pin(this);
         bool was_stopped = false;
+        if (runs_already()) return is_run_pending() ? S_FALSE : S_OK;
+        Changing here(this);
         {
-            tt::ScopedLock l(lock_);
+            tt::ScopedLock l(lock_);   /* again: after another thread's Run, Pause or Stop */
             if (state_ == State_Running) return is_run_pending() ? S_FALSE : S_OK;
             was_stopped = (state_ == State_Stopped);
         }
@@ -2101,6 +2170,7 @@ public:
         unsigned gen;
         {
             tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped) return ret;   /* another thread's Stop ended the pause */
             set_state(State_Running);
             gen = new_run();
         }
@@ -2123,6 +2193,8 @@ public:
     {
         Pin pin(this);
         bool was_stopped = false;
+        if (runs_already() && !is_run_pending()) return S_OK;
+        Changing here(this);   /* a filter that is still in the Run before gets this start time last */
         {
             tt::ScopedLock l(lock_);
             if (running_now()) return S_OK;   /* still cueing after IMediaControl::Run: start the filters now */
@@ -2136,7 +2208,6 @@ public:
             set_state(State_Running);
             gen = new_run();
         }
-        wait_starts(false);   /* or a filter gets the start time of the run this one replaces last */
         return start_filters(start, gen);
     }
     HRESULT stop_filters()
@@ -2154,7 +2225,7 @@ public:
     HRESULT halt()
     {
         const bool was_running = cancel_run(State_Stopped);
-        wait_starts(true);
+        wait_starts();
         if (was_running) {
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) b->f->Pause();
@@ -2164,10 +2235,15 @@ public:
     HRESULT stop()
     {
         Pin pin(this);
+        ComBoxQ *clk = nullptr;
+        REFERENCE_TIME st = 0;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped) return S_OK;
+            tt::ScopedLock al(async_lock_);
+            if (state_ == State_Stopped && !changing_elsewhere_locked()) return S_OK;
+            if (state_ == State_Running && !run_pending_ && clock_ && !settled_) { clk = clock_; clk->pin(); st = start_; }
         }
+        if (clk) settle(clk, st);
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
         HRESULT hr = halt();
@@ -2195,7 +2271,7 @@ public:
             bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
             const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
             while (!on_async) {
-                const REFERENCE_TIME end = run_pending_ ? deadline : !in_sent && starting_elsewhere_locked() ? start_deadline : 0;
+                const REFERENCE_TIME end = run_pending_ ? deadline : !in_sent && changing_elsewhere_locked() ? start_deadline : 0;
                 const REFERENCE_TIME n = now_100ns();
                 if (!end || (ms != 0xFFFFFFFF && n >= end)) break;
                 tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((end - n) / 10000 + 1, 10));
@@ -2656,16 +2732,17 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     bool use_clock = false;
     bool run_clock = false;
     REFERENCE_TIME start_t = 0, pause_st = 0;
+    LONGLONG held = -1;   /* where it stopped; the clock's release and the program's memory wait for the unlock */
     ComBoxQ *clk = nullptr;
     {
-        tt::UnwindLock l(g->lock_);
-        if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ == State_Stopped) held = g->resume_pos_;
         pos = g->seg_start_;
         rate = g->rate_;
         pause_st = g->pause_stream_;
         start_t = g->start_;
         use_clock = (g->clock_ != nullptr || g->state_ == State_Stopped);
-        if (use_clock && g->running_now() && g->clock_) {
+        if (use_clock && g->running_now() && g->clock_ && !g->settled_) {
             run_clock = true;
             clk = g->clock_;
             clk->pin();
@@ -2677,8 +2754,16 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
             REFERENCE_TIME now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
             st = now - start_t;
+            {
+                tt::ScopedLock l(g->lock_);
+                if (g->start_ != start_t || g->seg_start_ != pos) {}   /* (another run) */
+                else if (g->state_ == State_Running && !g->settled_) g->told_ = std::max(g->told_, st);
+                else if (g->state_ != State_Stopped) st = g->pause_stream_;   /* (it settled meanwhile) */
+                else held = g->resume_pos_;
+            }
+            clk->unpin();
         }
-        if (clk) clk->unpin();
+        if (held >= 0) { *cur = held; return S_OK; }
         if (st > 0) pos += (LONGLONG)(st * rate);
     } else {   /* no clock: what the renderers' upstream has delivered (stopped: the cached position, Windows) */
         std::vector<IMediaSeeking_ *> s = g->seekers();
@@ -2735,6 +2820,8 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
         if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
         newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
     }
+    Graph::Pin pin(g);
+    Graph::Changing here(g, cpos != 0);
     /* running: paused around the seek; not while the filters still cue after Run (they are paused) */
     bool was_running = false;
     {
@@ -2767,7 +2854,7 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
         else need_reset_completion = true;
     }
     if (need_reset_completion) g->reset_completion();
-    if (cpos && was_running) g->run();
+    if (cpos && was_running && !g->stopped()) g->run();
     if (ret >= 0) {
         if (cur && (cf & AM_SEEKING_ReturnTime)) *cur = rc;
         if (stop && (sf & AM_SEEKING_ReturnTime)) *stop = rs;
@@ -2825,6 +2912,8 @@ HRESULT Seeking::SetRate(double rate)
         tt::ScopedLock l(g->lock_);
         return rate == g->rate_ ? S_OK : E_NOTIMPL;
     }
+    Graph::Pin pin(g);
+    Graph::Changing here(g);
     FILTER_STATE was = State_Stopped;
     bool was_running = false;
     {
@@ -2850,7 +2939,7 @@ HRESULT Seeking::SetRate(double rate)
             g->pause_stream_ = 0;
         }
     }
-    if (was_running) g->run();
+    if (was_running && !g->stopped()) g->run();
     for (auto *x : s) x->Release();
     for (auto *x : s2) x->Release();
     return ret;

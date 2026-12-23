@@ -8,7 +8,7 @@ static bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
 {
     if (!sd || !tt_mem_readable(sd, 4)) return false;
     BYTE hdr[4];
-    memcpy(hdr, sd, 4);
+    tt_read_once(hdr, sd);
     WORD c = tt_rd16_le(hdr + 2);
     *rev = hdr[0];
     *ctrl = c;
@@ -22,7 +22,7 @@ static bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
     } else {
         if (!tt_mem_readable(sd, sizeof(SD_))) return false;
         SD_ s;
-        memcpy(&s, sd, sizeof(s));
+        tt_read_once(s, sd);
         parts[0] = s.Owner; parts[1] = s.Group; parts[2] = s.Sacl; parts[3] = s.Dacl;
     }
     return true;
@@ -114,19 +114,22 @@ static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits
     sd->Control = (WORD)((sd->Control & ~mask) | (bits & mask));
     return TRUE;
 }
-/* header, then owner, group, SACL, DACL */
-static BYTE *make_self_relative(const sd_view &v, DWORD *size)
+/* header, then owner, group, SACL, DACL; v is Titania's own copy: its lengths are read again */
+static DWORD self_relative_size(const sd_view &v)
 {
-    const BYTE *p[4] = { v.part[0], v.part[1], (v.ctrl & 0x10) ? v.part[2] : NULL, (v.ctrl & 0x4) ? v.part[3] : NULL };
-    DWORD len[4], total = 20;
-    for (int i = 0; i < 4; i++) { len[i] = !p[i] ? 0 : i < 2 ? sid_len(p[i]) : ((const ACL_ *)p[i])->AclSize; total += len[i]; }
-    *size = total;
-    BYTE *b = (BYTE *)tt_local_alloc(total, true);
-    if (!b) return NULL;
+    DWORD n = 20;
+    for (int i = 0; i < 4; i++) if (v.part[i]) n += i < 2 ? sid_len(v.part[i]) : ((const ACL_ *)v.part[i])->AclSize;
+    return n;
+}
+static void put_self_relative(BYTE *b, const sd_view &v)
+{
+    memset(b, 0, 20);
     b[0] = 1; tt_wr16_le(b + 2, (WORD)(v.ctrl | 0x8000));
     DWORD at = 20;
-    for (int i = 0; i < 4; i++) if (p[i]) { tt_wr32_le(b + 4 + 4 * i, at); memcpy(b + at, p[i], len[i]); at += len[i]; }
-    return b;
+    for (int i = 0; i < 4; i++) if (const BYTE *p = v.part[i]) {
+        DWORD l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
+        tt_wr32_le(b + 4 + 4 * i, at); memcpy(b + at, p, l); at += l;
+    }
 }
 /* MakeSelfRelativeSD / MakeAbsoluteSD copy the owner and group unchecked, 8 + 4 * SubAuthorityCount bytes each (Win11
  * 26100: a zeroed SID is 8 bytes); those bytes must be readable */
@@ -143,24 +146,17 @@ static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
     if (!tt_mem_writable(len, sizeof(*len)) || !tt_mem_readable(abs, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (abs->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     NTSTATUS pst = 0;
-    if (!probe_sd_read(abs, &pst) || (abs->Revision == 1 && !sids_readable(abs))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    sd_view v;
+    sd_snap v;
     bool bad_acl = false;
-    if (!view_sd(abs, (size_t)-1, v, &bad_acl, false)) {
-        tt_set_last_error(abs->Revision != 1 ? 1305 /* ERROR_UNKNOWN_REVISION */ : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR);
+    if (!sd_copy(v, abs, &pst, &bad_acl, SD_ANY_SID)) {
+        tt_set_last_error(pst ? 998 /* ERROR_NOACCESS */ : v.rev != 1 ? 1305 /* ERROR_UNKNOWN_REVISION */ : bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR);
         return FALSE;
     }
-    DWORD n; BYTE *b = make_self_relative(v, &n);
-    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    bool fits = rel && *len >= n;
-    if (fits) {
-        if (!tt_mem_writable(rel, n)) { tt_heap_free(b); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        memcpy(rel, b, n);
-    } else {
-        *len = n;
-    }
-    tt_heap_free(b);
-    if (!fits) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (v.ctrl & 0x8000) { tt_set_last_error(1361); return FALSE; }   /* it changed since the check above */
+    DWORD n = self_relative_size(v);
+    if (!rel || *len < n) { *len = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(rel, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    put_self_relative((BYTE *)rel, v);
     return TRUE;
 }
 /* MakeAbsoluteSD: a self-relative descriptor split into the header and its four parts; any buffer
@@ -174,11 +170,11 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     if (!tt_mem_readable(rel, 20)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (rel->Revision != 1 || !(rel->Control & 0x8000)) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     NTSTATUS pst = 0;
-    if (!probe_sd_read(rel, &pst) || !sids_readable(rel)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    sd_view v;
+    sd_snap v;
     bool bad_acl = false;
-    if (!view_sd(rel, (size_t)-1, v, &bad_acl, false)) {
-        tt_set_last_error(bad_acl ? ERROR_INVALID_ACL : 1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */);
+    if (!sd_copy(v, rel, &pst, &bad_acl, SD_ANY_SID) || !(v.ctrl & 0x8000)) {
+        /* (a bad offset is a format error only when the owner and group can be read) */
+        tt_set_last_error(pst || !sids_readable(rel) ? 998 /* ERROR_NOACCESS */ : bad_acl ? ERROR_INVALID_ACL : 1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */);
         return FALSE;
     }
     DWORD need[5] = { (DWORD)sizeof(SD_), v.part[0] ? sid_len(v.part[0]) : 0, v.part[1] ? sid_len(v.part[1]) : 0,
@@ -189,28 +185,36 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     if (!fits || !abs) { for (int i = 0; i < 5; i++) *have[i] = need[i]; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (int i = 0; i < 5; i++) if (need[i] && !tt_mem_writable(buf[i], need[i])) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     for (int i = 1; i < 5; i++) if (need[i]) memcpy(buf[i], v.part[i - 1], need[i]);
-    abs->Revision = 1; abs->Sbz1 = rel->Sbz1; abs->Control = (WORD)(v.ctrl & ~0x8000);
+    abs->Revision = 1; abs->Sbz1 = v.sbz1; abs->Control = (WORD)(v.ctrl & ~0x8000);
     abs->Owner = need[1] ? owner : NULL; abs->Group = need[2] ? group : NULL;
     abs->Sacl = need[3] ? sacl : NULL; abs->Dacl = need[4] ? dacl : NULL;
     return TRUE;   /* the sizes stay as given: only a failure reports what is needed (Win11 26100) */
 }
-/* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
+/* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2). The second adds up the sizes of the ACEs as
+ * they are, up to the end of the ACL (sweep182, q1440.ace.GetAclInformation.*) */
 static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)
 {
-    if (!acl_readable_ok(acl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ACL_ h = {};
+    const bool ok = acl_readable_ok(acl, &h);
+    if (!ok && (cls != 2 || h.AclRevision < 2 || h.AclRevision > 4 || !tt_mem_readable(acl, h.AclSize))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cls == 1) {
         if (len < 4 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(info, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        tt_wr32_le(info, acl->AclRevision);
+        tt_wr32_le(info, h.AclRevision);
         return TRUE;
     }
     if (cls == 2) {
         if (len < 12 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_mem_writable(info, 12)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        BYTE *end = acl_end(acl);
-        if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        DWORD used = (DWORD)(end - (BYTE *)acl);
-        DWORD o[3] = { acl->AceCount, used, acl->AclSize > used ? acl->AclSize - used : 0 };
+        DWORD used = sizeof h;
+        for (WORD i = 0; i < h.AceCount; i++) {
+            const BYTE *p = (const BYTE *)acl + used;
+            if (used >= h.AclSize || (h.AclSize - used < 4 && !tt_mem_readable(p, 4))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            WORD sz; tt_read_once(sz, p + 2);
+            used += sz;
+        }
+        if (used > h.AclSize) used = h.AclSize;
+        DWORD o[3] = { h.AceCount, used, h.AclSize - used };
         memcpy(info, o, sizeof o);
         return TRUE;
     }
@@ -463,23 +467,31 @@ bool decompile(const BYTE *b, size_t n, std::string &out)
 }   /* namespace cond */
 /* slack: what Windows' W length counts beyond the text (one per ACE; hex rights as their 10-character maximum) */
 static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctrl, bool sacl, bool labels_only = false)
-{
+{   /* the program's own ACL, not probed: the header and each ACE are read once */
     if (ctrl & (sacl ? 0x2000 : 0x1000)) o += "P";
     if (ctrl & (sacl ? 0x0200 : 0x0100)) o += "AR";
     if (ctrl & (sacl ? 0x0800 : 0x0400)) o += "AI";
     if (!acl) { o += "NO_ACCESS_CONTROL"; return true; }
-    if (acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_)) return false;
-    const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
-    for (WORD i = 0; i < acl->AceCount; i++) {
-        if (end - p < 4) return false;
-        WORD size = tt_rd16_le(p + 2);
-        BYTE type = p[0], flags = p[1];
-        if (size < 16 || size > end - p) return false;
+    ACL_ h;
+    tt_read_once(h, acl);
+    if (h.AclRevision < 2 || h.AclRevision > 4 || h.AclSize < sizeof(ACL_)) return false;
+    const BYTE *next = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + h.AclSize;
+    std::vector<BYTE> ace;
+    for (WORD i = 0; i < h.AceCount; i++) {
+        if (end - next < 4) return false;
+        BYTE head[4];
+        tt_read_once(head, next);
+        const WORD size = tt_rd16_le(head + 2);
+        if (size < 16 || size > end - next) return false;
+        ace.assign(next, next + size);
+        next += size;
+        memcpy(ace.data(), head, 4);
+        const BYTE *p = ace.data(), type = p[0], flags = p[1];
         bool callback = is_callback_ace_type(type);
         const char *tn = NULL;
         for (auto &t : sddl_ace_types) if (t.v == type) tn = t.n;
         if (!tn) return false;   /* resource attribute and other ACEs SDDL has no name for here */
-        if (labels_only && type != 0x11) { p += size; continue; }
+        if (labels_only && type != 0x11) continue;
         const BYTE *sid = p + 8;
         const BYTE *guid[2] = { NULL, NULL };
         if (is_object_ace_type(type)) {
@@ -514,19 +526,21 @@ static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctr
             o += ";"; o += c;
         }
         o += ")";
-        p += size;
     }
     return true;
 }
 static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err, ULONG &slack)
 {
-    void *part[4]; sd_parts(sd, &part[0], &part[1], &part[2], &part[3]);
-    if ((what & 1) && part[0]) { if (!sid_valid(part[0])) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, part[0]); }
-    if ((what & 2) && part[1]) { if (!sid_valid(part[1])) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, part[1]); }
-    if ((what & 4) && (sd->Control & 0x4)) { o += "D:"; if (!sddl_put_acl(o, slack, (const ACL_ *)part[3], sd->Control, false)) { *err = ERROR_INVALID_ACL; return false; } }
-    if ((what & 0x18) && (sd->Control & 0x10)) {   /* the SACL, or only its labels (LABEL_SECURITY_INFORMATION) */
+    void *part[4] = {};
+    BYTE rev = 0; WORD ctrl = 0;
+    probe_sd_hdr(sd, &rev, &ctrl, part);
+    sid_buf sid;
+    if ((what & 1) && part[0]) { if (!sid_valid(part[0]) || !sid_copy(sid, part[0])) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, sid.b); }
+    if ((what & 2) && part[1]) { if (!sid_valid(part[1]) || !sid_copy(sid, part[1])) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, sid.b); }
+    if ((what & 4) && (ctrl & 0x4)) { o += "D:"; if (!sddl_put_acl(o, slack, (const ACL_ *)part[3], ctrl, false)) { *err = ERROR_INVALID_ACL; return false; } }
+    if ((what & 0x18) && (ctrl & 0x10)) {   /* the SACL, or only its labels (LABEL_SECURITY_INFORMATION) */
         o += "S:";
-        if (!sddl_put_acl(o, slack, (const ACL_ *)part[2], sd->Control, true, !(what & 8))) { *err = ERROR_INVALID_ACL; return false; }
+        if (!sddl_put_acl(o, slack, (const ACL_ *)part[2], ctrl, true, !(what & 8))) { *err = ERROR_INVALID_ACL; return false; }
     }
     return true;
 }
@@ -604,14 +618,13 @@ static WINAPI char *tt_GetTrusteeNameA(TRUSTEE_W_ *t) { return (char *)tt_GetTru
 static WINAPI int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { return t ? t->TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
 static WINAPI int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(t); }
 /* the SID a trustee names: a SID, "CURRENT_USER", or an account name */
-static bool trustee_sid(const TRUSTEE_W_ *t, sid_buf &out)
+static bool trustee_sid(const TRUSTEE_W_ *trustee, sid_buf &out)
 {
-    if (!t || !t->ptstrName) return false;
-    if (t->TrusteeForm == TRUSTEE_IS_SID) {
-        if (!sid_readable_valid(t->ptstrName)) return false;
-        memcpy(out.b, t->ptstrName, sid_len(t->ptstrName));
-        return true;
-    }
+    if (!trustee) return false;
+    TRUSTEE_W_ copy, *t = &copy;
+    tt_read_once(copy, trustee);
+    if (!t->ptstrName) return false;
+    if (t->TrusteeForm == TRUSTEE_IS_SID) return sid_copy(out, t->ptstrName);
     if (t->TrusteeForm != TRUSTEE_IS_NAME) return false;
     size_t nlen = 0;
     if (!tt_safe_wcsnlen(t->ptstrName, 4096, &nlen)) return false;
@@ -630,7 +643,9 @@ static WINAPI DWORD tt_GetExplicitEntriesFromAclW(ACL_ *acl, ULONG *count, EXPLI
         return ERROR_INVALID_PARAMETER;
     *count = 0; *out = NULL;
     if (!acl) return 0;   /* a NULL DACL: no entries */
-    if (!acl_readable_ok(acl)) return ERROR_INVALID_ACL;
+    std::vector<BYTE> own;
+    if (!acl_copy(own, acl)) return ERROR_INVALID_ACL;
+    acl = (ACL_ *)own.data();
     std::vector<const BYTE *> aces;
     size_t sidbytes = 0;
     const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
@@ -671,17 +686,24 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         (n && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(*entries)))))
         return ERROR_INVALID_PARAMETER;
     *out = NULL;
-    if (old && !acl_readable_ok(old)) return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> old_copy;
+    if (old) {
+        if (!acl_copy(old_copy, old)) return ERROR_INVALID_PARAMETER;
+        old = (ACL_ *)old_copy.data();
+    }
     if (!n && !old) return 0;   /* nothing at all: a NULL ACL */
-    std::vector<sid_buf> sids(n);
+    struct entry { EXPLICIT_ACCESS_W_ e; sid_buf sid; };
+    std::vector<entry> own(n);
     for (ULONG i = 0; i < n; i++) {
+        EXPLICIT_ACCESS_W_ &e = own[i].e;
+        tt_read_once(e, &entries[i]);
         /* an unknown ACCESS_MODE fails before the entry's trustee is looked up (Win11 26100) */
-        if ((unsigned)entries[i].grfAccessMode > SET_AUDIT_FAILURE) return ERROR_INVALID_PARAMETER;
-        if (entries[i].grfAccessMode == NOT_USED_ACCESS) continue;
-        const TRUSTEE_W_ &t = entries[i].Trustee;
+        if ((unsigned)e.grfAccessMode > SET_AUDIT_FAILURE) return ERROR_INVALID_PARAMETER;
+        if (e.grfAccessMode == NOT_USED_ACCESS) continue;
+        const TRUSTEE_W_ &t = e.Trustee;
         /* TRUSTEE_BAD_FORM, or a multiple-trustee operation on a name (a SID form ignores the field) */
         if (t.TrusteeForm == 2 || (t.TrusteeForm == TRUSTEE_IS_NAME && t.MultipleTrusteeOperation != 0)) return ERROR_INVALID_PARAMETER;
-        if (!trustee_sid(&t, sids[i])) return 1332;   /* ERROR_NONE_MAPPED */
+        if (!trustee_sid(&t, own[i].sid)) return 1332;   /* ERROR_NONE_MAPPED */
     }
     struct ace { const BYTE *raw; WORD raw_len; BYTE type, flags; DWORD mask; const void *sid; };
     std::vector<ace> deny, keep_deny, keep, grant, inherited;
@@ -701,8 +723,8 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             bool drop = !mask;   /* an old explicit ACE that grants or denies nothing is not carried over (Win11 26100) */
             if (sid) {
                 for (ULONG k = 0; k < n && !drop; k++) {
-                    int mode = entries[k].grfAccessMode;
-                    if ((mode == SET_ACCESS || (mode == REVOKE_ACCESS && (a.type == 0 || a.type == 5))) && sid_eq(sids[k].b, sid))
+                    int mode = own[k].e.grfAccessMode;
+                    if ((mode == SET_ACCESS || (mode == REVOKE_ACCESS && (a.type == 0 || a.type == 5))) && sid_eq(own[k].sid.b, sid))
                         drop = true;
                 }
             }
@@ -713,13 +735,13 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             p += sz;
         }
     }
-    for (ULONG i = 0; i < n; i++) {
-        BYTE flags = (BYTE)(entries[i].grfInheritance & 0x1F);
-        ace a = { nullptr, 0, 0, flags, entries[i].grfAccessPermissions, sids[i].b };
-        switch (entries[i].grfAccessMode) {
+    for (const entry &en : own) {
+        BYTE flags = (BYTE)(en.e.grfInheritance & 0x1F);
+        ace a = { nullptr, 0, 0, flags, en.e.grfAccessPermissions, en.sid.b };
+        switch (en.e.grfAccessMode) {
         case GRANT_ACCESS: case SET_ACCESS: grant.push_back(a); break;
         case DENY_ACCESS: a.type = 1; deny.push_back(a); break;
-        case SET_AUDIT_SUCCESS: case SET_AUDIT_FAILURE: a.type = 2; a.flags |= entries[i].grfAccessMode == SET_AUDIT_SUCCESS ? 0x40 : 0x80; grant.push_back(a); break;
+        case SET_AUDIT_SUCCESS: case SET_AUDIT_FAILURE: a.type = 2; a.flags |= en.e.grfAccessMode == SET_AUDIT_SUCCESS ? 0x40 : 0x80; grant.push_back(a); break;
         default: break;
         }
     }
@@ -743,23 +765,20 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         tt_heap_free(acl);
         return err ? err : ERROR_INVALID_PARAMETER;
     }
+    BYTE *e = (BYTE *)(acl + 1);   /* size above is the sum of just these */
     for (auto *v : { &deny, &keep_deny, &grant, &keep, &inherited }) {
         for (const ace &a : *v) {
-            if (a.raw) {
-                BYTE *e = acl_end(acl);
-                if (!e || acl->AceCount == 0xFFFFu || (size_t)a.raw_len > (size_t)acl->AclSize - (size_t)(e - (BYTE *)acl)) {
-                    tt_heap_free(acl);
-                    return 1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */;
-                }
-                memcpy(e, a.raw, a.raw_len);
-                acl->AceCount++;
-            } else if (!add_ace(acl, a.type, a.flags, a.mask, a.sid)) {
-                DWORD err = tt_get_last_error();
-                tt_heap_free(acl);
-                return err ? err : 1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */;
+            WORD l = a.raw_len;
+            if (a.raw) memcpy(e, a.raw, l);
+            else {
+                l = (WORD)(8u + sid_len(a.sid));
+                e[0] = a.type; e[1] = a.flags; tt_wr16_le(e + 2, l); tt_wr32_le(e + 4, a.mask);
+                memcpy(e + 8, a.sid, l - 8u);
             }
+            e += l;
         }
     }
+    acl->AceCount = (WORD)total_aces;
     *out = acl;
     return 0;
 }
@@ -773,14 +792,15 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
         return ERROR_INVALID_PARAMETER;
     if ((owner && !tt_mem_readable(owner, sizeof(*owner))) || (group && !tt_mem_readable(group, sizeof(*group))))
         return ERROR_INVALID_PARAMETER;
+    sd_snap own;
     sd_view sv = {};
     if (old) {
         if (!tt_mem_readable(old, 20)) return ERROR_INVALID_SECURITY_DESCR;
         if (old->Revision != 1 || !(old->Control & 0x8000)) return ERROR_INVALID_SECURITY_DESCR;
         NTSTATUS pst = 0;
         bool bad_acl = false;
-        if (!probe_sd_read(old, &pst) || !view_sd(old, (size_t)-1, sv, &bad_acl))
-            return bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+        if (!sd_copy(own, old, &pst, &bad_acl)) return bad_acl ? ERROR_INVALID_ACL : ERROR_INVALID_SECURITY_DESCR;
+        sv = own;
         sv.ctrl = (WORD)(sv.ctrl & ~0x8000);
     }
     sid_buf ow, gr;
@@ -792,7 +812,9 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     if (e) { if (dacl) tt_heap_free(dacl); return e; }
     sv.part[3] = (const BYTE *)dacl; sv.ctrl |= 0x4;
     if (sacl) { sv.part[2] = (const BYTE *)sacl; sv.ctrl |= 0x10; }
-    DWORD n; BYTE *b = make_self_relative(sv, &n);
+    DWORD n = self_relative_size(sv);
+    BYTE *b = (BYTE *)tt_local_alloc(n, false);
+    if (b) put_self_relative(b, sv);
     tt_heap_free(dacl); if (sacl) tt_heap_free(sacl);
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     *out = b; *size = n;
@@ -873,7 +895,9 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclW(ACL_ *acl, TRUSTEE_W_ *t, DWOR
     sid_buf who;
     if (!trustee_sid(t, who)) return 1332;   /* ERROR_NONE_MAPPED */
     if (!acl) { *mask = 0x1FFFFF; return 0; }   /* STANDARD_RIGHTS_ALL | SPECIFIC_RIGHTS_ALL */
-    if (!acl_readable_ok(acl)) return ERROR_INVALID_ACL;
+    std::vector<BYTE> own;
+    if (!acl_copy(own, acl)) return ERROR_INVALID_ACL;
+    acl = (ACL_ *)own.data();
     std::vector<sid_buf> allow_sids{ who, make_sid(1, { 0 }) }, deny_sids{ who, make_sid(1, { 0 }) };
     sid_buf me = user_sid();
     if (sid_eq(who.b, me.b)) {
@@ -922,9 +946,10 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWOR
 /* GetWindowsAccountDomainSid: S-1-5-21-a-b-c of an account SID */
 static WINAPI BOOL tt_GetWindowsAccountDomainSid(const void *sid, void *dom, DWORD *size)
 {
-    if (!sid_readable_valid(sid)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    sid_buf sb;
+    if (!sid_copy(sb, sid)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const BYTE *b = (const BYTE *)sid;
+    const BYTE *b = sb.b;
     static const BYTE nt[6] = { 0, 0, 0, 0, 0, 5 };
     DWORD first = 0;
     if (b[1] >= 1) memcpy(&first, b + 8, 4);

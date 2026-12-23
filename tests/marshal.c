@@ -645,6 +645,72 @@ static void test_proxy_dll(void)
     }
 }
 
+/* CoAllowSetForegroundWindow takes the proxies of a program's proxy/stub DLL between two apartments (E_NOINTERFACE before:
+ * their IUnknown methods are the DLL's import thunks, so neither the process's proxy list nor the vtable names Titania) */
+static const IID iid_bsc = { 0x79eac9c1, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } };   /* IBindStatusCallback */
+static HRESULT WINAPI d_qi(ITest *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IDataObject) || IsEqualIID(iid, &iid_bsc)) { *out = t; InterlockedIncrement(&t->refs); return S_OK; }
+    return t_qi(t, iid, out);
+}
+static const ITestVtbl data_vtbl = { d_qi, t_addref, t_release, t_get };
+static const IID *const data_iid[2] = { &IID_IDataObject, &iid_bsc };
+static IStream *data_stream[2];
+static IPSFactoryBuffer *ps_factory;
+static DWORD WINAPI ps_apartment(void *stream)
+{
+    IUnknown *u = NULL, *d = NULL;
+    ITest *t = NULL;
+    DWORD cookie = 0;
+    CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
+    CHECK(CoRegisterClassObject(&CLSID_TestPS, (IUnknown *)ps_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie) == S_OK);
+    CHECK(CoUnmarshalInterface((IStream *)stream, &IID_IUnknown, (void **)&u) == S_OK && u);
+    if (u) {
+        CHECK(IUnknown_QueryInterface(u, &IID_ITest, (void **)&t) == S_OK && t);
+        CHECK(CoAllowSetForegroundWindow(u, NULL) == S_OK);
+        if (t) {
+            CHECK(t->lpVtbl != &test_vtbl && (void *)t->lpVtbl->QueryInterface == ITest_ProxyVtbl.Vtbl[0]);   /* the DLL's proxy, not the object */
+            CHECK(CoAllowSetForegroundWindow((IUnknown *)t, NULL) == S_OK);
+            t->lpVtbl->Release(t);
+        }
+        IUnknown_Release(u);
+    }
+    /* and Titania's own proxies for one interface */
+    for (int i = 0; i < 2; i++) {
+        CHECK(CoUnmarshalInterface(data_stream[i], data_iid[i], (void **)&d) == S_OK && d);
+        if (!d) continue;
+        CHECK(d->lpVtbl != (IUnknownVtbl *)&data_vtbl);
+        CHECK(CoAllowSetForegroundWindow(d, NULL) == S_OK);
+        IUnknown_Release(d);
+        d = NULL;
+    }
+    CHECK(CoRevokeClassObject(cookie) == S_OK);
+    CoUninitialize();
+    return 0;
+}
+static void test_proxy_dll_apartments(void)
+{
+    ITest data = { &data_vtbl, 1, 5, NULL };
+    ITest obj = { &test_vtbl, 1, 1234, NULL };
+    IStream *st = NULL;
+    CHECK(NdrDllGetClassObject(&CLSID_TestPS, &IID_IPSFactoryBuffer, (void **)&ps_factory, file_list, &CLSID_TestPS, &gPFactory) == S_OK && ps_factory);
+    CHECK(CoRegisterPSClsid(&IID_ITest, &CLSID_TestPS) == S_OK);
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK && CoMarshalInterface(st, &IID_IUnknown, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK);
+    rewind_stream(st);
+    for (int i = 0; i < 2; i++) {
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &data_stream[i]) == S_OK && CoMarshalInterface(data_stream[i], data_iid[i], (IUnknown *)&data, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK);
+        rewind_stream(data_stream[i]);
+    }
+    HANDLE th = CreateThread(NULL, 0, ps_apartment, st, 0, NULL);
+    CHECK(th && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    IStream_Release(st);
+    CHECK(CoAllowSetForegroundWindow((IUnknown *)&obj, NULL) == E_NOINTERFACE);   /* the object itself (Windows 11, comrt:1605) */
+    IPSFactoryBuffer_Release(ps_factory);
+    for (int i = 0; i < 2; i++) IStream_Release(data_stream[i]);
+    CHECK(obj.refs == 1 && data.refs == 1);
+}
+
 /* the interface pointer marshallers on their own */
 static void test_wdtp(void)
 {
@@ -1148,6 +1214,7 @@ int main(void)
     test_handles();
     test_wdtp();
     test_proxy_dll();
+    test_proxy_dll_apartments();
     test_usrmarshal_audit();
     test_seh_and_reentrant_locks();
     CoUninitialize();

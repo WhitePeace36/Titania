@@ -269,7 +269,7 @@ static void test_register_xml(void)
     HR(IRegisteredTask_get_Enabled(t, &en), S_OK); CHECK(en == VARIANT_TRUE);
     HR(IRegisteredTask_get_LastRunTime(t, &date), SCHED_S_TASK_HAS_NOT_RUN); CHECK(date == 0);
     HR(IRegisteredTask_get_LastTaskResult(t, &res), S_OK); CHECK(res == SCHED_S_TASK_HAS_NOT_RUN);
-    HR(IRegisteredTask_get_NextRunTime(t, &date), SCHED_S_TASK_NO_MORE_RUNS);
+    HR(IRegisteredTask_get_NextRunTime(t, &date), SCHED_S_TASK_NOT_SCHEDULED); CHECK(date == 0);   /* no trigger: Windows 26100, sweep169 runs.NextRunTime.no_trigger */
 
     /* the file in system32\Tasks: UTF-16 with a BOM, as on Windows */
     WCHAR file[MAX_PATH];
@@ -925,6 +925,38 @@ static void test_triggers(void)
         HR(IRegisteredTask_get_NextRunTime(t, &next), SCHED_S_TASK_NO_MORE_RUNS);
         IRegisteredTask_Release(t);
     }
+    /* a disabled trigger starts nothing, although GetRunTimes and NextRunTime count it (sweep169): not one at the second of an
+     * enabled one (its RandomDelay would start the task a second time), not one alone, not a registration trigger */
+    WCHAR off[MAX_PATH];
+    GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 4 * 10000000ull;
+    ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; FileTimeToSystemTime(&ft, &at);
+    marker(L"offalone.txt", off);
+    DeleteFileW(off);
+    swprintf(trig, 512, L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><Enabled>false</Enabled></TimeTrigger>"
+             L"<RegistrationTrigger><Enabled>false</Enabled></RegistrationTrigger>", at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond);
+    IRegisteredTask *alone = reg(L"\\Titania\\OffAlone", task_xml(trig, L"", off, 0, L"off"), TASK_CREATE, S_OK);
+    marker(L"offboth.txt", m);
+    DeleteFileW(m);
+    swprintf(trig, 512, L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
+             L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><Enabled>false</Enabled><RandomDelay>PT2S</RandomDelay></TimeTrigger>",
+             at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond, at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond);
+    t = reg(L"\\Titania\\OffBoth", task_xml(trig, L"", m, 7, L"both"), TASK_CREATE, S_OK);
+    if (t) {
+        CHECK(wait_file(m, 15000, got, sizeof got));
+        CHECK(wait_result(t, SCHED_S_TASK_RUNNING, 10000) == 7);
+        DeleteFileW(m);
+        CHECK(!wait_file(m, 3500, got, sizeof got));
+        IRegisteredTask_Release(t);
+    }
+    if (alone) {
+        LONG res = 0;
+        CHECK(GetFileAttributesW(off) == INVALID_FILE_ATTRIBUTES);
+        HR(IRegisteredTask_get_LastTaskResult(alone, &res), S_OK); CHECK(res == SCHED_S_TASK_HAS_NOT_RUN);
+        IRegisteredTask_Release(alone);
+    }
+    del(L"\\Titania\\OffBoth");
+    del(L"\\Titania\\OffAlone");
     /* RandomDelay: each firing starts up to that much later; the test hooks (TITANIA_TEST_HOOKS=1, set by the runner)
      * pick the whole delay. Bug (review 155): RandomDelay was ignored, every hourly updater fired in the same second. */
     GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);

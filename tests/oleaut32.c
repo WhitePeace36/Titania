@@ -178,7 +178,7 @@ static void test_numeric_text(void)
     CHECK(OleTranslateColor(0x00123456, NULL, &c) == S_OK && c == 0x00123456);
     CHECK(OleTranslateColor(0x00123456, NULL, NULL) == S_OK);
     CHECK(OleTranslateColor(0x80000100, NULL, &c) == E_INVALIDARG);
-    CHECK(OleTranslateColor(0x01000000, NULL, &c) == E_INVALIDARG);
+    CHECK(OleTranslateColor(0x01000000, NULL, &c) == S_OK && c == 0x01000000);   /* no palette, no check (Windows 11, oleaut32:181) */
     CHECK(OleTranslateColor(0x03000000, NULL, &c) == E_INVALIDARG);
 }
 /* stdole2.tlb, the OLE Automation type library, registered as Windows has it (bug: no file and no TypeLib key: type libraries
@@ -280,7 +280,7 @@ static DWORD WINAPI gei_thread(void *p)
     return 0;
 }
 
-/* Topic 384: CreateErrorInfo / ICreateErrorInfo / IErrorInfo / ISupportErrorInfo + per-thread SetErrorInfo / GetErrorInfo */
+/* Topic 384: CreateErrorInfo / ICreateErrorInfo / IErrorInfo + per-thread SetErrorInfo / GetErrorInfo */
 static DWORD WINAPI errinfo_worker(void *arg)
 {
     int *wfail = (int *)arg;
@@ -339,21 +339,16 @@ static void test_error_info(void)
 
     IErrorInfo *ei = NULL;
     ISupportErrorInfo *sei = NULL;
-    IUnknown *u1 = NULL, *u2 = NULL, *u3 = NULL;
+    IUnknown *u1 = NULL, *u2 = NULL;
     CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_IErrorInfo, (void **)&ei) == S_OK && ei != NULL);
-    CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_ISupportErrorInfo, (void **)&sei) == S_OK && sei != NULL);
+    CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_ISupportErrorInfo, (void **)&sei) == E_NOINTERFACE && sei == NULL);   /* Windows 11, oleaut32:344 */
+    sei = (ISupportErrorInfo *)1;
+    CHECK(IErrorInfo_QueryInterface(ei, &IID_ISupportErrorInfo, (void **)&sei) == E_NOINTERFACE && sei == NULL);
     CHECK(ICreateErrorInfo_QueryInterface(cei, &IID_IUnknown, (void **)&u1) == S_OK);
     CHECK(IErrorInfo_QueryInterface(ei, &IID_IUnknown, (void **)&u2) == S_OK);
-    CHECK(ISupportErrorInfo_QueryInterface(sei, &IID_IUnknown, (void **)&u3) == S_OK);
-    CHECK(u1 == u2 && u2 == u3);   /* COM identity across tear-offs */
+    CHECK(u1 && u1 == u2);   /* COM identity across tear-offs */
     if (u1) IUnknown_Release(u1);
     if (u2) IUnknown_Release(u2);
-    if (u3) IUnknown_Release(u3);
-
-    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, &IID_IErrorInfo) == S_OK);
-    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, &TEST_IID) == S_FALSE);
-    CHECK(ISupportErrorInfo_InterfaceSupportsErrorInfo(sei, NULL) == E_INVALIDARG);
-    ISupportErrorInfo_Release(sei);
 
     /* SetErrorInfo on main thread, release local refs so TLS slot holds sole ref, verify worker isolation */
     CHECK(SetErrorInfo(0, ei) == S_OK);

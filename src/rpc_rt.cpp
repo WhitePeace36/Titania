@@ -23,6 +23,7 @@
 #include "util/fnv1a.h"
 #include "util/url_pct.h"
 #include "orpc.h"
+#include "rpc_server_flag.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -76,6 +77,7 @@ WCHAR *dup_w(const std::string &s)
     if (p) { if (n > 0) tt_utf8_to_utf16(s.c_str(), -1, p, n); else p[0] = 0; }
     return p;
 }
+std::string from_a(const char *a) { tt::AU u(a); return u ? std::string(u) : std::string(); }
 std::string from_w(const WCHAR *w) { if (!w) return std::string(); tt::U8 u(w); return u.c_str() ? std::string(u.c_str()) : std::string(); }
 std::string guid_text(const GUID &g)
 {
@@ -623,6 +625,8 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     if (ps == PS_NONE) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     std::string ep = ep_in ? *ep_in : std::string();
     if (ep_in && !endpoint_valid(ps, ep)) return RPC_S_INVALID_ENDPOINT_FORMAT;
+    /* recorded for a\b/c (sweep169 rpc2.after_UseProtseqEpW_ncalrpc_bad_endpoint); inferred that the backslash is what counts */
+    if (ep_in && ps == PS_LRPC && ep.find('\\') != std::string::npos) return RPC_S_INVALID_ENDPOINT_FORMAT;
     if (!ep_in) {   /* a dynamic endpoint, unless the server has one already */
         {
             tt::ScopedLock l(srv_lock);
@@ -666,10 +670,12 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     }
     AcceptArg *arg = new (std::nothrow) AcceptArg{ fd, ps };
     if (!arg) { close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 128 << 10, accept_thread, arg, 0, nullptr);
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    HANDLE t = tt_thread_create_internal(128 << 10, accept_thread, arg, 0, nullptr, &err);
     if (!t) { delete arg; close(fd); unlink(path.c_str()); return RPC_S_OUT_OF_MEMORY; }
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    tt_handle_close(t);
     endpoints->push_back({ ps, PROTSEQ_NAME[ps], ep, path, fd });
+    tt_rpc_server_start();
     return 0;
 }
 
@@ -715,14 +721,13 @@ bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         if (n == 0) continue;
         b[n] = 0;
         /* bug (found by the test): process ids are reused (a dead registrant's id may belong to another process
-         * now, always so in a new pid namespace): the registration counts only while its socket answers */
+         * now, always so in a new pid namespace): the registration counts only while its socket answers (EAGAIN: a
+         * process that hangs, its queue is full; bug: connect() waited for it for good) */
         sockaddr_un sa;
         if (!endpoint_addr(dir, endpoint_file(ps, b), &sa)) continue;
-        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (s < 0) continue;
-        int cr;
-        do { cr = connect(s, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
-        bool live = (cr == 0);
+        bool live = !connect(s, (sockaddr *)&sa, sizeof sa) || errno == EAGAIN;
         int why = errno;
         close(s);
         if (!live) { if (why == ECONNREFUSED || why == ENOENT) unlink(path.c_str()); continue; }
@@ -1082,16 +1087,15 @@ static bool rpc_probe_w(const WCHAR *s)
     size_t n = 0;
     return tt_safe_cwcsnlen(s, 65536, &n);
 }
-/* no StringBinding: Win11 26100 returns RPC_S_OK before looking at the parts (even a bad object UUID) */
+/* no StringBinding: Win11 26100's W form returns RPC_S_OK before looking at the parts, the A form checks them */
 static WINAPI LONG tt_RpcStringBindingComposeA(const char *obj, const char *ps, const char *addr, const char *ep, const char *opt, char **out)
 {
-    if (!out) return 0;
-    if (!tt_mem_writable(out, sizeof(*out)) ||
+    if ((out && !tt_mem_writable(out, sizeof(*out))) ||
         !rpc_probe_a(obj) || !rpc_probe_a(ps) || !rpc_probe_a(addr) || !rpc_probe_a(ep) || !rpc_probe_a(opt))
         return RPC_S_INVALID_ARG;
     std::string s;
     DWORD st = compose_common(obj ? obj : "", ps ? ps : "", addr ? addr : "", ep ? ep : "", opt ? opt : "", &s);
-    if (st) return (LONG)st;
+    if (st || !out) return (LONG)st;
     *out = dup_a(s);
     return *out ? 0 : RPC_S_OUT_OF_MEMORY;
 }
@@ -1267,7 +1271,7 @@ static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG 
 /* authentication: local transports always authenticate the caller (one user); the settings are stored and returned by InqAuthInfo */
 static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
-    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, nullptr);
+    return set_auth_info(h, from_a(p), lv, sv, id, az, nullptr);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
@@ -1275,7 +1279,7 @@ static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, 
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
-    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
+    return set_auth_info(h, from_a(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
@@ -1667,7 +1671,7 @@ static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **pri
     if (princ && !tt_mem_writable(princ, sizeof(*princ))) return RPC_S_INVALID_ARG;
     WCHAR *w = nullptr;
     LONG st = tt_RpcBindingInqAuthClientW(h, privs, princ ? &w : nullptr, level, svc, authz);
-    if (!st && princ) { *princ = w ? dup_a(from_w(w)) : nullptr; tt_heap_free(w); }
+    if (!st && princ) { tt::A8 a(w); *princ = a ? dup_a(a.c_str()) : nullptr; tt_heap_free(w); }
     return st;
 }
 /* RpcExceptionFilter: as I_RpcExceptionFilter (src/rpcrt4.cpp) */

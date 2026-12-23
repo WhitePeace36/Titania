@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "util/sd_tail.h"
 #include "util/secureboot.h"
 #include <algorithm>
 #include <cstddef>
@@ -1207,7 +1208,8 @@ struct OA_MIN_ {
 };
 static_assert(sizeof(OA_MIN_) == (IS64 ? 48 : 24), "OBJECT_ATTRIBUTES ABI size");
 
-bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st)
+/* kind, new_sd: the descriptor for the object of that kind that is to be made */
+bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st, int kind = 0, std::vector<BYTE> *new_sd = nullptr)
 {
     if (name_out) name_out->clear();
     if (!oa) return true;
@@ -1231,6 +1233,7 @@ bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st)
             tmp = (dpath == u"\\" ? dpath : dpath + u'\\') + tmp;
         }
     }
+    if (new_sd && (*st = tt_sd_for_new(a.SecurityDescriptor, TT_OBJ_CUSTOM, kind, new_sd))) return false;
     if (name_out && !tmp.empty()) *name_out = std::move(tmp);
     return true;
 }
@@ -1280,6 +1283,7 @@ struct CpuPartitionObj {
     ULONG flags = 0;
     ULONG64 affinity = 0;
     std::u16string name;
+    std::vector<BYTE> sd;   /* the creator's (every open makes an object of its own) */
     ~CpuPartitionObj() { pthread_mutex_destroy(&mu); }
 };
 void cpu_part_destroy(void *p) { delete (std::shared_ptr<CpuPartitionObj> *)p; }
@@ -1360,7 +1364,8 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
-    if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
+    std::vector<BYTE> sd;
+    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_PROC_STATE_CHANGE, &sd)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1374,6 +1379,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.kind = KIND_PROC_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
@@ -1409,7 +1415,8 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
-    if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
+    std::vector<BYTE> sd;
+    if (!probe_opt_oa_name(oa, nullptr, &st, KIND_THR_STATE_CHANGE, &sd)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1423,6 +1430,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.kind = KIND_THR_STATE_CHANGE;
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
@@ -1458,7 +1466,8 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::u16string name;
-    if (!probe_opt_oa_name(oa, &name, &st)) return st;
+    std::vector<BYTE> sd;
+    if (!probe_opt_oa_name(oa, &name, &st, KIND_CPU_PARTITION, &sd)) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
@@ -1477,6 +1486,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     auto cp = std::make_shared<CpuPartitionObj>();
     cp->id = g_cpu_part_next_id++;
     cp->name = name;
+    cp->sd = sd;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n = (ncpu > 0 && ncpu < 64) ? (int)ncpu : 64;
     cp->affinity = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
@@ -1488,6 +1498,7 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     if (!holder) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     HANDLE h = tt_handle_alloc_access(o, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
     if (!name.empty()) g_cpu_parts.push_back({ name, cp });
@@ -1517,6 +1528,9 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
         return (NTSTATUS)0xC0000061;
     DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
     if (mapped == 0x00800000u || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    DWORD rights = 0;
+    if (!found->sd.empty() && tt_sd_buf_access_check(found->sd, TT_OBJ_CUSTOM, KIND_CPU_PARTITION, access, &rights)) return ST_ACCESS_DENIED;
+    if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
     o->u.custom.kind = KIND_CPU_PARTITION;
@@ -1524,6 +1538,7 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (!holder) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.data = holder;
     o->u.custom.destroy = cpu_part_destroy;
+    if (!found->sd.empty()) tt_object_sd_set_raw(o, found->sd.data(), found->sd.size());
     HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);

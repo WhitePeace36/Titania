@@ -1615,6 +1615,10 @@ void Renderer::wait_render()
 }
 HRESULT Renderer::on_stop()
 {
+    /* no further sample while the waits below are without the lock (bug: the next one got in; the audio renderer of a
+     * paused graph then waited for room in its buffer, and Stop for that render, for good) */
+    stopping_++;
+    tt_unwind_entry u(this, [](void *r) { ((Renderer *)r)->stopping_--; });
     if (decommit_on_stop() && in_ && in_->alloc_) in_->alloc_->Decommit();
     ready_ = false; eos_ = false; complete_sent_ = false;
     eos_gen_++;
@@ -1624,6 +1628,7 @@ HRESULT Renderer::on_stop()
     if (th) { pthread_mutex_unlock(&lock_); thread_join(th); pthread_mutex_lock(&lock_); }
     ready_ = false; last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     stopped();
+    stopping_--;   /* lock_ is held until state_ is State_Stopped */
     return S_OK;
 }
 HRESULT Renderer::on_pause()
@@ -1702,7 +1707,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     {
         tt::UnwindLock l(lock_);
         if (!timed) st = en = last_end_;
-        if (state_ == State_Stopped) return stopped_receive_hr();
+        if (state_ == State_Stopped || stopping_) return stopped_receive_hr();
         if (flushing_) return flushing_receive_hr();
         if (eos_) return eos_receive_hr();
         if (timed) { have_cur_time_ = true; cur_sample_start_ = st; }
@@ -1724,7 +1729,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     {
         tt::UnwindLock l(lock_);
         if (do_preroll) { rendering_ = false; cond_broadcast(); }
-        if (state_ == State_Stopped || flushing_) return S_OK;
+        if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
         if (!paused_noblock) {
             for (;;) {
                 while (state_ == State_Paused && !flushing_) {
@@ -1734,7 +1739,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
                     if (!ready_) { ready_ = true; cond_broadcast(); }
                     cond_wait();
                 }
-                if (state_ == State_Stopped || flushing_) return S_OK;
+                if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
                 if (wait_until(st - lead())) break;
             }
             if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
@@ -1757,7 +1762,7 @@ HRESULT Renderer::end_of_stream(InputPin *)
 {
     pthread_mutex_lock(&lock_);
     if (flushing_) { pthread_mutex_unlock(&lock_); return S_FALSE; }
-    if (state_ == State_Stopped || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
+    if (state_ == State_Stopped || stopping_ || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
     eos_ = true;
     ready_ = true;
     have_cur_time_ = false;

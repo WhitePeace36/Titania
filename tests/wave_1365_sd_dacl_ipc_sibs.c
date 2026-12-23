@@ -108,6 +108,20 @@ static BOOL sd_has_empty_dacl(HANDLE h)
     return info.AceCount == 0;
 }
 
+/* the DACL is one allowed ACE with this mask, for everyone (make_allow_mask_sd) */
+static BOOL sd_has_allow_mask(HANDLE h, DWORD mask)
+{
+    BYTE buf[512];
+    DWORD need = 0;
+    BOOL pres = FALSE, def = FALSE;
+    PACL dacl = NULL;
+    ACCESS_ALLOWED_ACE *ace = NULL;
+    if (!GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need)) return FALSE;
+    if (!GetSecurityDescriptorDacl(buf, &pres, &dacl, &def) || !pres || !dacl) return FALSE;
+    return dacl->AceCount == 1 && GetAce(dacl, 0, (void **)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && ace->Mask == mask;
+}
+#define PIPE_WRITE_MASK (FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES)
+
 /* ---- FLS callback verification (W3-A #9) ---- */
 static DWORD g_fls_slot_under_free = 0;
 static int g_fls_cb_ran = 0;
@@ -213,7 +227,7 @@ static int run_child(int argc, char **argv)
 
     /* 4. SIB-SD-9: inherited anonymous pipe preserves SD */
     HANDLE h_anon_r = (HANDLE)(uintptr_t)p->h_anon_pipe_r;
-    CHECK(sd_has_empty_dacl(h_anon_r), "child: inherited anon pipe kept empty DACL");
+    CHECK(sd_has_allow_mask(h_anon_r, PIPE_WRITE_MASK), "child: inherited anon pipe kept its DACL");
 
     /* 5. SIB-SD-5: inherited Token, Process, Thread, and >750B SD Event preserve SDs & block escalation */
     HANDLE h_tok = (HANDLE)(uintptr_t)p->h_tok_empty;
@@ -779,13 +793,20 @@ int main(int argc, char **argv)
         CHECK(h_nw != INVALID_HANDLE_VALUE, "CreateNamedPipeW NOWAIT inh");
         p->h_nowait_srv = (DWORD)(uintptr_t)h_nw;
 
-        /* Anonymous pipe with empty DACL (SIB-SD-9) */
+        /* Anonymous pipe with a DACL of its own (SIB-SD-9). An empty one: Windows 11 26100 refuses the pipe, whose write end the
+         * caller may not open (recorded: sweep164, q1440.create.CreatePipe.DACL_empty, x64 and x86) */
         HANDLE ar = NULL, aw = NULL;
-        CHECK(CreatePipe(&ar, &aw, &sa_empty_inh, 0), "CreatePipe empty-DACL");
+        SetLastError(0);
+        CHECK(!CreatePipe(&ar, &aw, &sa_empty_inh, 0) && GetLastError() == ERROR_ACCESS_DENIED && !ar && !aw, "CreatePipe empty-DACL -> ACCESS_DENIED");
+        SECURITY_DESCRIPTOR sd_anon;
+        BYTE acl_anon[128];
+        CHECK(make_allow_mask_sd(&sd_anon, acl_anon, sizeof acl_anon, PIPE_WRITE_MASK), "make_anon_sd");
+        SECURITY_ATTRIBUTES sa_anon_inh = { sizeof sa_anon_inh, &sd_anon, TRUE };
+        CHECK(CreatePipe(&ar, &aw, &sa_anon_inh, 0), "CreatePipe with a DACL");
         SetLastError(0);
         CHECK(!SetKernelObjectSecurity(ar, DACL_SECURITY_INFORMATION, &sd_empty) && GetLastError() == ERROR_ACCESS_DENIED,
               "SetKernelObjectSecurity(anon pipe without WRITE_DAC) -> ACCESS_DENIED");
-        CHECK(sd_has_empty_dacl(ar), "parent: anon pipe got empty DACL from SA");
+        CHECK(sd_has_allow_mask(ar, PIPE_WRITE_MASK) && sd_has_allow_mask(aw, PIPE_WRITE_MASK), "parent: both ends of the anon pipe got the DACL from SA");
         p->h_anon_pipe_r = (DWORD)(uintptr_t)ar;
 
         /* Token with empty DACL (SIB-SD-5) */

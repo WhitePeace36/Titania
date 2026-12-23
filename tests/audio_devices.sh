@@ -12,6 +12,7 @@
 # destroyed by id; the feed is a pw-cat stream linked to the source by hand. Native PipeWire tools
 # only (pw-cli, pw-cat, pw-link, wpctl).
 # usage: audio_devices.sh [--mic-only] COMMAND...    (cwd: the test directory)
+. "$(dirname "$0")/in_sandbox.sh"
 here=$(cd "$(dirname "$0")" && pwd)
 # one run at a time per sound server: test runs of parallel checkouts share the server, and the tests
 # find their source by its description (TitaniaTestMic) and record the default sink's output. The

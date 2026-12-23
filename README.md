@@ -244,9 +244,10 @@ titania [OPTIONS] [--] program.exe [args...]
 ### Full native test suite (64-bit & 32-bit)
 
 ```sh
-make check                             # compiles and runs all 64-bit tests (tests/run_tests.sh)
-make check32                           # compiles and runs all 32-bit tests (i686-w64-mingw32)
-tests/ci_smoke.sh                      # runs the fast headless CI smoke subset
+# the tests write and delete as you do (Z: is /), so tests/run_tests.sh runs only in a sandbox (needs bubblewrap)
+make runtime test-bins && sh tests/sandbox.sh -w "$PWD/build" sh tests/run_tests.sh   # all 64-bit tests
+make ARCH=i386 runtime test-bins && sh tests/sandbox.sh -w "$PWD/build32" env TITANIA_TEST_BUILD=build32 sh tests/run_tests.sh   # all 32-bit tests
+make runtime && sh tests/sandbox.sh -w "$PWD/build" tests/ci_smoke.sh   # the fast headless CI smoke subset
 ```
 
 `tests/run_tests.sh` runs core runtime, headless Vulkan/window-manager, and private Wayland compositor checks (Weston by default; pass `TITANIA_TEST_KWIN=1` to run Wayland/remote-swapchain checks on KWin). Tests needing optional hardware (GPU/DXVK, `/dev/uinput`, FFmpeg) skip cleanly with a reason.
@@ -255,15 +256,16 @@ tests/ci_smoke.sh                      # runs the fast headless CI smoke subset
 
 ```sh
 # Build and run one test binary directly (64-bit or 32-bit)
-make build/tests/sync.exe && build/titania build/tests/sync.exe
-make ARCH=i386 build32/tests/sync.exe && build32/titania build32/tests/sync.exe
+make build/tests/sync.exe && sh tests/sandbox.sh -w "$PWD/build" build/titania build/tests/sync.exe
+make ARCH=i386 build32/tests/sync.exe && sh tests/sandbox.sh -w "$PWD/build32" build32/titania build32/tests/sync.exe
 
 # Run a single test or filtered subset through the harness (isolated prefix + environment)
-tests/run_tests.sh sync                # filter by test name / substring
-TITANIA_TEST_KWIN=1 tests/run_tests.sh # run Wayland tests against KWin
+sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^sync ' sh tests/run_tests.sh   # filter by test name (grep -E)
+sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_KWIN=1 sh tests/run_tests.sh          # run Wayland tests against KWin
 
 # Interactive gamepad test (requires read/write access to /dev/uinput or /dev/input/event*)
-build/titania build/tests/xinput.exe live 15
+bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc --tmpfs /tmp --tmpfs "/run/user/$(id -u)" --unshare-net \
+    --unshare-pid --die-with-parent --setenv TITANIA_PREFIX /tmp/pfx build/titania build/tests/xinput.exe live 15
 ```
 
 ### Conformance, Win11 Ground-Truth Oracles & Guardrails

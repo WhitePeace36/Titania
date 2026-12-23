@@ -1,19 +1,10 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include "util/dos_device.h"
 #include "util/filetime.h"
 #include <sys/xattr.h>
 
 /* ------------------------------------------------------------------ files (stdio and the descriptors: msvcrt_io.cpp) */
-
-/* a device name ("nul", "C:\\dir\\nul", "con"; the Win32 rules, tt_path_device): the calls that change the namespace
- * fail with EACCES (ENOENT for a missing directory) and leave a host file of that name alone (review 100 R3) */
-bool tt_crt::crt_device(const char *p)
-{
-    char dev[8];
-    int k = tt_path_device(p, dev);
-    if (k) errno = k == TT_PATH_DEVICE_NODIR ? ENOENT : EACCES;
-    return k != 0;
-}
 
 /* remove, rename, _mkdir, _rmdir: kernel32's calls with the CRT's error mapping (_doserrno = the Win32 error, errno
  * = _dosmaperr of it), as the CRT does. So rename never replaces an existing file or directory (MoveFileEx without
@@ -43,12 +34,7 @@ static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b)
     return crt_win32(MoveFileExW_k()(a, b, 2 /* MOVEFILE_COPY_ALLOWED */));
 }
 static CDECL int tt__wmkdir(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(CreateDirectoryW_k()(p, nullptr)); }
-static CDECL int tt__wrmdir(const WCHAR *p)
-{
-    if (!p) return crt_null();
-    char *a = tt_w2u(p, -1); bool dev = a && crt_device(a); free(a);   /* a device: EACCES as the other namespace calls */
-    return dev ? -1 : crt_win32(RemoveDirectoryW_k()(p));
-}
+static CDECL int tt__wrmdir(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(RemoveDirectoryW_k()(p)); }
 static CDECL int tt__wremove(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(DeleteFileW_k()(p)); }
 static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w = crt_path_to_w(p); int r = tt__wremove(w); free(w); return r; }
 /* _access: existence, and for mode 2 (write) a file without the read-only attribute (GetFileAttributes' view) in one
@@ -58,13 +44,14 @@ static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w 
  * ERROR_PATH_NOT_FOUND. The read-only attribute: no write bit, or READONLY in user.DOSATTRIB (read only for mode 2 on a
  * writable file). A directory only has to exist: the UCRT's rule; VC6-era msvcrt.dll failed mode 2 on a directory with
  * the READONLY attribute, which on Windows only marks a customised folder (deliberately not copied). A symlink is
- * followed (a dangling one is missing), a device ("NUL") exists. */
-static int u8_access(const char *p, int m)
+ * followed (a dangling one is missing). A device ("NUL"): msvcrt.dll says it exists, the UCRT gives the error of
+ * GetFileAttributesEx (Windows 11 26100, run18 sweep222 crt). */
+static int u8_access(const char *p, int m, bool ucrt)
 {
     if (!p) return crt_null();
     int saved = errno;
     char dev[8];
-    if (int k = tt_path_device(p, dev)) return k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(ERROR_PATH_NOT_FOUND) : 0;
+    if (int k = tt_path_device(p, dev)) return ucrt || k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(tt_device_error(p, TT_DEV_QUERY)) : 0;
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (!u || stat(u, &st)) {
@@ -84,17 +71,17 @@ static int u8_access(const char *p, int m)
     errno = saved;   /* getxattr ENODATA must not leak into CRT errno on success */
     return 0;
 }
-static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
-static CDECL int tt__access(const char *p, int m) { return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m) : u8_access(tt::AU(p), m); }
-static CDECL int tt__access_s(const char *p, int m)
+template <bool ucrt> static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
+template <bool ucrt> static CDECL int tt__access(const char *p, int m) { return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt); }
+template <bool ucrt> static CDECL int tt__access_s(const char *p, int m)
 {
     if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    return tt__access(p, m) == 0 ? 0 : errno;
+    return tt__access<ucrt>(p, m) == 0 ? 0 : errno;
 }
-static CDECL int tt__waccess_s(const WCHAR *p, int m)
+template <bool ucrt> static CDECL int tt__waccess_s(const WCHAR *p, int m)
 {
     if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    return tt__waccess(p, m) == 0 ? 0 : errno;
+    return tt__waccess<ucrt>(p, m) == 0 ? 0 : errno;
 }
 static CDECL int tt__chdrive(int drive)
 {
@@ -650,9 +637,12 @@ static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 }
 
 TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
-    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_access_s), TT_X(_waccess_s), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir), TT_X(_chdrive),
+    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), { "_access", (void *)tt__access<false> }, { "_waccess", (void *)tt__waccess<false> },
+    { "_access_s", (void *)tt__access_s<false> }, { "_waccess_s", (void *)tt__waccess_s<false> }, TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir), TT_X(_chdrive),
     TT_X(_getcwd), TT_X(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
     TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnle), TT_X(_spawnlp), TT_X(_spawnlpe), TT_X(_wspawnl), TT_X(_wspawnle), TT_X(_wspawnlp), TT_X(_wspawnlpe), TT_X(_cwait), TT_X(_wsystem),
     TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),
     TT_X(_wexecvp), TT_X(_wexecvpe), TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp),
     TT_X(_wexeclpe), TT_X(_chmod), TT_X(_wchmod), TT_X(system))
+TT_EXPORTS("ucrtbase", ucrt_access, { "_access", (void *)tt__access<true> }, { "_waccess", (void *)tt__waccess<true> },
+    { "_access_s", (void *)tt__access_s<true> }, { "_waccess_s", (void *)tt__waccess_s<true> })

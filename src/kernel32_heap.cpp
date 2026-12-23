@@ -2121,12 +2121,31 @@ extern "C" const int32_t __start_tt_peek_table[], __stop_tt_peek_table[];
 /* Fault details recorded by the signal handler whenever tt_peek_resume catches a fault (async-signal-safe). */
 __thread uintptr_t tt_peek_fault_addr;
 __thread int tt_peek_fault_vm;
-/* a fault at one of the inline reads: where to resume, or 0 (async-signal-safe) */
+/* a fault at one of the inline reads: where to resume, or 0 (async-signal-safe). The build puts the table in address
+ * order (gen/sort_peek_table.py), as every fault of a program comes through here */
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc)
 {
-    for (const int32_t *e = __start_tt_peek_table; e < __stop_tt_peek_table; e += 2)
-        if ((uintptr_t)e + e[0] == pc) return (uintptr_t)(e + 1) + e[1];
+    size_t lo = 0, hi = (size_t)(__stop_tt_peek_table - __start_tt_peek_table) / 2;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        const int32_t *e = __start_tt_peek_table + 2 * mid;
+        uintptr_t at = (uintptr_t)e + e[0];
+        if (at == pc) return (uintptr_t)(e + 1) + e[1];
+        if (at < pc) lo = mid + 1; else hi = mid;
+    }
     return 0;
+}
+/* titania --check-exports: the table is in order, and the search finds each entry and nothing before, behind or between */
+bool tt_peek_table_ok(void)
+{
+    uintptr_t prev = 0;
+    for (const int32_t *e = __start_tt_peek_table; e < __stop_tt_peek_table; e += 2) {
+        uintptr_t at = (uintptr_t)e + e[0];
+        if (at <= prev || tt_peek_resume(at) != (uintptr_t)(e + 1) + e[1]) return false;
+        if (at - prev > 1 && (tt_peek_resume(at - 1) || tt_peek_resume(prev + 1) || tt_peek_resume(prev + (at - prev) / 2))) return false;
+        prev = at;
+    }
+    return prev && !tt_peek_resume(prev + 1) && !tt_peek_resume(0) && !tt_peek_resume(UINTPTR_MAX);
 }
 /* What a pointer handed to HeapFree & co. is. Windows' heap validates the block and fails the call
  * (FALSE, ERROR_INVALID_PARAMETER) for a pointer that is none of its blocks, a block freed before, a

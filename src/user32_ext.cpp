@@ -290,7 +290,7 @@ bool tt_window_draws_nowhere(tt_window *w)
     }
     if (!(w->exstyle & WS_EX_LAYERED_)) return false;
     uint8_t st = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
-    if (st == 2) return !w->ulw_drawing;
+    if (st == 2) return true;   /* (but for UpdateLayeredWindow's own DC) */
     if (st == 1) return tt_is_child(w) && (w->exstyle & 0x00200000u);
     return !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE);
 }
@@ -421,6 +421,7 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
 /* UpdateLayeredWindow(Indirect): move/resize as asked, then the source bitmap becomes the window's content
  * (GTK 3 paints every window this way): ULW_ALPHA with AC_SRC_ALPHA premultiplied per-pixel alpha times the
  * constant alpha, ULW_COLORKEY a transparent colour, ULW_OPAQUE neither; dirty: only that part of the source */
+HDC tt_gdi_ulw_dc(HWND h, bool size);   /* gdi_region.cpp */
 extern "C" { void tt_gdi_window_resized(HWND hwnd); void tt_set_window_pos_rgn(HWND h, bool redraw); }
 static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, const BYTE *bf, DWORD flags, const RECT *dirty, bool indirect)
 {
@@ -433,7 +434,6 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     int cur_w = (int)(wr.right - wr.left), cur_h = (int)(wr.bottom - wr.top);
     if (sz && (sz->cx <= 0 || sz->cy <= 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
-    typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
     typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     bool resize = sz && !(flags & ULW_EX_NORESIZE_);
@@ -467,9 +467,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     RECT d = { 0, 0, cx, cy };
     if (dirty) { d.left = std::max(0L, (long)dirty->left); d.top = std::max(0L, (long)dirty->top); d.right = std::min((long)cx, (long)dirty->right); d.bottom = std::min((long)cy, (long)dirty->bottom); }
     if (d.right <= d.left || d.bottom <= d.top) return TRUE;
-    w->ulw_drawing = true;   /* the only drawing that shows (gdi.cpp place_window_dc) */
-    HDC wdc = u32<gdc_t>("GetWindowDC")(h);
-    w->ulw_drawing = false;
+    HDC wdc = tt_gdi_ulw_dc(h, sz != nullptr);
     if (!wdc) return FALSE;
     /* the first picture: what GDI left in the window's surface has no alpha (bug: a new surface's 0x00FFFFFF, outside
      * the dirty rectangle or a smaller source, added white to everything below the window). Not a child's: its pixels

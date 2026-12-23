@@ -13,7 +13,7 @@ mkdir -p "$O/xdg/cache" "$O/xdg/data" "$O/xdg/config" || exit 1
 W=$PWD
 # common: no deadly-signal handlers (Titania's own handle SIGSEGV & co. for SEH), reports to files
 common="handle_segv=0:handle_sigbus=0:handle_sigill=0:handle_sigfpe=0:handle_abort=0:allow_user_segv_handler=1:use_sigaltstack=0:log_path=$O/report:print_stacktrace=1"
-bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc --tmpfs /tmp --bind "$W/$B" "$W/$B" --bind "$O" "$O" \
+bwrap --ro-bind / / $(sh tests/sandbox.sh --run) --unshare-net --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc --tmpfs /tmp --bind "$W/$B" "$W/$B" --bind "$O" "$O" \
     --die-with-parent --new-session --unshare-pid --chdir "$W" \
     --setenv XDG_CACHE_HOME "$O/xdg/cache" --setenv XDG_DATA_HOME "$O/xdg/data" --setenv XDG_CONFIG_HOME "$O/xdg/config" \
     --setenv XDG_RUNTIME_DIR /tmp/san-run --setenv TMPDIR /tmp \

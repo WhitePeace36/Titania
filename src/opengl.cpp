@@ -30,6 +30,7 @@
 #include "titania.h"
 #include "display.h"
 #include "frame_trace.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "user.h"
 #include "gdi.h"
@@ -1740,6 +1741,13 @@ static void gl_bmp_mark_dirty()
 {
     if (cur_ctx && cur_ctx->is_bitmap) cur_ctx->bmp_dirty = true;
 }
+static inline void gl_swap_rb(uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, 4);
+    v = (v & 0xFF00FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16;
+    memcpy(p, &v, 4);
+}
 static void gl_bmp_upload_if_needed(bool force_if_kmt)
 {
     if (!cur_ctx || !cur_ctx->is_bitmap || !cur_dc) return;
@@ -1761,32 +1769,26 @@ static void gl_bmp_upload_if_needed(bool force_if_kmt)
         if (!rgba.alloc(bw, bh, true)) return;
         size_t row_bytes = (size_t)(b->pitch < 0 ? -b->pitch : b->pitch);
         bool bmp16_as_raw32 = (b->bpp == 16 && cur_ctx->bmp_bpp == 32 && (size_t)uw * 4u <= row_bytes);
+        const int px = b->bpp == 32 || bmp16_as_raw32 ? 4 : b->bpp == 24 ? 3 : b->bpp == 16 ? 2 : 0;
+        const int n = px ? (int)std::min<size_t>((size_t)uw, row_bytes / (size_t)px) : 0;
         for (int y = 0; y < uh; y++) {
-            const uint8_t *src = b->top + (ptrdiff_t)y * b->pitch;
-            if (b->kmt && !tt_mem_readable(src, (size_t)uw * (size_t)(b->bpp / 8))) break;
             uint8_t *dst = &rgba.p[(size_t)(bh - 1 - y) * (size_t)bw * 4u];
-            if (b->bpp == 32 || bmp16_as_raw32) {
-                for (int x = 0; x < uw && (size_t)(x + 1) * 4u <= row_bytes; x++) {
-                    dst[x * 4 + 0] = src[x * 4 + 2];
-                    dst[x * 4 + 1] = src[x * 4 + 1];
-                    dst[x * 4 + 2] = src[x * 4 + 0];
-                    dst[x * 4 + 3] = src[x * 4 + 3];
-                }
-            } else if (b->bpp == 16) {
-                for (int x = 0; x < uw && (size_t)(x + 1) * 2u <= row_bytes; x++) {
-                    uint16_t v = ((const uint16_t *)src)[x];
-                    uint8_t r5 = (uint8_t)((v >> 10) & 31), g5 = (uint8_t)((v >> 5) & 31), b5 = (uint8_t)(v & 31);
-                    dst[x * 4 + 0] = (uint8_t)((r5 << 3) | (r5 >> 2));
-                    dst[x * 4 + 1] = (uint8_t)((g5 << 3) | (g5 >> 2));
-                    dst[x * 4 + 2] = (uint8_t)((b5 << 3) | (b5 >> 2));
-                    dst[x * 4 + 3] = 255;
-                }
-            } else if (b->bpp == 24) {
-                for (int x = 0; x < uw && (size_t)(x + 1) * 3u <= row_bytes; x++) {
-                    dst[x * 4 + 0] = src[x * 3 + 2];
-                    dst[x * 4 + 1] = src[x * 3 + 1];
-                    dst[x * 4 + 2] = src[x * 3 + 0];
-                    dst[x * 4 + 3] = 255;
+            /* the row as it is, then its pixels in place from the last to the first (they only grow). A guarded copy: the memory
+             * is the program's (D3DKMTCreateDCFromMemory), another thread may take it away under our lock (bug: probed, then read) */
+            if (!tt_poke_copy(dst, b->top + (ptrdiff_t)y * b->pitch, (size_t)n * (size_t)px)) break;
+            for (int x = n - 1; x >= 0; x--) {
+                uint8_t *d = dst + x * 4;
+                const uint8_t *s = dst + x * px;
+                if (px == 4) gl_swap_rb(d);
+                else if (px == 2) {
+                    unsigned v = (unsigned)s[0] | (unsigned)s[1] << 8, r5 = (v >> 10) & 31, g5 = (v >> 5) & 31, b5 = v & 31;
+                    d[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                    d[1] = (uint8_t)((g5 << 3) | (g5 >> 2));
+                    d[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+                    d[3] = 255;
+                } else {
+                    uint8_t c0 = s[0], c1 = s[1], c2 = s[2];
+                    d[0] = c2; d[1] = c1; d[2] = c0; d[3] = 255;
                 }
             }
         }
@@ -1815,31 +1817,19 @@ static void gl_bmp_on_flush()
             int cw = b->w < bw ? b->w : bw;
             int ch = b->h < bh ? b->h : bh;
             size_t row_bytes = (size_t)(b->pitch < 0 ? -b->pitch : b->pitch);
+            const size_t px = fmt_bpp == 16 ? 2 : 4;
+            const int n = (int)std::min<size_t>((size_t)cw, row_bytes / px);
             for (int y = 0; y < ch; y++) {
-                uint8_t *dst = b->top + (ptrdiff_t)y * b->pitch;
-                const uint8_t *src = &rgba.p[(size_t)(bh - 1 - y) * (size_t)bw * 4u];
-                if (fmt_bpp == 16) {
-                    if (b->kmt && !tt_mem_writable(dst, (size_t)cw * 2u)) break;
-                    for (int x = 0; x < cw && (size_t)(x + 1) * 2u <= row_bytes; x++) {
-                        uint16_t px = (uint16_t)(((src[x * 4 + 0] >> 3) << 10) | ((src[x * 4 + 1] >> 3) << 5) | (src[x * 4 + 2] >> 3));
-                        ((uint16_t *)dst)[x] = px;
-                    }
-                } else if (pack_bpp == 16) {
-                    /* Context created on a 16bpp bitmap with a 32bpp pixel format: 16-bit X1R5G5B5 packed into 32-bit slots. */
-                    if (b->kmt && !tt_mem_writable(dst, row_bytes)) break;
-                    for (int x = 0; x < cw && (size_t)(x + 1) * 4u <= row_bytes; x++) {
-                        uint32_t px = ((uint32_t)(src[x * 4 + 0] >> 3) << 10) | ((uint32_t)(src[x * 4 + 1] >> 3) << 5) | (uint32_t)(src[x * 4 + 2] >> 3);
-                        ((uint32_t *)dst)[x] = px;
-                    }
-                } else {
-                    if (b->kmt && !tt_mem_writable(dst, row_bytes)) break;
-                    for (int x = 0; x < cw && (size_t)(x + 1) * 4u <= row_bytes; x++) {
-                        dst[x * 4 + 0] = src[x * 4 + 2];
-                        dst[x * 4 + 1] = src[x * 4 + 1];
-                        dst[x * 4 + 2] = src[x * 4 + 0];
-                        dst[x * 4 + 3] = src[x * 4 + 3];
-                    }
+                uint8_t *row = &rgba.p[(size_t)(bh - 1 - y) * (size_t)bw * 4u];
+                for (int x = 0; x < n; x++) {   /* in place, then a guarded copy (as in gl_bmp_upload_if_needed) */
+                    uint8_t *s = row + x * 4;
+                    if (fmt_bpp == 16 || pack_bpp == 16) {
+                        /* pack_bpp: a context made on a 16bpp bitmap with a 32bpp pixel format: X1R5G5B5 in 32-bit slots */
+                        uint32_t v = (uint32_t)(s[0] >> 3) << 10 | (uint32_t)(s[1] >> 3) << 5 | (uint32_t)(s[2] >> 3);
+                        memcpy(row + (size_t)x * px, &v, px);
+                    } else gl_swap_rb(s);
                 }
+                if (!tt_poke_copy(b->top + (ptrdiff_t)y * b->pitch, row, (size_t)n * px)) break;
             }
         }
     }

@@ -15,6 +15,7 @@
 #include "msi.h"
 #include "util/random.h"
 #include "util/xattr_copy.h"
+#include "util/reg_list.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
 
 namespace msi {
 
@@ -45,52 +47,47 @@ static std::string key_id(HKEY_ root, const ustr &key, DWORD view) { return std:
 
 typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
 typedef LONG (WINAPI *close_t)(HKEY_);
-static HKEY_ open_key(HKEY_ root, const ustr &key, DWORD view)
-{
-    HKEY_ h = nullptr;
-    return api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 /* KEY_READ */ | view, &h) ? nullptr : h;
-}
 static void close_key(HKEY_ h) { api<close_t>("advapi32", "RegCloseKey")(h); }
 
-struct RegValue { ustr name; DWORD type = 0; std::vector<uint8_t> data; };
-struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; };
+typedef tt_reg_item RegValue;
+struct RegTree { std::vector<RegValue> values; std::vector<std::pair<ustr, RegTree>> subkeys; bool link = false; };
 
-static bool read_value(HKEY_ h, const ustr &name, RegValue &v)
+/* 0, or why the key or one in it cannot be read (a subkey that others delete meanwhile is no error). Two names led here again and
+ * again: one that starts with a NUL (a C string for it is "", the key itself), and a link; the delete does not follow links in the
+ * tree either, so the link is kept as one */
+static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t, int depth = 0)
 {
-    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    DWORD size = 0;
-    const WCHAR *n = name.empty() ? nullptr : wc(name);
-    if (api<q_t>("advapi32", "RegQueryValueExW")(h, n, nullptr, &v.type, nullptr, &size)) return false;
-    v.name = name;
-    v.data.resize(size);
-    return !api<q_t>("advapi32", "RegQueryValueExW")(h, n, nullptr, &v.type, v.data.data(), &size) && (v.data.resize(size), true);
-}
-/* b: one name buffer (16384 WCHARs) for the whole recursion (bug, review 182 F10: 32 KB of stack per level, up to
- * 64 levels, overflowed a bootstrapper's small thread stack) */
-static void read_tree(HKEY_ h, RegTree &t, int depth, WCHAR *b)
-{
-    typedef LONG (WINAPI *ev_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    typedef LONG (WINAPI *ek_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    for (DWORD i = 0;; i++) {
-        DWORD n = 16384;
-        if (api<ev_t>("advapi32", "RegEnumValueW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        RegValue v;
-        if (read_value(h, ustr((const char16_t *)b, n), v)) t.values.push_back(std::move(v));
+    HKEY_ h = nullptr;
+    std::vector<ustr> names;
+    if (depth > 512) return 1003 /* ERROR_CAN_NOT_COMPLETE: deeper than a registry gets */;
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), depth ? 8 /* REG_OPTION_OPEN_LINK */ : 0, 0x20019 /* KEY_READ */ | view, &h);
+    if (e) return e;
+    e = tt_reg_list_values(h, t.values);
+    for (RegValue &v : t.values) tt_reg_counted_name(&v.name);
+    t.link = tt_reg_key_flags(h, nullptr) & 2;   /* (not by its value: any key may have one of that name and type) */
+    if (!e && !t.link) e = tt_reg_list_keys(h, names);
+    for (size_t i = 0; !e && i < names.size(); i++) {
+        tt_reg_counted_name(&names[i]);
+        t.subkeys.push_back({ names[i], RegTree() });
+        e = read_tree(h, names[i], view, t.subkeys.back().second, depth + 1);
+        if (tt_reg_gone(e)) { t.subkeys.pop_back(); e = 0; }
     }
-    if (depth > 64) return;
-    for (DWORD i = 0;; i++) {
-        DWORD n = 512;
-        if (api<ek_t>("advapi32", "RegEnumKeyExW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        ustr name((const char16_t *)b, n);
-        HKEY_ sub = nullptr;
-        if (api<open_t>("advapi32", "RegOpenKeyExW")(h, b, 0, 0x20019, &sub)) continue;
-        t.subkeys.push_back({ name, RegTree() });
-        read_tree(sub, t.subkeys.back().second, depth + 1, b);
-        close_key(sub);
-    }
+    close_key(h);
+    return e;
 }
 static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view)
 {
+    if (t.link) {
+        SysWrite sys_;
+        HKEY_ h = nullptr;
+        LONG e = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *)>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 2 /* REG_OPTION_CREATE_LINK */, 0xF003F | view, nullptr, &h, nullptr);
+        if (!e) {
+            for (auto &v : t.values) if (LONG r = api<LONG (WINAPI *)(HKEY_, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("advapi32", "RegSetValueExW")(h, wc(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) e = r;
+            close_key(h);
+        }
+        if (e) rb_log("link %s could not be restored", u8(key).c_str());
+        return;
+    }
     if (!reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(key).c_str());
     for (auto &v : t.values)
         if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view))
@@ -99,8 +96,7 @@ static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view
 }
 static void delete_key_if_empty(HKEY_ root, const ustr &key, DWORD view)
 {
-    if (!reg_key_exists(root, key, view) || !reg_values(root, key, view).empty() || !reg_subkeys(root, key, view).empty()) return;
-    reg_delete_key(root, key, view);
+    if (reg_key_empty(root, key, view)) reg_delete_key(root, key, view);
 }
 
 /* an undo step writes with the rights the change was made with: a nested installation's (RemoveExistingProducts
@@ -125,34 +121,37 @@ void rb_reg_key(HKEY_ root, const ustr &key, DWORD view)
         j->undo.push_back([root, k, view, mw]() { MachineWrites w(mw); delete_key_if_empty(root, k, view); });
     }
 }
-void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
+bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
     Journal *j = journal;
-    if (!j) return;
+    if (!j) return true;
     rb_reg_key(root, key, view);
-    if (!j->seen.insert("v" + key_id(root, key, view) + "|" + u8(upper(name))).second) return;
-    RegValue v;
-    bool had = false;
-    if (HKEY_ h = open_key(root, key, view)) { had = read_value(h, name, v); close_key(h); }
+    std::string id = "v" + key_id(root, key, view) + "|" + u8(upper(name));
+    if (j->seen.count(id)) return true;
+    RegValue v{};
+    v.name = name;
+    HKEY_ h = nullptr;
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 /* KEY_READ */ | view, &h);
+    if (!e) { e = tt_reg_nt_query_value(h, name, &v.type, &v.data, nullptr); close_key(h); }
+    if (e && !tt_reg_gone(e)) return false;
+    j->seen.insert(std::move(id));
     int mw = machine_writes;
-    if (had) j->undo.push_back([root, key, view, v, mw]() {
+    if (!e) j->undo.push_back([root, key, view, v, mw]() {
         MachineWrites w(mw);
         if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view)) rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
     });
     else j->undo.push_back([root, key, name, view, mw]() { MachineWrites w(mw); reg_delete_value(root, key, name, view); });
+    return true;
 }
-void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
+bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     Journal *j = journal;
-    if (!j) return;
-    HKEY_ h = open_key(root, key, view);
-    if (!h) return;
+    if (!j) return true;
     auto t = std::make_shared<RegTree>();
-    std::vector<WCHAR> b(16384);
-    read_tree(h, *t, 0, b.data());
-    close_key(h);
+    if (LONG e = read_tree(root, key, view, *t)) return tt_reg_gone(e);
     int mw = machine_writes;
     j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
+    return true;
 }
 
 /* ------------------------------------------------------------------ files and folders */

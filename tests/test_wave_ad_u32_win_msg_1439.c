@@ -589,25 +589,32 @@ static void test_review_findings(void)
     CHECK((HIWORD(qs) & QS_POSTMESSAGE) == 0, "F1: quit_qs_sticky cleared after pass 0 finished without WM_QUIT (got 0x%08lx)", qs);
     flush_msgs();
 
-    /* Finding 2: kbd_char_cp() preserves LastError + char_atow checks DBCS lead bytes against active keyboard CP (CP932) */
+    /* Finding 2: kbd_char_cp() preserves LastError; a CP932 layout under ACP 1252: one WM_CHAR with both bytes, the lead
+     * byte low (Win11 26100: 0xa082) */
     HKL orig_hkl = GetKeyboardLayout(0);
     HKL jp = LoadKeyboardLayoutA("00000411", KLF_ACTIVATE);
     if (jp) {
         ActivateKeyboardLayout(jp, 0);
         PostMessageW(w, WM_CHAR, 0x3042 /* Hiragana A -> CP932 0x82 0xA0 */, 0);
         MSG cm1 = { 0 }, cm2 = { 0 };
+        CHECK(GetACP() == 1252, "F2: ACP 1252 (got %u)", GetACP());
         SetLastError(0x12345678);
-        CHECK(GetMessageA(&cm1, w, 0, 0) && cm1.message == WM_CHAR && cm1.wParam == 0x82,
-              "F2: JP HKL GetMessageA lead byte got 0x%Ix expected 0x82", cm1.wParam);
+        CHECK(GetMessageA(&cm1, w, 0, 0) && cm1.message == WM_CHAR && cm1.wParam == 0xa082,
+              "F2: JP HKL GetMessageA got 0x%Ix expected 0xa082", cm1.wParam);
         CHECK(GetLastError() == 0x12345678, "F2: GetMessageA preserved LastError (got 0x%lx)", GetLastError());
-        CHECK(GetMessageA(&cm2, w, 0, 0) && cm2.message == WM_CHAR && cm2.wParam == 0xa0,
-              "F2: JP HKL GetMessageA trail byte got 0x%Ix expected 0xa0", cm2.wParam);
+        CHECK(!PeekMessageA(&cm2, w, WM_CHAR, WM_CHAR, PM_REMOVE), "F2: no second WM_CHAR (got 0x%Ix)", cm2.wParam);
         g_char_cnt = 0; g_last_char_wp = 0;
         SetLastError(0x23456789);
         DispatchMessageA(&cm1);
+        CHECK(g_char_cnt == 1 && g_last_char_wp == 0x3042, "F2: CP932 0xa082 delivered U+3042 (cnt=%d wp=0x%Ix)", g_char_cnt, g_last_char_wp);
+        CHECK(GetLastError() == 0x23456789, "F2: DispatchMessageA preserved LastError (got 0x%lx)", GetLastError());
+        /* byte by byte, the lead byte waits for its trail byte */
+        g_char_cnt = 0; g_last_char_wp = 0;
+        SetLastError(0x23456789);
+        cm1.wParam = 0x82; DispatchMessageA(&cm1);
         CHECK(g_char_cnt == 0, "F2: CP932 lead byte 0x82 buffered (char_cnt=%d)", g_char_cnt);
         CHECK(GetLastError() == 0x23456789, "F2: DispatchMessageA(lead) preserved LastError (got 0x%lx)", GetLastError());
-        DispatchMessageA(&cm2);
+        cm1.wParam = 0xa0; DispatchMessageA(&cm1);
         CHECK(g_char_cnt == 1 && g_last_char_wp == 0x3042, "F2: CP932 trail byte delivered U+3042 (cnt=%d wp=0x%Ix)", g_char_cnt, g_last_char_wp);
         ActivateKeyboardLayout(orig_hkl, 0);
     }

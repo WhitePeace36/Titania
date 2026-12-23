@@ -366,10 +366,14 @@ static void test_acl_security_safer_efs_wct(void)
     }
 
     /* AccessCheckAndAuditAlarmW + Object*AuditAlarmW */
-    DWORD granted = 0;
-    BOOL acc_st = FALSE, gen_close = TRUE;
-    CHECK(AccessCheckAndAuditAlarmW(L"Sub442", NULL, NULL, NULL, &sd, FILE_GENERIC_READ, &gm, FALSE, &granted, &acc_st, &gen_close),
+    DWORD granted = 0x5A5A;
+    BOOL acc_st = 0x5A, gen_close = TRUE;
+    /* no client token: refused (recorded on Windows 11 26100: sweep164, q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.*) */
+    SetLastError(0);
+    CHECK(!AccessCheckAndAuditAlarmW(L"Sub442", NULL, NULL, NULL, &sd, FILE_GENERIC_READ, &gm, FALSE, &granted, &acc_st, &gen_close) &&
+          GetLastError() == ERROR_NO_IMPERSONATION_TOKEN && granted == 0x5A5A && acc_st == 0x5A && !gen_close,
           "AccessCheckAndAuditAlarmW");
+    gen_close = TRUE;
     CHECK(ObjectOpenAuditAlarmW(L"Sub442", NULL, NULL, NULL, &sd, NULL, 0, 0, NULL, FALSE, TRUE, &gen_close) && !gen_close,
           "ObjectOpenAuditAlarmW");
     CHECK(ObjectCloseAuditAlarmW(L"Sub442", NULL, FALSE), "ObjectCloseAuditAlarmW");

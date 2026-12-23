@@ -3,6 +3,7 @@
 # which prints what it is told). The program is stopped (SIGSTOP) while the tree changes, so its watcher finds all
 # events at once, in one order: what depends on how far the watcher had got is the same in every run.
 import os, random, shutil, signal, subprocess, sys, tempfile, time
+if subprocess.call(['sh', '-c', '. "$1"', __file__, os.path.dirname(os.path.abspath(__file__)) + '/in_sandbox.sh']): sys.exit(2)
 
 top = tempfile.mkdtemp(prefix="ttdwext")
 W, OUT, REQ = top + "/w", top + "/out", top + "/request"

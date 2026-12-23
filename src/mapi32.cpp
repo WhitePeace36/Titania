@@ -770,69 +770,74 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
     return S_OK;
 }
 
-static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDst, ULONG *lpcb)
+/* room: the size of lpDst where the caller made it for an earlier count (the program may have changed the properties since) */
+static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDst, ULONG *lpcb, size_t room)
 {
     ULONG needed = 0;
     SCODE sc = count_props_impl(cValues, lpProps, &needed);
     if (sc != S_OK) return sc;
+    if (needed > room) return MAPI_E_INVALID_PARAMETER;
     if (lpcb) *lpcb = needed;
     if (cValues == 0) return S_OK;
     if (!lpDst || !tt_mem_writable(lpDst, needed)) return MAPI_E_INVALID_PARAMETER;
 
     SPropValue *dst = (SPropValue *)lpDst;
     memcpy(dst, lpProps, (size_t)cValues * sizeof(SPropValue));
-    BYTE *cur = (BYTE *)lpDst + align8((size_t)cValues * sizeof(SPropValue));
-    auto alloc_cur = [&](size_t n) -> BYTE * {
+    BYTE *cur = (BYTE *)lpDst + align8((size_t)cValues * sizeof(SPropValue)), *const end = (BYTE *)lpDst + needed;
+    /* n bytes of p's data in the block; NULL: more than was counted (another thread changes the properties) */
+    auto put = [&](const void *p, size_t n) -> BYTE * {
+        if (!p || n > (size_t)(end - cur)) return nullptr;
         BYTE *r = cur;
-        cur += align8(n);
+        cur += std::min<size_t>(align8(n), (size_t)(end - cur));
+        memcpy(r, p, n);
         return r;
+    };
+    auto put_a = [&](LPSTR &str) {
+        const char *p = str;
+        const size_t l = strlen(p);
+        LPSTR r = (LPSTR)put(p, l + 1);
+        if (!r) return false;
+        r[l] = 0;
+        str = r;
+        return true;
+    };
+    auto put_w = [&](LPWSTR &str) {
+        const WCHAR *p = str;
+        const size_t l = tt_wcslen(p);
+        LPWSTR r = (LPWSTR)put(p, (l + 1) * sizeof(WCHAR));
+        if (!r) return false;
+        r[l] = 0;
+        str = r;
+        return true;
+    };
+    auto put_bin = [&](SBinary &b) {
+        const ULONG cb = b.cb;
+        BYTE *lpb = b.lpb;
+        if (cb && lpb && !(lpb = put(lpb, cb))) return false;
+        b.lpb = cb ? lpb : nullptr;
+        return true;
     };
 
     for (INT i = 0; i < cValues; i++) {
-        SPropValue &d = dst[i];
+        SPropValue d = dst[i];
         USHORT pt = PROP_TYPE(d.ulPropTag);
+        bool ok = true;
         switch (pt) {
         case PT_CLSID:
-            if (d.Value.lpguid) {
-                GUID *g = (GUID *)alloc_cur(sizeof(GUID));
-                *g = *d.Value.lpguid;
-                d.Value.lpguid = g;
-            }
+            if (d.Value.lpguid) ok = (d.Value.lpguid = (GUID *)put(d.Value.lpguid, sizeof(GUID))) != nullptr;
             break;
-        case PT_STRING8:
-            if (d.Value.lpszA) {
-                size_t l = strlen(d.Value.lpszA) + 1;
-                char *s = (char *)alloc_cur(l);
-                memcpy(s, d.Value.lpszA, l);
-                d.Value.lpszA = s;
-            }
-            break;
-        case PT_UNICODE:
-            if (d.Value.lpszW) {
-                size_t l = (tt_wcslen(d.Value.lpszW) + 1) * sizeof(WCHAR);
-                WCHAR *s = (WCHAR *)alloc_cur(l);
-                memcpy(s, d.Value.lpszW, l);
-                d.Value.lpszW = s;
-            }
-            break;
-        case PT_BINARY:
-            if (d.Value.bin.cb && d.Value.bin.lpb) {
-                BYTE *b = alloc_cur(d.Value.bin.cb);
-                memcpy(b, d.Value.bin.lpb, d.Value.bin.cb);
-                d.Value.bin.lpb = b;
-            } else {
-                d.Value.bin.lpb = nullptr;
-            }
-            break;
+        case PT_STRING8: if (d.Value.lpszA) ok = put_a(d.Value.lpszA); break;
+        case PT_UNICODE: if (d.Value.lpszW) ok = put_w(d.Value.lpszW); break;
+        case PT_BINARY: ok = put_bin(d.Value.bin); break;
         default:
             if (pt & MV_FLAG) {
-                ULONG c = d.Value.MVl.cValues;
+                const ULONG c = d.Value.MVl.cValues;
                 USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
                 if (!c) { d.Value.MVl.lpl = nullptr; break; }
                 auto copy_arr = [&](size_t elem) {
-                    BYTE *b = alloc_cur(c * elem);
-                    memcpy(b, d.Value.MVl.lpl, c * elem);
-                    d.Value.MVl.lpl = (LONG *)b;
+                    size_t n = 0;
+                    ok = checked_mul_sz(c, elem, &n) && (d.Value.MVl.lpl = (LONG *)put(d.Value.MVl.lpl, n)) != nullptr;
+                    return ok;
                 };
                 switch (base) {
                 case PT_I2: copy_arr(sizeof(SHORT)); break;
@@ -842,59 +847,23 @@ static SCODE copy_props_impl(INT cValues, const SPropValue *lpProps, LPVOID lpDs
                 case PT_CURRENCY: case PT_I8: copy_arr(sizeof(LONGLONG)); break;
                 case PT_SYSTIME: copy_arr(sizeof(MapiFileTime)); break;
                 case PT_CLSID: copy_arr(sizeof(GUID)); break;
-                case PT_BINARY: {
-                    const SBinary *src_b = d.Value.MVbin.lpbin;
-                    SBinary *dst_b = (SBinary *)alloc_cur(c * sizeof(SBinary));
-                    for (ULONG j = 0; j < c; j++) {
-                        dst_b[j].cb = src_b[j].cb;
-                        if (src_b[j].cb && src_b[j].lpb) {
-                            BYTE *b = alloc_cur(src_b[j].cb);
-                            memcpy(b, src_b[j].lpb, src_b[j].cb);
-                            dst_b[j].lpb = b;
-                        } else {
-                            dst_b[j].lpb = nullptr;
-                        }
-                    }
-                    d.Value.MVbin.lpbin = dst_b;
+                /* the array first, then each element's data in its copy */
+                case PT_BINARY:
+                    if (copy_arr(sizeof(SBinary))) for (ULONG j = 0; ok && j < c; j++) ok = put_bin(d.Value.MVbin.lpbin[j]);
                     break;
-                }
-                case PT_STRING8: {
-                    LPSTR *src_s = d.Value.MVszA.lppszA;
-                    LPSTR *dst_s = (LPSTR *)alloc_cur(c * sizeof(LPSTR));
-                    for (ULONG j = 0; j < c; j++) {
-                        if (src_s[j]) {
-                            size_t l = strlen(src_s[j]) + 1;
-                            char *s = (char *)alloc_cur(l);
-                            memcpy(s, src_s[j], l);
-                            dst_s[j] = s;
-                        } else {
-                            dst_s[j] = nullptr;
-                        }
-                    }
-                    d.Value.MVszA.lppszA = dst_s;
+                case PT_STRING8:
+                    if (copy_arr(sizeof(LPSTR))) for (ULONG j = 0; ok && j < c; j++) ok = !d.Value.MVszA.lppszA[j] || put_a(d.Value.MVszA.lppszA[j]);
                     break;
-                }
-                case PT_UNICODE: {
-                    LPWSTR *src_s = d.Value.MVszW.lppszW;
-                    LPWSTR *dst_s = (LPWSTR *)alloc_cur(c * sizeof(LPWSTR));
-                    for (ULONG j = 0; j < c; j++) {
-                        if (src_s[j]) {
-                            size_t l = (tt_wcslen(src_s[j]) + 1) * sizeof(WCHAR);
-                            WCHAR *s = (WCHAR *)alloc_cur(l);
-                            memcpy(s, src_s[j], l);
-                            dst_s[j] = s;
-                        } else {
-                            dst_s[j] = nullptr;
-                        }
-                    }
-                    d.Value.MVszW.lppszW = dst_s;
+                case PT_UNICODE:
+                    if (copy_arr(sizeof(LPWSTR))) for (ULONG j = 0; ok && j < c; j++) ok = !d.Value.MVszW.lppszW[j] || put_w(d.Value.MVszW.lppszW[j]);
                     break;
-                }
                 default: break;
                 }
             }
             break;
         }
+        if (!ok) return MAPI_E_INVALID_PARAMETER;
+        dst[i] = d;
     }
     return S_OK;
 }
@@ -934,7 +903,8 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)(l + 1), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, s, l + 1);
+            memcpy(mem, s, l);
+            ((LPSTR)mem)[l] = 0;
             lpDest->Value.lpszA = (LPSTR)mem;
         }
         break;
@@ -949,6 +919,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             SCODE sc = alloc((ULONG)bytes, &mem);
             if (sc != S_OK) return sc;
             memcpy(mem, w, bytes);
+            ((LPWSTR)mem)[l] = 0;
             lpDest->Value.lpszW = (LPWSTR)mem;
         }
         break;
@@ -1043,7 +1014,8 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)(l + 1), &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, sp, l + 1);
+                        memcpy(s, sp, l);
+                        ((LPSTR)s)[l] = 0;
                         arr[i] = (LPSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -1072,6 +1044,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                         sc = alloc((ULONG)sb, &s);
                         if (sc != S_OK) return sc;
                         memcpy(s, wp, sb);
+                        ((LPWSTR)s)[l] = 0;
                         arr[i] = (LPWSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -2629,7 +2602,7 @@ static WINAPI HRESULT tt_HrQueryAllRows(void *lpTable, SPropTagArray *lpPropTags
 }
 
 static WINAPI SCODE tt_ScCountProps(INT cValues, SPropValue *lpProps, ULONG *lpcb) { return count_props_impl(cValues, lpProps, lpcb); }
-static WINAPI SCODE tt_ScCopyProps(INT cValues, SPropValue *lpProps, LPVOID lpDst, ULONG *lpcb) { return copy_props_impl(cValues, lpProps, lpDst, lpcb); }
+static WINAPI SCODE tt_ScCopyProps(INT cValues, SPropValue *lpProps, LPVOID lpDst, ULONG *lpcb) { return copy_props_impl(cValues, lpProps, lpDst, lpcb, SIZE_MAX); }
 
 static WINAPI SCODE tt_ScRelocProps(INT cValues, SPropValue *lpProps, LPVOID lpBaseOld, LPVOID lpBaseNew, ULONG *lpcb)
 {
@@ -2695,7 +2668,7 @@ static WINAPI SCODE tt_ScDupPropset(INT cValues, SPropValue *lpProps, PFN_ALLOCA
     LPVOID dst = nullptr;
     { tt::AppCall app; sc = lpAlloc(cb ? cb : 8, &dst); }
     if (sc != S_OK) return sc;
-    sc = copy_props_impl(cValues, lpProps, dst, &cb);
+    sc = copy_props_impl(cValues, lpProps, dst, &cb, cb ? cb : 8);
     if (sc != S_OK) return sc;
     *lppNewProps = (SPropValue *)dst;
     return S_OK;
@@ -3438,10 +3411,11 @@ struct MapiTableDataImpl final : ITableData_ {
         ULONG c = src->cValues;
         if (c == 0) { out.cValues = 0; out.props = nullptr; return true; }
         ULONG cb = 0;
-        if (count_props_impl((INT)c, src->lpProps, &cb) != S_OK) return false;
+        const SPropValue *props = src->lpProps;
+        if (count_props_impl((INT)c, props, &cb) != S_OK) return false;
         LPVOID buf = nullptr;
         if (mapi_alloc_buffer(cb ? cb : 8, &buf) != S_OK) return false;
-        if (copy_props_impl((INT)c, src->lpProps, buf, &cb) != S_OK) {
+        if (copy_props_impl((INT)c, props, buf, &cb, cb) != S_OK) {
             mapi_free_buffer(buf);
             return false;
         }
@@ -3518,7 +3492,7 @@ struct MapiTableDataImpl final : ITableData_ {
         ULONG cb = 0;
         if (count_props_impl(1, lpKey, &cb) != S_OK) return false;
         buf.resize(cb ? cb : sizeof(SPropValue));
-        return copy_props_impl(1, lpKey, buf.data(), &cb) == S_OK;
+        return copy_props_impl(1, lpKey, buf.data(), &cb, buf.size()) == S_OK;
     }
 
     static bool alloc_linked_row(const StoredRow &src, SRow **lppRow) {
@@ -3536,7 +3510,7 @@ struct MapiTableDataImpl final : ITableData_ {
             }
             LPVOID pbuf = nullptr;
             if (mapi_alloc_more(cb ? cb : 8, rbuf, &pbuf) != S_OK ||
-                copy_props_impl((INT)src.cValues, src.props, pbuf, &cb) != S_OK) {
+                copy_props_impl((INT)src.cValues, src.props, pbuf, &cb, cb) != S_OK) {
                 mapi_free_buffer(rbuf);
                 return false;
             }
@@ -4730,6 +4704,7 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
             BYTE *b = alloc_cur(n);
             if (!b) return false;
             memcpy(b, ptr, n);
+            ((LPWSTR)b)[len] = 0;
             ptr = (LPSTR)b;
             return true;
         }
@@ -4738,6 +4713,7 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
         BYTE *b = alloc_cur(n);
         if (!b) return false;
         memcpy(b, ptr, n);
+        b[len] = 0;
         ptr = (LPSTR)b;
         return true;
     };
@@ -4856,7 +4832,7 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
                 if (count_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, &pr) != S_OK)
                     return MAPI_E_INVALID_PARAMETER;
                 BYTE *b = alloc_cur(pr);
-                if (!b || copy_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, b, nullptr) != S_OK)
+                if (!b || copy_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, b, nullptr, pr) != S_OK)
                     return MAPI_E_INVALID_PARAMETER;
                 d.info.tab.row.lpProps = (SPropValue *)b;
             }
@@ -4872,7 +4848,7 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
                 if (count_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, &pr) != S_OK)
                     return MAPI_E_INVALID_PARAMETER;
                 BYTE *b = alloc_cur(pr);
-                if (!b || copy_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, b, nullptr) != S_OK)
+                if (!b || copy_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, b, nullptr, pr) != S_OK)
                     return MAPI_E_INVALID_PARAMETER;
                 d.info.statobj.lpPropVals = (SPropValue *)b;
             }

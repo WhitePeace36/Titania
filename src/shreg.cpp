@@ -245,7 +245,7 @@ static WINAPI BOOL tt_SHRegGetBoolUSValueA(const char *sub, const char *value, B
 static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type, const void *data, DWORD len, DWORD flags)
 {
     USKey *k = us(h);
-    if (!k || !(flags & 0xF)) return ERROR_INVALID_PARAMETER;
+    if (!k) return ERROR_INVALID_PARAMETER;   /* no flag at all: success, nothing to write */
     REG(set, RegSetValueExW, LONG (WINAPI *RegSetValueExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD));
     LONG r = ERROR_SUCCESS;
     for (int cu = 1; cu >= 0; cu--) {

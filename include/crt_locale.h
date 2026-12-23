@@ -25,7 +25,8 @@ enum { CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC
 
 crt_locinfo *crt_locinfo_of(void *locale);                     /* a _locale_t, NULL = the current locale */
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat);    /* NULL: the "C" locale */
-const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's decimal point (UTF-8) */
+const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's decimal point, in that category's code page */
+const WCHAR *crt_decimal_point_w(void *locale);
 /* LC_CTYPE's multibyte encoding, which every narrow<->wide conversion of the C runtime uses: a Windows
  * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
@@ -72,7 +73,6 @@ const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's nam
 
 /* strtod in the locale (its decimal point instead of '.') */
 double crt_strtod(const char *s, char **end, void *locale);
-float crt_strtof(const char *s, char **end, void *locale);
 /* strftime with the names and pictures of td (NULL: the current LC_TIME) into out (UTF-8); *h is a host
  * struct tm; false: a field out of range or an unknown conversion (handler called, errno EINVAL) */
 bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99, bool own_block);

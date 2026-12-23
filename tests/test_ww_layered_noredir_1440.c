@@ -1,11 +1,15 @@
 /*
- * Regression test for three Wuthering Waves launcher bugs:
+ * Regression test for four Wuthering Waves launcher bugs:
  *  1. a WS_EX_LAYERED splash screen was opaque black from ShowWindow until its first UpdateLayeredWindow;
  *  2. GDI output (a white class brush) of WS_EX_NOREDIRECTIONBITMAP windows covered their content, both on a
  *     toplevel and on a child embedded in another process's window;
  *  3. nothing said which signal ended a child process, or why CreateProcess failed.
  * Found with them: a first UpdateLayeredWindowIndirect that covers a part of the window added white elsewhere, and the
  * background of an undrawn window ignored its constant alpha and style changes.
+ *  4. hidden while the game started and shown again, its round corners were white: the never drawn (white) surface of the
+ *     web view's child window, embedded in the UpdateLayeredWindow window, was put on screen when it became visible again.
+ * Found with that: another thread could draw over the picture during an UpdateLayeredWindow, or make it draw nothing by
+ * resizing; the picture was lost when something asked for a DC while the window was minimized.
  * Rows named q1440.* are recorded on Windows 11 26100, files sweep121_win26100_{x64,x86}.tsv (the same on both). Those of
  * children come from a program with a Windows 10 manifest: without one Windows creates no layered child, Titania does.
  * INFERRED: combinations of those rows that are not recorded themselves; also, this program having no manifest, the plain
@@ -362,6 +366,89 @@ static void test_top_rows(BOOL wl)
     DestroyWindow(h);
 }
 
+static BOOL wait_shown(HWND h, int x, int y, DWORD want)   /* a frame may wait for the compositor to give a buffer back */
+{
+    for (DWORD start = GetTickCount(); shown_at(h, x, y) != want; pump_for(10)) if (GetTickCount() - start > 10000) return FALSE;
+    return TRUE;
+}
+static void again(HWND h) { ShowWindow(h, SW_HIDE); pump_for(20); ShowWindow(h, SW_SHOWNA); pump_for(50); }
+/* rows q1440.kept.aware.popup.minimize.GetDC_while_minimized, .GetDC_and_hide (sweep234, x64 and x86 the same): the picture
+ * is kept; the next update is a small one, only to have a new frame */
+static void test_picture_kept(BOOL wl)
+{
+    HWND h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 200, 120, 0), "UpdateLayeredWindow");
+    for (int hide = 0; hide < 2; hide++) {
+        ShowWindow(h, SW_MINIMIZE); pump_for(20);
+        ReleaseDC(h, GetDC(h));
+        if (hide) { ShowWindow(h, SW_HIDE); pump_for(20); }
+        ShowWindow(h, SW_RESTORE); pump_for(20);
+        CHECK(ulw(h, FIRST, 200, 120, 10), "UpdateLayeredWindowIndirect");
+        if (wl) CHECK(wait_configured(h) && wait_shown(h, 190, 110, P_FIRST), "picture after minimize%s and restore: %08lx", hide ? ", hide" : "", shown_at(h, 190, 110));
+    }
+    DestroyWindow(h);
+    /* INFERRED: a larger picture handed over meanwhile is kept as a whole */
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 100, 60, 0), "UpdateLayeredWindow, small");
+    ShowWindow(h, SW_MINIMIZE); pump_for(20);
+    CHECK(ulw(h, SECOND, 200, 120, 0), "UpdateLayeredWindow while minimized");
+    ShowWindow(h, SW_RESTORE);
+    CHECK(SetWindowPos(h, NULL, 0, 0, 200, 120, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), "SetWindowPos");
+    CHECK(ulw(h, SECOND, 200, 120, 10), "UpdateLayeredWindowIndirect");
+    if (wl) CHECK(wait_configured(h) && wait_shown(h, 190, 110, P_SECOND), "larger picture handed over while minimized: %08lx", shown_at(h, 190, 110));
+    DestroyWindow(h);
+    /* INFERRED from q1440.kept.aware.popup.larger_and_back: a smaller one is all there is, the rest is transparent */
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 200, 120, 0), "UpdateLayeredWindow");
+    ShowWindow(h, SW_MINIMIZE); pump_for(20);
+    CHECK(ulw(h, SECOND, 100, 60, 0), "UpdateLayeredWindow, smaller while minimized");
+    ShowWindow(h, SW_RESTORE);
+    CHECK(SetWindowPos(h, NULL, 0, 0, 200, 120, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), "SetWindowPos");
+    CHECK(ulw(h, FIRST, 200, 120, 10), "UpdateLayeredWindowIndirect");   /* the corner says that this frame is there */
+    if (wl) CHECK(wait_configured(h) && wait_shown(h, 5, 5, P_FIRST) && shown_at(h, 50, 50) == P_SECOND && shown_at(h, 190, 110) == 0,
+                  "smaller picture handed over while minimized: %08lx, %08lx outside it", shown_at(h, 50, 50), shown_at(h, 190, 110));
+    DestroyWindow(h);
+}
+/* one thread hands over pictures (WPF's render thread) while the window's own thread paints into it or resizes it */
+static HANDLE ut_go, ut_done;
+static HWND ut_h;
+static COLORREF ut_c;
+static DWORD WINAPI updater(void *arg)
+{
+    (void)arg;
+    while (WaitForSingleObject(ut_go, INFINITE) == WAIT_OBJECT_0 && ut_h) { if (!ulw(ut_h, ut_c, 0, 0, 0)) ut_c = 1; SetEvent(ut_done); }
+    return 0;
+}
+static void test_update_threads(BOOL wl)
+{
+    if (!wl) return;
+    ut_go = CreateEventA(NULL, FALSE, FALSE, NULL); ut_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    ut_h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(ut_h, FIRST, 200, 120, 0) && wait_configured(ut_h), "UpdateLayeredWindow");
+    HANDLE t = CreateThread(NULL, 0, updater, NULL, 0, NULL);
+    HBRUSH white = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    RECT all = { 0, 0, 200, 120 };
+    int bad[2] = { 0, 0 };
+    for (int i = 0; i < 600; i++) {
+        COLORREF c = ut_c = i & 1 ? FIRST : SECOND;
+        SetEvent(ut_go);
+        do {
+            if (i < 300) { HDC dc = GetDC(ut_h); FillRect(dc, &all, white); ReleaseDC(ut_h, dc); }
+            else SetWindowPos(ut_h, NULL, 0, 0, 200 + rand() % 9, 120, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        } while (WaitForSingleObject(ut_done, 0) != WAIT_OBJECT_0);
+        CHECK(ut_c == c && ulw(ut_h, c, 0, 0, 5), "UpdateLayeredWindow, round %d", i);   /* what the window has now, on screen */
+        DWORD want = i & 1 ? P_FIRST : P_SECOND;
+        if (!wait_shown(ut_h, 100, 60, want)) { bad[i / 300]++; i = i / 300 * 300 + 299; }   /* one is enough: on to the next kind */
+    }
+    CHECK(!bad[0], "a picture was painted over by another thread");
+    CHECK(!bad[1], "a picture was lost while the window was resized");
+    HWND h = ut_h;
+    ut_h = NULL; SetEvent(ut_go);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0, "updater");
+    CloseHandle(t); CloseHandle(ut_go); CloseHandle(ut_done);
+    DestroyWindow(h);
+}
+
 /* rows q1440.child.aware.{same,other}_process.{parent_plain,parent_style}.<name>: does the screen show the child? */
 enum { C_NOTHING, C_SLWA, C_ULW };
 static const struct { const char *name; DWORD ex; int call, shows[2]; } kids[] = {   /* shows: parent plain, with the style */
@@ -556,6 +643,67 @@ static void test_embedded(BOOL wl)
     DestroyWindow(host[0]); DestroyWindow(host[1]);
 }
 
+/* Children of another process's windows that are hidden and shown again: rows q1440.kids.aware.plain_top.
+ * child_of_another_process.plain_child.{GetDC_only,FillRect} and .UpdateLayeredWindow_top.child_of_another_process.
+ * layered_child.SetLayeredWindowAttributes (sweep234, x64 and x86 the same) */
+static const struct { int host, rounds; const char *what; long long want; } again_steps[] = {   /* want: pixel, -1: no GDI frame at all */
+    { 0, 2, "a child that asked for a DC and drew nothing", -1 },
+    { 0, 1, "... that has drawn", 0x112233 },
+    { 0, 1, "... that draws again after its parent was hidden and shown", 0x445566 },
+    { 1, 2, "a layered child of an UpdateLayeredWindow window, set up", 0x112233 },
+};
+#define N_AGAIN (int)(sizeof again_steps / sizeof *again_steps)
+static int kid_again(HWND plain, HWND layered)
+{
+    HANDLE ready = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-ready"), go = OpenEventA(EVENT_ALL_ACCESS, FALSE, "ww1440-go");
+    HWND e = NULL;
+    if (!ready || !go) return 2;
+    for (int i = 0; i < N_AGAIN; i++) {
+        if (i == 0) e = CreateWindowExW(0, L"ww1440blank", L"child", WS_CHILD | WS_VISIBLE, 10, 10, 60, 50, plain, NULL, NULL, NULL);
+        if (i == 3) e = make_kid(layered, 2, 10, 10);
+        if (!e) return 3;
+        if (i == 0) ReleaseDC(e, GetDC(e));
+        if (i == 1 || i == 2) fill(e, i == 1 ? FIRST : SECOND);
+        SetEvent(ready);
+        if (!wait_pumping(go, 60000)) return 4;
+    }
+    return g_fails ? 5 : 0;
+}
+static void test_embedded_again(BOOL wl)
+{
+    HANDLE ready = CreateEventA(NULL, FALSE, FALSE, "ww1440-ready"), go = CreateEventA(NULL, FALSE, FALSE, "ww1440-go");
+    HWND host[2] = { top_window(0, TRUE), top_window(WS_EX_LAYERED, TRUE) };
+    CHECK(ulw(host[1], RGB(0x80, 0x80, 0x80), 200, 120, 0), "UpdateLayeredWindow");
+    char args[64];
+    PROCESS_INFORMATION pi;
+    sprintf(args, "again %lu %lu", (unsigned long)(ULONG_PTR)host[0], (unsigned long)(ULONG_PTR)host[1]);
+    BOOL ok = start(args, 0, &pi);
+    CHECK(ok, "CreateProcess again");
+    if (!ok) return;
+    for (int i = 0; i < N_AGAIN; i++) {
+        HWND h = host[again_steps[i].host];
+        long long want = again_steps[i].want, c = -1;
+        unsigned long long out[4] = { 0 };
+        CHECK(wait_pumping(ready, 30000), "%s: not ready", again_steps[i].what);
+        for (int round = 0; wl && p_xembed && round < again_steps[i].rounds; round++) {   /* 1: hidden and shown again */
+            if (round) again(h);
+            for (DWORD start = GetTickCount(); ; pump_for(10)) {
+                c = p_xembed(h, 20, 20, out);
+                if ((out[0] == 1 && (want < 0 || c == want)) || GetTickCount() - start > 10000) break;
+            }
+            if (want < 0) { pump_for(100); c = p_xembed(h, 20, 20, out); }   /* time for a frame that must not come */
+            CHECK(out[0] == 1, "%s: %llu embedded children, want 1", again_steps[i].what, out[0]);
+            CHECK(want < 0 ? out[1] == 0 : c == want, "%s%s: %llu GDI frames, pixel %06llx, want %06llx", again_steps[i].what, round ? ", shown again" : "", out[1], c & 0xFFFFFF, want & 0xFFFFFF);
+        }
+        if (i == 1) again(h);
+        SetEvent(go);
+    }
+    DWORD code = 99;
+    CHECK(wait_pumping(pi.hProcess, 30000) && GetExitCodeProcess(pi.hProcess, &code) && code == 0, "again: exit code %lu", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go);
+    DestroyWindow(host[0]); DestroyWindow(host[1]);
+}
+
 static void test_create_process_errors(void)
 {
     STARTUPINFOA si = { sizeof si };
@@ -614,6 +762,7 @@ int main(int argc, char **argv)
     wc.lpszClassName = L"ww1440white";
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     CHECK(RegisterClassW(&wc), "RegisterClass white");
+    if (argc > 3 && !strcmp(argv[1], "again")) return kid_again((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (HWND)(ULONG_PTR)strtoul(argv[3], NULL, 10));
     if (argc > 3 && !strcmp(argv[1], "kid")) return kid((HWND)(ULONG_PTR)strtoul(argv[2], NULL, 10), (HWND)(ULONG_PTR)strtoul(argv[3], NULL, 10));
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -628,9 +777,12 @@ int main(int argc, char **argv)
     test_layered(wl);
     test_noredir(wl);
     test_top_rows(wl);
+    test_picture_kept(wl);
+    test_update_threads(wl);
     test_child_rows(wl);
     test_fullscreen_bars(wl);
     test_embedded(wl);
+    test_embedded_again(wl);
     test_create_process_errors();
     if (g_fails) { printf("TEST_WW_LAYERED_NOREDIR_1440 FAILED (%d failures, wayland=%d)\n", g_fails, (int)wl); return 1; }
     printf("TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=%d)\n", (int)wl);

@@ -31,6 +31,7 @@
 #include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/reg_list.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -258,6 +259,7 @@ bool probe_opt_astr(const char *s, ustr &out) { if (!s) { out.clear(); return tr
 struct InfCtxPin {
     std::shared_ptr<Inf> head;
     Inf *cur = nullptr;
+    INFCONTEXT c = {};   /* the context as ctx_file read it: the program can change its own at any time */
     explicit operator bool() const { return cur != nullptr; }
     Inf *operator->() const { return cur; }
     Inf *get() const { return cur; }
@@ -265,11 +267,12 @@ struct InfCtxPin {
 InfCtxPin ctx_file(const INFCONTEXT *c)
 {
     if (!c || !tt_mem_readable(c, sizeof *c)) return {};
-    std::shared_ptr<Inf> head = inf_of(c->Inf);
+    const INFCONTEXT s = *c;
+    std::shared_ptr<Inf> head = inf_of(s.Inf);
     if (!head) return {};
     tt::ScopedLock l(head->mu);
     for (Inf *f = head.get(); f; f = f->next.get())
-        if (f == c->CurrentInf) return { head, f };
+        if (f == s.CurrentInf) return { head, f, s };
     return {};
 }
 
@@ -849,12 +852,12 @@ BOOL find_next_match(const INFCONTEXT *in, const ustr *key, INFCONTEXT *out)
     InfCtxPin pin = ctx_file(in);
     Inf *f = pin.get();
     if (!f || !out || !tt_mem_writable(out, sizeof *out)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (in->Section >= f->sections.size()) { set_error(E_LINE_NOT_FOUND); return FALSE; }
-    const ustr name = f->sections[in->Section].name;
-    const Section *sec = &f->sections[in->Section];
-    for (UINT i = in->Line + 1; i < sec->lines.size(); i++)
+    if (pin.c.Section >= f->sections.size()) { set_error(E_LINE_NOT_FOUND); return FALSE; }
+    const Section *sec = &f->sections[pin.c.Section];
+    const ustr name = sec->name;
+    for (UINT i = pin.c.Line + 1; i < sec->lines.size(); i++)
         if (!key || (sec->lines[i].has_key && ieq(*key, subst(f, sec->lines[i].key)))) {
-            INFCONTEXT r = *in; r.Line = i; *out = r;
+            INFCONTEXT r = pin.c; r.Line = i; *out = r;
             set_error(0);
             return TRUE;
         }
@@ -866,7 +869,7 @@ BOOL find_next_match(const INFCONTEXT *in, const ustr *key, INFCONTEXT *out)
         const Section &gs = g->sections[s];
         for (UINT i = 0; i < gs.lines.size(); i++)
             if (!key || (gs.lines[i].has_key && ieq(*key, subst(g, gs.lines[i].key)))) {
-                *out = { in->Inf, g, (UINT)s, i };
+                *out = { pin.c.Inf, g, (UINT)s, i };
                 set_error(0);
                 return TRUE;
             }
@@ -910,7 +913,7 @@ const Line *resolve_line(INFCONTEXT *ctx, void *h, const ustr &section, const us
         ctx = &c;
     }
     pin = ctx_file(ctx);
-    const Line *l = pin ? pin->line(ctx->Section, ctx->Line) : nullptr;
+    const Line *l = pin ? pin->line(pin.c.Section, pin.c.Line) : nullptr;
     if (!l) { set_error(E_LINE_NOT_FOUND); return nullptr; }
     return l;
 }
@@ -958,7 +961,7 @@ WINAPI DWORD tt_SetupGetFieldCount(INFCONTEXT *ctx)
 {
     if (!ctx || !tt_mem_readable(ctx, sizeof *ctx)) { set_error(ERR_INVALID_PARAMETER); return 0; }
     InfCtxPin pin = ctx_file(ctx);
-    const Line *l = pin ? pin->line(ctx->Section, ctx->Line) : nullptr;
+    const Line *l = pin ? pin->line(pin.c.Section, pin.c.Line) : nullptr;
     if (!l) { set_error(ERR_INVALID_PARAMETER); return 0; }
     return (DWORD)l->fields.size();
 }
@@ -966,7 +969,7 @@ const ustr *ctx_field(INFCONTEXT *ctx, DWORD i, InfCtxPin &pin)
 {
     pin = ctx_file(ctx);
     if (!pin) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
-    const ustr *s = pin->field(ctx->Section, ctx->Line, i);
+    const ustr *s = pin->field(pin.c.Section, pin.c.Line, i);
     if (!s) { set_error(ERR_INVALID_PARAMETER); return nullptr; }   /* a field the line does not have (pSetupGetField's error) */
     return s;
 }
@@ -1004,10 +1007,11 @@ WINAPI BOOL tt_SetupGetIntField(INFCONTEXT *ctx, DWORD i, INT *result)
     return TRUE;
 }
 /* the fields from index on as a multi-string (empty fields end it, as on Windows) */
-ustr multi_sz(const Inf *f, INFCONTEXT *ctx, DWORD i)
+ustr multi_sz(const InfCtxPin &pin, DWORD i)
 {
     ustr r;
-    const Line *l = f->line(ctx->Section, ctx->Line);
+    const Inf *f = pin.get();
+    const Line *l = f->line(pin.c.Section, pin.c.Line);
     for (DWORD k = i; l && k >= 1 && k - 1 < l->fields.size(); k++) {
         ustr s = subst(f, l->fields[k - 1]);
         if (s.empty()) break;
@@ -1021,7 +1025,7 @@ WINAPI BOOL tt_SetupGetMultiSzFieldW(INFCONTEXT *ctx, DWORD i, WCHAR *buf, DWORD
     InfCtxPin pin;
     if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
-    ustr m = multi_sz(pin.get(), ctx, i);
+    ustr m = multi_sz(pin, i);
     if (req) *req = (DWORD)m.size();
     if (!buf) { set_error(0); return TRUE; }
     if (size < m.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -1034,7 +1038,7 @@ WINAPI BOOL tt_SetupGetMultiSzFieldA(INFCONTEXT *ctx, DWORD i, char *buf, DWORD 
     InfCtxPin pin;
     if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
-    ustr m = multi_sz(pin.get(), ctx, i);
+    ustr m = multi_sz(pin, i);
     std::string a;
     for (size_t s = 0; s < m.size();) {
         size_t e = m.find(u'\0', s);
@@ -1054,7 +1058,7 @@ WINAPI BOOL tt_SetupGetBinaryField(INFCONTEXT *ctx, DWORD i, BYTE *buf, DWORD si
     if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
     const Inf *f = pin.get();
-    const Line *l = f->line(ctx->Section, ctx->Line);
+    const Line *l = f->line(pin.c.Section, pin.c.Line);
     std::vector<BYTE> out;
     for (size_t k = i - 1; k < l->fields.size(); k++) {
         /* each field a hexadecimal byte, "0x" allowed ("022", "0x0Ff"); more than a byte is invalid */
@@ -2291,7 +2295,6 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     typedef LONG (WINAPI *setv_t)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *qv_t)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *delv_t)(HKEY, const WCHAR *);
-    typedef LONG (WINAPI *deltree_t)(HKEY, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HKEY);
     WCHAR b[MAX_STRING_LEN + 1];
     if (!tt_SetupGetStringFieldW(c, 1, b, MAX_STRING_LEN, nullptr)) return TRUE;
@@ -2310,7 +2313,7 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { adv<deltree_t>("RegDeleteTreeW")(root, wc(sub)); adv<delv_t>("RegDeleteKeyW")(root, wc(sub)); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
         adv<delv_t>("RegDeleteValueW")(k, wc(value));
@@ -4876,7 +4879,7 @@ BOOL get_target_path_impl(void *hinf, INFCONTEXT *ctx, const ustr *sec_in, ustr 
         if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         InfCtxPin cf = ctx_file(ctx);
         if (!cf) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        if (ctx->Section < cf->sections.size()) sec = cf->sections[ctx->Section].name;
+        if (cf.c.Section < cf->sections.size()) sec = cf->sections[cf.c.Section].name;
     } else if (sec_in) {
         sec = *sec_in;
     }
@@ -5056,7 +5059,7 @@ BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, const ustr *src_file_in, 
         ustr sec;
         if (ctx && tt_mem_readable(ctx, sizeof(INFCONTEXT))) {
             InfCtxPin ci = ctx_file(ctx);
-            if (ci && ctx->Section < ci->sections.size()) sec = ci->sections[ctx->Section].name;
+            if (ci && ci.c.Section < ci->sections.size()) sec = ci->sections[ci.c.Section].name;
         }
         dst_path = full_path(join(dest_dir(h, sec), dst_name));
     } else {
@@ -5892,7 +5895,7 @@ WINAPI const WCHAR *tt_pSetupGetField(INFCONTEXT *ctx, DWORD index)
     if (!ctx || !tt_mem_readable(ctx, sizeof(*ctx))) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     InfCtxPin f = ctx_file(ctx);
     if (!f) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
-    const ustr *fld = f->field(ctx->Section, ctx->Line, index);
+    const ustr *fld = f->field(f.c.Section, f.c.Line, index);
     if (!fld) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
     return wc(*fld);
 }
@@ -6457,7 +6460,7 @@ WINAPI BOOL tt_RegistryDelnode(HKEY hkey, const WCHAR *subkey)
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    LONG rc = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW")(hkey, wc(sk));
+    LONG rc = tt_reg_delete_tree(hkey, sk);
     if (rc != 0) { set_error((DWORD)rc); return FALSE; }
     set_error(0);
     return TRUE;

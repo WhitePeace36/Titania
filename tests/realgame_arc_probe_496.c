@@ -179,19 +179,32 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pOPT(selft, TOKEN_QUERY, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     HANDLE out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPT(badh, TOKEN_QUERY, &out), ST_INVALID_HANDLE);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    /* a 32-bit program finds 0 (Windows 10.0.26100, sweep127 x86: q1440.run.wave_1217_wineism_ntdll_sec_k32.fail_17
+     * NtOpenProcessToken, fail_18 NtOpenThreadToken: h=00000000), a 64-bit one what it had there */
+    HANDLE const failed_out = (HANDLE)(uintptr_t)(sizeof(void *) == 8 ? 0xDEADBEEF : 0);
+    CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPTEx(selft, TOKEN_QUERY, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);   /* (sweep192 q1440.token.NtOpenProcessTokenEx.own_thread, both) */
 
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pOTT(selfp, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, &out), ST_INVALID_HANDLE);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTTEx(selfp, TOKEN_QUERY, TRUE, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);   /* (sweep192 q1440.token.NtOpenThreadTokenEx.own_process, both) */
+
+    /* the Win32 calls leave the same (sweep192 q1440.token.OpenProcessToken.* and .OpenThreadToken.*, both) */
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenProcessToken(badh, TOKEN_QUERY, &out) && GetLastError() == ERROR_INVALID_HANDLE && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenProcessToken(selfp, 0x0FFFFFFF & ~MAXIMUM_ALLOWED, &out) && GetLastError() == ERROR_ACCESS_DENIED && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenThreadToken(badh, TOKEN_QUERY, TRUE, &out) && GetLastError() == ERROR_INVALID_HANDLE && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenThreadToken(selft, TOKEN_QUERY, TRUE, &out) && GetLastError() == ERROR_NO_TOKEN && out == failed_out);
 
     CHECK_EQ(pDupTok(badh, TOKEN_QUERY, NULL, FALSE, 1, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pDupTok(selfp, TOKEN_QUERY, badp, FALSE, 1, &out), ST_ACCESS_VIOLATION);
@@ -429,8 +442,37 @@ static void test_group_b_preserved(HMODULE nt)
 
     /* the process and file information calls probe before the handle (golden
      * ntdll.NtQueryInformationProcess.bad_buf_before_handle: 0xC0000005; p7.ntinfo.sip/qif/sif: the length, then the
-     * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe */
-    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_ACCESS_VIOLATION);
+     * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe. A null buffer is no bad one here:
+     * the handle is looked at (sweep130 q1440.qip.class_30.null_handle.buffer_null.returned_good, both architectures) */
+    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_INVALID_HANDLE);
+    /* that golden row: the size field of the 64-byte form is written before the handle is looked at */
+    if (sizeof(void *) == 8) CHECK_EQ(pQIP(badh, 0, (void *)(uintptr_t)0x10, 64, NULL), ST_ACCESS_VIOLATION);
+    /* the order for every buffer and return length that is good, null or bad (sweep130 q1440.qip.class_*, 252 rows on each
+     * architecture): the return length, the handle, the buffer. Bug: a bad buffer came before the handle. 32-bit: classes
+     * 26 and 31 look at the handle before the return length, 31 knows no handle but a process', 30 does not touch the
+     * buffer without a debugger, and the return length can be written before the buffer is found bad. */
+    {
+        enum { W32 = sizeof(void *) == 4 };
+        static const struct { int cls; ULONG len; } q[] = { { 0, 6 * sizeof(void *) }, { 7, sizeof(void *) }, { 30, sizeof(void *) },
+            { 31, 4 }, { 26, sizeof(void *) }, { 29, 4 }, { 27, 2048 } };
+        static ULONG_PTR qbuf[256];
+        HANDLE const hs[4] = { NULL, (HANDLE)(ULONG_PTR)0xDEAD0, GetCurrentProcess(), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        for (int c = 0; c < 7; c++) for (int h = 0; h < 4; h++) for (int b = 0; b < 3; b++) for (int r = 0; r < 3; r++) {
+            const int cls = q[c].cls;
+            rl = 0x5555;
+            NTSTATUS st = pQIP(hs[h], cls, b == 0 ? NULL : b == 1 ? badp : qbuf, q[c].len, r == 0 ? &rl : r == 1 ? NULL : (ULONG *)badp);
+            NTSTATUS of_handle = W32 && cls == 31 && h != 2 ? ST_INVALID_INFO_CLASS : h == 2 ? ST_SUCCESS : h == 3 ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+            NTSTATUS of_good = cls == 30 ? (NTSTATUS)0xC0000353 /* STATUS_PORT_NOT_SET: no debugger */ : ST_SUCCESS;
+            NTSTATUS of_buffer = b == 2 || (W32 && cls == 30 && b == 1) ? of_good : W32 && cls == 27 && b == 0 ? (NTSTATUS)0xC000000D : ST_ACCESS_VIOLATION;
+            NTSTATUS want = W32 && (cls == 26 || cls == 31) && of_handle ? of_handle : r == 2 ? ST_ACCESS_VIOLATION : of_handle ? of_handle : of_buffer;
+            if (st != want) { CHECK_EQ(st, want); printf("  class %d handle %d buffer %d returned %d\n", cls, h, b, r); }
+            if (!W32 && b != 2) CHECK(rl == 0x5555);
+            if (W32 && r == 0 && h == 2 && b != 2 && (cls == 0 || cls == 27)) CHECK(cls ? rl != 0x5555 : rl == 24);
+            if (W32 && r == 0 && h != 2 && cls == 27) CHECK(rl == 0x5555 - 8);
+            if (W32 && r == 0 && h == 2 && b == 0 && (cls == 7 || cls == 30)) CHECK(rl == 0xFFFFFFFC);
+        }
+        CloseHandle(hs[3]);
+    }
     /* x86: 48 is no PROCESS_BASIC_INFORMATION size, WoW64 says so first; x64: its size, the pointers are probed */
     CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), sizeof(void *) == 8 ? ST_ACCESS_VIOLATION : ST_INFO_LENGTH_MISMATCH);
     CHECK_EQ(pSIP(badh, 31, badp, 4), ST_ACCESS_VIOLATION);

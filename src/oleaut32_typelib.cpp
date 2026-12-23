@@ -21,6 +21,7 @@
 #include "util/fd_io.h"
 #include "oaidl.h"
 #include "util/guid.h"
+#include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include <pthread.h>
 #include <sys/stat.h>
@@ -41,7 +42,7 @@ enum { SYS_WIN16, SYS_WIN32, SYS_MAC, SYS_WIN64 };
 enum { DESCKIND_NONE, DESCKIND_FUNCDESC, DESCKIND_VARDESC, DESCKIND_TYPECOMP };
 enum { PARAMFLAG_FIN = 1, PARAMFLAG_FOUT = 2, PARAMFLAG_FLCID = 4, PARAMFLAG_FRETVAL = 8, PARAMFLAG_FOPT = 0x10, PARAMFLAG_FHASDEFAULT = 0x20 };
 enum { TYPEFLAG_FDUAL = 0x40, TYPEFLAG_FOLEAUTOMATION = 0x100, TYPEFLAG_FDISPATCHABLE = 0x1000, TYPEFLAG_FRESTRICTED = 0x200 };
-enum { CC_CDECL = 1, CC_STDCALL = 4 };
+enum { CC_CDECL = 1, CC_PASCAL = 2, CC_STDCALL = 4 };
 constexpr MEMBERID MEMBERID_NIL = -1, DISPID_PROPERTYPUT = -3;
 constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYACCESS = (HRESULT)0x8002801C,
     TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
@@ -1488,7 +1489,11 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
 
 extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
 {
-    if (n > 1024 || (n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL) || rvt == VT_HRESULT) return E_INVALIDARG;
+    bool cc_ok = cc == CC_STDCALL || cc == CC_CDECL;
+#ifdef __x86_64__
+    cc_ok |= cc == CC_PASCAL;   /* one calling convention: the name does not matter */
+#endif
+    if (n > 1024 || (n && (!vts || !args)) || !cc_ok || rvt == VT_HRESULT) return E_INVALIDARG;
     if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_INVALIDARG;
     if (n) {
         size_t vts_bytes = 0, args_bytes = 0;
@@ -2164,7 +2169,8 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
     if (!file || !out || regkind > REGKIND_NONE) return E_INVALIDARG;
     *out = nullptr;
     size_t n = tt_wcslen(file);
-    if (!n || n >= 1024) return TYPE_E_CANTLOADLIBRARY;
+    if (!n) return (HRESULT)0x80030002;   /* STG_E_FILENOTFOUND */
+    if (n >= 1024) return TYPE_E_CANTLOADLIBRARY;
     {
         std::basic_string<WCHAR> ckey = ctl_norm_path_key(file);
         ITypeLib *live_ctl = nullptr;
@@ -2241,7 +2247,6 @@ typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DW
 typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD);
 typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
 typedef LONG (WINAPI *delex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
 typedef LONG (WINAPI *close_t)(HANDLE);
 const WCHAR empty[1] = { 0 }, version_w[] = { 'V', 'e', 'r', 's', 'i', 'o', 'n', 0 };
@@ -2278,7 +2283,7 @@ struct Reg {
         return n;
     }
     void del(const char *sub) const { fn<delex_t>("advapi32", "RegDeleteKeyExW")(root, k(sub).c_str(), view, 0); }
-    void del_tree(const char *sub) const { if (!fn<del_t>("advapi32", "RegDeleteTreeW")(root, k(sub).c_str())) del(sub); }
+    void del_tree(const char *sub) const { tt_reg_delete_tree(root, (const char16_t *)k(sub).c_str(), view); }
 };
 void gstr(const GUID &g, char *b)
 {
@@ -2416,12 +2421,11 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     HANDLE hk;
     if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
     long best_ma = -1, best_mi = -1;
-    WCHAR name[64];
-    for (DWORD i = 0;; i++) {
-        DWORD n = 64;
-        if (fn<enum_t>("advapi32", "RegEnumKeyExW")(hk, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        char a[64]; tt_utf16_to_utf8(name, -1, a, sizeof a);
-        char *e; unsigned long vma = strtoul(a, &e, 16), vmi;
+    std::vector<std::u16string> versions;
+    tt_reg_list_keys(hk, versions);
+    for (const auto &name : versions) {
+        tt::U8 a((const WCHAR *)name.c_str());
+        char *e; unsigned long vma = strtoul(a.c_str(), &e, 16), vmi;
         if (*e != '.') continue;
         vmi = strtoul(e + 1, &e, 16);
         if (*e || vma > 0xFFFF || vmi > 0xFFFF) continue;
@@ -2648,7 +2652,7 @@ public:
 /* *out: the object's own (inner) IUnknown; its IDispatch calls ptinfo->Invoke on pvThis */
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
-    if (!self || !ti || !out) { if (out) *out = nullptr; return E_INVALIDARG; }
+    if (!self || !ti || !out) return E_INVALIDARG;   /* *out is left alone */
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
     if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
     /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */

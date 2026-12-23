@@ -26,6 +26,7 @@
  *   (+ paired Zw* exports).
  */
 #include "ktm_internal.h"
+#include "util/sd_tail.h"
 #include "nt_internal.h"
 #include "util/random.h"
 #include <algorithm>
@@ -253,8 +254,9 @@ bool u16_istarts_with(const std::u16string &s, const char *pfx)
     return true;
 }
 
-/* Probe OBJECT_ATTRIBUTES (alignment + Length + SecurityDescriptor + ObjectName) and resolve optional NT name. */
-NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out, ULONG *attrs_out)
+/* Probe OBJECT_ATTRIBUTES (alignment + Length + SecurityDescriptor + ObjectName) and resolve optional NT name.
+ * new_sd: the descriptor for the object of this kind that is to be made */
+NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out, ULONG *attrs_out, std::vector<BYTE> *new_sd = nullptr, int kind = 0)
 {
     canon_out.clear();
     if (attrs_out) *attrs_out = 0;
@@ -265,7 +267,9 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (attrs_out) *attrs_out = oa_copy.Attributes;
-    if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st))
+    if (new_sd) {
+        if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, kind, new_sd))) return st;
+    } else if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st))
         return st;
     if (!oa_copy.ObjectName) {
         if (oa_copy.RootDirectory) {
@@ -385,10 +389,23 @@ NTSTATUS ref_regtx(HANDLE h, DWORD right, tt_ktm::KtmRef<tt_ktm::regtx_state> &o
     return ref_custom(h, tt_ktm::KIND_REGTX, tt_ktm::regtx_destroy, right, out);
 }
 
-/* Publish a named/unnamed object handle with granted access and OBJ_INHERIT. */
-NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon_name,
-                        ULONG oa_attrs, DWORD granted, HANDLE *out_handle)
+/* A handle to an existing object (a reference, taken over), as its descriptor allows. */
+NTSTATUS open_existing(tt_object *o, DWORD access, ULONG oa_attrs, HANDLE *out_handle)
 {
+    DWORD rights = 0;
+    if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_release(o); return e == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED; }
+    HANDLE h = tt_handle_alloc_access(o, rights);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
+    memcpy(out_handle, &h, sizeof h);
+    return ST_OK;
+}
+
+/* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT. */
+NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon_name,
+                        ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle)
+{
+    if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     if (!canon_name.empty()) {
         tt::U8 u8((const WCHAR *)canon_name.c_str(), (int)canon_name.size());
         char *cn = nullptr;
@@ -410,13 +427,12 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
                 tt_object_release(ex);
                 return ST_OBJECT_NAME_COLLISION;
             }
-            HANDLE h = tt_handle_alloc_access(ex, granted);
-            if (!h) { tt_object_release(ex); return ST_NO_MEMORY; }
-            if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-            memcpy(out_handle, &h, sizeof h);
-            return ST_OBJECT_NAME_EXISTS;
+            NTSTATUS st = open_existing(ex, access, oa_attrs, out_handle);
+            return st ? st : ST_OBJECT_NAME_EXISTS;
         }
     }
+    DWORD granted = 0;
+    tt_ktm_map_rights(o, access, &granted);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
@@ -461,6 +477,15 @@ int64_t advance_tm_vclock_locked(const tt_ktm::KtmGuid &tm_id, bool has_tm, bool
 
 } // namespace
 
+/* an existing object opened with `access`: the rights of the handle, or the error of its descriptor (kept off objects without one) */
+DWORD tt_ktm_open_rights(tt_object *o, DWORD access, DWORD *rights)
+{
+    DWORD granted = 0;
+    if (o->sd) if (DWORD e = tt_object_access_check(o, access, false, &granted)) return e;
+    if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && granted) *rights = granted;
+    else tt_ktm_map_rights(o, access, rights);
+    return 0;
+}
 bool tt_ktm_map_rights(const tt_object *o, DWORD access, DWORD *out)
 {
     if (!o || o->type != TT_OBJ_CUSTOM) return false;
@@ -849,7 +874,8 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
     if (!probe_out_handle(out, &st)) return st;
     std::u16string canon_name;
     ULONG oa_attrs = 0;
-    if (NTSTATUS oast = resolve_ktm_oa((const OA_ *)oa, false, canon_name, &oa_attrs)) return oast;
+    std::vector<BYTE> sd;
+    if (NTSTATUS oast = resolve_ktm_oa((const OA_ *)oa, false, canon_name, &oa_attrs, &sd, KIND_TX)) return oast;
     KtmGuid id = make_guid();
     if (uow) {
         if (!read_guid((const KtmGuid *)uow, id, &st)) return st;
@@ -905,7 +931,7 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
             return ST_OBJECT_NAME_COLLISION;
         }
     }
-    return publish_object(o, KIND_TX, canon_name, oa_attrs, map_tx_access(access), out);
+    return publish_object(o, KIND_TX, canon_name, oa_attrs, access, sd, out);
 }
 
 NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
@@ -966,7 +992,8 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
     if (!probe_out_handle(tm_handle, &st)) return st;
     std::u16string canon_name;
     ULONG oa_attrs = 0;
-    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs)) return oast;
+    std::vector<BYTE> sd;
+    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs, &sd, tt_ktm::KIND_TM)) return oast;
     std::u16string lname;
     if (log_file_name) {
         if (!read_us(log_file_name, lname, &st)) return st;
@@ -1007,7 +1034,7 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
         }
         tt_ktm::reg_insert_locked(reg.tms, m->id, o);
     }
-    return publish_object(o, tt_ktm::KIND_TM, canon_name, oa_attrs, map_tm_access(desired_access), tm_handle);
+    return publish_object(o, tt_ktm::KIND_TM, canon_name, oa_attrs, desired_access, sd, tm_handle);
 }
 
 static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desired_access,
@@ -1066,11 +1093,7 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
         if (!found) return lst;
     }
 
-    HANDLE h = tt_handle_alloc_access(found, map_tm_access(desired_access));
-    if (!h) { tt_object_release(found); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-    memcpy(tm_handle, &h, sizeof h);
-    return ST_OK;
+    return open_existing(found, desired_access, oa_attrs, tm_handle);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle, ULONG info_class,
@@ -1385,7 +1408,8 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
     }
     std::u16string canon_name;
     ULONG oa_attrs = 0;
-    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs)) return oast;
+    std::vector<BYTE> sd;
+    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs, &sd, tt_ktm::KIND_RM)) return oast;
     std::u16string dstr;
     if (description) {
         if (!read_us(description, dstr, &st)) return st;
@@ -1419,7 +1443,7 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
             return ST_OBJECT_NAME_COLLISION;
         }
     }
-    return publish_object(o, tt_ktm::KIND_RM, canon_name, oa_attrs, map_rm_access(desired_access), rm_handle);
+    return publish_object(o, tt_ktm::KIND_RM, canon_name, oa_attrs, desired_access, sd, rm_handle);
 }
 
 static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired_access,
@@ -1464,11 +1488,7 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
         }
     }
 
-    HANDLE h = tt_handle_alloc_access(found, map_rm_access(desired_access));
-    if (!h) { tt_object_release(found); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-    memcpy(rm_handle, &h, sizeof h);
-    return ST_OK;
+    return open_existing(found, desired_access, oa_attrs, rm_handle);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, ULONG info_class,
@@ -1761,11 +1781,7 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
         }
     }
 
-    HANDLE h = tt_handle_alloc_access(found, map_tx_access(desired_access));
-    if (!h) { tt_object_release(found); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-    memcpy(tx_handle, &h, sizeof h);
-    return ST_OK;
+    return open_existing(found, desired_access, oa_attrs, tx_handle);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG info_class,
@@ -1990,7 +2006,8 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
     if (!probe_out_handle(en_handle, &st)) return st;
     std::u16string canon_name;
     ULONG oa_attrs = 0;
-    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs)) return oast;
+    std::vector<BYTE> sd;
+    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs, &sd, tt_ktm::KIND_EN)) return oast;
     if (create_opts & ~tt_ktm::EN_OPT_MAX) return ST_INVALID_PARAMETER;
     if (!notif_mask || (notif_mask & ~tt_ktm::NOTIFY_VALID_MASK)) return ST_INVALID_PARAMETER;
 
@@ -2040,7 +2057,7 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
         }
         tt_ktm::reg_insert_locked(reg.enlists, e->id, o);
     }
-    return publish_object(o, tt_ktm::KIND_EN, canon_name, oa_attrs, map_en_access(desired_access), en_handle);
+    return publish_object(o, tt_ktm::KIND_EN, canon_name, oa_attrs, desired_access, sd, en_handle);
 }
 
 static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_access,
@@ -2085,11 +2102,7 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
         }
     }
 
-    HANDLE h = tt_handle_alloc_access(found, map_en_access(desired_access));
-    if (!h) { tt_object_release(found); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-    memcpy(en_handle, &h, sizeof h);
-    return ST_OK;
+    return open_existing(found, desired_access, oa_attrs, en_handle);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG info_class,
@@ -2349,7 +2362,8 @@ static WINAPI NTSTATUS tt_NtCreateRegistryTransaction(HANDLE *tx_handle, DWORD d
     if (!probe_out_handle(tx_handle, &st)) return st;
     std::u16string canon_name;
     ULONG oa_attrs = 0;
-    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs)) return oast;
+    std::vector<BYTE> sd;
+    if (NTSTATUS oast = resolve_ktm_oa(oa, false, canon_name, &oa_attrs, &sd, tt_ktm::KIND_REGTX)) return oast;
     if (create_opts != 0u) return ST_INVALID_PARAMETER;
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2359,7 +2373,7 @@ static WINAPI NTSTATUS tt_NtCreateRegistryTransaction(HANDLE *tx_handle, DWORD d
     o->u.custom.kind = tt_ktm::KIND_REGTX;
     o->u.custom.data = rt;
     o->u.custom.destroy = tt_ktm::regtx_destroy;
-    return publish_object(o, tt_ktm::KIND_REGTX, canon_name, oa_attrs, map_tx_access(desired_access), tx_handle);
+    return publish_object(o, tt_ktm::KIND_REGTX, canon_name, oa_attrs, desired_access, sd, tx_handle);
 }
 
 static WINAPI NTSTATUS tt_NtOpenRegistryTransaction(HANDLE *tx_handle, DWORD desired_access, const OA_ *oa)
@@ -2374,11 +2388,7 @@ static WINAPI NTSTATUS tt_NtOpenRegistryTransaction(HANDLE *tx_handle, DWORD des
     tt_object *found = lookup_named_object(canon_name, tt_ktm::KIND_REGTX, &lst);
     if (!found) return lst;
 
-    HANDLE h = tt_handle_alloc_access(found, map_tx_access(desired_access));
-    if (!h) { tt_object_release(found); return ST_NO_MEMORY; }
-    if (oa_attrs & OBJ_INHERIT_) tt_handle_set_flags(h, 1, 1);
-    memcpy(tx_handle, &h, sizeof h);
-    return ST_OK;
+    return open_existing(found, desired_access, oa_attrs, tx_handle);
 }
 
 static WINAPI NTSTATUS tt_NtCommitRegistryTransaction(HANDLE tx_handle, ULONG flags)

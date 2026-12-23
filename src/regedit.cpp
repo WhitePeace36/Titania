@@ -13,6 +13,7 @@
  * Without arguments Windows opens the editor window, which Titania does not have: a message and exit code 1.
  */
 #include "cli_internal.h"
+#include "util/reg_list.h"
 #include <string.h>
 
 namespace cli {
@@ -65,15 +66,6 @@ HANDLE open_parent(HANDLE root, const ws &rest, DWORD sam, ws &leaf)
 bool has_nul(const ws &name) { return name.find(u'\0') != ws::npos; }
 bool is_root(HANDLE h) { return (uintptr_t)h >= 0x80000000 && (uintptr_t)h <= 0x80000006; }
 } // namespace
-LONG delete_tree(HANDLE p, const ws &name, DWORD sam)
-{
-    if (!sam || !is_root(p)) return RegDeleteTreeW_()(p, W(name));
-    HANDLE k;   /* the root with a view (an open of "" gives the root itself). By name, in one call: what refuses to go is not emptied */
-    if (LONG r = RegCreateKeyExW_()(p, W(ws()), 0, nullptr, 0, K_READ | sam, nullptr, &k, nullptr)) return r;
-    LONG r = RegDeleteTreeW_()(k, W(name));
-    RegCloseKey_()(k);
-    return r;
-}
 
 HANDLE parse_root(const ws &path, bool short_ok, ws *full, ws *rest)
 {
@@ -195,7 +187,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                delete_tree(p, leaf, opt.sam);
+                tt_reg_delete_tree(p, leaf, opt.sam);
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }
@@ -341,51 +333,43 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
     t += NL;
 }
 
-void export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
+/* 0 or why k cannot be read; a key below it that may not be opened is left out silently (Win11 26100) */
+LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
 {
-    t += u"[" + path + u"]" + NL;
-    std::vector<WCHAR> name(16384);
-    std::vector<BYTE> data(4096);
-    for (DWORD i = 0;; ) {
-        DWORD nl = (DWORD)name.size(), dl = (DWORD)data.size(), type = 0;
-        LONG r = RegEnumValueW_()(k, i, name.data(), &nl, nullptr, &type, data.data(), &dl);
-        if (r == 234 /* ERROR_MORE_DATA */) { data.resize(dl > data.size() ? dl : data.size() * 2); continue; }
-        if (r) break;
-        export_value(t, ws((const char16_t *)name.data(), nl), type, std::vector<BYTE>(data.begin(), data.begin() + dl), unicode);
-        i++;
-    }
-    t += NL;
+    std::vector<tt_reg_item> values;
     std::vector<ws> subs;
-    for (DWORD i = 0;; i++) {
-        DWORD nl = (DWORD)name.size();
-        if (RegEnumKeyExW_()(k, i, name.data(), &nl, nullptr, nullptr, nullptr, nullptr)) break;
-        subs.emplace_back((const char16_t *)name.data(), nl);
-    }
+    LONG r = tt_reg_list_values(k, values);
+    if (!r) r = tt_reg_list_keys(k, subs);
+    if (r) return r;
+    t += u"[" + path + u"]" + NL;
+    for (const tt_reg_item &v : values) export_value(t, v.name, v.type, v.data, unicode);
+    t += NL;
     for (const ws &s : subs) {
         HANDLE c;
         if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
         export_key(t, c, path + u"\\" + s, unicode, sam);
         RegCloseKey_()(c);
     }
+    return 0;
 }
 } // namespace
 
-bool reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
+LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
 {
     text = unicode ? ws(u"Windows Registry Editor Version 5.00") : ws(u"REGEDIT4");
     text += NL; text += NL;
     if (key.empty()) {
         for (auto &x : roots) export_key(text, (HANDLE)x.h, x.full, unicode, sam);
-        return true;
+        return 0;
     }
     ws full, rest;
     HANDLE root = parse_root(key, true, &full, &rest);
-    if (!root) return false;
+    if (!root) return 2 /* ERROR_FILE_NOT_FOUND */;
     HANDLE k = root;
-    if (!rest.empty() && RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k)) return false;
-    export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
+    if (!rest.empty()) if (LONG r = RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k)) return r;
+    LONG r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
     if (k != root) RegCloseKey_()(k);
-    return true;
+    return r;
 }
 
 namespace {
@@ -419,7 +403,7 @@ int regedit_main()
     if (mode == 'e' || mode == 'a') {
         if (args.empty() || args.size() > 2) { err(u"regedit: /e needs a file name and at most one key\n"); return 1; }
         ws text;
-        if (!reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
+        if (reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
             box(silent, u"Cannot export " + args[0] + u": The specified key does not exist.", 0x10);
             return 1;
         }
@@ -434,7 +418,7 @@ int regedit_main()
             ws rest, leaf;
             HANDLE root = parse_root(k, true, nullptr, &rest);
             HANDLE p = root && !rest.empty() ? open_parent(root, rest, 0, leaf) : nullptr;
-            if (!p || RegDeleteTreeW_()(p, W(leaf))) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
+            if (!p || tt_reg_delete_tree(p, leaf)) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
             if (p && p != root) RegCloseKey_()(p);
         }
         return rc;

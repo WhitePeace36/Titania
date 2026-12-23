@@ -390,7 +390,7 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
     if (auto get_flags = api<HRESULT (WINAPI *)(uint32_t *)>("combase", "RoGetErrorReportingFlags"))
         get_flags(&flags);
     if ((flags & 0x8u /* SUPPRESSSETERRORINFO */) || !(flags & 0x4u /* USESETERRORINFO */))
-        return FALSE;
+        return TRUE;   /* reported, but not kept */
     RestrictedError *e = new RestrictedError();
     e->hr = hr;
     e->desc = system_text(hr);

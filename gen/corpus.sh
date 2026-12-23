@@ -8,13 +8,15 @@
 #   CORPUS=dir                        corpus root (default ~/Projects/titania-games/corpus)
 #   GAMES=dir                         other test programs (default ~/Projects/titania-games)
 #   TITANIA_DLL_PATH=...              DXVK/VKD3D-Proton (default: the x64 builds in ~/Projects/titania-deps)
+#   TITANIA_PREFIX=dir                needed: a copy of the prefix with the programs, never the default one
 #   T=seconds                         time per program (default 30); ONLY="a b" runs a subset
 #
 # Status per program: "exits cleanly" (exit 0), "renders" (a frame was presented: Titania's
 # milestones for GDI/OpenGL, DXVK/VKD3D-Proton's presenter for Direct3D), "window shown", "runs, no
 # window" (killed at the time limit), "exit N" or "crash" (unhandled exception). The first
 # unimplemented import that was called and the first error line are recorded as the first failure.
-# The Weston socket is private (tt-corpus); nothing touches the desktop session.
+# The programs run in a sandbox: / is read-only but for that prefix and the logs; no network, session bus or sound server; the
+# Weston socket is private (tt-corpus).
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TT=${TITANIA:-$ROOT/build/titania}
 TT32=${TITANIA32:-$ROOT/build32/titania}
@@ -22,10 +24,27 @@ CORPUS=${CORPUS:-$HOME/Projects/titania-games/corpus}
 GAMES=${GAMES:-$HOME/Projects/titania-games}
 DEPS=$HOME/Projects/titania-deps
 export TITANIA_DLL_PATH=${TITANIA_DLL_PATH-$DEPS/dxvk-3.2-x64/x64:$DEPS/vkd3d-dl/vkd3d-proton-3.1/x64}
-PREFIX=${TITANIA_PREFIX:-$HOME/.local/share/titania/default}
-PF="$PREFIX/drive_c/Program Files"
 L=$CORPUS/logs/${1:-run}
-mkdir -p "$L"
+if [ -z "$TT_CORPUS_BOX" ]; then
+    case ${1:-run} in -*|.*|*/*) echo "usage: TITANIA_PREFIX=dir gen/corpus.sh [run-name]   (see the head of this file)" >&2; exit 2 ;; esac
+    P=$(realpath -e -- "${TITANIA_PREFIX:-/nonexistent}" 2>/dev/null)
+    # never the user's own prefix, whatever HOME says and whatever path leads there, nor a folder it is in
+    h=$(getent passwd "$(id -u)" | cut -d: -f6); [ -n "$h" ] || { echo "corpus.sh: getent passwd knows no home directory for uid $(id -u), so the default prefix is not known" >&2; exit 2; }
+    for d in "$HOME" "$h"; do
+        d=$(realpath -m -- "$d/.local/share/titania/default")
+        while [ "$P" -ef "${d:-/}" ] && P=; [ -n "$d" ]; do d=${d%/*}; done
+    done
+    [ -n "$P" ] && [ -d "$P/drive_c" ] ||
+        { echo "corpus.sh: TITANIA_PREFIX has to name a copy of the prefix with the programs, not the default prefix" >&2; exit 2; }
+    mkdir -p "$L" && L=$(realpath -- "$L") || exit 1
+    exec bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc $(sh "$ROOT/tests/sandbox.sh" --run "$CORPUS" "$GAMES" "$DEPS" "$TT" "$TT32") --tmpfs /tmp --perms 0700 --tmpfs /tmp/run --bind "$P" "$P" --bind "$L" "$L" --remount-ro /run \
+        --unshare-net --unshare-pid --die-with-parent --setenv TT_CORPUS_BOX 1 --setenv TITANIA_PREFIX "$P" --setenv XDG_RUNTIME_DIR /tmp/run \
+        --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
+        --setenv PIPEWIRE_REMOTE titania-no-such-server sh "$0" "$@"
+fi
+. "$ROOT/tests/in_sandbox.sh"
+PREFIX=$TITANIA_PREFIX
+PF="$PREFIX/drive_c/Program Files"
 export WAYLAND_DISPLAY=tt-corpus TITANIA_MILESTONES=1 DXVK_LOG_LEVEL=info VKD3D_DEBUG=warn
 # credentials the programs save stay in the prefix instead of the desktop's Secret Service (KWallet, ...)
 export TITANIA_CREDENTIALS=${TITANIA_CREDENTIALS:-file}

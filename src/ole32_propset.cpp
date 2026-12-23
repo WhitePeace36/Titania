@@ -1547,7 +1547,7 @@ static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!stg) return E_INVALIDARG;
-    if (reserved) return cfb::STG_E_INVALIDPARAMETER;
+    if (reserved > 1) return cfb::STG_E_INVALIDPARAMETER;
     return stg->QueryInterface(IID_IPropertySetStorage, out);
 }
 

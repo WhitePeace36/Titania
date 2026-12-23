@@ -4,14 +4,15 @@
 # tests/redist_dotnet_pkg.py: a fake mscoree.dll for system32/SysWOW64, clr.dll, the NDP\v4\Full detection key), which
 # Titania checks and installs with its msiexec. Then .NET programs (tests/make_clr.py) and a CLR host (redist_clr.exe)
 # start through mscoree.dll!_CorExeMain, installing the framework first where it is missing.
-# Run from the repository root: tests/redist_dotnet.sh [build-dir]. Prints REDIST DOTNET OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_dotnet.sh [build-dir]. Prints REDIST DOTNET OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 command -v wixl >/dev/null || { echo "SKIP: msitools (wixl) not installed"; exit 0; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-dotnet-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 wpath() { printf 'Z:%s' "$1" | tr / '\\'; }

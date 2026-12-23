@@ -357,7 +357,7 @@ static void test_rights(SC_HANDLE scm)
     CloseServiceHandle(q);
     test_rights_162(scm);
 }
-/* peer DIR: the service runs while tests/services_peer.py (a program that is not Titania) knocks at its control
+/* peer DIR: the service runs while tests/tasksched_peer.py (a program that is not Titania) knocks at its control
  * channel; then a client of another protocol is refused cleanly and the channel still serves */
 static int peer_mode(const char *dir)
 {
@@ -369,7 +369,9 @@ static int peer_mode(const char *dir)
     if (!svc) return 1;
     DeleteFileA(marker);
     CHECK(StartServiceW(svc, 0, NULL) && wait_state(svc, SERVICE_RUNNING) == SERVICE_RUNNING);
-    FILE *f = fopen(ready, "w"); if (f) fclose(f);
+    SERVICE_STATUS_PROCESS sp; DWORD need;
+    CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &need) && sp.dwProcessId);
+    FILE *f = fopen(ready, "w"); if (f) { fprintf(f, "%lu", sp.dwProcessId); fclose(f); }   /* whose channel it is */
     int i;
     for (i = 0; i < 300 && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES; i++) Sleep(100);
     CHECK(i < 300);

@@ -136,18 +136,20 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
     return (value_char_msg(m) && !(m == 0x00CC && w && !w->unicode && (!w->cls || !w->cls->dual))) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ ||
            (w && w->cls ? (w->cls->dual ? w->unicode : (w->cls->system ? w->cls->unicode : (unicode || w->cls->unicode))) : unicode);
 }
+/* The code page of ANSI character messages is that of the thread's keyboard layout (Win11 26100: a Greek one gives 1253
+ * bytes). The host's Latin layout is no such choice: Linux input methods type Japanese or Russian on it, where Windows
+ * would have the language's own layout, so there the ANSI code page counts (bug: a Japanese ANSI game got '?'). */
 static unsigned kbd_char_cp(void)
 {
-    typedef HANDLE (WINAPI *gkl_t)(DWORD);
     typedef int (WINAPI *gli_t)(DWORD, DWORD, WCHAR *, int);
-    static void *s_gkl, *s_gli;
-    auto gkl = (gkl_t)tt_cached_builtin(&s_gkl, "user32", "GetKeyboardLayout");
-    if (!gkl) return tt_acp;
-    WORD lang = (WORD)(uintptr_t)gkl(0);
+    static void *s_gli;
+    HANDLE hkl = tt_user_thread_hkl();
+    WORD lang = (WORD)(uintptr_t)hkl;
     if (!lang) return tt_acp;
     static __thread WORD cached_lang;
     static __thread unsigned cached_cp;
-    if (lang == cached_lang && cached_cp) return cached_cp;
+    auto choose = [hkl](unsigned cp) { return cp == 1252 && tt_acp != 1252 && hkl == tt_kbd_active() ? tt_acp : cp; };
+    if (lang == cached_lang && cached_cp) return choose(cached_cp);
     auto gli = (gli_t)tt_cached_builtin(&s_gli, "kernel32", "GetLocaleInfoW");
     DWORD saved_err = tt_get_last_error();
     DWORD cp = 0;
@@ -155,7 +157,7 @@ static unsigned kbd_char_cp(void)
     tt_set_last_error(saved_err);
     cached_lang = lang;
     cached_cp = cp ? (unsigned)cp : tt_acp;
-    return cached_cp;
+    return choose(cached_cp);
 }
 static bool kbd_cp_lead(unsigned cp, unsigned char b)
 {
@@ -226,6 +228,8 @@ void tt_user32::msg_wtoa(MSG *m, bool remove)
     unsigned char b[2];
     if (m->message == WM_CHAR && !(m->wParam >> 16)) {
         int n = char_acp((WCHAR)m->wParam, b);
+        /* a double-byte layout under a single-byte ANSI code page: both bytes in one message (Win11 26100) */
+        if (n == 2 && !tt_acp_dbcs()) { m->wParam = b[0] | (WPARAM)b[1] << 8; return; }
         if (n == 2 && remove) { get_trail = *m; get_trail.wParam = b[1]; }
         m->wParam = b[0];
         return;

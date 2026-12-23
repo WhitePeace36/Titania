@@ -5,14 +5,15 @@
 # OriginalFilename, size limit), cached with where the link led, run with /silent /install, and the keys
 # WebView2Loader reads decide success; the registry-key trigger (WebView2Loader opening ClientState\{...}) starts a
 # background install, also from a 32-bit program. Run from the repository root:
-# tests/redist_webview2.sh [build-dir] [build32-dir]. Prints REDIST WEBVIEW2 OK.
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_webview2.sh [build-dir] [build32-dir]. Prints REDIST WEBVIEW2 OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 B32=${2:-}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-webview2.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap 'rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 sign() { python3 -I tests/authenticode_sign.py "$@"; }

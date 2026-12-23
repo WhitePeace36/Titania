@@ -2338,8 +2338,7 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExA(DEVINST dnDevInst, c
     if (!pulLength || !tt_mem_writable(pulLength, sizeof(*pulLength))) return CR_INVALID_POINTER;
     std::string ref_a;
     if (pszReference && !probe_read_astr(pszReference, 512, ref_a)) return CR_INVALID_POINTER;
-    std::u16string ref_w;
-    for (char c : ref_a) ref_w.push_back((char16_t)(unsigned char)c);
+    std::u16string ref_w = acp_to_u16(ref_a);
     WCHAR wbuf[1024] = {};
     ULONG wlen = 1024;
     CONFIGRET cr = tt_CM_Register_Device_Interface_ExW(dnDevInst, InterfaceClassGuid,
@@ -2349,10 +2348,12 @@ static WINAPI CONFIGRET tt_CM_Register_Device_Interface_ExA(DEVINST dnDevInst, c
         if (cr == CR_BUFFER_SMALL) *pulLength = wlen;
         return cr;
     }
-    if (*pulLength < wlen) { *pulLength = wlen; return CR_BUFFER_SMALL; }
-    if (!pszDeviceInterface || !tt_mem_writable(pszDeviceInterface, wlen)) return CR_INVALID_POINTER;
-    for (ULONG i = 0; i < wlen; i++) pszDeviceInterface[i] = (char)(wbuf[i] & 0x7Fu);
-    *pulLength = wlen;
+    std::string path = u16_to_acp((const char16_t *)wbuf);
+    ULONG need = (ULONG)path.size() + 1;
+    if (*pulLength < need) { *pulLength = need; return CR_BUFFER_SMALL; }
+    if (!pszDeviceInterface || !tt_mem_writable(pszDeviceInterface, need)) return CR_INVALID_POINTER;
+    memcpy(pszDeviceInterface, path.c_str(), need);
+    *pulLength = need;
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Register_Device_InterfaceA(DEVINST dn, const GUID_ *g, const char *ref, char *out, ULONG *len, ULONG f)
@@ -2378,8 +2379,7 @@ static WINAPI CONFIGRET tt_CM_Unregister_Device_Interface_ExA(const char *pszDev
     CM_LOCAL_ONLY(hMachine);
     std::string a;
     if (!probe_read_astr(pszDeviceInterface, MAX_CM_STR_LEN, a) || a.empty()) return CR_INVALID_POINTER;
-    std::u16string w;
-    for (char c : a) w.push_back((char16_t)(unsigned char)c);
+    std::u16string w = acp_to_u16(a);
     return tt_CM_Unregister_Device_Interface_ExW((const WCHAR *)w.c_str(), ulFlags, hMachine);
 }
 static WINAPI CONFIGRET tt_CM_Unregister_Device_InterfaceA(const char *p, ULONG f)

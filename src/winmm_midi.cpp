@@ -35,6 +35,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -547,7 +548,8 @@ MMRESULT synth_acquire()
         g.quit = false; g.ready = false; g.idle = false;
         HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         { tt::ScopedLock gl(g.lock); g.event = ev; }
-        g.thread = ev ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, render_thread, nullptr, 0, nullptr) : nullptr;
+        DWORD err;   /* (not CreateThread: under g.life no hook of the program on ntdll!NtCreateThreadEx may run) */
+        g.thread = ev ? tt_thread_create_internal(0, render_thread, nullptr, 0, nullptr, &err) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
     while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
@@ -779,7 +781,7 @@ struct MidiOut {
      * close or reset of one silenced every other handle's notes) */
     uint8_t on[16][16] = {};
     uint16_t sustain = 0;
-    unsigned users = 0;   /* g.lock: in-flight API calls keeping o alive */
+    tt_io_threads users;   /* g.lock: in-flight API calls keeping o alive */
     bool closing = false; /* g.lock: close_handle claimed this handle */
 };
 std::vector<MidiOut *> handles;   /* under g.lock */
@@ -790,13 +792,14 @@ struct MidiOutUse {
     explicit MidiOutUse(HANDLE h)
     {
         tt::ScopedLock l(g.lock);
-        if (MidiOut *x = find_locked(h)) { o = x; o->users++; }
+        if (MidiOut *x = find_locked(h)) { o = x; o->users.enter(); }
     }
     ~MidiOutUse()
     {
         if (!o) return;
         tt::ScopedLock l(g.lock);
-        if (!--o->users && o->closing) pthread_cond_broadcast(&handles_idle);
+        o->users.leave(tt_current()->tid);
+        if (o->closing) pthread_cond_broadcast(&handles_idle);
     }
     MidiOutUse(const MidiOutUse &) = delete;
     MidiOutUse &operator=(const MidiOutUse &) = delete;
@@ -1182,7 +1185,7 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         o = find_locked(h);
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
-        while (o->users != 0) pthread_cond_wait(&handles_idle, &g.lock);
+        o->users.wait_out(&handles_idle, &g.lock);
     }
     {
         tt::ScopedLock lk(g_midi_conn_lock);
@@ -1306,7 +1309,7 @@ struct MidiIn {
     bool running = false;
     uint64_t start_time = 0;
     std::deque<MIDIHDR_ *> queued;
-    unsigned users = 0;
+    tt_io_threads users;
     bool closing = false;
     bool self_close = false;
     /* ALSA sequencer capture state */
@@ -1333,13 +1336,14 @@ struct MidiInUse {
     explicit MidiInUse(HANDLE h)
     {
         tt::ScopedLock l(in_lock);
-        if (MidiIn *x = find_in_locked(h)) { m = x; m->users++; }
+        if (MidiIn *x = find_in_locked(h)) { m = x; m->users.enter(); }
     }
     ~MidiInUse()
     {
         if (!m) return;
         tt::ScopedLock l(in_lock);
-        if (!--m->users && m->closing) pthread_cond_broadcast(&in_handles_idle);
+        m->users.leave(tt_current()->tid);
+        if (m->closing) pthread_cond_broadcast(&in_handles_idle);
     }
     MidiInUse(const MidiInUse &) = delete;
     MidiInUse &operator=(const MidiInUse &) = delete;
@@ -1876,7 +1880,7 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         if (!m->queued.empty()) return MIDIERR_STILLPLAYING;
         m->closing = true;
         m->running = false;
-        while (m->users != 0) pthread_cond_wait(&in_handles_idle, &in_lock);
+        m->users.wait_out(&in_handles_idle, &in_lock);
         auto it = std::find(in_handles.begin(), in_handles.end(), m);
         if (it != in_handles.end()) in_handles.erase(it);
     }

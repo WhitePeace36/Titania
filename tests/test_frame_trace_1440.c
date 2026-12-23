@@ -7,11 +7,21 @@
  *   thread    the same on another thread, which the presenting one waits for
  *   calls     as sleep, with calls that can stall a game: the summary counts them
  *   uneven    no long frame: 4 ms and 9 ms in turn
- *   vblank    DwmFlush for at least 110 ms
+ *   vblank    DwmFlush for at least 150 ms
+ *   driver    vkQueuePresentKHR after rendering that takes 100 ms (lavapipe waits for it there)
+ *   neighbour as driver, and another thread presents three times on a device of its own while that takes long
+ *   killed    as driver, after another thread was terminated in such a present on a device of its own
  *   io        GetOverlappedResult without an event for 60 ms, and alertable for 60 ms, on a pipe that is written to later
  *   log       as sleep, with a reader of the log that is behind: the next frame is long too
  *   feed      the presenting thread waits for a semaphore that a thread named "FeederThread" releases; in one frame that thread computes
  *             for 100 ms, in a later one it sleeps for 100 ms. "Cruncher" computes all the time and is not the reason
+ *   idle      "IdleThread", which has waited since the start, is woken in one frame, sleeps for 60 ms and releases the presenting thread;
+ *             in a later frame that one sleeps for 20 ms before it wakes "IdleThread", which computes for 100 ms; in the last one it wakes it
+ *             at once: "IdleThread" has waited, but not in that frame
+ *   where     in three frames in a row a thread holds the frame up by computing for 100 ms: "OwnCode" in this program, "InTitania" in CompareStringOrdinal (after
+ *             40 ms in which nobody computes, and reading 8 MB), "Spinner" in SleepEx(0). It prints the number of those calls
+ *   port      GetQueuedCompletionStatus without a time limit: "PostThread" posts a packet after 100 ms
+ *   own       own_wait.so (LD_PRELOAD; TITANIA_FRAME_TEST=own calls it in each present) waits for 100 ms in a system call of its own
  *   shown     vkWaitForPresentKHR for a frame that is never presented, 100 ms
  *   two       as log, with two swapchains in one vkQueuePresentKHR
  *   gl        Sleep(100) between two SwapBuffers
@@ -86,18 +96,19 @@ static HMODULE vk;
 static PFN_vkGetInstanceProcAddr gipa;
 static PFN_vkGetDeviceProcAddr gdpa;
 static VkInstance inst;
-static VkDevice dev;
+static VkPhysicalDevice pd;
+static uint32_t qf;
 #define IFN(n) PFN_##n n = (PFN_##n)(void *)gipa(inst, #n); if (!n) DIE("no %s", #n)
 #define DFN(n) PFN_##n n = (PFN_##n)(void *)gdpa(dev, #n); if (!n) DIE("no %s", #n)
 #define EXPORTED(n) PFN_##n n = (PFN_##n)(void *)GetProcAddress(vk, #n); if (!n) DIE("no export %s", #n)
 
 static VkPipelineLayout layout;
 static VkShaderModule module;
-static DWORD WINAPI make_pipelines(void *unused)
+static DWORD WINAPI make_pipelines(void *device)
 {
+    VkDevice dev = device;
     EXPORTED(vkCreateComputePipelines);   /* (a program linked with vulkan-1.lib calls the exports) */
     DFN(vkDestroyPipeline);
-    (void)unused;
     VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" } };
     enum { BATCH = 64 };
@@ -192,7 +203,7 @@ static DWORD WINAPI fill_log(void *unused)
     return 0;
 }
 static HRESULT (WINAPI *dwm_flush)(void);
-static HANDLE fed;
+static HANDLE fed, all_fed;
 static bool stop_crunching;
 static void named(const WCHAR *name)
 {
@@ -208,6 +219,62 @@ static DWORD WINAPI feeder(void *unused)
         if (f == WARM) compute(100); else Sleep(f == WARM + 3 ? 100 : 12);
         ReleaseSemaphore(fed, 1, NULL);
     }
+    WaitForSingleObject(all_fed, 20000);   /* (the lines of the last long frame are written when it has nothing left to do) */
+    return 0;
+}
+static HANDLE wake_idler;
+static volatile double idler_woken;
+static DWORD WINAPI idler(void *unused)
+{
+    (void)unused;
+    named(L"IdleThread");
+    for (int i = 0;; i++) {   /* (to the end of the process: a thread that has ended has no name) */
+        WaitForSingleObject(wake_idler, INFINITE);
+        idler_woken = now_ms();
+        if (i) compute(100); else Sleep(60);
+        ReleaseSemaphore(fed, 1, NULL);
+    }
+}
+static HANDLE go[3];
+static volatile unsigned sink;
+static WCHAR left[1 << 19], right[1 << 19];   /* (equal to the end) */
+static int spun;
+static DWORD WINAPI worker(void *arg)
+{
+    static const WCHAR *const names[] = { L"OwnCode", L"InTitania", L"Spinner" };
+    const int k = (int)(INT_PTR)arg;
+    named(names[k]);
+    WaitForSingleObject(go[k], INFINITE);
+    if (k == 1) {
+        static char buf[1 << 20];
+        WCHAR me[MAX_PATH];
+        Sleep(40);
+        GetModuleFileNameW(NULL, me, MAX_PATH);
+        HANDLE f = CreateFileW(me, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) DIE("CreateFileW");
+        for (DWORD got = 0, n; got < 8000000; got += n) {
+            SetFilePointer(f, 0, NULL, FILE_BEGIN);
+            if (!ReadFile(f, buf, min(sizeof buf, 8000000 - got), &n, NULL) || !n) DIE("ReadFile");
+        }
+        CloseHandle(f);
+    }
+    for (double t = cpu_ms(); cpu_ms() - t < 100;) {
+        if (k == 0) for (int i = 0; i < 2000000; i++) sink += (unsigned)i;
+        else if (k == 1) { if (CompareStringOrdinal(left, ARRAYSIZE(left), right, ARRAYSIZE(right), FALSE) != CSTR_EQUAL) DIE("CompareStringOrdinal"); }
+        else for (int i = 0; i < 100; i++, spun++) SleepEx(0, i % 2);
+    }
+    ReleaseSemaphore(fed, 1, NULL);
+    Sleep(INFINITE);   /* (a thread that has ended has no name) */
+    return 0;
+}
+static HANDLE port;
+static DWORD WINAPI poster(void *unused)
+{
+    (void)unused;
+    named(L"PostThread");
+    Sleep(100);
+    if (!PostQueuedCompletionStatus(port, 1, 0, NULL)) DIE("PostQueuedCompletionStatus");
+    Sleep(INFINITE);
     return 0;
 }
 static DWORD WINAPI cruncher(void *unused)
@@ -217,10 +284,19 @@ static DWORD WINAPI cruncher(void *unused)
     while (!__atomic_load_n(&stop_crunching, __ATOMIC_RELAXED)) compute(1);
     return 0;
 }
-static void long_frame(const char *mode)
+static void long_frame(const char *mode, VkDevice dev)
 {
     if (!strcmp(mode, "log") || !strcmp(mode, "two")) CloseHandle(CreateThread(NULL, 0, fill_log, NULL, 0, NULL));
     if (!strcmp(mode, "io")) { overlapped_reads(); return; }
+    if (!strcmp(mode, "port")) {
+        DWORD n;
+        ULONG_PTR key;
+        OVERLAPPED *ov;
+        if (!(port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0))) DIE("CreateIoCompletionPort");
+        CloseHandle(CreateThread(NULL, 0, poster, NULL, 0, NULL));
+        if (!GetQueuedCompletionStatus(port, &n, &key, &ov, INFINITE) || n != 1) DIE("GetQueuedCompletionStatus");
+        return;
+    }
     if (!strcmp(mode, "vblank")) {
         for (double in = 0; in < 150;) {   /* (time in the calls: a machine under load may keep the thread from running between them) */
             double t = now_ms();
@@ -241,38 +317,77 @@ static void long_frame(const char *mode)
         return;
     }
     if (!strcmp(mode, "calls")) many_calls();
-    if (!strcmp(mode, "pipeline")) make_pipelines(NULL);
+    if (!strcmp(mode, "pipeline")) make_pipelines(dev);
     else if (!strcmp(mode, "thread")) {
-        HANDLE t = CreateThread(NULL, 0, make_pipelines, NULL, 0, NULL);
+        HANDLE t = CreateThread(NULL, 0, make_pipelines, dev, 0, NULL);
         if (!t || WaitForSingleObject(t, 20000) != WAIT_OBJECT_0) DIE("thread");
         CloseHandle(t);
     } else Sleep(100);
 }
 
 struct target { HWND hwnd; VkSurfaceKHR surf; VkSwapchainKHR sc; VkImage img[16]; VkCommandBuffer cb[16]; int ready[16]; };
+/* rendering that a present waits for: it ends 100 ms after `presenting`, or with finish */
+struct rendering { VkDevice dev; VkEvent rendered; HANDLE presenting; PFN_vkSetEvent finish; };
+static DWORD WINAPI render(void *arg)
+{
+    struct rendering *r = arg;
+    WaitForSingleObject(r->presenting, 20000);
+    Sleep(100);
+    r->finish(r->dev, r->rendered);
+    return 0;
+}
+/* the second thread that presents ("neighbour", "killed"): it has a device of its own, which it leaves to the end of the process */
+static HANDLE other_ready, other_go;
+static struct rendering others;
+static int frames_on_a_device(const char *mode, bool other);
+static DWORD WINAPI other_presents(void *mode) { return (DWORD)frames_on_a_device(mode, true); }
 static int vulkan(const char *mode)
 {
-    const uint32_t targets = !strcmp(mode, "two") ? 2 : 1;
-    static struct target target[2];
     if (!(vk = LoadLibraryW(L"vulkan-1.dll"))) DIE("vulkan-1.dll");
     gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
     IFN(vkCreateInstance);
-    const char *iext[] = { "VK_KHR_surface", "VK_KHR_win32_surface" }, *dext[] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    const char *iext[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                  .enabledExtensionCount = 2, .ppEnabledExtensionNames = iext };
     if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) { printf("FRAME_TRACE SKIP (no Vulkan driver)\n"); return 0; }
-    IFN(vkEnumeratePhysicalDevices); IFN(vkGetPhysicalDeviceQueueFamilyProperties); IFN(vkCreateDevice); IFN(vkGetDeviceProcAddr);
-    IFN(vkCreateWin32SurfaceKHR); IFN(vkGetPhysicalDeviceSurfaceSupportKHR); IFN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
-    IFN(vkGetPhysicalDeviceSurfaceFormatsKHR); IFN(vkDestroySurfaceKHR); IFN(vkDestroyInstance);
+    IFN(vkEnumeratePhysicalDevices); IFN(vkGetPhysicalDeviceQueueFamilyProperties); IFN(vkGetDeviceProcAddr); IFN(vkDestroyInstance);
     gdpa = vkGetDeviceProcAddr;
-    uint32_t n = 1, qf = 0;
-    VkPhysicalDevice pd;
+    uint32_t n = 1;
     if (vkEnumeratePhysicalDevices(inst, &n, &pd) < 0 || !n) { printf("FRAME_TRACE SKIP (no Vulkan device)\n"); return 0; }
     VkQueueFamilyProperties qp[16];
     n = 16;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, qp);
     while (qf < n && !(qp[qf].queueFlags & VK_QUEUE_GRAPHICS_BIT)) qf++;
+    HANDLE other = NULL;
+    if (!strcmp(mode, "neighbour") || !strcmp(mode, "killed")) {
+        other_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        other_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!(other = CreateThread(NULL, 0, other_presents, (void *)mode, 0, NULL))) DIE("thread");
+        HANDLE either[2] = { other_ready, other };
+        if (WaitForMultipleObjects(2, either, FALSE, 20000) != WAIT_OBJECT_0) return 0;   /* (it has said why) */
+        if (!strcmp(mode, "killed")) {
+            Sleep(30);   /* (it is in its present, and has been looked at) */
+            if (!TerminateThread(other, 0) || WaitForSingleObject(other, 20000) != WAIT_OBJECT_0) DIE("TerminateThread");
+            others.finish(others.dev, others.rendered);
+        }
+    }
+    if (!frames_on_a_device(mode, false)) return 0;
+    if (other) { if (WaitForSingleObject(other, 20000) != WAIT_OBJECT_0) DIE("the other thread"); CloseHandle(other); }
+    else vkDestroyInstance(inst, NULL);
+    return 1;
+}
+static int frames_on_a_device(const char *mode, bool other)
+{
+    const uint32_t targets = !strcmp(mode, "two") ? 2 : 1;
+    const bool waits_in_present = !strcmp(mode, "driver") || !strcmp(mode, "neighbour") || !strcmp(mode, "killed");
+    const int long_one = other ? !strcmp(mode, "killed") ? 0 : -1 : waits_in_present ? WARM : -1;   /* the present that has to wait for the rendering */
+    const char *dext[] = { "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+    struct target target[2] = { 0 };
+    uint32_t n;
+    VkDevice dev;
+    IFN(vkCreateDevice); IFN(vkCreateWin32SurfaceKHR); IFN(vkGetPhysicalDeviceSurfaceSupportKHR); IFN(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    IFN(vkGetPhysicalDeviceSurfaceFormatsKHR); IFN(vkDestroySurfaceKHR);
     for (struct target *w = target; w < target + targets; w++) {
         w->hwnd = window();
         VkWin32SurfaceCreateInfoKHR wsi = { .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR, .hinstance = GetModuleHandleW(NULL), .hwnd = w->hwnd };
@@ -332,19 +447,49 @@ static int vulkan(const char *mode)
     HANDLE feeding[2] = { NULL, NULL };
     if (!strcmp(mode, "feed")) {
         fed = CreateSemaphoreW(NULL, 0, FRAMES, NULL);
+        all_fed = CreateEventW(NULL, TRUE, FALSE, NULL);
         feeding[0] = CreateThread(NULL, 0, feeder, NULL, 0, NULL);
         feeding[1] = CreateThread(NULL, 0, cruncher, NULL, 0, NULL);
-        if (!fed || !feeding[0] || !feeding[1]) DIE("threads");
+        if (!fed || !all_fed || !feeding[0] || !feeding[1]) DIE("threads");
     }
-    for (int f = 0; f < FRAMES; f++) {
-        if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
-        else if (fed) { if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder"); }
+    const bool idle = !strcmp(mode, "idle");
+    if (idle) {
+        fed = CreateSemaphoreW(NULL, 0, 1, NULL);
+        wake_idler = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CloseHandle(CreateThread(NULL, 0, idler, NULL, 0, NULL));
+    }
+    const bool where = !strcmp(mode, "where");
+    if (where) {
+        fed = CreateSemaphoreW(NULL, 0, 1, NULL);
+        for (int k = 0; k < 3; k++) {
+            go[k] = CreateEventW(NULL, FALSE, FALSE, NULL);
+            CloseHandle(CreateThread(NULL, 0, worker, (void *)(INT_PTR)k, 0, NULL));
+        }
+    }
+    for (int f = 0; f < (other ? 6 : FRAMES); f++) {
+        if (other) {
+            if (f == 3) { SetEvent(other_ready); WaitForSingleObject(other_go, 20000); Sleep(2); }
+        }
+        else if (idle && (f == WARM || f == WARM + 3 || f == FRAMES - 1)) {
+            if (f == WARM + 3) Sleep(20);
+            double waits = now_ms() - last_to;
+            if (!SetEvent(wake_idler) || WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the idler");
+            if (f != WARM) printf("IDLER %.1f %.1f\n", waits, idler_woken - last_from);   /* its wait in this frame: at least, at most */
+        }
+        else if (where && f >= WARM && f < WARM + 3) {
+            if (!SetEvent(go[f - WARM]) || WaitForSingleObject(fed, 60000) != WAIT_OBJECT_0) DIE("the worker");
+        }
+        else if (!strcmp(mode, "uneven")) Sleep(f % 2 ? 9 : 4);
+        else if (fed && !idle && !where) {
+            if (WaitForSingleObject(fed, 20000) != WAIT_OBJECT_0) DIE("the feeder");
+            if (f == WARM + 3) Sleep(25);   /* (both threads wait again before the frame ends: that must not hide the long wait) */
+        }
         else if (f == WARM && !strcmp(mode, "shown")) {
             DFN(vkWaitForPresentKHR);
             VkResult r = vkWaitForPresentKHR(dev, target[0].sc, 1000, 100000000);
             if (r != VK_TIMEOUT) DIE("vkWaitForPresentKHR -> %d", (int)r);
         }
-        else if (f == WARM) long_frame(mode);
+        else if (f == WARM && !waits_in_present && !where && strcmp(mode, "own")) long_frame(mode, dev);
         else Sleep(12);
         uint32_t index[2];
         VkSwapchainKHR sc[2];
@@ -371,16 +516,41 @@ static int vulkan(const char *mode)
             w->ready[i] = 1;
         }
         VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = targets, .pSwapchains = sc, .pImageIndices = index };
+        HANDLE rendering = NULL;
+        struct rendering work = { 0 };
+        if (f == long_one) {
+            DFN(vkCreateEvent); DFN(vkCmdWaitEvents); DFN(vkSetEvent);
+            work.dev = dev; work.finish = vkSetEvent;
+            VkEventCreateInfo ei = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
+            VkCommandBuffer cb;
+            VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 };
+            VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+            VK(vkCreateEvent(dev, &ei, NULL, &work.rendered));
+            VK(vkAllocateCommandBuffers(dev, &cai, &cb));
+            VK(vkBeginCommandBuffer(cb, &bi));
+            vkCmdWaitEvents(cb, 1, &work.rendered, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, NULL, 0, NULL, 0, NULL);
+            VK(vkEndCommandBuffer(cb));
+            VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            work.presenting = CreateEventW(NULL, FALSE, FALSE, NULL);
+            if (other) { others = work; SetEvent(other_ready); }   /* (nobody ends it before this thread is terminated) */
+            else if (!work.presenting || !(rendering = CreateThread(NULL, 0, render, &work, 0, NULL))) DIE("thread");
+        }
         double from = now_ms();
+        if (rendering) SetEvent(work.presenting);   /* (directly before: the 100 ms begin in the present) */
+        if (rendering && other_go) SetEvent(other_go);
         VK(vkQueuePresentKHR(queue, &pi));
+        if (other) continue;
         presented(from);
+        if (rendering) { WaitForSingleObject(rendering, 20000); CloseHandle(rendering); }
     }
-    if (fed) { stop_crunching = true; WaitForMultipleObjects(2, feeding, TRUE, 20000); }
+    if (other) return 1;
+    if (where) printf("SPUN %d\n", spun);
+    if (feeding[0]) { stop_crunching = true; SetEvent(all_fed); WaitForMultipleObjects(2, feeding, TRUE, 20000); }
     VK(vkDeviceWaitIdle(dev));
     for (uint32_t k = 0; k < targets; k++) vkDestroySwapchainKHR(dev, target[k].sc, NULL);
     vkDestroyDevice(dev, NULL);
     for (uint32_t k = 0; k < targets; k++) vkDestroySurfaceKHR(inst, target[k].surf, NULL);
-    vkDestroyInstance(inst, NULL);
     for (uint32_t k = 0; k < targets; k++) DestroyWindow(target[k].hwnd);
     return 1;
 }
@@ -437,7 +607,7 @@ static int d3d(const char *mode)
         float col[4] = { (float)f / FRAMES, 0, 0, 1 };
         MSG msg;
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        if (f == WARM) long_frame(mode); else Sleep(12);
+        if (f == WARM) long_frame(mode, NULL); else Sleep(12);
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
         double from = now_ms();

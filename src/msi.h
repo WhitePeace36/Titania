@@ -407,8 +407,10 @@ struct JournalScope {
 };
 typedef void *HKEY_;
 void rb_reg_key(HKEY_ root, const ustr &key, DWORD view);                     /* before a key is created */
-void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view); /* before a value is set or deleted */
-void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);                    /* before a key tree is deleted */
+/* before a value is set or deleted, a key tree is deleted. False: what is there cannot be read, so it could not be
+ * restored: leave it alone */
+bool rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view);
+bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);
 /* before a file is written or deleted: saved (keep: copied, else moved away; true when it was moved), or noted as new */
 bool rb_file(const ustr &win, bool keep = false);
 void rb_dir_created(const ustr &win);
@@ -538,7 +540,8 @@ HKEY_ reg_root(int root);                         /* 0 HKCR, 1 HKCU, 2 HKLM, 3 H
 bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view = REG_VIEW64);
 bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, DWORD view = REG_VIEW64);
 bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view = REG_VIEW64);
-bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64);
+/* *err: why the key cannot be read (0 when it is not there) */
+bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64, LONG *err = nullptr);
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 /* a Windows Installer system policy (Software\\Policies\\Microsoft\\Windows\\Installer): the user's, else the machine's */
 bool installer_policy(const ustr &name, ustr &v);
@@ -546,7 +549,9 @@ bool installer_policy_on(const ustr &name);       /* 1 in the machine or the use
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
 void reg_delete_key(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* the key only (not recorded) */
-std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* the names as they are at one moment. *err: why the key cannot be read (0 when it is not there) */
+std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64, LONG *err = nullptr);
+bool reg_key_empty(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* there, readable, no values and no subkeys */
 /* the writes above run as the system's own (tt_reg_system) only while a per-machine package's action runs:
  * Windows does those in the installer service after consent; a per-user package's HKLM rows are the
  * caller's own writes and fail unelevated (1406) */
@@ -558,7 +563,16 @@ struct MachineWrites {
     MachineWrites(const MachineWrites &) = delete;
     MachineWrites &operator=(const MachineWrites &) = delete;
 };
-std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* tt_reg_system (titania.h) for a per-machine package's action only; reads too: what a delete or write is based on is
+ * read with the same rights, or a list that programs may not read would count as empty */
+struct SysWrite {
+    bool on = machine_writes != 0;
+    SysWrite() { if (on) tt_reg_sys++; }
+    ~SysWrite() { if (on) tt_reg_sys--; }
+    SysWrite(const SysWrite &) = delete;
+    SysWrite &operator=(const SysWrite &) = delete;
+};
+std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64, LONG *err = nullptr);
 /* whether the package is a 64-bit one (its Template summary property names a 64-bit platform) */
 bool package_64bit(Package *p);
 /* host paths */

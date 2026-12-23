@@ -4367,11 +4367,12 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
 
     /* Zero explicit ignore ranges */
     for (ULONG i = 0; i < ignore_cnt; i++) {
-        if (ignores[i].OffsetInOldFile >= fsize) continue;
-        ULONG lim = std::min<ULONG>(ignores[i].LengthInBytes, fsize - ignores[i].OffsetInOldFile);
+        const PATCH_IGNORE_RANGE_ r = ignores[i];   /* checked and used in one reading */
+        if (r.OffsetInOldFile >= fsize) continue;
+        ULONG lim = std::min<ULONG>(r.LengthInBytes, fsize - r.OffsetInOldFile);
         for (ULONG k = 0; k < lim; k++) {
-            if (buf[ignores[i].OffsetInOldFile + k] != 0) {
-                buf[ignores[i].OffsetInOldFile + k] = 0;
+            if (buf[r.OffsetInOldFile + k] != 0) {
+                buf[r.OffsetInOldFile + k] = 0;
                 modified = true;
             }
         }

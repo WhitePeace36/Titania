@@ -559,11 +559,18 @@ static void test_info_and_thread(HMODULE nt)
     CHECK(pQIT(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Priority == 12 && tbi.BasePrio == -2,
           "TBI prio=%ld base=%ld", (long)tbi.Priority, (long)tbi.BasePrio);
     CHECK(SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS), "SetPriorityClass");
-    CHECK(pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == 6, "PBI base=%ld", (long)pbi.BasePrio);
+    /* a 32-bit program's BasePriority is never written (Windows 10.0.26100, sweep130 x86 q1440.pbi.3_after_SetPriorityClass_
+     * below_normal and .4_after_ProcessBasePriority_5: a buffer filled with A5 keeps them) */
+    const LONG kept = (LONG)0xA5A5A5A5;
+    memset(&pbi, 0xA5, sizeof pbi);
+    CHECK(pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == (sizeof(void *) == 8 ? 6 : kept) &&
+          pbi.Pid == GetCurrentProcessId(), "PBI base=%ld", (long)pbi.BasePrio);
     CHECK(pQIT(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Priority == 4, "TBI after SetPriorityClass=%ld", (long)tbi.Priority);
     LONG pbp = 5;
     CHECK(pSIP(GetCurrentProcess(), 5 /* ProcessBasePriority */, &pbp, sizeof pbp) == 0, "Set ProcessBasePriority=5");
-    CHECK(pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == 5, "PBI custom base=%ld", (long)pbi.BasePrio);
+    memset(&pbi, 0xA5, sizeof pbi);
+    CHECK(pQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.BasePrio == (sizeof(void *) == 8 ? 5 : kept) &&
+          pbi.Pid == GetCurrentProcessId(), "PBI custom base=%ld", (long)pbi.BasePrio);
     CHECK(pQIT(GetCurrentThread(), 0, &tbi, sizeof tbi, NULL) == 0 && tbi.Priority == 3, "TBI custom base=%ld", (long)tbi.Priority);
     SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);

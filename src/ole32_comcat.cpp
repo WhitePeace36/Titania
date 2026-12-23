@@ -9,6 +9,7 @@
 #include "com.h"
 #include "snap_enum.h"
 #include "util/com_alloc.h"
+#include "util/reg_list.h"
 #include <string>
 #include <vector>
 #include <new>
@@ -64,25 +65,20 @@ struct Key {
     }
     ~Key() { if (k) adv<LONG (WINAPI *)(HANDLE)>("RegCloseKey")(k); }
     Key(const Key &) = delete;
-    /* the subkeys whose name is a GUID */
+    /* the subkeys whose name is a GUID; none of a key that may not be read (Win11 26100 for Component Categories; for the
+     * others, also Required Categories, not recorded) */
     std::vector<GUID> guids() const
     {
         std::vector<GUID> v;
-        auto enum_key = adv<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *)>("RegEnumKeyExW");
+        std::vector<ustr> names;
+        if (k) tt_reg_list_keys(k, names);
         auto parse = (HRESULT (WINAPI *)(const WCHAR *, GUID *))tt_builtin_lookup("ole32", "IIDFromString");
-        WCHAR name[256];
-        DWORD n = 256;
-        for (DWORD i = 0; k; i++, n = 256) {
-            LONG e = enum_key(k, i, name, &n, nullptr, nullptr, nullptr, nullptr);
-            GUID g;
-            if (e == 234 /* ERROR_MORE_DATA */) continue;
-            if (e) break;
-            if (n == 38 && parse(name, &g) >= 0) v.push_back(g);
-        }
+        GUID g;
+        for (const ustr &n : names) if (n.size() == 38 && parse((const WCHAR *)n.c_str(), &g) >= 0) v.push_back(g);
         return v;
     }
 };
-LONG delete_tree(const ustr &path) { return adv<LONG (WINAPI *)(HANDLE, const WCHAR *)>("RegDeleteTreeW")((HANDLE)(LONG_PTR)(int)0x80000000, (const WCHAR *)path.c_str()); }
+LONG delete_tree(const ustr &path) { return tt_reg_delete_tree((HANDLE)(LONG_PTR)(int)0x80000000, path); }
 ustr str(const GUID &g)
 {
     WCHAR b[40] = {};

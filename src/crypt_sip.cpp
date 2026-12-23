@@ -9,6 +9,7 @@
  * and flat files (reusing crypt_msg.cpp's Authenticode extraction & hashing).
  */
 #include "crypt_int.h"
+#include "util/reg_list.h"
 #include "util/reg_set.h"
 #include <cstring>
 #include <fcntl.h>
@@ -121,7 +122,6 @@ typedef LONG (WINAPI *reg_create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD
 typedef LONG (WINAPI *reg_open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *reg_set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-typedef LONG (WINAPI *reg_enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *reg_close_t)(HANDLE);
 typedef LONG (WINAPI *reg_delete_t)(HANDLE, const WCHAR *);
 
@@ -325,7 +325,6 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
 {
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + subkey);
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto renum = (reg_enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
     typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
@@ -336,11 +335,11 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
     bool found = false;
-    for (DWORD idx = 0; !found; idx++) {
-        WCHAR sub[128] = {}; DWORD slen = 128;
-        if (renum(k, idx, sub, &slen, nullptr, nullptr, nullptr, nullptr) != 0) break;
+    std::vector<std::u16string> subs;
+    tt_reg_list_keys(k, subs);
+    for (size_t i = 0; !found && i < subs.size(); i++) {
         HANDLE sk = nullptr;
-        if (ropen(k, sub, 0, 0x20019, &sk) != 0) continue;
+        if (ropen(k, (const WCHAR *)subs[i].c_str(), 0, 0x20019, &sk) != 0) continue;
         WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
         bool ok1 = read_reg_wstr(sk, (const WCHAR *)u"Dll", dll, MAX_PATH_);
         bool ok2 = read_reg_wstr(sk, (const WCHAR *)u"FuncName", fn, MAX_PATH_);

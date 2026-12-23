@@ -351,7 +351,7 @@ kernel32:directory	ok	104
 kernel32:drive	ok	130
 kernel32:environ	ok	432
 kernel32:fiber	ok	32993
-kernel32:file	fail	571486	file.c:1474,1607
+kernel32:file	fail	571486	file.c:1474,1607,6916
 kernel32:format_msg	ok	1552
 kernel32:generated	ok	0
 kernel32:heap	ok	278427

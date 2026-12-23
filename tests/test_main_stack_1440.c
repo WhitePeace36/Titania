@@ -212,6 +212,30 @@ int WINAPI program_entry(void *peb)   /* the image's entry point (Makefile) */
     return mainCRTStartup();
 }
 
+/* ---- an FLS callback at a thread's end: x86, the chain still ends in the record of ntdll that every thread begins with
+ * (bug: after ExitThread the chain was empty). how: 1 a return, 2 ExitThread, 3 ExitThread on a fiber's
+ * stack when the thread's own fiber is deleted: the runtime ends it on another stack */
+static DWORD end_fls;
+static LONG ends, ends_in_ntdll;
+static void WINAPI at_end(void *how)
+{
+    (void)how;
+    ends++;
+#ifndef _WIN64
+    char *nt = (char *)GetModuleHandleA("ntdll.dll"), **last = NULL, **r;
+    for (r = (char **)((NT_TIB *)NtCurrentTeb())->ExceptionList; (char *)r >= STACK_LIMIT && (char *)r < STACK_BASE && r > last; r = (char **)r[0]) last = r;
+    if (r != (char **)-1 || !last || last[1] < nt || last[1] >= nt + ((IMAGE_NT_HEADERS *)(nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew))->OptionalHeader.SizeOfImage) return;
+#endif
+    ends_in_ntdll++;
+}
+static void CALLBACK end_fiber(void *threads_own) { DeleteFiber(threads_own); FlsSetValue(end_fls, threads_own); ExitThread(0); }
+static DWORD WINAPI end_thread(void *how)
+{
+    if (how == (void *)3) SwitchToFiber(CreateFiber(0, end_fiber, ConvertThreadToFiber(NULL)));
+    FlsSetValue(end_fls, how);
+    if (how == (void *)2) ExitThread(0);
+    return 0;
+}
 static HANDLE pool_done;
 static DWORD WINAPI pool_work(void *p) { (void)p; at_stage("thread pool", TRUE); SetEvent(pool_done); return 0; }
 
@@ -337,6 +361,13 @@ int main(int argc, char **argv)
     WaitForSingleObject(CreateThread(NULL, 0, place_thread, NULL, 0, NULL), 5000);
     stage = "at the entry point"; check_place(&entry_place);
     stage = "at a thread's start"; check_place(&thread_place);
+    stage = "at a thread's end";
+    end_fls = FlsAlloc(at_end);
+    for (LONG how = 1; how <= 3; how++) {
+        HANDLE t = CreateThread(NULL, 0, end_thread, (void *)(SIZE_T)how, 0, NULL);
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && ends == how && ends_in_ntdll == how, "way %ld: %ld callbacks, %ld with ntdll's record", how, ends, ends_in_ntdll);
+        CloseHandle(t);
+    }
     static const struct { const char *how; DWORD x64, x86; } rows[] = {
         { "row e0x", 42, 42 }, { "row e0u", 0xE0001443, 0xE0001443 }, { "row e0f", 77, 77 },
         { "row e1x", 42, 0xE0001441 }, { "row e1u", 0xE0001443, 0xE0001441 }, { "row e1f", 0xE0001443, 0xE0001441 },

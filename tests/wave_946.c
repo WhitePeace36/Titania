@@ -407,11 +407,11 @@ static void test_gdi_dc_dib_obj(void)
     CHECK(DeleteObject(dc) && GetLastError() == SENTINEL && GetObjectType(dc) == 0,
           "DeleteObject(memDC)");
 
-    /* Stock 20 -> OBJ_COLORSPACE (14) */
+    /* Stock 20 -> OBJ_COLORSPACE (14); the last error as recorded (own-tests row wave_946.c:413, both architectures) */
     HGDIOBJ st20 = GetStockObject(20);
     SetLastError(SENTINEL);
     CHECK(st20 != NULL && GetObjectType(st20) == 14 &&
-          GetObjectW(st20, 0, NULL) == 0 && GetLastError() == SENTINEL &&
+          GetObjectW(st20, 0, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
           DeleteObject(st20) && GetObjectType(st20) == 14,
           "GetStockObject(20) OBJ_COLORSPACE");
 }

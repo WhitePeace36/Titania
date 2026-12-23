@@ -242,13 +242,13 @@ static void test_image_section(void)
     max.QuadPart = pages + 1;   /* past the image's pages */
     s = (HANDLE)(ULONG_PTR)0xdead;
     CHECKX(NtCreateSection(&s, SECTION_QUERY, NULL, &max, PAGE_READONLY, SEC_IMAGE, f), 0xC0000040);
-    CHECKX(s, 0);
-    /* a data section of the same file is SEC_COMMIT, its size the file's */
+    CHECKX(s, sizeof(void *) == 8 ? 0xdead : 0);   /* untouched; WoW64 writes a zero (Win11 26100) */
+    /* a data section of the same file is SEC_FILE, its size the file's */
     s = NULL;
     CHECKX(NtCreateSection(&s, SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f), 0);
     if (s) {
         CHECKX(NtQuerySection(s, 0, &sbi, sizeof sbi, NULL), 0);
-        CHECKX(sbi.Attributes, SEC_COMMIT);
+        CHECKX(sbi.Attributes, 0x800000 /* SEC_FILE */);
         CHECKX(sbi.Size.QuadPart, GetFileSize(f, NULL));
         CloseHandle(s);
     }

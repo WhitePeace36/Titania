@@ -14,9 +14,7 @@ import argparse
 import concurrent.futures
 import os
 import re
-import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -26,28 +24,10 @@ import traceback
 REGEX_META = set('.*^$\\[')
 
 
-def _onerror_chmod(func, path, _exc):
-    # never chmod through a symlink: prefixes link to the user's files (Steam, fonts); the parent is enough
-    try:
-        if not os.path.islink(path):
-            os.chmod(path, stat.S_IRWXU)
-    except OSError:
-        pass
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.chmod(parent, stat.S_IRWXU)
-    except OSError:
-        pass
-    try:
-        func(path)
-    except OSError:
-        pass
-
-
 def rmtree_force(path):
-    if path and os.path.exists(path):
-        shutil.rmtree(path, onerror=_onerror_chmod)
+    if path and os.path.exists(path) and subprocess.run(['rm', '-rf', '--', path], stderr=subprocess.DEVNULL).returncode:
+        # directories a test left without permissions (chmod -R follows only a link it is given: prefixes link to the user's files)
+        subprocess.run(['sh', '-c', '[ -L "$1" ] || chmod -R u+rwX -- "$1"; rm -rf -- "$1"', 'sh', path], stderr=subprocess.DEVNULL)
 
 
 # Each test runs in a PID namespace of its own (bwrap; mounts and files stay the host's). Unless bwrap is setuid
@@ -80,7 +60,7 @@ def make_ctx(work_dir, rt_root, ctx_id, template):
     for d in (data, config, state):
         os.makedirs(d, exist_ok=True)
     if template:   # a made prefix, as the serial one is after its first test (a new one costs ~0.5 s per start)
-        shutil.copytree(template, pfx, symlinks=True)
+        subprocess.run(['cp', '-a', '--reflink=auto', '--', template, pfx], check=True)   # not shutil: half the time, and the other threads go on
     else:
         os.makedirs(pfx, exist_ok=True)
     os.makedirs(run, mode=0o700, exist_ok=True)
