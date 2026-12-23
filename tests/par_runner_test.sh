@@ -309,6 +309,17 @@ assert any(n.startswith('mfsession resume') for n in names), 'mfsession resume (
 # bug: "clipboard across processes on a seat" ran without its server: its setup's picked had only the name's start
 short = [n for n in re.findall(r'picked "([^"$]+)"', txt) if n not in names]
 assert not short, f'picked with a name no run line has: {short}'
+# bug NETST-5: 690 places of the map named tests that no run line has ("sockasync" for "async sockets"): each alternative selects one
+def alternatives(p):
+    m = re.search(r'\(([^()]*)\)(\??)', p.replace('\\(', '\1').replace('\\)', '\2'))
+    if not m: return set(p.split('|'))
+    q = m.string
+    return {x for w in m[1].split('|') + [''] * bool(m[2]) for x in alternatives((q[:m.start()] + w + q[m.end():]).replace('\1', '\\(').replace('\2', '\\)'))}
+all_names = '\n'.join(sorted(names)); nothing = {}
+for glob_, act, n in a.load_map():
+    for p in alternatives(act) if act not in ('FULL', 'NONE') else (): nothing.setdefault(p, []).append(n)
+nothing = {p: ns[:3] for p, ns in nothing.items() if not re.search(p, all_names, re.M)}
+assert not nothing, f'tests/affected.map names tests that no run line has (pattern: lines): {nothing}'
 # a marker that accepts SKIP makes a skip a pass
 assert not (bad := re.findall(r'\n *run\w* "(?:[^"\\]|\\.)*" "[^"]*SKIP[^"]*"', txt)), f'marker accepts SKIP: {bad}'
 # `! command` as a statement never fails under set -e
