@@ -18,6 +18,8 @@
  */
 #include "dshow.h"
 #include "util/com_box.h"
+#include "util/locked_copy.h"
+#include "util/unwind_lock.h"
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
@@ -1019,6 +1021,7 @@ public:
     bool next_raw_bottom_up_ = false;
     REFERENCE_TIME next_start_ = 0, next_end_ = 0;
     bool have_next_ = false;
+    std::vector<uint8_t> fill_, fill_raw_;   /* next_ and next_raw_ while prepare() fills them, outside frame_lock_ */
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
     RECT src_ = {}, dst_ = {};
     bool src_default_ = true, dst_default_ = true;
@@ -1663,6 +1666,21 @@ public:
     }
 
     /* ---- frames ---- */
+    /* The program's sample is read and called with the next frame's buffers taken out, not under frame_lock_:
+     * a bad sample then raises in the program (bug: it ended the process). */
+    void take_next_locked() { fill_.swap(next_); fill_raw_.swap(next_raw_); have_next_ = false; }
+    void give_next(IMediaSample_ *s, LONG w, LONG h)
+    {
+        REFERENCE_TIME st = 0, en = 0;
+        const bool valid = s->GetTime(&st, &en) >= 0;
+        tt::ScopedLock l(frame_lock_);
+        if (w_ != w || h_ != h) return;   /* connected again meanwhile */
+        fill_.swap(next_);
+        fill_raw_.swap(next_raw_);
+        next_start_ = st; next_end_ = en;
+        next_time_valid_ = valid;
+        have_next_ = true;
+    }
     void prepare(IMediaSample_ *s) override
     {
         BYTE *p = nullptr;
@@ -1694,24 +1712,23 @@ public:
                 total64 = (uint64_t)src_stride * (uint64_t)(uint32_t)rows;
             }
             LONG actual = s->GetActualDataLength();
-            tt::ScopedLock l(frame_lock_);
-            next_.clear();
+            LONG fw, fh;
+            { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
+            fill_.clear();
             if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 && total64 <= 256ull * 1024ull * 1024ull) {
-                next_raw_.assign(p, p + (size_t)total64);
+                fill_raw_.assign(p, p + (size_t)total64);
                 next_raw_sub_ = sub;
                 next_raw_stride_ = src_stride;
                 next_raw_src_h_ = rows;
                 next_raw_bottom_up_ = false;
             } else {
-                next_raw_.clear();
+                fill_raw_.clear();
                 next_raw_sub_ = {};
                 next_raw_stride_ = 0;
                 next_raw_src_h_ = 0;
                 next_raw_bottom_up_ = false;
             }
-            next_start_ = next_end_ = 0;
-            next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
-            have_next_ = true;
+            give_next(s, fw, fh);
             return;
         }
         DWORD bpp = b->biBitCount == 8 ? 1 : (b->biBitCount == 16 || b->biBitCount == 15) ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
@@ -1721,15 +1738,21 @@ public:
         LONG actual = s->GetActualDataLength();
         if (actual < 0 || (uint64_t)actual < total64) return;
         size_t stride = (size_t)stride64;
-        tt::ScopedLock l(frame_lock_);
-        if (rows < h_ || w_ <= 0 || h_ <= 0 || w_ > b->biWidth || w_ > 16384 || h_ > 16384) return;
-        uint64_t dst_bytes = (uint64_t)(uint32_t)w_ * (uint64_t)(uint32_t)h_ * 4ull;
-        if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
-        next_.resize((size_t)dst_bytes);
-        size_t wu = (size_t)(uint32_t)w_;
-        for (LONG y = 0; y < h_; y++) {
+        LONG fw, fh;
+        uint64_t dst_bytes;
+        {
+            tt::ScopedLock l(frame_lock_);
+            fw = w_; fh = h_;
+            if (rows < fh || fw <= 0 || fh <= 0 || fw > b->biWidth || fw > 16384 || fh > 16384) return;
+            dst_bytes = (uint64_t)(uint32_t)fw * (uint64_t)(uint32_t)fh * 4ull;
+            if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
+            take_next_locked();
+        }
+        fill_.resize((size_t)dst_bytes);
+        size_t wu = (size_t)(uint32_t)fw;
+        for (LONG y = 0; y < fh; y++) {
             const BYTE *row = (!is_uyvy && b->biHeight > 0) ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
-            BYTE *dst = next_.data() + (size_t)y * wu * 4u;
+            BYTE *dst = fill_.data() + (size_t)y * wu * 4u;
             if (bpp == 4) {
                 memcpy(dst, row, wu * 4u);
             } else if (bpp == 3) {
@@ -1787,15 +1810,13 @@ public:
             }
         }
         if ((kind_ == KIND_VR || ((kind_ == KIND_VMR9 || kind_ == KIND_VMR7) && mode_ == VMRMode_Renderless)) && total64 <= 256ull * 1024ull * 1024ull) {
-            next_raw_.assign(p, p + (size_t)total64);
+            fill_raw_.assign(p, p + (size_t)total64);
             next_raw_sub_ = sub;
             next_raw_stride_ = stride;
             next_raw_src_h_ = rows;
             next_raw_bottom_up_ = (!is_uyvy && b->biHeight > 0);
         }
-        next_start_ = next_end_ = 0;
-        next_time_valid_ = (s->GetTime(&next_start_, &next_end_) >= 0);
-        have_next_ = true;
+        give_next(s, fw, fh);
     }
     bool next_time_valid_ = false, frame_time_valid_ = false;
     void show_preroll(IMediaSample_ *) override { output(false); }
@@ -3289,8 +3310,8 @@ HRESULT BasicVideoImpl::GetSourcePosition(LONG *l, LONG *t, LONG *w, LONG *h)
 {
     if (!l || !t || !w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
-    tt::ScopedLock lk(r->frame_lock_);
-    *l = r->src_.left; *t = r->src_.top; *w = r->src_.right - r->src_.left; *h = r->src_.bottom - r->src_.top;
+    const RECT rc = tt::locked_copy(r->frame_lock_, r->src_);
+    *l = rc.left; *t = rc.top; *w = rc.right - rc.left; *h = rc.bottom - rc.top;
     return S_OK;
 }
 HRESULT BasicVideoImpl::SetDefaultSourcePosition()
@@ -3315,8 +3336,8 @@ HRESULT BasicVideoImpl::GetDestinationPosition(LONG *l, LONG *t, LONG *w, LONG *
     if (!l || !t || !w || !h) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     HWND hw = r->windowed() ? r->hwnd_ : r->clip_;
-    tt::ScopedLock lk(r->frame_lock_);
-    RECT rc = hw ? r->dest(hw) : r->dst_;
+    RECT rc;
+    { tt::ScopedLock lk(r->frame_lock_); rc = hw ? r->dest(hw) : r->dst_; }
     *l = rc.left; *t = rc.top; *w = rc.right - rc.left; *h = rc.bottom - rc.top;
     return S_OK;
 }
@@ -3355,7 +3376,8 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     if (r->kind_ == KIND_VR) {
         FILTER_STATE st;
         { tt::ScopedLock sl(r->lock_); st = r->state_; }
-        tt::ScopedLock lk(r->frame_lock_);
+        tt::UnwindLock lk(r->frame_lock_);   /* writes the program's memory */
+        tt::AppCall app;
         DWORD bpp = r->raw_bih_.biBitCount == 8 ? 1 : (r->raw_bih_.biBitCount == 16 || r->raw_bih_.biBitCount == 15) ? 2 : r->raw_bih_.biBitCount == 24 ? 3 : 4;
         uint64_t stride64 = ((uint64_t)(uint32_t)r->raw_bih_.biWidth * bpp + 3u) & ~3ull;
         uint64_t ah = (uint64_t)(uint32_t)(r->raw_bih_.biHeight < 0 ? -r->raw_bih_.biHeight : r->raw_bih_.biHeight);
@@ -3374,7 +3396,8 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
         *size = (LONG)need;
         return S_OK;
     }
-    tt::ScopedLock lk(r->frame_lock_);
+    tt::UnwindLock lk(r->frame_lock_);
+    tt::AppCall app;
     size_t need = r->dib_size();
     if (!image) { *size = (LONG)need; return S_OK; }
     if (r->frame_.empty()) return E_UNEXPECTED;
@@ -3456,13 +3479,12 @@ HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
 HRESULT FilterConfig::GetNumberOfStreams(DWORD *n)
 {
     if (!n) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
-    if (!r->streams_) { *n = 0; return VFW_E_VMR_NOT_IN_MIXER_MODE; }
-    *n = r->streams_;
-    return S_OK;
+    const DWORD c = tt::locked_copy(r->lock_, r->streams_);
+    *n = c;
+    return c ? S_OK : VFW_E_VMR_NOT_IN_MIXER_MODE;
 }
 HRESULT FilterConfig::SetRenderingPrefs(DWORD p) { tt::ScopedLock l(r->lock_); r->prefs_ = p; return S_OK; }
-HRESULT FilterConfig::GetRenderingPrefs(DWORD *p) { if (!p) return E_POINTER; tt::ScopedLock l(r->lock_); *p = r->prefs_; return S_OK; }
+HRESULT FilterConfig::GetRenderingPrefs(DWORD *p) { if (!p) return E_POINTER; *p = tt::locked_copy(r->lock_, r->prefs_); return S_OK; }
 HRESULT FilterConfig::SetRenderingMode(DWORD m)
 {
     if (m != VMRMode_Windowed && m != VMRMode_Windowless && m != VMRMode_Renderless) return E_INVALIDARG;
@@ -3476,24 +3498,26 @@ HRESULT FilterConfig::SetRenderingMode(DWORD m)
     if (m != VMRMode_Windowed) r->destroy_window();
     return S_OK;
 }
-HRESULT FilterConfig::GetRenderingMode(DWORD *m) { if (!m) return E_POINTER; tt::ScopedLock l(r->lock_); *m = r->mode_; return S_OK; }
+HRESULT FilterConfig::GetRenderingMode(DWORD *m) { if (!m) return E_POINTER; *m = tt::locked_copy(r->lock_, r->mode_); return S_OK; }
 
 /* ---- IVMRWindowlessControl(9) ---- */
 HRESULT WindowlessControl::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
 {
     if (!w || !h) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *w = r->w_;
-    *h = r->h_;
-    if (arw) *arw = r->arx_;
-    if (arh) *arh = r->ary_;
+    LONG cw, ch, cx, cy;
+    { tt::ScopedLock l(r->frame_lock_); cw = r->w_; ch = r->h_; cx = r->arx_; cy = r->ary_; }
+    *w = cw;
+    *h = ch;
+    if (arw) *arw = cx;
+    if (arh) *arh = cy;
     return S_OK;
 }
 HRESULT WindowlessControl::GetMinIdealVideoSize(LONG *w, LONG *h)
 {
     if (!w || !h) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *w = r->w_ ? 1 : 0; *h = r->h_ ? 1 : 0;
+    LONG cw, ch;
+    { tt::ScopedLock l(r->frame_lock_); cw = r->w_; ch = r->h_; }
+    *w = cw ? 1 : 0; *h = ch ? 1 : 0;
     return S_OK;
 }
 HRESULT WindowlessControl::GetMaxIdealVideoSize(LONG *w, LONG *h)
@@ -3505,6 +3529,9 @@ HRESULT WindowlessControl::GetMaxIdealVideoSize(LONG *w, LONG *h)
 HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
+    RECT s, d;
+    if (src) { s = *src; src = &s; }   /* read before the lock: a bad pointer raises in the caller */
+    if (dst) { d = *dst; dst = &d; }
     tt::ScopedLock l(r->frame_lock_);
     if (src) {
         if (src->left < 0 || src->top < 0 || src->right <= src->left || src->bottom <= src->top || (r->w_ && (src->right > r->w_ || src->bottom > r->h_))) return E_INVALIDARG;
@@ -3521,16 +3548,16 @@ HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
 HRESULT WindowlessControl::GetVideoPosition(RECT *src, RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    if (src) *src = r->src_;
-    if (dst) *dst = r->dst_;
+    RECT s, d;
+    { tt::ScopedLock l(r->frame_lock_); s = r->src_; d = r->dst_; }
+    if (src) *src = s;
+    if (dst) *dst = d;
     return S_OK;
 }
 HRESULT WindowlessControl::GetAspectRatioMode(DWORD *m)
 {
     if (!m) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *m = r->ar_mode_;
+    *m = tt::locked_copy(r->frame_lock_, r->ar_mode_);
     return S_OK;
 }
 HRESULT WindowlessControl::SetAspectRatioMode(DWORD m)
@@ -3560,11 +3587,15 @@ HRESULT WindowlessControl::RepaintVideo(HWND hwnd, HDC hdc)
 HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
 {
     if (!dib) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    if (r->frame_.empty()) { *dib = nullptr; return E_FAIL; }
-    BYTE *p = (BYTE *)co_alloc(r->dib_size());
-    if (!p) { *dib = nullptr; return E_OUTOFMEMORY; }
-    r->make_dib(p);
+    *dib = nullptr;
+    BYTE *p;
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        if (r->frame_.empty()) return E_FAIL;
+        p = (BYTE *)co_alloc(r->dib_size());
+        if (!p) return E_OUTOFMEMORY;
+        r->make_dib(p);
+    }
     *dib = p;
     return S_OK;
 }
@@ -3819,9 +3850,10 @@ HRESULT EvrService::GetService(const GUID &service, const GUID &iid, void **out)
 HRESULT EvrDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
 {
     if (!video && !ar) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    if (video) *video = { r->w_, r->h_ };
-    if (ar) *ar = { r->arx_, r->ary_ };
+    SIZE v, a;
+    { tt::ScopedLock l(r->frame_lock_); v = { r->w_, r->h_ }; a = { r->arx_, r->ary_ }; }
+    if (video) *video = v;
+    if (ar) *ar = a;
     return S_OK;
 }
 HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
@@ -3834,6 +3866,10 @@ HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
 HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
+    MFVideoNormalizedRect_ s;
+    RECT d;
+    if (src) { s = *src; src = &s; }   /* read before the lock: a bad pointer raises in the caller */
+    if (dst) { d = *dst; dst = &d; }
     tt::ScopedLock l(r->frame_lock_);
     if (src) {
         if (src->left < 0 || src->top < 0 || src->right > 1 || src->bottom > 1 || src->left >= src->right || src->top >= src->bottom) return E_INVALIDARG;
@@ -3850,11 +3886,16 @@ HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RE
 HRESULT EvrDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
 {
     if (!src || !dst) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    if (r->w_ && r->h_ && !r->src_default_)
-        *src = { (float)r->src_.left / r->w_, (float)r->src_.top / r->h_, (float)r->src_.right / r->w_, (float)r->src_.bottom / r->h_ };
-    else *src = { 0, 0, 1, 1 };
-    *dst = r->dst_;
+    MFVideoNormalizedRect_ s = { 0, 0, 1, 1 };
+    RECT d;
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        if (r->w_ && r->h_ && !r->src_default_)
+            s = { (float)r->src_.left / r->w_, (float)r->src_.top / r->h_, (float)r->src_.right / r->w_, (float)r->src_.bottom / r->h_ };
+        d = r->dst_;
+    }
+    *src = s;
+    *dst = d;
     return S_OK;
 }
 HRESULT EvrDisplay::SetAspectRatioMode(DWORD m)
@@ -3884,16 +3925,25 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     if (!bih || !dib || !size) return E_POINTER;
     *dib = nullptr; *size = 0;
     if (bih->biSize != sizeof *bih) return E_INVALIDARG;
-    tt::ScopedLock l(r->frame_lock_);
-    if (r->frame_.empty()) return E_FAIL;
-    BYTE *p = (BYTE *)co_alloc(r->dib_size());
-    if (!p) return E_OUTOFMEMORY;
-    r->make_dib(p);
-    memcpy(bih, p, sizeof *bih);
-    *size = (DWORD)(r->dib_size() - sizeof *bih);
-    memmove(p, p + sizeof *bih, *size);
+    BYTE *p;
+    BITMAPINFOHEADER_ head;
+    DWORD bytes;
+    LONGLONG start;
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        if (r->frame_.empty()) return E_FAIL;
+        p = (BYTE *)co_alloc(r->dib_size());
+        if (!p) return E_OUTOFMEMORY;
+        r->make_dib(p);
+        bytes = (DWORD)(r->dib_size() - sizeof head);
+        start = r->frame_start_;
+    }
+    memcpy(&head, p, sizeof head);
+    memmove(p, p + sizeof head, bytes);
+    *bih = head;
+    *size = bytes;
     *dib = p;
-    if (time) *time = r->frame_start_;
+    if (time) *time = start;
     return S_OK;
 }
 HRESULT EvrDisplay::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
@@ -3906,7 +3956,7 @@ HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
     r->streams_ = n;
     return S_OK;
 }
-HRESULT EvrConfig::GetNumberOfStreams(DWORD *n) { if (!n) return E_POINTER; tt::ScopedLock l(r->lock_); *n = r->streams_ ? r->streams_ : 1; return S_OK; }
+HRESULT EvrConfig::GetNumberOfStreams(DWORD *n) { if (!n) return E_POINTER; const DWORD c = tt::locked_copy(r->lock_, r->streams_); *n = c ? c : 1; return S_OK; }
 
 HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
 {
@@ -3917,8 +3967,7 @@ HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
 HRESULT EvrDisplay::GetRenderingPrefs(DWORD *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *f = r->evr_prefs_;
+    *f = tt::locked_copy(r->frame_lock_, r->evr_prefs_);
     return S_OK;
 }
 HRESULT EvrDisplay::SetFullscreen(BOOL f)
@@ -3930,8 +3979,7 @@ HRESULT EvrDisplay::SetFullscreen(BOOL f)
 HRESULT EvrDisplay::GetFullscreen(BOOL *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *f = r->evr_fullscreen_;
+    *f = tt::locked_copy(r->frame_lock_, r->evr_fullscreen_);
     return S_OK;
 }
 HRESULT EvrVideoRenderer::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
@@ -3991,9 +4039,13 @@ HRESULT OverlayImpl::GetDefaultColorKey(void *ck)
 HRESULT OverlayImpl::GetColorKey(void *ck)
 {
     if (!ck || !tt_mem_writable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    if (!r->overlay_ck_set_) return (HRESULT)0x8004023Bu /* VFW_E_NO_COLOR_KEY_SET */;
-    memcpy(ck, &r->overlay_ck_, sizeof(COLORKEY_r_));
+    COLORKEY_r_ cur;
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        if (!r->overlay_ck_set_) return (HRESULT)0x8004023Bu /* VFW_E_NO_COLOR_KEY_SET */;
+        cur = r->overlay_ck_;
+    }
+    memcpy(ck, &cur, sizeof cur);
     return S_OK;
 }
 HRESULT OverlayImpl::SetColorKey(void *ck)
@@ -4036,9 +4088,10 @@ HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
 HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
 {
     if (!src || !tt_mem_writable(src, sizeof(RECT)) || !dst || !tt_mem_writable(dst, sizeof(RECT))) return E_POINTER;
-    tt::ScopedLock l(r->frame_lock_);
-    *src = r->src_;
-    *dst = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_;
+    RECT s, d;
+    { tt::ScopedLock l(r->frame_lock_); s = r->src_; d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_; }
+    *src = s;
+    *dst = d;
     return S_OK;
 }
 HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
@@ -4083,7 +4136,7 @@ HRESULT MixerControl9::SetAlpha(DWORD id, float alpha)
 HRESULT MixerControl9::GetAlpha(DWORD id, float *alpha)
 {
     if (!alpha || !tt_mem_writable(alpha, sizeof(*alpha))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
+    tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     *alpha = r->mix_alpha_[id];
     return S_OK;
@@ -4098,7 +4151,7 @@ HRESULT MixerControl9::SetZOrder(DWORD id, DWORD z)
 HRESULT MixerControl9::GetZOrder(DWORD id, DWORD *z)
 {
     if (!z || !tt_mem_writable(z, sizeof(*z))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
+    tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     *z = r->mix_z_[id];
     return S_OK;
@@ -4106,7 +4159,7 @@ HRESULT MixerControl9::GetZOrder(DWORD id, DWORD *z)
 HRESULT MixerControl9::SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc)
 {
     if (!rc || !tt_mem_readable(rc, sizeof(*rc))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
+    tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     r->mix_rc_[id] = *rc;
     return S_OK;
@@ -4114,7 +4167,7 @@ HRESULT MixerControl9::SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc)
 HRESULT MixerControl9::GetOutputRect(DWORD id, VMR9NormalizedRect_ *rc)
 {
     if (!rc || !tt_mem_writable(rc, sizeof(*rc))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
+    tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     *rc = r->mix_rc_[id];
     return S_OK;
@@ -4123,16 +4176,14 @@ HRESULT MixerControl9::SetBackgroundClr(DWORD clr) { tt::ScopedLock l(r->lock_);
 HRESULT MixerControl9::GetBackgroundClr(DWORD *clr)
 {
     if (!clr || !tt_mem_writable(clr, sizeof(*clr))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
-    *clr = r->mix_bg_;
+    *clr = tt::locked_copy(r->lock_, r->mix_bg_);
     return S_OK;
 }
 HRESULT MixerControl9::SetMixingPrefs(DWORD prefs) { tt::ScopedLock l(r->lock_); r->mix_prefs_ = prefs; return S_OK; }
 HRESULT MixerControl9::GetMixingPrefs(DWORD *prefs)
 {
     if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
-    tt::ScopedLock l(r->lock_);
-    *prefs = r->mix_prefs_;
+    *prefs = tt::locked_copy(r->lock_, r->mix_prefs_);
     return S_OK;
 }
 HRESULT MixerControl9::SetProcAmpControl(DWORD id, void *ctrl)
@@ -4156,7 +4207,7 @@ HRESULT MixerControl9::GetProcAmpControl(DWORD id, void *ctrl)
     DWORD sz = 0;
     memcpy(&sz, ctrl, sizeof(sz));
     if (sz != sizeof(VMR9ProcAmpControl_r_)) return E_INVALIDARG;
-    tt::ScopedLock l(r->lock_);
+    tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     memcpy(ctrl, &r->procamp_[id], sizeof(VMR9ProcAmpControl_r_));
     return S_OK;
@@ -4186,8 +4237,7 @@ HRESULT MixerControl9::GetProcAmpControlRange(DWORD id, void *rng)
 HRESULT VideoRenderer::DDrawVideoStub::GetSwitches(DWORD *sw)
 {
     if (!sw || !tt_mem_writable(sw, sizeof(*sw))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *sw = r_->ddv_switches_;
+    *sw = tt::locked_copy(r_->lock_, r_->ddv_switches_);
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::SetSwitches(DWORD sw)
@@ -4285,8 +4335,7 @@ HRESULT VideoRenderer::DDrawVideoStub::UseScanLine(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::CanUseScanLine(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *v = r_->ddv_scanline_;
+    *v = tt::locked_copy(r_->lock_, r_->ddv_scanline_);
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::UseOverlayStretch(LONG v)
@@ -4299,8 +4348,7 @@ HRESULT VideoRenderer::DDrawVideoStub::UseOverlayStretch(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::CanUseOverlayStretch(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *v = r_->ddv_stretch_;
+    *v = tt::locked_copy(r_->lock_, r_->ddv_stretch_);
     return S_OK;
 }
 HRESULT VideoRenderer::DDrawVideoStub::UseWhenFullScreen(LONG v)
@@ -4313,34 +4361,29 @@ HRESULT VideoRenderer::DDrawVideoStub::UseWhenFullScreen(LONG v)
 HRESULT VideoRenderer::DDrawVideoStub::WillUseFullScreen(LONG *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *v = r_->ddv_fs_;
+    *v = tt::locked_copy(r_->lock_, r_->ddv_fs_);
     return S_OK;
 }
 
 HRESULT VideoRenderer::QualPropStub::get_FramesDroppedInRenderer(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->frame_lock_);
-    *v = r_->frames_dropped_;
+    *v = tt::locked_copy(r_->frame_lock_, r_->frames_dropped_);
     return S_OK;
 }
 HRESULT VideoRenderer::QualPropStub::get_FramesDrawn(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->frame_lock_);
-    *v = r_->frames_drawn_;
+    *v = tt::locked_copy(r_->frame_lock_, r_->frames_drawn_);
     return S_OK;
 }
 HRESULT VideoRenderer::QualPropStub::get_AvgFrameRate(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(r_->frame_lock_);
-    REFERENCE_TIME dt = r_->last_frame_ts_ - r_->first_frame_ts_;
-    if (r_->frames_drawn_ > 1 && dt > 0)
-        *v = (int)(((int64_t)(r_->frames_drawn_ - 1) * 1000000000LL) / dt); /* 100x fps */
-    else
-        *v = 0;
+    REFERENCE_TIME dt;
+    int drawn;
+    { tt::ScopedLock l(r_->frame_lock_); dt = r_->last_frame_ts_ - r_->first_frame_ts_; drawn = r_->frames_drawn_; }
+    *v = drawn > 1 && dt > 0 ? (int)(((int64_t)(drawn - 1) * 1000000000LL) / dt) : 0;   /* 100x fps */
     return S_OK;
 }
 HRESULT VideoRenderer::QualPropStub::get_Jitter(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
@@ -4386,8 +4429,7 @@ HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceMode(DWORD stream, GUID *mode
 {
     if (!mode || !tt_mem_writable(mode, sizeof(GUID))) return E_POINTER;
     if (stream >= 16) return E_INVALIDARG;
-    tt::ScopedLock l(r_->lock_);
-    *mode = r_->deint_mode_[stream];
+    *mode = tt::locked_copy(r_->lock_, r_->deint_mode_[stream]);
     return S_OK;
 }
 HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode)
@@ -4406,8 +4448,7 @@ HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode
 HRESULT VideoRenderer::VmrDeintStub::GetDeinterlacePrefs(DWORD *prefs)
 {
     if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *prefs = r_->deint_prefs_;
+    *prefs = tt::locked_copy(r_->lock_, r_->deint_prefs_);
     return S_OK;
 }
 HRESULT VideoRenderer::VmrDeintStub::SetDeinterlacePrefs(DWORD prefs)
@@ -4442,8 +4483,8 @@ HRESULT VideoRenderer::VmrBmpStub::GetAlphaBitmapParameters(void *bmp)
 {
     size_t sz = (r_->kind_ == KIND_VMR9) ? sizeof(VMR9AlphaBitmap_r_) : sizeof(VMRAlphaBitmap_r_);
     if (!bmp || !tt_mem_writable(bmp, sz)) return E_POINTER;
-    tt::ScopedLock l(r_->frame_lock_);
-    memcpy(bmp, &r_->alpha_bmp_, sz);
+    const auto cur = tt::locked_copy(r_->frame_lock_, r_->alpha_bmp_);
+    memcpy(bmp, &cur, sz);
     return S_OK;
 }
 
@@ -4531,8 +4572,7 @@ HRESULT VideoRenderer::VmrMon9Stub::SetMonitor(UINT dev)
 HRESULT VideoRenderer::VmrMon9Stub::GetMonitor(UINT *dev)
 {
     if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *dev = r_->mon9_dev_;
+    *dev = tt::locked_copy(r_->lock_, r_->mon9_dev_);
     return S_OK;
 }
 HRESULT VideoRenderer::VmrMon9Stub::SetDefaultMonitor(UINT dev)
@@ -4545,8 +4585,7 @@ HRESULT VideoRenderer::VmrMon9Stub::SetDefaultMonitor(UINT dev)
 HRESULT VideoRenderer::VmrMon9Stub::GetDefaultMonitor(UINT *dev)
 {
     if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
-    tt::ScopedLock l(r_->lock_);
-    *dev = r_->mon9_def_;
+    *dev = tt::locked_copy(r_->lock_, r_->mon9_def_);
     return S_OK;
 }
 HRESULT VideoRenderer::VmrMon9Stub::GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n)
@@ -4758,9 +4797,11 @@ public:
         {
             if (hwnd && !tt_mem_writable(hwnd, sizeof(*hwnd))) return E_POINTER;
             if (global && !tt_mem_writable(global, sizeof(*global))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            if (hwnd) *hwnd = r_->focus_hwnd_;
-            if (global) *global = r_->focus_global_;
+            HWND h;
+            BOOL gl;
+            { tt::ScopedLock l(r_->dev_lock_); h = r_->focus_hwnd_; gl = r_->focus_global_; }
+            if (hwnd) *hwnd = h;
+            if (global) *global = gl;
             return S_OK;
         }
     };
@@ -4774,66 +4815,62 @@ public:
             DWORD sz = 0;
             memcpy(&sz, p, sizeof(sz));
             if (sz != sizeof(DS3DBUFFER_r_)) return E_INVALIDARG;
-            tt::ScopedLock l(r_->dev_lock_);
-            memcpy(p, &r_->ds3d_params_, sizeof(DS3DBUFFER_r_));
+            const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_);
+            memcpy(p, &cur, sizeof(DS3DBUFFER_r_));
             return S_OK;
         }
         HRESULT WINAPI GetConeAngles(DWORD *in_a, DWORD *out_a) override
         {
             if ((in_a && !tt_mem_writable(in_a, sizeof(*in_a))) || (out_a && !tt_mem_writable(out_a, sizeof(*out_a)))) return E_POINTER;
             if (!in_a && !out_a) return E_INVALIDARG;
-            tt::ScopedLock l(r_->dev_lock_);
-            if (in_a) *in_a = r_->ds3d_params_.dwInsideConeAngle;
-            if (out_a) *out_a = r_->ds3d_params_.dwOutsideConeAngle;
+            const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_);
+            if (in_a) *in_a = cur.dwInsideConeAngle;
+            if (out_a) *out_a = cur.dwOutsideConeAngle;
             return S_OK;
         }
         HRESULT WINAPI GetConeOrientation(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            memcpy(v, &r_->ds3d_params_.vConeOrientation, sizeof(D3DVECTOR_r_));
+            const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vConeOrientation);
+            memcpy(v, &cur, sizeof(D3DVECTOR_r_));
             return S_OK;
         }
         HRESULT WINAPI GetConeOutsideVolume(LONG *vol) override
         {
             if (!vol || !tt_mem_writable(vol, sizeof(*vol))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            *vol = r_->ds3d_params_.lConeOutsideVolume;
+            *vol = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.lConeOutsideVolume);
             return S_OK;
         }
         HRESULT WINAPI GetMaxDistance(float *d) override
         {
             if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            *d = r_->ds3d_params_.flMaxDistance;
+            *d = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.flMaxDistance);
             return S_OK;
         }
         HRESULT WINAPI GetMinDistance(float *d) override
         {
             if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            *d = r_->ds3d_params_.flMinDistance;
+            *d = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.flMinDistance);
             return S_OK;
         }
         HRESULT WINAPI GetMode(DWORD *m) override
         {
             if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            *m = r_->ds3d_params_.dwMode;
+            *m = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.dwMode);
             return S_OK;
         }
         HRESULT WINAPI GetPosition(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            memcpy(v, &r_->ds3d_params_.vPosition, sizeof(D3DVECTOR_r_));
+            const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vPosition);
+            memcpy(v, &cur, sizeof(D3DVECTOR_r_));
             return S_OK;
         }
         HRESULT WINAPI GetVelocity(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
-            tt::ScopedLock l(r_->dev_lock_);
-            memcpy(v, &r_->ds3d_params_.vVelocity, sizeof(D3DVECTOR_r_));
+            const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vVelocity);
+            memcpy(v, &cur, sizeof(D3DVECTOR_r_));
             return S_OK;
         }
         HRESULT WINAPI SetAllParameters(const void *p, DWORD apply) override
@@ -5144,8 +5181,7 @@ public:
             DWORD k = n < space ? n : space;
             void *p1, *p2; DWORD n1, n2;
             if (buf_->Lock(write_, k, &p1, &n1, &p2, &n2, 0) < 0) return;
-            memcpy(p1, p, n1);
-            if (p2) memcpy(p2, p + n1, n2);
+            { tt::AppCall app; memcpy(p1, p, n1); if (p2) memcpy(p2, p + n1, n2); }   /* the program's sample: may raise */
             buf_->Unlock(p1, n1, p2, n2);
             write_ = (write_ + k) % size_; written_ += k; p += k; n -= k;
             /* silence after the data: a late sample or the end plays nothing old */
@@ -5165,7 +5201,7 @@ public:
         if (!h) return;
         memset(h, 0, sizeof *h);
         h->lpData = (char *)(h + 1);
-        memcpy(h->lpData, p, n);
+        { tt::AppCall app; memcpy(h->lpData, p, n); }   /* the program's sample: may raise */
         h->dwBufferLength = n;
         if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h) || mm_.waveOutWrite(wo_, h, sizeof *h)) { free(h); return; }
         hdrs_.push_back(h);
@@ -5177,7 +5213,7 @@ public:
         if (s->GetPointer(&p) < 0 || !p) return;
         LONG n = s->GetActualDataLength();
         if (n <= 0) return;
-        tt::ScopedLock l(dev_lock_);
+        tt::UnwindLock l(dev_lock_);
         if (buf_) write_ds(p, (DWORD)n);
         else if (wo_) write_wo(p, (DWORD)n);
     }

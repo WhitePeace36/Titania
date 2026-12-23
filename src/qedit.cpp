@@ -9,6 +9,7 @@
  */
 #include "dshow.h"
 #include "util/com_box.h"
+#include "util/unwind_lock.h"
 #include <new>
 
 struct ISampleGrabberCB_ : tt::IUnknown {
@@ -168,7 +169,7 @@ public:
         s->GetPointer(&p);
         LONG n = s->GetActualDataLength();
         if (buffer_ && p && n >= 0) {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             buf_.assign(p, p + n);
             have_ = true;
         }
@@ -395,13 +396,18 @@ HRESULT GrabberImpl::SetOneShot(BOOL one) { tt::ScopedLock l(g->lock_); g->one_s
 HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
 {
     if (!mt) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    mt_free(&g->want_);
-    return mt_copy(&g->want_, mt);
+    AM_MEDIA_TYPE nt = {};
+    HRESULT hr = mt_copy(&nt, mt);
+    {
+        tt::ScopedLock l(g->lock_);
+        std::swap(nt, g->want_);
+    }
+    mt_free(&nt);
+    return hr;
 }
 HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
 {
-    tt::ScopedLock l(g->lock_);
+    tt::UnwindLock l(g->lock_);
     if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;   /* before the pointer (Win11 26100) */
     if (!mt) return E_POINTER;
     return mt_copy(mt, &g->in_->mt_);
@@ -410,7 +416,7 @@ HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_);
 HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
 {
     if (!size) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
+    tt::UnwindLock l(g->lock_);
     if (!g->buffer_) return E_INVALIDARG;
     if (!g->have_) return VFW_E_WRONG_STATE;
     if (!buf) { *size = (LONG)g->buf_.size(); return S_OK; }

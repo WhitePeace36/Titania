@@ -991,6 +991,7 @@ public:
     /* the clock time the stream time `t` is due (state running), or -1 */
     REFERENCE_TIME stream_now();
     void wait_render();
+    static void render_unwound(void *self);
     bool wait_until(REFERENCE_TIME stream_t);   /* lock_ held; false: interrupted (stop, flush, pause) */
 };
 

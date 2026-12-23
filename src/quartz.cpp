@@ -24,6 +24,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/locked_copy.h"
 #include "util/unwind_lock.h"
 #include <optional>
 #include <deque>
@@ -475,9 +476,11 @@ public:
     /* IMediaControl::Run while a filter is still cueing: the graph is running, its filters stay paused until the
      * worker sees every filter cued and runs them (Windows) */
     bool run_pending_ = false, async_quit_ = false;
-    unsigned run_gen_ = 0;
+    unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
+    FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
+    std::vector<pthread_t> starters_;     /* the threads in start_filters() */
     HANDLE async_thread_ = nullptr;
-    pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for async_cond_ / run_pending_ / run_gen_ / async_quit_ */
+    pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for async_cond_ and the members above from run_pending_ on */
     pthread_cond_t async_cond_ = PTHREAD_COND_INITIALIZER;   /* with async_lock_ (non-recursive) */
     pthread_t async_tid_{};
     bool async_tid_set_ = false;
@@ -523,19 +526,20 @@ public:
     ~Graph()
     {
         HANDLE t;
+        cancel_run(State_Stopped);
+        wait_starts();
         {
             tt::ScopedLock l(lock_);
             {
                 tt::ScopedLock al(async_lock_);
                 async_quit_ = true;
-                if (run_pending_) { run_pending_ = false; run_gen_++; }
                 pthread_cond_broadcast(&async_cond_);
             }
             t = async_thread_;
             async_thread_ = nullptr;
         }
         thread_join(t);
-        if (state_ != State_Stopped) { cancel_run(); stop_filters(); set_state(State_Stopped); }
+        if (state_ != State_Stopped) { stop_filters(); set_state(State_Stopped); }
         { tt::ScopedLock el(ev_lock_); pthread_cond_broadcast(&ev_cond_); }
         /* break connections on both sides first: external filters may hold refs on our pins */
         for (auto &e : filters_) disconnect_all(e.f);
@@ -785,7 +789,7 @@ public:
         if (!name || !filter) return E_POINTER;
         FilterBox *found = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);
             for (auto &e : filters_) if (weq(e.name, name)) { found = e.box; if (found) found->pin(); break; }
         }
         if (!found) { *filter = nullptr; return VFW_E_NOT_FOUND; }
@@ -1598,7 +1602,7 @@ public:
         IBaseFilter_ *src = nullptr;
         HRESULT hr;
         {
-            tt::ScopedLock l(lock_);
+            tt::UnwindLock l(lock_);   /* calls the program's filters */
             if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             hr = AddSourceFilter(file, file, &src);
             if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
@@ -1830,8 +1834,9 @@ public:
                 clk->pin();
                 st = start_;
             }
-            cancel_run();
+            cancel_run(State_Paused);
         }
+        wait_starts();
         if (clk) {
             REFERENCE_TIME t = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
@@ -1873,18 +1878,97 @@ public:
         }
         return now + START_DELAY - ps;
     }
-    /* the filters run with stream time 0 at `start`, passed as given (IMediaFilter::Run(0) means 0) */
-    HRESULT start_filters(REFERENCE_TIME start)
+    /* the number of a new run, for start_filters() */
+    unsigned new_run()
+    {
+        tt::ScopedLock al(async_lock_);
+        want_ = State_Running;
+        run_pending_ = false;
+        return ++run_gen_;
+    }
+    /* Pause or Stop: ends a run that is still cueing or in the middle of its start. True: the filters ran. */
+    bool cancel_run(FILTER_STATE want)
+    {
+        tt::ScopedLock l(lock_);
+        tt::ScopedLock al(async_lock_);
+        const bool ran = state_ == State_Running && !run_pending_;
+        want_ = want;
+        run_pending_ = false;
+        run_gen_++;
+        pthread_cond_broadcast(&async_cond_);   /* get_state waits for the pending run to end */
+        return ran;
+    }
+    /* After cancel_run(): waits until no other thread is telling a filter to run, so that Pause and Stop come after it.
+     * Windows holds the graph's lock across both. The wait ends after a second, for a filter whose Run waits for this
+     * very thread: start_filters() then stops or pauses that filter itself. */
+    void wait_starts()
+    {
+        const REFERENCE_TIME deadline = now_100ns() + 10000000;
+        for (;;) {
+            {
+                tt::ScopedLock al(async_lock_);
+                if (!starting_elsewhere_locked() || now_100ns() >= deadline) return;
+                cond_wait_ms(&async_cond_, &async_lock_, 10);
+            }
+            /* the filter's Run can be sending a message to a window of this thread */
+            static const auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
+            uint64_t msg[8];
+            if (peek) peek(msg, nullptr, 0, 0, 0x0040u << 16 /* PM_NOREMOVE | PM_QS_SENDMESSAGE */);
+        }
+    }
+    /* another thread is in the middle of a start (async_lock_ held) */
+    bool starting_elsewhere_locked()
+    {
+        for (pthread_t t : starters_) if (pthread_equal(t, pthread_self())) return false;   /* called from a filter's Run */
+        return !starters_.empty();
+    }
+    static void start_over(void *self)
+    {
+        Graph *g = static_cast<Graph *>(self);
+        tt::ScopedLock al(g->async_lock_);
+        for (size_t i = g->starters_.size(); i--;)
+            if (pthread_equal(g->starters_[i], pthread_self())) { g->starters_.erase(g->starters_.begin() + (long)i); break; }
+        pthread_cond_broadcast(&g->async_cond_);
+    }
+    /* cancelled while `f` was told to run: it follows the call that cancelled the start. False: not cancelled. */
+    bool start_cancelled(unsigned gen, IBaseFilter_ *f)
+    {
+        FILTER_STATE want;
+        {
+            tt::ScopedLock al(async_lock_);
+            if (gen == run_gen_) return false;
+            want = want_;
+        }
+        if (f && want == State_Stopped) f->Stop();
+        else if (f && want == State_Paused) f->Pause();
+        return true;
+    }
+    /* the filters run with stream time 0 at `start`, passed as given (IMediaFilter::Run(0) means 0); `gen` from
+     * new_run(): a Pause or Stop after it wins */
+    HRESULT start_filters(REFERENCE_TIME start, unsigned gen)
     {
         {
             tt::ScopedLock l(lock_);
+            tt::ScopedLock al(async_lock_);
+            if (gen != run_gen_) return S_OK;
+            run_pending_ = false;
             start_ = start;
+            starters_.push_back(pthread_self());
         }
+        HRESULT hr;
+        { tt_unwind_entry u(this, start_over); hr = run_filters(start, gen); }
+        start_over(this);
+        return hr;
+    }
+    HRESULT run_filters(REFERENCE_TIME start, unsigned gen)
+    {
         HRESULT ret = S_OK;
         {
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) {
+                if (start_cancelled(gen, nullptr)) return S_OK;
                 HRESULT hr = b->f->Run(start);
+                if (start_cancelled(gen, b->f)) return S_OK;
                 if (hr < 0) {
                     stop_filters();
                     tt::ScopedLock l(lock_);
@@ -1907,12 +1991,6 @@ public:
             if (hr == VFW_S_STATE_INTERMEDIATE) waiting = true;
         }
         return !waiting;
-    }
-    /* wakes get_state waiting for the pending run to end */
-    void cancel_run()
-    {
-        tt::ScopedLock al(async_lock_);
-        if (run_pending_) { run_pending_ = false; run_gen_++; pthread_cond_broadcast(&async_cond_); }
     }
     static void async_run_main(void *p)
     {
@@ -1942,19 +2020,7 @@ public:
             bool cued = all_cued(fs, 10);
             for (auto *b : boxes) b->unpin();
             if (cued) {
-                bool start = false;
-                {
-                    tt::ScopedLock al(g->async_lock_);
-                    if (g->run_pending_ && gen == g->run_gen_) {
-                        g->run_pending_ = false;
-                        start = true;
-                    }
-                }
-                if (start) {
-                    g->start_filters(g->default_start());
-                    tt::ScopedLock al(g->async_lock_);
-                    pthread_cond_broadcast(&g->async_cond_);   /* get_state waits for this */
-                }
+                g->start_filters(g->default_start(), gen);
             } else {
                 tt::ScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
@@ -1962,7 +2028,7 @@ public:
             }
         }
     }
-    HRESULT schedule_run()
+    HRESULT schedule_run(unsigned gen)
     {
         bool have_thread = false;
         {
@@ -1970,11 +2036,10 @@ public:
             if (!async_thread_) async_thread_ = thread_start(async_run_main, this);
             have_thread = (async_thread_ != nullptr);
         }
-        if (!have_thread) return start_filters(default_start());   /* no worker: run at once */
+        if (!have_thread) return start_filters(default_start(), gen);   /* no worker: run at once */
         {
             tt::ScopedLock al(async_lock_);
-            run_pending_ = true;
-            run_gen_++;
+            if (gen == run_gen_) run_pending_ = true;
             pthread_cond_broadcast(&async_cond_);
         }
         return S_FALSE;
@@ -1991,9 +2056,11 @@ public:
         HRESULT ret = S_OK;
         if (was_stopped && (ret = pause()) < 0) return ret;
         begin_running();
+        unsigned gen;
         {
             tt::ScopedLock l(lock_);
             set_state(State_Running);
+            gen = new_run();
         }
         bool cued = false;
         {
@@ -2005,8 +2072,8 @@ public:
             for (auto *b : boxes.v) fs.push_back(b->f);
             cued = all_cued(fs, 0);
         }
-        if (!cued) return schedule_run();
-        HRESULT hr = start_filters(default_start());
+        if (!cued) return schedule_run(gen);
+        HRESULT hr = start_filters(default_start(), gen);
         return hr == S_OK ? ret : hr;
     }
     /* IMediaFilter::Run: the filters run at once, from stopped without a pause (Windows) */
@@ -2015,17 +2082,18 @@ public:
         bool was_stopped = false;
         {
             tt::ScopedLock l(lock_);
-            if (running_now()) return S_OK;
-            cancel_run();   /* still cueing after IMediaControl::Run: start the filters now */
+            if (running_now()) return S_OK;   /* still cueing after IMediaControl::Run: start the filters now */
             was_stopped = (state_ == State_Stopped);
         }
         if (was_stopped) prepare_from_stopped();
         begin_running();
+        unsigned gen;
         {
             tt::ScopedLock l(lock_);
             set_state(State_Running);
+            gen = new_run();
         }
-        return start_filters(start);
+        return start_filters(start, gen);
     }
     HRESULT stop_filters()
     {
@@ -2041,16 +2109,12 @@ public:
     /* to stopped: running filters pause first, downstream first */
     HRESULT halt()
     {
-        bool was_running = false;
-        {
-            tt::ScopedLock l(lock_);
-            was_running = running_now();
-        }
+        const bool was_running = cancel_run(State_Stopped);
+        wait_starts();
         if (was_running) {
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) b->f->Pause();
         }
-        cancel_run();
         return stop_filters();
     }
     HRESULT stop()
@@ -2080,7 +2144,7 @@ public:
         if (ms) {
             tt::ScopedLock al(async_lock_);
             bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
-            while (!on_async && run_pending_) {
+            while (!on_async && (run_pending_ || starting_elsewhere_locked())) {
                 REFERENCE_TIME n = now_100ns();
                 if (ms != 0xFFFFFFFF && n >= deadline) break;
                 cond_wait_ms(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
@@ -2413,8 +2477,7 @@ HRESULT MediaEvent::SetNotifyFlags(LONG flags)
 HRESULT MediaEvent::GetNotifyFlags(LONG *flags)
 {
     if (!flags) return E_POINTER;
-    tt::ScopedLock l(g->ev_lock_);
-    *flags = g->notify_flags_;
+    *flags = tt::locked_copy(g->ev_lock_, g->notify_flags_);
     return S_OK;
 }
 
@@ -2443,15 +2506,13 @@ HRESULT Seeking::CheckCapabilities(DWORD *caps)
 HRESULT Seeking::GetTimeFormat(GUID *fmt)
 {
     if (!fmt || !tt_mem_writable(fmt, sizeof(*fmt))) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    *fmt = g->time_format_;
+    *fmt = tt::locked_copy(g->lock_, g->time_format_);
     return S_OK;
 }
 HRESULT Seeking::IsUsingTimeFormat(const GUID *fmt)
 {
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    return *fmt == g->time_format_ ? S_OK : S_FALSE;
+    return *fmt == tt::locked_copy(g->lock_, g->time_format_) ? S_OK : S_FALSE;
 }
 HRESULT Seeking::IsFormatSupported(const GUID *fmt)
 {
@@ -2543,7 +2604,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
     REFERENCE_TIME start_t = 0, pause_st = 0;
     ComBoxQ *clk = nullptr;
     {
-        tt::ScopedLock l(g->lock_);
+        tt::UnwindLock l(g->lock_);
         if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
         pos = g->seg_start_;
         rate = g->rate_;
@@ -2744,8 +2805,7 @@ HRESULT Seeking::GetRate(double *rate)
 {
     if (!rate) return null_arg_fault(1);
     if (!tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    *rate = g->rate_;
+    *rate = tt::locked_copy(g->lock_, g->rate_);
     return S_OK;
 }
 
@@ -2823,8 +2883,7 @@ HRESULT VideoWindow::get_FullScreenMode(LONG *v)
     IVideoWindow_ *vw = find_iface<IVideoWindow_>(g, IID_IVideoWindow);
     if (!vw) return E_NOINTERFACE;
     vw->Release();
-    tt::ScopedLock l(g->lock_);
-    *v = g->fs_.active ? -1 : 0;
+    *v = in_fs() ? -1 : 0;
     return S_OK;
 }
 HRESULT VideoWindow::put_FullScreenMode(LONG v)
@@ -3018,7 +3077,6 @@ HRESULT GraphObjectWithSite::GetSite(const GUID &riid, void **ppvSite)
 HRESULT GraphVersionImpl::QueryVersion(LONG *pVersion)
 {
     if (!pVersion) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
     *pVersion = __atomic_load_n(&g->version_, __ATOMIC_ACQUIRE);
     return S_OK;
 }
@@ -3410,7 +3468,7 @@ HRESULT GraphConfigImpl::RemoveFilterFromCache(IBaseFilter_ *pFilter)
 HRESULT GraphConfigImpl::GetStartTime(REFERENCE_TIME *prtStart)
 {
     if (!prtStart || !tt_mem_writable(prtStart, sizeof(*prtStart))) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
+    tt::UnwindLock l(g->lock_);
     if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
     *prtStart = g->start_;
     return S_OK;
@@ -3463,7 +3521,7 @@ HRESULT GraphConfigImpl::GetFilterFlags(IBaseFilter_ *pFilter, DWORD *pdwFlags)
     if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
     if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
     *pdwFlags = 0;
-    tt::ScopedLock l(g->lock_);
+    tt::UnwindLock l(g->lock_);
     Entry *e = g->find(pFilter);
     if (!e) return VFW_E_NOT_IN_GRAPH;
     *pdwFlags = e->flags;

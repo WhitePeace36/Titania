@@ -19,6 +19,8 @@
 #include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/file_url.h"
+#include "util/locked_copy.h"
+#include "util/unwind_lock.h"
 #include <deque>
 
 namespace ds {
@@ -364,13 +366,12 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
         if (timeout != 0xFFFFFFFF && n >= deadline) break;
         cond_wait_ms(&f->io_cond_, &f->io_lock_, timeout == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
     }
-    HRESULT hr;
-    if (!f->done_.empty()) {
-        *s = f->done_.front().first; *user = f->done_.front().second;
-        f->done_.pop_front();
-        hr = f->flushing_ ? VFW_E_WRONG_STATE : S_OK;
-    } else hr = f->flushing_ ? VFW_E_WRONG_STATE : VFW_E_TIMEOUT;
+    const bool got = !f->done_.empty();
+    std::pair<IMediaSample_ *, DWORD_PTR> d{ nullptr, 0 };
+    if (got) { d = f->done_.front(); f->done_.pop_front(); }
+    HRESULT hr = f->flushing_ ? VFW_E_WRONG_STATE : got ? S_OK : VFW_E_TIMEOUT;
     pthread_mutex_unlock(&f->io_lock_);
+    if (got) { *s = d.first; *user = d.second; }
     return hr;
 }
 HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
@@ -400,10 +401,12 @@ HRESULT AsyncReader::Length(LONGLONG *total, LONGLONG *avail)
 {
     if (!total || !avail) return E_POINTER;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
-    tt::ScopedLock l(f->io_lock_);
-    if (!f->file_) return E_UNEXPECTED;
     LONGLONG n = 0;
-    w32.GetFileSizeEx(f->file_, &n);
+    {
+        tt::ScopedLock l(f->io_lock_);
+        if (!f->file_) return E_UNEXPECTED;
+        w32.GetFileSizeEx(f->file_, &n);
+    }
     *total = *avail = n;
     return S_OK;
 }
@@ -1225,7 +1228,7 @@ HRESULT SplitSeeking::QueryInterface(const GUID &iid, void **out) { return s_->Q
 ULONG SplitSeeking::AddRef() { return s_->AddRef(); }
 ULONG SplitSeeking::Release() { return s_->Release(); }
 HRESULT SplitSeeking::GetDuration(LONGLONG *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = s_->duration_; return S_OK; }
-HRESULT SplitSeeking::GetStopPosition(LONGLONG *st) { if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER; tt::ScopedLock l(s_->lock_); *st = s_->stop_; return S_OK; }
+HRESULT SplitSeeking::GetStopPosition(LONGLONG *st) { if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER; *st = tt::locked_copy(s_->lock_, s_->stop_); return S_OK; }
 HRESULT SplitSeeking::GetCurrentPosition(LONGLONG *c)
 {
     if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
@@ -1242,7 +1245,7 @@ HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWOR
 {
     DWORD cp = cf & AM_SEEKING_PositioningBitsMask, sp = sf & AM_SEEKING_PositioningBitsMask;
     if ((cp && !cur) || (sp && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
-    tt::ScopedLock l(s_->lock_);
+    tt::UnwindLock l(s_->lock_);   /* restart() flushes the filters downstream */
     LONGLONG nc = s_->start_, ns = s_->stop_;
     if (cp == AM_SEEKING_AbsolutePositioning) nc = *cur;
     else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + *cur;
@@ -1269,7 +1272,7 @@ HRESULT SplitSeeking::SetRate(double r)
     s_->rate_ = r;
     return S_OK;
 }
-HRESULT SplitSeeking::GetRate(double *r) { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; tt::ScopedLock l(s_->lock_); *r = s_->rate_; return S_OK; }
+HRESULT SplitSeeking::GetRate(double *r) { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; *r = tt::locked_copy(s_->lock_, s_->rate_); return S_OK; }
 
 } // namespace
 

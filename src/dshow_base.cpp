@@ -1342,7 +1342,7 @@ HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
     if (!id || !pin) return E_POINTER;
     BasePin *found = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         for (BasePin *p : pins_)
             if (weq(p->id_, id)) { found = p; break; }
     }
@@ -1357,7 +1357,7 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
     size_t stripe = ((uintptr_t)this >> 6) & 63u;
     IFilterGraph_ *g = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         wcopy(info->achName, 128, name_);
         g = graph_;
         if (g) __atomic_add_fetch(&g_graph_qfi_inflight[stripe].count, 1, __ATOMIC_ACQ_REL);
@@ -1371,6 +1371,8 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 }
 HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 {
+    WCHAR nm[128];
+    wcopy(nm, 128, name);   /* the program's string: before anything changes */
     IMediaEventSink_ *sink = nullptr;
     if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
     bool had_prev = false, had_prev_sink = false;
@@ -1382,7 +1384,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
         had_prev_sink = (sink_ != nullptr && sink_ != sink);
         sink_ = sink;
         pthread_mutex_unlock(&sink_lock_);
-        wcopy(name_, 128, name);
+        wcopy(name_, 128, nm);
     }
     auto wait_inflight = [](auto *counter) {
         unsigned spins = 0;
@@ -1424,7 +1426,7 @@ HRESULT WINAPI PassThruSeeking::GetCurrentPosition(LONGLONG *c)
 {
     if (renderer_ && renderer_->track_current_position()) {
         if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-        tt::ScopedLock l(renderer_->lock_);
+        tt::UnwindLock l(renderer_->lock_);
         if (renderer_->have_cur_time_) {
             *c = renderer_->cur_sample_start_;
             return S_OK;
@@ -1655,6 +1657,15 @@ bool Renderer::wait_until(REFERENCE_TIME t)
         cond_wait_ms((DWORD)(ms > 10 ? 10 : ms));
     }
 }
+/* An exception left show_preroll() or render() (a bad sample, the program's presenter): the render is over, or the
+ * next Stop or flush waited for it for good */
+void Renderer::render_unwound(void *self)
+{
+    Renderer *r = (Renderer *)self;
+    tt::ScopedLock l(r->lock_);
+    r->rendering_ = false;
+    r->cond_broadcast();
+}
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 {
     REFERENCE_TIME st = 0, en = 0;
@@ -1682,7 +1693,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
             }
         }
     }
-    if (do_preroll) show_preroll(s);
+    if (do_preroll) { tt_unwind_entry u(this, render_unwound); show_preroll(s); }
     {
         tt::UnwindLock l(lock_);
         if (do_preroll) { rendering_ = false; cond_broadcast(); }
@@ -1703,7 +1714,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
         }
         rendering_ = true;
     }
-    render(s);
+    { tt_unwind_entry u(this, render_unwound); render(s); }
     {
         tt::ScopedLock l(lock_);
         rendering_ = false;
@@ -1732,8 +1743,14 @@ HRESULT Renderer::end_of_stream(InputPin *)
 void Renderer::deliver_eos()
 {
     if (state_ != State_Running || !eos_ || flushing_ || complete_sent_) { pthread_mutex_unlock(&lock_); return; }
-    REFERENCE_TIME due = eos_due_time();
-    if (clock_ && due > 0 && due > stream_now()) {
+    REFERENCE_TIME due;
+    bool later;
+    {
+        tt_unwind_entry u(&lock_, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); });   /* the program's clock */
+        due = eos_due_time();
+        later = clock_ && due > 0 && due > stream_now();
+    }
+    if (later) {
         HANDLE old_th = eos_thread_; eos_thread_ = nullptr;
         unsigned gen = ++eos_gen_;
         auto *ctx = new (std::nothrow) EosWaitCtx{ this, gen, due };
