@@ -1848,7 +1848,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         for (Watch &w : watched) for (int64_t x : w.next) wake = std::min(wake, x);
         for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
         int ms = running.empty() ? (int)std::max<int64_t>(0, wake - now) * 1000 : 100;
-        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2 * look));
+        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, idle ? look : 2 * look));   /* (its looks are one apart once no program is left) */
         if (pr > 0) {
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);

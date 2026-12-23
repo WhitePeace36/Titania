@@ -117,6 +117,20 @@ print("%s/svc-%x-%x-%016x.lock" % (sys.argv[1], st.st_dev, st.st_ino, h))' "$XDG
             for f in "$XDG_RUNTIME_DIR"/titania-*/prefix-live.lock; do flock -s "$f" sleep 8 & done
             sleep 5; t down; wait   # (a program starts the hosts that ended again)
             [ "$(hosts)" = "$h" ] || { echo "FAIL: the session's hosts ended while a program was loading"; ok=0; } ;;
+        end)    # in real time, without tasksched/test-fast: the hosts of a session end at the third look after its last program, the looks a
+                # second apart. The Schedule service, which the last program starts, looks 2, 3 and 4 s after its start (bug:
+                # after 2, 4 and 6 s)
+            t sched
+            a=$(date +%s%N); K=$(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null | xargs -r grep -lzxF "TITANIA_PREFIX=$P" 2>/dev/null | tr -dc '0-9\n')
+            b=$(sed 's/.*) //' "/proc/$K/stat" | cut -d' ' -f20)   # hundredths of a second since the boot
+            [ -e "$P/tasksched/test-fast" ] && { echo "FAIL: the looks are not a second apart"; ok=0; }
+            flock -n "$P/tasksched/engine.lock" true && { echo "FAIL: the Schedule service does not run"; ok=0; }
+            for l in "$P/services/explorer.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || { echo "FAIL: $l"; ok=0; }; done; h=$((($(date +%s%N) - a) / 1000000))
+            flock -w 20 "$P/tasksched/engine.lock" true; e=$((($(cut -d" " -f1 /proc/uptime | tr -d .) - b) * 10))
+            echo "the hosts end $h ms after the last program, the Schedule service $e ms after its start"
+            [ $h -ge 1900 ] && [ $h -lt 4000 ] || { echo "FAIL: the hosts end after $h ms, not at the third look (2 to 3 s)"; ok=0; }
+            [ $e -ge 3900 ] && [ $e -lt 5000 ] || { echo "FAIL: the Schedule service ends after $e ms, not at its third look without a program (4 s)"; ok=0; }
+            $T --kill-prefix "$P" ;;
         *) t $part ;;
         esac
     done
