@@ -23,9 +23,11 @@ static volatile LONG fails;
 
 /* ---- server: a thread per connection, keep-alive unless the path is /close; /stall never sends its whole body.
  * /echo answers with the request's cookies, /ck?<cookie> too and sets that cookie; /rel?<cookie> sets it and redirects
- * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1; /loop redirects to itself ---- */
+ * to /echo, /hop?<cookie> to the peer server's /echo on 127.0.0.1; /loop redirects to itself;
+ * /held?<cookie> is /ck, but signals held_in and answers only after held_go ---- */
 typedef struct { SOCKET lst; USHORT port, peer; volatile LONG stop, open, accepted, cookies; } server_t;
 typedef struct { server_t *sv; SOCKET s; } conn_t;
+static HANDLE held_in, held_go;
 
 static DWORD WINAPI conn_proc(LPVOID p)
 {
@@ -43,8 +45,12 @@ static DWORD WINAPI conn_proc(LPVOID p)
         }
         char set[128] = "", to[64] = "";
         const char *ck = strstr(req, "\r\nCookie: ");
-        BOOL hop = !strncmp(req, "GET /hop?", 9), rel = !strncmp(req, "GET /rel?", 9);
-        if (hop || rel || !strncmp(req, "GET /ck?", 8) || !strncmp(req, "GET /echo", 9)) {
+        BOOL hop = !strncmp(req, "GET /hop?", 9), rel = !strncmp(req, "GET /rel?", 9), held = !strncmp(req, "GET /held?", 10);
+        if (held) {
+            SetEvent(held_in);
+            CHECK(WaitForSingleObject(held_go, 20000) == WAIT_OBJECT_0, "held request never released");
+        }
+        if (hop || rel || held || !strncmp(req, "GET /ck?", 8) || !strncmp(req, "GET /echo", 9)) {
             int k = ck ? (int)strcspn(ck += 10, "\r") : 0;
             if (strncmp(req, "GET /echo", 9))   /* '&' separates several cookies */
                 for (const char *q = strchr(req, '?'); *q != ' '; q += 1 + strcspn(q + 1, "& "))
@@ -129,6 +135,7 @@ static HINTERNET (WINAPI *i_open_url)(HINTERNET, LPCSTR, LPCSTR, DWORD, DWORD, D
 static BOOL (WINAPI *i_read)(HINTERNET, LPVOID, DWORD, LPDWORD);
 static BOOL (WINAPI *i_close)(HINTERNET);
 static BOOL (WINAPI *i_set_cookie)(LPCSTR, LPCSTR, LPCSTR);
+static BOOL (WINAPI *i_get_cookie)(LPCSTR, LPCSTR, LPSTR, LPDWORD);
 
 typedef struct { HINTERNET ses, con; USHORT port; BOOL inet, mix; int count; } client_t;
 
@@ -226,6 +233,74 @@ static DWORD WINAPI writer_proc(LPVOID p)
     return 0;
 }
 
+/* a request the server holds while the session's cookies change; its answer may change only the cookie it names */
+typedef struct { const client_t *c; const char *host; USHORT port; const char *path; HANDLE t; } held_t;
+static DWORD WINAPI held_proc(LPVOID p)
+{
+    const held_t *h = (const held_t *)p;
+    char out[4096];
+    fetch(h->c, h->host, h->port, h->path, out, sizeof out);
+    return 0;
+}
+static void hold(held_t *h, const client_t *c, const char *host, USHORT port, const char *path)
+{
+    h->c = c; h->host = host; h->port = port; h->path = path;
+    h->t = CreateThread(NULL, 0, held_proc, h, 0, NULL);
+    CHECK(h->t && WaitForSingleObject(held_in, 20000) == WAIT_OBJECT_0, "%s never arrived", path);
+}
+static void release(held_t *h)
+{
+    SetEvent(held_go);
+    CHECK(WaitForSingleObject(h->t, 20000) == WAIT_OBJECT_0, "held request hangs");
+    CloseHandle(h->t);
+}
+/* Bug: a Set-Cookie also wrote back the other cookies of that name, as they were before the request went out */
+static void stale_cookies(const client_t *c, server_t *sv)
+{
+    static const char *ip = "127.0.0.1";
+    char out[4096];
+    held_t h;
+    /* a: replaced meanwhile on another path */
+    fetch(c, ip, sv->port, "/ck?Sa=old2;path=/echo/a2", out, sizeof out);
+    hold(&h, c, ip, sv->port, "/held?Sa=one;path=/echo/a1");
+    fetch(c, ip, sv->port, "/ck?Sa=new2;path=/echo/a2", out, sizeof out);
+    release(&h);
+    fetch(c, ip, sv->port, "/echo/a2/x", out, sizeof out);
+    CHECK(has_ck(out, "Sa=new2") && count_ck(out, "Sa=") == 1, "case a: another path's newer cookie: '%s'", out);
+    fetch(c, ip, sv->port, "/echo/a1/x", out, sizeof out);
+    CHECK(has_ck(out, "Sa=one") && count_ck(out, "Sa=") == 1, "case a: the answer's own cookie: '%s'", out);
+    /* b: deleted meanwhile on another path */
+    fetch(c, ip, sv->port, "/ck?Sb=old2;path=/echo/b2", out, sizeof out);
+    hold(&h, c, ip, sv->port, "/held?Sb=one;path=/echo/b1");
+    fetch(c, ip, sv->port, "/ck?Sb=;path=/echo/b2;max-age=0", out, sizeof out);
+    release(&h);
+    fetch(c, ip, sv->port, "/echo/b2/x", out, sizeof out);
+    CHECK(!count_ck(out, "Sb="), "case b: a deleted cookie is back: '%s'", out);
+    /* c: renewed meanwhile, and the request's own copy expires before the answer (real expiry, whole seconds) */
+    fetch(c, ip, sv->port, "/ck?Sc=old2;path=/echo/c2;max-age=1", out, sizeof out);
+    hold(&h, c, ip, sv->port, "/held?Sc=one;path=/echo/c1");
+    fetch(c, ip, sv->port, "/ck?Sc=new2;path=/echo/c2;max-age=1000", out, sizeof out);
+    Sleep(2200);
+    release(&h);
+    fetch(c, ip, sv->port, "/echo/c2/x", out, sizeof out);
+    CHECK(has_ck(out, "Sc=new2"), "case c: a renewed cookie is gone: '%s'", out);
+    if (c->inet) {   /* d: set by the program meanwhile */
+        DWORD n = sizeof out;
+        fetch(c, ip, sv->port, "/ck?Sd=old2;path=/echo/d2", out, sizeof out);
+        hold(&h, c, ip, sv->port, "/held?Sd=one;path=/echo/d1");
+        CHECK(i_set_cookie("http://127.0.0.1/echo/d2/x", NULL, "Sd=new2; path=/echo/d2"), "case d: InternetSetCookie gle=%lu", GetLastError());
+        release(&h);
+        CHECK(i_get_cookie("http://127.0.0.1/echo/d2/x", NULL, out, &n) && has_ck(out, "Sd=new2") && count_ck(out, "Sd=") == 1, "case d: the program's cookie: '%s'", out);
+    }
+    /* the same value again: the last answer wins over a deletion in between */
+    fetch(c, ip, sv->port, "/ck?Se=1;path=/echo", out, sizeof out);
+    hold(&h, c, ip, sv->port, "/held?Se=1;path=/echo");
+    fetch(c, ip, sv->port, "/ck?Se=;path=/echo;max-age=0", out, sizeof out);
+    release(&h);
+    fetch(c, ip, sv->port, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "Se=1"), "same value set again: '%s'", out);
+}
+
 /* which hosts get a cookie, with real host names: this server is their proxy */
 static void cookie_domains(BOOL inet, server_t *sv)
 {
@@ -250,6 +325,14 @@ static void cookie_domains(BOOL inet, server_t *sv)
     fetch(&c, "a.t1440.test", http, "/ck?all=;domain=t1440.test;max-age=0&bad=1;domain=other.test", out, sizeof out);
     fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "all=") && has_ck(out, "own=1"), "deleted by a sibling host, sent '%s'", out);
+    /* a host-only and a domain cookie of one name: the held answer changes the first, another one the second */
+    held_t h;
+    fetch(&c, "www.t1440.test", http, "/ck?v=h1&v=d1;domain=t1440.test", out, sizeof out);
+    hold(&h, &c, "www.t1440.test", http, "/held?v=h2");
+    fetch(&c, "www.t1440.test", http, "/ck?v=d2;domain=t1440.test", out, sizeof out);
+    release(&h);
+    fetch(&c, "www.t1440.test", http, "/echo", out, sizeof out);
+    CHECK(has_ck(out, "v=h2") && has_ck(out, "v=d2") && count_ck(out, "v=") == 2, "host-only and domain cookie: '%s'", out);
     fetch(&c, "other.test", http, "/echo", out, sizeof out);
     CHECK(!count_ck(out, "bad="), "cookie set for another domain '%s'", out);
     if (inet) i_close(c.ses); else WinHttpCloseHandle(c.ses);
@@ -300,6 +383,25 @@ static void cookies(BOOL inet, server_t *sv, server_t *sv2)
     CHECK(!count_ck(out, "p="), "cookie of another path sent '%s'", out);
     fetch(&c, "127.0.0.1", sv->port, "/echo/sub/x", out, sizeof out);
     CHECK(has_ck(out, "p=1") && has_ck(out, "h=ip"), "cookie of this path not sent '%s'", out);
+
+    stale_cookies(&c, sv);
+
+    if (!inet) {   /* a request with the program's own Cookie header keeps its connection too */
+        HINTERNET con = WinHttpConnect(c.ses, L"127.0.0.1", ntohs(sv2->port), 0);
+        accepted(sv2);
+        for (int i = 0; i < 5; i++) {
+            DWORD n = 0;
+            HINTERNET r = WinHttpOpenRequest(con, L"GET", L"/echo", NULL, NULL, NULL, 0);
+            BOOL ok = WinHttpSendRequest(r, L"Cookie: mine=1", (DWORD)-1, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && WinHttpReadData(r, out, sizeof out - 1, &n);
+            out[ok ? n : 0] = 0;
+            CHECK(ok && has_ck(out, "mine=1") && has_ck(out, "h=ip"), "own Cookie header sent '%s' gle=%lu", out, GetLastError());
+            while (ok && n && WinHttpReadData(r, out, sizeof out, &n)) { }
+            WinHttpCloseHandle(r);
+        }
+        a = accepted(sv2);
+        CHECK(a == 1, "own Cookie header: %ld connections for 5 sequential requests", a);
+        WinHttpCloseHandle(con);
+    }
 
     if (inet) {   /* cookies the program sets, more than one libcurl handle takes as header lines (50) */
         for (int i = 0; i < 60; i++) { sprintf(ck, "m%02d=1", i); CHECK(i_set_cookie("http://127.0.0.1/", NULL, ck), "InternetSetCookie gle=%lu", GetLastError()); }
@@ -397,12 +499,14 @@ int main(void)
     i_read = (void *)GetProcAddress(m, "InternetReadFile");
     i_close = (void *)GetProcAddress(m, "InternetCloseHandle");
     i_set_cookie = (void *)GetProcAddress(m, "InternetSetCookieA");
+    i_get_cookie = (void *)GetProcAddress(m, "InternetGetCookieA");
+    held_in = CreateEventW(NULL, FALSE, FALSE, NULL); held_go = CreateEventW(NULL, FALSE, FALSE, NULL);
 
     run(FALSE, &sv[0], &sv[1]);
     cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
     send_then_fail(&sv[0]);
-    CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie, "wininet exports");
-    if (i_open && i_open_url && i_read && i_close && i_set_cookie) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
+    CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie, "wininet exports");
+    if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); }
 
     for (int i = 0; i < 2; i++) {
         sv[i].stop = 1;

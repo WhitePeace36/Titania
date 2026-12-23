@@ -837,6 +837,8 @@ struct xfer {
     curl_slist *ck_base = nullptr;   /* h's cookies before the next Set-Cookie line */
     ~xfer() { cu.slist_free_all(ck_base); }
 };
+/* the expiry of a cookie jar_load copied (no server sets it): what lacks it later came from this transfer's answers */
+constexpr long long CK_LOADED = 0x7FFFFFFFFFF1;
 /* before a request goes out: the session's cookies into the transfer's own cookie engine, which picks the ones to send.
  * Loading costs libcurl O(n^2), so cookies of other domains stay out where the host is surely the one libcurl compares:
  * not with the program's own Host header or a name or address that libcurl normalizes first. */
@@ -848,48 +850,52 @@ void jar_load(xfer *x, const char *url)
     bool all = host.empty() || (!isalpha((unsigned char)host[dot == std::string::npos ? 0 : dot + 1]) && inet_pton(AF_INET, host.c_str(), &v4) != 1) ||
                host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") != std::string::npos ||
                std::any_of(x->r->headers.begin(), x->r->headers.end(), [](const auto &kv) { return ieq(kv.first, "Host"); });
-    cu.slist_free_all(x->ck_base);
-    x->ck_base = nullptr;
+    cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
+    time_t now = time(nullptr);
+    jar_cookie c;
     pthread_mutex_lock(&x->sh->jar_mu);
     for (const curl_slist *l = jar_lines(x->sh); l; l = l->next) {
         const char *dom = l->data + (strncmp(l->data, "#HttpOnly_", 10) ? 0 : 10);
         dom += *dom == '.';
         size_t n = strcspn(dom, "\t"), hn = host.size();
-        if (all || (hn >= n && !strncasecmp(host.c_str() + hn - n, dom, n) && (hn == n || host[hn - n - 1] == '.')))
-            if (curl_slist *k = cu.slist_append(x->ck_base, l->data)) x->ck_base = k;
+        if (!all && (hn < n || strncasecmp(host.c_str() + hn - n, dom, n) || (hn != n && host[hn - n - 1] != '.'))) continue;
+        if (!parse_jar_line(l->data, c) || (c.expires && c.expires < now)) continue;
+        c.expires = CK_LOADED;
+        cu.easy_setopt(x->h, CURLOPT_COOKIELIST, jar_line(c).c_str());
     }
     pthread_mutex_unlock(&x->sh->jar_mu);
-    cu.easy_setopt(x->h, CURLOPT_COOKIELIST, "ALL");
-    cookies_add(x->h, x->ck_base);
+    cu.slist_free_all(x->ck_base);
+    x->ck_base = nullptr;
+    cu.easy_getinfo(x->h, CURLINFO_COOKIELIST, &x->ck_base);
 }
-/* on a Set-Cookie line, which libcurl has just applied to the transfer's own cookies: the same change to the session's.
- * The other cookies here may be out of date by now, so only this name, and for other hosts only what changed. */
-void jar_store(xfer *x, const char *url, const std::string &set_cookie)
+/* on a Set-Cookie line, which libcurl has just applied to the transfer's own cookies: only what it changed goes to the
+ * session's cookies, never a loaded copy, which may be out of date by now.
+ * shortcut: a line deleting a cookie the session got only after this request went out is not seen (libcurl lists no
+ * expired cookies); parse the line's attributes here if a program depends on it. */
+void jar_store(xfer *x)
 {
-    std::string name = trim(set_cookie.substr(0, set_cookie.find_first_of("=;"))), host = url_host(url, nullptr, nullptr);
     curl_slist *list = nullptr;
     cu.easy_getinfo(x->h, CURLINFO_COOKIELIST, &list);
-    std::vector<jar_cookie> now;
-    jar_cookie c;
+    time_t now = time(nullptr);
+    jar_cookie c, k;
     auto in = [](const curl_slist *l, const char *line) {
         while (l && strcmp(l->data, line)) l = l->next;
         return l != nullptr;
     };
     pthread_mutex_lock(&x->sh->jar_mu);
-    if (jar_handle(x->sh)) {
-        for (curl_slist *l = list; l; l = l->next) {
-            if (!parse_jar_line(l->data, c) || c.name != name) continue;
-            now.push_back(c);
-            if ((domain_covers(c.domain, host) || !in(x->ck_base, l->data)) && !in(jar_lines(x->sh), l->data)) jar_put(x->sh, l->data);
-        }
-        for (curl_slist *b = x->ck_base; b; b = b->next) {   /* gone: the line had expired; libcurl may not list it then */
-            if (!parse_jar_line(b->data, c) || c.name != name ||
-                std::any_of(now.begin(), now.end(), [&](const jar_cookie &n) { return n.domain == c.domain && n.path == c.path; })) continue;
-            c.expires = 1;
-            jar_put(x->sh, jar_line(c).c_str());
-        }
-        x->sh->httponly_dirty.store(true, std::memory_order_release);
+    for (curl_slist *b = x->ck_base; b; b = b->next) {   /* gone: deleted, unless it was this transfer's and ran out */
+        if (in(list, b->data) || !parse_jar_line(b->data, c) || (c.expires != CK_LOADED && c.expires && c.expires <= now)) continue;
+        bool there = false;
+        for (curl_slist *l = list; l && !there; l = l->next)
+            there = parse_jar_line(l->data, k) && k.name == c.name && k.path == c.path && k.domain == c.domain && k.subdomains == c.subdomains;
+        if (there) continue;
+        c.expires = 1;
+        jar_put(x->sh, jar_line(c).c_str());
     }
+    for (curl_slist *l = list; l; l = l->next)
+        if (!in(x->ck_base, l->data) && parse_jar_line(l->data, c) && c.expires != CK_LOADED && !in(jar_lines(x->sh), l->data))
+            jar_put(x->sh, l->data);
+    x->sh->httponly_dirty.store(true, std::memory_order_release);
     pthread_mutex_unlock(&x->sh->jar_mu);
     cu.slist_free_all(x->ck_base);
     x->ck_base = list;
@@ -1013,7 +1019,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         if (!sc_val.empty()) {
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
-            if (((xfer *)u)->jar_enabled) jar_store((xfer *)u, eff ? eff : r->url.c_str(), sc_val);
+            if (((xfer *)u)->jar_enabled) jar_store((xfer *)u);
             else tt_http_set_cookie(((xfer *)u)->sh, eff ? eff : r->url.c_str(), sc_val.c_str(), true);
         }
         return len;
@@ -1383,7 +1389,7 @@ void transfer_one(tt_http_req *r)
     for (auto &kv : r->headers) if (ieq(kv.first, "Cookie")) { has_app_ck_hdr = true; break; }
     bool lax = !r->verify || r->ignore_cert;
     bool manual_ck = has_app_ck_hdr && r->cookies && sh;
-    tt_http_share_box *box = (sh && !manual_ck) ? share_box_for(sh, trust_gen) : nullptr;
+    tt_http_share_box *box = sh ? share_box_for(sh, trust_gen) : nullptr;
     bool strict_shared = !lax && box && box->sh;
     bool poolable = strict_shared && r->cookies && !r->websocket && !manual_ck;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
