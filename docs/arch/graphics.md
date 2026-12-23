@@ -479,11 +479,18 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   copy it (the dirty rectangles) to a front texture and compose the targets showing the swapchain on
   the presenting thread, with its sync interval. With a D3D12 command queue (VKD3D-Proton) the buffers
   are resources of ours on the queue's device; a present copies the current one on the program's queue
-  into a window swapchain of that queue on the showing target's window (translations only, opaque;
-  remade when the format changes): Godot 4.4/4.5's D3D12 driver has no other path. One D3D12 swapchain
+  into a window swapchain of that queue on the showing target's window (translations only; transparent if the swapchain is
+  premultiplied, an IGNORE one is opaque in the whole window; remade when the format changes): Godot 4.4/4.5's D3D12 driver has no other path. One D3D12 swapchain
   per target and nothing else in that target: a second one, or D3D11 content beside it, makes a second
   swapchain on the same window (each presents into its own subsurface, the latest on top). A visual takes only these swapchains as content (a
   window's swapchain is refused).
+- What a tree leaves transparent shows what is below its window, as on Windows (documented at `CreateTargetForHwnd`: the
+  tree lies on the window's own pixels, those on the parent's): the target's swapchain then has alpha. DXGI cannot ask for
+  that (Win32 surfaces offer opaque only, also here), so `tt_vk_blend_next` marks the surface DXVK or VKD3D-Proton makes
+  inside `CreateSwapChainForHwnd`: a local swapchain becomes `PRE_MULTIPLIED`, one in another process's window gets dmabufs
+  of the format with alpha. While something opaque covers the whole window the swapchain is an opaque one, as before (no
+  blending, direct scan-out): changed to alpha at once, back after 30 such frames or at a resize. The alpha mode
+  UNSPECIFIED means IGNORE. (Bug: the round corners of a launcher's web view were black. `tests/test_dcomp_alpha_1440.cpp`)
 - One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting
   or resizing the same target waits for the first present (0.5 s at most, then the presenting thread
   composes for it); `DXGI_PRESENT_DO_NOT_WAIT` gets `DXGI_ERROR_WAS_STILL_DRAWING` instead. Composing

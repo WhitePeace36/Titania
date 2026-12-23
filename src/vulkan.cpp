@@ -1074,13 +1074,20 @@ typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
 /* wls: the wl_surface of a Wayland surface (the window's content subsurface, a sibling, or a WS_CHILD subsurface) */
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; struct tt_wl_child *child; uint32_t min_w, min_h, max_w, max_h; } surfaces[256];
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; struct tt_wl_child *child; uint32_t min_w, min_h, max_w, max_h; bool blend; } surfaces[256];
 static int surfaces_live = 0;
+/* dcomp.cpp: the surface this thread makes next for h shows what is below its transparent pixels (a DirectComposition
+ * tree does, a swapchain on a window never: programs are only offered VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR). DXVK makes the
+ * surface inside CreateSwapChainForHwnd, and destroys and makes it again on the same thread when it was lost: the
+ * destroy sets this again. NULL: none. */
+static __thread HWND blend_next;
+void tt_vk_blend_next(HWND h) { blend_next = h; }
 /* false: the table is full (the caller destroys the surface: untracked, its Wayland surface would leak for good) */
-static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0 }; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
+static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0, h && h == blend_next }; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
 static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; if (child) *child = surfaces[i].child; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
+static bool surface_blends(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) return e.blend; return false; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it or a child uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h)
@@ -1112,7 +1119,7 @@ void tt_vk_window_destroyed(HWND hwnd)
     if (changed) tt_wl_flush();
 }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
-static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; surfaces[i] = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); break; } pthread_mutex_unlock(&vk_lock); }
+static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; if (surfaces[i].blend) blend_next = surfaces[i].hwnd; surfaces[i] = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); break; } pthread_mutex_unlock(&vk_lock); }
 /* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
  * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
  * dead HWND, then report it lost to capability queries and refuse swapchains on it */
@@ -4342,7 +4349,7 @@ static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateIn
     tt_relay_dump(24);
 }
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
-static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller)
+static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out, const void *caller, bool blend)
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
     void *wls = NULL; HWND hwnd = NULL; struct tt_wl_child *child = NULL;
@@ -4385,6 +4392,11 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         if (local_ci.imageExtent.height == 0) local_ci.imageExtent.height = min_h ? min_h : 1u;
         pass_ci = &local_ci;
     }
+    if (blend) {
+        if (pass_ci == ci) local_ci = *ci;
+        local_ci.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        pass_ci = &local_ci;
+    }
     VkResult r;
     { vk_nosuspend ns; r = real_cs(dev, pass_ci, NULL, out); }
     if (slot) {
@@ -4395,7 +4407,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     if (r == VK_SUCCESS && wls) {
         tt_window *top = vk_top_level(tt_window_get(hwnd));
         tt_wl_window *ww = top ? __atomic_load_n(&top->wl, __ATOMIC_ACQUIRE) : NULL;
-        if (ww) tt_wl_vulkan_set_opaque(ww, wls, ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+        if (ww) tt_wl_vulkan_set_opaque(ww, wls, pass_ci->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     }
     if (__builtin_expect(tt_debug, 0)) {   /* a recreation loop shows as a stream of these: the extent against the window's client size and state */
         tt_window *w = tt_window_get(hwnd);
@@ -5520,16 +5532,23 @@ bool sync_wait(rswap *r, int timeout_ms)
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
 {
     (void)a;
+    bool blend = surface_blends(ci->surface);
     if (!surface_is_remote(ci->surface)) {
         const void *caller = __builtin_return_address(0);
-        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller); }
-        return wsi_create_swapchain(dev, ci, out, caller);
+        if (blend) {   /* (the driver's own list: ours says opaque only) */
+            VkSurfaceCapabilitiesKHR caps = {};
+            dev_ref d = dev_of(dev);
+            blend = d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
+                    (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+        }
+        if (rswap_ref old = rswap_of(ci->oldSwapchain, dev)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller, blend); }
+        return wsi_create_swapchain(dev, ci, out, caller, blend);
     }
     if (ci->minImageCount > 64u) return VK_ERROR_OUT_OF_HOST_MEMORY;
     dev_ref d = dev_of(dev);
     if (!d || !d->ok) { tt_log("vulkan: presenting into another process's window needs dmabuf export and sync-fd import (missing on this device)\n"); return VK_ERROR_INITIALIZATION_FAILED; }
     HWND hwnd = surface_hwnd(ci->surface);
-    uint32_t drm = drm_format(ci->imageFormat, ci->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+    uint32_t drm = drm_format(ci->imageFormat, blend || ci->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
     if (!drm) { TT_TRACE("remote swapchain: format %d has no dmabuf equivalent\n", ci->imageFormat); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     tt_xwin_info info;
     int sock = tt_xwin_channel(hwnd, &info);
@@ -5553,6 +5572,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
         if (n < (ssize_t)offsetof(tt_xp_formats, f) || f->op != XP_FORMATS) { free(f); rswap_free(r, dev); return VK_ERROR_SURFACE_LOST_KHR; }
         if (f->count > (n - offsetof(tt_xp_formats, f)) / sizeof f->f[0]) f->count = (uint32_t)((n - offsetof(tt_xp_formats, f)) / sizeof f->f[0]);
         mods.resize(tt_xp_pick_modifiers(f, drm, ours.data(), (uint32_t)ours.size(), mods.data(), &nscan));
+        if (mods.empty() && blend) {   /* a compositor without this format's alpha: opaque is better than nothing */
+            r->drm = drm = drm_format(ci->imageFormat, false);
+            mods.resize(ours.size());
+            mods.resize(tt_xp_pick_modifiers(f, drm, ours.data(), (uint32_t)ours.size(), mods.data(), &nscan));
+        }
         owner_sync = (f->flags & XPF_SYNCOBJ) != 0;
         free(f);
     }

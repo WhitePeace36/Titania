@@ -181,7 +181,7 @@ int tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *sca
     tt_wl_unlock();
     return n;
 }
-struct dmabuf_rel { void (*cb)(void *); void *data; };
+struct dmabuf_rel { void (*cb)(void *); void *data; bool alpha; };   /* alpha: the format has one */
 static void dmabuf_release(void *d, struct wl_buffer *b) { (void)b; dmabuf_rel *r = (dmabuf_rel *)d; r->cb(r->data); }
 static const struct wl_buffer_listener dmabuf_buffer_listener = { dmabuf_release };
 struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
@@ -205,7 +205,7 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
     struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
     zwp_linux_buffer_params_v1_destroy(p);
     /* listener data is freed via tt_wl_defer_delete when tt_wl_buffer_destroy runs */
-    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, (format & 0xFF) == 'A' /* AR24, AB24, AB30 ... */ });
     tt_wl_unlock();
     flush();
     return b;
@@ -298,6 +298,21 @@ static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
     delete r;
 }
 static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
+/* b (from tt_wl_dmabuf_create or tt_wl_shm_create) is about to be attached to s. The first one with alpha after opaque ones
+ * would keep being drawn opaque (see declare_opaque, wayland_surface.cpp): an opaque region, declared for the buffer still
+ * there and taken back with the new one, makes the compositor look again. *opaque: what s has. Under tt_wl_lock. */
+static void before_attach(struct wl_surface *s, bool *opaque, struct wl_buffer *b)
+{
+    bool was = *opaque;
+    *opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
+    if (!was || *opaque) return;
+    struct wl_region *r = wl_compositor_create_region(wl.compositor);
+    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_opaque_region(s, r);
+    wl_region_destroy(r);
+    wl_surface_commit(s);
+    wl_surface_set_opaque_region(s, NULL);
+}
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
     if (!wl.ok || !b) return false;
@@ -312,6 +327,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
     if (on && ww->local_presenters > 0) on = false;
     if (on) {
         ensure_vk_surface(ww);
+        before_attach(ww->vk_surface, &ww->remote_opaque, b);
         own_tearing(ww, true);
         if (sync) {
             if (!ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
@@ -355,7 +371,7 @@ struct tt_wl_embed {
     int ox, oy;                         /* plus the letterboxed client area's offset (aspect-fit content) */
     int px, py;                         /* the subsurface position sent last */
     struct wl_buffer *buf; int bw, bh;  /* attached now */
-    bool placed, mapped;
+    bool placed, mapped, opaque;        /* opaque: the buffer attached last has no alpha */
     bool keep, kept;                    /* the attached frame is a swapchain's / it is kept while unmapped (embed_unmap) */
     unsigned reshown;                   /* kept frames shown again (test hook) */
     unsigned gen;                       /* subsurfaces made for it: a new one goes on top of its siblings */
@@ -547,6 +563,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     tt_wl_lock();
     int obw = e->bw, obh = e->bh;
     bool was = e->mapped;
+    before_attach(e->surface, &e->opaque, b);   /* (first: the viewport embed_view sets is the new buffer's) */
     e->buf = b; e->bw = bw; e->bh = bh;
     bool on = embed_view(e);
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
@@ -606,7 +623,7 @@ struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t fo
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, stride * h);
     struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, format);
     wl_shm_pool_destroy(pool);
-    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, format == WL_SHM_FORMAT_ARGB8888 });
     tt_wl_unlock();
     flush();
     return b;

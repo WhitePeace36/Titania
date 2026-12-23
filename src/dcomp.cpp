@@ -24,7 +24,8 @@
  * compose until the next Commit shows; the pixels of surfaces are not part of it (EndDraw's are shown by any
  * compose). Transforms (matrices and objects, 2D and 3D, dcomp_xform.inc) and offsets, rectangle clips (an
  * upright one is a scissor, round corners and rotated ones are cut in the shader, Cut), opacity of whole subtrees (Layer),
- * premultiplied alpha, the visual order of AddVisual; copies where they suffice, quads drawn otherwise. Animated properties
+ * premultiplied alpha, the visual order of AddVisual; copies where they suffice, quads drawn otherwise. Where a tree leaves
+ * its window transparent, what is below shows (Target::alpha). Animated properties
  * (dcomp_anim.h) are evaluated for the frame composed; while something moves, a thread of our own composes it frame by
  * frame (dcomp_animator.inc, also on why that is safe). A visual is flat in 3D, and so is what its parent sees of it
  * (DCOMPOSITION_DEPTH_MODE_TREE): projected quads. Not done: filter effects, visuals that share a 3D space.
@@ -48,6 +49,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+void tt_vk_blend_next(HWND h);   /* vulkan.cpp */
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
 constexpr HRESULT DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED = (HRESULT)0x88980801;
@@ -621,7 +623,8 @@ void compose_showing(SwapChain *sc, UINT sync, bool nowait);
 /* a composition swapchain of a D3D12 command queue (VKD3D-Proton): its buffers are resources of ours on the
  * queue's device; a present copies the current one, on the program's queue, into a window swapchain (made through
  * dxgi.dll for that queue: VKD3D-Proton's) on the window of the target that shows it, at the visual's offset
- * (translations only; opaque: a window swapchain has no alpha). Godot 4.4/4.5's D3D12 driver needs it (it has no
+ * (translations only; transparent only if the swapchain is premultiplied: a copy cannot make an IGNORE one's alpha 1, so
+ * that one is opaque in the whole window). Godot 4.4/4.5's D3D12 driver needs it (it has no
  * other path once DirectComposition is there; H2 regression of topic 107). Limit: one D3D12 swapchain per target and
  * nothing else in it (a second window swapchain on the same HWND is refused or takes the surface) */
 struct D12 {
@@ -631,6 +634,8 @@ struct D12 {
     uint32_t sent_cs_gen = 0, sent_hdr_gen = 0;
 };
 void d12_free(D12 *d);
+/* a swapchain of ours on a window goes: the surface this thread makes next is not ours (vulkan.cpp) */
+void rel_chain(void *chain) { rel(chain); tt_vk_blend_next(NULL); }
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags);
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags);
 bool shown_busy(SwapChain *sc);
@@ -1064,7 +1069,7 @@ void d12_free(D12 *d)
     d12_wait(d, d->fv);
     for (void *b : d->bufs) rel(b);
     for (void *a : d->alloc) rel(a);
-    rel(d->list); rel(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
+    rel(d->list); rel_chain(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
     if (d->ev) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(d->ev);
     delete d;
 }
@@ -1123,7 +1128,7 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
     if ((d->flags & 0x40) && !sc->waitable) { sc->Release(); return E_OUTOFMEMORY; }
     sc->publish();
     *out = static_cast<IDXGISwapChain4_ *>(sc);
-    TT_TRACE("dcomp: composition swapchain %p %ux%u format %u\n", (void *)sc, d->w, d->h, d->format);
+    TT_TRACE("dcomp: composition swapchain %p %ux%u format %u alpha mode %u\n", (void *)sc, d->w, d->h, d->format, d->alpha);
     return S_OK;
 }
 /* our entry in the factory class's vtable of the loaded dxgi.dll (once per process; the vtable is the class's,
@@ -1660,6 +1665,7 @@ struct TargetJunk {
     void release()
     {
         for (void **o : { &rtv, &bb, &chain, &chain_dev, &adev }) { rel(*o); *o = NULL; }
+        tt_vk_blend_next(NULL);   /* (as rel_chain) */
         if (latency) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency); latency = NULL; }
         if (pipe) { pipe_free(pipe); pipe = NULL; }
         scene = Scene();
@@ -1679,6 +1685,11 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
     void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
+    /* alpha: chain is one whose transparent pixels show what is below the tree (the window's own pixels, its parent, the
+     * desktop), as on Windows. While something opaque covers the whole window it is an opaque one: that costs the
+     * compositor no blending, and it can put it on a plane. covered: composes in a row that would do with an opaque
+     * one; at cover_after a new one is made (twice as many after each change back, for trees that keep changing) */
+    bool alpha = false; UINT covered = 0, cover_after = 30;
     Scene scene;
     uint64_t scene_gen = 0, composed_gen = 0;   /* core->gen of the Commit that made scene; scene_gen when last composed */
     /* one compose + present of chain at a time, in order (review 107 R-M2): set under the lock when compose hands the
@@ -2045,7 +2056,7 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         } else if (!n.content_handle) {
             Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && f->drawing) *busy = true;
-            else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
+            else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha != 1 /* PREMULTIPLIED; UNSPECIFIED means IGNORE */; w = f->w; h = f->h; }
         }
         if (tex && d && (!*dev || *dev == d)) {
             if (!*dev) { *dev = d; ref(d); }
@@ -2212,9 +2223,10 @@ bool client_size(Target *t, UINT *cw, UINT *ch)
     return *cw && *ch;
 }
 /* A swapchain on t's window, made with dev; NULL: none, now (one that failed is tried again after half a second or at
- * another size: not at every compose). want: for the animator (*latency: its frame-latency waitable object, NULL: none).
+ * another size: not at every compose). want: for the animator (*latency: its frame-latency waitable object, NULL: none);
+ * alpha: see Target::alpha.
  * Under the lock, or with t busy (presenting) */
-void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, HANDLE *latency)
+void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, bool alpha, HANDLE *latency)
 {
     *latency = NULL;
     if (t->failed && cw == t->fail_w && ch == t->fail_h && (int64_t)tt_qpc_100ns() < t->retry) return NULL;
@@ -2223,7 +2235,9 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, HANDLE *laten
     if (dxgi) vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter)(dxgi, &adapter);
     if (adapter) vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent)(adapter, &IID_IDXGIFactory2, &factory);
     SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
+    tt_vk_blend_next(alpha ? t->hwnd : NULL);   /* (DXGI has no alpha mode for a window's swapchain) */
     HRESULT hr = factory ? vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd)(factory, dev, t->hwnd, &d, NULL, NULL, &chain) : E_FAIL;
+    tt_vk_blend_next(NULL);
     rel(factory); rel(adapter); rel(dxgi);
     if (hr < 0 || !chain) {
         if (!t->failed) TT_TRACE("dcomp: no swapchain on window %p (%ux%u): %#x; tried again every half second\n", t->hwnd, cw, ch, (unsigned)hr);
@@ -2238,23 +2252,42 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, HANDLE *laten
             *latency = vf<HANDLE (WINAPI *)(void *)>(sc2, SC2_GetFrameLatencyWaitableObject)(sc2);
         rel(sc2);
     }
-    TT_TRACE("dcomp: composing into window %p (%ux%u)%s\n", t->hwnd, cw, ch, want ? " for the animator" : "");
+    TT_TRACE("dcomp: composing into window %p (%ux%u)%s%s\n", t->hwnd, cw, ch, alpha ? " with alpha" : "", want ? " for the animator" : "");
     return chain;
 }
+/* one of the items hides all that is below a target of w x h: opaque, upright, not clipped, over every pixel's centre */
+bool covers(const std::vector<Item> &items, UINT w, UINT h)
+{
+    for (const Item &it : items) {
+        const auto &m = it.m.m;
+        if (!it.opaque || it.opacity < 1 || it.layer >= 0 || it.ncuts || m[0][1] != 0 || m[1][0] != 0 || !is_affine(it.m)) continue;
+        float x0 = m[2][0], y0 = m[2][1], x1 = x0 + m[0][0] * (float)it.w, y1 = y0 + m[1][1] * (float)it.h;
+        if (std::min(x0, x1) <= 0.25f && std::min(y0, y1) <= 0.25f && std::max(x0, x1) >= (float)w - 0.25f && std::max(y0, y1) >= (float)h - 0.25f &&
+            it.cut.left <= 0 && it.cut.top <= 0 && it.cut.right >= (LONG)w && it.cut.bottom >= (LONG)h) return true;
+    }
+    return false;
+}
 /* Off-lock (caller holds Ctx and t->presenting == true). Mutates chain/cw/ch/latency under brief Lock. */
-bool target_chain(Target *t, void *dev, bool want)
+bool target_chain(Target *t, void *dev, bool want, const std::vector<Item> &items)
 {
     UINT cw, ch;
     if (!client_size(t, &cw, &ch)) return false;
-    if (t->chain_dev && t->chain_dev != dev) {
+    bool alpha = !covers(items, cw, ch), other = t->chain_dev && t->chain_dev != dev;
+    t->covered = alpha ? 0 : t->covered + 1;
+    if (t->chain && !other && t->alpha != alpha) {
+        if (alpha) t->cover_after = std::min(t->cover_after * 2, 1u << 20);
+        else if (t->covered < t->cover_after && cw == t->cw && ch == t->ch) alpha = true;   /* (not yet) */
+    }
+    if (other || (t->chain && t->alpha != alpha)) {
         TargetJunk junk;
         {
             Lock l;
             t->drop_chain(&junk);
-            if (t->pipe) { junk.pipe = t->pipe; t->pipe = NULL; }
+            if (other && t->pipe) { junk.pipe = t->pipe; t->pipe = NULL; }
         }
         junk.release();
     }
+    t->alpha = alpha;
     /* Once the animator may present it, a new chain: a frame-latency waitable object, which the animator waits on before it
      * enters the program's context, and a third buffer, so its present in there waits neither for the GPU nor for a
      * buffer. New, so that the count starts right (each present adds one, and before nobody took them); only then,
@@ -2262,7 +2295,7 @@ bool target_chain(Target *t, void *dev, bool want)
      * time. The animator switches outside the program's context (animator_switch); until then the old chain stays. */
     if (!t->chain) {
         HANDLE latency = NULL;
-        void *chain = new_chain(t, dev, cw, ch, want, &latency);
+        void *chain = new_chain(t, dev, cw, ch, want, alpha, &latency);
         if (!chain) return false;
         ref(dev);
         void *old_dev = NULL;
@@ -2394,7 +2427,7 @@ void *layer_switch(Target *t, void *ctx, const std::vector<Cut> &cuts, std::vect
     while (n) layer_open(t, ctx, layers[(size_t)path[--n]]);
     return target(to);
 }
-/* the items into t's swapchain buffer (cleared to black); runs off dcomp::lock with t->presenting == true */
+/* the items into t's swapchain buffer (cleared); runs off dcomp::lock with t->presenting == true */
 void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items, const std::vector<Cut> &cuts, std::vector<Layer> &layers)
 {
     if (!layers.empty()) fold_layers(layers, items);
@@ -2407,9 +2440,10 @@ void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items, const
         UINT iw = std::min(it.w, d.w), ih = std::min(it.h, d.h);
         RECT r = isect(isect(it.cut, target), bounds(it.m, { 0, 0, (float)iw, (float)ih }));
         if (r.right <= r.left || r.bottom <= r.top) continue;
-        /* a copy where it is the same: whole pixels, no scale, opaque (or on the black at the bottom), BGRA as the
-         * target; other formats are sampled (review 107 L6) */
-        if (plain(it) && !it.ncuts && it.opacity >= 1 && (it.opaque || n == 0) && is_bgra(d.format) && it.layer < 0 && layer < 0) {   /* the bottom item lies on opaque black: a copy is the blend */
+        /* a copy where it is the same: whole pixels, no scale, opaque (or on nothing, at the bottom), BGRA as the
+         * target; other formats are sampled (review 107 L6). A target with alpha needs an opaque item's alpha to be 1,
+         * which only drawing makes it. */
+        if (plain(it) && !it.ncuts && it.opacity >= 1 && (it.opaque ? !t->alpha : n == 0) && is_bgra(d.format) && it.layer < 0 && layer < 0) {
             if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); prev = NULL; }
             LONG x = (LONG)it.m.m[2][0], y = (LONG)it.m.m[2][1];
             Box b = { (UINT)(r.left - x), (UINT)(r.top - y), 0, (UINT)(r.right - x), (UINT)(r.bottom - y), 1 };
@@ -2452,10 +2486,10 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
         t->presenting = true;
         t->by_animator = is_animator;
         pthread_mutex_unlock(&lock);
-        bool chain_ok = target_chain(t, dev, want);
+        bool chain_ok = target_chain(t, dev, want, items);
         if (chain_ok) {
-            float black[4] = { 0, 0, 0, 1 };
-            vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, black);
+            float none[4] = { 0, 0, 0, t->alpha ? 0.0f : 1.0f };
+            vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, none);
             draw_items(t, dev, c.ctx, items, cuts, layers);
             out = t->chain; ref(out);
         }
@@ -2570,7 +2604,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
     }
     for (int n = 0; chain; n++) {
         present_chain(t, chain, n ? 0 : a.sync);
-        rel(chain); chain = NULL;
+        rel_chain(chain); chain = NULL;   /* (the last reference if the target went meanwhile) */
         void *dev = NULL;
         bool again;
         {
@@ -2661,7 +2695,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         cur_hwnd = d->hwnd; ww = d->ww; wh = d->wh; wfmt = d->wfmt;
     }
     if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) < slot_fv) {
-        rel(win); rel(src);
+        rel_chain(win); rel(src);
         return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     if (!cw || !ch) h = NULL;
@@ -2673,13 +2707,15 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             if (d->win == win) { old_win = d->win; d->win = NULL; d->hwnd = NULL; }
         }
         rel(old_win);
-        rel(win);
+        rel_chain(win);
         win = NULL; cur_hwnd = NULL;
     }
     if (h && !win) {
         SwapDesc1 wd = { cw, ch, sd.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sd.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sd.flags & 0x800 /* ALLOW_TEARING */ };
         void *nw = NULL;
+        tt_vk_blend_next(sd.alpha == 1 /* PREMULTIPLIED */ ? h : NULL);
         HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &nw);
+        tt_vk_blend_next(NULL);
         if (hr < 0 || !nw) {
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
@@ -2693,7 +2729,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
                 win = nw; ref(win);
                 ww = cw; wh = ch;
             }
-            rel(old_win);
+            rel_chain(old_win);
             __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);
             TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch);
         }
@@ -2777,7 +2813,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         hr = vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(win, SC_Present)(win, sync, flags & 0x200 /* ALLOW_TEARING */);
         __atomic_add_fetch(&composed, 1, __ATOMIC_RELAXED);
     }
-    rel(win);
+    rel_chain(win);
     rel(src);
     {
         Lock l;
@@ -2947,7 +2983,7 @@ void tt_dcomp_window_changed(void) { wake_animator(); }
 
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
  * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often
- * it looked what to do; 8: fairness waits that ran out (2 ms); 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
+ * it looked what to do; 8: fairness waits that ran out (2 ms); 9: targets whose swapchain has alpha; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
 static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
@@ -2961,6 +2997,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
         if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
         if (what == 5) return animator_runs;
         if (what == 8) return (int64_t)unheard_waits;
+        if (what == 9) return std::count_if(targets.begin(), targets.end(), [](Target *t) { return t->chain && t->alpha; });
         if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { old_shot = shot; shot = NULL; } }
         else if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); }
         else if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);

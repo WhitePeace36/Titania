@@ -121,6 +121,7 @@ struct tt_wl_window {
     bool configured, shown, want_show, fullscreen, maximized, cfg_fullscreen, cfg_maximized, cfg_tiled, activated, resizable, decorated;
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
     bool remote_content;    /* another process has presented a frame on vk_surface */
+    bool remote_opaque;     /* ... and the last one had no alpha */
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act, pending_tiled;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */

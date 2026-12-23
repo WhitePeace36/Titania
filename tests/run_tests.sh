@@ -1451,6 +1451,32 @@ wayland_tests() {  # compositor-label
             else cannot_run "DirectComposition on screen (a composition swapchain and a clipped surface)" "weston-screenshooter failed"; fi
             rm -rf "$sd"
         fi
+        # what shows through it (the round corners of a launcher were black): exact pixels of the compositor's picture
+        for dm in own layered remote nested popup d3d12; do
+            dn="test_dcomp_alpha_1440 $dm (transparent pixels of DirectComposition content show what is below, on screen)"
+            [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "$dn" || continue
+            sd=$(mktemp -d); mkdir "$sd/p"
+            (cd $T && TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania test_dcomp_alpha_1440.exe $dm "$sd" >"$sd/out" 2>&1) & gp=$!
+            i=0; while [ $i -lt 400 ] && kill -0 $gp 2>/dev/null && ! grep -q 'DCOMP ALPHA SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
+            sleep 0.5; (cd "$sd/p" && weston-screenshooter >/dev/null 2>&1); : >"$sd/go"; wait $gp; dr=$?
+            png=$(ls "$sd"/p/*.png 2>/dev/null | head -1)
+            case $dm in
+                popup) dc="00ff00:294800 0000ff:11600 807f00:800" ;;
+                d3d12) dc="00ff00:280800 0000ff:11600 807f00:800 ff00ff:11600 400040:1600 800000:800" ;;
+                *) dc="00ff00:221000 807f00:2400 800000:2400 400040:4800 0000ff:11600 0060ff:11600 ff00ff:11600 00ffff:11600 ffff00:11600 ff8000:11600 c0c0ff:7000" ;;
+            esac
+            if grep -q 'DCOMP ALPHA SKIP' "$sd/out"; then skip "$dn" "$(grep -m1 -o 'SKIP.*' "$sd/out")"
+            elif [ $dr != 0 ]; then cannot_run "$dn" "its program ended with exit code $dr: $(grep -m1 FAIL "$sd/out")"
+            elif [ -z "$png" ]; then cannot_run "$dn" "weston-screenshooter failed"
+            else run "$dn" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' $dc && echo ok"; fi
+            rm -rf "$sd"
+        done
+        # ... and what covers its window stays opaque for the compositor (no blending, direct scan-out): only buffers
+        # without alpha of the windows' size, as many as before
+        for dm in opaque opaque-remote; do
+            run "test_dcomp_alpha_1440 $dm (swapchains of opaque windows: buffers without alpha, opaque regions; WAYLAND_DEBUG)" "OPAQUE WIRE OK" \
+                sh -c "WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_dcomp_alpha_1440.exe $dm 2>&1 | awk -v regions=$([ $dm = opaque ] && echo 3 || echo 0) -f ../../tests/opaque_wire.awk"
+        done
     else skip d3d11clear "set TITANIA_DLL_PATH to a DXVK build"; fi
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "d2d1 (Direct2D on DXVK: geometry, shapes, brushes, bitmaps, paths, strokes, layers, text, DXGI/context/DC/WIC/HWND targets)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe
