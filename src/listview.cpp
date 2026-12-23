@@ -692,6 +692,7 @@ int list_col_width(listview *v)
         if (v->cached_list_cx == -2) v->cached_list_cx = 8;
         return 8;
     }
+    tt_unwind_entry raised(v, [](void *p) { ((listview *)p)->measuring = false; });   /* LVN_GETDISPINFO may leave with an exception or longjmp */
     v->measuring = true;
     if (lim > 0) {
         window_dc d(v->hwnd, false);
@@ -1033,6 +1034,7 @@ void update_scroll(listview *v)
      * filling a grouped list stays O(1) per item */
     if (!v->redraw || (grouped(v) && v->gl_dirty)) { v->scroll_dirty = true; return; }
     v->scroll_dirty = false;
+    tt_unwind_entry raised(v, [](void *p) { ((listview *)p)->in_scroll = false; });   /* as in list_col_width */
     v->in_scroll = true;
     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
     RECT c; client_rect(v->hwnd, &c);

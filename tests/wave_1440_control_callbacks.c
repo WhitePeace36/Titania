@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commoncontrols.h>
+#include <setjmp.h>
 #include <initguid.h>
 #include <uiautomation.h>
 #include <stdint.h>
@@ -855,6 +856,34 @@ static void part_lv_delete_all(void)
     }
     g_gone_do = 0;
 }
+static jmp_buf g_jump;
+static LRESULT jump_notify(NMHDR *h)
+{
+    NMLVDISPINFOW *di = (NMLVDISPINFOW *)h;
+    if (h->code != LVN_GETDISPINFOW) return 0;
+    if (!g_calls++) longjmp(g_jump, 1);
+    if (di->item.mask & LVIF_TEXT) wcscpy(di->item.pszText, L"a text that is much wider than one hundred pixels");
+    return 0;
+}
+static void part_lv_jump(void)   /* LVN_GETDISPINFO leaves with longjmp: the list view works on */
+{
+    RECT r = { LVIR_BOUNDS };
+    SCROLLINFO si = { sizeof si, SIF_ALL };
+    LVITEMW it = { LVIF_TEXT };
+    it.pszText = LPSTR_TEXTCALLBACKW;
+    listview_new(LVS_LIST, 0, FALSE);
+    g_notify = jump_notify;
+    if (!setjmp(g_jump)) {
+        SendMessageW(g_lv, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        SendMessageW(g_lv, WM_SIZE, 0, MAKELPARAM(300, 150));   /* measures the items for the scroll bar */
+        CHECK(0, "the handler was not asked");
+    }
+    for (int i = 0; i < 50; i++) SendMessageW(g_lv, LVM_INSERTITEMW, 0, (LPARAM)&it);
+    CHECK(SendMessageW(g_lv, LVM_GETITEMRECT, 0, (LPARAM)&r) && r.right - r.left > 150, "the column is %ld wide", r.right - r.left);
+    SendMessageW(g_lv, WM_SIZE, 0, MAKELPARAM(300, 150));
+    CHECK(GetScrollInfo(g_lv, SB_HORZ, &si) && si.nMax > 0, "no scroll bar for %d items: %d", items(), si.nMax);
+    listview_end();
+}
 static int g_order_answer;
 static LRESULT CALLBACK header_sub(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref)
 {
@@ -1111,7 +1140,7 @@ static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(long_item), P(liar_ansi), P(text_lengths), P(liar_hook), P(liar_combo), P(combo_typed), P(liar_dir), P(liar_process), P(huge_uia), P(huge_label),
     P(tb_setcmdid), P(tb_setbuttoninfo), P(tb_add), P(tb_layout), P(tb_create_tips), P(tb_restore), P(tb_infotip), P(tb_text), P(tb_wrap),
-    P(tb_tip_messages), P(tb_pressed), P(tb_edge), P(lv_delete_all),
+    P(tb_tip_messages), P(tb_pressed), P(tb_edge), P(lv_delete_all), P(lv_jump),
     P(lv_next), P(lv_set), P(lv_edit), P(lv_find), P(lv_rect), P(lv_text), P(lv_header), P(lv_resize), P(lv_wide_index),
     P(tree_text), P(tab), P(status_tip), P(pager), P(comboex), P(imagelist),
 };
