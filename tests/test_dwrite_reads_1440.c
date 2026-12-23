@@ -867,14 +867,15 @@ static void case_locale(void)
     CHECK(!IDWriteTextLayout_SetFontFamilyName(l, name, g_all) && !IDWriteTextLayout_GetFontFamilyNameLength(l, 0, &n, NULL) && n == 1048577, "SetFontFamilyName.1048577: %u", n);
     name[40] = 0;
     for (DWRITE_TEXT_RANGE r = { 0, 1 }; r.startPosition < 3; r.startPosition++) CHECK(!IDWriteTextLayout_SetFontSize(l, 20.0f + r.startPosition, r), "size");
+    name[11] = '-';   /* (a locale name of 17 from the fourth on, or one with a part too long) */
     RACE(&name[20], 2, 'x', 0) {
         /* the family name: the same for all ranges, and as long as it says */
         UINT32 m[3] = { 0 }; WCHAR back[41] = { 0 };
         CHECK(!IDWriteTextLayout_SetFontFamilyName(l, name, g_all) && !IDWriteTextLayout_GetFontFamilyName(l, 0, back, 41, NULL), "family");
         for (UINT32 i = 0; i < 3; i++) CHECK(!IDWriteTextLayout_GetFontFamilyNameLength(l, i, &m[i], NULL), "%u", i);
         CHECK(m[0] == m[1] && m[1] == m[2] && m[0] == (UINT32)lstrlenW(back), "%u %u %u, \"%ls\"", m[0], m[1], m[2], back);
-        HRESULT hr = IDWriteTextLayout_SetLocaleName(l, name, g_all);
-        CHECK((!hr || hr == E_INVALIDARG) && !IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && (n == 20 || (hr && n == 5)), "%#lx, %u", hr, n);
+        HRESULT hr = IDWriteTextLayout_SetLocaleName(l, name + 3, g_all);
+        CHECK((!hr || hr == E_INVALIDARG) && !IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && (n == 17 || (hr && n == 5)), "%#lx, %u", hr, n);
         CHECK(!IDWriteTextLayout_SetLocaleName(l, L"en-us", g_all), "en-us");
     }
     IDWriteTextLayout_Release(l);
