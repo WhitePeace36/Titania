@@ -545,9 +545,11 @@ static void test_ie(void)
     ULONG ref = IWebBrowser2_Release(wb);
     CHECK(ref == 0, "IE final ref=%lu", (unsigned long)ref);
 
-    /* CLSID_InternetExplorerManager (inproc) + re-entrant last-ref Release inside DISPID_ONQUIT */
+    /* CLSID_InternetExplorerManager (a server of its own: sweep209 q1440.classes.*) + re-entrant last-ref Release inside DISPID_ONQUIT */
     struct IEManager_c *mgr = NULL;
     hr = CoCreateInstance(&kCLSID_IEManager, NULL, CLSCTX_INPROC_SERVER, &kIID_IEManager, (void **)&mgr);
+    CHECK(hr == REGDB_E_CLASSNOTREG && !mgr, "IEManager in this process hr=0x%lx", (unsigned long)hr);
+    hr = CoCreateInstance(&kCLSID_IEManager, NULL, CLSCTX_LOCAL_SERVER, &kIID_IEManager, (void **)&mgr);
     CHECK(hr == S_OK && mgr, "CoCreateInstance(IEManager) hr=0x%lx", (unsigned long)hr);
     if (mgr) {
         IWebBrowser2 *ie_m = NULL;

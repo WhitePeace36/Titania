@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/sent_text.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -457,26 +458,43 @@ static bool win_exists(const std::u16string &p)
     free(u);
     return there;
 }
-/* the file a relative name means: in lpDirectory, else the current directory; a bare name without
- * extension is also looked for as a program on the search path (review F8) */
+/* a path without an extension gets that of the program there: .com before .exe (sweep208 q1440.start.*), and never .scr.
+ * path: room for MAX_PATH characters or more */
+static bool add_program_ext(WCHAR *path)
+{
+    auto def_ext = TT_BUILTIN_FN("shlwapi", PathFileExistsDefExtW, BOOL, WCHAR *, DWORD);
+    return def_ext && def_ext(path, 0x3E /* .com .exe .bat .lnk .cmd */);
+}
+/* the file a name means: in lpDirectory, else the current directory; a bare name without
+ * extension is also looked for as a program on the search path (review F8); nothing found: the same
+ * two places with a program's extension */
 static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir)
 {
     bool abs = (file.size() >= 3 && file[1] == u':' && (file[2] == u'\\' || file[2] == u'/')) || (file.size() >= 1 && (file[0] == u'\\' || file[0] == u'/'));
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    WCHAR buf[1024];
+    WCHAR buf[1024], in_dir[1024];
+    in_dir[0] = 0;
     if (!abs && dir && *dir) {
         std::u16string d = (const char16_t *)dir;
         if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
         std::u16string c = d + file;
-        DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, buf, nullptr);
-        if (n && n < 1024 && win_exists((const char16_t *)buf)) return (const char16_t *)buf;
+        DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)c.c_str(), 1024, in_dir, nullptr);
+        if (!n || n >= 1024) in_dir[0] = 0;
+        else if (win_exists((const char16_t *)in_dir)) return (const char16_t *)in_dir;
     }
     DWORD n = k32<gfp_t>("GetFullPathNameW")((LPCWSTR)file.c_str(), 1024, buf, nullptr);
     std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf) : file;
-    if (win_exists(full) || abs || file.find_first_of(u"\\/.") != std::u16string::npos) return full;
+    if (win_exists(full)) return full;
     typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf, nullptr);
-    return n && n < 1024 ? std::u16string((const char16_t *)buf) : full;
+    if (!abs && file.find_first_of(u"\\/.") == std::u16string::npos) {
+        n = k32<sp_t>("SearchPathW")(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf, nullptr);
+        if (n && n < 1024) return (const char16_t *)buf;
+    }
+    if (in_dir[0] && add_program_ext(in_dir)) return (const char16_t *)in_dir;
+    if (full.size() >= 1024) return full;
+    memcpy(buf, full.c_str(), (full.size() + 1) * sizeof(WCHAR));
+    add_program_ext(buf);
+    return (const char16_t *)buf;
 }
 static const char *const program_exts[] = { ".exe", ".com", ".bat", ".cmd", ".msi" };
 /* a class that stands for running the file as a program (review F4: SEE_MASK_CLASSNAME "exefile" ran
@@ -542,7 +560,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
 
     DWORD inst = 0;
     if (fn_init(&inst, (void *)dde_shlexec_cb, 0x00000010u /* APPCMD_CLIENTONLY */, 0) != 0)
-        return 30; /* SE_ERR_DDEFAIL */
+        return 29; /* SE_ERR_DDEFAIL */
 
     tt::U8 app8((const WCHAR *)dde_app.c_str());
     tt::U8 top8((const WCHAR *)dde_topic.c_str());
@@ -666,7 +684,7 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
     }
     if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
     e->hProcess = nullptr;
-    return 30; /* SE_ERR_DDEFAIL */
+    return 29; /* SE_ERR_DDEFAIL */
 }
 static int shell_execute(SEIW *e, int depth = 0)
 {
@@ -1337,11 +1355,11 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 
 /* SHChangeNotifyRegister / SHChangeNotifyDeregister / SHChangeNotify */
 extern void *tt_pidl_from_path(const WCHAR *path);   /* shell32_pidl.cpp */
-struct SHChangeNotifyEntry_ {
+struct [[gnu::packed]] SHChangeNotifyEntry_ {   /* ShlObj_core.h packs to 1 byte: the second entry starts at 12 on x64 */
     const void *pidl;
     BOOL fRecursive;
 };
-static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 16 : 8), "SHChangeNotifyEntry layout");
+static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 12 : 8), "SHChangeNotifyEntry layout");
 struct shcn_watch {
     std::vector<uint8_t> pidl;
     std::u16string path;   /* the file system path pidl names ("" = none); the desktop's for the empty list */
@@ -5380,23 +5398,14 @@ public:
             if (!src) return S_FALSE;
             strip_accel = true;
         }
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(src) : 0;
-        if (len <= 0) return S_FALSE;
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
-        if (got <= 0) return S_FALSE;
-        if (got > len) got = len;
+        std::u16string text = tt::window_text(src);
+        if (text.empty()) return S_FALSE;
         if (strip_accel) {
             std::vector<WCHAR> stripped;
-            acc_parse_accel(buf.data(), got, &stripped, nullptr);
+            acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), &stripped, nullptr);
             *pszName = acc_alloc_bstr(stripped.data(), (UINT)stripped.size());
         } else {
-            *pszName = acc_alloc_bstr(buf.data(), (UINT)got);
+            *pszName = acc_alloc_bstr((const WCHAR *)text.data(), (UINT)text.size());
         }
         return *pszName ? S_OK : E_OUTOFMEMORY;
     }
@@ -5411,22 +5420,8 @@ public:
         auto pGwl = (gwl_t)tt_cached_builtin(&s0_, "user32", "GetWindowLongW");
         if (pGwl && (pGwl(hwnd_, -16 /* GWL_STYLE */) & 0x0020 /* ES_PASSWORD */))
             return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(hwnd_) : 0;
-        if (len <= 0) {
-            static const WCHAR empty_w[1] = { 0 };
-            *pszValue = acc_alloc_bstr(empty_w, 0);
-            return *pszValue ? S_OK : E_OUTOFMEMORY;
-        }
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
-        if (got < 0) got = 0;
-        if (got > len) got = len;
-        *pszValue = acc_alloc_bstr(buf.data(), (UINT)got);
+        std::u16string text = tt::window_text(hwnd_);
+        *pszValue = acc_alloc_bstr((const WCHAR *)text.c_str(), (UINT)text.size());
         return *pszValue ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_accDescription(AccVar_ varID, WCHAR **pszDescription) override
@@ -5515,19 +5510,10 @@ public:
         } else if (!acc_is_accel_control(hwnd_)) {
             return S_FALSE;
         }
-        typedef int (WINAPI *gwtl_t)(HWND);
-        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
-        static void *s1_, *s2_;
-        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
-        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(src) : 0;
-        if (len <= 0) return S_FALSE;
-        std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
-        if (got <= 0) return S_FALSE;
-        if (got > len) got = len;
+        std::u16string text = tt::window_text(src);
+        if (text.empty()) return S_FALSE;
         WCHAR accel = 0;
-        acc_parse_accel(buf.data(), got, nullptr, &accel);
+        acc_parse_accel((const WCHAR *)text.data(), (int)text.size(), nullptr, &accel);
         if (!accel) return S_FALSE;
         WCHAR out[6] = { 'A', 'l', 't', '+', accel, 0 };
         *pszKeyboardShortcut = acc_alloc_bstr(out, 5);

@@ -583,7 +583,8 @@ static void test_async_and_call_result(IWbemServices *svc)
 
     /* IUnsecuredApartment / IWbemUnsecuredApartment */
     IWbemUnsecuredApartment *ua = NULL;
-    CHECK(CoCreateInstance(&CLSID_UnsecuredApartment_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemUnsecuredApartment, (void **)&ua) == S_OK && ua);
+    CHECK(CoCreateInstance(&CLSID_UnsecuredApartment_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemUnsecuredApartment, (void **)&ua) == REGDB_E_CLASSNOTREG && !ua);   /* sweep209 q1440.classes.* */
+    CHECK(CoCreateInstance(&CLSID_UnsecuredApartment_t, NULL, CLSCTX_LOCAL_SERVER, &IID_IWbemUnsecuredApartment, (void **)&ua) == S_OK && ua);
     if (ua) {
         TestSink *inner = sink_new();
         IWbemObjectSink *stub = NULL;

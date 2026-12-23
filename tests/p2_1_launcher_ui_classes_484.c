@@ -155,7 +155,12 @@ static void test_all_52_com_clsids(void)
 
     for (size_t i = 0; i < 52; i++) {
         IUnknown *unk = NULL;
-        HRESULT hr = CoCreateInstance(kClasses[i].clsid, NULL, CLSCTX_INPROC_SERVER, kClasses[i].iface, (void **)&unk);
+        DWORD ctx = CLSCTX_INPROC_SERVER;
+        if (kClasses[i].clsid == &kClsid_ShellBrowserWindow) {   /* not in this process: sweep183 q1440.front.ShellBrowserWindow.INPROC_SERVER */
+            CHECK(CoCreateInstance(kClasses[i].clsid, NULL, ctx, kClasses[i].iface, (void **)&unk) == REGDB_E_CLASSNOTREG && !unk, "ShellBrowserWindow in this process");
+            ctx = CLSCTX_ALL;
+        }
+        HRESULT hr = CoCreateInstance(kClasses[i].clsid, NULL, ctx, kClasses[i].iface, (void **)&unk);
         CHECK(hr == S_OK && unk != NULL, "CoCreateInstance(%s) failed hr=0x%08lx", kClasses[i].name, (unsigned long)hr);
         if (!unk) continue;
 

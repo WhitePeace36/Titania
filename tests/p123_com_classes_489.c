@@ -477,7 +477,12 @@ static void test_all_29_cocreate_and_dlls(void)
     typedef HRESULT (WINAPI *dgco_fn)(REFCLSID, REFIID, void **);
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         void *obj = NULL;
-        HRESULT hr = CoCreateInstance(rows[i].clsid, NULL, CLSCTX_INPROC_SERVER, rows[i].iid, &obj);
+        DWORD ctx = CLSCTX_INPROC_SERVER;
+        if (rows[i].clsid == &CLSID_MsiServer_) {   /* a server of its own: sweep209 q1440.classes.MsiServer.* */
+            CHECK(CoCreateInstance(rows[i].clsid, NULL, ctx, rows[i].iid, &obj) == REGDB_E_CLASSNOTREG && !obj);
+            ctx = CLSCTX_LOCAL_SERVER;
+        }
+        HRESULT hr = CoCreateInstance(rows[i].clsid, NULL, ctx, rows[i].iid, &obj);
         if (hr != S_OK || !obj) {
             printf("FAIL CoCreateInstance(%s): hr=0x%08lx obj=%p\n", rows[i].name, (unsigned long)hr, obj);
             fails++;

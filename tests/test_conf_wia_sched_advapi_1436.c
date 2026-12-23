@@ -197,6 +197,8 @@ static void test_wia_devmgr(void)
     /* IWiaDevMgr2 */
     IWiaDevMgr2_t *mgr2 = NULL;
     hr = CoCreateInstance(&CLSID_WiaDevMgr2_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWiaDevMgr2_t, (void **)&mgr2);
+    CHECK(hr == REGDB_E_CLASSNOTREG && !mgr2, "WiaDevMgr2 in this process hr=%#lx", (unsigned long)hr);   /* sweep183 q1440.front.WiaDevMgr2.INPROC_SERVER */
+    hr = CoCreateInstance(&CLSID_WiaDevMgr2_t, NULL, CLSCTX_LOCAL_SERVER, &IID_IWiaDevMgr2_t, (void **)&mgr2);
     CHECK(hr == S_OK && mgr2 != NULL, "CoCreateInstance(WiaDevMgr2) hr=%#lx mgr2=%p", (unsigned long)hr, (void *)mgr2);
     if (mgr2) {
         IEnumWIA_DEV_INFO_t *en = NULL;

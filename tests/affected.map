@@ -10272,3 +10272,7 @@ src/user32_display.cpp         ^test_wheel_paint_1440\b
 src/xwindow.cpp                ^test_wheel_paint_1440\b
 src/gdi_region.cpp             ^test_wheel_paint_1440\b
 tests/test_wheel_paint_1440.c  ^test_wheel_paint_1440\b
+src/com_runtime.cpp            ^test_com_classes_1440\b
+src/shell_ext.cpp              ^test_com_classes_1440\b
+src/util/sent_text.h           ^test_com_classes_1440\b
+tests/test_com_classes_1440.c  ^test_com_classes_1440\b
