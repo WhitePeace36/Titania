@@ -347,10 +347,17 @@ static void test_engine_api(void)
         CHECK(n.n == before);
     }
     IMFMediaEngineEx_Release(e);
-    /* released without Shutdown: the engine shuts itself down (its worker must not outlive it) */
+    /* released without Shutdown: the engine lives on, holds its callback, and Shutdown is what ends it (recorded: sweep184 and
+     * sweep185, busy.IMFMediaEngine.last_Release.*, answers Y and AL) */
     nt_init(&n2);
     e = engine(&n2, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, 0);
-    if (e) { IMFMediaEngineEx_Play(e); CHECK(IMFMediaEngineEx_Release(e) == 0); }
+    if (e) {
+        IMFMediaEngineEx_Play(e);
+        CHECK(IMFMediaEngineEx_Release(e) != 0);
+        CHECK(n2.ref > 1);
+        CHECKHR(IMFMediaEngineEx_Shutdown(e), S_OK);
+        CHECK(n2.ref == 1);
+    }
 }
 
 /* ------------------------------------------------------------------ playback */
@@ -2156,7 +2163,12 @@ static int mfp_cb_wait(MfpCb *cb, MFP_EVENT_TYPE want, int from, DWORD ms)
             printf("  (mfplay: timeout waiting for event %d from %d; got %d events)\n", (int)want, from, cb->n);
             return -1;
         }
-        WaitForSingleObject(cb->signal, (DWORD)left);
+        /* without MFP_OPTION_FREE_THREADED_CALLBACK an MTA thread too gets the events through its message loop (recorded:
+         * sweep184 busy.IMFPMediaPlayer.no_flag.*.MTA, answer Y) */
+        if (MsgWaitForMultipleObjects(1, &cb->signal, FALSE, (DWORD)left, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        }
     }
 }
 

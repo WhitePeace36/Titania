@@ -9,21 +9,19 @@
  *
  * Threading & lock discipline:
  *   - All asynchronous operations run in strict FIFO order on the player's dedicated Windows worker thread.
- *   - OnMediaPlayerEvent, in the same order: with MFP_OPTION_FREE_THREADED_CALLBACK on that thread; without it a thread
- *     in an STA that created the player gets the calls through its message loop (documented for MFPlay: a hidden window),
- *     and none when it runs no loop or has ended. In the MTA the worker calls (nobody has to run a message loop there).
+ *   - OnMediaPlayerEvent, in the same order: with MFP_OPTION_FREE_THREADED_CALLBACK on that thread; without it the thread
+ *     that created the player gets the calls through its message loop (a hidden window), also in the MTA, and none when it
+ *     runs no loop or has ended (recorded on Windows 11).
  *   - The player's non-recursive mutex (lock_) is NEVER held across OnMediaPlayerEvent,
  *     IMFSourceResolver, IMFMediaSession, IMFMediaSource, IMFVideoDisplayControl, or any COM
  *     IUnknown::Release() call.
- *   - Reentrant Shutdown() or state queries from inside OnMediaPlayerEvent never deadlock:
- *     Shutdown() detects worker_tid_ == GetCurrentThreadId() and lets the worker unwind cleanly.
- *     On another thread it answers sent messages while it waits: a callback may be sending one to that thread.
+ *   - Shutdown() waits for nothing, also not for a callback that runs (recorded on Windows 11): it ends the session itself
+ *     and the worker, which has a reference of its own, ends later. No callback starts after it.
  */
 #include "mf_attr.h"
 #include "com_server.h"
 #include "util/call_refs.h"
 #include "util/endian.h"
-#include "util/sent_messages.h"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -34,6 +32,7 @@
 #include <new>
 
 using namespace tt_mfattr;
+extern bool tt_process_in_exit_process(void);   /* process_thread.cpp */
 
 /* ---- MFPlay GUIDs (mfplay.h) ---- */
 TT_GUID(IID_IMFPMediaPlayer, 0xa714590a, 0x58af, 0x430a, 0x85, 0xbf, 0x44, 0xf5, 0xec, 0x83, 0x8d, 0x85);
@@ -965,8 +964,6 @@ public:
     bool mf_started_ = false;
     bool shutdown_ = false;
     bool worker_started_ = false;
-    bool worker_done_ = false;
-    DWORD worker_tid_ = 0;
 
     DWORD state_ = MFP_MEDIAPLAYER_STATE_EMPTY_;
     unsigned gen_ = 0;
@@ -998,7 +995,7 @@ public:
         : options_(opts), hwnd_(hwnd), mf_started_(mf_started)
     {
         ComRef<IMFPMediaPlayerCallback_>::retain(cb, callback_);
-        if (cb && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_) && tt_com_apartment() > 0) event_wnd_ = thread_event_window();
+        if (cb && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_)) event_wnd_ = thread_event_window();
         tt::ScopedLock l(live_players_lock);
         live_players.insert(this);
     }
@@ -1055,7 +1052,6 @@ public:
             {
                 tt::ScopedLock l(lock_);
                 worker_started_ = false;
-                worker_done_ = true;
             }
             unref();
             return false;
@@ -1154,9 +1150,7 @@ public:
 
     void worker()
     {
-        DWORD tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         pthread_mutex_lock(&lock_);
-        worker_tid_ = tid;
         for (;;) {
             while (cmds_.empty()) {
                 pthread_cond_wait(&cond_, &lock_);
@@ -1181,13 +1175,7 @@ public:
             drop_cmds.swap(cmds_);
         }
         for (auto &c : drop_cmds) release_cmd(c);
-        pthread_mutex_lock(&lock_);
-        /* the reference first: Shutdown waits for worker_done_, and after it the program's last Release has to be the end */
-        bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        worker_done_ = true;
-        pthread_cond_broadcast(&cond_);
-        pthread_mutex_unlock(&lock_);
-        if (last) delete this;
+        unref();
     }
 
     /* ---- Source resolution (unlocked) ---- */
@@ -2506,11 +2494,9 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        DWORD cur_tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         std::deque<Cmd> drop_cmds;
         std::deque<QueuedEvent> drop_events;
         ComRef<IMFPMediaPlayerCallback_> drop_cb;
-        bool need_direct_teardown = false;
         {
             tt::ScopedLock l(live_players_lock);
             live_players.erase(this);
@@ -2528,14 +2514,11 @@ public:
                     pthread_cond_broadcast(&cond_);
                 } else {
                     drop_cmds.swap(cmds_);
-                    need_direct_teardown = true;
                 }
             }
-            if (worker_started_ && !worker_done_ && worker_tid_ != cur_tid) {
-                while (!worker_done_) tt::cond_wait_answering(&cond_, &lock_, tt::INFINITE_MS);
-            }
         }
-        if (need_direct_teardown) teardown_session(true);
+        /* here, so that the file is closed when it returns; the worker may be in a callback. Not in DLL_PROCESS_DETACH: the threads are gone */
+        if (!tt_process_in_exit_process()) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
         for (auto &q : drop_events) if (q.item) q.item->Release();
         drop_cb.reset();

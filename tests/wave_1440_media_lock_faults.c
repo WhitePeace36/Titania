@@ -2712,18 +2712,70 @@ static IMFPMediaPlayerCallbackVtbl g_pc_vtbl = { pc_qi, pc_addref, pc_release, p
 static HRESULT play_item(IMFPMediaPlayer *p, DWORD_PTR user) { return IMFPMediaPlayer_CreateMediaItemFromURL(p, L"Z:\\no\\such\\file.wav", FALSE, user, NULL); }
 static HRESULT play_event(void *p) { return play_item((IMFPMediaPlayer *)p, 1); }
 static HRESULT play_shutdown(void *p) { return IMFPMediaPlayer_Shutdown((IMFPMediaPlayer *)p); }
-/* Shutdown while a callback sends a message to that thread */
+/* `wait` on a thread while the program's callback sends that thread a message: the message stays unanswered until `wait` is back;
+ * then the thread's loop answers it */
+typedef struct { HRESULT (*op)(void *); HRESULT (*wait)(void *); void *arg; HRESULT hr; LONG early, late; BOOL sent; } Unanswered;
+static HRESULT unanswered_wait(void *p)
+{
+    Unanswered *a = p;
+    g_hwnd = answer_window();
+    g_answered = 0;
+    ResetEvent(g_sending);
+    g_send = 1;
+    a->op(a->arg);
+    MSG m;
+    a->sent = WaitForSingleObject(g_sending, 3000) == WAIT_OBJECT_0;
+    a->hr = a->wait(a->arg);
+    a->early = g_answered;
+    for (int i = 0; i < 300 && !g_answered; i++, Sleep(10)) while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    a->late = g_answered;
+    DestroyWindow(g_hwnd);
+    return S_OK;
+}
+#define UNANSWERED(op, wait, arg, ok) do { static Unanswered a_; HRESULT hr_; a_ = (Unanswered){ op, wait, arg }; \
+    CHECK(other_thread(unanswered_wait, &a_, &hr_), "%s hangs while a callback sends a message to that thread", #wait); \
+    CHECK(a_.sent, "%s: the callback was not called", #wait); \
+    CHECK((ok) && !a_.early && a_.late == 1, "%s: %#lx, answered meanwhile: %ld, by the loop after it: %ld", #wait, a_.hr, a_.early, a_.late - a_.early); } while (0)
+typedef struct { PlayCb *cb; IMFPMediaPlayer *p; HANDLE ready; } LoopPlayer;
+static BOOL pump(PlayCb *cb, LONG events);
+static DWORD WINAPI loop_player(void *arg)
+{
+    LoopPlayer *lp = arg;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    lp->cb->thread = GetCurrentThreadId();
+    mfp_create()(NULL, FALSE, MFP_OPTION_NONE, &lp->cb->c, NULL, &lp->p);
+    SetEvent(lp->ready);
+    pump(lp->cb, 1);
+    return 0;
+}
+static HRESULT play_release(void *p) { return (HRESULT)IMFPMediaPlayer_Release((IMFPMediaPlayer *)p); }
+/* Shutdown and the last Release while a callback sends a message to that thread: they wait for nothing (recorded: sweep184
+ * busy.IMFPMediaPlayer.FREE_THREADED_CALLBACK.{Shutdown,last_Release}.*, answer Y; x64 = x86). Without the flag the callback
+ * always comes on the creating thread (part mfplay_sta) */
 static void part_mfplay_window(void)
 {
     static PlayCb cb[2];
     for (int i = 0; i < 2; i++) {
         IMFPMediaPlayer *p = NULL;
         cb[i].c.lpVtbl = &g_pc_vtbl;
-        HRESULT hr = mfp_create()(NULL, FALSE, i ? MFP_OPTION_FREE_THREADED_CALLBACK : MFP_OPTION_NONE, &cb[i].c, NULL, &p);
+        HRESULT hr = mfp_create()(NULL, FALSE, MFP_OPTION_FREE_THREADED_CALLBACK, &cb[i].c, NULL, &p);
         CHECK(hr == S_OK && p, "MFPCreateMediaPlayer %#lx", hr);
         if (!p) return;
-        ANSWERED(play_event, p, play_shutdown, p);
+        if (i) UNANSWERED(play_event, play_release, p, TRUE);
+        else { UNANSWERED(play_event, play_shutdown, p, a_.hr == S_OK); IMFPMediaPlayer_Release(p); }
     }
+    /* without the flag: the callback runs on the creating thread, in the MTA too, and another thread's Shutdown does not wait */
+    static PlayCb own;
+    HANDLE ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    LoopPlayer lp = { &own, NULL, ready };
+    own.c.lpVtbl = &g_pc_vtbl;
+    HANDLE h = CreateThread(NULL, 0, loop_player, &lp, 0, NULL);
+    CHECK(WaitForSingleObject(ready, 3000) == WAIT_OBJECT_0 && lp.p, "MFPCreateMediaPlayer");
+    if (lp.p) UNANSWERED(play_event, play_shutdown, lp.p, a_.hr == S_OK);
+    CHECK(WaitForSingleObject(h, 12000) == WAIT_OBJECT_0, "the creating thread hangs");
+    CHECK(own.events == 1 && !own.elsewhere, "%ld events, %ld of them on another thread than the creating one", own.events, own.elsewhere);
+    CloseHandle(h);
+    if (lp.p) IMFPMediaPlayer_Release(lp.p);
 }
 static BOOL pump(PlayCb *cb, LONG events)
 {
@@ -2856,7 +2908,7 @@ static HRESULT play_item_release(void *p)
     IMFPMediaPlayer_Release((IMFPMediaPlayer *)p);
     return hr;
 }
-/* without MFP_OPTION_FREE_THREADED_CALLBACK the creating thread gets the events (documented, not recorded) */
+/* without MFP_OPTION_FREE_THREADED_CALLBACK the creating thread gets the events (recorded: sweep151 q1440.mfplay.callback.*, sweep184, answer Y) */
 static void part_mfplay_sta(void)
 {
     static IMFPMediaPlayer *p;
@@ -2870,7 +2922,7 @@ static void part_mfplay_sta(void)
 }
 
 /* the media engine */
-typedef struct { IMFMediaEngineNotify n; volatile LONG refs; } EngineCb;
+typedef struct { IMFMediaEngineNotify n; volatile LONG refs, events; UINT timeout; } EngineCb;   /* timeout: ms its message waits; 0: for good */
 static HRESULT WINAPI ec_qi(IMFMediaEngineNotify *c, REFIID iid, void **out)
 {
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFMediaEngineNotify)) { *out = NULL; return E_NOINTERFACE; }
@@ -2880,7 +2932,19 @@ static HRESULT WINAPI ec_qi(IMFMediaEngineNotify *c, REFIID iid, void **out)
 }
 static ULONG WINAPI ec_addref(IMFMediaEngineNotify *c) { return InterlockedIncrement(&((EngineCb *)c)->refs); }
 static ULONG WINAPI ec_release(IMFMediaEngineNotify *c) { return InterlockedDecrement(&((EngineCb *)c)->refs); }
-static HRESULT WINAPI ec_event(IMFMediaEngineNotify *c, DWORD e, DWORD_PTR a, DWORD b) { (void)c; (void)e; (void)a; (void)b; send_once(); return S_OK; }
+static HRESULT WINAPI ec_event(IMFMediaEngineNotify *c, DWORD e, DWORD_PTR a, DWORD b)
+{
+    EngineCb *p = (EngineCb *)c;
+    DWORD_PTR r;
+    (void)e; (void)a; (void)b;
+    if (!p->timeout) send_once();
+    else if (InterlockedExchange(&g_send, 0)) {
+        SetEvent(g_sending);
+        if (SendMessageTimeoutW(g_hwnd, WM_APP, 0, 0, SMTO_NORMAL, p->timeout, &r)) InterlockedIncrement(&g_answered);
+    }
+    InterlockedIncrement(&p->events);
+    return S_OK;
+}
 static IMFMediaEngineNotifyVtbl g_ec_vtbl = { ec_qi, ec_addref, ec_release, ec_event };
 static IMFMediaEngine *make_engine(EngineCb *cb)
 {
@@ -2900,18 +2964,45 @@ static IMFMediaEngine *make_engine(EngineCb *cb)
 static HRESULT engine_event(void *e) { return IMFMediaEngine_SetVolume((IMFMediaEngine *)e, 0.5); }   /* VOLUMECHANGE */
 static HRESULT engine_shutdown(void *e) { return IMFMediaEngine_Shutdown((IMFMediaEngine *)e); }
 static HRESULT engine_release(void *e) { return IMFMediaEngine_Release((IMFMediaEngine *)e); }
+/* the last Release waits for nothing and does not end the engine; Shutdown waits for the callback and answers nothing, so the
+ * callback's message has to give up (recorded: sweep185 busy.IMFMediaEngine.{Shutdown,last_Release}.*, answer AL; x64 = x86) */
+typedef struct { IMFMediaEngine *e; EngineCb *cb; } EngineWait;
+static HRESULT engine_wait(void *p)
+{
+    EngineWait *w = p;
+    g_hwnd = answer_window();
+    g_answered = 0;
+    ResetEvent(g_sending);
+    w->cb->timeout = 300;
+    g_send = 1;
+    engine_event(w->e);
+    CHECK(WaitForSingleObject(g_sending, 3000) == WAIT_OBJECT_0, "the engine's callback was not called");
+    HRESULT hr = engine_shutdown(w->e);
+    CHECK(w->cb->events > 0, "Shutdown did not wait for the callback");
+    CHECK(!g_answered, "Shutdown answered a sent message");
+    DestroyWindow(g_hwnd);
+    return hr;
+}
 static void part_engine_window(void)
 {
     static EngineCb cb[2] = { { { &g_ec_vtbl }, 0 }, { { &g_ec_vtbl }, 0 } };
-    for (int i = 0; i < 2; i++) {
-        IMFMediaEngine *e = make_engine(&cb[i]);
-        if (e) ANSWERED(engine_event, e, i ? engine_release : engine_shutdown, e);
-    }
+    static EngineWait w;
+    HRESULT hr;
+    IMFMediaEngine *e = make_engine(&cb[0]);
+    if (!e) return;
+    w = (EngineWait){ e, &cb[0] };
+    CHECK(other_thread(engine_wait, &w, &hr) && hr == S_OK, "Shutdown while a callback sends a message to that thread: hangs, or %#lx", hr);
+    CHECK(engine_release(e) == 0 && !cb[0].refs, "after Shutdown and Release: %ld references to the callback", cb[0].refs);
+    e = make_engine(&cb[1]);
+    if (!e) return;
+    UNANSWERED(engine_event, engine_release, e, a_.hr > 0);
+    CHECK(cb[1].refs > 0, "the last Release without a Shutdown ended the engine");
+    CHECK(other_thread(engine_shutdown, e, &hr) && hr == S_OK && !cb[1].refs, "Shutdown after it: %#lx, %ld references to the callback", hr, cb[1].refs);
 }
 static void part_engine_last_release(void)
 {
     static EngineCb cb = { { &g_ec_vtbl }, 0 };
-    int late = 0;
+    int late = 0, ended = 0;
     DWORD_PTR all, sys;
     GetProcessAffinityMask(GetCurrentProcess(), &all, &sys);
     SetProcessAffinityMask(GetCurrentProcess(), all & -all);   /* one processor: this thread often runs before the engine's has ended */
@@ -2919,11 +3010,16 @@ static void part_engine_last_release(void)
         IMFMediaEngine *e = make_engine(&cb);
         if (!e) return;
         if (i & 1) IMFMediaEngine_Shutdown(e);
-        IMFMediaEngine_Release(e);
+        ULONG left = IMFMediaEngine_Release(e);
+        if (!(i & 1)) {   /* without a Shutdown it lives on, holds its callback, and Shutdown ends it (recorded: sweep185, answer AL) */
+            if (!left || cb.refs <= 0) ended++;
+            if (IMFMediaEngine_Shutdown(e) != S_OK) ended++;
+        }
         if (cb.refs) { late++; Sleep(1); }
     }
     SetProcessAffinityMask(GetCurrentProcess(), all);
     CHECK(!late, "%d of 1000 engines lived on after their last Release", late);
+    CHECK(!ended, "%d of 500 engines ended with a last Release without Shutdown", ended);
 }
 
 /* an event queue: GetEvent answers no sent messages while it waits (run14 sweep151
