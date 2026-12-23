@@ -1876,7 +1876,7 @@ struct ChannelCall {
         HRESULT hr = wait_turn_locked(d, what, wait);
         if (inIo) io_leave_locked();
         if (FAILED(hr)) return hr;
-        if (what == SHUT) { dir = d; return S_OK; }
+        if (what == SHUT) { dir = d; return io_locked(); }   /* (at once: nobody else sends in between) */
         tt::ScopedLock links(g_links);
         if (m) {
             if (!valid_message(m) || m->freed) return E_INVALIDARG;
@@ -1918,8 +1918,8 @@ struct ChannelCall {
         }
     }
     /* a frame begins, or the wait for one */
-    HRESULT io() {
-        tt::ScopedLock l(ch->lock);
+    HRESULT io() { tt::ScopedLock l(ch->lock); return io_locked(); }
+    HRESULT io_locked() {
         if (ch->aborted || ends != ch->ends || ch->state != WS_CHANNEL_STATE_OPEN) return WS_E_OPERATION_ABORTED;
         if (ch->onWire[dir]) return WS_E_INVALID_OPERATION;   /* (WsShutdownSessionChannel ends the session) */
         /* (this call was waiting for its turn when the last one ended the connection: a request gets a new one) */
@@ -1949,9 +1949,8 @@ struct ChannelCall {
         if (ch->io.idle() && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
         pthread_cond_broadcast(&ch->cond);
     }
-    void end() { end(false, [] {}); }
-    /* left: an exception, a longjmp or the end of the thread leaves the call where it is. done: called under the lock */
-    template <typename F> void end(bool left, F done) {
+    /* left: an exception, a longjmp or the end of the thread leaves the call where it is */
+    void end(bool left = false) {
         if (!active) return;
         WS_MESSAGE *gone = nullptr;
         pthread_mutex_lock(&ch->lock);
@@ -1963,7 +1962,6 @@ struct ChannelCall {
             if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed)) gone = channel_unlink_locked(ch, dir);
         }
         io_leave_locked(left);
-        done();
         channel_left_locked(ch);
         delete gone;
     }
@@ -1974,13 +1972,13 @@ struct ChannelIoScope {
     std::unique_ptr<ChannelCall> call{ new ChannelCall };
     tt::CallEntry on_unwind;
     __attribute__((always_inline)) ChannelIoScope() : on_unwind(left) { on_unwind.held(call.get()); }
-    ~ChannelIoScope() { call->end(false, [this] { on_unwind.pop(); }); }   /* (under the lock: an ended thread gives back once) */
+    ~ChannelIoScope() { call->end(); on_unwind.pop(); }   /* (a second end() does nothing) */
     ChannelCall *operator->() const { return call.get(); }
     ChannelCall &operator*() const { return *call; }
 private:
     static void left(void *p) {
         std::unique_ptr<ChannelCall> c((ChannelCall *)p);
-        if (c) c->end(true, [] {});
+        if (c) c->end(true);
     }
 };
 
@@ -2534,6 +2532,12 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
     return S_OK;
 }
 
+/* test hook (test_ws_rows_1440.exe shutdown): time for another thread to send before the end record */
+static void ws_test_shutdown_pause() {
+    static const int ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_WS_SHUTDOWN_MS"); return h && h[0] == '1' && v ? atoi(v) : 0; }();
+    if (__builtin_expect(ms > 0, 0)) usleep(ms * 1000);
+}
+
 HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
     if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
@@ -2545,7 +2549,8 @@ HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONT
         return hr;
     }
     ChannelIoScope io;
-    if (SUCCEEDED(io->claim(channel, ChannelCall::WRITE, ChannelCall::SHUT, nullptr, ws_deadline_ns(5000))) && SUCCEEDED(io->io())) {
+    if (SUCCEEDED(io->claim(channel, ChannelCall::WRITE, ChannelCall::SHUT, nullptr, ws_deadline_ns(5000)))) {
+        ws_test_shutdown_pause();
         if (channel->binding == WS_TCP_CHANNEL_BINDING && io->connected) {
             BYTE endRec = 0x07; /* MC-NMF EndRecord */
             sock_write_all(channel->sockFd, channel->tls, &endRec, 1, ws_deadline_ns(5000));

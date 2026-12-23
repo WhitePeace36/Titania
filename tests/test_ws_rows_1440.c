@@ -1,7 +1,7 @@
 /* Wave 1440: one message at a time in each direction of a webservices channel, time limits of a whole message, and descriptions
  * that change while they are used. The rows are RECORDED (Windows 11 10.0.26100, tools/win_probe/sweep150_oracle.c, rows
  * q1440.ws.ws.*, x64 = x86; its times are shorter here); what is not recorded says so.
- * usage: test_ws_rows_1440.exe [rows | limits | threads | calls | http | changes | descriptions | callbacks] (without: all of them, side by side),
+ * usage: test_ws_rows_1440.exe rows | limits | threads | calls | http | changes | descriptions | callbacks | shutdown [a case],
  * with GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0, so that freed host memory does not look as it was before */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -267,6 +267,8 @@ static void rows(void)
 
 /* ==== a bare peer; the time limit is for the opening, and for a whole message ==== */
 static int g_mode;
+static HANDLE g_reads;                          /* mode 4: an event: read on */
+static char g_last;                             /* the last byte that came */
 static DWORD WINAPI raw_peer(void *p)
 {
     SOCKET s = accept((SOCKET)p, NULL, NULL);
@@ -278,27 +280,33 @@ static DWORD WINAPI raw_peer(void *p)
         send(s, "\x0B", 1, 0);
         if (g_mode == 2) { send(s, "\x06\x14", 2, 0); for (int i = 0; i < 10; i++) { Sleep(120); send(s, "\x56\x02", 2, 0); } }
         if (g_mode == 3) send(s, "\x06\x14\x56", 3, 0);
+        if (g_mode == 4) WaitForSingleObject(g_reads, 3000);
     }
-    while (recv(s, b, sizeof b, 0) > 0) { }
+    for (int n; (n = recv(s, b, sizeof b, 0)) > 0;) g_last = b[n - 1];
     closesocket(s);
     return 0;
+}
+static SOCKET open_raw(ULONG ms, WS_CHANNEL **c, HANDLE *th)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    WS_CHANNEL_PROPERTY pr[2] = { { WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT, &ms, sizeof ms }, { WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT, &ms, sizeof ms } };
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(l, (void *)&a, sizeof a) && !listen(l, 2) && !getsockname(l, (void *)&a, &al), "listen");
+    *th = CreateThread(NULL, 0, raw_peer, (void *)l, 0, NULL);
+    swprintf(g_url, 80, L"net.tcp://127.0.0.1:%d/q", ntohs(a.sin_port));
+    g_ep = (WS_ENDPOINT_ADDRESS){ { (ULONG)wcslen(g_url), g_url }, NULL, NULL, NULL };
+    IS(WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, pr, 2, NULL, c, NULL), S_OK);
+    return l;
 }
 static void limits(void)
 {
     static const char *const name[] = { "open.peer_silent", "receive.nothing_comes", "receive.2_bytes_every_0.4_s", "receive.stops_in_the_message" };
     for (g_mode = 0; g_mode < 4; g_mode++) {
-        struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-        int al = sizeof a;
-        ULONG ms = 300;
-        WS_CHANNEL_PROPERTY pr[2] = { { WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT, &ms, sizeof ms }, { WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT, &ms, sizeof ms } };
         WS_CHANNEL *c = NULL;
-        SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+        HANDLE th;
         g_row = name[g_mode];
-        CHECK(!bind(l, (void *)&a, sizeof a) && !listen(l, 2) && !getsockname(l, (void *)&a, &al), "listen");
-        HANDLE th = CreateThread(NULL, 0, raw_peer, (void *)l, 0, NULL);
-        swprintf(g_url, 80, L"net.tcp://127.0.0.1:%d/q", ntohs(a.sin_port));
-        g_ep = (WS_ENDPOINT_ADDRESS){ { (ULONG)wcslen(g_url), g_url }, NULL, NULL, NULL };
-        IS(WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_TCP_CHANNEL_BINDING, pr, 2, NULL, &c, NULL), S_OK);
+        SOCKET l = open_raw(300, &c, &th);
         ULONGLONG t = GetTickCount64();
         IS(op(OPEN, c, NULL), g_mode ? S_OK : TIMED_OUT);
         if (g_mode) IS(op(READ_START, c, msg(c)), TIMED_OUT);
@@ -1088,28 +1096,52 @@ static void descriptions(void)
     }
 }
 
+/* ==== another thread sends right after WsShutdownSessionChannel has begun (not recorded): the end record still goes out, as the last
+ * byte. TITANIA_TEST_WS_SHUTDOWN_MS (tests/run_tests.sh) makes the time between the two long ==== */
+static DWORD WINAPI sends_much(void *hr)        /* until it is refused, or nothing more fits into the connection */
+{
+    static BYTE much[60000];
+    WS_BYTES v = { sizeof much, much };
+    WS_ELEMENT_DESCRIPTION e = { &g_loc, &g_ns, WS_BYTES_TYPE, NULL };
+    WS_MESSAGE_DESCRIPTION d = { &g_act, &e };
+    WS_MESSAGE *m = msg(g_own);
+    Sleep(4);
+    while ((*(HRESULT *)hr = WsSendMessage(g_own, m, &d, WS_WRITE_REQUIRED_VALUE, &v, sizeof v, NULL, NULL)) == S_OK) WsResetMessage(m, NULL);
+    WsFreeMessage(m);
+    return 0;
+}
+static void shutdown_(void)
+{
+    HANDLE th;
+    HRESULT sent = WAITS;
+    g_row = "WsShutdownSessionChannel, then WsSendMessage in another thread";
+    g_mode = 4;
+    g_reads = CreateEventA(NULL, TRUE, FALSE, NULL);
+    SOCKET l = open_raw(3000, &g_own, &th);
+    IS(op(OPEN, g_own, NULL), S_OK);
+    HANDLE t = CreateThread(NULL, 0, sends_much, &sent, 0, NULL);
+    IS(WsShutdownSessionChannel(g_own, NULL, NULL), S_OK);
+    SetEvent(g_reads);
+    CHECK(is_over(t, 3000) && sent == INVALID_OPERATION, "%s: %08lx", g_row, sent);
+    WsAbortChannel(g_own, NULL);
+    CHECK(is_over(th, 3000) && g_last == 7, "%s: the last byte is %02x", g_row, g_last & 255);
+    if (g_fail) return;
+    WsFreeChannel(g_own);
+    closesocket(l);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } t[] = { { "rows", rows }, { "limits", limits }, { "threads", threads }, { "calls", calls }, { "http", http }, { "changes", changes }, { "descriptions", descriptions }, { "callbacks", callbacks } };
+    static const struct { const char *name; void (*run)(void); } t[] = { { "rows", rows }, { "limits", limits }, { "threads", threads }, { "calls", calls }, { "http", http }, { "changes", changes }, { "descriptions", descriptions }, { "callbacks", callbacks }, { "shutdown", shutdown_ } };
     enum { SECTIONS = sizeof t / sizeof *t };
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     if (argc > 2) g_only = atoi(argv[2]);
-    for (int i = 0; i < SECTIONS; i++) if (argc > 1 && !strcmp(argv[1], t[i].name)) t[i].run();
-    PROCESS_INFORMATION pi[SECTIONS];
-    for (int i = 0; i < SECTIONS && argc < 2; i++) {
-        STARTUPINFOA si = { .cb = sizeof si };
-        char cmd[MAX_PATH + 20];
-        snprintf(cmd, sizeof cmd, "\"%s\" %s", argv[0], t[i].name);
-        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi[i]), "%s: CreateProcess %lu", t[i].name, GetLastError());
-    }
-    for (int i = 0; i < SECTIONS && argc < 2; i++) {
-        DWORD rc = 0xDEAD, w = WaitForSingleObject(pi[i].hProcess, 30000);
-        GetExitCodeProcess(pi[i].hProcess, &rc);
-        CHECK(w == WAIT_OBJECT_0 && rc == 0, "%s: %lx, exit code %lx", t[i].name, w, rc);
-        if (w == WAIT_TIMEOUT) TerminateProcess(pi[i].hProcess, 1);
-    }
-    if (!g_fail && argc < 2) printf("test_ws_rows_1440: all OK\n");
+    int i = 0;
+    while (i < SECTIONS && (argc < 2 || strcmp(argv[1], t[i].name))) i++;
+    CHECK(i < SECTIONS, "which section?");
+    if (i < SECTIONS) t[i].run();
+    if (!g_fail) printf("test_ws_rows_1440: all OK\n");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_fail != 0);   /* (a hanging thread must not hold up the end) */
     return 1;
