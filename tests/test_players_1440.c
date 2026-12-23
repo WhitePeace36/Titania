@@ -5,7 +5,7 @@
  *   stop     the stop position of an IMFPMediaItem ends the playback
  *   engine   the media engine: Shutdown waits for a callback without answering its message; the last Release without a Shutdown ends
  *            nothing; a callback gives the last reference back while another thread is inside Shutdown
- *   session  MESessionNotifyPresentationTime; MEEndOfPresentation comes while the clock still runs, once
+ *   session  MESessionNotifyPresentationTime; MEEndOfPresentation comes once, and not before the sound was heard
  *   wm       WMT_CLOSED gives the last reference back while another thread is inside IWMReader::Close
  *   exit     a player or sink writer released in DLL_PROCESS_DETACH (a TLS callback of the program): its thread is gone, and the
  *            rest of the detach code runs */
@@ -259,7 +259,7 @@ static void t_session(void)
     for (int run = 0; run < 2; run++) {   /* the second Start of the same topology: no MESessionNotifyPresentationTime (recorded) */
         char seen[64] = "";
         MFCLOCK_STATE at_eop = 9, at_end = 9;
-        MFTIME time = -1;
+        MFTIME time = -1, eop_time = -1;
         IMFMediaSession_Start(s, &g_no_guid, &pos);
         for (MediaEventType et = 0; et != MESessionEnded && et != MEError;) {
             IMFMediaEvent *e = NULL;
@@ -275,12 +275,13 @@ static void t_session(void)
                 strcat(seen, "N");
             }
             if (et == MESessionStarted) strcat(seen, "S");
-            if (et == MEEndOfPresentation) { strcat(seen, "P"); IMFPresentationClock_GetState(pc, 0, &at_eop); }
+            if (et == MEEndOfPresentation) { strcat(seen, "P"); IMFPresentationClock_GetTime(pc, &eop_time); IMFPresentationClock_GetState(pc, 0, &at_eop); }
             if (et == MESessionEnded) { strcat(seen, "E"); IMFPresentationClock_GetState(pc, 0, &at_end); IMFPresentationClock_GetTime(pc, &time); }
             IMFMediaEvent_Release(e);
         }
         CHECK(!strcmp(seen, run ? "SPE" : "NSPE"), "start %d: events %s", run, seen);
-        CHECK(at_eop == MFCLOCK_STATE_RUNNING, "start %d: the clock at MEEndOfPresentation: state %d", run, at_eop);
+        /* a program may stop its session on this event: the sound is heard by then (the time was read before the state) */
+        CHECK(at_eop == MFCLOCK_STATE_STOPPED || eop_time >= 9000000, "start %d: MEEndOfPresentation after %lld ms of 1 s", run, eop_time / 10000);
         CHECK(at_end == MFCLOCK_STATE_STOPPED && !time, "start %d: the clock at MESessionEnded: state %d, time %lld", run, at_end, time);
     }
     IMFMediaSession_Shutdown(s);
