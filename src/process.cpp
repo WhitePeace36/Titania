@@ -17,6 +17,7 @@
 #include "util/tls_pointer.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
+#include "util/host_stat.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
@@ -25,6 +26,7 @@
 #include "module_lookup.h"
 #include <spawn.h>
 #include <sys/random.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <threads.h>
 #include <link.h>
@@ -320,19 +322,21 @@ char *tt_w2u(const WCHAR *w, int len)
     return s;
 }
 
+/* the way back from tt_w2u, for half a surrogate pair too (bug: a name or environment value with one came back with three U+FFFD).
+ * Text from outside (a server's, a certificate's): tt_a2w(s, len, 65001) */
 WCHAR *tt_u2w(const char *s, int len)
 {
     if (!s) return NULL;
     int sl = len < 0 ? (int)strlen(s) : len;
-    int n = tt_utf8_to_utf16(s, sl, NULL, 0);
+    int n = tt_wtf8_to_utf16(s, sl, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    if (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+    if (__builtin_expect(tt_wtf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
         free(w);
         char *c = (char *)malloc((size_t)sl + 1);
         memcpy(c, s, (size_t)sl);
-        n = tt_utf8_to_utf16(c, sl, NULL, 0);
+        n = tt_wtf8_to_utf16(c, sl, NULL, 0);
         w = (WCHAR *)calloc(n + 1, 2);
-        tt_utf8_to_utf16(c, sl, w, n);
+        tt_wtf8_to_utf16(c, sl, w, n);
         free(c);
     }
     w[n] = 0;
@@ -1874,12 +1878,12 @@ template <typename F> static void tt_libc_resolve(F &fn, const char *name)
 {
     __atomic_store_n(&fn, (F)dlsym(RTLD_NEXT, name), __ATOMIC_RELAXED);   /* racing threads store the same value */
 }
-static void touch_stack(void);
+static void touch_stack(int pages);
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
-    touch_stack();   /* (below) */
+    touch_stack(1);   /* (below) */
     return real_fork();
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
@@ -1901,6 +1905,25 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
     return real_localtime_r(t, out);
 }
 #undef TT_LIBC_REALIGN
+/* stat, lstat, fstat and fstatat: libc's fail with EOVERFLOW where a time of the file does not fit into the 32-bit time_t (bug: a
+ * program could not start, load, map, copy or read a file dated after January 2038). The same system call, saturated times. */
+static int stat_at(int dir, const char *path, struct stat *st, int flags)
+{
+    struct statx x;
+    if (!statx(dir, path, flags | AT_NO_AUTOMOUNT, STATX_BASIC_STATS, &x)) { tt_stat_from_statx(x, st); return 0; }
+    if (errno != ENOSYS) return -1;
+    static int (*real)(int, const char *, struct stat *, int);
+    if (!__atomic_load_n(&real, __ATOMIC_RELAXED)) tt_libc_resolve(real, "fstatat64");
+    return real(dir, path, st, flags);
+}
+extern "C" int stat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, 0); }
+extern "C" int lstat64(const char *path, struct stat64 *st) noexcept { return stat_at(AT_FDCWD, path, (struct stat *)st, AT_SYMLINK_NOFOLLOW); }
+extern "C" int fstatat64(int dir, const char *path, struct stat64 *st, int flags) noexcept { return stat_at(dir, path, (struct stat *)st, flags); }
+extern "C" int fstat64(int fd, struct stat64 *st) noexcept
+{
+    if (fd < 0) { errno = EBADF; return -1; }   /* (AT_FDCWD is no descriptor) */
+    return stat_at(fd, "", (struct stat *)st, AT_EMPTY_PATH);
+}
 #endif
 /* errno's address, for us and the host's libraries. libc's own makes it from the word that the program can overwrite (util/tls_pointer.h), and 1790
  * functions here keep it, in a register or on the stack (bug: SetThreadContext, _wfopen, tmpfile and CreateWindowEx after such a store
@@ -1940,7 +1963,16 @@ extern "C" __attribute__((visibility("default"))) int *__errno_location(void) no
  * is no fault but EFAULT (bug: isatty said that a console is none).
  * pthread_kill is hidden, for the runtime only: libc has two versions of it, and Steam's libraries ask the old one whether a
  * thread has ended (ESRCH; the new one answers 0). A function here has no version and would answer both. */
-static __attribute__((noinline)) void touch_stack(void) { (void)*(volatile char *)((char *)__builtin_frame_address(0) - 4096); }   /* (read: behind a small stack of a coroutine lies foreign memory) */
+static __attribute__((noinline)) void touch_stack(int pages)
+{
+    for (char *at = (char *)__builtin_frame_address(0); pages--; ) {
+        at -= 4096;
+        (void)*(volatile char *)at;   /* (read: behind a small stack of a coroutine lies foreign memory) */
+        /* a stack in the program's .bss: its pages are read-only until the first write (bug: that was glibc's, and the process ended).
+         * Changes no byte, and memory that cannot be written stays as it is */
+        tt_touch_write_byte(at);
+    }
+}
 #define TT_BLOCKED_CALLS(X) \
     X(int, pthread_create, (pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg), (th, at, fn, arg), noexcept) \
     X(int, pthread_cancel, (pthread_t th), (th), ) \
@@ -1950,20 +1982,27 @@ static __attribute__((noinline)) void touch_stack(void) { (void)*(volatile char 
     X(int, system, (const char *command), (command), ) \
     X(int, thrd_create, (thrd_t *th, thrd_start_t fn, void *arg), (th, fn, arg), ) \
     X(__attribute__((visibility("hidden"))) int, pthread_kill, (pthread_t th, int sig), (th, sig), noexcept) \
-    TT_FORK_CALL(X) \
+    TT_ARCH_CALLS(X) \
     X(int, isatty, (int fd), (fd), noexcept) \
     X(int, tcgetattr, (int fd, struct termios *t), (fd, t), noexcept) \
     X(int, tcsetattr, (int fd, int when, const struct termios *t), (fd, when, t), noexcept)
 #ifdef __x86_64__
-#define TT_FORK_CALL(X) X(pid_t, fork, (void), (), noexcept)
-#else
-#define TT_FORK_CALL(X)   /* (above, with the alignment) */
+#define TT_ARCH_CALLS(X) X(pid_t, fork, (void), (), noexcept)   /* (sigaction: syscall.cpp, whose first call touches the stack) */
+#else   /* (fork: above, with the alignment). For SIGABRT they block every signal */
+#define TT_ARCH_CALLS(X) \
+    X(int, sigaction, (int sig, const struct sigaction *act, struct sigaction *old), (sig, act, old), noexcept) \
+    X(sighandler_t, signal, (int sig, sighandler_t h), (sig, h), noexcept)
 #endif
+/* where /sys cannot be read they let the kernel write to a buffer of a page in their own frame */
+#define TT_PAGE_CALLS(X) \
+    X(int, get_nprocs, (void), (), noexcept) \
+    X(long, sysconf, (int name), (name), noexcept)
 /* and nobody blocks SIGSEGV: under a driver's full mask any depth of its code would do (d3dkmt.cpp and shobj.cpp
  * start threads like that, and Mesa). The touch is for the sigaction that often follows: a small frame, too */
 #define TT_MASK_CALLS(X) X(pthread_sigmask) X(sigprocmask)
 #define X(ret, name, params, args, ex) static decltype(&::name) next_##name;
 TT_BLOCKED_CALLS(X)
+TT_PAGE_CALLS(X)
 #undef X
 #define X(name) static decltype(&::name) next_##name;
 TT_MASK_CALLS(X)
@@ -1973,26 +2012,41 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 {
 #define X(ret, name, params, args, ex) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
     TT_BLOCKED_CALLS(X)
+    TT_PAGE_CALLS(X)
 #undef X
 #define X(name) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
     TT_MASK_CALLS(X)
 #undef X
 }
 #define X(ret, name, params, args, ex) \
-    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(); return next_##name args; }
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
 TT_BLOCKED_CALLS(X)
+#undef X
+#define X(ret, name, params, args, ex) \
+    extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(2); return next_##name args; }
+TT_PAGE_CALLS(X)
 #undef X
 #define X(name) \
     extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \
     { \
         sigset_t most; \
         if (!next_##name) load_blocked_calls(); \
-        touch_stack(); \
+        touch_stack(1); \
         if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; } \
         return next_##name(how, set, old); \
     }
 TT_MASK_CALLS(X)
 #undef X
+/* for tests/test_process_start_1440.c, from every position of a program's stack: 0 for done, or the number of processors */
+static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
+{
+    static const bool on = [] { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && *e == '1'; }();
+    struct sigaction a;
+    if (!on) return -1;
+    if (which == 0) return sigaction(SIGABRT, nullptr, &a);
+    if (which == 1) return signal(SIGABRT, SIG_DFL) == SIG_ERR;
+    return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
+}
 struct tt_fiber_park;
 extern "C" void tt_fiber_park_wait_and_release(struct tt_fiber_park *p);
 extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
@@ -3122,6 +3176,27 @@ static void *win_main_thread(void *p)
     __builtin_unreachable();
 }
 
+/* glibc makes the heap of a thread bigger page by page: a system call each, in which no other thread can have a page fault (bug: 630 of
+ * them at every start, 250 more for the first text). But a thread's first malloc makes it as big as the block, and how far it ever
+ * reached stays writable. Nobody writes to the blocks, so they take no memory. The thread's first malloc is here. */
+static void host_heap_ahead(void)
+{
+    void *(*volatile const take)(size_t) = malloc;   /* (the compiler leaves out a malloc whose block is only freed) */
+#if TT_64
+    constexpr size_t AHEAD = 6u << 20;
+    void *p = take(AHEAD);
+    if (p) madvise((void *)(((uintptr_t)p + 4095) & ~(uintptr_t)4095), AHEAD - 4096, MADV_NOHUGEPAGE);   /* 2 MB at the first touch */
+    free(p);
+#else
+    constexpr size_t BLOCK = 480u << 10;   /* a heap is 1 MB here: one block fills the first, two each of the next three */
+    void *first = take(1000u << 10), *b[6];
+    free(take(BLOCK + 8192));   /* a mapping of its own: from here on smaller blocks are none; the start's own tables have that effect, too */
+    for (void *&p : b) p = take(BLOCK);
+    b[5] = realloc(b[5], 16);   /* stays: libc unmaps empty heaps */
+    free(first);
+    for (int i = 0; i < 5; i++) free(b[i]);
+#endif
+}
 static uint32_t main_go;
 static void *win_main_thread_early(void *p)
 {
@@ -3129,6 +3204,7 @@ static void *win_main_thread_early(void *p)
     host_thread_top = (uintptr_t)pthread_self() - (uintptr_t)__builtin_frame_address(0);   /* (before any thread is bound) */
     __atomic_store_n(&main_early_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     tt_futex_wake((uint32_t *)&main_early_tid, 1);
+    host_heap_ahead();
     while (!__atomic_load_n(&main_go, __ATOMIC_ACQUIRE)) tt_futex_wait(&main_go, 0, NULL);
     /* what the setup gave the original thread (PROTON_CPU_TOPOLOGY's CPUs) */
     cpu_set_t cs;
@@ -3314,8 +3390,42 @@ static void run_in_other_runtime(char **argv, const char *exe)
     exit(2);
 }
 
+/* 4 is the id of Windows' System process. In a container with process ids of its own the program can be the one that gets it (bug: it
+ * opened itself with OpenProcess(4), and System was missing in every list): a child, which has another one, runs the program then,
+ * and this process stands for it: signals, exit code. (A child of CreateProcess never has it: its parent's threads do.) */
+static void leave_system_pid(void)
+{
+    if (__builtin_expect(getpid() != 4, 1)) return;
+    sigset_t all, old;
+    sigfillset(&all);
+    for (int s : { SIGTSTP, SIGTTIN, SIGTTOU }) sigdelset(&all, s);   /* the terminal stops both */
+    sigprocmask(SIG_SETMASK, &all, &old);
+    signal(SIGCHLD, SIG_DFL);   /* before the child can end: where who started us ignores it, the kernel throws its exit code away */
+    const pid_t child = fork();
+    if (child <= 0) {
+        if (!child) prctl(PR_SET_PDEATHSIG, SIGKILL);
+        sigprocmask(SIG_SETMASK, &old, nullptr);
+        return;
+    }
+    for (int st;;) {
+        if (waitpid(child, &st, WNOHANG) == child) {
+            if (!WIFSIGNALED(st)) _exit(WEXITSTATUS(st));
+            const struct rlimit none = { 1, 1 };   /* (0 does not count where core_pattern is a pipe) */
+            setrlimit(RLIMIT_CORE, &none);   /* (the child's is the one to look at) */
+            signal(WTERMSIG(st), SIG_DFL);
+            sigprocmask(SIG_SETMASK, &old, nullptr);
+            raise(WTERMSIG(st));
+            _exit(128 + WTERMSIG(st));
+        }
+        siginfo_t si;
+        const int s = sigwaitinfo(&all, &si);
+        if (s > 0 && s != SIGCHLD && si.si_code <= 0) kill(child, s);   /* (sent by a process; what the terminal sends, both get) */
+    }
+}
+
 int main(int argc, char **argv)
 {
+    leave_system_pid();
     argc = wine_cli_drop_loader(argc, argv);
     if (const char *m = getenv("TITANIA_MILESTONES")) tt_milestones_on = (*m && strcmp(m, "0")) ? 1 : 0;
     /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the
@@ -3768,7 +3878,7 @@ int main(int argc, char **argv)
     tt_exit_process(exit_status);
 }
 
-TT_EXPORTS("kernel32", process, TT_X(CreateThread))
+TT_EXPORTS("kernel32", process, TT_X(CreateThread), TT_X(TitaniaStackCallTest))
 
 /* ntdll bits DXVK & CRTs look up with GetProcAddress */
 /* TRUE from the start of ExitProcess's shutdown (Windows' LdrpShutdownInProgress) */

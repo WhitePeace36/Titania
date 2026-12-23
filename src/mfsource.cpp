@@ -1740,7 +1740,7 @@ public:
                     if (AVDictionaryEntry *le = av.av_dict_get(st->metadata, "language", nullptr, 0)) {
                         if (le->value && le->value[0]) {
                             if (is_asf) {
-                                if (WCHAR *w = tt_u2w(le->value, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                                if (WCHAR *w = tt_a2w(le->value, -1, 65001)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
                             } else if (strcasecmp(le->value, "und") != 0) {
                                 /* Windows MP4/MF sources report ISO 639-1 2-letter BCP-47 tags where defined;
                                  * 3-letter codes without an ISO 639-1 mapping (e.g. "ang") are omitted. */
@@ -1758,7 +1758,7 @@ public:
                                 if (!tag && strlen(le->value) == 2) tag = le->value;
                                 if (!tag && !is_mp4) tag = le->value;
                                 if (tag) {
-                                    if (WCHAR *w = tt_u2w(tag, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                                    if (WCHAR *w = tt_a2w(tag, -1, 65001)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
                                 }
                             }
                         }
@@ -1768,7 +1768,7 @@ public:
                 if (is_mp4) {
                     for (const auto &kv : mp4_track_names) {
                         if (kv.first == id) {
-                            if (WCHAR *w = tt_u2w(kv.second.c_str(), -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                            if (WCHAR *w = tt_a2w(kv.second.c_str(), -1, 65001)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
                             name_set = true;
                             break;
                         }
@@ -1779,7 +1779,7 @@ public:
                     if (!is_mp4 && (!ne || !ne->value || !ne->value[0]))
                         ne = av.av_dict_get(st->metadata, "handler_name", nullptr, 0);
                     if (ne && ne->value && ne->value[0]) {
-                        if (WCHAR *w = tt_u2w(ne->value, -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                        if (WCHAR *w = tt_a2w(ne->value, -1, 65001)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
                     }
                 }
             }

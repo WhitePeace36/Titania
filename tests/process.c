@@ -5239,6 +5239,12 @@ static LONGLONG spi_create_time(DWORD pid)
         off += next;
     }
 }
+static HANDLE ctime_looked(DWORD parent, BOOL make)   /* set when the parent has looked twice */
+{
+    WCHAR name[40];
+    swprintf(name, 40, L"titania-ctime-%lu", parent);
+    return make ? CreateEventW(NULL, TRUE, FALSE, name) : OpenEventW(SYNCHRONIZE, FALSE, name);
+}
 static int ctime_child(DWORD parent)
 {
     LONGLONG p1 = spi_create_time(parent), self = spi_create_time(GetCurrentProcessId());
@@ -5251,6 +5257,8 @@ static int ctime_child(DWORD parent)
     if (p1 != p2) return 2;
     if (p1 > self) return 3;
     if (gpt - self > 10000000 || self - gpt > 10000000) return 4;   /* GetProcessTimes agrees (to a second) */
+    HANDLE looked = ctime_looked(parent, FALSE);   /* (there is none when another test starts this child) */
+    if (looked && WaitForSingleObject(looked, 20000)) return 5;
     return 0;
 }
 static void test_create_times(void)
@@ -5259,16 +5267,18 @@ static void test_create_times(void)
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     swprintf(cmd, MAX_PATH + 32, L"\"%ls\" ctime %lu", exe, GetCurrentProcessId());
     STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    HANDLE looked = ctime_looked(GetCurrentProcessId(), TRUE);   /* the child lives until then (bug: on a busy computer it had ended before the first look, and a process that has ended is not listed) */
+    CHECK(looked != NULL);
     CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
     LONGLONG me = spi_create_time(GetCurrentProcessId()), c1 = spi_create_time(pi.dwProcessId);
     Sleep(30);
     LONGLONG c2 = spi_create_time(pi.dwProcessId);
+    SetEvent(looked);
     DWORD code = 99;
     WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(looked);
     if (code) { printf("FAIL: the child's view of CreateTime: %lu\n", code); fails++; }
-    /* (the child may have ended before the second look: then it is not listed) */
-    CHECK(me && c1 && me <= c1 && (!c2 || c2 == c1));
+    CHECK(me && c1 && me <= c1 && c2 == c1);
 }
 
 /* STARTUPINFO.lpReserved2 (the CRT's inherited descriptors) is copied into the child: a bad pointer is

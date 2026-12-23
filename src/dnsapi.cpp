@@ -797,7 +797,7 @@ std::u16string to16(const void *s, int cs)   /* a dnsapi string in charset cs */
 {
     if (!s) return u"";
     if (cs == CS_UNICODE) return std::u16string((const char16_t *)s);
-    WCHAR *w = cs == CS_UTF8 ? tt_u2w((const char *)s, -1) : tt_a2w((const char *)s, -1, tt_acp);
+    WCHAR *w = tt_a2w((const char *)s, -1, cs == CS_UTF8 ? 65001 : tt_acp);
     std::u16string r = w ? (const char16_t *)w : u"";
     free(w);
     return r;
@@ -1267,7 +1267,7 @@ DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
             if (!s || !n) return u"";
             if (scs == CS_UNICODE) return std::u16string((const char16_t *)s, n);
             if (n > INT_MAX) return u"";
-            WCHAR *w = scs == CS_UTF8 ? tt_u2w((const char *)s, (int)n) : tt_a2w((const char *)s, (int)n, tt_acp);
+            WCHAR *w = tt_a2w((const char *)s, (int)n, scs == CS_UTF8 ? 65001 : tt_acp);
             std::u16string r = w ? (const char16_t *)w : u"";
             free(w);
             return r;
@@ -4470,7 +4470,7 @@ bool read_dns_input_str(const void *src, DWORD cch, int cs, std::u16string &out1
     }
     if (n == 0) return true;
     if (n > (size_t)INT_MAX) return false;
-    WCHAR *w = (cs == CS_UTF8) ? tt_u2w((const char *)src, (int)n) : tt_a2w((const char *)src, (int)n, tt_acp);
+    WCHAR *w = tt_a2w((const char *)src, (int)n, cs == CS_UTF8 ? 65001 : tt_acp);
     if (!w) return false;
     out16.assign((const char16_t *)w);
     free(w);
