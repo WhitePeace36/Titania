@@ -758,22 +758,42 @@ static void test_avi_msi(void)
     CHECK(!n, "Save of an empty .wav left %lu bytes of the old file", (unsigned long)n);
     IPersistFile_Release(pf); AVIFileRelease(f); AVIFileExit(); DeleteFileW(p); DeleteFileW(q);
 
-    /* a database made over a file, or saved to one, and closed without MsiDatabaseCommit: the file is still there */
+    /* a database made over a file, or saved to one, and closed without MsiDatabaseCommit: Windows deletes the file
+     * then (msi:db, db.c:111 and :155), but does not cut it before, nor touch it when the open fails */
     UINT (WINAPI *mopen)(LPCWSTR, LPCWSTR, DWORD *) = proc("msi", "MsiOpenDatabaseW");
     UINT (WINAPI *commit)(DWORD) = proc("msi", "MsiDatabaseCommit"), (WINAPI *mclose)(DWORD) = proc("msi", "MsiCloseHandle");
     DWORD db = 0;
     swprintf(p, MAX_PATH, L"%ls\\a.msi", g_dir); swprintf(q, MAX_PATH, L"%ls\\b.msi", g_dir);
     put(p, OLD, sizeof OLD - 1); put(q, OLD, sizeof OLD - 1);
-    CHECK(mopen(p, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db) == 0, "MSIDBOPEN_CREATE over a file");
+    h = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    UINT r3 = mopen(p, (LPCWSTR)3 /* MSIDBOPEN_CREATE */, &db);
+    CloseHandle(h);
+    CHECK(r3 == ERROR_OPEN_FAILED && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file held without sharing: %u", r3);
+    CHECK(mopen(p, (LPCWSTR)3, &db) == 0 && holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE over a file");
     mclose(db);
-    CHECK(holds(p, OLD, sizeof OLD - 1), "MSIDBOPEN_CREATE without a commit: the old file is lost");
+    CHECK(GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES, "MSIDBOPEN_CREATE without a commit: the old file stayed");
     CHECK(mopen(p, (LPCWSTR)3, &db) == 0 && commit(db) == 0, "MSIDBOPEN_CREATE and commit");
     mclose(db);
     free(slurp(p, &n));
     CHECK(n > 512, "the committed database has %lu bytes", (unsigned long)n);
-    CHECK(mopen(p, q, &db) == 0, "MsiOpenDatabase with an output database");
+    /* opens that fail: no storage at all, a storage without tables, a file held without sharing */
+    WCHAR bad[MAX_PATH]; IStorage *stg = NULL;
+    swprintf(bad, MAX_PATH, L"%ls\\bad.msi", g_dir); put(bad, OLD, sizeof OLD - 1);
+    CHECK(mopen(bad, q, &db) != 0 && holds(q, OLD, sizeof OLD - 1), "a failed open of a file that is no database: the output database is lost");
+    CHECK(StgCreateDocfile(bad, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg) == S_OK, "StgCreateDocfile");
+    if (stg) IStorage_Release(stg);
+    CHECK(mopen(bad, q, &db) != 0 && holds(q, OLD, sizeof OLD - 1), "a failed open of a storage without tables: the output database is lost");
+    DeleteFileW(bad);
+    h = CreateFileW(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    UINT r0 = mopen(p, NULL /* MSIDBOPEN_READONLY */, &db), r1 = mopen(p, (LPCWSTR)1, &db);
+    CloseHandle(h);
+    h = CreateFileW(q, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    UINT ro = mopen(p, q, &db);
+    CloseHandle(h);
+    CHECK(r0 == ERROR_OPEN_FAILED && r1 == r0 && ro == r0 && holds(q, OLD, sizeof OLD - 1), "databases held without sharing: %u, %u, output %u", r0, r1, ro);
+    CHECK(mopen(p, q, &db) == 0 && holds(q, OLD, sizeof OLD - 1), "MsiOpenDatabase with an output database");
     mclose(db);
-    CHECK(holds(q, OLD, sizeof OLD - 1), "an output database without a commit: the old file is lost");
+    CHECK(GetFileAttributesW(q) == INVALID_FILE_ATTRIBUTES, "an output database without a commit: the old file stayed");
     CHECK(mopen(p, q, &db) == 0 && commit(db) == 0, "output database and commit");
     mclose(db);
     CHECK(!holds(q, OLD, sizeof OLD - 1), "the committed output database");

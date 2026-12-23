@@ -8,6 +8,7 @@
  */
 #include "msi.h"
 #include "util/endian.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -745,8 +746,10 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
             }
         }
     } lg{ this };
-    /* the database to write: may it be written? An old one is not cut here (the commit replaces it whole) */
+    /* the database to write: may it be written? An old one is not cut here (the commit replaces it whole), and while the
+     * open can still fail only a file made here is created_new. After it Windows deletes an old one too, unless committed */
     auto claim = [this](const std::string &p) {
+        if (tt_save_share_check(p.c_str())) return false;
         int fd = ::open(p.c_str(), O_WRONLY | O_CLOEXEC);
         created_new = fd < 0 && errno == ENOENT;
         if (created_new) fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
@@ -764,6 +767,11 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         if (!db_lock_acquire(ok, true)) return E_OPEN_FAILED;
         lock_out_key = std::move(ok);
     }
+    /* open elsewhere without sharing (inferred: the error of a database that is open) */
+    struct stat held;
+    if (!stat(unix_path.c_str(), &held) &&
+        tt_share_check(held.st_dev, held.st_ino, in_write ? 3 /* FILE_READ_DATA | FILE_WRITE_DATA */ : 1, 7))
+        return E_OPEN_FAILED;
     if (m == 3 || m == 4) {   /* MSIDBOPEN_CREATE / CREATEDIRECT */
         codepage = 0;
         strings.assign(5, ustr());   /* 0: header; 1..4: reserved bootstrap slots (Win11 _StringPool layout) */
@@ -775,6 +783,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         dirty = true;
         if (m == 3) {
             if (!claim(unix_path)) return E_OPEN_FAILED;
+            created_new = true;
         }
         lg.ok = true;
         return ERROR_SUCCESS;
@@ -842,6 +851,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         std::vector<uint8_t> d;
         if (stg.read_stream(si->second, d)) suminfo->load(d);
     }
+    if (!out_path.empty()) created_new = true;
     lg.ok = true;
     return ERROR_SUCCESS;
 }
