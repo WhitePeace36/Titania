@@ -9865,3 +9865,5 @@ src/kernel32_p3_ext.cpp        ^test_folders_1440\b
 src/ntdll_ktm_syscalls.cpp     ^test_folders_1440\b
 tests/dir_reads.c              ^test_folders_1440\b
 tests/folder_faults.c          ^test_folders_1440\b
+src/share.cpp                  ^test_folders_1440\b
+src/dirwatch.cpp               ^test_folders_1440\b

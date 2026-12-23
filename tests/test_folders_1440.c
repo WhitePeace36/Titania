@@ -1,5 +1,8 @@
 /*
  * FindFirstFile, attributes by handle, DeleteFile, CopyFile, CopyFile2, ReplaceFile and MoveFile (batch FOLDERS). Started by folders.sh: PART FOLDER [OTHER_VOLUME].
+ * Recorded on Windows 11 26100, x64 = x86: sweep117 fullprog.CopyFile2.* (the callbacks, a cancelled copy leaves no target), sweep113
+ * volume.full.CopyFile.over_existing (a failed one neither), link.ReplaceFile.backup_open (1175, nothing changed) and volume.cross.* . Of the callback after
+ * a cancel only the number is recorded, not that it is ERROR. From the documentation: streams, attributes and the callbacks of streams, MoveFile to another drive.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -24,6 +27,13 @@ static void put(const char *p, const char *text)
 {
     DWORD n; HANDLE f = CreateFileA(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, text, (DWORD)strlen(text), &n, NULL), "%s: %lu", p, GLE);
+    CloseHandle(f);
+}
+static void put_mb(const char *p, char c, int mb)
+{
+    static char b[1 << 20]; DWORD n; HANDLE f = CreateFileA(p, GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    memset(b, c, sizeof b);
+    for (int i = 0; i < mb; i++) CHECK(WriteFile(f, b, sizeof b, &n, NULL) && n == sizeof b, "%s: %lu", p, GLE);
     CloseHandle(f);
 }
 /* the first 63 characters, "(none)" for no file */
@@ -59,6 +69,166 @@ static void empty(const char *dir)
     CHECK(!*list(dir, "*"), "left:%s", list(dir, "*"));
 }
 
+/* ---- F-T4: what a copy takes along, what it leaves alone */
+static void copy_streams(void)
+{
+    put(at("a"), "data"); put(at("a:one"), "1"); put(at("a:Zone.Identifier"), "zone");
+    CHECK(CopyFileA(at("a"), at("b"), TRUE), "%lu", GLE);
+    HOLDS(at("b"), "data"); HOLDS(at("b:one"), "1"); HOLDS(at("b:Zone.Identifier"), "zone");
+    HOLDS(at("a:one"), "1");
+    /* over a file: its own streams go, as a file that is written anew loses them */
+    put(at("c"), "old text, longer"); put(at("c:gone"), "g"); put(at("c:one"), "other");
+    CHECK(CopyFileA(at("a"), at("c"), FALSE), "%lu", GLE);
+    HOLDS(at("c"), "data"); HOLDS(at("c:one"), "1"); HOLDS(at("c:gone"), "(none)"); HOLDS(at("c:Zone.Identifier"), "zone");
+    CHECK(!strcmp(list(D, "*"), " a b c"), "%s", list(D, "*"));
+    /* the streams go with a delete of the copy */
+    CHECK(DeleteFileA(at("c")), "%lu", GLE);
+    put(at("c"), "new"); HOLDS(at("c:one"), "(none)");
+    empty(D);
+}
+/* FOL-5: a copy that becomes a stream has no streams of its own */
+static void copy_to_stream(void)
+{
+    WIN32_FIND_STREAM_DATA sd; WCHAR w[MAX_PATH]; char seen[256] = "";
+    put(at("a"), "data"); put(at("a:one"), "1"); put(at("q"), "q");
+    CHECK(CopyFileA(at("a"), at("q:x"), FALSE), "%lu", GLE);
+    HOLDS(at("q:x"), "data"); HOLDS(at("q"), "q");
+    MultiByteToWideChar(CP_ACP, 0, at("q"), -1, w, MAX_PATH);
+    HANDLE h = FindFirstStreamW(w, FindStreamInfoStandard, &sd, 0);
+    CHECK(h != INVALID_HANDLE_VALUE, "%lu", GLE);
+    if (h != INVALID_HANDLE_VALUE) {
+        do snprintf(seen + strlen(seen), sizeof seen - strlen(seen), " %ls", sd.cStreamName); while (FindNextStreamW(h, &sd));
+        FindClose(h);
+    }
+    CHECK(!strcmp(seen, " ::$DATA :x:$DATA"), "%s", seen);
+    /* nor has a device: the streams of the source change nothing */
+    CHECK(CopyFileA(at("a"), "NUL", FALSE) == CopyFileA(at("q:x"), "NUL", FALSE), "%lu", GLE);
+    empty(D);
+}
+static HANDLE during = INVALID_HANDLE_VALUE;
+static DWORD CALLBACK open_target(LARGE_INTEGER t, LARGE_INTEGER d, LARGE_INTEGER s, LARGE_INTEGER sd, DWORD n, DWORD why, HANDLE a, HANDLE b, void *p)
+{
+    (void)t; (void)d; (void)s; (void)sd; (void)n; (void)why; (void)a; (void)b; (void)p;
+    if (during == INVALID_HANDLE_VALUE) during = CreateFileA(at("u"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    return PROGRESS_CONTINUE;
+}
+static void copy_keeps(void)
+{
+    /* everybody who has the target open, and its other names, see the copy */
+    char b[64] = ""; DWORD n;
+    put(at("a"), "new contents"); put(at("t"), "old");
+    CHECK(CreateHardLinkA(at("t2"), at("t"), NULL), "%lu", GLE);
+    CHECK(CopyFileA(at("a"), at("t"), FALSE), "%lu", GLE);
+    HOLDS(at("t"), "new contents"); HOLDS(at("t2"), "new contents");
+    put(at("u"), "old");
+    HANDLE f = CreateFileA(at("u"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(CopyFileA(at("a"), at("u"), FALSE), "%lu", GLE);
+    CHECK(ReadFile(f, b, 63, &n, NULL) && !strcmp(b, "new contents"), "\"%s\"", b);
+    CloseHandle(f);
+    /* it is the same file as before, also for who opens it while the copy runs (FOL-4) */
+    BY_HANDLE_FILE_INFORMATION i1, i2;
+    put(at("u"), "old");
+    f = CreateFileA(at("u"), 0, 7, NULL, OPEN_EXISTING, 0, NULL); CHECK(GetFileInformationByHandle(f, &i1), "%lu", GLE); CloseHandle(f);
+    Sleep(20);
+    CHECK(CopyFileExA(at("a"), at("u"), open_target, NULL, NULL, 0), "%lu", GLE);
+    memset(b, 0, sizeof b);
+    CHECK(during != INVALID_HANDLE_VALUE && ReadFile(during, b, 63, &n, NULL) && !strcmp(b, "new contents"), "\"%s\"", b);
+    CloseHandle(during);
+    f = CreateFileA(at("u"), 0, 7, NULL, OPEN_EXISTING, 0, NULL); CHECK(GetFileInformationByHandle(f, &i2), "%lu", GLE); CloseHandle(f);
+    CHECK(i1.nFileIndexLow == i2.nFileIndexLow && i1.nFileIndexHigh == i2.nFileIndexHigh, "another file id");
+    CHECK(!CompareFileTime(&i1.ftCreationTime, &i2.ftCreationTime), "another creation time");
+    /* attributes and last write time are the source's */
+    FILETIME w, w2; ULARGE_INTEGER past = { .QuadPart = 132000000000000000ull };
+    w.dwLowDateTime = past.LowPart; w.dwHighDateTime = past.HighPart;
+    f = CreateFileA(at("a"), GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL); SetFileTime(f, NULL, NULL, &w); CloseHandle(f);
+    SetFileAttributesA(at("a"), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    put(at("v"), "old");
+    CHECK(CopyFileA(at("a"), at("v"), FALSE), "%lu", GLE);
+    HOLDS(at("v"), "new contents");
+    CHECK((GetFileAttributesA(at("v")) & 0x2027) == 0x2001, "%lx", (unsigned long)GetFileAttributesA(at("v")));
+    f = CreateFileA(at("v"), GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL); GetFileTime(f, NULL, NULL, &w2); CloseHandle(f);
+    CHECK(!CompareFileTime(&w, &w2));
+    CHECK(!CopyFileA(at("t"), at("v"), FALSE) && GetLastError() == ERROR_ACCESS_DENIED, "%lu", GLE);   /* read-only */
+    HOLDS(at("v"), "new contents");
+    empty(D);
+}
+/* what a program that watches the folder is told of a copy over a file: that this file changed, and no other name */
+static void copy_watched(void)
+{
+    static DWORD buf[4096]; char seen[1024] = ""; DWORD n = 0;
+    OVERLAPPED ov = { .hEvent = CreateEventA(NULL, FALSE, FALSE, NULL) };
+    const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    put(at("a"), "new"); put(at("a:s"), "s"); put(at("t"), "old text");
+    HANDLE d = CreateFileA(D, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, filter, NULL, &ov, NULL), "%lu", GLE);
+    CHECK(CopyFileA(at("a"), at("t"), FALSE), "%lu", GLE);
+    put(at("end"), "x");
+    for (int done = 0; !done;) {
+        if (WaitForSingleObject(ov.hEvent, 5000)) { CHECK(!"no event"); break; }
+        GetOverlappedResult(d, &ov, &n, FALSE);
+        for (FILE_NOTIFY_INFORMATION *i = (void *)buf; n; i = (void *)((char *)i + i->NextEntryOffset)) {
+            char name[MAX_PATH] = ""; WideCharToMultiByte(CP_ACP, 0, i->FileName, (int)i->FileNameLength / 2, name, MAX_PATH - 1, NULL, NULL);
+            if (!strcmp(name, "end")) { done = 1; break; }
+            if (!strchr(name, ':')) snprintf(seen + strlen(seen), sizeof seen - strlen(seen), " %lu:%s", (unsigned long)i->Action, name);
+            if (!i->NextEntryOffset) break;
+        }
+        if (!done) ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, filter, NULL, &ov, NULL);
+    }
+    CloseHandle(d); CloseHandle(ov.hEvent);
+    CHECK(!strncmp(seen, " 3:t", 4), "%s", seen);
+    for (char *p = seen; *p; p += 4) if (strncmp(p, " 3:t", 4)) { CHECK(!"another name or action", "%s", seen); break; }
+    HOLDS(at("t"), "new");
+    empty(D);
+}
+/* ---- F-T4: a copy that fails (folders.sh: no file may be larger than 4 MB) leaves no target, also where one was: sweep113 volume.full.CopyFile.over_existing */
+static void copy_fails(void)
+{
+    put(at("t"), "old target"); put(at("t:s"), "its stream");
+    CHECK(!CopyFileA(at("big5"), at("t"), FALSE), "the copy of 5 MB");
+    HOLDS(at("t"), "(none)"); HOLDS(at("t:s"), "(none)");
+    CHECK(!CopyFileA(at("big5"), at("new"), FALSE)); HOLDS(at("new"), "(none)");
+    CHECK(!strcmp(list(D, "*"), " big5"), "%s", list(D, "*"));
+    empty(D);
+}
+
+/* ---- F-T4: CopyFile2 tells its progress */
+static int cb_n, cb_act, cb_at; static char cb_seen[256];
+static COPYFILE2_MESSAGE_ACTION CALLBACK cb2(const COPYFILE2_MESSAGE *m, void *ctx)
+{
+    CHECK(ctx == &cb_n);
+    cb_n++;
+    snprintf(cb_seen + strlen(cb_seen), sizeof cb_seen - strlen(cb_seen), "%d", (int)m->Type);
+    if (m->Type == COPYFILE2_CALLBACK_CHUNK_FINISHED)
+        CHECK(m->Info.ChunkFinished.dwStreamNumber && m->Info.ChunkFinished.uliStreamBytesTransferred.QuadPart == m->Info.ChunkFinished.uliStreamSize.QuadPart &&
+              m->Info.ChunkFinished.uliTotalBytesTransferred.QuadPart <= m->Info.ChunkFinished.uliTotalFileSize.QuadPart && m->Info.ChunkFinished.hSourceFile);
+    return (int)m->Type == cb_at ? cb_act : COPYFILE2_PROGRESS_CONTINUE;
+}
+static void copy2(void)
+{
+    static const struct { int at, act; const char *seen; LONG hr; BOOL there; } T[] = {
+        { 0, 0, "3124", 0, TRUE },
+        { COPYFILE2_CALLBACK_STREAM_STARTED, COPYFILE2_PROGRESS_CANCEL, "36", (LONG)0x800704D3, FALSE },
+        { COPYFILE2_CALLBACK_CHUNK_STARTED, COPYFILE2_PROGRESS_CANCEL, "316", (LONG)0x800704D3, FALSE },
+        { COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_PROGRESS_CANCEL, "3126", (LONG)0x800704D3, FALSE },
+        { COPYFILE2_CALLBACK_STREAM_FINISHED, COPYFILE2_PROGRESS_CANCEL, "3124", (LONG)0x800704D3, FALSE },
+        { COPYFILE2_CALLBACK_STREAM_STARTED, COPYFILE2_PROGRESS_QUIET, "3", 0, TRUE },
+    };
+    put_mb(at("m"), 'm', 1);
+    for (unsigned i = 0; i < 2 * sizeof T / sizeof *T; i++) {
+        const int over = i & 1; i /= 2;
+        COPYFILE2_EXTENDED_PARAMETERS ep = { sizeof ep, 0, NULL, cb2, &cb_n };
+        WCHAR a[MAX_PATH], b[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, at("m"), -1, a, MAX_PATH); MultiByteToWideChar(CP_ACP, 0, at("t"), -1, b, MAX_PATH);
+        DeleteFileA(at("t")); if (over) put(at("t"), "old");
+        cb_n = 0; cb_seen[0] = 0; cb_at = T[i].at; cb_act = T[i].act;
+        LONG hr = CopyFile2(a, b, &ep);
+        CHECK(hr == T[i].hr && !strcmp(cb_seen, T[i].seen), "row %u over %d: %08lx %s", i, over, (unsigned long)hr, cb_seen);
+        CHECK((GetFileAttributesA(at("t")) != INVALID_FILE_ATTRIBUTES) == T[i].there, "row %u over %d", i, over);
+        i = i * 2 + (unsigned)over;
+    }
+    empty(D);
+}
+
 /* A stream mark survives a commit: DeleteFile finds the streams that stay under the name (it no longer reads the folder for them) */
 static void commit_over_streams(void)
 {
@@ -76,6 +246,36 @@ static void commit_over_streams(void)
     put(at("x1"), "other"); HOLDS(at("x1:s"), "(none)");
     DeleteFileA(at("x1"));
 }
+/* ---- F-T4: ReplaceFile */
+/* a stream that finds no name is told, not left out: a move would delete the source */
+static void long_stream(void)
+{
+    char s[300] = "l1:", t[300] = "l2:";
+    memset(s + 3, 'n', 240); memset(t + 3, 'n', 240);
+    put(at("l1"), "data"); put(at(s), "stream"); put(at("l2"), "old");
+    HOLDS(at(s), "stream");
+    if (CopyFileA(at("l1"), at("l2"), FALSE)) { HOLDS(at("l2"), "data"); HOLDS(at(t), "stream"); }
+    else HOLDS(at("l2"), "(none)");
+}
+static void replace(void)
+{
+    long_stream();
+    put(at("t"), "old"); put(at("n"), "new"); put(at("bak"), "older");
+    SetFileAttributesA(at("t"), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+    HANDLE f = CreateFileA(at("bak"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(!ReplaceFileA(at("t"), at("n"), at("bak"), 0, NULL, NULL) && GetLastError() == ERROR_UNABLE_TO_REMOVE_REPLACED, "open backup: %lu", GLE);
+    HOLDS(at("t"), "old"); HOLDS(at("n"), "new"); HOLDS(at("bak"), "older");
+    CloseHandle(f);
+    SetFileAttributesA(at("bak"), FILE_ATTRIBUTE_READONLY);
+    CHECK(!ReplaceFileA(at("t"), at("n"), at("bak"), 0, NULL, NULL) && GetLastError() == ERROR_UNABLE_TO_REMOVE_REPLACED, "read-only backup: %lu", GLE);
+    HOLDS(at("t"), "old"); HOLDS(at("n"), "new"); HOLDS(at("bak"), "older");
+    SetFileAttributesA(at("bak"), FILE_ATTRIBUTE_NORMAL);
+    CHECK(ReplaceFileA(at("t"), at("n"), at("bak"), 0, NULL, NULL), "%lu", GLE);
+    HOLDS(at("t"), "new"); HOLDS(at("n"), "(none)"); HOLDS(at("bak"), "old");
+    CHECK((GetFileAttributesA(at("t")) & 0x2002) == 0x2002, "attributes %lx", (unsigned long)GetFileAttributesA(at("t")));
+    empty(D);
+}
+
 /* ---- RH-3, PERF-16: order and masks; FN-1: one handle in two threads */
 static HANDLE fn_h; static volatile LONG fn_seen[3000], fn_go;
 static DWORD WINAPI next_files(void *p)
@@ -168,6 +368,10 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "deletes")) deletes();
     else if (!strcmp(argv[1], "marks")) marks();
     else if (!strcmp(argv[1], "nomarks")) stream_goes("x", FILE_ATTRIBUTE_NORMAL);   /* FOL-7: a file system without attributes (folder_faults.c) */
+    else if (!strcmp(argv[1], "copy")) { copy_streams(); copy_to_stream(); copy_keeps(); copy_watched(); }
+    else if (!strcmp(argv[1], "fails")) copy_fails();
+    else if (!strcmp(argv[1], "copy2")) copy2();
+    else if (!strcmp(argv[1], "replace")) replace();
     else return 2;
     if (g_fail) { printf("%s: %d failed\n", argv[1], g_fail); return 1; }
     printf("part %s ok\n", argv[1]);

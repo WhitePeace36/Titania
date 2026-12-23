@@ -1,5 +1,5 @@
 #!/bin/sh
-# folders.sh FOLDER_OF_THE_TESTS PART...: test_folders_1440.exe with an empty folder on each of two file systems or inside the prefix, a counter of folder reads and a readdir as strict as POSIX allows.
+# folders.sh FOLDER_OF_THE_TESTS PART...: test_folders_1440.exe with an empty folder on each of two file systems or inside the prefix, a counter of folder reads, a limit for a file and a readdir as strict as POSIX allows.
 B=$1; shift
 T=$B/../titania X=$B/test_folders_1440.exe
 D=$(mktemp -d /tmp/ttfo-XXXXXX) O=$(mktemp -d /dev/shm/ttfo-XXXXXX) || exit 1
@@ -26,6 +26,9 @@ for part; do
         p=$TITANIA_PREFIX/drive_c/ttfo-$$; mkdir -p "$p"
         LD_PRELOAD=$B/folder_faults.so "$T" "$X" nomarks "C:\\ttfo-$$" || fail=1
         rm -rf "$p";;
+    fails)
+        head -c 5242880 /dev/zero >"$d/big5"
+        prlimit --fsize=4194304 "$T" "$X" fails "$(win "$d")" || fail=1;;
     threads) LD_PRELOAD=$B/one_dirent.so "$T" "$X" threads "$(win "$d")" || fail=1;;
     *)  "$T" "$X" "$part" "$(win "$d")" "$(win "$O")" || fail=1;;
     esac
