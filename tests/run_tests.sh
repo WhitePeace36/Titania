@@ -734,6 +734,7 @@ fi
 run "addrspace (nothing above lpMaximumApplicationAddress: heaps, stacks, TEBs, views, DLLs, a full address space; the limit itself)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace.exe
 if [ "$B" = build32 ]; then
     run "addrspace, large-address-aware (4 GiB: the upper half is used)" "ADDRSPACE OK" env TITANIA_STRICT=1 ../titania addrspace_laa.exe
+    run "test_vm_free_unlocked_1440 full (hardly any address space left: the moved pages do not cost another thread its allocation)" "VM FREE FULL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_VM_TEST=pause PROTON_FORCE_LARGE_ADDRESS_AWARE=1 ../titania test_vm_free_unlocked_1440.exe full
     run "addrspace under PROTON_FORCE_LARGE_ADDRESS_AWARE" "ADDRSPACE OK" env TITANIA_STRICT=1 PROTON_FORCE_LARGE_ADDRESS_AWARE=1 ../titania addrspace.exe forced
     run "addrspace under ulimit -s unlimited (the legacy mmap layout: the runtime starts again with a stack limit)" "ADDRSPACE OK" sh -c 'ulimit -s unlimited && TITANIA_STRICT=1 exec ../titania addrspace.exe'
     run "addrspace: host libraries of a Vulkan instance stay above 2 GiB (loaded before the reservation)" "ADDRSPACE HOSTLIBS OK" ${NO_VK:+skip="ADDRSPACE HOSTLIBS SKIP"} env TITANIA_PRELOAD_GPU=1 ../titania addrspace.exe hostlibs

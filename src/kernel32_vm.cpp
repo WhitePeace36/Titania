@@ -9,6 +9,7 @@
 #include "util/fd_io.h"
 #include "util/x64_thunk.h"
 #include "module_lookup.h"
+#include <linux/futex.h>
 #include <algorithm>
 #include <link.h>
 #include <sys/prctl.h>
@@ -2771,6 +2772,28 @@ static int vm_away_test(void)   /* TITANIA_VM_TEST (tests). 1: pause before the 
     static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : 0; }();
     return v;
 }
+/* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while */
+static uint32_t vm_away_begun, vm_away_done;
+/* An allocation found no room: the moves that are running are over when this returns true, and it may try once more. Not with
+ * mem_lock, or any other lock that a free takes after it. */
+static bool vm_away_wait(void)
+{
+    if (sizeof(void *) == 8) return false;
+    const uint32_t begun = __atomic_load_n(&vm_away_begun, __ATOMIC_ACQUIRE);
+    uint32_t done = __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE);
+    if (done == begun) return false;
+    for (; (int32_t)(begun - done) > 0; done = __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
+    return true;
+}
+/* are 256 MB free beside [lo, hi)? (false, too, when the kernel cannot tell: before Linux 6.11) */
+static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
+{
+    constexpr uintptr_t NEED = 256u << 20;
+    uintptr_t a = 0, e = 0;
+    if (lo > NEED && host_vma_range_fast(lo - NEED, &a, &e) == 1 && a >= lo) return true;
+    return host_vma_range_fast(hi, &a, &e) == 1 && a > hi && a - hi >= NEED;
+}
 struct vm_away {
     static constexpr size_t LARGE = 4u << 20, TABLE = 2u << 20;   /* below LARGE, freeing takes hardly longer than moving */
     struct { void *at; size_t size; } part[16];
@@ -2789,14 +2812,17 @@ struct vm_away {
     __attribute__((noinline, cold)) void take_mapped(void *a, size_t size)
     {
         /* a free place, aligned like the range (whole page tables move then). Only a hint: MREMAP_FIXED that fails can leave a
-         * hole, which another thread's mapping may fill. i386: not out of the last 256 MB, which others may want meanwhile */
-        const size_t space = size + TABLE + (sizeof(void *) == 4 ? 256u << 20 : 0);
-        void *room = mmap(NULL, space, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+         * hole, which another thread's mapping may fill. i386: not where it would be scarce, others may want it meanwhile */
+        void *room = mmap(NULL, size + TABLE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (room == MAP_FAILED) return;
-        munmap(room, space);
+        const bool scarce = sizeof(void *) == 4 && !vm_room_beside((uintptr_t)room, (uintptr_t)room + size + TABLE);
+        munmap(room, size + TABLE);
+        if (scarce) return;
         int had = n;
         move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
-        if (!had && n) tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
+        if (had || !n) return;
+        tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
+        __atomic_fetch_add(&vm_away_begun, 1, __ATOMIC_RELEASE);
     }
 private:
     void move(uintptr_t a, uintptr_t to, size_t size)
@@ -2824,10 +2850,10 @@ private:
         if (vm_away_test() == 1) { timespec ts = { 0, 200000000 }; nanosleep(&ts, NULL); }   /* (tests: what others can do meanwhile) */
         for (int i = 0; i < n; i++) {
             /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
-             * 6.17 it lets them in between two steps). At most 65 steps, however little of the range is in use, and none ends
+             * 6.17 it lets them in between two steps). At most 17 steps, however little of the range is in use, and none ends
              * within a huge page */
             uintptr_t p = (uintptr_t)part[i].at;
-            const uintptr_t e = p + part[i].size, step = (part[i].size / 64 + TABLE - 1) & ~(TABLE - 1);
+            const uintptr_t e = p + part[i].size, step = (part[i].size / 16 + TABLE - 1) & ~(TABLE - 1);
             for (uintptr_t next; p < e; p = next) {
                 const uintptr_t d = step - p % step;
                 next = e - p > d ? p + d : e;
@@ -2837,6 +2863,8 @@ private:
             munmap(part[i].at, part[i].size);
             tt_vm_unhide_range(part[i].at, part[i].size);
         }
+        __atomic_fetch_add(&vm_away_done, 1, __ATOMIC_RELEASE);
+        if (sizeof(void *) == 4) syscall(SYS_futex, &vm_away_done, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
         tt_nosuspend_leave();
     }
 };
@@ -2928,7 +2956,7 @@ static uintptr_t vm_builtin_hi;   /* x64: monotonically descending ceiling leavi
  * immediately above ntdll.dll and 1 MiB free gaps between builtin DLLs so hook engines probing for ±2 GB
  * trampoline pages via VirtualAlloc(hint, ...) succeed immediately). The caller maps what it likes over it
  * and gives all of it back. */
-void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
+static void *vm_map_try(void *addr, size_t size, int prot, unsigned flags)
 {
     vm_change changed_;   /* (when it returns) */
     size = (size + 0xFFF) & ~(size_t)0xFFF;
@@ -2979,6 +3007,11 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
     mem_lock_leave();
     errno = e;
     return p;
+}
+void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
+{
+    void *p = vm_map_try(addr, size, prot, flags);
+    return p || !vm_away_wait() ? p : vm_map_try(addr, size, prot, flags);
 }
 void tt_vm_unmap(void *addr, size_t size)
 {
@@ -3150,7 +3183,7 @@ bool tt_vm_consume_guard_page(uintptr_t addr)
 
 /* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
  * thread was faster). 0: none; (uintptr_t)-1: no pools / scan budget exhausted. */
-uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
+static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
     uintptr_t max = tt_max_app_address();
     uintptr_t alo = lo > 0x10000 ? lo : 0x10000;
@@ -3211,6 +3244,11 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
     uintptr_t a = vm_place(span, alo, ahi, aalign, top_down, &fn);
     mem_lock_leave();
     return a;
+}
+uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
+{
+    uintptr_t a = vm_find_try(size, lo, hi, align, top_down);
+    return a || !vm_away_wait() ? a : vm_find_try(size, lo, hi, align, top_down);
 }
 /* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
 static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
@@ -3639,6 +3677,14 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         uintptr_t base = (uintptr_t)addr & ~0xFFFFul;
         if (addr) size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - base;
         res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+        if (sizeof(void *) == 4 && !res) {
+            const int e = errno;
+            mem_lock_leave();
+            const bool again = vm_away_wait();
+            mem_lock_enter();
+            errno = e;
+            if (again) res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
+        }
     }
     mem_lock_leave();
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers

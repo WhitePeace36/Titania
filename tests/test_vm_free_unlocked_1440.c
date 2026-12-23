@@ -3,7 +3,8 @@
  * With TITANIA_VM_TEST=pause the runtime waits 200 ms between "the range is free" and "the kernel has freed the pages".
  * Nobody may see the pages at the place they were moved to, and what the call does may not depend on the size of the address range.
  * With "refused" and TITANIA_VM_TEST=refuse the kernel does not move pages, as before Linux 5.7: they are freed the old way.
- * A number runs one of the cases (enum below; then foreign_write, sparse). Run with "time", without that variable, it prints how long small and large frees take (no verdict). */
+ * With "full" (i386) there is hardly any address space left.
+ * A number runs one of the cases (enum below; then foreign_write, sparse). Run with "time", without that variable, it prints how long small and large frees take, and how long another thread waits for them (no verdict). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -219,14 +220,87 @@ static void sparse(BOOL refused)
     moves = count(0) - moves; steps = count(1) - steps;
     printf("%s: %lu moves, %lu steps\n", what, (unsigned long)moves, (unsigned long)steps);
     CHECK(moves == 1);   /* bug: on a kernel that never moves pages it was tried again for each half, down to 2 MB */
-    CHECK(refused ? steps == 0 : steps >= 1 && steps <= 65);
+    CHECK(refused ? steps == 0 : steps >= 1 && steps <= 17);
     CloseHandle(s);
+}
+
+/* i386 (large address aware): the whole address space is in use but for one hole. Bugs: with 24 MB the pages were moved into it, and until
+ * they were freed another thread could not allocate 20 MB; with 300 MB there is room for them, but not for 290 MB beside them */
+static void full(SIZE_T hole_mb, SIZE_T want_mb, BOOL view, DWORD moved)
+{
+    static void *chunk[1024];
+    int chunks = 0;
+    HANDLE section = view ? CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)(want_mb << 20), NULL) : NULL;
+    what = view ? "full address space, view" : "full address space"; mode = RELEASE; result = FALSE; ready = go = inside = 0;
+    CHECK((range = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) != NULL);
+    void *between = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS), *hole = VirtualAlloc(NULL, hole_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(between && hole);
+    fill(range, SIZE);
+    HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    CHECK(t);
+    while (!ready) {}
+    for (SIZE_T n = 64 << 20; n >= 1 << 20; n /= 4) while (chunks < 1024 && (chunk[chunks] = VirtualAlloc(NULL, n, MEM_RESERVE, PAGE_NOACCESS))) chunks++;
+    CHECK(chunks < 1024 && VirtualFree(hole, 0, MEM_RELEASE));
+    const DWORD moves = count(0);
+    go = 1;
+    while (state(range) != MEM_FREE) {}
+    void *p = view ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : VirtualAlloc(NULL, want_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
+    printf("%s, a hole of %u MB: %lu moves, %u MB %s\n", what, (unsigned)hole_mb, (unsigned long)(count(0) - moves), (unsigned)want_mb, p ? "allocated" : "refused");
+    CHECK(p && count(0) - moves == moved);
+    SetEvent(leave);
+    CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0 && result);
+    CloseHandle(t);
+    if (view) { UnmapViewOfFile(p); CloseHandle(section); } else VirtualFree(p, 0, MEM_RELEASE);
+    VirtualFree(between, 0, MEM_RELEASE);
+    while (chunks) VirtualFree(chunk[--chunks], 0, MEM_RELEASE);
 }
 
 static double now(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
 static int cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return x < y ? -1 : x > y; }
+static volatile LONG measuring, pairs_done;
+static double longest;
+static DWORD WINAPI neighbour(void *unused)
+{
+    (void)unused;
+    while (measuring != 2) {
+        const LONG counts = measuring;
+        double t = now();
+        VirtualFree(VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), 0, MEM_RELEASE);
+        t = now() - t;
+        if (counts && t > longest) longest = t;
+        pairs_done++;
+    }
+    return 0;
+}
+static void two_pairs(void) { for (LONG n = pairs_done; pairs_done - n < 2;) {} }   /* (so that the pair that the call kept waiting is counted) */
 static void timing(void)
 {
+    static const char *const hows[] = { "release", "release, not touched", "decommit", "unmap" };
+    for (int alone = 1; alone >= 0; alone--) for (int how = 0; how < 4; how++) {
+        double call[15], wait[15];
+        HANDLE s = how == 3 ? CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 64 << 20, NULL) : NULL;
+        measuring = 0;
+        HANDLE t = alone ? NULL : CreateThread(NULL, 0, neighbour, NULL, 0, NULL);
+        for (int i = 0; i < 15; i++) {
+            BYTE *p = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : VirtualAlloc(NULL, 64 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (how != 1) fill(p, 64 << 20);
+            longest = 0; measuring = 1;
+            if (t) two_pairs();
+            double a = now();
+            if (s) UnmapViewOfFile(p); else VirtualFree(p, how == 2 ? 64 << 20 : 0, how == 2 ? MEM_DECOMMIT : MEM_RELEASE);
+            call[i] = now() - a;
+            if (t) two_pairs();
+            measuring = 0; wait[i] = longest;
+            if (how == 2) VirtualFree(p, 0, MEM_RELEASE);
+        }
+        measuring = 2;
+        if (t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+        if (s) CloseHandle(s);
+        qsort(call, 15, sizeof *call, cmp); qsort(wait, 15, sizeof *wait, cmp);
+        printf("64 MB %-20s %s: best %6.0f us, median %6.0f us", hows[how], alone ? "alone         " : "with neighbour", call[0], call[7]);
+        if (!alone) printf("; the neighbour's longest VirtualAlloc+VirtualFree: median %6.0f us, worst %6.0f us", wait[7], wait[14]);
+        printf("\n");
+    }
     static const SIZE_T kb[] = { 4, 64, 512, 1024, 2048, 4096, 16384, 65536 };
     for (int k = 0; k < 8; k++) for (int how = 0; how < 3; how++) {
         double t[101];
@@ -253,6 +327,13 @@ int main(int argc, char **argv)
     leave = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (argc > 5 && !strcmp(argv[1], "poke")) return poke(argv + 2);
     if (argc > 1 && !strcmp(argv[1], "refused")) { sparse(TRUE); special(); printf("VM FREE REFUSED OK\n"); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "full")) {
+        if (argc < 3 || atoi(argv[2]) == 0) full(24, 20, FALSE, 0);
+        if (argc < 3 || atoi(argv[2]) == 1) full(300, 290, FALSE, 1);
+        if (argc < 3 || atoi(argv[2]) == 2) full(300, 290, TRUE, 1);
+        printf("VM FREE FULL OK\n");
+        return 0;
+    }
     if (argc > 1) {
         int m = atoi(argv[1]);
         if (m < MODES) run(m, FALSE); else if (m == MODES) foreign_write(); else sparse(FALSE);
