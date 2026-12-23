@@ -524,13 +524,15 @@ static void test_wininet(void)
     InternetCloseHandle(c); InternetCloseHandle(in);
 }
 
-int main(void)
+int main(int argc, char **argv)   /* "http": only the server half */
 {
-    test_metafile_dc_delete();
-    test_hdc_reuse();
-    test_polypoly_gradient();
-    test_font_data();
-    test_setdibits_fault();
+    if (argc < 2 || strcmp(argv[1], "http")) {
+        test_metafile_dc_delete();
+        test_hdc_reuse();
+        test_polypoly_gradient();
+        test_font_data();
+        test_setdibits_fault();
+    }
     HANDLE th = srv_start();
     CHECK(th != NULL);
     if (th) {

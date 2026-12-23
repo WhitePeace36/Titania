@@ -9369,7 +9369,7 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
     return ext;
 }
 
-bool tt_http_public_suffix(const std::string &dom);   /* src/http.cpp */
+bool tt_http_public_suffix(std::string dom, bool wininet);   /* src/http.cpp */
 /* IsDomainLegalCookieDomainW (-noname #117): may a page of host `full` set a cookie for `domain`? Both need a dot and
  * no leading dot (else ERROR_INVALID_NAME); domain must be full or a suffix of it at a label boundary, compared without
  * case (else ERROR_INVALID_PARAMETER); a too-long, dotless or public-suffix domain fails without an error code. */
@@ -9378,9 +9378,9 @@ static BOOL cookie_domain_legal(const WCHAR *domain, size_t dl, const WCHAR *ful
     if (!dl || domain[0] == u'.' || !fl || full[0] == u'.') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
     if (dl > fl || !std::count(domain, domain + dl, u'.') || !std::count(full, full + fl, u'.')) return FALSE;
     /* a public suffix ("co.uk") is no cookie domain, like a dotless one (Win11 26100) */
-    std::string low(dl, '\0');
-    for (size_t i = 0; i < dl; i++) low[i] = domain[i] < 0x80 ? (char)tt_downcase16_hot(domain[i]) : '\x80';
-    if (tt_http_public_suffix(low)) return FALSE;
+    std::u16string low(dl, u'\0');
+    for (size_t i = 0; i < dl; i++) low[i] = (char16_t)tt_downcase16_hot(domain[i]);
+    if (tt_http_public_suffix(u8((const WCHAR *)low.c_str()), true)) return FALSE;
     const WCHAR *tail = full + fl - dl;
     for (size_t i = 0; i < dl; i++)
         if (tt_downcase16_hot(domain[i]) != tt_downcase16_hot(tail[i])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -9447,15 +9447,16 @@ static BOOL import_cookie_file(const WCHAR *path)
     DWORD err = ok ? 0 : tt_get_last_error();
     ch(h);
     if (!ok) { tt_set_last_error(err); return FALSE; }
+    err = 0;   /* a refused line gives 123, the last line counts (alone in its file: run8/sweep124 q1440.import.dot.*) */
     for (size_t a = 0; a < data.size();) {
         size_t e = data.find('\n', a);
         if (e == std::string::npos) e = data.size();
         std::string line = data.substr(a, e - a);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.find('\0') == std::string::npos) tt_http_cookie_import_line(tt_http_share_global(), line.c_str());
+        err = line.find('\0') != std::string::npos || tt_http_cookie_import_line(tt_http_share_global(), line.c_str()) ? 0 : 123 /* ERROR_INVALID_NAME */;
         a = e + 1;
     }
-    tt_set_last_error(0);
+    tt_set_last_error(err);
     return TRUE;
 }
 static BOOL export_cookie_file(const WCHAR *path, BOOL append)

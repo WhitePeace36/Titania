@@ -104,7 +104,7 @@ static void test_cookie_files(char *tmp)
     if (t) {
         CHECK(count_of(t, "# Netscape HTTP Cookie File") == 1);
         /* no domain= : WinINet's legacy domain cookie (host-only needs INTERNET_COOKIE_APPLY_HOST_ONLY), so subdomains match */
-        CHECK(strstr(t, ".w1035.example\tTRUE\t/\tFALSE\t") != NULL);
+        CHECK(strstr(t, "\nw1035.example\tTRUE\t/\tFALSE\t") != NULL);   /* no dot: run10/sweep137 q1440.cookie.wave_1035.no_domain */
         CHECK(strstr(t, "\tpc\tv1\n") != NULL);
         CHECK(strstr(t, "\tsc\t") == NULL);
         free(t);
@@ -120,6 +120,7 @@ static void test_cookie_files(char *tmp)
                "# Netscape HTTP Cookie File\r\n"
                "\r\n"
                ".imp1035.example\tTRUE\t/\tFALSE\t4102444800\timp\tval\r\n"
+               "nodot1035.example\tFALSE\t/\tFALSE\t4102444800\timp\tval\r\n"
                "old1035.example\tFALSE\t/\tFALSE\t1000\texpired\tgone\n"
                "bad1035.example\tFALSE\t/\tFALSE\tsoon\tbad\tline\n"
                "short\tline\n"
@@ -127,7 +128,12 @@ static void test_cookie_files(char *tmp)
     SetLastError(0xdead);
     CHECK(impW(wpath2) && GetLastError() == 0);
     char buf[512]; DWORD n = sizeof buf;
-    CHECK(getcx("http://www.imp1035.example/", NULL, buf, &n, 0, NULL) && strstr(buf, "imp=val") != NULL);
+    /* not with a dot before the domain, always for subdomains: run8/sweep124 q1440.import.dot.TRUE, .no_dot.FALSE */
+    CHECK(!getcx("http://www.imp1035.example/", NULL, buf, &n, 0, NULL) && GetLastError() == ERROR_NO_MORE_ITEMS);
+    n = sizeof buf;
+    CHECK(!getcx("http://imp1035.example/", NULL, buf, &n, 0, NULL));
+    n = sizeof buf;
+    CHECK(getcx("http://www.nodot1035.example/", NULL, buf, &n, 0, NULL) && !strcmp(buf, "imp=val"));
     n = sizeof buf;
     CHECK(!getcx("http://old1035.example/", NULL, buf, &n, 0, NULL));
     n = sizeof buf;
