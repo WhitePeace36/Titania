@@ -1166,16 +1166,20 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
         __atomic_store_n(&t->stack_limit, (void *)page, __ATOMIC_RELEASE);
         return 1;
     }
+    /* A guard page that the program put on its own committed stack: no exception either, StackLimit goes there (recorded:
+     * q1440.own.*, q1440.wave_1366.*; bug: STATUS_GUARD_PAGE_VIOLATION). Above the stack pointer Windows sets the guard
+     * pages below it as well, on live frames, and the next pushes take all of it down. The host's system calls do not get
+     * through those (a ReadFile into such a buffer was cut short): here it goes to the stack pointer's page at once. */
+    const bool live = sp >= lo && sp < page;
+    if (live) {
+        page = sp & ~(uintptr_t)0xFFF; next = page - 0x1000;
+        if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) return 1;
+    }
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
-    region_node *below = next >= lo ? region_find((void *)next) : nullptr;
-    bool below_guard_or_res = below && (below->r.state == MEM_RESERVE ||
-                                        (below->r.state == MEM_COMMIT && (below->r.prot & 0x100u)));
-    /* Committed stack PAGE_GUARD above StackLimit whose lower neighbor is already plain RW is a user
-     * guard fault; if the lower neighbor is guard/reserved, Win11 still shrinks StackLimit to page. */
-    if (limit >= lo && limit <= hi && page >= limit && !below_guard_or_res) return 0;
-    for (uintptr_t p = page + 0x1000; p < page + STACK_GUARD && p < limit && p < hi; p += 0x1000) {   /* those the touch passed over */
+    for (uintptr_t p = page + 0x1000; !live && p < page + STACK_GUARD && p < limit && p < hi; p += 0x1000) {   /* those the touch passed over */
         region_node *r = region_find((void *)p);
-        if (r && r->r.state == MEM_COMMIT && (r->r.prot & 0x100) && mprotect((void *)p, 4096, win_to_prot(r->r.prot & ~0x100u)) == 0)
+        if (!r || r->r.state != MEM_COMMIT || !(r->r.prot & 0x100)) break;   /* (the next one is the program's own) */
+        if (mprotect((void *)p, 4096, win_to_prot(r->r.prot & ~0x100u)) == 0)
             region_set((uint8_t *)p, 4096, r->r.prot & ~0x100u, MEM_COMMIT);
     }
     if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) {
@@ -1283,6 +1287,18 @@ static void stack_wall_close(uintptr_t lo, bool whole)
  * makes calls. It is not told again when the call returns (tt_stack_end_quiet) */
 static __thread bool stack_end_told;
 extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
+/* (mem_lock, or in vm_read) Where the committed part of a stack starts, from a reserved or guard page of it on. StackLimit may lie
+ * higher, above a guard page of the program's (maybe_shrink_stack_limit; bugs: that guard page was opened with the rest; with it
+ * used up by another thread, a large frame of the runtime's code ended the process) */
+static uintptr_t stack_committed_from(uintptr_t page, uintptr_t hi)
+{
+    for (uintptr_t end; page < hi; page = end) {
+        region_node *n = region_find((void *)page);
+        if (!n || (rget(n->r.state) != MEM_RESERVE && !(rget(n->r.prot) & 0x100))) break;
+        if ((end = (uintptr_t)rget(n->r.base) + rget(n->r.size)) <= page) break;   /* (vm_read reads again) */
+    }
+    return page;
+}
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void)
 {
     while (uintptr_t page = __atomic_exchange_n(&mem_stack_defer_page, 0, __ATOMIC_ACQ_REL)) {
@@ -1294,10 +1310,6 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
             const int host = win_to_prot(prot), rw = PROT_READ | PROT_WRITE;
             if (host != rw && (host & rw) == rw) mprotect((void *)p, 0x1000, host);   /* (never less than this code needs to go on) */
             region_set((uint8_t *)p, 0x1000, prot, MEM_COMMIT);
-            if (tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED); *(uintptr_t *)(t->teb + TEB_StackLimit) > p) {   /* (maybe_shrink_stack_limit) */
-                *(uintptr_t *)(t->teb + TEB_StackLimit) = p;
-                __atomic_store_n(&t->stack_limit, (void *)p, __ATOMIC_RELEASE);
-            }
         }
         if (page == 1) continue;
         tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED);
@@ -1307,6 +1319,14 @@ static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(voi
         uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
         uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
         if (!lo || lo >= hi || limit > hi) continue;
+        const uintptr_t top = stack_committed_from(page, hi);
+        for (uintptr_t p = top; p < limit; ) {   /* the program's guard pages that were opened with it */
+            region_node *r = region_find((void *)p);
+            if (!r) break;
+            if (r->r.state == MEM_COMMIT && (r->r.prot & 0x100)) mprotect(r->r.base, r->r.size, win_to_prot(r->r.prot));
+            p = (uintptr_t)r->r.base + r->r.size;
+        }
+        limit = top;
         /* Keep at least 8 KiB writable below our own frame before placing the new PAGE_GUARD. */
         uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
         if (cur_sp >= lo + 0x1000 && cur_sp < hi) {
@@ -1389,8 +1409,9 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
         mem_lock_enter();
         region_in_fault = true;
         /* the rest of the told part, all of it used up now; then the room */
-        if (limit > lo + 0x1000 && mprotect((void *)(lo + 0x1000), limit - lo - 0x1000, PROT_READ | PROT_WRITE) == 0) {
-            region_set((uint8_t *)lo + 0x1000, limit - lo - 0x1000, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
+        const uintptr_t top = limit > lo + 0x1000 ? stack_committed_from(lo + 0x1000, limit) : lo;
+        if (top > lo + 0x1000 && mprotect((void *)(lo + 0x1000), top - lo - 0x1000, PROT_READ | PROT_WRITE) == 0) {
+            region_set((uint8_t *)lo + 0x1000, top - lo - 0x1000, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
             *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
             __atomic_store_n(&t->stack_limit, (void *)(lo + 0x1000), __ATOMIC_RELEASE);
         }
@@ -1402,10 +1423,12 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
         return ok ? 2 : 0;
     }
     bool maybe = true;   /* mem_lock only when there is something to commit */
-    if (vm_read([&] { maybe = below_guard(region_find((void *)page), region_find((void *)(limit - 1))); return true; }) && !maybe) return 0;
+    auto committed = [&] { limit = stack_committed_from(page, hi); return limit > page; };
+    if (vm_read([&] { maybe = committed() && below_guard(region_find((void *)page), region_find((void *)(limit - 1))); return true; }) && !maybe) return 0;
     int done = 0;
     mem_lock_enter();
     region_in_fault = true;
+    committed();
     region_node *n = region_find((void *)page), *g = region_find((void *)(limit - 1));
     if (below_guard(n, g) && mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
         region_set((uint8_t *)page, limit - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
@@ -1556,7 +1579,7 @@ static void so_clear(tt_thread *t, uintptr_t sp)
     t->so_slot = NULL;
 }
 /* _resetstkoflw on a thread's stack, one the program reserved itself or a fiber's: the guard back above the room for the overflow */
-static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t sp)
+static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t sp, bool asked)
 {
     uintptr_t room = stack_room(t, lo, hi, lo), guard = lo + room, flo;
     if (on_fiber_stack(t, &flo)) {
@@ -1566,8 +1589,11 @@ static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, u
     }
     uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
     if (*limit <= lo + 0x1000 && lo != tt_vm_stack_floor(lo)) {
-        stack_wall_close(lo, *limit <= lo);
-        if (*limit <= lo) { so_clear(t, sp); return 1; }   /* wholly committed: Windows has no guard page there */
+        const tt_win_stack *ws = tt_win_stack_of(t);
+        stack_wall_close(lo, *limit <= lo || (lo == (uintptr_t)ws->base && ws->commit >= ws->size));
+        /* wholly committed: no guard page until the program asks for one (recorded: q1440.thread.commit_100000; bug: none then
+         * either, and the overflow ended the process with an access violation) */
+        if (*limit <= lo && !asked) { so_clear(t, sp); return 1; }
     }
     if (*limit > lo + 0x1000 || tt_vm_program_prot((const void *)guard) < 0) return 1;   /* not used up, or never had a guard */
     if (sp < guard + 0x2000) return 0;
@@ -1585,7 +1611,7 @@ static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi, u
 extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp)
 {
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
-    return sp >= lo && sp < hi && lo != tt_vm_stack_floor(lo) && (program_stack_guard_reset(t, lo, hi, sp) == 1 || stack_end_told);
+    return sp >= lo && sp < hi && lo != tt_vm_stack_floor(lo) && (program_stack_guard_reset(t, lo, hi, sp, false) == 1 || stack_end_told);
 }
 /* _resetstkoflw: 1 when the guard is (again) in place; 0 while the stack pointer is still inside the zone */
 int tt_stack_guard_reset(void)
@@ -1594,7 +1620,7 @@ int tt_stack_guard_reset(void)
     if (t && t->teb) {
         uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
         uintptr_t sp = (uintptr_t)__builtin_frame_address(0), z = (uintptr_t)t->stack_zone;
-        if (sp >= lo && sp < hi && !(z >= lo && z < hi)) return program_stack_guard_reset(t, lo, hi, sp);
+        if (sp >= lo && sp < hi && !(z >= lo && z < hi)) return program_stack_guard_reset(t, lo, hi, sp, true);
     }
     if (!t || (t->stack_guard && (uint8_t *)t->stack_guard_end == (uint8_t *)t->stack_zone + STACK_ZONE_SIZE)) return 1;
     uint8_t *lim = (uint8_t *)t->stack_zone;
@@ -3733,21 +3759,25 @@ static DWORD vm_reset_undo(uint8_t *a, size_t size)
     }
     return 0;
 }
-/* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
+/* PAGE_GUARD on the thread's own stack: StackLimit goes above it at once, also above the stack pointer. Not in a 32-bit
+ * program (recorded: q1440.own.*.guard_set; bug: its handlers' records were below StackLimit then, and refused).
+ * After mem_lock_leave: what this call itself used of the stack is settled there, up to StackLimit (bug: the new guard page was
+ * lost), and so is a guard page that its own frames used up. */
 static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
 {
-    if (!(prot & 0x100u /* PAGE_GUARD */) || !len || !tt_thread_has_teb()) return;
+    if (!TT_64 || !(prot & 0x100u /* PAGE_GUARD */) || !len || !tt_thread_has_teb()) return;
     tt_thread *t = tt_current();
     if (!t || !t->teb) return;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
     uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     uintptr_t lim = *(uintptr_t *)(t->teb + TEB_StackLimit);
     uintptr_t end = a + len;
-    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim) {
+    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim && (tt_vm_program_prot((void *)(end - 1)) & 0x100 /* PAGE_GUARD, still */)) {
         *(uintptr_t *)(t->teb + TEB_StackLimit) = end;
         __atomic_store_n(&t->stack_limit, (void *)end, __ATOMIC_RELEASE);
     }
 }
+/* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
     vm_change changed_;   /* (when it returns) */
@@ -3898,7 +3928,6 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
                 res = a;
                 if (k >= 0) rview_commit(k, a, size);
                 region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
-                maybe_shrink_stack_limit((uintptr_t)a, size, prot);
             }
         }
     } else {
@@ -3919,6 +3948,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         }
     }
     mem_lock_leave();
+    if (res && !(type & MEM_RESERVE)) maybe_shrink_stack_limit((uintptr_t)res, size, type & MEM_COMMIT ? prot : 0);
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
     if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
@@ -5492,8 +5522,8 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
     }
     region_ensure_slack_locked();
-    if (rtype == MEM_PRIVATE) maybe_shrink_stack_limit((uintptr_t)a, len, prot);   /* (before a guard under our own frames is used up: mem_lock_leave) */
     mem_lock_leave();
+    if (rtype == MEM_PRIVATE) maybe_shrink_stack_limit((uintptr_t)a, len, prot);
     if (__builtin_expect(want_vp_trace, 0)) {
         if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
             TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, old_prot, vp_tr_base, vp_tr_size, vp_tr_state, rtype);

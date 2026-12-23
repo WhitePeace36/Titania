@@ -13,6 +13,11 @@
  * when its handler calls the runtime. What such a call used goes back with the thread.
  *
  * Who creates a suspended thread finds all of its TEB filled in as soon as the thread has an id.
+ *
+ * PAGE_GUARD on a committed page of the thread's own stack, below or above its stack pointer. Recorded (sweep252, rows
+ * q1440.own.*, q1440.wave_1366.*): VirtualProtect moves StackLimit above that page (WOW64: not at all); the thread's own access,
+ * ReadFile's too, raises nothing, the page is stack again and StackLimit goes there; another thread gets 80000001 and moves
+ * nothing. (Bug: a 32-bit program's StackLimit went above its handlers' records: its next exception ended it.)
  */
 #include <windows.h>
 #include <malloc.h>
@@ -82,8 +87,11 @@ static LONGLONG (WINAPI *hook)(int, DWORD);
 #endif
 static int overflows, reset_ok;
 static char *overflow_at;
+static volatile LONG guard_hits;
+static volatile DWORD guard_hit_by;
 static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e)
 {
+    if (e->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) { guard_hit_by = GetCurrentThreadId(); InterlockedIncrement(&guard_hits); return EXCEPTION_CONTINUE_EXECUTION; }
     if (e->ExceptionRecord->ExceptionCode == STATUS_STACK_OVERFLOW) { overflows++; overflow_at = (char *)e->ExceptionRecord->ExceptionInformation[1]; }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -96,10 +104,16 @@ static __attribute__((noinline)) int recurse(int n)
     if (calls && !hook(55, 2 * MB / 3)) return -1;
     return zero ? 0 : recurse(n + 1) + frame[0];
 }
-int overflow(void);   /* 1: ended by a handler for STATUS_STACK_OVERFLOW */
+int overflow(void);   /* 1: ended by a frame's handler for STATUS_STACK_OVERFLOW, or for the exception raise_it */
+static DWORD raise_it;
+__attribute__((used)) static int recurse_from_0(void)
+{
+    if (raise_it == STATUS_ACCESS_VIOLATION) *(volatile int *)(ULONG_PTR)(zero + 16) = 0;
+    if (raise_it) RaiseException(raise_it, 0, 0, NULL);
+    return raise_it ? 0 : recurse(0);
+}
 #ifdef _WIN64
-__attribute__((used)) static long CALLBACK overflow_filter(EXCEPTION_POINTERS *e) { return e->ExceptionRecord->ExceptionCode == STATUS_STACK_OVERFLOW; }
-__attribute__((used)) static int recurse_from_0(void) { return recurse(0); }
+__attribute__((used)) static long CALLBACK overflow_filter(EXCEPTION_POINTERS *e) { return e->ExceptionRecord->ExceptionCode == (raise_it ? raise_it : STATUS_STACK_OVERFLOW); }
 __asm__(".text\n.globl overflow\n.def overflow; .scl 2; .type 32; .endef\n.seh_proc overflow\noverflow:\n"
     "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n"
     "ov_begin:\n\tcall recurse_from_0\n\tnop\nov_end:\n\txorl %eax, %eax\n\taddq $40, %rsp\n\tret\n"
@@ -110,7 +124,7 @@ struct frame { void *next, *handler, *jb[5]; };
 static EXCEPTION_DISPOSITION __cdecl on_overflow(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
 {
     (void)ctx; (void)disp;
-    if (rec->ExceptionFlags & 6 || rec->ExceptionCode != STATUS_STACK_OVERFLOW) return ExceptionContinueSearch;
+    if (rec->ExceptionFlags & 6 || rec->ExceptionCode != (raise_it ? raise_it : STATUS_STACK_OVERFLOW)) return ExceptionContinueSearch;
     RtlUnwind(fr, NULL, rec, NULL);
     __builtin_longjmp(((struct frame *)fr)->jb, 1);
 }
@@ -121,7 +135,7 @@ __attribute__((noinline)) int overflow(void)
     if (__builtin_setjmp(f.jb)) { __writefsdword(0, (DWORD)f.next); return 1; }
     f.next = (void *)__readfsdword(0);
     __writefsdword(0, (DWORD)&f);
-    recurse(0);
+    recurse_from_0();
     __writefsdword(0, (DWORD)f.next);
     return 0;
 }
@@ -191,6 +205,87 @@ static void guard_own(void)
     HANDLE t = CreateThread(NULL, 0, guard_own_page, NULL, 0, NULL);
     CHECK(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 42, "%#lx", code);
     CloseHandle(t);
+}
+
+/* ---- PAGE_GUARD on any page of the thread's own stack */
+static HANDLE exe;   /* a file that starts with 'M' */
+static __attribute__((noinline)) void use_stack(SIZE_T n) { volatile char *p = _alloca(n); for (SIZE_T i = n; i; i -= 4096) p[i - 1] = 0; }
+static DWORD WINAPI read_there(void *p) { return *(volatile BYTE *)p; }
+static __attribute__((noinline)) BOOL frames_handler(void)
+{
+    raise_it = 0xE0001234;
+    BOOL ok = overflow();
+    raise_it = STATUS_ACCESS_VIOLATION;
+    ok &= overflow();
+    raise_it = 0;
+    return ok;
+}
+/* page: of the live buffer live, or below the stack pointer. how: 0 read, 1 write, 2 ReadFile, 3 another thread reads */
+static __attribute__((noinline)) void guard_there(const char *where, char *page, BOOL above, int how)
+{
+    char *before = STACK_LIMIT, *set, *after;
+    DWORD old = 0, n = 0, code = 0;
+    BOOL ok = TRUE;
+    OVERLAPPED at = { 0 };
+    if (how != 1) page[8] = 'M';
+    guard_hits = 0;
+    CHECK(page >= before && VirtualProtect(page, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old) && old == PAGE_READWRITE, "%s: old %#lx, error %lu", where, old, GetLastError());
+    set = STACK_LIMIT;
+    CHECK(set == (sizeof(void *) == 8 ? page + 0x1000 : before), "%s: StackLimit %p after VirtualProtect, was %p, the page %p", where, set, before, page);
+    CHECK(frames_handler(), "%s: an exception with the guard page set", where);
+    if (how == 0) ok = ((volatile char *)page)[8] == 'M';
+    else if (how == 1) ((volatile char *)page)[8] = 'M';
+    else if (how == 2) ok = ReadFile(exe, page + 8, 1, &n, &at) && n == 1;
+    else {
+        HANDLE t = CreateThread(NULL, 0, read_there, page + 8, 0, NULL);
+        ok = t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 'M';
+        CloseHandle(t);
+    }
+    after = STACK_LIMIT;
+    CHECK(ok, "%s, access %d: %lu bytes, error %lu, code %#lx", where, how, n, GetLastError(), code);
+    if (how == 3) CHECK(guard_hits == 1 && guard_hit_by != GetCurrentThreadId() && after <= set, "%s: %ld exceptions, StackLimit %p, was %p", where, guard_hits, after, set);
+    else CHECK(!guard_hits && (above ? after > before && after <= page : after == page), "%s, access %d: %ld exceptions, StackLimit %p, the page %p", where, how, guard_hits, after, page);
+    CHECK(frames_handler(), "%s, access %d: an exception afterwards", where, how);
+    CHECK(((volatile char *)page)[8] == 'M' && guard_hits == (how == 3), "%s, access %d: again, %ld exceptions", where, how, guard_hits);
+}
+static __attribute__((noinline)) void guard_live(int page, int how)
+{
+    char live[6 * 4096], where[40];
+    for (int i = 0; i < 6; i++) live[i * 4096] = (char)(i + 1);
+    snprintf(where, sizeof where, "page %d of a live buffer", page);
+    guard_there(where, (char *)(((ULONG_PTR)live + 0xFFF) & ~(ULONG_PTR)0xFFF) + page * 0x1000, TRUE, how);
+    for (int i = 0; i < 6; i++) CHECK(((volatile char *)live)[i * 4096] == i + 1, "%s, access %d: byte %d is %d", where, how, i, live[i * 4096]);
+    DWORD n = 0;   /* (Windows: the pages below that one are guard pages now) */
+    CHECK(ReadFile(exe, live, sizeof live, &n, &(OVERLAPPED){ 0 }) && n == sizeof live && live[0] == 'M', "%s, access %d: %lu bytes into all of it, error %lu", where, how, n, GetLastError());
+}
+static DWORD WINAPI guard_any(void *p)
+{
+    volatile char here = 0;
+    const int which = (int)(INT_PTR)p, how = which < 20 ? which / 5 : 3;
+    if (which < 20) use_stack(0x20000);   /* (else the stack's own guard pages are near, and in use) */
+    if (which % 5 < 4) guard_live(which % 5, how);
+    else guard_there("below the stack pointer", (char *)((ULONG_PTR)&here & ~(ULONG_PTR)0xFFF) - 0x10000, FALSE, how);
+    CHECK(hook(55, MB / 2 + 1) == 1 && hook(55, DEEP) == 1, "the runtime's code goes on below StackLimit %p, case %d", STACK_LIMIT, which);
+    return 7;
+}
+
+/* ---- a stack that is committed as a whole has no guard page until _resetstkoflw sets one, also without an overflow; then
+ * it ends as any other (recorded: q1440.thread.commit_100000) */
+static DWORD WINAPI whole_thread(void *p)
+{
+    char *low = STACK_LOW;
+    (void)p;
+    CHECK(STACK_LIMIT == low, "%#lx not committed", (ULONG)(STACK_LIMIT - low));
+    CHECK(_resetstkoflw(), "without an overflow");
+    for (int i = 0; i < 2; i++) {
+        int before = overflows;
+        CHECK(overflow() == 1 && overflows == before + 1, "overflow %d: %d exceptions", i, overflows - before);
+        CHECK(STACK_LIMIT == low + 0x1000, "overflow %d: StackLimit at %#lx", i, (ULONG)(STACK_LIMIT - low));
+        CHECK(_resetstkoflw(), "overflow %d", i);
+        MEMORY_BASIC_INFORMATION m = { 0 };
+        CHECK(VirtualQuery(low, &m, sizeof m) && m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE, "overflow %d: the lowest page: %#lx, %#lx", i, m.State, m.Protect);
+    }
+    return 7;
 }
 
 /* ---- the TEB of a suspended thread, right after CreateThread (the hook holds the thread where its id has just come out) */
@@ -284,6 +379,12 @@ int main(int argc, char **argv)
     if (argc == 3) { int h = argv[2][0] - '0'; header = headers[h].name; return child(h); }
     teb_at_once();
     guard_own();
+    char self[MAX_PATH];
+    GetModuleFileNameA(NULL, self, sizeof self);
+    exe = CreateFileA(self, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    for (INT_PTR i = 0; i < 24; i++) CHECK((i >= 5 || (use_stack(0x40000), guard_any((void *)i) == 7)) && run(guard_any, (void *)i, 0, 0) == 7, "guard page %d", (int)i);
+    CloseHandle(exe);
+    CHECK(run(whole_thread, NULL, 2 * MB, 0) == 7, "a stack committed as a whole");
     for (int h = 0; h < 4; h++) { DWORD code = start(h); CHECK(!code, "a program with a stack of %s: %#lx", headers[h].name, code); }
     CHECK(run(deep_thread, (void *)1, MB, STACK_SIZE_PARAM_IS_A_RESERVATION) == 7, "overflows of its own");
     overflows = 0;
