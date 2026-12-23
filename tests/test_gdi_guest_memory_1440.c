@@ -319,8 +319,47 @@ static DWORD WINAPI protector(void *p)
     }
     return 0;
 }
+/* recording a picture and reading a metafile back (metafile.cpp, gdi_ext.cpp): they looked at the memory first and copied later */
+static void race_metafiles(HENHMETAFILE emf, HMETAFILE wmf, HCOLORSPACE cs)
+{
+    static HDC rec[2];
+    BITMAPINFO bi = info32(64, -64), *roving = (BITMAPINFO *)race_mem;
+    for (int k = 0; k < 2; k++) {
+        /* (what a round that ended in an access violation left goes away here) */
+        if (rec[k]) { if (k) DeleteMetaFile(CloseMetaFile(rec[k])); else DeleteEnhMetaFile(CloseEnhMetaFile(rec[k])); }
+        rec[k] = k ? CreateMetaFileW(NULL) : CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+        for (int i = 0; i < 4; i++) {
+            StretchDIBits(rec[k], 0, 0, 64, 64, 0, 0, 64, 64, race_mem, &bi, DIB_RGB_COLORS, SRCCOPY);
+            SetDIBitsToDevice(rec[k], 0, 0, 64, 64, 0, 0, 0, 64, race_mem, &bi, DIB_RGB_COLORS);
+            StretchDIBits(rec[k], 0, 0, 64, 64, 0, 0, 64, 64, race_mem + 0x1000, roving, DIB_RGB_COLORS, SRCCOPY);
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        GetEnhMetaFileBits(emf, 0x4000, race_mem);
+        GetMetaFileBitsEx(wmf, 0x4000, race_mem);
+        GetEnhMetaFileHeader(emf, sizeof(ENHMETAHEADER), (ENHMETAHEADER *)race_mem);
+        GetEnhMetaFileDescriptionW(emf, 2000, (WCHAR *)race_mem);
+        GetEnhMetaFilePaletteEntries(emf, 256, (PALETTEENTRY *)race_mem);
+        GetLogColorSpaceW(cs, (LOGCOLORSPACEW *)race_mem, sizeof(LOGCOLORSPACEW));
+        DeleteEnhMetaFile(SetEnhMetaFileBits(200, race_mem)); DeleteMetaFile(SetMetaFileBitsEx(200, race_mem));
+    }
+}
 static void part_race(void)
 {
+    /* a metafile of each kind with something in it: bits, a description, a palette */
+    HDC md = CreateEnhMetaFileW(NULL, NULL, NULL, L"program\0picture\0");
+    LOGPALETTE *lp = calloc(1, sizeof(LOGPALETTE) + 256 * 4);
+    lp->palVersion = 0x300; lp->palNumEntries = 256;
+    HPALETTE pal = CreatePalette(lp); free(lp);
+    SelectPalette(md, pal, FALSE); RealizePalette(md);
+    for (int i = 0; i < 500; i++) Rectangle(md, i, i, i + 9, i + 9);
+    HENHMETAFILE emf = CloseEnhMetaFile(md);
+    md = CreateMetaFileW(NULL);
+    for (int i = 0; i < 500; i++) Rectangle(md, i, i, i + 9, i + 9);
+    HMETAFILE wmf = CloseMetaFile(md);
+    LOGCOLORSPACEW ls = { 0x50534F43 /* LCS_SIGNATURE */, 0x400, sizeof ls, 0 /* LCS_CALIBRATED_RGB */, LCS_GM_IMAGES };
+    HCOLORSPACE cs = CreateColorSpaceW(&ls);
+    CHECK(emf && wmf && cs && GetEnhMetaFileDescriptionW(emf, 0, NULL) > 0);
     DWORD *px; HDC dc = dib_dc(64, -64, 32, (void **)&px), dc16; void *px16;
     dc16 = dib_dc(64, -64, 16, &px16);
     HBITMAP bm = GetCurrentObject(dc, OBJ_BITMAP);
@@ -350,6 +389,7 @@ static void part_race(void)
         GetGlyphIndicesW(dc, (WCHAR *)race_mem, 1000, (WORD *)(race_mem + 0x2000), 0);
         GetCharABCWidthsW(dc, 'a', 'z', (ABC *)race_mem);
         GetFontData(dc, 0, 0, race_mem, 0x4000);
+        race_metafiles(emf, wmf, cs);
         GetFontUnicodeRanges(dc, (GLYPHSET *)race_mem);
         LPtoDP(dc, (POINT *)race_mem, 100);
         GetClipBox(dc, (RECT *)race_mem);
@@ -365,6 +405,7 @@ static void part_race(void)
     CloseHandle(t);
     SelectObject(dc, old); DeleteObject(f); DeleteObject(rg); DeleteObject(r2);
     dib_dc_free(dc); dib_dc_free(dc16);
+    CHECK(DeleteEnhMetaFile(emf) && DeleteMetaFile(wmf) && DeleteColorSpace(cs) && DeleteObject(pal));
     VirtualFree(race_mem, 0, MEM_RELEASE);
     goes_on();
 }
@@ -521,6 +562,7 @@ static void part_protect(void)
     BOOL (WINAPI *unmap2)(HANDLE, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "UnmapViewOfFile2");
     ANSWER(0, ERROR_INVALID_PARAMETER, unmap2(pi.hProcess, bits, 0));
     ANSWER(0, ERROR_INVALID_ADDRESS, unmap2(pi.hProcess, (void *)0x10000, 0));
+    ANSWER(0, ERROR_INVALID_PARAMETER, unmap2(pi.hProcess, bits, 0x100));   /* inferred: as for our own process */
     /* and a view that can go */
     PVOID (WINAPI *map2)(HANDLE, HANDLE, ULONG64, PVOID, SIZE_T, ULONG, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "MapViewOfFileNuma2");
     void *view = map2(m, pi.hProcess, 0, NULL, 0, 0, PAGE_READWRITE, NUMA_NO_PREFERRED_NODE);
@@ -561,11 +603,70 @@ static void part_metafile(void)
     }
 }
 
+/* ---- a program scrolls its own DIB section: the source is the destination, some pixels or lines on (inferred: the result is that of
+ * a copy made before). Lines that move against the order in which they are drawn overwrite each other and are not checked */
+static void part_overlap(void)
+{
+    static const int widths[] = { 64, 3000 }, shifts[] = { 1, 4, 16, -1, -4, -16 };   /* 3000 pixels: more than 8192 bytes a line */
+    enum { H = 8, M = 8192 };   /* M: pixels before the bitmap, more than a line */
+    for (int c = 0; c < 6; c++) for (int wi = 0; wi < 2; wi++) for (int up = 0; up < 2; up++) for (int k = 0; k < 8; k++) {
+        const int W = widths[wi], n = W * H, s = k < 6 ? shifts[k] : 0, r = k == 6 ? 1 : k == 7 ? -1 : 0;
+        BITMAPINFO bi = info32(W, up ? H : -H);
+        HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (n + M) * 4, NULL);
+        DWORD *px, *ref = malloc((n + M) * 4), *want = malloc((n + M) * 4);
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, sec, M * 4);
+        CHECK(dc && bm && ref && want);
+        for (int i = 0; i < n + M; i++) px[i - M] = ref[i] = (i * 2654435761u) >> 8;
+        memcpy(want, ref, (n + M) * 4);
+        int lines = r ? H - 1 : c < 2 ? H : 1, ret = 0, expect = lines;
+        BITMAPINFO b = info32(W, up ? lines : -lines);
+        if (c < 2) {
+            int from = r < 0, to = r > 0, xs = s < 0 ? -s : 0, xd = s > 0 ? s : 0, cw = W - abs(s);
+            HGDIOBJ old = SelectObject(dc, bm);
+            int yd = up ? H - lines - to : to;
+            for (int y = 0; y < lines; y++) memcpy(want + M + (to + y) * W + xd, ref + M + (from + y) * W + xs, cw * 4);
+            if (c == 0) ret = SetDIBitsToDevice(dc, xd, yd, cw, lines, xs, 0, 0, lines, px + from * W, &b, DIB_RGB_COLORS);
+            else ret = StretchDIBits(dc, xd, yd, cw, lines, xs, 0, cw, lines, px + from * W, &b, DIB_RGB_COLORS, SRCCOPY);
+            GdiFlush();
+            SelectObject(dc, old);
+        } else {
+            /* the top lines of the bitmap */
+            int first = up ? H - lines : 0, sh = s + r * W;
+            DWORD *bits = px + first * W + (c == 2 || c == 4 ? -sh : sh);   /* where the program's side is */
+            if (bits + lines * W > px + n || (c >= 4 && up && r)) goto done;   /* no memory there: the other orientation has this shift; or lines not in this order */
+            DWORD *src = c == 2 || c == 4 ? bits : px + first * W, *dst = c == 2 || c == 4 ? px + first * W : bits;
+            memmove(want + M + (dst - px), ref + M + (src - px), lines * W * 4);
+            if (c == 2) ret = SetDIBits(dc, bm, 0, lines, bits, &b, DIB_RGB_COLORS);
+            else if (c == 3) ret = GetDIBits(dc, bm, 0, lines, bits, &b, DIB_RGB_COLORS);
+            else { expect = lines * W * 4; ret = c == 4 ? SetBitmapBits(bm, expect, bits) : GetBitmapBits(bm, expect, bits); }
+        }
+        int wrong = 0;
+        for (int i = 0; i < n + M; i++) wrong += px[i - M] != want[i];
+        BOOL smears = c < 2 && up ? r < 0 : r > 0;   /* as it always was; Windows' answer is not recorded */
+        if (ret != expect || (wrong && !smears)) { printf("FAIL overlap call %d width %d up %d shift %d lines %d: %d, %d wrong\n", c, W, up, s, r, ret, wrong); fails++; }
+    done:
+        DeleteObject(bm); DeleteDC(dc); CloseHandle(sec); free(ref); free(want);
+    }
+    /* every length and distance in bytes, both ways, within the first line */
+    BYTE *line, was[256], want[256];
+    HDC dc = dib_dc(64, -2, 32, (void **)&line);
+    HBITMAP bm = GetCurrentObject(dc, OBJ_BITMAP);
+    for (int i = 0; i < 256; i++) was[i] = (BYTE)(i * 7 + 1);
+    for (int len = 1; len <= 150; len++) for (int by = 1; by <= 70; by++) {
+        memcpy(line, was, 256); memcpy(want, was, 256); memmove(want + by, want, len);
+        CHECK(GetBitmapBits(bm, len, line + by) == len && !memcmp(line, want, 256));
+        memcpy(line, was, 256); memcpy(want, was, 256); memmove(want, want + by, len);
+        CHECK(SetBitmapBits(bm, len, line + by) == len && !memcmp(line, want, 256));
+    }
+    dib_dc_free(dc);
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "pictures", part_pictures }, { "rects", part_rects }, { "arrays", part_arrays }, { "text", part_text }, { "race", part_race },
-        { "reserve", part_reserve }, { "kmt", part_kmt }, { "rop2", part_rop2 }, { "protect", part_protect }, { "metafile", part_metafile } };
+        { "reserve", part_reserve }, { "kmt", part_kmt }, { "rop2", part_rop2 }, { "protect", part_protect }, { "metafile", part_metafile }, { "overlap", part_overlap } };
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
     DWORD o;

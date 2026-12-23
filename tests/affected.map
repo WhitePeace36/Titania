@@ -9103,6 +9103,8 @@ src/usp10.cpp               ^test_gdi_guest_memory_1440\b
 src/ansi_compat.cpp         ^test_gdi_guest_memory_1440\b
 src/kernel32_vm.cpp         ^test_gdi_guest_memory_1440\b
 src/hbroker.cpp             ^test_gdi_guest_memory_1440\b
+src/metafile.cpp            ^test_gdi_guest_memory_1440\b
+src/gdi_ext.cpp             ^test_gdi_guest_memory_1440\b
 src/ntdll.cpp               ^test_gdi_guest_memory_1440\b
 src/kernelbase_p3_ext.cpp   ^test_gdi_guest_memory_1440\b
 src/gdi_opm_icm_dpi.cpp     ^test_gdi_guest_memory_1440\b

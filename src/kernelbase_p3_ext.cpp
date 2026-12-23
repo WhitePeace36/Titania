@@ -341,7 +341,7 @@ static WINAPI BOOL tt_UnmapViewOfFile2(HANDLE process, void *base, ULONG flags)
             if (st) tt_set_last_nt_error(st);
             return !st;
         }
-        tt_set_last_error(perr);
+        tt_set_last_error(perr == ERROR_NOT_SUPPORTED && (flags & ~0x3u) ? ERROR_INVALID_PARAMETER : perr);   /* as in our own process below */
         return FALSE;
     }
     if (flags & ~0x3u /* MEM_UNMAP_WITH_TRANSIENT_BOOST | MEM_PRESERVE_PLACEHOLDER */) {

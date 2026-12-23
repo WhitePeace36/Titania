@@ -311,15 +311,14 @@ static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, D
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(gdi_ext_lock);
-    color_space_obj *obj = nullptr;
-    if (hcs == (HANDLE)&stock_srgb_cs) obj = &stock_srgb_cs;
-    else {
+    LOGCOLORSPACEW_ lcs = stock_srgb_cs.lcs;
+    if (hcs != (HANDLE)&stock_srgb_cs) {
+        tt::ScopedLock l(gdi_ext_lock);
         auto it = cs_table.find(hcs);
-        if (it != cs_table.end()) obj = it->second;
+        if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        lcs = it->second->lcs;
     }
-    if (!obj) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *lpBuffer = obj->lcs;
+    *lpBuffer = lcs;   /* after the lock: the buffer can go away at any moment */
     return TRUE;
 }
 

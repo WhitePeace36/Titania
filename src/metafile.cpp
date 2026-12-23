@@ -21,6 +21,7 @@
 #include "gdi.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/guest_array.h"
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -86,6 +87,18 @@ void end(gdi_mf *m, size_t start)
     if (m->emf) memcpy(&m->d[start + 4], &n, 4);
     else { n /= 2; memcpy(&m->d[start], &n, 4); if (n > m->maxrec) m->maxrec = n; }
     m->nrec++;
+}
+/* n bytes of the program's memory at the end of d: false when they cannot be read (all under the GDI lock) */
+bool put_guest(bytes &d, const void *p, size_t n)
+{
+    uint8_t part[4096];
+    if (d.capacity() - d.size() < n) d.reserve(std::max(d.size() + n, 2 * d.capacity()));
+    for (size_t at = 0, c; at < n; at += c) {
+        c = std::min(n - at, sizeof part);
+        if (!tt_peek_copy(part, (const uint8_t *)p + at, c)) return false;
+        d.insert(d.end(), part, part + c);
+    }
+    return true;
 }
 /* EMF bounds: device coordinates of what the record covers */
 void grow(gdi_dc *dc, int x, int y)
@@ -554,13 +567,12 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
 static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
 {
     static constexpr uint64_t MAX_DIB_BYTES = 256ull << 20;
-    if (!bih || usage > 2 || !tt_mem_readable(bih, 4)) return false;
     uint32_t sz = 0;
-    memcpy(&sz, bih, 4);
+    if (!bih || usage > 2 || !tt_peek_copy(&sz, bih, 4)) return false;
     if (sz == 12) {
-        if (!tt_mem_readable(bih, 12)) return false;
         uint8_t core[12];
-        memcpy(core, bih, 12);
+        if (!tt_peek_copy(core, bih, 12)) return false;
+        memcpy(core, &sz, 4);
         uint32_t w = get16(core + 4), h = get16(core + 6), bpp = get16(core + 10);
         if (!w || !h || !bpp || bpp > 32) return false;
         uint64_t stride64 = (((uint64_t)w * (uint64_t)bpp + 31u) / 32u) * 4u;
@@ -571,16 +583,15 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
         uint32_t nc = (bpp <= 8 && usage != 2) ? (1u << bpp) : 0u;
         if (nc) {
             pal_src_bytes = (size_t)nc * (usage == 1 ? 2u : 3u);
-            if (!tt_mem_readable((const uint8_t *)bih + 12, pal_src_bytes)) return false;
         }
+        bytes pal(pal_src_bytes);
+        if (!tt_peek_copy(pal.data(), (const uint8_t *)bih + 12, pal_src_bytes)) return false;
         if (for_emf) {
             BIH_ bi = {};
             bi.biSize = sizeof bi; bi.biWidth = (LONG)w; bi.biHeight = (LONG)h; bi.biPlanes = 1; bi.biBitCount = (WORD)bpp;
             bi.biSizeImage = 0;   /* Win11 leaves biSizeImage=0 when upgrading BITMAPCOREHEADER */
             out_bmi->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
             if (nc) {
-                bytes pal(pal_src_bytes);
-                memcpy(pal.data(), (const uint8_t *)bih + 12, pal_src_bytes);
                 if (usage == 1) out_bmi->insert(out_bmi->end(), pal.begin(), pal.end());
                 else for (uint32_t i = 0; i < nc; i++) {
                     uint8_t q[4] = { pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2], 0 };
@@ -588,18 +599,17 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
                 }
             }
         } else {
-            out_bmi->resize(12 + pal_src_bytes);
-            memcpy(out_bmi->data(), core, 12);
-            if (pal_src_bytes) memcpy(out_bmi->data() + 12, (const uint8_t *)bih + 12, pal_src_bytes);
+            out_bmi->assign(core, core + 12);
+            out_bmi->insert(out_bmi->end(), pal.begin(), pal.end());
         }
         *out_stride = (size_t)stride64;
         *out_nbits = (size_t)nbits64;
         if (out_comp) *out_comp = 0;
         return true;
     }
-    if (sz < sizeof(BIH_) || sz > (16u << 20) || !tt_mem_readable(bih, sizeof(BIH_))) return false;
+    if (sz < sizeof(BIH_) || sz > (16u << 20)) return false;
     BIH_ bi;
-    memcpy(&bi, bih, sizeof bi);
+    if (!tt_peek_copy(&bi, bih, sizeof bi)) return false;
     bi.biSize = sz;
     if (bi.biWidth <= 0 || !bi.biHeight || bi.biHeight == INT32_MIN || bi.biBitCount > 32) return false;
     int comp = (int)bi.biCompression;
@@ -609,7 +619,7 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
     uint32_t colors = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (bi.biClrUsed && bi.biClrUsed <= max_clr ? bi.biClrUsed : max_clr) : 0u;
     uint64_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : 4u);
     uint64_t bmi64 = table + (uint64_t)colors * entry;
-    if (bmi64 > MAX_DIB_BYTES || bmi64 > (uint64_t)SIZE_MAX || !tt_mem_readable(bih, (size_t)bmi64)) return false;
+    if (bmi64 > MAX_DIB_BYTES || bmi64 > (uint64_t)SIZE_MAX) return false;
     uint64_t stride64 = (((uint64_t)bi.biWidth * (uint64_t)bi.biBitCount + 31u) / 32u) * 4u;
     uint64_t ah = (uint64_t)(bi.biHeight < 0 ? -(int64_t)bi.biHeight : (int64_t)bi.biHeight);
     uint64_t nbits64 = 0;
@@ -620,8 +630,7 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
         nbits64 = stride64 * ah;
     }
     if (nbits64 > MAX_DIB_BYTES || nbits64 > (uint64_t)SIZE_MAX) return false;
-    out_bmi->resize((size_t)bmi64);
-    memcpy(out_bmi->data(), bih, (size_t)bmi64);
+    if (!put_guest(*out_bmi, bih, (size_t)bmi64)) return false;
     memcpy(out_bmi->data(), &bi, sizeof bi);
     *out_stride = (size_t)stride64;
     *out_nbits = (size_t)nbits64;
@@ -634,7 +643,6 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
     size_t bmi = 0, nbits = 0, stride = 0;
     bytes bmibuf;
     if (!mf_dib_snapshot(bih, usage, m->emf, &bmibuf, &nbits, &stride, nullptr)) return false;
-    if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
     bmi = bmibuf.size();
     if (m->emf) {
         size_t bmi_pad = (bmi + 3u) & ~3u;
@@ -650,7 +658,8 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
-    const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
+    if (!bits) m->d.insert(m->d.end(), nbits, 0);
+    else if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
     end(m, s);
     if (m->emf && !dc->path.open) {
         G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
@@ -687,7 +696,6 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
             uint64_t lbytes = (uint64_t)stride * (uint64_t)rec_lines;
             if (lbytes < nbits) nbits = (size_t)lbytes;
         }
-        if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
         size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 80, 0, &s);
         for (int v : { x, y, x + (int)w - 1, y + (int)h - 1, x, y, sx, sy, (int)w, (int)h }) put32(m->d, (uint32_t)v);
@@ -700,13 +708,13 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
             uint64_t lbytes = (uint64_t)stride * (uint64_t)lines;
             if (lbytes < nbits) nbits = (size_t)lbytes;
         }
-        if (bits && nbits && !tt_mem_readable(bits, nbits)) return false;
         begin(m, 0, 0x0D33, &s);
         put16(m->d, usage); put16(m->d, lines); put16(m->d, start); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
     }
-    const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
+    if (!bits) m->d.insert(m->d.end(), nbits, 0);
+    else if (!put_guest(m->d, bits, nbits)) { m->d.resize(s); return false; }   /* no record */
     end(m, s);
     grow(dc, x, y); grow(dc, x + (int)w - 1, y + (int)h - 1);
     return true;
@@ -808,7 +816,7 @@ static bool emf_pack_src_dib(gdi_dc *sdc, bytes *bmi_out, bytes *bits_out, XFORM
         const uint8_t *sr = b->top + (long)(b->h - 1 - y) * b->pitch;
         uint8_t *dr = bits_out->data() + (size_t)y * stride;
         size_t cp = std::min<size_t>(row_bytes, (size_t)b->stride);
-        memcpy(dr, sr, cp);
+        tt_copy_short(dr, sr, cp);   /* a D3DKMT bitmap is the program's own memory: what cannot be read is black */
         if (tail_mask != 0xFFu && cp > 0) dr[cp - 1] &= tail_mask;
     }
     return true;
@@ -882,7 +890,7 @@ static bool emf_pack_bitmap_dib(gdi_bitmap *b, bytes *bmi_out, bytes *bits_out, 
         const uint8_t *sr = b->top + (long)(b->h - 1 - y) * b->pitch;
         uint8_t *dr = bits_out->data() + (size_t)y * stride;
         size_t cp = std::min<size_t>(row_bytes, (size_t)b->stride);
-        memcpy(dr, sr, cp);
+        tt_copy_short(dr, sr, cp);   /* a D3DKMT bitmap is the program's own memory: what cannot be read is black */
         if (tail_mask != 0xFFu && cp > 0) dr[cp - 1] &= tail_mask;
     }
     return true;
@@ -1440,27 +1448,27 @@ static UINT get_bits(HGDIOBJ h, int type, UINT n, BYTE *out)
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!out) return (UINT)m->data.size();
     UINT c = n < m->data.size() ? n : (UINT)m->data.size();
-    if (c && !tt_mem_writable(out, c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (c) memcpy(out, m->data.data(), c);
+    if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
 static WINAPI UINT tt_GetMetaFileBitsEx(HGDIOBJ h, UINT n, BYTE *out) { return get_bits(h, G_METAFILE, n, out); }
 static WINAPI UINT tt_GetEnhMetaFileBits(HGDIOBJ h, UINT n, BYTE *out) { return get_bits(h, G_ENHMETAFILE, n, out); }
 static WINAPI HGDIOBJ tt_SetMetaFileBitsEx(UINT n, const BYTE *p)
 {
-    if (!p || n < 18 || n > (256u << 20) || !tt_mem_readable(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    bytes d;   /* checked is what is kept: another thread can change the program's */
+    if (!p || n < 18 || n > (256u << 20) || !tt_mem_readable(p, n) || !put_guest(d, p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (n & 1) return nullptr;   /* Win11: odd byte size fails without modifying LastError */
-    if (!valid_wmf(p, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    bytes d(p, p + n);
+    if (!valid_wmf(d.data(), n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     uint32_t words = n / 2;
     memcpy(&d[6], &words, 4);   /* Win11 normalizes mtSize to n / 2 */
     return add_mf(G_METAFILE, std::move(d));
 }
 static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
 {
-    if (!p || n < 88 || n > (256u << 20) || !tt_mem_readable(p, n) || get32(p) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    if (!valid_emf(p, n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
-    return add_mf(G_ENHMETAFILE, bytes(p, p + n));
+    bytes d;
+    if (!p || n < 88 || n > (256u << 20) || !tt_mem_readable(p, n) || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
+    return add_mf(G_ENHMETAFILE, std::move(d));
 }
 static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
 {
@@ -1471,8 +1479,7 @@ static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
     if (hs > m->data.size()) hs = (UINT)m->data.size();      /* a header claiming more than the file */
     if (!out) return hs;
     UINT c = n < hs ? n : hs;
-    if (c && !tt_mem_writable(out, c)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (c) memcpy(out, m->data.data(), c);
+    if (c && (!tt_mem_writable(out, c) || !tt_poke_copy(out, m->data.data(), c))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
 /* the description: "app\0picture\0\0"; n in characters */
@@ -1486,8 +1493,7 @@ static WINAPI UINT tt_GetEnhMetaFileDescriptionW(HGDIOBJ h, UINT n, WCHAR *out)
     if (!out) return nd;
     UINT c = n < nd ? n : nd;
     if (c) {
-        if (!tt_mem_writable(out, (size_t)c * 2)) { tt_set_last_error(ERROR_NOACCESS); return (UINT)-1; }
-        memcpy(out, m->data.data() + off, (size_t)c * 2);
+        if (!tt_mem_writable(out, (size_t)c * 2) || !tt_poke_copy(out, m->data.data() + off, (size_t)c * 2)) { tt_set_last_error(ERROR_NOACCESS); return (UINT)-1; }
     }
     return c;
 }
@@ -1520,8 +1526,7 @@ static WINAPI UINT tt_GetEnhMetaFilePaletteEntries(HGDIOBJ h, UINT n, void *out)
             UINT have = get32(&m->data[off + 8]), at = get32(&m->data[off + 12]);
             UINT c = n < have ? n : have;
             if (!c || (uint64_t)off + at + (uint64_t)c * 4 > m->data.size()) return 0;
-            if (!tt_mem_writable(out, (size_t)c * 4)) { tt_set_last_error(ERROR_NOACCESS); return (UINT)-1; }
-            memcpy(out, m->data.data() + off + at, (size_t)c * 4);
+            if (!tt_mem_writable(out, (size_t)c * 4) || !tt_poke_copy(out, m->data.data() + off + at, (size_t)c * 4)) { tt_set_last_error(ERROR_NOACCESS); return (UINT)-1; }
             return c;
         }
         off += sz;
@@ -2360,10 +2365,15 @@ bool extract_wmfc_emf(const BYTE *bits, UINT n, bytes *out)
 }
 static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, const METAFILEPICT_ *mfp)
 {
-    if (!bits || n < 18 || n > (256u << 20) || !tt_mem_readable(bits, n) || (mfp && !tt_mem_readable(mfp, sizeof *mfp)) || !valid_wmf(bits, n)) {
+    bytes own;
+    METAFILEPICT_ pict;
+    if (!bits || n < 18 || n > (256u << 20) || !tt_mem_readable(bits, n) || !put_guest(own, bits, n) ||
+        (mfp && !tt_peek_copy(&pict, mfp, sizeof pict)) || !valid_wmf(own.data(), n)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return nullptr;
     }
+    bits = own.data();
+    if (mfp) mfp = &pict;
     bytes embedded;
     if (extract_wmfc_emf(bits, n, &embedded))
         return tt_SetEnhMetaFileBits((UINT)embedded.size(), embedded.data());
