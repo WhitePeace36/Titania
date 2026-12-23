@@ -357,9 +357,9 @@ static bool free_datafile(HMODULE h)
     if (!d) return false;
     if (d->exclusive) tt_share_datafile_remove(d->base);
     if (d->imgres) tt_image_view_meta_forget(d->base);
+    tt_alt_res_unload(h);   /* before the address is free for another module */
     tt_memory_unregister_unmap(d->base, d->map_size);
     delete d;
-    tt_alt_res_unload(h);
     return true;
 }
 static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {

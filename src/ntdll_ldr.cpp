@@ -1358,9 +1358,12 @@ void free_alt_mod(HMODULE alt)
 
 } // namespace
 
+void tt_cursoricon_module_gone(HMODULE m);   /* cursoricon.cpp */
+/* what is kept by module address ends with the module (every module and data file comes through here before it is unmapped) */
 extern "C" void tt_alt_res_unload(HMODULE h)
 {
     if (!h) return;
+    tt_cursoricon_module_gone(h);
     HMODULE alt = nullptr;
     {
         tt::ScopedLock l(g_alt_res_lock);

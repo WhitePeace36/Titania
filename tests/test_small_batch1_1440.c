@@ -1,7 +1,8 @@
-/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|mailslot|wnf|addr DIR];
+/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|mailslot|wnf|addr DIR];
  * without a name: all parts that need neither a compositor (title) nor tests/addr_first_change.sh (addr).
  *  title    a window title of more than 4 KB in UTF-8 does not end the process; GetWindowText returns all of it
  *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it
+ *  images   LR_SHARED images: one handle per name and size, and never the image of a module that was unloaded
  *  wnf      the session's foreground table is taken over from an earlier session without its foreground process (test hook)
  *  mailslot a cancelled mailslot read is complete when CancelIoEx returns, also for the thread that found nothing
  *  addr     NotifyAddrChange reports a change that comes right after it returned
@@ -132,6 +133,76 @@ static void part_sec(void)
     DeleteFileW(g_child); RemoveDirectoryW(d); DeleteFileW(other); RemoveDirectoryW(in_tmp(L"sec2"));
 }
 
+/* ---- images */
+static BOOL make_icon_dll(const WCHAR *dll, DWORD colour)
+{
+    static struct { BITMAPINFOHEADER h; DWORD px[256]; BYTE mask[64]; } img;
+    struct { WORD zero, type, n; WORD d[7]; } grp = { 0, 1, 1, { 0x1010, 0, 1, 32, sizeof img, 0, 1 } };
+    WCHAR self[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (!CopyFileW(self, dll, FALSE)) return FALSE;
+    img.h.biSize = sizeof img.h; img.h.biWidth = 16; img.h.biHeight = 32; img.h.biPlanes = 1; img.h.biBitCount = 32;
+    for (int i = 0; i < 256; i++) img.px[i] = colour;
+    HANDLE u = BeginUpdateResourceW(dll, FALSE);
+    return u && UpdateResourceW(u, (WCHAR *)RT_ICON, MAKEINTRESOURCEW(1), 0, &img, sizeof img) &&
+           UpdateResourceW(u, (WCHAR *)RT_GROUP_ICON, MAKEINTRESOURCEW(77), 0, &grp, sizeof grp) && EndUpdateResourceW(u, FALSE);
+}
+static DWORD icon_colour(HICON h)
+{
+    ICONINFO ii; DWORD px[1] = { 0 }, all[64 * 64];
+    if (!h || !GetIconInfo(h, &ii)) return 0;
+    if (GetBitmapBits(ii.hbmColor, sizeof all, all) >= 4) px[0] = all[0];
+    DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    return px[0] & 0xFFFFFF;
+}
+static void part_images(void)
+{
+    static const DWORD how[] = { DONT_RESOLVE_DLL_REFERENCES, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE };
+    WCHAR *id = MAKEINTRESOURCEW(77), red[MAX_PATH], blue[MAX_PATH];
+    wcscpy(red, in_tmp(L"red.dll")); wcscpy(blue, in_tmp(L"blue.dll"));
+    CHECK(make_icon_dll(red, 0xFFFF0000) && make_icon_dll(blue, 0xFF0000FF), "test modules %lu", GetLastError());
+    for (int k = 0; k < 3; k++) {
+        int same_base = 0;
+        HMODULE last = NULL;
+        for (int r = 0; r < 4; r++) {
+            HMODULE m = LoadLibraryExW(r & 1 ? blue : red, NULL, how[k]);
+            CHECK(m != NULL, "LoadLibraryEx(%#lx) %lu", how[k], GetLastError());
+            if (!m) continue;
+            if (m == last) same_base++;
+            last = m;
+            HICON a = LoadIconW(m, id), s = LoadImageW(m, id, IMAGE_ICON, 16, 16, LR_SHARED);
+            /* recorded on Windows 26100: q1440.shared_images.one_after_other.* */
+            CHECK(a && a == LoadIconW(m, id) && a == LoadImageW(m, id, IMAGE_ICON, 0, 0, LR_SHARED | LR_DEFAULTSIZE), "one handle per name and size");
+            CHECK(s && s != a && s == LoadImageW(m, id, IMAGE_ICON, 16, 16, LR_SHARED), "another size has its own handle");
+            CHECK(icon_colour(a) == (r & 1 ? 0x0000FF : 0xFF0000) && icon_colour(s) == icon_colour(a),
+                  "flags %#lx, round %d: icon %06lx %06lx is the unloaded module's", how[k], r, icon_colour(a), icon_colour(s));
+            ICONINFOEXW ex = { .cbSize = sizeof ex };
+            BOOL named = GetIconInfoExW(a, &ex);
+            if (named) { DeleteObject(ex.hbmColor); DeleteObject(ex.hbmMask); }
+            CHECK(named && ex.wResID == 77, "GetIconInfoEx %d id %u", named, ex.wResID);
+            FreeLibrary(m);
+            CHECK(icon_colour(a) == (r & 1 ? 0x0000FF : 0xFF0000), "the icon stays usable without its module");
+        }
+        printf("images: flags %#lx, the next module at the previous one's address %d times\n", how[k], same_base);
+    }
+    /* more images of unloaded modules than there are handles: they do not use the table up, the program's own ones stay */
+    int k = 0;
+    HMODULE own = LoadLibraryExW(blue, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    HICON priv = LoadImageW(own, id, IMAGE_ICON, 16, 16, 0), copy = CopyIcon(priv);
+    FreeLibrary(own);
+    for (; k < 100; k++) {
+        HMODULE m = LoadLibraryExW(red, NULL, LOAD_LIBRARY_AS_DATAFILE);
+        int s = 1;
+        for (; s <= 90 && LoadImageW(m, id, IMAGE_ICON, s, 1, LR_SHARED); s++) {}
+        FreeLibrary(m);
+        if (s <= 90) break;
+    }
+    CHECK(k == 100, "no image after %d modules with 90 sizes each: %lu", k, GetLastError());
+    CHECK(icon_colour(priv) == 0x0000FF && icon_colour(copy) == 0x0000FF, "own images %06lx %06lx", icon_colour(priv), icon_colour(copy));
+    CHECK(DestroyIcon(priv) && DestroyIcon(copy), "DestroyIcon %lu", GetLastError());
+    DeleteFileW(red); DeleteFileW(blue);
+}
+
 /* ---- mailslot */
 typedef NTSTATUS (NTAPI *create_mailslot_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG, ULONG, LARGE_INTEGER *);
 enum { BULK = 1500, ROUNDS = 100, ONE = 4 };
@@ -240,7 +311,7 @@ int main(void)
 {
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const struct { const WCHAR *name; void (*fn)(void); } parts[] = {
-        { L"sec", part_sec }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
+        { L"sec", part_sec }, { L"images", part_images }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
     };
     const WCHAR *only = argc > 1 ? argv[1] : NULL;
     WCHAR base[MAX_PATH]; int ran = 0;

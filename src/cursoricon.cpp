@@ -67,6 +67,7 @@ struct icon_obj {
     bool alpha = false;                       /* argb carries real alpha */
     bool shared = false;
     HMODULE module = nullptr;
+    bool orphan = false;                      /* module was unloaded: its address says nothing any more */
     wstring16 res_name; WORD res_id = 0;
     std::vector<icon_obj> frames;             /* animated cursors: the frames, */
     std::vector<int> seq, rate_ms, rate_jiffies;   /* and per step the frame and its time (ms, 1/60 s) */
@@ -260,22 +261,6 @@ static inline void icon_clear_slot_locked(size_t i)
     icons[i] = nullptr;
     icon_free_slots.push_back((uint32_t)i);
 }
-HICON add_icon(icon_obj *o)
-{
-    shm_cur_get();
-    tt::ScopedWrLock lk(icons_lock);
-    size_t i = 0;
-    if (!icon_alloc_slot_locked(o, &i)) {
-        lk.unlock();
-        delete o;
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
-    HICON h = icon_handle(i);
-    o->shm_slot = shm_publish(h, o);
-    icon_epoch.fetch_add(1, std::memory_order_release);
-    return h;
-}
 static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frames,
                                  std::vector<std::pair<uintptr_t, uint64_t>> &inval)
 {
@@ -332,6 +317,36 @@ icon_ref get_icon(HICON h)
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
     if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
     return icon_ref(o);
+}
+/* Shared images whose module is gone keep their handles, a window may still use them; they go when the table is full
+ * (a shared icon is valid as long as its module is loaded, DestroyIcon's documentation). The table's references move to gone. */
+bool free_orphans_locked(std::vector<icon_ref> &gone)
+{
+    for (size_t i = 0; i < icons.size(); i++) if (icons[i] && icons[i]->orphan && icons[i]->shared) {   /* (a private image or copy is the program's) */
+        shm_unpublish(icons[i]->shm_slot);
+        icons[i]->shm_slot = -1;
+        gone.emplace_back(icons[i]);
+        icon_clear_slot_locked(i);
+    }
+    return !gone.empty();
+}
+HICON add_icon(icon_obj *o)
+{
+    shm_cur_get();
+    tt::ScopedWrLock lk(icons_lock);
+    size_t i = 0;
+    std::vector<icon_ref> gone;   /* freed after the lock */
+    if (!icon_alloc_slot_locked(o, &i) && (!free_orphans_locked(gone) || !icon_alloc_slot_locked(o, &i))) {
+        lk.unlock();
+        delete o;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    HICON h = icon_handle(i);
+    o->shm_slot = shm_publish(h, o);
+    icon_epoch.fetch_add(1, std::memory_order_release);
+    lk.unlock();
+    return h;
 }
 bool is_stock(HICON h) { uintptr_t v = (uintptr_t)h; return v >= 32512 && v < 32700; }
 
@@ -625,7 +640,7 @@ static WINAPI HICON tt_CreateIconFromResource(const BYTE *bits, DWORD size, BOOL
 namespace {
 bool same_name(const icon_obj *o, HMODULE m, LPCWSTR name)
 {
-    if (o->module != m) return false;
+    if (o->module != m || o->orphan) return false;
     if ((uintptr_t)name < 0x10000) return o->res_name.empty() && o->res_id == (WORD)(uintptr_t)name;
     if (o->res_name.empty()) return false;
     const WCHAR *a = o->res_name.c_str(), *b = name;
@@ -633,6 +648,8 @@ bool same_name(const icon_obj *o, HMODULE m, LPCWSTR name)
     while (*a && up(*a) == up(*b)) { a++; b++; }
     return !*a && !*b;
 }
+/* (Two threads that load one image for the first time together each get a handle of their own, on Windows 26100 too:
+ * q1440.shared_images.two_threads, 200 of 200 rounds. No second look when the name is attached.) */
 HICON find_shared(HMODULE m, LPCWSTR name, bool icon, int cx, int cy)
 {
     tt::ScopedRdLock lk(icons_lock);
@@ -791,6 +808,13 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
     return from_ico_data(d, n, icon, cx, cy, flags);
 }
 } // namespace
+/* a module or data file is about to be unmapped: the next one may get its address (bug: LoadIcon then gave the old one's image) */
+void tt_cursoricon_module_gone(HMODULE m)
+{
+    auto base = [](HMODULE h) { return (uintptr_t)h & ~(uintptr_t)3; };   /* (the low bits mark a data file) */
+    tt::ScopedWrLock lk(icons_lock);
+    for (icon_obj *o : icons) if (o && o->module && base(o->module) == base(m)) o->orphan = true;
+}
 
 /* LoadImage for IMAGE_ICON (1) and IMAGE_CURSOR (2); user32.cpp's LoadImageW calls this */
 std::vector<BYTE> tt_stock_icon(unsigned id, int w, int h);   /* stock_icon.cpp */
@@ -1244,6 +1268,7 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     ii->wResID = 0; ii->szModName[0] = 0; ii->szResName[0] = 0;
     icon_ref o = get_icon(h);
     HMODULE mod = nullptr;
+    bool orphan = o && o->orphan;
     if (o) {
         ii->wResID = o->res_id;
         mod = o->module;
@@ -1252,7 +1277,7 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     /* a system icon or cursor (no module, an IDI_ / IDC_ id) is user32's, as on Windows (bug: no module name) */
     bool sys = !mod && ii->wResID;
     if (sys) mod = api<HMODULE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW")((LPCWSTR)u"user32.dll");
-    if (mod) {
+    if (mod && !orphan) {
         WCHAR m[260] = {};
         api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW")(mod, m, 260);
         if (sys) {   /* Win11 names user32 without its extension for the system icons and cursors */
