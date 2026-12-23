@@ -10,9 +10,12 @@
  *
  *  - file systems without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS): memory file systems
  *    read at once; elsewhere a range wholly in the page cache (cachestat) reads at once, else the ring
+ *  - reads of LONG_READ and more that are not in the page cache go to the kernel's own threads: preparing one takes
+ *    the thread that asks for it 0.1 ms (256 KB) to 2 ms (4 MB)
  *  - TITANIA_IO_URING=0 turns it off, =always skips the RWF_NOWAIT attempt (tests); =short with
  *    TITANIA_TEST_HOOKS=1 (tests only) also splits each transfer into 64 KiB ring requests and, after each
- *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact)
+ *    short one, waits up to 5 s for a CancelIo before going on (a cancel between two parts, made exact); =refuse, as well
+ *    for tests: io_uring takes no request
  *  - one ring per process, set up on first use with raw syscalls (no liburing dependency, the
  *    32-bit runtime has none); io_uring_setup failing (ENOSYS, EPERM, io_uring_disabled) leaves
  *    the synchronous path
@@ -71,7 +74,9 @@ struct op {
     tt_thread *issuer_th = nullptr;
     bool inflight_tracked = false;
     bool cow_retried = false;
+    bool no_async = false;           /* the kernel could start no thread for it (reaper): submitted again without IOSQE_ASYNC */
     ring *r = nullptr;               /* the ring it was queued on: its cancel goes there too */
+    op *next = nullptr, **link = nullptr;   /* by_obj (pending_lock) */
 };
 /* The kernel runs a submission under the ring's own lock and one thread takes a ring's completions, so one ring did
  * not scale (8 threads read no faster than 1). A thread's file requests always use the same ring; each is set up at
@@ -96,15 +101,38 @@ ring rings[RINGS];         /* the first is set up before any other; without it t
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
 bool rshort_hook;          /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: first read comes back half */
+bool refuse_hook;          /* TITANIA_IO_URING=refuse + TITANIA_TEST_HOOKS=1: every request goes to the ring, which takes none */
 bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
 pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;   /* pending map, next_op_id (never nested with a sq_lock) */
 std::unordered_map<uint64_t, op *> pending;   /* by op id: each completion finds its op in O(1) (bug: a linear scan under
                                                  `lock` per completion, O(n^2) with thousands of streaming reads in flight) */
 uint64_t next_op_id;
+op *by_obj[256];   /* the same requests in lists by their object's address, newest first: a cancel visits those of its file
+                      (bug: each CancelIoEx went through all requests of the process) */
+op **obj_list(const tt_object *o) { uintptr_t p = (uintptr_t)o; return &by_obj[(p >> 5 ^ p >> 13) & 255]; }
 
-uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
-void erase_pending_locked(op *x) { pending.erase(x->id); }
+void add_pending_locked(op *x)
+{
+    if (!++next_op_id) ++next_op_id;
+    x->id = next_op_id;
+    pending.emplace(x->id, x);
+    x->link = obj_list(x->o);
+    if ((x->next = *x->link)) x->next->link = &x->next;
+    *x->link = x;
+}
+void erase_pending_locked(op *x)
+{
+    pending.erase(x->id);
+    if ((*x->link = x->next)) x->next->link = x->link;
+}
+/* f(request) for those in the object's list, which may hold others too (NULL: for all), until it returns true */
+template <typename F> bool any_pending_locked(const tt_object *o, F f)
+{
+    if (!o) { for (auto &kv : pending) if (f(kv.second)) return true; return false; }
+    for (op *x = *obj_list(o); x; x = x->next) if (f(x)) return true;
+    return false;
+}
 void uring_inflight_begin(op *x)
 {
     x->inflight_tracked = true;
@@ -147,7 +175,8 @@ int setup_locked(ring &R)
         short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
         rshort_hook = rs && !strcmp(rs, "1") && hooks && !strcmp(hooks, "1");
         wfail_hook = e && !strcmp(e, "wfail") && hooks && !strcmp(hooks, "1");
-        always = e && (!strcmp(e, "always") || short_hook);
+        refuse_hook = e && !strcmp(e, "refuse") && hooks && !strcmp(hooks, "1");
+        always = e && (!strcmp(e, "always") || short_hook || refuse_hook);
         page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     }
     io_uring_params p = {};
@@ -166,7 +195,7 @@ int setup_locked(ring &R)
         if (sq != MAP_FAILED) munmap(sq, sq_sz);
     };
     if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { unmap_ring(); close(fd); return fail(); }
-    R.fd = fd;
+    R.fd = refuse_hook ? -1 : fd;
     R.sq_head = (unsigned *)(sq + p.sq_off.head); R.sq_tail = (unsigned *)(sq + p.sq_off.tail);
     R.sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask); R.sq_entries = p.sq_entries; R.sq_array = (unsigned *)(sq + p.sq_off.array);
     R.sqes = sqes;
@@ -198,36 +227,46 @@ ring *my_ring(void)
 #endif
 struct cs_range { uint64_t off, len; };
 struct cs_stat { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
-bool no_cachestat;   /* the kernel has no cachestat (ENOSYS): memory file systems only */
+bool no_cachestat;   /* the kernel has no cachestat (ENOSYS) */
 
-/* A file system without RWF_NOWAIT for reads (tmpfs, ramfs, FUSE, NFS, ...): can [off, off + n)
- * be read without waiting for a disk? A memory file system always can; elsewhere cachestat says
- * whether every page of the range (clipped at the end of the file) is in the page cache. Bug: the
- * read went to the ring whatever the answer, so on tmpfs an overlapped ReadFile of data just
- * written returned ERROR_IO_PENDING where btrfs/ext4 (and Windows, from its cache) complete at once. */
-#ifndef PROC_SUPER_MAGIC
-#define PROC_SUPER_MAGIC 0x9fa0
-#endif
-bool readable_now(int fd, uint64_t off, DWORD n)
+/* Is [off, off + n), clipped at the end of the file, in the page cache? whole false: asks for its last page only (a range is
+ * read ahead from its start on). -1: cannot tell. off + n fits off_t, n is not 0. */
+[[gnu::noinline]] int in_page_cache(int fd, uint64_t off, uint64_t n, bool whole)
+{
+    if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return -1;
+    for (uint64_t end = off + n;;) {
+        uint64_t from = whole ? off : end - 1;
+        cs_range cr = { from, end - from }; cs_stat cs = {};
+        if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) {
+            if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
+            return -1;
+        }
+        if (cs.nr_cache >= (end - 1) / page_size - from / page_size + 1) return 1;
+        if (whole && !cs.nr_cache) return 0;   /* (also behind the end of the file: the ring finds that out) */
+        struct stat st;
+        if (fstat(fd, &st) < 0) return -1;
+        if ((uint64_t)st.st_size >= end) return 0;
+        if ((uint64_t)st.st_size <= off) return 1;   /* nothing to read */
+        end = (uint64_t)st.st_size;
+    }
+}
+
+/* tt_object::u.file.waits: SyncIo::NO_NOWAIT, a file system without RWF_NOWAIT for reads (tmpfs, FUSE, NFS, ...), found out by
+ * the first read, and FILE_IN_MEMORY, one that never waits for a disk (iocp.cpp has another use for the bit, for pipes and
+ * devices only). Bug: every read asked for both again (3 to 5 system calls instead of 1 or 2). */
+constexpr uint8_t FILE_IN_MEMORY = 0x80;
+[[gnu::noinline, gnu::cold]] uint8_t learn_no_nowait(tt_object *o, int fd)
 {
     struct statfs sf;
-    if (!fstatfs(fd, &sf)) {
-        if ((uint32_t)sf.f_type == PROC_SUPER_MAGIC) return false;
-        if ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC) return true;   /* f_type: int on i386 */
-    }
-    struct stat st;
-    if (fstat(fd, &st) < 0) return false;
-    if (!n || off >= (uint64_t)st.st_size) return true;   /* nothing to read: the end of the file at once */
-    uint64_t end = off + n < (uint64_t)st.st_size ? off + n : (uint64_t)st.st_size;
-    if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return false;
-    cs_range cr = { off, end - off }; cs_stat cs = {};
-    if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) {
-        if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
-        return false;
-    }
-    static const uint64_t pg = [] { long v = sysconf(_SC_PAGESIZE); return v > 0 ? (uint64_t)v : 4096ull; }();
-    return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
+    uint8_t k = tt::SyncIo::NO_NOWAIT;
+    if (!fstatfs(fd, &sf) && ((uint32_t)sf.f_type == TMPFS_MAGIC || (uint32_t)sf.f_type == RAMFS_MAGIC)) k |= FILE_IN_MEMORY;   /* f_type: int on i386 */
+    return __atomic_or_fetch(&o->u.file.waits, k, __ATOMIC_RELAXED);
 }
+
+/* From here on a read that is not in the page cache is left to the kernel's threads (IOSQE_ASYNC). Measured (NVMe, btrfs), the
+ * calling thread and the data: 256 KB 107 -> 4 us and 675 -> 768 us, 1 MB 364 -> 6 and 1129 -> 1129, 4 MB 2400 -> 7 and
+ * 4854 -> 4139. Eight reads of 64 KB at once took 1.9 ms instead of 1.0 that way, so shorter ones stay as they are. */
+constexpr DWORD LONG_READ = 256u << 10;
 
 enum submit_res { SUBMIT_OK = 0, SUBMIT_ERR = 1, SUBMIT_CANCELLED = 2 };
 /* R.sq_lock held on entry and exit (pending_lock NOT held): queue one SQE and submit it. Temporarily unlocks
@@ -255,6 +294,8 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
         memset(s, 0, sizeof *s);
         s->opcode = opcode; s->fd = fd; s->addr = addr; s->len = len; s->off = off; s->user_data = user;
         if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
+        /* bug: the kernel prepared it in the call below, under sq_lock */
+        if (opcode == IORING_OP_READ && len >= LONG_READ && !tracked->no_async) s->flags = IOSQE_ASYNC;
         R.sq_array[idx] = idx;
         __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
         int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
@@ -360,9 +401,13 @@ void *tt_uring_reaper(void *arg)
                     __atomic_store_n(&R.fin_o, x->o, __ATOMIC_RELEASE);
                     if (!x->ready) {
                         cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
-                        cont = (c.res > 0 && x->got + (DWORD)c.res < x->n);
+                        /* ECANCELED, but nobody cancelled it: no thread for IOSQE_ASYNC (RLIMIT_NPROC, a container's pids.max;
+                         * bug: the program got ERROR_OPERATION_ABORTED) */
+                        bool refused = !x->write && c.res == -ECANCELED && !x->no_async && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
+                        if (refused) { x->no_async = true; c.res = 0; }
+                        cont = refused || (c.res > 0 && x->got + (DWORD)c.res < x->n);
                         if (!cont && !cow_retry) {
-                            pending.erase(it);
+                            erase_pending_locked(x);
                             if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                         }
                     }
@@ -471,7 +516,7 @@ void *tt_uring_reaper(void *arg)
             if (stop) status = stop;
             else if (c.res >= 0) status = (bytes == 0 && x->n && !x->write) ? ST_END_OF_FILE : (x->write && bytes < x->n) ? 0xC000007Fu /* STATUS_DISK_FULL */ : 0;
             else if (c.res == -ECANCELED || c.res == -EINTR) status = ST_CANCELLED;
-            else if (c.res == -ENOSPC) status = 0xC000007F;   /* STATUS_DISK_FULL */
+            else if (tt_errno_to_win(-c.res) == 112 /* ERROR_DISK_FULL */) status = 0xC000007F;   /* STATUS_DISK_FULL (bug: a full quota was a device error) */
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
@@ -504,7 +549,12 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     errno = EAGAIN;
     bool nowait = !always;   /* r is a RWF_NOWAIT result (may be short before EOF) */
     if (((write && wfail_hook) || (!write && rshort_hook)) && n > 1) iov.iov_len = n / 2;
-    if (!always) {
+    uint8_t waits = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED);
+    auto fits = [&] { return n && off <= (uint64_t)INT64_MAX - n; };
+    if (!always && (waits & tt::SyncIo::NO_NOWAIT)) errno = EOPNOTSUPP;
+    /* (the RWF_NOWAIT read of a range that is not there would start reading it, in this thread) */
+    else if (!always && !write && n >= LONG_READ && fits() && !in_page_cache(fd, off, n, false)) errno = EAGAIN;
+    else if (!always) {
         do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
         while (r < 0 && errno == EINTR);
         if (r < 0 && !write && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
@@ -529,7 +579,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
         nowait = false;
-        if (readable_now(fd, off, n)) {
+        if (!(waits & tt::SyncIo::NO_NOWAIT)) waits = learn_no_nowait(o, fd);
+        if ((waits & FILE_IN_MEMORY) || !fits() || in_page_cache(fd, off, n, true) > 0) {
             do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
                 do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
@@ -603,8 +654,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             sr = SUBMIT_CANCELLED;
             tt_cancel_finishing(true);
         } else {
-            x->id = alloc_op_id_locked();
-            pending.emplace(x->id, x);
+            add_pending_locked(x);
         }
     }
     if (!closed) {
@@ -623,7 +673,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             }
         }
     }
-    tt_nosuspend_leave();
+    if (sr != SUBMIT_ERR) tt_nosuspend_leave();   /* (else after the request has ended; bug: a thread terminated here left it pending) */
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
         uring_inflight_end(x);
@@ -637,6 +687,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         clear_busy(x);
         uring_inflight_end(x);
         tt_object_release(o); delete x;
+        tt_nosuspend_leave();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -677,8 +728,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             sr = SUBMIT_CANCELLED;
             tt_cancel_finishing(true);
         } else {
-            x->id = alloc_op_id_locked();
-            pending.emplace(x->id, x);
+            add_pending_locked(x);
         }
     }
     if (!closed) {
@@ -695,7 +745,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
             }
         }
     }
-    tt_nosuspend_leave();
+    if (sr != SUBMIT_ERR) tt_nosuspend_leave();   /* (else after the request has ended; bug: a thread terminated here left it pending) */
     if (sr == SUBMIT_CANCELLED) {
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
@@ -710,6 +760,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
         uring_inflight_end(x);
         tt_object_release(o); delete x;
+        tt_nosuspend_leave();
         return false;
     }
     return true;
@@ -728,9 +779,8 @@ bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files)
 {
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
     tt::ScopedLock l(pending_lock);
-    for (auto &kv : pending)
-        if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))
-            return true;
+    if (any_pending_locked(o, [&](op *x) { return (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && (!files || !x->ready) && __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); }))
+        return true;
     for (ring &R : rings)
         if (tt_object *fo = __atomic_load_n(&R.fin_o, __ATOMIC_SEQ_CST); fo && (!o || fo == o) && (!ov || R.fin_ov == ov) && (!only || R.fin_issuer == only->serial) && (!files || R.fin_file))
             return true;
@@ -744,12 +794,14 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     std::vector<std::pair<ring *, uint64_t>> ids;
     {
         tt::ScopedLock l(pending_lock);
-        for (auto &kv : pending)
-            if (op *x = kv.second; (!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+        any_pending_locked(o, [&](op *x) {
+            if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
                 __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
                 ids.push_back({ x->r, x->id });
             }
+            return false;
+        });
     }
     for (auto &[R, id] : ids) {
         tt::ScopedLock l(R->sq_lock);
@@ -757,3 +809,21 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
     }
     return !ids.empty();
 }
+
+/* test hook (TITANIA_TEST_HOOKS=1): how many requests of the file are under way, and how many a CancelIoEx of it goes through
+ * (*visited); -1 without the hook or for a bad handle */
+static WINAPI int tt_TitaniaTestFileRequests(HANDLE h, DWORD *visited)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    if (!visited || !e || e[0] != '1' || !o) return -1;
+    int own = 0;
+    DWORD all = 0;
+    {
+        tt::ScopedLock l(pending_lock);
+        any_pending_locked(o.get(), [&](op *x) { all++; own += x->o == o.get(); return false; });
+    }
+    *visited = all;
+    return own;
+}
+TT_EXPORTS("kernel32", uring_testhooks, TT_X(TitaniaTestFileRequests))
