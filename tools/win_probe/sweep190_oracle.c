@@ -141,5 +141,7 @@ static void grp_console(int arg)
     }
     if (own) FreeConsole();
 }
+#ifndef Q_PART190
 static const Group groups[] = { { "exists", grp_exists, 0, 0, 20000 }, { "ntmore", grp_ntmore, 0, 0, 20000 }, { "labels", grp_labels, 0, 0, 20000 }, { "sacls", grp_sacls, 0, 0, 10000 }, { "kept", grp_kept, 0, 0, 10000 }, { "console", grp_console, 0, 0, 10000 } };
 int main(int argc, char **argv) { (void)main_164; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440sec3"); }
+#endif
