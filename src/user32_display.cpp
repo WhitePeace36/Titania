@@ -1379,22 +1379,11 @@ void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_
     rc->bottom = mpr.top + MulDiv_(rc->bottom - mpr.top, (int)cdpi, (int)wdpi);
 }
 
-/* a window procedure runs in its window's DPI context, and the caller's is back afterwards, whatever
- * the procedure set meanwhile. The process context is known here: creating the window decided it. */
-static __attribute__((noinline)) LRESULT call_proc_in_other_ctx(uint32_t ctx, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
+WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other_ctx(HWND h, UINT m, WPARAM wp, LPARAM lp, WNDPROC p, uint32_t ctx)
 {
     uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
     tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx; });
     thread_dpi_ctx = ctx;
-    LRESULT r = p(h, m, wp, lp);
-    thread_dpi_ctx = saved;
-    return r;
-}
-LRESULT tt_user32::call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-    uint32_t ctx = w->dpi_ctx == (pc ? pc : DPI_CTX_UNAWARE) ? 0 : w->dpi_ctx;
-    if (__builtin_expect(ctx != saved || (saved && tt_undos.n), 0)) return call_proc_in_other_ctx(ctx, p, h, m, wp, lp);
     LRESULT r = p(h, m, wp, lp);
     thread_dpi_ctx = saved;
     return r;

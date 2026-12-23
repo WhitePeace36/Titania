@@ -1864,6 +1864,30 @@ static void x_jump_within(void)
     for (k = 0; k < 3; k++) CHECK(mmioRead(io, b, 4) == 4, "mmioRead %d", k);
     CHECK(!mmioClose(io, 0) && mmioClose(io, 0) == MMSYSERR_INVALHANDLE, "mmioClose");
 }
+/* what a message has to put back, counted in the window procedure: nothing in the window's own DPI context, else one entry; a paint one more */
+static DWORD g_entries;
+static LRESULT CALLBACK count_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m != WM_APP && m != WM_PAINT) return DefWindowProcW(h, m, w, l);
+    g_entries = undo_entries(0);
+    ValidateRect(h, NULL);
+    return 0;
+}
+static void x_entries_built(void)
+{
+    static const UINT msg[] = { WM_APP, WM_APP, WM_PAINT };   /* sent, dispatched, dispatched */
+    HWND h = window_of(count_wnd, L"entries", NULL);
+    MSG m = { 0 };
+    DWORD i;
+    if (!hooked(GET(L"kernel32", "TitaniaSehGuardTest"))) return;
+    m.hwnd = h;
+    for (i = 0; i < 6; i++) {
+        if (i == 3) SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        m.message = msg[i % 3]; g_entries = 99;
+        if (i % 3) DispatchMessageW(&m); else SendMessageW(h, m.message, 0, 0);
+        CHECK(g_entries == (i >= 3) + (i % 3 == 2) && !undo_entries(0), "%lu: %lu entries, %lu afterwards", i, g_entries, undo_entries(0));
+    }
+}
 /* acmDriverRemove waits for a driver's DRV_OPEN, and then the driver is open (bug: it was removed under the HACMDRIVER) */
 static int g_acm_opens;
 static LRESULT CALLBACK acm_slow_open(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b)
@@ -2134,7 +2158,7 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_mmio_end", x_close_mmio_end }, { "mmio_rows", x_mmio_rows }, { "mmio_during_rows", x_mmio_during_rows }, { "mmio_storm", x_mmio_storm }, { "jump_stale", x_jump_stale }, { "winhttp_rows", x_winhttp_rows },
     { "acm_remove_rows", x_acm_remove_rows }, { "close_ms_jump", x_close_ms_jump }, { "jump_within", x_jump_within }, { "acm_remove_open", x_acm_remove_open }, { "acm_open_used", x_acm_open_used },
-    
+     { "entries_built", x_entries_built },
     { "thread_ends", x_thread_ends }, { "jump_event", x_jump_event }, { "metafile_jumps", x_metafile_jumps }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
     { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
     { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end }, { "builtin_tables", x_builtin_tables },

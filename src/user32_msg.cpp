@@ -1735,7 +1735,6 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_xlate_slow(tt_win
 {
     return call_wndproc_from_nohook(w, msg, wp, lp, unicode, MAP_DISPATCH);
 }
-static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_ctx_slow(tt_window *w, UINT msg, WPARAM wp, LPARAM lp) { return call_proc_in_ctx(w, w->proc, w->hwnd, msg, wp, lp); }
 static WINAPI __attribute__((noinline, cold)) void dispatch_paint_validate_slow(HWND hwnd)
 {
     tt_window *w = tt_window_get(hwnd);
@@ -1746,11 +1745,7 @@ static inline __attribute__((always_inline)) LRESULT dispatch_call(tt_window *w,
     WNDPROC p = w->proc;
     if (!p) return 0;
     if (__builtin_expect(xlate_msg(msg), 0)) return dispatch_xlate_slow(w, msg, wp, lp, unicode);
-    uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-    if (__builtin_expect((w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx) != saved || (saved && tt_undos.n), 0)) return dispatch_ctx_slow(w, msg, wp, lp);
-    LRESULT r = p(w->hwnd, msg, wp, lp);
-    thread_dpi_ctx = saved;
-    return r;
+    return call_proc_in_ctx(w, p, w->hwnd, msg, wp, lp);
 }
 static WINAPI __attribute__((noinline)) LRESULT dispatch_input(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode, uint16_t src)
 {
@@ -1758,21 +1753,21 @@ static WINAPI __attribute__((noinline)) LRESULT dispatch_input(tt_window *w, UIN
     return dispatch_call(w, msg, wp, lp, unicode);
 }
 /* the paint was handled, or an exception left the handler: the window asks for one again if it still needs it */
-static void dispatch_paint_done(void *hwnd)
+static inline __attribute__((always_inline)) void dispatch_paint_done(HWND hwnd)
 {
-    tt_window *w = tt_window_get((HWND)hwnd);
+    tt_window *w = tt_window_get(hwnd);
     if (!w || !w->dispatching_paint || --w->dispatching_paint || !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) || !w->thread) return;
     if (struct tt_msgq *q = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
 }
-static WINAPI __attribute__((noinline)) LRESULT dispatch_paint(tt_window *w, HWND hwnd, WPARAM wp, LPARAM lp)
+static WINAPI TT_NOSP __attribute__((noinline)) LRESULT dispatch_paint(tt_window *w, HWND hwnd, WPARAM wp, LPARAM lp)
 {
     uint32_t seq = paint_seq;
     LRESULT r = 0;
     if (w->proc) {
         w->dispatching_paint++;
-        tt::UnwindUndo on_unwind((void *)hwnd, dispatch_paint_done);
+        tt::UnwindUndo on_unwind((void *)hwnd, [](void *h) { dispatch_paint_done((HWND)h); });
         r = dispatch_call(w, WM_PAINT, wp, lp, true);
-        dispatch_paint_done((void *)hwnd);
+        dispatch_paint_done(hwnd);
     }
     if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
     return r;
