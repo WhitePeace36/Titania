@@ -570,6 +570,7 @@ run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, St
 par_group crtext
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
 run "test_crt_numbers_1440 (printf of floats against a plain calculation, in as many digits as the format needs; string compares and searches up to an unreadable page; rounding, square roots, fmin by their bits, errno, _matherr, status flags)" "TEST_CRT_NUMBERS_1440 OK" env TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania test_crt_numbers_1440.exe
+run "test_copy_speed_1440 (memcpy, memmove, memset, memcmp, memchr of every size to 300 and the string copies against a plain loop: alignments, unreadable pages, overlaps; what a bad pointer changes, the stack and the registers of one call)" "TEST_COPY_SPEED_1440 OK" env TITANIA_STRICT=1 ../titania test_copy_speed_1440.exe
 run "crtext argvhost (arguments from Linux: the command line gives them back)" "CRTEXT ARGVHOST OK" env TITANIA_STRICT=1 ../titania crtext.exe argvhost 'C:\my dir\' 'a\"b' '' 'x\\' '\\"' tail
 run "crtext tz (_tzset: Windows defaults, GetTimeZoneInformation names, TZ syntax and US rules, the 32-bit globals)" "CRTEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania crtext.exe tz
 run "crtext ftime dstflag (system zone, Sydney)" "CRTEXT FTIME OK" env TZ=Australia/Sydney TITANIA_STRICT=1 ../titania crtext.exe ftimedst

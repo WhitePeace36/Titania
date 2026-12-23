@@ -78,3 +78,39 @@ template <class C, class F> TT_SCAN_INLINE size_t tt_mismatch(const C *a, const 
     }
     return n;
 }
+/* where two strings part or both end, n if they do not before; compares mostly end at the first character: looked at alone,
+ * before the vector work */
+template <class C> TT_SCAN_INLINE size_t tt_scan_cmp(const C *a, const C *b, size_t n)
+{
+    C x = 0, y = 0;
+    if (n) { memcpy(&x, a, sizeof x); memcpy(&y, b, sizeof y); if (x != y || !x) return 0; }
+    return tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN { return _mm_andnot_si128(tt_scan_eq<C>(u, _mm_setzero_si128()), tt_scan_eq<C>(u, v)); });
+}
+/* _wcsnicmp with A-Z as the only letters: the difference of the first two characters that differ, in lower case. The loop that
+ * folds needs more vector registers than an x64 function may use here without saving them: equal text and a real difference go
+ * without (which is the cheaper order for short text on i386 too) */
+TT_SCAN_INLINE int tt_scan_lower_diff(const uint16_t *a, const uint16_t *b)
+{
+    int x, y; uint16_t c;
+    memcpy(&c, a, 2); x = c >= 'A' && c <= 'Z' ? c + 32 : c;
+    memcpy(&c, b, 2); y = c >= 'A' && c <= 'Z' ? c + 32 : c;
+    return x - y;
+}
+#ifdef __x86_64__
+__attribute__((ms_abi))
+#endif
+[[maybe_unused]] static TT_SCAN_FN __attribute__((noinline)) int tt_scan_wcsnicmp_fold(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    size_t i = tt_mismatch(a, b, n, [](__m128i u, __m128i v) TT_SCAN_FN {
+        return _mm_andnot_si128(_mm_cmpeq_epi16(u, _mm_setzero_si128()), _mm_cmpeq_epi16(tt_scan_lower<uint16_t>(u), tt_scan_lower<uint16_t>(v))); });
+    return i < n ? tt_scan_lower_diff(a + i, b + i) : 0;
+}
+TT_SCAN_INLINE int tt_scan_wcsnicmp(const uint16_t *a, const uint16_t *b, size_t n)
+{
+    size_t i = tt_scan_cmp(a, b, n);
+    if (i == n) return 0;
+    int d = tt_scan_lower_diff(a + i, b + i);
+    uint16_t c;
+    if (d || (memcpy(&c, a + i, 2), !c)) return d;         /* a difference, or the end of both */
+    return tt_scan_wcsnicmp_fold(a + i, b + i, n - i);
+}

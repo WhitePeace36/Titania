@@ -10,8 +10,9 @@
  *           tolower toupper _stricmp _strcmpi _strnicmp _memicmp _strlwr _strupr _strlwr_s _strupr_s
  */
 #include "titania.h"
-#include "util/ascii.h"
 #include "util/endian.h"
+#include "util/leaf.h"
+#include "util/page_scan.h"
 #include "nls.h"
 #include <stdint.h>
 #include <string.h>
@@ -47,7 +48,6 @@ inline unsigned short ctype(int c) { return (unsigned)c < 0x80 ? (c == '\t' ? CN
 
 inline WCHAR rd16(const WCHAR *p) { return tt_rd16_le(p); }
 inline void wr16(WCHAR *p, WCHAR c) { tt_wr16_le(p, c); }
-inline int ascii_lower(WCHAR c) { return (int)tt_ascii_tolower(c); }
 
 typedef WINAPI WCHAR (*ansi_char_fn)(char **);
 typedef WINAPI LONG (*upcase_mb_fn)(char *, DWORD, DWORD *, const WCHAR *, DWORD);
@@ -113,14 +113,15 @@ static CDECL WCHAR tt_towupper(WCHAR c)
     return tt_upcase16_hot(c);   /* RtlUpcaseUnicodeChar's mapping */
 }
 
-static CDECL int tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+static CDECL TT_SCAN_FN int tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 {
-    for (;; a++, b++) { int x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return x - y; }
+    TT_LEAF();
+    return tt_scan_wcsnicmp(a, b, SIZE_MAX);
 }
-static CDECL int tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
+static CDECL TT_SCAN_FN int tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    for (; n; n--, a++, b++) { int x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return x - y; }
-    return 0;
+    TT_LEAF();
+    return tt_scan_wcsnicmp(a, b, n);
 }
 static CDECL WCHAR *tt__wcslwr(WCHAR *s)
 {
