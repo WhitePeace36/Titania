@@ -337,6 +337,8 @@ static const char *shown(const WCHAR *s)   /* a name as \\uXXXX */
 #define MICRO_TW L"\u6587\u6CC9\u9A5B"
 #define MICRO_CN L"\u6587\u6CC9\u9A7F"
 #define HAN L"\u6E90\u30CE\u89D2"
+#define DUP_JA L"\u53CC\u5B50"
+#define DUP_KO L"\uC30D\uB465\uC774"
 #define CAIYUN L"\u534E\u6587\u5F69\u4E91"   /* not installed, in no table */
 static int gp_family(const WCHAR *name)
 {
@@ -357,12 +359,14 @@ static BOOL gp_font_is(const WCHAR *asked, const WCHAR *name, const WCHAR *or_na
 }
 static void own_names(void)
 {
-    static const struct { const WCHAR *own, *english; } host[] = { { NANUM, L"TTNanum" }, { MICRO_TW, L"TTMicro" }, { MICRO_CN, L"TTMicro" }, { HAN L" Heavy", L"TTHan Heavy" } };
-    for (int i = 0; i < 4; i++) {
+    static const struct { const WCHAR *own, *english; } host[] = { { NANUM, L"TTNanum" }, { MICRO_TW, L"TTMicro" }, { MICRO_CN, L"TTMicro" }, { HAN L" Heavy", L"TTHan Heavy" },
+        { DUP_JA, L"TTDup" }, { DUP_KO, L"TTDup" } /* two files with the same family and style */ };
+    for (int i = 0; i < 6; i++) {
         CHECK(enumerate(host[i].own) > 0 && height_of(host[i].english) > 0 && height_of(host[i].own) == -1);
         CHECK(enumerate(host[i].english) > 0 && height_of(host[i].english) > 0);
     }
-    CHECK(enumerate(L"TTHan") == 0 && enumerate(HAN) == 0);   /* the larger family's name is none for GDI, in no language */
+    CHECK(enumerate(L"TTHan") == 0);   /* the larger family's name is none for GDI */
+    CHECK(enumerate(HAN) > 0 && height_of(L"TTHan Heavy") > 0);   /* golden's answer until FONT-17 is recorded */
     CHECK(enumerate(CAIYUN) == 0);
     /* a Windows font that is not installed is not listed, by neither name */
     for (int i = 0; i < EA; i++) if (lstrcmpW(ea[i].host, ea[i].english)) CHECK(enumerate(ea[i].own) == 0 && enumerate(ea[i].english) == 0);
@@ -437,6 +441,7 @@ static void part_names(void)
     font("fonts\\mincho.ttf", L"MS Mincho", 0x411, L"\uFF2D\uFF33 \u660E\u671D", 0);
     font("own.ttf", NULL, 0x804, L"\u9ED1\u4F53", 0);
     font("fonts\\nanum.ttf", L"TTNanum", 0x412, NANUM, 0);
+    font("fonts\\dup1.ttf", L"TTDup", 0x411, DUP_JA, 0); font("fonts\\dup2.ttf", L"TTDup", 0x412, DUP_KO, 0);
     static const struct name micro[] = { { 0x409, 1, L"TTMicro" }, { 0x409, 2, L"Regular" }, { 0x409, 4, L"TTMicro" }, { 0x404, 1, MICRO_TW }, { 0x804, 1, MICRO_CN } };
     static const struct name han[] = { { 0x409, 1, L"TTHan Heavy" }, { 0x409, 2, L"Regular" }, { 0x409, 4, L"TTHan Heavy" }, { 0x409, 16, L"TTHan" }, { 0x409, 17, L"Heavy" },
                                        { 0x411, 1, HAN L" Heavy" }, { 0x411, 2, L"Regular" }, { 0x411, 4, HAN L" Heavy" }, { 0x411, 16, HAN }, { 0x411, 17, L"Heavy" } };

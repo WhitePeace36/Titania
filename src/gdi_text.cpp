@@ -3596,15 +3596,14 @@ std::vector<host_face> list_host_faces()
             fam = fam1;
             if (FcChar8 *st1 = second(FC_STYLE, FC_STYLELANG)) style = st1;
         }
-        std::map<std::string, std::string> own;   /* by language; the last one is the GDI Family, as above */
+        std::vector<std::string> own;   /* its names in other languages */
         FcChar8 *name = nullptr, *lang = nullptr;
         for (int k = 0; FcPatternGetString(p, FC_FAMILY, k, &name) == FcResultMatch && FcPatternGetString(p, FC_FAMILYLANG, k, &lang) == FcResultMatch; k++)
-            if (strcmp((const char *)lang, "en")) own[(const char *)lang] = (const char *)name;
+            if (strcmp((const char *)lang, "en")) own.push_back((const char *)name);
         FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
         if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
         std::string st = style ? (const char *)style : "Regular", fn = full ? (const char *)full : st == "Regular" ? (const char *)fam : std::string((const char *)fam) + " " + st;
-        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN, {} });
-        for (const auto &o : own) list.back().own.push_back(o.second);
+        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN, std::move(own) });
     }
     if (set) FcFontSetDestroy(set);
     pthread_mutex_unlock(&font_io_mu);
@@ -3651,7 +3650,10 @@ enum_list make_enum_list(const std::vector<private_font> &added, const std::vect
         if (it == by_name.end()) { it = by_name.emplace(l, enum_families.size()).first; enum_families.push_back({ family, l, {} }); }
         enum_family &fam = enum_families[it->second];
         if (!is_priv) {
-            for (enum_face &f : fam.faces) if (!f.is_private && lower(f.style) == lower(style)) return;   /* the same style twice (.ttf and .otf) */
+            for (enum_face &f : fam.faces) if (!f.is_private && lower(f.style) == lower(style)) {   /* the same style twice (.ttf and .otf): one entry, both files' names */
+                for (const std::string &o : other) f.lother.push_back(lower_u(o));
+                return;
+            }
         }
         enum_face f;
         /* the regular face's full name is the family name, as with Windows' fonts ("Arial", not "Arial
