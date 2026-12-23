@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include "cc6_ctx.h"
 
 #ifdef _WIN64
 _Static_assert(sizeof(TVITEMW) == 56, "TVITEMW x64");
@@ -109,9 +110,11 @@ static void test_treeview(void) {
     DestroyWindow(tv);
 }
 
-static void test_listview(void) {
+static void test_listview(BOOL v6) {   /* the three widths came with version 6: 0 before, this test on Windows 11 26100 (x64, x86) */
+    if (v6) CHECK(cc6_begin(), "common controls 6");
     HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_POPUP | LVS_REPORT,
                               0, 0, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (v6) cc6_end();
     CHECK(lv != NULL, "CreateWindowExW(WC_LISTVIEWW) failed gle=%lu", GetLastError());
     if (!lv) return;
 
@@ -136,9 +139,9 @@ static void test_listview(void) {
     BOOL ok = (BOOL)SendMessageW(lv, LVM_GETCOLUMNW, 0, (LPARAM)&got);
     CHECK(ok, "LVM_GETCOLUMNW failed");
     CHECK(got.cx == 100, "LVM_GETCOLUMNW cx=%d", got.cx);
-    CHECK(got.cxMin == 40, "LVM_GETCOLUMNW cxMin=%d expected 40", got.cxMin);
-    CHECK(got.cxDefault == 120, "LVM_GETCOLUMNW cxDefault=%d expected 120", got.cxDefault);
-    CHECK(got.cxIdeal == 160, "LVM_GETCOLUMNW cxIdeal=%d expected 160", got.cxIdeal);
+    CHECK(got.cxMin == (v6 ? 40 : 0), "LVM_GETCOLUMNW cxMin=%d expected 40, v5 0", got.cxMin);
+    CHECK(got.cxDefault == (v6 ? 120 : 0), "LVM_GETCOLUMNW cxDefault=%d expected 120, v5 0", got.cxDefault);
+    CHECK(got.cxIdeal == (v6 ? 160 : 0), "LVM_GETCOLUMNW cxIdeal=%d expected 160, v5 0", got.cxIdeal);
 
     col.mask = LVCF_MINWIDTH | LVCF_DEFAULTWIDTH | LVCF_IDEALWIDTH;
     col.cxMin = 55;
@@ -149,7 +152,7 @@ static void test_listview(void) {
     memset(&got, 0, sizeof(got));
     got.mask = LVCF_MINWIDTH | LVCF_DEFAULTWIDTH | LVCF_IDEALWIDTH;
     ok = (BOOL)SendMessageW(lv, LVM_GETCOLUMNW, 0, (LPARAM)&got);
-    CHECK(ok && got.cxMin == 55 && got.cxDefault == 135 && got.cxIdeal == 175,
+    CHECK(ok && got.cxMin == (v6 ? 55 : 0) && got.cxDefault == (v6 ? 135 : 0) && got.cxIdeal == (v6 ? 175 : 0),
           "LVM_SETCOLUMNW Vista widths mismatch (%d,%d,%d)", got.cxMin, got.cxDefault, got.cxIdeal);
 
     /* Legacy pre-Vista LVCOLUMNW prefix + canary: must NOT touch cxMin..cxIdeal */
@@ -206,7 +209,8 @@ int main(void) {
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES };
     InitCommonControlsEx(&icc);
     test_treeview();
-    test_listview();
+    test_listview(TRUE);
+    test_listview(FALSE);
     test_devmode();
     if (failures) {
         fprintf(stderr, "WAVE_1130 FAILED (%d failures)\n", failures);
