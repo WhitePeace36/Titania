@@ -27,8 +27,10 @@
     `WAIT_ABANDONED` at once.
   - *Waitable timers* are their own object type, served by one native timer thread (a list
     sorted by due time, an absolute-deadline futex sleep): cancel, re-arm, periodic (drift-free)
-    and completion routines (an APC to the arming thread) are exact; closing the last handle of
-    an armed timer stops it. Named and inherited timers keep their state in a shared page like
+    and completion routines are exact: a timer has one APC to the arming thread, as Windows'
+    timer has one KAPC, so expiries while it is queued add none and it keeps the time of the
+    first; cancel and re-arm take it back; closing the last handle of an armed timer stops the
+    timer, a routine already due still runs. Named and inherited timers keep their state in a shared page like
     events: every process holding one schedules it, the first to see it due fires it under the
     page lock, so it keeps running after the setter exits; unnamed ones stay process-local.
   - *Private namespaces* (`CreatePrivateNamespace`): a namespace is a file named by a hash of its
