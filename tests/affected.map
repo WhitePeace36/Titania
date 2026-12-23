@@ -9989,3 +9989,13 @@ src/directml.cpp                 ^test_p7a_gpu_compute_1440\b
 src/mfformat.cpp                 ^p2_com_mf_wmv_1440\b
 src/mfwriter.cpp                 ^p2_com_mf_wmv_1440\b
 tests/test_const_media_1440.c    ^test_const_media_1440\b
+src/comdlg.cpp                 ^(test_small_objects_1440|filedlg)\b
+src/util/host_name.h           ^test_small_objects_1440\b
+src/propsys.cpp                ^test_small_objects_1440\b
+src/p2_web_mshtml_classes.cpp  ^test_small_objects_1440\b
+src/httpapi.cpp                ^(test_small_objects_1440|httpapi)\b
+src/oleaut32_hash.cpp          ^(test_small_objects_1440|typelib)\b
+src/prefix_tools.cpp           ^(test_small_objects_1440|test_p7p_packaging_prefix_1440)\b
+tests/syncfail.c               ^test_small_objects_1440\b
+tests/fake_portal.py           ^test_small_objects_1440\b
+tests/test_small_objects_1440.c ^test_small_objects_1440\b

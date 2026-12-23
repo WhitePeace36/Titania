@@ -10,6 +10,8 @@
 #include "nls.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/host_name.h"
+#include "util/win_path.h"
 #include "shell32_ns.h"
 #include <map>
 #include <string>
@@ -22,9 +24,8 @@ static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w,
 static wstr to_wa(const std::string &s) { WCHAR *w = tt_acp2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_a(const WCHAR *w) { if (!w) return ""; char *s = tt_w2acp(w, -1); std::string r = s ? s : ""; free(s); return r; }
 static std::string unix_of(const wstr &win) { std::string u = to_u(win.c_str()); char *p = tt_win_to_unix(u.c_str()); std::string r = p ? p : ""; free(p); return r; }
-static wstr win_of(const std::string &unix_path) { char *p = tt_unix_to_win(unix_path.c_str()); wstr r = to_w(p ? p : ""); free(p); return r; }
 static size_t last_sep(const wstr &p) { size_t i = p.find_last_of((const WCHAR *)u"\\/"); return i; }
-static wstr dir_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? wstr() : p.substr(0, i == 2 && p[1] == ':' ? 3 : i); }
+static wstr dir_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? wstr() : p.substr(0, i && p[i - 1] == ':' ? i + 1 : i); }
 static wstr name_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? p : p.substr(i + 1); }
 static bool exists(const wstr &p)
 {
@@ -800,7 +801,7 @@ struct OFN {   /* OPENFILENAMEW / OPENFILENAMEA, natural alignment */
     void *pvReserved; DWORD dwReserved, FlagsEx;
 };
 constexpr DWORD OFN_SIZE_400 = offsetof(OFN, pvReserved);
-enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHOOK = 0x20, OFN_ENABLETEMPLATE = 0x40, OFN_ENABLETEMPLATEHANDLE = 0x80, OFN_EXPLORER = 0x80000, OFN_ENABLESIZING = 0x800000 };
+enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHOOK = 0x20, OFN_OVERWRITEPROMPT = 0x2, OFN_ENABLETEMPLATE = 0x40, OFN_ENABLETEMPLATEHANDLE = 0x80, OFN_EXPLORER = 0x80000, OFN_ENABLESIZING = 0x800000 };
 enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, FNERR_BUFFERTOOSMALL = 0x3003, FNERR_INVALIDFILENAME = 0x3002 };
 __thread DWORD dlg_error;
 
@@ -1185,6 +1186,20 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
     return TRUE;
 }
 
+/* the host's dialog has asked about the path it returned; the name the program gets can still lead to another existing file
+ * (one in other case, or with the default extension) */
+bool replaces_unasked(const std::string &returned, const std::string &path, const wstr &name)
+{
+    struct stat st;
+    return !(returned == path && stat(path.c_str(), &st) == 0) && exists(name);
+}
+bool confirm_replace(HWND owner, const wstr &name)
+{
+    auto mb = TT_BUILTIN_FN("user32", MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT);
+    return !mb || mb(owner, (name_part(name) + (const WCHAR *)u" already exists.\nDo you want to replace it?").c_str(), (const WCHAR *)u"Confirm Save As",
+                     0x134 /* MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 */) != 7 /* IDNO */;
+}
+
 BOOL file_dialog(OFN *o, bool save, bool wide)
 {
     dlg_error = 0;
@@ -1224,23 +1239,42 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     }
     if (o->nFilterIndex >= 1 && o->nFilterIndex <= req.filters.size()) req.current_filter = (int)o->nFilterIndex - 1;
     else if (!req.filters.empty()) req.current_filter = 0;
-    if (!dir.empty()) req.current_folder = unix_of(full_path(dir.c_str()));
+    /* GetFullPathName drops the dots of a "\\?\" name too */
+    if (!dir.empty()) req.current_folder = unix_of(tt_win_path_is_prefixed(dir.c_str()) ? dir : full_path(dir.c_str()));
     if (save) req.current_name = to_u(initial.c_str());
 
-    std::vector<std::string> paths;
-    int chosen = -1;
-    int r = tt_portal_choose(req, &paths, &chosen);
-    if (r == TT_PORTAL_CANCELLED) return FALSE;
-    if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
-    if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
-
     std::vector<wstr> files;
-    for (auto &p : paths) files.push_back(win_of(p));
-    if (save && o->lpstrDefExt && !has_extension(name_part(files[0]))) {   /* the default extension, or the chosen filter's */
-        int fi = chosen >= 0 ? chosen : req.current_filter;
-        wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
-        if (!ext.empty()) files[0] += (const WCHAR *)u"." + ext;
+    bool verbatim = false;
+    int chosen;
+    for (;;) {
+        std::vector<std::string> paths;
+        chosen = -1;
+        int r = tt_portal_choose(req, &paths, &chosen);
+        if (r == TT_PORTAL_CANCELLED) return FALSE;
+        if (r != TT_PORTAL_OK) { dlg_error = CDERR_DIALOGFAILURE; return FALSE; }
+        const std::string returned = paths[0];
+        if (save && o->lpstrDefExt && !has_extension(name_part(to_w(paths[0])))) {   /* the default extension, or the chosen filter's */
+            int fi = chosen >= 0 ? chosen : req.current_filter;
+            wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : str_in(o->lpstrDefExt, wide);
+            if (!ext.empty()) paths[0] += "." + to_u(ext.c_str());
+        }
+        files.clear();
+        verbatim = false;
+        for (auto &p : paths) {
+            files.push_back(tt_win_name_of_host(p));
+            if (files.back().empty()) { dlg_error = FNERR_INVALIDFILENAME; return FALSE; }
+            verbatim |= tt_win_path_is_prefixed(files.back().c_str());
+        }
+        if (!save || !(o->Flags & OFN_OVERWRITEPROMPT) || !replaces_unasked(returned, paths[0], files[0]) || confirm_replace(o->hwndOwner, files[0])) break;
+        /* No: the dialog again, as the user left it */
+        size_t slash = returned.rfind('/');
+        req.current_folder = returned.substr(0, slash ? slash : 1);
+        req.current_name = returned.substr(slash + 1);
+        if (chosen >= 0) req.current_filter = chosen;
     }
+    if (chosen >= 0) o->nFilterIndex = (DWORD)chosen + 1;
+    if (verbatim)   /* several files share the folder's name */
+        for (auto &f : files) if (!tt_win_path_is_prefixed(f.c_str())) f.insert(0, (const WCHAR *)u"\\\\?\\");
     /* several files: "dir\0name\0name\0\0" (Explorer style) */
     wstr out;
     wstr d0 = dir_part(files[0]);
@@ -1573,7 +1607,8 @@ void *browse(BROWSEINFO_ *bi, bool wide)
         return ret;
     }
     browse_free_pidl(resolved_csidl);
-    wstr p = win_of(paths[0]);
+    wstr p = tt_win_name_of_host(paths[0]);
+    if (p.empty() || tt_win_path_is_prefixed(p.c_str())) return nullptr;   /* an item list has no "\\?\" form */
     if (bi->pszDisplayName) {
         wstr n = name_part(p);
         if (n.empty()) n = p;
@@ -1764,6 +1799,23 @@ protected:
         snap.reserve(events_.size());
         for (auto &e : events_) { e.second->AddRef(); snap.push_back(e.second); }
         return snap;
+    }
+
+    /* the program's answer: 0 = the dialog asks, 1 = replace, 2 = do not */
+    int ask_overwrite(const wstr &full)
+    {
+        IShellItem_ *item = nullptr;
+        int answer = 0;
+        if (item_out(full, IID_IShellItem, (void **)&item) != S_OK || !item) return 0;
+        for (auto *ev : snap_events()) {
+            int resp = 0;
+            tt::AppCall app;
+            ev->OnOverwrite(static_cast<IFileDialog_ *>(this), item, &resp);
+            if (answer != 2 && (resp == 1 || resp == 2)) answer = resp;   /* one refusal is enough */
+            ev->Release();
+        }
+        { tt::AppCall app; item->Release(); }
+        return answer;
     }
 
     static void handle_headless_command(void *ctx, WPARAM wp, LPARAM lp)
@@ -2020,17 +2072,7 @@ protected:
                     st.ok = false;
                     bool refused = false;
                     if (save_ && (options_ & FOS_OVERWRITEPROMPT) && !full.empty() && gfa && gfa(full.c_str()) != 0xFFFFFFFFu) {
-                        IShellItem_ *ov_item = nullptr;
-                        if (item_out(full, IID_IShellItem, (void **)&ov_item) == S_OK && ov_item) {
-                            auto ov_evs = snap_events();
-                            for (auto *ev : ov_evs) {
-                                int resp = 0; /* FDEOR_DEFAULT */
-                                { tt::AppCall app; ev->OnOverwrite(static_cast<IFileDialog_ *>(this), ov_item, &resp); }
-                                if (resp == 2 /* FDEOR_REFUSE */) refused = true;
-                                { tt::AppCall app; ev->Release(); }
-                            }
-                            { tt::AppCall app; ov_item->Release(); }
-                        }
+                        refused = ask_overwrite(full) == 2;
                     }
                     if (!refused && item_filter_ && !full.empty()) {
                         IShellItemFilter *flt = item_filter_;
@@ -2079,7 +2121,12 @@ public:
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
     virtual ~DialogBase()
     {
-        for (auto &e : events_) { tt::AppCall app; e.second->Release(); }
+        while (!events_.empty()) {
+            IFileDialogEvents_ *ev = events_.front().second;
+            events_.erase(events_.begin());
+            tt::AppCall app;
+            ev->Release();
+        }
         if (item_filter_) { tt::AppCall app; item_filter_->Release(); }
     }
 
@@ -2126,16 +2173,28 @@ public:
             }
             if (chosen >= 0) type_index_ = (UINT)chosen + 1;
             else if (!type_index_ && !types_.empty()) type_index_ = 1;
-            results_.clear();
-            for (auto &p : paths) results_.push_back(win_of(p));
-            if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(results_[0]))) {
+            const std::string returned = paths[0];
+            if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(to_w(paths[0])))) {
                 int fi = (int)type_index_ - 1;
                 wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
-                if (!ext.empty() && !default_ext_.empty()) results_[0] += (const WCHAR *)u"." + ext;
+                if (!ext.empty() && !default_ext_.empty()) paths[0] += "." + to_u(ext.c_str());
             }
+            results_.clear();
+            shown_ok_ = false;
+            for (auto &p : paths) {
+                wstr w = tt_win_name_of_host(p);
+                if (w.empty() || tt_win_path_is_prefixed(w.c_str())) break;   /* a shell item has no "\\?\" form */
+                results_.push_back(w);
+            }
+            if (results_.size() != paths.size()) { results_.clear(); ret = (HRESULT)0x8007007B /* ERROR_INVALID_NAME */; break; }
             name_ = name_part(results_[0]);
             has_name_ = true;
             folder_ = dir_part(results_[0]);
+            if (save_ && (options_ & (FOS_OVERWRITEPROMPT | FOS_PICKFOLDERS)) == FOS_OVERWRITEPROMPT && replaces_unasked(returned, paths[0], results_[0])) {
+                const wstr full = results_[0];
+                int answer = ask_overwrite(full);
+                if (answer == 2 || (!answer && !confirm_replace(owner, full))) continue;
+            }
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
             bool refused = false;
@@ -2172,7 +2231,7 @@ public:
     {
         if (!ev || !cookie) return E_INVALIDARG;
         DWORD c = next_cookie_++;
-        ev->AddRef();
+        { tt::AppCall app; ev->AddRef(); }
         events_.push_back({ c, ev });
         *cookie = c;
         return S_OK;
@@ -2180,7 +2239,12 @@ public:
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
         for (size_t i = 0; i < events_.size(); i++)
-            if (events_[i].first == cookie) { events_[i].second->Release(); events_.erase(events_.begin() + (long)i); return S_OK; }
+            if (events_[i].first == cookie) {
+                IFileDialogEvents_ *ev = events_[i].second;   /* out of the list first: its Release may come back here */
+                events_.erase(events_.begin() + (long)i);
+                { tt::AppCall app; ev->Release(); }
+                return S_OK;
+            }
         return E_INVALIDARG;
     }
     HRESULT WINAPI SetOptions(DWORD fos) override

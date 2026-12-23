@@ -194,7 +194,10 @@ bool copy_fd_fallback(int sfd, int dfd, off_t size)
             }
             return false;
         }
-        if (n == 0) break;
+        if (n == 0) {   /* before the end: read() may still have the rest */
+            use_cfr = false;
+            break;
+        }
         rem -= n;
     }
     if (use_cfr) return true;

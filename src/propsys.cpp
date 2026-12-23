@@ -4516,9 +4516,23 @@ public:
 
 class PropertyChangeArrayImpl final : public IPropertyChangeArray_ps {
     LONG refs_ = 1;
-    std::vector<IPropertyChange_ps *> items_;
+    std::vector<IPropertyChange_ps *> items_;   /* every call into an item can come back and change this list */
+
+    static void drop(IPropertyChange_ps *p) { tt::AppCall app; p->Release(); }
+    /* item i has the key k; the item is held while it is called */
+    bool has_key(size_t i, const PROPERTYKEY &k)
+    {
+        IPropertyChange_ps *it = items_[i];
+        PROPERTYKEY ek{};
+        HRESULT hr;
+        { tt::AppCall app; it->AddRef(); hr = it->GetPropertyKey(&ek); it->Release(); }
+        return hr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid;
+    }
 public:
-    ~PropertyChangeArrayImpl() { for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); } }
+    ~PropertyChangeArrayImpl()
+    {
+        while (!items_.empty()) { auto *p = items_.front(); items_.erase(items_.begin()); drop(p); }
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
@@ -4547,12 +4561,17 @@ public:
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(*riid)) || iIndex >= items_.size()) return E_INVALIDARG_;
+        IPropertyChange_ps *it = items_[iIndex];
         tt::AppCall app;
-        return items_[iIndex]->QueryInterface(*riid, ppv);
+        it->AddRef();
+        HRESULT hr = it->QueryInterface(*riid, ppv);
+        it->Release();
+        return hr;
     }
     HRESULT WINAPI InsertAt(UINT iIndex, IPropertyChange_ps *ppropChange) override {
         if (!tt_probe_com_iface(ppropChange, 5, true) || iIndex > items_.size()) return E_INVALIDARG_;
         { tt::AppCall app; ppropChange->AddRef(); }
+        if (iIndex > items_.size()) { drop(ppropChange); return E_INVALIDARG_; }
         items_.insert(items_.begin() + iIndex, ppropChange);
         return S_OK;
     }
@@ -4568,35 +4587,30 @@ public:
         HRESULT ghr;
         { tt::AppCall app; ghr = ppropChange->GetPropertyKey(&k); }
         if (ghr >= 0) {
-            for (auto &it : items_) {
-                PROPERTYKEY ek{};
-                HRESULT ehr;
-                { tt::AppCall app; ehr = it->GetPropertyKey(&ek); }
-                if (ehr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) {
-                    { tt::AppCall app; ppropChange->AddRef(); }
-                    { tt::AppCall app; it->Release(); }
-                    it = ppropChange;
-                    return S_OK;
-                }
+            for (size_t i = 0; i < items_.size(); i++) {
+                IPropertyChange_ps *old = items_[i];
+                if (!has_key(i, k)) continue;
+                { tt::AppCall app; ppropChange->AddRef(); }
+                if (i >= items_.size() || items_[i] != old) { drop(ppropChange); break; }   /* gone meanwhile: append */
+                items_[i] = ppropChange;
+                drop(old);
+                return S_OK;
             }
         }
         return Append(ppropChange);
     }
     HRESULT WINAPI RemoveAt(UINT iIndex) override {
         if (iIndex >= items_.size()) return E_INVALIDARG_;
-        { tt::AppCall app; items_[iIndex]->Release(); }
+        IPropertyChange_ps *it = items_[iIndex];
         items_.erase(items_.begin() + iIndex);
+        drop(it);
         return S_OK;
     }
     HRESULT WINAPI IsKeyInArray(const PROPERTYKEY *key) override {
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG_;
         PROPERTYKEY k = read_pkey(key);
-        for (auto *it : items_) {
-            PROPERTYKEY ek{};
-            HRESULT ehr;
-            { tt::AppCall app; ehr = it->GetPropertyKey(&ek); }
-            if (ehr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) return S_OK;
-        }
+        for (size_t i = 0; i < items_.size(); i++)
+            if (has_key(i, k)) return S_OK;
         return E_FAIL_;
     }
 };

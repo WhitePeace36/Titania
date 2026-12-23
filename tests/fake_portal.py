@@ -8,6 +8,7 @@ check the request from the Windows side:
             multiple=true: <folder>/one.txt and <folder>/two.txt.
             otherwise: <folder>/open-f<number of filters>-c<current filter name>.txt
   SaveFile  <folder>/<current_name>, or <folder>/unnamed; "cancel" as for OpenFile.
+  A title "then cancel" answers every second request with 1 (cancelled).
   A title "lastfilter" answers with the last filter as the chosen one, otherwise the current filter.
   <folder> is current_folder, or /tmp. Every request is also printed ("REQUEST ...").
 
@@ -27,6 +28,7 @@ class Request(dbus.service.Object):
         pass
 
 requests = []
+asked_again = False
 
 def answer(sender, options, title, uris_for):
     token = str(options.get("handle_token", "t"))
@@ -39,7 +41,9 @@ def answer(sender, options, title, uris_for):
     print("REQUEST title=%s folder=%s filters=%d current=%s multiple=%s directory=%s name=%s label=%s" % (
         title, folder, len(filters), current[0] if current else "-", bool(options.get("multiple", False)),
         bool(options.get("directory", False)), options.get("current_name", "-"), options.get("accept_label", "-")), flush=True)
-    if title == "cancel": code, results = 1, {}
+    global asked_again
+    asked_again = title == "then cancel" and not asked_again
+    if title == "cancel" or title == "then cancel" and not asked_again: code, results = 1, {}
     elif title == "fail": code, results = 2, {}
     else:
         uris = ["file://" + p.replace(" ", "%20") for p in uris_for(folder, filters, current)]

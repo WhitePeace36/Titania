@@ -964,6 +964,9 @@ enum class ReqState {
 enum class BodyMode { None, ContentLength, Chunked };
 enum class ChunkState { SizeLine, Data, DataCR, DataLF, Trailers, Done };
 
+enum HttpWait { WaitNone, WaitIdle, WaitHeader, WaitBody };
+constexpr USHORT HTTP_DEFAULT_LIMIT_S = 120;
+
 struct HttpConn {
     int fd = -1;
     uint64_t conn_id = 0;
@@ -972,6 +975,12 @@ struct HttpConn {
     sockaddr_storage remote_addr = {};
     bool closing = false;
     bool peer_eof = false;
+
+    /* Time limits: what the I/O thread waits for (HttpWait), since when, and the seconds the last routed request's URL allows */
+    int wait = 0;
+    uint64_t wait_mark = 0;
+    int64_t wait_since_ms = 0;
+    USHORT limit_s[4] = { 0, HTTP_DEFAULT_LIMIT_S, HTTP_DEFAULT_LIMIT_S, HTTP_DEFAULT_LIMIT_S };
 
     /* Receive pipeline (O(1) cursor rx_pos avoids O(N^2) front-erase) */
     std::string rx_buf;
@@ -2266,6 +2275,36 @@ int try_parse_headers_locked(HttpConn *conn)
     return 1;
 }
 
+/* A time limit for a URL: its group's, its queue's, its session's; 0 is the default */
+USHORT time_limit_locked(const HttpUrlReg *reg, const HttpQueue *q, USHORT HTTP_TIMEOUT_LIMIT_INFO_::*limit)
+{
+    const HttpUrlGroup *g = reg->v2_group;
+    const HTTP_TIMEOUT_LIMIT_INFO_ *from[] = { g ? &g->timeouts : nullptr, &q->timeouts, g && g->session ? &g->session->timeouts : nullptr };
+    for (const HTTP_TIMEOUT_LIMIT_INFO_ *t : from)
+        if (t && (t->Flags & 1) && t->*limit) return t->*limit;
+    return HTTP_DEFAULT_LIMIT_S;
+}
+
+/* What a connection that wants input waits for. Returns the milliseconds that are left, -1 = no limit now */
+int64_t wait_left_locked(HttpConn *c, bool want_in, int64_t now)
+{
+    int wait = WaitNone;
+    uint64_t mark = 0;
+    if (!want_in) {}
+    else if (c->req_state == ReqState::ReadingHeaders) wait = c->rx_avail() ? WaitHeader : WaitIdle;
+    else if (!c->body_eof && !c->body_error && c->req_state != ReqState::Finishing) {
+        wait = WaitBody;
+        mark = c->req_bytes_received + c->rx_avail();   /* every piece of the body starts the time again */
+    }
+    if (wait != c->wait || mark != c->wait_mark) {
+        c->wait = wait;
+        c->wait_mark = mark;
+        c->wait_since_ms = now;
+    }
+    if (wait == WaitNone) return -1;
+    return std::max<int64_t>(0, c->wait_since_ms + (int64_t)c->limit_s[wait] * 1000 - now);
+}
+
 void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 {
     if (conn->closing) return;
@@ -2301,6 +2340,10 @@ void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         }
 
         HttpQueue *q = reg->v1_queue ? reg->v1_queue : reg->v2_group->queue;
+        conn->wait = WaitNone;
+        conn->limit_s[WaitIdle] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::IdleConnection);
+        conn->limit_s[WaitHeader] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::HeaderWait);
+        conn->limit_s[WaitBody] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::EntityBody);
         if (q->queued_conns.size() >= q->max_queue_len && q->recv_ops.empty()) {
             send_simple_error_and_close_locked(conn, 503, "Service Unavailable", done);
             return;
@@ -2510,6 +2553,8 @@ void *io_thread_main(void *)
             pfd_kind.push_back(1);
             pfd_id.push_back(l->id);
         }
+        std::vector<HttpConn *> expired;
+        const int64_t now_ms = g_conns.empty() ? 0 : mono_ms();
         for (const auto &kv : g_conns) {
             HttpConn *c = kv.second;
             short ev = 0;
@@ -2524,6 +2569,9 @@ void *io_thread_main(void *)
                     want_in = (c->rx_avail() < MAX_READ_BUF);
                 }
             }
+            int64_t left = wait_left_locked(c, want_in, now_ms);
+            if (left == 0) { expired.push_back(c); continue; }
+            if (left > 0 && (poll_ms < 0 || left < poll_ms)) poll_ms = (int)left;
             if (want_in) ev |= POLLIN;
             if (c->tx_pending() > 0 && !c->tx_error && !c->closing) ev |= POLLOUT;
             if (ev != 0) {
@@ -2531,6 +2579,11 @@ void *io_thread_main(void *)
                 pfd_kind.push_back(2);
                 pfd_id.push_back(c->conn_id);
             }
+        }
+        if (!expired.empty()) {
+            for (HttpConn *c : expired) destroy_conn_locked(c, done);
+            unlock_and_flush_done(done);
+            continue;
         }
         pthread_mutex_unlock(&g_mu);
 
