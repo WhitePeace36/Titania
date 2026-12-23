@@ -6,7 +6,8 @@
  * 2. HEAP_ZERO_MEMORY and GMEM_ZEROINIT do not touch pages that are zero already (R12), and all that is new is zero
  * 3. no other block comes to lie behind a big one: making that smaller took its memory away
  * 4. a program may write-protect the page on which its block starts (HF-1). (Last: its failure is a crash), and one that
- *    GlobalReAlloc(GMEM_ZEROINIT) fills at that moment: that is an access violation of the program's
+ *    GlobalReAlloc(GMEM_ZEROINIT) fills at that moment, or one of a block that it frees then: that is an access violation of
+ *    the program's
  * Run as "kept" (TITANIA_TEST_HOOKS=1), what the heap keeps of freed memory:
  * 5. a program that frees and allocates the same large blocks in turn has no page faults for them (HEAP-RET-2); what is kept is
  *    zero where it has to be, can be written, cannot be read while it is free, and goes before the address space is full
@@ -500,6 +501,43 @@ static void test_protected_growth(void)
     CHECK(!GlobalFree(g) && HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
 }
 
+/* a program write-protects a page of a block and frees the block; GlobalReAlloc(GMEM_ZEROINIT) gives that memory to another handle.
+ * The program's handler makes the page writable, and the call goes on (HEAP-REGION-1) */
+static LONG CALLBACK make_writable(EXCEPTION_POINTERS *e)
+{
+    const EXCEPTION_RECORD *r = e->ExceptionRecord;
+    DWORD was;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (r->ExceptionInformation[1] & ~(ULONG_PTR)0xFFF) != (ULONG_PTR)g_page) return EXCEPTION_CONTINUE_SEARCH;
+    g_raised++;
+    g_wrong += r->ExceptionInformation[0] != 1 || r->NumberParameters != 2;
+    return VirtualProtect(g_page, 1, PAGE_READWRITE, &was) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+static void test_protected_and_freed(int discarded)
+{
+    const char *const what = discarded ? "a discarded handle" : "a block that moves";
+    const SIZE_T size = 100000, old = discarded ? 0 : 1000;
+    HGLOBAL freed = GlobalAlloc(GMEM_MOVEABLE, size), g = GlobalAlloc(GMEM_MOVEABLE, 1000);
+    BYTE *p = GlobalLock(freed), *q = GlobalLock(g);
+    DWORD was;
+    CHECK(p && q, "GlobalAlloc");
+    memset(p, 0xAA, size);
+    memset(q, 0x55, 1000);
+    GlobalUnlock(freed); GlobalUnlock(g);
+    if (discarded) CHECK(GlobalReAlloc(g, 0, GMEM_MOVEABLE) == g && (GlobalFlags(g) & GMEM_DISCARDED), "discard");
+    g_page = (BYTE *)(((ULONG_PTR)p + size / 2) & ~(ULONG_PTR)0xFFF);
+    g_raised = g_wrong = 0;
+    CHECK(VirtualProtect(g_page, 1, PAGE_READONLY, &was) && !GlobalFree(freed), "protect and free");
+    void *handler = AddVectoredExceptionHandler(1, make_writable);
+    CHECK(GlobalReAlloc(g, size, GMEM_MOVEABLE | GMEM_ZEROINIT) == g, "%s: GlobalReAlloc", what);
+    RemoveVectoredExceptionHandler(handler);
+    q = GlobalLock(g);
+    CHECK(q && q <= g_page && g_page < q + size, "%s: %p is not where the freed block was (%p): nothing is tested", what, q, p);
+    CHECK(g_raised == 1 && !g_wrong, "%s: %ld access violations, %ld of them no write", what, g_raised, g_wrong);
+    CHECK(q && GlobalSize(g) == size && is_all(q, 0, old, 0x55) && is_all(q, old, size, 0), "%s: what is in it", what);
+    GlobalUnlock(g);
+    CHECK(!GlobalFree(g) && HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
@@ -522,6 +560,8 @@ int main(int argc, char **argv)
     test_protected(PAGE_READONLY);
     test_protected(PAGE_NOACCESS);
     test_protected_growth();
+    test_protected_and_freed(0);
+    test_protected_and_freed(1);
     if (g_fail) { printf("TEST_HEAP_BIG_1440 FAILED (%d)\n", g_fail); return 1; }
     printf("TEST_HEAP_BIG_1440 OK\n");
     return 0;

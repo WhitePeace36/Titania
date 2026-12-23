@@ -4350,8 +4350,7 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
     if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return p;
 }
-/* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held). (Bug: who wanted it slept and looked again.)
- * Between setting MEM_BUSY and clearing it a thread is in a no-suspend region: stopped there it would keep all others waiting */
+/* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held). (Bug: who wanted it slept and looked again.) */
 static pthread_cond_t mem_idle = PTHREAD_COND_INITIALIZER;
 static mem_entry *mem_from_handle_idle(void *h)
 {
@@ -4488,7 +4487,7 @@ static bool mem_probe_fault(const void *p, size_t n, bool write, NTSTATUS *st_ou
  * A fixed block without LMEM_MOVEABLE is resized in place only (ERROR_NOT_ENOUGH_MEMORY when it
  * cannot grow in place, leaving the original block intact); with LMEM_MOVEABLE it may relocate. */
 static NTSTATUS mem_fault_status(void) { return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION; }
-/* heap_zero_grown inside the no-suspend region of tt_LocalReAlloc: false and the fault, when the program protected a page */
+/* heap_zero_grown for tt_LocalReAlloc: false and the fault, when the program protected a page */
 static bool mem_zero_grown(void *p, size_t old, size_t n, NTSTATUS *st, const void **addr)
 {
     size_t done = 0;
@@ -4524,7 +4523,6 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             else if (n) {
                 in_place = m->lock && !(f & LMEM_MOVEABLE_);
                 old = m->ptr;
-                tt_nosuspend_enter();
                 m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
                 do_resize = true;
             } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
@@ -4621,7 +4619,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     if (!np) {
                         err = ERROR_NOT_ENOUGH_MEMORY;
                     } else if (old) {
-                        /* (another thread may have protected it since it was looked at: a fault of the program's, not in this region) */
+                        /* (another thread may have protected it since it was looked at: a fault of the program's) */
                         size_t done = 0;
                         tt_peek_fault_vm = 0;
                         if (!tt_poke_copy(np, old, cp, &done)) {
@@ -4652,7 +4650,6 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
             mem_handles_leave();
-            tt_nosuspend_leave();
 
             if (moved_from) heap_user_info_moved(moved_from, moved_to);
             if (free_after) tt_heap_free(free_after);
