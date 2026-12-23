@@ -8,6 +8,7 @@
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
+[ -d "$B" ] || { echo "REDIST DX NATIVE FAIL: no build directory $B"; exit 1; }   # (bug: rm -rf got a folder of /)
 R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/redist-dx-prefix
 C=${XDG_CACHE_HOME:-$HOME/.cache}/titania/redist

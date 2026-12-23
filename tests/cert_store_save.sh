@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/cert_store_save.sh <runtime> <test exe>: certificate stores that cannot be saved (tests/test_cert_store_save_1440.c).
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/cert_store_save.sh <runtime> <test exe>: certificate stores that cannot be saved (tests/test_cert_store_save_1440.c).
 # "full" needs a small tmpfs of its own: unprivileged user namespaces.
 . "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")

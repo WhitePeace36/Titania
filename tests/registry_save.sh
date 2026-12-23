@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/registry_save.sh <runtime> <test exe>: registry changes on a full disk and after a writer's death, hives several
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/registry_save.sh <runtime> <test exe>: registry changes on a full disk and after a writer's death, hives several
 # processes have loaded (tests/test_registry_save_1440.c).
 # "full" needs a small tmpfs of its own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
 # (tests/regfault_unix.c).

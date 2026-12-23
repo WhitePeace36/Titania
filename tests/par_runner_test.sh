@@ -28,15 +28,18 @@ for i in 1 2 3 4; do
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
 
-t0=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
+# as long as ten times such jobs one at a time, right before and after: about 1100 ms (bug: 2000 ms at any load were too few at a load of 28)
+now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }
+one_by_one() { t=$(now); for i in 1 2 3 4; do bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent python3 -I -c 'import subprocess; subprocess.run(["sh", "-c", "stat -c %a /tmp; readlink /proc/self/ns/pid"], stdout=subprocess.DEVNULL)'; done; echo $(($(now) - t)); }
+ref=$(one_by_one)
+t0=$(now)
 out=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
 rc=$?
-t1=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
-dt=$((t1 - t0))
+dt=$(($(now) - t0)); ref=$(((ref + $(one_by_one)) * 5))
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
 ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
-ck "par_run --jobs 4 took ${dt} ms, under 2000" '[ "$dt" -lt 2000 ]'
+ck "par_run --jobs 4 took ${dt} ms, under ${ref} (ten times the same one at a time)" '[ "$dt" -lt "$ref" ]'
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
@@ -59,7 +62,8 @@ printf '%s\0' "" "bre brackets" 'MessageBox \[CapA\]: ansi' sh -c 'echo "Message
 # Failing test
 printf '%s\0' "" "expected failure" "NEVER MATCHED" sh -c 'echo "diagnostic line"; exit 42' >"$Q2/00007"
 # Timeout kills grandchild in process group
-printf '%s\0' "" "timeout kills group" "NEVER" sh -c 'sleep 30 & echo $! > "$1/gc.pid"; wait' sh "$D" >"$Q2/00008"
+printf '%s\0' "" "timeout kills group" "NEVER" sh -c 'sleep "$2" & echo started > "$1/gc"; wait' sh "$D" "30.00$$" >"$Q2/00008"
+sleeps() { grep -laz "^30[.]00$$" /proc/[0-9]*/cmdline 2>/dev/null; }   # (its pid is one of another PID namespace; no other sleep has this time)
 
 out2=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q2" --cwd "$D" --work "$W2" --nlog 4 --logs "$L2" --counts "$C2" --timeout 1)
 rc2=$?
@@ -68,11 +72,10 @@ ck "mixed batch counts 6 pass, 2 fail, nlog 12" '[ "$(cat "$C2")" = "6 2 12" ]' 
 ck "non-pfx group ran in order 1 then 2" '[ "$(tr "\n" " " < "$D/seq.log")" = "1 2 " ]'
 ck "failure output includes rc=42 and log path" 'printf "%s\n" "$out2" | grep -q "FAIL  expected failure (rc=42)" && printf "%s\n" "$out2" | grep -q "log: $L2/"'
 ck "timeout reported rc=124" 'printf "%s\n" "$out2" | grep -q "FAIL  timeout kills group (rc=124)"'
-if [ -s "$D/gc.pid" ]; then
-    gcp=$(cat "$D/gc.pid")
-    sleep 0.1
-    ck "timed-out grandchild killed with process group" '! kill -0 "$gcp" 2>/dev/null || grep -q "^State:[[:space:]]*Z" "/proc/$gcp/status" 2>/dev/null'
-fi
+sleep 0.1
+ck "timed-out grandchild killed with process group" '[ -s "$D/gc" ] && [ -z "$(sleeps)" ]' || sleeps
+sleep "30.00$$" & p=$!; sleep 0.1
+ck "a grandchild that is left would be seen" '[ -n "$(sleeps)" ]'; kill $p; wait $p 2>/dev/null
 
 # 3b. A runner error (the template prefix holds a FIFO: copytree fails) and a job without a command are FAILs,
 # never dropped from the counts; a .NAME.env beside a job is its environment
@@ -190,6 +193,7 @@ sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
     out=$(export WAYLAND_DISPLAY=w WAYLAND_SOCKET=9; tree "$@" /mnt/tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
         awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; [ "$(readlink /proc/self/ns/net)" != "$1" ] || echo "the network of the host"
         # (the kernel puts its own tunnel devices into every new network)
+        find /run /var/run/ -type s 2>/dev/null | head -3; [ -r /etc/resolv.conf ] || echo "no resolv.conf"; [ ! -d "/run/user/$(id -u)" ] || touch "/run/user/$(id -u)/x" || echo "no runtime directory"
         sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -vxE "tunl0|sit0|ip6tnl0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|ip6gre0"
         sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7' sh "$net"); rc=$?
     ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'
@@ -215,6 +219,8 @@ for c in "" --version; do
     timeout -k 2 5 sh tests/sandbox.sh ${c:+"$c"} >/dev/null 2>"$D/w-err"; rc=$?
     ck "sandbox.sh with '$c' for COMMAND: refused" '[ $rc = 125 ] && grep -qF "sandbox.sh: no COMMAND: '"'$c'"'" "$D/w-err"' || cat "$D/w-err"
 done
+icmp='import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)'
+ck "sandbox.sh: a program may send ICMP echo requests, as on the host" '! unshare -Urmn mount -t tmpfs tmpfs /tmp 2>/dev/null || timeout -k 2 5 sh tests/sandbox.sh python3 -I -c "$icmp"'
 cp "$D/nomount/unshare" "$D/nomount/bwrap"   # (without mounts of its own, which would hide this /tmp)
 PATH=$D/nomount:$PATH timeout -k 2 5 sh tests/sandbox.sh true; rc=$?
 ck "sandbox.sh: a sandbox that cannot be made is 125, not the command's exit code" '[ $rc = 125 ]'
@@ -235,7 +241,7 @@ starts() {   # starts WANT-RC WANT-TEXT NAME COMMAND...: the exit code, a line o
     ck "run_tests.sh $n: says $text" 'printf "%s\n" "$out" | grep -qF -- "$text"' || printf '%s\n' "$out" | head -5
     [ "$text" = "THE LIST STARTS" ] || ck "run_tests.sh $n: starts nothing, makes nothing" '[ ! -e "$S/build" ] && ! printf "%s\n" "$out" | grep -q "THE LIST STARTS"'
 }
-box="bwrap --ro-bind / / --dev /dev --proc /proc --bind $D $D --setenv XDG_RUNTIME_DIR $D/rt --unsetenv DBUS_SESSION_BUS_ADDRESS"   # what the runner asks for
+box="bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /run --bind $D $D --setenv XDG_RUNTIME_DIR $D/rt --unsetenv DBUS_SESSION_BUS_ADDRESS"   # what the runner asks for
 for a in --help -h; do starts 0 "TITANIA_TEST_ONLY=regex" "$a" $box sh "$S/tests/run_tests.sh" $a; done
 for a in --list sync ../../build32 ""; do starts 2 "TITANIA_TEST_ONLY=regex" "with '$a'" $box sh "$S/tests/run_tests.sh" "$a"; done
 starts 0 "THE LIST STARTS" "in a sandbox" $box sh "$S/tests/run_tests.sh"
@@ -248,6 +254,7 @@ starts 2 "tests/sandbox.sh -w" "beside the user's session bus, found by its addr
 for a in "unix:abstract=/tmp/dbus-1" "unix:path=/nonexistent,guid=1;unix:path=$D/rt-bus/bus" "unix:guid=1,path=$D/rt-bus/bus" "unix:path=$D/rt%2dbus/bus"; do
     starts 2 "tests/sandbox.sh -w" "beside the bus $a" $box --setenv DBUS_SESSION_BUS_ADDRESS "$a" sh "$S/tests/run_tests.sh"
 done
+starts 2 "tests/sandbox.sh -w" "beside the session in /run/user, XDG_RUNTIME_DIR elsewhere" $box --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "with the address of a bus that is out of reach" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=/nonexistent/bus,guid=1" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
 ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
@@ -263,28 +270,60 @@ out=$(env -u TITANIA_TEST_NO_SANDBOX timeout -k 2 100 $box --tmpfs "$home" --ro-
     done; ls -A' sh $asks 2>&1)
 ck "the scripts that start Titania ask for a sandbox first" '[ "$(printf "%s\n" "$out" | grep -v "^asks ")" = tests ] && [ "$(printf "%s\n" "$out" | grep -c "^asks ")" -ge 50 ]' || printf '%s\n' "$out" | grep -v '^asks '
 ck "the CI smoke job starts its script without a sandbox on purpose" 'grep -q "^  TITANIA_TEST_NO_SANDBOX: 1 " .github/workflows/ci.yml'
+bare=$(for f in $asks; do sed -n '/^#/!q; p' $f | grep -HnE --label=$f "(^# +|: |\. |, )tests/${f##*/}( |$)"; done)
+ck "no script's head names a call without the sandbox" '[ -z "$bare" ]' || printf '%s\n' "$bare" | cut -c1-150
 ck "no document starts a test program or real programs without a sandbox" '! grep -rnE "(^|&& |\`)build(32)?/titania build" README.md docs && ! grep -rn "TITANIA_TEST_NO_SANDBOX=1 [a-z]" README.md docs'
 # gen/corpus.sh makes its own sandbox: only the prefix copy and the logs are writable
-mkdir -p "$D/cx/pfx/drive_c/Program Files/Python314" "$D/cx/bin" "$D/cx/share/titania/default/drive_c"
+mkdir -p "$D/cx/pfx/drive_c/Program Files/Python314" "$D/cx/bin" "$D/cx/home/.local/share/titania/default/drive_c" "$D/cx/share"
 printf '%s\n' '#!/bin/sh' 'touch here "$TITANIA_PREFIX/there" && echo "prefix writable"' \
-    'awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"' >"$D/cx/bin/rt"
+    'awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; find /run -type s' >"$D/cx/bin/rt"
 printf '%s\n' '#!/bin/sh' 'exec python3 -I -c "import os, socket, time; socket.socket(socket.AF_UNIX).bind(os.environ[\"XDG_RUNTIME_DIR\"] + \"/tt-corpus\"); time.sleep(20)"' >"$D/cx/bin/weston"
 chmod +x "$D/cx/bin/rt" "$D/cx/bin/weston"
 # (the outer sandbox has $D on /mnt: /tmp is private in both)
 corpus() {   # corpus PREFIX RUN-NAME
-    timeout -k 2 20 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$D/cx" /mnt --unshare-net --unshare-pid --die-with-parent --setenv PATH "/mnt/bin:$PATH" \
-        --setenv TITANIA /mnt/bin/rt --setenv CORPUS /mnt --setenv ONLY python --setenv XDG_DATA_HOME /mnt/share --setenv TITANIA_PREFIX "$1" sh gen/corpus.sh "$2" 2>&1
+    timeout -k 2 20 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D/cx" /mnt --unshare-net --unshare-pid --die-with-parent --setenv PATH "/mnt/bin:$PATH" \
+        --setenv HOME /mnt/home --setenv TITANIA /mnt/bin/rt --setenv CORPUS /mnt --setenv ONLY python --setenv XDG_DATA_HOME /mnt/share --setenv TITANIA_PREFIX "$1" sh gen/corpus.sh "$2" 2>&1
 }
 out=$(corpus /mnt/pfx a); rc=$?
 ck "corpus.sh runs its programs with only the prefix and the logs writable, without network" '[ $rc = 0 ] && [ "$(grep -v "^$" "$D/cx/logs/a/python.log" | sort | tr "\n" "|")" = "exit=0|lo|prefix writable|rw /mnt/logs/a|rw /mnt/pfx|" ]' ||
     { printf '%s\n' "$out"; cat "$D/cx/logs/a/python.log"; }
-for a in "/mnt/share/titania/default b" "/mnt/no b" "/mnt/pfx ../x" "/mnt/pfx --help"; do
+for a in "/mnt/home/.local/share/titania/default b" "/mnt/no b" "/mnt/pfx ../x" "/mnt/pfx --help"; do
     out=$(corpus $a); rc=$?; ck "corpus.sh with '$a': refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
 done
 # diff_run.py runs a program below a runtime only in tests/sandbox.sh
 printf '%s\n' '#!/bin/sh' 'awk "\$5 == \"/\" {print \"root\", substr(\$6, 1, 2)}" /proc/self/mountinfo | tail -1; echo "$PWD $TITANIA_PREFIX $TITANIA_STRICT"' >"$D/rt.sh"; chmod +x "$D/rt.sh"
 timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/diff_run.py --runner /mnt/rt.sh --exe none.exe >"$D/dr" 2>&1   # (it prints what the stand-in says, which is no trace)
+timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/diff_run.py --exe /mnt/rt.sh >"$D/dr2" 2>&1
+ck "diff_run.py: a program without a runtime runs there too" '[ "$(grep -A1 "^stdout=" "$D/dr2" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr2"
 ck "diff_run.py: the runtime runs in the sandbox" '[ "$(grep -A1 "^stdout=" "$D/dr" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr"
+
+# 3j. The two tests that compare counts of all sockets have a network of their own (bug: with -jN other tests' sockets came between)
+printf 'readlink /proc/self/ns/net; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x lo; cat /sys/class/net/lo/flags 2>/dev/null; echo "arguments $*"\n' >"$D/net.sh"
+for m in tables nodiag; do
+    out=$(TITANIA_TEST_NO_SANDBOX=1 timeout -k 2 10 sh tests/live_lists.sh $m /bin/sh "$D/net.sh" 2>&1)
+    ck "live_lists.sh $m: in a network of its own" '[ "$(printf "%s\n" "$out" | tail -1)" = "arguments tables" ] && ! printf "%s\n" "$out" | grep -qF "$net"' || printf '%s\n' "$out"
+    ck "run_tests.sh starts that test through live_lists.sh $m" 'grep -q "^run \"test_live_lists_1440 tables.*live_lists.sh $m " tests/run_tests.sh'
+done
+
+# run_san.sh and run_oracle.py have a bwrap of their own: the user's session is not reachable there, nor the network (NOSBX-10)
+mkdir -p "$D/san/tests/san" "$D/san/build-ubsan" "$D/san/build" "$D/oh" "$D/gcc"; command cp tests/san/run_san.sh "$D/san/tests/san/"; command cp -r tests/win_oracle "$D/san/tests/"
+printf '%s\n' '#!/bin/sh' 'find /run -type s; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; echo END' >"$D/san/tests/run_tests.sh"
+command cp "$D/san/tests/run_tests.sh" "$D/san/build-ubsan/titania"; chmod +x "$D/san/tests/run_tests.sh" "$D/san/build-ubsan/titania"
+beside() { timeout -k 2 30 bwrap --dev-bind / / --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D" /mnt "$@" 2>&1; }   # COMMAND beside a stand-in for the user's session
+out=$(beside sh /mnt/san/tests/san/run_san.sh ubsan)
+ck "run_san.sh: no session, no network" '[ "$(tr "\n" "|" <"$D/san/build-ubsan/san-out/run.log")" = "lo|END|" ]' || { printf '%s\n' "$out"; cat "$D/san/build-ubsan/san-out/run.log"; }
+printf '%s\n' '#!/bin/sh' 'while [ "$1" != -o ]; do shift; done; echo program >"$2"' >"$D/gcc/x86_64-w64-mingw32-gcc"
+printf '%s\n' '#!/bin/sh' "[ \"\$(sh /mnt/san/tests/run_tests.sh | tr '\\n' '|')\" = 'lo|END|' ] && exit 44; exit 45" >"$D/san/build/titania"; chmod +x "$D/gcc/x86_64-w64-mingw32-gcc" "$D/san/build/titania"
+out=$(beside --setenv HOME /mnt/oh --setenv PATH "/mnt/gcc:$PATH" python3 -I /mnt/san/tests/win_oracle/run_oracle.py --arch x64)
+ck "run_oracle.py: no session, no network" 'printf "%s\n" "$out" | grep -q "oracle exited rc=44"' || printf '%s\n' "$out" | tail -5
+# A build directory that does not exist (NOSBX-11: /vcredist-prefix, /redist-dx-prefix, /dstorage-test went to rm -rf). In a root of its own,
+# where these folders exist
+set -- $(grep -lE 'rm -rf' $asks); dirs=$(grep -ohE 'pwd\)/[A-Za-z0-9_-]+' "$@" | sed 's/.*)//' | grep -vx /titania | sort -u)
+out=$(timeout -k 2 100 bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc --tmpfs /tmp \
+    --ro-bind tests /t/tests --dir /t/no32 --symlink /usr/bin/true /t/no32/titania --symlink /usr/bin/true /titania --unshare-net --unshare-pid --die-with-parent --chdir /t --setenv HOME /nonexistent --setenv TITANIA_TEST_NO_SANDBOX 1 \
+    --setenv TITANIA_TEST_DIRECTX_REDIST /etc/passwd sh -c 'dirs=$1; shift; for d in $dirs; do mkdir -p "$d/keep"; done
+    for f; do timeout -k 1 2 sh "$f" no >/dev/null 2>&1 </dev/null; for d in $dirs; do [ -d "$d/keep" ] || { echo "$f deleted $d"; mkdir -p "$d/keep"; }; done; done; echo END' sh "$dirs" "$@" 2>&1)
+ck "no script deletes a folder of / when its build directory is missing" '[ "$out" = END ]' || printf '%s\n' "$out" | head -8
 
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"

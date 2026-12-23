@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/secureboot_once.sh <runtime> <test exe>: the SecureBoot variable is read once per boot for all processes of the
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/secureboot_once.sh <runtime> <test exe>: the SecureBoot variable is read once per boot for all processes of the
 # user (src/util/secureboot.h; bug: every process start read it, which the kernel slows down to a second when many start).
 # TITANIA_TEST_EFI_ROOT: a stand-in for /sys/firmware/efi whose file "reads" grows by a byte with each read.
 . "$(dirname "$0")/in_sandbox.sh"

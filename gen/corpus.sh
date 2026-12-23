@@ -28,10 +28,11 @@ L=$CORPUS/logs/${1:-run}
 if [ -z "$TT_CORPUS_BOX" ]; then
     case ${1:-run} in -*|.*|*/*) echo "usage: TITANIA_PREFIX=dir gen/corpus.sh [run-name]   (see the head of this file)" >&2; exit 2 ;; esac
     P=$(realpath -e -- "${TITANIA_PREFIX:-/nonexistent}" 2>/dev/null)
-    [ -d "$P/drive_c" ] && [ "$P" != "$(realpath -m -- "${XDG_DATA_HOME:-$HOME/.local/share}/titania/default")" ] ||
+    [ -d "$P/drive_c" ] && [ "$P" != "$(realpath -m -- "$HOME/.local/share/titania/default")" ] ||
         { echo "corpus.sh: TITANIA_PREFIX has to name a copy of the prefix with the programs, not the default prefix" >&2; exit 2; }
     mkdir -p "$L" && L=$(realpath -- "$L") || exit 1
-    exec bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc --tmpfs /tmp --perms 0700 --tmpfs /tmp/run --bind "$P" "$P" --bind "$L" "$L" \
+    u=/run/user/$(id -u); [ -d "$u" ] && u="--tmpfs $u" || u=
+    exec bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc $u --tmpfs /tmp --perms 0700 --tmpfs /tmp/run --bind "$P" "$P" --bind "$L" "$L" \
         --unshare-net --unshare-pid --die-with-parent --setenv TT_CORPUS_BOX 1 --setenv TITANIA_PREFIX "$P" --setenv XDG_RUNTIME_DIR /tmp/run \
         --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
         --setenv PIPEWIRE_REMOTE titania-no-such-server sh "$0" "$@"
