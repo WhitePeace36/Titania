@@ -3,6 +3,9 @@ on:
   push:
     branches:
       - 'win-probe/core-oracle'
+    paths:   # own_tests/ has a workflow of its own (own-tests.yml). A new suite list alone starts nothing: touch a file here too
+      - 'tools/win_probe/**'
+      - '!tools/win_probe/own_tests/**'
   workflow_dispatch:
 
 permissions:

@@ -1,0 +1,91 @@
+# Test programs of the Makefile's TESTS list that do not run on Windows: NAME<TAB>GROUP<TAB>REASON. "last" programs run
+# in a virtual machine of their own, one after the other, because they change the system or can end it.
+unixcall	titania	Linux half of a DLL
+anticheat	titania	Proton runtimes with Linux halves
+test_p3_eac_battleye_1440	titania	Proton runtimes with Linux halves
+proton	titania	Proton-only exports
+wine_names	titania	hides or shows wine_* names
+wine_exports_514	titania	wine_* exports
+steambridge	titania	Steam of the Linux host
+steamclient	titania	Proton's lsteamclient
+skeleton	titania	contents of a fresh Titania prefix
+fingerprint	titania	needs the golden file of tests/fingerprint.sh
+hostfault	titania	faults in Titania's host code
+privacy_leaks_492	titania	host paths and names that must not leak
+xusb	titania	fake Linux gamepad
+hid	titania	fake Linux HID device
+xinput	titania	fake Linux gamepad
+comm	titania	serial port on a Linux pseudo-terminal
+tray_activation_517	titania	fake D-Bus tray
+vcredist_fake	titania	fixture
+vcredist_check	titania	fixture
+webview2_fake	titania	fixture
+webview2	titania	Titania's download of the runtime
+netcore_apphost	titania	Titania's download of the runtime
+redist_load	titania	Titania's download of the redistributables
+redist_import	titania	Titania's download of the redistributables
+redist_clr	titania	Titania's download of the redistributables
+redist_physx	titania	Titania's download of the redistributables
+redist_vc140	titania	Titania's download of the redistributables
+redist_sxsdll	titania	Titania's download of the redistributables
+redist_dx	titania	Titania's download of the redistributables
+redist_sxs	titania	Titania's download of the redistributables
+redist_msxml	titania	Titania's download of the redistributables
+dstorage	titania	Titania's download of the redistributables
+wave_1209_host_vma_hide	titania	host mappings
+wave_1072_dbglog_msgbox	titania	TITANIA_DEBUG output
+wave_1100_arc_aoe3_callsite_diag	titania	TITANIA_DEBUG output
+wave_1201_msgbox_caller_code	titania	TITANIA_DEBUG output
+wave_1205_game_diag_dumps	titania	TITANIA_DEBUG output
+wave_1210_diag_callee_global	titania	TITANIA_DEBUG output
+wave_1214_debug_flight_recorder	titania	TITANIA_DEBUG output
+wave_1221_mt_flight_callee2	titania	TITANIA_DEBUG output
+wave_1231_ldr_mem_pe_diag	titania	TITANIA_DEBUG output
+wave_1240_kb_rdata_diag_v2	titania	TITANIA_DEBUG output
+wave_1249_bo4_diag_hooks	titania	TITANIA_DEBUG output
+wave_1253_bo4_sigint_diag	titania	TITANIA_DEBUG output
+wave_1254_arc_ov_diag	titania	TITANIA_DEBUG output
+wave_1262_vp_recent_sleep_diag	titania	TITANIA_DEBUG output
+wave_1265_vp_jmp_chain_diag	titania	TITANIA_DEBUG output
+wave_1271_zero_cost_logging	titania	TITANIA_DEBUG output
+wave_1277_diag_vp_sleep_chains	titania	TITANIA_DEBUG output
+vkwsi	device	window on a Wayland compositor and a GPU
+test_p7b_hybrid_nvapi_gamescope_1440	device	NVIDIA and gamescope
+nvapi	device	NVIDIA
+bench	load	benchmark
+mtbench	load	benchmark
+iobench	load	benchmark
+d3dbench	load	benchmark
+test_p7f1_seq_fuzz_core_1440	load	fuzzer
+test_p7f2_seq_fuzz_sec_1440	load	fuzzer
+test_p7f3_seq_fuzz_tail_1440	load	fuzzer
+test_p7f4_seq_fuzz_gaps_1440	load	fuzzer
+test_p7f5_seq_fuzz_ui_img_1440	load	fuzzer
+test_p7f6_seq_fuzz_kern_data_1440	load	fuzzer
+security	harm	restarts the machine (InitiateShutdown with the privilege)
+user32ext	harm	ends the session (ExitWindowsEx EWX_LOGOFF)
+ntdll_wave7_539	harm	NtSetSystemPowerState with the shutdown privilege
+stub_burn_476	last	SetSuspendState
+ntdll	last	NtRaiseHardError with OptionShutdownSystem, without the privilege
+threads	last	marks itself as critical for a moment
+ac_syscalls_528	last	privileges
+p3_kernel_453	last	time zone and clock rate
+kernelbase_nls_549	last	time zone
+kernelext	last	SetSystemTime, Ctrl+C
+services	last	services
+wave_1264_steam_svc_exit	last	services
+wave_1419_hunt5_sync	last	services
+test_p3_ring0_boundary_1440	last	installs a driver service
+siblings_545	last	SetComputerNameEx
+kernelbase_w1_542	last	SetComputerNameEx2
+user32_docgaps	last	EndTask on windows
+msi	last	installs packages
+msi_patch	last	installs packages
+wave_1304_msi_conformance	last	installs packages
+wave_1331_msi_closure_conformance	last	installs packages
+display	last	display modes
+wave_1364_ui_wsi_disp_sibs	last	display modes
+test_wave_ac_u32_menu_sys_1439	last	SwitchDesktop
+netapi32	last	accounts
+credman	last	stored credentials
+wave_1292_reg_hku_regf	last	registry hives

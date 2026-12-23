@@ -1,0 +1,141 @@
+# Titania's own test programs on real Windows: built with MinGW in an Arch container (as on the developers' machines),
+# run on windows-latest, two passes. What to run: tools/win_probe/own_tests/run.txt. Results: win-probe-results, own-tests/.
+name: own-tests
+on:
+  push:
+    branches:
+      - 'win-probe/core-oracle'
+    paths:
+      - 'tools/win_probe/own_tests/**'
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - run: pacman -Syu --noconfirm --needed --noprogressbar git make python zstd mingw-w64-gcc wine >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: cfg
+        run: grep -E "^(ref|names)=" tools/win_probe/own_tests/run.txt | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.ref }}
+          path: src
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: src/${{ matrix.arch == 'x86' && 'build32' || 'build' }}/tests
+          key: own-${{ matrix.arch }}-${{ steps.cfg.outputs.ref }}-${{ hashFiles('tools/win_probe/own_tests/own.c') }}-${{ hashFiles('tools/win_probe/own_tests/**') }}
+          restore-keys: own-${{ matrix.arch }}-${{ steps.cfg.outputs.ref }}-${{ hashFiles('tools/win_probe/own_tests/own.c') }}-
+      - name: build
+        shell: bash
+        run: |
+          set -u
+          own=$PWD/tools/win_probe/own_tests
+          if [ ${{ matrix.arch }} = x86 ]; then t=i686-w64-mingw32; a=ARCH=i386; b=build32; else t=x86_64-w64-mingw32; a=; b=build; fi
+          mkdir -p pack
+          $t-gcc -Os -Wall -Wextra -Werror -c -o own.o "$own/own.c"
+          cd src
+          mkdir -p $b/tests
+          # what the cache restored is newer than the checkout's sources: nothing is built twice
+          find $b/tests -type f -exec touch {} +
+          python3 -I "$own/pick.py" targets . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" >../targets
+          nice make -k -j"$(nproc)" $a MINGW="$t-gcc -g1 $PWD/../own.o" $(cat ../targets) >../build.log 2>&1 || grep -E ' error |error:|\*\*\*|undefined reference' ../build.log | head -100 || true
+          python3 -I "$own/pick.py" jobs . ${{ matrix.arch }} "${{ steps.cfg.outputs.names }}" ../pack/jobs.json
+          python3 -I - "$b" <<'EOF'
+          import json, os, shutil, sys
+          root = sys.argv[1] + "/tests"
+          for f in sorted({x for j in json.load(open("../pack/jobs.json")) if not j.get("missing") for x in j["files"] + [j["exe"] + ".exe"]}):
+              os.makedirs(os.path.dirname("../pack/tests/" + f), exist_ok=True); shutil.copy(root + "/" + f, "../pack/tests/" + f)
+          EOF
+          cp tests/http_server.py tests/tls_echo.py "$own/run.py" ../pack/
+          cp ../build.log ../pack/
+          cd ../pack && tar --zstd -cf ../pack.tar.zst . && ls -l ../pack.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: own-pack-${{ matrix.arch }}
+          path: pack.tar.zst
+          compression-level: 0
+          retention-days: 2
+
+  run:
+    needs: build
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        shard: ["0", "1", "2", "3", "4", "last"]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: own-pack-${{ matrix.arch }}
+          path: C:\pack
+      - name: run
+        shell: cmd
+        run: |
+          cd /d C:\pack
+          "C:\Program Files\7-Zip\7z.exe" x -so pack.tar.zst 2>nul | tar.exe -xf - || tar.exe -xf pack.tar.zst
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f
+          mkdir C:\out
+          python -I run.py C:\pack ${{ matrix.shard }} 5 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json
+          copy build.log C:\out\build-${{ matrix.arch }}.log
+          exit /b 0
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: own-out-${{ matrix.arch }}-${{ matrix.shard }}
+          path: C:\out
+          retention-days: 7
+
+  publish:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:   # the same group as win-probe.yml: one publisher at a time
+      group: win-probe-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: own-out-*
+          merge-multiple: true
+      - name: put own-tests/ into win-probe-results (every other file kept, one orphan commit)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT=$PWD/out
+          zstd -q --rm "$OUT"/*.json "$OUT"/*.log
+          git init -q repo && cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3 4 5; do
+            git fetch -q --depth=1 origin win-probe-results
+            base=$(git rev-parse FETCH_HEAD)
+            git read-tree "$base"
+            git rm -rq --cached --ignore-unmatch own-tests
+            for f in "$OUT"/*; do git update-index --add --cacheinfo "100644,$(git hash-object -w "$f"),own-tests/$(basename "$f")"; done
+            commit=$(git commit-tree "$(git write-tree)" -m "own-tests results (${GITHUB_SHA} on ${GITHUB_REF_NAME})")
+            git push --force-with-lease="refs/heads/win-probe-results:$base" origin "$commit:refs/heads/win-probe-results" && exit 0
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not publish"; exit 1
