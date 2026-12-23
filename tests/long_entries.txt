@@ -60,7 +60,6 @@ test_fix_services_1440 quiet
 test_fix_services_1440 up
 test_ieframe_paint_1440
 test_ldap_shared_1440
-test_ldap_shared_1440 tls
 test_opt_gdiplus_font_text_1440
 test_opt_ws2_select_1440
 test_p7f1_seq_fuzz_core_1440
