@@ -798,6 +798,11 @@ struct Stream final : IStream_ {
         if (mb->is_hglobal) n = (uint32_t)n;   /* HGLOBAL streams ignore HighPart (Windows) */
         return mb->resize(n) ? S_OK : E_OUTOFMEMORY;
     }
+    bool same_memory(Stream *o)
+    {
+        void *h = o->mb == mb ? nullptr : mb->handle();
+        return o->mb == mb || (h && o->mb->handle() == h);
+    }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
@@ -820,9 +825,11 @@ struct Stream final : IStream_ {
             return S_OK;
         }
         if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
-            membuf *to = static_cast<Stream *>(dst)->mb;
-            void *h = to == mb ? nullptr : mb->handle();
-            if (to == mb || (h && to->handle() == h)) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+            if (same_memory(static_cast<Stream *>(dst))) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+        } else if (IStream_ *in = tt_stream_inside(dst)) {   /* or a stream over a random access stream on it */
+            bool same = tt_same_memory(this, in);
+            { tt::AppCall app; in->Release(); }
+            if (same) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         }
         uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
@@ -869,6 +876,14 @@ struct Stream final : IStream_ {
         return S_OK;
     }
 };
+}
+bool tt_same_memory(IStream_ *a, IStream_ *b)
+{
+    Stream *x = Stream::try_acquire(a), *y = Stream::try_acquire(b);
+    bool same = x && y && x->same_memory(y);
+    if (x) x->Release();
+    if (y) y->Release();
+    return same;
 }
 /* grfMode: STGM_READ 0, STGM_WRITE 1, STGM_READWRITE 2, STGM_CREATE 0x1000 */
 static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out);

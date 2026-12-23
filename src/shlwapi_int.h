@@ -81,3 +81,9 @@ template <class C> inline void put(C *dst, const C *src, size_t n, size_t cap)
 inline void put_a(char *dst, const WCHAR *w, size_t cap) { std::string a = to_a(w); put(dst, a.c_str(), a.size(), cap); }
 
 } // namespace shl
+
+/* IStream::CopyTo between streams of different classes on the same bytes. Only our own objects are looked into: a program's sees no call */
+struct IStream_;
+void *tt_ras_inside(void *ras);                       /* windows_storage.cpp: what an InMemoryRandomAccessStream wraps; any other stream itself; no reference */
+IStream_ *tt_stream_inside(IStream_ *s);              /* shcore_ext.cpp: the stream with the bytes behind a stream over one of our random access streams (a reference), or null */
+bool tt_same_memory(IStream_ *a, IStream_ *b);        /* shlwapi.cpp: both are memory streams, on the same bytes */

@@ -17,6 +17,7 @@
 #include "util/win_path.h"
 #include "com.h"
 #include "winrt.h"
+#include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include <atomic>
 #include <algorithm>
@@ -433,6 +434,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     }
 };
 
+static std::atomic<void *> g_inmem_vtbl{nullptr};   /* tells an InMemoryRasObj from the streams of the program */
 /* Wrapper for Windows.Storage.Streams.InMemoryRandomAccessStream reporting exact runtime class name with unified COM identity */
 struct InMemoryRasObj final : IRandomAccessStream_ {
     struct InputTearOff final : IInputStream_ {
@@ -501,6 +503,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     explicit InMemoryRasObj(IRandomAccessStream_ *ras)
         : inner(ras), in_iface(this), out_iface(this), close_iface(this)
     {
+        g_inmem_vtbl.store(*(void **)static_cast<IRandomAccessStream_ *>(this), std::memory_order_relaxed);
         if (inner) {
             inner->AddRef();
             void *p = nullptr;
@@ -3393,6 +3396,12 @@ static HRESULT get_storage_file_factory(const GUID &iid, void **out)
 
 } // namespace tt_windows_storage
 
+void *tt_ras_inside(void *ras)
+{
+    using namespace tt_windows_storage;
+    void *v = g_inmem_vtbl.load(std::memory_order_relaxed);
+    return v && *(void **)ras == v ? static_cast<InMemoryRasObj *>(static_cast<IRandomAccessStream_ *>(ras))->inner : ras;
+}
 TT_WINRT_CLASS(ws_inmem_ras, u"Windows.Storage.Streams.InMemoryRandomAccessStream", tt_windows_storage::get_inmem_ras_factory)
 TT_WINRT_CLASS(ws_ras_ref, u"Windows.Storage.Streams.RandomAccessStreamReference", tt_windows_storage::get_ras_ref_factory)
 TT_WINRT_CLASS(ws_storage_folder, u"Windows.Storage.StorageFolder", tt_windows_storage::get_storage_folder_factory)
