@@ -556,7 +556,7 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
     }
     std::string key = u16_to_upper_key(realm);
     DWORD cm_err = save_to_credman(sso_target_name(realm), user, pass, true, bPersist != FALSE);
-    {
+    if (!bPersist || !cm_err) {   /* a call that fails changes nothing; without bPersist the credential is for this session */
         auto &st = credui_state();
         tt::ScopedLock lk(st.mu);
         auto it = st.sso.find(key);
@@ -564,11 +564,11 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
         SsoEntry e;
         e.username = user;
         e.password = pass;
-        e.persisted = bPersist && !cm_err;
+        e.persisted = bPersist != FALSE;
         st.sso[std::move(key)] = std::move(e);
     }
     if (!pass.empty()) explicit_bzero(&pass[0], pass.size() * sizeof(char16_t));
-    return bPersist ? cm_err : ERROR_SUCCESS;   /* (without it the credential is for this session: st.sso) */
+    return bPersist ? cm_err : ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_CredUIStoreSSOCredA(const char *pszRealm, const char *pszUsername,

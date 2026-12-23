@@ -5,6 +5,7 @@
 #include "crypt_int.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/reg_set.h"
 #include <algorithm>
 #include <climits>
 #include <openssl/evp.h>
@@ -390,14 +391,6 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
 
-    typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-    typedef LONG (WINAPI *cl_t)(HANDLE);
-    auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
-    auto rset = api<rs_t>("advapi32", "RegSetValueExW");
-    auto rclose = api<cl_t>("advapi32", "RegCloseKey");
-    if (!rcreate || !rset || !rclose) return fail(E_NOTIMPL_);
-
     if (snap.OpenParameters.cbData > 65536 ||
         (snap.OpenParameters.cbData > 0 && (!snap.OpenParameters.pbData || !tt_mem_readable(snap.OpenParameters.pbData, snap.OpenParameters.cbData))))
         return fail(E_INVALIDARG_);
@@ -416,11 +409,9 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     }
 
     std::string full = sub + "\\PhysicalStores\\" + w2u((const WCHAR *)pname_w.c_str());
-    std::vector<WCHAR> wfull = u2w(full);
-    HANDLE hk = nullptr;
-    LONG rc = rcreate(root, wfull.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
-    if (rc != 0 || !hk) return fail((DWORD)rc);
-    auto set = [&](const char16_t *n, DWORD type, const void *d, size_t cb) { if (!rc) rc = rset(hk, (const WCHAR *)n, 0, type, (const BYTE *)d, (DWORD)cb); };
+    tt::RegSet reg;
+    LONG rc = reg.open(root, u2w(full));
+    auto set = [&](const char16_t *n, DWORD type, const void *d, size_t cb) { if (!rc) rc = reg.set(n, type, d, cb); };
     set(u"OpenFlags", 4, &snap.dwOpenFlags, sizeof(DWORD));
     set(u"Flags", 4, &snap.dwFlags, sizeof(DWORD));
     set(u"Priority", 4, &snap.dwPriority, sizeof(DWORD));
@@ -435,8 +426,9 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     if (!open_params.empty()) {
         set(u"OpenParameters", 3, open_params.data(), open_params.size());
     }
-    rclose(hk);
-    return !rc || fail((DWORD)rc);
+    if (!rc) return TRUE;
+    reg.undo();
+    return fail((DWORD)rc);
 }
 
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
@@ -862,16 +854,13 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
         if (it != g_keyids.end() && (flags & KEYID_SET_NEW))
             for (auto &x : it->second) if (x.id == prop_id) return fail(E_EXISTS);
-        typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
         /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
         bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
         if (!local) {
-            HANDLE hk = nullptr;
-            LONG rc = api<rc_t>("advapi32", "RegCreateKeyExW")(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
-            if (rc) return fail((DWORD)rc);
-            rc = api<rs_t>("advapi32", "RegSetValueExW")(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
-            rclose(hk);
-            if (rc) return fail((DWORD)rc);
+            tt::RegSet reg;
+            LONG rc = reg.open(reg_root, wsub);
+            if (!rc) rc = reg.set(wval.data(), 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), payload.size());
+            if (rc) { reg.undo(); return fail((DWORD)rc); }
         }
         auto &props = g_keyids[k];
         for (size_t i = 0; i < props.size(); i++)

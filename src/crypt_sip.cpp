@@ -9,6 +9,7 @@
  * and flat files (reusing crypt_msg.cpp's Authenticode extraction & hashing).
  */
 #include "crypt_int.h"
+#include "util/reg_set.h"
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -299,23 +300,18 @@ bool compute_subject_digest(const SIP_SUBJECTINFO_ *si, Bytes f, const EVP_MD *m
     return true;
 }
 
-bool write_sip_reg_entry(const GUID_ &g, const char *func_subkey, const WCHAR *dll, const WCHAR *func_name)
+/* 0 or the error */
+LONG write_sip_reg_entry(tt::RegSet &reg, const GUID_ &g, const char *func_subkey, const WCHAR *dll, const WCHAR *func_name)
 {
     size_t dl = 0, fl = 0;
-    if (!func_name) return true;
-    if (!tt_safe_cwcsnlen(func_name, 1024, &fl)) return false;
-    if (fl == 0) return true;
-    if (!dll || !tt_safe_cwcsnlen(dll, 1024, &dl) || dl == 0) return false;
-    std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
-    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    HANDLE k = nullptr;
-    if (rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006, nullptr, &k, nullptr) != 0) return false;
-    LONG r1 = rset(k, (const WCHAR *)u"Dll", 0, 1, (const BYTE *)dll, (DWORD)(dl + 1) * 2);
-    LONG r2 = rset(k, (const WCHAR *)u"FuncName", 0, 1, (const BYTE *)func_name, (DWORD)(fl + 1) * 2);
-    rclose(k);
-    return r1 == 0 && r2 == 0;
+    if (!func_name) return 0;
+    if (!tt_safe_cwcsnlen(func_name, 1024, &fl)) return ERROR_ACCESS_DENIED;
+    if (fl == 0) return 0;
+    if (!dll || !tt_safe_cwcsnlen(dll, 1024, &dl) || dl == 0) return ERROR_ACCESS_DENIED;
+    LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g)));
+    if (!r) r = reg.set(u"Dll", 1, dll, (dl + 1) * 2);
+    if (!r) r = reg.set(u"FuncName", 1, func_name, (fl + 1) * 2);
+    return r;
 }
 
 bool delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
@@ -398,22 +394,23 @@ static WINAPI BOOL tt_CryptSIPAddProvider(SIP_ADD_NEWPROVIDER_ *psNewProv)
         return fail(ERROR_INVALID_PARAMETER);
 
     const GUID_ &g = *psNewProv->pgSubject;
-    bool ok = true;
-    ok = ok && write_sip_reg_entry(g, "PutSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszPutFuncName);
-    ok = ok && write_sip_reg_entry(g, "GetSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszGetFuncName);
-    ok = ok && write_sip_reg_entry(g, "RemoveSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszRemoveFuncName);
-    ok = ok && write_sip_reg_entry(g, "CreateIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszCreateFuncName);
-    ok = ok && write_sip_reg_entry(g, "VerifyIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszVerifyFuncName);
-    if (psNewProv->pwszIsFunctionName)
-        ok = ok && write_sip_reg_entry(g, "IsMyFileType", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionName);
+    tt::RegSet reg;
+    LONG r = write_sip_reg_entry(reg, g, "PutSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszPutFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "GetSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszGetFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "RemoveSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszRemoveFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "CreateIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszCreateFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "VerifyIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszVerifyFuncName);
+    if (!r && psNewProv->pwszIsFunctionName)
+        r = write_sip_reg_entry(reg, g, "IsMyFileType", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionName);
     constexpr size_t FMT2_END = offsetof(SIP_ADD_NEWPROVIDER_, pwszGetCapFuncName);
-    if (psNewProv->cbStruct >= FMT2_END && tt_mem_readable(psNewProv, FMT2_END) && psNewProv->pwszIsFunctionNameFmt2)
-        ok = ok && write_sip_reg_entry(g, "IsMyFileType2", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionNameFmt2);
-    if (psNewProv->cbStruct >= sizeof(SIP_ADD_NEWPROVIDER_) && tt_mem_readable(psNewProv, sizeof *psNewProv) && psNewProv->pwszGetCapFuncName)
-        ok = ok && write_sip_reg_entry(g, "GetCaps", psNewProv->pwszDLLFileName, psNewProv->pwszGetCapFuncName);
+    if (psNewProv->cbStruct >= FMT2_END && tt_mem_readable(psNewProv, FMT2_END) && psNewProv->pwszIsFunctionNameFmt2 && !r)
+        r = write_sip_reg_entry(reg, g, "IsMyFileType2", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionNameFmt2);
+    if (psNewProv->cbStruct >= sizeof(SIP_ADD_NEWPROVIDER_) && tt_mem_readable(psNewProv, sizeof *psNewProv) && psNewProv->pwszGetCapFuncName && !r)
+        r = write_sip_reg_entry(reg, g, "GetCaps", psNewProv->pwszDLLFileName, psNewProv->pwszGetCapFuncName);
 
+    if (r) reg.undo();   /* not half a provider */
     sip_cache_invalidate(g);
-    return ok ? TRUE : fail(ERROR_ACCESS_DENIED);
+    return !r || fail((DWORD)r);
 }
 
 static WINAPI BOOL tt_CryptSIPRemoveProvider(GUID_ *pgProv)

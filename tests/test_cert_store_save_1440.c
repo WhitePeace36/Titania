@@ -11,6 +11,7 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <mscat.h>
+#include <mssip.h>
 #include <wincred.h>
 
 static int fails;
@@ -213,6 +214,60 @@ static void test_registrations(void)
     CHECK(!CryptGetKeyIdentifierProperty(&kid, CERT_FRIENDLY_NAME_PROP_ID, 0, NULL, NULL, got, &n));
     CHECK(!RegDeleteTreeW(HKEY_CURRENT_USER, SYSTEM_KEYS L"Keys") && !RegDeleteTreeW(HKEY_LOCAL_MACHINE, OID_KEYS));
 }
+/* ---- a provider is written to several keys, and one of them cannot be made: the others are as before */
+#define TRUST_KEYS L"Software\\Microsoft\\Cryptography\\Providers\\Trust\\"
+#define SIP_KEYS L"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptSIPDll"
+#define ONE L"\\{14400000-0000-0000-0000-000000000001}"
+#define TWO L"\\{14400000-0000-0000-0000-000000000002}"
+static BOOL value_is(HKEY root, const WCHAR *key, const WCHAR *name, const WCHAR *want)   /* want NULL: there is no such key */
+{
+    WCHAR b[64] = L""; DWORD n = sizeof b;
+    LONG r = RegGetValueW(root, key, name, RRF_RT_REG_SZ, NULL, b, &n);
+    SetLastError(r);
+    return want ? !r && !lstrcmpW(b, want) : r == ERROR_FILE_NOT_FOUND;
+}
+static BOOL add_action(GUID *g, const WCHAR *dll)
+{
+    CRYPT_REGISTER_ACTIONID a = { sizeof a };
+    CRYPT_TRUST_REG_ENTRY e = { sizeof e, (WCHAR *)dll, (WCHAR *)L"Function" };
+    a.sInitProvider = a.sObjectProvider = a.sSignatureProvider = a.sCertificateProvider = a.sCertificatePolicyProvider = a.sFinalPolicyProvider = a.sTestPolicyProvider = a.sCleanupProvider = e;
+    return WintrustAddActionID(g, 0, &a);
+}
+static BOOL add_sip(GUID *g, const WCHAR *dll)
+{
+    WCHAR *f = (WCHAR *)L"Function";
+    SIP_ADD_NEWPROVIDER p = { sizeof p, g, (WCHAR *)dll, NULL, f, f, f, f, f, f };
+    return CryptSIPAddProvider(&p);
+}
+static void test_half_providers(void)
+{
+    GUID one = { 0x14400000, 0, 0, { 0, 0, 0, 0, 0, 0, 0, 1 } }, two = one;
+    two.Data4[7] = 2;
+    CHECK(add_action(&one, L"old.dll") && add_sip(&one, L"old.dll"));
+    CHECK(make_volatile(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Signature") && make_volatile(HKEY_LOCAL_MACHINE, SIP_KEYS L"RemoveSignedDataMsg"));
+    FAILS(add_action(&one, L"new.dll"), ERROR_CHILD_MUST_BE_VOLATILE);
+    FAILS(add_action(&two, L"new.dll"), ERROR_CHILD_MUST_BE_VOLATILE);
+    CHECK(value_is(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Initialization" ONE, L"$DLL", L"old.dll"));
+    CHECK(value_is(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Message" ONE, L"$DLL", L"old.dll"));
+    CHECK(value_is(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Initialization" TWO, L"$DLL", NULL));
+    CHECK(value_is(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Message" TWO, L"$DLL", NULL));
+    FAILS(add_sip(&one, L"new.dll"), ERROR_CHILD_MUST_BE_VOLATILE);
+    FAILS(add_sip(&two, L"new.dll"), ERROR_CHILD_MUST_BE_VOLATILE);
+    CHECK(value_is(HKEY_LOCAL_MACHINE, SIP_KEYS L"PutSignedDataMsg" ONE, L"Dll", L"old.dll"));
+    CHECK(value_is(HKEY_LOCAL_MACHINE, SIP_KEYS L"PutSignedDataMsg" TWO, L"Dll", NULL));
+    CHECK(!RegDeleteTreeW(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Signature") && !RegDeleteTreeW(HKEY_LOCAL_MACHINE, SIP_KEYS L"RemoveSignedDataMsg"));
+    CHECK(add_action(&one, L"new.dll") && add_sip(&one, L"new.dll"));
+    CHECK(value_is(HKEY_LOCAL_MACHINE, TRUST_KEYS L"Cleanup" ONE, L"$DLL", L"new.dll") && value_is(HKEY_LOCAL_MACHINE, SIP_KEYS L"PutSignedDataMsg" ONE, L"Dll", L"new.dll"));
+    CHECK(WintrustRemoveActionID(&one));
+    CryptSIPRemoveProvider(&one);
+}
+#define PHYSICAL_KEYS SYSTEM_KEYS L"TTPhys\\PhysicalStores\\"
+static BOOL add_physical(const WCHAR *name, DWORD flags, const void *par, DWORD len)
+{
+    CERT_PHYSICAL_STORE_INFO i = { sizeof i, NULL, 0, 0, { len, (BYTE *)par }, flags, 0 };
+    i.pszOpenStoreProvider = (char *)sz_CERT_STORE_PROV_SYSTEM_REGISTRY_W;
+    return CertRegisterPhysicalStore(L"TTPhys", CERT_SYSTEM_STORE_CURRENT_USER, name, &i, NULL);
+}
 
 /* ---- a full disk */
 static HANDLE filler;
@@ -231,6 +286,7 @@ static void test_full(void)
     static WCHAR big[5000];
     HMODULE ui = LoadLibraryA("credui.dll");
     DWORD (WINAPI *store_sso)(PCWSTR, PCWSTR, PCWSTR, BOOL) = (void *)GetProcAddress(ui, "CredUIStoreSSOCredW");
+    DWORD (WINAPI *read_sso)(PCWSTR, PWSTR *) = (void *)GetProcAddress(ui, "CredUIReadSSOCredW");
     for (int i = 0; i < 4999; i++) big[i] = L'x';   /* (more than what is left of a page) */
     CHECK(set_name(a2, 0, big));
 
@@ -250,7 +306,11 @@ static void test_full(void)
     CHECK(WriteFile(c, txt, lstrlenA(txt), &w, NULL) && CloseHandle(c));
     CRYPTCATCDF *cd = CryptCATCDFOpen(cdf, NULL);
     CHECK(cd != NULL);
-    if (!s || !h || !my || !reg || !mine || !cd) return;
+    HKEY k;
+    CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TTFull", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
+    CHECK(store_sso && read_sso && store_sso(L"tt1440", L"first", L"pw", TRUE) == 0);
+    CHECK(add_physical(L"P", 1, L"old.dll", 16));
+    if (!s || !h || !my || !reg || !mine || !cd || !store_sso || !read_sso) return;
     DWORD sst_size = size_of(sst), hnd_size = size_of(hnd);
     fill();
 
@@ -286,21 +346,29 @@ static void test_full(void)
     if (m) CertFreeCertificateContext(m);
     CertCloseStore(my2, 0);
 
-    /* other registry stores: as far as the registry says that it could not save */
-    HKEY k;
-    CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TTFull", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) || GetLastError());
-    LONG said = RegSetValueExW(k, L"big", 0, REG_BINARY, (const BYTE *)big, sizeof big);
-    if (said) {
-        FAILS(add(reg, b, CERT_STORE_ADD_NEW), ERROR_DISK_FULL);
-        CHECK(count(reg) == 1);
-    } else
-        printf("NOTE: RegSetValueEx reports success on a full disk: a registry store cannot know better, not checked\n");
+    /* other registry stores: the registry says that it could not save */
+    CHECK(RegSetValueExW(k, L"big", 0, REG_BINARY, (const BYTE *)big, sizeof big) == ERROR_DISK_FULL);
+    FAILS(add(reg, b, CERT_STORE_ADD_NEW), ERROR_DISK_FULL);
+    CHECK(count(reg) == 1);
 
     /* the other savers */
-    CHECK(store_sso && store_sso(L"tt1440", L"user", big + 4600, TRUE) != 0);
+    CHECK(store_sso(L"tt1440", L"user", big + 4600, TRUE) != 0);
+    WCHAR *who = NULL;
+    CHECK(!read_sso(L"tt1440", &who) && who && !lstrcmpW(who, L"first"));
+    CHECK(store_sso(L"tt1440b", L"user", big + 4600, TRUE) != 0 && read_sso(L"tt1440b", &who) == ERROR_NOT_FOUND);
     CHECK(CryptCATPutCatAttrInfo(cd->hCATStore, L"tt", 0x10010001, sizeof big, (BYTE *)big) != NULL);
     FAILS(CryptCATCDFClose(cd), ERROR_DISK_FULL);
     CHECK(size_of(in_dir(cat, L"full.cat")) == ~0u || !size_of(cat));
+
+    /* room for the small values, not for the last one: none of them stays */
+    LARGE_INTEGER back; back.QuadPart = -8192;
+    CHECK(SetFilePointerEx(filler, back, NULL, FILE_END) && SetEndOfFile(filler));
+    FAILS(add_physical(L"P", 2, big, sizeof big), ERROR_DISK_FULL);
+    FAILS(add_physical(L"Q", 2, big, sizeof big), ERROR_DISK_FULL);
+    DWORD flags = 0, fl = sizeof flags; WCHAR par[8]; DWORD pl = sizeof par;
+    CHECK(!RegGetValueW(HKEY_CURRENT_USER, PHYSICAL_KEYS L"P", L"Flags", RRF_RT_REG_DWORD, NULL, &flags, &fl) && flags == 1);
+    CHECK(!RegGetValueW(HKEY_CURRENT_USER, PHYSICAL_KEYS L"P", L"OpenParameters", RRF_RT_REG_BINARY, NULL, par, &pl) && !lstrcmpW(par, L"old.dll"));
+    CHECK(value_is(HKEY_CURRENT_USER, PHYSICAL_KEYS L"Q", L"OpenStoreProvider", NULL));
 
     /* room again: what was not saved still can be */
     CloseHandle(filler);
@@ -349,7 +417,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "full")) test_full();
     else if (!strcmp(mode, "links")) test_links();
-    else { test_registry_store(); test_file_store(); test_add_race(); test_registrations(); }
+    else { test_registry_store(); test_file_store(); test_add_race(); test_half_providers(); test_registrations(); }
     if (fails) { printf("%s: %d failed\n", mode, fails); return 1; }
     printf("%s OK\n", mode);
     return 0;

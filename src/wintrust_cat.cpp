@@ -8,6 +8,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
+#include "util/reg_set.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1030,7 +1031,7 @@ void *load_provider_from_reg(const std::string &guid_str, const char *stage,
     return p;
 }
 
-bool write_provider_reg(const std::string &guid_str, const char *stage, const CRYPT_TRUST_REG_ENTRY_ &e)
+bool write_provider_reg(tt::RegSet &reg, const std::string &guid_str, const char *stage, const CRYPT_TRUST_REG_ENTRY_ &e)
 {
     if (e.cbStruct != sizeof(CRYPT_TRUST_REG_ENTRY_) || !e.pwszDLLName || !e.pwszFunctionName ||
         !e.pwszDLLName[0] || !e.pwszFunctionName[0]) {
@@ -1039,17 +1040,12 @@ bool write_provider_reg(const std::string &guid_str, const char *stage, const CR
         return true;
     }
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\") + stage + "\\" + guid_str);
-    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    HANDLE k = nullptr;
-    if (LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return fail((DWORD)r);
     size_t dl = 0; while (e.pwszDLLName[dl]) dl++;
     size_t fl = 0; while (e.pwszFunctionName[fl]) fl++;
-    LONG r1 = rset(k, (const WCHAR *)u"$DLL", 0, 1 /* REG_SZ */, (const BYTE *)e.pwszDLLName, (DWORD)(dl + 1) * 2);
-    LONG r2 = rset(k, (const WCHAR *)u"$Function", 0, 1 /* REG_SZ */, (const BYTE *)e.pwszFunctionName, (DWORD)(fl + 1) * 2);
-    rclose(k);
-    return (!r1 && !r2) || fail((DWORD)(r1 ? r1 : r2));
+    LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, path);
+    if (!r) r = reg.set(u"$DLL", 1 /* REG_SZ */, e.pwszDLLName, (dl + 1) * 2);
+    if (!r) r = reg.set(u"$Function", 1 /* REG_SZ */, e.pwszFunctionName, (fl + 1) * 2);
+    return !r || fail((DWORD)r);
 }
 
 LONG delete_provider_reg(const std::string &guid_str, const char *stage)
@@ -1456,7 +1452,7 @@ static WINAPI void tt_WintrustGetRegPolicyFlags(DWORD *pdwPolicyFlags)
             return;
         }
     }
-    tt_WintrustSetRegPolicyFlags(WTPF_DEFAULT_STATE);
+    if (r != 5 /* ERROR_ACCESS_DENIED: the flags are there, not missing */) tt_WintrustSetRegPolicyFlags(WTPF_DEFAULT_STATE);
 }
 
 static WINAPI BOOL tt_WintrustAddActionID(GUID_ *pgActionID, DWORD fdwFlags, CRYPT_REGISTER_ACTIONID_ *psProvInfo)
@@ -1468,16 +1464,18 @@ static WINAPI BOOL tt_WintrustAddActionID(GUID_ *pgActionID, DWORD fdwFlags, CRY
     GUID_ action_guid{};
     memcpy(&action_guid, pgActionID, sizeof action_guid);
     std::string g = guid_to_braced_upper(action_guid);
+    tt::RegSet reg;
     bool ok = true;
-    ok = ok && write_provider_reg(g, "Initialization", psProvInfo->sInitProvider);
-    ok = ok && write_provider_reg(g, "Message", psProvInfo->sObjectProvider);
-    ok = ok && write_provider_reg(g, "Signature", psProvInfo->sSignatureProvider);
-    ok = ok && write_provider_reg(g, "Certificate", psProvInfo->sCertificateProvider);
-    ok = ok && write_provider_reg(g, "CertCheck", psProvInfo->sCertificatePolicyProvider);
-    ok = ok && write_provider_reg(g, "FinalPolicy", psProvInfo->sFinalPolicyProvider);
-    ok = ok && write_provider_reg(g, "DiagnosticPolicy", psProvInfo->sTestPolicyProvider);
-    ok = ok && write_provider_reg(g, "Cleanup", psProvInfo->sCleanupProvider);
+    ok = ok && write_provider_reg(reg, g, "Initialization", psProvInfo->sInitProvider);
+    ok = ok && write_provider_reg(reg, g, "Message", psProvInfo->sObjectProvider);
+    ok = ok && write_provider_reg(reg, g, "Signature", psProvInfo->sSignatureProvider);
+    ok = ok && write_provider_reg(reg, g, "Certificate", psProvInfo->sCertificateProvider);
+    ok = ok && write_provider_reg(reg, g, "CertCheck", psProvInfo->sCertificatePolicyProvider);
+    ok = ok && write_provider_reg(reg, g, "FinalPolicy", psProvInfo->sFinalPolicyProvider);
+    ok = ok && write_provider_reg(reg, g, "DiagnosticPolicy", psProvInfo->sTestPolicyProvider);
+    ok = ok && write_provider_reg(reg, g, "Cleanup", psProvInfo->sCleanupProvider);
     DWORD err = tt_get_last_error();   /* write_provider_reg's */
+    if (!ok) reg.undo();   /* not half a provider */
     invalidate_action_cache(action_guid);
     tt_set_last_error(err);
     return ok;
@@ -1528,21 +1526,17 @@ static WINAPI BOOL tt_WintrustAddDefaultForUsage(const char *pszUsageOID, CRYPT_
     }
     std::string oid_str(pszUsageOID, oid_len);
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\Usages\\") + oid_str);
-    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rset = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!rcreate || !rset || !rclose) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-    HANDLE k = nullptr;
-    LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006, nullptr, &k, nullptr);
-    if (r != 0) return fail((DWORD)r);
+    tt::RegSet reg;
+    LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, path);
     std::vector<WCHAR> gw = u2w(guid_to_braced_upper(*psDefUsage->pgActionID));
-    auto set = [&](const char16_t *n, const std::vector<WCHAR> &v) { if (!r) r = rset(k, (const WCHAR *)n, 0, 1, (const BYTE *)v.data(), (DWORD)(v.size() * sizeof(WCHAR))); };
+    auto set = [&](const char16_t *n, const std::vector<WCHAR> &v) { if (!r) r = reg.set(n, 1, v.data(), v.size() * sizeof(WCHAR)); };
     set(u"DefaultId", gw);
     set(u"CallbackDll", dll_w);
     if (!load_fn_str.empty()) set(u"CallbackAllocFunction", u2w(load_fn_str));
     if (!free_fn_str.empty()) set(u"CallbackFreeFunction", u2w(free_fn_str));
-    rclose(k);
-    return !r || fail((DWORD)r);
+    if (!r) return TRUE;
+    reg.undo();
+    return fail((DWORD)r);
 }
 
 static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *pszUsageOID, CRYPT_PROVIDER_DEFUSAGE_ *psUsage)
