@@ -8,6 +8,7 @@
  * and what the same calls do when the method does not come back, or gets at the array half way:
  *   raise, jump, threadend: an exception, a longjmp or ExitThread in it leaves no array locked
  *   release: Release sees the array as it is after the call    key: a result that is the argument
+ *   invoke: DispInvoke with a result that is an argument
  *   conversion: a string that never stops changing    image: biClrUsed    codec, codecrace: the headers and pages of a picture */
 #define COBJMACROS
 #include <windows.h>
@@ -708,6 +709,37 @@ static void owner(void)
     CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
 }
 
+/* HRESULT Next([in] VARIANT *a, [out, retval] VARIANT *r) through DispInvoke, with one VARIANT for both */
+static HRESULT WINAPI next_number(void *t, VARIANT *a, VARIANT *r)
+{
+    (void)t; if (V_VT(a) != VT_I4) return E_INVALIDARG;
+    const LONG n = V_I4(a); V_VT(r) = VT_I4; V_I4(r) = n + 1; return S_OK;
+}
+static void invoke(void)
+{
+    static void *vtbl[] = { next_number }; static struct { void **v; } obj = { vtbl };
+    WCHAR path[MAX_PATH]; ICreateTypeLib2 *lib = NULL; ICreateTypeInfo *make = NULL; ITypeLib *tl = NULL; ITypeInfo *ti = NULL;
+    CHECK(GetTempPathW(MAX_PATH, path)); wcscat(path, L"rt1440.tlb");
+    CHECK(CreateTypeLib2(sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32, path, &lib) == S_OK && lib); if (!lib) return;
+    CHECK(ICreateTypeLib2_CreateTypeInfo(lib, L"INext", TKIND_INTERFACE, &make) == S_OK && make); if (!make) return;
+    TYPEDESC variant_type = { 0 }; variant_type.vt = VT_VARIANT;
+    ELEMDESC p[2]; memset(p, 0, sizeof p); FUNCDESC f; memset(&f, 0, sizeof f);
+    for (int i = 0; i < 2; i++) { p[i].tdesc.vt = VT_PTR; p[i].tdesc.lptdesc = &variant_type; p[i].paramdesc.wParamFlags = i ? PARAMFLAG_FOUT | PARAMFLAG_FRETVAL : PARAMFLAG_FIN; }
+    f.memid = 1; f.funckind = FUNC_PUREVIRTUAL; f.invkind = INVOKE_FUNC; f.callconv = CC_STDCALL; f.cParams = 2; f.lprgelemdescParam = p; f.elemdescFunc.tdesc.vt = VT_HRESULT;
+    LPOLESTR names[] = { L"Next", L"a", L"r" };
+    CHECK(ICreateTypeInfo_AddFuncDesc(make, 0, &f) == S_OK && ICreateTypeInfo_SetFuncAndParamNames(make, 0, names, 3) == S_OK && ICreateTypeInfo_LayOut(make) == S_OK);
+    ICreateTypeInfo_Release(make); CHECK(ICreateTypeLib2_SaveAllChanges(lib) == S_OK); ICreateTypeLib2_Release(lib);
+    CHECK(LoadTypeLibEx(path, REGKIND_NONE, &tl) == S_OK && tl && ITypeLib_GetTypeInfo(tl, 0, &ti) == S_OK && ti); if (!ti) return;
+    VARIANT v, w; DISPPARAMS d = { &v, NULL, 1, 0 };
+    V_VT(&v) = VT_I4; V_I4(&v) = 1440; V_VT(&w) = VT_NULL;
+    CHECK(DispInvoke(&obj, ti, 1, DISPATCH_METHOD, &d, &w, NULL, NULL) == S_OK && V_VT(&w) == VT_I4 && V_I4(&w) == 1441 && V_I4(&v) == 1440);
+    CHECK(DispInvoke(&obj, ti, 1, DISPATCH_METHOD, &d, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 1441);
+    V_VT(&v) = VT_BOOL;   /* the method fails: the result is empty */
+    CHECK(DispInvoke(&obj, ti, 1, DISPATCH_METHOD, &d, &w, NULL, NULL) == DISP_E_EXCEPTION && V_VT(&w) == VT_EMPTY);
+    CHECK(DispInvoke(&obj, ti, 1, DISPATCH_METHOD, &d, NULL, NULL, NULL) == DISP_E_EXCEPTION);
+    ITypeInfo_Release(ti); ITypeLib_Release(tl); DeleteFileW(path);
+}
+
 /* ------------------------------------------------------------------ VARIANT */
 static VARIANT var; static BYTE rec_b[16];
 static void other_record(const char *w) { if (!strcmp(w, "GetSize") || !strcmp(w, "RecordClear")) { V_RECORD(&var) = rec_b; asked++; } }
@@ -1272,7 +1304,7 @@ int main(int argc, char **argv)
         { "safearray", safearray }, { "cells", cells }, { "variant", variant }, { "byref", byref },
         { "env", env }, { "rtlenv", rtlenv }, { "convert", convert }, { "expand", expand }, { "script", script }, { "setup", setup },
         { "patch", patch }, { "mapi", mapi }, { "trust", trust }, { "stretch", stretch }, { "decode", decode },
-        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "owner", owner }, { "conversion", conversion }, { "key", key },
+        { "raise", raise_ }, { "jump", jump }, { "threadend", threadend }, { "release", release }, { "full", full }, { "lookup", lookup }, { "owner", owner }, { "invoke", invoke }, { "conversion", conversion }, { "key", key },
         { "image", image }, { "codec", codec }, { "codecrace", codecrace } };
     setvbuf(stdout, NULL, _IONBF, 0);
     int ran = 0;

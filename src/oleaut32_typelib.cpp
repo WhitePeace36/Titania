@@ -1973,7 +1973,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             has_rv = true;
             vts[a] = VT_BYREF | VT_I4;
             /* review 110-2 F3: a DECIMAL fills the whole VARIANT */
-            if (r.vt == VT_VARIANT) { rv_variant = true; VARIANT *t = res ? res : &rv; tt_VariantInit(t); s.v.byref = t; }
+            if (r.vt == VT_VARIANT) { rv_variant = true; s.v.byref = &rv; }   /* *res can be one of the arguments: written after the call */
             else if (r.vt == VT_DECIMAL) { rv_vt = VT_DECIMAL; s.v.byref = &rv; }
             else if (r.vt == VT_RECORD) { rv_vt = VT_RECORD; s.v.byref = rv.rec.pvRecord; }
             else if (r.vt == VT_CARRAY || r.vt == VT_PTR || r.vt == VT_VOID || r.vt == VT_USERDEFINED) { hr = DISP_E_BADVARTYPE; break; }
@@ -2012,6 +2012,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             called = true;
             hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
         }
+        if (rv_variant) { if (res) *res = rv; else tt_VariantClear(&rv); }
         if (called && hr >= 0) {
             for (Slot &s : sl) {
                 if (!s.iface_wb) continue;
@@ -2044,14 +2045,13 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (out.scode < 0) {   /* the method failed: DISP_E_EXCEPTION with its error (and error object) */
                 fill_excepinfo(ei, out.scode);
                 if (!rv_variant) rv.vt = VT_EMPTY;
-                else if (!res) tt_VariantClear(&rv);
                 hr = DISP_E_EXCEPTION;
             } else if (has_rv && !rv_variant) {
                 if (rv_vt == VT_RECORD) { rv.rec.pRecInfo = (tt::IUnknown *)rv_rec; rv_rec = nullptr; }   /* the VARIANT owns both */
                 rv.vt = rv_vt;
                 if ((hr = automation_string(&rv)) < 0) tt_VariantClear(&rv);
                 else if (res) *res = rv; else tt_VariantClear(&rv);
-            } else if (rv_variant && !res) tt_VariantClear(&rv);
+            }
         } else if (hr >= 0) {
             if ((hr = automation_string(&out)) < 0) tt_VariantClear(&out);
             else if (res && rvt != VT_EMPTY) *res = out;
