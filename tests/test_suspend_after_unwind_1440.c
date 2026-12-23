@@ -1,8 +1,14 @@
-/* A thread whose exception was walked through the runtime's own frames can still be suspended, and so can a thread it starts.
+/* An exception that an API raises reaches the program's __except, and its thread can be suspended afterwards, as can a thread it
+ * starts.
  *
- * The walk reads the stack of host code. It ran into a page of the thread's stack that was not committed yet, and the fault
- * handler jumped out to the walk's guard with its signal mask: the suspend signal stayed blocked, SuspendThread waited for
- * ever (test_hunt5_boundary hung in it). Each thread starts at another depth of its stack, so some always meet that page. */
+ * x64: such an exception is walked through the runtime's own frames. The walk needed a page of the thread's stack that was not
+ * committed yet, and the fault handler gave the walk up instead of committing it (bug): half of all new threads never found their
+ * __except. It also left the walk with its own signal mask (bug): the suspend signal stayed blocked and SuspendThread waited for
+ * ever (test_hunt5_boundary hung in it). Each thread starts at another depth of its stack, so some always meet that page.
+ *
+ * What can fail without the repairs: test_except and the ways "the runtime raises" and "out of an APC" on x64; on both arches the way
+ * "a walk that faults" (a test hook) and test_moved. x86 walks no host frames to raise: the other parts pass there on every runtime,
+ * and "out of a callback" passes everywhere. They keep that so. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <rpc.h>
@@ -40,7 +46,9 @@ static void blocked(char out[32])
     CloseHandle(f);
 }
 
-static const char *const ways[] = { "an exception the runtime raises", "an exception out of a callback", "an exception out of an APC" };
+static DWORD (WINAPI *guard_test)(void *, void *, DWORD);   /* Titania's test hook: a walk of host frames that faults, then CODE is raised */
+#define WALK_FAULT 0x7E570006u
+static const char *const ways[] = { "an exception the runtime raises", "an exception out of a callback", "an exception out of an APC", "a walk that faults" };
 struct work { int way, depth; char before[32], after[32]; volatile LONG spinning, child_spinning, stop; HANDLE child; int caught; };
 
 static DWORD WINAPI child(void *p)
@@ -58,6 +66,7 @@ static __attribute__((noinline)) void go(struct work *k)
     if (k->way == 0) RpcRaiseException(CODE);
     if (k->way == 1) EnumSystemCodePagesW(code_page, CP_INSTALLED);
     if (k->way == 2) { QueueUserAPC(apc, GetCurrentThread(), 0); SleepEx(0, TRUE); }
+    if (k->way == 3) guard_test(NULL, (void *)(ULONG_PTR)CODE, WALK_FAULT);
 }
 static DWORD WINAPI worker(void *p)
 {
@@ -93,15 +102,164 @@ static void check_suspend(HANDLE th, const char *who, const struct work *k)
     CHECK(ResumeThread(th) == 1, "ResumeThread on %s", who);
 }
 
+/* ---- the program's frame handler finds the exception an API raises, on a new thread and at any depth of its stack ---- */
+struct tried { int api, depth; volatile LONG caught, unhandled; volatile DWORD code; };
+#ifdef __x86_64__
+int try_call(void (*fn)(struct tried *), struct tried *t);   /* 1: the handler ran */
+extern char try_call_land[];
+__asm__(".text\n.globl try_call\n.def try_call; .scl 2; .type 32; .endef\n.seh_proc try_call\ntry_call:\n"
+        "\tsubq $56, %rsp\n\t.seh_stackalloc 56\n\t.seh_endprologue\n\t.seh_handler try_handler, @except\n"
+        "\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, %rax\n\tmovq %rdx, %rcx\n\tcall *%rax\n\txorl %eax, %eax\n"
+        ".globl try_call_land\ntry_call_land:\n\taddq $56, %rsp\n\tretq\n.seh_endproc\n");
+__attribute__((used)) EXCEPTION_DISPOSITION try_handler(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    if (r->ExceptionFlags & 0x66) return ExceptionContinueSearch;
+    (*(struct tried **)((char *)frame + 32))->code = r->ExceptionCode;
+    RtlUnwindEx(frame, try_call_land, r, (void *)1, c, d->HistoryTable);
+    return ExceptionContinueSearch;
+}
+#else
+struct try_frame { struct try_frame *prev; void *handler; struct tried *t; jmp_buf jb; };
+static EXCEPTION_DISPOSITION __cdecl try_handler(EXCEPTION_RECORD *r, struct try_frame *f, CONTEXT *c, void *d)
+{
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 6) return ExceptionContinueSearch;
+    f->t->code = r->ExceptionCode;
+    RtlUnwind(f, NULL, r, 0);
+    longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int try_call(void (*fn)(struct tried *), struct tried *t)
+{
+    volatile int caught = 0;
+    volatile struct try_frame f;
+    f.prev = (struct try_frame *)__readfsdword(0); f.handler = try_handler; f.t = t;
+    __writefsdword(0, (DWORD)&f);
+    if (!setjmp(*(jmp_buf *)&f.jb)) fn(t); else caught = 1;
+    __writefsdword(0, (DWORD)f.prev);
+    return caught;
+}
+#endif
+#define TRY_CODE 0xE0001441u   /* (not the vectored handler's) */
+static const char *const apis[] = { "RpcRaiseException", "RtlRaiseStatus", "HeapAlloc(HEAP_GENERATE_EXCEPTIONS)", "SleepEx with an APC that raises" };   /* (the last: q1440.cb.SleepEx.apc.raise.try) */
+static void (WINAPI *raise_status)(LONG);
+static VOID CALLBACK try_apc(ULONG_PTR p) { (void)p; RaiseException(TRY_CODE, 0, 0, NULL); }
+static void call_api(struct tried *t)
+{
+    if (t->api == 0) RpcRaiseException((RPC_STATUS)TRY_CODE);
+    if (t->api == 1) raise_status((LONG)TRY_CODE);
+    if (t->api == 2) HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, (SIZE_T)-1 / 2);
+    if (t->api == 3) { QueueUserAPC(try_apc, GetCurrentThread(), 0); SleepEx(0, TRUE); }
+}
+static __thread struct tried *cur;
+static LONG WINAPI unhandled(EXCEPTION_POINTERS *ep) { cur->unhandled = 1; cur->code = ep->ExceptionRecord->ExceptionCode; ExitThread(1); }
+static DWORD WINAPI try_worker(void *p)
+{
+    struct tried *t = cur = p;
+    volatile char *room = alloca(t->depth);
+    for (int i = t->depth - 1; i >= 0; i -= 512) room[i] = 1;
+    t->caught = try_call(call_api, t);
+    return 0;
+}
+static void test_except(void)
+{
+    raise_status = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseStatus");
+    LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(unhandled);
+    for (int api = 0; api < 4; api++) {
+        int caught = 0, lost = 0;
+        for (int i = 0; i < 64; i++) {
+            struct tried t = { .api = api, .depth = 512 + i * 1024 };
+            HANDLE th = CreateThread(NULL, 0, try_worker, &t, 0, NULL);
+            WaitForSingleObject(th, INFINITE);
+            CloseHandle(th);
+            caught += t.caught && (api == 2 || t.code == TRY_CODE);
+            lost += t.unhandled;
+        }
+        CHECK(caught == 64 && !lost, "%s: __except caught %d of 64 exceptions, %d went unhandled", apis[api], caught, lost);
+    }
+    SetUnhandledExceptionFilter(old);
+}
+
+/* ---- SetThreadContext takes a thread out of a walk: the next fault of the thread is the program's (bug: it jumped to the walk's guard) ---- */
+static volatile LONG moved_stop, moved_loops, has_landed;
+static volatile ULONG_PTR moved_sp;
+static __thread jmp_buf fault_jmp;
+static __thread volatile LONG fault_armed;
+static LONG CALLBACK fault_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !fault_armed) return EXCEPTION_CONTINUE_SEARCH;
+    fault_armed = 0;
+    longjmp(fault_jmp, 1);
+}
+static void landed(void)
+{
+    static int *volatile bad = (int *)(ULONG_PTR)0x10;
+    has_landed = 1;
+    fault_armed = 1;
+    if (!setjmp(fault_jmp)) *bad = 1;
+    ExitThread(fault_armed ? 3 : 2);
+}
+static DWORD WINAPI walker(void *p)
+{
+    char room[0x4000];
+    (void)p;
+    moved_sp = (ULONG_PTR)room + 0x2000;
+    fault_armed = 0;
+    while (!moved_stop) {
+        if (!setjmp(jmp)) guard_test(NULL, (void *)(ULONG_PTR)CODE, WALK_FAULT);
+        InterlockedIncrement(&moved_loops);
+    }
+    return 1;
+}
+static void test_moved(void)
+{
+    void *h = AddVectoredExceptionHandler(1, fault_veh);
+    int n[4] = { 0 };
+    DWORD t0 = GetTickCount();
+    for (int i = 0; i < 400 && GetTickCount() - t0 < 1500; i++) {
+        CONTEXT c;
+        DWORD code = 0;
+        moved_stop = moved_loops = has_landed = 0;
+        HANDLE th = CreateThread(NULL, 0, walker, NULL, 0, NULL);
+        while (moved_loops < 3 + i % 7) SwitchToThread();
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_CONTROL;
+        CHECK(SuspendThread(th) == 0 && GetThreadContext(th, &c), "round %d: SuspendThread, GetThreadContext: %lu", i, GetLastError());
+        ULONG_PTR sp = (moved_sp & ~(ULONG_PTR)15) - sizeof(void *);
+        *(void **)sp = NULL;
+#ifdef __x86_64__
+        c.Rsp = sp; c.Rip = (ULONG_PTR)landed;
+#else
+        c.Esp = sp; c.Eip = (ULONG_PTR)landed;
+#endif
+        CHECK(SetThreadContext(th, &c), "round %d: SetThreadContext: %lu", i, GetLastError());
+        ResumeThread(th);
+        if (WaitForSingleObject(th, 50) != WAIT_OBJECT_0) moved_stop = 1;   /* (the context was not applied: it loops on) */
+        if (WaitForSingleObject(th, 10000) != WAIT_OBJECT_0) {
+            printf("FAIL line %d: round %d: the thread is gone after SetThreadContext\n", __LINE__, i);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        GetExitCodeThread(th, &code);
+        CloseHandle(th);
+        n[has_landed ? code == 2 ? 2 : 3 : code == 1 ? 1 : 0]++;   /* (landed and back in the loop: lost too) */
+    }
+    printf("  moved out of a walk: %d faults handled, %d contexts not applied, %d lost\n", n[2], n[1], n[0] + n[3]);
+    CHECK(n[2] > 0 && !n[0] && !n[3], "the fault after SetThreadContext: %d handled, %d lost", n[2], n[0] + n[3]);
+    RemoveVectoredExceptionHandler(h);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    guard_test = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    CHECK(guard_test, "no test hook");
+    if (!guard_test) return 1;
+    test_except();
     AddVectoredExceptionHandler(1, veh);
     sus_go = CreateEventA(NULL, FALSE, FALSE, NULL);
     sus_done = CreateEventA(NULL, FALSE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, suspender, NULL, 0, NULL));
-    for (int pass = 0; pass < 6; pass++) {   /* first the signals of all three ways: a hanging SuspendThread ends the test */
-        int way = pass % 3, changed = 0;
+    for (int pass = 0; pass < 8; pass++) {   /* first the signals of all ways: a hanging SuspendThread ends the test */
+        int way = pass % 4, changed = 0;
         for (int i = 0; i < 32; i++) {
             struct work k = { .way = way, .depth = 512 + i * 2048 };
             HANDLE th = CreateThread(NULL, 0, worker, &k, 0, NULL);
@@ -110,7 +268,7 @@ int main(void)
             if (strcmp(k.before, k.after)) {
                 if (!changed++) printf("  %s, depth %d: blocked signals %s before, %s after\n", ways[way], k.depth, k.before, k.after);
             }
-            if (pass >= 3) {
+            if (pass >= 4) {
                 check_suspend(th, "the thread", &k);
                 check_suspend(k.child, "a thread it started", &k);
             }
@@ -122,6 +280,7 @@ int main(void)
         }
         CHECK(!changed, "%s: %d of 32 threads block other signals than before", ways[way], changed);
     }
+    test_moved();
     if (!fails) printf("SUSPEND AFTER UNWIND OK\n");
     return fails != 0;
 }

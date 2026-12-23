@@ -1443,6 +1443,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
      * inside tt_thread_teardown can re-enter suspend_handler and park forever mid-teardown. */
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+    tt_unwind_guard = NULL;
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
     if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, 32768); }
@@ -1649,7 +1650,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
-    uintptr_t old_pc = UC_PC(ucv);
+    uintptr_t old_pc = UC_PC(ucv), old_sp = UC_SP(ucv);
     susp_ctx_lock(t);
     sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
     sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);
@@ -1672,6 +1673,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (dirty && !at_pe) {
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
+        /* (taken out of a walk of host frames: its guard is dead, the next fault must not jump there) */
+        if (UC_PC(ucv) != old_pc || UC_SP(ucv) != old_sp) tt_unwind_guard = NULL;
         /* a context written back with the program counter it was shown: the overflow is still to come */
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }

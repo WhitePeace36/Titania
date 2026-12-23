@@ -1869,9 +1869,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* #AC: no exception for 32-bit code on Windows (Wine's test: 0; 64-bit code gets one, seh.cpp): the flag goes off,
      * the access runs again */
     if (sig == SIGBUS && si->si_code == BUS_ADRALN && (g[REG_EFL] & 0x40000)) { g[REG_EFL] &= ~(greg_t)0x40000; return; }
-    /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
-     * memory faults only so SIGABRT is never swallowed by siglongjmp */
-    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    /* A walk of host frames met a wrong unwind table (process.cpp, seh_host_unwind.cpp); memory faults only so SIGABRT is
+     * never swallowed by siglongjmp. A protection fault may be its own next stack page or a guard page: those are opened
+     * first, below (bug: about half of all new threads lost their first exception across an API). */
+    bool walking = tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS);
+    if (walking && (in_fatal_crash || sig != SIGSEGV || si->si_code != SEGV_ACCERR)) tt_walk_fault_jump(uc);
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/in_host_code so a secondary
      * fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
@@ -1963,7 +1966,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * breakpoint or hook on an export ended the process as a crash in host code.) */
     bool image_trap = pe_thread && (sig == SIGTRAP || sig == SIGILL) &&
                       tt::with_module_by_addr_signal((void *)(pc - (sig == SIGTRAP && !single_step)), [](tt_module *m) { return m != nullptr; });
-    if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && !image_trap && in_host_code(pc))) {
+    if (!pe_thread || walking || (!chkstk_fault && !dbg_bp_trap && !image_trap && in_host_code(pc))) {
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
@@ -1976,6 +1979,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             if (host) return;
         }
         if (vm == 1) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (walking) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
         if (single_step && pe_thread) {
             g[REG_EFL] &= ~(greg_t)0x100;
@@ -2476,12 +2480,26 @@ static void guard_test_call(void *p)
     if (t->held) tt_nosuspend_leave();
 }
 static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return rec->ExceptionCode == *(DWORD *)ctx; }
+/* only == 0x7E570006 (tests/test_suspend_after_unwind_1440.c): a read of address 16 under a walk's guard, then the exception 'arg'.
+ * (A 32-bit raise walks no host frames; the guard does not save the signal mask, as those of seh.cpp.) */
+static __attribute__((noinline)) void test_walk_fault(DWORD code)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    if (sigsetjmp(jb, 0) == 0) {
+        tt_unwind_guard = &jb;
+        __asm__ volatile("movb 16, %%al" : : : "eax", "memory");
+    }
+    tt_unwind_guard = outer;
+    tt_RaiseException(code, 0, 0, NULL);
+}
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held || only == 0x7E570002 || only == 0x7E570004) {
+    if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        if (only == 0x7E570006) { test_walk_fault((DWORD)(uintptr_t)arg); return 0; }
         if (only == 0x7E570004) tt_test_lose_thread_data();
         if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
