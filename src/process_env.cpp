@@ -2386,9 +2386,11 @@ static void split_command_line(const char *cl)
 const char *tt_service_name;
 bool tt_session0;
 /* either order with peb_init(): it writes tt_session_id() itself */
+static void prefix_live_session0(void);
 void tt_session0_enter(void)
 {
     tt_session0 = true;
+    prefix_live_session0();
     if (tt_peb) { ULONG id = 0; memcpy(tt_peb + PEB_SessionId, &id, sizeof id); }
 #if !TT_64
     tt_peb64_store_u32(PEB64_SessionId, 0u);
@@ -3351,6 +3353,35 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     return r == 0;
 }
 
+/* prefix-live.lock. A process of the user's session holds it shared for life (flock). A service's or a system task's program
+ * (session 0) read-locks its first byte instead, which flock does not see: it keeps the prefix from being booted or swept
+ * again, but not the session open. Who asks takes the lock exclusively for a moment and read-locks byte 1 meanwhile, so
+ * that two who ask at once do not take each other for a program. (The kernel's list /proc/locks is never read: each look at
+ * it stops every file lock of the computer until it is done.) */
+static bool live_byte(int fd, int cmd, short type, off_t at)   /* F_OFD_GETLK: another one holds it */
+{
+    struct flock l = {};
+    l.l_type = type; l.l_whence = SEEK_SET; l.l_start = at; l.l_len = 1;
+    return !fcntl(fd, cmd, &l) && (cmd != F_OFD_GETLK || l.l_type != F_UNLCK);
+}
+bool tt_prefix_live_session0(int fd) { return live_byte(fd, F_OFD_GETLK, F_WRLCK, 0); }
+/* true: no program of the user's session; fd has the lock exclusively (tt_flock_close_ns, or downgrade it) */
+bool tt_prefix_live_try(int fd)
+{
+    live_byte(fd, F_OFD_SETLK, F_RDLCK, 1);
+    bool got;
+    for (int i = 0; !(got = !tt_flock_lock_ns(fd, LOCK_EX | LOCK_NB)) && i < 100; i++) {
+        if (live_byte(fd, F_OFD_GETLK, F_WRLCK, 1)) usleep(50);
+        else if (i) break;   /* (refused twice, and nobody else asks) */
+    }
+    if (!got) live_byte(fd, F_OFD_SETLK, F_UNLCK, 1);
+    return got;
+}
+/* a process of session 0 took the lock as a program at first: so it waits for a boot or a sweep of the prefix, too */
+static void prefix_live_session0(void)
+{
+    if (prefix_live_fd >= 0 && live_byte(prefix_live_fd, F_OFD_SETLK, F_RDLCK, 0)) flock(prefix_live_fd, LOCK_UN);
+}
 /* Acquired by CreateProcess children in main() before tt_spawn_publish_tid_early() wakes the parent,
  * guaranteeing overlap on prefix-live.lock even if the parent calls ExitProcess immediately. */
 void tt_prefix_live_hold_shared(void)
@@ -3381,8 +3412,9 @@ void tt_prefix_boot_pending_renames(void)
     int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
     prefix_live_fd = fd;
-    if (!tt_spawn_info && tt_flock_lock_ns(fd, LOCK_EX | LOCK_NB) == 0) {
-        pfr_execute_all_locked();
+    if (!tt_spawn_info && tt_prefix_live_try(fd)) {
+        if (!tt_prefix_live_session0(fd)) pfr_execute_all_locked();
+        live_byte(fd, F_OFD_SETLK, F_UNLCK, 1);
         tt_flock_eintr_blocked(fd, LOCK_SH);
         tt_nosuspend_leave();
     } else {

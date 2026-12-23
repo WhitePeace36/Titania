@@ -294,12 +294,12 @@ static void test_scm(void)
         CHECK(!QueryServiceConfig2W(bad, 9, buf, sizeof buf, &need)
               && GetLastError() == ERROR_INVALID_HANDLE && need == SENTINEL);
 
-        /* Level 11: valid 4-byte DWORD config level */
+        /* Level 11: one byte (Windows 11 26100, win-26100-q1440 own-tests/classified.tsv: need is 1 in both calls) */
         need = SENTINEL; SetLastError(0);
         CHECK(!QueryServiceConfig2W(svc, 11, NULL, 0, &need)
-              && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 4);
+              && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 1);
         need = SENTINEL;
-        CHECK(QueryServiceConfig2W(svc, 11, buf, 4, &need) && need == 4);
+        CHECK(QueryServiceConfig2W(svc, 11, buf, 4, &need) && need == 1);
         need = SENTINEL; SetLastError(0);
         CHECK(!QueryServiceConfig2W(bad, 11, buf, 4, &need)
               && GetLastError() == ERROR_INVALID_HANDLE && need == SENTINEL);

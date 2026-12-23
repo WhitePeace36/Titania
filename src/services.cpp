@@ -37,7 +37,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -431,7 +430,7 @@ constexpr size_t MAX_DRV_DIAG_LOGGED = 256;
 
 /* ---- installed services ---- */
 struct config { std::string name, display, binary, group, deps, account, description, sd /* hex, self-relative */, privileges /* ';'-separated */;
-                DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0;
+                DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 10000 /* Windows 26100: classified.tsv services.c:130 */, failflag = 0, sidtype = 0, prot = 0;
                 DWORD fail_reset = 0; std::string fail_reboot, fail_command, fail_actions /* "type,delay;" each */;   /* SERVICE_FAILURE_ACTIONS */
                 std::string triggers /* hex, as change_config2 packs them */; int node = -1 /* preferred NUMA node, -1: none */; };
 /* connected: the dispatcher called, also when the service has ended since (StartService succeeded then: bug, a service that
@@ -747,7 +746,8 @@ bool ctl_write(int fd, const std::string &s)
     }
     return true;
 }
-/* one control for the service process pid/start, its answer within ms milliseconds in all (bug: connect, send and answer had
+/* (109 ERROR_BROKEN_PIPE: the process ended before its answer; Windows 26100, run14 sweep146)
+ * one control for the service process pid/start, its answer within ms milliseconds in all (bug: connect, send and answer had
  * that time each): 0, or ERROR_SERVICE_REQUEST_TIMEOUT (documented for a service that does not answer in time; connect
  * waits too, when the queue of a service that does not run is full), or ERROR_SERVICE_CANNOT_ACCEPT_CTRL */
 DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char *tag, DWORD code, int ms, std::string *answer)
@@ -766,9 +766,17 @@ DWORD ctl_request(const std::string &name, DWORD pid, uint64_t start, const char
     }
     char req[32];
     snprintf(req, sizeof req, "%s\t%u\n", tag, (unsigned)code);
-    ok = ok && tt_hb_peer_ok(fd) &&   /* the dispatcher: a Titania process of ours */
-         ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
+    const bool reached = ok && tt_hb_peer_ok(fd);   /* the dispatcher: a Titania process of ours */
+    ok = reached && ctl_write(fd, req) && ctl_read_line(fd, answer, 64, left());
     close(fd);
+    if (reached && !ok && left()) {   /* the socket closed: the process that ends has a moment left to be gone */
+        status s; s.pid = pid; s.start = start; s.has_start = true;
+        const int pfd = pidfd_of(s);
+        pollfd p = { pfd, POLLIN, 0 };
+        const bool gone = pfd < 0 ? !alive(s) : tt_poll_eintr(&p, 1, std::min(left(), 1000)) > 0;
+        if (pfd >= 0) close(pfd);
+        if (gone) return 109 /* ERROR_BROKEN_PIPE */;
+    }
     return ok ? 0 : left() ? ERROR_SERVICE_CANNOT_ACCEPT_CTRL : ERROR_SERVICE_REQUEST_TIMEOUT;
 }
 
@@ -1513,7 +1521,8 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 2:                                                                                    /* SERVICE_FAILURE_ACTIONS */
         total = sizeof(failure_actions_) + acts.size() * sizeof(sc_action) + text_bytes(v.fail_reboot) + text_bytes(v.fail_command);
         break;
-    case 3: case 4: case 5: case 7: case 9: case 11: case 12: total = 4; break;                /* delayed auto-start, failure flag, SID type, preshutdown, preferred node, runlevel, launch protected */
+    case 3: case 4: case 5: case 7: case 9: case 12: total = 4; break;                         /* delayed auto-start, failure flag, SID type, preshutdown, preferred node, launch protected */
+    case 11: total = 1; break;                                                                 /* runlevel (Windows 26100: classified.tsv wave_937.c:299) */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
         size_t wn = 1, an = 1; std::string p = v.privileges; size_t a = 0;
         while (a < p.size()) {
@@ -1553,7 +1562,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 4: *(DWORD *)p = v.failflag; break;
     case 5: *(DWORD *)p = v.sidtype; break;
     case 7: *(DWORD *)p = v.preshutdown; break;
-    case 11: *(DWORD *)p = 0; break;
+    case 11: *p = 0; break;
     case 12: *(DWORD *)p = v.prot; break;
     case 8: { std::vector<BYTE> t = unpack_triggers(v.triggers, buf); memcpy(buf, t.data(), t.size()); break; }
     case 6: {
@@ -1643,7 +1652,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     case 1: if (ptr) in.description = text(ptr); break;
     case 2: {
         memcpy(&f, info, sizeof f);
-        if (f.actions && f.count > 1024 /* [MS-SCMR] 2.2.39 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (f.actions && f.count > 1024 /* [MS-SCMR] 2.2.39 */) { tt_set_last_error(1734 /* RPC_S_INVALID_BOUND: Windows 26100, run14 sweep146 */); return FALSE; }
         std::vector<sc_action> acts(f.actions ? f.count : 0);
         if (!acts.empty() && !tt_mem_readable(f.actions, acts.size() * sizeof(sc_action))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         if (!acts.empty()) memcpy(acts.data(), f.actions, acts.size() * sizeof(sc_action));
@@ -1692,7 +1701,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     case 6: c.privileges = in.privileges; break;
     case 7: c.preshutdown = num; break;
     case 8: c.triggers = in.triggers; break;
-    case 9: c.node = in.node; break;
+    case 9: if (in.node < 0 && c.node < 0) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND: nothing to delete */); return FALSE; } c.node = in.node; break;
     case 12: c.prot = num; break;
     }
     if (DWORD err = store_config(c, &old, level)) { tt_set_last_error(err); return FALSE; }
@@ -2185,49 +2194,27 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
     return true;
 }
 /* A program of the user's session that has not listed itself yet (it still loads, or is stopped): every such process
- * holds <run dir>/prefix-live.lock shared from its first steps on (process_env.cpp). /proc/locks names the holders; a
- * listed session-0 one is a service's helper and does not count. (Bug: only listed programs counted, so when one needed
- * over 3 s to load after the last one had ended, the session ended under it and its services were stopped:
- * tests/services.c uac-user, "the service that uac-setup started is not running", now and then.) */
+ * holds <run dir>/prefix-live.lock from its first steps on (process_env.cpp); a service's program does not. (Bug: only
+ * listed programs counted, so when one needed over 3 s to load after the last one had ended, the session ended under it and
+ * its services were stopped: tests/services.c uac-user, "the service that uac-setup started is not running", now and then.) */
 extern const char *tt_prefix_run_dir(void);
-extern bool tt_pid_alive(pid_t pid);
-static bool session_starting(const std::set<DWORD> &session0)
+extern bool tt_prefix_live_try(int fd);
+static bool session_starting(void)
 {
     const char *rd = tt_prefix_run_dir();
-    struct stat st;
-    if (!rd || !*rd || stat((std::string(rd) + "/prefix-live.lock").c_str(), &st)) return false;
-    FILE *f = fopen("/proc/locks", "re");
-    if (!f) return false;
-    bool found = false;
-    for (std::string l; !found && read_line(f, l);) {
-        int pid = 0; unsigned maj = 0, min = 0; unsigned long long ino = 0;
-        if (sscanf(l.c_str(), "%*s FLOCK %*s %*s %d %x:%x:%llu", &pid, &maj, &min, &ino) != 4 || ino != st.st_ino ||
-            maj != major(st.st_dev) || min != minor(st.st_dev)) continue;
-        tt_procinfo pi;
-        if (session0.count((DWORD)pid) || !tt_pid_alive(pid)) continue;   /* (a lock can outlive who took it: a forked child has it too) */
-        found = !tt_procinfo_of((DWORD)pid, pi) || pi.session;
-        /* not listed: a program that loads, or what a process of session 0 just started. "pid (name) state parent ..." */
-        std::string s = read_text("/proc/" + std::to_string(pid) + "/stat");
-        size_t p = s.rfind(')');
-        if (found && p != std::string::npos && p + 4 < s.size() && tt_procinfo_of((DWORD)atoi(s.c_str() + p + 4), pi) && !pi.session) found = false;
-    }
-    fclose(f);
-    return found;
+    const int fd = rd && *rd ? open((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
+    if (fd < 0) return false;
+    const bool none = tt_prefix_live_try(fd);
+    if (none) tt_flock_close_ns(fd);
+    else close(fd);
+    return !none;
 }
 /* a program of the user's session runs or starts: what services.exe, the svchost.exe hosts and explorer.exe live for */
-static std::set<DWORD> g_session0;   /* session 0 at the last look (one thread per host asks) */
 bool tt_services_session_alive(void)
 {
     DWORD ex = tt_services_explorer_pid();
-    std::set<DWORD> now;
-    bool runs = false;
-    for (const tt_procinfo &p : tt_proclist()) if (!p.session) now.insert(p.pid); else if (p.pid != (DWORD)getpid() && p.pid != ex) runs = true;
-    /* a process that ends leaves the list before it lets go of the lock (bug: a service that stopped when the session's end
-     * asked it to was a program that starts: the end was called off, and failure actions ran again) */
-    std::set<DWORD> session0 = now;
-    session0.merge(g_session0);
-    g_session0 = std::move(now);
-    return runs || session_starting(session0);
+    for (const tt_procinfo &p : tt_proclist()) if (p.session && p.pid != (DWORD)getpid() && p.pid != ex) return true;
+    return session_starting();
 }
 /* Failure actions (SERVICE_CONFIG_FAILURE_ACTIONS), run by services.exe as by Windows' SCM. A service has failed when its
  * process ends without having reported SERVICE_STOPPED, or, with SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, when it reports
@@ -2458,6 +2445,53 @@ void tt_services_process_start(void)
     for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
     start_explorer_host();
 }
+static bool runs_svchost(const std::string &cmd);
+/* What the service `name` depends on runs first, each started as by StartService, in the order of its list and with its own
+ * dependencies before it, by the SCM itself (Windows does not ask whether the caller may start them). 0; 1068: one does not
+ * run, or no member of a group after all were tried. What Titania runs no program for does not hold the service up. */
+static DWORD start_dependencies(const std::string &name, const std::string &deps)
+{
+    struct link { const std::string &name; link *up; };
+    static __thread link *chain;   /* the starts this one is part of: a member of a group can depend on that group */
+    for (link *l = chain; l; l = l->up) if (!strcasecmp(l->name.c_str(), name.c_str())) return 1059 /* ERROR_CIRCULAR_DEPENDENCY */;
+    const std::vector<std::string> list = dep_list(deps);
+    config c;
+    const bool was = tt_scm_system;
+    tt_scm_system = true;
+    link self = { name, chain };
+    chain = &self;
+    HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);
+    auto runs = [&](const std::string &d) {
+        config x;   /* not installed: a service of Windows that has no entry here, or (Windows: 1075) none at all */
+        if (find_builtin(d) < 0 && (!load_config(d, x) || is_driver_type(x.type) || runs_svchost(x.binary))) return true;
+        dir_watch w;
+        HANDLE h = open_service(scm, d, 0x14 /* SERVICE_START | SERVICE_QUERY_STATUS */);
+        bool ok = h && (start_service(h, {}) || tt_get_last_error() == ERROR_SERVICE_ALREADY_RUNNING);
+        if (h) tt_CloseServiceHandle(h);
+        if (!ok || find_builtin(d) >= 0) return ok;
+        status s;   /* as long as it reports progress: 30 s for a step */
+        DWORD step;
+        do { step = s.checkpoint; s = wait_status(w, d, 30000, [&](const status &x) { return x.state != SVC_START_PENDING || x.checkpoint != step; }); }
+        while (s.state == SVC_START_PENDING && s.checkpoint != step);
+        return s.state >= SVC_RUNNING;   /* (a paused one too) */
+    };
+    DWORD err = 0;
+    for (const std::string &d : list) {
+        bool ok = false, known = false;
+        if (d[0] != '+') ok = runs(d);
+        else {
+            for (const std_svc &b : builtins) if (b.group && !strcasecmp(b.group, d.c_str() + 1)) ok = b.running || ok;
+            for (const std::string &n : ok ? std::vector<std::string>() : installed())
+                if (load_config(n, c = {}) && !strcasecmp(c.group.c_str(), d.c_str() + 1)) { known = true; ok = (c.start != 4 && runs(n)) || ok; }
+            ok = ok || !known;   /* (a group without a member here is one of Windows' own: "NetworkProvider", "TDI") */
+        }
+        if (!ok) { TT_TRACE("StartService(%s): %s does not run\n", name.c_str(), d.c_str()); err = 1068 /* ERROR_SERVICE_DEPENDENCY_FAIL */; break; }
+    }
+    if (scm) tt_CloseServiceHandle(scm);
+    chain = self.up;
+    tt_scm_system = was;
+    return err;
+}
 static bool host_running(int b) { return !strcasecmp(builtins[b].name, "Schedule") && sched_running(); }
 static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 {
@@ -2494,6 +2528,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         return FALSE;
     }
     if (!(v.type & 0x30)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (DWORD err = v.deps.empty() ? 0 : start_dependencies(v.name, v.deps)) { tt_set_last_error(err); return FALSE; }
     status st; st.type = v.type;
     {   /* one start at a time, whichever process asks: the first one writes START_PENDING, the others see it (bug: two
          * callers both read "stopped" and ran the service twice) */
@@ -2684,7 +2719,7 @@ static std::vector<std::string> installed(void)
  * process starts a session through. Only installed Win32 services (CreateService: a .conf) are candidates, not the
  * standard ones (no process of their own) or drivers; an image that is svchost.exe is not run either (Titania's
  * svchost hosts no ServiceDll). A service in a dependency cycle (Windows: ERROR_CIRCULAR_DEPENDENCY) or whose dependency
- * failed or is not installed (ERROR_SERVICE_DEPENDENCY_FAIL / _DELETED) is not started. Started as StartService starts
+ * failed (ERROR_SERVICE_DEPENDENCY_FAIL) is not started. Started as StartService starts
  * a service (its process, token and lifetime: running until stopped). TITANIA_NO_AUTOSTART_SERVICES=1 turns it off. */
 enum { AS_NEW, AS_VISITING, AS_RUNNING, AS_FAILED };
 /* the program a service's command line runs is svchost.exe: its file name (quoted, or up to the first space), not a
@@ -2705,9 +2740,8 @@ static bool autostart(const std::string &name, std::map<std::string, int> &mark,
     config c;
     bool ok = load_config(name, c) && c.start != 4 && (c.type & 0x30) && !is_driver_type(c.type);
     for (const std::string &dep : ok ? dep_list(c.deps) : std::vector<std::string>()) {
-        /* shortcut: a group (+name) or a standard service counts as running (they have no process here), start them
-         * if a program ever needs one to be really up */
-        if (dep[0] != '+' && find_builtin(dep) < 0 && !(ok = autostart(dep, mark, scm))) break;
+        config x;   /* (groups and what is not installed: start_service) */
+        if (dep[0] != '+' && find_builtin(dep) < 0 && load_config(dep, x) && !(ok = autostart(dep, mark, scm))) break;
     }
     if (ok && read_status(c.name).state == SVC_STOPPED) {
         if (runs_svchost(c.binary)) ok = false;
@@ -2738,8 +2772,12 @@ void tt_services_autostart(bool delayed)
     HANDLE scm = open_scm(1 /* SC_MANAGER_CONNECT */);
     for (const std::string &n : scm ? installed() : std::vector<std::string>()) {
         config c;
+        /* no more once services.exe is gone: the session is over, nobody would stop them (bug: a host held up for longer than
+         * hosts_ended waits started the rest) */
+        if (!host_listed(-1)) break;
         if (load_config(n, c) && c.start == 2 && (c.delayed != 0) == delayed) autostart(n, mark, scm);
     }
+    if (!host_listed(-1)) shutdown_installed_services(tt_services_session_alive);   /* the one that it still started */
     if (scm) tt_CloseServiceHandle(scm);
     tt_scm_system = false;
 }
