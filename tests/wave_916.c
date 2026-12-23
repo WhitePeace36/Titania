@@ -129,8 +129,9 @@ static void test_dpi_and_pointer(void)
 {
     DWORD r1 = 0, r2 = 0;
     CHECK(run_self_child(L"--dpi 80000012", &r1), "child --dpi 80000012");
-    CHECK((r1 & 0x80000000u) && (r1 & 0x40000000u) && (r1 & 0x20000000u) && (r1 & 0x1FFFFFFFu) == 0,
-          "DPI 0x80000012 r1=0x%08lx", (unsigned long)r1);
+    /* valid and set, but the thread's context is not the value without its top bit (Windows 10.0.26100: this test's
+     * old line 132, both architectures: r1=0xc0000000) */
+    CHECK(r1 == 0xC0000000u, "DPI 0x80000012 r1=0x%08lx", (unsigned long)r1);
     CHECK(run_self_child(L"--dpi 0001ff11", &r2), "child --dpi 0001ff11");
     CHECK(!(r2 & 0x80000000u) && !(r2 & 0x40000000u) && (r2 & 0x1FFFFFFFu) == ERROR_INVALID_PARAMETER,
           "DPI 0x1ff11 r2=0x%08lx", (unsigned long)r2);

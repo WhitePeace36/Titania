@@ -109,9 +109,9 @@ static void test_ui(const char *exe)
     HANDLE a = CreateJobObjectW(NULL, NULL), b = CreateJobObjectW(NULL, NULL), c = CreateJobObjectW(NULL, NULL);
     CHECK(a && b && c, "jobs");
     if (!a || !b || !c) return;
-    /* 0x100 (UILIMIT_IME) is in the mask, 0x200 is not */
+    /* 0x100 (UILIMIT_IME) and 0x200 are in the mask (Windows 10.0.26100: this test's old line 114, both architectures) */
     CHECK(set_ui(a, 0x1FF) && get_ui(a) == 0x1FF, "ui 1FF %lu", GetLastError());
-    CHECK(!set_ui(a, 0x200) && GetLastError() == ERROR_INVALID_PARAMETER && get_ui(a) == 0x1FF, "ui 200 %lu", GetLastError());
+    CHECK(set_ui(a, 0x200) && GetLastError() == 0 && get_ui(a) == 0x200, "ui 200 %lu", GetLastError());
     CHECK(set_ui(a, 0) && get_ui(a) == 0, "ui 0");
 
     char cmd[MAX_PATH + 16];

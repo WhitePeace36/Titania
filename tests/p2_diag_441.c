@@ -79,9 +79,11 @@ static size_t append_svli(uint8_t *p, int64_t v)
     return 1 + append_uvli(p + 1, u);
 }
 
-/* Build a valid PA19 patch transforming old_data -> new_data using an uncompressed LZX block */
+/* Build a valid PA19 patch transforming old_data -> new_data using an uncompressed LZX block. valid false: the form this test
+ * had first, without the chunk's length and its E8 translation bit, with the size difference the wrong way round and another
+ * checksum */
 static size_t build_pa19_patch(uint8_t *out, const uint8_t *old_data, size_t old_len,
-                               const uint8_t *new_data, size_t new_len)
+                               const uint8_t *new_data, size_t new_len, bool valid)
 {
     uint8_t lzx[1024];
     memset(lzx, 0, sizeof lzx);
@@ -95,6 +97,12 @@ static size_t build_pa19_patch(uint8_t *out, const uint8_t *old_data, size_t old
     uint16_t w0 = (uint16_t)((3u << 13) | ((new_len >> 11) & 0x1FFFu));
     uint16_t w1 = (uint16_t)((new_len & 0x7FFu) << 5);
     size_t lp = 0;
+    if (valid) {   /* the chunk's length in bytes, then a 0 bit (no E8 translation) in front of the block header */
+        uint32_t bits = ((uint32_t)w0 << 16 | w1) >> 1;
+        w0 = (uint16_t)(bits >> 16); w1 = (uint16_t)bits;
+        size_t chunk = 4 + 12 + new_len + (new_len & 1);
+        lzx[lp++] = (uint8_t)chunk; lzx[lp++] = (uint8_t)(chunk >> 8);
+    }
     lzx[lp++] = (uint8_t)(w0 & 0xFF); lzx[lp++] = (uint8_t)(w0 >> 8);
     lzx[lp++] = (uint8_t)(w1 & 0xFF); lzx[lp++] = (uint8_t)(w1 >> 8);
     /* R0=1, R1=1, R2=1 (12 bytes LE) */
@@ -105,16 +113,16 @@ static size_t build_pa19_patch(uint8_t *out, const uint8_t *old_data, size_t old
 
     size_t pos = 0;
     memcpy(out + pos, "PA19", 4); pos += 4;
-    /* options: USE_LZX_A (1) | NO_REBASE (0x40000) | NO_TIMESTAMP (0x800000) */
-    uint32_t opts = 0x00000001u | 0x00040000u | 0x00800000u;
+    /* options: USE_LZX_A (1) | NO_REBASE (0x40000) | NO_TIMESTAMP (0x800000) (valid: and 0x400000, as Wine's patch) */
+    uint32_t opts = 0x00000001u | 0x00040000u | 0x00800000u | (valid ? 0x00400000u : 0);
     memcpy(out + pos, &opts, 4); pos += 4;
-    uint32_t ts = 1700000000u;
+    uint32_t ts = valid ? 0x5CBAA5C5u : 1700000000u;
     memcpy(out + pos, &ts, 4); pos += 4;
     pos += append_uvli(out + pos, new_len);
     uint32_t new_crc = test_crc32(0, new_data, new_len);
     memcpy(out + pos, &new_crc, 4); pos += 4;
     out[pos++] = 1; /* 1 input file */
-    pos += append_svli(out + pos, (int64_t)new_len - (int64_t)old_len);
+    pos += append_svli(out + pos, valid ? (int64_t)old_len - (int64_t)new_len : (int64_t)new_len - (int64_t)old_len);
     uint32_t old_crc = test_crc32(0, old_data, old_len);
     memcpy(out + pos, &old_crc, 4); pos += 4;
     out[pos++] = 0; /* 0 ignore ranges */
@@ -122,7 +130,7 @@ static size_t build_pa19_patch(uint8_t *out, const uint8_t *old_data, size_t old
     pos += append_uvli(out + pos, 0); /* unknown_count = 0 */
     pos += append_uvli(out + pos, lp); /* lzxd_input_size */
     memcpy(out + pos, lzx, lp); pos += lp;
-    uint32_t fix = crc32_zero_fixup(out, pos);
+    uint32_t fix = valid ? ~test_crc32(0, out, pos) : crc32_zero_fixup(out, pos);   /* the whole patch gives ~0; at first: 0 */
     memcpy(out + pos, &fix, 4); pos += 4;
     return pos;
 }
@@ -309,7 +317,8 @@ static void test_sxs(void)
     const WCHAR *id = L"Microsoft.VC90.CRT,processorArchitecture=\"x86\",publicKeyToken=\"1fc8b3b9a1e18e3b\",type=\"win32\",version=\"9.0.30729.6161\"";
     ISxsName *nm = NULL;
     CHECK(pName(&nm, NULL, 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == E_INVALIDARG, "CreateAssemblyNameObject(PARSE, NULL) fails");
-    CHECK(pName(&nm, NULL, 2 /* CANOF_SET_DEFAULT_VALUES */, NULL) == S_OK && nm != NULL, "CreateAssemblyNameObject(SET_DEFAULT, NULL) succeeds");
+    /* Windows 10.0.26100: this test's old line 312, both architectures */
+    CHECK(pName(&nm, NULL, 2 /* CANOF_SET_DEFAULT_VALUES */, NULL) == E_INVALIDARG && nm == NULL, "CreateAssemblyNameObject(SET_DEFAULT, NULL) fails");
     if (nm) { nm->vtbl->Release(nm); nm = NULL; }
     CHECK(pName(&nm, id, 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL) == S_OK && nm != NULL, "CreateAssemblyNameObject");
     if (nm) {
@@ -548,10 +557,39 @@ static void test_mspatcha(const char *tmp_dir)
     const BYTE old_bytes[] = "Old file content v1.0!";
     const BYTE new_bytes[] = "New patched content v2.0 with extra bytes!";
     BYTE patch[2048];
-    size_t patch_len = build_pa19_patch(patch, old_bytes, sizeof(old_bytes) - 1, new_bytes, sizeof(new_bytes) - 1);
-    CHECK(test_crc32(0, patch, patch_len) == 0, "PA19 test patch CRC32 == 0");
-
+    static const BYTE wine_new[] = {
+        0xf0, 0x9b, 0x50, 0x8e, 0xd9, 0x89, 0x50, 0x0d, 0x9c, 0xd6, 0x8a, 0xf9, 0x6e, 0xb9, 0xef, 0xee,
+        0x0f, 0x9c, 0xa6, 0xe1, 0x16, 0x54, 0x80, 0x55, 0x8b, 0x97, 0x65, 0x8d, 0x02, 0xa1, 0x85, 0xea,
+        0x51, 0x08, 0xd6, 0xe6, 0x0b, 0x19, 0x01, 0xf5, 0x7f, 0x9d, 0x63, 0x71, 0x58, 0x28, 0x33, 0x70,
+        0xa8, 0x93, 0xf8, 0x62, 0x5e, 0x56, 0x11, 0x47, 0x60, 0x22, 0x9e, 0x76, 0x26, 0x8c, 0xfc, 0x41,
+        0x97 };
+    static const BYTE wine_patch[] = {
+        0x50, 0x41, 0x31, 0x39, 0x01, 0x00, 0xc4, 0x00, 0xc5, 0xa5, 0xba, 0x5c, 0xc1, 0x48, 0x7f, 0x15,
+        0x2d, 0x01, 0x41, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xd4, 0x52, 0x00, 0x00, 0x30,
+        0x10, 0x04, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x9b,
+        0x50, 0x8e, 0xd9, 0x89, 0x50, 0x0d, 0x9c, 0xd6, 0x8a, 0xf9, 0x6e, 0xb9, 0xef, 0xee, 0x0f, 0x9c,
+        0xa6, 0xe1, 0x16, 0x54, 0x80, 0x55, 0x8b, 0x97, 0x65, 0x8d, 0x02, 0xa1, 0x85, 0xea, 0x51, 0x08,
+        0xd6, 0xe6, 0x0b, 0x19, 0x01, 0xf5, 0x7f, 0x9d, 0x63, 0x71, 0x58, 0x28, 0x33, 0x70, 0xa8, 0x93,
+        0xf8, 0x62, 0x5e, 0x56, 0x11, 0x47, 0x60, 0x22, 0x9e, 0x76, 0x26, 0x8c, 0xfc, 0x41, 0x97, 0x00,
+        0x0e, 0x73, 0xbf, 0xe4 };
     ULONG out_sz = 0;
+    /* the builder makes, byte for byte, a patch Windows 10.0.26100 applies (Wine mspatcha apply_patch.c
+     * patch_null_input_uncompressed, both architectures) */
+    size_t patch_len = build_pa19_patch(patch, NULL, 0, wine_new, sizeof wine_new, true);
+    CHECK(patch_len == sizeof wine_patch && !memcmp(patch, wine_patch, sizeof wine_patch), "the builder makes Wine's patch (%u bytes)", (unsigned)patch_len);
+    /* the form the test had is corrupt (its old lines 555, 561, 569, 585, 589, 599 and 600 on
+     * Windows 10.0.26100, both architectures) */
+    patch_len = build_pa19_patch(patch, old_bytes, sizeof(old_bytes) - 1, new_bytes, sizeof(new_bytes) - 1, false);
+    BYTE *none = NULL;
+    CHECK(test_crc32(0, patch, patch_len) == 0, "corrupt PA19 test patch CRC32 == 0");
+    CHECK(!pTestBuf(patch, (ULONG)patch_len, (BYTE *)old_bytes, sizeof(old_bytes) - 1, &out_sz, 0) && GetLastError() == 0xC00E4102u, "TestApplyPatch corrupt");
+    CHECK(!pApplyBuf(patch, (ULONG)patch_len, (BYTE *)old_bytes, sizeof(old_bytes) - 1, &none, 0, &out_sz, NULL, 0, NULL, NULL) &&
+          GetLastError() == 0xC00E4102u && !none, "ApplyPatch corrupt");
+    CHECK(!pTestBuf(patch, (ULONG)patch_len, (BYTE *)"wrong", 5, &out_sz, 0) && GetLastError() == 0xC00E4102u, "TestApplyPatch corrupt, wrong file");
+
+    patch_len = build_pa19_patch(patch, old_bytes, sizeof(old_bytes) - 1, new_bytes, sizeof(new_bytes) - 1, true);
+    CHECK(test_crc32(0, patch, patch_len) == 0xFFFFFFFFu, "PA19 test patch CRC32 == ~0");
+
     CHECK(pTestBuf(patch, (ULONG)patch_len, (BYTE *)old_bytes, sizeof(old_bytes) - 1, &out_sz, 0) &&
           out_sz == sizeof(new_bytes) - 1, "TestApplyPatchToFileByBuffers");
 

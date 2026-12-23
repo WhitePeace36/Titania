@@ -538,6 +538,10 @@ static void test_crypt_acquire_context(void)
 
         /* Explicit provider name + CRYPT_DEFAULT_CONTAINER_OPTIONAL */
         p = 0;
+        if (cases[i].type == 2) {   /* NTE_KEYSET_NOT_DEF (Windows 10.0.26100: this test's old line 541, both architectures) */
+            CHECK(!CryptAcquireContextW(&p, NULL, cases[i].name, 2, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && GetLastError() == 0x80090019 && !p,
+                  "CryptAcquireContextW(type=2, explicit, DEFAULT_CONTAINER_OPTIONAL) err=0x%08lx", (unsigned long)GetLastError());
+        } else
         CHECK(CryptAcquireContextW(&p, NULL, cases[i].name, cases[i].type, CRYPT_DEFAULT_CONTAINER_OPTIONAL) && p != 0,
               "CryptAcquireContextW(type=%lu, explicit, DEFAULT_CONTAINER_OPTIONAL) failed err=0x%08lx",
               (unsigned long)cases[i].type, (unsigned long)GetLastError());
