@@ -958,6 +958,15 @@ bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool
     return remote_fg;
 }
 
+/* test hook: 1: the next post waits (2) between the lookup of the window and its queue until the window's thread has ended; the state */
+static int late_post;
+int tt_xm_test_late_post(bool arm) { if (arm) __atomic_store_n(&late_post, 1, __ATOMIC_RELEASE); return __atomic_load_n(&late_post, __ATOMIC_ACQUIRE); }
+static __attribute__((noinline, cold)) void late_post_wait(tt_thread *t)
+{
+    __atomic_store_n(&late_post, 2, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3000 && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) != &dead_queue; i++) usleep(1000);
+    __atomic_store_n(&late_post, 0, __ATOMIC_RELEASE);
+}
 static uint64_t prefix_key(void);
 void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr *r, std::vector<uint8_t> *out, int sock, pid_t peer)
 {
@@ -1074,7 +1083,11 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         if (pointer_message(q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
         /* a timer procedure from another process is never called: the message is dropped (Windows ignores it) */
         if ((q->msg == WM_TIMER || q->msg == 0x0118 /* WM_SYSTIMER */) && post_lp) { cleanup_dde(); return; }
-        if (!queue_post_program(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */; }
+        if (__builtin_expect(late_post, 0)) late_post_wait(w->thread);
+        if (!queue_post_program(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) {   /* its queue is full, or the thread ended meanwhile, and its windows with it */
+            cleanup_dde();
+            r->status = tt_window_get(h) == w ? 1816 /* ERROR_NOT_ENOUGH_QUOTA */ : ERROR_INVALID_WINDOW_HANDLE;
+        }
         return;
     }
     case XM_NOTIFY: {

@@ -1,13 +1,15 @@
-/* Messages sent to another thread (wave 1440: T-B). Sleeps are counted (voluntary_ctxt_switches), not milliseconds.
+/* Messages sent to another thread (wave 1440: T-B, MSGQ-7). Sleeps are counted (voluntary_ctxt_switches), not milliseconds.
  *   (nothing)  inside one process: a sender sleeps once until it is answered (bug: it woke every 5 ms), and everything that ends
  *              its wait reaches it: the answer, ReplyMessage, a message sent to it, its timeout, a jump out of the window procedure,
  *              the window's end, the thread's end (ExitThread, TerminateThread, on a fiber), a suspended receiver
- *   xproc      the same to another process: its connection's thread woke every 20 ms; also a sender that gives up, and a killed process */
+ *   xproc      the same to another process: its connection's thread woke every 20 ms; also a sender that gives up, and a killed process
+ *   late       under TITANIA_TEST_HOOKS=1: PostMessage to another process's window whose thread is just ending: error 1400, not 1816 */
 #include <windows.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_hooks.h"
 
 static volatile LONG fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); InterlockedIncrement(&fails); } } while (0)
@@ -61,7 +63,7 @@ static int answering(DWORD pid, unsigned long long *sleeps)
 }
 
 /* ==== the receiver ==== */
-enum { M_SLEEP = WM_USER + 1, M_DESTROY, M_EXIT, M_PARK, M_OTHER_GOES, M_EXIT_LATER, M_REPLY, M_BACK, M_JUMP, M_FIBER, M_BACK_HERE, M_VALUE, M_COUNT, M_GO };
+enum { M_SLEEP = WM_USER + 1, M_DESTROY, M_EXIT, M_PARK, M_OTHER_GOES, M_EXIT_LATER, M_REPLY, M_BACK, M_JUMP, M_FIBER, M_BACK_HERE, M_VALUE, M_COUNT, M_LATE, M_GO };
 typedef struct {
     HWND h, h2;
     DWORD tid, in_time;
@@ -107,6 +109,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         Sleep((DWORD)w);
         if (answering(GetCurrentProcessId(), &b) != n || n < 1) return -1;
         return (LRESULT)(b - a);
+    }
+    case M_LATE: {
+        INT_PTR (WINAPI *hook)(int, HWND, const void *, UINT, void *, UINT, UINT_PTR, UINT_PTR) = (void *)GetProcAddress(GetModuleHandleW(L"user32"), "TitaniaXmTest");
+        if (hook) hook(17, NULL, NULL, 0, NULL, 0, 1, 0);
+        SetEvent(r->in);
+        for (int i = 0; hook && i < 3000 && hook(17, NULL, NULL, 0, NULL, 0, 0, 0) != 2; i++) Sleep(1);
+        PostQuitMessage(0);   /* the thread ends while the post is between the window and its queue */
+        return hook != NULL;
     }
     }
     return DefWindowProcW(h, m, w, l);
@@ -343,6 +353,18 @@ static void test_other(void)
     joined(t, "the process is killed");
     GONE(a.s, "the process is killed");
 }
+static void test_late(void)
+{
+    receiver r;
+    start(&r, FALSE);
+    SendNotifyMessageW(r.i->h, M_LATE, 0, 0);
+    CHECK(!WaitForSingleObject(r.in, 3000), "M_LATE");
+    SetLastError(0xDEAD);
+    BOOL ok = PostMessageW(r.i->h2, WM_USER, 0, 0);
+    DWORD e = GetLastError();
+    CHECK(!ok && e == ERROR_INVALID_WINDOW_HANDLE, "%d, error %lu", ok, e);
+    TerminateProcess(r.t, 0);
+}
 
 int main(int argc, char **argv)
 {
@@ -356,7 +378,10 @@ int main(int argc, char **argv)
     }
     sender_window = window();
     if (!strcmp(mode, "xproc")) test_other();
-    else {
+    else if (!strcmp(mode, "late")) {
+        if (!test_hooks_on()) { printf("FAIL: needs TITANIA_TEST_HOOKS=1\n"); return 1; }
+        test_late();
+    } else {
         test_here();
         test_pointer();
         test_end(M_EXIT, FALSE, 0);

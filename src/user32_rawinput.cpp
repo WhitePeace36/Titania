@@ -516,6 +516,7 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
         if (a && in) held = tt_session_shm_open((const char *)in);
         return a ? held >= 0 : 1;
     }
+    case 17: { extern int tt_xm_test_late_post(bool arm); return tt_xm_test_late_post(a != 0); }
     }
     return -1;
 }
