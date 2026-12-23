@@ -29,7 +29,8 @@ if [ -z "$TT_CORPUS_BOX" ]; then
     case ${1:-run} in -*|.*|*/*) echo "usage: TITANIA_PREFIX=dir gen/corpus.sh [run-name]   (see the head of this file)" >&2; exit 2 ;; esac
     P=$(realpath -e -- "${TITANIA_PREFIX:-/nonexistent}" 2>/dev/null)
     # never the user's own prefix, whatever HOME says and whatever path leads there, nor a folder it is in
-    for d in "$HOME" "$(getent passwd "$(id -u)" | cut -d: -f6)"; do
+    h=$(getent passwd "$(id -u)" | cut -d: -f6); [ -n "$h" ] || { echo "corpus.sh: getent passwd knows no home directory for uid $(id -u), so the default prefix is not known" >&2; exit 2; }
+    for d in "$HOME" "$h"; do
         d=$(realpath -m -- "$d/.local/share/titania/default")
         while [ "$P" -ef "${d:-/}" ] && P=; [ -n "$d" ]; do d=${d%/*}; done
     done

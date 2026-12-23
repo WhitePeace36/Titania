@@ -57,9 +57,11 @@ if [ -z "$TT_RUN_LOCKED" ]; then
     exit $rc
 fi
 # Scratch folders of scripts and runs that a time limit killed: prefixes of thousands of files (they filled a disk's metadata). An hour
-# old: a script started by hand may be at work beside this run
+# old: a script started by hand may be at work beside this run. Not those kept with KEEP=1, nor with a prefix in use
 left=$(grep -ohE '/[a-z0-9-]+\.XXXXXX' tests/*.sh | sort -u | sed 's|/||; s/X/?/g; s/^/-o -name /')
-set -f; find "$B" -maxdepth 1 -type d -mmin +60 \( -false $left \) -exec rm -rf {} +; set +f
+set -f; find "$B" -maxdepth 1 -type d -mmin +60 \( -false $left \) ! -exec test -e {}/.keep \; -exec sh -c 'for d; do
+    find "$d" -path "*/services/svchost.lock" 2>/dev/null | while IFS= read -r f; do flock -n "$f" true || echo in use; done | grep -q . ||
+        rm -rf "$d" 2>/dev/null || { chmod -R u+rwX "$d"; rm -rf "$d"; }; done' sh {} +; set +f
 nlog=0
 # SIGINT ignored on entry (a runner started with & by a non-interactive shell) reaches every test and cannot be
 # reset by a shell: the Ctrl+C and child exit code tests fail. Silent when all is well.
