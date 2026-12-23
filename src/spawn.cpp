@@ -1452,12 +1452,6 @@ static void process_finish(tt_object *o, bool from_monitor)
         TT_TRACE("child %d ended: exit code %#x (signal %d, core dumped %d)\n", (int)o->u.process.pid, code, si.si_status, (int)(si.si_code == CLD_DUMPED));
     else TT_TRACE("child %d ended: exit code %#x\n", (int)o->u.process.pid, code);
     jobs_process_exited(o, code);
-    /* its threads end before it does; the primary one with a code of its own if it ended first */
-    if (mt) {
-        const tt_spawn_shared *sh = o->u.process.shared;
-        rthread_signal(mt, __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : code);
-        tt_object_release(mt);
-    }
     tt_obj_lock(o);
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
     o->u.process.reaping = false;
@@ -1465,6 +1459,13 @@ static void process_finish(tt_object *o, bool from_monitor)
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    /* then its primary thread, with a code of its own if it ended first. Whoever sees the process ended finds the thread
+     * ended before this (tt_rthread_ended). The order is not recorded: question 130 for the next Windows run. */
+    if (mt) {
+        const tt_spawn_shared *sh = o->u.process.shared;
+        rthread_signal(mt, __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : code);
+        tt_object_release(mt);
+    }
     pending_rt_ops_clear(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }

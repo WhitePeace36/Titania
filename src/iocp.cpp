@@ -942,16 +942,17 @@ void inflight_end(pending *p)
  * (futex) moves when one is, for the waiters cancel_wait counts */
 uint32_t cancel_left, cancel_seq, cancel_waiters;
 }
-/* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
+/* TITANIA_TEST_IO_PAUSE=<ms>,<ms>,<ms>,<ms> + TITANIA_TEST_HOOKS=1: 0: a completer pauses before it publishes a completion,
  * 1: before it lets go of the object: the two moments the program's next call may fall into; 2: LockFileEx and a request
- * for the ring pause before they are waited for, and the last CloseHandle before it releases what the file holds */
+ * for the ring pause before they are waited for, and the last CloseHandle before it releases what the file holds;
+ * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp) */
 void tt_test_io_pause(int when)
 {
-    struct pause { int ms[3]; };
+    struct pause { int ms[4]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3]);
         return r;
     }();
     if (__builtin_expect(p.ms[when] > 0, 0)) usleep((useconds_t)p.ms[when] * 1000u);

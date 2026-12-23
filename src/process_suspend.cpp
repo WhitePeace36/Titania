@@ -2602,8 +2602,11 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     tt_teardown_exit_jmp = nullptr;
     /* the program's code on it is done. (Bug: the parent heard of it only at the end; a process that ended meanwhile
      * gave the thread its own exit code.) */
+    tt_nosuspend_enter();   /* (whoever stops the thread finds both or neither: tt_thread_terminated_at_exit keeps the code then) */
     tt_thread_end_self(t);
     tt_spawn_main_ending(t, t->exit_code);
+    tt_nosuspend_leave();
+    { extern void tt_test_io_pause(int when); tt_test_io_pause(3); }
     tt_dbg_thread_teardown(t);
     if (t->dr7) tt_dr_clear(t);
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);

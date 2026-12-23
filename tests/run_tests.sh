@@ -1025,7 +1025,7 @@ run "audio: no PipeWire server -> null endpoint" "null endpoint" \
 # a server that accepts the connection and never answers (bug: 4 s stall in the first MMDevAPI call, then
 # success with no devices and no log line): the null endpoint, at most ~2 s later than without a server
 # (started and ended by the test itself, once it listens: a signal right after the fork can be lost, and the wait for it took 600 s)
-run "audio: a PipeWire server that never answers -> null endpoint within the 2 s deadline" "HUNG SERVER OK" sh -c '
+run_serial "audio: a PipeWire server that never answers -> null endpoint within the 2 s deadline" "HUNG SERVER OK" sh -c '
     d=$(mktemp -d) || exit 1; python3 -I -c "import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(16); time.sleep(600)" "$d/sock" & p=$!
     i=0; until [ -S "$d/sock" ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done
     t0=$(date +%s%N); TITANIA_AUDIO=null ../titania audio.exe >/dev/null 2>&1; t1=$(date +%s%N)
@@ -3709,6 +3709,7 @@ if bwrap --dev-bind / / true 2>/dev/null; then
     run "test_fix_services_1440 on a full disk (CreateService, ChangeServiceConfig, SetServiceObjectSecurity: ERROR_DISK_FULL and nothing changed; services still start and stop)" "FIX SERVICES 1440 OK" sh ../../tests/fix_services_1440.sh disk
 else skip "test_fix_services_1440 on a full disk" "bwrap is missing or cannot make a namespace here"; fi
 run "test_thread_times_1440 (creation, exit and processor times and exit codes of ended threads, more than 4096 of them, of processes, their primary threads and threads opened by id)" "TEST_THREAD_TIMES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thread_times_1440.exe
+run "test_thread_times_1440 kept (a primary thread stopped by TerminateThread or ExitProcess on its way out keeps its exit code; TITANIA_TEST_IO_PAUSE hook)" "TEST_THREAD_TIMES_1440 KEPT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_IO_PAUSE=0,0,0,2000 ../titania test_thread_times_1440.exe kept
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

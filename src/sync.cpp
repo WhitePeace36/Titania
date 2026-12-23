@@ -3400,6 +3400,9 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
+    /* a thread stopped after it took its own times keeps its exit code: the creator of a primary thread has it already
+     * (bug: the program itself then read `code`) */
+    if (tt_thread_end_of(t)->cpu) code = t->exit_code;
     tt_thread_end_stamp(t, nullptr);
     if (!o) { t->exit_code = code; __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); return own; }
     olock(o);
