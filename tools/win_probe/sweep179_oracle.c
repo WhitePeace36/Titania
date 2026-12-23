@@ -120,8 +120,8 @@ static void grp_effect(int arg)
 }
 static void grp_inline(int arg)
 {
-    static const char *const cb[] = { "", "", "", "GetMetrics", "GetOverhangMetrics", "GetBreakConditions", "Draw" }; int s, q, c, a; (void)arg; if (!dw()) { INFO("setup", "no dwrite"); return; } c_other = &o_b;
-    for (s = 0; s < 2; s++) for (c = W_GETMETRICS; c <= W_DRAW; c++) for (q = 0; q < QS; q++) for (a = 0; a < ACTS; a++) {
+    static const char *const cb[] = { "", "", "", "GetMetrics", "GetOverhangMetrics", "GetBreakConditions", "Draw" }; int s, q, c, a; if (!dw()) { INFO("setup", "no dwrite"); return; } c_other = &o_b;
+    for (s = arg; s < 2; s++) for (c = W_GETMETRICS; c <= W_DRAW; c++) for (q = 0; q < QS; q++) for (a = 0; a < ACTS; a++) {
         void *l; char o[200], o2[200], ran[40]; HRESULT h2; LONGLONG r; DWORD x; int calls; if (s && (a == A_INLINE_OFF || c == W_BREAK)) continue; if (a == A_EFFECT_ELSE || a == A_FAMILY || (a == A_EFFECT_OFF && c != W_GETMETRICS)) continue;
         c_armed = 0; l = build(s, 0); c_l = l; c_act = A_NONE; c_left = 1000; c_armed = c; ask(q, l, o); calls = 1000 - c_left; c_armed = 0; rel(l); if (!calls) { if (a == A_NONE && CASE("%s.%s.%s.not_called", s ? "sign" : "inline", qn[q], cb[c])) { g_ret = 0; g_exc = 0; ROWST("-"); } continue; }
         if (!CASE("%s.%s.%s.%s", s ? "sign" : "inline", qn[q], cb[c], an[a])) continue;
@@ -129,5 +129,7 @@ static void grp_inline(int arg)
         g_ret = r; g_exc = x; { const char *w1 = a == A_NONE || x ? "-" : whose(q, s, a, o), *w2; char k1[30]; strcpy(k1, w1); w2 = a == A_NONE || x ? "-" : whose(q, s, a, o2); g_ret = r; g_exc = x; ROWST("nested=%s calls=%d; result %s: %s; asked again %08lX %s: %s", ran, calls, k1, o, h2, w2, o2); } rel(l);
     }
 }
+#ifndef Q_PART
 static const Group groups[] = { { "names", grp_names, 0, 0, 15000 }, { "callback", grp_inline, 0, 0, 25000 }, { "effect", grp_effect, 0, 0, 44000 } };
 int main(int argc, char **argv) { return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440dw"); }
+#endif

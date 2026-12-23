@@ -123,7 +123,7 @@ static DWORD run_tool(const WCHAR *cmd, char *out, int cap)     /* exit code of 
 {
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE }; WCHAR f[MAX_PATH], c[600]; STARTUPINFOW si; PROCESS_INFORMATION pi; DWORD code = 0xFFFF, n = 0; HANDLE h; int i; path_in(f, L"tool.out"); h = CreateFileW(f, GENERIC_READ | GENERIC_WRITE, 7, &sa, CREATE_ALWAYS, 0, NULL);
     wcscpy(c, cmd); memset(&si, 0, sizeof si); si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = h; out[0] = 0; if (!CreateProcessW(NULL, c, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { CloseHandle(h); return 0xFFFE; }
-    if (WaitForSingleObject(pi.hProcess, 8000)) TerminateProcess(pi.hProcess, 0xFFFD); WaitForSingleObject(pi.hProcess, 1000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); SetFilePointer(h, 0, NULL, FILE_BEGIN); ReadFile(h, out, (DWORD)cap - 1, &n, NULL); out[n] = 0; CloseHandle(h); for (i = 0; out[i]; i++) if ((BYTE)out[i] < 32) out[i] = ' '; return code;
+    if (WaitForSingleObject(pi.hProcess, 8000)) TerminateProcess(pi.hProcess, 0xFFFD); WaitForSingleObject(pi.hProcess, 1000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); SetFilePointer(h, 0, NULL, FILE_BEGIN); ReadFile(h, out, (DWORD)cap - 1, &n, NULL); out[n] = 0; CloseHandle(h); for (i = 0; i < (int)n; i++) if ((BYTE)out[i] < 32) out[i] = out[i] ? ' ' : '|'; return code;
 }
 static DWORD import_text(int regedit, const WCHAR *body, int n, const WCHAR *more, char *out, int cap)     /* body may hold a NUL */
 {
@@ -200,5 +200,7 @@ static void grp_front(int arg)
         CALL(CoAllowSetForegroundWindow(u, r ? (void *)(ULONG_PTR)1 : NULL)); if (o == 4 || o == 5) ROWST("GetInterfaceFromGlobal=%08lX is_proxy=%d AllowForegroundTransfer calls=%d", h, u != (IUnknown *)&g_p, g_fg); else ROWST("AllowForegroundTransfer calls=%d reserved=%s; asked for%s; refs=%ld,%ld", g_fg, !g_fg ? "-" : g_res ? "1" : "NULL", g_iids[0] ? g_iids : " nothing", g_p.refs, g_f.refs); NEXT_PROCESS();
     }
 }
+#ifndef Q_PART
 static const Group groups[] = { { "cell", grp_cell, 0, 0, 15000 }, { "begin", grp_begin, 0, 0, 10000 }, { "patch", grp_patch, 0, 0, 8000 }, { "front", grp_front, 0, 0, 15000 }, { "import", grp_import, 0, 0, 25000 }, { "root", grp_root, 0, 0, 44000 } };
 int main(int argc, char **argv) { (void)guarded; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440cells"); }
+#endif
