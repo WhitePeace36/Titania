@@ -49,7 +49,8 @@
   `MapVirtualKey(Ex)`, `VkKeyScan(Ex)` and `LoadKeyboardLayout` use the same tables; without a
   compositor the keymap comes from `XKB_DEFAULT_*`. Scancodes are exact. Generic and left/right
   modifier states, `WM_SYSKEY*` for Alt, Caps/Num Lock from the compositor's locked modifiers,
-  and key repeat from `wl_keyboard.repeat_info` via a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`).
+  and key repeat from `wl_keyboard.repeat_info` via a timerfd are all handled. The pointer uses `axis_value120` (1:1 with `WHEEL_DELTA`);
+  the wheel goes to the window under the pointer (`wheel_target`), and `DefWindowProc` hands it to the parent.
   **Raw input** (`WM_INPUT`) comes from `zwp_relative_pointer` unaccelerated deltas. Registrations
   are kept per usage (`GetRegisteredRawInputDevices`), each with its own target; `RIDEV_NOLEGACY`
   drops the legacy mouse/keyboard messages, `RIDEV_DEVNOTIFY` posts `WM_INPUT_DEVICE_CHANGE`

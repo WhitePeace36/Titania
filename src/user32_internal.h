@@ -346,6 +346,7 @@ alignas(8) extern POINT cursor_pos;
 extern pthread_mutex_t input_state_lock;   /* leaf lock for cursor_pos, vcur_x/y, clip_rect/active, pointer_locked/lock_from_warp/pointer_window; NEVER held across tt_wl_* */
 extern struct tt_msgq dead_queue;
 tt_window *deepest_child(tt_window *w, POINT pt);
+tt_window *wheel_target(tt_window *w, POINT pt, tt_window *focus, bool *under);
 bool on_window(tt_window *c, POINT p);
 void descendants(HWND parent, std::vector<HWND> &out);
 BOOL destroy_window(tt_window *w, destroy_how how);

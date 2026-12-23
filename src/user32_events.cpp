@@ -285,7 +285,7 @@ static constexpr bool def_wndproc_is_handled(UINT m)
     case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
     case 0x010D: case 0x010E: case 0x010F: case WM_SYSCOMMAND:
     case 0x0132: case 0x0133: case 0x0134: case 0x0135: case 0x0136: case 0x0137: case 0x0138:
-    case WM_RBUTTONUP: case 0x020C: case 0x0240: case 0x024B:
+    case WM_RBUTTONUP: case WM_MOUSEWHEEL: case 0x020C: case WM_MOUSEHWHEEL: case 0x0240: case 0x024B:
     case 0x0281: case 0x0282: case 0x0283: case 0x0285: case 0x0286: case 0x0290: case 0x0291:
     case 0x0317: case 0x0319:
         return true;
@@ -513,6 +513,10 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         return 0;
     }
     case WM_NCACTIVATE: return TRUE;
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {   /* up to the first window that scrolls */
+        tt_window *w = tt_window_get(h);
+        return w && tt_is_child(w) && w->parent ? send_message(w->parent, m, wp, lp) : 0;
+    }
     case WM_MOUSEACTIVATE_: {
         /* a child lets its parent decide; WS_EX_NOACTIVATE top-levels and caption clicks do not activate */
         if (w && (tt_is_child(w)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
@@ -1904,10 +1908,13 @@ static void pointer_axis(tt_window *w, bool horizontal, int value120)
     if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, p, (WORD)value120)) return;
     if (w && !raw_nolegacy(raw_mouse_rt) && tt_xembed_route_mouse(w->hwnd, p, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
                                                                   mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), false)) return;
-    tt_window *t = tt_window_get(focus_hwnd); if (!t) t = w;
-    if (!t || raw_nolegacy(raw_mouse_rt)) return;
+    if (raw_nolegacy(raw_mouse_rt)) return;
+    bool under;   /* (the program moved the pointer off w, which a locked or hidden one allows: the focus window) */
+    tt_window *t = wheel_target(w && on_window(w, p) && !tt_window_is_click_through(w) ? w : NULL, p, tt_window_get(focus_hwnd), &under);
+    if (!t) t = w;
+    if (!t) return;
     LPARAM lp = (LPARAM)(((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF));   /* wheel uses screen coords */
-    queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp);
+    queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp, under);
 }
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
 {

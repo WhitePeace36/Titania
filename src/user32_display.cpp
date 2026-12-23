@@ -2748,6 +2748,9 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         }
         return TRUE;
     }
+    case 0x201C: /* SPI_GETMOUSEWHEELROUTING */
+        if (b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return spi_get_const(2 /* MOUSEWHEEL_ROUTING_MOUSE_POS */);
     case 0x104E:
         if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(BOOL *)p = FALSE;
