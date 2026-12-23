@@ -451,6 +451,12 @@ static DWORD WINAPI enable_null_out(void *p)
     return 0;
 }
 
+static DWORD WINAPI enable_bad_out(void *p)
+{
+    CHECK(RAISES_AV(((PFN_EnableProf)p)(GetCurrentThread(), 0, 0, (HANDLE *)0x1234)), "Enable bad out ptr");
+    return 0;
+}
+
 static void test_thread_profiling(void)
 {
     printf("5. Thread Profiling (Enable/Disable/Query/Read + LastError preservation)\n");
@@ -475,7 +481,10 @@ static void test_thread_profiling(void)
     HANDLE hNullOut = CreateThread(NULL, 0, enable_null_out, (void *)pEn, 0, NULL);
     CHECK(hNullOut && WaitForSingleObject(hNullOut, 20000) == WAIT_OBJECT_0, "Enable NULL out thread");
     CloseHandle(hNullOut);
-    CHECK(pEn(GetCurrentThread(), 0, 0, (HANDLE *)0x1234) == ERROR_NOACCESS, "Enable bad out ptr");
+    /* q1440.proflines.Enable.output_1234h: EXC:C0000005 */
+    HANDLE hBadOut = CreateThread(NULL, 0, enable_bad_out, (void *)pEn, 0, NULL);
+    CHECK(hBadOut && WaitForSingleObject(hBadOut, 20000) == WAIT_OBJECT_0, "Enable bad out ptr thread");
+    CloseHandle(hBadOut);
     CHECK(pEn(GetCurrentProcess(), 0, 0, &hProf) == ERROR_INVALID_HANDLE, "Enable process handle");
     CHECK(pQry(GetCurrentThread(), NULL) == ERROR_NOACCESS, "Query NULL");
     CHECK(pQry(GetCurrentThread(), (BOOLEAN *)0x1234) == ERROR_NOACCESS, "Query bad ptr");
