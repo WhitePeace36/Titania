@@ -178,15 +178,17 @@ for f in '^hello ' 'fh3 noexcept|XMA2' 'exit code\)$|loop{' 'fh3|loop{' '^cxx.*\
 done
 
 # 3f. tests/sandbox.sh: only the -w directory of the host is writable, the private ones are empty, no network, no buses, no
-# compositor, no core dumps, the exit code comes back, what is left behind ends (the sleep would hold this pipe for 60 s). The same where a
-# user may not mount (bwrap's own tmpfs) and without /run/user/<uid> (a container)
-b=$PWD/${TITANIA_TEST_BUILD:-build}
+# compositor, no core dumps, the exit code comes back, what is left behind ends (the sleep would hold this pipe
+# for 60 s). The same where a user may not mount (bwrap's own tmpfs) and without /run/user/<uid> (a container)
+b=/mnt; net=$(readlink /proc/self/ns/net)   # (an empty tmpfs over /mnt: the directory that stays writable)
 mkdir -p "$D/nomount"; printf '#!/bin/sh\nexit 1\n' >"$D/nomount/unshare"; chmod +x "$D/nomount/unshare"
 sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
     n=$1; shift
-    out=$(WAYLAND_DISPLAY=w WAYLAND_SOCKET=9 timeout -k 2 20 "$@" tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
-        awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev
-        sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7'); rc=$?
+    out=$(WAYLAND_DISPLAY=w WAYLAND_SOCKET=9 timeout -k 2 20 bwrap --dev-bind / / --tmpfs "$b" "$@" tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
+        awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; [ "$(readlink /proc/self/ns/net)" != "$1" ] || echo "the network of the host"
+        # (the kernel puts the second kind into every new network)
+        sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -vxE "tunl0|sit0|ip6tnl0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|ip6gre0"
+        sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7' sh "$net"); rc=$?
     ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'
     ck "sandbox.sh$n: private, empty, read-only but for -w, no network" '[ "$out" = "rw $b
 lo
@@ -196,10 +198,14 @@ sandboxed "" sh
 sandboxed " (no mount)" env "PATH=$D/nomount:$PATH" sh
 sandboxed " (no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user sh
 sandboxed " (no mount, no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user --setenv PATH "$D/nomount:$PATH" sh
-for w in "" relative "/a b" /tmp/x; do
+ln -s "$HOME" "$D/home"
+for w in "" relative "/a b" /tmp/x / // "$HOME" /run /run/user /dev //tmp "$PWD" "${PWD%/*}" "$PWD/tests" "$PWD/src" "$PWD/build/../src" "$b/../.." /no-such-directory "$D/home" /proc/self/cwd; do
     timeout -k 2 5 sh tests/sandbox.sh -w ${w:+"$w"} 2>"$D/w-err"; rc=$?
     ck "sandbox.sh -w '$w': refused with its message" '[ $rc = 125 ] && grep -qF "sandbox.sh: -w '"'$w'"':" "$D/w-err"' || cat "$D/w-err"
 done
+cp "$D/nomount/unshare" "$D/nomount/bwrap"   # (without mounts of its own, which would hide this /tmp)
+PATH=$D/nomount:$PATH timeout -k 2 5 sh tests/sandbox.sh true; rc=$?
+ck "sandbox.sh: a sandbox that cannot be made is 125, not the command's exit code" '[ $rc = 125 ]'
 # 3g. A test that ends by a signal leaves no core dump (bug: 5 s for each of them, 25 s in one test)
 ck "run_tests.sh: tests start without core dumps" '[ "$(prlimit --core=unlimited: sh -c "$(grep "^prlimit --pid" tests/run_tests.sh)
     exec prlimit --core -o SOFT --noheadings" | tr -d " ")" = 1 ]'
