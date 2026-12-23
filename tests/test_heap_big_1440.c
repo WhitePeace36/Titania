@@ -6,6 +6,10 @@
  * 2. HEAP_ZERO_MEMORY and GMEM_ZEROINIT do not touch pages that are zero already (R12), and all that is new is zero
  * 3. no other block comes to lie behind a big one: making that smaller took its memory away
  * 4. a program may write-protect the page on which its block starts (HF-1). (Last: its failure is a crash)
+ * Run as "kept" (TITANIA_TEST_HOOKS=1), what the heap keeps of freed memory:
+ * 5. a program that frees and allocates the same large blocks in turn has no page faults for them (HEAP-RET-2); what is kept is
+ *    zero where it has to be, can be written, cannot be read while it is free, and goes before the address space is full
+ * 6. a thread that frees and allocates one of 16 KB to 1 MB takes no lock (SCALE-6), and the freed one is a free block for all calls
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -208,9 +212,179 @@ static void test_protected(DWORD protect)
     CHECK(HeapFree(h, 0, a) && HeapDestroy(h), "the end");
 }
 
-int main(void)
+/* ---- 5. */
+static DWORD faults(void)
+{
+    PROCESS_MEMORY_COUNTERS pmc = { sizeof pmc };
+    CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc), "GetProcessMemoryInfo");
+    return pmc.PageFaultCount;
+}
+static SIZE_T committed(void)
+{
+    MEMORY_BASIC_INFORMATION m;
+    SIZE_T n = 0;
+    for (BYTE *a = NULL; VirtualQuery(a, &m, sizeof m); a = (BYTE *)m.BaseAddress + m.RegionSize) {
+        if (m.State == MEM_COMMIT && m.Type == MEM_PRIVATE) n += m.RegionSize;
+        if ((BYTE *)m.BaseAddress + m.RegionSize < a) break;
+    }
+    return n;
+}
+static void test_rounds(HANDLE h, const char *name, SIZE_T size, int count)
+{
+    BYTE *p[64];
+    DWORD first = 0;
+    for (int r = 0; r < 10; r++) {
+        if (r == 2) first = faults();
+        for (int i = 0; i < count; i++) {
+            CHECK((p[i] = HeapAlloc(h, 0, size)) != NULL, "HeapAlloc");
+            if (!p[i]) return;
+            for (SIZE_T k = 0; k < size; k += 4096) p[i][k] = 1;
+        }
+        for (int i = 0; i < count; i++) CHECK(HeapFree(h, 0, p[i]), "HeapFree");
+    }
+    first = faults() - first;
+    CHECK(first <= 8 * count * (size >> 12) / 8, "%s: 8 rounds with %d blocks of %u KB took %lu page faults", name, count, (unsigned)(size >> 10), first);
+}
+static void test_used_again(HANDLE h, const char *name)
+{
+    DWORD was;
+    for (int k = 0; k < 4; k++) {
+        const SIZE_T n = 2 * MB;
+        BYTE *p = HeapAlloc(h, 0, n);
+        CHECK(p != NULL, "HeapAlloc");
+        memset(p, 0xAA, n);
+        BYTE *page = (BYTE *)(((ULONG_PTR)p + MB) & ~(ULONG_PTR)0xFFF);
+        CHECK(VirtualProtect(page, 4096, PAGE_READONLY, &was), "VirtualProtect");
+        CHECK(HeapFree(h, 0, p), "HeapFree");
+        CHECK(IsBadReadPtr(p, 1) && IsBadReadPtr(page, 1), "%s: a freed block of 2 MB can be read", name);
+        SetLastError(0);
+        CHECK(!HeapFree(h, 0, p) && GetLastError() == ERROR_NOACCESS, "%s: freed twice (%lu)", name, GetLastError());
+        BYTE *q = HeapAlloc(h, k == 0 ? HEAP_ZERO_MEMORY : 0, n - 0x8000);
+        CHECK(q != NULL, "HeapAlloc");
+        if (k == 0) CHECK(is_all(q, 0, n - 0x8000, 0), "%s: HEAP_ZERO_MEMORY", name);
+        memset(q, 0xBB, n - 0x8000);
+        SIZE_T from = n - 0x8000;
+        if (k == 2) { from = MB + 100; CHECK(HeapReAlloc(h, 0, q, from) == q, "made smaller"); }
+        q = HeapReAlloc(h, HEAP_ZERO_MEMORY, q, k == 3 ? 3 * MB : n);
+        CHECK(q && is_all(q, 0, from, 0xBB) && is_all(q, from, k == 3 ? 3 * MB : n, 0), "%s: HeapReAlloc(HEAP_ZERO_MEMORY), case %d", name, k);
+        CHECK(HeapFree(h, 0, q) && HeapValidate(h, 0, NULL), "%s: the heap, case %d", name, k);
+    }
+}
+/* a 32-bit program that has used up its address space gets the room of blocks it freed */
+static void test_no_room(HANDLE h, const char *name)
+{
+    static void *hold[8192];
+    BYTE *p[4];
+    void *v[4];
+    int n = 0, got = 0;
+    if (sizeof(void *) == 8) return;
+    for (int i = 0; i < 4; i++) CHECK((p[i] = HeapAlloc(h, 0, 3 * MB)) != NULL, "HeapAlloc");
+    for (SIZE_T size = 512 * MB; size >= 65536; size /= 2)
+        while (n < 8192 && (hold[n] = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS))) n++;
+    for (int i = 0; i < 4; i++) CHECK(HeapFree(h, 0, p[i]), "HeapFree");
+    while (got < 4 && (v[got] = VirtualAlloc(NULL, 3 * MB, MEM_RESERVE, PAGE_NOACCESS))) got++;
+    for (int i = 0; i < got; i++) VirtualFree(v[i], 0, MEM_RELEASE);
+    while (n) VirtualFree(hold[--n], 0, MEM_RELEASE);
+    CHECK(got == 4, "%s: only %d times room for 3 MB after four blocks of 3 MB were freed", name, got);
+}
+
+/* ---- 6. */
+static LONGLONG (WINAPI *p_test)(HANDLE, int);
+static HANDLE g_step[2];
+static BYTE *g_ours;
+static DWORD WINAPI keeps_one(void *h)   /* has freed a block and waits */
+{
+    g_ours = HeapAlloc(h, 0, 40000);
+    CHECK(g_ours && HeapFree(h, 0, g_ours), "HeapFree");
+    SetEvent(g_step[0]);
+    WaitForSingleObject(g_step[1], INFINITE);
+    return 0;
+}
+static int busy_blocks(HANDLE h, const void *p)
+{
+    PROCESS_HEAP_ENTRY e = { 0 };
+    int n = 0;
+    while (HeapWalk(h, &e)) n += (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) && e.lpData == p;
+    CHECK(GetLastError() == ERROR_NO_MORE_ITEMS, "HeapWalk: %lu", GetLastError());
+    return n;
+}
+static void test_pairs(HANDLE h, const char *name)
+{
+    static const SIZE_T sizes[] = { 17000, 40000, 300000, 1000000 / (sizeof(void *) == 8 ? 1 : 2) };
+    for (int i = 0; i < 4; i++) {
+        const SIZE_T n = sizes[i];
+        int bad = 0;
+        CHECK(HeapFree(h, 0, HeapAlloc(h, 0, n)), "HeapFree");
+        LONGLONG before = p_test(h, 3);
+        for (int k = 0; k < 1000; k++) {
+            BYTE *p = HeapAlloc(h, k % 100 ? 0 : HEAP_ZERO_MEMORY, n);
+            bad += !p || HeapSize(h, 0, p) != n || (k % 100 == 0 && !is_all(p, 0, n, 0));
+            if (p) { p[0] = p[n / 2] = p[n - 1] = 0x33; bad += !HeapFree(h, 0, p); }
+        }
+        LONGLONG took = p_test(h, 3) - before;
+        CHECK(before >= 0 && took <= 2, "%s: 1000 pairs of %u bytes took the lock %lld times", name, (unsigned)n, took);
+        CHECK(!bad, "%s: %d bad blocks of %u bytes", name, bad, (unsigned)n);
+    }
+    /* freed: no block for any call, and room for the one before it */
+    BYTE *a = HeapAlloc(h, 0, 40000), *b = HeapAlloc(h, 0, 40000), *held[64];
+    int n = 0;
+    for (; n < 64 && a && b && (b < a || b - a > 40100); n++) { held[n] = a; a = b; b = HeapAlloc(h, 0, 40000); }   /* (the first ones may lie anywhere) */
+    CHECK(a && b > a && b - a < 40100, "%s: no neighbours", name);
+    CHECK(HeapFree(h, 0, b), "HeapFree");
+    SetLastError(0);
+    CHECK(!HeapFree(h, 0, b) && GetLastError() == ERROR_INVALID_PARAMETER, "%s: freed twice (%lu)", name, GetLastError());
+    CHECK(!HeapValidate(h, 0, b) && HeapValidate(h, 0, a) && HeapValidate(h, 0, NULL), "%s: HeapValidate", name);
+    CHECK(HeapReAlloc(h, HEAP_REALLOC_IN_PLACE_ONLY, a, 70000) == a && HeapSize(h, 0, a) == 70000, "%s: does not grow into the freed block after it", name);
+    CHECK(HeapFree(h, 0, a), "HeapFree");
+    while (n) CHECK(HeapFree(h, 0, held[--n]), "HeapFree");
+    CHECK(!busy_blocks(h, a) && HeapValidate(h, 0, NULL), "%s: HeapWalk", name);
+
+    /* freed on another thread, which is still there */
+    HANDLE t = CreateThread(NULL, 0, keeps_one, h, 0, NULL);
+    WaitForSingleObject(g_step[0], INFINITE);
+    CHECK(HeapValidate(h, 0, NULL) && !HeapValidate(h, 0, g_ours) && !busy_blocks(h, g_ours), "%s: a block that another thread freed", name);
+    SetEvent(g_step[1]);
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(HeapValidate(h, 0, NULL), "%s: after the end of that thread", name);
+}
+/* a heap goes while blocks of it are kept, and another one is made in its place */
+static void test_heap_gone(void)
+{
+    for (int i = 0; i < 20; i++) {
+        HANDLE h = HeapCreate(0, 0, 0);
+        BYTE *p[4];
+        for (int k = 0; k < 4; k++) { p[k] = HeapAlloc(h, 0, 40000); CHECK(p[k] != NULL, "HeapAlloc"); memset(p[k], 0x77, 40000); }
+        for (int k = 0; k < 4; k++) CHECK(HeapReAlloc(h, 0, p[k], 40000 - k) && HeapSize(h, 0, p[k]) == 40000u - k, "a block of a new heap");
+        CHECK(HeapValidate(h, 0, NULL), "the new heap");
+        for (int k = 0; k < 4; k++) CHECK(HeapFree(h, 0, p[k]), "HeapFree");
+        CHECK(HeapDestroy(h), "HeapDestroy");
+    }
+}
+
+static int kept(void)
+{
+    HANDLE hs[2] = { GetProcessHeap(), HeapCreate(0, 0, 0) };
+    static const char *const names[] = { "the process heap", "a private heap" };
+    p_test = (LONGLONG (WINAPI *)(HANDLE, int))(void *)GetProcAddress(GetModuleHandleA("kernel32"), "TitaniaHeapTest");
+    g_step[0] = CreateEventW(NULL, FALSE, FALSE, NULL); g_step[1] = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(p_test != NULL, "no TitaniaHeapTest (TITANIA_TEST_HOOKS=1 is not set?)");
+    for (int i = 0; i < 2; i++) {
+        test_rounds(hs[i], names[i], 64 << 10, 64);
+        test_rounds(hs[i], names[i], MB, 8);
+        test_used_again(hs[i], names[i]);
+        test_no_room(hs[i], names[i]);
+        if (p_test) test_pairs(hs[i], names[i]);
+    }
+    CHECK(HeapDestroy(hs[1]), "HeapDestroy");
+    test_heap_gone();
+    printf(g_fail ? "TEST_HEAP_BIG_1440 KEPT FAILED (%d)\n" : "TEST_HEAP_BIG_1440 KEPT OK\n", g_fail);
+    return g_fail != 0;
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* (a crash of the runtime keeps what was printed) */
+    if (argc > 1 && !strcmp(argv[1], "kept")) return kept();
     test_grow(PRIVATE_HEAP, MB, 4 * MB, 1000);
     test_grow(PROCESS_HEAP, MB, 4 * MB, 1000);
     test_grow(GLOBAL_HANDLE, MB, 4 * MB, 1000);
