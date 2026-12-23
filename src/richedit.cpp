@@ -54,6 +54,7 @@ using namespace tt_ui;
 using namespace tt_re;
 
 extern uint32_t tt_richedit_dirty_scroll_count;
+namespace tt_user32 { bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m); }
 
 namespace {
 
@@ -342,9 +343,10 @@ LRESULT re_selection_type(re *e);
 void tom_on_replace(re *e, int lo, int hi, int ins_len);
 void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y);
 
-/* the kind dispatch hands our procedure its messages in (IsWindowUnicode; bug: the creation kind read W text as ANSI
- * once a program subclassed an A-made control with SetWindowLongPtrW) */
-bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->proc_unicode; }
+/* the kind dispatch hands our procedure its messages in: the class's, not the window's (IsWindowUnicode), which a program
+ * changes when it subclasses the control with the other API (bug: the text was cut after the first character) */
+LRESULT WINAPI re20_proc(HWND h, UINT m, WPARAM wp, LPARAM lp);
+bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || tt_user32::runtime_takes_unicode(w, (const void *)re20_proc, w->proc_unicode, 0x000C /* WM_SETTEXT */); }
 bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
 bool is_multiline(const re *e) { return e->windowless ? (e->wl_props & 2 /* TXTBIT_MULTILINE */) != 0 : multiline(e->hwnd); }
 bool readonly(const re *e) { return (e->options & ES_READONLY) != 0; }

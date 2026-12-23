@@ -1054,6 +1054,34 @@ static void test_notifications(void)
     DestroyWindow(h);
 }
 
+/* A program puts its own procedure before the control's with the A or the W API and hands every message on with the same
+ * API: the text stays whole (bug KR1-2: "zwei" set by an ANSI subclass of a Unicode control read back as "z") */
+static WNDPROC sub_old;
+static int sub_wide, sub_texts;
+static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_SETTEXT || m == WM_GETTEXT) sub_texts++;
+    return sub_wide ? CallWindowProcW(sub_old, h, m, w, l) : CallWindowProcA(sub_old, h, m, w, l);
+}
+static void test_subclass_kinds(void)
+{
+    static const WCHAR *const cls[] = { L"RichEdit20W", L"RichEdit20A", L"RICHEDIT50W", L"RichEdit" };
+    LoadLibraryA("msftedit.dll"); LoadLibraryA("riched32.dll");
+    for (int i = 0; i < 8; i++) {
+        HWND h = CreateWindowExW(0, cls[i / 2], L"one", WS_CHILD, 0, 0, 80, 40, parent, NULL, NULL, NULL);
+        CHECK(h != NULL);
+        sub_wide = i & 1; sub_texts = 0;
+        sub_old = sub_wide ? (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)sub_proc) : (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)sub_proc);
+        for (int set = 0; set < 2; set++) {
+            char a[16] = ""; WCHAR w[16] = L"";
+            CHECK(set ? SetWindowTextW(h, L"zw\x00e9i") : SetWindowTextA(h, "zw\xe9i"));
+            CHECK(GetWindowTextA(h, a, 16) == 4 && !strcmp(a, "zw\xe9i"));
+            CHECK(GetWindowTextW(h, w, 16) == 4 && !lstrcmpW(w, L"zw\x00e9i"));
+        }
+        CHECK(sub_texts == 6);
+        DestroyWindow(h);
+    }
+}
 int main(void)
 {
     WNDCLASSW wc = { 0, parent_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"RichEditTestParent" };
@@ -1076,6 +1104,7 @@ int main(void)
     test_find();
     test_limits_undo_options();
     test_notifications();
+    test_subclass_kinds();
     DestroyWindow(parent);
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("RICHEDIT OK\n");
