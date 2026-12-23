@@ -1544,6 +1544,7 @@ __thread tt_exc_bt_stack tt_exc_bt = {};
  * through the PE unwind tables (a frame without one is a leaf); i386 follows the EBP chain like Windows.
  * The walk stays inside the thread's stack and stops at the first frame outside any module. */
 extern "C" bool tt_pc_is_guest_code(uintptr_t pc);   /* seh.cpp / seh32.cpp */
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 #ifdef __x86_64__
 extern "C" bool tt_seh_unwind_step(CONTEXT *ctx, ULONG_PTR lo, ULONG_PTR hi);   /* seh.cpp */
 #endif
@@ -1577,8 +1578,8 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     CONTEXT *ctx = (CONTEXT *)ctxp;
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
-        DWORD64 pc = ctx->Rip;
         DWORD64 old_rsp = ctx->Rsp;
+        DWORD64 pc = ctx->Rip = tt_real_return(ctx->Rip, old_rsp - 8);
         if (!tt_pc_is_guest_code((uintptr_t)pc)) {
             const CONTEXT *fctx = take_exc((ULONG_PTR)ctx->Rsp);
             if (!fctx) break;
@@ -1599,7 +1600,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
 #else
     ULONG_PTR *r = (ULONG_PTR *)ctxp;                    /* [0] = caller's EBP, [1] = return address */
     ULONG_PTR cur_sp = (ULONG_PTR)ctxp;
-    ULONG_PTR ebp = r[0], pc = r[1];
+    ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     uint64_t limit = (uint64_t)skip + n;
     for (uint64_t i = 0; got < n && i < limit; i++) {
         if (!tt_pc_is_guest_code((uintptr_t)pc)) {

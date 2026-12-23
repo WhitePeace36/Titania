@@ -87,7 +87,7 @@ extern "C" WINAPI void *tt_cxx_call_funclet(void *handler, ULONG64 frame, UINT f
 /* seh.cpp dstack_low: where this handler's calls into the program start, and who called it */
 extern "C" uintptr_t *tt_eh_low(void);
 extern "C" WINAPI void *tt_eh_call(void *a, void *b, void *c, void *d, void *fn, uintptr_t *low);
-extern "C" void tt_eh_entered(const void *ret);
+extern "C" void tt_eh_entered(const void *ret, uintptr_t sp);
 __asm__(".globl tt_cxx_call_funclet\n"
         "tt_cxx_call_funclet:\n\t"
         ".cfi_startproc\n\t"
@@ -97,7 +97,9 @@ __asm__(".globl tt_cxx_call_funclet\n"
         "movq %rcx, 0x0(%rsp)\n\t"
         "movl %r8d, 0x8(%rsp)\n\t"
         "movq %rdx, 0x10(%rsp)\n\t"
-        "callq *%rcx\n\t"
+        "callq *%rcx\n"
+        ".globl tt_cxx_call_funclet_ret\n.hidden tt_cxx_call_funclet_ret\n"
+        "tt_cxx_call_funclet_ret:\n\t"
         "addq $0x28, %rsp\n\t"
         ".cfi_adjust_cfa_offset -0x28\n\t"
         "ret\n\t"
@@ -911,8 +913,8 @@ extern "C" WINAPI void tt_cxx_throw_impl(void *object, const cxx_exception_type 
     tt_raise_exception_impl(CXX_EXCEPTION, 1 /* EXCEPTION_NONCONTINUABLE */, 4, args, ctx);
     terminate_now();
 }
-static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0)); return frame_handler3(rec, frame, ctx, dc); }
-static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0)); return frame_handler4(rec, frame, ctx, dc); }
+static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); return frame_handler3(rec, frame, ctx, dc); }
+static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); return frame_handler4(rec, frame, ctx, dc); }
 /* __C_specific_handler (seh.cpp): an __except frame above a destructor or translator that is running terminates
  * as an FH frame does (vcruntime's guards catch it first; bug: the __except caught it) */
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); check_unwind_mark(rec, frame); }

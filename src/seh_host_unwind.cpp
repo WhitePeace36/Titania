@@ -14,6 +14,9 @@
 #include <unwind.h>
 
 extern "C" bool tt_seh_program_code(DWORD64 ip);   /* seh.cpp */
+extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
+extern "C" const char tt_eh_call_ret[], tt_cxx_call_funclet_ret[];   /* seh.cpp, cxx_eh64.cpp */
+#include "host_walk.h"
 /* libgcc's unwind-dw2-fde.h has no installed header: its declarations (stable ABI, GCC_3.0) */
 struct dwarf_eh_bases { void *tbase, *dbase, *func; };
 extern "C" const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
@@ -182,7 +185,7 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
     return true;
 }
 
-struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; };
+struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; tt_host_walk_note *note; };
 
 _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -190,6 +193,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
     int exact = 0;
     uint64_t ip = (uint64_t)_Unwind_GetIPInfo(uc, &exact);
     if (!ip || ++w->frames > 65536) return _URC_END_OF_STACK;
+    if (!exact) ip = tt_real_return(ip, (uintptr_t)_Unwind_GetCFA(uc) - 8);
     if (!w->started) {   /* the handler's own frames, up to the code the signal interrupted (its ip is not a return address) */
         if (!exact) return _URC_NO_REASON;
         w->started = true;
@@ -197,6 +201,10 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
     /* here: ip runs in this frame, the CFA is still the callee's, i.e. this frame's rsp once the callee has returned
      * (for the interrupted frame: its rsp at the fault) and the canonical frame address of the frame before */
     uint64_t cfa = (uint64_t)_Unwind_GetCFA(uc);
+    if (w->note) {
+        if (!w->note->eh_sp && (ip == (uint64_t)tt_eh_call_ret || ip == (uint64_t)tt_cxx_call_funclet_ret)) w->note->eh_sp = cfa;
+        if (w->have && w->note->at >= w->rsp && w->note->at < cfa) w->note->at_ret = ip;
+    }
     if (w->have && !restore_xmm(w->pc, w->rsp, w->rbp, cfa, w->out)) { w->bad = true; return _URC_END_OF_STACK; }
     w->have = false;
     if (tt_seh_program_code(ip)) {
@@ -219,7 +227,7 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
  * CFI; out is then not to be used. */
 bool tt_host_fault_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, false, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -227,7 +235,7 @@ bool tt_host_fault_caller(CONTEXT *out)
  * (seh.cpp's host_raise_caller): no signal frame, the walk starts with the caller's own frame. */
 bool tt_host_call_caller(CONTEXT *out)
 {
-    walk w = { out, 0, 0, 0, true, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, true, false, false, false, 0, nullptr };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -239,10 +247,10 @@ static_assert(offsetof(CONTEXT, Rbx) == 0x90 && offsetof(CONTEXT, Rsp) == 0x98 &
               offsetof(CONTEXT, R13) == 0xe0 && offsetof(CONTEXT, R14) == 0xe8 &&
               offsetof(CONTEXT, R15) == 0xf0 && offsetof(CONTEXT, Rip) == 0xf8,
               "tt_host_ctx_unwind_call CONTEXT offsets");
-extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *));
-static bool host_ctx_walk(CONTEXT *out)
+extern "C" bool tt_host_ctx_unwind_call(const CONTEXT *captured, CONTEXT *out, bool (*fn)(CONTEXT *, tt_host_walk_note *), tt_host_walk_note *note);
+static bool host_ctx_walk(CONTEXT *out, tt_host_walk_note *note)
 {
-    walk w = { out, 0, 0, 0, false, false, false, false, 0 };
+    walk w = { out, 0, 0, 0, false, false, false, false, 0, note };
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
@@ -264,22 +272,30 @@ __asm__(".pushsection .text\n"
         "    .cfi_escape 0x10,0x0e,0x03,0x73,0xe8,0x01\n"   /* r14 */
         "    .cfi_escape 0x10,0x0f,0x03,0x73,0xf0,0x01\n"   /* r15 */
         "    movq %rsi, %rdi\n"
+        "    movq %rcx, %rsi\n"
         "    call *%rdx\n"
         "    popq %rbx\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_host_ctx_unwind_call, .-tt_host_ctx_unwind_call\n"
         ".popsection\n");
-bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out)
+bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note *note)
 {
-    return tt_host_ctx_unwind_call(captured, out, host_ctx_walk);
+    return tt_host_ctx_unwind_call(captured, out, host_ctx_walk, note);
 }
 #endif
 #include "titania.h"
 #include "util/unwind_undo.h"
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
-extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_full(void)
+extern "C" WINAPI __attribute__((noinline, cold)) bool tt_undo_grow(void)
 {
-    static int said;
-    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) tt_log("more than 64 calls into the program inside each other: an exception out of a deeper one leaves the state of these calls behind\n");
+    static thread_local struct at_end { ~at_end() { free(tt_undos.e); tt_undos = {}; } } at_end;
+    (void)&at_end;
+    unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
+    void *e = realloc(tt_undos.e, cap * sizeof *tt_undos.e);
+    if (!e) { tt_log("no memory: an exception out of this callback leaves the state of its call behind\n"); return false; }
+    tt_undos.e = (tt_undo_list::entry *)e;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_undos.cap = cap;
+    return true;
 }

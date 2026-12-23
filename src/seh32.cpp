@@ -937,7 +937,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
 /* tt::KernelCallback (util/kernel_callback.h): a registration record the dispatch knows by its handler */
 static EXCEPTION_DISPOSITION CDECL kernel_callback_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *) { return ExceptionContinueSearch; }
 static_assert(sizeof(EXCEPTION_REGISTRATION_RECORD) <= sizeof(tt::KernelCallback));
-extern "C" void tt_kernel_callback_enter(void *p)
+extern "C" void tt_kernel_callback_enter(void *p, void *)
 {
     EXCEPTION_REGISTRATION_RECORD *r = (EXCEPTION_REGISTRATION_RECORD *)p;
     r->Next = chain_head(); r->Handler = kernel_callback_handler;
@@ -974,13 +974,13 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         std::swap(s->top_filter_depth, top_filter_depth);
         std::swap(s->top_filter_unhandled, top_filter_unhandled);
         std::swap(s->dispatch_held, dispatch_held);
-        tt_list_swap(tt_undos, s->undos);
+        std::swap(tt_undos, s->undos);
     };
     if (slot) swap(slot);
-    else { seh32_fiber_state lost = {}; swap(&lost); }   /* no memory */
+    else { seh32_fiber_state lost = {}; swap(&lost); free(lost.undos.e); }   /* no memory */
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { free(((seh32_fiber_state *)raw)->undos.e); free(raw); }
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present. */
@@ -1479,7 +1479,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* ke
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
-extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" uintptr_t tt_stack_overflow_magic(void), tt_real_return(uintptr_t ret, uintptr_t slot);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -2548,7 +2548,7 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
     if (!ctxp || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
     ULONG_PTR lo = (ULONG_PTR)stack_low(), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
     ULONG_PTR *r = (ULONG_PTR *)ctxp;
-    ULONG_PTR ebp = r[0], pc = r[1];
+    ULONG_PTR ebp = r[0], pc = tt_real_return(r[1], (uintptr_t)&r[1]);
     ULONG got = 0;
     for (ULONG i = 0; i < count; i++) {
         if (!tt_pc_is_guest_code((uintptr_t)pc)) break;

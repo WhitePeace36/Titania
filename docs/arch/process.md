@@ -459,7 +459,7 @@ chain passes it). So the program's handler around the API call is reached, `__fi
 way run in order, and an uncaught exception ends the process with its own code. Nothing is done on a normal call: the
 cost (a CFI walk) is the exception's. An exception that ends below the next API pays none either: every handler, filter
 and `__finally` call notes where its host stack began (`dstack_low`), and a stop there needs no walk (test:
-`TitaniaSehGuardTest(NULL, NULL, 0x7E570003)` counts them). A walk may touch a new stack page: the fault handler grows the
+`TitaniaSehGuardTest(NULL, NULL, 0x7E570004)` counts them). A walk may touch a new stack page: the fault handler grows the
 stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as recorded on Windows 11 (`tests/callback_exceptions_1440.c`):
 
 - **The handler is reached**: the default.
@@ -473,8 +473,13 @@ stack before it lets `tt_unwind_guard` take the fault. Three outcomes, as record
 What a builtin holds across a callback must go back when an exception or a longjmp leaves the frame, where no destructor
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
 guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
-nobody reports (`__builtin_longjmp`) leaves entries behind that the next call or unwind drops. When the put-back itself
-calls the program, end the entry first (`UnwindUndo::end`).
+nobody reports (`__builtin_longjmp`) leaves entries behind. The thread's next unwind past their frames runs the undo
+entries (their list grows until then); a guard or a dispatcher context counts only while the object on the stack still
+names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
+
+Near the end of the stack the search uses up the last pages itself, and the fault handler makes the overflow pending: the
+return address into the program becomes a page that cannot be executed. Whoever reads return addresses (unwinders, stack
+walks, the crash log) asks `tt_real_return` for the real one.
 
 ## The Windows debugger API (`src/debugapi.cpp`)
 

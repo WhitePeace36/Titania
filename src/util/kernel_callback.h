@@ -5,12 +5,12 @@
 #pragma once
 #include <stdint.h>
 
-extern "C" void tt_kernel_callback_enter(void *rec), tt_kernel_callback_leave(void *rec);   /* seh.cpp, seh32.cpp */
+extern "C" void tt_kernel_callback_enter(void *rec, void *ret), tt_kernel_callback_leave(void *rec);   /* seh.cpp, seh32.cpp; ret: of rec's function */
 namespace tt {
 class KernelCallback {
     uintptr_t rec_[3];
 public:
-    KernelCallback() { tt_kernel_callback_enter(rec_); }
+    __attribute__((always_inline)) KernelCallback() { tt_kernel_callback_enter(rec_, __builtin_return_address(0)); }
     ~KernelCallback() { tt_kernel_callback_leave(rec_); }
     KernelCallback(const KernelCallback &) = delete;
     KernelCallback &operator=(const KernelCallback &) = delete;

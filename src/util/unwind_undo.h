@@ -6,10 +6,12 @@
 #include "titania.h"
 #include <algorithm>
 
-/* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list) */
-struct tt_undo_list { unsigned n; struct { uintptr_t frame; void *obj; void (*undo)(void *obj); } e[64]; };
+/* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). The list grows: a jump
+ * nobody reports (__builtin_longjmp) out of a callback leaves its entries until the thread's next unwind, and they cannot be
+ * told from live ones here (bug: 64 of them filled the list, the next call's state was left behind for good). */
+struct tt_undo_list { unsigned n, cap; struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); } *e; };
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp; outermost first */
-extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_full(void);
+extern "C" WINAPI __attribute__((visibility("hidden"))) bool tt_undo_grow(void);
 
 namespace tt {
 
@@ -18,8 +20,7 @@ class UnwindUndo {
 public:
     __attribute__((always_inline)) UnwindUndo(void *obj, void (*undo)(void *)) : at(tt_undos.n)
     {
-        if (__builtin_expect(at < sizeof tt_undos.e / sizeof *tt_undos.e, 1)) { tt_undos.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, undo }; tt_undos.n = at + 1; }
-        else tt_undo_full();   /* shortcut: 64 calls into the program inside each other, a longer list when a program nests deeper (logged) */
+        if (__builtin_expect(at < tt_undos.cap, 1) || tt_undo_grow()) { tt_undos.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, undo }; tt_undos.n = at + 1; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
     }
     /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
@@ -37,12 +38,6 @@ public:
     UnwindUndo &operator=(const UnwindUndo &) = delete;
 };
 
-}
-/* fiber.cpp's switch: each fiber has its own list (a, b: tt_undo_list or one of its shape) */
-template <class L> static inline void tt_list_swap(L &a, L &b)
-{
-    for (unsigned i = 0, n = std::max(a.n, b.n); i < n; i++) std::swap(a.e[i], b.e[i]);
-    std::swap(a.n, b.n);
 }
 /* an unwind or longjmp is at the frame sp: the innermost entry first, whichever list it is in; left(frame, sp): the frame is gone */
 template <class Locks, class Left> static inline void tt_unwind_entries_drop(Locks &locks, uintptr_t sp, Left left)

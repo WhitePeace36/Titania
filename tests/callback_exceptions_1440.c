@@ -754,7 +754,7 @@ static void x_winhttp(void)
 }
 /* ---- the first exception of a new thread, at every offset inside a stack page: looking for the program's frame grows
  * the stack (bug: half of the depths found nothing, the exception became the API's own) ---- */
-static INIT_ONCE g_onces[64];
+static INIT_ONCE g_onces[64], g_ends[96];
 static void depth_locales(void *p) { int n = 0; (void)p; EnumSystemLocalesEx(on_locale, 0, (LPARAM)&n, NULL); }
 static void depth_once(void *p) { InitOnceExecuteOnce(p, on_once, NULL, NULL); }
 static DWORD WINAPI depth_thread(void *p)
@@ -793,13 +793,13 @@ static void x_no_walks(void)
     int inside = 0;
     if (!test) return;   /* Windows */
     window(NULL);
-    before = test(NULL, NULL, 0x7E570003);
+    before = test(NULL, NULL, 0x7E570004);
     CHECK(seh_call(do_raise, NULL, &n) == 1 && seh_call(four_finally, (void *)4, &n) == 1 && !strcmp(g_log, "nnnn"), "'%s'", g_log);
     CHECK(seh_call(write_bad, NULL, &n) == 1, "access violation");
     EnumThreadWindows(GetCurrentThreadId(), caught_inside, (LPARAM)&inside);
-    after = test(NULL, NULL, 0x7E570003);
+    after = test(NULL, NULL, 0x7E570004);
     CHECK(inside >= 1 && after == before, "%lu walks, %d inside", after - before, inside);
-    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && test(NULL, NULL, 0x7E570003) > after, "the counter counts nothing");
+    CHECK(seh_call(enum_thread, finally_enum, &n) == 1 && test(NULL, NULL, 0x7E570004) > after, "the counter counts nothing");
 #endif
 }
 /* ---- a jump that nobody reports out of a callback: nothing of the dispatcher may lie on the stack it left ---- */
@@ -857,6 +857,140 @@ static void x_jump_sent(void)
     CHECK(!WaitForSingleObject(t, 2000) && R->other_ret == 5, "the sender: %ld %d", R->other_back, (int)R->other_ret);
     CHECK(seh_call(do_raise, NULL, &n) == 1 && n.code == CODE, "%#lx", n.code);
 }
+/* ... out of WM_CREATE, a filter, a __finally block: an exception out of an API at any depth afterwards still finds its handler */
+static int jump_filter(struct node *n, EXCEPTION_RECORD *r) { (void)n; (void)r; __builtin_longjmp(g_jb, 1); }
+static void jump_finally(struct node *n) { (void)n; __builtin_longjmp(g_jb, 1); }
+static void raise_in(void *n) { seh_call(do_raise, NULL, n); }
+static void leave_filter(void) { struct node n = { jump_filter, NULL, 0, 0, 0 }; raise_in(&n); }
+static void leave_finally(void) { struct node n = { NULL, jump_finally, 0, 0, 0 }, o = { take, NULL, 0, 0, 0 }; seh_call(raise_in, &n, &o); }
+static void then_raise(void (*leave)(void))
+{
+    int i;
+    for (i = 0; i < 128; i++) {
+        struct node n = { take, NULL, 0, 0, 0 };
+        CHECK(jump_out(leave), "no jump");
+        if (i % 3 == 2) CHECK(seh_call(do_raise, NULL, &n) == 1 && n.code == CODE, "%d: %#lx", i, n.code);
+        else depth_thread((void *)(LONG_PTR)i);
+    }
+}
+static void x_jump_create_api(void) { then_raise(jump_create); }
+static void x_jump_filter(void) { then_raise(leave_filter); }
+static void x_jump_finally(void) { then_raise(leave_finally); }
+/* many jumps out of a callback with state: the exception out of the next call still puts all of it back */
+static int g_jumps;
+static LRESULT CALLBACK io_jump_proc(LPSTR info, UINT m, LPARAM a, LPARAM b) { if (m == MMIOM_READ && g_jumps > 0) { g_jumps--; __builtin_longjmp(g_jb, 1); } return io_proc(info, m, a, b); }
+static void jump_read(void) { char *b = _alloca(4096); io_read(b); }   /* (deeper than the exception's handler, which then ends these calls too) */
+static void x_jump_many(void)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    MMIOINFO i;
+    char b[4];
+    memset(&i, 0, sizeof i); i.pIOProc = io_jump_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    for (g_jumps = 200; g_jumps;) CHECK(jump_out(jump_read), "no jump");
+    g_raise = 1;
+    CHECK(seh_call(io_read, b, &n) == 1, "handler");
+    CHECK(soon(io_close) && !R->other_ret, "mmioClose: back %ld, %ld", R->other_back, (long)R->other_ret);
+}
+/* ---- near the end of the stack: the search for the handler itself uses up the last pages (bug: the return address of the
+ * API, or of RaiseException, was the pending stack overflow's by then) ---- */
+static __attribute__((noinline)) void at_stack_end(void *p)
+{
+    int i = (int)(LONG_PTR)p;
+    char *end = *(char **)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) /* DeallocationStack */ + 0xA000 + (i / 3) * 0x100, here;
+    volatile char *a = _alloca((size_t)(&here - end));
+    struct node n = { take, NULL, 0, 0, 0 };
+    a[0] = 1;
+    g_raise = 1;
+    CHECK(seh_call(i % 3 == 2 ? do_raise : i % 3 ? depth_once : depth_locales, i % 3 == 2 ? NULL : &g_ends[i / 3], &n) == 1 && n.code == CODE,
+          "%#x bytes left, %s: %#lx", 0xA000 + (i / 3) * 0x100, i % 3 == 2 ? "RaiseException" : i % 3 ? "InitOnceExecuteOnce" : "EnumSystemLocalesEx", n.code);
+}
+static DWORD WINAPI stack_end_thread(void *p)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    /* Titania's room for an overflow's handlers starts higher up than Windows': once it is open the stack goes on */
+    if (seh_call(at_stack_end, p, &n)) {
+        CHECK(n.code == STATUS_STACK_OVERFLOW, "%#lx", n.code);
+        CHECK(seh_call(at_stack_end, p, &n) == 0, "%d: %#lx", (int)(LONG_PTR)p, n.code);
+    }
+    return 0;
+}
+static void x_stack_end(void)
+{
+    int i;
+    for (i = 0; i < 96 * 3; i++) {
+        HANDLE t = CreateThread(NULL, 0x100000, stack_end_thread, (void *)(LONG_PTR)i, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(!WaitForSingleObject(t, 3000), "%d hangs", i);
+        CloseHandle(t);
+    }
+}
+/* ---- the program's own handler around __C_specific_handler (/GS code): no search of the runtime's frames either ---- */
+#ifdef __x86_64__
+static volatile int g_filtered;
+static volatile DWORD g_scope_code;
+__attribute__((used)) int scope_filter(EXCEPTION_POINTERS *ep, void *frame) { (void)frame; g_scope_code = ep->ExceptionRecord->ExceptionCode; return 1; }
+__attribute__((used)) int wrap_filter(EXCEPTION_POINTERS *ep, void *frame) { (void)frame; g_filtered++; return ep->ExceptionRecord->ExceptionCode == CODE; }
+__attribute__((used)) EXCEPTION_DISPOSITION wrap_handler(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    volatile EXCEPTION_DISPOSITION x = __C_specific_handler(r, frame, c, d);
+    return x;
+}
+int wrap_try(void (*fn)(void *));   /* 1: the handler ran */
+int scope_try(void *fn, void *a, void *b, void *c);   /* the same with __C_specific_handler itself, as in Microsoft's code; fn(a, b, c) */
+__asm__(
+    ".text\n.globl scope_try\n.def scope_try; .scl 2; .type 32; .endef\n.seh_proc scope_try\nscope_try:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler __C_specific_handler, @except, @unwind\n"
+    "\t.seh_handlerdata\n\t.long 1\n\t.rva 1f, 2f, scope_filter, 3f\n\t.text\n"
+    "1:\tmovq %rcx, %rax\n\tmovq %rdx, %rcx\n\tmovq %r8, %rdx\n\tmovq %r9, %r8\n\tcall *%rax\n\tnop\n2:\txorl %eax, %eax\n\taddq $40, %rsp\n\tretq\n"
+    "3:\tmovl $1, %eax\n\taddq $40, %rsp\n\tretq\n.seh_endproc\n");
+__asm__(
+    ".text\n.globl wrap_try\n.def wrap_try; .scl 2; .type 32; .endef\n.seh_proc wrap_try\nwrap_try:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler wrap_handler, @except, @unwind\n"
+    "\t.seh_handlerdata\n\t.long 1\n\t.rva 1f, 2f, wrap_filter, 3f\n\t.text\n"
+    "1:\tmovq %rcx, %rax\n\txorl %ecx, %ecx\n\tcall *%rax\n\tnop\n2:\txorl %eax, %eax\n\taddq $40, %rsp\n\tretq\n"
+    "3:\tmovl $1, %eax\n\taddq $40, %rsp\n\tretq\n.seh_endproc\n");
+#endif
+static void x_wrapped_handler(void)
+{
+#ifdef __x86_64__
+    DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"), before = test ? test(NULL, NULL, 0x7E570004) : 0;
+    CHECK(wrap_try(do_raise) == 1 && g_filtered == 1 && wrap_try(do_raise) == 1 && g_filtered == 2, "%d", g_filtered);
+    if (test) CHECK(test(NULL, NULL, 0x7E570004) == before, "%lu walks", test(NULL, NULL, 0x7E570004) - before);
+#endif
+}
+/* ---- an exception an API raises itself (in the export, and in a function below it), on a new thread at every offset inside a
+ * stack page: the caller's handler takes it (bug, x64: looking for the caller grew the stack, and that ended the search) ---- */
+static void *g_wow64;
+static void bad_wow64(void *p) { BOOL (WINAPI *f)(HANDLE, USHORT *, USHORT *) = p; f(GetCurrentProcess(), NULL, NULL); }
+static void big_alloc(void *p) { p = HeapAlloc(p, HEAP_GENERATE_EXCEPTIONS, ~(SIZE_T)0 >> 1); CHECK(0, "HeapAlloc: %p", p); }
+static DWORD WINAPI api_raise_thread(void *p)
+{
+    int i = (int)(LONG_PTR)p;
+    struct node n = { take, NULL, 0, 0, 0 };
+    void *heap = GetProcessHeap();
+    DWORD want = i & 1 ? STATUS_NO_MEMORY : STATUS_ACCESS_VIOLATION;
+    volatile char *a = _alloca(16 + (i >> 2) * 64);
+    a[0] = 1;
+#ifdef __x86_64__
+    if (i & 2) {
+        int r = i & 1 ? scope_try((void *)HeapAlloc, heap, (void *)HEAP_GENERATE_EXCEPTIONS, (void *)(~(SIZE_T)0 >> 1)) : scope_try(g_wow64, GetCurrentProcess(), NULL, NULL);
+        CHECK(r == 1 && g_scope_code == want, "__C_specific_handler, depth %d: %#lx", i, g_scope_code);
+        return a[0] - 1;
+    }
+#endif
+    CHECK(seh_call(i & 1 ? big_alloc : bad_wow64, i & 1 ? heap : g_wow64, &n) == 1 && n.code == want, "depth %d: %#lx", i, n.code);
+    return a[0] - 1;
+}
+static void x_api_raises(void)
+{
+    int i;
+    g_wow64 = GET(L"kernel32", "IsWow64Process2");   /* (not on the new threads: LoadLibrary uses more stack than the search) */
+    for (i = 0; i < 256; i++) {
+        HANDLE t = CreateThread(NULL, 0, api_raise_thread, (void *)(LONG_PTR)i, 0, NULL);
+        CHECK(!WaitForSingleObject(t, 3000), "%d hangs", i);
+        CloseHandle(t);
+    }
+}
 /* ---- two fibers inside a callback each: an exception of one leaves the other's call alone and its own ends ---- */
 static void *g_fibers[2];
 static HMMIO g_ios[2];
@@ -884,6 +1018,30 @@ static void x_two_fibers(void)
     SwitchToFiber(g_fibers[1]);
     g_io = g_ios[1];
     CHECK(soon(io_close), "mmioClose waits for the call that returned");
+}
+/* a switch that gets no memory for the state of the fiber it leaves: the other fiber does not inherit it (x64, Titania's test export) */
+static DWORD g_inherited;
+static DWORD undo_entries(int no_memory) { DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest"); return test ? test(NULL, (void *)(LONG_PTR)(1 + no_memory), 0x7E570004) : 0; }
+static LRESULT CALLBACK poor_io_proc(LPSTR info, UINT m, LPARAM a, LPARAM b)
+{
+    (void)info; (void)a; (void)b;
+    if (m == MMIOM_READ) { CHECK(undo_entries(1), "mmioRead has nothing to put back"); SwitchToFiber(g_fibers[1]); return 0; }
+    return m == MMIOM_SEEK ? 0 : MMSYSERR_NOERROR;
+}
+static void CALLBACK poor_fiber(void *p) { (void)p; g_inherited = undo_entries(0); SwitchToFiber(g_fibers[0]); }
+static void x_fiber_no_memory(void)
+{
+#ifdef __x86_64__
+    MMIOINFO i;
+    char b[4];
+    if (!GET(L"kernel32", "TitaniaSehGuardTest")) return;   /* Windows */
+    g_fibers[0] = ConvertThreadToFiber(NULL); g_fibers[1] = CreateFiber(0, poor_fiber, NULL);
+    memset(&i, 0, sizeof i); i.pIOProc = poor_io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    g_inherited = 99;
+    io_read(b);
+    CHECK(!g_inherited, "%lu entries of the other fiber", g_inherited);
+#endif
 }
 /* ---- event tracing ---- */
 static const GUID g_prov[3] = { { 0x98144001, 1, 1, { 1 } }, { 0x98144002, 1, 1, { 1 } }, { 0x98144003, 1, 1, { 1 } } };
@@ -980,7 +1138,7 @@ static void x_script(void)
     IActiveScript_SetScriptState(as, SCRIPTSTATE_CONNECTED);
     run_script(L"function g() { return t.m(); } function f(n) { return n ? f(n - 1) + 1 : t.m(); }");
     IActiveScript_GetScriptDispatch(as, NULL, &g_script);
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 24; i++) {
         static const char *const what[] = { "a named item's method", "the script's dispatch", "OnLeaveScript", "60 script calls (more than 256 frames of the engine)" };
         struct node n = { take, NULL, 0, 0, 0 };
         EXCEPINFO ei;
@@ -1079,6 +1237,8 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
     { "malloc_spy", x_malloc_spy }, { "richedit", x_richedit }, { "theme", x_theme }, { "winhttp", x_winhttp }, { "inferred_languages", x_inferred_languages },
     { "new_thread_depths", x_new_thread_depths }, { "no_walks", x_no_walks }, { "jump_create", x_jump_create }, { "jump_sent", x_jump_sent }, { "two_fibers", x_two_fibers },
+    { "jump_create_api", x_jump_create_api }, { "jump_filter", x_jump_filter }, { "jump_finally", x_jump_finally }, { "jump_many", x_jump_many },
+    { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },
 };
 enum { NMORE = sizeof more / sizeof *more };
