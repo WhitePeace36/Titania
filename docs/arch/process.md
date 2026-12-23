@@ -480,7 +480,7 @@ because longjmp of Microsoft's static C runtime calls RtlUnwind only when fs:0 c
 such records undoes their calls and nothing further up: the frame it lands in is not known. A guard or a dispatcher context counts only while the object on the stack
 still names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
 Look at the recorded rows before you put something back: Windows leaves some state behind (RichEdit's ENM_CHANGE mask, the
-playing mark of a DC, a synchronous WinHTTP request's reference). A close that waits until such calls are over (`acmDriverRemove`,
+playing mark of a DC after an enhanced metafile, a synchronous WinHTTP request's reference). A close that waits until such calls are over (`acmDriverRemove`,
 `CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand), and a call that refuses while one is in progress,
 first ends what jumps left (`tt_undo_left`); a close never waits for the calls of its own thread (`tt_pin_count`): the last
 of them frees the object (`acmDriverRemove` refuses inside the driver, except in DRV_DISABLE and DRV_FREE). `mmioClose` waits

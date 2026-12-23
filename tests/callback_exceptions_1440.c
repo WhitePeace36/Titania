@@ -1291,7 +1291,8 @@ static int CALLBACK on_record(HDC d, HANDLETABLE *t, METARECORD *r, int n, LPARA
 static int CALLBACK on_erecord(HDC d, HANDLETABLE *t, const ENHMETARECORD *r, int n, LPARAM l) { (void)d; (void)t; (void)r; (void)n; (void)l; boom(); return 1; }
 static HDC g_dc;
 static void enum_mf(void *m) { EnumMetaFile(g_dc, m, on_record, 0); }
-static int CALLBACK play_record(HDC d, HANDLETABLE *t, METARECORD *r, int n, LPARAM l) { (void)l; PlayMetaFileRecord(d, t, r, n); return 1; }
+static int g_played;
+static int CALLBACK play_record(HDC d, HANDLETABLE *t, METARECORD *r, int n, LPARAM l) { (void)l; g_played++; PlayMetaFileRecord(d, t, r, n); return 1; }
 static void enum_emf(void *m) { RECT r = { 0, 0, 10, 10 }; EnumEnhMetaFile(g_dc, m, on_erecord, NULL, &r); }
 static void x_metafile(void)
 {
@@ -1299,7 +1300,7 @@ static void x_metafile(void)
     struct node n = { take, NULL, 0, 0, 0 };
     HDC w = CreateMetaFileW(NULL), e = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
     HMETAFILE m;
-    int r = -1;
+    int r = -1, k;
     g_dc = CreateCompatibleDC(NULL);
     SelectObject(w, CreatePen(PS_SOLID, 3, RGB(255, 0, 0)));
     Rectangle(w, 0, 0, 5, 5); Rectangle(e, 0, 0, 5, 5);
@@ -1313,6 +1314,25 @@ static void x_metafile(void)
     SelectObject(g_dc, GetStockObject(WHITE_PEN));
     EnumMetaFile(g_dc, m, play_record, 0);
     CHECK(GetCurrentObject(g_dc, OBJ_PEN) == GetStockObject(WHITE_PEN) && DeleteMetaFile(m), "the program's pen is back");   /* (inferred: the record's own is deleted) */
+    /* recorded on Windows 11 (run16 p10_sweep187, q1440.mark.*, x64 = x86) */
+    for (k = 0; k < 24; k++) {
+        static const char *const what[] = { "simple", "SaveDC_left_open", "RestoreDC_without_SaveDC", "empty" }, *const on[] = { "memory_DC", "metafile_DC", "enhanced_metafile_DC" };
+        static const int once[] = { 1, 2, 1, 1 }, twice[] = { 2, 4, 1, 2 };
+        int meta = k / 4 % 3 == 1, s1, s2, p1, p2, w0 = k % 4;
+        HDC d = meta ? CreateMetaFileW(NULL) : k / 4 % 3 ? CreateEnhMetaFileW(NULL, NULL, NULL, NULL) : CreateCompatibleDC(NULL);
+        w = CreateMetaFileW(NULL);
+        if (w0 != 3) Rectangle(w, 0, 0, 5, 5);
+        if (w0 == 1) SaveDC(w);
+        if (w0 == 2) RestoreDC(w, -1);
+        m = CloseMetaFile(w);
+        RestoreDC(d, SaveDC(d));
+        g_played = 0;
+        CHECK(k < 12 ? PlayMetaFile(d, m) : EnumMetaFile(d, m, play_record, 0), "%s.%s: fails", on[k / 4 % 3], what[w0]);
+        CHECK(k < 12 || g_played == (w0 != 3) + (w0 == 1 || w0 == 2), "EnumMetaFile.%s.%s: %d records", on[k / 4 % 3], what[w0], g_played);
+        p1 = playing(d); s1 = SaveDC(d); PlayMetaFile(d, m); p2 = playing(d); s2 = SaveDC(d);
+        CHECK(p1 == !meta && p2 == !meta && s1 == (meta ? 1 : once[w0]) && s2 == (meta ? 1 : twice[w0]), "%sMetaFile.%s.%s: mark %d %d, SaveDC %d %d", k < 12 ? "Play" : "Enum", on[k / 4 % 3], what[w0], p1, p2, s1, s2);
+        DeleteMetaFile(m);
+    }
     g_dc = CreateCompatibleDC(NULL);
     g_raise = 1;
     CHECK(seh_call(enum_emf, CloseEnhMetaFile(e), &n) == 1 && playing(g_dc) == 1 && SaveDC(g_dc) == 2, "EnumEnhMetaFile: playing %d", playing(g_dc));
@@ -1677,13 +1697,13 @@ static void x_close_mmio(void)
         CHECK(!g_self && g_io_closed == 1 && !g_io_after, "closed inside, %d: %u, MMIOM_CLOSE %ld, %ld calls after it", k, g_self, g_io_closed, g_io_after);
         CHECK((r = mmioClose(g_io, 0)) == MMSYSERR_INVALHANDLE, "closed inside, %d: %u", k, r);
     }
-    /* a call of another fiber of the thread is in progress (inferred from the recorded close inside the procedure) */
+    /* a call of another fiber of the thread is in progress (recorded: q1440.mmio2.mmioClose_in_another_fiber.*) */
     g_closer[0] = ConvertThreadToFiber(NULL); g_closer[1] = CreateFiber(0, close_fiber, NULL);
     i.pIOProc = io_switch;
     g_io = mmioOpenW(NULL, &i, MMIO_READ);
     io_read(b);
     CHECK(!g_fiber_closed && (r = mmioClose(g_io, 0)) == MMSYSERR_INVALHANDLE, "another fiber: %u, then %u", g_fiber_closed, r);
-    /* a call that began on this thread and ended on another one (inferred) */
+    /* a call that began on this thread and ended on another one (recorded: the close waits for nobody) */
     g_closer[1] = CreateFiber(0, read_fiber, NULL);
     i.pIOProc = io_moves;
     g_io = mmioOpenW(NULL, &i, MMIO_READ);
@@ -1745,7 +1765,7 @@ static void x_acm_remove_rows(void)
         close = acmDriverClose(had, 0);
         gone = acmDriverRemove(h, 0);
         again = acmDriverRemove(h, 0);
-        CHECK(!add && !ask && !open && busy == ACMERR_BUSY && !close && g_acm_in == w[i / 2].in[i & 1] && (int)gone == w[i / 2].after[i & 1] && again == MMSYSERR_INVALHANDLE,
+        CHECK(!add && !ask && !open && busy == MMSYSERR_ALLOCATED && !close && g_acm_in == w[i / 2].in[i & 1] && (int)gone == w[i / 2].after[i & 1] && again == MMSYSERR_INVALHANDLE,
               "in %x, %d: %u %u %u, open: %u, %u, inside %ld, acmDriverRemove %u, again %u", w[i / 2].at, i & 1, add, ask, open, busy, close, (long)g_acm_in, gone, again);
         CHECK(!strcmp(g_acm_log, i == 10 ? " 1 2 3 600a 600a 3 4 4 5 4 5 6)" : i == 12 ? " 1 2 3 600a 600a 3 4 4 5 6 4 5 6)" : w[i / 2].log), "in %x, %d:%s", w[i / 2].at, i & 1, g_acm_log);
         if (g_acm_other && g_acm_in == -99) { Sleep(50); CHECK(R->other_back && R->other_ret == MMSYSERR_INVALHANDLE, "the other thread: back %ld, %ld", R->other_back, (long)R->other_ret); }
