@@ -7,6 +7,7 @@
  * and schema queries (JetGetTableColumnInfoW).
  */
 #include "titania.h"
+#include "util/completing.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -315,11 +316,11 @@ struct TableData {
 
 struct DbIoState {
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;     /* serializes disk I/O for this unix_path off g_ese_lock */
-    pthread_mutex_t state_mu = PTHREAD_MUTEX_INITIALIZER;    /* leaf lock for gen/inflight/cv, never held across disk I/O */
+    pthread_mutex_t state_mu = PTHREAD_MUTEX_INITIALIZER;    /* leaf lock for gen/saving/cv, never held across disk I/O */
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     uint64_t save_gen = 0;
     uint64_t flushed_gen = 0;
-    int inflight = 0;
+    tt_completing saving;   /* queue_db_save .. flush_db_saves */
     ~DbIoState() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&state_mu); pthread_mutex_destroy(&io_lock); }
 };
 
@@ -442,7 +443,7 @@ void wait_db_io_idle(const std::shared_ptr<DbIoState> &io)
     tt_nosuspend_enter();
     pthread_mutex_lock(&io->state_mu);
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    while (io->inflight > 0) pthread_cond_wait(&io->cv, &io->state_mu);
+    io->saving.wait(&io->cv, &io->state_mu);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     pthread_mutex_unlock(&io->state_mu);
     tt_nosuspend_leave();
@@ -625,7 +626,8 @@ struct PendingDbSave {
     uint64_t gen = 0;
 };
 
-/* Snapshot db into saves under g_ese_lock; actual write+fdatasync+rename runs off g_ese_lock under per-path io_lock. */
+/* Snapshot db into saves under g_ese_lock; actual write+fdatasync+rename runs off g_ese_lock under per-path io_lock.
+ * What was queued must be flushed: until then the thread cannot be stopped (util/completing.h). */
 LONG queue_db_save(const std::shared_ptr<DatabaseData> &db, std::vector<PendingDbSave> &saves)
 {
     if (!db || db->unix_path.empty()) return JET_errSuccess;
@@ -639,7 +641,7 @@ LONG queue_db_save(const std::shared_ptr<DatabaseData> &db, std::vector<PendingD
     {
         tt::ScopedLock sl(s.io->state_mu);
         s.gen = ++s.io->save_gen;
-        s.io->inflight++;
+        s.io->saving.begin();
     }
     db->dirty = false;
     saves.push_back(std::move(s));
@@ -658,7 +660,7 @@ LONG collect_db_barrier(const std::shared_ptr<DatabaseData> &db,
     }
     if (db->io) {
         tt::ScopedLock sl(db->io->state_mu);
-        if (db->io->inflight > 0 || db->io->save_gen > db->io->flushed_gen)
+        if (db->io->saving.under_way || db->io->save_gen > db->io->flushed_gen)
             waits.push_back(db->io);
     }
     return JET_errSuccess;
@@ -695,7 +697,7 @@ LONG flush_db_saves(const std::vector<PendingDbSave> &saves)
         }
         {
             tt::ScopedLock sl(s.io->state_mu);
-            if (--s.io->inflight == 0) pthread_cond_broadcast(&s.io->cv);
+            s.io->saving.end(&s.io->cv);
         }
     }
     return first_err;

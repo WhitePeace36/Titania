@@ -24,6 +24,7 @@ extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
 #include "util/ascii.h"
+#include "util/completing.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/win_path.h"
@@ -1862,7 +1863,7 @@ struct mailslot_core {
     bool server_alive = true;
     bool async_server = false;
     bool from_nt_write = false;
-    uint32_t completing = 0;
+    tt_completing completing;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     bool cv_init = false;
@@ -1997,13 +1998,13 @@ bool tt_mailslot_any(void)
 template <class L> static void mailslot_finish_cancelled(mailslot_core *c, L &hit)
 {
     if (!hit.empty()) {
-        c->completing++;
+        c->completing.begin();
         pthread_mutex_unlock(&c->mu);
         for (mailslot_pending &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
         pthread_mutex_lock(&c->mu);
-        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+        c->completing.end(&c->cv);
     }
-    while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
+    c->completing.wait(&c->cv, &c->mu);
     pthread_mutex_unlock(&c->mu);
 }
 
@@ -2481,7 +2482,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         c->msgs.push_back(std::move(payload));
         pthread_cond_signal(&c->cv);
     }
-    if (!completed.empty()) c->completing++;
+    if (!completed.empty()) c->completing.begin();
     pthread_mutex_unlock(&c->mu);
     for (auto &dr : completed) {
         NTSTATUS pst = dr.delivered ? 0 : (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */;
@@ -2494,7 +2495,7 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
     }
     if (!completed.empty()) {
         pthread_mutex_lock(&c->mu);
-        if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+        c->completing.end(&c->cv);
         pthread_mutex_unlock(&c->mu);
     }
     if (done) *done = len;
