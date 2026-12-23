@@ -188,7 +188,8 @@ void thread_join(HANDLE h)
 {
     if (!h) return;
     /* the thread itself dropped the last reference: it ends after returning */
-    if (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()) w32.WaitForSingleObject(h, 0xFFFFFFFF);
+    if (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId())
+        while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */) tt::answer_sent_messages();   /* it delivers to the program */
     w32.CloseHandle(h);
 }
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
@@ -1300,7 +1301,7 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
         while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
             REFERENCE_TIME n = now_100ns();
             if (ms != 0xFFFFFFFF && n >= deadline) break;
-            cond_wait_ms(ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
+            cond_wait_answering(ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));   /* (CBaseRenderer: WaitDispatchingMessages) */
         }
         st = state_;
     }
@@ -1584,7 +1585,7 @@ void Renderer::wait_render()
 {
     abort_render();
     cond_broadcast();
-    while (rendering_) cond_wait();
+    while (rendering_) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
 }
 HRESULT Renderer::on_stop()
 {

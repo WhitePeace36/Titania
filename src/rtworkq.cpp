@@ -17,6 +17,7 @@
 #include "mmcss.h"
 #include "com_server.h"
 #include "util/guest_probe.h"
+#include "util/sent_messages.h"
 #include <pthread.h>
 #include <limits.h>
 #include <deque>
@@ -745,7 +746,7 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
     {
         tt::ScopedLock l(q->m);
         while (q->running > (is_current_queue(q) ? 1 : 0))
-            pthread_cond_wait(&q->idle, &q->m);
+            tt::cond_wait_answering(&q->idle, &q->m);
     }
     unref_queue(q);
 }
@@ -776,12 +777,6 @@ struct PeriodicFrame {
 };
 __thread PeriodicFrame *periodic_frames = nullptr;
 
-bool is_periodic_running(TimedItem *it)
-{
-    for (PeriodicFrame *f = periodic_frames; f; f = f->prev)
-        if (f->it == it) return true;
-    return false;
-}
 int current_thread_periodic_depth(void)
 {
     int n = 0;
@@ -911,7 +906,7 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     }
 }
 
-void stop_item(TimedItem *it, bool shutdown)
+void stop_item(TimedItem *it)
 {
     if (!it->tp) return;
     if (it->key & KEY_WAITING) {
@@ -923,8 +918,8 @@ void stop_item(TimedItem *it, bool shutdown)
     tp().set_timer(it->tp, nullptr, 0, 0);
     /* Per Windows MSDN, MFRemovePeriodicCallback/RtwqRemovePeriodicCallback does NOT block on an
      * in-flight periodic callback (callers may hold a lock the callback acquires; it->refs keeps
-     * it and its IUnknown context alive until the callback returns). Shutdown waits for all. */
-    if (!(it->key & KEY_PERIODIC) || (shutdown && !is_periodic_running(it))) tp().wait_timer(it->tp, TRUE);
+     * it and its IUnknown context alive until the callback returns). Shutdown waits for all (active_periodic). */
+    if (!(it->key & KEY_PERIODIC)) tp().wait_timer(it->tp, TRUE);
     tp().close_timer(it->tp);
 }
 
@@ -943,7 +938,7 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
             if (match(timed_items[i], key)) { it = timed_items[i]; timed_items[i] = timed_items.back(); timed_items.pop_back(); break; }
     }
     if (!it) return RTWQ_E_NOT_FOUND;
-    stop_item(it, false);
+    stop_item(it);
     if (it->key & KEY_WAITING) {
         IMFAsyncResult_ *r = it->r;
         LONG prio = it->priority;
@@ -963,7 +958,7 @@ void cancel_all_timed_items(void)
         all.swap(timed_items);
     }
     for (TimedItem *it : all) {
-        stop_item(it, true);
+        stop_item(it);
         /* On Windows, RtwqShutdown() stops pending scheduled timers without releasing their
          * IRtwqAsyncResult reference (rtworkq/tests/rtworkq.c expects refcount == 1 after Release). */
         if (!(it->key & (KEY_PERIODIC | KEY_WAITING))) it->r = nullptr;
@@ -972,7 +967,7 @@ void cancel_all_timed_items(void)
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
     int mine = current_thread_periodic_depth();
     tt::ScopedLock l(timed_lock);
-    while (active_periodic > mine) pthread_cond_wait(&periodic_idle, &timed_lock);
+    while (active_periodic > mine) tt::cond_wait_answering(&periodic_idle, &timed_lock);
 }
 
 /* ================================================================== join & deadline tables */
@@ -1027,7 +1022,7 @@ HRESULT tt_rtwq_startup(void)
     {
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
-            while (platform_shutting_down) pthread_cond_wait(&platform_cv, &platform_lock_m);
+            while (platform_shutting_down) tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
         int prev = startup_count++;
         if (prev == 0) {
@@ -1065,7 +1060,7 @@ HRESULT tt_rtwq_shutdown(void)
         tt::ScopedLock l(platform_lock_m);
         if (!in_platform_transition) {
             while (platform_shutting_down || (platform_starting_up && startup_count == 1))
-                pthread_cond_wait(&platform_cv, &platform_lock_m);
+                tt::cond_wait_answering(&platform_cv, &platform_lock_m);
         }
         if (startup_count <= 0) return S_OK;
         if (--startup_count > 0) return S_OK;
@@ -1313,7 +1308,9 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
-    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, 0 };
+    const ULONGLONG k = KEY_SCHEDULED | alloc_timed_seq();
+    if (key) *key = k;   /* before anything is made: a bad pointer raises here */
+    TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
     result->AddRef();
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -1323,7 +1320,6 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
     else if (clamped > LLONG_MAX / 10000) clamped = LLONG_MAX / 10000;
     LONGLONG due = clamped * 10000;
 
-    if (key) *key = it->key;   /* before the timer can fire */
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
@@ -1353,13 +1349,14 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
-    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, priority };
+    const ULONGLONG k = KEY_WAITING | alloc_timed_seq();
+    if (key) *key = k;
+    TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };
     result->AddRef();
     if (event) {
         it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
         if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     }
-    if (key) *key = it->key;
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
@@ -1385,12 +1382,12 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
     if (!cb) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
+    if (key) *key = seq;
     TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
     if (ctx) ctx->AddRef();
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     LONGLONG due = -10 * 10000;
-    if (key) *key = seq;
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {

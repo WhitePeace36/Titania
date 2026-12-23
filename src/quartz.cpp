@@ -25,6 +25,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
+#include "util/sent_messages.h"
 #include "util/unwind_lock.h"
 #include <optional>
 #include <deque>
@@ -476,6 +477,8 @@ public:
     /* IMediaControl::Run while a filter is still cueing: the graph is running, its filters stay paused until the
      * worker sees every filter cued and runs them (Windows) */
     bool run_pending_ = false, async_quit_ = false;
+    bool worker_starting_ = false;        /* async_run_main is in start_filters() */
+    bool worker_ref_ = false;             /* and holds a reference of the graph (Release) */
     unsigned run_gen_ = 0;           /* the run that counts: a start whose number is older has been cancelled */
     FILTER_STATE want_ = State_Stopped;   /* what the last Run, Pause or Stop asked for */
     std::vector<pthread_t> starters_;     /* the threads in start_filters() */
@@ -513,6 +516,32 @@ public:
         HRESULT def_src = S_FALSE, def_dst = S_FALSE;
     } fs_;
 
+    /* A method that handles sent messages while it waits holds a reference of its own: the program's window procedure
+     * can release the last one. */
+    struct Pin {
+        struct Ref { Graph *g; ~Ref() { g->inner_release(); } } ref;
+        tt_unwind_entry on_unwind;
+        __attribute__((always_inline)) explicit Pin(Graph *g)
+            : ref{ (g->inner_addref(), g) }, on_unwind(g, [](void *p) { static_cast<Graph *>(p)->inner_release(); }) {}
+    };
+
+    /* this thread handles a message that another thread sent and still waits for */
+    static bool in_sent_message() { return (tt_user_in_send_message_ex(nullptr) & 9u /* ISMEX_SEND | ISMEX_REPLIED */) == 1u; }
+    /* A filter's Run on the worker can be sending the message whose handler releases the graph. The graph cannot go
+     * before that Run is back, which waits for the handler: the worker takes the reference over. */
+    ULONG WINAPI Release() override
+    {
+        if (outer() || !in_sent_message()) return AggCom::Release();
+        bool worker;
+        {
+            tt::ScopedLock al(async_lock_);
+            if (!worker_ref_ && worker_starting_) { worker_ref_ = true; inner_addref(); }
+            worker = worker_ref_;
+        }
+        const ULONG r = inner_release();
+        return r && worker ? r - 1 : r;
+    }
+
     Graph()
     {
         pthread_mutexattr_t a;
@@ -527,7 +556,7 @@ public:
     {
         HANDLE t;
         cancel_run(State_Stopped);
-        wait_starts();
+        wait_starts(true);
         {
             tt::ScopedLock l(lock_);
             {
@@ -1822,6 +1851,7 @@ public:
     }
     HRESULT pause()
     {
+        Pin pin(this);
         bool from_stopped = false;
         ComBoxQ *clk = nullptr;
         REFERENCE_TIME st = 0;
@@ -1836,7 +1866,8 @@ public:
             }
             cancel_run(State_Paused);
         }
-        wait_starts();
+        wait_starts(true);
+        { tt::ScopedLock l(lock_); from_stopped = state_ == State_Stopped; }   /* a message handled there can have stopped the graph */
         if (clk) {
             REFERENCE_TIME t = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
@@ -1898,22 +1929,18 @@ public:
         pthread_cond_broadcast(&async_cond_);   /* get_state waits for the pending run to end */
         return ran;
     }
-    /* After cancel_run(): waits until no other thread is telling a filter to run, so that Pause and Stop come after it.
-     * Windows holds the graph's lock across both. The wait ends after a second, for a filter whose Run waits for this
-     * very thread: start_filters() then stops or pauses that filter itself. */
-    void wait_starts()
+    /* Waits until no other thread is telling a filter to run, so that this call comes after it. Windows holds the
+     * graph's lock across both. The wait ends after a second, for a filter whose Run waits for this very thread:
+     * start_filters() then stops or pauses that filter itself. `cancel`: for Pause and Stop, after cancel_run(); a Run
+     * from a message handled in the wait is cancelled too. */
+    void wait_starts(bool cancel)
     {
         const REFERENCE_TIME deadline = now_100ns() + 10000000;
-        for (;;) {
-            {
-                tt::ScopedLock al(async_lock_);
-                if (!starting_elsewhere_locked() || now_100ns() >= deadline) return;
-                cond_wait_ms(&async_cond_, &async_lock_, 10);
-            }
-            /* the filter's Run can be sending a message to a window of this thread */
-            static const auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageW");
-            uint64_t msg[8];
-            if (peek) peek(msg, nullptr, 0, 0, 0x0040u << 16 /* PM_NOREMOVE | PM_QS_SENDMESSAGE */);
+        tt::ScopedLock al(async_lock_);
+        const FILTER_STATE want = want_;
+        while (starting_elsewhere_locked() && now_100ns() < deadline) {
+            tt::cond_wait_answering(&async_cond_, &async_lock_);
+            if (cancel) { want_ = want; run_pending_ = false; run_gen_++; }
         }
     }
     /* another thread is in the middle of a start (async_lock_ held) */
@@ -2020,7 +2047,18 @@ public:
             bool cued = all_cued(fs, 10);
             for (auto *b : boxes) b->unpin();
             if (cued) {
+                {
+                    tt::ScopedLock al(g->async_lock_);
+                    g->worker_starting_ = true;
+                }
                 g->start_filters(g->default_start(), gen);
+                bool ref;
+                {
+                    tt::ScopedLock al(g->async_lock_);
+                    ref = g->worker_ref_;
+                    g->worker_starting_ = g->worker_ref_ = false;
+                }
+                if (ref && !g->inner_release()) return;   /* the graph is gone */
             } else {
                 tt::ScopedLock al(g->async_lock_);
                 if (!g->async_quit_ && g->run_pending_ && gen == g->run_gen_)
@@ -2047,6 +2085,7 @@ public:
     /* IMediaControl::Run: pause first; while a filter is still cueing, S_FALSE and the filters run later */
     HRESULT run()
     {
+        Pin pin(this);
         bool was_stopped = false;
         {
             tt::ScopedLock l(lock_);
@@ -2079,6 +2118,7 @@ public:
     /* IMediaFilter::Run: the filters run at once, from stopped without a pause (Windows) */
     HRESULT filter_run(REFERENCE_TIME start)
     {
+        Pin pin(this);
         bool was_stopped = false;
         {
             tt::ScopedLock l(lock_);
@@ -2093,6 +2133,7 @@ public:
             set_state(State_Running);
             gen = new_run();
         }
+        wait_starts(false);   /* or a filter gets the start time of the run this one replaces last */
         return start_filters(start, gen);
     }
     HRESULT stop_filters()
@@ -2110,7 +2151,7 @@ public:
     HRESULT halt()
     {
         const bool was_running = cancel_run(State_Stopped);
-        wait_starts();
+        wait_starts(true);
         if (was_running) {
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) b->f->Pause();
@@ -2119,6 +2160,7 @@ public:
     }
     HRESULT stop()
     {
+        Pin pin(this);
         {
             tt::ScopedLock l(lock_);
             if (state_ == State_Stopped) return S_OK;
@@ -2139,15 +2181,17 @@ public:
     HRESULT get_state(DWORD ms, FILTER_STATE *st)
     {
         if (!st) return E_POINTER;
+        Pin pin(this);
         REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
         /* a run still cueing: wait on non-recursive async_lock_ outside lock_ so async_run_main can finish */
         if (ms) {
             tt::ScopedLock al(async_lock_);
             bool on_async = async_tid_set_ && pthread_equal(pthread_self(), async_tid_);
-            while (!on_async && (run_pending_ || starting_elsewhere_locked())) {
+            const bool in_sent = in_sent_message();   /* that can be from the filter's Run, which waits for this very handler */
+            while (!on_async && (run_pending_ || (!in_sent && starting_elsewhere_locked()))) {
                 REFERENCE_TIME n = now_100ns();
                 if (ms != 0xFFFFFFFF && n >= deadline) break;
-                cond_wait_ms(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+                tt::cond_wait_answering(&async_cond_, &async_lock_, ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
             }
         }
         FILTER_STATE cur_state;
@@ -2328,6 +2372,7 @@ HRESULT MediaControl::GetState(LONG ms, OAFilterState *state)
 HRESULT MediaControl::RenderFile(BSTR file) { return g->RenderFile(file, nullptr); }
 HRESULT MediaControl::StopWhenReady()
 {
+    Graph::Pin pin(g);
     HRESULT hr = g->pause();
     if (hr < 0) return hr;
     FILTER_STATE s;
@@ -2388,12 +2433,13 @@ HRESULT MediaEvent::GetEventHandle(OAEVENT *h)
 HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
 {
     if (!code || !p1 || !p2) return null_arg_fault(1);
+    Graph::Pin pin(g);
     pthread_mutex_lock(&g->ev_lock_);
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
     while (g->events_.empty()) {
         REFERENCE_TIME n = now_100ns();
         if (ms != -1 && n >= deadline) break;
-        cond_wait_ms(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+        tt::cond_wait_answering(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
     }
     if (g->events_.empty()) {
         w32.ResetEvent(g->ev_handle_);   /* Windows: also when signalled without a queued event (notification off) */
@@ -2412,6 +2458,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
 {
     if (!code) return null_arg_fault(1);   /* Win11: unchecked, like GetEvent, GetRate, GetCapabilities */
     *code = 0;
+    Graph::Pin pin(g);
     {
         tt::ScopedLock l(g->lock_);
         if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
@@ -2427,7 +2474,7 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;
         REFERENCE_TIME n = now_100ns();
         if (ms != -1 && n >= deadline) break;
-        cond_wait_ms(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+        tt::cond_wait_answering(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 10 : (DWORD)std::min<REFERENCE_TIME>((deadline - n) / 10000 + 1, 10));
     }
     LONG c = g->completion_;
     bool nonotify = g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY;

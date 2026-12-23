@@ -17,6 +17,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
+#include "util/sent_messages.h"
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -2419,7 +2420,7 @@ public:
     IMFAsyncResult_ *wait()
     {
         tt::ScopedLock l(m_);
-        while (!done_) pthread_cond_wait(&c_, &m_);
+        while (!done_) tt::cond_wait_answering(&c_, &m_);   /* the program's handler works on another thread */
         IMFAsyncResult_ *r = res_;
         res_ = nullptr;
         return r;

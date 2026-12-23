@@ -16,6 +16,7 @@
 #include "util/clock_sync.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/sent_messages.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -786,7 +787,7 @@ public:
                 if (pthread_equal(pthread_self(), tid)) { self = true; break; }
             }
             if (!self) {
-                while (!render_tids_.empty() || thread_running_) pthread_cond_wait(&cond_, &lock_);
+                while (!render_tids_.empty() || thread_running_) tt::cond_wait_answering(&cond_, &lock_);   /* the grabber's callback is the program's */
             }
         }
         if (t && k) t.get()->CancelTimer(k.get());
@@ -2810,6 +2811,10 @@ public:
     /* Exclusive FFmpeg / IMFByteStream I/O state (never hold lock_ across FFmpeg or COM callbacks) */
     bool io_busy_ = false;
     pthread_t io_tid_{};
+    /* what the I/O works on: members, so that they are dropped when the byte stream raises (io_unwound) */
+    ComRef<IMFByteStream_> io_bs_;
+    std::vector<ComRef<IMFMediaType_>> io_types_;
+    std::vector<uint8_t> io_data_;
     bool close_pending_ = false;
     /* Pure RIFF/WAVE writer state (no external codec / FFmpeg dependency) */
     bool wav_header_written_ = false;
@@ -3020,12 +3025,13 @@ public:
             tt::ScopedLock l(s->lock_);
             if (!s->io_busy_ || !pthread_equal(s->io_tid_, pthread_self())) return;   /* already released */
         }
-        ComRef<IMFByteStream_> none;
-        s->release_io_and_cleanup(none);
+        s->release_io_and_cleanup();
     }
-    void release_io_and_cleanup(ComRef<IMFByteStream_> &pinned_bs)
+    void release_io_and_cleanup()
     {
-        ComRef<IMFByteStream_> deferred_bs;
+        ComRef<IMFByteStream_> deferred_bs, bs;
+        std::vector<ComRef<IMFMediaType_>> types;
+        std::vector<uint8_t> data;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -3033,6 +3039,9 @@ public:
         {
             tt::ScopedLock l(lock_);
             io_busy_ = false;
+            bs.swap(io_bs_);
+            types.swap(io_types_);
+            data.swap(io_data_);
             if (close_pending_) {
                 close_pending_ = false;
                 detach_muxer_locked(
@@ -3048,7 +3057,8 @@ public:
         archive_free_ffmpeg(fmt, io);
 #endif
         deferred_bs.reset();
-        pinned_bs.reset();
+        bs.reset();
+        types.clear();
         Release();   /* matches AddRef taken when io_busy_ was acquired */
     }
 
@@ -3177,15 +3187,13 @@ public:
     }
 #endif
 
-    HRESULT write_sample(ArchiveStreamSink *s, const ArchiveSampleData &data)
+    HRESULT write_sample(ArchiveStreamSink *s, ArchiveSampleData &data)
     {
-        ComRef<IMFByteStream_> bs;
-        std::vector<ComRef<IMFMediaType_>> snap_types;
         {
             tt::ScopedLock l(lock_);
             while (io_busy_) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                pthread_cond_wait(&io_cond_, &lock_);
+                tt::cond_wait_answering(&io_cond_, &lock_);
             }
             if (shutdown_) return MF_E_STREAMSINK_REMOVED;
             if (finalized_ || state_ == STOPPED) return MF_E_INVALIDREQUEST;
@@ -3193,19 +3201,20 @@ public:
             if (!bs_) return MF_E_STREAMSINK_REMOVED;
             io_busy_ = true;
             io_tid_ = pthread_self();
-            bs = bs_;
+            io_bs_ = bs_;
+            io_data_.swap(data.bytes);
             AddRef();
-            snap_types.reserve(streams_.size());
-            for (auto *st : streams_) snap_types.push_back(st->current_);
+            io_types_.reserve(streams_.size());
+            for (auto *st : streams_) io_types_.push_back(st->current_);
         }
 
         tt_unwind_entry u(this, io_unwound);
         HRESULT hr = S_OK;
-        const BYTE *p = data.bytes.empty() ? nullptr : data.bytes.data();
-        DWORD len = (DWORD)data.bytes.size();
+        const BYTE *p = io_data_.empty() ? nullptr : io_data_.data();
+        DWORD len = (DWORD)io_data_.size();
 
         if (kind_ == ARCHIVE_WAVE) {
-            hr = wav_ensure_header_unlocked(bs.get(), snap_types);
+            hr = wav_ensure_header_unlocked(io_bs_.get(), io_types_);
             if (hr >= 0) {
                 uint64_t new_data = wav_data_bytes_ + len;
                 uint64_t pad = new_data & 1u;
@@ -3213,13 +3222,13 @@ public:
                     (uint64_t)(wav_header_size_ - 8u) + new_data + pad > UINT32_MAX) {
                     hr = (HRESULT)0x80070216;
                 } else if (len) {
-                    hr = archive_bs_write_all(bs.get(), p, len);
+                    hr = archive_bs_write_all(io_bs_.get(), p, len);
                     if (hr >= 0) wav_data_bytes_ = new_data;
                 }
             }
         } else {
 #ifdef TT_HAVE_FFMPEG
-            HRESULT mhr = ensure_muxer_unlocked(bs.get(), snap_types);
+            HRESULT mhr = ensure_muxer_unlocked(io_bs_.get(), io_types_);
             if (mhr >= 0 && fmt_ && s->av_st_) {
                 AVPacket *pkt = av.av_packet_alloc();
                 if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
@@ -3247,7 +3256,7 @@ public:
                 }
             } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? bs.get()->Write(p, len, &written) : S_OK;
+                hr = len ? io_bs_.get()->Write(p, len, &written) : S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
@@ -3256,7 +3265,7 @@ public:
             (void)s;
             if (archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? bs.get()->Write(p, len, &written) : S_OK;
+                hr = len ? io_bs_.get()->Write(p, len, &written) : S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -3268,8 +3277,7 @@ public:
             tt::ScopedLock l(lock_);
             mux_active_ = true;
         }
-        snap_types.clear();
-        release_io_and_cleanup(bs);
+        release_io_and_cleanup();
         return hr;
     }
 
@@ -3463,7 +3471,7 @@ public:
                     /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
                     close_pending_ = true;
                 } else {
-                    while (io_busy_) pthread_cond_wait(&io_cond_, &lock_);
+                    while (io_busy_) tt::cond_wait_answering(&io_cond_, &lock_);
                     detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
                         &fmt, &io
@@ -3495,23 +3503,21 @@ public:
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_POINTER;
-        ComRef<IMFByteStream_> bs;
-        std::vector<ComRef<IMFMediaType_>> snap_types;
         {
             tt::ScopedLock l(lock_);
             while (io_busy_) {
                 if (pthread_equal(pthread_self(), io_tid_)) return MF_E_INVALIDREQUEST;
-                pthread_cond_wait(&io_cond_, &lock_);
+                tt::cond_wait_answering(&io_cond_, &lock_);
             }
             if (shutdown_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
             finalized_ = true;
             io_busy_ = true;
             io_tid_ = pthread_self();
-            bs = bs_;
+            io_bs_ = bs_;
             if (kind_ == ARCHIVE_WAVE) {
-                snap_types.reserve(streams_.size());
-                for (auto *st : streams_) snap_types.push_back(st->current_);
+                io_types_.reserve(streams_.size());
+                for (auto *st : streams_) io_types_.push_back(st->current_);
             }
             AddRef();
         }
@@ -3519,7 +3525,7 @@ public:
         tt_unwind_entry u(this, io_unwound);
         HRESULT fin_hr = S_OK;
         if (kind_ == ARCHIVE_WAVE) {
-            fin_hr = wav_finalize_unlocked(bs.get(), snap_types);
+            fin_hr = wav_finalize_unlocked(io_bs_.get(), io_types_);
         } else {
 #ifdef TT_HAVE_FFMPEG
             if (fmt_ && header_written_ && !trailer_written_) {
@@ -3528,9 +3534,8 @@ public:
             }
 #endif
         }
-        if (bs) bs.get()->Flush();
-        snap_types.clear();
-        release_io_and_cleanup(bs);
+        if (io_bs_) io_bs_.get()->Flush();
+        release_io_and_cleanup();
 
         IMFAsyncResult_ *res = nullptr;
         HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &res);

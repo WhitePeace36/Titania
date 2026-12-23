@@ -1353,7 +1353,7 @@ public:
                 size_t other = 0;
                 for (DWORD t : notify9_state_->active_tids) if (t != self_tid) ++other;
                 if (other == 0) break;
-                pthread_cond_wait(&notify9_state_->cv, &notify9_state_->mu);
+                tt::cond_wait_answering(&notify9_state_->cv, &notify9_state_->mu);   /* NotifyEvent calls the graph's sink */
             }
             pthread_mutex_unlock(&notify9_state_->mu);
         }
@@ -2030,7 +2030,7 @@ public:
                 bool busy = false;
                 for (DWORD t : st->active_tids) if (t != self_tid) { busy = true; break; }
                 if (!busy) break;
-                pthread_cond_wait(&st->cv, &st->mu);
+                tt::cond_wait_answering(&st->cv, &st->mu);
             }
         }
         if (h) {
@@ -5201,7 +5201,11 @@ public:
         if (!h) return;
         memset(h, 0, sizeof *h);
         h->lpData = (char *)(h + 1);
-        { tt::AppCall app; memcpy(h->lpData, p, n); }   /* the program's sample: may raise */
+        {
+            tt_unwind_entry u(h, free);
+            tt::AppCall app;
+            memcpy(h->lpData, p, n);   /* the program's sample: may raise */
+        }
         h->dwBufferLength = n;
         if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h) || mm_.waveOutWrite(wo_, h, sizeof *h)) { free(h); return; }
         hdrs_.push_back(h);

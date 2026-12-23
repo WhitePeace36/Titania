@@ -12,6 +12,7 @@
 #pragma once
 #include "mf.h"
 #include "oleauto.h"
+#include "util/sent_messages.h"
 #include <pthread.h>
 #include <vector>
 #include <string>
@@ -754,6 +755,15 @@ public:
         for (unsigned i = 0; i < depth; i++) pthread_mutex_lock(&lock_);
     }
     void cond_wait() { cond_wait_until(nullptr); }
+    /* one turn of a wait for a thread that can be calling the program (util/sent_messages.h), lock_ as in cond_wait() */
+    void cond_wait_answering(DWORD ms = 10)
+    {
+        cond_wait_ms(ms < 10 ? ms : 10);
+        unsigned depth = 0;
+        while (pthread_mutex_unlock(&lock_) == 0) depth++;
+        tt::answer_sent_messages();
+        while (depth--) pthread_mutex_lock(&lock_);
+    }
     void cond_wait_ms(DWORD ms)
     {
         struct timespec ts;

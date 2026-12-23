@@ -18,6 +18,7 @@
 #include "util/file_url.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
+#include "util/sent_messages.h"
 #include "util/unwind_lock.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -325,7 +326,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         TexSpec tex = {};
         HRESULT hr;
         {
-            UnwindLock l(lock_);   /* writes the program's memory, reads its byte stream */
+            UnwindLock l(lock_);   /* reads the program's byte stream, uses its decoder */
             hr = read_locked(index, flags, actual, sflags, ts, sample, &tex);
         }
         if (hr >= 0 && tex.want && *sample) to_texture(tex, *sample);
@@ -1342,7 +1343,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     {
         {
             tt::ScopedLock sl(start_lock_);
-            while (starting_) pthread_cond_wait(&start_cv_, &start_lock_);
+            while (starting_) tt::cond_wait_answering(&start_cv_, &start_lock_);   /* the other start is in the program's source */
             starting_ = true;
         }
         HRESULT hr;
@@ -1363,7 +1364,6 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
             for (const auto &s : streams_) if (s.selected && !s.stream) want_streams++;
             has_pos = has_pending_pos_;
             pos_val = pending_pos_;
-            has_pending_pos_ = false;
         }
         PROPVARIANT pv = {};
         if (has_pos) { pv.vt = VT_I8; pv.hVal = pos_val; }
@@ -1440,7 +1440,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         if (err_hr < 0) return err_hr;
         {
             tt::ScopedLock l(lock_);
-            if (restart_gen_ == gen) need_restart_ = false;
+            if (restart_gen_ == gen) need_restart_ = has_pending_pos_ = false;   /* a start that failed keeps the position */
         }
         return S_OK;
     }

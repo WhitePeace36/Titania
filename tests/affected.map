@@ -8909,4 +8909,5 @@ src/mfsinks.cpp                ^wave_1440_media_lock_faults\b
 src/rtworkq.cpp                ^wave_1440_media_lock_faults\b
 src/util/unwind_lock.h         ^wave_1440_media_lock_faults\b
 src/util/locked_copy.h         ^wave_1440_media_lock_faults\b
+src/util/sent_messages.h       ^wave_1440_media_lock_faults\b
 tests/wave_1440_media_lock_faults.c ^wave_1440_media_lock_faults\b

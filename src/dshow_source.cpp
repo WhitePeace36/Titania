@@ -681,7 +681,7 @@ public:
     /* streaming */
     pthread_mutex_t q_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t q_cond_ = PTHREAD_COND_INITIALIZER;
-    bool quit_ = false, streaming_ = false;
+    bool quit_ = false, streaming_ = false, stopping_ = false;
     HANDLE demux_ = nullptr;
     std::vector<SplitOut *> streams_;       /* the pins being streamed (connected, decoder open) */
     LONGLONG start_ = 0, stop_ = 0;         /* media times of the segment */
@@ -861,7 +861,8 @@ public:
     }
     void stop_streaming()
     {
-        if (!streaming_) return;
+        if (!streaming_ || stopping_) return;
+        stopping_ = true;   /* the joins handle sent messages: the program can call Stop, Run or a seek again */
         pthread_mutex_lock(&q_lock_);
         quit_ = true;
         pthread_cond_broadcast(&q_cond_);
@@ -872,7 +873,7 @@ public:
             for (auto *p : o->q_) av.av_packet_free(&p);
             o->q_.clear();
         }
-        streaming_ = false;
+        streaming_ = stopping_ = false;
     }
     HRESULT on_pause() override
     {
