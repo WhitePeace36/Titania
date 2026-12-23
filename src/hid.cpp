@@ -1445,7 +1445,7 @@ int tt_hid_refresh(void)
             probes.push_back({ n, real });
     }
     tt_si_policy pol;
-    tt_si_load_policy(pol);
+    if (!probes.empty()) tt_si_load_policy(pol);
     std::vector<bool> seen;
     std::vector<std::string> to_scan;
     {

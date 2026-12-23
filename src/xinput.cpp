@@ -50,6 +50,7 @@
 #include <stdarg.h>
 #include <bitset>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,7 @@ struct Pad {
     int synth_ff_next = 0;
     int fd = -1;
     bool synthetic = false;
+    bool hidden = false;             /* Steam's filter hides it now (xi.filter): not for the joystick API's lists */
     std::string path, name, syspath;
     FILE *fflog = nullptr;
     uint16_t vendor = 0, product = 0, version = 0;
@@ -144,6 +146,7 @@ struct {
     Pad *slot[4] = {};
     bool enabled = true;
     uint32_t overlay_seen = 0;   /* tt_steam_overlay_gen the motors follow (input thread) */
+    std::shared_ptr<const tt_si_source> filter;   /* what every Pad::hidden was decided from; none: decide again */
     std::deque<XINPUT_KEYSTROKE> keyq[4];
     bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
     uint32_t next_id = 0;
@@ -558,6 +561,7 @@ void open_device(const std::string &path)
     commit(*p, false);
     publish(p->slot);   /* commit publishes only a change */
     xi.pads.push_back(p);
+    xi.filter.reset();
     notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
     pthread_mutex_unlock(&xi.lock);
     TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
@@ -647,7 +651,6 @@ void *input_thread(void *)
                 if (now - p->ff_sent_at >= RUMBLE_MIN_MS) send_rumble_locked(*p, p->ff_ps, p->ff_pw, rjobs);
                 else wait_ms = std::min(wait_ms, (int)(p->ff_sent_at + RUMBLE_MIN_MS - now));
             }
-            if (p->ff_armed_at && !p->ff_busy && now - p->ff_armed_at > 30000) send_rumble_locked(*p, p->ff_s, p->ff_w, rjobs);
         }
         for (Pad *p : xi.pads) if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
         pthread_mutex_unlock(&xi.lock);
@@ -1185,15 +1188,33 @@ static WINAPI DWORD tt_xinput14_ord109_stub(void) { return 50; /* ERROR_NOT_SUPP
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */
 
-int tt_joy_list(tt_joy_info *out, int max)
+/* Locks xi.lock, with Pad::hidden as the environment and Steam's file say now: decided again only when one of them changed or
+ * a pad came. Files and environment are read without the lock, which the input thread needs. */
+static void lock_filtered()
 {
     pthread_once(&xi.once, start);
-    tt_si_policy pol;
-    tt_si_load_policy(pol);
-    pthread_mutex_lock(&xi.lock);
+    for (std::shared_ptr<const tt_si_source> checked;;) {
+        pthread_mutex_lock(&xi.lock);
+        if (xi.pads.empty()) return;
+        std::shared_ptr<const tt_si_source> src = xi.filter;
+        if (src && src == checked) return;
+        pthread_mutex_unlock(&xi.lock);
+        if (src && src->same()) { checked = std::move(src); continue; }
+        src = std::make_shared<const tt_si_source>(tt_si_source::now());
+        tt_si_policy pol;
+        tt_si_load_policy(pol);
+        pthread_mutex_lock(&xi.lock);
+        for (Pad *p : xi.pads) p->hidden = tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true);
+        xi.filter = std::move(src);
+        return;
+    }
+}
+int tt_joy_list(tt_joy_info *out, int max)
+{
+    lock_filtered();
     int n = 0;
     for (Pad *p : xi.pads) {
-        if (tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) continue;
+        if (p->hidden) continue;
         if (n < max && out) fill_info(*p, &out[n]);
         n++;
     }
@@ -1202,12 +1223,9 @@ int tt_joy_list(tt_joy_info *out, int max)
 }
 bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
 {
-    pthread_once(&xi.once, start);
-    tt_si_policy pol;
-    tt_si_load_policy(pol);
-    pthread_mutex_lock(&xi.lock);
+    lock_filtered();
     Pad *p = by_id_locked(id);
-    if (p && tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) p = nullptr;
+    if (p && p->hidden) p = nullptr;
     if (p && out) fill_info(*p, out);
     pthread_mutex_unlock(&xi.lock);
     return p != nullptr;
