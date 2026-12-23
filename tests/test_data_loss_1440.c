@@ -512,10 +512,12 @@ static HRESULT WINAPI w_stops(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, D
     static sink k; HRESULT h; stop_here((stops *)i, 0); h = w_mkstm(i, n, m, a, b, o); if (h || !((stops *)i)->place) return h;
     memset(&k, 0, sizeof k); st_vtbl = sk_vtbl; st_vtbl.Write = st_write; k.iface.lpVtbl = &st_vtbl; k.refs = 1; k.in = *o; *o = &k.iface; return h;
 }
-static DWORD WINAPI st_copy(void *p) { stops *s = p; s->copy = IStorage_CopyTo(s->from, 0, NULL, NULL, &s->w.iface); return 0; }
+static HRESULT WINAPI w_stopstg(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStorage **o) { stop_here((stops *)i, 2); return w_mkstg(i, n, m, a, b, o); }
+/* place 2: not a copy of from, A is moved, and it stops in CreateStorage */
+static DWORD WINAPI st_copy(void *p) { stops *s = p; s->copy = s->place == 2 ? IStorage_MoveElementTo(s->up, L"A", &s->w.iface, L"A", STGMOVE_MOVE) : IStorage_CopyTo(s->from, 0, NULL, NULL, &s->w.iface); return 0; }
 static HANDLE st_start(stops *s, IStorage *up, IStorage *from, const WCHAR *other, int place)
 {
-    static IStorageVtbl vtbl; HANDLE t; vtbl = w_vtbl; vtbl.CreateStream = w_stops; memset(s, 0, sizeof *s); s->w.iface.lpVtbl = &vtbl; s->w.in = docfile(); s->up = up; s->from = from; s->other = other; s->place = place; s->own = s->copy = 1;
+    static IStorageVtbl vtbl; HANDLE t; vtbl = w_vtbl; vtbl.CreateStream = w_stops; vtbl.CreateStorage = w_stopstg; memset(s, 0, sizeof *s); s->w.iface.lpVtbl = &vtbl; s->w.in = docfile(); s->up = up; s->from = from; s->other = other; s->place = place; s->own = s->copy = 1;
     s->in = CreateEventW(NULL, TRUE, FALSE, NULL); s->go = CreateEventW(NULL, TRUE, FALSE, NULL); t = CreateThread(NULL, 0, st_copy, s, 0, NULL); CHECK(!WaitForSingleObject(s->in, 5000), "the copy does not come to the program's object, or that waits"); return t;
 }
 static void st_end(stops *s, HANDLE t) { CHECK(!WaitForSingleObject(t, 5000), "the copy does not end"); CloseHandle(t); CloseHandle(s->in); CloseHandle(s->go); IStorage_Release(s->w.in); }
@@ -540,6 +542,26 @@ static void meanwhile(int transacted, int place, int how)
     CHECK(late && g_op == S_OK && h == STG_E_REVERTED, "%s, %d %d: %s, = %08lx, Stat of the source = %08lx", what[how], transacted, place, late ? "waited" : "did not wait", (unsigned long)g_op, (unsigned long)h);
     st_end(&s, u); IStorage_Release(a); IStorage_Release(g_root);
 }
+/* A move is over when its source is gone: others that destroy the source meanwhile find nothing (80030002, inferred), and the move gives 0.
+ * One of them that was let on before gave 0 and the move 80030102: who throws the target away then has lost A. One processor and many
+ * rounds, for that order was a matter of luck */
+static DWORD WINAPI st_destroy(void *p) { (void)p; return IStorage_DestroyElement(g_root, L"A"); }
+static void moved(void)
+{
+    static stops s; IStorage *a; HANDLE t[4], u; DWORD code, bad = 0; DWORD_PTR was = 1, all; int k, i;
+    GetProcessAffinityMask(GetCurrentProcess(), &was, &all); SetProcessAffinityMask(GetCurrentProcess(), was & (0 - was));
+    for (k = 0; k < 60 && !bad; k++) {
+        g_root = docfile(); a = mk(g_root, L"A"); put(a, L"s", "text"); IStorage_Release(a); u = st_start(&s, g_root, NULL, L"A", 2);
+        for (i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, st_destroy, NULL, 0, NULL);
+        Sleep(2); SetEvent(s.go);
+        for (i = 0; i < 4; i++) { code = 1; CHECK(!WaitForSingleObject(t[i], 5000), "DestroyElement beside a move never ends"); GetExitCodeThread(t[i], &code); CloseHandle(t[i]); if (code != (DWORD)STG_E_FILENOTFOUND) bad = code + 1; }
+        WaitForSingleObject(u, 5000); a = op(s.w.in, L"A", 0); CHECK(is(a, L"s", "text"), "round %d: the target of the move is not whole", k); if (a) IStorage_Release(a);
+        a = op(g_root, L"A", 0); CHECK(s.copy == S_OK && !bad && !a && s.own == STG_E_ACCESSDENIED, "round %d: move = %08lx, DestroyElement beside it = %08lx, on its own thread %08lx, the source is %s", k, (unsigned long)s.copy, bad ? bad - 1 : (DWORD)STG_E_FILENOTFOUND, (unsigned long)s.own, a ? "there" : "gone");
+        if (a) IStorage_Release(a);
+        st_end(&s, u); IStorage_Release(g_root);
+    }
+    SetProcessAffinityMask(GetCurrentProcess(), was);
+}
 static void two_copies(void)
 {
     static stops s, o; IStorage *root = docfile(), *a = mk(root, L"A"), *b = mk(root, L"B"); HANDLE t, u; put(a, L"s", "a"); put(b, L"s", "b");
@@ -552,7 +574,7 @@ static void storage(void)
     int k; for (k = 0; k < 4; k++) around(k & 1, k >> 1);
     hidden(0); hidden(1);
     thrown(); ended(); for (k = 0; k < 7; k++) meanwhile(k < 4 && k & 1, k < 4 && k >> 1, k < 4 ? 0 : k - 3);
-    two_copies();
+    two_copies(); moved();
     streams(); full_disk(); for (k = 0; k < 4; k++) full_overwrite(k & 1, k >> 1);
     short_move();
 }

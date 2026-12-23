@@ -994,7 +994,7 @@ public:
         hold();
         return &doc->copying.emplace_back(Copied{ src, this });
     }
-    static void left(Copied *c)   /* the thread is out of the copy: after_copies goes on. In the entry, so a thread that is ended here does it again */
+    static void left(Copied *c)   /* the last step of a copy or move: after_copies goes on. In the entry, so a thread that is ended here does it again */
     {
         c->in(nullptr);
         __atomic_add_fetch(&c->by->doc->copies_ended, 1, __ATOMIC_SEQ_CST);
@@ -1149,10 +1149,15 @@ public:
             }
             Copied *c = copying(src);
             HRESULT hr;
-            { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no); left(c); }
-            if (hr >= 0 && flags == 0) {
-                Lock l(doc);
-                hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
+            {
+                tt_unwind_entry u(c, copied);
+                c->in(&asked);
+                hr = copy_one_foreign(src.in, src.tree, n, src.gen, in, dst, (const WCHAR *)nn.c_str(), flags == 1 ? Over::replace : Over::no);
+                if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
+                    Lock l(doc);
+                    hr = valid() && src.valid() ? src.tree->destroy(n) : cfb::STG_E_REVERTED;
+                }
+                left(c);
             }
             copied(c);
             return hr;
