@@ -9088,6 +9088,7 @@ src/schannel.cpp                 ^(test_tls_1440|test_schannel_fault_1440|test_w
 tests/test_tls_1440.c            ^test_tls_1440\b
 src/crypt_chain.cpp              ^test_tls_1440\b
 src/cryptnet.cpp                 ^test_tls_1440\b
+src/util/guest_raise.h           ^(test_tls_1440|test_schannel_fault_1440)\b
 src/util/tls_certs.h             ^test_tls_1440\b
 tests/revocation_server.py       ^test_tls_1440\b
 tests/test_schannel_fault_1440.c ^test_schannel_fault_1440\b

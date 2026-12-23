@@ -1,6 +1,7 @@
 /* Wave 1440 (CT-4): secur32 worked on the program's message buffers while it held the lock of the context, where an access
  * violation ends the whole process. Here another thread keeps taking the buffer away (as a free would) during the calls: they
- * may fail with SEC_E_INVALID_TOKEN, the process and later messages go on.
+ * may fail with SEC_E_INVALID_TOKEN (EncryptMessage and DecryptMessage of TLS raise, as on Windows 11 26100: sweep142
+ * q1440.sspi_msg_tls12.EncryptMessage.data.noaccess, .DecryptMessage.data.noaccess), the process and later messages go on.
  * usage: test_schannel_fault_1440.exe [seal | open | ntlm-sign | ntlm-verify | ntlm-seal | ntlm-open | handshake | static | bench] */
 #define SECURITY_WIN32
 #include <windows.h>
@@ -9,6 +10,7 @@
 #include <schannel.h>
 #include <stdio.h>
 #include <string.h>
+#include "raises.h"
 
 static int g_fail;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); g_fail++; } } while (0)
@@ -153,9 +155,9 @@ static void run(int kind)
     if (kind == STATIC) {   /* a buffer that is not there at all: refused, and the connection goes on */
         DWORD old;
         VirtualProtect(g_page, 8 * 4096, PAGE_NOACCESS, &old);
-        SECURITY_STATUS a = tls_seal(&p.c, head, g_page, PIECE, tail, &n), b = tls_open(&p.s, g_page, PIECE, &plain, &n);
+        int a = RAISES_AV(tls_seal(&p.c, head, g_page, PIECE, tail, &n)), b = RAISES_AV(tls_open(&p.s, g_page, PIECE, &plain, &n));
         VirtualProtect(g_page, 8 * 4096, PAGE_READWRITE, &old);
-        CHECK(a == SEC_E_INVALID_TOKEN && b == SEC_E_INVALID_TOKEN, "inaccessible buffers %#lx %#lx", (unsigned long)a, (unsigned long)b);
+        CHECK(a && b, "inaccessible buffers raise %d %d", a, b);
         tls_round_trip(&p, "after inaccessible buffers");
         drop_pair(&p);
         return;
@@ -179,14 +181,15 @@ static void run(int kind)
     HANDLE t = CreateThread(NULL, 0, flipper, NULL, 0, NULL);
     ULONGLONG end = GetTickCount64() + 300;
     ULONG calls = 0, ok = 0, refused = 0;
+    const SECURITY_STATUS gone = kind == SEAL || kind == OPEN ? (SECURITY_STATUS)EXCEPTION_ACCESS_VIOLATION : SEC_E_INVALID_TOKEN;
     SECURITY_STATUS st = SEC_E_OK, other = SEC_E_OK;
     for (; GetTickCount64() < end; calls++) {
         SecBuffer b[2] = { { kind == NSEAL || kind == NOPEN || kind == NVERIFY ? 16 : sizeof tok, SECBUFFER_TOKEN, tok }, { PIECE, SECBUFFER_DATA, g_page } };
         SecBufferDesc d = { SECBUFFER_VERSION, 2, b };
         ULONG q;
         switch (kind) {
-        case SEAL: st = tls_seal(&p.c, head, g_page, PIECE, tail, &n); break;
-        case OPEN: st = tls_open(&p.s, g_page, PIECE + 5, &plain, &n); break;
+        case SEAL: if (RAISES_AV(st = tls_seal(&p.c, head, g_page, PIECE, tail, &n))) st = gone; break;
+        case OPEN: if (RAISES_AV(st = tls_open(&p.s, g_page, PIECE + 5, &plain, &n))) st = gone; break;
         case NSIGN: st = MakeSignature(&p.c, 0, &d, 0); break;
         case NVERIFY: st = VerifySignature(&p.s, &d, 0, &q); break;
         case NSEAL: st = EncryptMessage(&p.c, 0, &d, 0); break;
@@ -206,7 +209,7 @@ static void run(int kind)
         }
         }
         if (st == SEC_E_OK) ok++;
-        else if (st == SEC_E_INVALID_TOKEN) refused++;
+        else if (st == gone) refused++;
         else other = st;
     }
     g_stop = 1;

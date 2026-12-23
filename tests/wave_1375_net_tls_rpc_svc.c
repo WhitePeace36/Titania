@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "raises.h"
 
 /* WinHTTP prototypes (winhttp.h clashes with wininet.h in MinGW) */
 #define WINHTTP_ACCESS_TYPE_NO_PROXY 1
@@ -770,7 +771,7 @@ static void test_schannel(PCCERT_CONTEXT cert)
                   "DecryptMessage round-trip failed: 0x%08lx len=%lu", (unsigned long)st, db[1].cbBuffer);
         }
 
-        /* Bad/read-only SecBufferDesc & pvBuffer must return SEC_E_INVALID_TOKEN without crashing */
+        /* A read-only array without the buffers of a message: SEC_E_INVALID_TOKEN; a read-only header raises (Win11 26100, sweep142 q1440.sspi_msg_tls12.EncryptMessage.header.readonly) */
         SecBufferDesc bad_d = { SECBUFFER_VERSION, 4, (SecBuffer *)g_ro_page };
         CHECK(EncryptMessage(&cctx, 0, &bad_d, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage RO pBuffers");
         CHECK(DecryptMessage(&sctx, &bad_d, 0, NULL) == SEC_E_INVALID_TOKEN, "DecryptMessage RO pBuffers");
@@ -780,7 +781,7 @@ static void test_schannel(PCCERT_CONTEXT cert)
             { sz.cbTrailer, SECBUFFER_STREAM_TRAILER, msg_buf + 64 }
         };
         SecBufferDesc ebd_ro = { SECBUFFER_VERSION, 3, eb_ro };
-        CHECK(EncryptMessage(&cctx, 0, &ebd_ro, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage RO header pvBuffer");
+        CHECK(RAISES_AV(EncryptMessage(&cctx, 0, &ebd_ro, 0)), "EncryptMessage RO header pvBuffer");
         DeleteSecurityContext(&sctx);
     }
     DeleteSecurityContext(&cctx);
