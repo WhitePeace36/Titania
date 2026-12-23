@@ -147,6 +147,12 @@ jobs:
             New-Item -ItemType Directory -Force -Path $bin | Out-Null
             $exe = ".\$bin\${suite}_oracle.exe"
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:$exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
+            # MSVC refuses the source: the x64 half is still answered by a program of the image's MinGW
+            if (-not (Test-Path $exe) -and $arch -eq 'x64' -and (Get-Command gcc -ErrorAction SilentlyContinue)) {
+              $l = 'user32 gdi32 advapi32 ole32 oleaut32 uuid shell32 shlwapi urlmon wininet winhttp ws2_32 iphlpapi rpcrt4 crypt32 secur32 wldap32 winmm msacm32 mf mfplat mfreadwrite mfuuid strmiids comctl32 setupapi' -split ' ' | ForEach-Object { "-l$_" }
+              gcc -O2 -std=c11 -w "tools\win_probe\${suite}_oracle.c" -o $exe @l *>> "out\build_${suite}_$arch.log"
+              "${suite}_$arch BUILT_WITH_MINGW" | Out-File -Append $sum
+            }
             Run-And-Hash $suite $arch $bin $exe
           }
           elseif ($suite -eq 'abi') {
