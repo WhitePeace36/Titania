@@ -864,6 +864,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             set_file_err(1921 /* ERROR_CANT_RESOLVE_FILENAME */, (NTSTATUS)0xC0000280 /* STATUS_REPARSE_POINT_NOT_RESOLVED */);
             return INVALID_HANDLE_VALUE;
         }
+        /* the link of a directory whose target is a file (bug: emptied it) */
+        if (as_dir && existed && !S_ISDIR(st.st_mode) && (disp == CREATE_ALWAYS || disp == TRUNCATE_EXISTING)) {
+            free(up); set_file_win_err(267 /* ERROR_DIRECTORY */); return INVALID_HANDLE_VALUE;
+        }
         if (mtag == 0xA0000003u /* IO_REPARSE_TAG_MOUNT_POINT */) {
             /* Windows junctions are directory mount points: opening a junction to a file or creating through a dangling one fails. */
             if (!existed) {

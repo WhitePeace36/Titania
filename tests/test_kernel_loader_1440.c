@@ -634,6 +634,34 @@ static void reparse_length_changes(void)
     RemoveDirectoryW(L"bs_flip");
     VirtualFree(b, 0, MEM_RELEASE);
 }
+/* the link of a directory whose target is a file: what replaces a file's contents is refused, the file keeps them (which status: recorded for
+ * a junction alone) */
+static void link_to_file(const WCHAR *cwd)
+{
+    static const WCHAR *const names[] = { L"bs_dfile", L"bs_dfile\\", L"bs_jfile", L"bs_jfile\\" };
+    NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
+    WCHAR p[MAX_PATH + 40];
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    DWORD n;
+    swprintf(p, MAX_PATH + 40, L"%ls\\bs_save", cwd);
+    CHECK(CreateSymbolicLinkW(L"bs_dfile", L"bs_save", 3) && junction(L"bs_jfile", L"\\??\\", p), "links");
+    for (int i = 0; i < 4; i++) for (int c = 0; c < 7; c++) {   /* SUPERSEDE, OVERWRITE, OVERWRITE_IF; CREATE_ALWAYS, TRUNCATE_EXISTING without and with BACKUP_SEMANTICS */
+        static const ULONG disp[] = { FILE_SUPERSEDE, FILE_OVERWRITE, FILE_OVERWRITE_IF };
+        UNICODE_STRING us;
+        OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
+        IO_STATUS_BLOCK io;
+        HANDLE h = CreateFileW(L"bs_save", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(WriteFile(h, "savegame", 8, &n, NULL) && n == 8 && CloseHandle(h), "write");
+        h = NULL;
+        us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls", cwd, names[i]));
+        us.MaximumLength = us.Length; us.Buffer = p;
+        BOOL refused = c < 3 ? NtCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, 0x80, 7, disp[c], 0x20, NULL, 0) < 0 :
+                       (h = CreateFileW(names[i], GENERIC_WRITE, 7, NULL, c & 1 ? CREATE_ALWAYS : TRUNCATE_EXISTING, c < 5 ? 0 : FILE_FLAG_BACKUP_SEMANTICS, NULL)) == INVALID_HANDLE_VALUE;
+        if (!refused) CloseHandle(h);
+        CHECK(GetFileAttributesExW(L"bs_save", GetFileExInfoStandard, &fa) && refused && fa.nFileSizeLow == 8, "%ls, call %d: refused %d, %lu bytes left", names[i], c, refused, fa.nFileSizeLow);
+    }
+    RemoveDirectoryW(L"bs_dfile"); RemoveDirectoryW(L"bs_jfile"); DeleteFileW(L"bs_save");
+}
 static __attribute__((noinline)) void test_backslash(void)
 {
     static const WCHAR *const n[] = { L"bs_dangling", L"bs_flink", L"bs_dlink", L"bs_junc", L"bs_file", L"bs_missing" };
@@ -713,13 +741,16 @@ static __attribute__((noinline)) void test_backslash(void)
         NT(NTSTATUS, NtCreateFile, (HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG));
         UNICODE_STRING us;
         OBJECT_ATTRIBUTES oa = { .Length = sizeof oa, .ObjectName = &us, .Attributes = OBJ_CASE_INSENSITIVE };
-        IO_STATUS_BLOCK io = { .Status = 0x55, .Information = 99 };
+        IO_STATUS_BLOCK io = { .Pointer = (void *)(ULONG_PTR)0x6666666600000055, .Information = 99 };
         HANDLE h = NULL;
         us.Length = (USHORT)(2 * swprintf(p, MAX_PATH + 40, L"\\??\\%ls\\%ls", cwd, q[i].name));
         us.MaximumLength = us.Length; us.Buffer = p;
         NTSTATUS st = NtCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, NULL, 0x80, 7, q[i].disp, q[i].opts, NULL, 0);
         if (q[i].st) CHECK(st == q[i].st && !h && io.Status == 0x55 && io.Information == 99, "%ls, %lu, %lx: %lx, not %lx", p, q[i].disp, q[i].opts, st, q[i].st);
         else CHECK(!st && h && !io.Status && io.Information == FILE_CREATED && RemoveDirectoryW(L"no_such_dir"), "%ls, %lu, %lx: %lx, %d", p, q[i].disp, q[i].opts, st, (int)io.Information);
+#ifdef _WIN64
+        CHECK((ULONG_PTR)io.Pointer >> 32 == 0x66666666, "%ls: the block's upper half %p", p, io.Pointer);   /* Status has 4 bytes, the union 8 */
+#endif
         if (h) CloseHandle(h);
         if (i < 3) for (int d = 0; d < 3; d++) {
             h = CreateFileW(r[i].name, GENERIC_WRITE, 7, NULL, how[d], 0, NULL);
@@ -728,6 +759,7 @@ static __attribute__((noinline)) void test_backslash(void)
     }
     RemoveDirectoryW(L"bs_ddir");
     RemoveDirectoryW(L"bs_loop");
+    link_to_file(cwd);
     /* DeleteVolumeMountPoint of what is no mounted volume; the last one is a junction to a folder that is not there */
     CHECK(junction(L"bs_mp", L"\\??\\", L"C:\\Windows"), "junction");
     for (int i = 0; i < 7; i++) {

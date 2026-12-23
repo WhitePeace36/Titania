@@ -837,7 +837,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     /* the caller's IO_STATUS_BLOCK is written by a successful open only (sweep183 open.*) */
     struct IoOnSuccess {
         IOSB *to, v = { { (NTSTATUS_)0xC0000001 }, 0 };
-        ~IoOnSuccess() { if (v.Status >= 0) memcpy(to, &v, sizeof v); }
+        ~IoOnSuccess() { if (v.Status >= 0) { memcpy(&to->Status, &v.Status, sizeof v.Status); memcpy(&to->Information, &v.Information, sizeof v.Information); } }
     } iosb = { io_out };
     IOSB *const io = &iosb.v;
     if (NTSTATUS_ st = oa_misaligned(oa)) return st;
