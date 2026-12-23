@@ -9,8 +9,6 @@
 #pragma once
 #include "titania.h"
 #include "util/pe_view.h"
-#include "util/sig_entry.h"
-#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <dlfcn.h>
@@ -573,14 +571,9 @@ static inline bool tt_insn_mem(const uint8_t *&p, uint8_t rex, const greg_t *g, 
 /* The host's instruction at pc faulted at an address computed from what the program had stored over the two copies of the thread
  * pointer (now; util/sig_entry.h): its register with the right one instead, and once more. From the first copy come the addresses
  * of thread-local variables, below it; the second is libc's own record of the thread, that and above. tp in now: not overwritten.
- * The function has more of them. In other registers (the end of an array, compared and never read: bug: the loop ran past it): every one
- * within a page of this one, unless something can be read there or it may well be another value, the program's own registers are among
- * them: a small number, a handle like -1, -errno, a page mask, what was stored itself. On its stack (errno's address, one of another
- * variable: bug: the program's access violation, or its end): that faults later, when both copies are right again. For a second it is known
- * by the pointer it was made from, the same address for good.
- * shortcut: the end of an array on the stack is not found, and a stored value that points at readable memory does not fault. The
- * watchpoint (x64) sees every store before host code runs; without one add a check if a program needs it. */
-static inline bool tt_tls_address_back(const uint8_t *pc, greg_t *g, const uintptr_t now[2], tt_sig_top *top)
+ * shortcut: this instruction's register only, at the first signal after the store, and a stored value that points at readable memory
+ * does not fault. The watchpoint (x64) sees every store before host code runs; without one add a check if a program needs it. */
+static inline bool tt_tls_address_back(const uint8_t *pc, greg_t *g, const uintptr_t now[2], uintptr_t tp)
 {
     const uint8_t *p = pc;
     uint8_t rex = 0;
@@ -596,20 +589,8 @@ static inline bool tt_tls_address_back(const uint8_t *pc, greg_t *g, const uintp
     int base;
     unsigned disp;
     if (!tt_insn_mem(p, rex, g, 0, &ea, &base, &disp) || base < 0) return false;
-    const uintptr_t from = (uintptr_t)g[base], tp = top->base, was = tp - top->stale_by;
-    if (top->stale_by && was - ea - 1 < 0x10000 && was - from < 0x10000 && (from == top->stale || tt_monotonic_100ns() < top->stale_until)) {
-        const int e = errno;   /* (what the host's code is about to read, most of the time) */
-        for (int i = 0; i < (TT_64 ? 16 : 8); i++) {
-            const uintptr_t v = (uintptr_t)g[tt_insn_reg[i]];
-            uint8_t b;
-            if (tt_insn_reg[i] != base && v - from + 0x1000 < 0x2000 && v - 0x10000 < (uintptr_t)-0x10100 && v != was && (v & 0xFFF) &&
-                !tt_seh_safe_read(v, &b, 1)) g[tt_insn_reg[i]] += (greg_t)top->stale_by;
-        }
-        errno = e;
-        top->stale = from;
-        g[base] += (greg_t)top->stale_by;
-        return true;
-    }
+    const uintptr_t from = (uintptr_t)g[base];
+    if (now[0] != tp && now[0] - ea - 1 < 0x10000 && now[0] - from < 0x10000) { g[base] += (greg_t)(tp - now[0]); return true; }
     if (now[1] != tp && ea - now[1] < 0x1000 && from - now[1] < 0x1000) { g[base] += (greg_t)(tp - now[1]); return true; }
     return false;
 }

@@ -27,6 +27,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include <sys/uio.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -1157,7 +1158,7 @@ static void capture_extra_context32(CONTEXT *ctx)
     tt_capture_fp_context32(ctx);
     ctx->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */;
 }
-extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+static void __attribute__((noreturn, noinline)) raise_exception32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh[256];
     tt_xstate_raise(ctx, tt_xstate_raise_ymmh(ymmh));
@@ -1184,7 +1185,8 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
     for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
     dispatch_exception(&rec, ctx);
 }
-extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
+static void __attribute__((noreturn, noinline)) rtl_raise32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -1192,6 +1194,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     raise_via_kued32(rec, ctx, ymmh);
 }
+extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise32(rec, ctx); }
 static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD *rec)
 {
     EXCEPTION_RECORD nr = { code, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
@@ -2284,7 +2287,6 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     const uintptr_t was = tcb[0];
     tcb[0] = tcb[2] = top->base;
     tt_sig_dtv(top);   /* (a store of 8 bytes) */
-    if (was != top->base) { top->stale_by = top->base - was; top->stale_until = tt_monotonic_100ns() + 10000000; }
     if (__builtin_expect(tt_debug, 0)) log_gs((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_EIP], "program wrote gs:[0] some time before, only repaired, watchpoint no, value 0x", was);
 }
 /* the way in from the kernel (util/sig_entry.h) */
@@ -2292,13 +2294,13 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, (uintptr_t)g[REG_EIP], (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
-    tt_sig_top *const top = tt_sig_top_of(ucv);
+    const tt_sig_top *top = tt_sig_top_of(ucv);
     const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
     bool lost = tt_sig_segments(ucv);
     if (__builtin_expect(lost, 0) && tt_debug) log_gs((uintptr_t)g[REG_EIP], "GS put back for the host, it was 0x", (uintptr_t)g[REG_GS] & 0xffff);
     /* the host's own access through the GS or the pointers at gs:0 that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base || top->stale_by)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) {
-        if (top) lost |= tt_tls_address_back((const uint8_t *)(uintptr_t)g[REG_EIP], g, now, top);
+    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) {
+        if (top) lost |= tt_tls_address_back((const uint8_t *)(uintptr_t)g[REG_EIP], g, now, top->base);
         if (lost) { host_segments(g); return; }
     }
     fault_handler(sig, si, ucv);

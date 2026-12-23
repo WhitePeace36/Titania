@@ -4832,9 +4832,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         rec->NumberParameters = 1;
         break;
     }
-    /* a store at address 0: the next one may be to fs:[0], which is the same address (debugapi.cpp) */
+    /* a store at address 0: the next one may be to fs:[0], which is the same address (debugapi.cpp). In a program that has never done that:
+     * once a thread, for a short time (bug: each such store of a program that never writes there made its copies slow) */
     if (__builtin_expect(rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] < 8, 0))
-        if (tt_sig_top *top = tt_sig_top_of(uc); top && !insn_has_prefix((DWORD64)rec->ExceptionAddress, 0x64)) tt_fs_watch_open(top);
+        if (tt_sig_top *top = tt_sig_top_of(uc); top && (tt_fs_stored || !top->guessed) && !insn_has_prefix((DWORD64)rec->ExceptionAddress, 0x64)) { top->guessed = 1; tt_fs_watch_open(top); }
     /* the CONTEXT_EX Windows' kernel puts there without XSTATE (Wine's tests of it, unix/signal_x86_64.c
      * context_init_xstate): All the CONTEXT and CONTEXT_EX without its 8 alignment bytes, XState offset 0 length 25 */
     ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
@@ -5265,7 +5266,6 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     tcb[2] = top->base;
     syscall(SYS_arch_prctl, ARCH_GET_FS, tcb);   /* the kernel stores the base there: a store of ours would meet the watchpoint */
     tt_sig_dtv(top);   /* (a store of 16 bytes) */
-    if (was != top->base) { top->stale_by = top->base - was; top->stale_until = tt_monotonic_100ns() + 10000000; }
     __atomic_store_n(&tt_fs_stored, true, __ATOMIC_RELAXED);
     if (const int w = top->watch; w <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, w == FS_WATCH_OPENING ? 0 : w);   /* (else fs_stored does) */
     if (was != top->base) tt_fs_site_missed(top);
@@ -5398,12 +5398,12 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
             }
             else return tt_fs_site_gone(top, pc);
         }
-        if (which == TT_FS_WATCH) { top->stale_by = 0; /* (no host code has run since) */ if (fs_stored((ucontext_t *)ucv, now[0], top)) tt_fs_base_set(0); return; }
+        if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top)) tt_fs_base_set(0); return; }
     }
     if (__builtin_expect(lost, 0) && tt_debug) log_fs(pc, " put back for the host, it was 0x", was);
     /* the host's own access through the FS base or the pointers at fs:0 that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base || top->stale_by)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) {
-        if (top) lost |= tt_tls_address_back((const uint8_t *)pc, ((ucontext_t *)ucv)->uc_mcontext.gregs, now, top);
+    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) {
+        if (top) lost |= tt_tls_address_back((const uint8_t *)pc, ((ucontext_t *)ucv)->uc_mcontext.gregs, now, top->base);
         if (lost) return;
     }
     if (((ucontext_t *)ucv)->uc_mcontext.gregs[REG_TRAPNO] == 14) tt_sig_teb(ucv);   /* (a page fault only: recorded q1440.gs.wrbase_own.memory) */

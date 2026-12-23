@@ -6844,8 +6844,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x64; *c++ = 0x8B; *c++ = 0x0D; imm32(0x24);                         /* mov ecx, fs:[0x24] (TEB thread id) */
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
-    *c++ = 0x65; *c++ = 0x8B; *c++ = 0x0D; imm32(0);                            /* mov ecx, gs:[0] (thread pointer) */
-    *c++ = 0x8B; *c++ = 0x89; imm32((uint32_t)mine_ptr);                        /* mov ecx, [ecx+mine_ptr] */
+    *c++ = 0x65; *c++ = 0x8B; *c++ = 0x0D; imm32((uint32_t)mine_ptr);           /* mov ecx, gs:[mine_ptr] (gs:[0] may be the program's: util/sig_entry.h) */
     *c++ = 0x85; *c++ = 0xC9;                                                    /* test ecx, ecx */
     *c++ = 0x74; uint8_t *jnull32 = c++;                                         /* jz done */
     *c++ = 0x8B; *c++ = 0x01;                                                    /* mov eax, [ecx] (idx) */
@@ -6880,8 +6879,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     auto disp32 = [&](int32_t v) { memcpy(c, &v, 4); c += 4; };
-    *c++ = 0x64; *c++ = 0x4C; *c++ = 0x8B; *c++ = 0x1C; *c++ = 0x25; disp32(0);  /* mov r11, fs:[0] (thread pointer) */
-    *c++ = 0x4D; *c++ = 0x8B; *c++ = 0x9B; disp32(mine_ptr);                     /* mov r11, [r11+mine_ptr] */
+    *c++ = 0x64; *c++ = 0x4C; *c++ = 0x8B; *c++ = 0x1C; *c++ = 0x25; disp32(mine_ptr);   /* mov r11, fs:[mine_ptr] (fs:[0] may be the program's: util/sig_entry.h) */
     *c++ = 0x4D; *c++ = 0x85; *c++ = 0xDB;                                       /* test r11, r11 */
     *c++ = 0x74; uint8_t *jnull = c++;                                           /* jz done */
     *c++ = 0x41; *c++ = 0x8B; *c++ = 0x03;                                       /* mov eax, [r11] (idx) */

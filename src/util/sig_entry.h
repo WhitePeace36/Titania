@@ -28,8 +28,7 @@ struct alignas(16) tt_sig_top {
     int timer;         /* ... and what ends it, the last one's number; -1: there was none */
     int again;         /* ... unless there was a reason for it in the meantime */
     int site[3];       /* x64: the breakpoints at the known stores, descriptor + 1; -1: other code is there now */
-    uintptr_t stale_by, stale;   /* the pointer at base[0] minus what a store that nothing saw left there; the last address made from that ... */
-    uint64_t stale_until;        /* ... and until when others are looked for (tt_tls_address_back) */
+    int guessed;       /* x64: the watchpoint was open for a store at address 0 that did not go through FS */
 };
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
@@ -43,7 +42,8 @@ static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
 }
 /* glibc keeps the segment's base in the segment itself, at 0 and 2 (in words): code that takes the address of a thread-local
  * variable reads it there ("mov %fs:0, %rax", errno too). The program can overwrite it, "mov fs:[0], rax" being a store at its
- * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). */
+ * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). Outside of a
+ * signal: util/tls_pointer.h. */
 void tt_sig_tcb_back(tt_sig_top *top, const void *ucv);   /* seh.cpp, seh32.cpp */
 void tt_sig_dtv(tt_sig_top *top);   /* debugapi.cpp: the word between them, which libc changes too */
 [[gnu::always_inline]] static inline void tt_sig_tcb(tt_sig_top *top, const void *ucv)

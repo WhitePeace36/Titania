@@ -42,6 +42,7 @@
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -2705,8 +2706,9 @@ void tt_fs_watch_open(tt_sig_top *top, pid_t tid)
     if (fd >= 0) {
         struct sigevent ev = {};
         ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIG_STACKDUMP; ev._sigev_un._tid = tid ? tid : (pid_t)syscall(SYS_gettid);
-        const struct timespec t = { (time_t)(tt_fs_watch_ms / 1000), (long)(tt_fs_watch_ms % 1000) * 1000000 };
-        const struct itimerspec it = { t, t };
+        /* (nothing has been stored there yet, it is a guess: 100 ms, the whole time when it was right) */
+        const unsigned ms = tt_fs_watch_ms, first = tt_fs_stored || ms < 100 ? ms : 100;
+        const struct itimerspec it = { { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 }, { (time_t)(first / 1000), (long)(first % 1000) * 1000000 } };
         if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &ev, &top->timer) != 0) { const int why = errno; close(fd); fd = -1; errno = why; }
         else syscall(SYS_timer_settime, top->timer, 0, &it, NULL);
     }
@@ -2731,6 +2733,17 @@ void tt_fs_watch_end(tt_sig_top *top)
     fs_watch_shut(top);
 }
 #endif
+/* util/tls_pointer.h: what a signal handler does first, without a signal */
+__attribute__((noinline, cold)) void tt_tls_pointer_back(void)
+{
+    ucontext_t uc = {};
+#ifdef __x86_64__
+    uc.uc_mcontext.gregs[REG_RIP] = (greg_t)__builtin_return_address(0);
+#else
+    uc.uc_mcontext.gregs[REG_EIP] = (greg_t)__builtin_return_address(0);
+#endif
+    if (sigaltstack(NULL, &uc.uc_stack) == 0) tt_sig_segments(&uc);
+}
 /* The word between the two pointers, libc's table of the thread-local storage of libraries: the program's store may have reached it, or
  * libc has made a longer one since a handler last looked. That one has its length in front. */
 void tt_sig_dtv(tt_sig_top *top)

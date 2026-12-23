@@ -9165,6 +9165,9 @@ src/seh.cpp                    ^test_segment_registers_1440\b
 src/seh32.cpp                  ^test_segment_registers_1440\b
 src/seh_diag.h                 ^test_segment_registers_1440\b
 src/user32_rawinput.cpp        ^test_segment_registers_1440\b
+src/util/tls_pointer.h         ^test_segment_registers_1440\b
+src/nls.cpp                    ^test_segment_registers_1440\b
+src/gdi_dc.cpp                 ^test_segment_registers_1440\b
 tests/unixtest_unix.c          ^unixcall\b
 src/kernel32_more.cpp          ^test_segment_registers_1440\b
 # test_suspend_after_unwind_1440: a fault inside the walk of host frames, and a thread moved out of one

@@ -788,6 +788,16 @@ static int places(void)
     if (!fails) printf("SEGMENT PLACES OK\n");
     return fails != 0;
 }
+/* A program that writes to address 0 again and again and never through FS (bug: each of them kept the watchpoint) */
+static DWORD WINAPI null_writer(void *p)
+{
+    int i;
+    do_store(&null_store); check_null_store(&null_store);
+    Sleep(250);
+    for (i = 0; i < 31; i++) { do_store(&null_store); check_null_store(&null_store); }
+    *(double *)p = copy_ns();
+    return 7;
+}
 static int window(void)
 {
     HANDLE t;
@@ -802,6 +812,8 @@ static int window(void)
     for (i = 0; i < 50; i++) do_store(&null_load);
     after = copy_ns();
     printf("4 KB: %.0f ns, after caught loads %.0f ns", before, after); CHECK(after < before * 5);
+    run("stores at address 0, none through FS", null_writer, &after); step = "window";
+    printf(", after caught stores %.0f ns", after); CHECK(after < before * 5);
     for (i = 0; i < 9; i++) { do_store(&null_store); check_null_store(&null_store); do_store(&s); if (!blind) check_store(&s);
         if (!i) {   /* bug: one store known, a new thread had no watchpoint: another one there raised nothing */
             pair = (struct store){ .name = "two stores", .f = CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0, 0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0), .arg = 0, .at = 9, .len = 9 };
@@ -914,6 +926,34 @@ static void rows(void)
 }
 #endif
 
+/* The program's own violation in a host function, some time after such a store (bug: a null pointer lies near the small number that was stored and
+ * was taken for an address of the host's thread data: no exception, for good) */
+static void *(__cdecl *volatile copy)(void *, const void *, size_t);
+static size_t (__cdecl *volatile length)(const char *);
+static ULONG_PTR __fastcall copy_1(ULONG_PTR from) { char b[4]; copy(b, (const void *)from, 1); return 0; }
+static ULONG_PTR __fastcall length_of(ULONG_PTR s) { return length((const char *)s); }
+static void own_violation(codefn f)
+{
+    veh_mode = 2; veh_calls = 0;
+    CHECKX(guarded(f, 0), 1);
+    CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX(seen.ExceptionInformation[0], 0); CHECKX(seen.ExceptionInformation[1], 0);
+    veh_mode = 0;
+}
+/* f(a, b, c) with v in the registers that a call keeps: the bits that are different afterwards */
+ULONG_PTR __cdecl kept(void *f, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR v) __asm__("kept");
+#ifdef _WIN64
+__asm__(".text\n.globl kept\nkept:\npush %rbx\npush %rsi\npush %rdi\npush %rbp\npush %r12\npush %r13\npush %r14\npush %r15\nsubq $40, %rsp\n"
+        "movq %rcx, %rax\nmovq %rdx, %rcx\nmovq %r8, %rdx\nmovq %r9, %r8\nmovq 0x90(%rsp), %rbx\n"
+        "movq %rbx, %rsi\nmovq %rbx, %rdi\nmovq %rbx, %rbp\nmovq %rbx, %r12\nmovq %rbx, %r13\nmovq %rbx, %r14\nmovq %rbx, %r15\ncall *%rax\n"
+        "movq 0x90(%rsp), %rcx\nxorq %rcx, %rbx\nmovq %rbx, %rax\nxorq %rcx, %rsi\norq %rsi, %rax\nxorq %rcx, %rdi\norq %rdi, %rax\nxorq %rcx, %rbp\norq %rbp, %rax\n"
+        "xorq %rcx, %r12\norq %r12, %rax\nxorq %rcx, %r13\norq %r13, %rax\nxorq %rcx, %r14\norq %r14, %rax\nxorq %rcx, %r15\norq %r15, %rax\n"
+        "addq $40, %rsp\npop %r15\npop %r14\npop %r13\npop %r12\npop %rbp\npop %rdi\npop %rsi\npop %rbx\nret\n");
+#else
+__asm__(".text\n.globl kept\nkept:\npush %ebp\nmovl %esp, %ebp\npush %ebx\npush %esi\npush %edi\n"
+        "movl 24(%ebp), %ebx\nmovl %ebx, %esi\nmovl %ebx, %edi\npushl 20(%ebp)\npushl 16(%ebp)\npushl 12(%ebp)\ncall *8(%ebp)\n"
+        "movl 24(%ebp), %ecx\nxorl %ecx, %ebx\nmovl %ebx, %eax\nxorl %ecx, %esi\norl %esi, %eax\nxorl %ecx, %edi\norl %edi, %eax\n"
+        "leal -12(%ebp), %esp\npop %edi\npop %esi\npop %ebx\npop %ebp\nret\n");   /* (stdcall, cdecl) */
+#endif
 /* A store at address 0 of the segment that nothing sees (x64: the program has all four debug registers) while a host function has the address of
  * its thread data in more than one place. Bug: only the first of them was put right: _wfopen of a missing file and a locale's name were an
  * access violation, and the end of a 32-bit thread took the process with it */
@@ -927,7 +967,19 @@ static DWORD WINAPI unseen(void *p)
     c.Dr0 = (ULONG_PTR)&var[0]; c.Dr1 = (ULONG_PTR)&var[1]; c.Dr2 = (ULONG_PTR)&var[2]; c.Dr3 = (ULONG_PTR)&var[3]; c.Dr7 = 0x55 | (sizeof(void *) == 8 ? 0x99990000 : 0xDDDD0000);
     CHECK(SetThreadContext(GetCurrentThread(), &c));
     if (p) {
+        static ULONG_PTR block[0x8000];   /* (the pointer to it can be read: no fault says that it is wrong) */
+        for (i = 0; i < 0x8000; i++) block[i] = 0x10;
+        over((ULONG_PTR)&block[0x4000]); CHECK(GetVersion());   /* (bug: the relay's trampoline went through its variable in there) */
+        for (i = -300; i >= -49000; i -= 2500) {   /* (bug: a register of the program with such a number was taken for an address too) */
+            over(0); CHECKX(kept((void *)DeleteObject, 0x1234, 0, 0, (ULONG_PTR)(LONG_PTR)i), 0);
+            over(0); CHECKX(kept((void *)strtoul, (ULONG_PTR)"99999999999999999999999", 0, 10, (ULONG_PTR)(LONG_PTR)i), 0);
+        }
+        over(1); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+        own_violation(copy_1); Sleep(1200); own_violation(copy_1);
+        over(0x100); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); own_violation(length_of);
+        over(0); OutputDebugStringA("q1440");   /* (bug, x86: a register with the offset of a variable was taken for its address) */
         over(0); CHECK(!_wfopen(L"C:\\q1440\\none\\x", L"r"));
+        { FILE *f; over(0); f = tmpfile(); CHECK(f); if (f) fclose(f); }   /* (errno kept in a register while another function used it) */
         over(0); CHECK(IsValidLocaleName(L"de-DE")); over(0); CHECK(!IsValidLocaleName(L"q1440"));   /* (a loop over an array of its thread) */
         for (i = 0; i < 2; i++) { HDC dc; over(0); dc = CreateCompatibleDC(NULL); CHECK(dc); over(0); CHECK(DeleteDC(dc)); }   /* (addresses of two variables, x86: one on the stack, then read under a lock) */
         over(0); CHECK(!CreateDirectoryW(L"C:\\windows", NULL)); CHECKX(GetLastError(), ERROR_ALREADY_EXISTS);   /* (the look at the registers fails and keeps errno) */
@@ -941,6 +993,8 @@ static void unseen_stores(void)
 {
     ULONG_PTR i;
     form = "nothing"; step = "a store that nothing sees";
+    copy = (void *(__cdecl *)(void *, const void *, size_t))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "memcpy");
+    length = (size_t (__cdecl *)(const char *))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "strlen");
     for (i = 0; i < 2; i++) {
         DWORD x = 0;
         HANDLE t = CreateThread(NULL, 0, unseen, (void *)i, 0, NULL);
