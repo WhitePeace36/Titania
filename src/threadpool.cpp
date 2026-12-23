@@ -236,7 +236,8 @@ item_owner *tp_pin_owner(void *p, uint8_t kind)
 }
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
-__thread bool tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
+struct waiter;
+__thread waiter *tp_in_waiter;   /* a waiter thread: what runs on it is a WT_EXECUTEINWAITTHREAD callback */
 __thread idle_worker *tp_idle_self;   /* a worker's entry in its pool's idle list */
 enum { DONE_QUEUED, DONE_RUNNING, DONE_STARTED };
 void owner_done(item_owner *o, int what)
@@ -1020,25 +1021,42 @@ struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline 
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
 enum give_back : uint8_t { GB_NONE, GB_EVENT, GB_SEMAPHORE, GB_MUTEX, GB_TIMER };
 constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
-struct waiter { HANDLE wake = nullptr; int n = 0; bool registered = false; wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale; };
+struct waiter { HANDLE wake = nullptr; int n = 0; bool registered = false; wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale;
+                /* its wait now (wq_lock): from the snapshot of ents (arm ids up to snap) until what it took is given out or back */
+                bool waiting = false; uint64_t round = 0, snap = 0; int fences = 0; tt_thread *thread = nullptr; };
 pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t wq_spawn_cv = PTHREAD_COND_INITIALIZER;
+pthread_cond_t wq_fence_cv = PTHREAD_COND_INITIALIZER;   /* a waiter that somebody fences left its wait */
 bool waiter_spawning = false;     /* wq_lock: serializes CreateThread without holding wq_lock */
 std::vector<waiter *> *waiters;   /* wq_lock */
 uint64_t wait_seq;                /* wq_lock: arm ids (a fired snapshot entry is matched by id, never by pointer) */
 typedef BOOL (WINAPI *DupHandle_fn)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
 typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 
-/* off its waiter's list (wq_lock held) */
-void waiter_remove_locked(wait_state *w)
+/* off its waiter's list (wq_lock held). -> the waiter, when its wait may still take a signal of the object: for waiter_fence_locked */
+waiter *waiter_remove_locked(wait_state *w)
 {
     static Handle_fn se = k32<Handle_fn>("SetEvent");
     waiter *t = w->wt;
-    if (!t) return;
+    if (!t) return nullptr;
+    bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter != t;
     for (int i = 0; i < t->n; i++) if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
     if (w->handle) t->stale.push_back(w->handle);
     w->handle = nullptr; w->wt = nullptr;
+    /* asleep, all its objects queued: the wake event ends the wait at once, on this thread (then it is reset again) */
+    bool asleep = takes && __atomic_load_n(&t->thread->wake_sleeping, __ATOMIC_SEQ_CST);
     se(t->wake);
+    if (asleep) if (tt::Ref o = tt::handle(t->wake, TT_OBJ_EVENT)) if (!__atomic_load_n(&tt_evs(o.get())->signaled, __ATOMIC_ACQUIRE)) takes = false;
+    return takes ? t : nullptr;
+}
+/* Until t has left the wait it was in and given back what that took (bug: a wait on its way to sleep took the signal of an
+ * auto-reset event after it was cancelled, and the program's own wait of 0 ms right after found nothing). */
+void waiter_fence_locked(waiter *t)
+{
+    if (!t) return;
+    t->fences++;   /* (it does not end meanwhile) */
+    for (uint64_t r = t->round; t->waiting && t->round == r; ) pthread_cond_wait(&wq_fence_cv, &wq_lock);
+    t->fences--;
 }
 struct fired { wait_state *w; DWORD result; };
 /* the wait is satisfied (wq_lock held): pin the object by counting its callback queued, re-arm a registered
@@ -1096,7 +1114,8 @@ void give_back_signal(HANDLE h, uint8_t kind, bool abandoned = false)
 DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
-    tp_in_waiter = true;
+    tp_in_waiter = t;
+    t->thread = tt_current();
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     static WaitMultiEx_fn wmo_ex = k32<WaitMultiEx_fn>("WaitForMultipleObjectsEx");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
@@ -1119,6 +1138,7 @@ DWORD WINAPI waiter_main(void *arg)
         if (cnt != prev_cnt || memcmp(ids, prev_ids, cnt * sizeof *ids)) {
             no_progress = 0; prev_cnt = cnt; memcpy(prev_ids, ids, cnt * sizeof *ids);
         }
+        t->waiting = true; t->round++; t->snap = wait_seq;
         pthread_mutex_unlock(&wq_lock);
         for (HANDLE h : stale) ch(h);   /* handles of disarmed waits: no wait of this thread uses them now */
         stale.clear();
@@ -1128,7 +1148,7 @@ DWORD WINAPI waiter_main(void *arg)
         /* alertable: APCs queued to a wait thread run (Vista and later; WAIT_IO_COMPLETION fires nothing) */
         DWORD r = wmo_ex((DWORD)(cnt + 1), hs, FALSE, ms, TRUE);
         pthread_mutex_lock(&wq_lock);
-        if (r == WAIT_TIMEOUT && empty && !t->n && t->registered) {   /* idle: leave (arms find waiters only in the list) */
+        if (r == WAIT_TIMEOUT && empty && !t->n && t->registered && !t->fences) {   /* idle: leave (arms find waiters only in the list) */
             for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
             pthread_mutex_unlock(&wq_lock);
             for (HANDLE h : t->stale) ch(h);
@@ -1194,6 +1214,8 @@ DWORD WINAPI waiter_main(void *arg)
             waiter_fire_locked(t, i, res, now, fire);
             break;
         }
+        t->waiting = false;
+        if (t->fences) pthread_cond_broadcast(&wq_fence_cv);
         if (fire.empty()) continue;
         pthread_mutex_unlock(&wq_lock);
         /* Submit non-inline waits before running inline callbacks so an inline callback blocking on a non-inline
@@ -1220,15 +1242,15 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
     if (!arm || w->dead) {
-        waiter_remove_locked(w);
+        waiter_fence_locked(waiter_remove_locked(w));
         pthread_mutex_unlock(&wq_lock);
         if (h) ch(h);
         return was;
     }
     if (!waiters) waiters = new std::vector<waiter *>();
-    waiter *t = w->wt;
+    waiter *t = w->wt, *fence = nullptr;
     if (t) {
-        waiter_remove_locked(w);   /* reuse w's existing waiter directly (now has n < WAITER_MAX) */
+        fence = waiter_remove_locked(w);   /* reuse w's existing waiter directly (now has n < WAITER_MAX) */
     } else {
         for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
         if (!t) {
@@ -1285,12 +1307,13 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 return was;
             }
             was = w->wt != nullptr;
-            waiter_remove_locked(w);
+            fence = waiter_remove_locked(w);
         }
     }
     w->handle = h; w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;
     t->ents[t->n++] = w;
     se(t->wake);
+    waiter_fence_locked(fence);
     pthread_mutex_unlock(&wq_lock);
     return was;
 }
@@ -1301,7 +1324,7 @@ void wait_shutdown(wait_state *w)
     pthread_mutex_lock(&wq_lock);
     w->dead = true;
     w->arming.wait_out(&wq_spawn_cv, &wq_lock);
-    waiter_remove_locked(w);
+    waiter_fence_locked(waiter_remove_locked(w));
     pthread_mutex_unlock(&wq_lock);
 }
 
