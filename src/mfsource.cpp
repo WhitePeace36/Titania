@@ -2725,16 +2725,8 @@ static bool parse_rfc1123_http_date_ft100(const char *s, size_t n, uint64_t *ft_
     if (!read_uint(2, 2, &hour) || hour > 23 || p >= end || *p++ != ':') return false;
     if (!read_uint(2, 2, &min) || min > 59 || p >= end || *p++ != ':') return false;
     if (!read_uint(2, 2, &sec) || sec > 60) return false;
-    struct tm tmv = {};
-    tmv.tm_mday = day;
-    tmv.tm_mon = mon;
-    tmv.tm_year = year - 1900;
-    tmv.tm_hour = hour;
-    tmv.tm_min = min;
-    tmv.tm_sec = sec;
-    time_t epoch = timegm(&tmv);
-    if (epoch < 0) return false;
-    *ft_out = tt_unix_sec_to_ft100((int64_t)epoch);
+    /* bug: timegm() has no time after January 2038 on i386 */
+    *ft_out = tt_unix_sec_to_ft100(tt_days_from_civil(year, mon + 1, day) * 86400 + hour * 3600 + min * 60 + sec);
     return true;
 }
 
